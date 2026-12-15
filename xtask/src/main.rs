@@ -4979,6 +4979,10 @@ fn unit_tests() -> Result {
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
     run_cmd(cargo().args(["test", "--package", "tuf"]))?;
+    // The WPA2 supplicant's core against 802.11's and the RFCs' test
+    // vectors, and its 4-way handshake against a scripted authenticator
+    // (kernel/wpa; ROADMAP WF layer 3).
+    run_cmd(cargo().args(["test", "--package", "wpa"]))?;
     // galavm, gala's own virtual machine program (ROADMAP HV): its
     // loader against the kernel's own parsers, its devices.
     run_cmd(cargo().args(["test", "--package", "galavm"]))?;

@@ -1,0 +1,21 @@
+[package]
+name = "wpa"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# WF layer 3, the WPA2-PSK supplicant's core (ARCHITECTURE "The WPA2
+# supplicant"): the PSK, the pairwise keys, EAPOL-Key frames, the 4-way
+# handshake on the supplicant's side and CCMP, from IEEE 802.11-2020 and
+# the RFCs. Safe, no_std, no allocation, host-tested against the
+# standard's and the RFCs' test vectors. The hashes and AES are the
+# RustCrypto crates bcrypt.dll already links (THIRD_PARTY.md).
+[lib]
+bench = false
+
+[dependencies]
+sha1 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+aes = { version = "0.8", default-features = false }

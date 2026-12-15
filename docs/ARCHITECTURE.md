@@ -11547,6 +11547,82 @@ SOCKET values are the endpoint handles.
   address (AF_UNSPEC too, the way libuv disconnects) sends AFD the zero
   IPv4 address: no peer.
 
+### The WPA2 supplicant (`kernel/wpa`)
+
+ROADMAP WF layer 3's first part: the supplicant's side of WPA2-PSK as a
+crate of its own, `kernel/wpa`, as `afd_abi` and `wl_abi` are: `no_std`,
+no allocation, no `unsafe` (`forbid`), host-tested (`cargo test -p
+wpa`, part of `cargo xtask test`) and built for `x86_64-unknown-none` in
+CI, so the kernel or a user-mode service can take it. Written from IEEE
+802.11-2020 and the RFCs only (CLEAN_ROOM.md); SHA-1, SHA-256, HMAC and
+the AES block function are the RustCrypto crates bcrypt.dll links, the
+rest is the crate's own.
+
+- `crypto`: PBKDF2-HMAC-SHA1 (RFC 8018), the PRF of 12.7.1.2 (PRF-384),
+  the KDF of 12.7.1.7.2 with SHA-256 (the counter and the length in bits
+  16-bit little-endian), AES-128-CMAC (RFC 4493), AES key wrap and
+  unwrap (RFC 3394, KEKs of 128, 192 and 256 bits), a constant-time
+  comparison.
+- The keys: `Pmk::from_passphrase` is the PSK of Annex J.4.1 (8 to 63
+  characters of ASCII 32 to 126, an SSID of 1 to 32 octets, 4096
+  iterations, 256 bits). `Ptk::derive` is 12.7.1.3's "Pairwise key
+  expansion" over Min/Max(AA, SPA) and Min/Max(ANonce, SNonce), with
+  PRF-384 for AKM 00-0F-AC:2 (PSK) or KDF-SHA256-384 for 00-0F-AC:6
+  (PSK-SHA256), split into KCK, KEK and TK (CCMP-128, 16 octets each).
+- `eapol`: EAPOL-Key frames (12.7.2) parsed and written (the 802.1X
+  header, Descriptor Type 2, Key Information's bits, the fields at
+  fixed offsets, the MIC at octet 81, the Key Data), and their MIC over
+  the packet with the MIC field zero: HMAC-SHA1-128 for Key Descriptor
+  Version 2, AES-128-CMAC for version 3. Octets past the Packet Body
+  Length (an Ethernet frame's padding) are not the packet's.
+- `Supplicant`: the 4-way handshake (12.7.6). Message 1 (Ack, no MIC)
+  with a replay counter larger than the local one gets a new SNonce
+  (from the caller's random source), the PTK, and message 2 (the
+  SNonce, the STA's own RSNE, the MIC). Message 3 (Ack, MIC, Install)
+  is checked in this order: a replay counter larger than any seen in
+  the session, the ANonce of message 1, the MIC, Key Length 16,
+  Encrypted Key Data, the RFC 3394 unwrap with the KEK, then the Key
+  Data's elements and KDEs up to the 0xdd padding: its RSNE must equal
+  the Beacon's byte for byte and a GTK KDE (Key ID, Tx, 16 to 32
+  octets) must be there; the Key RSC is the GTK's receive counter.
+  Message 4 (MIC, Secure, message 3's counter) is sent and the PTK and
+  GTK are handed over (`Step::SendAndInstall`).
+- `ccm` and `ccmp`: CCM (RFC 3610) in place, any M and L, and CCMP-128
+  (12.5.3) for data frames: the CCMP header (PN, ExtIV, Key ID), the
+  nonce (the TID, A2, the PN) and the AAD (the header with the fields a
+  retransmission may change masked: subtype bits 4 to 6, Retry, Power
+  Management, More Data, Order in a QoS frame, the sequence number, the
+  QoS Control's bits other than the TID; A4 if present; no HT Control).
+
+Invariants: nothing panics on a peer's bytes; a refused frame changes
+no state (the local replay counter moves only once a MIC verified and
+the frame was accepted) and leaves no plaintext behind (CCM and the key
+unwrap zero their output on a failed check); MICs and integrity values
+are compared in constant time; the keys are handed over once per
+handshake, so a message 3 retransmitted with a new counter after
+completion is answered with message 4 but its keys are not installed
+again (12.7.6.4; reinstalling them would reset the receive counters);
+a PTK rekey is a new message 1. Every refusal is a `Reject` with
+`reason()`, the text an `events=net` entry will carry: a malformed
+frame, the wrong descriptor version, a group key message, an unexpected
+message, a replayed counter, a changed ANonce, a MIC failure, the wrong
+key length, unencrypted or unwrappable or malformed Key Data, an RSNE
+that is not the Beacon's, no GTK. Keys print as `..` in `Debug`.
+
+Limits: PSK and PSK-SHA256 with CCMP-128 only (no TKIP, GCMP, SAE or
+802.1X/EAP); one RSNE in message 3 (a second, for the pairwise cipher,
+is ignored); the group key handshake, PMF (IGTK, BIP, protected
+management frames), the PN replay windows and key material zeroed on
+drop are not there yet (ROADMAP WF layer 3). The tests: RFC 6070
+(PBKDF2), Annex J.4.2 (the PSK), J.3 (the PRF), RFC 3394 section 4, RFC
+4493 section 4, RFC 3610 packet vector 1 and the CCMP vector of Annex J
+(a data frame with Retry, PN 0xB5039776E70C), each a published value;
+the PTK and the KDF-SHA256 have no published vector in the tests yet
+(the PTK is PRF-384 over the inputs above; both are checked end to end
+only). `tests/handshake.rs` is an authenticator scripted from 12.7.6 that
+runs the handshake against the supplicant for both AKMs, checks that
+both sides hold the same PTK and GTK, and makes each refusal happen.
+
 ### Plan: IPv6 (ROADMAP N3)
 
 Windows programs expect AF_INET6 sockets to exist whatever the network:

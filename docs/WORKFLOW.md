@@ -6925,6 +6925,7 @@ ARCHITECTURE "Waits".
 | NT personality (objects, processes, files, sections, syscalls, registry seed) | `kernel/src/nt/` |
 | Linux personality (exec, system calls, mmap/brk, ELF loader, initial stack, syscall/errno tables) | `kernel/src/lx/` |
 | Linux ABI data (signal frames, sigsets, termios, struct layouts) | `kernel/lx_abi/` |
+| Wi-Fi: the WPA2-PSK supplicant's core (PSK, PTK, EAPOL-Key, the 4-way handshake, CCMP; host-tested against 802.11's and the RFCs' vectors, `cargo test -p wpa`) | `kernel/wpa/` |
 | Ramfs, boot-module tar trees | `kernel/src/fs/` |
 | Disk (virtio-blk, NVMe, AHCI; `hw.rs` the drivers' platform and host fakes) | `kernel/src/disk/` |
 | Display (virtio-gpu; the protocol and driver host-tested) | `kernel/src/display/` |

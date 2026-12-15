@@ -1,0 +1,558 @@
+//! The WPA2-PSK supplicant's core (ROADMAP WF layer 3; ARCHITECTURE "The
+//! WPA2 supplicant"), from IEEE 802.11-2020 and the RFCs (CLEAN_ROOM.md):
+//!
+//! - [`Pmk::from_passphrase`]: the PSK from a pass-phrase and SSID
+//!   (12.7.1.3, Annex J.4.1): PBKDF2-HMAC-SHA1, 4096 iterations, 256 bits.
+//! - [`Ptk::derive`]: the pairwise key hierarchy (12.7.1.3, 12.7.1.7):
+//!   "Pairwise key expansion" over Min/Max(AA, SPA) and Min/Max(ANonce,
+//!   SNonce), with PRF-384 (AKM 00-0F-AC:2, PSK) or KDF-SHA256-384 (AKM
+//!   00-0F-AC:6, PSK-SHA256); split into KCK, KEK and TK (CCMP-128).
+//! - [`eapol`]: EAPOL-Key frames (12.7.2) and their MIC.
+//! - [`Supplicant`]: the supplicant's side of the 4-way handshake
+//!   (12.7.6): message 1 answered with message 2, message 3 checked
+//!   (replay counter, ANonce, MIC, the RSNE against the Beacon's, the GTK
+//!   unwrapped from the Key Data) and answered with message 4, the keys
+//!   handed over to install. Every refusal is a [`Reject`] with a reason.
+//! - [`ccm`] and [`ccmp`]: CCM (RFC 3610) and CCMP-128 (12.5.3) for data
+//!   frames.
+//!
+//! Invariants: nothing here panics on a peer's bytes; nothing allocates;
+//! no `unsafe`; a MIC is compared in constant time; a frame that fails its
+//! MIC or integrity check changes no state and leaves no plaintext behind;
+//! the keys are handed over once per handshake (a retransmitted message 3
+//! is answered without installing them again, 12.7.6.4).
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
+pub mod ccm;
+pub mod ccmp;
+pub mod crypto;
+pub mod eapol;
+#[cfg(test)]
+mod tests;
+
+use core::fmt;
+use crypto::{aes_key_unwrap, kdf_sha256, pbkdf2_hmac_sha1, prf_sha1};
+pub use eapol::KeyInfo;
+use eapol::{KeyFrame, MAX_FRAME, MAX_KEY_DATA, ParseError};
+
+/// The authentication and key management suite (9.4.2.24.3, Table 9-151).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Akm {
+    /// 00-0F-AC:2, PSK: PRF-384 with SHA-1, MIC HMAC-SHA1-128, Key
+    /// Descriptor Version 2.
+    Psk,
+    /// 00-0F-AC:6, PSK-SHA256: KDF-SHA256, MIC AES-128-CMAC, Key
+    /// Descriptor Version 3.
+    PskSha256,
+}
+
+impl Akm {
+    /// The Key Descriptor Version its EAPOL-Key frames carry.
+    pub const fn descriptor_version(self) -> u16 {
+        match self {
+            Akm::Psk => 2,
+            Akm::PskSha256 => 3,
+        }
+    }
+
+    /// Its suite selector's type (OUI 00-0F-AC).
+    pub const fn suite_type(self) -> u8 {
+        match self {
+            Akm::Psk => 2,
+            Akm::PskSha256 => 6,
+        }
+    }
+}
+
+/// The PMK: with PSK, the PSK itself (12.7.1.3).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pmk(pub [u8; 32]);
+
+impl fmt::Debug for Pmk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Pmk(..)")
+    }
+}
+
+/// Why a pass-phrase and SSID give no PSK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PskError {
+    /// Not 8 to 63 characters (J.4.1).
+    PassphraseLength,
+    /// A character outside ASCII 32 to 126 (J.4.1).
+    PassphraseCharacter,
+    /// Not 1 to 32 octets (9.4.2.2).
+    SsidLength,
+}
+
+impl Pmk {
+    /// PSK = PBKDF2(PassPhrase, ssid, 4096, 256) (Annex J.4.1).
+    pub fn from_passphrase(passphrase: &[u8], ssid: &[u8]) -> Result<Pmk, PskError> {
+        if !(8..=63).contains(&passphrase.len()) {
+            return Err(PskError::PassphraseLength);
+        }
+        if passphrase.iter().any(|c| !(32..=126).contains(c)) {
+            return Err(PskError::PassphraseCharacter);
+        }
+        if !(1..=32).contains(&ssid.len()) {
+            return Err(PskError::SsidLength);
+        }
+        let mut pmk = [0u8; 32];
+        pbkdf2_hmac_sha1(passphrase, ssid, 4096, &mut pmk);
+        Ok(Pmk(pmk))
+    }
+}
+
+/// The PTK for CCMP-128 (12.7.1.3): KCK, KEK and TK, 128 bits each.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Ptk {
+    /// Authenticates EAPOL-Key frames (their MIC).
+    pub kck: [u8; 16],
+    /// Wraps message 3's Key Data.
+    pub kek: [u8; 16],
+    /// The temporal key: CCMP's.
+    pub tk: [u8; 16],
+}
+
+impl fmt::Debug for Ptk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ptk(..)")
+    }
+}
+
+/// The label of the pairwise key expansion (12.7.1.3).
+const PAIRWISE_LABEL: &[u8] = b"Pairwise key expansion";
+
+impl Ptk {
+    /// PTK = PRF-384 or KDF-SHA256-384(PMK, "Pairwise key expansion",
+    /// Min(AA, SPA) || Max(AA, SPA) || Min(ANonce, SNonce) || Max(ANonce,
+    /// SNonce)) (12.7.1.3), with the octet strings compared as unsigned
+    /// big-endian integers.
+    pub fn derive(
+        akm: Akm,
+        pmk: &Pmk,
+        aa: &[u8; 6],
+        spa: &[u8; 6],
+        anonce: &[u8; 32],
+        snonce: &[u8; 32],
+    ) -> Ptk {
+        let mut data = [0u8; 76];
+        let (a_lo, a_hi) = if aa <= spa { (aa, spa) } else { (spa, aa) };
+        let (n_lo, n_hi) = if anonce <= snonce { (anonce, snonce) } else { (snonce, anonce) };
+        data[..6].copy_from_slice(a_lo);
+        data[6..12].copy_from_slice(a_hi);
+        data[12..44].copy_from_slice(n_lo);
+        data[44..].copy_from_slice(n_hi);
+        let mut ptk = [0u8; 48];
+        match akm {
+            Akm::Psk => prf_sha1(&pmk.0, PAIRWISE_LABEL, &data, &mut ptk),
+            Akm::PskSha256 => kdf_sha256(&pmk.0, PAIRWISE_LABEL, &data, &mut ptk),
+        }
+        let mut p = Ptk { kck: [0; 16], kek: [0; 16], tk: [0; 16] };
+        p.kck.copy_from_slice(&ptk[..16]);
+        p.kek.copy_from_slice(&ptk[16..32]);
+        p.tk.copy_from_slice(&ptk[32..]);
+        p
+    }
+}
+
+/// The group key message 3 carries (the GTK KDE, 12.7.2 Figure 12-37).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Gtk {
+    key: [u8; 32],
+    len: u8,
+    /// The Key ID it is used under (1 to 3; 0 is allowed by the KDE).
+    pub key_id: u8,
+    /// Whether the STA transmits with it (the KDE's Tx bit).
+    pub tx: bool,
+    /// Its receive sequence counter's start (message 3's Key RSC).
+    pub rsc: [u8; 8],
+}
+
+impl Gtk {
+    pub fn key(&self) -> &[u8] {
+        &self.key[..self.len as usize]
+    }
+}
+
+impl fmt::Debug for Gtk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gtk")
+            .field("len", &self.len)
+            .field("key_id", &self.key_id)
+            .field("tx", &self.tx)
+            .field("rsc", &self.rsc)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The keys to install once the handshake completes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keys {
+    pub ptk: Ptk,
+    pub gtk: Gtk,
+}
+
+/// A frame to send to the authenticator.
+#[derive(Clone)]
+pub struct Frame {
+    buf: [u8; MAX_FRAME],
+    len: usize,
+}
+
+impl Frame {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Frame({} octets)", self.len)
+    }
+}
+
+/// What the supplicant does with an accepted frame.
+#[derive(Debug)]
+pub enum Step {
+    /// Send this frame (message 2, or message 4 for a retransmitted
+    /// message 3 whose keys are already installed).
+    Send(Frame),
+    /// Send message 4, then install the keys (12.7.6.4: the PTK is
+    /// installed once message 4 is queued).
+    SendAndInstall(Frame, Keys),
+}
+
+/// Why a frame was refused: each is an `events=net` reason (ROADMAP WF
+/// "Done when"). A refused frame changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reject {
+    /// Not an RSN EAPOL-Key frame.
+    Malformed(ParseError),
+    /// The Key Descriptor Version is not the AKM's.
+    DescriptorVersion { got: u16, want: u16 },
+    /// A group key handshake message (Key Type 0): not handled yet.
+    GroupKeyMessage,
+    /// A frame the authenticator does not send in this state: no Key Ack,
+    /// Request or Error set, message 3 before message 1, a MIC-carrying
+    /// frame without Install.
+    Unexpected,
+    /// The replay counter is not larger than `last` (12.7.2 c), 12.7.6.2,
+    /// 12.7.6.4).
+    Replay { counter: u64, last: u64 },
+    /// Message 3's ANonce is not message 1's (12.7.6.4).
+    AnonceChanged,
+    /// The MIC does not verify under the PTK (12.7.6.4).
+    Mic,
+    /// Message 3's Key Length is not the pairwise cipher's (16, CCMP).
+    KeyLength(u16),
+    /// Message 3's Key Data is not encrypted (Encrypted Key Data clear).
+    KeyDataNotEncrypted,
+    /// The Key Data did not unwrap (RFC 3394's integrity check, or a
+    /// length not a multiple of 8 or over [`MAX_KEY_DATA`]).
+    KeyDataUnwrap,
+    /// An element or KDE in the Key Data runs past it, or a GTK of a
+    /// length no cipher has.
+    KeyDataFormat,
+    /// Message 3's RSNE is not the one in the Beacon or Probe Response
+    /// (12.7.6.4: the association is to be refused).
+    RsneMismatch,
+    /// Message 3 carries no GTK KDE.
+    NoGtk,
+}
+
+impl Reject {
+    /// A short reason, as an `events=net` entry says it.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Reject::Malformed(_) => "malformed EAPOL-Key frame",
+            Reject::DescriptorVersion { .. } => "key descriptor version not the AKM's",
+            Reject::GroupKeyMessage => "group key handshake not supported",
+            Reject::Unexpected => "unexpected message",
+            Reject::Replay { .. } => "replayed counter",
+            Reject::AnonceChanged => "ANonce differs from message 1",
+            Reject::Mic => "MIC failure",
+            Reject::KeyLength(_) => "key length not the pairwise cipher's",
+            Reject::KeyDataNotEncrypted => "key data not encrypted",
+            Reject::KeyDataUnwrap => "key data unwrap failed",
+            Reject::KeyDataFormat => "malformed key data",
+            Reject::RsneMismatch => "RSNE differs from the beacon's",
+            Reject::NoGtk => "no GTK in message 3",
+        }
+    }
+}
+
+/// An RSNE, element ID and length included.
+#[derive(Clone)]
+struct Element {
+    bytes: [u8; 257],
+    len: usize,
+}
+
+impl Element {
+    /// An RSNE (ID 48) whose length octet matches the bytes given.
+    fn rsne(e: &[u8]) -> Option<Element> {
+        if e.len() < 2 || e[0] != 48 || e[1] as usize + 2 != e.len() {
+            return None;
+        }
+        let mut bytes = [0u8; 257];
+        bytes[..e.len()].copy_from_slice(e);
+        Some(Element { bytes, len: e.len() })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// What the supplicant is given at association.
+#[derive(Clone, Debug)]
+pub struct Config<'a> {
+    pub pmk: Pmk,
+    pub akm: Akm,
+    /// The authenticator's address (the BSSID).
+    pub aa: [u8; 6],
+    /// The supplicant's own address.
+    pub spa: [u8; 6],
+    /// The RSNE of the AP's Beacon or Probe Response, which message 3's
+    /// must equal.
+    pub ap_rsne: &'a [u8],
+    /// The RSNE the STA sent in its (Re)Association Request, which
+    /// message 2 carries.
+    pub own_rsne: &'a [u8],
+}
+
+/// Why a configuration was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// An RSNE is not a whole element with ID 48.
+    Rsne,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// Waiting for message 1.
+    Idle,
+    /// Message 2 sent; waiting for message 3.
+    WaitMessage3,
+    /// Message 4 sent and the keys handed over.
+    Complete,
+}
+
+/// The supplicant's side of the 4-way handshake (12.7.6).
+#[derive(Clone)]
+pub struct Supplicant {
+    pmk: Pmk,
+    akm: Akm,
+    aa: [u8; 6],
+    spa: [u8; 6],
+    ap_rsne: Element,
+    own_rsne: Element,
+    state: State,
+    anonce: [u8; 32],
+    /// The PTK of the handshake under way (from the last message 1).
+    tptk: Option<Ptk>,
+    /// The PTK handed over to install.
+    ptk: Option<Ptk>,
+    /// The local Key Replay Counter: the last one of a frame whose MIC
+    /// verified (12.7.2 c)).
+    verified: Option<u64>,
+    /// The largest replay counter of any frame acted on in this session
+    /// (12.7.6.4: message 3's must be larger).
+    seen: Option<u64>,
+}
+
+impl Supplicant {
+    pub fn new(cfg: &Config<'_>) -> Result<Supplicant, ConfigError> {
+        Ok(Supplicant {
+            pmk: cfg.pmk.clone(),
+            akm: cfg.akm,
+            aa: cfg.aa,
+            spa: cfg.spa,
+            ap_rsne: Element::rsne(cfg.ap_rsne).ok_or(ConfigError::Rsne)?,
+            own_rsne: Element::rsne(cfg.own_rsne).ok_or(ConfigError::Rsne)?,
+            state: State::Idle,
+            anonce: [0; 32],
+            tptk: None,
+            ptk: None,
+            verified: None,
+            seen: None,
+        })
+    }
+
+    /// Whether the handshake completed and the keys were handed over.
+    pub fn is_complete(&self) -> bool {
+        self.state == State::Complete
+    }
+
+    /// Takes an EAPOL-Key frame from the authenticator. `random` fills a
+    /// new SNonce (12.7.5: from the STA's random source) for message 1.
+    pub fn receive(
+        &mut self,
+        frame: &[u8],
+        random: &mut dyn FnMut(&mut [u8; 32]),
+    ) -> Result<Step, Reject> {
+        let (k, key_data) = KeyFrame::parse(frame).map_err(Reject::Malformed)?;
+        let want = self.akm.descriptor_version();
+        if k.info.version_bits() != want {
+            return Err(Reject::DescriptorVersion { got: k.info.version_bits(), want });
+        }
+        if !k.info.contains(KeyInfo::PAIRWISE) {
+            return Err(Reject::GroupKeyMessage);
+        }
+        if !k.info.contains(KeyInfo::ACK)
+            || k.info.contains(KeyInfo::REQUEST)
+            || k.info.contains(KeyInfo::ERROR)
+        {
+            return Err(Reject::Unexpected);
+        }
+        if k.info.contains(KeyInfo::MIC) {
+            self.message3(frame, &k, key_data)
+        } else {
+            self.message1(&k, random)
+        }
+    }
+
+    /// 12.7.6.2/12.7.6.3: a counter not larger than the local one is a
+    /// replay; otherwise a new SNonce, the PTK, message 2 with the MIC and
+    /// the STA's RSNE.
+    fn message1(
+        &mut self,
+        k: &KeyFrame,
+        random: &mut dyn FnMut(&mut [u8; 32]),
+    ) -> Result<Step, Reject> {
+        if let Some(last) = self.verified
+            && k.replay_counter <= last
+        {
+            return Err(Reject::Replay { counter: k.replay_counter, last });
+        }
+        let mut snonce = [0u8; 32];
+        random(&mut snonce);
+        let ptk = Ptk::derive(self.akm, &self.pmk, &self.aa, &self.spa, &k.nonce, &snonce);
+        let mut m2 = KeyFrame::new(
+            k.protocol_version,
+            KeyInfo::PAIRWISE | KeyInfo::MIC | KeyInfo::version(self.akm.descriptor_version()),
+        );
+        m2.replay_counter = k.replay_counter;
+        m2.nonce = snonce;
+        let frame = self.write(&m2, self.own_rsne.as_bytes(), &ptk.kck);
+        self.anonce = k.nonce;
+        self.tptk = Some(ptk);
+        self.seen = Some(self.seen.map_or(k.replay_counter, |s| s.max(k.replay_counter)));
+        // From Complete too: a new handshake (a PTK rekey), whose message 3
+        // is the one now awaited.
+        self.state = State::WaitMessage3;
+        Ok(Step::Send(frame))
+    }
+
+    /// 12.7.6.4: checks message 3 and answers with message 4.
+    fn message3(&mut self, frame: &[u8], k: &KeyFrame, key_data: &[u8]) -> Result<Step, Reject> {
+        if !k.info.contains(KeyInfo::INSTALL) {
+            return Err(Reject::Unexpected);
+        }
+        let ptk = match self.state {
+            State::Idle => return Err(Reject::Unexpected),
+            State::WaitMessage3 => self.tptk.clone(),
+            State::Complete => self.ptk.clone(),
+        }
+        .ok_or(Reject::Unexpected)?;
+        if let Some(last) = self.seen
+            && k.replay_counter <= last
+        {
+            return Err(Reject::Replay { counter: k.replay_counter, last });
+        }
+        if k.nonce != self.anonce {
+            return Err(Reject::AnonceChanged);
+        }
+        if !eapol::check_mic(self.akm, &ptk.kck, frame) {
+            return Err(Reject::Mic);
+        }
+        if k.key_length != 16 {
+            return Err(Reject::KeyLength(k.key_length));
+        }
+        if !k.info.contains(KeyInfo::ENCRYPTED_KEY_DATA) {
+            return Err(Reject::KeyDataNotEncrypted);
+        }
+        if key_data.len() < 24 || key_data.len() > MAX_KEY_DATA {
+            return Err(Reject::KeyDataUnwrap);
+        }
+        let mut plain = [0u8; MAX_KEY_DATA];
+        let plain = &mut plain[..key_data.len() - 8];
+        aes_key_unwrap(&ptk.kek, key_data, plain).map_err(|_| Reject::KeyDataUnwrap)?;
+        let gtk = self.check_key_data(plain, k.rsc)?;
+
+        // Accepted: the MIC verified, so the counter is the local one now.
+        self.verified = Some(k.replay_counter);
+        self.seen = Some(k.replay_counter);
+        let mut m4 = KeyFrame::new(
+            k.protocol_version,
+            KeyInfo::PAIRWISE
+                | KeyInfo::MIC
+                | KeyInfo::SECURE
+                | KeyInfo::version(self.akm.descriptor_version()),
+        );
+        m4.replay_counter = k.replay_counter;
+        let reply = self.write(&m4, &[], &ptk.kck);
+        if self.state == State::Complete {
+            return Ok(Step::Send(reply));
+        }
+        self.state = State::Complete;
+        self.ptk = Some(ptk.clone());
+        Ok(Step::SendAndInstall(reply, Keys { ptk, gtk }))
+    }
+
+    /// Message 3's decrypted Key Data (12.7.2 j)): elements and KDEs, then
+    /// padding (0xdd and zeros). Its RSNE must be the Beacon's; its GTK KDE
+    /// gives the group key.
+    fn check_key_data(&self, kd: &[u8], rsc: [u8; 8]) -> Result<Gtk, Reject> {
+        let mut rsne_ok = None;
+        let mut gtk = None;
+        let mut i = 0;
+        while i < kd.len() {
+            let id = kd[i];
+            if id == 0xdd && kd.get(i + 1).is_none_or(|&l| l == 0) {
+                break; // padding
+            }
+            let Some(&len) = kd.get(i + 1) else { return Err(Reject::KeyDataFormat) };
+            let body = kd.get(i + 2..i + 2 + len as usize).ok_or(Reject::KeyDataFormat)?;
+            if id == 48 && rsne_ok.is_none() {
+                rsne_ok = Some(&kd[i..i + 2 + len as usize] == self.ap_rsne.as_bytes());
+            } else if id == 0xdd
+                && body.len() >= 4
+                && body[..4] == [0x00, 0x0f, 0xac, 1]
+                && gtk.is_none()
+            {
+                // GTK KDE: Key ID (bits 0-1), Tx (bit 2), a reserved
+                // octet, the GTK.
+                let g = &body[4..];
+                if g.len() < 2 + 16 || g.len() > 2 + 32 {
+                    return Err(Reject::KeyDataFormat);
+                }
+                let mut key = [0u8; 32];
+                key[..g.len() - 2].copy_from_slice(&g[2..]);
+                gtk = Some(Gtk {
+                    key,
+                    len: (g.len() - 2) as u8,
+                    key_id: g[0] & 3,
+                    tx: g[0] & 4 != 0,
+                    rsc,
+                });
+            }
+            i += 2 + len as usize;
+        }
+        if rsne_ok != Some(true) {
+            return Err(Reject::RsneMismatch);
+        }
+        gtk.ok_or(Reject::NoGtk)
+    }
+
+    fn write(&self, k: &KeyFrame, key_data: &[u8], kck: &[u8; 16]) -> Frame {
+        let mut f = Frame { buf: [0; MAX_FRAME], len: 0 };
+        // The Key Data here is at most an RSNE (257 octets): it fits.
+        f.len = k.write(key_data, &mut f.buf).unwrap_or(0);
+        eapol::set_mic(self.akm, kck, &mut f.buf[..f.len]);
+        f
+    }
+}
