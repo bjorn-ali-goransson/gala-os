@@ -2,8 +2,10 @@
 //! and report-descriptor mouse it reads (`hid`), and the CDC-ECM/NCM
 //! Ethernet adapter it drives (`cdc`); the input thread polls the HID
 //! devices (`poll`), the network stack sends and receives frames
-//! (`net_send`, `net_receive`) and reads the adapter's link state
-//! (`net_link_up`). ARCHITECTURE "USB".
+//! (`net_send`, `net_receive`), reads the adapter's link state
+//! (`net_link_up`) and follows which adapter is plugged in
+//! (`net_adapter`); the `usb` thread looks at the ports for devices
+//! plugged in and unplugged (`Xhci::service`). ARCHITECTURE "USB".
 
 macro_rules! log {
     ($level:ident, $($arg:tt)*) => {{
@@ -20,7 +22,8 @@ pub mod xhci;
 
 #[cfg(not(test))]
 pub use kernel::{
-    init, log_net_stats, net_link_up, net_mac, net_receive, net_send, poll, present, stats,
+    dump, init, log_net_stats, net_adapter, net_link_up, net_receive, net_send, net_state, poll,
+    present, stats,
 };
 
 /// The host tests drive the controller model directly.
@@ -35,11 +38,6 @@ pub fn present() -> bool {
 #[cfg(test)]
 pub fn poll(_: impl FnMut(hid::Event)) -> (u64, u64) {
     (0, 0)
-}
-
-#[cfg(test)]
-pub fn net_mac() -> Option<([u8; 6], cdc::Model)> {
-    None
 }
 
 #[cfg(test)]
@@ -58,12 +56,25 @@ pub fn net_link_up() -> bool {
 }
 
 #[cfg(test)]
+pub fn net_adapter() -> Option<xhci::Adapter> {
+    None
+}
+
+#[cfg(test)]
+pub fn net_state() -> Option<xhci::Adapter> {
+    None
+}
+
+#[cfg(test)]
+pub fn dump() {}
+
+#[cfg(test)]
 pub fn log_net_stats() {}
 
 #[cfg(not(test))]
 mod kernel {
+    use super::hid;
     use super::xhci::{Stats, Xhci};
-    use super::{cdc, hid};
     use crate::arch::mmio::Mmio;
     use crate::arch::pci::{self, Function};
     use crate::disk::hw::KernelPlatform;
@@ -73,8 +84,13 @@ mod kernel {
     static USB: IrqMutex<Option<Xhci<KernelPlatform>>> = IrqMutex::new(None);
     static PRESENT: AtomicBool = AtomicBool::new(false);
 
-    /// Finds the first xHCI controller and sets up the keyboards and mice
-    /// on its ports.
+    /// How often the `usb` thread looks at the ports: a device plugged in
+    /// is set up within its debounce (100 ms) and a few of these.
+    const SERVICE_MS: u64 = 10;
+
+    /// Finds the first xHCI controller, sets up the devices on its ports
+    /// and starts the `usb` thread, which follows devices plugged in and
+    /// unplugged after that.
     pub fn init() {
         let mut found: Option<Function> = None;
         pci::for_each(|f| {
@@ -120,26 +136,121 @@ mod kernel {
         info!("usb: xhci at {}, registers at {phys:#x} ({len:#x} bytes)", f.address);
         match Xhci::start(KernelPlatform::new(regs), len) {
             Ok(dev) => {
-                let (mut n, mut hid) = (0, 0);
+                let mut n = 0;
                 for (port, name) in dev.devices() {
                     info!("usb: port {port}: read as a {name}");
                     n += 1;
-                    if matches!(name, "keyboard" | "mouse") {
-                        hid += 1;
-                    }
                 }
                 info!("usb: {n} device(s) in use");
-                PRESENT.store(hid > 0, Ordering::Release);
                 *USB.lock() = Some(dev);
+                // A keyboard or mouse may be plugged in later: the input
+                // thread reads the controller whatever is on it now.
+                PRESENT.store(true, Ordering::Release);
+                if let Err(e) = crate::runtime::spawn("usb", service_thread, 0) {
+                    warn!(
+                        "usb: the usb thread could not start ({e:?}); devices plugged in or unplugged from now on are not followed"
+                    );
+                }
             }
             Err(e) => warn!("usb: xhci at {} not usable: {e}", f.address),
         }
     }
 
-    /// Whether a USB keyboard or mouse is in use (the input thread reads
-    /// it).
+    /// The `usb` thread: every SERVICE_MS the ports are looked at
+    /// (`Xhci::service`), each device that came or went logged and
+    /// written as a `usb` event; an adapter's coming or going wakes the
+    /// network stack, which follows `net_adapter`.
+    fn service_thread(_: usize) {
+        loop {
+            crate::runtime::sleep_ms(SERVICE_MS);
+            let mut net = false;
+            let mut changes = [None; 4];
+            let mut n = 0;
+            match USB.lock().as_mut() {
+                Some(dev) => dev.service(|c| {
+                    net |= c.is_net();
+                    if let Some(slot) = changes.get_mut(n) {
+                        *slot = Some(c);
+                    }
+                    n += 1;
+                }),
+                None => return,
+            }
+            // Written with the controller's lock released.
+            for c in changes.into_iter().flatten() {
+                event(c);
+            }
+            if n > changes.len() {
+                warn!(
+                    "usb: {n} devices came or went at once; the events of the last {} not written",
+                    n - changes.len()
+                );
+            }
+            if net {
+                crate::net::tcp::kick();
+            }
+        }
+    }
+
+    /// A device that came or went, as a `usb` event.
+    fn event(c: super::xhci::Change) {
+        use super::xhci::Change;
+        use crate::events::{Category, emit};
+        match c {
+            Change::Attached { port, id, kind, vendor, product, slot }
+            | Change::Detached { port, id, kind, vendor, product, slot } => {
+                let what = if matches!(c, Change::Attached { .. }) {
+                    "usb attached"
+                } else {
+                    "usb detached"
+                };
+                emit(
+                    Category::Usb,
+                    what,
+                    format_args!(
+                        r#""port":{port},"id":{id},"kind":"{kind}","vendor":"{vendor:04x}","product":"{product:04x}","slot":{slot}"#
+                    ),
+                );
+            }
+            Change::Failed { port } => {
+                emit(Category::Usb, "usb failed", format_args!(r#""port":{port}"#))
+            }
+        }
+    }
+
+    /// Whether an xHCI controller is in use (the input thread reads its
+    /// keyboards and mice, those plugged in later too).
     pub fn present() -> bool {
         PRESENT.load(Ordering::Acquire)
+    }
+
+    /// The controller's ports and devices for the state dump.
+    pub fn dump() {
+        let guard = USB.lock();
+        let Some(dev) = guard.as_ref() else {
+            info!("statedump: usb: no controller in use");
+            return;
+        };
+        let (port_events, stale, deferred) = dev.event_counts();
+        let s = dev.stats;
+        info!(
+            "statedump: usb: {} reports, {} errors, {} attached and {} detached since boot, {} not set up; {port_events} port events, {stale} events of disabled slots dropped, {deferred} set aside, {} strays",
+            s.reports,
+            s.errors,
+            s.attached,
+            s.detached,
+            s.failed,
+            dev.strays()
+        );
+        for (port, state) in dev.ports().filter(|(_, p)| *p != super::xhci::Port::Empty) {
+            info!("statedump: usb: port {port}: {state:?}");
+        }
+        for (port, id, slot, kind, vendor, product, used) in dev.device_list() {
+            info!(
+                "statedump: usb: device {id} on port {port}, slot {slot}: {kind} {vendor:04x}:{product:04x}{}",
+                if used { "" } else { " (no longer used: a transfer failed)" }
+            );
+        }
     }
 
     /// Reports read under the lock at a time: a boot keyboard's report
@@ -181,9 +292,17 @@ mod kernel {
         total
     }
 
-    /// The first USB Ethernet adapter in use: its MAC address and model.
-    pub fn net_mac() -> Option<([u8; 6], cdc::Model)> {
-        USB.lock().as_ref().and_then(Xhci::net_mac)
+    /// The first USB Ethernet adapter in use: which device it is (one
+    /// plugged in again is another), its port, MAC address and model.
+    pub fn net_adapter() -> Option<super::xhci::Adapter> {
+        USB.lock().as_ref().and_then(Xhci::net_adapter)
+    }
+
+    /// The adapter in use and its link, read in one look under the
+    /// controller's lock (the stack's poll: an adapter unplugged is gone,
+    /// not a link that went down).
+    pub fn net_state() -> Option<super::xhci::Adapter> {
+        USB.lock().as_mut().and_then(Xhci::net_state)
     }
 
     /// Sends one Ethernet frame on the adapter; false if it was not

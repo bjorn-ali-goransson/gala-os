@@ -10803,9 +10803,9 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
 ### The stack
 
 - `net::stack`: two interfaces, `lo` (always) and `eth` (when a card was
-  found; 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3: QEMU's user
-  network), each with its own smoltcp socket set, all under one
-  `IrqMutex` (`STACK`).
+  found, or from the first USB adapter plugged in; 10.0.2.15/24, gateway
+  10.0.2.2, DNS 10.0.2.3: QEMU's user network), each with its own
+  smoltcp socket set, all under one `IrqMutex` (`STACK`).
 - **DHCP** (`net::dhcp`, `net=dhcp`; ROADMAP WF layer 1): the card
   starts with no address and smoltcp's DHCP client in its socket set
   (the stack's own socket: no entry, no bill, not counted). After each
@@ -10884,6 +10884,39 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   that goes down (Windows takes it away while the media is
   disconnected: not copied yet). The interface records carry the link
   (`dhcp_link_test`: QEMU's `set_link` under a pending NotifyAddrChange).
+- **A card that comes and goes** (ROADMAP WF layer 1): with no
+  virtio-net card, the card is whichever USB adapter `usb` has in use,
+  and each poll reads the adapter's id and link in one look
+  (`usb::net_state`, so an unplugged adapter is seen gone, never as a
+  link that went down first) and follows it (`tend_card`). Gone
+  (`card_gone`): the address and default route are taken off the
+  interface, the lease dropped (`net: dhcp: lease lost (A/P): the card
+  is gone`), the DHCP client taken out of the socket set and kept for the
+  next card (its buffer was allocated once: a new client per plug would
+  leak one), the card absent from `tcp::ethernet` and so from the
+  interface records (on Windows an unplugged adapter is not in
+  GetAdaptersAddresses at all, unlike a cable pulled, which leaves it
+  down), `net::has_card` false; an address change. The interface and its
+  socket set stay: the sockets on them are left as through a link that
+  went down (a connection over the card ends by its own timeouts, a
+  listener's socket on the card stays on the address it listened at,
+  as through a new lease), and no
+  socket handle can name a socket of another set. Adopted
+  (`card_came`): the interface made if there was none (no card at boot,
+  a listener made before then not listening on it), else given the new
+  adapter's MAC address; the DHCP client back in the set, reset (or the
+  first made), or with no `net=dhcp` the static address; the link as the
+  adapter says now; an address change. Logged `net: the card is gone (usb
+  adapter I, mac M, interface N)` and `net: usb CDC-ECM adapter adopted
+  (usb device I on port P), mac M, interface N, link up, the address from
+  DHCP`, with `card gone` and `card adopted` events (`dhcp lost` with
+  `why`). **Interface numbers**: the stack keeps the MAC addresses of
+  the cards it has seen (`known`, 8); the n-th is interface 2 + n with
+  NetLuidIndex 32768 + n, so an adapter plugged in again keeps its index
+  and LUID, as Windows keeps an adapter's across a replug, and another
+  adapter gets the next pair, as Windows gives a new adapter its own.
+  Not followed: a second adapter beside the first (the first in use is
+  the card), a virtio-net card's removal.
 - A `net` kernel thread polls both: every millisecond while a card
   exists (no device interrupts yet), otherwise only when smoltcp's
   timers ask or when kicked (`net::kick`, after every socket call that
@@ -11311,7 +11344,7 @@ disconnected).
 | Index | Interface | Address | NetLuidIndex |
 |---|---|---|---|
 | 1 | IF_TYPE_SOFTWARE_LOOPBACK, always | 127.0.0.1/8 | 0 (as Windows numbers it) |
-| 2 | Ethernet, the card if present (virtio-net or the USB adapter), its MAC | 10.0.2.15/24 | 32768 |
+| 2 + n | Ethernet, the card if present (virtio-net, or the USB adapter while plugged in), its MAC; n is its number among the cards seen ("The stack": 0 for the first, kept across a replug) | 10.0.2.15/24 | 32768 + n |
 
 gala's iphlpapi (`user/iphlpapi`; `iphlpapi_test`) builds the documented
 netioapi.h tables from them: GetIfTable2(Ex), GetIfEntry2 (MIB_IF_ROW2:
@@ -11632,10 +11665,17 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   Cycle). Polled: no interrupter is enabled, `Xhci::poll` reads the
   event ring and moves its dequeue pointer. Every wait is bounded in
   time (`hw::Platform`'s clock), so `usb::init` needs a calibrated
-  clock and says so when there is none.
-- **Devices**: those on root ports when the controller starts (no
-  hubs, no hotplug), at most `MAX_DEVICES` (8). Each port is
-  reset, given a slot (Enable Slot, Address Device with the port's
+  clock and says so when there is none. **Invariant: a wait loses no
+  event.** A command's or a control transfer's wait sets every other
+  event aside (`Hc::defer`, a ring's worth) and `drain` handles those
+  first, so a device set up while others run loses none of their
+  reports or frames; Port Status Change events are only counted (the
+  ports are read directly, below); with no room left an event is a
+  stray, logged.
+- **Devices**: those on root ports (no hubs), at most `MAX_DEVICES`
+  (8), on the first `MAX_PORTS` (32) ports. At start each port with a
+  device is reset, then each device is given a slot (Enable Slot,
+  Address Device with the port's
   default max packet size), read (device, then configuration
   descriptor; every configuration it has, in order), configured, and
   either its first HID interface with an interrupt IN endpoint taken
@@ -11646,7 +11686,40 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   X, Y, wheel, the report ID; the boot layout where the descriptor
   gives none). Logged per port (`usb: port N: device connected, speed
   S`, `usb: port N: device V:P on slot S`,
-  `usb: port N: read as a keyboard|mouse`, or why not).
+  `usb: port N: read as a keyboard|mouse`, or why not). A device that
+  cannot be set up gives its slot back (Disable Slot) and its port is
+  `Failed` until it is unplugged. Each device set up has an `id`
+  counting from 1, so a device plugged in again is another.
+- **Plugged in and unplugged** (`Xhci::service`, every 10 ms from the
+  `usb` thread, which `usb::init` starts): each root port's PORTSC is
+  read and its change bits cleared; a port is a small state machine
+  (`xhci::Port`: Empty, Debounce, Resetting, Device, Failed). A
+  connection is debounced for 100 ms (USB 2.0 7.1.7.3), the port reset
+  (a USB 3 port that enabled itself is not) and, once it is enabled and
+  10 ms of reset recovery have passed, the device set up as at start and
+  its transfers queued. The waits are steps of the state machine, taken
+  at the next look once their time has come, never with the
+  controller's lock held; only the set-up itself (its commands and
+  control transfers) runs under it. No connection, or a connection
+  change (CSC) under a device in use (unplugged and plugged in between
+  two looks), lets the device go (`detach`): its reports not yet read
+  dropped, a keyboard's keys and a mouse's buttons released (queued for
+  the next `poll`, so nothing stays held down for a device that is
+  gone), Disable Slot, the DCBAA entry cleared, its memory freed; a slot
+  the controller does not let go of keeps its memory (it may still be
+  written; leaked and logged). The controller may still end the
+  device's transfers after that: those events, of a slot disabled and
+  not enabled again (`Hc::gone`), are dropped and counted, not strays.
+  Logged `usb: port N: device plugged in`, `device unplugged`
+  (`before it was set up`), `usb: port N: <kind> V:P on slot S gone; the
+  slot disabled`, and for an adapter `usb: cdc: port N: CDC-ECM adapter
+  <mac> gone (n NETWORK_CONNECTION notifications read)`; `usb attached`,
+  `usb detached`, `usb failed` events. The class drivers learn of it
+  through the device: an adapter's `id` changes or goes
+  (`usb::net_state`, which the network stack reads each poll: "The
+  stack"); the `usb` thread wakes the stack when an adapter comes or
+  goes. The input thread reads the controller whenever there is one, so
+  a keyboard or mouse plugged in after boot is read.
 - **Reports**: each interrupt endpoint keeps 16 transfers queued; a
   completed one is decoded and queued again. A boot keyboard report is
   diffed against the one before (modifiers as usages 0xe0..=0xe7, the
@@ -11698,9 +11771,14 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   then silent and its link down.
 - **Limits**: one controller; root ports only; the first HID interface
   of a device; one Ethernet adapter, used only when there is no
-  virtio-net card, set up at boot (no unplug or replug), one frame per
+  virtio-net card, one frame per
   NCM block out, notifications of at most 64 bytes a packet; the default port speed IDs; control transfers of at most
-  `DATA_LEN` (2 KiB), in or none; no interrupts. Before the reset the
+  `DATA_LEN` (2 KiB), in or none; no interrupts; a device's set-up after
+  boot waits for its commands and control transfers with the
+  controller's lock held (an `IrqMutex`: interrupts off on that CPU),
+  milliseconds in QEMU and at least a frame per transfer on a real
+  device, until the event ring has its interrupter (ROADMAP USB step 1).
+  Before the reset the
   USB Legacy Support capability, where the firmware has one, is asked
   for the controller (a second's wait; a firmware that does not let go
   is logged, `the firmware did not hand the controller over`, and the
@@ -11716,7 +11794,12 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   the rings, the zero-length packet, full slots, bad blocks, a failed
   transfer, a stalled filter, an adapter beside a keyboard, the link
   down and up in NETWORK_CONNECTION notifications round the ring, a
-  failed notification transfer), HID's parsing (`usb/hid.rs`) and CDC's
+  failed notification transfer; devices unplugged and plugged in: an
+  adapter set up again on the slot it gave back, a device gone before
+  its debounce ended, a keyboard's keys and a mouse's buttons released,
+  reports that come while another device is set up kept, a device that
+  cannot be set up giving its slot back and left until unplugged, one
+  replaced between two looks, transfers ended after the unplug), HID's parsing (`usb/hid.rs`) and CDC's
   (`usb/cdc/tests.rs`: descriptors with and without a notification
   endpoint, the MAC string, notifications whole, split and malformed,
   NTB16 blocks good and bad);
@@ -11728,7 +11811,8 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   second configuration) on user networking and no virtio-net card, reads
   its first NETWORK_CONNECTION, and runs `net_echo` against xtask's
   client; `usb_dhcp_link` is `dhcp_link_test` on it, the link taken
-  down and back with `set_link`.
+  down and back with `set_link`; `nic_hotplug_test` unplugs it under a
+  lease and plugs it in again (`device_del`, `device_add`).
 
 ## Disk
 

@@ -58,6 +58,10 @@ pub fn full_dump() {
     // never completes leaves a thread waiting on an event and nothing
     // else (OBSERVABILITY "The state dump").
     crate::nt::afd::dump();
+    // The network's interfaces (a card that came or went: ROADMAP WF)
+    // and the USB controller's ports and devices.
+    crate::net::tcp::dump();
+    crate::usb::dump();
     // C:'s write-back: what is dirty, the syncs by cause, throttling.
     if crate::nt::persist::has_area() {
         info!("statedump: persist: {}", crate::nt::persist::WritebackStats);

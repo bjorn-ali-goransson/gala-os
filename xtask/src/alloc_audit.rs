@@ -64,6 +64,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "the socket set's storage is reserved for MAX_SOCKETS when the stack is made",
     ),
     (
+        // `Stack::card_came` inlined into the network thread: the DHCP
+        // client of a USB adapter plugged in (again).
+        "kernel::net::tcp::net_thread",
+        "SocketSet>::add",
+        "after try_reserve(1) succeeded and has_room() holds",
+    ),
+    (
         // The DHCP client, added when the stack starts (`net=dhcp`).
         "kernel::net::tcp::start",
         "SocketSet>::add",

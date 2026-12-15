@@ -381,6 +381,10 @@ fn buffer_budget() -> u64 {
     (frames.saturating_mul(4096) / MEMORY_SHARE).max(MIN_SOCKETS as u64 * SOCKET_COST)
 }
 
+/// The cards whose interface numbers are kept (`Stack::known`); a card
+/// beyond them takes the last one's.
+const KNOWN_CARDS: usize = 8;
+
 pub(super) struct Stack {
     pub(super) lo: Iface<Loopback>,
     pub(super) eth: Option<Iface<Card>>,
@@ -393,6 +397,23 @@ pub(super) struct Stack {
     lease: Option<super::dhcp::Lease>,
     /// Whether the card's link was up at the last poll (`tend_link`).
     link: bool,
+    /// Whether the card's address comes from DHCP (`net=dhcp`) and with
+    /// what settings, for a card adopted after boot too.
+    dhcp_wanted: Option<super::dhcp::Settings>,
+    /// A card that can come and go (none at boot, or a USB adapter's):
+    /// the USB adapter it drives now (`usb::net_adapter`'s id; None:
+    /// unplugged, the card absent). The card's interface stays while it
+    /// is absent, with no address, no DHCP client and nothing in the
+    /// interface records (`tend_card`).
+    usb_card: bool,
+    card_id: Option<u32>,
+    /// The DHCP client of a card that went away, kept for the next one.
+    parked_client: Option<dhcpv4::Socket<'static>>,
+    /// The MAC addresses of the cards seen, in order: the n-th is
+    /// interface 2 + n, NetLuidIndex 32768 + n, and a card plugged in
+    /// again keeps its own (as Windows keeps an adapter's).
+    known: [[u8; 6]; KNOWN_CARDS],
+    known_len: usize,
     pub(super) entries: Vec<Option<Entry>>,
     /// Closed by their owner, still finishing (FIN, TIME-WAIT); removed
     /// from their set when done.
@@ -931,9 +952,14 @@ impl Stack {
                 break;
             }
         }
-        // The card's link going down or coming back, then what the DHCP
-        // client heard (a lease, or one lost: also the link's loss).
-        self.tend_link(changed);
+        // A USB adapter unplugged or plugged in, the card's link going
+        // down or coming back, then what the DHCP client heard (a lease,
+        // or one lost: also the link's loss).
+        // A USB adapter's presence and link are read together, so that
+        // one poll sees an unplugged adapter as gone, not as a link down.
+        let usb = if self.usb_card { crate::usb::net_state() } else { None };
+        self.tend_card(usb, changed);
+        self.tend_link(usb.map(|a| a.link), changed);
         self.tend_dhcp(changed);
         // What timers did (a handshake given up, a socket closed).
         self.tend_all();
@@ -961,9 +987,16 @@ impl Stack {
     /// on the way down so that its lease is given up now (Windows
     /// releases a DHCP address when the cable is pulled), on the way up
     /// so that it asks for one at once rather than at its next retry.
-    fn tend_link(&mut self, changed: &mut Vec<u64>) {
+    /// `usb`: the USB adapter's link (None: no adapter), read with its
+    /// presence.
+    fn tend_link(&mut self, usb: Option<bool>, changed: &mut Vec<u64>) {
         let Some(eth) = self.eth.as_mut() else { return };
-        let up = eth.dev.link_up();
+        let up = match (self.usb_card, usb) {
+            (false, _) => eth.dev.link_up(),
+            (true, Some(up)) if self.card_id.is_some() => up,
+            // No card: `tend_card` took it away, with its link.
+            (true, _) => return,
+        };
         if up == self.link {
             return;
         }
@@ -974,6 +1007,187 @@ impl Stack {
         if let Some(handle) = self.dhcp {
             eth.sockets.get_mut::<dhcpv4::Socket>(handle).reset();
         }
+        ADDRESS_CHANGES.fetch_add(1, Ordering::AcqRel);
+        let _ = changed.try_push(ADDRESS_CHANGE_TOKEN);
+    }
+
+    /// Follows the USB adapter under the card (`now`, from
+    /// `usb::net_state`): one unplugged takes the card away
+    /// (`card_gone`), one plugged in is adopted (`card_came`), and one
+    /// replaced by another between two polls is both. A virtio-net card
+    /// stays for the whole run.
+    fn tend_card(&mut self, now: Option<crate::usb::xhci::Adapter>, changed: &mut Vec<u64>) {
+        if !self.usb_card || now.map(|a| a.id) == self.card_id {
+            return;
+        }
+        if self.card_id.is_some() {
+            self.card_gone(changed);
+        }
+        if let Some(a) = now {
+            self.card_came(a, changed);
+        }
+    }
+
+    /// The interface number (its position in `known`, from 0) of the
+    /// card with `mac`: the one it had, else the next.
+    fn interface_of(&mut self, mac: [u8; 6]) -> usize {
+        if let Some(n) = self.known[..self.known_len].iter().position(|m| *m == mac) {
+            return n;
+        }
+        if self.known_len < KNOWN_CARDS {
+            self.known[self.known_len] = mac;
+            self.known_len += 1;
+        }
+        self.known_len.saturating_sub(1)
+    }
+
+    /// The card's adapter was unplugged: its address, default route and
+    /// lease go, its DHCP client is set aside for the next card, and it
+    /// leaves the interface records (an unplugged adapter is not in
+    /// GetAdaptersAddresses on Windows). Its sockets stay, as through a
+    /// link that went down: a connection over it fails by its own
+    /// timeouts. Reported as an address change.
+    fn card_gone(&mut self, changed: &mut Vec<u64>) {
+        use super::dhcp::Dotted;
+        let id = self.card_id.take();
+        let Some(eth) = self.eth.as_mut() else { return };
+        let m = self.eth_mac;
+        let index = self.known[..self.known_len].iter().position(|k| *k == m).unwrap_or(0) + 2;
+        info!(
+            "net: the card is gone (usb adapter {}, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, interface {index})",
+            id.unwrap_or(0),
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5]
+        );
+        crate::events::emit(
+            crate::events::Category::Net,
+            "card gone",
+            format_args!(
+                r#""id":{},"mac":"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}","index":{index}"#,
+                id.unwrap_or(0),
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5]
+            ),
+        );
+        eth.iface.routes_mut().remove_default_ipv4_route();
+        eth.iface.update_ip_addrs(|addrs| addrs.clear());
+        if let Some(handle) = self.dhcp.take()
+            && let smoltcp::socket::Socket::Dhcpv4(client) = eth.sockets.remove(handle)
+        {
+            self.parked_client = Some(client);
+        }
+        if let Some(l) = self.lease.take() {
+            info!("net: dhcp: lease lost ({}/{}): the card is gone", Dotted(l.address), l.prefix);
+            crate::events::emit(
+                crate::events::Category::Net,
+                "dhcp lost",
+                format_args!(
+                    r#""address":"{}","prefix":{},"why":"card gone""#,
+                    Dotted(l.address),
+                    l.prefix
+                ),
+            );
+        }
+        self.eth_ip = None;
+        self.link = false;
+        super::CARD.store(false, Ordering::Relaxed);
+        ADDRESS_CHANGES.fetch_add(1, Ordering::AcqRel);
+        let _ = changed.try_push(ADDRESS_CHANGE_TOKEN);
+    }
+
+    /// Adopts adapter `a` as the card: its interface made if there was
+    /// none (no card at boot), else given the adapter's MAC address; the
+    /// interface number the MAC had (`interface_of`); a DHCP client (the
+    /// one set aside, reset, or a new one) or the static address.
+    /// Reported as an address change.
+    fn card_came(&mut self, a: crate::usb::xhci::Adapter, changed: &mut Vec<u64>) {
+        // Its link as the adapter says it now: the first change
+        // `tend_link` logs is a real one.
+        self.link = a.link;
+        let m = a.mac;
+        self.card_id = Some(a.id);
+        let hw = smoltcp::wire::EthernetAddress(m);
+        match self.eth.as_mut() {
+            Some(eth) => {
+                eth.iface.set_hardware_addr(hw.into());
+                if let Card::Usb(u) = &mut eth.dev {
+                    u.mac = m;
+                }
+            }
+            None => match Iface::new(Card::Usb(super::card::UsbNet { mac: m }), hw.into(), None) {
+                Some(iface) => self.eth = Some(iface),
+                None => {
+                    warn!(
+                        "net: the usb adapter on port {} is not adopted: no memory for its interface",
+                        a.port
+                    );
+                    return;
+                }
+            },
+        }
+        self.eth_mac = m;
+        let index = self.interface_of(m) + 2;
+        let Some(eth) = self.eth.as_mut() else { return };
+        let how = if let Some(settings) = self.dhcp_wanted {
+            let client = match self.parked_client.take() {
+                Some(mut c) => {
+                    c.reset();
+                    Some(c)
+                }
+                None => super::dhcp::client(settings),
+            };
+            match client {
+                Some(c) if eth.sockets.try_reserve(1).is_ok() && eth.sockets.has_room() => {
+                    // The stack's own: no entry, no bill, not counted.
+                    self.dhcp = Some(eth.sockets.add(c));
+                    "the address from DHCP"
+                }
+                c => {
+                    self.parked_client = c;
+                    warn!("net: the card's DHCP client could not be made (no memory); no address");
+                    "no address (no memory for a DHCP client)"
+                }
+            }
+        } else {
+            let cidr = IpCidr::new(super::ADDRESS.into(), super::PREFIX);
+            eth.iface.update_ip_addrs(|addrs| {
+                addrs.clear();
+                let _ = addrs.push(cidr);
+            });
+            let _ = eth.iface.routes_mut().add_default_ipv4_route(super::GATEWAY);
+            self.eth_ip = Some(super::ADDRESS.octets());
+            "the static address"
+        };
+        info!(
+            "net: usb {} adapter adopted (usb device {} on port {}), mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, interface {index}, link {}, {how}",
+            a.model.name(),
+            a.id,
+            a.port,
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5],
+            if self.link { "up" } else { "down" }
+        );
+        crate::events::emit(
+            crate::events::Category::Net,
+            "card adopted",
+            format_args!(
+                r#""id":{},"port":{},"mac":"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}","index":{index}"#,
+                a.id, a.port, m[0], m[1], m[2], m[3], m[4], m[5]
+            ),
+        );
+        super::CARD.store(true, Ordering::Relaxed);
         ADDRESS_CHANGES.fetch_add(1, Ordering::AcqRel);
         let _ = changed.try_push(ADDRESS_CHANGE_TOKEN);
     }
@@ -1214,13 +1428,21 @@ pub struct Ethernet {
     pub lease: Option<super::dhcp::Lease>,
     /// Whether its link is up.
     pub link: bool,
+    /// Its interface number among the cards seen, from 0 (`Stack::known`):
+    /// IfIndex 2 + n, NetLuidIndex 32768 + n.
+    pub number: u32,
 }
 
-/// The card's configuration, if there is a card.
+/// The card's configuration, if there is a card (a USB adapter's while
+/// it is plugged in).
 pub fn ethernet() -> Option<Ethernet> {
     let stack = STACK.lock();
     let s = stack.as_ref()?;
     s.eth.as_ref()?;
+    if s.usb_card && s.card_id.is_none() {
+        return None;
+    }
+    let number = s.known[..s.known_len].iter().position(|m| *m == s.eth_mac).unwrap_or(0) as u32;
     let mut e = Ethernet {
         ip: s.eth_ip.unwrap_or([0; 4]),
         prefix: if s.eth_ip.is_some() { super::PREFIX } else { 0 },
@@ -1231,6 +1453,7 @@ pub fn ethernet() -> Option<Ethernet> {
         dhcp: s.dhcp.is_some(),
         lease: s.lease,
         link: s.link,
+        number,
     };
     if e.dhcp {
         let l = s.lease;
@@ -1240,6 +1463,83 @@ pub fn ethernet() -> Option<Ethernet> {
         e.dns_count = l.map_or(0, |l| l.dns_count);
     }
     Some(e)
+}
+
+/// The interfaces for the state dump: the card (present or not, its
+/// MAC, interface number, link, address and lease) and the cards seen.
+pub fn dump() {
+    use super::dhcp::Dotted;
+    let stack = STACK.lock();
+    let Some(s) = stack.as_ref() else {
+        info!("statedump: net: no stack");
+        return;
+    };
+    let changes = address_changes();
+    let m = s.eth_mac;
+    match (&s.eth, s.usb_card, s.card_id) {
+        (None, _, _) => info!("statedump: net: loopback only; no card ({changes} address changes)"),
+        (Some(_), true, None) => info!(
+            "statedump: net: the card is absent (its usb adapter unplugged; the last {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}); {changes} address changes",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        ),
+        (Some(eth), _, id) => {
+            let number = s.known[..s.known_len].iter().position(|k| *k == m).unwrap_or(0);
+            let kind = match eth.dev {
+                Card::Virtio(_) => "virtio-net",
+                Card::Usb(_) => "usb adapter",
+            };
+            /// How the card's address is configured, for the line below.
+            struct How(bool, Option<([u8; 4], u32, u64)>, Option<u32>);
+            impl core::fmt::Display for How {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    if let Some(id) = self.2 {
+                        write!(f, "usb device {id}, ")?;
+                    }
+                    match (self.0, self.1) {
+                        (false, _) => f.write_str("static"),
+                        (true, None) => f.write_str("dhcp, no lease"),
+                        (true, Some((server, seconds, left))) => write!(
+                            f,
+                            "dhcp lease from {} for {seconds} s, {left} s left",
+                            Dotted(server)
+                        ),
+                    }
+                }
+            }
+            let lease = s.lease.map(|l| {
+                let left = l.expires().saturating_sub(time::system_time()) / 10_000_000;
+                (l.server, l.seconds, left)
+            });
+            info!(
+                "statedump: net: card {kind} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, interface {}, link {}, address {}{}, {}; {changes} address changes",
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5],
+                number + 2,
+                if s.link { "up" } else { "down" },
+                Dotted(s.eth_ip.unwrap_or([0; 4])),
+                if s.eth_ip.is_none() { " (none)" } else { "" },
+                How(s.dhcp_wanted.is_some(), lease, id)
+            );
+        }
+    }
+    if s.known_len > 1 {
+        for (n, k) in s.known[..s.known_len].iter().enumerate() {
+            info!(
+                "statedump: net: interface {}: mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                n + 2,
+                k[0],
+                k[1],
+                k[2],
+                k[3],
+                k[4],
+                k[5]
+            );
+        }
+    }
 }
 
 /// Sets the function told about readiness changes (with the token given
@@ -1254,6 +1554,7 @@ pub fn set_notify(hook: fn(u64)) {
 /// kernel handover), which the client takes over instead of asking.
 pub fn start(
     card: Option<Card>,
+    usb_id: Option<u32>,
     dhcp: Option<super::dhcp::Settings>,
     carried: Option<&super::dhcp::Carried>,
 ) -> Result<(), NetError> {
@@ -1272,8 +1573,16 @@ pub fn start(
     .ok_or(NetError::NoMemory)?;
     let (mut eth, mut eth_ip, mut eth_mac, mut client, mut lease) =
         (None, None, [0; 6], None, None);
+    // No card, or a USB adapter's: one may come and go (`tend_card`).
+    let usb_card = !matches!(card, Some(Card::Virtio(_)));
+    let card_id = match card {
+        Some(Card::Usb(_)) => usb_id,
+        _ => None,
+    };
+    let mut known = [[0; 6]; KNOWN_CARDS];
     if let Some(card) = card {
         eth_mac = card.mac();
+        known[0] = eth_mac;
         let mac = smoltcp::wire::EthernetAddress(eth_mac);
         if let Some(settings) = dhcp {
             // No address until the DHCP client has a lease (`tend_dhcp`).
@@ -1306,6 +1615,12 @@ pub fn start(
         dhcp: client,
         lease,
         link: true,
+        dhcp_wanted: dhcp,
+        usb_card,
+        card_id,
+        parked_client: None,
+        known,
+        known_len: usize::from(eth_mac != [0; 6]),
         entries: Vec::new(),
         lingering: Vec::new(),
         next_port: *EPHEMERAL.start(),
@@ -2349,6 +2664,12 @@ pub(super) mod testing {
             dhcp: None,
             lease: None,
             link: true,
+            dhcp_wanted: None,
+            usb_card: true,
+            card_id: None,
+            parked_client: None,
+            known: [[0; 6]; KNOWN_CARDS],
+            known_len: 0,
             entries: Vec::new(),
             lingering: Vec::new(),
             next_port: *EPHEMERAL.start(),
