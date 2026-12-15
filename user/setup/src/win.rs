@@ -186,6 +186,17 @@ impl Platform for Win {
         if ok != 0 { Ok(n) } else { Err(last_error()) }
     }
 
+    fn read_at(&mut self, h: File, sector: u64, buf: &mut [u8]) -> Result<(), u32> {
+        let mut n = 0;
+        // SAFETY: our buffer with its length.
+        let ok = unsafe {
+            SetFilePointerEx(h.0, (sector * 512) as i64, core::ptr::null_mut(), 0) != 0
+                && ReadFile(h.0, buf.as_mut_ptr(), buf.len() as u32, &mut n, core::ptr::null_mut())
+                    != 0
+        };
+        if ok && n as usize == buf.len() { Ok(()) } else { Err(last_error()) }
+    }
+
     fn write_at(&mut self, h: File, sector: u64, data: &[u8]) -> Result<(), u32> {
         let mut n = 0;
         // SAFETY: our buffer with its length.

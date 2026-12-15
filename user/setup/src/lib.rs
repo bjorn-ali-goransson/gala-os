@@ -17,7 +17,9 @@ extern crate std;
 pub mod answer;
 pub mod disks;
 pub mod fat32;
+pub mod fatadd;
 pub mod install;
+pub mod layout;
 pub mod tar;
 #[cfg(windows)]
 pub mod win;

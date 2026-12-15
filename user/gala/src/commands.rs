@@ -483,16 +483,29 @@ pub static COMMANDS: &[Command] = &[
         ..cmd(Id::GapsRm, &["gaps", "rm"], C::Diagnostics, E::Destroys)
     },
     Command {
-        summary: "install gala onto a disk (everything on it is lost)",
-        more: "With no disk, in a console, it lists the disks and asks which, then for ERASE typed out (the start menu's \"Install gala\"). With --answer (and no disk or --erase) an answer file says which disk and confirms the erasure: an unattended install (gala-unattend.txt).",
+        summary: "install gala onto a disk (all of it, or its free space)",
+        more: "With --erase everything on the disk is lost. With --free-space gala goes into the disk's free space (a GPT disk) and every partition on it is kept: its EFI system partition is the disk's own if it has one, C: takes the rest. With no disk, in a console, it lists the disks and asks which, then for ERASE typed out, or FREE for the free space (the start menu's \"Install gala\"). With --answer (and no disk, --erase or --free-space) an answer file says which disk and how: an unattended install (gala-unattend.txt).",
         args: &[
             arg("disk", Kind::Number, "the disk's number"),
-            arg("erase", Kind::Flag, "say that the whole disk may be erased"),
+            opt("erase", Kind::Flag, "say that the whole disk may be erased"),
+            opt(
+                "free-space",
+                Kind::Flag,
+                "into the disk's free space, its partitions kept (the largest free run)",
+            ),
+            shown(
+                opt(
+                    "at",
+                    Kind::Value,
+                    "with --free-space: where gala starts, in MiB (inside a free run)",
+                ),
+                "<MiB>",
+            ),
             shown(
                 opt(
                     "answer",
                     Kind::Value,
-                    "an answer file: which disk (by number, only-empty or first-at-least N GiB), erase = yes, reboot",
+                    "an answer file: which disk (by number, only-empty or first-at-least N GiB), erase = yes or free-space = yes, reboot",
                 ),
                 "<file>",
             ),
@@ -932,7 +945,10 @@ mod tests {
             u("install"),
             "install <id> [--version v] [--source dir] [--location dir] [--scope user|machine]"
         );
-        assert_eq!(u("setup"), "setup <disk> --erase [--answer <file>] [--from <release.tar>]");
+        assert_eq!(
+            u("setup"),
+            "setup <disk> [--erase] [--free-space] [--at <MiB>] [--answer <file>] [--from <release.tar>]"
+        );
     }
 
     #[test]

@@ -867,6 +867,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("install_unattended", "target/install/release.tar", "gala"),
     ("install_unattended", "user/setup/unattend/install/gala-unattend.txt", "gala"),
     ("install_unattended_refused", "user/setup/unattend/refuse/gala-unattend.txt", "gala"),
+    // Installing into free space: by the command, and by an answer file
+    // (`free-space = yes`) onto a disk with an EFI system partition.
+    ("install_free_space", "target/install/release.tar", "gala"),
+    ("install_free_space_esp", "target/install/release.tar", "gala"),
+    ("install_free_space_esp", "user/setup/unattend/free-space/gala-unattend.txt", "gala"),
     // IN step 4b: the start menu's "Install gala" (its tile is there when
     // the release is), the graphical installer.
     ("install_from_menu", "target/install/release.tar", "gala"),
@@ -6940,6 +6945,8 @@ const UEFI_SCENARIOS: &[&str] = &[
     "install_to_disk",
     "install_gui",
     "install_unattended",
+    "install_free_space",
+    "install_free_space_esp",
     // A framebuffer to show the installer's windows (XTASK_SHOTS).
     "office_install_gui",
     // A framebuffer for Word's and Excel's windows (XTASK_SHOTS).
@@ -10998,6 +11005,47 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "persist: C: is partition 2 of the disk (LBA 526336",
+            "persist: formatted the disk",
+            "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // IN step 4: installing into free space. The first boot (from a
+        // CD, as SYSTEM) runs `gala setup 0 --free-space` on a 512 MiB
+        // disk whose GPT holds two data partitions with known bytes, at 1
+        // MiB and at 480 MiB (FILE_DISKS): gala's EFI system partition
+        // and C: go into the free run between them, as partitions 3 and 4
+        // (the two kept as they were). The last boot is from the disk
+        // alone and ends on the desktop with C: in partition 4; the check
+        // finds both data partitions' entries and bytes unchanged.
+        name: "install_free_space",
+        cmdline: "qemu_exit as=system run=gala.exe args=setup%200%20--free-space",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "persist: C: is partition 4 of the disk (LBA 591872",
+            "persist: formatted the disk",
+            "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // IN step 4: an unattended install into free space beside an EFI
+        // system partition another system made (FILE_DISKS: mtools'
+        // FAT32 at 1 MiB holding EFI/Microsoft/Boot/bootmgfw.efi, a data
+        // partition after it, both with known bytes). The answer file
+        // (`disk = 0`, `free-space = yes`, `reboot = yes`) puts gala's
+        // files into that volume beside its own and C: into the free
+        // space, then restarts the machine; the last boot is from the
+        // disk alone, its loader at the removable-media path of the EFI
+        // system partition that was there, with C: in partition 3. The
+        // check finds the volume clean (fsck.fat), its own file and the
+        // data partition unchanged.
+        name: "install_free_space_esp",
+        cmdline: "qemu_exit events=setup",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "persist: C: is partition 3 of the disk (LBA 239616",
             "persist: formatted the disk",
             "desktop: session 1 is live",
             "xtask: screen ok",
@@ -18107,6 +18155,8 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "install_from_menu",
     "install_unattended",
     "install_unattended_refused",
+    "install_free_space",
+    "install_free_space_esp",
     "office_install",
     "office_install_gui",
     "office_install_local",
@@ -19135,6 +19185,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
     ("install_unattended", "a disk, two boots and a restart of the machine"),
     ("install_unattended_refused", "a disk"),
+    ("install_free_space", "a disk, two boots and the installed disk's desktop"),
+    ("install_free_space_esp", "a disk, two boots and a restart of the machine"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
     ("tray_test", "needs a screen (the notification area is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
@@ -24138,6 +24190,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("install_gui", DESKTOP_AT_BOOT_SCREEN),
     ("install_unattended", DESKTOP_AT_BOOT_SCREEN),
+    ("install_free_space", DESKTOP_AT_BOOT_SCREEN),
+    ("install_free_space_esp", DESKTOP_AT_BOOT_SCREEN),
     (
         // The start menu's "Install gala" (see the scenario): Win, typing
         // in the menu's search, Enter; UAC's prompt (its band, as in
@@ -26379,6 +26433,57 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // Laid out by FILE_DISKS (free_space_setup): two data partitions
+        // with free space between them; `gala setup 0 --free-space` in the
+        // first boot.
+        name: "install_free_space",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "gala setup: disk partitioned: 2 partitions kept; EFI system partition 256 MiB \
+             (partition 3) and gala's C: 191 MiB (partition 4) in the free space at 33 MiB",
+            "gala setup: EFI system partition written: FAT32",
+            "gala setup: done: disk 0 boots gala (its loader at the firmware's removable-media \
+             path on partition 3); C: (191 MiB, partition 4) is formatted at its first boot",
+            "exited with status 0x00000000",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Laid out by FILE_DISKS (free_space_esp_setup): an EFI system
+        // partition of another system's and a data partition; the answer
+        // file installs into the free space in the first boot, which ends
+        // by restarting the machine (EARLIER_RESTART).
+        name: "install_free_space_esp",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "unattended: C:\\gala\\gala-unattend.txt is on the boot medium",
+            ": answer done: C:\\gala\\gala-unattend.txt: disk = 0, free-space = yes, reboot = yes",
+            ": disks noted (disk 0): disk 0: 512 MiB, Virtio Block Device, 2 partitions, 394 MiB \
+             free",
+            ": confirm noted (disk 0): disk 0 (512 MiB, Virtio Block Device): gala's files into \
+             the EFI system partition there (partition 1) and C: (394 MiB) into the free space at \
+             117 MiB; the 2 partitions there are kept: confirmed by the answer file (disk = 0, \
+             free-space = yes)",
+            ": partition done (disk 0): disk partitioned: 2 partitions kept; gala's files go into \
+             the EFI system partition there (partition 1); gala's C: 394 MiB (partition 3) in the \
+             free space at 117 MiB",
+            ": esp done (disk 0): EFI system partition written: ",
+            " files added beside its own, gala's loader at the removable-media path; ",
+            ": done done (disk 0): done: disk 0 boots gala (its loader at the firmware's \
+             removable-media path on partition 1); C: (394 MiB, partition 3) is formatted at its \
+             first boot",
+            ": reboot started (disk 0): restarting the machine to boot from disk 0",
+            " restarts the machine (C: written back)",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // gala's C: partition on it (persist_partition's layout): the
         // answer file's `disk = 0` is refused, and the table and
         // partition 1 stay as written (C:, partition 2, is formatted by
@@ -26609,15 +26714,21 @@ fn partition_test_check(image: &[u8]) -> Result {
 /// `install_to_disk`'s by `gala setup` in its first boot (from its own
 /// CD image, `earlier-install_to_disk`).
 /// Their ARM64 twins too (`arm_install_to_disk`: `boots_from_disk`).
-const DISK_BOOT_SCENARIOS: &[&str] =
-    &["boot_from_disk", "install_to_disk", "install_gui", "install_unattended"];
+const DISK_BOOT_SCENARIOS: &[&str] = &[
+    "boot_from_disk",
+    "install_to_disk",
+    "install_gui",
+    "install_unattended",
+    "install_free_space",
+    "install_free_space_esp",
+];
 
 /// Disk scenarios whose earlier boots end by restarting the machine (an
 /// unattended install's `reboot = yes`): QEMU's `-no-reboot` makes the
 /// reset its end, with status 0 rather than isa-debug-exit's (their
 /// expected lines name the kernel's `power:` line, which tells a restart
 /// asked for from a triple fault's reset).
-const EARLIER_RESTART: &[&str] = &["install_unattended"];
+const EARLIER_RESTART: &[&str] = &["install_unattended", "install_free_space_esp"];
 
 /// Whether scenario `name` (or the x64 scenario it is a twin of) is one
 /// of DISK_BOOT_SCENARIOS.
@@ -26783,6 +26894,289 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
     let fat = fs::read(&esp).map_err(|e| format!("reading {esp:?}: {e}"))?;
     image[first as usize * 512..first as usize * 512 + fat.len()].copy_from_slice(&fat);
     fs::write(disk, &image).map_err(|e| format!("writing {disk:?}: {e}"))?;
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}
+
+/// Disk scenarios whose image xtask lays out and checks as a file, the
+/// whole of it (DiskScenario's `setup` and `check` see the first MiB of a
+/// disk larger than 64 MiB): a GPT over a 512 MiB disk with partitions
+/// holding known bytes, for the free-space installs (ROADMAP IN step 4).
+/// (scenario, lay out, check after the last boot).
+type FileDisk = (&'static str, fn(&Path) -> Result, fn(&Path) -> Result);
+const FILE_DISKS: &[FileDisk] = &[
+    ("install_free_space", free_space_setup, free_space_check),
+    ("install_free_space_esp", free_space_esp_setup, free_space_esp_check),
+];
+
+/// The free-space scenarios' disk: 512 MiB.
+const FREE_SPACE_DISK: usize = 512 << 20;
+const FREE_SPACE_DATA_ID2: [u8; 16] =
+    gpt_guid(0x6a1a_d15c, 0x0004, 0x4000, [0x80, 0, 0, 0, 0, 0, 0, 4]);
+/// install_free_space's partitions: data at 1 MiB (32 MiB) and at 480 MiB
+/// (31 MiB), the free run between them.
+const FREE_SPACE_PARTS: [(u64, u64); 2] = [(1, 32), (480, 31)];
+/// install_free_space_esp's: an EFI system partition at 1 MiB (100 MiB,
+/// Windows' size) and data at 101 MiB (16 MiB).
+const FREE_SPACE_ESP: (u64, u64) = (1, 100);
+const FREE_SPACE_ESP_DATA: (u64, u64) = (101, 16);
+/// The file another system keeps in its EFI system partition there.
+const FREE_SPACE_THEIRS: &str = "EFI/Microsoft/Boot/bootmgfw.efi";
+
+/// The known bytes of a data partition: `len` bytes, a pattern of the
+/// partition's `seed` and each byte's offset (no two sectors alike).
+fn known_bytes(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_left(seed as u32 % 32) as u8 ^ seed)
+        .collect()
+}
+
+/// Writes `bytes` into the image file at byte `at`.
+fn write_image_at(path: &Path, at: u64, bytes: &[u8]) -> Result {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f =
+        fs::OpenOptions::new().write(true).open(path).map_err(|e| format!("{path:?}: {e}"))?;
+    f.seek(SeekFrom::Start(at))
+        .and_then(|_| f.write_all(bytes))
+        .map_err(|e| format!("{path:?}: {e}"))
+}
+
+/// `len` bytes of the image file from byte `at`.
+fn read_image_at(path: &Path, at: u64, len: usize) -> Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::File::open(path).map_err(|e| format!("{path:?}: {e}"))?;
+    let mut b = vec![0u8; len];
+    f.seek(SeekFrom::Start(at))
+        .and_then(|_| f.read_exact(&mut b))
+        .map_err(|e| format!("{path:?}: {e}"))?;
+    Ok(b)
+}
+
+/// Writes a GPT of `parts` onto the image file (`write_gpt`'s sectors: the
+/// first 34 and the last 33).
+fn write_gpt_file(path: &Path, parts: &[GptPart]) -> Result {
+    let mut image = vec![0u8; FREE_SPACE_DISK];
+    write_gpt(&mut image, PARTITION_TEST_DISK_ID, parts);
+    let tail = FREE_SPACE_DISK - 33 * 512;
+    write_image_at(path, 0, &image[..34 * 512])?;
+    write_image_at(path, tail as u64, &image[tail..])
+}
+
+/// The GPT's used entries on the image file, read as UEFI's
+/// specification lays it out (the header's and the array's CRC32s, the
+/// backup the same): each 128-byte entry.
+fn read_gpt_file(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let sectors = (FREE_SPACE_DISK / 512) as u64;
+    let u32_at =
+        |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap_or_default());
+    let mut arrays = vec![];
+    for (lba, array_at) in [(1, 2), (sectors - 1, sectors - 33)] {
+        let h = read_image_at(path, lba * 512, 512)?;
+        if &h[..8] != b"EFI PART" {
+            return Err(format!("LBA {lba}: no GPT header"));
+        }
+        let mut copy = h[..92].to_vec();
+        copy[16..20].fill(0);
+        if crc32(&copy) != u32_at(&h, 16) {
+            return Err(format!("LBA {lba}: the header's CRC32 is wrong"));
+        }
+        let array = read_image_at(path, array_at * 512, 128 * 128)?;
+        if crc32(&array) != u32_at(&h, 88) {
+            return Err(format!("LBA {lba}: the entries' CRC32 is wrong"));
+        }
+        arrays.push(array);
+    }
+    if arrays[0] != arrays[1] {
+        return Err("the backup entries differ from the primary ones".into());
+    }
+    Ok(arrays[0]
+        .chunks(128)
+        .filter(|e| e[..16].iter().any(|&b| b != 0))
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// The data partition (first MiB, MiB) still holds its known bytes.
+fn check_known(path: &Path, seed: u8, (first, mib): (u64, u64)) -> Result {
+    let now = read_image_at(path, first << 20, (mib << 20) as usize)?;
+    if now != known_bytes(seed, now.len()) {
+        let at =
+            now.iter().zip(known_bytes(seed, now.len())).position(|(a, b)| *a != b).unwrap_or(0);
+        return Err(format!(
+            "the data partition at {first} MiB changed (its byte {at} is not what was put there)"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that entry `e` is of `kind`, from MiB `first` for `mib` MiB.
+fn check_entry(e: &[u8], i: usize, kind: &[u8; 16], (first, mib): (u64, u64)) -> Result {
+    let u64_at = |at: usize| u64::from_le_bytes(e[at..at + 8].try_into().unwrap_or_default());
+    let (lo, hi) = (first << 11, ((first + mib) << 11) - 1);
+    if &e[..16] != kind || u64_at(32) != lo || u64_at(40) != hi {
+        return Err(format!(
+            "GPT entry {} is not of the type and range expected (LBA {lo} to {hi}): LBA {} to {}",
+            i + 1,
+            u64_at(32),
+            u64_at(40)
+        ));
+    }
+    Ok(())
+}
+
+/// install_free_space's GPT entries as laid out.
+fn free_space_parts() -> [GptPart<'static>; 2] {
+    let [a, b] = FREE_SPACE_PARTS;
+    let range = |(first, mib): (u64, u64)| (first << 11, ((first + mib) << 11) - 1);
+    let (a, b) = (range(a), range(b));
+    [
+        (PARTITION_TEST_DATA_TYPE, PARTITION_TEST_DATA_ID, a.0, a.1, "data"),
+        (PARTITION_TEST_DATA_TYPE, FREE_SPACE_DATA_ID2, b.0, b.1, "more data"),
+    ]
+}
+
+fn free_space_setup(path: &Path) -> Result {
+    let [a, b] = FREE_SPACE_PARTS;
+    write_gpt_file(path, &free_space_parts())?;
+    write_image_at(path, a.0 << 20, &known_bytes(1, (a.1 << 20) as usize))?;
+    write_image_at(path, b.0 << 20, &known_bytes(2, (b.1 << 20) as usize))
+}
+
+/// After install_free_space: the two data partitions' entries (first and
+/// second, unchanged) and bytes, gala's EFI system partition (third: 256
+/// MiB at 33 MiB) and C: (fourth: the rest of the free run, 191 MiB).
+fn free_space_check(path: &Path) -> Result {
+    let entries = read_gpt_file(path)?;
+    let mut want = vec![0u8; FREE_SPACE_DISK];
+    write_gpt(&mut want, PARTITION_TEST_DISK_ID, &free_space_parts());
+    let before = &want[2 * 512..2 * 512 + 2 * 128];
+    if entries.len() != 4 || entries[0] != before[..128] || entries[1] != before[128..] {
+        return Err(format!(
+            "the GPT has {} entries, and the first two are not the data partitions as they were",
+            entries.len()
+        ));
+    }
+    check_entry(&entries[2], 2, &PARTITION_TEST_ESP_TYPE, (33, 256))?;
+    check_entry(&entries[3], 3, &GALA_C_TYPE, (289, 191))?;
+    let [a, b] = FREE_SPACE_PARTS;
+    check_known(path, 1, a)?;
+    check_known(path, 2, b)
+}
+
+/// What another system's EFI system partition holds at FREE_SPACE_THEIRS.
+fn free_space_theirs() -> Vec<u8> {
+    known_bytes(9, 5000)
+}
+
+/// install_free_space_esp's GPT entries as laid out.
+fn free_space_esp_parts() -> [GptPart<'static>; 2] {
+    let range = |(first, mib): (u64, u64)| (first << 11, ((first + mib) << 11) - 1);
+    let (e, d) = (range(FREE_SPACE_ESP), range(FREE_SPACE_ESP_DATA));
+    [
+        (PARTITION_TEST_ESP_TYPE, PARTITION_TEST_ESP_ID, e.0, e.1, "EFI system partition"),
+        (PARTITION_TEST_DATA_TYPE, PARTITION_TEST_DATA_ID, d.0, d.1, "data"),
+    ]
+}
+
+/// Lays out install_free_space_esp's disk: the GPT, an EFI system
+/// partition made by mtools as another system's would be (FAT32 with
+/// Windows' 1 KiB clusters for 100 MiB, its boot manager's path and no
+/// `EFI/BOOT`), the data partition's known bytes.
+fn free_space_esp_setup(path: &Path) -> Result {
+    write_gpt_file(path, &free_space_esp_parts())?;
+    let work = path.with_extension("esp-work");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| format!("creating {work:?}: {e}"))?;
+    let esp = work.join("esp.img");
+    let theirs = work.join("bootmgfw.efi");
+    fs::write(&theirs, free_space_theirs()).map_err(|e| format!("{theirs:?}: {e}"))?;
+    let sectors = (FREE_SPACE_ESP.1 << 11).to_string();
+    run_quiet(
+        Command::new("mformat")
+            .args([
+                "-C", "-F", "-c", "2", "-T", &sectors, "-h", "64", "-s", "32", "-v", "SYSTEM", "-i",
+            ])
+            .arg(&esp)
+            .arg("::"),
+    )
+    .map_err(|e| format!("{e} (mformat is in mtools)"))?;
+    run_quiet(Command::new("mmd").arg("-i").arg(&esp).args([
+        "::/EFI",
+        "::/EFI/Microsoft",
+        "::/EFI/Microsoft/Boot",
+    ]))
+    .map_err(|e| format!("{e} (mmd is in mtools)"))?;
+    run_quiet(
+        Command::new("mcopy")
+            .arg("-i")
+            .arg(&esp)
+            .arg(&theirs)
+            .arg(format!("::/{FREE_SPACE_THEIRS}")),
+    )
+    .map_err(|e| format!("{e} (mcopy is in mtools)"))?;
+    let fat = fs::read(&esp).map_err(|e| format!("reading {esp:?}: {e}"))?;
+    write_image_at(path, FREE_SPACE_ESP.0 << 20, &fat)?;
+    let _ = fs::remove_dir_all(&work);
+    write_image_at(
+        path,
+        FREE_SPACE_ESP_DATA.0 << 20,
+        &known_bytes(3, (FREE_SPACE_ESP_DATA.1 << 20) as usize),
+    )
+}
+
+/// After install_free_space_esp: the EFI system partition's and the data
+/// partition's entries unchanged, gala's C: third (from 117 MiB to the
+/// usable end, 394 MiB); the data partition's bytes; the EFI system
+/// partition's volume clean by `fsck.fat -n`, the other system's file as
+/// it was and gala's loader at the removable-media path.
+fn free_space_esp_check(path: &Path) -> Result {
+    let entries = read_gpt_file(path)?;
+    let mut want = vec![0u8; FREE_SPACE_DISK];
+    write_gpt(&mut want, PARTITION_TEST_DISK_ID, &free_space_esp_parts());
+    let before = &want[2 * 512..2 * 512 + 2 * 128];
+    if entries.len() != 3 || entries[0] != before[..128] || entries[1] != before[128..] {
+        return Err(format!(
+            "the GPT has {} entries, and the first two are not the partitions as they were",
+            entries.len()
+        ));
+    }
+    check_entry(&entries[2], 2, &GALA_C_TYPE, (117, 394))?;
+    check_known(path, 3, FREE_SPACE_ESP_DATA)?;
+    let work = path.with_extension("esp-check");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| format!("creating {work:?}: {e}"))?;
+    let esp = work.join("esp.img");
+    let bytes = read_image_at(path, FREE_SPACE_ESP.0 << 20, (FREE_SPACE_ESP.1 << 20) as usize)?;
+    fs::write(&esp, bytes).map_err(|e| format!("{esp:?}: {e}"))?;
+    let fsck = Command::new("fsck.fat")
+        .arg("-n")
+        .arg(&esp)
+        .output()
+        .map_err(|e| format!("fsck.fat (in dosfstools): {e}"))?;
+    if !fsck.status.success() {
+        return Err(format!(
+            "fsck.fat -n finds the EFI system partition's volume damaged:\n{}",
+            String::from_utf8_lossy(&fsck.stdout)
+        ));
+    }
+    let mtype = |name: &str| -> Result<Vec<u8>> {
+        let out = Command::new("mtype")
+            .arg("-i")
+            .arg(&esp)
+            .arg(format!("::/{name}"))
+            .output()
+            .map_err(|e| format!("mtype (in mtools): {e}"))?;
+        if !out.status.success() {
+            return Err(format!("the EFI system partition has no {name}"));
+        }
+        Ok(out.stdout)
+    };
+    if mtype(FREE_SPACE_THEIRS)? != free_space_theirs() {
+        return Err(format!("the EFI system partition's {FREE_SPACE_THEIRS} changed"));
+    }
+    if mtype("EFI/BOOT/BOOTX64.EFI")?.is_empty() {
+        return Err("the EFI system partition's EFI/BOOT/BOOTX64.EFI is empty".into());
+    }
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
@@ -26998,6 +27392,9 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
     if MADE_BOOT_DISKS.contains(&name) {
         boot_disk(iso, &path)?;
     }
+    if let Some((_, lay_out, _)) = FILE_DISKS.iter().find(|(n, _, _)| *n == name) {
+        lay_out(&path)?;
+    }
     if name == "office_install_local" || name == "office_install_gui" {
         let source = office_source()?;
         let t = Instant::now();
@@ -27094,6 +27491,9 @@ fn office_source_command(args: &[String]) -> Result {
 /// Checks scenario `name`'s disk image after its run.
 fn check_disk(name: &str, path: &Path) -> Result {
     let Some(d) = disk_scenario(name) else { return Ok(()) };
+    if let Some((_, _, check)) = FILE_DISKS.iter().find(|(n, _, _)| *n == name) {
+        return check(path);
+    }
     // Images up to 64 MiB whole (a GPT's backup is at the end); of larger
     // ones the first MiB (what their checks look at).
     let mut image = vec![0u8; if d.size <= 64 << 20 { d.size } else { 1 << 20 }];

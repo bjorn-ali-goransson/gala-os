@@ -15,8 +15,12 @@
 //!   (`\\.\PhysicalDrive<n>`); `only-empty` is the one disk without
 //!   partitions (refused when none is, or more than one); `first-at-least
 //!   <N> GiB` is the lowest-numbered disk of at least N GiB.
-//! - `erase` (required): `yes`, the erasure confirmed. Anything else is
-//!   refused: nothing is erased without it.
+//! - `erase`: `yes`, the erasure confirmed: gala takes the whole disk.
+//! - `free-space`: `yes` (the disk's largest free run) or `at <N> MiB`
+//!   (the free space from N MiB): gala goes into the disk's free space,
+//!   every partition on it and its data kept (`install::Mode::FreeSpace`).
+//!   One of `erase = yes` and `free-space` is required, not both: nothing
+//!   is written without one.
 //! - `reboot` (optional, `no` by default): `yes` restarts the machine
 //!   once the install is done, so it boots from the disk.
 //!
@@ -25,10 +29,13 @@
 //! `=` refuses the whole file (with its line): an answer file that
 //! erases a disk is read strictly.
 //!
-//! The disk the rule picks must be empty: a disk holding gala's C: (the
-//! machine may run from it) or any partition (someone's data) is refused,
-//! never erased. A rule that matches no disk, or (`only-empty`) more than
-//! one, is refused too. Refusals name the rule and the disks.
+//! With `erase = yes` the disk the rule picks must be empty: a disk
+//! holding gala's C: (the machine may run from it) or any partition
+//! (someone's data) is refused, never erased. With `free-space` a disk
+//! with partitions is what is expected (they are kept); one holding
+//! gala's C: is refused, and so is `only-empty` (an empty disk has
+//! nothing to keep). A rule that matches no disk, or (`only-empty`) more
+//! than one, is refused too. Refusals name the rule and the disks.
 
 use alloc::format;
 use alloc::string::String;
@@ -36,7 +43,7 @@ use alloc::vec::Vec;
 
 use crate::disks::Disk;
 use crate::install::{
-    self, EXIT_ADMIN, EXIT_FAILED, Failure, Installed, Platform, Progress, State, Step,
+    self, EXIT_ADMIN, EXIT_FAILED, Failure, Installed, MIB, Mode, Platform, Progress, State, Step,
 };
 
 /// The answer file's name: on the boot medium (a boot module of the
@@ -75,18 +82,43 @@ impl core::fmt::Display for Rule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub rule: Rule,
+    /// `erase = yes`, or `free-space`.
+    pub mode: Mode,
     pub reboot: bool,
 }
 
 impl core::fmt::Display for Answer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}, erase = yes, reboot = {}", self.rule, if self.reboot { "yes" } else { "no" })
+        let reboot = if self.reboot { "yes" } else { "no" };
+        match self.mode {
+            Mode::Erase => write!(f, "{}, erase = yes, reboot = {reboot}", self.rule),
+            Mode::FreeSpace(None) => {
+                write!(f, "{}, free-space = yes, reboot = {reboot}", self.rule)
+            }
+            Mode::FreeSpace(Some(at)) => {
+                write!(f, "{}, free-space = at {} MiB, reboot = {reboot}", self.rule, at / MIB)
+            }
+        }
     }
+}
+
+/// `free-space`'s value: `yes`, or `at <N> MiB`.
+fn parse_free(value: &str) -> Option<Option<u64>> {
+    if value.eq_ignore_ascii_case("yes") {
+        return Some(None);
+    }
+    let mut words = value.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("at") {
+        return None;
+    }
+    let mib: u64 = words.next()?.parse().ok().filter(|&m| m < 1 << 40)?;
+    let unit = words.next()?;
+    (unit.eq_ignore_ascii_case("MiB") && words.next().is_none()).then_some(Some(mib * MIB))
 }
 
 /// Reads an answer file's text: the answer, or why it is refused.
 pub fn parse(text: &str) -> Result<Answer, String> {
-    let (mut rule, mut erase, mut reboot) = (None, None, None);
+    let (mut rule, mut erase, mut reboot, mut free) = (None, None, None, None);
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
         let n = i + 1;
@@ -116,6 +148,14 @@ pub fn parse(text: &str) -> Result<Answer, String> {
                 }
                 erase = Some(value.eq_ignore_ascii_case("yes"));
             }
+            "free-space" => {
+                if free.is_some() {
+                    return Err(twice());
+                }
+                free = Some(parse_free(value).ok_or_else(|| {
+                    format!("line {n}: free-space = {value}: not yes or `at <N> MiB`")
+                })?);
+            }
             "reboot" => {
                 if reboot.is_some() {
                     return Err(twice());
@@ -129,12 +169,28 @@ pub fn parse(text: &str) -> Result<Answer, String> {
         }
     }
     let rule = rule.ok_or_else(|| String::from("no `disk =` line: which disk is not said"))?;
-    if erase != Some(true) {
+    let mode = match (erase, free) {
+        (Some(true), Some(_)) => {
+            return Err(String::from(
+                "both `erase = yes` and `free-space`: say one (the whole disk, or its free space)",
+            ));
+        }
+        (_, Some(at)) => Mode::FreeSpace(at),
+        (Some(true), None) => Mode::Erase,
+        _ => {
+            return Err(String::from(
+                "the erasure is not confirmed (`erase = yes`) and no `free-space` is given: \
+                 nothing is written",
+            ));
+        }
+    };
+    if mode != Mode::Erase && rule == Rule::OnlyEmpty {
         return Err(String::from(
-            "the erasure is not confirmed (`erase = yes`): nothing is erased",
+            "`free-space` with `disk = only-empty`: an empty disk has no partitions to keep \
+             (say `erase = yes`)",
         ));
     }
-    Ok(Answer { rule, reboot: reboot.unwrap_or(false) })
+    Ok(Answer { rule, mode, reboot: reboot.unwrap_or(false) })
 }
 
 fn yes_no(value: &str) -> Option<bool> {
@@ -188,9 +244,10 @@ fn what(d: &Disk) -> String {
     }
 }
 
-/// The disk `rule` picks among `disks`, or why none is: it matches no
-/// disk, more than one, or one that is not empty (gala's C:, or data).
-pub fn choose(rule: Rule, disks: &[Disk]) -> Result<u32, String> {
+/// The disk `rule` picks among `disks` for an install of `mode`, or why
+/// none is: it matches no disk, more than one, or one that holds gala's
+/// C:, or (erasing) one that holds data.
+pub fn choose(rule: Rule, mode: Mode, disks: &[Disk]) -> Result<u32, String> {
     let chosen = match rule {
         Rule::Number(n) => disks.iter().find(|d| d.n == n),
         Rule::FirstAtLeast(gib) => disks.iter().find(|d| d.bytes >= gib * GIB),
@@ -212,12 +269,13 @@ pub fn choose(rule: Rule, disks: &[Disk]) -> Result<u32, String> {
         return Err(format!("{rule} matches no disk; {}", listed(disks)));
     };
     if d.gala_c {
+        let not = if mode == Mode::Erase { "not erased" } else { "nothing written" };
         return Err(format!(
-            "{rule} picks disk {}, which holds gala's C: (this machine may run from it): not erased",
+            "{rule} picks disk {}, which holds gala's C: (this machine may run from it): {not}",
             d.n
         ));
     }
-    if d.partitions > 0 {
+    if d.partitions > 0 && mode == Mode::Erase {
         return Err(format!(
             "{rule} picks disk {}, which holds data ({} partition{}): an answer file installs \
              only onto an empty disk",
@@ -238,7 +296,8 @@ pub struct Unattended {
 
 /// The unattended install: reads the answer file at `path`, lists the
 /// disks, lets the answer file's rule pick one, reads the release at
-/// `release`, installs onto the disk and, with `reboot = yes`, restarts the machine
+/// `release`, installs onto the disk (all of it, or into its free space)
+/// and, with `reboot = yes`, restarts the machine
 /// ([`Platform::restart`]; on gala it does not come back). Every step is
 /// reported to `front` and to the system, as a front end's questions
 /// would be: `Step::Answer` for the file and for a refusal,
@@ -260,7 +319,7 @@ pub fn run<P: Platform>(
     for d in &disks {
         say(p, front, Step::Disks, State::Noted, Some(d.n), 0, &d.line());
     }
-    let disk = match choose(answer.rule, &disks) {
+    let disk = match choose(answer.rule, answer.mode, &disks) {
         Ok(n) => n,
         Err(why) => {
             let message = format!("refused: {why}");
@@ -269,12 +328,22 @@ pub fn run<P: Platform>(
         }
     };
     if let Some(d) = disks.iter().find(|d| d.n == disk) {
-        let text =
-            format!("{}: confirmed by the answer file ({})", install::confirm_text(d), answer.rule);
+        // Erasing, the rule alone (the erasure is what is confirmed);
+        // into free space, the rule and where.
+        let how = match answer.mode {
+            Mode::Erase => String::new(),
+            Mode::FreeSpace(None) => String::from(", free-space = yes"),
+            Mode::FreeSpace(Some(at)) => format!(", free-space = at {} MiB", at / MIB),
+        };
+        let text = format!(
+            "{}: confirmed by the answer file ({}{how})",
+            install::confirm_text(d, answer.mode),
+            answer.rule
+        );
         say(p, front, Step::Confirm, State::Noted, Some(disk), 0, &text);
     }
     let tar = install::read_release(p, release, front)?;
-    let installed = install::install(p, disk, &tar, front)?;
+    let installed = install::install(p, disk, &tar, answer.mode, front)?;
     if answer.reboot {
         let text = format!("restarting the machine to boot from disk {disk}");
         say(p, front, Step::Reboot, State::Started, Some(disk), 0, &text);
@@ -349,19 +418,28 @@ mod tests {
     use std::vec;
 
     fn disk(n: u32, mib: u64, partitions: u32, gala_c: bool) -> Disk {
-        Disk { n, bytes: mib * MIB, partitions, gala_c, model: String::new() }
+        Disk { n, bytes: mib * MIB, partitions, gala_c, model: String::new(), layout: None }
     }
 
     #[test]
     fn an_answer_file_is_read() {
         let text = "# gala\n\ndisk = only-empty\nerase = yes\nreboot = yes\n";
-        assert_eq!(parse(text), Ok(Answer { rule: Rule::OnlyEmpty, reboot: true }));
+        assert_eq!(
+            parse(text),
+            Ok(Answer { rule: Rule::OnlyEmpty, mode: Mode::Erase, reboot: true })
+        );
         // Values in any case, spaces around `=` or none, CRLF lines, no
         // reboot line (no restart).
         let text = "disk=2\r\nerase = YES\r\n";
-        assert_eq!(parse(text), Ok(Answer { rule: Rule::Number(2), reboot: false }));
+        assert_eq!(
+            parse(text),
+            Ok(Answer { rule: Rule::Number(2), mode: Mode::Erase, reboot: false })
+        );
         let text = "disk = first-at-least 64 GiB\nerase = yes\nreboot = no";
-        assert_eq!(parse(text), Ok(Answer { rule: Rule::FirstAtLeast(64), reboot: false }));
+        assert_eq!(
+            parse(text),
+            Ok(Answer { rule: Rule::FirstAtLeast(64), mode: Mode::Erase, reboot: false })
+        );
         assert_eq!(
             parse(text).unwrap().to_string(),
             "disk = first-at-least 64 GiB, erase = yes, reboot = no"
@@ -371,14 +449,10 @@ mod tests {
     #[test]
     fn a_wrong_answer_file_is_refused_with_its_line() {
         let refused = |text: &str| parse(text).unwrap_err();
-        assert_eq!(
-            refused("disk = 0\n"),
-            "the erasure is not confirmed (`erase = yes`): nothing is erased"
-        );
-        assert_eq!(
-            refused("disk = 0\nerase = no\n"),
-            "the erasure is not confirmed (`erase = yes`): nothing is erased"
-        );
+        let unconfirmed = "the erasure is not confirmed (`erase = yes`) and no `free-space` is \
+                           given: nothing is written";
+        assert_eq!(refused("disk = 0\n"), unconfirmed);
+        assert_eq!(refused("disk = 0\nerase = no\n"), unconfirmed);
         assert_eq!(refused("erase = yes\n"), "no `disk =` line: which disk is not said");
         assert_eq!(refused("disk = 0\ndisk = 1\nerase = yes"), "line 2: `disk` a second time");
         assert_eq!(
@@ -410,19 +484,19 @@ mod tests {
     #[test]
     fn a_number_picks_that_disk_if_it_is_empty() {
         let disks = [disk(0, 512, 0, false), disk(1, 1024, 2, false), disk(2, 1024, 2, true)];
-        assert_eq!(choose(Rule::Number(0), &disks), Ok(0));
+        assert_eq!(choose(Rule::Number(0), Mode::Erase, &disks), Ok(0));
         assert_eq!(
-            choose(Rule::Number(3), &disks).unwrap_err(),
+            choose(Rule::Number(3), Mode::Erase, &disks).unwrap_err(),
             "disk = 3 matches no disk; the disks: disk 0 (512 MiB, empty); disk 1 (1024 MiB, 2 \
              partitions); disk 2 (1024 MiB, gala's C:)"
         );
         assert_eq!(
-            choose(Rule::Number(1), &disks).unwrap_err(),
+            choose(Rule::Number(1), Mode::Erase, &disks).unwrap_err(),
             "disk = 1 picks disk 1, which holds data (2 partitions): an answer file installs \
              only onto an empty disk"
         );
         assert_eq!(
-            choose(Rule::Number(2), &disks).unwrap_err(),
+            choose(Rule::Number(2), Mode::Erase, &disks).unwrap_err(),
             "disk = 2 picks disk 2, which holds gala's C: (this machine may run from it): not \
              erased"
         );
@@ -431,21 +505,21 @@ mod tests {
     #[test]
     fn only_empty_needs_exactly_one_empty_disk() {
         let one = [disk(0, 4096, 1, false), disk(1, 512, 0, false)];
-        assert_eq!(choose(Rule::OnlyEmpty, &one), Ok(1));
+        assert_eq!(choose(Rule::OnlyEmpty, Mode::Erase, &one), Ok(1));
         let two = [disk(0, 512, 0, false), disk(1, 512, 0, false), disk(2, 512, 3, false)];
         assert_eq!(
-            choose(Rule::OnlyEmpty, &two).unwrap_err(),
+            choose(Rule::OnlyEmpty, Mode::Erase, &two).unwrap_err(),
             "disk = only-empty matches 2 disks (0, 1): it must pick one; the disks: disk 0 (512 \
              MiB, empty); disk 1 (512 MiB, empty); disk 2 (512 MiB, 3 partitions)"
         );
         let none = [disk(0, 512, 2, true), disk(1, 512, 1, false)];
         assert!(
-            choose(Rule::OnlyEmpty, &none)
+            choose(Rule::OnlyEmpty, Mode::Erase, &none)
                 .unwrap_err()
                 .starts_with("disk = only-empty matches no disk; ")
         );
         assert_eq!(
-            choose(Rule::OnlyEmpty, &[]).unwrap_err(),
+            choose(Rule::OnlyEmpty, Mode::Erase, &[]).unwrap_err(),
             "disk = only-empty matches no disk; this machine has no disk"
         );
     }
@@ -454,17 +528,17 @@ mod tests {
     fn first_at_least_takes_the_first_big_enough_and_never_skips_a_full_one() {
         let disks =
             [disk(0, 512, 0, false), disk(1, 64 << 10, 0, false), disk(2, 128 << 10, 0, false)];
-        assert_eq!(choose(Rule::FirstAtLeast(64), &disks), Ok(1));
-        assert_eq!(choose(Rule::FirstAtLeast(100), &disks), Ok(2));
+        assert_eq!(choose(Rule::FirstAtLeast(64), Mode::Erase, &disks), Ok(1));
+        assert_eq!(choose(Rule::FirstAtLeast(100), Mode::Erase, &disks), Ok(2));
         assert!(
-            choose(Rule::FirstAtLeast(200), &disks)
+            choose(Rule::FirstAtLeast(200), Mode::Erase, &disks)
                 .unwrap_err()
                 .starts_with("disk = first-at-least 200 GiB matches no disk; ")
         );
         // The first big enough holds data: refused, not the next one taken.
         let disks = [disk(0, 256 << 10, 3, false), disk(1, 256 << 10, 0, false)];
         assert_eq!(
-            choose(Rule::FirstAtLeast(64), &disks).unwrap_err(),
+            choose(Rule::FirstAtLeast(64), Mode::Erase, &disks).unwrap_err(),
             "disk = first-at-least 64 GiB picks disk 0, which holds data (3 partitions): an \
              answer file installs only onto an empty disk"
         );
@@ -546,7 +620,10 @@ mod tests {
         );
         assert_eq!(heard.last().unwrap(), "Answer Failed");
         assert_eq!(f.notes.last().unwrap(), &std::format!("Answer Failed {}", failure.message));
-        assert!(f.layout_set.is_none() && f.esp.is_empty() && f.restarts == 0, "nothing written");
+        assert!(
+            f.layout_set.is_none() && f.written.is_empty() && f.restarts == 0,
+            "nothing written"
+        );
         assert!(!f.calls.contains(&crate::install::IOCTL_DISK_CREATE_DISK));
 
         // Two empty disks: ambiguous.
@@ -582,5 +659,72 @@ mod tests {
         );
         // The install itself was done.
         assert!(f.layout_set.is_some());
+    }
+
+    #[test]
+    fn free_space_is_an_answer_too() {
+        let text = "disk = 0\nfree-space = yes\nreboot = yes\n";
+        let a = parse(text).unwrap();
+        assert_eq!(a, Answer { rule: Rule::Number(0), mode: Mode::FreeSpace(None), reboot: true });
+        assert_eq!(a.to_string(), "disk = 0, free-space = yes, reboot = yes");
+        let a = parse("disk = first-at-least 1 GiB\nfree-space = at 300 MiB").unwrap();
+        assert_eq!(a.mode, Mode::FreeSpace(Some(300 << 20)));
+        assert_eq!(
+            a.to_string(),
+            "disk = first-at-least 1 GiB, free-space = at 300 MiB, reboot = no"
+        );
+        let refused = |text: &str| parse(text).unwrap_err();
+        assert_eq!(
+            refused("disk = 0\nerase = yes\nfree-space = yes"),
+            "both `erase = yes` and `free-space`: say one (the whole disk, or its free space)"
+        );
+        assert_eq!(
+            refused("disk = 0\nfree-space = no"),
+            "line 2: free-space = no: not yes or `at <N> MiB`"
+        );
+        assert_eq!(
+            refused("disk = 0\nfree-space = at 300"),
+            "line 2: free-space = at 300: not yes or `at <N> MiB`"
+        );
+        assert_eq!(
+            refused("disk = only-empty\nfree-space = yes"),
+            "`free-space` with `disk = only-empty`: an empty disk has no partitions to keep (say \
+             `erase = yes`)"
+        );
+        // A disk with partitions is what it takes; gala's C: never.
+        let disks = [disk(0, 1024, 2, false), disk(1, 1024, 2, true)];
+        assert_eq!(choose(Rule::Number(0), Mode::FreeSpace(None), &disks), Ok(0));
+        assert_eq!(
+            choose(Rule::Number(1), Mode::FreeSpace(None), &disks).unwrap_err(),
+            "disk = 1 picks disk 1, which holds gala's C: (this machine may run from it): \
+             nothing written"
+        );
+    }
+
+    #[test]
+    fn an_unattended_install_into_free_space_keeps_the_partitions() {
+        let mut f = machine("disk = 0\nfree-space = yes\nreboot = yes\n");
+        let data = [0xa2u8; 16];
+        f.layouts.insert(0, crate::layout::tests::gpt(512, &[(data, 1, 32)]));
+        let (result, heard) = unattended(&mut f);
+        let done = result.unwrap();
+        assert_eq!((done.installed.esp, done.installed.c, done.installed.boots), (2, 3, true));
+        assert_eq!(heard.last().unwrap(), "Reboot Started");
+        assert_eq!(
+            f.notes[3],
+            "Confirm Noted disk 0 (512 MiB): gala's EFI system partition (256 MiB) and C: (222 \
+             MiB) into the free space at 33 MiB; the 1 partition there is kept: confirmed by the \
+             answer file (disk = 0, free-space = yes)"
+        );
+        assert_eq!(f.restarts, 1);
+        // An MBR disk: the install refuses, nothing written, no restart.
+        let mut f = machine("disk = 0\nfree-space = yes\nreboot = yes\n");
+        let mut mbr = crate::layout::tests::gpt(512, &[(data, 1, 32)]);
+        mbr[0..4].copy_from_slice(&0u32.to_le_bytes());
+        f.layouts.insert(0, mbr);
+        let failure = unattended(&mut f).0.unwrap_err();
+        assert_eq!(failure.step, Step::Partition);
+        assert!(failure.message.starts_with("disk 0 has an MBR partition table"));
+        assert!(f.layout_set.is_none() && f.written.is_empty() && f.restarts == 0);
     }
 }
