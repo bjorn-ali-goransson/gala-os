@@ -18496,6 +18496,19 @@ fn machine_of(name: &str) -> u8 {
     }
 }
 
+/// Whether scenario `name`'s machine is given devices of its own by
+/// name (a network card: CARD_SCENARIOS, USB_NET_SCENARIOS,
+/// DHCP_SCENARIOS, TWO_NIC_SCENARIOS) or has them acted on during its
+/// run (LINK_STEPS: a link taken down, a card unplugged). A shared VM is
+/// set up as its group's, so such a scenario would find no card of its
+/// own, or act on another program's.
+fn own_devices(name: &str) -> bool {
+    [CARD_SCENARIOS, USB_NET_SCENARIOS, DHCP_SCENARIOS, TWO_NIC_SCENARIOS]
+        .iter()
+        .any(|list| list.contains(&name))
+        || LINK_STEPS.iter().any(|(n, _)| *n == name)
+}
+
 /// `(program file, args)` if the scenario can share a VM: it only runs one
 /// program (no other kernel flags), expects success, boots by BIOS (or is
 /// the aarch64 kernel's: those share VMs of their own), and
@@ -18516,6 +18529,7 @@ fn batchable(s: &Scenario) -> Option<(&'static str, &'static str)> {
         // (in a batch it would take no snapshot and run none of its
         // resumes, and still pass).
         || SNAPSHOT_SCENARIOS.iter().any(|p| p.name == s.name)
+        || own_devices(s.name)
     {
         return None;
     }
@@ -32490,6 +32504,20 @@ mod snapshot_scenarios {
             .filter(|s| s.name == "hotswap_machine" || s.name == "khotswap_both")
             .collect();
         assert_eq!(plan_vms(&pair).len(), 2);
+    }
+
+    /// A scenario given devices of its own, or whose run acts on them
+    /// through the monitor, boots alone (`own_devices`): static_link_test,
+    /// whose command line is only `run=`, was batched with iphlpapi_test
+    /// and found no card of its own.
+    #[test]
+    fn scenarios_with_their_own_devices_are_never_batched() {
+        let lists = [CARD_SCENARIOS, USB_NET_SCENARIOS, DHCP_SCENARIOS, TWO_NIC_SCENARIOS];
+        let names = lists.iter().flat_map(|l| l.iter().copied());
+        for name in names.chain(LINK_STEPS.iter().map(|(n, _)| *n)) {
+            let Some(s) = scenarios().iter().find(|s| s.name == name) else { continue };
+            assert_eq!(batchable(s), None, "{name} would be batched");
+        }
     }
 }
 
