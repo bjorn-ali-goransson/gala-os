@@ -8765,6 +8765,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // refused" says the body is unwritten and the asker was
             // told the name is absent, which is the work.
             r#"ledger: {"service":"testdll.dll!gala_no_body","what":"stub refused""#,
+            // A thread kept waiting for the loader lock a second says
+            // whose it is, and how long it waited once it has it.
+            r#"ledger: {"service":"ntdll.dll!loader lock(held by another thread)","what":"waited""#,
+            r#"ledger: {"service":"ntdll.dll!loader lock(waited for it)","what":"waited""#,
             "loader_test: ok",
             "exited with status 0x00000000",
         ],

@@ -689,7 +689,11 @@ took.
   saying whether the thread waited for it, found another thread
   holding it, or re-entered it -- `user/gala_lock`, what a DLL writes
   down instead of spinning silently, and the row that would have
-  named the holder of the trace lock Word's main thread hung in),
+  named the holder of the trace lock Word's main thread hung in; ntdll's
+  loader lock, which programs can hold through LdrLockLoaderLock,
+  writes `ntdll.dll!loader lock(held by another thread)` with the
+  holder's thread id after a second's wait and `ntdll.dll!loader
+  lock(waited for it)` with the milliseconds once it is taken),
   `handled` (not a gap either: an exception the program's own handlers
   took and carried on past, named by the place it was raised at --
   `<module>+<offset>: handled throw of <type>`, or `handled exception

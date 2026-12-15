@@ -6223,7 +6223,29 @@ reads like a gap in the DLL and not a gap in the list.
   handler reads it from a crashed process (`loader_test`).
 - **The loader lock** is laid out as an RTL_CRITICAL_SECTION
   (`LOADER_LOCK`, owner at +0x10) and PEB.LoaderLock (+0x110) points at
-  it (Crashpad's IsThreadInLoaderLock reads it).
+  it (Crashpad's IsThreadInLoaderLock reads it). It is recursive, and
+  the one lock under which PEB.Ldr's lists, the module table, the DLL
+  directories and the unload trace change. Programs take it through
+  LdrLockLoaderLock(Flags, Disposition, Cookie) and let go of it with
+  LdrUnlockLoaderLock(Flags, Cookie) -- what anything walking PEB.Ldr
+  while another thread may load a DLL must do. TRY_ONLY answers
+  LOCK_NOT_ACQUIRED (STATUS_SUCCESS, no cookie) when another thread
+  holds it; RAISE_ON_ERRORS raises an error as a noncontinuable
+  exception instead of returning it; the argument checks are those
+  Wine's test records for Windows (an unknown flag
+  STATUS_INVALID_PARAMETER_1, TRY_ONLY without a Disposition _2, no
+  Cookie _3, outputs zeroed first). A cookie is gala's own: the thread
+  id's low 12 bits at bit 16 and a take number (never 0) below.
+  LdrUnlockLoaderLock refuses with STATUS_INVALID_PARAMETER_2 a cookie
+  that is not the calling thread's or comes while it holds nothing, and
+  lets nothing go; a zero cookie (a TRY_ONLY take that failed) is
+  nothing to do (`loader_test`). Since a program can now hold it for as
+  long as it likes, a waiter that has waited a second writes a `waited`
+  row naming the holder (`ntdll.dll!loader lock(held by another
+  thread)`, detail the thread id) and, once it has the lock,
+  `ntdll.dll!loader lock(waited for it)` with the milliseconds.
+  Limit: a thread that ends holding it is not noticed; the waiters'
+  row names a thread that is gone.
 - **PE32 images** load as a module only if they are IL-only .NET
   assemblies (CLI header flag COMIMAGE_FLAGS_ILONLY), as on 64-bit
   Windows: mapped, with no imports bound, no TLS and no entry point

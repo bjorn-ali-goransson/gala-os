@@ -727,6 +727,16 @@ boot-test <name>`, see "Pending scenarios" below):
   tests named in the commits (`kernel32_py_test`, `winsock_test`,
   `pipe_test`, `loader_test`, `kernel32_file_test`, `cert_test`, ...)
   and ARCHITECTURE.
+- The loader lock for programs: LdrLockLoaderLock and
+  LdrUnlockLoaderLock (nesting, TRY_ONLY, RAISE_ON_ERRORS, cookies),
+  over the lock gala's loader changes PEB.Ldr's lists under, with a
+  `waited` ledger row naming a holder that keeps it a second
+  (`loader_test`). `loader_test`'s own walk of PEB.Ldr now holds it:
+  without it the test ended 0xc0000005 on about one Windows run in ten
+  (Windows' loader threads change the lists under the lock; WORKFLOW
+  "Before committing"). A 0xc0000005 from it in the windows job again
+  means that reading was incomplete; its `faults.md` line is where to
+  start.
 - Git Bash (PortableGit 2.47.1): **parked**; msys-2.0.dll loads and
   bash gets past its startup deadlock, then dies with an access
   violation at address 0 after looking up kernelbase's VirtualAlloc2
@@ -9887,26 +9897,6 @@ Each entry: what, why it matters, the structural fix, the owning item.
   choice and the fallback goes. Item PK.
 
 ### Defects known, not yet fixed
-- **`loader_test` ends 0xc0000005 on about one Windows run in ten**
-  (open): it passed CI's real-Windows runner on the commits before and
-  after, and that job's own fault step could not make it happen again
-  in eight runs under a debugger, on both the runs it failed in. It
-  stops 22 ms in, right after the one load the test means to fail -- a
-  DLL importing an ordinal `testdll.dll` does not export, refused with
-  STATUS_ORDINAL_NOT_FOUND. The first reading of it, that the refused
-  load drops a mapping the caller still holds an address into, is
-  measured and wrong: on Windows that load fails with
-  ERROR_ORDINAL_NOT_FOUND and leaves `testdll.dll` mapped at the same
-  base, with the same protection, and its exported counter reads back
-  unchanged. What runs next is the reading that fits: `check_ldr` walks
-  the loader's three module lists out of the PEB and dereferences each
-  entry's name, and it takes no loader lock. A list another thread is
-  changing -- and the refused load itself puts an entry in and takes it
-  out -- is then read while it changes, which faults only when the freed
-  entry's pages are reused in time, and a debugger that holds freed
-  blocks is exactly where that does not happen. Structural fix: the walk
-  takes the loader lock (`LdrLockLoaderLock`) or copies the lists under
-  it and checks the copy; gala serves the lock either way. Item P1.
 - **`isa_test`'s boot scenario fails under TCG** (open): its case
   `addsd SNaN+QNaN` (an SNaN first operand, a QNaN second) gets the
   second operand's QNaN from QEMU 11.1.3's TCG, where the processor

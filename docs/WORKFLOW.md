@@ -162,15 +162,14 @@ page measures the same bytes.
     sampled a few more times, at most eight runs or 30 seconds, so that
     an intermittent one still leaves an address; the line says which
     attempt it took, and a program that never faults in those runs says
-    so with how many there were. `loader_test` is the one known to do
-    this -- exit 0xc0000005 on one run of the job and 0 on the next, on
-    the same commit, 300 runs on the development machine's Windows
-    without a fault, and no address from either occurrence, which is
-    what the sampling is there to end. Until a run catches it, its
-    failure is read as the runner's, not the commit's: compare the two
-    reports program by program (`windows.json` in each artifact), and a
-    change that touches none of the files the program loads has not
-    caused it.
+    so with how many there were. An intermittent fault is a race in
+    the test or the system, not the runner's weather: compare the two
+    reports program by program (`windows.json` in each artifact), then
+    look for what the program reads that another thread may change.
+    `loader_test` ended 0xc0000005 on one run in ten while it walked
+    PEB.Ldr's lists without the loader lock, which Windows' loader
+    threads change them under; a test that reads the loader's lists
+    takes the lock (LdrLockLoaderLock) for the walk.
     When that failure line is all you have, do not wait out another
     run: the programs in `user/bin` are ordinary Windows .exe files, so
     the one that failed runs on the development machine's own Windows
