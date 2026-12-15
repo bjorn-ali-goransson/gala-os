@@ -50,7 +50,10 @@ impl Card {
     }
 }
 
-/// The USB Ethernet adapter, as the stack sees it.
+/// The USB Ethernet adapter, as the stack sees it: the frames and the
+/// link go to whichever adapter `usb` has in use; the stack follows
+/// which one that is (`usb::net_adapter`'s id) and adopts each new one
+/// (`tcp::Stack::tend_card`).
 pub struct UsbNet {
     pub mac: [u8; 6],
 }

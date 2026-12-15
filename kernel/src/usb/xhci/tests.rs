@@ -130,11 +130,15 @@ struct Model {
     ev_size: usize,
     ev_enq: usize,
     ev_pcs: u32,
-    next_slot: u8,
+    /// The slots enabled (bit per slot).
+    enabled: u32,
     devices: Vec<FakeDevice>,
     /// Command types run, in order.
     commands: Vec<u32>,
     legacy: Option<Legacy>,
+    /// Interrupt transfers completed (port, data) when the next Enable
+    /// Slot runs: reports that come while a device is set up.
+    inject: Vec<(u8, Vec<u8>)>,
 }
 
 /// The USB Legacy Support capability and the firmware behind it.
@@ -206,6 +210,35 @@ impl Model {
         self.devices.iter_mut().find(|d| d.slot == slot).expect("no device on the slot")
     }
 
+    /// A Port Status Change event for `port`, if the controller runs.
+    fn port_event(&mut self, phys: &Shared, port: u8) {
+        if self.usbcmd & CMD_RS != 0 {
+            self.event(phys, [u32::from(port) << 24, 0, 1 << 24, TRB_PORT_STATUS_CHANGE << 10]);
+        }
+    }
+
+    /// The device on `port` completes its oldest interrupt transfer with
+    /// `data` (or fails it with `cc`).
+    fn complete(&mut self, phys: &Shared, port: u8, data: &[u8], cc: u32) {
+        let d = self.devices.iter_mut().find(|d| d.port == port && d.connected).unwrap();
+        let (at, trb) = d.intr.next(phys).expect("no interrupt transfer queued");
+        assert_eq!(trb_type(&trb), TRB_NORMAL);
+        let len = (trb[2] & 0x1ffff) as usize;
+        let n = data.len().min(len);
+        phys.borrow_mut().write(param(&trb), &data[..n]);
+        let cc = if cc == 1 && n < len { 13 } else { cc };
+        let (slot, dci) = (d.slot, d.dci);
+        self.event(
+            phys,
+            [
+                at as u32,
+                (at >> 32) as u32,
+                cc << 24 | (len - n) as u32,
+                TRB_TRANSFER_EVENT << 10 | u32::from(dci) << 16 | u32::from(slot) << 24,
+            ],
+        );
+    }
+
     fn commands(&mut self, phys: &Shared) {
         while let Some((at, trb)) = self.cmd.next(phys) {
             let t = trb_type(&trb);
@@ -215,12 +248,30 @@ impl Model {
             let read = |o: u64| phys.borrow_mut().read32(input + o);
             let cc = match t {
                 TRB_ENABLE_SLOT => {
-                    self.next_slot += 1;
-                    slot = self.next_slot;
+                    for (port, data) in core::mem::take(&mut self.inject) {
+                        self.complete(phys, port, &data, 1);
+                    }
+                    // The lowest slot free.
+                    match (1..=self.config as u8).find(|s| self.enabled & 1 << s == 0) {
+                        Some(s) => {
+                            self.enabled |= 1 << s;
+                            slot = s;
+                            1
+                        }
+                        None => 9, // no slots available
+                    }
+                }
+                TRB_DISABLE_SLOT => {
+                    assert_ne!(self.enabled & 1 << slot, 0, "slot {slot} disabled twice");
+                    self.enabled &= !(1 << slot);
+                    if let Some(d) = self.devices.iter_mut().find(|d| d.slot == slot) {
+                        d.slot = 0;
+                    }
                     1
                 }
                 TRB_ADDRESS_DEVICE => {
                     assert_eq!(read(4), 0b11, "address: add flags");
+                    assert_ne!(self.enabled & 1 << slot, 0, "address of slot {slot}, not enabled");
                     let port = (read(32 + 4) >> 16 & 0xff) as u8;
                     let deq = u64::from(read(64 + 8)) | u64::from(read(64 + 12)) << 32;
                     let mps0 = read(64 + 4) >> 16;
@@ -229,7 +280,7 @@ impl Model {
                     let d = self
                         .devices
                         .iter_mut()
-                        .find(|d| d.port == port)
+                        .find(|d| d.port == port && d.connected)
                         .expect("no device on the port");
                     d.slot = slot;
                     d.ep0 = Cursor::from(deq);
@@ -441,6 +492,12 @@ impl FakeDevice {
         }
     }
 
+    /// The same device on another port.
+    fn on(mut self, port: u8) -> Self {
+        self.port = port;
+        self
+    }
+
     /// An adapter's configurations: the first a vendor's (RNDIS-like,
     /// which gala leaves alone), the second the CDC one.
     fn net_config(model: cdc::Model, index: u16) -> Vec<u8> {
@@ -639,11 +696,13 @@ impl Platform for Fake {
             o if o == OP + DCBAAP => set_lo(&mut m.dcbaap, value),
             o if o == OP + DCBAAP + 4 => set_hi(&mut m.dcbaap, value),
             o if (OP + PORTSC..OP + PORTSC + 0x40).contains(&o) && o % 0x10 == 0 => {
-                let r = &mut m.portsc[(o - OP - PORTSC) / 0x10];
+                let i = (o - OP - PORTSC) / 0x10;
+                let r = &mut m.portsc[i];
                 assert_eq!(value & PORT_PED, 0, "a write of PED disables the port");
                 *r &= !(value & PORT_CHANGES);
                 if value & PORT_PR != 0 && *r & PORT_CCS != 0 {
                     *r |= PORT_PED | PORT_PRC | SPEED_FULL << 10;
+                    m.port_event(&self.phys, i as u8 + 1);
                 }
             }
             o if o == RT + IR0 + ERSTSZ => m.erstsz = value,
@@ -657,6 +716,7 @@ impl Platform for Fake {
             }
             o if (DB + 4..DB + 4 * 33).contains(&o) => {
                 let slot = ((o - DB) / 4) as u8;
+                assert_ne!(m.enabled & 1 << slot, 0, "a doorbell of slot {slot}, not enabled");
                 let net = matches!(m.device(slot).what, What::Net(_));
                 match value {
                     1 => m.control(&self.phys, slot),
@@ -696,24 +756,31 @@ impl Bus {
     /// The device on `port` completes its oldest interrupt transfer with
     /// `data` (or fails it with `cc`).
     fn complete(&self, port: u8, data: &[u8], cc: u32) {
+        self.m.borrow_mut().complete(&self.phys, port, data, cc);
+    }
+
+    /// The device on `port` is unplugged: the port says so (no
+    /// connection, disabled, the connection changed) with an event, as
+    /// QEMU's does; its transfers stay where they are.
+    fn unplug(&self, port: u8) {
         let mut m = self.m.borrow_mut();
-        let d = m.devices.iter_mut().find(|d| d.port == port).unwrap();
-        let (at, trb) = d.intr.next(&self.phys).expect("no interrupt transfer queued");
-        assert_eq!(trb_type(&trb), TRB_NORMAL);
-        let len = (trb[2] & 0x1ffff) as usize;
-        let n = data.len().min(len);
-        self.phys.borrow_mut().write(param(&trb), &data[..n]);
-        let cc = if cc == 1 && n < len { 13 } else { cc };
-        let (slot, dci) = (d.slot, d.dci);
-        m.event(
-            &self.phys,
-            [
-                at as u32,
-                (at >> 32) as u32,
-                cc << 24 | (len - n) as u32,
-                TRB_TRANSFER_EVENT << 10 | u32::from(dci) << 16 | u32::from(slot) << 24,
-            ],
-        );
+        let d = m.devices.iter_mut().find(|d| d.port == port && d.connected).unwrap();
+        d.connected = false;
+        let r = &mut m.portsc[usize::from(port - 1)];
+        *r = *r & !(PORT_CCS | PORT_PED | 0xf << 10) | PORT_CSC;
+        m.port_event(&self.phys, port);
+    }
+
+    /// A device is plugged into `port`: connected, not yet enabled (a
+    /// USB 2 port: it is enabled by a reset).
+    fn plug(&self, device: FakeDevice) {
+        let mut m = self.m.borrow_mut();
+        let port = device.port;
+        m.devices.retain(|d| d.port != port || d.connected || d.slot != 0);
+        m.devices.push(device);
+        let r = &mut m.portsc[usize::from(port - 1)];
+        *r = *r & !PORT_PED | PORT_CCS | PORT_CSC;
+        m.port_event(&self.phys, port);
     }
 
     fn report(&self, port: u8, data: &[u8]) {
@@ -724,7 +791,7 @@ impl Bus {
     /// `data` (or fails it with `cc`).
     fn receive_cc(&self, port: u8, data: &[u8], cc: u32) {
         let mut m = self.m.borrow_mut();
-        let d = m.devices.iter_mut().find(|d| d.port == port).unwrap();
+        let d = m.devices.iter_mut().find(|d| d.port == port && d.connected).unwrap();
         let (at, trb) = d.bulk_in.next(&self.phys).expect("no bulk IN transfer queued");
         assert_eq!(trb_type(&trb), TRB_NORMAL);
         let len = (trb[2] & 0x1ffff) as usize;
@@ -751,7 +818,7 @@ impl Bus {
     /// transfers (and reads those queued meanwhile).
     fn pause_out(&self, port: u8, paused: bool) {
         let mut m = self.m.borrow_mut();
-        let d = m.devices.iter_mut().find(|d| d.port == port).unwrap();
+        let d = m.devices.iter_mut().find(|d| d.port == port && d.connected).unwrap();
         d.out_paused = paused;
         let slot = d.slot;
         if !paused {
@@ -761,7 +828,7 @@ impl Bus {
 
     fn device<T>(&self, port: u8, f: impl FnOnce(&FakeDevice) -> T) -> T {
         let m = self.m.borrow();
-        f(m.devices.iter().find(|d| d.port == port).unwrap())
+        f(m.devices.iter().find(|d| d.port == port && d.connected).unwrap())
     }
 }
 
@@ -1209,4 +1276,203 @@ fn a_failed_notification_transfer_takes_the_link_down() {
     bus.complete(1, &[], 4);
     assert!(!x.net_link_up());
     assert_eq!(x.net_mac(), None);
+}
+
+/// Looks at the ports until `done` says the changes seen are enough (a
+/// device plugged in is set up after its debounce: about 2000 looks at
+/// the model's clock, which moves 50 microseconds a reading).
+fn settle(x: &mut Xhci<Fake>, done: impl Fn(&[Change]) -> bool) -> Vec<Change> {
+    let mut changes = Vec::new();
+    for _ in 0..20_000 {
+        x.service(|c| changes.push(c));
+        if done(&changes) {
+            return changes;
+        }
+    }
+    panic!("the ports did not settle: {changes:?}");
+}
+
+fn attached(changes: &[Change]) -> bool {
+    changes.iter().any(|c| matches!(c, Change::Attached { .. } | Change::Failed { .. }))
+}
+
+#[test]
+fn an_adapter_unplugged_and_plugged_in_again_is_set_up_again() {
+    let (mut x, bus) = start(std::vec![net(cdc::Model::Ecm)]);
+    let first = x.net_adapter().expect("the adapter");
+    assert_eq!((first.id, first.port, first.mac), (1, 1, MAC));
+    // Nothing changed: nothing happens.
+    x.service(|c| panic!("{c:?}"));
+    bus.unplug(1);
+    let changes = settle(&mut x, |c| !c.is_empty());
+    assert_eq!(
+        changes,
+        [Change::Detached {
+            port: 1,
+            id: 1,
+            kind: "CDC-ECM",
+            vendor: 0x1234,
+            product: 0x0003,
+            slot: 1
+        }]
+    );
+    assert!(changes[0].is_net());
+    assert_eq!(x.net_adapter(), None);
+    assert!(!x.net_link_up());
+    assert!(!x.net_send(&frame(60, 1)));
+    assert_eq!(receive(&mut x), None);
+    assert_eq!(bus.m.borrow().commands.last(), Some(&TRB_DISABLE_SLOT));
+    assert_eq!(bus.m.borrow().enabled, 0);
+    assert_eq!(x.ports().next(), Some((1, Port::Empty)));
+    // Back: set up as at boot, on the slot given back, as another device.
+    bus.plug(net(cdc::Model::Ecm));
+    let changes = settle(&mut x, attached);
+    assert!(
+        matches!(changes[..], [Change::Attached { port: 1, id: 2, kind: "CDC-ECM", slot: 1, .. }]),
+        "{changes:?}"
+    );
+    let again = x.net_adapter().expect("the adapter again");
+    assert_eq!((again.id, again.mac), (2, MAC));
+    bus.device(1, |d| {
+        assert_eq!(d.requests, [(0x00, 9, 2), (0x01, 11, 1), (0x21, 0x43, 0x0e)]);
+    });
+    // Frames each way and notifications, as before.
+    let f = frame(70, 3);
+    bus.receive(1, &f);
+    assert_eq!(receive(&mut x), Some(f));
+    assert!(x.net_send(&frame(60, 4)));
+    bus.device(1, |d| assert_eq!(d.sent, [frame(60, 4)]));
+    bus.report(1, &notification(0x00, 0));
+    assert!(!x.net_link_up());
+    assert_eq!((x.stats.attached, x.stats.detached, x.stats.errors, x.strays()), (1, 1, 0, 0));
+}
+
+#[test]
+fn a_device_unplugged_waits_out_no_debounce_and_one_plugged_in_does() {
+    let (mut x, bus) = start(std::vec![FakeDevice::new(What::Keyboard, 1)]);
+    bus.plug(FakeDevice::new(What::Mouse, 2));
+    // Not yet: the connection is debounced before the port is reset.
+    x.service(|c| panic!("{c:?}"));
+    assert_eq!(x.ports().nth(1).map(|p| matches!(p.1, Port::Debounce { .. })), Some(true));
+    let commands = bus.m.borrow().commands.len();
+    // Gone before its debounce ended: never set up.
+    bus.unplug(2);
+    for _ in 0..3000 {
+        x.service(|c| panic!("{c:?}"));
+    }
+    assert_eq!(bus.m.borrow().commands.len(), commands);
+    assert_eq!(x.ports().nth(1), Some((2, Port::Empty)));
+    // Plugged in for good.
+    bus.plug(FakeDevice::new(What::Mouse, 2));
+    let changes = settle(&mut x, attached);
+    assert!(
+        matches!(changes[..], [Change::Attached { port: 2, kind: "mouse", .. }]),
+        "{changes:?}"
+    );
+    assert!(!changes[0].is_net());
+    bus.report(2, &[0b001, 1, 2, 0]);
+    assert_eq!(poll(&mut x), [hid::Event::Pointer { dx: 1, dy: 2, buttons: 1, dz: 0 }]);
+    assert_eq!(x.devices().collect::<Vec<_>>(), [(1, "keyboard"), (2, "mouse")]);
+}
+
+#[test]
+fn a_keyboard_unplugged_lets_go_of_its_keys() {
+    let (mut x, bus) = start(both());
+    bus.report(1, &[0x02, 0, 0x04, 0, 0, 0, 0, 0]);
+    assert_eq!(poll(&mut x).len(), 2);
+    // A report read off the ring and not yet by `poll` is dropped with it.
+    bus.report(1, &[0x02, 0, 0x04, 0x05, 0, 0, 0, 0]);
+    assert!(!x.net_link_up());
+    bus.unplug(1);
+    settle(&mut x, |c| !c.is_empty());
+    let released = poll(&mut x);
+    assert!(released.contains(&hid::Event::Key { usage: 0x04, down: false }), "{released:?}");
+    assert!(released.contains(&hid::Event::Key { usage: 0xe1, down: false }), "{released:?}");
+    assert_eq!(released.len(), 2, "{released:?}");
+    // The mouse goes on; its unplugging lets go of its buttons too.
+    bus.report(2, &[0b001, 0, 0, 0]);
+    assert_eq!(poll(&mut x).len(), 1);
+    bus.unplug(2);
+    settle(&mut x, |c| !c.is_empty());
+    assert_eq!(poll(&mut x), [hid::Event::Pointer { dx: 0, dy: 0, buttons: 0, dz: 0 }]);
+    assert_eq!(x.devices().count(), 0);
+    assert_eq!(x.strays(), 0);
+}
+
+#[test]
+fn reports_that_come_while_a_device_is_set_up_are_kept() {
+    let (mut x, bus) = start(std::vec![FakeDevice::new(What::Keyboard, 1)]);
+    let keys = [0x04u8, 0, 0x05, 0];
+    bus.m.borrow_mut().inject =
+        keys.iter().map(|&k| (1, std::vec![0, 0, k, 0, 0, 0, 0, 0])).collect();
+    bus.plug(net(cdc::Model::Ecm).on(2));
+    settle(&mut x, attached);
+    assert!(bus.m.borrow().inject.is_empty(), "the reports came");
+    let events = poll(&mut x);
+    assert_eq!(
+        events,
+        [
+            hid::Event::Key { usage: 0x04, down: true },
+            hid::Event::Key { usage: 0x04, down: false },
+            hid::Event::Key { usage: 0x05, down: true },
+            hid::Event::Key { usage: 0x05, down: false },
+        ]
+    );
+    assert_eq!(x.strays(), 0);
+    assert_eq!(x.net_adapter().map(|a| (a.id, a.port)), Some((2, 2)));
+}
+
+#[test]
+fn a_device_that_cannot_be_set_up_gives_its_slot_back_and_waits_to_be_unplugged() {
+    let (mut x, bus) = start(std::vec![]);
+    let mut broken = FakeDevice::new(What::Mouse, 1);
+    broken.stalls = true;
+    bus.plug(broken);
+    let changes = settle(&mut x, attached);
+    assert_eq!(changes, [Change::Failed { port: 1 }]);
+    assert_eq!(bus.m.borrow().commands, [TRB_ENABLE_SLOT, TRB_ADDRESS_DEVICE, TRB_DISABLE_SLOT]);
+    assert_eq!(bus.m.borrow().enabled, 0);
+    // Not tried again while it stays.
+    for _ in 0..3000 {
+        x.service(|c| panic!("{c:?}"));
+    }
+    assert_eq!(bus.m.borrow().commands.len(), 3);
+    bus.unplug(1);
+    bus.plug(FakeDevice::new(What::Keyboard, 1));
+    let changes = settle(&mut x, attached);
+    assert!(matches!(changes[..], [Change::Attached { port: 1, kind: "keyboard", slot: 1, .. }]));
+    assert_eq!((x.stats.attached, x.stats.failed), (1, 1));
+}
+
+#[test]
+fn a_device_unplugged_and_plugged_in_between_two_looks_is_another() {
+    let (mut x, bus) = start(std::vec![net(cdc::Model::Ecm)]);
+    bus.unplug(1);
+    bus.plug(net(cdc::Model::Ecm));
+    let changes = settle(&mut x, attached);
+    assert!(
+        matches!(changes[..], [Change::Detached { id: 1, .. }, Change::Attached { id: 2, .. }]),
+        "{changes:?}"
+    );
+    assert_eq!(x.net_adapter().map(|a| a.id), Some(2));
+}
+
+#[test]
+fn transfers_ended_after_an_unplug_are_not_strays() {
+    let (mut x, bus) = start(both());
+    bus.unplug(1);
+    settle(&mut x, |c| !c.is_empty());
+    // The controller ends the keyboard's transfers with an error after
+    // its slot was disabled: dropped, not counted.
+    {
+        let mut m = bus.m.borrow_mut();
+        let d = m.devices.iter_mut().find(|d| d.port == 1).unwrap();
+        let (at, _) = d.intr.next(&bus.phys).unwrap();
+        m.event(
+            &bus.phys,
+            [at as u32, (at >> 32) as u32, 4 << 24, TRB_TRANSFER_EVENT << 10 | 3 << 16 | 1 << 24],
+        );
+    }
+    assert_eq!(poll(&mut x), []);
+    assert_eq!((x.strays(), x.stats.errors, x.event_counts().1), (0, 0, 1));
 }

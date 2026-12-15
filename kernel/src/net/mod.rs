@@ -160,7 +160,8 @@ impl core::fmt::Display for Ip {
     }
 }
 
-/// The machine has a network card (the task manager's network graph).
+/// The machine has a network card (the task manager's network graph); a
+/// USB adapter's while it is plugged in (`tcp::Stack::tend_card`).
 static CARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Whether a network card was found.
@@ -173,10 +174,11 @@ const ECHO_TIMEOUT_NS: u64 = 60_000_000_000;
 
 /// Finds the card (if any: a virtio-net card first, else the USB
 /// adapter `usb::init` set up) and starts the stack and the `net` thread;
-/// `dhcp`: the card's address from DHCP (`net=dhcp`); `carried`: the
+/// `dhcp`: the card's address from DHCP (`net=dhcp`), with these
+/// settings (`dhcp::settings`); `carried`: the
 /// lease the previous kernel held (a kernel handover's LEASE section),
 /// which the DHCP client takes over.
-pub fn init(dhcp: bool, carried: Option<dhcp::Carried>) {
+pub fn init(dhcp: Option<dhcp::Settings>, carried: Option<dhcp::Carried>) {
     let card = match VirtioNet::probe() {
         Ok(dev) => {
             let m = dev.mac;
@@ -193,11 +195,16 @@ pub fn init(dhcp: bool, carried: Option<dhcp::Carried>) {
             None
         }
     };
+    let virtio = card.is_some();
+    // The USB adapter set up at boot, if there is no virtio-net card (one
+    // plugged in later is adopted by the stack: `tcp::Stack::tend_card`).
+    let adapter = if virtio { None } else { crate::usb::net_adapter() };
     let card = card.or_else(|| {
-        let (m, model) = crate::usb::net_mac()?;
+        let a = adapter?;
+        let m = a.mac;
         info!(
             "net: usb {} adapter, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            model.name(),
+            a.model.name(),
             m[0],
             m[1],
             m[2],
@@ -210,17 +217,17 @@ pub fn init(dhcp: bool, carried: Option<dhcp::Carried>) {
     let has_card = card.is_some();
     CARD.store(has_card, core::sync::atomic::Ordering::Relaxed);
     let carried = carried.filter(|c| {
-        if !dhcp {
+        if dhcp.is_none() {
             info!(
                 "net: dhcp: the carried lease {}/{} is not kept (no net=dhcp); the static address",
                 dhcp::Dotted(c.lease.address),
                 c.lease.prefix
             );
         }
-        dhcp
+        dhcp.is_some()
     });
-    match tcp::start(card, dhcp, carried.as_ref()) {
-        Ok(()) if has_card && dhcp => info!("net: link up, the address from DHCP"),
+    match tcp::start(card, adapter.map(|a| a.id), dhcp, carried.as_ref()) {
+        Ok(()) if has_card && dhcp.is_some() => info!("net: link up, the address from DHCP"),
         Ok(()) if has_card => info!("net: link up, {ADDRESS}/{PREFIX}, gateway {GATEWAY}"),
         Ok(()) => {}
         Err(e) => warn!("net: not started ({e:?})"),

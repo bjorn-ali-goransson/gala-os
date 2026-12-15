@@ -112,7 +112,9 @@ pub struct Interface {
 }
 
 /// The loopback interface (always) and the card's, if `ethernet`: index 1
-/// and 2, as Windows numbers loopback 1.
+/// (as Windows numbers loopback), and 2 + the card's number among the
+/// cards seen (`Ethernet::number`: 2 for the first, which a card plugged
+/// in again keeps).
 pub fn interfaces(
     ethernet: Option<crate::net::tcp::Ethernet>,
 ) -> ([u8; 2 * INTERFACE_RECORD], usize) {
@@ -145,14 +147,15 @@ pub fn interfaces(
             flags |= INTERFACE_LINK_DOWN;
         }
         list[1] = Some(Interface {
-            index: 2,
+            index: 2 + e.number,
             if_type: 6, // IF_TYPE_ETHERNET_CSMACD
             mtu: 1500,
             mac: e.mac,
             mac_len: 6,
             ipv4: e.ip,
             prefix: u32::from(e.prefix),
-            luid_index: 32768, // the first Ethernet interface's
+            // The first Ethernet interface's is 32768.
+            luid_index: 32768 + e.number,
             gateway: e.gateway,
             flags,
             dhcp_server: e.lease.map_or([0; 4], |l| l.server),

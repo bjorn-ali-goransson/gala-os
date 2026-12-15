@@ -574,10 +574,10 @@ xtask that change how a scenario boots:
 | `UEFI_SCENARIOS` | boot by UEFI (the rest by BIOS) |
 | `NET_SCENARIOS` | a network card and a host-side client ("Network tests") |
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
-| `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`) |
+| `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`) |
 | `CARD_SCENARIOS` | a network card and nothing connecting to it (the driver's set-up alone: `arm_boot`) |
-| `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`, `handover_dhcp`; on QEMU's `usb-net` for those also in `USB_NET_SCENARIOS`) |
-| `LINK_STEPS` | monitor commands sent when the serial log first has a line, in order: something outside the guest at a moment the guest chooses, such as its link going down (`set_link n0 off`; `dhcp_link_test`); each is noted in the run's output (`xtask: link: "<command>" at <t> s`, or what QEMU said, or that its line never came) |
+| `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`, `handover_dhcp`, `dhcp_renew`, `handover_dhcp_renew`; on QEMU's `usb-net` for those also in `USB_NET_SCENARIOS`) |
+| `LINK_STEPS` | monitor commands sent when the serial log first has a line, in order: something outside the guest at a moment the guest chooses, such as its link going down (`set_link n0 off`; `dhcp_link_test`) or its USB adapter unplugged and plugged in again (`device_del nic0`, `device_add usb-net,...`; `nic_hotplug_test`); each is noted in the run's output (`xtask: link: "<command>" at <t> s`, or what QEMU said, or that its line never came) |
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
@@ -886,6 +886,12 @@ otherwise).
   10.0.3.15/24 from 10.0.3.2 carried from the previous kernel, ...`
   instead; a fresh `net: dhcp: lease ... from` line after the handover
   means the lease was not taken over (the line before it says why).
+  A renewal logs `net: dhcp: lease ... renewed from ...`; a second
+  `net: dhcp: lease ... from` line with the same address instead means
+  the ACK changed something (gateway, server, DNS servers) and was
+  taken as a new lease. QEMU's leases last a day: a scenario that
+  needs a renewal caps them with `dhcp_max_lease=<s>` and passes the
+  same `s` to `dhcp_test renew <s>` (`dhcp_renew`).
 
 - A host-page scenario's guest fetches `http://10.0.2.100/`: QEMU runs
   `xtask serve-page` (the running xtask's own binary) per connection,
@@ -899,6 +905,14 @@ otherwise).
   privileges, so this works in containers and CI. A scenario also in `USB_NET_SCENARIOS`
   gets the same network behind a USB Ethernet adapter (`usb-net` on its
   own `qemu-xhci`) instead of the virtio-net card.
+- A USB device unplugged and plugged in again is the monitor's
+  `device_del <id>` and `device_add <driver>,id=<id>,...` (a scenario's
+  `LINK_STEPS`). Pitfalls: `device_add` puts it on the first free root
+  port, not the one it left (`nic_hotplug_test`'s comes back on port 6
+  after 5), so nothing may assume the port; QEMU gives each card it makes
+  the next default MAC address, so a NIC added again needs `mac=` to be
+  the same adapter (and to get the same DHCP address from the user
+  network's server); the netdev stays and the new device takes it.
 - Each VM leases its own host port (`PortLease`: free for both
   protocols, below the host's ephemeral range so no outgoing connection
   takes it before QEMU binds it, never given to another VM of the same
