@@ -668,7 +668,9 @@ Logs: `target/<profile>/test-<name>.serial.log` (shared VMs:
 `target/debug/batch-<first program>.serial.log`), the event stream next
 to it, a failed boot's copy with its triage in
 `target/failed/<scenario>.log` (overwritten by the next failure of the
-same scenario: after a pass it is stale). Timing per scenario (or VM) and
+same scenario: after a pass it is stale); a disk scenario's earlier boot
+that fails is kept there too, as `<scenario>.boot<n>.log`, since CI
+uploads `target/failed/` and not the logs beside the images. Timing per scenario (or VM) and
 a summary go to `target/report/timing.txt`; outcomes to
 `target/report/history.jsonl`.
 
@@ -981,10 +983,11 @@ image, what the image must hold afterwards).
   `<iso>.disk.ovmf-vars.fd` (`machine_vars`), copied from OVMF's at the
   first boot of a new disk and reused by the later ones, so a boot entry
   an earlier boot writes is there for the next (`install_free_space_esp`
-  boots its last time through `Boot0004`). Every other boot, and a
-  snapshot's, gets a fresh copy of its own. Number a boot entry the
-  scenario expects from a log of a run: OVMF's own options on
-  install_free_space_esp's machine are Boot0000-0003.
+  boots its last time through gala's entry). Every other boot, and a
+  snapshot's, gets a fresh copy of its own. Never expect a boot entry's
+  number or BootOrder's length: they follow the firmware's own options,
+  and OVMF builds can differ in how many they make (Boot0004 with
+  Ubuntu 24.04's OVMF 2024.02).
 - `persist` keeps C: on the disk, files' contents in its data area (a
   disk-backed C:, ARCHITECTURE "A disk-backed C:"): a scenario that
   writes more than the VM's memory (`volume_test`, `memload_test`,

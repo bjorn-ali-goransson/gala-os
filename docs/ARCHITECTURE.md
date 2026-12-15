@@ -12800,9 +12800,11 @@ as `\\.\PhysicalDrive<n>` needs.
   `EFI/Microsoft/Boot/bootmgfw.efi`, and a data partition after it:
   and, at the removable-media path, a loader the firmware cannot start:
   gala's files go into that volume, its loader into `EFI/gala/`, the
-  boot entry `Boot0004` is made first in BootOrder, C: is partition 3,
-  the last boot is from the disk alone through that entry, `efi: booted
-  through Boot0004 "gala"`; the check finds the volume clean by
+  boot entry "gala" is made first in BootOrder (its number, after the
+  firmware's own options, is not expected: OVMF builds differ in how
+  many they make), C: is partition 3, the last boot is from the disk
+  alone through that entry, `efi: booted through Boot#### "gala"`; the
+  check finds the volume clean by
   `fsck.fat -n`, the other system's files and the data partition
   unchanged). xtask keeps a disk scenario's firmware variable store
   across its boots (`machine_vars`), as a machine keeps its NVRAM. xtask lays

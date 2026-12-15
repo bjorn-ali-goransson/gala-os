@@ -11145,8 +11145,13 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit events=setup",
         exit_status: XTASK_STOPS,
         expect: &[
-            // The firmware's own options are Boot0000-0003: gala's the next.
-            "efi: booted through Boot0004 \"gala\"",
+            // Through gala's entry, whatever its number (the firmware's
+            // own options come first, as many as its build makes): the
+            // removable-media path is another system's loader, which the
+            // firmware cannot start.
+            "efi: booted through Boot",
+            // The option's description, gala's (`setup::bootentry`).
+            " \"gala\"",
             "persist: C: is partition 3 of the disk (LBA 239616",
             "persist: formatted the disk",
             "desktop: session 1 is live",
@@ -26612,10 +26617,13 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
              another system's); ",
             ": boot entry started (disk 0): the firmware's boot entry for \\EFI\\gala\\BOOTX64.EFI \
              on partition 1",
-            ": boot entry done (disk 0): boot entry Boot0004 \"gala\" (a new entry) names \
-             \\EFI\\gala\\BOOTX64.EFI on partition 1, first of the 5 in BootOrder",
-            ": done done (disk 0): done: disk 0 boots gala through the firmware's boot entry \
-             Boot0004 (first in its boot order), which names gala's loader in EFI/gala/ on partition 1: the \
+            // The entry's number and BootOrder's length are the
+            // firmware's (how many options of its own an OVMF build
+            // makes): not expected.
+            ": boot entry done (disk 0): boot entry Boot",
+            " \"gala\" (a new entry) names \\EFI\\gala\\BOOTX64.EFI on partition 1, first of the ",
+            ": done done (disk 0): done: disk 0 boots gala through the firmware's boot entry Boot",
+            " (first in its boot order), which names gala's loader in EFI/gala/ on partition 1: the \
              removable-media path there is another system's loader and was kept; C: (394 MiB, \
              partition 3) is formatted at its first boot",
             ": reboot started (disk 0): restarting the machine to boot from disk 0",
@@ -27749,11 +27757,17 @@ fn boot_earlier(
             QEMU_EXIT_SUCCESS
         };
         if status.and_then(|s| s.code()) != Some(want) || !missing.is_empty() {
+            // Beside the failed last boots' logs in target/failed, which CI
+            // uploads: the copy next to the image stays on the runner.
+            let failed = target_dir().join("failed").join(format!("{}.boot{}.log", d.name, n + 1));
+            let _ = fs::create_dir_all(target_dir().join("failed"))
+                .and_then(|()| fs::write(&failed, &serial));
             return Err(format!(
-                "boot {} of {} failed (lacks {missing:?}; serial log: {})",
+                "boot {} of {} failed (lacks {missing:?}; serial log: {}, kept as {})",
                 n + 1,
                 d.earlier_boots.len() + 1,
-                kept.display()
+                kept.display(),
+                failed.display()
             ));
         }
     }
