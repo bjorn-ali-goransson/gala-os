@@ -874,6 +874,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("disk_test", "user/access_test/access_test.regseed", "registry"),
     ("partition_test", "ntdll.dll", "Windows/System32"),
     ("partition_test", "kernel32.dll", "Windows/System32"),
+    ("mbr_partition_test", "ntdll.dll", "Windows/System32"),
+    ("mbr_partition_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "ntdll.dll", "Windows/System32"),
     ("persist_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "advapi32.dll", "Windows/System32"),
@@ -4017,6 +4019,7 @@ const USER_PROGRAMS: &[&str] = &[
     "kernel32_locale_test",
     "disk_test",
     "partition_test",
+    "mbr_partition_test",
     "rtl_test",
     "gui_test",
     "paint_thread_test",
@@ -10724,6 +10727,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit as=system run=partition_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["partition_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // IN step 1: an MBR written raw onto an empty disk, read back
+        // through Windows' disk IOCTLs and partition devices
+        // (DISK_SCENARIOS attaches the disk and checks it holds only what
+        // the program wrote). As SYSTEM.
+        name: "mbr_partition_test",
+        cmdline: "qemu_exit as=system run=mbr_partition_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: MBR read: signature 6a1ad15c, 2 partitions",
+            "mbr_partition_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // R1 invariant 4: disk_test with the device reset under the
@@ -25813,6 +25830,15 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        name: "mbr_partition_test",
+        size: 64 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: mbr_partition_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         name: "disk_test",
         size: 16 << 20,
         host_mib: None,
@@ -26159,6 +26185,47 @@ fn disk_scenario(name: &str) -> Option<&'static DiskScenario> {
 fn disk_test_setup(image: &mut [u8]) {
     let text = b"gala disk_test sector 1";
     image[512..512 + text.len()].copy_from_slice(text);
+}
+
+/// mbr_partition_test's disk: sector 0 the MBR it wrote (its signature,
+/// an active 0x07 partition at LBA 2048 for 32768 sectors and a 0x0C one
+/// at LBA 34816 for 65536, slots 3 and 4 empty, 0x55AA), its marker at
+/// 17 MiB, and nothing else written (the kernel wrote no table of its
+/// own).
+fn mbr_partition_test_check(image: &[u8]) -> Result {
+    let mut want = [0u8; 512];
+    want[440..444].copy_from_slice(&0x6a1a_d15cu32.to_le_bytes());
+    for (i, (first, sectors, kind, boot)) in
+        [(2048u32, 32768u32, 0x07u8, 0x80u8), (34816, 65536, 0x0c, 0)].into_iter().enumerate()
+    {
+        let e = &mut want[446 + 16 * i..446 + 16 * (i + 1)];
+        e[0] = boot;
+        e[1..4].copy_from_slice(&[0xfe, 0xff, 0xff]);
+        e[4] = kind;
+        e[5..8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+        e[8..12].copy_from_slice(&first.to_le_bytes());
+        e[12..16].copy_from_slice(&sectors.to_le_bytes());
+    }
+    want[510] = 0x55;
+    want[511] = 0xaa;
+    if image[..512] != want {
+        return Err("sector 0 is not the MBR mbr_partition_test wrote".into());
+    }
+    let marker = b"written by mbr_partition_test at 17 MiB";
+    let at = 17 << 20;
+    if !image[at..].starts_with(marker)
+        || image[at + marker.len()..at + 512].iter().any(|&b| b != 0)
+    {
+        return Err("the sector at 17 MiB does not hold mbr_partition_test's marker".into());
+    }
+    let elsewhere = image[512..at].iter().chain(&image[at + 512..]).position(|&b| b != 0);
+    if let Some(i) = elsewhere {
+        return Err(format!(
+            "the disk was written outside sector 0 and the marker (byte {})",
+            i + 512
+        ));
+    }
+    Ok(())
 }
 
 /// partition_test's GPT, read as UEFI's specification lays it out (xtask's

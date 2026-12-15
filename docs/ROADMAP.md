@@ -9410,8 +9410,16 @@ volume instead).
 1. Partitions in the kernel: done for GPT disks (`partition_test`,
    ARCHITECTURE "Disk"): the layout IOCTLs (GET/SET_DRIVE_LAYOUT_EX,
    CREATE_DISK, UPDATE_PROPERTIES, GET_PARTITION_INFO_EX) and each
-   partition a device (`\Device\Harddisk0\Partition1`...). Open: its
-   run on real Windows (GitHub issue #206), MBR tables read.
+   partition a device (`\Device\Harddisk0\Partition1`...). MBR tables
+   read (`mbr_partition_test`): GET_DRIVE_LAYOUT_EX and
+   GET_PARTITION_INFO_EX with PARTITION_INFORMATION_MBR, a device per
+   primary partition. Open: both tests' runs on real Windows (GitHub
+   issue #206; they take the scratch disk's number as an argument);
+   MBR logical partitions (an extended partition's chain of EBRs: only
+   the container is reported, Windows numbers the logical ones after the
+   primaries); writing MBR tables (CREATE_DISK and SET_DRIVE_LAYOUT_EX
+   with PARTITION_STYLE_MBR are STATUS_NOT_SUPPORTED, recorded); MBR
+   CheckSum and PartitionId (0 until measured on Windows).
 2. C: in a partition: done (`persist_partition`; ARCHITECTURE "C: kept
    on the disk"): on a GPT disk C: is the partition of gala's C: type;
    a partitioned disk without one, or an MBR disk, is never formatted.

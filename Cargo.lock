@@ -1609,6 +1609,10 @@ name = "manifest_test"
 version = "0.1.0"
 
 [[package]]
+name = "mbr_partition_test"
+version = "0.1.0"
+
+[[package]]
 name = "mcp_test"
 version = "0.1.0"
 

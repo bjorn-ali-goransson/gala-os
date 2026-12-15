@@ -293,7 +293,7 @@ pub fn installed() -> bool {
 
 /// Where C: is kept (ROADMAP IN step 2), by what the disk holds: on a GPT
 /// disk, its partition of gala's C: type (`gpt::GALA_C_TYPE`; none: C:
-/// is not kept); on a disk with another partition table (an MBR's boot
+/// is not kept); on a disk with an MBR (or any sector 0 with the boot
 /// signature) and no gala volume, nowhere (a disk gala did not make is
 /// not formatted); otherwise the whole disk, as before partitions. Logged.
 fn volume_range() -> Option<DiskBlocks> {
@@ -328,9 +328,18 @@ fn volume_range() -> Option<DiskBlocks> {
             }
             let ours = s.starts_with(b"GALAFS\0");
             if !ours && s[510] == 0x55 && s[511] == 0xaa {
-                warn!(
-                    "persist: the disk has a partition table gala does not read (an MBR) and no gala volume; C: is not kept"
-                );
+                // An MBR (gala never keeps C: in one), or a sector 0 with
+                // the boot signature that is no table gala reads: either
+                // way a disk gala did not make.
+                match super::mbr::parse(&s, sectors) {
+                    super::mbr::Sector0::Mbr(mbr) => warn!(
+                        "persist: the disk has an MBR ({} partitions) and no gala volume; C: is not kept",
+                        mbr.partitions().count()
+                    ),
+                    _ => warn!(
+                        "persist: the disk's first sector has the boot signature and no gala volume; C: is not kept"
+                    ),
+                }
                 return None;
             }
             Some(DiskBlocks { first: 0, sectors })

@@ -12018,16 +12018,48 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   sectors, in the usable range, not overlapping, else
   STATUS_INVALID_PARAMETER); IOCTL_DISK_UPDATE_PROPERTIES succeeds (there
   is nothing cached). Each write is logged (`disk: GPT written ...`) and
-  flushed. The write IOCTLs need write access to the handle. Limits: MBR
-  tables are neither read (an MBR disk is RAW) nor written
-  (STATUS_NOT_SUPPORTED); the backup is written but not read when the
-  primary is damaged. Test: `partition_test` (as SYSTEM, an empty 64 MiB
-  disk; xtask reads the table back with its own GPT reader).
-- **Partition devices**: each GPT partition is a disk device of its own,
-  `\Device\Harddisk0\Partition<N>` in table order (a `Range`: its
+  flushed. The write IOCTLs need write access to the handle. Limits:
+  the backup is written but not read when the primary is damaged. Test:
+  `partition_test` (as SYSTEM, an empty 64 MiB disk; xtask reads the
+  table back with its own GPT reader).
+- **MBR tables** (`nt::mbr`, pure and host-tested): read when the disk
+  has no valid GPT. Sector 0 is an MBR when it ends in 0x55AA, has no
+  entry of type 0xEE (a protective MBR: the GPT's, and without a valid
+  GPT the disk is RAW) and every used entry (type not 0) has a boot
+  indicator of 0x00 or 0x80, a first LBA above 0, sectors, an end within
+  the disk and no overlap with another; otherwise it is no table (RAW,
+  the reason logged: `disk: sector 0 has the boot signature but no valid
+  MBR (...)`). GET_DRIVE_LAYOUT_EX: PARTITION_STYLE_MBR, the disk
+  signature (offset 440), PartitionCount 4 (Microsoft's documentation:
+  a multiple of 4 on MBR disks, unused entries of type
+  PARTITION_ENTRY_UNUSED), the four entries in table order; each
+  PARTITION_INFORMATION_MBR has PartitionType, BootIndicator (0x80),
+  RecognizedPartition (winioctl.h's IsRecognizedPartition: 0x01, 0x04,
+  0x06, 0x07, 0x0B, 0x0C, 0x0E) and HiddenSectors (the first LBA). The
+  partitions that are neither unused nor containers (0x05, 0x0F) are
+  numbered from 1 in table order; containers and unused entries are
+  number 0. Read at each call and at each naming of the partition devices
+  (`disk: MBR read: signature ..., N partitions`). Limits: logical
+  partitions in an extended partition are not read (the container is
+  reported in its slot; logged and recorded, `disk`/`MBR logical
+  partitions`); CheckSum and PartitionId are 0 (what Windows puts there
+  is unmeasured); a disk whose sector 0 is a volume's boot sector (a
+  "superfloppy") is RAW; MBR tables are not written (CREATE_DISK and
+  SET_DRIVE_LAYOUT_EX with PARTITION_STYLE_MBR: STATUS_NOT_SUPPORTED,
+  logged and recorded, `NtDeviceIoControlFile`/`disk MBR write`). Test:
+  `mbr_partition_test` (as SYSTEM, an empty 64 MiB disk: it writes an
+  empty MBR, then one with two primary partitions, raw through
+  `\\.\PhysicalDrive<N>`, and reads each back after
+  IOCTL_DISK_UPDATE_PROPERTIES; xtask checks the disk holds only what it
+  wrote). Both table tests take the disk's number as an argument on
+  Windows (GitHub issue #206).
+- **Partition devices**: each GPT partition, and each numbered MBR
+  partition, is a disk device of its own,
+  `\Device\Harddisk0\Partition<N>` by its number (a `Range`: its
   first sector and length; DR0's is the whole disk, number 0), named at
-  boot and named again after each table written (the old ones unlinked;
-  each logged). An open reads and writes at the partition's offsets,
+  boot and named again after each table written and at
+  IOCTL_DISK_UPDATE_PROPERTIES (what a program that wrote sector 0 raw
+  calls, as on Windows; the old ones unlinked; each logged). An open reads and writes at the partition's offsets,
   nothing past its end (STATUS_INVALID_PARAMETER);
   IOCTL_DISK_GET_LENGTH_INFO is its length, the geometry the disk's,
   IOCTL_DISK_GET_PARTITION_INFO_EX its layout entry (the whole disk: its
@@ -12133,8 +12165,9 @@ carries their data (Write records).
   volume's sectors are that partition's (`DiskBlocks { first, sectors }`;
   the data area's and crash area's starts it reports are made the disk's
   by adding `first`); a GPT without one keeps no C:. A disk with an MBR
-  boot signature and no gala volume in sector 0 keeps no C: either: a
-  disk gala did not make is never formatted. Otherwise the whole disk, as
+  (or any sector 0 with the boot signature) and no gala volume in sector
+  0 keeps no C: either: a disk gala did not make is never formatted, and
+  C: is never kept in an MBR partition. Otherwise the whole disk, as
   before partitions. Each choice is logged (`persist: C: is partition N
   of the disk (LBA ..., ... sectors)`). Test: `persist_partition` (an EFI
   system partition before C:'s; the table, the gap and partition 1 stay
