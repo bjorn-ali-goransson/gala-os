@@ -1038,6 +1038,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("winsta_test", "ntdll.dll", "Windows/System32"),
     ("winsta_test", "kernel32.dll", "Windows/System32"),
     ("winsta_test", "user32.dll", "Windows/System32"),
+    // Closing another program's window (user/closewin_test).
+    ("closewin_test", "ntdll.dll", "Windows/System32"),
+    ("closewin_test", "kernel32.dll", "Windows/System32"),
+    ("closewin_test", "user32.dll", "Windows/System32"),
     ("clipboard_test", "ntdll.dll", "Windows/System32"),
     ("clipboard_test", "kernel32.dll", "Windows/System32"),
     ("clipboard_test", "user32.dll", "Windows/System32"),
@@ -4178,6 +4182,8 @@ const USER_PROGRAMS: &[&str] = &[
     "uac_manifest_test",
     "combase_test",
     "consolerun",
+    "regset",
+    "closewin_test",
     "reparse_test",
 ];
 
@@ -11821,6 +11827,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Asking another program's window to close, as a user
+        // clicking its close button does: a program finds the window
+        // by its owner's process id and posts WM_CLOSE, and the
+        // program it reaches leaves with the exit code its own
+        // WM_DESTROY chose. A program that answers the close itself
+        // stays up, which is what a dialog box does to one
+        // (user/closewin_test).
+        name: "closewin_test",
+        cmdline: "qemu_exit run=closewin_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            // Asking another program's window to close, which is how a
+            // scenario ends a program that has no reason to end itself
+            // (consolerun's `--close-in`, ROADMAP OF): the window is
+            // found by the owner's process id alone, the close is
+            // posted from outside, and the program leaves with the exit
+            // code its own WM_DESTROY chose -- the test fails if it
+            // leaves with anybody else's.
+            "closewin_test: ok",
+            "closewin_test.exe (pid 4) exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // Window classes, as many as a real program registers: 200 of
         // them, every one answering a distinct application atom and
         // still there afterwards. Word's startup dies in
@@ -16205,8 +16234,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // OF, GR).
         name: "office_word",
         cmdline: "qemu_exit persist as=system hook=window/winword:12=shot+2 \
-                  run=consolerun.exe \
-                  args=%22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
+                  run=regset.exe,consolerun.exe \
+                  args=HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  ShownFirstRunOptin%20dword:1%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Word\\Options%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Word\\Options%20\
+                  FirstRunOnRTM%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20RoamingNotificationState%20dword:2%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0,\
+                  %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   WINWORD.EXE%22%20/t%22C:\\Program%20Files\\Microsoft%20Office\\root\\\
                   Office16\\1033\\QuickStyles\\Default.dotx%22 \
                   dump=C:/Users/Public,C:/Windows/Temp,\
@@ -16217,13 +16258,26 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   C:/gala/reports",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            // Word's first run is marked done before it starts, and
+            // its privacy notice answered, as a machine someone has run
+            // Word on carries both: else Word puts its privacy wizard
+            // up ("Microsoft respects your privacy") and will not close
+            // while that dialog is open -- its own message box says so.
+            // The notice is answered in the store Word reads for a user
+            // who is not signed in (Privacy\SettingsStore\Anonymous,
+            // which the run's registry rows name); a machine whose user
+            // is signed in carries the same two values under that
+            // identity's own store instead.
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\General\ShownFirstRunOptin = dword:1"#,
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Word\Options\FirstRun = dword:0"#,
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\Privacy\SettingsStore\Anonymous\RoamingNotificationState = dword:2"#,
             "consolerun: started pid ",
             // The hook is armed before Word runs, so a run that comes
             // back with no picture of Word's windows is a run where no
             // window went up -- not one where nobody asked.
             "hook: armed: window shown -> screendump",
             "xtask: screen ok",
-            "consolerun.exe (pid 4) exited with status 0x00000000",
+            "consolerun.exe (pid 12) exited with status 0x00000000",
         ],
     },
     Scenario {
@@ -16242,7 +16296,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "consolerun: started pid ",
             "xtask: screen ok",
-            "consolerun.exe (pid 4) exited with status 0x00000000",
+            "consolerun.exe (pid 12) exited with status 0x00000000",
         ],
     },
     Scenario {
@@ -19199,6 +19253,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
         "gala_mcp",
         "starts gala.exe (a child process) and talks to it over pipes; the protocol's own tests are gala's host tests",
     ),
+    ("closewin_test", "a child process whose window it closes (one NT process per Linux process)"),
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
     (
         "watch_test",

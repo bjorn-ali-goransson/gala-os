@@ -348,6 +348,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "closewin_test"
+version = "0.1.0"
+
+[[package]]
 name = "clusapi"
 version = "0.1.0"
 
@@ -2228,6 +2232,13 @@ version = "0.1.0"
 
 [[package]]
 name = "regnotify_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "regset"
 version = "0.1.0"
 dependencies = [
  "ntrt",

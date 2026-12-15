@@ -13694,7 +13694,15 @@ the program always sees WM_SIZE/WM_MOVE.
   SC_CLOSE into WM_CLOSE and maximizes to the work area (the screen
   above the taskbar) or back to the kept restore rectangle with
   SetWindowPos; the desktop marks a window maximized when it covers the
-  work area. A program's own SC_MINIMIZE shows its window minimized
+  work area. A program closes another program's window the same way a
+  shell or a test driver does, which needs no desktop at all:
+  EnumWindows lists every top-level window, GetWindowThreadProcessId
+  says whose each one is, and PostMessageW(WM_CLOSE) reaches a window
+  of another process. The program it reaches leaves with the exit code
+  its own WM_DESTROY chose, and one whose window procedure answers
+  WM_CLOSE itself stays up -- a posted close is a request, not an order
+  (`closewin_test`, measured against Windows, where WINWORD.EXE opened
+  on a template and sent the same WM_CLOSE exits with 0). A program's own SC_MINIMIZE shows its window minimized
   with GalaWindowShow(id, 2) ("UI Automation", title bars). In a client
   area: raise, activate, WM_LBUTTONDOWN; moves and releases go to the
   window under the pointer or the one the button went down in
