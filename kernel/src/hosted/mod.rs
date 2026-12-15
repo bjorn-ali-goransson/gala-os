@@ -475,7 +475,7 @@ pub fn run(
     entry::init();
     crate::nt::init();
     // The TCP stack on its loopback interface (no network card here).
-    if let Err(e) = crate::net::tcp::start(None, false, None) {
+    if let Err(e) = crate::net::tcp::start(None, None, None) {
         crate::warn!("net: not started ({e:?})");
     }
     for (directory, file, contents) in modules {
