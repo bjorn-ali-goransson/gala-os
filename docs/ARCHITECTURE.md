@@ -492,8 +492,7 @@ faults, its exit).
   walk, the ledger names the code); the page file's aging is not safe
   here (it relies on hardware-set accessed and dirty bits: FEAT_HAFDBS
   is not turned on); entered at EL2 with VHE the timer would
-  be EL2's (PPI 28); the image is not sealed for BOOTAA64.EFI (R8's
-  enrollment is BOOTX64.EFI's).
+  be EL2's (PPI 28).
 
 ## galavm: gala's own virtual machine program
 
@@ -2246,8 +2245,11 @@ system partition (FAT32, at 1 MiB) holding the image's tree unchanged
 (`EFI/BOOT/BOOTX64.EFI` is the firmware's removable-media path, so no
 boot entry is needed; Limine's `boot():` is the partition it was loaded
 from, and its enrolled hashes still match) and gala's C: partition after
-it (`persist`, "C: kept on the disk"). xtask attaches no CD to such a
-scenario.
+it (`persist`, "C: kept on the disk"). On aarch64 the same layout boots
+from `EFI/BOOT/BOOTAA64.EFI`, which an aarch64 image and release carry
+in its place (`arm_install_to_disk`). xtask attaches no CD to such a
+scenario and names the disk in the firmware's boot order (`bootindex`):
+QEMU `virt`'s firmware connects only the devices that order names.
 
 ## CPU tables
 
@@ -12054,8 +12056,13 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 - It reads a release tar (by default `C:\gala\release.tar`): the
   release tree `cargo xtask release-tree` makes (kernel, system DLLs,
   Limine, the sealed config with the command line `net=dhcp`, the
-  manifest),
-  as ustar (`setup::tar`: checksums checked, regular files).
+  manifest), as ustar (`setup::tar`: checksums checked, regular files).
+  A release is one machine's: x86-64's holds `EFI/BOOT/BOOTX64.EFI`,
+  aarch64's (`release-tree --arch aarch64`) the aarch64 kernel, the
+  DLLs' ARM64 builds, `EFI/BOOT/BOOTAA64.EFI` (UEFI's removable-media
+  name there) and `net=dhcp display=virtio` (QEMU `virt`'s firmware
+  gives no framebuffer). `gala setup` copies whichever it is given, as
+  it is: the image's own (`release_tar`) is its machine's.
 - Through Windows' disk IOCTLs ("Disk"): IOCTL_DISK_CREATE_DISK (GPT, a
   new disk GUID, 128 entries), IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI
   system partition (256 MiB at 1 MiB) and gala's C: partition over the
@@ -12088,7 +12095,8 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 - **From the desktop** (ROADMAP IN step 4b): the start menu's "Install
   gala" tile (`desktop::INSTALL_GALA`), whose path is
   `C:\gala\release.tar`, so it is listed only on an image that carries
-  a release (`installer_modules`: every downloadable x86_64 image).
+  a release (`installer_modules`: every downloadable image, of either
+  machine).
   `action::install_gala` asks UAC for `gala.exe setup` with the boot
   user's full token (`nt::elevate`; SECURITY "Elevation"); on Yes it
   runs elevated in a console window, as an administrator may open the
@@ -12100,12 +12108,14 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partition); `install_to_disk` (the first boot, from its own CD image as
   SYSTEM, runs it on an empty 512 MiB disk with xtask's release tar,
   `INSTALL_RELEASE_TAR`; the last boot is from the disk alone, ends on
-  the desktop with C: in partition 2, and the start menu answers).
+  the desktop with C: in partition 2, and the start menu answers);
+  `arm_install_to_disk`, its ARM64 twin, the same on QEMU `virt` with
+  aarch64's release (`INSTALL_RELEASE_TAR_AARCH64`), its last boot from
+  the disk's `EFI/BOOT/BOOTAA64.EFI`.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
 - Limits: the whole disk only (no free-space install), questions in a
-  console window rather than a graphical installer, aarch64's images
-  carry no release tar (so no "Install gala" tile there).
+  console window rather than a graphical installer.
 
 ### C: kept on the disk
 
@@ -24892,7 +24902,8 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
    of limine.conf>` puts the config's hash into the executable (Limine
    v11.4.1); it refuses an edited config with "CHECKSUM MISMATCH FOR
    CONFIG FILE". Enrollment comes before signing, so the signature
-   covers it. xtask (`seal`) enrolls it in `EFI/BOOT/BOOTX64.EFI` and
+   covers it. xtask (`seal`) enrolls it in the image's `EFI/BOOT`
+   executable (`BOOTX64.EFI`, or `BOOTAA64.EFI` in an aarch64 image) and
    `boot/limine/limine-bios.sys`, and writes it the same way (after
    Limine's `++CONFIG_B2SUM_SIGNATURE++` marker) into every executable
    inside `limine-uefi-cd.bin` (the EFI system partition image a UEFI
@@ -25095,8 +25106,11 @@ update client will check them with the same `Client`.
   (`public-roots.pem`), the four Selawik files (module string
   `Windows/Fonts`, which is where DirectWrite reads them), Limine
   (`EFI/BOOT/BOOTX64.EFI`, `boot/limine/*`), the sealed
-  `boot/limine/limine.conf` (empty kernel command line, as `cargo xtask
-  build`'s) and `boot/gala.manifest`; about 80 files, 14 MB. Chosen because it is what a machine boots
+  `boot/limine/limine.conf` (the kernel command line `net=dhcp`,
+  RELEASE_CMDLINE) and `boot/gala.manifest`; about 80 files, 14 MB.
+  `--arch aarch64` makes aarch64's: its kernel, the DLLs' ARM64 builds,
+  `EFI/BOOT/BOOTAA64.EFI`, `net=dhcp display=virtio`; the feed publishes
+  x86-64's only. Chosen because it is what a machine boots
   (steps 2-5 of "Chain of trust" cover exactly these files) and the
   system `cargo xtask iso` ships, minus what only tests use; the
   32-bit DLLs (SysWOW64) are not in it yet, as they are in no full
