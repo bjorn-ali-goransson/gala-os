@@ -35,6 +35,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::persist::system_disk;
 use super::platform::Age;
 use super::platform::{self, PAGE_SIZE};
 use super::process::Process;
@@ -558,7 +559,8 @@ fn write_batch(batch: &[Candidate], copied: &[bool], staging: &[u8]) -> Result<(
             n += 1;
         }
         if crate::failpoint::hit(crate::failpoint::Point::PageOut)
-            || platform::disk_write(sector, &staging[i * PAGE..(i + n) * PAGE]).is_err()
+            || platform::disk_write(system_disk(), sector, &staging[i * PAGE..(i + n) * PAGE])
+                .is_err()
         {
             return Err(first);
         }
@@ -584,7 +586,8 @@ pub fn page_in(process: &Process, addr: u64) -> Fault {
 
 fn page_in_with(process: &Process, page: u64, token: u64, buf: &mut [u8]) -> Fault {
     let slot = swap::slot_of(token);
-    let read = sector_of(slot).is_some_and(|sector| platform::disk_read(sector, buf).is_ok());
+    let read = sector_of(slot)
+        .is_some_and(|sector| platform::disk_read(system_disk(), sector, buf).is_ok());
     if !read {
         let n = IN_FAILED.fetch_add(1, Ordering::Relaxed);
         if n < 8 {

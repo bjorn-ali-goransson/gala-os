@@ -71,7 +71,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Files and disk",
         path: "kernel/src/fs, kernel/src/disk",
         status: "works",
-        what: "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily.",
+        what: "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily; every disk the machine has is driven and named as Windows names it.",
       },
       {
         name: "Networking",
@@ -240,7 +240,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "The installer",
         path: "user/installer, user/gala",
         status: "building",
-        what: "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.",
+        what: "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, whichever of the machine's disks it is, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.",
       },
       {
         name: "Inspecting a process",

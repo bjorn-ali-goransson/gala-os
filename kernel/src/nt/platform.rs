@@ -55,7 +55,7 @@ pub mod x64_guest {
 }
 /// Whether a process of a PE machine runs on this architecture.
 pub use crate::arch::{USER_HW_RANDOM, runs_machine};
-pub use crate::disk::{DiskError, SECTOR as DISK_SECTOR};
+pub use crate::disk::{DiskError, MAX_DISKS, SECTOR as DISK_SECTOR};
 #[cfg(feature = "hosted")]
 pub use crate::hosted::memory::{SharedPage, SharedUserSpace, SpaceLock, UserSpace};
 pub use crate::mm::PAGE_SIZE;
@@ -296,12 +296,14 @@ pub trait Entropy {
     fn fill_entropy(buf: &mut [u8]) -> bool;
 }
 
-/// The machine's disk, in 512-byte sectors (none: 0 sectors).
+/// The machine's disks, numbered from 0, each in 512-byte sectors (a disk
+/// that is not there: 0 sectors, OutOfRange).
 pub trait Storage {
-    fn disk_sectors() -> u64;
-    fn disk_read(first: u64, buf: &mut [u8]) -> Result<(), DiskError>;
-    fn disk_write(first: u64, data: &[u8]) -> Result<(), DiskError>;
-    fn disk_flush() -> Result<(), DiskError>;
+    fn disk_count() -> usize;
+    fn disk_sectors(disk: usize) -> u64;
+    fn disk_read(disk: usize, first: u64, buf: &mut [u8]) -> Result<(), DiskError>;
+    fn disk_write(disk: usize, first: u64, data: &[u8]) -> Result<(), DiskError>;
+    fn disk_flush(disk: usize) -> Result<(), DiskError>;
 }
 
 /// The screen the desktop draws on (none: no windows): the bootloader's
@@ -652,7 +654,7 @@ pub fn fill_entropy(buf: &mut [u8]) -> bool {
     <P as Entropy>::fill_entropy(buf)
 }
 
-/// The disk's traffic since boot, (bytes read, bytes written), and whether
+/// The disks' traffic since boot, (bytes read, bytes written), and whether
 /// the machine has a disk: the task manager's Performance view.
 #[inline]
 pub fn disk_traffic() -> (u64, u64, bool) {
@@ -664,28 +666,32 @@ pub fn disk_traffic() -> (u64, u64, bool) {
     )
 }
 
-/// The disk's bus (STORAGE_BUS_TYPE) and model, as its driver found them
-/// (None: no disk the kernel drives, as in gala-um).
+/// Disk `disk`'s bus (STORAGE_BUS_TYPE) and model, as its driver found
+/// them (None: no such disk the kernel drives, as in gala-um).
 #[inline]
-pub fn disk_identity() -> Option<(u32, crate::disk::hw::Text<40>)> {
-    crate::disk::identity()
+pub fn disk_identity(disk: usize) -> Option<(u32, crate::disk::hw::Text<40>)> {
+    crate::disk::identity(disk)
 }
 
 #[inline]
-pub fn disk_sectors() -> u64 {
-    <P as Storage>::disk_sectors()
+pub fn disk_count() -> usize {
+    <P as Storage>::disk_count()
 }
 #[inline]
-pub fn disk_read(first: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-    <P as Storage>::disk_read(first, buf)
+pub fn disk_sectors(disk: usize) -> u64 {
+    <P as Storage>::disk_sectors(disk)
 }
 #[inline]
-pub fn disk_write(first: u64, data: &[u8]) -> Result<(), DiskError> {
-    <P as Storage>::disk_write(first, data)
+pub fn disk_read(disk: usize, first: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+    <P as Storage>::disk_read(disk, first, buf)
 }
 #[inline]
-pub fn disk_flush() -> Result<(), DiskError> {
-    <P as Storage>::disk_flush()
+pub fn disk_write(disk: usize, first: u64, data: &[u8]) -> Result<(), DiskError> {
+    <P as Storage>::disk_write(disk, first, data)
+}
+#[inline]
+pub fn disk_flush(disk: usize) -> Result<(), DiskError> {
+    <P as Storage>::disk_flush(disk)
 }
 
 #[inline]

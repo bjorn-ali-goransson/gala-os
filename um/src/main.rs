@@ -2,7 +2,7 @@
 //! gala's NT layer (the kernel library built with `--features hosted`) as
 //! its "kernel". The platform is `kernel::hosted` (docs/GALA_UM.md).
 //!
-//! usage: um [--trace] [--interp] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--module=<directory on C:>/<name>=<host file>]... <program.exe> [arguments]
+//! usage: um [--trace] [--interp] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--module=<directory on C:>/<name>=<host file>]... <program.exe> [arguments]
 //!
 //! `--failpoint`, `--failseed`: fault injection while the program runs,
 //! as the kernel's `failpoint=` and `failseed=` (kernel/src/failpoint.rs).
@@ -26,6 +26,8 @@
 //!
 //! `--quota=<limits>`: every process's pool and handle limits, as the
 //! kernel's `quota=` (kernel/src/nt/quota.rs).
+//! `--wlan=<mode>`: the wireless interfaces, as the kernel's `wlan=`
+//! (`sim`: the simulated adapter; kernel/src/nt/wlan.rs).
 //!
 //! `--interp`: program code runs in the x86-64 interpreter
 //! (kernel/x64emu, `arch::x64_interp`) instead of on the processor
@@ -46,7 +48,7 @@ use std::process::ExitCode;
 static ALLOCATOR: kernel::hosted::memory::Allocator = kernel::hosted::memory::Allocator;
 
 const USAGE: &str = "usage: um [--trace] [--interp] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
-    [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] \
+    [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] \
     [--module=<dir>/<name>=<host file>]... <program.exe> [arguments]";
 
 /// The settings a recording keeps (`--record`) and a replay restores.
@@ -58,6 +60,7 @@ struct Settings {
     failpoint: Option<String>,
     failseed: Option<String>,
     quota: Option<String>,
+    wlan: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -84,6 +87,9 @@ fn main() -> ExitCode {
         } else if let Some(spec) = value("--quota=") {
             // Pool and handle limits, as the kernel's `quota=`.
             settings.quota = Some(spec);
+        } else if let Some(mode) = value("--wlan=") {
+            // The wireless interfaces, as the kernel's `wlan=`.
+            settings.wlan = Some(mode);
         } else if let Some(spec) = value("--clock=") {
             // Clock control, as the kernel's `clock=`.
             settings.clock = Some(spec);
@@ -146,6 +152,7 @@ fn main() -> ExitCode {
             ("failpoint", &mut settings.failpoint),
             ("failseed", &mut settings.failseed),
             ("quota", &mut settings.quota),
+            ("wlan", &mut settings.wlan),
         ] {
             if slot.is_none() {
                 *slot = recorded(key);
@@ -198,6 +205,12 @@ fn main() -> ExitCode {
         eprintln!("um: {e}");
         return ExitCode::from(2);
     }
+    if let Some(mode) = &settings.wlan
+        && let Err(e) = kernel::hosted::configure_wlan(mode)
+    {
+        eprintln!("um: {e}");
+        return ExitCode::from(2);
+    }
     if let Some(spec) = &settings.failpoint
         && let Err(e) = kernel::hosted::configure_failpoints(spec, settings.failseed.as_deref())
     {
@@ -227,6 +240,7 @@ fn main() -> ExitCode {
             ("failpoint", &settings.failpoint),
             ("failseed", &settings.failseed),
             ("quota", &settings.quota),
+            ("wlan", &settings.wlan),
         ] {
             if let Some(value) = value {
                 kernel::replay::info(key, value);

@@ -34,7 +34,7 @@ use crate::fs::volume::{Blocks, IoError, Mounted, Volume, VolumeError};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// C:'s part of the kernel's disk as a `Blocks` device: the whole disk,
 /// or gala's partition of a GPT disk (`volume_range`). Sectors are the
@@ -49,13 +49,13 @@ impl Blocks for DiskBlocks {
         self.sectors
     }
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        platform::disk_read(self.first + sector, buf).map_err(|_| IoError)
+        platform::disk_read(system_disk(), self.first + sector, buf).map_err(|_| IoError)
     }
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), IoError> {
-        platform::disk_write(self.first + sector, data).map_err(|_| IoError)
+        platform::disk_write(system_disk(), self.first + sector, data).map_err(|_| IoError)
     }
     fn flush(&mut self) -> Result<(), IoError> {
-        platform::disk_flush().map_err(|_| IoError)
+        platform::disk_flush(system_disk()).map_err(|_| IoError)
     }
 }
 
@@ -168,7 +168,7 @@ pub fn read_cluster(cluster: u32, buf: &mut [u8]) -> Result<(), IoError> {
         return Err(IoError);
     }
     let sector = start + u64::from(cluster) * crate::fs::volume::CLUSTER_SECTORS;
-    platform::disk_read(sector, buf).map_err(|_| IoError)
+    platform::disk_read(system_disk(), sector, buf).map_err(|_| IoError)
 }
 
 /// The first sector of cluster `cluster` of the data area (None: no data
@@ -271,22 +271,59 @@ fn registry_due() -> bool {
                 >= REGISTRY_FLUSH_NS)
 }
 
-/// Whether the disk is an installed gala's (its GPT has a partition of
-/// gala's C: type): C: is kept then without `persist` on the command line
-/// (a release's is empty). Logged when so.
-pub fn installed() -> bool {
-    let sectors = platform::disk_sectors();
-    if sectors == 0 {
-        return false;
-    }
+/// The disk C: is kept on, with the page file and the crash record
+/// (`choose_disk`; 0 until it is chosen).
+static SYSTEM_DISK: AtomicUsize = AtomicUsize::new(0);
+static DISK_CHOSEN: AtomicBool = AtomicBool::new(false);
+
+/// The disk C: is kept on (`choose_disk`).
+pub fn system_disk() -> usize {
+    SYSTEM_DISK.load(Ordering::Acquire)
+}
+
+/// Whether disk `disk` has a GPT with a partition of gala's C: type.
+fn has_gala_c(disk: usize) -> bool {
+    let sectors = platform::disk_sectors(disk);
     let read =
-        |lba: u64, buf: &mut [u8]| platform::disk_read(lba, buf).map_err(super::disk::status);
-    let yes = super::gpt::read(sectors, read)
-        .ok()
-        .flatten()
-        .is_some_and(|g| g.partitions.iter().any(|p| p.kind == super::gpt::GALA_C_TYPE));
+        |lba: u64, buf: &mut [u8]| platform::disk_read(disk, lba, buf).map_err(super::disk::status);
+    sectors != 0
+        && super::gpt::read(sectors, read)
+            .ok()
+            .flatten()
+            .is_some_and(|g| g.partitions.iter().any(|p| p.kind == super::gpt::GALA_C_TYPE))
+}
+
+/// Chooses, once, the disk C: is kept on: the first (by number) whose GPT
+/// has gala's C: partition, as an installed machine's disk does wherever
+/// it is among the machine's disks; with none, disk 0 (a whole disk with
+/// `persist`). Logged when the machine has more than one disk.
+fn choose_disk() {
+    if DISK_CHOSEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let count = platform::disk_count();
+    let found = (0..count).find(|&d| has_gala_c(d));
+    SYSTEM_DISK.store(found.unwrap_or(0), Ordering::Release);
+    match found {
+        _ if count < 2 => {}
+        Some(d) => {
+            info!("persist: C:'s disk is disk {d} of {count}, the first with gala's C: partition")
+        }
+        None => info!("persist: C:'s disk is disk 0 of {count}: none has gala's C: partition"),
+    }
+}
+
+/// Whether the machine has an installed gala's disk (a GPT with a
+/// partition of gala's C: type, `choose_disk`): C: is kept then without
+/// `persist` on the command line (a release's is empty). Logged when so.
+pub fn installed() -> bool {
+    choose_disk();
+    let yes = has_gala_c(system_disk());
     if yes {
-        info!("persist: the disk has gala's C: partition (an installed machine): C: is kept");
+        info!(
+            "persist: disk {} has gala's C: partition (an installed machine): C: is kept",
+            system_disk()
+        );
     }
     yes
 }
@@ -297,9 +334,10 @@ pub fn installed() -> bool {
 /// signature) and no gala volume, nowhere (a disk gala did not make is
 /// not formatted); otherwise the whole disk, as before partitions. Logged.
 fn volume_range() -> Option<DiskBlocks> {
-    let sectors = platform::disk_sectors();
-    let read =
-        |lba: u64, buf: &mut [u8]| platform::disk_read(lba, buf).map_err(super::disk::status);
+    let sectors = platform::disk_sectors(system_disk());
+    let read = |lba: u64, buf: &mut [u8]| {
+        platform::disk_read(system_disk(), lba, buf).map_err(super::disk::status)
+    };
     match super::gpt::read(sectors, read) {
         Ok(Some(gpt)) => {
             let found =
@@ -322,7 +360,7 @@ fn volume_range() -> Option<DiskBlocks> {
         }
         Ok(None) => {
             let mut s = [0u8; 512];
-            if platform::disk_read(0, &mut s).is_err() {
+            if platform::disk_read(system_disk(), 0, &mut s).is_err() {
                 warn!("persist: the disk's first sector cannot be read; C: is not kept");
                 return None;
             }
@@ -354,7 +392,8 @@ fn volume_range() -> Option<DiskBlocks> {
 /// Mounts the disk's volume over C: (formatting an empty disk) and starts
 /// recording changes.
 pub fn mount() {
-    if platform::disk_sectors() == 0 {
+    choose_disk();
+    if platform::disk_sectors(system_disk()) == 0 {
         warn!("persist: no disk; C: is not kept");
         return;
     }
@@ -836,7 +875,7 @@ fn sync(cause: Cause) {
         *VOLUME.lock() = Some(volume);
         return;
     }
-    if pages > 0 && platform::disk_flush().is_err() {
+    if pages > 0 && platform::disk_flush(system_disk()).is_err() {
         warn!("persist: the disk failed a flush");
     }
     let records = ops.len();
@@ -908,7 +947,8 @@ fn write_pages(list: &[Writeback], staging: &[u8]) -> bool {
             n += 1;
         }
         let sector = start + u64::from(first) * crate::fs::volume::CLUSTER_SECTORS;
-        if platform::disk_write(sector, &staging[i * PAGE..(i + n) * PAGE]).is_err() {
+        if platform::disk_write(system_disk(), sector, &staging[i * PAGE..(i + n) * PAGE]).is_err()
+        {
             warn!("persist: the disk failed a write of {n} pages at cluster {first}");
             file::with_fs(|fs| fs.writeback_failed(list));
             return false;

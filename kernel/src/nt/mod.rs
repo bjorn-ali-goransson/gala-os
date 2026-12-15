@@ -73,6 +73,7 @@ pub mod winevent;
 pub mod winshot;
 pub mod winsta;
 pub mod winstate;
+pub mod wlan;
 pub mod wow64;
 pub mod wslfs;
 
@@ -91,6 +92,11 @@ pub fn init() {
     // a shared texture fails, and it says so itself (nt::sharedgpu).
     if let Err(e) = sharedgpu::init() {
         warn!("gpu: cannot name the shared resource device: {e:?}");
+    }
+    // Without the wireless device wlanapi.dll answers that the WLAN
+    // service is not running (nt::wlan).
+    if let Err(e) = wlan::init() {
+        warn!("wlan: cannot name the wireless device: {e:?}");
     }
     if let Err(e) = pipe::init() {
         panic!("named pipes: {e:?}");

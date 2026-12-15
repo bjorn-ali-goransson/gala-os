@@ -246,8 +246,8 @@ export const ar: Record<string, string> = {
     "مكدسات النواة وتبديل السياق والمُجدول، على كل معالج، مع الأولويات والتقارب كما تضبطها برامج Windows.",
   "The CPU's counter is calibrated against a reference timer and checked against the real-time clock, so the whole system agrees on the time.":
     "يُعايَر عدّاد المعالج مقابل مؤقت مرجعي ويُتحقّق منه مقابل ساعة الوقت الحقيقي، فيتّفق النظام كله على الوقت.",
-  "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily.":
-    "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل.",
+  "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily; every disk the machine has is driven and named as Windows names it.":
+    "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل؛ ويُشغَّل كل قرص في الجهاز ويُسمّى كما يسمّيه Windows.",
   "A virtio network card and USB Ethernet adapters (CDC-ECM or NCM), several at once, and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.":
     "بطاقة شبكة virtio ومحوّلات إيثرنت USB ‏(CDC-ECM أو NCM)، عدة منها في آن واحد، ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6؛ والعنوان ثابت أو من DHCP.",
   "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.":
@@ -460,8 +460,8 @@ export const ar: Record<string, string> = {
     "مدير المهام",
   "The installer":
     "المثبّت",
-  "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.":
-    "gala setup، والمثبّت الرسومي الذي يفتحه «Install gala» في قائمة ابدأ عبر UAC، والتثبيت دون تدخّل من ملف إجابات: كلها تضع gala على قرص كامل بعد محوه، ثم يُقلع القرص gala بنفسه. مُختبَر في آلات افتراضية على x86_64 وaarch64، لا على حاسوب فعلي بعد؛ ويأتي التثبيت بجوار Windows لاحقًا.",
+  "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, whichever of the machine's disks it is, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.":
+    "gala setup، والمثبّت الرسومي الذي يفتحه «Install gala» في قائمة ابدأ عبر UAC، والتثبيت دون تدخّل من ملف إجابات: كلها تضع gala على قرص كامل بعد محوه، أيًّا كان من أقراص الجهاز، ثم يُقلع القرص gala بنفسه. مُختبَر في آلات افتراضية على x86_64 وaarch64، لا على حاسوب فعلي بعد؛ ويأتي التثبيت بجوار Windows لاحقًا.",
   "The gala command, as tools for AI":
     "أمر gala أدواتٍ للذكاء الاصطناعي",
   "Every command described once, which gives the command line, its help and an MCP server: gala mcp lets an AI client call the commands that read (windows, processes, packages, gap reports). The ones that change the machine come next, each confirmed by gala itself.":
