@@ -371,9 +371,10 @@ impl Platform for Win {
 
     /// GetFirmwareType's answer on x86 and x86-64: FirmwareTypeBios (1) is a
     /// BIOS machine, anything else (or a failed call) UEFI. An ARM64
-    /// machine has no BIOS: there it is UEFI whatever the call says
-    /// (gala's aarch64 kernel reaches no UEFI variables yet, so its
-    /// kernel32 answers BIOS: ARCHITECTURE "UEFI runtime services").
+    /// machine has no BIOS: there it is UEFI whatever the call says (a
+    /// kernel that came up through a handover has no runtime services,
+    /// and kernel32 then answers BIOS: ARCHITECTURE "UEFI runtime
+    /// services").
     fn firmware(&mut self) -> crate::install::Firmware {
         if !cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
             return crate::install::Firmware::Uefi;

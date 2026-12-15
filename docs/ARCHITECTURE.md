@@ -12575,8 +12575,9 @@ as `\\.\PhysicalDrive<n>` needs.
 - **The system** is behind `setup::install::Platform`: files, device
   opens, DeviceIoControl, sector reads and writes, flushes, GUIDs, the
   firmware (GetFirmwareType: BIOS or UEFI; an ARM64 machine is UEFI
-  whatever it answers, since aarch64's kernel32 answers BIOS while its
-  runtime services are not ported), and `note`.
+  whatever it answers, since a kernel that came up through a handover
+  has no runtime services and its kernel32 then answers BIOS), and
+  `note`.
   `setup::win` is it on gala and Windows (kernel32); the host tests use a
   machine in memory (`cargo test -p setup`: the steps' order, the IOCTLs
   and the layout, the FAT32 read back, each failure's step and words).
