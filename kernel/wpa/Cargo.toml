@@ -7,10 +7,11 @@ publish.workspace = true
 
 # WF layer 3, the WPA2-PSK supplicant's core (ARCHITECTURE "The WPA2
 # supplicant"): the PSK, the pairwise keys, EAPOL-Key frames, the 4-way
-# handshake on the supplicant's side and CCMP, from IEEE 802.11-2020 and
+# handshake on the supplicant's side, CCMP and WPA3's SAE, from IEEE 802.11-2020 and
 # the RFCs. Safe, no_std, no allocation, host-tested against the
 # standard's and the RFCs' test vectors. The hashes and AES are the
-# RustCrypto crates bcrypt.dll already links (THIRD_PARTY.md).
+# RustCrypto crates bcrypt.dll already links; P-256 (SAE's group 19) is
+# the `p256` crate bcrypt.dll and schannel.dll link (THIRD_PARTY.md).
 [lib]
 bench = false
 
@@ -22,3 +23,4 @@ aes = { version = "0.8", default-features = false }
 # Key material wiped on drop (PMK, PTK, GTK and the buffers they pass
 # through) with writes the compiler keeps, without `unsafe` here.
 zeroize = { version = "1", default-features = false }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "expose-field"] }

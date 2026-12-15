@@ -6,7 +6,8 @@
 //! - [`Ptk::derive`]: the pairwise key hierarchy (12.7.1.3, 12.7.1.7):
 //!   "Pairwise key expansion" over Min/Max(AA, SPA) and Min/Max(ANonce,
 //!   SNonce), with PRF-384 (AKM 00-0F-AC:2, PSK) or KDF-SHA256-384 (AKM
-//!   00-0F-AC:6, PSK-SHA256); split into KCK, KEK and TK (CCMP-128).
+//!   00-0F-AC:6, PSK-SHA256, and 00-0F-AC:8, SAE); split into KCK, KEK
+//!   and TK (CCMP-128).
 //! - [`eapol`]: EAPOL-Key frames (12.7.2) and their MIC.
 //! - [`Supplicant`]: the supplicant's side of the 4-way handshake
 //!   (12.7.6): message 1 answered with message 2, message 3 checked
@@ -19,6 +20,8 @@
 //! - [`ccm`] and [`ccmp`]: CCM (RFC 3610) and CCMP-128 (12.5.3) for data
 //!   frames, with the receive replay counters per key and TID
 //!   (12.5.3.4.4).
+//! - [`sae`]: WPA3-Personal's SAE (12.4) on group 19, whose PMK feeds the
+//!   4-way handshake under AKM 00-0F-AC:8 ([`Akm::Sae`]).
 //!
 //! Invariants: nothing here panics on a peer's bytes; nothing allocates;
 //! no `unsafe`; a MIC is compared in constant time; a frame that fails its
@@ -36,6 +39,7 @@ pub mod crypto;
 pub mod eapol;
 mod group;
 mod kde;
+pub mod sae;
 #[cfg(test)]
 mod tests;
 mod wipe;
@@ -55,6 +59,10 @@ pub enum Akm {
     /// 00-0F-AC:6, PSK-SHA256: KDF-SHA256, MIC AES-128-CMAC, Key
     /// Descriptor Version 3.
     PskSha256,
+    /// 00-0F-AC:8, SAE (12.4): the PMK from SAE, KDF-SHA256, MIC
+    /// AES-128-CMAC, Key Descriptor Version 0 (the AKM defines the
+    /// algorithms, 12.7.2 b) 1)).
+    Sae,
 }
 
 impl Akm {
@@ -63,6 +71,7 @@ impl Akm {
         match self {
             Akm::Psk => 2,
             Akm::PskSha256 => 3,
+            Akm::Sae => 0,
         }
     }
 
@@ -71,6 +80,7 @@ impl Akm {
         match self {
             Akm::Psk => 2,
             Akm::PskSha256 => 6,
+            Akm::Sae => 8,
         }
     }
 }
@@ -139,7 +149,8 @@ impl Ptk {
     /// PTK = PRF-384 or KDF-SHA256-384(PMK, "Pairwise key expansion",
     /// Min(AA, SPA) || Max(AA, SPA) || Min(ANonce, SNonce) || Max(ANonce,
     /// SNonce)) (12.7.1.3), with the octet strings compared as unsigned
-    /// big-endian integers.
+    /// big-endian integers: PRF-384 for PSK, KDF-SHA256-384 for PSK-SHA256
+    /// and SAE.
     pub fn derive(
         akm: Akm,
         pmk: &Pmk,
@@ -158,7 +169,7 @@ impl Ptk {
         let mut ptk = [0u8; 48];
         match akm {
             Akm::Psk => prf_sha1(&pmk.0, PAIRWISE_LABEL, &data, &mut ptk),
-            Akm::PskSha256 => kdf_sha256(&pmk.0, PAIRWISE_LABEL, &data, &mut ptk),
+            Akm::PskSha256 | Akm::Sae => kdf_sha256(&pmk.0, PAIRWISE_LABEL, &data, &mut ptk),
         }
         let mut p = Ptk { kck: [0; 16], kek: [0; 16], tk: [0; 16] };
         p.kck.copy_from_slice(&ptk[..16]);

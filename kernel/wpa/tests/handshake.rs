@@ -71,6 +71,7 @@ impl Authenticator {
         match self.akm {
             Akm::Psk => 2,
             Akm::PskSha256 => 3,
+            Akm::Sae => 0,
         }
     }
 

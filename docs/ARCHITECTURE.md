@@ -11623,7 +11623,9 @@ no allocation, no `unsafe` (`forbid`), host-tested (`cargo test -p
 wpa`, part of `cargo xtask test`) and built for `x86_64-unknown-none` in
 CI, so the kernel or a user-mode service can take it. Written from IEEE
 802.11-2020 and the RFCs only (CLEAN_ROOM.md); SHA-1, SHA-256, HMAC and
-the AES block function are the RustCrypto crates bcrypt.dll links, the
+the AES block function are the RustCrypto crates bcrypt.dll links, P-256's
+field and group arithmetic the `p256` crate bcrypt.dll and schannel.dll
+link (features `arithmetic` and `expose-field`), the
 wipe of key material is `zeroize`'s volatile writes, the rest is the
 crate's own.
 
@@ -11697,6 +11699,47 @@ crate's own.
   secrets itself are wiped where used: the PTK before it is split,
   PBKDF2's blocks, unwrapped Key Data (`kde::unwrap_with` wipes its
   buffer whatever the parse gave).
+- `sae`: WPA3-Personal's SAE (12.4), the station's side, group 19
+  (P-256). The password element: hash-to-element (12.4.4.2.3) is `Pt`
+  (pwd-seed = HKDF-Extract(SSID, password [|| identifier]); u1 and u2
+  from HKDF-Expand with "SAE Hash to Element u1 P1"/"u2 P2", 48 octets
+  reduced mod p; PT = SSWU(u1) + SSWU(u2), the simplified SWU map of RFC
+  9380 6.6.2 with Z = -10) and `Pwe::from_pt` (val = HMAC-SHA256(0^32,
+  MAX(addr) || MIN(addr)) mod (r - 1) + 1, PWE = val * PT);
+  hunting-and-pecking (12.4.4.2.2) is `Pwe::hunting_and_pecking`
+  (pwd-seed = HMAC-SHA256(MAX || MIN, password [|| identifier] ||
+  counter), pwd-value = KDF-SHA256-256(pwd-seed, "SAE Hunting and
+  Pecking", p), y of the parity of pwd-seed's last bit). The commit
+  (12.4.5.3): rand and mask drawn in (1, r) by rejection from the
+  caller's random source, scalar = rand + mask, Element = -(mask * PWE).
+  The peer's commit (`PeerCommit::parse`, 12.4.5.4): 1 < scalar < r,
+  both coordinates below p, on the curve, not the identity (zeros);
+  `Commit::derive` refuses a reflection of the station's own commit
+  and a K = rand * (peer-scalar * PWE + PEER-ELEMENT) that is the
+  identity, then keyseed = HMAC-SHA256(0^32, x(K)), KCK || PMK =
+  KDF-SHA256-512(keyseed, "SAE KCK and PMK", (scalar + peer-scalar) mod
+  r), PMKID = the first 16 octets of that sum. The confirm (12.4.5.5):
+  HMAC-SHA256(KCK, send-confirm (16 bits little-endian) || own scalar
+  || own element || peer scalar || peer element), the peer's checked
+  with the two commits swapped. `Sae` is the protocol instance
+  (12.4.8.6) over Authentication frame bodies (algorithm 3, transaction
+  1 commit or 2 confirm, the status code, then the group, scalar and
+  element): Nothing, `start` sends the commit (status 126 with
+  hash-to-element, 0 with hunting-and-pecking) and goes to Committed;
+  the AP's commit is checked, the keys derived, the confirm sent
+  (send-confirm 1), Confirmed; the AP's confirm verified, Accepted, and
+  `SaeStep::Accept` hands over the PMK and PMKID. Status 76 in Committed
+  is an anti-clogging token (12.4.6: after the group, bare with
+  hunting-and-pecking, in an Anti-Clogging Token Container element,
+  extension 93, with hash-to-element), and the same commit goes again
+  with it (the token before the scalar, or the container after the
+  element). `retransmit` is the station's timer: the commit again in
+  Committed, the confirm with the next send-confirm in Confirmed; the
+  AP's commit repeated in Confirmed is answered the same way. Token
+  requests, retransmissions and repeated commits share one Sync bound,
+  `MAX_SYNC` (5). The PMK then runs the 4-way handshake under
+  `Akm::Sae` (00-0F-AC:8: KDF-SHA256-384 for the PTK, an AES-128-CMAC
+  MIC, Key Descriptor Version 0).
 
 Invariants: nothing panics on a peer's bytes; a refused frame changes
 no state (the local replay counter moves only once a MIC verified and
@@ -11711,7 +11754,22 @@ message 1 carrying the installed GTK is answered with group message 2
 but the GTK is not installed again, and a PTK rekey's message 3 hands
 over no GTK if it carries the installed one (12.7.6.4; reinstalling a
 key would reset its receive counters); a PTK rekey is a new message 1.
-Every refusal is a `Reject` with `reason()`, the text an `events=net`
+SAE runs in constant time where its
+inputs are secret: SSWU computes both candidate roots and selects one,
+hunting-and-pecking runs at least 40 rounds whatever round finds the
+element, each round the same work (the range check and the square root
+both computed, the result kept by constant-time selects; the square root
+is p256's fixed exponentiation, so the standard's blinded
+quadratic-residue test is not needed), the reductions mod p and mod
+(r - 1) are branch-free, the scalar multiplications are p256's
+constant-time ones, and confirms are compared in constant time. A
+refused SAE frame changes no state either (a wrong confirm leaves the
+instance Confirmed), and every refusal is a `SaeReject` with `reason()`:
+a malformed frame, another algorithm, transaction or group, the group
+refused (status 77), another failure status, the other PWE method, a
+scalar out of range, an element off the curve or the identity, a
+reflection, K the identity, a confirm mismatch, an unexpected frame,
+too many retries, a token too long. Every refusal is a `Reject` with `reason()`, the text an `events=net`
 entry will carry: a malformed frame, the wrong descriptor version, a
 group key message before the PTK, an unexpected message, a replayed
 counter, a changed ANonce, a MIC failure, the wrong key length,
@@ -11719,8 +11777,12 @@ unencrypted or unwrappable or malformed Key Data, an RSNE that is not
 the Beacon's, a pairwise cipher assignment the STA cannot use, no GTK
 KDE. Keys print as `..` in `Debug`.
 
-Limits: PSK and PSK-SHA256 with CCMP-128 only (no TKIP, GCMP, SAE or
-802.1X/EAP); PMF (IGTK, BIP, protected management frames and their
+Limits: PSK, PSK-SHA256 and SAE with CCMP-128 only (no TKIP, GCMP or
+802.1X/EAP); SAE on group 19 only (a status 77 ends the attempt; groups
+20 and 21, SAE-PK, the Rejected Groups element and the salt it brings
+to keyseed are not there, nor password identifiers sent in the commit,
+though PT takes one), the station's side only, and the transition mode
+(choosing SAE or PSK from the RSNE) is the caller's; PMF (IGTK, BIP, protected management frames and their
 replay counter) is not there yet (ROADMAP WF layer 3); the GTK is
 compared with the last one installed only, not one per Key ID; a
 non-QoS data frame has a counter of its own beside the 16 TIDs; the
@@ -11734,7 +11796,13 @@ octet). The tests: RFC 6070
 (a data frame with Retry, PN 0xB5039776E70C), each a published value;
 the PTK and the KDF-SHA256 have no published vector in the tests yet
 (the PTK is PRF-384 over the inputs above; both are checked end to end
-only). `tests/handshake.rs` is an authenticator scripted from 12.7.6 and
+only). SAE's published vectors: RFC 9380 J.1.1 (P256_XMD:SHA-256_SSWU_RO_,
+its five messages: u[0] and u[1] mapped to Q0 and Q1, and P = Q0 + Q1;
+802.11's hash-to-field is HKDF, not expand_message_xmd, so the u values
+are taken as published) and RFC 5869 A.1 (HKDF-Expand); the reductions
+mod p and mod (r - 1) are checked at their edges. 802.11's own SAE test
+vectors are not in the tests (not reproduced from the standard yet), so
+PT, PWE, the keys and the confirm are checked end to end only. `tests/handshake.rs` is an authenticator scripted from 12.7.6 and
 12.7.7 that runs the 4-way handshake and GTK rekeys against the
 supplicant for both AKMs, checks that both sides hold the same PTK and
 GTK and that its own checks of messages 2 and 4 and group message 2
@@ -11742,7 +11810,11 @@ pass, and makes each refusal happen (group messages replayed, with a
 bad MIC, without a GTK KDE, unencrypted, before the PTK; second RSNEs
 that assign CCMP-128, TKIP or a list; a retransmitted group message 1;
 a PTK rekey with the same GTK). The CCMP replay counters are checked on
-frames the crate encrypts (no published vector covers them).
+frames the crate encrypts (no published vector covers them). `tests/sae.rs` is an AP scripted from 12.4 (its Authentication
+frames written and parsed octet by octet) against `Sae` with either PWE
+method, with and without an anti-clogging token: both end with the same
+PMK and PMKID, the PMK runs the 4-way handshake under AKM 8, and each
+refusal and the retransmission bound is made to happen.
 
 ### Plan: IPv6 (ROADMAP N3)
 

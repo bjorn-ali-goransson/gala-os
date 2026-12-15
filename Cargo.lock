@@ -3881,6 +3881,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "hmac",
+ "p256",
  "sha1",
  "sha2",
  "zeroize",
