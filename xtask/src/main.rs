@@ -10029,7 +10029,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // WF layer 2: wlanapi as a program sees it, over the simulated
-        // adapter (`wlan=sim`: kernel/src/nt/wlan.rs). Read-only: open,
+        // adapter (`wlan=sim`: kernel/src/nt/wlan/). Read-only: open,
         // enumerate, query, scan and its notification, lists, close.
         name: "wlan_test",
         cmdline: "qemu_exit wlan=sim run=wlan_test.exe",
