@@ -12351,15 +12351,17 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 ### Installing gala onto a disk
 
 gala installs itself through two front ends over one library (ROADMAP
-IN step 4): `gala setup <disk> --erase [--from <release.tar>]` (user/gala's
-module `setup`, the command line) and `installer.exe` (user/installer,
+IN step 4): `gala setup <disk> --erase|--free-space [--at <MiB>] [--from
+<release.tar>]` (user/gala's module `setup`, the command line) and
+`installer.exe` (user/installer,
 `C:\gala\installer.exe`, a window on gala's user32 as taskmgr's is). The
 steps are the `setup` library's (`setup::install`), once; a front end
 asks its questions and shows the reports. Both run as an administrator,
 as `\\.\PhysicalDrive<n>` needs.
 
 - **The system** is behind `setup::install::Platform`: files, device
-  opens, DeviceIoControl, sector writes, flushes, GUIDs, and `note`.
+  opens, DeviceIoControl, sector reads and writes, flushes, GUIDs, and
+  `note`.
   `setup::win` is it on gala and Windows (kernel32); the host tests use a
   machine in memory (`cargo test -p setup`: the steps' order, the IOCTLs
   and the layout, the FAT32 read back, each failure's step and words).
@@ -12374,17 +12376,19 @@ as `\\.\PhysicalDrive<n>` needs.
     and `net=dhcp display=virtio` (QEMU `virt`'s firmware gives no
     framebuffer). It is copied as it is: the image's own
     (`release_tar`) is its machine's.
-  - `Partition`: IOCTL_DISK_GET_LENGTH_INFO, then
+  - `Partition` (erasing, `install::Mode::Erase`): IOCTL_DISK_GET_LENGTH_INFO, then
     IOCTL_DISK_CREATE_DISK (GPT, a new disk GUID, 128 entries),
     IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI system partition (256 MiB
     at 1 MiB) and gala's C: partition over the rest of the usable range
     (`Plan`: whole MiB; at least 64 MiB, else refused with the size
     needed), IOCTL_DISK_UPDATE_PROPERTIES.
   - `Esp`: the EFI system partition, opened as
-    `\\?\GLOBALROOT\Device\Harddisk<disk>\Partition1`, gets a FAT32
+    `\\?\GLOBALROOT\Device\Harddisk<disk>\Partition<n>`, gets a FAT32
     volume of the release's files (`setup::fat32`: Microsoft's FAT32
     geometry, contiguous clusters, long names, a fixed date: the same
-    release makes the same volume), flushed.
+    release makes the same volume), flushed; or, into free space beside
+    an EFI system partition that is there, the files are added to its
+    volume (below).
   - `Flush`: the disk flushed. `Done`: what the disk now is.
   - Not install steps, reported the same way as `Noted`: `Disks` (a
     disk listed for a choice), `Confirm` (its erasure asked),
@@ -12394,6 +12398,87 @@ as `\\.\PhysicalDrive<n>` needs.
   formats it. A machine whose disk has gala's C: partition keeps C:
   without `persist` on its command line (`persist::installed`, logged),
   as a release's has none.
+- **Into free space** (`install::Mode::FreeSpace`; `gala setup <disk>
+  --free-space [--at <MiB>]`, installer.exe's "Install into free space",
+  an answer file's `free-space`): gala goes onto a GPT disk beside what
+  is there, and every partition and its data are kept.
+  - The free space (`setup::layout`, from IOCTL_DISK_GET_DRIVE_LAYOUT_EX):
+    the layout's usable range (StartingUsableOffset, UsableLength) less
+    every partition, each run cut to whole MiB at both ends; the largest
+    run (the first of equals) is taken, or with `--at` the space from that
+    MiB to the end of the run holding it.
+  - The plan (`install::plan_free`, pure): the disk's own EFI system
+    partition (the first of that type by number) is reused if it has one:
+    gala's files go into its volume and C: takes the whole run (at least
+    64 MiB). Without one, a new EFI system partition of 256 MiB starts
+    the run and C: takes the rest (at least 320 MiB in all). Refused, with
+    the reason and nothing written (`partition failed`, exit 4): an MBR
+    disk (gala writes GPT tables only), a disk with no table (RAW: nothing
+    on it is known to be free, it may hold a volume without a table;
+    erasing is the way), a disk holding gala's C: already, no free run at
+    `--at`, and too little free space, with what gala needs ("the free
+    space (210 MiB at 301 MiB) is too small: gala needs 320 MiB (an EFI
+    system partition of 256 MiB and C: of at least 64 MiB)").
+  - An existing EFI system partition is checked before anything is
+    written: its volume opened and every one of gala's paths looked up
+    (`setup::fatadd`, below); one that is not FAT32, already holds a path
+    of gala's, or has too little room refuses the install with the
+    partition, the path or the MiB free and needed.
+  - `Partition`: IOCTL_DISK_SET_DRIVE_LAYOUT_EX with the layout read
+    (its disk GUID, usable range and entry count) and every partition
+    there as the disk gave it (its PARTITION_INFORMATION_EX unchanged,
+    in its order), then gala's (the new EFI system partition if any, then
+    C:); IOCTL_DISK_UPDATE_PROPERTIES; the layout read again and gala's
+    partitions' numbers taken from it by their GUIDs (the numbers are the
+    system's to give). No CREATE_DISK: the table is the disk's own, with
+    entries added.
+  - `Esp`: a new EFI system partition gets the release's FAT32 volume as
+    when erasing; an existing one gets the release's files added
+    (`setup::fatadd`): each at its own path, except a loader in the
+    removable-media directory `EFI/BOOT/` that is there already (another
+    system's `BOOTX64.EFI`), which is kept, gala's loader going to
+    `EFI/gala/` instead.
+  - What boots gala: the firmware's removable-media path
+    (`EFI/BOOT/BOOTX64.EFI`, or BOOTAA64.EFI) of the EFI system partition
+    gala's files are in, as on an erased disk; the partition need not be
+    the first (`install_free_space`: partition 3). Where that path is
+    another system's, the install is done but the disk does not boot gala
+    by itself: its `done` words say so ("gala's loader is EFI/gala/, which
+    boots only once a firmware boot entry names it (gala makes none
+    yet)"), and `Installed::boots` is false. A firmware boot entry (UEFI
+    variables) is the open item (ROADMAP IN step 3). gala's tree keeps the
+    release's own paths (`boot/` at the volume's root, as the image's),
+    because the sealed limine.conf names its files by those paths and its
+    hash is enrolled in the loader (R8, "Chain of trust"); a volume where
+    one of them is taken is refused rather than resealed.
+  - **Invariants**: nothing on the disk outside the table's sectors and
+    gala's own partitions is written, apart from the new directory
+    entries, FAT entries and FSInfo of a reused EFI system partition;
+    no file there is overwritten, moved or deleted. Every refusal comes
+    before the first write.
+- **Adding files to a FAT32 volume** (`setup::fatadd`, from Microsoft's
+  FAT specification 1.03; host-tested against gala's own FAT32 writer
+  and, where the host has dosfstools and mtools, a volume `mkfs.fat`
+  made, checked after by `fsck.fat -n` and read back by `mtype`): the
+  BPB read and checked (512-byte sectors; FAT32 by its cluster count,
+  65525 or more, as the specification decides the type: a FAT12 or
+  FAT16 volume is refused, said so); the FAT read whole (the active copy
+  when mirroring is off); directories followed through their chains,
+  long names read. `plan` looks every path up (a path there, or a file
+  where a directory of it is, is refused), finds each existing
+  directory's first run of free slots (deleted entries, or past the end
+  marker; a directory with too few gets clusters added to its chain),
+  counts the clusters and refuses a volume without them (`Full`: the
+  bytes free and needed), all before writing. `commit` writes in an
+  order that keeps the volume readable at each point: the files' and new
+  directories' clusters, then the FAT's changed sectors (each copy, or
+  the active one), then the existing directories' changed sectors (what
+  links the new tree in), then FSInfo's free count and next-free hint.
+  An add cut short leaves at worst clusters marked used that no entry
+  names (what a volume check reclaims), never an entry naming clusters
+  not written. Short names: a name that is its own upper-case 8.3 name
+  is used as it is, others get long-name entries and `G0000001`...,
+  none taken twice in a directory.
 - **Every step is said to the kernel** (`Platform::note`;
   `setup::win` through GalaDesktopAction's ACTION_SETUP_STEP,
   `nt::action`, looked up at run time so that on Windows the steps stay
@@ -12406,13 +12491,20 @@ as `\\.\PhysicalDrive<n>` needs.
   its size (IOCTL_DISK_GET_LENGTH_INFO), its model
   (IOCTL_STORAGE_QUERY_PROPERTY's StorageDeviceProperty: vendor and
   product; "Disk" below) and what is on it (IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
-  `empty`, how many partitions, or gala's C:). A disk holding a partition
-  of gala's C: type is listed and not offered: the machine may run from
-  it (`gala setup <disk> --erase` still takes it).
+  `empty`; how many partitions and the largest free run, "2 partitions,
+  394 MiB free", or "(MBR)"; or gala's C:), the layout kept for a
+  free-space plan (`Disk::free_plan`). A disk holding a partition of
+  gala's C: type is listed and not offered: the machine may run from it
+  (`gala setup <disk> --erase` still takes it).
 - **The window** (installer.exe; its pages are the crate's library,
   `installer::Model`, host-tested with `cargo test -p installer`): the
   disks (Up and Down among those offered, Enter or Next, Esc or Cancel:
-  exit 7), the confirmation that names the disk, its size and model and
+  exit 7); for a disk with partitions, a choice between "Install into
+  free space" (the plan's words: what goes where and that the partitions
+  there are kept, offered only when gala fits, else "Not offered:" and
+  why; its button installs at once) and "Erase the disk" (Up and Down;
+  Next goes on to the erasure's confirmation; Esc or Back); the
+  confirmation that names the disk, its size and model and
   says it will be erased, all of it (ERASE typed, any case, enables
   "Erase and install"; Esc or Back), the progress (each step pending,
   running, done or failed with its words; the install runs on a thread
@@ -12422,13 +12514,16 @@ as `\\.\PhysicalDrive<n>` needs.
   nothing: the disk would be neither what it was nor gala's. The window
   is at (320, 140), its client 640 x 440 (the screen checks press keys
   and read pixels there).
-- **The command**: without `--erase` nothing is written. Each step is
+- **The command**: without `--erase` or `--free-space` (not both;
+  `--at` only with `--free-space`) nothing is written. Each step is
   printed as it ends (`gala setup: disk partitioned: ...`, `EFI system
   partition written: FAT32, N files, M of T MiB`, `disk flushed`,
   `done: ...`). With no disk and a console on standard input it asks
   instead (the release read first, so a missing one is said before
   anything is chosen; the disks listed; a disk's number; ERASE typed
-  out; Enter alone cancels either) and ends with `press Enter to
+  out, or, for a disk with partitions where gala fits, FREE for its free
+  space, both choices printed first, or why the free space will not do;
+  Enter alone cancels either) and ends with `press Enter to
   close.`.
 - **Unattended** (`setup::answer`; Windows Setup's autounattend.xml on
   its medium is the model, not the format): `gala setup --answer <file>
@@ -12439,7 +12534,11 @@ as `\\.\PhysicalDrive<n>` needs.
   - `disk` (required): `<n>` (`\\.\PhysicalDrive<n>`), `only-empty` (the
     one disk without partitions) or `first-at-least <N> GiB` (the
     lowest-numbered disk of at least N GiB);
-  - `erase` (required): `yes`, the erasure confirmed;
+  - `erase`: `yes`, the erasure confirmed;
+  - `free-space`: `yes` (the largest free run) or `at <N> MiB`: into
+    the disk's free space, its partitions kept. One of `erase = yes` and
+    `free-space` is required, not both; `free-space` with `disk =
+    only-empty` is refused (an empty disk has nothing to keep);
   - `reboot` (optional, `no` by default): `yes` restarts the machine
     after the install.
   A key not listed, a key twice or a line with no `=` refuses the whole
@@ -12451,10 +12550,13 @@ as `\\.\PhysicalDrive<n>` needs.
   is said whatever else is missing. **Refused** (`answer failed:
   refused: <rule> ...`, exit 4, nothing written) when the rule matches
   no disk, when `only-empty` matches more than one, and when the disk it
-  picks holds gala's C: (the machine may run from it) or any partition
-  (someone's data): an answer file installs only onto an empty disk,
+  picks holds gala's C: (the machine may run from it) or, erasing, any
+  partition (someone's data): an answer file erases only an empty disk,
   and `first-at-least` never skips a full disk to take the next one.
-  Never erased: a disk the rule does not pick unambiguously.
+  Never erased: a disk the rule does not pick unambiguously. With
+  `free-space` a disk with partitions is what is expected; the install's
+  own refusals (an MBR disk, too little free space, ...) are its
+  `partition failed`.
 - **At boot**: the kernel looks for a boot module named
   `gala-unattend.txt` (`run_answer_file`, before the `run=` programs):
   an image made with one (`cargo xtask iso --file
@@ -12505,12 +12607,35 @@ as `\\.\PhysicalDrive<n>` needs.
   512 MiB disk and restarts the machine; the last boot is from the disk
   alone, to the desktop); `install_unattended_refused` (`disk = 0` on a
   disk holding gala's C: partition: refused with the reason, the table
-  and the EFI system partition unchanged). `cargo test -p setup` covers
-  the answer file's reading and each rule's choice, ambiguity and
-  refusals on a machine in memory.
+  and the EFI system partition unchanged); `install_free_space` (`gala
+  setup 0 --free-space` on a 512 MiB GPT disk with two data partitions
+  of known bytes at 1 and 480 MiB: gala's EFI system partition and C:
+  become partitions 3 and 4 in the run between; the last boot is from the
+  disk alone with C: in partition 4; xtask's check reads the table back
+  and finds the two entries and both partitions' bytes as they were);
+  `install_free_space_esp` (an answer file, `disk = 0`, `free-space =
+  yes`, `reboot = yes`, on a disk whose EFI system partition mtools made
+  as another system's, FAT32 with 1 KiB clusters, holding
+  `EFI/Microsoft/Boot/bootmgfw.efi`, and a data partition after it:
+  gala's files go into that volume, C: is partition 3, the last boot is
+  from the disk alone; the check finds the volume clean by `fsck.fat -n`,
+  the other system's file and the data partition unchanged). xtask lays
+  these disks out and checks them as whole files (`FILE_DISKS`).
+  `cargo test -p setup` covers the answer file's reading and each rule's
+  choice, ambiguity and refusals, the free space and the free-space
+  plans and refusals, an existing EFI system partition (its files kept,
+  a taken removable-media path), on a machine in memory whose disks
+  answer the layout IOCTLs as a disk does.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
-- Limits: the whole disk only (no free-space install), one disk the
+- Limits: GPT disks only for free space (MBR tables are not written:
+  ROADMAP IN step 1); no firmware boot entry (a reused EFI system
+  partition whose removable-media path is another system's leaves gala
+  installed but not booted by itself; ROADMAP IN step 3); an EFI system
+  partition is reused only if it is FAT32 of 512-byte sectors (a 4Kn
+  disk's 260 MiB one is refused, as the kernel drives 512-byte sectors
+  only); no partition is shrunk to make room (step 5's Windows-side
+  tool); one disk the
   kernel drives (`\\.\PhysicalDrive0`: an installer booted from a USB
   stick sees the machine's disk as disk 0 only while the stick is not a
   disk gala drives). An answer file is found only among the image's

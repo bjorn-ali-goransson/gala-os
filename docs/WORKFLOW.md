@@ -956,6 +956,13 @@ image, what the image must hold afterwards).
   A driver change runs the scenarios of each controller
   (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`, and
   `persist_test,persist_nvme`).
+- `setup` and `check` see an image of up to 64 MiB whole, of a larger
+  one only its first MiB. A larger disk with a layout of its own (a GPT
+  with its backup at the end, partitions holding known bytes) is laid out
+  and checked as a file by `FILE_DISKS` (scenario, lay out, check):
+  `install_free_space` and `install_free_space_esp`, whose checks read
+  the table back, compare the partitions' bytes, and run `fsck.fat -n`
+  and `mtype` (dosfstools, mtools) on an EFI system partition.
 - Raw disk access needs an administrator, so their programs run
   `as=system`.
 - `earlier_boots` boots the same image first (each with the lines its
@@ -2158,9 +2165,11 @@ An image that installs itself with no questions (ROADMAP IN step 4,
 ARCHITECTURE "Installing gala onto a disk"): `cargo xtask iso --file
 path/to/gala-unattend.txt` (the file must have that name: the kernel
 finds it among the boot modules and runs `gala setup --answer` at
-boot). It erases the disk its `disk =` rule picks once booted, so keep
-such an image away from machines whose disks matter; the rule refuses
-any disk with partitions on it. Writing the file onto a stick made
+boot). With `erase = yes` it erases the disk its `disk =` rule picks
+once booted, so keep such an image away from machines whose disks
+matter; the rule refuses any disk with partitions on it. With
+`free-space = yes` it goes into the picked disk's free space and keeps
+its partitions (`user/setup/unattend/free-space`). Writing the file onto a stick made
 from another image does nothing: the sealed limine.conf names the
 modules.
 

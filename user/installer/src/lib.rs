@@ -11,9 +11,15 @@
 //!   what is on it; Up and Down move the choice among the disks offered
 //!   (one holding gala's C: is listed and not offered), Enter or Next
 //!   goes on, Esc or Cancel ends the program (exit 7, nothing written).
+//! - [`Page::How`], for a disk with partitions: "Install into free
+//!   space" (what goes where, and that its partitions are kept; offered
+//!   only where gala fits, else why not) beside "Erase the disk"; Up and
+//!   Down choose; Enter or the primary button ("Install into free space",
+//!   which installs at once, or "Next" to the erasure's confirmation); Esc
+//!   or Back returns to the disks. An empty disk skips it.
 //! - [`Page::Confirm`]: the chosen disk named and said to be erased, all
 //!   of it; the word ERASE typed (any case) enables "Erase and install",
-//!   which Enter presses too; Esc or Back returns to the disks.
+//!   which Enter presses too; Esc or Back returns to the page before.
 //! - [`Page::Progress`]: the install's steps, each pending, running, done
 //!   or failed, with what it said; no input.
 //! - [`Page::Done`] or [`Page::Failed`]: what the disk now is, or what
@@ -30,11 +36,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use setup::disks::Disk;
-use setup::install::{EXIT_CANCELLED, EXIT_DONE, Failure, Progress, State, Step};
+use setup::install::{EXIT_CANCELLED, EXIT_DONE, Failure, FreePlan, Mode, Progress, State, Step};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Disks,
+    How,
     Confirm,
     Progress,
     Done,
@@ -64,11 +71,14 @@ pub enum Button {
 pub enum Command {
     /// Nothing but drawing the page again.
     Redraw,
-    /// The confirmation is up for this disk (the window says so to the
-    /// system: Step::Confirm).
+    /// The choice between its free space and erasing it is up for this
+    /// disk (the window says so to the system: Step::Confirm).
+    Choose(u32),
+    /// The erasure's confirmation is up for this disk (the window says so
+    /// to the system: Step::Confirm).
     Confirm(u32),
-    /// Install onto this disk now.
-    Install(u32),
+    /// Install onto this disk now, as `Mode` says.
+    Install(u32, Mode),
     /// The user cancelled (the window says so: Step::Cancelled), then
     /// ends with EXIT_CANCELLED.
     Cancel,
@@ -85,6 +95,13 @@ pub struct StepView {
     pub text: String,
 }
 
+/// The choices of the How page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    FreeSpace,
+    Erase,
+}
+
 /// The word typed to confirm.
 pub const CONFIRM_WORD: &str = "ERASE";
 /// The longest text the confirmation's field takes.
@@ -97,6 +114,10 @@ pub struct Model {
     pub selected: Option<usize>,
     /// What was typed on the confirmation page.
     pub typed: String,
+    /// The How page's choice, and the chosen disk's free-space plan (or
+    /// why it has none).
+    pub how: How,
+    pub free: Option<Result<FreePlan, String>>,
     pub steps: Vec<StepView>,
     /// The done page's words, or the failure's.
     pub outcome: String,
@@ -119,6 +140,8 @@ impl Model {
             disks,
             selected,
             typed: String::new(),
+            how: How::Erase,
+            free: None,
             steps,
             outcome: String::new(),
             exit: EXIT_DONE,
@@ -161,6 +184,10 @@ impl Model {
     pub fn buttons(&self) -> (Option<&'static str>, Option<&'static str>) {
         match self.page {
             Page::Disks => (Some("Next"), Some("Cancel")),
+            Page::How if self.how == How::FreeSpace => {
+                (Some("Install into free space"), Some("Back"))
+            }
+            Page::How => (Some("Next"), Some("Back")),
             Page::Confirm => (Some("Erase and install"), Some("Back")),
             Page::Progress => (None, None),
             Page::Done | Page::Failed => (Some("Close"), None),
@@ -171,10 +198,16 @@ impl Model {
     pub fn primary_enabled(&self) -> bool {
         match self.page {
             Page::Disks => self.selected.is_some(),
+            Page::How => self.how == How::Erase || self.free_ok(),
             Page::Confirm => self.confirmed(),
             Page::Progress => false,
             Page::Done | Page::Failed => true,
         }
+    }
+
+    /// Whether gala fits the chosen disk's free space.
+    pub fn free_ok(&self) -> bool {
+        matches!(self.free, Some(Ok(_)))
     }
 
     /// The next offered disk from the chosen one, `down` or up.
@@ -201,8 +234,18 @@ impl Model {
                 self.step_choice(true);
                 Command::Redraw
             }
+            (Page::How, Key::Up) => {
+                if self.free_ok() {
+                    self.how = How::FreeSpace;
+                }
+                Command::Redraw
+            }
+            (Page::How, Key::Down) => {
+                self.how = How::Erase;
+                Command::Redraw
+            }
             (_, Key::Enter) => self.press(Button::Primary),
-            (Page::Disks | Page::Confirm, Key::Escape) => self.press(Button::Secondary),
+            (Page::Disks | Page::How | Page::Confirm, Key::Escape) => self.press(Button::Secondary),
             (Page::Done | Page::Failed, Key::Escape) => self.press(Button::Primary),
             (Page::Confirm, Key::Backspace) => {
                 self.typed.pop();
@@ -220,8 +263,17 @@ impl Model {
     pub fn press(&mut self, b: Button) -> Command {
         match (self.page, b) {
             (Page::Disks, Button::Primary) => match self.chosen() {
+                // A disk with partitions: its free space, or erasing it.
+                Some(d) if d.partitions > 0 => {
+                    let n = d.n;
+                    self.free = Some(d.free_plan(None));
+                    self.how = if self.free_ok() { How::FreeSpace } else { How::Erase };
+                    self.page = Page::How;
+                    Command::Choose(n)
+                }
                 Some(d) => {
                     let n = d.n;
+                    self.free = None;
                     self.page = Page::Confirm;
                     self.typed.clear();
                     Command::Confirm(n)
@@ -229,16 +281,32 @@ impl Model {
                 None => Command::Redraw,
             },
             (Page::Disks, Button::Secondary) => Command::Cancel,
+            (Page::How, Button::Primary) => match (self.chosen().map(|d| d.n), self.how) {
+                (Some(n), How::FreeSpace) if self.free_ok() => {
+                    self.page = Page::Progress;
+                    Command::Install(n, Mode::FreeSpace(None))
+                }
+                (Some(n), How::Erase) => {
+                    self.page = Page::Confirm;
+                    self.typed.clear();
+                    Command::Confirm(n)
+                }
+                _ => Command::Redraw,
+            },
+            (Page::How, Button::Secondary) => {
+                self.page = Page::Disks;
+                Command::Redraw
+            }
             (Page::Confirm, Button::Primary) => match self.chosen() {
                 Some(d) if self.confirmed() => {
                     let n = d.n;
                     self.page = Page::Progress;
-                    Command::Install(n)
+                    Command::Install(n, Mode::Erase)
                 }
                 _ => Command::Redraw,
             },
             (Page::Confirm, Button::Secondary) => {
-                self.page = Page::Disks;
+                self.page = if self.free.is_some() { Page::How } else { Page::Disks };
                 self.typed.clear();
                 Command::Redraw
             }
@@ -291,6 +359,7 @@ mod tests {
             partitions: 0,
             gala_c,
             model: String::from("Virtio Block Device"),
+            layout: None,
         }
     }
 
@@ -319,7 +388,7 @@ mod tests {
         m.key(Key::Backspace);
         typed(&mut m, "e");
         assert!(m.primary_enabled());
-        assert_eq!(m.key(Key::Enter), Command::Install(1));
+        assert_eq!(m.key(Key::Enter), Command::Install(1, Mode::Erase));
         assert_eq!((m.page, m.buttons()), (Page::Progress, (None, None)));
         // Keys do nothing while it installs.
         assert_eq!(m.key(Key::Escape), Command::Redraw);
@@ -382,5 +451,67 @@ mod tests {
         assert_eq!((m.page, m.exit), (Page::Failed, EXIT_FAILED));
         assert_eq!(m.steps[2].state, Some(State::Failed));
         assert_eq!(m.key(Key::Escape), Command::Exit(EXIT_FAILED));
+    }
+
+    /// A 512 MiB disk with a GPT of `parts` (type, first MiB, MiB).
+    fn kept(n: u32, parts: &[([u8; 16], u64, u64)]) -> Disk {
+        let mut l = vec![0u8; 48 + 144 * parts.len()];
+        l[0..4].copy_from_slice(&1u32.to_le_bytes());
+        l[4..8].copy_from_slice(&(parts.len() as u32).to_le_bytes());
+        l[24..32].copy_from_slice(&(34u64 * 512).to_le_bytes());
+        l[32..40].copy_from_slice(&((512u64 << 20) - 68 * 512).to_le_bytes());
+        for (i, (kind, first, len)) in parts.iter().enumerate() {
+            let at = 48 + 144 * i;
+            l[at + 8..at + 16].copy_from_slice(&(first << 20).to_le_bytes());
+            l[at + 16..at + 24].copy_from_slice(&(len << 20).to_le_bytes());
+            l[at + 24..at + 28].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            l[at + 32..at + 48].copy_from_slice(kind);
+        }
+        Disk {
+            n,
+            bytes: 512 << 20,
+            partitions: parts.len() as u32,
+            gala_c: false,
+            model: String::new(),
+            layout: setup::layout::Layout::parse(&l),
+        }
+    }
+
+    #[test]
+    fn a_disk_with_partitions_offers_its_free_space_beside_erasing() {
+        let mut m = Model::new(vec![kept(0, &[([0xa2; 16], 1, 32)])], None);
+        assert_eq!(m.key(Key::Enter), Command::Choose(0));
+        assert_eq!((m.page, m.how), (Page::How, How::FreeSpace));
+        assert!(m.free_ok() && m.primary_enabled());
+        assert_eq!(m.buttons(), (Some("Install into free space"), Some("Back")));
+        // Down to erasing, Next to its confirmation, Back to here.
+        m.key(Key::Down);
+        assert_eq!(m.buttons(), (Some("Next"), Some("Back")));
+        assert_eq!(m.key(Key::Enter), Command::Confirm(0));
+        assert_eq!(m.page, Page::Confirm);
+        m.key(Key::Escape);
+        assert_eq!(m.page, Page::How);
+        m.key(Key::Up);
+        assert_eq!(m.key(Key::Enter), Command::Install(0, Mode::FreeSpace(None)));
+        assert_eq!(m.page, Page::Progress);
+    }
+
+    #[test]
+    fn free_space_gala_does_not_fit_is_not_offered_and_says_why() {
+        // 300 MiB taken: 210 MiB free, gala needs 320.
+        let mut m = Model::new(vec![kept(0, &[([0xa2; 16], 1, 300)])], None);
+        m.key(Key::Enter);
+        assert_eq!((m.page, m.how), (Page::How, How::Erase));
+        let why = m.free.clone().unwrap().unwrap_err();
+        assert!(why.starts_with("the free space (210 MiB at 301 MiB) is too small"), "{why}");
+        m.key(Key::Up);
+        assert_eq!(m.how, How::Erase, "not offered");
+        assert_eq!(m.key(Key::Escape), Command::Redraw);
+        assert_eq!(m.page, Page::Disks);
+        // An empty disk goes straight to the erasure's confirmation.
+        let mut m = Model::new(vec![disk(0, false)], None);
+        assert_eq!(m.key(Key::Enter), Command::Confirm(0));
+        m.key(Key::Escape);
+        assert_eq!(m.page, Page::Disks);
     }
 }

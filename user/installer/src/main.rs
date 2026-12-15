@@ -1,7 +1,8 @@
 //! gala's `installer.exe` (ROADMAP IN step 4; ARCHITECTURE "Installing
 //! gala onto a disk"): the graphical installer. One window that lists the
-//! machine's disks, asks for the one to install onto, has the user type
-//! ERASE to confirm its erasure, shows each step of the install as it
+//! machine's disks, asks for the one to install onto, offers a disk with
+//! partitions' free space beside erasing it (its partitions kept), has
+//! the user type ERASE to confirm an erasure, shows each step of the install as it
 //! runs and ends on a done or a failed page. The pages are this crate's
 //! library (`installer::Model`); the install is the `setup` library's,
 //! the same `gala setup` runs (`setup::install`), on a thread of its own
@@ -28,8 +29,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
-use installer::{Button, Command, Key, Model, Page};
-use setup::install::{self, Failure, Progress, State, Step};
+use installer::{Button, Command, How, Key, Model, Page};
+use setup::install::{self, Failure, Mode, Progress, State, Step};
 use setup::win::Win;
 
 type Bool = i32;
@@ -222,6 +223,7 @@ const FRAME_H: i32 = 34;
 const MARGIN: i32 = 24;
 const LIST_Y: i32 = 110;
 const DISK_ROW_H: i32 = 44;
+const HOW_ROW_H: i32 = 52;
 const STEP_ROW_H: i32 = 48;
 /// The done and failed pages' mark and words, above the steps (all four
 /// fit above the buttons under them).
@@ -363,7 +365,7 @@ fn paint(u: &Ui, dc: &Dc) {
                 MARGIN,
                 60,
                 width,
-                "Choose the disk to install gala onto. Everything on it will be erased.",
+                "Choose the disk to install gala onto: all of it, or its free space.",
                 f.normal,
                 TEXT_DIM,
             );
@@ -382,6 +384,41 @@ fn paint(u: &Ui, dc: &Dc) {
                 dc.text(MARGIN + 16, y + 3, width - 32, &name, f.bold, color);
                 let what = alloc::format!("{} - {}", d.size_and_model(), d.contents());
                 dc.text(MARGIN + 16, y + 21, width - 32, &what, f.normal, TEXT_DIM);
+            }
+        }
+        Page::How => {
+            if let Some(d) = m.chosen() {
+                let line = alloc::format!(
+                    "Disk {} ({}) has {}. How should gala go onto it?",
+                    d.n,
+                    d.size_and_model(),
+                    d.contents()
+                );
+                dc.text(MARGIN, 60, width, &line, f.normal, TEXT_DIM);
+            }
+            let free_words = match &m.free {
+                Some(Ok(plan)) => plan.text(),
+                Some(Err(why)) => alloc::format!("Not offered: {why}"),
+                None => String::new(),
+            };
+            let rows = [
+                (How::FreeSpace, "Install into free space", free_words.as_str(), m.free_ok()),
+                (
+                    How::Erase,
+                    "Erase the disk",
+                    "Everything on it is lost: an EFI system partition and gala's C: over all of it.",
+                    true,
+                ),
+            ];
+            for (i, (how, title, words, offered)) in rows.iter().enumerate() {
+                let y = LIST_Y + HOW_ROW_H * i as i32;
+                if m.how == *how {
+                    dc.fill(MARGIN, y, width, HOW_ROW_H - 6, SELECTED);
+                    dc.fill(MARGIN, y + 8, 3, HOW_ROW_H - 22, ACCENT);
+                }
+                let color = if *offered { TEXT } else { TEXT_DIM };
+                dc.text(MARGIN + 16, y + 3, width - 32, title, f.bold, color);
+                dc.text(MARGIN + 16, y + 21, width - 32, words, f.normal, TEXT_DIM);
             }
         }
         Page::Confirm => {
@@ -486,13 +523,27 @@ fn button_at(m: &Model, x: i32, y: i32) -> Option<Button> {
 fn command(u: &mut Ui, c: Command) {
     match c {
         Command::Redraw => {}
-        Command::Confirm(n) => {
+        Command::Choose(n) => {
             if let Some(d) = u.model.chosen() {
-                let text = install::confirm_text(d);
+                let erase = install::confirm_text(d, Mode::Erase);
+                let text = match &u.model.free {
+                    Some(Ok(_)) => alloc::format!(
+                        "{erase}; or {}",
+                        install::confirm_text(d, Mode::FreeSpace(None))
+                    ),
+                    Some(Err(why)) => alloc::format!("{erase}; not into its free space: {why}"),
+                    None => erase,
+                };
                 note(u, Step::Confirm, Some(n), &text);
             }
         }
-        Command::Install(n) => start_install(u, n),
+        Command::Confirm(n) => {
+            if let Some(d) = u.model.chosen() {
+                let text = install::confirm_text(d, Mode::Erase);
+                note(u, Step::Confirm, Some(n), &text);
+            }
+        }
+        Command::Install(n, mode) => start_install(u, n, mode),
         Command::Cancel => {
             note(u, Step::Cancelled, None, "cancelled: nothing was written");
             end(u, Model::cancelled());
@@ -511,6 +562,7 @@ fn end(u: &mut Ui, code: u32) {
 struct Job {
     hwnd: Hwnd,
     disk: u32,
+    mode: Mode,
 }
 
 fn post(hwnd: Hwnd, msg: u32, boxed: *mut c_void) -> bool {
@@ -538,7 +590,7 @@ extern "system" fn install_thread(param: *mut c_void) -> u32 {
         }
     };
     let result = install::read_release(&mut win, install::DEFAULT_RELEASE, &mut front)
-        .and_then(|tar| install::install(&mut win, job.disk, &tar, &mut front))
+        .and_then(|tar| install::install(&mut win, job.disk, &tar, job.mode, &mut front))
         .map(|_| ());
     let raw = Box::into_raw(Box::new(result));
     if !post(hwnd, WM_APP_FINISHED, raw.cast()) {
@@ -548,8 +600,8 @@ extern "system" fn install_thread(param: *mut c_void) -> u32 {
     0
 }
 
-fn start_install(u: &mut Ui, disk: u32) {
-    let job = Box::into_raw(Box::new(Job { hwnd: u.hwnd, disk }));
+fn start_install(u: &mut Ui, disk: u32, mode: Mode) {
+    let job = Box::into_raw(Box::new(Job { hwnd: u.hwnd, disk, mode }));
     // SAFETY: the thread takes the box; on failure it is still ours.
     let thread = unsafe {
         CreateThread(core::ptr::null_mut(), 0, install_thread, job.cast(), 0, core::ptr::null_mut())
@@ -626,6 +678,12 @@ extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isiz
                 if u.model.disks.get(i).is_some_and(|d| d.offered()) {
                     u.model.selected = Some(i);
                 }
+            } else if u.model.page == Page::How && y >= LIST_Y {
+                match (y - LIST_Y) / HOW_ROW_H {
+                    0 if u.model.free_ok() => u.model.how = How::FreeSpace,
+                    1 => u.model.how = How::Erase,
+                    _ => {}
+                }
             }
             redraw(hwnd);
             0
@@ -657,7 +715,7 @@ extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isiz
                 // The install cannot be stopped halfway: the disk would be
                 // neither what it was nor gala's.
                 Page::Progress => Command::Redraw,
-                Page::Disks | Page::Confirm => Command::Cancel,
+                Page::Disks | Page::How | Page::Confirm => Command::Cancel,
                 Page::Done | Page::Failed => Command::Exit(u.model.exit),
             };
             command(u, c);

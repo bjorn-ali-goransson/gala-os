@@ -10,14 +10,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::install::{
-    ERROR_ACCESS_DENIED, GALA_C_TYPE, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
-    IOCTL_STORAGE_QUERY_PROPERTY, LAYOUT_HEADER, MIB, PARTITION, Platform, STYLE_GPT, disk_path,
+    self, ERROR_ACCESS_DENIED, FreePlan, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+    IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY, LAYOUT_HEADER, MIB, PARTITION,
+    Platform, disk_path,
 };
+use crate::layout::{Layout, MAX_PARTITIONS, STYLE_MBR};
 
 /// The disks looked for (`\\.\PhysicalDrive0` on).
 pub const MAX_DISKS: u32 = 16;
-/// The most partitions a listed disk's layout is read with.
-const MAX_PARTITIONS: usize = 128;
 /// STORAGE_DEVICE_DESCRIPTOR's fixed part, and the room its strings get.
 const DESCRIPTOR: usize = 40;
 const DESCRIPTOR_ROOM: usize = 512;
@@ -33,6 +33,8 @@ pub struct Disk {
     pub gala_c: bool,
     /// The vendor and product the device reports ("" if none).
     pub model: String,
+    /// Its partitions and free space as read (None: not read).
+    pub layout: Option<Layout>,
 }
 
 impl Disk {
@@ -54,16 +56,36 @@ impl Disk {
         }
     }
 
-    /// What is on it, for a person choosing.
+    /// What is on it, for a person choosing: "empty", "2 partitions, 447
+    /// MiB free", "1 partition (MBR)".
     pub fn contents(&self) -> String {
         if self.gala_c {
-            String::from("gala's C: is on it (not offered: this machine may run from it)")
-        } else if self.partitions == 0 {
-            String::from("empty")
-        } else if self.partitions == 1 {
-            String::from("1 partition (erased if chosen)")
+            return String::from("gala's C: is on it (not offered: this machine may run from it)");
+        }
+        if self.partitions == 0 {
+            return String::from("empty");
+        }
+        let n = if self.partitions == 1 {
+            String::from("1 partition")
         } else {
-            format!("{} partitions (erased if chosen)", self.partitions)
+            format!("{} partitions", self.partitions)
+        };
+        match &self.layout {
+            Some(l) if l.gpt() => match l.largest_free() {
+                Some(run) => format!("{n}, {} MiB free", run.length / MIB),
+                None => format!("{n}, no free space"),
+            },
+            Some(l) if l.style == STYLE_MBR => format!("{n} (MBR)"),
+            _ => n,
+        }
+    }
+
+    /// Where a free-space install would put gala on it (the largest free
+    /// run, or the free space from `at`), or why it cannot.
+    pub fn free_plan(&self, at: Option<u64>) -> Result<FreePlan, String> {
+        match &self.layout {
+            Some(l) => install::plan_free(l, self.n, at),
+            None => Err(format!("disk {}'s partitions could not be read; nothing written", self.n)),
         }
     }
 
@@ -76,22 +98,10 @@ impl Disk {
 /// How many partitions a DRIVE_LAYOUT_INFORMATION_EX has (those with a
 /// length), and whether one of them is gala's C: (a GPT's).
 pub fn read_layout(layout: &[u8]) -> (u32, bool) {
-    let u32_at = |at: usize| {
-        layout.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    let (style, count) = (u32_at(0), (u32_at(4) as usize).min(MAX_PARTITIONS));
-    let (mut partitions, mut gala_c) = (0, false);
-    for i in 0..count {
-        let at = LAYOUT_HEADER + i * PARTITION;
-        let Some(entry) = layout.get(at..at + PARTITION) else { break };
-        let length = u64::from_le_bytes(entry[16..24].try_into().unwrap_or([0; 8]));
-        if length == 0 {
-            continue;
-        }
-        partitions += 1;
-        gala_c |= style == STYLE_GPT && entry[32..48] == GALA_C_TYPE;
+    match Layout::parse(layout) {
+        Some(l) => (l.partitions.len() as u32, l.gala_c().is_some()),
+        None => (0, false),
     }
-    (partitions, gala_c)
 }
 
 /// The model in a STORAGE_DEVICE_DESCRIPTOR: its vendor and product
@@ -135,12 +145,13 @@ pub fn list<P: Platform>(p: &mut P) -> Result<Vec<Disk>, u32> {
             Ok(_) => u64::from_le_bytes(length),
             Err(_) => 0,
         };
-        let mut layout = Vec::new();
-        let (mut partitions, mut gala_c) = (0, false);
-        if layout.try_reserve_exact(LAYOUT_HEADER + PARTITION * MAX_PARTITIONS).is_ok() {
-            layout.resize(LAYOUT_HEADER + PARTITION * MAX_PARTITIONS, 0);
-            if p.control(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut layout).is_ok() {
-                (partitions, gala_c) = read_layout(&layout);
+        let mut raw = Vec::new();
+        let (mut partitions, mut gala_c, mut layout) = (0, false, None);
+        if raw.try_reserve_exact(LAYOUT_HEADER + PARTITION * MAX_PARTITIONS).is_ok() {
+            raw.resize(LAYOUT_HEADER + PARTITION * MAX_PARTITIONS, 0);
+            if let Ok(got) = p.control(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut raw) {
+                layout = Layout::parse(&raw[..(got as usize).min(raw.len())]);
+                (partitions, gala_c) = read_layout(&raw[..(got as usize).min(raw.len())]);
             }
         }
         // STORAGE_PROPERTY_QUERY { StorageDeviceProperty, PropertyStandardQuery }.
@@ -153,7 +164,7 @@ pub fn list<P: Platform>(p: &mut P) -> Result<Vec<Disk>, u32> {
         if disks.try_reserve(1).is_err() {
             break;
         }
-        disks.push(Disk { n, bytes, partitions, gala_c, model });
+        disks.push(Disk { n, bytes, partitions, gala_c, model, layout });
     }
     Ok(disks)
 }
@@ -162,6 +173,7 @@ pub fn list<P: Platform>(p: &mut P) -> Result<Vec<Disk>, u32> {
 mod tests {
     use super::*;
     use crate::install::tests::Fake;
+    use crate::install::{GALA_C_TYPE, STYLE_GPT};
     use std::vec;
 
     fn descriptor(vendor: &str, product: &str) -> Vec<u8> {
@@ -237,12 +249,12 @@ mod tests {
             [
                 "disk 0: 65536 MiB, gala's C: is on it (not offered: this machine may run from it)",
                 "disk 1: 512 MiB, Virtio Block Device, empty",
-                "disk 3: 1024 MiB, 3 partitions (erased if chosen)",
+                "disk 3: 1024 MiB, 3 partitions, no free space",
             ]
         );
         assert_eq!(disks.iter().map(Disk::offered).collect::<Vec<_>>(), [false, true, true]);
         assert_eq!(
-            crate::install::confirm_text(&disks[1]),
+            crate::install::confirm_text(&disks[1], crate::install::Mode::Erase),
             "disk 1 (512 MiB, Virtio Block Device) will be erased, all of it"
         );
         f.denied = true;
