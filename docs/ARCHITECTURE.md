@@ -10789,14 +10789,17 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   `num_buffers`; no offloads); features MAC (and VERSION_1). It is a smoltcp `Device`; a received frame is copied out
   and its slot reposted at once, a sent frame is copied into a free
   transmit slot (counted as dropped when none is free; TCP retransmits).
-- `net::card`: the card the stack sends on, one smoltcp `Device` over
-  either a virtio-net card or the USB CDC-ECM/NCM adapter `usb` set up
-  ("USB"); `net::init` takes a virtio-net card first, else the adapter
-  (`net: usb CDC-ECM|CDC-NCM adapter, mac ...`). The frame and byte
-  counters (`card::RX_FRAMES` etc.) are the card's, whichever it is.
-  The adapter's frames go through the controller's lock, taken inside
-  the stack's (STACK before USB, never the reverse). Either card has
-  the same address and interface (index 2, "Network interfaces").
+- `net::card`: a card the stack sends on, one smoltcp `Device` over
+  either the virtio-net card or one USB CDC-ECM/NCM adapter `usb` set up
+  ("USB"), named by its usb id (`usb::net_send(id, ..)`,
+  `usb::net_receive(id, ..)`); `net::init` starts the stack with the
+  virtio-net card if there is one, else the first adapter (`net: usb
+  CDC-ECM|CDC-NCM adapter, mac ...`), and the stack adopts every other
+  adapter as it comes ("The stack"). The card's nominal speed
+  (`Card::speed`) gives its metric ("Routes"). The frame and byte
+  counters (`card::RX_FRAMES` etc.) are all the cards' together. The
+  adapters' frames go through the controller's lock, taken inside the
+  stack's (STACK before USB, never the reverse).
 - `net::loopback`: a smoltcp `Device` (medium IP, MTU 16 KiB) whose
   transmitted packets come back as received ones, from a fixed ring of
   buffers. 127.0.0.1/8 lives on its own interface: smoltcp has no
@@ -10804,10 +10807,45 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
 
 ### The stack
 
-- `net::stack`: two interfaces, `lo` (always) and `eth` (when a card was
-  found, or from the first USB adapter plugged in; 10.0.2.15/24, gateway
-  10.0.2.2, DNS 10.0.2.3: QEMU's user network), each with its own
-  smoltcp socket set, all under one `IrqMutex` (`STACK`).
+- `net::stack`: `lo` (always) and a list of cards (`Stack::cards`, at
+  most `MAX_CARDS`, 8, each a `Nic` allocated fallibly when its card
+  first comes: a virtio-net card found at boot, a USB Ethernet adapter
+  whenever it is plugged in), each interface with its own smoltcp
+  interface and socket set, all under one `IrqMutex` (`STACK`). A card
+  without `net=dhcp` takes the static 10.0.2.15/24, gateway 10.0.2.2,
+  DNS 10.0.2.3 (QEMU's user network) if no other card holds it, else
+  none (`net: interface N has no address: the static 10.0.2.15 is
+  another card's (boot with net=dhcp)`). Each card has its own address,
+  lease and DHCP client, link and default route, and follows them on its
+  own: one unplugged or its link down leaves the others as they were
+  (`multi_nic_test`: virtio-net on 10.0.3.0/24 at boot, a USB adapter
+  plugged in on 10.0.4.0/24 beside it, a page fetched over each, a
+  connection accepted on the second by a listener made before it came,
+  the second unplugged and the first going on). A socket names its
+  interface by `Side` (`Lo` or `Card(n)`).
+- **Routes** (`net::route`, host tests there): which card a packet to a
+  destination leaves by is Windows' rule as Microsoft documents it. A
+  card has a route to its own subnet (its address and prefix) and, with
+  a gateway, a default route; the longest prefix that matches wins (the
+  subnet over the default route); among equal ones the lowest metric,
+  the interface's metric plus the route's (MIB_IPFORWARD_ROW2's Metric:
+  "the summation of interface metric ... and the route metric offset");
+  a gateway's own metric is automatic, 0, so a default route's metric is
+  its interface's. The interface metric is automatic, from the link
+  speed: KB 299540 ("The Automatic Metric feature for IPv4 routes"),
+  Windows 10's table for interfaces that are not wireless: 100 Gb/s or
+  more 5, 40 Gb/s 10, 10 Gb/s 15, 2 Gb/s 20, 200 Mb/s 25, 80 Mb/s 35,
+  20 Mb/s 45, 4 Mb/s 55, 500 kb/s 65, below 75 (`interface_metric`).
+  Equal metrics: the lower interface index (gala's choice; Microsoft
+  documents none). Only a card with its link up and an address has
+  routes (Windows removes a disconnected interface's). The speeds are
+  nominal for now, not read from the device: virtio-net 1 Gb/s (metric
+  25), a USB adapter 100 Mb/s (metric 35), so with both the virtio-net
+  card's default route wins; loopback reports 1073741824 b/s and metric
+  75, as Windows does. A socket bound to one card's address sends by
+  that card whatever the routes say (`side_from`, the strong host
+  model Windows uses); one bound to 0.0.0.0 by the route's card
+  (`side_to`). A connection's local address is its card's.
 - **DHCP** (`net::dhcp`, `net=dhcp`; ROADMAP WF layer 1): the card
   starts with no address and smoltcp's DHCP client in its socket set
   (the stack's own socket: no entry, no bill, not counted). After each
@@ -10876,9 +10914,10 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
 - The card's link: virtio-net's status (VIRTIO_NET_F_STATUS, the
   configuration's `status` word; a device without the feature is always
   up), or a USB adapter's last NETWORK_CONNECTION notification
-  (`usb::net_link_up`, "USB"; down once the adapter is no longer used),
-  looked at every poll (`tend_link`). A change is logged (`net:
-  link down`, `net: link up`) with a `link down`/`link up` event, counts
+  (`usb::net_states`, "USB"; down once the adapter is no longer used),
+  looked at every poll for each card (`tend_link`). A change is logged (`net:
+  link down (interface N)`, `net: link up (interface N)`) with a `link
+  down`/`link up` event (its `index`), counts
   as an address change, and restarts the DHCP client: on the way down
   so that the lease goes at once (`net: dhcp: lease lost`), as Windows
   releases a DHCP address when the cable is pulled, on the way up so
@@ -10886,40 +10925,58 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   that goes down (Windows takes it away while the media is
   disconnected: not copied yet). The interface records carry the link
   (`dhcp_link_test`: QEMU's `set_link` under a pending NotifyAddrChange).
-- **A card that comes and goes** (ROADMAP WF layer 1): with no
-  virtio-net card, the card is whichever USB adapter `usb` has in use,
-  and each poll reads the adapter's id and link in one look
-  (`usb::net_state`, so an unplugged adapter is seen gone, never as a
-  link that went down first) and follows it (`tend_card`). Gone
-  (`card_gone`): the address and default route are taken off the
-  interface, the lease dropped (`net: dhcp: lease lost (A/P): the card
-  is gone`), the DHCP client taken out of the socket set and kept for the
-  next card (its buffer was allocated once: a new client per plug would
-  leak one), the card absent from `tcp::ethernet` and so from the
-  interface records (on Windows an unplugged adapter is not in
+- **Cards that come and go** (ROADMAP WF layer 1): each poll reads every
+  USB Ethernet adapter in use with its id and link in one look
+  (`usb::net_states`, so an unplugged adapter is seen gone, never as a
+  link that went down first) and follows them (`tend_cards`): a card
+  whose adapter is gone goes, an adapter no card drives is adopted. A
+  virtio-net card stays for the whole run. Gone (`card_gone`): the
+  address and default route are taken off its interface, the lease
+  dropped (`net: dhcp: lease lost (A/P): the card is gone (interface
+  N)`), its DHCP client taken out of the socket set and kept for the
+  next card in its slot (its buffer was allocated once: a new client per
+  plug would leak one), the card absent from `tcp::ethernets` and so
+  from the interface records (on Windows an unplugged adapter is not in
   GetAdaptersAddresses at all, unlike a cable pulled, which leaves it
-  down), `net::has_card` false; an address change. The interface and its
-  socket set stay: the sockets on them are left as through a link that
-  went down (a connection over the card ends by its own timeouts, a
-  listener's socket on the card stays on the address it listened at,
-  as through a new lease), and no
-  socket handle can name a socket of another set. Adopted
-  (`card_came`): the interface made if there was none (no card at boot,
-  a listener made before then not listening on it), else given the new
-  adapter's MAC address; the DHCP client back in the set, reset (or the
-  first made), or with no `net=dhcp` the static address; the link as the
-  adapter says now; an address change. Logged `net: the card is gone (usb
-  adapter I, mac M, interface N)` and `net: usb CDC-ECM adapter adopted
-  (usb device I on port P), mac M, interface N, link up, the address from
-  DHCP`, with `card gone` and `card adopted` events (`dhcp lost` with
-  `why`). **Interface numbers**: the stack keeps the MAC addresses of
-  the cards it has seen (`known`, 8); the n-th is interface 2 + n with
-  NetLuidIndex 32768 + n, so an adapter plugged in again keeps its index
-  and LUID, as Windows keeps an adapter's across a replug, and another
-  adapter gets the next pair, as Windows gives a new adapter its own.
-  Not followed: a second adapter beside the first (the first in use is
-  the card), a virtio-net card's removal.
-- A `net` kernel thread polls both: every millisecond while a card
+  down); an address change. `net::has_card` stays true while any card
+  is there. The interface and its socket set stay in the slot: the
+  sockets on them are left as through a link that went down (a
+  connection over the card ends by its own timeouts, a listener's
+  socket on the card stays on the address it listened at, as through a
+  new lease), and no socket handle can name a socket of another set.
+  Adopted (`card_came`): the slot's interface made if it has none, else
+  given the new adapter's MAC address; the DHCP client back in the set,
+  reset (or the first made), or with no `net=dhcp` the static address
+  if no other card holds it; the link as the adapter says now; every
+  UDP socket bound to 0.0.0.0 given a socket on the new interface
+  (`udp::extend`) and every listener bound to 0.0.0.0 a listening socket
+  on it at its next `tend` (`sides_for` covers the cards there now), so
+  a socket made before the card came takes its connections and
+  datagrams too, as on Windows a socket bound to INADDR_ANY receives on
+  every interface; an address change. Logged `net: the card is gone
+  (usb adapter I, mac M, interface N)` and `net: usb CDC-ECM adapter
+  adopted (usb device I on port P), mac M, interface N, link up, metric
+  35, the address from DHCP`, with `card gone` and `card adopted` events
+  (`index`; `dhcp lost` with `why`). An adapter past the eighth card is
+  not adopted (`net: the usb adapter on port P (device I) is not
+  adopted: 8 cards are in use`, event `card refused`; told once per
+  adapter) until a slot frees. **Interface numbers**: slot n is
+  interface 2 + n with NetLuidIndex 32768 + n; the slot keeps the MAC
+  address of its last card (`slot_for`): an adapter plugged in again
+  takes the slot kept for its MAC, so it keeps its index and LUID, as
+  Windows keeps an adapter's across a replug; a new adapter takes the
+  first slot never used (the next pair, as Windows gives a new adapter
+  its own), else the first whose card is gone (whose MAC is then
+  forgotten). The virtio-net card is slot 0. **Across a kernel
+  handover** only the boot card is carried (`Stack::boot_card`: the
+  virtio-net card, else the first card there): its configuration, its
+  lease (the LEASE section) and the connections on it; a program socket
+  on another card refuses the handover (`a socket on a second network
+  card (only the first card's are carried)`), and connections still
+  finishing on another card are dropped. The next kernel finds a USB
+  adapter again by enumeration. Not followed: a virtio-net card's
+  removal.
+- A `net` kernel thread polls them all: every millisecond while a card
   exists (no device interrupts yet), otherwise only when smoltcp's
   timers ask or when kicked (`net::kick`, after every socket call that
   queued something). After each poll it compares every socket's
@@ -10979,7 +11036,9 @@ The kernel's socket API, independent of NT: `listen(local, backlog)`,
 `local`/`remote` addresses, readiness. Sockets are addressed by
 `SocketId` (interface + smoltcp handle + generation).
 
-- A listener bound to 0.0.0.0 listens on both interfaces. smoltcp has no
+- A listener bound to 0.0.0.0 listens on every interface, a card
+  adopted after the listen included (`sides_for` at each `tend`), and
+  one bound to a card's address on that card only. smoltcp has no
   accept queue (a listening socket *becomes* the connection when a SYN
   comes), so a listener (`Listener`) holds **one listening socket per
   interface** and the connections it took: `opening` (SYN received) and
@@ -11044,7 +11103,8 @@ peer), `recv_from` (a datagram, its whole length and its sender;
 `peek`). smoltcp's `socket-udp` feature is on.
 
 - A socket has a smoltcp UDP socket on each interface its address
-  covers (lo and eth for 0.0.0.0), with 64 datagrams / 64 KiB each way.
+  covers (loopback and every card for 0.0.0.0, one adopted later
+  included: `udp::extend`), with 64 datagrams / 64 KiB each way.
   After every poll (and before a receive) the net thread moves what they
   received into the socket's own queue (`drain`): datagrams from other
   addresses than a connected socket's peer are discarded there
@@ -11055,7 +11115,8 @@ peer), `recv_from` (a datagram, its whole length and its sender;
 - Charged like TCP's: each smoltcp socket's buffers, and with the first
   the most its queue may hold.
 - Sends go into the smoltcp socket of the interface that reaches the
-  destination (WouldBlock while its queue is full).
+  destination ("Routes"; by the bound card's for a socket bound to a
+  card's address; WouldBlock while its queue is full).
 - No IP fragmentation: a datagram larger than the interface's IP MTU
   less 28 is `TooLarge` (1472 bytes on the card, 16356 on loopback;
   TODO: Windows sends up to 65507).
@@ -11325,8 +11386,8 @@ endpoint's I/O completion port.
 
 The kernel reports its interfaces through a class of its own,
 NtQuerySystemInformation(0x67610001, GALA_NETWORK_INTERFACES; Windows'
-iphlpapi asks the NSI driver, whose interface is undocumented): 80-byte
-records of index, IFTYPE, MTU, MAC length, MAC (8 bytes), IPv4 address
+iphlpapi asks the NSI driver, whose interface is undocumented): 96-byte
+records, one for loopback and one per card there (at most 9), of index, IFTYPE, MTU, MAC length, MAC (8 bytes), IPv4 address
 (0.0.0.0 while DHCP has given none), prefix length, NetLuidIndex, the
 IPv4 default gateway (0.0.0.0: none; the static card's is QEMU's
 10.0.2.2), flags (bit 0 the address is DHCP's, bit 1 a lease is held,
@@ -11334,10 +11395,12 @@ bit 2 the link is down: iphlpapi's OperStatus IfOperStatusDown and
 MediaConnectState disconnected),
 the DHCP server, the DNS servers' count and up to three of them (the
 static card's is 10.0.2.3), and the lease obtained and expiring (NT
-system time). The DLLs and the kernel ship together: a caller with room
+system time), the link speed (bits/s, u64 at 80) and the interface
+metric (u32 at 88, "Routes"). The DLLs and the kernel ship together: a caller with room
 for fewer bytes gets STATUS_INFO_LENGTH_MISMATCH, so a change of the
 record is one for each reader -- iphlpapi (`tables.rs`), ws2_32's
-resolver (the first DNS server of the card's record) and netprofm
+resolver (the first DNS server of the card with its link up and the
+lowest metric, whose default route wins) and netprofm
 (`net.rs`), each of which has its own copy of the size;
 `netprofm_dhcp` is the run that shows a reader left behind (netprofm
 then says "the kernel has no interface table" and answers
@@ -11346,11 +11409,13 @@ disconnected).
 | Index | Interface | Address | NetLuidIndex |
 |---|---|---|---|
 | 1 | IF_TYPE_SOFTWARE_LOOPBACK, always | 127.0.0.1/8 | 0 (as Windows numbers it) |
-| 2 + n | Ethernet, the card if present (virtio-net, or the USB adapter while plugged in), its MAC; n is its number among the cards seen ("The stack": 0 for the first, kept across a replug) | 10.0.2.15/24 | 32768 + n |
+| 2 + n | Ethernet, each card there (virtio-net, a USB adapter while plugged in), its MAC; n is its slot ("The stack": 0 for the first, kept across a replug) | 10.0.2.15/24, or DHCP's | 32768 + n |
 
 gala's iphlpapi (`user/iphlpapi`; `iphlpapi_test`) builds the documented
 netioapi.h tables from them: GetIfTable2(Ex), GetIfEntry2 (MIB_IF_ROW2:
-aliases "Loopback Pseudo-Interface 1" / "Ethernet", up, connected),
+aliases "Loopback Pseudo-Interface 1" and, by slot, "Ethernet",
+"Ethernet 2" ... as Windows names a second adapter; up, connected; the
+record's speed as TransmitLinkSpeed and ReceiveLinkSpeed),
 GetUnicastIpAddressTable (IPv4 rows; none for AF_INET6),
 GetAnycastIpAddressTable (empty), FreeMibTable (tables from the process
 heap), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
@@ -11377,7 +11442,8 @@ loopback alone for AF_INET6 (::1; the card has no IPv6), each with its
 unicast addresses (origins well known, manual or DHCP, the lease's rest
 as their lifetimes), DNS servers (not with GAA_FLAG_SKIP_DNS_SERVER),
 the default gateway (only with GAA_FLAG_INCLUDE_GATEWAYS), the flags
-(DHCP_ENABLED, IPV4_ENABLED), the LUID and Dhcpv4Server; laid out in
+(DHCP_ENABLED, IPV4_ENABLED), the LUID, Dhcpv4Server, the alias as
+FriendlyName, the record's speed and Ipv4Metric its metric; laid out in
 one pass that counts and one that writes, from one reading of the
 records. NotifyAddrChange and CancelIPChangeNotify (`notify.rs`): gala's
 AFD request GALA_IOCTL_AFD_ADDRESS_CHANGE (0x12fc3) on a helper handle
@@ -11794,8 +11860,8 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   <mac> gone (n NETWORK_CONNECTION notifications read)`; `usb attached`,
   `usb detached`, `usb failed` events. The class drivers learn of it
   through the device: an adapter's `id` changes or goes
-  (`usb::net_state`, which the network stack reads each poll: "The
-  stack"); the `usb` thread wakes the stack when an adapter comes or
+  (`usb::net_states`, every adapter in use with its id and link, which
+  the network stack reads each poll: "The stack"); the `usb` thread wakes the stack when an adapter comes or
   goes. The input thread reads the controller whenever there is one, so
   a keyboard or mouse plugged in after boot is read.
 - **Reports**: each interrupt endpoint keeps 16 transfers queued; a
@@ -11829,7 +11895,7 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   together when its data spans packets): NETWORK_CONNECTION sets the
   link (up until the first says otherwise: a function that never sends
   one, or has no endpoint, is usable), read by the stack through
-  `usb::net_link_up` every poll; a link change and the first one are
+  `usb::net_states` every poll; a link change and the first one are
   logged (`usb: cdc: link up|down (port N, NETWORK_CONNECTION v of n)`),
   repeats are not (QEMU's usb-net answers every poll of its endpoint
   with one, which carries the link `set_link` gave it in the pinned
@@ -11848,8 +11914,7 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   stops using the adapter (logged with the code); the stack's card is
   then silent and its link down.
 - **Limits**: one controller; root ports only; the first HID interface
-  of a device; one Ethernet adapter, used only when there is no
-  virtio-net card, one frame per
+  of a device; one frame per
   NCM block out, notifications of at most 64 bytes a packet; the default port speed IDs; control transfers of at most
   `DATA_LEN` (2 KiB), in or none; no interrupts; a device's set-up after
   boot waits for its commands and control transfers with the
@@ -11872,7 +11937,9 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   the rings, the zero-length packet, full slots, bad blocks, a failed
   transfer, a stalled filter, an adapter beside a keyboard, the link
   down and up in NETWORK_CONNECTION notifications round the ring, a
-  failed notification transfer; devices unplugged and plugged in: an
+  failed notification transfer; an ECM and an NCM adapter driven
+  apart by id, one unplugged leaving the other; devices unplugged and
+  plugged in: an
   adapter set up again on the slot it gave back, a device gone before
   its debounce ended, a keyboard's keys and a mouse's buttons released,
   reports that come while another device is set up kept, a device that

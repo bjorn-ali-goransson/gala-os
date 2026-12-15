@@ -280,13 +280,7 @@ fn adapter(w: &mut Writer, at: usize, i: &Interface, family: u32, flags: u32) {
     let adapter_name = w.bytes(&name[..39], 1);
     let dns_suffix = w.wide("");
     let description = w.wide(i.description());
-    let alias = if flags & GAA_FLAG_SKIP_FRIENDLY_NAME != 0 {
-        ""
-    } else if loopback {
-        "Loopback Pseudo-Interface 1"
-    } else {
-        "Ethernet"
-    };
+    let alias = if flags & GAA_FLAG_SKIP_FRIENDLY_NAME != 0 { "" } else { i.alias() };
     let friendly_name = w.wide(alias);
     // The unicast addresses.
     let mut first_unicast = 0;
@@ -344,7 +338,7 @@ fn adapter(w: &mut Writer, at: usize, i: &Interface, family: u32, flags: u32) {
     if i.dhcp() {
         adapter_flags |= IP_ADAPTER_DHCP_ENABLED;
     }
-    let speed: u64 = if loopback { 1_073_741_824 } else { 1_000_000_000 };
+    let speed = i.speed;
     w.put(
         at,
         Adapter {
@@ -372,7 +366,7 @@ fn adapter(w: &mut Writer, at: usize, i: &Interface, family: u32, flags: u32) {
             receive_link_speed: speed,
             first_wins_server: 0,
             first_gateway,
-            ipv4_metric: if loopback { 75 } else { 25 },
+            ipv4_metric: i.metric,
             ipv6_metric: if loopback { 75 } else { 0 },
             luid: i.luid(),
             dhcpv4_server,

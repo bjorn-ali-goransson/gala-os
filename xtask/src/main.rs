@@ -951,6 +951,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("nic_hotplug_test", "ntdll.dll", "Windows/System32"),
     ("nic_hotplug_test", "kernel32.dll", "Windows/System32"),
     ("nic_hotplug_test", "iphlpapi.dll", "Windows/System32"),
+    ("multi_nic_test", "ntdll.dll", "Windows/System32"),
+    ("multi_nic_test", "kernel32.dll", "Windows/System32"),
+    ("multi_nic_test", "iphlpapi.dll", "Windows/System32"),
+    ("multi_nic_test", "ws2_32.dll", "Windows/System32"),
     ("keyed_event_test", "ntdll.dll", "Windows/System32"),
     ("keyed_event_test", "kernel32.dll", "Windows/System32"),
     ("registry_test", "ntdll.dll", "Windows/System32"),
@@ -4074,6 +4078,7 @@ const USER_PROGRAMS: &[&str] = &[
     "dhcp_test",
     "dhcp_link_test",
     "nic_hotplug_test",
+    "multi_nic_test",
     "afd_poll_test",
     "dirchange_test",
     "win32_misc_test",
@@ -9899,6 +9904,36 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
             "nic_hotplug_test: back with 10.0.3.15/24 on interface 2",
             "nic_hotplug_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 1, two adapters at once (`TWO_NIC_SCENARIOS`): a
+        // virtio-net card on QEMU's user network at 10.0.3.0/24, and
+        // usb-net on a second one at 10.0.4.0/24 plugged in through the
+        // monitor when the program asks (`LINK_STEPS`), then unplugged.
+        // Each adapter its own interface, lease and route; the listener
+        // made before the second came accepts on it; the first goes on
+        // when the second leaves.
+        name: "multi_nic_test",
+        cmdline: "qemu_exit net=dhcp events=usb,net run=multi_nic_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: dhcp: lease 10.0.3.15/24 from 10.0.3.2",
+            "multi_nic_test: lease 10.0.3.15/24 on interface 2; plugging a second adapter",
+            "device plugged in",
+            "usb: CDC-ECM on port",
+            "net: usb CDC-ECM adapter adopted",
+            "interface 3",
+            "net: dhcp: lease 10.0.4.15/24 from 10.0.4.2",
+            "multi_nic_test: second lease 10.0.4.15/24 on interface 3",
+            "multi_nic_test: a page over each adapter",
+            "multi_nic_test: accepted on the second adapter at 10.0.4.15",
+            "multi_nic_test: unplugging the second adapter",
+            "net: the card is gone",
+            "net: dhcp: lease lost (10.0.4.15/24): the card is gone",
+            "multi_nic_test: the first adapter goes on with 10.0.3.15/24 on interface 2",
+            "multi_nic_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -19001,6 +19036,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_net", "needs xHCI and a USB network adapter"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
+    ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -20376,6 +20412,12 @@ fn run_vm_once(
     // xtask gets the port meanwhile.
     let lease = if net.is_some() { Some(PortLease::new()?) } else { None };
     let port = lease.as_ref().map(|l| l.0);
+    // TWO_NIC_SCENARIOS' host port, held as `lease` is.
+    let two_nets = if net.is_none() && TWO_NIC_SCENARIOS.contains(&iso_scenario(iso)) {
+        Some(PortLease::new()?)
+    } else {
+        None
+    };
     let (marker, kind) = net.unwrap_or(("", NetClient::Echo));
     if let Some(port) = port {
         if host_page_scenario(iso_scenario(iso)) {
@@ -20395,6 +20437,8 @@ fn run_vm_once(
         add_card(&mut cmd);
     } else if DHCP_SCENARIOS.contains(&iso_scenario(iso)) {
         add_dhcp_card(&mut cmd, iso_scenario(iso));
+    } else if let Some(l) = &two_nets {
+        add_two_nets(&mut cmd, l.0)?;
     }
     if let Some(disk) = disk {
         let boots = boots_from_disk(iso_scenario(iso));
@@ -25557,7 +25601,46 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("dhcp_link_test", DHCP_LINK_STEPS),
     ("usb_dhcp_link", DHCP_LINK_STEPS),
     ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
+    ("multi_nic_test", MULTI_NIC_STEPS),
 ];
+
+/// user/multi_nic_test's steps: a second adapter, QEMU's usb-net on the
+/// second user network (`add_two_nets`), plugged in beside the virtio-net
+/// card, then unplugged.
+const MULTI_NIC_STEPS: &[(&str, &str)] = &[
+    (
+        "multi_nic_test: lease 10.0.3.15/24 on interface 2; plugging a second adapter",
+        "device_add usb-net,id=nic1,netdev=n1,bus=xhci.0,mac=52:54:00:12:34:57",
+    ),
+    ("multi_nic_test: unplugging the second adapter", "device_del nic1"),
+];
+
+/// Scenarios with two user networks (`add_two_nets`).
+const TWO_NIC_SCENARIOS: &[&str] = &["multi_nic_test"];
+
+/// Two user networks for `TWO_NIC_SCENARIOS`: `n0` at 10.0.3.0/24 behind
+/// a virtio-net card, `n1` at 10.0.4.0/24 with an xHCI controller and no
+/// device yet (`MULTI_NIC_STEPS` plugs one in). Each forwards its
+/// x.x.x.100:80 to `xtask serve-page`; `n1` also its 10.0.4.100:7 to
+/// `xtask relay <port>`, and host `port` to the guest's port 7: a
+/// connection out of the second adapter comes back in on it.
+fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
+    let exe = env::current_exe().map_err(|e| format!("xtask's own path: {e}"))?;
+    let exe = exe.display().to_string();
+    if exe.contains(',') || exe.contains(' ') {
+        return Err(format!("xtask's path {exe:?} cannot go in a -netdev option"));
+    }
+    cmd.arg("-netdev")
+        .arg(format!("user,id=n0,net=10.0.3.0/24,guestfwd=tcp:10.0.3.100:80-cmd:{exe} serve-page"))
+        .args(["-device", "virtio-net-pci,netdev=n0"])
+        .arg("-netdev")
+        .arg(format!(
+            "user,id=n1,net=10.0.4.0/24,guestfwd=tcp:10.0.4.100:80-cmd:{exe} serve-page,\
+             guestfwd=tcp:10.0.4.100:7-cmd:{exe} relay {port},hostfwd=tcp:127.0.0.1:{port}-:7"
+        ))
+        .args(["-device", "qemu-xhci,id=xhci"]);
+    Ok(())
+}
 
 /// user/nic_hotplug_test's steps: the USB adapter unplugged under a
 /// lease, then plugged in again (`USB_NET_DEVICE`'s, on the same netdev

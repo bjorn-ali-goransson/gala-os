@@ -3,7 +3,7 @@
 //! a DHCP client (smoltcp's `dhcpv4` socket, in the card's socket set)
 //! asks for one; each lease it reports is applied to the interface (the
 //! address, the default route) and kept as a `Lease` for the interface
-//! records (`tcp::ethernet`, ARCHITECTURE "Network interfaces"). The
+//! records (`tcp::ethernets`, ARCHITECTURE "Network interfaces"). The
 //! client reports every ACK, a renewal's too (it keeps the server's last
 //! packet in a buffer of ours, and smoltcp reports a configuration each
 //! time that buffer is refilled); one that keeps the configuration

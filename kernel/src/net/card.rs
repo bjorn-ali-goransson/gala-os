@@ -1,6 +1,7 @@
-//! The Ethernet card the stack sends on: a virtio-net card, or a USB
+//! An Ethernet card the stack sends on: a virtio-net card, or a USB
 //! CDC-ECM/NCM adapter (`usb::cdc`, driven by `usb::xhci`), as one smoltcp
-//! `Device`; and the frame counters both keep. Neither raises an
+//! `Device` (the stack has one per card, `tcp::Nic`); and the frame
+//! counters all keep together. Neither raises an
 //! interrupt the stack waits on: the `net` thread polls every
 //! millisecond while a card is up (`tcp::Stack::poll_delay_ms`).
 
@@ -20,9 +21,9 @@ pub static TX_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The largest Ethernet frame without FCS.
 pub const MTU: usize = 1514;
 
-// One card lives in the stack for the whole run, so the size the virtio
-// variant gives every Card costs nothing; boxing it would add a
-// fallible allocation to set-up for no gain.
+// Each card's interface is boxed with it (`tcp::Nic`), so the size the
+// virtio variant gives every Card is one allocation's, never a stack's
+// array of them.
 #[allow(clippy::large_enum_variant)]
 pub enum Card {
     Virtio(VirtioNet),
@@ -39,23 +40,40 @@ impl Card {
         }
     }
 
-    /// Whether the link is up: virtio-net's status, or what the USB
-    /// adapter's NETWORK_CONNECTION notifications said (`usb::net_link_up`;
-    /// the controller's lock is taken inside the stack's).
-    pub fn link_up(&self) -> bool {
+    /// Whether a virtio-net card's link is up (its status). A USB
+    /// adapter's link comes with its presence (`usb::net_states`, read by
+    /// the stack's poll): None here.
+    pub fn link_up(&self) -> Option<bool> {
         match self {
-            Card::Virtio(v) => v.link_up(),
-            Card::Usb(_) => crate::usb::net_link_up(),
+            Card::Virtio(v) => Some(v.link_up()),
+            Card::Usb(_) => None,
+        }
+    }
+
+    /// The link speed gala reports for it and takes its route metric
+    /// from (`route`: nominal, not read from the device).
+    pub fn speed(&self) -> u64 {
+        match self {
+            Card::Virtio(_) => super::route::VIRTIO_SPEED,
+            Card::Usb(_) => super::route::USB_SPEED,
+        }
+    }
+
+    /// What it is, for the logs.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Card::Virtio(_) => "virtio-net",
+            Card::Usb(_) => "usb adapter",
         }
     }
 }
 
-/// The USB Ethernet adapter, as the stack sees it: the frames and the
-/// link go to whichever adapter `usb` has in use; the stack follows
-/// which one that is (`usb::net_adapter`'s id) and adopts each new one
-/// (`tcp::Stack::tend_card`).
+/// A USB Ethernet adapter, as the stack sees it: the frames go to the
+/// adapter `usb` knows by `id` (an adapter plugged in again is another
+/// id; the stack follows which are plugged in, `tcp::Stack::tend_cards`).
 pub struct UsbNet {
     pub mac: [u8; 6],
+    pub id: u32,
 }
 
 pub enum RxToken {
@@ -65,7 +83,8 @@ pub enum RxToken {
 
 pub enum TxToken<'a> {
     Virtio(virtio_net::TxToken<'a>),
-    Usb,
+    /// The adapter's id.
+    Usb(u32),
 }
 
 pub struct UsbRx {
@@ -86,13 +105,13 @@ impl phy::TxToken for TxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         match self {
             TxToken::Virtio(t) => t.consume(len, f),
-            TxToken::Usb => {
+            TxToken::Usb(id) => {
                 let mut frame = [0u8; MTU];
                 let len = len.min(MTU);
                 let result = f(&mut frame[..len]);
                 // Fault injection: the frame is lost (TCP retransmits).
                 if !crate::failpoint::hit(crate::failpoint::Point::NetTx)
-                    && crate::usb::net_send(&frame[..len])
+                    && crate::usb::net_send(id, &frame[..len])
                 {
                     TX_FRAMES.fetch_add(1, Ordering::Relaxed);
                     TX_BYTES.fetch_add(len as u64, Ordering::Relaxed);
@@ -114,12 +133,12 @@ impl phy::Device for Card {
             Card::Virtio(v) => {
                 v.receive(now).map(|(rx, tx)| (RxToken::Virtio(rx), TxToken::Virtio(tx)))
             }
-            Card::Usb(_) => {
+            Card::Usb(u) => {
                 let mut t = UsbRx { frame: [0; MTU], len: 0 };
-                t.len = crate::usb::net_receive(&mut t.frame)?;
+                t.len = crate::usb::net_receive(u.id, &mut t.frame)?;
                 RX_FRAMES.fetch_add(1, Ordering::Relaxed);
                 RX_BYTES.fetch_add(t.len as u64, Ordering::Relaxed);
-                Some((RxToken::Usb(t), TxToken::Usb))
+                Some((RxToken::Usb(t), TxToken::Usb(u.id)))
             }
         }
     }
@@ -129,7 +148,7 @@ impl phy::Device for Card {
             Card::Virtio(v) => v.transmit(now).map(TxToken::Virtio),
             // Whether a slot is free is known once the frame is handed
             // over (`usb::net_send`); a full adapter drops it there.
-            Card::Usb(_) => Some(TxToken::Usb),
+            Card::Usb(u) => Some(TxToken::Usb(u.id)),
         }
     }
 

@@ -63,9 +63,13 @@ pub fn query_performance_counter_information() -> [u8; 12] {
 /// DHCP's, bit 1 a lease is held, bit 2 the link is down), the DHCP
 /// server (4), the DNS servers'
 /// count (u32) and up to three (4 each), the lease obtained and expiring
-/// (NT system time, u64 each; 0 without a lease).
+/// (NT system time, u64 each; 0 without a lease), the link speed (bits/s,
+/// u64) and the interface metric (u32, then 4 bytes of padding). Loopback
+/// first, then each card there in interface order.
 pub const GALA_NETWORK_INTERFACES: u32 = 0x6761_0001;
-pub const INTERFACE_RECORD: usize = 80;
+pub const INTERFACE_RECORD: usize = 96;
+/// The most records: loopback and every card.
+pub const INTERFACES: usize = 1 + crate::net::tcp::MAX_CARDS;
 
 /// INTERFACE_RECORD's flags.
 pub const INTERFACE_DHCP: u32 = 1;
@@ -109,36 +113,38 @@ pub struct Interface {
     pub dns_count: u32,
     pub lease_obtained: u64,
     pub lease_expires: u64,
+    pub speed: u64,
+    pub metric: u32,
 }
 
-/// The loopback interface (always) and the card's, if `ethernet`: index 1
-/// (as Windows numbers loopback), and 2 + the card's number among the
-/// cards seen (`Ethernet::number`: 2 for the first, which a card plugged
-/// in again keeps).
+/// The loopback interface (always) and each card's in `cards`: index 1
+/// (as Windows numbers loopback), and 2 + the card's slot
+/// (`Ethernet::number`: 2 for the first, which a card plugged in again
+/// keeps).
 pub fn interfaces(
-    ethernet: Option<crate::net::tcp::Ethernet>,
-) -> ([u8; 2 * INTERFACE_RECORD], usize) {
-    let mut list = [
-        Some(Interface {
-            index: 1,
-            if_type: 24, // IF_TYPE_SOFTWARE_LOOPBACK
-            mtu: u32::MAX,
-            mac: [0; 6],
-            mac_len: 0,
-            ipv4: [127, 0, 0, 1],
-            prefix: 8,
-            luid_index: 0,
-            gateway: [0; 4],
-            flags: 0,
-            dhcp_server: [0; 4],
-            dns: [[0; 4]; 3],
-            dns_count: 0,
-            lease_obtained: 0,
-            lease_expires: 0,
-        }),
-        None,
-    ];
-    if let Some(e) = ethernet {
+    cards: &[crate::net::tcp::Ethernet],
+) -> ([u8; INTERFACES * INTERFACE_RECORD], usize) {
+    let mut list: [Option<Interface>; INTERFACES] = Default::default();
+    list[0] = Some(Interface {
+        index: 1,
+        if_type: 24, // IF_TYPE_SOFTWARE_LOOPBACK
+        mtu: u32::MAX,
+        mac: [0; 6],
+        mac_len: 0,
+        ipv4: [127, 0, 0, 1],
+        prefix: 8,
+        luid_index: 0,
+        gateway: [0; 4],
+        flags: 0,
+        dhcp_server: [0; 4],
+        dns: [[0; 4]; 3],
+        dns_count: 0,
+        lease_obtained: 0,
+        lease_expires: 0,
+        speed: crate::net::route::LOOPBACK_SPEED,
+        metric: crate::net::route::LOOPBACK_METRIC,
+    });
+    for (slot, e) in list[1..].iter_mut().zip(cards) {
         let mut flags = if e.dhcp { INTERFACE_DHCP } else { 0 };
         if e.lease.is_some() {
             flags |= INTERFACE_LEASE;
@@ -146,7 +152,7 @@ pub fn interfaces(
         if !e.link {
             flags |= INTERFACE_LINK_DOWN;
         }
-        list[1] = Some(Interface {
+        *slot = Some(Interface {
             index: 2 + e.number,
             if_type: 6, // IF_TYPE_ETHERNET_CSMACD
             mtu: 1500,
@@ -163,9 +169,11 @@ pub fn interfaces(
             dns_count: e.dns_count.min(3) as u32,
             lease_obtained: e.lease.map_or(0, |l| l.obtained),
             lease_expires: e.lease.map_or(0, |l| l.expires()),
+            speed: e.speed,
+            metric: e.metric,
         });
     }
-    let mut out = [0u8; 2 * INTERFACE_RECORD];
+    let mut out = [0u8; INTERFACES * INTERFACE_RECORD];
     let mut n = 0;
     for i in list.iter().flatten() {
         let r = &mut out[n * INTERFACE_RECORD..(n + 1) * INTERFACE_RECORD];
@@ -186,6 +194,8 @@ pub fn interfaces(
         }
         r[64..72].copy_from_slice(&i.lease_obtained.to_le_bytes());
         r[72..80].copy_from_slice(&i.lease_expires.to_le_bytes());
+        r[80..88].copy_from_slice(&i.speed.to_le_bytes());
+        r[88..92].copy_from_slice(&i.metric.to_le_bytes());
         n += 1;
     }
     (out, n * INTERFACE_RECORD)

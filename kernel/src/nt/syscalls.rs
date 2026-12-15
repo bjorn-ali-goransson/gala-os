@@ -5371,7 +5371,9 @@ fn nt_query_system_information(call: &mut Call<'_>) -> NtStatus {
             }
         }
         sysinfo::GALA_NETWORK_INTERFACES => {
-            let (records, n) = sysinfo::interfaces(crate::net::tcp::ethernet());
+            let mut cards = [crate::net::tcp::Ethernet::default(); crate::net::tcp::MAX_CARDS];
+            let count = crate::net::tcp::ethernets(&mut cards);
+            let (records, n) = sysinfo::interfaces(&cards[..count]);
             if ret_ptr != 0 {
                 tri!(call.write_u32(ret_ptr, n as u32));
             }

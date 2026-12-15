@@ -248,8 +248,8 @@ export const ar: Record<string, string> = {
     "يُعايَر عدّاد المعالج مقابل مؤقت مرجعي ويُتحقّق منه مقابل ساعة الوقت الحقيقي، فيتّفق النظام كله على الوقت.",
   "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily.":
     "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل.",
-  "A virtio network card or a USB Ethernet adapter (CDC-ECM or NCM) and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.":
-    "بطاقة شبكة virtio أو محوّل إيثرنت USB ‏(CDC-ECM أو NCM) ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6؛ والعنوان ثابت أو من DHCP.",
+  "A virtio network card and USB Ethernet adapters (CDC-ECM or NCM), several at once, and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.":
+    "بطاقة شبكة virtio ومحوّلات إيثرنت USB ‏(CDC-ECM أو NCM)، عدة منها في آن واحد، ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6؛ والعنوان ثابت أو من DHCP.",
   "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.":
     "مخزن إطارات مُحمّل الإقلاع أو virtio-gpu، ولوحة مفاتيح وفأرة PS/2 أو USB.",
   "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.":

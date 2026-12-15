@@ -2,10 +2,10 @@
 //! and report-descriptor mouse it reads (`hid`), and the CDC-ECM/NCM
 //! Ethernet adapter it drives (`cdc`); the input thread polls the HID
 //! devices (`poll`), the network stack sends and receives frames
-//! (`net_send`, `net_receive`), reads the adapter's link state
-//! (`net_link_up`) and follows which adapter is plugged in
-//! (`net_adapter`); the `usb` thread looks at the ports for devices
-//! plugged in and unplugged (`Xhci::service`). ARCHITECTURE "USB".
+//! (`net_send`, `net_receive`, each naming the adapter) and follows
+//! which adapters are plugged in and their links (`net_states`); the
+//! `usb` thread looks at the ports for devices plugged in and unplugged
+//! (`Xhci::service`). ARCHITECTURE "USB".
 
 macro_rules! log {
     ($level:ident, $($arg:tt)*) => {{
@@ -22,8 +22,7 @@ pub mod xhci;
 
 #[cfg(not(test))]
 pub use kernel::{
-    dump, init, log_net_stats, net_adapter, net_link_up, net_receive, net_send, net_state, poll,
-    present, stats,
+    dump, init, log_net_stats, net_adapter, net_receive, net_send, net_states, poll, present, stats,
 };
 
 /// The host tests drive the controller model directly.
@@ -41,18 +40,13 @@ pub fn poll(_: impl FnMut(hid::Event)) -> (u64, u64) {
 }
 
 #[cfg(test)]
-pub fn net_send(_: &[u8]) -> bool {
+pub fn net_send(_: u32, _: &[u8]) -> bool {
     false
 }
 
 #[cfg(test)]
-pub fn net_receive(_: &mut [u8]) -> Option<usize> {
+pub fn net_receive(_: u32, _: &mut [u8]) -> Option<usize> {
     None
-}
-
-#[cfg(test)]
-pub fn net_link_up() -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -61,8 +55,8 @@ pub fn net_adapter() -> Option<xhci::Adapter> {
 }
 
 #[cfg(test)]
-pub fn net_state() -> Option<xhci::Adapter> {
-    None
+pub fn net_states(_: &mut [xhci::Adapter]) -> usize {
+    0
 }
 
 #[cfg(test)]
@@ -298,49 +292,49 @@ mod kernel {
         USB.lock().as_ref().and_then(Xhci::net_adapter)
     }
 
-    /// The adapter in use and its link, read in one look under the
-    /// controller's lock (the stack's poll: an adapter unplugged is gone,
-    /// not a link that went down).
-    pub fn net_state() -> Option<super::xhci::Adapter> {
-        USB.lock().as_mut().and_then(Xhci::net_state)
+    /// Every USB Ethernet adapter plugged in, with its link, read in one
+    /// look under the controller's lock into `out`; how many (the stack's
+    /// poll: an adapter unplugged is gone, not a link that went down).
+    pub fn net_states(out: &mut [super::xhci::Adapter]) -> usize {
+        USB.lock().as_mut().map_or(0, |dev| dev.net_states(out))
     }
 
-    /// Sends one Ethernet frame on the adapter; false if it was not
+    /// Sends one Ethernet frame on adapter `id`; false if it was not
     /// taken (gone, or every transfer slot in flight).
-    pub fn net_send(frame: &[u8]) -> bool {
-        USB.lock().as_mut().is_some_and(|dev| dev.net_send(frame))
+    pub fn net_send(id: u32, frame: &[u8]) -> bool {
+        USB.lock().as_mut().is_some_and(|dev| dev.net_send_on(Some(id), frame))
     }
 
-    /// The next frame the adapter received, copied into `out`; its
+    /// The next frame adapter `id` received, copied into `out`; its
     /// length.
-    pub fn net_receive(out: &mut [u8]) -> Option<usize> {
-        USB.lock().as_mut().and_then(|dev| dev.net_receive(out))
+    pub fn net_receive(id: u32, out: &mut [u8]) -> Option<usize> {
+        USB.lock().as_mut().and_then(|dev| dev.net_receive_on(Some(id), out))
     }
 
-    /// Whether the adapter's link is up (its NETWORK_CONNECTION
-    /// notifications; down once the adapter is no longer used).
-    pub fn net_link_up() -> bool {
-        USB.lock().as_mut().is_some_and(|dev| dev.net_link_up())
-    }
-
-    /// Logs the adapter's link at the end of a run (with the stack's
+    /// Logs each adapter's link at the end of a run (with the stack's
     /// counters): what its notifications said, and how many there were.
     pub fn log_net_stats() {
-        let Some((port, connections, link, notify, used)) =
-            USB.lock().as_ref().and_then(|dev| dev.net_link_summary())
-        else {
-            return;
-        };
-        let link = if link { "up" } else { "down" };
-        let used = if used { "" } else { "; no longer used" };
-        if !notify {
-            info!("usb: cdc: port {port}: no notification endpoint, the link taken as up{used}");
-        } else if connections == 0 {
-            info!("usb: cdc: port {port}: no NETWORK_CONNECTION read, the link taken as up{used}");
-        } else {
-            info!(
-                "usb: cdc: port {port}: {connections} NETWORK_CONNECTION notifications read, the last said {link}{used}"
-            );
+        for nth in 0.. {
+            let Some((port, connections, link, notify, used)) =
+                USB.lock().as_ref().and_then(|dev| dev.net_link_summary(nth))
+            else {
+                return;
+            };
+            let link = if link { "up" } else { "down" };
+            let used = if used { "" } else { "; no longer used" };
+            if !notify {
+                info!(
+                    "usb: cdc: port {port}: no notification endpoint, the link taken as up{used}"
+                );
+            } else if connections == 0 {
+                info!(
+                    "usb: cdc: port {port}: no NETWORK_CONNECTION read, the link taken as up{used}"
+                );
+            } else {
+                info!(
+                    "usb: cdc: port {port}: {connections} NETWORK_CONNECTION notifications read, the last said {link}{used}"
+                );
+            }
         }
     }
 

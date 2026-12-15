@@ -1895,6 +1895,31 @@ impl<P: Platform> Xhci<P> {
         self.net_adapter()
     }
 
+    /// Every Ethernet adapter plugged in, in the controller's device
+    /// order, into `out` (as many as fit); how many. Each as
+    /// `net_adapter` describes the first. The controller's events are
+    /// read first, so each adapter's presence and link come from one
+    /// look (the stack's poll: an adapter unplugged is gone, not a link
+    /// that went down).
+    pub fn net_states(&mut self, out: &mut [Adapter]) -> usize {
+        self.drain(RING_TRBS);
+        let mut n = 0;
+        for d in self.devices.iter().flatten() {
+            let Some(net) = d.net.as_ref() else { continue };
+            let Some(slot) = out.get_mut(n) else { break };
+            *slot = Adapter {
+                id: d.id,
+                port: d.port,
+                mac: net.mac,
+                model: net.function.model,
+                link: net.link && !d.dead,
+                used: !d.dead,
+            };
+            n += 1;
+        }
+        n
+    }
+
     /// Whether the first adapter's link is up: as its last
     /// NETWORK_CONNECTION notification said (up before the first, and
     /// for an adapter without a notification endpoint); down for one no
@@ -1908,27 +1933,39 @@ impl<P: Platform> Xhci<P> {
             .is_some_and(|d| !d.dead && d.net.as_ref().is_some_and(|n| n.link))
     }
 
-    /// The first adapter's link as the end-of-run line gives it: its
-    /// port, the NETWORK_CONNECTIONs read, the link, whether it has a
-    /// notification endpoint and is still used.
-    pub fn net_link_summary(&self) -> Option<(u8, u64, bool, bool, bool)> {
-        self.devices.iter().flatten().find_map(|d| {
-            let n = d.net.as_ref()?;
-            Some((d.port, n.connections, n.link, d.intr.is_some(), !d.dead))
-        })
+    /// The `nth` adapter's link (from 0, in `net_states`' order) as the
+    /// end-of-run line gives it: its port, the NETWORK_CONNECTIONs read,
+    /// the link, whether it has a notification endpoint and is still used.
+    pub fn net_link_summary(&self, nth: usize) -> Option<(u8, u64, bool, bool, bool)> {
+        self.devices
+            .iter()
+            .flatten()
+            .filter_map(|d| {
+                let n = d.net.as_ref()?;
+                Some((d.port, n.connections, n.link, d.intr.is_some(), !d.dead))
+            })
+            .nth(nth)
     }
 
-    fn net_device(&mut self) -> Option<&mut Device<P::Mem>> {
-        self.devices.iter_mut().flatten().find(|d| d.net.is_some() && !d.dead)
+    /// The adapter in use with device id `id` (None: the first).
+    fn net_device(&mut self, id: Option<u32>) -> Option<&mut Device<P::Mem>> {
+        self.devices
+            .iter_mut()
+            .flatten()
+            .find(|d| d.net.is_some() && !d.dead && id.is_none_or(|id| d.id == id))
     }
 
-    /// Sends one Ethernet frame on the first adapter; false if it is
-    /// gone, every tx slot is in flight, or the frame does not fit a
-    /// slot (the caller drops it, as a full queue would).
+    /// Sends one Ethernet frame on the first adapter (`net_send_on`).
     pub fn net_send(&mut self, frame: &[u8]) -> bool {
+        self.net_send_on(None, frame)
+    }
+
+    /// Sends one Ethernet frame on adapter `id` (None: the first); false
+    /// if it is gone, every tx slot is in flight, or the frame does not
+    /// fit a slot (the caller drops it, as a full queue would).
+    pub fn net_send_on(&mut self, id: Option<u32>, frame: &[u8]) -> bool {
         self.drain(RING_TRBS);
-        let Some(dev) = self.devices.iter_mut().flatten().find(|d| d.net.is_some() && !d.dead)
-        else {
+        let Some(dev) = self.net_device(id) else {
             return false;
         };
         let slot = dev.slot;
@@ -1974,14 +2011,19 @@ impl<P: Platform> Xhci<P> {
         true
     }
 
-    /// Copies the next Ethernet frame received on the first adapter into
-    /// `out`; its length, or None if none is waiting. A frame longer
-    /// than `out` is cut short.
+    /// The next frame received on the first adapter (`net_receive_on`).
     pub fn net_receive(&mut self, out: &mut [u8]) -> Option<usize> {
+        self.net_receive_on(None, out)
+    }
+
+    /// Copies the next Ethernet frame received on adapter `id` (None: the
+    /// first) into `out`; its length, or None if none is waiting. A frame
+    /// longer than `out` is cut short.
+    pub fn net_receive_on(&mut self, id: Option<u32>, out: &mut [u8]) -> Option<usize> {
         self.drain(RING_TRBS);
         let mut errors = 0;
         let found = {
-            let dev = self.net_device()?;
+            let dev = self.net_device(id)?;
             let (slot, port) = (dev.slot, dev.port);
             let net = dev.net.as_mut()?;
             let mut found = None;
