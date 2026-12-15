@@ -1,5 +1,5 @@
 //! gala's wlanapi.dll: the Native Wifi client API (wlanapi.h) over the
-//! kernel's wireless interfaces, `\Device\GalaWlan` (kernel/src/nt/wlan.rs;
+//! kernel's wireless interfaces, `\Device\GalaWlan` (kernel/src/nt/wlan;
 //! docs/ARCHITECTURE.md, "Wireless interfaces and wlanapi"). Windows'
 //! wlanapi is a client of the WLAN service over an undocumented RPC
 //! interface; gala's is a client of that device, whose answers are already
@@ -24,8 +24,16 @@
 //!   Windows answers, measured by `wlan_test`), no connection
 //!   ERROR_INVALID_STATE, a full kernel ERROR_NOT_ENOUGH_MEMORY.
 //!
-//! What is not here yet (WlanConnect, profiles' XML, settings) is exported
-//! as a stub that records itself in the ledger (`unimplemented.rs`).
+//! - Connecting (WlanConnect, WlanDisconnect) and the profiles
+//!   (WlanGetProfile, WlanSetProfile, WlanDeleteProfile,
+//!   WlanSetProfileList) pass the caller's strings to the device; the
+//!   kernel parses and keeps the XML, seals the keys and decides who sees
+//!   one in plaintext. Buffers that may hold a key are wiped before they
+//!   are freed.
+//!
+//! What is not here yet (the discovery connection modes, settings,
+//! filters, user data) is exported as a stub that records itself in the
+//! ledger (`unimplemented.rs`).
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -94,6 +102,7 @@ unsafe extern "system" {
     ) -> u32;
     fn NtClose(handle: usize) -> u32;
     fn RtlNtStatusToDosError(status: u32) -> u32;
+    fn GalaRecordMissing(name: *const u8, length: usize, what: u32, detail: u64) -> u32;
     fn RtlAcquireSRWLockExclusive(lock: *mut usize);
     fn RtlReleaseSRWLockExclusive(lock: *mut usize);
 }
@@ -147,6 +156,15 @@ const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
 const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_REMOTE_SESSION_LIMIT_EXCEEDED: u32 = 1220;
 const ERROR_INVALID_STATE: u32 = 5023;
+const ERROR_BAD_PROFILE: u32 = 1206;
+
+// wlanapi.h.
+const WLAN_PROFILE_GET_PLAINTEXT_KEY: u32 = 4;
+const WLAN_CONNECTION_MODE_PROFILE: u32 = 0;
+const WLAN_CONNECTION_MODE_TEMPORARY_PROFILE: u32 = 1;
+const WLAN_CONNECTION_MODE_DISCOVERY_SECURE: u32 = 2;
+const WLAN_CONNECTION_MODE_DISCOVERY_UNSECURE: u32 = 3;
+const WLAN_REASON_CODE_INVALID_PROFILE_SCHEMA: u32 = 0x0008_0001;
 
 // ntstatus.h.
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
@@ -163,7 +181,7 @@ const STATUS_NOT_FOUND: u32 = 0xc000_0225;
 const WLAN_NOTIFICATION_SOURCE_NONE: u32 = 0;
 const WLAN_NOTIFICATION_SOURCE_ALL: u32 = 0xffff;
 
-/// The device's requests (kernel/src/nt/wlan.rs: FILE_DEVICE_NETWORK,
+/// The device's requests (kernel/src/nt/wlan: FILE_DEVICE_NETWORK,
 /// functions 0x800 and up, METHOD_BUFFERED).
 const fn ioctl(function: u32) -> u32 {
     (0x12 << 16) | (function << 2)
@@ -176,9 +194,25 @@ const IOCTL_BSS_LIST: u32 = ioctl(0x804);
 const IOCTL_PROFILES: u32 = ioctl(0x805);
 const IOCTL_REGISTER: u32 = ioctl(0x806);
 const IOCTL_WAIT: u32 = ioctl(0x807);
+const IOCTL_CONNECT: u32 = ioctl(0x808);
+const IOCTL_DISCONNECT: u32 = ioctl(0x809);
+const IOCTL_GET_PROFILE: u32 = ioctl(0x80a);
+const IOCTL_SET_PROFILE: u32 = ioctl(0x80b);
+const IOCTL_DELETE_PROFILE: u32 = ioctl(0x80c);
+const IOCTL_SET_PROFILE_LIST: u32 = ioctl(0x80d);
 
-/// IOCTL_WAIT's answer: source, code, GUID, data size, 16 bytes of data.
-const NOTE_LEN: usize = 44;
+/// IOCTL_WAIT's answer: source, code, GUID, data size, then up to 572
+/// bytes of data (WLAN_CONNECTION_NOTIFICATION_DATA's size).
+const NOTE_LEN: usize = 600;
+
+/// The longest profile XML the device takes, in UTF-16 units (the
+/// kernel's XML_MAX).
+const XML_MAX: usize = 32 * 1024;
+/// The desired BSSIDs WlanConnect passes on (the kernel's CONNECT_BSSIDS).
+const CONNECT_BSSIDS: usize = 16;
+/// A profile name's longest length, in characters (WLAN_MAX_NAME_LENGTH
+/// less the NUL).
+const NAME_MAX: usize = 255;
 
 /// Client handles a process may hold at once (more is
 /// ERROR_REMOTE_SESSION_LIMIT_EXCEEDED, "too many handles").
@@ -292,6 +326,79 @@ fn control(file: usize, code: u32, input: &[u8], out: &mut [u8]) -> Result<usize
         )
     };
     if status != 0 { Err(status) } else { Ok(iosb[1]) }
+}
+
+/// Reports a gap to the ledger ("not implemented", 2: the caller is told).
+fn missing(what: &[u8], detail: u64) {
+    // SAFETY: gala's ledger service reads `what` (ASCII, its length).
+    unsafe { GalaRecordMissing(what.as_ptr(), what.len(), 2, detail) };
+}
+
+/// The length of a NUL-terminated wide string, up to `max` units (None
+/// past it).
+fn wide_len(s: *const u16, max: usize) -> Option<usize> {
+    let mut n = 0;
+    // SAFETY: the caller's string, read up to its NUL.
+    while unsafe { s.add(n).read_unaligned() } != 0 {
+        n += 1;
+        if n > max {
+            return None;
+        }
+    }
+    Some(n)
+}
+
+/// A request's input on the heap (profiles' XML is up to 64 KiB):
+/// `fill` writes it; freed when dropped.
+struct Input {
+    p: *mut u8,
+    len: usize,
+}
+
+impl Input {
+    fn new(len: usize) -> Result<Input, u32> {
+        let p = heap_alloc(len);
+        if p.is_null() {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        // SAFETY: `len` bytes just allocated.
+        unsafe { core::ptr::write_bytes(p, 0, len) };
+        Ok(Input { p, len })
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: `len` bytes of ours.
+        unsafe { core::slice::from_raw_parts_mut(self.p, self.len) }
+    }
+
+    fn put32(&mut self, at: usize, v: u32) {
+        self.bytes()[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// {count, units} of a wide string of `n` units at `at`; the next
+    /// offset.
+    fn put_wide(&mut self, at: usize, s: *const u16, n: usize) -> usize {
+        self.put32(at, n as u32);
+        // SAFETY: the caller's `n` units, `2n` bytes of ours at at + 4.
+        unsafe { core::ptr::copy_nonoverlapping(s.cast::<u8>(), self.p.add(at + 4), 2 * n) };
+        at + 4 + 2 * n
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        // A temporary profile's XML may hold a pass-phrase.
+        wipe(self.p, self.len);
+        heap_free(self.p);
+    }
+}
+
+/// Clears memory that held a key, with writes the compiler keeps.
+fn wipe(p: *mut u8, len: usize) {
+    for i in 0..len {
+        // SAFETY: `len` bytes of ours at `p`.
+        unsafe { p.add(i).write_volatile(0) };
+    }
 }
 
 fn heap_alloc(bytes: usize) -> *mut u8 {
@@ -780,6 +887,325 @@ pub extern "system" fn WlanGetProfileList(
         Err(e) => return e,
     };
     give(answer(c.file, IOCTL_PROFILES, &guid_bytes(guid)), list)
+}
+
+/// WLAN_CONNECTION_PARAMETERS.
+#[repr(C)]
+pub struct ConnectionParameters {
+    mode: u32,
+    profile: *const u16,
+    ssid: *const u8,
+    bssids: *const u8,
+    bss_type: u32,
+    flags: u32,
+}
+
+/// WlanConnect(hClientHandle, pInterfaceGuid, pConnectionParameters,
+/// pReserved): a saved profile's name (wlan_connection_mode_profile) or a
+/// profile's XML (_temporary_profile); the attempt goes on after the call
+/// returns and ends in wlan_notification_acm_connection_complete. The
+/// discovery modes are not implemented (ERROR_NOT_SUPPORTED, recorded);
+/// _auto and _invalid are ERROR_INVALID_PARAMETER, as documented.
+#[unsafe(no_mangle)]
+pub extern "system" fn WlanConnect(
+    h: usize,
+    guid: *const Guid,
+    parameters: *const ConnectionParameters,
+    reserved: *mut c_void,
+) -> u32 {
+    if guid.is_null() || parameters.is_null() || !reserved.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    // SAFETY: the caller's WLAN_CONNECTION_PARAMETERS, checked not NULL.
+    let cp = unsafe { parameters.read_unaligned() };
+    match cp.mode {
+        WLAN_CONNECTION_MODE_PROFILE | WLAN_CONNECTION_MODE_TEMPORARY_PROFILE => {}
+        WLAN_CONNECTION_MODE_DISCOVERY_SECURE | WLAN_CONNECTION_MODE_DISCOVERY_UNSECURE => {
+            missing(b"wlanapi.dll!WlanConnect discovery mode", u64::from(cp.mode));
+            return ERROR_NOT_SUPPORTED;
+        }
+        _ => return ERROR_INVALID_PARAMETER,
+    }
+    if cp.profile.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let max = if cp.mode == WLAN_CONNECTION_MODE_PROFILE { NAME_MAX } else { XML_MAX };
+    let Some(n) = wide_len(cp.profile, max) else {
+        return if cp.mode == WLAN_CONNECTION_MODE_PROFILE {
+            ERROR_INVALID_PARAMETER
+        } else {
+            ERROR_BAD_PROFILE
+        };
+    };
+    let c = match client(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    // GUID 0, mode 16, flags 20, BSS type 24, has SSID 28, DOT11_SSID 32,
+    // BSSID count 68, BSSIDs 72, then the name or XML at 168.
+    let mut input = match Input::new(172 + 2 * n) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    input.bytes()[..16].copy_from_slice(&guid_bytes(guid));
+    input.put32(16, cp.mode);
+    input.put32(20, cp.flags);
+    input.put32(24, cp.bss_type);
+    if !cp.ssid.is_null() {
+        // SAFETY: the caller's DOT11_SSID (ULONG length, 32 bytes).
+        let s = unsafe { core::slice::from_raw_parts(cp.ssid, 36) };
+        if u32::from_le_bytes([s[0], s[1], s[2], s[3]]) > 32 {
+            return ERROR_INVALID_PARAMETER;
+        }
+        input.put32(28, 1);
+        input.bytes()[32..68].copy_from_slice(s);
+    }
+    if !cp.bssids.is_null() {
+        // DOT11_BSSID_LIST: NDIS_OBJECT_HEADER (4), uNumOfEntries,
+        // uTotalNumOfEntries, then the 6-byte addresses.
+        // SAFETY: the caller's list header.
+        let head = unsafe { core::slice::from_raw_parts(cp.bssids, 12) };
+        let count = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if count > CONNECT_BSSIDS {
+            missing(b"wlanapi.dll!WlanConnect desired BSSIDs over 16", count as u64);
+            return ERROR_NOT_SUPPORTED;
+        }
+        input.put32(68, count as u32);
+        // SAFETY: the list's `count` addresses.
+        let list = unsafe { core::slice::from_raw_parts(cp.bssids.add(12), 6 * count) };
+        input.bytes()[72..72 + 6 * count].copy_from_slice(list);
+    }
+    input.put_wide(168, cp.profile, n);
+    let mut out = [0u8; 4];
+    match control(c.file, IOCTL_CONNECT, input.bytes(), &mut out) {
+        Ok(_) => u32::from_le_bytes(out),
+        Err(status) => error(status),
+    }
+}
+
+/// WlanDisconnect(hClientHandle, pInterfaceGuid, pReserved): the
+/// connection ends (wlan_notification_acm_disconnecting, then
+/// _disconnected); none is no error.
+#[unsafe(no_mangle)]
+pub extern "system" fn WlanDisconnect(h: usize, guid: *const Guid, reserved: *mut c_void) -> u32 {
+    if guid.is_null() || !reserved.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let c = match client(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match control(c.file, IOCTL_DISCONNECT, &guid_bytes(guid), &mut []) {
+        Ok(_) => NO_ERROR,
+        Err(status) => error(status),
+    }
+}
+
+/// WlanGetProfile(hClientHandle, pInterfaceGuid, strProfileName,
+/// pReserved, pstrProfileXml, pdwFlags, pdwGrantedAccess): the XML in
+/// memory WlanFreeMemory frees. The key comes in plaintext only for
+/// WLAN_PROFILE_GET_PLAINTEXT_KEY in *pdwFlags from an elevated caller
+/// (the kernel decides); otherwise protected, with no error.
+#[unsafe(no_mangle)]
+pub extern "system" fn WlanGetProfile(
+    h: usize,
+    guid: *const Guid,
+    name: *const u16,
+    reserved: *mut c_void,
+    xml: *mut *mut u16,
+    flags: *mut u32,
+    granted: *mut u32,
+) -> u32 {
+    if guid.is_null() || name.is_null() || !reserved.is_null() || xml.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(n) = wide_len(name, NAME_MAX) else {
+        return ERROR_NOT_FOUND;
+    };
+    let c = match client(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    // SAFETY: the caller's in/out flags, optional.
+    let asked = if flags.is_null() { 0 } else { unsafe { flags.read_unaligned() } };
+    // GUID 0, flags 16, name 20.
+    let mut input = match Input::new(24 + 2 * n) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    input.bytes()[..16].copy_from_slice(&guid_bytes(guid));
+    input.put32(16, asked & WLAN_PROFILE_GET_PLAINTEXT_KEY);
+    input.put_wide(20, name, n);
+    let (p, len) = match answer(c.file, IOCTL_GET_PROFILE, input.bytes()) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    // {flags, granted access, XML units}: the XML NUL-terminated in
+    // memory of its own; the answer wiped (it may hold a key).
+    let units = len.saturating_sub(8) / 2;
+    let out = heap_alloc(2 * (units + 1)).cast::<u16>();
+    if out.is_null() {
+        wipe(p, len);
+        heap_free(p);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    // SAFETY: `len` bytes the kernel wrote at `p`, room for `units + 1`
+    // at `out`; the caller's outputs (flags and access optional).
+    unsafe {
+        core::ptr::copy_nonoverlapping(p.add(8), out.cast::<u8>(), 2 * units);
+        out.add(units).write(0);
+        if !flags.is_null() {
+            flags.write_unaligned(p.cast::<u32>().read_unaligned());
+        }
+        if !granted.is_null() {
+            granted.write_unaligned(p.add(4).cast::<u32>().read_unaligned());
+        }
+        *xml = out;
+    }
+    wipe(p, len);
+    heap_free(p);
+    NO_ERROR
+}
+
+/// WlanSetProfile(hClientHandle, pInterfaceGuid, dwFlags, strProfileXml,
+/// strAllUserProfileSecurity, bOverwrite, pReserved, pdwReasonCode): a
+/// profile the schema refuses is ERROR_BAD_PROFILE with its reason code.
+/// An all-user profile's own security descriptor is not kept (recorded):
+/// the store's is SYSTEM's and Administrators'.
+#[unsafe(no_mangle)]
+pub extern "system" fn WlanSetProfile(
+    h: usize,
+    guid: *const Guid,
+    flags: u32,
+    xml: *const u16,
+    security: *const u16,
+    overwrite: i32,
+    reserved: *mut c_void,
+    reason: *mut u32,
+) -> u32 {
+    if guid.is_null() || xml.is_null() || !reserved.is_null() || reason.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    // SAFETY: the caller's output, checked not NULL.
+    unsafe { reason.write_unaligned(0) };
+    let Some(n) = wide_len(xml, XML_MAX) else {
+        // SAFETY: as above.
+        unsafe { reason.write_unaligned(WLAN_REASON_CODE_INVALID_PROFILE_SCHEMA) };
+        return ERROR_BAD_PROFILE;
+    };
+    let c = match client(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    if !security.is_null() && flags & 2 == 0 {
+        missing(b"wlanapi.dll!WlanSetProfile strAllUserProfileSecurity", 0);
+    }
+    // GUID 0, flags 16, overwrite 20, XML 24.
+    let mut input = match Input::new(28 + 2 * n) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    input.bytes()[..16].copy_from_slice(&guid_bytes(guid));
+    input.put32(16, flags);
+    input.put32(20, u32::from(overwrite != 0));
+    input.put_wide(24, xml, n);
+    let mut out = [0u8; 8];
+    match control(c.file, IOCTL_SET_PROFILE, input.bytes(), &mut out) {
+        Ok(_) => {
+            let code = u32::from_le_bytes([out[4], out[5], out[6], out[7]]);
+            // SAFETY: as above.
+            unsafe { reason.write_unaligned(code) };
+            u32::from_le_bytes([out[0], out[1], out[2], out[3]])
+        }
+        Err(status) => error(status),
+    }
+}
+
+/// WlanDeleteProfile(hClientHandle, pInterfaceGuid, strProfileName,
+/// pReserved): ERROR_NOT_FOUND for a name not saved (names are
+/// case-sensitive).
+#[unsafe(no_mangle)]
+pub extern "system" fn WlanDeleteProfile(
+    h: usize,
+    guid: *const Guid,
+    name: *const u16,
+    reserved: *mut c_void,
+) -> u32 {
+    if guid.is_null() || name.is_null() || !reserved.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(n) = wide_len(name, NAME_MAX) else {
+        return ERROR_NOT_FOUND;
+    };
+    let c = match client(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let mut input = match Input::new(20 + 2 * n) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    input.bytes()[..16].copy_from_slice(&guid_bytes(guid));
+    input.put_wide(16, name, n);
+    match control(c.file, IOCTL_DELETE_PROFILE, input.bytes(), &mut []) {
+        Ok(_) => NO_ERROR,
+        Err(status) => error(status),
+    }
+}
+
+/// WlanSetProfileList(hClientHandle, pInterfaceGuid, dwItems,
+/// strProfileNames, pReserved): the profiles' order of preference, which
+/// must name every saved profile once; a name not saved is
+/// ERROR_NOT_FOUND.
+#[unsafe(no_mangle)]
+pub extern "system" fn WlanSetProfileList(
+    h: usize,
+    guid: *const Guid,
+    items: u32,
+    names: *const *const u16,
+    reserved: *mut c_void,
+) -> u32 {
+    if guid.is_null() || names.is_null() || !reserved.is_null() || items == 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let items = items as usize;
+    if items > 128 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut size = 20;
+    for i in 0..items {
+        // SAFETY: the caller's `items` names.
+        let s = unsafe { names.add(i).read_unaligned() };
+        if s.is_null() {
+            return ERROR_INVALID_PARAMETER;
+        }
+        let Some(n) = wide_len(s, NAME_MAX) else {
+            return ERROR_NOT_FOUND;
+        };
+        size += 4 + 2 * n;
+    }
+    let c = match client(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    // GUID 0, count 16, then each name's {count, units}.
+    let mut input = match Input::new(size) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    input.bytes()[..16].copy_from_slice(&guid_bytes(guid));
+    input.put32(16, items as u32);
+    let mut at = 20;
+    for i in 0..items {
+        // SAFETY: as above.
+        let s = unsafe { names.add(i).read_unaligned() };
+        let n = wide_len(s, NAME_MAX).unwrap_or(0);
+        at = input.put_wide(at, s, n);
+    }
+    match control(c.file, IOCTL_SET_PROFILE_LIST, input.bytes(), &mut []) {
+        Ok(_) => NO_ERROR,
+        Err(status) => error(status),
+    }
 }
 
 /// WlanAllocateMemory(dwMemorySize): NULL with ERROR_NOT_ENOUGH_MEMORY

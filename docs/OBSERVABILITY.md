@@ -225,7 +225,7 @@ port. Lines that tools and agents rely on:
   card's)` with its warning when another card holds 10.0.2.15), or `net:
   the usb adapter on port P (device I) is not adopted: 8 cards are in
   use`, once. A card's DHCP lines name its interface.
-- The wireless interfaces and wlanapi's sessions (`kernel/src/nt/wlan.rs`,
+- The wireless interfaces and wlanapi's sessions (`kernel/src/nt/wlan/`,
   ARCHITECTURE "Wireless interfaces and wlanapi"): `wlan: sim (1
   interface)` when `wlan=` is given (`wlan: "x": not a mode` for one
   there is not); per session `wlan: session N opened by pid P (I
@@ -246,7 +246,54 @@ port. Lines that tools and agents rely on:
   with no callback after it (the DLL's thread). A known opcode gala does
   not answer is a `wlanapi.dll!WlanQueryInterface` ledger record with
   the opcode, and each wlanapi function not written yet a stub record
-  (`wlanapi.dll!WlanConnect`, ...).
+  (`wlanapi.dll!WlanSetInterface`, ...). Connecting and the profiles:
+  once per boot `wlan: a fresh machine: stored the adapter's N
+  profiles` or `wlan: loaded N profiles` (`(some unreadable, dropped)`),
+  with `, autoconfig connected` and `wlan: connected to "SSID"
+  (autoconfig)` or `, autoconfig found nothing to connect` (`wlan: no
+  profile store (status S): profiles kept in memory only` when the
+  registry refused); `wlan: session N connect {GUID}: profile P (saved
+  or temporary) to "SSID"[, ending the connection there was]: connects
+  or fails in 100 ms, reason 0xR (what it means); K sessions told` and
+  the BSS it chose, or `temporary profile refused, error E, reason
+  0xR`; `wlan: session N disconnect {GUID}: disconnected` (or `was not
+  connected`), and whatever ends a connection (a disconnect, a connect
+  over it, its profile deleted) `wlan: disconnected from "SSID"
+  (profile "P"): reason 0xR (what it means)`; `wlan: session N get profile P: C characters, key
+  sealed` (or `in plaintext (elevated caller asked)`, `sealed
+  (plaintext asked by a caller not elevated, or no key)`, `not found`);
+  `wlan: session N set profile "P" at I: added at the top` (`replaced in
+  place`, `ERROR_ALREADY_EXISTS ...`) or `set profile: refused, error
+  E, reason 0xR`; `wlan: session N delete profile P: deleted, L left[,
+  its connection ended]`; `wlan: session N set profile list (C names):
+  ...`. Each is also an event (`load`, `connect`, `disconnect`,
+  `get_profile`, `set_profile`, `delete_profile`, `set_profile_list`)
+  with the session, the pid and the outcome. No key, pass-phrase or
+  sealed blob is ever in a line or an event; a profile's name and SSID
+  are.
+- `gala wifi` and the taskbar's network icon (ARCHITECTURE "The
+  taskbar's network icon"): each `gala wifi` action's outcome, as the
+  command tells the kernel (GalaDesktopAction's WifiNote): `wifi:
+  <action>: <outcome> (pid N[, error E][, reason 0xR])` (`wifi: scan: 3
+  networks`, `wifi: connect gala-wpa3: couldn't connect to gala-wpa3:
+  wrong password (pid 9, reason 0x48014)`, `wifi: forget X: forgotten`,
+  `... failed: error 127 (ERROR_PROC_NOT_FOUND): wlanapi.dll has no
+  WlanConnect`) and a `net` event `wifi`. The shell: `desktop: the
+  network icon's agent: C:\gala\gala.exe wifi agent (pid N)` at boot (or
+  why not), `desktop: wifi icon: connected to <SSID> (N bars)` (`not
+  connected`, `none (no wireless adapter)`) and `desktop: wifi status:
+  <text>` as they change, `desktop: wifi flyout open: N networks (a scan
+  asked for)`, `desktop: wifi flyout closed`, `desktop: wifi flyout:
+  <op> <SSID>` and `desktop: wifi flyout runs <gala> <args> (pid N)`,
+  `desktop: wifi: the flyout's password went to pid N` (or `pid N asked
+  for a password the flyout holds not for it`, `pid N ended without
+  taking the flyout's password: wiped`), `the wifi agent (pid N) ended:
+  the network icon goes`; `window` events `wifi icon`, `wifi status`,
+  `wifi flyout`. A flyout that shows nothing new after an action: its
+  `runs` line says whether the command started, the command's `wifi:`
+  line what it got, the `wlan:` lines what the device did, and `desktop:
+  wifi status:` what the agent made of the notifications. No password
+  is in any of them; an SSID is.
 - `display:` at the end of a boot (virtio-gpu commands, flushes, mode
   changes, errors, resets, the last error).
 - Pool and handle quotas (`nt::quota`; ARCHITECTURE "Pool and handle

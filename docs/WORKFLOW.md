@@ -900,7 +900,9 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   the kernel's simulated wireless adapter (one interface connected to
   "gala-wpa2", three networks in range, one profile; ARCHITECTURE
   "Wireless interfaces and wlanapi"), which gala's wlanapi.dll lists and
-  scans (`wlan_test`); without it (`wlan=off`, the default) wlanapi
+  scans (`wlan_test`) and connects with (`wlan_connect_test`; the
+  networks' pass-phrases are `gala-wpa2-passphrase` and
+  `gala-wpa3-passphrase`); without it (`wlan=off`, the default) wlanapi
   finds no interface. It is a plain kernel flag, so the scenario also
   runs in gala-um (`um --wlan=sim`, which `um_command` passes from the
   scenario; `UM_FLAGS`). The kernel logs each wlanapi session's open,
@@ -909,6 +911,28 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   Pitfall: without the flag `wlan_test` passes too, with no interface
   and none of the per-interface checks; its scenario therefore also
   expects `info: interfaces 1` and `info: scan outcome: scan_complete`.
+  `wlan_connect_test` changes nothing without an argument: `profiles`
+  saves and deletes its own `gala-test-` profiles, `connect <profile>`
+  connects with the one named, `keep` is `wlan_persist`'s two boots.
+  The boot user `gala` is not elevated, so WlanGetProfile's plaintext
+  key is refused to it; a scenario that reads one runs `as=system`.
+  Saved profiles live in the registry (`HKLM\SOFTWARE\gala\Wlan`):
+  without `persist` every boot is a fresh machine with the scripted
+  profile again.
+  `gala wifi` (status, scan, connect, disconnect, forget; ARCHITECTURE
+  "The taskbar's network icon") drives the same adapter from a command
+  line: `gala wifi connect gala-wpa3 --password-stdin` reads the
+  pass-phrase from standard input (`--password` works too, with a
+  warning). On a scenario with a screen and `wlan=sim` the kernel
+  starts `gala wifi agent` and the taskbar shows the network icon
+  (`wifi_ui` clicks it and types into its flyout); a BIOS boot has no
+  shell and so neither (`wifi_cli`). Pitfall: the agent is one more
+  wlanapi session, so a UEFI scenario with `wlan=sim` sees its `wlan:
+  session` lines and its sessions told of every notification. Another:
+  the icon is on the taskbar, which shows only once the desktop is live;
+  a boot of console programs under `qemu_exit` keeps the splash, so
+  `wifi_test ui` asks the screen's size through user32 first (as a
+  window would) before the screen check looks for the icon.
 
 - A host-page scenario's guest fetches `http://10.0.2.100/`: QEMU runs
   `xtask serve-page` (the running xtask's own binary) per connection,

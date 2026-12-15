@@ -2128,6 +2128,28 @@ pub fn launch_process(
     token: Option<ObjectRef>,
     console: Option<KArc<super::conhost::Session>>,
 ) -> Result<KArc<Process>, NtStatus> {
+    spawn_program(path, args, token, console, false).map(|(p, _)| p)
+}
+
+/// `launch`, its main thread waiting for `thread::resume`: the caller
+/// knows the process before it runs (the shell hands the network flyout's
+/// password to the `gala wifi connect` it starts, and to no other). The
+/// process and that thread.
+pub fn launch_suspended(
+    path: &'static str,
+    args: &str,
+    token: Option<ObjectRef>,
+) -> Result<(KArc<Process>, ObjectRef), NtStatus> {
+    spawn_program(path, args, token, None, true)
+}
+
+fn spawn_program(
+    path: &'static str,
+    args: &str,
+    token: Option<ObjectRef>,
+    console: Option<KArc<super::conhost::Session>>,
+    suspended: bool,
+) -> Result<(KArc<Process>, ObjectRef), NtStatus> {
     let object = open_program(path)?;
     let ObjectBody::File(f) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
     let layout = super::section::image_layout(f.node)?;
@@ -2143,7 +2165,7 @@ pub fn launch_process(
             command_line.try_extend_from_slice(b).map_err(|_| NtStatus::NO_MEMORY)?;
         }
     }
-    let (process, _thread) = spawn(Spawn {
+    let (process, thread) = spawn(Spawn {
         name,
         path,
         image: layout,
@@ -2151,7 +2173,7 @@ pub fn launch_process(
         current_directory: directory,
         environment: None,
         handles: None,
-        suspended: false,
+        suspended,
         runtime_data: &[],
         parent_id: 0,
         token,
@@ -2165,7 +2187,7 @@ pub fn launch_process(
             _ => NtStatus::NO_MEMORY,
         }
     })?;
-    Ok(process)
+    Ok((process, thread))
 }
 
 /// Creates a service's process (nt::scm_run): the executable at Win32

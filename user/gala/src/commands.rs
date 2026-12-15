@@ -20,6 +20,7 @@ use core::fmt::Write;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Category {
     Desktop,
+    Network,
     Processes,
     Programs,
     Sessions,
@@ -30,8 +31,9 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 7] = [
+    pub const ALL: [Category; 8] = [
         Category::Desktop,
+        Category::Network,
         Category::Processes,
         Category::Programs,
         Category::Sessions,
@@ -43,6 +45,7 @@ impl Category {
     pub fn name(self) -> &'static str {
         match self {
             Category::Desktop => "desktop",
+            Category::Network => "network",
             Category::Processes => "processes",
             Category::Programs => "programs",
             Category::Sessions => "sessions",
@@ -57,6 +60,7 @@ impl Category {
             Category::Desktop => {
                 "the graphical shell: windows, the start menu, the notification area, the wallpaper"
             }
+            Category::Network => "Wi-Fi: the adapter, the networks in range, connecting",
             Category::Processes => "the processes and threads, Windows and Linux",
             Category::Programs => {
                 "installing, upgrading and removing software (winget packages, Linux distributions)"
@@ -173,6 +177,12 @@ pub enum Id {
     Wallpaper,
     Tray,
     TrayClick,
+    WifiStatus,
+    WifiScan,
+    WifiConnect,
+    WifiDisconnect,
+    WifiForget,
+    WifiAgent,
     Ps,
     Stats,
     Kill,
@@ -342,6 +352,66 @@ pub static COMMANDS: &[Command] = &[
             opt("button", Kind::Choice(&["right"]), "right: a right click (else a left one)"),
         ],
         ..cmd(Id::TrayClick, &["tray", "click"], C::Desktop, E::Changes)
+    },
+    Command {
+        summary: "the Wi-Fi adapter: its state and connection (gala wifi status)",
+        tool: false,
+        ..cmd(Id::WifiStatus, &["wifi"], C::Network, E::Reads)
+    },
+    Command {
+        summary: "the Wi-Fi adapter: its state, the network it is connected to, signal, security, channel and address",
+        more: "Through wlanapi.dll, as a Windows program asks. With no wireless adapter it says so (exit 2).",
+        ..cmd(Id::WifiStatus, &["wifi", "status"], C::Network, E::Reads)
+    },
+    Command {
+        summary: "scan, then list the networks in range: signal bars, security, saved, connected",
+        more: "The connected network first, then by signal: the order the taskbar's network flyout lists them in.",
+        ..cmd(Id::WifiScan, &["wifi", "scan"], C::Network, E::Reads)
+    },
+    Command {
+        summary: "connect to a network (a saved one by its profile; else its profile saved first)",
+        more: "A secured network that is not saved needs its password: --password-stdin reads it from standard input; --password puts it on the command line, where other processes can read it. The password is never printed or logged. The command waits for the connection's outcome.",
+        args: &[
+            Arg {
+                many: true,
+                ..arg("ssid", Kind::Text, "the network's name (SSID), as `gala wifi scan` lists it")
+            },
+            shown(
+                opt(
+                    "password",
+                    Kind::Value,
+                    "the password (visible to other processes: prefer --password-stdin)",
+                ),
+                "p",
+            ),
+            opt("password-stdin", Kind::Flag, "read the password from standard input's first line"),
+            opt(
+                "password-from-flyout",
+                Kind::Flag,
+                "the password typed in the taskbar's network flyout (the shell hands it to the gala it starts, and to no other process)",
+            ),
+        ],
+        hint: "connect to what?",
+        ..cmd(Id::WifiConnect, &["wifi", "connect"], C::Network, E::Changes)
+    },
+    Command {
+        summary: "disconnect from the Wi-Fi network",
+        ..cmd(Id::WifiDisconnect, &["wifi", "disconnect"], C::Network, E::Changes)
+    },
+    Command {
+        summary: "forget a saved network (delete its profile, password and all)",
+        args: &[Arg {
+            many: true,
+            ..arg("ssid", Kind::Text, "the network's name (SSID), or its profile's name")
+        }],
+        hint: "forget what?",
+        ..cmd(Id::WifiForget, &["wifi", "forget"], C::Network, E::Destroys)
+    },
+    Command {
+        summary: "serve the taskbar's network icon and flyout (the shell starts it)",
+        more: "Follows wlanapi's ACM and MSM notifications and tells the shell what its icon and flyout show (GalaDesktopAction's WifiState); runs until the shell goes. The flyout's actions run `gala wifi` commands.",
+        tool: false,
+        ..cmd(Id::WifiAgent, &["wifi", "agent"], C::Network, E::Reads)
     },
     Command {
         summary: "list the processes, Windows and Linux",
@@ -942,6 +1012,10 @@ mod tests {
         assert_eq!(u("kill"), "kill <pid|name>");
         assert_eq!(u("tray click"), "tray click <hwnd> <id> [right]");
         assert_eq!(
+            u("wifi connect"),
+            "wifi connect <ssid> [--password p] [--password-stdin] [--password-from-flyout]"
+        );
+        assert_eq!(
             u("install"),
             "install <id> [--version v] [--source dir] [--location dir] [--scope user|machine]"
         );
@@ -1024,6 +1098,35 @@ mod tests {
             vec![exit_meaning(2), exit_meaning(99)],
             vec!["not found", "an unexpected exit"]
         );
+    }
+
+    #[test]
+    fn wifi_subcommands() {
+        assert_eq!(run("wifi").unwrap().0.command.id, Id::WifiStatus);
+        assert_eq!(run("wifi status").unwrap().0.command.id, Id::WifiStatus);
+        assert_eq!(run("WIFI Scan").unwrap().0.command.id, Id::WifiScan);
+        let (p, words) = run("wifi connect My Home --password-stdin").unwrap();
+        assert_eq!(p.command.id, Id::WifiConnect);
+        assert_eq!(arg_text(&p, &words, "ssid").unwrap(), "My Home");
+        assert!(p.has("password-stdin") && !p.has("password"));
+        let (p, words) = run("wifi connect --password secret12 gala-wpa3").unwrap();
+        assert_eq!(arg_text(&p, &words, "ssid").unwrap(), "gala-wpa3");
+        assert_eq!(arg_text(&p, &words, "password").unwrap(), "secret12");
+        assert_eq!(run("wifi disconnect").unwrap().0.command.id, Id::WifiDisconnect);
+        let (p, words) = run("wifi forget gala-wpa2").unwrap();
+        assert_eq!(
+            (p.command.id, arg_text(&p, &words, "ssid").unwrap()),
+            (Id::WifiForget, "gala-wpa2".into())
+        );
+        let err = |line: &str| match run(line) {
+            Err(Error::Usage(m)) => m,
+            other => panic!("{line}: {other:?}"),
+        };
+        assert!(err("wifi connect").starts_with("connect to what?"));
+        assert!(err("wifi connect x --password").contains("--password needs a value"));
+        assert!(err("wifi forget").starts_with("forget what?"));
+        assert!(err("wifi disconnect now").contains("too many arguments"));
+        assert!(err("wifi status x").contains("too many arguments"));
     }
 
     #[test]

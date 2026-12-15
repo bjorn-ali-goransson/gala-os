@@ -13,3 +13,4 @@ extern crate std;
 
 pub mod commands;
 pub mod mcp;
+pub mod wifi;

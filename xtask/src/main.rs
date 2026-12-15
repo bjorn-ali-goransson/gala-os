@@ -966,6 +966,17 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wlan_test", "ntdll.dll", "Windows/System32"),
     ("wlan_test", "kernel32.dll", "Windows/System32"),
     ("wlan_test", "wlanapi.dll", "Windows/System32"),
+    ("wlan_connect_test", "ntdll.dll", "Windows/System32"),
+    ("wlan_connect_test", "kernel32.dll", "Windows/System32"),
+    ("wlan_connect_test", "advapi32.dll", "Windows/System32"),
+    ("wlan_connect_test", "wlanapi.dll", "Windows/System32"),
+    // wifi_test runs `gala wifi` (C:\gala\gala.exe, which loads
+    // wlanapi at run time) and checks it through wlanapi.
+    ("wifi_cli", "ntdll.dll", "Windows/System32"),
+    ("wifi_cli", "kernel32.dll", "Windows/System32"),
+    ("wifi_cli", "wlanapi.dll", "Windows/System32"),
+    ("wifi_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("wifi_ui", "user32.dll", "Windows/System32"),
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_link_test", "iphlpapi.dll", "Windows/System32"),
@@ -4114,6 +4125,8 @@ const USER_PROGRAMS: &[&str] = &[
     "iphlpapi_test",
     "dhcp_test",
     "wlan_test",
+    "wlan_connect_test",
+    "wifi_test",
     "dhcp_link_test",
     "static_link_test",
     "nic_hotplug_test",
@@ -7061,6 +7074,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "linux_menu",
     "tray_test",
     "d2d1_window",
+    "wifi_ui",
 ];
 
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
@@ -10015,7 +10029,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // WF layer 2: wlanapi as a program sees it, over the simulated
-        // adapter (`wlan=sim`: kernel/src/nt/wlan.rs). Read-only: open,
+        // adapter (`wlan=sim`: kernel/src/nt/wlan/). Read-only: open,
         // enumerate, query, scan and its notification, lists, close.
         name: "wlan_test",
         cmdline: "qemu_exit wlan=sim run=wlan_test.exe",
@@ -10026,6 +10040,96 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "info: interfaces 1 dwIndex 0",
             "info: scan outcome: scan_complete",
             "wlan_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 2: connecting and the profiles over the simulated
+        // adapter. The program's own profiles (saved, refused, read,
+        // reordered, deleted), then a temporary profile with a wrong
+        // pass-phrase (connection_attempt_fail, a failed
+        // connection_complete), the saved gala-wpa2 (connected),
+        // a disconnection, and gala-wpa2 again. The boot user `gala` is
+        // not elevated: the plaintext key is refused (wlan_persist reads
+        // it as SYSTEM).
+        name: "wlan_connect_test",
+        cmdline: "qemu_exit wlan=sim run=wlan_connect_test.exe args=profiles%20connect%20gala-wpa2",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "info: elevated no",
+            " set profile \"gala-test-b\" at 0: added at the top",
+            "fails in 100 ms, reason 0x48014 (the key is not the network's)",
+            "info: notification ",
+            "ok:   connection_complete's reason is WLAN_REASON_CODE_SUCCESS",
+            "ok:   wlan_interface_state_disconnected",
+            "wlan_connect_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 2: saved profiles persist on C: (the registry under
+        // SOFTWARE\gala\Wlan, DISK_SCENARIOS' earlier boot saves
+        // gala-test-kept); the second boot, as SYSTEM, reads its
+        // pass-phrase back in plaintext (sealed with the machine key the
+        // registry keeps) and deletes it.
+        name: "wlan_persist",
+        cmdline: "qemu_exit persist wlan=sim as=system run=wlan_connect_test.exe args=keep",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "info: elevated yes",
+            "ok:   its pass-phrase, as saved",
+            "wlan_connect_test: profile found again",
+            "wlan_connect_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 2's UI: `gala wifi` (status, scan, connect with a
+        // wrong and a right pass-phrase, an open and a saved network,
+        // disconnect, forget) over the simulated adapter, each outcome
+        // checked through wlanapi too. A BIOS boot: no shell, so no
+        // network icon and no agent.
+        name: "wifi_cli",
+        cmdline: "qemu_exit wlan=sim run=wifi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "wifi: scan: 3 networks",
+            "wifi: connect gala-wpa3: couldn't connect to gala-wpa3: wrong password",
+            "wifi: connect gala-wpa3: connected",
+            "wifi: disconnect: disconnected from gala-wpa2",
+            "wifi: forget gala-wpa3: forgotten",
+            "wifi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // `gala wifi` with no wireless adapter (no `wlan=`).
+        name: "wifi_none",
+        cmdline: "qemu_exit run=wifi_test.exe args=none",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wifi_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // WF layer 2's UI on shasha: the network icon (four bars for
+        // gala-wpa2) and its flyout, driven by the keyboard
+        // (WIFI_UI_SCREEN): gala-wpa3 with a wrong pass-phrase, then
+        // the right one, then Disconnect; wifi_test checks each through
+        // wlanapi's notifications. UEFI: a screen.
+        name: "wifi_ui",
+        cmdline: "qemu_exit wallpaper=night wlan=sim run=wifi_test.exe args=ui",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "desktop: wifi icon: connected to gala-wpa2 (4 bars)",
+            "wifi_test: ui ready",
+            "desktop: wifi flyout open: 3 networks",
+            "wifi: connect gala-wpa3: couldn't connect to gala-wpa3: wrong password",
+            "desktop: wifi status: Couldn't connect to gala-wpa3: wrong password",
+            "wifi_test: the flyout's wrong pass-phrase failed",
+            "wifi_test: connected to gala-wpa3 through the flyout",
+            "desktop: wifi icon: connected to gala-wpa3 (3 bars)",
+            "wifi_test: disconnected through the flyout",
+            "xtask: screen ok",
+            "wifi_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -18325,6 +18429,10 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("disk_test_nvme", "disk_test"),
     ("disk_reset_nvme", "disk_test"),
     ("persist_nvme", "persist_test"),
+    ("wlan_persist", "wlan_connect_test"),
+    ("wifi_none", "wifi_cli"),
+    ("wifi_ui", "wifi_cli"),
+    ("wifi_ui", "wifi_ui"),
     ("runas_declined", "runas_test"),
     ("fwenv_bios", "fwenv_test"),
     ("uac_system", "uac_test"),
@@ -19575,6 +19683,9 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("install_free_space_esp", "a disk, two boots and a restart of the machine"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
     ("tray_test", "needs a screen (the notification area is on the taskbar)"),
+    ("wifi_cli", "starts gala.exe (child processes: one NT process per Linux process)"),
+    ("wifi_none", "starts gala.exe (child processes: one NT process per Linux process)"),
+    ("wifi_ui", "needs a screen (the network icon is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("no_i8042", "a machine with no PS/2 controller: gala-um has no I/O ports and no input thread"),
@@ -24083,6 +24194,90 @@ const TRAY_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The taskbar's network icon and flyout (user/wifi_test `ui`, `wlan=sim`:
+/// kernel/src/nt/desktop/wifi.rs). On a 1280 x 800 screen the icon is
+/// the slot left of the clock (1152 - 1184, its 16 x 16 bars from (1160,
+/// 768): bar k 3 pixels wide at x 1161 + 4k, 4 + 3k high, ending at y
+/// 783). The flyout, 360 wide, at x 908 with its foot 12 above the
+/// taskbar (y 740): a 52-pixel head, rows 48 high, the selected one
+/// opened (a password box 40, buttons 44), a 44-pixel foot. Open, it
+/// lists gala-wpa2 (connected, selected: Disconnect at row y + 48, x 954),
+/// gala-wpa3, gala-open: 284 high, from y 456. Down and Enter select
+/// gala-wpa3 and focus its password box (324 high, from 416: the box at
+/// (954, 564) 294 x 32, its accent underline at y 594); a wrong
+/// pass-phrase, then the right one, then Enter on Disconnect.
+const WIFI_UI_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "wifi_test: ui ready",
+    steps: &[
+        ScreenStep {
+            after: "desktop: wifi icon: connected to gala-wpa2 (4 bars)",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1174, 773, 0x1b1b1b), // the fourth bar, lit
+                PixelCheck::At(1170, 776, 0x1b1b1b), // the third
+                PixelCheck::At(1162, 782, 0x1b1b1b), // the first
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // From the middle to the icon (1168, 776), a click.
+            input: &[
+                "mouse_move 255 255",
+                "mouse_move 255 121",
+                "mouse_move 18 0",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: wifi flyout open: 3 networks",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1264, 560, 0xf2f4f8),      // the flyout
+                PixelCheck::At(1250, 520, 0xe0e3e8),      // gala-wpa2's row, selected
+                PixelCheck::At(959, 561, 0x005fb8),       // its Disconnect
+                PixelCheck::At(938, 529, 0x1b1b1b),       // its fourth bar
+                PixelCheck::Varied(954, 512, 120, 34, 4), // its name and state
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey down", "sendkey ret"],
+            pixels: &[
+                PixelCheck::At(1054, 594, 0x005fb8), // gala-wpa3's password box, focused
+                PixelCheck::At(1250, 420, 0xf2f4f8), // the flyout, taller
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: typed!(
+                "w", "r", "o", "n", "g", "minus", "p", "a", "s", "s", "p", "h", "r", "a", "s", "e",
+                "minus", "2"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: wifi status: Couldn't connect to gala-wpa3: wrong password",
+            input: typed!(
+                "g", "a", "l", "a", "minus", "w", "p", "a", "3", "minus", "p", "a", "s", "s", "p",
+                "h", "r", "a", "s", "e"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: wifi icon: connected to gala-wpa3 (3 bars)",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1170, 776, 0x1b1b1b), // the third bar, lit
+                PixelCheck::At(1174, 773, 0xb4b9c0), // the fourth, not
+                PixelCheck::At(959, 561, 0x005fb8),  // gala-wpa3 first: Disconnect
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
+    ],
+};
+
 /// user/d2d1_test's window (`args=window`): at (100, 100), its client
 /// area from (101, 133) as gui_test's; Direct2D drew a blue gradient, a
 /// red rounded rectangle at client (20, 20) - (140, 100), a green circle
@@ -24651,6 +24846,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("explorer", EXPLORER_SCREEN),
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),
+    ("wifi_ui", WIFI_UI_SCREEN),
     ("d2d1_window", D2D1_WINDOW_SCREEN),
     ("lx_wl_input", WL_INPUT_SCREEN),
     ("lx_simple_shm", SIMPLE_SHM_SCREEN),
@@ -27014,6 +27210,15 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         setup: |_| {},
         check: |_| Ok(()),
         earlier_boots: &[&["persist_test: first boot", "exited with status 0x00000000"]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "wlan_persist",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&["wlan_connect_test: profile kept", "exited with status 0x00000000"]],
         earlier_fail: false,
     },
     DiskScenario {

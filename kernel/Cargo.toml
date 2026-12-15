@@ -55,6 +55,10 @@ x64wasm = { path = "x64wasm", optional = true }
 noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features = ["size_16", "size_24", "regular", "bold", "unicode-basic-latin", "unicode-specials"] }
 smoltcp = { version = "0.12", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-dhcpv4"] }
 spin = { version = "0.12.3", default-features = false, features = ["spin_mutex", "once"] }
+# Volatile wipes of the WLAN profiles' key material (kernel/src/nt/wlan:
+# pass-phrases, the machine key, sealing buffers); the version kernel/wpa
+# already links.
+zeroize = { version = "1", default-features = false }
 
 # The aarch64 kernel runs x64 programs through the same interpreter
 # (ROADMAP XT step 1; ARCHITECTURE "x64 programs on ARM64").
@@ -71,3 +75,7 @@ libc = "=0.2.191"
 # net::dhcp's tests build a DHCP configuration, whose DNS list is
 # smoltcp's heapless::Vec (the version smoltcp already uses).
 heapless = { version = "=0.8.0", default-features = false }
+# nt::wlan's tests check the simulated access points' scripted PSKs
+# against the supplicant core's PBKDF2 (ARCHITECTURE "Wireless interfaces
+# and wlanapi").
+wpa = { path = "wpa" }

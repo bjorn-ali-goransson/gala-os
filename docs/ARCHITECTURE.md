@@ -11823,10 +11823,10 @@ ROADMAP WF layer 2: what a Windows program sees of Wi-Fi, before there
 is a radio. Windows' wlanapi.dll is a client of the WLAN service
 (wlansvc) over an RPC interface that is not documented; gala's
 (`user/wlanapi`) is a client of a device of the kernel's,
-`\Device\GalaWlan` (`kernel/src/nt/wlan.rs`), which plays the service.
+`\Device\GalaWlan` (`kernel/src/nt/wlan/`), which plays the service.
 The device is gala's own, as `\Device\SharedGpuResource` is: no Windows
-program opens it, only gala's DLL, with eight METHOD_BUFFERED requests
-in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x807):
+program opens it, only gala's DLL, with fourteen METHOD_BUFFERED requests
+in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x80d):
 
 | Request | Input | Answer |
 |---|---|---|
@@ -11837,7 +11837,13 @@ in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x807):
 | BSS_LIST | GUID, has SSID, DOT11_SSID, BSS type, security | WLAN_BSS_LIST |
 | PROFILES | GUID | WLAN_PROFILE_INFO_LIST |
 | REGISTER | notification sources | the previous sources |
-| WAIT | - | one notification: source, code, GUID, data size, 16 bytes of data |
+| WAIT | - | one notification: source, code, GUID, data size, up to 572 bytes of data (WLAN_CONNECTION_NOTIFICATION_DATA's size) |
+| CONNECT | GUID, mode, flags, BSS type, has SSID, DOT11_SSID, BSSID count, 16 BSSIDs, then the profile's name or XML (count, UTF-16) | a Win32 error (a temporary profile the schema refuses) |
+| DISCONNECT | GUID | - |
+| GET_PROFILE | GUID, flags, name | the profile's flags, the access granted, its XML |
+| SET_PROFILE | GUID, flags, overwrite, XML | a Win32 error and a reason code |
+| DELETE_PROFILE | GUID, name | - |
+| SET_PROFILE_LIST | GUID, count, the names | - |
 
 The answers are wlanapi.h's structures themselves: none holds a pointer,
 so one layout serves a 32-bit caller and a 64-bit one, and the DLL only
@@ -11883,9 +11889,9 @@ an Intel adapter on WPA2-PSK; none of its names are in the script):
 | Interface | GUID {67616c61-0057-4669-8000-000000000001}, "gala simulated Wi-Fi adapter", connected |
 | Phys | five: 802.11a (OFDM), b (HR-DSSS), g (ERP), n (HT), ac (VHT), each radio on in software and hardware |
 | Settings | autoconf and background scan on, BSS type any, operation mode extensible station, each set by user |
-| Connection | "gala-wpa2", profile "gala-wpa2", auto mode, HT phy (index 3), RSNA-PSK with CCMP, 144.4 Mb/s |
-| In range | "gala-wpa2" 2.4 GHz channel 6, -55 dBm; "gala-wpa3" 5 GHz channel 36, WPA3-SAE (MFP required), -67 dBm; "gala-open" channel 11, open, -74 dBm |
-| Profiles | "gala-wpa2", an all-user profile |
+| Connection | "gala-wpa2", profile "gala-wpa2", auto mode (autoconfig connects it when the store is loaded), HT phy (index 3), RSNA-PSK with CCMP, 144.4 Mb/s |
+| In range | "gala-wpa2" 2.4 GHz channel 6, -55 dBm, pass-phrase `gala-wpa2-passphrase`; "gala-wpa3" 5 GHz channel 36, WPA3-SAE (MFP required), -67 dBm, pass-phrase `gala-wpa3-passphrase`; "gala-open" channel 11, open, -74 dBm |
+| Profiles | "gala-wpa2" (WPA2PSK/AES, its pass-phrase, connection mode auto), an all-user profile stored on a fresh machine |
 
 The values follow Microsoft's definitions: the link and signal quality
 are 0 at -100 dBm and 100 at -50 dBm, linear between; the BSS list's
@@ -11907,14 +11913,112 @@ interfaces, statistics) are recorded in the ledger as
 `wlan=sim` (`wlan=off`, the default) there is no interface: the list is
 empty, as on a machine whose WLAN service runs with no adapter.
 
+**Connecting.** The interface's link is a small state machine settled
+lazily (`Iface::settle`, whenever the state lock is taken):
+disconnected, connecting (due at a tick, the outcome decided), connected.
+CONNECT takes a saved profile by name (wlan_connection_mode_profile) or
+a profile's XML (_temporary_profile, parsed and never saved; one the
+schema refuses answers ERROR_BAD_PROFILE, or ERROR_NO_MATCH for one the
+adapter cannot do); the discovery modes are a ledger row and
+ERROR_NOT_SUPPORTED in the DLL, _auto and _invalid
+ERROR_INVALID_PARAMETER. A BSS type other than infrastructure or any,
+or an SSID other than the profile's, is ERROR_INVALID_PARAMETER. The
+access point is the BSS in range with the profile's SSID and
+authentication (and, given desired BSSIDs, one of them); its check of
+the key decides the outcome before the call returns, and the
+notifications are queued in Microsoft's documented order:
+connection_start now, then at `CONNECT_MS` (100 ms) either
+connection_complete with WLAN_REASON_CODE_SUCCESS or
+connection_attempt_fail and connection_complete with the reason (no
+network: NETWORK_NOT_AVAILABLE; a wrong key: MSMSEC_PSK_MISMATCH_SUSPECTED;
+no key for a secured network: MSMSEC_UI_REQUEST_FAILURE). Each carries
+WLAN_CONNECTION_NOTIFICATION_DATA: the mode, the profile's name, the
+SSID, the BSS type, security, the reason. While connecting the
+interface is associating and has no connection; a failed attempt leaves
+it disconnected. A connect over a connection or an attempt ends it
+first: a pending attempt's notes are taken back from every queue
+(`Queue::cancel`) and it completes with USER_CANCELLED; a connection
+sends disconnecting then disconnected. DISCONNECT does the same (none is
+no error), and deleting the profile a connection was made with ends it
+with PROFILE_CHANGED_OR_DELETED.
+
+**The supplicant is not run here.** The simulated access point checks
+the key itself: the pass-phrase (or a 64-hex-digit PSK, against the
+script's PSK) compared in constant time. Running `kernel/wpa`'s 4-way
+handshake against a scripted authenticator in the kernel is not cheap:
+its hashes and AES are RustCrypto's, which pick AES-NI, SHA-NI and AVX2
+at run time, and the kernel never touches vector registers (a caller's
+are live during a system call, WORKFLOW "Vector state"); forcing the
+software paths is a `cfg` flag for every kernel target, not a feature.
+Where the supplicant runs (the kernel with those flags, or a user-mode
+service the device hands EAPOL frames to) is layer 3's decision; the
+seam is `Bss::check_key`, and the script's PSKs are checked against
+`kernel/wpa`'s PBKDF2 by a host test, so the handshake will find the
+same keys.
+
+**Profiles.** A profile is the WLANProfile schema's XML, parsed by the
+kernel's own small UTF-16 XML reader (`wlan/xml.rs`: elements, text,
+entities and character references, CDATA and comments; no DTD; at most
+512 elements, 32 deep, 32 Ki units). What is read (`wlan/profile.rs`):
+the name (1-255 characters), SSIDConfig's SSID (hex or name) and
+nonBroadcast, connectionType (ESS only: IBSS is ERROR_NO_MATCH),
+connectionMode (auto or manual), and MSM's security: authentication
+open, WPA2PSK or WPA3SAE with encryption none or AES, useOneX false,
+and sharedKey (keyType passPhrase, 8-63 printable characters, or
+networkKey, 64 hex digits; protected). Other elements are read past and
+counted in the log. A profile refused gets the documented reason code
+(INVALID_PROFILE_SCHEMA, PROFILE_SSID_INVALID, the MSMSEC_PROFILE_ ones
+for the key). SET_PROFILE puts a new profile at the top of the list
+after the Group Policy profiles and replaces one of the same name in
+place only with bOverwrite and the same type (else
+ERROR_ALREADY_EXISTS), as documented; Group Policy profiles are refused
+(ERROR_ACCESS_DENIED, a ledger row). SET_PROFILE_LIST must name every
+profile once (ERROR_NOT_FOUND for a name not saved,
+ERROR_INVALID_PARAMETER otherwise). Names compare case-sensitively. The
+interface keeps at most 128 profiles. Each change queues
+wlan_notification_acm_profile_change.
+
+**The keys are sealed.** A profile's key is kept only sealed with the
+machine's WLAN key (32 random bytes made on a fresh machine): HMAC-SHA256
+(the kernel's own SHA-256) as a counter-mode keystream over the key
+padded to 64 bytes, then HMAC-SHA256 over nonce and ciphertext
+(encrypt-then-MAC), 129 bytes in all; plaintext copies are wiped
+(`zeroize`) where they are used. GET_PROFILE gives the sealed key
+(protected true, the blob in hex), which SET_PROFILE takes back, and
+the plaintext (protected false) only for WLAN_PROFILE_GET_PLAINTEXT_KEY
+asked by an elevated caller, its effective token's Administrators group
+enabled or LocalSystem's (`security_calls::effective_elevated`); asked by
+anyone else it is the sealed key and no error, as documented. The answer
+holding a plaintext key is wiped in the kernel once copied out and in
+the DLL once copied into the caller's string. No key reaches a log
+line or an event.
+
+**The store.** The profiles live in the registry, under
+`HKLM\SOFTWARE\gala\Wlan`: `ProtectKey` (REG_BINARY, the machine's
+key) and one key per interface GUID holding `0000`, `0001`, ... (the
+order of preference), each with `Flags` (REG_DWORD) and `Profile`
+(REG_SZ, the XML with its key sealed). Every key of the store has its
+own descriptor, SYSTEM and Administrators only. With `persist` the
+registry is on C:, so profiles (and the machine key) survive a reboot
+(`wlan_persist`); the first open of the device after boot loads them,
+or, on a fresh machine (no interface key), stores the adapter's
+scripted ones. Then autoconfig connects the first profile in auto mode
+whose network is in range and takes its key.
+
+Its users in gala itself are `gala wifi` and the taskbar's network icon
+and flyout, through this same DLL ("The taskbar's network icon").
+
 What WF's layer 3 (the MLME) and layer 4 (a card's driver) add is an
 `Adapter` whose records come from a radio rather than a script; the
-device, the DLL and the sessions stay. Left: WlanConnect and
-WlanDisconnect and their notifications, profiles' XML (WlanGetProfile,
-WlanSetProfile), WlanSetInterface, the x86 build (SysWOW64), a session
-carried across a kernel handover (refused while one is open, as a
-shared GPU resource is). Each of those that is exported is a stub that
-records itself (`user/wlanapi/src/unimplemented.rs`).
+device, the DLL and the sessions stay. Left: the discovery connection
+modes, per-user profiles' own store, an all-user profile's own security
+descriptor (strAllUserProfileSecurity is recorded, the store's
+descriptor kept), 802.1X profiles, WlanSetInterface and the
+auto-configuration parameters, WlanRenameProfile, the x86 build
+(SysWOW64), a session carried across a kernel handover (refused while
+one is open, as a shared GPU resource is). Each of those that is
+exported is a stub that records itself
+(`user/wlanapi/src/unimplemented.rs`).
 
 ### The WPA2 supplicant (`kernel/wpa`)
 
@@ -13920,6 +14024,101 @@ through the screen check).
   than a gone window is a warning; gone windows' icons are logged as
   removed.
 
+#### The taskbar's network icon
+
+Code: `desktop/wifi.rs` (the message, the flyout's model and pixels,
+the password's keeping; host tests there), its wiring in
+`desktop/mod.rs` (the slot, hits, keys, layers), `nt::action`
+(WifiState, WifiNote, WifiSecret; `start_wifi`, `start_wifi_agent`),
+`user/gala/src/wlan.rs` (`gala wifi` and its agent) over
+`user/gala/src/wifi.rs` (what the bytes mean, the order, the bars, the
+profile XML, the message; host tests). Test: `wifi_test` (scenarios
+`wifi_cli`, `wifi_none`, `wifi_ui` with its screen check).
+
+- **The shell draws, a program reads.** The kernel's shell never talks
+  to the wireless device: `gala wifi agent`, which the kernel starts at
+  boot as the boot user where the desktop has a shell and `nt::wlan`
+  has an adapter (suspended until the shell knows its pid; the only
+  process whose WifiState is taken: STATUS_ACCESS_DENIED for others),
+  follows wlanapi's notifications (ACM and MSM; the callback only
+  records and signals, the main thread reads the state again) and sends
+  GalaDesktopAction's WifiState (18): a text of tab-split lines, `wifi
+  1 <present> <bars> <quality> <connected SSID>`, `status <text>`, and
+  `net <bars> <quality> <flags c|s|l> <SSID>` per network in the
+  command's order (cut at 520 units, the weakest first). Bars, order
+  and status words are `gala::wifi`'s, so the flyout and `gala wifi
+  scan` never disagree. When the agent ends the icon goes (logged).
+- **The icon**: the slot next to the clock (the programs' icons left of
+  it), four rising bars (3 px wide, 4 to 13 high) lit from the left as
+  `gala::wifi::bars` gives for the signal (0 at quality 0, 1 below 40,
+  2 below 60, 3 below 80, else 4: gala's steps, Microsoft documents
+  none); dim with a small cross when nothing is connected; no icon
+  without an adapter. Its tip: `Wi-Fi: <SSID>, signal N%` or `Wi-Fi:
+  not connected`. There is no wired indication: shasha has none.
+- **The flyout** (a click on the icon; it asks for a scan, `gala wifi
+  scan`, as Windows scans when its list opens): 360 px at the right
+  above the taskbar, a head, the networks (the connected one first,
+  then by signal), the selected one opened with its password box (a
+  secured network not saved and not connected) and buttons (Connect or
+  Disconnect, and Forget for a saved one), a status line with the
+  agent's last word (`Connecting to X...`, `Couldn't connect to X: wrong
+  password`, `Connected to X`, `Disconnected from X`) or the shell's
+  own until then. Keys: Up and Down select, Enter does the first
+  action (or moves to the password box, where it connects), Tab and
+  Shift+Tab move between the list, the box and the buttons (Enter and
+  Space press them), Escape closes; typed characters are a US layout's.
+  A click selects or presses; one beside it closes it, as the start
+  menu's; opening the start menu closes it. A typed password's attempt
+  that fails (gala deletes the profile it made, so the network needs a
+  password again) gives the focus back to the password box
+  (`Flyout::sent`), for the next try.
+- **Actions are `gala wifi`**: Connect, Disconnect and Forget run
+  `C:\gala\gala.exe wifi connect "<SSID>" [--password-from-flyout]`,
+  `wifi disconnect`, `wifi forget "<SSID>"` as the boot user with no
+  window (`Launch::Wifi`, `nt::action::start_wifi`; the SSID quoted as
+  CommandLineToArgvW reads it). A password typed (8 to 63 printable
+  characters, checked before anything runs) stays in the shell
+  (`wifi::Secret`); the connect starts suspended, the shell binds the
+  password to its pid, then it runs and asks with WifiSecret (20),
+  which answers that process alone, for that SSID, once
+  (STATUS_NOT_FOUND otherwise); the answer is wiped in the kernel once
+  copied out (`syscalls::Wiped`). The shell's copies are wiped when
+  taken, when the flyout closes and when the process ends without
+  asking. A password is never logged or put in a command line.
+- **`gala wifi`** (the command): `status` (adapter, GUID, state, SSID,
+  profile, BSSID, signal with its bars, security, channel, speed,
+  address from iphlpapi's GetAdaptersAddresses for the adapter named
+  by the GUID, else `none`), `scan` (WlanScan and its scan_complete,
+  then the list), `connect` (a saved network by its profile; else a
+  WLANProfile saved first with WlanSetProfile, then WlanConnect and the
+  wait for its connection_complete; a profile it saved for a connection
+  that failed is deleted again, as Windows keeps none for a network it
+  could not join), `disconnect` (no error when nothing is connected),
+  `forget` (WlanDeleteProfile of the profile named, exactly or the one
+  matching without case). The password from `--password-stdin` (the
+  first line), `--password` (with a warning that other processes can
+  read a command line) or `--password-from-flyout`; each copy wiped.
+  wlanapi is loaded at run time, so gala.exe still imports only
+  kernel32 and ntdll and a wlanapi without an export is
+  `error 127 (ERROR_PROC_NOT_FOUND): wlanapi.dll has no <name>`. Exit
+  codes: no adapter or no such network or profile 2, usage 1 (a
+  secured network with no password, a password of the wrong length, two
+  password options), a failed connection 4 with Microsoft's reason in
+  words.
+- **Observability**: every `gala wifi` action tells the kernel its
+  outcome (WifiNote, 19): `wifi: <action>: <outcome> (pid N[, error
+  E][, reason 0xR])` and a `net` event `wifi`; the shell logs `desktop:
+  wifi icon: connected to <SSID> (N bars)` (`not connected`, `none`) and
+  `desktop: wifi status: <text>` when they change, `desktop: wifi
+  flyout open: N networks`, `closed`, `desktop: wifi flyout: <op>
+  <SSID>`, `desktop: wifi flyout runs <gala> <args> (pid N)`, the
+  password's hand-over (`went to pid N`, or a refusal), each a `window`
+  event (`wifi icon`, `wifi status`, `wifi flyout`).
+- **Limits**: one interface (the first); the agent is not started
+  again if it ends; the US layout for passwords; the flyout lists at
+  most ten networks; no wired adapter's icon; no hidden networks (an
+  SSID typed by hand), 802.1X or WEP profiles from the flyout.
+
 #### Window behaviour
 
 Every action on a window (taskbar, caption buttons, Snap keys, the
@@ -14231,12 +14430,12 @@ CLI-first.
 process list and `kill`, `stats`, `attach` (the console switch,
 "Presenters (B3a)"), the package commands ("Installing software"),
 `gaps` (ROADMAP GR), `linux-install` and `setup` ("Installing gala onto
-a disk").
+a disk"), `wifi` ("The taskbar's network icon").
 
 - **One description per command** (`user/gala/src/commands.rs`,
   `COMMANDS`): its words (`gaps show` is two), aliases (winget's `add`,
   `find`, `ls`, `update`, `remove`, `rm`), summary, category (desktop,
-  processes, programs, sessions, machine, diagnostics), effect (reads,
+  network, processes, programs, sessions, machine, diagnostics), effect (reads,
   changes, destroys: ends, closes, removes or erases), whether it
   reaches outside the machine, and its arguments (a word, a number, a
   window, a choice, `--flag`, `--option value`; required or not; one may
@@ -14298,7 +14497,8 @@ if it is one of them, else the newest). ROADMAP MCP.
   ending `[gala exited with code N: <meaning>]`. Output past 256 KiB is
   cut, and says so.
 - **Offered**: `gala_tools` and the commands that only read (windows,
-  programs, tray, ps, stats, search, list, gaps, gaps show). `gala_tools`
+  programs, tray, wifi status, wifi scan, ps, stats, search, list, gaps,
+  gaps show). `gala_tools`
   with no argument lists the categories (summary, how many tools, how
   many offered); with a category, its tools with their schemas, hints
   and whether they are offered. A call of a tool that changes the
