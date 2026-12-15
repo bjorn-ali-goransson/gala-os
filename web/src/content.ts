@@ -237,6 +237,12 @@ export const componentGroups: ComponentGroup[] = [
         what: "Every command described once, which gives the command line, its help and an MCP server: gala mcp lets an AI client call the commands that read (windows, processes, packages, gap reports). The ones that change the machine come next, each confirmed by gala itself.",
       },
       {
+        name: "The installer",
+        path: "user/installer, user/gala",
+        status: "building",
+        what: "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.",
+      },
+      {
         name: "Inspecting a process",
         status: "planned",
         what: "A process's threads with their stacks, its open handles, and a dump file, from the task manager.",
@@ -654,8 +660,8 @@ export const planned: Planned[] = [
     what: "virtio-sound with WASAPI on top; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
   },
   {
-    name: "An installer",
-    what: "boot the USB image to the desktop and install gala onto the machine's disk, which then boots it by itself",
+    name: "Beside Windows",
+    what: "a tool on Windows shrinks its C: drive, the installer puts gala in the space freed, and the boot menu offers both systems",
   },
   {
     name: "Real laptops",
@@ -1043,7 +1049,7 @@ export const usb: {
   limits: string[];
 } = {
   intro:
-    "The x86_64 image boots a PC directly, by BIOS or UEFI. Written to a USB stick, it runs entirely from memory: nothing is installed, and gala has no driver yet for the computer's own disks, so they are left as they were.",
+    "The x86_64 image boots a PC directly, by BIOS or UEFI. Written to a USB stick, it runs entirely from memory and leaves the computer's own disks as they were, unless you install gala onto one from its start menu.",
   needs: [
     "A USB stick of 1 GB or more whose contents you can lose: writing the image erases it.",
     "A 64-bit Intel or AMD PC with 512 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction).",
@@ -1093,7 +1099,8 @@ export const usb: {
   ],
   limits: [
     "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. What the screen shows when one stops is worth reporting.",
-    "The keyboard and mouse work as PS/2 devices, or as USB ones plugged in before gala starts (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).",
-    "There is no network on a physical PC yet (a USB Ethernet adapter is driven and gala can ask for an address by DHCP, both tested in virtual machines, but the images do not ask for one yet), and no sound.",
+    "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).",
+    "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card and its Wi-Fi have no driver yet, and there is no sound.",
+    "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.",
   ],
 };

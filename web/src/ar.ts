@@ -458,6 +458,10 @@ export const ar: Record<string, string> = {
     "Inkscape من Ubuntu يرسم SVG على لوحته.",
   "Task manager":
     "مدير المهام",
+  "The installer":
+    "المثبّت",
+  "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.":
+    "gala setup، والمثبّت الرسومي الذي يفتحه «Install gala» في قائمة ابدأ عبر UAC، والتثبيت دون تدخّل من ملف إجابات: كلها تضع gala على قرص كامل بعد محوه، ثم يُقلع القرص gala بنفسه. مُختبَر في آلات افتراضية على x86_64 وaarch64، لا على حاسوب فعلي بعد؛ ويأتي التثبيت بجوار Windows لاحقًا.",
   "The gala command, as tools for AI":
     "أمر gala أدواتٍ للذكاء الاصطناعي",
   "Every command described once, which gives the command line, its help and an MCP server: gala mcp lets an AI client call the commands that read (windows, processes, packages, gap reports). The ones that change the machine come next, each confirmed by gala itself.":
@@ -496,8 +500,8 @@ export const ar: Record<string, string> = {
     "كل إجراء في النظام موصوف مرة واحدة، فيستخدمه عملاء الذكاء الاصطناعي أداةً، وتتلقى قائمة ابدأ الطلبات بلغة عادية",
   "virtio-sound with WASAPI on top; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)":
     "virtio-sound وفوقه WASAPI؛ وتخزين USB والموزّعات (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل)",
-  "boot the USB image to the desktop and install gala onto the machine's disk, which then boots it by itself":
-    "إقلاع صورة USB حتى سطح المكتب وتثبيت gala على قرص الجهاز، الذي يُقلعه بعدها بنفسه",
+  "a tool on Windows shrinks its C: drive, the installer puts gala in the space freed, and the boot menu offers both systems":
+    "أداة على Windows تقلّص محرك C: فيها، ويضع المثبّت gala في المساحة المحرَّرة، وتعرض قائمة الإقلاع النظامين كليهما",
   "disk, USB, network and power drivers, so a laptop runs gala and takes every update by itself":
     "مُشغّلات القرص وUSB والشبكة والطاقة، ليشغّل الحاسوب المحمول gala ويتلقى كل تحديث بنفسه",
   "QEMU running inside gala, then gala as the hypervisor behind Linux's /dev/kvm and the Windows Hypervisor Platform":
@@ -778,8 +782,8 @@ export const ar: Record<string, string> = {
     "ينضم السيناريو إلى المجموعة التي يشغّلها CI مع كل تغيير",
   "the same binary runs on both systems, and the two outputs are compared":
     "الملف التنفيذي نفسه يعمل على النظامين، ويُقارَن الخرجان",
-  "The x86_64 image boots a PC directly, by BIOS or UEFI. Written to a USB stick, it runs entirely from memory: nothing is installed, and gala has no driver yet for the computer's own disks, so they are left as they were.":
-    "تُقلع صورة x86_64 حاسوبًا شخصيًا مباشرة، عبر BIOS أو UEFI. وعند كتابتها على ذاكرة USB تعمل بالكامل من الذاكرة: لا يُثبَّت شيء، وليس لدى gala بعدُ مُشغّل لأقراص الحاسوب نفسه، فتبقى كما كانت.",
+  "The x86_64 image boots a PC directly, by BIOS or UEFI. Written to a USB stick, it runs entirely from memory and leaves the computer's own disks as they were, unless you install gala onto one from its start menu.":
+    "تُقلع صورة x86_64 حاسوبًا شخصيًا مباشرة، عبر BIOS أو UEFI. وعند كتابتها على ذاكرة USB تعمل بالكامل من الذاكرة وتترك أقراص الحاسوب نفسه كما كانت، ما لم تثبّت gala على أحدها من قائمة ابدأ فيها.",
   "A USB stick of 1 GB or more whose contents you can lose: writing the image erases it.":
     "ذاكرة USB بسعة 1 غيغابايت أو أكثر يمكنك الاستغناء عن محتواها: كتابة الصورة تمحوها.",
   "A 64-bit Intel or AMD PC with 512 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction).":
@@ -808,10 +812,12 @@ export const ar: Record<string, string> = {
     "شاشة إقلاع gala، ثم سجل أحداثها يتمرّر أثناء بدء التشغيل، ثم سطح مكتبها مع شريط المهام وقائمة ابدأ. للخروج، اضغط مطولًا على زر التشغيل حتى ينطفئ الحاسوب وأخرج الذاكرة: عندها يبدأ الحاسوب نظامه المعتاد.",
   "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. What the screen shows when one stops is worth reporting.":
     "إنها مُختبَرة في آلات افتراضية، بإقلاع من ذاكرة USB عبر BIOS وUEFI، لكن ليس بعدُ على حواسيب فعلية: توقّع ألّا يشغّلها بعضها. وما تعرضه الشاشة حين يتوقف أحدها يستحق الإبلاغ عنه.",
-  "The keyboard and mouse work as PS/2 devices, or as USB ones plugged in before gala starts (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).":
-    "تعمل لوحة المفاتيح والفأرة كأجهزة PS/2، أو كأجهزة USB موصولة قبل بدء gala (يقرؤها مُشغّل USB الخاص بـ gala، وقد اختُبر في آلات افتراضية؛ ولا موزّعات USB بعد، فلوحة مفاتيح خلف موزّع أو منصة توصيل لا تُرى ما لم يقدّمها البرنامج الثابت كجهاز PS/2).",
-  "There is no network on a physical PC yet (a USB Ethernet adapter is driven and gala can ask for an address by DHCP, both tested in virtual machines, but the images do not ask for one yet), and no sound.":
-    "لا شبكة على الحاسوب الفعلي بعد (يُشغَّل محوّل إيثرنت USB ويمكن لـ gala أن تطلب عنوانًا عبر DHCP، وقد اختُبر كلاهما في الآلات الافتراضية، لكن الصور لا تطلبه بعد)، ولا صوت.",
+  "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).":
+    "تعمل لوحة المفاتيح والفأرة كأجهزة PS/2، أو كأجهزة USB موصولة قبل بدء gala أو أثناء عملها (يقرؤها مُشغّل USB الخاص بـ gala، وقد اختُبر في آلات افتراضية؛ ولا موزّعات USB بعد، فلوحة مفاتيح خلف موزّع أو منصة توصيل لا تُرى ما لم يقدّمها البرنامج الثابت كجهاز PS/2).",
+  "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card and its Wi-Fi have no driver yet, and there is no sound.":
+    "الشبكة محوّل إيثرنت USB من النوع القياسي CDC-ECM أو NCM، يُطلب عنوانه عبر DHCP: مُختبَر في آلات افتراضية، لا على حاسوب فعلي بعد. ولا مُشغّل بعدُ لبطاقة الشبكة المدمجة في الحاسوب ولا لشبكة Wi-Fi فيه، ولا صوت.",
+  "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.":
+    "يضع «Install gala» في قائمة ابدأ (عبر UAC) نظام gala على قرص كامل بعد محوه، ثم يُقلع ذلك القرص gala بنفسه على حاسوب يعمل بـ UEFI. وهذا مُختبَر في آلات افتراضية فقط: فمُشغّلا NVMe وAHCI لدى gala، وقرص الحاسوب يحتاج أحدهما، لم يعملا بعدُ على حاسوب فعلي. وتتعامل gala مع قرص واحد، أول قرص تجده، ولا تُثبَّت بجوار نظام آخر بعد.",
   "Run it from a USB stick":
     "شغّله من ذاكرة USB",
   "You need":
@@ -946,6 +952,8 @@ export const ar: Record<string, string> = {
     "آلات افتراضية على gala",
   "64-bit Windows programs on ARM64":
     "برامج Windows ذات 64 بت على ARM64",
+  "Beside Windows":
+    "بجوار Windows",
   "Android applications":
     "تطبيقات Android",
   "Desktop, sessions and remote access":
