@@ -1621,6 +1621,13 @@ ARM64 host); about 4 s to the kernel, most of it the firmware.
   `-netdev user,id=n0 -device virtio-net-pci,netdev=n0 -object
   filter-dump,id=f0,netdev=n0,file=fw.pcap`: with the boot order the
   capture holds no packet (24 bytes, the header).
+- A scenario that boots from its disk (`arm_install_to_disk`,
+  DISK_BOOT_SCENARIOS through its x64 scenario) has no CD: the disk's
+  `virtio-blk-pci` carries `bootindex=0` instead (`add_disk`), or the
+  firmware would connect nothing to boot. Its earlier boots (the
+  installer's, from the CD) are an image of their own,
+  `earlier-<scenario>`, which `aarch64_image` takes for aarch64's as it
+  does `test-<scenario>`.
 
 ### QEMU
 
@@ -2260,9 +2267,10 @@ bucket's `images/latest/` (public at
 `https://updates.gala-os.com/images/latest/`): `gala-<arch>.iso`, then its
 `.sha256` and `.commit`, overwriting the previous build (only the latest
 is kept), `Cache-Control: no-cache` so the domain's cache revalidates.
-An x86_64 image carries the release `gala setup` installs,
-`C:\gala\release.tar` (made from the image's own build, about 24 MiB;
-ROADMAP IN step 4), so its start menu has "Install gala": booted in
+Each image carries the release `gala setup` installs, of its own
+machine, `C:\gala\release.tar` (made from the image's own build, about
+24 MiB; `release_tar`; ROADMAP IN step 4), so its start menu has
+"Install gala". The x86_64 image booted in
 QEMU by UEFI with an empty virtio disk beside the CD (`-drive
 if=virtio,format=raw,file=disk.img`; gala has no IDE driver, and the
 installed disk boots by UEFI only, ROADMAP IN step 3), the image
@@ -2313,9 +2321,12 @@ website's build reads it ("The website").
   what changed since, blobs first and `timestamp.json` last, refusing to
   overwrite a published version. `s3://` runs the `aws` CLI with its
   usual environment (`AWS_ENDPOINT_URL`, credentials).
-- `cargo xtask release-tree <dir> [--release]`: the files of a release
-  (kernel, system DLLs, Limine, sealed config, manifest; no test
-  programs), what CI publishes.
+- `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]`:
+  the files of a release (kernel, system DLLs, Limine, sealed config,
+  manifest; no test programs), what CI publishes (x86_64's). aarch64's
+  holds the aarch64 kernel, the DLLs' ARM64 builds and
+  `EFI/BOOT/BOOTAA64.EFI`; it is what an aarch64 image's
+  `C:\gala\release.tar` holds.
 - Keys: `GALA_FEED_KEYS` (one `<role> <64 hex>` line each for `root-1`,
   `root-2`, `root-3`, `targets`, `snapshot`, `timestamp`) when set;
   otherwise test keys made on first use in `target/trust/feed-root-{1,2,3}`,
@@ -6936,6 +6947,7 @@ ARCHITECTURE "Waits".
 | NT personality (objects, processes, files, sections, syscalls, registry seed) | `kernel/src/nt/` |
 | Linux personality (exec, system calls, mmap/brk, ELF loader, initial stack, syscall/errno tables) | `kernel/src/lx/` |
 | Linux ABI data (signal frames, sigsets, termios, struct layouts) | `kernel/lx_abi/` |
+| Wi-Fi: the WPA2-PSK supplicant's core (PSK, PTK, EAPOL-Key, the 4-way handshake, CCMP; host-tested against 802.11's and the RFCs' vectors, `cargo test -p wpa`) | `kernel/wpa/` |
 | Ramfs, boot-module tar trees | `kernel/src/fs/` |
 | Disk (virtio-blk, NVMe, AHCI; `hw.rs` the drivers' platform and host fakes) | `kernel/src/disk/` |
 | Display (virtio-gpu; the protocol and driver host-tested) | `kernel/src/display/` |

@@ -492,8 +492,7 @@ faults, its exit).
   walk, the ledger names the code); the page file's aging is not safe
   here (it relies on hardware-set accessed and dirty bits: FEAT_HAFDBS
   is not turned on); entered at EL2 with VHE the timer would
-  be EL2's (PPI 28); the image is not sealed for BOOTAA64.EFI (R8's
-  enrollment is BOOTX64.EFI's).
+  be EL2's (PPI 28).
 
 ## galavm: gala's own virtual machine program
 
@@ -2246,8 +2245,11 @@ system partition (FAT32, at 1 MiB) holding the image's tree unchanged
 (`EFI/BOOT/BOOTX64.EFI` is the firmware's removable-media path, so no
 boot entry is needed; Limine's `boot():` is the partition it was loaded
 from, and its enrolled hashes still match) and gala's C: partition after
-it (`persist`, "C: kept on the disk"). xtask attaches no CD to such a
-scenario.
+it (`persist`, "C: kept on the disk"). On aarch64 the same layout boots
+from `EFI/BOOT/BOOTAA64.EFI`, which an aarch64 image and release carry
+in its place (`arm_install_to_disk`). xtask attaches no CD to such a
+scenario and names the disk in the firmware's boot order (`bootindex`):
+QEMU `virt`'s firmware connects only the devices that order names.
 
 ## CPU tables
 
@@ -11547,6 +11549,82 @@ SOCKET values are the endpoint handles.
   address (AF_UNSPEC too, the way libuv disconnects) sends AFD the zero
   IPv4 address: no peer.
 
+### The WPA2 supplicant (`kernel/wpa`)
+
+ROADMAP WF layer 3's first part: the supplicant's side of WPA2-PSK as a
+crate of its own, `kernel/wpa`, as `afd_abi` and `wl_abi` are: `no_std`,
+no allocation, no `unsafe` (`forbid`), host-tested (`cargo test -p
+wpa`, part of `cargo xtask test`) and built for `x86_64-unknown-none` in
+CI, so the kernel or a user-mode service can take it. Written from IEEE
+802.11-2020 and the RFCs only (CLEAN_ROOM.md); SHA-1, SHA-256, HMAC and
+the AES block function are the RustCrypto crates bcrypt.dll links, the
+rest is the crate's own.
+
+- `crypto`: PBKDF2-HMAC-SHA1 (RFC 8018), the PRF of 12.7.1.2 (PRF-384),
+  the KDF of 12.7.1.7.2 with SHA-256 (the counter and the length in bits
+  16-bit little-endian), AES-128-CMAC (RFC 4493), AES key wrap and
+  unwrap (RFC 3394, KEKs of 128, 192 and 256 bits), a constant-time
+  comparison.
+- The keys: `Pmk::from_passphrase` is the PSK of Annex J.4.1 (8 to 63
+  characters of ASCII 32 to 126, an SSID of 1 to 32 octets, 4096
+  iterations, 256 bits). `Ptk::derive` is 12.7.1.3's "Pairwise key
+  expansion" over Min/Max(AA, SPA) and Min/Max(ANonce, SNonce), with
+  PRF-384 for AKM 00-0F-AC:2 (PSK) or KDF-SHA256-384 for 00-0F-AC:6
+  (PSK-SHA256), split into KCK, KEK and TK (CCMP-128, 16 octets each).
+- `eapol`: EAPOL-Key frames (12.7.2) parsed and written (the 802.1X
+  header, Descriptor Type 2, Key Information's bits, the fields at
+  fixed offsets, the MIC at octet 81, the Key Data), and their MIC over
+  the packet with the MIC field zero: HMAC-SHA1-128 for Key Descriptor
+  Version 2, AES-128-CMAC for version 3. Octets past the Packet Body
+  Length (an Ethernet frame's padding) are not the packet's.
+- `Supplicant`: the 4-way handshake (12.7.6). Message 1 (Ack, no MIC)
+  with a replay counter larger than the local one gets a new SNonce
+  (from the caller's random source), the PTK, and message 2 (the
+  SNonce, the STA's own RSNE, the MIC). Message 3 (Ack, MIC, Install)
+  is checked in this order: a replay counter larger than any seen in
+  the session, the ANonce of message 1, the MIC, Key Length 16,
+  Encrypted Key Data, the RFC 3394 unwrap with the KEK, then the Key
+  Data's elements and KDEs up to the 0xdd padding: its RSNE must equal
+  the Beacon's byte for byte and a GTK KDE (Key ID, Tx, 16 to 32
+  octets) must be there; the Key RSC is the GTK's receive counter.
+  Message 4 (MIC, Secure, message 3's counter) is sent and the PTK and
+  GTK are handed over (`Step::SendAndInstall`).
+- `ccm` and `ccmp`: CCM (RFC 3610) in place, any M and L, and CCMP-128
+  (12.5.3) for data frames: the CCMP header (PN, ExtIV, Key ID), the
+  nonce (the TID, A2, the PN) and the AAD (the header with the fields a
+  retransmission may change masked: subtype bits 4 to 6, Retry, Power
+  Management, More Data, Order in a QoS frame, the sequence number, the
+  QoS Control's bits other than the TID; A4 if present; no HT Control).
+
+Invariants: nothing panics on a peer's bytes; a refused frame changes
+no state (the local replay counter moves only once a MIC verified and
+the frame was accepted) and leaves no plaintext behind (CCM and the key
+unwrap zero their output on a failed check); MICs and integrity values
+are compared in constant time; the keys are handed over once per
+handshake, so a message 3 retransmitted with a new counter after
+completion is answered with message 4 but its keys are not installed
+again (12.7.6.4; reinstalling them would reset the receive counters);
+a PTK rekey is a new message 1. Every refusal is a `Reject` with
+`reason()`, the text an `events=net` entry will carry: a malformed
+frame, the wrong descriptor version, a group key message, an unexpected
+message, a replayed counter, a changed ANonce, a MIC failure, the wrong
+key length, unencrypted or unwrappable or malformed Key Data, an RSNE
+that is not the Beacon's, no GTK. Keys print as `..` in `Debug`.
+
+Limits: PSK and PSK-SHA256 with CCMP-128 only (no TKIP, GCMP, SAE or
+802.1X/EAP); one RSNE in message 3 (a second, for the pairwise cipher,
+is ignored); the group key handshake, PMF (IGTK, BIP, protected
+management frames), the PN replay windows and key material zeroed on
+drop are not there yet (ROADMAP WF layer 3). The tests: RFC 6070
+(PBKDF2), Annex J.4.2 (the PSK), J.3 (the PRF), RFC 3394 section 4, RFC
+4493 section 4, RFC 3610 packet vector 1 and the CCMP vector of Annex J
+(a data frame with Retry, PN 0xB5039776E70C), each a published value;
+the PTK and the KDF-SHA256 have no published vector in the tests yet
+(the PTK is PRF-384 over the inputs above; both are checked end to end
+only). `tests/handshake.rs` is an authenticator scripted from 12.7.6 that
+runs the handshake against the supplicant for both AKMs, checks that
+both sides hold the same PTK and GTK, and makes each refusal happen.
+
 ### Plan: IPv6 (ROADMAP N3)
 
 Windows programs expect AF_INET6 sockets to exist whatever the network:
@@ -11940,16 +12018,48 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   sectors, in the usable range, not overlapping, else
   STATUS_INVALID_PARAMETER); IOCTL_DISK_UPDATE_PROPERTIES succeeds (there
   is nothing cached). Each write is logged (`disk: GPT written ...`) and
-  flushed. The write IOCTLs need write access to the handle. Limits: MBR
-  tables are neither read (an MBR disk is RAW) nor written
-  (STATUS_NOT_SUPPORTED); the backup is written but not read when the
-  primary is damaged. Test: `partition_test` (as SYSTEM, an empty 64 MiB
-  disk; xtask reads the table back with its own GPT reader).
-- **Partition devices**: each GPT partition is a disk device of its own,
-  `\Device\Harddisk0\Partition<N>` in table order (a `Range`: its
+  flushed. The write IOCTLs need write access to the handle. Limits:
+  the backup is written but not read when the primary is damaged. Test:
+  `partition_test` (as SYSTEM, an empty 64 MiB disk; xtask reads the
+  table back with its own GPT reader).
+- **MBR tables** (`nt::mbr`, pure and host-tested): read when the disk
+  has no valid GPT. Sector 0 is an MBR when it ends in 0x55AA, has no
+  entry of type 0xEE (a protective MBR: the GPT's, and without a valid
+  GPT the disk is RAW) and every used entry (type not 0) has a boot
+  indicator of 0x00 or 0x80, a first LBA above 0, sectors, an end within
+  the disk and no overlap with another; otherwise it is no table (RAW,
+  the reason logged: `disk: sector 0 has the boot signature but no valid
+  MBR (...)`). GET_DRIVE_LAYOUT_EX: PARTITION_STYLE_MBR, the disk
+  signature (offset 440), PartitionCount 4 (Microsoft's documentation:
+  a multiple of 4 on MBR disks, unused entries of type
+  PARTITION_ENTRY_UNUSED), the four entries in table order; each
+  PARTITION_INFORMATION_MBR has PartitionType, BootIndicator (0x80),
+  RecognizedPartition (winioctl.h's IsRecognizedPartition: 0x01, 0x04,
+  0x06, 0x07, 0x0B, 0x0C, 0x0E) and HiddenSectors (the first LBA). The
+  partitions that are neither unused nor containers (0x05, 0x0F) are
+  numbered from 1 in table order; containers and unused entries are
+  number 0. Read at each call and at each naming of the partition devices
+  (`disk: MBR read: signature ..., N partitions`). Limits: logical
+  partitions in an extended partition are not read (the container is
+  reported in its slot; logged and recorded, `disk`/`MBR logical
+  partitions`); CheckSum and PartitionId are 0 (what Windows puts there
+  is unmeasured); a disk whose sector 0 is a volume's boot sector (a
+  "superfloppy") is RAW; MBR tables are not written (CREATE_DISK and
+  SET_DRIVE_LAYOUT_EX with PARTITION_STYLE_MBR: STATUS_NOT_SUPPORTED,
+  logged and recorded, `NtDeviceIoControlFile`/`disk MBR write`). Test:
+  `mbr_partition_test` (as SYSTEM, an empty 64 MiB disk: it writes an
+  empty MBR, then one with two primary partitions, raw through
+  `\\.\PhysicalDrive<N>`, and reads each back after
+  IOCTL_DISK_UPDATE_PROPERTIES; xtask checks the disk holds only what it
+  wrote). Both table tests take the disk's number as an argument on
+  Windows (GitHub issue #206).
+- **Partition devices**: each GPT partition, and each numbered MBR
+  partition, is a disk device of its own,
+  `\Device\Harddisk0\Partition<N>` by its number (a `Range`: its
   first sector and length; DR0's is the whole disk, number 0), named at
-  boot and named again after each table written (the old ones unlinked;
-  each logged). An open reads and writes at the partition's offsets,
+  boot and named again after each table written and at
+  IOCTL_DISK_UPDATE_PROPERTIES (what a program that wrote sector 0 raw
+  calls, as on Windows; the old ones unlinked; each logged). An open reads and writes at the partition's offsets,
   nothing past its end (STATUS_INVALID_PARAMETER);
   IOCTL_DISK_GET_LENGTH_INFO is its length, the geometry the disk's,
   IOCTL_DISK_GET_PARTITION_INFO_EX its layout entry (the whole disk: its
@@ -11978,8 +12088,13 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 - It reads a release tar (by default `C:\gala\release.tar`): the
   release tree `cargo xtask release-tree` makes (kernel, system DLLs,
   Limine, the sealed config with the command line `net=dhcp`, the
-  manifest),
-  as ustar (`setup::tar`: checksums checked, regular files).
+  manifest), as ustar (`setup::tar`: checksums checked, regular files).
+  A release is one machine's: x86-64's holds `EFI/BOOT/BOOTX64.EFI`,
+  aarch64's (`release-tree --arch aarch64`) the aarch64 kernel, the
+  DLLs' ARM64 builds, `EFI/BOOT/BOOTAA64.EFI` (UEFI's removable-media
+  name there) and `net=dhcp display=virtio` (QEMU `virt`'s firmware
+  gives no framebuffer). `gala setup` copies whichever it is given, as
+  it is: the image's own (`release_tar`) is its machine's.
 - Through Windows' disk IOCTLs ("Disk"): IOCTL_DISK_CREATE_DISK (GPT, a
   new disk GUID, 128 entries), IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI
   system partition (256 MiB at 1 MiB) and gala's C: partition over the
@@ -12012,7 +12127,8 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 - **From the desktop** (ROADMAP IN step 4b): the start menu's "Install
   gala" tile (`desktop::INSTALL_GALA`), whose path is
   `C:\gala\release.tar`, so it is listed only on an image that carries
-  a release (`installer_modules`: every downloadable x86_64 image).
+  a release (`installer_modules`: every downloadable image, of either
+  machine).
   `action::install_gala` asks UAC for `gala.exe setup` with the boot
   user's full token (`nt::elevate`; SECURITY "Elevation"); on Yes it
   runs elevated in a console window, as an administrator may open the
@@ -12024,12 +12140,14 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partition); `install_to_disk` (the first boot, from its own CD image as
   SYSTEM, runs it on an empty 512 MiB disk with xtask's release tar,
   `INSTALL_RELEASE_TAR`; the last boot is from the disk alone, ends on
-  the desktop with C: in partition 2, and the start menu answers).
+  the desktop with C: in partition 2, and the start menu answers);
+  `arm_install_to_disk`, its ARM64 twin, the same on QEMU `virt` with
+  aarch64's release (`INSTALL_RELEASE_TAR_AARCH64`), its last boot from
+  the disk's `EFI/BOOT/BOOTAA64.EFI`.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
 - Limits: the whole disk only (no free-space install), questions in a
-  console window rather than a graphical installer, aarch64's images
-  carry no release tar (so no "Install gala" tile there).
+  console window rather than a graphical installer.
 
 ### C: kept on the disk
 
@@ -12047,8 +12165,9 @@ carries their data (Write records).
   volume's sectors are that partition's (`DiskBlocks { first, sectors }`;
   the data area's and crash area's starts it reports are made the disk's
   by adding `first`); a GPT without one keeps no C:. A disk with an MBR
-  boot signature and no gala volume in sector 0 keeps no C: either: a
-  disk gala did not make is never formatted. Otherwise the whole disk, as
+  (or any sector 0 with the boot signature) and no gala volume in sector
+  0 keeps no C: either: a disk gala did not make is never formatted, and
+  C: is never kept in an MBR partition. Otherwise the whole disk, as
   before partitions. Each choice is logged (`persist: C: is partition N
   of the disk (LBA ..., ... sectors)`). Test: `persist_partition` (an EFI
   system partition before C:'s; the table, the gap and partition 1 stay
@@ -24824,7 +24943,8 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
    of limine.conf>` puts the config's hash into the executable (Limine
    v11.4.1); it refuses an edited config with "CHECKSUM MISMATCH FOR
    CONFIG FILE". Enrollment comes before signing, so the signature
-   covers it. xtask (`seal`) enrolls it in `EFI/BOOT/BOOTX64.EFI` and
+   covers it. xtask (`seal`) enrolls it in the image's `EFI/BOOT`
+   executable (`BOOTX64.EFI`, or `BOOTAA64.EFI` in an aarch64 image) and
    `boot/limine/limine-bios.sys`, and writes it the same way (after
    Limine's `++CONFIG_B2SUM_SIGNATURE++` marker) into every executable
    inside `limine-uefi-cd.bin` (the EFI system partition image a UEFI
@@ -25027,8 +25147,11 @@ update client will check them with the same `Client`.
   (`public-roots.pem`), the four Selawik files (module string
   `Windows/Fonts`, which is where DirectWrite reads them), Limine
   (`EFI/BOOT/BOOTX64.EFI`, `boot/limine/*`), the sealed
-  `boot/limine/limine.conf` (empty kernel command line, as `cargo xtask
-  build`'s) and `boot/gala.manifest`; about 80 files, 14 MB. Chosen because it is what a machine boots
+  `boot/limine/limine.conf` (the kernel command line `net=dhcp`,
+  RELEASE_CMDLINE) and `boot/gala.manifest`; about 80 files, 14 MB.
+  `--arch aarch64` makes aarch64's: its kernel, the DLLs' ARM64 builds,
+  `EFI/BOOT/BOOTAA64.EFI`, `net=dhcp display=virtio`; the feed publishes
+  x86-64's only. Chosen because it is what a machine boots
   (steps 2-5 of "Chain of trust" cover exactly these files) and the
   system `cargo xtask iso` ships, minus what only tests use; the
   32-bit DLLs (SysWOW64) are not in it yet, as they are in no full
