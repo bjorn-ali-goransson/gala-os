@@ -131,7 +131,10 @@ impl Model {
     /// and the exit code) the failed page instead.
     pub fn new(disks: Vec<Disk>, trouble: Option<(String, u32)>) -> Model {
         let selected = disks.iter().position(Disk::offered);
-        let steps = Step::INSTALL
+        // The machine's firmware, which every disk listed carries: a BIOS
+        // machine's install has a step more (its boot code).
+        let firmware = disks.first().map_or(setup::install::Firmware::Uefi, |d| d.firmware);
+        let steps = Step::install(firmware)
             .iter()
             .map(|&step| StepView { step, state: None, text: String::new() })
             .collect();
@@ -360,6 +363,7 @@ mod tests {
             gala_c,
             model: String::from("Virtio Block Device"),
             layout: None,
+            firmware: setup::install::Firmware::Uefi,
         }
     }
 
@@ -423,6 +427,18 @@ mod tests {
         assert_eq!((m.page, m.exit), (Page::Failed, EXIT_ADMIN));
     }
 
+    /// A BIOS machine's install lists its boot code's step before the
+    /// flush.
+    #[test]
+    fn a_bios_machine_lists_the_boot_code_step() {
+        let mut d = disk(0, false);
+        d.firmware = setup::install::Firmware::Bios;
+        let m = Model::new(vec![d], None);
+        let steps: Vec<_> = m.steps.iter().map(|v| v.step).collect();
+        assert_eq!(steps, Step::INSTALL_BIOS);
+        assert_eq!(steps[3].title(), "Writing the BIOS boot code");
+    }
+
     #[test]
     fn the_progress_page_follows_the_reports() {
         let mut m = Model::new(vec![disk(0, false)], None);
@@ -474,6 +490,7 @@ mod tests {
             gala_c: false,
             model: String::new(),
             layout: setup::layout::Layout::parse(&l),
+            firmware: setup::install::Firmware::Uefi,
         }
     }
 

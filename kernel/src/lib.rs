@@ -154,7 +154,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     phase(&cmdline, "memory_map");
     // `noscreen`: serial only (boot tests read the serial log; drawing text
     // is slow under emulation).
-    if let Some(fb) = info.framebuffer.take().filter(|_| !cmdline.flag("noscreen")) {
+    // A framebuffer the bootloader gave and `noscreen` leaves unused is
+    // said as such: by BIOS (Limine's VBE mode) as by UEFI (GOP).
+    let framebuffer = info.framebuffer.take();
+    if let (Some(fb), true) = (&framebuffer, cmdline.flag("noscreen")) {
+        info!("framebuffer: {}x{} given, unused (noscreen)", fb.width(), fb.height());
+    }
+    if let Some(fb) = framebuffer.filter(|_| !cmdline.flag("noscreen")) {
         info!("framebuffer: {}x{} pitch={} bpp={}", fb.width(), fb.height(), fb.pitch(), fb.bpp());
         console::attach_framebuffer(
             fb,
@@ -163,7 +169,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             cmdline.flag("bootlog"),
         );
         kprintln!("gala-os kernel {} (screen console)", env!("CARGO_PKG_VERSION"));
-    } else {
+    } else if !cmdline.flag("noscreen") {
         warn!("framebuffer: none provided");
     }
 
@@ -246,6 +252,11 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             Err(why) => warn!("smbios: no table kept ({why})"),
         }
     }
+    // UEFI's runtime services, for the firmware's variables
+    // (NtQuerySystemEnvironmentValueEx; ARCHITECTURE "UEFI runtime
+    // services"): their identity map built once the kernel's tables are.
+    #[cfg(metal)]
+    init_efi(&info);
     // Before the desktop (`nt::init`) starts the input thread, which
     // reads the USB keyboards and mice found here.
     usb::init();
@@ -1130,6 +1141,93 @@ fn configure_clock(cmdline: &Cmdline) {
     }
 }
 
+/// Makes UEFI's runtime services callable (`arch::efi`) and says so, or
+/// says why they are not: one `efi:` line either way.
+#[cfg(metal)]
+fn init_efi(info: &BootInfo) {
+    let rt = match &info.efi {
+        Ok(rt) => rt,
+        Err(why) => {
+            info!("efi: no runtime services ({why})");
+            return;
+        }
+    };
+    let (major, minor) = (rt.revision >> 16, rt.revision & 0xffff);
+    match arch::efi::init(rt) {
+        Ok(bounce) => {
+            info!(
+                "efi: runtime services at {:#x} (system table revision {major}.{minor}, {}): {} runtime regions ({} KiB) identity-mapped for calls in physical mode",
+                rt.table_phys,
+                rt.vendor(),
+                rt.count,
+                rt.bytes() / 1024
+            );
+            log_efi_map(rt);
+            info!(
+                "efi: GetVariable at {:#x}, SetVariable at {:#x}; bounce buffer at {bounce:#x} ({} KiB)",
+                rt.get_variable,
+                rt.set_variable,
+                arch::efi::BOUNCE_SIZE / 1024
+            );
+        }
+        Err(e) => {
+            warn!("efi: runtime services at {:#x} not callable: {e}", rt.table_phys);
+            log_efi_map(rt);
+            return;
+        }
+    }
+    log_boot_current();
+}
+
+/// The runtime regions of the firmware's memory map, one line each, with
+/// how the identity map holds them (`arch::efi::flags`): what a call that
+/// faults in the firmware is read against.
+#[cfg(metal)]
+fn log_efi_map(rt: &boot::efi::Runtime) {
+    for r in rt.regions() {
+        info!(
+            "efi: region {:#x}..{:#x} type {} attributes {:#x}: {}",
+            r.phys,
+            r.end(),
+            r.kind,
+            r.attribute,
+            arch::efi::flags_text(arch::efi::flags(r))
+        );
+    }
+}
+
+/// Says which of the firmware's boot options booted this machine
+/// (`BootCurrent` and its `Boot####`'s description): what tells a boot
+/// through gala's own boot entry from one through the removable-media
+/// path (ARCHITECTURE "UEFI runtime services").
+#[cfg(metal)]
+fn log_boot_current() {
+    use boot::efi::{
+        BOOT_CURRENT, GLOBAL_VARIABLE, Utf16Text, boot_option_name, load_option_description, status,
+    };
+    let mut current = [0u8; 2];
+    let (s, size, _) = arch::efi::get_variable(&BOOT_CURRENT, &GLOBAL_VARIABLE, &mut current);
+    if s != status::SUCCESS || size != 2 {
+        info!("efi: no BootCurrent ({}, {size} bytes)", status::name(s));
+        return;
+    }
+    let n = u16::from_le_bytes(current);
+    let name = boot_option_name(n);
+    let mut option = [0u8; 1024];
+    let (s, size, _) = arch::efi::get_variable(&name, &GLOBAL_VARIABLE, &mut option);
+    let mut text = [0u16; 64];
+    match load_option_description(&option[..size.min(option.len())], &mut text) {
+        Some(len) if s == status::SUCCESS => {
+            info!("efi: booted through {} \"{}\"", Utf16Text(&name), Utf16Text(&text[..len]));
+        }
+        _ => info!(
+            "efi: booted through {} (its option not read: {})",
+            Utf16Text(&name),
+            status::name(s)
+        ),
+    }
+}
+
 fn log_boot_info(info: &BootInfo) {
     if info.handover.is_none() {
         info!("limine base revision: {}", info.base_revision);
@@ -1139,6 +1237,11 @@ fn log_boot_info(info: &BootInfo) {
     }
     match info.firmware {
         Some(FirmwareType::Efi64) => info!("firmware: UEFI {}", arch::NAME),
+        // A PC's BIOS (SeaBIOS in QEMU): booted as well, with no runtime
+        // services ("UEFI runtime services").
+        Some(FirmwareType::X86Bios) if arch::NAME == "x86_64" => {
+            info!("firmware: BIOS {}", arch::NAME)
+        }
         Some(other) => warn!("firmware: {other:?} (only UEFI {} is supported)", arch::NAME),
         None => warn!("firmware: unknown"),
     }

@@ -4,13 +4,15 @@
 //! product strings) and what is on it (IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
 //! how many partitions, and whether one is gala's C:). A disk holding
 //! gala's C: is listed and not offered: the machine may run from it.
+//! Each also carries the machine's firmware, which decides how it can
+//! be installed onto (a BIOS machine's disk only by erasing it).
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::install::{
-    self, ERROR_ACCESS_DENIED, FreePlan, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+    self, ERROR_ACCESS_DENIED, Firmware, FreePlan, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
     IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_QUERY_PROPERTY, LAYOUT_HEADER, MIB, PARTITION,
     Platform, disk_path,
 };
@@ -35,6 +37,8 @@ pub struct Disk {
     pub model: String,
     /// Its partitions and free space as read (None: not read).
     pub layout: Option<Layout>,
+    /// What started the machine the disk is in.
+    pub firmware: Firmware,
 }
 
 impl Disk {
@@ -83,6 +87,9 @@ impl Disk {
     /// Where a free-space install would put gala on it (the largest free
     /// run, or the free space from `at`), or why it cannot.
     pub fn free_plan(&self, at: Option<u64>) -> Result<FreePlan, String> {
+        if self.firmware == Firmware::Bios {
+            return Err(install::bios_free_space_refusal(self.n));
+        }
         match &self.layout {
             Some(l) => install::plan_free(l, self.n, at),
             None => Err(format!("disk {}'s partitions could not be read; nothing written", self.n)),
@@ -134,6 +141,7 @@ pub fn read_model(descriptor: &[u8]) -> String {
 /// administrator.
 pub fn list<P: Platform>(p: &mut P) -> Result<Vec<Disk>, u32> {
     let mut disks = Vec::new();
+    let firmware = p.firmware();
     for n in 0..MAX_DISKS {
         let h = match p.open(&disk_path(n)) {
             Ok(h) => h,
@@ -164,7 +172,7 @@ pub fn list<P: Platform>(p: &mut P) -> Result<Vec<Disk>, u32> {
         if disks.try_reserve(1).is_err() {
             break;
         }
-        disks.push(Disk { n, bytes, partitions, gala_c, model, layout });
+        disks.push(Disk { n, bytes, partitions, gala_c, model, layout, firmware });
     }
     Ok(disks)
 }

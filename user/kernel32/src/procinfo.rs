@@ -366,15 +366,18 @@ pub extern "system" fn CheckRemoteDebuggerPresent(process: Handle, present: *mut
     TRUE
 }
 
-/// GetFirmwareType(*FirmwareType): FirmwareTypeUnknown (0); gala boots
-/// from BIOS and UEFI alike and does not tell programs which.
+/// GetFirmwareType(*FirmwareType): FirmwareTypeUefi (2) on a machine
+/// whose UEFI variables the kernel reaches, else FirmwareTypeBios (1)
+/// (`firmware::firmware_type`; gala-um and the browser answer as a BIOS
+/// machine does).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetFirmwareType(kind: *mut u32) -> Bool {
     if kind.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
+    let firmware = super::firmware::firmware_type();
     // SAFETY: the caller's output.
-    unsafe { *kind = 0 };
+    unsafe { *kind = firmware };
     TRUE
 }
 

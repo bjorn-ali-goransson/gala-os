@@ -418,7 +418,15 @@ mod tests {
     use std::vec;
 
     fn disk(n: u32, mib: u64, partitions: u32, gala_c: bool) -> Disk {
-        Disk { n, bytes: mib * MIB, partitions, gala_c, model: String::new(), layout: None }
+        Disk {
+            n,
+            bytes: mib * MIB,
+            partitions,
+            gala_c,
+            model: String::new(),
+            layout: None,
+            firmware: crate::install::Firmware::Uefi,
+        }
     }
 
     #[test]

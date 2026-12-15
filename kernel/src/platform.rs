@@ -251,6 +251,15 @@ impl Firmware for Kernel {
     fn restart() {
         crate::arch::power::restart()
     }
+    fn firmware_variables() -> bool {
+        crate::arch::efi::available()
+    }
+    fn get_variable(name: &[u16], guid: &[u8; 16], data: &mut [u8]) -> (u64, usize, u32) {
+        crate::arch::efi::get_variable(name, guid, data)
+    }
+    fn set_variable(name: &[u16], guid: &[u8; 16], attributes: u32, data: &[u8]) -> u64 {
+        crate::arch::efi::set_variable(name, guid, attributes, data)
+    }
 }
 
 /// The framebuffer once the desktop has taken it from the console.

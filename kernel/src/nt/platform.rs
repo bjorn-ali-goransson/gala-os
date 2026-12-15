@@ -365,6 +365,23 @@ pub trait Firmware {
     }
     /// Restarts the machine: it does not return where `restart_offered`.
     fn restart() {}
+    /// Whether the firmware's variables (UEFI's runtime services) can be
+    /// read and written. None by default: a BIOS machine, gala-um and the
+    /// browser have none, which the NT layer answers as Windows does on a
+    /// BIOS machine (STATUS_NOT_IMPLEMENTED).
+    fn firmware_variables() -> bool {
+        false
+    }
+    /// GetVariable(name, guid) into `data`: the EFI_STATUS, the variable's
+    /// size (its whole size on EFI_BUFFER_TOO_SMALL) and its attributes.
+    fn get_variable(_name: &[u16], _guid: &[u8; 16], _data: &mut [u8]) -> (u64, usize, u32) {
+        (crate::boot::efi::status::UNSUPPORTED, 0, 0)
+    }
+    /// SetVariable(name, guid, attributes, data) (no data: deletes it):
+    /// the EFI_STATUS.
+    fn set_variable(_name: &[u16], _guid: &[u8; 16], _attributes: u32, _data: &[u8]) -> u64 {
+        crate::boot::efi::status::UNSUPPORTED
+    }
 }
 
 /// HTTP the host carries (nt::hosthttp): the browser's fetch. Not
@@ -715,6 +732,18 @@ pub fn restart_offered() -> bool {
 #[inline]
 pub fn restart() {
     <P as Firmware>::restart()
+}
+#[inline]
+pub fn firmware_variables() -> bool {
+    <P as Firmware>::firmware_variables()
+}
+#[inline]
+pub fn get_variable(name: &[u16], guid: &[u8; 16], data: &mut [u8]) -> (u64, usize, u32) {
+    <P as Firmware>::get_variable(name, guid, data)
+}
+#[inline]
+pub fn set_variable(name: &[u16], guid: &[u8; 16], attributes: u32, data: &[u8]) -> u64 {
+    <P as Firmware>::set_variable(name, guid, attributes, data)
 }
 
 #[inline]

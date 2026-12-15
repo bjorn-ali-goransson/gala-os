@@ -418,7 +418,9 @@ faults, its exit).
   `early_map`'s entries keep their meaning across the switch. Device
   mappings go in a window at 0xffff_e000_0000_0000 (`map_mmio`); a kernel
   page's unmap invalidates it everywhere (`tlbi vaae1is`). User spaces
-  (TTBR0) are not ported.
+  are TTBR0's ("User mode"). A call into UEFI's runtime services loads a
+  TTBR0 root of its own, the firmware's regions identity-mapped ("UEFI
+  runtime services").
 - **Exit**: semihosting's SYS_EXIT_EXTENDED (`hlt #0xf000`; xtask runs
   QEMU with `-semihosting-config enable=on`), with x86-64's statuses (33
   success, 35 failure). There is no ISA bus: the debug console (the event
@@ -523,8 +525,9 @@ once:
   revision tag and each request by their magic numbers (8-byte aligned,
   as the protocol says) and answers bootloader info, firmware type
   (BIOS), command line, HHDM, memory map, executable address and file,
-  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer
-  and SMBIOS go unanswered (named in galavm's log). Every pointer in a
+  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer,
+  SMBIOS and the EFI system table and memory map (it is no UEFI
+  firmware) go unanswered (named in galavm's log). Every pointer in a
   response is an HHDM address.
 - **The memory map**: [0x1000, 0x9f000) usable (the page the kernel
   starts its APs from is there), the legacy area reserved, galavm's
@@ -2250,6 +2253,26 @@ from `EFI/BOOT/BOOTAA64.EFI`, which an aarch64 image and release carry
 in its place (`arm_install_to_disk`). xtask attaches no CD to such a
 scenario and names the disk in the firmware's boot order (`bootindex`):
 QEMU `virt`'s firmware connects only the devices that order names.
+Where the removable-media path of the EFI system partition gala's files
+went into is another system's, gala's loader is `EFI/gala/BOOTX64.EFI`
+and the firmware boots it through the boot entry the install makes
+("UEFI runtime services", "Installing gala onto a disk";
+`install_free_space_esp`). The boot log says which of the firmware's
+boot options booted the machine: `efi: booted through Boot0004 "gala"`.
+
+A disk installed on a BIOS machine (`install_bios`) is the same disk
+with Limine's BIOS boot code added, so that it boots by either
+firmware: sector 0 holds Limine's first stage (the protective MBR's
+partition table and signature kept), which loads its second stage from
+a BIOS boot partition (GPT type `Hah!IdontNeedEFI`, partition 3, LBA 34
+to 2047: the gap before the EFI system partition); the second stage
+finds `boot/limine/limine-bios.sys` on the EFI system partition, which
+reads `boot/limine/limine.conf` there (its hash enrolled in
+limine-bios.sys as in the UEFI loader, R8). Limine sets a VBE mode for
+the kernel's framebuffer request (1280x800 under QEMU's VGA), and the
+boot log says `firmware: BIOS x86_64`. The test images' BIOS boots run
+with `noscreen` (xtask), which leaves that framebuffer unused
+(`framebuffer: 1280x800 given, unused (noscreen)`).
 
 ## CPU tables
 
@@ -2324,6 +2347,114 @@ the call is missing.
   kernel that came up through a handover (`Firmware::smbios` is None
   there) -- and GetSystemFirmwareTable then answers as it does for a
   provider nobody has.
+
+## UEFI runtime services
+
+The firmware's variables (GetVariable, SetVariable), which an install
+needs for its boot entry (`Boot####`, `BootOrder`) and Windows programs
+reach through kernel32's Get/SetFirmwareEnvironmentVariable(Ex). From
+the UEFI specification (2.10: 4.3 the system table, 4.5 the runtime
+services table, 8.2 variable services, 7.2 the memory map's
+EFI_MEMORY_RUNTIME) and Limine's protocol; the Windows side from
+Microsoft's documentation of those functions; aarch64's call from 2.3.6
+(AArch64 platforms: memory types, the calling convention, what the OS
+provides for a runtime call) and Arm's architecture reference.
+
+- **What Limine hands over** (`boot::efi`, `boot::read_efi`): the EFI
+  system table's address (its EFI System Table request) and the
+  firmware's own memory map (its EFI Memory Map request). At base
+  revision 6 the runtime code and data are mapped in the HHDM as
+  reserved memory and the system table, the runtime services table and
+  the vendor string are guaranteed mapped. Limine never calls
+  SetVirtualAddressMap, so the firmware is in physical mode. The kernel
+  checks both tables' signatures, keeps the entries of GetVariable and
+  SetVariable, requires each to lie inside an EfiRuntimeServicesCode
+  region, and keeps the runtime regions (at most 64) of the map:
+  `efi: runtime services at <addr> (system table revision 2.70,
+  <vendor>): <n> runtime regions (<KiB>) identity-mapped for calls in
+  physical mode`, or `efi: no runtime services (<why>)` (not UEFI, no
+  bootloader response, a damaged table, a kernel handed over to). Then
+  one `efi: region <start>..<end> type <EFI_MEMORY_TYPE> attributes
+  <EFI_MEMORY_*>: <how mapped>` line per runtime region and `efi:
+  GetVariable at <addr>, SetVariable at <addr>; bounce buffer at <addr>`
+  (a fault inside the firmware is read against these), or `efi: runtime
+  services at <addr> not callable: <why>` with the regions.
+- **The calls** (`arch::efi`, the same on both architectures; each
+  architecture's `efi_cpu` the processor's part): never
+  SetVirtualAddressMap, which cannot be undone and would leave a kernel
+  booted again from the same memory (or handed over to) a firmware it
+  cannot call. A call runs in physical mode on a private page table
+  whose lower half is an identity map of every runtime region (code RWX,
+  data RW NX, MMIO uncached, none global), and a 64 KiB bounce buffer in
+  the kernel's .bss, identity-mapped too, that holds the name, GUID,
+  size and data (the caller's memory is never handed to the firmware).
+  One call at a time, under an `IrqMutex` with interrupts off; the
+  kernel's FP state does not exist (soft-float), so the FP/SIMD
+  registers hold the user thread's, saved before the call and restored
+  after it.
+  - x86-64: the table shares the kernel's upper half and is loaded in
+    CR3; the user state is saved with xsave, the firmware gets a reset
+    x87 and MXCSR as the x64 calling convention (2.3.4) requires; the
+    service is called `extern "efiapi"`.
+  - aarch64: the kernel is TTBR1's, so the identity map is a TTBR0 root
+    of its own, loaded in place of the thread's user space; its entries
+    are ASID 0 and not global, as user spaces' are. Loading it drops
+    every TLB entry of the CPU (`tlbi vmalle1`: what TTBR0 held may be
+    the bootloader's tables, whose entries can be global), loading the
+    thread's root back drops the ASID-0 ones (`tlbi aside1`). Device regions are Device-nGnRnE (MAIR slot 3),
+    write-back ones Normal write-back (2.3.6.1). PSTATE.I and F are set
+    for the call besides the GIC priority mask the lock sets, so not
+    even the pseudo-NMI runs kernel code in the identity map. V0-V31,
+    FPCR and FPSR are saved, FPCR and FPSR zeroed (no traps, round to
+    nearest), and the service is called with AAPCS64 (`extern "C"`; x18
+    is the firmware's "do not use"). The specification's conditions on
+    the processor are checked once at boot (`efi_cpu::check`):
+    SCTLR_EL1.A (unaligned access must be allowed), WXN (runtime code is
+    mapped writable) and EE clear, else the services are `not callable`
+    with the bit named. Streaming SVE mode, which a call must not be in,
+    cannot be entered: CPACR_EL1 traps SME and SVE.
+- **After boot**, the kernel reads `BootCurrent` and that option's
+  description and logs `efi: booted through Boot####
+  "<description>"`, which tells a boot through gala's own boot entry
+  from one through the removable-media path.
+- **The system calls** (`nt/fwenv_calls.rs`):
+  NtQuerySystemEnvironmentValueEx (name, GUID, buffer, in/out length,
+  attributes) and NtSetSystemEnvironmentValueEx (length 0 deletes), at
+  gala's own numbers 0x7f62 and 0x7f63 (not measured against Windows).
+  Checked in this order: no runtime services is STATUS_NOT_IMPLEMENTED
+  (ERROR_INVALID_FUNCTION, Windows' answer on a BIOS machine, which
+  Microsoft documents as the way to tell BIOS from UEFI), whatever the
+  caller's privileges; then SeSystemEnvironmentPrivilege must be enabled
+  (STATUS_PRIVILEGE_NOT_HELD; SECURITY "Privileges"); values up to 63
+  KiB. EFI statuses map to NT ones: NOT_FOUND to
+  STATUS_VARIABLE_NOT_FOUND (ERROR_ENVVAR_NOT_FOUND), BUFFER_TOO_SMALL
+  to STATUS_BUFFER_TOO_SMALL with the size needed, INVALID_PARAMETER and
+  BAD_BUFFER_SIZE to STATUS_INVALID_PARAMETER, OUT_OF_RESOURCES to
+  STATUS_INSUFFICIENT_RESOURCES, WRITE_PROTECTED to
+  STATUS_MEDIA_WRITE_PROTECTED, ACCESS_DENIED and SECURITY_VIOLATION to
+  STATUS_ACCESS_DENIED, UNSUPPORTED to STATUS_NOT_IMPLEMENTED, others to
+  STATUS_UNSUCCESSFUL. Every call is an `efivar` event (`firmware`
+  category); a write or delete is also an `efi:` line, and a call that
+  fails other than by an answer (not found, buffer too small) a warning.
+- **kernel32** (`firmware.rs`): Get/SetFirmwareEnvironmentVariable(Ex)
+  A/W over those calls (the GUID in its registry form; the functions
+  without attributes write NV|BS|RT), and GetFirmwareType, which asks
+  for a variable with an empty name and the zero GUID: STATUS_NOT_IMPLEMENTED
+  is FirmwareTypeBios, anything else FirmwareTypeUefi.
+- **Tests**: `fwenv_test` (UEFI: BootOrder and its first Boot####
+  parsed as an EFI_LOAD_OPTION, a buffer too small, a private variable
+  written, read back, rewritten and deleted, the privilege refused while
+  disabled; its ARM64 twin `arm_fwenv_test` on AAVMF) and `fwenv_bios`
+  (SeaBIOS: every call ERROR_INVALID_FUNCTION, privilege or not;
+  GetFirmwareType Bios); host tests of the tables, the
+  regions and the status mapping. `fwenv_test` passes on real Windows 11
+  on a UEFI laptop (elevated), so its expectations, taken from
+  Microsoft's documentation, are Windows' too.
+- **Limits**: a kernel that came up through a handover,
+  gala-um and the browser have no variables (they answer as a BIOS
+  machine); GetNextVariableName is not exposed (no
+  NtEnumerateSystemEnvironmentValuesEx); the two system calls' numbers
+  are gala's own, not measured on Windows.
 
 ## Testing
 
@@ -10921,10 +11052,47 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   as an address change, and restarts the DHCP client: on the way down
   so that the lease goes at once (`net: dhcp: lease lost`), as Windows
   releases a DHCP address when the cable is pulled, on the way up so
-  that it asks again at once. A static address stays through a link
-  that goes down (Windows takes it away while the media is
-  disconnected: not copied yet). The interface records carry the link
+  that it asks again at once. The interface records carry the link
   (`dhcp_link_test`: QEMU's `set_link` under a pending NotifyAddrChange).
+  **A static address goes with the link** (`static_link_test`, a
+  virtio-net card on QEMU's user network without `net=dhcp`): on the
+  way down `tend_link` takes the card's configured address, prefix and
+  gateway off its interface and keeps them in `Nic::held`; on the way
+  up it puts them back. While held the card is in the interface records
+  down and without an address, gateway or DNS server, so
+  GetAdaptersAddresses lists the adapter IfOperStatusDown with no
+  unicast address, GetIpAddrTable and GetUnicastIpAddressTable have no
+  row for it, the card has no route, and a socket bound to the address
+  is as through a lost lease; each change is an address change, so
+  NotifyAddrChange completes at both. What Microsoft documents: on
+  Windows XP and Server 2003 the stack deletes all an interface's IP
+  addresses on a media-sense disconnect and hides the interface; on
+  Vista and later it no longer hides the disconnected interface
+  (DisableMediaSense, RestoreMediaSense), and GetIpAddrTable "returns
+  only valid IPv4 addresses", an address on a disconnected interface
+  being one that is "not valid for use" (GetIpAddrTable's remarks).
+  What it does not say for Vista and later is whether the address is
+  deleted or kept and only left out; gala's reading, the conservative
+  one, is that a program sees no address on the disconnected adapter
+  anywhere (the interface still listed, down) and the configured one
+  again once the link is back, which is what the documented tables show
+  either way. Not modelled: MIB_IPADDR_DISCONNECTED (wType 0x8), which
+  would only mark a row gala never lists. Held across a handover: no
+  (the carried configuration is the address on the card, none while
+  held; the next kernel puts its own static address on and takes it
+  off again at its first poll if the link is still down). A held
+  address still belongs to its card: a USB adapter adopted meanwhile
+  does not take the static 10.0.2.15 (`static_taken` counts held ones).
+  **Invariant: the static address is on one card or held by one, never
+  both and never on two cards**, so a link that comes back never puts
+  on an address another card holds (host test
+  `a_static_address_goes_with_the_link`); a
+  card unplugged forgets what it held (adopted again, it is configured
+  afresh). Logged `net: the static address A/P is taken off interface
+  N while its link is down` and `net: the static address A/P is back on
+  interface N, gateway G`, with `static held` and `static restored`
+  events (`index`, `address`, `prefix`); the state dump says `static,
+  held while the link is down`.
 - **Cards that come and go** (ROADMAP WF layer 1): each poll reads every
   USB Ethernet adapter in use with its id and link in one look
   (`usb::net_states`, so an unplugged adapter is seen gone, never as a
@@ -11418,7 +11586,16 @@ aliases "Loopback Pseudo-Interface 1" and, by slot, "Ethernet",
 record's speed as TransmitLinkSpeed and ReceiveLinkSpeed),
 GetUnicastIpAddressTable (IPv4 rows; none for AF_INET6),
 GetAnycastIpAddressTable (empty), FreeMibTable (tables from the process
-heap), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
+heap), GetIpAddrTable (the older interface-to-address table: one
+MIB_IPADDRROW per interface with an address, loopback's included, its
+mask, broadcast address (the subnet's, all host bits set: gala's
+choice, Microsoft documents only that Windows' is not the proper
+value), reassembly
+size 65535 and wType MIB_IPADDR_PRIMARY, with MIB_IPADDR_DYNAMIC for a
+DHCP address; sorted by address in network byte order when bOrder is
+set; a null size pointer ERROR_INVALID_PARAMETER, too small or no
+buffer ERROR_INSUFFICIENT_BUFFER with the bytes needed;
+`static_link_test`), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
 `ethernet_32768`), ConvertInterfaceLuidToIndex/IndexToLuid;
 ConvertLengthToIpv4Mask is computed; GetAdaptersInfo (`adapters.rs`,
 IP_ADAPTER_INFO in the caller's width, held to the SDK's offsets for
@@ -12299,31 +12476,67 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   the disk and no overlap with another; otherwise it is no table (RAW,
   the reason logged: `disk: sector 0 has the boot signature but no valid
   MBR (...)`). GET_DRIVE_LAYOUT_EX: PARTITION_STYLE_MBR, the disk
-  signature (offset 440), PartitionCount 4 (Microsoft's documentation:
-  a multiple of 4 on MBR disks, unused entries of type
-  PARTITION_ENTRY_UNUSED), the four entries in table order; each
+  signature (offset 440), PartitionCount 4 plus 4 per EBR (Microsoft's
+  documentation: a multiple of 4 on MBR disks, unused entries of type
+  PARTITION_ENTRY_UNUSED), sector 0's four entries in table order, then
+  the EBRs' (below); each
   PARTITION_INFORMATION_MBR has PartitionType, BootIndicator (0x80),
   RecognizedPartition (winioctl.h's IsRecognizedPartition: 0x01, 0x04,
-  0x06, 0x07, 0x0B, 0x0C, 0x0E) and HiddenSectors (the first LBA). The
-  partitions that are neither unused nor containers (0x05, 0x0F) are
-  numbered from 1 in table order; containers and unused entries are
-  number 0. Read at each call and at each naming of the partition devices
-  (`disk: MBR read: signature ..., N partitions`). Limits: logical
-  partitions in an extended partition are not read (the container is
-  reported in its slot; logged and recorded, `disk`/`MBR logical
-  partitions`); CheckSum and PartitionId are 0 (what Windows puts there
-  is unmeasured); a disk whose sector 0 is a volume's boot sector (a
-  "superfloppy") is RAW; MBR tables are not written (CREATE_DISK and
-  SET_DRIVE_LAYOUT_EX with PARTITION_STYLE_MBR: STATUS_NOT_SUPPORTED,
-  logged and recorded, `NtDeviceIoControlFile`/`disk MBR write`). Test:
-  `mbr_partition_test` (as SYSTEM, an empty 64 MiB disk: it writes an
-  empty MBR, then one with two primary partitions, raw through
-  `\\.\PhysicalDrive<N>`, and reads each back after
-  IOCTL_DISK_UPDATE_PROPERTIES; xtask checks the disk holds only what it
-  wrote). Both table tests take the disk's number as an argument on
-  Windows (GitHub issue #206).
+  0x06, 0x07, 0x0B, 0x0C, 0x0E) and HiddenSectors (the first LBA as the
+  entry holds it).
+  - **Logical partitions**: each container entry of sector 0
+    (winioctl.h's IsContainerPartition: 0x05, 0x0F), in slot order, is
+    followed through its chain of extended boot records
+    (`mbr::read_logical`): the first EBR at the container's first sector,
+    each an MBR-shaped sector whose entries are logical partitions (first
+    LBA relative to the EBR) and at most one link (a container entry,
+    first LBA relative to the extended partition's start) to the next
+    EBR; the chain ends at an EBR without a link. Linux's extended type
+    0x85 is not followed (Windows does not: that is the type's purpose);
+    it is a numbered partition like any other type (logged).
+  - Layout: sector 0's four entries, then each EBR's four in chain order
+    (PartitionCount 4 + 4 per EBR); a link is reported as a container
+    entry at its absolute offset. Partitions that are neither unused nor
+    containers are numbered from 1 in that order (the primary ones in
+    table order, a primary after the extended slot included, then the
+    logical ones in chain order: the numbering Windows documents for ARC
+    paths); containers, links and unused entries are number 0.
+    HiddenSectors is relative to the EBR for a logical partition and to
+    the extended partition for a link.
+  - Invariant: a chain is taken up to its first EBR that is not one, and
+    nothing of that EBR or after it: no 0x55AA, a bad boot indicator, an
+    entry of no sectors, two links, a link or a logical partition
+    outside the extended partition, a logical partition at its EBR's own
+    sector or overlapping a partition or EBR read before, an EBR inside
+    a logical partition, a link back to an EBR already read (a loop), or
+    more than `mbr::MAX_EBRS` (256) EBRs on the disk. The cut is a
+    warning with the extended partition, the EBR, the reason and how
+    many EBRs were taken (`disk: MBR entry N is an extended partition
+    ...: its chain of EBRs is cut at the EBR at LBA ... (...)`); the
+    link to the rejected EBR stays in the layout as the sector holds it.
+  - Read at each call and at each naming of the partition devices
+    (`disk: MBR read: signature ..., N partitions` with `(L logical in E
+    EBRs)` when there is an extended partition; per EBR `disk: EBR at LBA
+    ...: logical partition N (type ...) at LBA ... for ... sectors` and
+    where it links). Limits: CheckSum and PartitionId are 0 (what Windows
+    puts there is unmeasured); what Windows does with a broken chain is
+    unmeasured (gala keeps what precedes the cut, as above); a disk whose
+    sector 0 is a volume's boot sector (a "superfloppy") is RAW; MBR
+    tables are not written (CREATE_DISK and SET_DRIVE_LAYOUT_EX with
+    PARTITION_STYLE_MBR: STATUS_NOT_SUPPORTED, logged and recorded,
+    `NtDeviceIoControlFile`/`disk MBR write`).
+  - Test: `mbr_partition_test` (as SYSTEM, an empty 64 MiB disk: it
+    writes an empty MBR, then one with two primary partitions, then the
+    two with an extended partition of three logical partitions in a
+    chain of EBRs and a primary after it, raw through
+    `\\.\PhysicalDrive<N>`, and reads each back after
+    IOCTL_DISK_UPDATE_PROPERTIES, the layout and partitions 1 to 6 as
+    devices; xtask checks the disk holds only what it wrote); host unit
+    tests for chains that loop, leave the extended partition, overlap or
+    run past MAX_EBRS. Both table tests take the disk's number as an
+    argument on Windows (GitHub issue #206).
 - **Partition devices**: each GPT partition, and each numbered MBR
-  partition, is a disk device of its own,
+  partition (primary or logical), is a disk device of its own,
   `\Device\Harddisk0\Partition<N>` by its number (a `Range`: its
   first sector and length; DR0's is the whole disk, number 0), named at
   boot and named again after each table written and at
@@ -12360,7 +12573,10 @@ asks its questions and shows the reports. Both run as an administrator,
 as `\\.\PhysicalDrive<n>` needs.
 
 - **The system** is behind `setup::install::Platform`: files, device
-  opens, DeviceIoControl, sector reads and writes, flushes, GUIDs, and
+  opens, DeviceIoControl, sector reads and writes, flushes, GUIDs, the
+  firmware (GetFirmwareType: BIOS or UEFI; an ARM64 machine is UEFI
+  whatever it answers, since a kernel that came up through a handover
+  has no runtime services and its kernel32 then answers BIOS), and
   `note`.
   `setup::win` is it on gala and Windows (kernel32); the host tests use a
   machine in memory (`cargo test -p setup`: the steps' order, the IOCTLs
@@ -12381,7 +12597,14 @@ as `\\.\PhysicalDrive<n>` needs.
     IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI system partition (256 MiB
     at 1 MiB) and gala's C: partition over the rest of the usable range
     (`Plan`: whole MiB; at least 64 MiB, else refused with the size
-    needed), IOCTL_DISK_UPDATE_PROPERTIES.
+    needed), IOCTL_DISK_UPDATE_PROPERTIES. On a BIOS machine a third
+    partition, a BIOS boot partition (type
+    {21686148-6449-6E6F-744E-656564454649}, whose bytes spell
+    `Hah!IdontNeedEFI`) in the gap from LBA 34 (the first usable with
+    128 entries) to 2047, 1007 KiB; before anything is written the
+    release's Limine BIOS boot code (`boot/limine/limine-bios-hdd.bin`,
+    a first stage with the boot signature and a second that fits the
+    partition) and `boot/limine/limine-bios.sys` are checked there.
   - `Esp`: the EFI system partition, opened as
     `\\?\GLOBALROOT\Device\Harddisk<disk>\Partition<n>`, gets a FAT32
     volume of the release's files (`setup::fat32`: Microsoft's FAT32
@@ -12389,6 +12612,17 @@ as `\\.\PhysicalDrive<n>` needs.
     release makes the same volume), flushed; or, into free space beside
     an EFI system partition that is there, the files are added to its
     volume (below).
+  - `BiosBoot` (12, `bios boot` in the `setup:` lines; a BIOS machine
+    only): Limine's BIOS boot code onto the disk as Limine's own
+    `bios-install` writes it (its logic ported, THIRD_PARTY.md): the
+    second stage (22 KiB) into the BIOS boot partition, then sector 0,
+    read first, with the first stage in place of its boot code
+    (`bios_boot_sector`: the 6 bytes at 218 and the 70 from 440, the
+    disk signature and the protective MBR's table, kept; the second
+    stage's byte offset written at 0x1a4). The second stage before the
+    first, so a write cut short never leaves a first stage pointing at
+    nothing. The EFI system partition is written as on UEFI, so the
+    disk boots by either firmware ("Boot").
   - `Flush`: the disk flushed. `Done`: what the disk now is.
   - Not install steps, reported the same way as `Noted`: `Disks` (a
     disk listed for a choice), `Confirm` (its erasure asked),
@@ -12442,11 +12676,25 @@ as `\\.\PhysicalDrive<n>` needs.
     (`EFI/BOOT/BOOTX64.EFI`, or BOOTAA64.EFI) of the EFI system partition
     gala's files are in, as on an erased disk; the partition need not be
     the first (`install_free_space`: partition 3). Where that path is
-    another system's, the install is done but the disk does not boot gala
-    by itself: its `done` words say so ("gala's loader is EFI/gala/, which
-    boots only once a firmware boot entry names it (gala makes none
-    yet)"), and `Installed::boots` is false. A firmware boot entry (UEFI
-    variables) is the open item (ROADMAP IN step 3). gala's tree keeps the
+    another system's (`Installed::boots` false), the `BootEntry` step
+    (11, `boot entry` in the `setup:` lines) makes the firmware's boot
+    entry for gala's loader, as BCDBoot makes Windows': `setup::bootentry`
+    writes a `Boot####` (an EFI_LOAD_OPTION, active, described `gala`,
+    whose device path is the short form UEFI 3.1.2 expands: a hard drive
+    node naming the EFI system partition by number, start LBA, size and
+    GPT partition GUID, then the file path `\EFI\gala\BOOTX64.EFI`)
+    with NV|BS|RT and puts it first in `BootOrder`. An option whose
+    device path is the same is reused and moved first (BCDBoot's default
+    for an existing entry); otherwise the lowest free number is taken
+    (those in BootOrder looked at first, then Boot0000 up). Every read
+    comes before the first write, and the option is written before
+    BootOrder. The front end enables SeSystemEnvironmentPrivilege first
+    (`setup::win`). The `done` words then say the disk boots gala
+    through that entry ("boots gala through the firmware's boot entry
+    Boot0004 (first in its boot order)"); when it cannot be made (no UEFI
+    variables, a refused write) the step fails with the reason, which
+    `gala setup` prints, the install is still done and its words say
+    gala's loader boots only once a boot entry names it. gala's tree keeps the
     release's own paths (`boot/` at the volume's root, as the image's),
     because the sealed limine.conf names its files by those paths and its
     hash is enrolled in the loader (R8, "Chain of trust"); a volume where
@@ -12493,8 +12741,10 @@ as `\\.\PhysicalDrive<n>` needs.
   product; "Disk" below) and what is on it (IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
   `empty`; how many partitions and the largest free run, "2 partitions,
   394 MiB free", or "(MBR)"; or gala's C:), the layout kept for a
-  free-space plan (`Disk::free_plan`). A disk holding a partition of
-  gala's C: type is listed and not offered: the machine may run from it
+  free-space plan (`Disk::free_plan`), and the machine's firmware (a
+  BIOS machine's disks offer no free-space install: its firmware boots
+  the code in a disk's first sector, which another system there owns).
+  A disk holding a partition of gala's C: type is listed and not offered: the machine may run from it
   (`gala setup <disk> --erase` still takes it).
 - **The window** (installer.exe; its pages are the crate's library,
   `installer::Model`, host-tested with `cargo test -p installer`): the
@@ -12617,21 +12867,43 @@ as `\\.\PhysicalDrive<n>` needs.
   yes`, `reboot = yes`, on a disk whose EFI system partition mtools made
   as another system's, FAT32 with 1 KiB clusters, holding
   `EFI/Microsoft/Boot/bootmgfw.efi`, and a data partition after it:
-  gala's files go into that volume, C: is partition 3, the last boot is
-  from the disk alone; the check finds the volume clean by `fsck.fat -n`,
-  the other system's file and the data partition unchanged). xtask lays
-  these disks out and checks them as whole files (`FILE_DISKS`).
+  and, at the removable-media path, a loader the firmware cannot start:
+  gala's files go into that volume, its loader into `EFI/gala/`, the
+  boot entry "gala" is made first in BootOrder (its number, after the
+  firmware's own options, is not expected: OVMF builds differ in how
+  many they make), C: is partition 3, the last boot is from the disk
+  alone through that entry, `efi: booted through Boot#### "gala"`; the
+  check finds the volume clean by
+  `fsck.fat -n`, the other system's files and the data partition
+  unchanged); its ARM64 twin `arm_install_free_space_esp` the same on
+  AAVMF, the other system's loader and gala's `BOOTAA64.EFI`. xtask
+  keeps a disk scenario's firmware variable store across its boots
+  (`machine_vars`, OVMF's or AAVMF's), as a machine keeps its NVRAM.
+  xtask lays these disks out and checks them as whole files
+  (`FILE_DISKS`, told the machine's architecture).
+  `install_bios` (`install_to_disk` booted by SeaBIOS: the BIOS boot
+  code and partition 3 written, the last boot from the disk alone by
+  BIOS to the desktop with C: in partition 2; xtask's check reads back
+  Limine's first stage in sector 0 pointing at LBA 34, the protective
+  MBR's entry and the BIOS boot partition's GPT entry).
   `cargo test -p setup` covers the answer file's reading and each rule's
   choice, ambiguity and refusals, the free space and the free-space
   plans and refusals, an existing EFI system partition (its files kept,
-  a taken removable-media path), on a machine in memory whose disks
+  a taken removable-media path and the boot entry made for it, or its
+  refusal), the boot option's layout, its number (a free one, gala's
+  own reused and moved first), a BIOS machine's install (the third
+  partition, sector 0 and the second stage byte for byte) and its
+  refusals (free space, a release without the boot code or with one
+  too large), on a machine in memory whose disks
   answer the layout IOCTLs as a disk does.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
 - Limits: GPT disks only for free space (MBR tables are not written:
-  ROADMAP IN step 1); no firmware boot entry (a reused EFI system
-  partition whose removable-media path is another system's leaves gala
-  installed but not booted by itself; ROADMAP IN step 3); an EFI system
+  ROADMAP IN step 1), and UEFI machines only (on a BIOS machine gala
+  installs by erasing the disk; an MBR-only BIOS that will not boot a
+  GPT disk's protective MBR is not provided for); the boot entry is
+  never made on a BIOS machine (nor by a kernel that came up through a
+  handover, which has no runtime services: "UEFI runtime services"); an EFI system
   partition is reused only if it is FAT32 of 512-byte sectors (a 4Kn
   disk's 260 MiB one is refused, as the kernel drives 512-byte sectors
   only); no partition is shrunk to make room (step 5's Windows-side
@@ -13078,8 +13350,10 @@ session's is shown by nothing unless GalaSession attaches a presenter
   virtio-gpu ("Plan: graphics and GPU", G1). The kernel takes the
   framebuffer from the screen console on first use
   (`console::take_framebuffer`; the console then writes to the serial
-  port only) and starts the input thread. BIOS boots have no
-  framebuffer, so screen tests are UEFI scenarios; `noscreen` keeps the
+  port only) and starts the input thread. A BIOS boot's framebuffer is
+  a VBE mode Limine sets (`install_bios`'s last boot shows the desktop
+  on it), but xtask puts `noscreen` on the test images' BIOS boots, so
+  their screen tests are UEFI scenarios; `noscreen` keeps the
   framebuffer off (boot tests use it); gala-um has no screen (without
   `presenter=`, which gala-um does not take yet, the window syscalls
   return STATUS_NOT_SUPPORTED).

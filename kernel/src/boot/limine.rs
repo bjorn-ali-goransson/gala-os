@@ -273,6 +273,29 @@ pub struct SmbiosResponse {
     pub entry_64: *const u8,
 }
 
+/// `struct limine_efi_system_table_response`: the EFI system table's
+/// address, HHDM-virtual at every base revision but 3 and 4. At base
+/// revision 5 and later the table, the runtime services table it points
+/// at and the firmware vendor string are mapped in the HHDM
+/// (`LIMINE_MEMMAP_RESERVED_MAPPED`).
+#[repr(C)]
+pub struct EfiSystemTableResponse {
+    pub revision: u64,
+    pub address: *const u8,
+}
+
+/// `struct limine_efi_memmap_response`: the firmware's own memory map
+/// (EFI_MEMORY_DESCRIPTORs of `desc_size` bytes), HHDM-virtual in
+/// bootloader-reclaimable memory.
+#[repr(C)]
+pub struct EfiMemmapResponse {
+    pub revision: u64,
+    pub memmap: *const u8,
+    pub memmap_size: u64,
+    pub desc_size: u64,
+    pub desc_version: u64,
+}
+
 pub const MP_INFO_EXTRA_ARGUMENT: usize = core::mem::offset_of!(MpInfo, extra_argument);
 
 #[repr(C)]
@@ -292,6 +315,8 @@ pub struct Requests {
     pub executable_file: Request<ExecutableFileResponse>,
     pub rsdp: Request<RsdpResponse>,
     pub smbios: Request<SmbiosResponse>,
+    pub efi_system_table: Request<EfiSystemTableResponse>,
+    pub efi_memmap: Request<EfiMemmapResponse>,
     end_marker: [u64; 2],
 }
 
@@ -323,6 +348,8 @@ pub static REQUESTS: Requests = Requests {
     executable_file: Request::new([0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69]),
     rsdp: Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c]),
     smbios: Request::new([0x9e9046f11e095391, 0xaa4a520fefbde5ee]),
+    efi_system_table: Request::new([0x5ceba5163eaaf6d6, 0x0a6981610cf65fcc]),
+    efi_memmap: Request::new([0x7df62a431d6872d5, 0xa4fcdfb3e57306c8]),
     end_marker: REQUESTS_END_MARKER,
 };
 

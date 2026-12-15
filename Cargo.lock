@@ -978,6 +978,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fwenv_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "gala"
 version = "0.1.0"
 dependencies = [
@@ -2900,6 +2907,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "static_link_test"
+version = "0.1.0"
+
+[[package]]
 name = "straddle_test"
 version = "0.1.0"
 dependencies = [
@@ -3615,6 +3626,13 @@ dependencies = [
 [[package]]
 name = "wl_abi"
 version = "0.1.0"
+
+[[package]]
+name = "wlan_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
 
 [[package]]
 name = "wldap32"

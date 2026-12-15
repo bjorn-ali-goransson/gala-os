@@ -575,10 +575,10 @@ xtask that change how a scenario boots:
 | `NET_SCENARIOS` | a network card and a host-side client ("Network tests") |
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
 | `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`) |
-| `CARD_SCENARIOS` | a network card and nothing connecting to it (the driver's set-up alone: `arm_boot`) |
+| `CARD_SCENARIOS` | a virtio-net card (netdev `n0`) on QEMU's user network at 10.0.2.0/24, the kernel's static address's, and nothing connecting to it (the driver's set-up alone: `arm_boot`; its link taken down by `LINK_STEPS`: `static_link_test`) |
 | `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`, `handover_dhcp`, `dhcp_renew`, `handover_dhcp_renew`; on QEMU's `usb-net` for those also in `USB_NET_SCENARIOS`) |
 | `TWO_NIC_SCENARIOS` | two user networks: `n0` at 10.0.3.0/24 behind a virtio-net card, and `n1` at 10.0.4.0/24 with no device until the scenario's `LINK_STEPS` plug a `usb-net` into its `qemu-xhci` (`device_add usb-net,id=nic1,netdev=n1,bus=xhci.0,...`); each has `xtask serve-page` at .100:80, and `n1` forwards 10.0.4.100:7 through `xtask relay` to a host port that comes back in to the guest's port 7 on `n1`, so the guest can connect to its own second card from outside (`multi_nic_test`) |
-| `LINK_STEPS` | monitor commands sent when the serial log first has a line, in order: something outside the guest at a moment the guest chooses, such as its link going down (`set_link n0 off`; `dhcp_link_test`) or its USB adapter unplugged and plugged in again (`device_del nic0`, `device_add usb-net,...`; `nic_hotplug_test`); each is noted in the run's output (`xtask: link: "<command>" at <t> s`, or what QEMU said, or that its line never came) |
+| `LINK_STEPS` | monitor commands sent when the serial log first has a line, in order: something outside the guest at a moment the guest chooses, such as its link going down (`set_link n0 off`; `dhcp_link_test`, `static_link_test`) or its USB adapter unplugged and plugged in again (`device_del nic0`, `device_add usb-net,...`; `nic_hotplug_test`); each is noted in the run's output (`xtask: link: "<command>" at <t> s`, or what QEMU said, or that its line never came). A scenario in any of these lists (or `DHCP_SCENARIOS`, `USB_NET_SCENARIOS`) boots alone, never in a shared VM, which is set up as its group's and has no card of the scenario's own (`own_devices`) |
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
@@ -668,7 +668,9 @@ Logs: `target/<profile>/test-<name>.serial.log` (shared VMs:
 `target/debug/batch-<first program>.serial.log`), the event stream next
 to it, a failed boot's copy with its triage in
 `target/failed/<scenario>.log` (overwritten by the next failure of the
-same scenario: after a pass it is stale). Timing per scenario (or VM) and
+same scenario: after a pass it is stale); a disk scenario's earlier boot
+that fails is kept there too, as `<scenario>.boot<n>.log`, since CI
+uploads `target/failed/` and not the logs beside the images. Timing per scenario (or VM) and
 a summary go to `target/report/timing.txt`; outcomes to
 `target/report/history.jsonl`.
 
@@ -963,6 +965,13 @@ image, what the image must hold afterwards).
   `install_free_space` and `install_free_space_esp`, whose checks read
   the table back, compare the partitions' bytes, and run `fsck.fat -n`
   and `mtype` (dosfstools, mtools) on an EFI system partition.
+- A disk scenario boots by BIOS unless it is in `UEFI_SCENARIOS`, its
+  disk boots included: `install_bios` installs under SeaBIOS and boots
+  its disk by SeaBIOS (Limine's first stage in sector 0), where the
+  other install scenarios are UEFI ones. Its last boot's command line
+  is the release's (the disk's own limine.conf), not the scenario's, so
+  it has a screen; the earlier boot, from the test image, gets
+  `noscreen` as every BIOS boot of a test image does.
 - Raw disk access needs an administrator, so their programs run
   `as=system`.
 - `earlier_boots` boots the same image first (each with the lines its
@@ -976,6 +985,17 @@ image, what the image must hold afterwards).
   install's `reboot = yes`) is in `EARLIER_RESTART`: QEMU's `-no-reboot`
   turns the reset into its exit with status 0, so its lines must name
   the kernel's `power:` line (a triple fault resets the machine too).
+- A machine with a disk keeps its UEFI firmware's variables across its
+  boots, as a machine keeps its NVRAM: the store is
+  `<iso>.disk.ovmf-vars.fd` (`machine_vars`), copied from OVMF's (on
+  aarch64 AAVMF's, 64 MiB) at the first boot of a new disk and reused by
+  the later ones, so a boot entry an earlier boot writes is there for the
+  next (`install_free_space_esp` and `arm_install_free_space_esp` boot
+  their last time through gala's entry). Every other boot, and a
+  snapshot's, gets a fresh copy of its own. Never expect a boot entry's
+  number or BootOrder's length: they follow the firmware's own options,
+  and OVMF builds can differ in how many they make (Boot0004 with
+  Ubuntu 24.04's OVMF 2024.02).
 - `persist` keeps C: on the disk, files' contents in its data area (a
   disk-backed C:, ARCHITECTURE "A disk-backed C:"): a scenario that
   writes more than the VM's memory (`volume_test`, `memload_test`,
@@ -3135,7 +3155,11 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   one (`arm64_programs`: the twins' `run=` programs and the test programs
   they ship as files, `user/bin/<program>.exe`, plus
   `USER_PROGRAMS_ARM64`). An image refuses another x64 executable from
-  user/bin (xtask's error says so): an ARM64 machine cannot run it.
+  user/bin (xtask's error says so): an ARM64 machine cannot run it. A
+  fact of the machine in an expected line, its earlier boots' included,
+  is translated for the twin (`TWIN_MACHINE_FACTS`, `twin_line`: the
+  extended state, `BOOTX64.EFI` as `BOOTAA64.EFI`), and a disk xtask lays
+  out as a file is told the machine's architecture (`file_disk`).
 - An x64 scenario runs as x64 code on the aarch64 kernel (the JIT and
   the interpreter, ARCHITECTURE "x64 programs on ARM64") by naming it in
   `ARM64_X64_TWINS`: its twin `arm_x64_<name>` has the same command
@@ -5367,8 +5391,11 @@ serial log shows the trigger line (a program's can be the desktop's
 logs `xtask: screen ok` or the mismatch; a mismatch (or a step's
 `after` line not coming within 120 s) ends the run at once, after the
 guest's state dump, and is the scenario's verdict. Such scenarios must boot by
-UEFI (BIOS boots have no framebuffer), unless their desktop is headless
-(`presenter=test`, below).
+UEFI (xtask puts `noscreen` on a test image's BIOS boot, which then
+leaves Limine's VBE framebuffer unused), unless their desktop is
+headless (`presenter=test`, below), or what boots is a disk's own
+limine.conf (`install_bios`'s last boot, by BIOS, on the release's
+command line).
 
 - A step first sends QEMU monitor commands: `mouse_move dx dy`,
   `mouse_button 1` (bit 0 the left button, bit 1 the right:

@@ -200,6 +200,10 @@ pub const GALA_TASKS: u32 = 0x7fe8;
 /// The hot swap scenarios' probe of a kernel change (gala's own;
 /// nt::hotswap_probe, ROADMAP SN step 1e).
 pub const GALA_HOTSWAP_PROBE: u32 = 0x7ff0;
+/// The firmware's variables (nt::syscalls::fwenv_calls): gala's numbers
+/// until verified on the pinned build (reached through ntdll's exports).
+pub const NT_QUERY_SYSTEM_ENVIRONMENT_VALUE_EX: u32 = 0x7f62;
+pub const NT_SET_SYSTEM_ENVIRONMENT_VALUE_EX: u32 = 0x7f63;
 pub const GALA_WINDOW_REGISTER: u32 = 0x7f41;
 pub const GALA_WINDOW_UPDATE: u32 = 0x7f42;
 pub const GALA_WINDOW_UNREGISTER: u32 = 0x7f43;
@@ -393,6 +397,18 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_CONTINUE, "NtContinue", 2, nt_continue),
     (NT_QUERY_SYSTEM_INFORMATION, "NtQuerySystemInformation", 4, nt_query_system_information),
     (NT_SET_SYSTEM_INFORMATION, "NtSetSystemInformation", 3, nt_set_system_information),
+    (
+        NT_QUERY_SYSTEM_ENVIRONMENT_VALUE_EX,
+        "NtQuerySystemEnvironmentValueEx",
+        5,
+        fwenv_calls::nt_query_system_environment_value_ex,
+    ),
+    (
+        NT_SET_SYSTEM_ENVIRONMENT_VALUE_EX,
+        "NtSetSystemEnvironmentValueEx",
+        5,
+        fwenv_calls::nt_set_system_environment_value_ex,
+    ),
     (NT_SET_INFORMATION_THREAD, "NtSetInformationThread", 4, nt_set_information_thread),
     (NT_YIELD_EXECUTION, "NtYieldExecution", 0, nt_yield_execution),
     (NT_QUEUE_APC_THREAD, "NtQueueApcThread", 5, nt_queue_apc_thread),
@@ -9309,6 +9325,9 @@ mod winsta_calls;
 
 #[path = "session_calls.rs"]
 mod session_calls;
+
+#[path = "fwenv_calls.rs"]
+mod fwenv_calls;
 
 #[path = "clipboard_calls.rs"]
 mod clipboard_calls;

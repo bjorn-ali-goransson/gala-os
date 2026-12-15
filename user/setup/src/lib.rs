@@ -15,6 +15,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod answer;
+pub mod bootentry;
 pub mod disks;
 pub mod fat32;
 pub mod fatadd;

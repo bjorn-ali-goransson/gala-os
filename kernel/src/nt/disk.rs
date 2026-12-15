@@ -147,26 +147,10 @@ fn publish_partitions(sectors: u64) -> Result<(), NtStatus> {
             }
         }
         Table::Mbr(mbr) => {
-            crate::info!(
-                "disk: MBR read: signature {:08x}, {} partitions",
-                mbr.signature,
-                mbr.partitions().count()
-            );
-            for (i, e) in mbr.slots.iter().enumerate() {
-                if let Some(e) = e.filter(|e| super::mbr::is_container(e.kind)) {
-                    crate::warn!(
-                        "disk: MBR entry {} is an extended partition (type {:#04x}, LBA {} for {} sectors): its logical partitions are not read",
-                        i + 1,
-                        e.kind,
-                        e.first,
-                        e.sectors
-                    );
-                    super::ledger::record("disk", "MBR logical partitions", e.first.into());
-                }
-            }
-            ranges.try_reserve_exact(4).map_err(|_| NtStatus::NO_MEMORY)?;
+            log_mbr(mbr);
+            ranges.try_reserve_exact(mbr.partitions().count()).map_err(|_| NtStatus::NO_MEMORY)?;
             for (number, e) in mbr.partitions() {
-                let range = Range { first: e.first.into(), sectors: e.sectors.into(), number };
+                let range = Range { first: e.first, sectors: e.sectors.into(), number };
                 ranges.try_push(range).map_err(|_| NtStatus::NO_MEMORY)?;
             }
         }
@@ -179,6 +163,73 @@ fn publish_partitions(sectors: u64) -> Result<(), NtStatus> {
     }
     *PARTITIONS.lock() = named;
     Ok(())
+}
+
+/// Says what an MBR disk's table holds: the count of partitions (and of
+/// logical ones and EBRs, with an extended partition), each EBR followed
+/// (its logical partitions' numbers and where it links), each chain cut
+/// short (where and why: a warning, the EBRs after it not read), and an
+/// extended partition of Linux's type, which is not followed.
+fn log_mbr(mbr: &super::mbr::Mbr) {
+    use super::mbr::{LINUX_EXTENDED, is_container};
+    let containers = mbr.slots.iter().flatten().filter(|e| is_container(e.kind)).count();
+    if containers == 0 {
+        crate::info!(
+            "disk: MBR read: signature {:08x}, {} partitions",
+            mbr.signature,
+            mbr.partitions().count()
+        );
+    } else {
+        crate::info!(
+            "disk: MBR read: signature {:08x}, {} partitions ({} logical in {} EBRs)",
+            mbr.signature,
+            mbr.partitions().count(),
+            mbr.logical(),
+            mbr.ebrs.len()
+        );
+    }
+    let mut number = mbr.partitions().count() as u32 - mbr.logical() as u32;
+    for ebr in &mbr.ebrs {
+        let mut link = None;
+        for e in ebr.slots.iter().flatten() {
+            if is_container(e.kind) {
+                link = Some(e.first);
+                continue;
+            }
+            number += 1;
+            crate::info!(
+                "disk: EBR at LBA {}: logical partition {number} (type {:#04x}) at LBA {} for {} sectors",
+                ebr.lba,
+                e.kind,
+                e.first,
+                e.sectors
+            );
+        }
+        match link {
+            Some(next) => crate::info!("disk: EBR at LBA {}: links to LBA {next}", ebr.lba),
+            None => crate::info!("disk: EBR at LBA {}: the last of its chain", ebr.lba),
+        }
+    }
+    for (i, slot) in mbr.slots.iter().enumerate() {
+        let Some(e) = slot else { continue };
+        if let Some(r) = mbr.rejected_at(i) {
+            crate::warn!(
+                "disk: MBR entry {} is an extended partition (type {:#04x}, LBA {} for {} sectors): its chain of EBRs is cut at the EBR at LBA {} ({}); the {} EBRs before it are read, it and any after it are not",
+                i + 1,
+                e.kind,
+                e.first,
+                e.sectors,
+                r.ebr,
+                r.why,
+                r.taken
+            );
+        } else if e.kind == LINUX_EXTENDED {
+            crate::info!(
+                "disk: MBR entry {} is of type 0x85 (Linux's extended partition), which Windows does not follow: a partition, its EBRs not read",
+                i + 1
+            );
+        }
+    }
 }
 
 /// Names partition device `range` (`\Device\Harddisk0\Partition<N>`),
@@ -375,7 +426,8 @@ enum Table {
 }
 
 /// The disk's partition table through the platform's disk: its GPT
-/// (`nt::gpt`), else the MBR in sector 0 (`nt::mbr`), else none.
+/// (`nt::gpt`), else the MBR in sector 0 (`nt::mbr`) with its extended
+/// partitions' chains of EBRs (`mbr::read_logical`), else none.
 /// With `log`, a sector 0 that is no table is said (`table_of`).
 fn read_table(sectors: u64, log: bool) -> Result<Table, NtStatus> {
     if let Some(gpt) =
@@ -385,7 +437,11 @@ fn read_table(sectors: u64, log: bool) -> Result<Table, NtStatus> {
     }
     let mut s = [0u8; SECTOR];
     platform::disk_read(0, &mut s).map_err(status)?;
-    Ok(table_of(super::mbr::parse(&s, sectors), log))
+    let mut table = table_of(super::mbr::parse(&s, sectors), log);
+    if let Table::Mbr(mbr) = &mut table {
+        super::mbr::read_logical(mbr, |lba, buf| platform::disk_read(lba, buf).map_err(status))?;
+    }
+    Ok(table)
 }
 
 /// The table sector 0 makes when the disk has no valid GPT; with `log`,
