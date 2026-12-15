@@ -15924,7 +15924,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   HKCU\\Software\\Microsoft\\Office\\16.0\\Word\\Options%20\
                   FirstRun%20dword:0%20\
                   HKCU\\Software\\Microsoft\\Office\\16.0\\Word\\Options%20\
-                  FirstRunOnRTM%20dword:0,\
+                  FirstRunOnRTM%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20RoamingNotificationState%20dword:2%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0,\
                   %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   WINWORD.EXE%22%20/t%22C:\\Program%20Files\\Microsoft%20Office\\root\\\
                   Office16\\1033\\QuickStyles\\Default.dotx%22 \
@@ -15936,12 +15940,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   C:/gala/reports",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            // Word's first run is marked done before it starts, as a
-            // machine someone has run Word on carries it: else Word
-            // puts its privacy wizard up and will not close while that
-            // dialog is open.
+            // Word's first run is marked done before it starts, and
+            // its privacy notice answered, as a machine someone has run
+            // Word on carries both: else Word puts its privacy wizard
+            // up ("Microsoft respects your privacy") and will not close
+            // while that dialog is open -- its own message box says so.
+            // The notice is answered in the store Word reads for a user
+            // who is not signed in (Privacy\SettingsStore\Anonymous,
+            // which the run's registry rows name); a machine whose user
+            // is signed in carries the same two values under that
+            // identity's own store instead.
             r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\General\ShownFirstRunOptin = dword:1"#,
             r#"regset: HKCU\Software\Microsoft\Office\16.0\Word\Options\FirstRun = dword:0"#,
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\Privacy\SettingsStore\Anonymous\RoamingNotificationState = dword:2"#,
             "consolerun: started pid ",
             // The hook is armed before Word runs, so a run that comes
             // back with no picture of Word's windows is a run where no
