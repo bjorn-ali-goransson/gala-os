@@ -4,7 +4,7 @@
 //! Windows' disk IOCTLs: an EFI system partition of 256 MiB at 1 MiB,
 //! holding a release's files (the tar `--from`, by default
 //! `C:\gala\release.tar`: what the update feed publishes, Limine and
-//! `EFI/BOOT/BOOTX64.EFI` among them) as FAT32 (the `setup` library), and
+//! `EFI/BOOT/BOOTX64.EFI` or `BOOTAA64.EFI` among them) as FAT32, and
 //! gala's C: partition over the rest, which the kernel formats at the
 //! first boot from the disk. Everything on the disk is lost: without
 //! `--erase` nothing is written. Each step is printed. Exit codes: 0

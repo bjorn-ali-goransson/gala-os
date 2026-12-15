@@ -309,14 +309,20 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
 const CONFIG_HASH_MARKER: &[u8] = b"++CONFIG_B2SUM_SIGNATURE++";
 
 /// Enrolls the config's BLAKE2B (128 hex digits) in the image's Limine
-/// executables: `limine enroll-config` on BOOTX64.EFI (from the ISO's
-/// file system) and limine-bios.sys (BIOS); limine-uefi-cd.bin (the EFI
-/// system partition image that UEFI boots from a CD or USB stick) holds
-/// the executables for every architecture, each patched the same way.
+/// executables: `limine enroll-config` on the image's UEFI one (from the
+/// tree's `EFI/BOOT`: BOOTX64.EFI, or BOOTAA64.EFI in an aarch64 image,
+/// `crate::limine_efi`; what an installed disk boots) and limine-bios.sys
+/// (BIOS); limine-uefi-cd.bin (the EFI system partition image that UEFI
+/// boots from a CD or USB stick) holds the executables for every
+/// architecture, each patched the same way.
 fn enroll(iso_root: &Path, hash: &str) -> Result {
     let limine = crate::fetch_limine()?.join("limine");
-    for exe in [iso_root.join("EFI/BOOT/BOOTX64.EFI"), iso_root.join("boot/limine/limine-bios.sys")]
-    {
+    let efi = [false, true]
+        .into_iter()
+        .map(|aarch64| iso_root.join("EFI/BOOT").join(crate::limine_efi(aarch64)))
+        .find(|p| p.exists())
+        .ok_or_else(|| format!("{}: no Limine UEFI executable in EFI/BOOT", iso_root.display()))?;
+    for exe in [efi, iso_root.join("boot/limine/limine-bios.sys")] {
         crate::run_quiet(
             Command::new(&limine).arg("enroll-config").arg("--quiet").arg(&exe).arg(hash),
         )?;

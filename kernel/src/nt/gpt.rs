@@ -232,8 +232,8 @@ pub fn write(gpt: &Gpt, sectors: u64) -> Result<Vec<(u64, Vec<u8>)>, NtStatus> {
 }
 
 /// IOCTL_DISK_GET_DRIVE_LAYOUT_EX's answer: a GPT's layout, or
-/// PARTITION_STYLE_RAW with no partitions for a disk without one (MBR
-/// disks are not read yet).
+/// PARTITION_STYLE_RAW with no partitions for a disk without a table (an
+/// MBR disk's answer is `mbr::layout`).
 pub fn layout(gpt: Option<&Gpt>, sectors: u64) -> Result<Vec<u8>, NtStatus> {
     let count = gpt.map_or(0, |g| g.partitions.len());
     let mut out = Vec::new();
@@ -290,7 +290,7 @@ pub fn partition_info(gpt: Option<&Gpt>, sectors: u64, number: u32) -> Result<Ve
 
 /// IOCTL_DISK_CREATE_DISK's input for a GPT: an empty table with the
 /// given disk GUID and entry count (at least MIN_ENTRIES). Other styles:
-/// STATUS_NOT_SUPPORTED (MBR is not written yet).
+/// STATUS_NOT_SUPPORTED (gala does not write MBR tables).
 pub fn create(input: &[u8], sectors: u64) -> Result<Gpt, NtStatus> {
     if input.len() < 24 {
         return Err(NtStatus::INVALID_PARAMETER);
