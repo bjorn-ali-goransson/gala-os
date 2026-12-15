@@ -13,10 +13,10 @@
 //! | 0..4   | version (1) |
 //! | 4..8   | action (ACTION_*) |
 //! | 8..16  | the window's HWND (the registry's) |
-//! | 16..32 | four i32 arguments: Snap's side (0 left, 1 right, 2 up, 3 down); Move's x, y, width, height; TrayClick's icon id and button (0 left, 1 right); LinuxProgress's state and percent; InstallProgress's state, percent and gala's exit code |
+//! | 16..32 | four i32 arguments: Snap's side (0 left, 1 right, 2 up, 3 down); Move's x, y, width, height; TrayClick's icon id and button (0 left, 1 right); LinuxProgress's state and percent; InstallProgress's state, percent and gala's exit code; SetupStep's step, state, disk (-1: none) and Windows error |
 //! | 32..36 | the text's length in UTF-16 units (at most MAX_TEXT) |
 //! | 36..40 | zero |
-//! | 40..   | the text (UTF-16): Start's program and arguments, Wallpaper's name, LinuxProgress's distribution, InstallProgress's package id |
+//! | 40..   | the text (UTF-16): Start's program and arguments, Wallpaper's name, LinuxProgress's distribution, InstallProgress's package id, SetupStep's words |
 //!
 //! The output: Start writes the new process id (u64). Windows, Programs
 //! and Tray write a header (u32 version 1, u32 how many there are), then
@@ -60,6 +60,110 @@ pub const ACTION_LINUX_PROGRESS: u32 = 14;
 /// installing, 3 done, 4 failed), args[1] the percent downloaded,
 /// args[2] the exit code gala fails with (galapkg's `Kind`).
 pub const ACTION_INSTALL_PROGRESS: u32 = 15;
+/// A step of gala's installer (user/setup's `install`, which both
+/// `gala setup` and installer.exe run): args[0] the step, args[1] the
+/// state, args[2] the disk (-1: none), args[3] the Windows error (0:
+/// none); the text what the step says. Logged (`setup:`) and a `setup`
+/// event; nothing else (ARCHITECTURE "Installing gala onto a disk").
+pub const ACTION_SETUP_STEP: u32 = 16;
+
+/// The installer's steps by their numbers (user/setup's `Step`).
+pub fn setup_step_name(step: i32) -> Option<&'static str> {
+    Some(match step {
+        1 => "disks",
+        2 => "confirm",
+        3 => "release",
+        4 => "partition",
+        5 => "esp",
+        6 => "flush",
+        7 => "done",
+        8 => "cancelled",
+        _ => return None,
+    })
+}
+
+/// The installer's states by their numbers (user/setup's `State`).
+pub fn setup_state_name(state: i32) -> Option<&'static str> {
+    Some(match state {
+        0 => "noted",
+        1 => "started",
+        2 => "done",
+        3 => "failed",
+        _ => return None,
+    })
+}
+
+/// `text` (UTF-16; an unpaired surrogate as U+FFFD) as UTF-8 in `buf`,
+/// cut where it is full.
+fn utf8<'a>(text: &[u16], buf: &'a mut [u8]) -> &'a str {
+    let mut n = 0;
+    for c in char::decode_utf16(text.iter().copied()) {
+        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+        if n + c.len_utf8() > buf.len() {
+            break;
+        }
+        n += c.encode_utf8(&mut buf[n..]).len();
+    }
+    core::str::from_utf8(&buf[..n]).unwrap_or("")
+}
+
+/// A setup step's line: `<step> <state>[ (disk N)][ (error N)]: <text>`
+/// (what `setup:` lines say after the process). Made by `SetupLine::new`,
+/// which checks the step and the state.
+pub struct SetupLine<'a> {
+    step: &'static str,
+    state: &'static str,
+    disk: i32,
+    error: u32,
+    text: &'a str,
+}
+
+impl<'a> SetupLine<'a> {
+    pub fn new(r: &Request, text: &'a str) -> Result<Self, NtStatus> {
+        Ok(SetupLine {
+            step: setup_step_name(r.args[0]).ok_or(NtStatus::INVALID_PARAMETER)?,
+            state: setup_state_name(r.args[1]).ok_or(NtStatus::INVALID_PARAMETER)?,
+            disk: r.args[2],
+            error: r.args[3] as u32,
+            text,
+        })
+    }
+}
+
+impl core::fmt::Display for SetupLine<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} {}", self.step, self.state)?;
+        if self.disk >= 0 {
+            write!(f, " (disk {})", self.disk)?;
+        }
+        if self.error != 0 {
+            write!(f, " (error {})", self.error)?;
+        }
+        write!(f, ": {}", self.text)
+    }
+}
+
+/// ACTION_SETUP_STEP for process `pid`: the `setup:` line and the
+/// `setup` event.
+fn setup_step_noted(pid: u32, r: &Request) -> Result<(), NtStatus> {
+    let mut buf = [0u8; 3 * MAX_TEXT];
+    let text = utf8(&r.text, &mut buf);
+    let line = SetupLine::new(r, text)?;
+    crate::info!("setup: pid {pid}: {line}");
+    crate::events::emit(
+        crate::events::Category::Setup,
+        "setup",
+        format_args!(
+            r#""pid":{pid},"step":"{}","state":"{}","disk":{},"error":{},"text":{}"#,
+            line.step,
+            line.state,
+            line.disk,
+            line.error,
+            crate::events::Str(text)
+        ),
+    );
+    Ok(())
+}
 
 /// The list outputs' version and header size.
 pub const LIST_VERSION: u32 = 1;
@@ -247,6 +351,7 @@ pub fn run(
             linux_progress_noted(name, state, percent);
             desktop::linux_progress(&caller.desk.shell, name.as_bytes(), state, percent)?;
         }
+        ACTION_SETUP_STEP => setup_step_noted(caller.pid, r)?,
         ACTION_INSTALL_PROGRESS => {
             let mut id = [0u8; MAX_ID];
             let id = ascii(&r.text, &mut id).ok_or(NtStatus::INVALID_PARAMETER)?;
@@ -413,6 +518,8 @@ pub fn menu_request(
 /// `gala install`, conhost.exe for console windows (System32 as kernel32's
 /// CreatePseudoConsole looks there, else the boot modules' C:\gala).
 const GALA_EXE: &[&str] = &["C:\\gala\\gala.exe"];
+/// gala's graphical installer, which "Install gala" runs.
+const INSTALLER_EXE: &[&str] = &["C:\\gala\\installer.exe"];
 const CONHOST_EXE: &[&str] = &["%SystemRoot%\\System32\\conhost.exe", "C:\\gala\\conhost.exe"];
 
 /// The first of `paths` that exists (expanded; interned).
@@ -462,7 +569,7 @@ pub fn start_from_menu(session: u32, launch: desktop::Launch) {
     let request = menu_request(program, &mut |path| super::process::program_exists(path));
     let (op, target, started) = match request {
         MenuRequest::Start(_) if program.name == desktop::INSTALL_GALA => {
-            ("install gala", GALA_EXE[0], install_gala(session))
+            ("install gala", INSTALLER_EXE[0], install_gala(session))
         }
         MenuRequest::Start(i) => {
             let mut buf = [0u8; 260];
@@ -533,32 +640,32 @@ pub fn start_from_menu(session: u32, launch: desktop::Launch) {
     }
 }
 
-/// The start menu's "Install gala" (ROADMAP IN step 4b): `gala setup`
-/// with no disk (its questions) in a console window, with the boot
-/// user's full token once UAC's consent prompt says yes (`nt::elevate`,
-/// no one waiting for the outcome: the request's lines and event say
-/// it). A boot user who is elevated already (`as=system`) needs no
-/// prompt. The console host's pid when it started at once; 0 when UAC
-/// was asked (the `elevation` event and `elevate:` lines go on from
-/// there).
+/// The start menu's "Install gala" (ROADMAP IN step 4): the graphical
+/// installer (installer.exe, a GUI program: no console window) with the
+/// boot user's full token once UAC's consent prompt says yes
+/// (`nt::elevate`, no one waiting for the outcome: the request's lines
+/// and event say it). A boot user who is elevated already (`as=system`)
+/// needs no prompt. The installer's pid when it started at once; 0 when
+/// UAC was asked (the `elevation` event and `elevate:` lines go on from
+/// there). `gala setup` stays the command line's installer.
 fn install_gala(session: u32) -> Result<u64, NtStatus> {
-    let Some(gala) = first_existing(GALA_EXE) else {
-        crate::warn!("desktop: start menu cannot install gala: no gala.exe at {}", GALA_EXE[0]);
+    let Some(gala) = first_existing(INSTALLER_EXE) else {
+        crate::warn!(
+            "desktop: start menu cannot install gala: no installer at {}",
+            INSTALLER_EXE[0]
+        );
         return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
     };
     let own = super::token::for_new_process(None)?;
     match super::elevate::full_token(&own) {
         Ok(full) => {
             let desk = super::session::desk(session).ok_or(NtStatus::INVALID_DEVICE_STATE)?;
-            crate::info!(
-                "desktop: start menu: {} asks UAC for {gala} setup",
-                desktop::INSTALL_GALA
-            );
-            super::elevate::ask(&desk, gala, "setup", full, 0, None).map(|_| 0)
+            crate::info!("desktop: start menu: {} asks UAC for {gala}", desktop::INSTALL_GALA);
+            super::elevate::ask(&desk, gala, "", full, 0, None).map(|_| 0)
         }
         Err(NtStatus::NO_SUCH_LOGON_SESSION) if super::elevate::is_elevated(&own) => {
-            crate::info!("desktop: start menu: {gala} setup, elevated already (no prompt)");
-            start_in_window_as(gala, "setup", Some(own), None)
+            crate::info!("desktop: start menu: {gala}, elevated already (no prompt)");
+            start_in_window_as(gala, "", Some(own), None)
         }
         Err(e) => {
             crate::warn!(
@@ -1027,6 +1134,26 @@ mod tests {
             b.extend_from_slice(&u.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn a_setup_step_is_named_and_said() {
+        let r =
+            Request::parse(&request(ACTION_SETUP_STEP, 0, [4, 2, 0, 0], "partitioned")).unwrap();
+        let said = |r: &Request, text| SetupLine::new(r, text).map(|l| std::format!("{l}"));
+        assert_eq!(said(&r, "partitioned").unwrap(), "partition done (disk 0): partitioned");
+        let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [3, 3, -1, 2], "")).unwrap();
+        assert_eq!(said(&r, "cannot read x").unwrap(), "release failed (error 2): cannot read x");
+        // Every step and state user/setup sends has its name; no others.
+        assert!((1..=8).all(|s| setup_step_name(s).is_some()));
+        assert_eq!((setup_step_name(0), setup_step_name(9)), (None, None));
+        assert!((0..=3).all(|s| setup_state_name(s).is_some()));
+        let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [9, 0, 0, 0], "")).unwrap();
+        assert_eq!(said(&r, "").err(), Some(NtStatus::INVALID_PARAMETER));
+        // Text as UTF-8, an unpaired surrogate replaced, cut where full.
+        let mut buf = [0u8; 8];
+        assert_eq!(utf8(&[0x61, 0xd800, 0x62], &mut buf), "a\u{fffd}b");
+        assert_eq!(utf8(&[0xe9; 6], &mut buf), "\u{e9}\u{e9}\u{e9}\u{e9}");
     }
 
     #[test]

@@ -78,9 +78,16 @@ pub enum Category {
     /// (`usb detached`), or plugged in and not set up (`usb failed`):
     /// the port, the device's id, what it is read as, vendor and product.
     Usb = 524288,
+    /// gala's installer (`setup::install`: `gala setup` and
+    /// installer.exe, through GalaDesktopAction's ACTION_SETUP_STEP):
+    /// each step started, done or failed, the disks listed, the
+    /// confirmation asked, a cancel; the process, the disk, the error and
+    /// what the step says.
+    Setup = 1048576,
 }
 
-const NAMES: [(&str, u32); 20] = [
+const NAMES: [(&str, u32); 21] = [
+    ("setup", Category::Setup as u32),
     ("usb", Category::Usb as u32),
     ("call", Category::Call as u32),
     ("wsl", Category::Wsl as u32),

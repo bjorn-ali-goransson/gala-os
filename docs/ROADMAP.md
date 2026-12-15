@@ -263,7 +263,7 @@ has a section under "Open items".
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
 | SND | Sound | later | nothing yet; virtio-sound with a WAV-file check first, then WASAPI; not urgent |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`); next device interrupts, hubs, the tablet, storage |
-| IN | The installer: gala onto a machine's disk | in progress (steps 1-4's command: `gala setup` installs, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
+| IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `install_gui`, `arm_install_to_disk`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | WF | Wi-Fi: a dynamic interface, 802.11 and the Windows APIs | in progress | layer 1 begun: with `net=dhcp` the card's address, gateway and DNS come from DHCP, and programs see them through GetAdaptersAddresses, GetAdaptersInfo and NotifyAddrChange (`dhcp_test`, `wow64_dhcp_test`), a link that goes down and comes back (`dhcp_link_test`), a renewal's new lease times (`dhcp_renew`), a USB adapter unplugged and plugged in again (`nic_hotplug_test`) and a second adapter beside the first, routes chosen by Windows' metrics (`multi_nic_test`); layer 3 begun: the WPA2-PSK supplicant's core (`kernel/wpa`: PSK, PTK, EAPOL-Key, the 4-way handshake, CCMP; host tests against the standard's and the RFCs' vectors); next a static address taken away with the link, then the Windows wireless APIs, the rest of 802.11 (MLME, group keys, PMF, SAE), the card's driver through DR |
 | BR | A web browser: stock Edge | in progress | stage 1 done: chromium_version, chromium_dump (a page's script runs), chromium_https (a page from the guest's nginx over TLS) and chromium_host (a page from the host network) pass in the gate; stage 2 (a window) under way: chromium_window |
@@ -9442,13 +9442,18 @@ volume instead).
    BIOS machines (Limine's `bios-install` on the disk), Secure Boot's
    enrollment with R8 step 1.
 4. The installer program: its command done (`gala setup <disk> --erase`,
-   `install_to_disk` and its ARM64 twin `arm_install_to_disk`: a first
-   boot installs onto an empty disk, a second boots from that disk alone
-   to the desktop, C: kept in partition 2; ARCHITECTURE "Installing gala
-   onto a disk"). Open: the graphical
-   installer over it (pick a disk, confirm, progress; GUI after CLI,
-   item SD), installing into free space, every step as events, an answer
-   file for unattended runs (Windows' autounattend is the model).
+   `install_to_disk` and its ARM64 twin `arm_install_to_disk`: a first boot installs onto an empty disk, a second
+   boots from that disk alone to the desktop, C: kept in partition 2;
+   ARCHITECTURE "Installing gala onto a disk"). The graphical installer
+   done: `installer.exe`, a window over the same `setup` library (the
+   disks with their size and model, a confirmation that names the disk
+   and asks for ERASE, each step as it runs, a done or failed page;
+   `install_gui`: its first boot installs from the window onto an empty
+   disk, the second boots from the disk). Every step is a `setup:` line
+   and a `setup` event, whichever front end runs it. Open: installing
+   into free space, more than one disk (the kernel drives disk 0 only),
+   an answer file for unattended runs (Windows' autounattend is the
+   model).
    Waiting (the owner): what installing from a USB stick needs, in order:
    a. Done: every image `cargo xtask iso` writes carries the release
       tar of its own machine (`C:\gala\release.tar`,
@@ -9460,10 +9465,10 @@ volume instead).
       update from.
    b. Done: a way to start it from the desktop. The start menu's
       "Install gala" tile (on an image with the release) asks UAC, then
-      runs `gala setup`'s questions elevated in a console window (pick a
-      disk, type ERASE; `install_from_menu`; ARCHITECTURE "Installing
-      gala onto a disk"). With a and b, a downloaded image installs onto
-      a virtual disk in QEMU. Open: the graphical installer over it.
+      opens the graphical installer elevated (pick a disk, type ERASE;
+      `install_from_menu`; ARCHITECTURE "Installing gala onto a disk").
+      With a and b, a downloaded image installs onto a virtual disk in
+      QEMU.
    c. On a laptop: its disk (NVMe, or AHCI: item HW step 1, whose
       drivers work in QEMU) and its keyboard and touchpad (USB HID:
       item USB, keyboards and mice working in QEMU).

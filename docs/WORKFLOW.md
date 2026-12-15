@@ -961,7 +961,10 @@ image, what the image must hold afterwards).
 - `earlier_boots` boots the same image first (each with the lines its
   log must have; logs kept as `<iso>.boot<n>.serial.log`): that is how a
   test checks what survives a reboot (`persist_test`, which tells the
-  boots apart by what it finds on C:).
+  boots apart by what it finds on C:). An earlier boot's screen check
+  is in `EARLIER_SCREEN` (by scenario; the last boot's stays in
+  `SCREEN_SCENARIOS`): `install_gui` drives the installer's window in
+  its first boot and checks the desktop the disk boots to in its last.
 - `persist` keeps C: on the disk, files' contents in its data area (a
   disk-backed C:, ARCHITECTURE "A disk-backed C:"): a scenario that
   writes more than the VM's memory (`volume_test`, `memload_test`,
@@ -2276,7 +2279,7 @@ QEMU by UEFI with an empty virtio disk beside the CD (`-drive
 if=virtio,format=raw,file=disk.img`; gala has no IDE driver, and the
 installed disk boots by UEFI only, ROADMAP IN step 3), the image
 installs itself onto that disk from the desktop (UAC's prompt, then
-`gala setup`'s questions; `install_from_menu`).
+the installer's window; `install_from_menu`).
 A newer run cancels an older one still running, and each job downloads
 its image back and checks the checksum. It runs in the `release` environment, with
 `release.yml`'s R2 variables and secrets. The aarch64 demo is

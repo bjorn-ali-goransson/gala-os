@@ -9458,9 +9458,9 @@ of their own, clients of it) is the yardstick.
   WTSGetActiveConsoleSessionId's session, CreateProcessAsUserW with
   `winsta0\default`; its exit code is the program's (`consolerun:
   started pid P in session S: ...`, `consolerun: pid P exited with X`;
-  a failing step prints its error and exits with 1). Scenario
-  `office_install_gui` runs ODT's setup.exe through it (SECURITY.md
-  "Elevation").
+  a failing step prints its error and exits with 1). Scenarios
+  `office_install_gui` (ODT's setup.exe) and `install_gui` (gala's
+  installer.exe) run through it (SECURITY.md "Elevation").
 - **shell32, version, powrprof, comctl32, user32 strings**: profile
   folders from the environment (SHGetFolderPathW, SHGetKnownFolderPath:
   the profile's, the Start menu's and Programs under it, per user in
@@ -12051,6 +12051,13 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
     (fixed media, 255 heads, 63 sectors per track, 512-byte sectors,
     whole cylinders; _EX without the partition and detection data
     Windows appends); a short output buffer is STATUS_BUFFER_TOO_SMALL.
+    IOCTL_STORAGE_QUERY_PROPERTY's StorageDeviceProperty answers a
+    STORAGE_DEVICE_DESCRIPTOR (version 40, fixed direct-access media,
+    the driver's bus type: SATA for AHCI, NVMe, 0 for virtio) whose
+    product string is the identity's model (virtio: "Virtio Block
+    Device"; `disk::identity`); an output that holds the first 8 bytes
+    gets as much as fits (the size is read from them, as Windows'
+    callers do). StorageAccessAlignmentProperty is the volume's answer.
     kernel32's DeviceIoControl goes to NtDeviceIoControlFile
     (NtFsControlFile for FILE_DEVICE_FILE_SYSTEM codes).
   - FileFsDeviceInformation says FILE_DEVICE_DISK (GetFileType:
@@ -12148,73 +12155,117 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
 
 ### Installing gala onto a disk
 
-`gala setup <disk> --erase [--from <release.tar>]` (user/gala's module
-`setup`, over the `setup` library; ROADMAP IN step 4) installs gala onto
-`\\.\PhysicalDrive<disk>`, run as an administrator:
+gala installs itself through two front ends over one library (ROADMAP
+IN step 4): `gala setup <disk> --erase [--from <release.tar>]` (user/gala's
+module `setup`, the command line) and `installer.exe` (user/installer,
+`C:\gala\installer.exe`, a window on gala's user32 as taskmgr's is). The
+steps are the `setup` library's (`setup::install`), once; a front end
+asks its questions and shows the reports. Both run as an administrator,
+as `\\.\PhysicalDrive<n>` needs.
 
-- It reads a release tar (by default `C:\gala\release.tar`): the
-  release tree `cargo xtask release-tree` makes (kernel, system DLLs,
-  Limine, the sealed config with the command line `net=dhcp`, the
-  manifest), as ustar (`setup::tar`: checksums checked, regular files).
-  A release is one machine's: x86-64's holds `EFI/BOOT/BOOTX64.EFI`,
-  aarch64's (`release-tree --arch aarch64`) the aarch64 kernel, the
-  DLLs' ARM64 builds, `EFI/BOOT/BOOTAA64.EFI` (UEFI's removable-media
-  name there) and `net=dhcp display=virtio` (QEMU `virt`'s firmware
-  gives no framebuffer). `gala setup` copies whichever it is given, as
-  it is: the image's own (`release_tar`) is its machine's.
-- Through Windows' disk IOCTLs ("Disk"): IOCTL_DISK_CREATE_DISK (GPT, a
-  new disk GUID, 128 entries), IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI
-  system partition (256 MiB at 1 MiB) and gala's C: partition over the
-  rest of the usable range (whole MiB; at least 64 MiB, else refused
-  with the size needed), IOCTL_DISK_UPDATE_PROPERTIES.
-- The EFI system partition, opened as
-  `\\?\GLOBALROOT\Device\Harddisk<disk>\Partition1`, gets a FAT32
-  volume of the release's files (`setup::fat32`: Microsoft's FAT32
-  geometry, contiguous clusters, long names, a fixed date: the same
-  release makes the same volume), then both are flushed.
-- C: is not written: the first boot from the disk formats it. A machine
-  whose disk has gala's C: partition keeps C: without `persist` on its
-  command line (`persist::installed`, logged), as a release's has none.
-- Without `--erase` nothing is written. Each step is printed (`gala
-  setup: disk partitioned: ...`, `EFI system partition written: FAT32,
-  N files, M of T MiB`, `done: ...`). Exit codes: 0, 1 usage, 4 failed
-  (what failed printed), 6 needs an administrator, 7 cancelled.
-- **Its questions**: with no disk and a console on standard input,
-  `gala setup` asks instead of failing with its usage. It reads the
-  release first (so a missing one is said before anything is chosen),
-  lists `\\.\PhysicalDrive0` to 15 (size, `empty` or how many
-  partitions, from IOCTL_DISK_GET_LENGTH_INFO and
-  IOCTL_DISK_GET_DRIVE_LAYOUT_EX), asks for a disk's number, says what
-  will be erased and asks for ERASE typed out (any case); Enter alone
-  cancels either (exit 7, nothing written). A disk holding a partition of
-  gala's C: type is listed and refused: the machine may run from it (the
-  command with a disk number still takes it). It ends with `press Enter
-  to close.` and waits: it runs in a console window of its own, which
-  goes with it.
+- **The system** is behind `setup::install::Platform`: files, device
+  opens, DeviceIoControl, sector writes, flushes, GUIDs, and `note`.
+  `setup::win` is it on gala and Windows (kernel32); the host tests use a
+  machine in memory (`cargo test -p setup`: the steps' order, the IOCTLs
+  and the layout, the FAT32 read back, each failure's step and words).
+- **The steps** (`Step`, each reported as `Started` then `Done` or
+  `Failed`, with the disk, the Windows error and its words):
+  - `Release`: reads the release tar (by default `C:\gala\release.tar`:
+    the tree `cargo xtask release-tree` makes, as ustar, `setup::tar`:
+    checksums checked, regular files) and counts its files. A release
+    is one machine's: x86-64's holds `EFI/BOOT/BOOTX64.EFI`, aarch64's
+    (`release-tree --arch aarch64`) the aarch64 kernel, the DLLs' ARM64
+    builds, `EFI/BOOT/BOOTAA64.EFI` (UEFI's removable-media name there)
+    and `net=dhcp display=virtio` (QEMU `virt`'s firmware gives no
+    framebuffer). It is copied as it is: the image's own
+    (`release_tar`) is its machine's.
+  - `Partition`: IOCTL_DISK_GET_LENGTH_INFO, then
+    IOCTL_DISK_CREATE_DISK (GPT, a new disk GUID, 128 entries),
+    IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI system partition (256 MiB
+    at 1 MiB) and gala's C: partition over the rest of the usable range
+    (`Plan`: whole MiB; at least 64 MiB, else refused with the size
+    needed), IOCTL_DISK_UPDATE_PROPERTIES.
+  - `Esp`: the EFI system partition, opened as
+    `\\?\GLOBALROOT\Device\Harddisk<disk>\Partition1`, gets a FAT32
+    volume of the release's files (`setup::fat32`: Microsoft's FAT32
+    geometry, contiguous clusters, long names, a fixed date: the same
+    release makes the same volume), flushed.
+  - `Flush`: the disk flushed. `Done`: what the disk now is.
+  - Not install steps, reported the same way as `Noted`: `Disks` (a
+    disk listed for a choice), `Confirm` (its erasure asked),
+    `Cancelled`.
+  A failure stops at its step (`Failure`: the step, the exit code, the
+  error, the words). C: is not written: the first boot from the disk
+  formats it. A machine whose disk has gala's C: partition keeps C:
+  without `persist` on its command line (`persist::installed`, logged),
+  as a release's has none.
+- **Every step is said to the kernel** (`Platform::note`;
+  `setup::win` through GalaDesktopAction's ACTION_SETUP_STEP,
+  `nt::action`, looked up at run time so that on Windows the steps stay
+  the front end's): a `setup: pid N: <step> <state>[ (disk D)][ (error
+  E)]: <words>` line and a `setup` event (OBSERVABILITY "Event
+  stream"), whichever front end drove it. The library reports to the
+  front end and to the kernel from the same call, so neither can say a
+  step the other did not.
+- **The disks** (`setup::disks`): `\\.\PhysicalDrive0` to 15, each with
+  its size (IOCTL_DISK_GET_LENGTH_INFO), its model
+  (IOCTL_STORAGE_QUERY_PROPERTY's StorageDeviceProperty: vendor and
+  product; "Disk" below) and what is on it (IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
+  `empty`, how many partitions, or gala's C:). A disk holding a partition
+  of gala's C: type is listed and not offered: the machine may run from
+  it (`gala setup <disk> --erase` still takes it).
+- **The window** (installer.exe; its pages are the crate's library,
+  `installer::Model`, host-tested with `cargo test -p installer`): the
+  disks (Up and Down among those offered, Enter or Next, Esc or Cancel:
+  exit 7), the confirmation that names the disk, its size and model and
+  says it will be erased, all of it (ERASE typed, any case, enables
+  "Erase and install"; Esc or Back), the progress (each step pending,
+  running, done or failed with its words; the install runs on a thread
+  of its own and posts each report to the window), then the done page
+  or the failed one with the failure's words; Enter or Close ends it
+  with the exit code. Closing the window while it installs does
+  nothing: the disk would be neither what it was nor gala's. The window
+  is at (320, 140), its client 640 x 440 (the screen checks press keys
+  and read pixels there).
+- **The command**: without `--erase` nothing is written. Each step is
+  printed as it ends (`gala setup: disk partitioned: ...`, `EFI system
+  partition written: FAT32, N files, M of T MiB`, `disk flushed`,
+  `done: ...`). With no disk and a console on standard input it asks
+  instead (the release read first, so a missing one is said before
+  anything is chosen; the disks listed; a disk's number; ERASE typed
+  out; Enter alone cancels either) and ends with `press Enter to
+  close.`.
+- Exit codes, both front ends: 0, 1 usage (the command), 4 failed, 6
+  needs an administrator, 7 cancelled.
 - **From the desktop** (ROADMAP IN step 4b): the start menu's "Install
   gala" tile (`desktop::INSTALL_GALA`), whose path is
   `C:\gala\release.tar`, so it is listed only on an image that carries
   a release (`installer_modules`: every downloadable image, of either
   machine).
-  `action::install_gala` asks UAC for `gala.exe setup` with the boot
-  user's full token (`nt::elevate`; SECURITY "Elevation"); on Yes it
-  runs elevated in a console window, as an administrator may open the
-  raw disks. A boot user who is elevated already (`as=system`) gets it
-  without a prompt.
-- Tests: `install_from_menu` (the boot user, from the keyboard alone:
-  Win, "install gala", Enter, Y at UAC's prompt, disk 0, ERASE; the
-  disk then holds a GPT whose first partition is the EFI system
-  partition); `install_to_disk` (the first boot, from its own CD image as
-  SYSTEM, runs it on an empty 512 MiB disk with xtask's release tar,
-  `INSTALL_RELEASE_TAR`; the last boot is from the disk alone, ends on
-  the desktop with C: in partition 2, and the start menu answers);
-  `arm_install_to_disk`, its ARM64 twin, the same on QEMU `virt` with
-  aarch64's release (`INSTALL_RELEASE_TAR_AARCH64`), its last boot from
-  the disk's `EFI/BOOT/BOOTAA64.EFI`.
+  `action::install_gala` asks UAC for `C:\gala\installer.exe` with the
+  boot user's full token (`nt::elevate`; SECURITY "Elevation"); on Yes
+  the window opens elevated. A boot user who is elevated already
+  (`as=system`) gets it without a prompt.
+- Tests: `install_gui` (the first boot, from its own CD image, runs
+  installer.exe as SYSTEM on the console's desktop through
+  `consolerun.exe` on an empty 512 MiB disk; its screen check,
+  `INSTALLER_SCREEN` in xtask's `EARLIER_SCREEN`, chooses disk 0, types
+  ERASE and closes the done page, every step's `setup:` line checked;
+  the last boot is from the disk alone and ends on the desktop with C:
+  in partition 2); `install_from_menu` (the boot user, from the keyboard
+  alone: Win, "install gala", Enter, Y at UAC's prompt, then the same
+  pages; the `setup` events checked; the disk then holds a GPT whose
+  first partition is the EFI system partition); `install_to_disk` (the
+  command, `gala setup 0 --erase`, then the boot from the disk) and its
+  ARM64 twin `arm_install_to_disk` (the same on QEMU `virt` with
+  aarch64's release, `INSTALL_RELEASE_TAR_AARCH64`, its last boot from
+  the disk's `EFI/BOOT/BOOTAA64.EFI`).
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
-- Limits: the whole disk only (no free-space install), questions in a
-  console window rather than a graphical installer.
+- Limits: the whole disk only (no free-space install), one disk the
+  kernel drives (`\\.\PhysicalDrive0`: an installer booted from a USB
+  stick sees the machine's disk as disk 0 only while the stick is not a
+  disk gala drives), no answer file for unattended runs.
 
 ### C: kept on the disk
 

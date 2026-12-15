@@ -861,10 +861,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rtl_test", "kernel32.dll", "Windows/System32"),
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
     ("install_to_disk", "target/install/release.tar", "gala"),
+    ("install_gui", "target/install/release.tar", "gala"),
     // IN step 4b: the start menu's "Install gala" (its tile is there when
-    // the release is), gala setup's questions in a console window.
+    // the release is), the graphical installer.
     ("install_from_menu", "target/install/release.tar", "gala"),
-    ("install_from_menu", "user/bin/conhost.exe", "Windows/System32"),
     ("disk_test", "ntdll.dll", "Windows/System32"),
     ("disk_test", "kernel32.dll", "Windows/System32"),
     ("disk_test", "advapi32.dll", "Windows/System32"),
@@ -4035,6 +4035,7 @@ const USER_PROGRAMS: &[&str] = &[
     "taskmgr",
     "taskmgr_test",
     "taskstats_test",
+    "installer",
     "explorer",
     "explorer_test",
     "conpty_test",
@@ -4206,8 +4207,9 @@ const USER_PROGRAMS_ARM64: &[&str] = &["hello", "crash"];
 
 /// The system's own programs every ARM64 image ships, as every x64 image
 /// ships every USER_PROGRAMS one: gala.exe (`C:\gala\gala.exe`, which the
-/// start menu and the tray's actions run).
-const ARM64_SYSTEM_PROGRAMS: &[&str] = &["gala"];
+/// start menu and the tray's actions run) and installer.exe (the start
+/// menu's "Install gala", `action::install_gala`).
+const ARM64_SYSTEM_PROGRAMS: &[&str] = &["gala", "installer"];
 
 /// Where the build puts the ARM64 build of test program `program`.
 fn built_program_arm64(program: &str) -> PathBuf {
@@ -4974,8 +4976,10 @@ fn unit_tests() -> Result {
     // `gala install`'s package manager (manifests, zip, the install
     // transaction; ROADMAP PK).
     run_cmd(cargo().args(["test", "--package", "galapkg"]))?;
-    // The installer's FAT32 and tar (ROADMAP IN step 4).
+    // The installer's steps, disks, FAT32 and tar, and its window's pages
+    // (ROADMAP IN step 4).
     run_cmd(cargo().args(["test", "--package", "setup"]))?;
+    run_cmd(cargo().args(["test", "--package", "installer", "--lib"]))?;
     // The XML reader galapkg and msxml6.dll share.
     run_cmd(cargo().args(["test", "--package", "gala_xml"]))?;
     // The lock gala's DLLs change their own tables under: what it does
@@ -6501,6 +6505,21 @@ enum Boot {
 /// must not hold).
 const EVENT_EXPECT: &[(&str, &[&str])] = &[
     (
+        // The installer's steps (ACTION_SETUP_STEP): the disk listed, the
+        // confirmation, each install step done, the end.
+        "install_from_menu",
+        &[
+            r#""ev":"setup","pid":"#,
+            r#""step":"disks","state":"noted","disk":0,"error":0,"text":"disk 0: 512 MiB, Virtio"#,
+            r#""step":"confirm","state":"noted","disk":0,"#,
+            r#""step":"release","state":"done","disk":-1,"#,
+            r#""step":"partition","state":"done","disk":0,"#,
+            r#""step":"esp","state":"done","disk":0,"#,
+            r#""step":"flush","state":"done","disk":0,"#,
+            r#""step":"done","state":"done","disk":0,"#,
+        ],
+    ),
+    (
         // A USB adapter unplugged and plugged in again: the controller's
         // `usb` events and the stack's `net` ones (the card gone with its
         // lease, the next adapter adopted and leased).
@@ -6914,6 +6933,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
     "boot_from_disk",
     "install_to_disk",
+    "install_gui",
     // A framebuffer to show the installer's windows (XTASK_SHOTS).
     "office_install_gui",
     // A framebuffer for Word's and Excel's windows (XTASK_SHOTS).
@@ -10939,28 +10959,48 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // IN step 4: the graphical installer. The first boot (from a CD,
+        // an empty 512 MiB disk) runs installer.exe as SYSTEM on the
+        // console's desktop (consolerun: as=system alone is session 0,
+        // which nothing shows), whose
+        // window the earlier boot's screen check drives from the
+        // keyboard (EARLIER_SCREEN: the disk chosen, ERASE typed, the
+        // progress, the done page closed); the last boot is from the
+        // disk alone and ends on the desktop with C: in partition 2, as
+        // install_to_disk's.
+        name: "install_gui",
+        cmdline: "qemu_exit as=system events=setup run=consolerun.exe args=C:\\gala\\installer.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "persist: C: is partition 2 of the disk (LBA 526336",
+            "persist: formatted the disk",
+            "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // IN step 4b: installing from the desktop, as a downloaded image
         // is used: the boot user opens the start menu, types "install
         // gala" and Enter (its tile is there because the image carries
-        // the release), says yes to UAC's prompt (Y), and answers gala
-        // setup's questions in its console window (disk 0, ERASE), all
-        // from the keyboard (SCREEN_SCENARIOS). The disk then holds a
-        // GPT whose first partition is the EFI system partition
-        // (DISK_SCENARIOS); booting from it is install_to_disk's.
+        // the release), says yes to UAC's prompt (Y), and goes through
+        // the graphical installer's pages (installer.exe, elevated: disk
+        // 0, ERASE), all from the keyboard (SCREEN_SCENARIOS; each step
+        // a `setup` event, EVENT_EXPECT). The disk then holds a GPT whose
+        // first partition is the EFI system partition (DISK_SCENARIOS);
+        // booting from it is install_gui's and install_to_disk's.
         name: "install_from_menu",
-        cmdline: "run=hello.exe",
+        cmdline: "events=setup run=hello.exe",
         exit_status: XTASK_STOPS,
         expect: &[
-            "desktop: start menu: Install gala asks UAC for C:\\gala\\gala.exe setup",
-            "elevate: request 1: C:\\gala\\gala.exe for the start menu on session 1: asking the user",
+            "desktop: start menu: Install gala asks UAC for C:\\gala\\installer.exe",
+            "elevate: request 1: C:\\gala\\installer.exe for the start menu on session 1: asking the user",
             "elevate: request 1: the consent prompt is up on session 1",
-            "elevate: request 1: C:\\gala\\gala.exe allowed by the user (a key, after",
-            "starts elevated once its console window is ready",
+            "elevate: request 1: C:\\gala\\installer.exe allowed by the user (a key, after",
             ", elevated token",
-            "gala setup: release C:\\gala\\release.tar: ",
-            "  disk 0: 512 MiB, empty",
-            "gala setup: disk 0 (512 MiB) will be erased, all of it",
-            "gala setup: done: disk 0 boots gala",
+            ": disks noted (disk 0): disk 0: 512 MiB, Virtio Block Device, empty",
+            ": confirm noted (disk 0): disk 0 (512 MiB, Virtio Block Device) will be erased",
+            ": release done: release C:\\gala\\release.tar: ",
+            ": done done (disk 0): done: disk 0 boots gala",
             "xtask: screen ok",
         ],
     },
@@ -18021,6 +18061,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
 const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     // gala setup (gala.exe and what it loads).
     "install_to_disk",
+    "install_gui",
     "install_from_menu",
     "office_install",
     "office_install_gui",
@@ -19046,6 +19087,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("uac_manifest_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
+    ("install_gui", "a disk, two boots and the installer's window on a screen"),
     ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
     ("tray_test", "needs a screen (the notification area is on the taskbar)"),
@@ -23171,6 +23213,53 @@ const TASKSTATS_SCREEN: ScreenCheck = ScreenCheck {
 /// aims at what an earlier key in the same step changed".
 const TASKMGR_FILTERED: PixelCheck = PixelCheck::Most(310, 300, 800, 260, 0xfbfbfb, 99);
 
+/// Screen checks for a disk scenario's earlier boots (DiskScenario's
+/// `earlier_boots`, each of them), where the judged boot has its own in
+/// SCREEN_SCENARIOS: a first boot that installs through a window.
+const EARLIER_SCREEN: &[(&str, ScreenCheck)] = &[("install_gui", INSTALLER_SCREEN)];
+
+/// installer.exe's window (user/installer), from the keyboard, as a
+/// person installs: its client area, 640 x 440, is at (321, 173) (the
+/// window at (320, 140), shasha's 1-pixel outline and 32-row caption).
+/// The disk list with disk 0 selected (its row from client y 110) and
+/// Next (the accent button at client (496, 384)); Enter; the confirmation
+/// (its warning in red), ERASE typed, Enter; the progress, then the done
+/// page (its green mark), Enter closes it and the program ends (exit 0:
+/// the boot's qemu_exit).
+const INSTALLER_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "shown window 'Install gala' by installer.exe",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(345, 193, 160, 28, 0x1b1b1b), // "Install gala"
+                PixelCheck::AnyIn(360, 288, 200, 28, 0xcce4f7), // disk 0, selected
+                PixelCheck::AnyIn(830, 562, 90, 20, 0x005fb8),  // Next
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey ret"],
+            pixels: &[PixelCheck::AnyIn(345, 245, 400, 40, 0xc42b1c)], // the warning
+        },
+        ScreenStep {
+            after: ": confirm noted (disk 0)",
+            input: typed!("e", "r", "a", "s", "e"),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: ": done done (disk 0): done: disk 0 boots gala",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(345, 241, 40, 40, 0x0f7b0f), // the done page's mark
+                PixelCheck::AnyIn(830, 562, 90, 20, 0x005fb8), // Close
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
+    ],
+};
+
 /// desktop_at_boot's screen: the desktop with no window, the start button
 /// alone in the taskbar's middle (640, 776), the pointer at the screen's
 /// (640, 400). The Windows key opens the start menu, Esc closes it, and a
@@ -24001,11 +24090,13 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("wasm_cmd", CMD_PROMPT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
+    ("install_gui", DESKTOP_AT_BOOT_SCREEN),
     (
         // The start menu's "Install gala" (see the scenario): Win, typing
         // in the menu's search, Enter; UAC's prompt (its band, as in
-        // uac_consent_yes) answered Y; gala setup's two questions; Enter
-        // to close its window.
+        // uac_consent_yes) answered Y; the installer's pages as
+        // INSTALLER_SCREEN goes through them (Enter on disk 0, ERASE and
+        // Enter, Enter on the done page to close it).
         "install_from_menu",
         ScreenCheck {
             marker: "desktop: session 1 is live",
@@ -24026,17 +24117,22 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                     pixels: &[PixelCheck::At(412 + 228, 269 + 6, 0xf9c74f)],
                 },
                 ScreenStep { after: "", input: &["sendkey y"], pixels: &[] },
-                ScreenStep { after: "  disk 0: 512 MiB, empty", input: typed!("0"), pixels: &[] },
                 ScreenStep {
-                    after: "will be erased, all of it",
+                    after: "shown window 'Install gala' by installer.exe",
+                    input: &["sendkey ret"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: ": confirm noted (disk 0)",
                     input: typed!("e", "r", "a", "s", "e"),
                     pixels: &[],
                 },
                 ScreenStep {
-                    after: "gala setup: done: disk 0 boots gala",
-                    input: &["sendkey ret"],
-                    pixels: &[],
+                    after: ": done done (disk 0): done: disk 0 boots gala",
+                    input: &[],
+                    pixels: &[PixelCheck::AnyIn(345, 241, 40, 40, 0x0f7b0f)], // done
                 },
+                ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
             ],
         },
     ),
@@ -26189,6 +26285,28 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // Empty: installer.exe lays it out in the first boot, its window
+        // driven by EARLIER_SCREEN; each step is the kernel's `setup:`
+        // line (ACTION_SETUP_STEP).
+        name: "install_gui",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            ": disks noted (disk 0): disk 0: 512 MiB, Virtio Block Device, empty",
+            ": confirm noted (disk 0): disk 0 (512 MiB, Virtio Block Device) will be erased",
+            ": release done: release C:\\gala\\release.tar: ",
+            ": partition done (disk 0): disk partitioned: EFI system partition 256 MiB",
+            ": esp done (disk 0): EFI system partition written: FAT32",
+            ": flush done (disk 0): disk flushed",
+            ": done done (disk 0): done: disk 0 boots gala",
+            "xtask: screen ok",
+            "exited with status 0x00000000",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // Made by `boot_disk` from the scenario's image (setup is not used).
         name: "boot_from_disk",
         size: BOOT_DISK_SIZE,
@@ -26406,7 +26524,7 @@ fn partition_test_check(image: &[u8]) -> Result {
 /// `install_to_disk`'s by `gala setup` in its first boot (from its own
 /// CD image, `earlier-install_to_disk`).
 /// Their ARM64 twins too (`arm_install_to_disk`: `boots_from_disk`).
-const DISK_BOOT_SCENARIOS: &[&str] = &["boot_from_disk", "install_to_disk"];
+const DISK_BOOT_SCENARIOS: &[&str] = &["boot_from_disk", "install_to_disk", "install_gui"];
 
 /// Whether scenario `name` (or the x64 scenario it is a twin of) is one
 /// of DISK_BOOT_SCENARIOS.
@@ -26930,9 +27048,10 @@ fn boot_earlier(
     timeout: Duration,
     disk: &Path,
 ) -> Result {
+    let screen = EARLIER_SCREEN.iter().find(|(n, _)| *n == d.name).map(|(_, c)| c);
     for (n, expect) in d.earlier_boots.iter().enumerate() {
         let (status, serial, _) =
-            run_vm(image, boot, timeout, None, false, Some(disk), None, None)?;
+            run_vm(image, boot, timeout, None, false, Some(disk), screen, None)?;
         let kept = iso.with_extension(format!("boot{}.serial.log", n + 1));
         let _ = fs::write(&kept, &serial);
         let missing: Vec<&str> = expect.iter().copied().filter(|e| !serial.contains(e)).collect();

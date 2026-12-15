@@ -14,6 +14,12 @@
 //!   with ERROR_INSUFFICIENT_BUFFER. IOCTL_DISK_GET_DRIVE_GEOMETRY_EX:
 //!   the same geometry and the disk size. An IOCTL the disk does not know
 //!   fails with ERROR_INVALID_FUNCTION.
+//! - IOCTL_STORAGE_QUERY_PROPERTY's StorageDeviceProperty (what
+//!   installers list a disk's model by): a buffer for the header alone
+//!   gets Version (40: sizeof(STORAGE_DEVICE_DESCRIPTOR)) and the Size
+//!   the whole needs; the whole is a fixed, non-removable direct-access
+//!   device whose ProductIdOffset points past the fixed part at a
+//!   NUL-terminated printable string inside Size.
 //! - Reads and writes move the file pointer (SetFilePointerEx): sector 1
 //!   holds xtask's text; a write of sector 2 reads back; a read of 64 KiB
 //!   spans sectors; transfers that are not whole sectors, or at an offset
@@ -125,6 +131,7 @@ const FILE_CURRENT: u32 = 1;
 const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0000;
 const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00a0;
 const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405c;
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002d_1400;
 const FIXED_MEDIA: u32 = 12;
 
 const ERROR_INVALID_FUNCTION: u64 = 1;
@@ -252,6 +259,30 @@ fn ioctls(c: &mut Checks, disk: Handle) -> Result<(), u32> {
         c.ok(n >= 32, n.into())?;
         check_geometry(c, &buf)?;
         c.eq(u64_at(&buf, 24), DISK_SIZE)?;
+
+        // STORAGE_PROPERTY_QUERY { StorageDeviceProperty, standard query }.
+        let query = [0u8; 12];
+        let q = query.as_ptr().cast();
+        buf = [0; 256];
+        let ok = DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, q, 12, p, 8, &mut n, none);
+        c.ok(ok != 0, last_error())?;
+        c.eq(n.into(), 8)?;
+        c.eq(u32_at(&buf, 0).into(), 40)?;
+        let size = u32_at(&buf, 4) as usize;
+        c.ok((42..=256).contains(&size), size as u64)?;
+        buf = [0; 256];
+        let ok = DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, q, 12, p, 256, &mut n, none);
+        c.ok(ok != 0, last_error())?;
+        c.eq(n.into(), size as u64)?;
+        c.eq(buf[8].into(), 0)?; // DeviceType: DIRECT_ACCESS_DEVICE
+        c.eq(buf[10].into(), 0)?; // RemovableMedia
+        let product = u32_at(&buf, 16) as usize;
+        c.ok((40..size).contains(&product), product as u64)?;
+        // The product string: printable bytes, then a NUL, inside Size.
+        let text = buf.iter().take(size).skip(product);
+        let end = text.clone().position(|&b| b == 0).unwrap_or(size);
+        c.ok(end > 0 && end < size - product, end as u64)?;
+        c.ok(text.take(end).all(|&b| (0x20..0x7f).contains(&b)), end as u64)?;
 
         // Function 0xfff of the disk's device type, which it does not have.
         let ok = DeviceIoControl(disk, 0x0007_3ffc, null, 0, p, 256, &mut n, none);

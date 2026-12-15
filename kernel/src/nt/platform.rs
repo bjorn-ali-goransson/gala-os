@@ -633,6 +633,13 @@ pub fn disk_traffic() -> (u64, u64, bool) {
     )
 }
 
+/// The disk's bus (STORAGE_BUS_TYPE) and model, as its driver found them
+/// (None: no disk the kernel drives, as in gala-um).
+#[inline]
+pub fn disk_identity() -> Option<(u32, crate::disk::hw::Text<40>)> {
+    crate::disk::identity()
+}
+
 #[inline]
 pub fn disk_sectors() -> u64 {
     <P as Storage>::disk_sectors()
