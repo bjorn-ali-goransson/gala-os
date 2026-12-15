@@ -74,7 +74,7 @@ fn per_cluster(sectors: u64) -> u32 {
 
 /// Whether `name` is its own upper-case 8.3 short name (no long name
 /// needed): the 11-byte form if so.
-fn short_of(name: &str) -> Option<[u8; 11]> {
+pub(crate) fn short_of(name: &str) -> Option<[u8; 11]> {
     let ok =
         |c: u8| c.is_ascii_uppercase() || c.is_ascii_digit() || b"!#$%&'()-@^_`{}~".contains(&c);
     let (base, ext) = match name.rsplit_once('.') {
@@ -94,23 +94,23 @@ fn short_of(name: &str) -> Option<[u8; 11]> {
     Some(s)
 }
 
-fn long_entries(name: &str) -> usize {
+pub(crate) fn long_entries(name: &str) -> usize {
     if short_of(name).is_some() { 0 } else { name.encode_utf16().count().div_ceil(13) }
 }
 
-fn checksum(short: &[u8; 11]) -> u8 {
+pub(crate) fn checksum(short: &[u8; 11]) -> u8 {
     short.iter().fold(0u8, |s, &b| ((s & 1) << 7).wrapping_add(s >> 1).wrapping_add(b))
 }
 
-fn put16(b: &mut [u8], at: usize, v: u16) {
+pub(crate) fn put16(b: &mut [u8], at: usize, v: u16) {
     b[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put32(b: &mut [u8], at: usize, v: u32) {
+pub(crate) fn put32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn short_entry(e: &mut [u8], name: &[u8; 11], dir: bool, cluster: u32, size: u32) {
+pub(crate) fn short_entry(e: &mut [u8], name: &[u8; 11], dir: bool, cluster: u32, size: u32) {
     e[..11].copy_from_slice(name);
     e[11] = if dir { 0x10 } else { 0x20 };
     put16(e, 16, DATE);
@@ -119,6 +119,44 @@ fn short_entry(e: &mut [u8], name: &[u8; 11], dir: bool, cluster: u32, size: u32
     put16(e, 24, DATE);
     put16(e, 26, cluster as u16);
     put32(e, 28, size);
+}
+
+/// Writes `name`'s directory entries at the start of `buf`: its long-name
+/// entries (none when `name` is its own short name, `long_entries`), then
+/// the short entry `short` (a directory or a file of `size` bytes from
+/// `cluster`). Returns the bytes written.
+pub(crate) fn name_entries(
+    buf: &mut [u8],
+    name: &str,
+    short: &[u8; 11],
+    dir: bool,
+    cluster: u32,
+    size: u32,
+) -> usize {
+    let n = long_entries(name);
+    let sum = checksum(short);
+    let mut e = 0;
+    for k in (0..n).rev() {
+        let entry = &mut buf[e..e + 32];
+        entry.fill(0);
+        entry[0] = (k as u8 + 1) | if k + 1 == n { 0x40 } else { 0 };
+        entry[11] = 0x0f;
+        entry[13] = sum;
+        for j in 0..13 {
+            let i = k * 13 + j;
+            let unit = match name.encode_utf16().nth(i) {
+                Some(u) => u,
+                None if i == name.encode_utf16().count() => 0,
+                None => 0xffff,
+            };
+            let off = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30][j];
+            put16(entry, off, unit);
+        }
+        e += 32;
+    }
+    buf[e..e + 32].fill(0);
+    short_entry(&mut buf[e..e + 32], short, dir, cluster, size);
+    e + 32
 }
 
 /// Writes a FAT32 volume holding `files` (`/`-separated paths, their
@@ -329,35 +367,15 @@ pub fn write<E>(
                             s
                         }
                     };
-                    let units: Vec<u16> = child.name.encode_utf16().collect();
-                    let n = long_entries(&child.name);
-                    let sum = checksum(&short);
-                    for k in (0..n).rev() {
-                        let entry = &mut buf[e..e + 32];
-                        entry[0] = (k as u8 + 1) | if k + 1 == n { 0x40 } else { 0 };
-                        entry[11] = 0x0f;
-                        entry[13] = sum;
-                        for j in 0..13 {
-                            let i = k * 13 + j;
-                            let unit = match i.cmp(&units.len()) {
-                                core::cmp::Ordering::Less => units[i],
-                                core::cmp::Ordering::Equal => 0,
-                                core::cmp::Ordering::Greater => 0xffff,
-                            };
-                            let off = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30][j];
-                            put16(entry, off, unit);
-                        }
-                        e += 32;
-                    }
                     let size = child.file.map_or(0, |f| files[f].1.len() as u32);
-                    short_entry(
-                        &mut buf[e..e + 32],
+                    e += name_entries(
+                        &mut buf[e..],
+                        &child.name,
                         &short,
                         child.file.is_none(),
                         child.first,
                         size,
                     );
-                    e += 32;
                 }
             }
         }
@@ -367,7 +385,7 @@ pub fn write<E>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::string::ToString;
@@ -375,7 +393,7 @@ mod tests {
 
     /// A reader of what `write` makes, from the specification (apart
     /// from the writer): files by their long (or short) names.
-    fn read(image: &[u8]) -> BTreeMap<std::string::String, Vec<u8>> {
+    pub(crate) fn read(image: &[u8]) -> BTreeMap<std::string::String, Vec<u8>> {
         let u16_at = |at: usize| u16::from_le_bytes([image[at], image[at + 1]]);
         let u32_at = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
         let spc = image[13] as usize;

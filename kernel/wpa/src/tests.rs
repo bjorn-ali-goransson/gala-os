@@ -170,6 +170,13 @@ fn rfc4493_cmac() {
     assert_eq!(aes_cmac(&k, &m[..16]), hex::<16>("070a16b46b4d4144f79bdd9dd04a287c"));
     assert_eq!(aes_cmac(&k, &m[..40]), hex::<16>("dfa66747de9ae63030ca32611497c827"));
     assert_eq!(aes_cmac(&k, &m), hex::<16>("51f0bebf7e3b9d92fc49741779363cfe"));
+    // The same messages in parts (BIP's AAD, body and zeroed MIC), split
+    // on and off block boundaries.
+    assert_eq!(aes_cmac_parts(&k, &[]), hex::<16>("bb1d6929e95937287fa37d129b756746"));
+    assert_eq!(aes_cmac_parts(&k, &[&[], &m[..16], &[]]), aes_cmac(&k, &m[..16]));
+    assert_eq!(aes_cmac_parts(&k, &[&m[..20], &m[20..33], &m[33..40]]), aes_cmac(&k, &m[..40]));
+    assert_eq!(aes_cmac_parts(&k, &[&m[..16], &m[16..48], &m[48..]]), aes_cmac(&k, &m));
+    assert_eq!(aes_cmac_parts(&k, &[&m[..1], &m[1..63], &m[63..]]), aes_cmac(&k, &m));
 }
 
 // ---- RFC 3610 section 8: CCM, packet vector #1 (M = 8, L = 2). ----
@@ -351,7 +358,140 @@ fn ccmp_qos_four_address_round_trip() {
     f[1] &= !0x40;
     assert_eq!(ccmp::decrypt(&tk, &f[..n], &mut back), Err(ccmp::CcmpError::NotProtected));
     let mut f = out;
-    f[0] = 0x80; // a Beacon
-    assert_eq!(ccmp::decrypt(&tk, &f[..n], &mut back), Err(ccmp::CcmpError::NotData));
+    f[0] = 0xd4; // an Ack: neither data nor management
+    assert_eq!(ccmp::decrypt(&tk, &f[..n], &mut back), Err(ccmp::CcmpError::FrameType));
     assert_eq!(ccmp::decrypt(&tk, &out[..40], &mut back), Err(ccmp::CcmpError::Short));
+}
+
+// ---- CCMP's receive replay counters (12.5.3.4.4): no published vector;
+// frames this crate encrypts, checked against the rule "a PN not larger
+// than the counter of its key and TID is refused". ----
+
+/// A QoS data frame's header with this TID, or a non-QoS data frame's.
+fn data_header(tid: Option<u8>) -> ([u8; 26], usize) {
+    let mut h = [0u8; 26];
+    h[0] = if tid.is_some() { 0x88 } else { 0x08 };
+    h[1] = 0x02; // FromDS
+    for (i, b) in h[4..22].iter_mut().enumerate() {
+        *b = 0x10 + i as u8;
+    }
+    match tid {
+        Some(t) => {
+            h[24] = t;
+            (h, 26)
+        }
+        None => (h, 24),
+    }
+}
+
+fn protect(tk: &[u8; 16], tid: Option<u8>, pn: u64) -> ([u8; 64], usize) {
+    let (h, hl) = data_header(tid);
+    let mut out = [0u8; 64];
+    let n = ccmp::encrypt(tk, &h[..hl], pn, 0, b"replay me", &mut out).unwrap();
+    (out, n)
+}
+
+#[test]
+fn ccmp_replay_counters() {
+    let tk = [0x24u8; 16];
+    let mut rx = ccmp::ReplayCounters::new();
+    let mut back = [0u8; 64];
+    let mut take = |rx: &mut ccmp::ReplayCounters, tid, pn| {
+        let (f, n) = protect(&tk, tid, pn);
+        ccmp::decrypt_checked(&tk, rx, &f[..n], &mut back)
+    };
+    // A PTK's counters start at 0: PN 0 is refused, PN 1 is the first.
+    assert_eq!(take(&mut rx, Some(0), 0), Err(ccmp::CcmpError::Replay { pn: 0, last: 0 }));
+    let d = take(&mut rx, Some(0), 1).unwrap();
+    assert_eq!((d.pn, d.tid), (1, Some(0)));
+    take(&mut rx, Some(0), 5).unwrap();
+    // The same PN again, or a smaller one: refused.
+    assert_eq!(take(&mut rx, Some(0), 5), Err(ccmp::CcmpError::Replay { pn: 5, last: 5 }));
+    assert_eq!(take(&mut rx, Some(0), 3), Err(ccmp::CcmpError::Replay { pn: 3, last: 5 }));
+    // Another TID has a counter of its own; so do non-QoS frames.
+    take(&mut rx, Some(6), 3).unwrap();
+    assert_eq!(rx.last(Some(6)), 3);
+    assert_eq!(rx.last(Some(0)), 5);
+    let d = take(&mut rx, None, 2).unwrap();
+    assert_eq!(d.tid, None);
+    assert_eq!(rx.last(None), 2);
+    // A gap is fine: the counter is the largest PN taken.
+    take(&mut rx, Some(0), 1000).unwrap();
+    assert_eq!(rx.last(Some(0)), 1000);
+    // The largest PN is taken; nothing after it.
+    take(&mut rx, Some(7), ccmp::MAX_PN).unwrap();
+    assert!(take(&mut rx, Some(7), ccmp::MAX_PN).is_err());
+}
+
+#[test]
+fn ccmp_replay_refusals_change_nothing() {
+    let tk = [0x24u8; 16];
+    let mut rx = ccmp::ReplayCounters::new();
+    // A forged frame (MIC failure) with a large PN does not move the
+    // counter: the genuine frames after it are still taken.
+    let (mut f, n) = protect(&tk, Some(2), 900);
+    f[n - 1] ^= 1;
+    let mut back = [0u8; 64];
+    assert_eq!(ccmp::decrypt_checked(&tk, &mut rx, &f[..n], &mut back), Err(ccmp::CcmpError::Mic));
+    assert_eq!(rx.last(Some(2)), 0);
+    let (f, n) = protect(&tk, Some(2), 10);
+    ccmp::decrypt_checked(&tk, &mut rx, &f[..n], &mut back).unwrap();
+    // A replay is refused before it is decrypted: nothing is written.
+    let mut back = [0xeeu8; 64];
+    assert_eq!(
+        ccmp::decrypt_checked(&tk, &mut rx, &f[..n], &mut back),
+        Err(ccmp::CcmpError::Replay { pn: 10, last: 10 })
+    );
+    assert_eq!(back, [0xee; 64]);
+}
+
+#[test]
+fn ccmp_replay_counters_from_key_rsc() {
+    // A GTK's counters start at its Key RSC: PN0 first, six octets
+    // (12.7.2); the frame at the RSC was sent before the key was given.
+    let gtk_rx = ccmp::ReplayCounters::from_rsc(&[0x05, 0x01, 0, 0, 0, 0, 0, 0]);
+    let tk = [0x33u8; 16];
+    let mut rx = gtk_rx.clone();
+    let mut back = [0u8; 64];
+    for tid in [None, Some(0), Some(15)] {
+        assert_eq!(rx.last(tid), 0x0105);
+        let (f, n) = protect(&tk, tid, 0x0105);
+        assert_eq!(
+            ccmp::decrypt_checked(&tk, &mut rx, &f[..n], &mut back),
+            Err(ccmp::CcmpError::Replay { pn: 0x0105, last: 0x0105 })
+        );
+        let (f, n) = protect(&tk, tid, 0x0106);
+        ccmp::decrypt_checked(&tk, &mut rx, &f[..n], &mut back).unwrap();
+    }
+}
+
+// ---- Key material zeroed (the crate's own invariant, no standard
+// vector). Reading a value's memory after its drop would take `unsafe`;
+// what is checked is that each key type has drop glue and that the wipe
+// the drop runs clears every key octet. ----
+
+#[test]
+fn keys_are_wiped() {
+    use zeroize::Zeroize;
+    assert!(core::mem::needs_drop::<Pmk>());
+    assert!(core::mem::needs_drop::<Ptk>());
+    assert!(core::mem::needs_drop::<Gtk>());
+    assert!(core::mem::needs_drop::<Igtk>());
+
+    let mut pmk = Pmk([0x5a; 32]);
+    pmk.zeroize();
+    assert_eq!(pmk.0, [0; 32]);
+
+    let mut ptk = Ptk { kck: [1; 16], kek: [2; 16], tk: [3; 16] };
+    ptk.zeroize();
+    assert_eq!((ptk.kck, ptk.kek, ptk.tk), ([0; 16], [0; 16], [0; 16]));
+
+    let mut gtk = Gtk { key: [9; 32], len: 16, key_id: 1, tx: false, rsc: [0; 8] };
+    gtk.zeroize();
+    assert_eq!(gtk.key, [0; 32]);
+    assert_eq!(gtk.key(), &[] as &[u8]);
+
+    let mut igtk = Igtk::new(4, [7; 16], [1, 0, 0, 0, 0, 0]);
+    igtk.zeroize();
+    assert_eq!(igtk.key(), &[0; 16]);
 }

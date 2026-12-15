@@ -1354,6 +1354,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "installer"
+version = "0.1.0"
+dependencies = [
+ "gala_heap",
+ "setup",
+]
+
+[[package]]
 name = "ioapc_test"
 version = "0.1.0"
 dependencies = [
@@ -1765,6 +1773,10 @@ version = "0.1.0"
 dependencies = [
  "ntrt",
 ]
+
+[[package]]
+name = "multi_nic_test"
+version = "0.1.0"
 
 [[package]]
 name = "ncrypt"
@@ -3876,8 +3888,10 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "hmac",
+ "p256",
  "sha1",
  "sha2",
+ "zeroize",
 ]
 
 [[package]]

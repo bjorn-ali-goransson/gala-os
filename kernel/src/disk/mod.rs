@@ -106,6 +106,14 @@ impl Backend {
 }
 
 static DISK: IrqMutex<Option<Backend>> = IrqMutex::new(None);
+/// What the disk says it is: its bus (STORAGE_BUS_TYPE: BUS_*) and its
+/// model (an NVMe controller's or ATA disk's own; virtio-blk has none,
+/// so its kind).
+static IDENTITY: IrqMutex<Option<(u32, hw::Text<40>)>> = IrqMutex::new(None);
+/// STORAGE_BUS_TYPE's BusTypeUnknown, BusTypeSata and BusTypeNvme.
+pub const BUS_UNKNOWN: u32 = 0;
+pub const BUS_SATA: u32 = 0x0b;
+pub const BUS_NVME: u32 = 0x11;
 /// Set while a request is on the device (it has one slot).
 static BUSY: AtomicBool = AtomicBool::new(false);
 static SECTORS: AtomicU64 = AtomicU64::new(0);
@@ -129,6 +137,11 @@ pub fn init() {
         };
         SECTORS.store(sectors, Ordering::Release);
         MAX_TRANSFER.store(dev.max_transfer() as u64, Ordering::Relaxed);
+        *IDENTITY.lock() = Some(match &dev {
+            Backend::Virtio(_) => (BUS_UNKNOWN, hw::Text::new(b"Virtio Block Device")),
+            Backend::Ahci(dev) => (BUS_SATA, dev.identity.model),
+            Backend::Nvme(dev) => (BUS_NVME, dev.identity.model),
+        });
         *DISK.lock() = Some(dev);
     }
 }
@@ -200,6 +213,11 @@ fn probe() -> Option<Backend> {
 /// The number of sectors (0 without a disk).
 pub fn sectors() -> u64 {
     SECTORS.load(Ordering::Acquire)
+}
+
+/// The disk's bus and model, if the machine has a disk.
+pub fn identity() -> Option<(u32, hw::Text<40>)> {
+    *IDENTITY.lock()
 }
 
 pub fn present() -> bool {

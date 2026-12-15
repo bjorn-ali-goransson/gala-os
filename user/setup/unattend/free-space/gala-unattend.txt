@@ -1,0 +1,6 @@
+# install_free_space_esp's answer file (gala's format: user/setup/src/answer.rs).
+# Disk 0, into its free space (its partitions and their data kept), a
+# restart after.
+disk = 0
+free-space = yes
+reboot = yes

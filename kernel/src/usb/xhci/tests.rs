@@ -1476,3 +1476,44 @@ fn transfers_ended_after_an_unplug_are_not_strays() {
     assert_eq!(poll(&mut x), []);
     assert_eq!((x.strays(), x.stats.errors, x.event_counts().1), (0, 0, 1));
 }
+
+/// Two adapters at once (ROADMAP WF layer 1): each listed with its own
+/// id, each frame read from and sent on the adapter named, and one
+/// unplugged leaves the other.
+#[test]
+fn two_adapters_are_driven_apart() {
+    let (mut x, bus) = start(std::vec![net(cdc::Model::Ecm), net(cdc::Model::Ncm).on(2)]);
+    let none =
+        Adapter { id: 0, port: 0, mac: [0; 6], model: cdc::Model::Ecm, link: false, used: false };
+    let mut states = [none; 4];
+    assert_eq!(x.net_states(&mut states), 2);
+    let (a, b) = (states[0], states[1]);
+    assert_ne!(a.id, b.id);
+    assert_eq!((a.port, a.model, b.port, b.model), (1, cdc::Model::Ecm, 2, cdc::Model::Ncm));
+    // No room: as many as fit.
+    assert_eq!(x.net_states(&mut states[..1]), 1);
+
+    let mut buf = [0u8; 2048];
+    let f = frame(80, 3);
+    bus.receive(2, &ntb(&[&f]));
+    assert_eq!(x.net_receive_on(Some(a.id), &mut buf), None);
+    assert_eq!(x.net_receive_on(Some(b.id), &mut buf).map(|n| buf[..n].to_vec()), Some(f));
+    let g = frame(70, 9);
+    bus.receive(1, &g);
+    assert_eq!(x.net_receive_on(Some(b.id), &mut buf), None);
+    assert_eq!(x.net_receive_on(Some(a.id), &mut buf).map(|n| buf[..n].to_vec()), Some(g));
+
+    let h = frame(60, 5);
+    assert!(x.net_send_on(Some(a.id), &h));
+    bus.device(1, |d| assert_eq!(d.sent, core::slice::from_ref(&h)));
+    bus.device(2, |d| assert!(d.sent.is_empty()));
+    // An id no adapter has: nothing sent.
+    assert!(!x.net_send_on(Some(99), &h));
+
+    bus.unplug(1);
+    settle(&mut x, |c| !c.is_empty());
+    assert_eq!(x.net_states(&mut states), 1);
+    assert_eq!(states[0].id, b.id);
+    assert!(!x.net_send_on(Some(a.id), &h));
+    assert!(x.net_send_on(Some(b.id), &h));
+}
