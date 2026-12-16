@@ -1,0 +1,6 @@
+# install_second_disk's answer file: the machine runs from disk 0 (gala's
+# C: is on it), so the one empty disk is the second; its erasure
+# confirmed, no restart.
+disk = only-empty
+erase = yes
+reboot = no

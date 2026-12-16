@@ -45,6 +45,7 @@ mod buf;
 mod calendar;
 // The code page tables the converters and GetStringTypeW work from.
 mod codepages;
+mod comm;
 mod console;
 // CONTEXT buffers and the XState functions (the architecture's layout).
 mod context;
@@ -566,7 +567,9 @@ pub extern "system" fn WriteFile(
         // SAFETY: the caller's output pointer.
         unsafe { *written = iosb[1] as u32 };
     }
-    if status != STATUS_SUCCESS {
+    // STATUS_TIMEOUT: a serial port's write timeouts ended it, with part
+    // written: a success (the count says how much).
+    if status != STATUS_SUCCESS && status != STATUS_TIMEOUT {
         return fail(status, FALSE);
     }
     if !buffer.is_null() && length > 0 {
@@ -1268,6 +1271,18 @@ fn nt_path(path: *const u16) -> Result<PathBuf, u32> {
         nt.push(&[u16::from(b'N'), u16::from(b'U'), u16::from(b'L')])?;
         return Ok(nt);
     }
+    // The DOS devices COM1 to COM9 (and `COM2:`), as the serial ports'
+    // \??\COM<n> (nt::serial); a port the machine lacks is then not
+    // found, as on Windows.
+    let com = name.strip_suffix(&[u16::from(b':')]).unwrap_or(name);
+    if com.len() == 4
+        && com.iter().zip(b"COM").all(|(&c, &n)| c & !0x20 == u16::from(n))
+        && (u16::from(b'1')..=u16::from(b'9')).contains(&com[3])
+    {
+        nt.push(&[BACKSLASH, u16::from(b'?'), u16::from(b'?'), BACKSLASH])?;
+        nt.push(&[u16::from(b'C'), u16::from(b'O'), u16::from(b'M'), com[3]])?;
+        return Ok(nt);
+    }
     let full = full_path(name)?;
     let verbatim = [BACKSLASH, BACKSLASH, u16::from(b'?'), BACKSLASH];
     let device = [BACKSLASH, BACKSLASH, u16::from(b'.'), BACKSLASH];
@@ -1622,8 +1637,10 @@ pub extern "system" fn ReadFile(
         // SAFETY: the caller's output pointer.
         unsafe { *read = count };
     }
+    // STATUS_TIMEOUT: a serial port's read timeouts ended it, with what
+    // came by then: a success (the count says how much).
     match status {
-        STATUS_SUCCESS | 0xc000_0011 => TRUE,
+        STATUS_SUCCESS | STATUS_TIMEOUT | 0xc000_0011 => TRUE,
         _ => fail(status, FALSE),
     }
 }
@@ -1840,7 +1857,8 @@ fn overlapped_request(
     let iosb = ov.cast::<[usize; 2]>();
     let status = issue(event & !1, context, iosb, &offset);
     match status {
-        STATUS_SUCCESS => {
+        // STATUS_TIMEOUT: a serial port's timeouts ended it, done.
+        STATUS_SUCCESS | STATUS_TIMEOUT => {
             if !count.is_null() {
                 // SAFETY: done: InternalHigh holds the count.
                 unsafe { *count = (*ov).internal_high as u32 };

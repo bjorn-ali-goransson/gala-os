@@ -418,7 +418,9 @@ faults, its exit).
   `early_map`'s entries keep their meaning across the switch. Device
   mappings go in a window at 0xffff_e000_0000_0000 (`map_mmio`); a kernel
   page's unmap invalidates it everywhere (`tlbi vaae1is`). User spaces
-  (TTBR0) are not ported.
+  are TTBR0's ("User mode"). A call into UEFI's runtime services loads a
+  TTBR0 root of its own, the firmware's regions identity-mapped ("UEFI
+  runtime services").
 - **Exit**: semihosting's SYS_EXIT_EXTENDED (`hlt #0xf000`; xtask runs
   QEMU with `-semihosting-config enable=on`), with x86-64's statuses (33
   success, 35 failure). There is no ISA bus: the debug console (the event
@@ -523,8 +525,9 @@ once:
   revision tag and each request by their magic numbers (8-byte aligned,
   as the protocol says) and answers bootloader info, firmware type
   (BIOS), command line, HHDM, memory map, executable address and file,
-  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer
-  and SMBIOS go unanswered (named in galavm's log). Every pointer in a
+  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer,
+  SMBIOS and the EFI system table and memory map (it is no UEFI
+  firmware) go unanswered (named in galavm's log). Every pointer in a
   response is an HHDM address.
 - **The memory map**: [0x1000, 0x9f000) usable (the page the kernel
   starts its APs from is there), the legacy area reserved, galavm's
@@ -2250,6 +2253,26 @@ from `EFI/BOOT/BOOTAA64.EFI`, which an aarch64 image and release carry
 in its place (`arm_install_to_disk`). xtask attaches no CD to such a
 scenario and names the disk in the firmware's boot order (`bootindex`):
 QEMU `virt`'s firmware connects only the devices that order names.
+Where the removable-media path of the EFI system partition gala's files
+went into is another system's, gala's loader is `EFI/gala/BOOTX64.EFI`
+and the firmware boots it through the boot entry the install makes
+("UEFI runtime services", "Installing gala onto a disk";
+`install_free_space_esp`). The boot log says which of the firmware's
+boot options booted the machine: `efi: booted through Boot0004 "gala"`.
+
+A disk installed on a BIOS machine (`install_bios`) is the same disk
+with Limine's BIOS boot code added, so that it boots by either
+firmware: sector 0 holds Limine's first stage (the protective MBR's
+partition table and signature kept), which loads its second stage from
+a BIOS boot partition (GPT type `Hah!IdontNeedEFI`, partition 3, LBA 34
+to 2047: the gap before the EFI system partition); the second stage
+finds `boot/limine/limine-bios.sys` on the EFI system partition, which
+reads `boot/limine/limine.conf` there (its hash enrolled in
+limine-bios.sys as in the UEFI loader, R8). Limine sets a VBE mode for
+the kernel's framebuffer request (1280x800 under QEMU's VGA), and the
+boot log says `firmware: BIOS x86_64`. The test images' BIOS boots run
+with `noscreen` (xtask), which leaves that framebuffer unused
+(`framebuffer: 1280x800 given, unused (noscreen)`).
 
 ## CPU tables
 
@@ -2324,6 +2347,114 @@ the call is missing.
   kernel that came up through a handover (`Firmware::smbios` is None
   there) -- and GetSystemFirmwareTable then answers as it does for a
   provider nobody has.
+
+## UEFI runtime services
+
+The firmware's variables (GetVariable, SetVariable), which an install
+needs for its boot entry (`Boot####`, `BootOrder`) and Windows programs
+reach through kernel32's Get/SetFirmwareEnvironmentVariable(Ex). From
+the UEFI specification (2.10: 4.3 the system table, 4.5 the runtime
+services table, 8.2 variable services, 7.2 the memory map's
+EFI_MEMORY_RUNTIME) and Limine's protocol; the Windows side from
+Microsoft's documentation of those functions; aarch64's call from 2.3.6
+(AArch64 platforms: memory types, the calling convention, what the OS
+provides for a runtime call) and Arm's architecture reference.
+
+- **What Limine hands over** (`boot::efi`, `boot::read_efi`): the EFI
+  system table's address (its EFI System Table request) and the
+  firmware's own memory map (its EFI Memory Map request). At base
+  revision 6 the runtime code and data are mapped in the HHDM as
+  reserved memory and the system table, the runtime services table and
+  the vendor string are guaranteed mapped. Limine never calls
+  SetVirtualAddressMap, so the firmware is in physical mode. The kernel
+  checks both tables' signatures, keeps the entries of GetVariable and
+  SetVariable, requires each to lie inside an EfiRuntimeServicesCode
+  region, and keeps the runtime regions (at most 64) of the map:
+  `efi: runtime services at <addr> (system table revision 2.70,
+  <vendor>): <n> runtime regions (<KiB>) identity-mapped for calls in
+  physical mode`, or `efi: no runtime services (<why>)` (not UEFI, no
+  bootloader response, a damaged table, a kernel handed over to). Then
+  one `efi: region <start>..<end> type <EFI_MEMORY_TYPE> attributes
+  <EFI_MEMORY_*>: <how mapped>` line per runtime region and `efi:
+  GetVariable at <addr>, SetVariable at <addr>; bounce buffer at <addr>`
+  (a fault inside the firmware is read against these), or `efi: runtime
+  services at <addr> not callable: <why>` with the regions.
+- **The calls** (`arch::efi`, the same on both architectures; each
+  architecture's `efi_cpu` the processor's part): never
+  SetVirtualAddressMap, which cannot be undone and would leave a kernel
+  booted again from the same memory (or handed over to) a firmware it
+  cannot call. A call runs in physical mode on a private page table
+  whose lower half is an identity map of every runtime region (code RWX,
+  data RW NX, MMIO uncached, none global), and a 64 KiB bounce buffer in
+  the kernel's .bss, identity-mapped too, that holds the name, GUID,
+  size and data (the caller's memory is never handed to the firmware).
+  One call at a time, under an `IrqMutex` with interrupts off; the
+  kernel's FP state does not exist (soft-float), so the FP/SIMD
+  registers hold the user thread's, saved before the call and restored
+  after it.
+  - x86-64: the table shares the kernel's upper half and is loaded in
+    CR3; the user state is saved with xsave, the firmware gets a reset
+    x87 and MXCSR as the x64 calling convention (2.3.4) requires; the
+    service is called `extern "efiapi"`.
+  - aarch64: the kernel is TTBR1's, so the identity map is a TTBR0 root
+    of its own, loaded in place of the thread's user space; its entries
+    are ASID 0 and not global, as user spaces' are. Loading it drops
+    every TLB entry of the CPU (`tlbi vmalle1`: what TTBR0 held may be
+    the bootloader's tables, whose entries can be global), loading the
+    thread's root back drops the ASID-0 ones (`tlbi aside1`). Device regions are Device-nGnRnE (MAIR slot 3),
+    write-back ones Normal write-back (2.3.6.1). PSTATE.I and F are set
+    for the call besides the GIC priority mask the lock sets, so not
+    even the pseudo-NMI runs kernel code in the identity map. V0-V31,
+    FPCR and FPSR are saved, FPCR and FPSR zeroed (no traps, round to
+    nearest), and the service is called with AAPCS64 (`extern "C"`; x18
+    is the firmware's "do not use"). The specification's conditions on
+    the processor are checked once at boot (`efi_cpu::check`):
+    SCTLR_EL1.A (unaligned access must be allowed), WXN (runtime code is
+    mapped writable) and EE clear, else the services are `not callable`
+    with the bit named. Streaming SVE mode, which a call must not be in,
+    cannot be entered: CPACR_EL1 traps SME and SVE.
+- **After boot**, the kernel reads `BootCurrent` and that option's
+  description and logs `efi: booted through Boot####
+  "<description>"`, which tells a boot through gala's own boot entry
+  from one through the removable-media path.
+- **The system calls** (`nt/fwenv_calls.rs`):
+  NtQuerySystemEnvironmentValueEx (name, GUID, buffer, in/out length,
+  attributes) and NtSetSystemEnvironmentValueEx (length 0 deletes), at
+  gala's own numbers 0x7f62 and 0x7f63 (not measured against Windows).
+  Checked in this order: no runtime services is STATUS_NOT_IMPLEMENTED
+  (ERROR_INVALID_FUNCTION, Windows' answer on a BIOS machine, which
+  Microsoft documents as the way to tell BIOS from UEFI), whatever the
+  caller's privileges; then SeSystemEnvironmentPrivilege must be enabled
+  (STATUS_PRIVILEGE_NOT_HELD; SECURITY "Privileges"); values up to 63
+  KiB. EFI statuses map to NT ones: NOT_FOUND to
+  STATUS_VARIABLE_NOT_FOUND (ERROR_ENVVAR_NOT_FOUND), BUFFER_TOO_SMALL
+  to STATUS_BUFFER_TOO_SMALL with the size needed, INVALID_PARAMETER and
+  BAD_BUFFER_SIZE to STATUS_INVALID_PARAMETER, OUT_OF_RESOURCES to
+  STATUS_INSUFFICIENT_RESOURCES, WRITE_PROTECTED to
+  STATUS_MEDIA_WRITE_PROTECTED, ACCESS_DENIED and SECURITY_VIOLATION to
+  STATUS_ACCESS_DENIED, UNSUPPORTED to STATUS_NOT_IMPLEMENTED, others to
+  STATUS_UNSUCCESSFUL. Every call is an `efivar` event (`firmware`
+  category); a write or delete is also an `efi:` line, and a call that
+  fails other than by an answer (not found, buffer too small) a warning.
+- **kernel32** (`firmware.rs`): Get/SetFirmwareEnvironmentVariable(Ex)
+  A/W over those calls (the GUID in its registry form; the functions
+  without attributes write NV|BS|RT), and GetFirmwareType, which asks
+  for a variable with an empty name and the zero GUID: STATUS_NOT_IMPLEMENTED
+  is FirmwareTypeBios, anything else FirmwareTypeUefi.
+- **Tests**: `fwenv_test` (UEFI: BootOrder and its first Boot####
+  parsed as an EFI_LOAD_OPTION, a buffer too small, a private variable
+  written, read back, rewritten and deleted, the privilege refused while
+  disabled; its ARM64 twin `arm_fwenv_test` on AAVMF) and `fwenv_bios`
+  (SeaBIOS: every call ERROR_INVALID_FUNCTION, privilege or not;
+  GetFirmwareType Bios); host tests of the tables, the
+  regions and the status mapping. `fwenv_test` passes on real Windows 11
+  on a UEFI laptop (elevated), so its expectations, taken from
+  Microsoft's documentation, are Windows' too.
+- **Limits**: a kernel that came up through a handover,
+  gala-um and the browser have no variables (they answer as a BIOS
+  machine); GetNextVariableName is not exposed (no
+  NtEnumerateSystemEnvironmentValuesEx); the two system calls' numbers
+  are gala's own, not measured on Windows.
 
 ## Testing
 
@@ -6092,7 +6223,32 @@ reads like a gap in the DLL and not a gap in the list.
   handler reads it from a crashed process (`loader_test`).
 - **The loader lock** is laid out as an RTL_CRITICAL_SECTION
   (`LOADER_LOCK`, owner at +0x10) and PEB.LoaderLock (+0x110) points at
-  it (Crashpad's IsThreadInLoaderLock reads it).
+  it (Crashpad's IsThreadInLoaderLock reads it). It is recursive, and
+  the one lock under which PEB.Ldr's lists, the module table, the DLL
+  directories and the unload trace change. Programs take it through
+  LdrLockLoaderLock(Flags, Disposition, Cookie) and let go of it with
+  LdrUnlockLoaderLock(Flags, Cookie) -- what anything walking PEB.Ldr
+  while another thread may load a DLL must do. TRY_ONLY answers
+  LOCK_NOT_ACQUIRED (STATUS_SUCCESS, no cookie) when another thread
+  holds it; RAISE_ON_ERRORS raises an error as a noncontinuable
+  exception instead of returning it; the argument checks are those
+  Wine's test records for Windows (an unknown flag
+  STATUS_INVALID_PARAMETER_1, TRY_ONLY without a Disposition _2, no
+  Cookie _3, outputs zeroed first). A cookie is gala's own: the thread
+  id's low 12 bits at bit 16 and a take number (never 0) below.
+  LdrUnlockLoaderLock refuses with STATUS_INVALID_PARAMETER_2 a cookie
+  that is not the calling thread's or comes while it holds nothing, and
+  lets nothing go; a zero cookie (a TRY_ONLY take that failed) is
+  nothing to do (`loader_test`). Windows answers such a cookie (another
+  thread's bits set) with STATUS_SUCCESS, measured on CI's runner, and
+  what it lets go then is not known; Microsoft documents neither, so
+  `loader_test` makes that call on gala alone. Since a program can now hold it for as
+  long as it likes, a waiter that has waited a second writes a `waited`
+  row naming the holder (`ntdll.dll!loader lock(held by another
+  thread)`, detail the thread id) and, once it has the lock,
+  `ntdll.dll!loader lock(waited for it)` with the milliseconds.
+  Limit: a thread that ends holding it is not noticed; the waiters'
+  row names a thread that is gone.
 - **PE32 images** load as a module only if they are IL-only .NET
   assemblies (CLI header flag COMIMAGE_FLAGS_ILONLY), as on 64-bit
   Windows: mapped, with no imports bound, no TLS and no entry point
@@ -10969,10 +11125,47 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   as an address change, and restarts the DHCP client: on the way down
   so that the lease goes at once (`net: dhcp: lease lost`), as Windows
   releases a DHCP address when the cable is pulled, on the way up so
-  that it asks again at once. A static address stays through a link
-  that goes down (Windows takes it away while the media is
-  disconnected: not copied yet). The interface records carry the link
+  that it asks again at once. The interface records carry the link
   (`dhcp_link_test`: QEMU's `set_link` under a pending NotifyAddrChange).
+  **A static address goes with the link** (`static_link_test`, a
+  virtio-net card on QEMU's user network without `net=dhcp`): on the
+  way down `tend_link` takes the card's configured address, prefix and
+  gateway off its interface and keeps them in `Nic::held`; on the way
+  up it puts them back. While held the card is in the interface records
+  down and without an address, gateway or DNS server, so
+  GetAdaptersAddresses lists the adapter IfOperStatusDown with no
+  unicast address, GetIpAddrTable and GetUnicastIpAddressTable have no
+  row for it, the card has no route, and a socket bound to the address
+  is as through a lost lease; each change is an address change, so
+  NotifyAddrChange completes at both. What Microsoft documents: on
+  Windows XP and Server 2003 the stack deletes all an interface's IP
+  addresses on a media-sense disconnect and hides the interface; on
+  Vista and later it no longer hides the disconnected interface
+  (DisableMediaSense, RestoreMediaSense), and GetIpAddrTable "returns
+  only valid IPv4 addresses", an address on a disconnected interface
+  being one that is "not valid for use" (GetIpAddrTable's remarks).
+  What it does not say for Vista and later is whether the address is
+  deleted or kept and only left out; gala's reading, the conservative
+  one, is that a program sees no address on the disconnected adapter
+  anywhere (the interface still listed, down) and the configured one
+  again once the link is back, which is what the documented tables show
+  either way. Not modelled: MIB_IPADDR_DISCONNECTED (wType 0x8), which
+  would only mark a row gala never lists. Held across a handover: no
+  (the carried configuration is the address on the card, none while
+  held; the next kernel puts its own static address on and takes it
+  off again at its first poll if the link is still down). A held
+  address still belongs to its card: a USB adapter adopted meanwhile
+  does not take the static 10.0.2.15 (`static_taken` counts held ones).
+  **Invariant: the static address is on one card or held by one, never
+  both and never on two cards**, so a link that comes back never puts
+  on an address another card holds (host test
+  `a_static_address_goes_with_the_link`); a
+  card unplugged forgets what it held (adopted again, it is configured
+  afresh). Logged `net: the static address A/P is taken off interface
+  N while its link is down` and `net: the static address A/P is back on
+  interface N, gateway G`, with `static held` and `static restored`
+  events (`index`, `address`, `prefix`); the state dump says `static,
+  held while the link is down`.
 - **Cards that come and go** (ROADMAP WF layer 1): each poll reads every
   USB Ethernet adapter in use with its id and link in one look
   (`usb::net_states`, so an unplugged adapter is seen gone, never as a
@@ -11466,7 +11659,16 @@ aliases "Loopback Pseudo-Interface 1" and, by slot, "Ethernet",
 record's speed as TransmitLinkSpeed and ReceiveLinkSpeed),
 GetUnicastIpAddressTable (IPv4 rows; none for AF_INET6),
 GetAnycastIpAddressTable (empty), FreeMibTable (tables from the process
-heap), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
+heap), GetIpAddrTable (the older interface-to-address table: one
+MIB_IPADDRROW per interface with an address, loopback's included, its
+mask, broadcast address (the subnet's, all host bits set: gala's
+choice, Microsoft documents only that Windows' is not the proper
+value), reassembly
+size 65535 and wType MIB_IPADDR_PRIMARY, with MIB_IPADDR_DYNAMIC for a
+DHCP address; sorted by address in network byte order when bOrder is
+set; a null size pointer ERROR_INVALID_PARAMETER, too small or no
+buffer ERROR_INSUFFICIENT_BUFFER with the bytes needed;
+`static_link_test`), ConvertInterfaceLuidToNameW/NameToLuidW (`loopback_0`,
 `ethernet_32768`), ConvertInterfaceLuidToIndex/IndexToLuid;
 ConvertLengthToIpv4Mask is computed; GetAdaptersInfo (`adapters.rs`,
 IP_ADAPTER_INFO in the caller's width, held to the SDK's offsets for
@@ -11662,6 +11864,209 @@ SOCKET values are the endpoint handles.
   both ignore the address. connect on a datagram socket with a zeroed
   address (AF_UNSPEC too, the way libuv disconnects) sends AFD the zero
   IPv4 address: no peer.
+
+### Wireless interfaces and wlanapi
+
+ROADMAP WF layer 2: what a Windows program sees of Wi-Fi, before there
+is a radio. Windows' wlanapi.dll is a client of the WLAN service
+(wlansvc) over an RPC interface that is not documented; gala's
+(`user/wlanapi`) is a client of a device of the kernel's,
+`\Device\GalaWlan` (`kernel/src/nt/wlan/`), which plays the service.
+The device is gala's own, as `\Device\SharedGpuResource` is: no Windows
+program opens it, only gala's DLL, with fourteen METHOD_BUFFERED requests
+in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x80d):
+
+| Request | Input | Answer |
+|---|---|---|
+| ENUM_INTERFACES | - | WLAN_INTERFACE_INFO_LIST |
+| QUERY | GUID, opcode | WLAN_OPCODE_VALUE_TYPE, then the opcode's data |
+| SCAN | GUID | - (the end is notified) |
+| AVAILABLE | GUID, flags | WLAN_AVAILABLE_NETWORK_LIST |
+| BSS_LIST | GUID, has SSID, DOT11_SSID, BSS type, security | WLAN_BSS_LIST |
+| PROFILES | GUID | WLAN_PROFILE_INFO_LIST |
+| REGISTER | notification sources | the previous sources |
+| WAIT | - | one notification: source, code, GUID, data size, up to 572 bytes of data (WLAN_CONNECTION_NOTIFICATION_DATA's size) |
+| CONNECT | GUID, mode, flags, BSS type, has SSID, DOT11_SSID, BSSID count, 16 BSSIDs, then the profile's name or XML (count, UTF-16) | a Win32 error (a temporary profile the schema refuses) |
+| DISCONNECT | GUID | - |
+| GET_PROFILE | GUID, flags, name | the profile's flags, the access granted, its XML |
+| SET_PROFILE | GUID, flags, overwrite, XML | a Win32 error and a reason code |
+| DELETE_PROFILE | GUID, name | - |
+| SET_PROFILE_LIST | GUID, count, the names | - |
+
+The answers are wlanapi.h's structures themselves: none holds a pointer,
+so one layout serves a 32-bit caller and a 64-bit one, and the DLL only
+copies them into memory from WlanAllocateMemory (the process heap). An
+answer that does not fit is STATUS_BUFFER_TOO_SMALL with nothing written;
+the DLL asks again with four times the room, up to 1 MiB.
+
+**One open of the device is one client of the service**: a session
+with the notification sources it is registered for and a queue of
+notifications, bounded (64 sessions, 32 queued each; a full queue drops
+and counts). WlanOpenHandle opens it, and the handle a program gets is
+a number of the DLL's counted up from 1, never reused in the process
+(Windows gave the second handle a program opened the value 2, measured),
+so a stale or made-up handle is ERROR_INVALID_HANDLE. The kernel's
+statuses become wlanapi's errors in the DLL: STATUS_NOT_FOUND (no such
+interface) ERROR_NOT_FOUND and STATUS_NOT_SUPPORTED (an opcode with no
+answer) ERROR_NOT_SUPPORTED, both what Windows answers (measured),
+STATUS_INVALID_DEVICE_STATE (the connection's opcodes while there is no
+connection) ERROR_INVALID_STATE.
+
+**Notifications.** WlanRegisterNotification registers the session's
+sources (REGISTER) and starts, once per handle, a thread of the DLL's
+that sits in WAIT and calls the client's callback with each notification
+(WLAN_NOTIFICATION_DATA, its pData pointing at the data on that
+thread's stack). WAIT takes the first notification whose due tick has
+come, else sleeps on the session's event until the earliest due tick or
+a change; a registration for no source drops the queue and lets WAIT go
+with STATUS_CANCELLED. So WLAN_NOTIFICATION_SOURCE_NONE and
+WlanCloseHandle end the thread and wait for it, and no callback runs
+after either returns, as Microsoft documents. A scan (SCAN) queues
+wlan_notification_acm_scan_complete for every session registered for
+ACM, due `SCAN_MS` (250 ms) later: the radio's dwell, which on the
+measured laptop was about 6.4 s and in a simulation is only there so the
+notification arrives the way a real one does, on its own thread after
+WlanScan has returned.
+
+**The adapter.** `wlan=sim` gives one interface, scripted to look like
+the adapter `wlan_test` was measured on (the owner's Windows 11 laptop,
+an Intel adapter on WPA2-PSK; none of its names are in the script):
+
+| What | The simulated adapter |
+|---|---|
+| Interface | GUID {67616c61-0057-4669-8000-000000000001}, "gala simulated Wi-Fi adapter", connected |
+| Phys | five: 802.11a (OFDM), b (HR-DSSS), g (ERP), n (HT), ac (VHT), each radio on in software and hardware |
+| Settings | autoconf and background scan on, BSS type any, operation mode extensible station, each set by user |
+| Connection | "gala-wpa2", profile "gala-wpa2", auto mode (autoconfig connects it when the store is loaded), HT phy (index 3), RSNA-PSK with CCMP, 144.4 Mb/s |
+| In range | "gala-wpa2" 2.4 GHz channel 6, -55 dBm, pass-phrase `gala-wpa2-passphrase`; "gala-wpa3" 5 GHz channel 36, WPA3-SAE (MFP required), -67 dBm, pass-phrase `gala-wpa3-passphrase`; "gala-open" channel 11, open, -74 dBm |
+| Profiles | "gala-wpa2" (WPA2PSK/AES, its pass-phrase, connection mode auto), an all-user profile stored on a fresh machine |
+
+The values follow Microsoft's definitions: the link and signal quality
+are 0 at -100 dBm and 100 at -50 dBm, linear between; the BSS list's
+frequencies are in kHz, its rate sets in 500 kb/s with 0x8000 on a
+basic rate, and each entry's IEs (SSID, Supported Rates, DS Parameter
+Set, and the RSN element of a secured network) come after all the
+entries, ulIeOffset counted from the entry's own start. The available
+network list has each network with a saved profile once per profile
+(its name, WLAN_AVAILABLE_NETWORK_HAS_PROFILE, and CONNECTED on the
+connected one), then every network once more with no profile and neither
+flag: what Windows listed with flags 0 (measured; Microsoft documents
+only the entries per profile). The query opcodes answered are autoconf,
+background scan, media streaming mode, radio state, BSS type, interface
+state, current connection, channel number, current operation mode and
+RSSI; the other documented ones (the auth/cipher pairs, the country
+list, safe mode, hosted network, MFP capability, the secondary STA
+interfaces, statistics) are recorded in the ledger as
+`wlanapi.dll!WlanQueryInterface` and answer ERROR_NOT_SUPPORTED. Without
+`wlan=sim` (`wlan=off`, the default) there is no interface: the list is
+empty, as on a machine whose WLAN service runs with no adapter.
+
+**Connecting.** The interface's link is a small state machine settled
+lazily (`Iface::settle`, whenever the state lock is taken):
+disconnected, connecting (due at a tick, the outcome decided), connected.
+CONNECT takes a saved profile by name (wlan_connection_mode_profile) or
+a profile's XML (_temporary_profile, parsed and never saved; one the
+schema refuses answers ERROR_BAD_PROFILE, or ERROR_NO_MATCH for one the
+adapter cannot do); the discovery modes are a ledger row and
+ERROR_NOT_SUPPORTED in the DLL, _auto and _invalid
+ERROR_INVALID_PARAMETER. A BSS type other than infrastructure or any,
+or an SSID other than the profile's, is ERROR_INVALID_PARAMETER. The
+access point is the BSS in range with the profile's SSID and
+authentication (and, given desired BSSIDs, one of them); its check of
+the key decides the outcome before the call returns, and the
+notifications are queued in Microsoft's documented order:
+connection_start now, then at `CONNECT_MS` (100 ms) either
+connection_complete with WLAN_REASON_CODE_SUCCESS or
+connection_attempt_fail and connection_complete with the reason (no
+network: NETWORK_NOT_AVAILABLE; a wrong key: MSMSEC_PSK_MISMATCH_SUSPECTED;
+no key for a secured network: MSMSEC_UI_REQUEST_FAILURE). Each carries
+WLAN_CONNECTION_NOTIFICATION_DATA: the mode, the profile's name, the
+SSID, the BSS type, security, the reason. While connecting the
+interface is associating and has no connection; a failed attempt leaves
+it disconnected. A connect over a connection or an attempt ends it
+first: a pending attempt's notes are taken back from every queue
+(`Queue::cancel`) and it completes with USER_CANCELLED; a connection
+sends disconnecting then disconnected. DISCONNECT does the same (none is
+no error), and deleting the profile a connection was made with ends it
+with PROFILE_CHANGED_OR_DELETED.
+
+**The supplicant is not run here.** The simulated access point checks
+the key itself: the pass-phrase (or a 64-hex-digit PSK, against the
+script's PSK) compared in constant time. Running `kernel/wpa`'s 4-way
+handshake against a scripted authenticator in the kernel is not cheap:
+its hashes and AES are RustCrypto's, which pick AES-NI, SHA-NI and AVX2
+at run time, and the kernel never touches vector registers (a caller's
+are live during a system call, WORKFLOW "Vector state"); forcing the
+software paths is a `cfg` flag for every kernel target, not a feature.
+Where the supplicant runs (the kernel with those flags, or a user-mode
+service the device hands EAPOL frames to) is layer 3's decision; the
+seam is `Bss::check_key`, and the script's PSKs are checked against
+`kernel/wpa`'s PBKDF2 by a host test, so the handshake will find the
+same keys.
+
+**Profiles.** A profile is the WLANProfile schema's XML, parsed by the
+kernel's own small UTF-16 XML reader (`wlan/xml.rs`: elements, text,
+entities and character references, CDATA and comments; no DTD; at most
+512 elements, 32 deep, 32 Ki units). What is read (`wlan/profile.rs`):
+the name (1-255 characters), SSIDConfig's SSID (hex or name) and
+nonBroadcast, connectionType (ESS only: IBSS is ERROR_NO_MATCH),
+connectionMode (auto or manual), and MSM's security: authentication
+open, WPA2PSK or WPA3SAE with encryption none or AES, useOneX false,
+and sharedKey (keyType passPhrase, 8-63 printable characters, or
+networkKey, 64 hex digits; protected). Other elements are read past and
+counted in the log. A profile refused gets the documented reason code
+(INVALID_PROFILE_SCHEMA, PROFILE_SSID_INVALID, the MSMSEC_PROFILE_ ones
+for the key). SET_PROFILE puts a new profile at the top of the list
+after the Group Policy profiles and replaces one of the same name in
+place only with bOverwrite and the same type (else
+ERROR_ALREADY_EXISTS), as documented; Group Policy profiles are refused
+(ERROR_ACCESS_DENIED, a ledger row). SET_PROFILE_LIST must name every
+profile once (ERROR_NOT_FOUND for a name not saved,
+ERROR_INVALID_PARAMETER otherwise). Names compare case-sensitively. The
+interface keeps at most 128 profiles. Each change queues
+wlan_notification_acm_profile_change.
+
+**The keys are sealed.** A profile's key is kept only sealed with the
+machine's WLAN key (32 random bytes made on a fresh machine): HMAC-SHA256
+(the kernel's own SHA-256) as a counter-mode keystream over the key
+padded to 64 bytes, then HMAC-SHA256 over nonce and ciphertext
+(encrypt-then-MAC), 129 bytes in all; plaintext copies are wiped
+(`zeroize`) where they are used. GET_PROFILE gives the sealed key
+(protected true, the blob in hex), which SET_PROFILE takes back, and
+the plaintext (protected false) only for WLAN_PROFILE_GET_PLAINTEXT_KEY
+asked by an elevated caller, its effective token's Administrators group
+enabled or LocalSystem's (`security_calls::effective_elevated`); asked by
+anyone else it is the sealed key and no error, as documented. The answer
+holding a plaintext key is wiped in the kernel once copied out and in
+the DLL once copied into the caller's string. No key reaches a log
+line or an event.
+
+**The store.** The profiles live in the registry, under
+`HKLM\SOFTWARE\gala\Wlan`: `ProtectKey` (REG_BINARY, the machine's
+key) and one key per interface GUID holding `0000`, `0001`, ... (the
+order of preference), each with `Flags` (REG_DWORD) and `Profile`
+(REG_SZ, the XML with its key sealed). Every key of the store has its
+own descriptor, SYSTEM and Administrators only. With `persist` the
+registry is on C:, so profiles (and the machine key) survive a reboot
+(`wlan_persist`); the first open of the device after boot loads them,
+or, on a fresh machine (no interface key), stores the adapter's
+scripted ones. Then autoconfig connects the first profile in auto mode
+whose network is in range and takes its key.
+
+Its users in gala itself are `gala wifi` and the taskbar's network icon
+and flyout, through this same DLL ("The taskbar's network icon").
+
+What WF's layer 3 (the MLME) and layer 4 (a card's driver) add is an
+`Adapter` whose records come from a radio rather than a script; the
+device, the DLL and the sessions stay. Left: the discovery connection
+modes, per-user profiles' own store, an all-user profile's own security
+descriptor (strAllUserProfileSecurity is recorded, the store's
+descriptor kept), 802.1X profiles, WlanSetInterface and the
+auto-configuration parameters, WlanRenameProfile, the x86 build
+(SysWOW64), a session carried across a kernel handover (refused while
+one is open, as a shared GPU resource is). Each of those that is
+exported is a stub that records itself
+(`user/wlanapi/src/unimplemented.rs`).
 
 ### The WPA2 supplicant (`kernel/wpa`)
 
@@ -12202,10 +12607,129 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   down and back with `set_link`; `nic_hotplug_test` unplugs it under a
   lease and plugs it in again (`device_del`, `device_add`).
 
+## Serial ports
+
+ROADMAP SER step 1: a Windows program reaches a serial port as on
+Windows. `kernel/src/nt/serial/` is the driver; kernel32's comm
+functions (`user/kernel32/src/comm.rs`) are each one or a few
+IOCTL_SERIAL_* requests of ntddser.h on the port's handle, as
+Microsoft documents both sides.
+
+**The device.** A PC's second 16550 UART, I/O 0x2f8 (COM2, IRQ 3),
+reached through `nt::platform`'s `SerialPorts` (x86-64's
+`arch::uart`: a scratch-register probe, register reads and writes).
+COM1 stays the kernel's log, untouched. gala-um, the web platform and
+aarch64 offer no port (on QEMU's virt machine the only UART is the
+PL011 that is the log). Each port found is `\Device\Serial<n>`
+(`ObjectBody::SerialDevice`) with the link `\??\COM<n+1>`, and a
+REG_SZ value `\Device\Serial<n>` = `COM<n+1>` in the volatile
+`HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` (made at every boot from the ports
+found, after the registry is up), which is what .NET's
+`SerialPort.GetPortNames` reads (pyserial's `list_ports` asks SetupAPI
+instead: ROADMAP SER). kernel32's `nt_path` takes `COM1` to
+`COM9` and `COMn:` as the DOS devices they are; `\\.\COMn` is the
+usual device path.
+
+**Opens.** One handle at a time (`ObjectBody::SerialFile`): a second
+open is STATUS_ACCESS_DENIED, logged with the holder's pid. An open
+resets the UART's FIFOs, empties the input queue, clears the errors,
+the event mask and the statistics, and sets DTR and RTS as the
+handshake settings say; the settings themselves (rate, line control,
+handshake and flow, special characters, timeouts, queue size) stay from
+one open to the next, as the driver's do on Windows. The close drops
+DTR and RTS. FILE_FS_DEVICE_INFORMATION says FILE_DEVICE_SERIAL_PORT
+(GetFileType: FILE_TYPE_CHAR). A handover refuses while a port is open.
+
+**Receiving: polled.** No interrupt is routed (no I/O APIC driver:
+ROADMAP Known issues "The serial ports are polled"), so the `serial`
+kernel thread reads each open port's line status every millisecond,
+moving up to 256 bytes into the port's input queue (`ring`, 4 KiB,
+grown by SetupComm up to 1 MiB, never shrunk), and sleeps on an event
+while no port is open. On the way in: a line error (overrun, parity,
+framing, break) is counted and kept for ClearCommError
+(SERIAL_ERROR_*); ErrorChar replaces a byte with a parity or framing
+error and BreakChar stands for a break when the flow settings ask;
+NULs are dropped with NULL_STRIPPING, everything while DSR is off with
+DSR_SENSITIVITY; a full queue loses the byte (SERIAL_ERROR_QUEUEOVERRUN).
+A receive handshake (DTR_HANDSHAKE, RTS_HANDSHAKE) drops its line when
+fewer than XoffLimit bytes of room are left and raises it again once
+no more than XonLimit are queued. The modem lines are read at every
+poll; a change of CTS, DSR or DCD, a ring's end, a byte, the event
+character, a break, an error, the queue 80% full and the transmitter
+empty are the EV_* events, kept when the mask holds them.
+
+**Sending.** A write is put into the transmit FIFO by the writing
+thread, 16 bytes at a time whenever the line status says the FIFO is
+empty and no output handshake (CTS, DSR, DCD) holds it, waiting a tick
+between. It completes once its last byte is in the FIFO: there is no
+output queue (ClearCommError's cbOutQue is 0), and FlushFileBuffers
+waits until the UART is idle. TransmitCommChar writes its byte at once
+or answers STATUS_DEVICE_BUSY while the FIFO is full.
+
+**Timeouts** (`timeouts`, host-tested): COMMTIMEOUTS as documented. A
+read with all zeros waits for every byte; ReadIntervalTimeout MAXDWORD
+with both totals 0 returns at once with what is queued; MAXDWORD with
+a total multiplier and constant both below MAXDWORD returns at the
+first byte or the total; otherwise the total (multiplier times the
+bytes asked plus the constant) and the interval (from each byte, after
+the first) end it. A write ends at its total. A read or write ended by
+its timeouts completes with STATUS_TIMEOUT and the bytes moved, which
+kernel32's ReadFile and WriteFile (and an overlapped request) take as
+a success. All three MAXDWORD is refused.
+
+**Waiting.** A request that waits (a read, a write, WAIT_ON_MASK, a
+flush) registers its own notification event in the port (at most 8
+waiters: STATUS_INSUFFICIENT_RESOURCES beyond) and clears it under the
+port's lock before checking its condition under that lock; every change
+signals all the waiters' events under the lock, so no change is
+missed and no waiter's reset takes another's wakeup. PURGE_RXABORT and
+PURGE_TXABORT end the reads and writes started before them
+(STATUS_CANCELLED), as does an error with fAbortOnError; SetCommMask
+ends a WaitCommEvent in progress with no events. One WaitCommEvent at
+a time (a second is STATUS_INVALID_PARAMETER).
+
+**Every request completes in its call**, an overlapped handle's
+included (its event, completion routine and completion port report
+it); requests that pend are ROADMAP SER's next step.
+
+**The requests.** BAUD_RATE (any rate whose 115200/divisor is within
+1%), LINE_CONTROL (5 to 8 bits, the five parities, 1, 1.5 with 5 bits,
+2 with 6 to 8), HANDFLOW (the documented invalid bits and limits above
+the queue refused), CHARS (XonChar equal to XoffChar refused),
+TIMEOUTS, QUEUE_SIZE, DTR and RTS (refused while their line is a
+handshake), DTRRTS, MODEM_CONTROL, FIFO_CONTROL, BREAK_ON/OFF,
+MODEMSTATUS, COMMSTATUS, WAIT_MASK, WAIT_ON_MASK, PURGE,
+IMMEDIATE_CHAR, RESET_DEVICE, STATS, CLEAR_STATS, PROPERTIES (COMMPROP:
+RS-232, the rates and settings above, the queue), CONFIG_SIZE (0).
+XON/XOFF flow control (AUTO_TRANSMIT, AUTO_RECEIVE), RTS toggling,
+SET_XON, SET_XOFF and the rest are ledger rows (`serial`), the
+settings kept but not acted on, or STATUS_NOT_SUPPORTED /
+STATUS_INVALID_DEVICE_REQUEST.
+
+**Observability.** `serial:` log lines: the port found (or why not),
+each open with its settings and modem lines, a refused open, the
+settings each time they change (at the next request that uses the
+line, and at the close), the first line error of each kind per open
+and a full queue (warnings), modem line changes, and the close with the
+bytes each way, the reads and writes and the errors. `events=serial`:
+open, refused, close (with the counts), settings, timeouts, purge, every
+line error and lost byte, lines. The state dump's `statedump: serial:`
+line has each port: open by whom, its settings, lines, queue, counts,
+errors, mask and history, its waiters (and whether one is in
+WaitCommEvent) and its timeouts.
+
+**Tests.** `serial_test` (scenario of the same name): QEMU's second
+serial port is a socket to xtask's peer (`SerialPeer`), which answers
+each line with the same line in upper case and logs `xtask: serial
+peer:` lines (each line and its answer, and a total) after the run.
+Host tests: the ring, the divisor and LCR mapping, the timeouts, the
+IOCTL codes and COMMPROP layout.
+
 ## Disk
 
-A disk (virtio-blk, NVMe or AHCI), and with the boot option `persist` C: on it: the
-changes to C: and to the registry kept across reboots, and files'
+The machine's disks (virtio-blk, NVMe or AHCI, up to 16), and with the
+boot option `persist` (or an installed gala's disk) C: on one of them:
+the changes to C: and to the registry kept across reboots, and files'
 contents in the disk's data area rather than in memory. Four layers
 (D1-D3 named in docs/SECURITY.md): the device (D1), C: kept as a change
 log (D2), the registry kept through a file on C: (D3), files' pages in
@@ -12218,18 +12742,27 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   2*i*+1 (the device writes: a read's data and the status), over
   consecutive parts of the slot (`post_chain`), which is what a block
   request needs.
-- `disk::virtio_blk`: the first virtio-blk function (modern interface),
+- `disk::virtio_blk`: a virtio-blk function (modern interface),
   capacity from its configuration, features RO and FLUSH (and VERSION_1,
   which implies any layout); one queue with one slot of 64 KiB
   of data. A request is the 16-byte header (type IN/OUT/FLUSH, sector),
   the data and a status byte.
-- **The controller** (`disk::Backend`): `disk::init` takes the first
-  found of a virtio-blk function, an NVMe controller and an AHCI
-  controller with an ATA disk, and logs it (`disk: <kind> at <PCI
-  address> ...`: model, serial, firmware, sectors, MiB; NVMe also its
-  version, write cache and bytes per command). A controller that is
-  found but not usable says why (`disk: NVMe at ...: not usable: ...`)
-  and the next kind is tried. The AHCI and NVMe drivers need the
+- **The disks and their numbers** (`disk::Backend`, `disk::init`):
+  every virtio-blk function, then every NVMe controller's namespace 1,
+  then every AHCI HBA's first ATA disk, each kind in PCI order (each
+  driver's `find`, then its `start` or `probe` per device), numbered
+  from 0 in that order, at most `disk::MAX_DISKS` (16: the
+  `\\.\PhysicalDrive0` to 15 installers look at; one more is logged and
+  left alone). The order is stable for a machine whose devices do not
+  move, as Windows' disk numbers are, and it is gala's own (Windows
+  documents no order). Each disk found is logged with its number
+  (`disk: <kind> at <PCI address> ...: disk N`: model, serial,
+  firmware, sectors, MiB; NVMe also its version, write cache and bytes
+  per command), then the whole list once (`disk: 4 disks: 0 virtio-blk
+  (16 MiB), 1 virtio-blk (24 MiB), 2 NVMe (32 MiB), 3 AHCI (40 MiB)`, or
+  `disk: no disk`). A device that is found but not usable says why
+  (`disk: NVMe at ...: not usable: ...`, `disk: AHCI at ...: no ATA
+  disk`) and gets no number. The AHCI and NVMe drivers need the
   calibrated clock for the specifications' timeouts (without it they are
   not looked for, logged). Both are generic over `disk::hw::Platform`
   (32-bit register access, DMA memory, a clock; the kernel's is
@@ -12271,16 +12804,27 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   status and error and the port recovered as section 6.2.2.1 says (stop,
   clear, COMRESET if still busy, start).
 - `disk` (the kernel's API, independent of NT): `read`/`write` of whole
-  512-byte sectors (split into requests of the controller's largest
-  transfer), `flush`, `sectors`.
-  One request is on the device at a time: a caller takes the turn (an
-  atomic flag; others yield), posts under the device's `IrqMutex`, then
-  polls for completion with the lock dropped between polls and yields,
-  so interrupts stay enabled while the device works. No device
-  interrupts yet (as for the network card).
-- `nt::disk`: `\Device\Harddisk0\DR0`, linked from
-  `\Device\Harddisk0\Partition0` and `\??\PhysicalDrive0` (Win32
-  `\\.\PhysicalDrive0`), only when a disk exists.
+  512-byte sectors of disk N (split into requests of its controller's
+  largest transfer), `flush`, `sectors`, `identity`, `count`; a number
+  with no disk is `OutOfRange`. The platform's `Storage` trait carries
+  the same calls with the disk's number (gala-um and the browser have
+  no disk).
+  One request is on each device at a time: a caller takes that disk's
+  turn (an atomic flag; others yield), posts under the device's
+  `IrqMutex`, then polls for completion with the lock dropped between
+  polls and yields, so interrupts stay enabled while the device works;
+  the disks work at once. No device interrupts yet (as for the network
+  card).
+- `nt::disk`: disk N is `\Device\HarddiskN\DRN`, linked from
+  `\Device\HarddiskN\Partition0` and `\??\PhysicalDriveN` (Win32
+  `\\.\PhysicalDriveN`), each named at boot in number order and logged
+  (`disk: \Device\Harddisk1\DR1 (\\.\PhysicalDrive1): 49152 sectors (24
+  MiB), Virtio Block Device`, then its table: `disk 1: GPT read: N
+  partitions`, an MBR's lines, or `disk 1: no partition table (RAW)`);
+  a disk that cannot be named is logged and the next one named. Every
+  line about one disk names it (`disk N: ...`, or a device's name). A
+  device's `Range` says which disk it is on; every transfer, flush and
+  IOCTL of an open goes to that disk.
   - The device's descriptor grants all access to Administrators and
     SYSTEM only (an open is checked against it; a standard user gets
     STATUS_ACCESS_DENIED, as on Windows). An open (`ObjectBody::Disk`)
@@ -12301,6 +12845,10 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
     Device"; `disk::identity`); an output that holds the first 8 bytes
     gets as much as fits (the size is read from them, as Windows'
     callers do). StorageAccessAlignmentProperty is the volume's answer.
+    IOCTL_STORAGE_GET_DEVICE_NUMBER answers STORAGE_DEVICE_NUMBER
+    (FILE_DEVICE_DISK, the disk's number, the partition's: 0 for the
+    whole disk), on a disk or partition device: how a program maps a
+    handle to its `\\.\PhysicalDriveN`.
     kernel32's DeviceIoControl goes to NtDeviceIoControlFile
     (NtFsControlFile for FILE_DEVICE_FILE_SYSTEM codes).
   - FileFsDeviceInformation says FILE_DEVICE_DISK (GetFileType:
@@ -12316,7 +12864,15 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   StorageAccessAlignmentProperty (512-byte logical, 4 KiB physical
   sectors: a 512e disk, as FileFsSectorSizeInformation reports), flush.
   Other IOCTLs are recorded.
-- Tests: `disk_test` (as SYSTEM) on a 16 MiB image xtask creates for it
+- Tests: `multi_disk_test` (as SYSTEM, four marked scratch disks: two
+  on virtio-blk, one on NVMe, one on AHCI; xtask's `EXTRA_DISKS`): each
+  found by its mark among `\\.\PhysicalDrive0` to 15 (the names with no
+  disk fail with ERROR_FILE_NOT_FOUND); each one's device number,
+  length, geometry, descriptor, layout and Partition0; two of them given
+  a GPT each, each layout then its own; a sector written through each
+  `\Device\HarddiskN\Partition1` lands on that disk only (xtask checks
+  the four images); the scenario expects the numbers in the order
+  above. `disk_test` (as SYSTEM) on a 16 MiB image xtask creates for it
   (`DISK_SCENARIOS`: size, what to write into the fresh image, what the
   image must hold after the run, checked on the host), and the same on
   AHCI and NVMe (`disk_test_ahci`, `disk_test_nvme`; xtask's
@@ -12347,33 +12903,70 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   the disk and no overlap with another; otherwise it is no table (RAW,
   the reason logged: `disk: sector 0 has the boot signature but no valid
   MBR (...)`). GET_DRIVE_LAYOUT_EX: PARTITION_STYLE_MBR, the disk
-  signature (offset 440), PartitionCount 4 (Microsoft's documentation:
-  a multiple of 4 on MBR disks, unused entries of type
-  PARTITION_ENTRY_UNUSED), the four entries in table order; each
+  signature (offset 440), PartitionCount 4 plus 4 per EBR (Microsoft's
+  documentation: a multiple of 4 on MBR disks, unused entries of type
+  PARTITION_ENTRY_UNUSED), sector 0's four entries in table order, then
+  the EBRs' (below); each
   PARTITION_INFORMATION_MBR has PartitionType, BootIndicator (0x80),
   RecognizedPartition (winioctl.h's IsRecognizedPartition: 0x01, 0x04,
-  0x06, 0x07, 0x0B, 0x0C, 0x0E) and HiddenSectors (the first LBA). The
-  partitions that are neither unused nor containers (0x05, 0x0F) are
-  numbered from 1 in table order; containers and unused entries are
-  number 0. Read at each call and at each naming of the partition devices
-  (`disk: MBR read: signature ..., N partitions`). Limits: logical
-  partitions in an extended partition are not read (the container is
-  reported in its slot; logged and recorded, `disk`/`MBR logical
-  partitions`); CheckSum and PartitionId are 0 (what Windows puts there
-  is unmeasured); a disk whose sector 0 is a volume's boot sector (a
-  "superfloppy") is RAW; MBR tables are not written (CREATE_DISK and
-  SET_DRIVE_LAYOUT_EX with PARTITION_STYLE_MBR: STATUS_NOT_SUPPORTED,
-  logged and recorded, `NtDeviceIoControlFile`/`disk MBR write`). Test:
-  `mbr_partition_test` (as SYSTEM, an empty 64 MiB disk: it writes an
-  empty MBR, then one with two primary partitions, raw through
-  `\\.\PhysicalDrive<N>`, and reads each back after
-  IOCTL_DISK_UPDATE_PROPERTIES; xtask checks the disk holds only what it
-  wrote). Both table tests take the disk's number as an argument on
-  Windows (GitHub issue #206).
+  0x06, 0x07, 0x0B, 0x0C, 0x0E) and HiddenSectors (the first LBA as the
+  entry holds it).
+  - **Logical partitions**: each container entry of sector 0
+    (winioctl.h's IsContainerPartition: 0x05, 0x0F), in slot order, is
+    followed through its chain of extended boot records
+    (`mbr::read_logical`): the first EBR at the container's first sector,
+    each an MBR-shaped sector whose entries are logical partitions (first
+    LBA relative to the EBR) and at most one link (a container entry,
+    first LBA relative to the extended partition's start) to the next
+    EBR; the chain ends at an EBR without a link. Linux's extended type
+    0x85 is not followed (Windows does not: that is the type's purpose);
+    it is a numbered partition like any other type (logged).
+  - Layout: sector 0's four entries, then each EBR's four in chain order
+    (PartitionCount 4 + 4 per EBR); a link is reported as a container
+    entry at its absolute offset. Partitions that are neither unused nor
+    containers are numbered from 1 in that order (the primary ones in
+    table order, a primary after the extended slot included, then the
+    logical ones in chain order: the numbering Windows documents for ARC
+    paths); containers, links and unused entries are number 0.
+    HiddenSectors is relative to the EBR for a logical partition and to
+    the extended partition for a link.
+  - Invariant: a chain is taken up to its first EBR that is not one, and
+    nothing of that EBR or after it: no 0x55AA, a bad boot indicator, an
+    entry of no sectors, two links, a link or a logical partition
+    outside the extended partition, a logical partition at its EBR's own
+    sector or overlapping a partition or EBR read before, an EBR inside
+    a logical partition, a link back to an EBR already read (a loop), or
+    more than `mbr::MAX_EBRS` (256) EBRs on the disk. The cut is a
+    warning with the extended partition, the EBR, the reason and how
+    many EBRs were taken (`disk: MBR entry N is an extended partition
+    ...: its chain of EBRs is cut at the EBR at LBA ... (...)`); the
+    link to the rejected EBR stays in the layout as the sector holds it.
+  - Read at each call and at each naming of the partition devices
+    (`disk: MBR read: signature ..., N partitions` with `(L logical in E
+    EBRs)` when there is an extended partition; per EBR `disk: EBR at LBA
+    ...: logical partition N (type ...) at LBA ... for ... sectors` and
+    where it links). Limits: CheckSum and PartitionId are 0 (what Windows
+    puts there is unmeasured); what Windows does with a broken chain is
+    unmeasured (gala keeps what precedes the cut, as above); a disk whose
+    sector 0 is a volume's boot sector (a "superfloppy") is RAW; MBR
+    tables are not written (CREATE_DISK and SET_DRIVE_LAYOUT_EX with
+    PARTITION_STYLE_MBR: STATUS_NOT_SUPPORTED, logged and recorded,
+    `NtDeviceIoControlFile`/`disk MBR write`).
+  - Test: `mbr_partition_test` (as SYSTEM, an empty 64 MiB disk: it
+    writes an empty MBR, then one with two primary partitions, then the
+    two with an extended partition of three logical partitions in a
+    chain of EBRs and a primary after it, raw through
+    `\\.\PhysicalDrive<N>`, and reads each back after
+    IOCTL_DISK_UPDATE_PROPERTIES, the layout and partitions 1 to 6 as
+    devices; xtask checks the disk holds only what it wrote); host unit
+    tests for chains that loop, leave the extended partition, overlap or
+    run past MAX_EBRS. Both table tests take the disk's number as an
+    argument on Windows (GitHub issue #206).
 - **Partition devices**: each GPT partition, and each numbered MBR
-  partition, is a disk device of its own,
-  `\Device\Harddisk0\Partition<N>` by its number (a `Range`: its
-  first sector and length; DR0's is the whole disk, number 0), named at
+  partition (primary or logical), is a disk device of its own,
+  `\Device\Harddisk<disk>\Partition<N>` by its number (a `Range`: its
+  disk, first sector and length; DR<disk>'s is the whole disk, number
+  0), named at
   boot and named again after each table written and at
   IOCTL_DISK_UPDATE_PROPERTIES (what a program that wrote sector 0 raw
   calls, as on Windows; the old ones unlinked; each logged). An open reads and writes at the partition's offsets,
@@ -12386,15 +12979,18 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partitions are `\Device\HarddiskVolume<N>` with these names as links,
   and an open handle keeps the range it was opened with across a new
   table.
-- Limits: no device interrupts and one request in flight (one command
-  slot, one I/O queue entry in use); one disk (the first controller
-  found, and on it the first AHCI port or NVMe namespace 1); 512-byte
+- Limits: no device interrupts and one request in flight per disk (one
+  command slot, one I/O queue entry in use); one disk per controller
+  (an AHCI HBA's first port with an ATA disk, an NVMe controller's
+  namespace 1: another port or namespace is not driven); numbers are
+  given at boot (no hot plug); 512-byte
   sectors only (a 4Kn disk is refused, logged); no ATAPI, port
   multipliers or hot plug; a handover does not quiesce the controller
   (the next kernel stops it before reprogramming it, which a DMA still
   in flight into the old kernel's memory would precede).
-- TODO: device interrupts, more than one request in flight, more than
-  one disk.
+- TODO: device interrupts, more than one request in flight, every
+  port of an AHCI HBA and every namespace of an NVMe controller, USB
+  mass storage (a USB stick as a disk).
 
 ### Installing gala onto a disk
 
@@ -12408,7 +13004,10 @@ asks its questions and shows the reports. Both run as an administrator,
 as `\\.\PhysicalDrive<n>` needs.
 
 - **The system** is behind `setup::install::Platform`: files, device
-  opens, DeviceIoControl, sector reads and writes, flushes, GUIDs, and
+  opens, DeviceIoControl, sector reads and writes, flushes, GUIDs, the
+  firmware (GetFirmwareType: BIOS or UEFI; an ARM64 machine is UEFI
+  whatever it answers, since a kernel that came up through a handover
+  has no runtime services and its kernel32 then answers BIOS), and
   `note`.
   `setup::win` is it on gala and Windows (kernel32); the host tests use a
   machine in memory (`cargo test -p setup`: the steps' order, the IOCTLs
@@ -12429,7 +13028,14 @@ as `\\.\PhysicalDrive<n>` needs.
     IOCTL_DISK_SET_DRIVE_LAYOUT_EX with an EFI system partition (256 MiB
     at 1 MiB) and gala's C: partition over the rest of the usable range
     (`Plan`: whole MiB; at least 64 MiB, else refused with the size
-    needed), IOCTL_DISK_UPDATE_PROPERTIES.
+    needed), IOCTL_DISK_UPDATE_PROPERTIES. On a BIOS machine a third
+    partition, a BIOS boot partition (type
+    {21686148-6449-6E6F-744E-656564454649}, whose bytes spell
+    `Hah!IdontNeedEFI`) in the gap from LBA 34 (the first usable with
+    128 entries) to 2047, 1007 KiB; before anything is written the
+    release's Limine BIOS boot code (`boot/limine/limine-bios-hdd.bin`,
+    a first stage with the boot signature and a second that fits the
+    partition) and `boot/limine/limine-bios.sys` are checked there.
   - `Esp`: the EFI system partition, opened as
     `\\?\GLOBALROOT\Device\Harddisk<disk>\Partition<n>`, gets a FAT32
     volume of the release's files (`setup::fat32`: Microsoft's FAT32
@@ -12437,6 +13043,17 @@ as `\\.\PhysicalDrive<n>` needs.
     release makes the same volume), flushed; or, into free space beside
     an EFI system partition that is there, the files are added to its
     volume (below).
+  - `BiosBoot` (12, `bios boot` in the `setup:` lines; a BIOS machine
+    only): Limine's BIOS boot code onto the disk as Limine's own
+    `bios-install` writes it (its logic ported, THIRD_PARTY.md): the
+    second stage (22 KiB) into the BIOS boot partition, then sector 0,
+    read first, with the first stage in place of its boot code
+    (`bios_boot_sector`: the 6 bytes at 218 and the 70 from 440, the
+    disk signature and the protective MBR's table, kept; the second
+    stage's byte offset written at 0x1a4). The second stage before the
+    first, so a write cut short never leaves a first stage pointing at
+    nothing. The EFI system partition is written as on UEFI, so the
+    disk boots by either firmware ("Boot").
   - `Flush`: the disk flushed. `Done`: what the disk now is.
   - Not install steps, reported the same way as `Noted`: `Disks` (a
     disk listed for a choice), `Confirm` (its erasure asked),
@@ -12490,11 +13107,25 @@ as `\\.\PhysicalDrive<n>` needs.
     (`EFI/BOOT/BOOTX64.EFI`, or BOOTAA64.EFI) of the EFI system partition
     gala's files are in, as on an erased disk; the partition need not be
     the first (`install_free_space`: partition 3). Where that path is
-    another system's, the install is done but the disk does not boot gala
-    by itself: its `done` words say so ("gala's loader is EFI/gala/, which
-    boots only once a firmware boot entry names it (gala makes none
-    yet)"), and `Installed::boots` is false. A firmware boot entry (UEFI
-    variables) is the open item (ROADMAP IN step 3). gala's tree keeps the
+    another system's (`Installed::boots` false), the `BootEntry` step
+    (11, `boot entry` in the `setup:` lines) makes the firmware's boot
+    entry for gala's loader, as BCDBoot makes Windows': `setup::bootentry`
+    writes a `Boot####` (an EFI_LOAD_OPTION, active, described `gala`,
+    whose device path is the short form UEFI 3.1.2 expands: a hard drive
+    node naming the EFI system partition by number, start LBA, size and
+    GPT partition GUID, then the file path `\EFI\gala\BOOTX64.EFI`)
+    with NV|BS|RT and puts it first in `BootOrder`. An option whose
+    device path is the same is reused and moved first (BCDBoot's default
+    for an existing entry); otherwise the lowest free number is taken
+    (those in BootOrder looked at first, then Boot0000 up). Every read
+    comes before the first write, and the option is written before
+    BootOrder. The front end enables SeSystemEnvironmentPrivilege first
+    (`setup::win`). The `done` words then say the disk boots gala
+    through that entry ("boots gala through the firmware's boot entry
+    Boot0004 (first in its boot order)"); when it cannot be made (no UEFI
+    variables, a refused write) the step fails with the reason, which
+    `gala setup` prints, the install is still done and its words say
+    gala's loader boots only once a boot entry names it. gala's tree keeps the
     release's own paths (`boot/` at the volume's root, as the image's),
     because the sealed limine.conf names its files by those paths and its
     hash is enrolled in the loader (R8, "Chain of trust"); a volume where
@@ -12535,14 +13166,18 @@ as `\\.\PhysicalDrive<n>` needs.
   stream"), whichever front end drove it. The library reports to the
   front end and to the kernel from the same call, so neither can say a
   step the other did not.
-- **The disks** (`setup::disks`): `\\.\PhysicalDrive0` to 15, each with
+- **The disks** (`setup::disks`): `\\.\PhysicalDrive0` to 15 (every
+  disk the kernel drives, "Disk": a machine booted from a CD or another
+  disk lists its target disk beside it), each with
   its size (IOCTL_DISK_GET_LENGTH_INFO), its model
   (IOCTL_STORAGE_QUERY_PROPERTY's StorageDeviceProperty: vendor and
   product; "Disk" below) and what is on it (IOCTL_DISK_GET_DRIVE_LAYOUT_EX:
   `empty`; how many partitions and the largest free run, "2 partitions,
   394 MiB free", or "(MBR)"; or gala's C:), the layout kept for a
-  free-space plan (`Disk::free_plan`). A disk holding a partition of
-  gala's C: type is listed and not offered: the machine may run from it
+  free-space plan (`Disk::free_plan`), and the machine's firmware (a
+  BIOS machine's disks offer no free-space install: its firmware boots
+  the code in a disk's first sector, which another system there owns).
+  A disk holding a partition of gala's C: type is listed and not offered: the machine may run from it
   (`gala setup <disk> --erase` still takes it).
 - **The window** (installer.exe; its pages are the crate's library,
   `installer::Model`, host-tested with `cargo test -p installer`): the
@@ -12655,7 +13290,11 @@ as `\\.\PhysicalDrive<n>` needs.
   512 MiB disk and restarts the machine; the last boot is from the disk
   alone, to the desktop); `install_unattended_refused` (`disk = 0` on a
   disk holding gala's C: partition: refused with the reason, the table
-  and the EFI system partition unchanged); `install_free_space` (`gala
+  and the EFI system partition unchanged); `install_second_disk` (the
+  machine runs from disk 0, which holds gala's C:, and its answer file's
+  `only-empty` passes over it, listed and not offered, to the empty 512
+  MiB disk 1, which gets the GPT and EFI system partition; disk 0's
+  table and partition 1 unchanged); `install_free_space` (`gala
   setup 0 --free-space` on a 512 MiB GPT disk with two data partitions
   of known bytes at 1 and 480 MiB: gala's EFI system partition and C:
   become partitions 3 and 4 in the run between; the last boot is from the
@@ -12665,34 +13304,53 @@ as `\\.\PhysicalDrive<n>` needs.
   yes`, `reboot = yes`, on a disk whose EFI system partition mtools made
   as another system's, FAT32 with 1 KiB clusters, holding
   `EFI/Microsoft/Boot/bootmgfw.efi`, and a data partition after it:
-  gala's files go into that volume, C: is partition 3, the last boot is
-  from the disk alone; the check finds the volume clean by `fsck.fat -n`,
-  the other system's file and the data partition unchanged). xtask lays
-  these disks out and checks them as whole files (`FILE_DISKS`).
+  and, at the removable-media path, a loader the firmware cannot start:
+  gala's files go into that volume, its loader into `EFI/gala/`, the
+  boot entry "gala" is made first in BootOrder (its number, after the
+  firmware's own options, is not expected: OVMF builds differ in how
+  many they make), C: is partition 3, the last boot is from the disk
+  alone through that entry, `efi: booted through Boot#### "gala"`; the
+  check finds the volume clean by
+  `fsck.fat -n`, the other system's files and the data partition
+  unchanged); its ARM64 twin `arm_install_free_space_esp` the same on
+  AAVMF, the other system's loader and gala's `BOOTAA64.EFI`. xtask
+  keeps a disk scenario's firmware variable store across its boots
+  (`machine_vars`, OVMF's or AAVMF's), as a machine keeps its NVRAM.
+  xtask lays these disks out and checks them as whole files
+  (`FILE_DISKS`, told the machine's architecture).
+  `install_bios` (`install_to_disk` booted by SeaBIOS: the BIOS boot
+  code and partition 3 written, the last boot from the disk alone by
+  BIOS to the desktop with C: in partition 2; xtask's check reads back
+  Limine's first stage in sector 0 pointing at LBA 34, the protective
+  MBR's entry and the BIOS boot partition's GPT entry).
   `cargo test -p setup` covers the answer file's reading and each rule's
   choice, ambiguity and refusals, the free space and the free-space
   plans and refusals, an existing EFI system partition (its files kept,
-  a taken removable-media path), on a machine in memory whose disks
+  a taken removable-media path and the boot entry made for it, or its
+  refusal), the boot option's layout, its number (a free one, gala's
+  own reused and moved first), a BIOS machine's install (the third
+  partition, sector 0 and the second stage byte for byte) and its
+  refusals (free space, a release without the boot code or with one
+  too large), on a machine in memory whose disks
   answer the layout IOCTLs as a disk does.
   `cargo test -p setup` reads the FAT32 back with its own reader and with
   mtools' `mtype` where the host has it.
 - Limits: GPT disks only for free space (MBR tables are not written:
-  ROADMAP IN step 1); no firmware boot entry (a reused EFI system
-  partition whose removable-media path is another system's leaves gala
-  installed but not booted by itself; ROADMAP IN step 3); an EFI system
+  ROADMAP IN step 1), and UEFI machines only (on a BIOS machine gala
+  installs by erasing the disk; an MBR-only BIOS that will not boot a
+  GPT disk's protective MBR is not provided for); the boot entry is
+  never made on a BIOS machine (nor by a kernel that came up through a
+  handover, which has no runtime services: "UEFI runtime services"); an EFI system
   partition is reused only if it is FAT32 of 512-byte sectors (a 4Kn
   disk's 260 MiB one is refused, as the kernel drives 512-byte sectors
   only); no partition is shrunk to make room (step 5's Windows-side
-  tool); one disk the
-  kernel drives (`\\.\PhysicalDrive0`: an installer booted from a USB
-  stick sees the machine's disk as disk 0 only while the stick is not a
-  disk gala drives). An answer file is found only among the image's
-  boot modules: the kernel reads neither the boot medium's own file
-  system (a file dropped on a downloaded image's USB stick is not seen;
-  its sealed limine.conf names the modules) nor a second removable disk
-  (it drives disk 0 only); `only-empty` means no partition table
-  entries, so once more disks are driven the disk the answer file came
-  from must be left out (a FAT "superfloppy" stick has none). On
+  tool). An answer file is found only among the image's boot modules:
+  the kernel reads neither the boot medium's own file system (a file
+  dropped on a downloaded image's USB stick is not seen; its sealed
+  limine.conf names the modules) nor another disk's (it reads no FAT
+  volume itself, and drives no USB stick); `only-empty` means no
+  partition table entries, so once an answer file is read from a disk,
+  that disk must be left out (a FAT "superfloppy" stick has none). On
   x86-64 the FADT's RESET_REG is not read (0xCF9 and the keyboard
   controller only).
 
@@ -12706,6 +13364,16 @@ new one) files' pages live in the data area ("A disk-backed C:" below);
 on an older layout 1 or 2 volume they live in memory and the log
 carries their data (Write records).
 
+- **Which disk** (`persist::choose_disk`, once, before C: is mounted;
+  `persist::system_disk` for the page file and the crash record): the
+  first disk by number whose GPT has a partition of gala's C: type, so
+  an installed machine keeps C: on its own disk wherever that is among
+  the machine's disks; with none, disk 0. Logged when the machine has
+  more than one disk (`persist: C:'s disk is disk 1 of 2, the first with
+  gala's C: partition`). Test: `persist_second_disk` (an empty data disk
+  0, the installed disk 1: C: kept on disk 1 without `persist`, disk 0
+  not written). Limit: with two installed disks the first is taken,
+  not the one the firmware booted from.
 - **Where** (`persist::volume_range`, ROADMAP IN step 2): on a disk with
   a GPT, C: is the partition of gala's C: type,
   {6A1A0C0D-E000-4C3A-8000-67616C614300} (`gpt::GALA_C_TYPE`), and the
@@ -13126,8 +13794,10 @@ session's is shown by nothing unless GalaSession attaches a presenter
   virtio-gpu ("Plan: graphics and GPU", G1). The kernel takes the
   framebuffer from the screen console on first use
   (`console::take_framebuffer`; the console then writes to the serial
-  port only) and starts the input thread. BIOS boots have no
-  framebuffer, so screen tests are UEFI scenarios; `noscreen` keeps the
+  port only) and starts the input thread. A BIOS boot's framebuffer is
+  a VBE mode Limine sets (`install_bios`'s last boot shows the desktop
+  on it), but xtask puts `noscreen` on the test images' BIOS boots, so
+  their screen tests are UEFI scenarios; `noscreen` keeps the
   framebuffer off (boot tests use it); gala-um has no screen (without
   `presenter=`, which gala-um does not take yet, the window syscalls
   return STATUS_NOT_SUPPORTED).
@@ -13520,6 +14190,101 @@ through the screen check).
   than a gone window is a warning; gone windows' icons are logged as
   removed.
 
+#### The taskbar's network icon
+
+Code: `desktop/wifi.rs` (the message, the flyout's model and pixels,
+the password's keeping; host tests there), its wiring in
+`desktop/mod.rs` (the slot, hits, keys, layers), `nt::action`
+(WifiState, WifiNote, WifiSecret; `start_wifi`, `start_wifi_agent`),
+`user/gala/src/wlan.rs` (`gala wifi` and its agent) over
+`user/gala/src/wifi.rs` (what the bytes mean, the order, the bars, the
+profile XML, the message; host tests). Test: `wifi_test` (scenarios
+`wifi_cli`, `wifi_none`, `wifi_ui` with its screen check).
+
+- **The shell draws, a program reads.** The kernel's shell never talks
+  to the wireless device: `gala wifi agent`, which the kernel starts at
+  boot as the boot user where the desktop has a shell and `nt::wlan`
+  has an adapter (suspended until the shell knows its pid; the only
+  process whose WifiState is taken: STATUS_ACCESS_DENIED for others),
+  follows wlanapi's notifications (ACM and MSM; the callback only
+  records and signals, the main thread reads the state again) and sends
+  GalaDesktopAction's WifiState (18): a text of tab-split lines, `wifi
+  1 <present> <bars> <quality> <connected SSID>`, `status <text>`, and
+  `net <bars> <quality> <flags c|s|l> <SSID>` per network in the
+  command's order (cut at 520 units, the weakest first). Bars, order
+  and status words are `gala::wifi`'s, so the flyout and `gala wifi
+  scan` never disagree. When the agent ends the icon goes (logged).
+- **The icon**: the slot next to the clock (the programs' icons left of
+  it), four rising bars (3 px wide, 4 to 13 high) lit from the left as
+  `gala::wifi::bars` gives for the signal (0 at quality 0, 1 below 40,
+  2 below 60, 3 below 80, else 4: gala's steps, Microsoft documents
+  none); dim with a small cross when nothing is connected; no icon
+  without an adapter. Its tip: `Wi-Fi: <SSID>, signal N%` or `Wi-Fi:
+  not connected`. There is no wired indication: shasha has none.
+- **The flyout** (a click on the icon; it asks for a scan, `gala wifi
+  scan`, as Windows scans when its list opens): 360 px at the right
+  above the taskbar, a head, the networks (the connected one first,
+  then by signal), the selected one opened with its password box (a
+  secured network not saved and not connected) and buttons (Connect or
+  Disconnect, and Forget for a saved one), a status line with the
+  agent's last word (`Connecting to X...`, `Couldn't connect to X: wrong
+  password`, `Connected to X`, `Disconnected from X`) or the shell's
+  own until then. Keys: Up and Down select, Enter does the first
+  action (or moves to the password box, where it connects), Tab and
+  Shift+Tab move between the list, the box and the buttons (Enter and
+  Space press them), Escape closes; typed characters are a US layout's.
+  A click selects or presses; one beside it closes it, as the start
+  menu's; opening the start menu closes it. A typed password's attempt
+  that fails (gala deletes the profile it made, so the network needs a
+  password again) gives the focus back to the password box
+  (`Flyout::sent`), for the next try.
+- **Actions are `gala wifi`**: Connect, Disconnect and Forget run
+  `C:\gala\gala.exe wifi connect "<SSID>" [--password-from-flyout]`,
+  `wifi disconnect`, `wifi forget "<SSID>"` as the boot user with no
+  window (`Launch::Wifi`, `nt::action::start_wifi`; the SSID quoted as
+  CommandLineToArgvW reads it). A password typed (8 to 63 printable
+  characters, checked before anything runs) stays in the shell
+  (`wifi::Secret`); the connect starts suspended, the shell binds the
+  password to its pid, then it runs and asks with WifiSecret (20),
+  which answers that process alone, for that SSID, once
+  (STATUS_NOT_FOUND otherwise); the answer is wiped in the kernel once
+  copied out (`syscalls::Wiped`). The shell's copies are wiped when
+  taken, when the flyout closes and when the process ends without
+  asking. A password is never logged or put in a command line.
+- **`gala wifi`** (the command): `status` (adapter, GUID, state, SSID,
+  profile, BSSID, signal with its bars, security, channel, speed,
+  address from iphlpapi's GetAdaptersAddresses for the adapter named
+  by the GUID, else `none`), `scan` (WlanScan and its scan_complete,
+  then the list), `connect` (a saved network by its profile; else a
+  WLANProfile saved first with WlanSetProfile, then WlanConnect and the
+  wait for its connection_complete; a profile it saved for a connection
+  that failed is deleted again, as Windows keeps none for a network it
+  could not join), `disconnect` (no error when nothing is connected),
+  `forget` (WlanDeleteProfile of the profile named, exactly or the one
+  matching without case). The password from `--password-stdin` (the
+  first line), `--password` (with a warning that other processes can
+  read a command line) or `--password-from-flyout`; each copy wiped.
+  wlanapi is loaded at run time, so gala.exe still imports only
+  kernel32 and ntdll and a wlanapi without an export is
+  `error 127 (ERROR_PROC_NOT_FOUND): wlanapi.dll has no <name>`. Exit
+  codes: no adapter or no such network or profile 2, usage 1 (a
+  secured network with no password, a password of the wrong length, two
+  password options), a failed connection 4 with Microsoft's reason in
+  words.
+- **Observability**: every `gala wifi` action tells the kernel its
+  outcome (WifiNote, 19): `wifi: <action>: <outcome> (pid N[, error
+  E][, reason 0xR])` and a `net` event `wifi`; the shell logs `desktop:
+  wifi icon: connected to <SSID> (N bars)` (`not connected`, `none`) and
+  `desktop: wifi status: <text>` when they change, `desktop: wifi
+  flyout open: N networks`, `closed`, `desktop: wifi flyout: <op>
+  <SSID>`, `desktop: wifi flyout runs <gala> <args> (pid N)`, the
+  password's hand-over (`went to pid N`, or a refusal), each a `window`
+  event (`wifi icon`, `wifi status`, `wifi flyout`).
+- **Limits**: one interface (the first); the agent is not started
+  again if it ends; the US layout for passwords; the flyout lists at
+  most ten networks; no wired adapter's icon; no hidden networks (an
+  SSID typed by hand), 802.1X or WEP profiles from the flyout.
+
 #### Window behaviour
 
 Every action on a window (taskbar, caption buttons, Snap keys, the
@@ -13831,12 +14596,12 @@ CLI-first.
 process list and `kill`, `stats`, `attach` (the console switch,
 "Presenters (B3a)"), the package commands ("Installing software"),
 `gaps` (ROADMAP GR), `linux-install` and `setup` ("Installing gala onto
-a disk").
+a disk"), `wifi` ("The taskbar's network icon").
 
 - **One description per command** (`user/gala/src/commands.rs`,
   `COMMANDS`): its words (`gaps show` is two), aliases (winget's `add`,
   `find`, `ls`, `update`, `remove`, `rm`), summary, category (desktop,
-  processes, programs, sessions, machine, diagnostics), effect (reads,
+  network, processes, programs, sessions, machine, diagnostics), effect (reads,
   changes, destroys: ends, closes, removes or erases), whether it
   reaches outside the machine, and its arguments (a word, a number, a
   window, a choice, `--flag`, `--option value`; required or not; one may
@@ -13898,7 +14663,8 @@ if it is one of them, else the newest). ROADMAP MCP.
   ending `[gala exited with code N: <meaning>]`. Output past 256 KiB is
   cut, and says so.
 - **Offered**: `gala_tools` and the commands that only read (windows,
-  programs, tray, ps, stats, search, list, gaps, gaps show). `gala_tools`
+  programs, tray, wifi status, wifi scan, ps, stats, search, list, gaps,
+  gaps show). `gala_tools`
   with no argument lists the categories (summary, how many tools, how
   many offered); with a category, its tools with their schemas, hints
   and whether they are offered. A call of a tool that changes the
@@ -25772,8 +26538,9 @@ ROADMAP.
 - Registry: symbolic link keys, Vista's WOW64 reflection, hive files in
   Windows' format.
 - Files on the disk are kept in memory, not read on demand (D2).
-- Devices are polled: no interrupts for virtio-net, virtio-blk or
-  virtio-gpu.
+- Devices are polled: no interrupts for virtio-net, virtio-blk,
+  virtio-gpu or the serial ports' 16550 (nt::serial polls it every
+  millisecond while a port is open).
 - Sockets: AcceptEx with receive data (refused, recorded in the
   ledger), ConnectEx with send data, IPv6, socket options with effect,
   telling a reset from a FIN on receive.

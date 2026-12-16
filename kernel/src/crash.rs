@@ -78,7 +78,7 @@ pub fn mounted(first: u64) -> bool {
     AREA.store(first, Ordering::Release);
     let Some(mut guard) = BUFFER.try_lock() else { return false };
     let (buf, _) = &mut *guard;
-    if crate::disk::read(first, buf).is_err() {
+    if crate::disk::read(crate::nt::persist::system_disk(), first, buf).is_err() {
         return false;
     }
     let Some(text) = decode(buf) else { return false };
@@ -87,7 +87,8 @@ pub fn mounted(first: u64) -> bool {
         crate::info!("crash: {}", core::str::from_utf8(line).unwrap_or("(not UTF-8)"));
     }
     buf.fill(0);
-    let cleared = crate::disk::write(first, buf).and_then(|()| crate::disk::flush());
+    let cleared = crate::disk::write(crate::nt::persist::system_disk(), first, buf)
+        .and_then(|()| crate::disk::flush(crate::nt::persist::system_disk()));
     if cleared.is_err() {
         crate::warn!("crash: the record could not be cleared");
     }
@@ -116,7 +117,7 @@ pub fn save(info: &core::panic::PanicInfo, backtrace: &dyn fmt::Display) {
     let (buf, len) = &mut *guard;
     let n = *len - HEADER;
     seal(buf, n);
-    if crate::disk::write_in_panic(first, buf).is_ok() {
+    if crate::disk::write_in_panic(crate::nt::persist::system_disk(), first, buf).is_ok() {
         crate::console::emergency_println(format_args!(
             "crash: the record is on the disk (sector {first}); the next boot prints it"
         ));

@@ -430,6 +430,13 @@ pub(super) fn effective_privilege(call: &Call<'_>, luid: u64) -> bool {
     with_token(call, |t| t.privileges.iter().any(|p| p.luid == luid && p.attributes & 2 != 0))
 }
 
+/// Whether the caller's effective token is elevated (BUILTIN\\Administrators
+/// enabled, not deny-only) or LocalSystem's: wlanapi's plaintext keys
+/// (WLAN_PROFILE_GET_PLAINTEXT_KEY) are for these only.
+pub(super) fn effective_elevated(call: &Call<'_>) -> bool {
+    with_token(call, |t| t.elevated() || t.user.sid == LOCAL_SYSTEM)
+}
+
 /// The token a private-object call names (`h`, needing TOKEN_QUERY), or
 /// None for a NULL handle; `f` runs on its data.
 fn with_client_token<R>(

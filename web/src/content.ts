@@ -71,7 +71,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Files and disk",
         path: "kernel/src/fs, kernel/src/disk",
         status: "works",
-        what: "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily.",
+        what: "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily; every disk the machine has is driven and named as Windows names it.",
       },
       {
         name: "Networking",
@@ -84,6 +84,12 @@ export const componentGroups: ComponentGroup[] = [
         path: "kernel/src/display",
         status: "works",
         what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.",
+      },
+      {
+        name: "Serial ports",
+        path: "kernel/src/nt/serial",
+        status: "building",
+        what: "A PC's second 16550 UART as COM2, with Windows' serial API over it: the line's settings, the timeouts, the modem lines and the events a program waits for. USB serial adapters are next.",
       },
       {
         name: "Kernel handover",
@@ -240,7 +246,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "The installer",
         path: "user/installer, user/gala",
         status: "building",
-        what: "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.",
+        what: "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, whichever of the machine's disks it is, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.",
       },
       {
         name: "Inspecting a process",
@@ -1101,6 +1107,6 @@ export const usb: {
     "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. What the screen shows when one stops is worth reporting.",
     "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).",
     "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card and its Wi-Fi have no driver yet, and there is no sound.",
-    "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.",
+    "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI or BIOS PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.",
   ],
 };

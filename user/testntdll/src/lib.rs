@@ -534,6 +534,13 @@ syscall_stubs! {
     );
     NtQuerySystemInformation = 0x36, fn(class: u32, buf: *mut u8, len: u32, ret: *mut u32);
     NtSetSystemInformation = 0x1c6, fn(class: u32, buf: *mut u8, len: u32);
+    // The firmware's variables: gala's numbers, UNVERIFIED.
+    NtQuerySystemEnvironmentValueEx = 0x7f62, fn(
+        name: *const u8, guid: *const u8, value: *mut u8, length: *mut u32, attributes: *mut u32
+    );
+    NtSetSystemEnvironmentValueEx = 0x7f63, fn(
+        name: *const u8, guid: *const u8, value: *const u8, length: u32, attributes: u32
+    );
     NtDuplicateObject = 0x3c, fn(
         source_process: isize, source: usize, target_process: isize, target: *mut usize,
         access: u32, attributes: u32, options: u32
@@ -1219,28 +1226,256 @@ static STARTUP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 
 /// Runs `f` holding the loader lock.
 pub(crate) fn with_loader_lock<R>(f: impl FnOnce() -> R) -> R {
+    loader_lock_enter();
+    let r = f();
+    loader_lock_leave();
+    r
+}
+
+/// Takes the loader lock if this thread holds it already (one level
+/// deeper) or no thread does: whether it was taken.
+fn loader_lock_try_enter(me: usize) -> bool {
     use core::sync::atomic::Ordering;
-    let me = thread_id();
     if LOADER_OWNER.load(Ordering::Acquire) == me {
         LOADER_DEPTH.fetch_add(1, Ordering::Relaxed);
-        let r = f();
-        LOADER_DEPTH.fetch_sub(1, Ordering::Relaxed);
-        return r;
+        return true;
     }
+    if LOADER_OWNER.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+        LOADER_DEPTH.store(1, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+/// How long a wait for the loader lock goes on before the waiter
+/// records whose it is (100 ns units: a second).
+const LOADER_WAIT_SAY_AFTER: u64 = 10_000_000;
+
+/// The loader lock's ledger rows: kind `waited`, named as gala_lock's
+/// rows are (`<dll>!<what the lock guards>(<what happened>)`).
+const LOADER_HELD_BY: &str = "ntdll.dll!loader lock(held by another thread)";
+const LOADER_WAITED_FOR: &str = "ntdll.dll!loader lock(waited for it)";
+
+/// KUSER_SHARED_DATA.InterruptTime (+0x08, a KSYSTEM_TIME: LowPart,
+/// High1Time, High2Time), in 100 ns units since boot.
+fn interrupt_time() -> u64 {
+    loop {
+        // SAFETY: KUSER_SHARED_DATA is mapped read-only at 0x7ffe0000 in
+        // every process; the high part is read on both sides of the low
+        // one, as the writer stores High2Time, LowPart, High1Time.
+        let (high1, low, high2) = unsafe {
+            (
+                core::ptr::read_volatile(0x7ffe_000c as *const u32),
+                core::ptr::read_volatile(0x7ffe_0008 as *const u32),
+                core::ptr::read_volatile(0x7ffe_0010 as *const u32),
+            )
+        };
+        if high1 == high2 {
+            return (u64::from(high1) << 32) | u64::from(low);
+        }
+    }
+}
+
+/// Takes the loader lock, waiting for it (spinning, then yielding).
+/// Since programs hold it too (LdrLockLoaderLock), a wait can be for a
+/// thread that never lets go: past a second the waiter writes a
+/// `waited` ledger row naming the holder, and one with the milliseconds
+/// waited once it has the lock.
+fn loader_lock_enter() {
+    use core::sync::atomic::Ordering;
+    let me = thread_id();
     let mut spins = 0u32;
-    while LOADER_OWNER.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed).is_err() {
+    let mut since = None;
+    let mut said = false;
+    while !loader_lock_try_enter(me) {
         spins += 1;
         if spins < 100 {
             core::hint::spin_loop();
-        } else {
-            NtYieldExecution();
+            continue;
+        }
+        let began = *since.get_or_insert_with(interrupt_time);
+        if !said && interrupt_time().saturating_sub(began) >= LOADER_WAIT_SAY_AFTER {
+            let holder = LOADER_OWNER.load(Ordering::Relaxed);
+            GalaRecordMissing(LOADER_HELD_BY.as_ptr(), LOADER_HELD_BY.len(), 10, holder as u64);
+            said = true;
+        }
+        NtYieldExecution();
+    }
+    if let (true, Some(began)) = (said, since) {
+        let ms = interrupt_time().saturating_sub(began) / 10_000;
+        GalaRecordMissing(LOADER_WAITED_FOR.as_ptr(), LOADER_WAITED_FOR.len(), 10, ms);
+    }
+}
+
+/// Lets go of one level of the loader lock, which this thread holds.
+fn loader_lock_leave() {
+    use core::sync::atomic::Ordering;
+    if LOADER_DEPTH.fetch_sub(1, Ordering::Relaxed) == 1 {
+        LOADER_OWNER.store(0, Ordering::Release);
+    }
+}
+
+/// LDR_LOCK_LOADER_LOCK_FLAG_RAISE_ON_ERRORS (and the unlock's flag of
+/// the same value): an error is raised as an exception, not returned.
+const LDR_LOCK_RAISE_ON_ERRORS: u32 = 1;
+/// LDR_LOCK_LOADER_LOCK_FLAG_TRY_ONLY: take it only if that need not
+/// wait.
+const LDR_LOCK_TRY_ONLY: u32 = 2;
+/// LDR_LOCK_LOADER_LOCK_DISPOSITION_LOCK_ACQUIRED, _NOT_ACQUIRED.
+const LDR_LOCK_ACQUIRED: u32 = 1;
+const LDR_LOCK_NOT_ACQUIRED: u32 = 2;
+const STATUS_INVALID_PARAMETER_1: u32 = 0xc000_00ef;
+const STATUS_INVALID_PARAMETER_2: u32 = 0xc000_00f0;
+const STATUS_INVALID_PARAMETER_3: u32 = 0xc000_00f1;
+
+/// Takes handed out by LdrLockLoaderLock, numbering its cookies.
+static LOADER_TAKES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// A cookie for a take of the loader lock by thread `me`: the thread's
+/// low 12 bits at bit 16, a take number (1-0xffff, so never 0, which
+/// is "no cookie") below. Nothing above bit 27.
+fn loader_cookie(me: usize) -> usize {
+    let take = LOADER_TAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 0xffff + 1;
+    ((me & 0xfff) << 16) | take as usize
+}
+
+/// Whether `cookie` is one LdrLockLoaderLock gave thread `me` for a take
+/// it still holds.
+fn loader_cookie_valid(cookie: usize, me: usize) -> bool {
+    use core::sync::atomic::Ordering;
+    cookie >> 28 == 0
+        && (cookie >> 16) & 0xfff == me & 0xfff
+        && cookie & 0xffff != 0
+        && LOADER_OWNER.load(Ordering::Acquire) == me
+}
+
+/// What LdrLockLoaderLock and LdrUnlockLoaderLock do with an error:
+/// return it, or with RAISE_ON_ERRORS raise it.
+fn loader_lock_error(flags: u32, status: u32) -> u32 {
+    if flags & LDR_LOCK_RAISE_ON_ERRORS != 0 {
+        raise_status(status);
+    }
+    status
+}
+
+/// RtlRaiseStatus's work: a noncontinuable exception `status` raised at
+/// the caller.
+fn raise_status(status: u32) -> ! {
+    /// EXCEPTION_RECORD (x64: 152 bytes; x86: 80).
+    #[repr(C)]
+    struct ExceptionRecord {
+        code: u32,
+        flags: u32,
+        record: usize,
+        address: usize,
+        count: u32,
+        information: [usize; 15],
+    }
+    const EXCEPTION_NONCONTINUABLE: u32 = 1;
+    let mut record = ExceptionRecord {
+        code: status,
+        flags: EXCEPTION_NONCONTINUABLE,
+        record: 0,
+        address: 0,
+        count: 0,
+        information: [0; 15],
+    };
+    #[cfg(target_arch = "x86")]
+    seh::RtlRaiseException((&raw mut record).cast());
+    #[cfg(not(target_arch = "x86"))]
+    {
+        unsafe extern "system" {
+            /// seh.rs's (seh_arm64.rs's) assembly RtlRaiseException.
+            fn RtlRaiseException(record: *mut u8);
+        }
+        // SAFETY: a complete EXCEPTION_RECORD on this stack.
+        unsafe { RtlRaiseException((&raw mut record).cast()) };
+    }
+    // A noncontinuable exception is never resumed.
+    NtTerminateProcess(-1, status);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// LdrLockLoaderLock(Flags, *Disposition, *Cookie): takes the loader
+/// lock -- the one the loader holds while it changes PEB.Ldr's lists and
+/// runs DllMains -- for the caller, recursively. Both outputs are zeroed
+/// first. Flags: RAISE_ON_ERRORS (errors raised, not returned) and
+/// TRY_ONLY (not taken if another thread holds it: Disposition
+/// LOCK_NOT_ACQUIRED, STATUS_SUCCESS, no cookie); any other flag is
+/// STATUS_INVALID_PARAMETER_1, a missing Cookie
+/// STATUS_INVALID_PARAMETER_3, TRY_ONLY without a Disposition
+/// STATUS_INVALID_PARAMETER_2 (the argument checks of Wine's
+/// test_LdrLockLoaderLock, which records Windows'). Taken: Disposition
+/// LOCK_ACQUIRED (it is optional without TRY_ONLY) and a cookie for
+/// LdrUnlockLoaderLock.
+///
+/// # Safety
+/// `disposition` and `cookie` must each be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LdrLockLoaderLock(
+    flags: u32,
+    disposition: *mut u32,
+    cookie: *mut usize,
+) -> u32 {
+    // SAFETY: the caller's outputs, each null or writable.
+    unsafe {
+        if !disposition.is_null() {
+            disposition.write(0);
+        }
+        if !cookie.is_null() {
+            cookie.write(0);
         }
     }
-    LOADER_DEPTH.store(1, Ordering::Relaxed);
-    let r = f();
-    LOADER_DEPTH.store(0, Ordering::Relaxed);
-    LOADER_OWNER.store(0, Ordering::Release);
-    r
+    if flags & !(LDR_LOCK_RAISE_ON_ERRORS | LDR_LOCK_TRY_ONLY) != 0 {
+        return loader_lock_error(flags, STATUS_INVALID_PARAMETER_1);
+    }
+    if cookie.is_null() {
+        return loader_lock_error(flags, STATUS_INVALID_PARAMETER_3);
+    }
+    if flags & LDR_LOCK_TRY_ONLY != 0 && disposition.is_null() {
+        return loader_lock_error(flags, STATUS_INVALID_PARAMETER_2);
+    }
+    let me = thread_id();
+    if flags & LDR_LOCK_TRY_ONLY != 0 {
+        if !loader_lock_try_enter(me) {
+            // SAFETY: checked non-null above.
+            unsafe { disposition.write(LDR_LOCK_NOT_ACQUIRED) };
+            return STATUS_SUCCESS;
+        }
+    } else {
+        loader_lock_enter();
+    }
+    // SAFETY: as above.
+    unsafe {
+        if !disposition.is_null() {
+            disposition.write(LDR_LOCK_ACQUIRED);
+        }
+        cookie.write(loader_cookie(me));
+    }
+    STATUS_SUCCESS
+}
+
+/// LdrUnlockLoaderLock(Flags, Cookie): lets go of one take of the loader
+/// lock, the one LdrLockLoaderLock gave `cookie` for. A zero cookie (a
+/// TRY_ONLY take that did not get it) is nothing to do; a cookie that is
+/// not this thread's, or given while this thread holds nothing, is
+/// STATUS_INVALID_PARAMETER_2 and lets nothing go; a flag other than
+/// RAISE_ON_ERRORS is STATUS_INVALID_PARAMETER_1.
+#[unsafe(no_mangle)]
+pub extern "system" fn LdrUnlockLoaderLock(flags: u32, cookie: usize) -> u32 {
+    if flags & !LDR_LOCK_RAISE_ON_ERRORS != 0 {
+        return loader_lock_error(flags, STATUS_INVALID_PARAMETER_1);
+    }
+    if cookie == 0 {
+        return STATUS_SUCCESS;
+    }
+    if !loader_cookie_valid(cookie, thread_id()) {
+        return loader_lock_error(flags, STATUS_INVALID_PARAMETER_2);
+    }
+    loader_lock_leave();
+    STATUS_SUCCESS
 }
 
 /// LIST_ENTRY.
@@ -2659,6 +2894,8 @@ const STATUS_TO_ERROR: &[(u32, u32)] = &[
     (0xc000_005f, 1312), // NO_SUCH_LOGON_SESSION -> ERROR_NO_SUCH_LOGON_SESSION
     (0xc000_0060, 1313), // NO_SUCH_PRIVILEGE -> ERROR_NO_SUCH_PRIVILEGE
     (0xc000_0061, 1314), // PRIVILEGE_NOT_HELD -> ERROR_PRIVILEGE_NOT_HELD
+    (0xc000_0100, 203),  // VARIABLE_NOT_FOUND -> ERROR_ENVVAR_NOT_FOUND
+    (0xc000_00a2, 19),   // MEDIA_WRITE_PROTECTED -> ERROR_WRITE_PROTECT
     (0xc000_0078, 1337), // INVALID_SID -> ERROR_INVALID_SID
     (0xc000_007c, 1008), // NO_TOKEN -> ERROR_NO_TOKEN
     (0xc000_00a5, 1346), // BAD_IMPERSONATION_LEVEL -> ERROR_BAD_IMPERSONATION_LEVEL

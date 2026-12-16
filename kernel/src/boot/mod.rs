@@ -7,6 +7,7 @@
 //! is safe.
 
 pub mod acpi;
+pub mod efi;
 mod framebuffer;
 mod limine;
 pub mod smbios;
@@ -337,6 +338,10 @@ pub struct BootInfo {
     /// The ACPI RSDP's virtual (HHDM) address, 0 without one: the
     /// bootloader's, or after a handover the record's FIRMWARE section's.
     pub rsdp: u64,
+    /// UEFI's runtime services as the bootloader left them (Limine boots
+    /// on UEFI only): what `arch::efi` calls the firmware's variables
+    /// through, or why there are none.
+    pub efi: Result<efi::Runtime, efi::Missing>,
     pub framebuffer_facts: Option<FramebufferFacts>,
     /// The kernel's own executable file (ELF), to hand over to next time.
     pub kernel_file: Option<&'static [u8]>,
@@ -511,6 +516,9 @@ fn collect_handover(entry: HandoverEntry) -> Result<BootInfo, BootError> {
         // firmware table to give out ("Firmware tables").
         smbios: None,
         rsdp,
+        // Nor are the firmware's runtime services (the system table and
+        // the memory map were the first boot's bootloader's).
+        efi: Err(efi::Missing::Handover),
         framebuffer_facts,
         kernel_file,
         handover: Some(Received {
@@ -652,10 +660,59 @@ pub fn collect(handover: Option<HandoverEntry>) -> Result<BootInfo, BootError> {
         psci: acpi::read_psci(hhdm_offset, REQUESTS.rsdp.response().map_or(0, |r| r.address)),
         smbios: read_smbios(),
         rsdp: REQUESTS.rsdp.response().map_or(0, |r| r.address),
+        efi: read_efi(firmware, hhdm_offset),
         framebuffer_facts,
         kernel_file,
         handover: None,
     })
+}
+
+/// UEFI's runtime services, as the bootloader left them: the system
+/// table, its runtime services table and the runtime regions of the
+/// firmware's memory map (`efi`), read through the HHDM while the
+/// bootloader's memory is still there.
+fn read_efi(firmware: Option<FirmwareType>, hhdm: u64) -> Result<efi::Runtime, efi::Missing> {
+    if firmware != Some(FirmwareType::Efi64) {
+        return Err(efi::Missing::NotUefi);
+    }
+    let st =
+        REQUESTS.efi_system_table.response().ok_or(efi::Missing::NoResponse("system table"))?;
+    if st.address.is_null() {
+        return Err(efi::Missing::NoResponse("system table"));
+    }
+    // SAFETY: at base revision 5 and later the system table's address is
+    // HHDM-virtual and the table, the runtime services table and the
+    // vendor string are HHDM-mapped (`LIMINE_MEMMAP_RESERVED_MAPPED`),
+    // firmware memory nothing writes while the kernel reads it here.
+    let table = unsafe { core::slice::from_raw_parts(st.address, efi::SYSTEM_TABLE_LEN) };
+    let (revision, vendor_phys, runtime_phys) = efi::parse_system_table(table)?;
+    // SAFETY: as above, at the physical address the system table gives.
+    let rt = unsafe { phys_bytes(hhdm, runtime_phys, efi::RUNTIME_TABLE_LEN as u64) };
+    let services = efi::parse_runtime_table(rt)?;
+    let mut vendor = [0u16; 32];
+    if vendor_phys != 0 && vendor_phys % 2 == 0 {
+        // SAFETY: the vendor string, HHDM-mapped as above; 64 bytes of it
+        // at most (it is NUL-terminated, and only its start is kept).
+        let raw = unsafe { phys_bytes(hhdm, vendor_phys, 64) };
+        for (v, c) in vendor.iter_mut().zip(raw.chunks_exact(2)) {
+            *v = u16::from_le_bytes([c[0], c[1]]);
+            if *v == 0 {
+                break;
+            }
+        }
+    }
+    let map = REQUESTS.efi_memmap.response().ok_or(efi::Missing::NoResponse("EFI memory map"))?;
+    if map.memmap.is_null() || map.memmap_size == 0 {
+        return Err(efi::Missing::NoResponse("EFI memory map"));
+    }
+    // SAFETY: the firmware's memory map, `memmap_size` bytes at an
+    // HHDM-virtual address in bootloader-reclaimable memory, which is not
+    // reclaimed while the kernel boots.
+    let bytes = unsafe { core::slice::from_raw_parts(map.memmap, map.memmap_size as usize) };
+    let mut regions = [efi::Region::default(); efi::MAX_REGIONS];
+    let count = efi::runtime_regions(bytes, map.desc_size as usize, &mut regions)?;
+    let table_phys = (st.address as u64).wrapping_sub(hhdm);
+    efi::runtime(table_phys, revision, &vendor, services, regions, count)
 }
 
 /// The firmware's SMBIOS entry point, as the bootloader left it: the

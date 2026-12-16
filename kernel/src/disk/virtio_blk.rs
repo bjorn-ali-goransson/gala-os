@@ -74,18 +74,25 @@ pub struct VirtioBlk {
 }
 
 impl VirtioBlk {
-    /// Finds the first virtio-blk function and starts it.
-    pub fn probe() -> Result<Self, Error> {
-        let mut found: Option<Function> = None;
+    /// Every virtio-blk function, in PCI order (the first `N`).
+    pub fn find<const N: usize>() -> [Option<Function>; N] {
+        let mut found: [Option<Function>; N] = [None; N];
+        let mut n = 0;
         pci::for_each(|f| {
             let blk = f.vendor == VENDOR_VIRTIO
                 && (f.device == DEVICE_BLK_MODERN
                     || (f.device == DEVICE_BLK_TRANSITIONAL && f.subsystem == SUBSYSTEM_BLK));
-            if blk && found.is_none() {
-                found = Some(*f);
+            if blk && n < N {
+                found[n] = Some(*f);
+                n += 1;
             }
         });
-        let function = found.ok_or(Error::NotFound)?;
+        found
+    }
+
+    /// Starts virtio-blk function `function` (one of `find`'s).
+    pub fn start(function: &Function) -> Result<Self, Error> {
+        let function = *function;
         let mut dev = ModernDevice::new(&function, WANTED)?;
         let features = dev.features();
         // Configuration: capacity (u64, in 512-byte sectors) first.

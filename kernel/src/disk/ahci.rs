@@ -726,43 +726,51 @@ mod kernel {
     /// ABAR, the HBA's registers.
     const ABAR: u8 = 5;
 
-    /// Finds the first AHCI HBA with a usable ATA disk and sets it up;
-    /// each HBA that has none says why in the log.
-    pub fn probe() -> Option<(Ahci<KernelPlatform>, pci::Address)> {
-        let mut found: [Option<Function>; 8] = [None; 8];
+    /// Every AHCI HBA, in PCI order (the first `N`).
+    pub fn find<const N: usize>() -> [Option<Function>; N] {
+        let mut found: [Option<Function>; N] = [None; N];
         let mut n = 0;
         pci::for_each(|f| {
             let prog_if = f.config_u32(0x08) >> 8 & 0xff;
             if f.class == CLASS_STORAGE
                 && f.subclass == SUBCLASS_SATA
                 && prog_if == PROG_IF_AHCI
-                && n < found.len()
+                && n < N
             {
                 found[n] = Some(*f);
                 n += 1;
             }
         });
-        for f in found.iter().flatten() {
-            f.enable_memory_and_dma();
-            let regs = match Mmio::bar(f, ABAR, REGS_LEN) {
-                Ok(regs) => regs,
-                Err(e) => {
-                    warn!("disk: AHCI at {}: its registers could not be mapped ({e:?})", f.address);
-                    continue;
-                }
-            };
-            match Ahci::start(KernelPlatform::new(regs)) {
-                Ok(dev) => return Some((dev, f.address)),
-                Err(Error::NoDisk) => info!("disk: AHCI at {}: no ATA disk", f.address),
-                Err(e) => warn!("disk: AHCI at {}: not usable: {e}", f.address),
+        found
+    }
+
+    /// Sets AHCI HBA `f` (one of `find`'s) up with its first usable ATA
+    /// disk; an HBA that has none says why in the log.
+    pub fn probe(f: &Function) -> Option<Ahci<KernelPlatform>> {
+        f.enable_memory_and_dma();
+        let regs = match Mmio::bar(f, ABAR, REGS_LEN) {
+            Ok(regs) => regs,
+            Err(e) => {
+                warn!("disk: AHCI at {}: its registers could not be mapped ({e:?})", f.address);
+                return None;
+            }
+        };
+        match Ahci::start(KernelPlatform::new(regs)) {
+            Ok(dev) => Some(dev),
+            Err(Error::NoDisk) => {
+                info!("disk: AHCI at {}: no ATA disk", f.address);
+                None
+            }
+            Err(e) => {
+                warn!("disk: AHCI at {}: not usable: {e}", f.address);
+                None
             }
         }
-        None
     }
 }
 
 #[cfg(not(test))]
-pub use kernel::probe;
+pub use kernel::{find, probe};
 
 #[cfg(test)]
 mod tests {

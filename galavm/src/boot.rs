@@ -657,7 +657,8 @@ mod tests {
     }
 
     /// gala's own kernel, when it has been built: every request it makes
-    /// but the framebuffer and SMBIOS is answered (those galavm has not).
+    /// but the framebuffer, SMBIOS and UEFI's (its system table and memory
+    /// map: galavm is no UEFI firmware) is answered.
     #[test]
     fn answers_the_kernels_requests() {
         let path =
@@ -671,6 +672,8 @@ mod tests {
         assert_eq!(r.answered.len(), 11, "{:?}", r.answered);
         let framebuffer = [0x9d5827dcd881dd75, 0xa3148604f6fab11b];
         let smbios = [0x9e9046f11e095391, 0xaa4a520fefbde5ee];
-        assert_eq!(r.unanswered, vec![framebuffer, smbios]);
+        let efi_system_table = [0x5ceba5163eaaf6d6, 0x0a6981610cf65fcc];
+        let efi_memmap = [0x7df62a431d6872d5, 0xa4fcdfb3e57306c8];
+        assert_eq!(r.unanswered, vec![framebuffer, smbios, efi_system_table, efi_memmap]);
     }
 }

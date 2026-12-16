@@ -70,9 +70,10 @@ fn say(parts: &[&str]) {
 }
 
 /// What the command prints of a report: each step's words as it ends
-/// (a failure is printed by `failed`, as the command's error).
+/// (a failure is printed by `failed`, as the command's error), and the
+/// boot entry's failure, which the install goes on from.
 fn print(p: &Progress<'_>) {
-    if p.state == State::Done {
+    if p.state == State::Done || (p.step == Step::BootEntry && p.state == State::Failed) {
         say(&["gala setup: ", p.text]);
     }
 }
@@ -83,10 +84,12 @@ fn failed(f: Failure) -> u32 {
 }
 
 /// What the unattended install prints: each step as it ends, the disks
-/// and the confirmation the answer file gave, the restart.
+/// and the confirmation the answer file gave, the boot entry's failure,
+/// the restart.
 fn print_unattended(p: &Progress<'_>) {
     if p.state == State::Done
         || p.state == State::Noted
+        || (p.step == Step::BootEntry && p.state == State::Failed)
         || (p.step == Step::Reboot && p.state == State::Started)
     {
         say(&["gala setup: ", p.text]);
