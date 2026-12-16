@@ -994,6 +994,18 @@ export const ar: Record<string, string> = {
     "المثبّت: gala على قرص الجهاز",
   "A real laptop: gala on hardware, waiting for updates":
     "حاسوب محمول حقيقي: gala على العتاد، بانتظار التحديثات",
+  "Attaching a running process to a console window":
+    "ربط عملية قيد التشغيل بنافذة طرفية",
+  "A robot on gala: the hotel ombudsman":
+    "روبوت يعمل على gala: أمين المظالم في الفندق",
+  "Serial ports: COM ports and USB serial adapters":
+    "المنافذ التسلسلية: منافذ COM ومحوّلات USB التسلسلية",
+  "Kiosk mode: one application, full screen":
+    "وضع الكشك: تطبيق واحد بملء الشاشة",
+  "A fleet of machines managed from afar":
+    "أسطول من الأجهزة يُدار عن بُعد",
+  "Cameras":
+    "الكاميرات",
   "Wi-Fi: a dynamic interface, 802.11 and the Windows APIs":
     "Wi-Fi: واجهة ديناميكية و802.11 وواجهات Windows البرمجية",
   "A web browser: stock Edge":
