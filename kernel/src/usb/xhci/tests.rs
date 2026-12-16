@@ -4,7 +4,9 @@
 //! boot keyboard, a wheel mouse) that send the reports a test gives them,
 //! and a CDC Ethernet adapter (ECM or NCM, in its second configuration)
 //! whose bulk endpoints carry the frames a test gives and takes and whose
-//! notification endpoint the notifications a test gives.
+//! notification endpoint the notifications a test gives; and the serial
+//! adapters, a CDC-ACM function (with its SERIAL_STATE endpoint) and an
+//! FTDI FT232 (bulk endpoints only, a status header on every packet in).
 
 use super::*;
 use crate::disk::hw::fake::{Clock, FakeMem, Phys, Shared};
@@ -33,6 +35,15 @@ enum What {
     Keyboard,
     Mouse,
     Net(cdc::Model),
+    Acm,
+    Ftdi,
+}
+
+impl What {
+    /// A device whose bulk endpoints are 0x81 IN and 0x02 OUT.
+    fn bulk(self) -> bool {
+        matches!(self, What::Net(_) | What::Acm | What::Ftdi)
+    }
 }
 
 /// The adapter's MAC address and its string (iMACAddress 3).
@@ -315,9 +326,27 @@ impl Model {
                         cursors[n] = Cursor::from(deq);
                     }
                     let d = self.device(slot);
-                    assert!(matches!(d.what, What::Net(_)));
+                    assert!(matches!(d.what, What::Net(_) | What::Acm));
                     (d.bulk_in, d.bulk_out) = (cursors[0], cursors[1]);
                     (d.dci, d.interval, d.intr) = (n as u8, interval, notify);
+                    1
+                }
+                TRB_CONFIGURE_ENDPOINT if read(4).count_ones() == 3 => {
+                    // An FTDI chip's two bulk endpoints, no other.
+                    let (i, o) = (u32::from(NET_IN_DCI), u32::from(NET_OUT_DCI));
+                    assert_eq!(read(4), 1 | 1 << i | 1 << o, "configure: add flags");
+                    assert_eq!(read(32) >> 27, o, "context entries");
+                    let mut cursors = [Cursor::default(); 2];
+                    for (n, (dci, ty)) in [(i, 6), (o, 2)].into_iter().enumerate() {
+                        let e = u64::from((1 + dci) * 32);
+                        assert_eq!(read(e + 4) >> 3 & 7, ty, "endpoint type of DCI {dci}");
+                        assert_eq!(read(e + 4) >> 16, NET_MPS as u32, "max packet");
+                        let deq = u64::from(read(e + 8)) | u64::from(read(e + 12)) << 32;
+                        cursors[n] = Cursor::from(deq);
+                    }
+                    let d = self.device(slot);
+                    assert_eq!(d.what, What::Ftdi);
+                    (d.bulk_in, d.bulk_out) = (cursors[0], cursors[1]);
                     1
                 }
                 TRB_CONFIGURE_ENDPOINT => {
@@ -531,6 +560,37 @@ impl FakeDevice {
         c
     }
 
+    /// A board's CDC-ACM configuration: communications interface 0
+    /// (header, call management, ACM with line coding and break, union)
+    /// with SERIAL_STATE on 0x83, data interface 1 with 0x81 and 0x02.
+    fn acm_config() -> Vec<u8> {
+        let mps = NET_MPS as u8;
+        let mut c = std::vec![9, 2, 0, 0, 2, 1, 0, 0x80, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 1, 2, 2, 1, 0]);
+        c.extend_from_slice(&[5, 0x24, 0x00, 0x10, 0x01]);
+        c.extend_from_slice(&[5, 0x24, 0x01, 0x00, 1]);
+        c.extend_from_slice(&[4, 0x24, 0x02, 0x06]);
+        c.extend_from_slice(&[5, 0x24, 0x06, 0, 1]);
+        c.extend_from_slice(&[7, 5, 0x83, 3, 16, 0, 16]);
+        c.extend_from_slice(&[9, 4, 1, 0, 2, 0x0a, 0, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 2, mps, 0, 0]);
+        c.extend_from_slice(&[7, 5, 0x02, 2, mps, 0, 0]);
+        let total = c.len() as u16;
+        c[2..4].copy_from_slice(&total.to_le_bytes());
+        c
+    }
+
+    /// An FT232's configuration: one vendor interface, 0x81 and 0x02.
+    fn ftdi_config() -> Vec<u8> {
+        let mps = NET_MPS as u8;
+        std::vec![
+            9, 2, 32, 0, 1, 1, 0, 0xa0, 45, //
+            9, 4, 0, 0, 2, 0xff, 0xff, 0xff, 2, //
+            7, 5, 0x81, 2, mps, 0, 0, //
+            7, 5, 0x02, 2, mps, 0, 0,
+        ]
+    }
+
     fn config(&self) -> Vec<u8> {
         let (protocol, report_len, mps) = match self.what {
             What::Keyboard => (1, 63u16, 8),
@@ -538,6 +598,8 @@ impl FakeDevice {
             What::Net(model) => {
                 return Self::net_config(model, (self.setup[0] >> 16) as u16 & 0xff);
             }
+            What::Acm => return Self::acm_config(),
+            What::Ftdi => return Self::ftdi_config(),
         };
         let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0xa0, 50];
         c.extend_from_slice(&[9, 4, 0, 0, 1, 3, 1, protocol, 0]);
@@ -566,13 +628,17 @@ impl FakeDevice {
         let net = matches!(self.what, What::Net(_));
         match (request_type, request, value) {
             (0x80, 6, 0x0100) => {
-                let (product, configurations) = match self.what {
-                    What::Keyboard => (0x0001, 1),
-                    What::Mouse => (0x0002, 1),
-                    What::Net(_) => (0x0003, 2),
+                let (vendor, product, configurations) = match self.what {
+                    What::Keyboard => (0x1234u16, 0x0001u16, 1),
+                    What::Mouse => (0x1234, 0x0002, 1),
+                    What::Net(_) => (0x1234, 0x0003, 2),
+                    What::Acm => (0x1234, 0x0004, 1),
+                    What::Ftdi => (0x0403, 0x6001, 1),
                 };
-                let mut d = std::vec![18, 1, 0x00, 0x02, 0, 0, 0, 8, 0x34, 0x12];
-                d.extend_from_slice(&[product as u8, 0, 0, 1, 0, 0, 0, configurations]);
+                let mut d = std::vec![18, 1, 0x00, 0x02, 0, 0, 0, 8];
+                d.extend_from_slice(&vendor.to_le_bytes());
+                d.extend_from_slice(&product.to_le_bytes());
+                d.extend_from_slice(&[0, 4, 0, 0, 0, configurations]);
                 d
             }
             (0x80, 6, 0x0200) => self.config(),
@@ -717,7 +783,7 @@ impl Platform for Fake {
             o if (DB + 4..DB + 4 * 33).contains(&o) => {
                 let slot = ((o - DB) / 4) as u8;
                 assert_ne!(m.enabled & 1 << slot, 0, "a doorbell of slot {slot}, not enabled");
-                let net = matches!(m.device(slot).what, What::Net(_));
+                let net = m.device(slot).what.bulk();
                 match value {
                     1 => m.control(&self.phys, slot),
                     t if net && t == u32::from(NET_OUT_DCI) => m.bulk_out(&self.phys, slot),
@@ -1516,4 +1582,140 @@ fn two_adapters_are_driven_apart() {
     assert_eq!(states[0].id, b.id);
     assert!(!x.net_send_on(Some(a.id), &h));
     assert!(x.net_send_on(Some(b.id), &h));
+}
+
+fn line(baud: u32, bits: u8, parity: u8, stop: u8, brk: bool) -> serial::Line {
+    serial::Line { baud, bits, parity, stop, brk }
+}
+
+fn serial_receive(x: &mut Xhci<Fake>, id: u32) -> (Vec<u8>, serial::Received) {
+    let mut buf = [0u8; 1024];
+    let r = x.serial_receive(id, &mut buf).expect("the adapter");
+    (buf[..r.len].to_vec(), r)
+}
+
+#[test]
+fn a_cdc_acm_function_is_set_up_and_carries_its_requests_bytes_and_state() {
+    let (mut x, bus) = start(std::vec![FakeDevice::new(What::Acm, 1)]);
+    let mut ports =
+        [serial::Info { id: 0, port: 0, model: serial::Model::Acm, vendor: 0, product: 0 }; 2];
+    assert_eq!(x.serial_ports(&mut ports), 1);
+    assert_eq!(
+        ports[0],
+        serial::Info { id: 1, port: 1, model: serial::Model::Acm, vendor: 0x1234, product: 0x0004 }
+    );
+    // Configuration 1, the lines off.
+    bus.device(1, |d| assert_eq!(d.requests, [(0x00, 9, 1), (0x21, 0x22, 0)]));
+    // 115200 8N1: SET_LINE_CODING with its seven bytes.
+    x.serial_line(1, &line(115_200, 8, 0, 0, false)).expect("line coding");
+    bus.device(1, |d| {
+        assert_eq!(d.requests.last(), Some(&(0x21, 0x20, 0)));
+        assert_eq!(d.data_out.last().map(Vec::as_slice), Some(&[0x00, 0xc2, 0x01, 0, 0, 0, 8][..]));
+    });
+    // A break on: SEND_BREAK for as long as it is not ended.
+    x.serial_line(1, &line(115_200, 8, 0, 0, true)).expect("break");
+    bus.device(1, |d| assert_eq!(d.requests.last(), Some(&(0x21, 0x23, 0xffff))));
+    x.serial_line(1, &line(115_200, 8, 0, 0, false)).expect("break off");
+    bus.device(1, |d| assert_eq!(d.requests.last(), Some(&(0x21, 0x23, 0))));
+    // Nine data bits: no request at all.
+    let before = bus.device(1, |d| d.requests.len());
+    assert_eq!(x.serial_line(1, &line(9600, 9, 0, 0, false)), Err(serial::Failure::Unsupported));
+    assert_eq!(bus.device(1, |d| d.requests.len()), before);
+    // DTR and RTS.
+    x.serial_modem(1, true, true).expect("lines");
+    bus.device(1, |d| assert_eq!(d.requests.last(), Some(&(0x21, 0x22, 3))));
+    // Bytes each way.
+    bus.receive(1, b"hello");
+    let (got, r) = serial_receive(&mut x, 1);
+    assert_eq!(got, b"hello");
+    assert_eq!((r.errors, r.ring), (0, false));
+    assert_eq!(x.serial_send(1, b"world"), Ok(5));
+    bus.device(1, |d| assert_eq!(d.sent, [b"world".to_vec()]));
+    assert_eq!(x.serial_tx_idle(1), Ok(true));
+    // SERIAL_STATE: DCD, DSR and an overrun; CTS taken as on.
+    bus.report(1, &[0xa1, 0x20, 0, 0, 0, 0, 2, 0, 0x43, 0]);
+    let (got, r) = serial_receive(&mut x, 1);
+    assert!(got.is_empty());
+    assert_eq!(r.lines, serial::DCD | serial::DSR | serial::CTS);
+    assert_eq!(r.errors, serial::OVERRUN);
+    // The errors are said once.
+    assert_eq!(serial_receive(&mut x, 1).1.errors, 0);
+    // Unplugged: every request says gone.
+    bus.unplug(1);
+    let changes = settle(&mut x, |c| !c.is_empty());
+    assert!(changes[0].is_serial() && !changes[0].is_net(), "{changes:?}");
+    assert_eq!(x.serial_ports(&mut ports), 0);
+    assert_eq!(x.serial_send(1, b"x"), Err(serial::Failure::Gone));
+    assert_eq!(x.serial_line(1, &line(9600, 8, 0, 0, false)), Err(serial::Failure::Gone));
+    assert_eq!(x.stats.errors, 0);
+}
+
+#[test]
+fn an_ftdi_chip_gets_its_vendor_requests_and_its_status_bytes_are_taken_off() {
+    let (mut x, bus) = start(std::vec![FakeDevice::new(What::Ftdi, 1)]);
+    let mut ports =
+        [serial::Info { id: 0, port: 0, model: serial::Model::Acm, vendor: 0, product: 0 }; 2];
+    assert_eq!(x.serial_ports(&mut ports), 1);
+    assert_eq!(
+        ports[0],
+        serial::Info {
+            id: 1,
+            port: 1,
+            model: serial::Model::Ftdi,
+            vendor: 0x0403,
+            product: 0x6001
+        }
+    );
+    // Reset, the lines off, no flow control, a 16 ms latency timer.
+    bus.device(1, |d| {
+        assert_eq!(
+            d.requests,
+            [(0x00, 9, 1), (0x40, 0, 0), (0x40, 1, 0x0300), (0x40, 2, 0), (0x40, 9, 16)]
+        );
+    });
+    // 9600 7E2: the divisor 312.5, then the data format.
+    x.serial_line(1, &line(9600, 7, 2, 2, false)).expect("line");
+    bus.device(1, |d| {
+        let n = d.requests.len();
+        assert_eq!(d.requests[n - 2..], [(0x40, 3, 0x4138), (0x40, 4, 7 | 2 << 8 | 2 << 11)]);
+    });
+    // A rate no divisor comes near and 1.5 stop bits: nothing sent.
+    let before = bus.device(1, |d| d.requests.len());
+    assert_eq!(x.serial_line(1, &line(100, 8, 0, 0, false)), Err(serial::Failure::Unsupported));
+    assert_eq!(x.serial_line(1, &line(9600, 8, 0, 1, false)), Err(serial::Failure::Unsupported));
+    assert_eq!(bus.device(1, |d| d.requests.len()), before);
+    // DTR on, RTS off.
+    x.serial_modem(1, true, false).expect("lines");
+    bus.device(1, |d| assert_eq!(d.requests.last(), Some(&(0x40, 1, 0x0301))));
+    // Two packets in one transfer: each starts with the two status bytes
+    // (CTS and DSR, the transmitter empty); a framing error on the second.
+    let mut t = std::vec![0x31, 0x60];
+    t.extend_from_slice(&[b'a'; NET_MPS - 2]);
+    t.extend_from_slice(&[0x31, 0x68, b'b', b'c']);
+    bus.receive(1, &t);
+    let (got, r) = serial_receive(&mut x, 1);
+    let mut want = std::vec![b'a'; NET_MPS - 2];
+    want.extend_from_slice(b"bc");
+    assert_eq!(got, want);
+    assert_eq!(r.lines, serial::CTS | serial::DSR);
+    assert_eq!(r.errors, serial::FRAMING);
+    // A status packet alone: no bytes, the lines now DCD too.
+    bus.receive(1, &[0xb1, 0x60]);
+    let (got, r) = serial_receive(&mut x, 1);
+    assert!(got.is_empty());
+    assert_eq!(r.lines, serial::CTS | serial::DSR | serial::DCD);
+    // Bytes out go as they are.
+    assert_eq!(x.serial_send(1, b"ping"), Ok(4));
+    bus.device(1, |d| assert_eq!(d.sent, [b"ping".to_vec()]));
+    // Purging: the chip's own buffers too.
+    x.serial_purge(1, true, true).expect("purge");
+    bus.device(1, |d| {
+        let n = d.requests.len();
+        assert_eq!(d.requests[n - 2..], [(0x40, 0, 1), (0x40, 0, 2)]);
+    });
+    bus.unplug(1);
+    let changes = settle(&mut x, |c| !c.is_empty());
+    assert!(changes[0].is_serial(), "{changes:?}");
+    assert_eq!(x.serial_modem(1, false, false), Err(serial::Failure::Gone));
+    assert_eq!(x.stats.errors, 0);
 }

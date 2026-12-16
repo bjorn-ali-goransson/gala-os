@@ -7,6 +7,7 @@ use crate::nt::platform::{
     Storage, SyscallFrame, ThreadId, Threads, TrapFrame, UserEntry, UserMemory, UserRegs,
     WakeReason, XState,
 };
+use crate::usb::serial::{Failure, Info, Line, Received};
 use crate::{mm, sched, time};
 
 /// The kernel, implementing `nt::platform`'s traits.
@@ -245,7 +246,7 @@ pub fn init_firmware(table: Smbios) {
 impl crate::nt::platform::Network for Kernel {}
 
 /// The legacy serial ports beyond the log (x86-64's COM2; none on
-/// aarch64 yet): `arch::uart`.
+/// aarch64 yet): `arch::uart`; and the USB serial adapters (`usb`).
 impl crate::nt::platform::SerialPorts for Kernel {
     fn uart_count() -> usize {
         crate::arch::uart::count()
@@ -261,6 +262,33 @@ impl crate::nt::platform::SerialPorts for Kernel {
     }
     fn uart_write(index: usize, reg: u8, value: u8) {
         crate::arch::uart::write(index, reg, value)
+    }
+    fn usb_serial_offered() -> bool {
+        crate::usb::present()
+    }
+    fn usb_serial_generation() -> u32 {
+        crate::usb::serial_generation()
+    }
+    fn usb_serial_ports(out: &mut [Info]) -> usize {
+        crate::usb::serial_ports(out)
+    }
+    fn usb_serial_receive(id: u32, out: &mut [u8]) -> Result<Received, Failure> {
+        crate::usb::serial_receive(id, out)
+    }
+    fn usb_serial_send(id: u32, data: &[u8]) -> Result<usize, Failure> {
+        crate::usb::serial_send(id, data)
+    }
+    fn usb_serial_tx_idle(id: u32) -> Result<bool, Failure> {
+        crate::usb::serial_tx_idle(id)
+    }
+    fn usb_serial_line(id: u32, line: &Line) -> Result<(), Failure> {
+        crate::usb::serial_line(id, line)
+    }
+    fn usb_serial_modem(id: u32, dtr: bool, rts: bool) -> Result<(), Failure> {
+        crate::usb::serial_modem(id, dtr, rts)
+    }
+    fn usb_serial_purge(id: u32, rx: bool, tx: bool) -> Result<(), Failure> {
+        crate::usb::serial_purge(id, rx, tx)
     }
 }
 

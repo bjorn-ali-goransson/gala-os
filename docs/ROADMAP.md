@@ -267,7 +267,7 @@ has a section under "Open items".
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | RB | A robot on gala: the hotel ombudsman | planned | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; the items below, in this order: SER, SND's capture, USB's touch, KI, WF's real card |
-| SER | Serial ports: COM ports and USB serial adapters | in progress (step 1: Windows' serial API over a 16550, `\\.\COM2` listed in SERIALCOMM, with its settings, timeouts, modem lines and events: `serial_test`) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
+| SER | Serial ports: COM ports and USB serial adapters | in progress (steps 1 to 3: Windows' serial API over a 16550 (`\\.\COM2`) and over USB adapters, CDC-ACM and FTDI FT232, each a COM port from COM3 that comes and goes as it is plugged in and out, listed in SERIALCOMM, with its settings, timeouts, modem lines and events: `serial_test`, `usb_serial`) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
 | KI | Kiosk mode: one application, full screen | planned | a machine that boots into one program, restarts it when it ends, and offers nothing else on its screen |
 | FL | A fleet of machines managed from afar | planned | authenticated remote actions (`gala mcp`'s tools that change things), Wi-Fi changed from afar with a rollback, updates and health across many machines |
 | CAM | Cameras | later | USB video class and Media Foundation; privacy first where people are filmed |
@@ -1791,7 +1791,8 @@ not through gala.
 6. Third-party USB device drivers through DR's user-mode driver host
    (UMDF); user-space Linux USB (libusb) with LX's device interfaces.
 7. Device classes item RB needs, each from the USB-IF's published
-   class specification: CDC-ACM serial (item SER), Audio Class (SND's
+   class specification: CDC-ACM serial (item SER, done: ARCHITECTURE
+   "Serial ports"), Audio Class (SND's
    capture and playback on real machines), touch screens (HID digitizers,
    step 3's absolute pointer), Video Class (item CAM). Many LTE modems
    present themselves as CDC-ECM or NCM Ethernet, which `usb_net`
@@ -9912,9 +9913,10 @@ USB); a Raspberry Pi with its own GPIO, I2C and PWM is "Later"'s Pi
 port.
 
 **Next** (in this order; each is its own item's step, test first):
-1. Item SER: COM ports over USB CDC-ACM and the common adapter chips;
-   a servo controller driven from Python (pyserial) and .NET's
-   SerialPort on gala.
+1. Item SER: COM ports over USB CDC-ACM and FTDI are done; next, the
+   other common adapter chips (CP210x, CH340), SetupAPI's Ports class
+   for pyserial's `list_ports`, and a servo controller driven from
+   Python (pyserial) and .NET's SerialPort on gala.
 2. Item SND, capture included: a microphone and a speaker on a real
    machine (USB audio).
 3. Item USB step 3: a touch screen (HID digitizer).
@@ -9942,24 +9944,71 @@ they do on Windows: `\\.\COM3` with the serial API, so pyserial,
 .NET's SerialPort, PuTTY and a vendor's servo-controller tool work
 unchanged. First use: item RB's servo controller.
 
-**Today**: COM1 is the kernel's log (and galavm's). Step 1 is done on
-x86-64 (ARCHITECTURE "Serial ports"): a PC's second 16550 is
-`\Device\Serial1`, `\\.\COM2` (and `COM2`, `COM2:`), listed in
-`HKLM\HARDWARE\DEVICEMAP\SERIALCOMM`; kernel32's GetCommState,
-SetCommState, Get/SetCommTimeouts, SetupComm, PurgeComm,
+**Today**: COM1 is the kernel's log (and galavm's). Steps 1 to 3 are
+done on x86-64 (ARCHITECTURE "Serial ports"): a PC's second 16550 is
+`\Device\Serial1`, `\\.\COM2` (and `COM2`, `COM2:`); each USB serial
+adapter (a CDC-ACM function, or an FTDI FT232R or FT230X) is
+`\Device\USBSER<nnn>` and `\\.\COM<n>` from COM3, named when it is
+plugged in, at boot or later, and taken away when it is unplugged (an
+open handle's requests then fail). Every port is listed in
+`HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` while it is there; kernel32's
+GetCommState, SetCommState, Get/SetCommTimeouts, SetupComm, PurgeComm,
 ClearCommError, EscapeCommFunction, Set/ClearCommBreak,
 TransmitCommChar, GetCommModemStatus, Set/GetCommMask, WaitCommEvent
 and GetCommProperties over the IOCTL_SERIAL_* requests, and ReadFile
 and WriteFile under the port's timeouts (MAXDWORD/0/0 included);
-exclusive opens; `events=serial`, `serial:` log lines and the state
-dump's `statedump: serial:` line. `serial_test` talks to xtask's peer
-on QEMU's COM2 both ways (the scenario of the same name). It has not
-been run on real Windows yet: its expectations are Microsoft's
-documentation (run-all.ps1 runs it given a looped-back port in
-`GALA_SERIAL_PORT`, and skips it otherwise; it is not in
-`ci-passing.txt`, CI's machines having no serial port).
+exclusive opens; `events=serial` (and `events=usb` for the device),
+`serial:` and `usb: serial:` log lines and the state dump's
+`statedump: serial:` line, each port with its transport. The port logic
+is one driver over a transport (`nt::serial::transport`: the UART, a
+USB adapter); the adapters' protocols are `usb::serial` (CDC 1.2 and
+PSTN 1.2 for ACM, FTDI's application notes AN232B-04 and AN232B-05 for
+the FT232).
 
-What step 1 leaves, in this item's order:
+`serial_test` talks to xtask's peer both ways on QEMU's COM2 (scenario
+`serial_test`) and on QEMU's `usb-serial`, an FT232, as COM3
+(`usb_serial`), where the device is also unplugged and plugged in again
+through QEMU's monitor while the test has the port open. **CDC-ACM has
+no scenario**: QEMU has no CDC-ACM device, so the ACM path is tested
+only by host unit tests over recorded descriptors and transfers
+(`usb/serial/tests.rs`: the configuration found, SET_LINE_CODING's
+bytes, SERIAL_STATE decoded; `usb/xhci/tests.rs`: an ACM function on
+the model controller set up, its requests, bytes each way, SERIAL_STATE,
+an unplug). The FTDI side has the same host tests besides its
+scenario (the divisor, the status bytes taken off every packet). None
+of it has run on real Windows yet: the expectations are Microsoft's
+documentation (run-all.ps1 runs `serial_test` given a looped-back port
+in `GALA_SERIAL_PORT`, and skips it otherwise; it is not in
+`ci-passing.txt`, CI's machines having no serial port; its `hotplug`
+argument needs a person to pull the adapter).
+
+What steps 1 to 3 leave, in this item's order:
+- A CDC-ACM device to run against: a QEMU device (a patch in the
+  pinned QEMU, as `usb-net`'s link state is) or a board on a real
+  machine; until then ACM is only host-tested.
+- The other common adapter chips, each from its published protocol:
+  Silicon Labs CP210x (AN571) and WCH CH340/CH341. A device that is
+  neither ACM nor a known FTDI product is logged (`usb: port N: device
+  not used`) and gets no port.
+- The error an open handle gets once its adapter is unplugged:
+  STATUS_INVALID_DEVICE_STATE, which kernel32 reports as
+  ERROR_BAD_COMMAND (22). Programs report that error on Windows when an
+  adapter is pulled (pyserial's issues show it), but no Windows run
+  here has confirmed it; `serial_test hotplug` checks it.
+- USB line errors are not tied to a byte: an FTDI's status bytes and
+  ACM's SERIAL_STATE say an error happened in a packet, not which byte
+  had it, so ErrorChar is not put in for them (they are counted and
+  reported as on the UART).
+- A CDC-ACM function's CTS is taken as on (SERIAL_STATE carries no
+  CTS); an output handshake on CTS never holds such a port.
+- The FT232AM's fewer divisor fractions (an AM chip is driven as a
+  later one: a rate it cannot make comes out slightly off), and the
+  FTDI chips with several interfaces (FT2232, FT4232).
+- Control transfers for a setting (the rate, the lines, a break) run
+  with the ports' lock and the controller's lock held, interrupts off
+  on that CPU for the transfer (milliseconds in QEMU, at least a frame
+  on a real device), as the USB set-up does until the controller has
+  its interrupter (item USB step 1).
 - Requests that pend: an overlapped handle's ReadFile, WriteFile and
   WaitCommEvent complete in the call (correct, as a request may
   complete at once, but the thread blocks); they should return
@@ -9972,25 +10021,26 @@ What step 1 leaves, in this item's order:
 - XON/XOFF flow control, RTS toggling (fRtsControl
   RTS_CONTROL_TOGGLE), EscapeCommFunction's SETXOFF/SETXON and an
   output queue (cbOutQue is 0: a write completes once its bytes are in
-  the FIFO): each a ledger row when asked for.
+  the FIFO or in the adapter's transfer): each a ledger row when asked
+  for.
 - The ports in `gala devices`, which does not exist yet (the state
   dump has them).
 - aarch64: the virt machine's only UART is the PL011 that is the log;
   no port is offered there.
-- Running `serial_test loopback` on a Windows PC with a USB adapter's
-  TX and RX jumpered, and the expectations corrected by what it shows.
+- Running `serial_test loopback` (and `hotplug`) on a Windows PC with a
+  USB adapter's TX and RX jumpered, and the expectations corrected by
+  what it shows.
 
 **Next** (each step test first, the expectations from Microsoft's
 documentation and a run on real Windows with the same adapter):
 1. Done (above): the serial API over a 16550 UART (QEMU's second
    `isa-serial` as COM2).
-2. USB CDC-ACM (the USB-IF's Communications Device Class,
-   Abstract Control Model): what most microcontroller boards and many
-   servo controllers present; a port per device, plugged in and out
-   while gala runs (`events=usb`).
-3. The common adapter chips where their protocols are published (FTDI
-   FT232, Silicon Labs CP210x's AN571, WCH CH340): QEMU's `usb-serial`
-   is an FT232, so that one is testable in a scenario.
+2. Done (above): USB CDC-ACM (the USB-IF's Communications Device
+   Class, Abstract Control Model), host-tested only; a port per device,
+   plugged in and out while gala runs (`events=usb`, `events=serial`).
+3. Done for the FT232 (above: QEMU's `usb-serial` in a scenario);
+   next the CP210x (AN571) and CH340, where their protocols are
+   published.
 4. The Linux personality: `/dev/ttyS*` and `/dev/ttyACM*` with termios
    over the same ports.
 
@@ -10066,8 +10116,12 @@ Each entry: what, why it matters, the structural fix, the owning item.
   open). A 16550's 16-byte FIFO lasts 1.4 ms at 115200 baud, so a poll
   that comes late loses bytes on real hardware (counted as overruns,
   CE_OVERRUN, an `events=serial` error and a `serial:` warning); QEMU's
-  UART does not overrun. Structural fix: an I/O APIC driver and the
-  UART's receive and modem-status interrupts. Item SER.
+  UART does not overrun. A USB adapter's open port is read by the same
+  poll (its completed bulk transfers taken from the controller's event
+  ring); the adapter holds what comes meanwhile in its 8 queued
+  transfers and its own buffer. Structural fix: an I/O APIC driver and
+  the UART's receive and modem-status interrupts, and the xHCI's
+  interrupter (item USB step 1) for the adapters. Item SER.
 
 - **The wasm build uses `RUSTC_BOOTSTRAP=1`** (xtask `wasm::build`
   only): Web Workers sharing one memory need the standard library
