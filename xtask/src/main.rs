@@ -676,6 +676,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("layered_test", "kernel32.dll", "Windows/System32"),
     ("layered_test", "user32.dll", "Windows/System32"),
     ("layered_test", "gdi32.dll", "Windows/System32"),
+    ("windc_test", "ntdll.dll", "Windows/System32"),
+    ("windc_test", "kernel32.dll", "Windows/System32"),
+    ("windc_test", "user32.dll", "Windows/System32"),
+    ("windc_test", "gdi32.dll", "Windows/System32"),
     ("suspend_test", "ntdll.dll", "Windows/System32"),
     ("snapshot_machine", "ntdll.dll", "Windows/System32"),
     ("hotswap_machine", "ntdll.dll", "Windows/System32"),
@@ -4065,6 +4069,7 @@ const USER_PROGRAMS: &[&str] = &[
     "statedump_test",
     "winshot_test",
     "layered_test",
+    "windc_test",
     "snapshot_test",
     "hotswap_test",
     "clockcal_test",
@@ -9047,6 +9052,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // This is the shape Word's dialog has: a Direct2D frame drawn
         // into a texture, carried to a window by this one call, and a
         // thread idle in GetMessageW afterwards.
+        // windc_test keeps a window DC while the window it belongs to
+        // changes size and is then destroyed, which is what Office does
+        // and what gala's window DCs did not survive: the DC held the
+        // window's pixels as a raw pointer, so drawing through it after
+        // the window's buffer had been replaced wrote into memory that
+        // was no longer mapped (an access violation inside gala's own
+        // gdi32, in StretchBlt, is how Excel ended). It reads return
+        // values and the clip box rather than pixels off the screen, so
+        // the same checks pass on Windows with no desktop composing
+        // anything.
+        name: "windc_test",
+        cmdline: "qemu_exit run=windc_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["windc_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         name: "layered_test",
         cmdline: "qemu_exit run=layered_test.exe",
         exit_status: XTASK_DUMPS,

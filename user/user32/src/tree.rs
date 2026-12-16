@@ -1237,6 +1237,9 @@ fn relayout(i: usize, cw: i32, ch: i32, bar: i32) {
         s.windows[i].bar = bar;
     });
     crate::surface::register(hwnd_of(i), section, bw, bh, bar);
+    // Every DC already handed out on this window draws into the new
+    // buffer from here on; the old one goes away next.
+    crate::window::follow_buffer();
     // The window's former buffer, no longer used.
     crate::surface::free(old_base, w.section);
     if bar != 0 {
