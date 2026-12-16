@@ -630,15 +630,15 @@ opentelemetry-proto's definitions:
 Every STATUS_NOT_IMPLEMENTED, STATUS_INVALID_SYSTEM_SERVICE, unknown
 information class, unsupported flag or TODO path increments a counter
 keyed by (service, what, detail) in a table of 512 entries, and then
-on the heap, which the table grows into fallibly by at most 1536 more.
+on the heap, which the table grows into fallibly by at most 3584 more.
 A record there is no room for is still counted under its kind, so a
 dump says what it lost: one line per kind, `?full` for both tables full
 and `?bulk` for the bulk cap below, with `?` / `ledger full` for the
-kinds past the 32 the drop table itself names. The 1536 is a guard
+kinds past the 32 the drop table itself names. The 3584 is a guard
 against a caller that reports a new name per call, in the spirit of
 `stack_at=`'s cap, and not a budget: a Word startup fills the fixed 512
 and loses 44 rows of four kinds after them, which is what the heap
-part is for. When running a real program, this list is the work queue,
+part is for. The number these tables are sized by is the longest run gala has: Word's window takes 85 seconds to stand up and leaves 2241 rows, and at the old 2048 it lost 512 more of five kinds -- one of them a `missing export`, the kind that names a program's next wall -- so the 4096 is a table for the program that runs, not for the one that starts. When running a real program, this list is the work queue,
 ranked by how often it was hit (scenario `ledger_test`).
 
 Names from user mode (`GalaRecordMissing`, the registry's absent keys)
@@ -662,7 +662,7 @@ Invariants (`nt::ledger`): each dump gives back the names no
 entry uses any more, so the table holds the names of the gaps since the
 last dump, not every name of the boot; and bulk reports (the registry's
 `absent key`s, thousands in an Office install) hold at most three
-quarters of either table (1536 of 2048), which is the share the fixed
+quarters of either table (3072 of 4096), which is the share the fixed
 table alone gave them, so a rarer gap such as a missing DLL still
 finds room for its name between two dumps. Whether those caps are
 right is in the dump: `?bulk` lines are the caps working as meant, while a `?full` line
@@ -689,12 +689,12 @@ exists; for one that does not, only the program's own log does.
 
 `ledger_except=<text>[,<text>...]` keeps the gaps whose names hold one
 of the texts out of the table altogether -- no name, no record and no
-hit -- so that the 2048 records go to the rest. The texts are parts of a
+hit -- so that the 4096 records go to the rest. The texts are parts of a
 name and are compared without regard to case, so one text covers a
 family a program reports once in every module it loads:
 `register_frame` holds both the registering and the deregistering name
 and is 86 of the 409 records a Word startup leaves, a fifth of them
-and as many of the 2048 names. What the filter is not for is a gap that is
+and as many of the 4096 names. What the filter is not for is a gap that is
 merely known, because a record it keeps out is one the next reader does
 not see: every dump says how many records each text kept out, as
 `?except` lines, the texts that kept out none included -- a name a dump
