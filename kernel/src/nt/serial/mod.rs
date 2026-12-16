@@ -16,28 +16,38 @@
 //! **The device is a 16550** (`uart`): a PC's legacy UART at the I/O
 //! ports the platform names (x86-64's COM2 at 0x2f8; COM1 is the
 //! kernel's log), reached through `nt::platform`'s `SerialPorts`. It is
-//! **polled**: no interrupt is routed (the kernel has no I/O APIC driver
-//! yet), so while a port is open the `serial` kernel thread reads its
-//! status every millisecond, moving what came into the port's input
-//! queue (`ring`), noting line errors and modem line changes, and waking
-//! whoever waits; with no port open it sleeps on `KICK`. Writes are put
-//! into the transmit FIFO by the writing thread itself, a FIFO's worth
-//! (16 bytes) at a time as it empties. The stopgap is named in ROADMAP's
-//! "Known issues and stopgaps": a 1 ms poll keeps up with a 16-byte FIFO
-//! at 115200 baud only just, so a real UART at that rate can overrun
-//! when the poll is late (counted and reported as CE_OVERRUN).
+//! **interrupt driven**: its ISA IRQ is routed through the I/O APIC
+//! (`arch::x86_64::ioapic`) when the port is published, and unmasked
+//! with IER's four causes (received data, transmitter empty, line
+//! status, modem status) and MCR's OUT2 only while the port is open.
+//! The interrupt (`on_interrupt`, `Port::interrupt`) serves each cause
+//! IIR names: what came goes into the port's input queue (`ring`), line
+//! errors and modem line changes are noted, the transmit FIFO is fed
+//! from pending writes, and waiters are woken; the `serial` kernel
+//! thread then reports what the interrupt saw and completes the
+//! requests it made ready. A USB adapter (`Usb`) has no interrupt (the
+//! xHCI driver has no interrupter): the thread polls its port every
+//! millisecond while it is open, the stopgap ROADMAP's "Known issues
+//! and stopgaps" names. With nothing to poll the thread sleeps on
+//! `KICK` until the next request's deadline.
 //!
-//! **Every request completes in its call**: a read waits there under its
-//! timeouts, a write until its bytes are in the FIFO, WaitCommEvent until
-//! an event in the mask comes. An overlapped handle's requests complete
-//! the same way (with its event, its completion routine), which is
-//! correct (a request may complete at once) but blocks the thread that
-//! asked; requests that pend are the next step (ROADMAP SER).
+//! **Requests on a synchronous handle complete in their call**: a read
+//! waits there under its timeouts, a write until its bytes are in the
+//! FIFO, WaitCommEvent until an event in the mask comes. **On an
+//! overlapped handle they pend** (`start`): one that cannot complete at
+//! once returns STATUS_PENDING and is kept on the port (at most
+//! `PENDING`), and completes later through `notify` (the
+//! IO_STATUS_BLOCK, the event, the completion port, the APC) when its
+//! bytes come, its timeouts end or its event fires; CancelIo(Ex)
+//! (`cancel`), PurgeComm's aborts, SetCommMask (a wait completes with
+//! mask 0) and the close end it early.
 //!
 //! **Observability**: each open, refusal and close (with the bytes each
 //! way and the errors) and the settings in effect are logged (`serial:`
 //! lines) and are `events=serial` events with line errors (overrun,
-//! parity, framing, break, a full queue) and modem line changes; the
+//! parity, framing, break, a full queue), modem line changes and each
+//! request that pends, completes or is cancelled; the close line counts
+//! the interrupts by cause; the
 //! state dump has every port (`Summary`); what is not done (XON/XOFF
 //! flow control, RTS toggling, IOCTLs gala lacks) is in the ledger.
 
@@ -60,11 +70,12 @@ pub mod uart;
 use alloc::vec::Vec;
 use core::fmt;
 
+use super::notify::Request;
 use super::object::{Event, EventType, KObject, ObjectBody, ObjectRef};
 use super::platform;
 use super::status::NtStatus;
 use super::wait::{self, Dispatcher, Timeout, WaitReason};
-use crate::mm::heap::TryVec;
+use crate::mm::heap::{KArc, TryVec};
 use crate::sync::IrqMutex;
 use ring::Ring;
 use timeouts::{Step, Timeouts};
@@ -180,6 +191,12 @@ const QUEUE_MAX: usize = 1 << 20;
 const POLL_BYTES: usize = 256;
 /// Threads blocked in one port's requests at once, at most.
 const WAITERS: usize = 8;
+/// Requests pending on one port at once (an overlapped handle's), at
+/// most: STATUS_INSUFFICIENT_RESOURCES beyond.
+const PENDING: usize = 16;
+/// Causes taken in one interrupt, at most, before the UART's line is
+/// raised again (`transport::Uart::retrigger`) and the handler returns.
+const IRQ_ROUNDS: u32 = 32;
 /// The baud rate a port starts with (until a program sets one).
 const BAUD_DEFAULT: u32 = 9600;
 
@@ -219,6 +236,171 @@ struct Stats {
     queue_overrun: u32,
     parity: u32,
     breaks: u32,
+}
+
+/// A UART's interrupts, by what IIR said each was for (one interrupt
+/// may serve several causes), during the current open.
+#[derive(Clone, Copy, Default)]
+struct IrqCounts {
+    /// Interrupts taken.
+    total: u32,
+    received: u32,
+    transmit: u32,
+    line: u32,
+    modem: u32,
+    /// Taken with nothing pending in IIR (spurious, or already served).
+    none: u32,
+    /// Ended with a cause still pending after IRQ_ROUNDS: the line was
+    /// raised again (`transport::Uart::retrigger`).
+    retriggered: u32,
+}
+
+impl fmt::Display for IrqCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} interrupts ({} receive, {} transmit, {} line status, {} modem status, {} with nothing pending, {} raised again)",
+            self.total,
+            self.received,
+            self.transmit,
+            self.line,
+            self.modem,
+            self.none,
+            self.retriggered
+        )
+    }
+}
+
+/// A request that pends (an overlapped handle's read, write or
+/// WaitCommEvent): it is completed by whoever sees it end (the
+/// interrupt's `serial` thread, a purge, a cancel, the close).
+struct Pending {
+    op: Op,
+    /// The port's count of requests when it came (`Port::issued`).
+    id: u32,
+    /// The tick its timeouts count from: when it became the port's
+    /// current read or write (requests of a kind are served in order).
+    start: Option<u64>,
+    request: Request,
+}
+
+enum Op {
+    /// `data` holds what was taken so far (room for `want` reserved).
+    Read {
+        data: Vec<u8>,
+        want: usize,
+        last: Option<u64>,
+        generation: u32,
+        timeouts: Timeouts,
+    },
+    /// `total`: its total timeout (ms from when it became current).
+    Write {
+        data: Vec<u8>,
+        sent: usize,
+        generation: u32,
+        total: Option<u64>,
+    },
+    Wait {
+        generation: u32,
+    },
+}
+
+impl Op {
+    fn name(&self) -> &'static str {
+        match self {
+            Op::Read { .. } => "read",
+            Op::Write { .. } => "write",
+            Op::Wait { .. } => "WaitCommEvent",
+        }
+    }
+}
+
+/// What a finished request hands back.
+enum Outcome {
+    /// A read's bytes (copied to its buffer at completion).
+    Bytes(Vec<u8>),
+    /// A write's bytes sent.
+    Count(usize),
+    /// WaitCommEvent's events.
+    Mask(u32),
+}
+
+/// A request that ended under the ports' lock, completed once it is let
+/// go (`Done::complete`: the buffer, IO_STATUS_BLOCK, event, completion
+/// port and completion routine, through `notify::complete`).
+struct Finished {
+    id: u32,
+    what: &'static str,
+    status: NtStatus,
+    outcome: Outcome,
+    request: Request,
+}
+
+/// The requests a pass over a port ended (at most PENDING).
+struct Done {
+    list: [Option<Finished>; PENDING],
+    port: Text,
+}
+
+impl Done {
+    fn new(port: Text) -> Done {
+        Done { list: [const { None }; PENDING], port }
+    }
+
+    fn push(&mut self, f: Finished) {
+        if let Some(slot) = self.list.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(f);
+        }
+    }
+
+    /// The status of request `id`, if it ended here.
+    fn status_of(&self, id: u32) -> Option<NtStatus> {
+        self.list.iter().flatten().find(|f| f.id == id).map(|f| f.status)
+    }
+
+    /// Completes them (with the ports' lock let go: the program's memory
+    /// is written); a cancelled one is logged.
+    fn complete(self) {
+        for f in self.list.into_iter().flatten() {
+            let pid = f.request.process.id;
+            let bytes = match &f.outcome {
+                Outcome::Bytes(b) => b.len(),
+                Outcome::Count(n) => *n,
+                Outcome::Mask(_) => 4,
+            };
+            event(
+                "completed",
+                self.port.as_str(),
+                pid,
+                format_args!(r#","op":"{}","status":"{:#x}","bytes":{bytes}"#, f.what, f.status.0),
+            );
+            if f.status == NtStatus::CANCELLED {
+                let moved = match f.outcome {
+                    Outcome::Bytes(_) => "bytes it had taken are dropped",
+                    Outcome::Count(_) => "bytes had been sent",
+                    Outcome::Mask(_) => "events",
+                };
+                log!(
+                    info,
+                    "serial: {}: a pending {} of pid {pid} cancelled ({} {moved})",
+                    self.port,
+                    f.what,
+                    if matches!(f.outcome, Outcome::Mask(_)) { 0 } else { bytes }
+                );
+            }
+            if f.status.0 >= 0xc000_0000 {
+                // A request that failed hands nothing back (a cancelled
+                // read's bytes taken so far are lost with it).
+                super::notify::complete_count(f.request, f.status, 0);
+                continue;
+            }
+            match f.outcome {
+                Outcome::Bytes(data) => super::notify::complete(f.request, f.status, &data),
+                Outcome::Count(n) => super::notify::complete_count(f.request, f.status, n as u64),
+                Outcome::Mask(m) => super::notify::complete(f.request, f.status, &m.to_le_bytes()),
+            }
+        }
+    }
 }
 
 /// The settings a program sets, as logged last (`Port::logged`).
@@ -313,6 +495,26 @@ struct Port {
     waiters: [Option<ObjectRef>; WAITERS],
     reads: u32,
     writes: u32,
+    /// This open's interrupts (a UART's).
+    irqs: IrqCounts,
+    /// What the interrupt handler saw that the `serial` thread has yet
+    /// to log (`report_poll`).
+    unreported: Polled,
+    /// The `serial` thread has something to do for it: something to
+    /// report, or pending requests to look at.
+    dirty: bool,
+    /// Requests that pend, oldest first (room for PENDING reserved when
+    /// the port is made: neither the interrupt nor a request allocates
+    /// for it).
+    pending: Vec<Pending>,
+    /// Requests counted for `Pending::id`; this open's that pended and
+    /// were cancelled (the close line).
+    issued: u32,
+    pended: u32,
+    cancelled: u32,
+    /// A synchronous handle's writes in progress (EV_TXEMPTY waits for
+    /// them to end).
+    sync_writes: u32,
 }
 
 static PORTS: IrqMutex<Vec<Port>> = IrqMutex::named("serial.ports", Vec::new());
@@ -460,6 +662,11 @@ impl Port {
         for &(mut byte, errors, is_byte) in &came[..n] {
             if errors != 0 {
                 p.lsr |= errors;
+                for (count, (bit, _)) in p.errors.iter_mut().zip(ERROR_KINDS) {
+                    if errors & bit != 0 {
+                        *count += 1;
+                    }
+                }
                 self.note_lsr(errors);
                 events |= if errors & uart::LSR_BREAK != 0 { EV_BREAK } else { 0 };
                 events |= if errors & !uart::LSR_BREAK != 0 { EV_ERR } else { 0 };
@@ -497,19 +704,27 @@ impl Port {
                 events |= EV_RXFLAG;
             }
         }
-        if self.tx_busy && self.t().idle().unwrap_or(false) {
-            self.tx_busy = false;
-            events |= EV_TXEMPTY;
-        }
+        events |= self.tx_empty_event();
         if p.received > 0 && self.rx.len() * 5 >= self.rx.capacity() * 4 {
             events |= EV_RX80FULL;
         }
         let (line_events, lines_changed) = self.read_lines();
         events |= line_events;
         p.lines_changed = lines_changed;
-        // Receive handshake: the line drops when fewer than XoffLimit
-        // bytes of room are left, and comes back once no more than
-        // XonLimit are queued.
+        self.receive_flow();
+        let new = self.raise(events);
+        if p.received > 0 || new || p.lsr != 0 || lines_changed || p.queue_full > 0 {
+            self.wake_all();
+        }
+        p
+    }
+
+    /// Receive handshake: the line drops when fewer than XoffLimit bytes
+    /// of room are left, and comes back once no more than XonLimit are
+    /// queued (after every receive, and after every read takes bytes:
+    /// nothing else would raise it again, as a peer held off sends
+    /// nothing to interrupt for).
+    fn receive_flow(&mut self) {
         let free = self.rx.free() as i64;
         let queued = self.rx.len() as i64;
         let receive_lines = [
@@ -528,12 +743,285 @@ impl Port {
                 let _ = self.set_line_bit(bit, true);
             }
         }
+    }
+
+    /// Keeps the events of the mask that came; whether one is new (its
+    /// waiters are then woken, and a pending WaitCommEvent looked at).
+    fn raise(&mut self, events: u32) -> bool {
         let new = events & self.mask & !self.history;
         self.history |= events & self.mask;
-        if p.received > 0 || new != 0 || p.lsr != 0 || lines_changed || p.queue_full > 0 {
+        if new != 0 {
+            self.wake_all();
+            if self.pending.iter().any(|p| matches!(p.op, Op::Wait { .. })) {
+                self.dirty = true;
+            }
+        }
+        new != 0
+    }
+
+    /// EV_TXEMPTY if what was sent has left the transmitter's buffer and
+    /// no write is under way (a write's next bytes are not its end).
+    fn tx_empty_event(&mut self) -> u32 {
+        let writing =
+            self.sync_writes > 0 || self.pending.iter().any(|p| matches!(p.op, Op::Write { .. }));
+        if self.tx_busy && !writing && self.t().tx_empty().unwrap_or(false) {
+            self.tx_busy = false;
+            return EV_TXEMPTY;
+        }
+        0
+    }
+
+    /// The modem lines read now (a request's look at them): their
+    /// changes are events and are reported as the interrupt's are.
+    fn lines_now(&mut self) {
+        let (events, changed) = self.read_lines();
+        if changed {
+            self.unreported.lines_changed = true;
+            self.dirty = true;
             self.wake_all();
         }
-        p
+        self.raise(events);
+    }
+
+    /// A UART's interrupt: each cause IIR names is served (a poll reads
+    /// the line status, the data and the modem lines, which clears them;
+    /// reading IIR clears an empty transmit FIFO's), until none is left.
+    /// Whether the `serial` thread has something to do.
+    fn interrupt(&mut self) -> bool {
+        self.irqs.total = self.irqs.total.wrapping_add(1);
+        let open = self.owner.is_some() && !self.gone;
+        let mut rounds = 0;
+        loop {
+            let Link::Uart(u) = &self.link else { return false };
+            let Some(cause) = u.cause() else {
+                if rounds == 0 {
+                    self.irqs.none = self.irqs.none.wrapping_add(1);
+                }
+                break;
+            };
+            let count = match cause {
+                transport::Cause::Line => &mut self.irqs.line,
+                transport::Cause::Received => &mut self.irqs.received,
+                transport::Cause::Transmit => &mut self.irqs.transmit,
+                transport::Cause::Modem => &mut self.irqs.modem,
+            };
+            *count = count.wrapping_add(1);
+            if !open {
+                // A closed port's interrupts are off: one already on its
+                // way. Off again; nothing is kept.
+                self.t().interrupts(false);
+                return false;
+            }
+            if cause == transport::Cause::Transmit {
+                // Room in the FIFO: a write waiting for it goes on.
+                self.wake_all();
+            }
+            let polled = self.poll();
+            self.unreported.merge(&polled);
+            rounds += 1;
+            if rounds == IRQ_ROUNDS {
+                if let Link::Uart(u) = &self.link {
+                    u.retrigger();
+                }
+                self.irqs.retriggered = self.irqs.retriggered.wrapping_add(1);
+                break;
+            }
+        }
+        self.feed_writes();
+        if self.unreported.any() || !self.pending.is_empty() {
+            self.dirty = true;
+        }
+        self.dirty
+    }
+
+    /// Hands the oldest pending write what the transmitter takes now
+    /// (none while an output handshake holds it). Its end is the
+    /// `serial` thread's to report (`dirty`).
+    fn feed_writes(&mut self) {
+        if self.present().is_err() {
+            return;
+        }
+        let Some(i) = self.pending.iter().position(|p| matches!(p.op, Op::Write { .. })) else {
+            return;
+        };
+        if self.hold() != 0 {
+            return;
+        }
+        loop {
+            let room = match self.t().room() {
+                Ok(n) if n > 0 => n,
+                _ => return,
+            };
+            let mut chunk = [0u8; 256];
+            let n = {
+                let Op::Write { data, sent, .. } = &self.pending[i].op else { return };
+                let n = (data.len() - *sent).min(room).min(chunk.len());
+                chunk[..n].copy_from_slice(&data[*sent..*sent + n]);
+                n
+            };
+            if n == 0 {
+                return;
+            }
+            let took = match self.t().send(&chunk[..n]) {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            if took > 0 {
+                self.tx_busy = true;
+                self.stats.sent = self.stats.sent.wrapping_add(took as u32);
+            }
+            if let Op::Write { data, sent, .. } = &mut self.pending[i].op {
+                *sent += took;
+                if *sent == data.len() {
+                    self.dirty = true;
+                    return;
+                }
+            }
+            if took < n {
+                return;
+            }
+        }
+    }
+
+    /// Looks at every pending request at tick `now`: the ones that ended
+    /// (their data, their timeouts, a purge, SetCommMask, the device
+    /// gone) go into `done`. Reads are served in order, as are writes:
+    /// the oldest of each kind is the current one, and its timeouts
+    /// count from when it became so. The next tick a timeout is due, if
+    /// any.
+    fn service_pending(&mut self, now: u64, done: &mut Done) -> Option<u64> {
+        self.feed_writes();
+        let gone = self.present().err();
+        let abort = self.flow.control & ERROR_ABORT != 0 && self.errors != 0;
+        let (mut read_turn, mut write_turn) = (true, true);
+        let mut next: Option<u64> = None;
+        let mut i = 0;
+        while i < self.pending.len() {
+            let ended = self.step(i, now, gone, abort, &mut read_turn, &mut write_turn, &mut next);
+            match ended {
+                Some((status, outcome)) => {
+                    let p = self.pending.remove(i);
+                    if matches!(p.op, Op::Wait { .. }) {
+                        self.event_waiting = false;
+                    }
+                    if status == NtStatus::CANCELLED {
+                        self.cancelled = self.cancelled.wrapping_add(1);
+                    }
+                    done.push(Finished {
+                        id: p.id,
+                        what: p.op.name(),
+                        status,
+                        outcome,
+                        request: p.request,
+                    });
+                }
+                None => i += 1,
+            }
+        }
+        let events = self.tx_empty_event();
+        self.raise(events);
+        next
+    }
+
+    /// One pending request's look (`service_pending`): Some when it ends.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        i: usize,
+        now: u64,
+        gone: Option<NtStatus>,
+        abort: bool,
+        read_turn: &mut bool,
+        write_turn: &mut bool,
+        next: &mut Option<u64>,
+    ) -> Option<(NtStatus, Outcome)> {
+        let (rx_gen, tx_gen, wait_gen) = (self.rx_gen, self.tx_gen, self.wait_gen);
+        let mut due = |at: u64| *next = Some(next.map_or(at, |n: u64| n.min(at)));
+        match &mut self.pending[i].op {
+            Op::Read { data, generation, .. } => {
+                if let Some(e) = gone {
+                    return Some((e, Outcome::Bytes(core::mem::take(data))));
+                }
+                if *generation != rx_gen || abort {
+                    return Some((NtStatus::CANCELLED, Outcome::Bytes(core::mem::take(data))));
+                }
+                if !core::mem::replace(read_turn, false) {
+                    return None;
+                }
+            }
+            Op::Write { data, sent, generation, total } => {
+                if let Some(e) = gone {
+                    return Some((e, Outcome::Count(*sent)));
+                }
+                if *generation != tx_gen || abort {
+                    return Some((NtStatus::CANCELLED, Outcome::Count(*sent)));
+                }
+                if *sent == data.len() {
+                    return Some((NtStatus::SUCCESS, Outcome::Count(*sent)));
+                }
+                if !core::mem::replace(write_turn, false) {
+                    return None;
+                }
+                let (sent, total) = (*sent, *total);
+                let start = *self.pending[i].start.get_or_insert(now);
+                if let Some(ms) = total {
+                    let deadline = start + ms_to_ticks(ms);
+                    if now >= deadline {
+                        return Some((NtStatus::TIMEOUT, Outcome::Count(sent)));
+                    }
+                    due(deadline);
+                }
+                return None;
+            }
+            Op::Wait { generation } => {
+                if let Some(e) = gone {
+                    return Some((e, Outcome::Mask(0)));
+                }
+                if *generation != wait_gen {
+                    return Some((NtStatus::SUCCESS, Outcome::Mask(0)));
+                }
+                if self.history != 0 {
+                    return Some((
+                        NtStatus::SUCCESS,
+                        Outcome::Mask(core::mem::take(&mut self.history)),
+                    ));
+                }
+                return None;
+            }
+        }
+        // The current read: what is queued, under its timeouts.
+        let start = *self.pending[i].start.get_or_insert(now);
+        let mut chunk = [0u8; 256];
+        loop {
+            let Op::Read { data, want, .. } = &self.pending[i].op else { return None };
+            let room = (*want - data.len()).min(chunk.len());
+            if room == 0 {
+                break;
+            }
+            let n = self.rx.take(&mut chunk[..room]);
+            if n == 0 {
+                break;
+            }
+            if let Op::Read { data, last, .. } = &mut self.pending[i].op {
+                // Room for `want` was reserved when it was issued.
+                let _ = data.try_extend_from_slice(&chunk[..n]);
+                *last = Some(ticks_to_ms(now.saturating_sub(start)));
+            }
+            self.receive_flow();
+        }
+        let Op::Read { data, want, last, timeouts, .. } = &mut self.pending[i].op else {
+            return None;
+        };
+        let elapsed = ticks_to_ms(now.saturating_sub(start));
+        match timeouts.read_step(*want as u64, data.len() as u64, elapsed, *last) {
+            Step::Done(status) => Some((status, Outcome::Bytes(core::mem::take(data)))),
+            Step::Wait(until) => {
+                if let Some(ms) = until {
+                    due(start + ms_to_ticks(ms));
+                }
+                None
+            }
+        }
     }
 
     /// Counts a line status's errors (SERIAL_ERROR_*, the statistics).
@@ -581,15 +1069,43 @@ impl Port {
 }
 
 /// What a poll saw, reported after the lock is let go.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Polled {
     received: u32,
     queue_full: u32,
     /// LSR error bits seen.
     lsr: u8,
+    /// How many of each: overrun, parity, framing, break.
+    errors: [u32; 4],
     lines_changed: bool,
     /// The transport's device is gone (a USB adapter unplugged).
     gone: bool,
+}
+
+/// The LSR bits of `Polled::errors`, and their names.
+const ERROR_KINDS: [(u8, &str); 4] = [
+    (uart::LSR_OVERRUN, "overrun"),
+    (uart::LSR_PARITY, "parity"),
+    (uart::LSR_FRAMING, "framing"),
+    (uart::LSR_BREAK, "break"),
+];
+
+impl Polled {
+    fn merge(&mut self, o: &Polled) {
+        self.received = self.received.saturating_add(o.received);
+        self.queue_full = self.queue_full.saturating_add(o.queue_full);
+        self.lsr |= o.lsr;
+        for (a, b) in self.errors.iter_mut().zip(o.errors) {
+            *a = a.saturating_add(b);
+        }
+        self.lines_changed |= o.lines_changed;
+        self.gone |= o.gone;
+    }
+
+    /// Whether it has something to log.
+    fn any(&self) -> bool {
+        self.lsr != 0 || self.queue_full > 0 || self.lines_changed || self.gone
+    }
 }
 
 /// "115200 baud 8N1, DTR on, RTS on, flow none".
@@ -679,6 +1195,18 @@ fn new_port(link: Link, device: Text, name: Text) -> Result<Port, NtStatus> {
         waiters: [const { None }; WAITERS],
         reads: 0,
         writes: 0,
+        irqs: IrqCounts::default(),
+        unreported: Polled::default(),
+        dirty: false,
+        pending: {
+            let mut v = Vec::new();
+            v.try_reserve_exact(PENDING).map_err(|_| NtStatus::NO_MEMORY)?;
+            v
+        },
+        issued: 0,
+        pended: 0,
+        cancelled: 0,
+        sync_writes: 0,
     })
 }
 
@@ -735,7 +1263,12 @@ pub fn kick() {
 fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtStatus> {
     let unit =
         com_number(name).and_then(|n| n.checked_sub(1)).ok_or(NtStatus::INVALID_PARAMETER)?;
-    let mut uart = transport::Uart { hw, base, irq };
+    // Its interrupt, masked until an open turns it on (the platform logs
+    // why it cannot be routed).
+    let Some(routed) = platform::uart_route(hw, on_interrupt) else {
+        return Err(NtStatus::DEVICE_NOT_READY);
+    };
+    let mut uart = transport::Uart::new(hw, base, irq, routed);
     uart.init(BAUD_DEFAULT, LineControl::DEFAULT)?;
     let device = Text::of(format_args!("\\Device\\Serial{unit}"));
     let port = new_port(Link::Uart(uart), device, Text::of(format_args!("{name}")))?;
@@ -749,7 +1282,10 @@ fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtSt
     name_port(index, device, Text::of(format_args!("{name}")))?;
     log!(
         info,
-        "serial: \\Device\\Serial{unit} ({name}): a 16550 at I/O {base:#x}, IRQ {irq} not routed (polled every millisecond while open)"
+        "serial: \\Device\\Serial{unit} ({name}): a 16550 at I/O {base:#x}, IRQ {irq} (GSI {}, vector {:#x}, {}; on while open)",
+        routed.gsi,
+        routed.vector,
+        if routed.level { "level" } else { "edge" }
     );
     Ok(())
 }
@@ -1000,7 +1536,17 @@ fn list_in_serialcomm(device: &[u16], name: &str) -> Result<(), NtStatus> {
 /// One open of a port: the program's handle to it.
 pub struct File {
     port: usize,
-    pub dispatcher: Dispatcher,
+    /// Opened for synchronous I/O (FILE_SYNCHRONOUS_IO_*: CreateFile
+    /// without FILE_FLAG_OVERLAPPED): every request completes in its
+    /// call. Otherwise a request that cannot complete at once pends.
+    pub synchronous: bool,
+    /// Its completion port and key (CreateIoCompletionPort).
+    pub completion: IrqMutex<Option<(ObjectRef, u64)>>,
+    /// FILE_IO_COMPLETION_NOTIFICATION_INFORMATION's flags
+    /// (SetFileCompletionNotificationModes): 1 skips the port's packet
+    /// for a request done in its call, 2 leaves the handle's own signal.
+    pub modes: core::sync::atomic::AtomicU32,
+    pub dispatcher: KArc<Dispatcher>,
 }
 
 impl File {
@@ -1019,7 +1565,7 @@ impl Drop for File {
 /// another handle has it. The line is set up as the settings say (they
 /// stay from the last open), the queue emptied, the errors and the event
 /// mask cleared.
-pub fn open(index: usize, pid: u64) -> Result<ObjectRef, NtStatus> {
+pub fn open(index: usize, pid: u64, synchronous: bool) -> Result<ObjectRef, NtStatus> {
     let note = {
         let mut ports = PORTS.lock();
         let port = ports.get_mut(index).ok_or(NtStatus::NO_SUCH_DEVICE)?;
@@ -1047,8 +1593,14 @@ pub fn open(index: usize, pid: u64) -> Result<ObjectRef, NtStatus> {
         port.writes = 0;
         port.apply_flow_lines()?;
         let _ = port.read_lines();
+        port.irqs = IrqCounts::default();
+        port.unreported = Polled::default();
+        port.pended = 0;
+        port.cancelled = 0;
         port.owner = Some(pid);
         port.logged = Some(port.settings());
+        // A UART's interrupts (its I/O APIC entry, then the UART's own).
+        port.t().interrupts(true);
         let over = Text::of(format_args!("{}", port.tr().kind()));
         (port.name, Describe(port.settings(), port.mcr).to_string_note(), port.msr, over)
     };
@@ -1056,10 +1608,26 @@ pub fn open(index: usize, pid: u64) -> Result<ObjectRef, NtStatus> {
     if let Some(kick) = KICK.lock().as_ref() {
         wait::set_signal(kick, 1);
     }
-    let file = File { port: index, dispatcher: Dispatcher::new(1) };
+    let file = File {
+        port: index,
+        synchronous,
+        completion: IrqMutex::new(None),
+        modes: core::sync::atomic::AtomicU32::new(0),
+        dispatcher: KArc::try_new(Dispatcher::new(1)).map_err(|_| NtStatus::NO_MEMORY)?,
+    };
     let object = KObject::new(ObjectBody::SerialFile(file)).map_err(|_| NtStatus::NO_MEMORY)?;
-    log!(info, "serial: {name} ({over}) opened by pid {pid}: {settings}, lines {}", Lines(msr));
-    event("open", name.as_str(), pid, format_args!(r#","lines":{msr},"kind":"{over}""#));
+    let mode = if synchronous { "synchronous" } else { "overlapped" };
+    log!(
+        info,
+        "serial: {name} ({over}) opened by pid {pid} ({mode}): {settings}, lines {}",
+        Lines(msr)
+    );
+    event(
+        "open",
+        name.as_str(),
+        pid,
+        format_args!(r#","lines":{msr},"kind":"{over}","mode":"{mode}""#),
+    );
     Ok(object)
 }
 
@@ -1127,64 +1695,142 @@ fn close(index: usize) {
         let Some(pid) = port.owner.take() else { return };
         // A device that is gone takes neither (nothing to undo).
         if !port.gone {
+            port.t().interrupts(false);
             let _ = port.set_mcr(0);
             if core::mem::take(&mut port.brk) {
                 let _ = port.program_line();
             }
         }
+        // Its requests still pending end (IRP_MJ_CLEANUP's cancel).
+        let mut done = Done::new(port.name);
+        while !port.pending.is_empty() {
+            let p = port.pending.remove(0);
+            let outcome = match p.op {
+                Op::Read { data, .. } => Outcome::Bytes(data),
+                Op::Write { sent, .. } => Outcome::Count(sent),
+                Op::Wait { .. } => Outcome::Mask(0),
+            };
+            port.cancelled = port.cancelled.wrapping_add(1);
+            done.push(Finished {
+                id: p.id,
+                what: "request",
+                status: NtStatus::CANCELLED,
+                outcome,
+                request: p.request,
+            });
+        }
+        port.event_waiting = false;
         let settings = port.take_settings_note().map(|s| Describe(s, 0).to_string_note());
-        (port.name, pid, port.stats, port.rx.len(), port.reads, port.writes, settings)
+        let counts = (port.reads, port.writes, port.pended, port.cancelled);
+        let over = port.tr().interrupt_driven().then_some(port.irqs);
+        (port.name, pid, port.stats, port.rx.len(), counts, over, settings, done)
     };
-    let (name, pid, s, unread, reads, writes, settings) = note;
+    let (name, pid, s, unread, (reads, writes, pended, cancelled), irqs, settings, done) = note;
+    done.complete();
     if let Some(settings) = settings {
         log!(info, "serial: {name}: {settings} (set by pid {pid})");
     }
     log!(
         info,
-        "serial: {name} closed by pid {pid}: {} bytes received in {reads} reads ({unread} unread), {} sent in {writes} writes; errors: {} overrun, {} parity, {} framing, {} breaks, {} bytes lost to a full queue",
+        "serial: {name} closed by pid {pid}: {} bytes received in {reads} reads ({unread} unread), {} sent in {writes} writes ({pended} requests pended, {cancelled} cancelled); errors: {} overrun, {} parity, {} framing, {} breaks, {} bytes lost to a full queue{}{}",
         s.received,
         s.sent,
         s.overrun,
         s.parity,
         s.framing,
         s.breaks,
-        s.queue_overrun
+        s.queue_overrun,
+        if irqs.is_some() { "; " } else { "" },
+        IrqNote(irqs)
     );
+    let i = irqs.unwrap_or_default();
     event(
         "close",
         name.as_str(),
         pid,
         format_args!(
-            r#","received":{},"sent":{},"unread":{unread},"overrun":{},"parity":{},"framing":{},"breaks":{},"queue_overrun":{}"#,
-            s.received, s.sent, s.overrun, s.parity, s.framing, s.breaks, s.queue_overrun
+            r#","received":{},"sent":{},"unread":{unread},"overrun":{},"parity":{},"framing":{},"breaks":{},"queue_overrun":{},"pended":{pended},"cancelled":{cancelled},"interrupts":{},"irq_received":{},"irq_transmit":{},"irq_line":{},"irq_modem":{},"irq_none":{}"#,
+            s.received,
+            s.sent,
+            s.overrun,
+            s.parity,
+            s.framing,
+            s.breaks,
+            s.queue_overrun,
+            i.total,
+            i.received,
+            i.transmit,
+            i.line,
+            i.modem,
+            i.none
         ),
     );
 }
 
-/// The poll thread: every millisecond while a port is open; asleep on
-/// KICK while none is.
+/// A UART's interrupt counts, or nothing (a polled transport).
+struct IrqNote(Option<IrqCounts>);
+
+impl fmt::Display for IrqNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(i) => write!(f, "{i}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The interrupt of UART `hw` (`platform::uart_route`'s handler), in
+/// interrupt context on the CPU it is routed to: its causes served into
+/// the port (`Port::interrupt`), the `serial` thread woken when it has
+/// something to log or pending requests to look at.
+fn on_interrupt(hw: usize) {
+    let wake = {
+        let mut ports = PORTS.lock();
+        let port = ports.iter_mut().find(|p| matches!(&p.link, Link::Uart(u) if u.hw == hw));
+        port.is_some_and(Port::interrupt)
+    };
+    if wake {
+        kick();
+    }
+}
+
+/// The `serial` thread: names the USB adapters that come and lets go of
+/// those that leave; polls each open USB adapter's port every
+/// millisecond (until the xHCI has its interrupter: ROADMAP "Known
+/// issues"); logs what the UARTs' interrupts saw; completes the pending
+/// requests that ended, waking at the next one's timeout. Asleep on
+/// KICK otherwise: an open, an adapter coming or going, an interrupt
+/// with something for it (`Port::dirty`), a request that pended.
 fn poll_thread(seen: usize) {
     let Some(kick) = KICK.lock().clone() else { return };
     let mut seen = seen as u32;
     loop {
         // USB adapters that came or went.
         seen = follow_usb(seen);
-        let mut any = false;
+        let mut polling = false;
+        let mut next: Option<u64> = None;
         let count = PORTS.lock().len();
         for index in 0..count {
-            let report = {
+            let (report, done) = {
                 let mut ports = PORTS.lock();
                 let Some(port) = ports.get_mut(index) else { continue };
                 let Some(pid) = port.owner else { continue };
-                if port.gone {
-                    continue;
+                port.dirty = false;
+                if !port.gone && !port.tr().interrupt_driven() {
+                    polling = true;
+                    let polled = port.poll();
+                    port.unreported.merge(&polled);
                 }
-                any = true;
-                let polled = port.poll();
+                let mut done = Done::new(port.name);
+                if let Some(at) = port.service_pending(platform::ticks(), &mut done) {
+                    next = Some(next.map_or(at, |n| n.min(at)));
+                }
+                let polled = core::mem::take(&mut port.unreported);
                 let new_errors = u32::from(polled.lsr) & !port.logged_errors;
                 port.logged_errors |= u32::from(polled.lsr);
-                (port.name, pid, polled, new_errors, port.msr, port.stats)
+                ((port.name, pid, polled, new_errors, port.msr, port.stats), done)
             };
+            done.complete();
             if report.2.gone {
                 // The adapter stopped answering (unplugged, or a transfer
                 // of its failed): its port goes now, before `usb`'s
@@ -1194,24 +1840,28 @@ fn poll_thread(seen: usize) {
             }
             report_poll(report);
         }
-        if any {
+        if polling {
             platform::sleep_ms(1);
             continue;
         }
-        // Nothing open: sleep until an open or a USB adapter coming or
-        // going. Reset under the ports' lock, which `open` sets an owner
-        // under before it signals; the USB generation is read after the
-        // reset, and `usb` bumps it before it signals.
+        // Nothing to poll: sleep until KICK or the next timeout. Reset
+        // under the ports' lock, under which every reason to kick is
+        // set (an owner, `dirty`) before the kick; the USB generation is
+        // read after the reset, and `usb` bumps it before it signals.
         {
             let ports = PORTS.lock();
-            if ports.iter().any(|p| p.owner.is_some() && !p.gone) {
+            if ports
+                .iter()
+                .any(|p| p.dirty || (p.owner.is_some() && !p.gone && !p.tr().interrupt_driven()))
+            {
                 continue;
             }
             // lint(event-reset): cleared under the ports' lock after
-            // seeing no port open, and `open` signals it after setting an
-            // owner under that lock, so an open after this is never missed;
-            // a USB change bumps the generation before signalling, and it
-            // is read below, after this reset.
+            // seeing nothing to do; whatever gives the thread work
+            // (an open, `dirty` from an interrupt or a request) is set
+            // under that lock before KICK is signaled, so none after
+            // this is missed; a USB change bumps the generation before
+            // signalling, and it is read below, after this reset.
             wait::set_signal(&kick, 0);
         }
         if platform::usb_serial_generation() != seen {
@@ -1220,7 +1870,7 @@ fn poll_thread(seen: usize) {
         let _ = wait::wait_for_alertable(
             core::slice::from_ref(&kick),
             false,
-            Timeout::Infinite,
+            next.map_or(Timeout::Infinite, Timeout::Tick),
             false,
             WaitReason::Executive,
         );
@@ -1228,26 +1878,20 @@ fn poll_thread(seen: usize) {
 }
 
 /// Logs and reports what one poll of a port saw: each kind of line error
-/// once per open in the log (every one an event), modem line changes,
-/// a full queue.
+/// once per open in the log (every kind an event, with how many), modem
+/// line changes, a full queue.
 fn report_poll((name, pid, polled, new_errors, msr, stats): (Text, u64, Polled, u32, u8, Stats)) {
     let name = name.as_str();
     if polled.lsr != 0 {
-        let kinds = [
-            (uart::LSR_OVERRUN, "overrun"),
-            (uart::LSR_PARITY, "parity"),
-            (uart::LSR_FRAMING, "framing"),
-            (uart::LSR_BREAK, "break"),
-        ];
-        for (bit, kind) in kinds {
+        for ((bit, kind), count) in ERROR_KINDS.into_iter().zip(polled.errors) {
             if polled.lsr & bit == 0 {
                 continue;
             }
-            event("error", name, pid, format_args!(r#","kind":"{kind}""#));
+            event("error", name, pid, format_args!(r#","kind":"{kind}","count":{count}"#));
             if new_errors & u32::from(bit) != 0 {
                 log!(
                     warn,
-                    "serial: {name}: a {kind} error (the first this open; {} overruns, {} parity, {} framing, {} breaks so far; each is an events=serial event)",
+                    "serial: {name}: a {kind} error (the first this open; {} overruns, {} parity, {} framing, {} breaks so far; each kind is an events=serial event)",
                     stats.overrun,
                     stats.parity,
                     stats.framing,
@@ -1402,6 +2046,7 @@ pub fn read(
                 let now = ticks_to_ms(platform::ticks() - start);
                 if n > 0 {
                     last = Some(now);
+                    port.receive_flow();
                 }
                 (n, timeouts.read_step(want as u64, (got + n) as u64, now, last))
             }
@@ -1433,6 +2078,23 @@ pub type Fetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), NtStatus> + 'a;
 /// transmit FIFO as it empties, while no output handshake holds it,
 /// under the write timeouts. The status and the bytes written.
 pub fn write(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatus, usize) {
+    if let Some(p) = PORTS.lock().get_mut(file.port) {
+        p.sync_writes += 1;
+    }
+    let result = write_synchronous(file, len, fetch);
+    // Its end may be the transmitter's (EV_TXEMPTY), which no interrupt
+    // reports if the FIFO emptied while the write was still under way.
+    if let Some(p) = PORTS.lock().get_mut(file.port) {
+        p.sync_writes = p.sync_writes.saturating_sub(1);
+        if p.present().is_ok() {
+            let events = p.tx_empty_event();
+            p.raise(events);
+        }
+    }
+    result
+}
+
+fn write_synchronous(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatus, usize) {
     log_settings(file.port);
     if len == 0 {
         return (NtStatus::SUCCESS, 0);
@@ -1475,7 +2137,7 @@ pub fn write(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatus, usize
                 Some(e)
             } else {
                 waiter.arm();
-                let _ = port.read_lines();
+                port.lines_now();
                 let room = if port.hold() == 0 { port.t().room() } else { Ok(0) };
                 match room.and_then(|room| {
                     let end = have.min(off + room);
@@ -1507,9 +2169,10 @@ pub fn write(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatus, usize
         if deadline.is_some_and(|d| now >= d) {
             return (NtStatus::TIMEOUT, sent);
         }
-        // A UART's FIFO drains in about a millisecond at 115200 baud, a
-        // USB adapter's transfer slots as fast: look again at the next
-        // tick (sooner if a purge or a line change wakes this).
+        // A UART's empty FIFO interrupts (and wakes this); a USB
+        // adapter's transfer slots free up as fast: look again at the
+        // next tick at the latest (sooner if the interrupt, a purge or a
+        // line change wakes this).
         let next = now + 1;
         if let Err(e) = waiter.wait(Some(deadline.map_or(next, |d| d.min(next)))) {
             return (e, sent);
@@ -1586,6 +2249,9 @@ fn input(input: &[u8], len: usize) -> Result<&[u8], NtStatus> {
 pub fn control(file: &File, code: u32, data: &[u8], out_len: usize) -> Result<Answer, NtStatus> {
     let mut after = After::default();
     let answer = control_answer(file, code, data, &mut after);
+    // The pending requests it ended (a purge's aborts, SetCommMask's end
+    // of a WaitCommEvent), completed now; what it saw for the thread.
+    settle(file.port);
     // What the request reports, now that the ports' lock is let go.
     for (service, what, detail) in after.ledger.into_iter().flatten() {
         super::ledger::record(service, what, detail);
@@ -1613,6 +2279,162 @@ pub fn control(file: &File, code: u32, data: &[u8], out_len: usize) -> Result<An
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
     Ok(answer)
+}
+
+/// Looks at port `index`'s pending requests now: those that ended are
+/// completed; the `serial` thread is woken if requests still pend (for
+/// their timeouts) or it has something to report.
+fn settle(index: usize) {
+    let (done, wake) = {
+        let mut ports = PORTS.lock();
+        let Some(port) = ports.get_mut(index) else { return };
+        if port.pending.is_empty() && !port.dirty {
+            return;
+        }
+        let mut done = Done::new(port.name);
+        let _ = port.service_pending(platform::ticks(), &mut done);
+        let wake = port.dirty || !port.pending.is_empty();
+        port.dirty |= wake;
+        (done, wake)
+    };
+    done.complete();
+    if wake {
+        kick();
+    }
+}
+
+/// What a pending request starts as (`start`).
+pub enum Start {
+    /// A read of this many bytes.
+    Read(usize),
+    /// A write of these bytes.
+    Write(Vec<u8>),
+    /// WaitCommEvent (WAIT_ON_MASK).
+    Wait,
+}
+
+/// A request on an overlapped handle (`File::synchronous` false): done
+/// at once if it can be (completed here through `request`, as one that
+/// completes later is: its buffer, IO_STATUS_BLOCK, event, completion
+/// port and routine), else left pending (STATUS_PENDING), completed by
+/// whoever sees it end. An error that fails it in its call completes
+/// nothing: the caller only returns it.
+pub fn start(file: &File, op: Start, request: Request) -> NtStatus {
+    log_settings(file.port);
+    let skip_port = file.modes.load(core::sync::atomic::Ordering::Acquire) & 1 != 0;
+    let pid = request.process.id;
+    let (done, id, name, what) = {
+        let mut ports = PORTS.lock();
+        let Some(port) = ports.get_mut(file.port) else { return NtStatus::NO_SUCH_DEVICE };
+        if let Err(e) = port.present() {
+            return e;
+        }
+        let op = match op {
+            Start::Read(want) => {
+                port.reads = port.reads.wrapping_add(1);
+                let mut data = Vec::new();
+                if data.try_reserve_exact(want).is_err() {
+                    return NtStatus::INSUFFICIENT_RESOURCES;
+                }
+                let timeouts = port.timeouts;
+                Op::Read { data, want, last: None, generation: port.rx_gen, timeouts }
+            }
+            Start::Write(data) => {
+                port.writes = port.writes.wrapping_add(1);
+                let total = port.timeouts.write_deadline(data.len() as u64);
+                Op::Write { data, sent: 0, generation: port.tx_gen, total }
+            }
+            Start::Wait => {
+                if port.mask == 0 || port.event_waiting {
+                    return NtStatus::INVALID_PARAMETER;
+                }
+                port.event_waiting = true;
+                Op::Wait { generation: port.wait_gen }
+            }
+        };
+        let what = op.name();
+        port.issued = port.issued.wrapping_add(1);
+        let id = port.issued;
+        let pending = Pending { op, id, start: None, request };
+        if port.pending.len() >= PENDING || port.pending.try_push(pending).is_err() {
+            if what == "WaitCommEvent" {
+                port.event_waiting = false;
+            }
+            return NtStatus::INSUFFICIENT_RESOURCES;
+        }
+        let mut done = Done::new(port.name);
+        let _ = port.service_pending(platform::ticks(), &mut done);
+        // Done in its call: its packet is skipped with
+        // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS.
+        for f in done.list.iter_mut().flatten() {
+            if f.id == id && skip_port && f.status.0 < 0x8000_0000 {
+                f.request.port = None;
+            }
+        }
+        if done.status_of(id).is_none() {
+            port.pended = port.pended.wrapping_add(1);
+            port.dirty = true;
+        }
+        (done, id, port.name, what)
+    };
+    let status = done.status_of(id);
+    done.complete();
+    match status {
+        Some(status) => status,
+        None => {
+            event("pending", name.as_str(), pid, format_args!(r#","op":"{what}""#));
+            kick();
+            NtStatus::PENDING
+        }
+    }
+}
+
+/// CancelIo/CancelIoEx: process `pid`'s pending requests on the port
+/// (only the one whose IO_STATUS_BLOCK is `iosb`, if given) end with
+/// STATUS_CANCELLED. How many.
+pub fn cancel(file: &File, pid: u64, iosb: Option<u64>) -> usize {
+    let (done, n, name) = {
+        let mut ports = PORTS.lock();
+        let Some(port) = ports.get_mut(file.port) else { return 0 };
+        let mut done = Done::new(port.name);
+        let mut n = 0;
+        let mut i = 0;
+        while i < port.pending.len() {
+            let r = &port.pending[i].request;
+            if r.process.id != pid || iosb.is_some_and(|b| b != r.iosb) {
+                i += 1;
+                continue;
+            }
+            let p = port.pending.remove(i);
+            let outcome = match p.op {
+                Op::Read { data, .. } => Outcome::Bytes(data),
+                Op::Write { sent, .. } => Outcome::Count(sent),
+                Op::Wait { .. } => {
+                    port.event_waiting = false;
+                    Outcome::Mask(0)
+                }
+            };
+            port.cancelled = port.cancelled.wrapping_add(1);
+            n += 1;
+            done.push(Finished {
+                id: p.id,
+                what: match outcome {
+                    Outcome::Bytes(_) => "read",
+                    Outcome::Count(_) => "write",
+                    Outcome::Mask(_) => "WaitCommEvent",
+                },
+                status: NtStatus::CANCELLED,
+                outcome,
+                request: p.request,
+            });
+        }
+        (done, n, port.name)
+    };
+    if n > 0 {
+        event("cancel", name.as_str(), pid, format_args!(r#","count":{n}"#));
+    }
+    done.complete();
+    n
 }
 
 /// What a request reports once the ports' lock is let go: ledger rows
@@ -1780,11 +2602,11 @@ fn control_answer(
             Answer::none()
         }
         IOCTL_SERIAL_GET_MODEMSTATUS => {
-            let _ = port.read_lines();
+            port.lines_now();
             Answer::u32(u32::from(port.msr))
         }
         IOCTL_SERIAL_GET_COMMSTATUS => {
-            let _ = port.read_lines();
+            port.lines_now();
             // SERIAL_STATUS: Errors (taken), HoldReasons, AmountInInQueue,
             // AmountInOutQueue (writes complete in the FIFO: none
             // queued), EofReceived, WaitForImmediate.
@@ -2004,6 +2826,27 @@ impl fmt::Display for Summary {
                 t.write_multiplier,
                 t.write_constant
             )?;
+            if p.tr().interrupt_driven() {
+                write!(f, ", {}", p.irqs)?;
+            } else if p.owner.is_some() {
+                f.write_str(", polled every millisecond")?;
+            }
+            write!(f, ", {} pending", p.pending.len())?;
+            for (i, q) in p.pending.iter().enumerate() {
+                f.write_str(if i == 0 { " (" } else { ", " })?;
+                match &q.op {
+                    Op::Read { data, want, .. } => write!(f, "read {}/{}", data.len(), want)?,
+                    Op::Write { data, sent, .. } => write!(f, "write {}/{}", sent, data.len())?,
+                    Op::Wait { .. } => f.write_str("WaitCommEvent")?,
+                }
+                write!(f, " of pid {}", q.request.process.id)?;
+                if q.start.is_none() {
+                    f.write_str(" queued")?;
+                }
+            }
+            if !p.pending.is_empty() {
+                f.write_str(")")?;
+            }
         }
         Ok(())
     }

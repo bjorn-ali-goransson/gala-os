@@ -6366,7 +6366,11 @@ impl Call<'_> {
             (tri!(super::wlan::open(self.process.id)), file::FILE_OPENED)
         } else if let Some(port) = tri!(self.names_serial(attrs_ptr)) {
             // One open at a time (STATUS_ACCESS_DENIED for a second).
-            (tri!(super::serial::open(usize::from(port), self.process.id)), file::FILE_OPENED)
+            let synchronous = options
+                & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
+                != 0;
+            let port = usize::from(port);
+            (tri!(super::serial::open(port, self.process.id, synchronous)), file::FILE_OPENED)
         } else if let Some(name) = tri!(self.pipe_name(attrs_ptr)) {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
@@ -7195,9 +7199,24 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::SUCCESS;
     }
     if let ObjectBody::SerialFile(port) = &entry.object.body {
+        // An overlapped handle's WaitCommEvent may pend.
+        if code == super::serial::IOCTL_SERIAL_WAIT_ON_MASK && !port.synchronous {
+            if output_len < 4 {
+                return NtStatus::BUFFER_TOO_SMALL;
+            }
+            let event = tri!(start_io(call, &entry.object, event));
+            let request = tri!(serial_request(call, port, event, iosb, output, 4));
+            let status = super::serial::start(port, super::serial::Start::Wait, request);
+            if status.0 >= 0xc000_0000 {
+                // Failed in its call: only the return value (the handle
+                // signaled again, as start_io left it unsignaled).
+                wait::set_signal(&entry.object, 1);
+            }
+            return status;
+        }
         // The structures of ntddser.h hold no pointers: a 32-bit caller's
-        // are the same. Every request completes in the call
-        // (WAIT_ON_MASK waits here).
+        // are the same. Every other request completes in the call
+        // (a synchronous handle's WAIT_ON_MASK waits here).
         let apc = tri!(io_apc(call, iosb));
         let mut data = [0u8; 64];
         let n = (input_len as usize).min(data.len());
@@ -7346,6 +7365,8 @@ fn nt_cancel_io_file_ex(call: &mut Call<'_>) -> NtStatus {
             super::notify::cancel(f.lock_owner(), &call.process, target)
         }
         ObjectBody::Pipe(end) => end.cancel(&call.process, target),
+        // An overlapped serial port's pending reads, writes and waits.
+        ObjectBody::SerialFile(port) => super::serial::cancel(port, call.process.id, target),
         _ => 0,
     };
     if cancelled == 0 {
@@ -8107,6 +8128,29 @@ fn serial_io(
     if entry.access & needed == 0 {
         return NtStatus::ACCESS_DENIED;
     }
+    if !port.synchronous {
+        let event = tri!(start_io(call, &entry.object, arg!(call, 1)));
+        let op = if write {
+            // Its bytes are copied now: the request may outlive the call.
+            let mut data = Vec::new();
+            if data.try_reserve_exact(length as usize).is_err() {
+                return NtStatus::INSUFFICIENT_RESOURCES;
+            }
+            data.resize(length as usize, 0);
+            if call.process.read(buffer, &mut data).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            super::serial::Start::Write(data)
+        } else {
+            super::serial::Start::Read(length as usize)
+        };
+        let request = tri!(serial_request(call, port, event, iosb, buffer, length));
+        let status = super::serial::start(port, op, request);
+        if status.0 >= 0xc000_0000 {
+            wait::set_signal(&entry.object, 1);
+        }
+        return status;
+    }
     let apc = tri!(io_apc(call, iosb));
     let event = tri!(start_io(call, &entry.object, arg!(call, 1)));
     let (status, done) = if write {
@@ -8126,6 +8170,47 @@ fn serial_io(
     }
     finish_io(&entry.object, event.as_ref(), apc, status);
     status
+}
+
+/// The request of an overlapped I/O on serial port `port` (arguments as
+/// NtReadFile's: ApcRoutine 2, ApcContext 3; NtDeviceIoControlFile's
+/// are in the same places), which may pend (nt::serial::start).
+fn serial_request(
+    call: &Call<'_>,
+    port: &super::serial::File,
+    event: Option<ObjectRef>,
+    iosb: u64,
+    buffer: u64,
+    length: u32,
+) -> Result<super::notify::Request, NtStatus> {
+    let routine = call.arg(2)?;
+    let apc = if routine == 0 {
+        None
+    } else {
+        let apc = thread::UserApc::new(routine, [call.arg(3)?, iosb, 0], false);
+        thread::current().map(|t| (t, apc))
+    };
+    let modes = port.modes.load(core::sync::atomic::Ordering::Acquire);
+    super::notify::Request {
+        process: call.process.clone(),
+        iosb,
+        buffer,
+        length,
+        event,
+        port: port.completion.lock().clone(),
+        apc_context: call.arg(3)?,
+        apc,
+        // FILE_SKIP_SET_EVENT_ON_HANDLE: the handle's own signal is left
+        // alone.
+        file_signal: if modes & 2 != 0 {
+            KArc::try_new(Dispatcher::new(0)).map_err(|_| NtStatus::NO_MEMORY)?
+        } else {
+            port.dispatcher.clone()
+        },
+        done: None,
+        reserved: None,
+    }
+    .reserve()
 }
 
 /// Posts a completed I/O to the file's completion port, if it has one:
@@ -8624,6 +8709,48 @@ fn set_socket_information(
     NtStatus::SUCCESS
 }
 
+/// NtSetInformationFile on a serial port: the completion port
+/// (CreateIoCompletionPort) and the notification modes
+/// (SetFileCompletionNotificationModes).
+fn set_serial_information(
+    call: &Call<'_>,
+    port: &super::serial::File,
+    iosb: u64,
+    buffer: u64,
+    length: usize,
+    class: u64,
+) -> NtStatus {
+    match class {
+        FILE_COMPLETION_INFORMATION => {
+            if length < 16 {
+                return NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            let (p, key) = (tri!(call.read_u64(buffer)), tri!(call.read_u64(buffer + 8)));
+            let p = tri!(io_completion_object(call, p, super::object::IO_COMPLETION_MODIFY_STATE));
+            *port.completion.lock() = Some((p, key));
+        }
+        FILE_IO_COMPLETION_NOTIFICATION_INFORMATION => {
+            // ULONG Flags: modes can be added, not removed.
+            if length < 4 {
+                return NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            let mut b = [0u8; 4];
+            if call.process.read(buffer, &mut b).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            let flags = u32::from_le_bytes(b);
+            if flags & !3 != 0 {
+                super::ledger::record("NtSetInformationFile", "completion mode", u64::from(flags));
+                return NtStatus::INVALID_PARAMETER;
+            }
+            port.modes.fetch_or(flags, core::sync::atomic::Ordering::AcqRel);
+        }
+        _ => return NtStatus::INVALID_INFO_CLASS,
+    }
+    tri!(call.write_iosb(iosb, NtStatus::SUCCESS, 0));
+    NtStatus::SUCCESS
+}
+
 /// FilePipeInformation (23): FILE_PIPE_INFORMATION { ReadMode,
 /// CompletionMode } (SetNamedPipeHandleState).
 const FILE_PIPE_INFORMATION: u64 = 23;
@@ -8702,6 +8829,9 @@ fn nt_set_information_file(call: &mut Call<'_>) -> NtStatus {
     }
     if let ObjectBody::Pipe(end) = &entry.object.body {
         return set_pipe_information(call, end, iosb, buffer, length, class);
+    }
+    if let ObjectBody::SerialFile(port) = &entry.object.body {
+        return set_serial_information(call, port, iosb, buffer, length, class);
     }
     if let ObjectBody::Disk(disk) = &entry.object.body {
         if class != FILE_POSITION_INFORMATION {

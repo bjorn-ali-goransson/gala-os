@@ -14,6 +14,7 @@ pub mod gdt;
 pub mod handover;
 pub mod hotpatch;
 pub mod interrupts;
+pub mod ioapic;
 pub mod paging;
 pub mod pci_config;
 pub mod percpu;

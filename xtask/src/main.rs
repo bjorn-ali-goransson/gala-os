@@ -10118,13 +10118,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // functions over \Device\Serial1, the 16550 at 0x2f8): QEMU's
         // second serial port is a socket to xtask's serial peer
         // (SERIAL_SCENARIOS), which answers each line in upper case.
+        // The UART is interrupt driven (IRQ 3 through the I/O APIC), and
+        // an overlapped handle's requests pend, complete and cancel.
         name: "serial_test",
         cmdline: "qemu_exit run=serial_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "serial: \\Device\\Serial1 (COM2): a 16550 at I/O 0x2f8",
+            "ioapic: ISA IRQ 3 -> GSI 3",
+            "serial: \\Device\\Serial1 (COM2): a 16550 at I/O 0x2f8, IRQ 3",
             "serial_test: info SERIALCOMM \\Device\\Serial1 = COM2",
             "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: info pending read completed: OV1\\x0a",
+            "serial: COM2: a pending read of pid",
+            "serial_test: info completion port: the cancelled wait's packet, error 995",
+            "requests pended, 3 cancelled",
+            "serial_test: info overlapped: ok",
             "serial_test: ok",
             "exited with status 0x00000000",
             "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
@@ -10145,6 +10153,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "serial: \\Device\\USBSER000 (COM3): FTDI",
             "serial_test: info SERIALCOMM \\Device\\USBSER000 = COM3",
             "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: info overlapped: ok",
             "serial_test: unplugging COM3",
             "device unplugged",
             "serial: COM3: the device is gone",

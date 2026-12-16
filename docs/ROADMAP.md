@@ -9951,7 +9951,13 @@ ClearCommError, EscapeCommFunction, Set/ClearCommBreak,
 TransmitCommChar, GetCommModemStatus, Set/GetCommMask, WaitCommEvent
 and GetCommProperties over the IOCTL_SERIAL_* requests, and ReadFile
 and WriteFile under the port's timeouts (MAXDWORD/0/0 included);
-exclusive opens; `events=serial` (and `events=usb` for the device),
+exclusive opens. The 16550 is interrupt driven (IRQ 3 through the I/O
+APIC, its four causes, on while the port is open), and an overlapped
+handle's ReadFile, WriteFile and WaitCommEvent pend (ERROR_IO_PENDING)
+and complete later through the event, the completion port or the APC,
+or end with ERROR_OPERATION_ABORTED by CancelIo(Ex), PurgeComm's
+aborts and the close (SetCommMask completes a pending wait with 0);
+`events=serial` (and `events=usb` for the device),
 `serial:` and `usb: serial:` log lines and the state dump's
 `statedump: serial:` line, each port with its transport. The port logic
 is one driver over a transport (`nt::serial::transport`: the UART, a
@@ -10003,12 +10009,13 @@ What steps 1 to 3 leave, in this item's order:
   on that CPU for the transfer (milliseconds in QEMU, at least a frame
   on a real device), as the USB set-up does until the controller has
   its interrupter (item USB step 1).
-- Requests that pend: an overlapped handle's ReadFile, WriteFile and
-  WaitCommEvent complete in the call (correct, as a request may
-  complete at once, but the thread blocks); they should return
-  ERROR_IO_PENDING and complete from the poll.
-- IRQ 3 routed through an I/O APIC driver, replacing the 1 ms poll
-  (Known issues "The serial ports are polled").
+- A USB adapter's port is polled every millisecond while open (Known
+  issues "USB serial adapters are polled"), until the xHCI driver has
+  its interrupter (item USB step 1).
+- A cancelled overlapped read drops what it had already taken from
+  the queue (it completes with STATUS_CANCELLED and no bytes); whether
+  Windows' serial driver returns them is not documented, and a run on
+  Windows decides it.
 - SetupAPI's GUID_DEVINTERFACE_COMPORT and the Ports device class
   (what pyserial's `list_ports` reads; .NET reads SERIALCOMM), and
   GetCommConfig, SetCommConfig, BuildCommDCB, CommConfigDialog.
@@ -10104,18 +10111,16 @@ Each entry: what, why it matters, the structural fix, the owning item.
 
 ### Stopgaps (to replace)
 
-- **The serial ports are polled** (nt::serial): the kernel has no I/O
-  APIC driver, so IRQ 3 is not routed and the `serial` kernel thread
-  reads each open port's UART every millisecond (only while a port is
-  open). A 16550's 16-byte FIFO lasts 1.4 ms at 115200 baud, so a poll
-  that comes late loses bytes on real hardware (counted as overruns,
-  CE_OVERRUN, an `events=serial` error and a `serial:` warning); QEMU's
-  UART does not overrun. A USB adapter's open port is read by the same
-  poll (its completed bulk transfers taken from the controller's event
-  ring); the adapter holds what comes meanwhile in its 8 queued
-  transfers and its own buffer. Structural fix: an I/O APIC driver and
-  the UART's receive and modem-status interrupts, and the xHCI's
-  interrupter (item USB step 1) for the adapters. Item SER.
+- **USB serial adapters are polled** (nt::serial, `Usb` transport):
+  the xHCI driver has no interrupter, so the `serial` kernel thread
+  takes an open adapter's completed bulk transfers off the
+  controller's event ring every millisecond (only while one of its
+  ports is open; the 16550 is interrupt driven). The adapter holds what
+  comes meanwhile in its 8 queued transfers and its own buffer, so
+  nothing is lost, but each open adapter costs a wakeup a millisecond
+  and a byte waits up to a millisecond more. Structural fix: the
+  xHCI's interrupter (item USB step 1), whose transfer events then
+  wake the port as the UART's interrupt does. Item SER.
 
 - **The wasm build uses `RUSTC_BOOTSTRAP=1`** (xtask `wasm::build`
   only): Web Workers sharing one memory need the standard library
