@@ -10131,6 +10131,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // SER step 3: serial_test through a USB serial adapter, QEMU's
+        // usb-serial (an FTDI FT232) on an xHCI controller, whose
+        // chardev is xtask's serial peer (USB_SERIAL_SCENARIOS): the
+        // adapter is COM3 (\Device\USBSER000), talked to both ways, then
+        // unplugged under the open handle and plugged in again through
+        // QEMU's monitor (USB_SERIAL_STEPS), and talked to again.
+        name: "usb_serial",
+        cmdline: "qemu_exit events=usb,serial run=serial_test.exe args=COM3%20hotplug",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: serial: FTDI on port",
+            "serial: \\Device\\USBSER000 (COM3): FTDI",
+            "serial_test: info SERIALCOMM \\Device\\USBSER000 = COM3",
+            "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: unplugging COM3",
+            "device unplugged",
+            "serial: COM3: the device is gone",
+            "serial_test: info after the unplug ClearCommError fails with 22",
+            "serial_test: COM3 gone; plugging it back",
+            "device plugged in",
+            "serial: \\Device\\USBSER000 (COM3): FTDI",
+            "serial_test: info answer GALA SERIAL AGAIN\\x0a",
+            "serial_test: ok",
+            "exited with status 0x00000000",
+            "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
+            "xtask: serial peer: received \"gala serial again\\n\", answered \"GALA SERIAL AGAIN\\n\"",
+        ],
+    },
+    Scenario {
         // WF layer 2: wlanapi as a program sees it, over the simulated
         // adapter (`wlan=sim`: kernel/src/nt/wlan/). Read-only: open,
         // enumerate, query, scan and its notification, lists, close.
@@ -18519,6 +18548,7 @@ fn events_flag() -> String {
 const MODULE_SETS: &[(&str, &str)] = &[
     ("netprofm_dhcp", "netprofm_test"),
     ("usb_dhcp_link", "dhcp_link_test"),
+    ("usb_serial", "serial_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
     ("onecpu_lx_unix_wait", "lx_unix"),
@@ -19100,9 +19130,16 @@ fn machine_of(name: &str) -> u8 {
 /// a card unplugged). A shared VM is set up as its group's, so such a
 /// scenario would find no card of its own, or act on another program's.
 fn own_devices(name: &str) -> bool {
-    [CARD_SCENARIOS, USB_NET_SCENARIOS, DHCP_SCENARIOS, TWO_NIC_SCENARIOS, SERIAL_SCENARIOS]
-        .iter()
-        .any(|list| list.contains(&name))
+    [
+        CARD_SCENARIOS,
+        USB_NET_SCENARIOS,
+        DHCP_SCENARIOS,
+        TWO_NIC_SCENARIOS,
+        SERIAL_SCENARIOS,
+        USB_SERIAL_SCENARIOS,
+    ]
+    .iter()
+    .any(|list| list.contains(&name))
         || LINK_STEPS.iter().any(|(n, _)| *n == name)
 }
 
@@ -19827,6 +19864,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_net", "needs xHCI and a USB network adapter"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
+    ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
     ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
     ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
@@ -21275,7 +21313,9 @@ fn run_vm_once(
     // COM2 on xtask's serial peer (SERIAL_SCENARIOS), listening before
     // QEMU starts: QEMU connects to it as it starts.
     let serial_peer = if SERIAL_SCENARIOS.contains(&iso_scenario(iso)) {
-        Some(SerialPeer::start(&mut cmd)?)
+        Some(SerialPeer::start(&mut cmd, PeerOn::Com2)?)
+    } else if USB_SERIAL_SCENARIOS.contains(&iso_scenario(iso)) {
+        Some(SerialPeer::start(&mut cmd, PeerOn::UsbSerial)?)
     } else {
         None
     };
@@ -26598,6 +26638,7 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("usb_dhcp_link", DHCP_LINK_STEPS),
     ("static_link_test", STATIC_LINK_STEPS),
     ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
+    ("usb_serial", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
 ];
 
@@ -26644,6 +26685,35 @@ fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
 /// (`SerialPeer`).
 const SERIAL_SCENARIOS: &[&str] = &["serial_test"];
 
+/// Scenarios whose machine has a USB serial adapter, QEMU's usb-serial
+/// (an FTDI FT232: `USB_SERIAL_DEVICE`) on its own xHCI controller,
+/// whose chardev is xtask's serial peer (`SerialPeer`).
+const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial"];
+
+/// The adapter of USB_SERIAL_SCENARIOS on the peer's chardev: device
+/// `ser0` (`USB_SERIAL_STEPS` unplugs it and plugs it in again).
+const USB_SERIAL_DEVICE: &str = "usb-serial,id=ser0,chardev=gala_usbser,bus=xhci.0";
+
+/// user/serial_test's `hotplug` steps on `usb_serial`: the adapter
+/// unplugged under the open handle, then plugged in again on the same
+/// chardev (the peer's connection stays).
+const USB_SERIAL_STEPS: &[(&str, &str)] = &[
+    ("serial_test: unplugging COM3", "device_del ser0"),
+    (
+        "serial_test: COM3 gone; plugging it back",
+        "device_add usb-serial,id=ser0,chardev=gala_usbser,bus=xhci.0",
+    ),
+];
+
+/// Where the serial peer's end is on the machine.
+#[derive(Clone, Copy)]
+enum PeerOn {
+    /// QEMU's second `-serial`: COM2, a 16550 at 0x2f8.
+    Com2,
+    /// QEMU's usb-serial on an xHCI controller (`USB_SERIAL_DEVICE`).
+    UsbSerial,
+}
+
 /// COM2's far end for SERIAL_SCENARIOS: a socket xtask listens on and
 /// QEMU's chardev connects to, answering each line it receives (up to
 /// its `\n`) with the same line in upper case, so the guest's read of
@@ -26659,14 +26729,21 @@ impl SerialPeer {
     /// Listens on a port of the host's (the listener holds it, so no
     /// other process can take it before QEMU connects) and gives QEMU
     /// its second serial port on it.
-    fn start(cmd: &mut Command) -> Result<SerialPeer> {
+    fn start(cmd: &mut Command, on: PeerOn) -> Result<SerialPeer> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
             .map_err(|e| format!("serial peer: cannot listen: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        cmd.arg("-chardev")
-            .arg(format!("socket,id=gala_com2,host=127.0.0.1,port={port}"))
-            .args(["-serial", "chardev:gala_com2"]);
+        match on {
+            PeerOn::Com2 => cmd
+                .arg("-chardev")
+                .arg(format!("socket,id=gala_com2,host=127.0.0.1,port={port}"))
+                .args(["-serial", "chardev:gala_com2"]),
+            PeerOn::UsbSerial => cmd
+                .arg("-chardev")
+                .arg(format!("socket,id=gala_usbser,host=127.0.0.1,port={port}"))
+                .args(["-device", "qemu-xhci,id=xhci", "-device", USB_SERIAL_DEVICE]),
+        };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
         let thread = thread::spawn(move || serial_peer(&listener, &flag));
@@ -26690,7 +26767,8 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
             Ok((stream, _)) => break stream,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if stop.load(Ordering::Acquire) {
-                    return "xtask: serial peer: QEMU never connected to COM2's socket\n".into();
+                    return "xtask: serial peer: QEMU never connected to the peer's socket\n"
+                        .into();
                 }
                 thread::sleep(Duration::from_millis(20));
             }

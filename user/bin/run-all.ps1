@@ -204,6 +204,9 @@ if (-not (Test-Path (Join-Path $here "schannel_test.exe"))) {
 # receive line (under gala xtask's peer answers on COM2 instead): name it
 # in GALA_SERIAL_PORT (e.g. COM3, a USB adapter with TX and RX jumpered).
 # Without one the test is skipped; CI's machines have no serial port.
+# The `hotplug` argument (gala's usb_serial scenario unplugs the adapter
+# through QEMU's monitor) is not passed here: on a PC it needs a person to
+# pull the adapter and put it back when the test says so.
 $serialSkip = $null
 if ($env:GALA_SERIAL_PORT) {
     $arguments["serial_test"] = "$($env:GALA_SERIAL_PORT) loopback"

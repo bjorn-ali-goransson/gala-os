@@ -7,13 +7,32 @@
 //! EscapeCommFunction, GetCommModemStatus and SetCommMask, GetCommMask and
 //! WaitCommEvent.
 //!
-//! The arguments: the port's name (default `COM2`), and `loopback` when
-//! the port's transmit line is wired to its own receive line (a USB serial
-//! adapter with TX and RX jumpered, to run this on a Windows PC). Without
-//! `loopback` the far end is xtask's peer (the `serial_test` scenario:
-//! QEMU's second serial port on a host socket), which answers each line
-//! it receives with the same line in upper case, so an answer proves both
-//! directions; with it, a line comes back as it was sent.
+//! The arguments: the port's name (default `COM2`), `loopback` when the
+//! port's transmit line is wired to its own receive line (a USB serial
+//! adapter with TX and RX jumpered, to run this on a Windows PC), and
+//! `hotplug` when the port is a USB adapter that is unplugged and plugged
+//! in again while the test runs (ROADMAP SER steps 2 and 3). Without
+//! `loopback` the far end is xtask's peer, which answers each line it
+//! receives with the same line in upper case, so an answer proves both
+//! directions; with it, a line comes back as it was sent. The peer is on
+//! QEMU's second UART in the `serial_test` scenario and on QEMU's
+//! `usb-serial` (an FTDI FT232, `COM3`) in `usb_serial`.
+//!
+//! With `hotplug`, once the checks below have passed with the port open,
+//! the test prints `serial_test: unplugging COM3` (xtask then takes the
+//! device away through the QEMU monitor) and expects, from Microsoft's
+//! documentation and from what programs see on Windows when a USB
+//! adapter is pulled:
+//!
+//! - ClearCommError on the open handle starts failing once the device is
+//!   gone (gala's error is ERROR_BAD_COMMAND, see ROADMAP SER), and a
+//!   ReadFile fails too; the handle still closes.
+//! - The port leaves SERIALCOMM and `\\.\COM3` no longer opens
+//!   (ERROR_FILE_NOT_FOUND).
+//!
+//! Then it prints `serial_test: COM3 gone; plugging it back` (xtask puts
+//! the device back) and expects the port under the same name within 30
+//! s, listed in SERIALCOMM again, and a line to go both ways through it.
 //!
 //! Expected results are Microsoft's documentation of each function and of
 //! COMMTIMEOUTS, DCB and COMSTAT:
@@ -371,23 +390,33 @@ impl Args {
     }
 }
 
-/// The port to open (`COMn`) and whether it is wired to itself.
-fn port_and_mode() -> ([u8; 32], usize, bool) {
+/// What the command line asks: the port to open (`COMn`), whether it
+/// is wired to itself (`loopback`), and whether it is a USB adapter
+/// that is unplugged and plugged in again while open (`hotplug`).
+struct Mode {
+    port: [u8; 32],
+    len: usize,
+    loopback: bool,
+    hotplug: bool,
+}
+
+fn mode() -> Mode {
     let args = Args::get();
-    let (mut port, mut len, mut loopback) = ([0u8; 32], 0, false);
-    port[..4].copy_from_slice(b"COM2");
-    len = len.max(4);
+    let mut m = Mode { port: [0; 32], len: 4, loopback: false, hotplug: false };
+    m.port[..4].copy_from_slice(b"COM2");
     for i in 0..args.count {
         let word = args.word(i);
         if word.eq_ignore_ascii_case(b"loopback") {
-            loopback = true;
+            m.loopback = true;
+        } else if word.eq_ignore_ascii_case(b"hotplug") {
+            m.hotplug = true;
         } else if !word.is_empty() {
-            port = [0; 32];
-            port[..word.len()].copy_from_slice(word);
-            len = word.len();
+            m.port = [0; 32];
+            m.port[..word.len()].copy_from_slice(word);
+            m.len = word.len();
         }
     }
-    (port, len, loopback)
+    m
 }
 
 /// `\\.\` followed by `name`, NUL-terminated.
@@ -418,6 +447,15 @@ fn open(name: &[u8]) -> Handle {
 
 /// SERIALCOMM's values: each printed; whether one names `port`.
 fn list_ports(c: &mut Checks, port: &[u8]) -> Result<(), u32> {
+    let found = serialcomm_lists(c, port)?;
+    if !found {
+        Line::new().s(NAME.as_bytes()).s(b": ").bytes(port).s(b" is not in SERIALCOMM").print();
+    }
+    c.ok(found, 0)
+}
+
+/// Whether one of SERIALCOMM's values (each printed) names `port`.
+fn serialcomm_lists(c: &mut Checks, port: &[u8]) -> Result<bool, u32> {
     let path = w(b"HARDWARE\\DEVICEMAP\\SERIALCOMM");
     let mut key = 0usize;
     // SAFETY: a NUL-terminated name and an output.
@@ -478,10 +516,7 @@ fn list_ports(c: &mut Checks, port: &[u8]) -> Result<(), u32> {
     }
     // SAFETY: the key opened above.
     unsafe { RegCloseKey(key) };
-    if !found {
-        Line::new().s(NAME.as_bytes()).s(b": ").bytes(port).s(b" is not in SERIALCOMM").print();
-    }
-    c.ok(found, u64::from(index))
+    Ok(found)
 }
 
 fn get_state(c: &mut Checks, h: Handle) -> Result<Dcb, u32> {
@@ -580,8 +615,8 @@ fn wait_in_queue(c: &mut Checks, h: Handle, want: u32) -> Result<(u32, [u32; 3])
 
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
-    let (port_buf, port_len, loopback) = port_and_mode();
-    let port = &port_buf[..port_len];
+    let m = mode();
+    let (port, loopback) = (&m.port[..m.len], m.loopback);
     info()
         .s(b"port ")
         .bytes(port)
@@ -763,9 +798,90 @@ fn run() -> Result<(), u32> {
     c.call(unsafe { CloseHandle(h) })?;
     let h = open(port);
     c.ok(h != INVALID_HANDLE_VALUE, u64::from(unsafe { GetLastError() }))?;
+    if m.hotplug {
+        return hotplug(&mut c, h, port, loopback);
+    }
     // SAFETY: the handle just opened.
     c.call(unsafe { CloseHandle(h) })?;
     Ok(())
+}
+
+/// Milliseconds since `start` (GetTickCount64's).
+fn since(start: u64) -> u64 {
+    // SAFETY: plain call.
+    unsafe { GetTickCount64() }.saturating_sub(start)
+}
+
+/// A USB adapter unplugged under the open handle `h`, then plugged in
+/// again (xtask's monitor does both when the lines below are printed).
+/// Microsoft documents no error code for a request on a handle whose
+/// device is gone, so the test only asks that requests fail (the codes
+/// are printed); the port's name then goes from SERIALCOMM and the
+/// DOS device (an open is ERROR_FILE_NOT_FOUND, as for any name that
+/// is not there), and both come back when it is plugged in again, where
+/// it works as before.
+fn hotplug(c: &mut Checks, h: Handle, port: &[u8], loopback: bool) -> Result<(), u32> {
+    set_timeouts(c, h, [MAXDWORD, 0, 0, 0, 5000])?;
+    Line::new().s(NAME.as_bytes()).s(b": unplugging ").bytes(port).print();
+    // ClearCommError until it fails (at most 30 s).
+    // SAFETY: plain call.
+    let start = unsafe { GetTickCount64() };
+    let error = loop {
+        let (mut errors, mut stat) = (0u32, [0u32; 3]);
+        // SAFETY: outputs.
+        if unsafe { ClearCommError(h, &mut errors, &mut stat) } == 0 {
+            // SAFETY: plain call.
+            break unsafe { GetLastError() };
+        }
+        if since(start) > 30_000 {
+            break 0;
+        }
+        // SAFETY: plain call.
+        unsafe { Sleep(10) };
+    };
+    info().s(b"after the unplug ClearCommError fails with ").dec(u64::from(error)).print();
+    c.ok(error != 0, since(start))?;
+    // A read fails too.
+    let (mut buf, mut got) = ([0u8; 8], 0u32);
+    // SAFETY: the buffer and an output.
+    let r = unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut got, 0) };
+    // SAFETY: plain call.
+    let e = unsafe { GetLastError() };
+    info().s(b"a read after the unplug: ").dec(r as u64).s(b", error ").dec(u64::from(e)).print();
+    c.eq(r as u64, 0)?;
+    // SAFETY: the handle opened before.
+    c.call(unsafe { CloseHandle(h) })?;
+    let listed = serialcomm_lists(c, port)?;
+    c.ok(!listed, 0)?;
+    let gone = open(port);
+    c.fails(if gone == INVALID_HANDLE_VALUE { 0 } else { 1 }, ERROR_FILE_NOT_FOUND)?;
+    Line::new().s(NAME.as_bytes()).s(b": ").bytes(port).s(b" gone; plugging it back").print();
+    // It comes back (at most 30 s).
+    // SAFETY: plain call.
+    let start = unsafe { GetTickCount64() };
+    let h = loop {
+        let h = open(port);
+        if h != INVALID_HANDLE_VALUE || since(start) > 30_000 {
+            break h;
+        }
+        // SAFETY: plain call.
+        unsafe { Sleep(20) };
+    };
+    c.ok(h != INVALID_HANDLE_VALUE, u64::from(unsafe { GetLastError() }))?;
+    info().s(b"back after ").dec(since(start)).s(b" ms").print();
+    list_ports(c, port)?;
+    let mut dcb = get_state(c, h)?;
+    dcb.baud = 115_200;
+    dcb.byte_size = 8;
+    dcb.parity = NOPARITY;
+    dcb.stop_bits = ONESTOPBIT;
+    dcb.flags = 1 | DTR_CONTROL_ENABLE << 4 | RTS_CONTROL_ENABLE << 12;
+    // SAFETY: a DCB.
+    c.call(unsafe { SetCommState(h, &dcb) })?;
+    set_timeouts(c, h, [0, 0, 5000, 0, 5000])?;
+    round_trip(c, h, b"gala serial again\n", loopback)?;
+    // SAFETY: the handle just opened.
+    c.call(unsafe { CloseHandle(h) })
 }
 
 #[unsafe(no_mangle)]
