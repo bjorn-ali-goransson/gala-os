@@ -214,17 +214,20 @@ impl crate::nt::platform::Entropy for Kernel {
 }
 
 impl Storage for Kernel {
-    fn disk_sectors() -> u64 {
-        crate::disk::sectors()
+    fn disk_count() -> usize {
+        crate::disk::count()
     }
-    fn disk_read(first: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        crate::disk::read(first, buf)
+    fn disk_sectors(disk: usize) -> u64 {
+        crate::disk::sectors(disk)
     }
-    fn disk_write(first: u64, data: &[u8]) -> Result<(), DiskError> {
-        crate::disk::write(first, data)
+    fn disk_read(disk: usize, first: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+        crate::disk::read(disk, first, buf)
     }
-    fn disk_flush() -> Result<(), DiskError> {
-        crate::disk::flush()
+    fn disk_write(disk: usize, first: u64, data: &[u8]) -> Result<(), DiskError> {
+        crate::disk::write(disk, first, data)
+    }
+    fn disk_flush(disk: usize) -> Result<(), DiskError> {
+        crate::disk::flush(disk)
     }
 }
 
@@ -241,6 +244,26 @@ pub fn init_firmware(table: Smbios) {
 /// The machine's network is AFD's (nt::afd): no host carries requests.
 impl crate::nt::platform::Network for Kernel {}
 
+/// The legacy serial ports beyond the log (x86-64's COM2; none on
+/// aarch64 yet): `arch::uart`.
+impl crate::nt::platform::SerialPorts for Kernel {
+    fn uart_count() -> usize {
+        crate::arch::uart::count()
+    }
+    fn uart_describe(index: usize) -> Option<(u16, &'static str, u8)> {
+        crate::arch::uart::describe(index)
+    }
+    fn uart_probe(index: usize) -> bool {
+        crate::arch::uart::probe(index)
+    }
+    fn uart_read(index: usize, reg: u8) -> u8 {
+        crate::arch::uart::read(index, reg)
+    }
+    fn uart_write(index: usize, reg: u8, value: u8) {
+        crate::arch::uart::write(index, reg, value)
+    }
+}
+
 impl Firmware for Kernel {
     fn smbios() -> Option<Smbios> {
         *SMBIOS.lock()
@@ -250,6 +273,15 @@ impl Firmware for Kernel {
     }
     fn restart() {
         crate::arch::power::restart()
+    }
+    fn firmware_variables() -> bool {
+        crate::arch::efi::available()
+    }
+    fn get_variable(name: &[u16], guid: &[u8; 16], data: &mut [u8]) -> (u64, usize, u32) {
+        crate::arch::efi::get_variable(name, guid, data)
+    }
+    fn set_variable(name: &[u16], guid: &[u8; 16], attributes: u32, data: &[u8]) -> u64 {
+        crate::arch::efi::set_variable(name, guid, attributes, data)
     }
 }
 

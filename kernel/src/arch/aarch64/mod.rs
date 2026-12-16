@@ -21,6 +21,7 @@ pub mod context;
 pub mod cpu;
 pub mod debugcon;
 pub mod early_map;
+pub(in crate::arch) mod efi_cpu;
 pub mod entry;
 pub mod fwcfg;
 pub mod gic;
@@ -42,6 +43,7 @@ pub mod serial;
 pub mod smp;
 pub mod syscall;
 pub mod timer;
+pub mod uart;
 pub mod x64;
 pub mod xstate;
 

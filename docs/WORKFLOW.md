@@ -162,15 +162,14 @@ page measures the same bytes.
     sampled a few more times, at most eight runs or 30 seconds, so that
     an intermittent one still leaves an address; the line says which
     attempt it took, and a program that never faults in those runs says
-    so with how many there were. `loader_test` is the one known to do
-    this -- exit 0xc0000005 on one run of the job and 0 on the next, on
-    the same commit, 300 runs on the development machine's Windows
-    without a fault, and no address from either occurrence, which is
-    what the sampling is there to end. Until a run catches it, its
-    failure is read as the runner's, not the commit's: compare the two
-    reports program by program (`windows.json` in each artifact), and a
-    change that touches none of the files the program loads has not
-    caused it.
+    so with how many there were. An intermittent fault is a race in
+    the test or the system, not the runner's weather: compare the two
+    reports program by program (`windows.json` in each artifact), then
+    look for what the program reads that another thread may change.
+    `loader_test` ended 0xc0000005 on one run in ten while it walked
+    PEB.Ldr's lists without the loader lock, which Windows' loader
+    threads change them under; a test that reads the loader's lists
+    takes the lock (LdrLockLoaderLock) for the walk.
     When that failure line is all you have, do not wait out another
     run: the programs in `user/bin` are ordinary Windows .exe files, so
     the one that failed runs on the development machine's own Windows
@@ -575,12 +574,14 @@ xtask that change how a scenario boots:
 | `NET_SCENARIOS` | a network card and a host-side client ("Network tests") |
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
 | `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`) |
-| `CARD_SCENARIOS` | a network card and nothing connecting to it (the driver's set-up alone: `arm_boot`) |
+| `CARD_SCENARIOS` | a virtio-net card (netdev `n0`) on QEMU's user network at 10.0.2.0/24, the kernel's static address's, and nothing connecting to it (the driver's set-up alone: `arm_boot`; its link taken down by `LINK_STEPS`: `static_link_test`) |
 | `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`, `handover_dhcp`, `dhcp_renew`, `handover_dhcp_renew`; on QEMU's `usb-net` for those also in `USB_NET_SCENARIOS`) |
 | `TWO_NIC_SCENARIOS` | two user networks: `n0` at 10.0.3.0/24 behind a virtio-net card, and `n1` at 10.0.4.0/24 with no device until the scenario's `LINK_STEPS` plug a `usb-net` into its `qemu-xhci` (`device_add usb-net,id=nic1,netdev=n1,bus=xhci.0,...`); each has `xtask serve-page` at .100:80, and `n1` forwards 10.0.4.100:7 through `xtask relay` to a host port that comes back in to the guest's port 7 on `n1`, so the guest can connect to its own second card from outside (`multi_nic_test`) |
-| `LINK_STEPS` | monitor commands sent when the serial log first has a line, in order: something outside the guest at a moment the guest chooses, such as its link going down (`set_link n0 off`; `dhcp_link_test`) or its USB adapter unplugged and plugged in again (`device_del nic0`, `device_add usb-net,...`; `nic_hotplug_test`); each is noted in the run's output (`xtask: link: "<command>" at <t> s`, or what QEMU said, or that its line never came) |
+| `LINK_STEPS` | monitor commands sent when the serial log first has a line, in order: something outside the guest at a moment the guest chooses, such as its link going down (`set_link n0 off`; `dhcp_link_test`, `static_link_test`) or its USB adapter unplugged and plugged in again (`device_del nic0`, `device_add usb-net,...`; `nic_hotplug_test`); each is noted in the run's output (`xtask: link: "<command>" at <t> s`, or what QEMU said, or that its line never came). A scenario in any of these lists (or `DHCP_SCENARIOS`, `USB_NET_SCENARIOS`) boots alone, never in a shared VM, which is set up as its group's and has no card of the scenario's own (`own_devices`) |
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
+| `EXTRA_DISKS` | more disks after a `DISK_SCENARIOS` one, each on its controller with its own setup and check (`multi_disk_test`, `install_second_disk`, `persist_second_disk`; "Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
+| `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`). Such a scenario boots alone (`own_devices`) |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
 | `SCREEN_SCENARIOS` | pixel checks through the QEMU monitor ("Screenshots") |
 | `SINGLE_THREAD_TCG` | `-accel tcg,thread=single` without KVM ("Known intermittent") |
@@ -668,7 +669,9 @@ Logs: `target/<profile>/test-<name>.serial.log` (shared VMs:
 `target/debug/batch-<first program>.serial.log`), the event stream next
 to it, a failed boot's copy with its triage in
 `target/failed/<scenario>.log` (overwritten by the next failure of the
-same scenario: after a pass it is stale). Timing per scenario (or VM) and
+same scenario: after a pass it is stale); a disk scenario's earlier boot
+that fails is kept there too, as `<scenario>.boot<n>.log`, since CI
+uploads `target/failed/` and not the logs beside the images. Timing per scenario (or VM) and
 a summary go to `target/report/timing.txt`; outcomes to
 `target/report/history.jsonl`.
 
@@ -894,6 +897,44 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   needs a renewal caps them with `dhcp_max_lease=<s>` and passes the
   same `s` to `dhcp_test renew <s>` (`dhcp_renew`).
 
+- Wi-Fi needs no card: `wlan=sim` on a scenario's command line gives
+  the kernel's simulated wireless adapter (one interface connected to
+  "gala-wpa2", three networks in range, one profile; ARCHITECTURE
+  "Wireless interfaces and wlanapi"), which gala's wlanapi.dll lists and
+  scans (`wlan_test`) and connects with (`wlan_connect_test`; the
+  networks' pass-phrases are `gala-wpa2-passphrase` and
+  `gala-wpa3-passphrase`); without it (`wlan=off`, the default) wlanapi
+  finds no interface. It is a plain kernel flag, so the scenario also
+  runs in gala-um (`um --wlan=sim`, which `um_command` passes from the
+  scenario; `UM_FLAGS`). The kernel logs each wlanapi session's open,
+  requests, scan, notifications and close as `wlan:` lines
+  (OBSERVABILITY "Serial log").
+  Pitfall: without the flag `wlan_test` passes too, with no interface
+  and none of the per-interface checks; its scenario therefore also
+  expects `info: interfaces 1` and `info: scan outcome: scan_complete`.
+  `wlan_connect_test` changes nothing without an argument: `profiles`
+  saves and deletes its own `gala-test-` profiles, `connect <profile>`
+  connects with the one named, `keep` is `wlan_persist`'s two boots.
+  The boot user `gala` is not elevated, so WlanGetProfile's plaintext
+  key is refused to it; a scenario that reads one runs `as=system`.
+  Saved profiles live in the registry (`HKLM\SOFTWARE\gala\Wlan`):
+  without `persist` every boot is a fresh machine with the scripted
+  profile again.
+  `gala wifi` (status, scan, connect, disconnect, forget; ARCHITECTURE
+  "The taskbar's network icon") drives the same adapter from a command
+  line: `gala wifi connect gala-wpa3 --password-stdin` reads the
+  pass-phrase from standard input (`--password` works too, with a
+  warning). On a scenario with a screen and `wlan=sim` the kernel
+  starts `gala wifi agent` and the taskbar shows the network icon
+  (`wifi_ui` clicks it and types into its flyout); a BIOS boot has no
+  shell and so neither (`wifi_cli`). Pitfall: the agent is one more
+  wlanapi session, so a UEFI scenario with `wlan=sim` sees its `wlan:
+  session` lines and its sessions told of every notification. Another:
+  the icon is on the taskbar, which shows only once the desktop is live;
+  a boot of console programs under `qemu_exit` keeps the splash, so
+  `wifi_test ui` asks the screen's size through user32 first (as a
+  window would) before the screen check looks for the icon.
+
 - A host-page scenario's guest fetches `http://10.0.2.100/`: QEMU runs
   `xtask serve-page` (the running xtask's own binary) per connection,
   which answers with `HOST_PAGE`. Nothing is leased; its requests show
@@ -954,8 +995,18 @@ image, what the image must hold afterwards).
   controller with an `ide-hd`, since q35's own has the CD; NVMe:
   `nvme,serial=gala0`); such scenarios boot alone and not in gala-um.
   A driver change runs the scenarios of each controller
-  (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`, and
-  `persist_test,persist_nvme`).
+  (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`,
+  `persist_test,persist_nvme`, and `multi_disk_test`, which has all
+  three at once).
+- More than one disk: `EXTRA_DISKS` gives a disk scenario disks after
+  its own (controller, size, setup, check; `<iso>.disk<n>.img`, sparse,
+  deleted after a pass and kept after a failure as the first is). QEMU
+  gets them in that order, each with drive `d<n>` (an AHCI one on a
+  controller `ahci<n>` of its own, an NVMe one with serial `gala<n>`),
+  and the kernel numbers virtio-blk first, then NVMe, then AHCI, each
+  in PCI order, so the scenario's expected lines can name each disk's
+  number. A machine snapshot keeps one disk: xtask refuses to take one
+  of such a scenario.
 - `setup` and `check` see an image of up to 64 MiB whole, of a larger
   one only its first MiB. A larger disk with a layout of its own (a GPT
   with its backup at the end, partitions holding known bytes) is laid out
@@ -963,8 +1014,18 @@ image, what the image must hold afterwards).
   `install_free_space` and `install_free_space_esp`, whose checks read
   the table back, compare the partitions' bytes, and run `fsck.fat -n`
   and `mtype` (dosfstools, mtools) on an EFI system partition.
+- A disk scenario boots by BIOS unless it is in `UEFI_SCENARIOS`, its
+  disk boots included: `install_bios` installs under SeaBIOS and boots
+  its disk by SeaBIOS (Limine's first stage in sector 0), where the
+  other install scenarios are UEFI ones. Its last boot's command line
+  is the release's (the disk's own limine.conf), not the scenario's, so
+  it has a screen; the earlier boot, from the test image, gets
+  `noscreen` as every BIOS boot of a test image does.
 - Raw disk access needs an administrator, so their programs run
-  `as=system`.
+  `as=system`. A program meant for Windows too finds its disks by what
+  xtask wrote on them, not by number (`multi_disk_test`'s marks at 12
+  MiB), or takes the number as an argument (`partition_test`): a real
+  machine's disk 0 is its system disk.
 - `earlier_boots` boots the same image first (each with the lines its
   log must have; logs kept as `<iso>.boot<n>.serial.log`): that is how a
   test checks what survives a reboot (`persist_test`, which tells the
@@ -976,6 +1037,17 @@ image, what the image must hold afterwards).
   install's `reboot = yes`) is in `EARLIER_RESTART`: QEMU's `-no-reboot`
   turns the reset into its exit with status 0, so its lines must name
   the kernel's `power:` line (a triple fault resets the machine too).
+- A machine with a disk keeps its UEFI firmware's variables across its
+  boots, as a machine keeps its NVRAM: the store is
+  `<iso>.disk.ovmf-vars.fd` (`machine_vars`), copied from OVMF's (on
+  aarch64 AAVMF's, 64 MiB) at the first boot of a new disk and reused by
+  the later ones, so a boot entry an earlier boot writes is there for the
+  next (`install_free_space_esp` and `arm_install_free_space_esp` boot
+  their last time through gala's entry). Every other boot, and a
+  snapshot's, gets a fresh copy of its own. Never expect a boot entry's
+  number or BootOrder's length: they follow the firmware's own options,
+  and OVMF builds can differ in how many they make (Boot0004 with
+  Ubuntu 24.04's OVMF 2024.02).
 - `persist` keeps C: on the disk, files' contents in its data area (a
   disk-backed C:, ARCHITECTURE "A disk-backed C:"): a scenario that
   writes more than the VM's memory (`volume_test`, `memload_test`,
@@ -3135,7 +3207,11 @@ its program through LdrInitializeThunk (`arm_startup_test`).
   one (`arm64_programs`: the twins' `run=` programs and the test programs
   they ship as files, `user/bin/<program>.exe`, plus
   `USER_PROGRAMS_ARM64`). An image refuses another x64 executable from
-  user/bin (xtask's error says so): an ARM64 machine cannot run it.
+  user/bin (xtask's error says so): an ARM64 machine cannot run it. A
+  fact of the machine in an expected line, its earlier boots' included,
+  is translated for the twin (`TWIN_MACHINE_FACTS`, `twin_line`: the
+  extended state, `BOOTX64.EFI` as `BOOTAA64.EFI`), and a disk xtask lays
+  out as a file is told the machine's architecture (`file_disk`).
 - An x64 scenario runs as x64 code on the aarch64 kernel (the JIT and
   the interpreter, ARCHITECTURE "x64 programs on ARM64") by naming it in
   `ARM64_X64_TWINS`: its twin `arm_x64_<name>` has the same command
@@ -5367,8 +5443,11 @@ serial log shows the trigger line (a program's can be the desktop's
 logs `xtask: screen ok` or the mismatch; a mismatch (or a step's
 `after` line not coming within 120 s) ends the run at once, after the
 guest's state dump, and is the scenario's verdict. Such scenarios must boot by
-UEFI (BIOS boots have no framebuffer), unless their desktop is headless
-(`presenter=test`, below).
+UEFI (xtask puts `noscreen` on a test image's BIOS boot, which then
+leaves Limine's VBE framebuffer unused), unless their desktop is
+headless (`presenter=test`, below), or what boots is a disk's own
+limine.conf (`install_bios`'s last boot, by BIOS, on the release's
+command line).
 
 - A step first sends QEMU monitor commands: `mouse_move dx dy`,
   `mouse_button 1` (bit 0 the left button, bit 1 the right:

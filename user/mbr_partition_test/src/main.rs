@@ -36,6 +36,35 @@
 //!   open (for reading): IOCTL_DISK_GET_PARTITION_INFO_EX is the layout's
 //!   entry; IOCTL_DISK_GET_LENGTH_INFO partition 2's length; partition
 //!   2's first sector is the marker written at the disk's 17 MiB.
+//! - Logical partitions: the program writes three extended boot records
+//!   (EBRs) and then sector 0 again, slots 1 and 2 as before, slot 3 an
+//!   extended partition (PARTITION_EXTENDED, 0x05) at 49 MiB for 12 MiB
+//!   and slot 4 a primary FAT32 (0x0B) at 61 MiB for 3 MiB. Each EBR (the
+//!   format as widely documented: an MBR-shaped sector with 0x55AA, its
+//!   first entry the logical partition with its first LBA relative to
+//!   the EBR, its second the link to the next EBR, type 0x05, relative
+//!   to the extended partition's start, the last EBR without a link)
+//!   holds one logical partition 1 MiB after it: an IFS one (0x07) at 50
+//!   MiB, a FAT32 LBA one (0x0C) at 54 MiB and a Linux one (0x83, which
+//!   IsRecognizedPartition does not name) at 58 MiB, 3 MiB each; the
+//!   EBRs are at 49, 53 and 57 MiB.
+//!   After UPDATE_PROPERTIES the layout has 16 entries (Microsoft's
+//!   documentation: a multiple of 4; four per EBR after sector 0's four):
+//!   sector 0's in table order (the primaries numbered 1, 2 and 3, slot 4
+//!   included before any logical, the container number 0 with
+//!   HiddenSectors its first LBA), then each EBR's four in chain order:
+//!   the logical partition numbered 4, 5, 6 with its absolute offset and
+//!   HiddenSectors its first LBA as the EBR says it (relative to the
+//!   EBR), the link a container (type 0x05, number 0) at the extended
+//!   partition's start plus its relative LBA, with HiddenSectors that
+//!   relative LBA, and unused entries. Primaries first, then logical
+//!   partitions in chain order, is the numbering Windows documents for
+//!   ARC paths (`partition(n)`), which names these same partitions;
+//!   HiddenSectors relative to the EBR is the field as the EBR holds it,
+//!   as DOS's BPB carried it for logical drives.
+//! - `...Partition4` to `...Partition6` open: GET_PARTITION_INFO_EX is
+//!   the layout's entry, GET_LENGTH_INFO 3 MiB, and partition 5's first
+//!   sector the marker written at the disk's 54 MiB.
 //!
 //! Not checked (unknown on Windows until it is run there, GitHub issue
 //! #206): DRIVE_LAYOUT_INFORMATION_MBR.CheckSum and
@@ -90,11 +119,13 @@ unsafe extern "system" {
     fn ExitProcess(code: u32) -> !;
 }
 
-// The compiler's memcpy/memset/memcmp, from ntdll.
+// The compiler's memcpy/memset/memcmp and the stack probe of frames
+// over a page (the layout buffer), from ntdll.
 #[allow(dead_code)]
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "C" {
     fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    fn __chkstk();
     fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8;
     fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
 }
@@ -138,6 +169,26 @@ const MARKER: &[u8] = b"written by mbr_partition_test at 17 MiB";
 /// The partitions: (first LBA, sectors, type, active).
 const PARTS: [(u32, u32, u8, bool); 2] =
     [(2048, 32768, PARTITION_IFS, true), (34816, 65536, PARTITION_FAT32_XINT13, false)];
+/// winioctl.h's PARTITION_EXTENDED and PARTITION_FAT32; Linux's 0x83.
+const PARTITION_EXTENDED: u8 = 0x05;
+const PARTITION_FAT32: u8 = 0x0b;
+const PARTITION_LINUX: u8 = 0x83;
+/// The extended partition (49 MiB for 12 MiB) and the primary after it
+/// (61 MiB for 3 MiB), sector 0's slots 3 and 4.
+const EXTENDED: (u32, u32, u8, bool) = (100352, 24576, PARTITION_EXTENDED, false);
+const PRIMARY3: (u32, u32, u8, bool) = (124928, 6144, PARTITION_FAT32, false);
+/// The EBRs: (LBA, the logical partition's (first LBA relative to the
+/// EBR, sectors, type), the link's (first LBA relative to the extended
+/// partition, sectors) or none).
+type EbrSpec = (u32, (u32, u32, u8), Option<(u32, u32)>);
+const EBRS: [EbrSpec; 3] = [
+    (100352, (2048, 6144, PARTITION_IFS), Some((8192, 8192))),
+    (108544, (2048, 6144, PARTITION_FAT32_XINT13), Some((16384, 8192))),
+    (116736, (2048, 6144, PARTITION_LINUX), None),
+];
+/// What the program writes at the disk's 54 MiB, logical partition 5's
+/// first sector (xtask checks it).
+const MARKER5: &[u8] = b"written by mbr_partition_test at 54 MiB";
 
 fn out(text: &[u8]) {
     let mut written = 0;
@@ -328,8 +379,15 @@ fn disk_number() -> u32 {
 /// signature. CHS fields say "beyond CHS" (0xFE, 0xFF, 0xFF), as tools do
 /// for LBA-addressed partitions.
 fn mbr(parts: &[(u32, u32, u8, bool)]) -> [u8; 512] {
-    let mut s = [0u8; 512];
+    let mut s = table(parts);
     s[440..444].copy_from_slice(&SIGNATURE.to_le_bytes());
+    s
+}
+
+/// A sector with `parts` in the first slots and the boot signature,
+/// nothing else (an EBR as written, with no disk signature).
+fn table(parts: &[(u32, u32, u8, bool)]) -> [u8; 512] {
+    let mut s = [0u8; 512];
     for (i, &(first, sectors, kind, active)) in parts.iter().enumerate() {
         let e = &mut s[446 + 16 * i..446 + 16 * (i + 1)];
         e[0] = if active { 0x80 } else { 0 };
@@ -344,9 +402,21 @@ fn mbr(parts: &[(u32, u32, u8, bool)]) -> [u8; 512] {
     s
 }
 
+/// EBR `i` of `EBRS`: its logical partition, then its link.
+fn ebr(i: usize) -> [u8; 512] {
+    let (_, (first, sectors, kind), link) = EBRS[i];
+    match link {
+        Some((at, len)) => {
+            table(&[(first, sectors, kind, false), (at, len, PARTITION_EXTENDED, false)])
+        }
+        None => table(&[(first, sectors, kind, false)]),
+    }
+}
+
 /// A PARTITION_INFORMATION_EX of an MBR disk at `b[at..]`: `part` (Some:
 /// (first LBA, sectors, type, active)) numbered `number`, or an unused
-/// entry.
+/// entry; HiddenSectors its first LBA.
+#[track_caller]
 fn check_entry(
     c: &mut Checks,
     b: &[u8],
@@ -354,16 +424,68 @@ fn check_entry(
     part: Option<(u32, u32, u8, bool)>,
     number: u32,
 ) -> Result<(), u32> {
+    let hidden = part.map_or(0, |p| p.0);
+    check_entry_hidden(c, b, at, part, number, hidden)
+}
+
+/// `check_entry` with HiddenSectors `hidden` (a logical partition's and
+/// a link's: relative, as the EBR holds it). RecognizedPartition: TRUE
+/// for the types winioctl.h's IsRecognizedPartition names among these
+/// (0x07, 0x0B, 0x0C), FALSE for 0x05, 0x83 and unused entries.
+#[track_caller]
+fn check_entry_hidden(
+    c: &mut Checks,
+    b: &[u8],
+    at: usize,
+    part: Option<(u32, u32, u8, bool)>,
+    number: u32,
+    hidden: u32,
+) -> Result<(), u32> {
     let (first, sectors, kind, active) = part.unwrap_or((0, 0, 0, false));
-    let used = part.is_some();
+    let recognized = matches!(kind, PARTITION_IFS | PARTITION_FAT32 | PARTITION_FAT32_XINT13);
     c.eq(u32_at(b, at).into(), PARTITION_STYLE_MBR.into())?;
     c.eq(u64_at(b, at + 8), u64::from(first) * SECTOR)?;
     c.eq(u64_at(b, at + 16), u64::from(sectors) * SECTOR)?;
     c.eq(u32_at(b, at + 24).into(), number.into())?;
     c.eq(b[at + 32].into(), kind.into())?;
     c.eq(b[at + 33].into(), active.into())?;
-    c.eq(b[at + 34].into(), used.into())?;
-    c.eq(u32_at(b, at + 36).into(), first.into())
+    c.eq(b[at + 34].into(), recognized.into())?;
+    c.eq(u32_at(b, at + 36).into(), hidden.into())
+}
+
+/// Opens `\\?\GLOBALROOT\Device\Harddisk<n>\Partition<number>` for
+/// reading: GET_PARTITION_INFO_EX is `part` numbered `number` with
+/// HiddenSectors `hidden`, GET_LENGTH_INFO its length; with `marker`,
+/// its first sector starts with it.
+#[track_caller]
+fn check_device(
+    c: &mut Checks,
+    n: u32,
+    number: u32,
+    part: (u32, u32, u8, bool),
+    hidden: u32,
+    marker: Option<&[u8]>,
+) -> Result<(), u32> {
+    let mut path = [0u8; 64];
+    let at = name(&mut path, b"\\\\?\\GLOBALROOT\\Device\\Harddisk", n, b"\\Partition");
+    path[at] = b'0' + number as u8;
+    let h = open(&path, GENERIC_READ);
+    c.ok(h as isize != -1, last_error())?;
+    let mut info = [0u8; PARTITION];
+    let got = control(h, IOCTL_DISK_GET_PARTITION_INFO_EX, &mut info);
+    c.ok(got.is_ok(), got.err().unwrap_or(0))?;
+    check_entry_hidden(c, &info, 0, Some(part), number, hidden)?;
+    let mut len = [0u8; 8];
+    c.ok(control(h, IOCTL_DISK_GET_LENGTH_INFO, &mut len).is_ok(), last_error())?;
+    c.eq(u64_at(&len, 0), u64::from(part.1) * SECTOR)?;
+    if let Some(marker) = marker {
+        let mut sector = [0u8; 512];
+        c.ok(read_sector(h, 0, &mut sector), last_error())?;
+        c.same(&sector[..marker.len()], marker)?;
+    }
+    // SAFETY: an open handle.
+    unsafe { CloseHandle(h) };
+    Ok(())
 }
 
 const REFUSED: u32 = 0xd15c;
@@ -374,7 +496,7 @@ fn run(c: &mut Checks) -> Result<(), u32> {
     name(&mut path, b"\\\\.\\PhysicalDrive", n, b"\0");
     let disk = open(&path, GENERIC_READ | GENERIC_WRITE);
     c.ok(disk as isize != -1, last_error())?;
-    let mut layout = [0u8; LAYOUT_HEADER + 8 * PARTITION];
+    let mut layout = [0u8; LAYOUT_HEADER + 16 * PARTITION];
 
     // The scratch disk, or nothing is written.
     let mut len = [0u8; 8];
@@ -391,13 +513,16 @@ fn run(c: &mut Checks) -> Result<(), u32> {
     let mut marker = [0u8; 512];
     marker[..MARKER.len()].copy_from_slice(MARKER);
     c.ok(write_sector(disk, 17 * MIB, &marker), last_error())?;
+    let mut marker5 = [0u8; 512];
+    marker5[..MARKER5.len()].copy_from_slice(MARKER5);
+    c.ok(write_sector(disk, 54 * MIB, &marker5), last_error())?;
 
     // An MBR with no partitions.
     c.ok(write_sector(disk, 0, &mbr(&[])), last_error())?;
     // SAFETY: an open handle.
     c.ok(unsafe { FlushFileBuffers(disk) } != 0, last_error())?;
     c.ok(control(disk, IOCTL_DISK_UPDATE_PROPERTIES, &mut []).is_ok(), last_error())?;
-    layout = [0; LAYOUT_HEADER + 8 * PARTITION];
+    layout = [0; LAYOUT_HEADER + 16 * PARTITION];
     let got = control(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &mut layout);
     c.ok(got.is_ok(), got.err().unwrap_or(0))?;
     c.eq(got.unwrap_or(0).into(), (LAYOUT_HEADER + 4 * PARTITION) as u64)?;
@@ -413,7 +538,7 @@ fn run(c: &mut Checks) -> Result<(), u32> {
     // SAFETY: an open handle.
     c.ok(unsafe { FlushFileBuffers(disk) } != 0, last_error())?;
     c.ok(control(disk, IOCTL_DISK_UPDATE_PROPERTIES, &mut []).is_ok(), last_error())?;
-    layout = [0; LAYOUT_HEADER + 8 * PARTITION];
+    layout = [0; LAYOUT_HEADER + 16 * PARTITION];
     let got = control(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &mut layout);
     c.ok(got.is_ok(), got.err().unwrap_or(0))?;
     c.eq(got.unwrap_or(0).into(), (LAYOUT_HEADER + 4 * PARTITION) as u64)?;
@@ -426,26 +551,53 @@ fn run(c: &mut Checks) -> Result<(), u32> {
     check_entry(c, &layout, LAYOUT_HEADER + 3 * PARTITION, None, 0)?;
 
     // Each partition as its own device.
-    for (i, part) in PARTS.iter().enumerate() {
-        let number = i as u32 + 1;
-        let mut path = [0u8; 64];
-        let at = name(&mut path, b"\\\\?\\GLOBALROOT\\Device\\Harddisk", n, b"\\Partition");
-        path[at] = b'0' + number as u8;
-        let h = open(&path, GENERIC_READ);
-        c.ok(h as isize != -1, last_error())?;
-        let mut info = [0u8; PARTITION];
-        let got = control(h, IOCTL_DISK_GET_PARTITION_INFO_EX, &mut info);
-        c.ok(got.is_ok(), got.err().unwrap_or(0))?;
-        check_entry(c, &info, 0, Some(*part), number)?;
-        c.ok(control(h, IOCTL_DISK_GET_LENGTH_INFO, &mut len).is_ok(), last_error())?;
-        c.eq(u64_at(&len, 0), u64::from(part.1) * SECTOR)?;
-        if number == 2 {
-            let mut sector = [0u8; 512];
-            c.ok(read_sector(h, 0, &mut sector), last_error())?;
-            c.same(&sector[..MARKER.len()], MARKER)?;
+    check_device(c, n, 1, PARTS[0], PARTS[0].0, None)?;
+    check_device(c, n, 2, PARTS[1], PARTS[1].0, Some(MARKER))?;
+
+    // An extended partition with three logical partitions: the EBRs
+    // first (outside every partition so far), then sector 0.
+    for (i, &(lba, ..)) in EBRS.iter().enumerate() {
+        c.ok(write_sector(disk, u64::from(lba) * SECTOR, &ebr(i)), last_error())?;
+    }
+    c.ok(write_sector(disk, 0, &mbr(&[PARTS[0], PARTS[1], EXTENDED, PRIMARY3])), last_error())?;
+    // SAFETY: an open handle.
+    c.ok(unsafe { FlushFileBuffers(disk) } != 0, last_error())?;
+    c.ok(control(disk, IOCTL_DISK_UPDATE_PROPERTIES, &mut []).is_ok(), last_error())?;
+    layout = [0; LAYOUT_HEADER + 16 * PARTITION];
+    let got = control(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &mut layout);
+    c.ok(got.is_ok(), got.err().unwrap_or(0))?;
+    c.eq(got.unwrap_or(0).into(), (LAYOUT_HEADER + 16 * PARTITION) as u64)?;
+    c.eq(u32_at(&layout, 0).into(), PARTITION_STYLE_MBR.into())?;
+    c.eq(u32_at(&layout, 4).into(), 16)?;
+    c.eq(u32_at(&layout, 8).into(), SIGNATURE.into())?;
+    check_entry(c, &layout, LAYOUT_HEADER, Some(PARTS[0]), 1)?;
+    check_entry(c, &layout, LAYOUT_HEADER + PARTITION, Some(PARTS[1]), 2)?;
+    check_entry(c, &layout, LAYOUT_HEADER + 2 * PARTITION, Some(EXTENDED), 0)?;
+    check_entry(c, &layout, LAYOUT_HEADER + 3 * PARTITION, Some(PRIMARY3), 3)?;
+    let mut logicals = [(0, 0, 0, false); 3];
+    for (i, &(lba, (rel, sectors, kind), link)) in EBRS.iter().enumerate() {
+        let at = LAYOUT_HEADER + (4 + 4 * i) * PARTITION;
+        let logical = (lba + rel, sectors, kind, false);
+        logicals[i] = logical;
+        check_entry_hidden(c, &layout, at, Some(logical), 4 + i as u32, rel)?;
+        match link {
+            Some((to, len)) => {
+                let link = (EXTENDED.0 + to, len, PARTITION_EXTENDED, false);
+                check_entry_hidden(c, &layout, at + PARTITION, Some(link), 0, to)?;
+            }
+            None => check_entry(c, &layout, at + PARTITION, None, 0)?,
         }
-        // SAFETY: an open handle.
-        unsafe { CloseHandle(h) };
+        check_entry(c, &layout, at + 2 * PARTITION, None, 0)?;
+        check_entry(c, &layout, at + 3 * PARTITION, None, 0)?;
+    }
+
+    // The primaries keep their devices; the logical partitions are
+    // devices 4 to 6.
+    check_device(c, n, 2, PARTS[1], PARTS[1].0, Some(MARKER))?;
+    check_device(c, n, 3, PRIMARY3, PRIMARY3.0, None)?;
+    for (i, logical) in logicals.iter().enumerate() {
+        let marker = if i == 1 { Some(MARKER5) } else { None };
+        check_device(c, n, 4 + i as u32, *logical, EBRS[i].1.0, marker)?;
     }
     // SAFETY: an open handle.
     unsafe { CloseHandle(disk) };

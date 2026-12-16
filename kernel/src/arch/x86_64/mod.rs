@@ -8,6 +8,7 @@ pub mod bootphase;
 pub mod context;
 pub mod cpu;
 pub mod debugcon;
+pub(in crate::arch) mod efi_cpu;
 pub mod fwcfg;
 pub mod gdt;
 pub mod handover;
@@ -27,6 +28,7 @@ pub mod smp;
 mod sync;
 pub mod syscall;
 pub mod timer;
+pub mod uart;
 pub mod xstate;
 
 /// The architecture's name in logs ("firmware: UEFI x86_64").

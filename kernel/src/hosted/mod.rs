@@ -144,6 +144,15 @@ pub fn configure_clock(spec: &str) -> Result<(), String> {
         .map_err(|item| alloc::format!("--clock={spec}: cannot use {item:?}"))
 }
 
+/// `wlan=` as on the kernel command line (um's `--wlan=`).
+pub fn configure_wlan(mode: &str) -> Result<(), String> {
+    if crate::nt::wlan::configure(mode) {
+        Ok(())
+    } else {
+        Err(alloc::format!("--wlan={mode}: not a mode (sim, off)"))
+    }
+}
+
 /// `quota=` values, as on the kernel command line (um's `--quota=`).
 pub fn configure_quota(spec: &str) -> Result<(), String> {
     crate::nt::quota::configure(spec)
@@ -195,6 +204,8 @@ impl crate::nt::platform::Firmware for Um {}
 /// gala-um's network is its host's sockets (AFD): no host carries
 /// requests.
 impl crate::nt::platform::Network for Um {}
+/// gala-um has no serial ports (the host's are not passed through).
+impl crate::nt::platform::SerialPorts for Um {}
 
 /// gala-um has no screen.
 impl Display for Um {
@@ -224,16 +235,19 @@ impl crate::nt::platform::Entropy for Um {
 
 /// gala-um has no disk.
 impl Storage for Um {
-    fn disk_sectors() -> u64 {
+    fn disk_count() -> usize {
         0
     }
-    fn disk_read(_: u64, _: &mut [u8]) -> Result<(), DiskError> {
+    fn disk_sectors(_: usize) -> u64 {
+        0
+    }
+    fn disk_read(_: usize, _: u64, _: &mut [u8]) -> Result<(), DiskError> {
         Err(DiskError::OutOfRange)
     }
-    fn disk_write(_: u64, _: &[u8]) -> Result<(), DiskError> {
+    fn disk_write(_: usize, _: u64, _: &[u8]) -> Result<(), DiskError> {
         Err(DiskError::OutOfRange)
     }
-    fn disk_flush() -> Result<(), DiskError> {
+    fn disk_flush(_: usize) -> Result<(), DiskError> {
         Err(DiskError::OutOfRange)
     }
 }

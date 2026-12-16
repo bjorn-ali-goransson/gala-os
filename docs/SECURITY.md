@@ -87,6 +87,16 @@ restricting SIDs (CreateRestrictedToken); source; elevation type.
   (0x7f23), NtAllocateLocallyUniqueId (0x7f22), and gala's GalaLogonUser
   (0x7f21) in the role of NtCreateToken. advapi32's token functions are
   wrappers over them (`user/advapi32/src/token.rs`).
+- SeSystemEnvironmentPrivilege (LUID 22) guards the firmware's
+  variables: NtQuerySystemEnvironmentValueEx and
+  NtSetSystemEnvironmentValueEx refuse a caller without it enabled with
+  STATUS_PRIVILEGE_NOT_HELD, reads as well as writes, as Microsoft
+  documents for Get/SetFirmwareEnvironmentVariableEx. SYSTEM's and an
+  administrator's full token hold it disabled; the installer enables it
+  before it makes the boot entry (ARCHITECTURE "UEFI runtime services").
+  A machine without the variables answers STATUS_NOT_IMPLEMENTED before
+  the privilege is looked at, which is how a program tells a BIOS
+  machine (`fwenv_bios`).
 
 ## Elevation
 

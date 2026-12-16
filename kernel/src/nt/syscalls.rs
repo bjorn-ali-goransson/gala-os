@@ -200,6 +200,10 @@ pub const GALA_TASKS: u32 = 0x7fe8;
 /// The hot swap scenarios' probe of a kernel change (gala's own;
 /// nt::hotswap_probe, ROADMAP SN step 1e).
 pub const GALA_HOTSWAP_PROBE: u32 = 0x7ff0;
+/// The firmware's variables (nt::syscalls::fwenv_calls): gala's numbers
+/// until verified on the pinned build (reached through ntdll's exports).
+pub const NT_QUERY_SYSTEM_ENVIRONMENT_VALUE_EX: u32 = 0x7f62;
+pub const NT_SET_SYSTEM_ENVIRONMENT_VALUE_EX: u32 = 0x7f63;
 pub const GALA_WINDOW_REGISTER: u32 = 0x7f41;
 pub const GALA_WINDOW_UPDATE: u32 = 0x7f42;
 pub const GALA_WINDOW_UNREGISTER: u32 = 0x7f43;
@@ -393,6 +397,18 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_CONTINUE, "NtContinue", 2, nt_continue),
     (NT_QUERY_SYSTEM_INFORMATION, "NtQuerySystemInformation", 4, nt_query_system_information),
     (NT_SET_SYSTEM_INFORMATION, "NtSetSystemInformation", 3, nt_set_system_information),
+    (
+        NT_QUERY_SYSTEM_ENVIRONMENT_VALUE_EX,
+        "NtQuerySystemEnvironmentValueEx",
+        5,
+        fwenv_calls::nt_query_system_environment_value_ex,
+    ),
+    (
+        NT_SET_SYSTEM_ENVIRONMENT_VALUE_EX,
+        "NtSetSystemEnvironmentValueEx",
+        5,
+        fwenv_calls::nt_set_system_environment_value_ex,
+    ),
     (NT_SET_INFORMATION_THREAD, "NtSetInformationThread", 4, nt_set_information_thread),
     (NT_YIELD_EXECUTION, "NtYieldExecution", 0, nt_yield_execution),
     (NT_QUEUE_APC_THREAD, "NtQueueApcThread", 5, nt_queue_apc_thread),
@@ -1127,6 +1143,9 @@ fn nt_write_file(call: &mut Call<'_>) -> NtStatus {
     if let ObjectBody::Disk(disk) = &entry.object.body {
         let offset_ptr = arg!(call, 7);
         return disk_io(call, &entry, disk, io_status, buffer, length, offset_ptr, true);
+    }
+    if let ObjectBody::SerialFile(port) = &entry.object.body {
+        return serial_io(call, &entry, port, io_status, buffer, length, true);
     }
     if let ObjectBody::Null(_) = &entry.object.body {
         tri!(call.write_iosb(io_status, NtStatus::SUCCESS, u64::from(length)));
@@ -6246,6 +6265,36 @@ impl Call<'_> {
         }))
     }
 
+    /// Whether OBJECT_ATTRIBUTES names `\Device\GalaWlan` (nt::wlan).
+    fn names_wlan(&self, attrs_ptr: u64) -> Result<bool, NtStatus> {
+        let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
+            return Ok(false);
+        };
+        let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
+        Ok(namespace::lookup_parse(None, &name, ci).is_ok_and(|(device, rest)| {
+            matches!(device.body, ObjectBody::WlanDevice) && rest.is_empty()
+        }))
+    }
+
+    /// The serial port OBJECT_ATTRIBUTES names (`\Device\Serial1`,
+    /// `\??\COM2`; nt::serial), if it names one. Nothing below a port.
+    fn names_serial(&self, attrs_ptr: u64) -> Result<Option<u8>, NtStatus> {
+        let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
+            return Ok(None);
+        };
+        let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
+        Ok(match namespace::lookup_parse(None, &name, ci) {
+            Ok((device, rest)) => match device.body {
+                ObjectBody::SerialDevice(_) if !rest.is_empty() => {
+                    return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+                }
+                ObjectBody::SerialDevice(index) => Some(index),
+                _ => None,
+            },
+            Err(_) => None,
+        })
+    }
+
     /// The handle attributes (OBJ_INHERIT) asked for in OBJECT_ATTRIBUTES.
     fn handle_attributes(&self, attrs_ptr: u64) -> Result<u32, NtStatus> {
         Ok(self.raw_object_attributes(attrs_ptr)?.map_or(0, |(_, _, a)| a & HANDLE_ATTRIBUTES))
@@ -6313,6 +6362,11 @@ impl Call<'_> {
             (object, file::FILE_OPENED)
         } else if tri!(self.names_shared_gpu(attrs_ptr)) {
             (tri!(super::sharedgpu::open()), file::FILE_OPENED)
+        } else if tri!(self.names_wlan(attrs_ptr)) {
+            (tri!(super::wlan::open(self.process.id)), file::FILE_OPENED)
+        } else if let Some(port) = tri!(self.names_serial(attrs_ptr)) {
+            // One open at a time (STATUS_ACCESS_DENIED for a second).
+            (tri!(super::serial::open(usize::from(port), self.process.id)), file::FILE_OPENED)
         } else if let Some(name) = tri!(self.pipe_name(attrs_ptr)) {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
@@ -6955,6 +7009,76 @@ fn shared_gpu_control(
     }
 }
 
+/// A request to `\Device\GalaWlan` (nt::wlan), all METHOD_BUFFERED:
+/// the input read whole (at most `wlan::INPUT_MAX`), the answer written
+/// to the output if it fits (STATUS_BUFFER_TOO_SMALL, and nothing
+/// written, if not: wlanapi asks again with room). IOCTL_WAIT is the one
+/// that blocks, until a notification is due or the session is
+/// registered for nothing. Gives back the Information to report.
+fn wlan_control(
+    call: &Call<'_>,
+    file: &super::wlan::File,
+    code: u32,
+    input: (u64, u32),
+    output: (u64, u32),
+) -> Result<u64, NtStatus> {
+    use super::wlan;
+    let len = input.1 as usize;
+    if len > wlan::INPUT_MAX {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    // Up to two profiles' worth of XML: on the heap, not the stack.
+    let mut packet = wlan::zeroed(len)?;
+    if len > 0 {
+        call.process.read(input.0, &mut packet[..]).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+    }
+    let packet = &packet[..];
+    let answer = |data: &[u8]| -> Result<u64, NtStatus> {
+        if data.len() > output.1 as usize {
+            return Err(NtStatus::BUFFER_TOO_SMALL);
+        }
+        call.process.write(output.0, data).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+        Ok(data.len() as u64)
+    };
+    match code {
+        wlan::IOCTL_ENUM_INTERFACES => answer(&wlan::enum_interfaces(file)?),
+        wlan::IOCTL_QUERY => answer(&wlan::query(file, packet)?),
+        wlan::IOCTL_SCAN => wlan::scan(file, packet).map(|()| 0),
+        wlan::IOCTL_AVAILABLE => answer(&wlan::available(file, packet)?),
+        wlan::IOCTL_BSS_LIST => answer(&wlan::bss_list(file, packet)?),
+        wlan::IOCTL_PROFILES => answer(&wlan::profiles(file, packet)?),
+        wlan::IOCTL_REGISTER => {
+            if (output.1 as usize) < 4 {
+                return Err(NtStatus::BUFFER_TOO_SMALL);
+            }
+            answer(&wlan::register(file, packet)?.to_le_bytes())
+        }
+        wlan::IOCTL_WAIT => {
+            if (output.1 as usize) < wlan::NOTE_LEN {
+                return Err(NtStatus::BUFFER_TOO_SMALL);
+            }
+            answer(&wlan::wait_note(file)?)
+        }
+        wlan::IOCTL_CONNECT => answer(&wlan::connect(file, packet)?),
+        wlan::IOCTL_DISCONNECT => wlan::disconnect(file, packet).map(|()| 0),
+        wlan::IOCTL_GET_PROFILE => {
+            let elevated = security_calls::effective_elevated(call);
+            let mut out = wlan::get_profile(file, packet, elevated)?;
+            // It may hold a plaintext key: wiped once copied out.
+            let r = answer(&out);
+            zeroize::Zeroize::zeroize(&mut out[..]);
+            r
+        }
+        wlan::IOCTL_SET_PROFILE => answer(&wlan::set_profile(file, packet)?),
+        wlan::IOCTL_DELETE_PROFILE => wlan::delete_profile(file, packet).map(|()| 0),
+        wlan::IOCTL_SET_PROFILE_LIST => wlan::set_profile_list(file, packet).map(|()| 0),
+        _ => {
+            super::ledger::record("NtDeviceIoControlFile", "wlan", u64::from(code));
+            Err(NtStatus::INVALID_DEVICE_REQUEST)
+        }
+    }
+}
+
 fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
     let (handle, event, apc, iosb, code) =
         (arg!(call, 0), arg!(call, 1), arg!(call, 2), arg!(call, 4), arg!(call, 5) as u32);
@@ -7004,7 +7128,7 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
             if call.process.read(input, &mut query[..n]).is_err() {
                 return NtStatus::ACCESS_VIOLATION;
             }
-            let identity = platform::disk_identity();
+            let identity = platform::disk_identity(disk_range.disk);
             let (bus, model) = match &identity {
                 Some((bus, model)) => (*bus, model.as_str()),
                 None => (0, ""),
@@ -7022,7 +7146,15 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
             finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
             return NtStatus::SUCCESS;
         }
-        let out = if super::disk::is_layout(code) {
+        let out = if code == super::disk::IOCTL_STORAGE_GET_DEVICE_NUMBER {
+            // Which disk, and which partition of it (0: the whole disk).
+            let mut out = Vec::new();
+            tri!(
+                out.try_extend_from_slice(&super::disk::device_number(disk_range))
+                    .map_err(|_| NtStatus::NO_MEMORY)
+            );
+            out
+        } else if super::disk::is_layout(code) {
             // A layout's input: a header and its partitions (at most the
             // 4096 entries a table holds).
             let len = (input_len as usize)
@@ -7040,7 +7172,7 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
             // A partition's length; the geometry is the disk's.
             tri!(super::disk::control(code, disk_range.sectors))
         } else {
-            tri!(super::disk::control(code, platform::disk_sectors()))
+            tri!(super::disk::control(code, platform::disk_sectors(disk_range.disk)))
         };
         if out.len() > output_len as usize {
             return NtStatus::BUFFER_TOO_SMALL;
@@ -7057,6 +7189,42 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         let _ = apc;
         let information =
             tri!(shared_gpu_control(call, file, code, (input, input_len), (output, output_len)));
+        let event = tri!(start_io(call, &entry.object, event));
+        tri!(call.write_iosb(iosb, NtStatus::SUCCESS, information));
+        finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
+        return NtStatus::SUCCESS;
+    }
+    if let ObjectBody::SerialFile(port) = &entry.object.body {
+        // The structures of ntddser.h hold no pointers: a 32-bit caller's
+        // are the same. Every request completes in the call
+        // (WAIT_ON_MASK waits here).
+        let apc = tri!(io_apc(call, iosb));
+        let mut data = [0u8; 64];
+        let n = (input_len as usize).min(data.len());
+        if input != 0 && call.process.read(input, &mut data[..n]).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        let event = tri!(start_io(call, &entry.object, event));
+        let (status, information) =
+            match super::serial::control(port, code, &data[..n], output_len as usize) {
+                Ok(answer) => {
+                    let out = answer.bytes();
+                    if !out.is_empty() && call.process.write(output, out).is_err() {
+                        (NtStatus::ACCESS_VIOLATION, 0)
+                    } else {
+                        (NtStatus::SUCCESS, out.len() as u64)
+                    }
+                }
+                Err(e) => (e, 0),
+            };
+        tri!(call.write_iosb(iosb, status, information));
+        finish_io(&entry.object, event.as_ref(), apc, status);
+        return status;
+    }
+    if let ObjectBody::WlanFile(file) = &entry.object.body {
+        let _ = apc;
+        let information =
+            tri!(wlan_control(call, file, code, (input, input_len), (output, output_len)));
         let event = tri!(start_io(call, &entry.object, event));
         tri!(call.write_iosb(iosb, NtStatus::SUCCESS, information));
         finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
@@ -7811,6 +7979,9 @@ fn nt_read_file(call: &mut Call<'_>) -> NtStatus {
     if let ObjectBody::Disk(disk) = &entry.object.body {
         return disk_io(call, &entry, disk, iosb, buffer, length, offset_ptr, false);
     }
+    if let ObjectBody::SerialFile(port) = &entry.object.body {
+        return serial_io(call, &entry, port, iosb, buffer, length, false);
+    }
     if let ObjectBody::Null(_) = &entry.object.body {
         let status = if length == 0 { NtStatus::SUCCESS } else { NtStatus::END_OF_FILE };
         tri!(call.write_iosb(iosb, status, 0));
@@ -7892,13 +8063,17 @@ fn disk_io(
     data.resize(length as usize, 0);
     let result = if write {
         match call.process.read(buffer, &mut data) {
-            Ok(()) => platform::disk_write(first, &data).map_err(super::disk::status),
+            Ok(()) => {
+                platform::disk_write(disk.range.disk, first, &data).map_err(super::disk::status)
+            }
             Err(_) => Err(NtStatus::ACCESS_VIOLATION),
         }
     } else {
-        platform::disk_read(first, &mut data).map_err(super::disk::status).and_then(|()| {
-            call.process.write(buffer, &data).map_err(|_| NtStatus::ACCESS_VIOLATION)
-        })
+        platform::disk_read(disk.range.disk, first, &mut data)
+            .map_err(super::disk::status)
+            .and_then(|()| {
+                call.process.write(buffer, &data).map_err(|_| NtStatus::ACCESS_VIOLATION)
+            })
     };
     let status = match result {
         Ok(()) => {
@@ -7911,6 +8086,45 @@ fn disk_io(
         Err(e) => e,
     };
     finish_io(&entry.object, event.as_ref(), None, status);
+    status
+}
+
+/// NtReadFile/NtWriteFile on a serial port (nt::serial): done in the
+/// call, under the port's timeouts. A read or write the timeouts end
+/// early completes with STATUS_TIMEOUT (a success: ReadFile returns TRUE)
+/// and the bytes moved; the event, the file and the completion routine
+/// report it.
+fn serial_io(
+    call: &Call<'_>,
+    entry: &HandleEntry,
+    port: &super::serial::File,
+    iosb: u64,
+    buffer: u64,
+    length: u32,
+    write: bool,
+) -> NtStatus {
+    let needed = if write { file::FILE_WRITE_DATA } else { file::FILE_READ_DATA };
+    if entry.access & needed == 0 {
+        return NtStatus::ACCESS_DENIED;
+    }
+    let apc = tri!(io_apc(call, iosb));
+    let event = tri!(start_io(call, &entry.object, arg!(call, 1)));
+    let (status, done) = if write {
+        super::serial::write(port, length as usize, &mut |at, chunk| {
+            call.process.read(buffer + at as u64, chunk).map_err(|_| NtStatus::ACCESS_VIOLATION)
+        })
+    } else {
+        let mut at = 0u64;
+        super::serial::read(port, length as usize, &mut |chunk| {
+            call.process.write(buffer + at, chunk).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+            at += chunk.len() as u64;
+            Ok(())
+        })
+    };
+    if status.0 < 0x8000_0000 || done > 0 {
+        tri!(call.write_iosb(iosb, status, done as u64));
+    }
+    finish_io(&entry.object, event.as_ref(), apc, status);
     status
 }
 
@@ -8188,7 +8402,7 @@ fn nt_query_information_file(call: &mut Call<'_>) -> NtStatus {
                 8
             }
             FILE_STANDARD_INFORMATION => {
-                let bytes = super::disk::size().to_le_bytes();
+                let bytes = super::disk::size(disk.range.disk).to_le_bytes();
                 out[..8].copy_from_slice(&bytes);
                 out[8..16].copy_from_slice(&bytes);
                 out[16..20].copy_from_slice(&1u32.to_le_bytes()); // NumberOfLinks
@@ -9003,6 +9217,7 @@ fn nt_query_volume_information_file(call: &mut Call<'_>) -> NtStatus {
         ObjectBody::Pipe(_) => Some(0x11),
         ObjectBody::Null(_) => Some(0x15), // FILE_DEVICE_NULL
         ObjectBody::Disk(_) => Some(super::disk::FILE_DEVICE_DISK),
+        ObjectBody::SerialFile(_) => Some(super::serial::FILE_DEVICE_SERIAL_PORT),
         ObjectBody::VolumeFile(_) if class == file::FILE_FS_DEVICE_INFORMATION => {
             Some(super::disk::FILE_DEVICE_DISK)
         }
@@ -9052,7 +9267,16 @@ fn nt_flush_buffers_file(call: &mut Call<'_>) -> NtStatus {
             super::persist::flush(super::persist::Cause::FlushBuffers);
         }
         ObjectBody::Pipe(end) => tri!(end.flush()),
-        ObjectBody::Disk(_) => tri!(platform::disk_flush().map_err(super::disk::status)),
+        ObjectBody::Disk(disk) => {
+            tri!(platform::disk_flush(disk.range.disk).map_err(super::disk::status))
+        }
+        // FlushFileBuffers: until what was written has left the UART.
+        ObjectBody::SerialFile(port) => {
+            let status = super::serial::flush(port);
+            if status != NtStatus::SUCCESS {
+                return status;
+            }
+        }
         _ => return NtStatus::OBJECT_TYPE_MISMATCH,
     }
     tri!(call.write_iosb(arg!(call, 1), NtStatus::SUCCESS, 0));
@@ -9202,6 +9426,9 @@ fn gala_desktop_action(call: &mut Call<'_>) -> NtStatus {
         desk: call.process.desk.clone(),
     };
     let out = tri!(action::run(&request, &caller, |pid| process::integrity_level(u64::from(pid))));
+    // A Wi-Fi password the flyout took is wiped once copied out (or not).
+    let out = Wiped(out, request.action == action::ACTION_WIFI_SECRET);
+    let out = &out.0;
     let (ptr, room, ret) = (arg!(call, 2), arg!(call, 3) as u32 as usize, arg!(call, 4));
     let entry = match request.action {
         action::ACTION_WINDOWS => action::WINDOW_ENTRY,
@@ -9222,6 +9449,17 @@ fn gala_desktop_action(call: &mut Call<'_>) -> NtStatus {
         tri!(call.write_u32(ret, n as u32));
     }
     NtStatus::SUCCESS
+}
+
+/// An output that is zeroed when dropped when its flag is set.
+struct Wiped(Vec<u8>, bool);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        if self.1 {
+            zeroize::Zeroize::zeroize(self.0.as_mut_slice());
+        }
+    }
 }
 
 /// GalaElevate(Program, ProgramLength, Parameters, ParametersLength,
@@ -9309,6 +9547,9 @@ mod winsta_calls;
 
 #[path = "session_calls.rs"]
 mod session_calls;
+
+#[path = "fwenv_calls.rs"]
+mod fwenv_calls;
 
 #[path = "clipboard_calls.rs"]
 mod clipboard_calls;

@@ -44,12 +44,36 @@
 //! with `.` and `..` components loads the DLL it resolves to. A
 //! path-qualified load of a DLL whose name another loaded DLL has (from
 //! another directory) maps the file named, a second module. An empty
-//! file is no image and does not load. Prints
-//! `loader_test: ok` or exits with the number of the failing check.
+//! file is no image and does not load.
+//!
+//! The loader lock, as LdrLockLoaderLock(Flags, Disposition, Cookie) and
+//! LdrUnlockLoaderLock(Flags, Cookie) hand it out (the argument checks
+//! are those Wine's ntdll test `test_LdrLockLoaderLock` records for
+//! Windows: an unknown flag is STATUS_INVALID_PARAMETER_1 with both
+//! outputs zeroed, LDR_LOCK_LOADER_LOCK_FLAG_TRY_ONLY without a
+//! Disposition STATUS_INVALID_PARAMETER_2, no Cookie
+//! STATUS_INVALID_PARAMETER_3): taken it is LOCK_ACQUIRED with a cookie;
+//! it nests (a second take, and a TRY_ONLY one, by the holder succeed);
+//! TRY_ONLY from another thread while it is held answers
+//! LOCK_NOT_ACQUIRED with STATUS_SUCCESS and no cookie, and once it is
+//! let go that thread takes it; a cookie that is not the one handed out
+//! is refused with an error status (which one is printed as `info`:
+//! no Windows-validated source names it; gala's is
+//! STATUS_INVALID_PARAMETER_2); a zero cookie is nothing to let go of;
+//! a blocking take by another thread waits until the holder lets go
+//! (held 1.2 s: on gala the waiter's `waited` ledger rows name the
+//! holder and the wait, which the scenario checks).
+//! PEB.Ldr's lists are walked holding it, as anything reading them while
+//! another thread may load or unload a DLL must: Windows' own loader
+//! threads change them under it.
+//!
+//! Prints `loader_test: ok` or exits with the number of the failing
+//! check.
 
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use ntrt::*;
 
 const STATUS_ENTRYPOINT_NOT_FOUND: NtStatus = 0xc000_0139;
@@ -57,6 +81,19 @@ const STATUS_DLL_NOT_FOUND: NtStatus = 0xc000_0135;
 const STATUS_ORDINAL_NOT_FOUND: NtStatus = 0xc000_0138;
 const STATUS_INVALID_FILE_FOR_SECTION: NtStatus = 0xc000_0020;
 const INITIAL_VALUE: u64 = 0x1234_5678_9abc;
+const STATUS_INVALID_PARAMETER_1: NtStatus = 0xc000_00ef;
+const STATUS_INVALID_PARAMETER_2: NtStatus = 0xc000_00f0;
+const STATUS_INVALID_PARAMETER_3: NtStatus = 0xc000_00f1;
+/// LDR_LOCK_LOADER_LOCK_FLAG_RAISE_ON_ERRORS (and
+/// LDR_UNLOCK_LOADER_LOCK_FLAG_RAISE_ON_ERRORS).
+const LOCK_RAISE_ON_ERRORS: u32 = 1;
+/// LDR_LOCK_LOADER_LOCK_FLAG_TRY_ONLY.
+const LOCK_TRY_ONLY: u32 = 2;
+/// LDR_LOCK_LOADER_LOCK_DISPOSITION_INVALID, _LOCK_ACQUIRED,
+/// _LOCK_NOT_ACQUIRED.
+const DISPOSITION_INVALID: u32 = 0;
+const DISPOSITION_ACQUIRED: u32 = 1;
+const DISPOSITION_NOT_ACQUIRED: u32 = 2;
 
 #[repr(C)]
 struct AnsiString {
@@ -77,12 +114,16 @@ type GetProc = extern "system" fn(usize, *const AnsiString, u32, *mut usize) -> 
 type GetHandle =
     extern "system" fn(*const u16, *const u32, *const UnicodeString, *mut usize) -> NtStatus;
 type Unload = extern "system" fn(usize) -> NtStatus;
+type LockLoader = extern "system" fn(u32, *mut u32, *mut usize) -> NtStatus;
+type UnlockLoader = extern "system" fn(u32, usize) -> NtStatus;
 
 struct Api {
     load: LoadDll,
     get_proc: GetProc,
     get_handle: GetHandle,
     unload: Unload,
+    lock: LockLoader,
+    unlock: UnlockLoader,
 }
 
 impl Api {
@@ -114,6 +155,14 @@ impl Api {
         let mut addr = 0;
         let s = (self.get_proc)(module, core::ptr::null(), ordinal, &mut addr);
         (s, addr)
+    }
+
+    /// LdrLockLoaderLock(flags, &disposition, &cookie), both outputs
+    /// set to garbage first: (status, disposition, cookie).
+    fn lock_loader(&self, flags: u32) -> (NtStatus, u32, usize) {
+        let (mut disposition, mut cookie) = (10, 0xdead_beef);
+        let s = (self.lock)(flags, &mut disposition, &mut cookie);
+        (s, disposition, cookie)
     }
 }
 
@@ -259,8 +308,21 @@ fn ldr_name_is(base: usize, want: &[u8]) -> bool {
 }
 
 /// Checks PEB.Ldr's lists; `dll` (if not 0) must be in all three, else in
-/// none (`absent`).
-fn check_ldr(c: &mut Checks, dll: usize, absent: usize) -> Result<(), u32> {
+/// none (`absent`). Holding the loader lock: the lists are the loader's,
+/// changed under that lock by whichever thread loads or unloads a DLL
+/// (Windows' loader has threads of its own), and an entry read without
+/// it may be one being taken out and freed.
+fn check_ldr(c: &mut Checks, api: &Api, dll: usize, absent: usize) -> Result<(), u32> {
+    let (s, disposition, cookie) = api.lock_loader(0);
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    c.eq(disposition.into(), DISPOSITION_ACQUIRED.into())?;
+    let checked = check_ldr_locked(c, dll, absent);
+    let s = (api.unlock)(0, cookie);
+    checked?;
+    c.eq(s.into(), STATUS_SUCCESS.into())
+}
+
+fn check_ldr_locked(c: &mut Checks, dll: usize, absent: usize) -> Result<(), u32> {
     let data = ldr_data();
     c.ok(data != 0, 0)?;
     c.ok(u32_at(data + 4) != 0, u32_at(data + 4).into())?; // Initialized
@@ -298,11 +360,13 @@ fn resolve(c: &mut Checks) -> Result<Api, u32> {
         let f = find_export(ntdll, name);
         c.ok(f.is_some(), 0).map(|()| f.unwrap_or(0))
     };
-    let (load, get_proc, get_handle, unload) = (
+    let (load, get_proc, get_handle, unload, lock, unlock) = (
         get(b"LdrLoadDll")?,
         get(b"LdrGetProcedureAddress")?,
         get(b"LdrGetDllHandle")?,
         get(b"LdrUnloadDll")?,
+        get(b"LdrLockLoaderLock")?,
+        get(b"LdrUnlockLoaderLock")?,
     );
     // SAFETY: ntdll's exports with these signatures.
     unsafe {
@@ -311,8 +375,151 @@ fn resolve(c: &mut Checks) -> Result<Api, u32> {
             get_proc: core::mem::transmute::<usize, GetProc>(get_proc),
             get_handle: core::mem::transmute::<usize, GetHandle>(get_handle),
             unload: core::mem::transmute::<usize, Unload>(unload),
+            lock: core::mem::transmute::<usize, LockLoader>(lock),
+            unlock: core::mem::transmute::<usize, UnlockLoader>(unlock),
         })
     }
+}
+
+/// The second thread of `loader_lock`: its two events (go, done), the
+/// lock functions it calls, and what it saw.
+static WORKER_EVENTS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static WORKER_FNS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static WORKER_SAW: [AtomicU64; 7] = [const { AtomicU64::new(u64::MAX) }; 7];
+
+/// Takes turns with `loader_lock`: says it is running (its start-up,
+/// which may take the loader lock, is over), then on each go: a TRY_ONLY
+/// take while the other thread holds the lock (status, disposition,
+/// cookie), then a blocking take, which waits until the other thread
+/// lets go (status, disposition, whether there is a cookie, and the
+/// release's status).
+extern "C" fn lock_worker(_: usize) -> ! {
+    let go = Handle(WORKER_EVENTS[0].load(Ordering::SeqCst));
+    let done = Handle(WORKER_EVENTS[1].load(Ordering::SeqCst));
+    // SAFETY: ntdll's exports with these signatures (see `resolve`).
+    let (lock, unlock) = unsafe {
+        (
+            core::mem::transmute::<usize, LockLoader>(WORKER_FNS[0].load(Ordering::SeqCst)),
+            core::mem::transmute::<usize, UnlockLoader>(WORKER_FNS[1].load(Ordering::SeqCst)),
+        )
+    };
+    set_event(done);
+    wait(go, None);
+    let (mut disposition, mut cookie) = (10u32, 0xdead_beefusize);
+    let s = lock(LOCK_TRY_ONLY, &mut disposition, &mut cookie);
+    WORKER_SAW[0].store(s.into(), Ordering::SeqCst);
+    WORKER_SAW[1].store(disposition.into(), Ordering::SeqCst);
+    WORKER_SAW[2].store(cookie as u64, Ordering::SeqCst);
+    if s == STATUS_SUCCESS && disposition == DISPOSITION_ACQUIRED {
+        unlock(0, cookie);
+    }
+    set_event(done);
+    wait(go, None);
+    let (mut disposition, mut cookie) = (10u32, 0usize);
+    let s = lock(0, &mut disposition, &mut cookie);
+    WORKER_SAW[3].store(s.into(), Ordering::SeqCst);
+    WORKER_SAW[4].store(disposition.into(), Ordering::SeqCst);
+    WORKER_SAW[5].store(u64::from(cookie != 0), Ordering::SeqCst);
+    WORKER_SAW[6].store(unlock(0, cookie).into(), Ordering::SeqCst);
+    set_event(done);
+    exit_thread(0)
+}
+
+/// LdrLockLoaderLock and LdrUnlockLoaderLock (the module's doc comment).
+fn loader_lock(c: &mut Checks, api: &Api) -> Result<(), u32> {
+    let ok = u64::from(STATUS_SUCCESS);
+    // The arguments (Wine's test_LdrLockLoaderLock, run on Windows): an
+    // unknown flag, TRY_ONLY with no Disposition, no Cookie.
+    let (s, disposition, cookie) = api.lock_loader(0x10);
+    c.eq(s.into(), STATUS_INVALID_PARAMETER_1.into())?;
+    c.eq(disposition.into(), DISPOSITION_INVALID.into())?;
+    c.eq(cookie as u64, 0)?;
+    let mut cookie = 0xdead_beefusize;
+    let s = (api.lock)(LOCK_TRY_ONLY, core::ptr::null_mut(), &mut cookie);
+    c.eq(s.into(), STATUS_INVALID_PARAMETER_2.into())?;
+    c.eq(cookie as u64, 0)?;
+    let mut disposition = 10u32;
+    let s = (api.lock)(0, &mut disposition, core::ptr::null_mut());
+    c.eq(s.into(), STATUS_INVALID_PARAMETER_3.into())?;
+    c.eq(disposition.into(), DISPOSITION_INVALID.into())?;
+
+    // The second thread, running before the lock is taken: its start-up
+    // may need the lock itself.
+    let (s, go) = create_event(EVENT_ALL_ACCESS, SYNCHRONIZATION_EVENT, false);
+    c.eq(s.into(), ok)?;
+    let (s, done) = create_event(EVENT_ALL_ACCESS, SYNCHRONIZATION_EVENT, false);
+    c.eq(s.into(), ok)?;
+    WORKER_EVENTS[0].store(go.0, Ordering::SeqCst);
+    WORKER_EVENTS[1].store(done.0, Ordering::SeqCst);
+    WORKER_FNS[0].store(api.lock as usize, Ordering::SeqCst);
+    WORKER_FNS[1].store(api.unlock as usize, Ordering::SeqCst);
+    let (s, thread, _) = create_thread(lock_worker, 0, false);
+    c.eq(s.into(), ok)?;
+    let turn = |c: &mut Checks| c.eq(wait(done, Some(relative_ms(10_000))).into(), ok);
+    turn(c)?;
+
+    // Taken, and nested: a second take and a TRY_ONLY one by the holder
+    // (whose Disposition is optional without TRY_ONLY).
+    let (s, disposition, outer) = api.lock_loader(0);
+    c.eq(s.into(), ok)?;
+    c.eq(disposition.into(), DISPOSITION_ACQUIRED.into())?;
+    c.ok(outer != 0, 0)?;
+    let (s, disposition, tried) = api.lock_loader(LOCK_TRY_ONLY);
+    c.eq(s.into(), ok)?;
+    c.eq(disposition.into(), DISPOSITION_ACQUIRED.into())?;
+    c.ok(tried != 0, 0)?;
+    let mut inner = 0usize;
+    let s = (api.lock)(LOCK_RAISE_ON_ERRORS, core::ptr::null_mut(), &mut inner);
+    c.eq(s.into(), ok)?;
+    c.ok(inner != 0, 0)?;
+
+    // A cookie that is not one handed out (another thread's bits, the
+    // top nibble set). Microsoft documents no answer; Windows 11 (CI's
+    // runner) answers STATUS_SUCCESS, measured, and what it lets go then
+    // is not known, so the call is made on gala alone, where it is
+    // refused and lets nothing go (ROADMAP P1).
+    if on_gala() {
+        let s = (api.unlock)(0, inner ^ 0x1fff_0000);
+        info("unlock with a bad cookie: status", s.into());
+        c.eq(s.into(), STATUS_INVALID_PARAMETER_2.into())?;
+    }
+    // A zero cookie (a TRY_ONLY take that did not get the lock) is
+    // nothing to let go of.
+    c.eq((api.unlock)(0, 0).into(), ok)?;
+    // An unknown flag with it: gala refuses the flag; Windows' answer
+    // is printed.
+    let s = (api.unlock)(0x10, 0);
+    info("unlock with an unknown flag: status", s.into());
+    if on_gala() {
+        c.eq(s.into(), STATUS_INVALID_PARAMETER_1.into())?;
+    }
+
+    // Held: another thread's TRY_ONLY take does not get it.
+    c.eq(set_event(go).0.into(), ok)?;
+    turn(c)?;
+    c.eq(WORKER_SAW[0].load(Ordering::SeqCst), ok)?;
+    c.eq(WORKER_SAW[1].load(Ordering::SeqCst), DISPOSITION_NOT_ACQUIRED.into())?;
+    c.eq(WORKER_SAW[2].load(Ordering::SeqCst), 0)?;
+
+    // The other thread waits for it (on gala, past a second: the
+    // ledger's `waited` rows, which the scenario expects); let go of,
+    // innermost first, it is the other thread's.
+    c.eq(set_event(go).0.into(), ok)?;
+    delay(relative_ms(1200));
+    c.eq(WORKER_SAW[3].load(Ordering::SeqCst), u64::MAX)?;
+    c.eq((api.unlock)(LOCK_RAISE_ON_ERRORS, inner).into(), ok)?;
+    c.eq((api.unlock)(0, tried).into(), ok)?;
+    c.eq((api.unlock)(0, outer).into(), ok)?;
+    turn(c)?;
+    c.eq(WORKER_SAW[3].load(Ordering::SeqCst), ok)?;
+    c.eq(WORKER_SAW[4].load(Ordering::SeqCst), DISPOSITION_ACQUIRED.into())?;
+    c.eq(WORKER_SAW[5].load(Ordering::SeqCst), 1)?;
+    c.eq(WORKER_SAW[6].load(Ordering::SeqCst), ok)?;
+    c.eq(wait(thread, Some(relative_ms(10_000))).into(), ok)?;
+    close(thread);
+    close(go);
+    close(done);
+    Ok(())
 }
 
 /// A path built in place: UTF-16 units, no NUL.
@@ -485,6 +692,7 @@ fn ends_with_units(s: &[u16], suffix: &[u16]) -> bool {
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
     let api = resolve(&mut c)?;
+    loader_lock(&mut c, &api)?;
 
     // Loading by file name, then again without the extension.
     let (s, dll) = api.load(&wide!("testdll.dll"));
@@ -555,7 +763,7 @@ fn run() -> Result<(), u32> {
     c.eq(unsafe { core::ptr::read_volatile(reserved as *const u64) }, 0)?;
 
     // PEB.Ldr with testdll in it.
-    check_ldr(&mut c, dll, 0)?;
+    check_ldr(&mut c, &api, dll, 0)?;
 
     // Handles of loaded modules; missing DLLs.
     let (s, ntdll) = api.handle(&wide!("ntdll.dll"));
@@ -603,7 +811,7 @@ fn run() -> Result<(), u32> {
     let (s, _) = query(dll);
     c.ok(s != STATUS_SUCCESS || query(dll).1.kind != MEM_IMAGE, 0)?;
     // Unloaded: in none of PEB.Ldr's lists.
-    check_ldr(&mut c, 0, dll)?;
+    check_ldr(&mut c, &api, 0, dll)?;
 
     // Both are in the unload event trace.
     let ntdll = find_ntdll().unwrap_or(0);

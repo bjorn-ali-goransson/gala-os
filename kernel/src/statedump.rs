@@ -78,6 +78,14 @@ pub fn full_dump() {
     if crate::nt::sharedgpu::any_open() {
         info!("statedump: shared gpu resources: {}", crate::nt::sharedgpu::Summary);
     }
+    // wlanapi's sessions: what each is registered for, what is queued,
+    // and whether a notification thread is waiting (ROADMAP WF).
+    if crate::nt::wlan::any_open() {
+        info!("statedump: wlan: {}", crate::nt::wlan::Summary);
+    }
+    if crate::nt::serial::any() {
+        info!("statedump: serial: {}", crate::nt::serial::Summary);
+    }
     // The web platform: its threads' starts on the page's Workers.
     #[cfg(feature = "web")]
     crate::web::dump();

@@ -54,6 +54,9 @@ pub struct Web;
 
 impl crate::nt::platform::Firmware for Web {}
 
+/// The browser gives the page no serial ports (Web Serial is not used).
+impl crate::nt::platform::SerialPorts for Web {}
+
 /// No network of its own: the page's fetch carries HTTP requests
 /// (`http`, nt::hosthttp).
 impl crate::nt::platform::Network for Web {
@@ -120,16 +123,19 @@ impl crate::nt::platform::Entropy for Web {
 
 /// No disk.
 impl Storage for Web {
-    fn disk_sectors() -> u64 {
+    fn disk_count() -> usize {
         0
     }
-    fn disk_read(_: u64, _: &mut [u8]) -> Result<(), DiskError> {
+    fn disk_sectors(_: usize) -> u64 {
+        0
+    }
+    fn disk_read(_: usize, _: u64, _: &mut [u8]) -> Result<(), DiskError> {
         Err(DiskError::OutOfRange)
     }
-    fn disk_write(_: u64, _: &[u8]) -> Result<(), DiskError> {
+    fn disk_write(_: usize, _: u64, _: &[u8]) -> Result<(), DiskError> {
         Err(DiskError::OutOfRange)
     }
-    fn disk_flush() -> Result<(), DiskError> {
+    fn disk_flush(_: usize) -> Result<(), DiskError> {
         Err(DiskError::OutOfRange)
     }
 }

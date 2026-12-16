@@ -73,6 +73,20 @@ pub const ACTION_SETUP_STEP: u32 = 16;
 /// (`process`). STATUS_NOT_SUPPORTED where the platform cannot restart
 /// (gala-um, the browser). On success it does not return.
 pub const ACTION_RESTART: u32 = 17;
+/// What the taskbar's network icon and flyout show (`gala wifi agent`,
+/// the agent the shell started: STATUS_ACCESS_DENIED from anyone else;
+/// STATUS_NOT_SUPPORTED where no shell runs): the text the agent's
+/// message (`desktop::wifi::State::parse`).
+pub const ACTION_WIFI_STATE: u32 = 18;
+/// A `gala wifi` action's outcome: the text what was done and what came
+/// of it, args[0] the Windows error, args[1] the reason code. Logged
+/// (`wifi:`) and a `wifi` event; never holds a password.
+pub const ACTION_WIFI_NOTE: u32 = 19;
+/// The password the flyout took for the `gala wifi connect
+/// --password-from-flyout` it started: given to that process alone,
+/// once, for the SSID the text names (STATUS_NOT_FOUND otherwise); the
+/// output its UTF-16, wiped in the kernel once copied out.
+pub const ACTION_WIFI_SECRET: u32 = 20;
 
 /// The installer's steps by their numbers (user/setup's `Step`).
 pub fn setup_step_name(step: i32) -> Option<&'static str> {
@@ -87,6 +101,8 @@ pub fn setup_step_name(step: i32) -> Option<&'static str> {
         8 => "cancelled",
         9 => "answer",
         10 => "reboot",
+        11 => "boot entry",
+        12 => "bios boot",
         _ => return None,
     })
 }
@@ -172,6 +188,49 @@ fn setup_step_noted(pid: u32, r: &Request) -> Result<(), NtStatus> {
         ),
     );
     Ok(())
+}
+
+/// ACTION_WIFI_NOTE for process `pid`: the `wifi:` line and the `wifi`
+/// event.
+fn wifi_noted(pid: u32, r: &Request) {
+    let mut buf = [0u8; 3 * MAX_TEXT];
+    let text = utf8(&r.text, &mut buf);
+    let (error, reason) = (r.args[0] as u32, r.args[1] as u32);
+    let mut more = [0u8; 64];
+    let mut w = Cursor { buf: &mut more, n: 0 };
+    if error != 0 {
+        let _ = core::fmt::Write::write_fmt(&mut w, format_args!(", error {error}"));
+    }
+    if reason != 0 {
+        let _ = core::fmt::Write::write_fmt(&mut w, format_args!(", reason {reason:#x}"));
+    }
+    let n = w.n;
+    let more = core::str::from_utf8(&more[..n]).unwrap_or("");
+    crate::info!("wifi: {text} (pid {pid}{more})");
+    crate::events::emit(
+        crate::events::Category::Net,
+        "wifi",
+        format_args!(
+            r#""pid":{pid},"error":{error},"reason":{reason},"text":{}"#,
+            crate::events::Str(text)
+        ),
+    );
+}
+
+/// A `fmt::Write` into a fixed buffer, cut where it is full.
+struct Cursor<'a> {
+    buf: &'a mut [u8],
+    n: usize,
+}
+
+impl core::fmt::Write for Cursor<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let room = self.buf.len() - self.n;
+        let take = s.len().min(room);
+        self.buf[self.n..self.n + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.n += take;
+        Ok(())
+    }
 }
 
 /// ACTION_RESTART for `caller`: returns only when the machine is not
@@ -388,6 +447,11 @@ pub fn run(
             desktop::linux_progress(&caller.desk.shell, name.as_bytes(), state, percent)?;
         }
         ACTION_SETUP_STEP => setup_step_noted(caller.pid, r)?,
+        ACTION_WIFI_STATE => desktop::wifi_state(&caller.desk.shell, caller.pid.into(), &r.text)?,
+        ACTION_WIFI_NOTE => wifi_noted(caller.pid, r),
+        ACTION_WIFI_SECRET => {
+            desktop::wifi_secret(&caller.desk.shell, caller.pid.into(), &r.text, &mut out)?
+        }
         ACTION_RESTART => restart(caller)?,
         ACTION_INSTALL_PROGRESS => {
             let mut id = [0u8; MAX_ID];
@@ -578,6 +642,10 @@ fn first_existing(paths: &'static [&'static str]) -> Option<&'static str> {
 pub fn start_from_menu(session: u32, launch: desktop::Launch) {
     let program = match launch {
         desktop::Launch::Program(p) => p,
+        desktop::Launch::Wifi(r) => {
+            start_wifi(session, r);
+            return;
+        }
         desktop::Launch::Linux(r) => {
             if session == super::session::CONSOLE {
                 start_linux(session, r);
@@ -674,6 +742,81 @@ pub fn start_from_menu(session: u32, launch: desktop::Launch) {
     // Missing, ends here too).
     if matches!(op, "install" | "missing") {
         desktop::install_started(session, program, (status == 0).then_some(pid));
+    }
+}
+
+/// The network flyout's `gala wifi` command (`desktop::wifi::Request`),
+/// as the boot user, without a window (its output is in the log). A
+/// connect with the password typed starts suspended: the shell binds the
+/// password to the new process (`desktop::wifi_bind`) before it runs, so
+/// no other process can take it.
+fn start_wifi(session: u32, r: desktop::wifi::Request) {
+    let Some(desk) = super::session::desk(session) else { return };
+    let with_password = r.op == desktop::wifi::Op::ConnectWithPassword;
+    let refused = |why: &str| {
+        crate::warn!("desktop: wifi flyout: {:?} {} not run: {why}", r.op, r.ssid);
+        if with_password {
+            desktop::wifi_bind(&desk.shell, None);
+        }
+    };
+    if session != super::session::CONSOLE {
+        refused("a session other than the console's has no user to run it as yet");
+        return;
+    }
+    let Some(gala) = first_existing(GALA_EXE) else {
+        refused("no gala.exe at C:\\gala");
+        return;
+    };
+    let mut buf = [0u8; 200];
+    let Some(args) = r.args(&mut buf) else {
+        refused("the SSID does not fit a command line");
+        return;
+    };
+    let (pid, status) = match super::process::launch_suspended(gala, args, None) {
+        Ok((process, thread)) => {
+            if with_password {
+                desktop::wifi_bind(&desk.shell, Some(process.id));
+            }
+            super::thread::resume(&thread);
+            crate::info!("desktop: wifi flyout runs {gala} {args} (pid {})", process.id);
+            (process.id, 0)
+        }
+        Err(e) => {
+            refused("it could not start");
+            crate::warn!("desktop: wifi flyout: cannot start {gala}: {e:?}");
+            (0, e.0)
+        }
+    };
+    crate::events::emit(
+        crate::events::Category::Window,
+        "wifi flyout",
+        format_args!(
+            r#""session":{session},"op":"run","args":{},"pid":{pid},"status":{status}"#,
+            crate::events::Str(args)
+        ),
+    );
+}
+
+/// Starts `gala wifi agent` for the console's desktop (boot, when it has
+/// a shell and there is a wireless adapter): the network icon's source.
+/// Suspended until the shell knows it as its agent, so its first
+/// WifiState is taken.
+pub fn start_wifi_agent() {
+    let Some(desk) = super::session::desk(super::session::CONSOLE) else { return };
+    let Some(gala) = first_existing(GALA_EXE) else {
+        crate::warn!("desktop: no network icon: no gala.exe at {} to run its agent", GALA_EXE[0]);
+        return;
+    };
+    match super::process::launch_suspended(gala, "wifi agent", None) {
+        Ok((process, thread)) => {
+            desktop::set_wifi_agent(&desk.shell, process.id);
+            super::thread::resume(&thread);
+            crate::info!(
+                "desktop: the network icon's agent: {gala} wifi agent (pid {})",
+                process.id
+            );
+        }
+        Err(e) => crate::warn!("desktop: cannot start the network icon's agent {gala}: {e:?}"),
     }
 }
 
@@ -1182,10 +1325,10 @@ mod tests {
         let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [3, 3, -1, 2], "")).unwrap();
         assert_eq!(said(&r, "cannot read x").unwrap(), "release failed (error 2): cannot read x");
         // Every step and state user/setup sends has its name; no others.
-        assert!((1..=10).all(|s| setup_step_name(s).is_some()));
-        assert_eq!((setup_step_name(0), setup_step_name(11)), (None, None));
+        assert!((1..=12).all(|s| setup_step_name(s).is_some()));
+        assert_eq!((setup_step_name(0), setup_step_name(13)), (None, None));
         assert!((0..=3).all(|s| setup_state_name(s).is_some()));
-        let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [11, 0, 0, 0], "")).unwrap();
+        let r = Request::parse(&request(ACTION_SETUP_STEP, 0, [13, 0, 0, 0], "")).unwrap();
         assert_eq!(said(&r, "").err(), Some(NtStatus::INVALID_PARAMETER));
         // Text as UTF-8, an unpaired surrogate replaced, cut where full.
         let mut buf = [0u8; 8];
