@@ -83,6 +83,9 @@ pub fn full_dump() {
     if crate::nt::wlan::any_open() {
         info!("statedump: wlan: {}", crate::nt::wlan::Summary);
     }
+    if crate::nt::serial::any() {
+        info!("statedump: serial: {}", crate::nt::serial::Summary);
+    }
     // The web platform: its threads' starts on the page's Workers.
     #[cfg(feature = "web")]
     crate::web::dump();

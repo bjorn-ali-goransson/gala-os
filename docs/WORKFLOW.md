@@ -581,6 +581,7 @@ xtask that change how a scenario boots:
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `EXTRA_DISKS` | more disks after a `DISK_SCENARIOS` one, each on its controller with its own setup and check (`multi_disk_test`, `install_second_disk`, `persist_second_disk`; "Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
+| `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`). Such a scenario boots alone (`own_devices`) |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
 | `SCREEN_SCENARIOS` | pixel checks through the QEMU monitor ("Screenshots") |
 | `SINGLE_THREAD_TCG` | `-accel tcg,thread=single` without KVM ("Known intermittent") |

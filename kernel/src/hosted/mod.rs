@@ -204,6 +204,8 @@ impl crate::nt::platform::Firmware for Um {}
 /// gala-um's network is its host's sockets (AFD): no host carries
 /// requests.
 impl crate::nt::platform::Network for Um {}
+/// gala-um has no serial ports (the host's are not passed through).
+impl crate::nt::platform::SerialPorts for Um {}
 
 /// gala-um has no screen.
 impl Display for Um {

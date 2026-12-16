@@ -89,9 +89,16 @@ pub enum Category {
     /// process, the variable's name and namespace, the bytes and the
     /// EFI_STATUS and NTSTATUS it ended with.
     Firmware = 2097152,
+    /// Serial ports (nt::serial): each open, refused open and close (with
+    /// the bytes each way and the errors), the settings and timeouts a
+    /// program sets, purges, line errors (overrun, parity, framing,
+    /// break, a full input queue) and modem line changes; the port and
+    /// the process.
+    Serial = 4194304,
 }
 
-const NAMES: [(&str, u32); 22] = [
+const NAMES: [(&str, u32); 23] = [
+    ("serial", Category::Serial as u32),
     ("firmware", Category::Firmware as u32),
     ("setup", Category::Setup as u32),
     ("usb", Category::Usb as u32),

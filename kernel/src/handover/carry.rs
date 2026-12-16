@@ -890,6 +890,9 @@ fn check_object(
         }
         // A wlanapi session's registrations and queue are not carried.
         ObjectBody::WlanFile(_) => return Err(refuse("a wlanapi session")),
+        // A serial port is this machine's hardware, and its line is open
+        // to whatever is at the other end.
+        ObjectBody::SerialFile(_) => return Err(refuse("an open serial port")),
         ObjectBody::Volume
         | ObjectBody::VolumeFile(_)
         | ObjectBody::DiskDevice(_)
@@ -897,6 +900,7 @@ fn check_object(
         | ObjectBody::NullDevice
         | ObjectBody::SharedGpuDevice
         | ObjectBody::WlanDevice
+        | ObjectBody::SerialDevice(_)
         | ObjectBody::MupDevice
         | ObjectBody::Null(_) => return Err(refuse("a device handle")),
         // The host's request lives in the browser's page, which a

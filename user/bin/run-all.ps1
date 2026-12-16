@@ -200,6 +200,17 @@ if (-not (Test-Path (Join-Path $here "schannel_test.exe"))) {
         -ArgumentList @("-p", "$prefix\", "-c", "conf/nginx.conf")
 }
 
+# serial_test needs a serial port whose transmit line is wired to its
+# receive line (under gala xtask's peer answers on COM2 instead): name it
+# in GALA_SERIAL_PORT (e.g. COM3, a USB adapter with TX and RX jumpered).
+# Without one the test is skipped; CI's machines have no serial port.
+$serialSkip = $null
+if ($env:GALA_SERIAL_PORT) {
+    $arguments["serial_test"] = "$($env:GALA_SERIAL_PORT) loopback"
+} else {
+    $serialSkip = "needs a serial port with TX wired to RX, named in GALA_SERIAL_PORT"
+}
+
 foreach ($exe in Get-ChildItem -Path $here -Filter *.exe | Sort-Object Name) {
     $name = [IO.Path]::GetFileNameWithoutExtension($exe.Name)
     # Driven by flaui_test (a .NET program: docs/WORKFLOW.md, "FlaUI");
@@ -221,6 +232,11 @@ foreach ($exe in Get-ChildItem -Path $here -Filter *.exe | Sort-Object Name) {
     if (($name -eq "schannel_test" -or $name -eq "wow64_schannel_test") -and $null -ne $schannelSkip) {
         $results += [ordered]@{ program = $name; exit = $null; line = ""; skipped = $schannelSkip }
         Write-Host ("{0,-18} skipped: {1}" -f $name, $schannelSkip)
+        continue
+    }
+    if ($name -eq "serial_test" -and $null -ne $serialSkip) {
+        $results += [ordered]@{ program = $name; exit = $null; line = ""; skipped = $serialSkip }
+        Write-Host ("{0,-18} skipped: {1}" -f $name, $serialSkip)
         continue
     }
     # The other direction: what an elevated run cannot answer for

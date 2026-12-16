@@ -2607,6 +2607,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "serial_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "session_test"
 version = "0.1.0"
 

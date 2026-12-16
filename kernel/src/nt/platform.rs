@@ -386,6 +386,30 @@ pub trait Firmware {
     }
 }
 
+/// The machine's serial ports beyond the kernel's log (nt::serial): each
+/// a 16550's eight registers. None by default (gala-um, the browser);
+/// the kernel's are x86-64's legacy ports (`arch::uart`).
+pub trait SerialPorts {
+    /// How many ports there may be (each is probed).
+    fn uart_count() -> usize {
+        0
+    }
+    /// Port `index`'s I/O base, DOS name (`COM2`) and ISA interrupt.
+    fn uart_describe(_index: usize) -> Option<(u16, &'static str, u8)> {
+        None
+    }
+    /// Whether a UART answers at port `index`.
+    fn uart_probe(_index: usize) -> bool {
+        false
+    }
+    /// Reads register `reg` (0-7) of port `index`.
+    fn uart_read(_index: usize, _reg: u8) -> u8 {
+        0
+    }
+    /// Writes register `reg` (0-7) of port `index`.
+    fn uart_write(_index: usize, _reg: u8, _value: u8) {}
+}
+
 /// HTTP the host carries (nt::hosthttp): the browser's fetch. Not
 /// offered by default (the machine's own network, if any, is AFD's).
 pub trait Network {
@@ -750,6 +774,27 @@ pub fn get_variable(name: &[u16], guid: &[u8; 16], data: &mut [u8]) -> (u64, usi
 #[inline]
 pub fn set_variable(name: &[u16], guid: &[u8; 16], attributes: u32, data: &[u8]) -> u64 {
     <P as Firmware>::set_variable(name, guid, attributes, data)
+}
+
+#[inline]
+pub fn uart_count() -> usize {
+    <P as SerialPorts>::uart_count()
+}
+#[inline]
+pub fn uart_describe(index: usize) -> Option<(u16, &'static str, u8)> {
+    <P as SerialPorts>::uart_describe(index)
+}
+#[inline]
+pub fn uart_probe(index: usize) -> bool {
+    <P as SerialPorts>::uart_probe(index)
+}
+#[inline]
+pub fn uart_read(index: usize, reg: u8) -> u8 {
+    <P as SerialPorts>::uart_read(index, reg)
+}
+#[inline]
+pub fn uart_write(index: usize, reg: u8, value: u8) {
+    <P as SerialPorts>::uart_write(index, reg, value)
 }
 
 #[inline]

@@ -1144,6 +1144,9 @@ fn nt_write_file(call: &mut Call<'_>) -> NtStatus {
         let offset_ptr = arg!(call, 7);
         return disk_io(call, &entry, disk, io_status, buffer, length, offset_ptr, true);
     }
+    if let ObjectBody::SerialFile(port) = &entry.object.body {
+        return serial_io(call, &entry, port, io_status, buffer, length, true);
+    }
     if let ObjectBody::Null(_) = &entry.object.body {
         tri!(call.write_iosb(io_status, NtStatus::SUCCESS, u64::from(length)));
         return NtStatus::SUCCESS;
@@ -6273,6 +6276,25 @@ impl Call<'_> {
         }))
     }
 
+    /// The serial port OBJECT_ATTRIBUTES names (`\Device\Serial1`,
+    /// `\??\COM2`; nt::serial), if it names one. Nothing below a port.
+    fn names_serial(&self, attrs_ptr: u64) -> Result<Option<u8>, NtStatus> {
+        let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
+            return Ok(None);
+        };
+        let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
+        Ok(match namespace::lookup_parse(None, &name, ci) {
+            Ok((device, rest)) => match device.body {
+                ObjectBody::SerialDevice(_) if !rest.is_empty() => {
+                    return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+                }
+                ObjectBody::SerialDevice(index) => Some(index),
+                _ => None,
+            },
+            Err(_) => None,
+        })
+    }
+
     /// The handle attributes (OBJ_INHERIT) asked for in OBJECT_ATTRIBUTES.
     fn handle_attributes(&self, attrs_ptr: u64) -> Result<u32, NtStatus> {
         Ok(self.raw_object_attributes(attrs_ptr)?.map_or(0, |(_, _, a)| a & HANDLE_ATTRIBUTES))
@@ -6342,6 +6364,9 @@ impl Call<'_> {
             (tri!(super::sharedgpu::open()), file::FILE_OPENED)
         } else if tri!(self.names_wlan(attrs_ptr)) {
             (tri!(super::wlan::open(self.process.id)), file::FILE_OPENED)
+        } else if let Some(port) = tri!(self.names_serial(attrs_ptr)) {
+            // One open at a time (STATUS_ACCESS_DENIED for a second).
+            (tri!(super::serial::open(usize::from(port), self.process.id)), file::FILE_OPENED)
         } else if let Some(name) = tri!(self.pipe_name(attrs_ptr)) {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
@@ -7169,6 +7194,33 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         finish_io(&entry.object, event.as_ref(), None, NtStatus::SUCCESS);
         return NtStatus::SUCCESS;
     }
+    if let ObjectBody::SerialFile(port) = &entry.object.body {
+        // The structures of ntddser.h hold no pointers: a 32-bit caller's
+        // are the same. Every request completes in the call
+        // (WAIT_ON_MASK waits here).
+        let apc = tri!(io_apc(call, iosb));
+        let mut data = [0u8; 64];
+        let n = (input_len as usize).min(data.len());
+        if input != 0 && call.process.read(input, &mut data[..n]).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        let event = tri!(start_io(call, &entry.object, event));
+        let (status, information) =
+            match super::serial::control(port, code, &data[..n], output_len as usize) {
+                Ok(answer) => {
+                    let out = answer.bytes();
+                    if !out.is_empty() && call.process.write(output, out).is_err() {
+                        (NtStatus::ACCESS_VIOLATION, 0)
+                    } else {
+                        (NtStatus::SUCCESS, out.len() as u64)
+                    }
+                }
+                Err(e) => (e, 0),
+            };
+        tri!(call.write_iosb(iosb, status, information));
+        finish_io(&entry.object, event.as_ref(), apc, status);
+        return status;
+    }
     if let ObjectBody::WlanFile(file) = &entry.object.body {
         let _ = apc;
         let information =
@@ -7927,6 +7979,9 @@ fn nt_read_file(call: &mut Call<'_>) -> NtStatus {
     if let ObjectBody::Disk(disk) = &entry.object.body {
         return disk_io(call, &entry, disk, iosb, buffer, length, offset_ptr, false);
     }
+    if let ObjectBody::SerialFile(port) = &entry.object.body {
+        return serial_io(call, &entry, port, iosb, buffer, length, false);
+    }
     if let ObjectBody::Null(_) = &entry.object.body {
         let status = if length == 0 { NtStatus::SUCCESS } else { NtStatus::END_OF_FILE };
         tri!(call.write_iosb(iosb, status, 0));
@@ -8031,6 +8086,45 @@ fn disk_io(
         Err(e) => e,
     };
     finish_io(&entry.object, event.as_ref(), None, status);
+    status
+}
+
+/// NtReadFile/NtWriteFile on a serial port (nt::serial): done in the
+/// call, under the port's timeouts. A read or write the timeouts end
+/// early completes with STATUS_TIMEOUT (a success: ReadFile returns TRUE)
+/// and the bytes moved; the event, the file and the completion routine
+/// report it.
+fn serial_io(
+    call: &Call<'_>,
+    entry: &HandleEntry,
+    port: &super::serial::File,
+    iosb: u64,
+    buffer: u64,
+    length: u32,
+    write: bool,
+) -> NtStatus {
+    let needed = if write { file::FILE_WRITE_DATA } else { file::FILE_READ_DATA };
+    if entry.access & needed == 0 {
+        return NtStatus::ACCESS_DENIED;
+    }
+    let apc = tri!(io_apc(call, iosb));
+    let event = tri!(start_io(call, &entry.object, arg!(call, 1)));
+    let (status, done) = if write {
+        super::serial::write(port, length as usize, &mut |at, chunk| {
+            call.process.read(buffer + at as u64, chunk).map_err(|_| NtStatus::ACCESS_VIOLATION)
+        })
+    } else {
+        let mut at = 0u64;
+        super::serial::read(port, length as usize, &mut |chunk| {
+            call.process.write(buffer + at, chunk).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+            at += chunk.len() as u64;
+            Ok(())
+        })
+    };
+    if status.0 < 0x8000_0000 || done > 0 {
+        tri!(call.write_iosb(iosb, status, done as u64));
+    }
+    finish_io(&entry.object, event.as_ref(), apc, status);
     status
 }
 
@@ -9123,6 +9217,7 @@ fn nt_query_volume_information_file(call: &mut Call<'_>) -> NtStatus {
         ObjectBody::Pipe(_) => Some(0x11),
         ObjectBody::Null(_) => Some(0x15), // FILE_DEVICE_NULL
         ObjectBody::Disk(_) => Some(super::disk::FILE_DEVICE_DISK),
+        ObjectBody::SerialFile(_) => Some(super::serial::FILE_DEVICE_SERIAL_PORT),
         ObjectBody::VolumeFile(_) if class == file::FILE_FS_DEVICE_INFORMATION => {
             Some(super::disk::FILE_DEVICE_DISK)
         }
@@ -9174,6 +9269,13 @@ fn nt_flush_buffers_file(call: &mut Call<'_>) -> NtStatus {
         ObjectBody::Pipe(end) => tri!(end.flush()),
         ObjectBody::Disk(disk) => {
             tri!(platform::disk_flush(disk.range.disk).map_err(super::disk::status))
+        }
+        // FlushFileBuffers: until what was written has left the UART.
+        ObjectBody::SerialFile(port) => {
+            let status = super::serial::flush(port);
+            if status != NtStatus::SUCCESS {
+                return status;
+            }
         }
         _ => return NtStatus::OBJECT_TYPE_MISMATCH,
     }

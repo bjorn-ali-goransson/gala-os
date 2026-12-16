@@ -966,6 +966,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wlan_test", "ntdll.dll", "Windows/System32"),
     ("wlan_test", "kernel32.dll", "Windows/System32"),
     ("wlan_test", "wlanapi.dll", "Windows/System32"),
+    ("serial_test", "ntdll.dll", "Windows/System32"),
+    ("serial_test", "kernel32.dll", "Windows/System32"),
+    ("serial_test", "advapi32.dll", "Windows/System32"),
     ("wlan_connect_test", "ntdll.dll", "Windows/System32"),
     ("wlan_connect_test", "kernel32.dll", "Windows/System32"),
     ("wlan_connect_test", "advapi32.dll", "Windows/System32"),
@@ -4127,6 +4130,7 @@ const USER_PROGRAMS: &[&str] = &[
     "wlan_test",
     "wlan_connect_test",
     "wifi_test",
+    "serial_test",
     "dhcp_link_test",
     "static_link_test",
     "nic_hotplug_test",
@@ -10026,6 +10030,23 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=iphlpapi_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["iphlpapi_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // SER step 1: a serial port as a program sees it (kernel32's comm
+        // functions over \Device\Serial1, the 16550 at 0x2f8): QEMU's
+        // second serial port is a socket to xtask's serial peer
+        // (SERIAL_SCENARIOS), which answers each line in upper case.
+        name: "serial_test",
+        cmdline: "qemu_exit run=serial_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "serial: \\Device\\Serial1 (COM2): a 16550 at I/O 0x2f8",
+            "serial_test: info SERIALCOMM \\Device\\Serial1 = COM2",
+            "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: ok",
+            "exited with status 0x00000000",
+            "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
+        ],
     },
     Scenario {
         // WF layer 2: wlanapi as a program sees it, over the simulated
@@ -18933,12 +18954,12 @@ fn machine_of(name: &str) -> u8 {
 
 /// Whether scenario `name`'s machine is given devices of its own by
 /// name (a network card: CARD_SCENARIOS, USB_NET_SCENARIOS,
-/// DHCP_SCENARIOS, TWO_NIC_SCENARIOS) or has them acted on during its
-/// run (LINK_STEPS: a link taken down, a card unplugged). A shared VM is
-/// set up as its group's, so such a scenario would find no card of its
-/// own, or act on another program's.
+/// DHCP_SCENARIOS, TWO_NIC_SCENARIOS; a serial port: SERIAL_SCENARIOS)
+/// or has them acted on during its run (LINK_STEPS: a link taken down,
+/// a card unplugged). A shared VM is set up as its group's, so such a
+/// scenario would find no card of its own, or act on another program's.
 fn own_devices(name: &str) -> bool {
-    [CARD_SCENARIOS, USB_NET_SCENARIOS, DHCP_SCENARIOS, TWO_NIC_SCENARIOS]
+    [CARD_SCENARIOS, USB_NET_SCENARIOS, DHCP_SCENARIOS, TWO_NIC_SCENARIOS, SERIAL_SCENARIOS]
         .iter()
         .any(|list| list.contains(&name))
         || LINK_STEPS.iter().any(|(n, _)| *n == name)
@@ -19554,6 +19575,10 @@ fn run_parallel_on<J: Sync, T: Send>(
 
 /// Program scenarios gala-um does not run, and why (docs/GALA_UM.md).
 const NOT_IN_UM: &[(&str, &str)] = &[
+    (
+        "serial_test",
+        "a serial port (QEMU's second 16550 and xtask's peer on it); gala-um has no ports",
+    ),
     (
         "fwenv_test",
         "its machine is booted by UEFI, whose variables it reads and writes; gala-um has no firmware (it answers as fwenv_bios's machine does)",
@@ -21106,6 +21131,13 @@ fn run_vm_once(
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
     }
+    // COM2 on xtask's serial peer (SERIAL_SCENARIOS), listening before
+    // QEMU starts: QEMU connects to it as it starts.
+    let serial_peer = if SERIAL_SCENARIOS.contains(&iso_scenario(iso)) {
+        Some(SerialPeer::start(&mut cmd)?)
+    } else {
+        None
+    };
     // A machine snapshot is driven over a QMP connection of its own (the
     // telemetry's closes after its query).
     let snap_qmp = snap.map(|_| telemetry::qmp_socket());
@@ -21421,6 +21453,10 @@ fn run_vm_once(
     // The host page's requests (`serve-page`), as they came.
     if let Ok(served) = fs::read_to_string(iso.with_extension("serve.log")) {
         serial += &served;
+    }
+    // What COM2's far end received and answered.
+    if let Some(peer) = serial_peer {
+        serial += &peer.finish();
     }
     let facts = qmp_thread.join().ok().flatten();
     let _ = fs::remove_file(&qmp);
@@ -26444,6 +26480,117 @@ fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
         ))
         .args(["-device", "qemu-xhci,id=xhci"]);
     Ok(())
+}
+
+/// Scenarios whose machine has a second serial port (COM2: QEMU's
+/// second `-serial`, a 16550 at I/O 0x2f8, IRQ 3) on xtask's serial peer
+/// (`SerialPeer`).
+const SERIAL_SCENARIOS: &[&str] = &["serial_test"];
+
+/// COM2's far end for SERIAL_SCENARIOS: a socket xtask listens on and
+/// QEMU's chardev connects to, answering each line it receives (up to
+/// its `\n`) with the same line in upper case, so the guest's read of
+/// the answer proves both directions. What it received and answered
+/// goes into the run's output (`finish`): `xtask: serial peer: received
+/// "...", answered "..."` per line, then the totals.
+struct SerialPeer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: thread::JoinHandle<String>,
+}
+
+impl SerialPeer {
+    /// Listens on a port of the host's (the listener holds it, so no
+    /// other process can take it before QEMU connects) and gives QEMU
+    /// its second serial port on it.
+    fn start(cmd: &mut Command) -> Result<SerialPeer> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("serial peer: cannot listen: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        cmd.arg("-chardev")
+            .arg(format!("socket,id=gala_com2,host=127.0.0.1,port={port}"))
+            .args(["-serial", "chardev:gala_com2"]);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = thread::spawn(move || serial_peer(&listener, &flag));
+        Ok(SerialPeer { stop, thread })
+    }
+
+    /// Stops the peer (the VM has ended) and gives its lines.
+    fn finish(self) -> String {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.join().unwrap_or_else(|_| "xtask: serial peer: panicked\n".into())
+    }
+}
+
+/// The serial peer's loop (`SerialPeer`): until the VM closes the
+/// connection or `stop` is set.
+fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::AtomicBool) -> String {
+    use std::io::{ErrorKind, Read, Write};
+    use std::sync::atomic::Ordering;
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if stop.load(Ordering::Acquire) {
+                    return "xtask: serial peer: QEMU never connected to COM2's socket\n".into();
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return format!("xtask: serial peer: accept failed: {e}\n"),
+        }
+    };
+    let mut notes = String::new();
+    if let Err(e) = stream
+        .set_nonblocking(false)
+        .and_then(|()| stream.set_read_timeout(Some(Duration::from_millis(100))))
+    {
+        return format!("xtask: serial peer: cannot set up the connection: {e}\n");
+    }
+    let (mut line, mut buf) = (Vec::new(), [0u8; 512]);
+    let (mut received, mut answered) = (0usize, 0usize);
+    let ended = loop {
+        if stop.load(Ordering::Acquire) {
+            break "the run ended";
+        }
+        let n = match stream.read(&mut buf) {
+            Ok(0) => break "QEMU closed the connection",
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(e) => {
+                notes += &format!("xtask: serial peer: read failed: {e}\n");
+                break "a read failed";
+            }
+        };
+        received += n;
+        for &b in &buf[..n] {
+            line.push(b);
+            if b != b'\n' {
+                continue;
+            }
+            let answer = line.to_ascii_uppercase();
+            if let Err(e) = stream.write_all(&answer) {
+                notes += &format!("xtask: serial peer: write failed: {e}\n");
+            }
+            notes += &format!(
+                "xtask: serial peer: received {:?}, answered {:?}\n",
+                String::from_utf8_lossy(&line),
+                String::from_utf8_lossy(&answer)
+            );
+            answered += 1;
+            line.clear();
+        }
+    };
+    if !line.is_empty() {
+        notes += &format!(
+            "xtask: serial peer: an unfinished line left unanswered: {:?}\n",
+            String::from_utf8_lossy(&line)
+        );
+    }
+    notes += &format!(
+        "xtask: serial peer: {received} bytes received, {answered} lines answered ({ended})\n"
+    );
+    notes
 }
 
 /// user/nic_hotplug_test's steps: the USB adapter unplugged under a

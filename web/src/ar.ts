@@ -998,6 +998,10 @@ export const ar: Record<string, string> = {
     "ربط عملية قيد التشغيل بنافذة طرفية",
   "A robot on gala: the hotel ombudsman":
     "روبوت يعمل على gala: أمين المظالم في الفندق",
+  "Serial ports":
+    "المنافذ التسلسلية",
+  "A PC's second 16550 UART as COM2, with Windows' serial API over it: the line's settings, the timeouts, the modem lines and the events a program waits for. USB serial adapters are next.":
+    "منفذ UART الثاني من نوع 16550 في الحاسوب الشخصي بوصفه COM2، وفوقه واجهة Windows البرمجية للمنافذ التسلسلية: إعدادات الخط، والمهل الزمنية، وخطوط المودم، والأحداث التي ينتظرها البرنامج. تليها محوّلات USB التسلسلية.",
   "Serial ports: COM ports and USB serial adapters":
     "المنافذ التسلسلية: منافذ COM ومحوّلات USB التسلسلية",
   "Kiosk mode: one application, full screen":

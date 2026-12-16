@@ -12559,6 +12559,124 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   down and back with `set_link`; `nic_hotplug_test` unplugs it under a
   lease and plugs it in again (`device_del`, `device_add`).
 
+## Serial ports
+
+ROADMAP SER step 1: a Windows program reaches a serial port as on
+Windows. `kernel/src/nt/serial/` is the driver; kernel32's comm
+functions (`user/kernel32/src/comm.rs`) are each one or a few
+IOCTL_SERIAL_* requests of ntddser.h on the port's handle, as
+Microsoft documents both sides.
+
+**The device.** A PC's second 16550 UART, I/O 0x2f8 (COM2, IRQ 3),
+reached through `nt::platform`'s `SerialPorts` (x86-64's
+`arch::uart`: a scratch-register probe, register reads and writes).
+COM1 stays the kernel's log, untouched. gala-um, the web platform and
+aarch64 offer no port (on QEMU's virt machine the only UART is the
+PL011 that is the log). Each port found is `\Device\Serial<n>`
+(`ObjectBody::SerialDevice`) with the link `\??\COM<n+1>`, and a
+REG_SZ value `\Device\Serial<n>` = `COM<n+1>` in the volatile
+`HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` (made at every boot from the ports
+found, after the registry is up), which is what .NET's
+`SerialPort.GetPortNames` reads (pyserial's `list_ports` asks SetupAPI
+instead: ROADMAP SER). kernel32's `nt_path` takes `COM1` to
+`COM9` and `COMn:` as the DOS devices they are; `\\.\COMn` is the
+usual device path.
+
+**Opens.** One handle at a time (`ObjectBody::SerialFile`): a second
+open is STATUS_ACCESS_DENIED, logged with the holder's pid. An open
+resets the UART's FIFOs, empties the input queue, clears the errors,
+the event mask and the statistics, and sets DTR and RTS as the
+handshake settings say; the settings themselves (rate, line control,
+handshake and flow, special characters, timeouts, queue size) stay from
+one open to the next, as the driver's do on Windows. The close drops
+DTR and RTS. FILE_FS_DEVICE_INFORMATION says FILE_DEVICE_SERIAL_PORT
+(GetFileType: FILE_TYPE_CHAR). A handover refuses while a port is open.
+
+**Receiving: polled.** No interrupt is routed (no I/O APIC driver:
+ROADMAP Known issues "The serial ports are polled"), so the `serial`
+kernel thread reads each open port's line status every millisecond,
+moving up to 256 bytes into the port's input queue (`ring`, 4 KiB,
+grown by SetupComm up to 1 MiB, never shrunk), and sleeps on an event
+while no port is open. On the way in: a line error (overrun, parity,
+framing, break) is counted and kept for ClearCommError
+(SERIAL_ERROR_*); ErrorChar replaces a byte with a parity or framing
+error and BreakChar stands for a break when the flow settings ask;
+NULs are dropped with NULL_STRIPPING, everything while DSR is off with
+DSR_SENSITIVITY; a full queue loses the byte (SERIAL_ERROR_QUEUEOVERRUN).
+A receive handshake (DTR_HANDSHAKE, RTS_HANDSHAKE) drops its line when
+fewer than XoffLimit bytes of room are left and raises it again once
+no more than XonLimit are queued. The modem lines are read at every
+poll; a change of CTS, DSR or DCD, a ring's end, a byte, the event
+character, a break, an error, the queue 80% full and the transmitter
+empty are the EV_* events, kept when the mask holds them.
+
+**Sending.** A write is put into the transmit FIFO by the writing
+thread, 16 bytes at a time whenever the line status says the FIFO is
+empty and no output handshake (CTS, DSR, DCD) holds it, waiting a tick
+between. It completes once its last byte is in the FIFO: there is no
+output queue (ClearCommError's cbOutQue is 0), and FlushFileBuffers
+waits until the UART is idle. TransmitCommChar writes its byte at once
+or answers STATUS_DEVICE_BUSY while the FIFO is full.
+
+**Timeouts** (`timeouts`, host-tested): COMMTIMEOUTS as documented. A
+read with all zeros waits for every byte; ReadIntervalTimeout MAXDWORD
+with both totals 0 returns at once with what is queued; MAXDWORD with
+a total multiplier and constant both below MAXDWORD returns at the
+first byte or the total; otherwise the total (multiplier times the
+bytes asked plus the constant) and the interval (from each byte, after
+the first) end it. A write ends at its total. A read or write ended by
+its timeouts completes with STATUS_TIMEOUT and the bytes moved, which
+kernel32's ReadFile and WriteFile (and an overlapped request) take as
+a success. All three MAXDWORD is refused.
+
+**Waiting.** A request that waits (a read, a write, WAIT_ON_MASK, a
+flush) registers its own notification event in the port (at most 8
+waiters: STATUS_INSUFFICIENT_RESOURCES beyond) and clears it under the
+port's lock before checking its condition under that lock; every change
+signals all the waiters' events under the lock, so no change is
+missed and no waiter's reset takes another's wakeup. PURGE_RXABORT and
+PURGE_TXABORT end the reads and writes started before them
+(STATUS_CANCELLED), as does an error with fAbortOnError; SetCommMask
+ends a WaitCommEvent in progress with no events. One WaitCommEvent at
+a time (a second is STATUS_INVALID_PARAMETER).
+
+**Every request completes in its call**, an overlapped handle's
+included (its event, completion routine and completion port report
+it); requests that pend are ROADMAP SER's next step.
+
+**The requests.** BAUD_RATE (any rate whose 115200/divisor is within
+1%), LINE_CONTROL (5 to 8 bits, the five parities, 1, 1.5 with 5 bits,
+2 with 6 to 8), HANDFLOW (the documented invalid bits and limits above
+the queue refused), CHARS (XonChar equal to XoffChar refused),
+TIMEOUTS, QUEUE_SIZE, DTR and RTS (refused while their line is a
+handshake), DTRRTS, MODEM_CONTROL, FIFO_CONTROL, BREAK_ON/OFF,
+MODEMSTATUS, COMMSTATUS, WAIT_MASK, WAIT_ON_MASK, PURGE,
+IMMEDIATE_CHAR, RESET_DEVICE, STATS, CLEAR_STATS, PROPERTIES (COMMPROP:
+RS-232, the rates and settings above, the queue), CONFIG_SIZE (0).
+XON/XOFF flow control (AUTO_TRANSMIT, AUTO_RECEIVE), RTS toggling,
+SET_XON, SET_XOFF and the rest are ledger rows (`serial`), the
+settings kept but not acted on, or STATUS_NOT_SUPPORTED /
+STATUS_INVALID_DEVICE_REQUEST.
+
+**Observability.** `serial:` log lines: the port found (or why not),
+each open with its settings and modem lines, a refused open, the
+settings each time they change (at the next request that uses the
+line, and at the close), the first line error of each kind per open
+and a full queue (warnings), modem line changes, and the close with the
+bytes each way, the reads and writes and the errors. `events=serial`:
+open, refused, close (with the counts), settings, timeouts, purge, every
+line error and lost byte, lines. The state dump's `statedump: serial:`
+line has each port: open by whom, its settings, lines, queue, counts,
+errors, mask and history, its waiters (and whether one is in
+WaitCommEvent) and its timeouts.
+
+**Tests.** `serial_test` (scenario of the same name): QEMU's second
+serial port is a socket to xtask's peer (`SerialPeer`), which answers
+each line with the same line in upper case and logs `xtask: serial
+peer:` lines (each line and its answer, and a total) after the run.
+Host tests: the ring, the divisor and LCR mapping, the timeouts, the
+IOCTL codes and COMMPROP layout.
+
 ## Disk
 
 The machine's disks (virtio-blk, NVMe or AHCI, up to 16), and with the
@@ -26356,8 +26474,9 @@ ROADMAP.
 - Registry: symbolic link keys, Vista's WOW64 reflection, hive files in
   Windows' format.
 - Files on the disk are kept in memory, not read on demand (D2).
-- Devices are polled: no interrupts for virtio-net, virtio-blk or
-  virtio-gpu.
+- Devices are polled: no interrupts for virtio-net, virtio-blk,
+  virtio-gpu or the serial ports' 16550 (nt::serial polls it every
+  millisecond while a port is open).
 - Sockets: AcceptEx with receive data (refused, recorded in the
   ledger), ConnectEx with send data, IPv6, socket options with effect,
   telling a reset from a FIN on receive.

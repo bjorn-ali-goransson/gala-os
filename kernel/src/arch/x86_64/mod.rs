@@ -28,6 +28,7 @@ pub mod smp;
 mod sync;
 pub mod syscall;
 pub mod timer;
+pub mod uart;
 pub mod xstate;
 
 /// The architecture's name in logs ("firmware: UEFI x86_64").
