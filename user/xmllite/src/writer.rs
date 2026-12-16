@@ -2434,12 +2434,12 @@ pub(crate) mod traced {
     }
     /// IXmlWriter::WriteAttributes, traced.
     pub(super) extern "system" fn write_attributes(
-        _this: Obj,
-        _reader: Obj,
-        _write_default_attributes: i32,
+        this: Obj,
+        reader: Obj,
+        write_default_attributes: i32,
     ) -> HResult {
-        crate::traced!(b"IXmlWriter::WriteAttributes", [_this, _reader, _write_default_attributes]);
-        let answer = super::write_attributes(_this, _reader, _write_default_attributes);
+        crate::traced!(b"IXmlWriter::WriteAttributes", [this, reader, write_default_attributes]);
+        let answer = super::write_attributes(this, reader, write_default_attributes);
         crate::answered_status!(b"IXmlWriter::WriteAttributes", answer);
         answer
     }
@@ -2541,26 +2541,23 @@ pub(crate) mod traced {
     }
     /// IXmlWriter::WriteNode, traced.
     pub(super) extern "system" fn write_node(
-        _this: Obj,
-        _reader: Obj,
-        _write_default_attributes: i32,
+        this: Obj,
+        reader: Obj,
+        write_default_attributes: i32,
     ) -> HResult {
-        crate::traced!(b"IXmlWriter::WriteNode", [_this, _reader, _write_default_attributes]);
-        let answer = super::write_node(_this, _reader, _write_default_attributes);
+        crate::traced!(b"IXmlWriter::WriteNode", [this, reader, write_default_attributes]);
+        let answer = super::write_node(this, reader, write_default_attributes);
         crate::answered_status!(b"IXmlWriter::WriteNode", answer);
         answer
     }
     /// IXmlWriter::WriteNodeShallow, traced.
     pub(super) extern "system" fn write_node_shallow(
-        _this: Obj,
-        _reader: Obj,
-        _write_default_attributes: i32,
+        this: Obj,
+        reader: Obj,
+        write_default_attributes: i32,
     ) -> HResult {
-        crate::traced!(
-            b"IXmlWriter::WriteNodeShallow",
-            [_this, _reader, _write_default_attributes]
-        );
-        let answer = super::write_node_shallow(_this, _reader, _write_default_attributes);
+        crate::traced!(b"IXmlWriter::WriteNodeShallow", [this, reader, write_default_attributes]);
+        let answer = super::write_node_shallow(this, reader, write_default_attributes);
         crate::answered_status!(b"IXmlWriter::WriteNodeShallow", answer);
         answer
     }
