@@ -134,7 +134,7 @@ fn path_at(def: &Def, out: &mut [u16; MAX_PATH], depth: usize) -> Option<usize> 
 
 /// `n` units of `s` and a NUL in CoTaskMemAlloc'd memory (gala's
 /// CoTaskMemAlloc is the process heap).
-fn task_string(s: &[u16]) -> Option<*mut u16> {
+pub(crate) fn task_string(s: &[u16]) -> Option<*mut u16> {
     // SAFETY: plain call.
     let p = unsafe { HeapAlloc(GetProcessHeap(), 0, 2 * (s.len() + 1)) }.cast::<u16>();
     if p.is_null() {

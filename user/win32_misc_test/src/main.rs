@@ -280,6 +280,8 @@ unsafe extern "system" {
         dir: *const u16,
         show: i32,
     ) -> Handle;
+    fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
+    fn GetCurrentProcessExplicitAppUserModelID(id: *mut *mut u16) -> i32;
 }
 
 #[link(name = "version", kind = "raw-dylib")]
@@ -2105,6 +2107,48 @@ fn mfc(c: &mut Checks) -> Result<(), u32> {
     Ok(())
 }
 
+/// shell32's explicit AppUserModelID, which the taskbar groups a
+/// program's windows by and Office's MSO.DLL delay-loads the getter of
+/// (Excel ends with 0xc06d007f where it is missing, its window already
+/// up). Measured on a Windows machine, in this order, in a process that
+/// had set no id before it: a process with none is E_FAIL and the
+/// pointer is left NULL, one that has set an id gets that string back in
+/// task-allocated memory, and an id set to the empty string reads as
+/// none at all. The string is left to the process's exit rather than
+/// freed, so that the test needs no allocator of its own.
+fn app_user_model_id(c: &mut Checks) -> Result<(), u32> {
+    const E_FAIL: u64 = 0x8000_4005;
+    let id = w("gala.win32-misc.appid");
+    let want = 21; // its characters, without the NUL w() leaves
+    // SAFETY: plain calls; the out parameter is ours and the string it
+    // gives back is read only as far as its NUL.
+    unsafe {
+        let mut sentinel = 0u16;
+        let mut p: *mut u16 = &mut sentinel;
+        c.eq(GetCurrentProcessExplicitAppUserModelID(&mut p) as u32 as u64, E_FAIL)?;
+        c.ok(p.is_null(), 0)?;
+
+        c.eq(SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) as u32 as u64, 0)?;
+        let mut p: *mut u16 = core::ptr::null_mut();
+        c.eq(GetCurrentProcessExplicitAppUserModelID(&mut p) as u32 as u64, 0)?;
+        c.ok(!p.is_null(), 0)?;
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        c.eq(n as u64, want)?;
+        c.ok(core::slice::from_raw_parts(p, n) == &id[..n], 0)?;
+
+        // An id set to nothing is no id: the next get is E_FAIL again.
+        let empty = [0u16; 1];
+        c.eq(SetCurrentProcessExplicitAppUserModelID(empty.as_ptr()) as u32 as u64, 0)?;
+        let mut p: *mut u16 = &mut sentinel;
+        c.eq(GetCurrentProcessExplicitAppUserModelID(&mut p) as u32 as u64, E_FAIL)?;
+        c.ok(p.is_null(), 0)?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
     inno_startup(&mut c)?;
@@ -2115,6 +2159,7 @@ fn run() -> Result<(), u32> {
     user32_ws2(&mut c)?;
     shell(&mut c)?;
     shell_execute(&mut c)?;
+    app_user_model_id(&mut c)?;
     version(&mut c)?;
     resources(&mut c)?;
     mfc(&mut c)

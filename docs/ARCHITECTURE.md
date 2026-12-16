@@ -8195,9 +8195,19 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   it.
 - **Compound files** (`storage.rs`, `stg_test`, measured against
   Windows 11), read-only: StgOpenStorage and StgIsStorageFile over a
-  file on disk (MS-CFB), with the IStorage, IStream and IEnumSTATSTG
-  objects they hand out. Office's Mso20win32client delay-loads the
-  first and WWLIB calls it on start-up. The format is 512-byte sectors,
+  file on disk (MS-CFB) and StgOpenStorageOnILockBytes over the bytes a
+  program hands in, with the IStorage, IStream and IEnumSTATSTG objects
+  they hand out. Office's Mso20win32client delay-loads the first and
+  WWLIB calls it on start-up; MSO.DLL delay-loads the ILockBytes one,
+  which Excel reaches with its window already up. A document reads
+  through its source, a file handle or an ILockBytes it holds a
+  reference to until the last object on it goes; the lock bytes are read
+  with ReadAt and measured with Stat, which Windows asks with
+  STATFLAG_NONAME. Opened that way there is no file to name, so the
+  root storage's Stat gives none (pwcsName NULL) and its times are the
+  ones ILockBytes::Stat gave; every refusal writes NULL through the
+  caller's pointer, the `reserved` one that the file entry point leaves
+  alone included. The format is 512-byte sectors,
   a FAT of sector chains reached through the DIFAT, 128-byte directory
   entries in a tree, and a mini FAT of 64-byte sectors inside the root
   entry's stream for everything below the header's cutoff; a stream's
