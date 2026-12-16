@@ -1,0 +1,788 @@
+//! A serial port as a program reaches it through kernel32 (ROADMAP SER
+//! step 1; ARCHITECTURE "Serial ports"): the ports listed in
+//! `HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` (what .NET's
+//! SerialPort.GetPortNames reads), CreateFileW on `\\.\COMn`, the line's
+//! settings (GetCommState, SetCommState), the timeouts and ReadFile and
+//! WriteFile under them, SetupComm, PurgeComm, ClearCommError,
+//! EscapeCommFunction, GetCommModemStatus and SetCommMask, GetCommMask and
+//! WaitCommEvent.
+//!
+//! The arguments: the port's name (default `COM2`), and `loopback` when
+//! the port's transmit line is wired to its own receive line (a USB serial
+//! adapter with TX and RX jumpered, to run this on a Windows PC). Without
+//! `loopback` the far end is xtask's peer (the `serial_test` scenario:
+//! QEMU's second serial port on a host socket), which answers each line
+//! it receives with the same line in upper case, so an answer proves both
+//! directions; with it, a line comes back as it was sent.
+//!
+//! Expected results are Microsoft's documentation of each function and of
+//! COMMTIMEOUTS, DCB and COMSTAT:
+//!
+//! - SERIALCOMM holds one REG_SZ value per port, its data the port's name
+//!   (`\Device\Serial1` = `COM2` on a PC's second UART); the port named
+//!   on the command line is one of them.
+//! - `\\.\COM99` (no such port) fails with ERROR_FILE_NOT_FOUND.
+//! - The port opens with share mode 0 (exclusive) and OPEN_EXISTING, and
+//!   a second open while it is open fails with ERROR_ACCESS_DENIED
+//!   ("must be opened for exclusive access"); GetFileType says
+//!   FILE_TYPE_CHAR.
+//! - SetupComm(4096, 4096) succeeds. Settings set with SetCommState read
+//!   back with GetCommState as they were set: 9600 baud, 7 data bits, even
+//!   parity, two stop bits, then 115200 8N1 with DTR and RTS on and no
+//!   flow control (the DCB's defaults after open are the driver's and are
+//!   only printed). SetCommTimeouts' values read back with
+//!   GetCommTimeouts.
+//! - A line written comes back (the peer's answer or the loopback) within
+//!   the total timeout, whole.
+//! - With nothing to read, a read with only ReadTotalTimeoutConstant (200
+//!   ms) returns TRUE with 0 bytes once it has passed; with
+//!   ReadIntervalTimeout MAXDWORD and both total values 0 ("return
+//!   immediately with the bytes that have already been received") it
+//!   returns TRUE with 0 bytes at once.
+//! - With ReadIntervalTimeout 100 ms and a total timeout of 5 s, a read
+//!   for more than arrives returns what arrived once 100 ms passed after
+//!   the last byte, well before the total.
+//! - ClearCommError's COMSTAT counts the bytes waiting (cbInQue) and
+//!   reports no error; PurgeComm(PURGE_RXCLEAR) empties the input.
+//! - EscapeCommFunction CLRDTR, SETDTR, CLRRTS, SETRTS succeed;
+//!   GetCommModemStatus succeeds (its lines are the far end's, printed).
+//! - SetCommMask(EV_RXCHAR) reads back with GetCommMask, and
+//!   WaitCommEvent returns EV_RXCHAR once a byte arrives.
+//! - Closed, the port opens again.
+//!
+//! Prints `serial_test: ok` and exits with 0, or prints `serial_test:
+//! check N got X (line L)` and exits with N.
+
+#![no_std]
+#![no_main]
+
+use core::ffi::c_void;
+use core::ptr::null_mut;
+
+use ntrt as _;
+
+const NAME: &str = "serial_test";
+
+type Handle = *mut c_void;
+type Bool = i32;
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> Handle;
+    fn WriteFile(h: Handle, buf: *const u8, len: u32, written: *mut u32, ov: usize) -> Bool;
+    fn ReadFile(h: Handle, buf: *mut u8, len: u32, read: *mut u32, ov: usize) -> Bool;
+    fn ExitProcess(code: u32) -> !;
+    fn GetLastError() -> u32;
+    fn SetLastError(e: u32);
+    fn GetCommandLineW() -> *const u16;
+    fn GetTickCount64() -> u64;
+    fn Sleep(ms: u32);
+    fn CloseHandle(h: Handle) -> Bool;
+    fn GetFileType(h: Handle) -> u32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut c_void,
+        disposition: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+    fn SetupComm(h: Handle, in_queue: u32, out_queue: u32) -> Bool;
+    fn GetCommState(h: Handle, dcb: *mut Dcb) -> Bool;
+    fn SetCommState(h: Handle, dcb: *const Dcb) -> Bool;
+    fn GetCommTimeouts(h: Handle, t: *mut [u32; 5]) -> Bool;
+    fn SetCommTimeouts(h: Handle, t: *const [u32; 5]) -> Bool;
+    fn PurgeComm(h: Handle, flags: u32) -> Bool;
+    fn ClearCommError(h: Handle, errors: *mut u32, stat: *mut [u32; 3]) -> Bool;
+    fn EscapeCommFunction(h: Handle, function: u32) -> Bool;
+    fn GetCommModemStatus(h: Handle, status: *mut u32) -> Bool;
+    fn SetCommMask(h: Handle, mask: u32) -> Bool;
+    fn GetCommMask(h: Handle, mask: *mut u32) -> Bool;
+    fn WaitCommEvent(h: Handle, mask: *mut u32, ov: usize) -> Bool;
+}
+
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(key: usize, sub: *const u16, options: u32, sam: u32, out: *mut usize) -> u32;
+    fn RegEnumValueW(
+        key: usize,
+        index: u32,
+        name: *mut u16,
+        name_len: *mut u32,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        data_len: *mut u32,
+    ) -> u32;
+    fn RegCloseKey(key: usize) -> u32;
+}
+
+/// DCB (winbase.h): 28 bytes; `flags` holds the bit fields (fBinary bit
+/// 0, fParity 1, fOutxCtsFlow 2, fOutxDsrFlow 3, fDtrControl 4-5,
+/// fDsrSensitivity 6, fTXContinueOnXoff 7, fOutX 8, fInX 9, fErrorChar
+/// 10, fNull 11, fRtsControl 12-13, fAbortOnError 14).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Dcb {
+    length: u32,
+    baud: u32,
+    flags: u32,
+    reserved: u16,
+    xon_lim: u16,
+    xoff_lim: u16,
+    byte_size: u8,
+    parity: u8,
+    stop_bits: u8,
+    xon_char: u8,
+    xoff_char: u8,
+    error_char: u8,
+    eof_char: u8,
+    evt_char: u8,
+    reserved1: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<Dcb>() == 28);
+
+impl Dcb {
+    fn field(&self, shift: u32, bits: u32) -> u32 {
+        (self.flags >> shift) & ((1 << bits) - 1)
+    }
+}
+
+const HKEY_LOCAL_MACHINE: usize = 0x8000_0002u32 as i32 as isize as usize;
+const KEY_READ: u32 = 0x2_0019;
+const REG_SZ: u32 = 1;
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const OPEN_EXISTING: u32 = 3;
+const INVALID_HANDLE_VALUE: Handle = usize::MAX as Handle;
+const FILE_TYPE_CHAR: u32 = 2;
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+
+const NOPARITY: u8 = 0;
+const EVENPARITY: u8 = 2;
+const ONESTOPBIT: u8 = 0;
+const TWOSTOPBITS: u8 = 2;
+const DTR_CONTROL_ENABLE: u32 = 1;
+const RTS_CONTROL_ENABLE: u32 = 1;
+
+const PURGE_TXCLEAR: u32 = 4;
+const PURGE_RXCLEAR: u32 = 8;
+const SETRTS: u32 = 3;
+const CLRRTS: u32 = 4;
+const SETDTR: u32 = 5;
+const CLRDTR: u32 = 6;
+const EV_RXCHAR: u32 = 1;
+const MAXDWORD: u32 = u32::MAX;
+
+fn print(text: &[u8]) {
+    let mut written = 0;
+    // SAFETY: valid arguments.
+    unsafe {
+        WriteFile(GetStdHandle(-11i32 as u32), text.as_ptr(), text.len() as u32, &mut written, 0)
+    };
+}
+
+struct Line {
+    buf: [u8; 240],
+    n: usize,
+}
+
+impl Line {
+    fn new() -> Self {
+        Self { buf: [0; 240], n: 0 }
+    }
+
+    fn s(mut self, s: &[u8]) -> Self {
+        for &b in s {
+            if self.n < self.buf.len() {
+                self.buf[self.n] = b;
+                self.n += 1;
+            }
+        }
+        self
+    }
+
+    /// UTF-16 text (ASCII shown, anything else as `?`).
+    fn w(self, s: &[u16]) -> Self {
+        let mut line = self;
+        for &c in s {
+            line = line.s(&[if c < 0x80 { c as u8 } else { b'?' }]);
+        }
+        line
+    }
+
+    /// Bytes, the unprintable ones as `\xNN`.
+    fn bytes(self, s: &[u8]) -> Self {
+        let mut line = self;
+        for &b in s {
+            if (0x20..0x7f).contains(&b) {
+                line = line.s(&[b]);
+            } else {
+                let hex = b"0123456789abcdef";
+                line = line.s(&[b'\\', b'x', hex[usize::from(b >> 4)], hex[usize::from(b & 15)]]);
+            }
+        }
+        line
+    }
+
+    fn dec(self, v: u64) -> Self {
+        let mut d = [0u8; 20];
+        let mut i = d.len();
+        let mut v = v;
+        loop {
+            i -= 1;
+            d[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        self.s(&d[i..])
+    }
+
+    fn hex(self, v: u64) -> Self {
+        let mut d = [0u8; 18];
+        d[0] = b'0';
+        d[1] = b'x';
+        for i in 0..16 {
+            d[2 + i] = b"0123456789abcdef"[((v >> (60 - 4 * i)) & 0xf) as usize];
+        }
+        self.s(&d)
+    }
+
+    fn print(self) {
+        let line = self.s(b"\r\n");
+        print(&line.buf[..line.n]);
+    }
+}
+
+/// An `info` line: what the machine answered, for the record.
+fn info() -> Line {
+    Line::new().s(NAME.as_bytes()).s(b": info ")
+}
+
+struct Checks(u32);
+
+impl Checks {
+    #[track_caller]
+    fn ok(&mut self, cond: bool, got: u64) -> Result<(), u32> {
+        self.0 += 1;
+        if cond {
+            return Ok(());
+        }
+        Line::new()
+            .s(NAME.as_bytes())
+            .s(b": check ")
+            .dec(u64::from(self.0))
+            .s(b" got ")
+            .hex(got)
+            .s(b" (line ")
+            .dec(u64::from(core::panic::Location::caller().line()))
+            .s(b")")
+            .print();
+        Err(self.0)
+    }
+
+    #[track_caller]
+    fn eq(&mut self, got: u64, want: u64) -> Result<(), u32> {
+        self.ok(got == want, got)
+    }
+
+    /// A call that returned TRUE (else the last error is the value).
+    #[track_caller]
+    fn call(&mut self, r: Bool) -> Result<(), u32> {
+        // SAFETY: plain call.
+        let e = unsafe { GetLastError() };
+        self.ok(r != 0, u64::from(e))
+    }
+
+    /// A call that returned `ret` (0: failed) with last error `error`.
+    #[track_caller]
+    fn fails(&mut self, ret: u64, error: u32) -> Result<(), u32> {
+        // SAFETY: plain call.
+        let e = unsafe { GetLastError() };
+        self.ok(ret == 0 && e == error, if ret == 0 { u64::from(e) } else { ret })
+    }
+}
+
+/// An ASCII string as NUL-terminated UTF-16.
+fn w(s: &[u8]) -> [u16; 64] {
+    let mut out = [0u16; 64];
+    for (o, &b) in out.iter_mut().zip(s) {
+        *o = u16::from(b);
+    }
+    out
+}
+
+/// The command line's words after the program's own (at most 4, each at
+/// most 31 characters).
+struct Args {
+    words: [[u8; 32]; 4],
+    lens: [usize; 4],
+    count: usize,
+}
+
+impl Args {
+    fn get() -> Args {
+        let mut args = Args { words: [[0; 32]; 4], lens: [0; 4], count: 0 };
+        // SAFETY: the process's command line, NUL-terminated.
+        let line = unsafe {
+            let p = GetCommandLineW();
+            let mut n = 0;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            core::slice::from_raw_parts(p, n)
+        };
+        let mut word = 0usize;
+        let mut in_word = false;
+        let mut quoted = false;
+        for &c in line {
+            let separator = !quoted && (c == u16::from(b' ') || c == u16::from(b'\t'));
+            if c == u16::from(b'"') {
+                quoted = !quoted;
+                continue;
+            }
+            if separator {
+                if in_word {
+                    word += 1;
+                    in_word = false;
+                }
+                continue;
+            }
+            in_word = true;
+            // Word 0 is the program.
+            if (1..=4).contains(&word) && args.lens[word - 1] < 31 {
+                args.words[word - 1][args.lens[word - 1]] = c as u8;
+                args.lens[word - 1] += 1;
+                args.count = args.count.max(word);
+            }
+        }
+        args
+    }
+
+    fn word(&self, i: usize) -> &[u8] {
+        &self.words[i][..self.lens[i]]
+    }
+}
+
+/// The port to open (`COMn`) and whether it is wired to itself.
+fn port_and_mode() -> ([u8; 32], usize, bool) {
+    let args = Args::get();
+    let (mut port, mut len, mut loopback) = ([0u8; 32], 0, false);
+    port[..4].copy_from_slice(b"COM2");
+    len = len.max(4);
+    for i in 0..args.count {
+        let word = args.word(i);
+        if word.eq_ignore_ascii_case(b"loopback") {
+            loopback = true;
+        } else if !word.is_empty() {
+            port = [0; 32];
+            port[..word.len()].copy_from_slice(word);
+            len = word.len();
+        }
+    }
+    (port, len, loopback)
+}
+
+/// `\\.\` followed by `name`, NUL-terminated.
+fn device_path(name: &[u8]) -> [u16; 64] {
+    let mut path = [0u8; 40];
+    path[..4].copy_from_slice(b"\\\\.\\");
+    let n = name.len().min(path.len() - 5);
+    path[4..4 + n].copy_from_slice(&name[..n]);
+    w(&path[..4 + n])
+}
+
+fn open(name: &[u8]) -> Handle {
+    let path = device_path(name);
+    // SAFETY: a NUL-terminated path; no template.
+    unsafe {
+        SetLastError(0);
+        CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            null_mut(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    }
+}
+
+/// SERIALCOMM's values: each printed; whether one names `port`.
+fn list_ports(c: &mut Checks, port: &[u8]) -> Result<(), u32> {
+    let path = w(b"HARDWARE\\DEVICEMAP\\SERIALCOMM");
+    let mut key = 0usize;
+    // SAFETY: a NUL-terminated name and an output.
+    let r = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) };
+    if r != 0 {
+        Line::new()
+            .s(NAME.as_bytes())
+            .s(b": HKLM\\HARDWARE\\DEVICEMAP\\SERIALCOMM cannot be opened: the machine has no serial port")
+            .print();
+    }
+    c.eq(u64::from(r), 0)?;
+    let mut found = false;
+    let mut index = 0;
+    loop {
+        let (mut name, mut data) = ([0u16; 128], [0u8; 128]);
+        let (mut name_len, mut data_len, mut kind) = (name.len() as u32, data.len() as u32, 0u32);
+        // SAFETY: buffers of the lengths given.
+        let r = unsafe {
+            RegEnumValueW(
+                key,
+                index,
+                name.as_mut_ptr(),
+                &mut name_len,
+                null_mut(),
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        if r != 0 {
+            // ERROR_NO_MORE_ITEMS
+            c.eq(u64::from(r), 259)?;
+            break;
+        }
+        c.eq(u64::from(kind), u64::from(REG_SZ))?;
+        // The data: UTF-16 with its NUL.
+        let units = (data_len as usize / 2).min(64);
+        let mut text = [0u16; 64];
+        for (i, t) in text.iter_mut().enumerate().take(units) {
+            *t = u16::from_le_bytes([data[2 * i], data[2 * i + 1]]);
+        }
+        let text_len = text[..units].iter().position(|&u| u == 0).unwrap_or(units);
+        info()
+            .s(b"SERIALCOMM ")
+            .w(&name[..name_len as usize])
+            .s(b" = ")
+            .w(&text[..text_len])
+            .print();
+        if text_len == port.len()
+            && text[..text_len]
+                .iter()
+                .zip(port)
+                .all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b))
+        {
+            found = true;
+        }
+        index += 1;
+    }
+    // SAFETY: the key opened above.
+    unsafe { RegCloseKey(key) };
+    if !found {
+        Line::new().s(NAME.as_bytes()).s(b": ").bytes(port).s(b" is not in SERIALCOMM").print();
+    }
+    c.ok(found, u64::from(index))
+}
+
+fn get_state(c: &mut Checks, h: Handle) -> Result<Dcb, u32> {
+    // SAFETY: zeroes are a valid DCB.
+    let mut dcb: Dcb = unsafe { core::mem::zeroed() };
+    dcb.length = 28;
+    // SAFETY: a DCB to fill.
+    c.call(unsafe { GetCommState(h, &mut dcb) })?;
+    Ok(dcb)
+}
+
+fn print_state(what: &[u8], d: &Dcb) {
+    info()
+        .s(what)
+        .s(b" baud ")
+        .dec(u64::from(d.baud))
+        .s(b" bits ")
+        .dec(u64::from(d.byte_size))
+        .s(b" parity ")
+        .dec(u64::from(d.parity))
+        .s(b" stop ")
+        .dec(u64::from(d.stop_bits))
+        .s(b" flags ")
+        .hex(u64::from(d.flags))
+        .s(b" xon/xoff limits ")
+        .dec(u64::from(d.xon_lim))
+        .s(b"/")
+        .dec(u64::from(d.xoff_lim))
+        .print();
+}
+
+fn set_timeouts(c: &mut Checks, h: Handle, t: [u32; 5]) -> Result<(), u32> {
+    // SAFETY: a COMMTIMEOUTS.
+    c.call(unsafe { SetCommTimeouts(h, &t) })
+}
+
+fn write(c: &mut Checks, h: Handle, data: &[u8]) -> Result<(), u32> {
+    let mut written = 0;
+    // SAFETY: the bytes and an output.
+    c.call(unsafe { WriteFile(h, data.as_ptr(), data.len() as u32, &mut written, 0) })?;
+    c.eq(u64::from(written), data.len() as u64)
+}
+
+/// ReadFile of up to `buf.len()` bytes: how many came and the
+/// milliseconds it took.
+fn read(c: &mut Checks, h: Handle, buf: &mut [u8]) -> Result<(usize, u64), u32> {
+    let mut got = 0;
+    // SAFETY: plain call.
+    let start = unsafe { GetTickCount64() };
+    // SAFETY: the buffer and an output.
+    c.call(unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut got, 0) })?;
+    // SAFETY: plain call.
+    let took = unsafe { GetTickCount64() } - start;
+    Ok((got as usize, took))
+}
+
+/// What the far end answers to `line`: the peer's upper case, or the
+/// line itself over a loopback.
+fn answer_to(line: &[u8], loopback: bool, out: &mut [u8; 64]) -> usize {
+    for (o, &b) in out.iter_mut().zip(line) {
+        *o = if loopback { b } else { b.to_ascii_uppercase() };
+    }
+    line.len()
+}
+
+/// Writes `line` and reads its answer whole (the timeouts in force allow
+/// for it).
+fn round_trip(c: &mut Checks, h: Handle, line: &[u8], loopback: bool) -> Result<(), u32> {
+    write(c, h, line)?;
+    let mut want = [0u8; 64];
+    let n = answer_to(line, loopback, &mut want);
+    let mut got = [0u8; 64];
+    let (count, took) = read(c, h, &mut got[..n])?;
+    info().s(b"answer ").bytes(&got[..count]).s(b" in ").dec(took).s(b" ms").print();
+    c.eq(count as u64, n as u64)?;
+    c.ok(got[..n] == want[..n], u64::from(got[0]))
+}
+
+/// ClearCommError until `want` bytes wait (at most 5 s): the errors and
+/// the COMSTAT.
+fn wait_in_queue(c: &mut Checks, h: Handle, want: u32) -> Result<(u32, [u32; 3]), u32> {
+    // SAFETY: plain call.
+    let start = unsafe { GetTickCount64() };
+    loop {
+        let (mut errors, mut stat) = (0u32, [0u32; 3]);
+        // SAFETY: outputs.
+        c.call(unsafe { ClearCommError(h, &mut errors, &mut stat) })?;
+        // SAFETY: plain calls.
+        if stat[1] >= want || unsafe { GetTickCount64() } - start > 5000 {
+            return Ok((errors, stat));
+        }
+        // SAFETY: plain call.
+        unsafe { Sleep(10) };
+    }
+}
+
+fn run() -> Result<(), u32> {
+    let mut c = Checks(0);
+    let (port_buf, port_len, loopback) = port_and_mode();
+    let port = &port_buf[..port_len];
+    info()
+        .s(b"port ")
+        .bytes(port)
+        .s(if loopback { b" (loopback)" } else { b" (xtask's peer: answers in upper case)" })
+        .print();
+
+    list_ports(&mut c, port)?;
+
+    // No such port.
+    let h = open(b"COM99");
+    c.fails(if h == INVALID_HANDLE_VALUE { 0 } else { 1 }, ERROR_FILE_NOT_FOUND)?;
+
+    let h = open(port);
+    c.ok(h != INVALID_HANDLE_VALUE, u64::from(unsafe { GetLastError() }))?;
+    // Exclusive: a second open is refused while it is open.
+    let second = open(port);
+    c.fails(if second == INVALID_HANDLE_VALUE { 0 } else { 1 }, ERROR_ACCESS_DENIED)?;
+    // SAFETY: plain call.
+    c.eq(u64::from(unsafe { GetFileType(h) }), u64::from(FILE_TYPE_CHAR))?;
+
+    // SAFETY: plain call.
+    c.call(unsafe { SetupComm(h, 4096, 4096) })?;
+    let initial = get_state(&mut c, h)?;
+    print_state(b"after open:", &initial);
+
+    // 9600 7E2, read back.
+    let mut dcb = initial;
+    dcb.length = 28;
+    dcb.baud = 9600;
+    dcb.byte_size = 7;
+    dcb.parity = EVENPARITY;
+    dcb.stop_bits = TWOSTOPBITS;
+    // SAFETY: a DCB.
+    c.call(unsafe { SetCommState(h, &dcb) })?;
+    let back = get_state(&mut c, h)?;
+    print_state(b"set 9600 7E2:", &back);
+    c.eq(u64::from(back.baud), 9600)?;
+    c.eq(u64::from(back.byte_size), 7)?;
+    c.eq(u64::from(back.parity), u64::from(EVENPARITY))?;
+    c.eq(u64::from(back.stop_bits), u64::from(TWOSTOPBITS))?;
+
+    // 115200 8N1, DTR and RTS on, no flow control: what the rest uses.
+    dcb.baud = 115_200;
+    dcb.byte_size = 8;
+    dcb.parity = NOPARITY;
+    dcb.stop_bits = ONESTOPBIT;
+    // fBinary, fDtrControl ENABLE, fRtsControl ENABLE; no CTS/DSR flow,
+    // no XON/XOFF, no DSR sensitivity, no error or NUL handling.
+    dcb.flags = 1 | DTR_CONTROL_ENABLE << 4 | RTS_CONTROL_ENABLE << 12;
+    // SAFETY: a DCB.
+    c.call(unsafe { SetCommState(h, &dcb) })?;
+    let back = get_state(&mut c, h)?;
+    print_state(b"set 115200 8N1:", &back);
+    c.eq(u64::from(back.baud), 115_200)?;
+    c.eq(u64::from(back.byte_size), 8)?;
+    c.eq(u64::from(back.parity), u64::from(NOPARITY))?;
+    c.eq(u64::from(back.stop_bits), u64::from(ONESTOPBIT))?;
+    c.eq(u64::from(back.field(0, 1)), 1)?; // fBinary
+    c.eq(u64::from(back.field(2, 1)), 0)?; // fOutxCtsFlow
+    c.eq(u64::from(back.field(3, 1)), 0)?; // fOutxDsrFlow
+    c.eq(u64::from(back.field(4, 2)), u64::from(DTR_CONTROL_ENABLE))?;
+    c.eq(u64::from(back.field(8, 1)), 0)?; // fOutX
+    c.eq(u64::from(back.field(9, 1)), 0)?; // fInX
+    c.eq(u64::from(back.field(12, 2)), u64::from(RTS_CONTROL_ENABLE))?;
+
+    // Timeouts: a read waits at most 5 s in all, a write as long.
+    let t = [0, 0, 5000, 0, 5000];
+    set_timeouts(&mut c, h, t)?;
+    let mut back = [0u32; 5];
+    // SAFETY: a COMMTIMEOUTS to fill.
+    c.call(unsafe { GetCommTimeouts(h, &mut back) })?;
+    c.ok(back == t, u64::from(back[2]))?;
+
+    // SAFETY: plain call.
+    c.call(unsafe { PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR) })?;
+
+    // Both directions.
+    round_trip(&mut c, h, b"gala serial ping\n", loopback)?;
+
+    // Nothing to read: the total timeout passes, TRUE with 0 bytes.
+    set_timeouts(&mut c, h, [0, 0, 200, 0, 5000])?;
+    let mut buf = [0u8; 64];
+    let (n, took) = read(&mut c, h, &mut buf[..8])?;
+    info()
+        .s(b"empty read with a 200 ms timeout: ")
+        .dec(n as u64)
+        .s(b" bytes in ")
+        .dec(took)
+        .s(b" ms")
+        .print();
+    c.eq(n as u64, 0)?;
+    c.ok((180..3000).contains(&took), took)?;
+
+    // MAXDWORD, 0, 0: at once with what is there (nothing).
+    set_timeouts(&mut c, h, [MAXDWORD, 0, 0, 0, 5000])?;
+    let (n, took) = read(&mut c, h, &mut buf[..8])?;
+    info()
+        .s(b"read that returns at once: ")
+        .dec(n as u64)
+        .s(b" bytes in ")
+        .dec(took)
+        .s(b" ms")
+        .print();
+    c.eq(n as u64, 0)?;
+    c.ok(took < 100, took)?;
+
+    // The interval timeout: a read for 64 bytes ends 100 ms after the
+    // last of the 4 that come, not at the 5 s total.
+    set_timeouts(&mut c, h, [100, 0, 5000, 0, 5000])?;
+    write(&mut c, h, b"abc\n")?;
+    let (n, took) = read(&mut c, h, &mut buf)?;
+    info()
+        .s(b"read with a 100 ms interval: ")
+        .bytes(&buf[..n])
+        .s(b" in ")
+        .dec(took)
+        .s(b" ms")
+        .print();
+    let mut want = [0u8; 64];
+    let len = answer_to(b"abc\n", loopback, &mut want);
+    c.eq(n as u64, len as u64)?;
+    c.ok(buf[..len] == want[..len], u64::from(buf[0]))?;
+    c.ok(took < 4000, took)?;
+
+    // What waits, then purged.
+    set_timeouts(&mut c, h, [0, 0, 5000, 0, 5000])?;
+    write(&mut c, h, b"hello\n")?;
+    let (errors, stat) = wait_in_queue(&mut c, h, 6)?;
+    info()
+        .s(b"ClearCommError: errors ")
+        .hex(u64::from(errors))
+        .s(b" flags ")
+        .hex(u64::from(stat[0]))
+        .s(b" in ")
+        .dec(u64::from(stat[1]))
+        .s(b" out ")
+        .dec(u64::from(stat[2]))
+        .print();
+    c.eq(u64::from(errors), 0)?;
+    c.eq(u64::from(stat[1]), 6)?;
+    // SAFETY: plain call.
+    c.call(unsafe { PurgeComm(h, PURGE_RXCLEAR) })?;
+    let (mut errors, mut stat) = (0u32, [0u32; 3]);
+    // SAFETY: outputs.
+    c.call(unsafe { ClearCommError(h, &mut errors, &mut stat) })?;
+    c.eq(u64::from(stat[1]), 0)?;
+
+    // The control lines.
+    for f in [CLRDTR, SETDTR, CLRRTS, SETRTS] {
+        // SAFETY: plain call.
+        c.call(unsafe { EscapeCommFunction(h, f) })?;
+    }
+    let mut modem = 0;
+    // SAFETY: an output.
+    c.call(unsafe { GetCommModemStatus(h, &mut modem) })?;
+    info().s(b"modem status ").hex(u64::from(modem)).print();
+
+    // WaitCommEvent for a received byte.
+    // SAFETY: plain calls and outputs.
+    unsafe {
+        c.call(SetCommMask(h, EV_RXCHAR))?;
+        let mut mask = 0;
+        c.call(GetCommMask(h, &mut mask))?;
+        c.eq(u64::from(mask), u64::from(EV_RXCHAR))?;
+    }
+    write(&mut c, h, b"w\n")?;
+    let mut events = 0;
+    // SAFETY: an output; synchronous.
+    c.call(unsafe { WaitCommEvent(h, &mut events, 0) })?;
+    info().s(b"WaitCommEvent: ").hex(u64::from(events)).print();
+    c.ok(events & EV_RXCHAR != 0, u64::from(events))?;
+    let (n, _) = read(&mut c, h, &mut buf[..2])?;
+    let len = answer_to(b"w\n", loopback, &mut want);
+    c.eq(n as u64, len as u64)?;
+    c.ok(buf[..len] == want[..len], u64::from(buf[0]))?;
+
+    // Closed, it opens again.
+    // SAFETY: the handle opened above.
+    c.call(unsafe { CloseHandle(h) })?;
+    let h = open(port);
+    c.ok(h != INVALID_HANDLE_VALUE, u64::from(unsafe { GetLastError() }))?;
+    // SAFETY: the handle just opened.
+    c.call(unsafe { CloseHandle(h) })?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mainCRTStartup() -> ! {
+    let code = match run() {
+        Ok(()) => {
+            Line::new().s(NAME.as_bytes()).s(b": ok").print();
+            0
+        }
+        Err(n) => n,
+    };
+    // SAFETY: ends the process.
+    unsafe { ExitProcess(code) }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    // SAFETY: ends the process.
+    unsafe { ExitProcess(0xc000_0409) }
+}

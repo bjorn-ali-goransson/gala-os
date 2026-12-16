@@ -41,6 +41,7 @@ mod gaps;
 mod linux;
 mod pkg;
 mod setup;
+mod wlan;
 
 use core::ffi::c_void;
 use gala::commands::{Error, Id, Parsed};
@@ -1368,6 +1369,12 @@ fn run_args(a: &Args) -> u32 {
         }
         Id::Tray => list_tray(),
         Id::TrayClick => tray_click(a, &p),
+        Id::WifiStatus
+        | Id::WifiScan
+        | Id::WifiConnect
+        | Id::WifiDisconnect
+        | Id::WifiForget
+        | Id::WifiAgent => wlan::run(a, &p),
         Id::Ps => ps(p.has("copy")),
         Id::Stats => stats(p.has("copy")),
         Id::Kill => kill(a, &p),

@@ -55,7 +55,7 @@ pub mod x64_guest {
 }
 /// Whether a process of a PE machine runs on this architecture.
 pub use crate::arch::{USER_HW_RANDOM, runs_machine};
-pub use crate::disk::{DiskError, SECTOR as DISK_SECTOR};
+pub use crate::disk::{DiskError, MAX_DISKS, SECTOR as DISK_SECTOR};
 #[cfg(feature = "hosted")]
 pub use crate::hosted::memory::{SharedPage, SharedUserSpace, SpaceLock, UserSpace};
 pub use crate::mm::PAGE_SIZE;
@@ -296,12 +296,14 @@ pub trait Entropy {
     fn fill_entropy(buf: &mut [u8]) -> bool;
 }
 
-/// The machine's disk, in 512-byte sectors (none: 0 sectors).
+/// The machine's disks, numbered from 0, each in 512-byte sectors (a disk
+/// that is not there: 0 sectors, OutOfRange).
 pub trait Storage {
-    fn disk_sectors() -> u64;
-    fn disk_read(first: u64, buf: &mut [u8]) -> Result<(), DiskError>;
-    fn disk_write(first: u64, data: &[u8]) -> Result<(), DiskError>;
-    fn disk_flush() -> Result<(), DiskError>;
+    fn disk_count() -> usize;
+    fn disk_sectors(disk: usize) -> u64;
+    fn disk_read(disk: usize, first: u64, buf: &mut [u8]) -> Result<(), DiskError>;
+    fn disk_write(disk: usize, first: u64, data: &[u8]) -> Result<(), DiskError>;
+    fn disk_flush(disk: usize) -> Result<(), DiskError>;
 }
 
 /// The screen the desktop draws on (none: no windows): the bootloader's
@@ -365,6 +367,47 @@ pub trait Firmware {
     }
     /// Restarts the machine: it does not return where `restart_offered`.
     fn restart() {}
+    /// Whether the firmware's variables (UEFI's runtime services) can be
+    /// read and written. None by default: a BIOS machine, gala-um and the
+    /// browser have none, which the NT layer answers as Windows does on a
+    /// BIOS machine (STATUS_NOT_IMPLEMENTED).
+    fn firmware_variables() -> bool {
+        false
+    }
+    /// GetVariable(name, guid) into `data`: the EFI_STATUS, the variable's
+    /// size (its whole size on EFI_BUFFER_TOO_SMALL) and its attributes.
+    fn get_variable(_name: &[u16], _guid: &[u8; 16], _data: &mut [u8]) -> (u64, usize, u32) {
+        (crate::boot::efi::status::UNSUPPORTED, 0, 0)
+    }
+    /// SetVariable(name, guid, attributes, data) (no data: deletes it):
+    /// the EFI_STATUS.
+    fn set_variable(_name: &[u16], _guid: &[u8; 16], _attributes: u32, _data: &[u8]) -> u64 {
+        crate::boot::efi::status::UNSUPPORTED
+    }
+}
+
+/// The machine's serial ports beyond the kernel's log (nt::serial): each
+/// a 16550's eight registers. None by default (gala-um, the browser);
+/// the kernel's are x86-64's legacy ports (`arch::uart`).
+pub trait SerialPorts {
+    /// How many ports there may be (each is probed).
+    fn uart_count() -> usize {
+        0
+    }
+    /// Port `index`'s I/O base, DOS name (`COM2`) and ISA interrupt.
+    fn uart_describe(_index: usize) -> Option<(u16, &'static str, u8)> {
+        None
+    }
+    /// Whether a UART answers at port `index`.
+    fn uart_probe(_index: usize) -> bool {
+        false
+    }
+    /// Reads register `reg` (0-7) of port `index`.
+    fn uart_read(_index: usize, _reg: u8) -> u8 {
+        0
+    }
+    /// Writes register `reg` (0-7) of port `index`.
+    fn uart_write(_index: usize, _reg: u8, _value: u8) {}
 }
 
 /// HTTP the host carries (nt::hosthttp): the browser's fetch. Not
@@ -635,7 +678,7 @@ pub fn fill_entropy(buf: &mut [u8]) -> bool {
     <P as Entropy>::fill_entropy(buf)
 }
 
-/// The disk's traffic since boot, (bytes read, bytes written), and whether
+/// The disks' traffic since boot, (bytes read, bytes written), and whether
 /// the machine has a disk: the task manager's Performance view.
 #[inline]
 pub fn disk_traffic() -> (u64, u64, bool) {
@@ -647,28 +690,32 @@ pub fn disk_traffic() -> (u64, u64, bool) {
     )
 }
 
-/// The disk's bus (STORAGE_BUS_TYPE) and model, as its driver found them
-/// (None: no disk the kernel drives, as in gala-um).
+/// Disk `disk`'s bus (STORAGE_BUS_TYPE) and model, as its driver found
+/// them (None: no such disk the kernel drives, as in gala-um).
 #[inline]
-pub fn disk_identity() -> Option<(u32, crate::disk::hw::Text<40>)> {
-    crate::disk::identity()
+pub fn disk_identity(disk: usize) -> Option<(u32, crate::disk::hw::Text<40>)> {
+    crate::disk::identity(disk)
 }
 
 #[inline]
-pub fn disk_sectors() -> u64 {
-    <P as Storage>::disk_sectors()
+pub fn disk_count() -> usize {
+    <P as Storage>::disk_count()
 }
 #[inline]
-pub fn disk_read(first: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-    <P as Storage>::disk_read(first, buf)
+pub fn disk_sectors(disk: usize) -> u64 {
+    <P as Storage>::disk_sectors(disk)
 }
 #[inline]
-pub fn disk_write(first: u64, data: &[u8]) -> Result<(), DiskError> {
-    <P as Storage>::disk_write(first, data)
+pub fn disk_read(disk: usize, first: u64, buf: &mut [u8]) -> Result<(), DiskError> {
+    <P as Storage>::disk_read(disk, first, buf)
 }
 #[inline]
-pub fn disk_flush() -> Result<(), DiskError> {
-    <P as Storage>::disk_flush()
+pub fn disk_write(disk: usize, first: u64, data: &[u8]) -> Result<(), DiskError> {
+    <P as Storage>::disk_write(disk, first, data)
+}
+#[inline]
+pub fn disk_flush(disk: usize) -> Result<(), DiskError> {
+    <P as Storage>::disk_flush(disk)
 }
 
 #[inline]
@@ -715,6 +762,39 @@ pub fn restart_offered() -> bool {
 #[inline]
 pub fn restart() {
     <P as Firmware>::restart()
+}
+#[inline]
+pub fn firmware_variables() -> bool {
+    <P as Firmware>::firmware_variables()
+}
+#[inline]
+pub fn get_variable(name: &[u16], guid: &[u8; 16], data: &mut [u8]) -> (u64, usize, u32) {
+    <P as Firmware>::get_variable(name, guid, data)
+}
+#[inline]
+pub fn set_variable(name: &[u16], guid: &[u8; 16], attributes: u32, data: &[u8]) -> u64 {
+    <P as Firmware>::set_variable(name, guid, attributes, data)
+}
+
+#[inline]
+pub fn uart_count() -> usize {
+    <P as SerialPorts>::uart_count()
+}
+#[inline]
+pub fn uart_describe(index: usize) -> Option<(u16, &'static str, u8)> {
+    <P as SerialPorts>::uart_describe(index)
+}
+#[inline]
+pub fn uart_probe(index: usize) -> bool {
+    <P as SerialPorts>::uart_probe(index)
+}
+#[inline]
+pub fn uart_read(index: usize, reg: u8) -> u8 {
+    <P as SerialPorts>::uart_read(index, reg)
+}
+#[inline]
+pub fn uart_write(index: usize, reg: u8, value: u8) {
+    <P as SerialPorts>::uart_write(index, reg, value)
 }
 
 #[inline]

@@ -50,6 +50,7 @@ pub mod scm_config;
 pub mod scm_run;
 pub mod section;
 pub mod security;
+pub mod serial;
 pub mod session;
 pub mod sharedgpu;
 pub mod stack_at;
@@ -73,6 +74,7 @@ pub mod winevent;
 pub mod winshot;
 pub mod winsta;
 pub mod winstate;
+pub mod wlan;
 pub mod wow64;
 pub mod wslfs;
 
@@ -92,6 +94,11 @@ pub fn init() {
     if let Err(e) = sharedgpu::init() {
         warn!("gpu: cannot name the shared resource device: {e:?}");
     }
+    // Without the wireless device wlanapi.dll answers that the WLAN
+    // service is not running (nt::wlan).
+    if let Err(e) = wlan::init() {
+        warn!("wlan: cannot name the wireless device: {e:?}");
+    }
     if let Err(e) = pipe::init() {
         panic!("named pipes: {e:?}");
     }
@@ -101,6 +108,9 @@ pub fn init() {
     if let Err(e) = registry::init(platform::system_time()) {
         panic!("registry: {e:?}");
     }
+    // The serial ports, listed in HARDWARE\DEVICEMAP\SERIALCOMM, so
+    // after the registry (nt::serial); a port that cannot be named says so.
+    serial::init();
     // The monitor's EDID, into the display device the seed describes:
     // written from the screen's own size, which the platform knows by
     // now, and here rather than in the boot path so that gala-um's

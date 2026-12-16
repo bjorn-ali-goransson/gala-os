@@ -392,6 +392,62 @@ pub extern "system" fn GetAnycastIpAddressTable(family: u16, out: *mut *mut u8) 
     NO_ERROR
 }
 
+/// MIB_IPADDRROW's size, after MIB_IPADDRTABLE's dwNumEntries.
+const IPADDR_ROW: usize = 24;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+/// MIB_IPADDRROW's wType: a primary address; a DHCP one.
+const MIB_IPADDR_PRIMARY: u16 = 0x1;
+const MIB_IPADDR_DYNAMIC: u16 = 0x4;
+
+/// GetIpAddrTable(pIpAddrTable, pdwSize, bOrder): the interface-to-IPv4
+/// address table, a MIB_IPADDRROW per interface with an address (a card
+/// whose link is down has none: Windows lists only valid addresses).
+/// bOrder sorts the rows by address in network byte order. A null size
+/// pointer is ERROR_INVALID_PARAMETER; no buffer or too small one is
+/// ERROR_INSUFFICIENT_BUFFER with the bytes needed in *pdwSize.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetIpAddrTable(table: *mut u8, size: *mut u32, order: i32) -> u32 {
+    if size.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let (list, n) = interfaces();
+    let mut rows = [None; MOST];
+    let mut count = 0;
+    for i in list.iter().take(n).flatten().filter(|i| i.has_address()) {
+        rows[count] = Some(*i);
+        count += 1;
+    }
+    let rows = &mut rows[..count];
+    if order != 0 {
+        rows.sort_unstable_by_key(|i| i.map(|i| u32::from_be_bytes(i.ipv4)));
+    }
+    let needed = (4 + count * IPADDR_ROW) as u32;
+    // SAFETY: the caller's size.
+    let have = unsafe { *size };
+    if table.is_null() || have < needed {
+        // SAFETY: as above.
+        unsafe { *size = needed };
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    // SAFETY: the caller's buffer of `have` >= `needed` bytes.
+    let out = unsafe { core::slice::from_raw_parts_mut(table, needed as usize) };
+    out.fill(0);
+    put(out, 0, &(count as u32).to_le_bytes());
+    for (k, i) in rows.iter().flatten().enumerate() {
+        let row = &mut out[4 + k * IPADDR_ROW..4 + (k + 1) * IPADDR_ROW];
+        let mask = if i.prefix == 0 { 0 } else { u32::MAX << (32 - i.prefix.min(32)) };
+        let broadcast = u32::from_be_bytes(i.ipv4) | !mask;
+        put(row, 0, &i.ipv4);
+        put(row, 4, &i.index.to_le_bytes());
+        put(row, 8, &mask.to_be_bytes());
+        put(row, 12, &broadcast.to_be_bytes());
+        put(row, 16, &65535u32.to_le_bytes());
+        let kind = MIB_IPADDR_PRIMARY | if i.dhcp() { MIB_IPADDR_DYNAMIC } else { 0 };
+        put(row, 22, &kind.to_le_bytes());
+    }
+    NO_ERROR
+}
+
 /// FreeMibTable: tables come from the process heap.
 #[unsafe(no_mangle)]
 pub extern "system" fn FreeMibTable(table: *mut u8) {

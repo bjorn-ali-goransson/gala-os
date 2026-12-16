@@ -7,7 +7,8 @@
 //! 2; its address static or from DHCP). IPv4 only (::1 on loopback).
 //! GetAdaptersInfo (`adapters.rs`) lists the card, GetAdaptersAddresses
 //! (`addresses.rs`) every adapter; NotifyAddrChange (`notify.rs`) waits
-//! for an address change through AFD. Built for x64 and x86 (SysWOW64).
+//! for an address change through AFD; GetIpAddrTable (`tables.rs`) the
+//! older interface-to-address table. Built for x64 and x86 (SysWOW64).
 //! ICMP echo returns ERROR_NOT_SUPPORTED and is recorded in the ledger.
 //! ConvertLengthToIpv4Mask is computed.
 

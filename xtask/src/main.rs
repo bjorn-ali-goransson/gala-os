@@ -264,6 +264,9 @@ const USER_DLLS: &[Dll] = &[
     Dll { package: "psapi", file: "psapi.dll", exported_as: "testpsapi.dll" },
     // iphlpapi, secur32, winhttp: what the JDK's net.dll imports.
     Dll { package: "iphlpapi", file: "iphlpapi.dll", exported_as: "testiphlpapi.dll" },
+    // wlanapi: the Native Wifi client API over the kernel's wireless
+    // interfaces (wlan_test; ROADMAP WF layer 2).
+    Dll { package: "wlanapi", file: "wlanapi.dll", exported_as: "testwlanapi.dll" },
     Dll { package: "secur32", file: "secur32.dll", exported_as: "testsecur32.dll" },
     // gala's schannel.dll: the Schannel (TLS) package behind secur32.
     Dll { package: "schannel", file: "schannel.dll", exported_as: "testschannel.dll" },
@@ -862,11 +865,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
     ("install_to_disk", "target/install/release.tar", "gala"),
     ("install_gui", "target/install/release.tar", "gala"),
+    ("install_bios", "target/install/release.tar", "gala"),
     // An unattended install: the answer file on the boot medium (a boot
     // module, C:\gala\gala-unattend.txt), which the kernel finds.
     ("install_unattended", "target/install/release.tar", "gala"),
     ("install_unattended", "user/setup/unattend/install/gala-unattend.txt", "gala"),
     ("install_unattended_refused", "user/setup/unattend/refuse/gala-unattend.txt", "gala"),
+    ("install_second_disk", "target/install/release.tar", "gala"),
+    ("install_second_disk", "user/setup/unattend/second-disk/gala-unattend.txt", "gala"),
     // Installing into free space: by the command, and by an answer file
     // (`free-space = yes`) onto a disk with an EFI system partition.
     ("install_free_space", "target/install/release.tar", "gala"),
@@ -886,6 +892,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("partition_test", "kernel32.dll", "Windows/System32"),
     ("mbr_partition_test", "ntdll.dll", "Windows/System32"),
     ("mbr_partition_test", "kernel32.dll", "Windows/System32"),
+    ("multi_disk_test", "ntdll.dll", "Windows/System32"),
+    ("multi_disk_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "ntdll.dll", "Windows/System32"),
     ("persist_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "advapi32.dll", "Windows/System32"),
@@ -955,9 +963,29 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dhcp_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_test", "iphlpapi.dll", "Windows/System32"),
+    ("wlan_test", "ntdll.dll", "Windows/System32"),
+    ("wlan_test", "kernel32.dll", "Windows/System32"),
+    ("wlan_test", "wlanapi.dll", "Windows/System32"),
+    ("serial_test", "ntdll.dll", "Windows/System32"),
+    ("serial_test", "kernel32.dll", "Windows/System32"),
+    ("serial_test", "advapi32.dll", "Windows/System32"),
+    ("wlan_connect_test", "ntdll.dll", "Windows/System32"),
+    ("wlan_connect_test", "kernel32.dll", "Windows/System32"),
+    ("wlan_connect_test", "advapi32.dll", "Windows/System32"),
+    ("wlan_connect_test", "wlanapi.dll", "Windows/System32"),
+    // wifi_test runs `gala wifi` (C:\gala\gala.exe, which loads
+    // wlanapi at run time) and checks it through wlanapi.
+    ("wifi_cli", "ntdll.dll", "Windows/System32"),
+    ("wifi_cli", "kernel32.dll", "Windows/System32"),
+    ("wifi_cli", "wlanapi.dll", "Windows/System32"),
+    ("wifi_ui", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("wifi_ui", "user32.dll", "Windows/System32"),
     ("dhcp_link_test", "ntdll.dll", "Windows/System32"),
     ("dhcp_link_test", "kernel32.dll", "Windows/System32"),
     ("dhcp_link_test", "iphlpapi.dll", "Windows/System32"),
+    ("static_link_test", "ntdll.dll", "Windows/System32"),
+    ("static_link_test", "kernel32.dll", "Windows/System32"),
+    ("static_link_test", "iphlpapi.dll", "Windows/System32"),
     ("nic_hotplug_test", "ntdll.dll", "Windows/System32"),
     ("nic_hotplug_test", "kernel32.dll", "Windows/System32"),
     ("nic_hotplug_test", "iphlpapi.dll", "Windows/System32"),
@@ -1005,6 +1033,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("system_test", "bcryptprimitives.dll", "Windows/System32"),
     ("system_test", "bcrypt.dll", "Windows/System32"),
     ("system_test", "user/access_test/access_test.regseed", "registry"),
+    ("fwenv_test", "ntdll.dll", "Windows/System32"),
+    ("fwenv_test", "kernel32.dll", "Windows/System32"),
+    ("fwenv_test", "advapi32.dll", "Windows/System32"),
+    ("fwenv_test", "secur32.dll", "Windows/System32"),
+    ("fwenv_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("fwenv_test", "bcrypt.dll", "Windows/System32"),
     ("session_test", "ntdll.dll", "Windows/System32"),
     ("session_test", "kernel32.dll", "Windows/System32"),
     ("session_test", "advapi32.dll", "Windows/System32"),
@@ -4095,6 +4129,7 @@ const USER_PROGRAMS: &[&str] = &[
     "disk_test",
     "partition_test",
     "mbr_partition_test",
+    "multi_disk_test",
     "rtl_test",
     "gui_test",
     "paint_thread_test",
@@ -4126,6 +4161,7 @@ const USER_PROGRAMS: &[&str] = &[
     "access_test",
     "logon_test",
     "system_test",
+    "fwenv_test",
     "session_test",
     "presenter_test",
     "winsta_test",
@@ -4148,7 +4184,12 @@ const USER_PROGRAMS: &[&str] = &[
     "keyed_event_test",
     "iphlpapi_test",
     "dhcp_test",
+    "wlan_test",
+    "wlan_connect_test",
+    "wifi_test",
+    "serial_test",
     "dhcp_link_test",
+    "static_link_test",
     "nic_hotplug_test",
     "multi_nic_test",
     "afd_poll_test",
@@ -5666,6 +5707,14 @@ fn make_iso_unchecked(
     for file in ["limine-uefi-cd.bin", "limine-bios-cd.bin", "limine-bios.sys"] {
         copy(&limine.join(file), &boot.join("limine").join(file))?;
     }
+    // What boots a disk `gala setup` installs on a BIOS machine (x86-64
+    // only): Limine's first and second stages, which its `bios-install`
+    // carries built in, as a file of the release (`limine_bios_hdd`).
+    if !aarch64_image(name) {
+        let dest = boot.join("limine").join(LIMINE_BIOS_HDD);
+        fs::write(&dest, limine_bios_hdd(&limine)?)
+            .map_err(|e| format!("writing {dest:?}: {e}"))?;
+    }
     // aarch64's event stream: a host file the kernel writes through
     // semihosting (`arch::aarch64::debugcon`). The image says only that
     // a semihosting host takes it (`events_host`); the run names the file
@@ -5852,6 +5901,41 @@ fn tree_files(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result {
         }
     }
     Ok(())
+}
+
+/// Limine's BIOS boot code for a hard disk in a release's
+/// `boot/limine/` (`setup::install::BIOS_CODE`, which `gala setup` writes
+/// on a BIOS machine): the first stage (one sector) and the second.
+const LIMINE_BIOS_HDD: &str = "limine-bios-hdd.bin";
+
+/// The bytes of Limine's `limine-bios-hdd.bin`: the binary release ships
+/// it only as the C array its `bios-install` is built with
+/// (`limine-bios-hdd.h`, `binary_limine_hdd_bin_data`), read here.
+fn limine_bios_hdd(limine: &Path) -> Result<Vec<u8>> {
+    let path = limine.join("limine-bios-hdd.h");
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
+    parse_c_bytes(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The bytes of the one `uint8_t name[] = { 0x.., ... };` array in `text`.
+fn parse_c_bytes(text: &str) -> Result<Vec<u8>> {
+    let body = text
+        .split_once('{')
+        .and_then(|(_, rest)| rest.split_once('}'))
+        .map(|(body, _)| body)
+        .ok_or("no array")?;
+    let mut bytes = Vec::new();
+    for item in body.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let hex = item.strip_prefix("0x").ok_or_else(|| format!("not a hex byte: {item:?}"))?;
+        bytes.push(u8::from_str_radix(hex, 16).map_err(|e| format!("{item:?}: {e}"))?);
+    }
+    if bytes.len() <= 512 || bytes[510..512] != [0x55, 0xaa] {
+        return Err(format!(
+            "{} bytes and no boot sector: not Limine's BIOS boot code",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Clones the pinned Limine binary release into the target directory once
@@ -6395,8 +6479,10 @@ fn each_copy_of_an_aarch64_image_names_its_own_event_file() {
 /// machine (GICv3, a PL011, virtio over PCIe) with the `max` CPU, booted
 /// by UEFI from the image on a virtio-scsi CD, semihosting on (the
 /// kernel's exit, `arch::aarch64::qemu`). Software emulation: KVM would
-/// need an ARM64 host.
-fn qemu_aarch64(iso: &Path) -> Result<Command> {
+/// need an ARM64 host. The firmware's variables are in `store` when given
+/// (made from AAVMF's store if it is not there yet; `machine_vars`), else
+/// in a copy of AAVMF's made for this boot alone.
+fn qemu_aarch64(iso: &Path, store: Option<&Path>) -> Result<Command> {
     let extra = std::env::var("XTASK_QEMU_ARGS").unwrap_or_default();
     let mut cmd = Command::new(qemu_binary_aarch64());
     let cpus = telemetry::vm_cpus(iso).to_string();
@@ -6419,8 +6505,7 @@ fn qemu_aarch64(iso: &Path) -> Result<Command> {
     cmd.arg("-drive")
         .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", fw.code.display()));
     if let Some(vars) = fw.vars {
-        let copy_path = iso.with_extension("aavmf-vars.fd");
-        copy(&vars, &copy_path)?;
+        let copy_path = firmware_vars_copy(iso, &vars, store, "aavmf-vars.fd")?;
         cmd.arg("-drive").arg(format!("if=pflash,format=raw,unit=1,file={}", copy_path.display()));
     }
     // A machine booted from its own disk has no CD (DISK_BOOT_SCENARIOS):
@@ -6999,6 +7084,8 @@ fn named_only(name: &str) -> bool {
 /// Boot tests that boot through UEFI, so that path stays covered.
 const UEFI_SCENARIOS: &[&str] = &[
     "presenter_test",
+    // The firmware's variables (UEFI's runtime services).
+    "fwenv_test",
     // A framebuffer for UAC's consent prompt (the keyboard and mouse
     // answer it).
     "uac_consent_yes",
@@ -7051,6 +7138,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "linux_menu",
     "tray_test",
     "d2d1_window",
+    "wifi_ui",
 ];
 
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
@@ -7548,6 +7636,14 @@ const ARM64_TWINS: &[&str] = &[
     // `release_tar`) installed by its first boot, the second from the
     // disk alone (BOOTAA64.EFI on the EFI system partition).
     "install_to_disk",
+    // IN step 3 on aarch64: the install into another system's EFI system
+    // partition, booted through the firmware boot entry it makes for
+    // EFI/gala/BOOTAA64.EFI (the machine's AAVMF store kept across its
+    // boots, `machine_vars`).
+    "install_free_space_esp",
+    // IN step 3 on aarch64: the firmware's variables through UEFI's
+    // runtime services (AAVMF's store a copy of its own).
+    "fwenv_test",
     "tray_test",
     "d2d1_window",
     "taskmgr",
@@ -7915,8 +8011,19 @@ fn image_scenario(name: &str) -> &str {
 /// Facts of the machine in an x64 scenario's expected lines and the
 /// aarch64 kernel's, which its twin expects instead: the extended state a
 /// kernel restores (handover negotiation: x86-64's XCR0 bits x87, SSE,
-/// AVX and AVX-512's; aarch64's FP/SIMD).
-const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[("extended state 0xe7", "extended state 0x1")];
+/// AVX and AVX-512's; aarch64's FP/SIMD), and the firmware's name for the
+/// machine's default loader (UEFI 3.5.1.1), which an install's boot entry
+/// names in `EFI/gala/`.
+const TWIN_MACHINE_FACTS: &[(&str, &str)] =
+    &[("extended state 0xe7", "extended state 0x1"), ("BOOTX64.EFI", "BOOTAA64.EFI")];
+
+/// An x64 scenario's expected line as its ARM64 twin expects it
+/// (TWIN_MACHINE_FACTS).
+fn twin_line(line: &'static str) -> &'static str {
+    TWIN_MACHINE_FACTS.iter().fold(line, |line, (x64, arm64)| {
+        if line.contains(x64) { Box::leak(line.replace(x64, arm64).into_boxed_str()) } else { line }
+    })
+}
 
 /// A WOW64 process's machine in its start line, which a WOW64 twin's
 /// kernel follows with what runs its code (`JIT_RUNS`;
@@ -7960,15 +8067,7 @@ fn scenarios() -> &'static [Scenario] {
                 .expect
                 .iter()
                 .filter(|line| !TWIN_X64_ONLY.contains(line))
-                .map(|&line| {
-                    TWIN_MACHINE_FACTS.iter().fold(line, |line, (x64, arm64)| {
-                        if line.contains(x64) {
-                            Box::leak(line.replace(x64, arm64).into_boxed_str())
-                        } else {
-                            line
-                        }
-                    })
-                })
+                .map(|&line| twin_line(line))
                 .collect();
             all.push(Scenario { name, expect: Vec::leak(expect), ..*base });
         }
@@ -8313,8 +8412,51 @@ fn base_memory_mib(iso: &Path) -> u64 {
 }
 
 fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
+    qemu_with(iso, boot, None)
+}
+
+/// The firmware variable store of a scenario's machine with a disk
+/// (`<iso>.disk.ovmf-vars.fd`): made from the firmware's (OVMF's, or
+/// AAVMF's on aarch64) at its first boot and kept for its later ones (a
+/// disk scenario's `earlier_boots` and the judged boot), as a machine's
+/// NVRAM is, so that a boot entry an earlier boot writes is there for the
+/// next. A new disk starts a new
+/// one (`new_disk`).
+fn machine_vars(disk: &Path) -> PathBuf {
+    disk.with_extension("ovmf-vars.fd")
+}
+
+/// The firmware writes its variable store; it gets a private copy of
+/// `vars`: the machine's `store`, kept across its boots, if it has one
+/// (made from `vars` at its first boot), else one for this boot alone,
+/// `<iso>.<extension>`, which `run_vm` removes after the boot.
+fn firmware_vars_copy(
+    iso: &Path,
+    vars: &Path,
+    store: Option<&Path>,
+    extension: &str,
+) -> Result<PathBuf> {
+    Ok(match store {
+        Some(s) => {
+            if !s.exists() {
+                copy(vars, s)?;
+            }
+            s.to_path_buf()
+        }
+        None => {
+            let c = iso.with_extension(extension);
+            copy(vars, &c)?;
+            c
+        }
+    })
+}
+
+/// `qemu`, the x64 firmware's variables in `store` when given (made from
+/// OVMF's store if it is not there yet; `machine_vars`), else in a copy
+/// of OVMF's made for this boot alone.
+fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if boot == Boot::UefiAarch64 {
-        return qemu_aarch64(iso);
+        return qemu_aarch64(iso, store);
     }
     let mut memory = base_memory_mib(iso);
     // Elasticsearch: a 256 MiB heap pre-touched, its launcher's JVM, and
@@ -8383,9 +8525,7 @@ fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
         cmd.arg("-drive")
             .arg(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", fw.code.display()));
         if let Some(vars) = fw.vars {
-            // The firmware writes its variable store; give it a private copy.
-            let copy_path = iso.with_extension("ovmf-vars.fd");
-            copy(&vars, &copy_path)?;
+            let copy_path = firmware_vars_copy(iso, &vars, store, "ovmf-vars.fd")?;
             cmd.arg("-drive")
                 .arg(format!("if=pflash,format=raw,unit=1,file={}", copy_path.display()));
         }
@@ -8704,6 +8844,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // refused" says the body is unwritten and the asker was
             // told the name is absent, which is the work.
             r#"ledger: {"service":"testdll.dll!gala_no_body","what":"stub refused""#,
+            // A thread kept waiting for the loader lock a second says
+            // whose it is, and how long it waited once it has it.
+            r#"ledger: {"service":"ntdll.dll!loader lock(held by another thread)","what":"waited""#,
+            r#"ledger: {"service":"ntdll.dll!loader lock(waited for it)","what":"waited""#,
             "loader_test: ok",
             "exited with status 0x00000000",
         ],
@@ -9742,6 +9886,36 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["system_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // The firmware's variables (ROADMAP IN step 3; user/fwenv_test):
+        // booted by UEFI (UEFI_SCENARIOS, OVMF's variable store a copy of
+        // its own), as SYSTEM, the program reads BootOrder and the option
+        // it names first, writes, reads back and deletes a variable of its
+        // own, and is refused without SeSystemEnvironmentPrivilege. The
+        // kernel's `efi:` line says it reached the runtime services.
+        name: "fwenv_test",
+        cmdline: "qemu_exit as=system run=fwenv_test.exe args=uefi",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "efi: runtime services at ",
+            "fwenv_test: info firmware type 0x0000000000000002",
+            "fwenv_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // fwenv_test on a machine booted by SeaBIOS: no UEFI variables,
+        // every call ERROR_INVALID_FUNCTION, as Windows on a BIOS machine.
+        name: "fwenv_bios",
+        cmdline: "qemu_exit as=system run=fwenv_test.exe args=bios",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "efi: no runtime services (the firmware is not UEFI)",
+            "fwenv_test: info firmware type 0x0000000000000001",
+            "fwenv_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // Sessions, ROADMAP RS steps B1 and B2 (user/session_test): run
         // as SYSTEM (session 0), it starts a child in session 1 and checks
         // the session ids and the per-session named objects; then a
@@ -9919,6 +10093,129 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["iphlpapi_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // SER step 1: a serial port as a program sees it (kernel32's comm
+        // functions over \Device\Serial1, the 16550 at 0x2f8): QEMU's
+        // second serial port is a socket to xtask's serial peer
+        // (SERIAL_SCENARIOS), which answers each line in upper case.
+        name: "serial_test",
+        cmdline: "qemu_exit run=serial_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "serial: \\Device\\Serial1 (COM2): a 16550 at I/O 0x2f8",
+            "serial_test: info SERIALCOMM \\Device\\Serial1 = COM2",
+            "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: ok",
+            "exited with status 0x00000000",
+            "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
+        ],
+    },
+    Scenario {
+        // WF layer 2: wlanapi as a program sees it, over the simulated
+        // adapter (`wlan=sim`: kernel/src/nt/wlan/). Read-only: open,
+        // enumerate, query, scan and its notification, lists, close.
+        name: "wlan_test",
+        cmdline: "qemu_exit wlan=sim run=wlan_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        // The interface and the scan's notification: without them the
+        // program passes with its per-interface checks skipped.
+        expect: &[
+            "info: interfaces 1 dwIndex 0",
+            "info: scan outcome: scan_complete",
+            "wlan_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 2: connecting and the profiles over the simulated
+        // adapter. The program's own profiles (saved, refused, read,
+        // reordered, deleted), then a temporary profile with a wrong
+        // pass-phrase (connection_attempt_fail, a failed
+        // connection_complete), the saved gala-wpa2 (connected),
+        // a disconnection, and gala-wpa2 again. The boot user `gala` is
+        // not elevated: the plaintext key is refused (wlan_persist reads
+        // it as SYSTEM).
+        name: "wlan_connect_test",
+        cmdline: "qemu_exit wlan=sim run=wlan_connect_test.exe args=profiles%20connect%20gala-wpa2",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "info: elevated no",
+            " set profile \"gala-test-b\" at 0: added at the top",
+            "fails in 100 ms, reason 0x48014 (the key is not the network's)",
+            "info: notification ",
+            "ok:   connection_complete's reason is WLAN_REASON_CODE_SUCCESS",
+            "ok:   wlan_interface_state_disconnected",
+            "wlan_connect_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 2: saved profiles persist on C: (the registry under
+        // SOFTWARE\gala\Wlan, DISK_SCENARIOS' earlier boot saves
+        // gala-test-kept); the second boot, as SYSTEM, reads its
+        // pass-phrase back in plaintext (sealed with the machine key the
+        // registry keeps) and deletes it.
+        name: "wlan_persist",
+        cmdline: "qemu_exit persist wlan=sim as=system run=wlan_connect_test.exe args=keep",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "info: elevated yes",
+            "ok:   its pass-phrase, as saved",
+            "wlan_connect_test: profile found again",
+            "wlan_connect_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 2's UI: `gala wifi` (status, scan, connect with a
+        // wrong and a right pass-phrase, an open and a saved network,
+        // disconnect, forget) over the simulated adapter, each outcome
+        // checked through wlanapi too. A BIOS boot: no shell, so no
+        // network icon and no agent.
+        name: "wifi_cli",
+        cmdline: "qemu_exit wlan=sim run=wifi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "wifi: scan: 3 networks",
+            "wifi: connect gala-wpa3: couldn't connect to gala-wpa3: wrong password",
+            "wifi: connect gala-wpa3: connected",
+            "wifi: disconnect: disconnected from gala-wpa2",
+            "wifi: forget gala-wpa3: forgotten",
+            "wifi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // `gala wifi` with no wireless adapter (no `wlan=`).
+        name: "wifi_none",
+        cmdline: "qemu_exit run=wifi_test.exe args=none",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wifi_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // WF layer 2's UI on shasha: the network icon (four bars for
+        // gala-wpa2) and its flyout, driven by the keyboard
+        // (WIFI_UI_SCREEN): gala-wpa3 with a wrong pass-phrase, then
+        // the right one, then Disconnect; wifi_test checks each through
+        // wlanapi's notifications. UEFI: a screen.
+        name: "wifi_ui",
+        cmdline: "qemu_exit wallpaper=night wlan=sim run=wifi_test.exe args=ui",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "desktop: wifi icon: connected to gala-wpa2 (4 bars)",
+            "wifi_test: ui ready",
+            "desktop: wifi flyout open: 3 networks",
+            "wifi: connect gala-wpa3: couldn't connect to gala-wpa3: wrong password",
+            "desktop: wifi status: Couldn't connect to gala-wpa3: wrong password",
+            "wifi_test: the flyout's wrong pass-phrase failed",
+            "wifi_test: connected to gala-wpa3 through the flyout",
+            "desktop: wifi icon: connected to gala-wpa3 (3 bars)",
+            "wifi_test: disconnected through the flyout",
+            "xtask: screen ok",
+            "wifi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // WF layer 1: the card's address from DHCP. QEMU's user network
         // is moved to 10.0.3.0/24 (`DHCP_SCENARIOS`), so an address in it
         // can only have come from the DHCP server.
@@ -9949,6 +10246,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "net: link up",
             "dhcp_link_test: back with 10.0.3.15/24",
             "dhcp_link_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 1: the static address (no net=dhcp) taken away while
+        // the card's link is down and put back when it returns, as
+        // Windows' media sense does (`LINK_STEPS` takes the link down and
+        // up through the monitor when the program says it waits; a
+        // virtio-net card on QEMU's user network, `CARD_SCENARIOS`).
+        name: "static_link_test",
+        cmdline: "qemu_exit run=static_link_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "static_link_test: static 10.0.2.15/24; waiting for the link to go down",
+            "net: link down (interface 2)",
+            "net: the static address 10.0.2.15/24 is taken off interface 2 while its link is down",
+            "static_link_test: link down; waiting for it to come back",
+            "net: link up (interface 2)",
+            "net: the static address 10.0.2.15/24 is back on interface 2, gateway 10.0.2.2",
+            "static_link_test: back with 10.0.2.15/24 gateway 10.0.2.2",
+            "static_link_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -10864,16 +11182,45 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["partition_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
-        // IN step 1: an MBR written raw onto an empty disk, read back
-        // through Windows' disk IOCTLs and partition devices
+        // IN step 1: an MBR written raw onto an empty disk (then one
+        // with an extended partition and three logical partitions in a
+        // chain of EBRs), read back through Windows' disk IOCTLs and
+        // partition devices
         // (DISK_SCENARIOS attaches the disk and checks it holds only what
         // the program wrote). As SYSTEM.
         name: "mbr_partition_test",
         cmdline: "qemu_exit as=system run=mbr_partition_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "disk: MBR read: signature 6a1ad15c, 2 partitions",
+            "disk 0: MBR read: signature 6a1ad15c, 2 partitions",
+            "disk 0: MBR read: signature 6a1ad15c, 6 partitions (3 logical in 3 EBRs)",
+            "disk: \\Device\\Harddisk0\\Partition6: LBA 118784 for 6144 sectors",
             "mbr_partition_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // IN: more than one disk. Four scratch disks (EXTRA_DISKS: A and
+        // B on virtio-blk, C on NVMe, D on AHCI), each marked at 12 MiB;
+        // the program finds each by its mark among \\.\PhysicalDrive0-15,
+        // checks each one's IOCTLs, partitions B and C and writes through
+        // their partition devices (xtask checks all four images). The
+        // kernel numbers them virtio-blk, then NVMe, then AHCI, each kind
+        // in PCI order. As SYSTEM.
+        name: "multi_disk_test",
+        cmdline: "qemu_exit as=system run=multi_disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: 4 disks: 0 virtio-blk (16 MiB), 1 virtio-blk (24 MiB), 2 NVMe (32 MiB), 3 AHCI (40 MiB)",
+            "disk: \\Device\\Harddisk3\\DR3 (\\\\.\\PhysicalDrive3): 81920 sectors (40 MiB), QEMU HARDDISK",
+            "disk 3: no partition table (RAW)",
+            "disk 1: GPT written with 1 partitions",
+            "disk: \\Device\\Harddisk2\\Partition1: LBA 4096 for 12288 sectors",
+            "multi_disk_test: disk A is PhysicalDrive0",
+            "multi_disk_test: disk B is PhysicalDrive1",
+            "multi_disk_test: disk C is PhysicalDrive2",
+            "multi_disk_test: disk D is PhysicalDrive3",
+            "multi_disk_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -11039,6 +11386,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // IN step 3 on a BIOS machine: install_to_disk under SeaBIOS (no
+        // OVMF; not in UEFI_SCENARIOS). The first boot (from a CD, as
+        // SYSTEM, an empty 512 MiB disk) runs `gala setup 0 --erase`,
+        // which finds no UEFI (GetFirmwareType: BIOS) and so also writes
+        // Limine's BIOS boot code: its first stage into the disk's first
+        // sector (the protective MBR's table kept) and the second into a
+        // BIOS boot partition (partition 3, in the gap before 1 MiB). The
+        // last boot is from the disk alone, by SeaBIOS, and ends on the
+        // desktop with C: in partition 2; the check reads the boot code
+        // and the table back.
+        name: "install_bios",
+        cmdline: "qemu_exit as=system run=gala.exe args=setup%200%20--erase",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "firmware: BIOS",
+            "persist: C: is partition 2 of the disk (LBA 526336",
+            "persist: formatted the disk",
+            "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // IN step 4: the graphical installer. The first boot (from a CD,
         // an empty 512 MiB disk) runs installer.exe as SYSTEM on the
         // console's desktop (consolerun: as=system alone is session 0,
@@ -11097,21 +11466,31 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // IN step 4: an unattended install into free space beside an EFI
-        // system partition another system made (FILE_DISKS: mtools'
-        // FAT32 at 1 MiB holding EFI/Microsoft/Boot/bootmgfw.efi, a data
-        // partition after it, both with known bytes). The answer file
-        // (`disk = 0`, `free-space = yes`, `reboot = yes`) puts gala's
-        // files into that volume beside its own and C: into the free
-        // space, then restarts the machine; the last boot is from the
-        // disk alone, its loader at the removable-media path of the EFI
-        // system partition that was there, with C: in partition 3. The
-        // check finds the volume clean (fsck.fat), its own file and the
-        // data partition unchanged.
+        // IN steps 3-4: an unattended install into free space beside an
+        // EFI system partition another system made (FILE_DISKS: mtools'
+        // FAT32 at 1 MiB holding EFI/Microsoft/Boot/bootmgfw.efi and, at
+        // the removable-media path EFI/BOOT/BOOTX64.EFI, a loader the
+        // firmware cannot start; a data partition after it, both with
+        // known bytes). The answer file (`disk = 0`, `free-space = yes`,
+        // `reboot = yes`) puts gala's files into that volume beside its
+        // own, its loader in EFI/gala/, C: into the free space, and makes
+        // the firmware's boot entry for the loader, first in BootOrder;
+        // then it restarts the machine. The last boot is from the disk
+        // alone through that entry (the machine's firmware variables are
+        // kept across its boots, `machine_vars`), with C: in partition 3.
+        // The check finds the volume clean (fsck.fat), its own files and
+        // the data partition unchanged.
         name: "install_free_space_esp",
         cmdline: "qemu_exit events=setup",
         exit_status: XTASK_STOPS,
         expect: &[
+            // Through gala's entry, whatever its number (the firmware's
+            // own options come first, as many as its build makes): the
+            // removable-media path is another system's loader, which the
+            // firmware cannot start.
+            "efi: booted through Boot",
+            // The option's description, gala's (`setup::bootentry`).
+            " \"gala\"",
             "persist: C: is partition 3 of the disk (LBA 239616",
             "persist: formatted the disk",
             "desktop: session 1 is live",
@@ -11133,6 +11512,51 @@ const BASE_SCENARIOS: &[Scenario] = &[
              may run from it): not erased",
             "gala setup: refused: disk = 0 picks disk 0, which holds gala's C:",
             "unattended: gala setup --answer ended: Exit(4)",
+        ],
+    },
+    Scenario {
+        // IN: an installed machine's disk that is not the first: disk 0
+        // is an empty data disk, disk 1 (EXTRA_DISKS) holds gala's C:
+        // partition, so C: is kept on disk 1 (without `persist`) and disk
+        // 0 is not written (DISK_SCENARIOS checks both).
+        name: "persist_second_disk",
+        cmdline: "qemu_exit run=hello.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: C:'s disk is disk 1 of 2, the first with gala's C: partition",
+            "persist: disk 1 has gala's C: partition (an installed machine): C: is kept",
+            "persist: C: is partition 2 of the disk (LBA 34816",
+            "persist: formatted the disk",
+            "Hello from user mode!",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // IN: the machine runs from disk 0 (gala's C: partition on it,
+        // kept without `persist`) and installs onto its second disk: the
+        // answer file's `only-empty` passes over disk 0 (listed, not
+        // offered) and picks the empty 512 MiB disk 1 (EXTRA_DISKS),
+        // which gets the GPT and EFI system partition and, as the machine
+        // starts by BIOS, the BIOS boot partition and Limine's BIOS boot
+        // code; disk 0's table and partition 1 are as they were
+        // (DISK_SCENARIOS).
+        name: "install_second_disk",
+        cmdline: "qemu_exit events=setup",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "disk: 2 disks: 0 virtio-blk (64 MiB), 1 virtio-blk (512 MiB)",
+            "persist: C: is partition 2 of the disk (LBA",
+            "unattended: C:\\gala\\gala-unattend.txt is on the boot medium",
+            ": disks noted (disk 0): disk 0: 64 MiB, Virtio Block Device, gala's C: is on it",
+            ": disks noted (disk 1): disk 1: 512 MiB, Virtio Block Device, empty",
+            ": confirm noted (disk 1): disk 1 (512 MiB, Virtio Block Device) will be erased, all \
+             of it: confirmed by the answer file (disk = only-empty)",
+            ": partition done (disk 1): disk partitioned: EFI system partition 256 MiB",
+            "disk 1: GPT written with 3 partitions",
+            ": esp done (disk 1): EFI system partition written: FAT32",
+            ": bios boot done (disk 1): BIOS boot code written",
+            ": done done (disk 1): done: disk 1 boots gala by BIOS",
+            "unattended: gala setup --answer ended: Exit(0)",
         ],
     },
     Scenario {
@@ -18145,7 +18569,12 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("disk_test_nvme", "disk_test"),
     ("disk_reset_nvme", "disk_test"),
     ("persist_nvme", "persist_test"),
+    ("wlan_persist", "wlan_connect_test"),
+    ("wifi_none", "wifi_cli"),
+    ("wifi_ui", "wifi_cli"),
+    ("wifi_ui", "wifi_ui"),
     ("runas_declined", "runas_test"),
+    ("fwenv_bios", "fwenv_test"),
     ("uac_system", "uac_test"),
     ("uac_consent_yes", "runas_test"),
     ("uac_consent_yes", "uac_consent"),
@@ -18324,10 +18753,12 @@ const MODULE_SETS: &[(&str, &str)] = &[
 const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     // gala setup (gala.exe and what it loads).
     "install_to_disk",
+    "install_bios",
     "install_gui",
     "install_from_menu",
     "install_unattended",
     "install_unattended_refused",
+    "install_second_disk",
     "install_free_space",
     "install_free_space_esp",
     "office_install",
@@ -18641,6 +19072,19 @@ fn machine_of(name: &str) -> u8 {
     }
 }
 
+/// Whether scenario `name`'s machine is given devices of its own by
+/// name (a network card: CARD_SCENARIOS, USB_NET_SCENARIOS,
+/// DHCP_SCENARIOS, TWO_NIC_SCENARIOS; a serial port: SERIAL_SCENARIOS)
+/// or has them acted on during its run (LINK_STEPS: a link taken down,
+/// a card unplugged). A shared VM is set up as its group's, so such a
+/// scenario would find no card of its own, or act on another program's.
+fn own_devices(name: &str) -> bool {
+    [CARD_SCENARIOS, USB_NET_SCENARIOS, DHCP_SCENARIOS, TWO_NIC_SCENARIOS, SERIAL_SCENARIOS]
+        .iter()
+        .any(|list| list.contains(&name))
+        || LINK_STEPS.iter().any(|(n, _)| *n == name)
+}
+
 /// `(program file, args)` if the scenario can share a VM: it only runs one
 /// program (no other kernel flags), expects success, boots by BIOS (or is
 /// the aarch64 kernel's: those share VMs of their own), and
@@ -18661,6 +19105,7 @@ fn batchable(s: &Scenario) -> Option<(&'static str, &'static str)> {
         // (in a batch it would take no snapshot and run none of its
         // resumes, and still pass).
         || SNAPSHOT_SCENARIOS.iter().any(|p| p.name == s.name)
+        || own_devices(s.name)
     {
         return None;
     }
@@ -18850,10 +19295,17 @@ fn boot_tests(release: bool, filter: Option<&String>) -> Result {
         // plan was for this run only.
         let _ = fs::remove_dir_all(snapshot::modules_dir(&iso));
         let _ = fs::remove_file(iso.with_extension("hotswap.plan"));
+        let extras = match vm {
+            Vm::Single(s) => extra_disks(s.name).len(),
+            Vm::Batch(_) => 0,
+        };
         if result.1.iter().all(|(_, v)| v.is_ok()) {
             let _ = fs::remove_file(&iso);
             if !reuse_disk() {
                 let _ = fs::remove_file(&disk);
+                for n in 1..=extras {
+                    let _ = fs::remove_file(extra_disk_path(&iso, n));
+                }
             }
         } else if let Some(used) = host_usage_mib(&disk) {
             eprintln!(
@@ -19244,6 +19696,14 @@ fn run_parallel_on<J: Sync, T: Send>(
 /// Program scenarios gala-um does not run, and why (docs/GALA_UM.md).
 const NOT_IN_UM: &[(&str, &str)] = &[
     (
+        "serial_test",
+        "a serial port (QEMU's second 16550 and xtask's peer on it); gala-um has no ports",
+    ),
+    (
+        "fwenv_test",
+        "its machine is booted by UEFI, whose variables it reads and writes; gala-um has no firmware (it answers as fwenv_bios's machine does)",
+    ),
+    (
         "gala_mcp",
         "starts gala.exe (a child process) and talks to it over pipes; the protocol's own tests are gala's host tests",
     ),
@@ -19347,6 +19807,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
+    ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
@@ -19356,14 +19817,20 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("uac_manifest_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("desktop_at_boot", "needs a screen (the desktop the boot ends on)"),
     ("install_to_disk", "a disk and two boots (the installer, then the installed disk)"),
+    ("install_bios", "a disk and two boots by BIOS (the installer, then the installed disk)"),
     ("install_gui", "a disk, two boots and the installer's window on a screen"),
     ("install_from_menu", "a disk, and the start menu and UAC's prompt on a screen"),
     ("install_unattended", "a disk, two boots and a restart of the machine"),
     ("install_unattended_refused", "a disk"),
+    ("install_second_disk", "two disks"),
+    ("persist_second_disk", "two disks"),
     ("install_free_space", "a disk, two boots and the installed disk's desktop"),
     ("install_free_space_esp", "a disk, two boots and a restart of the machine"),
     ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
     ("tray_test", "needs a screen (the notification area is on the taskbar)"),
+    ("wifi_cli", "starts gala.exe (child processes: one NT process per Linux process)"),
+    ("wifi_none", "starts gala.exe (child processes: one NT process per Linux process)"),
+    ("wifi_ui", "needs a screen (the network icon is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("no_i8042", "a machine with no PS/2 controller: gala-um has no I/O ports and no input thread"),
@@ -19379,6 +19846,7 @@ const UM_FLAGS: &[(&str, &str)] = &[
     ("args", "its command line"),
     ("clock", "um --clock="),
     ("quota", "um --quota="),
+    ("wlan", "um --wlan="),
     ("calstall", "stalls the kernel's clock calibration; gala-um has none"),
 ];
 
@@ -19891,6 +20359,10 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
     if let Some(spec) = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("quota=")) {
         cmd.arg(format!("--quota={spec}"));
     }
+    // The wireless interfaces, as the kernel's `wlan=`.
+    if let Some(mode) = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("wlan=")) {
+        cmd.arg(format!("--wlan={mode}"));
+    }
     // Its boot modules, from user/bin (checked in) as `--module=`.
     for (dir, file_name, host) in um_modules(name, program)? {
         cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
@@ -19976,6 +20448,9 @@ const FAULT_PROGRAMS: &[&str] = &[
     "kernel32_thread_test",
     "kernel32_file_test",
     "go_hello",
+    // A failed allocation in the wireless device (a session, a
+    // notification, an answer) is a refused request, never a panic.
+    "wlan_test",
 ];
 
 /// Programs whose whole heap sweep is part of a plain `fault-test` (each
@@ -20249,6 +20724,10 @@ const SIM_PROGRAMS: &[(&str, bool)] = &[
     // for ever (seeds 29 and 50 of 64 found it before that mark). `cargo
     // xtask test` runs it under SIM_RACE_PROGRAMS' seeds.
     ("afd_poll_test", false),
+    // wlanapi's notification thread waits in the wireless device for the
+    // scan's end while the main thread waits on its event, and is let go
+    // by the main thread's unregistration (nt::wlan).
+    ("wlan_test", true),
 ];
 /// Programs `cargo xtask test` runs in the simulation under more seeds
 /// than SIM_SEEDS, because a race they once lost is rare: seeds pinned
@@ -20665,7 +21144,10 @@ fn run_vm_once(
     let _ = fs::remove_file(&log);
     let events = iso.with_extension("events.jsonl");
     let _ = fs::remove_file(&events);
-    let mut cmd = qemu(iso, boot)?;
+    // A machine with a disk keeps its firmware's variables across its
+    // boots (`machine_vars`); a snapshot's run keeps its own with it.
+    let store = disk.filter(|_| snap.is_none()).map(machine_vars);
+    let mut cmd = qemu_with(iso, boot, store.as_deref())?;
     // The monitor: screendumps and input for screen checks, and the NMI
     // that asks for a state dump when the boot times out. A short path
     // (a Unix socket's is limited to 107 bytes; worktrees are deep).
@@ -20757,11 +21239,25 @@ fn run_vm_once(
     }
     if let Some(disk) = disk {
         let boots = boots_from_disk(iso_scenario(iso));
-        add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)), boots);
+        add_disk(&mut cmd, disk, disk_controller(iso_scenario(iso)), boots, 0);
+        // A snapshot's machine has its one disk (a multi-disk scenario
+        // is refused a snapshot: boot_vm).
+        if snap.is_none() {
+            for (i, extra) in extra_disks(iso_scenario(iso)).iter().enumerate() {
+                add_disk(&mut cmd, &extra_disk_path(iso, i + 1), extra.controller, false, i + 1);
+            }
+        }
     }
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
     }
+    // COM2 on xtask's serial peer (SERIAL_SCENARIOS), listening before
+    // QEMU starts: QEMU connects to it as it starts.
+    let serial_peer = if SERIAL_SCENARIOS.contains(&iso_scenario(iso)) {
+        Some(SerialPeer::start(&mut cmd)?)
+    } else {
+        None
+    };
     // A machine snapshot is driven over a QMP connection of its own (the
     // telemetry's closes after its query).
     let snap_qmp = snap.map(|_| telemetry::qmp_socket());
@@ -21077,6 +21573,10 @@ fn run_vm_once(
     // The host page's requests (`serve-page`), as they came.
     if let Ok(served) = fs::read_to_string(iso.with_extension("serve.log")) {
         serial += &served;
+    }
+    // What COM2's far end received and answered.
+    if let Some(peer) = serial_peer {
+        serial += &peer.finish();
     }
     let facts = qmp_thread.join().ok().flatten();
     let _ = fs::remove_file(&qmp);
@@ -23850,6 +24350,90 @@ const TRAY_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The taskbar's network icon and flyout (user/wifi_test `ui`, `wlan=sim`:
+/// kernel/src/nt/desktop/wifi.rs). On a 1280 x 800 screen the icon is
+/// the slot left of the clock (1152 - 1184, its 16 x 16 bars from (1160,
+/// 768): bar k 3 pixels wide at x 1161 + 4k, 4 + 3k high, ending at y
+/// 783). The flyout, 360 wide, at x 908 with its foot 12 above the
+/// taskbar (y 740): a 52-pixel head, rows 48 high, the selected one
+/// opened (a password box 40, buttons 44), a 44-pixel foot. Open, it
+/// lists gala-wpa2 (connected, selected: Disconnect at row y + 48, x 954),
+/// gala-wpa3, gala-open: 284 high, from y 456. Down and Enter select
+/// gala-wpa3 and focus its password box (324 high, from 416: the box at
+/// (954, 564) 294 x 32, its accent underline at y 594); a wrong
+/// pass-phrase, then the right one, then Enter on Disconnect.
+const WIFI_UI_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "wifi_test: ui ready",
+    steps: &[
+        ScreenStep {
+            after: "desktop: wifi icon: connected to gala-wpa2 (4 bars)",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1174, 773, 0x1b1b1b), // the fourth bar, lit
+                PixelCheck::At(1170, 776, 0x1b1b1b), // the third
+                PixelCheck::At(1162, 782, 0x1b1b1b), // the first
+            ],
+        },
+        ScreenStep {
+            after: "",
+            // From the middle to the icon (1168, 776), a click.
+            input: &[
+                "mouse_move 255 255",
+                "mouse_move 255 121",
+                "mouse_move 18 0",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: wifi flyout open: 3 networks",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1264, 560, 0xf2f4f8),      // the flyout
+                PixelCheck::At(1250, 520, 0xe0e3e8),      // gala-wpa2's row, selected
+                PixelCheck::At(959, 561, 0x005fb8),       // its Disconnect
+                PixelCheck::At(938, 529, 0x1b1b1b),       // its fourth bar
+                PixelCheck::Varied(954, 512, 120, 34, 4), // its name and state
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey down", "sendkey ret"],
+            pixels: &[
+                PixelCheck::At(1054, 594, 0x005fb8), // gala-wpa3's password box, focused
+                PixelCheck::At(1250, 420, 0xf2f4f8), // the flyout, taller
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: typed!(
+                "w", "r", "o", "n", "g", "minus", "p", "a", "s", "s", "p", "h", "r", "a", "s", "e",
+                "minus", "2"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: wifi status: Couldn't connect to gala-wpa3: wrong password",
+            input: typed!(
+                "g", "a", "l", "a", "minus", "w", "p", "a", "3", "minus", "p", "a", "s", "s", "p",
+                "h", "r", "a", "s", "e"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: wifi icon: connected to gala-wpa3 (3 bars)",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(1170, 776, 0x1b1b1b), // the third bar, lit
+                PixelCheck::At(1174, 773, 0xb4b9c0), // the fourth, not
+                PixelCheck::At(959, 561, 0x005fb8),  // gala-wpa3 first: Disconnect
+            ],
+        },
+        ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
+    ],
+};
+
 /// user/d2d1_test's window (`args=window`): at (100, 100), its client
 /// area from (101, 133) as gui_test's; Direct2D drew a blue gradient, a
 /// red rounded rectangle at client (20, 20) - (140, 100), a green circle
@@ -24379,6 +24963,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("wasm_cmd", CMD_PROMPT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
+    ("install_bios", DESKTOP_AT_BOOT_SCREEN),
     ("install_gui", DESKTOP_AT_BOOT_SCREEN),
     ("install_unattended", DESKTOP_AT_BOOT_SCREEN),
     ("install_free_space", DESKTOP_AT_BOOT_SCREEN),
@@ -24433,6 +25018,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("explorer", EXPLORER_SCREEN),
     ("wsl_terminal", WSL_TERMINAL_SCREEN),
     ("tray_test", TRAY_SCREEN),
+    ("wifi_ui", WIFI_UI_SCREEN),
     ("d2d1_window", D2D1_WINDOW_SCREEN),
     ("lx_wl_input", WL_INPUT_SCREEN),
     ("lx_simple_shm", SIMPLE_SHM_SCREEN),
@@ -25953,10 +26539,11 @@ const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input"];
 /// between (the kernel drives none).
 const USB_INPUT_SCENARIOS: &[&str] = &["usb_input"];
 
-/// Scenarios that get a virtio-net card on QEMU's user network and no
-/// client: the card is found and set up, nothing connects
-/// (`add_card`).
-const CARD_SCENARIOS: &[&str] = &["arm_boot"];
+/// Scenarios that get a virtio-net card on QEMU's user network (`n0`,
+/// 10.0.2.0/24, the kernel's static address's) and no client: the card
+/// is found and set up, nothing connects (`add_card`); `LINK_STEPS` may
+/// take its link down.
+const CARD_SCENARIOS: &[&str] = &["arm_boot", "static_link_test"];
 
 /// A virtio-net card on QEMU's user network, nothing forwarded to it.
 fn add_card(cmd: &mut Command) {
@@ -25988,6 +26575,7 @@ const DHCP_SCENARIOS: &[&str] = &[
 const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("dhcp_link_test", DHCP_LINK_STEPS),
     ("usb_dhcp_link", DHCP_LINK_STEPS),
+    ("static_link_test", STATIC_LINK_STEPS),
     ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
 ];
@@ -26030,6 +26618,117 @@ fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
     Ok(())
 }
 
+/// Scenarios whose machine has a second serial port (COM2: QEMU's
+/// second `-serial`, a 16550 at I/O 0x2f8, IRQ 3) on xtask's serial peer
+/// (`SerialPeer`).
+const SERIAL_SCENARIOS: &[&str] = &["serial_test"];
+
+/// COM2's far end for SERIAL_SCENARIOS: a socket xtask listens on and
+/// QEMU's chardev connects to, answering each line it receives (up to
+/// its `\n`) with the same line in upper case, so the guest's read of
+/// the answer proves both directions. What it received and answered
+/// goes into the run's output (`finish`): `xtask: serial peer: received
+/// "...", answered "..."` per line, then the totals.
+struct SerialPeer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: thread::JoinHandle<String>,
+}
+
+impl SerialPeer {
+    /// Listens on a port of the host's (the listener holds it, so no
+    /// other process can take it before QEMU connects) and gives QEMU
+    /// its second serial port on it.
+    fn start(cmd: &mut Command) -> Result<SerialPeer> {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|e| format!("serial peer: cannot listen: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        cmd.arg("-chardev")
+            .arg(format!("socket,id=gala_com2,host=127.0.0.1,port={port}"))
+            .args(["-serial", "chardev:gala_com2"]);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = thread::spawn(move || serial_peer(&listener, &flag));
+        Ok(SerialPeer { stop, thread })
+    }
+
+    /// Stops the peer (the VM has ended) and gives its lines.
+    fn finish(self) -> String {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.join().unwrap_or_else(|_| "xtask: serial peer: panicked\n".into())
+    }
+}
+
+/// The serial peer's loop (`SerialPeer`): until the VM closes the
+/// connection or `stop` is set.
+fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::AtomicBool) -> String {
+    use std::io::{ErrorKind, Read, Write};
+    use std::sync::atomic::Ordering;
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if stop.load(Ordering::Acquire) {
+                    return "xtask: serial peer: QEMU never connected to COM2's socket\n".into();
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return format!("xtask: serial peer: accept failed: {e}\n"),
+        }
+    };
+    let mut notes = String::new();
+    if let Err(e) = stream
+        .set_nonblocking(false)
+        .and_then(|()| stream.set_read_timeout(Some(Duration::from_millis(100))))
+    {
+        return format!("xtask: serial peer: cannot set up the connection: {e}\n");
+    }
+    let (mut line, mut buf) = (Vec::new(), [0u8; 512]);
+    let (mut received, mut answered) = (0usize, 0usize);
+    let ended = loop {
+        if stop.load(Ordering::Acquire) {
+            break "the run ended";
+        }
+        let n = match stream.read(&mut buf) {
+            Ok(0) => break "QEMU closed the connection",
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(e) => {
+                notes += &format!("xtask: serial peer: read failed: {e}\n");
+                break "a read failed";
+            }
+        };
+        received += n;
+        for &b in &buf[..n] {
+            line.push(b);
+            if b != b'\n' {
+                continue;
+            }
+            let answer = line.to_ascii_uppercase();
+            if let Err(e) = stream.write_all(&answer) {
+                notes += &format!("xtask: serial peer: write failed: {e}\n");
+            }
+            notes += &format!(
+                "xtask: serial peer: received {:?}, answered {:?}\n",
+                String::from_utf8_lossy(&line),
+                String::from_utf8_lossy(&answer)
+            );
+            answered += 1;
+            line.clear();
+        }
+    };
+    if !line.is_empty() {
+        notes += &format!(
+            "xtask: serial peer: an unfinished line left unanswered: {:?}\n",
+            String::from_utf8_lossy(&line)
+        );
+    }
+    notes += &format!(
+        "xtask: serial peer: {received} bytes received, {answered} lines answered ({ended})\n"
+    );
+    notes
+}
+
 /// user/nic_hotplug_test's steps: the USB adapter unplugged under a
 /// lease, then plugged in again (`USB_NET_DEVICE`'s, on the same netdev
 /// and with the same MAC address).
@@ -26045,6 +26744,13 @@ const NIC_HOTPLUG_STEPS: &[(&str, &str)] = &[
 const DHCP_LINK_STEPS: &[(&str, &str)] = &[
     ("dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down", "set_link n0 off"),
     ("dhcp_link_test: link down; waiting for it to come back", "set_link n0 on"),
+];
+
+/// user/static_link_test's steps: the link down under the static
+/// address, then back.
+const STATIC_LINK_STEPS: &[(&str, &str)] = &[
+    ("static_link_test: static 10.0.2.15/24; waiting for the link to go down", "set_link n0 off"),
+    ("static_link_test: link down; waiting for it to come back", "set_link n0 on"),
 ];
 
 /// Sends `command` to the monitor at `socket` and returns its reply (QEMU
@@ -26226,7 +26932,9 @@ fn disk_controller(scenario: &str) -> Controller {
 /// is the device the firmware's boot order names (`bootindex`), as the CD
 /// is for every other scenario. On aarch64 that is what makes the
 /// firmware connect it at all (`add_aarch64_cd`).
-fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool) {
+/// `n`: the disk's place among the machine's (0, then EXTRA_DISKS'), which
+/// names its QEMU drive, controller and serial number.
+fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool, n: usize) {
     // A run resumed from a machine snapshot has a qcow2 layer of its own
     // over the snapshot's disk (snapshot.rs); the rest are raw images.
     let format = if path.extension().is_some_and(|e| e == "qcow2") { "qcow2" } else { "raw" };
@@ -26234,16 +26942,22 @@ fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool)
     // guest as a failed request, which it logs, rather than pausing the VM
     // (QEMU's default for ENOSPC) until the scenario times out.
     cmd.arg("-drive").arg(format!(
-        "if=none,id=d0,format={format},werror=report,rerror=report,file={}",
+        "if=none,id=d{n},format={format},werror=report,rerror=report,file={}",
         path.display()
     ));
     let index = if boots { ",bootindex=0" } else { "" };
     match controller {
-        Controller::VirtioBlk => cmd.arg("-device").arg(format!("virtio-blk-pci,drive=d0{index}")),
+        Controller::VirtioBlk => {
+            cmd.arg("-device").arg(format!("virtio-blk-pci,drive=d{n}{index}"))
+        }
         Controller::Ahci => cmd
-            .args(["-device", "ahci,id=ahci", "-device"])
-            .arg(format!("ide-hd,drive=d0,bus=ahci.0{index}")),
-        Controller::Nvme => cmd.arg("-device").arg(format!("nvme,serial=gala0,drive=d0{index}")),
+            .arg("-device")
+            .arg(format!("ahci,id=ahci{n}"))
+            .arg("-device")
+            .arg(format!("ide-hd,drive=d{n},bus=ahci{n}.0{index}")),
+        Controller::Nvme => {
+            cmd.arg("-device").arg(format!("nvme,serial=gala{n},drive=d{n}{index}"))
+        }
     };
 }
 
@@ -26297,6 +27011,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: |_| {},
         check: partition_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Disk A of four (the others: EXTRA_DISKS).
+        name: "multi_disk_test",
+        size: 16 << 20,
+        host_mib: None,
+        setup: |i| multi_disk_mark(i, b'A'),
+        check: multi_disk_unpartitioned,
         earlier_boots: &[],
         earlier_fail: false,
     },
@@ -26587,6 +27311,24 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // Empty: `gala setup` lays it out in the first boot, booted by
+        // SeaBIOS, and writes Limine's BIOS boot code (`install_bios_check`).
+        name: "install_bios",
+        size: 512 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: install_bios_check,
+        earlier_boots: &[&[
+            "gala setup: disk partitioned: EFI system partition 256 MiB",
+            "BIOS boot partition 1007 KiB (partition 3)",
+            "gala setup: EFI system partition written: FAT32",
+            "gala setup: BIOS boot code written: Limine's first stage in sector 0",
+            "gala setup: done: disk 0 boots gala by BIOS",
+            "exited with status 0x00000000",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // Empty: installer.exe lays it out in the first boot, its window
         // driven by EARLIER_SCREEN; each step is the kernel's `setup:`
         // line (ACTION_SETUP_STEP).
@@ -26675,10 +27417,19 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
              the EFI system partition there (partition 1); gala's C: 394 MiB (partition 3) in the \
              free space at 117 MiB",
             ": esp done (disk 0): EFI system partition written: ",
-            " files added beside its own, gala's loader at the removable-media path; ",
-            ": done done (disk 0): done: disk 0 boots gala (its loader at the firmware's \
-             removable-media path on partition 1); C: (394 MiB, partition 3) is formatted at its \
-             first boot",
+            " files added beside its own, gala's loader in EFI/gala/ (the removable-media path is \
+             another system's); ",
+            ": boot entry started (disk 0): the firmware's boot entry for \\EFI\\gala\\BOOTX64.EFI \
+             on partition 1",
+            // The entry's number and BootOrder's length are the
+            // firmware's (how many options of its own an OVMF build
+            // makes): not expected.
+            ": boot entry done (disk 0): boot entry Boot",
+            " \"gala\" (a new entry) names \\EFI\\gala\\BOOTX64.EFI on partition 1, first of the ",
+            ": done done (disk 0): done: disk 0 boots gala through the firmware's boot entry Boot",
+            " (first in its boot order), which names gala's loader in EFI/gala/ on partition 1: the \
+             removable-media path there is another system's loader and was kept; C: (394 MiB, \
+             partition 3) is formatted at its first boot",
             ": reboot started (disk 0): restarting the machine to boot from disk 0",
             " restarts the machine (C: written back)",
         ]],
@@ -26690,6 +27441,31 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         // partition 1 stay as written (C:, partition 2, is formatted by
         // the boot itself, as a disk with gala's C: is).
         name: "install_unattended_refused",
+        size: 64 << 20,
+        host_mib: None,
+        setup: persist_partition_setup,
+        check: persist_partition_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An empty data disk before the installed one (EXTRA_DISKS): not
+        // written.
+        name: "persist_second_disk",
+        size: 16 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |image| match image.iter().position(|&b| b != 0) {
+            Some(at) => Err(format!("disk 0 was written (byte {at}); C: is disk 1's")),
+            None => Ok(()),
+        },
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // The disk the machine runs from (gala's C: partition); the empty
+        // disk it installs onto is EXTRA_DISKS'.
+        name: "install_second_disk",
         size: 64 << 20,
         host_mib: None,
         setup: persist_partition_setup,
@@ -26727,6 +27503,15 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         setup: |_| {},
         check: |_| Ok(()),
         earlier_boots: &[&["persist_test: first boot", "exited with status 0x00000000"]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "wlan_persist",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&["wlan_connect_test: profile kept", "exited with status 0x00000000"]],
         earlier_fail: false,
     },
     DiskScenario {
@@ -26773,23 +27558,183 @@ fn disk_scenario(name: &str) -> Option<&'static DiskScenario> {
         .or_else(|| DISK_SCENARIOS.iter().find(|d| d.name == scenario_base(name)))
 }
 
+/// A disk beside a scenario's own (DiskScenario's), after it on the
+/// machine: its controller, size, what to write into the fresh (zeroed)
+/// image and what the image must hold after the run (whole up to 64
+/// MiB, else its first MiB, as a DiskScenario's). Its image is
+/// `<iso>.disk<n>.img`, n from 1.
+struct ExtraDisk {
+    controller: Controller,
+    size: usize,
+    setup: fn(&mut [u8]),
+    check: fn(&[u8]) -> Result,
+}
+
+/// Scenarios with more than one disk: the disks after the first, in the
+/// order QEMU gets them (each controller kind is numbered in PCI order,
+/// the kinds virtio-blk, NVMe, AHCI: ARCHITECTURE "Disk").
+const EXTRA_DISKS: &[(&str, &[ExtraDisk])] = &[
+    (
+        "persist_second_disk",
+        &[ExtraDisk {
+            controller: Controller::VirtioBlk,
+            size: 64 << 20,
+            setup: persist_partition_setup,
+            check: persist_partition_check,
+        }],
+    ),
+    (
+        "install_second_disk",
+        &[ExtraDisk {
+            controller: Controller::VirtioBlk,
+            size: 512 << 20,
+            setup: |_| {},
+            check: installed_disk_check,
+        }],
+    ),
+    (
+        "multi_disk_test",
+        &[
+            ExtraDisk {
+                controller: Controller::VirtioBlk,
+                size: 24 << 20,
+                setup: |i| multi_disk_mark(i, b'B'),
+                check: |i| {
+                    multi_disk_partitioned(
+                        i,
+                        1 << 20,
+                        b"written by multi_disk_test to disk B's partition 1",
+                    )
+                },
+            },
+            ExtraDisk {
+                controller: Controller::Nvme,
+                size: 32 << 20,
+                setup: |i| multi_disk_mark(i, b'C'),
+                check: |i| {
+                    multi_disk_partitioned(
+                        i,
+                        2 << 20,
+                        b"written by multi_disk_test to disk C's partition 1",
+                    )
+                },
+            },
+            ExtraDisk {
+                controller: Controller::Ahci,
+                size: 40 << 20,
+                setup: |i| multi_disk_mark(i, b'D'),
+                check: multi_disk_unpartitioned,
+            },
+        ],
+    ),
+];
+
+/// A disk `gala setup` erased and installed onto (its first MiB): a
+/// protective MBR, a GPT whose entry 1 is an EFI system partition and
+/// entry 2 gala's C:.
+fn installed_disk_check(image: &[u8]) -> Result {
+    if image[446 + 4] != 0xee || image[510..512] != [0x55, 0xaa] {
+        return Err("sector 0 is not a protective MBR".into());
+    }
+    if &image[512..520] != b"EFI PART" {
+        return Err("no GPT header at LBA 1".into());
+    }
+    if image[1024..1040] != PARTITION_TEST_ESP_TYPE {
+        return Err("GPT entry 1 is not an EFI system partition".into());
+    }
+    if image[1024 + 128..1024 + 144] != GALA_C_TYPE {
+        return Err("GPT entry 2 is not gala's C:".into());
+    }
+    Ok(())
+}
+
+fn extra_disks(scenario: &str) -> &'static [ExtraDisk] {
+    EXTRA_DISKS.iter().find(|(n, _)| *n == scenario).map_or(&[], |(_, d)| d)
+}
+
+/// The image of a scenario's `n`-th extra disk (from 1).
+fn extra_disk_path(iso: &Path, n: usize) -> PathBuf {
+    extra_disk_beside(&iso.with_extension("disk.img"), n)
+}
+
+/// The `n`-th extra disk's image beside the scenario's own disk image
+/// `<base>.disk.img`: `<base>.disk<n>.img`.
+fn extra_disk_beside(disk: &Path, n: usize) -> PathBuf {
+    let name = disk.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let base = name.strip_suffix(".disk.img").unwrap_or(&name);
+    disk.with_file_name(format!("{base}.disk{n}.img"))
+}
+
+/// Where multi_disk_test finds each disk's mark.
+const MULTI_DISK_MARK_AT: usize = 12 << 20;
+
+/// multi_disk_test's mark of disk `letter`: the sector at 12 MiB.
+fn multi_disk_mark(image: &mut [u8], letter: u8) {
+    let text = b"gala multi_disk_test disk ";
+    image[MULTI_DISK_MARK_AT..MULTI_DISK_MARK_AT + text.len()].copy_from_slice(text);
+    image[MULTI_DISK_MARK_AT + text.len()] = letter;
+}
+
+/// Whether `image` holds nothing but zeros outside the sectors `kept`
+/// (byte ranges) and the mark's sector; Err names the first byte.
+fn multi_disk_only(image: &[u8], kept: &[std::ops::Range<usize>]) -> Result {
+    let mut kept = kept.to_vec();
+    kept.push(MULTI_DISK_MARK_AT..MULTI_DISK_MARK_AT + 512);
+    match image
+        .iter()
+        .enumerate()
+        .position(|(i, &b)| b != 0 && !kept.iter().any(|r| r.contains(&i)))
+    {
+        Some(at) => {
+            Err(format!("the disk was written outside what multi_disk_test writes (byte {at})"))
+        }
+        None => Ok(()),
+    }
+}
+
+/// A disk multi_disk_test only reads: its mark and nothing else.
+fn multi_disk_unpartitioned(image: &[u8]) -> Result {
+    if !image[MULTI_DISK_MARK_AT..].starts_with(b"gala multi_disk_test disk ") {
+        return Err("the disk's mark is gone".into());
+    }
+    multi_disk_only(image, &[])
+}
+
+/// A disk multi_disk_test gave a GPT and wrote `text` to the partition at
+/// byte `at` of: the protective MBR, both GPT headers, the text, the mark,
+/// nothing else.
+fn multi_disk_partitioned(image: &[u8], at: usize, text: &[u8]) -> Result {
+    if image[446 + 4] != 0xee || image[510..512] != [0x55, 0xaa] {
+        return Err("sector 0 is not a protective MBR".into());
+    }
+    let last = image.len() - 512;
+    if &image[512..520] != b"EFI PART" || &image[last..last + 8] != b"EFI PART" {
+        return Err("the disk lacks its primary or backup GPT header".into());
+    }
+    if !image[at..].starts_with(text) {
+        return Err(format!(
+            "the partition's first sector (byte {at}) lacks what multi_disk_test wrote"
+        ));
+    }
+    if !image[MULTI_DISK_MARK_AT..].starts_with(b"gala multi_disk_test disk ") {
+        return Err("the disk's mark is gone".into());
+    }
+    multi_disk_only(image, &[0..34 * 512, at..at + 512, image.len() - 33 * 512..image.len()])
+}
+
 /// disk_test reads this at the start of sector 1.
 fn disk_test_setup(image: &mut [u8]) {
     let text = b"gala disk_test sector 1";
     image[512..512 + text.len()].copy_from_slice(text);
 }
 
-/// mbr_partition_test's disk: sector 0 the MBR it wrote (its signature,
-/// an active 0x07 partition at LBA 2048 for 32768 sectors and a 0x0C one
-/// at LBA 34816 for 65536, slots 3 and 4 empty, 0x55AA), its marker at
-/// 17 MiB, and nothing else written (the kernel wrote no table of its
-/// own).
-fn mbr_partition_test_check(image: &[u8]) -> Result {
+/// A sector with `entries` (boot indicator, type, first LBA, sectors) in
+/// its first slots, CHS "beyond CHS", and 0x55AA: what
+/// mbr_partition_test writes as an MBR (with its signature at 440) and
+/// as an EBR.
+fn mbr_test_table(entries: &[(u8, u8, u32, u32)]) -> [u8; 512] {
     let mut want = [0u8; 512];
-    want[440..444].copy_from_slice(&0x6a1a_d15cu32.to_le_bytes());
-    for (i, (first, sectors, kind, boot)) in
-        [(2048u32, 32768u32, 0x07u8, 0x80u8), (34816, 65536, 0x0c, 0)].into_iter().enumerate()
-    {
+    for (i, &(boot, kind, first, sectors)) in entries.iter().enumerate() {
         let e = &mut want[446 + 16 * i..446 + 16 * (i + 1)];
         e[0] = boot;
         e[1..4].copy_from_slice(&[0xfe, 0xff, 0xff]);
@@ -26800,21 +27745,63 @@ fn mbr_partition_test_check(image: &[u8]) -> Result {
     }
     want[510] = 0x55;
     want[511] = 0xaa;
-    if image[..512] != want {
-        return Err("sector 0 is not the MBR mbr_partition_test wrote".into());
+    want
+}
+
+/// mbr_partition_test's disk: sector 0 the MBR it wrote last (its
+/// signature, an active 0x07 partition at LBA 2048 for 32768 sectors, a
+/// 0x0C one at LBA 34816 for 65536, an extended partition (0x05) at
+/// 100352 for 24576 and a 0x0B one at 124928 for 6144, 0x55AA), the
+/// extended partition's three EBRs at 49, 53 and 57 MiB (each a logical
+/// partition 2048 sectors after it for 6144, of types 0x07, 0x0C and
+/// 0x83, the first two linked to the next at 8192 and 16384 sectors into
+/// the extended partition), its markers at 17 MiB and 54 MiB, and
+/// nothing else written (the kernel wrote no table of its own).
+fn mbr_partition_test_check(image: &[u8]) -> Result {
+    let mut want = mbr_test_table(&[
+        (0x80, 0x07, 2048, 32768),
+        (0, 0x0c, 34816, 65536),
+        (0, 0x05, 100352, 24576),
+        (0, 0x0b, 124928, 6144),
+    ]);
+    want[440..444].copy_from_slice(&0x6a1a_d15cu32.to_le_bytes());
+    let mut sectors: Vec<(usize, Vec<u8>, &str)> = vec![(0, want.to_vec(), "the MBR")];
+    let ebrs = [
+        (100352usize, mbr_test_table(&[(0, 0x07, 2048, 6144), (0, 0x05, 8192, 8192)])),
+        (108544, mbr_test_table(&[(0, 0x0c, 2048, 6144), (0, 0x05, 16384, 8192)])),
+        (116736, mbr_test_table(&[(0, 0x83, 2048, 6144)])),
+    ];
+    for (lba, ebr) in ebrs {
+        sectors.push((lba * 512, ebr.to_vec(), "an EBR"));
     }
-    let marker = b"written by mbr_partition_test at 17 MiB";
-    let at = 17 << 20;
-    if !image[at..].starts_with(marker)
-        || image[at + marker.len()..at + 512].iter().any(|&b| b != 0)
-    {
-        return Err("the sector at 17 MiB does not hold mbr_partition_test's marker".into());
+    for (at, text) in [
+        (17usize << 20, &b"written by mbr_partition_test at 17 MiB"[..]),
+        (54 << 20, &b"written by mbr_partition_test at 54 MiB"[..]),
+    ] {
+        let mut marker = vec![0u8; 512];
+        marker[..text.len()].copy_from_slice(text);
+        sectors.push((at, marker, "a marker"));
     }
-    let elsewhere = image[512..at].iter().chain(&image[at + 512..]).position(|&b| b != 0);
-    if let Some(i) = elsewhere {
+    sectors.sort_by_key(|s| s.0);
+    let mut from = 0;
+    for (at, want, what) in &sectors {
+        if image[*at..*at + 512] != want[..] {
+            return Err(format!(
+                "the sector at byte {at} is not {what} mbr_partition_test wrote there"
+            ));
+        }
+        if let Some(i) = image[from..*at].iter().position(|&b| b != 0) {
+            return Err(format!(
+                "the disk was written outside the sectors mbr_partition_test wrote (byte {})",
+                from + i
+            ));
+        }
+        from = at + 512;
+    }
+    if let Some(i) = image[from..].iter().position(|&b| b != 0) {
         return Err(format!(
-            "the disk was written outside sector 0 and the marker (byte {})",
-            i + 512
+            "the disk was written outside the sectors mbr_partition_test wrote (byte {})",
+            from + i
         ));
     }
     Ok(())
@@ -26918,13 +27905,56 @@ fn partition_test_check(image: &[u8]) -> Result {
 const DISK_BOOT_SCENARIOS: &[&str] = &[
     "boot_from_disk",
     "install_to_disk",
+    "install_bios",
     "install_gui",
     "install_unattended",
     "install_free_space",
     "install_free_space_esp",
 ];
 
-/// Disk scenarios whose earlier boots end by restarting the machine (an
+/// {21686148-6449-6E6F-744E-656564454649}, "Hah!IdontNeedEFI": a BIOS
+/// boot partition, where Limine's second stage goes on a GPT disk.
+const BIOS_BOOT_TYPE: [u8; 16] = *b"Hah!IdontNeedEFI";
+
+/// install_bios's disk after its boots (its first MiB): a GPT whose third
+/// entry is a BIOS boot partition from LBA 34 to 2047, holding Limine's
+/// second stage; sector 0 Limine's first stage (its OEM name `LIMINE`),
+/// pointing at that partition (the byte offset at 0x1a4, as Limine's
+/// `bios-install` writes it), with the protective MBR's partition entry
+/// (type 0xEE) and the boot signature kept.
+fn install_bios_check(image: &[u8]) -> Result {
+    let s0 = &image[..512];
+    if &s0[3..9] != b"LIMINE" {
+        return Err(format!(
+            "install_bios: sector 0 is not Limine's first stage: {:02x?}",
+            &s0[..16]
+        ));
+    }
+    if s0[510..512] != [0x55, 0xaa] || s0[0x1be + 4] != 0xee {
+        return Err("install_bios: sector 0 lost the protective MBR's entry or signature".into());
+    }
+    let stage2 = u64::from_le_bytes(s0[0x1a4..0x1ac].try_into().unwrap_or_default());
+    if stage2 != 34 * 512 {
+        return Err(format!("install_bios: stage 2 at byte {stage2:#x}, not LBA 34's"));
+    }
+    if &image[512..520] != b"EFI PART" {
+        return Err("install_bios: no GPT header in sector 1".into());
+    }
+    let entry = &image[1024 + 2 * 128..1024 + 3 * 128];
+    let first = u64::from_le_bytes(entry[32..40].try_into().unwrap_or_default());
+    let last = u64::from_le_bytes(entry[40..48].try_into().unwrap_or_default());
+    if entry[..16] != BIOS_BOOT_TYPE || (first, last) != (34, 2047) {
+        return Err(format!(
+            "install_bios: GPT entry 3 is not a BIOS boot partition at LBA 34-2047 ({first}-{last})"
+        ));
+    }
+    if image[34 * 512..35 * 512].iter().all(|&b| b == 0) {
+        return Err("install_bios: the BIOS boot partition is empty".into());
+    }
+    Ok(())
+}
+
+/// Disk scenarios whose earlier boots end by restarting the machine/// Disk scenarios whose earlier boots end by restarting the machine (an
 /// unattended install's `reboot = yes`): QEMU's `-no-reboot` makes the
 /// reset its end, with status 0 rather than isa-debug-exit's (their
 /// expected lines name the kernel's `power:` line, which tells a restart
@@ -27103,8 +28133,17 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
 /// whole of it (DiskScenario's `setup` and `check` see the first MiB of a
 /// disk larger than 64 MiB): a GPT over a 512 MiB disk with partitions
 /// holding known bytes, for the free-space installs (ROADMAP IN step 4).
-/// (scenario, lay out, check after the last boot).
-type FileDisk = (&'static str, fn(&Path) -> Result, fn(&Path) -> Result);
+/// (scenario, lay out, check after the last boot); an ARM64 twin's
+/// (`arm_install_free_space_esp`) is its x64 scenario's, told the
+/// machine's architecture (whose removable-media loader is BOOTAA64.EFI).
+type FileDisk = (&'static str, fn(&Path, bool) -> Result, fn(&Path, bool) -> Result);
+
+/// The scenario's FILE_DISKS entry (its twin's base's), and whether its
+/// machine is aarch64.
+fn file_disk(name: &str) -> Option<(&'static FileDisk, bool)> {
+    let base = scenario_base(name);
+    FILE_DISKS.iter().find(|(n, _, _)| *n == base).map(|d| (d, is_aarch64_scenario(name)))
+}
 const FILE_DISKS: &[FileDisk] = &[
     ("install_free_space", free_space_setup, free_space_check),
     ("install_free_space_esp", free_space_esp_setup, free_space_esp_check),
@@ -27123,6 +28162,13 @@ const FREE_SPACE_ESP: (u64, u64) = (1, 100);
 const FREE_SPACE_ESP_DATA: (u64, u64) = (101, 16);
 /// The file another system keeps in its EFI system partition there.
 const FREE_SPACE_THEIRS: &str = "EFI/Microsoft/Boot/bootmgfw.efi";
+/// Its loader at the firmware's removable-media path, as Windows keeps a
+/// copy of its boot manager there: bytes the firmware cannot start, so
+/// that a boot that reaches gala is its boot entry's. The machine's
+/// default loader's name (`limine_efi`).
+fn free_space_theirs_removable_path(aarch64: bool) -> String {
+    format!("EFI/BOOT/{}", limine_efi(aarch64))
+}
 
 /// The known bytes of a data partition: `len` bytes, a pattern of the
 /// partition's `seed` and each byte's offset (no two sectors alike).
@@ -27236,7 +28282,7 @@ fn free_space_parts() -> [GptPart<'static>; 2] {
     ]
 }
 
-fn free_space_setup(path: &Path) -> Result {
+fn free_space_setup(path: &Path, _aarch64: bool) -> Result {
     let [a, b] = FREE_SPACE_PARTS;
     write_gpt_file(path, &free_space_parts())?;
     write_image_at(path, a.0 << 20, &known_bytes(1, (a.1 << 20) as usize))?;
@@ -27246,7 +28292,7 @@ fn free_space_setup(path: &Path) -> Result {
 /// After install_free_space: the two data partitions' entries (first and
 /// second, unchanged) and bytes, gala's EFI system partition (third: 256
 /// MiB at 33 MiB) and C: (fourth: the rest of the free run, 191 MiB).
-fn free_space_check(path: &Path) -> Result {
+fn free_space_check(path: &Path, _aarch64: bool) -> Result {
     let entries = read_gpt_file(path)?;
     let mut want = vec![0u8; FREE_SPACE_DISK];
     write_gpt(&mut want, PARTITION_TEST_DISK_ID, &free_space_parts());
@@ -27269,6 +28315,11 @@ fn free_space_theirs() -> Vec<u8> {
     known_bytes(9, 5000)
 }
 
+/// What it holds at `free_space_theirs_removable_path`.
+fn free_space_theirs_removable() -> Vec<u8> {
+    known_bytes(10, 4000)
+}
+
 /// install_free_space_esp's GPT entries as laid out.
 fn free_space_esp_parts() -> [GptPart<'static>; 2] {
     let range = |(first, mib): (u64, u64)| (first << 11, ((first + mib) << 11) - 1);
@@ -27283,7 +28334,7 @@ fn free_space_esp_parts() -> [GptPart<'static>; 2] {
 /// partition made by mtools as another system's would be (FAT32 with
 /// Windows' 1 KiB clusters for 100 MiB, its boot manager's path and no
 /// `EFI/BOOT`), the data partition's known bytes.
-fn free_space_esp_setup(path: &Path) -> Result {
+fn free_space_esp_setup(path: &Path, aarch64: bool) -> Result {
     write_gpt_file(path, &free_space_esp_parts())?;
     let work = path.with_extension("esp-work");
     let _ = fs::remove_dir_all(&work);
@@ -27291,6 +28342,9 @@ fn free_space_esp_setup(path: &Path) -> Result {
     let esp = work.join("esp.img");
     let theirs = work.join("bootmgfw.efi");
     fs::write(&theirs, free_space_theirs()).map_err(|e| format!("{theirs:?}: {e}"))?;
+    let removable = work.join("bootx64.efi");
+    fs::write(&removable, free_space_theirs_removable())
+        .map_err(|e| format!("{removable:?}: {e}"))?;
     let sectors = (FREE_SPACE_ESP.1 << 11).to_string();
     run_quiet(
         Command::new("mformat")
@@ -27305,16 +28359,14 @@ fn free_space_esp_setup(path: &Path) -> Result {
         "::/EFI",
         "::/EFI/Microsoft",
         "::/EFI/Microsoft/Boot",
+        "::/EFI/BOOT",
     ]))
     .map_err(|e| format!("{e} (mmd is in mtools)"))?;
-    run_quiet(
-        Command::new("mcopy")
-            .arg("-i")
-            .arg(&esp)
-            .arg(&theirs)
-            .arg(format!("::/{FREE_SPACE_THEIRS}")),
-    )
-    .map_err(|e| format!("{e} (mcopy is in mtools)"))?;
+    let removable_at = free_space_theirs_removable_path(aarch64);
+    for (file, at) in [(&theirs, FREE_SPACE_THEIRS), (&removable, removable_at.as_str())] {
+        run_quiet(Command::new("mcopy").arg("-i").arg(&esp).arg(file).arg(format!("::/{at}")))
+            .map_err(|e| format!("{e} (mcopy is in mtools)"))?;
+    }
     let fat = fs::read(&esp).map_err(|e| format!("reading {esp:?}: {e}"))?;
     write_image_at(path, FREE_SPACE_ESP.0 << 20, &fat)?;
     let _ = fs::remove_dir_all(&work);
@@ -27328,9 +28380,10 @@ fn free_space_esp_setup(path: &Path) -> Result {
 /// After install_free_space_esp: the EFI system partition's and the data
 /// partition's entries unchanged, gala's C: third (from 117 MiB to the
 /// usable end, 394 MiB); the data partition's bytes; the EFI system
-/// partition's volume clean by `fsck.fat -n`, the other system's file as
-/// it was and gala's loader at the removable-media path.
-fn free_space_esp_check(path: &Path) -> Result {
+/// partition's volume clean by `fsck.fat -n`, the other system's files
+/// as they were (its loader at the removable-media path among them) and
+/// gala's loader in EFI/gala/.
+fn free_space_esp_check(path: &Path, aarch64: bool) -> Result {
     let entries = read_gpt_file(path)?;
     let mut want = vec![0u8; FREE_SPACE_DISK];
     write_gpt(&mut want, PARTITION_TEST_DISK_ID, &free_space_esp_parts());
@@ -27375,8 +28428,13 @@ fn free_space_esp_check(path: &Path) -> Result {
     if mtype(FREE_SPACE_THEIRS)? != free_space_theirs() {
         return Err(format!("the EFI system partition's {FREE_SPACE_THEIRS} changed"));
     }
-    if mtype("EFI/BOOT/BOOTX64.EFI")?.is_empty() {
-        return Err("the EFI system partition's EFI/BOOT/BOOTX64.EFI is empty".into());
+    let removable = free_space_theirs_removable_path(aarch64);
+    if mtype(&removable)? != free_space_theirs_removable() {
+        return Err(format!("the EFI system partition's {removable} changed"));
+    }
+    let ours = format!("EFI/gala/{}", limine_efi(aarch64));
+    if mtype(&ours)?.is_empty() {
+        return Err(format!("the EFI system partition's {ours} is empty"));
     }
     let _ = fs::remove_dir_all(&work);
     Ok(())
@@ -27554,6 +28612,8 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
         );
         return Ok(Some(kept));
     }
+    // A new machine: its firmware's variables start as OVMF's.
+    let _ = fs::remove_file(machine_vars(&kept));
     let need = d.host_mib.unwrap_or(d.size as u64 >> 20);
     if env::var_os("XTASK_LOW_DISK").is_none() {
         check_disk_space(name, need + MIN_FREE_MIB).map_err(|e| {
@@ -27593,11 +28653,29 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
         (&f).write_all(&image)
     });
     made.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    for (i, extra) in extra_disks(name).iter().enumerate() {
+        let mut image = vec![0u8; if extra.size <= 64 << 20 { extra.size } else { 1 << 20 }];
+        (extra.setup)(&mut image);
+        let at = extra_disk_path(iso, i + 1);
+        // Sparse, as the scenario's own: only the sectors setup wrote.
+        let made = fs::File::create(&at).and_then(|mut f| {
+            use std::io::{Seek, SeekFrom, Write};
+            f.set_len(extra.size as u64)?;
+            for (n, sector) in image.chunks(512).enumerate() {
+                if sector.iter().any(|&b| b != 0) {
+                    f.seek(SeekFrom::Start(n as u64 * 512))?;
+                    f.write_all(sector)?;
+                }
+            }
+            Ok(())
+        });
+        made.map_err(|e| format!("cannot write {}: {e}", at.display()))?;
+    }
     if MADE_BOOT_DISKS.contains(&name) {
         boot_disk(iso, &path)?;
     }
-    if let Some((_, lay_out, _)) = FILE_DISKS.iter().find(|(n, _, _)| *n == name) {
-        lay_out(&path)?;
+    if let Some(((_, lay_out, _), aarch64)) = file_disk(name) {
+        lay_out(&path, aarch64)?;
     }
     if name == "office_install_local" || name == "office_install_gui" {
         let source = office_source()?;
@@ -27695,8 +28773,16 @@ fn office_source_command(args: &[String]) -> Result {
 /// Checks scenario `name`'s disk image after its run.
 fn check_disk(name: &str, path: &Path) -> Result {
     let Some(d) = disk_scenario(name) else { return Ok(()) };
-    if let Some((_, _, check)) = FILE_DISKS.iter().find(|(n, _, _)| *n == name) {
-        return check(path);
+    if let Some(((_, _, check), aarch64)) = file_disk(name) {
+        return check(path, aarch64);
+    }
+    for (i, extra) in extra_disks(name).iter().enumerate() {
+        let at = extra_disk_beside(path, i + 1);
+        let mut image = vec![0u8; if extra.size <= 64 << 20 { extra.size } else { 1 << 20 }];
+        fs::File::open(&at)
+            .and_then(|mut f| f.read_exact(&mut image))
+            .map_err(|e| format!("cannot read {}: {e}", at.display()))?;
+        (extra.check)(&image).map_err(|e| format!("disk {} ({}): {e}", i + 1, at.display()))?;
     }
     // Images up to 64 MiB whole (a GPT's backup is at the end); of larger
     // ones the first MiB (what their checks look at).
@@ -27730,15 +28816,19 @@ fn earlier_boots(name: &str, iso: &Path, boot: Boot, timeout: Duration, disk: &P
         }
         None => None,
     };
-    let result = boot_earlier(d, earlier.as_deref().unwrap_or(iso), iso, boot, timeout, disk);
+    let twin = twin_base(name).is_some();
+    let result = boot_earlier(d, twin, earlier.as_deref().unwrap_or(iso), iso, boot, timeout, disk);
     if let Some(earlier) = earlier {
         let _ = fs::remove_file(earlier);
     }
     result
 }
 
+/// `d`'s earlier boots, of its ARM64 twin's machine when `twin` (their
+/// expected lines through `twin_line`).
 fn boot_earlier(
     d: &DiskScenario,
+    twin: bool,
     image: &Path,
     iso: &Path,
     boot: Boot,
@@ -27751,7 +28841,11 @@ fn boot_earlier(
             run_vm(image, boot, timeout, None, false, Some(disk), screen, None)?;
         let kept = iso.with_extension(format!("boot{}.serial.log", n + 1));
         let _ = fs::write(&kept, &serial);
-        let missing: Vec<&str> = expect.iter().copied().filter(|e| !serial.contains(e)).collect();
+        let missing: Vec<&str> = expect
+            .iter()
+            .map(|&e| if twin { twin_line(e) } else { e })
+            .filter(|e| !serial.contains(e))
+            .collect();
         let want = if d.earlier_fail {
             QEMU_EXIT_FAILURE
         } else if EARLIER_RESTART.contains(&d.name) {
@@ -27760,11 +28854,17 @@ fn boot_earlier(
             QEMU_EXIT_SUCCESS
         };
         if status.and_then(|s| s.code()) != Some(want) || !missing.is_empty() {
+            // Beside the failed last boots' logs in target/failed, which CI
+            // uploads: the copy next to the image stays on the runner.
+            let failed = target_dir().join("failed").join(format!("{}.boot{}.log", d.name, n + 1));
+            let _ = fs::create_dir_all(target_dir().join("failed"))
+                .and_then(|()| fs::write(&failed, &serial));
             return Err(format!(
-                "boot {} of {} failed (lacks {missing:?}; serial log: {})",
+                "boot {} of {} failed (lacks {missing:?}; serial log: {}, kept as {})",
                 n + 1,
                 d.earlier_boots.len() + 1,
-                kept.display()
+                kept.display(),
+                failed.display()
             ));
         }
     }
@@ -29992,6 +31092,13 @@ fn boot_vm<'a>(vm: &Vm<'a>, iso: &Path) -> (BootTime, Vec<(&'a Scenario, Result)
         (None, Some(p)) => Some((p.at.to_string(), format!("test-{}", p.name), false)),
         _ => None,
     };
+    if let (Some(_), Some(scenario)) = (&save, single)
+        && !extra_disks(scenario).is_empty()
+    {
+        return fail(format!(
+            "{scenario} has more than one disk (EXTRA_DISKS), and a machine snapshot keeps one"
+        ));
+    }
     if let Some((_, name, _)) = &save {
         let dir = snapshot::root(&target_dir()).join(name);
         if pair.is_some() {
@@ -31116,6 +32223,23 @@ mod release_tree_tests {
         assert!(boots_from_disk("install_to_disk"));
         assert!(!boots_from_disk("earlier-arm_install_to_disk"));
     }
+
+    /// arm_install_free_space_esp's disk is its x64 scenario's, laid out
+    /// and checked for an aarch64 machine, and its earlier boot expects
+    /// the boot entry to name the machine's own loader.
+    #[test]
+    fn the_aarch64_free_space_install_has_its_machines_loader() {
+        let (d, aarch64) = file_disk("arm_install_free_space_esp").expect("a file disk");
+        assert_eq!(d.0, "install_free_space_esp");
+        assert!(aarch64);
+        assert!(!file_disk("install_free_space_esp").expect("a file disk").1);
+        assert_eq!(free_space_theirs_removable_path(true), "EFI/BOOT/BOOTAA64.EFI");
+        assert_eq!(
+            twin_line(" names \\EFI\\gala\\BOOTX64.EFI on partition 1"),
+            " names \\EFI\\gala\\BOOTAA64.EFI on partition 1"
+        );
+        assert!(boots_from_disk("arm_install_free_space_esp"));
+    }
 }
 
 /// What `cargo xtask iso` runs without a command line: a few programs that
@@ -31611,6 +32735,27 @@ mod module_sets {
     /// `cargo xtask test` builds only um, so a set read from the build is
     /// empty in a clean tree and every program whose DLL needs another
     /// dies of a module nobody listed.
+    /// gala.exe imports kernel32 and ntdll and nothing else, so it starts
+    /// on every image, whatever DLLs a scenario lists (`mcp_test` starts
+    /// it with only those two): a static advapi32 import for the boot
+    /// entry's privilege made gala_mcp's gala.exe die of a missing DLL.
+    /// What it needs beyond them it looks up at run time.
+    #[test]
+    fn gala_exe_imports_only_kernel32_and_ntdll() {
+        for path in ["user/bin/gala.exe", "user/bin/arm64/gala.exe"] {
+            let image = fs::read(root().join(path)).expect("the checked-in gala.exe");
+            let names = import_names(&image);
+            assert!(!names.is_empty(), "{path}: no import table read");
+            for name in &names {
+                assert!(
+                    name.eq_ignore_ascii_case("kernel32.dll")
+                        || name.eq_ignore_ascii_case("ntdll.dll"),
+                    "{path} imports {name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_set_is_read_from_the_checked_in_dlls() {
         let path = shipped_dll("advapi32.dll");
@@ -32351,6 +33496,21 @@ mod health {
         assert!(judge_log(&s, Some(QEMU_EXIT_SUCCESS), false, &log).is_err());
     }
 
+    /// Limine's BIOS boot code comes out of the C array it ships as.
+    #[test]
+    fn limines_bios_code_is_read_from_its_c_array() {
+        let mut sector = vec![0u8; 513];
+        sector[510] = 0x55;
+        sector[511] = 0xaa;
+        sector[512] = 0x7f;
+        let items: Vec<String> = sector.iter().map(|b| format!("0x{b:02x}")).collect();
+        let text = format!("const uint8_t data[] = {{\n    {},\n}};\n", items.join(", "));
+        assert_eq!(parse_c_bytes(&text).unwrap(), sector);
+        assert!(parse_c_bytes("const uint8_t d[] = { 0x00, 0x01 };").is_err());
+        assert!(parse_c_bytes("const uint8_t d[] = { 0x00, zz };").is_err());
+        assert!(parse_c_bytes("nothing").is_err());
+    }
+
     /// Each architecture's addresses are resolved against its own kernel:
     /// the log says which it ran on.
     #[test]
@@ -32617,6 +33777,20 @@ mod snapshot_scenarios {
             .filter(|s| s.name == "hotswap_machine" || s.name == "khotswap_both")
             .collect();
         assert_eq!(plan_vms(&pair).len(), 2);
+    }
+
+    /// A scenario given devices of its own, or whose run acts on them
+    /// through the monitor, boots alone (`own_devices`): static_link_test,
+    /// whose command line is only `run=`, was batched with iphlpapi_test
+    /// and found no card of its own.
+    #[test]
+    fn scenarios_with_their_own_devices_are_never_batched() {
+        let lists = [CARD_SCENARIOS, USB_NET_SCENARIOS, DHCP_SCENARIOS, TWO_NIC_SCENARIOS];
+        let names = lists.iter().flat_map(|l| l.iter().copied());
+        for name in names.chain(LINK_STEPS.iter().map(|(n, _)| *n)) {
+            let Some(s) = scenarios().iter().find(|s| s.name == name) else { continue };
+            assert_eq!(batchable(s), None, "{name} would be batched");
+        }
     }
 }
 

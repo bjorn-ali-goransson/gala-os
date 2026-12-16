@@ -35,6 +35,7 @@ mod paint;
 pub mod pkg;
 mod present;
 pub mod tray;
+pub mod wifi;
 
 use super::object::ObjectRef;
 use super::platform;
@@ -326,6 +327,8 @@ pub const MAX_TILES: usize = GRID_COLUMNS * 4;
 pub enum Launch {
     Program(&'static Program),
     Linux(linux::Request),
+    /// The network flyout's `gala wifi` command (`wifi::Request`).
+    Wifi(wifi::Request),
 }
 
 impl Launch {
@@ -333,7 +336,7 @@ impl Launch {
     pub fn program(self) -> Option<&'static Program> {
         match self {
             Launch::Program(p) => Some(p),
-            Launch::Linux(_) => None,
+            Launch::Linux(_) | Launch::Wifi(_) => None,
         }
     }
 }
@@ -535,6 +538,10 @@ enum Hit {
     ContextItem(usize),
     /// A notification-area icon (its window and id).
     Tray(u64, u32),
+    /// The network icon (the shell's own, right of the programs'), and
+    /// its open flyout.
+    WifiIcon,
+    WifiPanel,
     /// The balloon (NIF_INFO) on show.
     Balloon,
     /// The taskbar's context menu's item ("Task Manager"), and the rest
@@ -794,6 +801,8 @@ pub struct Desktop {
     /// text goes as last told to the platform (`note_typing`).
     session: u32,
     typing: Typing,
+    /// The network icon and flyout (`wifi`).
+    wifi: wifi::Wifi,
 }
 
 /// Where typed text goes on a desktop: what decides whether a touch
@@ -872,6 +881,7 @@ impl Desktop {
             consent_answer: None,
             session: 0,
             typing: Typing::Nothing,
+            wifi: wifi::Wifi::new(),
         }
     }
 
@@ -1277,6 +1287,12 @@ impl Desktop {
             }
             return;
         }
+        // The network flyout takes the keys while it is open.
+        if self.wifi.flyout.is_some() {
+            self.wifi_key(vk, down);
+            self.refresh();
+            return;
+        }
         // With the menu open, typing searches its programs: Enter starts
         // the first, Escape closes it, Backspace deletes.
         if self.menu.is_some() {
@@ -1368,13 +1384,36 @@ impl Desktop {
     fn tray_slots(&self) -> Vec<((u64, u32), Rect)> {
         let n = self.tray.visible().count() as i64;
         let top = self.s.screen.1 - i64::from(TASKBAR) + 4;
-        let x0 = self.s.screen.0 - CLOCK_W - n * tray::SLOT;
+        let own = i64::from(self.wifi_slot().is_some());
+        let x0 = self.s.screen.0 - CLOCK_W - (n + own) * tray::SLOT;
         let mut out = Vec::new();
         for (i, icon) in self.tray.visible().enumerate() {
             let r = Rect { x: x0 + i as i64 * tray::SLOT, y: top, w: tray::SLOT, h: 40 };
             let _ = out.try_push(((icon.hwnd, icon.uid), r));
         }
         out
+    }
+
+    /// The network icon's slot, next to the clock (the programs' icons
+    /// left of it), while there is a wireless adapter.
+    fn wifi_slot(&self) -> Option<Rect> {
+        self.wifi.shown()?;
+        let top = self.s.screen.1 - i64::from(TASKBAR) + 4;
+        Some(Rect { x: self.s.screen.0 - CLOCK_W - tray::SLOT, y: top, w: tray::SLOT, h: 40 })
+    }
+
+    /// The open network flyout's rectangle: at the right, above the
+    /// taskbar.
+    fn wifi_rect(&self) -> Option<Rect> {
+        let f = self.wifi.flyout.as_ref()?;
+        let state = self.wifi.shown()?;
+        let h = f.height(state);
+        Some(Rect {
+            x: self.s.screen.0 - wifi::W - 12,
+            y: self.s.screen.1 - i64::from(TASKBAR) - 12 - h,
+            w: wifi::W,
+            h,
+        })
     }
 
     /// Where the card above the notification area goes: the balloon at
@@ -1532,6 +1571,11 @@ impl Desktop {
         {
             return Hit::Balloon;
         }
+        if let Some(r) = self.wifi_rect()
+            && r.contains(x, y)
+        {
+            return Hit::WifiPanel;
+        }
         if self.menu.is_some()
             && let Some(r) = self.context_rect()
             && r.contains(x, y)
@@ -1573,6 +1617,9 @@ impl Desktop {
         if self.taskbar_rect().contains(x, y) {
             if self.start_rect().contains(x, y) {
                 return Hit::Start;
+            }
+            if self.wifi_slot().is_some_and(|r| r.contains(x, y)) {
+                return Hit::WifiIcon;
             }
             for (key, r) in self.tray_slots() {
                 if r.contains(x, y) {
@@ -1821,7 +1868,7 @@ impl Desktop {
         for h in [old, hit] {
             match h {
                 Hit::Start | Hit::Task(_) | Hit::Taskbar => self.taskbar_dirty = true,
-                Hit::Tray(..) => {
+                Hit::Tray(..) | Hit::WifiIcon => {
                     self.taskbar_dirty = true;
                     self.card_dirty = true;
                 }
@@ -1845,10 +1892,17 @@ impl Desktop {
         // the menu and so is what the click was aimed at.
         if self.menu.is_some() && !hit.in_menu() && hit != Hit::Start {
             self.close_menu();
-            if hit != Hit::Balloon {
+            if hit != Hit::Balloon && hit != Hit::WifiIcon {
                 self.pressed = Hit::Nothing;
                 return;
             }
+        }
+        // A click beside the open network flyout closes it (and does
+        // nothing else); one on its icon closes it too, below.
+        if self.wifi.flyout.is_some() && !matches!(hit, Hit::WifiPanel | Hit::WifiIcon) {
+            self.close_wifi();
+            self.pressed = Hit::Nothing;
+            return;
         }
         // A click beside the open context menu closes it (and does nothing
         // else).
@@ -1907,6 +1961,14 @@ impl Desktop {
             | Hit::LinuxDismiss(_)
             | Hit::ContextItem(_) => self.menu_dirty = true,
             Hit::Tray(h, u) => self.tray.button((h, u), tray::Button::Left, true, x, y),
+            Hit::WifiIcon => {
+                if self.wifi.flyout.is_some() {
+                    self.close_wifi();
+                } else {
+                    self.open_wifi();
+                }
+            }
+            Hit::WifiPanel => self.wifi_pointer(x, y, true, false),
             Hit::Nothing | Hit::Taskbar | Hit::Balloon | Hit::BarMenuItem | Hit::BarMenu => {}
         }
     }
@@ -2057,6 +2119,7 @@ impl Desktop {
                 self.tray.balloon_clicked();
                 self.card_dirty = true;
             }
+            (Hit::WifiPanel, _) => self.wifi_pointer(x, y, false, true),
             (h, _) if h.in_menu() => self.menu_dirty = true,
             _ => {}
         }
@@ -2405,6 +2468,9 @@ impl Desktop {
     /// What the start menu asked to start, once (a program becomes the
     /// most recent).
     pub fn take_launch(&mut self) -> Option<Launch> {
+        if let Some(r) = self.wifi.launch.take() {
+            return Some(Launch::Wifi(r));
+        }
         if let Some(r) = self.linux_launch.take() {
             return Some(Launch::Linux(r));
         }
@@ -2419,6 +2485,7 @@ impl Desktop {
     }
 
     fn open_menu(&mut self) {
+        self.close_wifi();
         self.search_len = 0;
         self.context = None;
         self.menu_dirty = true;
@@ -2519,6 +2586,18 @@ impl Desktop {
             let r = self.menu_rect();
             self.s.add_damage(r);
         }
+        let flyout = self.wifi_rect();
+        if let (Some(r), Some(state)) = (flyout, self.wifi.shown().copied())
+            && let Some(f) = &mut self.wifi.flyout
+            && (f.dirty || self.wifi.drawn != Some(r))
+        {
+            f.canvas = f.render(&state);
+            f.dirty = false;
+            if let Some(was) = self.wifi.drawn.replace(r) {
+                self.s.add_damage(shadow_bounds(was));
+            }
+            self.s.add_damage(shadow_bounds(r));
+        }
         let r = self.consent_rect();
         if let Some(p) = &mut self.consent
             && p.dirty
@@ -2527,6 +2606,117 @@ impl Desktop {
             p.dirty = false;
             self.s.add_damage(shadow_bounds(r));
         }
+    }
+
+    // ---- The network icon and flyout (`wifi`) ---------------------------
+
+    /// Opens the network flyout (closing the start menu and the
+    /// taskbar's menu) and asks for a scan, as Windows does.
+    fn open_wifi(&mut self) {
+        let Some(state) = self.wifi.shown().copied() else { return };
+        self.close_menu();
+        self.bar_menu = None;
+        self.wifi.flyout = Some(wifi::Flyout::new(&state));
+        self.wifi.launch = Some(wifi::Request { op: wifi::Op::Scan, ssid: wifi::Ssid::EMPTY });
+        self.wifi.note(wifi::Logged::Opened(state.count));
+        self.taskbar_dirty = true;
+        self.card_dirty = true;
+    }
+
+    /// Closes it (a password being typed is wiped with it).
+    fn close_wifi(&mut self) {
+        if self.wifi.flyout.take().is_some() {
+            if let Some(r) = self.wifi.drawn.take() {
+                self.s.add_damage(shadow_bounds(r));
+            }
+            self.wifi.note(wifi::Logged::Closed);
+            self.taskbar_dirty = true;
+        }
+    }
+
+    fn wifi_key(&mut self, vk: u8, down: bool) {
+        let Some(state) = self.wifi.shown().copied() else { return };
+        let shift = self.shift;
+        let act = self.wifi.flyout.as_mut().and_then(|f| f.key(&state, vk, down, shift));
+        if let Some(act) = act {
+            self.wifi_act(act);
+        }
+    }
+
+    fn wifi_pointer(&mut self, x: i64, y: i64, pressed: bool, released: bool) {
+        let (Some(r), Some(state)) = (self.wifi_rect(), self.wifi.shown().copied()) else {
+            return;
+        };
+        let act = self
+            .wifi
+            .flyout
+            .as_mut()
+            .and_then(|f| f.pointer(&state, x - r.x, y - r.y, pressed, released));
+        if let Some(act) = act {
+            self.wifi_act(act);
+        }
+    }
+
+    /// Does what the flyout asked: a `gala wifi` command to run (the
+    /// free functions start it), its word on the status line until the
+    /// agent's.
+    fn wifi_act(&mut self, act: wifi::Act) {
+        use wifi::{Act, Op, Request};
+        let (request, word) = match act {
+            Act::Close => {
+                self.close_wifi();
+                return;
+            }
+            Act::Refused(why) => {
+                if let Some(f) = &mut self.wifi.flyout {
+                    f.local = Some(why);
+                    f.dirty = true;
+                }
+                self.wifi.note(wifi::Logged::Refused(why));
+                return;
+            }
+            Act::Connect { ssid, password: true } => {
+                let Some(f) = &mut self.wifi.flyout else { return };
+                // The one waiting before (its process never asked) goes.
+                self.wifi.secret = Some(wifi::Secret::take_from(f, ssid));
+                (Request { op: Op::ConnectWithPassword, ssid }, "Connecting...")
+            }
+            Act::Connect { ssid, password: false } => {
+                (Request { op: Op::Connect, ssid }, "Connecting...")
+            }
+            Act::Disconnect { ssid } => (Request { op: Op::Disconnect, ssid }, "Disconnecting..."),
+            Act::Forget { ssid } => (Request { op: Op::Forget, ssid }, "Forgetting..."),
+        };
+        self.wifi.launch = Some(request);
+        self.wifi.note(wifi::Logged::Asked(request));
+        if let Some(f) = &mut self.wifi.flyout {
+            f.local = Some(word);
+            f.dirty = true;
+        }
+    }
+
+    /// What the agent says now: the icon, the tip and the open flyout
+    /// follow it (no adapter: neither icon nor flyout).
+    fn set_wifi_state(&mut self, state: wifi::State) {
+        self.wifi.state = Some(state);
+        if !state.present {
+            self.close_wifi();
+        } else if let Some(f) = &mut self.wifi.flyout {
+            f.follow(&state);
+        }
+        self.taskbar_dirty = true;
+        self.card_dirty = true;
+        self.refresh();
+    }
+
+    /// The agent went: no icon until another says there is an adapter.
+    fn wifi_agent_gone(&mut self) {
+        self.close_wifi();
+        self.wifi.agent = None;
+        self.wifi.state = None;
+        self.taskbar_dirty = true;
+        self.card_dirty = true;
+        self.refresh();
     }
 
     // ---- UAC's consent prompt (`consent`, `nt::elevate`) ---------------
@@ -2703,6 +2893,24 @@ impl Desktop {
                 }
             }
         }
+        // The network icon: its bars, lit under the pointer or while its
+        // flyout is open.
+        if let (Some(r), Some(state)) = (self.wifi_slot(), self.wifi.shown()) {
+            let (x, y) = (r.x, r.y - top);
+            let lit = if self.wifi.flyout.is_some() {
+                170
+            } else if self.hover == Hit::WifiIcon {
+                130
+            } else {
+                0
+            };
+            if lit > 0 {
+                c.round_rect(x + 2, y + 4, r.w - 4, r.h - 8, 4, 0x00ff_ffff, 0x00ff_ffff, lit);
+            }
+            let side = tray::ICON as i64;
+            let (ix, iy) = (x + (r.w - side) / 2, y + (r.h - side) / 2);
+            wifi::bars_icon(&mut c, ix, iy, state.bars, state.is_connected());
+        }
         // The clock: the time over the date, right-aligned.
         let (time, tn, date, dn) = clock(self.minute);
         let tw = Font::Ui12.measure(time[..tn].iter().map(|&b| b as char));
@@ -2748,6 +2956,20 @@ impl Desktop {
                 c.text(16, y, utf16(&b.text[from..to]), TEXT_DIM, Font::Ui12, r.w - 16);
                 y += 18;
             }
+            return Some((r, c));
+        }
+        if self.hover == Hit::WifiIcon && self.wifi.flyout.is_none() {
+            let state = self.wifi.shown()?;
+            let slot = self.wifi_slot()?;
+            let mut tip = [0u8; 96];
+            let n = wifi_tip(state, &mut tip);
+            let text = core::str::from_utf8(&tip[..n]).unwrap_or("Wi-Fi");
+            let tw = Font::Ui12.measure(text.chars()).min(420);
+            let r = self.card_rect(tw + 18, 30, Some(slot));
+            let mut c = Canvas::new(r.w, r.h, 0)?;
+            c.round_rect(0, 0, r.w, r.h, 4, MENU_COLOR, MENU_COLOR, 255);
+            c.round_outline(0, 0, r.w, r.h, 4, MENU_BORDER, 255);
+            c.text(9, 8, text.chars(), TEXT, Font::Ui12, r.w - 9);
             return Some((r, c));
         }
         let Hit::Tray(hwnd, uid) = self.hover else { return None };
@@ -3106,6 +3328,17 @@ impl Desktop {
             let layer = menu.get(x - m.x, y - m.y);
             if layer >> 24 < 255 {
                 let rect = (m.x + 4, m.y + SHADOW_DROP, m.x + m.w - 4, m.y + m.h + SHADOW_DROP - 2);
+                c = blend(c, 0, shadow_alpha(x, y, rect, SHADOW_REACH, SHADOW_ACTIVE));
+            }
+            c = over(c, layer);
+        }
+        if let Some(r) = self.wifi.drawn
+            && let Some(Some(canvas)) = self.wifi.flyout.as_ref().map(|f| &f.canvas)
+            && shadow_bounds(r).contains(x, y)
+        {
+            let layer = canvas.get(x - r.x, y - r.y);
+            if layer >> 24 < 255 {
+                let rect = (r.x + 4, r.y + SHADOW_DROP, r.x + r.w - 4, r.y + r.h + SHADOW_DROP - 2);
                 c = blend(c, 0, shadow_alpha(x, y, rect, SHADOW_REACH, SHADOW_ACTIVE));
             }
             c = over(c, layer);
@@ -3527,6 +3760,11 @@ impl Uncovered {
         }
         if let Some((r, _)) = &d.card {
             u.push_over(shadow_bounds(*r));
+        }
+        if let Some(r) = d.wifi.drawn
+            && d.wifi.flyout.is_some()
+        {
+            u.push_over(shadow_bounds(r));
         }
         for (i, w) in d.s.windows.iter().enumerate().rev().filter(|(_, w)| w.shown()) {
             if let Some(direct) = Self::direct(w).intersect(area)
@@ -4075,11 +4313,31 @@ pub fn process_ended(shell: &Shell, owner: u64) {
     }
     d.destroy_owned(owner);
     d.installers_gone(&[owner]);
+    let agent = d.wifi.agent == Some(owner);
+    if agent {
+        d.wifi_agent_gone();
+    }
+    // A password whose process ended without asking for it goes.
+    let secret = d.wifi.secret.as_ref().is_some_and(|s| s.pid == Some(owner));
+    if secret {
+        d.wifi.secret = None;
+    }
     tell_quiet(&mut d);
     redraw_damage(&mut d);
     let wakes = d.take_wakes();
     drop(d);
     signal(wakes);
+    if agent {
+        crate::warn!(
+            "desktop: session {}: the wifi agent (pid {owner}) ended: the network icon goes",
+            shell.session
+        );
+    }
+    if secret {
+        crate::warn!(
+            "desktop: wifi: pid {owner} ended without taking the flyout's password: wiped"
+        );
+    }
 }
 
 /// Mouse input: the pointer moved by (dx, dy) with `buttons` held (bit 0
@@ -4133,8 +4391,10 @@ fn pointer_on(
     let wakes = d.take_wakes();
     let posts = d.take_tray_posts();
     let answer = d.take_consent_answer();
+    let wifi_log = d.wifi.take_log();
     drop(d);
     signal(wakes);
+    tell_wifi(shell.session, wifi_log);
     tell_tray(shell, posts);
     if let Some((id, yes)) = answer {
         super::elevate::answered(id, yes, "a click");
@@ -5046,13 +5306,219 @@ fn key_on(shell: &Shell, vk: u8, scan: u8, extended: bool, down: bool) -> Option
     let wakes = d.take_wakes();
     let posts = d.take_tray_posts();
     let answer = d.take_consent_answer();
+    let wifi_log = d.wifi.take_log();
     drop(d);
     signal(wakes);
+    tell_wifi(shell.session, wifi_log);
     tell_tray(shell, posts);
     if let Some((id, yes)) = answer {
         super::elevate::answered(id, yes, "a key");
     }
     launch
+}
+
+/// The network icon's tip: "Wi-Fi: <SSID>, signal N%" or "Wi-Fi: not
+/// connected", in `buf`; its length.
+fn wifi_tip(state: &wifi::State, buf: &mut [u8]) -> usize {
+    let mut w = Cut { buf, n: 0 };
+    let _ = if state.is_connected() {
+        core::fmt::Write::write_fmt(
+            &mut w,
+            format_args!("Wi-Fi: {}, signal {}%", state.connected, state.quality),
+        )
+    } else {
+        core::fmt::Write::write_str(&mut w, "Wi-Fi: not connected")
+    };
+    w.n
+}
+
+/// A `fmt::Write` into a fixed buffer, cut at a whole character where it
+/// is full.
+struct Cut<'a> {
+    buf: &'a mut [u8],
+    n: usize,
+}
+
+impl core::fmt::Write for Cut<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for ch in s.chars() {
+            let len = ch.len_utf8();
+            if self.n + len > self.buf.len() {
+                break;
+            }
+            ch.encode_utf8(&mut self.buf[self.n..]);
+            self.n += len;
+        }
+        Ok(())
+    }
+}
+
+/// The flyout's doings in the log and as `window` events.
+fn tell_wifi(session: u32, log: [Option<wifi::Logged>; 8]) {
+    use wifi::{Logged, Op};
+    for l in log.into_iter().flatten() {
+        match l {
+            Logged::Opened(n) => {
+                crate::info!("desktop: wifi flyout open: {n} networks (a scan asked for)");
+                crate::events::emit(
+                    crate::events::Category::Window,
+                    "wifi flyout",
+                    format_args!(r#""session":{session},"op":"open","networks":{n}"#),
+                );
+            }
+            Logged::Closed => {
+                crate::info!("desktop: wifi flyout closed");
+                crate::events::emit(
+                    crate::events::Category::Window,
+                    "wifi flyout",
+                    format_args!(r#""session":{session},"op":"close""#),
+                );
+            }
+            Logged::Asked(r) => {
+                let op = match r.op {
+                    Op::Scan => "scan",
+                    Op::Connect => "connect",
+                    Op::ConnectWithPassword => "connect with the password typed",
+                    Op::Disconnect => "disconnect",
+                    Op::Forget => "forget",
+                };
+                crate::info!("desktop: wifi flyout: {op} {}", r.ssid);
+                let mut ssid = [0u8; 4 * wifi::SSID_UNITS];
+                let n = {
+                    let mut w = Cut { buf: &mut ssid, n: 0 };
+                    let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{}", r.ssid));
+                    w.n
+                };
+                let ssid = core::str::from_utf8(&ssid[..n]).unwrap_or("");
+                crate::events::emit(
+                    crate::events::Category::Window,
+                    "wifi flyout",
+                    format_args!(
+                        r#""session":{session},"op":"{op}","ssid":{}"#,
+                        crate::events::Str(ssid)
+                    ),
+                );
+            }
+            Logged::Refused(why) => {
+                crate::info!("desktop: wifi flyout: the password typed was refused: {why}");
+            }
+        }
+    }
+}
+
+/// The icon's words for the log.
+fn wifi_icon_words(state: Option<&wifi::State>, buf: &mut [u8]) -> usize {
+    let mut w = Cut { buf, n: 0 };
+    let _ = match state {
+        None => core::fmt::Write::write_str(&mut w, "none (no wireless adapter)"),
+        Some(s) if s.is_connected() => core::fmt::Write::write_fmt(
+            &mut w,
+            format_args!("connected to {} ({} bars)", s.connected, s.bars),
+        ),
+        Some(_) => core::fmt::Write::write_str(&mut w, "not connected"),
+    };
+    w.n
+}
+
+/// `pid` is the desktop's Wi-Fi agent (`gala wifi agent`, which the
+/// kernel started): its WifiState is taken, no one else's.
+pub fn set_wifi_agent(shell: &Shell, pid: u64) {
+    shell.d.lock().wifi.agent = Some(pid);
+}
+
+/// GalaDesktopAction's WifiState from process `pid`: what the network
+/// icon and flyout show. STATUS_NOT_SUPPORTED where nothing shows the
+/// desktop (bare); STATUS_ACCESS_DENIED from a process other than the
+/// agent; STATUS_INVALID_PARAMETER for a message that is not one. What
+/// changed is logged (`desktop: wifi icon:`, `desktop: wifi status:`).
+pub fn wifi_state(shell: &Shell, pid: u64, text: &[u16]) -> Result<(), NtStatus> {
+    let state = wifi::State::parse(text)?;
+    let mut d = shell.d.lock();
+    if d.bare.is_some() {
+        return Err(NtStatus::NOT_SUPPORTED);
+    }
+    if d.wifi.agent != Some(pid) {
+        drop(d);
+        crate::warn!("desktop: wifi: pid {pid} is not the agent: its state refused");
+        return Err(NtStatus::ACCESS_DENIED);
+    }
+    let before = d.wifi.shown().copied();
+    d.set_wifi_state(state);
+    redraw_damage(&mut d);
+    let wakes = d.take_wakes();
+    drop(d);
+    signal(wakes);
+    let now = state.present.then_some(&state);
+    let mut a = [0u8; 160];
+    let mut b = [0u8; 160];
+    let (na, nb) = (wifi_icon_words(before.as_ref(), &mut a), wifi_icon_words(now, &mut b));
+    if a[..na] != b[..nb] {
+        let words = core::str::from_utf8(&b[..nb]).unwrap_or("");
+        crate::info!("desktop: wifi icon: {words}");
+        crate::events::emit(
+            crate::events::Category::Window,
+            "wifi icon",
+            format_args!(r#""session":{},"icon":{}"#, shell.session, crate::events::Str(words)),
+        );
+    }
+    let was = before.as_ref().map_or(&[][..], |s| s.status());
+    if state.status() != was && state.status_len > 0 {
+        let mut t = [0u8; 300];
+        let n = {
+            let mut w = Cut { buf: &mut t, n: 0 };
+            for c in char::decode_utf16(state.status().iter().copied()) {
+                let _ = core::fmt::Write::write_char(&mut w, c.unwrap_or('?'));
+            }
+            w.n
+        };
+        let text = core::str::from_utf8(&t[..n]).unwrap_or("");
+        crate::info!("desktop: wifi status: {text}");
+        crate::events::emit(
+            crate::events::Category::Window,
+            "wifi status",
+            format_args!(r#""session":{},"text":{}"#, shell.session, crate::events::Str(text)),
+        );
+    }
+    Ok(())
+}
+
+/// GalaDesktopAction's WifiSecret from process `pid`: the flyout's
+/// password for `ssid`, pushed onto `out` and wiped here, when `pid` is
+/// the `gala wifi connect` the flyout started for it; else
+/// STATUS_NOT_FOUND.
+pub fn wifi_secret(
+    shell: &Shell,
+    pid: u64,
+    ssid: &[u16],
+    out: &mut Vec<u8>,
+) -> Result<(), NtStatus> {
+    let mut d = shell.d.lock();
+    let given = d.wifi.secret.as_ref().and_then(|s| s.give(pid, ssid, out)).is_some();
+    if given {
+        d.wifi.secret = None;
+    }
+    drop(d);
+    if !given {
+        crate::warn!("desktop: wifi: pid {pid} asked for a password the flyout holds not for it");
+        return Err(NtStatus::NOT_FOUND);
+    }
+    crate::info!("desktop: wifi: the flyout's password went to pid {pid} (and is wiped here)");
+    Ok(())
+}
+
+/// The flyout's `gala wifi connect --password-from-flyout` started as
+/// `pid` (its password is that process's alone), or did not start (None:
+/// the password is wiped).
+pub fn wifi_bind(shell: &Shell, pid: Option<u64>) {
+    let mut d = shell.d.lock();
+    match pid {
+        Some(pid) => {
+            if let Some(s) = &mut d.wifi.secret {
+                s.pid = Some(pid);
+            }
+        }
+        None => d.wifi.secret = None,
+    }
 }
 
 /// GalaWindowListen: `owner`'s input event.

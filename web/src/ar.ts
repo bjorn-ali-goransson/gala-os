@@ -246,8 +246,8 @@ export const ar: Record<string, string> = {
     "مكدسات النواة وتبديل السياق والمُجدول، على كل معالج، مع الأولويات والتقارب كما تضبطها برامج Windows.",
   "The CPU's counter is calibrated against a reference timer and checked against the real-time clock, so the whole system agrees on the time.":
     "يُعايَر عدّاد المعالج مقابل مؤقت مرجعي ويُتحقّق منه مقابل ساعة الوقت الحقيقي، فيتّفق النظام كله على الوقت.",
-  "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily.":
-    "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل.",
+  "C: as a case-insensitive file system with Windows' share modes, kept on a virtio, NVMe or AHCI disk as a log that is replayed at the next boot, written back lazily; every disk the machine has is driven and named as Windows names it.":
+    "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل؛ ويُشغَّل كل قرص في الجهاز ويُسمّى كما يسمّيه Windows.",
   "A virtio network card and USB Ethernet adapters (CDC-ECM or NCM), several at once, and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.":
     "بطاقة شبكة virtio ومحوّلات إيثرنت USB ‏(CDC-ECM أو NCM)، عدة منها في آن واحد، ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6؛ والعنوان ثابت أو من DHCP.",
   "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.":
@@ -460,8 +460,8 @@ export const ar: Record<string, string> = {
     "مدير المهام",
   "The installer":
     "المثبّت",
-  "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.":
-    "gala setup، والمثبّت الرسومي الذي يفتحه «Install gala» في قائمة ابدأ عبر UAC، والتثبيت دون تدخّل من ملف إجابات: كلها تضع gala على قرص كامل بعد محوه، ثم يُقلع القرص gala بنفسه. مُختبَر في آلات افتراضية على x86_64 وaarch64، لا على حاسوب فعلي بعد؛ ويأتي التثبيت بجوار Windows لاحقًا.",
+  "gala setup, the graphical installer that the start menu's “Install gala” opens through UAC, and unattended installs from an answer file put gala onto a whole disk, erasing it, whichever of the machine's disks it is, and the disk then boots gala by itself. Tested in virtual machines on x86_64 and aarch64, not yet on a physical PC; installing beside Windows comes later.":
+    "gala setup، والمثبّت الرسومي الذي يفتحه «Install gala» في قائمة ابدأ عبر UAC، والتثبيت دون تدخّل من ملف إجابات: كلها تضع gala على قرص كامل بعد محوه، أيًّا كان من أقراص الجهاز، ثم يُقلع القرص gala بنفسه. مُختبَر في آلات افتراضية على x86_64 وaarch64، لا على حاسوب فعلي بعد؛ ويأتي التثبيت بجوار Windows لاحقًا.",
   "The gala command, as tools for AI":
     "أمر gala أدواتٍ للذكاء الاصطناعي",
   "Every command described once, which gives the command line, its help and an MCP server: gala mcp lets an AI client call the commands that read (windows, processes, packages, gap reports). The ones that change the machine come next, each confirmed by gala itself.":
@@ -816,8 +816,8 @@ export const ar: Record<string, string> = {
     "تعمل لوحة المفاتيح والفأرة كأجهزة PS/2، أو كأجهزة USB موصولة قبل بدء gala أو أثناء عملها (يقرؤها مُشغّل USB الخاص بـ gala، وقد اختُبر في آلات افتراضية؛ ولا موزّعات USB بعد، فلوحة مفاتيح خلف موزّع أو منصة توصيل لا تُرى ما لم يقدّمها البرنامج الثابت كجهاز PS/2).",
   "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card and its Wi-Fi have no driver yet, and there is no sound.":
     "الشبكة محوّل إيثرنت USB من النوع القياسي CDC-ECM أو NCM، يُطلب عنوانه عبر DHCP: مُختبَر في آلات افتراضية، لا على حاسوب فعلي بعد. ولا مُشغّل بعدُ لبطاقة الشبكة المدمجة في الحاسوب ولا لشبكة Wi-Fi فيه، ولا صوت.",
-  "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.":
-    "يضع «Install gala» في قائمة ابدأ (عبر UAC) نظام gala على قرص كامل بعد محوه، ثم يُقلع ذلك القرص gala بنفسه على حاسوب يعمل بـ UEFI. وهذا مُختبَر في آلات افتراضية فقط: فمُشغّلا NVMe وAHCI لدى gala، وقرص الحاسوب يحتاج أحدهما، لم يعملا بعدُ على حاسوب فعلي. وتتعامل gala مع قرص واحد، أول قرص تجده، ولا تُثبَّت بجوار نظام آخر بعد.",
+  "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI or BIOS PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.":
+    "يضع «Install gala» في قائمة ابدأ (عبر UAC) نظام gala على قرص كامل بعد محوه، ثم يُقلع ذلك القرص gala بنفسه على حاسوب يعمل بـ UEFI أو BIOS. وهذا مُختبَر في آلات افتراضية فقط: فمُشغّلا NVMe وAHCI لدى gala، وقرص الحاسوب يحتاج أحدهما، لم يعملا بعدُ على حاسوب فعلي. وتتعامل gala مع قرص واحد، أول قرص تجده، ولا تُثبَّت بجوار نظام آخر بعد.",
   "Run it from a USB stick":
     "شغّله من ذاكرة USB",
   "You need":
@@ -994,6 +994,22 @@ export const ar: Record<string, string> = {
     "المثبّت: gala على قرص الجهاز",
   "A real laptop: gala on hardware, waiting for updates":
     "حاسوب محمول حقيقي: gala على العتاد، بانتظار التحديثات",
+  "Attaching a running process to a console window":
+    "ربط عملية قيد التشغيل بنافذة طرفية",
+  "A robot on gala: the hotel ombudsman":
+    "روبوت يعمل على gala: أمين المظالم في الفندق",
+  "Serial ports":
+    "المنافذ التسلسلية",
+  "A PC's second 16550 UART as COM2, with Windows' serial API over it: the line's settings, the timeouts, the modem lines and the events a program waits for. USB serial adapters are next.":
+    "منفذ UART الثاني من نوع 16550 في الحاسوب الشخصي بوصفه COM2، وفوقه واجهة Windows البرمجية للمنافذ التسلسلية: إعدادات الخط، والمهل الزمنية، وخطوط المودم، والأحداث التي ينتظرها البرنامج. تليها محوّلات USB التسلسلية.",
+  "Serial ports: COM ports and USB serial adapters":
+    "المنافذ التسلسلية: منافذ COM ومحوّلات USB التسلسلية",
+  "Kiosk mode: one application, full screen":
+    "وضع الكشك: تطبيق واحد بملء الشاشة",
+  "A fleet of machines managed from afar":
+    "أسطول من الأجهزة يُدار عن بُعد",
+  "Cameras":
+    "الكاميرات",
   "Wi-Fi: a dynamic interface, 802.11 and the Windows APIs":
     "Wi-Fi: واجهة ديناميكية و802.11 وواجهات Windows البرمجية",
   "A web browser: stock Edge":

@@ -61,7 +61,7 @@ pub extern "system" fn GetFileSize(h: Handle, high: *mut u32) -> u32 {
 )]
 #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
 unsafe extern "system" {
-    fn NtDeviceIoControlFile(
+    pub(crate) fn NtDeviceIoControlFile(
         h: Handle,
         event: usize,
         apc: usize,

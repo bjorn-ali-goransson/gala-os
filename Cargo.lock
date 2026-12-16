@@ -978,6 +978,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fwenv_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "gala"
 version = "0.1.0"
 dependencies = [
@@ -1415,9 +1422,11 @@ dependencies = [
  "smoltcp",
  "spin 0.12.3",
  "wl_abi",
+ "wpa",
  "x64emu",
  "x64jit",
  "x64wasm",
+ "zeroize",
 ]
 
 [[package]]
@@ -1777,6 +1786,10 @@ version = "0.1.0"
 dependencies = [
  "ntrt",
 ]
+
+[[package]]
+name = "multi_disk_test"
+version = "0.1.0"
 
 [[package]]
 name = "multi_nic_test"
@@ -2594,6 +2607,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "serial_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "session_test"
 version = "0.1.0"
 
@@ -2898,6 +2918,10 @@ version = "0.1.0"
 dependencies = [
  "ntrt",
 ]
+
+[[package]]
+name = "static_link_test"
+version = "0.1.0"
 
 [[package]]
 name = "straddle_test"
@@ -3435,6 +3459,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wifi_test"
+version = "0.1.0"
+
+[[package]]
 name = "win32_misc_test"
 version = "0.1.0"
 
@@ -3615,6 +3643,28 @@ dependencies = [
 [[package]]
 name = "wl_abi"
 version = "0.1.0"
+
+[[package]]
+name = "wlan_connect_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "wlan_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "wlanapi"
+version = "0.1.0"
+dependencies = [
+ "gala_stubs",
+ "ntrt",
+]
 
 [[package]]
 name = "wldap32"
