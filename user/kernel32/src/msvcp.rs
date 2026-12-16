@@ -20,6 +20,27 @@ pub extern "system" fn CreateEventExW(
     )
 }
 
+/// CreateEventExA: CreateEventExW with the name in the caller's ANSI
+/// code page, as every A entry point is. PowerPoint's ppcore.dll
+/// imports this one and no other spelling of it, and a module whose
+/// import is missing does not load at all (STATUS_ENTRYPOINT_NOT_FOUND),
+/// which is what its delay load reported before this existed
+/// (`kernel32_pool_test`).
+#[unsafe(no_mangle)]
+pub extern "system" fn CreateEventExA(
+    attributes: *mut c_void,
+    name: *const u8,
+    flags: u32,
+    _access: u32,
+) -> Handle {
+    super::sync::CreateEventA(
+        attributes,
+        Bool::from(flags & 1 != 0),
+        Bool::from(flags & 2 != 0),
+        name,
+    )
+}
+
 /// CreateSymbolicLinkW: the link created (FILE_CREATE, the link itself:
 /// FILE_OPEN_REPARSE_POINT; a directory with SYMBOLIC_LINK_FLAG_DIRECTORY)
 /// and given an IO_REPARSE_TAG_SYMLINK reparse point, as Windows does: a
