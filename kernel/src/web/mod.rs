@@ -54,6 +54,9 @@ pub struct Web;
 
 impl crate::nt::platform::Firmware for Web {}
 
+/// The browser gives the page no serial ports (Web Serial is not used).
+impl crate::nt::platform::SerialPorts for Web {}
+
 /// No network of its own: the page's fetch carries HTTP requests
 /// (`http`, nt::hosthttp).
 impl crate::nt::platform::Network for Web {

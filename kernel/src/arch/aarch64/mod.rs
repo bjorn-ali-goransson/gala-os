@@ -43,6 +43,7 @@ pub mod serial;
 pub mod smp;
 pub mod syscall;
 pub mod timer;
+pub mod uart;
 pub mod x64;
 pub mod xstate;
 

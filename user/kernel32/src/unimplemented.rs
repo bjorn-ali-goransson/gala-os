@@ -42,31 +42,19 @@ gala_stubs::unimplemented_exports!("kernel32.dll":
     WaitNamedPipeW
     WriteConsoleOutputA
     WriteTapemark
-    ClearCommBreak
-    ClearCommError
     CopyFileA
     CreateDirectoryExA
     CreateTapePartition
     EraseTape
-    EscapeCommFunction
     GetBinaryTypeW
-    GetCommModemStatus
-    GetCommState
     GetConsoleProcessList
     GetCurrentConsoleFontEx
     GetNamedPipeClientProcessId
     GetNumberOfConsoleMouseButtons
     IdnToUnicode
-    PurgeComm
     ReadConsoleOutputW
     ScrollConsoleScreenBufferW
-    SetCommBreak
-    SetCommMask
-    SetCommState
-    SetCommTimeouts
     SetComputerNameExW
-    TransmitCommChar
-    WaitCommEvent
     WriteConsoleInputW
     WriteConsoleOutputW
     EnumResourceNamesW

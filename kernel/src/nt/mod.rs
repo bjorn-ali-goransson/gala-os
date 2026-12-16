@@ -50,6 +50,7 @@ pub mod scm_config;
 pub mod scm_run;
 pub mod section;
 pub mod security;
+pub mod serial;
 pub mod session;
 pub mod sharedgpu;
 pub mod stack_at;
@@ -107,6 +108,9 @@ pub fn init() {
     if let Err(e) = registry::init(platform::system_time()) {
         panic!("registry: {e:?}");
     }
+    // The serial ports, listed in HARDWARE\DEVICEMAP\SERIALCOMM, so
+    // after the registry (nt::serial); a port that cannot be named says so.
+    serial::init();
     // The monitor's EDID, into the display device the seed describes:
     // written from the screen's own size, which the platform knows by
     // now, and here rather than in the boot path so that gala-um's

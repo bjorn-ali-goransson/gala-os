@@ -86,6 +86,12 @@ export const componentGroups: ComponentGroup[] = [
         what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.",
       },
       {
+        name: "Serial ports",
+        path: "kernel/src/nt/serial",
+        status: "building",
+        what: "A PC's second 16550 UART as COM2, with Windows' serial API over it: the line's settings, the timeouts, the modem lines and the events a program waits for. USB serial adapters are next.",
+      },
+      {
         name: "Kernel handover",
         path: "kernel/src/handover",
         status: "works",

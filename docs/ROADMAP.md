@@ -267,7 +267,7 @@ has a section under "Open items".
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | RB | A robot on gala: the hotel ombudsman | planned | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; the items below, in this order: SER, SND's capture, USB's touch, KI, WF's real card |
-| SER | Serial ports: COM ports and USB serial adapters | planned | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
+| SER | Serial ports: COM ports and USB serial adapters | in progress (step 1: Windows' serial API over a 16550, `\\.\COM2` listed in SERIALCOMM, with its settings, timeouts, modem lines and events: `serial_test`) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
 | KI | Kiosk mode: one application, full screen | planned | a machine that boots into one program, restarts it when it ends, and offers nothing else on its screen |
 | FL | A fleet of machines managed from afar | planned | authenticated remote actions (`gala mcp`'s tools that change things), Wi-Fi changed from afar with a rollback, updates and health across many machines |
 | CAM | Cameras | later | USB video class and Media Foundation; privacy first where people are filmed |
@@ -9942,20 +9942,48 @@ they do on Windows: `\\.\COM3` with the serial API, so pyserial,
 .NET's SerialPort, PuTTY and a vendor's servo-controller tool work
 unchanged. First use: item RB's servo controller.
 
-**Today**: COM1 is the kernel's log (and galavm's); programs have no
-serial port.
+**Today**: COM1 is the kernel's log (and galavm's). Step 1 is done on
+x86-64 (ARCHITECTURE "Serial ports"): a PC's second 16550 is
+`\Device\Serial1`, `\\.\COM2` (and `COM2`, `COM2:`), listed in
+`HKLM\HARDWARE\DEVICEMAP\SERIALCOMM`; kernel32's GetCommState,
+SetCommState, Get/SetCommTimeouts, SetupComm, PurgeComm,
+ClearCommError, EscapeCommFunction, Set/ClearCommBreak,
+TransmitCommChar, GetCommModemStatus, Set/GetCommMask, WaitCommEvent
+and GetCommProperties over the IOCTL_SERIAL_* requests, and ReadFile
+and WriteFile under the port's timeouts (MAXDWORD/0/0 included);
+exclusive opens; `events=serial`, `serial:` log lines and the state
+dump's `statedump: serial:` line. `serial_test` talks to xtask's peer
+on QEMU's COM2 both ways (the scenario of the same name). It has not
+been run on real Windows yet: its expectations are Microsoft's
+documentation (run-all.ps1 runs it given a looped-back port in
+`GALA_SERIAL_PORT`, and skips it otherwise; it is not in
+`ci-passing.txt`, CI's machines having no serial port).
+
+What step 1 leaves, in this item's order:
+- Requests that pend: an overlapped handle's ReadFile, WriteFile and
+  WaitCommEvent complete in the call (correct, as a request may
+  complete at once, but the thread blocks); they should return
+  ERROR_IO_PENDING and complete from the poll.
+- IRQ 3 routed through an I/O APIC driver, replacing the 1 ms poll
+  (Known issues "The serial ports are polled").
+- SetupAPI's GUID_DEVINTERFACE_COMPORT and the Ports device class
+  (what pyserial's `list_ports` reads; .NET reads SERIALCOMM), and
+  GetCommConfig, SetCommConfig, BuildCommDCB, CommConfigDialog.
+- XON/XOFF flow control, RTS toggling (fRtsControl
+  RTS_CONTROL_TOGGLE), EscapeCommFunction's SETXOFF/SETXON and an
+  output queue (cbOutQue is 0: a write completes once its bytes are in
+  the FIFO): each a ledger row when asked for.
+- The ports in `gala devices`, which does not exist yet (the state
+  dump has them).
+- aarch64: the virt machine's only UART is the PL011 that is the log;
+  no port is offered there.
+- Running `serial_test loopback` on a Windows PC with a USB adapter's
+  TX and RX jumpered, and the expectations corrected by what it shows.
 
 **Next** (each step test first, the expectations from Microsoft's
 documentation and a run on real Windows with the same adapter):
-1. The serial API over a device: CreateFile on `\\.\COMn`,
-   GetCommState/SetCommState (DCB: baud rate, bits, parity, stop bits,
-   flow control), SetCommTimeouts, ReadFile/WriteFile with them,
-   PurgeComm, ClearCommError, EscapeCommFunction (DTR, RTS),
-   SetCommMask/WaitCommEvent, the IOCTL_SERIAL_* requests under them;
-   the ports in `HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` and through
-   SetupAPI's GUID_DEVINTERFACE_COMPORT, as pyserial lists them. First
-   over a 16550 UART (QEMU's `isa-serial` as COM2), the simplest
-   device.
+1. Done (above): the serial API over a 16550 UART (QEMU's second
+   `isa-serial` as COM2).
 2. USB CDC-ACM (the USB-IF's Communications Device Class,
    Abstract Control Model): what most microcontroller boards and many
    servo controllers present; a port per device, plugged in and out
@@ -10031,6 +10059,15 @@ Filming people needs their consent and a visible notice (item RB,
 Each entry: what, why it matters, the structural fix, the owning item.
 
 ### Stopgaps (to replace)
+
+- **The serial ports are polled** (nt::serial): the kernel has no I/O
+  APIC driver, so IRQ 3 is not routed and the `serial` kernel thread
+  reads each open port's UART every millisecond (only while a port is
+  open). A 16550's 16-byte FIFO lasts 1.4 ms at 115200 baud, so a poll
+  that comes late loses bytes on real hardware (counted as overruns,
+  CE_OVERRUN, an `events=serial` error and a `serial:` warning); QEMU's
+  UART does not overrun. Structural fix: an I/O APIC driver and the
+  UART's receive and modem-status interrupts. Item SER.
 
 - **The wasm build uses `RUSTC_BOOTSTRAP=1`** (xtask `wasm::build`
   only): Web Workers sharing one memory need the standard library

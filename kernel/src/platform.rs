@@ -244,6 +244,26 @@ pub fn init_firmware(table: Smbios) {
 /// The machine's network is AFD's (nt::afd): no host carries requests.
 impl crate::nt::platform::Network for Kernel {}
 
+/// The legacy serial ports beyond the log (x86-64's COM2; none on
+/// aarch64 yet): `arch::uart`.
+impl crate::nt::platform::SerialPorts for Kernel {
+    fn uart_count() -> usize {
+        crate::arch::uart::count()
+    }
+    fn uart_describe(index: usize) -> Option<(u16, &'static str, u8)> {
+        crate::arch::uart::describe(index)
+    }
+    fn uart_probe(index: usize) -> bool {
+        crate::arch::uart::probe(index)
+    }
+    fn uart_read(index: usize, reg: u8) -> u8 {
+        crate::arch::uart::read(index, reg)
+    }
+    fn uart_write(index: usize, reg: u8, value: u8) {
+        crate::arch::uart::write(index, reg, value)
+    }
+}
+
 impl Firmware for Kernel {
     fn smbios() -> Option<Smbios> {
         *SMBIOS.lock()
