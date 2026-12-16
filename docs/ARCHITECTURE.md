@@ -14897,6 +14897,22 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
 - **Painting**: each top-level window owns a client pixel buffer;
   BeginPaint and GetDC return a gdi32 surface DC over it and EndPaint /
   ReleaseDC present the buffer.
+- **A window DC follows its window** (`follow_buffer`,
+  `drop_dcs_of_gone_windows`, gdi32's `GalaRepointDC`, `windc_test`):
+  a DC is a pointer into the buffer the window had when it was handed
+  out, so a window that is given a new buffer -- every resize makes one
+  -- would leave the DCs already out pointing into memory the resize
+  unmaps. Each buffer change therefore points every DC still out at the
+  buffer its own window has now, and a window's destruction deletes the
+  DCs still out on it and on the windows that were inside it. That is
+  what Windows does: a DC taken before a resize draws into the window
+  afterwards, past where the old client area ended, and its clip box is
+  the new client area; one whose window is gone answers CLR_INVALID to
+  SetPixel and GetPixel, 0 to GetDeviceCaps, ERROR to GetClipBox and
+  fails ReleaseDC. Both passes copy the table out before they read any
+  window state, so the DC table's lock is never held over the window
+  state's, and each says what it did (`user32.dll!GetDC(DCs re-pointed
+  at a new buffer)`, `user32.dll!DestroyWindow(DCs still out)`).
 - **Window surfaces** (`surface.rs`): the buffer (menu bar rows, then
   the client area) is a pagefile-backed section, registered with the
   kernel's window registry (GalaWindowSurface, again after each resize);

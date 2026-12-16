@@ -961,7 +961,13 @@ pub(crate) struct Gdi {
     /// GalaSetDcThread: the thread a window DC was handed out for (`drew`
     /// shows what any other thread draws on it).
     set_dc_thread: extern "system" fn(Handle, u32) -> i32,
+    /// GalaRepointDC: a DC already handed out draws into the buffer its
+    /// window has now (`follow_buffer`).
+    repoint_dc: Repoint,
 }
+
+type Repoint =
+    extern "system" fn(Handle, *mut u32, i32, i32, i32, i32, i32, *const [i32; 4]) -> i32;
 
 type ChildDc = extern "system" fn(*mut u32, i32, i32, i32, i32, i32, *const [i32; 4]) -> Handle;
 type Blt = extern "system" fn(Handle, i32, i32, i32, i32, Handle, i32, i32, u32) -> i32;
@@ -1004,10 +1010,11 @@ pub(crate) fn gdi() -> Option<&'static Gdi> {
         let (set_bounds, get_bounds) = (f(b"SetBoundsRect\0"), f(b"GetBoundsRect\0"));
         let (set_thread, set_hook) = (f(b"GalaSetDcThread\0"), f(b"GalaSetPresentHook\0"));
         let (blt, otype) = (f(b"BitBlt\0"), f(b"GetObjectType\0"));
+        let repoint = f(b"GalaRepointDC\0");
         let (curobj, objw) = (f(b"GetCurrentObject\0"), f(b"GetObjectW\0"));
         if [a, b, c, d, e, child, set_bounds, get_bounds, set_thread, set_hook]
             .iter()
-            .chain([blt, otype, curobj, objw].iter())
+            .chain([blt, otype, curobj, objw, repoint].iter())
             .any(|p| p.is_null())
         {
             return None;
@@ -1054,6 +1061,7 @@ pub(crate) fn gdi() -> Option<&'static Gdi> {
                     *const c_void,
                     extern "system" fn(Handle, u32) -> i32,
                 >(set_thread),
+                repoint_dc: core::mem::transmute::<*const c_void, Repoint>(repoint),
             });
             // What a thread other than the window's draws on its DC shows
             // at once, through `drew`.
@@ -1817,6 +1825,10 @@ fn free_slot(i: usize) {
             crate::surface::free(buffer_base(&gone), gone.section);
         }
     }
+    // The window is out of the table and its buffer gone, so every DC
+    // still out on it -- or on a window that was inside it -- is a DC of
+    // no window, and goes as it does on Windows.
+    drop_dcs_of_gone_windows();
 }
 
 /// The calling thread is ending (DLL_THREAD_DETACH): its windows are
@@ -2230,6 +2242,82 @@ fn keep_dc(hdc: Handle, hwnd: Hwnd) {
     });
     if !kept {
         unsupported(b"user32.dll!GetDC(more DCs out than tracked)", KEPT_DCS as u64);
+    }
+}
+
+/// Every DC still out draws into the buffer its own window has as it is
+/// now: a window DC follows its window on Windows, so one taken before
+/// a resize draws into the window afterwards and its clip box is the
+/// new client area (`windc_test`). Without this a DC kept across a
+/// resize still held the pixels it was made over, which the resize had
+/// unmapped. Each is pointed at its own window's buffer, whichever
+/// window was resized, so the pass says the same thing however it is
+/// reached.
+///
+/// The entries are copied out before any of it, so that the window
+/// state is never read with the table's lock held.
+pub(crate) fn follow_buffer() {
+    if KEPT_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(g) = gdi() else { return };
+    let mut out = [NO_KEPT; KEPT_DCS];
+    let mut n = 0;
+    with_kept(|t| {
+        for k in t.iter().filter(|k| k.hdc != 0) {
+            out[n] = *k;
+            n += 1;
+        }
+    });
+    let mut moved = 0u64;
+    for k in &out[..n] {
+        let Some((owner, offset, visible)) = crate::tree::placement(k.hwnd) else {
+            continue;
+        };
+        let (bw, bh) = buffer_size(&owner);
+        let top = offset == (0, 0) && window(k.hwnd).is_some_and(|w| w.parent == 0);
+        let bounds: *const [i32; 4] = if top { core::ptr::null() } else { &visible };
+        // SAFETY: a DC gdi32 handed out, and the window's own buffer.
+        if (g.repoint_dc)(k.hdc as Handle, owner.pixels, bw, bh, bw, offset.0, offset.1, bounds)
+            != 0
+        {
+            moved += 1;
+        }
+    }
+    if moved != 0 {
+        reached(b"user32.dll!GetDC(DCs re-pointed at a new buffer)", moved);
+    }
+}
+
+/// The DCs of windows that are gone: a DC still out when its window is
+/// destroyed is destroyed with it on Windows, so what is asked of it
+/// afterwards fails (SetPixel and GetPixel CLR_INVALID, GetClipBox
+/// ERROR, GetDeviceCaps 0, ReleaseDC 0) rather than drawing into a
+/// buffer nothing owns any more (`windc_test`).
+pub(crate) fn drop_dcs_of_gone_windows() {
+    if KEPT_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let Some(g) = gdi() else { return };
+    let mut out = [NO_KEPT; KEPT_DCS];
+    let mut n = 0;
+    with_kept(|t| {
+        for k in t.iter().filter(|k| k.hdc != 0) {
+            out[n] = *k;
+            n += 1;
+        }
+    });
+    let mut gone = 0u64;
+    for k in &out[..n] {
+        if crate::tree::placement(k.hwnd).is_some() {
+            continue;
+        }
+        forget_dc(k.hdc as Handle);
+        (g.delete_dc)(k.hdc as Handle);
+        gone += 1;
+    }
+    if gone != 0 {
+        reached(b"user32.dll!DestroyWindow(DCs still out)", gone);
     }
 }
 
