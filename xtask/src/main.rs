@@ -898,6 +898,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rtl_test", "kernel32.dll", "Windows/System32"),
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
     ("install_to_disk", "target/install/release.tar", "gala"),
+    // MEM step 2c: DLLs an installed disk serves from its boot volume,
+    // mapped as images a page at a time.
+    ("boot_from_disk", "ntdll.dll", "Windows/System32"),
+    ("boot_from_disk", "kernel32.dll", "Windows/System32"),
+    ("boot_from_disk", "bcryptprimitives.dll", "Windows/System32"),
     ("install_gui", "target/install/release.tar", "gala"),
     ("install_bios", "target/install/release.tar", "gala"),
     // An unattended install: the answer file on the boot medium (a boot
@@ -7232,6 +7237,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
     "boot_from_disk",
     "boot_pages_tampered",
+    "boot_from_disk_handover",
     "install_to_disk",
     "install_gui",
     "install_unattended",
@@ -12064,7 +12070,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // holding the image's boot tree (Limine, the kernel, the sealed
         // config, the modules) and gala's C: partition (`boot_disk`).
         name: "boot_from_disk",
-        cmdline: "qemu_exit persist run=hello.exe",
+        cmdline: "qemu_exit persist run=hello.exe,go_hello.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             // MEM step 2: the kernel finds the partition it was booted
@@ -12077,24 +12083,64 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "files there at their sizes, their ",
             " page lists checked (",
             "pages and its SHA-256 match",
+            // MEM step 2c: the installed disk's config leaves the boot
+            // files to the kernel (its boot table), which puts them on C:
+            // without their bytes: hello.exe and the DLLs it loads are
+            // read from the volume a page at a time, each page checked.
+            "boot table: ",
+            " KiB) on C: read from the boot volume when used, every page checked against its \
+             list when read",
             "persist: C: is partition 2 of the disk (LBA",
             "persist: formatted the disk",
             "Hello from user mode!",
             "exited with status 0x00000000",
+            "Hello from Go on gala!",
+            "go_hello.exe finished with status 0x00000000",
+            "boot volume: ",
+            " files served, ",
+            " pages read (",
+            " KiB), 0 refused",
         ],
     },
     Scenario {
-        // MEM step 2b: boot_from_disk's disk with a byte of
-        // /boot/gala.pages changed after sealing (trust::SCENARIO_SIGNING;
-        // Limine does not read that file): the kernel names the file whose
-        // page list it is in and does not keep the lists.
+        // MEM step 2c across a kernel handover: the record carries the
+        // boot volume (BOOT_VOLUME), so the next kernel serves the boot
+        // table's files from it as the first did, and the kernel32
+        // program goes on with its DLLs' pages read from there.
+        name: "boot_from_disk_handover",
+        cmdline: "qemu_exit persist handover=1 run=handover_k32_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "boot table: ",
+            "handover_k32_test: ready",
+            "handover: generation 1 (from generation 0)",
+            "boot volume: partition 1 of disk 0 (LBA 2048, 262144 sectors, FAT32",
+            "boot table: ",
+            " KiB) on C: read from the boot volume when used, every page checked against its \
+             list when read",
+            "handover: resumed process handover_k32_test.exe",
+            "handover_k32_test: ok",
+            "exited with status 0x00000000",
+            " pages read (",
+            " KiB), 0 refused",
+        ],
+    },
+    Scenario {
+        // MEM step 2b: boot_from_disk's disk with a byte of go_os.exe's
+        // page list in /boot/gala.pages changed after sealing
+        // (trust::SCENARIO_SIGNING; Limine does not read that file): the
+        // kernel names the file whose list it is, does not serve that
+        // file, and serves the others.
         name: "boot_pages_tampered",
         cmdline: "qemu_exit persist run=hello.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "'s page list in /boot/gala.pages (from byte ",
+            "boot volume: /boot/go_os.exe's page list in /boot/gala.pages (from byte ",
             ") is NOT the manifest's",
             "1 of their page lists NOT the manifest's",
+            "boot table: /boot/go_os.exe NOT served: its page list is NOT the manifest's",
+            " KiB) on C: read from the boot volume when used, every page checked against its \
+             list when read; 1 of the table's ",
             "Hello from user mode!",
             "exited with status 0x00000000",
         ],
@@ -14433,7 +14479,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 38 section kinds; with programs)",
+             extended state 0xe7, 39 section kinds; with programs)",
             "handover: carrying 1 process(es), 10 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -19179,6 +19225,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_disk", "persist_test"),
     ("persist_partition", "persist_test"),
     ("handover_k32", "handover_k32_test"),
+    ("boot_from_disk_handover", "handover_k32_test"),
     ("handover_k32_uefi", "handover_k32_test"),
     ("handover_net", "handover_net_test"),
     ("handover_net_uefi", "handover_net_test"),
@@ -28458,6 +28505,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
     },
     DiskScenario {
         // Made by `boot_disk` from the scenario's image (setup is not used).
+        name: "boot_from_disk_handover",
+        size: BOOT_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Made by `boot_disk` from the scenario's image (setup is not used).
         name: "boot_pages_tampered",
         size: BOOT_DISK_SIZE,
         host_mib: None,
@@ -28888,6 +28945,7 @@ fn partition_test_check(image: &[u8]) -> Result {
 const DISK_BOOT_SCENARIOS: &[&str] = &[
     "boot_from_disk",
     "boot_pages_tampered",
+    "boot_from_disk_handover",
     "install_to_disk",
     "install_bios",
     "install_gui",
@@ -29013,7 +29071,8 @@ fn make_release_tar(release: bool, aarch64: bool) -> Result {
 
 /// Disk-boot scenarios whose disk xtask lays out (`boot_disk`); the others
 /// start from an empty disk.
-const MADE_BOOT_DISKS: &[&str] = &["boot_from_disk", "boot_pages_tampered"];
+const MADE_BOOT_DISKS: &[&str] =
+    &["boot_from_disk", "boot_pages_tampered", "boot_from_disk_handover"];
 /// An installed disk's size in those scenarios, and its EFI system
 /// partition's (FAT32: at least 32 MiB) from 1 MiB.
 const BOOT_DISK_SIZE: usize = 256 << 20;
@@ -29061,7 +29120,8 @@ fn make_writable(path: &Path) {
 /// Lays out disk image `disk` as an installed gala disk (ROADMAP IN step
 /// 3): a GPT with an EFI system partition at 1 MiB (FAT32, `mformat`,
 /// holding the tree of `iso`: EFI/BOOT/BOOTX64.EFI, Limine, the kernel,
-/// the sealed config, the modules, copied with `mcopy`) and gala's C:
+/// the installed disk's sealed config, the boot files, copied with
+/// `mcopy`) and gala's C:
 /// partition after it, to the end. Limine's `boot():` is the partition it
 /// was loaded from, so the tree works as it is on the CD.
 fn boot_disk(iso: &Path, disk: &Path) -> Result {
@@ -29080,6 +29140,9 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
     // no write bit on anything. Made writable here, the tree can be
     // removed again -- by the next run, by a cleanup, by a person.
     make_writable(&tree);
+    // An installed disk boots with its own config (`trust::DISK_DIR`), as
+    // `gala setup` installs it.
+    trust::as_installed(&tree)?;
     let esp = work.join("esp.img");
     let esp_sectors = BOOT_DISK_ESP_SECTORS;
     run_quiet(

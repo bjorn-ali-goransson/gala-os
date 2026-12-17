@@ -91,9 +91,23 @@ Lines that tools and agents rely on:
   each file missing or of another size, each page list that is not the
   manifest's (where it starts in the file), and when a page or the
   whole read back differs; or what the boot
-  medium is when it is not read (a CD, the network, an MBR disk, after a
-  handover); ARCHITECTURE "The boot volume". Its cost is the boot phase
-  `boot_volume` (after `manifest`).
+  medium is when it is not read (a CD, the network, an MBR disk, a
+  handover from an older kernel); ARCHITECTURE "The boot volume". Its
+  cost is the boot phase `boot_volume` (after `manifest`).
+- `boot table:` (once, on an installed disk, where its module comes
+  among the modules): how many boot files (and KiB) are on C: to be
+  read from the boot volume when used, and whether every page is
+  checked; a warning `boot table: <path> NOT served: <why>` for each
+  file refused (not on the volume, another size, not in the manifest,
+  its page list refused) and the count on the summary; an error when
+  none can be (no boot volume, no verified manifest and page lists). A
+  page refused later is a warning `file: page <n> of <path> (node <id>)
+  NOT read from the boot volume: <why>` (the disk failed, or its bytes
+  are not its list's), and the read fails with STATUS_IO_DEVICE_ERROR.
+  At the end of a run, `boot volume: <n> files served, <p> pages read
+  (<k> KiB), <r> refused`. The `persist: free memory stays low` warning
+  counts the volume's pages in memory apart (`the boot volume's`): they
+  may leave as written ones do.
 - `stats:` (heap in use and its peak, free and total frames and the
   fewest free since boot; then `stats: frames in use by heap N, page
   tables N, kernel stacks N, user pages N, section pages N, ...`, every

@@ -195,7 +195,7 @@ has a section under "Open items".
 | HS | Hygiene sweeps | parked | first sweep and its four leftovers done; no further sweeps until gala runs live (the owner) |
 | PS | Performance sweeps | later | wanted, not scheduled (the owner); reads of existing code for one class of performance defect at a time, each finding measured before it is fixed; beside item 12's profile against Windows |
 | KD | A smaller kernel: what moves to user mode | planned | a test for what belongs in the kernel, and the moves in order: a user-mode services host first, then the network's configuration (the Wi-Fi supplicant and MLME, profiles, DHCP), the shell's chrome and the Wayland server, the x64 translator, kiosk policy and gap-report formatting |
-| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); steps 2a-b done: the boot volume found and read (FAT32), its files and every file's page hashes checked against the manifest (`boot_from_disk`, `boot_pages_tampered`); next: the boot files read from it when used instead of preloaded |
+| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); steps 2a-c done: an installed disk's boot files are read from its EFI system partition a page at a time when used, each page checked against the signed manifest's page hashes, and may leave memory again (`boot_from_disk`, `boot_pages_tampered`, `boot_from_disk_handover`, the `install_*` scenarios); next: the website's figure measured with release images (step 3) |
 
 ### NT core services (done, by test)
 
@@ -687,9 +687,12 @@ not what its boot leaves behind; the website states a measured figure.
 
 **Today:** on a 192 MiB machine programs see 92-95% of the memory
 SMBIOS lists (GlobalMemoryStatusEx; `memstatus_test` under SeaBIOS,
-`memstatus_uefi` under OVMF), as on Windows. Still resident for good:
-the boot modules (gala's DLLs and programs, 35 MiB in a test image),
-read in place as C:'s boot files. Booting needs more than running: the
+`memstatus_uefi` under OVMF), as on Windows. An installed disk loads
+none of its boot files: the kernel reads their pages from the EFI
+system partition when they are used (35 MiB of a test image's files,
+12 MiB of a release's, not in memory; ARCHITECTURE "The boot volume").
+A live CD or USB stick still has every boot module resident for good.
+Booting needs more than running: the
 firmware, Limine, the kernel's file and every module are in memory at
 once before the kernel starts, so an x86-64 test image of about 50 MiB
 needs more than 160 MiB under OVMF (Limine: `High memory allocator:
@@ -711,16 +714,22 @@ Out of memory`) and about 64 MiB under SeaBIOS.
      the lists in `/boot/gala.pages`; the kernel checks every list at
      boot and keeps them, so a page read from the disk can be checked on
      every read (`boot_from_disk`, `boot_pages_tampered`).
-   - c. **C:'s boot files backed by the boot volume** (next): their pages read
-     on demand and evictable; an installed disk's Limine config without
-     the modules (its own enrolled hash); the installer writes it; a
-     memory test at the lower figure.
+   - c. **C:'s boot files backed by the boot volume** (done): an
+     installed disk's own Limine config (enrolled in the disk's
+     executables) loads the kernel, the manifest and a boot table; the
+     kernel puts the table's files on C: without their bytes, reads each
+     page from the volume when used, checks it against its list, and
+     lets it leave memory again; `gala setup` installs that config;
+     the record carries the volume across a kernel handover
+     (`boot_from_disk`, `boot_pages_tampered`, `boot_from_disk_handover`,
+     `install_to_disk`, `install_bios`).
    - d. **Live media**: the CD's and USB stick's devices (ATAPI, USB
      storage: ROADMAP USB). Until a medium has a driver, its modules
      stay as today.
-3. **The website's figure**: measured with release images (`-m` lowered
-   until the desktop no longer starts, by SeaBIOS and by OVMF) once step
-   2 is in, and written to `web/src/content.ts`.
+3. **The website's figure** (next): measured with release images
+   installed on a disk (`-m` lowered until the desktop no longer starts,
+   by SeaBIOS and by OVMF), kept by a memory test at that figure, and
+   written to `web/src/content.ts` (and `ar.ts`).
 
 ### S4. SMP, the rest
 
@@ -8449,7 +8458,11 @@ handover refuse cleanly with the reason.
 5. Free the first kernel's image and Limine's reclaimable memory.
 6. R8's rest (Secure Boot, a release key).
 7. The user-mode half: versioned system images behind an atomic
-   pointer, processes restarted one at a time.
+   pointer, processes restarted one at a time. On an installed disk the
+   running kernel serves the boot files from the EFI system partition
+   (MEM step 2c): a new release's files go beside the old ones and the
+   config switches to them; a served file is never rewritten in place
+   (ARCHITECTURE "The boot volume", Invariant).
 
 **Done when**: a running gala serving sshd and Nginx updates its
 system image and its kernel and every connection and session goes on.

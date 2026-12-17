@@ -671,6 +671,11 @@ impl State<'_> {
         if let Some(c) = &self.lease {
             sockets::write_lease(&mut w, c)?;
         }
+        // Where the boot files came from: the next kernel serves an
+        // installed disk's boot table from there too.
+        if let Some(v) = info.boot_volume {
+            v.record().write(&mut w)?;
+        }
         // The firmware's tables, by physical address (each kernel's HHDM
         // offset is its own).
         if info.rsdp != 0 {

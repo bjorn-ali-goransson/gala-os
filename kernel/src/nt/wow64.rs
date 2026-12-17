@@ -59,8 +59,14 @@ static DLL: IrqMutex<Option<Option<Dll>>> = IrqMutex::new(None);
 
 /// gala's wow64.dll, if the system has one.
 pub fn dll() -> Option<Dll> {
-    let mut slot = DLL.lock();
-    slot.get_or_insert_with(load).clone()
+    if let Some(known) = DLL.lock().as_ref() {
+        return known.clone();
+    }
+    // Loaded with the lock released: reading the file may wait for a
+    // disk (a disk-backed C:'s pages, an installed disk's boot volume).
+    // Two first uses at once both load; the first to finish is kept.
+    let loaded = load();
+    DLL.lock().get_or_insert(loaded).clone()
 }
 
 fn load() -> Option<Dll> {

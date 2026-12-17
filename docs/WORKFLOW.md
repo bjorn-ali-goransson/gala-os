@@ -2292,6 +2292,17 @@ code `xtask/src/trust.rs`).
   character with a cursor sequence: for `boot_config_edited` xtask
   strips them and stops the VM at Limine's "Press a key to return to
   menu" / "System halted.".
+- **Two configs**: `boot/limine/limine.conf` is the CD's (every boot
+  file a module); `boot/limine/disk/limine.conf` is an installed
+  disk's (the plain boot files left to the kernel through
+  `/boot/gala.boot`, the boot table; ARCHITECTURE "The boot volume"),
+  enrolled in `EFI/BOOT/BOOT*.EFI` and `boot/limine/disk/
+  limine-bios.sys`. `gala setup` and xtask's `boot_disk` put the disk's
+  files in place of the CD's. So the image's `EFI/BOOT` loader refuses
+  the CD's config: a tree copied onto a disk by hand boots only once
+  `boot/limine/disk/*` is moved up into `boot/limine/`. A scenario that
+  must see a file served from the volume boots a made disk
+  (`MADE_BOOT_DISKS`); a CD scenario never does.
 - **An unsigned build** (a developer's own kernel, a quick experiment):
   `XTASK_UNSIGNED=1 cargo xtask ...` builds the kernels without a key and
   makes images without manifest, hashes or enrolment; the kernel logs

@@ -373,6 +373,34 @@ pub enum BootVolume {
 }
 
 impl BootVolume {
+    /// As the handover record carries it (BOOT_VOLUME).
+    pub fn record(&self) -> record::BootVolume {
+        let mut r = record::BootVolume::default();
+        match *self {
+            BootVolume::Gpt { disk, partition, index } => {
+                (r.kind, r.disk, r.partition, r.index) = (1, disk, partition, index);
+            }
+            BootVolume::Mbr { disk_id, index } => {
+                (r.kind, r.mbr_disk_id, r.index) = (2, disk_id, index);
+            }
+            BootVolume::Optical => r.kind = 3,
+            BootVolume::Network => r.kind = 4,
+        }
+        r
+    }
+
+    /// From the handover record's BOOT_VOLUME (None: a kind this build
+    /// does not know).
+    pub fn from_record(r: &record::BootVolume) -> Option<Self> {
+        Some(match r.kind {
+            1 => BootVolume::Gpt { disk: r.disk, partition: r.partition, index: r.index },
+            2 => BootVolume::Mbr { disk_id: r.mbr_disk_id, index: r.index },
+            3 => BootVolume::Optical,
+            4 => BootVolume::Network,
+            _ => return None,
+        })
+    }
+
     fn from_limine(f: &limine::RawFile) -> Self {
         if f.media_type == limine::MEDIA_TFTP {
             BootVolume::Network
@@ -563,8 +591,11 @@ fn collect_handover(entry: HandoverEntry) -> Result<BootInfo, BootError> {
         efi: Err(efi::Missing::Handover),
         framebuffer_facts,
         kernel_file,
-        // The record does not carry it (yet): MEM step 2's limit.
-        boot_volume: None,
+        // From the record's BOOT_VOLUME section (none from an older
+        // writer).
+        boot_volume: rec
+            .section(record::tag::BOOT_VOLUME)
+            .and_then(|mut r| BootVolume::from_record(&record::BootVolume::read(&mut r))),
         handover: Some(Received {
             generation: rec.generation,
             version: rec.version,
