@@ -71,10 +71,17 @@ const BULK_ENTRIES: usize = (ENTRIES + MORE_ENTRIES) * 3 / 4;
 /// number is a guard against a caller that reports a new name per call,
 /// in the spirit of `stack_at=`'s cap, and not a budget: an entry is
 /// some 40 bytes and a name 184, so both tables grown to the end come
-/// to some 450 KiB. A Word startup fills the fixed 512 and
-/// loses 44 rows after them, which is what these are for.
-const MORE_ENTRIES: usize = 1536;
-const MORE_NAMES: usize = 1536;
+/// to some 900 KiB. What they are sized by is the longest run gala
+/// has: Word's window takes 85 seconds to stand up and leaves 2241
+/// rows, and at the old 2048 it lost 512 more of five kinds -- 247
+/// unsupported, 202 reached, 34 other, 28 answered and one missing
+/// export, which is the kind that names a program's next wall. A table
+/// grown for the program that starts in forty seconds is not one for
+/// the program that runs for eighty-five; 4096 holds that run with
+/// room over, and a run that still fills it says so in a `?full` line
+/// and is what asks for the next number.
+const MORE_ENTRIES: usize = 3584;
+const MORE_NAMES: usize = 3584;
 
 /// One name from user mode: its text and whether it came from a bulk
 /// report, with `compact`'s scratch beside them.
