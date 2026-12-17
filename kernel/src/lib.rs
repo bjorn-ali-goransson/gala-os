@@ -264,6 +264,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // The sound device (virtio-sound), before programs can open its
     // streams.
     sound::init();
+    // The virtio-input devices, before a program can ask for the touch
+    // screens; the input thread reads them once the desktop starts it.
+    #[cfg(metal)]
+    input::discover();
     nt::init();
     net::init(net::dhcp::settings(&cmdline), handover::carried_lease(&info));
     phase(&cmdline, "drivers");

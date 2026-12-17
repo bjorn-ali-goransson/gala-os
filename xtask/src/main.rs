@@ -10359,21 +10359,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // WF layer 2: connecting and the profiles over the simulated
-        // adapter. The program's own profiles (saved, refused, read,
-        // reordered, deleted), then a temporary profile with a wrong
-        // pass-phrase (connection_attempt_fail, a failed
-        // connection_complete), the saved gala-wpa2 (connected),
-        // a disconnection, and gala-wpa2 again. The boot user `gala` is
-        // not elevated: the plaintext key is refused (wlan_persist reads
-        // it as SYSTEM).
+        // WF layers 2 and 3: connecting and the profiles over the
+        // simulated adapter. The program's own profiles (saved, refused,
+        // read, reordered, deleted), then a temporary profile with a
+        // wrong pass-phrase (over the air: the AP cannot verify message
+        // 2's MIC, resends message 1 and deauthenticates the station with
+        // reason 15; connection_attempt_fail and a failed
+        // connection_complete, the PSK mismatch), the saved gala-wpa2
+        // (the 4-way handshake, CCMP), a disconnection (a
+        // Deauthentication, reason 3), and gala-wpa2 again. The boot user
+        // `gala` is not elevated: the plaintext key is refused
+        // (wlan_persist reads it as SYSTEM).
         name: "wlan_connect_test",
         cmdline: "qemu_exit wlan=sim run=wlan_connect_test.exe args=profiles%20connect%20gala-wpa2",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "info: elevated no",
             " set profile \"gala-test-b\" at 0: added at the top",
-            "fails in 100 ms, reason 0x48014 (the key is not the network's)",
+            "wlan: mlme: \"gala-wpa2\": message 1 again",
+            "wlan: ap \"gala-wpa2\": station gone (deauthenticated, reason 15: ",
+            "wifi: association with \"gala-wpa2\" (02:67:61:6c:61:01) failed: message 2 not answered: pass-phrase mismatch suspected (reason 0x48014: the key is not the network's)",
+            "wlan: mlme: \"gala-wpa2\": 4-way handshake done, PTK and GTK installed",
+            "wlan: mlme: left \"gala-wpa2\" with a Deauthentication, reason 3",
             "info: notification ",
             "ok:   connection_complete's reason is WLAN_REASON_CODE_SUCCESS",
             "ok:   wlan_interface_state_disconnected",
@@ -10409,10 +10416,38 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "wifi: scan: 3 networks",
+            // gala-wpa3 is SAE: a wrong pass-phrase fails its confirm,
+            // the right one joins with MFP.
+            "wifi: association with \"gala-wpa3\" (02:67:61:6c:61:02) failed: confirm mismatch (wrong password?) (reason 0x48014",
+            "wlan: mlme: \"gala-wpa3\": 4-way handshake done, PTK and GTK installed, IGTK too (MFP in use)",
             "wifi: connect gala-wpa3: couldn't connect to gala-wpa3: wrong password",
             "wifi: connect gala-wpa3: connected",
             "wifi: disconnect: disconnected from gala-wpa2",
             "wifi: forget gala-wpa3: forgotten",
+            "wifi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 3: `gala wifi connect --trial`, the change of network
+        // made from afar (wifi_test's `trial`): a trial of gala-wpa3 with
+        // a wrong pass-phrase (SAE fails) and of the isolated gala-open
+        // that must reach 10.0.2.2 both roll back to gala-wpa2, the
+        // kernel's trial thread probing over CCMP and connecting the
+        // previous profile again; gala-wpa3 with the right pass-phrase
+        // reaches its gateway and is kept.
+        name: "wifi_trial",
+        cmdline: "qemu_exit wlan=sim run=wifi_test.exe args=trial",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "wifi: trial 1: joining \"gala-wpa3\" for 5 s",
+            "wifi: trial 1: \"gala-wpa3\" did not connect: reason 0x48014",
+            "wifi: trial 1: rolling back to \"gala-wpa2\"",
+            "wifi: trial 2: probe 1: 10.0.2.2 did not answer",
+            "wlan: ap \"gala-open\": echo to 10.0.2.2 not answered (no route: an isolated network)",
+            "wifi: trial 2: rolled back",
+            "wifi: trial 3: probe 1: the network's gateway answered after",
+            "wifi: trial 3: kept \"gala-wpa3\"",
             "wifi_test: ok",
             "exited with status 0x00000000",
         ],
@@ -19064,6 +19099,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("persist_nvme", "persist_test"),
     ("wlan_persist", "wlan_connect_test"),
     ("wifi_none", "wifi_cli"),
+    ("wifi_trial", "wifi_cli"),
     ("wifi_ui", "wifi_cli"),
     ("wifi_ui", "wifi_ui"),
     ("runas_declined", "runas_test"),

@@ -579,11 +579,6 @@ pub fn open(machine: &[u8; 32], blob: &[u8; SEALED_LEN], out: &mut [u8; KEY_MAX]
     got
 }
 
-/// Compares two byte strings in time that depends only on their lengths.
-pub fn same_secret(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
-}
-
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 pub(super) mod tests {

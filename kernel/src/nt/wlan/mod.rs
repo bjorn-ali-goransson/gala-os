@@ -41,19 +41,28 @@
 //! (`store`) with their keys sealed under the machine's wlan key, and
 //! handed out in plaintext only to an elevated caller that asks
 //! (WLAN_PROFILE_GET_PLAINTEXT_KEY). A connection is a state of the
-//! interface's (`Link`): WlanConnect queues connection_start at once and
-//! the attempt's end (`CONNECT_MS` later: connection_complete, after
-//! connection_attempt_fail when it failed), and the interface is
-//! associating until then; the state moves on when it is next looked at
-//! (`Iface::settle`), so no timer is needed. The simulated access points
-//! check the key the way the networks would: the pass-phrase (or the PSK
-//! a network key is) against theirs; a wrong one fails the attempt with
-//! WLAN_REASON_CODE_MSMSEC_PSK_MISMATCH_SUSPECTED.
+//! interface's (`Link`): WlanConnect joins the network over the
+//! simulated air (`air`: `wpa::mlme`'s station against `wpa::ap`'s
+//! access point, real 802.11 frames, the 4-way handshake, CCMP), then
+//! queues connection_start at once and the attempt's end (connection_
+//! complete, after connection_attempt_fail when it failed, with the
+//! WLAN_REASON_CODE the MLME's failure maps to) as far ahead as the
+//! exchange took on the air's virtual clock; the interface is associating
+//! until then, and the state moves on when it is next looked at
+//! (`Iface::settle`), so no timer is needed.
+//!
+//! **A trial connection** (IOCTL_TRIAL, `gala wifi connect --trial`):
+//! the kernel joins a saved profile's network, sends ICMP echo requests
+//! over it to a management endpoint until one is answered or the
+//! deadline passes, and in that case connects the previous profile
+//! again: a remote change of network that cuts the machine off undoes
+//! itself, whatever happens to the program that asked.
 
 mod profile;
 mod store;
 mod xml;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -65,6 +74,7 @@ use super::wait::{self, Dispatcher, Timeout};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use profile::{Auth, Profile, Refusal};
+use wpa::mlme::{self, Credential, Failure};
 
 /// The device wlanapi.dll opens.
 pub const DEVICE: &str = "\\Device\\GalaWlan";
@@ -114,6 +124,12 @@ pub const IOCTL_SET_PROFILE: u32 = gala_ioctl(0x80b);
 pub const IOCTL_DELETE_PROFILE: u32 = gala_ioctl(0x80c);
 /// In {GUID, count, then each name's length and name}: WlanSetProfileList.
 pub const IOCTL_SET_PROFILE_LIST: u32 = gala_ioctl(0x80d);
+/// {GUID, seconds, endpoint (IPv4, 0.0.0.0 the network's gateway),
+/// counted profile name} -> {Win32 error}: a trial connection (gala's
+/// own, no wlanapi function is one).
+pub const IOCTL_TRIAL: u32 = gala_ioctl(0x80e);
+/// {GUID} -> the trial's state (`TRIAL_STATUS` bytes).
+pub const IOCTL_TRIAL_STATUS: u32 = gala_ioctl(0x80f);
 
 /// The longest input any request takes: a profile's XML (32 Ki UTF-16
 /// units) with its header. Inputs past 256 bytes are read into the heap.
@@ -134,11 +150,21 @@ pub const BSS_INPUT: usize = 64;
 /// and a simulation has none to wait for, so this is short).
 pub const SCAN_MS: u64 = 250;
 
-/// How long an association and its key handshake take in the
-/// simulation (the attempt's end is notified this long after
-/// WlanConnect: a client waits for it as on Windows, where a real one
-/// takes a second or more).
-pub const CONNECT_MS: u64 = 100;
+/// A trial connection's bounds: its deadline (seconds), and the time
+/// between its probes.
+pub const TRIAL_MAX_S: u32 = 600;
+pub const TRIAL_PROBE_MS: u64 = 250;
+/// IOCTL_TRIAL_STATUS's answer: state, trial id, seconds, milliseconds
+/// since it started, probes sent, the reason its join failed with (or
+/// 0), the endpoint (IPv4), whether there was a previous profile to go
+/// back to.
+pub const TRIAL_STATUS: usize = 32;
+pub const TRIAL_NONE: u32 = 0;
+pub const TRIAL_PENDING: u32 = 1;
+pub const TRIAL_KEPT: u32 = 2;
+pub const TRIAL_ROLLED_BACK: u32 = 3;
+/// Rolled back, and the previous profile did not connect again.
+pub const TRIAL_ROLLBACK_FAILED: u32 = 4;
 
 /// Sessions at once, notifications queued on one, and the data one
 /// carries (WLAN_CONNECTION_NOTIFICATION_DATA's 572 octets, the largest
@@ -178,6 +204,7 @@ pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const ERROR_ALREADY_EXISTS: u32 = 183;
+pub const ERROR_INVALID_STATE: u32 = 5023;
 pub const ERROR_NO_MATCH: u32 = 1169;
 pub const ERROR_BAD_PROFILE: u32 = 1206;
 
@@ -185,8 +212,18 @@ pub const ERROR_BAD_PROFILE: u32 = 1206;
 pub const REASON_SUCCESS: u32 = 0;
 pub const REASON_NETWORK_NOT_AVAILABLE: u32 = 0x0002_800b;
 pub const REASON_PROFILE_CHANGED_OR_DELETED: u32 = 0x0002_800c;
+pub const REASON_UNSUPPORTED_SECURITY_SET: u32 = 0x0003_0002;
 pub const REASON_USER_CANCELLED: u32 = 0x0003_8001;
+pub const REASON_ASSOCIATION_FAILURE: u32 = 0x0003_8002;
+pub const REASON_ASSOCIATION_TIMEOUT: u32 = 0x0003_8003;
+pub const REASON_PRE_SECURITY_FAILURE: u32 = 0x0003_8004;
+pub const REASON_SECURITY_FAILURE: u32 = 0x0003_8006;
 pub const REASON_MSMSEC_UI_REQUEST_FAILURE: u32 = 0x0004_8001;
+pub const REASON_MSMSEC_KEY_START_TIMEOUT: u32 = 0x0004_8004;
+pub const REASON_MSMSEC_M3_MISSING_GRP_KEY: u32 = 0x0004_8008;
+pub const REASON_MSMSEC_PR_IE_MATCHING: u32 = 0x0004_8009;
+pub const REASON_MSMSEC_SEC_IE_MATCHING: u32 = 0x0004_800a;
+pub const REASON_MSMSEC_KEY_FORMAT: u32 = 0x0004_8012;
 pub const REASON_MSMSEC_PSK_MISMATCH_SUSPECTED: u32 = 0x0004_8014;
 
 const VT_QUERY_ONLY: u32 = 0;
@@ -249,6 +286,8 @@ macro_rules! log {
     };
 }
 
+mod air;
+
 // ---------------------------------------------------------------- the adapter
 
 /// One access point the simulated radio hears.
@@ -266,10 +305,15 @@ pub struct Bss {
     /// The network's pass-phrase ("" for an open network).
     pub passphrase: &'static str,
     /// Its PSK (Annex J.4.1: PBKDF2 of the pass-phrase and SSID), hex:
-    /// what a profile's network key must be. Worked out on the host
-    /// (`the_scripted_psks_are_the_pass_phrases`, against `kernel/wpa`):
-    /// the kernel has no PBKDF2.
+    /// what a profile's network key must be to join it (checked against
+    /// `kernel/wpa`'s PBKDF2 by `the_scripted_psks_are_the_pass_phrases`).
     pub psk: &'static str,
+    /// The network's gateway (its /24 is the network's), which answers
+    /// ICMP echo requests (`air`).
+    pub gateway: [u8; 4],
+    /// Whether the network routes beyond its /24 (an isolated network's
+    /// gateway answers only for itself).
+    pub uplink: bool,
 }
 
 impl Bss {
@@ -288,19 +332,6 @@ impl Bss {
         self.freq_khz > 4_000_000
     }
 
-    /// 802.11's capability information: ESS, privacy, short slot time
-    /// (2.4 GHz).
-    fn capability(&self) -> u16 {
-        let mut c = 0x0001;
-        if self.security() {
-            c |= 0x0010;
-        }
-        if !self.five_ghz() {
-            c |= 0x0400;
-        }
-        c
-    }
-
     /// The Supported Rates element's rates (500 kb/s, the top bit a basic
     /// rate): 802.11b's and g's on 2.4 GHz, a's on 5 GHz.
     fn rates(&self) -> &'static [u8] {
@@ -311,9 +342,11 @@ impl Bss {
         }
     }
 
-    /// The beacon's information elements: SSID, Supported Rates, DS
+    /// The beacon's information elements (the simulated AP's, built by
+    /// `wpa::ap`, are these; a host test checks it): SSID, Supported Rates, DS
     /// Parameter Set (the channel) and, secured, the RSN element (CCMP-128
     /// group and pairwise, AKM PSK or SAE; SAE with MFP required).
+    #[cfg(test)]
     fn ies(&self, out: &mut [u8]) -> usize {
         let mut n = 0;
         let mut put = |bytes: &[u8]| {
@@ -339,46 +372,18 @@ impl Bss {
     fn takes(&self, p: &Profile) -> bool {
         self.ssid == p.ssid() && self.auth == p.auth.algorithm()
     }
-
-    /// The access point's check of the profile's key: Ok, or the reason
-    /// the attempt fails. A pass-phrase is compared with the network's,
-    /// a network key with its PSK, each in constant time; for WPA2 a
-    /// wrong key is what an access point finds as message 2's MIC
-    /// failing, which Windows reports as a suspected PSK mismatch.
-    fn check_key(&self, p: &Profile, machine: &[u8; 32]) -> Result<(), u32> {
-        if p.auth == Auth::Open {
-            return Ok(());
-        }
-        let key = p.key.as_ref().ok_or(REASON_MSMSEC_UI_REQUEST_FAILURE)?;
-        let mut plain = [0u8; profile::KEY_MAX];
-        let n = profile::open(machine, &key.sealed, &mut plain)
-            .ok_or(REASON_MSMSEC_PSK_MISMATCH_SUSPECTED)?;
-        let ok = if key.network_key {
-            let (mut mine, mut theirs) = ([0u8; 32], [0u8; 32]);
-            let units: [u16; 64] = core::array::from_fn(|i| u16::from(plain[i]));
-            let psk: [u16; 64] =
-                core::array::from_fn(|i| u16::from(*self.psk.as_bytes().get(i).unwrap_or(&0)));
-            let ok = n == 64
-                && profile::hex_decode(&units, &mut mine) == Some(32)
-                && profile::hex_decode(&psk, &mut theirs) == Some(32)
-                && profile::same_secret(&mine, &theirs);
-            mine.zeroize();
-            ok
-        } else {
-            profile::same_secret(&plain[..n], self.passphrase.as_bytes())
-        };
-        plain.zeroize();
-        if ok { Ok(()) } else { Err(REASON_MSMSEC_PSK_MISMATCH_SUSPECTED) }
-    }
 }
 
 /// The IEs' room: an SSID's, eight rates', the channel's and an RSNE's.
+#[cfg(test)]
 const IES_MAX: usize = 2 + 32 + 2 + 8 + 3 + 22;
 
 /// One wireless interface: what it is and what it hears (its profiles
 /// and connection are `Iface`'s).
 pub struct Adapter {
     pub guid: [u8; 16],
+    /// The station's MAC address on the air.
+    pub mac: [u8; 6],
     pub description: &'static str,
     /// DOT11_PHY_TYPE of each phy, by index.
     pub phys: &'static [u32],
@@ -396,6 +401,7 @@ pub static SIM: Adapter = Adapter {
         0x61, 0x6c, 0x61, 0x67, 0x57, 0x00, 0x69, 0x46, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x01,
     ],
+    mac: [0x02, 0x67, 0x61, 0x6c, 0x61, 0x10],
     description: "gala simulated Wi-Fi adapter",
     phys: &[PHY_OFDM, PHY_HRDSSS, PHY_ERP, PHY_HT, PHY_VHT],
     bsses: &[
@@ -410,6 +416,8 @@ pub static SIM: Adapter = Adapter {
             cipher: CIPHER_CCMP,
             passphrase: "gala-wpa2-passphrase",
             psk: "33caf6f96899ed2f5c19b1b21b68f1a46fe8e94bb957a85f9eb933a10ac5c0c8",
+            gateway: [192, 168, 2, 1],
+            uplink: true,
         },
         Bss {
             ssid: b"gala-wpa3",
@@ -422,6 +430,8 @@ pub static SIM: Adapter = Adapter {
             cipher: CIPHER_CCMP,
             passphrase: "gala-wpa3-passphrase",
             psk: "",
+            gateway: [192, 168, 3, 1],
+            uplink: true,
         },
         Bss {
             ssid: b"gala-open",
@@ -434,6 +444,9 @@ pub static SIM: Adapter = Adapter {
             cipher: CIPHER_NONE,
             passphrase: "",
             psk: "",
+            // A guest network that reaches nothing beyond its gateway.
+            gateway: [192, 168, 4, 1],
+            uplink: false,
         },
     ],
     seed: &[SEED_WPA2],
@@ -494,6 +507,9 @@ pub struct Attempt {
     /// The BSS (an index in the adapter's) and the phy it is on; None
     /// for an attempt that found no network.
     pub bss: Option<(usize, u32)>,
+    /// The association on the simulated air, its keys installed at both
+    /// ends: there once the join succeeded (`air`).
+    pub assoc: Option<Box<air::Assoc>>,
 }
 
 impl Attempt {
@@ -520,11 +536,18 @@ pub enum Link {
 pub struct Iface {
     pub profiles: Vec<Profile>,
     pub link: Link,
+    /// The BSSes the last scan heard (Beacons and Probe Responses, as
+    /// the MLME read them): what the lists and connections go by.
+    pub heard: Vec<mlme::Bss>,
 }
 
 impl Iface {
     const fn new() -> Iface {
-        Iface { profiles: Vec::new(), link: Link::Disconnected }
+        Iface { profiles: Vec::new(), link: Link::Disconnected, heard: Vec::new() }
+    }
+
+    fn heard(&self, bssid: &[u8; 6]) -> Option<&mlme::Bss> {
+        self.heard.iter().find(|h| &h.bssid == bssid)
     }
 
     /// Moves an attempt whose time has come to its end.
@@ -692,10 +715,14 @@ impl View<'_> {
         }
     }
 
-    /// The networks: each distinct (SSID, BSS type) with its BSSes.
-    fn networks(&self) -> impl Iterator<Item = (usize, &'static Bss)> {
+    /// The networks heard: each distinct (SSID, BSS type) with its
+    /// BSSes.
+    fn networks(&self) -> impl Iterator<Item = (usize, &'static Bss)> + '_ {
         let bsses = self.a.bsses;
-        bsses.iter().enumerate().filter(move |&(i, b)| !bsses[..i].iter().any(|o| o.ssid == b.ssid))
+        let heard = |b: &Bss| self.i.heard(&b.bssid).is_some();
+        bsses.iter().enumerate().filter(move |&(i, b)| {
+            heard(b) && !bsses[..i].iter().any(|o| o.ssid == b.ssid && heard(o))
+        })
     }
 
     /// WLAN_AVAILABLE_NETWORK_LIST. A network with saved profiles is
@@ -722,7 +749,11 @@ impl View<'_> {
             }
             put_ssid(out, e + 512, bss.ssid);
             put32(out, e + 548, BSS_INFRASTRUCTURE);
-            let same = self.a.bsses.iter().filter(|o| o.ssid == bss.ssid);
+            let same = self
+                .a
+                .bsses
+                .iter()
+                .filter(|o| o.ssid == bss.ssid && self.i.heard(&o.bssid).is_some());
             put32(out, e + 552, same.clone().count() as u32);
             put32(out, e + 556, 1);
             put32(out, e + 564, 1);
@@ -772,20 +803,25 @@ impl Adapter {
     /// with the adapter), `host_time` by the system's (100 ns).
     pub fn bss_list(
         &self,
+        heard: &[mlme::Bss],
         filter: impl Fn(&Bss) -> bool,
         tsf_us: u64,
         host_time: u64,
     ) -> Result<Vec<u8>, NtStatus> {
-        let n = self.bsses.iter().filter(|b| filter(b)).count();
-        let mut ies = [0u8; IES_MAX];
-        let ie_total: usize =
-            self.bsses.iter().filter(|b| filter(b)).map(|b| b.ies(&mut ies)).sum();
+        let list = || {
+            self.bsses
+                .iter()
+                .filter(|b| filter(b))
+                .filter_map(|b| heard.iter().find(|h| h.bssid == b.bssid).map(|h| (b, h)))
+        };
+        let n = list().count();
+        let ie_total: usize = list().map(|(_, h)| h.ies().len()).sum();
         let total = 8 + n * BSS_ENTRY + ie_total;
         let mut out = zeroed(total)?;
         put32(&mut out, 0, total as u32);
         put32(&mut out, 4, n as u32);
         let mut ie_at = 8 + n * BSS_ENTRY;
-        for (k, bss) in self.bsses.iter().filter(|b| filter(b)).enumerate() {
+        for (k, (bss, h)) in list().enumerate() {
             let e = 8 + k * BSS_ENTRY;
             put_ssid(&mut out, e, bss.ssid);
             let phy_id = self.phys.iter().position(|&p| p == bss.phy).unwrap_or(0);
@@ -797,10 +833,10 @@ impl Adapter {
             put32(&mut out, e + 60, bss.quality());
             out[e + 64] = 1;
             // 100 TU, the beacon interval access points default to.
-            put(&mut out, e + 66, &100u16.to_le_bytes());
+            put(&mut out, e + 66, &h.interval.to_le_bytes());
             put(&mut out, e + 72, &tsf_us.to_le_bytes());
             put(&mut out, e + 80, &host_time.to_le_bytes());
-            put(&mut out, e + 88, &bss.capability().to_le_bytes());
+            put(&mut out, e + 88, &h.capability.to_le_bytes());
             put32(&mut out, e + 92, bss.freq_khz);
             // WLAN_RATE_SET: the rates in 500 kb/s, 0x8000 a basic one.
             let rates = bss.rates();
@@ -809,8 +845,8 @@ impl Adapter {
                 let v = u16::from(rate & 0x7f) | if rate & 0x80 != 0 { 0x8000 } else { 0 };
                 put(&mut out, e + 100 + 2 * r, &v.to_le_bytes());
             }
-            let len = bss.ies(&mut ies);
-            put(&mut out, ie_at, &ies[..len]);
+            let len = h.ies().len();
+            put(&mut out, ie_at, h.ies());
             put32(&mut out, e + 352, (ie_at - e) as u32);
             put32(&mut out, e + 356, len as u32);
             ie_at += len;
@@ -819,26 +855,41 @@ impl Adapter {
     }
 
     /// The BSS a profile connects to: the strongest of its network's
-    /// (within `bssids`, if any are given), and the phy index it is on.
-    fn pick(&self, p: &Profile, bssids: &[[u8; 6]]) -> Option<(usize, u32)> {
-        let i = self
+    /// the last scan heard (within `bssids`, if any are given), the phy
+    /// index it is on, and what was heard of it.
+    fn pick(
+        &self,
+        heard: &[mlme::Bss],
+        p: &Profile,
+        bssids: &[[u8; 6]],
+    ) -> Option<(usize, u32, mlme::Bss)> {
+        let (i, h) = self
             .bsses
             .iter()
             .enumerate()
             .filter(|(_, b)| b.takes(p) && (bssids.is_empty() || bssids.contains(&b.bssid)))
-            .max_by_key(|(_, b)| b.rssi)
-            .map(|(i, _)| i)?;
+            .filter_map(|(i, b)| Some((i, heard.iter().find(|h| h.bssid == b.bssid)?)))
+            .max_by_key(|(i, _)| self.bsses[*i].rssi)?;
         let phy = self.phys.iter().position(|&x| x == self.bsses[i].phy).unwrap_or(0);
-        Some((i, phy as u32))
+        Some((i, phy as u32, h.clone()))
     }
 
     /// Autoconfig: the first profile, in preference order, set to connect
-    /// automatically whose network is in range and takes its key.
-    fn autoconnect(&self, profiles: &[Profile], machine: &[u8; 32]) -> Option<Attempt> {
+    /// automatically whose network is in range and joins (each over the
+    /// air, outside the locks).
+    fn autoconnect(
+        &'static self,
+        heard: &[mlme::Bss],
+        profiles: &[Profile],
+        machine: &[u8; 32],
+    ) -> Option<Attempt> {
         profiles.iter().filter(|p| !p.manual).find_map(|p| {
-            let (b, phy) = self.pick(p, &[])?;
-            self.bsses[b].check_key(p, machine).ok()?;
-            attempt(CONNECTION_MODE_AUTO, p, Some((b, phy))).ok()
+            let chosen = self.pick(heard, p, &[])?;
+            let bss = Some((chosen.0, chosen.1));
+            let joined = try_join(self, Some(chosen), p, machine, 0, 0).ok()?;
+            let mut at = attempt(CONNECTION_MODE_AUTO, p, bss).ok()?;
+            at.assoc = Some(joined.assoc?);
+            Some(at)
         })
     }
 }
@@ -854,7 +905,138 @@ fn attempt(mode: u32, p: &Profile, bss: Option<(usize, u32)>) -> Result<Attempt,
         ssid_len: p.ssid_len,
         secured: p.auth != Auth::Open,
         bss,
+        assoc: None,
     })
+}
+
+/// The station's secret for a profile, its key opened (WLAN_REASON_CODE
+/// when there is none to use): an open network's none, a pass-phrase, or
+/// the PSK a 64-hex-digit network key is.
+fn credential(p: &Profile, machine: &[u8; 32]) -> Result<Credential, u32> {
+    if p.auth == Auth::Open {
+        return Ok(Credential::open());
+    }
+    let key = p.key.as_ref().ok_or(REASON_MSMSEC_UI_REQUEST_FAILURE)?;
+    let mut plain = [0u8; profile::KEY_MAX];
+    // A seal that does not open (another machine's key) is a key that is
+    // not the network's.
+    let n = profile::open(machine, &key.sealed, &mut plain)
+        .ok_or(REASON_MSMSEC_PSK_MISMATCH_SUSPECTED)?;
+    let cred = if key.network_key {
+        let units: [u16; 64] = core::array::from_fn(|i| u16::from(plain[i]));
+        let mut psk = [0u8; 32];
+        let c = (n == 64 && profile::hex_decode(&units, &mut psk) == Some(32))
+            .then(|| Credential::psk(&psk))
+            .ok_or(REASON_MSMSEC_KEY_FORMAT);
+        psk.zeroize();
+        c
+    } else {
+        Credential::passphrase(&plain[..n]).map_err(|_| REASON_MSMSEC_KEY_FORMAT)
+    };
+    plain.zeroize();
+    cred
+}
+
+/// The WLAN_REASON_CODE (wlanapi.h) a join's failure is reported with:
+/// the MSM's for the 802.11 exchanges (authentication, association), the
+/// security module's (MSMSEC) for the 4-way handshake. Not measured on
+/// Windows: chosen from the codes' documented names.
+pub fn failure_reason(f: &Failure) -> u32 {
+    use wpa::Reject;
+    use wpa::sae::SaeReject;
+    match f {
+        Failure::UnsupportedSecurity => REASON_UNSUPPORTED_SECURITY_SET,
+        Failure::NoCredential => REASON_MSMSEC_UI_REQUEST_FAILURE,
+        Failure::Credential(_) => REASON_MSMSEC_KEY_FORMAT,
+        Failure::AuthTimeout | Failure::AssocTimeout | Failure::SaeTimeout => {
+            REASON_ASSOCIATION_TIMEOUT
+        }
+        Failure::AuthRefused(_)
+        | Failure::AssocRefused(_)
+        | Failure::Deauthenticated(_)
+        | Failure::Config(_) => REASON_ASSOCIATION_FAILURE,
+        // SAE's confirm not verifying is its wrong password.
+        Failure::Sae(SaeReject::ConfirmMismatch) => REASON_MSMSEC_PSK_MISMATCH_SUSPECTED,
+        Failure::Sae(_) => REASON_PRE_SECURITY_FAILURE,
+        Failure::KeyStartTimeout => REASON_MSMSEC_KEY_START_TIMEOUT,
+        Failure::PskMismatchSuspected => REASON_MSMSEC_PSK_MISMATCH_SUSPECTED,
+        Failure::Handshake(Reject::RsneMismatch) => REASON_MSMSEC_PR_IE_MATCHING,
+        Failure::Handshake(Reject::PairwiseCipher) => REASON_MSMSEC_SEC_IE_MATCHING,
+        Failure::Handshake(Reject::NoGtk) => REASON_MSMSEC_M3_MISSING_GRP_KEY,
+        Failure::Handshake(_) => REASON_SECURITY_FAILURE,
+    }
+}
+
+/// A join's outcome: the association, or the reason it failed; the
+/// virtual milliseconds the exchange took on the air.
+struct Outcome {
+    assoc: Option<Box<air::Assoc>>,
+    reason: u32,
+    ms: u64,
+}
+
+/// Joins `chosen` (none: the network is not in range) with profile `p`'s
+/// key, over the air, outside the locks. A failure is told as a `wifi:`
+/// line and an `assoc_failed` event, with the MLME's reason and the
+/// WLAN_REASON_CODE it maps to.
+fn try_join(
+    a: &'static Adapter,
+    chosen: Option<(usize, u32, mlme::Bss)>,
+    p: &Profile,
+    machine: &[u8; 32],
+    session: u32,
+    pid: u64,
+) -> Result<Outcome, NtStatus> {
+    let Some((b, _, heard)) = chosen else {
+        return Ok(Outcome { assoc: None, reason: REASON_NETWORK_NOT_AVAILABLE, ms: 0 });
+    };
+    let bss = &a.bsses[b];
+    let failed = |why: &str, reason: u32| {
+        log!(
+            info,
+            "wifi: association with {} ({}) failed: {why} (reason {reason:#x}: {})",
+            SsidText(bss.ssid),
+            MacText(&bss.bssid),
+            reason_name(reason)
+        );
+        event("assoc_failed", session, pid, format_args!(r#","why":"{why}","reason":{reason}"#));
+    };
+    let cred = match credential(p, machine) {
+        Ok(c) => c,
+        Err(reason) => {
+            failed("the profile's key cannot be used", reason);
+            return Ok(Outcome { assoc: None, reason, ms: 0 });
+        }
+    };
+    let joined = air::join(a, b, &heard, cred)?;
+    match joined.assoc {
+        Some(assoc) => {
+            log!(
+                info,
+                "wlan: mlme: joined {} ({}): AID {}, {}{} frames, {} ms on the air",
+                SsidText(bss.ssid),
+                MacText(&bss.bssid),
+                joined.t.aid,
+                if joined.t.mfp { "MFP in use, " } else { "" },
+                joined.frames,
+                joined.ms
+            );
+            Ok(Outcome { assoc: Some(assoc), reason: REASON_SUCCESS, ms: joined.ms })
+        }
+        None => {
+            let f = joined.t.failure.unwrap_or(Failure::AssocTimeout);
+            let reason = failure_reason(&f);
+            failed(f.reason(), reason);
+            if let Some(code) = joined.t.ap_deauth {
+                log!(
+                    info,
+                    "wifi: the access point deauthenticated the station: reason {code} ({})",
+                    wpa::frame::reason_text(code)
+                );
+            }
+            Ok(Outcome { assoc: None, reason, ms: joined.ms })
+        }
+    }
 }
 
 fn guid_of(input: &[u8]) -> Result<[u8; 16], NtStatus> {
@@ -903,7 +1085,17 @@ fn reason_name(reason: u32) -> &'static str {
         REASON_NETWORK_NOT_AVAILABLE => "the network is not in range",
         REASON_PROFILE_CHANGED_OR_DELETED => "its profile was changed or deleted",
         REASON_USER_CANCELLED => "cancelled by another request",
+        REASON_UNSUPPORTED_SECURITY_SET => "the network's security is not supported",
+        REASON_ASSOCIATION_FAILURE => "the access point refused the station",
+        REASON_ASSOCIATION_TIMEOUT => "the access point did not answer",
+        REASON_PRE_SECURITY_FAILURE => "SAE failed",
+        REASON_SECURITY_FAILURE => "the 4-way handshake failed",
         REASON_MSMSEC_UI_REQUEST_FAILURE => "the profile has no key",
+        REASON_MSMSEC_KEY_START_TIMEOUT => "the 4-way handshake did not start",
+        REASON_MSMSEC_M3_MISSING_GRP_KEY => "message 3 had no group key",
+        REASON_MSMSEC_PR_IE_MATCHING => "message 3's RSNE is not the beacon's",
+        REASON_MSMSEC_SEC_IE_MATCHING => "message 3's second RSNE is not usable",
+        REASON_MSMSEC_KEY_FORMAT => "the key is not a pass-phrase or PSK",
         REASON_MSMSEC_PSK_MISMATCH_SUSPECTED => "the key is not the network's",
         _ => "a profile the schema refuses",
     }
@@ -960,6 +1152,16 @@ impl core::fmt::Display for SsidText<'_> {
             }
         }
         f.write_str("\"")
+    }
+}
+
+/// A MAC address (a BSSID) for the log.
+pub struct MacText<'a>(pub &'a [u8; 6]);
+
+impl core::fmt::Display for MacText<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let m = self.0;
+        write!(f, "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
     }
 }
 
@@ -1247,6 +1449,12 @@ pub fn query(file: &File, input: &[u8]) -> Result<Vec<u8>, NtStatus> {
 pub fn scan(file: &File, input: &[u8]) -> Result<(), NtStatus> {
     let guid = guid_of(input)?;
     let a = adapter(&guid)?;
+    ensure_loaded()?;
+    // The scan over the air: each AP's Beacon and its Probe Response to
+    // the station's wildcard Probe Request.
+    let heard = air::scan(a)?;
+    let n = heard.len();
+    WLAN.lock().iface.heard = heard;
     let due = super::platform::ticks() + (SCAN_MS * super::platform::TICK_HZ).div_ceil(1000);
     let note = Note {
         due,
@@ -1260,18 +1468,12 @@ pub fn scan(file: &File, input: &[u8]) -> Result<(), NtStatus> {
     let pid = session_pid(file.id);
     log!(
         info,
-        "wlan: session {} scan {}: {} BSSes, scan_complete in {SCAN_MS} ms to {told} sessions{}",
+        "wlan: session {} scan {}: {n} BSSes heard, scan_complete in {SCAN_MS} ms to {told} sessions{}",
         file.id,
         GuidText(&guid),
-        a.bsses.len(),
         if full > 0 { " (some queues full: dropped)" } else { "" }
     );
-    event(
-        "scan",
-        file.id,
-        pid,
-        format_args!(r#","bsses":{},"told":{told},"full":{full}"#, a.bsses.len()),
-    );
+    event("scan", file.id, pid, format_args!(r#","bsses":{n},"told":{told},"full":{full}"#));
     Ok(())
 }
 
@@ -1309,8 +1511,12 @@ pub fn bss_list(file: &File, input: &[u8]) -> Result<Vec<u8>, NtStatus> {
     let keep = |b: &Bss| {
         !has_ssid || (b.ssid == ssid && bss_type == BSS_INFRASTRUCTURE && b.security() == security)
     };
+    ensure_loaded()?;
     let tsf_us = super::platform::ticks() * 1_000_000 / super::platform::TICK_HZ;
-    let out = a.bss_list(keep, tsf_us, super::platform::system_time())?;
+    let out = {
+        let w = WLAN.lock();
+        a.bss_list(&w.iface.heard, keep, tsf_us, super::platform::system_time())?
+    };
     log!(
         info,
         "wlan: session {} bss list {}: {} entries",
@@ -1419,10 +1625,15 @@ struct Wlan {
     loaded: bool,
     machine: [u8; 32],
     iface: Iface,
+    /// The last trial connection (IOCTL_TRIAL), and how many there were.
+    trial: Option<Trial>,
+    trials: u32,
 }
 
-static WLAN: IrqMutex<Wlan> =
-    IrqMutex::named("wlan.state", Wlan { loaded: false, machine: [0; 32], iface: Iface::new() });
+static WLAN: IrqMutex<Wlan> = IrqMutex::named(
+    "wlan.state",
+    Wlan { loaded: false, machine: [0; 32], iface: Iface::new(), trial: None, trials: 0 },
+);
 
 /// Runs `f` on the view of interface `guid`, its connection settled.
 fn with_view<R>(
@@ -1563,12 +1774,17 @@ fn ensure_loaded() -> Result<(), NtStatus> {
             }
         }
     }
-    let link = match SIM.autoconnect(&profiles, &machine) {
+    // The first scan, then autoconfig's join over the air (outside the
+    // lock: PBKDF2 or SAE).
+    let heard = air::scan(&SIM)?;
+    let link = match SIM.autoconnect(&heard, &profiles, &machine) {
         Some(at) => Link::Connected(at),
         None => Link::Disconnected,
     };
     let mut w = WLAN.lock();
     if w.loaded {
+        // Another thread loaded it first; this join's association is
+        // dropped with its simulated access point.
         return Ok(());
     }
     if seeded
@@ -1582,7 +1798,7 @@ fn ensure_loaded() -> Result<(), NtStatus> {
         _ => None,
     };
     w.machine = machine;
-    w.iface = Iface { profiles, link };
+    w.iface = Iface { profiles, link, heard };
     w.loaded = true;
     let n = w.iface.profiles.len();
     drop(w);
@@ -1616,7 +1832,16 @@ fn ensure_loaded() -> Result<(), NtStatus> {
 /// taken back and connection_complete with `reason` instead. Whether
 /// there was one.
 fn end_link(iface: &mut Iface, guid: [u8; 16], now: u64, reason: u32) -> bool {
-    match core::mem::replace(&mut iface.link, Link::Disconnected) {
+    let mut link = core::mem::replace(&mut iface.link, Link::Disconnected);
+    // The station leaves the BSS it is associated with: a
+    // Deauthentication, "leaving" (protected under MFP).
+    if let Link::Connected(at) | Link::Connecting { attempt: at, .. } = &mut link
+        && let Some(assoc) = at.assoc.as_mut()
+        && let Ok(a) = adapter(&guid)
+    {
+        assoc.leave(a, wpa::frame::reason::DEAUTH_LEAVING);
+    }
+    match link {
         Link::Disconnected => false,
         Link::Connecting { attempt, .. } => {
             let pending = |n: &Note| {
@@ -1666,8 +1891,8 @@ fn answer2(error: u32, reason: u32) -> [u8; 8] {
 }
 
 /// IOCTL_CONNECT (WlanConnect): an attempt with a saved profile (mode
-/// profile) or one given as XML (temporary profile), which ends
-/// CONNECT_MS later. Answers ERROR_BAD_PROFILE (ERROR_NO_MATCH) for a
+/// profile) or one given as XML (temporary profile), joined over the
+/// air (`start_attempt`). Answers ERROR_BAD_PROFILE (ERROR_NO_MATCH) for a
 /// temporary profile the schema refuses (that the adapter cannot do);
 /// STATUS_NOT_FOUND for a profile not saved, STATUS_INVALID_PARAMETER for
 /// a BSS type or SSID the profile does not have.
@@ -1732,66 +1957,72 @@ pub fn connect(file: &File, input: &[u8]) -> Result<[u8; 4], NtStatus> {
         machine.zeroize();
         return Err(NtStatus::INVALID_PARAMETER);
     }
-    // The access point's check, outside the locks.
-    let chosen = a.pick(&target, &bssids[..bssid_count]);
-    let outcome = match chosen {
-        None => Err(REASON_NETWORK_NOT_AVAILABLE),
-        Some((b, _)) => a.bsses[b].check_key(&target, &machine),
-    };
+    let r = start_attempt(a, guid, mode, &target, &bssids[..bssid_count], &machine, file.id, pid);
     machine.zeroize();
-    let at = attempt(mode, &target, chosen)?;
+    r?;
+    Ok([0; 4])
+}
+
+/// Joins `target`'s network (a BSS of `bssids`, if any) over the air,
+/// outside the locks, then ends the interface's connection there was
+/// and makes this one the interface's attempt: connection_start now, its
+/// end as far ahead as the join took on the air. The attempt's reason.
+#[allow(clippy::too_many_arguments)]
+fn start_attempt(
+    a: &'static Adapter,
+    guid: [u8; 16],
+    mode: u32,
+    target: &Profile,
+    bssids: &[[u8; 6]],
+    machine: &[u8; 32],
+    session: u32,
+    pid: u64,
+) -> Result<u32, NtStatus> {
+    let chosen = a.pick(&WLAN.lock().iface.heard, target, bssids);
+    let bss = chosen.as_ref().map(|c| (c.0, c.1));
+    let outcome = try_join(a, chosen, target, machine, session, pid)?;
+    let mut at = attempt(mode, target, bss)?;
+    at.assoc = outcome.assoc;
+    let reason = outcome.reason;
+    let ok = reason == REASON_SUCCESS;
     let now = super::platform::ticks();
-    let due = now + ms_ticks(CONNECT_MS);
+    let due = now + ms_ticks(outcome.ms).max(1);
     let mut w = WLAN.lock();
     w.iface.settle(now);
     let replaced = end_link(&mut w.iface, guid, now, REASON_USER_CANCELLED);
     let (told, _) = notify(&conn_note(now, ACM_CONNECTION_START, guid, &at, REASON_SUCCESS));
-    match outcome {
-        Ok(()) => {
-            notify(&conn_note(due, ACM_CONNECTION_COMPLETE, guid, &at, REASON_SUCCESS));
-        }
-        Err(reason) => {
-            notify(&conn_note(due, ACM_CONNECTION_ATTEMPT_FAIL, guid, &at, reason));
-            notify(&conn_note(due, ACM_CONNECTION_COMPLETE, guid, &at, reason));
-        }
+    if !ok {
+        notify(&conn_note(due, ACM_CONNECTION_ATTEMPT_FAIL, guid, &at, reason));
     }
-    let ok = outcome.is_ok();
-    let bssid = chosen.map(|(b, _)| a.bsses[b].bssid);
+    notify(&conn_note(due, ACM_CONNECTION_COMPLETE, guid, &at, reason));
     w.iface.link = Link::Connecting { due, ok, attempt: at };
     drop(w);
-    let reason = outcome.err().unwrap_or(REASON_SUCCESS);
     log!(
         info,
-        "wlan: session {} connect {}: profile {} ({}) to {}{}: {} in {CONNECT_MS} ms, reason {reason:#x} ({}); {told} sessions told",
-        file.id,
+        "wlan: session {session} connect {}: profile {} ({}) to {}{}: {} in {} ms, reason {reason:#x} ({}); {told} sessions told",
         GuidText(&guid),
         Wide(&target.name),
-        if mode == CONNECTION_MODE_PROFILE { "saved" } else { "temporary" },
+        match mode {
+            CONNECTION_MODE_PROFILE => "saved",
+            CONNECTION_MODE_TEMPORARY_PROFILE => "temporary",
+            _ => "auto",
+        },
         SsidText(target.ssid()),
         if replaced { ", ending the connection there was" } else { "" },
         if ok { "connects" } else { "fails" },
+        outcome.ms,
         reason_name(reason)
     );
-    if let Some(b) = bssid {
-        log!(
-            info,
-            "wlan: session {} connect: bss {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            file.id,
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            b[4],
-            b[5]
-        );
+    if let Some((b, _)) = bss {
+        log!(info, "wlan: session {session} connect: bss {}", MacText(&a.bsses[b].bssid));
     }
     event(
         "connect",
-        file.id,
+        session,
         pid,
         format_args!(r#","mode":{mode},"ok":{ok},"reason":{reason},"replaced":{replaced}"#),
     );
-    Ok([0; 4])
+    Ok(reason)
 }
 
 /// IOCTL_DISCONNECT (WlanDisconnect): the connection (or the attempt)
@@ -2115,6 +2346,341 @@ pub fn set_profile_list(file: &File, input: &[u8]) -> Result<(), NtStatus> {
     Ok(())
 }
 
+// ---------------------------------------------------------------- trial connections
+
+/// A trial connection: a saved profile joined, kept only if a management
+/// endpoint answers over it before the deadline; otherwise the previous
+/// profile is connected again. Run by a kernel thread (`trial_thread`),
+/// so the program that asked can be gone (its SSH session cut by the
+/// change) and the rollback still happens.
+pub struct Trial {
+    pub id: u32,
+    pub guid: [u8; 16],
+    /// TRIAL_PENDING, then KEPT, ROLLED_BACK or ROLLBACK_FAILED.
+    pub state: u32,
+    pub profile: Vec<u16>,
+    /// The profile connected when it started (none: it disconnects on
+    /// rollback). A temporary profile has nothing to go back to.
+    pub previous: Option<Vec<u16>>,
+    pub seconds: u32,
+    /// The address probed: None the network's gateway.
+    pub endpoint: Option<[u8; 4]>,
+    pub started: u64,
+    pub ended: u64,
+    pub probes: u32,
+    /// The trial join's reason (REASON_SUCCESS when it joined).
+    pub reason: u32,
+}
+
+impl Trial {
+    fn encode(&self, now: u64) -> [u8; TRIAL_STATUS] {
+        let mut out = [0u8; TRIAL_STATUS];
+        let end = if self.state == TRIAL_PENDING { now } else { self.ended };
+        let ms = (end.saturating_sub(self.started)) * 1000 / super::platform::TICK_HZ;
+        put32(&mut out, 0, self.state);
+        put32(&mut out, 4, self.id);
+        put32(&mut out, 8, self.seconds);
+        put32(&mut out, 12, ms.min(u64::from(u32::MAX)) as u32);
+        put32(&mut out, 16, self.probes);
+        put32(&mut out, 20, self.reason);
+        put(&mut out, 24, &self.endpoint.unwrap_or([0; 4]));
+        put32(&mut out, 28, u32::from(self.previous.is_some()));
+        out
+    }
+}
+
+/// What a trial's state is, for the log.
+fn trial_state_name(state: u32) -> &'static str {
+    match state {
+        TRIAL_NONE => "none",
+        TRIAL_PENDING => "pending",
+        TRIAL_KEPT => "kept",
+        TRIAL_ROLLED_BACK => "rolled back",
+        _ => "rolled back, the previous network did not connect",
+    }
+}
+
+/// The endpoint a trial probes, for the log.
+struct EndpointText(Option<[u8; 4]>);
+
+impl core::fmt::Display for EndpointText {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(ip) => write!(f, "{}", air::Ip(ip)),
+            None => f.write_str("the network's gateway"),
+        }
+    }
+}
+
+fn trial_event(t: &Trial, step: &str) {
+    crate::events::emit(
+        crate::events::Category::Net,
+        "wlan",
+        format_args!(
+            r#""what":"trial","id":{},"step":"{step}","state":{},"probes":{},"reason":{}"#,
+            t.id, t.state, t.probes, t.reason
+        ),
+    );
+}
+
+/// IOCTL_TRIAL: starts a trial connection with saved profile `name`
+/// ({Win32 error}): ERROR_INVALID_STATE while one is under way;
+/// STATUS_NOT_FOUND for a profile not saved, STATUS_INVALID_PARAMETER for
+/// a deadline of 0 or past TRIAL_MAX_S.
+pub fn trial(file: &File, input: &[u8]) -> Result<[u8; 4], NtStatus> {
+    let guid = guid_of(input)?;
+    let seconds = u32_of(input, 16)?;
+    let ip: [u8; 4] =
+        input.get(20..24).and_then(|b| b.try_into().ok()).ok_or(NtStatus::INVALID_PARAMETER)?;
+    let (name, _) = units_of(input, 24, 255)?;
+    adapter(&guid)?;
+    ensure_loaded()?;
+    if seconds == 0 || seconds > TRIAL_MAX_S {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    let endpoint = (ip != [0; 4]).then_some(ip);
+    let pid = session_pid(file.id);
+    let now = super::platform::ticks();
+    let mut w = WLAN.lock();
+    w.iface.settle(now);
+    if w.trial.as_ref().is_some_and(|t| t.state == TRIAL_PENDING) {
+        drop(w);
+        log!(info, "wifi: trial: refused, a trial is under way (session {})", file.id);
+        return Ok(ERROR_INVALID_STATE.to_le_bytes());
+    }
+    if w.iface.profile(&name).is_none() {
+        drop(w);
+        log!(info, "wifi: trial: profile {} is not saved", Wide(&name));
+        return Err(NtStatus::NOT_FOUND);
+    }
+    let previous = match &w.iface.link {
+        Link::Connected(at) | Link::Connecting { attempt: at, ok: true, .. }
+            if at.mode != CONNECTION_MODE_TEMPORARY_PROFILE =>
+        {
+            let mut v = Vec::new();
+            v.try_extend_from_slice(&at.profile).map_err(|_| NtStatus::NO_MEMORY)?;
+            Some(v)
+        }
+        _ => None,
+    };
+    w.trials += 1;
+    let t = Trial {
+        id: w.trials,
+        guid,
+        state: TRIAL_PENDING,
+        profile: name,
+        previous,
+        seconds,
+        endpoint,
+        started: now,
+        ended: now,
+        probes: 0,
+        reason: REASON_SUCCESS,
+    };
+    log!(
+        info,
+        "wifi: trial {}: joining {} for {seconds} s (session {}, pid {pid}): kept if {} answers, else {}{}",
+        t.id,
+        Wide(&t.profile),
+        file.id,
+        EndpointText(endpoint),
+        if t.previous.is_some() {
+            "back to "
+        } else {
+            "disconnected (no saved connection to go back to)"
+        },
+        Wide(t.previous.as_deref().unwrap_or(&[]))
+    );
+    trial_event(&t, "start");
+    w.trial = Some(t);
+    drop(w);
+    if super::platform::spawn("wlan-trial", trial_thread, 0).is_err() {
+        let mut w = WLAN.lock();
+        w.trial = None;
+        drop(w);
+        log!(warn, "wifi: trial: no thread for it (no memory): not started");
+        return Err(NtStatus::NO_MEMORY);
+    }
+    Ok([0; 4])
+}
+
+/// IOCTL_TRIAL_STATUS: the last trial's state (all zero: none yet).
+pub fn trial_status(input: &[u8]) -> Result<[u8; TRIAL_STATUS], NtStatus> {
+    let guid = guid_of(input)?;
+    adapter(&guid)?;
+    let w = WLAN.lock();
+    Ok(w.trial.as_ref().map_or([0; TRIAL_STATUS], |t| t.encode(super::platform::ticks())))
+}
+
+/// Connects saved profile `name` (`start_attempt`) and waits for the
+/// attempt's end: its reason.
+fn connect_saved(a: &'static Adapter, guid: [u8; 16], name: &[u16]) -> Result<u32, NtStatus> {
+    let mut machine = WLAN.lock().machine;
+    let target = {
+        let w = WLAN.lock();
+        let i = w.iface.profile(name).ok_or(NtStatus::NOT_FOUND)?;
+        w.iface.profiles[i].try_clone().map_err(|_| NtStatus::NO_MEMORY)?
+    };
+    let r = start_attempt(a, guid, CONNECTION_MODE_PROFILE, &target, &[], &machine, 0, 0);
+    machine.zeroize();
+    let reason = r?;
+    loop {
+        let due = match &WLAN.lock().iface.link {
+            Link::Connecting { due, .. } => *due,
+            _ => break,
+        };
+        let now = super::platform::ticks();
+        if due > now {
+            super::platform::sleep_ms(((due - now) * 1000).div_ceil(super::platform::TICK_HZ));
+        }
+        WLAN.lock().iface.settle(super::platform::ticks());
+    }
+    Ok(reason)
+}
+
+/// One probe of a trial: an ICMP echo over the connection, if there is
+/// one and it is the trial's; whether it was answered.
+fn trial_probe(a: &'static Adapter, profile: &[u16], endpoint: Option<[u8; 4]>) -> bool {
+    let mut w = WLAN.lock();
+    w.iface.settle(super::platform::ticks());
+    let Link::Connected(at) = &mut w.iface.link else { return false };
+    if at.profile != profile {
+        return false;
+    }
+    let Some(assoc) = at.assoc.as_mut() else { return false };
+    assoc.probe(a, endpoint)
+}
+
+/// Updates the trial under the lock and tells the step.
+fn trial_step(step: &str, f: impl FnOnce(&mut Trial)) {
+    let mut w = WLAN.lock();
+    if let Some(t) = w.trial.as_mut() {
+        f(t);
+        trial_event(t, step);
+    }
+}
+
+/// The trial's thread: join, probe every TRIAL_PROBE_MS until answered or
+/// the deadline, keep or roll back.
+fn trial_thread(_: usize) {
+    let Some((guid, profile, previous, endpoint, seconds, id, started)) =
+        WLAN.lock().trial.as_ref().and_then(|t| {
+            let mut p = Vec::new();
+            p.try_extend_from_slice(&t.profile).ok()?;
+            let prev = match &t.previous {
+                Some(v) => {
+                    let mut c = Vec::new();
+                    c.try_extend_from_slice(v).ok()?;
+                    Some(c)
+                }
+                None => None,
+            };
+            Some((t.guid, p, prev, t.endpoint, t.seconds, t.id, t.started))
+        })
+    else {
+        log!(warn, "wifi: trial: no memory for its thread's copy: left pending");
+        return;
+    };
+    let Ok(a) = adapter(&guid) else { return };
+    let deadline = started + u64::from(seconds) * super::platform::TICK_HZ;
+    let reason = connect_saved(a, guid, &profile).unwrap_or(REASON_ASSOCIATION_FAILURE);
+    trial_step("joined", |t| t.reason = reason);
+    let mut reached = false;
+    if reason == REASON_SUCCESS {
+        log!(
+            info,
+            "wifi: trial {id}: connected to {}, probing {}",
+            Wide(&profile),
+            EndpointText(endpoint)
+        );
+        loop {
+            reached = trial_probe(a, &profile, endpoint);
+            let now = super::platform::ticks();
+            let n = {
+                let mut w = WLAN.lock();
+                w.trial.as_mut().map_or(0, |t| {
+                    t.probes += 1;
+                    t.probes
+                })
+            };
+            let ms = (now - started) * 1000 / super::platform::TICK_HZ;
+            if reached {
+                log!(
+                    info,
+                    "wifi: trial {id}: probe {n}: {} answered after {ms} ms",
+                    EndpointText(endpoint)
+                );
+                break;
+            }
+            log!(
+                info,
+                "wifi: trial {id}: probe {n}: {} did not answer ({ms} ms of {seconds} s)",
+                EndpointText(endpoint)
+            );
+            if now + ms_ticks(TRIAL_PROBE_MS) >= deadline {
+                break;
+            }
+            super::platform::sleep_ms(TRIAL_PROBE_MS);
+        }
+    } else {
+        log!(
+            info,
+            "wifi: trial {id}: {} did not connect: reason {reason:#x} ({})",
+            Wide(&profile),
+            reason_name(reason)
+        );
+    }
+    if reached {
+        log!(info, "wifi: trial {id}: kept {}", Wide(&profile));
+        trial_step("kept", |t| {
+            t.state = TRIAL_KEPT;
+            t.ended = super::platform::ticks();
+        });
+        return;
+    }
+    // Back to where it was.
+    let state = match &previous {
+        Some(prev) => {
+            log!(info, "wifi: trial {id}: rolling back to {}", Wide(prev));
+            match connect_saved(a, guid, prev) {
+                Ok(REASON_SUCCESS) => TRIAL_ROLLED_BACK,
+                Ok(r) => {
+                    log!(
+                        warn,
+                        "wifi: trial {id}: {} did not connect again: reason {r:#x} ({})",
+                        Wide(prev),
+                        reason_name(r)
+                    );
+                    TRIAL_ROLLBACK_FAILED
+                }
+                Err(e) => {
+                    log!(
+                        warn,
+                        "wifi: trial {id}: {} not connected again: status {:#010x}{}",
+                        Wide(prev),
+                        e.0,
+                        status_name(e)
+                    );
+                    TRIAL_ROLLBACK_FAILED
+                }
+            }
+        }
+        None => {
+            log!(info, "wifi: trial {id}: rolling back: there was no connection, disconnecting");
+            let now = super::platform::ticks();
+            let mut w = WLAN.lock();
+            w.iface.settle(now);
+            end_link(&mut w.iface, guid, now, REASON_SUCCESS);
+            TRIAL_ROLLED_BACK
+        }
+    };
+    log!(info, "wifi: trial {id}: {}", trial_state_name(state));
+    trial_step("rolled_back", |t| {
+        t.state = state;
+        t.ended = super::platform::ticks();
+    });
+}
+
 /// The state dump's line: sessions, their registrations and queues.
 pub struct Summary;
 
@@ -2128,14 +2694,32 @@ impl core::fmt::Display for Summary {
                 Link::Connecting { .. } => "connecting",
                 Link::Connected(_) => "connected",
             };
-            (w.iface.profiles.len(), link)
+            // The MLME's side of the connection: state, MFP, AID, frames.
+            let mlme = match &w.iface.link {
+                Link::Connected(at) | Link::Connecting { attempt: at, .. } => at
+                    .assoc
+                    .as_ref()
+                    .map(|s| (s.sta.state(), s.sta.mfp(), s.sta.aid(), s.frames, s.probes)),
+                Link::Disconnected => None,
+            };
+            let trial = w.trial.as_ref().map(|t| (t.id, t.state, t.probes));
+            (w.iface.profiles.len(), link, w.iface.heard.len(), mlme, trial)
         });
         let Some(table) = TABLE.try_lock() else { return f.write_str("(lock held)") };
         write!(f, "{} interfaces, {} sessions", adapters().len(), table.sessions.len())?;
-        if let Some((profiles, link)) = state
+        if let Some((profiles, link, heard, mlme, trial)) = state
             && !adapters().is_empty()
         {
-            write!(f, ", {profiles} profiles, {link}")?;
+            write!(f, ", {profiles} profiles, {heard} BSSes heard, {link}")?;
+            if let Some((st, mfp, aid, frames, probes)) = mlme {
+                write!(
+                    f,
+                    " (mlme {st:?}, AID {aid}, mfp {mfp}, {frames} frames, {probes} probes)"
+                )?;
+            }
+            if let Some((id, st, probes)) = trial {
+                write!(f, ", trial {id} {} after {probes} probes", trial_state_name(st))?;
+            }
         }
         for s in &table.sessions {
             write!(
@@ -2155,7 +2739,9 @@ impl core::fmt::Display for Summary {
 
 /// Whether any session is open (statedump, and the handover's refusal).
 pub fn any_open() -> bool {
-    TABLE.try_lock().is_none_or(|t| !t.sessions.is_empty())
+    let trial =
+        WLAN.try_lock().is_none_or(|w| w.trial.as_ref().is_some_and(|t| t.state == TRIAL_PENDING));
+    trial || TABLE.try_lock().is_none_or(|t| !t.sessions.is_empty())
 }
 
 #[cfg(test)]
@@ -2189,8 +2775,25 @@ mod tests {
     /// profile, connected by autoconfig.
     fn fresh() -> Iface {
         let profiles = alloc::vec![parse(SEED_WPA2)];
-        let at = SIM.autoconnect(&profiles, &MACHINE).expect("autoconfig connects gala-wpa2");
-        Iface { profiles, link: Link::Connected(at) }
+        let heard = air::scan(&SIM).unwrap();
+        let at =
+            SIM.autoconnect(&heard, &profiles, &MACHINE).expect("autoconfig connects gala-wpa2");
+        Iface { profiles, link: Link::Connected(at), heard }
+    }
+
+    fn heard() -> Vec<mlme::Bss> {
+        air::scan(&SIM).unwrap()
+    }
+
+    fn pick(p: &Profile, bssids: &[[u8; 6]]) -> Option<(usize, u32)> {
+        SIM.pick(&heard(), p, bssids).map(|c| (c.0, c.1))
+    }
+
+    /// A join of `p`'s network over the air: its reason, and the
+    /// association.
+    fn join(p: &Profile) -> (u32, Option<Box<air::Assoc>>) {
+        let o = try_join(&SIM, SIM.pick(&heard(), p, &[]), p, &MACHINE, 0, 0).unwrap();
+        (o.reason, o.assoc)
     }
 
     fn sim(i: &Iface) -> View<'_> {
@@ -2315,7 +2918,7 @@ mod tests {
 
     #[test]
     fn bss_list_puts_the_ies_after_the_entries() {
-        let out = SIM.bss_list(|_| true, 123, 456).unwrap();
+        let out = SIM.bss_list(&heard(), |_| true, 123, 456).unwrap();
         let total = u32_at(&out, 0) as usize;
         let n = u32_at(&out, 4) as usize;
         assert_eq!((total, n), (out.len(), 3));
@@ -2349,7 +2952,7 @@ mod tests {
     #[test]
     fn bss_list_filters_by_ssid_type_and_security() {
         let wanted = |b: &Bss| b.ssid == b"gala-open" && !b.security();
-        let out = SIM.bss_list(wanted, 0, 0).unwrap();
+        let out = SIM.bss_list(&heard(), wanted, 0, 0).unwrap();
         assert_eq!(u32_at(&out, 4), 1);
         assert_eq!(&out[8 + 4..8 + 13], b"gala-open");
     }
@@ -2381,6 +2984,8 @@ mod tests {
         phy: PHY_HT,
         auth: AUTH_OPEN,
         cipher: CIPHER_NONE,
+        gateway: [192, 168, 9, 1],
+        uplink: false,
     };
 
     fn note(due: u64, code: u32) -> Note {
@@ -2461,7 +3066,7 @@ mod tests {
     fn a_connect_is_associating_until_it_is_due() {
         let mut i = fresh();
         let p = parse(SEED_WPA2);
-        let at = attempt(CONNECTION_MODE_PROFILE, &p, SIM.pick(&p, &[])).unwrap();
+        let at = attempt(CONNECTION_MODE_PROFILE, &p, pick(&p, &[])).unwrap();
         i.link = Link::Connecting { due: 10, ok: true, attempt: at };
         assert_eq!(u32_at(&sim(&i).query(OP_INTERFACE_STATE).unwrap().1, 0), STATE_ASSOCIATING);
         assert_eq!(sim(&i).query(OP_CURRENT_CONNECTION), Err(NtStatus::INVALID_DEVICE_STATE));
@@ -2491,24 +3096,114 @@ mod tests {
     fn the_access_points_take_their_keys_and_refuse_others() {
         let wpa2 = &SIM.bsses[0];
         let ok = with_key("gala-wpa2", "WPA2PSK", "gala-wpa2-passphrase", "passPhrase");
-        assert_eq!(wpa2.check_key(&ok, &MACHINE), Ok(()));
+        let (reason, assoc) = join(&ok);
+        assert_eq!(reason, REASON_SUCCESS);
+        let assoc = assoc.unwrap();
+        assert_eq!(assoc.sta.state(), mlme::State::Connected);
+        assert!(!assoc.sta.mfp());
+        // A wrong pass-phrase: the AP cannot verify message 2's MIC.
         let wrong = with_key("gala-wpa2", "WPA2PSK", "not-the-passphrase", "passPhrase");
-        assert_eq!(wpa2.check_key(&wrong, &MACHINE), Err(REASON_MSMSEC_PSK_MISMATCH_SUSPECTED));
+        let (reason, assoc) = join(&wrong);
+        assert_eq!(reason, REASON_MSMSEC_PSK_MISMATCH_SUSPECTED);
+        assert!(assoc.is_none());
         // The PSK itself, in either case.
         let psk = with_key("gala-wpa2", "WPA2PSK", &wpa2.psk.to_uppercase(), "networkKey");
-        assert_eq!(wpa2.check_key(&psk, &MACHINE), Ok(()));
+        assert_eq!(join(&psk).0, REASON_SUCCESS);
+        // SAE, with MFP; a wrong password fails SAE's confirm.
         let wpa3 = &SIM.bsses[1];
         let sae = with_key("gala-wpa3", "WPA3SAE", "gala-wpa3-passphrase", "passPhrase");
-        assert_eq!(wpa3.check_key(&sae, &MACHINE), Ok(()));
+        let (reason, assoc) = join(&sae);
+        assert_eq!(reason, REASON_SUCCESS);
+        assert!(assoc.unwrap().sta.mfp());
+        let sae_wrong = with_key("gala-wpa3", "WPA3SAE", "not-the-passphrase", "passPhrase");
+        assert_eq!(join(&sae_wrong).0, REASON_MSMSEC_PSK_MISMATCH_SUSPECTED);
         assert!(wpa3.takes(&sae) && !wpa2.takes(&sae));
         // A WPA2 profile is not for the WPA3 network of the same SSID.
-        assert_eq!(
-            SIM.pick(&with_key("gala-wpa3", "WPA2PSK", "12345678", "passPhrase"), &[]),
-            None
-        );
+        assert_eq!(pick(&with_key("gala-wpa3", "WPA2PSK", "12345678", "passPhrase"), &[]), None);
         // The desired BSSID list narrows the choice.
-        assert_eq!(SIM.pick(&ok, &[[9; 6]]), None);
-        assert_eq!(SIM.pick(&ok, &[wpa2.bssid]), Some((0, 3)));
+        assert_eq!(pick(&ok, &[[9; 6]]), None);
+        assert_eq!(pick(&ok, &[wpa2.bssid]), Some((0, 3)));
+        // Not heard: not in range.
+        assert!(SIM.pick(&[], &ok, &[]).is_none());
+        let o = try_join(&SIM, None, &ok, &MACHINE, 0, 0).unwrap();
+        assert_eq!(o.reason, REASON_NETWORK_NOT_AVAILABLE);
+    }
+
+    #[test]
+    fn a_profile_without_a_usable_key_fails_before_the_air() {
+        let mut none = with_key("gala-wpa2", "WPA2PSK", "gala-wpa2-passphrase", "passPhrase");
+        none.key = None;
+        assert_eq!(join(&none).0, REASON_MSMSEC_UI_REQUEST_FAILURE);
+        // A key sealed under another machine's key does not open.
+        let ok = with_key("gala-wpa2", "WPA2PSK", "gala-wpa2-passphrase", "passPhrase");
+        let o = try_join(&SIM, SIM.pick(&heard(), &ok, &[]), &ok, &[1; 32], 0, 0).unwrap();
+        assert_eq!(o.reason, REASON_MSMSEC_PSK_MISMATCH_SUSPECTED);
+    }
+
+    #[test]
+    fn failures_map_to_wlanapi_reason_codes() {
+        use wpa::sae::SaeReject;
+        let cases = [
+            (Failure::AuthTimeout, 0x38003),
+            (Failure::AssocRefused(17), 0x38002),
+            (Failure::Sae(SaeReject::ConfirmMismatch), 0x48014),
+            (Failure::Sae(SaeReject::GroupRefused), 0x38004),
+            (Failure::KeyStartTimeout, 0x48004),
+            (Failure::PskMismatchSuspected, 0x48014),
+            (Failure::Handshake(wpa::Reject::RsneMismatch), 0x48009),
+            (Failure::Handshake(wpa::Reject::Mic), 0x38006),
+            (Failure::UnsupportedSecurity, 0x30002),
+        ];
+        for (f, code) in cases {
+            assert_eq!(failure_reason(&f), code, "{f:?}");
+            assert_ne!(reason_name(code), "a profile the schema refuses");
+        }
+    }
+
+    #[test]
+    fn the_scan_hears_what_the_access_points_beacon() {
+        let heard = heard();
+        assert_eq!(heard.len(), SIM.bsses.len());
+        for (b, h) in SIM.bsses.iter().zip(&heard) {
+            assert_eq!(h.bssid, b.bssid);
+            assert!(h.probe_response);
+            assert_eq!(u32::from(h.channel), b.channel);
+            let mut ies = [0u8; IES_MAX];
+            let n = b.ies(&mut ies);
+            assert_eq!(h.ies(), &ies[..n]);
+        }
+        assert_eq!(heard[1].security(), mlme::Security::Sae);
+        assert_eq!(heard[2].security(), mlme::Security::Open);
+    }
+
+    #[test]
+    fn a_probe_reaches_what_the_network_routes() {
+        let mut i = fresh();
+        let Link::Connected(at) = &mut i.link else { panic!("connected") };
+        let assoc = at.assoc.as_mut().unwrap();
+        // gala-wpa2 has an uplink: its gateway and beyond answer, a host
+        // inside its /24 that is not there does not.
+        assert!(assoc.probe(&SIM, None));
+        assert!(assoc.probe(&SIM, Some([10, 0, 2, 2])));
+        assert!(!assoc.probe(&SIM, Some([192, 168, 2, 77])));
+        assert_eq!(assoc.probes, 3);
+        // gala-open is isolated: only its gateway.
+        let open = parse(
+            "<WLANProfile><name>o</name><SSIDConfig><SSID><name>gala-open</name></SSID>\
+             </SSIDConfig><connectionType>ESS</connectionType><MSM><security><authEncryption>\
+             <authentication>open</authentication><encryption>none</encryption>\
+             </authEncryption></security></MSM></WLANProfile>",
+        );
+        let (reason, assoc) = join(&open);
+        assert_eq!(reason, REASON_SUCCESS);
+        let mut assoc = assoc.unwrap();
+        assert!(assoc.probe(&SIM, None));
+        assert!(!assoc.probe(&SIM, Some([10, 0, 2, 2])));
+        // Leaving sends a Deauthentication the AP takes.
+        assoc.leave(&SIM, wpa::frame::reason::DEAUTH_LEAVING);
+        assert_eq!(assoc.sta.state(), mlme::State::Idle);
+        assert!(assoc.ap.secured_station().is_none());
+        assert!(!assoc.probe(&SIM, None));
     }
 
     #[test]
@@ -2525,7 +3220,7 @@ mod tests {
     #[test]
     fn autoconfig_skips_manual_profiles_and_wrong_keys() {
         let manual = parse(&SEED_WPA2.replace("<connectionMode>auto", "<connectionMode>manual"));
-        assert!(SIM.autoconnect(&[manual], &MACHINE).is_none());
+        assert!(SIM.autoconnect(&heard(), &[manual], &MACHINE).is_none());
         let wrong = with_key("gala-wpa2", "WPA2PSK", "wrong-passphrase", "passPhrase");
         let open = parse(
             "<WLANProfile><name>o</name><SSIDConfig><SSID><name>gala-open</name></SSID>\
@@ -2533,7 +3228,7 @@ mod tests {
              <authentication>open</authentication><encryption>none</encryption>\
              </authEncryption></security></MSM></WLANProfile>",
         );
-        let at = SIM.autoconnect(&[wrong, open], &MACHINE).unwrap();
+        let at = SIM.autoconnect(&heard(), &[wrong, open], &MACHINE).unwrap();
         assert_eq!(at.ssid(), b"gala-open");
         assert_eq!(at.mode, CONNECTION_MODE_AUTO);
     }

@@ -93,6 +93,8 @@ pub const REASON_ASSOCIATION_FAILURE: u32 = MSM_CONNECT_BASE + 2;
 pub const REASON_ASSOCIATION_TIMEOUT: u32 = MSM_CONNECT_BASE + 3;
 pub const REASON_SECURITY_FAILURE: u32 = MSM_CONNECT_BASE + 6;
 pub const REASON_SECURITY_TIMEOUT: u32 = MSM_CONNECT_BASE + 7;
+pub const REASON_PRE_SECURITY_FAILURE: u32 = MSM_CONNECT_BASE + 4;
+pub const REASON_KEY_START_TIMEOUT: u32 = MSMSEC_CONNECT_BASE + 4;
 pub const REASON_PSK_MISMATCH_SUSPECTED: u32 = MSMSEC_CONNECT_BASE + 20;
 
 /// What a connection's reason code says, for the command's line and the
@@ -106,8 +108,103 @@ pub fn reason_text(code: u32) -> String {
         REASON_ASSOCIATION_FAILURE | REASON_ASSOCIATION_TIMEOUT => {
             "the access point did not take the association".into()
         }
-        REASON_SECURITY_FAILURE | REASON_SECURITY_TIMEOUT => "the security handshake failed".into(),
+        REASON_SECURITY_FAILURE | REASON_SECURITY_TIMEOUT | REASON_PRE_SECURITY_FAILURE => {
+            "the security handshake failed".into()
+        }
+        REASON_KEY_START_TIMEOUT => "the access point did not start the key handshake".into(),
         other => format!("reason 0x{other:x}"),
+    }
+}
+
+// ---- Trial connections (gala's own: GalaWlanTrialConnect) -----------------
+
+/// GalaWlanTrialStatus's answer's size and states.
+pub const TRIAL_STATUS: usize = 32;
+pub const TRIAL_NONE: u32 = 0;
+pub const TRIAL_PENDING: u32 = 1;
+pub const TRIAL_KEPT: u32 = 2;
+pub const TRIAL_ROLLED_BACK: u32 = 3;
+pub const TRIAL_ROLLBACK_FAILED: u32 = 4;
+/// The longest trial (the kernel's TRIAL_MAX_S).
+pub const TRIAL_MAX_S: i64 = 600;
+
+/// A trial connection's state, as GalaWlanTrialStatus gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trial {
+    pub state: u32,
+    pub id: u32,
+    pub seconds: u32,
+    pub ms: u32,
+    pub probes: u32,
+    /// The reason the trial's join failed with (0: it joined).
+    pub reason: u32,
+    pub endpoint: [u8; 4],
+    pub previous: bool,
+}
+
+pub fn parse_trial(b: &[u8]) -> Trial {
+    let mut endpoint = [0; 4];
+    if let Some(e) = b.get(24..28) {
+        endpoint.copy_from_slice(e);
+    }
+    Trial {
+        state: u32_at(b, 0),
+        id: u32_at(b, 4),
+        seconds: u32_at(b, 8),
+        ms: u32_at(b, 12),
+        probes: u32_at(b, 16),
+        reason: u32_at(b, 20),
+        endpoint,
+        previous: u32_at(b, 28) != 0,
+    }
+}
+
+/// A dotted IPv4 address.
+pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = text.split('.');
+    for o in &mut out {
+        let p = parts.next()?;
+        if p.is_empty() || p.len() > 3 || !p.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        *o = p.parse().ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// The endpoint a trial probes, as its lines say it.
+pub fn endpoint_text(ip: [u8; 4]) -> String {
+    if ip == [0; 4] {
+        "the network's gateway".into()
+    } else {
+        format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+    }
+}
+
+/// What a finished trial's outcome says ("kept gala-open: 10.0.2.2
+/// answered after 250 ms").
+pub fn trial_text(t: &Trial, ssid: &str, before: Option<&str>) -> String {
+    let ep = endpoint_text(t.endpoint);
+    let back = match before {
+        Some(b) => format!("back on {b}"),
+        None if t.previous => "back on the network before".into(),
+        None => "disconnected (there was no saved network before)".into(),
+    };
+    match t.state {
+        TRIAL_KEPT => format!("kept {ssid}: {ep} answered after {} ms", t.ms),
+        _ if t.reason != REASON_SUCCESS => {
+            format!("couldn't connect to {ssid}: {}; {back}", reason_text(t.reason))
+        }
+        TRIAL_ROLLED_BACK => format!(
+            "{ep} did not answer over {ssid} in {} s ({} probes); {back}",
+            t.seconds, t.probes
+        ),
+        TRIAL_ROLLBACK_FAILED => format!(
+            "{ep} did not answer over {ssid} in {} s, and the network before did not connect again",
+            t.seconds
+        ),
+        _ => format!("trial state {}", t.state),
     }
 }
 
@@ -884,5 +981,39 @@ mod tests {
         assert_eq!((i[0].description.as_str(), i[0].state), ("sim", 1));
         assert_eq!(guid_text(&i[0].guid), "{67616c61-0057-4669-8000-000000000001}");
         assert_eq!(mac_text(&[2, 0x67, 0x61, 0x6c, 0x61, 1]), "02:67:61:6c:61:01");
+    }
+
+    #[test]
+    fn trial_status_and_text() {
+        let mut b = [0u8; TRIAL_STATUS];
+        b[0] = 3;
+        b[4] = 7;
+        b[8] = 3;
+        b[12..16].copy_from_slice(&3010u32.to_le_bytes());
+        b[16] = 12;
+        b[24..28].copy_from_slice(&[10, 0, 2, 2]);
+        b[28] = 1;
+        let t = parse_trial(&b);
+        assert_eq!((t.state, t.id, t.seconds, t.ms, t.probes), (3, 7, 3, 3010, 12));
+        assert_eq!(t.endpoint, [10, 0, 2, 2]);
+        assert_eq!(
+            trial_text(&t, "gala-open", Some("gala-wpa2")),
+            "10.0.2.2 did not answer over gala-open in 3 s (12 probes); back on gala-wpa2"
+        );
+        let kept = Trial { state: TRIAL_KEPT, ms: 250, endpoint: [0; 4], ..t.clone() };
+        assert_eq!(
+            trial_text(&kept, "gala-wpa3", None),
+            "kept gala-wpa3: the network's gateway answered after 250 ms"
+        );
+        let wrong = Trial { reason: REASON_PSK_MISMATCH_SUSPECTED, ..t };
+        assert_eq!(
+            trial_text(&wrong, "gala-wpa3", None),
+            "couldn't connect to gala-wpa3: wrong password; back on the network before"
+        );
+        assert_eq!(parse_ipv4("10.0.2.2"), Some([10, 0, 2, 2]));
+        assert_eq!(parse_ipv4("10.0.2"), None);
+        assert_eq!(parse_ipv4("10.0.2.256"), None);
+        assert_eq!(parse_ipv4("10.0.2.2.1"), None);
+        assert_eq!(parse_ipv4("a.b.c.d"), None);
     }
 }

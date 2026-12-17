@@ -200,6 +200,10 @@ const IOCTL_GET_PROFILE: u32 = ioctl(0x80a);
 const IOCTL_SET_PROFILE: u32 = ioctl(0x80b);
 const IOCTL_DELETE_PROFILE: u32 = ioctl(0x80c);
 const IOCTL_SET_PROFILE_LIST: u32 = ioctl(0x80d);
+const IOCTL_TRIAL: u32 = ioctl(0x80e);
+const IOCTL_TRIAL_STATUS: u32 = ioctl(0x80f);
+/// IOCTL_TRIAL_STATUS's answer (the kernel's TRIAL_STATUS).
+pub const TRIAL_STATUS: usize = 32;
 
 /// IOCTL_WAIT's answer: source, code, GUID, data size, then up to 572
 /// bytes of data (WLAN_CONNECTION_NOTIFICATION_DATA's size).
@@ -1149,6 +1153,75 @@ pub extern "system" fn WlanDeleteProfile(
     input.put_wide(16, name, n);
     match control(c.file, IOCTL_DELETE_PROFILE, input.bytes(), &mut []) {
         Ok(_) => NO_ERROR,
+        Err(status) => error(status),
+    }
+}
+
+/// GalaWlanTrialConnect(hClientHandle, pInterfaceGuid, strProfileName,
+/// dwSeconds, dwEndpoint): gala's own (no wlanapi function is one, and
+/// gala.exe finds it with GetProcAddress): a trial connection with saved
+/// profile strProfileName, kept only if the endpoint (an IPv4 address,
+/// its octets in memory order as in an in_addr; 0 the network's gateway)
+/// answers within dwSeconds, else the previous profile is connected
+/// again, by the kernel (ARCHITECTURE "Wireless interfaces and
+/// wlanapi", trial connections). ERROR_INVALID_STATE while one is under
+/// way; ERROR_NOT_FOUND for a profile not saved.
+#[unsafe(no_mangle)]
+pub extern "system" fn GalaWlanTrialConnect(
+    h: usize,
+    guid: *const Guid,
+    name: *const u16,
+    seconds: u32,
+    endpoint: u32,
+) -> u32 {
+    if guid.is_null() || name.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(n) = wide_len(name, NAME_MAX) else {
+        return ERROR_NOT_FOUND;
+    };
+    let c = match client(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let mut input = match Input::new(28 + 2 * n) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    input.bytes()[..16].copy_from_slice(&guid_bytes(guid));
+    input.bytes()[16..20].copy_from_slice(&seconds.to_le_bytes());
+    input.bytes()[20..24].copy_from_slice(&endpoint.to_le_bytes());
+    input.put_wide(24, name, n);
+    let mut out = [0u8; 4];
+    match control(c.file, IOCTL_TRIAL, input.bytes(), &mut out) {
+        Ok(_) => u32::from_le_bytes(out),
+        Err(status) => error(status),
+    }
+}
+
+/// GalaWlanTrialStatus(hClientHandle, pInterfaceGuid, pStatus): the last
+/// trial connection's state into the caller's TRIAL_STATUS (32) bytes:
+/// state (0 none, 1 under way, 2 kept, 3 rolled back, 4 rolled back and
+/// the previous network did not connect), its id, its seconds, the
+/// milliseconds since it started (until it ended), the probes sent, the
+/// reason its join failed with (0: it joined), the endpoint, whether
+/// there was a previous profile.
+#[unsafe(no_mangle)]
+pub extern "system" fn GalaWlanTrialStatus(h: usize, guid: *const Guid, status: *mut u8) -> u32 {
+    if guid.is_null() || status.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let c = match client(h) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let mut out = [0u8; TRIAL_STATUS];
+    match control(c.file, IOCTL_TRIAL_STATUS, &guid_bytes(guid), &mut out) {
+        Ok(_) => {
+            // SAFETY: the caller's TRIAL_STATUS bytes, checked not NULL.
+            unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), status, TRIAL_STATUS) };
+            NO_ERROR
+        }
         Err(status) => error(status),
     }
 }

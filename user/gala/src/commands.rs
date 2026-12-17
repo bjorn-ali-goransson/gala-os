@@ -374,7 +374,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         summary: "connect to a network (a saved one by its profile; else its profile saved first)",
-        more: "A secured network that is not saved needs its password: --password-stdin reads it from standard input; --password puts it on the command line, where other processes can read it. The password is never printed or logged. The command waits for the connection's outcome.",
+        more: "A secured network that is not saved needs its password: --password-stdin reads it from standard input; --password puts it on the command line, where other processes can read it. The password is never printed or logged. The command waits for the connection's outcome. With --trial <seconds> the change is a trial, for changing the network of a machine reached over that network: the kernel keeps the new network only if the management endpoint (--endpoint, an IPv4 address; else the network's gateway) answers an ICMP echo within that many seconds, and otherwise connects the network before it again, whatever becomes of this command (exit 0 kept, 1 rolled back).",
         args: &[
             Arg {
                 many: true,
@@ -393,6 +393,22 @@ pub static COMMANDS: &[Command] = &[
                 "password-from-flyout",
                 Kind::Flag,
                 "the password typed in the taskbar's network flyout (the shell hands it to the gala it starts, and to no other process)",
+            ),
+            shown(
+                opt(
+                    "trial",
+                    Kind::Value,
+                    "keep the network only if the endpoint answers within these seconds, else go back",
+                ),
+                "seconds",
+            ),
+            shown(
+                opt(
+                    "endpoint",
+                    Kind::Value,
+                    "the IPv4 address a trial must reach (default: the network's gateway)",
+                ),
+                "ipv4",
             ),
         ],
         hint: "connect to what?",
@@ -1060,7 +1076,8 @@ mod tests {
         assert_eq!(u("tray click"), "tray click <hwnd> <id> [right]");
         assert_eq!(
             u("wifi connect"),
-            "wifi connect <ssid> [--password p] [--password-stdin] [--password-from-flyout]"
+            "wifi connect <ssid> [--password p] [--password-stdin] [--password-from-flyout] \
+             [--trial seconds] [--endpoint ipv4]"
         );
         assert_eq!(
             u("install"),
@@ -1175,6 +1192,10 @@ mod tests {
         let (p, words) = run("wifi connect --password secret12 gala-wpa3").unwrap();
         assert_eq!(arg_text(&p, &words, "ssid").unwrap(), "gala-wpa3");
         assert_eq!(arg_text(&p, &words, "password").unwrap(), "secret12");
+        let (p, words) = run("wifi connect gala-open --trial 5 --endpoint 10.0.2.2").unwrap();
+        assert_eq!(arg_text(&p, &words, "ssid").unwrap(), "gala-open");
+        assert_eq!(arg_text(&p, &words, "trial").unwrap(), "5");
+        assert_eq!(arg_text(&p, &words, "endpoint").unwrap(), "10.0.2.2");
         assert_eq!(run("wifi disconnect").unwrap().0.command.id, Id::WifiDisconnect);
         let (p, words) = run("wifi forget gala-wpa2").unwrap();
         assert_eq!(

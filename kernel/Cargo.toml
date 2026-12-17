@@ -59,6 +59,19 @@ spin = { version = "0.12.3", default-features = false, features = ["spin_mutex",
 # pass-phrases, the machine key, sealing buffers); the version kernel/wpa
 # already links.
 zeroize = { version = "1", default-features = false }
+# The WPA supplicant core, the MLME and the simulated access point
+# (kernel/wpa; ARCHITECTURE "The WPA2 supplicant", "The simulated air"):
+# the `wlan=sim` adapter's station and networks (kernel/src/nt/wlan/air.rs).
+wpa = { path = "wpa" }
+
+# The kernel's x86-64 target has no vector registers (soft-float, SSE
+# off): the hashes kernel/wpa links are built with their portable
+# software backends only, as their x86 SHA-NI/SSE ones cannot be
+# compiled for it (AES's is forced off by `--cfg aes_force_soft`,
+# .cargo/config.toml). ARCHITECTURE "The WPA2 supplicant".
+[target.'cfg(all(target_arch = "x86_64", target_os = "none"))'.dependencies]
+sha1 = { version = "0.10", default-features = false, features = ["force-soft"] }
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 
 # The aarch64 kernel runs x64 programs through the same interpreter
 # (ROADMAP XT step 1; ARCHITECTURE "x64 programs on ARM64").
@@ -75,7 +88,4 @@ libc = "=0.2.191"
 # net::dhcp's tests build a DHCP configuration, whose DNS list is
 # smoltcp's heapless::Vec (the version smoltcp already uses).
 heapless = { version = "=0.8.0", default-features = false }
-# nt::wlan's tests check the simulated access points' scripted PSKs
-# against the supplicant core's PBKDF2 (ARCHITECTURE "Wireless interfaces
-# and wlanapi").
-wpa = { path = "wpa" }
+

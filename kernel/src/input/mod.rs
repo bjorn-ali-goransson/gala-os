@@ -34,6 +34,22 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// The virtio-input devices found at boot (`discover`), handed to the
+/// input thread when it starts. Found at boot rather than by the thread,
+/// which starts only when the desktop first takes the screen: a program
+/// asking for the touch screens (SM_DIGITIZER, GetPointerDevices) before
+/// that must already see them, as on Windows a device present at boot
+/// is there for the first program.
+static DISCOVERED: crate::sync::IrqMutex<Option<Vec<(virtio::VirtioInput, Decoder)>>> =
+    crate::sync::IrqMutex::named("input.discovered", None);
+
+/// Finds the virtio-input devices (keyboards, mice, tablets, touch
+/// screens) at boot, before any program runs.
+pub fn discover() {
+    let devices = virtio_setup();
+    *DISCOVERED.lock() = Some(devices);
+}
+
 /// Starts the input thread (once; later calls do nothing).
 pub fn start() {
     if STARTED.swap(true, Ordering::AcqRel) {
@@ -245,13 +261,6 @@ fn virtio_setup() -> Vec<(virtio::VirtioInput, Decoder)> {
             crate::warn!("input: no memory to drive a virtio-input device");
         }
     }
-    if !driven.is_empty() {
-        crate::info!(
-            "input: virtio events read at {:#x} (physical {:#x}; keyboard, mouse: two u64)",
-            core::ptr::addr_of!(EVENTS_READ) as usize,
-            physical(core::ptr::addr_of!(EVENTS_READ) as usize)
-        );
-    }
     driven
 }
 
@@ -269,7 +278,16 @@ fn physical(at: usize) -> u64 {
 
 fn input_thread(_: usize) {
     let mut ps2 = ps2_setup();
-    let mut devices = virtio_setup();
+    let mut devices = DISCOVERED.lock().take().unwrap_or_else(virtio_setup);
+    // Said by this thread, once it reads them, and after the PS/2 line:
+    // xtask paces a screen check's input on the last counters line.
+    if !devices.is_empty() {
+        crate::info!(
+            "input: virtio events read at {:#x} (physical {:#x}; keyboard, mouse: two u64)",
+            core::ptr::addr_of!(EVENTS_READ) as usize,
+            physical(core::ptr::addr_of!(EVENTS_READ) as usize)
+        );
+    }
     let usb = crate::usb::present();
     if usb {
         crate::info!(
