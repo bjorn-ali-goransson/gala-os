@@ -13051,7 +13051,13 @@ pointer where it says.
   NID_INTEGRATED_TOUCH and NID_MULTI_INPUT where there is one (0 for
   both without), and GetPointerDevices lists one touch device
   (POINTER_DEVICE_TYPE_TOUCH, its contacts, the monitor), all from
-  GalaPointerDevices (0x7f75).
+  GalaPointerDevices (0x7f75). The virtio-input devices are found at
+  boot (`input::discover`, before `nt::init`), not by the input thread,
+  which starts only when the desktop first takes the screen: a program
+  that asks for the touch screens before that sees them, as a device
+  present at boot is on Windows. The thread takes them over and says
+  `input: virtio events read at` itself, after the PS/2 line, because
+  xtask paces a screen check's input on the last counters line.
 - **Limits**: no pen, no touchpad (precision touchpads are another
   collection), no gestures (WM_GESTURE) and no press-and-hold right
   click; the mouse never comes as WM_POINTER (EnableMouseInPointer(TRUE)
