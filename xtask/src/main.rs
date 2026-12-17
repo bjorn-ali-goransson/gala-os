@@ -12686,7 +12686,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "closewin_test: the window has the key (WM_SYSKEYDOWN F4)",
             "closewin_test: and the close the system posts (WM_SYSCOMMAND SC_CLOSE)",
             "closewin_test: which DefWindowProcW turns into WM_CLOSE",
-            "desktop: Alt+F4: close to the active window",
+            // The id and title follow, so the line names which
+            // window took the close (`Desktop::key`).
+            "desktop: Alt+F4: close to window ",
             "closewin_test: ok",
             "closewin_test.exe (pid 4) exited with status 0x00000000",
             "xtask: screen ok",
