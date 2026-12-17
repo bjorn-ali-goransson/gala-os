@@ -276,6 +276,10 @@ fn handle(call: &Call<'_>, number: u64) -> Result {
                 let Object::Pty(end) = &f.object else { return Err(ENOTTY) };
                 super::pty::ioctl(call, &f, end, a(1) as u32, a(2))
             }
+            Some(f) if matches!(&f.object, Object::Serial(_)) => {
+                let Object::Serial(t) = &f.object else { return Err(ENOTTY) };
+                super::serial::ioctl(call, t, a(1) as u32, a(2))
+            }
             Some(f) if matches!(&f.object, Object::Nt(n) if n.is_terminal()) => {
                 let Object::Nt(n) = &f.object else { return Err(ENOTTY) };
                 n.ioctl(
@@ -580,6 +584,7 @@ fn fcntl(call: &Call<'_>, fd: u64, cmd: u64, arg: u64) -> Result {
         | Object::PidFd(_)
         | Object::Inotify(_)
         | Object::Pty(_)
+        | Object::Serial(_)
         | Object::Nt(_) => None,
     };
     match cmd {
@@ -615,6 +620,11 @@ fn fcntl(call: &Call<'_>, fd: u64, cmd: u64, arg: u64) -> Result {
                     _ => 0,
                 },
                 Object::Nt(n) => match (n.readable(), n.writable()) {
+                    (true, true) => file::O_RDWR,
+                    (false, true) => file::O_WRONLY,
+                    _ => 0,
+                },
+                Object::Serial(t) => match (t.readable, t.writable) {
                     (true, true) => file::O_RDWR,
                     (false, true) => file::O_WRONLY,
                     _ => 0,
@@ -748,6 +758,7 @@ fn lseek(call: &Call<'_>, fd: u64, offset: u64, whence: u64) -> Result {
         | Object::Unix(_)
         | Object::Epoll(_)
         | Object::Pty(_)
+        | Object::Serial(_)
         | Object::Nt(_) => Err(ESPIPE),
         Object::File(file) => file::lseek(file, offset, whence),
         // A device's position means nothing: always 0.
@@ -805,6 +816,8 @@ fn read(call: &Call<'_>, fd: u64, buf: u64, count: u64) -> Result {
         Object::Device(dev) => file::device_read(call, dev, buf, count),
         Object::Socket(sock) => socket::recv(call, &f, sock, buf, count, 0),
         Object::Pty(end) => super::pty::read(call, &f, end, buf, count),
+        Object::Serial(t) if !t.readable => Err(EBADF),
+        Object::Serial(t) => super::serial::read(call, &f, t, buf, count),
         Object::Unix(u) => unix::recv(call, fd, &f, u, buf, count, 0),
         Object::EventFd(e) => super::eventfd::read(call, &f, e, buf, count),
         Object::TimerFd(t) => super::timerfd::read(call, &f, t, buf, count),
@@ -865,6 +878,8 @@ fn write(call: &Call<'_>, fd: u64, buf: u64, count: u64) -> Result {
     match &f.object {
         Object::Console(Stream::Stdin) | Object::PipeRead(_) | Object::Epoll(_) => Err(EBADF),
         Object::Pty(end) => super::pty::write(call, &f, end, buf, count),
+        Object::Serial(t) if !t.writable => Err(EBADF),
+        Object::Serial(t) => super::serial::write(call, &f, t, buf, count),
         Object::File(file) => file::write(call, file, buf, count),
         Object::Device(dev) => file::device_write(dev, count),
         Object::Socket(sock) => socket::send(call, &f, sock, count as usize, 0, |at, out| {
@@ -1147,6 +1162,8 @@ fn write_bytes(call: &Call<'_>, fd: u64, data: &[u8]) -> Result {
     match &f.object {
         Object::Console(Stream::Stdin) | Object::PipeRead(_) | Object::Epoll(_) => Err(EBADF),
         Object::Pty(end) => super::pty::write_bytes(call, &f, end, data),
+        Object::Serial(t) if !t.writable => Err(EBADF),
+        Object::Serial(t) => super::serial::write_bytes(t, data),
         Object::File(file) => file::write_bytes(file, data),
         Object::Device(dev) => file::device_write(dev, data.len() as u64),
         Object::Socket(sock) => socket::send(call, &f, sock, data.len(), 0, |at, out| {

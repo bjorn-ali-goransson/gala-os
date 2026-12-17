@@ -6370,7 +6370,14 @@ impl Call<'_> {
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
                 != 0;
             let port = usize::from(port);
-            (tri!(super::serial::open(port, self.process.id, synchronous)), file::FILE_OPENED)
+            (
+                tri!(super::serial::open(
+                    port,
+                    self.process.id,
+                    super::serial::Opener::Nt { synchronous }
+                )),
+                file::FILE_OPENED,
+            )
         } else if let Some(name) = tri!(self.pipe_name(attrs_ptr)) {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)

@@ -12652,8 +12652,10 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
 
 ## Serial ports
 
-ROADMAP SER steps 1 to 3: a Windows program reaches a serial port as on
-Windows, a PC's UART or a USB serial adapter. `kernel/src/nt/serial/`
+ROADMAP SER steps 1 to 4: a Windows program reaches a serial port as on
+Windows, a PC's UART or a USB serial adapter, and a Linux program the
+same ports as `/dev/ttyS1`, `/dev/ttyUSB<n>` and `/dev/ttyACM<n>`
+("Linux programs" below). `kernel/src/nt/serial/`
 is the driver; kernel32's comm functions (`user/kernel32/src/comm.rs`)
 are each one or a few IOCTL_SERIAL_* requests of ntddser.h on the
 port's handle, as Microsoft documents both sides.
@@ -12868,7 +12870,7 @@ bytes each way, the reads and writes and the errors, and an adapter
 gone (`serial: COM3: the device is gone (... removed; pid N has it
 open: its requests fail from now on)`). The UART's route is logged
 when the port is published (`serial: \Device\Serial1 (COM2): a 16550
-at I/O 0x2f8, IRQ 3 (GSI 3, vector 0x43, edge; on while open)`, after
+at I/O 0x2f8, IRQ 3 (GSI 3, vector 0x43, edge; on while open); /dev/ttyS1 under Linux`, after
 the `ioapic:` line that made it), the open says whether the handle is
 synchronous or overlapped, each cancelled pending request is a line
 (`serial: COM2: a pending read of pid 4 cancelled (0 bytes it had
@@ -12890,6 +12892,50 @@ queue, counts, errors, mask and history, its waiters (and whether one
 is in WaitCommEvent), its pending requests, its timeouts and its
 interrupt counts (or "polled every millisecond" for an adapter).
 
+**Linux programs** (`lx::serial`). Each port has a Linux name, given
+when it is named: the UART `ttyS<n>` (COM2 is `ttyS1`), an FTDI
+`ttyUSB<n>` and a CDC-ACM function `ttyACM<n>`, each the lowest number
+free (the `serial:` line that names the port says it). `open` of
+`/dev/<name>` (`DeviceKind::Serial`: a character device with Linux's
+numbers, 4:64+n, 188:n, 166:n, mode 0660) opens the port through
+`serial::open` as `Opener::Linux` (one open at a time across both
+personalities: EBUSY for a second) and makes an `Object::Serial`
+holding it until the last duplicate closes. Its termios is the port's
+setting: the speed (CBAUD, TCSETS2's BOTHER as its code; B0 drops DTR
+and RTS), CSIZE, PARENB/PARODD/CMSPAR and CSTOPB are the line through
+the port's own IOCTL_SERIAL_* requests (a setting the transport refuses
+keeps the old one, which TCGETS then shows, ledgered), CRTSCTS the
+RTS/CTS handshake (`serial::set_linux_flow`); the open sets DTR and RTS
+on and no other handshake or replacement. A port starts as stty(1)
+shows one (9600, `cs8 cread hupcl clocal`, the pty's other flags and
+characters: `Termios::fresh_serial`) and keeps its termios from one
+open to the next (`SAVED`, by Linux name). The bytes go through the
+pty's line discipline (`pty::Ldisc`): what the port received is taken
+without waiting (`serial::take`) and typed into it, its echo written
+back; a write goes through c_oflag and then to the port with no
+timeouts. Reads honour canonical mode and VMIN/VTIME as termios(3)
+says (VMIN n waits for n bytes or the count asked, VTIME the first
+byte's or the interval since the last), O_NONBLOCK returns what is
+there or EAGAIN; the port wakes the descriptor's `Waiters` with its
+own waiters (`serial::watch`), so blocking reads, poll, select and
+epoll wait there. TIOCMGET/TIOCMSET/TIOCMBIS/TIOCMBIC are DTR and RTS
+(set) and CTS, DSR, CD, RI (read); TCFLSH the queues; FIONREAD/TIOCINQ
+what the line discipline has readable; TIOCOUTQ 0; TIOCSBRK, TIOCCBRK
+and TCSBRK (a break of 250 ms, or with an argument tcdrain:
+FlushFileBuffers' wait for the transmitter); TCSETSW and TCSETSF drain
+first (TCSETSF also flushes the input); TIOCGWINSZ answers (isatty).
+Limits, each ledgered when a program asks (ROADMAP SER): a write
+blocks until handed to the transport whatever O_NONBLOCK says, and a
+signal does not interrupt it; CLOCAL off does not wait for carrier;
+HUPCL off still drops DTR and RTS at the close; PARMRK, INPCK, IGNPAR
+and IXON/IXOFF are not applied; ISIG raises nothing (a serial port is
+never a controlling terminal). The log has the open (`serial: COM2
+(16550) opened by pid P as /dev/ttyS1 (linux): ...`) and each request
+that changed something (`serial: COM2 (/dev/ttyS1): TCSETSF by pid P:
+115200 8N1, raw (VMIN 1, VTIME 0) (iflag ..., cflag ...)`, TIOCM*,
+TCFLSH, breaks), each also an `events=serial` `linux` event; the state
+dump has the descriptor (`lx: pid P fd N: /dev/ttyS1 (COM2): ...`).
+
 **Tests.** `serial_test` (scenario of the same name): QEMU's second
 serial port is a socket to xtask's peer (`SerialPeer`), which answers
 each line with the same line in upper case and logs `xtask: serial
@@ -12906,9 +12952,17 @@ xtask takes the device away (`device_del`) when the test says so, the
 test sees its handle fail and the port leave SERIALCOMM, xtask plugs it
 back (`device_add`) and the test talks through the port again. QEMU has
 no CDC-ACM device: ACM is covered by host tests only ("USB" Tests).
-Host tests: the ring, the divisor and LCR mapping, the timeouts, the
-IOCTL codes and COMMPROP layout; the USB protocols in `usb/serial` and
-`usb/xhci` tests.
+`lx_serial` and `lx_usb_serial` run user/lx/serial_test on
+`/dev/ttyS1` and `/dev/ttyUSB0` against the same peer: termios (a port
+nothing has set, raw 115200 8N1, 19200 7E2 and 8O1, CRTSCTS, BOTHER),
+the modem lines, readiness (poll, select, FIONREAD, TCFLSH), VMIN and
+VTIME, canonical lines, a break and tcdrain, the settings kept across a
+reopen; its transcript must be its expected.txt, written from the man
+pages (no Linux machine with a port has recorded it: lx_expect.rs
+`NOT_RECORDED`). Host tests: the ring, the divisor and LCR mapping,
+the timeouts, the IOCTL codes and COMMPROP layout; the USB protocols in
+`usb/serial` and `usb/xhci` tests; `lx::serial`'s device numbers and
+log text; lx_abi's `fresh_serial` against serial_test's transcript.
 
 ## Disk
 
@@ -22502,7 +22556,7 @@ leave nothing on a disk.
   shown. Not recordable
   on Linux (weston's headless backend has no input devices): its
   expected.txt is written from the protocol's specification and says so,
-  and lx-expect builds it and does not run it (`INPUT_TESTS`). Scenarios
+  and lx-expect builds it and does not run it (`NOT_RECORDED`). Scenarios
   `lx_wl_input` and `lx_wl_input_pie` (`wayland=trace`) run it on a
   headless desktop (`presenter=test`) with a screen check
   (`WL_INPUT_SCREEN`) that sends the input step by step, each after the
@@ -22718,6 +22772,9 @@ discipline):
 - Hang-up: every slave closed, the master's read is EIO (xterm's sign
   that its shell ended); every master closed, the slave reads end of
   file, its writes EIO, and the foreground group gets SIGHUP.
+- The serial ports' descriptors (`lx::serial`, "Serial ports") use the
+  same `Ldisc`: the port's received bytes are its input, its output
+  goes to the port.
 - Waits on the pty's `Waiters` (poll, select, epoll through
   `poll::Watch`). The state dump's `pty <n> master|slave` lines; the
   ledger's `pty ioctl` (requests not kept) and `pty` (IXON's VSTOP and

@@ -515,6 +515,13 @@ struct Port {
     /// A synchronous handle's writes in progress (EV_TXEMPTY waits for
     /// them to end).
     sync_writes: u32,
+    /// Its name under the Linux personality's /dev (`ttyS1`, `ttyUSB0`,
+    /// `ttyACM0`: `lx::serial`).
+    linux: Text,
+    /// The Linux descriptor's wait queue while a Linux process has it
+    /// open (poll, select, epoll and its reads wait there): woken with
+    /// the waiters' events.
+    lx_waiters: Option<KArc<crate::unix::Waiters>>,
 }
 
 static PORTS: IrqMutex<Vec<Port>> = IrqMutex::named("serial.ports", Vec::new());
@@ -617,6 +624,9 @@ impl Port {
     fn wake_all(&self) {
         for w in self.waiters.iter().flatten() {
             wait::set_signal(w, 1);
+        }
+        if let Some(w) = &self.lx_waiters {
+            w.wake_all();
         }
     }
 
@@ -1159,11 +1169,13 @@ const USB_FIRST_COM: u32 = 3;
 
 /// A port in its first state: 9600 8N1, no handshake (DTR and RTS on
 /// while open), the default queue and characters, no timeouts.
-fn new_port(link: Link, device: Text, name: Text) -> Result<Port, NtStatus> {
+fn new_port(link: Link, device: Text, name: Text, linux: Text) -> Result<Port, NtStatus> {
     Ok(Port {
         link,
         device,
         name,
+        linux,
+        lx_waiters: None,
         gone: false,
         objects: None,
         owner: None,
@@ -1271,7 +1283,8 @@ fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtSt
     let mut uart = transport::Uart::new(hw, base, irq, routed);
     uart.init(BAUD_DEFAULT, LineControl::DEFAULT)?;
     let device = Text::of(format_args!("\\Device\\Serial{unit}"));
-    let port = new_port(Link::Uart(uart), device, Text::of(format_args!("{name}")))?;
+    let linux = Text::of(format_args!("ttyS{unit}"));
+    let port = new_port(Link::Uart(uart), device, Text::of(format_args!("{name}")), linux)?;
     let index = {
         let mut ports = PORTS.lock();
         ports.try_reserve(1).map_err(|_| NtStatus::NO_MEMORY)?;
@@ -1282,7 +1295,7 @@ fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtSt
     name_port(index, device, Text::of(format_args!("{name}")))?;
     log!(
         info,
-        "serial: \\Device\\Serial{unit} ({name}): a 16550 at I/O {base:#x}, IRQ {irq} (GSI {}, vector {:#x}, {}; on while open)",
+        "serial: \\Device\\Serial{unit} ({name}): a 16550 at I/O {base:#x}, IRQ {irq} (GSI {}, vector {:#x}, {}; on while open); /dev/{linux} under Linux",
         routed.gsi,
         routed.vector,
         if routed.level { "level" } else { "edge" }
@@ -1370,7 +1383,7 @@ fn publish_usb(info: &crate::usb::serial::Info) -> Result<(), NtStatus> {
     let mut usb = transport::Usb::new(info);
     usb.program(BAUD_DEFAULT, LineControl::DEFAULT, false)?;
     usb.set_mcr(0)?;
-    let (index, device, name) = {
+    let (index, device, name, linux) = {
         let mut ports = PORTS.lock();
         let in_use = |f: &dyn Fn(&Port) -> bool| ports.iter().any(|p| !p.gone && f(p));
         let com = (USB_FIRST_COM..)
@@ -1384,7 +1397,20 @@ fn publish_usb(info: &crate::usb::serial::Info) -> Result<(), NtStatus> {
             .unwrap_or(0);
         let device = Text::of(format_args!("\\Device\\USBSER{unit:03}"));
         let name = Text::of(format_args!("COM{com}"));
-        let port = new_port(Link::Usb(usb), device, name)?;
+        // Linux's name: an FTDI is a usb-serial port, `ttyUSB<n>`; a
+        // CDC-ACM function `ttyACM<n>`; each the lowest number free.
+        let prefix = match info.model {
+            crate::usb::serial::Model::Acm => "ttyACM",
+            _ => "ttyUSB",
+        };
+        let n = (0u32..)
+            .find(|&n| {
+                let text = Text::of(format_args!("{prefix}{n}"));
+                !in_use(&|p: &Port| p.linux == text)
+            })
+            .unwrap_or(0);
+        let linux = Text::of(format_args!("{prefix}{n}"));
+        let port = new_port(Link::Usb(usb), device, name, linux)?;
         // A slot whose adapter is gone and whose handle is closed is
         // taken again.
         let index = match ports.iter().position(|p| p.gone && p.owner.is_none()) {
@@ -1399,7 +1425,7 @@ fn publish_usb(info: &crate::usb::serial::Info) -> Result<(), NtStatus> {
             }
             None => return Err(NtStatus::INSUFFICIENT_RESOURCES),
         };
-        (index, device, name)
+        (index, device, name, linux)
     };
     match name_port(index, device, name) {
         Ok(objects) => {
@@ -1416,7 +1442,7 @@ fn publish_usb(info: &crate::usb::serial::Info) -> Result<(), NtStatus> {
     }
     log!(
         info,
-        "serial: {device} ({name}): {} on USB port {} ({:04x}:{:04x}, device {})",
+        "serial: {device} ({name}): {} on USB port {} ({:04x}:{:04x}, device {}); /dev/{linux} under Linux",
         info.model.name(),
         info.port,
         info.vendor,
@@ -1428,7 +1454,7 @@ fn publish_usb(info: &crate::usb::serial::Info) -> Result<(), NtStatus> {
         name.as_str(),
         0,
         format_args!(
-            r#","device":"{}","kind":"{}","usb_port":{},"id":{}"#,
+            r#","device":"{}","kind":"{}","usb_port":{},"id":{},"linux":"{linux}""#,
             JsonPath(device.as_str()),
             info.model.name(),
             info.port,
@@ -1547,6 +1573,17 @@ pub struct File {
     /// for a request done in its call, 2 leaves the handle's own signal.
     pub modes: core::sync::atomic::AtomicU32,
     pub dispatcher: KArc<Dispatcher>,
+    /// Opened by the Linux personality (`lx::serial`): its writes have
+    /// no timeouts, its reads are the line discipline's (`take`).
+    pub linux: bool,
+}
+
+/// Who opens a port: an NT handle (synchronous or overlapped), or a
+/// Linux descriptor (`lx::serial`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Opener {
+    Nt { synchronous: bool },
+    Linux,
 }
 
 impl File {
@@ -1565,7 +1602,7 @@ impl Drop for File {
 /// another handle has it. The line is set up as the settings say (they
 /// stay from the last open), the queue emptied, the errors and the event
 /// mask cleared.
-pub fn open(index: usize, pid: u64, synchronous: bool) -> Result<ObjectRef, NtStatus> {
+pub fn open(index: usize, pid: u64, opener: Opener) -> Result<ObjectRef, NtStatus> {
     let note = {
         let mut ports = PORTS.lock();
         let port = ports.get_mut(index).ok_or(NtStatus::NO_SUCH_DEVICE)?;
@@ -1602,9 +1639,16 @@ pub fn open(index: usize, pid: u64, synchronous: bool) -> Result<ObjectRef, NtSt
         // A UART's interrupts (its I/O APIC entry, then the UART's own).
         port.t().interrupts(true);
         let over = Text::of(format_args!("{}", port.tr().kind()));
-        (port.name, Describe(port.settings(), port.mcr).to_string_note(), port.msr, over)
+        (
+            port.name,
+            Describe(port.settings(), port.mcr).to_string_note(),
+            port.msr,
+            over,
+            port.linux,
+        )
     };
-    let (name, settings, msr, over) = note;
+    let (name, settings, msr, over, linux) = note;
+    let synchronous = opener != (Opener::Nt { synchronous: false });
     if let Some(kick) = KICK.lock().as_ref() {
         wait::set_signal(kick, 1);
     }
@@ -1614,19 +1658,32 @@ pub fn open(index: usize, pid: u64, synchronous: bool) -> Result<ObjectRef, NtSt
         completion: IrqMutex::new(None),
         modes: core::sync::atomic::AtomicU32::new(0),
         dispatcher: KArc::try_new(Dispatcher::new(1)).map_err(|_| NtStatus::NO_MEMORY)?,
+        linux: opener == Opener::Linux,
     };
     let object = KObject::new(ObjectBody::SerialFile(file)).map_err(|_| NtStatus::NO_MEMORY)?;
-    let mode = if synchronous { "synchronous" } else { "overlapped" };
-    log!(
-        info,
-        "serial: {name} ({over}) opened by pid {pid} ({mode}): {settings}, lines {}",
-        Lines(msr)
-    );
+    let mode = match opener {
+        Opener::Nt { synchronous: true } => "synchronous",
+        Opener::Nt { synchronous: false } => "overlapped",
+        Opener::Linux => "linux",
+    };
+    if opener == Opener::Linux {
+        log!(
+            info,
+            "serial: {name} ({over}) opened by pid {pid} as /dev/{linux} (linux): {settings}, lines {}",
+            Lines(msr)
+        );
+    } else {
+        log!(
+            info,
+            "serial: {name} ({over}) opened by pid {pid} ({mode}): {settings}, lines {}",
+            Lines(msr)
+        );
+    }
     event(
         "open",
         name.as_str(),
         pid,
-        format_args!(r#","lines":{msr},"kind":"{over}","mode":"{mode}""#),
+        format_args!(r#","lines":{msr},"kind":"{over}","mode":"{mode}","linux":"{linux}""#),
     );
     Ok(object)
 }
@@ -1693,6 +1750,7 @@ fn close(index: usize) {
         let mut ports = PORTS.lock();
         let Some(port) = ports.get_mut(index) else { return };
         let Some(pid) = port.owner.take() else { return };
+        port.lx_waiters = None;
         // A device that is gone takes neither (nothing to undo).
         if !port.gone {
             port.t().interrupts(false);
@@ -2070,6 +2128,92 @@ pub fn read(
     }
 }
 
+/// The port Linux programs name `/dev/<name>` (`ttyS1`, `ttyUSB0`,
+/// `ttyACM0`), if it is there (`lx::serial`).
+pub fn linux_port(name: &[u8]) -> Option<usize> {
+    PORTS.lock().iter().position(|p| !p.gone && p.linux.as_str().as_bytes() == name)
+}
+
+/// Port `index`'s names: Linux's (`ttyS1`) and Windows' (`COM2`), and its
+/// transport's kind (`16550`, `FTDI`, `CDC-ACM`).
+pub fn names(index: usize) -> Option<(Text, Text, &'static str)> {
+    PORTS.lock().get(index).map(|p| (p.linux, p.name, p.tr().kind()))
+}
+
+/// Takes what came, up to `buf.len()` bytes, without waiting (a Linux
+/// descriptor's line discipline reads this way: `lx::serial`).
+/// STATUS_INVALID_DEVICE_STATE once the adapter is gone.
+pub fn take(file: &File, buf: &mut [u8]) -> Result<usize, NtStatus> {
+    let mut ports = PORTS.lock();
+    let port = ports.get_mut(file.port).ok_or(NtStatus::NO_SUCH_DEVICE)?;
+    port.present()?;
+    let n = port.rx.take(buf);
+    if n > 0 {
+        port.reads = port.reads.wrapping_add(1);
+        port.receive_flow();
+    }
+    Ok(n)
+}
+
+/// Bytes received and not yet taken.
+pub fn queued(file: &File) -> usize {
+    PORTS.lock().get(file.port).map_or(0, |p| p.rx.len())
+}
+
+/// Bytes received during this open (grows with every arrival: epoll's
+/// edge-triggered count).
+pub fn received(file: &File) -> u32 {
+    PORTS.lock().get(file.port).map_or(0, |p| p.stats.received)
+}
+
+/// Whether the port's adapter is gone (its requests fail).
+pub fn gone(file: &File) -> bool {
+    PORTS.lock().get(file.port).is_none_or(|p| p.gone)
+}
+
+/// Puts a Linux descriptor's wait queue on the port: woken at every
+/// change its waiters' events are (bytes in, lines, room to send, gone).
+pub fn watch(file: &File, waiters: KArc<crate::unix::Waiters>) {
+    if let Some(p) = PORTS.lock().get_mut(file.port) {
+        p.lx_waiters = Some(waiters);
+    }
+}
+
+/// termios' flow control as the port's handflow (`lx::serial`): DTR on
+/// while open, RTS on (or, with CRTSCTS, RTS and CTS a handshake), no
+/// DSR or DCD handshake, no XON/XOFF, no character replaced (the line
+/// discipline does what termios asks of the bytes).
+pub fn set_linux_flow(file: &File, rtscts: bool) -> Result<(), NtStatus> {
+    let now = control(file, IOCTL_SERIAL_GET_HANDFLOW, &[], 16)?;
+    let b = now.bytes();
+    let (mut control_bits, mut replace) = (u32_at(b, 0), u32_at(b, 4));
+    control_bits &= !(DTR_MASK | CTS_HANDSHAKE | DSR_HANDSHAKE | DCD_HANDSHAKE | DSR_SENSITIVITY);
+    control_bits &= !ERROR_ABORT;
+    control_bits |= DTR_CONTROL | if rtscts { CTS_HANDSHAKE } else { 0 };
+    replace &=
+        !(RTS_MASK | AUTO_TRANSMIT | AUTO_RECEIVE | ERROR_CHAR | NULL_STRIPPING | BREAK_CHAR);
+    replace |= if rtscts { RTS_HANDSHAKE } else { RTS_CONTROL };
+    let mut set = [0u8; 16];
+    set[..4].copy_from_slice(&control_bits.to_le_bytes());
+    set[4..8].copy_from_slice(&replace.to_le_bytes());
+    set[8..].copy_from_slice(&b[8..16]);
+    control(file, IOCTL_SERIAL_SET_HANDFLOW, &set, 0).map(|_| ())
+}
+
+/// Logs and reports what a Linux descriptor asked of port `index` (an
+/// ioctl that changed something): a `serial:` line and an
+/// `events=serial` event `linux` with the request's name.
+pub fn note_linux(index: usize, pid: u64, request: &str, what: fmt::Arguments) {
+    let Some((linux, name, _)) = names(index) else { return };
+    log!(info, "serial: {name} (/dev/{linux}): {request} by pid {pid}: {what}");
+    event(
+        "linux",
+        name.as_str(),
+        pid,
+        format_args!(r#","request":"{request}","device":"/dev/{linux}""#),
+    );
+}
+
 /// Where a write's bytes come from: `fetch(offset, buf)` fills `buf`
 /// with the bytes at `offset` of what is written.
 pub type Fetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), NtStatus> + 'a;
@@ -2107,7 +2251,10 @@ fn write_synchronous(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatu
     let (generation, deadline) = match PORTS.lock().get_mut(file.port) {
         Some(p) => {
             p.writes = p.writes.wrapping_add(1);
-            (p.tx_gen, p.timeouts.write_deadline(len as u64).map(|ms| start + ms_to_ticks(ms)))
+            // A Linux descriptor's write has no timeouts (termios has
+            // none for output).
+            let timeouts = if file.linux { Timeouts::default() } else { p.timeouts };
+            (p.tx_gen, timeouts.write_deadline(len as u64).map(|ms| start + ms_to_ticks(ms)))
         }
         None => return (NtStatus::NO_SUCH_DEVICE, 0),
     };

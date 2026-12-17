@@ -267,7 +267,7 @@ has a section under "Open items".
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | RB | A robot on gala: the hotel ombudsman | planned | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; the items below, in this order: SER, SND's capture, USB's touch, KI, WF's real card |
-| SER | Serial ports: COM ports and USB serial adapters | in progress (steps 1 to 3: Windows' serial API over a 16550 (`\\.\COM2`) and over USB adapters, CDC-ACM and FTDI FT232, each a COM port from COM3 that comes and goes as it is plugged in and out, listed in SERIALCOMM, with its settings, timeouts, modem lines and events: `serial_test`, `usb_serial`) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
+| SER | Serial ports: COM ports and USB serial adapters | in progress (steps 1 to 4: Windows' serial API over a 16550 (`\\.\COM2`, interrupt driven) and over USB adapters, CDC-ACM and FTDI FT232, each a COM port from COM3 that comes and goes as it is plugged in and out, listed in SERIALCOMM, with its settings, timeouts, modem lines, events and overlapped requests that pend; the same ports for Linux programs as `/dev/ttyS1`, `/dev/ttyUSB<n>`, `/dev/ttyACM<n>` with termios: `serial_test`, `usb_serial`, `lx_serial`, `lx_usb_serial`) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
 | KI | Kiosk mode: one application, full screen | planned | a machine that boots into one program, restarts it when it ends, and offers nothing else on its screen |
 | FL | A fleet of machines managed from afar | planned | authenticated remote actions (`gala mcp`'s tools that change things), Wi-Fi changed from afar with a rollback, updates and health across many machines |
 | CAM | Cameras | later | USB video class and Media Foundation; privacy first where people are filmed |
@@ -9907,7 +9907,8 @@ USB); a Raspberry Pi with its own GPIO, I2C and PWM is "Later"'s Pi
 port.
 
 **Next** (in this order; each is its own item's step, test first):
-1. Item SER: COM ports over USB CDC-ACM and FTDI are done; next, the
+1. Item SER: COM ports over USB CDC-ACM and FTDI, and the same ports
+   as Linux's `/dev/ttyS*`, `/dev/ttyUSB*`, `/dev/ttyACM*`, are done; next, the
    other common adapter chips (CP210x, CH340), SetupAPI's Ports class
    for pyserial's `list_ports`, and a servo controller driven from
    Python (pyserial) and .NET's SerialPort on gala.
@@ -9938,7 +9939,7 @@ they do on Windows: `\\.\COM3` with the serial API, so pyserial,
 .NET's SerialPort, PuTTY and a vendor's servo-controller tool work
 unchanged. First use: item RB's servo controller.
 
-**Today**: COM1 is the kernel's log (and galavm's). Steps 1 to 3 are
+**Today**: COM1 is the kernel's log (and galavm's). Steps 1 to 4 are
 done on x86-64 (ARCHITECTURE "Serial ports"): a PC's second 16550 is
 `\Device\Serial1`, `\\.\COM2` (and `COM2`, `COM2:`); each USB serial
 adapter (a CDC-ACM function, or an FTDI FT232R or FT230X) is
@@ -9963,7 +9964,12 @@ aborts and the close (SetCommMask completes a pending wait with 0);
 is one driver over a transport (`nt::serial::transport`: the UART, a
 USB adapter); the adapters' protocols are `usb::serial` (CDC 1.2 and
 PSTN 1.2 for ACM, FTDI's application notes AN232B-04 and AN232B-05 for
-the FT232).
+the FT232). Linux programs reach the same ports as `/dev/ttyS1` (COM2),
+`/dev/ttyUSB<n>` (an FTDI) and `/dev/ttyACM<n>` (a CDC-ACM function)
+with termios (`lx::serial`): the line, raw and canonical modes, VMIN
+and VTIME, CRTSCTS, the modem lines, flushes, breaks, readiness for
+poll, select and epoll; user/lx/serial_test talks to the same peer
+(`lx_serial`, `lx_usb_serial`).
 
 `serial_test` talks to xtask's peer both ways on QEMU's COM2 (scenario
 `serial_test`) and on QEMU's `usb-serial`, an FT232, as COM3
@@ -9982,7 +9988,7 @@ in `GALA_SERIAL_PORT`, and skips it otherwise; it is not in
 `ci-passing.txt`, CI's machines having no serial port; its `hotplug`
 argument needs a person to pull the adapter).
 
-What steps 1 to 3 leave, in this item's order:
+What steps 1 to 4 leave, in this item's order:
 - A CDC-ACM device to run against: a QEMU device (a patch in the
   pinned QEMU, as `usb-net`'s link state is) or a board on a real
   machine; until then ACM is only host-tested.
@@ -10030,7 +10036,18 @@ What steps 1 to 3 leave, in this item's order:
   no port is offered there.
 - Running `serial_test loopback` (and `hotplug`) on a Windows PC with a
   USB adapter's TX and RX jumpered, and the expectations corrected by
-  what it shows.
+  what it shows; likewise user/lx/serial_test on a Linux machine with a
+  port and a peer (its expected.txt is from the man pages and stty(1)'s
+  defaults, unrecorded: lx_expect.rs `NOT_RECORDED`).
+- The Linux side's limits (ARCHITECTURE "Serial ports", "Linux
+  programs"), each a ledger row when asked for: one open at a time
+  (Linux allows several unless TIOCEXCL); a write blocks until handed
+  to the transport (no output queue) whatever O_NONBLOCK says, and a
+  signal does not interrupt it; CLOCAL off neither waits for carrier
+  nor hangs up; HUPCL off still drops DTR and RTS; PARMRK, INPCK,
+  IGNPAR, IXON/IXOFF not applied; a port is never a controlling
+  terminal; TIOCGICOUNT, TIOCGSERIAL and the other driver requests are
+  ENOTTY. pyserial on gala's Linux side is untried.
 
 **Next** (each step test first, the expectations from Microsoft's
 documentation and a run on real Windows with the same adapter):
@@ -10042,8 +10059,9 @@ documentation and a run on real Windows with the same adapter):
 3. Done for the FT232 (above: QEMU's `usb-serial` in a scenario);
    next the CP210x (AN571) and CH340, where their protocols are
    published.
-4. The Linux personality: `/dev/ttyS*` and `/dev/ttyACM*` with termios
-   over the same ports.
+4. Done (above): the Linux personality's `/dev/ttyS1`,
+   `/dev/ttyUSB<n>` and `/dev/ttyACM<n>` with termios over the same
+   ports (`lx_serial`, `lx_usb_serial`).
 
 **Done when** (each step): its tests pass (a scenario talks to the
 host through the port, both ways, at the speeds and settings set);

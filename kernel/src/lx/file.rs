@@ -411,6 +411,9 @@ pub enum DeviceKind {
     Ptmx,
     Pts(u32),
     Tty,
+    /// A serial port by its device number (`lx::serial`: ttyS 4:64+n,
+    /// ttyUSB 188:n, ttyACM 166:n): opened as `Object::Serial`.
+    Serial(u32, u32),
 }
 
 /// An open character device and the access it was opened with.
@@ -438,6 +441,9 @@ fn device_at(path: &[u8]) -> Option<DeviceKind> {
     if let Some(n) = super::pty::pts_number(path) {
         return Some(DeviceKind::Pts(n));
     }
+    if let Some((major, minor)) = super::serial::device_at(path) {
+        return Some(DeviceKind::Serial(major, minor));
+    }
     DEVICES.iter().find(|(p, _)| *p == path).map(|&(_, k)| k)
 }
 
@@ -456,12 +462,18 @@ impl DeviceKind {
             DeviceKind::Tty => (5, 0),
             DeviceKind::Ptmx => (5, 2),
             DeviceKind::Pts(n) => (136, u64::from(n)),
+            DeviceKind::Serial(major, minor) => (u64::from(major), u64::from(minor)),
         };
         (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
     }
 
     fn stat(self) -> Stat {
-        let perm = if matches!(self, DeviceKind::Pts(_)) { 0o620 } else { 0o666 };
+        // A serial port is group dialout's on Linux, 0660.
+        let perm = match self {
+            DeviceKind::Pts(_) => 0o620,
+            DeviceKind::Serial(..) => 0o660,
+            _ => 0o666,
+        };
         Stat {
             dev: 5,
             ino: self.rdev(),
@@ -1037,6 +1049,10 @@ fn stat_other(object: &Object, me: (u32, u32)) -> Stat {
         Object::Nt(n) if n.kind == super::ntio::Kind::File => (abi::S_IFREG | 0o644, 0),
         Object::Pty(end) if end.master => return DeviceKind::Ptmx.stat(),
         Object::Pty(end) => return DeviceKind::Pts(end.pty.number).stat(),
+        Object::Serial(t) => {
+            let (major, minor) = super::serial::rdev(t);
+            return DeviceKind::Serial(major, minor).stat();
+        }
         _ => (abi::S_IFCHR | 0o620, 136 << 8),
     };
     Stat {
@@ -1101,7 +1117,8 @@ pub fn fstatfs(call: &Call<'_>, fd: u64, buf: u64) -> Result {
         | Object::Device(_)
         | Object::Console(_)
         | Object::Nt(_)
-        | Object::Pty(_) => TMPFS_MAGIC,
+        | Object::Pty(_)
+        | Object::Serial(_) => TMPFS_MAGIC,
         Object::PipeRead(_) | Object::PipeWrite(_) => PIPEFS_MAGIC,
         Object::Socket(_) | Object::Unix(_) => SOCKFS_MAGIC,
         Object::Epoll(_)
@@ -1277,6 +1294,9 @@ pub fn openat(call: &Call<'_>, dirfd: u64, path: u64, flags: u64, mode: u64) -> 
         }
         Some(DeviceKind::Tty) if !path_only => {
             return super::pty::open_tty(call, nonblock, cloexec);
+        }
+        Some(DeviceKind::Serial(..)) if !path_only => {
+            return super::serial::open(call, &bytes, readable, writable, nonblock, cloexec);
         }
         _ => {}
     }
@@ -2103,6 +2123,12 @@ fn fd_link(call: &Call<'_>, pid: u64, n: u64) -> core::result::Result<Vec<u8>, u
             DeviceKind::Tty => b"/dev/tty",
             kind => DEVICES.iter().find(|(_, k)| *k == kind).map_or(b"/dev/null", |(p, _)| *p),
         },
+        Object::Serial(t) => {
+            let mut v = Vec::new();
+            v.try_extend_from_slice(b"/dev/").map_err(|_| ENOMEM)?;
+            v.try_extend_from_slice(t.linux.as_str().as_bytes()).map_err(|_| ENOMEM)?;
+            return Ok(v);
+        }
         Object::Pty(end) if end.master => b"/dev/ptmx",
         Object::Pty(end) => {
             let mut v = Vec::new();

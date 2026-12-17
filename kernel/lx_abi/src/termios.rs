@@ -49,6 +49,14 @@ pub const PARENB: u32 = 0o400;
 pub const PARODD: u32 = 0o1000;
 pub const HUPCL: u32 = 0o2000;
 pub const CLOCAL: u32 = 0o4000;
+/// The baud code saying the speed is termios2's c_ispeed/c_ospeed.
+pub const BOTHER: u32 = 0o10000;
+/// Mark or space parity (with PARENB; PARODD picks mark).
+pub const CMSPAR: u32 = 0o10000000000;
+/// RTS/CTS hardware flow control.
+pub const CRTSCTS: u32 = 0o20000000000;
+pub const B0: u32 = 0;
+pub const B9600: u32 = 0o15;
 
 // c_lflag
 pub const ISIG: u32 = 0o1;
@@ -156,6 +164,27 @@ pub const TIOCNOTTY: u32 = 0x5422;
 pub const TIOCGSID: u32 = 0x5429;
 pub const TIOCGPTN: u32 = 0x8004_5430;
 pub const TIOCSPTLCK: u32 = 0x4004_5431;
+/// The serial requests of ioctl_tty(2): the modem lines (TIOCM_*
+/// bits), a break, the queues.
+pub const TCSBRK: u32 = 0x5409;
+pub const TCXONC: u32 = 0x540a;
+pub const TCFLSH: u32 = 0x540b;
+pub const TIOCEXCL: u32 = 0x540c;
+pub const TIOCNXCL: u32 = 0x540d;
+pub const TIOCOUTQ: u32 = 0x5411;
+pub const TIOCMGET: u32 = 0x5415;
+pub const TIOCMBIS: u32 = 0x5416;
+pub const TIOCMBIC: u32 = 0x5417;
+pub const TIOCMSET: u32 = 0x5418;
+pub const TIOCSBRK: u32 = 0x5427;
+pub const TIOCCBRK: u32 = 0x5428;
+pub const TIOCM_LE: u32 = 0x001;
+pub const TIOCM_DTR: u32 = 0x002;
+pub const TIOCM_RTS: u32 = 0x004;
+pub const TIOCM_CTS: u32 = 0x020;
+pub const TIOCM_CAR: u32 = 0x040;
+pub const TIOCM_RNG: u32 = 0x080;
+pub const TIOCM_DSR: u32 = 0x100;
 
 /// The kernel's `struct termios`.
 #[repr(C)]
@@ -204,6 +233,15 @@ impl Termios {
         }
     }
 
+    /// What a serial port starts with until a program sets it (what
+    /// stty(1) shows for one: `speed 9600 baud`, `cs8 hupcl cread
+    /// clocal`, the rest as a new pty's).
+    pub const fn fresh_serial() -> Termios {
+        let mut t = Termios::fresh_pty();
+        t.cflag = B9600 | CS8 | CREAD | HUPCL | CLOCAL;
+        t
+    }
+
     /// cfmakeraw(3): no input processing, no output processing, 8 bits,
     /// no echo, no canonical mode, no signals; VMIN 1, VTIME 0.
     pub fn make_raw(&mut self) {
@@ -242,11 +280,16 @@ mod tests {
     use crate::transcript::{text, value};
 
     const PTY: &str = include_str!("../../../user/lx/pty_test/expected.txt");
+    const SERIAL: &str = include_str!("../../../user/lx/serial_test/expected.txt");
 
     /// "iflag 0x500, oflag 0x5, cflag 0xbf, lflag 0x8a3b, line 0" and
     /// "c_cc 3 28 ..." as pty_test prints a termios.
     fn parse(name: &str) -> Termios {
-        let flags = text(PTY, name);
+        parse_in(PTY, name)
+    }
+
+    fn parse_in(transcript: &str, name: &str) -> Termios {
+        let flags = text(transcript, name);
         let mut vals = [0u32; 5];
         for (i, part) in flags.split(", ").enumerate() {
             let v = part.split(' ').nth(1).unwrap();
@@ -254,7 +297,7 @@ mod tests {
         }
         let mut cc = [0u8; NCCS];
         let mut n = 0;
-        let ccs = PTY
+        let ccs = transcript
             .lines()
             .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(": c_cc ")))
             .unwrap();
@@ -278,6 +321,15 @@ mod tests {
         assert_eq!(parse("slave"), Termios::fresh_pty());
         assert_eq!(parse("master"), Termios::fresh_pty());
         assert_eq!(value(PTY, "TCGETS writes bytes") as usize, size_of::<Termios>());
+    }
+
+    /// serial_test's port nothing has set (its expected.txt is from the
+    /// man pages and stty(1), not recorded: lx_expect.rs NOT_RECORDED).
+    #[test]
+    fn fresh_serial_is_serial_tests() {
+        assert_eq!(parse_in(SERIAL, "termios"), Termios::fresh_serial());
+        assert_eq!(value(SERIAL, "  speed code") as u32, B9600);
+        assert_eq!(speed(Termios::fresh_serial().cflag), 9600);
     }
 
     #[test]
