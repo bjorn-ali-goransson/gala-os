@@ -134,6 +134,7 @@ fn sealable(f: &Fd, adding: bool) -> core::result::Result<ramfs::NodeId, u16> {
         | Object::Inotify(_)
         | Object::Pty(_)
         | Object::Nt(_) => (None, true),
+        Object::Serial(t) => (None, t.writable),
     };
     if adding && !writable {
         return Err(EPERM);

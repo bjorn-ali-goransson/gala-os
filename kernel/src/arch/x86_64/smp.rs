@@ -479,6 +479,12 @@ pub fn online_cpus() -> impl Iterator<Item = (u32, u32)> {
         .map(|i| (i, APIC_IDS[i as usize].load(Ordering::Relaxed)))
 }
 
+/// The boot CPU's local APIC id (where `ioapic` sends the interrupts it
+/// routes).
+pub fn boot_cpu_apic_id() -> u32 {
+    APIC_IDS[0].load(Ordering::Relaxed)
+}
+
 /// Interrupts CPU `index` (if online) so that it reschedules; an idle CPU
 /// leaves `hlt` and looks for work.
 pub fn send_reschedule(index: u32) {

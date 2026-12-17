@@ -16,6 +16,11 @@
 //! And PCI's configuration space: the MCFG's ECAM window ("PCI Firmware
 //! Specification", MCFG), how aarch64 reaches it.
 //!
+//! And x86-64's interrupt routing: the MADT's I/O APIC entries and its
+//! interrupt source overrides (how an ISA interrupt reaches a global
+//! system interrupt, and with which polarity and trigger), for
+//! `arch::ioapic`.
+//!
 //! Parsing works on byte slices (host-tested); `read_madt` maps the tables
 //! through the HHDM, where Limine (base revision >= 4) guarantees them.
 
@@ -213,6 +218,138 @@ pub fn parse_madt_gic(madt: &[u8]) -> Option<GicAddresses> {
         }
     }
     Some(gic)
+}
+
+/// At most this many I/O APICs and interrupt source overrides are kept.
+pub const MAX_IOAPICS: usize = 4;
+pub const MAX_OVERRIDES: usize = 16;
+
+/// One I/O APIC (MADT type 1: its id (1) at 2, reserved (1), its
+/// registers' physical address (4) at 4, the first global system
+/// interrupt it carries (4) at 8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoApicEntry {
+    pub id: u8,
+    pub address: u32,
+    pub gsi_base: u32,
+}
+
+/// An interrupt source override (MADT type 2: bus (1) at 2, always 0
+/// for ISA; source (1) at 3, the ISA interrupt; the global system
+/// interrupt (4) at 4; flags (2) at 8, MPS INTI flags: polarity in bits
+/// 0-1, trigger mode in bits 2-3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceOverride {
+    pub source: u8,
+    pub gsi: u32,
+    pub flags: u16,
+}
+
+/// Where an ISA interrupt goes: its global system interrupt, and how it
+/// signals (ISA's own: active high, edge, unless an override says
+/// otherwise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsaRoute {
+    pub gsi: u32,
+    pub active_low: bool,
+    pub level: bool,
+    /// An override of the MADT's said so.
+    pub overridden: bool,
+}
+
+/// The MADT's I/O APICs and ISA interrupt source overrides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoApics {
+    pub apics: [IoApicEntry; MAX_IOAPICS],
+    pub count: usize,
+    pub overrides: [SourceOverride; MAX_OVERRIDES],
+    pub override_count: usize,
+    /// Entries beyond the arrays (not kept; logged).
+    pub dropped: usize,
+}
+
+impl IoApics {
+    pub fn apics(&self) -> &[IoApicEntry] {
+        &self.apics[..self.count]
+    }
+
+    pub fn overrides(&self) -> &[SourceOverride] {
+        &self.overrides[..self.override_count]
+    }
+
+    /// ISA interrupt `irq`'s route (ACPI "Interrupt Source Override
+    /// Structure": without one, an ISA interrupt is identity-mapped to
+    /// the global system interrupt of the same number, active high and
+    /// edge-triggered). MPS INTI polarity 01 is active high, 11 active
+    /// low, 00 the bus's (ISA: high); trigger 01 edge, 11 level, 00 the
+    /// bus's (ISA: edge).
+    pub fn isa(&self, irq: u8) -> IsaRoute {
+        match self.overrides().iter().find(|o| o.source == irq) {
+            Some(o) => IsaRoute {
+                gsi: o.gsi,
+                active_low: o.flags & 3 == 3,
+                level: (o.flags >> 2) & 3 == 3,
+                overridden: true,
+            },
+            None => {
+                IsaRoute { gsi: u32::from(irq), active_low: false, level: false, overridden: false }
+            }
+        }
+    }
+
+    /// The I/O APIC carrying global system interrupt `gsi` and the pin
+    /// on it, given how many pins each has (`pins(index)`).
+    pub fn pin_of(&self, gsi: u32, pins: impl Fn(usize) -> u32) -> Option<(usize, u32)> {
+        self.apics().iter().enumerate().find_map(|(i, a)| {
+            let pin = gsi.checked_sub(a.gsi_base)?;
+            (pin < pins(i)).then_some((i, pin))
+        })
+    }
+}
+
+/// The MADT's I/O APICs (type 1) and ISA interrupt source overrides
+/// (type 2 with bus 0); None for a bad table.
+pub fn parse_madt_ioapics(madt: &[u8]) -> Option<IoApics> {
+    if !madt_ok(madt) {
+        return None;
+    }
+    let mut out = IoApics::default();
+    for (kind, entry) in madt_entries(madt) {
+        match kind {
+            1 if entry.len() >= 12 => {
+                let (Some(address), Some(gsi_base)) = (u32_at(entry, 4), u32_at(entry, 8)) else {
+                    continue;
+                };
+                match out.apics.get_mut(out.count) {
+                    Some(slot) => {
+                        *slot = IoApicEntry { id: entry[2], address, gsi_base };
+                        out.count += 1;
+                    }
+                    None => out.dropped += 1,
+                }
+            }
+            2 if entry.len() >= 10 && entry[2] == 0 => {
+                let Some(gsi) = u32_at(entry, 4) else { continue };
+                let flags = u16::from_le_bytes([entry[8], entry[9]]);
+                match out.overrides.get_mut(out.override_count) {
+                    Some(slot) => {
+                        *slot = SourceOverride { source: entry[3], gsi, flags };
+                        out.override_count += 1;
+                    }
+                    None => out.dropped += 1,
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// The MADT's I/O APICs and overrides, from the RSDP at virtual `rsdp`
+/// (HHDM).
+pub fn read_ioapics(hhdm_offset: u64, rsdp_virt: u64) -> Result<IoApics, AcpiError> {
+    let madt = read_table(hhdm_offset, rsdp_virt, b"APIC")?.ok_or(AcpiError::NoMadt)?;
+    parse_madt_ioapics(madt).ok_or(AcpiError::BadTable("MADT"))
 }
 
 /// The serial console the firmware names (SPCR, "Serial Port Console
@@ -446,6 +583,44 @@ mod tests {
         let mut bad = madt.clone();
         bad[40] ^= 1;
         assert_eq!(parse_madt(&bad).unwrap_err(), AcpiError::BadTable("MADT"));
+    }
+
+    #[test]
+    fn madt_names_io_apics_and_isa_overrides() {
+        let mut body = vec![0u8; 8];
+        // I/O APIC id 0 at 0xfec00000, GSIs from 0.
+        body.extend_from_slice(&[1, 12, 0, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+        // IRQ 0 -> GSI 2, bus defaults.
+        body.extend_from_slice(&[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]);
+        // IRQ 9 -> GSI 9, active high (01), level (11).
+        body.extend_from_slice(&[2, 10, 0, 9, 9, 0, 0, 0, 0x0d, 0]);
+        // IRQ 11 -> GSI 20, active low (11), edge (01).
+        body.extend_from_slice(&[2, 10, 0, 11, 20, 0, 0, 0, 0x07, 0]);
+        // An override of another bus: not ISA's.
+        body.extend_from_slice(&[2, 10, 1, 3, 30, 0, 0, 0, 0x0f, 0]);
+        // A second I/O APIC, id 1, GSIs from 24.
+        body.extend_from_slice(&[1, 12, 1, 0, 0, 0x10, 0xc0, 0xfe, 24, 0, 0, 0]);
+        let madt = table(b"APIC", &body);
+        let io = parse_madt_ioapics(&madt).unwrap();
+        assert_eq!(io.apics().len(), 2);
+        assert_eq!(io.apics()[0], IoApicEntry { id: 0, address: 0xfec0_0000, gsi_base: 0 });
+        assert_eq!(io.apics()[1], IoApicEntry { id: 1, address: 0xfec0_1000, gsi_base: 24 });
+        assert_eq!(io.overrides().len(), 3);
+        let identity = IsaRoute { gsi: 3, active_low: false, level: false, overridden: false };
+        assert_eq!(io.isa(3), identity);
+        assert_eq!(io.isa(0).gsi, 2);
+        assert!(io.isa(0).overridden && !io.isa(0).level && !io.isa(0).active_low);
+        let nine = io.isa(9);
+        assert!(nine.level && !nine.active_low && nine.gsi == 9);
+        let eleven = io.isa(11);
+        assert!(!eleven.level && eleven.active_low && eleven.gsi == 20);
+        // 24 pins each.
+        assert_eq!(io.pin_of(3, |_| 24), Some((0, 3)));
+        assert_eq!(io.pin_of(26, |_| 24), Some((1, 2)));
+        assert_eq!(io.pin_of(48, |_| 24), None);
+        let mut bad = madt.clone();
+        bad[40] ^= 1;
+        assert_eq!(parse_madt_ioapics(&bad), None);
     }
 
     #[test]

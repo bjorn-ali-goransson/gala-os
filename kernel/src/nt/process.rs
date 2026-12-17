@@ -121,8 +121,15 @@ pub struct Process {
     /// the normal base priority (thread.rs).
     pub priority_class: core::sync::atomic::AtomicU8,
     /// The console session its console output also goes to (a console
-    /// window's), inherited by the processes it creates.
-    pub console: Option<KArc<super::conhost::Session>>,
+    /// window's), inherited by the processes it creates; `console()`.
+    /// It changes while the process runs (nt::conattach: `gala console
+    /// attach` and `detach`, AllocConsole, AttachConsole, FreeConsole).
+    /// A leaf lock, held only to clone or swap the reference.
+    console: IrqMutex<Option<KArc<super::conhost::Session>>>,
+    /// It has no console at all (FreeConsole): CONIN$ and CONOUT$ do not
+    /// open, AttachConsole and AllocConsole may give it one. Without it
+    /// and without a session its console is the serial line.
+    pub console_freed: core::sync::atomic::AtomicBool,
     /// The last exception one of its threads took (a crash report when it
     /// ends the process; nt::crashreport).
     pub last_exception: IrqMutex<Option<super::crashreport::Note>>,
@@ -185,6 +192,25 @@ impl Process {
             ObjectBody::Token(t) => t.data.lock().elevated(),
             _ => false,
         }
+    }
+
+    /// Its console session now, if any.
+    pub fn console(&self) -> Option<KArc<super::conhost::Session>> {
+        self.console.lock().clone()
+    }
+
+    /// Puts it in console session `session` (None: none); the one it was
+    /// in. Only nt::conattach moves a running process.
+    pub fn set_console(
+        &self,
+        session: Option<KArc<super::conhost::Session>>,
+    ) -> Option<KArc<super::conhost::Session>> {
+        core::mem::replace(&mut *self.console.lock(), session)
+    }
+
+    /// Whether it is in console session `session` now.
+    pub fn in_console(&self, session: &super::conhost::Session) -> bool {
+        self.console.lock().as_ref().is_some_and(|c| core::ptr::eq(&**c, session))
     }
 }
 
@@ -1169,7 +1195,8 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         apc_dispatcher: core::sync::atomic::AtomicU64::new(0),
         job: IrqMutex::new(None),
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
-        console,
+        console: IrqMutex::new(console),
+        console_freed: core::sync::atomic::AtomicBool::new(false),
         last_exception: IrqMutex::new(None),
         unhandled_exception: IrqMutex::new(None),
         ui: super::winsta::Connection::new(),
@@ -1483,7 +1510,8 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
         apc_dispatcher: core::sync::atomic::AtomicU64::new(0),
         job: IrqMutex::new(None),
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
-        console: bare.console,
+        console: IrqMutex::new(bare.console),
+        console_freed: core::sync::atomic::AtomicBool::new(false),
         last_exception: IrqMutex::new(None),
         unhandled_exception: IrqMutex::new(None),
         ui: super::winsta::Connection::new(),
@@ -1585,9 +1613,12 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
     // A line the program left open ends here, before the exit lines.
     crate::console::end_program_line(process.id);
     // Its control-handler thread takes no more Ctrl+C.
-    if let Some(session) = &process.console {
+    if let Some(session) = process.console() {
         session.forget_taker(process.id);
     }
+    // A console window `gala console attach` or AllocConsole made for it
+    // closes once nothing else is in it (nt::conattach).
+    super::conattach::process_ended(process);
     // A Linux process's last output lines and how it ended, before the
     // core's line (ROADMAP LX).
     if process.personality == Personality::Linux {
@@ -2024,7 +2055,8 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         apc_dispatcher: AtomicU64::new(a.apc_dispatcher),
         job: IrqMutex::new(None),
         priority_class: AtomicU8::new(a.priority_class),
-        console: None,
+        console: IrqMutex::new(None),
+        console_freed: core::sync::atomic::AtomicBool::new(false),
         last_exception: IrqMutex::new(None),
         unhandled_exception: IrqMutex::new(None),
         ui: super::winsta::Connection::new(),

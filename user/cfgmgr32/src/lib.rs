@@ -17,8 +17,11 @@
 //! answers are honoured -- the class, the enumerator and the service --
 //! and the relation filters (eject, removal, power, bus, transport) ask
 //! for the tree's shape, which `Enum` does not record: those answer an
-//! empty list and say so in the ledger, as do CM_Get_Child and
-//! CM_Get_Sibling (ARCHITECTURE "setupapi").
+//! empty list and say so in the ledger, as do CM_Get_Child,
+//! CM_Get_Sibling and CM_Get_Parent of a device (CR_NO_SUCH_DEVNODE, the
+//! answer for a devnode with no parent, which CM_MapCrToWin32Err maps to
+//! ERROR_NOT_FOUND as pyserial's `list_ports` expects; ARCHITECTURE
+//! "setupapi").
 //!
 //! Observability: every list asked for leaves a row naming what was
 //! asked -- the class by its GUID, or the filter by name -- with the
@@ -414,6 +417,50 @@ pub extern "system" fn CM_Get_Sibling(sibling: *mut u32, dev: u32, _flags: u32) 
     }
     missing(b"cfgmgr32.dll!CM_Get_Sibling(no tree shape)", dev.into());
     CR_NO_SUCH_DEVNODE
+}
+
+/// CM_Get_Parent: the shape of the tree again (CM_Get_Child's note):
+/// a device's parent is not recorded, so every devnode answers
+/// CR_NO_SUCH_DEVNODE, the root's answer on Windows -- which
+/// CM_MapCrToWin32Err turns into ERROR_NOT_FOUND, the "no parent" that
+/// pyserial's `list_ports` walks up a USB port's devnodes until.
+#[unsafe(no_mangle)]
+pub extern "system" fn CM_Get_Parent(parent: *mut u32, dev: u32, _flags: u32) -> u32 {
+    if parent.is_null() {
+        return CR_INVALID_POINTER;
+    }
+    if dev != ROOT_DEVINST && gala_pnp::by_devinst(dev).is_none() {
+        return CR_INVALID_DEVNODE;
+    }
+    if dev != ROOT_DEVINST {
+        missing(b"cfgmgr32.dll!CM_Get_Parent(no tree shape)", dev.into());
+    }
+    CR_NO_SUCH_DEVNODE
+}
+
+/// CM_MapCrToWin32Err(CmReturnCode, DefaultErr): a CONFIGRET as the
+/// system error it stands for, DefaultErr for one with none (Microsoft
+/// documents the function but not its table; this is Wine's, recorded
+/// in THIRD_PARTY.md).
+#[unsafe(no_mangle)]
+pub extern "system" fn CM_MapCrToWin32Err(code: u32, default: u32) -> u32 {
+    match code {
+        0x00 => 0,                              // CR_SUCCESS: ERROR_SUCCESS
+        0x02 => 8,                              // CR_OUT_OF_MEMORY: ERROR_NOT_ENOUGH_MEMORY
+        0x03 => 1784,                           // CR_INVALID_POINTER: ERROR_INVALID_USER_BUFFER
+        0x04 => 1004,                           // CR_INVALID_FLAG: ERROR_INVALID_FLAGS
+        0x05 | 0x1e | 0x2f | 0x35 | 0x38 => 13, // CR_INVALID_DEVNODE, _DEVICE_ID, _MACHINENAME, _PROPERTY, _REFERENCE_STRING: ERROR_INVALID_DATA
+        0x0d | 0x25 | 0x37 => 1168, // CR_NO_SUCH_DEVNODE, _VALUE, _DEVICE_INTERFACE: ERROR_NOT_FOUND
+        0x10 => 183,                // CR_ALREADY_SUCH_DEVNODE: ERROR_ALREADY_EXISTS
+        0x1a => 122,                // CR_BUFFER_SMALL: ERROR_INSUFFICIENT_BUFFER
+        0x1c => 6,                  // CR_NO_REGISTRY_HANDLE: ERROR_INVALID_HANDLE
+        0x1d => 1015,               // CR_REGISTRY_ERROR: ERROR_REGISTRY_CORRUPT
+        0x2e => 2,                  // CR_NO_SUCH_REGISTRY_KEY: ERROR_FILE_NOT_FOUND
+        0x30..=0x32 => 1062, // CR_REMOTE_COMM_FAILURE, _MACHINE_UNAVAILABLE, _NO_CM_SERVICES: ERROR_SERVICE_NOT_ACTIVE
+        0x33 => 5,           // CR_ACCESS_DENIED: ERROR_ACCESS_DENIED
+        0x34 => 120,         // CR_CALL_NOT_IMPLEMENTED: ERROR_CALL_NOT_IMPLEMENTED
+        _ => default,
+    }
 }
 
 /// CM_Get_Device_IDW(dnDevInst, Buffer, BufferLen, ulFlags): the

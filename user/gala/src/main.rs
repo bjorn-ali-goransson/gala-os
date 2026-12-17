@@ -79,6 +79,7 @@ unsafe extern "system" {
     fn GalaSession(op: u64, session: u32, arg: u64, buffer: u64, length: u64) -> u32;
     fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> u32;
     fn GalaTasks(op: u32, arg: usize, buffer: *mut u8, length: u32, returned: *mut u32) -> u32;
+    fn GalaConsoleAttach(op: u32, pid: u32, flags: u32, out: *mut [u32; 2]) -> u32;
 }
 
 #[allow(dead_code)]
@@ -105,6 +106,7 @@ const EXIT_USAGE: u32 = 1;
 const EXIT_NOT_FOUND: u32 = 2;
 const EXIT_NOT_SUPPORTED: u32 = 3;
 const EXIT_FAILED: u32 = 4;
+const EXIT_NEEDS_ADMIN: u32 = 6;
 
 // GalaDesktopAction (kernel/src/nt/action.rs).
 const REQUEST_VERSION: u32 = 1;
@@ -125,6 +127,10 @@ const ACTION_TRAY: u32 = 12;
 const ACTION_TRAY_CLICK: u32 = 13;
 const ACTION_LINUX_PROGRESS: u32 = 14;
 const ACTION_INSTALL_PROGRESS: u32 = 15;
+const ACTION_KIOSK: u32 = 21;
+const KIOSK_STATE: i32 = 0;
+const KIOSK_SET: i32 = 1;
+const KIOSK_OFF: i32 = 2;
 /// A notification-area icon's entry (kernel/src/nt/action.rs TRAY_ENTRY).
 const TRAY_ENTRY: usize = 44 + 2 * 128;
 const MAX_TRAY: usize = 64;
@@ -1283,6 +1289,154 @@ fn attach(a: &Args, p: &Parsed) -> u32 {
     }
 }
 
+const STATUS_INVALID_DEVICE_STATE: u32 = 0xc000_0184;
+
+/// GalaConsoleAttach's operations (kernel/src/nt/conattach_calls.rs).
+const CONSOLE_ATTACH: u32 = 3;
+const CONSOLE_DETACH: u32 = 4;
+const STATUS_INVALID_CID: u32 = 0xc000_000b;
+
+/// `gala console attach <pid> [--children]` and `gala console detach
+/// <pid>` (ROADMAP CA, kernel/src/nt/conattach.rs): a console window for
+/// a running process, or its leaving one. The kernel logs each move
+/// (`console:` lines, `console attach` / `console detach` events).
+fn console_move(a: &Args, p: &Parsed, op: u32) -> u32 {
+    let attach = op == CONSOLE_ATTACH;
+    let Some(pid) = p.at("pid").and_then(|i| number(a.get(i))).and_then(|n| u32::try_from(n).ok())
+    else {
+        return fail(
+            EXIT_USAGE,
+            &[if attach {
+                "attach which process? (gala console attach <pid>)"
+            } else {
+                "detach which process? (gala console detach <pid>)"
+            }],
+        );
+    };
+    let flags = u32::from(attach && p.has("children"));
+    let mut out = [0u32; 2];
+    // SAFETY: our output.
+    let status = unsafe { GalaConsoleAttach(op, pid, flags, &mut out) };
+    let mut name = Line::new();
+    name.s("process ").dec(i64::from(pid));
+    let name = core::str::from_utf8(&name.b[..name.n]).unwrap_or("the process");
+    match status {
+        STATUS_SUCCESS if attach => {
+            Line::new()
+                .s(name)
+                .s(" is in console ")
+                .dec(i64::from(out[0]))
+                .s(" (its window: conhost.exe, pid ")
+                .dec(i64::from(out[1]))
+                .s(")")
+                .print();
+            0
+        }
+        STATUS_SUCCESS => {
+            Line::new().s(name).s(" left console ").dec(i64::from(out[0])).print();
+            0
+        }
+        STATUS_INVALID_CID => fail(EXIT_NOT_FOUND, &["there is no ", name]),
+        STATUS_NOT_FOUND => fail(EXIT_NOT_FOUND, &[name, " is in no console window"]),
+        STATUS_INVALID_DEVICE_STATE => {
+            fail(EXIT_FAILED, &[name, " is in a console window already"])
+        }
+        STATUS_ACCESS_DENIED => {
+            fail(EXIT_FAILED, &["access denied: ", name, " runs at a higher integrity level"])
+        }
+        STATUS_NOT_SUPPORTED => fail(EXIT_NOT_SUPPORTED, &["no screen here for a console window"]),
+        STATUS_OBJECT_NAME_NOT_FOUND => {
+            fail(EXIT_NOT_SUPPORTED, &["no conhost.exe here to draw a console window"])
+        }
+        _ => status_error(status, if attach { "attached" } else { "detached" }),
+    }
+}
+
+/// `gala kiosk [--watchdog <s>] [<program> [arguments]]`: kiosk mode
+/// with that program (nt::kiosk, ACTION_KIOSK), or its state.
+fn kiosk(a: &Args, p: &Parsed) -> u32 {
+    let Some(first) = p.at("program") else {
+        let mut b = [0u8; 1024];
+        let (status, got) = request(ACTION_KIOSK, 0, [KIOSK_STATE, 0, 0, 0], &[], &mut b);
+        if status != STATUS_SUCCESS {
+            return status_error(status, "read");
+        }
+        out("kiosk mode: ");
+        write_to(-11i32 as u32, &b[..got.min(b.len())]);
+        out("\r\n");
+        return 0;
+    };
+    let watchdog = match p.at("watchdog") {
+        None => -1,
+        Some(i) => match number(a.get(i)).and_then(|n| i32::try_from(n).ok()) {
+            Some(s) if s >= 0 => s,
+            _ => return fail(EXIT_USAGE, &["--watchdog is a number of seconds"]),
+        },
+    };
+    // The program and its arguments, quoted again where they have spaces.
+    let mut text = [0u16; MAX_TEXT];
+    let mut n = 0;
+    for i in first..a.count {
+        let arg = a.get(i);
+        let quote = arg.contains(&32) || arg.is_empty();
+        let parts: [&[u16]; 4] = [
+            if i > first { &[32] } else { &[] },
+            if quote { &[34] } else { &[] },
+            arg,
+            if quote { &[34] } else { &[] },
+        ];
+        for p in parts {
+            for &c in p {
+                if n < text.len() {
+                    text[n] = c;
+                    n += 1;
+                }
+            }
+        }
+    }
+    let (status, _) = request(ACTION_KIOSK, 0, [KIOSK_SET, watchdog, 0, 0], &text[..n], &mut []);
+    match status {
+        STATUS_SUCCESS => {
+            Line::new().s("kiosk mode: ").w(a.get(first)).s(", now and at every boot").print();
+            0
+        }
+        STATUS_OBJECT_NAME_NOT_FOUND => {
+            let mut l = Line::new();
+            l.s("no program \"").w(a.get(first)).s("\"");
+            fail(EXIT_NOT_FOUND, &[core::str::from_utf8(&l.b[..l.n]).unwrap_or("")])
+        }
+        STATUS_PRIVILEGE_NOT_HELD => fail(
+            EXIT_NEEDS_ADMIN,
+            &["kiosk mode needs an administrator (over SSH, or an elevated prompt)"],
+        ),
+        STATUS_INVALID_DEVICE_STATE => {
+            fail(EXIT_FAILED, &["kiosk mode is on already (gala kiosk off first)"])
+        }
+        STATUS_INVALID_PARAMETER => fail(
+            EXIT_USAGE,
+            &["the watchdog is 0 (off) or 5 to 3600 seconds, the program and arguments ASCII"],
+        ),
+        _ => status_error(status, "set"),
+    }
+}
+
+/// `gala kiosk off`: the shell comes back (an administrator only).
+fn kiosk_off() -> u32 {
+    let (status, _) = request(ACTION_KIOSK, 0, [KIOSK_OFF, 0, 0, 0], &[], &mut []);
+    match status {
+        STATUS_SUCCESS => {
+            out("kiosk mode left: the shell is back (the program keeps running)\r\n");
+            0
+        }
+        STATUS_NOT_FOUND => fail(EXIT_NOT_FOUND, &["kiosk mode is off"]),
+        STATUS_PRIVILEGE_NOT_HELD => fail(
+            EXIT_NEEDS_ADMIN,
+            &["leaving kiosk mode needs an administrator (over SSH, or an elevated prompt)"],
+        ),
+        _ => status_error(status, "left"),
+    }
+}
+
 /// `gala help [<command>]`.
 fn help(a: &Args, p: &Parsed) -> u32 {
     let Some((from, to)) = p.span("command") else {
@@ -1379,6 +1533,8 @@ fn run_args(a: &Args) -> u32 {
         Id::Stats => stats(p.has("copy")),
         Id::Kill => kill(a, &p),
         Id::Attach => attach(a, &p),
+        Id::ConsoleAttach => console_move(a, &p, CONSOLE_ATTACH),
+        Id::ConsoleDetach => console_move(a, &p, CONSOLE_DETACH),
         Id::Install | Id::Search | Id::List | Id::Upgrade | Id::Uninstall => pkg::run(a),
         Id::LinuxInstall => {
             let name = alloc::string::String::from_utf16_lossy(text("name"));
@@ -1387,6 +1543,8 @@ fn run_args(a: &Args) -> u32 {
         }
         Id::Gaps | Id::GapsShow | Id::GapsRm => gaps::run(a),
         Id::Setup => setup::run(a),
+        Id::Kiosk => kiosk(a, &p),
+        Id::KioskOff => kiosk_off(),
         Id::Mcp => mcp(),
     }
 }

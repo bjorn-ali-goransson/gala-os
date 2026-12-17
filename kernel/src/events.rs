@@ -95,9 +95,22 @@ pub enum Category {
     /// break, a full input queue) and modem line changes; the port and
     /// the process.
     Serial = 4194304,
+    /// Kiosk mode (nt::kiosk): entered and left (and who left), each
+    /// start of its program, its end (exit status or exception), each
+    /// restart and its delay, the watchdog ending a program that stopped
+    /// answering, and each system key combination held back.
+    Kiosk = 8388608,
+    /// Sound (crate::sound, nt::sound): each stream opened (its format
+    /// and period), started, stopped and closed (with its position), an
+    /// underrun (the device starved), a capture overrun (frames dropped),
+    /// the device's XRUN and jack events, a failed request, a device
+    /// reset; the stream and the process.
+    Sound = 16777216,
 }
 
-const NAMES: [(&str, u32); 23] = [
+const NAMES: [(&str, u32); 25] = [
+    ("sound", Category::Sound as u32),
+    ("kiosk", Category::Kiosk as u32),
     ("serial", Category::Serial as u32),
     ("firmware", Category::Firmware as u32),
     ("setup", Category::Setup as u32),

@@ -10,7 +10,7 @@
 use core::fmt;
 
 use super::uart::{self, LineControl};
-use crate::nt::platform;
+use crate::nt::platform::{self, UartIrq};
 use crate::nt::status::NtStatus;
 use crate::usb::serial::{self as usb, Failure, Model};
 
@@ -46,6 +46,20 @@ pub trait Transport {
     fn send(&mut self, data: &[u8]) -> Result<usize, NtStatus>;
     /// Whether everything sent has left.
     fn idle(&mut self) -> Result<bool, NtStatus>;
+    /// Whether what was sent has been taken from the transmitter's
+    /// buffer (EV_TXEMPTY: a UART's transmit FIFO empty, which is when it
+    /// interrupts; the last byte may still be in its shift register).
+    fn tx_empty(&mut self) -> Result<bool, NtStatus> {
+        self.idle()
+    }
+    /// Whether its bytes in and out are signaled by an interrupt (a
+    /// UART's), not found by the `serial` thread's poll (a USB
+    /// adapter's, until the xHCI has its interrupter).
+    fn interrupt_driven(&self) -> bool {
+        false
+    }
+    /// Turns its interrupts on (at an open) or off (at the close).
+    fn interrupts(&mut self, _on: bool) {}
     /// Drops what was received and not yet taken, and what waits to be
     /// sent, where it holds such.
     fn purge(&mut self, rx: bool, tx: bool) -> Result<(), NtStatus>;
@@ -84,12 +98,39 @@ const STOP_1_2: u16 = 0x0005;
 /// PARITY_NONE, ODD, EVEN, MARK, SPACE.
 const PARITY_ALL: u16 = 0x1f00;
 
-/// A 16550 at I/O `base` (the platform's UART `hw`).
+/// A 16550 at I/O `base` (the platform's UART `hw`), its ISA interrupt
+/// `irq` routed as `routed` says.
 pub struct Uart {
     pub hw: usize,
     pub base: u16,
     pub irq: u8,
+    pub routed: UartIrq,
+    /// Its interrupts are on (the port is open): MCR's OUT2, which gates
+    /// a PC UART's interrupt line, is set with every MCR write.
+    irq_on: bool,
+    /// The modem control register as last set (without OUT2).
+    mcr: u8,
 }
+
+/// What a 16550's interrupt identification register (IIR, read at
+/// FCR's offset) says is pending, highest priority first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cause {
+    /// A line error or break (LSR's error bits).
+    Line,
+    /// Received data at the FIFO's trigger level, or bytes left in it
+    /// for four characters' time (the character timeout).
+    Received,
+    /// The transmit FIFO is empty.
+    Transmit,
+    /// CTS, DSR, RI or DCD changed (MSR's delta bits).
+    Modem,
+}
+
+/// IER: received data, transmit FIFO empty, line status, modem status.
+const IER_ALL: u8 = 0x0f;
+/// MCR: OUT2, which connects a PC UART's interrupt output to its IRQ line.
+pub const MCR_OUT2: u8 = 0x08;
 
 impl Uart {
     fn rd(&self, reg: u8) -> u8 {
@@ -100,6 +141,11 @@ impl Uart {
         platform::uart_write(self.hw, reg, value)
     }
 
+    /// A UART at port `hw`, its interrupt routed.
+    pub fn new(hw: usize, base: u16, irq: u8, routed: UartIrq) -> Uart {
+        Uart { hw, base, irq, routed, irq_on: false, mcr: 0 }
+    }
+
     /// At boot: interrupts off, FIFOs on, the output lines off.
     pub fn init(&mut self, baud: u32, line: LineControl) -> Result<(), NtStatus> {
         self.wr(uart::IER, 0);
@@ -107,6 +153,31 @@ impl Uart {
         self.wr(uart::FCR, uart::FCR_ON);
         self.wr(uart::MCR, 0);
         Ok(())
+    }
+
+    /// What the UART's interrupt is for now, None when nothing is
+    /// pending (IIR bit 0 set). Reading IIR clears a transmit-empty
+    /// cause; the others clear when their register is read (LSR, the
+    /// data, MSR).
+    pub fn cause(&self) -> Option<Cause> {
+        let iir = self.rd(uart::IIR);
+        if iir & 1 != 0 {
+            return None;
+        }
+        Some(match (iir >> 1) & 7 {
+            0b011 => Cause::Line,
+            0b010 | 0b110 => Cause::Received,
+            0b001 => Cause::Transmit,
+            _ => Cause::Modem,
+        })
+    }
+
+    /// Drops the interrupt line and raises it again (IER off, then on):
+    /// an edge-triggered line that a cause still held high gets a new
+    /// edge, so a cause left over is interrupted for again.
+    pub fn retrigger(&self) {
+        self.wr(uart::IER, 0);
+        self.wr(uart::IER, IER_ALL);
     }
 }
 
@@ -116,7 +187,16 @@ impl Transport for Uart {
     }
 
     fn describe(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a 16550 at I/O {:#x}, IRQ {} not routed (polled)", self.base, self.irq)
+        let r = self.routed;
+        write!(
+            f,
+            "a 16550 at I/O {:#x}, IRQ {} (GSI {}, vector {:#x}, {})",
+            self.base,
+            self.irq,
+            r.gsi,
+            r.vector,
+            if r.level { "level" } else { "edge" }
+        )
     }
 
     fn check(&self, baud: u32, line: LineControl) -> Result<(), NtStatus> {
@@ -137,12 +217,34 @@ impl Transport for Uart {
     }
 
     fn set_mcr(&mut self, mcr: u8) -> Result<(), NtStatus> {
-        self.wr(uart::MCR, mcr);
+        self.mcr = mcr;
+        self.wr(uart::MCR, mcr | if self.irq_on { MCR_OUT2 } else { 0 });
         Ok(())
     }
 
     fn settable_mcr(&self) -> u8 {
         uart::MCR_SETTABLE
+    }
+
+    fn interrupt_driven(&self) -> bool {
+        true
+    }
+
+    /// On: the I/O APIC's entry unmasked first (an edge while it is
+    /// masked is lost, and the UART raises its line at once for an empty
+    /// transmit FIFO), then OUT2, then IER. Off: the other way round.
+    fn interrupts(&mut self, on: bool) {
+        if on {
+            platform::uart_irq_enable(self.hw, true);
+            self.irq_on = true;
+            self.wr(uart::MCR, self.mcr | MCR_OUT2);
+            self.wr(uart::IER, IER_ALL);
+        } else {
+            self.wr(uart::IER, 0);
+            self.irq_on = false;
+            self.wr(uart::MCR, self.mcr);
+            platform::uart_irq_enable(self.hw, false);
+        }
     }
 
     fn reset(&mut self) {
@@ -189,6 +291,10 @@ impl Transport for Uart {
 
     fn idle(&mut self) -> Result<bool, NtStatus> {
         Ok(self.rd(uart::LSR) & uart::LSR_IDLE != 0)
+    }
+
+    fn tx_empty(&mut self) -> Result<bool, NtStatus> {
+        Ok(self.rd(uart::LSR) & uart::LSR_THR_EMPTY != 0)
     }
 
     fn purge(&mut self, rx: bool, tx: bool) -> Result<(), NtStatus> {

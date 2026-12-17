@@ -143,6 +143,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "audioses"
+version = "0.1.0"
+dependencies = [
+ "gala_audio",
+ "gala_heap",
+ "gala_lock",
+ "ntrt",
+]
+
+[[package]]
 name = "authz"
 version = "0.1.0"
 dependencies = [
@@ -412,6 +429,10 @@ version = "0.1.0"
 
 [[package]]
 name = "conpty_test"
+version = "0.1.0"
+
+[[package]]
+name = "console_attach_test"
 version = "0.1.0"
 
 [[package]]
@@ -995,6 +1016,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gala_audio"
+version = "0.1.0"
+
+[[package]]
 name = "gala_cli_test"
 version = "0.1.0"
 
@@ -1419,6 +1444,8 @@ dependencies = [
  "libc",
  "lx_abi",
  "noto-sans-mono-bitmap",
+ "sha1",
+ "sha2",
  "smoltcp",
  "spin 0.12.3",
  "wl_abi",
@@ -1503,6 +1530,10 @@ version = "0.1.0"
 dependencies = [
  "ntrt",
 ]
+
+[[package]]
+name = "kiosk_test"
+version = "0.1.0"
 
 [[package]]
 name = "knownfolder_test"
@@ -1708,6 +1739,15 @@ version = "0.1.0"
 dependencies = [
  "gala_heap",
  "gala_lock",
+ "ntrt",
+]
+
+[[package]]
+name = "mmdevapi"
+version = "0.1.0"
+dependencies = [
+ "gala_audio",
+ "gala_heap",
  "ntrt",
 ]
 
@@ -2836,6 +2876,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sound_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "spi_test"
 version = "0.1.0"
 dependencies = [
@@ -3179,6 +3226,10 @@ version = "0.1.0"
 
 [[package]]
 name = "token_test"
+version = "0.1.0"
+
+[[package]]
+name = "touch_test"
 version = "0.1.0"
 
 [[package]]

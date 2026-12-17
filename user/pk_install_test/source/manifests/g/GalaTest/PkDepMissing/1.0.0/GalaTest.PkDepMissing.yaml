@@ -13,7 +13,7 @@ Installers:
   - RelativeFilePath: pkdepmissing-1.0.0\pkdepmissing.exe
     PortableCommandAlias: pkdepmissing
   InstallerUrl: https://packages.gala.invalid/pkdepmissing-1.0.0.zip
-  InstallerSha256: 2A153BEBEBB3E22803C85B070100B436B5DE34F7A0892D25283FC4E0F674C9FB
+  InstallerSha256: 583C5B0A73A1108DF6E174DE823CFAEE3AF93DB0E75CB199E800FAC594576070
   Dependencies:
     PackageDependencies:
     - PackageIdentifier: GalaTest.NoSuchLib

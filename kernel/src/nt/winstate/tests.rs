@@ -19,7 +19,7 @@ fn state() -> State<()> {
 }
 
 fn messages(s: &mut State<()>, owner: u64) -> Vec<(u32, u32, u64, u64)> {
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     let n = s.take_input(owner, &mut out);
     out[..n].iter().map(|e| (e.window, e.message, e.wparam, e.lparam)).collect()
 }
@@ -300,7 +300,7 @@ fn input_left_untaken_for_five_seconds_is_not_responding() {
     assert!(!s.not_responding(2, t1 + 60 * HUNG_NS));
     // A program that takes part of its input waits from then on.
     s.send(a, 0x201, 1, 0);
-    let mut one = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 1];
+    let mut one = [InputEvent::NONE; 1];
     s.send(a, 0x202, 0, 0);
     s.take_input(1, &mut one);
     let t2 = crate::nt::platform::monotonic_ns();
@@ -321,9 +321,55 @@ fn input_since_is_when_the_oldest_untaken_input_came() {
     s.send(a, WM_KEYUP, 0x41, 0);
     // More input does not move it: the oldest still waits.
     assert_eq!(s.input_since(1), Some(since));
-    let none = InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 };
+    let none = InputEvent::NONE;
     let mut out = [none; 4];
     assert_eq!(s.take_input(1, &mut out), 2);
     // All taken: nothing waits.
     assert_eq!(s.input_since(1), None);
+}
+
+#[test]
+fn kiosk_mode_maximizes_the_program_over_the_whole_screen_and_keeps_it_so() {
+    let mut s = state();
+    s.kiosk = Some(5);
+    assert_eq!(s.work(), (1280, 800));
+    let a = s.create(5, 100, 100, 400, 300, &title("Kiosk"), 0).unwrap();
+    let other = s.create(6, 10, 10, 200, 100, &title("Other"), 0).unwrap();
+    let popup = s.create(5, 0, 0, 50, 50, &[], STYLE_POPUP).unwrap();
+    s.show(popup, 5, true).unwrap();
+    s.show(a, 5, true).unwrap();
+    s.show(other, 6, true).unwrap();
+    // The program's framed window is told to maximize; its popup and
+    // another program's window are not.
+    assert_eq!(messages(&mut s, 5), [(a, WM_SYSCOMMAND, SC_MAXIMIZE, 0)]);
+    assert!(messages(&mut s, 6).is_empty());
+    // Its program places it over the whole screen (no taskbar): maximized.
+    s.place(a, 5, 0, 0, 1280, 800).unwrap();
+    assert!(s.window(a).unwrap().maximized);
+    // Nothing is minimized; the program's window is not restored,
+    // snapped, placed or dragged.
+    for action in [
+        Action::Minimize,
+        Action::Restore,
+        Action::Snap(SnapTo::Left),
+        Action::Snap(SnapTo::Down),
+        Action::Place { x: 0, y: 0, w: 300, h: 200 },
+    ] {
+        assert_eq!(s.act(a, action).err(), Some(NtStatus::ACCESS_DENIED), "{action:?}");
+    }
+    assert_eq!(s.act(other, Action::Minimize).err(), Some(NtStatus::ACCESS_DENIED));
+    s.move_to(a, 50, 50);
+    assert_eq!((s.window(a).unwrap().x, s.window(a).unwrap().y), (0, 0));
+    // Activating and closing still work.
+    s.act(a, Action::Activate).unwrap();
+    s.act(a, Action::Close).unwrap();
+    assert_eq!(messages(&mut s, 5), [(a, WM_SYSCOMMAND, SC_CLOSE, 0)]);
+    // Between runs (pid 0) no window is held; out of kiosk mode the
+    // taskbar's rows are back and the window may be restored.
+    s.kiosk = Some(0);
+    assert!(!s.kiosk_held(a));
+    s.kiosk = None;
+    assert_eq!(s.work(), (1280, 800 - i64::from(TASKBAR)));
+    s.act(a, Action::Restore).unwrap();
+    assert_eq!(messages(&mut s, 5), [(a, WM_SYSCOMMAND, SC_RESTORE, 0)]);
 }

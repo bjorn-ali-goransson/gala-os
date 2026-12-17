@@ -34,6 +34,7 @@ mod monitor;
 // PNG-compressed icons: gdiplus's decoder, one source for both DLLs.
 #[path = "../../gdiplus/src/png.rs"]
 mod png;
+mod pointer;
 mod power;
 mod rect;
 mod scroll;

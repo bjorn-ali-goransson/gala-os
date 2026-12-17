@@ -26,6 +26,18 @@
 //!   pass-phrase.
 //! - `none` (scenario wifi_none, no `wlan=`): no wireless adapter, exit
 //!   code 2.
+//! - `trial` (scenario wifi_trial): `gala wifi connect --trial`, the
+//!   change of network made from afar. From gala-wpa2 (autoconfig's): a
+//!   trial of gala-wpa3 with a wrong pass-phrase fails SAE (the PSK
+//!   mismatch, "wrong password") and is back on gala-wpa2, the profile it
+//!   saved gone again; a trial of gala-open (an isolated guest network)
+//!   that must reach 10.0.2.2 probes it in vain for its two seconds and
+//!   rolls back to gala-wpa2 (exit code 4); a trial of gala-wpa3 with the
+//!   right pass-phrase reaches the network's gateway and is kept.
+//!   Usage errors: a trial of no seconds, an endpoint that is not an
+//!   IPv4 address, an endpoint without a trial. gala's own command (no
+//!   Windows run to compare with); every outcome checked through
+//!   wlanapi's current connection.
 //! - `ui` (scenario wifi_ui, UEFI: shasha's screen): the program watches
 //!   wlanapi's ACM notifications while xtask clicks the network icon
 //!   and drives the flyout from the keyboard (WIFI_UI_SCREEN): gala-wpa3
@@ -361,7 +373,7 @@ impl Checks {
 
 /// The pass-phrases this program types: none may be in an output.
 const PASSPHRASES: &[&[u8]] =
-    &[b"gala-wpa3-passphrase", b"wrong-passphrase-1", b"wrong-passphrase-2"];
+    &[b"gala-wpa3-passphrase", b"wrong-passphrase-1", b"wrong-passphrase-2", b"wrong-passphrase-3"];
 
 const EXIT_USAGE: u32 = 1;
 const EXIT_NOT_FOUND: u32 = 2;
@@ -551,6 +563,75 @@ fn none() -> Result<(), u32> {
     Ok(())
 }
 
+// ---- Trial connections -------------------------------------------------
+
+fn trial() -> Result<(), u32> {
+    let c = Checks(core::cell::Cell::new(0));
+    let Some(w) = Wlan::open() else {
+        out(b"wifi_test: wlanapi found no interface (is wlan=sim on the command line?)\r\n");
+        return Err(0xff);
+    };
+    c.ok(connected_to(&w, b"gala-wpa2"), 1)?;
+    // Usage.
+    c.run("wifi connect gala-open --trial 0", b"", EXIT_USAGE, b"--trial is a number of seconds")?;
+    c.run(
+        "wifi connect gala-open --trial soon",
+        b"",
+        EXIT_USAGE,
+        b"--trial is a number of seconds",
+    )?;
+    c.run(
+        "wifi connect gala-open --trial 5 --endpoint 10.0.2",
+        b"",
+        EXIT_USAGE,
+        b"--endpoint is an IPv4 address",
+    )?;
+    c.run("wifi connect gala-open --endpoint 10.0.2.2", b"", EXIT_USAGE, b"for a --trial connect")?;
+    c.ok(connected_to(&w, b"gala-wpa2"), 2)?;
+
+    // A wrong pass-phrase: SAE fails, back on gala-wpa2, no profile kept.
+    let o = c.run(
+        "wifi connect gala-wpa3 --password wrong-passphrase-3 --trial 5",
+        b"",
+        EXIT_FAILED,
+        b"couldn't connect to gala-wpa3: wrong password; back on gala-wpa2",
+    )?;
+    c.ok(o.has(b"trial: gala-wpa3 for 5 s: kept if the network's gateway answers"), 3)?;
+    c.ok(connected_to(&w, b"gala-wpa2"), 4)?;
+    let o = c.run("wifi scan", b"", 0, b"gala-wpa3")?;
+    c.ok(!o.line(b"gala-wpa3 ").is_some_and(|l| contains(l, b"saved")), 5)?;
+
+    // An isolated network that cannot reach the endpoint: rolled back.
+    let o = c.run(
+        "wifi connect gala-open --trial 2 --endpoint 10.0.2.2",
+        b"",
+        EXIT_FAILED,
+        b"10.0.2.2 did not answer over gala-open in 2 s",
+    )?;
+    c.ok(o.has(b"trial: probe 1: no answer from 10.0.2.2"), 6)?;
+    c.ok(o.has(b"back on gala-wpa2"), 7)?;
+    c.ok(connected_to(&w, b"gala-wpa2"), 8)?;
+    let o = c.run("wifi scan", b"", 0, b"gala-open")?;
+    c.ok(!o.line(b"gala-open ").is_some_and(|l| contains(l, b"saved")), 9)?;
+
+    // The right pass-phrase: the gateway answers, kept.
+    c.run(
+        "wifi connect gala-wpa3 --password-stdin --trial 5",
+        b"gala-wpa3-passphrase\r\n",
+        0,
+        b"kept gala-wpa3: the network's gateway answered after",
+    )?;
+    c.ok(connected_to(&w, b"gala-wpa3"), 10)?;
+    let o = c.run("wifi scan", b"", 0, b"gala-wpa3")?;
+    c.line(&o, b"gala-wpa3 ", b"connected, saved")?;
+    // Back to how the machine was.
+    c.run("wifi connect gala-wpa2", b"", 0, b"connected to gala-wpa2")?;
+    c.run("wifi forget gala-wpa3", b"", 0, b"forgot gala-wpa3")?;
+    // SAFETY: our handle.
+    unsafe { WlanCloseHandle(w.h, core::ptr::null_mut()) };
+    Ok(())
+}
+
 // ---- The flyout -------------------------------------------------------
 
 /// The ACM notifications seen: (code, reason) for each, in order.
@@ -707,6 +788,8 @@ pub extern "C" fn mainCRTStartup() -> ! {
         none()
     } else if mode.starts_with(b"ui\0") {
         ui()
+    } else if mode.starts_with(b"trial\0") {
+        trial()
     } else {
         cli()
     };

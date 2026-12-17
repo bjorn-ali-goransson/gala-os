@@ -34,6 +34,7 @@ pub mod linux;
 mod paint;
 pub mod pkg;
 mod present;
+pub mod touch;
 pub mod tray;
 pub mod wifi;
 
@@ -730,6 +731,8 @@ pub struct Desktop {
     /// bit 1 right).
     pointer: (i64, i64),
     buttons: u8,
+    /// The touch contacts down (`touch`).
+    touches: touch::Touches,
     /// Buttons whose press ended a popup grab: their release goes
     /// nowhere either.
     swallowed: u8,
@@ -803,6 +806,11 @@ pub struct Desktop {
     typing: Typing,
     /// The network icon and flyout (`wifi`).
     wifi: wifi::Wifi,
+    /// The system key combination kiosk mode last held back (`kiosk_key`)
+    /// for the free functions to log (a `Desktop` method must not), and
+    /// how many it held back.
+    held_back: Option<&'static str>,
+    pub held_back_count: u64,
 }
 
 /// Where typed text goes on a desktop: what decides whether a touch
@@ -849,6 +857,7 @@ impl Desktop {
             programs: Vec::new(),
             pointer: (0, 0),
             buttons: 0,
+            touches: touch::Touches::NEW,
             swallowed: 0,
             hover: Hit::Nothing,
             pressed: Hit::Nothing,
@@ -882,6 +891,8 @@ impl Desktop {
             session: 0,
             typing: Typing::Nothing,
             wifi: wifi::Wifi::new(),
+            held_back: None,
+            held_back_count: 0,
         }
     }
 
@@ -1237,6 +1248,17 @@ impl Desktop {
             self.refresh();
             return;
         }
+        if self.s.kiosk.is_some() {
+            if let Some(name) = self.kiosk_key(vk, down) {
+                if down {
+                    self.held_back = Some(name);
+                    self.held_back_count += 1;
+                }
+                return;
+            }
+            self.s.key_to_active(vk, scan, extended, down, self.alt);
+            return;
+        }
         // Ctrl+Shift+Esc: Task Manager, whatever has the focus (no program
         // sees the Esc).
         if vk == 0x1b && self.ctrl && self.shift {
@@ -1346,6 +1368,63 @@ impl Desktop {
         }
     }
 
+    /// Kiosk mode: the system key combination `vk` makes with the keys
+    /// held, if it is one kiosk mode holds back (as Assigned Access: the
+    /// Windows key and all it starts, Ctrl+Esc, Ctrl+Shift+Esc, Alt+Tab,
+    /// Alt+Esc, Alt+F4, Alt+Space); no program sees it.
+    fn kiosk_key(&mut self, vk: u8, down: bool) -> Option<&'static str> {
+        if vk == 0x5b || vk == 0x5c {
+            self.win_key = down;
+            self.win_used = false;
+            return Some("Windows key");
+        }
+        if self.win_key {
+            return Some("Windows key combination");
+        }
+        match vk {
+            0x1b if self.ctrl && self.shift => Some("Ctrl+Shift+Esc"),
+            0x1b if self.ctrl => Some("Ctrl+Esc"),
+            0x09 if self.alt => Some("Alt+Tab"),
+            0x1b if self.alt => Some("Alt+Esc"),
+            0x73 if self.alt => Some("Alt+F4"),
+            0x20 if self.alt => Some("Alt+Space"),
+            _ => None,
+        }
+    }
+
+    /// The key combination kiosk mode held back last (`kiosk_key`), for
+    /// the log.
+    pub fn take_held_back(&mut self) -> Option<&'static str> {
+        self.held_back.take()
+    }
+
+    /// Kiosk mode starts (`Some(pid)`: the program's process, 0 while
+    /// none runs), follows a new run of its program, or ends (None): the
+    /// taskbar goes or comes back, the start menu and the taskbar's
+    /// context menu close, and the whole screen is drawn again. The
+    /// program's shown framed windows are maximized (to the new work
+    /// area).
+    pub fn set_kiosk(&mut self, kiosk: Option<u64>) {
+        let was = self.s.kiosk;
+        self.s.kiosk = kiosk;
+        if was.is_some() != kiosk.is_some() {
+            self.close_menu();
+            self.bar_menu = None;
+            self.card_dirty = true;
+            self.taskbar_dirty = true;
+            self.win_key = false;
+            let (w, h) = self.s.screen;
+            self.s.add_damage(Rect { x: 0, y: 0, w, h });
+        }
+        let ids: Vec<u32> = self.s.visible_windows();
+        for id in ids {
+            if self.s.kiosk_held(id) && !self.s.window(id).is_some_and(|w| w.maximized) {
+                self.s.send(id, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+            }
+        }
+        self.refresh();
+    }
+
     /// The wheel turned `notches` (positive away from the user): a
     /// WM_MOUSEWHEEL to the window under the pointer (Windows' "scroll
     /// inactive windows when hovering"), else to the capture or the active
@@ -1373,7 +1452,7 @@ impl Desktop {
     // ---- The shell's layout --------------------------------------------
 
     fn taskbar_rect(&self) -> Rect {
-        let h = i64::from(TASKBAR);
+        let h = i64::from(self.s.taskbar_rows());
         Rect { x: 0, y: self.s.screen.1 - h, w: self.s.screen.0, h }
     }
 
@@ -2035,6 +2114,10 @@ impl Desktop {
         }
         if edges == 0 || edges & !0xf != 0 {
             return Err(NtStatus::INVALID_PARAMETER);
+        }
+        // Kiosk mode keeps the program's window covering the screen.
+        if self.s.kiosk_held(id) {
+            return Err(NtStatus::ACCESS_DENIED);
         }
         self.s.raise(id);
         self.s.activate(Some(id));
@@ -3626,6 +3709,11 @@ impl Shell {
         (d.s.windows.len(), d.s.live, d.presenter.kind(), d.bare)
     }
 
+    /// The touch contacts down on this desktop (the state dump).
+    pub fn touches(&self) -> touch::Touches {
+        self.d.lock().touches()
+    }
+
     /// The last mouse buttons and keys the desktop delivered, oldest
     /// first, and how many inputs the full queue dropped (the state
     /// dump's lines).
@@ -4376,6 +4464,58 @@ pub fn pointer_event(dx: i64, dy: i64, buttons: u8) -> Option<(u32, Launch)> {
     let desk = console()?;
     pointer_on(&desk.shell, buttons, |d| d.pointer(dx, dy, buttons))
         .map(|p| (desk.shell.session, p))
+}
+
+/// An absolute pointer (a tablet) at (x, y), each 0..=65535 over the
+/// screen, with `buttons` held, to the desktop the console shows (as
+/// `pointer_event`).
+pub fn pointer_abs(x: u16, y: u16, buttons: u8) -> Option<(u32, Launch)> {
+    let desk = console()?;
+    pointer_on(&desk.shell, buttons, |d| {
+        let (x, y) = d.to_screen(x, y);
+        d.pointer_at(x, y, buttons)
+    })
+    .map(|p| (desk.shell.session, p))
+}
+
+/// A touch screen's contact `id` went down, moved or lifted at (x, y),
+/// each 0..=65535 over the screen, on the desktop the console shows
+/// (`touch`). Returns what its start menu asked to start, as
+/// `pointer_event`.
+pub fn touch_event(
+    id: u32,
+    x: u16,
+    y: u16,
+    phase: crate::usb::hid::Phase,
+) -> Option<(u32, Launch)> {
+    let desk = console()?;
+    let opens = u8::from(phase == crate::usb::hid::Phase::Down);
+    let mut first = None;
+    let launch = pointer_on(&desk.shell, opens, |d| {
+        let (x, y) = d.to_screen(x, y);
+        let before = d.touches().downs;
+        let damage = d.touch(id, x, y, phase);
+        let t = d.touches();
+        if before == 0 && t.downs == 1 {
+            first = t.down.iter().flatten().find(|c| c.contact == id).copied();
+        }
+        damage
+    });
+    // The first contact down since boot, and where it went: what a touch
+    // that reached nothing is read against (each contact's down and lift
+    // are `events=window`'s `touch`).
+    if let Some(c) = first {
+        crate::info!(
+            "desktop: first touch: contact {} down at ({}, {}) as pointer {}{}, to {:?}",
+            c.contact,
+            c.at.0,
+            c.at.1,
+            c.pointer,
+            if c.primary { " (primary)" } else { "" },
+            c.target
+        );
+    }
+    launch.map(|p| (desk.shell.session, p))
 }
 
 /// Mouse input to `shell`'s desktop: `go` moves the pointer (relative,
@@ -5324,6 +5464,7 @@ fn key_on(shell: &Shell, vk: u8, scan: u8, extended: bool, down: bool) -> Option
     d.key(vk, scan, extended, down);
     redraw_damage(&mut d);
     let launch = d.take_launch();
+    let held = d.take_held_back();
     if vk == 0x1b && launch.and_then(Launch::program).is_some_and(|p| p.name == TASK_MANAGER) {
         crate::info!("desktop: Ctrl+Shift+Esc: {TASK_MANAGER}");
     }
@@ -5335,6 +5476,14 @@ fn key_on(shell: &Shell, vk: u8, scan: u8, extended: bool, down: bool) -> Option
     let answer = d.take_consent_answer();
     let wifi_log = d.wifi.take_log();
     drop(d);
+    if let Some(name) = held {
+        crate::info!("kiosk: held back {name} (vk {vk:#x})");
+        crate::events::emit(
+            crate::events::Category::Kiosk,
+            "kiosk key held back",
+            format_args!(r#""keys":"{name}","vk":{vk}"#),
+        );
+    }
     signal(wakes);
     tell_wifi(shell.session, wifi_log);
     tell_tray(shell, posts);
@@ -5692,6 +5841,53 @@ pub fn take_input_timed(shell: &Shell, owner: u64, out: &mut [InputEvent]) -> (u
 
 pub fn has_input(shell: &Shell, owner: u64) -> bool {
     shell.d.lock().has_input(owner)
+}
+
+/// Kiosk mode on `shell`'s desktop (`Desktop::set_kiosk`): Some(pid) the
+/// program's process (0 while none runs), None: the shell is back.
+/// Wakes the programs told to maximize their windows.
+pub fn set_kiosk(shell: &Shell, kiosk: Option<u64>) {
+    let mut d = shell.d.lock();
+    d.set_kiosk(kiosk);
+    redraw_damage(&mut d);
+    let wakes = d.take_wakes();
+    drop(d);
+    signal(wakes);
+}
+
+/// The kiosk watchdog's probe of `owner`'s windows (nt::kiosk): when no
+/// input waits for it, a WM_NULL to its first shown window, which a
+/// program pumping its messages takes at once (as Windows' hung-window
+/// check, SendMessageTimeout with WM_NULL). Since when its input has
+/// waited untaken (monotonic ns), and whether it has a shown window.
+pub fn kiosk_probe(shell: &Shell, owner: u64) -> (Option<u64>, bool) {
+    let mut d = shell.d.lock();
+    let window = d.s.windows.iter().find(|w| w.owner == owner && w.visible).map(|w| w.id);
+    if let Some(id) = window
+        && !d.s.has_input(owner)
+    {
+        d.s.send(id, 0, 0, 0);
+    }
+    let since = d.s.input_since(owner);
+    let wakes = d.take_wakes();
+    drop(d);
+    signal(wakes);
+    (since, window.is_some())
+}
+
+/// The screen's size and the work area's bottom (the screen without the
+/// taskbar, which kiosk mode has none of): GalaScreenInfo.
+pub fn screen_work(shell: &Shell) -> Option<(u32, u32, u32)> {
+    let mut d = shell.d.lock();
+    ensure_live(shell, &mut d).ok()?;
+    let (w, h) = (d.s.screen.0 as u32, d.s.screen.1 as u32);
+    Some((w, h, h.saturating_sub(d.s.taskbar_rows())))
+}
+
+/// How many system key combinations kiosk mode held back on `shell`'s
+/// desktop (the state dump).
+pub fn held_back(shell: &Shell) -> u64 {
+    shell.d.lock().held_back_count
 }
 
 #[cfg(test)]

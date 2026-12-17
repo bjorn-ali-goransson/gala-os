@@ -422,6 +422,9 @@ syscall_stubs! {
     GalaConsoleSize = 0x7f81, fn(id: u32, size: *mut u32, set: u32);
     GalaConsoleClose = 0x7f82, fn(id: u32);
     GalaConsoleTrace = 0x7f83, fn(id: u32, direction: u32, bytes: *const u8, len: usize);
+    // Moving a process between consoles (nt::conattach): FreeConsole,
+    // AllocConsole, AttachConsole, `gala console attach` and `detach`.
+    GalaConsoleAttach = 0x7f84, fn(op: u32, pid: u32, flags: u32, out: *mut [u32; 2]);
     // Object identity (gala's number, unverified): CompareObjectHandles.
     NtCompareObjects = 0x7f90, fn(first: usize, second: usize);
     // Process suspension (gala's numbers, unverified).
@@ -443,6 +446,9 @@ syscall_stubs! {
     GalaUserObjectEnum = 0x7fa5, fn(handle: usize, buffer: *mut u8, length: u32, needed: *mut u32);
     // Sessions' presenters (gala's own; nt::session_calls), for `gala attach`.
     GalaSession = 0x7fb0, fn(op: u64, session: u32, arg: u64, buffer: u64, length: u64);
+    // The sound service (gala's own; nt::sound_calls), for mmdevapi and
+    // audioses: the endpoints, the shared mode's client streams.
+    GalaSound = 0x7fb8, fn(op: u64, handle: u64, arg: u64, buffer: u64, length: u64);
     // The window station's clipboard (gala's own; nt::clipboard_calls), for user32.
     GalaClipboardOpen = 0x7fc0, fn(hwnd: u64);
     GalaClipboardClose = 0x7fc1, fn(locale: u32);
@@ -504,6 +510,7 @@ syscall_stubs! {
     GalaWinEventTake = 0x7f73, fn(records: *mut u8, max: u32, count: *mut u32);
     // The notification area (Shell_NotifyIcon, Shell_NotifyIconGetRect).
     GalaTrayIcon = 0x7f74, fn(op: u32, request: *const u8, length: usize, rect: *mut i32);
+    GalaPointerDevices = 0x7f75, fn(info: *mut [u32; 4]);
     // The keyed mutex a Direct3D runtime hands a shared surface over
     // with (gdi32's nine D3DKMT calls; nt::keyed_mutex). One service
     // for all of them: the op is its first argument.

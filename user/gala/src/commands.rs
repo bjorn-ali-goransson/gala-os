@@ -186,6 +186,8 @@ pub enum Id {
     Ps,
     Stats,
     Kill,
+    ConsoleAttach,
+    ConsoleDetach,
     Attach,
     Install,
     Search,
@@ -197,6 +199,8 @@ pub enum Id {
     GapsShow,
     GapsRm,
     Setup,
+    Kiosk,
+    KioskOff,
     Mcp,
 }
 
@@ -370,7 +374,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         summary: "connect to a network (a saved one by its profile; else its profile saved first)",
-        more: "A secured network that is not saved needs its password: --password-stdin reads it from standard input; --password puts it on the command line, where other processes can read it. The password is never printed or logged. The command waits for the connection's outcome.",
+        more: "A secured network that is not saved needs its password: --password-stdin reads it from standard input; --password puts it on the command line, where other processes can read it. The password is never printed or logged. The command waits for the connection's outcome. With --trial <seconds> the change is a trial, for changing the network of a machine reached over that network: the kernel keeps the new network only if the management endpoint (--endpoint, an IPv4 address; else the network's gateway) answers an ICMP echo within that many seconds, and otherwise connects the network before it again, whatever becomes of this command (exit 0 kept, 1 rolled back).",
         args: &[
             Arg {
                 many: true,
@@ -389,6 +393,22 @@ pub static COMMANDS: &[Command] = &[
                 "password-from-flyout",
                 Kind::Flag,
                 "the password typed in the taskbar's network flyout (the shell hands it to the gala it starts, and to no other process)",
+            ),
+            shown(
+                opt(
+                    "trial",
+                    Kind::Value,
+                    "keep the network only if the endpoint answers within these seconds, else go back",
+                ),
+                "seconds",
+            ),
+            shown(
+                opt(
+                    "endpoint",
+                    Kind::Value,
+                    "the IPv4 address a trial must reach (default: the network's gateway)",
+                ),
+                "ipv4",
             ),
         ],
         hint: "connect to what?",
@@ -439,6 +459,22 @@ pub static COMMANDS: &[Command] = &[
         )],
         hint: "kill what?",
         ..cmd(Id::Kill, &["kill"], C::Processes, E::Destroys)
+    },
+    Command {
+        summary: "a console window for a running process: its standard input and output there from now on",
+        more: "Without the program's help: the kernel swaps its standard handles onto the window's console between two of its system calls; other processes' handles to what it had keep working. A program that asked GetConsoleMode when it started and kept the answer still writes as to a file. Not for a process of a higher integrity level than gala's.",
+        args: &[
+            arg("pid", Kind::Number, "the process's id"),
+            opt("children", Kind::Flag, "its running child processes come along"),
+        ],
+        hint: "attach which process?",
+        ..cmd(Id::ConsoleAttach, &["console", "attach"], C::Processes, E::Changes)
+    },
+    Command {
+        summary: "a process leaves its console window: its standard handles as they were before the attach",
+        args: &[arg("pid", Kind::Number, "the process's id")],
+        hint: "detach which process?",
+        ..cmd(Id::ConsoleDetach, &["console", "detach"], C::Processes, E::Changes)
     },
     Command {
         summary: "the console shows that session (its desktop on the screen, the keyboard and mouse to it; SYSTEM only)",
@@ -588,6 +624,33 @@ pub static COMMANDS: &[Command] = &[
         ..cmd(Id::Setup, &["setup"], C::Machine, E::Destroys)
     },
     Command {
+        summary: "kiosk mode: the machine runs one program, full screen, restarted when it ends (with a program: an administrator only); its state",
+        more: "With a program (a path, a start menu name or a file name), the boot user's desktop shows it alone, now and at every boot: no taskbar or start menu, the system keys (the Windows key, Alt+Tab, Ctrl+Esc, Alt+F4) held back. When it ends it is started again after a wait that doubles from 1 s to a minute; the watchdog ends it when its window stops answering for --watchdog seconds (default 30, 0: off). Only an administrator (over SSH, or elevated) starts or leaves it. Without a program: kiosk mode's state.",
+        args: &[
+            shown(
+                opt(
+                    "watchdog",
+                    Kind::Value,
+                    "seconds the program's window may stop answering before it is ended and restarted (5 to 3600; 0: no watchdog; default 30)",
+                ),
+                "seconds",
+            ),
+            opt("program", Kind::Text, "a path, a start menu name or a file name"),
+            Arg {
+                many: true,
+                pass: true,
+                shown: "arguments",
+                ..opt("arguments", Kind::Text, "the program's arguments, as they are")
+            },
+        ],
+        ..cmd(Id::Kiosk, &["kiosk"], C::Machine, E::Changes)
+    },
+    Command {
+        summary: "leave kiosk mode: the shell comes back, the program keeps running (an administrator only)",
+        more: "Over SSH as an administrator, or from an elevated prompt; the program at the screen cannot. Kept: the next boot starts with the shell too.",
+        ..cmd(Id::KioskOff, &["kiosk", "off"], C::Machine, E::Changes)
+    },
+    Command {
         summary: "a Model Context Protocol server on standard input and output: these commands as tools",
         more: "JSON-RPC 2.0, one message a line. Only the commands that read are offered yet; gala_tools describes them all by category. Its log is on standard error.",
         tool: false,
@@ -618,7 +681,7 @@ pub const EXIT_CODES: &[(u32, &str)] = &[
     (3, "not supported here (no graphical shell; an installer type or source not supported yet)"),
     (4, "failed (an install rolled back)"),
     (5, "a download whose SHA-256 is not the manifest's"),
-    (6, "needs administrator rights (--scope machine for a portable package)"),
+    (6, "needs administrator rights (--scope machine for a portable package; kiosk mode)"),
     (7, "cancelled (nothing was changed)"),
 ];
 
@@ -1013,7 +1076,8 @@ mod tests {
         assert_eq!(u("tray click"), "tray click <hwnd> <id> [right]");
         assert_eq!(
             u("wifi connect"),
-            "wifi connect <ssid> [--password p] [--password-stdin] [--password-from-flyout]"
+            "wifi connect <ssid> [--password p] [--password-stdin] [--password-from-flyout] \
+             [--trial seconds] [--endpoint ipv4]"
         );
         assert_eq!(
             u("install"),
@@ -1101,6 +1165,22 @@ mod tests {
     }
 
     #[test]
+    fn kiosk_takes_a_program_its_arguments_and_a_watchdog_or_nothing() {
+        let (p, _) = run("kiosk").unwrap();
+        assert_eq!(p.command.id, Id::Kiosk);
+        assert!(!p.has("program"));
+        let (p, words) = run("kiosk --watchdog 6 kiosk_test.exe watchdog --fast").unwrap();
+        assert_eq!(p.command.id, Id::Kiosk);
+        assert_eq!(arg_text(&p, &words, "watchdog").unwrap(), "6");
+        assert_eq!(arg_text(&p, &words, "program").unwrap(), "kiosk_test.exe");
+        // The program's own options are its own.
+        assert_eq!(arg_text(&p, &words, "arguments").unwrap(), "watchdog --fast");
+        assert_eq!(run("kiosk off").unwrap().0.command.id, Id::KioskOff);
+        assert_eq!(run("KIOSK Off").unwrap().0.command.id, Id::KioskOff);
+        assert!(matches!(run("kiosk off now"), Err(Error::Usage(_))));
+    }
+
+    #[test]
     fn wifi_subcommands() {
         assert_eq!(run("wifi").unwrap().0.command.id, Id::WifiStatus);
         assert_eq!(run("wifi status").unwrap().0.command.id, Id::WifiStatus);
@@ -1112,6 +1192,10 @@ mod tests {
         let (p, words) = run("wifi connect --password secret12 gala-wpa3").unwrap();
         assert_eq!(arg_text(&p, &words, "ssid").unwrap(), "gala-wpa3");
         assert_eq!(arg_text(&p, &words, "password").unwrap(), "secret12");
+        let (p, words) = run("wifi connect gala-open --trial 5 --endpoint 10.0.2.2").unwrap();
+        assert_eq!(arg_text(&p, &words, "ssid").unwrap(), "gala-open");
+        assert_eq!(arg_text(&p, &words, "trial").unwrap(), "5");
+        assert_eq!(arg_text(&p, &words, "endpoint").unwrap(), "10.0.2.2");
         assert_eq!(run("wifi disconnect").unwrap().0.command.id, Id::WifiDisconnect);
         let (p, words) = run("wifi forget gala-wpa2").unwrap();
         assert_eq!(

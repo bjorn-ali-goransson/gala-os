@@ -83,13 +83,19 @@ export const componentGroups: ComponentGroup[] = [
         name: "Screen and input",
         path: "kernel/src/display",
         status: "works",
-        what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.",
+        what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.",
       },
       {
         name: "Serial ports",
         path: "kernel/src/nt/serial",
         status: "building",
-        what: "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines and the events a program waits for.",
+        what: "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines, XON/XOFF flow control, the events a program waits for and overlapped requests; SetupAPI lists the ports as Windows does. Linux programs reach the same ports as /dev/ttyS1, /dev/ttyUSB0 and /dev/ttyACM0, with termios.",
+      },
+      {
+        name: "Sound",
+        path: "kernel/src/sound",
+        status: "building",
+        what: "A virtio sound card's playback and capture streams, and WASAPI on top: programs play and record through COM's MMDevice API and IAudioClient in shared mode, and the kernel mixes every program onto the card. A tone played in a test, and two programs playing at once, are checked sample for sample. winmm's waveOut and DirectSound come next.",
       },
       {
         name: "Kernel handover",
@@ -268,7 +274,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Consoles and remote shells",
         path: "user/conhost, user/cmd",
         status: "works",
-        what: "gala's conhost.exe and cmd.exe: console windows on the desktop, the Command Prompt's interactive prompt (cd, dir, set, type, programs), and pseudo consoles for SSH logins.",
+        what: "gala's conhost.exe and cmd.exe: console windows on the desktop, the Command Prompt's interactive prompt (cd, dir, set, type, programs), pseudo consoles for SSH logins, and a console window for a program that is already running (gala console attach).",
       },
       {
         name: "Sessions",
@@ -663,7 +669,7 @@ export const planned: Planned[] = [
   },
   {
     name: "Sound and USB",
-    what: "virtio-sound with WASAPI on top; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
+    what: "winmm's waveOut and DirectSound over WASAPI; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
   },
   {
     name: "Beside Windows",

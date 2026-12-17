@@ -1,0 +1,121 @@
+-- open
+open(/dev/ttyACM9) = -2 (ENOENT)
+open(the port, O_RDWR|O_NOCTTY|O_NONBLOCK) = ok
+fstat = 0
+  a character device = yes
+TIOCGWINSZ (isatty) = 0
+TIOCGPTN (not a pty) = -25 (ENOTTY)
+read with nothing there (O_NONBLOCK) = -11 (EAGAIN)
+fcntl(F_SETFL, O_RDWR) (blocking from here) = 0
+-- a port nothing has set
+TCGETS = 0
+termios: iflag 0x500, oflag 0x5, cflag 0xcbd, lflag 0x8a3b, line 0
+termios: c_cc 3 28 127 21 4 0 1 0 17 19 26 0 18 15 23 22 0 0 0
+  speed code = 13
+TCGETS2 = 0
+  c_ospeed = 9600
+  c_ispeed = 9600
+lines after the open: DTR on, RTS on
+-- raw, 115200 8N1
+TCSETSF(raw, B115200) = 0
+  TCGETS gives it back = yes
+TCGETS2 = 0
+  c_ospeed = 115200
+write("gala lx serial ping\n") = 20
+  answer = "GALA LX SERIAL PING\n"
+FIONREAD after the answer = 0
+  bytes = 0
+TIOCOUTQ = 0
+  bytes = 0
+-- the modem lines
+TIOCMGET = 0
+TIOCMBIC(DTR) = 0
+  now: DTR off, RTS on
+TIOCMBIS(DTR) = 0
+  now: DTR on, RTS on
+TIOCMSET(DTR) = 0
+  now: DTR on, RTS off
+TIOCMSET(DTR|RTS) = 0
+  now: DTR on, RTS on
+-- readiness
+poll(POLLIN, 0) with nothing there = 0
+poll(POLLIN, 3000) once the answer comes = 1
+FIONREAD reaches 3 = 3
+TIOCINQ = 0
+  bytes = 3
+TCFLSH(TCIFLUSH) = 0
+  FIONREAD after it = 0
+poll(POLLIN, 0) after it = 0
+select(read, write, 0 s): ready = 1
+  writable = yes
+  readable = no
+TCFLSH(3) (not a queue) = -22 (EINVAL)
+-- VMIN and VTIME
+TCSETS(VMIN 0, VTIME 2) = 0
+read with nothing there = 0
+  waited 0.15 to 1 s = yes
+TCSETS(VMIN 0, VTIME 0) = 0
+read with nothing there = 0
+  returned within 0.1 s = yes
+TCSETS(VMIN 6, VTIME 0) = 0
+read(6) waits for 6 bytes = 6 "VMIN\nX"
+  and the rest = 1 "\n"
+-- canonical mode
+TCSETSW(ICANON, no echo) = 0
+read = 9 "LINE ONE\n"
+read = 9 "LINE TWO\n"
+TCSETSF(raw again) = 0
+-- the line
+TCSETSW(19200 7E2) = 0
+  TCGETS gives it back = yes
+write("seven\n") = 6
+  answer = "SEVEN\n"
+TCSETSW(19200 8O1) = 0
+write("odd\n") = 4
+  answer = "ODD\n"
+TCSETSW(CRTSCTS) = 0
+  TCGETS has CRTSCTS = yes
+TCSETSW(back to raw 115200 8N1) = 0
+TCSETS2(BOTHER 57600) = 0
+  TCGETS has B57600 = yes
+write("bother\n") = 7
+  answer = "BOTHER\n"
+TCSETSW(back to 115200) = 0
+-- XON/XOFF
+TCSETSW(IXON) = 0
+  TCGETS has IXON = yes
+write("@xoff\n") = 6
+  answer = "@XOFF\n"
+TCXONC(TCOON) = 0
+write("after\n") = 6
+  answer = "AFTER\n"
+write("@xon\n") = 5
+  answer = "@XON\n"
+write("still\n") = 6
+  answer = "STILL\n"
+TCXONC(TCOOFF) = 0
+TCXONC(TCOON) = 0
+TCXONC(TCIOFF) = 0
+TCXONC(TCION) = 0
+write("@flow\n") = 6
+  answer = "@FLOW XOFF XON\n"
+TCXONC(4) (no such action) = -22 (EINVAL)
+TCSETSW(IXON|IXOFF) = 0
+write("both\n") = 5
+  answer = "BOTH\n"
+TCSETSW(back to raw) = 0
+-- break and drain
+TIOCSBRK = 0
+TIOCCBRK = 0
+TCSBRK(1) (tcdrain) = 0
+  the answer = 8 "DRAINED\n"
+-- closed and opened again
+close = 0
+open(the port) = ok
+  the settings are kept = yes
+  lines: DTR on, RTS on
+write("again\n") = 6
+  answer = "AGAIN\n"
+close = 0
+serial_test: ok
+-- exit status 0

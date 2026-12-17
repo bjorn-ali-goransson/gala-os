@@ -398,6 +398,24 @@ pub fn complete_count(r: Request, status: NtStatus, count: u64) {
     // Success and warnings (STATUS_BUFFER_OVERFLOW: part of a message)
     // report the bytes.
     let information = if status.0 < 0xc000_0000 { count } else { 0 };
+    finish(r, status, information);
+}
+
+/// Reports a finished request with its bytes whatever its status: a
+/// serial port's read or write that a cancel, a purge or an error ended
+/// partway reports what it had moved (IRP_MJ_READ and IRP_MJ_WRITE
+/// (Serial): "The Information member is set to the number of bytes
+/// transferred", for every status). A read's bytes go to its buffer.
+pub fn complete_moved(r: Request, status: NtStatus, data: &[u8], count: u64) {
+    let mut status = status;
+    if !data.is_empty() && r.process.write(r.buffer, data).is_err() {
+        status = NtStatus::ACCESS_VIOLATION;
+    }
+    finish(r, status, count);
+}
+
+/// Writes the IO_STATUS_BLOCK and signals whoever waits for the request.
+fn finish(r: Request, status: NtStatus, information: u64) {
     if let Some(reserved) = &r.reserved {
         reserved.retire();
     }

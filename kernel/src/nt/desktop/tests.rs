@@ -608,7 +608,7 @@ fn the_caption_drags_and_its_buttons_minimize_and_close() {
     // button), as Windows sends.
     let close = (400 + 400 - 20, 200 + 15);
     click(&mut d, close.0, close.1);
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 4];
+    let mut out = [InputEvent::NONE; 4];
     let n = d.take_input(7, &mut out);
     assert_eq!(out[..n].iter().map(|e| e.message).collect::<Vec<_>>(), [WM_MOVE, WM_SYSCOMMAND]);
     assert_eq!(out[0].lparam, (200 + 33) << 16 | (400 + 1));
@@ -644,7 +644,7 @@ fn a_right_click_on_the_caption_goes_to_the_program_for_its_window_menu() {
     // point (its DefWindowProc shows the window menu there).
     right_click(&mut d, 350, 110);
     assert_eq!(d.s.active, Some(a));
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 8];
+    let mut out = [InputEvent::NONE; 8];
     let n = d.take_input(7, &mut out);
     let got: Vec<(u32, u32, u64, u64)> =
         out[..n].iter().map(|e| (e.window, e.message, e.wparam, e.lparam)).collect();
@@ -678,7 +678,7 @@ fn clicks_in_a_client_area_go_to_its_program() {
     let (mut d, a) = desktop_with_window();
     let (ox, oy) = d.s.window(a).unwrap().client_origin();
     click(&mut d, ox + 10, oy + 20);
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 8];
+    let mut out = [InputEvent::NONE; 8];
     let n = d.take_input(7, &mut out);
     let msgs: Vec<u32> = out[..n].iter().map(|e| e.message).collect();
     assert_eq!(msgs, [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]);
@@ -757,7 +757,7 @@ fn a_frameless_window_is_all_client_area_yet_an_application_window() {
     assert_eq!(d.s.active, Some(f));
     assert_eq!(d.tasks().len(), 2);
     // A click on its top row is the program's, in its coordinates.
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     d.take_input(7, &mut out);
     click(&mut d, 460, 121);
     let n = d.take_input(7, &mut out);
@@ -785,7 +785,7 @@ fn a_frameless_window_is_dragged_when_its_program_asks() {
     d.begin_drag(f, 7).unwrap();
     go(&mut d, 400, 175, 1);
     assert_eq!(d.s.window(f).map(|w| (w.x, w.y)), Some((350, 170)));
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     d.take_input(7, &mut out);
     go(&mut d, 400, 175, 0);
     let n = d.take_input(7, &mut out);
@@ -805,7 +805,7 @@ fn a_frameless_window_is_resized_when_its_program_asks() {
     let (mut d, _) = desktop_with_window();
     let f = d.create(7, 300, 120, 200, 100, &title("own frame"), STYLE_FRAMELESS).unwrap();
     d.show(f, 7, true).unwrap();
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     // MAKELONG pairs, as WM_MOVE and WM_SIZE (fits a 32-bit WPARAM).
     let place = |wparam: u64, lparam: u64| {
         (
@@ -857,7 +857,7 @@ fn a_popup_has_no_frame_stays_on_top_and_does_not_activate() {
     click(&mut d, ox + 5, oy + 200);
     assert_eq!(d.pixel(320, 150), 0x0000_ff00);
     // A click on it goes to it, in its coordinates.
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     d.take_input(7, &mut out);
     click(&mut d, 330, 160);
     let n = d.take_input(7, &mut out);
@@ -879,7 +879,7 @@ fn the_capture_gets_the_mouse_everywhere() {
     d.show(p, 7, true).unwrap();
     assert!(d.capture(p, 8).is_err());
     d.capture(p, 7).unwrap();
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     d.take_input(7, &mut out);
     // A click on the desktop, left of and above the popup: to the popup,
     // with negative coordinates; nothing else happens (no start menu).
@@ -1017,7 +1017,7 @@ fn a_docked_window_has_square_corners_and_no_shadow() {
 
 /// What `act` sent the program: (window, message, wParam, lParam).
 fn sent(d: &mut Desktop) -> Vec<(u32, u32, u64, u64)> {
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 8];
+    let mut out = [InputEvent::NONE; 8];
     let n = d.take_input(7, &mut out);
     out[..n].iter().map(|e| (e.window, e.message, e.wparam, e.lparam)).collect()
 }
@@ -1138,7 +1138,7 @@ fn a_drag_takes_the_capture_from_its_window() {
     d.capture(f, 7).unwrap();
     d.begin_resize(f, 7, RESIZE_RIGHT | RESIZE_BOTTOM).unwrap();
     go(&mut d, 578, 288, 1);
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     d.take_input(7, &mut out);
     go(&mut d, 578, 288, 0);
     let n = d.take_input(7, &mut out);
@@ -1314,7 +1314,7 @@ fn shell_with_window(session: u32, owner: u64, colour: u32) -> (Shell, u32) {
 }
 
 fn messages(d: &mut Desktop, owner: u64) -> Vec<(u32, u64)> {
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     let n = d.take_input(owner, &mut out);
     out[..n].iter().map(|e| (e.message, e.lparam)).collect()
 }
@@ -1448,7 +1448,7 @@ fn delivered_input_is_noted_until_its_program_takes_it() {
     assert_eq!(presses.len(), 2);
     assert!(presses.iter().all(|n| n.taken == 0 && !n.dropped));
     // The program takes its input: both are marked taken.
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     d.take_input(7, &mut out);
     let taken: Vec<_> =
         d.s.recent_input()
@@ -1478,7 +1478,7 @@ fn a_press_outside_a_popup_grab_s_owner_ends_it_and_goes_nowhere() {
     // Only the owner's own window takes the grab.
     assert!(d.popup_grab(p, 8).is_err());
     d.popup_grab(p, 7).unwrap();
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     d.take_input(7, &mut out);
     d.take_input(8, &mut out);
     // Clicks on the owner's windows (the popup, the window under it) go
@@ -1934,4 +1934,136 @@ fn typing_follows() {
     assert_eq!(d.typing(), Typing::Window(a));
     d.set_text_focus(a, 1, false).unwrap();
     assert_eq!(d.typing(), Typing::Nothing);
+}
+
+#[test]
+fn kiosk_mode_has_no_taskbar_and_holds_back_the_system_keys() {
+    let (mut d, a) = desktop_with_window();
+    d.set_programs(&[Entry { program: 0, installed: true }]);
+    let bottom = (5, 768 - 2);
+    let bar = d.pixel(bottom.0, bottom.1);
+    d.set_kiosk(Some(7));
+    // The program's window is told to maximize, over the whole screen.
+    let mut out = [InputEvent::NONE; 8];
+    let n = d.take_input(7, &mut out);
+    assert_eq!(
+        out[..n].iter().map(|e| (e.window, e.message, e.wparam)).collect::<Vec<_>>(),
+        [(a, WM_SYSCOMMAND, SC_MAXIMIZE)]
+    );
+    // No taskbar: the bottom rows are the desktop's, a click there is
+    // no start button's.
+    assert_ne!(d.pixel(bottom.0, bottom.1), bar);
+    let start = d.start_rect();
+    click(&mut d, start.x + 10, start.y + 10);
+    assert!(!d.menu_open());
+    // The Windows key, Ctrl+Esc, Ctrl+Shift+Esc, Alt+Tab, Alt+F4 are held
+    // back, counted, and reach no program; other keys do.
+    d.key(0x5b, 0x5b, true, true);
+    d.key(0x5b, 0x5b, true, false);
+    assert!(!d.menu_open());
+    d.key(0x11, 0x1d, false, true);
+    d.key(0x10, 0x2a, false, true);
+    d.key(0x1b, 1, false, true);
+    d.key(0x10, 0x2a, false, false);
+    d.key(0x1b, 1, false, true);
+    d.key(0x11, 0x1d, false, false);
+    assert!(d.take_launch().is_none());
+    d.key(VK_MENU, 0x38, false, true);
+    d.key(0x09, 0x0f, false, true);
+    d.key(0x73, 0x3e, false, true);
+    d.key(VK_MENU, 0x38, false, false);
+    assert_eq!(d.held_back_count, 5);
+    assert_eq!(d.take_held_back(), Some("Alt+F4"));
+    let n = d.take_input(7, &mut out);
+    let keys: Vec<u64> = out[..n].iter().filter(|e| e.message == 0x100).map(|e| e.wparam).collect();
+    assert!(!keys.iter().any(|&k| k == 0x1b || k == 0x09 || k == 0x73 || k == 0x5b), "{keys:x?}");
+    d.key(b'A', 0x1e, false, true);
+    let n = d.take_input(7, &mut out);
+    assert!(out[..n].iter().any(|e| e.message == 0x100 && e.wparam == u64::from(b'A')));
+    // Leaving: the taskbar is back and the Windows key opens the menu.
+    d.set_kiosk(None);
+    assert_eq!(d.pixel(bottom.0, bottom.1), bar);
+    d.key(0x5b, 0x5b, true, true);
+    d.key(0x5b, 0x5b, true, false);
+    assert!(d.menu_open());
+}
+
+#[test]
+fn a_touch_in_a_client_area_is_pointer_messages() {
+    use crate::nt::winstate::{
+        WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
+    };
+    use crate::usb::hid::Phase;
+    let (mut d, a) = desktop_with_window();
+    let (ox, oy) = d.s.window(a).unwrap().client_origin();
+    let (x, y) = (ox + 10, oy + 20);
+    d.touch(5, x, y, Phase::Down);
+    d.touch(5, x + 3, y, Phase::Move);
+    // A second contact while the first is down: not primary.
+    d.touch(6, x + 50, y, Phase::Down);
+    d.touch(6, x + 50, y, Phase::Up);
+    d.touch(5, x + 3, y, Phase::Up);
+    let mut out = [InputEvent::NONE; 16];
+    let n = d.take_input(7, &mut out);
+    let got: Vec<(u32, u64, u64)> =
+        out[..n].iter().map(|e| (e.message, e.wparam >> 16, e.wparam & 0xffff)).collect();
+    let (first, second) = (got[0].2, got[4].2);
+    assert_ne!(first, second);
+    let (p, down) = (touch::FLAG_PRIMARY | touch::FLAG_CONFIDENCE, 0x1 | 0x2 | 0x4 | 0x10);
+    assert_eq!(
+        got,
+        [
+            (WM_POINTERENTER, down | p, first),
+            (WM_POINTERDOWN, down | p, first),
+            (WM_POINTERUPDATE, 0x2 | 0x4 | 0x10 | p, first),
+            (WM_POINTERENTER, down | touch::FLAG_CONFIDENCE, second),
+            (WM_POINTERDOWN, down | touch::FLAG_CONFIDENCE, second),
+            (WM_POINTERUP, touch::FLAG_CONFIDENCE, second),
+            (WM_POINTERLEAVE, touch::FLAG_CONFIDENCE, second),
+            (WM_POINTERUP, p, first),
+            (WM_POINTERLEAVE, p, first),
+        ]
+    );
+    // Screen points, the type and a frame beside them; the mouse pointer
+    // followed the primary contact only.
+    assert_eq!(out[1].lparam, (y as u64) << 16 | x as u64);
+    assert_eq!(out[1].extra >> 32, touch::PT_TOUCH);
+    assert_ne!(out[1].extra as u32, out[2].extra as u32);
+    assert_eq!(d.pointer, (x + 3, y));
+    assert_eq!(d.s.active, Some(a));
+    assert!(d.touches().down.iter().all(Option::is_none));
+}
+
+#[test]
+fn a_touch_outside_the_windows_is_the_left_button() {
+    use crate::usb::hid::Phase;
+    let (mut d, a) = desktop_with_window();
+    let (ox, oy) = d.s.window(a).unwrap().client_origin();
+    // Down on the caption, moved, lifted: the window is dragged.
+    let (wx, wy) = (d.s.window(a).unwrap().x, d.s.window(a).unwrap().y);
+    d.touch(1, ox + 50, oy - 10, Phase::Down);
+    assert_eq!(d.buttons & 1, 1);
+    d.touch(1, ox + 80, oy + 20, Phase::Move);
+    d.touch(1, ox + 80, oy + 20, Phase::Up);
+    assert_eq!(d.buttons & 1, 0);
+    let w = d.s.window(a).unwrap();
+    assert_eq!((w.x, w.y), (wx + 30, wy + 30));
+    // No pointer message went to the window.
+    let mut out = [InputEvent::NONE; 16];
+    let n = d.take_input(7, &mut out);
+    assert!(out[..n].iter().all(|e| !(0x0245..=0x024a).contains(&e.message)));
+}
+
+#[test]
+fn device_extents_map_onto_the_screen() {
+    let (d, _) = desktop_with_window();
+    assert_eq!(d.to_screen(0, 0), (0, 0));
+    assert_eq!(d.to_screen(65535, 65535), (1023, 767));
+    // Screen (300, 250) as a device at 0..=0x7fff gives it (xtask's
+    // QMP touches): back to the same pixel.
+    let dev = |p: i64, n: i64| ((p * 0x7fff + (n - 1) / 2) / (n - 1)) as i32;
+    let n = |v| crate::usb::hid::normalize(v, (0, 0x7fff));
+    for (px, py) in [(300, 250), (0, 767), (1023, 1), (511, 383)] {
+        assert_eq!(d.to_screen(n(dev(px, 1024)), n(dev(py, 768))), (px, py));
+    }
 }

@@ -73,6 +73,7 @@ mod selftest;
 /// Deterministic simulation's scheduler and clock (gala-um `--sim`).
 #[cfg(any(test, host_std))]
 pub mod sim;
+pub mod sound;
 pub mod statedump;
 pub mod sync;
 pub mod time;
@@ -260,6 +261,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // Before the desktop (`nt::init`) starts the input thread, which
     // reads the USB keyboards and mice found here.
     usb::init();
+    // The sound device (virtio-sound), before programs can open its
+    // streams.
+    sound::init();
+    // The virtio-input devices, before a program can ask for the touch
+    // screens; the input thread reads them once the desktop starts it.
+    #[cfg(metal)]
+    input::discover();
     nt::init();
     net::init(net::dhcp::settings(&cmdline), handover::carried_lease(&info));
     phase(&cmdline, "drivers");
@@ -657,6 +665,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // An answer file on the boot medium installs gala with no questions
     // (ROADMAP IN step 4), before the `run=` programs.
     run_answer_file(&info, &cmdline, handover_requests.as_ref());
+    // Kiosk mode, when an earlier `gala kiosk` kept a program (nt::kiosk):
+    // it runs as the boot user, full screen, beside the `run=` programs.
+    nt::kiosk::start_at_boot(firmware_name(&info));
     if let Some(names) = cmdline.value("run") {
         let mut args = cmdline.value("args").unwrap_or("").split(',');
         for name in names.split(',').filter(|n| !n.is_empty()) {
@@ -788,6 +799,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         selftest::run_all();
     }
     time::wait_hang_test(cmdline.flag("hangtest"));
+    sound::settle();
 
     nt::ledger::dump();
     let (reports, dropped) = nt::gapreport::stats();
@@ -815,6 +827,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     net::log_stats();
     display::log_stats();
+    sound::log_stats();
     #[cfg(metal)]
     input::log_stats();
     nt::desktop::log_clock_stats();
