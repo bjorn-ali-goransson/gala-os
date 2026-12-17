@@ -170,6 +170,13 @@
 [\Registry\Machine\SOFTWARE\Classes\CLSID\{DCB00C01-570F-4A9B-8D69-199FDBA5723B}\InprocServer32]
 @=expand:%SystemRoot%\System32\netprofm.dll
 "ThreadingModel"=sz:Both
+; MMDeviceEnumerator (mmdeviceapi.h's CLSID_MMDeviceEnumerator): WASAPI's
+; endpoints, gala's mmdevapi.dll (ARCHITECTURE "Sound"; 64-bit only).
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{BCDE0395-E52F-467C-8E3D-C4579291692E}]
+@=sz:MMDeviceEnumerator class
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{BCDE0395-E52F-467C-8E3D-C4579291692E}\InprocServer32]
+@=expand:%SystemRoot%\System32\mmdevapi.dll
+"ThreadingModel"=sz:Both
 ; DOMDocument60 (MSXML 6, msxml6.h's CLSID_DOMDocument60; the Office
 ; Deployment Tool's setup.exe reads its configuration with it).
 [\Registry\Machine\SOFTWARE\Classes\CLSID\{88D96A05-F192-11D4-A65F-0040963251E5}]
@@ -503,6 +510,17 @@
 "DriverDesc"=sz:gala display
 "ProviderName"=sz:gala
 "MatchingDeviceId"=sz:monitor\gala0001
+
+; The setup classes a port lister asks for by name
+; (SetupDiClassGuidsFromName: pyserial's list_ports asks for both): the
+; ports gala names are Ports devices, written into Enum as they come and
+; go (nt::serial::pnp); no modem is there.
+[\Registry\Machine\SYSTEM\CurrentControlSet\Control\Class\{4d36e978-e325-11ce-bfc1-08002be10318}]
+@=sz:Ports (COM & LPT)
+"Class"=sz:Ports
+[\Registry\Machine\SYSTEM\CurrentControlSet\Control\Class\{4d36e96d-e325-11ce-bfc1-08002be10318}]
+@=sz:Modems
+"Class"=sz:Modem
 
 [\Registry\Machine\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\0000]
 "DeviceDesc"=sz:gala display adapter

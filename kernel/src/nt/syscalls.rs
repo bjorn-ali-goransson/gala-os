@@ -142,6 +142,9 @@ pub const GALA_CONSOLE_CREATE: u32 = 0x7f80;
 pub const GALA_CONSOLE_SIZE: u32 = 0x7f81;
 pub const GALA_CONSOLE_CLOSE: u32 = 0x7f82;
 pub const GALA_CONSOLE_TRACE: u32 = 0x7f83;
+/// Moving a process between consoles (nt::conattach): FreeConsole,
+/// AllocConsole, AttachConsole, `gala console attach` and `detach`.
+pub const GALA_CONSOLE_ATTACH: u32 = 0x7f84;
 /// NtCompareObjects (kernelbase's CompareObjectHandles; gala's number,
 /// unverified; BR: Chromium's handle checks).
 pub const NT_COMPARE_OBJECTS: u32 = 0x7f90;
@@ -166,6 +169,9 @@ pub const GALA_USER_OBJECT_ENUM: u32 = 0x7fa5;
 /// gala's session service (session_calls; ROADMAP RS): what shows a
 /// session's desktop (presenters) and a Test frame's pixels.
 pub const GALA_SESSION: u32 = 0x7fb0;
+/// gala's sound service (sound_calls; ROADMAP SND): the sound device's
+/// streams for the audio DLLs.
+pub const GALA_SOUND: u32 = 0x7fb8;
 /// The window station's clipboard (gala's own; nt::clipboard,
 /// clipboard_calls.rs), for user32.
 pub const GALA_CLIPBOARD_OPEN: u32 = 0x7fc0;
@@ -243,6 +249,9 @@ pub const GALA_WIN_EVENT_TAKE: u32 = 0x7f73;
 /// The notification area (Shell_NotifyIcon; ARCHITECTURE "The
 /// notification area").
 pub const GALA_TRAY_ICON: u32 = 0x7f74;
+/// The touch screens attached (GetSystemMetrics' SM_DIGITIZER and
+/// SM_MAXIMUMTOUCHES, GetPointerDevices; ARCHITECTURE "Touch").
+pub const GALA_POINTER_DEVICES: u32 = 0x7f75;
 /// The keyed mutex a Direct3D runtime hands a shared surface over with
 /// (gdi32's nine D3DKMT calls; nt::keyed_mutex). One service for all of
 /// them: the op is its first argument.
@@ -490,6 +499,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_CONSOLE_SIZE, "GalaConsoleSize", 3, gala_console_size),
     (GALA_CONSOLE_CLOSE, "GalaConsoleClose", 1, gala_console_close),
     (GALA_CONSOLE_TRACE, "GalaConsoleTrace", 4, gala_console_trace),
+    (GALA_CONSOLE_ATTACH, "GalaConsoleAttach", 4, conattach_calls::gala_console_attach),
     (NT_COMPARE_OBJECTS, "NtCompareObjects", 2, nt_compare_objects),
     (NT_SUSPEND_PROCESS, "NtSuspendProcess", 1, nt_suspend_process),
     (NT_RESUME_PROCESS, "NtResumeProcess", 1, nt_resume_process),
@@ -519,6 +529,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WIN_EVENT_NOTIFY, "GalaWinEventNotify", 4, gala_win_event_notify),
     (GALA_WIN_EVENT_TAKE, "GalaWinEventTake", 3, gala_win_event_take),
     (GALA_TRAY_ICON, "GalaTrayIcon", 4, gala_tray_icon),
+    (GALA_POINTER_DEVICES, "GalaPointerDevices", 1, gala_pointer_devices),
     (GALA_KEYED_MUTEX, "GalaKeyedMutex", 4, gala_keyed_mutex),
     (GALA_CLOCK_CONTROL, "GalaClockControl", 4, gala_clock_control),
     (GALA_RANDOM, "GalaRandom", 2, gala_random),
@@ -544,6 +555,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     ),
     (GALA_USER_OBJECT_ENUM, "GalaUserObjectEnum", 4, winsta_calls::gala_user_object_enum),
     (GALA_SESSION, "GalaSession", 5, session_calls::gala_session),
+    (GALA_SOUND, "GalaSound", 5, sound_calls::gala_sound),
     (GALA_CLIPBOARD_OPEN, "GalaClipboardOpen", 1, clipboard_calls::gala_clipboard_open),
     (GALA_CLIPBOARD_CLOSE, "GalaClipboardClose", 1, clipboard_calls::gala_clipboard_close),
     (GALA_CLIPBOARD_EMPTY, "GalaClipboardEmpty", 0, clipboard_calls::gala_clipboard_empty),
@@ -1163,12 +1175,13 @@ fn nt_write_file(call: &mut Call<'_>) -> NtStatus {
         }
         // A pseudo console's output goes to its terminal only (an ssh
         // session's would interleave with the log); `conpty=trace` logs it.
-        let pseudo = call.process.console.as_ref().is_some_and(|s| s.pseudo);
+        let session = call.process.console();
+        let pseudo = session.as_ref().is_some_and(|s| s.pseudo);
         if !pseudo {
             console::write_bytes(call.process.id, &chunk[..n]);
         }
         // A console window's session sees it too.
-        if let Some(session) = &call.process.console
+        if let Some(session) = &session
             && let Some(event) = session.write(&chunk[..n])
         {
             wait::set_signal(&event, 1);
@@ -2165,7 +2178,7 @@ fn gala_console_input(call: &mut Call<'_>) -> NtStatus {
 /// the number queued. STATUS_NOT_FOUND without a session.
 fn gala_console_input_events(call: &mut Call<'_>) -> NtStatus {
     use super::conhost::Key;
-    let Some(session) = call.process.console.clone() else { return NtStatus::NOT_FOUND };
+    let Some(session) = call.process.console() else { return NtStatus::NOT_FOUND };
     let (ptr, max, count, flags) =
         (arg!(call, 0), (arg!(call, 1) as usize).min(64), arg!(call, 2), arg!(call, 3));
     if max == 0 {
@@ -2186,6 +2199,10 @@ fn gala_console_input_events(call: &mut Call<'_>) -> NtStatus {
         let waited = wait::wait_for(ready, false, wait::Timeout::Infinite);
         if waited == NtStatus::THREAD_IS_TERMINATING {
             return waited;
+        }
+        // Left the session while it waited (its input event is set then).
+        if !call.process.in_console(&session) {
+            return NtStatus::NOT_FOUND;
         }
     };
     if flags & 1 == 0 {
@@ -2221,7 +2238,7 @@ fn gala_console_input_events(call: &mut Call<'_>) -> NtStatus {
 /// (ENABLE_PROCESSED_OUTPUT, DISABLE_NEWLINE_AUTO_RETURN: a pseudo
 /// console's LF translation). STATUS_NOT_FOUND without a session.
 fn gala_console_mode(call: &mut Call<'_>) -> NtStatus {
-    let Some(session) = call.process.console.clone() else { return NtStatus::NOT_FOUND };
+    let Some(session) = call.process.console() else { return NtStatus::NOT_FOUND };
     if arg!(call, 1) == 2 {
         session.set_output_mode(arg!(call, 0) as u32);
     } else if arg!(call, 1) == 1 {
@@ -2238,7 +2255,7 @@ fn gala_console_mode(call: &mut Call<'_>) -> NtStatus {
 /// with *Seen u32::MAX the count at once. STATUS_NOT_FOUND without a
 /// session.
 fn gala_console_ctrl(call: &mut Call<'_>) -> NtStatus {
-    let Some(session) = call.process.console.clone() else { return NtStatus::NOT_FOUND };
+    let Some(session) = call.process.console() else { return NtStatus::NOT_FOUND };
     let seen_ptr = arg!(call, 0);
     let mut seen = [0u8; 4];
     if call.process.read(seen_ptr, &mut seen).is_err() {
@@ -2280,6 +2297,13 @@ fn gala_console_ctrl(call: &mut Call<'_>) -> NtStatus {
         if waited == NtStatus::THREAD_IS_TERMINATING {
             return waited;
         }
+        // The process left the session (FreeConsole, `gala console
+        // detach`): its handler thread ends; AllocConsole and
+        // AttachConsole start another for the next one.
+        if !call.process.in_console(&session) {
+            session.forget_taker(call.process.id);
+            return NtStatus::NOT_FOUND;
+        }
     }
 }
 
@@ -2303,7 +2327,7 @@ const CTRL_EXIT_BACKSTOP_MS: i64 = 1000;
 /// process that took no Ctrl+C, or ends long after the others handled
 /// it, does not wait.
 fn ctrl_exit_ordered(call: &Call<'_>) {
-    let Some(session) = call.process.console.clone() else { return };
+    let Some(session) = call.process.console() else { return };
     let me = call.process.id;
     // The Ctrl+C it is ending with: the last one its handler took.
     let Some(count) = session.taken_by(me).filter(|&c| c != 0) else { return };
@@ -2413,7 +2437,7 @@ fn gala_console_size(call: &mut Call<'_>) -> NtStatus {
     let (id, ptr, set) = (arg!(call, 0) as u32, arg!(call, 1), arg!(call, 2));
     if set == 0 {
         let session = if id == 0 {
-            match call.process.console.clone() {
+            match call.process.console() {
                 Some(s) => s,
                 None => return NtStatus::NOT_FOUND,
             }
@@ -3306,6 +3330,24 @@ fn gala_window_set_title(call: &mut Call<'_>) -> NtStatus {
     NtStatus::SUCCESS
 }
 
+/// GalaPointerDevices(*Info): the touch screens attached (USB HID
+/// digitizers and virtio-input multi-touch devices) as four u32: how many,
+/// the most contacts any follows at once, and two reserved (0).
+fn gala_pointer_devices(call: &mut Call<'_>) -> NtStatus {
+    #[cfg(metal)]
+    let (n, max) = crate::input::touch_screens();
+    // gala-um and the web platform read no input devices of their own.
+    #[cfg(not(metal))]
+    let (n, max) = (0u32, 0u32);
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&n.to_le_bytes());
+    out[4..8].copy_from_slice(&max.to_le_bytes());
+    if call.process.write(arg!(call, 0), &out).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    NtStatus::SUCCESS
+}
+
 /// GalaScreenInfo(*Info): the screen and its work area (without the
 /// taskbar; the whole screen in kiosk mode) as two RECTs (left, top, right, bottom as i32); DEFAULT_SIZE
 /// for a desktop nothing shows; STATUS_NOT_SUPPORTED only when it cannot
@@ -3326,22 +3368,24 @@ fn gala_screen_info(call: &mut Call<'_>) -> NtStatus {
 
 /// GalaWindowInput(*Records, MaxRecords, *Count): takes the input waiting
 /// for the calling process's windows, oldest first, without waiting. A
-/// record is 24 bytes: the window's id (u32), the message (u32), wParam
-/// (u64), lParam (u64).
+/// record is 32 bytes: the window's id (u32), the message (u32), wParam
+/// (u64), lParam (u64), and what the message carries beside them (u64:
+/// a WM_POINTER message's pointer type and frame, `InputEvent::extra`).
 fn gala_window_input(call: &mut Call<'_>) -> NtStatus {
     use super::desktop::InputEvent;
     let (buf, max, count_ptr) =
         (arg!(call, 0), (arg!(call, 1) as u32).min(64) as usize, arg!(call, 2));
-    let mut events = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 64];
+    let mut events = [InputEvent::NONE; 64];
     let n =
         super::desktop::take_input(&call.process.desk.shell, call.process.id, &mut events[..max]);
     for (i, e) in events[..n].iter().enumerate() {
-        let mut record = [0u8; 24];
+        let mut record = [0u8; 32];
         record[0..4].copy_from_slice(&e.window.to_le_bytes());
         record[4..8].copy_from_slice(&e.message.to_le_bytes());
         record[8..16].copy_from_slice(&e.wparam.to_le_bytes());
         record[16..24].copy_from_slice(&e.lparam.to_le_bytes());
-        if call.process.write(buf + 24 * i as u64, &record).is_err() {
+        record[24..32].copy_from_slice(&e.extra.to_le_bytes());
+        if call.process.write(buf + 32 * i as u64, &record).is_err() {
             return NtStatus::ACCESS_VIOLATION;
         }
     }
@@ -6331,6 +6375,11 @@ impl Call<'_> {
             let ea = tri!(self.ea_buffer(ea.0, ea.1));
             (tri!(super::afd::open(&ea, &self.process.quota)), file::FILE_OPENED)
         } else if let Some(body) = tri!(self.names_console(attrs_ptr)) {
+            // Without a console (FreeConsole) there is none to open, as
+            // Windows answers (ERROR_INVALID_HANDLE).
+            if self.process.console_freed.load(core::sync::atomic::Ordering::Acquire) {
+                return NtStatus::INVALID_HANDLE;
+            }
             let Ok(object) = KObject::new(body) else { return NtStatus::NO_MEMORY };
             (object, file::FILE_OPENED)
         } else if let Some(volume) = tri!(self.names_volume(attrs_ptr)) {
@@ -6365,7 +6414,18 @@ impl Call<'_> {
             (tri!(super::wlan::open(self.process.id)), file::FILE_OPENED)
         } else if let Some(port) = tri!(self.names_serial(attrs_ptr)) {
             // One open at a time (STATUS_ACCESS_DENIED for a second).
-            (tri!(super::serial::open(usize::from(port), self.process.id)), file::FILE_OPENED)
+            let synchronous = options
+                & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
+                != 0;
+            let port = usize::from(port);
+            (
+                tri!(super::serial::open(
+                    port,
+                    self.process.id,
+                    super::serial::Opener::Nt { synchronous }
+                )),
+                file::FILE_OPENED,
+            )
         } else if let Some(name) = tri!(self.pipe_name(attrs_ptr)) {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
@@ -7071,6 +7131,8 @@ fn wlan_control(
         wlan::IOCTL_SET_PROFILE => answer(&wlan::set_profile(file, packet)?),
         wlan::IOCTL_DELETE_PROFILE => wlan::delete_profile(file, packet).map(|()| 0),
         wlan::IOCTL_SET_PROFILE_LIST => wlan::set_profile_list(file, packet).map(|()| 0),
+        wlan::IOCTL_TRIAL => answer(&wlan::trial(file, packet)?),
+        wlan::IOCTL_TRIAL_STATUS => answer(&wlan::trial_status(packet)?),
         _ => {
             super::ledger::record("NtDeviceIoControlFile", "wlan", u64::from(code));
             Err(NtStatus::INVALID_DEVICE_REQUEST)
@@ -7194,9 +7256,24 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::SUCCESS;
     }
     if let ObjectBody::SerialFile(port) = &entry.object.body {
+        // An overlapped handle's WaitCommEvent may pend.
+        if code == super::serial::IOCTL_SERIAL_WAIT_ON_MASK && !port.synchronous {
+            if output_len < 4 {
+                return NtStatus::BUFFER_TOO_SMALL;
+            }
+            let event = tri!(start_io(call, &entry.object, event));
+            let request = tri!(serial_request(call, port, event, iosb, output, 4));
+            let status = super::serial::start(port, super::serial::Start::Wait, request);
+            if status.0 >= 0xc000_0000 {
+                // Failed in its call: only the return value (the handle
+                // signaled again, as start_io left it unsignaled).
+                wait::set_signal(&entry.object, 1);
+            }
+            return status;
+        }
         // The structures of ntddser.h hold no pointers: a 32-bit caller's
-        // are the same. Every request completes in the call
-        // (WAIT_ON_MASK waits here).
+        // are the same. Every other request completes in the call
+        // (a synchronous handle's WAIT_ON_MASK waits here).
         let apc = tri!(io_apc(call, iosb));
         let mut data = [0u8; 64];
         let n = (input_len as usize).min(data.len());
@@ -7345,6 +7422,8 @@ fn nt_cancel_io_file_ex(call: &mut Call<'_>) -> NtStatus {
             super::notify::cancel(f.lock_owner(), &call.process, target)
         }
         ObjectBody::Pipe(end) => end.cancel(&call.process, target),
+        // An overlapped serial port's pending reads, writes and waits.
+        ObjectBody::SerialFile(port) => super::serial::cancel(port, call.process.id, target),
         _ => 0,
     };
     if cancelled == 0 {
@@ -7419,7 +7498,7 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         // DETACHED_PROCESS: no console.
         None
     } else {
-        call.process.console.clone()
+        call.process.console()
     };
     let image = tri!(call.read_wide(u64_at(0), u32_at(8)));
     let command_line = tri!(utf8_of(&tri!(call.read_wide(u64_at(16), u32_at(24)))));
@@ -7986,13 +8065,15 @@ fn nt_read_file(call: &mut Call<'_>) -> NtStatus {
         tri!(call.write_iosb(iosb, status, 0));
         return status;
     }
-    // A console window's input: a cooked line (waits for Enter).
-    if matches!(entry.object.body, ObjectBody::ConsoleInput)
-        && let Some(session) = call.process.console.clone()
-    {
+    // A console window's input: a cooked line (waits for Enter). The
+    // process's session is looked at again after each wait: one that
+    // left it while it waited (`gala console detach`, FreeConsole; the
+    // session's input event is set then) reads from the one it is in
+    // now, or, in none, is refused as below.
+    if matches!(entry.object.body, ObjectBody::ConsoleInput) {
         let mut bytes = [0u8; 4096];
         let want = (length as usize).min(bytes.len());
-        loop {
+        while let Some(session) = call.process.console() {
             // The keys typed so far are edited (and echoed) now.
             if let Some(event) = session.cook() {
                 wait::set_signal(&event, 1);
@@ -8106,6 +8187,29 @@ fn serial_io(
     if entry.access & needed == 0 {
         return NtStatus::ACCESS_DENIED;
     }
+    if !port.synchronous {
+        let event = tri!(start_io(call, &entry.object, arg!(call, 1)));
+        let op = if write {
+            // Its bytes are copied now: the request may outlive the call.
+            let mut data = Vec::new();
+            if data.try_reserve_exact(length as usize).is_err() {
+                return NtStatus::INSUFFICIENT_RESOURCES;
+            }
+            data.resize(length as usize, 0);
+            if call.process.read(buffer, &mut data).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            super::serial::Start::Write(data)
+        } else {
+            super::serial::Start::Read(length as usize)
+        };
+        let request = tri!(serial_request(call, port, event, iosb, buffer, length));
+        let status = super::serial::start(port, op, request);
+        if status.0 >= 0xc000_0000 {
+            wait::set_signal(&entry.object, 1);
+        }
+        return status;
+    }
     let apc = tri!(io_apc(call, iosb));
     let event = tri!(start_io(call, &entry.object, arg!(call, 1)));
     let (status, done) = if write {
@@ -8125,6 +8229,47 @@ fn serial_io(
     }
     finish_io(&entry.object, event.as_ref(), apc, status);
     status
+}
+
+/// The request of an overlapped I/O on serial port `port` (arguments as
+/// NtReadFile's: ApcRoutine 2, ApcContext 3; NtDeviceIoControlFile's
+/// are in the same places), which may pend (nt::serial::start).
+fn serial_request(
+    call: &Call<'_>,
+    port: &super::serial::File,
+    event: Option<ObjectRef>,
+    iosb: u64,
+    buffer: u64,
+    length: u32,
+) -> Result<super::notify::Request, NtStatus> {
+    let routine = call.arg(2)?;
+    let apc = if routine == 0 {
+        None
+    } else {
+        let apc = thread::UserApc::new(routine, [call.arg(3)?, iosb, 0], false);
+        thread::current().map(|t| (t, apc))
+    };
+    let modes = port.modes.load(core::sync::atomic::Ordering::Acquire);
+    super::notify::Request {
+        process: call.process.clone(),
+        iosb,
+        buffer,
+        length,
+        event,
+        port: port.completion.lock().clone(),
+        apc_context: call.arg(3)?,
+        apc,
+        // FILE_SKIP_SET_EVENT_ON_HANDLE: the handle's own signal is left
+        // alone.
+        file_signal: if modes & 2 != 0 {
+            KArc::try_new(Dispatcher::new(0)).map_err(|_| NtStatus::NO_MEMORY)?
+        } else {
+            port.dispatcher.clone()
+        },
+        done: None,
+        reserved: None,
+    }
+    .reserve()
 }
 
 /// Posts a completed I/O to the file's completion port, if it has one:
@@ -8623,6 +8768,48 @@ fn set_socket_information(
     NtStatus::SUCCESS
 }
 
+/// NtSetInformationFile on a serial port: the completion port
+/// (CreateIoCompletionPort) and the notification modes
+/// (SetFileCompletionNotificationModes).
+fn set_serial_information(
+    call: &Call<'_>,
+    port: &super::serial::File,
+    iosb: u64,
+    buffer: u64,
+    length: usize,
+    class: u64,
+) -> NtStatus {
+    match class {
+        FILE_COMPLETION_INFORMATION => {
+            if length < 16 {
+                return NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            let (p, key) = (tri!(call.read_u64(buffer)), tri!(call.read_u64(buffer + 8)));
+            let p = tri!(io_completion_object(call, p, super::object::IO_COMPLETION_MODIFY_STATE));
+            *port.completion.lock() = Some((p, key));
+        }
+        FILE_IO_COMPLETION_NOTIFICATION_INFORMATION => {
+            // ULONG Flags: modes can be added, not removed.
+            if length < 4 {
+                return NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            let mut b = [0u8; 4];
+            if call.process.read(buffer, &mut b).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            let flags = u32::from_le_bytes(b);
+            if flags & !3 != 0 {
+                super::ledger::record("NtSetInformationFile", "completion mode", u64::from(flags));
+                return NtStatus::INVALID_PARAMETER;
+            }
+            port.modes.fetch_or(flags, core::sync::atomic::Ordering::AcqRel);
+        }
+        _ => return NtStatus::INVALID_INFO_CLASS,
+    }
+    tri!(call.write_iosb(iosb, NtStatus::SUCCESS, 0));
+    NtStatus::SUCCESS
+}
+
 /// FilePipeInformation (23): FILE_PIPE_INFORMATION { ReadMode,
 /// CompletionMode } (SetNamedPipeHandleState).
 const FILE_PIPE_INFORMATION: u64 = 23;
@@ -8701,6 +8888,9 @@ fn nt_set_information_file(call: &mut Call<'_>) -> NtStatus {
     }
     if let ObjectBody::Pipe(end) = &entry.object.body {
         return set_pipe_information(call, end, iosb, buffer, length, class);
+    }
+    if let ObjectBody::SerialFile(port) = &entry.object.body {
+        return set_serial_information(call, port, iosb, buffer, length, class);
     }
     if let ObjectBody::Disk(disk) = &entry.object.body {
         if class != FILE_POSITION_INFORMATION {
@@ -9544,8 +9734,13 @@ mod security_calls;
 #[path = "winsta_calls.rs"]
 mod winsta_calls;
 
+#[path = "conattach_calls.rs"]
+mod conattach_calls;
 #[path = "session_calls.rs"]
 mod session_calls;
+
+#[path = "sound_calls.rs"]
+mod sound_calls;
 
 #[path = "fwenv_calls.rs"]
 mod fwenv_calls;

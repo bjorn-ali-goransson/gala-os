@@ -62,6 +62,30 @@ pub struct Session {
     /// Set whenever a process's handler thread takes a Ctrl+C: a process
     /// ending because of one waits on it (`others_took`).
     pub ctrl_taken: ObjectRef,
+    /// What made it (`Origin` as u8): a session made for a running
+    /// process closes when the last process leaves it (nt::conattach).
+    origin: core::sync::atomic::AtomicU8,
+}
+
+/// What made a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A program started with it (`console=`, the start menu, ConPTY).
+    Start = 0,
+    /// AllocConsole, for the calling process.
+    Alloc = 1,
+    /// `gala console attach`, for a running process.
+    Attach = 2,
+}
+
+impl Origin {
+    pub fn name(self) -> &'static str {
+        match self {
+            Origin::Start => "start",
+            Origin::Alloc => "AllocConsole",
+            Origin::Attach => "gala console attach",
+        }
+    }
 }
 
 /// The console's input modes (SetConsoleMode) the session acts on.
@@ -200,8 +224,27 @@ impl Session {
             ctrl_event,
             ctrl_raised_ns: core::sync::atomic::AtomicU64::new(0),
             ctrl_taken,
+            origin: core::sync::atomic::AtomicU8::new(Origin::Start as u8),
         })
         .map_err(|_| NtStatus::NO_MEMORY)
+    }
+
+    /// What made it.
+    pub fn origin(&self) -> Origin {
+        match self.origin.load(core::sync::atomic::Ordering::Relaxed) {
+            1 => Origin::Alloc,
+            2 => Origin::Attach,
+            _ => Origin::Start,
+        }
+    }
+
+    pub fn set_origin(&self, origin: Origin) {
+        self.origin.store(origin as u8, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Bytes of output its host has not taken yet.
+    pub fn pending_output(&self) -> usize {
+        self.inner.lock().len
     }
 
     /// Output from one of the session's processes; the host's event to
@@ -547,7 +590,7 @@ pub fn close(s: &KArc<Session>) -> usize {
     let Ok(running) = super::process::running() else { return 0 };
     let mut ended = 0;
     for p in running.iter() {
-        let member = p.console.as_ref().is_some_and(|c| KArc::ptr_eq(c, s));
+        let member = p.in_console(s);
         if member && p.id != host && p.id != s.owner {
             super::process::terminate(p, NtStatus::CONTROL_C_EXIT, false);
             ended += 1;
@@ -570,8 +613,67 @@ pub fn process_ended(pid: u64) {
     };
     if let Some(s) = hosted {
         crate::info!("console: session {} closes: its host (pid {pid}) ended", s.id);
+        // Processes `gala console attach` put in it are let go (their
+        // window was closed), not ended with it.
+        super::conattach::host_ended(&s);
         close(&s);
     }
+}
+
+/// Every session that is open, for the state dump
+/// (`statedump: consoles: ...`): `#id origin host=pid [pseudo]
+/// [closed] pending=bytes members=pid,pid`, or `none`.
+pub struct Summary;
+
+impl core::fmt::Display for Summary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Ok(sessions) = crate::mm::heap::try_to_vec(&SESSIONS.lock()[..]) else {
+            return f.write_str("(no memory to list them)");
+        };
+        let running = super::process::running().ok();
+        let mut any = false;
+        for s in sessions.iter().filter(|s| !s.is_closed() || s.pending_output() > 0) {
+            if any {
+                f.write_str("; ")?;
+            }
+            any = true;
+            let members = running.as_deref().unwrap_or(&[]);
+            let members = members.iter().filter(|p| p.in_console(s)).map(|p| p.id);
+            write_session(f, s, members)?;
+        }
+        if !any {
+            f.write_str("none")?;
+        }
+        Ok(())
+    }
+}
+
+/// One session as `Summary` shows it, its member processes `members`.
+fn write_session(
+    f: &mut core::fmt::Formatter<'_>,
+    s: &Session,
+    members: impl Iterator<Item = u64>,
+) -> core::fmt::Result {
+    write!(f, "#{} {} host={}", s.id, s.origin().name(), s.host())?;
+    if s.pseudo {
+        f.write_str(" pseudo")?;
+    }
+    if s.is_closed() {
+        f.write_str(" closed")?;
+    }
+    write!(f, " pending={} members=", s.pending_output())?;
+    let mut first = true;
+    for pid in members {
+        if !first {
+            f.write_str(",")?;
+        }
+        first = false;
+        write!(f, "{pid}")?;
+    }
+    if first {
+        f.write_str("none")?;
+    }
+    Ok(())
 }
 
 pub fn find(id: u32) -> Option<KArc<Session>> {
@@ -701,6 +803,28 @@ mod tests {
         s.set_mode(0);
         assert_eq!(s.push_input(&[key(3)]), (1, false));
         assert_eq!(s.ctrl_count(), 1);
+    }
+
+    #[test]
+    fn a_session_is_shown_with_its_origin_host_and_members() {
+        struct Shown<'a>(&'a Session, &'a [u64]);
+        impl core::fmt::Display for Shown<'_> {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                write_session(f, self.0, self.1.iter().copied())
+            }
+        }
+        let s = Session::new().unwrap();
+        assert_eq!(s.origin(), Origin::Start);
+        s.set_origin(Origin::Attach);
+        s.write(b"abc");
+        let text = alloc::format!("{}", Shown(&s, &[12, 16]));
+        assert_eq!(
+            text,
+            alloc::format!("#{} gala console attach host=0 pending=3 members=12,16", s.id)
+        );
+        s.close();
+        let text = alloc::format!("{}", Shown(&s, &[]));
+        assert!(text.ends_with("host=0 closed pending=3 members=none"), "{text}");
     }
 
     #[test]

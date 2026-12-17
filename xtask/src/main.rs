@@ -79,6 +79,7 @@ mod report;
 #[path = "../../kernel/src/trust/sha256.rs"]
 mod sha256;
 mod snapshot;
+mod sound;
 mod triage;
 mod trust;
 
@@ -383,6 +384,11 @@ const USER_DLLS: &[Dll] = &[
     // NetworkListManager (netprofm_test; Word asks for its class object
     // while it starts up and dies of an unregistered class).
     Dll { package: "netprofm", file: "netprofm.dll", exported_as: "testnetprofm.dll" },
+    // mmdevapi.dll and audioses.dll: WASAPI's endpoints (the class
+    // MMDeviceEnumerator) and its shared-mode audio client on the
+    // kernel's mixer (audio_test; ARCHITECTURE "Sound").
+    Dll { package: "mmdevapi", file: "mmdevapi.dll", exported_as: "testmmdevapi.dll" },
+    Dll { package: "audioses", file: "audioses.dll", exported_as: "testaudioses.dll" },
     // wbemprox.dll: WMI's locator, the class WbemLocator (wbemprox_test;
     // Word asks for its class object while it starts up and dies of an
     // unregistered class).
@@ -824,6 +830,16 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("usb_input", "kernel32.dll", "Windows/System32"),
     ("usb_input", "user32.dll", "Windows/System32"),
     ("usb_input", "gdi32.dll", "Windows/System32"),
+    ("touch", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("touch", "ntdll.dll", "Windows/System32"),
+    ("touch", "kernel32.dll", "Windows/System32"),
+    ("touch", "user32.dll", "Windows/System32"),
+    ("touch", "gdi32.dll", "Windows/System32"),
+    ("usb_tablet", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("usb_tablet", "ntdll.dll", "Windows/System32"),
+    ("usb_tablet", "kernel32.dll", "Windows/System32"),
+    ("usb_tablet", "user32.dll", "Windows/System32"),
+    ("usb_tablet", "gdi32.dll", "Windows/System32"),
     ("console_window", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     // UAC's consent prompt (uac_consent_yes, uac_consent_no): runas_test's
     // child is a console program, started elevated in a console window.
@@ -870,6 +886,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("console_window", "kernel32.dll", "Windows/System32"),
     ("console_window", "user32.dll", "Windows/System32"),
     ("console_window", "gdi32.dll", "Windows/System32"),
+    // console_attach: `gala console attach` starts System32's conhost.exe
+    // for a running program (ROADMAP CA).
+    ("console_attach", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("console_attach", "user/bin/conhost.exe", "Windows/System32"),
+    ("console_attach", "ntdll.dll", "Windows/System32"),
+    ("console_attach", "kernel32.dll", "Windows/System32"),
+    ("console_attach", "user32.dll", "Windows/System32"),
+    ("console_attach", "gdi32.dll", "Windows/System32"),
     ("rtl_test", "ntdll.dll", "Windows/System32"),
     ("rtl_test", "kernel32.dll", "Windows/System32"),
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
@@ -979,6 +1003,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("serial_test", "ntdll.dll", "Windows/System32"),
     ("serial_test", "kernel32.dll", "Windows/System32"),
     ("serial_test", "advapi32.dll", "Windows/System32"),
+    ("serial_test", "setupapi.dll", "Windows/System32"),
     ("wlan_connect_test", "ntdll.dll", "Windows/System32"),
     ("wlan_connect_test", "kernel32.dll", "Windows/System32"),
     ("wlan_connect_test", "advapi32.dll", "Windows/System32"),
@@ -1683,6 +1708,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_prctl_pie", "user/lx/bin/prctl_test-pie", "lx"),
     ("lx_pty", "user/lx/bin/pty_test", "lx"),
     ("lx_pty_pie", "user/lx/bin/pty_test-pie", "lx"),
+    ("lx_serial", "user/lx/bin/serial_test", "lx"),
+    ("lx_usb_serial", "user/lx/bin/serial_test", "lx"),
     ("lx_eventfd", "user/lx/bin/eventfd_test", "lx"),
     ("lx_eventfd_pie", "user/lx/bin/eventfd_test-pie", "lx"),
     ("lx_procfs", "user/lx/bin/procfs_test", "lx"),
@@ -2025,6 +2052,16 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("netprofm_test", "netprofm.dll", "Windows/System32"),
     ("netprofm_test", "user/bin/netprofm_test.exe", "gala"),
+    // WASAPI through COM (user/audio_test): ole32 finds mmdevapi.dll by
+    // its class, which loads audioses.dll for the audio client.
+    ("audio_test", "ntdll.dll", "Windows/System32"),
+    ("audio_test", "kernel32.dll", "Windows/System32"),
+    ("audio_test", "msvcrt.dll", "Windows/System32"),
+    ("audio_test", "ole32.dll", "Windows/System32"),
+    ("audio_test", "advapi32.dll", "Windows/System32"),
+    ("audio_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("audio_test", "mmdevapi.dll", "Windows/System32"),
+    ("audio_test", "audioses.dll", "Windows/System32"),
     ("wbemprox_test", "ntdll.dll", "Windows/System32"),
     ("wbemprox_test", "kernel32.dll", "Windows/System32"),
     ("wbemprox_test", "msvcrt.dll", "Windows/System32"),
@@ -4145,8 +4182,10 @@ const USER_PROGRAMS: &[&str] = &[
     "gui_test",
     "paint_thread_test",
     "usbinput_test",
+    "touch_test",
     "conhost",
     "console_window_test",
+    "console_attach_test",
     "wsl",
     "wsl_test",
     "taskmgr",
@@ -4187,6 +4226,8 @@ const USER_PROGRAMS: &[&str] = &[
     "gaps_test",
     "start_menu_test",
     "kiosk_test",
+    "sound_test",
+    "audio_test",
     "linux_menu_test",
     "pk_install_test",
     "profile_test",
@@ -5112,6 +5153,10 @@ fn unit_tests() -> Result {
     // The lock gala's DLLs change their own tables under: what it does
     // on each failed try, and the row it writes when it waits.
     run_cmd(cargo().args(["test", "--package", "gala_lock"]))?;
+    // The audio DLLs' formats and conversion (WAVEFORMATEX parsing, float
+    // and PCM to the mix's samples, channel mapping, resampling;
+    // ROADMAP SND step 2).
+    run_cmd(cargo().args(["test", "--package", "gala_audio"]))?;
     // Schannel's TLS engine (both sides in memory; ROADMAP TLS).
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
@@ -6676,6 +6721,55 @@ enum Boot {
 /// must not hold).
 const EVENT_EXPECT: &[(&str, &[&str])] = &[
     (
+        // A playback stream's life (`events=sound`): set up, started,
+        // starved only once the whole tone was played, stopped, closed;
+        // no device error, no lost frame.
+        "sound_test",
+        &[
+            r#""ev":"sound open","stream":0,"input":false,"pid":4,"rate":48000,"channels":2,"bits":16,"float":false,"period_frames":480,"periods":8"#,
+            r#""ev":"sound start","stream":0,"input":false,"pid":4,"position":0"#,
+            r#""ev":"sound underrun","stream":0,"pid":4,"position":51840,"queued":0"#,
+            r#""ev":"sound stop","stream":0,"input":false,"pid":4,"position":51840,"program_frames":51840"#,
+            r#""ev":"sound close","stream":0,"input":false,"pid":4,"position":51840,"program_frames":51840"#,
+            r#"!"ev":"sound error""#,
+            r#"!"ev":"sound reset""#,
+        ],
+    ),
+    (
+        // WASAPI on the kernel's mixer (`events=sound`): the mix opened
+        // at the device's format, the converted client (44100 Hz mono
+        // 16-bit, timer driven) and the event-driven float one at the mix
+        // format (a 200 ms buffer), each started and closed; no device
+        // error.
+        "audio_test",
+        &[
+            r#""ev":"sound mix open","stream":0,"input":false,"rate":48000,"channels":2,"bits":16,"float":false,"period_frames":480,"periods":8"#,
+            r#""rate":44100,"channels":1,"bits":16,"float":false,"event_driven":false,"converted":true,"#,
+            r#""rate":48000,"channels":2,"bits":32,"float":true,"event_driven":true,"converted":false,"buffer_frames":9600,"period_frames":480,"#,
+            r#""ev":"sound client start","#,
+            r#""ev":"sound client stop","#,
+            r#""ev":"sound client close","#,
+            r#""ev":"sound mix close","#,
+            r#"!"ev":"sound error""#,
+        ],
+    ),
+    (
+        // Two processes on one mix: the second client starts while the
+        // first runs.
+        "audio_mix",
+        &[r#""position":0,"clients":2,"running":2"#, r#"!"ev":"sound error""#],
+    ),
+    (
+        // A capture client on the capture endpoint's mix, nothing dropped.
+        "audio_capture",
+        &[
+            r#""ev":"sound mix open","stream":1,"input":true,"rate":48000,"channels":2,"bits":16"#,
+            r#""ev":"sound client open","#,
+            r#"!"ev":"sound client overrun""#,
+            r#"!"ev":"sound error""#,
+        ],
+    ),
+    (
         // The installer's steps (ACTION_SETUP_STEP): the disk listed, the
         // confirmation, each install step done, the end.
         "install_from_menu",
@@ -7155,10 +7249,13 @@ const UEFI_SCENARIOS: &[&str] = &[
     "hook_match_test",
     "paint_thread_test",
     "usb_input",
+    "touch",
+    "usb_tablet",
     "virtio_gpu",
     "virtio_gpu_reset",
     "filezilla",
     "console_window",
+    "console_attach",
     "wsl_terminal",
     "start_menu",
     // Kiosk mode's program covers the screen (the host reads its pixels).
@@ -7179,6 +7276,20 @@ const UEFI_SCENARIOS: &[&str] = &[
 /// firmware's framebuffer is not shown once the kernel runs) instead of
 /// QEMU's standard VGA; ARCHITECTURE "Plan: graphics and GPU".
 const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset"];
+
+/// Scenarios whose machine has a virtio sound device (QEMU's
+/// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
+/// xtask checks after the run (`sound::check_wav`; ROADMAP SND).
+const SOUND_SCENARIOS: &[&str] = &["sound_test", "audio_test", "audio_mix"];
+
+/// SOUND_SCENARIOS whose file is two programs' tones mixed
+/// (`sound::check_mix`) rather than one tone (`sound::check_wav`).
+const SOUND_MIX_SCENARIOS: &[&str] = &["audio_mix"];
+
+/// Scenarios whose machine has a virtio sound device on QEMU's `none`
+/// audiodev, whose input is silence (`sound::capture_args`): capture,
+/// which the wav audiodev cannot give (it has no input).
+const SOUND_CAPTURE_SCENARIOS: &[&str] = &["sound_capture", "audio_capture"];
 
 /// What xtask's host-side client does in a net scenario.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -8554,6 +8665,12 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
             "-device",
             "usb-mouse,bus=xhci.0",
         ]);
+    }
+    if USB_TABLET_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0"]);
+    }
+    if TOUCH_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-device", "virtio-multitouch-pci"]);
     }
     // KVM when available, otherwise software emulation; an `-accel` in
     // XTASK_QEMU_ARGS replaces both (`-accel tcg,thread=multi` reproduces
@@ -10162,13 +10279,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // functions over \Device\Serial1, the 16550 at 0x2f8): QEMU's
         // second serial port is a socket to xtask's serial peer
         // (SERIAL_SCENARIOS), which answers each line in upper case.
+        // The UART is interrupt driven (IRQ 3 through the I/O APIC), and
+        // an overlapped handle's requests pend, complete and cancel.
         name: "serial_test",
         cmdline: "qemu_exit run=serial_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "serial: \\Device\\Serial1 (COM2): a 16550 at I/O 0x2f8",
+            "ioapic: ISA IRQ 3 -> GSI 3",
+            "serial: \\Device\\Serial1 (COM2): a 16550 at I/O 0x2f8, IRQ 3",
+            "serial: COM2: in the Plug and Play tree as ACPI\\PNP0501\\2, \"Communications Port (COM2)\"",
             "serial_test: info SERIALCOMM \\Device\\Serial1 = COM2",
+            "serial_test: info SetupAPI Ports: ACPI\\PNP0501\\2 PortName COM2, \"Communications Port (COM2)\", ACPI\\PNP0501",
+            "serial_test: info SetupAPI COMPORT interface \\\\?\\ACPI#PNP0501#2#{86e0d1e0-8089-11d0-9ce4-08003e301f73} PortName COM2",
             "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial: COM2: XON/XOFF: 1 XOFF and 0 XON received, 0 XOFF and 0 XON sent; sending paused",
+            "the far end held off (XOFF sent)",
+            "serial_test: info XON/XOFF: ok",
+            "serial_test: info pending read completed: OV1\\x0a",
+            "serial: COM2: a pending read of pid",
+            "serial_test: info cancelled read with bytes taken: 5 bytes, PART\\x0a",
+            "bytes it had taken are handed back with it",
+            "serial_test: info completion port: the cancelled wait's packet, error 995",
+            "requests pended, 4 cancelled",
+            "serial_test: info overlapped: ok",
             "serial_test: ok",
             "exited with status 0x00000000",
             "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
@@ -10187,11 +10320,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "usb: serial: FTDI on port",
             "serial: \\Device\\USBSER000 (COM3): FTDI",
+            "serial: COM3: in the Plug and Play tree as USB\\VID_0403&PID_6001\\1&gala&0&",
             "serial_test: info SERIALCOMM \\Device\\USBSER000 = COM3",
+            "serial_test: info SetupAPI Ports: USB\\VID_0403&PID_6001\\1&gala&0&",
+            "PortName COM3, \"USB Serial Port (COM3)\", USB\\VID_0403&PID_6001, FTDI, at Port_#",
             "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: info XON/XOFF: ok",
+            "serial_test: info overlapped: ok",
             "serial_test: unplugging COM3",
             "device unplugged",
             "serial: COM3: the device is gone",
+            "removed from the Plug and Play tree",
             "serial_test: info after the unplug ClearCommError fails with 22",
             "serial_test: COM3 gone; plugging it back",
             "device plugged in",
@@ -10220,21 +10359,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // WF layer 2: connecting and the profiles over the simulated
-        // adapter. The program's own profiles (saved, refused, read,
-        // reordered, deleted), then a temporary profile with a wrong
-        // pass-phrase (connection_attempt_fail, a failed
-        // connection_complete), the saved gala-wpa2 (connected),
-        // a disconnection, and gala-wpa2 again. The boot user `gala` is
-        // not elevated: the plaintext key is refused (wlan_persist reads
-        // it as SYSTEM).
+        // WF layers 2 and 3: connecting and the profiles over the
+        // simulated adapter. The program's own profiles (saved, refused,
+        // read, reordered, deleted), then a temporary profile with a
+        // wrong pass-phrase (over the air: the AP cannot verify message
+        // 2's MIC, resends message 1 and deauthenticates the station with
+        // reason 15; connection_attempt_fail and a failed
+        // connection_complete, the PSK mismatch), the saved gala-wpa2
+        // (the 4-way handshake, CCMP), a disconnection (a
+        // Deauthentication, reason 3), and gala-wpa2 again. The boot user
+        // `gala` is not elevated: the plaintext key is refused
+        // (wlan_persist reads it as SYSTEM).
         name: "wlan_connect_test",
         cmdline: "qemu_exit wlan=sim run=wlan_connect_test.exe args=profiles%20connect%20gala-wpa2",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "info: elevated no",
             " set profile \"gala-test-b\" at 0: added at the top",
-            "fails in 100 ms, reason 0x48014 (the key is not the network's)",
+            "wlan: mlme: \"gala-wpa2\": message 1 again",
+            "wlan: ap \"gala-wpa2\": station gone (deauthenticated, reason 15: ",
+            "wifi: association with \"gala-wpa2\" (02:67:61:6c:61:01) failed: message 2 not answered: pass-phrase mismatch suspected (reason 0x48014: the key is not the network's)",
+            "wlan: mlme: \"gala-wpa2\": 4-way handshake done, PTK and GTK installed",
+            "wlan: mlme: left \"gala-wpa2\" with a Deauthentication, reason 3",
             "info: notification ",
             "ok:   connection_complete's reason is WLAN_REASON_CODE_SUCCESS",
             "ok:   wlan_interface_state_disconnected",
@@ -10270,10 +10416,38 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "wifi: scan: 3 networks",
+            // gala-wpa3 is SAE: a wrong pass-phrase fails its confirm,
+            // the right one joins with MFP.
+            "wifi: association with \"gala-wpa3\" (02:67:61:6c:61:02) failed: confirm mismatch (wrong password?) (reason 0x48014",
+            "wlan: mlme: \"gala-wpa3\": 4-way handshake done, PTK and GTK installed, IGTK too (MFP in use)",
             "wifi: connect gala-wpa3: couldn't connect to gala-wpa3: wrong password",
             "wifi: connect gala-wpa3: connected",
             "wifi: disconnect: disconnected from gala-wpa2",
             "wifi: forget gala-wpa3: forgotten",
+            "wifi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 3: `gala wifi connect --trial`, the change of network
+        // made from afar (wifi_test's `trial`): a trial of gala-wpa3 with
+        // a wrong pass-phrase (SAE fails) and of the isolated gala-open
+        // that must reach 10.0.2.2 both roll back to gala-wpa2, the
+        // kernel's trial thread probing over CCMP and connecting the
+        // previous profile again; gala-wpa3 with the right pass-phrase
+        // reaches its gateway and is kept.
+        name: "wifi_trial",
+        cmdline: "qemu_exit wlan=sim run=wifi_test.exe args=trial",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "wifi: trial 1: joining \"gala-wpa3\" for 5 s",
+            "wifi: trial 1: \"gala-wpa3\" did not connect: reason 0x48014",
+            "wifi: trial 1: rolling back to \"gala-wpa2\"",
+            "wifi: trial 2: probe 1: 10.0.2.2 did not answer",
+            "wlan: ap \"gala-open\": echo to 10.0.2.2 not answered (no route: an isolated network)",
+            "wifi: trial 2: rolled back",
+            "wifi: trial 3: probe 1: the network's gateway answered after",
+            "wifi: trial 3: kept \"gala-wpa3\"",
             "wifi_test: ok",
             "exited with status 0x00000000",
         ],
@@ -10859,6 +11033,33 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP CA: AttachConsole, AllocConsole and FreeConsole as
+        // Windows answers them, then `gala console attach` gives a
+        // program that is already writing a console window (its ticks
+        // appear there, CONSOLE_ATTACH_SCREEN types a line it reads),
+        // `gala console detach` lets it go, and a second attach gives it
+        // another window.
+        name: "console_attach",
+        cmdline: "qemu_exit wallpaper=night run=console_attach_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "console_attach_test: child attached to its parent's console",
+            "console_attach_test: child in a console of its own",
+            "console_attach_test: kernel32 ok",
+            "console_attach_test: tick 1",
+            "(console_attach_test.exe) attached to console",
+            "console_attach_test: attached",
+            "xtask: screen ok",
+            "console_attach_test: writer read hi",
+            "(console_attach_test.exe) detached from console",
+            "console_attach_test: detached",
+            "console_attach_test: attached again",
+            "console_attach_test: writer read ok",
+            "console_attach_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // ROADMAP SM: the start menu's Command Prompt (gala's cmd.exe in a
         // console window) and an install-on-click tile (7-Zip, not
         // installed: `gala install 7zip.7zip` without a window, its
@@ -11015,6 +11216,50 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Touch (ROADMAP RB step 3, USB step 7): taps and two fingers
+        // from QEMU's virtio-multitouch-pci (TOUCH_SCENARIOS), driven
+        // through QMP's input-send-event (QMP_INPUT_SCENARIOS,
+        // `qmp_input`): WM_POINTER messages with PT_TOUCH, the primary
+        // contact promoted to the left button with the touch signature,
+        // WM_TOUCH for a window registered for it (user/touch_test).
+        // QEMU has no USB multi-touch device: the USB HID digitizer's
+        // parser and frames are host-tested (kernel/src/usb/touch).
+        name: "touch",
+        cmdline: "qemu_exit wallpaper=night run=touch_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "input: virtio-input Touch ",
+            "input: virtio events read at ",
+            "touch_test: ready",
+            "touch_test: tapped",
+            "touch_test: two fingers",
+            "touch_test: handled",
+            "touch_test: touch messages",
+            "touch_test: ok",
+            "exited with status 0x00000000",
+            "input: 5 touch contacts down, 0 moves, 5 lifted",
+        ],
+    },
+    Scenario {
+        // An absolute pointer on USB: QEMU's usb-tablet on xHCI, no PS/2
+        // controller (NO_I8042_SCENARIOS), moved and clicked through
+        // QMP (`qmp_input`): the HID report descriptor's absolute X and
+        // Y put the pointer where the tablet says, and a click is the
+        // mouse's, without the touch signature (user/touch_test tablet).
+        name: "usb_tablet",
+        cmdline: "qemu_exit wallpaper=night run=touch_test.exe args=tablet",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: xhci at ",
+            "read as a tablet",
+            "input: usb reports read at ",
+            "touch_test: ready",
+            "touch_test: tablet click",
+            "touch_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // gui_test on a headless desktop (ROADMAP RS B3a): BIOS, no
         // screen; `presenter=test` shows the console session's desktop in
         // a frame in memory, which the same screen check reads (QEMU's
@@ -11079,6 +11324,104 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "exited with status 0x00000000",
             "1 resets",
         ],
+    },
+    Scenario {
+        // SND step 1: a tone played through the virtio sound driver with
+        // GalaSound (SOUND_SCENARIOS: QEMU's virtio-sound-pci on a `wav`
+        // audiodev). xtask then reads the WAV file QEMU wrote and
+        // compares it with the tone sample for sample (xtask/src/sound.rs).
+        name: "sound_test",
+        cmdline: "qemu_exit events=sound run=sound_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sound: virtio-sound at ",
+            "sound: stream 0: playback, 1-2 channel(s)",
+            "sound: stream 1: capture, 1-2 channel(s)",
+            "sound: stream 0 (playback) set up: 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "sound_test: played 48000 frames of a 1000 Hz tone (48000 Hz, 2 channels, 16 bits)",
+            "sound_test: ok",
+            "exited with status 0x00000000",
+            "xtask: sound: wav ok: 48000 frames of the 1000 Hz tone at 48000 Hz, stereo 16-bit, sample for sample",
+        ],
+    },
+    Scenario {
+        // SND step 1's capture: the device on QEMU's `none` audiodev,
+        // whose input is silence (SOUND_CAPTURE_SCENARIOS; the wav
+        // audiodev has no input).
+        name: "sound_capture",
+        cmdline: "qemu_exit events=sound run=sound_test.exe args=capture",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sound: stream 1 (capture) set up: 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "sound_test: captured 0.5 s of silence (24000 frames or more)",
+            "sound_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SND step 1 without a sound device: GalaSound lists no endpoint
+        // and an open fails with STATUS_NO_SUCH_DEVICE.
+        name: "sound_none",
+        cmdline: "qemu_exit run=sound_test.exe args=none",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["sound_test: ok (no device)", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // SND step 2: WASAPI through COM (user/audio_test): mmdevapi's
+        // endpoints and audioses' shared-mode client on the kernel's
+        // mixer. A muted stream converted from 44100 Hz mono 16-bit, then
+        // step 1's tone in float at the mix format, event driven: xtask
+        // checks the WAV file sample for sample as sound_test's.
+        name: "audio_test",
+        cmdline: "qemu_exit events=sound run=audio_test.exe args=play",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "audio_test: endpoint render Speakers (Virtio Sound)",
+            "audio_test: endpoint capture Microphone (Virtio Sound)",
+            "audio_test: converted stream played (44100 Hz mono 16-bit, muted)",
+            "audio_test: mix format 48000 Hz, 2 channel(s), 32-bit float",
+            "sound: mix on stream 0 (playback): 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "audio_test: played 48000 frames of a 1000 Hz tone (event driven, float)",
+            "audio_test: ok",
+            "exited with status 0x00000000",
+            "xtask: sound: wav ok: 48000 frames of the 1000 Hz tone at 48000 Hz, stereo 16-bit, sample for sample",
+        ],
+    },
+    Scenario {
+        // SND step 2's mixer: two processes play at once (audio_test and
+        // the second one it starts, `mix2`), a 1000 Hz and a 500 Hz tone
+        // at half amplitude; the WAV file must be their sum, sample for
+        // sample (`sound::check_mix`).
+        name: "audio_mix",
+        cmdline: "qemu_exit events=sound run=audio_test.exe args=mix",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "audio_test: played the 1000 Hz tone while a second process played the 500 Hz one",
+            "audio_test: ok",
+            "exited with status 0x00000000",
+            "xtask: sound: mix ok: the 1000 Hz tone (from frame",
+        ],
+    },
+    Scenario {
+        // SND step 2's capture: IAudioCaptureClient on QEMU's `none`
+        // audiodev (silence; SOUND_CAPTURE_SCENARIOS).
+        name: "audio_capture",
+        cmdline: "qemu_exit events=sound run=audio_test.exe args=capture",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sound: mix on stream 1 (capture): 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "audio_test: captured 24",
+            "audio_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SND step 2 without a sound device: no endpoint, and
+        // GetDefaultAudioEndpoint is E_NOTFOUND as on Windows.
+        name: "audio_none",
+        cmdline: "qemu_exit run=audio_test.exe args=none",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["audio_test: ok (no endpoint: E_NOTFOUND)", "exited with status 0x00000000"],
     },
     Scenario {
         // ROADMAP MCP step 2: `gala mcp` as an MCP client sees it over
@@ -17714,6 +18057,45 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/pty_test", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/serial_test (SER step 4): /dev/ttyS1, the 16550 that
+        // is COM2, with termios (raw and canonical, VMIN/VTIME, the line,
+        // BOTHER), the modem lines, TCFLSH, FIONREAD, a break, poll and
+        // select, talking to xtask's serial peer (SERIAL_SCENARIOS); its
+        // transcript must be its expected.txt (written from the man
+        // pages: lx_expect.rs NOT_RECORDED).
+        name: "lx_serial",
+        cmdline: "qemu_exit events=serial lxrun=/lx/serial_test lxargs=./serial_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "serial: COM2 (16550) opened by pid",
+            "as /dev/ttyS1",
+            "serial: COM2 (/dev/ttyS1): TCSETSF by pid",
+            "run: end /lx/serial_test",
+            "serial: COM2: XON/XOFF: 1 XOFF and 0 XON received",
+            BOOT_OK_MARKER,
+            "xtask: serial peer: received \"@flow\\n\", answered \"@FLOW XOFF XON\\n\"",
+            "xtask: serial peer: received \"gala lx serial ping\\n\", answered \"GALA LX SERIAL PING\\n\"",
+        ],
+    },
+    Scenario {
+        // user/lx/serial_test on /dev/ttyUSB0: QEMU's usb-serial (an
+        // FTDI FT232) on xHCI, xtask's peer on its chardev
+        // (USB_SERIAL_SCENARIOS).
+        name: "lx_usb_serial",
+        cmdline: "qemu_exit events=usb,serial lxrun=/lx/serial_test lxargs=./serial_test%20/dev/ttyUSB0",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "serial: \\Device\\USBSER000 (COM3): FTDI",
+            "serial: COM3 (FTDI) opened by pid",
+            "as /dev/ttyUSB0",
+            "run: end /lx/serial_test",
+            "serial: COM3: XON/XOFF: 1 XOFF and 0 XON received",
+            BOOT_OK_MARKER,
+            "xtask: serial peer: received \"@flow\\n\", answered \"@FLOW XOFF XON\\n\"",
+            "xtask: serial peer: received \"gala lx serial ping\\n\", answered \"GALA LX SERIAL PING\\n\"",
+        ],
+    },
+    Scenario {
         // user/lx/pty_test as a static-pie.
         name: "lx_pty_pie",
         cmdline: "qemu_exit lxrun=/lx/pty_test-pie lxargs=./pty_test",
@@ -18075,7 +18457,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // headless desktop (`presenter=test`), which also checks the
         // windows' pixels. Its expected.txt is written from the
         // protocol's specification (weston's headless backend has no
-        // input devices to record it with; lx_expect.rs INPUT_TESTS).
+        // input devices to record it with; lx_expect.rs NOT_RECORDED).
         name: "lx_wl_input",
         cmdline: "qemu_exit presenter=test wayland=on events=wayland,window lxrun=/lx/wl_input_test lxargs=./wl_input_test lxenv=XDG_RUNTIME_DIR=/run/user/1000%20WAYLAND_DISPLAY=wayland-0",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -18639,6 +19021,9 @@ fn events_flag() -> String {
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
     ("netprofm_dhcp", "netprofm_test"),
+    ("audio_capture", "audio_test"),
+    ("audio_mix", "audio_test"),
+    ("audio_none", "audio_test"),
     ("usb_dhcp_link", "dhcp_link_test"),
     ("usb_serial", "serial_test"),
     ("presenter_size", "metrics_test"),
@@ -18714,6 +19099,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("persist_nvme", "persist_test"),
     ("wlan_persist", "wlan_connect_test"),
     ("wifi_none", "wifi_cli"),
+    ("wifi_trial", "wifi_cli"),
     ("wifi_ui", "wifi_cli"),
     ("wifi_ui", "wifi_ui"),
     ("runas_declined", "runas_test"),
@@ -19227,7 +19613,8 @@ fn machine_of(name: &str) -> u8 {
 
 /// Whether scenario `name`'s machine is given devices of its own by
 /// name (a network card: CARD_SCENARIOS, USB_NET_SCENARIOS,
-/// DHCP_SCENARIOS, TWO_NIC_SCENARIOS; a serial port: SERIAL_SCENARIOS)
+/// DHCP_SCENARIOS, TWO_NIC_SCENARIOS; a serial port: SERIAL_SCENARIOS;
+/// a sound device: SOUND_SCENARIOS, SOUND_CAPTURE_SCENARIOS)
 /// or has them acted on during its run (LINK_STEPS: a link taken down,
 /// a card unplugged). A shared VM is set up as its group's, so such a
 /// scenario would find no card of its own, or act on another program's.
@@ -19239,6 +19626,8 @@ fn own_devices(name: &str) -> bool {
         TWO_NIC_SCENARIOS,
         SERIAL_SCENARIOS,
         USB_SERIAL_SCENARIOS,
+        SOUND_SCENARIOS,
+        SOUND_CAPTURE_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -19963,14 +20352,22 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("hook_match_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("paint_thread_test", "needs a screen (the square must reach the desktop)"),
     ("usb_input", "needs a screen (QEMU's sendkey and mouse_move) and xHCI"),
+    ("touch", "needs a screen and QEMU's virtio-multitouch-pci, touched through QMP"),
+    ("usb_tablet", "needs a screen and xHCI with QEMU's usb-tablet, moved through QMP"),
     ("usb_net", "needs xHCI and a USB network adapter"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
+    (
+        "lx_serial",
+        "a serial port (QEMU's second 16550 and xtask's peer on it); gala-um has no ports",
+    ),
+    ("lx_usb_serial", "needs xHCI and QEMU's usb-serial"),
     ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
     ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
+    ("console_attach", "needs a screen (the console windows are on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
     ("kiosk", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
     ("kiosk_watchdog", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
@@ -21414,6 +21811,16 @@ fn run_vm_once(
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
     }
+    // The sound device's output, written by QEMU and checked after the
+    // run (SOUND_SCENARIOS).
+    let sound_wav = SOUND_SCENARIOS.contains(&iso_scenario(iso)).then(|| iso.with_extension("wav"));
+    if let Some(wav) = &sound_wav {
+        let _ = fs::remove_file(wav);
+        cmd.args(sound::qemu_args(wav));
+    }
+    if SOUND_CAPTURE_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(sound::capture_args());
+    }
     // COM2 on xtask's serial peer (SERIAL_SCENARIOS), listening before
     // QEMU starts: QEMU connects to it as it starts.
     let serial_peer = if SERIAL_SCENARIOS.contains(&iso_scenario(iso)) {
@@ -21427,6 +21834,13 @@ fn run_vm_once(
     // telemetry's closes after its query).
     let snap_qmp = snap.map(|_| telemetry::qmp_socket());
     if let Some(socket) = &snap_qmp {
+        let _ = fs::remove_file(socket);
+        cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
+    }
+    // Touches and absolute positions for a screen check
+    // (QMP_INPUT_SCENARIOS), over a QMP connection of their own.
+    let input_qmp = QMP_INPUT_SCENARIOS.contains(&iso_scenario(iso)).then(telemetry::qmp_socket);
+    if let Some(socket) = &input_qmp {
         let _ = fs::remove_file(socket);
         cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
     }
@@ -21540,7 +21954,7 @@ fn run_vm_once(
             && fs::read(&log)
                 .is_ok_and(|b| b.windows(check.marker.len()).any(|w| w == check.marker.as_bytes()))
         {
-            let checked = check_screen(&socket, iso, check, &mut vm_clock);
+            let checked = check_screen(&socket, input_qmp.as_deref(), iso, check, &mut vm_clock);
             screen_verdict = Some(match &checked {
                 Ok(note) => format!("xtask: screen ok{note}\n"),
                 Err(e) => format!("xtask: screen: {e}\n"),
@@ -21664,6 +22078,9 @@ fn run_vm_once(
         thread::sleep(Duration::from_millis(50));
     };
     let _ = fs::remove_file(&socket);
+    if let Some(qmp) = &input_qmp {
+        let _ = fs::remove_file(qmp);
+    }
     if let Some(qmp) = &snap_qmp {
         let _ = fs::remove_file(qmp);
     }
@@ -21744,6 +22161,14 @@ fn run_vm_once(
     // What COM2's far end received and answered.
     if let Some(peer) = serial_peer {
         serial += &peer.finish();
+    }
+    // What the sound device played, against what was meant to be.
+    if let Some(wav) = &sound_wav {
+        serial += &if SOUND_MIX_SCENARIOS.contains(&iso_scenario(iso)) {
+            sound::check_mix(wav)
+        } else {
+            sound::check_wav(wav)
+        };
     }
     let facts = qmp_thread.join().ok().flatten();
     let _ = fs::remove_file(&qmp);
@@ -25046,6 +25471,64 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    (
+        // Taps and two fingers on QEMU's virtio-multitouch-pci, each step
+        // once the program has taken the one before (user/touch_test),
+        // through QMP (`qmp_input`): at screen (300, 250), the second
+        // finger at (400, 300), inside the window's client area (its
+        // blue at (101, 133) on).
+        "touch",
+        ScreenCheck {
+            marker: "touch_test: ready",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &["touch_down 0 300 250", "touch_up 0"],
+                    pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
+                },
+                ScreenStep {
+                    after: "touch_test: tapped",
+                    input: &[
+                        "touch_down 0 300 250",
+                        "touch_down 1 400 300",
+                        "touch_up 1",
+                        "touch_up 0",
+                    ],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "touch_test: two fingers",
+                    input: &["touch_down 0 300 250", "touch_up 0"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "touch_test: handled",
+                    input: &["touch_down 0 300 250", "touch_up 0"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
+    (
+        // A click at screen (300, 250) from QEMU's usb-tablet, through
+        // QMP (`qmp_input`; user/touch_test tablet).
+        "usb_tablet",
+        ScreenCheck {
+            marker: "touch_test: ready",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &[],
+                    pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["abs 300 250", "abs_button 1", "abs_button 0"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("office_powerpoint", OFFICE_POWERPOINT_SCREEN),
@@ -25550,6 +26033,42 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
         },
     ),
     (
+        // ROADMAP CA: `gala console attach` gives the writer (already
+        // ticking on the serial line) a console window, conhost's at
+        // (60, 60): its ticks appear there; "hi" typed there reaches its
+        // ReadFile. After a detach and a second attach, a new window with
+        // its ticks again, where "ok" ends it.
+        "console_attach",
+        ScreenCheck {
+            marker: "console_attach_test: attached",
+            steps: &[
+                ScreenStep {
+                    // A tick after the attach is in the window.
+                    after: "",
+                    input: &[],
+                    pixels: &[PixelCheck::AnyIn(66, 98, 400, 120, 0xcccccc)],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey h", "sendkey i", "sendkey ret"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    // The second window (the first closed at the detach:
+                    // `console: session N closes`).
+                    after: "console_attach_test: attached again",
+                    input: &[],
+                    pixels: &[PixelCheck::AnyIn(66, 98, 400, 120, 0xcccccc)],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey o", "sendkey k", "sendkey ret"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
+    (
         // FileZilla's main window with its Welcome dialog (wx's modal loop:
         // MsgWaitForMultipleObjects): the accent Quickconnect and OK
         // buttons; then OK closes the dialog, File on the menu bar opens
@@ -25749,6 +26268,7 @@ fn screen_check(name: &str) -> Option<&'static ScreenCheck> {
 /// line ("" or how the check ended early).
 fn check_screen(
     socket: &Path,
+    input_qmp: Option<&Path>,
     iso: &Path,
     check: &ScreenCheck,
     clock: &mut vmtime::VmClock,
@@ -25771,6 +26291,9 @@ fn check_screen(
     }
     let log = iso.with_extension("serial.log");
     let mut ps2 = InputPace::default();
+    // The QMP connection QMP_INPUT_SCENARIOS' touches go through, made
+    // at the first.
+    let mut qmp: Option<snapshot::Qmp> = None;
     // What the steps waited for their lines, where it is a part of the
     // limit worth knowing: the measurement a future failure of this wait
     // is read against, and what SCREEN_STEP_WAIT is set from.
@@ -25794,7 +26317,27 @@ fn check_screen(
             // for the ones before: QEMU's PS/2 queues hold 16 bytes, and
             // what does not fit is lost (InputPace).
             ps2.wait_taken(&mut monitor, &log, clock).map_err(|e| format!("step {n}: {e}"))?;
-            writeln!(monitor, "{command}").map_err(|e| e.to_string())?;
+            match qmp_input(command).map_err(|e| format!("step {n}: {e}"))? {
+                Some(events) => {
+                    let socket = input_qmp.ok_or_else(|| {
+                        format!(
+                            "step {n}: {command:?} goes through QMP, and this scenario has no \
+                             QMP input socket (QMP_INPUT_SCENARIOS)"
+                        )
+                    })?;
+                    if qmp.is_none() {
+                        qmp = Some(
+                            snapshot::Qmp::connect(socket, Duration::from_secs(10))
+                                .map_err(|e| format!("step {n}: {e}"))?,
+                        );
+                    }
+                    if let Some(q) = qmp.as_mut() {
+                        q.cmd("input-send-event", &format!("{{\"events\":[{events}]}}"))
+                            .map_err(|e| format!("step {n}: {command:?}: {e}"))?;
+                    }
+                }
+                None => writeln!(monitor, "{command}").map_err(|e| e.to_string())?,
+            }
             ps2.sent(command).map_err(|e| format!("step {n}: {e}"))?;
         }
         if !step.input.is_empty() {
@@ -26020,6 +26563,72 @@ impl InputPace {
     }
 }
 
+/// The screen QMP input commands are in (pixels): the desktop's.
+const QMP_INPUT_SCREEN: (u32, u32) = (1280, 800);
+
+/// A screen check's input command that goes through QMP's
+/// `input-send-event` (QMP_INPUT_SCENARIOS), as its JSON events; None
+/// for the monitor's own commands. Positions are screen pixels, sent as
+/// QEMU's absolute axis values (0..=0x7fff over the screen's width or
+/// height):
+///
+/// - `touch_down <slot> <x> <y>`: a contact begins in multi-touch slot
+///   `slot` (its tracking ID the slot's) at (x, y);
+/// - `touch_move <slot> <x> <y>`: the slot's contact moves;
+/// - `touch_up <slot>`: it lifts (tracking ID -1);
+/// - `abs <x> <y>`: an absolute pointer (usb-tablet) moves there;
+/// - `abs_button <0|1>`: its left button goes up or down.
+fn qmp_input(command: &str) -> Result<Option<String>> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let number = |i: usize| -> Result<i64> {
+        words
+            .get(i)
+            .and_then(|w| w.parse().ok())
+            .ok_or_else(|| format!("unreadable input command {command:?}"))
+    };
+    let axis = |p: i64, size: u32| -> Result<i64> {
+        if !(0..i64::from(size)).contains(&p) {
+            return Err(format!("{command:?}: {p} is off the {size}-pixel screen"));
+        }
+        // The pixel's own value: rounded, so the guest's scaling back
+        // lands on it.
+        Ok((p * 0x7fff + i64::from(size - 1) / 2) / i64::from(size - 1))
+    };
+    let mtt = |kind: &str, slot: i64, id: i64, axis: &str, value: i64| {
+        format!(
+            "{{\"type\":\"mtt\",\"data\":{{\"type\":\"{kind}\",\"slot\":{slot},\
+             \"tracking-id\":{id},\"axis\":\"{axis}\",\"value\":{value}}}}}"
+        )
+    };
+    let (w, h) = QMP_INPUT_SCREEN;
+    Ok(Some(match words.first().copied() {
+        Some(kind @ ("touch_down" | "touch_move")) => {
+            let slot = number(1)?;
+            let (x, y) = (axis(number(2)?, w)?, axis(number(3)?, h)?);
+            let begin = if kind == "touch_down" { "begin" } else { "update" };
+            format!(
+                "{},{},{}",
+                mtt(begin, slot, slot, "x", x),
+                mtt("data", slot, slot, "x", x),
+                mtt("data", slot, slot, "y", y)
+            )
+        }
+        Some("touch_up") => mtt("end", number(1)?, -1, "x", 0),
+        Some("abs") => {
+            let (x, y) = (axis(number(1)?, w)?, axis(number(2)?, h)?);
+            format!(
+                "{{\"type\":\"abs\",\"data\":{{\"axis\":\"x\",\"value\":{x}}}}},\
+                 {{\"type\":\"abs\",\"data\":{{\"axis\":\"y\",\"value\":{y}}}}}"
+            )
+        }
+        Some("abs_button") => format!(
+            "{{\"type\":\"btn\",\"data\":{{\"down\":{},\"button\":\"left\"}}}}",
+            number(1)? != 0
+        ),
+        _ => return Ok(None),
+    }))
+}
+
 /// What QEMU's virtio-input keyboard and mouse queue for monitor command
 /// `command` (keyboard events, mouse events), with `buttons` the
 /// monitor's button state (updated), as measured (black-box, QEMU 11.1):
@@ -26049,6 +26658,11 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
             Ok((0, if changed > 0 { changed + 1 } else { 0 }))
         }
         Some("sendkey") if words.len() == 2 => Ok((4 * words[1].split('-').count() as u64, 0)),
+        // virtio-multitouch-pci (`qmp_input`): a contact's begin, update
+        // or end is ABS_MT_SLOT and ABS_MT_TRACKING_ID, each position
+        // one ABS_MT_POSITION event, the command a SYN_REPORT.
+        Some("touch_down" | "touch_move") => Ok((0, 2 + 2 + 1)),
+        Some("touch_up") => Ok((0, 2 + 1)),
         _ => Err(format!("input command {command:?}: what it queues is not known (virtio_events)")),
     }
 }
@@ -26075,6 +26689,14 @@ fn usb_reports(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
         }
         Some("mouse_button") => ps2_bytes(command, 1, buttons),
         Some("sendkey") => ps2_bytes(command, 1, &mut 0),
+        // usb-tablet (`qmp_input`): a report per command.
+        Some("abs") => Ok((0, 1)),
+        Some("abs_button") => {
+            let b = u8::from(words.get(1).is_some_and(|w| *w != "0"));
+            let changed = b != *buttons;
+            *buttons = b;
+            Ok((0, u64::from(changed)))
+        }
         _ => Err(format!("input command {command:?}: what it queues is not known (usb_reports)")),
     }
 }
@@ -26700,12 +27322,26 @@ fn add_usb_net(cmd: &mut Command, port: u16, guest: u16) {
 /// Scenarios booted on a machine with no i8042 (`-machine
 /// q35,i8042=off`): every read of port 0x64 is 0xff, as on a machine
 /// whose keyboard and mouse are USB alone.
-const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input"];
+const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input", "usb_tablet"];
 
 /// Scenarios whose keyboard and mouse are QEMU's usb-kbd and usb-mouse on
 /// an xHCI controller (ROADMAP HW step 2): on the root hub's ports, no hub
 /// between (the kernel drives none).
 const USB_INPUT_SCENARIOS: &[&str] = &["usb_input"];
+
+/// Scenarios whose pointer is QEMU's usb-tablet (an absolute pointer, a
+/// HID report descriptor with absolute X and Y) on an xHCI controller.
+const USB_TABLET_SCENARIOS: &[&str] = &["usb_tablet"];
+
+/// Scenarios with a touch screen: QEMU's virtio-multitouch-pci (ten
+/// slots, evdev's multi-touch protocol B). QEMU has no USB touch screen,
+/// so this is the one a scenario can touch.
+const TOUCH_SCENARIOS: &[&str] = &["touch"];
+
+/// Scenarios whose screen checks send input through a QMP connection of
+/// their own (`qmp_input`): touches and absolute positions, which QEMU's
+/// human monitor cannot send.
+const QMP_INPUT_SCENARIOS: &[&str] = &["touch", "usb_tablet"];
 
 /// Scenarios that get a virtio-net card on QEMU's user network (`n0`,
 /// 10.0.2.0/24, the kernel's static address's) and no client: the card
@@ -26790,12 +27426,12 @@ fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
 /// Scenarios whose machine has a second serial port (COM2: QEMU's
 /// second `-serial`, a 16550 at I/O 0x2f8, IRQ 3) on xtask's serial peer
 /// (`SerialPeer`).
-const SERIAL_SCENARIOS: &[&str] = &["serial_test"];
+const SERIAL_SCENARIOS: &[&str] = &["serial_test", "lx_serial"];
 
 /// Scenarios whose machine has a USB serial adapter, QEMU's usb-serial
 /// (an FTDI FT232: `USB_SERIAL_DEVICE`) on its own xHCI controller,
 /// whose chardev is xtask's serial peer (`SerialPeer`).
-const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial"];
+const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial", "lx_usb_serial"];
 
 /// The adapter of USB_SERIAL_SCENARIOS on the peer's chardev: device
 /// `ser0` (`USB_SERIAL_STEPS` unplugs it and plugs it in again).
@@ -26872,6 +27508,9 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
+            // A signal to xtask (a child's end) interrupts the call: not
+            // the connection's failure.
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if stop.load(Ordering::Acquire) {
                     return "xtask: serial peer: QEMU never connected to the peer's socket\n"
@@ -26891,6 +27530,8 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
     }
     let (mut line, mut buf) = (Vec::new(), [0u8; 512]);
     let (mut received, mut answered) = (0usize, 0usize);
+    // The XON and XOFF received since the last `@flow` line.
+    let mut flow: Vec<&str> = Vec::new();
     let ended = loop {
         if stop.load(Ordering::Acquire) {
             break "the run ended";
@@ -26898,7 +27539,17 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
         let n = match stream.read(&mut buf) {
             Ok(0) => break "QEMU closed the connection",
             Ok(n) => n,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            // Interrupted: a signal to xtask (another scenario's QEMU
+            // ending), not the connection's failure; dropping the
+            // connection would unplug QEMU's usb-serial.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(e) => {
                 notes += &format!("xtask: serial peer: read failed: {e}\n");
                 break "a read failed";
@@ -26906,11 +27557,18 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
         };
         received += n;
         for &b in &buf[..n] {
+            // XON and XOFF are the guest's flow control, not a line's.
+            if b == XON || b == XOFF {
+                let name = if b == XOFF { "XOFF" } else { "XON" };
+                notes += &format!("xtask: serial peer: {name} received\n");
+                flow.push(name);
+                continue;
+            }
             line.push(b);
             if b != b'\n' {
                 continue;
             }
-            let answer = line.to_ascii_uppercase();
+            let answer = peer_answer(&line, &mut flow);
             if let Err(e) = stream.write_all(&answer) {
                 notes += &format!("xtask: serial peer: write failed: {e}\n");
             }
@@ -26933,6 +27591,49 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
         "xtask: serial peer: {received} bytes received, {answered} lines answered ({ended})\n"
     );
     notes
+}
+
+/// XON and XOFF (DC1, DC3): software flow control's characters.
+const XON: u8 = 0x11;
+const XOFF: u8 = 0x13;
+
+/// The serial peer's answer to `line` (with its `\n`): the line in upper
+/// case, but for three that test XON/XOFF flow control (user/serial_test
+/// and user/lx/serial_test): `@xoff` is answered with an XOFF before
+/// `@XOFF`, `@xon` with XOFF, `@X`, XON, `ON` (the guest's sending ends
+/// free), and `@flow` with the XON and XOFF the peer received since the
+/// last `@flow` (`@FLOW XOFF XON`, or `@FLOW NONE`).
+fn peer_answer(line: &[u8], flow: &mut Vec<&str>) -> Vec<u8> {
+    match line {
+        b"@xoff\n" => [&[XOFF][..], b"@XOFF\n"].concat(),
+        b"@xon\n" => [&[XOFF][..], b"@X", &[XON], b"ON\n"].concat(),
+        b"@flow\n" => {
+            let seen = if flow.is_empty() { "NONE".to_string() } else { flow.join(" ") };
+            flow.clear();
+            format!("@FLOW {seen}\n").into_bytes()
+        }
+        _ => line.to_ascii_uppercase(),
+    }
+}
+
+#[cfg(test)]
+mod serial_peer_tests {
+    use super::*;
+
+    /// The peer's flow-control lines: what user/serial_test and
+    /// user/lx/serial_test read back once the guest's driver has taken
+    /// the XON and XOFF out.
+    #[test]
+    fn the_peer_answers_flow_control_lines() {
+        let mut flow = Vec::new();
+        assert_eq!(peer_answer(b"ping\n", &mut flow), b"PING\n");
+        assert_eq!(peer_answer(b"@xoff\n", &mut flow), b"\x13@XOFF\n");
+        assert_eq!(peer_answer(b"@xon\n", &mut flow), b"\x13@X\x11ON\n");
+        assert_eq!(peer_answer(b"@flow\n", &mut flow), b"@FLOW NONE\n");
+        flow.extend(["XOFF", "XON"]);
+        assert_eq!(peer_answer(b"@flow\n", &mut flow), b"@FLOW XOFF XON\n");
+        assert!(flow.is_empty());
+    }
 }
 
 /// user/nic_hotplug_test's steps: the USB adapter unplugged under a
@@ -33785,6 +34486,27 @@ mod ps2_pace {
     /// Every screen step's input is a command whose bytes are known and
     /// fit QEMU's queue.
     #[test]
+    fn qmp_input_puts_pixels_on_qemus_absolute_axis() {
+        // The screen's corners are the axis' ends; (300, 250) lands back
+        // on itself through the guest's scaling (to 0..=65535, then to
+        // the screen, rounding each time).
+        let down = qmp_input("touch_down 1 1279 0").unwrap().unwrap();
+        assert!(
+            down.contains(r#""type":"begin","slot":1,"tracking-id":1,"axis":"x","value":32767"#)
+        );
+        assert!(down.contains(r#""axis":"y","value":0"#));
+        let up = qmp_input("touch_up 1").unwrap().unwrap();
+        assert!(up.contains(r#""type":"end","slot":1,"tracking-id":-1"#));
+        assert!(qmp_input("abs 1280 0").is_err());
+        assert_eq!(qmp_input("mouse_move 1 1").unwrap(), None);
+        for (p, size) in [(300i64, 1280i64), (250, 800), (0, 1280), (799, 800)] {
+            let value = (p * 0x7fff + (size - 1) / 2) / (size - 1);
+            let wide = (value * 65535 + 0x7fff / 2) / 0x7fff;
+            assert_eq!((wide * (size - 1) + 32767) / 65535, p, "{p} of {size}");
+        }
+    }
+
+    #[test]
     fn every_screen_step_input_is_paced() {
         for (name, check) in SCREEN_SCENARIOS {
             // A scenario with an ARM64 twin is also driven through
@@ -33793,6 +34515,21 @@ mod ps2_pace {
             let (mut b, mut v) = (0, 0);
             for (n, step) in check.steps.iter().enumerate() {
                 for command in step.input {
+                    // Touches and absolute positions go through QMP to
+                    // a virtio-input touch screen or a USB tablet.
+                    if QMP_INPUT_SCENARIOS.contains(name) {
+                        let events = qmp_input(command).unwrap_or_else(|e| panic!("{name}: {e}"));
+                        assert!(events.is_some(), "{name} step {n}: {command:?} is no QMP input");
+                        let counted = if TOUCH_SCENARIOS.contains(name) {
+                            virtio_events(command, &mut v)
+                        } else {
+                            usb_reports(command, &mut b)
+                        };
+                        if let Err(e) = counted {
+                            panic!("{name} step {n}: {e}");
+                        }
+                        continue;
+                    }
                     if let Err(e) = ps2_bytes(command, 4, &mut b) {
                         panic!("{name} step {n}: {e}");
                     }

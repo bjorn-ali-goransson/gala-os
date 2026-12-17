@@ -100,9 +100,16 @@ pub enum Category {
     /// restart and its delay, the watchdog ending a program that stopped
     /// answering, and each system key combination held back.
     Kiosk = 8388608,
+    /// Sound (crate::sound, nt::sound): each stream opened (its format
+    /// and period), started, stopped and closed (with its position), an
+    /// underrun (the device starved), a capture overrun (frames dropped),
+    /// the device's XRUN and jack events, a failed request, a device
+    /// reset; the stream and the process.
+    Sound = 16777216,
 }
 
-const NAMES: [(&str, u32); 24] = [
+const NAMES: [(&str, u32); 25] = [
+    ("sound", Category::Sound as u32),
     ("kiosk", Category::Kiosk as u32),
     ("serial", Category::Serial as u32),
     ("firmware", Category::Firmware as u32),

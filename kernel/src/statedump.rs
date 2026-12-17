@@ -62,6 +62,9 @@ pub fn full_dump() {
     // and the USB controller's ports and devices.
     crate::net::tcp::dump();
     crate::usb::dump();
+    // The sound device and each open stream: its process, state and
+    // position, underruns (ROADMAP SND).
+    crate::sound::dump();
     // C:'s write-back: what is dirty, the syncs by cause, throttling.
     if crate::nt::persist::has_area() {
         info!("statedump: persist: {}", crate::nt::persist::WritebackStats);
@@ -83,6 +86,10 @@ pub fn full_dump() {
     if crate::nt::wlan::any_open() {
         info!("statedump: wlan: {}", crate::nt::wlan::Summary);
     }
+    // Console sessions and the processes in each; what `gala console
+    // attach` swapped (ROADMAP CA).
+    info!("statedump: consoles: {}", crate::nt::conhost::Summary);
+    info!("statedump: console attachments: {}", crate::nt::conattach::Summary);
     if crate::nt::serial::any() {
         info!("statedump: serial: {}", crate::nt::serial::Summary);
     }

@@ -666,7 +666,7 @@ fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessS
     if process.wow64.is_some() {
         return Err(refuse("32-bit code (WOW64)"));
     }
-    if process.console.is_some() {
+    if process.console().is_some() {
         return Err(refuse("a console window"));
     }
     if process.job.lock().is_some() {
@@ -893,6 +893,9 @@ fn check_object(
         // A serial port is this machine's hardware, and its line is open
         // to whatever is at the other end.
         ObjectBody::SerialFile(_) => return Err(refuse("an open serial port")),
+        // A stream's position and the frames at the device are this
+        // device's; the next kernel resets it (ARCHITECTURE "Sound").
+        ObjectBody::SoundStream(_) => return Err(refuse("an open sound stream")),
         ObjectBody::Volume
         | ObjectBody::VolumeFile(_)
         | ObjectBody::DiskDevice(_)

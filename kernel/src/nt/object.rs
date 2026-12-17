@@ -531,6 +531,9 @@ pub enum ObjectBody {
     SerialDevice(u8),
     /// An open of it (one at a time): the program's handle to the port.
     SerialFile(super::serial::File),
+    /// A program's sound stream (GalaSound's OPEN; nt::sound): one of
+    /// the sound device's streams, released with the last handle.
+    SoundStream(super::sound::File),
     /// `\Device\Mup` (`\??\UNC`): UNC paths; WSL's servers (nt::wslfs).
     MupDevice,
     /// An HTTP request the host carries (GalaHttpOpen's handle;
@@ -614,6 +617,12 @@ impl KObject {
         self.handle_count.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Lets go of a handle entry `HandleTable::replace` gave back (a
+    /// parked handle), as closing it would.
+    pub fn release_parked(entry: HandleEntry) {
+        Self::drop_handle(&entry.object);
+    }
+
     /// Uncounts a handle (or a `NamePin`); removes the object's name when
     /// that was the last and it is not permanent. `namespace::unlink`
     /// looks at the count again under the namespace's lock, so an open by
@@ -691,6 +700,7 @@ impl KObject {
             ObjectBody::WlanFile(_) => "File",
             ObjectBody::SerialDevice(_) => "Device",
             ObjectBody::SerialFile(_) => "File",
+            ObjectBody::SoundStream(_) => "File",
             ObjectBody::MupDevice => "Device",
             ObjectBody::HostHttp(_) => "File",
             ObjectBody::Null(_) => "File",
@@ -740,7 +750,7 @@ impl KObject {
             ObjectBody::VolumeFile(d) => Some(d),
             ObjectBody::SharedGpuFile(f) => Some(&f.dispatcher),
             ObjectBody::WlanFile(f) => Some(&f.dispatcher),
-            ObjectBody::SerialFile(f) => Some(&f.dispatcher),
+            ObjectBody::SerialFile(f) => Some(&*f.dispatcher),
             ObjectBody::ConsoleInput
             | ObjectBody::ConsoleOutput
             | ObjectBody::Directory(_)
@@ -753,6 +763,7 @@ impl KObject {
             | ObjectBody::SharedGpuDevice
             | ObjectBody::WlanDevice
             | ObjectBody::SerialDevice(_)
+            | ObjectBody::SoundStream(_)
             | ObjectBody::MupDevice
             | ObjectBody::HostHttp(_)
             | ObjectBody::DiskDevice(_)
@@ -796,6 +807,7 @@ impl KObject {
             | ObjectBody::WlanFile(_)
             | ObjectBody::SerialDevice(_)
             | ObjectBody::SerialFile(_)
+            | ObjectBody::SoundStream(_)
             | ObjectBody::VolumeFile(_) => FILE_MAPPING,
             ObjectBody::Process(_) => PROCESS_MAPPING,
             ObjectBody::Key(_) => super::registry::KEY_MAPPING,
@@ -993,6 +1005,53 @@ impl HandleTable {
         self.entries.get(slot(handle)?)?.clone()
     }
 
+    /// Puts `entry` at handle value `handle` in place of what is there
+    /// (nt::conattach swaps a process's standard handles so, in one hold
+    /// of the table's lock); the entry it replaced, if any, whose object
+    /// still counts it as a handle: the caller keeps it *parked*, then
+    /// puts it back with `replace` or lets it go with
+    /// `KObject::release_parked`, so a pipe the process wrote to is not
+    /// seen closed while it is parked. Charged without a limit.
+    pub fn replace(
+        &mut self,
+        handle: Handle,
+        entry: HandleEntry,
+    ) -> Result<Option<HandleEntry>, AllocError> {
+        self.swap_in(handle, entry, true)
+    }
+
+    /// Puts a parked entry (one `replace` gave back) back at `handle`;
+    /// what was there, parked in turn.
+    pub fn put_back(
+        &mut self,
+        handle: Handle,
+        parked: HandleEntry,
+    ) -> Result<Option<HandleEntry>, AllocError> {
+        self.swap_in(handle, parked, false)
+    }
+
+    fn swap_in(
+        &mut self,
+        handle: Handle,
+        entry: HandleEntry,
+        count: bool,
+    ) -> Result<Option<HandleEntry>, AllocError> {
+        let index = slot(handle).ok_or(AllocError)?;
+        while self.entries.len() <= index {
+            self.entries.try_push(None)?;
+        }
+        if let Some(q) = &self.quota {
+            if self.entries[index].is_some() {
+                uncharge_entry(q);
+            }
+            charge_unchecked(q, &entry.object);
+        }
+        if count {
+            entry.object.add_handle();
+        }
+        Ok(self.entries[index].replace(entry))
+    }
+
     /// Closes every handle (process teardown). The entries are returned so
     /// the caller can drop them outside the handle table lock.
     pub fn close_all(&mut self) -> Vec<HandleEntry> {
@@ -1034,6 +1093,29 @@ fn uncharge_entry(block: &Block) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replaced_handle_stays_counted_until_it_is_put_back_or_released() {
+        let pipe = KObject::new(ObjectBody::ConsoleInput).unwrap();
+        let console = KObject::new(ObjectBody::ConsoleOutput).unwrap();
+        let mut table = HandleTable::default();
+        let h = table.insert_object(pipe.clone()).unwrap();
+        let entry = |o: &ObjectRef| HandleEntry { object: o.clone(), access: 0, attributes: 0 };
+        // Swapped: both objects count a handle (the old one is parked).
+        let parked = table.replace(h, entry(&console)).unwrap().unwrap();
+        assert!(KArc::ptr_eq(&table.get(h).unwrap().object, &console));
+        assert_eq!((pipe.handle_count(), console.handle_count()), (1, 1));
+        // Put back: the console's entry comes out parked in turn.
+        let swapped = table.put_back(h, parked).unwrap().unwrap();
+        assert!(KArc::ptr_eq(&table.get(h).unwrap().object, &pipe));
+        KObject::release_parked(swapped);
+        assert_eq!((pipe.handle_count(), console.handle_count()), (1, 0));
+        // An empty slot: nothing comes out.
+        let free = Handle(h.0 + 8);
+        assert!(table.replace(free, entry(&console)).unwrap().is_none());
+        assert_eq!(console.handle_count(), 1);
+        assert!(table.replace(Handle(0), entry(&console)).is_err());
+    }
 
     #[test]
     fn query_rights_imply_limited_query() {

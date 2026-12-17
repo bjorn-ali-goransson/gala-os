@@ -72,6 +72,13 @@ pub const GALA_WM_POINTER_LEFT: u32 = 0x0001_0011;
 pub const GALA_WM_POPUP_DONE: u32 = 0x0001_0012;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_MOUSEWHEEL: u32 = 0x020a;
+/// Pointer messages (touch): lParam the screen point, wParam the pointer
+/// ID (low word) and POINTER_MESSAGE_FLAG_* (high word).
+pub const WM_POINTERUPDATE: u32 = 0x0245;
+pub const WM_POINTERDOWN: u32 = 0x0246;
+pub const WM_POINTERUP: u32 = 0x0247;
+pub const WM_POINTERENTER: u32 = 0x0249;
+pub const WM_POINTERLEAVE: u32 = 0x024a;
 /// One wheel notch (WHEEL_DELTA).
 pub const WHEEL_DELTA: i64 = 120;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -131,6 +138,15 @@ pub struct InputEvent {
     pub message: u32,
     pub wparam: u64,
     pub lparam: u64,
+    /// What the message carries beside its parameters: a WM_POINTER
+    /// message's pointer type (high half) and frame (low half); 0 for the
+    /// others (`State::send_extra`).
+    pub extra: u64,
+}
+
+impl InputEvent {
+    pub const NONE: InputEvent =
+        InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0, extra: 0 };
 }
 
 /// Who is told that input waits for a process's windows.
@@ -1071,15 +1087,25 @@ impl<X: Default> State<X> {
     /// Queues a message for window `window`'s program (a move replaces the
     /// window's unread one; the oldest goes beyond MAX_INPUT).
     pub fn send(&mut self, window: u32, message: u32, wparam: u64, lparam: u64) {
+        self.send_extra(window, message, wparam, lparam, 0);
+    }
+
+    /// `send` with what the message carries beside its parameters
+    /// (`InputEvent::extra`). A pointer's update replaces its previous
+    /// unread one to the same window, as a mouse move does (Windows
+    /// coalesces WM_POINTERUPDATE so).
+    pub fn send_extra(&mut self, window: u32, message: u32, wparam: u64, lparam: u64, extra: u64) {
         let Some(owner) = self.window(window).map(|w| w.owner) else { return };
         // A move replaces the window's previous unread one.
-        if message == WM_MOUSEMOVE
+        if (message == WM_MOUSEMOVE || message == WM_POINTERUPDATE)
             && let Some(last) = self.input.last_mut()
             && last.window == window
-            && last.message == WM_MOUSEMOVE
+            && last.message == message
+            && (message == WM_MOUSEMOVE || last.wparam & 0xffff == wparam & 0xffff)
         {
             last.wparam = wparam;
             last.lparam = lparam;
+            last.extra = extra;
             return;
         }
         if self.input.len() >= MAX_INPUT {
@@ -1089,7 +1115,7 @@ impl<X: Default> State<X> {
                 self.settle_note(lost.window, lost.message, true);
             }
         }
-        let _ = self.input.try_push(InputEvent { owner, window, message, wparam, lparam });
+        let _ = self.input.try_push(InputEvent { owner, window, message, wparam, lparam, extra });
         if !self.waiting.iter().any(|(o, _)| *o == owner) {
             // Without the memory to note it, it is never "Not responding"
             // (never the other way round).

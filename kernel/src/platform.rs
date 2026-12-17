@@ -263,6 +263,13 @@ impl crate::nt::platform::SerialPorts for Kernel {
     fn uart_write(index: usize, reg: u8, value: u8) {
         crate::arch::uart::write(index, reg, value)
     }
+    fn uart_route(index: usize, handler: fn(usize)) -> Option<crate::nt::platform::UartIrq> {
+        let (gsi, vector, level, active_low) = crate::arch::uart::route(index, handler)?;
+        Some(crate::nt::platform::UartIrq { gsi, vector, level, active_low })
+    }
+    fn uart_irq_enable(index: usize, on: bool) {
+        crate::arch::uart::set_irq_enabled(index, on)
+    }
     fn usb_serial_offered() -> bool {
         crate::usb::present()
     }

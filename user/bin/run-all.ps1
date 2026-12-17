@@ -237,6 +237,15 @@ foreach ($exe in Get-ChildItem -Path $here -Filter *.exe | Sort-Object Name) {
         Write-Host ("{0,-18} skipped: {1}" -f $name, $schannelSkip)
         continue
     }
+    # touch_test waits for touches and a click at points it names, which
+    # gala's `touch` and `usb_tablet` scenarios send through QEMU; on a PC
+    # nothing touches the screen, and CI's machines have no touch screen.
+    if ($name -eq "touch_test") {
+        $why = "needs a touch screen touched where it says (gala's touch scenario drives QEMU's)"
+        $results += [ordered]@{ program = $name; exit = $null; line = ""; skipped = $why }
+        Write-Host ("{0,-18} skipped: {1}" -f $name, $why)
+        continue
+    }
     if ($name -eq "serial_test" -and $null -ne $serialSkip) {
         $results += [ordered]@{ program = $name; exit = $null; line = ""; skipped = $serialSkip }
         Write-Host ("{0,-18} skipped: {1}" -f $name, $serialSkip)

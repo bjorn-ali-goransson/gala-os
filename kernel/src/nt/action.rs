@@ -671,6 +671,12 @@ const GALA_EXE: &[&str] = &["C:\\gala\\gala.exe"];
 const INSTALLER_EXE: &[&str] = &["C:\\gala\\installer.exe"];
 const CONHOST_EXE: &[&str] = &["%SystemRoot%\\System32\\conhost.exe", "C:\\gala\\conhost.exe"];
 
+/// gala's conhost.exe, where it is (System32's, else C:\gala's): the
+/// host of a console window (nt::conattach starts one too).
+pub fn conhost_exe() -> Option<&'static str> {
+    first_existing(CONHOST_EXE)
+}
+
 /// The first of `paths` that exists (expanded; interned).
 fn first_existing(paths: &'static [&'static str]) -> Option<&'static str> {
     let p = desktop::Program { name: "", paths, colors: (0, 0), package: None };

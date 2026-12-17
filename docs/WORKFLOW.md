@@ -581,8 +581,11 @@ xtask that change how a scenario boots:
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `EXTRA_DISKS` | more disks after a `DISK_SCENARIOS` one, each on its controller with its own setup and check (`multi_disk_test`, `install_second_disk`, `persist_second_disk`; "Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
-| `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`). Such a scenario boots alone (`own_devices`) |
-| `USB_SERIAL_SCENARIOS` | the same peer on QEMU's `usb-serial` (an FTDI FT232, `USB_SERIAL_DEVICE`, id `ser0`) on a `qemu-xhci`, instead of COM2: the guest's `\Device\USBSER000`, COM3 (`usb_serial`). The scenario's `LINK_STEPS` (`USB_SERIAL_STEPS`) unplug it (`device_del ser0`) and plug it back (`device_add`) through the monitor when the test says so; the chardev stays, so the peer's connection lives on. QEMU has no CDC-ACM device: that path is host-tested only. Boots alone (`own_devices`) |
+| `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case, except three that test XON/XOFF (`peer_answer`): `@xoff` is answered with an XOFF (0x13) before `@XOFF`, `@xon` with `@X`, an XON (0x11) and `ON` after an XOFF, and `@flow` with `@FLOW` and the XOFF and XON it was sent since the last `@flow` (`NONE` for none), those bytes never part of a line and each an `xtask: serial peer: XOFF|XON received` line; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`; `lx_serial`, the Linux side's `/dev/ttyS1`). Such a scenario boots alone (`own_devices`) |
+| `USB_SERIAL_SCENARIOS` | the same peer on QEMU's `usb-serial` (an FTDI FT232, `USB_SERIAL_DEVICE`, id `ser0`) on a `qemu-xhci`, instead of COM2: the guest's `\Device\USBSER000`, COM3 (`usb_serial`), and Linux's `/dev/ttyUSB0` (`lx_usb_serial`). The scenario's `LINK_STEPS` (`USB_SERIAL_STEPS`) unplug it (`device_del ser0`) and plug it back (`device_add`) through the monitor when the test says so; the chardev stays, so the peer's connection lives on. The peer must never drop that connection on a transient error (a signal's EINTR is retried): QEMU's usb-serial is attached only while its chardev is connected, so a peer that gives up leaves the guest with no adapter at all (`usb: 0 device(s) in use`). QEMU has no CDC-ACM device: that path is host-tested only. Boots alone (`own_devices`) |
+| `SOUND_SCENARIOS` | a virtio sound card (`virtio-sound-pci`) on QEMU's `wav` audiodev writing `<image>.wav`, which xtask reads after the run and compares with `sound_test`'s tone sample for sample (`xtask/src/sound.rs`), its verdict an `xtask: sound: wav ok|bad: ...` line the scenario expects. QEMU writes the file on its audio timer (10 ms), after the device completed the period, so a test that ends the moment its last period completes finds the file short of it: play silence after the sound (`sound_test`'s TAIL_FRAMES). The wav audiodev has no input, so capture is `SOUND_CAPTURE_SCENARIOS`'. Through WASAPI the clock reaches the last frame once the kernel's mixer took it, while the device still holds a buffer (80 ms) of what it took: `audio_test` plays two buffers of silence after its tone |
+| `SOUND_MIX_SCENARIOS` | among `SOUND_SCENARIOS`, those whose file is two programs' tones mixed (`audio_mix`): `sound::check_mix` instead of `check_wav`, an `xtask: sound: mix ok|bad: ...` line |
+| `SOUND_CAPTURE_SCENARIOS` | the same card on QEMU's `none` audiodev, whose input is silence: a capture whose every sample is known |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
 | `SCREEN_SCENARIOS` | pixel checks through the QEMU monitor ("Screenshots") |
 | `SINGLE_THREAD_TCG` | `-accel tcg,thread=single` without KVM ("Known intermittent") |
@@ -925,7 +928,14 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   "The taskbar's network icon") drives the same adapter from a command
   line: `gala wifi connect gala-wpa3 --password-stdin` reads the
   pass-phrase from standard input (`--password` works too, with a
-  warning). On a scenario with a screen and `wlan=sim` the kernel
+  warning), and `gala wifi connect gala-open --trial 2 --endpoint
+  10.0.2.2` is a trial that rolls back to the network before (gala-open
+  is isolated; `wifi_trial`). The networks are joined over a simulated
+  air (ARCHITECTURE "The simulated air"): the `wlan: mlme:` and `wlan:
+  ap` lines show each join's frames, and a connect's outcome reaches
+  the notifications as far ahead as the join took on the air's virtual
+  clock (milliseconds; a wrong WPA2 pass-phrase about 400 ms, the AP's
+  resends of message 1). On a scenario with a screen and `wlan=sim` the kernel
   starts `gala wifi agent` and the taskbar shows the network icon
   (`wifi_ui` clicks it and types into its flyout); a BIOS boot has no
   shell and so neither (`wifi_cli`). Pitfall: the agent is one more
@@ -1619,6 +1629,14 @@ When one fails:
   after its first on one host: the leftover `EFI/BOOT` was a directory
   the next extract could not overwrite, reported as xorriso's exit 5
   with no hint of the tree behind it.
+- **A guest's clock runs on while a loaded host does not run its
+  processors.** A test program that sleeps a fixed time and then expects
+  so much CPU time (or so much progress) of another process measures the
+  host's load, not gala: under TCG on a busy runner a second of the
+  guest's wall time can hold far less than a second of any vCPU's
+  execution. Wait for the condition instead, bounded as the test's other
+  waits are, and say how long it took (`taskmgr_test`'s CPU time check,
+  `cpu_grows`).
 - **The whole suite needs a machine as wide as its parallelism.**
   `cargo xtask test` boots as many VMs at once as the host has logical
   CPUs, each with 2 vCPUs, and the run-time limit is what keeps the host's
@@ -3900,8 +3918,10 @@ source).
   WAYLAND_DISPLAY=wayland-0` with `lxenv=`; `wayland=trace` logs both
   directions as `WAYLAND_DEBUG=1` prints them, to compare with the same
   client run against weston under `WAYLAND_DEBUG=1`. A test real Linux
-  cannot record (`INPUT_TESTS` in lx_expect.rs, with the reason:
-  wl_input_test, as weston's headless backend has no input devices)
+  cannot record (`NOT_RECORDED` in lx_expect.rs, with the reason:
+  wl_input_test, as weston's headless backend has no input devices;
+  serial_test, which needs a serial port with xtask's peer at its far
+  end)
   is built and checked in like the others but not run by lx-expect; its
   expected.txt is written from the specification and its header says
   so, and its gala scenarios drive it: `lx_wl_input` runs on a headless
@@ -5493,7 +5513,18 @@ command line).
   are counted in HID reports (`input: usb reports read at <address>`;
   `usb_reports`, measured black-box: a key is a report per keycode QEMU
   queues, as `ps2_bytes`' bytes, a move a report per 127 on the longer
-  axis, a wheel notch two more, a change of the buttons one). A twin is screen-checked as its x64
+  axis, a wheel notch two more, a change of the buttons one). Touches
+  and absolute positions, which the human monitor cannot send, go
+  through a QMP socket of the scenario's own (`QMP_INPUT_SCENARIOS`;
+  `qmp_input` turns each into `input-send-event`'s events, positions in
+  screen pixels scaled to QEMU's 0..=0x7fff): `touch_down <slot> <x>
+  <y>`, `touch_move <slot> <x> <y>`, `touch_up <slot>` for
+  `virtio-multitouch-pci` (`touch`; counted as virtio events: a begin,
+  update or end is ABS_MT_SLOT and ABS_MT_TRACKING_ID, each position
+  one more, and a SYN), `abs <x> <y>` and `abs_button 0|1` for
+  `usb-tablet` (`usb_tablet`; a report each, a button left as it was
+  none). QEMU has no USB touch screen, so a USB digitizer cannot be
+  driven this way. A twin is screen-checked as its x64
   scenario (`screen_check` looks through `twin_base`). Under the
   `events=window` mask, each button change the desktop takes is an
   event `pointer` (where, and what got it: `Start`, `LinuxEntry(0)`,

@@ -37,7 +37,20 @@ enum What {
     Net(cdc::Model),
     Acm,
     Ftdi,
+    /// A touch screen: Microsoft's parallel/hybrid sample descriptor
+    /// with its configuration collection (`touch_descriptor`).
+    Touch,
 }
+
+/// The model touch screen's report descriptor.
+fn touch_descriptor() -> Vec<u8> {
+    let mut d = crate::usb::touch::tests::PARALLEL_HYBRID.to_vec();
+    d.extend_from_slice(crate::usb::touch::tests::CONFIGURATION);
+    d
+}
+
+/// The Contact Count Maximum the model touch screen answers.
+const TOUCH_MAX: u8 = 6;
 
 impl What {
     /// A device whose bulk endpoints are 0x81 IN and 0x02 OUT.
@@ -595,6 +608,7 @@ impl FakeDevice {
         let (protocol, report_len, mps) = match self.what {
             What::Keyboard => (1, 63u16, 8),
             What::Mouse => (2, WHEEL_MOUSE.len() as u16, 4),
+            What::Touch => (0, touch_descriptor().len() as u16, 16),
             What::Net(model) => {
                 return Self::net_config(model, (self.setup[0] >> 16) as u16 & 0xff);
             }
@@ -634,6 +648,7 @@ impl FakeDevice {
                     What::Net(_) => (0x1234, 0x0003, 2),
                     What::Acm => (0x1234, 0x0004, 1),
                     What::Ftdi => (0x0403, 0x6001, 1),
+                    What::Touch => (0x1234, 0x0005, 1),
                 };
                 let mut d = std::vec![18, 1, 0x00, 0x02, 0, 0, 0, 8];
                 d.extend_from_slice(&vendor.to_le_bytes());
@@ -665,6 +680,9 @@ impl FakeDevice {
                 d
             }
             (0x81, 6, 0x2200) if self.what == What::Mouse => WHEEL_MOUSE.to_vec(),
+            (0x81, 6, 0x2200) if self.what == What::Touch => touch_descriptor(),
+            // GET_REPORT, feature report 1: Contact Count Maximum.
+            (0xa1, 1, 0x0301) if self.what == What::Touch => std::vec![1, TOUCH_MAX],
             r => panic!("{:?}: request {r:x?} not modelled", self.what),
         }
     }
@@ -998,6 +1016,48 @@ fn a_failed_transfer_stops_reading_the_device() {
     // The mouse is still read.
     bus.report(2, &[0, 1, 1, 0]);
     assert_eq!(poll(&mut x).len(), 1);
+}
+
+#[test]
+fn a_touch_screen_is_set_to_multiple_input_and_reports_contacts() {
+    let (mut x, bus) = start(std::vec![FakeDevice::new(What::Touch, 1)]);
+    assert_eq!(x.devices().collect::<Vec<_>>(), [(1, "touch screen")]);
+    {
+        let m = bus.m.borrow();
+        let d = &m.devices[0];
+        // SET_CONFIGURATION 1, then SET_REPORT of feature report 3 (the
+        // GET_REPORT before it has a data stage in and is not listed).
+        assert_eq!(d.requests, [(0x00, 9, 1), (0x21, 9, 0x0303)]);
+        // Report 3: Device Mode 2 (multiple input), Device Identifier 0.
+        assert_eq!(d.data_out, [std::vec![3, 2, 0]]);
+    }
+    assert_eq!(x.touch_screens(), (1, u32::from(TOUCH_MAX)));
+    // Two contacts down in one report (report ID 1, then each contact's
+    // tip, in range and confidence bits, ID, X and Y, then the count).
+    let report = |c: [(bool, u8, u16, u16); 2], count: u8| {
+        let mut r = std::vec![1u8];
+        for (tip, id, x, y) in c {
+            r.push(u8::from(tip) | 0b110);
+            r.push(id);
+            r.extend(x.to_le_bytes());
+            r.extend(y.to_le_bytes());
+        }
+        r.push(count);
+        r
+    };
+    bus.report(1, &report([(true, 1, 0, 0), (true, 2, 32767, 32767)], 2));
+    let touch = |id, x, y, phase| hid::Event::Touch { id, x, y, phase };
+    assert_eq!(
+        poll(&mut x),
+        [touch(1, 0, 0, hid::Phase::Down), touch(2, 65535, 65535, hid::Phase::Down)]
+    );
+    assert_eq!(x.touch_list().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>(), [(1, 6, 2)]);
+    // Unplugged with both down: both lifted.
+    bus.unplug(1);
+    settle(&mut x, |c| !c.is_empty());
+    let up = poll(&mut x);
+    assert_eq!(up.len(), 2, "{up:?}");
+    assert!(up.iter().all(|e| matches!(e, hid::Event::Touch { phase: hid::Phase::Up, .. })));
 }
 
 #[test]

@@ -70,6 +70,7 @@ stubs! {
     ntrt_gala_request_handover = 0x7f5a;
     ntrt_gala_handover_pause = 0x7f5b;
     ntrt_gala_session = 0x7fb0;
+    ntrt_gala_sound = 0x7fb8;
     // Waitable timers: gala's numbers, UNVERIFIED for the pinned build:
     // create_timer/set_timer call ntdll's exports, these stubs only when
     // no ntdll is mapped (gala scenarios that ship none).
@@ -115,6 +116,7 @@ unsafe extern "system" {
     fn ntrt_gala_request_handover() -> NtStatus;
     fn ntrt_gala_handover_pause(info: *mut [u64; 2]) -> NtStatus;
     fn ntrt_gala_session(op: u64, session: u32, arg: u64, buffer: u64, length: u64) -> NtStatus;
+    fn ntrt_gala_sound(op: u64, handle: u64, arg: u64, buffer: u64, length: u64) -> NtStatus;
     fn ntrt_nt_flush_instruction_cache(process: Handle, base: usize, size: usize) -> NtStatus;
     fn ntrt_nt_create_timer(
         handle: *mut Handle,
@@ -448,6 +450,14 @@ pub const PRESENTER_TEST: u64 = 2;
 pub fn gala_session(op: u64, session: u32, arg: u64, buffer: u64, length: u64) -> NtStatus {
     // SAFETY: the caller's buffers, as the operation describes them.
     unsafe { ntrt_gala_session(op, session, arg, buffer, length) }
+}
+
+/// GalaSound(Operation, Handle, Argument, Buffer, Length) (gala only;
+/// kernel/src/nt/sound_calls.rs says what each operation takes): the
+/// sound device's streams. STATUS_INVALID_SYSTEM_SERVICE on Windows.
+pub fn gala_sound(op: u64, handle: u64, arg: u64, buffer: u64, length: u64) -> NtStatus {
+    // SAFETY: the caller's buffers, as the operation describes them.
+    unsafe { ntrt_gala_sound(op, handle, arg, buffer, length) }
 }
 
 /// SESSION_QUERY: (status, [presenter, live, width, height, windows]).

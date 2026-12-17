@@ -34,6 +34,7 @@ pub mod linux;
 mod paint;
 pub mod pkg;
 mod present;
+pub mod touch;
 pub mod tray;
 pub mod wifi;
 
@@ -730,6 +731,8 @@ pub struct Desktop {
     /// bit 1 right).
     pointer: (i64, i64),
     buttons: u8,
+    /// The touch contacts down (`touch`).
+    touches: touch::Touches,
     /// Buttons whose press ended a popup grab: their release goes
     /// nowhere either.
     swallowed: u8,
@@ -854,6 +857,7 @@ impl Desktop {
             programs: Vec::new(),
             pointer: (0, 0),
             buttons: 0,
+            touches: touch::Touches::NEW,
             swallowed: 0,
             hover: Hit::Nothing,
             pressed: Hit::Nothing,
@@ -3678,6 +3682,11 @@ impl Shell {
         (d.s.windows.len(), d.s.live, d.presenter.kind(), d.bare)
     }
 
+    /// The touch contacts down on this desktop (the state dump).
+    pub fn touches(&self) -> touch::Touches {
+        self.d.lock().touches()
+    }
+
     /// The last mouse buttons and keys the desktop delivered, oldest
     /// first, and how many inputs the full queue dropped (the state
     /// dump's lines).
@@ -4428,6 +4437,58 @@ pub fn pointer_event(dx: i64, dy: i64, buttons: u8) -> Option<(u32, Launch)> {
     let desk = console()?;
     pointer_on(&desk.shell, buttons, |d| d.pointer(dx, dy, buttons))
         .map(|p| (desk.shell.session, p))
+}
+
+/// An absolute pointer (a tablet) at (x, y), each 0..=65535 over the
+/// screen, with `buttons` held, to the desktop the console shows (as
+/// `pointer_event`).
+pub fn pointer_abs(x: u16, y: u16, buttons: u8) -> Option<(u32, Launch)> {
+    let desk = console()?;
+    pointer_on(&desk.shell, buttons, |d| {
+        let (x, y) = d.to_screen(x, y);
+        d.pointer_at(x, y, buttons)
+    })
+    .map(|p| (desk.shell.session, p))
+}
+
+/// A touch screen's contact `id` went down, moved or lifted at (x, y),
+/// each 0..=65535 over the screen, on the desktop the console shows
+/// (`touch`). Returns what its start menu asked to start, as
+/// `pointer_event`.
+pub fn touch_event(
+    id: u32,
+    x: u16,
+    y: u16,
+    phase: crate::usb::hid::Phase,
+) -> Option<(u32, Launch)> {
+    let desk = console()?;
+    let opens = u8::from(phase == crate::usb::hid::Phase::Down);
+    let mut first = None;
+    let launch = pointer_on(&desk.shell, opens, |d| {
+        let (x, y) = d.to_screen(x, y);
+        let before = d.touches().downs;
+        let damage = d.touch(id, x, y, phase);
+        let t = d.touches();
+        if before == 0 && t.downs == 1 {
+            first = t.down.iter().flatten().find(|c| c.contact == id).copied();
+        }
+        damage
+    });
+    // The first contact down since boot, and where it went: what a touch
+    // that reached nothing is read against (each contact's down and lift
+    // are `events=window`'s `touch`).
+    if let Some(c) = first {
+        crate::info!(
+            "desktop: first touch: contact {} down at ({}, {}) as pointer {}{}, to {:?}",
+            c.contact,
+            c.at.0,
+            c.at.1,
+            c.pointer,
+            if c.primary { " (primary)" } else { "" },
+            c.target
+        );
+    }
+    launch.map(|p| (desk.shell.session, p))
 }
 
 /// Mouse input to `shell`'s desktop: `go` moves the pointer (relative,

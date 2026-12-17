@@ -29,6 +29,13 @@
 //!   group-addressed robust management frames with the IPN replay
 //!   counter, and [`ccmp`] protects the individually addressed ones.
 //!
+//! - [`frame`], [`mlme`] and [`ap`]: WF layer 3's MLME over 802.11's
+//!   frames: the station's scanning, authentication (open system, SAE),
+//!   association, handshakes, data path, deauthentication and SA Query
+//!   ([`mlme::Station`]), and a small access point playing the other
+//!   side of each ([`ap::Ap`]), both sans-IO; [`link`] holds an
+//!   association's CCMP keys in use.
+//!
 //! Invariants: nothing here panics on a peer's bytes; nothing allocates;
 //! no `unsafe`; a MIC is compared in constant time; a frame that fails its
 //! MIC or integrity check changes no state and leaves no plaintext behind;
@@ -39,14 +46,18 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
+pub mod ap;
 pub mod bip;
 pub mod ccm;
 pub mod ccmp;
 pub mod crypto;
 pub mod eapol;
+pub mod frame;
 mod group;
 mod kde;
+pub mod link;
 pub mod mfp;
+pub mod mlme;
 pub mod sae;
 #[cfg(test)]
 mod tests;
