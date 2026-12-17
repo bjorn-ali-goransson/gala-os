@@ -51,7 +51,7 @@ pub use super::winstate::{
     WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_SYSKEYUP, scale_icon, scale_icon_to,
 };
-use super::winstate::{CAPTION_BUTTON, Shadow, State, VK_MENU, Window};
+use super::winstate::{CAPTION_BUTTON, Shadow, State, VK_F4, VK_MENU, Window};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
@@ -1317,6 +1317,33 @@ impl Desktop {
             return;
         }
         self.s.key_to_active(vk, scan, extended, down, self.alt);
+        // Alt+F4 closes the active window, by the same route its close
+        // button takes (`Action::Close`, a WM_SYSCOMMAND SC_CLOSE the
+        // program answers as it likes). The close is the system's to
+        // post and not the program's DefWindowProcW to invent: on
+        // Windows a WM_SYSKEYDOWN VK_F4 handed to DefWindowProcW with
+        // Alt held, and the same message posted and dispatched through
+        // a program's own loop, both leave the window standing, while
+        // the key pressed on the keyboard closes it. The program sees
+        // the key first, as it does there.
+        if self.alt
+            && down
+            && vk == VK_F4
+            && let Some(id) = self.s.active
+        {
+            // Which window took it: a close that lands on a program's
+            // 1x1 helper window and not the one on the screen leaves a
+            // run saying the key was pressed and nothing happening.
+            let (text, n) = self
+                .s
+                .window(id)
+                .map_or(([0u8; 64], 0), |w| crate::nt::winstate::ascii_title(&w.title));
+            crate::info!(
+                "desktop: Alt+F4: close to window {id}, titled '{}'",
+                core::str::from_utf8(&text[..n]).unwrap_or("?")
+            );
+            let _ = self.act(id, Action::Close);
+        }
     }
 
     /// The wheel turned `notches` (positive away from the user): a
