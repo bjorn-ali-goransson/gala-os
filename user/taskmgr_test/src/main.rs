@@ -724,8 +724,12 @@ fn test(tasks: &Tasks) -> Result<(), u32> {
     c.ok(frozen.is_some(), "the frozen program started")?;
     let frozen = frozen.unwrap_or(core::ptr::null_mut());
 
-    let listed = wait_for(tasks, 60_000, 3, |p| p.distro == "bb");
-    c.ok(listed.len() >= 3, "sh, sleep and cat listed in bb")?;
+    // Each by its name: sh's children are listed as sh until they exec
+    // sleep and cat, so three processes in bb need not be these three.
+    for image in ["sh", "sleep", "cat"] {
+        let listed = wait_for(tasks, 60_000, 1, |p| p.distro == "bb" && p.image == image);
+        c.ok(!listed.is_empty(), image)?;
+    }
     let apps = wait_for(tasks, 60_000, 1, |p| p.title == "Busy window");
     c.ok(apps.len() == 1, "the busy window listed")?;
     let ice = wait_for(tasks, 60_000, 1, |p| p.title == "Frozen window");
@@ -756,8 +760,12 @@ fn test(tasks: &Tasks) -> Result<(), u32> {
     c.ok(mine.threads >= 1 && mine.handles > 0, "this one's threads and handles")?;
     c.ok(mine.create_time > 0 && mine.working_set > 0, "this one's start and memory")?;
     // The busy program: an app, its CPU time grows.
-    let b1 = find(&procs, |p| p.title == "Busy window").ok_or(c.0)?;
-    let b0 = find(&first, |p| p.pid == b1.pid).ok_or(c.0)?;
+    let b1 = find(&procs, |p| p.title == "Busy window");
+    c.ok(b1.is_some(), "the busy window in the list read after the wait")?;
+    let b1 = b1.ok_or(c.0)?;
+    let b0 = find(&first, |p| p.pid == b1.pid);
+    c.ok(b0.is_some(), "the busy program in the first list")?;
+    let b0 = b0.ok_or(c.0)?;
     c.ok(b1.flags & FLAG_WINDOW != 0 && b1.hwnd != 0, "the busy program's window")?;
     c.ok(b1.parent == me_pid && b1.threads >= 2, "the busy program's parent and threads")?;
     // Its spinning thread's CPU time grows: waited for rather than read
@@ -769,9 +777,12 @@ fn test(tasks: &Tasks) -> Result<(), u32> {
         "the busy program's CPU time grows",
     )?;
     // The Linux ones.
-    let sh = find(&procs, |p| p.distro == "bb" && p.image == "sh").ok_or(c.0)?;
-    let sleep = find(&procs, |p| p.distro == "bb" && p.image == "sleep").ok_or(c.0)?;
-    let cat = find(&procs, |p| p.distro == "bb" && p.image == "cat").ok_or(c.0)?;
+    let in_bb = |image: &str| find(&procs, |p| p.distro == "bb" && p.image == image);
+    c.ok(in_bb("sh").is_some(), "sh in the list read after the wait")?;
+    c.ok(in_bb("sleep").is_some(), "sleep in the list read after the wait")?;
+    c.ok(in_bb("cat").is_some(), "cat in the list read after the wait")?;
+    let (sh, sleep, cat) =
+        (in_bb("sh").ok_or(c.0)?, in_bb("sleep").ok_or(c.0)?, in_bb("cat").ok_or(c.0)?);
     c.ok(sh.flags & FLAG_LINUX != 0 && sleep.flags & FLAG_LINUX != 0, "Linux processes")?;
     c.ok(sleep.command_line == "sleep 600", "sleep's command line")?;
     c.ok(cat.command_line == "cat", "cat's command line")?;
@@ -840,13 +851,16 @@ fn test(tasks: &Tasks) -> Result<(), u32> {
         "NtQuerySystemInformation without the Linux ones",
     )?;
     // The load.
+    c.ok(perf0.is_some(), "the load (query 1)")?;
     let perf0 = perf0.ok_or(c.0)?;
     c.ok(!perf0.cpus.is_empty(), "processors")?;
     c.ok(perf0.memory_total > perf0.memory_used && perf0.memory_used > 0, "memory")?;
     c.ok(perf0.processes as usize >= procs.len().saturating_sub(2), "the process count")?;
     // SAFETY: plain call.
     unsafe { Sleep(1000) };
-    let perf1 = tasks.query(1).ok().and_then(|b| taskmgr::parse_perf(&b)).ok_or(c.0)?;
+    let perf1 = tasks.query(1).ok().and_then(|b| taskmgr::parse_perf(&b));
+    c.ok(perf1.is_some(), "the load a second later (query 1)")?;
+    let perf1 = perf1.ok_or(c.0)?;
     let busiest = perf0
         .cpus
         .iter()

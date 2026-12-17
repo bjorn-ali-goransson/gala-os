@@ -20278,6 +20278,10 @@ fn run_parallel_on<J: Sync, T: Send>(
 /// Program scenarios gala-um does not run, and why (docs/GALA_UM.md).
 const NOT_IN_UM: &[(&str, &str)] = &[
     (
+        "memstatus_test",
+        "the booted machine's memory: the firmware's SMBIOS memory devices and what the bootloader leaves; gala-um has neither",
+    ),
+    (
         "serial_test",
         "a serial port (QEMU's second 16550 and xtask's peer on it); gala-um has no ports",
     ),
