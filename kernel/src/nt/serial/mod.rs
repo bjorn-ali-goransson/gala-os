@@ -54,6 +54,7 @@ macro_rules! log {
 
 pub mod ring;
 pub mod timeouts;
+pub mod transport;
 pub mod uart;
 
 use alloc::vec::Vec;
@@ -67,6 +68,7 @@ use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use ring::Ring;
 use timeouts::{Step, Timeouts};
+use transport::{GONE, Transport, Where};
 use uart::LineControl;
 
 const fn ctl_code(function: u32) -> u32 {
@@ -227,15 +229,52 @@ struct Settings {
     flow: HandFlow,
 }
 
+/// What carries a port's bytes (`transport`).
+enum Link {
+    Uart(transport::Uart),
+    Usb(transport::Usb),
+}
+
+/// A short name (`COM3`, `\Device\USBSER000`) kept without allocating.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Text {
+    buf: [u8; 24],
+    len: u8,
+}
+
+impl Text {
+    fn of(args: fmt::Arguments) -> Text {
+        let mut note = Note { buf: [0; 160], len: 0 };
+        let _ = fmt::write(&mut note, args);
+        let len = note.len.min(24);
+        let mut buf = [0; 24];
+        buf[..len].copy_from_slice(&note.buf[..len]);
+        Text { buf, len: len as u8 }
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("?")
+    }
+}
+
+impl fmt::Display for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 struct Port {
-    /// The platform's index of its UART.
-    hw: usize,
-    /// `\Device\Serial<unit>`.
-    unit: u32,
+    link: Link,
+    /// `\Device\Serial1`, `\Device\USBSER000`.
+    device: Text,
     /// `COM2`.
-    name: &'static str,
-    base: u16,
-    irq: u8,
+    name: Text,
+    /// A USB adapter unplugged: its names are gone, its requests fail
+    /// (`transport::GONE`); the slot is reused once its handle closes.
+    gone: bool,
+    /// A USB adapter's device object and DOS name link, let go of when
+    /// it is unplugged.
+    objects: Option<(ObjectRef, ObjectRef)>,
     /// The process that has it open (one open at a time).
     owner: Option<u64>,
     baud: u32,
@@ -305,48 +344,56 @@ fn new_event() -> Result<ObjectRef, NtStatus> {
 }
 
 impl Port {
-    fn rd(&self, reg: u8) -> u8 {
-        platform::uart_read(self.hw, reg)
+    fn t(&mut self) -> &mut dyn Transport {
+        match &mut self.link {
+            Link::Uart(u) => u,
+            Link::Usb(u) => u,
+        }
     }
 
-    fn wr(&self, reg: u8, value: u8) {
-        platform::uart_write(self.hw, reg, value)
+    fn tr(&self) -> &dyn Transport {
+        match &self.link {
+            Link::Uart(u) => u,
+            Link::Usb(u) => u,
+        }
+    }
+
+    /// STATUS_INVALID_DEVICE_STATE once the device is gone.
+    fn present(&self) -> Result<(), NtStatus> {
+        if self.gone || self.tr().gone() { Err(GONE) } else { Ok(()) }
     }
 
     fn settings(&self) -> Settings {
         Settings { baud: self.baud, line: self.line, flow: self.flow }
     }
 
-    /// Programs the divisor and the line control register.
-    fn program_line(&self) -> Result<(), NtStatus> {
-        let divisor = uart::divisor(self.baud)?;
-        let lcr = self.line.lcr()? | if self.brk { uart::LCR_BREAK } else { 0 };
-        self.wr(uart::LCR, uart::LCR_DLAB);
-        self.wr(uart::DATA, divisor as u8);
-        self.wr(uart::IER, (divisor >> 8) as u8);
-        self.wr(uart::LCR, lcr);
+    /// Sets the line (rate, line control, break) through the transport.
+    fn program_line(&mut self) -> Result<(), NtStatus> {
+        let (baud, line, brk) = (self.baud, self.line, self.brk);
+        self.t().program(baud, line, brk)
+    }
+
+    fn set_mcr(&mut self, mcr: u8) -> Result<(), NtStatus> {
+        self.t().set_mcr(mcr)?;
+        self.mcr = mcr;
         Ok(())
     }
 
-    fn set_mcr(&mut self, mcr: u8) {
-        self.mcr = mcr;
-        self.wr(uart::MCR, mcr);
-    }
-
-    fn set_line_bit(&mut self, bit: u8, on: bool) {
+    fn set_line_bit(&mut self, bit: u8, on: bool) -> Result<(), NtStatus> {
         let mcr = if on { self.mcr | bit } else { self.mcr & !bit };
         if mcr != self.mcr {
-            self.set_mcr(mcr);
+            self.set_mcr(mcr)?;
         }
+        Ok(())
     }
 
     /// DTR and RTS as the handshake settings say (a handshake line starts
     /// on: there is room).
-    fn apply_flow_lines(&mut self) {
+    fn apply_flow_lines(&mut self) -> Result<(), NtStatus> {
         let dtr = self.flow.control & DTR_MASK != 0;
         let rts = matches!(self.flow.replace & RTS_MASK, RTS_CONTROL | RTS_HANDSHAKE);
-        self.set_line_bit(uart::MCR_DTR, dtr);
-        self.set_line_bit(uart::MCR_RTS, rts);
+        self.set_line_bit(uart::MCR_DTR, dtr)?;
+        self.set_line_bit(uart::MCR_RTS, rts)
     }
 
     /// Why the transmitter waits (SERIAL_TX_WAITING_FOR_*): an output
@@ -374,7 +421,7 @@ impl Port {
     /// Reads the modem status: the events its changes make, and whether
     /// anything changed.
     fn read_lines(&mut self) -> (u32, bool) {
-        let msr = self.rd(uart::MSR);
+        let Ok(msr) = self.t().modem() else { return (0, false) };
         let lines = msr & uart::MSR_LINES;
         let changed = lines ^ self.msr;
         self.msr = lines;
@@ -397,23 +444,29 @@ impl Port {
     fn poll(&mut self) -> Polled {
         let mut p = Polled::default();
         let mut events = 0;
-        for _ in 0..POLL_BYTES {
-            let lsr = self.rd(uart::LSR);
-            let errors = lsr & uart::LSR_ERRORS;
+        let mut came = [(0u8, 0u8, false); POLL_BYTES];
+        let mut n = 0;
+        let received = self.t().receive(POLL_BYTES, &mut |byte, errors| {
+            if let Some(slot) = came.get_mut(n) {
+                *slot = (byte.unwrap_or(0), errors, byte.is_some());
+                n += 1;
+            }
+        });
+        if received.is_err() {
+            p.gone = true;
+            self.wake_all();
+            return p;
+        }
+        for &(mut byte, errors, is_byte) in &came[..n] {
             if errors != 0 {
                 p.lsr |= errors;
                 self.note_lsr(errors);
                 events |= if errors & uart::LSR_BREAK != 0 { EV_BREAK } else { 0 };
                 events |= if errors & !uart::LSR_BREAK != 0 { EV_ERR } else { 0 };
             }
-            if lsr & uart::LSR_DATA == 0 {
-                if self.tx_busy && lsr & uart::LSR_IDLE != 0 {
-                    self.tx_busy = false;
-                    events |= EV_TXEMPTY;
-                }
-                break;
+            if !is_byte {
+                continue;
             }
-            let mut byte = self.rd(uart::DATA);
             if errors & uart::LSR_BREAK != 0 {
                 // A break reads as a NUL; it is queued only as BreakChar.
                 if self.flow.replace & BREAK_CHAR == 0 {
@@ -444,6 +497,10 @@ impl Port {
                 events |= EV_RXFLAG;
             }
         }
+        if self.tx_busy && self.t().idle().unwrap_or(false) {
+            self.tx_busy = false;
+            events |= EV_TXEMPTY;
+        }
         if p.received > 0 && self.rx.len() * 5 >= self.rx.capacity() * 4 {
             events |= EV_RX80FULL;
         }
@@ -463,10 +520,12 @@ impl Port {
             if !handshake {
                 continue;
             }
+            // A transport that cannot set it now is gone (`p.gone` at the
+            // next poll).
             if free < i64::from(self.flow.xoff_limit) {
-                self.set_line_bit(bit, false);
+                let _ = self.set_line_bit(bit, false);
             } else if queued <= i64::from(self.flow.xon_limit) {
-                self.set_line_bit(bit, true);
+                let _ = self.set_line_bit(bit, true);
             }
         }
         let new = events & self.mask & !self.history;
@@ -529,6 +588,8 @@ struct Polled {
     /// LSR error bits seen.
     lsr: u8,
     lines_changed: bool,
+    /// The transport's device is gone (a USB adapter unplugged).
+    gone: bool,
 }
 
 /// "115200 baud 8N1, DTR on, RTS on, flow none".
@@ -573,54 +634,22 @@ fn com_number(name: &str) -> Option<u32> {
     name.strip_prefix("COM")?.parse().ok()
 }
 
-/// Finds the machine's serial ports and names each (`\Device\Serial<n>`,
-/// `\??\COM<n+1>`, a SERIALCOMM value); starts the poll thread if there
-/// is one. Called after the registry is up.
-pub fn init() {
-    let mut found = 0;
-    for hw in 0..platform::uart_count() {
-        let Some((base, name, irq)) = platform::uart_describe(hw) else { continue };
-        if !platform::uart_probe(hw) {
-            log!(info, "serial: no UART at I/O {base:#x} ({name})");
-            continue;
-        }
-        match publish(hw, base, name, irq) {
-            Ok(()) => found += 1,
-            Err(e) => {
-                log!(
-                    warn,
-                    "serial: {name} at I/O {base:#x} not named ({e:?}): no program can open it"
-                );
-            }
-        }
-    }
-    if found == 0 {
-        return;
-    }
-    let kick = match new_event() {
-        Ok(e) => e,
-        Err(e) => {
-            log!(warn, "serial: no poll thread ({e:?}): the ports open but nothing is received");
-            return;
-        }
-    };
-    *KICK.lock() = Some(kick);
-    if let Err(e) = platform::spawn("serial", poll_thread, 0) {
-        log!(warn, "serial: no poll thread ({e:?}): the ports open but nothing is received");
-    }
-}
+/// The most ports at once (`ObjectBody::SerialDevice` numbers them in a
+/// byte): the legacy ones and the USB adapters plugged in.
+const MAX_PORTS: usize = 32;
+/// The first COM number a USB adapter gets: COM1 and COM2 are left to a
+/// PC's own ports, as Windows' ports class commonly leaves them.
+const USB_FIRST_COM: u32 = 3;
 
-/// Names port `hw` and puts its UART in a known state: 9600 8N1, FIFOs
-/// on, interrupts off, DTR and RTS off until it is opened.
-fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtStatus> {
-    let unit =
-        com_number(name).and_then(|n| n.checked_sub(1)).ok_or(NtStatus::INVALID_PARAMETER)?;
-    let port = Port {
-        hw,
-        unit,
+/// A port in its first state: 9600 8N1, no handshake (DTR and RTS on
+/// while open), the default queue and characters, no timeouts.
+fn new_port(link: Link, device: Text, name: Text) -> Result<Port, NtStatus> {
+    Ok(Port {
+        link,
+        device,
         name,
-        base,
-        irq,
+        gone: false,
+        objects: None,
         owner: None,
         baud: BAUD_DEFAULT,
         line: LineControl::DEFAULT,
@@ -650,11 +679,66 @@ fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtSt
         waiters: [const { None }; WAITERS],
         reads: 0,
         writes: 0,
+    })
+}
+
+/// Finds the machine's serial ports and names each (`\Device\Serial<n>`,
+/// `\??\COM<n+1>`, a SERIALCOMM value) and the USB serial adapters
+/// plugged in (`follow_usb`); starts the poll thread if there is a port
+/// or adapters may come. Called after the registry is up.
+pub fn init() {
+    let mut found = 0;
+    for hw in 0..platform::uart_count() {
+        let Some((base, name, irq)) = platform::uart_describe(hw) else { continue };
+        if !platform::uart_probe(hw) {
+            log!(info, "serial: no UART at I/O {base:#x} ({name})");
+            continue;
+        }
+        match publish(hw, base, name, irq) {
+            Ok(()) => found += 1,
+            Err(e) => {
+                log!(
+                    warn,
+                    "serial: {name} at I/O {base:#x} not named ({e:?}): no program can open it"
+                );
+            }
+        }
+    }
+    let usb = platform::usb_serial_offered();
+    if found == 0 && !usb {
+        return;
+    }
+    let kick = match new_event() {
+        Ok(e) => e,
+        Err(e) => {
+            log!(warn, "serial: no poll thread ({e:?}): the ports open but nothing is received");
+            return;
+        }
     };
-    port.wr(uart::IER, 0);
-    port.program_line()?;
-    port.wr(uart::FCR, uart::FCR_ON);
-    port.wr(uart::MCR, 0);
+    *KICK.lock() = Some(kick);
+    let seen = if usb { follow_usb(u32::MAX) } else { 0 };
+    if let Err(e) = platform::spawn("serial", poll_thread, seen as usize) {
+        log!(warn, "serial: no poll thread ({e:?}): the ports open but nothing is received");
+    }
+}
+
+/// Wakes the poll thread: a USB serial adapter came or went (`usb`'s
+/// thread calls this after bumping `usb_serial_generation`).
+pub fn kick() {
+    if let Some(kick) = KICK.lock().as_ref() {
+        wait::set_signal(kick, 1);
+    }
+}
+
+/// Names port `hw` and puts its UART in a known state: 9600 8N1, FIFOs
+/// on, interrupts off, DTR and RTS off until it is opened.
+fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtStatus> {
+    let unit =
+        com_number(name).and_then(|n| n.checked_sub(1)).ok_or(NtStatus::INVALID_PARAMETER)?;
+    let mut uart = transport::Uart { hw, base, irq };
+    uart.init(BAUD_DEFAULT, LineControl::DEFAULT)?;
+    let device = Text::of(format_args!("\\Device\\Serial{unit}"));
+    let port = new_port(Link::Uart(uart), device, Text::of(format_args!("{name}")))?;
     let index = {
         let mut ports = PORTS.lock();
         ports.try_reserve(1).map_err(|_| NtStatus::NO_MEMORY)?;
@@ -662,18 +746,231 @@ fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtSt
         ports.try_push(port).map_err(|_| NtStatus::NO_MEMORY)?;
         index
     };
-    let device = KObject::with_permanence(ObjectBody::SerialDevice(index as u8), true)
-        .map_err(|_| NtStatus::NO_MEMORY)?;
-    let device_name = wide(format_args!("\\Device\\Serial{unit}"))?;
-    super::namespace::create(None, &device_name, device, false, false)?;
-    let link = super::namespace::new_symbolic_link(&device_name)?;
-    super::namespace::create(None, &wide(format_args!("\\??\\{name}"))?, link, false, false)?;
-    list_in_serialcomm(&device_name, name)?;
+    name_port(index, device, Text::of(format_args!("{name}")))?;
     log!(
         info,
         "serial: \\Device\\Serial{unit} ({name}): a 16550 at I/O {base:#x}, IRQ {irq} not routed (polled every millisecond while open)"
     );
     Ok(())
+}
+
+/// Names port `index`: its device object, the DOS name linked to it and
+/// its SERIALCOMM value. The objects, for a port that may go.
+fn name_port(index: usize, device: Text, name: Text) -> Result<(ObjectRef, ObjectRef), NtStatus> {
+    let object = KObject::with_permanence(ObjectBody::SerialDevice(index as u8), true)
+        .map_err(|_| NtStatus::NO_MEMORY)?;
+    let device_name = wide(format_args!("{device}"))?;
+    super::namespace::create(None, &device_name, object.clone(), false, false)?;
+    let link = super::namespace::new_symbolic_link(&device_name)?;
+    let link_name = wide(format_args!("\\??\\{name}"))?;
+    if let Err(e) = super::namespace::create(None, &link_name, link.clone(), false, false) {
+        super::namespace::unlink(&object);
+        return Err(e);
+    }
+    if let Err(e) = list_in_serialcomm(&device_name, name.as_str()) {
+        super::namespace::unlink(&link);
+        super::namespace::unlink(&object);
+        return Err(e);
+    }
+    Ok((object, link))
+}
+
+/// Follows the USB serial adapters if they changed since generation
+/// `seen` (u32::MAX: at boot): names each new one as a port and lets the
+/// ports of those gone go. The generation now.
+fn follow_usb(seen: u32) -> u32 {
+    let now = platform::usb_serial_generation();
+    if now == seen {
+        return now;
+    }
+    let blank = crate::usb::serial::Info {
+        id: 0,
+        port: 0,
+        model: crate::usb::serial::Model::Acm,
+        vendor: 0,
+        product: 0,
+    };
+    let mut list = [blank; 16];
+    let n = platform::usb_serial_ports(&mut list);
+    let list = &list[..n.min(list.len())];
+    // The ports of adapters no longer listed.
+    let count = PORTS.lock().len();
+    for index in 0..count {
+        let gone = {
+            let ports = PORTS.lock();
+            ports.get(index).is_some_and(|p| {
+                !p.gone && matches!(&p.link, Link::Usb(u) if !list.iter().any(|i| i.id == u.id))
+            })
+        };
+        if gone {
+            let_go(index);
+        }
+    }
+    for info in list {
+        let known = PORTS
+            .lock()
+            .iter()
+            .any(|p| !p.gone && matches!(&p.link, Link::Usb(u) if u.id == info.id));
+        if !known && let Err(e) = publish_usb(info) {
+            log!(
+                warn,
+                "serial: the {} on USB port {} ({:04x}:{:04x}) not named ({e:?}): no program can open it",
+                info.model.name(),
+                info.port,
+                info.vendor,
+                info.product
+            );
+        }
+    }
+    now
+}
+
+/// Names a USB serial adapter: `\Device\USBSER<nnn>` (the lowest number
+/// free) and `COM<n>` (the lowest free from COM3), a SERIALCOMM value;
+/// its line set to the port's first settings, DTR and RTS off.
+fn publish_usb(info: &crate::usb::serial::Info) -> Result<(), NtStatus> {
+    // Its control transfers with no port's lock held (only this thread
+    // names ports).
+    let mut usb = transport::Usb::new(info);
+    usb.program(BAUD_DEFAULT, LineControl::DEFAULT, false)?;
+    usb.set_mcr(0)?;
+    let (index, device, name) = {
+        let mut ports = PORTS.lock();
+        let in_use = |f: &dyn Fn(&Port) -> bool| ports.iter().any(|p| !p.gone && f(p));
+        let com = (USB_FIRST_COM..)
+            .find(|&n| !in_use(&|p: &Port| com_number(p.name.as_str()) == Some(n)))
+            .unwrap_or(USB_FIRST_COM);
+        let unit = (0u32..)
+            .find(|&n| {
+                let text = Text::of(format_args!("\\Device\\USBSER{n:03}"));
+                !in_use(&|p: &Port| p.device == text)
+            })
+            .unwrap_or(0);
+        let device = Text::of(format_args!("\\Device\\USBSER{unit:03}"));
+        let name = Text::of(format_args!("COM{com}"));
+        let port = new_port(Link::Usb(usb), device, name)?;
+        // A slot whose adapter is gone and whose handle is closed is
+        // taken again.
+        let index = match ports.iter().position(|p| p.gone && p.owner.is_none()) {
+            Some(i) => {
+                ports[i] = port;
+                i
+            }
+            None if ports.len() < MAX_PORTS => {
+                ports.try_reserve(1).map_err(|_| NtStatus::NO_MEMORY)?;
+                ports.try_push(port).map_err(|_| NtStatus::NO_MEMORY)?;
+                ports.len() - 1
+            }
+            None => return Err(NtStatus::INSUFFICIENT_RESOURCES),
+        };
+        (index, device, name)
+    };
+    match name_port(index, device, name) {
+        Ok(objects) => {
+            if let Some(p) = PORTS.lock().get_mut(index) {
+                p.objects = Some(objects);
+            }
+        }
+        Err(e) => {
+            if let Some(p) = PORTS.lock().get_mut(index) {
+                p.gone = true;
+            }
+            return Err(e);
+        }
+    }
+    log!(
+        info,
+        "serial: {device} ({name}): {} on USB port {} ({:04x}:{:04x}, device {})",
+        info.model.name(),
+        info.port,
+        info.vendor,
+        info.product,
+        info.id
+    );
+    event(
+        "attached",
+        name.as_str(),
+        0,
+        format_args!(
+            r#","device":"{}","kind":"{}","usb_port":{},"id":{}"#,
+            JsonPath(device.as_str()),
+            info.model.name(),
+            info.port,
+            info.id
+        ),
+    );
+    Ok(())
+}
+
+/// A device path with its backslashes escaped for an event's JSON.
+struct JsonPath<'a>(&'a str);
+
+impl fmt::Display for JsonPath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for part in self.0.split_inclusive('\\') {
+            match part.strip_suffix('\\') {
+                Some(head) => write!(f, "{head}\\\\")?,
+                None => f.write_str(part)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lets port `index` go: its USB adapter is gone. Its names and
+/// SERIALCOMM value go, the requests in it end and its handle's fail
+/// from now on (`transport::GONE`); the slot is taken again once the
+/// handle is closed.
+fn let_go(index: usize) {
+    let (device, name, owner, objects) = {
+        let mut ports = PORTS.lock();
+        let Some(p) = ports.get_mut(index) else { return };
+        if p.gone {
+            return;
+        }
+        p.gone = true;
+        if let Link::Usb(u) = &mut p.link {
+            u.set_gone();
+        }
+        p.wake_all();
+        (p.device, p.name, p.owner, p.objects.take())
+    };
+    if let Some((object, link)) = objects {
+        super::namespace::unlink(&link);
+        super::namespace::unlink(&object);
+    }
+    if let Err(e) = unlist_in_serialcomm(device.as_str()) {
+        log!(warn, "serial: {name}: its SERIALCOMM value not removed ({e:?})");
+    }
+    match owner {
+        Some(pid) => {
+            log!(
+                info,
+                "serial: {name}: the device is gone ({device} and {name} removed; pid {pid} has it open: its requests fail from now on)"
+            );
+        }
+        None => {
+            log!(info, "serial: {name}: the device is gone ({device} and {name} removed)");
+        }
+    }
+    event(
+        "gone",
+        name.as_str(),
+        owner.unwrap_or(0),
+        format_args!(r#","device":"{}""#, JsonPath(device.as_str())),
+    );
+}
+
+/// Removes port `device`'s value from SERIALCOMM.
+fn unlist_in_serialcomm(device: &str) -> Result<(), NtStatus> {
+    use super::registry;
+    let key = wide(format_args!("\\Registry\\Machine\\HARDWARE\\DEVICEMAP\\SERIALCOMM"))?;
+    let value = wide(format_args!("{device}"))?;
+    let now = platform::system_time();
+    registry::with(|r| {
+        let at = r.lookup(registry::ROOT, registry::Registry::absolute(&key)?)?;
+        r.delete_value(at, &value, now)
+    })
 }
 
 /// `HKLM\HARDWARE\DEVICEMAP\SERIALCOMM`: the value `\Device\Serial<n>`,
@@ -730,14 +1027,15 @@ pub fn open(index: usize, pid: u64) -> Result<ObjectRef, NtStatus> {
             let name = port.name;
             drop(ports);
             log!(info, "serial: {name}: open by pid {pid} refused: pid {owner} has it open");
-            event("refused", name, pid, format_args!(r#","owner":{owner}"#));
+            event("refused", name.as_str(), pid, format_args!(r#","owner":{owner}"#));
             return Err(NtStatus::ACCESS_DENIED);
         }
+        // Gone between the lookup of its name and now.
+        if port.gone {
+            return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+        }
         port.program_line()?;
-        port.wr(uart::FCR, uart::FCR_ON);
-        // Whatever a UART held from before is not this open's.
-        let _ = port.rd(uart::LSR);
-        let _ = port.rd(uart::DATA);
+        port.t().reset();
         port.rx.clear();
         port.errors = 0;
         port.logged_errors = 0;
@@ -747,20 +1045,21 @@ pub fn open(index: usize, pid: u64) -> Result<ObjectRef, NtStatus> {
         port.stats = Stats::default();
         port.reads = 0;
         port.writes = 0;
-        port.apply_flow_lines();
+        port.apply_flow_lines()?;
         let _ = port.read_lines();
         port.owner = Some(pid);
         port.logged = Some(port.settings());
-        (port.name, Describe(port.settings(), port.mcr).to_string_note(), port.msr)
+        let over = Text::of(format_args!("{}", port.tr().kind()));
+        (port.name, Describe(port.settings(), port.mcr).to_string_note(), port.msr, over)
     };
-    let (name, settings, msr) = note;
+    let (name, settings, msr, over) = note;
     if let Some(kick) = KICK.lock().as_ref() {
         wait::set_signal(kick, 1);
     }
     let file = File { port: index, dispatcher: Dispatcher::new(1) };
     let object = KObject::new(ObjectBody::SerialFile(file)).map_err(|_| NtStatus::NO_MEMORY)?;
-    log!(info, "serial: {name} opened by pid {pid}: {settings}, lines {}", Lines(msr));
-    event("open", name, pid, format_args!(r#","lines":{msr}"#));
+    log!(info, "serial: {name} ({over}) opened by pid {pid}: {settings}, lines {}", Lines(msr));
+    event("open", name.as_str(), pid, format_args!(r#","lines":{msr},"kind":"{over}""#));
     Ok(object)
 }
 
@@ -826,9 +1125,13 @@ fn close(index: usize) {
         let mut ports = PORTS.lock();
         let Some(port) = ports.get_mut(index) else { return };
         let Some(pid) = port.owner.take() else { return };
-        port.set_mcr(0);
-        port.brk = false;
-        let _ = port.program_line();
+        // A device that is gone takes neither (nothing to undo).
+        if !port.gone {
+            let _ = port.set_mcr(0);
+            if core::mem::take(&mut port.brk) {
+                let _ = port.program_line();
+            }
+        }
         let settings = port.take_settings_note().map(|s| Describe(s, 0).to_string_note());
         (port.name, pid, port.stats, port.rx.len(), port.reads, port.writes, settings)
     };
@@ -849,7 +1152,7 @@ fn close(index: usize) {
     );
     event(
         "close",
-        name,
+        name.as_str(),
         pid,
         format_args!(
             r#","received":{},"sent":{},"unread":{unread},"overrun":{},"parity":{},"framing":{},"breaks":{},"queue_overrun":{}"#,
@@ -860,9 +1163,12 @@ fn close(index: usize) {
 
 /// The poll thread: every millisecond while a port is open; asleep on
 /// KICK while none is.
-fn poll_thread(_: usize) {
+fn poll_thread(seen: usize) {
     let Some(kick) = KICK.lock().clone() else { return };
+    let mut seen = seen as u32;
     loop {
+        // USB adapters that came or went.
+        seen = follow_usb(seen);
         let mut any = false;
         let count = PORTS.lock().len();
         for index in 0..count {
@@ -870,29 +1176,46 @@ fn poll_thread(_: usize) {
                 let mut ports = PORTS.lock();
                 let Some(port) = ports.get_mut(index) else { continue };
                 let Some(pid) = port.owner else { continue };
+                if port.gone {
+                    continue;
+                }
                 any = true;
                 let polled = port.poll();
                 let new_errors = u32::from(polled.lsr) & !port.logged_errors;
                 port.logged_errors |= u32::from(polled.lsr);
                 (port.name, pid, polled, new_errors, port.msr, port.stats)
             };
+            if report.2.gone {
+                // The adapter stopped answering (unplugged, or a transfer
+                // of its failed): its port goes now, before `usb`'s
+                // thread says so.
+                let_go(index);
+                continue;
+            }
             report_poll(report);
         }
         if any {
             platform::sleep_ms(1);
             continue;
         }
-        // Nothing open: sleep until an open. Reset under the ports' lock,
-        // which `open` sets an owner under before it signals.
+        // Nothing open: sleep until an open or a USB adapter coming or
+        // going. Reset under the ports' lock, which `open` sets an owner
+        // under before it signals; the USB generation is read after the
+        // reset, and `usb` bumps it before it signals.
         {
             let ports = PORTS.lock();
-            if ports.iter().any(|p| p.owner.is_some()) {
+            if ports.iter().any(|p| p.owner.is_some() && !p.gone) {
                 continue;
             }
             // lint(event-reset): cleared under the ports' lock after
             // seeing no port open, and `open` signals it after setting an
-            // owner under that lock, so an open after this is never missed.
+            // owner under that lock, so an open after this is never missed;
+            // a USB change bumps the generation before signalling, and it
+            // is read below, after this reset.
             wait::set_signal(&kick, 0);
+        }
+        if platform::usb_serial_generation() != seen {
+            continue;
         }
         let _ = wait::wait_for_alertable(
             core::slice::from_ref(&kick),
@@ -907,7 +1230,8 @@ fn poll_thread(_: usize) {
 /// Logs and reports what one poll of a port saw: each kind of line error
 /// once per open in the log (every one an event), modem line changes,
 /// a full queue.
-fn report_poll((name, pid, polled, new_errors, msr, stats): (&str, u64, Polled, u32, u8, Stats)) {
+fn report_poll((name, pid, polled, new_errors, msr, stats): (Text, u64, Polled, u32, u8, Stats)) {
+    let name = name.as_str();
     if polled.lsr != 0 {
         let kinds = [
             (uart::LSR_OVERRUN, "overrun"),
@@ -1022,7 +1346,7 @@ fn log_settings(index: usize) {
         log!(info, "serial: {name}: {text} (set by pid {pid})");
         event(
             "settings",
-            name,
+            name.as_str(),
             pid,
             format_args!(
                 r#","baud":{},"line":"{}","control":{},"replace":{}"#,
@@ -1069,6 +1393,8 @@ pub fn read(
                 || (port.flow.control & ERROR_ABORT != 0 && port.errors != 0)
             {
                 (0, Step::Done(NtStatus::CANCELLED))
+            } else if let Err(e) = port.present() {
+                (0, Step::Done(e))
             } else {
                 waiter.arm();
                 let room = (want - got).min(chunk.len());
@@ -1124,11 +1450,14 @@ pub fn write(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatus, usize
         None => return (NtStatus::NO_SUCH_DEVICE, 0),
     };
     let mut sent = 0;
-    let mut chunk = [0u8; uart::FIFO];
-    let mut have = 0;
+    let mut chunk = [0u8; 256];
+    // What of `chunk` is fetched, and how much of it the transport took.
+    let (mut have, mut off) = (0, 0);
+    let step = PORTS.lock().get(file.port).map_or(uart::FIFO, |p| p.tr().chunk());
     loop {
-        if have == 0 {
-            have = (len - sent).min(chunk.len());
+        if off == have {
+            have = (len - sent).min(step).min(chunk.len());
+            off = 0;
             if let Err(e) = fetch(sent, &mut chunk[..have]) {
                 return (e, sent);
             }
@@ -1142,19 +1471,27 @@ pub fn write(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatus, usize
                 || (port.flow.control & ERROR_ABORT != 0 && port.errors != 0)
             {
                 Some(NtStatus::CANCELLED)
+            } else if let Err(e) = port.present() {
+                Some(e)
             } else {
                 waiter.arm();
                 let _ = port.read_lines();
-                if port.hold() == 0 && port.rd(uart::LSR) & uart::LSR_THR_EMPTY != 0 {
-                    for &b in &chunk[..have] {
-                        port.wr(uart::DATA, b);
+                let room = if port.hold() == 0 { port.t().room() } else { Ok(0) };
+                match room.and_then(|room| {
+                    let end = have.min(off + room);
+                    if room == 0 { Ok(0) } else { port.t().send(&chunk[off..end]) }
+                }) {
+                    Ok(n) => {
+                        if n > 0 {
+                            port.tx_busy = true;
+                            port.stats.sent = port.stats.sent.wrapping_add(n as u32);
+                        }
+                        off += n;
+                        sent += n;
+                        None
                     }
-                    port.tx_busy = true;
-                    port.stats.sent = port.stats.sent.wrapping_add(have as u32);
-                    sent += have;
-                    have = 0;
+                    Err(e) => Some(e),
                 }
-                None
             }
         };
         if let Some(status) = status {
@@ -1163,16 +1500,16 @@ pub fn write(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatus, usize
         if sent == len {
             return (NtStatus::SUCCESS, sent);
         }
-        if have == 0 {
+        if off == have {
             continue;
         }
         let now = platform::ticks();
         if deadline.is_some_and(|d| now >= d) {
             return (NtStatus::TIMEOUT, sent);
         }
-        // The FIFO drains in about a millisecond at 115200 baud: look
-        // again at the next tick (sooner if a purge or a line change
-        // wakes this).
+        // A UART's FIFO drains in about a millisecond at 115200 baud, a
+        // USB adapter's transfer slots as fast: look again at the next
+        // tick (sooner if a purge or a line change wakes this).
         let next = now + 1;
         if let Err(e) = waiter.wait(Some(deadline.map_or(next, |d| d.min(next)))) {
             return (e, sent);
@@ -1189,11 +1526,16 @@ pub fn flush(file: &File) -> NtStatus {
     };
     loop {
         {
-            let ports = PORTS.lock();
-            let Some(port) = ports.get(file.port) else { return NtStatus::NO_SUCH_DEVICE };
+            let mut ports = PORTS.lock();
+            let Some(port) = ports.get_mut(file.port) else { return NtStatus::NO_SUCH_DEVICE };
+            if let Err(e) = port.present() {
+                return e;
+            }
             waiter.arm();
-            if port.rd(uart::LSR) & uart::LSR_IDLE != 0 {
-                return NtStatus::SUCCESS;
+            match port.t().idle() {
+                Ok(true) => return NtStatus::SUCCESS,
+                Ok(false) => {}
+                Err(e) => return e,
             }
         }
         if let Err(e) = waiter.wait(Some(platform::ticks() + 1)) {
@@ -1251,7 +1593,7 @@ pub fn control(file: &File, code: u32, data: &[u8], out_len: usize) -> Result<An
     if let Some(t) = after.timeouts {
         event(
             "timeouts",
-            after.name,
+            after.name.as_str(),
             after.pid,
             format_args!(
                 r#","read_interval":{},"read_multiplier":{},"read_constant":{},"write_multiplier":{},"write_constant":{}"#,
@@ -1264,7 +1606,7 @@ pub fn control(file: &File, code: u32, data: &[u8], out_len: usize) -> Result<An
         );
     }
     if let Some(flags) = after.purge {
-        event("purge", after.name, after.pid, format_args!(r#","flags":{flags}"#));
+        event("purge", after.name.as_str(), after.pid, format_args!(r#","flags":{flags}"#));
     }
     let answer = answer?;
     if answer.len > out_len {
@@ -1277,7 +1619,7 @@ pub fn control(file: &File, code: u32, data: &[u8], out_len: usize) -> Result<An
 /// and events.
 #[derive(Default)]
 struct After {
-    name: &'static str,
+    name: Text,
     pid: u64,
     ledger: [Option<(&'static str, &'static str, u64)>; 2],
     timeouts: Option<Timeouts>,
@@ -1297,21 +1639,28 @@ fn control_answer(
     let port = ports.get_mut(file.port).ok_or(NtStatus::NO_SUCH_DEVICE)?;
     after.pid = port.owner.unwrap_or(0);
     after.name = port.name;
+    port.present()?;
     let answer = match code {
         IOCTL_SERIAL_SET_BAUD_RATE => {
             let baud = u32_at(input(data, 4)?, 0);
-            uart::divisor(baud)?;
-            port.baud = baud;
-            port.program_line()?;
+            port.tr().check(baud, port.line)?;
+            let before = core::mem::replace(&mut port.baud, baud);
+            if let Err(e) = port.program_line() {
+                port.baud = before;
+                return Err(e);
+            }
             Answer::none()
         }
         IOCTL_SERIAL_GET_BAUD_RATE => Answer::u32(port.baud),
         IOCTL_SERIAL_SET_LINE_CONTROL => {
             let b = input(data, 3)?;
             let line = LineControl { stop: b[0], parity: b[1], bits: b[2] };
-            line.lcr()?;
-            port.line = line;
-            port.program_line()?;
+            port.tr().check(port.baud, line)?;
+            let before = core::mem::replace(&mut port.line, line);
+            if let Err(e) = port.program_line() {
+                port.line = before;
+                return Err(e);
+            }
             Answer::none()
         }
         IOCTL_SERIAL_GET_LINE_CONTROL => {
@@ -1344,7 +1693,7 @@ fn control_answer(
                 after.ledger[1] = Some(row);
             }
             port.flow = flow;
-            port.apply_flow_lines();
+            port.apply_flow_lines()?;
             Answer::none()
         }
         IOCTL_SERIAL_GET_HANDFLOW => {
@@ -1400,14 +1749,14 @@ fn control_answer(
             if port.flow.control & DTR_MASK == DTR_HANDSHAKE {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
-            port.set_line_bit(uart::MCR_DTR, code == IOCTL_SERIAL_SET_DTR);
+            port.set_line_bit(uart::MCR_DTR, code == IOCTL_SERIAL_SET_DTR)?;
             Answer::none()
         }
         IOCTL_SERIAL_SET_RTS | IOCTL_SERIAL_CLR_RTS => {
             if matches!(port.flow.replace & RTS_MASK, RTS_HANDSHAKE | TRANSMIT_TOGGLE) {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
-            port.set_line_bit(uart::MCR_RTS, code == IOCTL_SERIAL_SET_RTS);
+            port.set_line_bit(uart::MCR_RTS, code == IOCTL_SERIAL_SET_RTS)?;
             Answer::none()
         }
         IOCTL_SERIAL_GET_DTRRTS => {
@@ -1416,12 +1765,13 @@ fn control_answer(
         IOCTL_SERIAL_GET_MODEM_CONTROL => Answer::u32(u32::from(port.mcr)),
         IOCTL_SERIAL_SET_MODEM_CONTROL => {
             let mcr = u32_at(input(data, 4)?, 0);
-            port.set_mcr(mcr as u8 & uart::MCR_SETTABLE);
+            let settable = port.tr().settable_mcr();
+            port.set_mcr(mcr as u8 & settable)?;
             Answer::none()
         }
         IOCTL_SERIAL_SET_FIFO_CONTROL => {
             let fcr = u32_at(input(data, 4)?, 0);
-            port.wr(uart::FCR, fcr as u8);
+            port.t().fifo_control(fcr as u8)?;
             Answer::none()
         }
         IOCTL_SERIAL_SET_BREAK_ON | IOCTL_SERIAL_SET_BREAK_OFF => {
@@ -1471,12 +1821,12 @@ fn control_answer(
             if flags & PURGE_RXABORT != 0 {
                 port.rx_gen = port.rx_gen.wrapping_add(1);
             }
-            if flags & PURGE_TXCLEAR != 0 {
-                port.wr(uart::FCR, uart::FCR_ON | uart::FCR_CLEAR_TX);
-            }
-            if flags & PURGE_RXCLEAR != 0 {
+            let (rx, tx) = (flags & PURGE_RXCLEAR != 0, flags & PURGE_TXCLEAR != 0);
+            if rx {
                 port.rx.clear();
-                port.wr(uart::FCR, uart::FCR_ON | uart::FCR_CLEAR_RX);
+            }
+            if rx || tx {
+                port.t().purge(rx, tx)?;
             }
             port.wake_all();
             after.purge = Some(flags);
@@ -1484,12 +1834,12 @@ fn control_answer(
         }
         IOCTL_SERIAL_IMMEDIATE_CHAR => {
             let b = input(data, 1)?[0];
-            if port.hold() != 0 || port.rd(uart::LSR) & uart::LSR_THR_EMPTY == 0 {
-                // The FIFO is busy or held: Windows queues it ahead of the
-                // writes; here it is refused (the program retries).
+            // The FIFO (or every transfer slot) busy, or the output held:
+            // Windows queues it ahead of the writes; here it is refused
+            // (the program retries).
+            if port.hold() != 0 || port.t().room()? == 0 || port.t().send(&[b])? == 0 {
                 return Err(NtStatus::DEVICE_BUSY);
             }
-            port.wr(uart::DATA, b);
             port.tx_busy = true;
             port.stats.sent = port.stats.sent.wrapping_add(1);
             Answer::none()
@@ -1511,7 +1861,11 @@ fn control_answer(
             }
             Answer::of(&b)
         }
-        IOCTL_SERIAL_GET_PROPERTIES => Answer::of(&properties(port.rx.capacity() as u32)),
+        IOCTL_SERIAL_GET_PROPERTIES => Answer::of(&properties(
+            port.rx.capacity() as u32,
+            port.tr().data_bits(),
+            port.tr().stop_parity(),
+        )),
         IOCTL_SERIAL_CONFIG_SIZE => Answer::u32(0),
         _ => {
             after.ledger[0] = Some(("NtDeviceIoControlFile", "serial", u64::from(code)));
@@ -1529,7 +1883,7 @@ fn control_answer(
 /// rates are the 16550's (any whose divisor comes within 1%: user
 /// rates), 5 to 8 data bits, every parity and stop setting, the
 /// handshakes and both kinds of timeout. Not XON/XOFF, not done.
-fn properties(rx_queue: u32) -> [u8; 64] {
+fn properties(rx_queue: u32, data_bits: u16, stop_parity: u16) -> [u8; 64] {
     const BAUDS: u32 = 0x0002_7fff | 0x1000_0000; // 75 to 115200 (not 128K, 56K), SERIAL_BAUD_USER
     let mut b = [0u8; 64];
     b[0..2].copy_from_slice(&64u16.to_le_bytes()); // PacketLength
@@ -1552,8 +1906,8 @@ fn properties(rx_queue: u32) -> [u8; 64] {
     for (at, v) in words {
         b[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
-    b[40..42].copy_from_slice(&0x000fu16.to_le_bytes()); // SettableData: 5-8 bits
-    b[42..44].copy_from_slice(&0x1f07u16.to_le_bytes()); // SettableStopParity
+    b[40..42].copy_from_slice(&data_bits.to_le_bytes()); // SettableData
+    b[42..44].copy_from_slice(&stop_parity.to_le_bytes()); // SettableStopParity
     b
 }
 
@@ -1565,6 +1919,7 @@ fn wait_on_mask(file: &File) -> Result<Answer, NtStatus> {
     let generation = {
         let mut ports = PORTS.lock();
         let port = ports.get_mut(file.port).ok_or(NtStatus::NO_SUCH_DEVICE)?;
+        port.present()?;
         if port.mask == 0 || port.event_waiting {
             return Err(NtStatus::INVALID_PARAMETER);
         }
@@ -1576,6 +1931,9 @@ fn wait_on_mask(file: &File) -> Result<Answer, NtStatus> {
             let mut ports = PORTS.lock();
             let Some(port) = ports.get_mut(file.port) else { break Err(NtStatus::NO_SUCH_DEVICE) };
             waiter.arm();
+            if let Err(e) = port.present() {
+                break Err(e);
+            }
             if port.wait_gen != generation {
                 break Ok(0);
             }
@@ -1609,14 +1967,12 @@ impl fmt::Display for Summary {
             if i > 0 {
                 f.write_str("; ")?;
             }
-            write!(
-                f,
-                "{} (\\Device\\Serial{}, I/O {:#x}, IRQ {} polled) ",
-                p.name, p.unit, p.base, p.irq
-            )?;
-            match p.owner {
-                Some(pid) => write!(f, "open by pid {pid}")?,
-                None => f.write_str("closed")?,
+            write!(f, "{} ({}, {}) ", p.name, p.device, Where(p.tr()))?;
+            match (p.owner, p.gone) {
+                (Some(pid), false) => write!(f, "open by pid {pid}")?,
+                (Some(pid), true) => write!(f, "gone, still open by pid {pid}")?,
+                (None, true) => f.write_str("gone")?,
+                (None, false) => f.write_str("closed")?,
             }
             write!(
                 f,
@@ -1668,7 +2024,7 @@ mod tests {
 
     #[test]
     fn commprop_is_64_bytes_with_the_queue_and_rs232() {
-        let p = properties(4096);
+        let p = properties(4096, 0x000f, 0x1f07);
         assert_eq!(u16::from_le_bytes([p[0], p[1]]), 64); // wPacketLength
         assert_eq!(u16::from_le_bytes([p[2], p[3]]), 2); // wPacketVersion
         assert_eq!(u32_at(&p, 24), 1); // dwProvSubType: PST_RS232
