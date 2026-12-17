@@ -19,7 +19,7 @@ fn state() -> State<()> {
 }
 
 fn messages(s: &mut State<()>, owner: u64) -> Vec<(u32, u32, u64, u64)> {
-    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 16];
+    let mut out = [InputEvent::NONE; 16];
     let n = s.take_input(owner, &mut out);
     out[..n].iter().map(|e| (e.window, e.message, e.wparam, e.lparam)).collect()
 }
@@ -300,7 +300,7 @@ fn input_left_untaken_for_five_seconds_is_not_responding() {
     assert!(!s.not_responding(2, t1 + 60 * HUNG_NS));
     // A program that takes part of its input waits from then on.
     s.send(a, 0x201, 1, 0);
-    let mut one = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 1];
+    let mut one = [InputEvent::NONE; 1];
     s.send(a, 0x202, 0, 0);
     s.take_input(1, &mut one);
     let t2 = crate::nt::platform::monotonic_ns();
@@ -321,7 +321,7 @@ fn input_since_is_when_the_oldest_untaken_input_came() {
     s.send(a, WM_KEYUP, 0x41, 0);
     // More input does not move it: the oldest still waits.
     assert_eq!(s.input_since(1), Some(since));
-    let none = InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 };
+    let none = InputEvent::NONE;
     let mut out = [none; 4];
     assert_eq!(s.take_input(1, &mut out), 2);
     // All taken: nothing waits.

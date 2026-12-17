@@ -2,8 +2,10 @@
 //! ModernDevice`): the keyboard and the mouse of a machine with no PS/2
 //! controller (QEMU `virt`, aarch64). Each device is classified by the
 //! event types its configuration says it reports (EV_BITS): relative axes
-//! make a mouse, keys with a letter among them a keyboard; a tablet
-//! (absolute axes) is named and not driven. The event queue (0) holds
+//! make a mouse, keys with a letter among them a keyboard, absolute X
+//! and Y a tablet (an absolute pointer), multi-touch slots a touch
+//! screen (QEMU's `virtio-multitouch-pci`), whose axes' extents come from
+//! the configuration's ABS_INFO. The event queue (0) holds
 //! SLOTS buffers of one event each; the input thread polls it and posts
 //! each buffer back once read.
 //!
@@ -13,7 +15,9 @@
 //! selects, `virtio_input_event`, the event queue. The event codes are
 //! evdev's (the specification names them so): EV_SYN, EV_KEY, EV_REL,
 //! SYN_REPORT, REL_X, REL_Y, REL_WHEEL, BTN_LEFT, BTN_RIGHT, BTN_MIDDLE,
-//! as `wayland::input` uses them.
+//! as `wayland::input` uses them; ABS_X, ABS_Y and the multi-touch slot
+//! protocol's ABS_MT_SLOT, ABS_MT_TRACKING_ID (-1: the slot's contact
+//! lifted), ABS_MT_POSITION_X and ABS_MT_POSITION_Y.
 
 use crate::arch::pci::{self, Function};
 use crate::arch::virtio::{InitError, ModernDevice};
@@ -38,11 +42,18 @@ const CFG_SIZE: u16 = 2;
 const CFG_DATA: u16 = 8;
 const CFG_ID_NAME: u8 = 0x01;
 const CFG_EV_BITS: u8 = 0x11;
+const CFG_ABS_INFO: u8 = 0x12;
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
-const EV_ABS: u8 = 0x03;
+pub const EV_ABS: u16 = 0x03;
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
+pub const ABS_MT_SLOT: u16 = 0x2f;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
 pub const SYN_REPORT: u16 = 0;
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
@@ -58,8 +69,10 @@ const KEY_A: u16 = 30;
 pub enum Kind {
     Keyboard,
     Mouse,
-    /// Absolute axes: a tablet or touch screen (not driven).
+    /// Absolute X and Y: a tablet (an absolute pointer).
     Tablet,
+    /// Multi-touch slots: a touch screen.
+    Touch,
     /// None of the above.
     Other,
 }
@@ -90,6 +103,11 @@ pub struct VirtioInput {
     pub name: [u8; 32],
     pub name_len: usize,
     pub at: pci::Address,
+    /// X's and Y's extents (a tablet's ABS_X and ABS_Y, a touch screen's
+    /// ABS_MT_POSITION_X and _Y) and a touch screen's slots.
+    pub x: (i32, i32),
+    pub y: (i32, i32),
+    pub slots: usize,
 }
 
 impl VirtioInput {
@@ -126,12 +144,32 @@ impl VirtioInput {
 
     fn start(function: &Function) -> Result<Self, InitError> {
         let dev = ModernDevice::new(function, 0)?;
-        let mut d =
-            Self { dev, kind: Kind::Other, name: [0; 32], name_len: 0, at: function.address };
+        let mut d = Self {
+            dev,
+            kind: Kind::Other,
+            name: [0; 32],
+            name_len: 0,
+            at: function.address,
+            x: (0, 0),
+            y: (0, 0),
+            slots: 0,
+        };
         let mut name = [0; 32];
         d.name_len = d.config(CFG_ID_NAME, 0, &mut name);
         d.name = name;
         d.kind = d.classify();
+        let (ax, ay) = match d.kind {
+            Kind::Touch => (ABS_MT_POSITION_X, ABS_MT_POSITION_Y),
+            _ => (ABS_X, ABS_Y),
+        };
+        if matches!(d.kind, Kind::Tablet | Kind::Touch) {
+            d.x = d.abs_info(ax);
+            d.y = d.abs_info(ay);
+        }
+        if d.kind == Kind::Touch {
+            let (lo, hi) = d.abs_info(ABS_MT_SLOT);
+            d.slots = usize::try_from(hi - lo + 1).unwrap_or(1).max(1);
+        }
         d.dev.setup_queue(EVENTQ, SLOTS, EVENT, true)?;
         d.dev.start();
         if let Some(q) = d.dev.queue(EVENTQ) {
@@ -163,10 +201,22 @@ impl VirtioInput {
         byte < n && bits[byte] & (1 << (code % 8)) != 0
     }
 
+    /// Axis `code`'s minimum and maximum (VIRTIO_INPUT_CFG_ABS_INFO).
+    fn abs_info(&mut self, code: u16) -> (i32, i32) {
+        let mut info = [0u8; 20];
+        if self.config(CFG_ABS_INFO, code as u8, &mut info) < 8 {
+            return (0, 0);
+        }
+        let word = |i: usize| i32::from_le_bytes([info[i], info[i + 1], info[i + 2], info[i + 3]]);
+        (word(0), word(4))
+    }
+
     fn classify(&mut self) -> Kind {
         if self.reports(EV_REL as u8, REL_X) {
             Kind::Mouse
-        } else if self.config(CFG_EV_BITS, EV_ABS, &mut [0u8; 1]) > 0 {
+        } else if self.reports(EV_ABS as u8, ABS_MT_SLOT) {
+            Kind::Touch
+        } else if self.reports(EV_ABS as u8, ABS_X) && self.reports(EV_ABS as u8, ABS_Y) {
             Kind::Tablet
         } else if self.reports(EV_KEY as u8, KEY_A) {
             Kind::Keyboard

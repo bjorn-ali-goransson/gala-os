@@ -250,8 +250,8 @@ export const ar: Record<string, string> = {
     "C: نظام ملفات غير حسّاس لحالة الأحرف مع أنماط المشاركة في Windows، محفوظ على قرص virtio أو NVMe أو AHCI كسجل يُعاد تنفيذه عند الإقلاع التالي، ويُكتب بشكل مؤجّل؛ ويُشغَّل كل قرص في الجهاز ويُسمّى كما يسمّيه Windows.",
   "A virtio network card and USB Ethernet adapters (CDC-ECM or NCM), several at once, and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.":
     "بطاقة شبكة virtio ومحوّلات إيثرنت USB ‏(CDC-ECM أو NCM)، عدة منها في آن واحد، ومكدس TCP/IP ‏(smoltcp)، مع الحلقة الراجعة. TCP وUDP، وIPv4 والحلقة الراجعة في IPv6؛ والعنوان ثابت أو من DHCP.",
-  "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.":
-    "مخزن إطارات مُحمّل الإقلاع أو virtio-gpu، ولوحة مفاتيح وفأرة PS/2 أو USB.",
+  "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.":
+    "مخزن إطارات مُحمّل الإقلاع أو virtio-gpu، ولوحة مفاتيح وفأرة PS/2 أو USB، ولوح رسم، وشاشة لمس تصل لمساتها إلى البرامج رسائلَ مؤشر ولمس كما في Windows.",
   "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.":
     "تسلّم النواة العاملة الجهاز إلى صورة نواة جديدة دون إعادة تشغيل، حتى لو كانت إصدارًا أحدث، وتستمر البرامج في العمل: تُعاد الطلبات المعلّقة للخيوط المحجوبة وتبقى اتصالات TCP وUDP المفتوحة.",
   "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.":

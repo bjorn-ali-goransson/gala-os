@@ -27,7 +27,7 @@
 //! The driver is generic over `hw::Platform` so that its logic runs on
 //! the host against a model of a controller (`tests`).
 
-use super::{cdc, hid, serial};
+use super::{cdc, hid, serial, touch};
 use crate::disk::hw::{self, MS, Mem, Platform, SECOND};
 
 // Capability registers.
@@ -262,7 +262,10 @@ fn param(trb: &[u32; 4]) -> u64 {
 /// What a device is read as.
 pub enum Kind {
     Keyboard(hid::Keyboard),
+    /// A mouse, or a tablet when its X and Y are absolute.
     Mouse(hid::MouseLayout),
+    /// A touch screen (a HID digitizer, `touch`).
+    Touch(alloc::boxed::Box<TouchScreen>),
     /// An Ethernet adapter (`Xhci::net_send`, `net_receive`).
     Net(cdc::Model),
     /// A serial adapter (`Xhci::serial_send`, `serial_receive`).
@@ -273,11 +276,22 @@ impl Kind {
     pub fn name(&self) -> &'static str {
         match self {
             Kind::Keyboard(_) => "keyboard",
+            Kind::Mouse(l) if l.absolute.is_some() => "tablet",
             Kind::Mouse(_) => "mouse",
+            Kind::Touch(_) => "touch screen",
             Kind::Net(model) => model.name(),
             Kind::Serial(model) => model.name(),
         }
     }
+}
+
+/// A touch screen's layout, its reports' frames and its contacts.
+pub struct TouchScreen {
+    pub layout: touch::Layout,
+    pub frames: touch::Frames,
+    pub tracker: touch::Tracker,
+    /// The most contacts at once (`touch::Layout::contacts`).
+    pub contacts: usize,
 }
 
 /// A device set up on a slot.
@@ -1116,12 +1130,16 @@ impl<P: Platform> Hc<P> {
             self.control(dev, 0x21, 0x0a, 0, iface, 0)?;
             return Ok(Kind::Keyboard(hid::Keyboard::default()));
         }
-        // A mouse: its report descriptor says where its fields are. No
-        // SET_IDLE: a mouse may stall it, and a stall halts endpoint 0.
+        // A mouse, tablet or touch screen: its report descriptor says
+        // where its fields are. No SET_IDLE: a mouse may stall it, and a
+        // stall halts endpoint 0.
         self.control(dev, 0x81, 6, 0x2200, iface, hid.report_len)?;
         let n = usize::from(hid.report_len).min(DATA_LEN);
         let mut report = [0u8; DATA_LEN];
         dev.buf.copy_out(DATA_AT, &mut report[..n]);
+        if let Ok(layout) = touch::parse(&report[..n]) {
+            return self.configure_touch(dev, iface, layout);
+        }
         match hid::parse_mouse(&report[..n]) {
             Ok(layout) => Ok(Kind::Mouse(layout)),
             Err(e) if hid.subclass == 1 && hid.protocol == 2 => {
@@ -1138,6 +1156,85 @@ impl<P: Platform> Hc<P> {
                 Err(Error::NoInterface)
             }
         }
+    }
+
+    /// A touch screen's set-up (Microsoft's touch screen requirements):
+    /// its Contact Count Maximum read (GET_REPORT of the feature report),
+    /// and Device Mode set to multiple input where it has a Device
+    /// Configuration collection (SET_REPORT). A device that stalls either
+    /// keeps its declared maximum or its own mode, logged.
+    fn configure_touch(
+        &mut self,
+        dev: &mut Device<P::Mem>,
+        iface: u16,
+        layout: touch::Layout,
+    ) -> Result<Kind, Error> {
+        let mut answered = None;
+        if let Some(m) = layout.max {
+            let value = 0x0300 | u16::from(m.report_id);
+            match self.control(dev, 0xa1, 0x01, value, iface, m.len as u16) {
+                Ok(()) => {
+                    let mut answer = [0u8; 16];
+                    let len = m.len.min(answer.len());
+                    dev.buf.copy_out(DATA_AT, &mut answer[..len]);
+                    answered = layout.read_max(&answer[..len]);
+                }
+                Err(e) => {
+                    log!(
+                        info,
+                        "usb: port {}: touch screen: Contact Count Maximum not read ({e}); its descriptor's {} taken",
+                        dev.port,
+                        layout.max_logical
+                    );
+                    self.recover_ep0(dev)?;
+                }
+            }
+        }
+        let mut mode = [0u8; 16];
+        let set = match layout.mode_report(&mut mode) {
+            Some(len) => {
+                let value = 0x0300 | u16::from(mode[0]);
+                let value = if layout.report_id.is_some() { value } else { 0x0300 };
+                match self.control_out(dev, 0x21, 0x09, value, iface, &mode[..len]) {
+                    Ok(()) => "Device Mode set to multiple input",
+                    Err(e) => {
+                        log!(
+                            info,
+                            "usb: port {}: touch screen: Device Mode not set ({e}); its own mode stays",
+                            dev.port
+                        );
+                        self.recover_ep0(dev)?;
+                        "Device Mode not set"
+                    }
+                }
+            }
+            None => "no Device Mode to set",
+        };
+        let contacts = layout.contacts(answered);
+        let ((px, py, unit, exp), fingers) = (layout.physical, layout.n_fingers);
+        log!(
+            info,
+            "usb: port {}: touch screen: up to {contacts} contacts ({} asked, {} declared), {fingers} per report{}, X {}..{} Y {}..{} (physical {}..{} by {}..{}, unit {unit:#x} exponent {exp}), {set}",
+            dev.port,
+            answered.map_or(-1, |n| n),
+            layout.max_logical,
+            if layout.count.is_some() { "" } else { " (no Contact Count: a frame per report)" },
+            layout.x.0,
+            layout.x.1,
+            layout.y.0,
+            layout.y.1,
+            px.0,
+            px.1,
+            py.0,
+            py.1
+        );
+        let screen = TouchScreen {
+            layout,
+            frames: touch::Frames::default(),
+            tracker: touch::Tracker::default(),
+            contacts,
+        };
+        Ok(Kind::Touch(crate::mm::heap::try_box(screen).map_err(|_| Error::NoMemory)?))
     }
 
     /// Configures the device for its Ethernet function: the bulk
@@ -1898,6 +1995,7 @@ impl<P: Platform> Xhci<P> {
             Some(Kind::Mouse(_)) => {
                 release(hid::Event::Pointer { dx: 0, dy: 0, buttons: 0, dz: 0 })
             }
+            Some(Kind::Touch(t)) => t.tracker.release(&mut release),
             _ => {}
         }
         let kind = dev.kind.as_ref().map_or("?", Kind::name);
@@ -1967,6 +2065,33 @@ impl<P: Platform> Xhci<P> {
     }
 
     /// The devices set up: (port, what it is read as).
+    /// The touch screens in use and the most contacts any follows.
+    pub fn touch_screens(&self) -> (u32, u32) {
+        let mut out = (0, 0);
+        for d in self.devices.iter().flatten().filter(|d| !d.dead) {
+            if let Some(Kind::Touch(t)) = d.kind.as_ref() {
+                out = (out.0 + 1, out.1.max(t.contacts as u32));
+            }
+        }
+        out
+    }
+
+    /// Each touch screen's port, contacts down and frames lost, for the
+    /// state dump.
+    pub fn touch_list(&self) -> impl Iterator<Item = (u8, usize, usize, u64, u64, u64)> + '_ {
+        self.devices.iter().flatten().filter_map(|d| match d.kind.as_ref() {
+            Some(Kind::Touch(t)) => Some((
+                d.port,
+                t.contacts,
+                t.tracker.active(),
+                t.frames.broken,
+                t.frames.strays,
+                t.tracker.ignored,
+            )),
+            _ => None,
+        })
+    }
+
     pub fn devices(&self) -> impl Iterator<Item = (u8, &'static str)> + '_ {
         self.devices.iter().flatten().map(|d| (d.port, d.kind.as_ref().map_or("?", Kind::name)))
     }
@@ -2165,6 +2290,11 @@ impl<P: Platform> Xhci<P> {
                     if let Some(e) = layout.decode(&report[..len]) {
                         f(e);
                     }
+                    n.1 += 1;
+                }
+                Some(Kind::Touch(t)) => {
+                    let TouchScreen { layout, frames, tracker, .. } = &mut **t;
+                    frames.report(layout, &report[..len], |c| tracker.frame(c, &mut f));
                     n.1 += 1;
                 }
                 _ => {}

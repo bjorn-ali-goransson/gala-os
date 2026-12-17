@@ -5497,7 +5497,18 @@ command line).
   are counted in HID reports (`input: usb reports read at <address>`;
   `usb_reports`, measured black-box: a key is a report per keycode QEMU
   queues, as `ps2_bytes`' bytes, a move a report per 127 on the longer
-  axis, a wheel notch two more, a change of the buttons one). A twin is screen-checked as its x64
+  axis, a wheel notch two more, a change of the buttons one). Touches
+  and absolute positions, which the human monitor cannot send, go
+  through a QMP socket of the scenario's own (`QMP_INPUT_SCENARIOS`;
+  `qmp_input` turns each into `input-send-event`'s events, positions in
+  screen pixels scaled to QEMU's 0..=0x7fff): `touch_down <slot> <x>
+  <y>`, `touch_move <slot> <x> <y>`, `touch_up <slot>` for
+  `virtio-multitouch-pci` (`touch`; counted as virtio events: a begin,
+  update or end is ABS_MT_SLOT and ABS_MT_TRACKING_ID, each position
+  one more, and a SYN), `abs <x> <y>` and `abs_button 0|1` for
+  `usb-tablet` (`usb_tablet`; a report each, a button left as it was
+  none). QEMU has no USB touch screen, so a USB digitizer cannot be
+  driven this way. A twin is screen-checked as its x64
   scenario (`screen_check` looks through `twin_base`). Under the
   `events=window` mask, each button change the desktop takes is an
   event `pointer` (where, and what got it: `Start`, `LinuxEntry(0)`,

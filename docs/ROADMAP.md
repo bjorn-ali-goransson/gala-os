@@ -263,7 +263,7 @@ has a section under "Open items".
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b, the RDP server, next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
 | SND | Sound | step 1 done; step 2 next | the virtio-sound driver, playback and capture, through gala's GalaSound service (`sound_test`, its WAV file checked sample for sample; `sound_capture`); next WASAPI over it |
-| USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`); next device interrupts, hubs, the tablet, storage |
+| USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`); next device interrupts, hubs, storage |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | RB | A robot on gala: the hotel ombudsman | planned | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; the items below, in this order: SER, SND's capture, USB's touch, KI, WF's real card |
@@ -1755,7 +1755,17 @@ ports at boot are enumerated, a keyboard is read in the boot protocol,
 a mouse through its report descriptor, and both go into the desktop's
 input as the PS/2 driver's events do. Scenario `usb_input`
 (`usbinput_test` on q35 with `qemu-xhci`, `usb-kbd`, `usb-mouse` and
-no PS/2 controller) types and clicks through QEMU's monitor. A USB
+no PS/2 controller) types and clicks through QEMU's monitor. A tablet
+(an absolute pointer, QEMU's `usb-tablet`) puts the pointer where it
+says (scenario `usb_tablet`, clicking by position through QMP). A HID
+touch screen (a digitizer: ARCHITECTURE "USB", "Touch") is read in
+hybrid or parallel mode, put in multiple-input mode, and its contacts
+reach programs as WM_POINTER messages, WM_TOUCH and the primary
+contact's mouse messages; QEMU has no USB touch screen, so the USB
+digitizer is tested on the host against Microsoft's sample descriptors
+and a model controller, and the path past it is booted with QEMU's
+`virtio-multitouch-pci` (scenario `touch`: taps and two fingers through
+QMP's `input-send-event`). A USB
 Ethernet adapter (CDC-ECM or NCM) is the network card where there is
 no virtio-net card (scenario `usb_net`: QEMU's `usb-net`, an echo
 over TCP). Devices on the root ports may be plugged in and unplugged
@@ -1785,12 +1795,13 @@ not through gala.
    becomes a wait on the event ring), a keyboard or mouse plugged in
    through the monitor in a scenario (host tests only today), the
    device tree in `gala devices`.
-3. HID (done: the boot keyboard, the report-descriptor mouse): the
-   `usb-tablet`'s absolute pointer (scripted screen tests can then
-   click by position), composite devices whose HID interface is not
-   the first, and the first test on hardware, the owner's own laptop
-   (its internal keyboard and touchpad are USB on the newest machines;
-   a touchpad behind I2C-HID is not USB at all).
+3. HID (done: the boot keyboard, the report-descriptor mouse, the
+   `usb-tablet`'s absolute pointer, touch screens): composite devices
+   whose HID interface is not the first (a touch screen's pen and
+   mouse collections beside its touch one are not read), and the first
+   test on hardware, the owner's own laptop (its internal keyboard and
+   touchpad are USB on the newest machines; a touchpad behind I2C-HID
+   is not USB at all).
 4. Mass storage (bulk-only transport, SCSI commands) as a disk under
    gala's file systems; `usb-storage` in a scenario.
 5. What Windows programs see: `hid.dll` and HID collections, device
@@ -1804,8 +1815,13 @@ not through gala.
 7. Device classes item RB needs, each from the USB-IF's published
    class specification: CDC-ACM serial (item SER, done: ARCHITECTURE
    "Serial ports"), Audio Class (SND's
-   capture and playback on real machines), touch screens (HID digitizers,
-   step 3's absolute pointer), Video Class (item CAM). Many LTE modems
+   capture and playback on real machines), touch screens (HID
+   digitizers: done, ARCHITECTURE "Touch"; not covered yet: a real
+   USB touch screen booted, which needs hardware since QEMU has none;
+   pen, gestures and press-and-hold; the mouse as WM_POINTER under
+   EnableMouseInPointer; `touch_test` run on a Windows machine with a
+   touch screen, so its expectations are Microsoft's documentation,
+   not measured), Video Class (item CAM). Many LTE modems
    present themselves as CDC-ECM or NCM Ethernet, which `usb_net`
    already drives: a robot's own mobile connection, independent of a
    building's Wi-Fi, needs a real modem tested, not a new driver.
@@ -9904,9 +9920,11 @@ adapters plugged in and out), a network with DHCP, Wi-Fi's Windows
 APIs, `gala wifi` and the taskbar's flyout over a simulated adapter (no
 real card yet), SSH, `gala mcp` (the tools that read), unattended
 installs, ARM64 in QEMU, and Windows and Linux programs (Python, .NET,
-Java, Go) for the robot's own application. What it lacks: serial ports
-for a servo controller, sound, touch, a kiosk mode, a real Wi-Fi card,
-a camera, and fleet management.
+Java, Go) for the robot's own application, COM ports, sound's first
+step, a kiosk mode and touch screens (USB HID digitizers, host-tested;
+the desktop's touch path booted on QEMU's virtio one). What it lacks:
+a real Wi-Fi card, a camera, fleet management, and the touch screen
+tried on the robot's own hardware.
 
 **The shape**: motion is a microcontroller's job, as in most robots:
 a servo controller or a microcontroller board (RP2040, ESP32, an
@@ -9925,7 +9943,9 @@ port.
    Python (pyserial) and .NET's SerialPort on gala.
 2. Item SND, capture included: a microphone and a speaker on a real
    machine (USB audio).
-3. Item USB step 3: a touch screen (HID digitizer).
+3. Item USB step 3: a touch screen (HID digitizer): done (ARCHITECTURE
+   "Touch"); what is left is trying it on the robot's screen, as QEMU
+   has no USB touch screen (USB step 7).
 4. Item KI: the robot's application alone on the screen, restarted when
    it ends.
 5. Item WF layer 4: a real Wi-Fi card; meanwhile item USB step 7's LTE

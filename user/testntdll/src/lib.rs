@@ -504,6 +504,7 @@ syscall_stubs! {
     GalaWinEventTake = 0x7f73, fn(records: *mut u8, max: u32, count: *mut u32);
     // The notification area (Shell_NotifyIcon, Shell_NotifyIconGetRect).
     GalaTrayIcon = 0x7f74, fn(op: u32, request: *const u8, length: usize, rect: *mut i32);
+    GalaPointerDevices = 0x7f75, fn(info: *mut [u32; 4]);
     // The keyed mutex a Direct3D runtime hands a shared surface over
     // with (gdi32's nine D3DKMT calls; nt::keyed_mutex). One service
     // for all of them: the op is its first argument.

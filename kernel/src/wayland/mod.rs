@@ -661,7 +661,7 @@ impl Connection {
     /// The desktop's input for the client's windows, as events.
     fn take_input(&mut self, host: &mut KernelHost) -> Result<(), Why> {
         let Some(process) = crate::nt::process::by_id(self.pid) else { return Ok(()) };
-        let none = winstate::InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 };
+        let none = winstate::InputEvent::NONE;
         let mut taken = [none; INPUT_AT_ONCE];
         let mut first = true;
         loop {

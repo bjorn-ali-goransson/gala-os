@@ -54,10 +54,12 @@ pub extern "system" fn GetLastInputInfo(info: *mut u32) -> i32 {
     1
 }
 
-/// GetMessageExtraInfo: 0 (gala's input carries no extra information).
+/// GetMessageExtraInfo: the extra information of the last message the
+/// calling thread took (`window::extra_info`: a touch's signature on the
+/// mouse messages made from it, 0 otherwise).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetMessageExtraInfo() -> isize {
-    0
+    crate::window::extra_info() as isize
 }
 
 const GR_GDIOBJECTS: u32 = 0;
@@ -95,26 +97,15 @@ fn set_error(code: u32) {
 
 // ---- Devices and foreground rights ----------------------------------------
 //
-// gala has no pointer (pen, touch) devices, no raw input devices and no
-// device-interface notifications yet: the lists are empty, and a
-// registration is kept by nobody (nothing is ever reported for it).
+// gala has no pen, no raw input devices and no device-interface
+// notifications yet: the lists are empty, and a registration is kept by
+// nobody (nothing is ever reported for it). Touch screens are
+// `crate::pointer`'s.
 
 /// AllowSetForegroundWindow(dwProcessId): granted (gala does not restrict
 /// SetForegroundWindow).
 #[unsafe(no_mangle)]
 pub extern "system" fn AllowSetForegroundWindow(_process: u32) -> i32 {
-    1
-}
-
-/// GetPointerDevices(*deviceCount, pointerDevices): none.
-#[unsafe(no_mangle)]
-pub extern "system" fn GetPointerDevices(count: *mut u32, _devices: *mut u8) -> i32 {
-    if count.is_null() {
-        set_error(87);
-        return 0;
-    }
-    // SAFETY: the caller's output.
-    unsafe { *count = 0 };
     1
 }
 
@@ -362,14 +353,8 @@ pub extern "system" fn EnumDisplayDevicesW(
     1
 }
 
-/// GetPointerType / GetPointerDevice / GetPointerPenInfo: there are no
-/// pointers on gala, so every pointer id is unknown.
-#[unsafe(no_mangle)]
-pub extern "system" fn GetPointerType(_id: u32, _kind: *mut u32) -> i32 {
-    set_error(87);
-    0
-}
-
+/// GetPointerDevice / GetPointerPenInfo: no pen, and the touch screens'
+/// device is described by GetPointerDevices only (`pointer`).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetPointerDevice(_device: usize, _info: *mut u8) -> i32 {
     set_error(87);
@@ -394,19 +379,10 @@ pub extern "system" fn GetCurrentInputMessageSource(source: *mut [u32; 2]) -> i3
     1
 }
 
-/// GetPointerTouchInfo(id, info): a touch point's state. gala has no
-/// touch device at all (`GetPointerDevices` answers none), so this is the
-/// answer Windows gives for a pointer id that is no touch point:
-/// ERROR_INVALID_PARAMETER.
-#[unsafe(no_mangle)]
-pub extern "system" fn GetPointerTouchInfo(_id: u32, _info: *mut u8) -> i32 {
-    set_error(87);
-    0
-}
-
 /// PackTouchHitTestingProximityEvaluation(input, evaluation): the reply
 /// to WM_TOUCHHITTESTING, packed into an LRESULT. gala never sends that
-/// message -- it has no touch device to send it for -- so nothing reads
+/// message (its touch path, `crate::pointer`, does no touch hit testing
+/// of a window's own), so nothing reads
 /// what this packs, and the packing itself is a gap in the ledger
 /// (`user32.dll!PackTouchHitTestingProximityEvaluation`) rather than a
 /// guess: it is not written down anywhere gala may read, and Office's
@@ -423,12 +399,6 @@ pub extern "system" fn PackTouchHitTestingProximityEvaluation(
 #[unsafe(no_mangle)]
 pub extern "system" fn GetPointerPenInfo(_id: u32, _info: *mut u8) -> i32 {
     set_error(87);
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn CloseTouchInputHandle(_handle: usize) -> i32 {
-    set_error(6);
     0
 }
 
