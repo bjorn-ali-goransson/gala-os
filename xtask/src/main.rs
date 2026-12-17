@@ -832,6 +832,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("uac_consent", "user32.dll", "Windows/System32"),
     ("uac_consent", "gdi32.dll", "Windows/System32"),
     ("sshd_server", "user/sshd/logs-placeholder.txt", "ProgramData/ssh/logs"),
+    // Kiosk mode (kiosk, kiosk_watchdog): the configuration `gala kiosk`
+    // keeps, and an administrator who may leave it over SSH.
+    ("kiosk", "user/kiosk_test/kiosk.regseed", "registry"),
+    ("kiosk_watchdog", "user/kiosk_test/kiosk_watchdog.regseed", "registry"),
+    ("kiosk_admin", "user/kiosk_test/galaadmin.regseed", "registry"),
+    ("kiosk_admin", "user/sshd/authorized_keys", "Users/galaadmin/.ssh"),
     ("sshd_sftp", "target/prebuilt/openssh/OpenSSH-Win64/sftp-server.exe", "Windows/System32"),
     // Legacy scp (`scp -O`) runs `scp -t`/`scp -f` through the users'
     // shell, so scp.exe must be on its PATH, like sftp-server.exe.
@@ -4180,6 +4186,7 @@ const USER_PROGRAMS: &[&str] = &[
     "mcp_test",
     "gaps_test",
     "start_menu_test",
+    "kiosk_test",
     "linux_menu_test",
     "pk_install_test",
     "profile_test",
@@ -6953,6 +6960,25 @@ const EVENT_EXPECT: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // Kiosk mode's own stream: entered at boot, the program's start,
+        // its end and restart, a system key held back, a standard user's
+        // `gala kiosk off` refused, an administrator's done.
+        "kiosk",
+        &[
+            r#""ev":"kiosk enter","program":"C:\\gala\\kiosk_test.exe","by":"boot""#,
+            r#""ev":"kiosk start""#,
+            r#""ev":"kiosk key held back","keys":"Alt+F4""#,
+            r#""ev":"kiosk exit""#,
+            r#""ev":"kiosk restart""#,
+            r#""ev":"kiosk refused","what":"leave kiosk mode","by":"galatest""#,
+            r#""ev":"kiosk leave","program":"C:\\gala\\kiosk_test.exe","by":"galaadmin""#,
+        ],
+    ),
+    (
+        "kiosk_watchdog",
+        &[r#""ev":"kiosk watchdog""#, r#""watchdog":true"#, r#""ev":"kiosk leave""#],
+    ),
+    (
         "sshd_server",
         &[
             r#""ev":"tcp accept""#,
@@ -7135,6 +7161,9 @@ const UEFI_SCENARIOS: &[&str] = &[
     "console_window",
     "wsl_terminal",
     "start_menu",
+    // Kiosk mode's program covers the screen (the host reads its pixels).
+    "kiosk",
+    "kiosk_watchdog",
     "cmd_prompt",
     "desktop_at_boot",
     "taskmgr",
@@ -7206,6 +7235,11 @@ enum NetClient {
     /// UDP datagrams to the guest's port 7, echoed (`udp_client`), and a
     /// name resolved by the guest through QEMU's DNS (10.0.2.3).
     Udp,
+    /// Kiosk mode (`kiosk_client`): the program full screen with no
+    /// taskbar, the system keys held back, a restart after `gala kill`
+    /// (false) or the watchdog (true), `gala kiosk off` refused to a
+    /// standard user and done by an administrator over SSH.
+    Kiosk(bool),
 }
 
 /// Scenarios that get a virtio-net card on QEMU's user-mode network, with
@@ -7231,6 +7265,8 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("sshd_login", "Server listening on", NetClient::Ssh),
     ("sshd_password", "Server listening on", NetClient::SshPassword),
     ("sshd_server", "Server listening on", NetClient::SshServer),
+    ("kiosk", "Server listening on", NetClient::Kiosk(false)),
+    ("kiosk_watchdog", "Server listening on", NetClient::Kiosk(true)),
     ("sshd_shell", "Server listening on", NetClient::SshShell),
     ("sshd_sftp", "Server listening on", NetClient::Sftp),
     ("sshd_scp", "Server listening on", NetClient::Scp),
@@ -7318,8 +7354,16 @@ fn iso_scenario(iso: &Path) -> &str {
 }
 
 /// Scenarios whose sshd listens on its configured port 22.
-const SSH_PORT_22: &[&str] =
-    &["sshd_server", "sshd_shell", "sshd_sftp", "sshd_scp", "sshd_forward", "sshd_client"];
+const SSH_PORT_22: &[&str] = &[
+    "sshd_server",
+    "sshd_shell",
+    "sshd_sftp",
+    "sshd_scp",
+    "sshd_forward",
+    "sshd_client",
+    "kiosk",
+    "kiosk_watchdog",
+];
 
 /// The listening marker and client of a NET_SCENARIOS entry (a twin's:
 /// its x64 scenario's).
@@ -14503,6 +14547,54 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Kiosk mode (ROADMAP KI): the registry keeps kiosk_test as the
+        // kiosk program (user/kiosk_test/kiosk.regseed, what `gala kiosk`
+        // writes), so the boot user's desktop shows it alone, maximized
+        // over the whole screen with no taskbar; sshd serves beside it as
+        // in sshd_server. The host (`kiosk_client`) checks the screen,
+        // types the system keys (held back), ends the program over SSH
+        // (restarted after the back-off, full screen again), has a
+        // standard user's `gala kiosk off` refused and an administrator's
+        // done (the taskbar back), then has the administrator start kiosk
+        // mode with `gala kiosk` and leave it again.
+        name: "kiosk",
+        cmdline: "qemu_exit as=system logtee=C:/ProgramData/ssh/logs restart=sshd.exe events=kiosk,logon cwd=C:/Program%20Files/OpenSSH run=ssh-keygen.exe,sshd.exe args=-A,",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "kiosk: kiosk mode at boot: C:\\gala\\kiosk_test.exe restart (watchdog 30 s)",
+            "kiosk: started C:\\gala\\kiosk_test.exe restart (pid ",
+            "kiosk_test: run 1: full screen ",
+            "kiosk: held back Alt+F4",
+            "kiosk: held back Windows key",
+            "kiosk: restarting C:\\gala\\kiosk_test.exe in 1000 ms (restart 1)",
+            "kiosk_test: run 2: full screen ",
+            "kiosk: left by pid ",
+            "kiosk_test: the shell is back (work area ",
+            "kiosk: entered by pid ",
+            "kiosk_test: run 3: full screen ",
+            "kiosk_test: ok",
+            "xtask: net client: kiosk ok",
+        ],
+    },
+    Scenario {
+        // Kiosk mode's watchdog (ROADMAP KI): kiosk_test's first run stops
+        // taking its messages once full screen; the watchdog (6 s here,
+        // user/kiosk_test/kiosk_watchdog.regseed) ends it and the next
+        // run is full screen; an administrator leaves kiosk mode over SSH.
+        name: "kiosk_watchdog",
+        cmdline: "qemu_exit as=system logtee=C:/ProgramData/ssh/logs restart=sshd.exe events=kiosk,logon cwd=C:/Program%20Files/OpenSSH run=ssh-keygen.exe,sshd.exe args=-A,",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "kiosk_test: run 1: stops answering",
+            "kiosk: watchdog: C:\\gala\\kiosk_test.exe (pid ",
+            ", ended by the watchdog",
+            "kiosk_test: run 2: full screen ",
+            "kiosk_test: the shell is back (work area ",
+            "kiosk_test: ok",
+            "xtask: net client: kiosk ok",
+        ],
+    },
+    Scenario {
         // File transfer (ROADMAP SSH step 3): the host's sftp uses sshd's
         // sftp subsystem (sftp-server.exe): uploads a file of 200 KiB,
         // lists the directory, downloads the file again (compared byte for
@@ -18664,6 +18756,16 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("filezilla_server", "filezilla"),
     ("sshd_server", "sshd_login"),
     ("sshd_server", "sshd_server"),
+    ("kiosk", "sshd_login"),
+    ("kiosk", "sshd_server"),
+    ("kiosk", "gui_test"),
+    ("kiosk", "kiosk_admin"),
+    ("kiosk", "kiosk"),
+    ("kiosk_watchdog", "sshd_login"),
+    ("kiosk_watchdog", "sshd_server"),
+    ("kiosk_watchdog", "gui_test"),
+    ("kiosk_watchdog", "kiosk_admin"),
+    ("kiosk_watchdog", "kiosk_watchdog"),
     ("sshd_shell", "sshd_login"),
     ("sshd_shell", "sshd_server"),
     ("sshd_shell", "sshd_shell"),
@@ -19870,6 +19972,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
+    ("kiosk", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
+    ("kiosk_watchdog", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
     ("cmd_prompt", "needs a screen (the start menu and the console window are on the desktop)"),
     ("uac_consent_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("uac_consent_no", "needs a screen (UAC's consent prompt is on the desktop)"),
@@ -21464,6 +21568,7 @@ fn run_vm_once(
         {
             let serve_log = iso.with_extension("serve.log");
             let monitor = socket.clone();
+            let serial = log.clone();
             client = Some(thread::spawn(move || {
                 missing_client_program(&kind)?;
                 match kind {
@@ -21487,6 +21592,7 @@ fn run_vm_once(
                     NetClient::Wpt => wpt::client(port, &serve_log, &monitor),
                     NetClient::HandoverNet => handover_net_client(port),
                     NetClient::Udp => udp_client(port),
+                    NetClient::Kiosk(watchdog) => kiosk_client(port, &serial, &monitor, watchdog),
                 }
             }));
         }
@@ -21679,6 +21785,7 @@ fn run_vm_once(
                     NetClient::Udp => "udp",
                     NetClient::WebDriver => "webdriver",
                     NetClient::Wpt => "wpt",
+                    NetClient::Kiosk(_) => "kiosk",
                     _ => "http",
                 }
             ),
@@ -30137,6 +30244,217 @@ fn ssh_server_client(port: u16) -> Result {
     for t in together {
         t.join().unwrap_or_else(|_| Err("ssh thread panicked".into()))?;
     }
+    Ok(())
+}
+
+/// The host's ssh as `user` (galatest: a standard user; galaadmin: an
+/// administrator, user/kiosk_test/galaadmin.regseed) with the test key,
+/// running `command`: its exit code, standard output and error.
+fn ssh_as(port: u16, user: &str, command: &str) -> Result<(Option<i32>, String, String)> {
+    let key = ssh_key(port)?;
+    let out = ssh_tool("ssh", port, &key, 120)
+        .arg(format!("{user}@127.0.0.1"))
+        .arg(command)
+        .output()
+        .map_err(|e| format!("ssh: {e}"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The -v trace is long: its end says why a login failed.
+    let tail: Vec<&str> = stderr.lines().filter(|l| !l.starts_with("debug1:")).collect();
+    Ok((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), tail.join("\n")))
+}
+
+/// Runs `commands` one after another in one SSH session as `user` (a
+/// logon costs seconds under TCG): each one's exit code and standard
+/// output, in order.
+fn ssh_each(port: u16, user: &str, commands: &[&str]) -> Result<Vec<(Option<i32>, String)>> {
+    const MARK: &str = "xtask-exit=";
+    let mut script = String::new();
+    for c in commands {
+        script += &format!("{c}; echo {MARK}$?; ");
+    }
+    let (code, out, err) = ssh_as(port, user, &script)?;
+    let mut each = Vec::new();
+    let mut text = String::new();
+    for line in out.lines() {
+        match line.trim().strip_prefix(MARK) {
+            Some(n) => each.push((n.parse().ok(), std::mem::take(&mut text))),
+            None => text += &format!("{line}\n"),
+        }
+    }
+    if each.len() != commands.len() {
+        return Err(format!(
+            "ssh as {user}: {} of {} commands said how they ended (ssh exit {code:?}), {out:?} {err}",
+            each.len(),
+            commands.len()
+        ));
+    }
+    Ok(each)
+}
+
+/// Waits for the serial log to hold `line` `count` times (`secs` at
+/// most).
+fn wait_log(log: &Path, line: &str, count: usize, secs: u64) -> Result {
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let text =
+            fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        if text.matches(line).count() >= count {
+            return Ok(());
+        }
+        if let Some(fail) = text.lines().find(|l| l.contains("kiosk_test: check ")) {
+            return Err(format!("waiting for {line:?}: {fail}"));
+        }
+        if Instant::now() >= until {
+            return Err(format!("no {line:?} (x{count}) within {secs} s"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// The screen's pixel at (x, y) from the bottom-right corner (QEMU's
+/// screendump through the monitor), as 0xRRGGBB.
+fn screen_pixel_from_corner(monitor: &Path, dx: usize, dy: usize) -> Result<u32> {
+    // Beside the VM's own monitor socket: scenarios run side by side in
+    // one xtask, so a name of the process's alone would be shared.
+    let ppm = monitor.with_extension("kiosk.ppm");
+    let _ = fs::remove_file(&ppm);
+    monitor_command(monitor, &format!("screendump {}", ppm.display()))?;
+    let mut last = 0;
+    for _ in 0..200 {
+        thread::sleep(Duration::from_millis(50));
+        let len = fs::metadata(&ppm).map_or(0, |m| m.len());
+        if len > 0 && len == last {
+            break;
+        }
+        last = len;
+    }
+    let (w, h, rgb) = read_ppm(&ppm)?;
+    let _ = fs::remove_file(&ppm);
+    let (x, y) =
+        (w.checked_sub(dx).ok_or("narrow screen")?, h.checked_sub(dy).ok_or("short screen")?);
+    let at = 3 * (y * w + x);
+    Ok(u32::from(rgb[at]) << 16 | u32::from(rgb[at + 1]) << 8 | u32::from(rgb[at + 2]))
+}
+
+/// kiosk_test's paint (RGB(0x20, 0xa0, 0x60)).
+const KIOSK_GREEN: u32 = 0x20a060;
+
+/// Waits for the screen's bottom rows (where the taskbar is outside kiosk
+/// mode) to be kiosk_test's green (`green`) or not.
+fn wait_bottom(monitor: &Path, green: bool, what: &str) -> Result {
+    let mut seen = 0;
+    for _ in 0..60 {
+        seen = screen_pixel_from_corner(monitor, 200, 12)?;
+        if (seen == KIOSK_GREEN) == green {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!(
+        "{what}: the screen's bottom rows are {seen:06x} (kiosk_test's green is {KIOSK_GREEN:06x})"
+    ))
+}
+
+/// The host side of `kiosk` and `kiosk_watchdog` (ROADMAP KI). Notes go
+/// to the serial log as `xtask: kiosk:` lines.
+fn kiosk_client(port: u16, log: &Path, monitor: &Path, watchdog: bool) -> Result {
+    use std::io::Write;
+    let note = |line: &str| {
+        if let Ok(mut f) = fs::OpenOptions::new().append(true).open(log) {
+            let _ = writeln!(f, "xtask: kiosk: {line}");
+        }
+    };
+    const GALA: &str = "C:/gala/gala.exe";
+    if watchdog {
+        // Run 1 stops answering; the watchdog (6 s) ends it.
+        wait_log(log, "kiosk_test: run 1: stops answering", 1, 600)?;
+        wait_log(log, "kiosk: watchdog: ", 1, 120)?;
+        wait_log(log, "kiosk_test: run 2: full screen", 1, 120)?;
+        wait_bottom(monitor, true, "run 2 in kiosk mode")?;
+    } else {
+        wait_log(log, "kiosk_test: run 1: full screen", 1, 600)?;
+        wait_bottom(monitor, true, "run 1 in kiosk mode")?;
+        note("run 1 covers the screen, no taskbar");
+        // The system keys: held back, the program still running.
+        for keys in ["alt-f4", "meta_l", "ctrl-esc", "alt-tab"] {
+            let said = monitor_command(monitor, &format!("sendkey {keys}"))?;
+            if !said.is_empty() {
+                return Err(format!("sendkey {keys}: QEMU said {said:?}"));
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+        wait_log(log, "kiosk: held back Alt+F4", 1, 60)?;
+        wait_log(log, "kiosk: held back Windows key", 1, 60)?;
+        wait_bottom(monitor, true, "after the system keys")?;
+        let (code, out, err) = ssh_as(port, "galatest", &format!("{GALA} kiosk"))?;
+        if code != Some(0) || !out.contains("kiosk mode: on: C:\\gala\\kiosk_test.exe restart") {
+            return Err(format!("gala kiosk: exit {code:?}, {out:?} {err}"));
+        }
+        note(out.trim());
+        // Ended from afar: restarted after the first back-off, full
+        // screen again.
+        let (code, out, err) = ssh_as(port, "galaadmin", &format!("{GALA} kill kiosk_test.exe"))?;
+        if code != Some(0) {
+            return Err(format!("gala kill kiosk_test.exe: exit {code:?}, {out:?} {err}"));
+        }
+        wait_log(log, "kiosk: restarting ", 1, 60)?;
+        wait_log(log, "kiosk_test: run 2: full screen", 1, 120)?;
+        wait_bottom(monitor, true, "run 2 in kiosk mode")?;
+        note("run 2 covers the screen after the restart");
+        // A standard user cannot leave kiosk mode (nor start it).
+        let commands = [format!("{GALA} kiosk off"), format!("{GALA} kiosk kiosk_test.exe")];
+        let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+        for (command, (code, out)) in commands.iter().zip(ssh_each(port, "galatest", &commands)?) {
+            if code != Some(6) {
+                return Err(format!("galatest's {command}: exit {code:?} (not 6), {out:?}"));
+            }
+        }
+        wait_bottom(monitor, true, "after galatest's gala kiosk off")?;
+    }
+    // An administrator leaves it: the taskbar is back.
+    let (code, out, err) = ssh_as(port, "galaadmin", &format!("{GALA} kiosk off"))?;
+    if code != Some(0) {
+        return Err(format!("galaadmin's gala kiosk off: exit {code:?}, {out:?} {err}"));
+    }
+    note(out.trim());
+    wait_log(log, "kiosk_test: the shell is back", 1, 60)?;
+    wait_bottom(monitor, false, "after gala kiosk off")?;
+    let (code, out, err) = ssh_as(port, "galatest", &format!("{GALA} kiosk"))?;
+    if code != Some(0) || !out.contains("kiosk mode: off") {
+        return Err(format!("gala kiosk after leaving: exit {code:?}, {out:?} {err}"));
+    }
+    if watchdog {
+        return Ok(());
+    }
+    // `gala kiosk` itself: a watchdog out of range is refused, then
+    // kiosk mode starts at once with the program, and is left again.
+    let commands = [
+        format!("{GALA} kiosk --watchdog 4 kiosk_test.exe"),
+        format!("{GALA} kiosk kiosk_test.exe restart"),
+    ];
+    let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+    let each = ssh_each(port, "galaadmin", &commands)?;
+    if each[0].0 != Some(1) {
+        return Err(format!(
+            "gala kiosk --watchdog 4: exit {:?} (not 1), {:?}",
+            each[0].0, each[0].1
+        ));
+    }
+    if each[1].0 != Some(0) {
+        return Err(format!(
+            "galaadmin's gala kiosk kiosk_test.exe: exit {:?}, {:?}",
+            each[1].0, each[1].1
+        ));
+    }
+    note(each[1].1.trim());
+    wait_log(log, "kiosk_test: run 3: full screen", 1, 120)?;
+    wait_bottom(monitor, true, "run 3 in kiosk mode")?;
+    let (code, out, err) = ssh_as(port, "galaadmin", &format!("{GALA} kiosk off"))?;
+    if code != Some(0) {
+        return Err(format!("galaadmin's second gala kiosk off: exit {code:?}, {out:?} {err}"));
+    }
+    wait_log(log, "kiosk_test: ok", 2, 60)?;
+    wait_bottom(monitor, false, "after the second gala kiosk off")?;
     Ok(())
 }
 

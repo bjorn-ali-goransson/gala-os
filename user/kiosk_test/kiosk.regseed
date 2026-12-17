@@ -1,0 +1,9 @@
+; Kiosk mode for the `kiosk` scenario (ROADMAP KI): what `gala kiosk
+; kiosk_test.exe restart` keeps (nt::kiosk), so the machine boots into it.
+; Loaded after registry.seed (module string `registry`). Format: see
+; registry.seed.
+
+[\Registry\Machine\SOFTWARE\gala\Kiosk]
+"Program"=sz:C:\gala\kiosk_test.exe
+"Arguments"=sz:restart
+"WatchdogSeconds"=dword:30

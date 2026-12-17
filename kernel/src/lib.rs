@@ -657,6 +657,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // An answer file on the boot medium installs gala with no questions
     // (ROADMAP IN step 4), before the `run=` programs.
     run_answer_file(&info, &cmdline, handover_requests.as_ref());
+    // Kiosk mode, when an earlier `gala kiosk` kept a program (nt::kiosk):
+    // it runs as the boot user, full screen, beside the `run=` programs.
+    nt::kiosk::start_at_boot(firmware_name(&info));
     if let Some(names) = cmdline.value("run") {
         let mut args = cmdline.value("args").unwrap_or("").split(',');
         for name in names.split(',').filter(|n| !n.is_empty()) {

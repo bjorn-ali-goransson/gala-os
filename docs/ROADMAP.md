@@ -268,7 +268,7 @@ has a section under "Open items".
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | RB | A robot on gala: the hotel ombudsman | planned | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; the items below, in this order: SER, SND's capture, USB's touch, KI, WF's real card |
 | SER | Serial ports: COM ports and USB serial adapters | in progress (steps 1 to 3: Windows' serial API over a 16550 (`\\.\COM2`) and over USB adapters, CDC-ACM and FTDI FT232, each a COM port from COM3 that comes and goes as it is plugged in and out, listed in SERIALCOMM, with its settings, timeouts, modem lines and events: `serial_test`, `usb_serial`) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
-| KI | Kiosk mode: one application, full screen | planned | a machine that boots into one program, restarts it when it ends, and offers nothing else on its screen |
+| KI | Kiosk mode: one application, full screen | done (follow-ups listed) | `gala kiosk`: the program full screen with no taskbar or start menu and the system's key combinations held back, restarted with a back-off when it ends, ended by a watchdog when it stops taking its input, left only by an administrator (`gala kiosk off`); scenarios `kiosk`, `kiosk_watchdog`; ARCHITECTURE "Kiosk mode". Follow-ups in the section |
 | FL | A fleet of machines managed from afar | planned | authenticated remote actions (`gala mcp`'s tools that change things), Wi-Fi changed from afar with a rollback, updates and health across many machines |
 | CAM | Cameras | later | USB video class and Media Foundation; privacy first where people are filmed |
 | WF | Wi-Fi: a dynamic interface, 802.11 and the Windows APIs | in progress | layer 1 begun: with `net=dhcp` the card's address, gateway and DNS come from DHCP, and programs see them through GetAdaptersAddresses, GetAdaptersInfo and NotifyAddrChange (`dhcp_test`, `wow64_dhcp_test`), a link that goes down and comes back (`dhcp_link_test`), a static address taken away while the link is down and put back with it, as Windows' media sense does (`static_link_test`; GetIpAddrTable), a renewal's new lease times (`dhcp_renew`), a USB adapter unplugged and plugged in again (`nic_hotplug_test`) and a second adapter beside the first, routes chosen by Windows' metrics (`multi_nic_test`); layer 3 begun: the WPA2-PSK supplicant's core (`kernel/wpa`: PSK, PTK, EAPOL-Key, the 4-way and group key handshakes, CCMP with its receive replay counters, keys wiped on drop), WPA3's SAE on P-256 and protected management frames (MFPC/MFPR negotiation, the IGTK, BIP-CMAC-128 with its IPN replay counter, CCMP of unicast management frames) (host tests against the standard's and the RFCs' vectors); layer 2: gala's own `wlanapi.dll` over the kernel's `\Device\GalaWlan` with a simulated adapter (`wlan=sim`): handles, interfaces, queries, scan with its notification, the available network, BSS and profile lists (`wlan_test`, measured on Windows 11), connecting with its notifications and the profiles' XML, kept on C: with sealed keys (`wlan_connect_test`, `wlan_persist`), and its UI: `gala wifi` (status, scan, connect, disconnect, forget) and the taskbar's network icon and flyout, keyboard-operable, on `gala wifi agent` (`wifi_cli`, `wifi_none`, `wifi_ui`); next running that on Windows, the discovery modes and settings, the rest of 802.11 (the MLME: scanning, association, SA Query, roaming), the card's driver through DR |
@@ -10050,20 +10050,39 @@ devices`.
 a robot's screen, a ticket machine, a sign. Windows calls this Assigned
 Access; gala's form is its own.
 
-**Next** (test first):
-1. `gala kiosk <program>` (and the answer file's `kiosk =`): the boot
-   user logs on by itself, the program starts full screen, no taskbar
-   or start menu, the system's key combinations off; the program is
-   started again when it ends (with a back-off, each restart a
-   `kiosk:` line and an event, and a crash's report as GR's).
-2. Leaving the kiosk only from afar or with an administrator's key
-   (item FL), never by a guest at the screen.
-3. A watchdog on the program: not responding (TM's "Not responding")
-   for a set time ends and restarts it.
+**Today** (done; ARCHITECTURE "Kiosk mode"): `gala kiosk [--watchdog
+<s>] <program> [args]`, run by an administrator (elevated, or over SSH
+as an administrator account), keeps the program in
+`HKLM\SOFTWARE\gala\Kiosk` and starts it at once and at every boot as
+the boot user; its framed window is maximized over the whole screen,
+the taskbar and start menu are gone and the Windows key, Ctrl+Esc,
+Ctrl+Shift+Esc, Alt+Tab, Alt+Esc, Alt+F4 and Alt+Space are held back.
+When it ends it is started again after a back-off (1 s, doubling to
+60 s, back to 1 s after a minute's run); when its window leaves its
+input untaken for the watchdog's time (30 s by default) it is ended and
+restarted. `gala kiosk off` (an administrator only; a guest at the
+screen has no way out) gives the shell back and leaves the program
+running. Each start, end, restart, watchdog end, held-back key, entry,
+leaving and refusal is a `kiosk:` line and an `events=kiosk` event;
+each end dumps the ledger and writes a gap report, and a crash's report
+is GR's; the state dump has a `statedump: kiosk:` line. Scenarios
+`kiosk` (the program killed and restarted full screen, the keys held
+back, a standard user refused, leaving over SSH) and `kiosk_watchdog`.
 
-**Done when**: a scenario boots into a kiosk program, kills it, sees it
-restarted full screen with no shell around it, and leaves the kiosk
-through `gala kiosk off` over SSH.
+**Next** (follow-ups):
+1. The answer file's `kiosk =`: setup's answer file only names the
+   install's disk today, and nothing setup writes reaches the installed
+   system's registry (its C: is made at its first boot), so this waits
+   for setup to carry settings to the installed system.
+2. Leaving with an administrator's key at the screen (item FL's keys);
+   today it is SSH or an elevated prompt only.
+3. A Wayland client as the kiosk program: its windows are the kernel's
+   Wayland server's, which neither maximizes them over the whole screen
+   nor takes part in the watchdog (a hung Linux GUI program is not seen,
+   ARCHITECTURE "Not responding").
+4. The program's own caption buttons: its maximized window keeps its
+   caption, and its own ShowWindow(SW_RESTORE) is not refused (the
+   desktop's actions and the keys are).
 
 ### FL. A fleet of machines managed from afar
 

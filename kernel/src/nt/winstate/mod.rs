@@ -464,6 +464,12 @@ pub struct State<X> {
     /// none, moved on each time it takes some and more waits; gone when
     /// none waits). "Not responding" (`not_responding`).
     waiting: Vec<(u64, u64)>,
+    /// Kiosk mode (nt::kiosk, ARCHITECTURE "Kiosk mode"): the process id
+    /// of the one program the desktop shows (0 while it is not running).
+    /// No taskbar (the work area is the whole screen), the program's
+    /// framed windows maximized when shown and kept so, nothing
+    /// minimized; None outside kiosk mode.
+    pub kiosk: Option<u64>,
 }
 
 /// How long input may wait untaken before its program is "Not
@@ -520,7 +526,28 @@ impl<X: Default> State<X> {
             input_at: 0,
             input_dropped: 0,
             waiting: Vec::new(),
+            kiosk: None,
         }
+    }
+
+    /// The rows at the bottom of the screen the taskbar takes: TASKBAR,
+    /// none in kiosk mode.
+    pub fn taskbar_rows(&self) -> u32 {
+        if self.kiosk.is_some() { 0 } else { TASKBAR }
+    }
+
+    /// The work area's size (the screen without the taskbar): where
+    /// maximized windows and Snap go.
+    pub fn work(&self) -> (i64, i64) {
+        (self.screen.0, self.screen.1 - i64::from(self.taskbar_rows()))
+    }
+
+    /// Whether window `id` is held by kiosk mode: a framed window of the
+    /// kiosk program, kept maximized.
+    pub fn kiosk_held(&self, id: u32) -> bool {
+        self.window(id).is_some_and(|w| {
+            !w.popup && !w.frameless && self.kiosk.is_some_and(|k| k != 0 && k == w.owner)
+        })
     }
 
     /// The last mouse buttons and keys delivered, oldest first.
@@ -692,6 +719,11 @@ impl<X: Default> State<X> {
             if !popup {
                 self.activate(Some(id));
             }
+            // Kiosk mode: the program's framed window covers the screen,
+            // as its program would maximize it (DefWindowProc).
+            if self.kiosk_held(id) && !self.window(id).is_some_and(|w| w.maximized) {
+                self.send(id, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+            }
         }
         if visible && was && was_minimized {
             // Restored (SC_RESTORE of a minimized window): on top and
@@ -785,7 +817,7 @@ impl<X: Default> State<X> {
         }
         win.x = x;
         win.y = y;
-        let work = (self.screen.0, self.screen.1 - i64::from(TASKBAR));
+        let work = self.work();
         let win = self.find(id, owner)?;
         win.maximized = (x, y) == (0, 0) && (i64::from(w), i64::from(h)) == work && work.0 > 0;
         win.docked = !win.maximized
@@ -1215,6 +1247,19 @@ impl<X: Default> State<X> {
             return Err(NtStatus::INVALID_HANDLE);
         }
         let (minimized, maximized) = (w.minimized, w.maximized);
+        // Kiosk mode: nothing is minimized (no taskbar brings it back),
+        // and the program's windows stay maximized.
+        if self.kiosk.is_some() {
+            let held = self.kiosk_held(id);
+            let refused = match action {
+                Action::Minimize | Action::Snap(SnapTo::Down) => true,
+                Action::Restore | Action::Snap(_) | Action::Place { .. } => held,
+                Action::Activate | Action::Maximize | Action::Close => false,
+            };
+            if refused {
+                return Err(NtStatus::ACCESS_DENIED);
+            }
+        }
         match action {
             Action::Activate if minimized => self.restore(id),
             Action::Activate => {
@@ -1279,7 +1324,7 @@ impl<X: Default> State<X> {
     /// Down restores it (a maximized or snapped one) or minimizes it.
     /// The program moves its window (GALA_WM_PLACE, WM_SYSCOMMAND).
     fn snap(&mut self, id: u32, to: SnapTo) -> Result<(), NtStatus> {
-        let (sw, sh) = self.screen;
+        let sw = self.screen.0;
         let i = self.index(id).ok_or(NtStatus::INVALID_HANDLE)?;
         if sw <= 0 {
             return Err(NtStatus::NOT_SUPPORTED);
@@ -1296,7 +1341,7 @@ impl<X: Default> State<X> {
         }
         // restore() raises it: its index may have changed.
         let i = self.index(id).ok_or(NtStatus::INVALID_HANDLE)?;
-        let work_h = (sh - i64::from(TASKBAR)).max(1) as u32;
+        let work_h = self.work().1.max(1) as u32;
         match to {
             SnapTo::Up if !maximized => self.send(id, WM_SYSCOMMAND, SC_MAXIMIZE, 0),
             SnapTo::Up => {}
@@ -1337,7 +1382,7 @@ impl<X: Default> State<X> {
     /// The windows the taskbar shows (in its order).
     pub fn list(&self) -> Vec<Listed> {
         let mut out = Vec::new();
-        let work = (self.screen.0, self.screen.1 - i64::from(TASKBAR));
+        let work = self.work();
         for id in self.visible_windows() {
             let Some(w) = self.window(id) else { continue };
             let mut flags = 0;
@@ -1444,11 +1489,16 @@ impl<X: Default> State<X> {
     pub fn move_to(&mut self, id: u32, x: i64, y: i64) {
         let (sw, sh) = self.screen;
         let shadow = self.shadow;
+        let rows = i64::from(self.taskbar_rows());
+        // Kiosk mode keeps the program's window where it is.
+        if self.kiosk_held(id) {
+            return;
+        }
         let Some(i) = self.index(id) else { return };
         let w = &self.windows[i];
         let ww = i64::from(w.w);
         let x = x.clamp(-ww + 80, (sw - 80).max(0));
-        let y = y.clamp(0, (sh - i64::from(TASKBAR) - i64::from(CAPTION)).max(0));
+        let y = y.clamp(0, (sh - rows - i64::from(CAPTION)).max(0));
         if (x, y) == (i64::from(w.x), i64::from(w.y)) {
             return;
         }
