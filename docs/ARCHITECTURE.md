@@ -2536,7 +2536,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `nomigrate` | a thread that runs user code stays on the CPU it first ran on (tells migration bugs from others) |
 | `framecheck` | user mappings of each frame are counted; freeing a frame a user space still maps panics |
 | `eagercommit` | committed private pages get their frames at once instead of at the first touch (no demand-zero faults in user code) |
-| `stop_after=<phase>` | end the boot after that boot phase (`memory_map`, `frames`, `paging`, `timer`, `sched`, `smp_start`, `smp_done`, `drivers`, `manifest`): logged (`boot: stopping after boot phase <phase> (stop_after)`; once interrupts are on, with whether the tick runs: three ticks waited for, at most 2 s), then QEMU exits with success under `qemu_exit` (else the CPU halts). The aarch64 port's scenarios use it while the phases after are unported |
+| `stop_after=<phase>` | end the boot after that boot phase (`memory_map`, `frames`, `paging`, `timer`, `sched`, `smp_start`, `smp_done`, `drivers`, `manifest`, `boot_volume`): logged (`boot: stopping after boot phase <phase> (stop_after)`; once interrupts are on, with whether the tick runs: three ticks waited for, at most 2 s), then QEMU exits with success under `qemu_exit` (else the CPU halts). The aarch64 port's scenarios use it while the phases after are unported |
 | `schedtest` | the scheduler's check, just after it starts: two kernel threads yield to each other 100 rounds each, spin until each other arrives and leaves (only the tick's preemption moves them on, also on the thread a tick switched to), sleep 10 ms and are joined; `schedtest: ok: ...` if they took turns and ended, else `schedtest: failed: ...` (scenarios `arm_sched`, `sched_selftest`) |
 | `early_fault=<ud\|pagefault\|stackoverflow>` | provoke that fault right after the exception vectors are installed, before anything else is up (`fault=` is the same later, on a scheduler thread); scenarios `arm_fault_ud`, `arm_fault_pagefault` |
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
@@ -2665,7 +2665,58 @@ the allocator (`mm::take_back_boot_memory`, `FrameAllocator::adopt`):
   module are in memory at once (Limine stops with `High memory
   allocator: Out of memory` when they do not fit: an x86-64 test image
   of about 50 MiB under OVMF needs more than 160 MiB). The boot
-  modules stay resident afterwards too (ROADMAP MEM step 3).
+  modules stay resident afterwards too (ROADMAP MEM step 2).
+
+### The boot volume
+
+The volume the bootloader read the kernel and the boot modules from:
+on an installed disk the EFI system partition (FAT32, IN step 3), on
+live media the CD. `fs::bootvol::find` (after `trust::boot`) looks for
+it so the boot files can be read from the disk when used instead of
+held in memory from boot (ROADMAP MEM step 2):
+
+- **Which volume**: Limine's `limine_file` for the kernel's own file
+  carries the medium (`media_type`) and, for a GPT partition, the disk's
+  and the partition's GUIDs as the disk stores them (`BootInfo::
+  boot_volume`, `BootVolume::Gpt`). The kernel reads every disk's GPT
+  (`nt::gpt::read` over `disk::read`) and takes the partition whose GUID
+  and disk GUID are those: the GUID decides, not an index or a disk
+  number, which differ between the firmware's numbering and the
+  kernel's. A CD, the network, an MBR disk and a kernel handed over to
+  (the record does not carry the volume yet) have none: their boot
+  files stay in memory as loaded.
+- **Reading it**: `fs::fat32`, read-only, from Microsoft's FAT
+  specification 1.03. Everything goes through `read(sector, buf)`
+  relative to the volume, so the host tests read the installer's own
+  FAT32 writer's volumes (`setup::fat32::write`, a dev-dependency) and
+  hand-broken ones. What the volume says is checked, not trusted: the
+  BPB against the specification and the partition's size (FAT32 by its
+  cluster count, the active FAT when mirroring is off), every cluster
+  number against the volume's clusters, a chain no longer than the
+  volume has clusters (a loop is an error, not a hang), a file's chain
+  at least as long as its size. Names match as Windows matches them on
+  FAT: the long name (checksum and order checked) or the 8.3 name,
+  ASCII case folded. A directory is read whole, in reads of up to 64
+  KiB, and indexed by name once; the last four stay indexed, so the
+  manifest's 289 lookups in `/boot` read it once (they took 1.5 s at
+  boot under TCG when each lookup reread the root and `/boot` a sector
+  at a time; 60 ms now).
+- **Checked against the signed manifest** (R8): every file it lists
+  must be on the volume at its size, and one (the largest up to 64 KiB)
+  is read back whole and its SHA-256 compared (`trust::sha256::Sha256`,
+  fed a piece at a time): the reader's path from a directory to a
+  file's bytes, end to end, on every boot from a disk. A file's bytes
+  are trusted only through the manifest's hashes, never through the
+  volume.
+- **The log line**: `boot volume: partition <i> of disk <n> (LBA <first>,
+  <sectors> sectors, FAT32 with <k> sectors a cluster): <found> of the
+  manifest's <listed> files there at their sizes; <path> (<size> bytes)
+  read back, its SHA-256 matches` (a warning when a file is missing, of
+  another size, or its hash differs, each named on its own line), or
+  `boot volume: <what it is>; the boot files stay in memory as loaded`.
+- **Limits**: only GPT partitions; sectors of 512 bytes; the volume is
+  found but its files are still read from the boot modules (MEM step 2
+  continues: per-page hashes, then C:'s boot files backed by it).
 
 ## Virtual memory
 

@@ -22,28 +22,73 @@ const H0: [u32; 8] = [
 
 /// Hashes `data` in one go.
 pub fn digest(data: &[u8]) -> [u8; 32] {
-    let mut h = H0;
-    let mut blocks = data.chunks_exact(64);
-    for block in &mut blocks {
-        compress(&mut h, block);
+    let mut s = Sha256::new();
+    s.update(data);
+    s.finish()
+}
+
+/// A hash fed a piece at a time (a file streamed off a disk).
+pub struct Sha256 {
+    h: [u32; 8],
+    block: [u8; 64],
+    /// Bytes of `block` filled.
+    fill: usize,
+    /// Bytes hashed so far.
+    len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
     }
-    // The padding: 0x80, zeros, the length in bits (big-endian), in one
-    // or two blocks.
-    let rest = blocks.remainder();
-    let mut tail = [0u8; 128];
-    tail[..rest.len()].copy_from_slice(rest);
-    tail[rest.len()] = 0x80;
-    let end = if rest.len() < 56 { 64 } else { 128 };
-    let bits = (data.len() as u64).wrapping_mul(8);
-    tail[end - 8..end].copy_from_slice(&bits.to_be_bytes());
-    for block in tail[..end].chunks_exact(64) {
-        compress(&mut h, block);
+}
+
+impl Sha256 {
+    pub fn new() -> Self {
+        Sha256 { h: H0, block: [0; 64], fill: 0, len: 0 }
     }
-    let mut out = [0u8; 32];
-    for (o, w) in out.chunks_exact_mut(4).zip(h) {
-        o.copy_from_slice(&w.to_be_bytes());
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.len = self.len.wrapping_add(data.len() as u64);
+        if self.fill > 0 {
+            let take = (64 - self.fill).min(data.len());
+            self.block[self.fill..self.fill + take].copy_from_slice(&data[..take]);
+            self.fill += take;
+            data = &data[take..];
+            if self.fill < 64 {
+                return;
+            }
+            let block = self.block;
+            compress(&mut self.h, &block);
+            self.fill = 0;
+        }
+        let mut blocks = data.chunks_exact(64);
+        for block in &mut blocks {
+            compress(&mut self.h, block);
+        }
+        let rest = blocks.remainder();
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.fill = rest.len();
     }
-    out
+
+    pub fn finish(mut self) -> [u8; 32] {
+        // The padding: 0x80, zeros, the length in bits (big-endian), in
+        // one or two blocks.
+        let mut tail = [0u8; 128];
+        tail[..self.fill].copy_from_slice(&self.block[..self.fill]);
+        tail[self.fill] = 0x80;
+        let end = if self.fill < 56 { 64 } else { 128 };
+        let bits = self.len.wrapping_mul(8);
+        tail[end - 8..end].copy_from_slice(&bits.to_be_bytes());
+        for block in tail[..end].chunks_exact(64) {
+            compress(&mut self.h, block);
+        }
+        let mut out = [0u8; 32];
+        for (o, w) in out.chunks_exact_mut(4).zip(self.h) {
+            o.copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
 }
 
 fn compress(h: &mut [u32; 8], block: &[u8]) {
@@ -80,7 +125,7 @@ fn compress(h: &mut [u32; 8], block: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::digest;
+    use super::{Sha256, digest};
 
     fn hex(d: [u8; 32]) -> std::string::String {
         d.iter().map(|b| std::format!("{b:02x}")).collect()
@@ -118,5 +163,17 @@ mod tests {
             hex(digest(&[b'a'; 1000])),
             "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
         );
+    }
+
+    #[test]
+    fn pieces_hash_as_the_whole() {
+        let data: std::vec::Vec<u8> = (0..1000u32).map(|i| (i * 31) as u8).collect();
+        for piece in [1, 3, 55, 63, 64, 65, 200] {
+            let mut s = Sha256::new();
+            for p in data.chunks(piece) {
+                s.update(p);
+            }
+            assert_eq!(s.finish(), digest(&data), "pieces of {piece}");
+        }
     }
 }

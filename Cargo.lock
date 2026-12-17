@@ -1444,6 +1444,7 @@ dependencies = [
  "libc",
  "lx_abi",
  "noto-sans-mono-bitmap",
+ "setup",
  "sha1",
  "sha2",
  "smoltcp",

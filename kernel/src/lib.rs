@@ -276,6 +276,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // R8: the signed manifest, checked before anything else is loaded.
     trust::boot(&info);
     phase(&cmdline, "manifest");
+    // The volume the boot files came from, checked against the manifest
+    // (ROADMAP MEM step 2).
+    fs::bootvol::find(&info);
+    phase(&cmdline, "boot_volume");
     if handover::wanted(&cmdline)
         && let Some(file) = handover::next_image(&info, &cmdline)
     {
