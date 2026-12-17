@@ -14,16 +14,19 @@
 //! in the other, and the root of the tree is numbered 1 with the
 //! devices above it, as Windows numbers them.
 //!
-//! gala's display is the only device there so far
-//! (`kernel/src/nt/registry.seed`): one monitor on one adapter, with the
+//! Two kinds of device are there: gala's display
+//! (`kernel/src/nt/registry.seed`), one monitor on one adapter, with the
 //! EDID the kernel writes into the monitor's `Device Parameters` at boot
 //! (`nt::desktop::edid`). A program that walks the tree for it --
 //! DXVK's `getMonitorEdid`, and Word under it -- finds the same device
-//! path the CCD and EnumDisplayDevicesW give (`user/user32/src/ccd.rs`).
+//! path the CCD and EnumDisplayDevicesW give (`user/user32/src/ccd.rs`);
+//! and the serial ports (`kernel/src/nt/serial/pnp.rs`), Ports-class
+//! devices with a COMPORT interface each, whose volatile keys the kernel
+//! writes when it names a port and removes when a USB adapter goes.
 //!
-//! Every device the tree describes is present: gala's devices are its
-//! own drivers' and are there as long as the system is, so no key says
-//! otherwise and a present-only list is the whole list.
+//! Every device the tree describes is present: a device's keys are
+//! there exactly while it is, so no key says otherwise and a
+//! present-only list is the whole list.
 //!
 //! What the tree does not record is its shape. `Enum`'s three levels
 //! are the enumerator, the hardware id and the instance, which is not
@@ -580,6 +583,26 @@ pub unsafe fn query_value(
     // SAFETY: our NUL-ended name, and the caller's outputs as its own
     // API gave them (the contract above).
     unsafe { RegQueryValueExW(key, name.ptr(), core::ptr::null_mut(), kind, data, len) }
+}
+
+/// Each device setup class whose name (its `Control\Class\{guid}` key's
+/// `Class` value: `Ports`, `Modem`, `Monitor`) is `name`, compared as the
+/// registry compares names, given to `found` in the order the keys are.
+pub fn classes_named(name: &Wide, mut found: impl FnMut([u8; 16])) {
+    // `Control\Class`, without CLASS's own trailing backslash.
+    let root = Wide::of(&CLASS[..CLASS.len() - 1]);
+    let Some(top) = open(&root) else { return };
+    for at in 0.. {
+        let Some(sub) = subkey(top, at) else { break };
+        let Some(guid) = guid_bytes(sub.units()) else { continue };
+        let Some(key) = open_below(&root, sub.units()) else { continue };
+        let class = string_value(key, b"Class");
+        close(key);
+        if class.is_some_and(|c| c.same(name)) {
+            found(guid);
+        }
+    }
+    close(top);
 }
 
 /// A device's own registry key: its `Device Parameters` (DIREG_DEV), or

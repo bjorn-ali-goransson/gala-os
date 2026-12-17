@@ -980,6 +980,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("serial_test", "ntdll.dll", "Windows/System32"),
     ("serial_test", "kernel32.dll", "Windows/System32"),
     ("serial_test", "advapi32.dll", "Windows/System32"),
+    ("serial_test", "setupapi.dll", "Windows/System32"),
     ("wlan_connect_test", "ntdll.dll", "Windows/System32"),
     ("wlan_connect_test", "kernel32.dll", "Windows/System32"),
     ("wlan_connect_test", "advapi32.dll", "Windows/System32"),
@@ -10199,12 +10200,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "ioapic: ISA IRQ 3 -> GSI 3",
             "serial: \\Device\\Serial1 (COM2): a 16550 at I/O 0x2f8, IRQ 3",
+            "serial: COM2: in the Plug and Play tree as ACPI\\PNP0501\\2, \"Communications Port (COM2)\"",
             "serial_test: info SERIALCOMM \\Device\\Serial1 = COM2",
+            "serial_test: info SetupAPI Ports: ACPI\\PNP0501\\2 PortName COM2, \"Communications Port (COM2)\", ACPI\\PNP0501",
+            "serial_test: info SetupAPI COMPORT interface \\\\?\\ACPI#PNP0501#2#{86e0d1e0-8089-11d0-9ce4-08003e301f73} PortName COM2",
             "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial: COM2: XON/XOFF: 1 XOFF and 0 XON received, 0 XOFF and 0 XON sent; sending paused",
+            "the far end held off (XOFF sent)",
+            "serial_test: info XON/XOFF: ok",
             "serial_test: info pending read completed: OV1\\x0a",
             "serial: COM2: a pending read of pid",
+            "serial_test: info cancelled read with bytes taken: 5 bytes, PART\\x0a",
+            "bytes it had taken are handed back with it",
             "serial_test: info completion port: the cancelled wait's packet, error 995",
-            "requests pended, 3 cancelled",
+            "requests pended, 4 cancelled",
             "serial_test: info overlapped: ok",
             "serial_test: ok",
             "exited with status 0x00000000",
@@ -10224,12 +10233,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "usb: serial: FTDI on port",
             "serial: \\Device\\USBSER000 (COM3): FTDI",
+            "serial: COM3: in the Plug and Play tree as USB\\VID_0403&PID_6001\\1&gala&0&",
             "serial_test: info SERIALCOMM \\Device\\USBSER000 = COM3",
+            "serial_test: info SetupAPI Ports: USB\\VID_0403&PID_6001\\1&gala&0&",
+            "PortName COM3, \"USB Serial Port (COM3)\", USB\\VID_0403&PID_6001, FTDI, at Port_#",
             "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: info XON/XOFF: ok",
             "serial_test: info overlapped: ok",
             "serial_test: unplugging COM3",
             "device unplugged",
             "serial: COM3: the device is gone",
+            "removed from the Plug and Play tree",
             "serial_test: info after the unplug ClearCommError fails with 22",
             "serial_test: COM3 gone; plugging it back",
             "device plugged in",
@@ -17807,7 +17821,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "as /dev/ttyS1",
             "serial: COM2 (/dev/ttyS1): TCSETSF by pid",
             "run: end /lx/serial_test",
+            "serial: COM2: XON/XOFF: 1 XOFF and 0 XON received",
             BOOT_OK_MARKER,
+            "xtask: serial peer: received \"@flow\\n\", answered \"@FLOW XOFF XON\\n\"",
             "xtask: serial peer: received \"gala lx serial ping\\n\", answered \"GALA LX SERIAL PING\\n\"",
         ],
     },
@@ -17823,7 +17839,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "serial: COM3 (FTDI) opened by pid",
             "as /dev/ttyUSB0",
             "run: end /lx/serial_test",
+            "serial: COM3: XON/XOFF: 1 XOFF and 0 XON received",
             BOOT_OK_MARKER,
+            "xtask: serial peer: received \"@flow\\n\", answered \"@FLOW XOFF XON\\n\"",
             "xtask: serial peer: received \"gala lx serial ping\\n\", answered \"GALA LX SERIAL PING\\n\"",
         ],
     },
@@ -27030,6 +27048,8 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
     }
     let (mut line, mut buf) = (Vec::new(), [0u8; 512]);
     let (mut received, mut answered) = (0usize, 0usize);
+    // The XON and XOFF received since the last `@flow` line.
+    let mut flow: Vec<&str> = Vec::new();
     let ended = loop {
         if stop.load(Ordering::Acquire) {
             break "the run ended";
@@ -27055,11 +27075,18 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
         };
         received += n;
         for &b in &buf[..n] {
+            // XON and XOFF are the guest's flow control, not a line's.
+            if b == XON || b == XOFF {
+                let name = if b == XOFF { "XOFF" } else { "XON" };
+                notes += &format!("xtask: serial peer: {name} received\n");
+                flow.push(name);
+                continue;
+            }
             line.push(b);
             if b != b'\n' {
                 continue;
             }
-            let answer = line.to_ascii_uppercase();
+            let answer = peer_answer(&line, &mut flow);
             if let Err(e) = stream.write_all(&answer) {
                 notes += &format!("xtask: serial peer: write failed: {e}\n");
             }
@@ -27082,6 +27109,49 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
         "xtask: serial peer: {received} bytes received, {answered} lines answered ({ended})\n"
     );
     notes
+}
+
+/// XON and XOFF (DC1, DC3): software flow control's characters.
+const XON: u8 = 0x11;
+const XOFF: u8 = 0x13;
+
+/// The serial peer's answer to `line` (with its `\n`): the line in upper
+/// case, but for three that test XON/XOFF flow control (user/serial_test
+/// and user/lx/serial_test): `@xoff` is answered with an XOFF before
+/// `@XOFF`, `@xon` with XOFF, `@X`, XON, `ON` (the guest's sending ends
+/// free), and `@flow` with the XON and XOFF the peer received since the
+/// last `@flow` (`@FLOW XOFF XON`, or `@FLOW NONE`).
+fn peer_answer(line: &[u8], flow: &mut Vec<&str>) -> Vec<u8> {
+    match line {
+        b"@xoff\n" => [&[XOFF][..], b"@XOFF\n"].concat(),
+        b"@xon\n" => [&[XOFF][..], b"@X", &[XON], b"ON\n"].concat(),
+        b"@flow\n" => {
+            let seen = if flow.is_empty() { "NONE".to_string() } else { flow.join(" ") };
+            flow.clear();
+            format!("@FLOW {seen}\n").into_bytes()
+        }
+        _ => line.to_ascii_uppercase(),
+    }
+}
+
+#[cfg(test)]
+mod serial_peer_tests {
+    use super::*;
+
+    /// The peer's flow-control lines: what user/serial_test and
+    /// user/lx/serial_test read back once the guest's driver has taken
+    /// the XON and XOFF out.
+    #[test]
+    fn the_peer_answers_flow_control_lines() {
+        let mut flow = Vec::new();
+        assert_eq!(peer_answer(b"ping\n", &mut flow), b"PING\n");
+        assert_eq!(peer_answer(b"@xoff\n", &mut flow), b"\x13@XOFF\n");
+        assert_eq!(peer_answer(b"@xon\n", &mut flow), b"\x13@X\x11ON\n");
+        assert_eq!(peer_answer(b"@flow\n", &mut flow), b"@FLOW NONE\n");
+        flow.extend(["XOFF", "XON"]);
+        assert_eq!(peer_answer(b"@flow\n", &mut flow), b"@FLOW XOFF XON\n");
+        assert!(flow.is_empty());
+    }
 }
 
 /// user/nic_hotplug_test's steps: the USB adapter unplugged under a

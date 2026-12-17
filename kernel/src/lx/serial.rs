@@ -46,8 +46,11 @@
 //! and a signal does not interrupt it; CLOCAL off neither waits for
 //! carrier at open nor hangs up when it drops; HUPCL off still drops DTR
 //! and RTS at the close; PARMRK, INPCK and IGNPAR are not applied per
-//! byte (line errors are counted by the port); IXON/IXOFF are not done.
-//! Each is a ledger row when asked for.
+//! byte (line errors are counted by the port); IXANY is not done. Each
+//! is a ledger row when asked for. IXON and IXOFF are the port's XON/XOFF
+//! flow control with VSTART and VSTOP as its XonChar and XoffChar (the
+//! port takes them out of what it receives), tcflow (TCXONC) its
+//! SET_XOFF/SET_XON and an XON or XOFF sent at once.
 //!
 //! Observability: the open is the port's `serial:` line (`opened by pid
 //! P as /dev/ttyS1 (linux)`), each termios change, modem line request,
@@ -287,8 +290,28 @@ fn program(tty: &Tty, old: Option<&Termios>, t: &mut Termios) -> core::result::R
         }
     }
     let was_b0 = old.is_some_and(|o| termios::speed(o.cflag) == 0);
-    if changed(CRTSCTS) || was_b0 {
-        serial::set_linux_flow(tty.file(), t.cflag & CRTSCTS != 0).map_err(errno_of)?;
+    let soft = termios::IXON | termios::IXOFF;
+    let soft_changed = old.is_none_or(|o| {
+        (o.iflag ^ t.iflag) & soft != 0
+            || o.cc[termios::VSTART] != t.cc[termios::VSTART]
+            || o.cc[termios::VSTOP] != t.cc[termios::VSTOP]
+    });
+    if changed(CRTSCTS) || soft_changed || was_b0 {
+        let flow = serial::LinuxFlow {
+            rtscts: t.cflag & CRTSCTS != 0,
+            ixon: t.iflag & termios::IXON != 0,
+            ixoff: t.iflag & termios::IXOFF != 0,
+            start: t.cc[termios::VSTART],
+            stop: t.cc[termios::VSTOP],
+        };
+        if let Err(e) = serial::set_linux_flow(tty.file(), flow) {
+            if serial::gone(tty.file()) {
+                return Err(EIO);
+            }
+            // VSTART equal to VSTOP: the port cannot tell them apart; the
+            // ldisc takes them out of the input (not acted on).
+            ledger::record("serial termios", "linux option missing", u64::from(e.0));
+        }
     }
     // B0: hang up (DTR and RTS off).
     if baud == 0 {
@@ -300,9 +323,7 @@ fn program(tty: &Tty, old: Option<&Termios>, t: &mut Termios) -> core::result::R
     // What is kept but not done (the module's limits), when a program
     // asks for it.
     if let Some(o) = old {
-        let iflag = (termios::IXON | termios::IXOFF | termios::PARMRK | termios::INPCK)
-            & t.iflag
-            & !o.iflag;
+        let iflag = (termios::IXANY | termios::PARMRK | termios::INPCK) & t.iflag & !o.iflag;
         if iflag != 0 {
             ledger::record("serial termios", "linux option missing", u64::from(iflag));
         }
@@ -731,6 +752,29 @@ pub fn ioctl(call: &Call<'_>, tty: &Tty, cmd: u32, arg: u64) -> Result {
                 "TCFLSH",
                 format_args!("{}", ["input", "output", "input and output"][arg as usize]),
             );
+            Ok(0)
+        }
+        termios::TCXONC => {
+            // tcflow: TCOOFF 0 and TCOON 1 suspend and restart output,
+            // TCIOFF 2 and TCION 3 send VSTOP and VSTART.
+            let name = match arg {
+                0 => {
+                    ask(tty, serial::IOCTL_SERIAL_SET_XOFF, &[], 0)?;
+                    "TCOOFF"
+                }
+                1 => {
+                    ask(tty, serial::IOCTL_SERIAL_SET_XON, &[], 0)?;
+                    "TCOON"
+                }
+                2 | 3 => {
+                    let t = tty.termios();
+                    let c = t.cc[if arg == 2 { termios::VSTOP } else { termios::VSTART }];
+                    serial::send_flow_char(tty.file(), c).map_err(errno_of)?;
+                    if arg == 2 { "TCIOFF" } else { "TCION" }
+                }
+                _ => return Err(EINVAL),
+            };
+            note("TCXONC", format_args!("{name}"));
             Ok(0)
         }
         termios::TIOCSBRK | termios::TIOCCBRK => {
