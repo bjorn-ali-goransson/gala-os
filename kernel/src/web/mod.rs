@@ -352,6 +352,7 @@ pub fn boot() -> ! {
     let started = threads::raw_ns();
     let cmdline = js::cmdline();
     let cmdline = crate::cmdline::Cmdline::new(&cmdline);
+    crate::console::banner();
     crate::info!("gala-os kernel {} (web: WebAssembly)", env!("CARGO_PKG_VERSION"));
     crate::info!("web: command line {:?}", cmdline.as_str());
     // `x64wasm=<on|off|diff>`: programs' hot x86-64 code translated to

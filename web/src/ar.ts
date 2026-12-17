@@ -312,8 +312,8 @@ export const ar: Record<string, string> = {
     "شجرة واحدة لمحركات أقراص Windows ولكل توزيعة Linux، مع البحث والنسخ واللصق وإعادة التسمية والحذف، والخصائص مع أذونات Linux، ومجلدات تتحدّث مباشرة.",
   "The Desktop folder and the Recycle Bin, context menus, the Open and Save dialogs programs use, drag and drop with progress, and thumbnails.":
     "مجلد سطح المكتب وسلة المحذوفات، وقوائم السياق، ومربعا حوار الفتح والحفظ اللذان تستخدمهما البرامج، والسحب والإفلات مع شريط التقدّم، والصور المصغّرة.",
-  "gala's conhost.exe and cmd.exe: console windows on the desktop, the Command Prompt's interactive prompt (cd, dir, set, type, programs), and pseudo consoles for SSH logins.":
-    "conhost.exe وcmd.exe الخاصان بـ gala: نوافذ وحدة التحكم على سطح المكتب، وسطر الأوامر التفاعلي في موجه الأوامر (cd وdir وset وtype وتشغيل البرامج)، ووحدات تحكم زائفة لتسجيلات الدخول عبر SSH.",
+  "gala's conhost.exe and cmd.exe: console windows on the desktop, the Command Prompt's interactive prompt (cd, dir, set, type, programs), pseudo consoles for SSH logins, and a console window for a program that is already running (gala console attach).":
+    "conhost.exe وcmd.exe الخاصان بـ gala: نوافذ وحدة التحكم على سطح المكتب، وسطر الأوامر التفاعلي في موجه الأوامر (cd وdir وset وtype وتشغيل البرامج)، ووحدات تحكم زائفة لتسجيلات الدخول عبر SSH، ونافذة وحدة تحكم لبرنامج يعمل بالفعل (gala console attach).",
   "Services in session 0 and users in their own, as on Windows: each session with its own desktop, window stations and named objects, SSH logins, and the screen switched between sessions.":
     "الخدمات في الجلسة 0 والمستخدمون في جلساتهم الخاصة، كما في Windows: لكل جلسة سطح مكتبها ومحطات نوافذها وكائناتها المسمّاة، وتسجيلات الدخول عبر SSH، وتبديل الشاشة بين الجلسات.",
   "A session's desktop over RDP, so Windows' own Remote Desktop clients connect to it, a session manager, and sessions carried across a handover.":
@@ -498,8 +498,8 @@ export const ar: Record<string, string> = {
     "binder وبيئة تشغيل Android والرسوميات البرمجية، بدءًا بصور x86_64",
   "every system action described once, so AI clients can use it as a tool and the start menu can take requests in plain language":
     "كل إجراء في النظام موصوف مرة واحدة، فيستخدمه عملاء الذكاء الاصطناعي أداةً، وتتلقى قائمة ابدأ الطلبات بلغة عادية",
-  "WASAPI over the virtio sound driver; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)":
-    "WASAPI فوق مشغّل الصوت virtio؛ وتخزين USB والموزّعات (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل)",
+  "winmm's waveOut and DirectSound over WASAPI; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)":
+    "waveOut في winmm وDirectSound فوق WASAPI؛ وتخزين USB والموزّعات (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل)",
   "a tool on Windows shrinks its C: drive, the installer puts gala in the space freed, and the boot menu offers both systems":
     "أداة على Windows تقلّص محرك C: فيها، ويضع المثبّت gala في المساحة المحرَّرة، وتعرض قائمة الإقلاع النظامين كليهما",
   "disk, USB, network and power drivers, so a laptop runs gala and takes every update by itself":
@@ -1002,14 +1002,16 @@ export const ar: Record<string, string> = {
     "المنافذ التسلسلية",
   "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines, XON/XOFF flow control, the events a program waits for and overlapped requests; SetupAPI lists the ports as Windows does. Linux programs reach the same ports as /dev/ttyS1, /dev/ttyUSB0 and /dev/ttyACM0, with termios.":
     "واجهة Windows البرمجية للمنافذ التسلسلية فوق منفذ UART الثاني من نوع 16550 في الحاسوب الشخصي (COM2) وفوق محوّلات USB التسلسلية، من نوعَي CDC-ACM وFTDI، وكلٌّ منها منفذ COM بدءًا من COM3 يظهر ويختفي عند توصيله وفصله: إعدادات الخط، والمهل الزمنية، وخطوط المودم، والتحكم في التدفق XON/XOFF، والأحداث التي ينتظرها البرنامج، والطلبات غير المتزامنة؛ وتسرد SetupAPI المنافذ كما يسردها Windows. وتصل برامج Linux إلى المنافذ نفسها باسم ‎/dev/ttyS1 و‎/dev/ttyUSB0 و‎/dev/ttyACM0، مع termios.",
-  "A virtio sound card's playback and capture streams, through gala's own sound service: a tone played in a test is checked sample for sample. The Windows audio APIs (WASAPI, then winmm and DirectSound) come next, on top of it.":
-    "مسارات التشغيل والتسجيل في بطاقة صوت virtio، عبر خدمة الصوت الخاصة بـ gala: نغمة تُشغَّل في اختبار تُفحص عيّنةً عيّنة. وتأتي بعدها واجهات Windows البرمجية للصوت (WASAPI، ثم winmm وDirectSound) فوقها.",
+  "A virtio sound card's playback and capture streams, and WASAPI on top: programs play and record through COM's MMDevice API and IAudioClient in shared mode, and the kernel mixes every program onto the card. A tone played in a test, and two programs playing at once, are checked sample for sample. winmm's waveOut and DirectSound come next.":
+    "مسارات التشغيل والتسجيل في بطاقة صوت virtio، وفوقها WASAPI: تُشغّل البرامج الصوت وتسجّله عبر واجهة MMDevice في COM وIAudioClient في الوضع المشترك، وتمزج النواة صوت كل البرامج على البطاقة. ونغمةٌ تُشغَّل في اختبار، وبرنامجان يُشغّلان معًا، يُفحصان عيّنةً عيّنة. ويأتي بعدها waveOut في winmm وDirectSound.",
   "Serial ports: COM ports and USB serial adapters":
     "المنافذ التسلسلية: منافذ COM ومحوّلات USB التسلسلية",
   "Kiosk mode: one application, full screen":
     "وضع الكشك: تطبيق واحد بملء الشاشة",
   "A fleet of machines managed from afar":
     "أسطول من الأجهزة يُدار عن بُعد",
+  "A smaller kernel: what moves to user mode":
+    "نواة أصغر: ما ينتقل إلى وضع المستخدم",
   "Cameras":
     "الكاميرات",
   "Wi-Fi: a dynamic interface, 802.11 and the Windows APIs":

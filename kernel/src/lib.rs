@@ -114,6 +114,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     console::init();
     kprintln!();
+    console::banner();
     kprintln!("gala-os kernel {}", env!("CARGO_PKG_VERSION"));
 
     let mut info = match boot::collect(handover) {
@@ -264,6 +265,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // The sound device (virtio-sound), before programs can open its
     // streams.
     sound::init();
+    // The virtio-input devices, before a program can ask for the touch
+    // screens; the input thread reads them once the desktop starts it.
+    #[cfg(metal)]
+    input::discover();
     nt::init();
     net::init(net::dhcp::settings(&cmdline), handover::carried_lease(&info));
     phase(&cmdline, "drivers");
@@ -795,6 +800,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         selftest::run_all();
     }
     time::wait_hang_test(cmdline.flag("hangtest"));
+    sound::settle();
 
     nt::ledger::dump();
     let (reports, dropped) = nt::gapreport::stats();

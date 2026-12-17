@@ -6,6 +6,7 @@ pub mod action;
 pub mod afd;
 pub mod charge;
 pub mod clipboard;
+pub mod conattach;
 pub mod conhost;
 pub mod crashreport;
 pub mod desktop;

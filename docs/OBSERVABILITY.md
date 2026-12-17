@@ -64,7 +64,18 @@ tools that also explain failures: ARCHITECTURE "Fault injection",
 ### Serial log
 
 The human log, shared by the kernel and program output on the serial
-port. Lines that tools and agents rely on:
+port.
+
+It opens with gala's fort, the qal'a of `docs/images/gala-banner.png`
+drawn in the characters a serial line is sure to carry
+(`console::banner`, printed before the kernel's first word and on the
+page console of the WebAssembly build too). It is not decoration:
+logs are read concatenated, pasted into reports and cut at both ends,
+and the fort is what says that a boot began here and that nothing
+before it was lost. A log that does not open on its parapet is a
+piece of one, and what is missing above it is unknown.
+
+Lines that tools and agents rely on:
 
 - `stats:` (heap in use and its peak, free and total frames and the
   fewest free since boot; then `stats: frames in use by heap N, page
@@ -225,6 +236,26 @@ port. Lines that tools and agents rely on:
   bytes`: a program whose sound stopped shows as a stream with nothing
   queued and nothing at the device (it stopped writing) or with frames
   queued and none at the device (the driver stopped feeding).
+  The mixer (WASAPI's shared mode, ARCHITECTURE "Sound"): `sound: mix
+  on stream N (playback|capture): R Hz, C channel(s), B bits, P periods
+  of F frames` when an endpoint's first client opens it, `sound: client
+  N (pid P) on stream N (...): the program's format ...; F frames of
+  buffer at the mix's R Hz, C channel(s); N client(s)` per client (event
+  driven, converted), `sound: client N (pid P): underrun at frame F
+  (the program was late, or done)` once per starvation, `sound: client
+  N (pid P): capture overrun ...`, `sound: mix on stream N closed after
+  F frames` (`(drained)` when it played its buffer out first), and at
+  the end of a boot `sound: mixer: N client stream(s), N periods mixed,
+  N captured, N client underruns, N client overruns`. The dump adds
+  `statedump: sound: mixer: ...`, a line per mix (format, periods,
+  frames, clients, running, draining) and a line per client: `client N
+  of pid P on stream N (...): <state>; the program's format ...;
+  buffer F frames, gain G/65536; program F frames, mixer F frames, F
+  queued; N underrun(s) (first at ...), F frames overrun` (a program
+  that hears nothing: a client never started, a gain of 0, or a ring
+  empty while running). mmdevapi.dll and audioses.dll write ledger
+  rows for what they do not serve (`audioses.dll!IAudioClient::Initialize(exclusive mode)`,
+  `GetService? IAudioClient {iid}`, `mmdevapi.dll!RegisterEndpointNotificationCallback(...)`).
 - `console N: Ctrl+C k` and `console N: pid P tid T (name) takes Ctrl+C
   k after m ms`, with a warning `took Ctrl+C k late` from 250 ms: when
   each process's control handler took the event.
@@ -361,7 +392,7 @@ port. Lines that tools and agents rely on:
   `status 0xc0000225 (STATUS_NOT_FOUND: no such interface)`, `...
   (STATUS_NOT_SUPPORTED: no answer to that opcode)`, `...
   (STATUS_INVALID_DEVICE_STATE: not connected)`), `wlan: session N scan
-  {GUID}: B BSSes, scan_complete in 250 ms to K sessions` (`(some queues
+  {GUID}: B BSSes heard, scan_complete in 250 ms to K sessions` (`(some queues
   full: dropped)` when a session's queue was full), `wlan: session N
   available networks|bss list|profiles {GUID}: E entries`, `wlan: session
   N notifications 0xA -> 0xB` (`(its waiter woken)` when its
@@ -378,11 +409,12 @@ port. Lines that tools and agents rely on:
   with `, autoconfig connected` and `wlan: connected to "SSID"
   (autoconfig)` or `, autoconfig found nothing to connect` (`wlan: no
   profile store (status S): profiles kept in memory only` when the
-  registry refused); `wlan: session N connect {GUID}: profile P (saved
-  or temporary) to "SSID"[, ending the connection there was]: connects
-  or fails in 100 ms, reason 0xR (what it means); K sessions told` and
-  the BSS it chose, or `temporary profile refused, error E, reason
-  0xR`; `wlan: session N disconnect {GUID}: disconnected` (or `was not
+  registry refused); `wlan: session N connect {GUID}: profile P (saved,
+  temporary or auto) to "SSID"[, ending the connection there was]:
+  connects or fails in M ms, reason 0xR (what it means); K sessions
+  told` (M the join's time on the simulated air's virtual clock) and
+  `wlan: session N connect: bss 02:67:61:6c:61:01`, or `temporary
+  profile refused, error E, reason 0xR`; `wlan: session N disconnect {GUID}: disconnected` (or `was not
   connected`), and whatever ends a connection (a disconnect, a connect
   over it, its profile deleted) `wlan: disconnected from "SSID"
   (profile "P"): reason 0xR (what it means)`; `wlan: session N get profile P: C characters, key
@@ -397,6 +429,48 @@ port. Lines that tools and agents rely on:
   with the session, the pid and the outcome. No key, pass-phrase or
   sealed blob is ever in a line or an event; a profile's name and SSID
   are.
+- The simulated air and the MLME (`wlan/air.rs`, `kernel/wpa`;
+  ARCHITECTURE "The simulated air"). A join: `wlan: mlme: joining
+  "SSID" (BSSID, channel C, Psk|Sae|Open)`, then the station's steps
+  `wlan: mlme: "SSID": authenticated`, `associated, AID A`, `4-way
+  handshake done, PTK and GTK installed[, IGTK too (MFP in use)]`, and
+  `wlan: mlme: joined "SSID" (BSSID): AID A, [MFP in use, ]F frames, M
+  ms on the air`; what goes wrong on the way: `wlan: mlme: "SSID":
+  message 1 again (N answered)` (the AP resending message 1: it could
+  not verify message 2), `EAPOL-Key frame refused: <reason>`, `frame
+  dropped: <Dropped>` (an unprotected robust frame under MFP, a bad
+  MMIE, a replayed or forged CCMP frame), `SA Query sent` / `SA Query
+  answered: the association stands`, `group rekey (GTK g, IGTK i)`; the
+  AP's side `wlan: ap "SSID": refused: <why>`, `dropped: <why>`,
+  `station gone (deauthenticated, reason 15: <text>)` or `(it left,
+  reason 3: ...)`, `echo to <ip> not answered (no route: an isolated
+  network | inside the network, no such host)`; `wlan: mlme: left
+  "SSID" with a Deauthentication, reason 3 (the sender is leaving)[,
+  CCMP-protected (MFP)]` whenever a connection ends; `wlan: mlme: N
+  frames lost on the air (no memory)`. A join that fails is `wifi:
+  association with "SSID" (BSSID) failed: <the MLME's reason> (reason
+  0xR: <what the WLAN_REASON_CODE means>)` (and `wifi: the access point
+  deauthenticated the station: reason 15 (...)` when it did), with an
+  `assoc_failed` event carrying `why` and `reason`. The state dump's
+  `wlan:` line adds `B BSSes heard`, the connection's MLME (`(mlme
+  Connected, AID 1, mfp true, F frames, P probes)`) and the last trial.
+  A connect that fails for no visible reason: the `wlan: mlme:` lines
+  say how far the join got, the `wlan: ap` lines why the AP stopped.
+- Trial connections (ARCHITECTURE "Wireless interfaces and wlanapi",
+  "Trial connections"): `wifi: trial N: joining "P" for S s (session
+  K, pid D): kept if <endpoint> answers, else back to "Q"` (or `else
+  disconnected (no saved connection to go back to)`), `wifi: trial N:
+  connected to "P", probing <endpoint>` or `"P" did not connect: reason
+  0xR (...)`, each probe `wifi: trial N: probe I: <endpoint> did not
+  answer (M ms of S s)` or `answered after M ms`, then `wifi: trial N:
+  kept "P"` or `rolling back to "Q"` and `wifi: trial N: rolled back`
+  (`rolled back, the previous network did not connect`, with `wifi:
+  trial N: "Q" did not connect again: reason 0xR (...)`); `wifi: trial:
+  refused, a trial is under way`. Each step is a `net` event `wlan`
+  with `"what":"trial"`, the trial's id, `step` (`start`, `joined`,
+  `kept`, `rolled_back`), state, probes and reason. `gala wifi connect
+  --trial` prints `trial: probe I: no answer from <endpoint>` and the
+  outcome, and notes its start and outcome as `wifi:` lines of its own.
 - `gala wifi` and the taskbar's network icon (ARCHITECTURE "The
   taskbar's network icon"): each `gala wifi` action's outcome, as the
   command tells the kernel (GalaDesktopAction's WifiNote): `wifi:
@@ -603,7 +677,7 @@ fails the scenario that lost them and names how many.
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed`; the card's DHCP lease (`dhcp lease`: address, prefix, server, gateway, seconds), its renewal (`dhcp renewed`: address, prefix, server, seconds; no address change) and its loss (`dhcp lost`, with `why` `card gone` when its adapter was unplugged); a USB adapter unplugged (`card gone`: its usb `id`, `mac`, the interface `index`), one adopted (`card adopted`: `id`, `port`, `mac`, `index`) and one left without a card, every slot taken (`card refused`: `id`, `port`, `why`); the DHCP and link events carry the card's interface `index`; a lease carried across a kernel handover taken over (`dhcp carried`: address, prefix, server, seconds, `left` and `renewal` in seconds) or not (`dhcp not kept`: address, prefix, `why`); the card's link going down and coming back (`link down`, `link up`); wlanapi's sessions (`wlan`, its `what` `open` with the `interfaces`, `query` with the `opcode` and the `size` or failing `status`, `scan` with the `bsses`, the sessions `told` and those whose queue was `full`, `register` with the `sources` and `previous` ones, `notify` with the `source` and `code`, `close`; each with its `session` and `pid`) |
 | `usb` | USB devices plugged in and unplugged while gala runs (usb::service_thread; ARCHITECTURE "USB"): `usb attached` and `usb detached` (`port`, `id`: the device's number since boot, `kind`, `vendor` and `product` in hex, `slot`) and `usb failed` (`port`) for one that could not be set up. Devices present at boot are not events. Scenarios `nic_hotplug_test`, `usb_serial` |
 | `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
-| `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console ctrl`, `console ctrl taken`; `program start` (a console program started from the desktop, once its console host is input idle: id, host, target, pid, waited_ms, status; STATUS_PROCESS_IS_TERMINATING when the host ended first, with a `desktop: ... not started: its console host ... ended` warning; scenario `wasm_launch`) |
+| `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console ctrl`, `console ctrl taken`; `program start` (a console program started from the desktop, once its console host is input idle: id, host, target, pid, waited_ms, status; STATUS_PROCESS_IS_TERMINATING when the host ended first, with a `desktop: ... not started: its console host ... ended` warning; scenario `wasm_launch`); a process moved between consoles (ROADMAP CA, nt::conattach): `console attach` (id, pid, name, host, by: `gala` for `gala console attach` or `AttachConsole`, for: the process named, handles: standard handles swapped), `console detach` (id, pid, name, why: `gala console detach` or `its window closed`, handles put back), `console free` (FreeConsole: the session it left, 0 for the serial line), `console alloc` (AllocConsole: the new session, 0 without a screen). Without the category: `console:` lines for each (`... attached to console M ... K standard handle(s) swapped`, `... detached from console M ...`, `... frees its console`, `... allocates console M`, `console: session M closes: no process is in it any more`) and the state dump's `statedump: consoles:` (each session: origin, host, pending output, member processes) and `statedump: console attachments:` (each attached process's swapped handles and what each was) |
 | `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
 | `clock` | `clock_cal` (how the TSC was calibrated), the RTC check, `clock_recalibrated`; a wrong clock (`clock_wrong`) is written whatever the mask |
 | `file` | `writeback` (a sync of C:'s pending changes: `cause` lazy, flush buffers, write-through, throttle, flush key, program end, shutdown, handover, old layout; `pages` written, `records` appended, `dirty` pages queued at its start, `ms`; ARCHITECTURE "A disk-backed C:"), `writeback throttle` (a call that found more than the dirty limit queued and wrote back itself: `dirty`, `limit`; scenarios `writeback_crash`, `writeback_lazy`); `open`: each NtCreateFile/NtOpenFile with the name as given, its root directory handle, the handle made and the status (the opens no ledger line names); `package`: each path served from a
@@ -624,7 +698,7 @@ the `pid`, the path `asked` for and the path `served` (scenario
 | `firmware` | the firmware's variables (ARCHITECTURE "UEFI runtime services"): an `efivar` event for every NtQuerySystemEnvironmentValueEx and NtSetSystemEnvironmentValueEx that reaches the firmware or is refused (`pid`, `op`: get or set, `name`, `guid` in registry form, `attributes`, `bytes`, `efi`: the EFI_STATUS's name, `status`: the NT status answered). Without the category, a write or delete is an `efi: pid P sets "Boot0004" {8BE4DF61-...} (110 bytes, attributes 0x7)` line and a call that fails other than by an answer (not found, buffer too small) a warning. At boot, `efi: runtime services at ...` (or `efi: no runtime services (<why>)`, or `... not callable: <why>`) and `efi: booted through Boot#### "<description>"` say whether the variables are there and which boot option booted the machine; between them one `efi: region <start>..<end> type <n> attributes <a>: <how mapped>` line per runtime region the identity map holds and `efi: GetVariable at ..., SetVariable at ...; bounce buffer at ...`, what a fault inside the firmware is read against. Scenarios `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`, `install_free_space_esp`, `arm_install_free_space_esp` |
 | `serial` | the serial ports (nt::serial, ARCHITECTURE "Serial ports"): `serial` events with `what` and the `port` (`COM2`) and `pid`: `attached` (a USB adapter named after boot: `device`, `kind`, `usb_port`, `id`; those at boot are in the log only), `gone` (its adapter unplugged: `device`, and the `pid` that has it open, 0 for none), `open` (`lines`: the modem status bits, `kind`: the transport, `mode`: synchronous or overlapped), `refused` (`owner`: who has it open), `close` (`received`, `sent`, `unread`, the `overrun`, `parity`, `framing`, `breaks` and `queue_overrun` counts, the requests `pended` and `cancelled`, and the UART's `interrupts` with `irq_received`, `irq_transmit`, `irq_line`, `irq_modem`, `irq_none`), `pending` (`op`: read, write, WaitCommEvent: an overlapped request that did not finish in its call), `completed` (`op`, `status` in hex, `bytes`: every request that went through the notification, at once or later), `cancel` (`count`: requests ended by CancelIo/CancelIoEx), `linux` (a Linux descriptor's request that changed something: `request` such as TCSETSF, TIOCMSET, TCFLSH, TIOCSBRK, and the `device`, `/dev/ttyS1`); `attached` and `open` carry the port's Linux name (`linux`), `settings` (`baud`, `line` as `8N1`, the handflow's `control` and `replace`), `timeouts` (the five COMMTIMEOUTS values), `purge` (`flags`), `error` (`kind`: overrun, parity, framing, break with the `count` of that kind, or queue full with `lost`), `lines` (the modem status bits after a change), `flow` (XON/XOFF since the last: `xoff_received`, `xon_received`, `xoff_sent`, `xon_sent`, `set_xoff`, `set_xon`, and `paused`, `held_off`, `paused_ms` when a pause ended, `queued`; the `close` event carries the four counts too). Without the category: `serial:` lines for the port found, each open with its settings and lines, a refused open, the settings when they change, the first line error of each kind per open and a full queue (warnings), line changes, cancelled pending requests and each close with its counts; the state dump's `statedump: serial:` line has each port's state and transport. In `serial_test`'s and `usb_serial`'s scenarios xtask's peer adds `xtask: serial peer:` lines after the run (WORKFLOW `SERIAL_SCENARIOS`, `USB_SERIAL_SCENARIOS`) |
 | `kiosk` | kiosk mode (nt::kiosk, ARCHITECTURE "Kiosk mode"): `kiosk enter` (`program`, `by`: `boot` or the user, `pid`, `watchdog`), `kiosk start` (`program`, `pid`, `run`), `kiosk exit` (`program`, `pid`, `status`, `ran_ms`, `watchdog`: whether the watchdog ended it), `kiosk restart` (`program`, `delay_ms`, `restart`), `kiosk watchdog` (`program`, `pid`, `waited_ms`, `limit_s`), `kiosk not started` (`program`, `status`), `kiosk key held back` (`keys`, `vk`), `kiosk refused` (`what`, `by`, `pid`, `image`: a standard user's `gala kiosk off` or `gala kiosk <program>`), `kiosk leave` (`program`, `by`, `pid`, `image`, `running`: the program's pid, which keeps running). The same as `kiosk:` log lines, which come whatever the mask. Scenarios `kiosk`, `kiosk_watchdog` |
-| `sound` | the sound device's streams (kernel/src/sound, ARCHITECTURE "Sound"), a stream's with its `stream` (the device's id) and, but for `sound xrun`, the owner's `pid`: `sound open` (`input`, `rate`, `channels`, `bits`, `float`, `period_frames`, `periods`), `sound start` (`position`), `sound stop` (`position`, `program_frames`, `latency_bytes`: the device's last answer), `sound close` (the same counts), `sound underrun` (the device starved: `position`, `queued`; one per episode), `sound overrun` (a capture ring left full: `position`, `dropped` frames), `sound xrun` (the device's own report), `sound jack` (`jack`, `connected`), `sound error` (`request`, `error`: a request that failed, the device's status among the errors), `sound reset` (`resets`: the device was set up again, the streams with it) |
+| `sound` | the sound device's streams (kernel/src/sound, ARCHITECTURE "Sound"), a stream's with its `stream` (the device's id) and, but for `sound xrun`, the owner's `pid`: `sound open` (`input`, `rate`, `channels`, `bits`, `float`, `period_frames`, `periods`), `sound start` (`position`), `sound stop` (`position`, `program_frames`, `latency_bytes`: the device's last answer), `sound close` (the same counts), `sound underrun` (the device starved: `position`, `queued`; one per episode), `sound overrun` (a capture ring left full: `position`, `dropped` frames), `sound xrun` (the device's own report), `sound jack` (`jack`, `connected`), `sound error` (`request`, `error`: a request that failed, the device's status among the errors), `sound reset` (`resets`: the device was set up again, the streams with it); the mixer's (WASAPI's shared mode): `sound mix open` (`stream`, `input`, the device format, `period_frames`, `periods`), `sound mix close` (`frames`; `drained`, `ok` when a playback mix played its buffer out first), `sound client open` (`client`, `stream`, `input`, `pid`, the program's `rate`, `channels`, `bits`, `float`, `event_driven`, `converted`, `buffer_frames`, `period_frames`, `clients`, `running`), `sound client start` (`position`, `clients`, `running`), `sound client stop` (`position`, `program_frames`, `clients`, `running`), `sound client close` (`program_frames`, `position`, `underruns`, `overrun_frames`, `clients`, `running`), `sound client underrun` (`client`, `pid`, `position`: a running client with nothing for a period, once per episode), `sound client overrun` (`client`, `pid`, `position`, `dropped`) |
 
 A `record` boot's recording also goes to this port (`"ev":"rec"`,
 whatever the mask; extracted to `<iso>.rec`).

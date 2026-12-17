@@ -56,6 +56,7 @@
 extern crate alloc;
 
 mod brush;
+mod combine;
 mod device;
 mod factory;
 mod geometry;

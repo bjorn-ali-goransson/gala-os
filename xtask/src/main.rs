@@ -384,6 +384,11 @@ const USER_DLLS: &[Dll] = &[
     // NetworkListManager (netprofm_test; Word asks for its class object
     // while it starts up and dies of an unregistered class).
     Dll { package: "netprofm", file: "netprofm.dll", exported_as: "testnetprofm.dll" },
+    // mmdevapi.dll and audioses.dll: WASAPI's endpoints (the class
+    // MMDeviceEnumerator) and its shared-mode audio client on the
+    // kernel's mixer (audio_test; ARCHITECTURE "Sound").
+    Dll { package: "mmdevapi", file: "mmdevapi.dll", exported_as: "testmmdevapi.dll" },
+    Dll { package: "audioses", file: "audioses.dll", exported_as: "testaudioses.dll" },
     // wbemprox.dll: WMI's locator, the class WbemLocator (wbemprox_test;
     // Word asks for its class object while it starts up and dies of an
     // unregistered class).
@@ -881,6 +886,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("console_window", "kernel32.dll", "Windows/System32"),
     ("console_window", "user32.dll", "Windows/System32"),
     ("console_window", "gdi32.dll", "Windows/System32"),
+    // console_attach: `gala console attach` starts System32's conhost.exe
+    // for a running program (ROADMAP CA).
+    ("console_attach", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("console_attach", "user/bin/conhost.exe", "Windows/System32"),
+    ("console_attach", "ntdll.dll", "Windows/System32"),
+    ("console_attach", "kernel32.dll", "Windows/System32"),
+    ("console_attach", "user32.dll", "Windows/System32"),
+    ("console_attach", "gdi32.dll", "Windows/System32"),
     ("rtl_test", "ntdll.dll", "Windows/System32"),
     ("rtl_test", "kernel32.dll", "Windows/System32"),
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
@@ -2039,6 +2052,16 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("netprofm_test", "netprofm.dll", "Windows/System32"),
     ("netprofm_test", "user/bin/netprofm_test.exe", "gala"),
+    // WASAPI through COM (user/audio_test): ole32 finds mmdevapi.dll by
+    // its class, which loads audioses.dll for the audio client.
+    ("audio_test", "ntdll.dll", "Windows/System32"),
+    ("audio_test", "kernel32.dll", "Windows/System32"),
+    ("audio_test", "msvcrt.dll", "Windows/System32"),
+    ("audio_test", "ole32.dll", "Windows/System32"),
+    ("audio_test", "advapi32.dll", "Windows/System32"),
+    ("audio_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("audio_test", "mmdevapi.dll", "Windows/System32"),
+    ("audio_test", "audioses.dll", "Windows/System32"),
     ("wbemprox_test", "ntdll.dll", "Windows/System32"),
     ("wbemprox_test", "kernel32.dll", "Windows/System32"),
     ("wbemprox_test", "msvcrt.dll", "Windows/System32"),
@@ -4162,6 +4185,7 @@ const USER_PROGRAMS: &[&str] = &[
     "touch_test",
     "conhost",
     "console_window_test",
+    "console_attach_test",
     "wsl",
     "wsl_test",
     "taskmgr",
@@ -4203,6 +4227,7 @@ const USER_PROGRAMS: &[&str] = &[
     "start_menu_test",
     "kiosk_test",
     "sound_test",
+    "audio_test",
     "linux_menu_test",
     "pk_install_test",
     "profile_test",
@@ -5128,6 +5153,10 @@ fn unit_tests() -> Result {
     // The lock gala's DLLs change their own tables under: what it does
     // on each failed try, and the row it writes when it waits.
     run_cmd(cargo().args(["test", "--package", "gala_lock"]))?;
+    // The audio DLLs' formats and conversion (WAVEFORMATEX parsing, float
+    // and PCM to the mix's samples, channel mapping, resampling;
+    // ROADMAP SND step 2).
+    run_cmd(cargo().args(["test", "--package", "gala_audio"]))?;
     // Schannel's TLS engine (both sides in memory; ROADMAP TLS).
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
@@ -6707,6 +6736,40 @@ const EVENT_EXPECT: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // WASAPI on the kernel's mixer (`events=sound`): the mix opened
+        // at the device's format, the converted client (44100 Hz mono
+        // 16-bit, timer driven) and the event-driven float one at the mix
+        // format (a 200 ms buffer), each started and closed; no device
+        // error.
+        "audio_test",
+        &[
+            r#""ev":"sound mix open","stream":0,"input":false,"rate":48000,"channels":2,"bits":16,"float":false,"period_frames":480,"periods":8"#,
+            r#""rate":44100,"channels":1,"bits":16,"float":false,"event_driven":false,"converted":true,"#,
+            r#""rate":48000,"channels":2,"bits":32,"float":true,"event_driven":true,"converted":false,"buffer_frames":9600,"period_frames":480,"#,
+            r#""ev":"sound client start","#,
+            r#""ev":"sound client stop","#,
+            r#""ev":"sound client close","#,
+            r#""ev":"sound mix close","#,
+            r#"!"ev":"sound error""#,
+        ],
+    ),
+    (
+        // Two processes on one mix: the second client starts while the
+        // first runs.
+        "audio_mix",
+        &[r#""position":0,"clients":2,"running":2"#, r#"!"ev":"sound error""#],
+    ),
+    (
+        // A capture client on the capture endpoint's mix, nothing dropped.
+        "audio_capture",
+        &[
+            r#""ev":"sound mix open","stream":1,"input":true,"rate":48000,"channels":2,"bits":16"#,
+            r#""ev":"sound client open","#,
+            r#"!"ev":"sound client overrun""#,
+            r#"!"ev":"sound error""#,
+        ],
+    ),
+    (
         // The installer's steps (ACTION_SETUP_STEP): the disk listed, the
         // confirmation, each install step done, the end.
         "install_from_menu",
@@ -7192,6 +7255,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "virtio_gpu_reset",
     "filezilla",
     "console_window",
+    "console_attach",
     "wsl_terminal",
     "start_menu",
     // Kiosk mode's program covers the screen (the host reads its pixels).
@@ -7216,12 +7280,16 @@ const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset"];
 /// Scenarios whose machine has a virtio sound device (QEMU's
 /// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
 /// xtask checks after the run (`sound::check_wav`; ROADMAP SND).
-const SOUND_SCENARIOS: &[&str] = &["sound_test"];
+const SOUND_SCENARIOS: &[&str] = &["sound_test", "audio_test", "audio_mix"];
+
+/// SOUND_SCENARIOS whose file is two programs' tones mixed
+/// (`sound::check_mix`) rather than one tone (`sound::check_wav`).
+const SOUND_MIX_SCENARIOS: &[&str] = &["audio_mix"];
 
 /// Scenarios whose machine has a virtio sound device on QEMU's `none`
 /// audiodev, whose input is silence (`sound::capture_args`): capture,
 /// which the wav audiodev cannot give (it has no input).
-const SOUND_CAPTURE_SCENARIOS: &[&str] = &["sound_capture"];
+const SOUND_CAPTURE_SCENARIOS: &[&str] = &["sound_capture", "audio_capture"];
 
 /// What xtask's host-side client does in a net scenario.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -10291,21 +10359,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // WF layer 2: connecting and the profiles over the simulated
-        // adapter. The program's own profiles (saved, refused, read,
-        // reordered, deleted), then a temporary profile with a wrong
-        // pass-phrase (connection_attempt_fail, a failed
-        // connection_complete), the saved gala-wpa2 (connected),
-        // a disconnection, and gala-wpa2 again. The boot user `gala` is
-        // not elevated: the plaintext key is refused (wlan_persist reads
-        // it as SYSTEM).
+        // WF layers 2 and 3: connecting and the profiles over the
+        // simulated adapter. The program's own profiles (saved, refused,
+        // read, reordered, deleted), then a temporary profile with a
+        // wrong pass-phrase (over the air: the AP cannot verify message
+        // 2's MIC, resends message 1 and deauthenticates the station with
+        // reason 15; connection_attempt_fail and a failed
+        // connection_complete, the PSK mismatch), the saved gala-wpa2
+        // (the 4-way handshake, CCMP), a disconnection (a
+        // Deauthentication, reason 3), and gala-wpa2 again. The boot user
+        // `gala` is not elevated: the plaintext key is refused
+        // (wlan_persist reads it as SYSTEM).
         name: "wlan_connect_test",
         cmdline: "qemu_exit wlan=sim run=wlan_connect_test.exe args=profiles%20connect%20gala-wpa2",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "info: elevated no",
             " set profile \"gala-test-b\" at 0: added at the top",
-            "fails in 100 ms, reason 0x48014 (the key is not the network's)",
+            "wlan: mlme: \"gala-wpa2\": message 1 again",
+            "wlan: ap \"gala-wpa2\": station gone (deauthenticated, reason 15: ",
+            "wifi: association with \"gala-wpa2\" (02:67:61:6c:61:01) failed: message 2 not answered: pass-phrase mismatch suspected (reason 0x48014: the key is not the network's)",
+            "wlan: mlme: \"gala-wpa2\": 4-way handshake done, PTK and GTK installed",
+            "wlan: mlme: left \"gala-wpa2\" with a Deauthentication, reason 3",
             "info: notification ",
             "ok:   connection_complete's reason is WLAN_REASON_CODE_SUCCESS",
             "ok:   wlan_interface_state_disconnected",
@@ -10341,10 +10416,38 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "wifi: scan: 3 networks",
+            // gala-wpa3 is SAE: a wrong pass-phrase fails its confirm,
+            // the right one joins with MFP.
+            "wifi: association with \"gala-wpa3\" (02:67:61:6c:61:02) failed: confirm mismatch (wrong password?) (reason 0x48014",
+            "wlan: mlme: \"gala-wpa3\": 4-way handshake done, PTK and GTK installed, IGTK too (MFP in use)",
             "wifi: connect gala-wpa3: couldn't connect to gala-wpa3: wrong password",
             "wifi: connect gala-wpa3: connected",
             "wifi: disconnect: disconnected from gala-wpa2",
             "wifi: forget gala-wpa3: forgotten",
+            "wifi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // WF layer 3: `gala wifi connect --trial`, the change of network
+        // made from afar (wifi_test's `trial`): a trial of gala-wpa3 with
+        // a wrong pass-phrase (SAE fails) and of the isolated gala-open
+        // that must reach 10.0.2.2 both roll back to gala-wpa2, the
+        // kernel's trial thread probing over CCMP and connecting the
+        // previous profile again; gala-wpa3 with the right pass-phrase
+        // reaches its gateway and is kept.
+        name: "wifi_trial",
+        cmdline: "qemu_exit wlan=sim run=wifi_test.exe args=trial",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "wifi: trial 1: joining \"gala-wpa3\" for 5 s",
+            "wifi: trial 1: \"gala-wpa3\" did not connect: reason 0x48014",
+            "wifi: trial 1: rolling back to \"gala-wpa2\"",
+            "wifi: trial 2: probe 1: 10.0.2.2 did not answer",
+            "wlan: ap \"gala-open\": echo to 10.0.2.2 not answered (no route: an isolated network)",
+            "wifi: trial 2: rolled back",
+            "wifi: trial 3: probe 1: the network's gateway answered after",
+            "wifi: trial 3: kept \"gala-wpa3\"",
             "wifi_test: ok",
             "exited with status 0x00000000",
         ],
@@ -10930,6 +11033,33 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP CA: AttachConsole, AllocConsole and FreeConsole as
+        // Windows answers them, then `gala console attach` gives a
+        // program that is already writing a console window (its ticks
+        // appear there, CONSOLE_ATTACH_SCREEN types a line it reads),
+        // `gala console detach` lets it go, and a second attach gives it
+        // another window.
+        name: "console_attach",
+        cmdline: "qemu_exit wallpaper=night run=console_attach_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "console_attach_test: child attached to its parent's console",
+            "console_attach_test: child in a console of its own",
+            "console_attach_test: kernel32 ok",
+            "console_attach_test: tick 1",
+            "(console_attach_test.exe) attached to console",
+            "console_attach_test: attached",
+            "xtask: screen ok",
+            "console_attach_test: writer read hi",
+            "(console_attach_test.exe) detached from console",
+            "console_attach_test: detached",
+            "console_attach_test: attached again",
+            "console_attach_test: writer read ok",
+            "console_attach_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // ROADMAP SM: the start menu's Command Prompt (gala's cmd.exe in a
         // console window) and an install-on-click tile (7-Zip, not
         // installed: `gala install 7zip.7zip` without a window, its
@@ -11235,6 +11365,63 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=sound_test.exe args=none",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["sound_test: ok (no device)", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // SND step 2: WASAPI through COM (user/audio_test): mmdevapi's
+        // endpoints and audioses' shared-mode client on the kernel's
+        // mixer. A muted stream converted from 44100 Hz mono 16-bit, then
+        // step 1's tone in float at the mix format, event driven: xtask
+        // checks the WAV file sample for sample as sound_test's.
+        name: "audio_test",
+        cmdline: "qemu_exit events=sound run=audio_test.exe args=play",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "audio_test: endpoint render Speakers (Virtio Sound)",
+            "audio_test: endpoint capture Microphone (Virtio Sound)",
+            "audio_test: converted stream played (44100 Hz mono 16-bit, muted)",
+            "audio_test: mix format 48000 Hz, 2 channel(s), 32-bit float",
+            "sound: mix on stream 0 (playback): 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "audio_test: played 48000 frames of a 1000 Hz tone (event driven, float)",
+            "audio_test: ok",
+            "exited with status 0x00000000",
+            "xtask: sound: wav ok: 48000 frames of the 1000 Hz tone at 48000 Hz, stereo 16-bit, sample for sample",
+        ],
+    },
+    Scenario {
+        // SND step 2's mixer: two processes play at once (audio_test and
+        // the second one it starts, `mix2`), a 1000 Hz and a 500 Hz tone
+        // at half amplitude; the WAV file must be their sum, sample for
+        // sample (`sound::check_mix`).
+        name: "audio_mix",
+        cmdline: "qemu_exit events=sound run=audio_test.exe args=mix",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "audio_test: played the 1000 Hz tone while a second process played the 500 Hz one",
+            "audio_test: ok",
+            "exited with status 0x00000000",
+            "xtask: sound: mix ok: the 1000 Hz tone (from frame",
+        ],
+    },
+    Scenario {
+        // SND step 2's capture: IAudioCaptureClient on QEMU's `none`
+        // audiodev (silence; SOUND_CAPTURE_SCENARIOS).
+        name: "audio_capture",
+        cmdline: "qemu_exit events=sound run=audio_test.exe args=capture",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sound: mix on stream 1 (capture): 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "audio_test: captured 24",
+            "audio_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SND step 2 without a sound device: no endpoint, and
+        // GetDefaultAudioEndpoint is E_NOTFOUND as on Windows.
+        name: "audio_none",
+        cmdline: "qemu_exit run=audio_test.exe args=none",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["audio_test: ok (no endpoint: E_NOTFOUND)", "exited with status 0x00000000"],
     },
     Scenario {
         // ROADMAP MCP step 2: `gala mcp` as an MCP client sees it over
@@ -18834,6 +19021,9 @@ fn events_flag() -> String {
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
     ("netprofm_dhcp", "netprofm_test"),
+    ("audio_capture", "audio_test"),
+    ("audio_mix", "audio_test"),
+    ("audio_none", "audio_test"),
     ("usb_dhcp_link", "dhcp_link_test"),
     ("usb_serial", "serial_test"),
     ("presenter_size", "metrics_test"),
@@ -18909,6 +19099,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("persist_nvme", "persist_test"),
     ("wlan_persist", "wlan_connect_test"),
     ("wifi_none", "wifi_cli"),
+    ("wifi_trial", "wifi_cli"),
     ("wifi_ui", "wifi_cli"),
     ("wifi_ui", "wifi_ui"),
     ("runas_declined", "runas_test"),
@@ -20176,6 +20367,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
+    ("console_attach", "needs a screen (the console windows are on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
     ("kiosk", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
     ("kiosk_watchdog", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
@@ -21972,7 +22164,11 @@ fn run_vm_once(
     }
     // What the sound device played, against what was meant to be.
     if let Some(wav) = &sound_wav {
-        serial += &sound::check_wav(wav);
+        serial += &if SOUND_MIX_SCENARIOS.contains(&iso_scenario(iso)) {
+            sound::check_mix(wav)
+        } else {
+            sound::check_wav(wav)
+        };
     }
     let facts = qmp_thread.join().ok().flatten();
     let _ = fs::remove_file(&qmp);
@@ -25831,6 +26027,42 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                     // check on a loaded host outlasted (step 5: the
                     // monitor gone, 2026-11-04).
                     input: &["sendkey q"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
+    (
+        // ROADMAP CA: `gala console attach` gives the writer (already
+        // ticking on the serial line) a console window, conhost's at
+        // (60, 60): its ticks appear there; "hi" typed there reaches its
+        // ReadFile. After a detach and a second attach, a new window with
+        // its ticks again, where "ok" ends it.
+        "console_attach",
+        ScreenCheck {
+            marker: "console_attach_test: attached",
+            steps: &[
+                ScreenStep {
+                    // A tick after the attach is in the window.
+                    after: "",
+                    input: &[],
+                    pixels: &[PixelCheck::AnyIn(66, 98, 400, 120, 0xcccccc)],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey h", "sendkey i", "sendkey ret"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    // The second window (the first closed at the detach:
+                    // `console: session N closes`).
+                    after: "console_attach_test: attached again",
+                    input: &[],
+                    pixels: &[PixelCheck::AnyIn(66, 98, 400, 120, 0xcccccc)],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey o", "sendkey k", "sendkey ret"],
                     pixels: &[],
                 },
             ],

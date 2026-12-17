@@ -24,7 +24,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/time.rs           periodic tick + TSC monotonic clock; clockcal.rs its arithmetic
   src/sched/            threads, round-robin preemptive scheduler for all CPUs
   src/sched/switch.rs   the scheduler's one context-switch call       [unsafe allowed]
-  src/console.rs        kprint!/kprintln!/info!/warn!/error! over COM1
+  src/console.rs        kprint!/kprintln!/info!/warn!/error! over COM1; the boot banner
   src/cmdline.rs        kernel command line parsing (host-tested)
   src/selftest.rs       in-kernel tests run at boot with `selftest`
   src/events.rs         the JSON event stream (`events=`)
@@ -5140,7 +5140,14 @@ xtask types: "hi" with ReadFile, echoed, the program getting "hi\r\n";
   character, control keys), the host's event and its size (columns,
   rows). A process belongs to at most one session (`Process::console`),
   inherited by the processes it creates; a `start=`/`run=` program gets
-  one when the command line names it in `console=<program>`.
+  one when the command line names it in `console=<program>`. A running
+  process can move between sessions ("Attaching a console" below), so
+  every system call reads the process's session when it needs it, and
+  one that waits on a session (a cooked read, a raw read, the
+  control-handler thread's GalaConsoleCtrl) looks again after each wake:
+  a process that left reads from its new session, or answers as one
+  without (the read STATUS_OBJECT_TYPE_MISMATCH, ERROR_INVALID_HANDLE;
+  GalaConsoleCtrl STATUS_NOT_FOUND, which ends kernel32's thread).
 - **Output**: NtWriteFile on a ConsoleOutput object (the standard handles
   and CONOUT$) goes to the serial line (window sessions only) and into
   the writer's session ring, signalling the host's event.
@@ -5229,11 +5236,92 @@ xtask types: "hi" with ReadFile, echoed, the program getting "hi\r\n";
     (a ring in a zero-initialized static, so the program file stays
     small); the wheel scrolls the view three lines a notch, a view
     scrolled up keeps its lines while output arrives, typing goes back
-    to the screen. It ends when its window is closed.
+    to the screen. It ends when its window is closed, and when its
+    session is closed and its last output taken (GalaConsoleRead's
+    STATUS_PIPE_BROKEN: a session made for a running process, once no
+    process is in it).
 - TODO: Ctrl+Break, CTRL_CLOSE_EVENT when the window closes,
   GenerateConsoleCtrlEvent, process groups, the
   CONSOLE_READCONSOLE_CONTROL wake-up keys; a scroll bar, rewrapping on
-  resize, closing the window with the session.
+  resize, closing the window with a session programs were started with.
+
+#### Attaching a console
+
+A running process changes console (ROADMAP CA; `nt::conattach`,
+GalaConsoleAttach(Operation, ProcessId, Flags, *Out) 0x7f84; scenario
+`console_attach`, `console_attach_test`). A process's console is its
+session, or the serial line (no session), or none at all
+(`Process::console_freed`, after FreeConsole: CONIN$ and CONOUT$ then
+do not open, STATUS_INVALID_HANDLE). Each session records what made it
+(`conhost::Origin`: a program's start, AllocConsole, `gala console
+attach`); one made for running processes closes when the last process
+leaves it (detach, FreeConsole, the process's end), and its conhost.exe
+ends with it. Sessions programs were started with are left as they are.
+
+- **`gala console attach <pid> [--children]`** (operation ATTACH): the
+  target must be running, in no session (else
+  STATUS_INVALID_DEVICE_STATE), on a desktop with a shell (else
+  STATUS_NOT_SUPPORTED) and of an integrity level the caller's is not
+  below (UIPI's rule for windows; STATUS_ACCESS_DENIED). A session is
+  made and conhost.exe started for it under a copy of the target's
+  token, titled with its name. The standard handles' values are read
+  from its parameters (PEB.ProcessParameters, user memory, before any
+  lock), then, in one hold of its handle table's lock (so each of its
+  system calls is wholly before or after the swap), each is replaced by
+  a handle to a new console object of the session (input for stdin, one
+  output object for stdout and stderr) at the same value, and the
+  process put in the session. What was there is *parked*
+  (`HandleTable::replace`: still counted as a handle, so a pipe the
+  process wrote to is not seen closed); another process's handle to the
+  same object never changes. A NULL standard handle gets a new handle,
+  written into the parameters (not in a WOW64 process: its 32-bit
+  parameters are another copy). A system call in flight when the swap
+  happens (a ReadFile blocked on a pipe) finishes on the object it
+  started with. Output written before the host is up waits in the ring.
+  `--children` does the same for its running descendants (each recorded
+  as attached for the target); processes it starts later inherit the
+  session as any console's children do.
+- **`gala console detach <pid>`** (DETACH): the handles go back
+  (`HandleTable::put_back`; one the process changed since is left, its
+  parked one let go), a filled NULL is closed and cleared in the
+  parameters again, and the process leaves the session with those
+  attached for it (STATUS_NOT_FOUND if it is in none). A process in a
+  session it was started with can be detached too: it then writes to
+  the serial line. Its session's waiters are woken to look again.
+- **Closing the window** (the host ends): processes attached by `gala
+  console attach` are detached, not ended; the others in the session
+  end as before (`conhost::close`).
+- **kernel32**: FreeConsole (FREE: the process leaves its session and
+  has none; TRUE also without one; kernel32 closes the standard handles
+  it opened for AllocConsole/AttachConsole and fails GetConsoleMode and
+  SetConsoleMode from then on), AllocConsole (ALLOC: a session and
+  conhost.exe for the caller; without a screen the serial line), and
+  AttachConsole(pid) (ATTACH_TO: the target's session or serial line;
+  ATTACH_PARENT_PROCESS the parent's). With a console, AllocConsole and
+  AttachConsole fail with ERROR_ACCESS_DENIED; AttachConsole of no such
+  process ERROR_INVALID_PARAMETER, of one without a console
+  ERROR_INVALID_HANDLE. After either, each standard handle that is NULL
+  or a console handle gets a new CONIN$/CONOUT$ handle (output and error
+  one handle), and the control-handler thread starts for a session.
+  Windows replaces every standard handle of a process started without
+  STARTF_USESTDHANDLES; gala does not keep the flag, so a pipe stays.
+- **Seen in**: `console: pid N (name) attached to console M (host
+  conhost.exe pid H, by gala console attach P): K standard handle(s)
+  swapped`, `... detached from console M (why): K standard handle(s)
+  put back`, `... frees its console`, `... allocates console M`,
+  `console: session M closes: no process is in it any more`; events
+  `console attach` (id, pid, name, host, by: `gala` or `AttachConsole`,
+  for, handles), `console detach` (id, pid, name, why, handles),
+  `console free`, `console alloc`; the state dump's `statedump:
+  consoles:` (every session: origin, host, pending output, member
+  processes) and `statedump: console attachments:` (each attached
+  process's swapped handles and what each was).
+- Limits: a program that cached "not a console" at its start (asked
+  GetConsoleMode once) keeps writing as to a file; an attached process
+  has no Ctrl+C handler thread unless it called AllocConsole or
+  AttachConsole itself (the session counts its Ctrl+C, nothing takes
+  it); a DETACHED_PROCESS child has the serial line, not no console; a
+  handover does not carry `console_freed`.
 
 #### Pseudo consoles (ConPTY)
 
@@ -6047,7 +6135,7 @@ ships each under its own name).
 | networking | ws2_32 ("ws2_32.dll"), mswsock (forwarders to ws2_32), wsock32 (Winsock 1.1: forwarders to ws2_32 with the standard ordinals), iphlpapi, winhttp, wininet, urlmon, dhcpcsvc, netapi32, mpr, wldap32 |
 | UI | user32, gdi32, comctl32, comdlg32, uxtheme, msimg32, riched20, msftedit, oleacc, uiautomationcore ("Windows on the screen", "UI Automation"), msctf (input scopes, "Other DLLs"), gdiplus (GDI+'s flat API: bitmaps, PNG, solid fills, "Other DLLs"), windows.ui (Windows.UI.ViewManagement.UISettings, "Other DLLs") |
 | COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, mlang (Multi Language Support's code-page, script and font-link tables, "mlang"), appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages), windows.storage (Windows.Security.EnterpriseData.ProtectionPolicyManager's factory) |
-| other | winmm, powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force) |
+| other | winmm, mmdevapi and audioses (WASAPI's endpoints and shared-mode audio client over the kernel's mixer, "Sound"), powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force) |
 
 Programs in System32 beside the DLLs: `user/conhost` (conhost.exe,
 "Consoles") and `user/cmd` (cmd.exe, "Other DLLs and programs").
@@ -9902,6 +9990,10 @@ of their own, clients of it) is the yardstick.
   theme); SetWindowTheme is accepted.
 - **winmm**: the multimedia timer functions (timeBeginPeriod, asked for by
   Go and the JVM) succeed; timers run on the 1 ms tick whatever is asked.
+- **mmdevapi** and **audioses** (`user/mmdevapi`, `user/audioses`,
+  `audio_test`): WASAPI, the class MMDeviceEnumerator's endpoints and
+  the shared-mode IAudioClient with its render, capture, clock and
+  volume services, over GalaSound and the kernel's mixer ("Sound").
 - **shlwapi** (`shlwapi_test`): path and string functions
   (PathCanonicalize splits components at backslashes only, PathCombine
   resolves a file part against the directory's drive, PathIsRootW reads
@@ -12040,14 +12132,14 @@ SOCKET values are the endpoint handles.
 
 ### Wireless interfaces and wlanapi
 
-ROADMAP WF layer 2: what a Windows program sees of Wi-Fi, before there
-is a radio. Windows' wlanapi.dll is a client of the WLAN service
+ROADMAP WF layers 2 and 3: what a Windows program sees of Wi-Fi, before
+there is a card, over a simulated radio. Windows' wlanapi.dll is a client of the WLAN service
 (wlansvc) over an RPC interface that is not documented; gala's
 (`user/wlanapi`) is a client of a device of the kernel's,
 `\Device\GalaWlan` (`kernel/src/nt/wlan/`), which plays the service.
 The device is gala's own, as `\Device\SharedGpuResource` is: no Windows
-program opens it, only gala's DLL, with fourteen METHOD_BUFFERED requests
-in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x80d):
+program opens it, only gala's DLL, with sixteen METHOD_BUFFERED requests
+in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x80f):
 
 | Request | Input | Answer |
 |---|---|---|
@@ -12065,6 +12157,8 @@ in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x80d):
 | SET_PROFILE | GUID, flags, overwrite, XML | a Win32 error and a reason code |
 | DELETE_PROFILE | GUID, name | - |
 | SET_PROFILE_LIST | GUID, count, the names | - |
+| TRIAL | GUID, seconds, endpoint (IPv4, 0.0.0.0 the gateway), the profile's name (count, UTF-16) | a Win32 error (ERROR_INVALID_STATE while a trial is under way) |
+| TRIAL_STATUS | GUID | 32 bytes: state, id, seconds, ms since it began, probes, the join's reason, endpoint, whether there was a profile to go back to |
 
 The answers are wlanapi.h's structures themselves: none holds a pointer,
 so one layout serves a 32-bit caller and a 64-bit one, and the DLL only
@@ -12094,9 +12188,11 @@ come, else sleeps on the session's event until the earliest due tick or
 a change; a registration for no source drops the queue and lets WAIT go
 with STATUS_CANCELLED. So WLAN_NOTIFICATION_SOURCE_NONE and
 WlanCloseHandle end the thread and wait for it, and no callback runs
-after either returns, as Microsoft documents. A scan (SCAN) queues
-wlan_notification_acm_scan_complete for every session registered for
-ACM, due `SCAN_MS` (250 ms) later: the radio's dwell, which on the
+after either returns, as Microsoft documents. A scan (SCAN) runs over the simulated air (each access point's Beacon
+and its Probe Response to the station's wildcard Probe Request; "The
+simulated air"), keeps what was heard as the interface's BSS list, and
+queues wlan_notification_acm_scan_complete for every session registered
+for ACM, due `SCAN_MS` (250 ms) later: the radio's dwell, which on the
 measured laptop was about 6.4 s and in a simulation is only there so the
 notification arrives the way a real one does, on its own thread after
 WlanScan has returned.
@@ -12111,15 +12207,19 @@ an Intel adapter on WPA2-PSK; none of its names are in the script):
 | Phys | five: 802.11a (OFDM), b (HR-DSSS), g (ERP), n (HT), ac (VHT), each radio on in software and hardware |
 | Settings | autoconf and background scan on, BSS type any, operation mode extensible station, each set by user |
 | Connection | "gala-wpa2", profile "gala-wpa2", auto mode (autoconfig connects it when the store is loaded), HT phy (index 3), RSNA-PSK with CCMP, 144.4 Mb/s |
-| In range | "gala-wpa2" 2.4 GHz channel 6, -55 dBm, pass-phrase `gala-wpa2-passphrase`; "gala-wpa3" 5 GHz channel 36, WPA3-SAE (MFP required), -67 dBm, pass-phrase `gala-wpa3-passphrase`; "gala-open" channel 11, open, -74 dBm |
+| In range | "gala-wpa2" 2.4 GHz channel 6, -55 dBm, pass-phrase `gala-wpa2-passphrase`, gateway 192.168.2.1 with an uplink; "gala-wpa3" 5 GHz channel 36, WPA3-SAE (MFP required), -67 dBm, pass-phrase `gala-wpa3-passphrase`, gateway 192.168.3.1 with an uplink; "gala-open" channel 11, open, -74 dBm, gateway 192.168.4.1, isolated (a guest network that reaches nothing beyond its gateway) |
+| Station | MAC 02:67:61:6c:61:10; its address on a network the gateway's /24 .100 (DHCP over the air is not simulated) |
 | Profiles | "gala-wpa2" (WPA2PSK/AES, its pass-phrase, connection mode auto), an all-user profile stored on a fresh machine |
 
 The values follow Microsoft's definitions: the link and signal quality
 are 0 at -100 dBm and 100 at -50 dBm, linear between; the BSS list's
 frequencies are in kHz, its rate sets in 500 kb/s with 0x8000 on a
 basic rate, and each entry's IEs (SSID, Supported Rates, DS Parameter
-Set, and the RSN element of a secured network) come after all the
-entries, ulIeOffset counted from the entry's own start. The available
+Set, and the RSN element of a secured network: what the last scan heard
+in the AP's Probe Response, with its Beacon Interval and Capability
+Information) come after all the entries, ulIeOffset counted from the
+entry's own start. A network the last scan did not hear is in neither
+list. The available
 network list has each network with a saved profile once per profile
 (its name, WLAN_AVAILABLE_NETWORK_HAS_PROFILE, and CONNECTED on the
 connected one), then every network once more with no profile and neither
@@ -12144,38 +12244,105 @@ adapter cannot do); the discovery modes are a ledger row and
 ERROR_NOT_SUPPORTED in the DLL, _auto and _invalid
 ERROR_INVALID_PARAMETER. A BSS type other than infrastructure or any,
 or an SSID other than the profile's, is ERROR_INVALID_PARAMETER. The
-access point is the BSS in range with the profile's SSID and
-authentication (and, given desired BSSIDs, one of them); its check of
-the key decides the outcome before the call returns, and the
-notifications are queued in Microsoft's documented order:
-connection_start now, then at `CONNECT_MS` (100 ms) either
-connection_complete with WLAN_REASON_CODE_SUCCESS or
-connection_attempt_fail and connection_complete with the reason (no
-network: NETWORK_NOT_AVAILABLE; a wrong key: MSMSEC_PSK_MISMATCH_SUSPECTED;
-no key for a secured network: MSMSEC_UI_REQUEST_FAILURE). Each carries
+access point is the strongest BSS the last scan heard with the
+profile's SSID and authentication (and, given desired BSSIDs, one of
+them). The station joins it over the simulated air before the call
+returns (`start_attempt`; outside the locks, the profile's key opened
+into a `wpa::mlme::Credential`), and the notifications are queued in
+Microsoft's documented order: connection_start now, then, as far ahead
+as the exchange took on the air's virtual clock (a successful WPA2 join
+is a few milliseconds of frames; a wrong pass-phrase the AP's four
+resends of message 1 100 ms apart), either connection_complete with
+WLAN_REASON_CODE_SUCCESS or connection_attempt_fail and
+connection_complete with the reason. The reasons (wlanapi.h's values;
+which one Windows gives for each failure is not measured, the mapping
+is from the codes' documented names, `failure_reason`):
+
+| What failed | WLAN_REASON_CODE |
+|---|---|
+| no network in range | NETWORK_NOT_AVAILABLE (0x2800b) |
+| a secured profile with no key | MSMSEC_UI_REQUEST_FAILURE (0x48001) |
+| a key that is no pass-phrase or PSK | MSMSEC_KEY_FORMAT (0x48012) |
+| the network's RSNE asks for what the MLME cannot do | UNSUPPORTED_SECURITY_SET (0x30002) |
+| no Authentication, Association or SAE answer after the retries | ASSOCIATION_TIMEOUT (0x38003) |
+| authentication or association refused, a deauthentication during the join, MFP that cannot be agreed | ASSOCIATION_FAILURE (0x38002) |
+| SAE's confirm does not verify (a wrong password) | MSMSEC_PSK_MISMATCH_SUSPECTED (0x48014) |
+| SAE refused otherwise | PRE_SECURITY_FAILURE (0x38004) |
+| no message 1 of the 4-way handshake | MSMSEC_KEY_START_TIMEOUT (0x48004) |
+| message 2 not answered (the AP could not verify its MIC: a wrong pass-phrase) | MSMSEC_PSK_MISMATCH_SUSPECTED (0x48014) |
+| message 3's RSNE not the Beacon's; its second RSNE unusable; no GTK | MSMSEC_PR_IE_MATCHING (0x48009); MSMSEC_SEC_IE_MATCHING (0x4800a); MSMSEC_M3_MISSING_GRP_KEY (0x48008) |
+| message 3 refused otherwise | SECURITY_FAILURE (0x38006) |
+
+Each failure is a `wifi: association with "<ssid>" (<bssid>) failed:
+<the MLME's reason> (reason <code>: <what it means>)` line and an
+`assoc_failed` event (`events=net`). Each carries
 WLAN_CONNECTION_NOTIFICATION_DATA: the mode, the profile's name, the
 SSID, the BSS type, security, the reason. While connecting the
 interface is associating and has no connection; a failed attempt leaves
-it disconnected. A connect over a connection or an attempt ends it
-first: a pending attempt's notes are taken back from every queue
+it disconnected. The join is computed before the interface's previous
+connection is ended (the simulated APs are independent), then the
+connect over a connection or an attempt ends it: a pending attempt's notes are taken back from every queue
 (`Queue::cancel`) and it completes with USER_CANCELLED; a connection
 sends disconnecting then disconnected. DISCONNECT does the same (none is
 no error), and deleting the profile a connection was made with ends it
 with PROFILE_CHANGED_OR_DELETED.
 
-**The supplicant is not run here.** The simulated access point checks
-the key itself: the pass-phrase (or a 64-hex-digit PSK, against the
-script's PSK) compared in constant time. Running `kernel/wpa`'s 4-way
-handshake against a scripted authenticator in the kernel is not cheap:
-its hashes and AES are RustCrypto's, which pick AES-NI, SHA-NI and AVX2
-at run time, and the kernel never touches vector registers (a caller's
-are live during a system call, WORKFLOW "Vector state"); forcing the
-software paths is a `cfg` flag for every kernel target, not a feature.
-Where the supplicant runs (the kernel with those flags, or a user-mode
-service the device hands EAPOL frames to) is layer 3's decision; the
-seam is `Bss::check_key`, and the script's PSKs are checked against
-`kernel/wpa`'s PBKDF2 by a host test, so the handshake will find the
-same keys.
+**The simulated air** (`wlan/air.rs`, WF layer 3). The adapter is a
+radio: its station is `wpa::mlme::Station` and each scripted network a
+`wpa::ap::Ap` holding the network's pass-phrase ("The WPA2 supplicant"
+for both), and between them go real 802.11 frames through a FIFO with
+a virtual clock of its own, which jumps to the next deadline when
+nothing is in flight, so a retransmission timeout costs no real time
+and every exchange is deterministic. A join builds a fresh station and
+a fresh AP, runs SAE or open-system authentication, association and
+the 4-way handshake, and on success keeps both ends with their keys
+(`air::Assoc`) in the connection; nothing in a join holds a lock
+(PBKDF2 and SAE's P-256 arithmetic run on the caller's thread), and the
+state lock is taken only to install the outcome. Operations on an
+installed association are a few CCMP frames and are done under the
+lock: leaving (a Deauthentication, reason 3, protected under MFP, on
+every disconnect, replacement and deleted profile) and a probe. Behind
+each AP is its network: a gateway (`Bss::gateway`) that answers ICMP
+echo requests (RFC 792 in RFC 791) for itself and, on a network with an
+uplink, for any address beyond the network's /24; an isolated network's
+gateway answers only for itself. That is all the network there is:
+no DHCP, ARP or other station on the air. Every step is a `wlan:
+mlme:` or `wlan: ap` line (OBSERVABILITY "Wireless").
+
+The kernel's targets have no vector registers (WORKFLOW "Vector
+state"), and RustCrypto's SHA-1, SHA-2 and AES carry x86 backends
+(SHA-NI, SSE, AES-NI) that cannot even be compiled without SSE: for
+`x86_64-unknown-none` the hashes are built with their `force-soft`
+feature (kernel/Cargo.toml, target-specific, so the host and user
+builds keep theirs) and AES with `--cfg aes_force_soft`
+(.cargo/config.toml), leaving the portable code only. On
+`aarch64-unknown-none-softfloat` their ARMv8 backends are not built
+without their own `asm`/`aes_armv8` opt-ins. gala-um's hosted kernel
+and the web build keep the crates' defaults (their platforms save a
+program's vector state themselves). The script's PSKs are checked
+against `kernel/wpa`'s PBKDF2 by a host test.
+
+**Trial connections** (IOCTL_TRIAL; `gala wifi connect --trial`,
+ROADMAP WF "Changing the network from afar"). A change of network made
+over that network cuts the session that made it, so it can be a trial,
+which the kernel carries out by itself and which does not depend on the
+caller staying alive: TRIAL records the trial (the saved profile, the
+seconds, the endpoint, and the profile connected now, a temporary
+profile counting as none) and starts a kernel thread (`wlan-trial`)
+that connects the profile as CONNECT does and waits for its end, then
+sends an ICMP echo request to the endpoint (by default the network's
+gateway) over the association every 250 ms (`TRIAL_PROBE_MS`) until one
+is answered or the deadline, counted from the trial's start, passes.
+Answered: the trial is kept. Not answered, or the join failed: the
+previous profile is connected again (or, with none, the interface
+disconnected) and the trial is rolled back (state 3), or rolled back
+with the previous profile not connecting again (state 4). One trial at
+a time (another is ERROR_INVALID_STATE); the deadline is 1 to 600 s;
+TRIAL_STATUS answers the last one's state, which `gala wifi` polls.
+"Reachable" is, for now, an echo reply carried by the simulated air;
+on a real card it is the IP stack's. Each step is a `wifi: trial <n>:`
+line and a `trial` event; a pending trial is in the state dump and
+refuses a kernel handover (as an open session does).
 
 **Profiles.** A profile is the WLANProfile schema's XML, parsed by the
 kernel's own small UTF-16 XML reader (`wlan/xml.rs`: elements, text,
@@ -12223,15 +12390,16 @@ own descriptor, SYSTEM and Administrators only. With `persist` the
 registry is on C:, so profiles (and the machine key) survive a reboot
 (`wlan_persist`); the first open of the device after boot loads them,
 or, on a fresh machine (no interface key), stores the adapter's
-scripted ones. Then autoconfig connects the first profile in auto mode
-whose network is in range and takes its key.
+scripted ones. Then, after a first scan over the air, autoconfig
+joins the first profile in auto mode whose network was heard and that
+joins (each tried over the air in turn).
 
 Its users in gala itself are `gala wifi` and the taskbar's network icon
 and flyout, through this same DLL ("The taskbar's network icon").
 
-What WF's layer 3 (the MLME) and layer 4 (a card's driver) add is an
-`Adapter` whose records come from a radio rather than a script; the
-device, the DLL and the sessions stay. Left: the discovery connection
+What WF's layer 4 (a card's driver) adds is a radio under the same
+MLME in place of the simulated air's APs; the device, the DLL, the
+sessions and the station stay. Left: the discovery connection
 modes, per-user profiles' own store, an all-user profile's own security
 descriptor (strAllUserProfileSecurity is recorded, the store's
 descriptor kept), 802.1X profiles, WlanSetInterface and the
@@ -12243,11 +12411,13 @@ exported is a stub that records itself
 
 ### The WPA2 supplicant (`kernel/wpa`)
 
-ROADMAP WF layer 3's first part: the supplicant's side of WPA2-PSK as a
-crate of its own, `kernel/wpa`, as `afd_abi` and `wl_abi` are: `no_std`,
-no allocation, no `unsafe` (`forbid`), host-tested (`cargo test -p
-wpa`, part of `cargo xtask test`) and built for `x86_64-unknown-none` in
-CI, so the kernel or a user-mode service can take it. Written from IEEE
+ROADMAP WF layer 3: the supplicant's side of WPA2-PSK and SAE, the
+station's MLME and a small access point, as a crate of their own,
+`kernel/wpa`, as `afd_abi` and `wl_abi` are: `no_std`, no allocation,
+no `unsafe` (`forbid`), host-tested (`cargo test -p wpa`, part of
+`cargo xtask test`), linked by the kernel (the simulated air, "Wireless
+interfaces and wlanapi"; the hashes and AES built with their software
+backends only on the kernel's targets, as that section says). Written from IEEE
 802.11-2020 and the RFCs only (CLEAN_ROOM.md); SHA-1, SHA-256, HMAC and
 the AES block function are the RustCrypto crates bcrypt.dll links, P-256's
 field and group arithmetic the `p256` crate bcrypt.dll and schannel.dll
@@ -12413,6 +12583,78 @@ crate's own.
   `MAX_SYNC` (5). The PMK then runs the 4-way handshake under
   `Akm::Sae` (00-0F-AC:8: KDF-SHA256-384 for the PTK, an AES-128-CMAC
   MIC, Key Descriptor Version 0).
+- `frame`: 802.11's MAC frames (9.2 to 9.4) parsed and written without
+  allocation (`Writer` over a caller's buffer of `MAX_MPDU`): the MAC
+  header (Frame Control's fields, Address 4 only with To DS and From
+  DS, QoS Control in a QoS data frame, the HT Control a set Order bit
+  adds), the bodies of Beacon and Probe Response (timestamp, Beacon
+  Interval, Capability Information, elements), Probe Request,
+  Authentication (algorithm, transaction, status, then the algorithm's
+  fields), Association Request and Response, Deauthentication and
+  Disassociation (the reason code), the SA Query Action frame
+  (category 8, request or response, a 2-octet transaction identifier);
+  the elements walked one by one, an element running past the body
+  being the end of a malformed frame; the RSNE read into its fields
+  with 9.4.2.24.1's defaults for those left off; LLC/SNAP data bodies
+  (EAPOL 0x888E, IPv4 0x0800). The status codes (9.4.1.9) and reason
+  codes (9.4.1.7) used have names and texts for the log.
+- `link`: a CCMP-128 key in use on a link (`CcmpKey`: the TK, its Key
+  ID, the next transmit PN, the receive replay counters), protecting
+  and unprotecting whole frames; the TK wiped on drop.
+- `mlme`: the station (`Station`, sans-IO: frames in through
+  `receive`, time through `tick` in milliseconds of the caller's
+  clock, everything out through an `Out`: frames, `Event`s, random
+  octets). Scanning: a Probe Request (wildcard or an SSID) and each
+  Beacon or Probe Response read into a `Bss` (BSSID, SSID, channel from
+  the DS Parameter Set, capability, interval, the RSNE, the elements as
+  heard, up to 256 octets) whose `security()` is open, PSK, SAE or
+  unsupported. A join (`join(bss, credential)`): Authentication, open
+  system or SAE (12.4.8.6 through `Sae`, the password element by
+  hunting-and-pecking; an AP's status other than success, an
+  anti-clogging token or the H2E commit refuses it with that status
+  code); the Association Request with the station's RSNE (CCMP-128,
+  the AP's AKM, MFPC set and MFPR clear: an AP that requires MFP is
+  served by the capability, `mfp::negotiate` deciding); the
+  Association Response (its status refuses it; the AID kept); the 4-way
+  handshake through `Supplicant` in EAPOL-Key data frames, message 1
+  answered again when the AP resends it; the PTK, GTK and, with MFP,
+  the IGTK installed; then connected. Each wait has a deadline:
+  Authentication and Association tried `RETRIES` (3) times
+  `RESPONSE_MS` (200 ms) apart, SAE retransmitted through
+  `Sae::retransmit`, the handshake begun and finished within
+  `HANDSHAKE_MS` (2 s): message 2 sent and nothing after it is
+  `PskMismatchSuspected`, the AP's verdict on its MIC being the only
+  one a station gets. Connected: data frames both ways under CCMP (an
+  unprotected or replayed one dropped), group rekeys through the group
+  key handshake, Deauthentication and Disassociation sent (protected
+  under MFP) and taken with their reason codes. Once MFP is in use an
+  individually addressed robust management frame is taken only under
+  CCMP and a group-addressed one only with a valid MMIE under the IGTK
+  (`bip::verify_checked`); any other is dropped and counted
+  (`Dropped`). An unprotected Deauthentication or Disassociation from
+  the AP starts the SA Query procedure (11.13): a protected SA Query
+  Request, whose protected Response within `SA_QUERY_MS` (1 s) keeps
+  the association; without one the station takes the association as
+  gone. The station answers the AP's SA Query Requests. Every way a
+  join ends other than connected is a `Failure` with `reason()`.
+- `ap`: a small access point (`Ap`, sans-IO like the station, `ApOut`):
+  Beacons and Probe Responses with SSID, Supported Rates, DS Parameter
+  Set and the RSNE (CCMP-128, AKM PSK, or SAE with MFPC and MFPR);
+  open-system authentication, or SAE as the AP with the crate's own
+  `Sae` (on the peer's commit, its own commit and confirm; then the
+  peer's confirm checked); an Association Request's RSNE checked
+  (status 40 to 43 for an element, a group or pairwise cipher or an AKM
+  it cannot serve, 31 for a robust management frame policy violation);
+  the authenticator's 4-way handshake (message 1, message 2's MIC
+  checked, message 3 with its RSNE and the GTK and IGTK wrapped under
+  the KEK, message 4) and group key handshake; message 2 with a bad MIC
+  dropped and message 1 resent `RETRIES` (4) times `RESEND_MS` (100 ms)
+  apart, then the station deauthenticated with reason 15, as 12.7.6.6
+  leaves to the authenticator; CCMP data both ways; deauthentication
+  (protected, or BIP for a group-addressed one, under MFP); SA Query
+  answered. One station at a time (another's authentication is
+  refused with status 17). The PSK is computed at the first
+  association (a scan costs no PBKDF2).
 
 Invariants: nothing panics on a peer's bytes; a refused frame changes
 no state (the local replay counter moves only once a MIC verified and
@@ -12461,10 +12703,12 @@ to keyseed are not there, nor password identifiers sent in the commit,
 though PT takes one), the station's side only, and the transition mode
 (choosing SAE or PSK from the RSNE) is the caller's; PMF is
 BIP-CMAC-128 only (no BIP-CMAC-256, BIP-GMAC-128 or BIP-GMAC-256, so no
-IGTK but 16 octets), with no beacon protection (BIGTK), no SA Query
-procedure and no Operating Channel Validation; dropping an unprotected
-robust management frame once MFP is in use, and choosing CCMP or BIP
-for a frame, is the caller's (there is no MLME yet); action categories
+IGTK but 16 octets), with no beacon protection (BIGTK) and no
+Operating Channel Validation; the MLME has no roaming, Reassociation,
+power save, fragmentation, HT/VHT capabilities or rates beyond the
+basic set, and does not retransmit its own SA Query Request (one
+request, one deadline); the AP serves one station and does not start
+SA Query itself; action categories
 after VHT (21: S1G, CDMG, CMMG, GLK and later) are taken as not
 robust; the GTK and the IGTK are each compared with the last one
 installed only, not one per Key ID; a
@@ -12942,7 +13186,13 @@ pointer where it says.
   NID_INTEGRATED_TOUCH and NID_MULTI_INPUT where there is one (0 for
   both without), and GetPointerDevices lists one touch device
   (POINTER_DEVICE_TYPE_TOUCH, its contacts, the monitor), all from
-  GalaPointerDevices (0x7f75).
+  GalaPointerDevices (0x7f75). The virtio-input devices are found at
+  boot (`input::discover`, before `nt::init`), not by the input thread,
+  which starts only when the desktop first takes the screen: a program
+  that asks for the touch screens before that sees them, as a device
+  present at boot is on Windows. The thread takes them over and says
+  `input: virtio events read at` itself, after the PS/2 line, because
+  xtask paces a screen check's input on the last counters line.
 - **Limits**: no pen, no touchpad (precision touchpads are another
   collection), no gestures (WM_GESTURE) and no press-and-hold right
   click; the mouse never comes as WM_POINTER (EnableMouseInPointer(TRUE)
@@ -13366,10 +13616,12 @@ log text; lx_abi's `fresh_serial` against serial_test's transcript.
 
 ## Sound
 
-ROADMAP SND step 1: a sound card's playback and capture streams, a
-program reaching them through gala's own `GalaSound` service. The
-Windows audio APIs (WASAPI's mmdevapi and audioses, then winmm's
-waveOut and DirectSound) are step 2 and later, built on this service;
+ROADMAP SND: a sound card's playback and capture streams (step 1), a
+program reaching them through gala's own `GalaSound` service, and
+WASAPI over it (step 2): gala's `mmdevapi.dll` lists the endpoints,
+`audioses.dll` gives shared-mode audio clients, and the kernel mixes
+every program's stream on an endpoint onto its one device stream
+("The shared mode"). winmm's waveOut and DirectSound are later steps;
 until then winmm reports no audio devices ("Other DLLs").
 
 **The device.** virtio 1.2's sound device (device type 25, modern PCI
@@ -13454,6 +13706,11 @@ comment is the record layouts' reference; ntrt's `gala_sound`):
 | 2 WRITE / 3 READ | frames into or out of the stream's ring, at most 64 KiB a call, as many as fit; the bytes moved |
 | 4 START / 5 STOP | the stream starts or stops |
 | 6 POSITION | an 88-byte record: state, the program's and the device's frames, queued, room, the first underrun, overruns, lost frames, underruns, latency, period and buffer sizes, I/O errors |
+| 7 MIX_FORMAT | Argument an endpoint: a 24-byte record of its mix (rate, channels, the device's sample bits and float, whether the mix runs, the period in frames and the periods) |
+| 8 SHARE | a 48-byte record (endpoint, buffer in mix frames, event-driven and converted flags, the program's own rate, channels, bits and float, for the log and the dump) -> a client stream handle on the endpoint's mix |
+| 9 RESET | a stopped client's ring emptied and its counts back to 0 |
+| 10 VOLUME | Argument a client's gain in Q16 (65536 is unity, 0 mute) |
+| 11 EVENT | Argument an event handle: set each mix period for the client |
 
 A stream is a handle to `ObjectBody::SoundStream` (`nt::sound::File`,
 type name File); closing its last handle stops and releases the device
@@ -13468,8 +13725,14 @@ STATUS_INVALID_DEVICE_REQUEST (a READ from playback, a WRITE to
 capture), STATUS_IO_DEVICE_ERROR (the device answered with an error or
 went away), STATUS_INVALID_PARAMETER (an unknown operation, with a
 ledger row). The service is gala's, not Windows': only gala's own
-code calls it (sound_test today, the audio DLLs of step 2 through
-gala's ntdll); on Windows its number reaches win32k's table.
+code calls it (sound_test through ntrt, the audio DLLs through gala's
+ntdll, which exports `GalaSound`, as WOW64's table carries it); on
+Windows its number reaches win32k's table. WRITE, READ, START, STOP
+and POSITION work on both kinds of handle (a client's POSITION counts
+the mixer's frames as the device's); RESET, VOLUME and EVENT only on a
+client's (a raw stream's is STATUS_INVALID_DEVICE_REQUEST). A raw OPEN
+of an endpoint whose mix runs is STATUS_DEVICE_BUSY, as Windows'
+exclusive mode is refused while the shared engine has the device.
 
 Why a copy and not a shared mapping: a WRITE copies at most a buffer
 (80 ms of 48 kHz stereo 16-bit is 15 KiB) per period, and WASAPI's
@@ -13478,6 +13741,85 @@ DLL's, which a WRITE then hands over; the ring stays the kernel's, so
 the device's messages never point into memory a program can unmap. A
 mapping of the ring into the process is step 2's to add if the copy
 shows in a measurement.
+
+**The shared mode (the mixer).** WASAPI's shared mode has every program
+play into the engine, which mixes them onto the device; on gala the
+kernel is the engine (`kernel/src/sound/mix.rs`, `IrqMutex`
+`sound.mix`, always taken before `sound.dev` and released after it).
+An endpoint's mix is opened by its first client (SHARE): one device
+stream at the mix format, chosen from what the device offers (48 kHz,
+else 44.1 kHz, else its highest rate; 2 channels within its range;
+16-bit, else 32, 24, float, 8), periods of 10 ms (`rate / 100`
+frames, smaller if over 8192 bytes) and 8 of them, owned by pid 0.
+Each client has a ring of its own (its buffer, in mix frames) holding
+the mix's samples as 32-bit integers at full scale; the `sound` thread,
+for each period the device has room for, sums every running client's
+next period (in 64 bits, each scaled by its Q16 gain), converts the sum
+to the device's format with rounding and saturation and hands it to the
+device stream; a capture mix's periods go the other way, into every
+running client's ring (a full ring drops: an overrun). Every client
+that has started has its event set each mix period (Windows keeps
+signalling after Stop). The device stream starts with the first
+client's Start, its buffer filled with mixed periods first (the
+starting client's frames among them, so its sound begins with the
+device's); it runs, silence when no client plays, until the last
+client closes: then a playback mix drains (the thread closes the device
+stream once it played what it holds) and a capture mix closes at once.
+The end of a run waits for draining mixes (`sound::settle`, bounded
+by twice the audio held and a period, with a warning past it), so a
+drain's close is part of the run and not a race with the end-of-boot
+lines: a program that closes its stream and exits would otherwise have
+its last 80 ms cut off and its `sound mix close` event lost.
+A client's position is what the mixer took from it (or gave it): what
+Windows' shared streams report as written frames less the padding. A
+client starting while the mix runs is heard a device buffer (80 ms)
+later, the engine's latency.
+
+Why the kernel and not a user-mode audio service (Windows' audiodg):
+the kernel already owns the device stream, its periods and the events
+programs wait on, so the mix is one more loop in the `sound` thread
+with no process, no IPC and no second copy of each period; a period
+of every client is mixed under one lock, so clients cannot drift
+apart. The kernel is soft-float, so the mixer is integer only: float
+samples are converted in user mode (`gala_audio`, below) to the mix's
+integers, x * 2^31, exact for every 16-bit value, and the device's
+16-bit output takes `(sum + 0x8000) >> 16`, so one client at unit gain
+plays sample for sample what it wrote and two clients' sum is exact
+unless it clips (what `audio_test` and `audio_mix` check).
+
+**WASAPI (`mmdevapi.dll`, `audioses.dll`).** gala's own, in `user/`,
+sharing `user/audio_common.rs` (ledger, COM helpers, GalaSound) and
+the host-tested `user/gala_audio` (WAVEFORMATEX and
+WAVEFORMATEXTENSIBLE parsing, the mix format, sample conversion,
+channel mapping, linear-interpolation resampling). `mmdevapi.dll`
+serves the class MMDeviceEnumerator (registered as
+`%SystemRoot%\System32\mmdevapi.dll`, 64-bit only): one enumerator per
+process (as Windows'), EnumAudioEndpoints, GetDefaultAudioEndpoint
+(the first endpoint of the flow; E_NOTFOUND without one, as Windows
+answers), GetDevice, notification clients kept but never called (a
+ledger row: devices do not come and go yet). Each GalaSound endpoint is
+an IMMDevice (and IMMEndpoint) with id `{0.0.<0 render|1
+capture>.00000000}.{9a1a5000-0000-4000-8000-0000000000NN}`, active, and
+a read-only property store: the friendly name ("Speakers (Virtio
+Sound)", "Microphone (Virtio Sound)"), description, interface name,
+form factor, speaker mask, GUID and PKEY_AudioEngine_DeviceFormat.
+Activate gives IAudioClient, 2 or 3 from `audioses.dll`
+(`GalaAudioClientCreate`). `audioses.dll`'s client follows Microsoft's
+documentation and Wine's conformance tests (which run on Windows) in
+its order and error rules: GetMixFormat is float
+WAVEFORMATEXTENSIBLE at the mix's rate and channels; Initialize in
+shared mode takes any PCM or float format at that rate and channel
+count, and another rate or channel count with AUTOCONVERTPCM (else
+AUDCLNT_E_UNSUPPORTED_FORMAT); the buffer is MulDiv(duration, rate,
+10^7) frames, at least two periods; event driven or timer driven;
+GetDevicePeriod both the mix's period. A release of the render buffer
+is converted to the mix's samples and written to the client's ring
+(AUDCLNT_BUFFERFLAGS_SILENT writes silence); a capture packet is a mix
+period read and converted, the first after Initialize and the first
+after an overrun flagged DATA_DISCONTINUITY. IAudioClock's frequency
+is the stream's bytes per second, its position the mixer's frames
+(in the stream's rate). ISimpleAudioVolume is the client's gain in the
+mix (mute is gain 0).
 
 **Device reset.** When the device sets NEEDS_RESET or a control request
 times out, the next poll resets it and sets it up again: every open
@@ -13494,12 +13836,22 @@ stream across (the ring's frames and position, the stream set up again
 and started by the new kernel) is left for when a program that plays
 through a handover needs it.
 
-**Limits.** One device (the first virtio sound function). One program
-per device stream: mixing several onto one stream is WASAPI shared
-mode's job, step 2. No interrupt: a 2 ms poll while a stream is open.
-Jacks and channel maps are read and logged, not used (QEMU has none by
-default). The period at most 8192 bytes, 2 to 16 periods. No volume,
-no format conversion: the device's own rates and formats only.
+**Limits.** One device (the first virtio sound function). A raw
+GalaSound stream (sound_test) has its device stream to itself; WASAPI's
+clients share one through the mixer, at most 32 clients. No interrupt:
+a 2 ms poll while a stream is open. Jacks and channel maps are read
+and logged, not used (QEMU has none by default). The period at most
+8192 bytes, 2 to 16 periods. The mix's period is fixed at 10 ms and
+its latency at a device buffer (80 ms); IAudioClient3's smaller
+periods are not offered. WASAPI: shared mode only (exclusive mode is
+AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED with a ledger row), no loopback
+capture, no audio sessions (IAudioSessionControl, IAudioStreamVolume,
+IChannelAudioVolume, IAudioClockAdjustment are E_NOINTERFACE with a
+ledger row; ISimpleAudioVolume is the stream's own, where Windows'
+is the session's), no endpoint notifications, the 64-bit DLLs only
+(no SysWOW64 build yet). Rate conversion is linear interpolation (good
+enough for a program that asked for AUTOCONVERTPCM; not Windows'
+filter).
 
 **Observability.** `events=sound`: `sound open` (stream, direction,
 pid, format, periods), `sound start`, `sound stop` (with the device's
@@ -13511,7 +13863,19 @@ total at the end of a boot (`sound: virtio-sound: N commands, N errors,
 N resets, N periods played, N captured, N underruns, N overruns`). The
 state dump's `statedump: sound:` lines give the device's counts and
 last error, and each open stream with its process, state, format,
-positions, queue and counts.
+positions, queue and counts. The mixer: `sound mix open` and `sound
+mix close` (drained or not), `sound client open` (its process, the
+program's format, event driven or not, converted or not, buffer and
+period, how many clients), `sound client start`, `sound client stop`,
+`sound client close` (each with the clients and how many run), `sound
+client underrun` (a running client that had nothing for a period:
+late, or done), `sound client overrun`; `sound: mix on stream ...` and
+`sound: client N (pid P) on stream ...` lines at setup, a `sound:
+mixer:` total at the end of a boot, and in the dump a line for the
+mixer, each mix and each client (process, endpoint, state, the
+program's format, buffer, gain, frames, underruns, overruns). The DLLs
+write ledger rows for what they do not serve (an interface asked for,
+exclusive mode, loopback, notifications).
 
 **Tests.** Host: the wire layouts against the specification's sizes and
 offsets, the format and rate tables, negotiation, the ring's
@@ -13525,6 +13889,17 @@ with the 1 kHz tone sample for sample, the zero crossings giving the
 frequency, and accepts only silence around it), `sound_capture` (the
 `none` audiodev, whose input is silence: the wav audiodev has no input
 and QEMU cannot open its capture voice), `sound_none` (no device).
+The mixer's host tests (`mix.rs`): the mix format's choice, one client
+exact, two summed, gain, clipping, underrun and overrun counting,
+start and stop, capture to every client; `gala_audio`'s: format
+parsing, float and PCM round trips, channel maps and resampling.
+WASAPI's (`user/audio_test`, through COM): `audio_test` (a muted
+converted stream, then the tone in float through the mixer, the WAV
+file checked as sound_test's), `audio_mix` (two processes at once, a
+1 kHz and a 500 Hz tone at half amplitude: `sound::check_mix` finds
+where each starts and wants the file to be their sum sample for
+sample, overlapping half a second at least), `audio_capture`,
+`audio_none` (E_NOTFOUND).
 
 ## Disk
 
@@ -15060,7 +15435,12 @@ profile XML, the message; host tests). Test: `wifi_test` (scenarios
   WLANProfile saved first with WlanSetProfile, then WlanConnect and the
   wait for its connection_complete; a profile it saved for a connection
   that failed is deleted again, as Windows keeps none for a network it
-  could not join), `disconnect` (no error when nothing is connected),
+  could not join; with `--trial <seconds> [--endpoint <ipv4>]`,
+  GalaWlanTrialConnect in place of WlanConnect, then
+  GalaWlanTrialStatus every 250 ms until the kernel's trial ends: a
+  line per unanswered probe and the outcome, exit 0 kept and 4 rolled
+  back, a profile it saved deleted again on a rollback; "Trial
+  connections"), `disconnect` (no error when nothing is connected),
   `forget` (WlanDeleteProfile of the profile named, exactly or the one
   matching without case). The password from `--password-stdin` (the
   first line), `--password` (with a warning that other processes can
@@ -15070,8 +15450,9 @@ profile XML, the message; host tests). Test: `wifi_test` (scenarios
   `error 127 (ERROR_PROC_NOT_FOUND): wlanapi.dll has no <name>`. Exit
   codes: no adapter or no such network or profile 2, usage 1 (a
   secured network with no password, a password of the wrong length, two
-  password options), a failed connection 4 with Microsoft's reason in
-  words.
+  password options, a trial of no seconds or more than 600, an
+  endpoint that is no IPv4 address or without a trial), a failed
+  connection 4 with Microsoft's reason in words.
 - **Observability**: every `gala wifi` action tells the kernel its
   outcome (WifiNote, 19): `wifi: <action>: <outcome> (pid N[, error
   E][, reason 0xR])` and a `net` event `wifi`; the shell logs `desktop:
@@ -19581,6 +19962,27 @@ over a surface of one, the path Word takes instead).
   object; GetSourceGeometries fills the slots asked for, each source with
   a reference added, and zeroes the slots past the sources (all measured,
   `d2d1_test`).
+- **Combining two geometries** (CombineWithGeometry): both boundaries are
+  flattened, the second through the transform given, and read under one
+  fill rule. A union is the two wound the same way under the winding rule
+  and an xor is the two under the alternate rule, so neither needs
+  cutting -- an xor of two crossing shapes comes back as two figures,
+  which is what Windows answers. An intersection and an exclusion are cut
+  where the boundaries cross: every crossing is computed once and written
+  into both of them, so the two sides hold the same point and the kept
+  pieces chain back into closed figures on equality, needing no tolerance
+  of their own. A boundary nothing crosses is kept or dropped whole, by
+  where the midpoint of its first step falls, which is how a rectangle
+  with a rounded rectangle inside it excluded comes back as the rectangle
+  with the rounded one reversed inside it: a hole, 2660.02 of the
+  rectangle's 5000 still filled and the middle of it outside the fill
+  (all measured, `d2d1_test`). A mode past exclude is E_INVALIDARG; a
+  null other geometry and a null sink each fault inside Windows' own
+  Direct2D, so neither is asked of gala. Two limits name themselves
+  instead of answering wrongly: a crossing exactly at a vertex, or along
+  a collinear overlap, is not cut, and a chain that cannot be closed
+  leaves `ID2D1Geometry::CombineWithGeometry(not chained)` in the ledger
+  -- with the mode and both shapes' kinds -- and answers E_NOTIMPL.
 - **ComputeArea is the area a fill would cover**, so the fill mode governs
   it and summing the figures' own areas is not it: concentric figures
   wound the same way leave a hole under alternate but not under winding,
