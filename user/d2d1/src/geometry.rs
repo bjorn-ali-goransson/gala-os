@@ -734,15 +734,102 @@ extern "system" fn geo_Tessellate(
     not_implemented(b"ID2D1Geometry::Tessellate")
 }
 
+/// A shape's kind as a ledger detail: which shapes a program wants
+/// combined decides what a combination would have to do, and two
+/// rectangles are not two paths.
+fn kind_code(shape: &Shape) -> u64 {
+    match shape {
+        Shape::Rect(_) => 1,
+        Shape::Rounded(..) => 2,
+        Shape::Ellipse(..) => 3,
+        Shape::Path(_) => 4,
+        Shape::Group(_) => 5,
+    }
+}
+
+/// A simplified geometry sink's slots (ID2D1SimplifiedGeometrySink).
+const SINK_SET_FILL_MODE: usize = 3;
+const SINK_BEGIN_FIGURE: usize = 5;
+const SINK_ADD_LINES: usize = 6;
+const SINK_END_FIGURE: usize = 8;
+
+/// Writes closed figures to someone else's sink: the result of a
+/// combination, which the caller opened a path geometry for.
+fn to_sink(sink: Obj, c: &crate::combine::Combined) {
+    // SAFETY: the caller's sink, whose vtable has these slots (every
+    // geometry sink is a simplified one).
+    unsafe {
+        let fill: extern "system" fn(Obj, u32) = slot(sink, SINK_SET_FILL_MODE);
+        fill(sink, u32::from(c.winding));
+        let begin: extern "system" fn(Obj, Point, u32) = slot(sink, SINK_BEGIN_FIGURE);
+        let lines: extern "system" fn(Obj, *const Point, u32) = slot(sink, SINK_ADD_LINES);
+        let end: extern "system" fn(Obj, u32) = slot(sink, SINK_END_FIGURE);
+        for poly in &c.polys {
+            if poly.len() < 3 {
+                continue;
+            }
+            begin(sink, poly[0], 0); // filled
+            lines(sink, poly[1..].as_ptr(), (poly.len() - 1) as u32);
+            end(sink, 1); // closed
+        }
+    }
+}
+
+/// A method of an object someone else owns.
+///
+/// # Safety
+/// `o` points at an object whose vtable has `i` with this signature.
+unsafe fn slot<F>(o: Obj, i: usize) -> F {
+    // SAFETY: the caller's object and slot; a vtable pointer first, and
+    // function pointers after it.
+    unsafe {
+        let vtbl = *(o as *const *const *const ());
+        core::mem::transmute_copy(&*vtbl.add(i))
+    }
+}
+
 extern "system" fn geo_CombineWithGeometry(
-    _this: Obj,
-    _other: Obj,
-    _mode: u32,
-    _m: *const Matrix,
+    this: Obj,
+    other: Obj,
+    mode: u32,
+    m: *const Matrix,
     _tolerance: f32,
-    _sink: Obj,
+    sink: Obj,
 ) -> HResult {
-    not_implemented(b"ID2D1Geometry::CombineWithGeometry")
+    // The row says which combination of which shapes (detail: the mode
+    // in the low byte -- union 0, intersect 1, xor 2, exclude 3 -- then
+    // this geometry's kind and the other's): a row that says only that
+    // the method is missing does not say what the program wanted, and
+    // Excel stops on it.
+    if mode > crate::combine::EXCLUDE {
+        return E_INVALIDARG;
+    }
+    let m = matrix_or_identity(m);
+    let done = with_path(this, |a| with_path(other, |b| crate::combine::combine(a, b, &m, mode)));
+    match done {
+        Ok(Ok(Some(c))) => {
+            to_sink(sink, &c);
+            S_OK
+        }
+        // Two boundaries whose crossings could not be chained into
+        // closed figures, or no memory for them: the row says which
+        // combination of which shapes it was (the mode in the low byte
+        // -- union 0, intersect 1, xor 2, exclude 3 -- then this
+        // geometry's kind and the other's), so a program that stops
+        // here says what it wanted.
+        Ok(Ok(None)) => {
+            let detail = u64::from(mode)
+                | (kind_code(&geo(this).shape) << 8)
+                | (kind_code(&geo(other).shape) << 16);
+            crate::record_kind(
+                b"ID2D1Geometry::CombineWithGeometry(not chained)",
+                crate::LEDGER_NOT_IMPLEMENTED,
+                detail,
+            );
+            crate::E_NOTIMPL
+        }
+        Ok(Err(e)) | Err(e) => e,
+    }
 }
 
 extern "system" fn geo_Outline(
@@ -1434,18 +1521,18 @@ pub(crate) mod traced {
     }
     /// ID2D1Geometry::CombineWithGeometry, traced.
     pub(super) extern "system" fn geo_CombineWithGeometry(
-        _this: Obj,
-        _other: Obj,
-        _mode: u32,
-        _m: *const Matrix,
+        this: Obj,
+        other: Obj,
+        mode: u32,
+        m: *const Matrix,
         _tolerance: f32,
-        _sink: Obj,
+        sink: Obj,
     ) -> HResult {
         crate::traced!(
             b"ID2D1Geometry::CombineWithGeometry",
-            [_this, _other, _mode, _m, _tolerance, _sink]
+            [this, other, mode, m, _tolerance, sink]
         );
-        let answer = super::geo_CombineWithGeometry(_this, _other, _mode, _m, _tolerance, _sink);
+        let answer = super::geo_CombineWithGeometry(this, other, mode, m, _tolerance, sink);
         crate::answered_status!(b"ID2D1Geometry::CombineWithGeometry", answer);
         answer
     }
