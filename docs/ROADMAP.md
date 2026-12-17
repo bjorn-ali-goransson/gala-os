@@ -194,6 +194,7 @@ has a section under "Open items".
 | PT | Portability seams for a second architecture | in progress | the kernel's seam done (`arch`'s interface, the per-architecture ABIs `nt::abi`/`lx::machine`, an aarch64 stub CI checks); gala's DLLs built for ARM64 in CI (stubs where the port is needed); ntrt and the test programs with AR; the ARM64 port itself is in "Later" |
 | HS | Hygiene sweeps | parked | first sweep and its four leftovers done; no further sweeps until gala runs live (the owner) |
 | PS | Performance sweeps | later | wanted, not scheduled (the owner); reads of existing code for one class of performance defect at a time, each finding measured before it is fixed; beside item 12's profile against Windows |
+| KD | A smaller kernel: what moves to user mode | planned | a test for what belongs in the kernel, and the moves in order: a user-mode services host first, then the network's configuration (the Wi-Fi supplicant and MLME, profiles, DHCP), the shell's chrome and the Wayland server, the x64 translator, kiosk policy and gap-report formatting |
 
 ### NT core services (done, by test)
 
@@ -266,7 +267,7 @@ has a section under "Open items".
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`); next device interrupts, hubs, storage |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
-| RB | A robot on gala: the hotel ombudsman | planned | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; the items below, in this order: SER, SND's capture, USB's touch, KI, WF's real card |
+| RB | A robot on gala: the hotel ombudsman | in progress | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; done: SER's COM ports, SND's playback and capture with WASAPI, USB's touch screens, KI; next: WF's real card (DR's driver host), FL's fleet over `gala mcp`, then trying it all on the robot's hardware |
 | SER | Serial ports: COM ports and USB serial adapters | in progress (steps 1 to 4: Windows' serial API over a 16550 (`\\.\COM2`, interrupt driven) and over USB adapters, CDC-ACM and FTDI FT232, each a COM port from COM3 that comes and goes as it is plugged in and out, listed in SERIALCOMM and as a Ports-class device with a COMPORT interface for SetupAPI, with its settings, timeouts, modem lines, XON/XOFF flow control, events and overlapped requests that pend; the same ports for Linux programs as `/dev/ttyS1`, `/dev/ttyUSB<n>`, `/dev/ttyACM<n>` with termios, IXON and IXOFF: `serial_test`, `usb_serial`, `lx_serial`, `lx_usb_serial`; next the CP210x from AN571) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
 | KI | Kiosk mode: one application, full screen | done (follow-ups listed) | `gala kiosk`: the program full screen with no taskbar or start menu and the system's key combinations held back, restarted with a back-off when it ends, ended by a watchdog when it stops taking its input, left only by an administrator (`gala kiosk off`); scenarios `kiosk`, `kiosk_watchdog`; ARCHITECTURE "Kiosk mode". Follow-ups in the section |
 | FL | A fleet of machines managed from afar | planned | authenticated remote actions (`gala mcp`'s tools that change things), Wi-Fi changed from afar with a rollback, updates and health across many machines |
@@ -616,6 +617,67 @@ in brackets):
 
 **Done when**: each class has had one sweep, its findings fixed or
 recorded, and its checklist kept in WORKFLOW for new code.
+
+### KD. A smaller kernel: what moves to user mode
+
+**Goal** (the owner): the kernel as small as possible, but not
+smaller. Code is in the kernel when it does one of four things:
+1. it enforces isolation: objects, handles, tokens and access checks,
+   memory and sections, the scheduler and waits, input routed to the
+   right window;
+2. it owns hardware: drivers with DMA and interrupts;
+3. it is on a per-packet or per-frame hot path;
+4. it must work when user mode is broken: crash capture, the ledger's
+   counters, the trust chain.
+
+Everything else (policy, user interface, the parsing of rich formats,
+protocols Windows and Linux run in user mode) is a candidate to move
+out. A move keeps the behaviour, the tests and the observability, and
+leaves the kernel the narrowest call the user-mode side needs.
+
+**Stays** (moving these would make the kernel smaller than possible):
+the object manager, handles, tokens, access checks, memory, scheduler,
+system-call tables and WOW64's syscall layer; the registry and its
+views (Windows' configuration manager is in its kernel too); the TCP/IP
+stack and AFD; the file systems and persistence; the drivers (serial,
+USB, sound, display); the Linux personality (lxcore.sys' place on
+Windows); console sessions' buffers (conhost.exe draws them, as
+condrv.sys and conhost.exe split them on Windows); the diagnostic hooks
+(`stack_at`, import tracing, ETW sessions, window pictures: off by
+default, and they need the kernel's view); crash capture; the chain of
+trust. The sound mixer stays while it is integer summing
+(ARCHITECTURE "Sound" says why); it is looked at again if effects or
+per-application sessions come.
+
+**Next** (in this order, each test first, each its own PR):
+1. A user-mode services host: services.exe and svchost-style hosts
+   started at boot, restarted when they fail, and the service control
+   manager moved out of the kernel (`nt/scm*.rs`; ARCHITECTURE "The
+   service control manager" calls the kernel's SCM temporary). Every
+   move below needs it.
+2. The network's configuration as services: the Wi-Fi supplicant and
+   MLME (`kernel/wpa`, `nt/wlan`), the WLAN profiles' XML and store,
+   the trial connect's rollback (a boot-started service survives
+   `gala.exe` and an SSH session dying as the kernel thread does), and
+   the DHCP client. The per-frame path (CCMP) stays below user mode,
+   and a real card does it in hardware. The kernel then needs no
+   software SHA or AES (the `force-soft` settings go), nor SSE.
+3. A shell process (shasha.exe): the taskbar, start menu, tray, the
+   network flyout, the consent prompt's drawing (on a desktop only it
+   gets input, as Windows' secure desktop), wallpaper and text
+   rendering, and the Wayland server, which parses untrusted clients'
+   messages. The window manager, input routing and composition stay.
+4. The x64 to ARM64 translator in the program's own process, as
+   Windows' does it (`kernel/x64jit`); the kernel keeps the code
+   cache's memory (write or execute, never both).
+5. Kiosk mode's restart policy (`nt/kiosk.rs`: the back-off and the
+   watchdog; system keys stay held back by the kernel) and gap
+   reports' formatting and redaction (`nt/gapreport.rs`,
+   `nt/redact.rs`; the ledger's counting stays).
+
+**Done when**: each step's code is out of `kernel/`, its scenarios pass
+unchanged, a crash of the user-mode side is restarted and visible in
+the event stream, and ARCHITECTURE's sections say where each piece runs.
 
 ### S4. SMP, the rest
 
@@ -9997,11 +10059,16 @@ adapters plugged in and out), a network with DHCP, Wi-Fi's Windows
 APIs, `gala wifi` and the taskbar's flyout over a simulated adapter (no
 real card yet), SSH, `gala mcp` (the tools that read), unattended
 installs, ARM64 in QEMU, and Windows and Linux programs (Python, .NET,
-Java, Go) for the robot's own application, COM ports, sound's first
-step, a kiosk mode and touch screens (USB HID digitizers, host-tested;
-the desktop's touch path booted on QEMU's virtio one). What it lacks:
-a real Wi-Fi card, a camera, fleet management, and the touch screen
-tried on the robot's own hardware.
+Java, Go) for the robot's own application, COM ports, sound (playback
+and capture, WASAPI in shared mode with the kernel mixing), a kiosk
+mode, touch screens (USB HID digitizers, host-tested; the desktop's
+touch path booted on QEMU's virtio one), 802.11 association over a
+simulated radio with WPA2 and WPA3, `gala wifi connect --trial` (the
+previous network back by itself when the new one does not reach its
+endpoint), and `gala console attach` (a window for the robot's
+application started without one). What it lacks: a real Wi-Fi card (WF
+layer 4, through DR's driver host), a camera, fleet management, and
+all of it tried on the robot's own hardware.
 
 **The shape**: motion is a microcontroller's job, as in most robots:
 a servo controller or a microcontroller board (RP2040, ESP32, an
@@ -10018,13 +10085,13 @@ port.
    other common adapter chips (CP210x, CH340), SetupAPI's Ports class
    for pyserial's `list_ports`, and a servo controller driven from
    Python (pyserial) and .NET's SerialPort on gala.
-2. Item SND, capture included: a microphone and a speaker on a real
-   machine (USB audio).
+2. Item SND, capture included: done in QEMU (virtio-sound, WASAPI);
+   left: a microphone and a speaker on a real machine (USB audio).
 3. Item USB step 3: a touch screen (HID digitizer): done (ARCHITECTURE
    "Touch"); what is left is trying it on the robot's screen, as QEMU
    has no USB touch screen (USB step 7).
 4. Item KI: the robot's application alone on the screen, restarted when
-   it ends.
+   it ends: done.
 5. Item WF layer 4: a real Wi-Fi card; meanwhile item USB step 7's LTE
    modem (CDC-ECM/NCM) as the robot's own connection.
 6. Item FL: the robots looked after from afar (Wi-Fi changed with a

@@ -1010,6 +1010,8 @@ export const ar: Record<string, string> = {
     "وضع الكشك: تطبيق واحد بملء الشاشة",
   "A fleet of machines managed from afar":
     "أسطول من الأجهزة يُدار عن بُعد",
+  "A smaller kernel: what moves to user mode":
+    "نواة أصغر: ما ينتقل إلى وضع المستخدم",
   "Cameras":
     "الكاميرات",
   "Wi-Fi: a dynamic interface, 802.11 and the Windows APIs":
