@@ -1,6 +1,7 @@
-//! gala's msxml6.dll: MSXML 6's DOM, schema cache and XSLT, the classes
-//! DOMDocument60, FreeThreadedDOMDocument60, XMLSchemaCache60 and
-//! XSLTemplate60 (ARCHITECTURE "msxml6"), registered as in-process
+//! gala's msxml6.dll: MSXML 6's DOM, schema cache, XSLT and SAX, the
+//! classes DOMDocument60, FreeThreadedDOMDocument60, XMLSchemaCache60,
+//! XSLTemplate60, MXXMLWriter60 and SAXXMLReader60 (ARCHITECTURE
+//! "MSXML 6"), registered as in-process
 //! servers (the registry seed) and created through ole32's
 //! CoCreateInstance and this DLL's DllGetClassObject.
 //!
@@ -34,6 +35,7 @@ use ntrt as _;
 mod com;
 mod dom;
 mod mxwriter;
+mod sax;
 mod xpath;
 mod xsd;
 mod xslt;
@@ -462,6 +464,31 @@ extern "system" fn writer_create(
     mxwriter::new_writer(riid, out)
 }
 
+/// SAXXMLReader60's CreateInstance (`sax.rs`).
+extern "system" fn sax_create(
+    _this: *mut c_void,
+    outer: *mut c_void,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    put(out, core::ptr::null_mut());
+    if !outer.is_null() {
+        return CLASS_E_NOAGGREGATION;
+    }
+    sax::new_reader(riid, out)
+}
+
+static SAX_FACTORY_VTABLE: VTable<5> = VTable([
+    factory_query as *const (),
+    factory_add_ref as *const (),
+    factory_release as *const (),
+    sax_create as *const (),
+    factory_lock as *const (),
+]);
+
 static WRITER_FACTORY_VTABLE: VTable<5> = VTable([
     factory_query as *const (),
     factory_add_ref as *const (),
@@ -505,10 +532,11 @@ static FREE_THREADED_FACTORY: Factory = Factory { vtable: &FREE_THREADED_VTABLE 
 static CACHE_FACTORY: Factory = Factory { vtable: &CACHE_FACTORY_VTABLE };
 static TEMPLATE_FACTORY: Factory = Factory { vtable: &TEMPLATE_FACTORY_VTABLE };
 static WRITER_FACTORY: Factory = Factory { vtable: &WRITER_FACTORY_VTABLE };
+static SAX_FACTORY: Factory = Factory { vtable: &SAX_FACTORY_VTABLE };
 
 /// DllGetClassObject: the class objects of DOMDocument60,
-/// FreeThreadedDOMDocument60, XMLSchemaCache60, XSLTemplate60 and
-/// MXXMLWriter60; another class is recorded,
+/// FreeThreadedDOMDocument60, XMLSchemaCache60, XSLTemplate60,
+/// MXXMLWriter60 and SAXXMLReader60; another class is recorded,
 /// CLASS_E_CLASSNOTAVAILABLE.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllGetClassObject(
@@ -532,6 +560,8 @@ pub extern "system" fn DllGetClassObject(
         &TEMPLATE_FACTORY
     } else if c == mxwriter::CLSID_MXXMLWRITER60 {
         &WRITER_FACTORY
+    } else if c == sax::CLSID_SAXXMLREADER60 {
+        &SAX_FACTORY
     } else {
         record(b"DllGetClassObject(class)", LEDGER_UNSUPPORTED, data1(&c));
         return CLASS_E_CLASSNOTAVAILABLE;

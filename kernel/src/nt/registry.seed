@@ -145,6 +145,15 @@
 [\Registry\Machine\SOFTWARE\Classes\CLSID\{88D96A0F-F192-11D4-A65F-0040963251E5}\InprocServer32]
 @=expand:%SystemRoot%\System32\msxml6.dll
 "ThreadingModel"=sz:Both
+; SAXXMLReader 6.0 (msxml2.h's CLSID_SAXXMLReader60, MSXML's SAX reader;
+; Excel asks for its class object as soon as it has read the relationships
+; of the workbook it was given, and MSO throws the REGDB_E_CLASSNOTREG of
+; an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{88D96A0C-F192-11D4-A65F-0040963251E5}]
+@=sz:SAXXMLReader 6.0
+[\Registry\Machine\SOFTWARE\Classes\CLSID\{88D96A0C-F192-11D4-A65F-0040963251E5}\InprocServer32]
+@=expand:%SystemRoot%\System32\msxml6.dll
+"ThreadingModel"=sz:Both
 ; TF_ThreadMgr (msctf.h's CLSID_TF_ThreadMgr, the Text Services
 ; Framework's thread manager; Word's shared code asks for its class object
 ; while it starts up, and MSO throws the REGDB_E_CLASSNOTREG of an
@@ -332,6 +341,15 @@
 [\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{88D96A0F-F192-11D4-A65F-0040963251E5}]
 @=sz:MXXMLWriter 6.0
 [\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{88D96A0F-F192-11D4-A65F-0040963251E5}\InprocServer32]
+@=expand:%SystemRoot%\System32\msxml6.dll
+"ThreadingModel"=sz:Both
+; SAXXMLReader 6.0 (msxml2.h's CLSID_SAXXMLReader60, MSXML's SAX reader;
+; Excel asks for its class object as soon as it has read the relationships
+; of the workbook it was given, and MSO throws the REGDB_E_CLASSNOTREG of
+; an unregistered class without catching it).
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{88D96A0C-F192-11D4-A65F-0040963251E5}]
+@=sz:SAXXMLReader 6.0
+[\Registry\Machine\SOFTWARE\Classes\WOW6432Node\CLSID\{88D96A0C-F192-11D4-A65F-0040963251E5}\InprocServer32]
 @=expand:%SystemRoot%\System32\msxml6.dll
 "ThreadingModel"=sz:Both
 ; TF_ThreadMgr (msctf.h's CLSID_TF_ThreadMgr, the Text Services

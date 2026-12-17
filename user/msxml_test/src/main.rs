@@ -333,6 +333,7 @@ macro_rules! call {
 }
 
 mod mutation;
+mod sax;
 mod schema;
 mod typed;
 mod writer;
@@ -1450,6 +1451,8 @@ fn run() -> Result<(), u32> {
     xslt::xslt(&mut c)?;
     mutation::section("writer");
     writer::writer(&mut c)?;
+    mutation::section("sax");
+    sax::sax(&mut c)?;
     release(doc);
     // SAFETY: plain call.
     unsafe { CoUninitialize() };
