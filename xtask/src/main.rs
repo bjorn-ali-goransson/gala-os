@@ -18636,6 +18636,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("usb_serial", "serial_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
+    ("closewin_altf4", "closewin_test"),
     ("onecpu_lx_unix_wait", "lx_unix"),
     ("d2d1_window", "d2d1_test"),
     ("d2d1_window", "d2d1_window"),
