@@ -12444,8 +12444,11 @@ expects.
 gala's own xHCI driver (`usb::xhci`, from the xHCI 1.2 specification
 and USB 2.0 chapter 9), HID (`usb::hid`, HID 1.11 and its usage
 tables), for USB keyboards and mice where a machine has no PS/2 ones,
-and a USB Ethernet adapter (`usb::cdc`, CDC 1.2, ECM 1.2, NCM 1.0), a
-real machine's wired network without a vendor driver (ROADMAP USB, HW).
+a USB Ethernet adapter (`usb::cdc`, CDC 1.2, ECM 1.2, NCM 1.0), a
+real machine's wired network without a vendor driver (ROADMAP USB, HW),
+and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
+1.2, the FTDI FT232 from FTDI's application notes), which
+`nt::serial` makes COM ports ("Serial ports", ROADMAP SER).
 
 - **Controller** (`usb::init`): the first PCI function of class
   0c/03/30. The capability registers give the window's length (the
@@ -12472,13 +12475,16 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   descriptor; every configuration it has, in order), configured, and
   either its first HID interface with an interrupt IN endpoint taken
   (Set Configuration) or, where no configuration has one, its first
-  CDC Ethernet function (below): a keyboard (protocol
+  CDC Ethernet function (below), or else a serial function (a CDC-ACM
+  one, or an FTDI chip known by its vendor and product: below): a
+  keyboard (protocol
   1) is put in the boot protocol, a mouse is read in the report
   protocol through its report descriptor (`hid::MouseLayout`: buttons,
   X, Y, wheel, the report ID; the boot layout where the descriptor
   gives none). Logged per port (`usb: port N: device connected, speed
   S`, `usb: port N: device V:P on slot S`,
-  `usb: port N: read as a keyboard|mouse`, or why not). A device that
+  `usb: port N: read as a keyboard|mouse|...` at boot, `usb: <kind> on
+  port N`, or why not). A device that
   cannot be set up gives its slot back (Disable Slot) and its port is
   `Failed` until it is unplugged. Each device set up has an `id`
   counting from 1, so a device plugged in again is another.
@@ -12505,12 +12511,18 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   Logged `usb: port N: device plugged in`, `device unplugged`
   (`before it was set up`), `usb: port N: <kind> V:P on slot S gone; the
   slot disabled`, and for an adapter `usb: cdc: port N: CDC-ECM adapter
-  <mac> gone (n NETWORK_CONNECTION notifications read)`; `usb attached`,
-  `usb detached`, `usb failed` events. The class drivers learn of it
-  through the device: an adapter's `id` changes or goes
-  (`usb::net_states`, every adapter in use with its id and link, which
-  the network stack reads each poll: "The stack"); the `usb` thread wakes the stack when an adapter comes or
-  goes. The input thread reads the controller whenever there is one, so
+  <mac> gone (n NETWORK_CONNECTION notifications read)`, for a serial
+  adapter `usb: serial: port N: FTDI|CDC-ACM gone (x bytes in, y out, n
+  SERIAL_STATE notifications)`; `usb attached`, `usb detached`, `usb
+  failed` events (of devices that come or go after boot: those found at
+  start are in the log only, the event mask being read later). The
+  class drivers learn of it through the device: an adapter's `id`
+  changes or goes (`usb::net_states`, every adapter in use with its id
+  and link, which the network stack reads each poll: "The stack";
+  `usb::serial_ports`, every serial adapter in use, which `nt::serial`
+  follows); the `usb` thread wakes the stack when an adapter comes or
+  goes, and the serial poll thread (after bumping
+  `usb::serial_generation`) when a serial adapter does. The input thread reads the controller whenever there is one, so
   a keyboard or mouse plugged in after boot is read.
 - **Reports**: each interrupt endpoint keeps 16 transfers queued; a
   completed one is decoded and queued again. A boot keyboard report is
@@ -12561,6 +12573,40 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   bulk transfer (any completion code but success or short packet)
   stops using the adapter (logged with the code); the stack's card is
   then silent and its link down.
+- **Serial adapter** (`usb::serial`, `Hc::configure_serial`): a
+  CDC-ACM function (`serial::find_acm`: a communications interface of
+  subclass ACM, 02, its union's data interface with a bulk IN and a bulk
+  OUT endpoint, the ACM descriptor's capabilities, the communications
+  interface's interrupt IN endpoint if it has one), or an FTDI FT232R
+  or FT230X (`serial::find_ftdi`: vendor 0403, products 6001 and 6015,
+  the vendor interface's two bulk endpoints). Setup: Configure Endpoint
+  for the bulk endpoints and the notification endpoint (as an
+  adapter's), SET_CONFIGURATION, SET_INTERFACE where the endpoints are
+  in a setting other than 0; ACM: SET_CONTROL_LINE_STATE with DTR and
+  RTS off (a stall is logged and endpoint 0 recovered: the function has
+  no lines to set); FTDI: RESET, MODEM_CTRL with both lines off,
+  SET_FLOW_CTRL none, SET_LATENCY_TIMER 16 ms. The rate and the line
+  are `nt::serial`'s to set (`usb::serial_line`: ACM SET_LINE_CODING
+  and SEND_BREAK with 0xffff or 0, a break refused where the ACM
+  capabilities lack it; FTDI SET_BAUD_RATE, the divisor of AN232B-05
+  within 3%, and SET_DATA with the break bit), as are DTR and RTS
+  (`usb::serial_modem`) and the purges (FTDI RESET 1 and 2, and the
+  transfers in already completed). Logged `usb: serial: FTDI|CDC-ACM on
+  port N (V:P), bulk in A/MPS out A/MPS, <the status bytes or the
+  SERIAL_STATE endpoint and the ACM capabilities>`. Bytes: 8 receive
+  and 8 transmit slots of 512 bytes, every receive slot queued; a slot
+  in is read in part (`serial_receive` keeps where it was) and queued
+  again once read; a send takes a free transmit slot (none: 0 bytes
+  taken). An FTDI's every packet in begins with its two status bytes
+  (the modem lines in the first's high nibble, the line status in the
+  second's): `serial::ftdi_strip` takes them off each max-packet piece
+  in place, keeping the last lines and adding up the errors. ACM's
+  SERIAL_STATE (PSTN 1.2 6.5.4) gives DCD, DSR, break, ring and the
+  errors; a change of the lines and the first are logged (`usb:
+  serial: port N: SERIAL_STATE ...`). An ACM function has no CTS: it
+  is taken as on. A request refused (a stall) is `serial::Failure::
+  Refused`, endpoint 0 recovered; a transfer that fails otherwise, or
+  a device gone, is `Gone`.
 - **Limits**: one controller; root ports only; the first HID interface
   of a device; one frame per
   NCM block out, notifications of at most 64 bytes a packet; the default port speed IDs; control transfers of at most
@@ -12592,7 +12638,13 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   its debounce ended, a keyboard's keys and a mouse's buttons released,
   reports that come while another device is set up kept, a device that
   cannot be set up giving its slot back and left until unplugged, one
-  replaced between two looks, transfers ended after the unplug), HID's parsing (`usb/hid.rs`) and CDC's
+  replaced between two looks, transfers ended after the unplug; a
+  CDC-ACM function and an FTDI chip: set up with their requests, the
+  line, the lines, a break, bytes each way, SERIAL_STATE, the status
+  bytes taken off, a purge, unplugged), HID's parsing (`usb/hid.rs`),
+  the serial protocols (`usb/serial/tests.rs`: the ACM function found
+  or not, line coding, SERIAL_STATE, FTDI's divisors and data word, the
+  status bytes) and CDC's
   (`usb/cdc/tests.rs`: descriptors with and without a notification
   endpoint, the MAC string, notifications whole, split and malformed,
   NTB16 blocks good and bad);
@@ -12605,66 +12657,124 @@ real machine's wired network without a vendor driver (ROADMAP USB, HW).
   its first NETWORK_CONNECTION, and runs `net_echo` against xtask's
   client; `usb_dhcp_link` is `dhcp_link_test` on it, the link taken
   down and back with `set_link`; `nic_hotplug_test` unplugs it under a
-  lease and plugs it in again (`device_del`, `device_add`).
+  lease and plugs it in again (`device_del`, `device_add`); `usb_serial`
+  ("Serial ports") runs `serial_test` through QEMU's `usb-serial`, an
+  FT232, unplugged and plugged in again. QEMU has no CDC-ACM device:
+  ACM is host-tested only.
 
 ## Serial ports
 
-ROADMAP SER step 1: a Windows program reaches a serial port as on
-Windows. `kernel/src/nt/serial/` is the driver; kernel32's comm
-functions (`user/kernel32/src/comm.rs`) are each one or a few
-IOCTL_SERIAL_* requests of ntddser.h on the port's handle, as
-Microsoft documents both sides.
+ROADMAP SER steps 1 to 3: a Windows program reaches a serial port as on
+Windows, a PC's UART or a USB serial adapter. `kernel/src/nt/serial/`
+is the driver; kernel32's comm functions (`user/kernel32/src/comm.rs`)
+are each one or a few IOCTL_SERIAL_* requests of ntddser.h on the
+port's handle, as Microsoft documents both sides.
 
-**The device.** A PC's second 16550 UART, I/O 0x2f8 (COM2, IRQ 3),
-reached through `nt::platform`'s `SerialPorts` (x86-64's
-`arch::uart`: a scratch-register probe, register reads and writes).
-COM1 stays the kernel's log, untouched. gala-um, the web platform and
-aarch64 offer no port (on QEMU's virt machine the only UART is the
-PL011 that is the log). Each port found is `\Device\Serial<n>`
-(`ObjectBody::SerialDevice`) with the link `\??\COM<n+1>`, and a
-REG_SZ value `\Device\Serial<n>` = `COM<n+1>` in the volatile
-`HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` (made at every boot from the ports
-found, after the registry is up), which is what .NET's
-`SerialPort.GetPortNames` reads (pyserial's `list_ports` asks SetupAPI
-instead: ROADMAP SER). kernel32's `nt_path` takes `COM1` to
-`COM9` and `COMn:` as the DOS devices they are; `\\.\COMn` is the
+**One driver, two transports.** The port logic (the queue, the
+settings, the timeouts, the waits, the events, the requests below) is
+`nt::serial`'s, the same for every port; what differs is a
+`transport::Transport` (`nt/serial/transport.rs`): programming the line,
+setting DTR and RTS, receiving (bytes, and line errors as they come),
+the modem lines, room to send and sending, whether the transmitter is
+idle, purging, and what COMMPROP says it can do (data bits, stop bits
+and parities). A port's `Link` is `Uart` or `Usb`.
+
+**The UART.** A PC's second 16550 UART, I/O 0x2f8 (COM2, IRQ 3),
+reached through `nt::platform`'s `SerialPorts` (x86-64's `arch::uart`:
+a scratch-register probe, register reads and writes). COM1 stays the
+kernel's log, untouched. gala-um, the web platform and aarch64 offer no
+UART (on QEMU's virt machine the only UART is the PL011 that is the
+log). It is `\Device\Serial1` (`ObjectBody::SerialDevice`) with the
+link `\??\COM2`. Rates: any whose 115200/divisor is within 1%; 5 to 8
+data bits, the five parities, 1, 1.5 (with 5 bits) or 2 stop bits.
+
+**USB adapters.** Each serial adapter the USB driver has set up (USB
+"Serial adapter": a CDC-ACM function or an FTDI FT232) is
+`\Device\USBSER<nnn>` (the lowest number free) with the link
+`\??\COM<n>`, the lowest free from COM3, through `SerialPorts`'
+`usb_serial_*` functions over `usb::serial_*`. The `serial` thread
+follows `usb::serial_generation`, which the `usb` thread bumps (and
+wakes it) whenever a serial adapter comes or goes: a new adapter's line
+is set to 9600 8N1 with DTR and RTS off (with no lock held), then it is
+named and listed; an adapter gone is let go (below). At boot the
+adapters found are named in `nt::serial::init`. Rates and line: ACM any
+rate but 0 and 5 to 8 data bits (the function may still refuse:
+STATUS_IO_DEVICE_ERROR); FTDI the rates whose divisor (AN232B-05, a 3
+MHz clock over n + an eighth) comes within 3%, 7 or 8 data bits, 1 or 2
+stop bits; a setting the adapter cannot take is STATUS_INVALID_PARAMETER
+before anything is sent, and a setting that fails to be sent leaves the
+port's settings as they were. The UART-only requests' effects (the
+FIFO's trigger level, MCR bits other than DTR and RTS) have nothing to
+set. Bytes in come from the adapter's completed bulk transfers, up to
+256 at a time per poll; a line error (an FTDI's status bytes, ACM's
+SERIAL_STATE) is counted as the UART's are, but is not tied to a byte,
+so ErrorChar is not put in for it. ACM's CTS is taken as on (SERIAL_STATE
+has none); a SERIAL_STATE with the ring bit is the end of a ring
+(EV_RING). A write hands the adapter up to 256 bytes at a time, as
+transmit slots are free; the transmitter is idle when no transfer out
+is pending.
+
+**Names and SERIALCOMM.** Each port has a REG_SZ value `<device>` =
+`COM<n>` in the volatile `HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` (made at
+every boot from the ports found, after the registry is up; a USB
+port's value added when it is named and removed when it goes), which
+is what .NET's `SerialPort.GetPortNames` reads (pyserial's `list_ports`
+asks SetupAPI instead: ROADMAP SER). kernel32's `nt_path` takes `COM1`
+to `COM9` and `COMn:` as the DOS devices they are; `\\.\COMn` is the
 usual device path.
+
+**Unplugged.** When the adapter goes (the `usb` thread says so, or a
+request of the poll finds it gone first) the port is marked gone: its
+device and link are unlinked, its SERIALCOMM value removed, every
+waiter woken; an open handle stays open, and every request on it
+(read, write, flush, IOCTL, WaitCommEvent) fails with
+STATUS_INVALID_DEVICE_STATE (`transport::GONE`; kernel32 says
+ERROR_BAD_COMMAND), the close succeeds. New opens of the name fail with
+STATUS_OBJECT_NAME_NOT_FOUND. The port's slot is taken again by an
+adapter plugged in once the gone port is closed (a slot table of at
+most 32 ports); the same adapter plugged in again is a new device and
+usually gets the same name, the lowest free.
 
 **Opens.** One handle at a time (`ObjectBody::SerialFile`): a second
 open is STATUS_ACCESS_DENIED, logged with the holder's pid. An open
-resets the UART's FIFOs, empties the input queue, clears the errors,
+resets the transport (the UART's FIFOs; what a USB adapter received
+while closed is dropped), empties the input queue, clears the errors,
 the event mask and the statistics, and sets DTR and RTS as the
 handshake settings say; the settings themselves (rate, line control,
 handshake and flow, special characters, timeouts, queue size) stay from
 one open to the next, as the driver's do on Windows. The close drops
-DTR and RTS. FILE_FS_DEVICE_INFORMATION says FILE_DEVICE_SERIAL_PORT
-(GetFileType: FILE_TYPE_CHAR). A handover refuses while a port is open.
+DTR and RTS (not on a gone port). FILE_FS_DEVICE_INFORMATION says
+FILE_DEVICE_SERIAL_PORT (GetFileType: FILE_TYPE_CHAR). A handover
+refuses while a port is open.
 
-**Receiving: polled.** No interrupt is routed (no I/O APIC driver:
-ROADMAP Known issues "The serial ports are polled"), so the `serial`
-kernel thread reads each open port's line status every millisecond,
-moving up to 256 bytes into the port's input queue (`ring`, 4 KiB,
-grown by SetupComm up to 1 MiB, never shrunk), and sleeps on an event
-while no port is open. On the way in: a line error (overrun, parity,
-framing, break) is counted and kept for ClearCommError
-(SERIAL_ERROR_*); ErrorChar replaces a byte with a parity or framing
-error and BreakChar stands for a break when the flow settings ask;
-NULs are dropped with NULL_STRIPPING, everything while DSR is off with
-DSR_SENSITIVITY; a full queue loses the byte (SERIAL_ERROR_QUEUEOVERRUN).
-A receive handshake (DTR_HANDSHAKE, RTS_HANDSHAKE) drops its line when
-fewer than XoffLimit bytes of room are left and raises it again once
-no more than XonLimit are queued. The modem lines are read at every
-poll; a change of CTS, DSR or DCD, a ring's end, a byte, the event
-character, a break, an error, the queue 80% full and the transmitter
-empty are the EV_* events, kept when the mask holds them.
+**Receiving: polled.** No interrupt is routed (no I/O APIC driver, no
+xHCI interrupter: ROADMAP Known issues "The serial ports are polled"),
+so the `serial` kernel thread reads each open port every millisecond
+(the UART's line status, a USB adapter's completed transfers), moving
+up to 256 bytes into the port's input queue (`ring`, 4 KiB, grown by
+SetupComm up to 1 MiB, never shrunk), and sleeps on an event while no
+port is open and no adapter comes or goes. On the way in: a line error
+(overrun, parity, framing, break) is counted and kept for
+ClearCommError (SERIAL_ERROR_*); ErrorChar replaces a byte with a
+parity or framing error (the UART's) and BreakChar stands for a break
+when the flow settings ask; NULs are dropped with NULL_STRIPPING,
+everything while DSR is off with DSR_SENSITIVITY; a full queue loses
+the byte (SERIAL_ERROR_QUEUEOVERRUN). A receive handshake
+(DTR_HANDSHAKE, RTS_HANDSHAKE) drops its line when fewer than
+XoffLimit bytes of room are left and raises it again once no more than
+XonLimit are queued. The modem lines are read at every poll; a change
+of CTS, DSR or DCD, a ring's end, a byte, the event character, a break,
+an error, the queue 80% full and the transmitter empty are the EV_*
+events, kept when the mask holds them.
 
-**Sending.** A write is put into the transmit FIFO by the writing
-thread, 16 bytes at a time whenever the line status says the FIFO is
-empty and no output handshake (CTS, DSR, DCD) holds it, waiting a tick
-between. It completes once its last byte is in the FIFO: there is no
-output queue (ClearCommError's cbOutQue is 0), and FlushFileBuffers
-waits until the UART is idle. TransmitCommChar writes its byte at once
-or answers STATUS_DEVICE_BUSY while the FIFO is full.
+**Sending.** A write is handed to the transport by the writing thread,
+as much as it has room for (the UART's 16-byte FIFO when the line
+status says it is empty, a USB adapter's free transmit slot) whenever
+no output handshake (CTS, DSR, DCD) holds it, waiting a tick between.
+It completes once its last byte is handed over: there is no output
+queue (ClearCommError's cbOutQue is 0), and FlushFileBuffers waits
+until the transmitter is idle. TransmitCommChar sends its byte at once
+or answers STATUS_DEVICE_BUSY while there is no room.
 
 **Timeouts** (`timeouts`, host-tested): COMMTIMEOUTS as documented. A
 read with all zeros waits for every byte; ReadIntervalTimeout MAXDWORD
@@ -12690,40 +12800,62 @@ a time (a second is STATUS_INVALID_PARAMETER).
 
 **Every request completes in its call**, an overlapped handle's
 included (its event, completion routine and completion port report
-it); requests that pend are ROADMAP SER's next step.
+it); requests that pend are in ROADMAP SER.
 
-**The requests.** BAUD_RATE (any rate whose 115200/divisor is within
-1%), LINE_CONTROL (5 to 8 bits, the five parities, 1, 1.5 with 5 bits,
-2 with 6 to 8), HANDFLOW (the documented invalid bits and limits above
-the queue refused), CHARS (XonChar equal to XoffChar refused),
+**The requests.** BAUD_RATE and LINE_CONTROL (as the transport can
+take them, above), HANDFLOW (the documented invalid bits and limits
+above the queue refused), CHARS (XonChar equal to XoffChar refused),
 TIMEOUTS, QUEUE_SIZE, DTR and RTS (refused while their line is a
-handshake), DTRRTS, MODEM_CONTROL, FIFO_CONTROL, BREAK_ON/OFF,
-MODEMSTATUS, COMMSTATUS, WAIT_MASK, WAIT_ON_MASK, PURGE,
-IMMEDIATE_CHAR, RESET_DEVICE, STATS, CLEAR_STATS, PROPERTIES (COMMPROP:
-RS-232, the rates and settings above, the queue), CONFIG_SIZE (0).
-XON/XOFF flow control (AUTO_TRANSMIT, AUTO_RECEIVE), RTS toggling,
-SET_XON, SET_XOFF and the rest are ledger rows (`serial`), the
-settings kept but not acted on, or STATUS_NOT_SUPPORTED /
-STATUS_INVALID_DEVICE_REQUEST.
+handshake), DTRRTS, MODEM_CONTROL, FIFO_CONTROL, BREAK_ON/OFF (ACM's
+SEND_BREAK, refused when the function's capabilities lack it; FTDI's
+SET_DATA break bit), MODEMSTATUS, COMMSTATUS, WAIT_MASK, WAIT_ON_MASK,
+PURGE (a USB adapter's received transfers and, for FTDI, its own
+buffers too), IMMEDIATE_CHAR, RESET_DEVICE, STATS, CLEAR_STATS,
+PROPERTIES (COMMPROP: RS-232, the rates, the transport's data bits,
+stop bits and parities, the queue), CONFIG_SIZE (0). XON/XOFF flow
+control (AUTO_TRANSMIT, AUTO_RECEIVE), RTS toggling, SET_XON, SET_XOFF
+and the rest are ledger rows (`serial`), the settings kept but not
+acted on, or STATUS_NOT_SUPPORTED / STATUS_INVALID_DEVICE_REQUEST.
 
-**Observability.** `serial:` log lines: the port found (or why not),
-each open with its settings and modem lines, a refused open, the
-settings each time they change (at the next request that uses the
+**Locks.** `serial.ports` (an `IrqMutex`) is taken before the USB
+controller's: the poll and the requests call the transport under the
+ports' lock, so a setting's control transfer runs with interrupts off
+on that CPU (a limit in ROADMAP SER, until the controller has its
+interrupter); a new adapter's first settings are sent before the
+ports' lock is taken.
+
+**Observability.** `serial:` log lines: each port found (`serial:
+\Device\Serial1 (COM2): a 16550 ...`, `serial: \Device\USBSER000
+(COM3): FTDI on USB port 5 (0403:6001, device 1)`) or why not, each
+open with the transport, its settings and modem lines, a refused open,
+the settings each time they change (at the next request that uses the
 line, and at the close), the first line error of each kind per open
-and a full queue (warnings), modem line changes, and the close with the
-bytes each way, the reads and writes and the errors. `events=serial`:
-open, refused, close (with the counts), settings, timeouts, purge, every
-line error and lost byte, lines. The state dump's `statedump: serial:`
-line has each port: open by whom, its settings, lines, queue, counts,
-errors, mask and history, its waiters (and whether one is in
-WaitCommEvent) and its timeouts.
+and a full queue (warnings), modem line changes, the close with the
+bytes each way, the reads and writes and the errors, and an adapter
+gone (`serial: COM3: the device is gone (... removed; pid N has it
+open: its requests fail from now on)`). The adapter's side is `usb:
+serial:` ("USB"). `events=serial`: attached and gone (a USB port's
+device, name, kind, USB port and device id), open (with the kind),
+refused, close (with the counts), settings, timeouts, purge, every line
+error and lost byte, lines. The state dump's `statedump: serial:` line
+has each port with its transport (`COM3 (\Device\USBSER000, FTDI on USB
+port 5 ...)`): open by whom, closed or gone, its settings, lines,
+queue, counts, errors, mask and history, its waiters (and whether one
+is in WaitCommEvent) and its timeouts.
 
 **Tests.** `serial_test` (scenario of the same name): QEMU's second
 serial port is a socket to xtask's peer (`SerialPeer`), which answers
 each line with the same line in upper case and logs `xtask: serial
 peer:` lines (each line and its answer, and a total) after the run.
+`usb_serial`: the same peer on QEMU's `usb-serial` (an FT232 on a
+`qemu-xhci`), COM3, `serial_test COM3 hotplug`: once the checks pass,
+xtask takes the device away (`device_del`) when the test says so, the
+test sees its handle fail and the port leave SERIALCOMM, xtask plugs it
+back (`device_add`) and the test talks through the port again. QEMU has
+no CDC-ACM device: ACM is covered by host tests only ("USB" Tests).
 Host tests: the ring, the divisor and LCR mapping, the timeouts, the
-IOCTL codes and COMMPROP layout.
+IOCTL codes and COMMPROP layout; the USB protocols in `usb/serial` and
+`usb/xhci` tests.
 
 ## Disk
 
@@ -14436,7 +14568,7 @@ registry ("Plan: windows across processes").
 | 0x7f33 | GalaWindowDestroy(id) | |
 | 0x7f34 | GalaWindowListen(event) | the event set when input is queued |
 | 0x7f35 | GalaWindowInput(records, max, *count) | takes queued input (24-byte records) |
-| 0x7f36 | GalaScreenInfo(*rects) | the screen and the work area above the taskbar |
+| 0x7f36 | GalaScreenInfo(*rects) | the screen and the work area above the taskbar (the whole screen in kiosk mode) |
 | 0x7f37 | GalaWindowPlace(id, x, y, w, h) | moves/resizes; a new client buffer keeping what fits |
 | 0x7f38 | GalaWindowSetTitle(id, *text, length) | |
 | 0x7f39 | GalaWindowCapture(id) | mouse capture; 0 ends it |
@@ -14596,7 +14728,8 @@ CLI-first.
 process list and `kill`, `stats`, `attach` (the console switch,
 "Presenters (B3a)"), the package commands ("Installing software"),
 `gaps` (ROADMAP GR), `linux-install` and `setup` ("Installing gala onto
-a disk"), `wifi` ("The taskbar's network icon").
+a disk"), `wifi` ("The taskbar's network icon"), `kiosk` and `kiosk
+off` ("Kiosk mode").
 
 - **One description per command** (`user/gala/src/commands.rs`,
   `COMMANDS`): its words (`gaps show` is two), aliases (winget's `add`,
@@ -14701,6 +14834,88 @@ arguments, unknown and refused tools, broken messages, escaping, every
 schema valid JSON); `mcp_test` (scenario `gala_mcp`) starts `gala.exe
 mcp` over pipes and speaks to it as a client. Not in gala-um (a child
 process over pipes).
+
+### Kiosk mode
+
+A machine that shows one program and nothing else (ROADMAP KI;
+Windows' Assigned Access, in gala's own form). `kernel/src/nt/kiosk.rs`
+is the supervisor; the desktop's part is in `nt::winstate` and
+`nt::desktop`; the command is `gala kiosk` (`user/gala`).
+
+- **Configuration**: `HKLM\SOFTWARE\gala\Kiosk` holds `Program`
+  (REG_SZ, a full path), `Arguments` (REG_SZ) and `WatchdogSeconds`
+  (REG_DWORD; 0 is off, otherwise 5-3600, 30 when absent); the key's
+  presence is kiosk mode. `gala kiosk [--watchdog <s>] <program>
+  [args]` (GalaDesktopAction ACTION_KIOSK, KIOSK_SET) resolves the
+  program as the desktop's start action does (a path, or a start menu
+  name), writes the key (flushed at once) and
+  enters kiosk mode now; at boot, after the answer file, the kernel
+  reads the key and enters it (`kiosk::start_at_boot`). A second `gala
+  kiosk <program>` while one is set is refused (exit 4): leave first.
+  Setup's answer file has no `kiosk =` yet (ROADMAP KI).
+- **Who may**: setting and leaving need an administrator's elevated
+  token (the action's caller is `elevated`); anyone else gets
+  STATUS_PRIVILEGE_NOT_HELD (`gala` exit 6) and a `kiosk: refused`
+  line naming them. Over SSH that is an account whose SAM entry has
+  `Admin` = 1 (its logons get an unsplit administrator token, SECURITY
+  "Accounts and logon"); at the screen, an elevated prompt, which the
+  kiosk's screen has no way to open. `gala kiosk` with no argument
+  prints the state for anyone (`kiosk mode: off`, or the summary).
+- **The supervisor** is a kernel thread (`kiosk`) per entry, tied to
+  a generation number so that one left behind by `gala kiosk off`
+  stops at its next look. It starts the program as the boot user (the
+  boot token, on the boot desktop; no logon screen) suspended, tells
+  the desktop its pid, then resumes it; waits for it to end (or for
+  the leave event); logs the end (status, an exception's name when the
+  status is an error or warning, run time), flushes the registry, dumps
+  the ledger and writes the gap report as a program run's end does (a
+  crash's own report is GR's, from the exception path); and starts it
+  again after the back-off: 1 s, doubling to 60 s, back to 1 s after a
+  run of 60 s or more (`kiosk::Backoff`). A program that cannot start
+  at all (not found) waits the same back-off.
+- **The watchdog**: once a second the supervisor asks the desktop
+  (`desktop::kiosk_probe`): when no input waits for the program it
+  sends a WM_NULL to its first shown window, which a program pumping
+  its messages takes at once (Windows' own hung-window probe), so a
+  program that is idle but healthy never accumulates a wait. When its
+  input has waited untaken for the watchdog's time and the desktop
+  calls it "Not responding" ("Not responding (step 3)"), the
+  supervisor ends it with status 1, logs it as the watchdog's, and the
+  restart follows as for any end.
+- **The desktop in kiosk mode** (`State::kiosk`, the program's pid, 0
+  between runs): no taskbar (`taskbar_rows` 0, so the work area and
+  GalaScreenInfo's are the whole screen), no start menu; the program's
+  framed windows (`kiosk_held`) are maximized when shown (the kernel
+  sends SC_MAXIMIZE, as the caption's button would) and the desktop's
+  actions refuse to restore, snap, place, move or resize them;
+  minimizing anything is refused. Keys held back before the active
+  window sees them, each press counted and logged: the
+  Windows key (and anything pressed with it), Ctrl+Esc,
+  Ctrl+Shift+Esc, Alt+Tab, Alt+Esc, Alt+F4, Alt+Space.
+- **Leaving**: `gala kiosk off` deletes the key, gives the desktop its
+  taskbar back, wakes the supervisor (which stops) and leaves the
+  program running as an ordinary window.
+- **Observability**: `kiosk:` lines for entering (and by whom), each
+  start (pid, run number), end, restart (delay, count), watchdog end,
+  held-back key, refusal and leaving (and by whom); the same as
+  `events=kiosk` (`kiosk enter`, `kiosk start`, `kiosk exit`, `kiosk
+  restart`, `kiosk watchdog`, `kiosk key held back`, `kiosk refused`,
+  `kiosk leave`); the state dump's `statedump: kiosk:` line (program,
+  watchdog, pid, restarts, last exit, next start, keys held back).
+- Limits: one program; a Wayland client's windows are not maximized
+  over the whole screen nor watched; the program's own ShowWindow can
+  restore its window (its caption stays); leaving with a key at the
+  screen waits for item FL.
+
+Tests: `kiosk_test` (gala only: skipped on Windows) checks it is full
+screen with no work area taken, counts its runs in HKCU and, in the
+watchdog's mode, stops taking its messages; scenarios `kiosk` (killed
+and restarted full screen, the keys held back, a standard user
+refused, left over SSH by an administrator, set again and left) and
+`kiosk_watchdog` (ended by a 6 s watchdog and restarted). Host tests:
+the back-off and the configuration (`nt::kiosk`), the desktop's keys
+and taskbar (`nt::desktop`), the maximized window (`nt::winstate`),
+the command line (`gala`).
 
 ### user32
 

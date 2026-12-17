@@ -71,10 +71,17 @@ const BULK_ENTRIES: usize = (ENTRIES + MORE_ENTRIES) * 3 / 4;
 /// number is a guard against a caller that reports a new name per call,
 /// in the spirit of `stack_at=`'s cap, and not a budget: an entry is
 /// some 40 bytes and a name 184, so both tables grown to the end come
-/// to some 450 KiB. A Word startup fills the fixed 512 and
-/// loses 44 rows after them, which is what these are for.
-const MORE_ENTRIES: usize = 1536;
-const MORE_NAMES: usize = 1536;
+/// to some 900 KiB. What they are sized by is the longest run gala
+/// has: Word's window takes 85 seconds to stand up and leaves 2241
+/// rows, and at the old 2048 it lost 512 more of five kinds -- 247
+/// unsupported, 202 reached, 34 other, 28 answered and one missing
+/// export, which is the kind that names a program's next wall. A table
+/// grown for the program that starts in forty seconds is not one for
+/// the program that runs for eighty-five; 4096 holds that run with
+/// room over, and a run that still fills it says so in a `?full` line
+/// and is what asks for the next number.
+const MORE_ENTRIES: usize = 3584;
+const MORE_NAMES: usize = 3584;
 
 /// One name from user mode: its text and whether it came from a bulk
 /// report, with `compact`'s scratch beside them.
@@ -399,6 +406,33 @@ impl Ledger {
             return;
         }
         self.bulk += usize::from(bulk);
+    }
+
+    /// Empties the table for a dump: its rows (the fixed table's, then
+    /// those after it) moved to the heap, and how many of the fixed
+    /// table's could not be for want of memory (counted, not printed).
+    /// Never a copy of the fixed table: at 512 rows it is 40 KiB, and a
+    /// dump runs on kernel stacks of 64 KiB (the kiosk supervisor's, the
+    /// boot thread's) that a by-value copy, made twice in an unoptimised
+    /// build, overflowed.
+    fn take_rows(&mut self) -> (Vec<Entry>, u64) {
+        let more = core::mem::take(&mut self.more);
+        let fixed = self.entries.iter().flatten().count();
+        let mut rows: Vec<Entry> = Vec::new();
+        if rows.try_reserve_exact(fixed + more.len()).is_err() {
+            self.entries.iter_mut().for_each(|slot| *slot = None);
+            return (more, fixed as u64);
+        }
+        for slot in self.entries.iter_mut() {
+            if let Some(entry) = slot.take() {
+                // Cannot fail: the room was reserved above.
+                let _ = rows.try_push(entry);
+            }
+        }
+        for entry in more {
+            let _ = rows.try_push(entry);
+        }
+        (rows, 0)
     }
 
     /// Counts one record the table had no room for, under its kind.
@@ -892,17 +926,16 @@ pub fn dump() {
 /// being a developer's boot option and no gap of the program's.
 pub fn dump_keeping(mut keep: Option<&mut Kept>) {
     PRINTING.fetch_add(1, Ordering::SeqCst);
-    let (entries, more, dropped, overflow) = {
+    let (entries, unprinted, dropped, overflow) = {
         let mut ledger = LEDGER.lock();
-        let snapshot =
-            (ledger.entries, core::mem::take(&mut ledger.more), ledger.dropped, ledger.overflow);
-        ledger.entries = [None; ENTRIES];
+        let (entries, unprinted) = ledger.take_rows();
+        let snapshot = (entries, unprinted, ledger.dropped, ledger.overflow);
         ledger.dropped = [None; DROPPED_KINDS];
         ledger.overflow = 0;
         ledger.bulk = 0;
         snapshot
     };
-    for entry in entries.iter().flatten().chain(more.iter()) {
+    for entry in entries.iter() {
         crate::kprintln!("ledger: {}", Json(entry));
         if let Some(kept) = &mut keep {
             kept.keep(row_of(entry));
@@ -913,7 +946,7 @@ pub fn dump_keeping(mut keep: Option<&mut Kept>) {
     // no room left, "?bulk" the bulk cap, "?" the kinds `dropped` itself
     // had no room to name.
     let mut named = 0;
-    let mut rows = entries.iter().flatten().count() + more.len();
+    let mut rows = entries.len();
     for d in dropped.iter().flatten() {
         rows += 1;
         let service = if d.bulk { "?bulk" } else { "?full" };
@@ -940,7 +973,7 @@ pub fn dump_keeping(mut keep: Option<&mut Kept>) {
             was
         };
         let kept_out: u64 = hits[..held].iter().sum();
-        let empty = rows == 0 && overflow == 0 && kept_out == 0;
+        let empty = rows == 0 && unprinted == 0 && overflow == 0 && kept_out == 0;
         if !empty {
             for i in 0..held {
                 // `set_except` takes plain text only, which is what a
@@ -951,6 +984,16 @@ pub fn dump_keeping(mut keep: Option<&mut Kept>) {
                     r#"ledger: {{"service":"?except","what":"{text}","detail":0,"hits":{hits},"first":0,"last":0}}"#
                 );
             }
+        }
+    }
+    // Rows the dump had no memory to copy out: counted, so that a dump
+    // short of them does not read as a program that hit nothing.
+    if unprinted > 0 {
+        crate::kprintln!(
+            r#"ledger: {{"service":"?","what":"no memory to print","detail":0,"hits":{unprinted},"first":0,"last":0}}"#
+        );
+        if let Some(kept) = &mut keep {
+            kept.keep(Row::new(b"?", "no memory to print", 0, unprinted, 0, 0));
         }
     }
     if overflow > named {
@@ -1138,6 +1181,24 @@ mod tests {
             0,
         );
         assert_eq!(rows(&ledger), BULK_ENTRIES + 1);
+    }
+
+    /// A dump takes every row out (the fixed table's first, then those
+    /// after it) and leaves the table empty, without copying the table.
+    #[test]
+    fn a_dump_takes_every_row_in_order_and_empties_the_table() {
+        let mut ledger = empty();
+        for i in 0..ENTRIES + 3 {
+            ledger.add(
+                Key { service: Service::Kernel("f"), what: "flag", detail: i as u64 },
+                false,
+                0,
+            );
+        }
+        let (rows_taken, unprinted) = ledger.take_rows();
+        assert_eq!((rows_taken.len(), unprinted), (ENTRIES + 3, 0));
+        assert!(rows_taken.iter().enumerate().all(|(i, e)| e.key.detail == i as u64));
+        assert_eq!(rows(&ledger), 0);
     }
 
     /// Entries past the fixed table are kept, not dropped, and the cap

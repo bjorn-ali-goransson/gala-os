@@ -301,6 +301,42 @@ pub const LOCAL_SYSTEM: Sid = Sid::new(5, &[18]);
 pub const ADMINISTRATORS: Sid = Sid::new(5, &[32, 544]);
 pub const LOGON_SID: Sid = Sid::new(5, &[5, 0, LOGON_ID as u32]);
 
+/// The privileges an elevated administrator's token holds (`whoami
+/// /priv` in an elevated prompt), as (LUID, enabled): SeIncreaseQuota 5,
+/// SeSecurity 8, SeTakeOwnership 9, SeLoadDriver 10, SeSystemProfile 11,
+/// SeSystemtime 12, SeProfileSingleProcess 13, SeIncreaseBasePriority 14,
+/// SeCreatePagefile 15, SeBackup 17, SeRestore 18, SeShutdown 19,
+/// SeDebug 20, SeSystemEnvironment 22, SeChangeNotify 23,
+/// SeRemoteShutdown 24, SeUndock 25, SeManageVolume 28, SeImpersonate 29,
+/// SeCreateGlobal 30, SeIncreaseWorkingSet 33, SeTimeZone 34,
+/// SeCreateSymbolicLink 35, SeDelegateSessionUserImpersonate 36.
+const ADMIN_HELD: [(u64, bool); 24] = [
+    (5, false),
+    (8, false),
+    (9, false),
+    (10, false),
+    (11, false),
+    (12, false),
+    (13, false),
+    (14, false),
+    (15, false),
+    (17, false),
+    (18, false),
+    (19, false),
+    (20, false),
+    (22, false),
+    (23, true),
+    (24, false),
+    (25, false),
+    (28, false),
+    (29, true),
+    (30, true),
+    (33, false),
+    (34, false),
+    (35, false),
+    (36, false),
+];
+
 /// The groups of a standard interactive user's token, as Windows gives
 /// them (SE_GROUP_MANDATORY | ENABLED_BY_DEFAULT | ENABLED = 7; the
 /// logon SID adds SE_GROUP_LOGON_ID; the label is SE_GROUP_INTEGRITY |
@@ -392,6 +428,53 @@ impl TokenData {
         Ok(())
     }
 
+    /// The privileges become an elevated administrator's (ADMIN_HELD).
+    fn hold_admin_privileges(&mut self) -> Result<(), NtStatus> {
+        self.privileges.clear();
+        for (luid, on) in ADMIN_HELD {
+            let attributes =
+                if on { SE_PRIVILEGE_ENABLED_BY_DEFAULT | SE_PRIVILEGE_ENABLED } else { 0 };
+            self.privileges
+                .try_push(Privilege { luid, attributes })
+                .map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(())
+    }
+
+    /// A logon's standard user token (`standard_user`) made an
+    /// administrator's, as LogonUserW gives an account in the local
+    /// Administrators group when nothing splits it (a network logon, as
+    /// Win32-OpenSSH's sessions of an administrator are elevated):
+    /// BUILTIN\Administrators enabled and the owner, the High label, the
+    /// privileges an elevated administrator holds, a default DACL of
+    /// GENERIC_ALL to Administrators and SYSTEM, read and execute to the
+    /// logon SID; TokenElevationType 1 (not split).
+    pub fn administrator(mut self) -> Result<TokenData, NtStatus> {
+        let at = self.groups.iter().position(|g| g.sid == Sid::new(5, &[32, 545])).unwrap_or(0);
+        self.groups
+            .try_insert(at, Group { sid: ADMINISTRATORS, attributes: SE_GROUP_OWNER | 7 })
+            .map_err(|_| NtStatus::NO_MEMORY)?;
+        for g in self.groups.iter_mut() {
+            if g.sid.is_label() {
+                g.sid = Sid::new(16, &[12288]);
+            }
+        }
+        self.hold_admin_privileges()?;
+        let logon_sid = self
+            .groups
+            .iter()
+            .find(|g| g.attributes & SE_GROUP_LOGON_ID == SE_GROUP_LOGON_ID)
+            .map_or(LOGON_SID, |g| g.sid);
+        self.owner = ADMINISTRATORS;
+        self.default_dacl = acl(&[
+            (0x1000_0000, ADMINISTRATORS),
+            (0x1000_0000, LOCAL_SYSTEM),
+            (0xa000_0000, logon_sid),
+        ])?;
+        self.elevation_type = 1;
+        Ok(self)
+    }
+
     /// The boot user's primary token: the standard user's groups and
     /// privileges, owner the user, the default DACL Windows gives such a
     /// user (GENERIC_ALL to the user and SYSTEM, GENERIC_READ |
@@ -431,49 +514,7 @@ impl TokenData {
                 g.sid = Sid::new(16, &[12288]);
             }
         }
-        // (LUID, enabled): SeIncreaseQuota 5, SeSecurity 8,
-        // SeTakeOwnership 9, SeLoadDriver 10, SeSystemProfile 11,
-        // SeSystemtime 12, SeProfileSingleProcess 13,
-        // SeIncreaseBasePriority 14, SeCreatePagefile 15, SeBackup 17,
-        // SeRestore 18, SeShutdown 19, SeDebug 20, SeSystemEnvironment 22,
-        // SeChangeNotify 23, SeRemoteShutdown 24, SeUndock 25,
-        // SeManageVolume 28, SeImpersonate 29, SeCreateGlobal 30,
-        // SeIncreaseWorkingSet 33, SeTimeZone 34, SeCreateSymbolicLink 35,
-        // SeDelegateSessionUserImpersonate 36.
-        const HELD: [(u64, bool); 24] = [
-            (5, false),
-            (8, false),
-            (9, false),
-            (10, false),
-            (11, false),
-            (12, false),
-            (13, false),
-            (14, false),
-            (15, false),
-            (17, false),
-            (18, false),
-            (19, false),
-            (20, false),
-            (22, false),
-            (23, true),
-            (24, false),
-            (25, false),
-            (28, false),
-            (29, true),
-            (30, true),
-            (33, false),
-            (34, false),
-            (35, false),
-            (36, false),
-        ];
-        data.privileges.clear();
-        for (luid, on) in HELD {
-            let attributes =
-                if on { SE_PRIVILEGE_ENABLED_BY_DEFAULT | SE_PRIVILEGE_ENABLED } else { 0 };
-            data.privileges
-                .try_push(Privilege { luid, attributes })
-                .map_err(|_| NtStatus::NO_MEMORY)?;
-        }
+        data.hold_admin_privileges()?;
         data.owner = ADMINISTRATORS;
         data.default_dacl = acl(&[
             (0x1000_0000, ADMINISTRATORS),

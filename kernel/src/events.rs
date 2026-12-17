@@ -95,9 +95,15 @@ pub enum Category {
     /// break, a full input queue) and modem line changes; the port and
     /// the process.
     Serial = 4194304,
+    /// Kiosk mode (nt::kiosk): entered and left (and who left), each
+    /// start of its program, its end (exit status or exception), each
+    /// restart and its delay, the watchdog ending a program that stopped
+    /// answering, and each system key combination held back.
+    Kiosk = 8388608,
 }
 
-const NAMES: [(&str, u32); 23] = [
+const NAMES: [(&str, u32); 24] = [
+    ("kiosk", Category::Kiosk as u32),
     ("serial", Category::Serial as u32),
     ("firmware", Category::Firmware as u32),
     ("setup", Category::Setup as u32),

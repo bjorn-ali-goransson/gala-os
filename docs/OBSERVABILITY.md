@@ -184,6 +184,25 @@ port. Lines that tools and agents rely on:
   state dump's sessions line says which session the console shows, and
   each session's line what shows its desktop (a bare one `presenter none;
   never shown: <why>`).
+- Kiosk mode (`kernel/src/nt/kiosk.rs`, ARCHITECTURE "Kiosk mode"):
+  `kiosk: kiosk mode at boot: <program> <args> (watchdog N s)`, `kiosk:
+  entered by pid P (gala.exe, user U): ...; kept for every boot`,
+  `kiosk: started <program> <args> (pid P, run R)`, `kiosk: <program>
+  (pid P) ended with status 0x... (<exception name>) after N ms[, ended
+  by the watchdog]` followed by the `ledger:` dump and gap report a
+  `run=` program's end gets (a crash's `crash report:` lines come from
+  the process's end), `kiosk: restarting <program> in N ms (restart
+  K)`, the warning `kiosk: watchdog: <program> (pid P) has left its
+  input untaken for N s (limit L s): ending it`, `kiosk: cannot start
+  <program>: <status>`, `kiosk: held back Alt+F4 (vk 0x73)` for each
+  system key combination the desktop kept from the program, the warning
+  `kiosk: pid P (gala.exe, user U) asked to leave kiosk mode and is not
+  an administrator: refused`, and `kiosk: left by pid P (gala.exe, user
+  U): <program> (pid Q) keeps running; the shell is back`. The state
+  dump's `statedump: kiosk:` line (and `gala kiosk`) has the program,
+  the watchdog, the running pid and run, the restarts (and how many by
+  the watchdog), the last exit, when the next start is due and the keys
+  held back.
 - `console N: Ctrl+C k` and `console N: pid P tid T (name) takes Ctrl+C
   k after m ms`, with a warning `took Ctrl+C k late` from 250 ms: when
   each process's control handler took the event.
@@ -229,8 +248,14 @@ port. Lines that tools and agents rely on:
   ports"): at boot `serial: \Device\Serial1 (COM2): a 16550 at I/O
   0x2f8, IRQ 3 not routed (polled every millisecond while open)` (or
   `serial: no UART at I/O 0x2f8 (COM2)`, or why a port found was not
-  named); `serial: COM2 opened by pid P: 115200 baud 8N1, DTR on, RTS
-  on, flow none, lines CTS DSR DCD`, `serial: COM2: open by pid P
+  named); for each USB serial adapter, at boot or when it is plugged
+  in, `serial: \Device\USBSER000 (COM3): FTDI on USB port 5 (0403:6001,
+  device 1)` (or `serial: the FTDI on USB port P (V:P) not named (...):
+  no program can open it`), and when it goes `serial: COM3: the device
+  is gone (\Device\USBSER000 and COM3 removed; pid P has it open: its
+  requests fail from now on)`; `serial: COM2 (16550) opened by pid P:
+  115200 baud 8N1, DTR on, RTS on, flow none, lines CTS DSR DCD` (the
+  transport named: `16550`, `FTDI`, `CDC-ACM`), `serial: COM2: open by pid P
   refused: pid Q has it open`, `serial: COM2: <settings> (set by pid
   P)` when they changed, warnings for the first line error of each kind
   in an open and for a full input queue, `serial: COM2: lines now ...`,
@@ -239,7 +264,16 @@ port. Lines that tools and agents rely on:
   an IOCTL gala lacks are ledger rows (`serial`,
   `NtDeviceIoControlFile`). A read that waited for bytes that never
   came shows as `0 bytes received`; bytes the program never read as
-  `unread`.
+  `unread`. The adapter's own side: `usb: serial: FTDI|CDC-ACM on port
+  N (V:P), bulk in A/MPS out A/MPS, <status bytes on every packet in,
+  latency timer 16 ms | SERIAL_STATE on A/MPS, ACM capabilities C | no
+  notification endpoint ...>` when it is set up, `usb: serial: port N:
+  SERIAL_STATE 0x.... (DCD x, DSR y)` for the first and each change,
+  `usb: serial: port N: request R (value V) refused: <error>` for a
+  setting the adapter stalled (the program gets
+  STATUS_IO_DEVICE_ERROR), `usb: serial: port N: SET_CONTROL_LINE_STATE
+  refused ...; the function has no DTR and RTS`, and `usb: serial: port
+  N: FTDI gone (X bytes in, Y out, Z SERIAL_STATE notifications)`.
 - The wireless interfaces and wlanapi's sessions (`kernel/src/nt/wlan/`,
   ARCHITECTURE "Wireless interfaces and wlanapi"): `wlan: sim (1
   interface)` when `wlan=` is given (`wlan: "x": not a mode` for one
@@ -490,7 +524,7 @@ fails the scenario that lost them and names how many.
 | `ipc` | pipes: `pipe create` (pipe number, name, message type, instance), `pipe connect`, `pipe write` (`end`, `to`, `off`: the offset of its first byte in the stream to that end, `bytes`, `queued`), `pipe read` (`end`, `off`, `bytes`, `left`; `by` may be the writer completing a waiting read), `pipe disconnect` (`unread`: bytes discarded), `pipe close`; I/O completion ports: `iocp post` (port number, key, ctx, status, bytes, depth) and `iocp dequeue` (the same with `queued_t` and `queued_by`: when and by which thread the packet was queued); Linux memfds: `lx memfd` (pid, fd, name, flags, node) and `lx memfd seal` (pid, fd, seals asked for, errno or 0). Linux AF_UNIX sockets: `lx unix` (pid, fd, op: socketpair, bind, listen, connect, accept with `new_fd` and `peer_pid`, close of a named socket; the name, a path or `@` and an abstract name; errno or 0: a refused bind, listen or connect is here) and `lx unix rights` (pid, fd, what: sent, received, dropped; count). The window station's clipboard: `clipboard` (pid, tid, session, station; op `open`, `open denied` with the holder, `empty` with the previous owner, `set` and `get` with format, kind and size, `get`'s `source` for a synthesized format and `from_pid`, `close` with `changed` and the listeners told, `listener`; ARCHITECTURE "The clipboard"; scenario `clipboard_test`). Scenario `events_ipc` |
 | `mock` | live mocking's changes (clock control, record/replay) |
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed`; the card's DHCP lease (`dhcp lease`: address, prefix, server, gateway, seconds), its renewal (`dhcp renewed`: address, prefix, server, seconds; no address change) and its loss (`dhcp lost`, with `why` `card gone` when its adapter was unplugged); a USB adapter unplugged (`card gone`: its usb `id`, `mac`, the interface `index`), one adopted (`card adopted`: `id`, `port`, `mac`, `index`) and one left without a card, every slot taken (`card refused`: `id`, `port`, `why`); the DHCP and link events carry the card's interface `index`; a lease carried across a kernel handover taken over (`dhcp carried`: address, prefix, server, seconds, `left` and `renewal` in seconds) or not (`dhcp not kept`: address, prefix, `why`); the card's link going down and coming back (`link down`, `link up`); wlanapi's sessions (`wlan`, its `what` `open` with the `interfaces`, `query` with the `opcode` and the `size` or failing `status`, `scan` with the `bsses`, the sessions `told` and those whose queue was `full`, `register` with the `sources` and `previous` ones, `notify` with the `source` and `code`, `close`; each with its `session` and `pid`) |
-| `usb` | USB devices plugged in and unplugged while gala runs (usb::service_thread; ARCHITECTURE "USB"): `usb attached` and `usb detached` (`port`, `id`: the device's number since boot, `kind`, `vendor` and `product` in hex, `slot`) and `usb failed` (`port`) for one that could not be set up. Devices present at boot are not events. Scenario `nic_hotplug_test` |
+| `usb` | USB devices plugged in and unplugged while gala runs (usb::service_thread; ARCHITECTURE "USB"): `usb attached` and `usb detached` (`port`, `id`: the device's number since boot, `kind`, `vendor` and `product` in hex, `slot`) and `usb failed` (`port`) for one that could not be set up. Devices present at boot are not events. Scenarios `nic_hotplug_test`, `usb_serial` |
 | `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
 | `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console ctrl`, `console ctrl taken`; `program start` (a console program started from the desktop, once its console host is input idle: id, host, target, pid, waited_ms, status; STATUS_PROCESS_IS_TERMINATING when the host ended first, with a `desktop: ... not started: its console host ... ended` warning; scenario `wasm_launch`) |
 | `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
@@ -511,7 +545,8 @@ the `pid`, the path `asked` for and the path `served` (scenario
 | `window` | `create` (hwnd, parent, pid, session), `describe` (tid, class, text once user32 knows them), `destroy`, `button` and `key` (the desktop's delivery: message, window, owner; the screen point or virtual key), `pointer` (each change of the mouse buttons the desktop takes, wherever it goes: pressed and released bits, x, y and `to`, what got it: the shell's own targets such as `Start` or `LinuxEntry(0)`, `Client(<window>)`, `capture <window>`, `the end of a popup grab`; a screen check that finds the screen behind tells from these whether, and where, its click arrived), `input taken` (a button or key its program took from the queue: message, window, owner; `by` the taking thread), `popup grab ended` (a press outside the windows of a popup grab's owner ended it: the grab's window, owner, the screen point; the press went nowhere else), `other session` (a process asks about, sends or posts to another session's HWND), `start menu` (a tile clicked: op `start`, `install` (`gala install <id>`) or `missing`; session, name, target (the path or the package id), pid, status; scenario `start_menu`; the Linux distributions section's: op `linux install`, `linux desktop`, `linux terminal`, `linux app` with name, target, pid, status; `linux progress` with name, state, percent; `linux prefs` with hidden, collapsed, dismissed, status; scenario `linux_menu`), `tray` (a Shell_NotifyIcon message on the notification area: op, the NIM_ number, session, pid, hwnd, id, flags, status; with `desktop: notification-area icon added/deleted` log lines for adds and deletes; scenario `tray_test`); `winsta`: `connect` (a process's window station and desktop at its first window station call: pid, session, station, desktop, `from`: `logon`, `startupinfo`, `parent`, `handle`), `connect failed` (the name it asked for, the status), `made` (a logon session's station). Scenario `winsta_test`; `presenter`: `live` (a session's desktop laid out: session, presenter, w, h; a bare one, which nothing can show, `bare`: why), `attach` (GalaSession attached a presenter: session, presenter, was, w, h), `console` (a console switch: session, from (-1: none), was, kept windows, w, h). Scenarios `presenter_test`, `server_windows` (the server kernel's `live`, presenter none, `bare`), `noscreen_windows` and `server_profile_windows` (the desktop kernel's bare `live` without a screen and in the server profile) |
 | `setup` | installing gala onto a disk (ARCHITECTURE "Installing gala onto a disk"), from `gala setup` or `installer.exe` alike: one `setup` event a report of the `setup` library's (GalaDesktopAction's ACTION_SETUP_STEP), with `pid`, `step` (`disks`: a disk listed for a choice, `confirm`: its erasure asked, or the choice between its free space and erasing it (or, unattended, confirmed by the answer file), `release`, `partition`, `esp`, `flush`, `done`, `cancelled`, `answer`: an unattended install's answer file read, or its rule refused with the reason (`answer failed: refused: disk = 0 picks disk 0, which holds gala's C: ...`), `reboot`: the restart its `reboot = yes` asks for, `boot entry`: the firmware's boot entry made for gala's loader when the removable-media path is another system's, its `done` words naming the `Boot####` and BootOrder, its `failed` ones why none was made, which `gala setup` prints and the install goes on from, `bios boot`: on a BIOS machine, Limine's BIOS boot code written, its `done` words naming sector 0 and the BIOS boot partition), `state` (`noted`, `started`, `done`, `failed`), `disk` (-1 for none), `error` (the Windows error of a failed step, else 0) and `text` (the words the front end shows). Each is also a `setup: pid P: <step> <state>[ (disk D)][ (error E)]: <text>` line whatever the mask, so a failed install says in the serial log at which step and with which error it stopped. The kernel's own `unattended` event (`path`: the answer file it found on the boot medium) comes before an unattended install's steps, with an `unattended: <path> is on the boot medium: gala.exe setup --answer ... runs as SYSTEM` line and, once it ends, `unattended: gala setup --answer ended: Exit(N)`. A free-space install's `partition` words name the partitions kept and gala's by number and place (`partition done (disk 0): disk partitioned: 2 partitions kept; EFI system partition 256 MiB (partition 3) and gala's C: 191 MiB (partition 4) in the free space at 33 MiB`), its refusals the reason and what gala needs (`partition failed (disk 0): the free space (210 MiB at 301 MiB) is too small: gala needs 320 MiB ...; nothing written`, an MBR disk, a disk with no table, an EFI system partition that is not FAT32, holds one of gala's paths or lacks the room), its `esp` words where gala's loader went, and its `done` words how the disk boots gala: at the removable-media path, through the boot entry made (`boot entry done (disk 0): boot entry Boot0004 "gala" (a new entry) names \EFI\gala\BOOTX64.EFI on partition 1, first of the 5 in BootOrder`), or not by itself when none could be made. On a BIOS machine the `partition` words name the BIOS boot partition too (`..., BIOS boot partition 1007 KiB (partition 3)`), the `done` words say the disk boots by BIOS and by UEFI, and a free-space install, or a release without Limine's BIOS boot code, is refused at `partition` with the reason and nothing written. The firmware's variables written for it are `efi:` lines and `efivar` events (`firmware`), and the next boot's `efi: booted through Boot0004 "gala"` says it came through that entry. Scenarios `install_gui`, `install_from_menu`, `install_bios`, `install_unattended`, `install_unattended_refused`, `install_free_space`, `install_free_space_esp` |
 | `firmware` | the firmware's variables (ARCHITECTURE "UEFI runtime services"): an `efivar` event for every NtQuerySystemEnvironmentValueEx and NtSetSystemEnvironmentValueEx that reaches the firmware or is refused (`pid`, `op`: get or set, `name`, `guid` in registry form, `attributes`, `bytes`, `efi`: the EFI_STATUS's name, `status`: the NT status answered). Without the category, a write or delete is an `efi: pid P sets "Boot0004" {8BE4DF61-...} (110 bytes, attributes 0x7)` line and a call that fails other than by an answer (not found, buffer too small) a warning. At boot, `efi: runtime services at ...` (or `efi: no runtime services (<why>)`, or `... not callable: <why>`) and `efi: booted through Boot#### "<description>"` say whether the variables are there and which boot option booted the machine; between them one `efi: region <start>..<end> type <n> attributes <a>: <how mapped>` line per runtime region the identity map holds and `efi: GetVariable at ..., SetVariable at ...; bounce buffer at ...`, what a fault inside the firmware is read against. Scenarios `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`, `install_free_space_esp`, `arm_install_free_space_esp` |
-| `serial` | the serial ports (nt::serial, ARCHITECTURE "Serial ports"): `serial` events with `what` and the `port` (`COM2`) and `pid`: `open` (`lines`: the modem status bits), `refused` (`owner`: who has it open), `close` (`received`, `sent`, `unread`, and the `overrun`, `parity`, `framing`, `breaks` and `queue_overrun` counts), `settings` (`baud`, `line` as `8N1`, the handflow's `control` and `replace`), `timeouts` (the five COMMTIMEOUTS values), `purge` (`flags`), `error` (`kind`: overrun, parity, framing, break, or queue full with `lost`), `lines` (the modem status bits after a change). Without the category: `serial:` lines for the port found, each open with its settings and lines, a refused open, the settings when they change, the first line error of each kind per open and a full queue (warnings), line changes and each close with its counts; the state dump's `statedump: serial:` line has each port's state. In `serial_test`'s scenario xtask's peer adds `xtask: serial peer:` lines after the run (WORKFLOW `SERIAL_SCENARIOS`) |
+| `serial` | the serial ports (nt::serial, ARCHITECTURE "Serial ports"): `serial` events with `what` and the `port` (`COM2`) and `pid`: `attached` (a USB adapter named after boot: `device`, `kind`, `usb_port`, `id`; those at boot are in the log only), `gone` (its adapter unplugged: `device`, and the `pid` that has it open, 0 for none), `open` (`lines`: the modem status bits, `kind`: the transport), `refused` (`owner`: who has it open), `close` (`received`, `sent`, `unread`, and the `overrun`, `parity`, `framing`, `breaks` and `queue_overrun` counts), `settings` (`baud`, `line` as `8N1`, the handflow's `control` and `replace`), `timeouts` (the five COMMTIMEOUTS values), `purge` (`flags`), `error` (`kind`: overrun, parity, framing, break, or queue full with `lost`), `lines` (the modem status bits after a change). Without the category: `serial:` lines for the port found, each open with its settings and lines, a refused open, the settings when they change, the first line error of each kind per open and a full queue (warnings), line changes and each close with its counts; the state dump's `statedump: serial:` line has each port's state and transport. In `serial_test`'s and `usb_serial`'s scenarios xtask's peer adds `xtask: serial peer:` lines after the run (WORKFLOW `SERIAL_SCENARIOS`, `USB_SERIAL_SCENARIOS`) |
+| `kiosk` | kiosk mode (nt::kiosk, ARCHITECTURE "Kiosk mode"): `kiosk enter` (`program`, `by`: `boot` or the user, `pid`, `watchdog`), `kiosk start` (`program`, `pid`, `run`), `kiosk exit` (`program`, `pid`, `status`, `ran_ms`, `watchdog`: whether the watchdog ended it), `kiosk restart` (`program`, `delay_ms`, `restart`), `kiosk watchdog` (`program`, `pid`, `waited_ms`, `limit_s`), `kiosk not started` (`program`, `status`), `kiosk key held back` (`keys`, `vk`), `kiosk refused` (`what`, `by`, `pid`, `image`: a standard user's `gala kiosk off` or `gala kiosk <program>`), `kiosk leave` (`program`, `by`, `pid`, `image`, `running`: the program's pid, which keeps running). The same as `kiosk:` log lines, which come whatever the mask. Scenarios `kiosk`, `kiosk_watchdog` |
 
 A `record` boot's recording also goes to this port (`"ev":"rec"`,
 whatever the mask; extracted to `<iso>.rec`).
@@ -630,15 +665,17 @@ opentelemetry-proto's definitions:
 Every STATUS_NOT_IMPLEMENTED, STATUS_INVALID_SYSTEM_SERVICE, unknown
 information class, unsupported flag or TODO path increments a counter
 keyed by (service, what, detail) in a table of 512 entries, and then
-on the heap, which the table grows into fallibly by at most 1536 more.
+on the heap, which the table grows into fallibly by at most 3584 more.
 A record there is no room for is still counted under its kind, so a
 dump says what it lost: one line per kind, `?full` for both tables full
 and `?bulk` for the bulk cap below, with `?` / `ledger full` for the
-kinds past the 32 the drop table itself names. The 1536 is a guard
+kinds past the 32 the drop table itself names; a dump that had no
+memory to copy the table's rows out prints them as one `?` / `no
+memory to print` line with their count. The 3584 is a guard
 against a caller that reports a new name per call, in the spirit of
 `stack_at=`'s cap, and not a budget: a Word startup fills the fixed 512
 and loses 44 rows of four kinds after them, which is what the heap
-part is for. When running a real program, this list is the work queue,
+part is for. The number these tables are sized by is the longest run gala has: Word's window takes 85 seconds to stand up and leaves 2241 rows, and at the old 2048 it lost 512 more of five kinds -- one of them a `missing export`, the kind that names a program's next wall -- so the 4096 is a table for the program that runs, not for the one that starts. When running a real program, this list is the work queue,
 ranked by how often it was hit (scenario `ledger_test`).
 
 Names from user mode (`GalaRecordMissing`, the registry's absent keys)
@@ -662,7 +699,7 @@ Invariants (`nt::ledger`): each dump gives back the names no
 entry uses any more, so the table holds the names of the gaps since the
 last dump, not every name of the boot; and bulk reports (the registry's
 `absent key`s, thousands in an Office install) hold at most three
-quarters of either table (1536 of 2048), which is the share the fixed
+quarters of either table (3072 of 4096), which is the share the fixed
 table alone gave them, so a rarer gap such as a missing DLL still
 finds room for its name between two dumps. Whether those caps are
 right is in the dump: `?bulk` lines are the caps working as meant, while a `?full` line
@@ -689,12 +726,12 @@ exists; for one that does not, only the program's own log does.
 
 `ledger_except=<text>[,<text>...]` keeps the gaps whose names hold one
 of the texts out of the table altogether -- no name, no record and no
-hit -- so that the 2048 records go to the rest. The texts are parts of a
+hit -- so that the 4096 records go to the rest. The texts are parts of a
 name and are compared without regard to case, so one text covers a
 family a program reports once in every module it loads:
 `register_frame` holds both the registering and the deregistering name
 and is 86 of the 409 records a Word startup leaves, a fifth of them
-and as many of the 2048 names. What the filter is not for is a gap that is
+and as many of the 4096 names. What the filter is not for is a gap that is
 merely known, because a record it keeps out is one the next reader does
 not see: every dump says how many records each text kept out, as
 `?except` lines, the texts that kept out none included -- a name a dump
@@ -1744,7 +1781,8 @@ a new line, since QEMU's end can cut the guest's last one off):
    WlanCloseHandle has a session whose notification thread is still
    `waiting`), the serial ports when the machine has one (`statedump:
    serial: COM2 (\Device\Serial1, I/O 0x2f8, IRQ 3 polled) open by pid
-   P: <settings>, lines CTS DSR DCD, Q of C bytes queued, ... mask M
+   P: <settings>, or `COM3 (\Device\USBSER000, FTDI on USB port 5
+   (0403:6001, device 1)) gone|closed|open by pid P: ...`, lines CTS DSR DCD, Q of C bytes queued, ... mask M
    history H, W waiting (one in WaitCommEvent), timeouts ...`: a program
    stuck in a read or WaitCommEvent shows as a waiter on an empty queue
    or an empty history),

@@ -2,9 +2,11 @@
 //! phase S3's minimal part): the boot user `gala` (RID 1001, empty
 //! password) and the accounts under `\Registry\Machine\SAM\Gala\Users`
 //! (one subkey per user name: `Rid` REG_DWORD, `NtHash` REG_BINARY, the
-//! MD4 of the UTF-16LE password, the NT hash NTLM uses too). A logon
+//! MD4 of the UTF-16LE password, the NT hash NTLM uses too; `Admin`
+//! REG_DWORD 1 for a member of the local Administrators group). A logon
 //! checks the password and makes a primary token in a new logon session
-//! with the groups Windows gives that logon type.
+//! with the groups Windows gives that logon type (an administrator's
+//! made elevated, `TokenData::administrator`).
 //!
 //! TODO: the account key is readable by programs (on Windows the SAM is
 //! SYSTEM's); managing accounts (NetUserAdd); LsaLogonUser and S4U (S4).
@@ -117,10 +119,10 @@ fn same_ascii(a: &[u16], b: &str) -> bool {
         && a.iter().zip(b.bytes()).all(|(&c, b)| c < 128 && (c as u8).eq_ignore_ascii_case(&b))
 }
 
-/// The account `name`: (RID, NT hash).
-fn account(name: &[u16]) -> Result<(u32, [u8; 16]), NtStatus> {
+/// The account `name`: (RID, NT hash, whether it is an administrator).
+fn account(name: &[u16]) -> Result<(u32, [u8; 16], bool), NtStatus> {
     if same_ascii(name, "gala") {
-        return Ok((BOOT_USER_RID, nt_hash(&[])?));
+        return Ok((BOOT_USER_RID, nt_hash(&[])?, false));
     }
     if name.is_empty() || name.contains(&u16::from(b'\\')) {
         return Err(LOGON_FAILURE);
@@ -132,6 +134,7 @@ fn account(name: &[u16]) -> Result<(u32, [u8; 16]), NtStatus> {
     path.try_extend_from_slice(name).map_err(|_| NtStatus::NO_MEMORY)?;
     let rid = [u16::from(b'R'), u16::from(b'i'), u16::from(b'd')];
     let hash = b"NtHash".map(u16::from);
+    let admin = b"Admin".map(u16::from);
     registry::with(|r| {
         let relative = registry::Registry::absolute(&path)?;
         let id = r.lookup(registry::ROOT, relative).map_err(|_| LOGON_FAILURE)?;
@@ -142,7 +145,8 @@ fn account(name: &[u16]) -> Result<(u32, [u8; 16]), NtStatus> {
         );
         let hash: [u8; 16] =
             hash.data.get(..16).and_then(|b| b.try_into().ok()).ok_or(LOGON_FAILURE)?;
-        Ok((rid, hash))
+        let admin = r.value(id, &admin).is_ok_and(|v| v.data.first().is_some_and(|&b| b == 1));
+        Ok((rid, hash, admin))
     })
 }
 
@@ -211,13 +215,14 @@ pub fn logon(
     }
     // The logon type's groups (an unknown type is invalid).
     let groups = logon_groups(kind)?;
-    let (rid, hash) = account(name)?;
+    let (rid, hash, admin) = account(name)?;
     if let Some(password) = password
         && nt_hash(password)? != hash
     {
         return Err(LOGON_FAILURE);
     }
-    TokenData::standard_user(user_sid(rid), token::next_luid(), &groups)
+    let data = TokenData::standard_user(user_sid(rid), token::next_luid(), &groups)?;
+    if admin { data.administrator() } else { Ok(data) }
 }
 
 /// The standard user's groups, with the logon type's instead of

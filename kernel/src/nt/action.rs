@@ -87,6 +87,18 @@ pub const ACTION_WIFI_NOTE: u32 = 19;
 /// once, for the SSID the text names (STATUS_NOT_FOUND otherwise); the
 /// output its UTF-16, wiped in the kernel once copied out.
 pub const ACTION_WIFI_SECRET: u32 = 20;
+/// Kiosk mode (nt::kiosk): args[0] KIOSK_STATE (the output kiosk mode's
+/// state as ASCII text), KIOSK_SET (the text the program and its
+/// arguments, found as Start finds a program; args[1] the watchdog's
+/// seconds, -1 the default) or KIOSK_OFF. Setting and leaving are for an
+/// elevated caller only (STATUS_PRIVILEGE_NOT_HELD otherwise: never the
+/// program at the screen), logged with who asked; KIOSK_SET while kiosk
+/// mode is on is STATUS_INVALID_DEVICE_STATE, KIOSK_OFF while it is off
+/// STATUS_NOT_FOUND.
+pub const ACTION_KIOSK: u32 = 21;
+pub const KIOSK_STATE: i32 = 0;
+pub const KIOSK_SET: i32 = 1;
+pub const KIOSK_OFF: i32 = 2;
 
 /// The installer's steps by their numbers (user/setup's `Step`).
 pub fn setup_step_name(step: i32) -> Option<&'static str> {
@@ -256,6 +268,41 @@ fn restart(caller: &Caller) -> Result<(), NtStatus> {
     super::platform::restart();
     crate::error!("power: the machine did not restart");
     Err(NtStatus::NOT_SUPPORTED)
+}
+
+/// ACTION_KIOSK for `caller`.
+fn kiosk(r: &Request, caller: &Caller, out: &mut Vec<u8>) -> Result<(), NtStatus> {
+    use super::kiosk;
+    let op = r.args[0];
+    if op == KIOSK_STATE {
+        return kiosk::describe(out);
+    }
+    let who = kiosk::Who::of(caller.pid);
+    let what = match op {
+        KIOSK_SET => "start kiosk mode",
+        KIOSK_OFF => "leave kiosk mode",
+        _ => return Err(NtStatus::INVALID_PARAMETER),
+    };
+    if !caller.elevated {
+        kiosk::refused(&who, what);
+        return Err(NtStatus::PRIVILEGE_NOT_HELD);
+    }
+    if op == KIOSK_OFF {
+        return kiosk::leave(&who);
+    }
+    let mut buf = [0u8; MAX_TEXT];
+    let text = ascii(&r.text, &mut buf).ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+    let (program, args) = split_program(text);
+    if program.is_empty() {
+        return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+    }
+    let path = resolve(program, &caller.desk.shell)?;
+    let watchdog = match r.args[1] {
+        -1 => kiosk::WATCHDOG_DEFAULT_S,
+        s if s >= 0 => s as u32,
+        _ => return Err(NtStatus::INVALID_PARAMETER),
+    };
+    kiosk::set(&who, path, args, watchdog)
 }
 
 /// The list outputs' version and header size.
@@ -453,6 +500,7 @@ pub fn run(
             desktop::wifi_secret(&caller.desk.shell, caller.pid.into(), &r.text, &mut out)?
         }
         ACTION_RESTART => restart(caller)?,
+        ACTION_KIOSK => kiosk(r, caller, &mut out)?,
         ACTION_INSTALL_PROGRESS => {
             let mut id = [0u8; MAX_ID];
             let id = ascii(&r.text, &mut id).ok_or(NtStatus::INVALID_PARAMETER)?;

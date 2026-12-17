@@ -1,6 +1,9 @@
 //! USB: an xHCI host controller driver (`xhci`), the HID boot keyboard
-//! and report-descriptor mouse it reads (`hid`), and the CDC-ECM/NCM
-//! Ethernet adapter it drives (`cdc`); the input thread polls the HID
+//! and report-descriptor mouse it reads (`hid`), the CDC-ECM/NCM
+//! Ethernet adapter it drives (`cdc`), and the serial adapters (CDC-ACM
+//! and FTDI: `serial`, each a COM port of `nt::serial`'s, which reads and
+//! writes them through `serial_receive`, `serial_send` and the rest and
+//! follows them coming and going through `serial_generation`); the input thread polls the HID
 //! devices (`poll`), the network stack sends and receives frames
 //! (`net_send`, `net_receive`, each naming the adapter) and follows
 //! which adapters are plugged in and their links (`net_states`); the
@@ -18,11 +21,14 @@ macro_rules! log {
 
 pub mod cdc;
 pub mod hid;
+pub mod serial;
 pub mod xhci;
 
 #[cfg(not(test))]
 pub use kernel::{
-    dump, init, log_net_stats, net_adapter, net_receive, net_send, net_states, poll, present, stats,
+    dump, init, log_net_stats, net_adapter, net_receive, net_send, net_states, poll, present,
+    serial_generation, serial_line, serial_modem, serial_ports, serial_purge, serial_receive,
+    serial_send, serial_tx_idle, stats,
 };
 
 /// The host tests drive the controller model directly.
@@ -63,20 +69,64 @@ pub fn net_states(_: &mut [xhci::Adapter]) -> usize {
 pub fn dump() {}
 
 #[cfg(test)]
+pub fn serial_generation() -> u32 {
+    0
+}
+
+#[cfg(test)]
+pub fn serial_ports(_: &mut [serial::Info]) -> usize {
+    0
+}
+
+#[cfg(test)]
+pub fn serial_receive(_: u32, _: &mut [u8]) -> Result<serial::Received, serial::Failure> {
+    Err(serial::Failure::Gone)
+}
+
+#[cfg(test)]
+pub fn serial_send(_: u32, _: &[u8]) -> Result<usize, serial::Failure> {
+    Err(serial::Failure::Gone)
+}
+
+#[cfg(test)]
+pub fn serial_tx_idle(_: u32) -> Result<bool, serial::Failure> {
+    Err(serial::Failure::Gone)
+}
+
+#[cfg(test)]
+pub fn serial_line(_: u32, _: &serial::Line) -> Result<(), serial::Failure> {
+    Err(serial::Failure::Gone)
+}
+
+#[cfg(test)]
+pub fn serial_modem(_: u32, _: bool, _: bool) -> Result<(), serial::Failure> {
+    Err(serial::Failure::Gone)
+}
+
+#[cfg(test)]
+pub fn serial_purge(_: u32, _: bool, _: bool) -> Result<(), serial::Failure> {
+    Err(serial::Failure::Gone)
+}
+
+#[cfg(test)]
 pub fn log_net_stats() {}
 
 #[cfg(not(test))]
 mod kernel {
     use super::hid;
+    use super::serial;
     use super::xhci::{Stats, Xhci};
     use crate::arch::mmio::Mmio;
     use crate::arch::pci::{self, Function};
     use crate::disk::hw::KernelPlatform;
     use crate::sync::IrqMutex;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     static USB: IrqMutex<Option<Xhci<KernelPlatform>>> = IrqMutex::new(None);
     static PRESENT: AtomicBool = AtomicBool::new(false);
+    /// Bumped each time a serial adapter comes or goes (`nt::serial`
+    /// follows it: `serial_generation`).
+    static SERIAL_GENERATION: AtomicU32 = AtomicU32::new(0);
 
     /// How often the `usb` thread looks at the ports: a device plugged in
     /// is set up within its debounce (100 ms) and a few of these.
@@ -158,11 +208,13 @@ mod kernel {
         loop {
             crate::runtime::sleep_ms(SERVICE_MS);
             let mut net = false;
+            let mut ser = false;
             let mut changes = [None; 4];
             let mut n = 0;
             match USB.lock().as_mut() {
                 Some(dev) => dev.service(|c| {
                     net |= c.is_net();
+                    ser |= c.is_serial();
                     if let Some(slot) = changes.get_mut(n) {
                         *slot = Some(c);
                     }
@@ -182,6 +234,12 @@ mod kernel {
             }
             if net {
                 crate::net::tcp::kick();
+            }
+            if ser {
+                // The ports follow: `nt::serial` names the new ones and
+                // lets the gone ones go.
+                SERIAL_GENERATION.fetch_add(1, Ordering::AcqRel);
+                crate::nt::serial::kick();
             }
         }
     }
@@ -336,6 +394,47 @@ mod kernel {
                 );
             }
         }
+    }
+
+    /// Bumped each time a serial adapter comes or goes: `nt::serial`
+    /// looks at `serial_ports` again when it changes.
+    pub fn serial_generation() -> u32 {
+        SERIAL_GENERATION.load(Ordering::Acquire)
+    }
+
+    /// The serial adapters in use (`Xhci::serial_ports`).
+    pub fn serial_ports(out: &mut [serial::Info]) -> usize {
+        USB.lock().as_ref().map_or(0, |dev| dev.serial_ports(out))
+    }
+
+    /// What serial adapter `id` received (`Xhci::serial_receive`).
+    pub fn serial_receive(id: u32, out: &mut [u8]) -> Result<serial::Received, serial::Failure> {
+        USB.lock().as_mut().ok_or(serial::Failure::Gone)?.serial_receive(id, out)
+    }
+
+    /// Sends what fits on serial adapter `id` (`Xhci::serial_send`).
+    pub fn serial_send(id: u32, data: &[u8]) -> Result<usize, serial::Failure> {
+        USB.lock().as_mut().ok_or(serial::Failure::Gone)?.serial_send(id, data)
+    }
+
+    /// Whether serial adapter `id` has taken all it was sent.
+    pub fn serial_tx_idle(id: u32) -> Result<bool, serial::Failure> {
+        USB.lock().as_mut().ok_or(serial::Failure::Gone)?.serial_tx_idle(id)
+    }
+
+    /// Sets serial adapter `id`'s line (`Xhci::serial_line`).
+    pub fn serial_line(id: u32, line: &serial::Line) -> Result<(), serial::Failure> {
+        USB.lock().as_mut().ok_or(serial::Failure::Gone)?.serial_line(id, line)
+    }
+
+    /// Sets serial adapter `id`'s DTR and RTS.
+    pub fn serial_modem(id: u32, dtr: bool, rts: bool) -> Result<(), serial::Failure> {
+        USB.lock().as_mut().ok_or(serial::Failure::Gone)?.serial_modem(id, dtr, rts)
+    }
+
+    /// Purges serial adapter `id` (`Xhci::serial_purge`).
+    pub fn serial_purge(id: u32, rx: bool, tx: bool) -> Result<(), serial::Failure> {
+        USB.lock().as_mut().ok_or(serial::Failure::Gone)?.serial_purge(id, rx, tx)
     }
 
     /// The counters and the events no one asked for.
