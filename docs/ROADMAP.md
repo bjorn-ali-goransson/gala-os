@@ -195,7 +195,7 @@ has a section under "Open items".
 | HS | Hygiene sweeps | parked | first sweep and its four leftovers done; no further sweeps until gala runs live (the owner) |
 | PS | Performance sweeps | later | wanted, not scheduled (the owner); reads of existing code for one class of performance defect at a time, each finding measured before it is fixed; beside item 12's profile against Windows |
 | KD | A smaller kernel: what moves to user mode | planned | a test for what belongs in the kernel, and the moves in order: a user-mode services host first, then the network's configuration (the Wi-Fi supplicant and MLME, profiles, DHCP), the shell's chrome and the Wayland server, the x64 translator, kiosk policy and gap-report formatting |
-| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); step 2a done: the boot volume found and read (FAT32), its files checked against the manifest (`boot_from_disk`); next: per-page hashes, then the boot files read from it when used instead of preloaded |
+| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); steps 2a-b done: the boot volume found and read (FAT32), its files and every file's page hashes checked against the manifest (`boot_from_disk`, `boot_pages_tampered`); next: the boot files read from it when used instead of preloaded |
 
 ### NT core services (done, by test)
 
@@ -706,10 +706,12 @@ Out of memory`) and about 64 MiB under SeaBIOS.
      FAT32 reader, every listed file there at its size and one read
      back against its hash (`boot_from_disk`; ARCHITECTURE "The boot
      volume").
-   - b. **Per-page hashes** (next): the signed manifest covers a
-     SHA-256 of every 4 KiB page of every file, so a page read from the
-     disk is checked on every read, a re-read after eviction included.
-   - c. **C:'s boot files backed by the boot volume**: their pages read
+   - b. **Per-page hashes** (done): manifest format 2 carries the
+     SHA-256 of each file's page list (a SHA-256 of every 4 KiB page),
+     the lists in `/boot/gala.pages`; the kernel checks every list at
+     boot and keeps them, so a page read from the disk can be checked on
+     every read (`boot_from_disk`, `boot_pages_tampered`).
+   - c. **C:'s boot files backed by the boot volume** (next): their pages read
      on demand and evictable; an installed disk's Limine config without
      the modules (its own enrolled hash); the installer writes it; a
      memory test at the lower figure.

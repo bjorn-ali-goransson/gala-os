@@ -85,9 +85,12 @@ Lines that tools and agents rely on:
   memory".
 - `boot volume:` (once, after the manifest is verified): the partition
   the boot files came from (disk, first LBA, size, cluster size), how
-  many of the manifest's files are on it at their sizes, and the file
-  read back against its SHA-256; a warning for each file missing or of
-  another size and when the read-back hash differs; or what the boot
+  many of the manifest's files are on it at their sizes, whether their
+  page lists (`/boot/gala.pages`) are the manifest's, and the file read
+  back page by page against them and against its SHA-256; a warning for
+  each file missing or of another size, each page list that is not the
+  manifest's (where it starts in the file), and when a page or the
+  whole read back differs; or what the boot
   medium is when it is not read (a CD, the network, an MBR disk, after a
   handover); ARCHITECTURE "The boot volume". Its cost is the boot phase
   `boot_volume` (after `manifest`).

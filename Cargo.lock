@@ -1036,6 +1036,10 @@ name = "gala_pnp"
 version = "0.1.0"
 
 [[package]]
+name = "gala_sha256"
+version = "0.1.0"
+
+[[package]]
 name = "gala_sharedgpu"
 version = "0.1.0"
 
@@ -1440,6 +1444,7 @@ version = "0.1.0"
 dependencies = [
  "afd_abi",
  "ed25519-compact",
+ "gala_sha256",
  "heapless",
  "libc",
  "lx_abi",
@@ -3272,6 +3277,7 @@ name = "tuf"
 version = "0.1.0"
 dependencies = [
  "ed25519-compact",
+ "gala_sha256",
 ]
 
 [[package]]
@@ -4133,6 +4139,7 @@ dependencies = [
  "ed25519-compact",
  "flate2",
  "fontdue",
+ "gala_sha256",
  "iced-x86",
  "libc",
  "proc-macro2",

@@ -1,6 +1,12 @@
-//! SHA-256 (FIPS 180-4), for the signed manifest's entries (R8). Written
-//! from the standard; no allocation. xtask includes this file too (it
-//! computes the key id the same way).
+//! SHA-256 (FIPS 180-4), for the signed manifest's entries and the boot
+//! files' page lists (R8; ROADMAP MEM step 2). Written from the
+//! standard; no allocation. The kernel (`trust::sha256`) and xtask (which
+//! signs the manifests and writes the page lists) both use this crate.
+
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
 
 /// The round constants: the first 32 bits of the fractional parts of the
 /// cube roots of the first 64 primes (FIPS 180-4, 4.2.2).
@@ -127,24 +133,31 @@ fn compress(h: &mut [u32; 8], block: &[u8]) {
 mod tests {
     use super::{Sha256, digest};
 
-    fn hex(d: [u8; 32]) -> std::string::String {
-        d.iter().map(|b| std::format!("{b:02x}")).collect()
+    /// The digest in lower-case hex (no allocation: the crate's clippy
+    /// rules are the kernel's).
+    fn hex(d: [u8; 32]) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        for (o, b) in out.chunks_exact_mut(2).zip(d) {
+            o[0] = b"0123456789abcdef"[usize::from(b >> 4)];
+            o[1] = b"0123456789abcdef"[usize::from(b & 15)];
+        }
+        out
     }
 
     #[test]
     fn known_answers() {
         // FIPS 180-4 examples (and the empty string).
         assert_eq!(
-            hex(digest(b"")),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            &hex(digest(b""))[..],
+            b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            hex(digest(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            &hex(digest(b"abc"))[..],
+            b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            hex(digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+            &hex(digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))[..],
+            b"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
         // Lengths around the padding's block boundary.
         let a = [b'a'; 1000];
@@ -157,17 +170,20 @@ mod tests {
             (119, "31eba51c313a5c08"),
             (120, "2f3d335432c70b58"),
         ] {
-            assert_eq!(&hex(digest(&a[..n]))[..16], want, "{n} bytes");
+            assert_eq!(&hex(digest(&a[..n]))[..16], want.as_bytes(), "{n} bytes");
         }
         assert_eq!(
-            hex(digest(&[b'a'; 1000])),
-            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+            &hex(digest(&[b'a'; 1000]))[..],
+            b"41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
         );
     }
 
     #[test]
     fn pieces_hash_as_the_whole() {
-        let data: std::vec::Vec<u8> = (0..1000u32).map(|i| (i * 31) as u8).collect();
+        let mut data = [0u8; 1000];
+        for (i, d) in data.iter_mut().enumerate() {
+            *d = (i * 31) as u8;
+        }
         for piece in [1, 3, 55, 63, 64, 65, 200] {
             let mut s = Sha256::new();
             for p in data.chunks(piece) {

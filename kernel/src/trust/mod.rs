@@ -10,7 +10,9 @@
 //! *unsigned build*: it checks nothing and never raises the floor.
 
 pub mod manifest;
-pub mod sha256;
+pub mod pages;
+/// SHA-256, gala's own (its own crate: optimized in test builds too).
+pub use gala_sha256 as sha256;
 
 use crate::boot::BootInfo;
 use crate::sync::IrqMutex;

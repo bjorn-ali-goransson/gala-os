@@ -471,6 +471,37 @@ impl<E, R: FnMut(u64, &mut [u8]) -> Result<(), E>> Fat32<R> {
         Ok(runs)
     }
 
+    /// Reads `out.len()` bytes of the file whose sectors are `runs` (from
+    /// `runs`) at byte `offset`: Err(NotFound) past its end.
+    pub fn read_at(&mut self, runs: &[Run], offset: u64, out: &mut [u8]) -> Result<(), Error<E>> {
+        let end = offset + out.len() as u64;
+        let total: u64 = runs.iter().map(|r| r.count).sum();
+        if end > total * SECTOR as u64 {
+            return Err(Error::NotFound);
+        }
+        let first = offset / SECTOR as u64;
+        let last = end.div_ceil(SECTOR as u64);
+        let mut buf: Vec<u8> = Vec::new();
+        let bytes = (last - first) as usize * SECTOR;
+        buf.try_reserve_exact(bytes).map_err(|_| Error::NoMemory)?;
+        buf.resize(bytes, 0);
+        // The file's sectors first..last, run by run.
+        let (mut at, mut filled) = (0u64, 0usize);
+        for run in runs {
+            let (lo, hi) = (first.max(at), last.min(at + run.count));
+            if lo < hi {
+                let n = (hi - lo) as usize * SECTOR;
+                (self.read)(run.sector + (lo - at), &mut buf[filled..filled + n])
+                    .map_err(Error::Read)?;
+                filled += n;
+            }
+            at += run.count;
+        }
+        let skip = (offset - first * SECTOR as u64) as usize;
+        out.copy_from_slice(&buf[skip..skip + out.len()]);
+        Ok(())
+    }
+
     /// Reads the file's bytes in order, a piece at a time, into `out`.
     pub fn stream(&mut self, file: &Entry, mut out: impl FnMut(&[u8])) -> Result<(), Error<E>> {
         let runs = self.runs(file)?;
@@ -692,5 +723,31 @@ mod tests {
         }
         // The root and /boot stay indexed: no read after the first open.
         assert_eq!(reads.get(), first);
+    }
+
+    #[test]
+    fn reads_at_an_offset_across_runs() {
+        let data: Vec<u8> = (0..3 * 512u32).map(|i| (i % 251) as u8).collect();
+        let mut img = image(&[("f.bin", &data)]);
+        // Fragmented as in the test above: the middle cluster moved.
+        let mut probe = Fat32::mount(reader(&img), SECTORS).unwrap();
+        let g = probe.geometry();
+        let f = probe.open("f.bin").unwrap();
+        drop(probe);
+        let (a, b, c, moved) = (f.first, f.first + 1, f.first + 2, g.clusters);
+        let sector = |c: u32| (g.data_start + u64::from(c - 2)) as usize * SECTOR;
+        let copy = img[sector(b)..sector(b) + SECTOR].to_vec();
+        img[sector(moved)..sector(moved) + SECTOR].copy_from_slice(&copy);
+        fat_entry(&mut img, a).copy_from_slice(&moved.to_le_bytes());
+        fat_entry(&mut img, moved).copy_from_slice(&c.to_le_bytes());
+        let mut fs = Fat32::mount(reader(&img), SECTORS).unwrap();
+        let runs = fs.runs(&f).unwrap();
+        for (offset, len) in [(0, 1), (500, 30), (511, 515), (1000, 536), (0, 1536)] {
+            let mut out = vec![0u8; len];
+            fs.read_at(&runs, offset as u64, &mut out).unwrap();
+            assert_eq!(out, data[offset..offset + len], "{len} at {offset}");
+        }
+        let mut out = [0u8; 2];
+        assert_eq!(fs.read_at(&runs, 1535, &mut out), Err(Error::NotFound));
     }
 }

@@ -18,7 +18,8 @@ use crate::disk::{self, DiskError};
 use crate::fs::fat32::{self, Entry, Fat32};
 use crate::nt::{gpt, status::NtStatus};
 use crate::sync::IrqMutex;
-use crate::trust::{self, sha256::Sha256};
+use crate::trust::{self, manifest, pages, sha256::Sha256};
+use alloc::vec::Vec;
 
 /// The largest file read back whole at boot to check its hash (the one
 /// read is the largest listed file up to this size).
@@ -106,49 +107,186 @@ pub fn find(info: &BootInfo) {
             Err(err) => warn!("boot volume: {}: {err}", e.path),
         }
     }
-    // One file read back whole and hashed: the reader's path from the
-    // directory to the bytes, checked end to end.
+    // The page lists, read whole and checked against the manifest; kept
+    // for checking every page read from the volume.
+    let lists = load_page_lists(&mut fs, &m);
+    // One file read back page by page, each page and the whole checked:
+    // the reader's path from the directory to the bytes, end to end.
     let back = read_back.map(|(path, size, want, f)| {
-        let mut h = Sha256::new();
-        let result = fs.stream(&f, |b| h.update(b)).map(|()| h.finish() == want);
-        (path, size, result)
+        let at = m.page_lists().and_then(|mut l| l.find(|(e, _)| e.path == path)).map(|(_, at)| at);
+        (path, size, read_back_file(&mut fs, &f, want, at))
     });
-    let ok = there == listed && back.as_ref().is_none_or(|(.., r)| *r == Ok(true));
+    let ok = there == listed
+        && matches!(lists, Lists::Checked { .. })
+        && back.as_ref().is_none_or(|(.., r)| matches!(r, ReadBack::Matches { .. }));
     let checked = Checked(back);
     if ok {
         info!(
             "boot volume: partition {} of disk {} (LBA {}, {} sectors, FAT32 with {} sectors a \
-             cluster): {there} of the manifest's {listed} files there at their sizes{checked}",
+             cluster): {there} of the manifest's {listed} files there at their sizes, \
+             {lists}{checked}",
             at.index, at.disk, at.first, at.sectors, g.per_cluster
         );
     } else {
         warn!(
             "boot volume: partition {} of disk {} (LBA {}, {} sectors, FAT32 with {} sectors a \
-             cluster): {there} of the manifest's {listed} files there at their sizes{checked}",
+             cluster): {there} of the manifest's {listed} files there at their sizes, \
+             {lists}{checked}",
             at.index, at.disk, at.first, at.sectors, g.per_cluster
         );
     }
 }
 
-/// Whether a file read back matched its hash (Ok(false): it did not).
-type ReadBack = Result<bool, fat32::Error<DiskError>>;
+/// The page lists (`manifest::PAGES_PATH`) once checked, all of them the
+/// manifest's (None: not read, or one is not).
+static PAGES: IrqMutex<Option<Vec<u8>>> = IrqMutex::new(None);
+
+/// Whether `data` is page `n` of the file whose list starts at `at` in
+/// the checked page lists (None: the lists were not kept). The lock is
+/// taken for the check only: read the page first.
+pub fn page_checked(at: u64, n: u64, data: &[u8]) -> Option<bool> {
+    PAGES.lock().as_ref().map(|bytes| pages::page_matches(bytes, at, n, data))
+}
+
+/// What became of the page lists.
+enum Lists {
+    /// Every list the manifest's: kept (`PAGES`), this many bytes.
+    Checked { bytes: usize, files: usize },
+    /// A version 1 manifest has none.
+    None,
+    /// The file could not be read.
+    Unread(fat32::Error<DiskError>),
+    /// Not as long as the manifest's lists.
+    Length { expected: u64, found: u64 },
+    /// This many lists not the manifest's (each named in a warning).
+    Refused(usize),
+}
+
+impl core::fmt::Display for Lists {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let path = manifest::PAGES_PATH;
+        match self {
+            Lists::Checked { bytes, files } => {
+                write!(f, "their {files} page lists checked ({} KiB of {path})", bytes >> 10)
+            }
+            Lists::None => f.write_str("no page lists (a version 1 manifest)"),
+            Lists::Unread(e) => write!(f, "their page lists NOT read ({path}: {e})"),
+            Lists::Length { expected, found } => write!(
+                f,
+                "their page lists NOT used ({path} is {found} bytes, the manifest's lists \
+                 {expected})"
+            ),
+            Lists::Refused(n) => write!(f, "{n} of their page lists NOT the manifest's"),
+        }
+    }
+}
+
+/// Reads the page lists whole and checks each against the manifest,
+/// keeping them when all match.
+fn load_page_lists<R>(fs: &mut Fat32<R>, m: &manifest::Manifest<'_>) -> Lists
+where
+    R: FnMut(u64, &mut [u8]) -> Result<(), DiskError>,
+{
+    if m.page_lists().is_none() {
+        return Lists::None;
+    }
+    let file = match fs.open(manifest::PAGES_PATH) {
+        Ok(f) if !f.dir => f,
+        Ok(_) => return Lists::Unread(fat32::Error::IsADirectory),
+        Err(e) => return Lists::Unread(e),
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    if bytes.try_reserve_exact(file.size as usize).is_err() {
+        return Lists::Unread(fat32::Error::NoMemory);
+    }
+    bytes.resize(file.size as usize, 0);
+    if let Err(e) = fs.runs(&file).and_then(|runs| fs.read_at(&runs, 0, &mut bytes)) {
+        return Lists::Unread(e);
+    }
+    let checked = pages::check(m, &bytes, |e, at| {
+        warn!(
+            "boot volume: {}'s page list in {} (from byte {at}) is NOT the manifest's",
+            e.path,
+            manifest::PAGES_PATH
+        );
+    });
+    match checked {
+        Ok(files) if files == m.len() => {
+            let n = bytes.len();
+            *PAGES.lock() = Some(bytes);
+            Lists::Checked { bytes: n, files }
+        }
+        Ok(files) => Lists::Refused(m.len() - files),
+        Err(pages::PagesError::NoPageLists) => Lists::None,
+        Err(pages::PagesError::Length { expected, found }) => Lists::Length { expected, found },
+    }
+}
+
+/// Reads the file back a page at a time, each page checked against its
+/// list (when the lists were kept and `at` is where its list starts) and
+/// the whole against `want`.
+fn read_back_file<R>(fs: &mut Fat32<R>, f: &Entry, want: [u8; 32], at: Option<u64>) -> ReadBack
+where
+    R: FnMut(u64, &mut [u8]) -> Result<(), DiskError>,
+{
+    let runs = match fs.runs(f) {
+        Ok(r) => r,
+        Err(e) => return ReadBack::Failed(e),
+    };
+    // Checked under the lock for each page, never held across a read
+    // (a disk read waits).
+    let lists = at.filter(|_| PAGES.lock().is_some());
+    let mut whole = Sha256::new();
+    let mut page = [0u8; manifest::PAGE as usize];
+    let size = u64::from(f.size);
+    let count = size.div_ceil(manifest::PAGE);
+    for n in 0..count {
+        let len = (size - n * manifest::PAGE).min(manifest::PAGE) as usize;
+        if let Err(e) = fs.read_at(&runs, n * manifest::PAGE, &mut page[..len]) {
+            return ReadBack::Failed(e);
+        }
+        if let Some(at) = lists
+            && page_checked(at, n, &page[..len]) != Some(true)
+        {
+            return ReadBack::PageDiffers(n);
+        }
+        whole.update(&page[..len]);
+    }
+    if whole.finish() != want {
+        return ReadBack::WholeDiffers;
+    }
+    ReadBack::Matches { pages: lists.map(|_| count) }
+}
+
+/// How a file read back compared with the manifest.
+enum ReadBack {
+    /// Its SHA-256 matches, and its pages (how many were checked against
+    /// their list; None without the lists).
+    Matches {
+        pages: Option<u64>,
+    },
+    /// Page n is not its list's.
+    PageDiffers(u64),
+    /// Its pages are their lists', the whole not the manifest's SHA-256.
+    WholeDiffers,
+    Failed(fat32::Error<DiskError>),
+}
 
 /// The file read back, for the log line.
 struct Checked<'a>(Option<(&'a str, u64, ReadBack)>);
 
 impl core::fmt::Display for Checked<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match &self.0 {
-            None => Ok(()),
-            Some((path, size, Ok(true))) => {
-                write!(f, "; {path} ({size} bytes) read back, its SHA-256 matches")
+        let Some((path, size, back)) = &self.0 else { return Ok(()) };
+        write!(f, "; {path} ({size} bytes) read back")?;
+        match back {
+            ReadBack::Matches { pages: Some(n) } => {
+                write!(f, ", its {n} pages and its SHA-256 match")
             }
-            Some((path, size, Ok(false))) => {
-                write!(f, "; {path} ({size} bytes) read back, its SHA-256 is NOT the manifest's")
-            }
-            Some((path, size, Err(e))) => {
-                write!(f, "; {path} ({size} bytes) could not be read back: {e}")
-            }
+            ReadBack::Matches { pages: None } => f.write_str(", its SHA-256 matches"),
+            ReadBack::PageDiffers(n) => write!(f, ": its page {n} is NOT its list's"),
+            ReadBack::WholeDiffers => f.write_str(": its SHA-256 is NOT the manifest's"),
+            ReadBack::Failed(e) => write!(f, ": {e}"),
         }
     }
 }
