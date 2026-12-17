@@ -455,6 +455,7 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f72, &[U, U, Hi, U, U]),         // GalaWinEventNotify
     (0x7f73, &[U, U, U]),                // GalaWinEventTake
     (0x7f74, &[U, U, U, U]),             // GalaTrayIcon
+    (0x7f75, &[U]),                      // GalaPointerDevices
     (0x7f78, &[U, U, U, U]),             // GalaKeyedMutex
     // Window stations and desktops: their handles are kernel handles.
     (0x7fa0, &[U, U, U, U, U, Oh]), // GalaUserObjectOpen

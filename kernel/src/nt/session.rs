@@ -414,6 +414,29 @@ pub fn dump() {
             dropped,
             d.shell.popup_grab()
         );
+        let touches = d.shell.touches();
+        for c in touches.down.iter().flatten() {
+            log!(
+                info,
+                "statedump: session {} touch contact {} (pointer {}{}) down at ({}, {}), to {:?}",
+                d.session,
+                c.contact,
+                c.pointer,
+                if c.primary { ", primary" } else { "" },
+                c.at.0,
+                c.at.1,
+                c.target
+            );
+        }
+        if touches.ignored > 0 {
+            log!(
+                info,
+                "statedump: session {} touch: {} contacts ignored past the {} followed at once",
+                d.session,
+                touches.ignored,
+                super::desktop::touch::CONTACTS
+            );
+        }
         let now = crate::nt::platform::monotonic_ns();
         for b in recent.iter().flatten() {
             log!(

@@ -558,6 +558,9 @@ struct Queued {
     /// posted message waits, as from Windows' input queue.
     input: bool,
     msg: Msg,
+    /// What the desktop's input carries beside the message
+    /// (GetMessageExtraInfo; a pointer message's type and frame).
+    extra: u64,
 }
 
 /// The classes a program has registered, in a block that grows as it
@@ -745,7 +748,8 @@ static SHARED: Shared = Shared {
     state: UnsafeCell::new(State {
         classes: Classes::new(),
         windows: [NO_WINDOW; MAX_WINDOWS],
-        queue: [Queued { used: false, thread: 0, seq: 0, input: false, msg: NO_MSG }; QUEUE],
+        queue: [Queued { used: false, thread: 0, seq: 0, input: false, msg: NO_MSG, extra: 0 };
+            QUEUE],
         posted: 0,
     }),
 };
@@ -1853,6 +1857,7 @@ pub(crate) fn thread_ended() {
     crate::timer::thread_ended(thread);
     crate::foreign::thread_ended();
     drop_own_event();
+    drop_extra_slot(thread);
 }
 
 #[unsafe(no_mangle)]
@@ -2654,6 +2659,9 @@ pub(crate) fn show_icon(hwnd: Hwnd) {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if let Some(r) = crate::pointer::def_window_proc(hwnd, msg, wparam, lparam) {
+        return r;
+    }
     if let Some(r) = crate::tree::def_window_proc(hwnd, msg, wparam, lparam) {
         return r;
     }
@@ -3416,20 +3424,26 @@ pub extern "system" fn PostThreadMessageA(
 }
 
 fn post(thread: u32, msg: Msg) -> bool {
-    queue(thread, msg, false)
+    queue(thread, msg, false, 0)
 }
 
 /// Queues the desktop's input for `thread` (after posted messages).
 fn post_input(thread: u32, msg: Msg) -> bool {
-    queue(thread, msg, true)
+    queue(thread, msg, true, 0)
 }
 
-fn queue(thread: u32, msg: Msg, input: bool) -> bool {
+/// `post_input` with what the message carries beside it
+/// (GetMessageExtraInfo, a pointer message's type and frame).
+pub(crate) fn post_input_extra(thread: u32, msg: Msg, extra: u64) -> bool {
+    queue(thread, msg, true, extra)
+}
+
+fn queue(thread: u32, msg: Msg, input: bool, extra: u64) -> bool {
     let ok = with(|s| {
         let seq = s.posted;
         match s.queue.iter_mut().find(|q| !q.used) {
             Some(q) => {
-                *q = Queued { used: true, thread, seq, input, msg };
+                *q = Queued { used: true, thread, seq, input, msg, extra };
                 s.posted += 1;
                 true
             }
@@ -3528,7 +3542,7 @@ fn pump() {
     crate::foreign::take_sent();
     crate::foreign::take_callbacks();
     crate::winevent::deliver();
-    let mut records = [0u8; 24 * 32];
+    let mut records = [0u8; RECORD * 32];
     loop {
         let mut n = 0u32;
         // SAFETY: our buffer of 32 records.
@@ -3536,11 +3550,17 @@ fn pump() {
         if status != 0 || n == 0 {
             return;
         }
-        for r in records.chunks_exact(24).take(n as usize) {
+        for r in records.chunks_exact(RECORD).take(n as usize) {
             let id = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let message = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
             let wparam = u64::from_le_bytes(r[8..16].try_into().unwrap_or([0; 8])) as usize;
             let lparam = u64::from_le_bytes(r[16..24].try_into().unwrap_or([0; 8])) as isize;
+            let extra = u64::from_le_bytes(r[24..32].try_into().unwrap_or([0; 8]));
+            // A touch contact's message (screen coordinates): the primary
+            // one is where the cursor is (Windows moves it to a touch).
+            if crate::pointer::is_pointer(message) && wparam >> 16 & 0x2000 != 0 {
+                CURSOR.store(lparam as u32 as usize, Ordering::Relaxed);
+            }
             if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
                 let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
                 if let Some(k) = KEYS.get(wparam & 0xff) {
@@ -3577,7 +3597,9 @@ fn pump() {
                 // the click is dispatched; a popup (a menu, a drop-down
                 // list) leaves the activation where it is, as ShowWindow
                 // does.
-                if (message == 0x0201 || message == 0x0204) && !with(|s| s.windows[i].popup) {
+                if (message == 0x0201 || message == 0x0204 || message == 0x0246)
+                    && !with(|s| s.windows[i].popup)
+                {
                     post_input(thread, message_at(top, GALA_WM_ACTIVATE, WA_CLICKACTIVE, 0));
                 }
                 // In a frame the program draws, its WM_NCHITTEST says
@@ -3593,6 +3615,18 @@ fn pump() {
                 // Snap: the window's thread moves it (DispatchMessage).
                 if message == GALA_WM_PLACE || message == GALA_WM_MINIMIZED {
                     post_input(thread, message_at(top, message, wparam, lparam));
+                    continue;
+                }
+                // A pointer message goes to the child under its point,
+                // keeping its screen coordinates.
+                if crate::pointer::is_pointer(message) {
+                    let w = with(|s| s.windows[i]);
+                    let (b, frame_top) = desktop_frame(&w);
+                    let (sx, sy) = (lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                    let (cx, cy) = (sx - w.x - b, sy - w.y - frame_top);
+                    let client = ((cy as i16 as u16 as isize) << 16) | cx as i16 as u16 as isize;
+                    let (to, _) = crate::tree::route(top, 0x0200, client);
+                    post_input_extra(thread, message_at(to, message, wparam, lparam), extra);
                     continue;
                 }
                 // Mouse input goes to the child under the pointer (or the
@@ -3635,6 +3669,50 @@ fn pump() {
         }
     }
 }
+
+/// Each thread's extra information: (thread, what the message `next`
+/// takes carries beside it, the last message's GetMessageExtraInfo).
+/// Windows keeps the latter per thread; a slot is the thread's from its
+/// first message to its end (`thread_ended`), and a thread that finds
+/// every slot taken gets 0.
+static EXTRA: [(AtomicU32, AtomicU64, AtomicUsize); MAX_WAITERS] =
+    [const { (AtomicU32::new(0), AtomicU64::new(0), AtomicUsize::new(0)) }; MAX_WAITERS];
+
+fn extra_slot(thread: u32) -> Option<&'static (AtomicU32, AtomicU64, AtomicUsize)> {
+    if let Some(e) = EXTRA.iter().find(|e| e.0.load(Ordering::Acquire) == thread) {
+        return Some(e);
+    }
+    EXTRA.iter().find(|e| {
+        e.0.compare_exchange(0, thread, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            || e.0.load(Ordering::Acquire) == thread
+    })
+}
+
+/// Thread `thread` ended: its slot is free for another.
+fn drop_extra_slot(thread: u32) {
+    if let Some(e) = EXTRA.iter().find(|e| e.0.load(Ordering::Acquire) == thread) {
+        e.1.store(0, Ordering::Relaxed);
+        e.2.store(0, Ordering::Relaxed);
+        e.0.store(0, Ordering::Release);
+    }
+}
+
+/// The calling thread's GetMessageExtraInfo from now on.
+fn set_extra_info(v: usize) {
+    if let Some(e) = extra_slot(me()) {
+        e.2.store(v, Ordering::Relaxed);
+    }
+}
+
+/// GetMessageExtraInfo: what the last message the calling thread took
+/// carried beside it: a mouse message made from a touch
+/// (`pointer::def_window_proc`) has the touch signature, the others 0.
+pub(crate) fn extra_info() -> usize {
+    extra_slot(me()).map_or(0, |e| e.2.load(Ordering::Relaxed))
+}
+
+/// GalaWindowInput's record: window, message, wParam, lParam, extra.
+const RECORD: usize = 32;
 
 fn message_at(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> Msg {
     message(hwnd, msg, wparam, lparam)
@@ -3830,7 +3908,14 @@ pub extern "system" fn GetAsyncKeyState(vk: i32) -> i16 {
 const ROUTE_KEY: u32 = 0x6761_6b01;
 
 fn next(hwnd: Hwnd, min: u32, max: u32, remove: bool) -> Option<Msg> {
+    let slot = extra_slot(me());
+    if let Some(e) = slot {
+        e.1.store(0, Ordering::Relaxed);
+    }
     let mut m = next_raw(hwnd, min, max, remove)?;
+    let extra = slot.map_or(0, |e| e.1.swap(0, Ordering::Relaxed));
+    set_extra_info(if crate::pointer::is_pointer(m.message) { 0 } else { extra as usize });
+    crate::pointer::taken(&m, extra);
     if m.private == ROUTE_KEY {
         m.hwnd = crate::tree::route(m.hwnd, m.message, m.lparam).0;
         m.private = 0;
@@ -3876,6 +3961,9 @@ fn next_raw_inner(hwnd: Hwnd, min: u32, max: u32, remove: bool) -> Option<Msg> {
         {
             if remove {
                 q.used = false;
+            }
+            if let Some(e) = extra_slot(thread) {
+                e.1.store(q.extra, Ordering::Relaxed);
             }
             return Some(q.msg);
         }
@@ -4190,10 +4278,12 @@ pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         // What it has not: SM_DEBUG, SM_SWAPBUTTON,
         // SM_MENUDROPALIGNMENT, SM_PENWINDOWS, SM_DBCSENABLED,
         // SM_SECURE, SM_SHOWSOUNDS, SM_CLEANBOOT, SM_SLOWMACHINE,
-        // SM_TABLETPC .. SM_MOUSEHORIZONTALWHEELPRESENT, a digitizer,
-        // a remote session, a slate and a dock.
+        // SM_TABLETPC .. SM_MOUSEHORIZONTALWHEELPRESENT, a remote
+        // session, a slate and a dock.
         18 | 22 | 23 | 40 | 41 | 42 | 44 | 67 | 70 | 73 => 0,
-        86..=91 | 94 | 95 => 0,
+        // A touch screen, when one is attached (crate::pointer).
+        94 | 95 => crate::pointer::metric(index), // SM_DIGITIZER, SM_MAXIMUMTOUCHES
+        86..=91 => 0,
         0x1000 | 0x2000 | 0x2001 | 0x2003 | 0x2004 => 0,
         _ => unknown_metric(index),
     }

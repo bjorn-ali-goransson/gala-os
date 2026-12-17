@@ -825,6 +825,16 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("usb_input", "kernel32.dll", "Windows/System32"),
     ("usb_input", "user32.dll", "Windows/System32"),
     ("usb_input", "gdi32.dll", "Windows/System32"),
+    ("touch", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("touch", "ntdll.dll", "Windows/System32"),
+    ("touch", "kernel32.dll", "Windows/System32"),
+    ("touch", "user32.dll", "Windows/System32"),
+    ("touch", "gdi32.dll", "Windows/System32"),
+    ("usb_tablet", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("usb_tablet", "ntdll.dll", "Windows/System32"),
+    ("usb_tablet", "kernel32.dll", "Windows/System32"),
+    ("usb_tablet", "user32.dll", "Windows/System32"),
+    ("usb_tablet", "gdi32.dll", "Windows/System32"),
     ("console_window", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     // UAC's consent prompt (uac_consent_yes, uac_consent_no): runas_test's
     // child is a console program, started elevated in a console window.
@@ -4149,6 +4159,7 @@ const USER_PROGRAMS: &[&str] = &[
     "gui_test",
     "paint_thread_test",
     "usbinput_test",
+    "touch_test",
     "conhost",
     "console_window_test",
     "wsl",
@@ -7175,6 +7186,8 @@ const UEFI_SCENARIOS: &[&str] = &[
     "hook_match_test",
     "paint_thread_test",
     "usb_input",
+    "touch",
+    "usb_tablet",
     "virtio_gpu",
     "virtio_gpu_reset",
     "filezilla",
@@ -8584,6 +8597,12 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
             "-device",
             "usb-mouse,bus=xhci.0",
         ]);
+    }
+    if USB_TABLET_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0"]);
+    }
+    if TOUCH_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(["-device", "virtio-multitouch-pci"]);
     }
     // KVM when available, otherwise software emulation; an `-accel` in
     // XTASK_QEMU_ARGS replaces both (`-accel tcg,thread=multi` reproduces
@@ -11063,6 +11082,50 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "usbinput_test: clicked",
             "usbinput_test: wheel",
             "usbinput_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // Touch (ROADMAP RB step 3, USB step 7): taps and two fingers
+        // from QEMU's virtio-multitouch-pci (TOUCH_SCENARIOS), driven
+        // through QMP's input-send-event (QMP_INPUT_SCENARIOS,
+        // `qmp_input`): WM_POINTER messages with PT_TOUCH, the primary
+        // contact promoted to the left button with the touch signature,
+        // WM_TOUCH for a window registered for it (user/touch_test).
+        // QEMU has no USB multi-touch device: the USB HID digitizer's
+        // parser and frames are host-tested (kernel/src/usb/touch).
+        name: "touch",
+        cmdline: "qemu_exit wallpaper=night run=touch_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "input: virtio-input Touch ",
+            "input: virtio events read at ",
+            "touch_test: ready",
+            "touch_test: tapped",
+            "touch_test: two fingers",
+            "touch_test: handled",
+            "touch_test: touch messages",
+            "touch_test: ok",
+            "exited with status 0x00000000",
+            "input: 5 touch contacts down, 0 moves, 5 lifted",
+        ],
+    },
+    Scenario {
+        // An absolute pointer on USB: QEMU's usb-tablet on xHCI, no PS/2
+        // controller (NO_I8042_SCENARIOS), moved and clicked through
+        // QMP (`qmp_input`): the HID report descriptor's absolute X and
+        // Y put the pointer where the tablet says, and a click is the
+        // mouse's, without the touch signature (user/touch_test tablet).
+        name: "usb_tablet",
+        cmdline: "qemu_exit wallpaper=night run=touch_test.exe args=tablet",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: xhci at ",
+            "read as a tablet",
+            "input: usb reports read at ",
+            "touch_test: ready",
+            "touch_test: tablet click",
+            "touch_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -20098,6 +20161,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("hook_match_test", "needs a screen (the hook's screendumps come from QEMU's monitor)"),
     ("paint_thread_test", "needs a screen (the square must reach the desktop)"),
     ("usb_input", "needs a screen (QEMU's sendkey and mouse_move) and xHCI"),
+    ("touch", "needs a screen and QEMU's virtio-multitouch-pci, touched through QMP"),
+    ("usb_tablet", "needs a screen and xHCI with QEMU's usb-tablet, moved through QMP"),
     ("usb_net", "needs xHCI and a USB network adapter"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
@@ -21580,6 +21645,13 @@ fn run_vm_once(
         let _ = fs::remove_file(socket);
         cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
     }
+    // Touches and absolute positions for a screen check
+    // (QMP_INPUT_SCENARIOS), over a QMP connection of their own.
+    let input_qmp = QMP_INPUT_SCENARIOS.contains(&iso_scenario(iso)).then(telemetry::qmp_socket);
+    if let Some(socket) = &input_qmp {
+        let _ = fs::remove_file(socket);
+        cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
+    }
     if let Some(Snap::Restore(r)) = snap {
         cmd.args(snapshot::incoming_args(r)?);
     }
@@ -21690,7 +21762,7 @@ fn run_vm_once(
             && fs::read(&log)
                 .is_ok_and(|b| b.windows(check.marker.len()).any(|w| w == check.marker.as_bytes()))
         {
-            let checked = check_screen(&socket, iso, check, &mut vm_clock);
+            let checked = check_screen(&socket, input_qmp.as_deref(), iso, check, &mut vm_clock);
             screen_verdict = Some(match &checked {
                 Ok(note) => format!("xtask: screen ok{note}\n"),
                 Err(e) => format!("xtask: screen: {e}\n"),
@@ -21814,6 +21886,9 @@ fn run_vm_once(
         thread::sleep(Duration::from_millis(50));
     };
     let _ = fs::remove_file(&socket);
+    if let Some(qmp) = &input_qmp {
+        let _ = fs::remove_file(qmp);
+    }
     if let Some(qmp) = &snap_qmp {
         let _ = fs::remove_file(qmp);
     }
@@ -25200,6 +25275,64 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    (
+        // Taps and two fingers on QEMU's virtio-multitouch-pci, each step
+        // once the program has taken the one before (user/touch_test),
+        // through QMP (`qmp_input`): at screen (300, 250), the second
+        // finger at (400, 300), inside the window's client area (its
+        // blue at (101, 133) on).
+        "touch",
+        ScreenCheck {
+            marker: "touch_test: ready",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &["touch_down 0 300 250", "touch_up 0"],
+                    pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
+                },
+                ScreenStep {
+                    after: "touch_test: tapped",
+                    input: &[
+                        "touch_down 0 300 250",
+                        "touch_down 1 400 300",
+                        "touch_up 1",
+                        "touch_up 0",
+                    ],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "touch_test: two fingers",
+                    input: &["touch_down 0 300 250", "touch_up 0"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    after: "touch_test: handled",
+                    input: &["touch_down 0 300 250", "touch_up 0"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
+    (
+        // A click at screen (300, 250) from QEMU's usb-tablet, through
+        // QMP (`qmp_input`; user/touch_test tablet).
+        "usb_tablet",
+        ScreenCheck {
+            marker: "touch_test: ready",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &[],
+                    pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["abs 300 250", "abs_button 1", "abs_button 0"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("office_powerpoint", OFFICE_POWERPOINT_SCREEN),
@@ -25903,6 +26036,7 @@ fn screen_check(name: &str) -> Option<&'static ScreenCheck> {
 /// line ("" or how the check ended early).
 fn check_screen(
     socket: &Path,
+    input_qmp: Option<&Path>,
     iso: &Path,
     check: &ScreenCheck,
     clock: &mut vmtime::VmClock,
@@ -25925,6 +26059,9 @@ fn check_screen(
     }
     let log = iso.with_extension("serial.log");
     let mut ps2 = InputPace::default();
+    // The QMP connection QMP_INPUT_SCENARIOS' touches go through, made
+    // at the first.
+    let mut qmp: Option<snapshot::Qmp> = None;
     // What the steps waited for their lines, where it is a part of the
     // limit worth knowing: the measurement a future failure of this wait
     // is read against, and what SCREEN_STEP_WAIT is set from.
@@ -25948,7 +26085,27 @@ fn check_screen(
             // for the ones before: QEMU's PS/2 queues hold 16 bytes, and
             // what does not fit is lost (InputPace).
             ps2.wait_taken(&mut monitor, &log, clock).map_err(|e| format!("step {n}: {e}"))?;
-            writeln!(monitor, "{command}").map_err(|e| e.to_string())?;
+            match qmp_input(command).map_err(|e| format!("step {n}: {e}"))? {
+                Some(events) => {
+                    let socket = input_qmp.ok_or_else(|| {
+                        format!(
+                            "step {n}: {command:?} goes through QMP, and this scenario has no \
+                             QMP input socket (QMP_INPUT_SCENARIOS)"
+                        )
+                    })?;
+                    if qmp.is_none() {
+                        qmp = Some(
+                            snapshot::Qmp::connect(socket, Duration::from_secs(10))
+                                .map_err(|e| format!("step {n}: {e}"))?,
+                        );
+                    }
+                    if let Some(q) = qmp.as_mut() {
+                        q.cmd("input-send-event", &format!("{{\"events\":[{events}]}}"))
+                            .map_err(|e| format!("step {n}: {command:?}: {e}"))?;
+                    }
+                }
+                None => writeln!(monitor, "{command}").map_err(|e| e.to_string())?,
+            }
             ps2.sent(command).map_err(|e| format!("step {n}: {e}"))?;
         }
         if !step.input.is_empty() {
@@ -26174,6 +26331,72 @@ impl InputPace {
     }
 }
 
+/// The screen QMP input commands are in (pixels): the desktop's.
+const QMP_INPUT_SCREEN: (u32, u32) = (1280, 800);
+
+/// A screen check's input command that goes through QMP's
+/// `input-send-event` (QMP_INPUT_SCENARIOS), as its JSON events; None
+/// for the monitor's own commands. Positions are screen pixels, sent as
+/// QEMU's absolute axis values (0..=0x7fff over the screen's width or
+/// height):
+///
+/// - `touch_down <slot> <x> <y>`: a contact begins in multi-touch slot
+///   `slot` (its tracking ID the slot's) at (x, y);
+/// - `touch_move <slot> <x> <y>`: the slot's contact moves;
+/// - `touch_up <slot>`: it lifts (tracking ID -1);
+/// - `abs <x> <y>`: an absolute pointer (usb-tablet) moves there;
+/// - `abs_button <0|1>`: its left button goes up or down.
+fn qmp_input(command: &str) -> Result<Option<String>> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let number = |i: usize| -> Result<i64> {
+        words
+            .get(i)
+            .and_then(|w| w.parse().ok())
+            .ok_or_else(|| format!("unreadable input command {command:?}"))
+    };
+    let axis = |p: i64, size: u32| -> Result<i64> {
+        if !(0..i64::from(size)).contains(&p) {
+            return Err(format!("{command:?}: {p} is off the {size}-pixel screen"));
+        }
+        // The pixel's own value: rounded, so the guest's scaling back
+        // lands on it.
+        Ok((p * 0x7fff + i64::from(size - 1) / 2) / i64::from(size - 1))
+    };
+    let mtt = |kind: &str, slot: i64, id: i64, axis: &str, value: i64| {
+        format!(
+            "{{\"type\":\"mtt\",\"data\":{{\"type\":\"{kind}\",\"slot\":{slot},\
+             \"tracking-id\":{id},\"axis\":\"{axis}\",\"value\":{value}}}}}"
+        )
+    };
+    let (w, h) = QMP_INPUT_SCREEN;
+    Ok(Some(match words.first().copied() {
+        Some(kind @ ("touch_down" | "touch_move")) => {
+            let slot = number(1)?;
+            let (x, y) = (axis(number(2)?, w)?, axis(number(3)?, h)?);
+            let begin = if kind == "touch_down" { "begin" } else { "update" };
+            format!(
+                "{},{},{}",
+                mtt(begin, slot, slot, "x", x),
+                mtt("data", slot, slot, "x", x),
+                mtt("data", slot, slot, "y", y)
+            )
+        }
+        Some("touch_up") => mtt("end", number(1)?, -1, "x", 0),
+        Some("abs") => {
+            let (x, y) = (axis(number(1)?, w)?, axis(number(2)?, h)?);
+            format!(
+                "{{\"type\":\"abs\",\"data\":{{\"axis\":\"x\",\"value\":{x}}}}},\
+                 {{\"type\":\"abs\",\"data\":{{\"axis\":\"y\",\"value\":{y}}}}}"
+            )
+        }
+        Some("abs_button") => format!(
+            "{{\"type\":\"btn\",\"data\":{{\"down\":{},\"button\":\"left\"}}}}",
+            number(1)? != 0
+        ),
+        _ => return Ok(None),
+    }))
+}
+
 /// What QEMU's virtio-input keyboard and mouse queue for monitor command
 /// `command` (keyboard events, mouse events), with `buttons` the
 /// monitor's button state (updated), as measured (black-box, QEMU 11.1):
@@ -26203,6 +26426,11 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
             Ok((0, if changed > 0 { changed + 1 } else { 0 }))
         }
         Some("sendkey") if words.len() == 2 => Ok((4 * words[1].split('-').count() as u64, 0)),
+        // virtio-multitouch-pci (`qmp_input`): a contact's begin, update
+        // or end is ABS_MT_SLOT and ABS_MT_TRACKING_ID, each position
+        // one ABS_MT_POSITION event, the command a SYN_REPORT.
+        Some("touch_down" | "touch_move") => Ok((0, 2 + 2 + 1)),
+        Some("touch_up") => Ok((0, 2 + 1)),
         _ => Err(format!("input command {command:?}: what it queues is not known (virtio_events)")),
     }
 }
@@ -26229,6 +26457,14 @@ fn usb_reports(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
         }
         Some("mouse_button") => ps2_bytes(command, 1, buttons),
         Some("sendkey") => ps2_bytes(command, 1, &mut 0),
+        // usb-tablet (`qmp_input`): a report per command.
+        Some("abs") => Ok((0, 1)),
+        Some("abs_button") => {
+            let b = u8::from(words.get(1).is_some_and(|w| *w != "0"));
+            let changed = b != *buttons;
+            *buttons = b;
+            Ok((0, u64::from(changed)))
+        }
         _ => Err(format!("input command {command:?}: what it queues is not known (usb_reports)")),
     }
 }
@@ -26854,12 +27090,26 @@ fn add_usb_net(cmd: &mut Command, port: u16, guest: u16) {
 /// Scenarios booted on a machine with no i8042 (`-machine
 /// q35,i8042=off`): every read of port 0x64 is 0xff, as on a machine
 /// whose keyboard and mouse are USB alone.
-const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input"];
+const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input", "usb_tablet"];
 
 /// Scenarios whose keyboard and mouse are QEMU's usb-kbd and usb-mouse on
 /// an xHCI controller (ROADMAP HW step 2): on the root hub's ports, no hub
 /// between (the kernel drives none).
 const USB_INPUT_SCENARIOS: &[&str] = &["usb_input"];
+
+/// Scenarios whose pointer is QEMU's usb-tablet (an absolute pointer, a
+/// HID report descriptor with absolute X and Y) on an xHCI controller.
+const USB_TABLET_SCENARIOS: &[&str] = &["usb_tablet"];
+
+/// Scenarios with a touch screen: QEMU's virtio-multitouch-pci (ten
+/// slots, evdev's multi-touch protocol B). QEMU has no USB touch screen,
+/// so this is the one a scenario can touch.
+const TOUCH_SCENARIOS: &[&str] = &["touch"];
+
+/// Scenarios whose screen checks send input through a QMP connection of
+/// their own (`qmp_input`): touches and absolute positions, which QEMU's
+/// human monitor cannot send.
+const QMP_INPUT_SCENARIOS: &[&str] = &["touch", "usb_tablet"];
 
 /// Scenarios that get a virtio-net card on QEMU's user network (`n0`,
 /// 10.0.2.0/24, the kernel's static address's) and no client: the card
@@ -34004,6 +34254,27 @@ mod ps2_pace {
     /// Every screen step's input is a command whose bytes are known and
     /// fit QEMU's queue.
     #[test]
+    fn qmp_input_puts_pixels_on_qemus_absolute_axis() {
+        // The screen's corners are the axis' ends; (300, 250) lands back
+        // on itself through the guest's scaling (to 0..=65535, then to
+        // the screen, rounding each time).
+        let down = qmp_input("touch_down 1 1279 0").unwrap().unwrap();
+        assert!(
+            down.contains(r#""type":"begin","slot":1,"tracking-id":1,"axis":"x","value":32767"#)
+        );
+        assert!(down.contains(r#""axis":"y","value":0"#));
+        let up = qmp_input("touch_up 1").unwrap().unwrap();
+        assert!(up.contains(r#""type":"end","slot":1,"tracking-id":-1"#));
+        assert!(qmp_input("abs 1280 0").is_err());
+        assert_eq!(qmp_input("mouse_move 1 1").unwrap(), None);
+        for (p, size) in [(300i64, 1280i64), (250, 800), (0, 1280), (799, 800)] {
+            let value = (p * 0x7fff + (size - 1) / 2) / (size - 1);
+            let wide = (value * 65535 + 0x7fff / 2) / 0x7fff;
+            assert_eq!((wide * (size - 1) + 32767) / 65535, p, "{p} of {size}");
+        }
+    }
+
+    #[test]
     fn every_screen_step_input_is_paced() {
         for (name, check) in SCREEN_SCENARIOS {
             // A scenario with an ARM64 twin is also driven through
@@ -34012,6 +34283,21 @@ mod ps2_pace {
             let (mut b, mut v) = (0, 0);
             for (n, step) in check.steps.iter().enumerate() {
                 for command in step.input {
+                    // Touches and absolute positions go through QMP to
+                    // a virtio-input touch screen or a USB tablet.
+                    if QMP_INPUT_SCENARIOS.contains(name) {
+                        let events = qmp_input(command).unwrap_or_else(|e| panic!("{name}: {e}"));
+                        assert!(events.is_some(), "{name} step {n}: {command:?} is no QMP input");
+                        let counted = if TOUCH_SCENARIOS.contains(name) {
+                            virtio_events(command, &mut v)
+                        } else {
+                            usb_reports(command, &mut b)
+                        };
+                        if let Err(e) = counted {
+                            panic!("{name} step {n}: {e}");
+                        }
+                        continue;
+                    }
                     if let Err(e) = ps2_bytes(command, 4, &mut b) {
                         panic!("{name} step {n}: {e}");
                     }

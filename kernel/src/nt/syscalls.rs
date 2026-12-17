@@ -246,6 +246,9 @@ pub const GALA_WIN_EVENT_TAKE: u32 = 0x7f73;
 /// The notification area (Shell_NotifyIcon; ARCHITECTURE "The
 /// notification area").
 pub const GALA_TRAY_ICON: u32 = 0x7f74;
+/// The touch screens attached (GetSystemMetrics' SM_DIGITIZER and
+/// SM_MAXIMUMTOUCHES, GetPointerDevices; ARCHITECTURE "Touch").
+pub const GALA_POINTER_DEVICES: u32 = 0x7f75;
 /// The keyed mutex a Direct3D runtime hands a shared surface over with
 /// (gdi32's nine D3DKMT calls; nt::keyed_mutex). One service for all of
 /// them: the op is its first argument.
@@ -522,6 +525,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WIN_EVENT_NOTIFY, "GalaWinEventNotify", 4, gala_win_event_notify),
     (GALA_WIN_EVENT_TAKE, "GalaWinEventTake", 3, gala_win_event_take),
     (GALA_TRAY_ICON, "GalaTrayIcon", 4, gala_tray_icon),
+    (GALA_POINTER_DEVICES, "GalaPointerDevices", 1, gala_pointer_devices),
     (GALA_KEYED_MUTEX, "GalaKeyedMutex", 4, gala_keyed_mutex),
     (GALA_CLOCK_CONTROL, "GalaClockControl", 4, gala_clock_control),
     (GALA_RANDOM, "GalaRandom", 2, gala_random),
@@ -3310,6 +3314,24 @@ fn gala_window_set_title(call: &mut Call<'_>) -> NtStatus {
     NtStatus::SUCCESS
 }
 
+/// GalaPointerDevices(*Info): the touch screens attached (USB HID
+/// digitizers and virtio-input multi-touch devices) as four u32: how many,
+/// the most contacts any follows at once, and two reserved (0).
+fn gala_pointer_devices(call: &mut Call<'_>) -> NtStatus {
+    #[cfg(metal)]
+    let (n, max) = crate::input::touch_screens();
+    // gala-um and the web platform read no input devices of their own.
+    #[cfg(not(metal))]
+    let (n, max) = (0u32, 0u32);
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&n.to_le_bytes());
+    out[4..8].copy_from_slice(&max.to_le_bytes());
+    if call.process.write(arg!(call, 0), &out).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    NtStatus::SUCCESS
+}
+
 /// GalaScreenInfo(*Info): the screen and its work area (without the
 /// taskbar; the whole screen in kiosk mode) as two RECTs (left, top, right, bottom as i32); DEFAULT_SIZE
 /// for a desktop nothing shows; STATUS_NOT_SUPPORTED only when it cannot
@@ -3330,22 +3352,24 @@ fn gala_screen_info(call: &mut Call<'_>) -> NtStatus {
 
 /// GalaWindowInput(*Records, MaxRecords, *Count): takes the input waiting
 /// for the calling process's windows, oldest first, without waiting. A
-/// record is 24 bytes: the window's id (u32), the message (u32), wParam
-/// (u64), lParam (u64).
+/// record is 32 bytes: the window's id (u32), the message (u32), wParam
+/// (u64), lParam (u64), and what the message carries beside them (u64:
+/// a WM_POINTER message's pointer type and frame, `InputEvent::extra`).
 fn gala_window_input(call: &mut Call<'_>) -> NtStatus {
     use super::desktop::InputEvent;
     let (buf, max, count_ptr) =
         (arg!(call, 0), (arg!(call, 1) as u32).min(64) as usize, arg!(call, 2));
-    let mut events = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 64];
+    let mut events = [InputEvent::NONE; 64];
     let n =
         super::desktop::take_input(&call.process.desk.shell, call.process.id, &mut events[..max]);
     for (i, e) in events[..n].iter().enumerate() {
-        let mut record = [0u8; 24];
+        let mut record = [0u8; 32];
         record[0..4].copy_from_slice(&e.window.to_le_bytes());
         record[4..8].copy_from_slice(&e.message.to_le_bytes());
         record[8..16].copy_from_slice(&e.wparam.to_le_bytes());
         record[16..24].copy_from_slice(&e.lparam.to_le_bytes());
-        if call.process.write(buf + 24 * i as u64, &record).is_err() {
+        record[24..32].copy_from_slice(&e.extra.to_le_bytes());
+        if call.process.write(buf + 32 * i as u64, &record).is_err() {
             return NtStatus::ACCESS_VIOLATION;
         }
     }
