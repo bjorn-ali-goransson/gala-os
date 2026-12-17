@@ -552,6 +552,32 @@ fn emergency_screen(args: fmt::Arguments) {
     }
 }
 
+/// gala's fort, in the characters a serial line is sure to carry: the
+/// qal'a of `docs/images/gala-banner.png`, its parapet cut into
+/// triangles, the name in its wall and the gate below.
+const FORT: &str = r"/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\/\
+|                                        |
+|   ____       _                         |
+|  / ___| __ _| | __ _                   |
+| | |  _ / _` | |/ _` |                  |
+| | |_| | (_| | | (_| |                  |
+|  \____|\__,_|_|\__,_|                  |
+|                                        |
+|   qal'a - the Saudi operating system   |
+|                                        |
+|                 ______                 |
+|_________________|    |_________________|";
+
+/// Draw the fort, before the kernel's first word. A log that begins
+/// with it is one of gala's, whole from its first line: logs are read
+/// concatenated, pasted and cut, and the banner is what says where a
+/// boot started and that nothing before it was lost.
+pub fn banner() {
+    for line in FORT.lines() {
+        crate::kprintln!("{line}");
+    }
+}
+
 #[macro_export]
 macro_rules! kprint {
     ($($arg:tt)*) => { $crate::console::print(format_args!($($arg)*)) };

@@ -24,7 +24,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/time.rs           periodic tick + TSC monotonic clock; clockcal.rs its arithmetic
   src/sched/            threads, round-robin preemptive scheduler for all CPUs
   src/sched/switch.rs   the scheduler's one context-switch call       [unsafe allowed]
-  src/console.rs        kprint!/kprintln!/info!/warn!/error! over COM1
+  src/console.rs        kprint!/kprintln!/info!/warn!/error! over COM1; the boot banner
   src/cmdline.rs        kernel command line parsing (host-tested)
   src/selftest.rs       in-kernel tests run at boot with `selftest`
   src/events.rs         the JSON event stream (`events=`)
