@@ -49,12 +49,22 @@
 //!   SetProperty answers E_ACCESSDENIED from the first byte on, and a
 //!   locked property is still read back.
 //!
-//! Limits, each recorded in the ledger when a program meets it:
 //! WriteAttributes, WriteNode and WriteNodeShallow copy from an
-//! `IXmlReader` and are not implemented, the MultiLanguage property is
-//! not acted on (the encoding comes from the output and from nowhere
-//! else), and a doctype with a public identifier and no system
-//! identifier is a shape no measurement covers.
+//! `IXmlReader` the caller hands over, which may be any implementation
+//! of the interface, so the copy drives it through its own vtable. What
+//! they write is the writer's own serialization of what the reader
+//! read, not the bytes it read (the declaration carries the writer's
+//! encoding name, and an empty element is written as the writer writes
+//! one), and the code says where the reader ended up: S_FALSE when the
+//! copy read to the end of the document, S_OK when there is more.
+//!
+//! Limits, each recorded in the ledger when a program meets it: a copy
+//! stops at a node type it cannot write (a doctype, whose identifiers
+//! and internal subset a reader hands over in pieces no measurement
+//! covers), the MultiLanguage property is not acted on (the encoding
+//! comes from the output and from nowhere else), and a doctype with a
+//! public identifier and no system identifier is a shape no measurement
+//! covers.
 //!
 //! Indenting is measured for elements; where a document holds character
 //! data, a CDATA section or white space, which never stand on a line of
@@ -68,7 +78,7 @@ use crate::output::{Encoding, Says, taken};
 use crate::{
     E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, Guid, HResult,
     IID_ISEQUENTIAL_STREAM, IID_ISTREAM, IID_IUNKNOWN, LEDGER_OTHER, LEDGER_REACHED,
-    LEDGER_UNSUPPORTED, Obj, S_OK, VTable, add_ref_of, data1, free_box, guid, not_implemented, put,
+    LEDGER_UNSUPPORTED, Obj, S_FALSE, S_OK, VTable, add_ref_of, data1, free_box, guid, put,
     record_head, record_kind, release_of, text, try_box,
 };
 
@@ -112,6 +122,8 @@ const LEVEL_FRAGMENT: isize = 1;
 const LEVEL_DOCUMENT: isize = 2;
 
 // XmlStandalone.
+/// What WriteStartDocument takes for a declaration with no standalone.
+const STANDALONE_OMIT: u32 = 0;
 const STANDALONE_YES: u32 = 1;
 const STANDALONE_NO: u32 = 2;
 
@@ -335,6 +347,11 @@ struct Writer {
     /// A declaration an attribute needed, to write at the end of the
     /// start tag (measured: that is where it goes).
     pending: Vec<u8>,
+    /// What the open start tag declares for itself (the namespace its
+    /// own name is in), as prefix and namespace: a program that writes
+    /// that very declaration as an attribute writes this one, and it is
+    /// not written again at the end of the tag (measured).
+    own_declares: Option<(String, String)>,
     /// The declaration the element of the start tag now open needed
     /// for its own name, which goes after every one its attributes
     /// needed (measured).
@@ -370,6 +387,7 @@ impl Writer {
             attrs: Vec::new(),
             scope: Vec::new(),
             pending: Vec::new(),
+            own_declares: None,
             own: Vec::new(),
         }
     }
@@ -958,6 +976,7 @@ impl Writer {
         self.attrs = Vec::new();
         self.pending = Vec::new();
         self.own = Vec::new();
+        self.own_declares = None;
         if let Some(u) = declare {
             let p = prefix.unwrap_or("");
             let bytes = core::mem::take(&mut self.own);
@@ -965,6 +984,10 @@ impl Writer {
             if !self.declared_here(p, u) {
                 return E_OUTOFMEMORY;
             }
+            let (Some(kp), Some(ku)) = (owned(p), owned(u)) else {
+                return E_OUTOFMEMORY;
+            };
+            self.own_declares = Some((kp, ku));
         }
         self.written()
     }
@@ -1009,6 +1032,27 @@ impl Writer {
                 return hr;
             }
             let declared = uri.unwrap_or(value);
+            // The prefix the open tag is in stands for the namespace
+            // the tag declares for it, and declaring it for another
+            // here is the one that is refused -- while the same
+            // prefix declared again on an element inside is a
+            // namespace of its own and is written (measured).
+            if self.own_declares.as_ref().is_some_and(|(p, u)| p == local && u != declared) {
+                record_head(
+                    "IXmlWriter::WriteAttributeString(prefix declared here for another namespace)",
+                    local,
+                    LEDGER_OTHER,
+                    0,
+                );
+                return WR_E_NSPREFIXDECLARED;
+            }
+            // The declaration the start tag is waiting to write for its
+            // own name, written here instead: one declaration, where
+            // the program put it (measured).
+            if self.own_says(local, declared) {
+                self.own = Vec::new();
+                self.own_declares = None;
+            }
             self.emit(b" ");
             self.emit(name.as_bytes());
             self.emit(b"=\"");
@@ -1020,9 +1064,37 @@ impl Writer {
             return self.written();
         }
         if prefix.is_none() && local == "xmlns" {
-            // The default namespace is declared by WriteStartElement's
-            // namespace argument, not by an attribute.
-            return WR_E_NSPREFIXDECLARED;
+            // A default namespace is WriteStartElement's to declare --
+            // except where the program writes the very declaration the
+            // open tag is waiting to write for itself, which is that
+            // declaration and not a second one, and except for the
+            // empty one where no default namespace is in scope, which
+            // says what is already so (measured).
+            let resets = value.is_empty() && self.uri_of("").unwrap_or("").is_empty();
+            if !resets && !self.own_says("", value) {
+                record_head(
+                    "IXmlWriter::WriteAttributeString(a default namespace the element is not in)",
+                    value,
+                    LEDGER_OTHER,
+                    0,
+                );
+                return WR_E_NSPREFIXDECLARED;
+            }
+            self.own = Vec::new();
+            self.own_declares = None;
+            let Some(name) = owned("xmlns") else {
+                return E_OUTOFMEMORY;
+            };
+            if let Some(hr) = self.duplicate(&name) {
+                return hr;
+            }
+            self.emit(b" xmlns=\"");
+            self.emit_attr_value(value);
+            self.emit(b"\"");
+            if !self.keep(name) {
+                return E_OUTOFMEMORY;
+            }
+            return self.written();
         }
         if prefix == Some("xml") && local == "space" && value != "default" && value != "preserve" {
             return WR_E_INVALIDXMLSPACE;
@@ -1090,6 +1162,49 @@ impl Writer {
     }
 
     /// The code for an attribute this start tag already has.
+    /// A namespace declaration read off a reader, written into the tag
+    /// the copy has open. WriteNode writes the declarations a document
+    /// carries whatever a program writing the same attribute itself
+    /// would be answered -- a child that leaves its parent's default
+    /// namespace (`xmlns=\"\"`) is copied and refused (measured) -- so a
+    /// copy declares through this and not through WriteAttributeString.
+    fn declaration_copied(&mut self, prefix: &str, uri: &str) -> HResult {
+        if self.alive() != S_OK {
+            return self.alive();
+        }
+        let name = if prefix.is_empty() { owned("xmlns") } else { join("xmlns", prefix) };
+        let Some(name) = name else {
+            return E_OUTOFMEMORY;
+        };
+        if let Some(hr) = self.duplicate(&name) {
+            return hr;
+        }
+        // The one the start tag is waiting to write for its own name is
+        // this one: it is written here and not again at the tag's end.
+        if self.own_says(prefix, uri) {
+            self.own = Vec::new();
+            self.own_declares = None;
+        } else if !self.declared_here(prefix, uri) {
+            return E_OUTOFMEMORY;
+        }
+        self.emit(b" ");
+        self.emit(name.as_bytes());
+        self.emit(b"=\"");
+        self.emit_attr_value(uri);
+        self.emit(b"\"");
+        if !self.keep(name) {
+            return E_OUTOFMEMORY;
+        }
+        self.written()
+    }
+
+    /// Whether the open start tag is waiting to declare this very
+    /// namespace for this very prefix (the empty one for a default
+    /// namespace).
+    fn own_says(&self, prefix: &str, uri: &str) -> bool {
+        self.own_declares.as_ref().is_some_and(|(p, u)| p == prefix && u == uri)
+    }
+
     fn duplicate(&self, name: &str) -> Option<HResult> {
         self.attrs.iter().any(|a| a == name).then_some(WR_E_DUPLICATEATTRIBUTE)
     }
@@ -1686,27 +1801,363 @@ extern "system" fn set_property(this: Obj, property: u32, value: isize) -> HResu
     S_OK
 }
 
-/// WriteAttributes, WriteNode and WriteNodeShallow copy a reader's node
-/// into the document, which gala does not do: the ledger names the
-/// method and the program gets E_NOTIMPL.
-extern "system" fn write_attributes(
-    _this: Obj,
-    _reader: Obj,
-    _write_default_attributes: i32,
-) -> HResult {
-    not_implemented(b"IXmlWriter::WriteAttributes")
+// ---------------------------------------------------------------------
+// The three slots that copy from a reader.
+// ---------------------------------------------------------------------
+
+/// The slots of `IXmlReader` a copy calls. The reader belongs to the
+/// caller and may be any implementation of the interface -- a program's
+/// own as much as gala's -- so every call goes through its vtable.
+const RD_READ: usize = 6;
+const RD_GET_NODE_TYPE: usize = 7;
+const RD_MOVE_TO_FIRST_ATTRIBUTE: usize = 8;
+const RD_MOVE_TO_NEXT_ATTRIBUTE: usize = 9;
+const RD_MOVE_TO_ELEMENT: usize = 11;
+const RD_GET_NAMESPACE_URI: usize = 13;
+const RD_GET_LOCAL_NAME: usize = 14;
+const RD_GET_PREFIX: usize = 15;
+const RD_GET_VALUE: usize = 16;
+const RD_IS_DEFAULT: usize = 19;
+const RD_IS_EMPTY_ELEMENT: usize = 20;
+const RD_IS_EOF: usize = 25;
+
+/// The node types a reader answers with (XmlNodeType).
+const NODE_NONE: u32 = 0;
+const NODE_ELEMENT: u32 = 1;
+const NODE_TEXT: u32 = 3;
+const NODE_CDATA: u32 = 4;
+const NODE_PI: u32 = 7;
+const NODE_COMMENT: u32 = 8;
+const NODE_WHITESPACE: u32 = 13;
+const NODE_END_ELEMENT: u32 = 15;
+const NODE_DECLARATION: u32 = 17;
+
+/// The reader a copy reads from.
+struct Src(Obj);
+
+impl Src {
+    /// A slot that answers a number through an out pointer; the HRESULT
+    /// is not read, since a reader that has nothing to say (the node
+    /// type of no node) still writes the answer and says S_FALSE.
+    fn number(&self, slot: usize) -> u32 {
+        let mut v = 0;
+        // SAFETY: the caller's reader, and a slot of IXmlReader that
+        // takes one out pointer.
+        unsafe {
+            let vtable = *(self.0 as *const *const usize);
+            let f: extern "system" fn(Obj, *mut u32) -> HResult =
+                core::mem::transmute(*vtable.add(slot));
+            f(self.0, &mut v);
+        }
+        v
+    }
+
+    /// A slot that answers a flag and takes nothing.
+    fn flag(&self, slot: usize) -> bool {
+        // SAFETY: the caller's reader, and a slot of IXmlReader that
+        // takes nothing and answers a BOOL.
+        unsafe {
+            let vtable = *(self.0 as *const *const usize);
+            let f: extern "system" fn(Obj) -> i32 = core::mem::transmute(*vtable.add(slot));
+            f(self.0) != 0
+        }
+    }
+
+    /// A slot that moves the reader and takes nothing.
+    fn step(&self, slot: usize) -> HResult {
+        // SAFETY: the caller's reader, and a slot of IXmlReader that
+        // takes nothing and answers an HRESULT.
+        unsafe {
+            let vtable = *(self.0 as *const *const usize);
+            let f: extern "system" fn(Obj) -> HResult = core::mem::transmute(*vtable.add(slot));
+            f(self.0)
+        }
+    }
+
+    /// A slot that answers a string the reader keeps, with its length.
+    /// The characters are copied out at once: the reader is free to
+    /// forget them the moment it is asked for anything else.
+    fn string(&self, slot: usize) -> Result<Option<String>, HResult> {
+        let mut p: *const u16 = core::ptr::null();
+        let mut n = 0;
+        // SAFETY: the caller's reader, and a slot of IXmlReader that
+        // answers a string and its length through out pointers.
+        let hr = unsafe {
+            let vtable = *(self.0 as *const *const usize);
+            let f: extern "system" fn(Obj, *mut *const u16, *mut u32) -> HResult =
+                core::mem::transmute(*vtable.add(slot));
+            f(self.0, &mut p, &mut n)
+        };
+        if hr != S_OK {
+            return Err(hr);
+        }
+        arg_n(p, n)
+    }
+
+    /// The same, where a name the reader does not have reads as none and
+    /// not as an empty one (the prefix of an element in no namespace).
+    fn name(&self, slot: usize) -> Result<Option<String>, HResult> {
+        Ok(self.string(slot)?.filter(|s| !s.is_empty()))
+    }
+
+    fn node_type(&self) -> u32 {
+        self.number(RD_GET_NODE_TYPE)
+    }
+
+    fn read(&self) -> HResult {
+        let mut ty = 0;
+        // SAFETY: the caller's reader, and Read takes one out pointer.
+        unsafe {
+            let vtable = *(self.0 as *const *const usize);
+            let f: extern "system" fn(Obj, *mut u32) -> HResult =
+                core::mem::transmute(*vtable.add(RD_READ));
+            f(self.0, &mut ty)
+        }
+    }
 }
 
-extern "system" fn write_node(_this: Obj, _reader: Obj, _write_default_attributes: i32) -> HResult {
-    not_implemented(b"IXmlWriter::WriteNode")
+/// What a read that did not give a node means for the copy that asked
+/// for it: the end of the document is S_FALSE and not a failure.
+fn after_read(hr: HResult) -> HResult {
+    if hr == S_FALSE { S_FALSE } else { hr }
+}
+
+/// The standalone the declaration the reader is on carries, as
+/// WriteStartDocument takes it. A declaration's version, encoding and
+/// standalone are read as its attributes.
+fn declaration_standalone(r: &Src) -> u32 {
+    let mut answer = STANDALONE_OMIT;
+    let mut hr = r.step(RD_MOVE_TO_FIRST_ATTRIBUTE);
+    while hr == S_OK {
+        if r.string(RD_GET_LOCAL_NAME).is_ok_and(|l| l.as_deref() == Some("standalone")) {
+            if let Ok(Some(value)) = r.string(RD_GET_VALUE) {
+                answer = match value.as_str() {
+                    "yes" => STANDALONE_YES,
+                    "no" => STANDALONE_NO,
+                    _ => STANDALONE_OMIT,
+                };
+            }
+            break;
+        }
+        hr = r.step(RD_MOVE_TO_NEXT_ATTRIBUTE);
+    }
+    r.step(RD_MOVE_TO_ELEMENT);
+    answer
+}
+
+/// The attributes of the element the reader is on, written into the
+/// start tag the writer has open. The reader is left on the element it
+/// was on, whether every attribute was written or one was refused.
+fn copy_attributes(w: &mut Writer, r: &Src, defaults: bool) -> HResult {
+    // There are no attributes anywhere but on an element, and asking
+    // for them elsewhere is answered and not written (measured).
+    if r.node_type() != NODE_ELEMENT {
+        return E_UNEXPECTED;
+    }
+    let mut hr = r.step(RD_MOVE_TO_FIRST_ATTRIBUTE);
+    while hr == S_OK {
+        if defaults || !r.flag(RD_IS_DEFAULT) {
+            let written = (|| {
+                let prefix = r.name(RD_GET_PREFIX)?;
+                let local = r.name(RD_GET_LOCAL_NAME)?;
+                let uri = r.name(RD_GET_NAMESPACE_URI)?;
+                let value = r.string(RD_GET_VALUE)?;
+                // A namespace declaration is read as an attribute whose
+                // own namespace is the one declarations live in, and
+                // what it declares is its value: it is written as the
+                // declaration it is, which is not a call a program
+                // could always make itself.
+                if prefix.as_deref() == Some("xmlns") {
+                    let what = local.as_deref().unwrap_or("");
+                    return Ok(w.declaration_copied(what, value.as_deref().unwrap_or("")));
+                }
+                if prefix.is_none() && local.as_deref() == Some("xmlns") {
+                    return Ok(w.declaration_copied("", value.as_deref().unwrap_or("")));
+                }
+                Ok(w.attribute(
+                    prefix.as_deref(),
+                    local.as_deref(),
+                    uri.as_deref(),
+                    value.as_deref(),
+                ))
+            })();
+            let answer = match written {
+                Ok(hr) => hr,
+                Err(hr) => hr,
+            };
+            if answer != S_OK {
+                r.step(RD_MOVE_TO_ELEMENT);
+                return answer;
+            }
+        }
+        hr = r.step(RD_MOVE_TO_NEXT_ATTRIBUTE);
+    }
+    r.step(RD_MOVE_TO_ELEMENT);
+    S_OK
+}
+
+/// The node the reader is on, written as the writer writes one: the
+/// copy is the writer's own serialization and not the bytes the reader
+/// read. The reader is not moved.
+fn copy_node(w: &mut Writer, r: &Src, defaults: bool) -> HResult {
+    let ty = r.node_type();
+    let text = |slot: usize| r.string(slot);
+    match ty {
+        // No node yet: there is nothing to write, and nothing refuses.
+        NODE_NONE => S_OK,
+        NODE_DECLARATION => w.start_document(declaration_standalone(r)),
+        NODE_ELEMENT => {
+            let opened = (|| {
+                let prefix = r.name(RD_GET_PREFIX)?;
+                let local = r.name(RD_GET_LOCAL_NAME)?;
+                let uri = r.name(RD_GET_NAMESPACE_URI)?;
+                Ok(w.start_element(prefix.as_deref(), local.as_deref(), uri.as_deref()))
+            })();
+            match opened {
+                Ok(S_OK) => copy_attributes(w, r, defaults),
+                Ok(hr) | Err(hr) => hr,
+            }
+        }
+        NODE_END_ELEMENT => w.end_element(false),
+        NODE_TEXT => match text(RD_GET_VALUE) {
+            Ok(v) => w.string(v.as_deref()),
+            Err(hr) => hr,
+        },
+        NODE_CDATA => match text(RD_GET_VALUE) {
+            Ok(v) => w.cdata(v.as_deref()),
+            Err(hr) => hr,
+        },
+        NODE_WHITESPACE => match text(RD_GET_VALUE) {
+            Ok(v) => w.whitespace(v.as_deref()),
+            Err(hr) => hr,
+        },
+        NODE_COMMENT => match text(RD_GET_VALUE) {
+            Ok(v) => w.comment(v.as_deref()),
+            Err(hr) => hr,
+        },
+        NODE_PI => {
+            let written = (|| {
+                let name = r.name(RD_GET_LOCAL_NAME)?;
+                let value = r.string(RD_GET_VALUE)?;
+                Ok(w.pi(name.as_deref(), value.as_deref()))
+            })();
+            match written {
+                Ok(hr) | Err(hr) => hr,
+            }
+        }
+        // A doctype carries a public and a system identifier and an
+        // internal subset, which a reader hands over in pieces no
+        // measurement covers: the ledger names the node type the copy
+        // stopped at.
+        other => {
+            record_kind(b"IXmlWriter::WriteNode(node type)", LEDGER_UNSUPPORTED, other as u64);
+            E_NOTIMPL
+        }
+    }
+}
+
+/// WriteNode: the node the reader is on and everything inside it, or
+/// the whole document where the reader has read nothing yet. The reader
+/// is left on the node after what was copied, and S_FALSE says it
+/// reached the end of the document doing so.
+fn copy_tree(w: &mut Writer, r: &Src, defaults: bool) -> HResult {
+    // Whether the writer can write at all is answered before the reader
+    // is asked for anything: a copy that has nowhere to go leaves the
+    // reader where it found it (measured -- a shallow copy after one
+    // writes nothing, which it could not do had the reader moved).
+    if w.out.is_null() {
+        return E_UNEXPECTED;
+    }
+    let mut copied = 0;
+    // A reader that has read nothing has the whole document ahead of
+    // it: the copy is every node to its end.
+    let whole = r.node_type() == NODE_NONE;
+    if whole {
+        if r.flag(RD_IS_EOF) {
+            return S_FALSE;
+        }
+        let hr = r.read();
+        if hr != S_OK {
+            return after_read(hr);
+        }
+    }
+    // The elements the copy has opened and has still to see the end of.
+    let mut open = 0u32;
+    let answer = loop {
+        let ty = r.node_type();
+        let empty = ty == NODE_ELEMENT && r.flag(RD_IS_EMPTY_ELEMENT);
+        let hr = copy_node(w, r, defaults);
+        if hr != S_OK {
+            break hr;
+        }
+        copied += 1;
+        if empty {
+            // Nothing is inside it, and the reader gives no end of it:
+            // the writer closes the tag itself.
+            let hr = w.end_element(false);
+            if hr != S_OK {
+                break hr;
+            }
+        } else if ty == NODE_ELEMENT {
+            open += 1;
+        } else if ty == NODE_END_ELEMENT {
+            open = open.saturating_sub(1);
+        }
+        let hr = r.read();
+        if hr != S_OK {
+            break after_read(hr);
+        }
+        if !whole && open == 0 {
+            break S_OK;
+        }
+    };
+    if copied != 0 {
+        record_kind(b"IXmlWriter::WriteNode(nodes copied)", LEDGER_REACHED, copied);
+    }
+    // A copy that stopped: the node it stopped on and the answer that
+    // stopped it, since the method's own row says only the code.
+    if answer != S_OK && answer != S_FALSE {
+        record_kind(
+            b"IXmlWriter::WriteNode(stopped on node type)",
+            LEDGER_OTHER,
+            u64::from(r.node_type()) << 32 | answer as u32 as u64,
+        );
+    }
+    answer
+}
+
+extern "system" fn write_attributes(
+    this: Obj,
+    reader: Obj,
+    write_default_attributes: i32,
+) -> HResult {
+    if reader.is_null() {
+        return E_INVALIDARG;
+    }
+    copy_attributes(obj(this), &Src(reader), write_default_attributes != 0)
+}
+
+extern "system" fn write_node(this: Obj, reader: Obj, write_default_attributes: i32) -> HResult {
+    if reader.is_null() {
+        return E_INVALIDARG;
+    }
+    copy_tree(obj(this), &Src(reader), write_default_attributes != 0)
 }
 
 extern "system" fn write_node_shallow(
-    _this: Obj,
-    _reader: Obj,
-    _write_default_attributes: i32,
+    this: Obj,
+    reader: Obj,
+    write_default_attributes: i32,
 ) -> HResult {
-    not_implemented(b"IXmlWriter::WriteNodeShallow")
+    if reader.is_null() {
+        return E_INVALIDARG;
+    }
+    let r = Src(reader);
+    // Past the end of the document there is no node to write.
+    if r.flag(RD_IS_EOF) {
+        return S_FALSE;
+    }
+    copy_node(obj(this), &r, write_default_attributes != 0)
 }
 
 /// The strings a method takes, as the arguments the writer works on.
@@ -1983,12 +2434,12 @@ pub(crate) mod traced {
     }
     /// IXmlWriter::WriteAttributes, traced.
     pub(super) extern "system" fn write_attributes(
-        _this: Obj,
-        _reader: Obj,
-        _write_default_attributes: i32,
+        this: Obj,
+        reader: Obj,
+        write_default_attributes: i32,
     ) -> HResult {
-        crate::traced!(b"IXmlWriter::WriteAttributes", [_this, _reader, _write_default_attributes]);
-        let answer = super::write_attributes(_this, _reader, _write_default_attributes);
+        crate::traced!(b"IXmlWriter::WriteAttributes", [this, reader, write_default_attributes]);
+        let answer = super::write_attributes(this, reader, write_default_attributes);
         crate::answered_status!(b"IXmlWriter::WriteAttributes", answer);
         answer
     }
@@ -2090,26 +2541,23 @@ pub(crate) mod traced {
     }
     /// IXmlWriter::WriteNode, traced.
     pub(super) extern "system" fn write_node(
-        _this: Obj,
-        _reader: Obj,
-        _write_default_attributes: i32,
+        this: Obj,
+        reader: Obj,
+        write_default_attributes: i32,
     ) -> HResult {
-        crate::traced!(b"IXmlWriter::WriteNode", [_this, _reader, _write_default_attributes]);
-        let answer = super::write_node(_this, _reader, _write_default_attributes);
+        crate::traced!(b"IXmlWriter::WriteNode", [this, reader, write_default_attributes]);
+        let answer = super::write_node(this, reader, write_default_attributes);
         crate::answered_status!(b"IXmlWriter::WriteNode", answer);
         answer
     }
     /// IXmlWriter::WriteNodeShallow, traced.
     pub(super) extern "system" fn write_node_shallow(
-        _this: Obj,
-        _reader: Obj,
-        _write_default_attributes: i32,
+        this: Obj,
+        reader: Obj,
+        write_default_attributes: i32,
     ) -> HResult {
-        crate::traced!(
-            b"IXmlWriter::WriteNodeShallow",
-            [_this, _reader, _write_default_attributes]
-        );
-        let answer = super::write_node_shallow(_this, _reader, _write_default_attributes);
+        crate::traced!(b"IXmlWriter::WriteNodeShallow", [this, reader, write_default_attributes]);
+        let answer = super::write_node_shallow(this, reader, write_default_attributes);
         crate::answered_status!(b"IXmlWriter::WriteNodeShallow", answer);
         answer
     }
