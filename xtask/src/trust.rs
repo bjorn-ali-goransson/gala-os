@@ -4,16 +4,18 @@
 //!   `hash_mismatch_panic: yes`, and the config's own BLAKE2B is enrolled
 //!   in the Limine executables shipped (`limine enroll-config`), so Limine
 //!   refuses a changed config, kernel or module;
-//! - steps 4-5: a manifest of the boot files (size, SHA-256) signed with
-//!   the test key, shipped as the boot module `/boot/gala.manifest`; the
-//!   kernel is built with the key's public half (`GALA_TRUST_KEY`) and
-//!   checks it.
+//! - steps 4-5: a manifest of the boot files (size, SHA-256, the SHA-256
+//!   of their page lists) signed with the test key, shipped as the boot
+//!   module `/boot/gala.manifest`, the page lists beside it in
+//!   `/boot/gala.pages` (read by the kernel from the boot volume, not a
+//!   module); the kernel is built with the key's public half
+//!   (`GALA_TRUST_KEY`) and checks it.
 //!
 //! The test key is made on first use in `target/trust/` (never committed).
 //! `XTASK_UNSIGNED=1` builds as before R8: kernels without a key, no
 //! manifest, no hashes, nothing enrolled.
 
-use crate::{Result, manifest, target_dir};
+use crate::{Result, manifest, sha256, target_dir};
 use ed25519_compact::{KeyPair, Seed};
 use std::env;
 use std::fs;
@@ -37,6 +39,9 @@ pub struct Signing {
     pub edit_config: bool,
     /// Limine's own output on the serial port (`serial: yes`).
     pub limine_serial: bool,
+    /// A byte of `/boot/gala.pages` changed after sealing (the kernel
+    /// refuses the page list it is in; Limine does not read the file).
+    pub tamper_pages: bool,
 }
 
 /// The release a test image is signed as.
@@ -48,6 +53,7 @@ pub const DEFAULT: Signing = Signing {
     tamper: None,
     edit_config: false,
     limine_serial: false,
+    tamper_pages: false,
 };
 
 /// Scenarios signed differently (by scenario name).
@@ -56,6 +62,8 @@ pub const SCENARIO_SIGNING: &[(&str, Signing)] = &[
     ("boot_tampered", Signing { tamper: Some("hello.exe"), limine_serial: true, ..DEFAULT }),
     // Limine (UEFI) refuses a config changed after it was enrolled.
     ("boot_config_edited", Signing { edit_config: true, limine_serial: true, ..DEFAULT }),
+    // The kernel refuses a page list that is not the manifest's.
+    ("boot_pages_tampered", Signing { tamper_pages: true, ..DEFAULT }),
     // The kernel refuses to hand over to an image not in the manifest.
     (
         "handover_unsigned_refused",
@@ -226,6 +234,8 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| !signing.leave_out.contains(&n.as_str()))
+        // What sealing writes: the manifest and the page lists.
+        .filter(|n| n != "gala.manifest" && n != PAGES_NAME)
         .collect();
     // The 32-bit DLLs (boot/x86: their names are often the 64-bit ones').
     if let Ok(dir) = fs::read_dir(boot.join("x86")) {
@@ -240,11 +250,17 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
     let paths: Vec<PathBuf> = names.iter().map(|n| boot.join(n)).collect();
     let sha = hash_files("sha256sum", &paths)?;
     let mut entries = Vec::new();
+    let mut pages = Vec::new();
     let full_paths: Vec<String> = names.iter().map(|n| format!("/boot/{n}")).collect();
     for ((path, file), hash) in full_paths.iter().zip(&paths).zip(&sha) {
         let size = fs::metadata(file).map_err(|e| format!("{file:?}: {e}"))?.len();
-        entries.push(manifest::Entry { path, size, sha256: unhex32(hash)? });
+        let list = page_list(file, hash, size)?;
+        let pages_sha256 = Some(sha256::digest(&list));
+        pages.extend_from_slice(&list);
+        entries.push(manifest::Entry { path, size, sha256: unhex32(hash)?, pages_sha256 });
     }
+    // The page lists, in the entries' order (`manifest::PAGES_PATH`).
+    fs::write(boot.join(PAGES_NAME), &pages).map_err(|e| format!("writing {PAGES_NAME}: {e}"))?;
     let key = test_key()?;
     let header = manifest::Header {
         release: signing.release,
@@ -296,12 +312,57 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
         b[at] ^= 0x01;
         fs::write(&path, b).map_err(|e| format!("writing {path:?}: {e}"))?;
     }
+    if signing.tamper_pages {
+        let path = boot.join(PAGES_NAME);
+        let mut b = fs::read(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
+        let at = b.len() / 2;
+        b[at] ^= 0x01;
+        fs::write(&path, b).map_err(|e| format!("writing {path:?}: {e}"))?;
+    }
     if signing.edit_config {
         let edited = sealed.replacen("timeout: 0", "timeout: 1", 1);
         fs::write(&conf_path, &edited).map_err(|e| format!("writing {conf_path:?}: {e}"))?;
         return Ok(edited);
     }
     Ok(sealed)
+}
+
+/// The page lists' file in /boot (`manifest::PAGES_PATH`).
+const PAGES_NAME: &str = "gala.pages";
+
+/// The page list of `file` (`size` bytes, SHA-256 `sha` in hex): the
+/// SHA-256 of each `manifest::PAGE` of it. Cached in `target/page-lists`
+/// under the file's SHA-256, since most files are the same in every image
+/// a test run makes (xtask's SHA-256 is unoptimized: about 50 MiB of boot
+/// files would take seconds an image).
+fn page_list(file: &Path, sha: &str, size: u64) -> Result<Vec<u8>> {
+    let want = manifest::page_list_len(size) as usize;
+    let dir = target_dir().join("page-lists");
+    let cached = dir.join(sha);
+    if let Ok(list) = fs::read(&cached)
+        && list.len() == want
+    {
+        return Ok(list);
+    }
+    let data = fs::read(file).map_err(|e| format!("reading {file:?}: {e}"))?;
+    if data.len() as u64 != size {
+        return Err(format!("{file:?} changed while it was sealed"));
+    }
+    let mut list = Vec::with_capacity(want);
+    for page in data.chunks(manifest::PAGE as usize) {
+        list.extend_from_slice(&sha256::digest(page));
+    }
+    // Written aside and renamed: images are sealed in parallel, by other
+    // xtasks and by this one's threads, so the temporary name is one no
+    // other writer has (a name of the process alone is shared by its
+    // threads, and one's rename takes the other's file away).
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fs::create_dir_all(&dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
+    let temp = dir.join(format!("{sha}.{}.{n}", std::process::id()));
+    fs::write(&temp, &list).map_err(|e| format!("writing {temp:?}: {e}"))?;
+    fs::rename(&temp, &cached).map_err(|e| format!("renaming {temp:?}: {e}"))?;
+    Ok(list)
 }
 
 /// Where Limine keeps the enrolled config hash: right after this marker in
@@ -352,4 +413,34 @@ fn enroll_bytes(image: &mut [u8], hash: &[u8]) -> usize {
         at = start + hash.len();
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_lists_of_the_same_file_made_at_once_all_come_through() {
+        // Images are sealed on several threads, and the same file is in
+        // most of them: every thread that misses the cache writes it.
+        let dir = std::env::temp_dir().join(format!("page-list-race-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        let data: Vec<u8> = (0..3 * manifest::PAGE as usize + 7).map(|i| (i * 31) as u8).collect();
+        fs::write(&file, &data).unwrap();
+        // A name no earlier run has cached.
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let sha = format!("race-{}-{nanos}", std::process::id());
+        let lists: Vec<_> = std::thread::scope(|s| {
+            let runs: Vec<_> =
+                (0..8).map(|_| s.spawn(|| page_list(&file, &sha, data.len() as u64))).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let _ = fs::remove_file(target_dir().join("page-lists").join(&sha));
+        let _ = fs::remove_dir_all(&dir);
+        for list in lists {
+            assert_eq!(list.unwrap().len(), manifest::page_list_len(data.len() as u64) as usize);
+        }
+    }
 }

@@ -2702,21 +2702,47 @@ held in memory from boot (ROADMAP MEM step 2):
   boot under TCG when each lookup reread the root and `/boot` a sector
   at a time; 60 ms now).
 - **Checked against the signed manifest** (R8): every file it lists
-  must be on the volume at its size, and one (the largest up to 64 KiB)
-  is read back whole and its SHA-256 compared (`trust::sha256::Sha256`,
-  fed a piece at a time): the reader's path from a directory to a
-  file's bytes, end to end, on every boot from a disk. A file's bytes
-  are trusted only through the manifest's hashes, never through the
-  volume.
+  must be on the volume at its size. Then the page lists: manifest
+  format 2 carries, for each file, the SHA-256 of its *page list* (the
+  SHA-256 of each 4 KiB page of the file, the last page as long as the
+  file); the lists themselves are `/boot/gala.pages`, one after another
+  in the entries' order (`manifest::PAGES_PATH`, written by xtask's
+  `seal`; not a Limine module, so the kernel reads it from the volume).
+  It is read whole (370 KiB for 289 files), each list checked against
+  its entry (`trust::pages::check`), and kept when all match: the
+  signature covers every page of every boot file, and a page read from
+  the disk, later or again after eviction, is checked on its own
+  (`bootvol::page_checked`, which holds its lock for the check only: a
+  disk read waits, and lockdep stops a lock held across one). A list
+  that is not the manifest's is named with where it starts, and the
+  lists are not kept. One file (the largest up to 64 KiB) is read back a
+  page at a time, each page checked against its list and the whole
+  against its SHA-256: the reader's path from a directory to a file's
+  bytes, end to end, on every boot from a disk. A file's bytes are
+  trusted only through the manifest's hashes, never through the volume.
+  A version 1 manifest (no page lists) is still read: its files are
+  checked whole only.
+- **SHA-256's speed**: `gala_sha256` (kernel/sha256, the kernel's
+  `trust::sha256`, also xtask's and user/tuf's) is a crate of its own so
+  that test builds optimize it (`profile.dev.package`, as
+  ed25519-compact): at the kernel's opt-level 1 it hashed about 2 MB/s
+  under TCG and checking the page lists took 0.3 s of a boot; optimized,
+  the whole boot-volume check takes 45 ms. xtask caches page lists in
+  `target/page-lists` by the file's SHA-256, since most files are the
+  same in every image a test run seals.
 - **The log line**: `boot volume: partition <i> of disk <n> (LBA <first>,
   <sectors> sectors, FAT32 with <k> sectors a cluster): <found> of the
-  manifest's <listed> files there at their sizes; <path> (<size> bytes)
-  read back, its SHA-256 matches` (a warning when a file is missing, of
-  another size, or its hash differs, each named on its own line), or
-  `boot volume: <what it is>; the boot files stay in memory as loaded`.
+  manifest's <listed> files there at their sizes, their <n> page lists
+  checked (<k> KiB of /boot/gala.pages); <path> (<size> bytes) read
+  back, its <p> pages and its SHA-256 match` (a warning when a file is
+  missing or of another size, a page list is not the manifest's, or a
+  page or the whole read back differs, each named), or `boot volume:
+  <what it is>; the boot files stay in memory as loaded`.
+  `boot_pages_tampered` boots a disk whose `gala.pages` has a byte
+  changed after sealing.
 - **Limits**: only GPT partitions; sectors of 512 bytes; the volume is
-  found but its files are still read from the boot modules (MEM step 2
-  continues: per-page hashes, then C:'s boot files backed by it).
+  found and checked but its files are still read from the boot modules
+  (MEM step 2c: C:'s boot files backed by it).
 
 ## Virtual memory
 
@@ -27580,17 +27606,20 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
      signed manifest of release 1 (SHA-256 <first 8 bytes>..., <size>
      bytes)`), and the boot goes on (a refused boot-time `handover=` does
      not panic).
-   - SHA-256 is gala's own (`trust::sha256`, from FIPS 180-4); Ed25519
+   - SHA-256 is gala's own (`trust::sha256`, the `gala_sha256` crate,
+     from FIPS 180-4); Ed25519
      is the `ed25519-compact` crate (no default features: no allocation,
      no randomness).
 5. **Manifest format** (`trust::manifest`, table in its module comment;
    shared with xtask, which includes the same file with `#[path]` to
-   write it; invariant 3): magic `GALAMANI`, format version u32 (1), a
+   write it; invariant 3): magic `GALAMANI`, format version u32 (2; 1
+   is still read), a
    header length for growth, flags a reader refuses if unknown, release
    number u64 (strictly increasing), the minimum release that may run
-   after this one (the rollback floor), entries (path, size, SHA-256),
-   then the Ed25519 signature over everything before it, with the
-   signing key's id. Planned: a file not in the running release's
+   after this one (the rollback floor), entries (path, size, SHA-256,
+   and from version 2 the SHA-256 of the file's page list, whose lists
+   are in `/boot/gala.pages`: "The boot volume"), then the Ed25519
+   signature over everything before it, with the signing key's id. Planned: a file not in the running release's
    manifest, or whose hash differs, is not mapped as an image from the
    system tree (STATUS_INVALID_IMAGE_HASH, as Windows' code integrity
    reports it).

@@ -66,7 +66,9 @@ mod wsl_rootfs;
 mod x64emu_check;
 mod x64jit_check;
 // The manifest's format and SHA-256 are the kernel's own code (one
-// definition for the writer and the reader).
+// definition for the writer and the reader): the format included, the
+// SHA-256 its crate.
+use gala_sha256 as sha256;
 mod hotswap;
 #[path = "../../kernel/src/trust/manifest.rs"]
 #[allow(dead_code)]
@@ -76,8 +78,6 @@ mod perfetto;
 mod pins;
 mod profile;
 mod report;
-#[path = "../../kernel/src/trust/sha256.rs"]
-mod sha256;
 mod snapshot;
 mod sound;
 mod triage;
@@ -5145,6 +5145,8 @@ fn unit_tests() -> Result {
     // The Linux personality's ABI data, checked against the user/lx
     // transcripts recorded on Linux (ROADMAP LX).
     run_cmd(cargo().args(["test", "--package", "lx_abi"]))?;
+    // SHA-256 (the manifest, the boot files' page lists).
+    run_cmd(cargo().args(["test", "--package", "gala_sha256"]))?;
     // AFD's request layouts for both pointer sizes (kernel/afd_abi).
     run_cmd(cargo().args(["test", "--package", "afd_abi"]))?;
     // The Wayland wire format (kernel/wl_abi; ROADMAP LD step 2).
@@ -7229,6 +7231,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "install_from_menu",
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
     "boot_from_disk",
+    "boot_pages_tampered",
     "install_to_disk",
     "install_gui",
     "install_unattended",
@@ -12068,10 +12071,30 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // from by its GUID, reads it as FAT32 and checks its files
             // against the signed manifest, one read back whole.
             "boot volume: partition 1 of disk 0 (LBA 2048, 262144 sectors, FAT32",
-            "files there at their sizes; /boot/",
-            "read back, its SHA-256 matches",
+            // MEM step 2b: every file's page list in /boot/gala.pages is
+            // the manifest's, and the file read back is checked a page
+            // at a time.
+            "files there at their sizes, their ",
+            " page lists checked (",
+            "pages and its SHA-256 match",
             "persist: C: is partition 2 of the disk (LBA",
             "persist: formatted the disk",
+            "Hello from user mode!",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // MEM step 2b: boot_from_disk's disk with a byte of
+        // /boot/gala.pages changed after sealing (trust::SCENARIO_SIGNING;
+        // Limine does not read that file): the kernel names the file whose
+        // page list it is in and does not keep the lists.
+        name: "boot_pages_tampered",
+        cmdline: "qemu_exit persist run=hello.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "'s page list in /boot/gala.pages (from byte ",
+            ") is NOT the manifest's",
+            "1 of their page lists NOT the manifest's",
             "Hello from user mode!",
             "exited with status 0x00000000",
         ],
@@ -28434,6 +28457,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // Made by `boot_disk` from the scenario's image (setup is not used).
+        name: "boot_pages_tampered",
+        size: BOOT_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         name: "persist_partition",
         size: 64 << 20,
         host_mib: None,
@@ -28854,6 +28887,7 @@ fn partition_test_check(image: &[u8]) -> Result {
 /// Their ARM64 twins too (`arm_install_to_disk`: `boots_from_disk`).
 const DISK_BOOT_SCENARIOS: &[&str] = &[
     "boot_from_disk",
+    "boot_pages_tampered",
     "install_to_disk",
     "install_bios",
     "install_gui",
@@ -28979,7 +29013,7 @@ fn make_release_tar(release: bool, aarch64: bool) -> Result {
 
 /// Disk-boot scenarios whose disk xtask lays out (`boot_disk`); the others
 /// start from an empty disk.
-const MADE_BOOT_DISKS: &[&str] = &["boot_from_disk"];
+const MADE_BOOT_DISKS: &[&str] = &["boot_from_disk", "boot_pages_tampered"];
 /// An installed disk's size in those scenarios, and its EFI system
 /// partition's (FAT32: at least 32 MiB) from 1 MiB.
 const BOOT_DISK_SIZE: usize = 256 << 20;
