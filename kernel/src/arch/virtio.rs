@@ -26,8 +26,8 @@ const DESC_F_WRITE: u16 = 2;
 const AVAIL_F_NO_INTERRUPT: u16 = 1;
 const PAGE: usize = 4096;
 
-/// Queues per device (enough for a network card: receive and transmit).
-pub const MAX_QUEUES: usize = 2;
+/// Queues per device (a sound card has four: control, event, tx, rx).
+pub const MAX_QUEUES: usize = 4;
 
 /// A split virtqueue whose descriptors each point at a fixed buffer slot:
 /// slot `i` is descriptor `i`, or, in a chained queue, descriptors `2i`
@@ -581,6 +581,10 @@ impl ModernDevice {
 
     pub fn queue(&mut self, index: u16) -> Option<&mut Virtqueue> {
         self.queues.get_mut(usize::from(index))?.as_mut()
+    }
+
+    pub fn queue_ref(&self, index: u16) -> Option<&Virtqueue> {
+        self.queues.get(usize::from(index))?.as_ref()
     }
 
     /// Tells the device that queue `index` has new buffers.

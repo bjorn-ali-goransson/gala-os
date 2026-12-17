@@ -92,6 +92,12 @@ export const componentGroups: ComponentGroup[] = [
         what: "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines and the events a program waits for.",
       },
       {
+        name: "Sound",
+        path: "kernel/src/sound",
+        status: "building",
+        what: "A virtio sound card's playback and capture streams, through gala's own sound service: a tone played in a test is checked sample for sample. The Windows audio APIs (WASAPI, then winmm and DirectSound) come next, on top of it.",
+      },
+      {
         name: "Kernel handover",
         path: "kernel/src/handover",
         status: "works",
@@ -663,7 +669,7 @@ export const planned: Planned[] = [
   },
   {
     name: "Sound and USB",
-    what: "virtio-sound with WASAPI on top; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
+    what: "WASAPI over the virtio sound driver; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
   },
   {
     name: "Beside Windows",

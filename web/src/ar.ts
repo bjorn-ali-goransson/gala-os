@@ -498,8 +498,8 @@ export const ar: Record<string, string> = {
     "binder وبيئة تشغيل Android والرسوميات البرمجية، بدءًا بصور x86_64",
   "every system action described once, so AI clients can use it as a tool and the start menu can take requests in plain language":
     "كل إجراء في النظام موصوف مرة واحدة، فيستخدمه عملاء الذكاء الاصطناعي أداةً، وتتلقى قائمة ابدأ الطلبات بلغة عادية",
-  "virtio-sound with WASAPI on top; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)":
-    "virtio-sound وفوقه WASAPI؛ وتخزين USB والموزّعات (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل)",
+  "WASAPI over the virtio sound driver; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)":
+    "WASAPI فوق مشغّل الصوت virtio؛ وتخزين USB والموزّعات (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل)",
   "a tool on Windows shrinks its C: drive, the installer puts gala in the space freed, and the boot menu offers both systems":
     "أداة على Windows تقلّص محرك C: فيها، ويضع المثبّت gala في المساحة المحرَّرة، وتعرض قائمة الإقلاع النظامين كليهما",
   "disk, USB, network and power drivers, so a laptop runs gala and takes every update by itself":
@@ -1002,6 +1002,8 @@ export const ar: Record<string, string> = {
     "المنافذ التسلسلية",
   "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines and the events a program waits for.":
     "واجهة Windows البرمجية للمنافذ التسلسلية فوق منفذ UART الثاني من نوع 16550 في الحاسوب الشخصي (COM2) وفوق محوّلات USB التسلسلية، من نوعَي CDC-ACM وFTDI، وكلٌّ منها منفذ COM بدءًا من COM3 يظهر ويختفي عند توصيله وفصله: إعدادات الخط، والمهل الزمنية، وخطوط المودم، والأحداث التي ينتظرها البرنامج.",
+  "A virtio sound card's playback and capture streams, through gala's own sound service: a tone played in a test is checked sample for sample. The Windows audio APIs (WASAPI, then winmm and DirectSound) come next, on top of it.":
+    "مسارات التشغيل والتسجيل في بطاقة صوت virtio، عبر خدمة الصوت الخاصة بـ gala: نغمة تُشغَّل في اختبار تُفحص عيّنةً عيّنة. وتأتي بعدها واجهات Windows البرمجية للصوت (WASAPI، ثم winmm وDirectSound) فوقها.",
   "Serial ports: COM ports and USB serial adapters":
     "المنافذ التسلسلية: منافذ COM ومحوّلات USB التسلسلية",
   "Kiosk mode: one application, full screen":

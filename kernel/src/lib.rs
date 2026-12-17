@@ -73,6 +73,7 @@ mod selftest;
 /// Deterministic simulation's scheduler and clock (gala-um `--sim`).
 #[cfg(any(test, host_std))]
 pub mod sim;
+pub mod sound;
 pub mod statedump;
 pub mod sync;
 pub mod time;
@@ -260,6 +261,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // Before the desktop (`nt::init`) starts the input thread, which
     // reads the USB keyboards and mice found here.
     usb::init();
+    // The sound device (virtio-sound), before programs can open its
+    // streams.
+    sound::init();
     nt::init();
     net::init(net::dhcp::settings(&cmdline), handover::carried_lease(&info));
     phase(&cmdline, "drivers");
@@ -818,6 +822,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     net::log_stats();
     display::log_stats();
+    sound::log_stats();
     #[cfg(metal)]
     input::log_stats();
     nt::desktop::log_clock_stats();

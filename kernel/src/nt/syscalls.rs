@@ -166,6 +166,9 @@ pub const GALA_USER_OBJECT_ENUM: u32 = 0x7fa5;
 /// gala's session service (session_calls; ROADMAP RS): what shows a
 /// session's desktop (presenters) and a Test frame's pixels.
 pub const GALA_SESSION: u32 = 0x7fb0;
+/// gala's sound service (sound_calls; ROADMAP SND): the sound device's
+/// streams for the audio DLLs.
+pub const GALA_SOUND: u32 = 0x7fb8;
 /// The window station's clipboard (gala's own; nt::clipboard,
 /// clipboard_calls.rs), for user32.
 pub const GALA_CLIPBOARD_OPEN: u32 = 0x7fc0;
@@ -544,6 +547,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     ),
     (GALA_USER_OBJECT_ENUM, "GalaUserObjectEnum", 4, winsta_calls::gala_user_object_enum),
     (GALA_SESSION, "GalaSession", 5, session_calls::gala_session),
+    (GALA_SOUND, "GalaSound", 5, sound_calls::gala_sound),
     (GALA_CLIPBOARD_OPEN, "GalaClipboardOpen", 1, clipboard_calls::gala_clipboard_open),
     (GALA_CLIPBOARD_CLOSE, "GalaClipboardClose", 1, clipboard_calls::gala_clipboard_close),
     (GALA_CLIPBOARD_EMPTY, "GalaClipboardEmpty", 0, clipboard_calls::gala_clipboard_empty),
@@ -9546,6 +9550,9 @@ mod winsta_calls;
 
 #[path = "session_calls.rs"]
 mod session_calls;
+
+#[path = "sound_calls.rs"]
+mod sound_calls;
 
 #[path = "fwenv_calls.rs"]
 mod fwenv_calls;

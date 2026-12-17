@@ -12819,6 +12819,168 @@ Host tests: the ring, the divisor and LCR mapping, the timeouts, the
 IOCTL codes and COMMPROP layout; the USB protocols in `usb/serial` and
 `usb/xhci` tests.
 
+## Sound
+
+ROADMAP SND step 1: a sound card's playback and capture streams, a
+program reaching them through gala's own `GalaSound` service. The
+Windows audio APIs (WASAPI's mmdevapi and audioses, then winmm's
+waveOut and DirectSound) are step 2 and later, built on this service;
+until then winmm reports no audio devices ("Other DLLs").
+
+**The device.** virtio 1.2's sound device (device type 25, modern PCI
+id 0x1059; QEMU's `virtio-sound-pci`), from the specification's "Sound
+Device" chapter. `kernel/src/sound/` is the driver, laid out as
+virtio-gpu's is: `proto.rs` the wire formats (request codes, the
+query, PCM_INFO, JACK_INFO, CHMAP_INFO and SET_PARAMS records, the
+format and rate lists), `driver.rs` the logic over a `Transport` trait
+(plain data, host-tested against a fake device in `tests.rs`), `pci.rs`
+the transport over `arch::virtio::ModernDevice` (which has room for the
+card's four queues: control, event, tx, rx), `mod.rs` the one device
+(`IrqMutex` `sound.dev`), the `sound` thread and the log and dump lines.
+At boot `sound::init` probes the first such function, reads the
+configuration's jack, stream and channel-map counts and queries each
+(JACK_INFO, PCM_INFO, CHMAP_INFO): `sound: virtio-sound at ...` and a
+line per stream and jack. Without a device the service lists no
+endpoint and every open is STATUS_NO_SUCH_DEVICE.
+
+**Queues.** Control: one request in flight, a chain of the request
+(readable) and the answer (writable), waited for by spinning, bounded
+by 2 s (QEMU answers in microseconds); no answer in time marks the
+device broken, so it is set up again (below). Event: 8 buffers always
+posted, each reposted once read (a jack connected or disconnected, a
+period elapsed, an xrun). Tx and rx: 16 slots each, a message being the
+xfer header (the stream id), the frames (up to 8192 bytes, the largest
+period) and the status (status and latency in bytes), the frames
+readable for tx and writable for rx. A tx message completes once the
+device took its period, an rx message once it filled one (the
+specification forbids anything earlier).
+
+**Streams.** `Sound::open(id, format, period_frames, periods)` checks
+what the device said of the stream (its formats, rates and channel
+range; 2 to 16 periods, no more than the queue's slots; a period of at
+most 8192 bytes) and refuses anything else with NotSupported, then
+sends SET_PARAMS and PREPARE (the stream's xrun notification asked for
+when the stream offers it). Formats: 8-bit unsigned, 16-bit, 24-bit in
+32, 32-bit, 32-bit float; rates: virtio's list (5512 to 384000 Hz). A
+stream's buffer is a kernel ring of `periods` periods: a playback WRITE
+copies whole frames in, as many as there is room for, and the ring is
+fed to the device a whole period at a time, also before START (the
+prefill), never more than the ring's periods in flight; a capture
+stream posts its rx periods once started, and what each returns goes
+into the ring for READ. START (a playback stream's periods go to the
+device first), STOP and RELEASE (sent on close, after STOP if it runs;
+the device gives every message back first and the slots return to the
+pool) follow virtio's state machine: a second START is WrongState, a
+stopped stream may start again. One open per device stream, the owner
+recorded; a second is Busy.
+
+**The thread.** While a stream is open the `sound` thread polls the
+device every 2 ms (`POLL_MS`; virtio's interrupts are not used yet):
+completed tx and rx messages, events, and feeding. Each stream that
+moved has its event set (`nt::sound::moved`). The thread ends when the
+last stream closes and starts again with the next open. A period of
+10 ms (480 frames at 48 kHz) and a buffer of 8 is what `sound_test`
+uses, comfortably fed under TCG.
+
+**Underruns and the position.** The position the program sees is the
+device's: frames the device took (playback) or gave (capture), counted
+as messages complete. A playback stream that runs, was fed, and has
+nothing at the device is starved: one underrun per episode, the first
+one's position kept, a `sound underrun` event; it is what a program
+that stops writing sees at its end, which is why `sound_test` asks
+that the first underrun be at its last frame or later. A capture ring
+the program leaves full drops what comes (an overrun, counted in
+frames). The device's own xrun events are counted apart. The position
+is what the device consumed, not what reached a loudspeaker: QEMU
+answers a latency of 0 and its wav backend writes what it took on its
+audio timer, so a guest that stops the moment the last period
+completes leaves up to a timer period (10 ms) unwritten. A program
+that wants its sound heard to the end plays silence after it (as
+`sound_test` does) or waits.
+
+**GalaSound.** `GalaSound(Operation, Handle, Argument, Buffer,
+Length)`, gala syscall 0x7fb8 (`kernel/src/nt/sound_calls.rs`, whose
+comment is the record layouts' reference; ntrt's `gala_sound`):
+
+| Operation | What |
+|---|---|
+| 0 ENDPOINTS | the device's streams, a 24-byte record each (id, direction, channel range, formats, rates, open now) |
+| 1 OPEN | a 40-byte record (endpoint, rate, channels, bits, float, period frames, periods, an event handle) -> a stream handle |
+| 2 WRITE / 3 READ | frames into or out of the stream's ring, at most 64 KiB a call, as many as fit; the bytes moved |
+| 4 START / 5 STOP | the stream starts or stops |
+| 6 POSITION | an 88-byte record: state, the program's and the device's frames, queued, room, the first underrun, overruns, lost frames, underruns, latency, period and buffer sizes, I/O errors |
+
+A stream is a handle to `ObjectBody::SoundStream` (`nt::sound::File`,
+type name File); closing its last handle stops and releases the device
+stream, and so does the end of its process. Its event is set each time
+a period completes (the program's EVENT_MODIFY_STATE handle,
+referenced, not duplicated), which is what WASAPI's event-driven
+shared mode needs. Errors: STATUS_NO_SUCH_DEVICE (no device, or no such
+endpoint), STATUS_DEVICE_BUSY (open already), STATUS_NOT_SUPPORTED (a
+format, rate, channel count or period the device cannot take),
+STATUS_INVALID_DEVICE_STATE (START twice, STOP when not running),
+STATUS_INVALID_DEVICE_REQUEST (a READ from playback, a WRITE to
+capture), STATUS_IO_DEVICE_ERROR (the device answered with an error or
+went away), STATUS_INVALID_PARAMETER (an unknown operation, with a
+ledger row). The service is gala's, not Windows': only gala's own
+code calls it (sound_test today, the audio DLLs of step 2 through
+gala's ntdll); on Windows its number reaches win32k's table.
+
+Why a copy and not a shared mapping: a WRITE copies at most a buffer
+(80 ms of 48 kHz stereo 16-bit is 15 KiB) per period, and WASAPI's
+IAudioRenderClient already has the program write into a buffer of the
+DLL's, which a WRITE then hands over; the ring stays the kernel's, so
+the device's messages never point into memory a program can unmap. A
+mapping of the ring into the process is step 2's to add if the copy
+shows in a measurement.
+
+**Device reset.** When the device sets NEEDS_RESET or a control request
+times out, the next poll resets it and sets it up again: every open
+stream gets SET_PARAMS and PREPARE again, and START if it ran. The
+periods that were at the device are lost: counted in the stream's lost
+frames, the position moved past them so the program's arithmetic
+stays whole (`sound reset` event, `sound: the device was reset` line).
+
+**Handover.** A kernel handover is refused while a sound stream is open
+(`handover/carry.rs`: "an open sound stream"). The device itself is reset with every
+virtio device before the new kernel runs (`arch::virtio::reset_all`),
+and the new kernel finds and sets it up as at boot. Carrying a running
+stream across (the ring's frames and position, the stream set up again
+and started by the new kernel) is left for when a program that plays
+through a handover needs it.
+
+**Limits.** One device (the first virtio sound function). One program
+per device stream: mixing several onto one stream is WASAPI shared
+mode's job, step 2. No interrupt: a 2 ms poll while a stream is open.
+Jacks and channel maps are read and logged, not used (QEMU has none by
+default). The period at most 8192 bytes, 2 to 16 periods. No volume,
+no format conversion: the device's own rates and formats only.
+
+**Observability.** `events=sound`: `sound open` (stream, direction,
+pid, format, periods), `sound start`, `sound stop` (with the device's
+latency), `sound close`, `sound underrun`, `sound overrun`, `sound
+xrun`, `sound jack`, `sound error` (a request that failed: its name
+and the error, the device's status among them), `sound reset`. `sound:` lines at setup, at each
+stream's setup, at the first overrun, on errors and resets, and a
+total at the end of a boot (`sound: virtio-sound: N commands, N errors,
+N resets, N periods played, N captured, N underruns, N overruns`). The
+state dump's `statedump: sound:` lines give the device's counts and
+last error, and each open stream with its process, state, format,
+positions, queue and counts.
+
+**Tests.** Host: the wire layouts against the specification's sizes and
+offsets, the format and rate tables, negotiation, the ring's
+wrap-around, and the driver against a fake device that checks
+virtio's stream state machine (playback in periods with no gap, an
+underrun in the middle, capture and an overrun, one open per stream,
+the device's errors, a reset device set up again, events, stop and
+start again). Boot: `sound_test` (QEMU's `virtio-sound-pci` on a `wav`
+audiodev; xtask's `sound.rs` reads the WAV file back and compares it
+with the 1 kHz tone sample for sample, the zero crossings giving the
+frequency, and accepts only silence around it), `sound_capture` (the
+`none` audiodev, whose input is silence: the wav audiodev has no input
+and QEMU cannot open its capture voice), `sound_none` (no device).
+
 ## Disk
 
 The machine's disks (virtio-blk, NVMe or AHCI, up to 16), and with the

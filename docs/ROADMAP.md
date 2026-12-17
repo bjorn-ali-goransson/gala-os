@@ -262,7 +262,7 @@ has a section under "Open items".
 | CA | Attaching a running process to a console window | planned | `gala console attach <pid>`: a console window for a process started without one, its standard handles moved onto the new session; `gala console detach` |
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b, the RDP server, next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
-| SND | Sound | later | nothing yet; virtio-sound with a WAV-file check first, then WASAPI; not urgent |
+| SND | Sound | step 1 done; step 2 next | the virtio-sound driver, playback and capture, through gala's GalaSound service (`sound_test`, its WAV file checked sample for sample; `sound_capture`); next WASAPI over it |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`); next device interrupts, hubs, the tablet, storage |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
@@ -1681,38 +1681,51 @@ see device-lost).
 
 ### SND. Sound
 
-**Goal**: programs play sound (and later record it) through the
-Windows audio APIs they use, on a virtio sound device first, with what
-was played checkable in a test. Not urgent (the owner): after the
-current focus.
+**Goal**: programs play sound (and record it) through the Windows audio
+APIs they use, on a virtio sound device first, with what was played
+checkable in a test. Capture matters to item RB (the robot's
+microphone).
 
-**Today**: nothing. No audio driver; winmm has its timer functions
-only and reports no audio or MIDI devices (ARCHITECTURE "Other
-DLLs"); no MMDevice API, WASAPI, DirectSound or XAudio2.
+**Today**: step 1 is done (ARCHITECTURE "Sound"): the virtio-sound
+driver (`kernel/src/sound`) finds the device's jacks, streams and
+channel maps, sets a stream up (SET_PARAMS, PREPARE), starts, stops and
+releases it, keeps a playback stream's tx queue fed a period at a time
+from a kernel ring and a capture stream's rx queue posted, counts
+underruns, overruns and the device's xruns, and sets a stream up again
+after a device reset. Programs reach it through gala's own
+`GalaSound` service (one call, seven operations: the endpoints, open,
+write, read, start, stop, position), a stream being a handle and its
+progress an event the program waits on. `sound_test` plays a 1 kHz sine
+for a second and xtask checks QEMU's WAV file sample for sample
+(`sound_test`); `sound_capture` records half a second of the `none`
+audiodev's silence; `sound_none` has no device. winmm still reports no
+audio or MIDI devices (ARCHITECTURE "Other DLLs"); no MMDevice API,
+WASAPI, DirectSound or XAudio2.
 
 **Next** (each step test first):
-1. The virtio-sound driver (virtio 1.2's sound device; QEMU's
-   `virtio-sound-pci`) over the modern virtio-pci transport GPU G1
-   uses: its streams, PCM formats and the period/buffer model, the
-   driver host-tested against a fake device as virtio-gpu's is.
-   Scenarios run QEMU with `-audiodev wav`, which writes everything
-   played to a file: a test plays a known tone and xtask compares the
-   file (frequency, length, no gaps), deterministic and without a sound
-   card on the host.
+1. Done: the virtio-sound driver and GalaSound (above). Left of it,
+   each written in ARCHITECTURE "Sound" Limits: one program per device
+   stream (sharing is step 2's mixer); the ring copied in by WRITE, not
+   mapped into the program (a mapping comes with step 2 if WASAPI's
+   copy into its own buffer proves too slow); a kernel handover refused
+   while a stream is open; jacks and channel maps listed but not used;
+   no interrupt (a 2 ms poll while a stream is open).
 2. The audio device list and WASAPI (`mmdevapi.dll`,
    `audioses.dll`: IMMDeviceEnumerator, the default endpoint,
    IAudioClient in shared mode with event-driven buffers,
-   IAudioRenderClient, the mix format), which Chromium's audio service
-   and most current programs use; `audio_test` against real Windows
-   (device listed, a stream started and fed, its position advancing).
-   Wine's mmdevapi and winmm (LGPL) are allowed sources (THIRD_PARTY.md
-   for anything borrowed).
-3. On top: winmm's waveOut and PlaySound, then DirectSound.
-4. Later: capture (a microphone; QEMU's wav backend has no input, a
-   scripted source instead), Intel HD Audio for real machines (Intel's
-   published HDA specification), exclusive mode, XAudio2, sound sent to
-   RS's remote client (ARCHITECTURE "Remote access", the client's
-   "sound").
+   IAudioRenderClient and IAudioCaptureClient, the mix format) over
+   GalaSound, with the shared mode's mixing of several programs onto
+   one device stream; GalaSound exported from gala's ntdll (and the
+   WOW64 table) for them. Chromium's audio service and most current
+   programs use WASAPI; `audio_test` against real Windows (device
+   listed, a stream started and fed, its position advancing). Wine's
+   mmdevapi and winmm (LGPL) are allowed sources (THIRD_PARTY.md for
+   anything borrowed).
+3. On top: winmm's waveOut, waveIn and PlaySound, then DirectSound.
+4. Later: a microphone and a speaker on a real machine (USB Audio Class,
+   item RB; Intel HD Audio from Intel's published specification),
+   exclusive mode, XAudio2, sound sent to RS's remote client
+   (ARCHITECTURE "Remote access", the client's "sound").
 
 **Done when** (each step): its tests pass; stream starts, stops,
 underruns (the device starved) and the device's errors in an `events=`
@@ -1724,10 +1737,8 @@ Intel HD Audio) as well as playback: a robot that takes complaints
 hears and speaks. Speech recognition and speech in Arabic are
 programs on top (a local model or a cloud service), not this item.
 
-**Design**: to be written in ARCHITECTURE with step 1 (the driver, the
-kernel interface the audio DLLs use: shared buffers and a position
-event, as GPU's `GalaGpu*` calls are planned; handover: the device is
-reset, streams restart).
+**Design**: ARCHITECTURE "Sound" (the driver, GalaSound, handover,
+limits).
 
 ### USB. USB: xHCI, keyboards, mice and storage
 

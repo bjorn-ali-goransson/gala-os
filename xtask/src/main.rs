@@ -79,6 +79,7 @@ mod report;
 #[path = "../../kernel/src/trust/sha256.rs"]
 mod sha256;
 mod snapshot;
+mod sound;
 mod triage;
 mod trust;
 
@@ -4187,6 +4188,7 @@ const USER_PROGRAMS: &[&str] = &[
     "gaps_test",
     "start_menu_test",
     "kiosk_test",
+    "sound_test",
     "linux_menu_test",
     "pk_install_test",
     "profile_test",
@@ -6676,6 +6678,21 @@ enum Boot {
 /// must not hold).
 const EVENT_EXPECT: &[(&str, &[&str])] = &[
     (
+        // A playback stream's life (`events=sound`): set up, started,
+        // starved only once the whole tone was played, stopped, closed;
+        // no device error, no lost frame.
+        "sound_test",
+        &[
+            r#""ev":"sound open","stream":0,"input":false,"pid":4,"rate":48000,"channels":2,"bits":16,"float":false,"period_frames":480,"periods":8"#,
+            r#""ev":"sound start","stream":0,"input":false,"pid":4,"position":0"#,
+            r#""ev":"sound underrun","stream":0,"pid":4,"position":51840,"queued":0"#,
+            r#""ev":"sound stop","stream":0,"input":false,"pid":4,"position":51840,"program_frames":51840"#,
+            r#""ev":"sound close","stream":0,"input":false,"pid":4,"position":51840,"program_frames":51840"#,
+            r#"!"ev":"sound error""#,
+            r#"!"ev":"sound reset""#,
+        ],
+    ),
+    (
         // The installer's steps (ACTION_SETUP_STEP): the disk listed, the
         // confirmation, each install step done, the end.
         "install_from_menu",
@@ -7179,6 +7196,16 @@ const UEFI_SCENARIOS: &[&str] = &[
 /// firmware's framebuffer is not shown once the kernel runs) instead of
 /// QEMU's standard VGA; ARCHITECTURE "Plan: graphics and GPU".
 const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset"];
+
+/// Scenarios whose machine has a virtio sound device (QEMU's
+/// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
+/// xtask checks after the run (`sound::check_wav`; ROADMAP SND).
+const SOUND_SCENARIOS: &[&str] = &["sound_test"];
+
+/// Scenarios whose machine has a virtio sound device on QEMU's `none`
+/// audiodev, whose input is silence (`sound::capture_args`): capture,
+/// which the wav audiodev cannot give (it has no input).
+const SOUND_CAPTURE_SCENARIOS: &[&str] = &["sound_capture"];
 
 /// What xtask's host-side client does in a net scenario.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -11079,6 +11106,47 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "exited with status 0x00000000",
             "1 resets",
         ],
+    },
+    Scenario {
+        // SND step 1: a tone played through the virtio sound driver with
+        // GalaSound (SOUND_SCENARIOS: QEMU's virtio-sound-pci on a `wav`
+        // audiodev). xtask then reads the WAV file QEMU wrote and
+        // compares it with the tone sample for sample (xtask/src/sound.rs).
+        name: "sound_test",
+        cmdline: "qemu_exit events=sound run=sound_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sound: virtio-sound at ",
+            "sound: stream 0: playback, 1-2 channel(s)",
+            "sound: stream 1: capture, 1-2 channel(s)",
+            "sound: stream 0 (playback) set up: 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "sound_test: played 48000 frames of a 1000 Hz tone (48000 Hz, 2 channels, 16 bits)",
+            "sound_test: ok",
+            "exited with status 0x00000000",
+            "xtask: sound: wav ok: 48000 frames of the 1000 Hz tone at 48000 Hz, stereo 16-bit, sample for sample",
+        ],
+    },
+    Scenario {
+        // SND step 1's capture: the device on QEMU's `none` audiodev,
+        // whose input is silence (SOUND_CAPTURE_SCENARIOS; the wav
+        // audiodev has no input).
+        name: "sound_capture",
+        cmdline: "qemu_exit events=sound run=sound_test.exe args=capture",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sound: stream 1 (capture) set up: 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "sound_test: captured 0.5 s of silence (24000 frames or more)",
+            "sound_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SND step 1 without a sound device: GalaSound lists no endpoint
+        // and an open fails with STATUS_NO_SUCH_DEVICE.
+        name: "sound_none",
+        cmdline: "qemu_exit run=sound_test.exe args=none",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["sound_test: ok (no device)", "exited with status 0x00000000"],
     },
     Scenario {
         // ROADMAP MCP step 2: `gala mcp` as an MCP client sees it over
@@ -19227,7 +19295,8 @@ fn machine_of(name: &str) -> u8 {
 
 /// Whether scenario `name`'s machine is given devices of its own by
 /// name (a network card: CARD_SCENARIOS, USB_NET_SCENARIOS,
-/// DHCP_SCENARIOS, TWO_NIC_SCENARIOS; a serial port: SERIAL_SCENARIOS)
+/// DHCP_SCENARIOS, TWO_NIC_SCENARIOS; a serial port: SERIAL_SCENARIOS;
+/// a sound device: SOUND_SCENARIOS, SOUND_CAPTURE_SCENARIOS)
 /// or has them acted on during its run (LINK_STEPS: a link taken down,
 /// a card unplugged). A shared VM is set up as its group's, so such a
 /// scenario would find no card of its own, or act on another program's.
@@ -19239,6 +19308,8 @@ fn own_devices(name: &str) -> bool {
         TWO_NIC_SCENARIOS,
         SERIAL_SCENARIOS,
         USB_SERIAL_SCENARIOS,
+        SOUND_SCENARIOS,
+        SOUND_CAPTURE_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -21414,6 +21485,16 @@ fn run_vm_once(
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
     }
+    // The sound device's output, written by QEMU and checked after the
+    // run (SOUND_SCENARIOS).
+    let sound_wav = SOUND_SCENARIOS.contains(&iso_scenario(iso)).then(|| iso.with_extension("wav"));
+    if let Some(wav) = &sound_wav {
+        let _ = fs::remove_file(wav);
+        cmd.args(sound::qemu_args(wav));
+    }
+    if SOUND_CAPTURE_SCENARIOS.contains(&iso_scenario(iso)) {
+        cmd.args(sound::capture_args());
+    }
     // COM2 on xtask's serial peer (SERIAL_SCENARIOS), listening before
     // QEMU starts: QEMU connects to it as it starts.
     let serial_peer = if SERIAL_SCENARIOS.contains(&iso_scenario(iso)) {
@@ -21744,6 +21825,10 @@ fn run_vm_once(
     // What COM2's far end received and answered.
     if let Some(peer) = serial_peer {
         serial += &peer.finish();
+    }
+    // What the sound device played, against what was meant to be.
+    if let Some(wav) = &sound_wav {
+        serial += &sound::check_wav(wav);
     }
     let facts = qmp_thread.join().ok().flatten();
     let _ = fs::remove_file(&qmp);

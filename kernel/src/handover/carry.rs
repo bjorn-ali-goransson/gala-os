@@ -893,6 +893,9 @@ fn check_object(
         // A serial port is this machine's hardware, and its line is open
         // to whatever is at the other end.
         ObjectBody::SerialFile(_) => return Err(refuse("an open serial port")),
+        // A stream's position and the frames at the device are this
+        // device's; the next kernel resets it (ARCHITECTURE "Sound").
+        ObjectBody::SoundStream(_) => return Err(refuse("an open sound stream")),
         ObjectBody::Volume
         | ObjectBody::VolumeFile(_)
         | ObjectBody::DiskDevice(_)
