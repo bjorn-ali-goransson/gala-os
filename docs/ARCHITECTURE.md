@@ -14388,7 +14388,7 @@ registry ("Plan: windows across processes").
 | 0x7f33 | GalaWindowDestroy(id) | |
 | 0x7f34 | GalaWindowListen(event) | the event set when input is queued |
 | 0x7f35 | GalaWindowInput(records, max, *count) | takes queued input (24-byte records) |
-| 0x7f36 | GalaScreenInfo(*rects) | the screen and the work area above the taskbar |
+| 0x7f36 | GalaScreenInfo(*rects) | the screen and the work area above the taskbar (the whole screen in kiosk mode) |
 | 0x7f37 | GalaWindowPlace(id, x, y, w, h) | moves/resizes; a new client buffer keeping what fits |
 | 0x7f38 | GalaWindowSetTitle(id, *text, length) | |
 | 0x7f39 | GalaWindowCapture(id) | mouse capture; 0 ends it |
@@ -14548,7 +14548,8 @@ CLI-first.
 process list and `kill`, `stats`, `attach` (the console switch,
 "Presenters (B3a)"), the package commands ("Installing software"),
 `gaps` (ROADMAP GR), `linux-install` and `setup` ("Installing gala onto
-a disk"), `wifi` ("The taskbar's network icon").
+a disk"), `wifi` ("The taskbar's network icon"), `kiosk` and `kiosk
+off` ("Kiosk mode").
 
 - **One description per command** (`user/gala/src/commands.rs`,
   `COMMANDS`): its words (`gaps show` is two), aliases (winget's `add`,
@@ -14653,6 +14654,88 @@ arguments, unknown and refused tools, broken messages, escaping, every
 schema valid JSON); `mcp_test` (scenario `gala_mcp`) starts `gala.exe
 mcp` over pipes and speaks to it as a client. Not in gala-um (a child
 process over pipes).
+
+### Kiosk mode
+
+A machine that shows one program and nothing else (ROADMAP KI;
+Windows' Assigned Access, in gala's own form). `kernel/src/nt/kiosk.rs`
+is the supervisor; the desktop's part is in `nt::winstate` and
+`nt::desktop`; the command is `gala kiosk` (`user/gala`).
+
+- **Configuration**: `HKLM\SOFTWARE\gala\Kiosk` holds `Program`
+  (REG_SZ, a full path), `Arguments` (REG_SZ) and `WatchdogSeconds`
+  (REG_DWORD; 0 is off, otherwise 5-3600, 30 when absent); the key's
+  presence is kiosk mode. `gala kiosk [--watchdog <s>] <program>
+  [args]` (GalaDesktopAction ACTION_KIOSK, KIOSK_SET) resolves the
+  program as the desktop's start action does (a path, or a start menu
+  name), writes the key (flushed at once) and
+  enters kiosk mode now; at boot, after the answer file, the kernel
+  reads the key and enters it (`kiosk::start_at_boot`). A second `gala
+  kiosk <program>` while one is set is refused (exit 4): leave first.
+  Setup's answer file has no `kiosk =` yet (ROADMAP KI).
+- **Who may**: setting and leaving need an administrator's elevated
+  token (the action's caller is `elevated`); anyone else gets
+  STATUS_PRIVILEGE_NOT_HELD (`gala` exit 6) and a `kiosk: refused`
+  line naming them. Over SSH that is an account whose SAM entry has
+  `Admin` = 1 (its logons get an unsplit administrator token, SECURITY
+  "Accounts and logon"); at the screen, an elevated prompt, which the
+  kiosk's screen has no way to open. `gala kiosk` with no argument
+  prints the state for anyone (`kiosk mode: off`, or the summary).
+- **The supervisor** is a kernel thread (`kiosk`) per entry, tied to
+  a generation number so that one left behind by `gala kiosk off`
+  stops at its next look. It starts the program as the boot user (the
+  boot token, on the boot desktop; no logon screen) suspended, tells
+  the desktop its pid, then resumes it; waits for it to end (or for
+  the leave event); logs the end (status, an exception's name when the
+  status is an error or warning, run time), flushes the registry, dumps
+  the ledger and writes the gap report as a program run's end does (a
+  crash's own report is GR's, from the exception path); and starts it
+  again after the back-off: 1 s, doubling to 60 s, back to 1 s after a
+  run of 60 s or more (`kiosk::Backoff`). A program that cannot start
+  at all (not found) waits the same back-off.
+- **The watchdog**: once a second the supervisor asks the desktop
+  (`desktop::kiosk_probe`): when no input waits for the program it
+  sends a WM_NULL to its first shown window, which a program pumping
+  its messages takes at once (Windows' own hung-window probe), so a
+  program that is idle but healthy never accumulates a wait. When its
+  input has waited untaken for the watchdog's time and the desktop
+  calls it "Not responding" ("Not responding (step 3)"), the
+  supervisor ends it with status 1, logs it as the watchdog's, and the
+  restart follows as for any end.
+- **The desktop in kiosk mode** (`State::kiosk`, the program's pid, 0
+  between runs): no taskbar (`taskbar_rows` 0, so the work area and
+  GalaScreenInfo's are the whole screen), no start menu; the program's
+  framed windows (`kiosk_held`) are maximized when shown (the kernel
+  sends SC_MAXIMIZE, as the caption's button would) and the desktop's
+  actions refuse to restore, snap, place, move or resize them;
+  minimizing anything is refused. Keys held back before the active
+  window sees them, each press counted and logged: the
+  Windows key (and anything pressed with it), Ctrl+Esc,
+  Ctrl+Shift+Esc, Alt+Tab, Alt+Esc, Alt+F4, Alt+Space.
+- **Leaving**: `gala kiosk off` deletes the key, gives the desktop its
+  taskbar back, wakes the supervisor (which stops) and leaves the
+  program running as an ordinary window.
+- **Observability**: `kiosk:` lines for entering (and by whom), each
+  start (pid, run number), end, restart (delay, count), watchdog end,
+  held-back key, refusal and leaving (and by whom); the same as
+  `events=kiosk` (`kiosk enter`, `kiosk start`, `kiosk exit`, `kiosk
+  restart`, `kiosk watchdog`, `kiosk key held back`, `kiosk refused`,
+  `kiosk leave`); the state dump's `statedump: kiosk:` line (program,
+  watchdog, pid, restarts, last exit, next start, keys held back).
+- Limits: one program; a Wayland client's windows are not maximized
+  over the whole screen nor watched; the program's own ShowWindow can
+  restore its window (its caption stays); leaving with a key at the
+  screen waits for item FL.
+
+Tests: `kiosk_test` (gala only: skipped on Windows) checks it is full
+screen with no work area taken, counts its runs in HKCU and, in the
+watchdog's mode, stops taking its messages; scenarios `kiosk` (killed
+and restarted full screen, the keys held back, a standard user
+refused, left over SSH by an administrator, set again and left) and
+`kiosk_watchdog` (ended by a 6 s watchdog and restarted). Host tests:
+the back-off and the configuration (`nt::kiosk`), the desktop's keys
+and taskbar (`nt::desktop`), the maximized window (`nt::winstate`),
+the command line (`gala`).
 
 ### user32
 

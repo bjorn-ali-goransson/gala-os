@@ -115,7 +115,13 @@ for the accounts gala has:
   which cannot open anything nor start a program, so the only way to
   the full token is an elevation. Scenario accounts (LogonUserW's) are
   standard users and SYSTEM (`as=system`) is not split: their tokens are
-  TokenElevationTypeDefault (1), with no linked token. UAC counts as on
+  TokenElevationTypeDefault (1), with no linked token. An account whose
+  SAM entry has `Admin` = 1 is an administrator whose logons (SSH's
+  included) get an unsplit elevated token: Administrators enabled (and
+  owner), High, an administrator's privileges, TokenElevationTypeDefault
+  -- what Windows gives a network logon of an administrator. `gala
+  kiosk` and `gala kiosk off` need such a token (ARCHITECTURE "Kiosk
+  mode"). UAC counts as on
   (EnableLUA's default; gala seeds no policy). Tests: `uac_test` (the
   boot user), `uac_system`.
 - **TokenElevation** is 1 for a token holding BUILTIN\Administrators
@@ -200,8 +206,8 @@ for the accounts gala has:
 - Not modelled: the credentials prompt (a standard user's elevation),
   the prompt's "Show more details" and verified publishers (gala checks
   no signatures: every program is "Publisher: Unknown"), a logon
-  of an administrator other than the boot user (LogonUserW's tokens are
-  not split), the boot user's membership of Administrators in the
+  of an administrator other than the boot user as a split token (an
+  `Admin` account's logons are elevated, never filtered), the boot user's membership of Administrators in the
   account database (its tokens carry it; NetUserGetLocalGroups does
   not), "Local account and member of Administrators group" (S-1-5-114), COM's
   elevation moniker, UAC virtualization: ROADMAP "UAC" plans them.
@@ -220,7 +226,8 @@ Yes) for manifests' run levels; host tests for the dialog and the desktop's rout
 A local account database in the SAM's role, kept by the kernel in the
 registry (`kernel/src/nt/accounts.rs`): users under
 `\Registry\Machine\SAM\Gala\Users\<name>` (`Rid`, `NtHash`: MD4 of the
-UTF-16LE password, the hash NTLM uses too), the well-known groups and
+UTF-16LE password, the hash NTLM uses too; `Admin` = 1 for an
+administrator), the well-known groups and
 aliases (Administrators, Users, ...) and service identities (SYSTEM,
 LocalService, NetworkService). Virtual-account mappings and account
 rights live beside them (`HKLM\SAM\Gala\Mappings`, `HKLM\SAM\Gala\Rights`).

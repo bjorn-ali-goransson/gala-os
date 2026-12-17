@@ -327,3 +327,49 @@ fn input_since_is_when_the_oldest_untaken_input_came() {
     // All taken: nothing waits.
     assert_eq!(s.input_since(1), None);
 }
+
+#[test]
+fn kiosk_mode_maximizes_the_program_over_the_whole_screen_and_keeps_it_so() {
+    let mut s = state();
+    s.kiosk = Some(5);
+    assert_eq!(s.work(), (1280, 800));
+    let a = s.create(5, 100, 100, 400, 300, &title("Kiosk"), 0).unwrap();
+    let other = s.create(6, 10, 10, 200, 100, &title("Other"), 0).unwrap();
+    let popup = s.create(5, 0, 0, 50, 50, &[], STYLE_POPUP).unwrap();
+    s.show(popup, 5, true).unwrap();
+    s.show(a, 5, true).unwrap();
+    s.show(other, 6, true).unwrap();
+    // The program's framed window is told to maximize; its popup and
+    // another program's window are not.
+    assert_eq!(messages(&mut s, 5), [(a, WM_SYSCOMMAND, SC_MAXIMIZE, 0)]);
+    assert!(messages(&mut s, 6).is_empty());
+    // Its program places it over the whole screen (no taskbar): maximized.
+    s.place(a, 5, 0, 0, 1280, 800).unwrap();
+    assert!(s.window(a).unwrap().maximized);
+    // Nothing is minimized; the program's window is not restored,
+    // snapped, placed or dragged.
+    for action in [
+        Action::Minimize,
+        Action::Restore,
+        Action::Snap(SnapTo::Left),
+        Action::Snap(SnapTo::Down),
+        Action::Place { x: 0, y: 0, w: 300, h: 200 },
+    ] {
+        assert_eq!(s.act(a, action).err(), Some(NtStatus::ACCESS_DENIED), "{action:?}");
+    }
+    assert_eq!(s.act(other, Action::Minimize).err(), Some(NtStatus::ACCESS_DENIED));
+    s.move_to(a, 50, 50);
+    assert_eq!((s.window(a).unwrap().x, s.window(a).unwrap().y), (0, 0));
+    // Activating and closing still work.
+    s.act(a, Action::Activate).unwrap();
+    s.act(a, Action::Close).unwrap();
+    assert_eq!(messages(&mut s, 5), [(a, WM_SYSCOMMAND, SC_CLOSE, 0)]);
+    // Between runs (pid 0) no window is held; out of kiosk mode the
+    // taskbar's rows are back and the window may be restored.
+    s.kiosk = Some(0);
+    assert!(!s.kiosk_held(a));
+    s.kiosk = None;
+    assert_eq!(s.work(), (1280, 800 - i64::from(TASKBAR)));
+    s.act(a, Action::Restore).unwrap();
+    assert_eq!(messages(&mut s, 5), [(a, WM_SYSCOMMAND, SC_RESTORE, 0)]);
+}

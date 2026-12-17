@@ -184,6 +184,25 @@ port. Lines that tools and agents rely on:
   state dump's sessions line says which session the console shows, and
   each session's line what shows its desktop (a bare one `presenter none;
   never shown: <why>`).
+- Kiosk mode (`kernel/src/nt/kiosk.rs`, ARCHITECTURE "Kiosk mode"):
+  `kiosk: kiosk mode at boot: <program> <args> (watchdog N s)`, `kiosk:
+  entered by pid P (gala.exe, user U): ...; kept for every boot`,
+  `kiosk: started <program> <args> (pid P, run R)`, `kiosk: <program>
+  (pid P) ended with status 0x... (<exception name>) after N ms[, ended
+  by the watchdog]` followed by the `ledger:` dump and gap report a
+  `run=` program's end gets (a crash's `crash report:` lines come from
+  the process's end), `kiosk: restarting <program> in N ms (restart
+  K)`, the warning `kiosk: watchdog: <program> (pid P) has left its
+  input untaken for N s (limit L s): ending it`, `kiosk: cannot start
+  <program>: <status>`, `kiosk: held back Alt+F4 (vk 0x73)` for each
+  system key combination the desktop kept from the program, the warning
+  `kiosk: pid P (gala.exe, user U) asked to leave kiosk mode and is not
+  an administrator: refused`, and `kiosk: left by pid P (gala.exe, user
+  U): <program> (pid Q) keeps running; the shell is back`. The state
+  dump's `statedump: kiosk:` line (and `gala kiosk`) has the program,
+  the watchdog, the running pid and run, the restarts (and how many by
+  the watchdog), the last exit, when the next start is due and the keys
+  held back.
 - `console N: Ctrl+C k` and `console N: pid P tid T (name) takes Ctrl+C
   k after m ms`, with a warning `took Ctrl+C k late` from 250 ms: when
   each process's control handler took the event.
@@ -512,6 +531,7 @@ the `pid`, the path `asked` for and the path `served` (scenario
 | `setup` | installing gala onto a disk (ARCHITECTURE "Installing gala onto a disk"), from `gala setup` or `installer.exe` alike: one `setup` event a report of the `setup` library's (GalaDesktopAction's ACTION_SETUP_STEP), with `pid`, `step` (`disks`: a disk listed for a choice, `confirm`: its erasure asked, or the choice between its free space and erasing it (or, unattended, confirmed by the answer file), `release`, `partition`, `esp`, `flush`, `done`, `cancelled`, `answer`: an unattended install's answer file read, or its rule refused with the reason (`answer failed: refused: disk = 0 picks disk 0, which holds gala's C: ...`), `reboot`: the restart its `reboot = yes` asks for, `boot entry`: the firmware's boot entry made for gala's loader when the removable-media path is another system's, its `done` words naming the `Boot####` and BootOrder, its `failed` ones why none was made, which `gala setup` prints and the install goes on from, `bios boot`: on a BIOS machine, Limine's BIOS boot code written, its `done` words naming sector 0 and the BIOS boot partition), `state` (`noted`, `started`, `done`, `failed`), `disk` (-1 for none), `error` (the Windows error of a failed step, else 0) and `text` (the words the front end shows). Each is also a `setup: pid P: <step> <state>[ (disk D)][ (error E)]: <text>` line whatever the mask, so a failed install says in the serial log at which step and with which error it stopped. The kernel's own `unattended` event (`path`: the answer file it found on the boot medium) comes before an unattended install's steps, with an `unattended: <path> is on the boot medium: gala.exe setup --answer ... runs as SYSTEM` line and, once it ends, `unattended: gala setup --answer ended: Exit(N)`. A free-space install's `partition` words name the partitions kept and gala's by number and place (`partition done (disk 0): disk partitioned: 2 partitions kept; EFI system partition 256 MiB (partition 3) and gala's C: 191 MiB (partition 4) in the free space at 33 MiB`), its refusals the reason and what gala needs (`partition failed (disk 0): the free space (210 MiB at 301 MiB) is too small: gala needs 320 MiB ...; nothing written`, an MBR disk, a disk with no table, an EFI system partition that is not FAT32, holds one of gala's paths or lacks the room), its `esp` words where gala's loader went, and its `done` words how the disk boots gala: at the removable-media path, through the boot entry made (`boot entry done (disk 0): boot entry Boot0004 "gala" (a new entry) names \EFI\gala\BOOTX64.EFI on partition 1, first of the 5 in BootOrder`), or not by itself when none could be made. On a BIOS machine the `partition` words name the BIOS boot partition too (`..., BIOS boot partition 1007 KiB (partition 3)`), the `done` words say the disk boots by BIOS and by UEFI, and a free-space install, or a release without Limine's BIOS boot code, is refused at `partition` with the reason and nothing written. The firmware's variables written for it are `efi:` lines and `efivar` events (`firmware`), and the next boot's `efi: booted through Boot0004 "gala"` says it came through that entry. Scenarios `install_gui`, `install_from_menu`, `install_bios`, `install_unattended`, `install_unattended_refused`, `install_free_space`, `install_free_space_esp` |
 | `firmware` | the firmware's variables (ARCHITECTURE "UEFI runtime services"): an `efivar` event for every NtQuerySystemEnvironmentValueEx and NtSetSystemEnvironmentValueEx that reaches the firmware or is refused (`pid`, `op`: get or set, `name`, `guid` in registry form, `attributes`, `bytes`, `efi`: the EFI_STATUS's name, `status`: the NT status answered). Without the category, a write or delete is an `efi: pid P sets "Boot0004" {8BE4DF61-...} (110 bytes, attributes 0x7)` line and a call that fails other than by an answer (not found, buffer too small) a warning. At boot, `efi: runtime services at ...` (or `efi: no runtime services (<why>)`, or `... not callable: <why>`) and `efi: booted through Boot#### "<description>"` say whether the variables are there and which boot option booted the machine; between them one `efi: region <start>..<end> type <n> attributes <a>: <how mapped>` line per runtime region the identity map holds and `efi: GetVariable at ..., SetVariable at ...; bounce buffer at ...`, what a fault inside the firmware is read against. Scenarios `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`, `install_free_space_esp`, `arm_install_free_space_esp` |
 | `serial` | the serial ports (nt::serial, ARCHITECTURE "Serial ports"): `serial` events with `what` and the `port` (`COM2`) and `pid`: `open` (`lines`: the modem status bits), `refused` (`owner`: who has it open), `close` (`received`, `sent`, `unread`, and the `overrun`, `parity`, `framing`, `breaks` and `queue_overrun` counts), `settings` (`baud`, `line` as `8N1`, the handflow's `control` and `replace`), `timeouts` (the five COMMTIMEOUTS values), `purge` (`flags`), `error` (`kind`: overrun, parity, framing, break, or queue full with `lost`), `lines` (the modem status bits after a change). Without the category: `serial:` lines for the port found, each open with its settings and lines, a refused open, the settings when they change, the first line error of each kind per open and a full queue (warnings), line changes and each close with its counts; the state dump's `statedump: serial:` line has each port's state. In `serial_test`'s scenario xtask's peer adds `xtask: serial peer:` lines after the run (WORKFLOW `SERIAL_SCENARIOS`) |
+| `kiosk` | kiosk mode (nt::kiosk, ARCHITECTURE "Kiosk mode"): `kiosk enter` (`program`, `by`: `boot` or the user, `pid`, `watchdog`), `kiosk start` (`program`, `pid`, `run`), `kiosk exit` (`program`, `pid`, `status`, `ran_ms`, `watchdog`: whether the watchdog ended it), `kiosk restart` (`program`, `delay_ms`, `restart`), `kiosk watchdog` (`program`, `pid`, `waited_ms`, `limit_s`), `kiosk not started` (`program`, `status`), `kiosk key held back` (`keys`, `vk`), `kiosk refused` (`what`, `by`, `pid`, `image`: a standard user's `gala kiosk off` or `gala kiosk <program>`), `kiosk leave` (`program`, `by`, `pid`, `image`, `running`: the program's pid, which keeps running). The same as `kiosk:` log lines, which come whatever the mask. Scenarios `kiosk`, `kiosk_watchdog` |
 
 A `record` boot's recording also goes to this port (`"ev":"rec"`,
 whatever the mask; extracted to `<iso>.rec`).
@@ -634,7 +654,9 @@ on the heap, which the table grows into fallibly by at most 1536 more.
 A record there is no room for is still counted under its kind, so a
 dump says what it lost: one line per kind, `?full` for both tables full
 and `?bulk` for the bulk cap below, with `?` / `ledger full` for the
-kinds past the 32 the drop table itself names. The 1536 is a guard
+kinds past the 32 the drop table itself names; a dump that had no
+memory to copy the table's rows out prints them as one `?` / `no
+memory to print` line with their count. The 1536 is a guard
 against a caller that reports a new name per call, in the spirit of
 `stack_at=`'s cap, and not a budget: a Word startup fills the fixed 512
 and loses 44 rows of four kinds after them, which is what the heap

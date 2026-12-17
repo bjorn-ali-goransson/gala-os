@@ -105,6 +105,7 @@ const EXIT_USAGE: u32 = 1;
 const EXIT_NOT_FOUND: u32 = 2;
 const EXIT_NOT_SUPPORTED: u32 = 3;
 const EXIT_FAILED: u32 = 4;
+const EXIT_NEEDS_ADMIN: u32 = 6;
 
 // GalaDesktopAction (kernel/src/nt/action.rs).
 const REQUEST_VERSION: u32 = 1;
@@ -125,6 +126,10 @@ const ACTION_TRAY: u32 = 12;
 const ACTION_TRAY_CLICK: u32 = 13;
 const ACTION_LINUX_PROGRESS: u32 = 14;
 const ACTION_INSTALL_PROGRESS: u32 = 15;
+const ACTION_KIOSK: u32 = 21;
+const KIOSK_STATE: i32 = 0;
+const KIOSK_SET: i32 = 1;
+const KIOSK_OFF: i32 = 2;
 /// A notification-area icon's entry (kernel/src/nt/action.rs TRAY_ENTRY).
 const TRAY_ENTRY: usize = 44 + 2 * 128;
 const MAX_TRAY: usize = 64;
@@ -1283,6 +1288,93 @@ fn attach(a: &Args, p: &Parsed) -> u32 {
     }
 }
 
+const STATUS_INVALID_DEVICE_STATE: u32 = 0xc000_0184;
+
+/// `gala kiosk [--watchdog <s>] [<program> [arguments]]`: kiosk mode
+/// with that program (nt::kiosk, ACTION_KIOSK), or its state.
+fn kiosk(a: &Args, p: &Parsed) -> u32 {
+    let Some(first) = p.at("program") else {
+        let mut b = [0u8; 1024];
+        let (status, got) = request(ACTION_KIOSK, 0, [KIOSK_STATE, 0, 0, 0], &[], &mut b);
+        if status != STATUS_SUCCESS {
+            return status_error(status, "read");
+        }
+        out("kiosk mode: ");
+        write_to(-11i32 as u32, &b[..got.min(b.len())]);
+        out("\r\n");
+        return 0;
+    };
+    let watchdog = match p.at("watchdog") {
+        None => -1,
+        Some(i) => match number(a.get(i)).and_then(|n| i32::try_from(n).ok()) {
+            Some(s) if s >= 0 => s,
+            _ => return fail(EXIT_USAGE, &["--watchdog is a number of seconds"]),
+        },
+    };
+    // The program and its arguments, quoted again where they have spaces.
+    let mut text = [0u16; MAX_TEXT];
+    let mut n = 0;
+    for i in first..a.count {
+        let arg = a.get(i);
+        let quote = arg.contains(&32) || arg.is_empty();
+        let parts: [&[u16]; 4] = [
+            if i > first { &[32] } else { &[] },
+            if quote { &[34] } else { &[] },
+            arg,
+            if quote { &[34] } else { &[] },
+        ];
+        for p in parts {
+            for &c in p {
+                if n < text.len() {
+                    text[n] = c;
+                    n += 1;
+                }
+            }
+        }
+    }
+    let (status, _) = request(ACTION_KIOSK, 0, [KIOSK_SET, watchdog, 0, 0], &text[..n], &mut []);
+    match status {
+        STATUS_SUCCESS => {
+            Line::new().s("kiosk mode: ").w(a.get(first)).s(", now and at every boot").print();
+            0
+        }
+        STATUS_OBJECT_NAME_NOT_FOUND => {
+            let mut l = Line::new();
+            l.s("no program \"").w(a.get(first)).s("\"");
+            fail(EXIT_NOT_FOUND, &[core::str::from_utf8(&l.b[..l.n]).unwrap_or("")])
+        }
+        STATUS_PRIVILEGE_NOT_HELD => fail(
+            EXIT_NEEDS_ADMIN,
+            &["kiosk mode needs an administrator (over SSH, or an elevated prompt)"],
+        ),
+        STATUS_INVALID_DEVICE_STATE => {
+            fail(EXIT_FAILED, &["kiosk mode is on already (gala kiosk off first)"])
+        }
+        STATUS_INVALID_PARAMETER => fail(
+            EXIT_USAGE,
+            &["the watchdog is 0 (off) or 5 to 3600 seconds, the program and arguments ASCII"],
+        ),
+        _ => status_error(status, "set"),
+    }
+}
+
+/// `gala kiosk off`: the shell comes back (an administrator only).
+fn kiosk_off() -> u32 {
+    let (status, _) = request(ACTION_KIOSK, 0, [KIOSK_OFF, 0, 0, 0], &[], &mut []);
+    match status {
+        STATUS_SUCCESS => {
+            out("kiosk mode left: the shell is back (the program keeps running)\r\n");
+            0
+        }
+        STATUS_NOT_FOUND => fail(EXIT_NOT_FOUND, &["kiosk mode is off"]),
+        STATUS_PRIVILEGE_NOT_HELD => fail(
+            EXIT_NEEDS_ADMIN,
+            &["leaving kiosk mode needs an administrator (over SSH, or an elevated prompt)"],
+        ),
+        _ => status_error(status, "left"),
+    }
+}
+
 /// `gala help [<command>]`.
 fn help(a: &Args, p: &Parsed) -> u32 {
     let Some((from, to)) = p.span("command") else {
@@ -1387,6 +1479,8 @@ fn run_args(a: &Args) -> u32 {
         }
         Id::Gaps | Id::GapsShow | Id::GapsRm => gaps::run(a),
         Id::Setup => setup::run(a),
+        Id::Kiosk => kiosk(a, &p),
+        Id::KioskOff => kiosk_off(),
         Id::Mcp => mcp(),
     }
 }

@@ -1,0 +1,16 @@
+; An administrator's account for the kiosk scenarios (docs/SECURITY.md,
+; "Accounts and logon"): galaadmin, RID 1003, in the local Administrators
+; group (`Admin`), password "Gala-Test-1" as galatest's (the same NT
+; hash). Its SSH sessions are elevated, as Win32-OpenSSH's sessions of an
+; administrator are: the one that may leave kiosk mode from afar. Its
+; profile holds .ssh\authorized_keys (user/sshd/authorized_keys). Loaded
+; after registry.seed (module string `registry`). Format: see
+; registry.seed.
+
+[\Registry\Machine\SAM\Gala\Users\galaadmin]
+"Rid"=dword:1003
+"NtHash"=hex:cf,21,ae,34,07,40,f8,50,6d,56,b0,bf,d8,2d,7a,8e
+"Admin"=dword:1
+
+[\Registry\Machine\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-21-1000000001-1000000002-1000000003-1003]
+"ProfileImagePath"=expand:C:\Users\galaadmin
