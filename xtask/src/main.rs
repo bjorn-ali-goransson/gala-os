@@ -26816,6 +26816,9 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
+            // A signal to xtask (a child's end) interrupts the call: not
+            // the connection's failure.
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if stop.load(Ordering::Acquire) {
                     return "xtask: serial peer: QEMU never connected to the peer's socket\n"
@@ -26842,7 +26845,17 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
         let n = match stream.read(&mut buf) {
             Ok(0) => break "QEMU closed the connection",
             Ok(n) => n,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            // Interrupted: a signal to xtask (another scenario's QEMU
+            // ending), not the connection's failure; dropping the
+            // connection would unplug QEMU's usb-serial.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(e) => {
                 notes += &format!("xtask: serial peer: read failed: {e}\n");
                 break "a read failed";
