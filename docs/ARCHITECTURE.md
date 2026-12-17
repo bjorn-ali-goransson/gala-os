@@ -9834,15 +9834,25 @@ of their own, clients of it) is the yardstick.
   them, a device's own values in `Device Parameters` and its driver's
   under `Control\Class\<Driver>`. A class no device is in still gives a
   valid empty set, while the display's gives gala's monitor and its
-  adapter: SetupDiGetClassDevsW by device class or, with
+  adapter and the Ports class the serial ports the kernel writes into
+  the tree ("Serial ports"): SetupDiGetClassDevsW by device class or, with
   DIGCF_DEVICEINTERFACE, by interface class, SetupDiEnumDeviceInfo,
   SetupDiEnumDeviceInterfaces, SetupDiGetDeviceInterfaceDetailW (the
   two-call size probe: the path's offset plus the path and its
   terminator, as measured on Windows), SetupDiOpenDeviceInfoW,
   SetupDiOpenDeviceInterfaceW, SetupDiOpenDevRegKey (DIREG_DEV is the
   device's `Device Parameters`, DIREG_DRV its driver key) and
-  SetupDiCreateDeviceInfoList / SetupDiDestroyDeviceInfoList.
-  Enumeration past the last member is ERROR_NO_MORE_ITEMS, a device or
+  SetupDiCreateDeviceInfoList / SetupDiDestroyDeviceInfoList; and what
+  pyserial's `list_ports_windows` calls beside them:
+  SetupDiClassGuidsFromNameW(ExW) (the `Control\Class\{guid}` keys
+  whose `Class` value is the name, the registry's comparison; the
+  count in RequiredSize, ERROR_INSUFFICIENT_BUFFER when it is more
+  than the room, a name no class has recorded), SetupDiGetDeviceInstanceIdW
+  and SetupDiGetDeviceRegistryPropertyW (an SPDRP_* number is the
+  CM_DRP_* one less one, read as the value of that name; a value the
+  key lacks is ERROR_INVALID_DATA, no room ERROR_INSUFFICIENT_BUFFER
+  with the size, as Wine's implementation answers; a property no value
+  holds is recorded). Enumeration past the last member is ERROR_NO_MORE_ITEMS, a device or
   interface the tree does not have is ERROR_NO_SUCH_DEVINST /
   ERROR_NO_SUCH_DEVICE_INTERFACE, a device property is ERROR_NOT_FOUND
   (gala's devices have the registry's values and no property store),
@@ -9875,11 +9885,13 @@ of their own, clients of it) is the yardstick.
   outside the set CR_INVALID_FLAG, a devnode no device has
   CR_INVALID_DEVNODE and an instance id the tree does not hold
   CR_NO_SUCH_DEVNODE, each measured on Windows (`cfgmgr32_test`, which
-  passes there and in gala).
+  passes there and in gala). CM_MapCrToWin32Err is Wine's table of
+  CR_* to Win32 errors (THIRD_PARTY.md), unmeasured.
   **What the tree cannot answer is its own shape.** `Enum`'s three
   levels are the enumerator, the hardware id and the instance, which
   are not the parent and the child a devnode has, so CM_Get_Child,
-  CM_Get_Sibling and the relation filters (eject, removal, power, bus,
+  CM_Get_Sibling, CM_Get_Parent of a device (the root's answer is the
+  same, CR_NO_SUCH_DEVNODE, with no row: it has no parent) and the relation filters (eject, removal, power, bus,
   transport) have nothing to walk: they answer CR_NO_SUCH_DEVNODE and
   an empty list, and each leaves a ledger row saying which it was.
   Those rows say the shape is what the caller that matters is after,
@@ -12746,10 +12758,33 @@ is pending.
 `COM<n>` in the volatile `HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` (made at
 every boot from the ports found, after the registry is up; a USB
 port's value added when it is named and removed when it goes), which
-is what .NET's `SerialPort.GetPortNames` reads (pyserial's `list_ports`
-asks SetupAPI instead: ROADMAP SER). kernel32's `nt_path` takes `COM1`
-to `COM9` and `COMn:` as the DOS devices they are; `\\.\COMn` is the
-usual device path.
+is what .NET's `SerialPort.GetPortNames` reads. kernel32's `nt_path`
+takes `COM1` to `COM9` and `COMn:` as the DOS devices they are;
+`\\.\COMn` is the usual device path.
+
+**In the Plug and Play tree** (`nt/serial/pnp.rs`). Each port is also
+a device of the Ports setup class (GUID_DEVCLASS_PORTS, whose
+`Control\Class` key the registry seed has, beside the Modem class's)
+with a GUID_DEVINTERFACE_COMPORT interface, the volatile keys gala's
+setupapi.dll and cfgmgr32.dll read ("setupapi"): the 16550 is
+`Enum\ACPI\PNP0501\<n>` (`Communications Port (COM2)`, HardwareID
+`ACPI\PNP0501`, `*PNP0501`, Mfg `(Standard port types)`, Service
+`Serial`), an adapter `Enum\USB\VID_vvvv&PID_pppp\1&gala&0&<root
+port>` (`USB Serial Port (COM3)` and Mfg `FTDI` for an FTDI, `USB
+Serial Device (COMn)`, Mfg `Microsoft` and Service `usbser` for a
+CDC-ACM function; HardwareID `USB\VID_vvvv&PID_pppp`,
+LocationInformation `Port_#000N.Hub_#0001`), each with ClassGUID,
+Class `Ports`, DeviceDesc and `Device Parameters\PortName` = `COMn`
+(what pyserial's `list_ports` reads through SetupDiOpenDevRegKey), and
+an interface `Control\DeviceClasses\{86e0d1e0-...}\##?#<instance id
+with # for \>#{86e0d1e0-...}` with DeviceInstance and `#\Control`
+Linked = 1. They are written when the port is named and removed,
+deepest first, when its adapter goes, so a device listed is a device
+there; a port whose keys cannot be written still opens by its name
+(`serial: COM2: not put in the Plug and Play tree ...`, a warning).
+The keys' names and values are worked out apart from the registry
+(`pnp::Entry`) and host-tested. The interface's device path is listed,
+not opened (programs open `\\.\COMn`).
 
 **Unplugged.** When the adapter goes (the `usb` thread says so, or a
 request of the poll finds it gone first) the port is marked gone: its
@@ -12827,6 +12862,26 @@ queue (ClearCommError's cbOutQue is 0), and FlushFileBuffers waits
 until the transmitter is idle. TransmitCommChar sends its byte at once
 or answers STATUS_DEVICE_BUSY while there is no room.
 
+**XON/XOFF.** With AUTO_TRANSMIT (DCB fOutX) a received XoffChar
+pauses sending and XonChar resumes it; both are taken out of what is
+queued for reading (an error-free byte only), as Linux's IXON takes
+VSTOP and VSTART out of the input. IOCTL_SERIAL_SET_XOFF and SET_XON
+(EscapeCommFunction SETXOFF, SETXON) pause and resume sending as if
+the character had come, whatever the flow settings. While paused,
+COMMSTATUS's HoldReasons has SERIAL_TX_WAITING_FOR_XON (COMSTAT
+fXoffHold), a write sends nothing and ends at its write timeout with
+the bytes it sent; turning AUTO_TRANSMIT off ends the pause. With
+AUTO_RECEIVE (fInX) the port sends XoffChar when fewer than XoffLimit
+bytes of room are left in its input queue and XonChar once no more
+than XonLimit bytes are queued (as the receive handshakes drop and
+raise their lines), and also XonChar when AUTO_RECEIVE is turned off
+after an XOFF; SERIAL_TX_WAITING_XOFF_SENT (fXoffSent) is in
+HoldReasons while the far end is held off, unless XOFF_CONTINUE
+(fTXContinueOnXoff) says sending goes on. A flow character waiting is
+sent before anything else (`Port::send_flow`), bypassing the holds;
+the port's other writes wait until it is gone. COMMPROP's
+ProvCapabilities has PCF_XONXOFF.
+
 **Timeouts** (`timeouts`, host-tested): COMMTIMEOUTS as documented. A
 read with all zeros waits for every byte; ReadIntervalTimeout MAXDWORD
 with both totals 0 returns at once with what is queued; MAXDWORD with
@@ -12865,13 +12920,14 @@ completes there through the same notification (with
 FILE_SKIP_COMPLETION_PORT_ON_SUCCESS and FILE_SKIP_SET_EVENT_ON_HANDLE
 honoured: SetFileCompletionNotificationModes). Reads are served in
 order, so are writes. Ending early, each with STATUS_CANCELLED
-(ERROR_OPERATION_ABORTED) and no bytes: NtCancelIoFileEx (CancelIo,
+(ERROR_OPERATION_ABORTED) and, in Information, the bytes it had already
+moved (IRP_MJ_READ (Serial) and IRP_MJ_WRITE (Serial) give the bytes
+transferred whatever the status; a read's bytes are in the caller's
+buffer and the rest stay queued; `notify::complete_moved`): NtCancelIoFileEx (CancelIo,
 CancelIoEx: the caller's requests, or the one whose IO_STATUS_BLOCK it
 names; STATUS_NOT_FOUND when none), PURGE_RXABORT (the reads),
 PURGE_TXABORT (the writes), the close (all); SetCommMask completes a
-pending WaitCommEvent successfully with mask 0. A cancelled read's
-bytes already taken from the queue are dropped (what Windows does is
-unmeasured: ROADMAP SER). FileCompletionInformation associates the
+pending WaitCommEvent successfully with mask 0. FileCompletionInformation associates the
 handle with a completion port.
 
 **The requests.** BAUD_RATE and LINE_CONTROL (as the transport can
@@ -12884,10 +12940,10 @@ SET_DATA break bit), MODEMSTATUS, COMMSTATUS, WAIT_MASK, WAIT_ON_MASK,
 PURGE (a USB adapter's received transfers and, for FTDI, its own
 buffers too), IMMEDIATE_CHAR, RESET_DEVICE, STATS, CLEAR_STATS,
 PROPERTIES (COMMPROP: RS-232, the rates, the transport's data bits,
-stop bits and parities, the queue), CONFIG_SIZE (0). XON/XOFF flow
-control (AUTO_TRANSMIT, AUTO_RECEIVE), RTS toggling, SET_XON, SET_XOFF
-and the rest are ledger rows (`serial`), the settings kept but not
-acted on, or STATUS_NOT_SUPPORTED / STATUS_INVALID_DEVICE_REQUEST.
+stop bits and parities, the queue, PCF_XONXOFF), CONFIG_SIZE (0),
+SET_XOFF and SET_XON (above). RTS toggling is a ledger row (`serial`),
+the setting kept but not acted on; an IOCTL gala lacks is
+STATUS_INVALID_DEVICE_REQUEST.
 
 **Locks.** `serial.ports` (an `IrqMutex`) is taken by the UART's
 interrupt handler (so never held with interrupts on), and before the
@@ -12911,10 +12967,18 @@ when the port is published (`serial: \Device\Serial1 (COM2): a 16550
 at I/O 0x2f8, IRQ 3 (GSI 3, vector 0x43, edge; on while open); /dev/ttyS1 under Linux`, after
 the `ioapic:` line that made it), the open says whether the handle is
 synchronous or overlapped, each cancelled pending request is a line
-(`serial: COM2: a pending read of pid 4 cancelled (0 bytes it had
-taken are dropped)`), and the close line adds the requests that
-pended and were cancelled and the interrupts by cause (received,
-transmit, line status, modem status, nothing pending, raised again).
+(`serial: COM2: a pending read of pid 4 cancelled (5 bytes it had
+taken are handed back with it)`), and the close line adds the requests
+that pended and were cancelled, the interrupts by cause (received,
+transmit, line status, modem status, nothing pending, raised again)
+and the XON/XOFF counts. Flow control is a line whenever it changes
+(`serial: COM2: XON/XOFF: 1 XOFF and 0 XON received, 0 XOFF and 0 XON
+sent; sending paused; the far end free, 0 bytes queued`, with the
+SETXOFF and SETXON counted, `(a write waits)` and `(it was paused for
+N ms)`), and the Plug and Play device is a line when it is written
+(`serial: COM3: in the Plug and Play tree as
+USB\VID_0403&PID_6001\1&gala&0&5, "USB Serial Port (COM3)" ...`) and
+when it is removed.
 The adapter's side is `usb:
 serial:` ("USB"). `events=serial`: attached and gone (a USB port's
 device, name, kind, USB port and device id), open (with the kind),
@@ -12923,10 +12987,13 @@ the interrupts by cause), settings, timeouts, purge, every line error
 (with how many of its kind) and lost byte, lines, and each request
 that pends (`pending`: the operation), completes
 (`completed`: its status and bytes) or is cancelled (`cancel`: how
-many). The state dump's `statedump: serial:` line
+many), and `flow` (the XON/XOFF counts, paused, held_off,
+paused_ms and the bytes queued; the close event has the counts too).
+The state dump's `statedump: serial:` line
 has each port with its transport (`COM3 (\Device\USBSER000, FTDI on USB
 port 5 ...)`): open by whom, closed or gone, its settings, lines,
-queue, counts, errors, mask and history, its waiters (and whether one
+queue, counts, errors, mask and history, whether sending is paused
+by an XOFF (for how long) or the far end is held off, its waiters (and whether one
 is in WaitCommEvent), its pending requests, its timeouts and its
 interrupt counts (or "polled every millisecond" for an adapter).
 
@@ -12957,7 +13024,13 @@ byte's or the interval since the last), O_NONBLOCK returns what is
 there or EAGAIN; the port wakes the descriptor's `Waiters` with its
 own waiters (`serial::watch`), so blocking reads, poll, select and
 epoll wait there. TIOCMGET/TIOCMSET/TIOCMBIS/TIOCMBIC are DTR and RTS
-(set) and CTS, DSR, CD, RI (read); TCFLSH the queues; FIONREAD/TIOCINQ
+(set) and CTS, DSR, CD, RI (read); TCFLSH the queues; IXON and IXOFF are the port's XON/XOFF (AUTO_TRANSMIT,
+and AUTO_RECEIVE with XOFF_CONTINUE, as Linux keeps sending while the
+far end is held off) with VSTART and VSTOP as its characters
+(`serial::set_linux_flow`; equal ones with IXON or IXOFF are refused),
+and tcflow (TCXONC) TCOOFF and TCOON pause and resume sending,
+TCIOFF and TCION send VSTOP and VSTART (`serial::send_flow_char`);
+FIONREAD/TIOCINQ
 what the line discipline has readable; TIOCOUTQ 0; TIOCSBRK, TIOCCBRK
 and TCSBRK (a break of 250 ms, or with an argument tcdrain:
 FlushFileBuffers' wait for the transmitter); TCSETSW and TCSETSF drain
@@ -12966,7 +13039,7 @@ Limits, each ledgered when a program asks (ROADMAP SER): a write
 blocks until handed to the transport whatever O_NONBLOCK says, and a
 signal does not interrupt it; CLOCAL off does not wait for carrier;
 HUPCL off still drops DTR and RTS at the close; PARMRK, INPCK, IGNPAR
-and IXON/IXOFF are not applied; ISIG raises nothing (a serial port is
+and IXANY are not applied; ISIG raises nothing (a serial port is
 never a controlling terminal). The log has the open (`serial: COM2
 (16550) opened by pid P as /dev/ttyS1 (linux): ...`) and each request
 that changed something (`serial: COM2 (/dev/ttyS1): TCSETSF by pid P:
@@ -12982,8 +13055,17 @@ After the synchronous checks the test opens the port overlapped: a
 read that pends and completes with the peer's answer, a pending
 WaitCommEvent ended by a byte and one ended by SetCommMask, CancelIoEx
 (and ERROR_NOT_FOUND after), PURGE_RXABORT, a pending read ended by
-its timeout, and a completion port's packets for a read and for a
-WaitCommEvent cancelled by CancelIo.
+its timeout, a cancelled read that hands back the 5 bytes it had
+taken, and a completion port's packets for a read and for a
+WaitCommEvent cancelled by CancelIo. Before that, the port must be in
+SetupAPI's lists (`setupapi_lists`: SetupDiClassGuidsFromName("Ports"),
+the Ports class's present devices with their PortName, FriendlyName
+ending in `(COMn)`, HardwareID and Mfg, and the COMPORT interfaces'
+devices, the same set both ways), and XON/XOFF is checked against the
+peer, which answers `@xoff` with an XOFF before its line, `@xon` with
+an XOFF and an XON inside it, and `@flow` with the XOFF and XON it was
+sent (fXoffHold and a write held to its timeout, SETXON and SETXOFF;
+fInX's XOFF when the queue fills and XON when it is read).
 `usb_serial`: the same peer on QEMU's `usb-serial` (an FT232 on a
 `qemu-xhci`), COM3, `serial_test COM3 hotplug`: once the checks pass,
 xtask takes the device away (`device_del`) when the test says so, the
@@ -12994,11 +13076,15 @@ no CDC-ACM device: ACM is covered by host tests only ("USB" Tests).
 `/dev/ttyS1` and `/dev/ttyUSB0` against the same peer: termios (a port
 nothing has set, raw 115200 8N1, 19200 7E2 and 8O1, CRTSCTS, BOTHER),
 the modem lines, readiness (poll, select, FIONREAD, TCFLSH), VMIN and
-VTIME, canonical lines, a break and tcdrain, the settings kept across a
-reopen; its transcript must be its expected.txt, written from the man
+VTIME, canonical lines, IXON and IXOFF with tcflow against the peer's
+`@xoff`, `@xon` and `@flow`, a break and tcdrain, the settings kept
+across a reopen; its transcript must be its expected.txt, written from the man
 pages (no Linux machine with a port has recorded it: lx_expect.rs
-`NOT_RECORDED`). Host tests: the ring, the divisor and LCR mapping,
-the timeouts, the IOCTL codes and COMMPROP layout; the USB protocols in
+`NOT_RECORDED`). `usb_serial` also checks the adapter leave SetupAPI's
+lists when unplugged and come back when plugged in. Host tests: the
+ring, the divisor and LCR mapping, the timeouts, the IOCTL codes and
+COMMPROP layout, the Plug and Play keys' names and values (`pnp`), the
+peer's flow answers (xtask); the USB protocols in
 `usb/serial` and `usb/xhci` tests; `lx::serial`'s device numbers and
 log text; lx_abi's `fresh_serial` against serial_test's transcript.
 

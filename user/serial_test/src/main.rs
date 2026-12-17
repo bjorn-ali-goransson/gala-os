@@ -88,6 +88,13 @@
 //! - CancelIoEx ends a pending read: GetOverlappedResult fails with
 //!   ERROR_OPERATION_ABORTED; a second CancelIoEx finds nothing
 //!   (ERROR_NOT_FOUND).
+//! - A read cancelled after it took bytes keeps them: IRP_MJ_READ
+//!   (Serial) sets the Information member "to the number of bytes
+//!   transferred to the client's read buffer" whatever the status, so
+//!   GetOverlappedResult fails with ERROR_OPERATION_ABORTED and counts
+//!   the bytes, which are in the buffer, and the queue no longer has
+//!   them (a read for more than is queued takes what is there and pends
+//!   for the rest).
 //! - PurgeComm(PURGE_RXABORT) "terminates all outstanding overlapped
 //!   read operations": ERROR_OPERATION_ABORTED.
 //! - A pending read with only a 200 ms total timeout completes TRUE
@@ -193,7 +200,116 @@ unsafe extern "system" {
         data_len: *mut u32,
     ) -> u32;
     fn RegCloseKey(key: usize) -> u32;
+    fn RegQueryValueExW(
+        key: usize,
+        name: *const u16,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        len: *mut u32,
+    ) -> u32;
 }
+
+/// A GUID as its sixteen bytes in memory order.
+type Guid = [u8; 16];
+
+/// SP_DEVINFO_DATA and SP_DEVICE_INTERFACE_DATA (the same shape: cbSize,
+/// a GUID, a DWORD, a ULONG_PTR).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DevInfo {
+    size: u32,
+    guid: Guid,
+    word: u32,
+    reserved: usize,
+}
+
+impl DevInfo {
+    fn new() -> DevInfo {
+        DevInfo {
+            size: core::mem::size_of::<DevInfo>() as u32,
+            guid: [0; 16],
+            word: 0,
+            reserved: 0,
+        }
+    }
+}
+
+#[link(name = "setupapi", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn SetupDiClassGuidsFromNameW(
+        name: *const u16,
+        guids: *mut Guid,
+        size: u32,
+        required: *mut u32,
+    ) -> Bool;
+    fn SetupDiGetClassDevsW(
+        class: *const Guid,
+        enumerator: *const u16,
+        parent: usize,
+        flags: u32,
+    ) -> usize;
+    fn SetupDiEnumDeviceInfo(set: usize, index: u32, data: *mut DevInfo) -> Bool;
+    fn SetupDiEnumDeviceInterfaces(
+        set: usize,
+        device: *mut DevInfo,
+        class: *const Guid,
+        index: u32,
+        data: *mut DevInfo,
+    ) -> Bool;
+    fn SetupDiGetDeviceInterfaceDetailW(
+        set: usize,
+        interface: *mut DevInfo,
+        detail: *mut u8,
+        size: u32,
+        required: *mut u32,
+        device: *mut DevInfo,
+    ) -> Bool;
+    fn SetupDiOpenDevRegKey(
+        set: usize,
+        device: *mut DevInfo,
+        scope: u32,
+        profile: u32,
+        kind: u32,
+        access: u32,
+    ) -> usize;
+    fn SetupDiGetDeviceRegistryPropertyW(
+        set: usize,
+        device: *mut DevInfo,
+        property: u32,
+        kind: *mut u32,
+        buffer: *mut u8,
+        size: u32,
+        required: *mut u32,
+    ) -> Bool;
+    fn SetupDiGetDeviceInstanceIdW(
+        set: usize,
+        device: *mut DevInfo,
+        id: *mut u16,
+        size: u32,
+        required: *mut u32,
+    ) -> Bool;
+    fn SetupDiDestroyDeviceInfoList(set: usize) -> Bool;
+}
+
+/// GUID_DEVCLASS_PORTS {4d36e978-e325-11ce-bfc1-08002be10318} (devguid.h)
+/// and GUID_DEVINTERFACE_COMPORT {86e0d1e0-8089-11d0-9ce4-08003e301f73}
+/// (ntddser.h), in memory order.
+const GUID_DEVCLASS_PORTS: Guid = [
+    0x78, 0xe9, 0x36, 0x4d, 0x25, 0xe3, 0xce, 0x11, 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18,
+];
+const GUID_DEVINTERFACE_COMPORT: Guid = [
+    0xe0, 0xd1, 0xe0, 0x86, 0x89, 0x80, 0xd0, 0x11, 0x9c, 0xe4, 0x08, 0x00, 0x3e, 0x30, 0x1f, 0x73,
+];
+const DIGCF_PRESENT: u32 = 0x2;
+const DIGCF_DEVICEINTERFACE: u32 = 0x10;
+const DICS_FLAG_GLOBAL: u32 = 1;
+const DIREG_DEV: u32 = 1;
+const SPDRP_HARDWAREID: u32 = 0x01;
+const SPDRP_MFG: u32 = 0x0b;
+const SPDRP_FRIENDLYNAME: u32 = 0x0c;
+const SPDRP_LOCATION_INFORMATION: u32 = 0x0d;
+const REG_MULTI_SZ: u32 = 7;
 
 /// DCB (winbase.h): 28 bytes; `flags` holds the bit fields (fBinary bit
 /// 0, fParity 1, fOutxCtsFlow 2, fOutxDsrFlow 3, fDtrControl 4-5,
@@ -588,6 +704,218 @@ fn serialcomm_lists(c: &mut Checks, port: &[u8]) -> Result<bool, u32> {
     Ok(found)
 }
 
+/// A string property of a device (SPDRP_*): its registry type and its
+/// text (a REG_MULTI_SZ's first string), or None when the device has no
+/// such property.
+fn property(set: usize, dev: &mut DevInfo, which: u32) -> Option<(u32, [u16; 128], usize)> {
+    let mut text = [0u16; 128];
+    let (mut kind, mut need) = (0u32, 0u32);
+    // SAFETY: the set's device and a buffer of the size given.
+    let ok = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            set,
+            dev,
+            which,
+            &mut kind,
+            text.as_mut_ptr().cast(),
+            (2 * text.len() - 2) as u32,
+            &mut need,
+        )
+    };
+    let len = text.iter().position(|&u| u == 0).unwrap_or(0);
+    (ok != 0).then_some((kind, text, len))
+}
+
+/// The device's `PortName` (its DIREG_DEV key's value, what pyserial's
+/// list_ports reads for the port's name).
+fn port_name(set: usize, dev: &mut DevInfo) -> Option<([u16; 64], usize)> {
+    // SAFETY: the set's device.
+    let key = unsafe { SetupDiOpenDevRegKey(set, dev, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ) };
+    if key == usize::MAX {
+        return None;
+    }
+    let name = w(b"PortName");
+    let mut data = [0u16; 64];
+    let (mut kind, mut len) = (0u32, (2 * data.len() - 2) as u32);
+    // SAFETY: a NUL-terminated name and a buffer of the length given.
+    let r = unsafe {
+        RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            null_mut(),
+            &mut kind,
+            data.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    // SAFETY: the key opened above.
+    unsafe { RegCloseKey(key) };
+    let n = data.iter().position(|&u| u == 0).unwrap_or(0);
+    (r == 0 && kind == REG_SZ).then_some((data, n))
+}
+
+/// Whether wide text is the ASCII `want`, case folded.
+fn same(text: &[u16], want: &[u8]) -> bool {
+    text.len() == want.len()
+        && text.iter().zip(want).all(|(&u, &b)| u < 0x80 && (u as u8).eq_ignore_ascii_case(&b))
+}
+
+/// The ports SetupAPI lists, as pyserial's `serial.tools.list_ports`
+/// and other programs ask for them (setupapi.h, and Microsoft's
+/// documentation of the Ports device setup class and of
+/// GUID_DEVINTERFACE_COMPORT): SetupDiClassGuidsFromNameW("Ports") is
+/// GUID_DEVCLASS_PORTS; SetupDiGetClassDevsW of that class with
+/// DIGCF_PRESENT, and of GUID_DEVINTERFACE_COMPORT with DIGCF_PRESENT |
+/// DIGCF_DEVICEINTERFACE, each hold the ports there, each device's
+/// DIREG_DEV key holding its `PortName`; a port's SP_DEVINFO_DATA has
+/// the Ports class, its FriendlyName ends with "(COMn)", its HardwareID
+/// is a REG_MULTI_SZ, its Mfg a REG_SZ. Every device listed is printed
+/// (its instance id, PortName, FriendlyName, first hardware id, Mfg,
+/// LocationInformation). Whether `port` is listed (in both, or in
+/// neither: a check fails otherwise).
+fn setupapi_lists(c: &mut Checks, port: &[u8]) -> Result<bool, u32> {
+    let mut guids = [[0u8; 16]; 4];
+    let mut count = 0u32;
+    let ports = w(b"Ports");
+    // SAFETY: a NUL-terminated name, room for four GUIDs and an output.
+    c.call(unsafe {
+        SetupDiClassGuidsFromNameW(ports.as_ptr(), guids.as_mut_ptr(), 4, &mut count)
+    })?;
+    c.ok(count >= 1 && guids[0] == GUID_DEVCLASS_PORTS, u64::from(count))?;
+
+    // The Ports class.
+    // SAFETY: the class's GUID; no enumerator or window.
+    let set =
+        unsafe { SetupDiGetClassDevsW(&GUID_DEVCLASS_PORTS, core::ptr::null(), 0, DIGCF_PRESENT) };
+    c.ok(set != usize::MAX, u64::from(unsafe { GetLastError() }))?;
+    let mut in_class = false;
+    for index in 0.. {
+        let mut dev = DevInfo::new();
+        // SAFETY: the set and a SP_DEVINFO_DATA with its size.
+        if unsafe { SetupDiEnumDeviceInfo(set, index, &mut dev) } == 0 {
+            // SAFETY: plain call.
+            c.eq(u64::from(unsafe { GetLastError() }), 259)?; // ERROR_NO_MORE_ITEMS
+            break;
+        }
+        c.ok(dev.guid == GUID_DEVCLASS_PORTS, u64::from(dev.guid[0]))?;
+        let mut id = [0u16; 128];
+        let mut need = 0;
+        // SAFETY: the set's device and a buffer of the size given.
+        c.call(unsafe {
+            SetupDiGetDeviceInstanceIdW(set, &mut dev, id.as_mut_ptr(), id.len() as u32, &mut need)
+        })?;
+        let id_len = id.iter().position(|&u| u == 0).unwrap_or(0);
+        let name = port_name(set, &mut dev);
+        let (name_text, name_len) = name.unwrap_or(([0; 64], 0));
+        let friendly = property(set, &mut dev, SPDRP_FRIENDLYNAME);
+        let hardware = property(set, &mut dev, SPDRP_HARDWAREID);
+        let mfg = property(set, &mut dev, SPDRP_MFG);
+        let location = property(set, &mut dev, SPDRP_LOCATION_INFORMATION);
+        let shown =
+            |p: &Option<(u32, [u16; 128], usize)>| p.map_or(([0u16; 128], 0), |(_, t, n)| (t, n));
+        let (f, fl) = shown(&friendly);
+        let (hw, hl) = shown(&hardware);
+        let (m, ml) = shown(&mfg);
+        let (l, ll) = shown(&location);
+        info()
+            .s(b"SetupAPI Ports: ")
+            .w(&id[..id_len])
+            .s(b" PortName ")
+            .w(&name_text[..name_len])
+            .s(b", \"")
+            .w(&f[..fl])
+            .s(b"\", ")
+            .w(&hw[..hl])
+            .s(b", ")
+            .w(&m[..ml])
+            .s(if location.is_some() { b", at ".as_slice() } else { b", no location" })
+            .w(&l[..ll])
+            .print();
+        if !same(&name_text[..name_len], port) {
+            continue;
+        }
+        in_class = true;
+        // "<description> (COMn)".
+        let mut tail = [0u8; 40];
+        tail[0] = b'(';
+        tail[1..=port.len()].copy_from_slice(port);
+        tail[port.len() + 1] = b')';
+        let tail = &tail[..port.len() + 2];
+        c.ok(fl > tail.len() && same(&f[fl - tail.len()..fl], tail), fl as u64)?;
+        c.ok(hardware.is_some_and(|(k, _, n)| k == REG_MULTI_SZ && n > 0), 0)?;
+        c.ok(mfg.is_some_and(|(k, _, n)| k == REG_SZ && n > 0), 0)?;
+    }
+    // SAFETY: the set made above.
+    c.call(unsafe { SetupDiDestroyDeviceInfoList(set) })?;
+
+    // The COM port interface: each interface's device and path.
+    // SAFETY: the interface class's GUID.
+    let set = unsafe {
+        SetupDiGetClassDevsW(
+            &GUID_DEVINTERFACE_COMPORT,
+            core::ptr::null(),
+            0,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    };
+    c.ok(set != usize::MAX, u64::from(unsafe { GetLastError() }))?;
+    let mut in_interfaces = false;
+    for index in 0.. {
+        let mut iface = DevInfo::new();
+        // SAFETY: the set, its interface class and a
+        // SP_DEVICE_INTERFACE_DATA with its size.
+        let r = unsafe {
+            SetupDiEnumDeviceInterfaces(
+                set,
+                null_mut(),
+                &GUID_DEVINTERFACE_COMPORT,
+                index,
+                &mut iface,
+            )
+        };
+        if r == 0 {
+            // SAFETY: plain call.
+            c.eq(u64::from(unsafe { GetLastError() }), 259)?;
+            break;
+        }
+        // SP_DEVICE_INTERFACE_DETAIL_DATA_W: cbSize (8 on 64-bit, 6 on
+        // 32-bit), then the path.
+        let mut detail = [0u16; 160];
+        let cb: u32 = if cfg!(target_pointer_width = "64") { 8 } else { 6 };
+        detail[0] = cb as u16;
+        let mut dev = DevInfo::new();
+        let mut need = 0;
+        // SAFETY: the interface, a detail buffer of the size given whose
+        // cbSize is set, and a SP_DEVINFO_DATA.
+        c.call(unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                set,
+                &mut iface,
+                detail.as_mut_ptr().cast(),
+                (2 * detail.len()) as u32,
+                &mut need,
+                &mut dev,
+            )
+        })?;
+        let path = &detail[2..];
+        let path_len = path.iter().position(|&u| u == 0).unwrap_or(0);
+        let (name_text, name_len) = port_name(set, &mut dev).unwrap_or(([0; 64], 0));
+        info()
+            .s(b"SetupAPI COMPORT interface ")
+            .w(&path[..path_len])
+            .s(b" PortName ")
+            .w(&name_text[..name_len])
+            .print();
+        if same(&name_text[..name_len], port) {
+            in_interfaces = true;
+        }
+    }
+    // SAFETY: the set made above.
+    c.call(unsafe { SetupDiDestroyDeviceInfoList(set) })?;
+    c.eq(u64::from(in_class), u64::from(in_interfaces))?;
+    Ok(in_class)
+}
+
 fn get_state(c: &mut Checks, h: Handle) -> Result<Dcb, u32> {
     // SAFETY: zeroes are a valid DCB.
     let mut dcb: Dcb = unsafe { core::mem::zeroed() };
@@ -693,6 +1021,8 @@ fn run() -> Result<(), u32> {
         .print();
 
     list_ports(&mut c, port)?;
+    let listed = setupapi_lists(&mut c, port)?;
+    c.ok(listed, 0)?;
 
     // No such port.
     let h = open(b"COM99");
@@ -862,6 +1192,14 @@ fn run() -> Result<(), u32> {
     c.eq(n as u64, len as u64)?;
     c.ok(buf[..len] == want[..len], u64::from(buf[0]))?;
 
+    // XON/XOFF needs the peer's characters (a loopback sends back what
+    // it is sent: no XOFF comes unless this end sends one).
+    if loopback {
+        info().s(b"XON/XOFF: skipped over a loopback").print();
+    } else {
+        xon_xoff(&mut c, h)?;
+    }
+
     // Closed, it opens again; for overlapped I/O first.
     // SAFETY: the handle opened above.
     c.call(unsafe { CloseHandle(h) })?;
@@ -873,6 +1211,140 @@ fn run() -> Result<(), u32> {
     }
     // SAFETY: the handle just opened.
     c.call(unsafe { CloseHandle(h) })?;
+    Ok(())
+}
+
+/// COMSTAT's fXoffHold and fXoffSent.
+const COMSTAT_XOFF_HOLD: u32 = 0x08;
+const COMSTAT_XOFF_SENT: u32 = 0x10;
+/// EscapeCommFunction's SETXOFF and SETXON.
+const SETXOFF: u32 = 1;
+const SETXON: u32 = 2;
+/// The DCB's fTXContinueOnXoff, fOutX and fInX.
+const F_TX_CONTINUE: u32 = 1 << 7;
+const F_OUTX: u32 = 1 << 8;
+const F_INX: u32 = 1 << 9;
+
+/// ClearCommError's COMSTAT flags (fCtsHold ... fTxim).
+fn comstat_flags(c: &mut Checks, h: Handle) -> Result<u32, u32> {
+    let (mut errors, mut stat) = (0u32, [0u32; 3]);
+    // SAFETY: outputs.
+    c.call(unsafe { ClearCommError(h, &mut errors, &mut stat) })?;
+    Ok(stat[0])
+}
+
+/// A write with a 300 ms total timeout while sending is paused: it ends
+/// at its timeout (TRUE: STATUS_TIMEOUT is a success) with nothing
+/// written.
+fn write_held(c: &mut Checks, h: Handle) -> Result<(), u32> {
+    set_timeouts(c, h, [0, 0, 5000, 0, 300])?;
+    let mut written = 0;
+    // SAFETY: plain call.
+    let start = unsafe { GetTickCount64() };
+    // SAFETY: the bytes and an output.
+    c.call(unsafe { WriteFile(h, b"held\n".as_ptr(), 5, &mut written, 0) })?;
+    let took = since(start);
+    info()
+        .s(b"a write while paused: ")
+        .dec(u64::from(written))
+        .s(b" bytes in ")
+        .dec(took)
+        .s(b" ms")
+        .print();
+    c.eq(u64::from(written), 0)?;
+    c.ok(took >= 250, took)?;
+    set_timeouts(c, h, [0, 0, 5000, 0, 5000])
+}
+
+/// Reads `len` bytes and checks they are `want`.
+fn read_exactly(c: &mut Checks, h: Handle, want: &[u8]) -> Result<(), u32> {
+    let mut got = [0u8; 64];
+    let (n, _) = read(c, h, &mut got[..want.len()])?;
+    info().s(b"answer ").bytes(&got[..n]).print();
+    c.eq(n as u64, want.len() as u64)?;
+    c.ok(&got[..n] == want, u64::from(got[0]))
+}
+
+/// XON/XOFF flow control, from the DCB's documentation (fOutX:
+/// "transmission stops when the XoffChar character is received and
+/// starts again when the XonChar character is received"; fInX: "the
+/// XoffChar character is sent when the input buffer comes within
+/// XoffLim bytes of being full, and the XonChar character is sent when
+/// the input buffer comes within XonLim bytes of being empty";
+/// fTXContinueOnXoff FALSE: "transmission does not continue until ...
+/// the driver has transmitted the XonChar"), EscapeCommFunction's
+/// SETXOFF and SETXON ("transmission acts as if an XOFF (XON) character
+/// has been received") and COMSTAT's fXoffHold and fXoffSent. The peer
+/// answers `@xoff` with XOFF before its answer, `@xon` with XOFF and XON
+/// inside its answer, and `@flow` with the XON and XOFF it has received
+/// since the last `@flow`. Assumed, not documented by Microsoft: the
+/// XonChar and XoffChar received with fOutX are not data (termios' IXON
+/// says so of Linux's VSTART and VSTOP).
+fn xon_xoff(c: &mut Checks, h: Handle) -> Result<(), u32> {
+    let base = get_state(c, h)?;
+    set_timeouts(c, h, [0, 0, 5000, 0, 5000])?;
+    // Output flow control.
+    let mut dcb = base;
+    dcb.flags |= F_OUTX;
+    dcb.xon_char = 0x11;
+    dcb.xoff_char = 0x13;
+    // SAFETY: a DCB.
+    c.call(unsafe { SetCommState(h, &dcb) })?;
+    let back = get_state(c, h)?;
+    c.eq(u64::from(back.field(8, 1)), 1)?;
+    c.eq(u64::from(back.xoff_char), 0x13)?;
+    write(c, h, b"@xoff\n")?;
+    read_exactly(c, h, b"@XOFF\n")?;
+    let flags = comstat_flags(c, h)?;
+    info().s(b"COMSTAT after an XOFF: ").hex(u64::from(flags)).print();
+    c.ok(flags & COMSTAT_XOFF_HOLD != 0, u64::from(flags))?;
+    write_held(c, h)?;
+    // SAFETY: plain call.
+    c.call(unsafe { EscapeCommFunction(h, SETXON) })?;
+    let flags = comstat_flags(c, h)?;
+    c.eq(u64::from(flags & COMSTAT_XOFF_HOLD), 0)?;
+    round_trip(c, h, b"after setxon\n", false)?;
+    // An XOFF and then an XON inside an answer: sending goes on.
+    write(c, h, b"@xon\n")?;
+    read_exactly(c, h, b"@XON\n")?;
+    let flags = comstat_flags(c, h)?;
+    c.eq(u64::from(flags & COMSTAT_XOFF_HOLD), 0)?;
+    round_trip(c, h, b"after xon\n", false)?;
+    // SETXOFF holds sending as a received XOFF does.
+    // SAFETY: plain call.
+    c.call(unsafe { EscapeCommFunction(h, SETXOFF) })?;
+    let flags = comstat_flags(c, h)?;
+    c.ok(flags & COMSTAT_XOFF_HOLD != 0, u64::from(flags))?;
+    write_held(c, h)?;
+    // SAFETY: plain call.
+    c.call(unsafe { EscapeCommFunction(h, SETXON) })?;
+    round_trip(c, h, b"after setxoff\n", false)?;
+
+    // Input flow control: XOFF once fewer than XoffLim bytes of the
+    // 4096-byte queue (SetupComm) are free, XON once it is empty again;
+    // sending waits while the XOFF stands (no fTXContinueOnXoff).
+    let mut dcb = base;
+    dcb.flags = (dcb.flags | F_INX) & !(F_OUTX | F_TX_CONTINUE);
+    dcb.xon_char = 0x11;
+    dcb.xoff_char = 0x13;
+    dcb.xon_lim = 0;
+    dcb.xoff_lim = 4092;
+    // SAFETY: a DCB.
+    c.call(unsafe { SetCommState(h, &dcb) })?;
+    write(c, h, b"@fill me\n")?;
+    let (_, stat) = wait_in_queue(c, h, 9)?;
+    info().s(b"COMSTAT with 9 bytes queued: ").hex(u64::from(stat[0])).print();
+    c.eq(u64::from(stat[1]), 9)?;
+    c.ok(stat[0] & COMSTAT_XOFF_SENT != 0, u64::from(stat[0]))?;
+    read_exactly(c, h, b"@FILL ME\n")?;
+    let flags = comstat_flags(c, h)?;
+    c.eq(u64::from(flags & COMSTAT_XOFF_SENT), 0)?;
+    // The peer saw this end's XOFF, then its XON.
+    write(c, h, b"@flow\n")?;
+    read_exactly(c, h, b"@FLOW XOFF XON\n")?;
+    // SAFETY: a DCB.
+    c.call(unsafe { SetCommState(h, &base) })?;
+    info().s(b"XON/XOFF: ok").print();
     Ok(())
 }
 
@@ -1034,6 +1506,43 @@ fn overlapped(c: &mut Checks, port: &[u8], loopback: bool) -> Result<(), u32> {
     };
     c.fails(r as u64, ERROR_NOT_FOUND)?;
 
+    // A cancelled read keeps what it had already taken: the answer is
+    // queued first, so the read takes it at once and pends for the rest;
+    // CancelIoEx ends it with ERROR_OPERATION_ABORTED and the bytes it
+    // had (InternalHigh, GetOverlappedResult's count) in its buffer.
+    let len = answer_to(b"part\n", loopback, &mut want);
+    write_overlapped(c, h, b"part\n")?;
+    let (_, stat) = wait_in_queue(c, h, len as u32)?;
+    c.eq(u64::from(stat[1]), len as u64)?;
+    // SAFETY: plain call.
+    unsafe { ResetEvent(event) };
+    let mut ov = Overlapped::with(event);
+    buf = [0u8; 64];
+    read_pends(c, h, &mut buf[..len + 8], &mut ov)?;
+    // SAFETY: the pending request's OVERLAPPED.
+    c.call(unsafe { CancelIoEx(h, &mut ov) })?;
+    let mut n = 0u32;
+    // SAFETY: the request's OVERLAPPED and an output; waits for its end.
+    let r = unsafe {
+        SetLastError(0);
+        GetOverlappedResult(h, &mut ov, &mut n, 1)
+    };
+    info()
+        .s(b"cancelled read with bytes taken: ")
+        .dec(u64::from(n))
+        .s(b" bytes, ")
+        .bytes(&buf[..n.min(64) as usize])
+        .print();
+    c.fails(r as u64, ERROR_OPERATION_ABORTED)?;
+    c.eq(u64::from(n), len as u64)?;
+    c.eq(ov.internal_high as u64, len as u64)?;
+    c.ok(buf[..len] == want[..len], u64::from(buf[0]))?;
+    // Taken once: nothing of it is left in the queue.
+    let (mut errors, mut stat) = (0u32, [0u32; 3]);
+    // SAFETY: outputs.
+    c.call(unsafe { ClearCommError(h, &mut errors, &mut stat) })?;
+    c.eq(u64::from(stat[1]), 0)?;
+
     // PurgeComm(PURGE_RXABORT) ends a pending read.
     // SAFETY: plain call.
     unsafe { ResetEvent(event) };
@@ -1172,6 +1681,8 @@ fn hotplug(c: &mut Checks, h: Handle, port: &[u8], loopback: bool) -> Result<(),
     c.call(unsafe { CloseHandle(h) })?;
     let listed = serialcomm_lists(c, port)?;
     c.ok(!listed, 0)?;
+    let listed = setupapi_lists(c, port)?;
+    c.ok(!listed, 0)?;
     let gone = open(port);
     c.fails(if gone == INVALID_HANDLE_VALUE { 0 } else { 1 }, ERROR_FILE_NOT_FOUND)?;
     Line::new().s(NAME.as_bytes()).s(b": ").bytes(port).s(b" gone; plugging it back").print();
@@ -1189,6 +1700,8 @@ fn hotplug(c: &mut Checks, h: Handle, port: &[u8], loopback: bool) -> Result<(),
     c.ok(h != INVALID_HANDLE_VALUE, u64::from(unsafe { GetLastError() }))?;
     info().s(b"back after ").dec(since(start)).s(b" ms").print();
     list_ports(c, port)?;
+    let listed = setupapi_lists(c, port)?;
+    c.ok(listed, 0)?;
     let mut dcb = get_state(c, h)?;
     dcb.baud = 115_200;
     dcb.byte_size = 8;

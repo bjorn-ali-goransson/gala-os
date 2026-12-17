@@ -504,6 +504,17 @@
 "ProviderName"=sz:gala
 "MatchingDeviceId"=sz:monitor\gala0001
 
+; The setup classes a port lister asks for by name
+; (SetupDiClassGuidsFromName: pyserial's list_ports asks for both): the
+; ports gala names are Ports devices, written into Enum as they come and
+; go (nt::serial::pnp); no modem is there.
+[\Registry\Machine\SYSTEM\CurrentControlSet\Control\Class\{4d36e978-e325-11ce-bfc1-08002be10318}]
+@=sz:Ports (COM & LPT)
+"Class"=sz:Ports
+[\Registry\Machine\SYSTEM\CurrentControlSet\Control\Class\{4d36e96d-e325-11ce-bfc1-08002be10318}]
+@=sz:Modems
+"Class"=sz:Modem
+
 [\Registry\Machine\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\0000]
 "DeviceDesc"=sz:gala display adapter
 "HardwareID"=multi:ROOT\DISPLAY

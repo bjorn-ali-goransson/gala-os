@@ -42,14 +42,20 @@
 //! (`cancel`), PurgeComm's aborts, SetCommMask (a wait completes with
 //! mask 0) and the close end it early.
 //!
+//! **Names**: `\Device\Serial<n>` or `\Device\USBSER<nnn>`, the DOS
+//! name `COM<n>`, a SERIALCOMM value, and a Ports-class device with a
+//! COMPORT interface in the Plug and Play tree (`pnp`), which SetupAPI
+//! lists; all of them go when a USB adapter does.
+//!
 //! **Observability**: each open, refusal and close (with the bytes each
 //! way and the errors) and the settings in effect are logged (`serial:`
 //! lines) and are `events=serial` events with line errors (overrun,
 //! parity, framing, break, a full queue), modem line changes and each
 //! request that pends, completes or is cancelled; the close line counts
 //! the interrupts by cause; the
-//! state dump has every port (`Summary`); what is not done (XON/XOFF
-//! flow control, RTS toggling, IOCTLs gala lacks) is in the ledger.
+//! state dump has every port (`Summary`); XON/XOFF received and sent
+//! (and SETXOFF, SETXON) are `serial:` lines and `flow` events; what is
+//! not done (RTS toggling, IOCTLs gala lacks) is in the ledger.
 
 /// The kernel log (host unit tests have no console: the arguments are
 /// only evaluated).
@@ -62,6 +68,7 @@ macro_rules! log {
     };
 }
 
+pub mod pnp;
 pub mod ring;
 pub mod timeouts;
 pub mod transport;
@@ -170,11 +177,16 @@ const RTS_CONTROL: u32 = 0x40;
 const RTS_HANDSHAKE: u32 = 0x80;
 const TRANSMIT_TOGGLE: u32 = 0xc0;
 const FLOW_INVALID: u32 = 0x7fff_ff20;
+/// SERIAL_XOFF_CONTINUE (FlowReplace): keep sending after sending XOFF.
+const XOFF_CONTINUE: u32 = 0x8000_0000;
 
 /// SERIAL_TX_WAITING_FOR_* (COMSTAT's fCtsHold, fDsrHold, fRlsdHold).
 const HOLD_CTS: u32 = 0x01;
 const HOLD_DSR: u32 = 0x02;
 const HOLD_DCD: u32 = 0x04;
+/// SERIAL_TX_WAITING_FOR_XON and SERIAL_TX_WAITING_XOFF_SENT.
+const HOLD_XON: u32 = 0x08;
+const HOLD_XOFF_SENT: u32 = 0x10;
 
 /// SERIAL_PURGE_*.
 const PURGE_TXABORT: u32 = 1;
@@ -224,6 +236,12 @@ impl Chars {
     fn event(&self) -> u8 {
         self.0[3]
     }
+    fn xon(&self) -> u8 {
+        self.0[4]
+    }
+    fn xoff(&self) -> u8 {
+        self.0[5]
+    }
 }
 
 /// SERIALPERF_STATS, and the breaks seen.
@@ -268,6 +286,47 @@ impl fmt::Display for IrqCounts {
             self.none,
             self.retriggered
         )
+    }
+}
+
+/// XON/XOFF characters received and sent (software flow control), and
+/// the requests that paused or resumed sending (SET_XOFF, SET_XON).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct FlowCounts {
+    xoff_received: u32,
+    xon_received: u32,
+    xoff_sent: u32,
+    xon_sent: u32,
+    set_xoff: u32,
+    set_xon: u32,
+}
+
+impl FlowCounts {
+    fn merge(&mut self, o: &FlowCounts) {
+        self.xoff_received = self.xoff_received.saturating_add(o.xoff_received);
+        self.xon_received = self.xon_received.saturating_add(o.xon_received);
+        self.xoff_sent = self.xoff_sent.saturating_add(o.xoff_sent);
+        self.xon_sent = self.xon_sent.saturating_add(o.xon_sent);
+        self.set_xoff = self.set_xoff.saturating_add(o.set_xoff);
+        self.set_xon = self.set_xon.saturating_add(o.set_xon);
+    }
+
+    fn any(&self) -> bool {
+        *self != FlowCounts::default()
+    }
+}
+
+impl fmt::Display for FlowCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} XOFF and {} XON received, {} XOFF and {} XON sent",
+            self.xoff_received, self.xon_received, self.xoff_sent, self.xon_sent
+        )?;
+        if self.set_xoff > 0 || self.set_xon > 0 {
+            write!(f, ", {} SETXOFF and {} SETXON", self.set_xoff, self.set_xon)?;
+        }
+        Ok(())
     }
 }
 
@@ -376,7 +435,7 @@ impl Done {
             );
             if f.status == NtStatus::CANCELLED {
                 let moved = match f.outcome {
-                    Outcome::Bytes(_) => "bytes it had taken are dropped",
+                    Outcome::Bytes(_) => "bytes it had taken are handed back with it",
                     Outcome::Count(_) => "bytes had been sent",
                     Outcome::Mask(_) => "events",
                 };
@@ -389,9 +448,22 @@ impl Done {
                 );
             }
             if f.status.0 >= 0xc000_0000 {
-                // A request that failed hands nothing back (a cancelled
-                // read's bytes taken so far are lost with it).
-                super::notify::complete_count(f.request, f.status, 0);
+                // A read or write that a cancel, a purge, an error or the
+                // device's going ended partway still reports what it
+                // moved (IRP_MJ_READ and IRP_MJ_WRITE (Serial): the
+                // Information member is the bytes transferred, whatever
+                // the status): a read's bytes go to its buffer, and what
+                // it had not taken stays in the queue for the next read.
+                match f.outcome {
+                    Outcome::Bytes(data) => {
+                        let n = data.len() as u64;
+                        super::notify::complete_moved(f.request, f.status, &data, n);
+                    }
+                    Outcome::Count(n) => {
+                        super::notify::complete_moved(f.request, f.status, &[], n as u64);
+                    }
+                    Outcome::Mask(_) => super::notify::complete_count(f.request, f.status, 0),
+                }
                 continue;
             }
             match f.outcome {
@@ -457,6 +529,8 @@ struct Port {
     /// A USB adapter's device object and DOS name link, let go of when
     /// it is unplugged.
     objects: Option<(ObjectRef, ObjectRef)>,
+    /// Its device in the Plug and Play tree (`pnp`), removed with it.
+    pnp: Option<pnp::Entry>,
     /// The process that has it open (one open at a time).
     owner: Option<u64>,
     baud: u32,
@@ -515,6 +589,17 @@ struct Port {
     /// A synchronous handle's writes in progress (EV_TXEMPTY waits for
     /// them to end).
     sync_writes: u32,
+    /// Software flow control (XON/XOFF, `flow`'s AUTO_TRANSMIT and
+    /// AUTO_RECEIVE): sending is paused by an XOFF received (or
+    /// SET_XOFF) since tick `paused`, until an XON (or SET_XON).
+    paused: Option<u64>,
+    /// An XOFF was sent (the far end is held off) and no XON since.
+    xoff_sent: bool,
+    /// XonChar or XoffChar waiting to be sent, ahead of any write's bytes
+    /// and whatever holds them (`send_flow`).
+    flow_out: Option<u8>,
+    /// This open's XOFF and XON received and sent (the close line).
+    flow_counts: FlowCounts,
     /// Its name under the Linux personality's /dev (`ttyS1`, `ttyUSB0`,
     /// `ttyACM0`: `lx::serial`).
     linux: Text,
@@ -605,10 +690,21 @@ impl Port {
         self.set_line_bit(uart::MCR_RTS, rts)
     }
 
-    /// Why the transmitter waits (SERIAL_TX_WAITING_FOR_*): an output
-    /// handshake whose line is off.
+    /// Why the transmitter waits (SERIAL_TX_WAITING_*): an output
+    /// handshake whose line is off, an XOFF received (or SET_XOFF), an
+    /// XOFF sent while the settings say to stop sending after it (no
+    /// SERIAL_XOFF_CONTINUE: the DCB's fTXContinueOnXoff FALSE).
     fn hold(&self) -> u32 {
         let mut hold = 0;
+        if self.paused.is_some() {
+            hold |= HOLD_XON;
+        }
+        if self.xoff_sent
+            && self.flow.replace & AUTO_RECEIVE != 0
+            && self.flow.replace & XOFF_CONTINUE == 0
+        {
+            hold |= HOLD_XOFF_SENT;
+        }
         for (flag, line, why) in [
             (CTS_HANDSHAKE, uart::MSR_CTS, HOLD_CTS),
             (DSR_HANDSHAKE, uart::MSR_DSR, HOLD_DSR),
@@ -684,6 +780,29 @@ impl Port {
             if !is_byte {
                 continue;
             }
+            // Output flow control: XoffChar pauses sending, XonChar
+            // resumes it; neither is data (as termios' IXON, which
+            // documents VSTOP and VSTART as "not passed as input").
+            if self.flow.replace & AUTO_TRANSMIT != 0
+                && errors & (uart::LSR_BREAK | uart::LSR_PARITY | uart::LSR_FRAMING) == 0
+                && (byte == self.chars.xoff() || byte == self.chars.xon())
+            {
+                let now = platform::ticks();
+                let mut one = FlowCounts::default();
+                if byte == self.chars.xoff() {
+                    one.xoff_received = 1;
+                    self.paused.get_or_insert(now);
+                } else {
+                    one.xon_received = 1;
+                    if let Some(at) = self.paused.take() {
+                        p.resumed_after = Some(now.saturating_sub(at));
+                        self.dirty |= !self.pending.is_empty();
+                    }
+                }
+                p.flow.merge(&one);
+                self.flow_counts.merge(&one);
+                continue;
+            }
             if errors & uart::LSR_BREAK != 0 {
                 // A break reads as a NUL; it is queued only as BreakChar.
                 if self.flow.replace & BREAK_CHAR == 0 {
@@ -723,7 +842,8 @@ impl Port {
         p.lines_changed = lines_changed;
         self.receive_flow();
         let new = self.raise(events);
-        if p.received > 0 || new || p.lsr != 0 || lines_changed || p.queue_full > 0 {
+        if p.received > 0 || new || p.lsr != 0 || lines_changed || p.queue_full > 0 || p.flow.any()
+        {
             self.wake_all();
         }
         p
@@ -753,6 +873,70 @@ impl Port {
                 let _ = self.set_line_bit(bit, true);
             }
         }
+        // XON/XOFF on input (AUTO_RECEIVE, the DCB's fInX): XoffChar
+        // once fewer than XoffLimit bytes of room are left, XonChar once
+        // no more than XonLimit are queued; XonChar too if input flow
+        // control was turned off with the far end still held off.
+        if self.flow.replace & AUTO_RECEIVE != 0 {
+            if !self.xoff_sent && free < i64::from(self.flow.xoff_limit) {
+                self.xoff_sent = true;
+                self.flow_out = Some(self.chars.xoff());
+            } else if self.xoff_sent && queued <= i64::from(self.flow.xon_limit) {
+                self.xoff_sent = false;
+                self.flow_out = Some(self.chars.xon());
+            }
+        } else if self.xoff_sent {
+            self.xoff_sent = false;
+            self.flow_out = Some(self.chars.xon());
+        }
+        self.send_flow();
+    }
+
+    /// Sends the XON or XOFF waiting (`flow_out`) if the transmitter has
+    /// room: ahead of any write's bytes, and whatever holds those (an
+    /// XON must go out even while this end is itself paused).
+    fn send_flow(&mut self) {
+        let Some(c) = self.flow_out else { return };
+        if self.present().is_err() {
+            return;
+        }
+        let room = self.t().room().unwrap_or(0);
+        if room == 0 || self.t().send(&[c]).unwrap_or(0) == 0 {
+            // Sent at the next look: the transmitter's interrupt or the
+            // adapter's next poll.
+            return;
+        }
+        self.flow_out = None;
+        self.tx_busy = true;
+        let xoff = c == self.chars.xoff();
+        let sent = FlowCounts {
+            xoff_sent: u32::from(xoff),
+            xon_sent: u32::from(!xoff),
+            ..FlowCounts::default()
+        };
+        self.flow_counts.merge(&sent);
+        self.unreported.flow.merge(&sent);
+        self.dirty = true;
+    }
+
+    /// Pauses sending (`on`: SET_XOFF) or resumes it (SET_XON), as an
+    /// XOFF or XON received would.
+    fn set_paused(&mut self, on: bool) {
+        let now = platform::ticks();
+        let mut note = FlowCounts::default();
+        if on {
+            note.set_xoff = 1;
+            self.paused.get_or_insert(now);
+        } else {
+            note.set_xon = 1;
+            if let Some(at) = self.paused.take() {
+                self.unreported.resumed_after = Some(now.saturating_sub(at));
+            }
+        }
+        self.flow_counts.merge(&note);
+        self.unreported.flow.merge(&note);
+        self.dirty = true;
+        self.wake_all();
     }
 
     /// Keeps the events of the mask that came; whether one is new (its
@@ -854,7 +1038,8 @@ impl Port {
         let Some(i) = self.pending.iter().position(|p| matches!(p.op, Op::Write { .. })) else {
             return;
         };
-        if self.hold() != 0 {
+        self.send_flow();
+        if self.hold() != 0 || self.flow_out.is_some() {
             return;
         }
         loop {
@@ -1090,6 +1275,10 @@ struct Polled {
     lines_changed: bool,
     /// The transport's device is gone (a USB adapter unplugged).
     gone: bool,
+    /// XON/XOFF received and sent, SET_XOFF and SET_XON (software flow
+    /// control), and how long the last pause that ended lasted (ticks).
+    flow: FlowCounts,
+    resumed_after: Option<u64>,
 }
 
 /// The LSR bits of `Polled::errors`, and their names.
@@ -1110,11 +1299,15 @@ impl Polled {
         }
         self.lines_changed |= o.lines_changed;
         self.gone |= o.gone;
+        self.flow.merge(&o.flow);
+        if o.resumed_after.is_some() {
+            self.resumed_after = o.resumed_after;
+        }
     }
 
     /// Whether it has something to log.
     fn any(&self) -> bool {
-        self.lsr != 0 || self.queue_full > 0 || self.lines_changed || self.gone
+        self.lsr != 0 || self.queue_full > 0 || self.lines_changed || self.gone || self.flow.any()
     }
 }
 
@@ -1141,7 +1334,8 @@ impl fmt::Display for Describe {
             (s.flow.control & DTR_MASK == DTR_HANDSHAKE, " DTR-handshake"),
             (s.flow.replace & RTS_MASK == RTS_HANDSHAKE, " RTS-handshake"),
             (s.flow.replace & RTS_MASK == TRANSMIT_TOGGLE, " RTS-toggle (not done)"),
-            (s.flow.replace & (AUTO_TRANSMIT | AUTO_RECEIVE) != 0, " XON/XOFF (not done)"),
+            (s.flow.replace & AUTO_TRANSMIT != 0, " XON/XOFF-out"),
+            (s.flow.replace & AUTO_RECEIVE != 0, " XON/XOFF-in"),
         ] {
             if set {
                 f.write_str(name)?;
@@ -1178,6 +1372,7 @@ fn new_port(link: Link, device: Text, name: Text, linux: Text) -> Result<Port, N
         lx_waiters: None,
         gone: false,
         objects: None,
+        pnp: None,
         owner: None,
         baud: BAUD_DEFAULT,
         line: LineControl::DEFAULT,
@@ -1219,6 +1414,10 @@ fn new_port(link: Link, device: Text, name: Text, linux: Text) -> Result<Port, N
         pended: 0,
         cancelled: 0,
         sync_writes: 0,
+        paused: None,
+        xoff_sent: false,
+        flow_out: None,
+        flow_counts: FlowCounts::default(),
     })
 }
 
@@ -1292,7 +1491,7 @@ fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtSt
         ports.try_push(port).map_err(|_| NtStatus::NO_MEMORY)?;
         index
     };
-    name_port(index, device, Text::of(format_args!("{name}")))?;
+    name_port(index, device, Text::of(format_args!("{name}")), pnp::Kind::Uart { com: unit + 1 })?;
     log!(
         info,
         "serial: \\Device\\Serial{unit} ({name}): a 16550 at I/O {base:#x}, IRQ {irq} (GSI {}, vector {:#x}, {}; on while open); /dev/{linux} under Linux",
@@ -1305,7 +1504,12 @@ fn publish(hw: usize, base: u16, name: &'static str, irq: u8) -> Result<(), NtSt
 
 /// Names port `index`: its device object, the DOS name linked to it and
 /// its SERIALCOMM value. The objects, for a port that may go.
-fn name_port(index: usize, device: Text, name: Text) -> Result<(ObjectRef, ObjectRef), NtStatus> {
+fn name_port(
+    index: usize,
+    device: Text,
+    name: Text,
+    kind: pnp::Kind,
+) -> Result<(ObjectRef, ObjectRef), NtStatus> {
     let object = KObject::with_permanence(ObjectBody::SerialDevice(index as u8), true)
         .map_err(|_| NtStatus::NO_MEMORY)?;
     let device_name = wide(format_args!("{device}"))?;
@@ -1321,7 +1525,38 @@ fn name_port(index: usize, device: Text, name: Text) -> Result<(ObjectRef, Objec
         super::namespace::unlink(&object);
         return Err(e);
     }
+    list_in_pnp(index, pnp::Entry { kind, port_name: name });
     Ok((object, link))
+}
+
+/// Puts port `index` in the Plug and Play tree (`pnp`), where SetupAPI
+/// lists it. A port that cannot be put there still opens by its name:
+/// only the listing lacks it, which the warning says.
+fn list_in_pnp(index: usize, entry: pnp::Entry) {
+    let now = platform::system_time();
+    match pnp::add(&entry, now) {
+        Ok(()) => {
+            log!(
+                info,
+                "serial: {}: in the Plug and Play tree as {}, \"{}\" (Ports class, COMPORT interface)",
+                entry.port_name,
+                entry.instance_id(),
+                entry.friendly_name()
+            );
+            if let Some(p) = PORTS.lock().get_mut(index) {
+                p.pnp = Some(entry);
+            }
+        }
+        Err(e) => {
+            log!(
+                warn,
+                "serial: {}: not put in the Plug and Play tree as {} ({e:?}): SetupAPI does not list it",
+                entry.port_name,
+                entry.instance_id()
+            );
+            let _ = pnp::remove(&entry, now);
+        }
+    }
 }
 
 /// Follows the USB serial adapters if they changed since generation
@@ -1427,7 +1662,13 @@ fn publish_usb(info: &crate::usb::serial::Info) -> Result<(), NtStatus> {
         };
         (index, device, name, linux)
     };
-    match name_port(index, device, name) {
+    let kind = pnp::Kind::Usb {
+        model: info.model,
+        vendor: info.vendor,
+        product: info.product,
+        usb_port: info.port,
+    };
+    match name_port(index, device, name, kind) {
         Ok(objects) => {
             if let Some(p) = PORTS.lock().get_mut(index) {
                 p.objects = Some(objects);
@@ -1484,7 +1725,7 @@ impl fmt::Display for JsonPath<'_> {
 /// from now on (`transport::GONE`); the slot is taken again once the
 /// handle is closed.
 fn let_go(index: usize) {
-    let (device, name, owner, objects) = {
+    let (device, name, owner, objects, entry) = {
         let mut ports = PORTS.lock();
         let Some(p) = ports.get_mut(index) else { return };
         if p.gone {
@@ -1495,7 +1736,7 @@ fn let_go(index: usize) {
             u.set_gone();
         }
         p.wake_all();
-        (p.device, p.name, p.owner, p.objects.take())
+        (p.device, p.name, p.owner, p.objects.take(), p.pnp.take())
     };
     if let Some((object, link)) = objects {
         super::namespace::unlink(&link);
@@ -1503,6 +1744,24 @@ fn let_go(index: usize) {
     }
     if let Err(e) = unlist_in_serialcomm(device.as_str()) {
         log!(warn, "serial: {name}: its SERIALCOMM value not removed ({e:?})");
+    }
+    if let Some(entry) = entry {
+        match pnp::remove(&entry, platform::system_time()) {
+            Ok(()) => {
+                log!(
+                    info,
+                    "serial: {name}: {} removed from the Plug and Play tree",
+                    entry.instance_id()
+                );
+            }
+            Err(e) => {
+                log!(
+                    warn,
+                    "serial: {name}: {} not wholly removed from the Plug and Play tree ({e:?}): SetupAPI may still list it",
+                    entry.instance_id()
+                );
+            }
+        }
     }
     match owner {
         Some(pid) => {
@@ -1634,6 +1893,10 @@ pub fn open(index: usize, pid: u64, opener: Opener) -> Result<ObjectRef, NtStatu
         port.unreported = Polled::default();
         port.pended = 0;
         port.cancelled = 0;
+        port.paused = None;
+        port.xoff_sent = false;
+        port.flow_out = None;
+        port.flow_counts = FlowCounts::default();
         port.owner = Some(pid);
         port.logged = Some(port.settings());
         // A UART's interrupts (its I/O APIC entry, then the UART's own).
@@ -1781,16 +2044,21 @@ fn close(index: usize) {
         let settings = port.take_settings_note().map(|s| Describe(s, 0).to_string_note());
         let counts = (port.reads, port.writes, port.pended, port.cancelled);
         let over = port.tr().interrupt_driven().then_some(port.irqs);
-        (port.name, pid, port.stats, port.rx.len(), counts, over, settings, done)
+        let flow = port.flow_counts;
+        port.paused = None;
+        port.xoff_sent = false;
+        port.flow_out = None;
+        (port.name, pid, port.stats, port.rx.len(), counts, over, settings, done, flow)
     };
-    let (name, pid, s, unread, (reads, writes, pended, cancelled), irqs, settings, done) = note;
+    let (name, pid, s, unread, (reads, writes, pended, cancelled), irqs, settings, done, flow) =
+        note;
     done.complete();
     if let Some(settings) = settings {
         log!(info, "serial: {name}: {settings} (set by pid {pid})");
     }
     log!(
         info,
-        "serial: {name} closed by pid {pid}: {} bytes received in {reads} reads ({unread} unread), {} sent in {writes} writes ({pended} requests pended, {cancelled} cancelled); errors: {} overrun, {} parity, {} framing, {} breaks, {} bytes lost to a full queue{}{}",
+        "serial: {name} closed by pid {pid}: {} bytes received in {reads} reads ({unread} unread), {} sent in {writes} writes ({pended} requests pended, {cancelled} cancelled); errors: {} overrun, {} parity, {} framing, {} breaks, {} bytes lost to a full queue{}{}{}",
         s.received,
         s.sent,
         s.overrun,
@@ -1799,7 +2067,8 @@ fn close(index: usize) {
         s.breaks,
         s.queue_overrun,
         if irqs.is_some() { "; " } else { "" },
-        IrqNote(irqs)
+        IrqNote(irqs),
+        FlowNote(flow)
     );
     let i = irqs.unwrap_or_default();
     event(
@@ -1807,7 +2076,7 @@ fn close(index: usize) {
         name.as_str(),
         pid,
         format_args!(
-            r#","received":{},"sent":{},"unread":{unread},"overrun":{},"parity":{},"framing":{},"breaks":{},"queue_overrun":{},"pended":{pended},"cancelled":{cancelled},"interrupts":{},"irq_received":{},"irq_transmit":{},"irq_line":{},"irq_modem":{},"irq_none":{}"#,
+            r#","received":{},"sent":{},"unread":{unread},"overrun":{},"parity":{},"framing":{},"breaks":{},"queue_overrun":{},"pended":{pended},"cancelled":{cancelled},"interrupts":{},"irq_received":{},"irq_transmit":{},"irq_line":{},"irq_modem":{},"irq_none":{},"xoff_received":{},"xon_received":{},"xoff_sent":{},"xon_sent":{}"#,
             s.received,
             s.sent,
             s.overrun,
@@ -1820,9 +2089,22 @@ fn close(index: usize) {
             i.transmit,
             i.line,
             i.modem,
-            i.none
+            i.none,
+            flow.xoff_received,
+            flow.xon_received,
+            flow.xoff_sent,
+            flow.xon_sent
         ),
     );
+}
+
+/// "; XON/XOFF: ..." for an open that had any, or nothing.
+struct FlowNote(FlowCounts);
+
+impl fmt::Display for FlowNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.any() { write!(f, "; XON/XOFF: {}", self.0) } else { Ok(()) }
+    }
 }
 
 /// A UART's interrupt counts, or nothing (a polled transport).
@@ -1886,10 +2168,23 @@ fn poll_thread(seen: usize) {
                 let polled = core::mem::take(&mut port.unreported);
                 let new_errors = u32::from(polled.lsr) & !port.logged_errors;
                 port.logged_errors |= u32::from(polled.lsr);
-                ((port.name, pid, polled, new_errors, port.msr, port.stats), done)
+                let report = Report {
+                    name: port.name,
+                    pid,
+                    polled,
+                    new_errors,
+                    msr: port.msr,
+                    stats: port.stats,
+                    paused: port.paused.is_some(),
+                    xoff_sent: port.xoff_sent,
+                    queued: port.rx.len(),
+                    held: port.pending.iter().any(|p| matches!(p.op, Op::Write { .. }))
+                        || port.sync_writes > 0,
+                };
+                (report, done)
             };
             done.complete();
-            if report.2.gone {
+            if report.polled.gone {
                 // The adapter stopped answering (unplugged, or a transfer
                 // of its failed): its port goes now, before `usb`'s
                 // thread says so.
@@ -1935,10 +2230,28 @@ fn poll_thread(seen: usize) {
     }
 }
 
+/// What the `serial` thread reports of a port after a pass over it.
+struct Report {
+    name: Text,
+    pid: u64,
+    polled: Polled,
+    /// The kinds of line error first seen this open (LSR bits).
+    new_errors: u32,
+    msr: u8,
+    stats: Stats,
+    /// XON/XOFF: sending paused now, the far end held off now, the bytes
+    /// queued, a write waiting.
+    paused: bool,
+    xoff_sent: bool,
+    queued: usize,
+    held: bool,
+}
+
 /// Logs and reports what one poll of a port saw: each kind of line error
 /// once per open in the log (every kind an event, with how many), modem
-/// line changes, a full queue.
-fn report_poll((name, pid, polled, new_errors, msr, stats): (Text, u64, Polled, u32, u8, Stats)) {
+/// line changes, a full queue, XON/XOFF received and sent.
+fn report_poll(r: Report) {
+    let Report { name, pid, polled, new_errors, msr, stats, .. } = r;
     let name = name.as_str();
     if polled.lsr != 0 {
         for ((bit, kind), count) in ERROR_KINDS.into_iter().zip(polled.errors) {
@@ -1976,6 +2289,49 @@ fn report_poll((name, pid, polled, new_errors, msr, stats): (Text, u64, Polled, 
     if polled.lines_changed {
         log!(info, "serial: {name}: lines now {}", Lines(msr));
         event("lines", name, pid, format_args!(r#","lines":{msr}"#));
+    }
+    if polled.flow.any() {
+        let f = polled.flow;
+        let paused_ms = polled.resumed_after.map(ticks_to_ms);
+        log!(
+            info,
+            "serial: {name}: XON/XOFF: {f}; sending {}{}{}; {}, {} bytes queued",
+            if r.paused { "paused" } else { "on" },
+            if r.paused && r.held { " (a write waits)" } else { "" },
+            PausedFor(paused_ms),
+            if r.xoff_sent { "the far end held off (XOFF sent)" } else { "the far end free" },
+            r.queued
+        );
+        event(
+            "flow",
+            name,
+            pid,
+            format_args!(
+                r#","xoff_received":{},"xon_received":{},"xoff_sent":{},"xon_sent":{},"set_xoff":{},"set_xon":{},"paused":{},"held_off":{},"paused_ms":{},"queued":{}"#,
+                f.xoff_received,
+                f.xon_received,
+                f.xoff_sent,
+                f.xon_sent,
+                f.set_xoff,
+                f.set_xon,
+                r.paused,
+                r.xoff_sent,
+                paused_ms.unwrap_or(0),
+                r.queued
+            ),
+        );
+    }
+}
+
+/// ", the last pause N ms" for a pause that ended, or nothing.
+struct PausedFor(Option<u64>);
+
+impl fmt::Display for PausedFor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(ms) => write!(f, " (it was paused for {ms} ms)"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -2179,25 +2535,77 @@ pub fn watch(file: &File, waiters: KArc<crate::unix::Waiters>) {
     }
 }
 
+/// termios' flow control (`lx::serial`): CRTSCTS, IXON and IXOFF with
+/// VSTART and VSTOP.
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxFlow {
+    pub rtscts: bool,
+    pub ixon: bool,
+    pub ixoff: bool,
+    pub start: u8,
+    pub stop: u8,
+}
+
 /// termios' flow control as the port's handflow (`lx::serial`): DTR on
 /// while open, RTS on (or, with CRTSCTS, RTS and CTS a handshake), no
-/// DSR or DCD handshake, no XON/XOFF, no character replaced (the line
-/// discipline does what termios asks of the bytes).
-pub fn set_linux_flow(file: &File, rtscts: bool) -> Result<(), NtStatus> {
+/// DSR or DCD handshake, IXON as AUTO_TRANSMIT and IXOFF as AUTO_RECEIVE
+/// (sending on after an XOFF sent, as Linux does) with VSTART and VSTOP
+/// as XonChar and XoffChar, no character replaced (the line discipline
+/// does what termios asks of the bytes). STATUS_INVALID_PARAMETER for
+/// VSTART equal to VSTOP (the rest is set).
+pub fn set_linux_flow(file: &File, flow: LinuxFlow) -> Result<(), NtStatus> {
     let now = control(file, IOCTL_SERIAL_GET_HANDFLOW, &[], 16)?;
     let b = now.bytes();
     let (mut control_bits, mut replace) = (u32_at(b, 0), u32_at(b, 4));
     control_bits &= !(DTR_MASK | CTS_HANDSHAKE | DSR_HANDSHAKE | DCD_HANDSHAKE | DSR_SENSITIVITY);
     control_bits &= !ERROR_ABORT;
-    control_bits |= DTR_CONTROL | if rtscts { CTS_HANDSHAKE } else { 0 };
-    replace &=
-        !(RTS_MASK | AUTO_TRANSMIT | AUTO_RECEIVE | ERROR_CHAR | NULL_STRIPPING | BREAK_CHAR);
-    replace |= if rtscts { RTS_HANDSHAKE } else { RTS_CONTROL };
+    control_bits |= DTR_CONTROL | if flow.rtscts { CTS_HANDSHAKE } else { 0 };
+    replace &= !(RTS_MASK
+        | AUTO_TRANSMIT
+        | AUTO_RECEIVE
+        | ERROR_CHAR
+        | NULL_STRIPPING
+        | BREAK_CHAR
+        | XOFF_CONTINUE);
+    replace |= if flow.rtscts { RTS_HANDSHAKE } else { RTS_CONTROL };
+    let chars_ok = flow.start != flow.stop;
+    if chars_ok {
+        let now = control(file, IOCTL_SERIAL_GET_CHARS, &[], 6)?;
+        let mut chars = [0u8; 6];
+        chars.copy_from_slice(&now.bytes()[..6]);
+        chars[4] = flow.start;
+        chars[5] = flow.stop;
+        control(file, IOCTL_SERIAL_SET_CHARS, &chars, 0)?;
+        if flow.ixon {
+            replace |= AUTO_TRANSMIT;
+        }
+        if flow.ixoff {
+            replace |= AUTO_RECEIVE | XOFF_CONTINUE;
+        }
+    }
     let mut set = [0u8; 16];
     set[..4].copy_from_slice(&control_bits.to_le_bytes());
     set[4..8].copy_from_slice(&replace.to_le_bytes());
     set[8..].copy_from_slice(&b[8..16]);
-    control(file, IOCTL_SERIAL_SET_HANDFLOW, &set, 0).map(|_| ())
+    control(file, IOCTL_SERIAL_SET_HANDFLOW, &set, 0)?;
+    if !chars_ok && (flow.ixon || flow.ixoff) {
+        return Err(NtStatus::INVALID_PARAMETER);
+    }
+    Ok(())
+}
+
+/// Sends `c` (an XON or XOFF: tcflow's TCION and TCIOFF) at once, ahead
+/// of what is being written and whatever holds it.
+pub fn send_flow_char(file: &File, c: u8) -> Result<(), NtStatus> {
+    let mut ports = PORTS.lock();
+    let port = ports.get_mut(file.port).ok_or(NtStatus::NO_SUCH_DEVICE)?;
+    port.present()?;
+    port.flow_out = Some(c);
+    port.send_flow();
+    port.dirty = true;
+    drop(ports);
+    kick();
+    Ok(())
 }
 
 /// Logs and reports what a Linux descriptor asked of port `index` (an
@@ -2285,7 +2693,14 @@ fn write_synchronous(file: &File, len: usize, fetch: &mut Fetch<'_>) -> (NtStatu
             } else {
                 waiter.arm();
                 port.lines_now();
-                let room = if port.hold() == 0 { port.t().room() } else { Ok(0) };
+                // An XON or XOFF waiting goes first, whatever holds the
+                // write's bytes.
+                port.send_flow();
+                let room = if port.hold() == 0 && port.flow_out.is_none() {
+                    port.t().room()
+                } else {
+                    Ok(0)
+                };
                 match room.and_then(|room| {
                     let end = have.min(off + room);
                     if room == 0 { Ok(0) } else { port.t().send(&chunk[off..end]) }
@@ -2652,17 +3067,20 @@ fn control_answer(
             {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
-            if flow.replace & (AUTO_TRANSMIT | AUTO_RECEIVE) != 0 {
-                let row = ("serial", "XON/XOFF flow control (not done)", u64::from(flow.replace));
-                after.ledger[0] = Some(row);
-            }
             if flow.replace & RTS_MASK == TRANSMIT_TOGGLE {
                 let row =
                     ("serial", "RTS toggled while sending (not done)", u64::from(flow.replace));
                 after.ledger[1] = Some(row);
             }
+            // Output XON/XOFF turned off: a pause it made ends with it.
+            if flow.replace & AUTO_TRANSMIT == 0 && port.flow.replace & AUTO_TRANSMIT != 0 {
+                port.paused = None;
+                port.wake_all();
+            }
             port.flow = flow;
             port.apply_flow_lines()?;
+            // Input XON/XOFF as the new limits (or its end) say now.
+            port.receive_flow();
             Answer::none()
         }
         IOCTL_SERIAL_GET_HANDFLOW => {
@@ -2791,11 +3209,14 @@ fn control_answer(
                 port.rx_gen = port.rx_gen.wrapping_add(1);
             }
             let (rx, tx) = (flags & PURGE_RXCLEAR != 0, flags & PURGE_TXCLEAR != 0);
-            if rx {
-                port.rx.clear();
-            }
             if rx || tx {
                 port.t().purge(rx, tx)?;
+            }
+            if rx {
+                port.rx.clear();
+                // Room again: a far end held off is let go (XON, or its
+                // handshake line raised).
+                port.receive_flow();
             }
             port.wake_all();
             after.purge = Some(flags);
@@ -2811,6 +3232,12 @@ fn control_answer(
             }
             port.tx_busy = true;
             port.stats.sent = port.stats.sent.wrapping_add(1);
+            Answer::none()
+        }
+        // EscapeCommFunction's SETXOFF and SETXON: sending acts as if an
+        // XOFF (an XON) had been received.
+        IOCTL_SERIAL_SET_XOFF | IOCTL_SERIAL_SET_XON => {
+            port.set_paused(code == IOCTL_SERIAL_SET_XOFF);
             Answer::none()
         }
         IOCTL_SERIAL_RESET_DEVICE | IOCTL_SERIAL_CLEAR_STATS => {
@@ -2838,11 +3265,7 @@ fn control_answer(
         IOCTL_SERIAL_CONFIG_SIZE => Answer::u32(0),
         _ => {
             after.ledger[0] = Some(("NtDeviceIoControlFile", "serial", u64::from(code)));
-            return Err(if matches!(code, IOCTL_SERIAL_SET_XOFF | IOCTL_SERIAL_SET_XON) {
-                NtStatus::NOT_SUPPORTED
-            } else {
-                NtStatus::INVALID_DEVICE_REQUEST
-            });
+            return Err(NtStatus::INVALID_DEVICE_REQUEST);
         }
     };
     Ok(answer)
@@ -2851,7 +3274,7 @@ fn control_answer(
 /// SERIAL_COMMPROP (GetCommProperties' COMMPROP): an RS-232 port whose
 /// rates are the 16550's (any whose divisor comes within 1%: user
 /// rates), 5 to 8 data bits, every parity and stop setting, the
-/// handshakes and both kinds of timeout. Not XON/XOFF, not done.
+/// handshakes (XON/XOFF included) and both kinds of timeout.
 fn properties(rx_queue: u32, data_bits: u16, stop_parity: u16) -> [u8; 64] {
     const BAUDS: u32 = 0x0002_7fff | 0x1000_0000; // 75 to 115200 (not 128K, 56K), SERIAL_BAUD_USER
     let mut b = [0u8; 64];
@@ -2864,9 +3287,9 @@ fn properties(rx_queue: u32, data_bits: u16, stop_parity: u16) -> [u8; 64] {
         (16, 0),           // MaxRxQueue: no limit
         (20, 0x1000_0000), // MaxBaud: BAUD_USER
         (24, 1),           // ProvSubType: SERIAL_SP_RS232
-        // ProvCapabilities: DTR/DSR, RTS/CTS, CD, parity check, total
-        // and interval timeouts, special characters.
-        (28, 0x01 | 0x02 | 0x04 | 0x08 | 0x40 | 0x80 | 0x100),
+        // ProvCapabilities: DTR/DSR, RTS/CTS, CD, parity check,
+        // XON/XOFF, total and interval timeouts, special characters.
+        (28, 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x80 | 0x100),
         (32, 0x7f), // SettableParams: everything
         (36, BAUDS),
         (44, 0),        // CurrentTxQueue
@@ -2978,6 +3401,16 @@ impl fmt::Display for Summary {
             } else if p.owner.is_some() {
                 f.write_str(", polled every millisecond")?;
             }
+            if let Some(at) = p.paused {
+                let ms = ticks_to_ms(platform::ticks().saturating_sub(at));
+                write!(f, ", sending paused by XOFF for {ms} ms")?;
+            }
+            if p.xoff_sent {
+                f.write_str(", the far end held off (XOFF sent)")?;
+            }
+            if let Some(c) = p.flow_out {
+                write!(f, ", {c:#04x} waiting to be sent")?;
+            }
             write!(f, ", {} pending", p.pending.len())?;
             for (i, q) in p.pending.iter().enumerate() {
                 f.write_str(if i == 0 { " (" } else { ", " })?;
@@ -3038,7 +3471,7 @@ mod tests {
         };
         let s = Settings { baud: 115_200, line: LineControl::DEFAULT, flow };
         let text = Describe(s, uart::MCR_DTR).to_string();
-        assert_eq!(text, "115200 baud 8N1, DTR on, RTS off, flow CTS XON/XOFF (not done)");
+        assert_eq!(text, "115200 baud 8N1, DTR on, RTS off, flow CTS XON/XOFF-out");
         assert_eq!(Describe(s, 0).to_string_note().to_string(), Describe(s, 0).to_string());
     }
 

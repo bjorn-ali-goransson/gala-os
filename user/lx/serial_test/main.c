@@ -5,7 +5,8 @@
  * raw mode (cfmakeraw's flags), VMIN and VTIME, canonical mode, the data
  * bits, parity and stop bits, CRTSCTS, the modem lines (TIOCMGET,
  * TIOCMSET, TIOCMBIS, TIOCMBIC), TCFLSH, FIONREAD/TIOCINQ, TIOCOUTQ,
- * TIOCSBRK and TIOCCBRK, tcdrain (TCSBRK with an argument), poll(2) and
+ * TIOCSBRK and TIOCCBRK, tcdrain (TCSBRK with an argument), IXON and
+ * IXOFF with tcflow (TCXONC), poll(2) and
  * select(2) readiness, O_NONBLOCK, and the settings kept from one open
  * to the next.
  *
@@ -43,9 +44,15 @@
 #define TIOCINQ FIONREAD
 #define TIOCSBRK 0x5427
 #define TIOCCBRK 0x5428
+#define TCXONC 0x540A
 #define TIOCGPTN 0x80045430
 #define TCGETS2 0x802c542a
 #define TCSETS2 0x402c542b
+
+#define TCOOFF 0
+#define TCOON 1
+#define TCIOFF 2
+#define TCION 3
 
 #define TIOCM_DTR 0x002
 #define TIOCM_RTS 0x004
@@ -71,6 +78,7 @@ struct kterm2 {
 #define IGNCR_ 0000200
 #define ICRNL_ 0000400
 #define IXON_ 0002000
+#define IXOFF_ 0010000
 #define OPOST_ 0000001
 #define CBAUD_ 0010017
 #define BOTHER_ 0010000
@@ -363,6 +371,33 @@ int main(int argc, char **argv)
 	say_bool("  TCGETS has B57600", (back.cflag & CBAUD_) == B57600_);
 	say_answer("write(\"bother\\n\")", "bother\n");
 	say_ret("TCSETSW(back to 115200)", sys3(SYS_ioctl, fd, TCSETSW, &t));
+
+	say_text("-- XON/XOFF");
+	/* The peer answers "@xoff" with an XOFF before the line and "@xon"
+	 * with an XOFF and an XON inside it: under IXON both are the
+	 * output's start and stop, not input (termios(3)), and output
+	 * stopped by the XOFF goes on after tcflow(TCOON). It answers
+	 * "@flow" with the XOFF and XON it was sent since its last answer. */
+	struct kterm x = t;
+	x.iflag |= IXON_;
+	say_ret("TCSETSW(IXON)", sys3(SYS_ioctl, fd, TCSETSW, &x));
+	get(&back);
+	say_bool("  TCGETS has IXON", (back.iflag & IXON_) != 0);
+	say_answer("write(\"@xoff\\n\")", "@xoff\n");
+	say_ret("TCXONC(TCOON)", sys3(SYS_ioctl, fd, TCXONC, TCOON));
+	say_answer("write(\"after\\n\")", "after\n");
+	say_answer("write(\"@xon\\n\")", "@xon\n");
+	say_answer("write(\"still\\n\")", "still\n");
+	say_ret("TCXONC(TCOOFF)", sys3(SYS_ioctl, fd, TCXONC, TCOOFF));
+	say_ret("TCXONC(TCOON)", sys3(SYS_ioctl, fd, TCXONC, TCOON));
+	say_ret("TCXONC(TCIOFF)", sys3(SYS_ioctl, fd, TCXONC, TCIOFF));
+	say_ret("TCXONC(TCION)", sys3(SYS_ioctl, fd, TCXONC, TCION));
+	say_answer("write(\"@flow\\n\")", "@flow\n");
+	say_ret("TCXONC(4) (no such action)", sys3(SYS_ioctl, fd, TCXONC, 4));
+	x.iflag |= IXOFF_;
+	say_ret("TCSETSW(IXON|IXOFF)", sys3(SYS_ioctl, fd, TCSETSW, &x));
+	say_answer("write(\"both\\n\")", "both\n");
+	say_ret("TCSETSW(back to raw)", sys3(SYS_ioctl, fd, TCSETSW, &t));
 
 	say_text("-- break and drain");
 	say_ret("TIOCSBRK", sys3(SYS_ioctl, fd, TIOCSBRK, 0));
