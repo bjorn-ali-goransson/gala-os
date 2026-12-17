@@ -928,7 +928,14 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   "The taskbar's network icon") drives the same adapter from a command
   line: `gala wifi connect gala-wpa3 --password-stdin` reads the
   pass-phrase from standard input (`--password` works too, with a
-  warning). On a scenario with a screen and `wlan=sim` the kernel
+  warning), and `gala wifi connect gala-open --trial 2 --endpoint
+  10.0.2.2` is a trial that rolls back to the network before (gala-open
+  is isolated; `wifi_trial`). The networks are joined over a simulated
+  air (ARCHITECTURE "The simulated air"): the `wlan: mlme:` and `wlan:
+  ap` lines show each join's frames, and a connect's outcome reaches
+  the notifications as far ahead as the join took on the air's virtual
+  clock (milliseconds; a wrong WPA2 pass-phrase about 400 ms, the AP's
+  resends of message 1). On a scenario with a screen and `wlan=sim` the kernel
   starts `gala wifi agent` and the taskbar shows the network icon
   (`wifi_ui` clicks it and types into its flyout); a BIOS boot has no
   shell and so neither (`wifi_cli`). Pitfall: the agent is one more

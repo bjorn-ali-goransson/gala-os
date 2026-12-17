@@ -11909,14 +11909,14 @@ SOCKET values are the endpoint handles.
 
 ### Wireless interfaces and wlanapi
 
-ROADMAP WF layer 2: what a Windows program sees of Wi-Fi, before there
-is a radio. Windows' wlanapi.dll is a client of the WLAN service
+ROADMAP WF layers 2 and 3: what a Windows program sees of Wi-Fi, before
+there is a card, over a simulated radio. Windows' wlanapi.dll is a client of the WLAN service
 (wlansvc) over an RPC interface that is not documented; gala's
 (`user/wlanapi`) is a client of a device of the kernel's,
 `\Device\GalaWlan` (`kernel/src/nt/wlan/`), which plays the service.
 The device is gala's own, as `\Device\SharedGpuResource` is: no Windows
-program opens it, only gala's DLL, with fourteen METHOD_BUFFERED requests
-in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x80d):
+program opens it, only gala's DLL, with sixteen METHOD_BUFFERED requests
+in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x80f):
 
 | Request | Input | Answer |
 |---|---|---|
@@ -11934,6 +11934,8 @@ in FILE_DEVICE_NETWORK's vendor range (functions 0x800 to 0x80d):
 | SET_PROFILE | GUID, flags, overwrite, XML | a Win32 error and a reason code |
 | DELETE_PROFILE | GUID, name | - |
 | SET_PROFILE_LIST | GUID, count, the names | - |
+| TRIAL | GUID, seconds, endpoint (IPv4, 0.0.0.0 the gateway), the profile's name (count, UTF-16) | a Win32 error (ERROR_INVALID_STATE while a trial is under way) |
+| TRIAL_STATUS | GUID | 32 bytes: state, id, seconds, ms since it began, probes, the join's reason, endpoint, whether there was a profile to go back to |
 
 The answers are wlanapi.h's structures themselves: none holds a pointer,
 so one layout serves a 32-bit caller and a 64-bit one, and the DLL only
@@ -11963,9 +11965,11 @@ come, else sleeps on the session's event until the earliest due tick or
 a change; a registration for no source drops the queue and lets WAIT go
 with STATUS_CANCELLED. So WLAN_NOTIFICATION_SOURCE_NONE and
 WlanCloseHandle end the thread and wait for it, and no callback runs
-after either returns, as Microsoft documents. A scan (SCAN) queues
-wlan_notification_acm_scan_complete for every session registered for
-ACM, due `SCAN_MS` (250 ms) later: the radio's dwell, which on the
+after either returns, as Microsoft documents. A scan (SCAN) runs over the simulated air (each access point's Beacon
+and its Probe Response to the station's wildcard Probe Request; "The
+simulated air"), keeps what was heard as the interface's BSS list, and
+queues wlan_notification_acm_scan_complete for every session registered
+for ACM, due `SCAN_MS` (250 ms) later: the radio's dwell, which on the
 measured laptop was about 6.4 s and in a simulation is only there so the
 notification arrives the way a real one does, on its own thread after
 WlanScan has returned.
@@ -11980,15 +11984,19 @@ an Intel adapter on WPA2-PSK; none of its names are in the script):
 | Phys | five: 802.11a (OFDM), b (HR-DSSS), g (ERP), n (HT), ac (VHT), each radio on in software and hardware |
 | Settings | autoconf and background scan on, BSS type any, operation mode extensible station, each set by user |
 | Connection | "gala-wpa2", profile "gala-wpa2", auto mode (autoconfig connects it when the store is loaded), HT phy (index 3), RSNA-PSK with CCMP, 144.4 Mb/s |
-| In range | "gala-wpa2" 2.4 GHz channel 6, -55 dBm, pass-phrase `gala-wpa2-passphrase`; "gala-wpa3" 5 GHz channel 36, WPA3-SAE (MFP required), -67 dBm, pass-phrase `gala-wpa3-passphrase`; "gala-open" channel 11, open, -74 dBm |
+| In range | "gala-wpa2" 2.4 GHz channel 6, -55 dBm, pass-phrase `gala-wpa2-passphrase`, gateway 192.168.2.1 with an uplink; "gala-wpa3" 5 GHz channel 36, WPA3-SAE (MFP required), -67 dBm, pass-phrase `gala-wpa3-passphrase`, gateway 192.168.3.1 with an uplink; "gala-open" channel 11, open, -74 dBm, gateway 192.168.4.1, isolated (a guest network that reaches nothing beyond its gateway) |
+| Station | MAC 02:67:61:6c:61:10; its address on a network the gateway's /24 .100 (DHCP over the air is not simulated) |
 | Profiles | "gala-wpa2" (WPA2PSK/AES, its pass-phrase, connection mode auto), an all-user profile stored on a fresh machine |
 
 The values follow Microsoft's definitions: the link and signal quality
 are 0 at -100 dBm and 100 at -50 dBm, linear between; the BSS list's
 frequencies are in kHz, its rate sets in 500 kb/s with 0x8000 on a
 basic rate, and each entry's IEs (SSID, Supported Rates, DS Parameter
-Set, and the RSN element of a secured network) come after all the
-entries, ulIeOffset counted from the entry's own start. The available
+Set, and the RSN element of a secured network: what the last scan heard
+in the AP's Probe Response, with its Beacon Interval and Capability
+Information) come after all the entries, ulIeOffset counted from the
+entry's own start. A network the last scan did not hear is in neither
+list. The available
 network list has each network with a saved profile once per profile
 (its name, WLAN_AVAILABLE_NETWORK_HAS_PROFILE, and CONNECTED on the
 connected one), then every network once more with no profile and neither
@@ -12013,38 +12021,105 @@ adapter cannot do); the discovery modes are a ledger row and
 ERROR_NOT_SUPPORTED in the DLL, _auto and _invalid
 ERROR_INVALID_PARAMETER. A BSS type other than infrastructure or any,
 or an SSID other than the profile's, is ERROR_INVALID_PARAMETER. The
-access point is the BSS in range with the profile's SSID and
-authentication (and, given desired BSSIDs, one of them); its check of
-the key decides the outcome before the call returns, and the
-notifications are queued in Microsoft's documented order:
-connection_start now, then at `CONNECT_MS` (100 ms) either
-connection_complete with WLAN_REASON_CODE_SUCCESS or
-connection_attempt_fail and connection_complete with the reason (no
-network: NETWORK_NOT_AVAILABLE; a wrong key: MSMSEC_PSK_MISMATCH_SUSPECTED;
-no key for a secured network: MSMSEC_UI_REQUEST_FAILURE). Each carries
+access point is the strongest BSS the last scan heard with the
+profile's SSID and authentication (and, given desired BSSIDs, one of
+them). The station joins it over the simulated air before the call
+returns (`start_attempt`; outside the locks, the profile's key opened
+into a `wpa::mlme::Credential`), and the notifications are queued in
+Microsoft's documented order: connection_start now, then, as far ahead
+as the exchange took on the air's virtual clock (a successful WPA2 join
+is a few milliseconds of frames; a wrong pass-phrase the AP's four
+resends of message 1 100 ms apart), either connection_complete with
+WLAN_REASON_CODE_SUCCESS or connection_attempt_fail and
+connection_complete with the reason. The reasons (wlanapi.h's values;
+which one Windows gives for each failure is not measured, the mapping
+is from the codes' documented names, `failure_reason`):
+
+| What failed | WLAN_REASON_CODE |
+|---|---|
+| no network in range | NETWORK_NOT_AVAILABLE (0x2800b) |
+| a secured profile with no key | MSMSEC_UI_REQUEST_FAILURE (0x48001) |
+| a key that is no pass-phrase or PSK | MSMSEC_KEY_FORMAT (0x48012) |
+| the network's RSNE asks for what the MLME cannot do | UNSUPPORTED_SECURITY_SET (0x30002) |
+| no Authentication, Association or SAE answer after the retries | ASSOCIATION_TIMEOUT (0x38003) |
+| authentication or association refused, a deauthentication during the join, MFP that cannot be agreed | ASSOCIATION_FAILURE (0x38002) |
+| SAE's confirm does not verify (a wrong password) | MSMSEC_PSK_MISMATCH_SUSPECTED (0x48014) |
+| SAE refused otherwise | PRE_SECURITY_FAILURE (0x38004) |
+| no message 1 of the 4-way handshake | MSMSEC_KEY_START_TIMEOUT (0x48004) |
+| message 2 not answered (the AP could not verify its MIC: a wrong pass-phrase) | MSMSEC_PSK_MISMATCH_SUSPECTED (0x48014) |
+| message 3's RSNE not the Beacon's; its second RSNE unusable; no GTK | MSMSEC_PR_IE_MATCHING (0x48009); MSMSEC_SEC_IE_MATCHING (0x4800a); MSMSEC_M3_MISSING_GRP_KEY (0x48008) |
+| message 3 refused otherwise | SECURITY_FAILURE (0x38006) |
+
+Each failure is a `wifi: association with "<ssid>" (<bssid>) failed:
+<the MLME's reason> (reason <code>: <what it means>)` line and an
+`assoc_failed` event (`events=net`). Each carries
 WLAN_CONNECTION_NOTIFICATION_DATA: the mode, the profile's name, the
 SSID, the BSS type, security, the reason. While connecting the
 interface is associating and has no connection; a failed attempt leaves
-it disconnected. A connect over a connection or an attempt ends it
-first: a pending attempt's notes are taken back from every queue
+it disconnected. The join is computed before the interface's previous
+connection is ended (the simulated APs are independent), then the
+connect over a connection or an attempt ends it: a pending attempt's notes are taken back from every queue
 (`Queue::cancel`) and it completes with USER_CANCELLED; a connection
 sends disconnecting then disconnected. DISCONNECT does the same (none is
 no error), and deleting the profile a connection was made with ends it
 with PROFILE_CHANGED_OR_DELETED.
 
-**The supplicant is not run here.** The simulated access point checks
-the key itself: the pass-phrase (or a 64-hex-digit PSK, against the
-script's PSK) compared in constant time. Running `kernel/wpa`'s 4-way
-handshake against a scripted authenticator in the kernel is not cheap:
-its hashes and AES are RustCrypto's, which pick AES-NI, SHA-NI and AVX2
-at run time, and the kernel never touches vector registers (a caller's
-are live during a system call, WORKFLOW "Vector state"); forcing the
-software paths is a `cfg` flag for every kernel target, not a feature.
-Where the supplicant runs (the kernel with those flags, or a user-mode
-service the device hands EAPOL frames to) is layer 3's decision; the
-seam is `Bss::check_key`, and the script's PSKs are checked against
-`kernel/wpa`'s PBKDF2 by a host test, so the handshake will find the
-same keys.
+**The simulated air** (`wlan/air.rs`, WF layer 3). The adapter is a
+radio: its station is `wpa::mlme::Station` and each scripted network a
+`wpa::ap::Ap` holding the network's pass-phrase ("The WPA2 supplicant"
+for both), and between them go real 802.11 frames through a FIFO with
+a virtual clock of its own, which jumps to the next deadline when
+nothing is in flight, so a retransmission timeout costs no real time
+and every exchange is deterministic. A join builds a fresh station and
+a fresh AP, runs SAE or open-system authentication, association and
+the 4-way handshake, and on success keeps both ends with their keys
+(`air::Assoc`) in the connection; nothing in a join holds a lock
+(PBKDF2 and SAE's P-256 arithmetic run on the caller's thread), and the
+state lock is taken only to install the outcome. Operations on an
+installed association are a few CCMP frames and are done under the
+lock: leaving (a Deauthentication, reason 3, protected under MFP, on
+every disconnect, replacement and deleted profile) and a probe. Behind
+each AP is its network: a gateway (`Bss::gateway`) that answers ICMP
+echo requests (RFC 792 in RFC 791) for itself and, on a network with an
+uplink, for any address beyond the network's /24; an isolated network's
+gateway answers only for itself. That is all the network there is:
+no DHCP, ARP or other station on the air. Every step is a `wlan:
+mlme:` or `wlan: ap` line (OBSERVABILITY "Wireless").
+
+The kernel's targets have no vector registers (WORKFLOW "Vector
+state"), and RustCrypto's SHA-1, SHA-2 and AES carry x86 backends
+(SHA-NI, SSE, AES-NI) that cannot even be compiled without SSE: for
+`x86_64-unknown-none` the hashes are built with their `force-soft`
+feature (kernel/Cargo.toml, target-specific, so the host and user
+builds keep theirs) and AES with `--cfg aes_force_soft`
+(.cargo/config.toml), leaving the portable code only. On
+`aarch64-unknown-none-softfloat` their ARMv8 backends are not built
+without their own `asm`/`aes_armv8` opt-ins. gala-um's hosted kernel
+and the web build keep the crates' defaults (their platforms save a
+program's vector state themselves). The script's PSKs are checked
+against `kernel/wpa`'s PBKDF2 by a host test.
+
+**Trial connections** (IOCTL_TRIAL; `gala wifi connect --trial`,
+ROADMAP WF "Changing the network from afar"). A change of network made
+over that network cuts the session that made it, so it can be a trial,
+which the kernel carries out by itself and which does not depend on the
+caller staying alive: TRIAL records the trial (the saved profile, the
+seconds, the endpoint, and the profile connected now, a temporary
+profile counting as none) and starts a kernel thread (`wlan-trial`)
+that connects the profile as CONNECT does and waits for its end, then
+sends an ICMP echo request to the endpoint (by default the network's
+gateway) over the association every 250 ms (`TRIAL_PROBE_MS`) until one
+is answered or the deadline, counted from the trial's start, passes.
+Answered: the trial is kept. Not answered, or the join failed: the
+previous profile is connected again (or, with none, the interface
+disconnected) and the trial is rolled back (state 3), or rolled back
+with the previous profile not connecting again (state 4). One trial at
+a time (another is ERROR_INVALID_STATE); the deadline is 1 to 600 s;
+TRIAL_STATUS answers the last one's state, which `gala wifi` polls.
+"Reachable" is, for now, an echo reply carried by the simulated air;
+on a real card it is the IP stack's. Each step is a `wifi: trial <n>:`
+line and a `trial` event; a pending trial is in the state dump and
+refuses a kernel handover (as an open session does).
 
 **Profiles.** A profile is the WLANProfile schema's XML, parsed by the
 kernel's own small UTF-16 XML reader (`wlan/xml.rs`: elements, text,
@@ -12092,15 +12167,16 @@ own descriptor, SYSTEM and Administrators only. With `persist` the
 registry is on C:, so profiles (and the machine key) survive a reboot
 (`wlan_persist`); the first open of the device after boot loads them,
 or, on a fresh machine (no interface key), stores the adapter's
-scripted ones. Then autoconfig connects the first profile in auto mode
-whose network is in range and takes its key.
+scripted ones. Then, after a first scan over the air, autoconfig
+joins the first profile in auto mode whose network was heard and that
+joins (each tried over the air in turn).
 
 Its users in gala itself are `gala wifi` and the taskbar's network icon
 and flyout, through this same DLL ("The taskbar's network icon").
 
-What WF's layer 3 (the MLME) and layer 4 (a card's driver) add is an
-`Adapter` whose records come from a radio rather than a script; the
-device, the DLL and the sessions stay. Left: the discovery connection
+What WF's layer 4 (a card's driver) adds is a radio under the same
+MLME in place of the simulated air's APs; the device, the DLL, the
+sessions and the station stay. Left: the discovery connection
 modes, per-user profiles' own store, an all-user profile's own security
 descriptor (strAllUserProfileSecurity is recorded, the store's
 descriptor kept), 802.1X profiles, WlanSetInterface and the
@@ -12112,11 +12188,13 @@ exported is a stub that records itself
 
 ### The WPA2 supplicant (`kernel/wpa`)
 
-ROADMAP WF layer 3's first part: the supplicant's side of WPA2-PSK as a
-crate of its own, `kernel/wpa`, as `afd_abi` and `wl_abi` are: `no_std`,
-no allocation, no `unsafe` (`forbid`), host-tested (`cargo test -p
-wpa`, part of `cargo xtask test`) and built for `x86_64-unknown-none` in
-CI, so the kernel or a user-mode service can take it. Written from IEEE
+ROADMAP WF layer 3: the supplicant's side of WPA2-PSK and SAE, the
+station's MLME and a small access point, as a crate of their own,
+`kernel/wpa`, as `afd_abi` and `wl_abi` are: `no_std`, no allocation,
+no `unsafe` (`forbid`), host-tested (`cargo test -p wpa`, part of
+`cargo xtask test`), linked by the kernel (the simulated air, "Wireless
+interfaces and wlanapi"; the hashes and AES built with their software
+backends only on the kernel's targets, as that section says). Written from IEEE
 802.11-2020 and the RFCs only (CLEAN_ROOM.md); SHA-1, SHA-256, HMAC and
 the AES block function are the RustCrypto crates bcrypt.dll links, P-256's
 field and group arithmetic the `p256` crate bcrypt.dll and schannel.dll
@@ -12282,6 +12360,78 @@ crate's own.
   `MAX_SYNC` (5). The PMK then runs the 4-way handshake under
   `Akm::Sae` (00-0F-AC:8: KDF-SHA256-384 for the PTK, an AES-128-CMAC
   MIC, Key Descriptor Version 0).
+- `frame`: 802.11's MAC frames (9.2 to 9.4) parsed and written without
+  allocation (`Writer` over a caller's buffer of `MAX_MPDU`): the MAC
+  header (Frame Control's fields, Address 4 only with To DS and From
+  DS, QoS Control in a QoS data frame, the HT Control a set Order bit
+  adds), the bodies of Beacon and Probe Response (timestamp, Beacon
+  Interval, Capability Information, elements), Probe Request,
+  Authentication (algorithm, transaction, status, then the algorithm's
+  fields), Association Request and Response, Deauthentication and
+  Disassociation (the reason code), the SA Query Action frame
+  (category 8, request or response, a 2-octet transaction identifier);
+  the elements walked one by one, an element running past the body
+  being the end of a malformed frame; the RSNE read into its fields
+  with 9.4.2.24.1's defaults for those left off; LLC/SNAP data bodies
+  (EAPOL 0x888E, IPv4 0x0800). The status codes (9.4.1.9) and reason
+  codes (9.4.1.7) used have names and texts for the log.
+- `link`: a CCMP-128 key in use on a link (`CcmpKey`: the TK, its Key
+  ID, the next transmit PN, the receive replay counters), protecting
+  and unprotecting whole frames; the TK wiped on drop.
+- `mlme`: the station (`Station`, sans-IO: frames in through
+  `receive`, time through `tick` in milliseconds of the caller's
+  clock, everything out through an `Out`: frames, `Event`s, random
+  octets). Scanning: a Probe Request (wildcard or an SSID) and each
+  Beacon or Probe Response read into a `Bss` (BSSID, SSID, channel from
+  the DS Parameter Set, capability, interval, the RSNE, the elements as
+  heard, up to 256 octets) whose `security()` is open, PSK, SAE or
+  unsupported. A join (`join(bss, credential)`): Authentication, open
+  system or SAE (12.4.8.6 through `Sae`, the password element by
+  hunting-and-pecking; an AP's status other than success, an
+  anti-clogging token or the H2E commit refuses it with that status
+  code); the Association Request with the station's RSNE (CCMP-128,
+  the AP's AKM, MFPC set and MFPR clear: an AP that requires MFP is
+  served by the capability, `mfp::negotiate` deciding); the
+  Association Response (its status refuses it; the AID kept); the 4-way
+  handshake through `Supplicant` in EAPOL-Key data frames, message 1
+  answered again when the AP resends it; the PTK, GTK and, with MFP,
+  the IGTK installed; then connected. Each wait has a deadline:
+  Authentication and Association tried `RETRIES` (3) times
+  `RESPONSE_MS` (200 ms) apart, SAE retransmitted through
+  `Sae::retransmit`, the handshake begun and finished within
+  `HANDSHAKE_MS` (2 s): message 2 sent and nothing after it is
+  `PskMismatchSuspected`, the AP's verdict on its MIC being the only
+  one a station gets. Connected: data frames both ways under CCMP (an
+  unprotected or replayed one dropped), group rekeys through the group
+  key handshake, Deauthentication and Disassociation sent (protected
+  under MFP) and taken with their reason codes. Once MFP is in use an
+  individually addressed robust management frame is taken only under
+  CCMP and a group-addressed one only with a valid MMIE under the IGTK
+  (`bip::verify_checked`); any other is dropped and counted
+  (`Dropped`). An unprotected Deauthentication or Disassociation from
+  the AP starts the SA Query procedure (11.13): a protected SA Query
+  Request, whose protected Response within `SA_QUERY_MS` (1 s) keeps
+  the association; without one the station takes the association as
+  gone. The station answers the AP's SA Query Requests. Every way a
+  join ends other than connected is a `Failure` with `reason()`.
+- `ap`: a small access point (`Ap`, sans-IO like the station, `ApOut`):
+  Beacons and Probe Responses with SSID, Supported Rates, DS Parameter
+  Set and the RSNE (CCMP-128, AKM PSK, or SAE with MFPC and MFPR);
+  open-system authentication, or SAE as the AP with the crate's own
+  `Sae` (on the peer's commit, its own commit and confirm; then the
+  peer's confirm checked); an Association Request's RSNE checked
+  (status 40 to 43 for an element, a group or pairwise cipher or an AKM
+  it cannot serve, 31 for a robust management frame policy violation);
+  the authenticator's 4-way handshake (message 1, message 2's MIC
+  checked, message 3 with its RSNE and the GTK and IGTK wrapped under
+  the KEK, message 4) and group key handshake; message 2 with a bad MIC
+  dropped and message 1 resent `RETRIES` (4) times `RESEND_MS` (100 ms)
+  apart, then the station deauthenticated with reason 15, as 12.7.6.6
+  leaves to the authenticator; CCMP data both ways; deauthentication
+  (protected, or BIP for a group-addressed one, under MFP); SA Query
+  answered. One station at a time (another's authentication is
+  refused with status 17). The PSK is computed at the first
+  association (a scan costs no PBKDF2).
 
 Invariants: nothing panics on a peer's bytes; a refused frame changes
 no state (the local replay counter moves only once a MIC verified and
@@ -12330,10 +12480,12 @@ to keyseed are not there, nor password identifiers sent in the commit,
 though PT takes one), the station's side only, and the transition mode
 (choosing SAE or PSK from the RSNE) is the caller's; PMF is
 BIP-CMAC-128 only (no BIP-CMAC-256, BIP-GMAC-128 or BIP-GMAC-256, so no
-IGTK but 16 octets), with no beacon protection (BIGTK), no SA Query
-procedure and no Operating Channel Validation; dropping an unprotected
-robust management frame once MFP is in use, and choosing CCMP or BIP
-for a frame, is the caller's (there is no MLME yet); action categories
+IGTK but 16 octets), with no beacon protection (BIGTK) and no
+Operating Channel Validation; the MLME has no roaming, Reassociation,
+power save, fragmentation, HT/VHT capabilities or rates beyond the
+basic set, and does not retransmit its own SA Query Request (one
+request, one deadline); the AP serves one station and does not start
+SA Query itself; action categories
 after VHT (21: S1G, CDMG, CMMG, GLK and later) are taken as not
 robust; the GTK and the IGTK are each compared with the last one
 installed only, not one per Key ID; a
@@ -15054,7 +15206,12 @@ profile XML, the message; host tests). Test: `wifi_test` (scenarios
   WLANProfile saved first with WlanSetProfile, then WlanConnect and the
   wait for its connection_complete; a profile it saved for a connection
   that failed is deleted again, as Windows keeps none for a network it
-  could not join), `disconnect` (no error when nothing is connected),
+  could not join; with `--trial <seconds> [--endpoint <ipv4>]`,
+  GalaWlanTrialConnect in place of WlanConnect, then
+  GalaWlanTrialStatus every 250 ms until the kernel's trial ends: a
+  line per unanswered probe and the outcome, exit 0 kept and 4 rolled
+  back, a profile it saved deleted again on a rollback; "Trial
+  connections"), `disconnect` (no error when nothing is connected),
   `forget` (WlanDeleteProfile of the profile named, exactly or the one
   matching without case). The password from `--password-stdin` (the
   first line), `--password` (with a warning that other processes can
@@ -15064,8 +15221,9 @@ profile XML, the message; host tests). Test: `wifi_test` (scenarios
   `error 127 (ERROR_PROC_NOT_FOUND): wlanapi.dll has no <name>`. Exit
   codes: no adapter or no such network or profile 2, usage 1 (a
   secured network with no password, a password of the wrong length, two
-  password options), a failed connection 4 with Microsoft's reason in
-  words.
+  password options, a trial of no seconds or more than 600, an
+  endpoint that is no IPv4 address or without a trial), a failed
+  connection 4 with Microsoft's reason in words.
 - **Observability**: every `gala wifi` action tells the kernel its
   outcome (WifiNote, 19): `wifi: <action>: <outcome> (pid N[, error
   E][, reason 0xR])` and a `net` event `wifi`; the shell logs `desktop:

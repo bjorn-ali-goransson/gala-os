@@ -34,6 +34,7 @@ unsafe extern "system" {
     fn GetStdHandle(which: u32) -> *mut c_void;
     fn ReadFile(h: *mut c_void, buf: *mut u8, len: u32, read: *mut u32, ov: *mut c_void) -> i32;
     fn GetTickCount() -> u32;
+    fn Sleep(ms: u32);
 }
 
 /// GalaDesktopAction's Wi-Fi actions (kernel/src/nt/action.rs).
@@ -44,6 +45,8 @@ const ACTION_WIFI_SECRET: u32 = 20;
 /// How long a connect or disconnect waits for its notification, and a
 /// scan for its end (Microsoft: a scan completes within 4 seconds).
 const CONNECT_WAIT_MS: u32 = 30_000;
+/// How often a trial's state is read.
+const TRIAL_POLL_MS: u32 = 250;
 const SCAN_WAIT_MS: u32 = 10_000;
 
 const WLAN_CONNECTION_MODE_PROFILE: u32 = 0;
@@ -114,6 +117,9 @@ type SetProfile = unsafe extern "system" fn(
 type DeleteProfile =
     unsafe extern "system" fn(usize, *const [u8; 16], *const u16, *mut c_void) -> u32;
 type Free = unsafe extern "system" fn(*mut c_void);
+/// gala's own exports (user/wlanapi): a trial connection and its state.
+type TrialConnect = unsafe extern "system" fn(usize, *const [u8; 16], *const u16, u32, u32) -> u32;
+type TrialStatus = unsafe extern "system" fn(usize, *const [u8; 16], *mut u8) -> u32;
 
 /// WLAN_CONNECTION_PARAMETERS (x64: 40 bytes).
 #[repr(C)]
@@ -787,6 +793,25 @@ fn connect(a: &Args, p: &Parsed) -> u32 {
         Ok(f) => f,
         Err(e) => return fail(EXIT_USAGE, &["wifi: ", &e]),
     };
+    // A trial: its seconds and endpoint.
+    let trial = match p.at("trial").map(|i| super::number(a.get(i))) {
+        None => None,
+        Some(Some(n)) if (1..=wifi::TRIAL_MAX_S).contains(&n) => Some(n as u32),
+        Some(_) => {
+            return fail(
+                EXIT_USAGE,
+                &["wifi: --trial is a number of seconds, 1 to ", &format!("{}", wifi::TRIAL_MAX_S)],
+            );
+        }
+    };
+    let endpoint = match words(a, p, "endpoint") {
+        e if e.is_empty() => [0; 4],
+        e => match wifi::parse_ipv4(&e) {
+            Some(ip) if trial.is_some() => ip,
+            Some(_) => return fail(EXIT_USAGE, &["wifi: --endpoint is for a --trial connect"]),
+            None => return fail(EXIT_USAGE, &["wifi: --endpoint is an IPv4 address: ", &e]),
+        },
+    };
     let s = match open(&action) {
         Ok(s) => s,
         Err(code) => return code,
@@ -858,6 +883,10 @@ fn connect(a: &Args, p: &Parsed) -> u32 {
     if let Err(f) = s.watch() {
         return failed(EXIT_FAILED, &action, &f);
     }
+    if let Some(seconds) = trial {
+        let before = s.connection().map(|c| wifi::ssid_text(&c.ssid));
+        return trial_connect(&s, &action, &ssid, &profile, made, seconds, endpoint, before);
+    }
     let mut read = WRITTEN.load(Ordering::SeqCst);
     if let Err(f) = connect_profile(&s, &profile) {
         if made {
@@ -887,6 +916,106 @@ fn connect(a: &Args, p: &Parsed) -> u32 {
     let text = format!("couldn't connect to {ssid}: {}", wifi::reason_text(reason));
     note(&format!("{action}: {text}"), 0, reason);
     fail(EXIT_FAILED, &["wifi: ", &text])
+}
+
+/// The state of the last trial (GalaWlanTrialStatus).
+fn trial_status(s: &Session, f: TrialStatus) -> Result<wifi::Trial, Failure> {
+    let mut b = [0u8; wifi::TRIAL_STATUS];
+    // SAFETY: our handle, GUID and TRIAL_STATUS bytes.
+    let e = unsafe { f(s.h, s.guid(), b.as_mut_ptr()) };
+    if e != 0 {
+        return Err(failure(e, "GalaWlanTrialStatus"));
+    }
+    Ok(wifi::parse_trial(&b))
+}
+
+/// `gala wifi connect --trial`: the kernel joins `profile`, probes the
+/// endpoint and keeps it or goes back to the network before (whatever
+/// becomes of this process: the trial is the kernel's); this follows
+/// it, a line per probe, and says the outcome. Exit 0 kept, 1 rolled
+/// back.
+#[allow(clippy::too_many_arguments)]
+fn trial_connect(
+    s: &Session,
+    action: &str,
+    ssid: &str,
+    profile: &str,
+    made: bool,
+    seconds: u32,
+    endpoint: [u8; 4],
+    before: Option<String>,
+) -> u32 {
+    let start = match s.api.get("GalaWlanTrialConnect") {
+        // SAFETY: gala's wlanapi's GalaWlanTrialConnect.
+        Ok(f) => unsafe { core::mem::transmute::<*mut c_void, TrialConnect>(f) },
+        Err(f) => return failed(EXIT_FAILED, action, &f),
+    };
+    let status = match s.api.get("GalaWlanTrialStatus") {
+        // SAFETY: gala's wlanapi's GalaWlanTrialStatus.
+        Ok(f) => unsafe { core::mem::transmute::<*mut c_void, TrialStatus>(f) },
+        Err(f) => return failed(EXIT_FAILED, action, &f),
+    };
+    let last = match trial_status(s, status) {
+        Ok(t) => t.id,
+        Err(f) => return failed(EXIT_FAILED, action, &f),
+    };
+    let name = wide_z(profile);
+    // SAFETY: our handle, GUID and NUL-terminated name.
+    let e = unsafe { start(s.h, s.guid(), name.as_ptr(), seconds, u32::from_le_bytes(endpoint)) };
+    if e != 0 {
+        if made {
+            let _ = delete_profile(s, profile);
+        }
+        return failed(EXIT_FAILED, action, &failure(e, "GalaWlanTrialConnect"));
+    }
+    let ep = wifi::endpoint_text(endpoint);
+    let text = format!(
+        "trial: {ssid} for {seconds} s: kept if {ep} answers, else back to {}",
+        before.as_deref().unwrap_or("no network")
+    );
+    out(&format!("{text}\r\n"));
+    note(&format!("{action}: {text}"), 0, 0);
+    // The kernel ends it by its deadline; this waits that long and the
+    // longest a join and a rollback's join may take.
+    let limit = seconds * 1000 + 2 * CONNECT_WAIT_MS;
+    // SAFETY: a plain call.
+    let began = unsafe { GetTickCount() };
+    let mut probes = 0;
+    let t = loop {
+        let t = match trial_status(s, status) {
+            Ok(t) => t,
+            Err(f) => return failed(EXIT_FAILED, action, &f),
+        };
+        if t.id != last {
+            while probes < t.probes {
+                probes += 1;
+                // The last probe of a kept trial is the one answered.
+                if !(t.state == wifi::TRIAL_KEPT && probes == t.probes) {
+                    out(&format!("trial: probe {probes}: no answer from {ep}\r\n"));
+                }
+            }
+            if t.state != wifi::TRIAL_PENDING {
+                break t;
+            }
+        }
+        // SAFETY: a plain call.
+        if unsafe { GetTickCount() }.wrapping_sub(began) > limit {
+            let f = failure(wifi::ERROR_TIMEOUT, "the trial did not end in time");
+            return failed(EXIT_FAILED, action, &f);
+        }
+        // SAFETY: a plain call.
+        unsafe { Sleep(TRIAL_POLL_MS) };
+    };
+    let text = wifi::trial_text(&t, ssid, before.as_deref().filter(|_| t.previous));
+    out(&format!("{text}\r\n"));
+    note(&format!("{action}: trial: {text}"), 0, t.reason);
+    if t.state == wifi::TRIAL_KEPT {
+        return 0;
+    }
+    if made {
+        let _ = delete_profile(s, profile);
+    }
+    fail(EXIT_FAILED, &["wifi: trial: ", &text])
 }
 
 /// WlanSetProfile (all users, overwriting): the error and reason code.

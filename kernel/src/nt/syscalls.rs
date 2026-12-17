@@ -7110,6 +7110,8 @@ fn wlan_control(
         wlan::IOCTL_SET_PROFILE => answer(&wlan::set_profile(file, packet)?),
         wlan::IOCTL_DELETE_PROFILE => wlan::delete_profile(file, packet).map(|()| 0),
         wlan::IOCTL_SET_PROFILE_LIST => wlan::set_profile_list(file, packet).map(|()| 0),
+        wlan::IOCTL_TRIAL => answer(&wlan::trial(file, packet)?),
+        wlan::IOCTL_TRIAL_STATUS => answer(&wlan::trial_status(packet)?),
         _ => {
             super::ledger::record("NtDeviceIoControlFile", "wlan", u64::from(code));
             Err(NtStatus::INVALID_DEVICE_REQUEST)

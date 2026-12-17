@@ -381,7 +381,7 @@ port. Lines that tools and agents rely on:
   `status 0xc0000225 (STATUS_NOT_FOUND: no such interface)`, `...
   (STATUS_NOT_SUPPORTED: no answer to that opcode)`, `...
   (STATUS_INVALID_DEVICE_STATE: not connected)`), `wlan: session N scan
-  {GUID}: B BSSes, scan_complete in 250 ms to K sessions` (`(some queues
+  {GUID}: B BSSes heard, scan_complete in 250 ms to K sessions` (`(some queues
   full: dropped)` when a session's queue was full), `wlan: session N
   available networks|bss list|profiles {GUID}: E entries`, `wlan: session
   N notifications 0xA -> 0xB` (`(its waiter woken)` when its
@@ -398,11 +398,12 @@ port. Lines that tools and agents rely on:
   with `, autoconfig connected` and `wlan: connected to "SSID"
   (autoconfig)` or `, autoconfig found nothing to connect` (`wlan: no
   profile store (status S): profiles kept in memory only` when the
-  registry refused); `wlan: session N connect {GUID}: profile P (saved
-  or temporary) to "SSID"[, ending the connection there was]: connects
-  or fails in 100 ms, reason 0xR (what it means); K sessions told` and
-  the BSS it chose, or `temporary profile refused, error E, reason
-  0xR`; `wlan: session N disconnect {GUID}: disconnected` (or `was not
+  registry refused); `wlan: session N connect {GUID}: profile P (saved,
+  temporary or auto) to "SSID"[, ending the connection there was]:
+  connects or fails in M ms, reason 0xR (what it means); K sessions
+  told` (M the join's time on the simulated air's virtual clock) and
+  `wlan: session N connect: bss 02:67:61:6c:61:01`, or `temporary
+  profile refused, error E, reason 0xR`; `wlan: session N disconnect {GUID}: disconnected` (or `was not
   connected`), and whatever ends a connection (a disconnect, a connect
   over it, its profile deleted) `wlan: disconnected from "SSID"
   (profile "P"): reason 0xR (what it means)`; `wlan: session N get profile P: C characters, key
@@ -417,6 +418,48 @@ port. Lines that tools and agents rely on:
   with the session, the pid and the outcome. No key, pass-phrase or
   sealed blob is ever in a line or an event; a profile's name and SSID
   are.
+- The simulated air and the MLME (`wlan/air.rs`, `kernel/wpa`;
+  ARCHITECTURE "The simulated air"). A join: `wlan: mlme: joining
+  "SSID" (BSSID, channel C, Psk|Sae|Open)`, then the station's steps
+  `wlan: mlme: "SSID": authenticated`, `associated, AID A`, `4-way
+  handshake done, PTK and GTK installed[, IGTK too (MFP in use)]`, and
+  `wlan: mlme: joined "SSID" (BSSID): AID A, [MFP in use, ]F frames, M
+  ms on the air`; what goes wrong on the way: `wlan: mlme: "SSID":
+  message 1 again (N answered)` (the AP resending message 1: it could
+  not verify message 2), `EAPOL-Key frame refused: <reason>`, `frame
+  dropped: <Dropped>` (an unprotected robust frame under MFP, a bad
+  MMIE, a replayed or forged CCMP frame), `SA Query sent` / `SA Query
+  answered: the association stands`, `group rekey (GTK g, IGTK i)`; the
+  AP's side `wlan: ap "SSID": refused: <why>`, `dropped: <why>`,
+  `station gone (deauthenticated, reason 15: <text>)` or `(it left,
+  reason 3: ...)`, `echo to <ip> not answered (no route: an isolated
+  network | inside the network, no such host)`; `wlan: mlme: left
+  "SSID" with a Deauthentication, reason 3 (the sender is leaving)[,
+  CCMP-protected (MFP)]` whenever a connection ends; `wlan: mlme: N
+  frames lost on the air (no memory)`. A join that fails is `wifi:
+  association with "SSID" (BSSID) failed: <the MLME's reason> (reason
+  0xR: <what the WLAN_REASON_CODE means>)` (and `wifi: the access point
+  deauthenticated the station: reason 15 (...)` when it did), with an
+  `assoc_failed` event carrying `why` and `reason`. The state dump's
+  `wlan:` line adds `B BSSes heard`, the connection's MLME (`(mlme
+  Connected, AID 1, mfp true, F frames, P probes)`) and the last trial.
+  A connect that fails for no visible reason: the `wlan: mlme:` lines
+  say how far the join got, the `wlan: ap` lines why the AP stopped.
+- Trial connections (ARCHITECTURE "Wireless interfaces and wlanapi",
+  "Trial connections"): `wifi: trial N: joining "P" for S s (session
+  K, pid D): kept if <endpoint> answers, else back to "Q"` (or `else
+  disconnected (no saved connection to go back to)`), `wifi: trial N:
+  connected to "P", probing <endpoint>` or `"P" did not connect: reason
+  0xR (...)`, each probe `wifi: trial N: probe I: <endpoint> did not
+  answer (M ms of S s)` or `answered after M ms`, then `wifi: trial N:
+  kept "P"` or `rolling back to "Q"` and `wifi: trial N: rolled back`
+  (`rolled back, the previous network did not connect`, with `wifi:
+  trial N: "Q" did not connect again: reason 0xR (...)`); `wifi: trial:
+  refused, a trial is under way`. Each step is a `net` event `wlan`
+  with `"what":"trial"`, the trial's id, `step` (`start`, `joined`,
+  `kept`, `rolled_back`), state, probes and reason. `gala wifi connect
+  --trial` prints `trial: probe I: no answer from <endpoint>` and the
+  outcome, and notes its start and outcome as `wifi:` lines of its own.
 - `gala wifi` and the taskbar's network icon (ARCHITECTURE "The
   taskbar's network icon"): each `gala wifi` action's outcome, as the
   command tells the kernel (GalaDesktopAction's WifiNote): `wifi:
