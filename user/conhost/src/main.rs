@@ -842,6 +842,9 @@ fn wide<const N: usize>(s: &str) -> [u16; N] {
     out
 }
 
+/// GalaConsoleRead's answer once the session is closed and drained.
+const STATUS_PIPE_BROKEN: u32 = 0xc000_014b;
+
 fn run() -> u32 {
     let mut title = [0u16; 260];
     let (session, _) = arguments(&mut title);
@@ -925,9 +928,14 @@ fn run() -> u32 {
             let mut changed = false;
             loop {
                 let mut n = 0u32;
-                if GalaConsoleRead(session, buf.as_mut_ptr(), buf.len() as u32, &mut n) != 0
-                    || n == 0
-                {
+                let status = GalaConsoleRead(session, buf.as_mut_ptr(), buf.len() as u32, &mut n);
+                // The session closed and its last output is drawn (a
+                // window `gala console attach` or AllocConsole made, once
+                // no process is in it): the window goes with it.
+                if status == STATUS_PIPE_BROKEN {
+                    return 0;
+                }
+                if status != 0 || n == 0 {
                     break;
                 }
                 st.screen.feed(&buf[..n as usize]);

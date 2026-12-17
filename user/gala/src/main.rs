@@ -79,6 +79,7 @@ unsafe extern "system" {
     fn GalaSession(op: u64, session: u32, arg: u64, buffer: u64, length: u64) -> u32;
     fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> u32;
     fn GalaTasks(op: u32, arg: usize, buffer: *mut u8, length: u32, returned: *mut u32) -> u32;
+    fn GalaConsoleAttach(op: u32, pid: u32, flags: u32, out: *mut [u32; 2]) -> u32;
 }
 
 #[allow(dead_code)]
@@ -1290,6 +1291,67 @@ fn attach(a: &Args, p: &Parsed) -> u32 {
 
 const STATUS_INVALID_DEVICE_STATE: u32 = 0xc000_0184;
 
+/// GalaConsoleAttach's operations (kernel/src/nt/conattach_calls.rs).
+const CONSOLE_ATTACH: u32 = 3;
+const CONSOLE_DETACH: u32 = 4;
+const STATUS_INVALID_CID: u32 = 0xc000_000b;
+
+/// `gala console attach <pid> [--children]` and `gala console detach
+/// <pid>` (ROADMAP CA, kernel/src/nt/conattach.rs): a console window for
+/// a running process, or its leaving one. The kernel logs each move
+/// (`console:` lines, `console attach` / `console detach` events).
+fn console_move(a: &Args, p: &Parsed, op: u32) -> u32 {
+    let attach = op == CONSOLE_ATTACH;
+    let Some(pid) = p.at("pid").and_then(|i| number(a.get(i))).and_then(|n| u32::try_from(n).ok())
+    else {
+        return fail(
+            EXIT_USAGE,
+            &[if attach {
+                "attach which process? (gala console attach <pid>)"
+            } else {
+                "detach which process? (gala console detach <pid>)"
+            }],
+        );
+    };
+    let flags = u32::from(attach && p.has("children"));
+    let mut out = [0u32; 2];
+    // SAFETY: our output.
+    let status = unsafe { GalaConsoleAttach(op, pid, flags, &mut out) };
+    let mut name = Line::new();
+    name.s("process ").dec(i64::from(pid));
+    let name = core::str::from_utf8(&name.b[..name.n]).unwrap_or("the process");
+    match status {
+        STATUS_SUCCESS if attach => {
+            Line::new()
+                .s(name)
+                .s(" is in console ")
+                .dec(i64::from(out[0]))
+                .s(" (its window: conhost.exe, pid ")
+                .dec(i64::from(out[1]))
+                .s(")")
+                .print();
+            0
+        }
+        STATUS_SUCCESS => {
+            Line::new().s(name).s(" left console ").dec(i64::from(out[0])).print();
+            0
+        }
+        STATUS_INVALID_CID => fail(EXIT_NOT_FOUND, &["there is no ", name]),
+        STATUS_NOT_FOUND => fail(EXIT_NOT_FOUND, &[name, " is in no console window"]),
+        STATUS_INVALID_DEVICE_STATE => {
+            fail(EXIT_FAILED, &[name, " is in a console window already"])
+        }
+        STATUS_ACCESS_DENIED => {
+            fail(EXIT_FAILED, &["access denied: ", name, " runs at a higher integrity level"])
+        }
+        STATUS_NOT_SUPPORTED => fail(EXIT_NOT_SUPPORTED, &["no screen here for a console window"]),
+        STATUS_OBJECT_NAME_NOT_FOUND => {
+            fail(EXIT_NOT_SUPPORTED, &["no conhost.exe here to draw a console window"])
+        }
+        _ => status_error(status, if attach { "attached" } else { "detached" }),
+    }
+}
+
 /// `gala kiosk [--watchdog <s>] [<program> [arguments]]`: kiosk mode
 /// with that program (nt::kiosk, ACTION_KIOSK), or its state.
 fn kiosk(a: &Args, p: &Parsed) -> u32 {
@@ -1471,6 +1533,8 @@ fn run_args(a: &Args) -> u32 {
         Id::Stats => stats(p.has("copy")),
         Id::Kill => kill(a, &p),
         Id::Attach => attach(a, &p),
+        Id::ConsoleAttach => console_move(a, &p, CONSOLE_ATTACH),
+        Id::ConsoleDetach => console_move(a, &p, CONSOLE_DETACH),
         Id::Install | Id::Search | Id::List | Id::Upgrade | Id::Uninstall => pkg::run(a),
         Id::LinuxInstall => {
             let name = alloc::string::String::from_utf16_lossy(text("name"));

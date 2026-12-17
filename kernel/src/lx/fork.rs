@@ -167,7 +167,7 @@ fn fork_with(call: &Call<'_>, stack: Option<u64>, vfork: bool, tids: Tids) -> Re
         parent_id: parent.id,
         // Its parent's identity (a copy of its token) and console.
         token: Some(parent.token.lock().clone()),
-        console: parent.console.clone(),
+        console: parent.console(),
     }) {
         Ok(c) => c,
         Err(_) => return failed("no memory for the process", ENOMEM),

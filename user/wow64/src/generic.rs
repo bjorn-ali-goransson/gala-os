@@ -413,6 +413,8 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f60, &[Oh, U, U, U, U, U]), // GalaHttpOpen
     (0x7f61, &[H, U, U, U, U]),     // GalaHttpRead
     (0x7f40, &[U]),                 // GalaConsoleCtrl
+    // Moving between consoles: three ULONGs and an 8-byte output.
+    (0x7f84, &[U, U, U, U]), // GalaConsoleAttach
     // gala's window, console and desktop services (user32, gdi32): their
     // records are fixed-width little-endian bytes, alike for both
     // bitnesses; a u64 by value (an HWND, a WPARAM) takes two words.

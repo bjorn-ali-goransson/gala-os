@@ -124,6 +124,10 @@ pub(crate) fn forget(h: Handle) {
 /// process with a console window (a session), a standard handle the
 /// kernel reports as a console: whether it is input.
 fn mode_kind(h: Handle) -> Option<bool> {
+    // Without a console (FreeConsole) no handle is one.
+    if FREED.load(Ordering::Acquire) {
+        return None;
+    }
     // SAFETY: a plain call (asks only whether there is a session).
     kind(h).or_else(|| (unsafe { GalaConsoleMode(0, 0) } == 0).then(|| console_device(h)).flatten())
 }
@@ -739,6 +743,147 @@ unsafe extern "system" {
     fn GalaConsoleCtrl(seen: *mut u32) -> u32;
     fn GalaConsoleInputEvents(records: *mut u8, max: u32, count: *mut u32, flags: u32) -> u32;
     fn GalaConsoleSize(id: u32, size: *mut u32, set: u32) -> u32;
+    fn GalaConsoleAttach(op: u32, pid: u32, flags: u32, out: *mut [u32; 2]) -> u32;
+}
+
+// GalaConsoleAttach's operations (kernel/src/nt/conattach_calls.rs).
+const CONSOLE_FREE: u32 = 0;
+const CONSOLE_ALLOC: u32 = 1;
+const CONSOLE_ATTACH_TO: u32 = 2;
+
+/// The process has no console (FreeConsole, and no AllocConsole or
+/// AttachConsole since): GetConsoleMode and SetConsoleMode then fail on
+/// every handle, as Windows' do on the old console's handles.
+static FREED: AtomicBool = AtomicBool::new(false);
+
+/// The standard handles AllocConsole or AttachConsole opened (bit 0
+/// input, 1 output, 2 error): FreeConsole closes them.
+static OPENED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+
+/// After AllocConsole or AttachConsole: each standard handle that is NULL
+/// or a console handle (the old console's) gets a new handle to the
+/// console (CONIN$, CONOUT$), as Windows' does for a process started
+/// without STARTF_USESTDHANDLES; a pipe or file a creator gave stays (as
+/// with STARTF_USESTDHANDLES: gala does not keep the flag, so a process
+/// started without it whose standard handle was later set to a pipe
+/// keeps the pipe, where Windows replaces it). Then the control-handler
+/// thread, for a console window.
+fn console_std_handles() {
+    let mut opened = 0;
+    let mut output: Handle = core::ptr::null_mut();
+    for (i, &which) in STD_HANDLES.iter().enumerate() {
+        let h = super::GetStdHandle(which);
+        let replace = h.is_null() || kind(h).is_some() || console_device(h).is_some();
+        if !replace {
+            continue;
+        }
+        let name: &[u16] = if i == 0 {
+            &[b'C' as u16, b'O' as u16, b'N' as u16, b'I' as u16, b'N' as u16, b'$' as u16, 0]
+        } else {
+            &[
+                b'C' as u16,
+                b'O' as u16,
+                b'N' as u16,
+                b'O' as u16,
+                b'U' as u16,
+                b'T' as u16,
+                b'$' as u16,
+                0,
+            ]
+        };
+        // The error stream shares the output's handle when both are new,
+        // as Windows' AllocConsole gives them.
+        let new = if i == 2 && !output.is_null() {
+            output
+        } else {
+            // GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | WRITE,
+            // OPEN_EXISTING.
+            super::CreateFileW(
+                name.as_ptr(),
+                0xc000_0000,
+                3,
+                core::ptr::null_mut(),
+                3,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+        if new == INVALID_HANDLE_VALUE {
+            unsupported(
+                b"kernel32.dll!AllocConsole(standard handle not opened)",
+                u64::from(GetLastError()),
+            );
+            continue;
+        }
+        if i == 1 {
+            output = new;
+        }
+        super::mapping::SetStdHandle(which, new);
+        opened |= 1 << i;
+    }
+    OPENED.store(opened, Ordering::Release);
+    start_ctrl_thread();
+}
+
+/// FreeConsole: the process leaves its console (a console window, a
+/// pseudo console or the serial line) and has none; the standard
+/// handles AllocConsole or AttachConsole opened are closed, the others
+/// stay. TRUE, also without a console (as Windows answers).
+#[unsafe(no_mangle)]
+pub extern "system" fn FreeConsole() -> Bool {
+    // SAFETY: a plain call.
+    unsafe { GalaConsoleAttach(CONSOLE_FREE, 0, 0, core::ptr::null_mut()) };
+    FREED.store(true, Ordering::Release);
+    let opened = OPENED.swap(0, Ordering::AcqRel);
+    let output = super::GetStdHandle(STD_HANDLES[1]);
+    for (i, &which) in STD_HANDLES.iter().enumerate() {
+        if opened & (1 << i) == 0 {
+            continue;
+        }
+        let h = super::GetStdHandle(which);
+        // One handle for output and error is closed once.
+        if i == 2 && h == output && opened & 2 != 0 {
+            continue;
+        }
+        forget(h);
+        CloseHandle(h);
+    }
+    TRUE
+}
+
+/// AllocConsole: a console window for a process without a console
+/// (after FreeConsole): gala's conhost.exe, or without a screen the
+/// serial line. FALSE with ERROR_ACCESS_DENIED for a process that has
+/// one, as on Windows.
+#[unsafe(no_mangle)]
+pub extern "system" fn AllocConsole() -> Bool {
+    // SAFETY: a plain call.
+    let status = unsafe { GalaConsoleAttach(CONSOLE_ALLOC, 0, 0, core::ptr::null_mut()) };
+    if status != 0 {
+        return fail(status, FALSE);
+    }
+    FREED.store(false, Ordering::Release);
+    console_std_handles();
+    TRUE
+}
+
+/// AttachConsole(pid): a process without a console joins process pid's
+/// (ATTACH_PARENT_PROCESS, u32::MAX: its parent's). As Microsoft
+/// documents: ERROR_ACCESS_DENIED when the caller has a console,
+/// ERROR_INVALID_PARAMETER when there is no such process,
+/// ERROR_INVALID_HANDLE when it has no console.
+#[unsafe(no_mangle)]
+pub extern "system" fn AttachConsole(pid: u32) -> Bool {
+    // SAFETY: a plain call.
+    let status = unsafe { GalaConsoleAttach(CONSOLE_ATTACH_TO, pid, 0, core::ptr::null_mut()) };
+    if status != 0 {
+        return fail(status, FALSE);
+    }
+    FREED.store(false, Ordering::Release);
+    console_std_handles();
+    TRUE
 }
 
 /// A console input handle: one opened here, or one the kernel reports as

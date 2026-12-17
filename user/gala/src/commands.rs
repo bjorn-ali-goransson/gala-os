@@ -186,6 +186,8 @@ pub enum Id {
     Ps,
     Stats,
     Kill,
+    ConsoleAttach,
+    ConsoleDetach,
     Attach,
     Install,
     Search,
@@ -441,6 +443,22 @@ pub static COMMANDS: &[Command] = &[
         )],
         hint: "kill what?",
         ..cmd(Id::Kill, &["kill"], C::Processes, E::Destroys)
+    },
+    Command {
+        summary: "a console window for a running process: its standard input and output there from now on",
+        more: "Without the program's help: the kernel swaps its standard handles onto the window's console between two of its system calls; other processes' handles to what it had keep working. A program that asked GetConsoleMode when it started and kept the answer still writes as to a file. Not for a process of a higher integrity level than gala's.",
+        args: &[
+            arg("pid", Kind::Number, "the process's id"),
+            opt("children", Kind::Flag, "its running child processes come along"),
+        ],
+        hint: "attach which process?",
+        ..cmd(Id::ConsoleAttach, &["console", "attach"], C::Processes, E::Changes)
+    },
+    Command {
+        summary: "a process leaves its console window: its standard handles as they were before the attach",
+        args: &[arg("pid", Kind::Number, "the process's id")],
+        hint: "detach which process?",
+        ..cmd(Id::ConsoleDetach, &["console", "detach"], C::Processes, E::Changes)
     },
     Command {
         summary: "the console shows that session (its desktop on the screen, the keyboard and mouse to it; SYSTEM only)",

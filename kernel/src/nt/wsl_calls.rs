@@ -202,7 +202,7 @@ pub(super) fn gala_lx_spawn(call: &mut Call<'_>) -> NtStatus {
         }
     };
     // fds 0-2: the caller's handles; the console ones share a terminal.
-    let terminal = tri!(Terminal::new(call.process.console.clone()));
+    let terminal = tri!(Terminal::new(call.process.console()));
     let mut stdio: [Option<Object>; 3] = [None, None, None];
     for (i, slot) in stdio.iter_mut().enumerate() {
         let entry = tri!(call.handle(Handle(u64_at(&r, 16 + 8 * i))));
@@ -224,7 +224,7 @@ pub(super) fn gala_lx_spawn(call: &mut Call<'_>) -> NtStatus {
         cwd: Some(cwd),
         stdio: Some([a, b, c]),
         token: Some(token),
-        console: call.process.console.clone(),
+        console: call.process.console(),
         parent_id: call.process.id,
         fds: &[],
     });
