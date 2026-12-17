@@ -18911,6 +18911,27 @@ over a surface of one, the path Word takes instead).
   object; GetSourceGeometries fills the slots asked for, each source with
   a reference added, and zeroes the slots past the sources (all measured,
   `d2d1_test`).
+- **Combining two geometries** (CombineWithGeometry): both boundaries are
+  flattened, the second through the transform given, and read under one
+  fill rule. A union is the two wound the same way under the winding rule
+  and an xor is the two under the alternate rule, so neither needs
+  cutting -- an xor of two crossing shapes comes back as two figures,
+  which is what Windows answers. An intersection and an exclusion are cut
+  where the boundaries cross: every crossing is computed once and written
+  into both of them, so the two sides hold the same point and the kept
+  pieces chain back into closed figures on equality, needing no tolerance
+  of their own. A boundary nothing crosses is kept or dropped whole, by
+  where the midpoint of its first step falls, which is how a rectangle
+  with a rounded rectangle inside it excluded comes back as the rectangle
+  with the rounded one reversed inside it: a hole, 2660.02 of the
+  rectangle's 5000 still filled and the middle of it outside the fill
+  (all measured, `d2d1_test`). A mode past exclude is E_INVALIDARG; a
+  null other geometry and a null sink each fault inside Windows' own
+  Direct2D, so neither is asked of gala. Two limits name themselves
+  instead of answering wrongly: a crossing exactly at a vertex, or along
+  a collinear overlap, is not cut, and a chain that cannot be closed
+  leaves `ID2D1Geometry::CombineWithGeometry(not chained)` in the ledger
+  -- with the mode and both shapes' kinds -- and answers E_NOTIMPL.
 - **ComputeArea is the area a fill would cover**, so the fill mode governs
   it and summing the figures' own areas is not it: concentric figures
   wound the same way leave a hole under alternate but not under winding,
