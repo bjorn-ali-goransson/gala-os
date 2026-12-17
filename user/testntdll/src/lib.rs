@@ -443,6 +443,9 @@ syscall_stubs! {
     GalaUserObjectEnum = 0x7fa5, fn(handle: usize, buffer: *mut u8, length: u32, needed: *mut u32);
     // Sessions' presenters (gala's own; nt::session_calls), for `gala attach`.
     GalaSession = 0x7fb0, fn(op: u64, session: u32, arg: u64, buffer: u64, length: u64);
+    // The sound service (gala's own; nt::sound_calls), for mmdevapi and
+    // audioses: the endpoints, the shared mode's client streams.
+    GalaSound = 0x7fb8, fn(op: u64, handle: u64, arg: u64, buffer: u64, length: u64);
     // The window station's clipboard (gala's own; nt::clipboard_calls), for user32.
     GalaClipboardOpen = 0x7fc0, fn(hwnd: u64);
     GalaClipboardClose = 0x7fc1, fn(locale: u32);

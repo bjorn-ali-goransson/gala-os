@@ -249,6 +249,20 @@ versions are pinned in `web/package-lock.json` (CI installs with `npm ci`).
   (github.com/wine-mirror/wine master as of 2026-11-16, LGPL-2.1+) as a
   description of Windows' behaviour; DISPATCHER_CONTEXT_ARM64's layout
   from winnt.h. No code copied.
+- WASAPI (`user/mmdevapi`, `user/audioses`, `user/gala_audio`,
+  `user/audio_test`): the interfaces' GUIDs, method orders and
+  constants (the AUDCLNT_ codes and flags, the property keys and their
+  ids) from Wine's `include/audioclient.idl`, `mmdeviceapi.idl`,
+  `audiopolicy.idl`, `devpkey.h` and `functiondiscoverykeys_devpkey.h`
+  and Microsoft's documentation; the order of the checks and the
+  answers each call gives (the enumerator a process-wide object,
+  unregistering an unknown client E_NOTFOUND, the NOT_INITIALIZED
+  calls, the buffer's MulDiv, GetBuffer and ReleaseBuffer's order and
+  size rules, the capture packets' DATA_DISCONTINUITY, events after
+  Stop) from Wine's conformance tests `dlls/mmdevapi/tests/mmdevenum.c`,
+  `render.c`, `capture.c` and `propstore.c` (gitlab.winehq.org/wine/wine,
+  master as of 2026-12-17, LGPL-2.1+) as a record of Windows' answers.
+  No code copied.
 - The tar reader of `user/wsl` (`src/tar.rs`): POSIX.1-2008's pax
   description of the ustar and pax formats and GNU tar's manual (long
   names, base-256 numbers). gzip's member header: RFC 1952 (the

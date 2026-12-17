@@ -6047,7 +6047,7 @@ ships each under its own name).
 | networking | ws2_32 ("ws2_32.dll"), mswsock (forwarders to ws2_32), wsock32 (Winsock 1.1: forwarders to ws2_32 with the standard ordinals), iphlpapi, winhttp, wininet, urlmon, dhcpcsvc, netapi32, mpr, wldap32 |
 | UI | user32, gdi32, comctl32, comdlg32, uxtheme, msimg32, riched20, msftedit, oleacc, uiautomationcore ("Windows on the screen", "UI Automation"), msctf (input scopes, "Other DLLs"), gdiplus (GDI+'s flat API: bitmaps, PNG, solid fills, "Other DLLs"), windows.ui (Windows.UI.ViewManagement.UISettings, "Other DLLs") |
 | COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, mlang (Multi Language Support's code-page, script and font-link tables, "mlang"), appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages), windows.storage (Windows.Security.EnterpriseData.ProtectionPolicyManager's factory) |
-| other | winmm, powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force) |
+| other | winmm, mmdevapi and audioses (WASAPI's endpoints and shared-mode audio client over the kernel's mixer, "Sound"), powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force) |
 
 Programs in System32 beside the DLLs: `user/conhost` (conhost.exe,
 "Consoles") and `user/cmd` (cmd.exe, "Other DLLs and programs").
@@ -9767,6 +9767,10 @@ of their own, clients of it) is the yardstick.
   theme); SetWindowTheme is accepted.
 - **winmm**: the multimedia timer functions (timeBeginPeriod, asked for by
   Go and the JVM) succeed; timers run on the 1 ms tick whatever is asked.
+- **mmdevapi** and **audioses** (`user/mmdevapi`, `user/audioses`,
+  `audio_test`): WASAPI, the class MMDeviceEnumerator's endpoints and
+  the shared-mode IAudioClient with its render, capture, clock and
+  volume services, over GalaSound and the kernel's mixer ("Sound").
 - **shlwapi** (`shlwapi_test`): path and string functions
   (PathCanonicalize splits components at backslashes only, PathCombine
   resolves a file part against the directory's drive, PathIsRootW reads
@@ -13090,10 +13094,12 @@ log text; lx_abi's `fresh_serial` against serial_test's transcript.
 
 ## Sound
 
-ROADMAP SND step 1: a sound card's playback and capture streams, a
-program reaching them through gala's own `GalaSound` service. The
-Windows audio APIs (WASAPI's mmdevapi and audioses, then winmm's
-waveOut and DirectSound) are step 2 and later, built on this service;
+ROADMAP SND: a sound card's playback and capture streams (step 1), a
+program reaching them through gala's own `GalaSound` service, and
+WASAPI over it (step 2): gala's `mmdevapi.dll` lists the endpoints,
+`audioses.dll` gives shared-mode audio clients, and the kernel mixes
+every program's stream on an endpoint onto its one device stream
+("The shared mode"). winmm's waveOut and DirectSound are later steps;
 until then winmm reports no audio devices ("Other DLLs").
 
 **The device.** virtio 1.2's sound device (device type 25, modern PCI
@@ -13178,6 +13184,11 @@ comment is the record layouts' reference; ntrt's `gala_sound`):
 | 2 WRITE / 3 READ | frames into or out of the stream's ring, at most 64 KiB a call, as many as fit; the bytes moved |
 | 4 START / 5 STOP | the stream starts or stops |
 | 6 POSITION | an 88-byte record: state, the program's and the device's frames, queued, room, the first underrun, overruns, lost frames, underruns, latency, period and buffer sizes, I/O errors |
+| 7 MIX_FORMAT | Argument an endpoint: a 24-byte record of its mix (rate, channels, the device's sample bits and float, whether the mix runs, the period in frames and the periods) |
+| 8 SHARE | a 48-byte record (endpoint, buffer in mix frames, event-driven and converted flags, the program's own rate, channels, bits and float, for the log and the dump) -> a client stream handle on the endpoint's mix |
+| 9 RESET | a stopped client's ring emptied and its counts back to 0 |
+| 10 VOLUME | Argument a client's gain in Q16 (65536 is unity, 0 mute) |
+| 11 EVENT | Argument an event handle: set each mix period for the client |
 
 A stream is a handle to `ObjectBody::SoundStream` (`nt::sound::File`,
 type name File); closing its last handle stops and releases the device
@@ -13192,8 +13203,14 @@ STATUS_INVALID_DEVICE_REQUEST (a READ from playback, a WRITE to
 capture), STATUS_IO_DEVICE_ERROR (the device answered with an error or
 went away), STATUS_INVALID_PARAMETER (an unknown operation, with a
 ledger row). The service is gala's, not Windows': only gala's own
-code calls it (sound_test today, the audio DLLs of step 2 through
-gala's ntdll); on Windows its number reaches win32k's table.
+code calls it (sound_test through ntrt, the audio DLLs through gala's
+ntdll, which exports `GalaSound`, as WOW64's table carries it); on
+Windows its number reaches win32k's table. WRITE, READ, START, STOP
+and POSITION work on both kinds of handle (a client's POSITION counts
+the mixer's frames as the device's); RESET, VOLUME and EVENT only on a
+client's (a raw stream's is STATUS_INVALID_DEVICE_REQUEST). A raw OPEN
+of an endpoint whose mix runs is STATUS_DEVICE_BUSY, as Windows'
+exclusive mode is refused while the shared engine has the device.
 
 Why a copy and not a shared mapping: a WRITE copies at most a buffer
 (80 ms of 48 kHz stereo 16-bit is 15 KiB) per period, and WASAPI's
@@ -13202,6 +13219,80 @@ DLL's, which a WRITE then hands over; the ring stays the kernel's, so
 the device's messages never point into memory a program can unmap. A
 mapping of the ring into the process is step 2's to add if the copy
 shows in a measurement.
+
+**The shared mode (the mixer).** WASAPI's shared mode has every program
+play into the engine, which mixes them onto the device; on gala the
+kernel is the engine (`kernel/src/sound/mix.rs`, `IrqMutex`
+`sound.mix`, always taken before `sound.dev` and released after it).
+An endpoint's mix is opened by its first client (SHARE): one device
+stream at the mix format, chosen from what the device offers (48 kHz,
+else 44.1 kHz, else its highest rate; 2 channels within its range;
+16-bit, else 32, 24, float, 8), periods of 10 ms (`rate / 100`
+frames, smaller if over 8192 bytes) and 8 of them, owned by pid 0.
+Each client has a ring of its own (its buffer, in mix frames) holding
+the mix's samples as 32-bit integers at full scale; the `sound` thread,
+for each period the device has room for, sums every running client's
+next period (in 64 bits, each scaled by its Q16 gain), converts the sum
+to the device's format with rounding and saturation and hands it to the
+device stream; a capture mix's periods go the other way, into every
+running client's ring (a full ring drops: an overrun). Every client
+that has started has its event set each mix period (Windows keeps
+signalling after Stop). The device stream starts with the first
+client's Start, its buffer filled with mixed periods first (the
+starting client's frames among them, so its sound begins with the
+device's); it runs, silence when no client plays, until the last
+client closes: then a playback mix drains (the thread closes the device
+stream once it played what it holds) and a capture mix closes at once.
+A client's position is what the mixer took from it (or gave it): what
+Windows' shared streams report as written frames less the padding. A
+client starting while the mix runs is heard a device buffer (80 ms)
+later, the engine's latency.
+
+Why the kernel and not a user-mode audio service (Windows' audiodg):
+the kernel already owns the device stream, its periods and the events
+programs wait on, so the mix is one more loop in the `sound` thread
+with no process, no IPC and no second copy of each period; a period
+of every client is mixed under one lock, so clients cannot drift
+apart. The kernel is soft-float, so the mixer is integer only: float
+samples are converted in user mode (`gala_audio`, below) to the mix's
+integers, x * 2^31, exact for every 16-bit value, and the device's
+16-bit output takes `(sum + 0x8000) >> 16`, so one client at unit gain
+plays sample for sample what it wrote and two clients' sum is exact
+unless it clips (what `audio_test` and `audio_mix` check).
+
+**WASAPI (`mmdevapi.dll`, `audioses.dll`).** gala's own, in `user/`,
+sharing `user/audio_common.rs` (ledger, COM helpers, GalaSound) and
+the host-tested `user/gala_audio` (WAVEFORMATEX and
+WAVEFORMATEXTENSIBLE parsing, the mix format, sample conversion,
+channel mapping, linear-interpolation resampling). `mmdevapi.dll`
+serves the class MMDeviceEnumerator (registered as
+`%SystemRoot%\System32\mmdevapi.dll`, 64-bit only): one enumerator per
+process (as Windows'), EnumAudioEndpoints, GetDefaultAudioEndpoint
+(the first endpoint of the flow; E_NOTFOUND without one, as Windows
+answers), GetDevice, notification clients kept but never called (a
+ledger row: devices do not come and go yet). Each GalaSound endpoint is
+an IMMDevice (and IMMEndpoint) with id `{0.0.<0 render|1
+capture>.00000000}.{9a1a5000-0000-4000-8000-0000000000NN}`, active, and
+a read-only property store: the friendly name ("Speakers (Virtio
+Sound)", "Microphone (Virtio Sound)"), description, interface name,
+form factor, speaker mask, GUID and PKEY_AudioEngine_DeviceFormat.
+Activate gives IAudioClient, 2 or 3 from `audioses.dll`
+(`GalaAudioClientCreate`). `audioses.dll`'s client follows Microsoft's
+documentation and Wine's conformance tests (which run on Windows) in
+its order and error rules: GetMixFormat is float
+WAVEFORMATEXTENSIBLE at the mix's rate and channels; Initialize in
+shared mode takes any PCM or float format at that rate and channel
+count, and another rate or channel count with AUTOCONVERTPCM (else
+AUDCLNT_E_UNSUPPORTED_FORMAT); the buffer is MulDiv(duration, rate,
+10^7) frames, at least two periods; event driven or timer driven;
+GetDevicePeriod both the mix's period. A release of the render buffer
+is converted to the mix's samples and written to the client's ring
+(AUDCLNT_BUFFERFLAGS_SILENT writes silence); a capture packet is a mix
+period read and converted, the first after Initialize and the first
+after an overrun flagged DATA_DISCONTINUITY. IAudioClock's frequency
+is the stream's bytes per second, its position the mixer's frames
+(in the stream's rate). ISimpleAudioVolume is the client's gain in the
+mix (mute is gain 0).
 
 **Device reset.** When the device sets NEEDS_RESET or a control request
 times out, the next poll resets it and sets it up again: every open
@@ -13218,12 +13309,22 @@ stream across (the ring's frames and position, the stream set up again
 and started by the new kernel) is left for when a program that plays
 through a handover needs it.
 
-**Limits.** One device (the first virtio sound function). One program
-per device stream: mixing several onto one stream is WASAPI shared
-mode's job, step 2. No interrupt: a 2 ms poll while a stream is open.
-Jacks and channel maps are read and logged, not used (QEMU has none by
-default). The period at most 8192 bytes, 2 to 16 periods. No volume,
-no format conversion: the device's own rates and formats only.
+**Limits.** One device (the first virtio sound function). A raw
+GalaSound stream (sound_test) has its device stream to itself; WASAPI's
+clients share one through the mixer, at most 32 clients. No interrupt:
+a 2 ms poll while a stream is open. Jacks and channel maps are read
+and logged, not used (QEMU has none by default). The period at most
+8192 bytes, 2 to 16 periods. The mix's period is fixed at 10 ms and
+its latency at a device buffer (80 ms); IAudioClient3's smaller
+periods are not offered. WASAPI: shared mode only (exclusive mode is
+AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED with a ledger row), no loopback
+capture, no audio sessions (IAudioSessionControl, IAudioStreamVolume,
+IChannelAudioVolume, IAudioClockAdjustment are E_NOINTERFACE with a
+ledger row; ISimpleAudioVolume is the stream's own, where Windows'
+is the session's), no endpoint notifications, the 64-bit DLLs only
+(no SysWOW64 build yet). Rate conversion is linear interpolation (good
+enough for a program that asked for AUTOCONVERTPCM; not Windows'
+filter).
 
 **Observability.** `events=sound`: `sound open` (stream, direction,
 pid, format, periods), `sound start`, `sound stop` (with the device's
@@ -13235,7 +13336,19 @@ total at the end of a boot (`sound: virtio-sound: N commands, N errors,
 N resets, N periods played, N captured, N underruns, N overruns`). The
 state dump's `statedump: sound:` lines give the device's counts and
 last error, and each open stream with its process, state, format,
-positions, queue and counts.
+positions, queue and counts. The mixer: `sound mix open` and `sound
+mix close` (drained or not), `sound client open` (its process, the
+program's format, event driven or not, converted or not, buffer and
+period, how many clients), `sound client start`, `sound client stop`,
+`sound client close` (each with the clients and how many run), `sound
+client underrun` (a running client that had nothing for a period:
+late, or done), `sound client overrun`; `sound: mix on stream ...` and
+`sound: client N (pid P) on stream ...` lines at setup, a `sound:
+mixer:` total at the end of a boot, and in the dump a line for the
+mixer, each mix and each client (process, endpoint, state, the
+program's format, buffer, gain, frames, underruns, overruns). The DLLs
+write ledger rows for what they do not serve (an interface asked for,
+exclusive mode, loopback, notifications).
 
 **Tests.** Host: the wire layouts against the specification's sizes and
 offsets, the format and rate tables, negotiation, the ring's
@@ -13249,6 +13362,17 @@ with the 1 kHz tone sample for sample, the zero crossings giving the
 frequency, and accepts only silence around it), `sound_capture` (the
 `none` audiodev, whose input is silence: the wav audiodev has no input
 and QEMU cannot open its capture voice), `sound_none` (no device).
+The mixer's host tests (`mix.rs`): the mix format's choice, one client
+exact, two summed, gain, clipping, underrun and overrun counting,
+start and stop, capture to every client; `gala_audio`'s: format
+parsing, float and PCM round trips, channel maps and resampling.
+WASAPI's (`user/audio_test`, through COM): `audio_test` (a muted
+converted stream, then the tone in float through the mixer, the WAV
+file checked as sound_test's), `audio_mix` (two processes at once, a
+1 kHz and a 500 Hz tone at half amplitude: `sound::check_mix` finds
+where each starts and wants the file to be their sum sample for
+sample, overlapping half a second at least), `audio_capture`,
+`audio_none` (E_NOTFOUND).
 
 ## Disk
 
