@@ -83,7 +83,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Screen and input",
         path: "kernel/src/display",
         status: "works",
-        what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse.",
+        what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.",
       },
       {
         name: "Serial ports",

@@ -3051,7 +3051,7 @@ numbers and the version reported to programs depend on it.
 | 0x7fd0-0x7fd5 | GalaScmOpen, GalaServiceOpen, GalaServiceCreate, GalaServiceQuery, GalaServiceEnum, GalaServiceControl | "The service control manager" |
 | 0x7fe0-0x7fe2 | GalaLxNode, GalaLxSpawn, GalaLxDistro | "The WSL facade" (records: `kernel/src/nt/wsl_calls.rs`) |
 | 0x7fc0-0x7fc7 | GalaClipboardOpen, GalaClipboardClose, GalaClipboardEmpty, GalaClipboardSet, GalaClipboardGet, GalaClipboardInfo, GalaClipboardFormats, GalaClipboardListener | "The clipboard" |
-| other numbers in 0x7f30-0x7f73 | windows, screen, WinEvents, desktop actions | "Windows on the screen" |
+| other numbers in 0x7f30-0x7f75 | windows, screen, WinEvents, desktop actions, touch | "Windows on the screen" |
 
   gala's numbers for Windows services (until verified): 0x7f01
   NtCancelIoFileEx, 0x7f03 NtCreateNamedPipeFile, 0x7f04 NtFsControlFile,
@@ -12486,6 +12486,7 @@ expects.
 gala's own xHCI driver (`usb::xhci`, from the xHCI 1.2 specification
 and USB 2.0 chapter 9), HID (`usb::hid`, HID 1.11 and its usage
 tables), for USB keyboards and mice where a machine has no PS/2 ones,
+tablets and touch screens (`usb::touch`, HID digitizers: "Touch"),
 a USB Ethernet adapter (`usb::cdc`, CDC 1.2, ECM 1.2, NCM 1.0), a
 real machine's wired network without a vendor driver (ROADMAP USB, HW),
 and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
@@ -12520,13 +12521,17 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   CDC Ethernet function (below), or else a serial function (a CDC-ACM
   one, or an FTDI chip known by its vendor and product: below): a
   keyboard (protocol
-  1) is put in the boot protocol, a mouse is read in the report
-  protocol through its report descriptor (`hid::MouseLayout`: buttons,
-  X, Y, wheel, the report ID; the boot layout where the descriptor
-  gives none). Logged per port (`usb: port N: device connected, speed
-  S`, `usb: port N: device V:P on slot S`,
-  `usb: port N: read as a keyboard|mouse|...` at boot, `usb: <kind> on
-  port N`, or why not). A device that
+  1) is put in the boot protocol; any other HID interface's report
+  descriptor is read: a touch screen's (Digitizers page, Touch Screen
+  application: `touch::parse`, below) makes it one, else a mouse's
+  (`hid::MouseLayout`: buttons, X, Y, wheel, the report ID; the boot
+  layout where the descriptor gives none), absolute where X and Y are
+  (no Relative flag: a tablet, QEMU's `usb-tablet`, whose positions,
+  scaled from their logical extents to 0..=65535, put the pointer
+  where they say: `hid::Event::Absolute`). Logged per port (`usb: port
+  N: device connected, speed S`, `usb: port N: device V:P on slot S`,
+  `usb: port N: read as a keyboard|mouse|tablet|touch screen|...` at
+  boot, `usb: <kind> on port N`, or why not). A device that
   cannot be set up gives its slot back (Disable Slot) and its port is
   `Failed` until it is unplugged. Each device set up has an `id`
   counting from 1, so a device plugged in again is another.
@@ -12573,6 +12578,36 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   mouse report gives `hid::Event::Pointer`. `usb::poll` takes a few
   reports at a time under the controller's lock and hands their events
   on with the lock released (the desktop may start a program).
+- **Touch screen** (`usb::touch`, `Hc::configure_touch`; HID 1.11,
+  the HID Usage Tables' Digitizers page and Microsoft's "Windows
+  Precision Touch" / touch screen required HID top-level collections):
+  `hid::walk` walks the descriptor's items (globals, locals, report
+  IDs, nested collections numbered; a logical maximum below its minimum
+  is read unsigned in its item's size, as devices write 0xff for 255).
+  `touch::parse` takes the Touch Screen application collection (0x0d,
+  0x04): each logical collection's input fields make one finger (Tip
+  Switch, In Range, Confidence, Contact Identifier, X, Y), Contact
+  Count at the application's level, Contact Count Maximum (a feature),
+  and, in a Device Configuration application (0x0e), Device Mode and
+  Device Identifier (a feature). Set-up: GET_REPORT of Contact Count
+  Maximum (a stall is logged, endpoint 0 recovered, the descriptor's
+  logical maximum taken) and SET_REPORT of Device Mode 2 (multiple
+  input) with Device Identifier 0 (all), as Windows sets it (a stall
+  logged and recovered: the device's own mode stays). Logged `usb: port
+  N: touch screen: up to K contacts (A asked, D declared), F per report,
+  X a..b Y c..d (physical ..., unit, exponent), Device Mode set to
+  multiple input|not set|no Device Mode to set`. Reports
+  (`touch::Frames`): hybrid mode (the first report of a frame carries
+  Contact Count N, the next ones 0, until N contacts have come) and
+  parallel mode (all in one report) make the same frames; a frame cut
+  short by a new one is dropped and counted (`broken`), a report with
+  Contact Count 0 outside a frame is counted (`strays`); a descriptor
+  with no Contact Count makes each report a frame. `touch::Tracker`
+  turns frames into `hid::Event::Touch` (contact, X and Y scaled to
+  0..=65535, Down, Move, Up): lifts first (a contact with its tip
+  clear, or absent from a frame), moves only where the position
+  changed, at most `MAX_CONTACTS` (10) followed (those past it counted,
+  `ignored`); unplugged, every contact down is lifted.
 - **Ethernet adapter** (`usb::cdc`, `Hc::configure_net`): a
   configuration with a communications interface of subclass ECM (06) or
   NCM (0d), its union's data interface, the Ethernet functional
@@ -12650,7 +12685,9 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   Refused`, endpoint 0 recovered; a transfer that fails otherwise, or
   a device gone, is `Gone`.
 - **Limits**: one controller; root ports only; the first HID interface
-  of a device; one frame per
+  of a device (a touch screen's pen or mouse collections beside it are
+  not read); one Touch Screen collection per device, contacts as
+  points (Width, Height, Azimuth and Pressure not read); one frame per
   NCM block out, notifications of at most 64 bytes a packet; the default port speed IDs; control transfers of at most
   `DATA_LEN` (2 KiB), in or none; no interrupts; a device's set-up after
   boot waits for its commands and control transfers with the
@@ -12683,7 +12720,15 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   replaced between two looks, transfers ended after the unplug; a
   CDC-ACM function and an FTDI chip: set up with their requests, the
   line, the lines, a break, bytes each way, SERIAL_STATE, the status
-  bytes taken off, a purge, unplugged), HID's parsing (`usb/hid.rs`),
+  bytes taken off, a purge, unplugged; a touch screen set to multiple
+  input, its maximum read, two contacts reported, both lifted when it
+  is unplugged), HID's parsing (`usb/hid.rs`: a tablet's absolute
+  positions, an unsigned maximum in one byte), touch screens'
+  (`usb/touch/tests.rs`, over Microsoft's published sample descriptors:
+  the single-finger hybrid one laid out and its five-contact frame as
+  Microsoft's table gives it, a frame cut short, the parallel sample's
+  two contacts and lifts, the configuration collection's Device Mode
+  report, a mouse that is no touch screen, contacts past the maximum),
   the serial protocols (`usb/serial/tests.rs`: the ACM function found
   or not, line coding, SERIAL_STATE, FTDI's divisors and data word, the
   status bytes) and CDC's
@@ -12701,8 +12746,104 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   down and back with `set_link`; `nic_hotplug_test` unplugs it under a
   lease and plugs it in again (`device_del`, `device_add`); `usb_serial`
   ("Serial ports") runs `serial_test` through QEMU's `usb-serial`, an
-  FT232, unplugged and plugged in again. QEMU has no CDC-ACM device:
-  ACM is host-tested only.
+  FT232, unplugged and plugged in again; `usb_tablet` ("Touch") clicks
+  by position through QEMU's `usb-tablet`. QEMU has no CDC-ACM device
+  and no USB touch screen: ACM and the HID digitizer are host-tested
+  only (the touch path past them is booted through virtio-input:
+  "Touch").
+
+## Touch
+
+ROADMAP RB step 3 and USB step 7: a touch screen's contacts reach a
+Windows program as Windows delivers them (Microsoft's "Pointer Input
+Messages and Notifications", the WM_POINTER* and POINTER_INFO pages,
+"Getting Started with Windows Touch Messages", "Legacy User Interaction
+Features: Mouse Input"), and a tablet (an absolute pointer) puts the
+pointer where it says.
+
+- **Devices**: a USB HID digitizer ("USB": `usb::touch`) and QEMU's
+  `virtio-multitouch-pci` (`input::virtio`, kind `Touch`: a device that
+  reports ABS_MT_SLOT; evdev's multi-touch protocol B, `MultiTouch`
+  gathering each slot's tracking ID and position until SYN_REPORT, and
+  the same `touch::Tracker` making the frames downs, moves and lifts);
+  tablets are `usb-tablet` (USB) and `virtio-tablet-pci` (ABS_X and
+  ABS_Y, `Tablet`). Each axis is scaled from the device's logical
+  extent (a virtio device's ABS_INFO, a HID field's logical minimum and
+  maximum) to 0..=65535, then to the screen (`Desktop::to_screen`).
+  `input::positioned` hands them to the desktop (`nt::desktop::
+  pointer_abs`, `touch_event`); `input::touch_screens` is how many
+  touch screens are attached and the most contacts one follows.
+- **The desktop** (`nt::desktop::touch`): each contact gets a pointer
+  ID (from 2; Windows gives the mouse 1) and keeps it until it lifts.
+  The first contact down while none is, is primary. A contact that goes
+  down in a window's client area (no consent prompt up, no popup
+  holding the pointer) is that window's until it lifts: the window
+  comes to the top and is activated as a click would, the primary
+  contact moves the cursor, and the window is sent WM_POINTERENTER and
+  WM_POINTERDOWN (wParam: the pointer ID, NEW, INRANGE, INCONTACT,
+  FIRSTBUTTON, CONFIDENCE, PRIMARY for the primary one; lParam: the
+  screen point), WM_POINTERUPDATE as it moves (coalesced as
+  WM_MOUSEMOVE is, per pointer), WM_POINTERUP and WM_POINTERLEAVE as it
+  lifts. Beside each message (`InputEvent::extra`, GalaWindowInput's
+  32-byte records) go the pointer type (PT_TOUCH) and a frame number. A
+  primary contact that goes down anywhere else (a caption, the taskbar,
+  the start menu, the consent prompt) is the left button there; another
+  contact there goes nowhere.
+- **user32** (`user/user32/src/pointer.rs`): a pointer message taken
+  from the queue is kept by pointer ID, and GetPointerInfo,
+  GetPointerTouchInfo, GetPointerType and GetPointerCursorId answer
+  from it (POINTER_INFO with the position in pixels and HIMETRIC, the
+  flags with POINTER_FLAG_DOWN, UPDATE or UP, the button change, the
+  target window, the time; GetPointerTouchInfo's touch fields are 0
+  with touchMask 0). DefWindowProc makes what a program does not handle
+  into what a program written before pointers expects: WM_TOUCH where
+  the window is registered with RegisterTouchWindow (one input per
+  message, in hundredths of a pixel, TOUCHEVENTF_DOWN, MOVE or UP,
+  INRANGE, PRIMARY; GetTouchInputInfo, CloseTouchInputHandle; 32
+  handles open at once), and for the primary contact the left button's
+  mouse messages (WM_MOUSEMOVE and WM_LBUTTONDOWN, WM_MOUSEMOVE with
+  MK_LBUTTON, WM_LBUTTONUP at the client point), beside WM_TOUCH too,
+  with GetMessageExtraInfo's touch signature (0xFF515700, bit 7 for
+  touch, the pointer's low seven bits). A window that handles
+  WM_POINTERDOWN, UPDATE and UP itself gets no mouse messages for them.
+  GetSystemMetrics' SM_MAXIMUMTOUCHES is the most contacts an attached
+  touch screen follows and SM_DIGITIZER NID_READY,
+  NID_INTEGRATED_TOUCH and NID_MULTI_INPUT where there is one (0 for
+  both without), and GetPointerDevices lists one touch device
+  (POINTER_DEVICE_TYPE_TOUCH, its contacts, the monitor), all from
+  GalaPointerDevices (0x7f75).
+- **Limits**: no pen, no touchpad (precision touchpads are another
+  collection), no gestures (WM_GESTURE) and no press-and-hold right
+  click; the mouse never comes as WM_POINTER (EnableMouseInPointer(TRUE)
+  is kept and leaves a ledger row); one frame per message
+  (GetPointerFrameInfo and the pointer's history are not provided);
+  contact size, pressure and orientation are not carried; all touch
+  screens are one device to GetPointerDevices and map onto the whole
+  screen (one monitor).
+- **Observability**: `usb: port N: touch screen: ...` and `input:
+  virtio-input Touch '<name>' at <bdf>: a touch screen of S slots (the
+  first 10 followed), X .., Y ..` (or `Tablet ...: an absolute
+  pointer`) when a device is found; `desktop: first touch: contact C
+  down at (x, y) as pointer P (primary), to Window(id)|Shell|Nowhere`
+  once per boot; `events=window` has a `touch` event for each contact's
+  down and lift (contact, pointer, primary, where, to what); the exit
+  line `input: D touch contacts down, M moves, U lifted; A absolute
+  pointer reports`; the state dump lists each USB touch screen (its
+  contacts down, frames cut short, reports outside a frame, contacts
+  ignored) and the desktop's contacts down with their pointer IDs and
+  targets.
+- **Tests**: host tests (`usb/touch/tests.rs`, `usb/xhci/tests.rs`, the
+  virtio tablet and multi-touch decoders in `input`, the desktop's
+  routing in `nt/desktop/tests.rs`); the boot scenario `touch` runs
+  `touch_test` with `virtio-multitouch-pci`, touched through QMP's
+  `input-send-event` (WORKFLOW "Screen checks": `touch_down`,
+  `touch_move`, `touch_up`): a tap, two fingers, a window that handles
+  the pointer messages, a window registered for WM_TOUCH; `usb_tablet`
+  runs `touch_test tablet` with `usb-tablet` on xHCI and no PS/2
+  controller, clicking by position (`abs`, `abs_button`). QEMU has no
+  USB touch screen, so the USB digitizer's descriptor, its feature
+  requests and its frames are tested against Microsoft's sample
+  descriptors on the host and a model controller, not booted.
 
 ## Serial ports
 
@@ -15018,7 +15159,7 @@ the program always sees WM_SIZE/WM_MOVE.
   another process sends between that look and the wait finds a
   listener to set (invariant: no waiter looks before its wake events
   exist); `next` (GetMessage, PeekMessage) first moves input in with
-  GalaWindowInput (24-byte records) to the window's thread.
+  GalaWindowInput (32-byte records) to the window's thread.
 - **Two key states**, as Windows documents: GetAsyncKeyState's follows
   the input as it is moved in, GetKeyState's (and TranslateMessage's)
   follows the key messages as they are taken from the queue (one state
@@ -15084,7 +15225,7 @@ registry ("Plan: windows across processes").
 | 0x7f32 | GalaWindowPresent(id, x, y, w, h, pixels, stride) | copies a client rectangle in |
 | 0x7f33 | GalaWindowDestroy(id) | |
 | 0x7f34 | GalaWindowListen(event) | the event set when input is queued |
-| 0x7f35 | GalaWindowInput(records, max, *count) | takes queued input (24-byte records) |
+| 0x7f35 | GalaWindowInput(records, max, *count) | takes queued input (32-byte records: window, message, wParam, lParam, then the pointer type and frame of a pointer message) |
 | 0x7f36 | GalaScreenInfo(*rects) | the screen and the work area above the taskbar (the whole screen in kiosk mode) |
 | 0x7f37 | GalaWindowPlace(id, x, y, w, h) | moves/resizes; a new client buffer keeping what fits |
 | 0x7f38 | GalaWindowSetTitle(id, *text, length) | |
@@ -15096,6 +15237,7 @@ registry ("Plan: windows across processes").
 | 0x7f6b-0x7f6c | GalaWindowIdle, GalaWindowWaitIdle | the input-idle latch ("Windows across processes: input idleness") |
 | 0x7f70-0x7f73 | GalaWinEventHook/Unhook/Notify/Take | WinEvents ("Windows across processes: WinEvents") |
 | 0x7f74 | GalaTrayIcon(op, *request, length, *rect) | Shell_NotifyIcon's NIM_* on the notification area, or 0x10: an icon's screen rectangle ("The notification area") |
+| 0x7f75 | GalaPointerDevices(*info) | the touch screens attached and the most contacts one follows (four u32: count, contacts, 0, 0): SM_DIGITIZER, SM_MAXIMUMTOUCHES, GetPointerDevices ("Touch") |
 | 0x7fb0 | GalaSession(op, session, arg, buffer, length) | a session's presenter (the console switch), a Test frame's pixels and injected input ("Presenters (B3a)") |
 
 #### Invariants and limits

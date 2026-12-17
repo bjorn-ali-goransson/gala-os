@@ -9,7 +9,13 @@
 //!
 //! A USB keyboard and mouse (`crate::usb`, an xHCI controller's HID
 //! devices) and virtio-input devices are read in the same loop, their
-//! keys turned into the same set 1 scan codes and virtual keys.
+//! keys turned into the same set 1 scan codes and virtual keys. Tablets
+//! (absolute pointers: QEMU's `usb-tablet`, `virtio-tablet-pci`) put the
+//! pointer where they say; touch screens (a USB HID digitizer,
+//! `usb::touch`; QEMU's `virtio-multitouch-pci`) hand each contact's
+//! down, moves and lift to the desktop (`nt::desktop::touch_event`),
+//! which makes them WM_POINTER messages and its primary contact the
+//! pointer (ARCHITECTURE "Touch").
 //!
 //! The PS/2 keyboard and mouse are found separately (`ps2::Devices`) and
 //! each is reported, because a machine may have one, the other, both or
@@ -49,7 +55,24 @@ static KEYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(
 /// Mouse button presses (a packet with a button down that the packet
 /// before had up).
 static PRESSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Touch contacts that went down, moved and lifted, and tablet reports:
+/// the `input:` line at exit.
+static TOUCH_DOWNS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TOUCH_MOVES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TOUCH_UPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ABSOLUTE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The contacts a virtio-input touch screen follows at once (its
+/// slots; 0 with none): `touch_screens`.
+static VIRTIO_TOUCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// The touch screens attached (virtio-input and USB) and the most
+/// contacts any of them follows at once: GetSystemMetrics'
+/// SM_DIGITIZER and SM_MAXIMUMTOUCHES, GetPointerDevices.
+pub fn touch_screens() -> (u32, u32) {
+    let virtio = VIRTIO_TOUCH.load(core::sync::atomic::Ordering::Acquire);
+    let (n, max) = crate::usb::touch_screens();
+    (n + u32::from(virtio > 0), max.max(virtio))
+}
 /// The bytes the input thread has read from the controller: the
 /// keyboard's, then the mouse's. Its address is on the serial log
 /// (`input: bytes read at`): xtask's screen checks read it with QEMU's
@@ -92,6 +115,14 @@ pub fn log_stats() {
     let packets = PACKETS.load(Relaxed);
     let keys = KEYS.load(Relaxed);
     let presses = PRESSES.load(Relaxed);
+    let (downs, moves, ups) =
+        (TOUCH_DOWNS.load(Relaxed), TOUCH_MOVES.load(Relaxed), TOUCH_UPS.load(Relaxed));
+    if downs + ups > 0 || ABSOLUTE.load(Relaxed) > 0 {
+        crate::info!(
+            "input: {downs} touch contacts down, {moves} moves, {ups} lifted; {} absolute pointer reports",
+            ABSOLUTE.load(Relaxed)
+        );
+    }
     if packets == 0 && keys == 0 {
         return;
     }
@@ -148,21 +179,70 @@ fn ps2_setup() -> Option<(ps2::I8042, usize)> {
 
 /// The virtio-input devices this thread drives (keyboards and mice), each
 /// logged; the others are named as not driven.
-fn virtio_setup() -> Vec<virtio::VirtioInput> {
+fn virtio_setup() -> Vec<(virtio::VirtioInput, Decoder)> {
     let mut driven = Vec::new();
     for d in virtio::VirtioInput::probe_all() {
-        match d.kind {
-            virtio::Kind::Keyboard | virtio::Kind::Mouse => {
-                crate::info!("input: virtio-input {:?} '{}' at {}", d.kind, d.name(), d.at);
-                if driven.try_push(d).is_err() {
-                    crate::warn!("input: no memory to drive a virtio-input device");
-                }
+        let decoder = match d.kind {
+            virtio::Kind::Keyboard => Decoder::Keyboard,
+            virtio::Kind::Mouse => Decoder::Mouse(Report::default()),
+            virtio::Kind::Tablet | virtio::Kind::Touch if d.x.1 <= d.x.0 || d.y.1 <= d.y.0 => {
+                crate::warn!(
+                    "input: virtio-input {:?} '{}' at {}: its X extent {:?} or Y extent {:?} is empty: not driven",
+                    d.kind,
+                    d.name(),
+                    d.at,
+                    d.x,
+                    d.y
+                );
+                continue;
             }
-            kind => crate::warn!(
-                "input: virtio-input '{}' at {} is a {kind:?}: not driven (keyboards and relative mice are)",
+            virtio::Kind::Tablet => Decoder::Tablet(Tablet { x: d.x, y: d.y, ..Tablet::default() }),
+            virtio::Kind::Touch => {
+                let Ok(t) = crate::mm::heap::try_box(MultiTouch::new(d.x, d.y)) else {
+                    crate::warn!(
+                        "input: no memory to drive the virtio-input touch screen '{}'",
+                        d.name()
+                    );
+                    continue;
+                };
+                let slots = d.slots.min(crate::usb::touch::MAX_CONTACTS);
+                VIRTIO_TOUCH.store(slots as u32, core::sync::atomic::Ordering::Release);
+                Decoder::Touch(t)
+            }
+            virtio::Kind::Other => {
+                crate::warn!(
+                    "input: virtio-input '{}' at {} is none of a keyboard, mouse, tablet or touch screen: not driven",
+                    d.name(),
+                    d.at
+                );
+                continue;
+            }
+        };
+        match d.kind {
+            virtio::Kind::Touch => crate::info!(
+                "input: virtio-input Touch '{}' at {}: a touch screen of {} slots (the first {} followed), X {}..{}, Y {}..{}",
                 d.name(),
-                d.at
+                d.at,
+                d.slots,
+                d.slots.min(crate::usb::touch::MAX_CONTACTS),
+                d.x.0,
+                d.x.1,
+                d.y.0,
+                d.y.1
             ),
+            virtio::Kind::Tablet => crate::info!(
+                "input: virtio-input Tablet '{}' at {}: an absolute pointer, X {}..{}, Y {}..{}",
+                d.name(),
+                d.at,
+                d.x.0,
+                d.x.1,
+                d.y.0,
+                d.y.1
+            ),
+            kind => crate::info!("input: virtio-input {kind:?} '{}' at {}", d.name(), d.at),
+        }
+        if driven.try_push((d, decoder)).is_err() {
+            crate::warn!("input: no memory to drive a virtio-input device");
         }
     }
     if !driven.is_empty() {
@@ -207,7 +287,6 @@ fn input_thread(_: usize) {
     let mut packet = Packet { size: ps2.as_ref().map_or(3, |p| p.1), ..Packet::default() };
     let mut keys = Keys::default();
     let mut mouse = Coalescer::default();
-    let mut report = Report::default();
     let mut held = 0u8;
     loop {
         // Moves with the buttons held are summed (one redraw per poll);
@@ -225,17 +304,30 @@ fn input_thread(_: usize) {
             let Some((dx, dy, buttons, dz)) = packet.push(byte) else { continue };
             pointer(dx, dy, buttons, dz, &mut held, &mut mouse, &mut deliver);
         }
-        for d in &mut devices {
-            let keyboard = d.kind == virtio::Kind::Keyboard;
+        for (d, decoder) in &mut devices {
+            let keyboard = matches!(decoder, Decoder::Keyboard);
             d.poll(|e| {
                 let read = if keyboard { &EVENTS_READ.keyboard } else { &EVENTS_READ.mouse };
                 read.fetch_add(1, core::sync::atomic::Ordering::Release);
-                if keyboard {
-                    if let Some((vk, scan, extended, down)) = virtio_key(e) {
-                        key(vk, scan, extended, down, &mut mouse, &mut deliver);
+                match decoder {
+                    Decoder::Keyboard => {
+                        if let Some((vk, scan, extended, down)) = virtio_key(e) {
+                            key(vk, scan, extended, down, &mut mouse, &mut deliver);
+                        }
                     }
-                } else if let Some((dx, dy, buttons, dz)) = report.push(e) {
-                    pointer(dx, dy, buttons, dz, &mut held, &mut mouse, &mut deliver);
+                    Decoder::Mouse(report) => {
+                        if let Some((dx, dy, buttons, dz)) = report.push(e) {
+                            pointer(dx, dy, buttons, dz, &mut held, &mut mouse, &mut deliver);
+                        }
+                    }
+                    Decoder::Tablet(t) => {
+                        if let Some(e) = t.push(e) {
+                            positioned(e, &mut held, &mut mouse, &mut deliver);
+                        }
+                    }
+                    Decoder::Touch(t) => {
+                        t.push(e, |e| positioned(e, &mut held, &mut mouse, &mut deliver))
+                    }
                 }
             });
         }
@@ -258,6 +350,7 @@ fn input_thread(_: usize) {
                     &mut mouse,
                     &mut deliver,
                 ),
+                e => positioned(e, &mut held, &mut mouse, &mut deliver),
             });
             USB_REPORTS_READ.keyboard.fetch_add(k, core::sync::atomic::Ordering::Release);
             USB_REPORTS_READ.mouse.fetch_add(m, core::sync::atomic::Ordering::Release);
@@ -307,6 +400,171 @@ fn pointer(
         crate::nt::desktop::wheel_event(dz);
     }
     mouse.packet(dx, dy, buttons, deliver);
+}
+
+/// A tablet's position or a touch contact (`hid::Event::Absolute`,
+/// `Touch`) to the desktop, the mouse's moves before it first.
+fn positioned(
+    e: crate::usb::hid::Event,
+    held: &mut u8,
+    mouse: &mut Coalescer,
+    deliver: &mut impl FnMut(i64, i64, u8),
+) {
+    use crate::usb::hid::{Event, Phase};
+    use core::sync::atomic::Ordering::Relaxed;
+    mouse.flush(deliver);
+    let launch = match e {
+        Event::Absolute { x, y, buttons, dz } => {
+            ABSOLUTE.fetch_add(1, Relaxed);
+            PACKETS.fetch_add(1, Relaxed);
+            if buttons & !*held != 0 {
+                PRESSES.fetch_add(1, Relaxed);
+            }
+            *held = buttons;
+            if dz != 0 {
+                WHEEL_EVENTS.fetch_add(1, Relaxed);
+                WHEEL_NOTCHES.fetch_add(i64::from(dz), Relaxed);
+                crate::nt::desktop::wheel_event(i64::from(dz));
+            }
+            crate::nt::desktop::pointer_abs(x, y, buttons)
+        }
+        Event::Touch { id, x, y, phase } => {
+            match phase {
+                Phase::Down => TOUCH_DOWNS.fetch_add(1, Relaxed),
+                Phase::Move => TOUCH_MOVES.fetch_add(1, Relaxed),
+                Phase::Up => TOUCH_UPS.fetch_add(1, Relaxed),
+            };
+            crate::nt::desktop::touch_event(id, x, y, phase)
+        }
+        Event::Key { .. } | Event::Pointer { .. } => None,
+    };
+    if let Some((session, program)) = launch {
+        crate::nt::action::start_from_menu(session, program);
+    }
+}
+
+/// How a virtio-input device's events are read.
+enum Decoder {
+    Keyboard,
+    Mouse(Report),
+    Tablet(Tablet),
+    Touch(alloc::boxed::Box<MultiTouch>),
+}
+
+/// A virtio-input tablet's events gathered into positions: ABS_X, ABS_Y,
+/// the buttons and the wheel until SYN_REPORT ends a report.
+#[derive(Default)]
+struct Tablet {
+    x: (i32, i32),
+    y: (i32, i32),
+    at: (i32, i32),
+    buttons: u8,
+    dz: i32,
+    pending: bool,
+}
+
+impl Tablet {
+    fn push(&mut self, e: virtio::Event) -> Option<crate::usb::hid::Event> {
+        use crate::usb::hid::{Event, normalize};
+        match (e.kind, e.code) {
+            (virtio::EV_ABS, virtio::ABS_X) => self.at.0 = e.value,
+            (virtio::EV_ABS, virtio::ABS_Y) => self.at.1 = e.value,
+            (virtio::EV_REL, virtio::REL_WHEEL) => self.dz += e.value,
+            (virtio::EV_KEY, code) => {
+                let bit = match code {
+                    virtio::BTN_LEFT => 1,
+                    virtio::BTN_RIGHT => 2,
+                    virtio::BTN_MIDDLE => 4,
+                    _ => return None,
+                };
+                if e.value != 0 {
+                    self.buttons |= bit;
+                } else {
+                    self.buttons &= !bit;
+                }
+            }
+            (virtio::EV_SYN, virtio::SYN_REPORT) => {
+                if !core::mem::take(&mut self.pending) {
+                    return None;
+                }
+                return Some(Event::Absolute {
+                    x: normalize(self.at.0, self.x),
+                    y: normalize(self.at.1, self.y),
+                    buttons: self.buttons,
+                    dz: core::mem::take(&mut self.dz),
+                });
+            }
+            _ => return None,
+        }
+        self.pending = true;
+        None
+    }
+}
+
+/// A virtio-input touch screen's slots (evdev's multi-touch protocol B):
+/// ABS_MT_SLOT picks a slot, ABS_MT_TRACKING_ID gives it a contact (-1:
+/// lifted), the positions move it; each SYN_REPORT is a frame of the
+/// slots holding contacts, which `usb::touch::Tracker` turns into downs,
+/// moves and lifts as a USB touch screen's frames.
+struct MultiTouch {
+    x: (i32, i32),
+    y: (i32, i32),
+    slot: usize,
+    /// Each slot's tracking ID (-1 none) and position.
+    slots: [(i32, i32, i32); crate::usb::touch::MAX_CONTACTS],
+    tracker: crate::usb::touch::Tracker,
+    pending: bool,
+}
+
+impl MultiTouch {
+    fn new(x: (i32, i32), y: (i32, i32)) -> Self {
+        Self {
+            x,
+            y,
+            slot: 0,
+            slots: [(-1, 0, 0); crate::usb::touch::MAX_CONTACTS],
+            tracker: crate::usb::touch::Tracker::default(),
+            pending: false,
+        }
+    }
+
+    fn push(&mut self, e: virtio::Event, f: impl FnMut(crate::usb::hid::Event)) {
+        use crate::usb::touch::{Contact, MAX_CONTACTS};
+        let n = MAX_CONTACTS;
+        match (e.kind, e.code) {
+            // A slot past those followed: its events go nowhere.
+            (virtio::EV_ABS, virtio::ABS_MT_SLOT) => self.slot = e.value.max(0) as usize,
+            (virtio::EV_ABS, virtio::ABS_MT_TRACKING_ID) if self.slot < n => {
+                self.slots[self.slot].0 = e.value
+            }
+            (virtio::EV_ABS, virtio::ABS_MT_POSITION_X) if self.slot < n => {
+                self.slots[self.slot].1 = e.value
+            }
+            (virtio::EV_ABS, virtio::ABS_MT_POSITION_Y) if self.slot < n => {
+                self.slots[self.slot].2 = e.value
+            }
+            (virtio::EV_SYN, virtio::SYN_REPORT) => {
+                if !core::mem::take(&mut self.pending) {
+                    return;
+                }
+                let mut frame = [Contact::default(); MAX_CONTACTS];
+                let mut k = 0;
+                for &(id, x, y) in self.slots.iter().filter(|s| s.0 >= 0) {
+                    frame[k] = Contact {
+                        id: id as u32,
+                        tip: true,
+                        x: crate::usb::hid::normalize(x, self.x),
+                        y: crate::usb::hid::normalize(y, self.y),
+                    };
+                    k += 1;
+                }
+                self.tracker.frame(&frame[..k], f);
+                return;
+            }
+            _ => return,
+        }
+        self.pending = true;
+    }
 }
 
 /// A virtio-input keyboard's event as (virtual key, set 1 scan code,
@@ -477,7 +735,8 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::virtio::{self, Event};
-    use super::{Coalescer, Keys, Packet, Report, virtio_key};
+    use super::{Coalescer, Keys, MultiTouch, Packet, Report, Tablet, virtio_key};
+    use crate::usb::hid::{Event as Hid, Phase};
 
     fn ev(kind: u16, code: u16, value: i32) -> Event {
         Event { kind, code, value }
@@ -500,6 +759,62 @@ mod tests {
         assert_eq!(r.push(ev(virtio::EV_REL, virtio::REL_WHEEL, 1)), None);
         assert_eq!(r.push(ev(virtio::EV_SYN, virtio::SYN_REPORT, 0)), Some((0, 0, 2, 1)));
         assert_eq!(r.push(ev(virtio::EV_SYN, virtio::SYN_REPORT, 0)), None);
+    }
+
+    #[test]
+    fn a_virtio_tablet_reports_positions() {
+        let mut t = Tablet { x: (0, 0x7fff), y: (0, 0x7fff), ..Tablet::default() };
+        assert_eq!(t.push(ev(virtio::EV_ABS, virtio::ABS_X, 0x7fff)), None);
+        assert_eq!(t.push(ev(virtio::EV_ABS, virtio::ABS_Y, 0)), None);
+        assert_eq!(t.push(ev(virtio::EV_KEY, virtio::BTN_LEFT, 1)), None);
+        assert_eq!(
+            t.push(ev(virtio::EV_SYN, virtio::SYN_REPORT, 0)),
+            Some(Hid::Absolute { x: 65535, y: 0, buttons: 1, dz: 0 })
+        );
+        assert_eq!(t.push(ev(virtio::EV_SYN, virtio::SYN_REPORT, 0)), None);
+    }
+
+    #[test]
+    fn virtio_multitouch_slots_become_contacts() {
+        let mut t = MultiTouch::new((0, 0x7fff), (0, 0x7fff));
+        let mut got = std::vec::Vec::new();
+        let mut push = |t: &mut MultiTouch, kind, code, value| {
+            t.push(ev(kind, code, value), |e| got.push(e));
+        };
+        // Slot 0 down at the top left, slot 1 at the bottom right, one
+        // report; then slot 0 moves; then slot 0 lifts; then slot 1.
+        for (code, value) in [
+            (virtio::ABS_MT_SLOT, 0),
+            (virtio::ABS_MT_TRACKING_ID, 100),
+            (virtio::ABS_MT_POSITION_X, 0),
+            (virtio::ABS_MT_POSITION_Y, 0),
+            (virtio::ABS_MT_SLOT, 1),
+            (virtio::ABS_MT_TRACKING_ID, 101),
+            (virtio::ABS_MT_POSITION_X, 0x7fff),
+            (virtio::ABS_MT_POSITION_Y, 0x7fff),
+        ] {
+            push(&mut t, virtio::EV_ABS, code, value);
+        }
+        push(&mut t, virtio::EV_SYN, virtio::SYN_REPORT, 0);
+        push(&mut t, virtio::EV_ABS, virtio::ABS_MT_SLOT, 0);
+        push(&mut t, virtio::EV_ABS, virtio::ABS_MT_POSITION_X, 0x7fff);
+        push(&mut t, virtio::EV_SYN, virtio::SYN_REPORT, 0);
+        push(&mut t, virtio::EV_ABS, virtio::ABS_MT_TRACKING_ID, -1);
+        push(&mut t, virtio::EV_SYN, virtio::SYN_REPORT, 0);
+        push(&mut t, virtio::EV_ABS, virtio::ABS_MT_SLOT, 1);
+        push(&mut t, virtio::EV_ABS, virtio::ABS_MT_TRACKING_ID, -1);
+        push(&mut t, virtio::EV_SYN, virtio::SYN_REPORT, 0);
+        let touch = |id, x, y, phase| Hid::Touch { id, x, y, phase };
+        assert_eq!(
+            got,
+            [
+                touch(100, 0, 0, Phase::Down),
+                touch(101, 65535, 65535, Phase::Down),
+                touch(100, 65535, 0, Phase::Move),
+                touch(100, 65535, 0, Phase::Up),
+                touch(101, 65535, 65535, Phase::Up),
+            ]
+        );
     }
 
     #[test]

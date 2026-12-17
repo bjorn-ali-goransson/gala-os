@@ -22,14 +22,20 @@ macro_rules! log {
 pub mod cdc;
 pub mod hid;
 pub mod serial;
+pub mod touch;
 pub mod xhci;
 
 #[cfg(not(test))]
 pub use kernel::{
     dump, init, log_net_stats, net_adapter, net_receive, net_send, net_states, poll, present,
     serial_generation, serial_line, serial_modem, serial_ports, serial_purge, serial_receive,
-    serial_send, serial_tx_idle, stats,
+    serial_send, serial_tx_idle, stats, touch_screens,
 };
+
+#[cfg(test)]
+pub fn touch_screens() -> (u32, u32) {
+    (0, 0)
+}
 
 /// The host tests drive the controller model directly.
 #[cfg(test)]
@@ -297,6 +303,11 @@ mod kernel {
         for (port, state) in dev.ports().filter(|(_, p)| *p != super::xhci::Port::Empty) {
             info!("statedump: usb: port {port}: {state:?}");
         }
+        for (port, contacts, down, broken, strays, ignored) in dev.touch_list() {
+            info!(
+                "statedump: usb: touch screen on port {port}: up to {contacts} contacts, {down} down now; {broken} frames cut short, {strays} reports outside a frame, {ignored} contacts past the maximum ignored"
+            );
+        }
         for (port, id, slot, kind, vendor, product, used) in dev.device_list() {
             info!(
                 "statedump: usb: device {id} on port {port}, slot {slot}: {kind} {vendor:04x}:{product:04x}{}",
@@ -435,6 +446,12 @@ mod kernel {
     /// Purges serial adapter `id` (`Xhci::serial_purge`).
     pub fn serial_purge(id: u32, rx: bool, tx: bool) -> Result<(), serial::Failure> {
         USB.lock().as_mut().ok_or(serial::Failure::Gone)?.serial_purge(id, rx, tx)
+    }
+
+    /// The touch screens in use and the most contacts any follows
+    /// (`input::touch_screens`).
+    pub fn touch_screens() -> (u32, u32) {
+        USB.lock().as_ref().map_or((0, 0), |dev| dev.touch_screens())
     }
 
     /// The counters and the events no one asked for.

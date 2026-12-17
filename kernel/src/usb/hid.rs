@@ -2,7 +2,11 @@
 //! turned into key presses and pointer moves: a boot-protocol keyboard's
 //! 8-byte report diffed against the one before, and a mouse's report laid
 //! out by its report descriptor (buttons, X, Y, wheel), or the boot
-//! layout when the descriptor gives none of them.
+//! layout when the descriptor gives none of them. A pointer whose X and
+//! Y are absolute (a tablet: QEMU's `usb-tablet`) gives positions over
+//! its logical extents instead of moves. Report descriptors are read by
+//! `walk`, which `parse_mouse` and the touch screens' `touch::parse`
+//! share.
 //!
 //! Pure logic, so that it runs on the host (`tests`).
 
@@ -15,6 +19,34 @@ pub enum Event {
     /// The pointer moved (dy screen-down), the buttons now held (1 left,
     /// 2 right, 4 middle), wheel notches (positive away from the user).
     Pointer { dx: i32, dy: i32, buttons: u8, dz: i32 },
+    /// An absolute pointer (a tablet) is at (x, y), each over its
+    /// device's extent as 0..=65535 (`normalize`), with these buttons and
+    /// wheel notches.
+    Absolute { x: u16, y: u16, buttons: u8, dz: i32 },
+    /// A touch screen's contact `id` (the device's Contact Identifier)
+    /// went down, moved or lifted at (x, y), each 0..=65535 over the
+    /// screen (`touch::Tracker`).
+    Touch { id: u32, x: u16, y: u16, phase: Phase },
+}
+
+/// What a touch contact did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Down,
+    Move,
+    Up,
+}
+
+/// `v` over `min..=max` as 0..=65535, rounded (clamped to the extent:
+/// Microsoft's touch screen requirements take a value outside it as the
+/// nearest bound).
+pub fn normalize(v: i32, (min, max): (i32, i32)) -> u16 {
+    if max <= min {
+        return 0;
+    }
+    let span = i64::from(max) - i64::from(min);
+    let at = (i64::from(v.clamp(min, max)) - i64::from(min)) * 65535;
+    ((at + span / 2) / span) as u16
 }
 
 /// A field of a report: its bit offset (after the report ID byte), its
@@ -42,6 +74,21 @@ impl Field {
             v as i32
         }
     }
+
+    /// Writes `v` into the field in `data` (bits past its end are not
+    /// written): a feature report the host sends.
+    pub fn put(&self, data: &mut [u8], v: i32) {
+        for i in 0..usize::from(self.size.min(32)) {
+            let bit = usize::from(self.offset) + i;
+            if let Some(b) = data.get_mut(bit / 8) {
+                if (v as u32) >> i & 1 != 0 {
+                    *b |= 1 << (bit % 8);
+                } else {
+                    *b &= !(1 << (bit % 8));
+                }
+            }
+        }
+    }
 }
 
 /// Where a mouse report keeps its buttons, moves and wheel.
@@ -54,6 +101,9 @@ pub struct MouseLayout {
     pub x: Option<Field>,
     pub y: Option<Field>,
     pub wheel: Option<Field>,
+    /// X's and Y's logical extents when they are absolute (a tablet):
+    /// the reports are positions, not moves.
+    pub absolute: Option<[(i32, i32); 2]>,
 }
 
 impl MouseLayout {
@@ -68,6 +118,7 @@ impl MouseLayout {
             x: byte(1),
             y: byte(2),
             wheel: None,
+            absolute: None,
         }
     }
 
@@ -90,7 +141,16 @@ impl MouseLayout {
                 buttons |= 1 << i;
             }
         }
-        Some(Event::Pointer { dx: get(&self.x), dy: get(&self.y), buttons, dz: get(&self.wheel) })
+        let dz = get(&self.wheel);
+        Some(match self.absolute {
+            Some([xr, yr]) => Event::Absolute {
+                x: normalize(get(&self.x), xr),
+                y: normalize(get(&self.y), yr),
+                buttons,
+                dz,
+            },
+            None => Event::Pointer { dx: get(&self.x), dy: get(&self.y), buttons, dz },
+        })
     }
 }
 
@@ -99,31 +159,82 @@ impl MouseLayout {
 pub enum ParseError {
     /// An item runs past the descriptor's end.
     Truncated,
-    /// Push nested deeper than the parser keeps.
+    /// Push or collections nested deeper than the parser keeps.
     TooDeep,
     /// No X and Y of the Generic Desktop page in any input report.
     NoPointer,
+    /// No touch screen collection (Digitizers page, Touch Screen) with
+    /// contacts that have a tip switch, X and Y.
+    NoTouch,
+}
+
+/// Which report a main item adds to (HID 1.11 6.2.2.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Main {
+    Input,
+    Output,
+    Feature,
+}
+
+/// One data field of a report, as the descriptor declares it (`walk`):
+/// a variable main item's field with its usage, and the global and
+/// collection state it was declared in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub main: Main,
+    /// The report ID in force (0 where the descriptor declares none).
+    pub report_id: u8,
+    pub field: Field,
+    /// The usage's page and ID.
+    pub page: u16,
+    pub usage: u16,
+    pub logical: (i32, i32),
+    pub physical: (i32, i32),
+    pub unit: u32,
+    pub unit_exponent: i8,
+    /// The main item's Relative flag (bit 2): moves, not positions.
+    pub relative: bool,
+    /// The top-level (application) collection's usage, page << 16 | ID.
+    pub application: u32,
+    /// The innermost collection's number (collections numbered in the
+    /// descriptor's order from 1; 0 outside any) and how deep it is (1:
+    /// the application collection itself).
+    pub collection: u16,
+    pub depth: u8,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Globals {
     page: u16,
     logical_min: i32,
+    logical_max: i32,
+    physical_min: i32,
+    physical_max: i32,
+    unit: u32,
+    exponent: i8,
     size: u32,
     count: u32,
     report_id: u8,
 }
 
 const USAGES: usize = 16;
-const PAGE_DESKTOP: u16 = 0x01;
-const PAGE_BUTTON: u16 = 0x09;
+/// Report IDs whose fields `walk` counts the bit offsets of (per main
+/// item kind).
+const IDS: usize = 16;
+const COLLECTIONS: usize = 8;
+pub const PAGE_DESKTOP: u16 = 0x01;
+pub const PAGE_BUTTON: u16 = 0x09;
+pub const PAGE_DIGITIZER: u16 = 0x0d;
 const USAGE_X: u16 = 0x30;
 const USAGE_Y: u16 = 0x31;
 const USAGE_WHEEL: u16 = 0x38;
 
-/// Lays out a mouse's input report from its report descriptor (HID 1.11
-/// section 6.2.2): the fields of the first report ID that has X and Y.
-pub fn parse_mouse(desc: &[u8]) -> Result<MouseLayout, ParseError> {
+/// Walks report descriptor `desc` (HID 1.11 section 6.2.2) and hands
+/// each data field of a variable main item to `f`, with its bit offset
+/// in its report (each report ID's fields of each kind counted from 0,
+/// after the ID byte), and whether the descriptor declares report IDs at
+/// all (the second value: when it does, every report starts with its ID).
+pub fn walk(desc: &[u8], mut f: impl FnMut(&Item)) -> Result<bool, ParseError> {
     let mut g = Globals::default();
     let mut stack = [Globals::default(); 4];
     let mut depth = 0;
@@ -132,13 +243,19 @@ pub fn parse_mouse(desc: &[u8]) -> Result<MouseLayout, ParseError> {
     let mut usages = [0u32; USAGES];
     let mut n_usages = 0;
     let (mut usage_min, mut usage_max) = (None::<u32>, None::<u32>);
-    // Bit offsets per report ID seen (an ID's fields count from its own 0).
-    let mut offsets = [(0u8, 0u32); 8];
+    // Bit offsets per (kind, report ID) seen.
+    let mut offsets = [(Main::Input, 0u8, 0u32); IDS];
     let mut ids = 0;
-    let mut chosen: Option<MouseLayout> = None;
-    let mut layouts = [(0u8, MouseLayout::default()); 8];
     let mut any_id = false;
+    // Open collections' numbers; the application's usage.
+    let mut open = [0u16; COLLECTIONS];
+    let mut opened = 0usize;
+    let mut numbered = 0u16;
+    let mut application = 0u32;
     let mut at = 0;
+    let full = |page: u16, size: usize, value: u32| {
+        if size == 4 { value } else { u32::from(page) << 16 | (value & 0xffff) }
+    };
     while at < desc.len() {
         let prefix = desc[at];
         if prefix == 0xfe {
@@ -164,14 +281,19 @@ pub fn parse_mouse(desc: &[u8]) -> Result<MouseLayout, ParseError> {
         };
         let (kind, tag) = (prefix >> 2 & 3, prefix >> 4);
         match (kind, tag) {
-            // Main: Input.
-            (0, 8) => {
+            // Main: Input, Output, Feature.
+            (0, 8) | (0, 9) | (0, 11) => {
+                let main = match tag {
+                    8 => Main::Input,
+                    9 => Main::Output,
+                    _ => Main::Feature,
+                };
                 let id = g.report_id;
-                let slot = match offsets[..ids].iter().position(|(i, _)| *i == id) {
+                let slot = match offsets[..ids].iter().position(|(m, i, _)| *m == main && *i == id)
+                {
                     Some(s) => s,
                     None if ids < offsets.len() => {
-                        offsets[ids] = (id, 0);
-                        layouts[ids] = (id, MouseLayout::default());
+                        offsets[ids] = (main, id, 0);
                         ids += 1;
                         ids - 1
                     }
@@ -179,9 +301,16 @@ pub fn parse_mouse(desc: &[u8]) -> Result<MouseLayout, ParseError> {
                 };
                 let variable = value & 2 != 0;
                 let constant = value & 1 != 0;
+                // A logical maximum below the minimum is a device's
+                // unsigned maximum written in too few bytes (0x25 0xff).
+                let logical_max = if g.logical_max < g.logical_min && g.logical_min >= 0 {
+                    g.logical_max & mask(g.size)
+                } else {
+                    g.logical_max
+                };
                 for i in 0..g.count {
-                    let offset = offsets[slot].1;
-                    offsets[slot].1 += g.size;
+                    let offset = offsets[slot].2;
+                    offsets[slot].2 += g.size;
                     if constant || !variable || g.size == 0 || g.size > 32 {
                         continue;
                     }
@@ -193,38 +322,53 @@ pub fn parse_mouse(desc: &[u8]) -> Result<MouseLayout, ParseError> {
                             .filter(|u| usage_max.is_none_or(|max| *u <= max))
                     };
                     let Some(usage) = usage else { continue };
-                    let (page, id16) = if usage > 0xffff {
-                        ((usage >> 16) as u16, usage as u16)
-                    } else {
-                        (g.page, usage as u16)
-                    };
                     let Ok(offset) = u16::try_from(offset) else { continue };
-                    let field =
-                        Some(Field { offset, size: g.size as u8, signed: g.logical_min < 0 });
-                    let l = &mut layouts[slot].1;
-                    match (page, id16) {
-                        (PAGE_BUTTON, 1..=3) => {
-                            let b = &mut l.buttons[usize::from(id16 - 1)];
-                            if b.is_none() {
-                                *b = field;
-                            }
-                        }
-                        (PAGE_DESKTOP, USAGE_X) if l.x.is_none() => l.x = field,
-                        (PAGE_DESKTOP, USAGE_Y) if l.y.is_none() => l.y = field,
-                        (PAGE_DESKTOP, USAGE_WHEEL) if l.wheel.is_none() => l.wheel = field,
-                        _ => {}
-                    }
+                    f(&Item {
+                        main,
+                        report_id: id,
+                        field: Field { offset, size: g.size as u8, signed: g.logical_min < 0 },
+                        page: (usage >> 16) as u16,
+                        usage: usage as u16,
+                        logical: (g.logical_min, logical_max),
+                        physical: (g.physical_min, g.physical_max),
+                        unit: g.unit,
+                        unit_exponent: g.exponent,
+                        relative: value & 4 != 0,
+                        application,
+                        collection: if opened > 0 { open[opened - 1] } else { 0 },
+                        depth: opened as u8,
+                    });
                 }
                 n_usages = 0;
                 (usage_min, usage_max) = (None, None);
             }
-            // Main: Output, Feature, Collection, End Collection.
+            // Main: Collection.
+            (0, 10) => {
+                if opened == open.len() {
+                    return Err(ParseError::TooDeep);
+                }
+                numbered += 1;
+                open[opened] = numbered;
+                if opened == 0 {
+                    application = if n_usages > 0 { usages[0] } else { 0 };
+                }
+                opened += 1;
+                n_usages = 0;
+                (usage_min, usage_max) = (None, None);
+            }
+            // Main: End Collection.
             (0, _) => {
+                opened = opened.saturating_sub(1);
                 n_usages = 0;
                 (usage_min, usage_max) = (None, None);
             }
             (1, 0) => g.page = value as u16,
             (1, 1) => g.logical_min = signed,
+            (1, 2) => g.logical_max = signed,
+            (1, 3) => g.physical_min = signed,
+            (1, 4) => g.physical_max = signed,
+            (1, 5) => g.exponent = ((value as i8) << 4) >> 4,
+            (1, 6) => g.unit = value,
             (1, 7) => g.size = value,
             (1, 8) => {
                 g.report_id = value as u8;
@@ -247,27 +391,73 @@ pub fn parse_mouse(desc: &[u8]) -> Result<MouseLayout, ParseError> {
             (1, _) => {}
             (2, 0) => {
                 if n_usages < USAGES {
-                    usages[n_usages] =
-                        if size == 4 { value } else { u32::from(g.page) << 16 | value };
+                    usages[n_usages] = full(g.page, size, value);
                     n_usages += 1;
                 }
             }
-            (2, 1) => {
-                usage_min = Some(if size == 4 { value } else { u32::from(g.page) << 16 | value })
-            }
-            (2, 2) => {
-                usage_max = Some(if size == 4 { value } else { u32::from(g.page) << 16 | value })
-            }
+            (2, 1) => usage_min = Some(full(g.page, size, value)),
+            (2, 2) => usage_max = Some(full(g.page, size, value)),
             _ => {}
         }
     }
+    Ok(any_id)
+}
+
+/// The low `bits` bits set (all for 32 or more).
+fn mask(bits: u32) -> i32 {
+    if bits >= 32 || bits == 0 { -1 } else { ((1u32 << bits) - 1) as i32 }
+}
+
+/// Lays out a mouse's input report from its report descriptor (HID 1.11
+/// section 6.2.2): the fields of the first report ID that has X and Y.
+/// X and Y absolute (the Relative flag clear) make it a tablet's.
+pub fn parse_mouse(desc: &[u8]) -> Result<MouseLayout, ParseError> {
+    let mut layouts = [(0u8, MouseLayout::default()); 8];
+    let mut ids = 0;
+    let any_id = walk(desc, |item| {
+        if item.main != Main::Input {
+            return;
+        }
+        let slot = match layouts[..ids].iter().position(|(i, _)| *i == item.report_id) {
+            Some(s) => s,
+            None if ids < layouts.len() => {
+                layouts[ids] = (item.report_id, MouseLayout::default());
+                ids += 1;
+                ids - 1
+            }
+            None => return,
+        };
+        let l = &mut layouts[slot].1;
+        let field = Some(item.field);
+        match (item.page, item.usage) {
+            (PAGE_BUTTON, 1..=3) => {
+                let b = &mut l.buttons[usize::from(item.usage - 1)];
+                if b.is_none() {
+                    *b = field;
+                }
+            }
+            (PAGE_DESKTOP, USAGE_X) if l.x.is_none() => {
+                l.x = field;
+                if !item.relative {
+                    l.absolute = Some([item.logical, (0, 0)]);
+                }
+            }
+            (PAGE_DESKTOP, USAGE_Y) if l.y.is_none() => {
+                l.y = field;
+                if let Some(a) = l.absolute.as_mut() {
+                    a[1] = item.logical;
+                }
+            }
+            (PAGE_DESKTOP, USAGE_WHEEL) if l.wheel.is_none() => l.wheel = field,
+            _ => {}
+        }
+    })?;
     for (id, l) in &layouts[..ids] {
         if l.x.is_some() && l.y.is_some() {
-            chosen = Some(MouseLayout { report_id: any_id.then_some(*id), ..*l });
-            break;
+            return Ok(MouseLayout { report_id: any_id.then_some(*id), ..*l });
         }
     }
-    chosen.ok_or(ParseError::NoPointer)
+    Err(ParseError::NoPointer)
 }
 
 /// A boot-protocol keyboard: each report (modifier bits, a reserved
@@ -558,6 +748,53 @@ mod tests {
             Err(ParseError::NoPointer)
         );
         assert_eq!(parse_mouse(&[0x05, 0x01, 0x26, 0xff]), Err(ParseError::Truncated));
+    }
+
+    /// A tablet's descriptor, written for this test from HID 1.11's
+    /// items: five buttons, X and Y absolute over 0..=4095 (16 bits each),
+    /// a relative wheel.
+    const TABLET: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29,
+        0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x03, 0x81, 0x01,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x0f, 0x75, 0x10, 0x95, 0x02,
+        0x81, 0x02, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xc0,
+        0xc0,
+    ];
+
+    #[test]
+    fn a_tablet_reports_positions() {
+        let l = parse_mouse(TABLET).unwrap();
+        assert_eq!(l.absolute, Some([(0, 4095), (0, 4095)]));
+        assert_eq!(l.x, Some(Field { offset: 8, size: 16, signed: false }));
+        // The left button at X 4095 (the right edge), Y 0x800 (just past
+        // the middle), a notch towards the user.
+        assert_eq!(
+            l.decode(&[1, 0xff, 0x0f, 0x00, 0x08, 0xff]),
+            Some(Event::Absolute { x: 65535, y: 32776, buttons: 1, dz: -1 })
+        );
+    }
+
+    #[test]
+    fn positions_are_normalized_and_clamped() {
+        assert_eq!(normalize(0, (0, 0x7fff)), 0);
+        assert_eq!(normalize(0x7fff, (0, 0x7fff)), 65535);
+        assert_eq!(normalize(-5, (0, 100)), 0);
+        assert_eq!(normalize(500, (0, 100)), 65535);
+        assert_eq!(normalize(50, (0, 100)), 32768);
+        assert_eq!(normalize(0, (-100, 100)), 32768);
+        assert_eq!(normalize(3, (3, 3)), 0);
+    }
+
+    #[test]
+    fn an_unsigned_maximum_in_one_byte() {
+        // Logical 0..0xff written `0x25 0xff` (-1 as the item says).
+        let desc: &[u8] = &[
+            0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x25, 0xff,
+            0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0xc0,
+        ];
+        let mut seen = std::vec::Vec::new();
+        walk(desc, |i| seen.push(i.logical)).unwrap();
+        assert_eq!(seen, [(0, 255), (0, 255)]);
     }
 
     #[test]
