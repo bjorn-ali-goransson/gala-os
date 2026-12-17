@@ -72,10 +72,16 @@ const SEATED_TESTS: &[&str] = &["gtk_test"];
 /// like the others, not run here. Their expected.txt is written from the
 /// specification (each says so in its header) and checked by their gala
 /// scenarios only.
-const INPUT_TESTS: &[(&str, &str)] = &[(
-    "wl_input_test",
-    "needs a compositor with input devices; weston's headless backend has none (lx_wl_input)",
-)];
+const NOT_RECORDED: &[(&str, &str)] = &[
+    (
+        "wl_input_test",
+        "needs a compositor with input devices; weston's headless backend has none (lx_wl_input)",
+    ),
+    (
+        "serial_test",
+        "needs a serial port with xtask's peer at its far end (lx_serial, lx_usb_serial)",
+    ),
+];
 
 /// How long one program may run.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -101,7 +107,7 @@ pub fn lx_expect(args: &[String]) -> Result {
     let mut failed = Vec::new();
     let mut skipped = 0;
     for test in &tests {
-        if let Some((_, why)) = INPUT_TESTS.iter().find(|(t, _)| t == test) {
+        if let Some((_, why)) = NOT_RECORDED.iter().find(|(t, _)| t == test) {
             eprintln!("lx-expect: {test}: not run on Linux: {why}");
             skipped += 1;
             continue;

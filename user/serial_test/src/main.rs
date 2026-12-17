@@ -69,6 +69,35 @@
 //!   WaitCommEvent returns EV_RXCHAR once a byte arrives.
 //! - Closed, the port opens again.
 //!
+//! Then the port opened for overlapped I/O (FILE_FLAG_OVERLAPPED), from
+//! the documentation of ReadFile, WriteFile, WaitCommEvent,
+//! GetOverlappedResult, SetCommMask, PurgeComm, CancelIoEx, CancelIo
+//! and GetQueuedCompletionStatus:
+//!
+//! - A read with nothing received yet does not complete in its call:
+//!   ReadFile returns FALSE with ERROR_IO_PENDING, GetOverlappedResult
+//!   without waiting fails with ERROR_IO_INCOMPLETE and the OVERLAPPED's
+//!   event is not signaled. Once the answer to a line written comes, it
+//!   completes: GetOverlappedResult returns TRUE with its bytes, the
+//!   event is signaled. A write completes at once or later (either is
+//!   documented), with all its bytes.
+//! - WaitCommEvent with nothing received pends (ERROR_IO_PENDING) and
+//!   completes with EV_RXCHAR once a byte comes.
+//! - SetCommMask while a WaitCommEvent pends: "WaitCommEvent returns
+//!   immediately" with the mask set to zero.
+//! - CancelIoEx ends a pending read: GetOverlappedResult fails with
+//!   ERROR_OPERATION_ABORTED; a second CancelIoEx finds nothing
+//!   (ERROR_NOT_FOUND).
+//! - PurgeComm(PURGE_RXABORT) "terminates all outstanding overlapped
+//!   read operations": ERROR_OPERATION_ABORTED.
+//! - A pending read with only a 200 ms total timeout completes TRUE
+//!   with 0 bytes once it has passed.
+//! - With the handle on a completion port, a read that pended posts a
+//!   packet with the port's key, the OVERLAPPED and its bytes; a
+//!   WaitCommEvent that CancelIo ends posts one that
+//!   GetQueuedCompletionStatus reports as failed with
+//!   ERROR_OPERATION_ABORTED.
+//!
 //! Prints `serial_test: ok` and exits with 0, or prints `serial_test:
 //! check N got X (line L)` and exits with N.
 
@@ -119,6 +148,35 @@ unsafe extern "system" {
     fn SetCommMask(h: Handle, mask: u32) -> Bool;
     fn GetCommMask(h: Handle, mask: *mut u32) -> Bool;
     fn WaitCommEvent(h: Handle, mask: *mut u32, ov: usize) -> Bool;
+    fn GetOverlappedResult(h: Handle, ov: *mut Overlapped, bytes: *mut u32, wait: Bool) -> Bool;
+    fn CreateEventW(attrs: *mut c_void, manual: Bool, initial: Bool, name: *const u16) -> Handle;
+    fn ResetEvent(h: Handle) -> Bool;
+    fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn CancelIoEx(h: Handle, ov: *mut Overlapped) -> Bool;
+    fn CancelIo(h: Handle) -> Bool;
+    fn CreateIoCompletionPort(file: Handle, port: Handle, key: usize, threads: u32) -> Handle;
+    fn GetQueuedCompletionStatus(
+        port: Handle,
+        bytes: *mut u32,
+        key: *mut usize,
+        ov: *mut *mut Overlapped,
+        ms: u32,
+    ) -> Bool;
+}
+
+/// OVERLAPPED (minwinbase.h): Internal, InternalHigh, the offset, hEvent.
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u64,
+    event: Handle,
+}
+
+impl Overlapped {
+    fn with(event: Handle) -> Overlapped {
+        Overlapped { internal: 0, internal_high: 0, offset: 0, event }
+    }
 }
 
 #[link(name = "advapi32", kind = "raw-dylib")]
@@ -181,6 +239,13 @@ const FILE_TYPE_CHAR: u32 = 2;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const ERROR_IO_INCOMPLETE: u32 = 996;
+const ERROR_IO_PENDING: u32 = 997;
+const ERROR_NOT_FOUND: u32 = 1168;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const WAIT_TIMEOUT: u32 = 258;
+const PURGE_RXABORT: u32 = 2;
 
 const NOPARITY: u8 = 0;
 const EVENPARITY: u8 = 2;
@@ -429,6 +494,10 @@ fn device_path(name: &[u8]) -> [u16; 64] {
 }
 
 fn open(name: &[u8]) -> Handle {
+    open_with(name, 0)
+}
+
+fn open_with(name: &[u8], flags: u32) -> Handle {
     let path = device_path(name);
     // SAFETY: a NUL-terminated path; no template.
     unsafe {
@@ -439,7 +508,7 @@ fn open(name: &[u8]) -> Handle {
             0,
             null_mut(),
             OPEN_EXISTING,
-            0,
+            flags,
             null_mut(),
         )
     }
@@ -793,9 +862,10 @@ fn run() -> Result<(), u32> {
     c.eq(n as u64, len as u64)?;
     c.ok(buf[..len] == want[..len], u64::from(buf[0]))?;
 
-    // Closed, it opens again.
+    // Closed, it opens again; for overlapped I/O first.
     // SAFETY: the handle opened above.
     c.call(unsafe { CloseHandle(h) })?;
+    overlapped(&mut c, port, loopback)?;
     let h = open(port);
     c.ok(h != INVALID_HANDLE_VALUE, u64::from(unsafe { GetLastError() }))?;
     if m.hotplug {
@@ -803,6 +873,255 @@ fn run() -> Result<(), u32> {
     }
     // SAFETY: the handle just opened.
     c.call(unsafe { CloseHandle(h) })?;
+    Ok(())
+}
+
+/// A manual-reset event, not signaled.
+fn new_event(c: &mut Checks) -> Result<Handle, u32> {
+    // SAFETY: no attributes, no name.
+    let e = unsafe { CreateEventW(null_mut(), 1, 0, core::ptr::null()) };
+    c.ok(!e.is_null(), u64::from(unsafe { GetLastError() }))?;
+    Ok(e)
+}
+
+/// ReadFile of `buf.len()` bytes on an overlapped handle, expected to
+/// pend (nothing has been received for it yet).
+fn read_pends(c: &mut Checks, h: Handle, buf: &mut [u8], ov: &mut Overlapped) -> Result<(), u32> {
+    // SAFETY: the buffer and the OVERLAPPED outlive the request (the
+    // caller waits for it or cancels it before they go).
+    let r = unsafe {
+        SetLastError(0);
+        ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, null_mut(), ov as *mut Overlapped as usize)
+    };
+    c.fails(r as u64, ERROR_IO_PENDING)
+}
+
+/// GetOverlappedResult, waiting: TRUE and the bytes, or the error.
+fn result(h: Handle, ov: &mut Overlapped) -> Result<u32, u32> {
+    let mut n = 0;
+    // SAFETY: the request's OVERLAPPED and an output.
+    if unsafe { GetOverlappedResult(h, ov, &mut n, 1) } != 0 {
+        Ok(n)
+    } else {
+        // SAFETY: plain call.
+        Err(unsafe { GetLastError() })
+    }
+}
+
+/// WriteFile of `data` on an overlapped handle, done at once or later:
+/// all of it written.
+fn write_overlapped(c: &mut Checks, h: Handle, data: &[u8]) -> Result<(), u32> {
+    let event = new_event(c)?;
+    let mut ov = Overlapped::with(event);
+    // SAFETY: the bytes and the OVERLAPPED outlive the request (waited
+    // for below).
+    let r = unsafe {
+        SetLastError(0);
+        WriteFile(h, data.as_ptr(), data.len() as u32, null_mut(), &mut ov as *mut _ as usize)
+    };
+    // SAFETY: plain call.
+    let e = unsafe { GetLastError() };
+    c.ok(r != 0 || e == ERROR_IO_PENDING, u64::from(e))?;
+    let n = result(h, &mut ov);
+    info().s(b"overlapped write ").s(if r != 0 { b"done at once" } else { b"pended" }).print();
+    c.ok(n == Ok(data.len() as u32), n.map_or_else(u64::from, u64::from))?;
+    // SAFETY: the event made above.
+    c.call(unsafe { CloseHandle(event) })
+}
+
+/// The port opened for overlapped I/O: requests that pend and complete
+/// later, end through SetCommMask, CancelIoEx, PurgeComm and their
+/// timeouts, and report through an event and a completion port.
+fn overlapped(c: &mut Checks, port: &[u8], loopback: bool) -> Result<(), u32> {
+    let h = open_with(port, FILE_FLAG_OVERLAPPED);
+    c.ok(h != INVALID_HANDLE_VALUE, u64::from(unsafe { GetLastError() }))?;
+    set_timeouts(c, h, [0, 0, 5000, 0, 5000])?;
+    // SAFETY: plain call.
+    c.call(unsafe { PurgeComm(h, PURGE_RXCLEAR | PURGE_TXCLEAR) })?;
+    let event = new_event(c)?;
+    let mut want = [0u8; 64];
+
+    // A read that pends until the answer comes.
+    let mut buf = [0u8; 64];
+    let mut ov = Overlapped::with(event);
+    let len = answer_to(
+        b"ov1
+", loopback, &mut want,
+    );
+    read_pends(c, h, &mut buf[..len], &mut ov)?;
+    let mut n = 0;
+    // SAFETY: the pending request's OVERLAPPED and an output.
+    let r = unsafe { GetOverlappedResult(h, &mut ov, &mut n, 0) };
+    c.fails(r as u64, ERROR_IO_INCOMPLETE)?;
+    // SAFETY: plain call.
+    c.eq(u64::from(unsafe { WaitForSingleObject(event, 0) }), u64::from(WAIT_TIMEOUT))?;
+    write_overlapped(
+        c, h, b"ov1
+",
+    )?;
+    let n = result(h, &mut ov);
+    info().s(b"pending read completed: ").bytes(&buf[..n.unwrap_or(0) as usize]).print();
+    c.ok(n == Ok(len as u32), n.map_or_else(u64::from, u64::from))?;
+    c.ok(buf[..len] == want[..len], u64::from(buf[0]))?;
+    // SAFETY: plain call.
+    c.eq(u64::from(unsafe { WaitForSingleObject(event, 0) }), 0)?;
+
+    // WaitCommEvent pends until a byte comes.
+    // SAFETY: plain calls; the mask and the OVERLAPPED outlive the
+    // request (waited for below).
+    let mut mask = 0u32;
+    unsafe {
+        c.call(SetCommMask(h, EV_RXCHAR))?;
+        ResetEvent(event);
+        SetLastError(0);
+        let mut ov = Overlapped::with(event);
+        let r = WaitCommEvent(h, &mut mask, &mut ov as *mut _ as usize);
+        c.fails(r as u64, ERROR_IO_PENDING)?;
+        write_overlapped(
+            c, h, b"w2
+",
+        )?;
+        let n = result(h, &mut ov);
+        info().s(b"pending WaitCommEvent: ").hex(u64::from(mask)).print();
+        c.ok(n.is_ok(), n.map_or_else(u64::from, u64::from))?;
+        c.ok(mask & EV_RXCHAR != 0, u64::from(mask))?;
+    }
+    let len = answer_to(
+        b"w2
+", loopback, &mut want,
+    );
+    let mut ov = Overlapped::with(event);
+    // SAFETY: plain call.
+    unsafe { ResetEvent(event) };
+    // SAFETY: the buffer and the OVERLAPPED, waited for below.
+    unsafe { ReadFile(h, buf.as_mut_ptr(), len as u32, null_mut(), &mut ov as *mut _ as usize) };
+    let n = result(h, &mut ov);
+    c.ok(n == Ok(len as u32), n.map_or_else(u64::from, u64::from))?;
+    c.ok(buf[..len] == want[..len], u64::from(buf[0]))?;
+
+    // SetCommMask ends a pending WaitCommEvent with no events (the
+    // mask set again first: the answer's bytes are events already kept).
+    // SAFETY: as above.
+    unsafe {
+        c.call(SetCommMask(h, EV_RXCHAR))?;
+        ResetEvent(event);
+        SetLastError(0);
+        mask = 0xffff;
+        let mut ov = Overlapped::with(event);
+        let r = WaitCommEvent(h, &mut mask, &mut ov as *mut _ as usize);
+        c.fails(r as u64, ERROR_IO_PENDING)?;
+        c.call(SetCommMask(h, EV_RXCHAR))?;
+        let n = result(h, &mut ov);
+        info().s(b"WaitCommEvent after SetCommMask: ").hex(u64::from(mask)).print();
+        c.ok(n.is_ok(), n.map_or_else(u64::from, u64::from))?;
+        c.eq(u64::from(mask), 0)?;
+    }
+
+    // CancelIoEx ends a pending read.
+    // SAFETY: plain call.
+    unsafe { ResetEvent(event) };
+    let mut ov = Overlapped::with(event);
+    read_pends(c, h, &mut buf[..8], &mut ov)?;
+    // SAFETY: the pending request's OVERLAPPED.
+    c.call(unsafe { CancelIoEx(h, &mut ov) })?;
+    let n = result(h, &mut ov);
+    info().s(b"cancelled read: ").dec(u64::from(n.err().unwrap_or(0))).print();
+    c.ok(n == Err(ERROR_OPERATION_ABORTED), n.map_or_else(u64::from, u64::from))?;
+    // SAFETY: as above; nothing pends now.
+    let r = unsafe {
+        SetLastError(0);
+        CancelIoEx(h, &mut ov)
+    };
+    c.fails(r as u64, ERROR_NOT_FOUND)?;
+
+    // PurgeComm(PURGE_RXABORT) ends a pending read.
+    // SAFETY: plain call.
+    unsafe { ResetEvent(event) };
+    let mut ov = Overlapped::with(event);
+    read_pends(c, h, &mut buf[..8], &mut ov)?;
+    // SAFETY: plain call.
+    c.call(unsafe { PurgeComm(h, PURGE_RXABORT) })?;
+    let n = result(h, &mut ov);
+    c.ok(n == Err(ERROR_OPERATION_ABORTED), n.map_or_else(u64::from, u64::from))?;
+
+    // Its total timeout ends a pending read, with nothing.
+    set_timeouts(c, h, [0, 0, 200, 0, 5000])?;
+    // SAFETY: plain call.
+    unsafe { ResetEvent(event) };
+    let mut ov = Overlapped::with(event);
+    // SAFETY: plain call.
+    let start = unsafe { GetTickCount64() };
+    read_pends(c, h, &mut buf[..8], &mut ov)?;
+    let n = result(h, &mut ov);
+    let took = since(start);
+    info().s(b"pending read with a 200 ms timeout: ended after ").dec(took).s(b" ms").print();
+    c.ok(n == Ok(0), n.map_or_else(u64::from, u64::from))?;
+    c.ok((180..3000).contains(&took), took)?;
+    set_timeouts(c, h, [0, 0, 5000, 0, 5000])?;
+
+    // A completion port.
+    // SAFETY: the handle and a new port.
+    let iocp = unsafe { CreateIoCompletionPort(h, null_mut(), 0x5e, 0) };
+    c.ok(!iocp.is_null(), u64::from(unsafe { GetLastError() }))?;
+    let len = answer_to(
+        b"io
+", loopback, &mut want,
+    );
+    // SAFETY: plain call.
+    unsafe { ResetEvent(event) };
+    let mut read_ov = Overlapped::with(event);
+    read_pends(c, h, &mut buf[..len], &mut read_ov)?;
+    write_overlapped(
+        c, h, b"io
+",
+    )?;
+    // The write's packet and the read's, in either order.
+    let mut seen_read = false;
+    for _ in 0..2 {
+        let (mut n, mut key, mut got) = (0u32, 0usize, null_mut::<Overlapped>());
+        // SAFETY: outputs; waits for a packet.
+        let r = unsafe { GetQueuedCompletionStatus(iocp, &mut n, &mut key, &mut got, u32::MAX) };
+        c.call(r)?;
+        c.eq(key as u64, 0x5e)?;
+        if core::ptr::eq(got, &read_ov) {
+            info()
+                .s(b"completion port: the read's packet, ")
+                .dec(u64::from(n))
+                .s(b" bytes")
+                .print();
+            c.eq(u64::from(n), len as u64)?;
+            seen_read = true;
+            break;
+        }
+    }
+    c.ok(seen_read, 0)?;
+    c.ok(buf[..len] == want[..len], u64::from(buf[0]))?;
+    // CancelIo ends a pending WaitCommEvent; its packet says so.
+    // SAFETY: as above.
+    unsafe {
+        c.call(SetCommMask(h, EV_RXCHAR))?;
+        ResetEvent(event);
+        SetLastError(0);
+        let mut ov = Overlapped::with(event);
+        let r = WaitCommEvent(h, &mut mask, &mut ov as *mut _ as usize);
+        c.fails(r as u64, ERROR_IO_PENDING)?;
+        c.call(CancelIo(h))?;
+        let (mut n, mut key, mut got) = (0u32, 0usize, null_mut::<Overlapped>());
+        SetLastError(0);
+        let r = GetQueuedCompletionStatus(iocp, &mut n, &mut key, &mut got, u32::MAX);
+        let e = GetLastError();
+        info().s(b"completion port: the cancelled wait's packet, error ").dec(u64::from(e)).print();
+        c.fails(r as u64, ERROR_OPERATION_ABORTED)?;
+        c.ok(core::ptr::eq(got, &ov), got as u64)?;
+        c.eq(key as u64, 0x5e)?;
+    }
+    // SAFETY: the handles made above.
+    unsafe {
+        c.call(CloseHandle(h))?;
+        c.call(CloseHandle(iocp))?;
+        c.call(CloseHandle(event))?;
+    }
+    info().s(b"overlapped: ok").print();
     Ok(())
 }
 

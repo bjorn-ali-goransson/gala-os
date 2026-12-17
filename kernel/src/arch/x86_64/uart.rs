@@ -6,10 +6,22 @@
 //! Only the registers are here: what is programmed into them, and when,
 //! is nt::serial's (`nt/serial/uart.rs` names them), which holds its port's
 //! lock around every access, so a port's registers have one user at a
-//! time. The driver polls (no interrupt is routed: ARCHITECTURE "Serial
-//! ports").
+//! time. Each port's ISA interrupt is routed through the I/O APIC
+//! (`route`: `ioapic::route_isa`) to the driver's handler, unmasked only
+//! while the driver wants it (`set_irq_enabled`: while the port is open).
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use super::interrupts::TrapFrame;
+use super::ioapic;
 use super::port::Port;
+
+/// What an interrupt of a port calls: the driver's handler with the
+/// port's index (`route`), per entry of PORTS.
+static HANDLERS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
+/// The routes taken, as `ioapic::route_isa` gave them.
+static ROUTES: crate::sync::IrqMutex<[Option<ioapic::Route>; 1]> =
+    crate::sync::IrqMutex::named("uart.routes", [None; 1]);
 
 /// The ports looked for: (I/O base, DOS name, ISA interrupt). COM2 only
 /// for now (QEMU's second `-serial`); COM3 and COM4 (0x3e8, 0x2e8) share
@@ -24,6 +36,55 @@ pub fn count() -> usize {
 /// Port `index`'s I/O base, DOS name and ISA interrupt.
 pub fn describe(index: usize) -> Option<(u16, &'static str, u8)> {
     PORTS.get(index).copied()
+}
+
+/// Routes port `index`'s ISA interrupt to `handler` (called with the
+/// index, in interrupt context, with the interrupt then ended): the I/O
+/// APIC's route, the entry masked until `set_irq_enabled`: (GSI, vector,
+/// level-triggered, active low). None (logged here, with why) when it
+/// cannot be routed.
+pub fn route(index: usize, handler: fn(usize)) -> Option<(u32, u8, bool, bool)> {
+    let &(base, name, irq) = PORTS.get(index)?;
+    HANDLERS[index].store(handler as usize, Ordering::Release);
+    match ioapic::route_isa(irq, on_irq) {
+        Ok(route) => {
+            ROUTES.lock()[index] = Some(route);
+            Some((route.gsi, route.vector, route.level, route.active_low))
+        }
+        Err(e) => {
+            HANDLERS[index].store(0, Ordering::Release);
+            crate::warn!("uart: {name} at I/O {base:#x}: IRQ {irq} not routed: {e}");
+            None
+        }
+    }
+}
+
+/// Unmasks (`on`) or masks port `index`'s routed interrupt.
+pub fn set_irq_enabled(index: usize, on: bool) {
+    let route = ROUTES.lock().get(index).copied().flatten();
+    if let Some(route) = route {
+        ioapic::set_enabled(&route, on);
+    }
+}
+
+/// An ISA interrupt of the ports: each port on that line is handled
+/// (COM3 and COM4 would share COM1's and COM2's), then it is ended.
+fn on_irq(frame: &mut TrapFrame) {
+    let vector = frame.vector as u8;
+    let irq = vector.wrapping_sub(ioapic::ISA_VECTOR_BASE);
+    for (index, &(_, _, line)) in PORTS.iter().enumerate() {
+        if line != irq {
+            continue;
+        }
+        let raw = HANDLERS[index].load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: only `route` stores non-zero values, and it stores
+            // `fn(usize)`s.
+            let handler = unsafe { core::mem::transmute::<usize, fn(usize)>(raw) };
+            handler(index);
+        }
+    }
+    ioapic::end_of_interrupt();
 }
 
 /// The scratch register (7): a byte the UART only keeps, which a port

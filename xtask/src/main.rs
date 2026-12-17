@@ -1684,6 +1684,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_prctl_pie", "user/lx/bin/prctl_test-pie", "lx"),
     ("lx_pty", "user/lx/bin/pty_test", "lx"),
     ("lx_pty_pie", "user/lx/bin/pty_test-pie", "lx"),
+    ("lx_serial", "user/lx/bin/serial_test", "lx"),
+    ("lx_usb_serial", "user/lx/bin/serial_test", "lx"),
     ("lx_eventfd", "user/lx/bin/eventfd_test", "lx"),
     ("lx_eventfd_pie", "user/lx/bin/eventfd_test-pie", "lx"),
     ("lx_procfs", "user/lx/bin/procfs_test", "lx"),
@@ -10189,13 +10191,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // functions over \Device\Serial1, the 16550 at 0x2f8): QEMU's
         // second serial port is a socket to xtask's serial peer
         // (SERIAL_SCENARIOS), which answers each line in upper case.
+        // The UART is interrupt driven (IRQ 3 through the I/O APIC), and
+        // an overlapped handle's requests pend, complete and cancel.
         name: "serial_test",
         cmdline: "qemu_exit run=serial_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "serial: \\Device\\Serial1 (COM2): a 16550 at I/O 0x2f8",
+            "ioapic: ISA IRQ 3 -> GSI 3",
+            "serial: \\Device\\Serial1 (COM2): a 16550 at I/O 0x2f8, IRQ 3",
             "serial_test: info SERIALCOMM \\Device\\Serial1 = COM2",
             "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: info pending read completed: OV1\\x0a",
+            "serial: COM2: a pending read of pid",
+            "serial_test: info completion port: the cancelled wait's packet, error 995",
+            "requests pended, 3 cancelled",
+            "serial_test: info overlapped: ok",
             "serial_test: ok",
             "exited with status 0x00000000",
             "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
@@ -10216,6 +10226,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "serial: \\Device\\USBSER000 (COM3): FTDI",
             "serial_test: info SERIALCOMM \\Device\\USBSER000 = COM3",
             "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: info overlapped: ok",
             "serial_test: unplugging COM3",
             "device unplugged",
             "serial: COM3: the device is gone",
@@ -17782,6 +17793,41 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/pty_test", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/serial_test (SER step 4): /dev/ttyS1, the 16550 that
+        // is COM2, with termios (raw and canonical, VMIN/VTIME, the line,
+        // BOTHER), the modem lines, TCFLSH, FIONREAD, a break, poll and
+        // select, talking to xtask's serial peer (SERIAL_SCENARIOS); its
+        // transcript must be its expected.txt (written from the man
+        // pages: lx_expect.rs NOT_RECORDED).
+        name: "lx_serial",
+        cmdline: "qemu_exit events=serial lxrun=/lx/serial_test lxargs=./serial_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "serial: COM2 (16550) opened by pid",
+            "as /dev/ttyS1",
+            "serial: COM2 (/dev/ttyS1): TCSETSF by pid",
+            "run: end /lx/serial_test",
+            BOOT_OK_MARKER,
+            "xtask: serial peer: received \"gala lx serial ping\\n\", answered \"GALA LX SERIAL PING\\n\"",
+        ],
+    },
+    Scenario {
+        // user/lx/serial_test on /dev/ttyUSB0: QEMU's usb-serial (an
+        // FTDI FT232) on xHCI, xtask's peer on its chardev
+        // (USB_SERIAL_SCENARIOS).
+        name: "lx_usb_serial",
+        cmdline: "qemu_exit events=usb,serial lxrun=/lx/serial_test lxargs=./serial_test%20/dev/ttyUSB0",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "serial: \\Device\\USBSER000 (COM3): FTDI",
+            "serial: COM3 (FTDI) opened by pid",
+            "as /dev/ttyUSB0",
+            "run: end /lx/serial_test",
+            BOOT_OK_MARKER,
+            "xtask: serial peer: received \"gala lx serial ping\\n\", answered \"GALA LX SERIAL PING\\n\"",
+        ],
+    },
+    Scenario {
         // user/lx/pty_test as a static-pie.
         name: "lx_pty_pie",
         cmdline: "qemu_exit lxrun=/lx/pty_test-pie lxargs=./pty_test",
@@ -18143,7 +18189,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // headless desktop (`presenter=test`), which also checks the
         // windows' pixels. Its expected.txt is written from the
         // protocol's specification (weston's headless backend has no
-        // input devices to record it with; lx_expect.rs INPUT_TESTS).
+        // input devices to record it with; lx_expect.rs NOT_RECORDED).
         name: "lx_wl_input",
         cmdline: "qemu_exit presenter=test wayland=on events=wayland,window lxrun=/lx/wl_input_test lxargs=./wl_input_test lxenv=XDG_RUNTIME_DIR=/run/user/1000%20WAYLAND_DISPLAY=wayland-0",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -20038,6 +20084,11 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
+    (
+        "lx_serial",
+        "a serial port (QEMU's second 16550 and xtask's peer on it); gala-um has no ports",
+    ),
+    ("lx_usb_serial", "needs xHCI and QEMU's usb-serial"),
     ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
     ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
@@ -26875,12 +26926,12 @@ fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
 /// Scenarios whose machine has a second serial port (COM2: QEMU's
 /// second `-serial`, a 16550 at I/O 0x2f8, IRQ 3) on xtask's serial peer
 /// (`SerialPeer`).
-const SERIAL_SCENARIOS: &[&str] = &["serial_test"];
+const SERIAL_SCENARIOS: &[&str] = &["serial_test", "lx_serial"];
 
 /// Scenarios whose machine has a USB serial adapter, QEMU's usb-serial
 /// (an FTDI FT232: `USB_SERIAL_DEVICE`) on its own xHCI controller,
 /// whose chardev is xtask's serial peer (`SerialPeer`).
-const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial"];
+const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial", "lx_usb_serial"];
 
 /// The adapter of USB_SERIAL_SCENARIOS on the peer's chardev: device
 /// `ser0` (`USB_SERIAL_STEPS` unplugs it and plugs it in again).
@@ -26957,6 +27008,9 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
+            // A signal to xtask (a child's end) interrupts the call: not
+            // the connection's failure.
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if stop.load(Ordering::Acquire) {
                     return "xtask: serial peer: QEMU never connected to the peer's socket\n"
@@ -26983,7 +27037,17 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
         let n = match stream.read(&mut buf) {
             Ok(0) => break "QEMU closed the connection",
             Ok(n) => n,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            // Interrupted: a signal to xtask (another scenario's QEMU
+            // ending), not the connection's failure; dropping the
+            // connection would unplug QEMU's usb-serial.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(e) => {
                 notes += &format!("xtask: serial peer: read failed: {e}\n");
                 break "a read failed";

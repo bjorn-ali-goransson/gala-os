@@ -581,8 +581,8 @@ xtask that change how a scenario boots:
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `EXTRA_DISKS` | more disks after a `DISK_SCENARIOS` one, each on its controller with its own setup and check (`multi_disk_test`, `install_second_disk`, `persist_second_disk`; "Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
-| `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`). Such a scenario boots alone (`own_devices`) |
-| `USB_SERIAL_SCENARIOS` | the same peer on QEMU's `usb-serial` (an FTDI FT232, `USB_SERIAL_DEVICE`, id `ser0`) on a `qemu-xhci`, instead of COM2: the guest's `\Device\USBSER000`, COM3 (`usb_serial`). The scenario's `LINK_STEPS` (`USB_SERIAL_STEPS`) unplug it (`device_del ser0`) and plug it back (`device_add`) through the monitor when the test says so; the chardev stays, so the peer's connection lives on. QEMU has no CDC-ACM device: that path is host-tested only. Boots alone (`own_devices`) |
+| `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`; `lx_serial`, the Linux side's `/dev/ttyS1`). Such a scenario boots alone (`own_devices`) |
+| `USB_SERIAL_SCENARIOS` | the same peer on QEMU's `usb-serial` (an FTDI FT232, `USB_SERIAL_DEVICE`, id `ser0`) on a `qemu-xhci`, instead of COM2: the guest's `\Device\USBSER000`, COM3 (`usb_serial`), and Linux's `/dev/ttyUSB0` (`lx_usb_serial`). The scenario's `LINK_STEPS` (`USB_SERIAL_STEPS`) unplug it (`device_del ser0`) and plug it back (`device_add`) through the monitor when the test says so; the chardev stays, so the peer's connection lives on. The peer must never drop that connection on a transient error (a signal's EINTR is retried): QEMU's usb-serial is attached only while its chardev is connected, so a peer that gives up leaves the guest with no adapter at all (`usb: 0 device(s) in use`). QEMU has no CDC-ACM device: that path is host-tested only. Boots alone (`own_devices`) |
 | `SOUND_SCENARIOS` | a virtio sound card (`virtio-sound-pci`) on QEMU's `wav` audiodev writing `<image>.wav`, which xtask reads after the run and compares with `sound_test`'s tone sample for sample (`xtask/src/sound.rs`), its verdict an `xtask: sound: wav ok|bad: ...` line the scenario expects. QEMU writes the file on its audio timer (10 ms), after the device completed the period, so a test that ends the moment its last period completes finds the file short of it: play silence after the sound (`sound_test`'s TAIL_FRAMES). The wav audiodev has no input, so capture is `SOUND_CAPTURE_SCENARIOS`' |
 | `SOUND_CAPTURE_SCENARIOS` | the same card on QEMU's `none` audiodev, whose input is silence: a capture whose every sample is known |
 | `NO_I8042_SCENARIOS` | `-machine q35,i8042=off`: no PS/2 controller at all, as on a machine whose keyboard and mouse are USB alone (`no_i8042`) |
@@ -3902,8 +3902,10 @@ source).
   WAYLAND_DISPLAY=wayland-0` with `lxenv=`; `wayland=trace` logs both
   directions as `WAYLAND_DEBUG=1` prints them, to compare with the same
   client run against weston under `WAYLAND_DEBUG=1`. A test real Linux
-  cannot record (`INPUT_TESTS` in lx_expect.rs, with the reason:
-  wl_input_test, as weston's headless backend has no input devices)
+  cannot record (`NOT_RECORDED` in lx_expect.rs, with the reason:
+  wl_input_test, as weston's headless backend has no input devices;
+  serial_test, which needs a serial port with xtask's peer at its far
+  end)
   is built and checked in like the others but not run by lx-expect; its
   expected.txt is written from the specification and its header says
   so, and its gala scenarios drive it: `lx_wl_input` runs on a headless

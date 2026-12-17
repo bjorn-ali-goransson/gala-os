@@ -744,7 +744,7 @@ impl KObject {
             ObjectBody::VolumeFile(d) => Some(d),
             ObjectBody::SharedGpuFile(f) => Some(&f.dispatcher),
             ObjectBody::WlanFile(f) => Some(&f.dispatcher),
-            ObjectBody::SerialFile(f) => Some(&f.dispatcher),
+            ObjectBody::SerialFile(f) => Some(&*f.dispatcher),
             ObjectBody::ConsoleInput
             | ObjectBody::ConsoleOutput
             | ObjectBody::Directory(_)

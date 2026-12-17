@@ -16,6 +16,8 @@ pub const DATA: u8 = 0;
 pub const IER: u8 = 1;
 /// FIFO control (write).
 pub const FCR: u8 = 2;
+/// Interrupt identification (read, at FCR's offset).
+pub const IIR: u8 = 2;
 pub const LCR: u8 = 3;
 pub const MCR: u8 = 4;
 pub const LSR: u8 = 5;

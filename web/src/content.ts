@@ -89,7 +89,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Serial ports",
         path: "kernel/src/nt/serial",
         status: "building",
-        what: "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines and the events a program waits for.",
+        what: "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines, the events a program waits for and overlapped requests. Linux programs reach the same ports as /dev/ttyS1, /dev/ttyUSB0 and /dev/ttyACM0, with termios.",
       },
       {
         name: "Sound",
