@@ -384,6 +384,11 @@ const USER_DLLS: &[Dll] = &[
     // NetworkListManager (netprofm_test; Word asks for its class object
     // while it starts up and dies of an unregistered class).
     Dll { package: "netprofm", file: "netprofm.dll", exported_as: "testnetprofm.dll" },
+    // mmdevapi.dll and audioses.dll: WASAPI's endpoints (the class
+    // MMDeviceEnumerator) and its shared-mode audio client on the
+    // kernel's mixer (audio_test; ARCHITECTURE "Sound").
+    Dll { package: "mmdevapi", file: "mmdevapi.dll", exported_as: "testmmdevapi.dll" },
+    Dll { package: "audioses", file: "audioses.dll", exported_as: "testaudioses.dll" },
     // wbemprox.dll: WMI's locator, the class WbemLocator (wbemprox_test;
     // Word asks for its class object while it starts up and dies of an
     // unregistered class).
@@ -2039,6 +2044,16 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("netprofm_test", "netprofm.dll", "Windows/System32"),
     ("netprofm_test", "user/bin/netprofm_test.exe", "gala"),
+    // WASAPI through COM (user/audio_test): ole32 finds mmdevapi.dll by
+    // its class, which loads audioses.dll for the audio client.
+    ("audio_test", "ntdll.dll", "Windows/System32"),
+    ("audio_test", "kernel32.dll", "Windows/System32"),
+    ("audio_test", "msvcrt.dll", "Windows/System32"),
+    ("audio_test", "ole32.dll", "Windows/System32"),
+    ("audio_test", "advapi32.dll", "Windows/System32"),
+    ("audio_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("audio_test", "mmdevapi.dll", "Windows/System32"),
+    ("audio_test", "audioses.dll", "Windows/System32"),
     ("wbemprox_test", "ntdll.dll", "Windows/System32"),
     ("wbemprox_test", "kernel32.dll", "Windows/System32"),
     ("wbemprox_test", "msvcrt.dll", "Windows/System32"),
@@ -4203,6 +4218,7 @@ const USER_PROGRAMS: &[&str] = &[
     "start_menu_test",
     "kiosk_test",
     "sound_test",
+    "audio_test",
     "linux_menu_test",
     "pk_install_test",
     "profile_test",
@@ -5128,6 +5144,10 @@ fn unit_tests() -> Result {
     // The lock gala's DLLs change their own tables under: what it does
     // on each failed try, and the row it writes when it waits.
     run_cmd(cargo().args(["test", "--package", "gala_lock"]))?;
+    // The audio DLLs' formats and conversion (WAVEFORMATEX parsing, float
+    // and PCM to the mix's samples, channel mapping, resampling;
+    // ROADMAP SND step 2).
+    run_cmd(cargo().args(["test", "--package", "gala_audio"]))?;
     // Schannel's TLS engine (both sides in memory; ROADMAP TLS).
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
     // The update feed's TUF metadata and the client's refusals (R8).
@@ -6707,6 +6727,40 @@ const EVENT_EXPECT: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // WASAPI on the kernel's mixer (`events=sound`): the mix opened
+        // at the device's format, the converted client (44100 Hz mono
+        // 16-bit, timer driven) and the event-driven float one at the mix
+        // format (a 200 ms buffer), each started and closed; no device
+        // error.
+        "audio_test",
+        &[
+            r#""ev":"sound mix open","stream":0,"input":false,"rate":48000,"channels":2,"bits":16,"float":false,"period_frames":480,"periods":8"#,
+            r#""rate":44100,"channels":1,"bits":16,"float":false,"event_driven":false,"converted":true,"#,
+            r#""rate":48000,"channels":2,"bits":32,"float":true,"event_driven":true,"converted":false,"buffer_frames":9600,"period_frames":480,"#,
+            r#""ev":"sound client start","#,
+            r#""ev":"sound client stop","#,
+            r#""ev":"sound client close","#,
+            r#""ev":"sound mix close","#,
+            r#"!"ev":"sound error""#,
+        ],
+    ),
+    (
+        // Two processes on one mix: the second client starts while the
+        // first runs.
+        "audio_mix",
+        &[r#""position":0,"clients":2,"running":2"#, r#"!"ev":"sound error""#],
+    ),
+    (
+        // A capture client on the capture endpoint's mix, nothing dropped.
+        "audio_capture",
+        &[
+            r#""ev":"sound mix open","stream":1,"input":true,"rate":48000,"channels":2,"bits":16"#,
+            r#""ev":"sound client open","#,
+            r#"!"ev":"sound client overrun""#,
+            r#"!"ev":"sound error""#,
+        ],
+    ),
+    (
         // The installer's steps (ACTION_SETUP_STEP): the disk listed, the
         // confirmation, each install step done, the end.
         "install_from_menu",
@@ -7216,12 +7270,16 @@ const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset"];
 /// Scenarios whose machine has a virtio sound device (QEMU's
 /// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
 /// xtask checks after the run (`sound::check_wav`; ROADMAP SND).
-const SOUND_SCENARIOS: &[&str] = &["sound_test"];
+const SOUND_SCENARIOS: &[&str] = &["sound_test", "audio_test", "audio_mix"];
+
+/// SOUND_SCENARIOS whose file is two programs' tones mixed
+/// (`sound::check_mix`) rather than one tone (`sound::check_wav`).
+const SOUND_MIX_SCENARIOS: &[&str] = &["audio_mix"];
 
 /// Scenarios whose machine has a virtio sound device on QEMU's `none`
 /// audiodev, whose input is silence (`sound::capture_args`): capture,
 /// which the wav audiodev cannot give (it has no input).
-const SOUND_CAPTURE_SCENARIOS: &[&str] = &["sound_capture"];
+const SOUND_CAPTURE_SCENARIOS: &[&str] = &["sound_capture", "audio_capture"];
 
 /// What xtask's host-side client does in a net scenario.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -11235,6 +11293,63 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=sound_test.exe args=none",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["sound_test: ok (no device)", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // SND step 2: WASAPI through COM (user/audio_test): mmdevapi's
+        // endpoints and audioses' shared-mode client on the kernel's
+        // mixer. A muted stream converted from 44100 Hz mono 16-bit, then
+        // step 1's tone in float at the mix format, event driven: xtask
+        // checks the WAV file sample for sample as sound_test's.
+        name: "audio_test",
+        cmdline: "qemu_exit events=sound run=audio_test.exe args=play",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "audio_test: endpoint render Speakers (Virtio Sound)",
+            "audio_test: endpoint capture Microphone (Virtio Sound)",
+            "audio_test: converted stream played (44100 Hz mono 16-bit, muted)",
+            "audio_test: mix format 48000 Hz, 2 channel(s), 32-bit float",
+            "sound: mix on stream 0 (playback): 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "audio_test: played 48000 frames of a 1000 Hz tone (event driven, float)",
+            "audio_test: ok",
+            "exited with status 0x00000000",
+            "xtask: sound: wav ok: 48000 frames of the 1000 Hz tone at 48000 Hz, stereo 16-bit, sample for sample",
+        ],
+    },
+    Scenario {
+        // SND step 2's mixer: two processes play at once (audio_test and
+        // the second one it starts, `mix2`), a 1000 Hz and a 500 Hz tone
+        // at half amplitude; the WAV file must be their sum, sample for
+        // sample (`sound::check_mix`).
+        name: "audio_mix",
+        cmdline: "qemu_exit events=sound run=audio_test.exe args=mix",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "audio_test: played the 1000 Hz tone while a second process played the 500 Hz one",
+            "audio_test: ok",
+            "exited with status 0x00000000",
+            "xtask: sound: mix ok: the 1000 Hz tone (from frame",
+        ],
+    },
+    Scenario {
+        // SND step 2's capture: IAudioCaptureClient on QEMU's `none`
+        // audiodev (silence; SOUND_CAPTURE_SCENARIOS).
+        name: "audio_capture",
+        cmdline: "qemu_exit events=sound run=audio_test.exe args=capture",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "sound: mix on stream 1 (capture): 48000 Hz, 2 channel(s), 16 bits, 8 periods of 480 frames",
+            "audio_test: captured 24",
+            "audio_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // SND step 2 without a sound device: no endpoint, and
+        // GetDefaultAudioEndpoint is E_NOTFOUND as on Windows.
+        name: "audio_none",
+        cmdline: "qemu_exit run=audio_test.exe args=none",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["audio_test: ok (no endpoint: E_NOTFOUND)", "exited with status 0x00000000"],
     },
     Scenario {
         // ROADMAP MCP step 2: `gala mcp` as an MCP client sees it over
@@ -18834,6 +18949,9 @@ fn events_flag() -> String {
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
     ("netprofm_dhcp", "netprofm_test"),
+    ("audio_capture", "audio_test"),
+    ("audio_mix", "audio_test"),
+    ("audio_none", "audio_test"),
     ("usb_dhcp_link", "dhcp_link_test"),
     ("usb_serial", "serial_test"),
     ("presenter_size", "metrics_test"),
@@ -21972,7 +22090,11 @@ fn run_vm_once(
     }
     // What the sound device played, against what was meant to be.
     if let Some(wav) = &sound_wav {
-        serial += &sound::check_wav(wav);
+        serial += &if SOUND_MIX_SCENARIOS.contains(&iso_scenario(iso)) {
+            sound::check_mix(wav)
+        } else {
+            sound::check_wav(wav)
+        };
     }
     let facts = qmp_thread.join().ok().flatten();
     let _ = fs::remove_file(&qmp);

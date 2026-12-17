@@ -7,6 +7,12 @@
 //! as the first frame that differs; the zero crossings say what frequency
 //! the file holds, which tells a wrong rate from a glitch.
 //!
+//! The two-program scenario (`audio_mix`: two processes playing through
+//! the kernel's mixer at once, ARCHITECTURE "Sound") is checked by
+//! `check_mix`: the file must be the sum of two tones at half amplitude,
+//! each starting where it starts, sample for sample (the mixer's sum of
+//! 16-bit samples is exact while it does not clip).
+//!
 //! The verdict is a line of the run's output (`xtask: sound: ...`),
 //! which the scenario's `expect` names.
 
@@ -161,6 +167,100 @@ pub fn verdict(bytes: &[u8]) -> String {
     )
 }
 
+/// The first of `audio_test`'s two mixed tones: the 1000 Hz tone at half
+/// amplitude (`tone(k) >> 1`).
+pub fn tone_a(k: usize) -> i16 {
+    tone(k) >> 1
+}
+
+/// The second: each sample of `tone_a` held for two frames (a 500 Hz
+/// tone).
+pub fn tone_b(k: usize) -> i16 {
+    tone(k / 2) >> 1
+}
+
+/// A tone: its sample at a frame.
+type Tone = fn(usize) -> i16;
+
+/// Frame `k` of a tone `f` started at `start` (silence outside it).
+fn at(f: Tone, start: usize, k: usize) -> i16 {
+    if k >= start && k - start < TONE_FRAMES { f(k - start) } else { 0 }
+}
+
+/// The verdict on what QEMU wrote in the two-program scenario.
+pub fn check_mix(wav: &Path) -> String {
+    match fs::read(wav) {
+        Ok(bytes) => mix_verdict(&bytes),
+        Err(e) => format!("xtask: sound: no WAV file at {} ({e})\n", wav.display()),
+    }
+}
+
+/// The two tones must overlap at least this much (half of each): the
+/// two programs start together, so less is a mixer that played them one
+/// after the other.
+pub const MIX_OVERLAP: usize = TONE_FRAMES / 2;
+
+pub fn mix_verdict(bytes: &[u8]) -> String {
+    let frames = match frames(bytes) {
+        Ok(f) => f,
+        Err(e) => return format!("xtask: sound: mix bad: {e}\n"),
+    };
+    let Some(first) = frames.iter().position(|&f| f != (0, 0)) else {
+        return format!("xtask: sound: mix bad: {} frames, all silence\n", frames.len());
+    };
+    // Each tone and the frame its first sound is at.
+    let tones: [(Tone, usize); 2] = [(tone_a, 1), (tone_b, 2)];
+    // Each tone's first sample that is not 0 is its frame 1 (tone_a) or
+    // 2 (tone_b): whichever starts first starts that much before the
+    // first sound, and the other one where what is left after taking the
+    // first away begins.
+    let mut best: Option<(usize, String)> = None;
+    for (i, &(f, lead)) in tones.iter().enumerate() {
+        let Some(s1) = first.checked_sub(lead) else { continue };
+        let (_, glead) = tones[1 - i];
+        let rest = (0..frames.len()).find(|&k| frames[k].0 != at(f, s1, k));
+        let Some(s2) = rest.and_then(|k| k.checked_sub(glead)) else { continue };
+        let (sa, sb) = if i == 0 { (s1, s2) } else { (s2, s1) };
+        let want = |k: usize| at(tone_a, sa, k) + at(tone_b, sb, k);
+        let bad = (0..frames.len()).find(|&k| frames[k] != (want(k), want(k)));
+        let end = sa.max(sb) + TONE_FRAMES;
+        let short = frames.len() < end;
+        match bad {
+            None if !short => {
+                let overlap = (sa.min(sb) + TONE_FRAMES).saturating_sub(sa.max(sb));
+                if overlap < MIX_OVERLAP {
+                    return format!(
+                        "xtask: sound: mix bad: the 1000 Hz tone from frame {sa} and the 500 Hz one from frame {sb} overlap only {overlap} frames (wanted {MIX_OVERLAP} or more)\n"
+                    );
+                }
+                return format!(
+                    "xtask: sound: mix ok: the 1000 Hz tone (from frame {sa}) and the 500 Hz tone (from frame {sb}) summed sample for sample, {overlap} frames together, {} frames in the file\n",
+                    frames.len()
+                );
+            }
+            _ => {
+                let k = bad.unwrap_or(frames.len());
+                if best.as_ref().is_none_or(|(b, _)| k > *b) {
+                    let got =
+                        frames.get(k).map_or("the end of the file".into(), |f| format!("{f:?}"));
+                    best = Some((
+                        k,
+                        format!(
+                            "the 1000 Hz tone from frame {sa} plus the 500 Hz one from frame {sb} differs at frame {k}: got {got}, wanted {}",
+                            want(k)
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let why = best.map_or("no second tone after the first".into(), |(_, w)| w);
+    format!(
+        "xtask: sound: mix bad: {why} (first sound at frame {first}, {} frames in the file)\n",
+        frames.len()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +352,50 @@ mod tests {
         let mut f = played(0, 10);
         f[TONE_FRAMES + 5] = (3, 3);
         assert!(verdict(&wav(&f, None)).contains("sound after the tone, at its frame 48005"));
+    }
+
+    fn mixed(sa: usize, sb: usize, len: usize) -> Vec<(i16, i16)> {
+        (0..len)
+            .map(|k| {
+                let v = at(tone_a, sa, k) + at(tone_b, sb, k);
+                (v, v)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_tones_summed_pass() {
+        for (sa, sb) in [(1000, 1300), (1300, 1000), (500, 500), (2, 0), (0, 7)] {
+            let v = mix_verdict(&wav(&mixed(sa, sb, 60000), None));
+            assert!(v.starts_with("xtask: sound: mix ok:"), "{sa} {sb}: {v}");
+            assert!(v.contains(&format!("(from frame {sa})")), "{v}");
+            assert!(v.contains(&format!("(from frame {sb})")), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_mix_glitch_fails() {
+        let mut f = mixed(1000, 1200, 60000);
+        f[30000] = (0, 0);
+        let v = mix_verdict(&wav(&f, None));
+        assert!(v.contains("mix bad:") && v.contains("differs at frame 30000"), "{v}");
+        // One program's period lost (a gap in one tone only).
+        let mut f = mixed(1000, 1200, 60000);
+        for k in 20000..20480 {
+            let v = at(tone_a, 1000, k);
+            f[k] = (v, v);
+        }
+        assert!(mix_verdict(&wav(&f, None)).contains("mix bad:"));
+    }
+
+    #[test]
+    fn tones_one_after_the_other_fail() {
+        let v = mix_verdict(&wav(&mixed(0, TONE_FRAMES + 100, 2 * TONE_FRAMES + 200), None));
+        assert!(v.contains("overlap only 0 frames"), "{v}");
+        // One tone alone is no mix.
+        let one: Vec<_> = (0..50000).map(|k| (at(tone_a, 10, k), at(tone_a, 10, k))).collect();
+        assert!(mix_verdict(&wav(&one, None)).contains("mix bad:"));
+        // Cut short.
+        assert!(mix_verdict(&wav(&mixed(0, 100, 30000), None)).contains("mix bad:"));
     }
 }

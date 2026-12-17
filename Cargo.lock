@@ -143,6 +143,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "audio_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "audioses"
+version = "0.1.0"
+dependencies = [
+ "gala_audio",
+ "gala_heap",
+ "gala_lock",
+ "ntrt",
+]
+
+[[package]]
 name = "authz"
 version = "0.1.0"
 dependencies = [
@@ -995,6 +1012,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gala_audio"
+version = "0.1.0"
+
+[[package]]
 name = "gala_cli_test"
 version = "0.1.0"
 
@@ -1712,6 +1733,15 @@ version = "0.1.0"
 dependencies = [
  "gala_heap",
  "gala_lock",
+ "ntrt",
+]
+
+[[package]]
+name = "mmdevapi"
+version = "0.1.0"
+dependencies = [
+ "gala_audio",
+ "gala_heap",
  "ntrt",
 ]
 

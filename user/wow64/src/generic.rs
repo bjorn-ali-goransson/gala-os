@@ -403,8 +403,11 @@ pub static TABLE: &[(u32, &[K])] = &[
     // GalaSession: ULONG64s are two words each; its records and outputs
     // are fixed-width (a handle as a ULONG64).
     (0x7fb0, &[U, Hi, U, U, Hi, U, Hi, U, Hi]), // GalaSession
-    (0x7f28, &[Sd, Sd, U, U, H, U, U, U, U]),   // GalaNewSecurityObject
-    (0x7f29, &[U, Sd, Sd, U, H, U, U, U, U]),   // GalaSetSecurityObject
+    // GalaSound: five ULONG64s, two words each; its records are
+    // fixed-width (a handle as a ULONG64).
+    (0x7fb8, &[U, Hi, U, Hi, U, Hi, U, Hi, U, Hi]), // GalaSound
+    (0x7f28, &[Sd, Sd, U, U, H, U, U, U, U]),       // GalaNewSecurityObject
+    (0x7f29, &[U, Sd, Sd, U, H, U, U, U, U]),       // GalaSetSecurityObject
     // Console: a mode and what to do with it; *Seen (a ULONG).
     (0x7f3f, &[U, U]),              // GalaConsoleMode
     (0x7f60, &[Oh, U, U, U, U, U]), // GalaHttpOpen

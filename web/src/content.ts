@@ -95,7 +95,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Sound",
         path: "kernel/src/sound",
         status: "building",
-        what: "A virtio sound card's playback and capture streams, through gala's own sound service: a tone played in a test is checked sample for sample. The Windows audio APIs (WASAPI, then winmm and DirectSound) come next, on top of it.",
+        what: "A virtio sound card's playback and capture streams, and WASAPI on top: programs play and record through COM's MMDevice API and IAudioClient in shared mode, and the kernel mixes every program onto the card. A tone played in a test, and two programs playing at once, are checked sample for sample. winmm's waveOut and DirectSound come next.",
       },
       {
         name: "Kernel handover",
@@ -669,7 +669,7 @@ export const planned: Planned[] = [
   },
   {
     name: "Sound and USB",
-    what: "WASAPI over the virtio sound driver; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
+    what: "winmm's waveOut and DirectSound over WASAPI; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
   },
   {
     name: "Beside Windows",

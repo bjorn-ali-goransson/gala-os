@@ -795,6 +795,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         selftest::run_all();
     }
     time::wait_hang_test(cmdline.flag("hangtest"));
+    sound::settle();
 
     nt::ledger::dump();
     let (reports, dropped) = nt::gapreport::stats();
