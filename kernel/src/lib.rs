@@ -114,6 +114,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     }
     console::init();
     kprintln!();
+    console::banner();
     kprintln!("gala-os kernel {}", env!("CARGO_PKG_VERSION"));
 
     let mut info = match boot::collect(handover) {

@@ -64,7 +64,18 @@ tools that also explain failures: ARCHITECTURE "Fault injection",
 ### Serial log
 
 The human log, shared by the kernel and program output on the serial
-port. Lines that tools and agents rely on:
+port.
+
+It opens with gala's fort, the qal'a of `docs/images/gala-banner.png`
+drawn in the characters a serial line is sure to carry
+(`console::banner`, printed before the kernel's first word and on the
+page console of the WebAssembly build too). It is not decoration:
+logs are read concatenated, pasted into reports and cut at both ends,
+and the fort is what says that a boot began here and that nothing
+before it was lost. A log that does not open on its parapet is a
+piece of one, and what is missing above it is unknown.
+
+Lines that tools and agents rely on:
 
 - `stats:` (heap in use and its peak, free and total frames and the
   fewest free since boot; then `stats: frames in use by heap N, page
