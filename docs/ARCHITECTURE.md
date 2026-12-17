@@ -13384,6 +13384,11 @@ starting client's frames among them, so its sound begins with the
 device's); it runs, silence when no client plays, until the last
 client closes: then a playback mix drains (the thread closes the device
 stream once it played what it holds) and a capture mix closes at once.
+The end of a run waits for draining mixes (`sound::settle`, bounded
+by twice the audio held and a period, with a warning past it), so a
+drain's close is part of the run and not a race with the end-of-boot
+lines: a program that closes its stream and exits would otherwise have
+its last 80 ms cut off and its `sound mix close` event lost.
 A client's position is what the mixer took from it (or gave it): what
 Windows' shared streams report as written frames less the padding. A
 client starting while the mix runs is heard a device buffer (80 ms)

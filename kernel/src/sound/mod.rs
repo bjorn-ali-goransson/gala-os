@@ -712,6 +712,37 @@ mod kernel_side {
         }
     }
 
+    /// The end of a run: waits for the playback mixes whose last client
+    /// has gone to play out what the device still holds, so that their
+    /// close (the `sound mix close` event, the device stream released) is
+    /// part of the run rather than racing the end-of-boot lines. Bounded
+    /// by the audio held: twice its duration and a period, after which
+    /// what is left is said and the run goes on.
+    pub fn settle() {
+        let held_ms = |id: u32| -> u64 {
+            DEV.lock().as_ref().and_then(|d| d.stream(id)).map_or(0, |s| {
+                s.queued_frames().saturating_mul(1000) / u64::from(s.format.rate.max(1))
+            })
+        };
+        let draining =
+            || -> Option<u32> { MIX.lock().mixes.iter().find(|m| m.draining).map(|m| m.endpoint) };
+        let Some(first) = draining() else { return };
+        let bound = held_ms(first) * 2 + u64::from(MIX_PERIOD_MS);
+        let mut waited = 0;
+        while let Some(id) = draining() {
+            if waited >= bound {
+                warn!(
+                    "sound: the run ends with the mix on stream {id} still draining ({} ms held, {waited} ms waited)",
+                    held_ms(id)
+                );
+                return;
+            }
+            crate::sched::sleep_ms(u64::from(MIX_PERIOD_MS));
+            waited += u64::from(MIX_PERIOD_MS);
+        }
+        info!("sound: draining mixes closed {waited} ms after the run");
+    }
+
     /// The `sound:` line at the end of a boot.
     pub fn log_stats() {
         // Not under DEV: MIX is taken first, or not while DEV is held.
