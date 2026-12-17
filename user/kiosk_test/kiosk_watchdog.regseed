@@ -1,0 +1,9 @@
+; Kiosk mode for the `kiosk_watchdog` scenario (ROADMAP KI): kiosk_test's
+; first run stops answering, which a watchdog of 6 seconds ends. Loaded
+; after registry.seed (module string `registry`). Format: see
+; registry.seed.
+
+[\Registry\Machine\SOFTWARE\gala\Kiosk]
+"Program"=sz:C:\gala\kiosk_test.exe
+"Arguments"=sz:watchdog
+"WatchdogSeconds"=dword:6

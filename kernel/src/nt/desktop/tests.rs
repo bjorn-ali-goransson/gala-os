@@ -1935,3 +1935,55 @@ fn typing_follows() {
     d.set_text_focus(a, 1, false).unwrap();
     assert_eq!(d.typing(), Typing::Nothing);
 }
+
+#[test]
+fn kiosk_mode_has_no_taskbar_and_holds_back_the_system_keys() {
+    let (mut d, a) = desktop_with_window();
+    d.set_programs(&[Entry { program: 0, installed: true }]);
+    let bottom = (5, 768 - 2);
+    let bar = d.pixel(bottom.0, bottom.1);
+    d.set_kiosk(Some(7));
+    // The program's window is told to maximize, over the whole screen.
+    let mut out = [InputEvent { owner: 0, window: 0, message: 0, wparam: 0, lparam: 0 }; 8];
+    let n = d.take_input(7, &mut out);
+    assert_eq!(
+        out[..n].iter().map(|e| (e.window, e.message, e.wparam)).collect::<Vec<_>>(),
+        [(a, WM_SYSCOMMAND, SC_MAXIMIZE)]
+    );
+    // No taskbar: the bottom rows are the desktop's, a click there is
+    // no start button's.
+    assert_ne!(d.pixel(bottom.0, bottom.1), bar);
+    let start = d.start_rect();
+    click(&mut d, start.x + 10, start.y + 10);
+    assert!(!d.menu_open());
+    // The Windows key, Ctrl+Esc, Ctrl+Shift+Esc, Alt+Tab, Alt+F4 are held
+    // back, counted, and reach no program; other keys do.
+    d.key(0x5b, 0x5b, true, true);
+    d.key(0x5b, 0x5b, true, false);
+    assert!(!d.menu_open());
+    d.key(0x11, 0x1d, false, true);
+    d.key(0x10, 0x2a, false, true);
+    d.key(0x1b, 1, false, true);
+    d.key(0x10, 0x2a, false, false);
+    d.key(0x1b, 1, false, true);
+    d.key(0x11, 0x1d, false, false);
+    assert!(d.take_launch().is_none());
+    d.key(VK_MENU, 0x38, false, true);
+    d.key(0x09, 0x0f, false, true);
+    d.key(0x73, 0x3e, false, true);
+    d.key(VK_MENU, 0x38, false, false);
+    assert_eq!(d.held_back_count, 5);
+    assert_eq!(d.take_held_back(), Some("Alt+F4"));
+    let n = d.take_input(7, &mut out);
+    let keys: Vec<u64> = out[..n].iter().filter(|e| e.message == 0x100).map(|e| e.wparam).collect();
+    assert!(!keys.iter().any(|&k| k == 0x1b || k == 0x09 || k == 0x73 || k == 0x5b), "{keys:x?}");
+    d.key(b'A', 0x1e, false, true);
+    let n = d.take_input(7, &mut out);
+    assert!(out[..n].iter().any(|e| e.message == 0x100 && e.wparam == u64::from(b'A')));
+    // Leaving: the taskbar is back and the Windows key opens the menu.
+    d.set_kiosk(None);
+    assert_eq!(d.pixel(bottom.0, bottom.1), bar);
+    d.key(0x5b, 0x5b, true, true);
+    d.key(0x5b, 0x5b, true, false);
+    assert!(d.menu_open());
+}

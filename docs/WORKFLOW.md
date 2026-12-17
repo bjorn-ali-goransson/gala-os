@@ -6706,6 +6706,15 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   through `xstate::restore` (it sanitizes: a bad XSTATE_BV or MXCSR bit
   makes XRSTOR fault in the kernel). `XState` is 2.7 KiB: keep copies
   off deep kernel stacks.
+- **Kernel stacks are 64 KiB** (kernel threads' and the boot thread's),
+  and a debug build makes a by-value copy of a large table twice (the
+  value and its temporary): never copy a fixed table onto the stack to
+  print it or snapshot it: move what is printed to the heap, as the
+  ledger's dump does (`Ledger::take_rows`; its 512 rows copied by value
+  made a 72 KiB frame). A double fault whose rsp sits at the
+  bottom of a kernel stack is this: find the function's frame with
+  `objdump -d` (the `sub ...,%rsp` or the stack-probe loop's
+  `sub $0x...,%r11`).
 - **Kernel code that host unit tests reach must not log**: `info!`/
   `warn!` write to the serial port, and in a `cargo test -p kernel
   --lib` build the test binary dies with SIGSEGV and no test name

@@ -86,6 +86,9 @@ pub fn full_dump() {
     if crate::nt::serial::any() {
         info!("statedump: serial: {}", crate::nt::serial::Summary);
     }
+    if crate::nt::kiosk::on() {
+        info!("statedump: kiosk: {}", crate::nt::kiosk::Summary);
+    }
     // The web platform: its threads' starts on the page's Workers.
     #[cfg(feature = "web")]
     crate::web::dump();

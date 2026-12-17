@@ -197,6 +197,8 @@ pub enum Id {
     GapsShow,
     GapsRm,
     Setup,
+    Kiosk,
+    KioskOff,
     Mcp,
 }
 
@@ -588,6 +590,33 @@ pub static COMMANDS: &[Command] = &[
         ..cmd(Id::Setup, &["setup"], C::Machine, E::Destroys)
     },
     Command {
+        summary: "kiosk mode: the machine runs one program, full screen, restarted when it ends (with a program: an administrator only); its state",
+        more: "With a program (a path, a start menu name or a file name), the boot user's desktop shows it alone, now and at every boot: no taskbar or start menu, the system keys (the Windows key, Alt+Tab, Ctrl+Esc, Alt+F4) held back. When it ends it is started again after a wait that doubles from 1 s to a minute; the watchdog ends it when its window stops answering for --watchdog seconds (default 30, 0: off). Only an administrator (over SSH, or elevated) starts or leaves it. Without a program: kiosk mode's state.",
+        args: &[
+            shown(
+                opt(
+                    "watchdog",
+                    Kind::Value,
+                    "seconds the program's window may stop answering before it is ended and restarted (5 to 3600; 0: no watchdog; default 30)",
+                ),
+                "seconds",
+            ),
+            opt("program", Kind::Text, "a path, a start menu name or a file name"),
+            Arg {
+                many: true,
+                pass: true,
+                shown: "arguments",
+                ..opt("arguments", Kind::Text, "the program's arguments, as they are")
+            },
+        ],
+        ..cmd(Id::Kiosk, &["kiosk"], C::Machine, E::Changes)
+    },
+    Command {
+        summary: "leave kiosk mode: the shell comes back, the program keeps running (an administrator only)",
+        more: "Over SSH as an administrator, or from an elevated prompt; the program at the screen cannot. Kept: the next boot starts with the shell too.",
+        ..cmd(Id::KioskOff, &["kiosk", "off"], C::Machine, E::Changes)
+    },
+    Command {
         summary: "a Model Context Protocol server on standard input and output: these commands as tools",
         more: "JSON-RPC 2.0, one message a line. Only the commands that read are offered yet; gala_tools describes them all by category. Its log is on standard error.",
         tool: false,
@@ -618,7 +647,7 @@ pub const EXIT_CODES: &[(u32, &str)] = &[
     (3, "not supported here (no graphical shell; an installer type or source not supported yet)"),
     (4, "failed (an install rolled back)"),
     (5, "a download whose SHA-256 is not the manifest's"),
-    (6, "needs administrator rights (--scope machine for a portable package)"),
+    (6, "needs administrator rights (--scope machine for a portable package; kiosk mode)"),
     (7, "cancelled (nothing was changed)"),
 ];
 
@@ -1098,6 +1127,22 @@ mod tests {
             vec![exit_meaning(2), exit_meaning(99)],
             vec!["not found", "an unexpected exit"]
         );
+    }
+
+    #[test]
+    fn kiosk_takes_a_program_its_arguments_and_a_watchdog_or_nothing() {
+        let (p, _) = run("kiosk").unwrap();
+        assert_eq!(p.command.id, Id::Kiosk);
+        assert!(!p.has("program"));
+        let (p, words) = run("kiosk --watchdog 6 kiosk_test.exe watchdog --fast").unwrap();
+        assert_eq!(p.command.id, Id::Kiosk);
+        assert_eq!(arg_text(&p, &words, "watchdog").unwrap(), "6");
+        assert_eq!(arg_text(&p, &words, "program").unwrap(), "kiosk_test.exe");
+        // The program's own options are its own.
+        assert_eq!(arg_text(&p, &words, "arguments").unwrap(), "watchdog --fast");
+        assert_eq!(run("kiosk off").unwrap().0.command.id, Id::KioskOff);
+        assert_eq!(run("KIOSK Off").unwrap().0.command.id, Id::KioskOff);
+        assert!(matches!(run("kiosk off now"), Err(Error::Usage(_))));
     }
 
     #[test]

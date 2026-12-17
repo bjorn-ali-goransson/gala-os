@@ -3307,14 +3307,13 @@ fn gala_window_set_title(call: &mut Call<'_>) -> NtStatus {
 }
 
 /// GalaScreenInfo(*Info): the screen and its work area (without the
-/// taskbar) as two RECTs (left, top, right, bottom as i32); DEFAULT_SIZE
+/// taskbar; the whole screen in kiosk mode) as two RECTs (left, top, right, bottom as i32); DEFAULT_SIZE
 /// for a desktop nothing shows; STATUS_NOT_SUPPORTED only when it cannot
 /// be laid out.
 fn gala_screen_info(call: &mut Call<'_>) -> NtStatus {
-    let Some((w, h)) = super::desktop::screen(&call.process.desk.shell) else {
+    let Some((w, h, work_bottom)) = super::desktop::screen_work(&call.process.desk.shell) else {
         return NtStatus::NOT_SUPPORTED;
     };
-    let work_bottom = h.saturating_sub(super::desktop::TASKBAR);
     let mut out = [0u8; 32];
     for (i, v) in [0, 0, w, h, 0, 0, w, work_bottom].iter().enumerate() {
         out[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
