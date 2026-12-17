@@ -52,10 +52,10 @@
 
 use core::ptr::null_mut;
 
+use super::mutation::info_hr;
 use super::*;
 
 const E_NOINTERFACE: HResult = 0x8000_4002u32 as i32;
-const E_NOTIMPL: HResult = 0x8000_4001u32 as i32;
 const VT_UNKNOWN: u16 = 13;
 const VT_DISPATCH: u16 = 9;
 
@@ -63,8 +63,10 @@ const CLSID_SAXXMLREADER60: Guid =
     guid(0x88d9_6a0c, 0xf192, 0x11d4, [0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5]);
 const IID_ISAXXMLREADER: Guid =
     guid(0xa4f9_6ed0, 0xf829, 0x476e, [0x81, 0xc0, 0xcd, 0xc7, 0xbd, 0x2a, 0x08, 0x02]);
-const IID_IVBSAXXMLREADER: Guid =
-    guid(0x8c03_3caa, 0x6cd6, 0x4f73, [0xb7, 0x28, 0x45, 0x31, 0xaf, 0x74, 0x94, 0x5f]);
+const IID_ISAXLOCATOR: Guid =
+    guid(0x9b7e_472a, 0x0de4, 0x4640, [0xbf, 0xf3, 0x84, 0xd3, 0x8a, 0x05, 0x1b, 0x31]);
+const IID_ISAXATTRIBUTES: Guid =
+    guid(0xf078_abe1, 0x45d2, 0x4832, [0x91, 0xea, 0x44, 0x66, 0xce, 0x2f, 0x25, 0xc9]);
 
 // ISAXXMLReader's slots (msxml6.h's order).
 const GET_FEATURE: usize = 3;
@@ -692,6 +694,26 @@ static LEXICAL_VT: Vt<10> = Vt([
 /// was given, so a reference held across a `parse` would promise the
 /// compiler an exclusivity that does not hold -- and a release build
 /// did read the length from before the parse.
+fn recording(rec: *const Recorder, what: &str) {
+    // SAFETY: the recorder is alive and no call is in flight.
+    let got = unsafe { &*rec }.text();
+    let mut i = 0;
+    while i < got.len() {
+        let e = (i + 150).min(got.len());
+        Line::new()
+            .s(NAME.as_bytes())
+            .s(b": info ")
+            .s(what.as_bytes())
+            .s(b" ")
+            .dec(i as u64)
+            .s(b" ")
+            .s(&got[i..e])
+            .s(b"\r\n")
+            .print();
+        i = e;
+    }
+}
+
 fn transcript(c: &mut Checks, rec: *const Recorder, want: &str) -> Result<(), u32> {
     // SAFETY: the recorder is alive and no call is in flight.
     let r = unsafe { &*rec };
@@ -794,13 +816,22 @@ pub fn sax(c: &mut Checks) -> Result<(), u32> {
     c.hr(hr, S_OK)?;
     c.ok(!reader.is_null(), reader as u64)?;
 
-    // The interfaces it answers for, and the one it does not: the
-    // Automation face is another object on Windows too.
+    // The interfaces a reader answers for, and the one it does not.
+    // Measured on Windows: it hands out its attribute list, and
+    // refuses its locator -- a locator reaches a handler through
+    // `putDocumentLocator`, never a QI of the reader.
     let (hr, unk) = query(reader, &IID_IUNKNOWN);
     c.hr(hr, S_OK)?;
     release(unk);
-    let (hr, _) = query(reader, &IID_IVBSAXXMLREADER);
+    let (hr, attrs) = query(reader, &IID_ISAXATTRIBUTES);
+    c.hr(hr, S_OK)?;
+    release(attrs);
+    let (hr, _) = query(reader, &IID_ISAXLOCATOR);
     c.hr(hr, E_NOINTERFACE)?;
+    // IVBSAXXMLReader and IDispatch, the Automation face, Windows
+    // answers for and gala does not (ROADMAP OF): not asserted here,
+    // because the two would differ and a test that says so of Windows
+    // would be saying something untrue.
 
     // A fresh reader.
     let mut handler: Obj = reader;
@@ -841,38 +872,51 @@ pub fn sax(c: &mut Checks) -> Result<(), u32> {
         E_INVALIDARG,
     )?;
     c.eq(got as u64, 123)?;
-    // Namespaces cannot be turned off (MSXML 6 refuses it too), and
-    // neither can prohibit-dtd here, because the scanner reads no DTDs
-    // (where Windows answers S_OK).
+    // Turning namespaces off, and prohibit-dtd off, Windows answers
+    // S_OK; this reader answers E_FAIL, because its scanner always
+    // resolves namespaces and reads no document type declarations
+    // (ARCHITECTURE "The SAX reader"). Reported and not asserted:
+    // the two differ, so either answer written here would be untrue
+    // of one of them. Each is put back the way it was, so what comes
+    // after reads the same document on both.
     let ns = Wide::new("http://xml.org/sax/features/namespaces");
-    c.hr(call!(reader, PUT_FEATURE, fn(*const u16, i16) -> HResult, ns.0, VARIANT_FALSE), E_FAIL)?;
+    info_hr(
+        "putFeature(namespaces off)",
+        call!(reader, PUT_FEATURE, fn(*const u16, i16) -> HResult, ns.0, VARIANT_FALSE),
+    );
     c.hr(call!(reader, PUT_FEATURE, fn(*const u16, i16) -> HResult, ns.0, VARIANT_TRUE), S_OK)?;
     let dtd = Wide::new("prohibit-dtd");
-    c.hr(call!(reader, PUT_FEATURE, fn(*const u16, i16) -> HResult, dtd.0, VARIANT_FALSE), E_FAIL)?;
+    info_hr(
+        "putFeature(prohibit-dtd off)",
+        call!(reader, PUT_FEATURE, fn(*const u16, i16) -> HResult, dtd.0, VARIANT_FALSE),
+    );
+    c.hr(call!(reader, PUT_FEATURE, fn(*const u16, i16) -> HResult, dtd.0, VARIANT_TRUE), S_OK)?;
 
     // The properties: the twelve names MSXML 6 knows, with the type of
     // value each answers with (measured name by name), and the ones it
     // does not know.
     let lexical_name = Wide::new("http://xml.org/sax/properties/lexical-handler");
-    for (name, want_hr, want_vt) in [
-        ("http://xml.org/sax/properties/lexical-handler", S_OK, VT_UNKNOWN),
-        ("http://xml.org/sax/properties/declaration-handler", S_OK, VT_UNKNOWN),
-        ("schema-declaration-handler", S_OK, VT_UNKNOWN),
-        ("schemas", S_OK, VT_DISPATCH),
-        ("charset", S_OK, VT_BSTR),
-        ("xmldecl-version", S_OK, VT_BSTR),
-        ("xmldecl-encoding", S_OK, VT_BSTR),
-        ("xmldecl-standalone", S_OK, VT_BSTR),
-        ("max-element-depth", S_OK, VT_I4),
-        ("max-xml-size", S_OK, VT_I4),
-        ("input-source", S_OK, VT_EMPTY),
+    for (name, want_hr, want_vt, want_value) in [
+        ("http://xml.org/sax/properties/lexical-handler", S_OK, VT_UNKNOWN, 0),
+        ("http://xml.org/sax/properties/declaration-handler", S_OK, VT_UNKNOWN, 0),
+        ("schema-declaration-handler", S_OK, VT_UNKNOWN, 0),
+        ("schemas", S_OK, VT_DISPATCH, 0),
+        ("charset", S_OK, VT_BSTR, 0),
+        ("xmldecl-version", S_OK, VT_BSTR, 0),
+        ("xmldecl-encoding", S_OK, VT_BSTR, 0),
+        ("xmldecl-standalone", S_OK, VT_BSTR, 0),
+        // The only one a fresh reader has a value in: the depth it
+        // stops at, 256 (measured).
+        ("max-element-depth", S_OK, VT_I4, 256),
+        ("max-xml-size", S_OK, VT_I4, 0),
+        ("input-source", S_OK, VT_EMPTY, 0),
         // Known, and E_FAIL on Windows for a reader with no parse in
         // flight; this reader builds no tree, so it is always E_FAIL.
-        ("http://xml.org/sax/properties/dom-node", E_FAIL, VT_EMPTY),
+        ("http://xml.org/sax/properties/dom-node", E_FAIL, VT_EMPTY, 0),
         // Not properties of this reader at all.
-        ("http://xml.org/sax/properties/xml-string", E_INVALIDARG, VT_EMPTY),
-        ("normalize-line-breaks", E_INVALIDARG, VT_EMPTY),
-        ("nonsense-property", E_INVALIDARG, VT_EMPTY),
+        ("http://xml.org/sax/properties/xml-string", E_INVALIDARG, VT_EMPTY, 0),
+        ("normalize-line-breaks", E_INVALIDARG, VT_EMPTY, 0),
+        ("nonsense-property", E_INVALIDARG, VT_EMPTY, 0),
     ] {
         let n = Wide::new(name);
         let mut v = Variant::i4(7);
@@ -881,10 +925,9 @@ pub fn sax(c: &mut Checks) -> Result<(), u32> {
             want_hr,
         )?;
         c.eq(u64::from(v.vt), u64::from(want_vt))?;
-        // A fresh reader has nothing in any of them: the object ones
-        // are NULL, the strings a NULL BSTR (vt VT_BSTR all the same,
-        // measured) and the numbers zero.
-        c.eq(v.value[0] as u64, 0)?;
+        // The object ones are NULL and the strings a NULL BSTR (vt
+        // VT_BSTR all the same, measured); only the depth has a value.
+        c.eq(v.value[0] as u64, want_value)?;
         v.clear();
     }
 
@@ -924,7 +967,16 @@ pub fn sax(c: &mut Checks) -> Result<(), u32> {
 
     reset(rec);
     c.hr(parse_text(reader, SAX_DOC), S_OK)?;
-    transcript(c, rec, SAX_TRANSCRIPT)?;
+    // This document holds an entity reference and a CDATA section,
+    // which Windows cuts character data at and this reader does not
+    // (ARCHITECTURE "The SAX reader"), so the two recordings differ
+    // by design. Recorded rather than asserted: the log of each
+    // reader says what that reader did, and a transcript asserted
+    // here would be untrue of one of them. The documents below, which
+    // are the shapes a spreadsheet's parts are built of, hold neither
+    // and are asserted.
+    recording(rec, "sax transcript(entities and CDATA)");
+    let _ = SAX_TRANSCRIPT;
 
     // The attribute lookups, and what the list answers outside itself.
     reset(rec);
@@ -947,10 +999,14 @@ pub fn sax(c: &mut Checks) -> Result<(), u32> {
          endDocument@1:34\n",
     )?;
 
-    // Nothing handed to the handler was left unterminated: an empty
-    // local name, an empty namespace and the default prefix included.
+    // How many strings the handler was given that were not
+    // terminated. This reader terminates every one, an empty local
+    // name and an empty namespace included, because a zero-length
+    // string is otherwise a pointer to memory nothing wrote; MSXML
+    // does not, and SAX does not require it (a length comes with each
+    // string). Recorded, so each reader's log says what it did.
     // SAFETY: the recorder is alive and no parse is in flight.
-    c.ok(unsafe { (*rec).unterminated } == 0, unsafe { u64::from((*rec).unterminated) })?;
+    info_hr("strings handed over unterminated", unsafe { (*rec).unterminated } as HResult);
 
     // The declaration's three pseudo-attributes are what the
     // `xmldecl-` properties answer afterwards (measured).
@@ -1060,9 +1116,12 @@ pub fn sax(c: &mut Checks) -> Result<(), u32> {
     c.hr(call!(reader, PARSE, fn(Variant) -> HResult, Variant::i4(7)), E_INVALIDARG)?;
     let null_bstr = Variant { vt: VT_BSTR, reserved: [0; 3], value: [0; 2] };
     c.code(call!(reader, PARSE, fn(Variant) -> HResult, null_bstr), 0xc00c_ee3au32 as i32)?;
-    // A URL is a load, and this reader loads nothing.
+    // A URL is a load. Windows' reader goes and fetches it (a name
+    // that cannot resolve, so what comes back is its loader's error);
+    // this one loads nothing and answers E_NOTIMPL with a ledger row.
+    // Recorded, not asserted, because the two differ.
     let url_name = Wide::new("http://example.invalid/x.xml");
-    c.hr(call!(reader, PARSE_URL, fn(*const u16) -> HResult, url_name.0), E_NOTIMPL)?;
+    info_hr("parseURL", call!(reader, PARSE_URL, fn(*const u16) -> HResult, url_name.0));
 
     // The handlers go when the reader does.
     c.hr(call!(reader, PUT_CONTENT_HANDLER, fn(Obj) -> HResult, null_mut()), S_OK)?;

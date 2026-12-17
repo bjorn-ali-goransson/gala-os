@@ -102,6 +102,7 @@ const IID_ISAXLOCATOR: Guid =
 const IID_ISAXATTRIBUTES: Guid =
     guid(0xf078_abe1, 0x45d2, 0x4832, [0x91, 0xea, 0x44, 0x66, 0xce, 0x2f, 0x25, 0xc9]);
 const IID_ISTREAM: Guid = guid(0x0000_000c, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_IDISPATCH: Guid = guid(0x0002_0400, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 
 /// ISAXContentHandler's slots.
 const PUT_DOCUMENT_LOCATOR: usize = 3;
@@ -445,18 +446,20 @@ extern "system" fn reader_query(this: Obj, riid: *const Guid, out: *mut Obj) -> 
     let iid = unsafe { *riid };
     // SAFETY: an interface pointer of ours.
     let r = unsafe { reader_of(this) };
+    // The reader hands out its attribute list but refuses the
+    // locator, which is Windows' answer to each (measured): a locator
+    // reaches a handler through `putDocumentLocator`, never a QI of
+    // the reader, and the tear-off answers for itself.
     let answer: Obj = if iid == IID_IUNKNOWN || iid == IID_ISAXXMLREADER {
         ptr::from_mut(r).cast()
-    } else if iid == IID_ISAXLOCATOR {
-        ptr::from_ref(&r.locator).cast_mut().cast()
     } else if iid == IID_ISAXATTRIBUTES {
         ptr::from_ref(&r.attributes).cast_mut().cast()
     } else {
-        // IVBSAXXMLReader is the Automation face of the same reader and
-        // is not this one: a program asking for it is told so by name,
-        // because the refusal is otherwise indistinguishable from a
-        // class that is missing altogether.
-        if iid == IID_IVBSAXXMLREADER {
+        // IVBSAXXMLReader and IDispatch are the Automation face of the
+        // same reader, which Windows answers for and this does not: a
+        // program asking is told so by name, because the refusal is
+        // otherwise indistinguishable from a class missing altogether.
+        if iid == IID_IVBSAXXMLREADER || iid == IID_IDISPATCH {
             record(b"QI? SAXXMLReader(IVBSAXXMLReader)", LEDGER_NOT_IMPLEMENTED, 0);
         } else {
             record_iid("QI? SAXXMLReader", &iid);
@@ -518,13 +521,26 @@ fn add_ref(obj: Obj) {
 /// reader's vtable fields, so the object is that address minus the
 /// field's offset.
 macro_rules! tear_off {
-    ($field:ident, $owner:ident, $query:ident, $add_ref:ident, $release:ident) => {
+    ($field:ident, $owner:ident, $query:ident, $add_ref:ident, $release:ident,
+     $own_iid:ident) => {
         fn $owner(this: Obj) -> Obj {
             // SAFETY: `this` is the address of the reader's `$field`,
             // which only this DLL hands out.
             unsafe { this.byte_sub(core::mem::offset_of!(Reader, $field)) }
         }
         extern "system" fn $query(this: Obj, riid: *const Guid, out: *mut Obj) -> HResult {
+            // Its own interface it answers itself; the reader refuses
+            // the locator's, so asking the reader would refuse here too.
+            if !riid.is_null() && !out.is_null() {
+                // SAFETY: the caller's IID.
+                if unsafe { *riid } == $own_iid {
+                    // SAFETY: a tear-off pointer of ours.
+                    let r = unsafe { reader_of($owner(this)) };
+                    r.refs.fetch_add(1, Ordering::Relaxed);
+                    put(out, this);
+                    return S_OK;
+                }
+            }
             reader_query($owner(this), riid, out)
         }
         extern "system" fn $add_ref(this: Obj) -> u32 {
@@ -536,8 +552,8 @@ macro_rules! tear_off {
     };
 }
 
-tear_off!(locator, locator_owner, locator_query, locator_add_ref, locator_release);
-tear_off!(attributes, attrs_owner, attrs_query, attrs_add_ref, attrs_release);
+tear_off!(locator, locator_owner, locator_query, locator_add_ref, locator_release, IID_ISAXLOCATOR);
+tear_off!(attributes, attrs_owner, attrs_query, attrs_add_ref, attrs_release, IID_ISAXATTRIBUTES);
 
 // ---- ISAXLocator ----
 
@@ -923,9 +939,11 @@ extern "system" fn put_feature(this: Obj, name: *const u16, value: i16) -> HResu
         return E_INVALIDARG;
     };
     let on = value != VARIANT_FALSE;
-    // Namespaces cannot be turned off, which is what MSXML 6 answers
-    // too; and this reader's scanner reads no DTDs, so saying that
-    // prohibit-dtd is off would be a lie.
+    // Windows answers S_OK to both of these (measured). This reader
+    // cannot: its scanner always resolves namespaces and reads no
+    // document type declarations, so answering S_OK would be a lie
+    // about the parse that follows. Each refusal is a ledger row
+    // naming itself, which is what a program sees instead.
     if i == F_NAMESPACES && !on {
         record(b"ISAXXMLReader::putFeature(namespaces off)", LEDGER_UNSUPPORTED, 0);
         return E_FAIL;
@@ -1478,10 +1496,15 @@ fn drive(rp: *mut Reader, doc: &str) -> HResult {
             Err(e) => return fail(rp, doc, &e),
         };
         let (line, pos) = scan.line_position(doc);
+        // A run of character data ends where its delimiter begins, and
+        // Windows' locator has read that delimiter by the time the
+        // handler is called: one character further on than the run's
+        // last (measured). A CDATA section is not that case.
+        let after_text = matches!(event, Event::Text(_));
         // SAFETY: the reader is alive and no call of ours is in flight.
         unsafe {
             (*rp).line = line;
-            (*rp).column = pos.saturating_sub(1);
+            (*rp).column = if after_text { pos } else { pos.saturating_sub(1) };
         }
 
         // The XML declaration is not a node a handler hears about, and
@@ -1792,7 +1815,9 @@ pub fn new_reader(riid: *const Guid, out: *mut Obj) -> HResult {
         decl_version: String::new(),
         decl_encoding: String::new(),
         decl_standalone: String::new(),
-        max_depth: 0,
+        // The depth the scanner stops at, which is the number
+        // Windows' reader answers here too (measured).
+        max_depth: gala_xml::MAX_DEPTH as i32,
         max_size: 0,
         base_url: String::new(),
         secure_base_url: String::new(),

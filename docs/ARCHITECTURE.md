@@ -9141,7 +9141,19 @@ built for x64 and x86.
   there and for a tag the text ends inside of), which the reader tells
   apart by whether the text had run out where the error stands.
 
-  Three differences from Windows are named here rather than imitated.
+  `msxml_test`'s `sax` runs against Windows' own reader as well as this
+  one -- CI's `windows` job runs every test program on the real thing --
+  so what it asserts is what both do, and what the two differ on it
+  records in the log of each instead. Reading it there is how the
+  differences below were found; three of them were this reader's
+  defects and were fixed rather than written down (the reader refused
+  ISAXLocator's opposite, answering a QI Windows refuses; a fresh
+  reader's `max-element-depth` was 0 where Windows answers 256, the
+  depth the scanner stops at anyway; and the locator stood a character
+  behind Windows' after character data, where Windows has read the
+  delimiter that ended the run).
+
+  Four differences from Windows are named here rather than imitated.
   Windows cuts a run of character data at every entity or character
   reference, and brackets a named entity's expansion with
   `startEntity`/`endEntity`; it also ends a run where it turned a
@@ -9154,13 +9166,26 @@ built for x64 and x86.
   included. SAX lets a reader cut a run where it likes and a handler
   has to join them, so the difference is in what a handler is called
   with and not in what it can conclude; the ledger says when a document
-  held a reference or a two-character line ending at all. Because of that the locator says
-  where the node that was handed over ends, while Windows', which
-  streams inside a node, stands a character further on after character
-  data (it has read the delimiter) and earlier inside a CDATA section.
-  And `prohibit-dtd` cannot be turned off, because the scanner reads no
-  document type declarations: the attempt is E_FAIL and a ledger row,
-  where Windows answers S_OK.
+  held a reference or a two-character line ending at all, and the test
+  records the whole recording of such a document rather than asserting
+  one, because neither reader's would be true of the other. Every
+  string this reader hands a handler is terminated, an empty local name
+  and an empty namespace included, because a zero-length string is
+  otherwise a pointer to memory nothing wrote; MSXML does not terminate
+  them (43 of them in one run of the test, which records the count on
+  both) and SAX does not ask it to, a length coming with each string.
+  `parseURL` loads nothing here and is E_NOTIMPL with a ledger row,
+  where Windows' reader goes and fetches the URL. Neither `prohibit-dtd` nor `namespaces` can be turned off, because
+  the scanner reads no document type declarations and always resolves
+  namespaces: each attempt is E_FAIL and a ledger row, where Windows
+  answers S_OK to both. And the Automation face of the reader --
+  IVBSAXXMLReader and IDispatch, which Windows answers for as tear-offs
+  of the same object -- is not served: the QI is E_NOINTERFACE and a
+  ledger row naming the interface. What Windows refuses on the reader,
+  and this reader refuses too, is ISAXLocator: a locator reaches a
+  handler through `putDocumentLocator`, never a QI, while the attribute
+  list is handed out by both (all three measured by running
+  `msxml_test` itself against Windows' own reader).
 
 - **Not implemented** (E_NOTIMPL, each recorded as
   `msxml6.dll!<interface>::<method>`, "not implemented"): the character
