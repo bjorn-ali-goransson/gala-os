@@ -70,6 +70,7 @@ use crate::{Checks, Guid, HResult, Line, Obj, StreamVtable, Wide};
 use crate::{CreateXmlReader, Stream, string as read_string};
 use crate::{E_NOINTERFACE, E_NOTIMPL, NAME, RELEASE, S_OK};
 use crate::{GET_LOCAL_NAME, GET_VALUE, MOVE_TO_ELEMENT};
+use crate::{GET_NODE_TYPE, IS_EOF, NODE_END_ELEMENT, NODE_PI, wstr_is};
 use crate::{IID_ISEQUENTIAL_STREAM, IID_ISTREAM, IID_IUNKNOWN, IID_IXML_READER};
 use crate::{MOVE_TO_ATTRIBUTE_BY_NAME, NODE_ELEMENT, NODE_TEXT, READ, S_FALSE, SET_INPUT};
 
@@ -130,6 +131,7 @@ const IID_IMARSHAL: Guid = [3, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46
 const SET_OUTPUT: usize = 3;
 const GET_PROPERTY: usize = 4;
 const SET_PROPERTY: usize = 5;
+const WRITE_ATTRIBUTES: usize = 6;
 const WRITE_ATTRIBUTE_STRING: usize = 7;
 const WRITE_CDATA: usize = 8;
 const WRITE_CHAR_ENTITY: usize = 9;
@@ -143,6 +145,8 @@ const WRITE_ENTITY_REF: usize = 16;
 const WRITE_FULL_END_ELEMENT: usize = 17;
 const WRITE_NAME: usize = 18;
 const WRITE_NMTOKEN: usize = 19;
+const WRITE_NODE: usize = 20;
+const WRITE_NODE_SHALLOW: usize = 21;
 const WRITE_PI: usize = 22;
 const WRITE_QUALIFIED_NAME: usize = 23;
 const WRITE_RAW: usize = 24;
@@ -2369,6 +2373,447 @@ fn release_obj(o: Obj) -> u32 {
     call!(o, RELEASE, fn() -> u32,)
 }
 
+/// The three slots that copy from an `IXmlReader`: WriteNode, which
+/// writes the reader's node and everything inside it, WriteNodeShallow,
+/// which writes the node alone, and WriteAttributes, which writes the
+/// attributes of the element the reader is on into the element the
+/// writer has open. What Windows answers, measured:
+///
+/// - from a reader that has read nothing, WriteNode writes the whole
+///   document and reads it to its end, and answers S_FALSE: the code
+///   says the reader is at end of file, not that anything went wrong.
+///   The copy is the writer's own serialization and not the bytes read,
+///   so the declaration carries the writer's encoding name (`UTF-8`)
+///   and an empty element is written as the writer writes one (`<e />`);
+/// - from a node inside the document it writes that node and what is
+///   inside it, leaves the reader on the node after it and answers
+///   S_OK. An element carries the namespaces in scope on it, declared
+///   again on the copy (`<p:b xmlns:p="urn:p">`);
+/// - WriteNodeShallow writes the node and does not move the reader, so
+///   an element is left open and what the writer writes next goes
+///   inside it. Where the reader has read nothing there is no node and
+///   it writes nothing, S_OK; at end of file both answer S_FALSE;
+/// - WriteAttributes leaves the reader on the element it read the
+///   attributes of, and answers E_UNEXPECTED where that node is not an
+///   element (the text inside one);
+/// - the `write_default_attributes` flag changes nothing in a document
+///   with no DTD to take defaults from;
+/// - a writer with no output answers E_UNEXPECTED, except where the
+///   call has nothing to write (a shallow copy of no node), and a
+///   reader that is not there is E_INVALIDARG in all three.
+///
+/// A reader with no input is not measured here: XmlLite's own WriteNode
+/// faults on one, which is not an answer a program can be held to.
+const COPY_DOC: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?><!--c--><r a=\"1\" xmlns:p=\"urn:p\"><p:b>t</p:b><e/><?pi v?><![CDATA[<raw>]]></r>";
+
+/// What the whole of [`COPY_DOC`] is, written again by the writer.
+const COPY_WHOLE: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><!--c--><r a=\"1\" xmlns:p=\"urn:p\"><p:b>t</p:b><e /><?pi v?><![CDATA[<raw>]]></r>";
+
+fn write_node(w: Obj, r: Obj, defaults: i32) -> HResult {
+    call!(w, WRITE_NODE, fn(Obj, i32) -> HResult, r, defaults)
+}
+
+fn write_node_shallow(w: Obj, r: Obj, defaults: i32) -> HResult {
+    call!(w, WRITE_NODE_SHALLOW, fn(Obj, i32) -> HResult, r, defaults)
+}
+
+fn write_attributes(w: Obj, r: Obj, defaults: i32) -> HResult {
+    call!(w, WRITE_ATTRIBUTES, fn(Obj, i32) -> HResult, r, defaults)
+}
+
+fn read_one(r: Obj) -> HResult {
+    let mut ty = 0u32;
+    call!(r, READ, fn(*mut u32) -> HResult, &mut ty)
+}
+
+/// Reads until the reader is on an element of this name; says whether
+/// it got there.
+fn read_to(r: Obj, local: &str) -> bool {
+    for _ in 0..24 {
+        if read_one(r) != S_OK {
+            return false;
+        }
+        if node_type(r) == NODE_ELEMENT {
+            let (_, p, _) = read_string(r, GET_LOCAL_NAME);
+            if wstr_is(p, local) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn node_type(r: Obj) -> u32 {
+    let mut ty = 0xffff_ffffu32;
+    let _ = call!(r, GET_NODE_TYPE, fn(*mut u32) -> HResult, &mut ty);
+    ty
+}
+
+/// Where the reader stands: its node type, the local name it carries
+/// and whether it is at end of file.
+fn reader_at(c: &mut Checks, r: Obj, ty: u32, local: &str, eof: bool) -> Result<(), u32> {
+    c.eq(node_type(r) as u64, ty as u64)?;
+    let (_, p, _) = read_string(r, GET_LOCAL_NAME);
+    c.ok(wstr_is(p, local), 0)?;
+    c.eq(u64::from(call!(r, IS_EOF, fn() -> i32,) != 0), u64::from(eof))
+}
+
+fn copy(c: &mut Checks) -> Result<(), u32> {
+    // The reader properties past the documented seven, which Office
+    // asks the reader for (property 18, on Excel's way up): every one
+    // of them is E_NOTIMPL to set and to read, measured.
+    for which in [8u32, 18, 23] {
+        let mut rd: Obj = null_mut();
+        // SAFETY: a plain call; the IID and the out pointer are ours.
+        c.hr(unsafe { CreateXmlReader(&IID_IXML_READER, &mut rd, null_mut()) }, S_OK)?;
+        c.hr(call!(rd, SET_PROPERTY, fn(u32, isize) -> HResult, which, 6), E_NOTIMPL)?;
+        let mut got: isize = -1;
+        c.hr(call!(rd, GET_PROPERTY, fn(u32, *mut isize) -> HResult, which, &mut got), E_NOTIMPL)?;
+        c.eq(got as u64, u64::MAX)?;
+        release(rd);
+    }
+    // A child that leaves its parent's default namespace is written
+    // `xmlns=""`, and that is a declaration a copy writes and a program
+    // calling WriteAttributeString is refused where a default namespace
+    // is in scope -- so the two paths differ, measured on both:
+    // Windows' copy carries it, and its writer refuses it, while the
+    // empty declaration where no default namespace is in scope says
+    // what is already so and is written.
+    {
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(start_element(w, None, Some("b"), None), S_OK)?;
+        c.hr(attr(w, None, Some("xmlns"), None, Some("")), S_OK)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "empty default", &out, b"<b xmlns=\"\" />")?;
+        release(w);
+    }
+    {
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(start_element(w, None, Some("r"), Some("urn:d")), S_OK)?;
+        c.hr(start_element(w, None, Some("c"), None), S_OK)?;
+        c.hr(attr(w, None, Some("xmlns"), None, Some("")), WR_E_NSPREFIXDECLARED)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        // The element inside is written without the declaration the
+        // call was refused: XmlLite writes no reset of its own.
+        doc(c, "reset inside", &out, b"<r xmlns=\"urn:d\"><c /></r>")?;
+        release(w);
+    }
+    {
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(start_element(w, None, Some("r"), Some("urn:d")), S_OK)?;
+        c.hr(start_element(w, None, Some("c"), None), S_OK)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "reset silent", &out, b"<r xmlns=\"urn:d\"><c /></r>")?;
+        release(w);
+    }
+    for (what, source, want) in [
+        (
+            "node reset",
+            &b"<r xmlns=\"urn:d\"><c xmlns=\"\"/></r>"[..],
+            &b"<r xmlns=\"urn:d\"><c xmlns=\"\" /></r>"[..],
+        ),
+        (
+            "node reset attrs",
+            &b"<r xmlns=\"urn:d\"><c xmlns=\"\" a=\"1\"><d/></c></r>"[..],
+            &b"<r xmlns=\"urn:d\"><c xmlns=\"\" a=\"1\"><d /></c></r>"[..],
+        ),
+    ] {
+        let mut st = Stream::new(source);
+        let r = reader_over(c, &mut st)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, 0), S_FALSE)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, what, &out, want)?;
+        release(w);
+        release(r);
+    }
+    // An element whose own namespace is declared on the element
+    // itself: the copy declares it from the element and reads the
+    // declaration again among the attributes, and one declaration is
+    // what Windows writes -- where the program put it.
+    {
+        let mut st = Stream::new(b"<p:b xmlns:p=\"urn:p\" a=\"1\"><c/></p:b>");
+        let r = reader_over(c, &mut st)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, 0), S_FALSE)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "node ns on element", &out, b"<p:b xmlns:p=\"urn:p\" a=\"1\"><c /></p:b>")?;
+        release(w);
+        release(r);
+    }
+    {
+        let mut st = Stream::new(b"<b xmlns=\"urn:d\"><c/></b>");
+        let r = reader_over(c, &mut st)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, 0), S_FALSE)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "node ns default", &out, b"<b xmlns=\"urn:d\"><c /></b>")?;
+        release(w);
+        release(r);
+    }
+    // The same prefix declared again inside, for another namespace.
+    {
+        let mut st = Stream::new(b"<p:b xmlns:p=\"urn:p\"><p:c xmlns:p=\"urn:q\"/></p:b>");
+        let r = reader_over(c, &mut st)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, 0), S_FALSE)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "node ns again", &out, b"<p:b xmlns:p=\"urn:p\"><p:c xmlns:p=\"urn:q\" /></p:b>")?;
+        release(w);
+        release(r);
+    }
+    // A subtree whose prefix is declared above it: the copy carries the
+    // declaration, written where a declaration the attributes did not
+    // carry goes -- after them.
+    {
+        let mut st = Stream::new(b"<r xmlns:p=\"urn:p\"><p:b a=\"1\"/></r>");
+        let r = reader_over(c, &mut st)?;
+        c.ok(read_to(r, "b"), 0)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, 0), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "node ns above", &out, b"<p:b a=\"1\" xmlns:p=\"urn:p\" />")?;
+        reader_at(c, r, NODE_END_ELEMENT, "r", false)?;
+        release(w);
+        release(r);
+    }
+    // What the writer answers a program that declares, itself, the
+    // namespace the element it opened is in: that is the declaration
+    // the tag was going to write, written where the program put it --
+    // and any other namespace for that prefix is refused, as is a
+    // default namespace on an element that is in none.
+    {
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(start_element(w, Some("p"), Some("b"), Some("urn:p")), S_OK)?;
+        c.hr(attr(w, Some("xmlns"), Some("p"), None, Some("urn:p")), S_OK)?;
+        c.hr(attr(w, None, Some("a"), None, Some("1")), S_OK)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "same declaration", &out, b"<p:b xmlns:p=\"urn:p\" a=\"1\" />")?;
+        release(w);
+    }
+    {
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(start_element(w, None, Some("b"), Some("urn:d")), S_OK)?;
+        c.hr(attr(w, None, Some("xmlns"), None, Some("urn:d")), S_OK)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "same default", &out, b"<b xmlns=\"urn:d\" />")?;
+        release(w);
+    }
+    for (local, ns, value, want) in
+        [("b", Some("urn:p"), "urn:q", &b"<p:b"[..]), ("b", Some("urn:p"), "urn:p", &b"<p:b"[..])]
+    {
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(start_element(w, Some("p"), Some(local), ns), S_OK)?;
+        // The prefix is the element's own only where the namespace is;
+        // the second row declares p for the namespace of an element
+        // whose own prefix is p, which is the same declaration and is
+        // written.
+        let hr = attr(w, Some("xmlns"), Some("p"), None, Some(value));
+        if value == "urn:p" {
+            c.hr(hr, S_OK)?;
+        } else {
+            c.hr(hr, WR_E_NSPREFIXDECLARED)?;
+            c.hr(flush(w), S_OK)?;
+            doc(c, "other declaration", &out, want)?;
+        }
+        release(w);
+    }
+    for (ns, value) in [(Some("urn:d"), "urn:e"), (None, "urn:x")] {
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(start_element(w, None, Some("b"), ns), S_OK)?;
+        c.hr(attr(w, None, Some("xmlns"), None, Some(value)), WR_E_NSPREFIXDECLARED)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "other default", &out, b"<b")?;
+        release(w);
+    }
+    // A reader that has read nothing: the whole document, read to its
+    // end, and S_FALSE for the end of file it stopped at. The flag for
+    // default attributes changes nothing without a DTD.
+    for defaults in [0, 1] {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, defaults), S_FALSE)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "node whole", &out, COPY_WHOLE)?;
+        reader_at(c, r, 0, "", true)?;
+        release(w);
+        release(r);
+    }
+    // A node inside the document: that node, what is inside it, the
+    // namespaces in scope on it, and the reader left on what comes next.
+    {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        c.ok(read_to(r, "b"), 0)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, 0), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "node subtree", &out, b"<p:b xmlns:p=\"urn:p\">t</p:b>")?;
+        reader_at(c, r, NODE_ELEMENT, "e", false)?;
+        release(w);
+        release(r);
+    }
+    // A node that holds nothing: the comment before the root.
+    {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        c.hr(read_one(r), S_OK)?;
+        c.hr(read_one(r), S_OK)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, 0), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "node comment", &out, b"<!--c-->")?;
+        reader_at(c, r, NODE_ELEMENT, "r", false)?;
+        release(w);
+        release(r);
+    }
+    // An element with nothing inside it, and then the processing
+    // instruction after it, copied without moving the reader.
+    {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        c.ok(read_to(r, "e"), 0)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, 0), S_OK)?;
+        c.hr(write_node_shallow(w, r, 0), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "node empty", &out, b"<e /><?pi v?>")?;
+        reader_at(c, r, NODE_PI, "pi", false)?;
+        release(w);
+        release(r);
+    }
+    // A shallow copy leaves the element open: what the writer writes
+    // next is inside it.
+    {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        c.ok(read_to(r, "r"), 0)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node_shallow(w, r, 0), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "shallow open", &out, b"<r a=\"1\" xmlns:p=\"urn:p\"")?;
+        reader_at(c, r, NODE_ELEMENT, "r", false)?;
+        c.hr(string(w, Some("z")), S_OK)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "shallow closed", &out, b"<r a=\"1\" xmlns:p=\"urn:p\">z</r>")?;
+        release(w);
+        release(r);
+    }
+    // No node to copy, and a reader that has read everything.
+    {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node_shallow(w, r, 0), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "shallow nothing", &out, b"")?;
+        reader_at(c, r, 0, "", false)?;
+        release(w);
+        release(r);
+    }
+    {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        for _ in 0..24 {
+            if read_one(r) != S_OK {
+                break;
+            }
+        }
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, r, 0), S_FALSE)?;
+        c.hr(write_node_shallow(w, r, 0), S_FALSE)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "eof", &out, b"")?;
+        reader_at(c, r, 0, "", true)?;
+        release(w);
+        release(r);
+    }
+    // The attributes of the element the reader is on, into an element
+    // of the writer's own, and what they answer where the reader is on
+    // something that has none.
+    {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        c.ok(read_to(r, "r"), 0)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(start_element(w, None, Some("x"), None), S_OK)?;
+        c.hr(write_attributes(w, r, 0), S_OK)?;
+        c.hr(end_element(w), S_OK)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "attributes", &out, b"<x a=\"1\" xmlns:p=\"urn:p\" />")?;
+        reader_at(c, r, NODE_ELEMENT, "r", false)?;
+        release(w);
+        release(r);
+    }
+    {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        c.ok(read_to(r, "b"), 0)?;
+        c.hr(read_one(r), S_OK)?;
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(start_element(w, None, Some("x"), None), S_OK)?;
+        c.hr(write_attributes(w, r, 0), E_UNEXPECTED)?;
+        c.hr(flush(w), S_OK)?;
+        doc(c, "attributes of text", &out, b"<x")?;
+        c.eq(node_type(r) as u64, NODE_TEXT as u64)?;
+        release(w);
+        release(r);
+    }
+    // A writer with no output: every call that would write is
+    // E_UNEXPECTED, and the one with nothing to write is S_OK.
+    {
+        let mut st = Stream::new(COPY_DOC);
+        let r = reader_over(c, &mut st)?;
+        let w = writer(c)?;
+        c.hr(write_node(w, r, 0), E_UNEXPECTED)?;
+        c.hr(write_node_shallow(w, r, 0), S_OK)?;
+        c.hr(write_attributes(w, r, 0), E_UNEXPECTED)?;
+        release(w);
+        release(r);
+    }
+    // A reader that is not there at all.
+    {
+        let mut out = Out::new();
+        let w = writing(c, &[], &mut out)?;
+        c.hr(write_node(w, null_mut(), 0), E_INVALIDARG)?;
+        c.hr(write_node_shallow(w, null_mut(), 0), E_INVALIDARG)?;
+        c.hr(write_attributes(w, null_mut(), 0), E_INVALIDARG)?;
+        doc(c, "no reader", &out, b"")?;
+        release(w);
+    }
+    Ok(())
+}
+
 pub fn check(c: &mut Checks) -> Result<(), u32> {
     object(c)?;
     multi_language(c)?;
@@ -2394,5 +2839,6 @@ pub fn check(c: &mut Checks) -> Result<(), u32> {
     long(c)?;
     declaration_order(c)?;
     round_trip(c)?;
+    copy(c)?;
     more(c)
 }

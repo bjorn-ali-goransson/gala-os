@@ -9483,12 +9483,50 @@ parts a program can tell apart:
 - **Indenting** (Indent on): CRLF and two spaces a level before a node
   that stands on a line of its own, and an end tag indented only where
   the element held nodes and no character data.
-- **Limits**, each recorded when a program meets it: WriteAttributes,
-  WriteNode and WriteNodeShallow copy from an `IXmlReader` and are
-  E_NOTIMPL, the MultiLanguage property is kept and not acted on (the
-  encoding comes from the output and from nowhere else), and a doctype
-  with a public identifier and no system identifier is a shape no
-  measurement covers.
+- **Copying from a reader** (WriteNode, WriteNodeShallow,
+  WriteAttributes): the reader is the caller's and may be any
+  implementation of the interface, so the copy drives it through its own
+  vtable. What is written is the writer's own serialization of what the
+  reader read and not the bytes it read -- the declaration carries the
+  writer's encoding name, and an empty element is written as the writer
+  writes one (`<e />`) -- and the code says where the reader ended up:
+  S_FALSE once the copy read to the end of the document, S_OK while
+  there is more. Windows' answers, measured in `xmllite_test`'s `copy`:
+  from a reader that has read nothing WriteNode writes the whole
+  document; from a node inside it, that node and everything inside it,
+  with the namespaces in scope declared again on the copy
+  (`<p:b xmlns:p="urn:p">`) and the reader left on the node after it;
+  WriteNodeShallow writes the node alone, leaves the reader where it is
+  and leaves an element open, so what the writer writes next goes inside
+  it; WriteAttributes writes the attributes of the element the reader is
+  on into the tag the writer has open, leaves the reader on that element
+  and is E_UNEXPECTED anywhere else. A writer with no output answers
+  E_UNEXPECTED before the reader is asked for anything, so a copy that
+  has nowhere to go leaves the reader where it found it, and a reader
+  that is not there at all is E_INVALIDARG. A reader with no input is a
+  shape no measurement covers: XmlLite's own WriteNode faults on one.
+- **The namespaces a copy carries.** A namespace declaration is read as
+  an attribute whose value is the namespace it declares, and is written
+  as the declaration it is -- which is not always a call the program
+  could make itself, so a copy declares through a path of its own.
+  Measured on both sides: a copy of a child that leaves its parent's
+  default namespace carries the `xmlns=""` that says so, while a program
+  writing that same attribute where a default namespace is in scope is
+  refused WR_E_NSPREFIXDECLARED (and the element is then written without
+  it -- XmlLite writes no reset of its own). What WriteAttributeString
+  answers a declaration, measured: the namespace the open tag declares
+  for that prefix is that same declaration, written where the program
+  put it and not again at the end of the tag; another namespace for the
+  prefix the open tag is in is refused; a default namespace is the open
+  tag's to declare, except the empty one where none is in scope, which
+  says what is already so and is written.
+- **Limits**, each recorded when a program meets it: a copy stops at a
+  node type it cannot write (a doctype, whose identifiers and internal
+  subset a reader hands over in pieces no measurement covers) and the
+  ledger names that node type, the MultiLanguage property is kept and
+  not acted on (the encoding comes from the output and from nowhere
+  else), and a doctype with a public identifier and no system identifier
+  is a shape no measurement covers.
 
 ### RPC: rpcrt4
 
