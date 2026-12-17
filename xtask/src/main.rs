@@ -1230,6 +1230,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("commit_test", "kernel32.dll", "Windows/System32"),
     ("heap_test", "ntdll.dll", "Windows/System32"),
     ("heap_test", "kernel32.dll", "Windows/System32"),
+    ("memstatus_test", "ntdll.dll", "Windows/System32"),
+    ("memstatus_test", "kernel32.dll", "Windows/System32"),
+    ("memstatus_uefi", "ntdll.dll", "Windows/System32"),
+    ("memstatus_uefi", "kernel32.dll", "Windows/System32"),
     ("pagefile_test", "ntdll.dll", "Windows/System32"),
     ("pagefile_test", "kernel32.dll", "Windows/System32"),
     ("pagefile_fail", "ntdll.dll", "Windows/System32"),
@@ -4265,6 +4269,7 @@ const USER_PROGRAMS: &[&str] = &[
     "commit_test",
     "heap_test",
     "pagefile_test",
+    "memstatus_test",
     "quota_test",
     "kernel32_file_test",
     "pipe_test",
@@ -4467,6 +4472,9 @@ const SLOW_SCENARIOS: &[&str] = &[
 const MEMLOAD_MEMORY_MIB: u64 = 256;
 /// Memory for the page file's scenarios (`pagefile_test`).
 const PAGEFILE_MEMORY_MIB: u64 = 256;
+/// Memory for memstatus_test's scenarios: a small machine, where what the
+/// bootloader's memory comes to shows in the share of it programs get.
+const MEMSTATUS_MEMORY_MIB: u64 = 192;
 /// Memory for the Elasticsearch scenario's VM.
 const ELASTICSEARCH_MEMORY_MIB: u64 = 3072;
 /// Elasticsearch starts three JVMs and ~60 modules under TCG.
@@ -7208,6 +7216,8 @@ fn named_only(name: &str) -> bool {
 
 /// Boot tests that boot through UEFI, so that path stays covered.
 const UEFI_SCENARIOS: &[&str] = &[
+    // The firmware's boot services memory, taken back (memstatus_test).
+    "memstatus_uefi",
     "presenter_test",
     // The firmware's variables (UEFI's runtime services).
     "fwenv_test",
@@ -7570,6 +7580,7 @@ const AARCH64_SCENARIOS: &[&str] = &[
 /// a virtio-gpu (`aarch64_display`).
 const ARM64_TWINS: &[&str] = &[
     "startup_test",
+    "memstatus_test",
     "import_test",
     "iat_trace_test",
     "iat_repeat",
@@ -8643,6 +8654,9 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     // has, written and read back, within the scenario's time.
     if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("pagefile")) {
         memory = PAGEFILE_MEMORY_MIB;
+    }
+    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memstatus")) {
+        memory = MEMSTATUS_MEMORY_MIB;
     }
     if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("linux_menu")) {
         memory = memory.max(LINUX_MENU_MEMORY_MIB);
@@ -11739,6 +11753,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit persist run=volume_test.exe args=640",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["volume_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The bootloader's memory (ARCHITECTURE "The bootloader's
+        // memory"): on a 192 MiB machine (`MEMSTATUS_MEMORY_MIB`) booted
+        // by SeaBIOS, GlobalMemoryStatusEx's total is at least 90% of the
+        // memory SMBIOS lists, as on Windows: the kernel took back what
+        // Limine no longer needs.
+        name: "memstatus_test",
+        cmdline: "qemu_exit run=memstatus_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["boot memory: ", "memstatus_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // memstatus_test booted by OVMF (UEFI_SCENARIOS): the firmware's
+        // boot services memory comes back as well.
+        name: "memstatus_uefi",
+        cmdline: "qemu_exit run=memstatus_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["boot memory: ", "memstatus_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // The page file (ROADMAP OF, the memory): a 256 MiB VM
@@ -20244,6 +20277,10 @@ fn run_parallel_on<J: Sync, T: Send>(
 
 /// Program scenarios gala-um does not run, and why (docs/GALA_UM.md).
 const NOT_IN_UM: &[(&str, &str)] = &[
+    (
+        "memstatus_test",
+        "the booted machine's memory: the firmware's SMBIOS memory devices and what the bootloader leaves; gala-um has neither",
+    ),
     (
         "serial_test",
         "a serial port (QEMU's second 16550 and xtask's peer on it); gala-um has no ports",

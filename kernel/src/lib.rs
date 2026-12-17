@@ -212,6 +212,7 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     phase(&cmdline, "smp_start");
     start_cpus(&info, &cmdline);
     phase(&cmdline, "smp_done");
+    take_back_boot_memory(&mut info, &cmdline);
     // PCI configuration space (aarch64: the MCFG's ECAM mapped), before
     // the drivers enumerate.
     arch::pci_config::init(&info);
@@ -1440,6 +1441,98 @@ fn start_cpus(info: &BootInfo, cmdline: &Cmdline) {
         );
     }
     handover::report_cpus(info, n);
+}
+
+/// Takes back the bootloader's memory (ARCHITECTURE "The bootloader's
+/// memory"): all of it but what the kernel still reads, once every
+/// processor the firmware or the bootloader lists runs the kernel's code.
+/// One that does not might still enter the bootloader's trampoline, with
+/// the bootloader's page tables, so then all of it stays.
+fn take_back_boot_memory(info: &mut BootInfo, cmdline: &Cmdline) {
+    let held: u64 = info
+        .memory_map
+        .iter()
+        .filter(|r| r.kind == mm::memmap::RegionKind::BootloaderReclaimable)
+        .map(|r| r.len)
+        .sum();
+    if info.handover.is_some() || held == 0 {
+        return;
+    }
+    let online = |id: u64| arch::smp::online_cpus().any(|(_, hw_id)| u64::from(hw_id) == id);
+    let bsp = info.processors.bsp_id;
+    let listed = info.processors.iter().map(|p| p.hw_id());
+    let from_firmware = info
+        .firmware_cpus
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .into_iter()
+        .flat_map(|f| f.ids().iter().copied());
+    let mut waiting = 0;
+    let mut first = None;
+    for id in listed.chain(from_firmware) {
+        if id != bsp && !online(id) {
+            waiting += 1;
+            first.get_or_insert(id);
+        }
+    }
+    if let Some(id) = first {
+        warn!(
+            "boot memory: the bootloader's {} KiB kept: {waiting} listing(s) of processors not \
+             running the kernel's code (first: {} {id}), which may still enter the bootloader's",
+            held / 1024,
+            arch::smp::HW_ID_NAME
+        );
+        return;
+    }
+    // The kernel's own file is read only by a handover to the same kernel,
+    // which `handover=` alone asks for (not with `handover_image=`).
+    let file_kept = handover::wanted(cmdline) && cmdline.value("handover_image").is_none();
+    let file = info.kernel_file;
+    if !file_kept {
+        info.kernel_file = None;
+    }
+    // Debug builds fill what they free, so a stale read shows at once.
+    let result = mm::take_back_boot_memory(info, cfg!(debug_assertions));
+    if result.is_err() {
+        info.kernel_file = file;
+    }
+    match result {
+        Ok(r) => {
+            use core::fmt::Write;
+            let mut freed_file = heapless_line();
+            if let (Some(f), false) = (file, file_kept) {
+                let _ = write!(
+                    freed_file,
+                    "; the kernel's file ({} KiB) freed with it: no handover= to it",
+                    f.len() / 1024
+                );
+            }
+            let mut kept = heapless_line();
+            for (i, what) in boot::BootKeep::ALL.iter().enumerate() {
+                if r.kept_pieces[i] == 0 {
+                    continue;
+                }
+                let _ = write!(
+                    kept,
+                    "{}{} {} KiB in {}",
+                    if kept.as_str().is_empty() { "" } else { ", " },
+                    what.name(),
+                    r.kept_bytes[i].div_ceil(1024),
+                    r.kept_pieces[i]
+                );
+            }
+            info!(
+                "boot memory: {} KiB of the bootloader's {} KiB taken back{}, {} KiB kept ({}){}",
+                r.freed * 4,
+                held / 1024,
+                if cfg!(debug_assertions) { " (filled with 0xb0)" } else { "" },
+                r.kept * 4,
+                kept.as_str(),
+                freed_file.as_str()
+            );
+        }
+        Err(why) => warn!("boot memory: the bootloader's {} KiB kept: {why}", held / 1024),
+    }
 }
 
 /// The bootloader's MP response and the firmware's MADT, side by side.

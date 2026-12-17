@@ -1003,22 +1003,84 @@ pub extern "system" fn K32GetProcessImageFileNameA(
 }
 
 /// GetPhysicallyInstalledSystemMemory(&kilobytes): the memory installed,
-/// which Windows reads from the firmware's SMBIOS memory devices. gala
-/// reports the physical memory it manages (SystemBasicInformation's
-/// pages): never less than GlobalMemoryStatusEx's total, as on Windows.
+/// which Windows reads from the firmware's SMBIOS memory devices (type 17,
+/// `smbios_installed_kib`), through GetSystemFirmwareTable('RSMB'). A
+/// machine whose table lists no memory (some virtual machines) answers
+/// FALSE with ERROR_INVALID_DATA, as Windows does.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetPhysicallyInstalledSystemMemory(kilobytes: *mut u64) -> Bool {
+    const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+    const ERROR_INVALID_DATA: u32 = 13;
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_READWRITE: u32 = 4;
     if kilobytes.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
-    let b = super::basic_information();
-    let bytes = u64::from(b.physical_pages) * u64::from(b.page_size);
-    if bytes == 0 {
-        return fail_with(13, FALSE); // ERROR_INVALID_DATA
+    let need = super::firmware::GetSystemFirmwareTable(RSMB, 0, core::ptr::null_mut(), 0);
+    if need == 0 {
+        return fail_with(ERROR_INVALID_DATA, FALSE);
     }
-    // SAFETY: the caller's ULONGLONG.
-    unsafe { kilobytes.write_unaligned(bytes.div_ceil(1024)) };
-    TRUE
+    let buf =
+        VirtualAlloc(core::ptr::null_mut(), need as usize, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+            .cast::<u8>();
+    if buf.is_null() {
+        return FALSE;
+    }
+    let got = super::firmware::GetSystemFirmwareTable(RSMB, 0, buf, need);
+    // SAFETY: `buf` holds `need` bytes, `got` of them written.
+    let kib = (got == need)
+        .then(|| smbios_installed_kib(unsafe { core::slice::from_raw_parts(buf, got as usize) }))
+        .flatten();
+    VirtualFree(buf.cast(), 0, MEM_RELEASE);
+    match kib {
+        Some(kib) if kib > 0 => {
+            // SAFETY: the caller's ULONGLONG.
+            unsafe { kilobytes.write_unaligned(kib) };
+            TRUE
+        }
+        _ => fail_with(ERROR_INVALID_DATA, FALSE),
+    }
+}
+
+/// The memory the SMBIOS memory devices (type 17) add up to, in KiB, from
+/// a RawSMBIOSData (an 8-byte header, its last field the table's length,
+/// then the structures); None if it does not read as structures. Per DMTF
+/// DSP0134: Size (offset 0x0c) is in MiB, or KiB with bit 15 set; 0 is an
+/// empty socket and 0xffff unknown; 0x7fff means Extended Size (offset
+/// 0x1c, MiB, bits 0-30).
+fn smbios_installed_kib(raw: &[u8]) -> Option<u64> {
+    let len = u32::from_le_bytes(raw.get(4..8)?.try_into().ok()?) as usize;
+    let table = raw.get(8..8usize.checked_add(len)?)?;
+    let mut at = 0;
+    let mut kib = 0u64;
+    while at + 4 <= table.len() {
+        let kind = table[at];
+        let formatted = usize::from(table[at + 1]);
+        let s = table.get(at..at + formatted)?;
+        if kind == 17 && formatted >= 0x0e {
+            let size = u16::from_le_bytes([s[0x0c], s[0x0d]]);
+            kib += match size {
+                0 | 0xffff => 0,
+                0x7fff if formatted >= 0x20 => {
+                    u64::from(u32::from_le_bytes(s[0x1c..0x20].try_into().ok()?) & 0x7fff_ffff)
+                        * 1024
+                }
+                _ if size & 0x8000 != 0 => u64::from(size & 0x7fff),
+                _ => u64::from(size) * 1024,
+            };
+        }
+        if kind == 127 {
+            break;
+        }
+        // Its strings, up to the first double NUL.
+        let mut p = at + formatted;
+        while p + 1 < table.len() && !(table[p] == 0 && table[p + 1] == 0) {
+            p += 1;
+        }
+        at = p + 2;
+    }
+    Some(kib)
 }
 
 /// IsSystemResumeAutomatic(): whether the system woke without a user

@@ -467,6 +467,17 @@ fn prepare_and_go(
             memmap::carve(&mut map, k.base, k.len, RegionKind::Usable)?;
         }
     }
+    // The bootloader's memory this kernel took back is usable memory now
+    // (its frames may hold the programs' pages, which USER_FRAMES lists).
+    let mut taken_back: Vec<(u64, u64)> = Vec::new();
+    let mut no_room = false;
+    crate::mm::boot_memory_taken_back(|s, e| no_room |= taken_back.try_push((s, e)).is_err());
+    if no_room {
+        return Err(HandoverError::OutOfMemory);
+    }
+    for (s, e) in taken_back {
+        memmap::carve(&mut map, s, e - s, RegionKind::Usable)?;
+    }
     memmap::carve(&mut map, marker.phys(), marker.len(), RegionKind::ExecutableAndModules)?;
     // Room for the next kernel's frame bitmap, from free frames (usable
     // memory holds the programs' pages, where `boot::take_frame_bitmap`

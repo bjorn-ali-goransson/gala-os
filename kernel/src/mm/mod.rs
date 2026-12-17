@@ -11,6 +11,7 @@ pub mod vmap;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::boot::{self, BootInfo};
+use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use frame::{Frame, FrameAllocator, FreeError};
 pub use frame::{USES, Use};
@@ -61,6 +62,95 @@ pub fn init(info: &BootInfo) -> Result<(), InitError> {
     }
     *FRAMES.lock() = Some(alloc);
     Ok(())
+}
+
+/// The ranges of the bootloader's memory the kernel took back
+/// (`take_back_boot_memory`), physical `[start, end)`: usable memory now,
+/// which a kernel handover's memory map says.
+static TAKEN_BACK: IrqMutex<alloc::vec::Vec<(u64, u64)>> = IrqMutex::new(alloc::vec::Vec::new());
+
+/// What `take_back_boot_memory` did, for its log line.
+#[derive(Debug, Default)]
+pub struct BootMemory {
+    /// Frames given to the allocator as free.
+    pub freed: u64,
+    /// Frames kept in use (`Use::Boot`).
+    pub kept: u64,
+    /// Bytes each `boot::BootKeep` holds (overlaps not removed).
+    pub kept_bytes: [u64; boot::BootKeep::ALL.len()],
+    /// Pieces kept.
+    pub kept_pieces: [u64; boot::BootKeep::ALL.len()],
+}
+
+/// Takes the bootloader's reclaimable memory into the frame allocator
+/// (above `boot::LOW_MEMORY_END`, which the allocator never manages): every
+/// frame `boot::bootloader_memory_in_use` does not name is freed, the rest
+/// kept in use as `Use::Boot`; with `poison`, the freed ones are filled
+/// with 0xb0 first. Call once, when no processor runs the bootloader's
+/// code any more and nothing reads the bootloader's memory but through
+/// `BootInfo`. Err: why nothing was taken back.
+pub fn take_back_boot_memory(info: &BootInfo, poison: bool) -> Result<BootMemory, &'static str> {
+    use alloc::vec::Vec;
+    let mut report = BootMemory::default();
+    let mut keep: Vec<(u64, u64)> = Vec::new();
+    let mut failed = false;
+    boot::bootloader_memory_in_use(info, &mut |what, start, end| {
+        let i = boot::BootKeep::ALL.iter().position(|&k| k == what).unwrap_or(0);
+        report.kept_bytes[i] += end - start;
+        report.kept_pieces[i] += 1;
+        let page = (start & !(PAGE_SIZE - 1), end.next_multiple_of(PAGE_SIZE));
+        failed |= keep.try_push(page).is_err();
+    })?;
+    if failed {
+        return Err("no memory for the list of what is kept");
+    }
+    keep.sort_unstable();
+    // Merged: sorted, disjoint.
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in keep {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.try_push((s, e)).map_err(|_| "no memory for the list of what is kept")?,
+        }
+    }
+    let mut taken: Vec<(u64, u64)> = Vec::new();
+    let mut give = |start: u64, end: u64, free: bool, report: &mut BootMemory| {
+        if end <= start {
+            return Ok(());
+        }
+        if free && poison {
+            boot::poison_bootloader_memory(info.hhdm_offset, start, end);
+        }
+        let n = with_frames(|a| a.adopt(start / PAGE_SIZE, end / PAGE_SIZE, free)).unwrap_or(0);
+        if free {
+            report.freed += n;
+            taken.try_push((start, end)).map_err(|_| "no memory for the list of what was freed")?;
+        } else {
+            report.kept += n;
+        }
+        Ok::<(), &'static str>(())
+    };
+    for r in info.memory_map.iter().filter(|r| r.kind == RegionKind::BootloaderReclaimable) {
+        let start = r.base.max(boot::LOW_MEMORY_END).next_multiple_of(PAGE_SIZE);
+        let end = r.end() & !(PAGE_SIZE - 1);
+        let mut at = start;
+        for &(s, e) in merged.iter().filter(|&&(s, e)| s < end && e > start) {
+            give(at, s.max(at), true, &mut report)?;
+            give(s.max(at), e.min(end), false, &mut report)?;
+            at = at.max(e.min(end));
+        }
+        give(at, end, true, &mut report)?;
+    }
+    *TAKEN_BACK.lock() = taken;
+    Ok(report)
+}
+
+/// The ranges `take_back_boot_memory` freed (physical `[start, end)`),
+/// for `f`: usable memory in a kernel handover's map.
+pub fn boot_memory_taken_back(mut f: impl FnMut(u64, u64)) {
+    for &(s, e) in TAKEN_BACK.lock().iter() {
+        f(s, e);
+    }
 }
 
 /// A host platform's frames (`host_std`): gala-um's are the pages of a
