@@ -5140,7 +5140,14 @@ xtask types: "hi" with ReadFile, echoed, the program getting "hi\r\n";
   character, control keys), the host's event and its size (columns,
   rows). A process belongs to at most one session (`Process::console`),
   inherited by the processes it creates; a `start=`/`run=` program gets
-  one when the command line names it in `console=<program>`.
+  one when the command line names it in `console=<program>`. A running
+  process can move between sessions ("Attaching a console" below), so
+  every system call reads the process's session when it needs it, and
+  one that waits on a session (a cooked read, a raw read, the
+  control-handler thread's GalaConsoleCtrl) looks again after each wake:
+  a process that left reads from its new session, or answers as one
+  without (the read STATUS_OBJECT_TYPE_MISMATCH, ERROR_INVALID_HANDLE;
+  GalaConsoleCtrl STATUS_NOT_FOUND, which ends kernel32's thread).
 - **Output**: NtWriteFile on a ConsoleOutput object (the standard handles
   and CONOUT$) goes to the serial line (window sessions only) and into
   the writer's session ring, signalling the host's event.
@@ -5229,11 +5236,92 @@ xtask types: "hi" with ReadFile, echoed, the program getting "hi\r\n";
     (a ring in a zero-initialized static, so the program file stays
     small); the wheel scrolls the view three lines a notch, a view
     scrolled up keeps its lines while output arrives, typing goes back
-    to the screen. It ends when its window is closed.
+    to the screen. It ends when its window is closed, and when its
+    session is closed and its last output taken (GalaConsoleRead's
+    STATUS_PIPE_BROKEN: a session made for a running process, once no
+    process is in it).
 - TODO: Ctrl+Break, CTRL_CLOSE_EVENT when the window closes,
   GenerateConsoleCtrlEvent, process groups, the
   CONSOLE_READCONSOLE_CONTROL wake-up keys; a scroll bar, rewrapping on
-  resize, closing the window with the session.
+  resize, closing the window with a session programs were started with.
+
+#### Attaching a console
+
+A running process changes console (ROADMAP CA; `nt::conattach`,
+GalaConsoleAttach(Operation, ProcessId, Flags, *Out) 0x7f84; scenario
+`console_attach`, `console_attach_test`). A process's console is its
+session, or the serial line (no session), or none at all
+(`Process::console_freed`, after FreeConsole: CONIN$ and CONOUT$ then
+do not open, STATUS_INVALID_HANDLE). Each session records what made it
+(`conhost::Origin`: a program's start, AllocConsole, `gala console
+attach`); one made for running processes closes when the last process
+leaves it (detach, FreeConsole, the process's end), and its conhost.exe
+ends with it. Sessions programs were started with are left as they are.
+
+- **`gala console attach <pid> [--children]`** (operation ATTACH): the
+  target must be running, in no session (else
+  STATUS_INVALID_DEVICE_STATE), on a desktop with a shell (else
+  STATUS_NOT_SUPPORTED) and of an integrity level the caller's is not
+  below (UIPI's rule for windows; STATUS_ACCESS_DENIED). A session is
+  made and conhost.exe started for it under a copy of the target's
+  token, titled with its name. The standard handles' values are read
+  from its parameters (PEB.ProcessParameters, user memory, before any
+  lock), then, in one hold of its handle table's lock (so each of its
+  system calls is wholly before or after the swap), each is replaced by
+  a handle to a new console object of the session (input for stdin, one
+  output object for stdout and stderr) at the same value, and the
+  process put in the session. What was there is *parked*
+  (`HandleTable::replace`: still counted as a handle, so a pipe the
+  process wrote to is not seen closed); another process's handle to the
+  same object never changes. A NULL standard handle gets a new handle,
+  written into the parameters (not in a WOW64 process: its 32-bit
+  parameters are another copy). A system call in flight when the swap
+  happens (a ReadFile blocked on a pipe) finishes on the object it
+  started with. Output written before the host is up waits in the ring.
+  `--children` does the same for its running descendants (each recorded
+  as attached for the target); processes it starts later inherit the
+  session as any console's children do.
+- **`gala console detach <pid>`** (DETACH): the handles go back
+  (`HandleTable::put_back`; one the process changed since is left, its
+  parked one let go), a filled NULL is closed and cleared in the
+  parameters again, and the process leaves the session with those
+  attached for it (STATUS_NOT_FOUND if it is in none). A process in a
+  session it was started with can be detached too: it then writes to
+  the serial line. Its session's waiters are woken to look again.
+- **Closing the window** (the host ends): processes attached by `gala
+  console attach` are detached, not ended; the others in the session
+  end as before (`conhost::close`).
+- **kernel32**: FreeConsole (FREE: the process leaves its session and
+  has none; TRUE also without one; kernel32 closes the standard handles
+  it opened for AllocConsole/AttachConsole and fails GetConsoleMode and
+  SetConsoleMode from then on), AllocConsole (ALLOC: a session and
+  conhost.exe for the caller; without a screen the serial line), and
+  AttachConsole(pid) (ATTACH_TO: the target's session or serial line;
+  ATTACH_PARENT_PROCESS the parent's). With a console, AllocConsole and
+  AttachConsole fail with ERROR_ACCESS_DENIED; AttachConsole of no such
+  process ERROR_INVALID_PARAMETER, of one without a console
+  ERROR_INVALID_HANDLE. After either, each standard handle that is NULL
+  or a console handle gets a new CONIN$/CONOUT$ handle (output and error
+  one handle), and the control-handler thread starts for a session.
+  Windows replaces every standard handle of a process started without
+  STARTF_USESTDHANDLES; gala does not keep the flag, so a pipe stays.
+- **Seen in**: `console: pid N (name) attached to console M (host
+  conhost.exe pid H, by gala console attach P): K standard handle(s)
+  swapped`, `... detached from console M (why): K standard handle(s)
+  put back`, `... frees its console`, `... allocates console M`,
+  `console: session M closes: no process is in it any more`; events
+  `console attach` (id, pid, name, host, by: `gala` or `AttachConsole`,
+  for, handles), `console detach` (id, pid, name, why, handles),
+  `console free`, `console alloc`; the state dump's `statedump:
+  consoles:` (every session: origin, host, pending output, member
+  processes) and `statedump: console attachments:` (each attached
+  process's swapped handles and what each was).
+- Limits: a program that cached "not a console" at its start (asked
+  GetConsoleMode once) keeps writing as to a file; an attached process
+  has no Ctrl+C handler thread unless it called AllocConsole or
+  AttachConsole itself (the session counts its Ctrl+C, nothing takes
+  it); a DETACHED_PROCESS child has the serial line, not no console; a
+  handover does not carry `console_freed`.
 
 #### Pseudo consoles (ConPTY)
 

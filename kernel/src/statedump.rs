@@ -86,6 +86,10 @@ pub fn full_dump() {
     if crate::nt::wlan::any_open() {
         info!("statedump: wlan: {}", crate::nt::wlan::Summary);
     }
+    // Console sessions and the processes in each; what `gala console
+    // attach` swapped (ROADMAP CA).
+    info!("statedump: consoles: {}", crate::nt::conhost::Summary);
+    info!("statedump: console attachments: {}", crate::nt::conattach::Summary);
     if crate::nt::serial::any() {
         info!("statedump: serial: {}", crate::nt::serial::Summary);
     }

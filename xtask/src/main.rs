@@ -886,6 +886,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("console_window", "kernel32.dll", "Windows/System32"),
     ("console_window", "user32.dll", "Windows/System32"),
     ("console_window", "gdi32.dll", "Windows/System32"),
+    // console_attach: `gala console attach` starts System32's conhost.exe
+    // for a running program (ROADMAP CA).
+    ("console_attach", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("console_attach", "user/bin/conhost.exe", "Windows/System32"),
+    ("console_attach", "ntdll.dll", "Windows/System32"),
+    ("console_attach", "kernel32.dll", "Windows/System32"),
+    ("console_attach", "user32.dll", "Windows/System32"),
+    ("console_attach", "gdi32.dll", "Windows/System32"),
     ("rtl_test", "ntdll.dll", "Windows/System32"),
     ("rtl_test", "kernel32.dll", "Windows/System32"),
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
@@ -4177,6 +4185,7 @@ const USER_PROGRAMS: &[&str] = &[
     "touch_test",
     "conhost",
     "console_window_test",
+    "console_attach_test",
     "wsl",
     "wsl_test",
     "taskmgr",
@@ -7246,6 +7255,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "virtio_gpu_reset",
     "filezilla",
     "console_window",
+    "console_attach",
     "wsl_terminal",
     "start_menu",
     // Kiosk mode's program covers the screen (the host reads its pixels).
@@ -11019,6 +11029,33 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "console_window_test: raw z",
             "console_window_test: ctrl-c",
             "console_window_test: done",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP CA: AttachConsole, AllocConsole and FreeConsole as
+        // Windows answers them, then `gala console attach` gives a
+        // program that is already writing a console window (its ticks
+        // appear there, CONSOLE_ATTACH_SCREEN types a line it reads),
+        // `gala console detach` lets it go, and a second attach gives it
+        // another window.
+        name: "console_attach",
+        cmdline: "qemu_exit wallpaper=night run=console_attach_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "console_attach_test: child attached to its parent's console",
+            "console_attach_test: child in a console of its own",
+            "console_attach_test: kernel32 ok",
+            "console_attach_test: tick 1",
+            "(console_attach_test.exe) attached to console",
+            "console_attach_test: attached",
+            "xtask: screen ok",
+            "console_attach_test: writer read hi",
+            "(console_attach_test.exe) detached from console",
+            "console_attach_test: detached",
+            "console_attach_test: attached again",
+            "console_attach_test: writer read ok",
+            "console_attach_test: ok",
             "exited with status 0x00000000",
         ],
     },
@@ -20330,6 +20367,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
+    ("console_attach", "needs a screen (the console windows are on the desktop)"),
     ("start_menu", "needs a screen (the start menu is on the desktop)"),
     ("kiosk", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
     ("kiosk_watchdog", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
@@ -25989,6 +26027,42 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                     // check on a loaded host outlasted (step 5: the
                     // monitor gone, 2026-11-04).
                     input: &["sendkey q"],
+                    pixels: &[],
+                },
+            ],
+        },
+    ),
+    (
+        // ROADMAP CA: `gala console attach` gives the writer (already
+        // ticking on the serial line) a console window, conhost's at
+        // (60, 60): its ticks appear there; "hi" typed there reaches its
+        // ReadFile. After a detach and a second attach, a new window with
+        // its ticks again, where "ok" ends it.
+        "console_attach",
+        ScreenCheck {
+            marker: "console_attach_test: attached",
+            steps: &[
+                ScreenStep {
+                    // A tick after the attach is in the window.
+                    after: "",
+                    input: &[],
+                    pixels: &[PixelCheck::AnyIn(66, 98, 400, 120, 0xcccccc)],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey h", "sendkey i", "sendkey ret"],
+                    pixels: &[],
+                },
+                ScreenStep {
+                    // The second window (the first closed at the detach:
+                    // `console: session N closes`).
+                    after: "console_attach_test: attached again",
+                    input: &[],
+                    pixels: &[PixelCheck::AnyIn(66, 98, 400, 120, 0xcccccc)],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &["sendkey o", "sendkey k", "sendkey ret"],
                     pixels: &[],
                 },
             ],

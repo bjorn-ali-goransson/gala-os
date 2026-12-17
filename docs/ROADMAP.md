@@ -259,7 +259,7 @@ has a section under "Open items".
 | SD | Server and desktop workloads kept apart | in progress | one kernel: `profile=server`, CLI parity, bare desktops done |
 | SSH | SSH as a remote shell | in progress | steps 1-5 in their first form |
 | CP | An interactive console prompt | planned | serial line, screen and keyboard, gala-um's terminal; no SSH needed |
-| CA | Attaching a running process to a console window | planned | `gala console attach <pid>`: a console window for a process started without one, its standard handles moved onto the new session; `gala console detach` |
+| CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b, the RDP server, next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
@@ -1375,25 +1375,41 @@ this from outside the process (AttachConsole attaches the caller only);
 gala can, since it owns both the kernel's console sessions and the
 process's handle table.
 
-**Today**: every process is in a console session or writes to the
-serial line (ARCHITECTURE "Consoles"); a session is chosen when the
-process starts (`console=<program>`, ConPTY, a console window) and
-inherited. kernel32's AttachConsole and AllocConsole answer
-ERROR_ACCESS_DENIED, as Windows answers a process that already has a
-console.
+**Done** (ARCHITECTURE "Attaching a console"; scenario `console_attach`):
+1. The kernel (`nt::conattach`, GalaConsoleAttach 0x7f84): `gala
+   console attach <pid> [--children]` makes a session for the running
+   process, starts conhost.exe for it, and swaps the process's standard
+   handles onto new console objects of the session in one hold of its
+   handle table's lock (the old ones parked, so a pipe it wrote to is not
+   seen closed; other processes' handles untouched); `--children` brings
+   its running descendants. `gala console detach <pid>` puts the handles
+   back; the session closes when the last process leaves it, and its
+   window with it (conhost.exe ends at a closed session). Closing the
+   window detaches instead of ending. `console:` lines, `console attach`
+   and `console detach` events, `statedump: consoles:` and `statedump:
+   console attachments:`.
+2. kernel32: FreeConsole, AllocConsole (a console window from gala's
+   conhost.exe; without a screen the serial line) and AttachConsole
+   (ATTACH_PARENT_PROCESS too), with Windows' errors: ERROR_ACCESS_DENIED
+   with a console, ERROR_INVALID_PARAMETER for no such process,
+   ERROR_INVALID_HANDLE for one without a console (these two from
+   Microsoft's page, not measured); CONIN$/CONOUT$ do not open without a
+   console. `console_attach_test`'s other expectations are those Wine's
+   conformance tests check on Windows; it has not been run on Windows.
+
+**Limits**: a program that asked GetConsoleMode at its start and cached
+"not a console" keeps writing as to a file (documented, not fixed); an
+attached process gets no Ctrl+C handler thread unless it called
+AllocConsole/AttachConsole itself; a WOW64 process's NULL standard
+handles are not filled (its 32-bit parameters are not written); gala
+does not keep STARTF_USESTDHANDLES, so AllocConsole/AttachConsole
+replace only NULL and console standard handles (Windows replaces a pipe
+too when the process was started without the flag); a process created
+with DETACHED_PROCESS has the serial line's console, not none; a
+handover does not carry FreeConsole's "no console" (and refuses a
+process in a console window, as before).
 
 **Next** (each step test first):
-1. The kernel: a session made for a running process (and its
-   children, chosen by a flag), and the process's standard handles
-   swapped onto the session's console objects atomically, by the
-   kernel, between two system calls of the process; a handle another
-   process holds to the old objects keeps working. `gala console attach
-   <pid>` and `detach`, each a `console:` line and an event naming the
-   process and the session.
-2. kernel32: AttachConsole(pid) and AllocConsole and FreeConsole
-   become what Windows documents once a process can be without a
-   console; a program that asked GetConsoleMode at start and cached "not
-   a console" is a documented limit, not something to fix.
 3. The output before the attach: the session's window starts with what
    the serial log holds for that process (it is tagged per process
    there), so the window is not blank.
@@ -1403,8 +1419,8 @@ console.
 
 **Done when**: a test attaches a window to a program that is already
 writing (its later lines appear in the window, a line typed there
-reaches its ReadFile), detaches it, and attaches again; the session's
-changes in the state dump.
+reaches its ReadFile), detaches it, and attaches again (done:
+`console_attach`); steps 3 and 4.
 
 ### RS. Remote access and sessions
 
