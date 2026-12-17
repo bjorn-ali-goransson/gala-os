@@ -608,6 +608,33 @@ fn busy() -> u32 {
 
 // ---- The test ------------------------------------------------------------------
 
+/// Waits up to `ms` for process `pid`'s CPU time to pass `past_ns`,
+/// saying how long it took.
+fn cpu_grows(tasks: &Tasks, pid: u64, past_ns: u64, ms: u32) -> bool {
+    // SAFETY: plain call.
+    let start = unsafe { GetTickCount() };
+    loop {
+        let procs = tasks.processes();
+        let cpu = find(&procs, |p| p.pid == pid).map_or(0, |p| p.cpu_ns);
+        // SAFETY: plain call.
+        let took = unsafe { GetTickCount() }.wrapping_sub(start);
+        if cpu > past_ns {
+            let mut s = String::new();
+            let _ = write!(
+                s,
+                "the busy program's CPU time grew past the mark {took} ms after the first look"
+            );
+            line(&s);
+            return true;
+        }
+        if took > ms {
+            return false;
+        }
+        // SAFETY: plain call.
+        unsafe { Sleep(250) };
+    }
+}
+
 fn find(procs: &[Proc], f: impl Fn(&Proc) -> bool) -> Option<&Proc> {
     procs.iter().find(|p| f(p))
 }
@@ -733,7 +760,14 @@ fn test(tasks: &Tasks) -> Result<(), u32> {
     let b0 = find(&first, |p| p.pid == b1.pid).ok_or(c.0)?;
     c.ok(b1.flags & FLAG_WINDOW != 0 && b1.hwnd != 0, "the busy program's window")?;
     c.ok(b1.parent == me_pid && b1.threads >= 2, "the busy program's parent and threads")?;
-    c.ok(b1.cpu_ns > b0.cpu_ns + 300_000_000, "the busy program's CPU time grows")?;
+    // Its spinning thread's CPU time grows: waited for rather than read
+    // after a fixed sleep, because the guest's clock runs on while a
+    // loaded host does not run its processors (TCG on a busy runner), so
+    // a second of wall time need not hold 300 ms of anyone's CPU time.
+    c.ok(
+        cpu_grows(tasks, b1.pid, b0.cpu_ns + 300_000_000, 60_000),
+        "the busy program's CPU time grows",
+    )?;
     // The Linux ones.
     let sh = find(&procs, |p| p.distro == "bb" && p.image == "sh").ok_or(c.0)?;
     let sleep = find(&procs, |p| p.distro == "bb" && p.image == "sleep").ok_or(c.0)?;

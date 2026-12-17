@@ -1629,6 +1629,14 @@ When one fails:
   after its first on one host: the leftover `EFI/BOOT` was a directory
   the next extract could not overwrite, reported as xorriso's exit 5
   with no hint of the tree behind it.
+- **A guest's clock runs on while a loaded host does not run its
+  processors.** A test program that sleeps a fixed time and then expects
+  so much CPU time (or so much progress) of another process measures the
+  host's load, not gala: under TCG on a busy runner a second of the
+  guest's wall time can hold far less than a second of any vCPU's
+  execution. Wait for the condition instead, bounded as the test's other
+  waits are, and say how long it took (`taskmgr_test`'s CPU time check,
+  `cpu_grows`).
 - **The whole suite needs a machine as wide as its parallelism.**
   `cargo xtask test` boots as many VMs at once as the host has logical
   CPUs, each with 2 vCPUs, and the run-time limit is what keeps the host's
