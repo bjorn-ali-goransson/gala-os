@@ -42,13 +42,13 @@ export const componentGroups: ComponentGroup[] = [
         name: "Boot",
         path: "kernel/src/boot",
         status: "works",
-        what: "Limine loads the kernel from a hybrid image that starts on UEFI and BIOS machines, from a CD, a disk or a USB stick.",
+        what: "Limine loads the kernel from a hybrid image that starts on UEFI and BIOS PCs, from a CD, a disk or a USB stick, and by UEFI on ARM64; the installer puts gala onto a disk that then boots by itself.",
       },
       {
         name: "The architecture seam",
         path: "kernel/src/arch",
         status: "works",
-        what: "Everything processor-specific sits behind one interface: x86_64 today, aarch64 being built behind the same seam.",
+        what: "Everything processor-specific sits behind one interface: x86_64, and aarch64, which boots to a desktop on QEMU's virt machine and runs ARM64, x64 and 32-bit x86 Windows programs and Linux ones there. Real ARM64 boards are next.",
       },
       {
         name: "Memory",
@@ -68,6 +68,47 @@ export const componentGroups: ComponentGroup[] = [
         what: "The CPU's counter is calibrated against a reference timer and checked against the real-time clock, so the whole system agrees on the time.",
       },
       {
+        name: "Kernel handover",
+        path: "kernel/src/handover",
+        status: "works",
+        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.",
+      },
+      {
+        name: "Handover of everything else",
+        status: "planned",
+        what: "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
+      },
+      {
+        name: "Signed system images",
+        path: "kernel/src/trust",
+        status: "works",
+        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images.",
+      },
+      {
+        name: "Over-the-air updates",
+        status: "building",
+        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. The updater inside gala, which takes each release, checks it and hands it to the kernel handover so that a machine updates with no reboot and no visit, is being built.",
+      },
+      {
+        name: "Secure Boot",
+        status: "planned",
+        what: "The chain of trust started from the firmware's own keys, and a release signing key.",
+      },
+      {
+        name: "In a web browser",
+        path: "kernel/src/web",
+        status: "building",
+        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.",
+      },
+    ],
+  },
+  {
+    id: "hardware",
+    title: "Hardware and devices",
+    intro:
+      "gala drives the machine with its own drivers, on x86_64 and ARM64; no Windows or Linux driver runs underneath. Each of these is tested in QEMU on every commit; physical PCs are the next step.",
+    items: [
+      {
         name: "Files and disk",
         path: "kernel/src/fs, kernel/src/disk",
         status: "works",
@@ -78,6 +119,18 @@ export const componentGroups: ComponentGroup[] = [
         path: "kernel/src/net",
         status: "works",
         what: "A virtio network card and USB Ethernet adapters (CDC-ECM or NCM), several at once, and a TCP/IP stack (smoltcp), with loopback. TCP and UDP, IPv4 and the IPv6 loopback; the address static or from DHCP.",
+      },
+      {
+        name: "Wi-Fi",
+        path: "kernel/src/nt/wlan, kernel/wpa",
+        status: "building",
+        what: "Windows' Wi-Fi API (wlanapi), gala wifi and the taskbar's network flyout. Scanning, association and the WPA2 and WPA3 handshakes run over real 802.11 frames against simulated access points, and a change of network can be a trial that goes back to the previous network by itself if the new one does not work. A driver for a real Wi-Fi card is next.",
+      },
+      {
+        name: "USB",
+        path: "kernel/src/usb",
+        status: "building",
+        what: "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM) and serial adapters (CDC-ACM and FTDI), plugged in and unplugged while gala runs. Hubs and USB storage come next.",
       },
       {
         name: "Screen and input",
@@ -98,32 +151,10 @@ export const componentGroups: ComponentGroup[] = [
         what: "A virtio sound card's playback and capture streams, and WASAPI on top: programs play and record through COM's MMDevice API and IAudioClient in shared mode, and the kernel mixes every program onto the card. A tone played in a test, and two programs playing at once, are checked sample for sample. winmm's waveOut and DirectSound come next.",
       },
       {
-        name: "Kernel handover",
-        path: "kernel/src/handover",
+        name: "Kiosk mode",
+        path: "kernel/src/nt/kiosk.rs",
         status: "works",
-        what: "The running kernel hands the machine to a new kernel image without a reboot, a newer build included, and the programs keep running: blocked threads are reissued and open TCP and UDP connections survive.",
-      },
-      {
-        name: "Handover of everything else",
-        status: "planned",
-        what: "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.",
-      },
-      {
-        name: "Signed system images",
-        path: "kernel/src/trust",
-        status: "works",
-        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images.",
-      },
-      {
-        name: "Secure Boot",
-        status: "planned",
-        what: "The chain of trust started from the firmware's own keys, and a release signing key.",
-      },
-      {
-        name: "In a web browser",
-        path: "kernel/src/web",
-        status: "building",
-        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.",
+        what: "gala kiosk shows one program full screen with no taskbar, holds back the system's key combinations, restarts the program when it ends and ends it when it stops responding: for kiosks, signage and robots.",
       },
     ],
   },
@@ -353,7 +384,7 @@ export const focus: Focus[] = [
   {
     id: "arm",
     title: "ARM64",
-    lede: "Moving gala to a second processor architecture. Because everything processor-specific already sat behind one seam, this is a port and not a rewrite. The aarch64 kernel now boots to the end on QEMU's virt machine.",
+    lede: "Moving gala to a second processor architecture. Because everything processor-specific already sat behind one seam, this is a port and not a rewrite. The aarch64 kernel boots to a desktop on QEMU's virt machine, where Windows programs for ARM64, x64 and x86 and Linux programs run.",
     steps: [
       {
         label: "Boot, page tables, exceptions",
@@ -383,12 +414,22 @@ export const focus: Focus[] = [
       {
         label: "User mode",
         status: "building",
-        detail: "156 x64 test programs and 40 Linux ones pass as ARM64 builds",
+        detail: "186 x64 test programs and 50 Linux ones pass as ARM64 builds",
       },
       {
         label: "x64 programs on ARM",
         status: "building",
         detail: "72 x64 test programs and 41 32-bit x86 ones run on ARM64, translated by the kernel's JIT, chained block to block and kept right when code changes, with its interpreter for the rest",
+      },
+      {
+        label: "The desktop",
+        status: "works",
+        detail: "GTK, GIMP and Inkscape, and a distribution's desktop",
+      },
+      {
+        label: "Real ARM64 hardware",
+        status: "planned",
+        detail: "a board booted by UEFI",
       },
     ],
   },
@@ -1064,7 +1105,7 @@ export const usb: {
     "The x86_64 image boots a PC directly, by BIOS or UEFI. Written to a USB stick, it runs entirely from memory and leaves the computer's own disks as they were, unless you install gala onto one from its start menu.",
   needs: [
     "A USB stick of 1 GB or more whose contents you can lose: writing the image erases it.",
-    "A 64-bit Intel or AMD PC with 512 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction).",
+    "A 64-bit Intel or AMD PC with 256 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction). gala boots to its desktop in 192 MB; the whole image is loaded into memory, so a smaller image needs less.",
     "gala-x86_64.iso from the download above, its SHA-256 checked.",
   ],
   steps: [
@@ -1112,7 +1153,7 @@ export const usb: {
   limits: [
     "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. What the screen shows when one stops is worth reporting.",
     "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).",
-    "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card and its Wi-Fi have no driver yet, and there is no sound.",
+    "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card, its Wi-Fi card and its sound chip have no driver yet: Wi-Fi and sound are built and tested in virtual machines only. USB serial adapters (CDC-ACM and FTDI) and USB touch screens are driven, also tested in virtual machines only.",
     "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI or BIOS PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.",
   ],
 };
