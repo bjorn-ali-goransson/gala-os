@@ -267,7 +267,7 @@ has a section under "Open items".
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | RB | A robot on gala: the hotel ombudsman | planned | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; the items below, in this order: SER, SND's capture, USB's touch, KI, WF's real card |
-| SER | Serial ports: COM ports and USB serial adapters | in progress (steps 1 to 4: Windows' serial API over a 16550 (`\\.\COM2`, interrupt driven) and over USB adapters, CDC-ACM and FTDI FT232, each a COM port from COM3 that comes and goes as it is plugged in and out, listed in SERIALCOMM, with its settings, timeouts, modem lines, events and overlapped requests that pend; the same ports for Linux programs as `/dev/ttyS1`, `/dev/ttyUSB<n>`, `/dev/ttyACM<n>` with termios: `serial_test`, `usb_serial`, `lx_serial`, `lx_usb_serial`) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
+| SER | Serial ports: COM ports and USB serial adapters | in progress (steps 1 to 4: Windows' serial API over a 16550 (`\\.\COM2`, interrupt driven) and over USB adapters, CDC-ACM and FTDI FT232, each a COM port from COM3 that comes and goes as it is plugged in and out, listed in SERIALCOMM and as a Ports-class device with a COMPORT interface for SetupAPI, with its settings, timeouts, modem lines, XON/XOFF flow control, events and overlapped requests that pend; the same ports for Linux programs as `/dev/ttyS1`, `/dev/ttyUSB<n>`, `/dev/ttyACM<n>` with termios, IXON and IXOFF: `serial_test`, `usb_serial`, `lx_serial`, `lx_usb_serial`; next the CP210x from AN571) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
 | KI | Kiosk mode: one application, full screen | done (follow-ups listed) | `gala kiosk`: the program full screen with no taskbar or start menu and the system's key combinations held back, restarted with a back-off when it ends, ended by a watchdog when it stops taking its input, left only by an administrator (`gala kiosk off`); scenarios `kiosk`, `kiosk_watchdog`; ARCHITECTURE "Kiosk mode". Follow-ups in the section |
 | FL | A fleet of machines managed from afar | planned | authenticated remote actions (`gala mcp`'s tools that change things), Wi-Fi changed from afar with a rollback, updates and health across many machines |
 | CAM | Cameras | later | USB video class and Media Foundation; privacy first where people are filmed |
@@ -9957,7 +9957,17 @@ APIC, its four causes, on while the port is open), and an overlapped
 handle's ReadFile, WriteFile and WaitCommEvent pend (ERROR_IO_PENDING)
 and complete later through the event, the completion port or the APC,
 or end with ERROR_OPERATION_ABORTED by CancelIo(Ex), PurgeComm's
-aborts and the close (SetCommMask completes a pending wait with 0);
+aborts and the close (SetCommMask completes a pending wait with 0); a
+cancelled read hands back the bytes it had taken (Information counts
+them, the rest stay queued). XON/XOFF flow control both ways (DCB
+fOutX, fInX, fTXContinueOnXoff, XonChar, XoffChar, XonLim, XoffLim;
+SETXOFF and SETXON; COMSTAT's fXoffHold and fXoffSent), and for Linux
+programs IXON, IXOFF, VSTART, VSTOP and tcflow. Every port is a
+Ports-class device in the Plug and Play tree with a
+GUID_DEVINTERFACE_COMPORT interface while it is there (FriendlyName
+`Communications Port (COM2)`, `USB Serial Port (COM3)`; HardwareID,
+Mfg, LocationInformation, `Device Parameters\PortName`), which
+SetupAPI lists as pyserial's `list_ports` and .NET read it;
 `events=serial` (and `events=usb` for the device),
 `serial:` and `usb: serial:` log lines and the state dump's
 `statedump: serial:` line, each port with its transport. The port logic
@@ -9993,9 +10003,15 @@ What steps 1 to 4 leave, in this item's order:
   pinned QEMU, as `usb-net`'s link state is) or a board on a real
   machine; until then ACM is only host-tested.
 - The other common adapter chips, each from its published protocol:
-  Silicon Labs CP210x (AN571) and WCH CH340/CH341. A device that is
-  neither ACM nor a known FTDI product is logged (`usb: port N: device
-  not used`) and gets no port.
+  Silicon Labs CP210x from AN571 ("CP210x/CP211x USB to UART Bridge
+  VCP Interface Specification"), host-tested against a model of the
+  device as the FT232 is, and WCH CH340/CH341, for which no protocol
+  document is published (WCH's datasheets describe the pins, not the
+  vendor requests), so it waits for one. AN571 is the next piece of
+  work and could not be fetched where the last session ran (silabs.com
+  refused the download); it is not to be written from memory or from
+  Linux's GPL driver. A device that is neither ACM nor a known FTDI
+  product is logged (`usb: port N: device not used`) and gets no port.
 - The error an open handle gets once its adapter is unplugged:
   STATUS_INVALID_DEVICE_STATE, which kernel32 reports as
   ERROR_BAD_COMMAND (22). Programs report that error on Windows when an
@@ -10018,18 +10034,27 @@ What steps 1 to 4 leave, in this item's order:
 - A USB adapter's port is polled every millisecond while open (Known
   issues "USB serial adapters are polled"), until the xHCI driver has
   its interrupter (item USB step 1).
-- A cancelled overlapped read drops what it had already taken from
-  the queue (it completes with STATUS_CANCELLED and no bytes); whether
-  Windows' serial driver returns them is not documented, and a run on
-  Windows decides it.
-- SetupAPI's GUID_DEVINTERFACE_COMPORT and the Ports device class
-  (what pyserial's `list_ports` reads; .NET reads SERIALCOMM), and
-  GetCommConfig, SetCommConfig, BuildCommDCB, CommConfigDialog.
-- XON/XOFF flow control, RTS toggling (fRtsControl
-  RTS_CONTROL_TOGGLE), EscapeCommFunction's SETXOFF/SETXON and an
-  output queue (cbOutQue is 0: a write completes once its bytes are in
-  the FIFO or in the adapter's transfer): each a ledger row when asked
-  for.
+- Measured on Windows, not yet: a cancelled read's Information
+  (IRP_MJ_READ (Serial)'s page lists it for every status, which gala
+  follows); whether XON and XOFF are taken out of what a program reads
+  under fOutX (gala takes them out, as Linux's IXON does); a write's
+  TRUE with 0 bytes when its write timeout ends while paused; the
+  Ports devices' FriendlyName, HardwareID, Mfg and LocationInformation
+  for the same adapters (gala writes `USB\VID_0403&PID_6001` where
+  FTDI's own driver makes an `FTDIBUS\...` device).
+- The Plug and Play side's limits: the COMPORT interface's device path
+  (`\\?\ACPI#PNP0501#2#{86e0d1e0-...}`) is listed but not opened
+  (CreateFile on it fails; programs open `\\.\COMn`); the tree has no
+  parent and child (CM_Get_Parent answers CR_NO_SUCH_DEVNODE, which
+  pyserial reads as "no parent", so its `location` stays empty);
+  an adapter's instance id is gala's (`1&gala&0&<root port>`), not its
+  serial number. GetCommConfig, SetCommConfig, BuildCommDCB,
+  CommConfigDialog.
+- RTS toggling (fRtsControl RTS_CONTROL_TOGGLE) and an output queue
+  (cbOutQue is 0: a write completes once its bytes are in the FIFO or
+  in the adapter's transfer, so a write while XOFF holds the port waits
+  for XON under its timeouts, and a Linux write blocks): each a ledger
+  row when asked for.
 - The ports in `gala devices`, which does not exist yet (the state
   dump has them).
 - aarch64: the virt machine's only UART is the PL011 that is the log;
@@ -10045,7 +10070,7 @@ What steps 1 to 4 leave, in this item's order:
   to the transport (no output queue) whatever O_NONBLOCK says, and a
   signal does not interrupt it; CLOCAL off neither waits for carrier
   nor hangs up; HUPCL off still drops DTR and RTS; PARMRK, INPCK,
-  IGNPAR, IXON/IXOFF not applied; a port is never a controlling
+  IGNPAR, IXANY not applied; a port is never a controlling
   terminal; TIOCGICOUNT, TIOCGSERIAL and the other driver requests are
   ENOTTY. pyserial on gala's Linux side is untried.
 
@@ -10057,7 +10082,7 @@ documentation and a run on real Windows with the same adapter):
    Class, Abstract Control Model), host-tested only; a port per device,
    plugged in and out while gala runs (`events=usb`, `events=serial`).
 3. Done for the FT232 (above: QEMU's `usb-serial` in a scenario);
-   next the CP210x (AN571) and CH340, where their protocols are
+   next the CP210x (AN571), then the CH340 once a protocol document is
    published.
 4. Done (above): the Linux personality's `/dev/ttyS1`,
    `/dev/ttyUSB<n>` and `/dev/ttyACM<n>` with termios over the same

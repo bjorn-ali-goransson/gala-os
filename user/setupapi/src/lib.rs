@@ -96,6 +96,8 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_FLAGS: u32 = 1004;
 const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_INVALID_USER_BUFFER: u32 = 1784;
+const ERROR_INVALID_DATA: u32 = 13;
+const ERROR_MORE_DATA: i32 = 234;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 const ERROR_NO_SUCH_DEVINST: u32 = 0xe000_020b;
 const ERROR_NO_SUCH_DEVICE_INTERFACE: u32 = 0xe000_0225;
@@ -659,6 +661,149 @@ pub extern "system" fn SetupDiOpenDeviceInterfaceW(
         return fail(ERROR_INVALID_USER_BUFFER, 0);
     }
     1
+}
+
+/// SetupDiClassGuidsFromNameW(ClassName, ClassGuidList,
+/// ClassGuidListSize, RequiredSize): the setup classes of that name
+/// (`Control\Class\{guid}`'s `Class` value, as the tree has them:
+/// `Ports`, `Modem`, `Monitor`, `Display`). RequiredSize is how many
+/// there are; a list too short for them is ERROR_INSUFFICIENT_BUFFER,
+/// and an unknown name a success with none (pyserial's
+/// `serial.tools.list_ports` asks for `Ports` and `Modem` this way).
+#[unsafe(no_mangle)]
+pub extern "system" fn SetupDiClassGuidsFromNameW(
+    name: *const u16,
+    list: *mut u32,
+    size: u32,
+    required: *mut u32,
+) -> i32 {
+    SetupDiClassGuidsFromNameExW(name, list, size, required, core::ptr::null(), 0)
+}
+
+/// SetupDiClassGuidsFromNameExW: the same, on this machine only.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetupDiClassGuidsFromNameExW(
+    name: *const u16,
+    list: *mut u32,
+    size: u32,
+    required: *mut u32,
+    machine: *const u16,
+    _reserved: usize,
+) -> i32 {
+    if !machine.is_null() {
+        // SAFETY: the caller's NUL-ended name.
+        if unsafe { machine.read_unaligned() } != 0 {
+            record(b"setupapi.dll!SetupDiClassGuidsFromNameExW(remote machine)", 0);
+            return fail(ERROR_INVALID_PARAMETER, 0);
+        }
+    }
+    let Some(name) = wide_in(name) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let mut count = 0u32;
+    devices::classes_named(&name, |guid| {
+        if count < size && !list.is_null() {
+            // SAFETY: the caller's list of `size` GUIDs, this one inside it.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    guid.as_ptr(),
+                    list.cast::<u8>().add(16 * count as usize),
+                    16,
+                )
+            };
+        }
+        count += 1;
+    });
+    if !required.is_null() {
+        // SAFETY: the caller's one dword.
+        unsafe { required.write_unaligned(count) };
+    }
+    if count == 0 {
+        observed(b"setupapi.dll!SetupDiClassGuidsFromNameW: no class of that name", 0);
+    }
+    if count > size {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    1
+}
+
+/// SetupDiGetDeviceInstanceIdW(DeviceInfoSet, DeviceInfoData,
+/// DeviceInstanceId, DeviceInstanceIdSize, RequiredSize): the device's
+/// instance id (`USB\VID_0403&PID_6001\...`); sizes in characters, the
+/// terminator counted.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetupDiGetDeviceInstanceIdW(
+    set: usize,
+    device: *mut u8,
+    id: *mut u16,
+    size: u32,
+    required: *mut u32,
+) -> i32 {
+    if slot(set).is_none() {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    let Some(device) = device_in(device) else { return fail(ERROR_NO_SUCH_DEVINST, 0) };
+    let need = device.instance.len() as u32 + 1;
+    if !required.is_null() {
+        // SAFETY: the caller's one dword.
+        unsafe { required.write_unaligned(need) };
+    }
+    if id.is_null() || size < need {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    for (i, &unit) in device.instance.units().iter().chain(&[0]).enumerate() {
+        // SAFETY: inside the caller's `size` units, which hold `need`.
+        unsafe { id.add(i).write_unaligned(unit) };
+    }
+    1
+}
+
+/// SetupDiGetDeviceRegistryPropertyW(DeviceInfoSet, DeviceInfoData,
+/// Property, PropertyRegDataType, PropertyBuffer, PropertyBufferSize,
+/// RequiredSize): a SPDRP_* property, which is a value of the device's
+/// own key, the same as CM_DRP_* number one above it names
+/// (`gala_pnp::property_value`): SPDRP_FRIENDLYNAME, SPDRP_HARDWAREID,
+/// SPDRP_MFG, SPDRP_LOCATION_INFORMATION and the rest. A property the
+/// device's key does not hold, or one no key here records, is
+/// ERROR_INVALID_DATA (the latter in the ledger); a buffer too small is
+/// ERROR_INSUFFICIENT_BUFFER with RequiredSize in bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetupDiGetDeviceRegistryPropertyW(
+    set: usize,
+    device: *mut u8,
+    property: u32,
+    kind: *mut u32,
+    buffer: *mut u8,
+    size: u32,
+    required: *mut u32,
+) -> i32 {
+    if slot(set).is_none() {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    let Some(device) = device_in(device) else { return fail(ERROR_NO_SUCH_DEVINST, 0) };
+    if size != 0 && buffer.is_null() {
+        return fail(ERROR_INVALID_DATA, 0);
+    }
+    let Some(value) = property.checked_add(1).and_then(devices::property_value) else {
+        record(b"setupapi.dll!SetupDiGetDeviceRegistryPropertyW(property)", property.into());
+        return fail(ERROR_INVALID_DATA, 0);
+    };
+    let Some(key) = devices::instance_key(&device) else {
+        return fail(ERROR_INVALID_DATA, 0);
+    };
+    let mut len = size;
+    let data = if size == 0 { core::ptr::null_mut() } else { buffer };
+    // SAFETY: the caller's outputs as its own API gave them: `kind` may
+    // be null, `data` holds `len` bytes (or is null for the size).
+    let r = unsafe { devices::query_value(key, value, kind, data, &mut len) };
+    devices::close(key);
+    if !required.is_null() {
+        // SAFETY: the caller's one dword.
+        unsafe { required.write_unaligned(len) };
+    }
+    match r {
+        0 if size != 0 => 1,
+        0 | ERROR_MORE_DATA => fail(ERROR_INSUFFICIENT_BUFFER, 0),
+        _ => fail(ERROR_INVALID_DATA, 0),
+    }
 }
 
 /// SetupDiDestroyDeviceInfoList(DeviceInfoSet).

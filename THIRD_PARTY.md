@@ -397,6 +397,32 @@ versions are pinned in `web/package-lock.json` (CI installs with `npm ci`).
   `dlls/advapi32/registry.c`), wine-10.20 (dl.winehq.org, fetched
   2026-11-11; LGPL-2.1, expected results and the tests' sequences only,
   no code copied).
+- The serial ports in SetupAPI and the port logic's XON/XOFF and
+  cancellation (`kernel/src/nt/serial/pnp.rs`, `kernel/src/nt/serial/`,
+  `user/setupapi`, `user/cfgmgr32`, `user/gala_pnp`'s `classes_named`,
+  `user/serial_test`): which calls a port lister makes, in which order
+  and with which property numbers and flags, from pyserial's
+  `serial/tools/list_ports_windows.py` (github.com/pyserial/pyserial,
+  master, fetched 2026-12-16; BSD-3-Clause, consulted as the program
+  to satisfy, no code copied); CM_MapCrToWin32Err's table of CR_* codes
+  to Win32 errors (the pairs restated as data in
+  `user/cfgmgr32/src/lib.rs`) and the error answers of
+  SetupDiGetDeviceRegistryPropertyW, SetupDiClassGuidsFromNameExW and
+  SetupDiGetDeviceInstanceIdW from Wine's `dlls/cfgmgr32/cfgmgr32.c`
+  and `dlls/setupapi/devinst.c` (gitlab.winehq.org/wine/wine, master,
+  fetched 2026-12-16; LGPL-2.1+, the table's data and the functions'
+  observable answers, no code copied); the FriendlyName, Mfg and
+  HardwareID texts a port's device has and GUID_DEVCLASS_PORTS and
+  GUID_DEVINTERFACE_COMPORT from Microsoft's documentation (devguid.h,
+  ntddser.h, "Device Interface Classes"); the cancelled request's
+  Information from Microsoft's "IRP_MJ_READ (Serial)" and "IRP_MJ_WRITE
+  (Serial)"; XON/XOFF from the DCB's documentation (fOutX, fInX,
+  fTXContinueOnXoff, XonLim, XoffLim), SERIAL_HANDFLOW's and
+  SERIAL_STATUS's (HoldReasons' SERIAL_TX_WAITING_FOR_XON and
+  SERIAL_TX_WAITING_XOFF_SENT, their values from mingw-w64's
+  `ntddser.h`, ZPL), EscapeCommFunction's and COMMPROP's
+  (PCF_XONXOFF); Linux's IXON, IXOFF, VSTART, VSTOP and tcflow (TCXONC)
+  from termios(3) and ioctl_tty(2).
 
 | Our code | Specification | Spec license |
 |---|---|---|
