@@ -352,9 +352,14 @@ fn page_list(file: &Path, sha: &str, size: u64) -> Result<Vec<u8>> {
     for page in data.chunks(manifest::PAGE as usize) {
         list.extend_from_slice(&sha256::digest(page));
     }
-    // Written aside and renamed: images are sealed in parallel.
+    // Written aside and renamed: images are sealed in parallel, by other
+    // xtasks and by this one's threads, so the temporary name is one no
+    // other writer has (a name of the process alone is shared by its
+    // threads, and one's rename takes the other's file away).
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     fs::create_dir_all(&dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
-    let temp = dir.join(format!("{sha}.{}", std::process::id()));
+    let temp = dir.join(format!("{sha}.{}.{n}", std::process::id()));
     fs::write(&temp, &list).map_err(|e| format!("writing {temp:?}: {e}"))?;
     fs::rename(&temp, &cached).map_err(|e| format!("renaming {temp:?}: {e}"))?;
     Ok(list)
@@ -408,4 +413,34 @@ fn enroll_bytes(image: &mut [u8], hash: &[u8]) -> usize {
         at = start + hash.len();
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_lists_of_the_same_file_made_at_once_all_come_through() {
+        // Images are sealed on several threads, and the same file is in
+        // most of them: every thread that misses the cache writes it.
+        let dir = std::env::temp_dir().join(format!("page-list-race-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        let data: Vec<u8> = (0..3 * manifest::PAGE as usize + 7).map(|i| (i * 31) as u8).collect();
+        fs::write(&file, &data).unwrap();
+        // A name no earlier run has cached.
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let sha = format!("race-{}-{nanos}", std::process::id());
+        let lists: Vec<_> = std::thread::scope(|s| {
+            let runs: Vec<_> =
+                (0..8).map(|_| s.spawn(|| page_list(&file, &sha, data.len() as u64))).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        let _ = fs::remove_file(target_dir().join("page-lists").join(&sha));
+        let _ = fs::remove_dir_all(&dir);
+        for list in lists {
+            assert_eq!(list.unwrap().len(), manifest::page_list_len(data.len() as u64) as usize);
+        }
+    }
 }
