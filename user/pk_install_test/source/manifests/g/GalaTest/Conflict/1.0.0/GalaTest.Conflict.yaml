@@ -13,6 +13,6 @@ Installers:
   - RelativeFilePath: conflict/pkhello.exe
     PortableCommandAlias: pkhello
   InstallerUrl: https://packages.gala.invalid/conflict-1.0.0.zip
-  InstallerSha256: 14A058BBD8DD67FE5337B235B0FBB19D10954A33E870935ECAF64B55282EDB55
+  InstallerSha256: 6C464D90E0D30E7EDF298F55DFAEFFF7C50102D9D5DF0F69E8F370E7415BD835
 ManifestType: singleton
 ManifestVersion: 1.6.0

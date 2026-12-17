@@ -18,6 +18,6 @@ NestedInstallerFiles:
 Installers:
 - Architecture: x64
   InstallerUrl: https://packages.gala.invalid/pkhello-1.0.0.zip
-  InstallerSha256: 20F4378A155C9E5BCF521CD8A9E221787C877E396C109F21B39A60810F16FFAF
+  InstallerSha256: 37DDC3FECA89536F5962EC624D883AED25817DA149B746C166DB9B1FB4DF6EFA
 ManifestType: singleton
 ManifestVersion: 1.6.0

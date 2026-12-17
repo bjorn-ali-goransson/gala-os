@@ -13,6 +13,6 @@ NestedInstallerFiles:
 Installers:
 - Architecture: x64
   InstallerUrl: https://localhost:8444/objects/pkhttps-1.0.0.zip
-  InstallerSha256: F4537904C3672E04CAA86251DCF324D61408E0AAC82F3E364C4BDD5AB7304C15
+  InstallerSha256: E326640F642709596FD4605984E3A1E5A52B80AD4452B55DCEB0C3DBC59CCD42
 ManifestType: singleton
 ManifestVersion: 1.6.0

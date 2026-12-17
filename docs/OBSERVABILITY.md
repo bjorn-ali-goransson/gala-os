@@ -203,6 +203,28 @@ port. Lines that tools and agents rely on:
   the watchdog, the running pid and run, the restarts (and how many by
   the watchdog), the last exit, when the next start is due and the keys
   held back.
+- Sound (`kernel/src/sound`, ARCHITECTURE "Sound"): at boot `sound:
+  virtio-sound at B:D.F: J jack(s), S stream(s), C channel map(s)`, one
+  `sound: stream N: playback|capture, A-B channel(s), formats 0x...,
+  rates L-H Hz, features 0x...` per stream and a `sound: jack ...` line
+  per jack (or the warnings `sound: virtio-sound not usable (...)`, `...
+  did not start (...)`); `sound: stream N (playback|capture) set up: R
+  Hz, C channel(s), B bits, P periods of F frames` at each open; the
+  warnings `sound: <request> failed: <error>`, `sound: stream N: capture
+  overrun (the program left the buffer full); frames dropped` (the
+  first of a stream's), `sound: the device was reset or gave up;
+  setting it up again` and its errors, `sound: the sound thread could
+  not start (...); the stream does not move`; and at the end of a boot `sound:
+  virtio-sound: N commands, N errors, N resets, N periods played, N
+  captured, N underruns, N overruns`. The state dump's `statedump:
+  sound:` lines: the device's counts (device xruns and I/O errors
+  among them) and its last error, then each open stream `stream N
+  (playback|capture) of pid P: <state>, R Hz C ch B bits, P x F frames;
+  program N frames, device N frames, N queued, N at the device; N
+  underrun(s) (first at ...), N frames overrun, N lost, latency N
+  bytes`: a program whose sound stopped shows as a stream with nothing
+  queued and nothing at the device (it stopped writing) or with frames
+  queued and none at the device (the driver stopped feeding).
 - `console N: Ctrl+C k` and `console N: pid P tid T (name) takes Ctrl+C
   k after m ms`, with a warning `took Ctrl+C k late` from 250 ms: when
   each process's control handler took the event.
@@ -580,6 +602,7 @@ the `pid`, the path `asked` for and the path `served` (scenario
 | `firmware` | the firmware's variables (ARCHITECTURE "UEFI runtime services"): an `efivar` event for every NtQuerySystemEnvironmentValueEx and NtSetSystemEnvironmentValueEx that reaches the firmware or is refused (`pid`, `op`: get or set, `name`, `guid` in registry form, `attributes`, `bytes`, `efi`: the EFI_STATUS's name, `status`: the NT status answered). Without the category, a write or delete is an `efi: pid P sets "Boot0004" {8BE4DF61-...} (110 bytes, attributes 0x7)` line and a call that fails other than by an answer (not found, buffer too small) a warning. At boot, `efi: runtime services at ...` (or `efi: no runtime services (<why>)`, or `... not callable: <why>`) and `efi: booted through Boot#### "<description>"` say whether the variables are there and which boot option booted the machine; between them one `efi: region <start>..<end> type <n> attributes <a>: <how mapped>` line per runtime region the identity map holds and `efi: GetVariable at ..., SetVariable at ...; bounce buffer at ...`, what a fault inside the firmware is read against. Scenarios `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`, `install_free_space_esp`, `arm_install_free_space_esp` |
 | `serial` | the serial ports (nt::serial, ARCHITECTURE "Serial ports"): `serial` events with `what` and the `port` (`COM2`) and `pid`: `attached` (a USB adapter named after boot: `device`, `kind`, `usb_port`, `id`; those at boot are in the log only), `gone` (its adapter unplugged: `device`, and the `pid` that has it open, 0 for none), `open` (`lines`: the modem status bits, `kind`: the transport, `mode`: synchronous or overlapped), `refused` (`owner`: who has it open), `close` (`received`, `sent`, `unread`, the `overrun`, `parity`, `framing`, `breaks` and `queue_overrun` counts, the requests `pended` and `cancelled`, and the UART's `interrupts` with `irq_received`, `irq_transmit`, `irq_line`, `irq_modem`, `irq_none`), `pending` (`op`: read, write, WaitCommEvent: an overlapped request that did not finish in its call), `completed` (`op`, `status` in hex, `bytes`: every request that went through the notification, at once or later), `cancel` (`count`: requests ended by CancelIo/CancelIoEx), `linux` (a Linux descriptor's request that changed something: `request` such as TCSETSF, TIOCMSET, TCFLSH, TIOCSBRK, and the `device`, `/dev/ttyS1`); `attached` and `open` carry the port's Linux name (`linux`), `settings` (`baud`, `line` as `8N1`, the handflow's `control` and `replace`), `timeouts` (the five COMMTIMEOUTS values), `purge` (`flags`), `error` (`kind`: overrun, parity, framing, break with the `count` of that kind, or queue full with `lost`), `lines` (the modem status bits after a change), `flow` (XON/XOFF since the last: `xoff_received`, `xon_received`, `xoff_sent`, `xon_sent`, `set_xoff`, `set_xon`, and `paused`, `held_off`, `paused_ms` when a pause ended, `queued`; the `close` event carries the four counts too). Without the category: `serial:` lines for the port found, each open with its settings and lines, a refused open, the settings when they change, the first line error of each kind per open and a full queue (warnings), line changes, cancelled pending requests and each close with its counts; the state dump's `statedump: serial:` line has each port's state and transport. In `serial_test`'s and `usb_serial`'s scenarios xtask's peer adds `xtask: serial peer:` lines after the run (WORKFLOW `SERIAL_SCENARIOS`, `USB_SERIAL_SCENARIOS`) |
 | `kiosk` | kiosk mode (nt::kiosk, ARCHITECTURE "Kiosk mode"): `kiosk enter` (`program`, `by`: `boot` or the user, `pid`, `watchdog`), `kiosk start` (`program`, `pid`, `run`), `kiosk exit` (`program`, `pid`, `status`, `ran_ms`, `watchdog`: whether the watchdog ended it), `kiosk restart` (`program`, `delay_ms`, `restart`), `kiosk watchdog` (`program`, `pid`, `waited_ms`, `limit_s`), `kiosk not started` (`program`, `status`), `kiosk key held back` (`keys`, `vk`), `kiosk refused` (`what`, `by`, `pid`, `image`: a standard user's `gala kiosk off` or `gala kiosk <program>`), `kiosk leave` (`program`, `by`, `pid`, `image`, `running`: the program's pid, which keeps running). The same as `kiosk:` log lines, which come whatever the mask. Scenarios `kiosk`, `kiosk_watchdog` |
+| `sound` | the sound device's streams (kernel/src/sound, ARCHITECTURE "Sound"), a stream's with its `stream` (the device's id) and, but for `sound xrun`, the owner's `pid`: `sound open` (`input`, `rate`, `channels`, `bits`, `float`, `period_frames`, `periods`), `sound start` (`position`), `sound stop` (`position`, `program_frames`, `latency_bytes`: the device's last answer), `sound close` (the same counts), `sound underrun` (the device starved: `position`, `queued`; one per episode), `sound overrun` (a capture ring left full: `position`, `dropped` frames), `sound xrun` (the device's own report), `sound jack` (`jack`, `connected`), `sound error` (`request`, `error`: a request that failed, the device's status among the errors), `sound reset` (`resets`: the device was set up again, the streams with it) |
 
 A `record` boot's recording also goes to this port (`"ev":"rec"`,
 whatever the mask; extracted to `<iso>.rec`).

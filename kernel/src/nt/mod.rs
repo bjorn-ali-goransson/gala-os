@@ -54,6 +54,7 @@ pub mod security;
 pub mod serial;
 pub mod session;
 pub mod sharedgpu;
+pub mod sound;
 pub mod stack_at;
 pub mod stats;
 pub mod status;

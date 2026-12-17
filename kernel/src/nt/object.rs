@@ -531,6 +531,9 @@ pub enum ObjectBody {
     SerialDevice(u8),
     /// An open of it (one at a time): the program's handle to the port.
     SerialFile(super::serial::File),
+    /// A program's sound stream (GalaSound's OPEN; nt::sound): one of
+    /// the sound device's streams, released with the last handle.
+    SoundStream(super::sound::File),
     /// `\Device\Mup` (`\??\UNC`): UNC paths; WSL's servers (nt::wslfs).
     MupDevice,
     /// An HTTP request the host carries (GalaHttpOpen's handle;
@@ -691,6 +694,7 @@ impl KObject {
             ObjectBody::WlanFile(_) => "File",
             ObjectBody::SerialDevice(_) => "Device",
             ObjectBody::SerialFile(_) => "File",
+            ObjectBody::SoundStream(_) => "File",
             ObjectBody::MupDevice => "Device",
             ObjectBody::HostHttp(_) => "File",
             ObjectBody::Null(_) => "File",
@@ -753,6 +757,7 @@ impl KObject {
             | ObjectBody::SharedGpuDevice
             | ObjectBody::WlanDevice
             | ObjectBody::SerialDevice(_)
+            | ObjectBody::SoundStream(_)
             | ObjectBody::MupDevice
             | ObjectBody::HostHttp(_)
             | ObjectBody::DiskDevice(_)
@@ -796,6 +801,7 @@ impl KObject {
             | ObjectBody::WlanFile(_)
             | ObjectBody::SerialDevice(_)
             | ObjectBody::SerialFile(_)
+            | ObjectBody::SoundStream(_)
             | ObjectBody::VolumeFile(_) => FILE_MAPPING,
             ObjectBody::Process(_) => PROCESS_MAPPING,
             ObjectBody::Key(_) => super::registry::KEY_MAPPING,
