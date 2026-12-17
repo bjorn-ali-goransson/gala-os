@@ -448,6 +448,40 @@ pub extern "system" fn CommandLineToArgvW(line: *const u16, count: *mut i32) -> 
 /// to 128 characters.
 static mut APP_ID: [u16; 129] = [0; 129];
 
+/// GetCurrentProcessExplicitAppUserModelID(ppszAppID): the id the
+/// setter kept, in CoTaskMemAlloc'd memory, or E_FAIL where the process
+/// has none -- which is what an id set to the empty string reads as,
+/// measured on Windows: setting "" answers S_OK and the next get is
+/// E_FAIL with the pointer left NULL. Office's MSO.DLL delay-loads this
+/// one and ends with 0xc06d007f where it is missing, which is where
+/// Excel stopped with its window already up (`shell32_test`).
+#[unsafe(no_mangle)]
+pub extern "system" fn GetCurrentProcessExplicitAppUserModelID(id: *mut *mut u16) -> i32 {
+    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+    const E_FAIL: i32 = 0x8000_4005u32 as i32;
+    const E_OUTOFMEMORY: i32 = 0x8007_000eu32 as i32;
+    if id.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the caller's out parameter, which is theirs to receive a
+    // pointer; NULL where there is nothing to give, as Windows leaves it.
+    unsafe { *id = core::ptr::null_mut() };
+    // SAFETY: a process-wide setting read as a whole.
+    let kept: &[u16; 129] = unsafe { &*core::ptr::addr_of!(APP_ID) };
+    let n = kept.iter().position(|&c| c == 0).unwrap_or(kept.len());
+    if n == 0 {
+        return E_FAIL;
+    }
+    match crate::knownfolder::task_string(&kept[..n]) {
+        Some(p) => {
+            // SAFETY: the caller's out parameter.
+            unsafe { *id = p };
+            0
+        }
+        None => E_OUTOFMEMORY,
+    }
+}
+
 /// SetCurrentProcessExplicitAppUserModelID(id): kept for the process;
 /// S_OK, or E_INVALIDARG for NULL or more than 128 characters.
 #[unsafe(no_mangle)]

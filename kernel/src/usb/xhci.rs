@@ -27,7 +27,7 @@
 //! The driver is generic over `hw::Platform` so that its logic runs on
 //! the host against a model of a controller (`tests`).
 
-use super::{cdc, hid};
+use super::{cdc, hid, serial};
 use crate::disk::hw::{self, MS, Mem, Platform, SECOND};
 
 // Capability registers.
@@ -119,6 +119,10 @@ pub const DATA_LEN: usize = PAGE / 2;
 /// (NCM) each, received and sent.
 const NET_SLOT: usize = 2048;
 const NET_SLOTS: usize = 8;
+/// A serial adapter's transfers: slots each way (a page's worth), each
+/// a transfer of up to `SER_SLOT` bytes.
+const SER_SLOT: usize = 512;
+const SER_SLOTS: usize = 8;
 /// HID transfer events read by `drain` and not yet by `poll`.
 const PENDING: usize = MAX_DEVICES * INTERRUPT_TRBS;
 /// Events a command's or a control transfer's wait passed over, kept for
@@ -178,9 +182,9 @@ impl core::fmt::Display for Error {
             Error::Transfer(cc) => write!(f, "transfer failed (completion code {cc})"),
             Error::NoEvent(what) => write!(f, "no completion for {what}"),
             Error::Descriptor(what) => write!(f, "bad descriptor: {what}"),
-            Error::NoInterface => {
-                f.write_str("no HID keyboard or mouse interface, nor a CDC Ethernet function")
-            }
+            Error::NoInterface => f.write_str(
+                "no HID keyboard or mouse interface, nor a CDC Ethernet or USB serial function",
+            ),
             Error::NoSlot => f.write_str("no device slot left"),
         }
     }
@@ -261,6 +265,8 @@ pub enum Kind {
     Mouse(hid::MouseLayout),
     /// An Ethernet adapter (`Xhci::net_send`, `net_receive`).
     Net(cdc::Model),
+    /// A serial adapter (`Xhci::serial_send`, `serial_receive`).
+    Serial(serial::Model),
 }
 
 impl Kind {
@@ -269,6 +275,7 @@ impl Kind {
             Kind::Keyboard(_) => "keyboard",
             Kind::Mouse(_) => "mouse",
             Kind::Net(model) => model.name(),
+            Kind::Serial(model) => model.name(),
         }
     }
 }
@@ -299,6 +306,7 @@ struct Device<M> {
     /// bNumConfigurations.
     configurations: u8,
     net: Option<Net<M>>,
+    ser: Option<Ser<M>>,
     /// Which device set up since the controller started this is (from
     /// 1): an adapter unplugged and plugged in again is another.
     id: u32,
@@ -386,6 +394,78 @@ impl<M> Net<M> {
     }
 }
 
+/// A serial adapter's bulk endpoints, their buffers, and what it said
+/// of its lines.
+struct Ser<M> {
+    function: serial::Function,
+    in_dci: u8,
+    out_dci: u8,
+    rx_ring: Ring<M>,
+    tx_ring: Ring<M>,
+    /// `SER_SLOTS` slots of `SER_SLOT` bytes each way.
+    rx: M,
+    tx: M,
+    /// The data bytes in each rx slot, once its transfer is done (an
+    /// FTDI's status bytes taken off: `serial::ftdi_strip`).
+    rx_len: [Option<u16>; SER_SLOTS],
+    /// The rx slot read next, and how far it has been read.
+    rx_next: usize,
+    rx_at: usize,
+    tx_next: usize,
+    /// Transfers queued on the OUT endpoint not yet completed.
+    tx_busy: usize,
+    /// The modem lines (a 16550's MSR high nibble) as the adapter last
+    /// said them, the line errors since they were last taken, a ring.
+    lines: u8,
+    errors: u8,
+    ring: bool,
+    /// ACM: whether a break is being sent (SEND_BREAK went out).
+    brk: bool,
+    /// ACM: the notifications being put together, the SERIAL_STATEs read.
+    notifications: cdc::Notifications,
+    states: u64,
+    /// Bytes received and sent, for the log.
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl<M> Ser<M> {
+    /// Takes a packet from an ACM function's notification endpoint;
+    /// whether it was one.
+    fn notified(&mut self, port: u8, packet: &[u8]) -> bool {
+        match self.notifications.feed(packet) {
+            None => true,
+            Some(cdc::Notification::SerialState(bits)) => {
+                let (lines, errors, ring) = serial::serial_state(bits);
+                self.states += 1;
+                if lines != self.lines || self.states == 1 {
+                    log!(
+                        info,
+                        "usb: serial: port {port}: SERIAL_STATE {bits:#06x} (DCD {}, DSR {})",
+                        u8::from(lines & serial::DCD != 0),
+                        u8::from(lines & serial::DSR != 0)
+                    );
+                }
+                self.lines = lines | serial::CTS;
+                self.errors |= errors;
+                self.ring |= ring;
+                true
+            }
+            Some(cdc::Notification::Malformed { first, len }) => {
+                log!(
+                    warn,
+                    "usb: serial: port {port}: a {len}-byte packet on the notification endpoint begins no notification (first byte {first:#04x}; counted in errors)"
+                );
+                false
+            }
+            Some(other) => {
+                log!(info, "usb: serial: port {port}: notification {other:?} not read");
+                true
+            }
+        }
+    }
+}
+
 /// The notification endpoint, for the line that says how an Ethernet
 /// function was set up.
 struct NotifyNote(Option<cdc::Interrupt>);
@@ -395,6 +475,31 @@ impl core::fmt::Display for NotifyNote {
         match self.0 {
             Some(n) => write!(f, "notifications {:#x}/{}", n.address, n.mps),
             None => f.write_str("no notification endpoint (the link taken as up)"),
+        }
+    }
+}
+
+/// How a serial function is read, for the line that says it was set up.
+struct SerNote(serial::Function, Option<cdc::Interrupt>);
+
+impl core::fmt::Display for SerNote {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match (self.0.model, self.1) {
+            (serial::Model::Ftdi, _) => write!(
+                f,
+                "status bytes on every packet in, latency timer {} ms",
+                serial::FTDI_LATENCY_MS
+            ),
+            (serial::Model::Acm, Some(n)) => write!(
+                f,
+                "SERIAL_STATE on {:#x}/{}, ACM capabilities {:#04x}",
+                n.address, n.mps, self.0.capabilities
+            ),
+            (serial::Model::Acm, None) => write!(
+                f,
+                "no notification endpoint (DSR and DCD taken as off), ACM capabilities {:#04x}",
+                self.0.capabilities
+            ),
         }
     }
 }
@@ -875,6 +980,7 @@ impl<P: Platform> Hc<P> {
             product: 0,
             configurations: 0,
             net: None,
+            ser: None,
             id: 0,
         })
     }
@@ -930,6 +1036,7 @@ impl<P: Platform> Hc<P> {
     /// RNDIS or a vendor's); what it is read as.
     fn configure(&mut self, dev: &mut Device<P::Mem>) -> Result<Kind, Error> {
         let mut net = None;
+        let mut ser = None;
         for index in 0..dev.configurations.max(1) {
             let value = 0x0200 | u16::from(index);
             self.get_descriptor(dev, value, 9)?;
@@ -948,10 +1055,15 @@ impl<P: Platform> Hc<P> {
             if net.is_none() {
                 net = cdc::find(desc);
             }
+            if ser.is_none() {
+                ser = serial::find_acm(desc)
+                    .or_else(|| serial::find_ftdi(dev.vendor, dev.product, desc));
+            }
         }
-        match net {
-            Some(function) => self.configure_net(dev, function),
-            None => Err(Error::NoInterface),
+        match (net, ser) {
+            (Some(function), _) => self.configure_net(dev, function),
+            (None, Some(function)) => self.configure_serial(dev, function),
+            (None, None) => Err(Error::NoInterface),
         }
     }
 
@@ -1041,59 +1153,14 @@ impl<P: Platform> Hc<P> {
         if bin.mps == 0 || bout.mps == 0 {
             return Err(Error::Descriptor("bulk endpoint packet size 0"));
         }
-        let in_dci = (bin.address & 0xf) * 2 + 1;
-        let out_dci = (bout.address & 0xf) * 2;
-        let rx_ring = Ring::new(self.alloc(PAGE)?);
-        let tx_ring = Ring::new(self.alloc(PAGE)?);
         let rx = self.alloc(NET_SLOT * NET_SLOTS)?;
         let tx = self.alloc(NET_SLOT * NET_SLOTS)?;
         // The notification endpoint, read like a HID interface's (one
         // packet per transfer, into the device buffer's slices). Without
         // one the link is taken as up.
         let notify = function.notify.filter(|n| n.mps != 0);
-        let notify_dci = notify.map_or(0, |n| (n.address & 0xf) * 2 + 1);
-        let intr = match notify {
-            Some(_) => Some(Ring::new(self.alloc(PAGE)?)),
-            None => None,
-        };
-        dev.input.zero(0, PAGE);
-        let notify_flag = if notify.is_some() { 1 << notify_dci } else { 0 };
-        dev.input.write32(4, 1 | 1 << in_dci | 1 << out_dci | notify_flag);
-        self.write_slot_context(dev, u32::from(in_dci.max(out_dci).max(notify_dci)));
-        if let (Some(n), Some(ring)) = (notify, intr.as_ref()) {
-            let e = self.ctx(usize::from(notify_dci));
-            let mps32 = u32::from(n.mps);
-            dev.input.write32(e, interval(dev.speed, n.interval) << 16);
-            // Error count 3, type interrupt IN.
-            dev.input.write32(e + 4, 3 << 1 | 7 << 3 | mps32 << 16);
-            let start = ring.start();
-            dev.input.write32(e + 8, start as u32);
-            dev.input.write32(e + 12, (start >> 32) as u32);
-            dev.input.write32(e + 16, mps32 | mps32 << 16);
-        }
-        // Error count 3, type bulk IN (6) or OUT (2).
-        for (dci, ty, mps, ring) in
-            [(in_dci, 6, bin.mps, &rx_ring), (out_dci, 2, bout.mps, &tx_ring)]
-        {
-            let e = self.ctx(usize::from(dci));
-            dev.input.write32(e + 4, 3 << 1 | ty << 3 | u32::from(mps) << 16);
-            let start = ring.start();
-            dev.input.write32(e + 8, start as u32);
-            dev.input.write32(e + 12, (start >> 32) as u32);
-            dev.input.write32(e + 16, NET_SLOT as u32);
-        }
-        let at = dev.input.phys();
-        self.command([
-            at as u32,
-            (at >> 32) as u32,
-            0,
-            TRB_CONFIGURE_ENDPOINT << 10 | u32::from(dev.slot) << 24,
-        ])?;
-        if let Some(n) = notify {
-            dev.dci = notify_dci;
-            dev.intr = intr;
-            dev.intr_mps = usize::from(n.mps).min(SLICE);
-        }
+        let (in_dci, out_dci, rx_ring, tx_ring) =
+            self.configure_endpoints(dev, bin, bout, notify, NET_SLOT)?;
         // SET_CONFIGURATION.
         self.control(dev, 0x00, 9, u16::from(function.configuration), 0, 0)?;
         // The MAC address string (US English).
@@ -1181,6 +1248,186 @@ impl<P: Platform> Hc<P> {
         Ok(Kind::Net(function.model))
     }
 
+    /// Configure Endpoint for a function's bulk IN and OUT endpoints (one
+    /// ring each, transfers of up to `transfer` bytes) and its interrupt
+    /// IN notification endpoint if it has one (read as a HID interface's:
+    /// one packet per transfer into the device buffer's slices): the
+    /// bulk endpoints' DCIs and rings.
+    #[allow(clippy::type_complexity)]
+    fn configure_endpoints(
+        &mut self,
+        dev: &mut Device<P::Mem>,
+        bin: cdc::Bulk,
+        bout: cdc::Bulk,
+        notify: Option<cdc::Interrupt>,
+        transfer: usize,
+    ) -> Result<(u8, u8, Ring<P::Mem>, Ring<P::Mem>), Error> {
+        let in_dci = (bin.address & 0xf) * 2 + 1;
+        let out_dci = (bout.address & 0xf) * 2;
+        let rx_ring = Ring::new(self.alloc(PAGE)?);
+        let tx_ring = Ring::new(self.alloc(PAGE)?);
+        let notify_dci = notify.map_or(0, |n| (n.address & 0xf) * 2 + 1);
+        let intr = match notify {
+            Some(_) => Some(Ring::new(self.alloc(PAGE)?)),
+            None => None,
+        };
+        dev.input.zero(0, PAGE);
+        let notify_flag = if notify.is_some() { 1 << notify_dci } else { 0 };
+        dev.input.write32(4, 1 | 1 << in_dci | 1 << out_dci | notify_flag);
+        self.write_slot_context(dev, u32::from(in_dci.max(out_dci).max(notify_dci)));
+        if let (Some(n), Some(ring)) = (notify, intr.as_ref()) {
+            let e = self.ctx(usize::from(notify_dci));
+            let mps32 = u32::from(n.mps);
+            dev.input.write32(e, interval(dev.speed, n.interval) << 16);
+            // Error count 3, type interrupt IN.
+            dev.input.write32(e + 4, 3 << 1 | 7 << 3 | mps32 << 16);
+            let start = ring.start();
+            dev.input.write32(e + 8, start as u32);
+            dev.input.write32(e + 12, (start >> 32) as u32);
+            dev.input.write32(e + 16, mps32 | mps32 << 16);
+        }
+        // Error count 3, type bulk IN (6) or OUT (2).
+        for (dci, ty, mps, ring) in
+            [(in_dci, 6, bin.mps, &rx_ring), (out_dci, 2, bout.mps, &tx_ring)]
+        {
+            let e = self.ctx(usize::from(dci));
+            dev.input.write32(e + 4, 3 << 1 | ty << 3 | u32::from(mps) << 16);
+            let start = ring.start();
+            dev.input.write32(e + 8, start as u32);
+            dev.input.write32(e + 12, (start >> 32) as u32);
+            dev.input.write32(e + 16, transfer as u32);
+        }
+        let at = dev.input.phys();
+        self.command([
+            at as u32,
+            (at >> 32) as u32,
+            0,
+            TRB_CONFIGURE_ENDPOINT << 10 | u32::from(dev.slot) << 24,
+        ])?;
+        if let Some(n) = notify {
+            dev.dci = notify_dci;
+            dev.intr = intr;
+            dev.intr_mps = usize::from(n.mps).min(SLICE);
+        }
+        Ok((in_dci, out_dci, rx_ring, tx_ring))
+    }
+
+    /// Configures the device for its serial function: the bulk endpoints
+    /// (and an ACM function's notification endpoint), the configuration,
+    /// the data interface's setting; an FTDI chip is reset and its
+    /// latency timer set. DTR and RTS stay off and the line's settings
+    /// are the adapter's until `nt::serial` sets them (`serial_line`,
+    /// `serial_modem`).
+    fn configure_serial(
+        &mut self,
+        dev: &mut Device<P::Mem>,
+        function: serial::Function,
+    ) -> Result<Kind, Error> {
+        let (bin, bout) = (function.bulk_in, function.bulk_out);
+        if bin.mps <= 2 || bout.mps == 0 {
+            return Err(Error::Descriptor("bulk endpoint packet size too small"));
+        }
+        let rx = self.alloc(SER_SLOT * SER_SLOTS)?;
+        let tx = self.alloc(SER_SLOT * SER_SLOTS)?;
+        let notify = function.notify.filter(|n| n.mps != 0);
+        let (in_dci, out_dci, rx_ring, tx_ring) =
+            self.configure_endpoints(dev, bin, bout, notify, SER_SLOT)?;
+        // SET_CONFIGURATION.
+        self.control(dev, 0x00, 9, u16::from(function.configuration), 0, 0)?;
+        if function.data_alt != 0 {
+            // SET_INTERFACE: the data interface's setting with the endpoints.
+            let (alt, data) = (u16::from(function.data_alt), u16::from(function.data));
+            self.control(dev, 0x01, 11, alt, data, 0)?;
+        }
+        let control = u16::from(function.control);
+        match function.model {
+            serial::Model::Acm => {
+                // DTR and RTS off until a program opens the port.
+                let value = serial::control_line_state(false, false);
+                if let Err(e) = self.control_out(
+                    dev,
+                    serial::ACM_REQUEST_TYPE,
+                    serial::SET_CONTROL_LINE_STATE,
+                    value,
+                    control,
+                    &[],
+                ) {
+                    log!(
+                        info,
+                        "usb: serial: port {}: SET_CONTROL_LINE_STATE refused ({e}); the function has no DTR and RTS",
+                        dev.port
+                    );
+                    self.recover_ep0(dev)?;
+                }
+            }
+            serial::Model::Ftdi => {
+                let t = serial::FTDI_REQUEST_TYPE;
+                self.control_out(dev, t, serial::FTDI_RESET, 0, 0, &[])?;
+                self.control_out(
+                    dev,
+                    t,
+                    serial::FTDI_MODEM_CTRL,
+                    serial::ftdi_modem(false, false),
+                    0,
+                    &[],
+                )?;
+                self.control_out(dev, t, serial::FTDI_SET_FLOW_CTRL, 0, 0, &[])?;
+                let latency = serial::FTDI_LATENCY_MS;
+                self.control_out(dev, t, serial::FTDI_SET_LATENCY_TIMER, latency, 0, &[])?;
+            }
+        }
+        log!(
+            info,
+            "usb: serial: {} on port {} ({:04x}:{:04x}), bulk in {:#x}/{} out {:#x}/{}, {}",
+            function.model.name(),
+            dev.port,
+            dev.vendor,
+            dev.product,
+            bin.address,
+            bin.mps,
+            bout.address,
+            bout.mps,
+            SerNote(function, notify)
+        );
+        dev.ser = Some(Ser {
+            function,
+            in_dci,
+            out_dci,
+            rx_ring,
+            tx_ring,
+            rx,
+            tx,
+            rx_len: [None; SER_SLOTS],
+            rx_next: 0,
+            rx_at: 0,
+            tx_next: 0,
+            tx_busy: 0,
+            // ACM has no CTS: taken as on, so a CTS handshake does not
+            // hold what is sent forever; DSR and DCD off until a
+            // SERIAL_STATE says otherwise. An FTDI's first packet says.
+            lines: serial::CTS,
+            errors: 0,
+            ring: false,
+            brk: false,
+            notifications: cdc::Notifications::default(),
+            states: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+        });
+        Ok(Kind::Serial(function.model))
+    }
+
+    /// Queues a bulk IN transfer into a serial adapter's rx slot `k`.
+    fn queue_ser_rx(ser: &mut Ser<P::Mem>, k: usize) {
+        let at = ser.rx.phys() + (k * SER_SLOT) as u64;
+        ser.rx_ring.push([
+            at as u32,
+            (at >> 32) as u32,
+            SER_SLOT as u32,
+            TRB_NORMAL << 10 | TRB_IOC | TRB_ISP,
+        ]);
+    }
+
     /// Queues a device's interrupt transfers (and an adapter's bulk IN
     /// ones) and rings their doorbells.
     fn start_transfers(&mut self, dev: &mut Device<P::Mem>) {
@@ -1196,6 +1443,13 @@ impl<P: Platform> Hc<P> {
                 Self::queue_rx(net, k);
             }
             let (slot, dci) = (dev.slot, net.in_dci);
+            self.ring(slot, u32::from(dci));
+        }
+        if let Some(ser) = dev.ser.as_mut() {
+            for k in 0..SER_SLOTS {
+                Self::queue_ser_rx(ser, k);
+            }
+            let (slot, dci) = (dev.slot, ser.in_dci);
             self.ring(slot, u32::from(dci));
         }
     }
@@ -1283,7 +1537,13 @@ impl Change {
     /// Whether an Ethernet adapter came or went.
     pub fn is_net(&self) -> bool {
         matches!(self, Change::Attached { kind, .. } | Change::Detached { kind, .. }
-            if kind.starts_with("CDC-"))
+            if *kind == "CDC-ECM" || *kind == "CDC-NCM")
+    }
+
+    /// Whether a serial adapter came or went.
+    pub fn is_serial(&self) -> bool {
+        matches!(self, Change::Attached { kind, .. } | Change::Detached { kind, .. }
+            if *kind == serial::Model::Acm.name() || *kind == serial::Model::Ftdi.name())
     }
 }
 
@@ -1643,6 +1903,15 @@ impl<P: Platform> Xhci<P> {
         let kind = dev.kind.as_ref().map_or("?", Kind::name);
         let (port, id, vendor, product, slot) =
             (dev.port, dev.id, dev.vendor, dev.product, dev.slot);
+        if let Some(ser) = dev.ser.as_ref() {
+            log!(
+                info,
+                "usb: serial: port {port}: {kind} gone ({} bytes in, {} out, {} SERIAL_STATE notifications)",
+                ser.bytes_in,
+                ser.bytes_out,
+                ser.states
+            );
+        }
         if let Some(net) = dev.net.as_ref() {
             let m = net.mac;
             log!(
@@ -1754,9 +2023,10 @@ impl<P: Platform> Xhci<P> {
                 continue;
             }
             let residual = (ev[2] & 0xff_ffff) as usize;
-            if dev.net.is_some() && dci == dev.dci {
-                // An Ethernet function's notification: read now (the
-                // link state is the adapter's), its transfer queued again.
+            if (dev.net.is_some() || dev.ser.is_some()) && dci == dev.dci {
+                // An Ethernet function's notification (the link state is
+                // the adapter's) or an ACM function's SERIAL_STATE: read
+                // now, its transfer queued again.
                 let Some(trb) = dev.intr.as_ref().and_then(|r| r.trb(param(&ev))) else {
                     self.hc.stray(&ev);
                     continue;
@@ -1773,6 +2043,11 @@ impl<P: Platform> Xhci<P> {
                 let port = dev.port;
                 if let Some(net) = dev.net.as_mut()
                     && !net.notified(port, &packet[..len])
+                {
+                    self.stats.errors += 1;
+                }
+                if let Some(ser) = dev.ser.as_mut()
+                    && !ser.notified(port, &packet[..len])
                 {
                     self.stats.errors += 1;
                 }
@@ -1795,6 +2070,41 @@ impl<P: Platform> Xhci<P> {
                     *len = Some(NET_SLOT.saturating_sub(residual) as u16);
                 } else if dci == net.out_dci {
                     net.tx_busy = net.tx_busy.saturating_sub(1);
+                } else {
+                    self.hc.stray(&ev);
+                }
+                continue;
+            }
+            if let Some(ser) = dev.ser.as_mut() {
+                if dci == ser.in_dci {
+                    let Some(trb) = ser.rx_ring.trb(param(&ev)) else {
+                        self.hc.stray(&ev);
+                        continue;
+                    };
+                    let k = (param(&trb).wrapping_sub(ser.rx.phys()) as usize) / SER_SLOT;
+                    if k >= SER_SLOTS {
+                        self.hc.stray(&ev);
+                        continue;
+                    }
+                    let mut len = SER_SLOT.saturating_sub(residual);
+                    if ser.function.model == serial::Model::Ftdi {
+                        // The status bytes come off every packet; what
+                        // they say is the adapter's lines and errors.
+                        let mut raw = [0u8; SER_SLOT];
+                        ser.rx.copy_out(k * SER_SLOT, &mut raw[..len]);
+                        let mps = usize::from(ser.function.bulk_in.mps);
+                        let (data, status) = serial::ftdi_strip(&mut raw[..len], mps);
+                        if let Some(st) = status {
+                            ser.lines = st.lines;
+                            ser.errors |= st.errors;
+                        }
+                        ser.rx.copy_in(k * SER_SLOT, &raw[..data]);
+                        len = data;
+                    }
+                    ser.bytes_in += len as u64;
+                    ser.rx_len[k] = Some(len as u16);
+                } else if dci == ser.out_dci {
+                    ser.tx_busy = ser.tx_busy.saturating_sub(1);
                 } else {
                     self.hc.stray(&ev);
                 }
@@ -2091,10 +2401,292 @@ impl<P: Platform> Xhci<P> {
         found
     }
 
+    /// The serial adapters in use, in the controller's device order, into
+    /// `out` (as many as fit); how many.
+    pub fn serial_ports(&self, out: &mut [serial::Info]) -> usize {
+        let mut n = 0;
+        for d in self.devices.iter().flatten().filter(|d| !d.dead) {
+            let Some(ser) = d.ser.as_ref() else { continue };
+            let Some(slot) = out.get_mut(n) else { break };
+            *slot = serial::Info {
+                id: d.id,
+                port: d.port,
+                model: ser.function.model,
+                vendor: d.vendor,
+                product: d.product,
+            };
+            n += 1;
+        }
+        n
+    }
+
+    /// The serial adapter with device id `id`, if it is still in use.
+    fn ser_device(
+        devices: &mut [Option<Device<P::Mem>>; MAX_DEVICES],
+        id: u32,
+    ) -> Result<&mut Device<P::Mem>, serial::Failure> {
+        devices
+            .iter_mut()
+            .flatten()
+            .find(|d| d.ser.is_some() && !d.dead && d.id == id)
+            .ok_or(serial::Failure::Gone)
+    }
+
+    /// Copies what serial adapter `id` received into `out` (the
+    /// controller's events read first), with its lines now and the
+    /// errors and ring since the last call.
+    pub fn serial_receive(
+        &mut self,
+        id: u32,
+        out: &mut [u8],
+    ) -> Result<serial::Received, serial::Failure> {
+        self.drain(RING_TRBS);
+        let dev = Self::ser_device(&mut self.devices, id)?;
+        let slot = dev.slot;
+        let Some(ser) = dev.ser.as_mut() else { return Err(serial::Failure::Gone) };
+        let mut got = 0;
+        let mut requeued = false;
+        // At most every slot once.
+        for _ in 0..SER_SLOTS {
+            let k = ser.rx_next;
+            let Some(len) = ser.rx_len[k] else { break };
+            let len = usize::from(len);
+            let n = (len - ser.rx_at.min(len)).min(out.len() - got);
+            ser.rx.copy_out(k * SER_SLOT + ser.rx_at, &mut out[got..got + n]);
+            got += n;
+            ser.rx_at += n;
+            if ser.rx_at < len {
+                break;
+            }
+            ser.rx_len[k] = None;
+            ser.rx_at = 0;
+            Hc::<P>::queue_ser_rx(ser, k);
+            ser.rx_next = (k + 1) % SER_SLOTS;
+            requeued = true;
+            if got == out.len() {
+                break;
+            }
+        }
+        if requeued {
+            let dci = ser.in_dci;
+            self.hc.ring(slot, u32::from(dci));
+        }
+        let r = serial::Received {
+            len: got,
+            lines: ser.lines,
+            errors: core::mem::take(&mut ser.errors),
+            ring: core::mem::take(&mut ser.ring),
+        };
+        Ok(r)
+    }
+
+    /// Queues what of `data` fits a free transfer slot of serial adapter
+    /// `id` (at most `SER_SLOT` bytes); how many bytes were taken (0
+    /// while every slot is in flight).
+    pub fn serial_send(&mut self, id: u32, data: &[u8]) -> Result<usize, serial::Failure> {
+        self.drain(RING_TRBS);
+        let dev = Self::ser_device(&mut self.devices, id)?;
+        let slot = dev.slot;
+        let Some(ser) = dev.ser.as_mut() else { return Err(serial::Failure::Gone) };
+        if ser.tx_busy == SER_SLOTS || data.is_empty() {
+            return Ok(0);
+        }
+        let n = data.len().min(SER_SLOT);
+        let k = ser.tx_next;
+        ser.tx.copy_in(k * SER_SLOT, &data[..n]);
+        let at = ser.tx.phys() + (k * SER_SLOT) as u64;
+        ser.tx_ring.push([at as u32, (at >> 32) as u32, n as u32, TRB_NORMAL << 10 | TRB_IOC]);
+        ser.tx_busy += 1;
+        ser.tx_next = (k + 1) % SER_SLOTS;
+        ser.bytes_out += n as u64;
+        let dci = ser.out_dci;
+        self.hc.ring(slot, u32::from(dci));
+        Ok(n)
+    }
+
+    /// Whether everything sent to serial adapter `id` has been taken by
+    /// it (no transfer out in flight).
+    pub fn serial_tx_idle(&mut self, id: u32) -> Result<bool, serial::Failure> {
+        self.drain(RING_TRBS);
+        let dev = Self::ser_device(&mut self.devices, id)?;
+        Ok(dev.ser.as_ref().is_some_and(|s| s.tx_busy == 0))
+    }
+
+    /// A class or vendor request out to serial adapter `dev`; a stall is
+    /// recovered from (endpoint 0 reset) and is `Refused`.
+    fn ser_request(
+        hc: &mut Hc<P>,
+        dev: &mut Device<P::Mem>,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        data: &[u8],
+    ) -> Result<(), serial::Failure> {
+        match hc.control_out(dev, request_type, request, value, index, data) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                log!(
+                    info,
+                    "usb: serial: port {}: request {request:#04x} (value {value:#x}) refused: {e}",
+                    dev.port
+                );
+                if matches!(e, Error::Transfer(_)) && hc.recover_ep0(dev).is_ok() {
+                    Err(serial::Failure::Refused)
+                } else {
+                    dev.dead = true;
+                    Err(serial::Failure::Gone)
+                }
+            }
+        }
+    }
+
+    /// Sets serial adapter `id`'s line: ACM's SET_LINE_CODING (and
+    /// SEND_BREAK when the break changes), or an FTDI's baud rate divisor
+    /// and data characteristics (the break among them).
+    pub fn serial_line(&mut self, id: u32, line: &serial::Line) -> Result<(), serial::Failure> {
+        serial::check(serial_model(&self.devices, id)?, line)?;
+        let dev = Self::ser_device(&mut self.devices, id)?;
+        let Some(ser) = dev.ser.as_ref() else { return Err(serial::Failure::Gone) };
+        let (model, control) = (ser.function.model, u16::from(ser.function.control));
+        match model {
+            serial::Model::Acm => {
+                let coding = serial::line_coding(line);
+                let t = serial::ACM_REQUEST_TYPE;
+                Self::ser_request(
+                    &mut self.hc,
+                    dev,
+                    t,
+                    serial::SET_LINE_CODING,
+                    0,
+                    control,
+                    &coding,
+                )?;
+                // SEND_BREAK only when the break changes (a function
+                // without it in its capabilities may stall it).
+                let Some(ser) = dev.ser.as_ref() else { return Err(serial::Failure::Gone) };
+                if line.brk == ser.brk {
+                    return Ok(());
+                }
+                if ser.function.capabilities & serial::ACM_BREAK == 0 {
+                    return Err(serial::Failure::Unsupported);
+                }
+                let duration = if line.brk { 0xffff } else { 0 };
+                Self::ser_request(
+                    &mut self.hc,
+                    dev,
+                    t,
+                    serial::SEND_BREAK,
+                    duration,
+                    control,
+                    &[],
+                )?;
+                if let Some(ser) = dev.ser.as_mut() {
+                    ser.brk = line.brk;
+                }
+                Ok(())
+            }
+            serial::Model::Ftdi => {
+                let (value, index, _) =
+                    serial::ftdi_divisor(line.baud).ok_or(serial::Failure::Unsupported)?;
+                let data = serial::ftdi_data(line).ok_or(serial::Failure::Unsupported)?;
+                let t = serial::FTDI_REQUEST_TYPE;
+                Self::ser_request(
+                    &mut self.hc,
+                    dev,
+                    t,
+                    serial::FTDI_SET_BAUD_RATE,
+                    value,
+                    index,
+                    &[],
+                )?;
+                Self::ser_request(&mut self.hc, dev, t, serial::FTDI_SET_DATA, data, 0, &[])
+            }
+        }
+    }
+
+    /// Sets serial adapter `id`'s DTR and RTS.
+    pub fn serial_modem(&mut self, id: u32, dtr: bool, rts: bool) -> Result<(), serial::Failure> {
+        let dev = Self::ser_device(&mut self.devices, id)?;
+        let Some(ser) = dev.ser.as_ref() else { return Err(serial::Failure::Gone) };
+        let (model, control) = (ser.function.model, u16::from(ser.function.control));
+        match model {
+            serial::Model::Acm => {
+                let value = serial::control_line_state(dtr, rts);
+                let t = serial::ACM_REQUEST_TYPE;
+                Self::ser_request(
+                    &mut self.hc,
+                    dev,
+                    t,
+                    serial::SET_CONTROL_LINE_STATE,
+                    value,
+                    control,
+                    &[],
+                )
+            }
+            serial::Model::Ftdi => {
+                let value = serial::ftdi_modem(dtr, rts);
+                let t = serial::FTDI_REQUEST_TYPE;
+                Self::ser_request(&mut self.hc, dev, t, serial::FTDI_MODEM_CTRL, value, 0, &[])
+            }
+        }
+    }
+
+    /// Drops what serial adapter `id` received and gala has not read
+    /// (`rx`), and what the adapter holds each way where it says how (an
+    /// FTDI's purges).
+    pub fn serial_purge(&mut self, id: u32, rx: bool, tx: bool) -> Result<(), serial::Failure> {
+        self.drain(RING_TRBS);
+        let dev = Self::ser_device(&mut self.devices, id)?;
+        let slot = dev.slot;
+        let Some(ser) = dev.ser.as_mut() else { return Err(serial::Failure::Gone) };
+        let model = ser.function.model;
+        if rx {
+            let mut requeued = false;
+            for _ in 0..SER_SLOTS {
+                let k = ser.rx_next;
+                if ser.rx_len[k].take().is_none() {
+                    break;
+                }
+                Hc::<P>::queue_ser_rx(ser, k);
+                ser.rx_next = (k + 1) % SER_SLOTS;
+                requeued = true;
+            }
+            ser.rx_at = 0;
+            if requeued {
+                let dci = ser.in_dci;
+                self.hc.ring(slot, u32::from(dci));
+            }
+        }
+        if model == serial::Model::Ftdi {
+            let t = serial::FTDI_REQUEST_TYPE;
+            for (wanted, value) in [(rx, serial::FTDI_PURGE_RX), (tx, serial::FTDI_PURGE_TX)] {
+                if wanted {
+                    Self::ser_request(&mut self.hc, dev, t, serial::FTDI_RESET, value, 0, &[])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Events no one asked for, since the start.
     pub fn strays(&self) -> u64 {
         self.hc.strays
     }
+}
+
+/// The model of serial adapter `id`, if it is in use.
+fn serial_model<M>(
+    devices: &[Option<Device<M>>; MAX_DEVICES],
+    id: u32,
+) -> Result<serial::Model, serial::Failure> {
+    devices
+        .iter()
+        .flatten()
+        .find(|d| !d.dead && d.id == id)
+        .and_then(|d| d.ser.as_ref())
+        .map(|s| s.function.model)
+        .ok_or(serial::Failure::Gone)
 }
 
 /// Takes the controller from the firmware (the USB Legacy Support

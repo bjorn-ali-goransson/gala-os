@@ -2,7 +2,9 @@
 //! looks like in a configuration descriptor (CDC 1.2 ch. 5, ECM 1.2 ch. 5,
 //! NCM 1.0 ch. 5), its MAC address string, the notifications its
 //! communications interface sends (CDC 1.2 6.3, ECM 1.2 6.3), and NCM's
-//! 16-bit transfer blocks (NCM 1.0 ch. 3). The controller side (the
+//! 16-bit transfer blocks (NCM 1.0 ch. 3). The notifications are
+//! shared with the ACM serial function (`serial`), whose SERIAL_STATE
+//! (PSTN 1.2) they also put together. The controller side (the
 //! endpoints, the requests) is `xhci`'s. ARCHITECTURE "USB".
 
 /// The two Ethernet control models gala drives.
@@ -201,6 +203,7 @@ pub fn parse_mac(string: &[u8]) -> Option<[u8; 6]> {
 const NOTIFICATION_TYPE: u8 = 0xa1;
 const NETWORK_CONNECTION: u8 = 0x00;
 const CONNECTION_SPEED_CHANGE: u8 = 0x2a;
+const SERIAL_STATE: u8 = 0x20;
 /// The data a notification gala reads carries at most (the speed
 /// change's two bit rates).
 const NOTIFICATION_DATA: usize = 8;
@@ -212,6 +215,9 @@ pub enum Notification {
     Connection(bool),
     /// CONNECTION_SPEED_CHANGE (6.3.3): bits per second down and up.
     Speed { down: u32, up: u32 },
+    /// SERIAL_STATE (PSTN 1.2, 6.5.4): an ACM function's UART state
+    /// bitmap (`serial::serial_state` reads it).
+    SerialState(u16),
     /// Another one (RESPONSE_AVAILABLE, a vendor's): its code and value.
     Other { code: u8, value: u16 },
     /// A packet that begins no notification: its first byte and length.
@@ -267,6 +273,9 @@ impl Notifications {
             NETWORK_CONNECTION => Notification::Connection(self.value != 0),
             CONNECTION_SPEED_CHANGE if self.have == NOTIFICATION_DATA => {
                 Notification::Speed { down: le32(0), up: le32(4) }
+            }
+            SERIAL_STATE if self.have >= 2 => {
+                Notification::SerialState(u16::from_le_bytes([self.data[0], self.data[1]]))
             }
             code => Notification::Other { code, value: self.value },
         })

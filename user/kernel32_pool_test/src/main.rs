@@ -21,7 +21,9 @@
 //!   passes first; UnregisterWaitEx(INVALID_HANDLE_VALUE), UnregisterWait
 //!   (TRUE, or ERROR_IO_PENDING).
 //! - FreeLibraryWhenCallbackReturns unloads a DLL the callback loaded.
-//! - CreateEventExW (manual reset, initially set), CopyFileW (contents,
+//! - CreateEventExW (manual reset, initially set) and CreateEventExA
+//!   for the same named event, which is one object either way,
+//!   ERROR_ALREADY_EXISTS on the second create; CopyFileW (contents,
 //!   ERROR_FILE_EXISTS when asked to fail), CopyFileExW,
 //!   CreateSymbolicLinkW without the privilege (ERROR_PRIVILEGE_NOT_HELD).
 //!
@@ -79,6 +81,7 @@ unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn CreateEventW(attrs: *mut c_void, manual: Bool, initial: Bool, name: *const u16) -> Handle;
     fn CreateEventExW(attrs: *mut c_void, name: *const u16, flags: u32, access: u32) -> Handle;
+    fn CreateEventExA(attrs: *mut c_void, name: *const u8, flags: u32, access: u32) -> Handle;
     fn SetEvent(h: Handle) -> Bool;
     fn ResetEvent(h: Handle) -> Bool;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
@@ -502,6 +505,39 @@ fn files(c: &mut Checks) -> Result<(), u32> {
         c.eq(WaitForSingleObject(e, 0).into(), 0)?;
         c.eq(WaitForSingleObject(e, 0).into(), 0)?; // still set
         CloseHandle(e);
+
+        // The same event by its ANSI entry point, which PowerPoint's
+        // ppcore.dll imports: a named one, so the name is what the A
+        // spelling has to carry, and opening it by the wide name finds
+        // the same object (ERROR_ALREADY_EXISTS on the second create).
+        let a = CreateEventExA(
+            core::ptr::null_mut(),
+            c"gala-pool-event".as_ptr().cast(),
+            CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET,
+            EVENT_ALL_ACCESS,
+        );
+        c.ok(!a.is_null(), GetLastError().into())?;
+        c.eq(WaitForSingleObject(a, 0).into(), 0)?;
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        let mut name = [0u16; 16];
+        for (slot, byte) in name.iter_mut().zip(b"gala-pool-event") {
+            *slot = u16::from(*byte);
+        }
+        let again = CreateEventExW(
+            core::ptr::null_mut(),
+            name.as_ptr(),
+            CREATE_EVENT_MANUAL_RESET,
+            EVENT_ALL_ACCESS,
+        );
+        c.ok(!again.is_null(), GetLastError().into())?;
+        c.eq(GetLastError().into(), ERROR_ALREADY_EXISTS.into())?;
+        // The same object: set through one, seen through the other.
+        ResetEvent(a);
+        c.eq(WaitForSingleObject(again, 0).into(), WAIT_TIMEOUT.into())?;
+        SetEvent(again);
+        c.eq(WaitForSingleObject(a, 0).into(), 0)?;
+        CloseHandle(again);
+        CloseHandle(a);
 
         let (a, b, d) = (temp("gala-pool-a.txt"), temp("gala-pool-b.txt"), temp("gala-pool-c.txt"));
         let link = temp("gala-pool-link.txt");

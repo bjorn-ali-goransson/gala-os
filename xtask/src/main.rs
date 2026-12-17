@@ -679,6 +679,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("layered_test", "kernel32.dll", "Windows/System32"),
     ("layered_test", "user32.dll", "Windows/System32"),
     ("layered_test", "gdi32.dll", "Windows/System32"),
+    ("windc_test", "ntdll.dll", "Windows/System32"),
+    ("windc_test", "kernel32.dll", "Windows/System32"),
+    ("windc_test", "user32.dll", "Windows/System32"),
+    ("windc_test", "gdi32.dll", "Windows/System32"),
     ("suspend_test", "ntdll.dll", "Windows/System32"),
     ("snapshot_machine", "ntdll.dll", "Windows/System32"),
     ("hotswap_machine", "ntdll.dll", "Windows/System32"),
@@ -3462,6 +3466,63 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("office_word", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("office_word", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("office_word", "user/office_install/uls_logging.regseed", "registry"),
+    // office_excel: the same rendering device, for Excel (ROADMAP OF,
+    // GPU G2). Excel asks for Direct3D 10.1 where Word asks for 11:
+    // gala's d3d10_1.dll answers it by creating a Direct3D 11 device,
+    // so Excel needs the same stack under it or its UI thread stops
+    // (measured: D3D11CreateDevice refused, then Office's own
+    // 0x010833c0 with no window shown).
+    (
+        "office_excel",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "Program Files/Microsoft Office/root/Office16",
+    ),
+    (
+        "office_excel",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "Program Files/Microsoft Office/root/Office16",
+    ),
+    ("office_excel", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
+    ("office_excel", "user/dxvk/dxvk.conf", "gala"),
+    (
+        "office_excel",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("office_excel", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("office_excel", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("office_excel", "user/mesa/lavapipe.regseed", "registry"),
+    ("office_excel", "vk_layer_gala.dll", "Windows/System32"),
+    ("office_excel", "usp10.dll", "Windows/System32"),
+    ("office_excel", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("office_excel", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("office_excel", "user/office_install/uls_logging.regseed", "registry"),
+    // office_powerpoint: the same again, for PowerPoint.
+    (
+        "office_powerpoint",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "Program Files/Microsoft Office/root/Office16",
+    ),
+    (
+        "office_powerpoint",
+        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "Program Files/Microsoft Office/root/Office16",
+    ),
+    ("office_powerpoint", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
+    ("office_powerpoint", "user/dxvk/dxvk.conf", "gala"),
+    (
+        "office_powerpoint",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("office_powerpoint", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("office_powerpoint", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("office_powerpoint", "user/mesa/lavapipe.regseed", "registry"),
+    ("office_powerpoint", "vk_layer_gala.dll", "Windows/System32"),
+    ("office_powerpoint", "usp10.dll", "Windows/System32"),
+    ("office_powerpoint", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
+    ("office_powerpoint", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
+    ("office_powerpoint", "user/office_install/uls_logging.regseed", "registry"),
     // office_install_gui: office_install's files (MODULE_SETS) and the
     // configuration that shows ODT's and Click-to-Run's windows.
     ("office_install_gui", "user/office_install/config_full.xml", "gala"),
@@ -4048,6 +4109,7 @@ const USER_PROGRAMS: &[&str] = &[
     "statedump_test",
     "winshot_test",
     "layered_test",
+    "windc_test",
     "snapshot_test",
     "hotswap_test",
     "clockcal_test",
@@ -4386,7 +4448,8 @@ const LINUX_MENU_MEMORY_MIB: u64 = 1536;
 /// download, after about 360 s of setup before it (run time, measured);
 /// twice that for a slower host.
 const OFFICE_INSTALL_TIMEOUT: Duration = Duration::from_secs(3600);
-/// `office_word`, `office_excel` (MANUAL): the app's start reads about a
+/// `office_word`, `office_excel`, `office_powerpoint` (MANUAL): the
+/// app's start reads about a
 /// hundred of Office's images (114 at start, 85 more through delay
 /// imports: ROADMAP OF) from the disk. A bound to replace with the
 /// measured time once an app draws.
@@ -4411,7 +4474,7 @@ fn scenario_timeout(name: &str) -> Duration {
         WPT_TIMEOUT
     } else if scenario_base(name).starts_with("office_install") {
         OFFICE_INSTALL_TIMEOUT
-    } else if name == "office_word" || name == "office_excel" {
+    } else if name == "office_word" || name == "office_excel" || name == "office_powerpoint" {
         OFFICE_APP_TIMEOUT
     } else if name == "linux_menu" {
         LINUX_MENU_TIMEOUT
@@ -7041,6 +7104,7 @@ const MANUAL: &[&str] = &[
     // copy of its disk: new_disk).
     "office_word",
     "office_excel",
+    "office_powerpoint",
 ];
 
 /// Whether scenario `name` runs only when named exactly (PENDING, MANUAL).
@@ -7071,6 +7135,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     // A framebuffer for Word's and Excel's windows (XTASK_SHOTS).
     "office_word",
     "office_excel",
+    "office_powerpoint",
     "chromium_window",
     "boot_config_edited",
     "handover_uefi",
@@ -7216,6 +7281,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("office_install_gui", "run: begin consolerun.exe", NetClient::Outbound),
     ("office_word", "run: begin consolerun.exe", NetClient::Outbound),
     ("office_excel", "run: begin consolerun.exe", NetClient::Outbound),
+    ("office_powerpoint", "run: begin consolerun.exe", NetClient::Outbound),
     // A card for GetAdaptersInfo to list (nothing connects).
     ("office_api_test", "run: begin office_api_test.exe", NetClient::Outbound),
     ("wow64_office_api_test", "run: begin wow64_office_api_test.exe", NetClient::Outbound),
@@ -9174,6 +9240,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // This is the shape Word's dialog has: a Direct2D frame drawn
         // into a texture, carried to a window by this one call, and a
         // thread idle in GetMessageW afterwards.
+        // windc_test keeps a window DC while the window it belongs to
+        // changes size and is then destroyed, which is what Office does
+        // and what gala's window DCs did not survive: the DC held the
+        // window's pixels as a raw pointer, so drawing through it after
+        // the window's buffer had been replaced wrote into memory that
+        // was no longer mapped (an access violation inside gala's own
+        // gdi32, in StretchBlt, is how Excel ended). It reads return
+        // values and the clip box rather than pixels off the screen, so
+        // the same checks pass on Windows with no desktop composing
+        // anything.
+        name: "windc_test",
+        cmdline: "qemu_exit run=windc_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["windc_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         name: "layered_test",
         cmdline: "qemu_exit run=layered_test.exe",
         exit_status: XTASK_DUMPS,
@@ -10090,6 +10172,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "serial_test: ok",
             "exited with status 0x00000000",
             "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
+        ],
+    },
+    Scenario {
+        // SER step 3: serial_test through a USB serial adapter, QEMU's
+        // usb-serial (an FTDI FT232) on an xHCI controller, whose
+        // chardev is xtask's serial peer (USB_SERIAL_SCENARIOS): the
+        // adapter is COM3 (\Device\USBSER000), talked to both ways, then
+        // unplugged under the open handle and plugged in again through
+        // QEMU's monitor (USB_SERIAL_STEPS), and talked to again.
+        name: "usb_serial",
+        cmdline: "qemu_exit events=usb,serial run=serial_test.exe args=COM3%20hotplug",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: serial: FTDI on port",
+            "serial: \\Device\\USBSER000 (COM3): FTDI",
+            "serial_test: info SERIALCOMM \\Device\\USBSER000 = COM3",
+            "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: unplugging COM3",
+            "device unplugged",
+            "serial: COM3: the device is gone",
+            "serial_test: info after the unplug ClearCommError fails with 22",
+            "serial_test: COM3 gone; plugging it back",
+            "device plugged in",
+            "serial: \\Device\\USBSER000 (COM3): FTDI",
+            "serial_test: info answer GALA SERIAL AGAIN\\x0a",
+            "serial_test: ok",
+            "exited with status 0x00000000",
+            "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
+            "xtask: serial peer: received \"gala serial again\\n\", answered \"GALA SERIAL AGAIN\\n\"",
         ],
     },
     Scenario {
@@ -15363,7 +15474,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // The ledger's exclusion filter (`ledger_except=`): a gap whose
         // name holds one of the texts is not recorded at all, so the
         // tables' slots go to the rest. The program above fills the
-        // 2048 entries (512 fixed and 1536 the heap gives) with 2100
+        // 4096 entries (512 fixed and 3584 the heap gives) with 4200
         // gaps under one name and reports one more afterwards, which
         // full tables drop (`ledger_test`
         // expects the `?full` line that says so); with that one name
@@ -15385,11 +15496,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
              no slot of the table and no hit",
             "ledger_test: ok",
             "exited with status 0x00000000",
-            // The gap after the 2100, which only freed tables record.
+            // The gap after the 4200, which only freed tables record.
             r#"ledger: {"service":"ledger_test.exe!after","what":"other","detail":0,"hits":1,"#,
             // What each text kept out, the one that kept out nothing
             // included.
-            r#"ledger: {"service":"?except","what":"LEDGER_TEST.EXE!FILL","detail":0,"hits":2100,"#,
+            r#"ledger: {"service":"?except","what":"LEDGER_TEST.EXE!FILL","detail":0,"hits":4200,"#,
             r#"ledger: {"service":"?except","what":"no_such_gap","detail":0,"hits":0,"#,
             // The two gaps this program asks of Windows as well are
             // recorded as ever: the filter kept out the name it was
@@ -16696,14 +16807,67 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // OFFICE_EXCEL_SCREEN for its window, as office_word.
         name: "office_excel",
         cmdline: "qemu_exit persist as=system hook=window/excel:12=shot+2 \
-                  run=consolerun.exe \
-                  args=%22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
+                  run=regset.exe,consolerun.exe \
+                  args=HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  ShownFirstRunOptin%20dword:1%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Excel\\Options%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20RoamingNotificationState%20dword:2%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0,\
+                  %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   EXCEL.EXE%22%20%22C:\\Program%20Files\\Microsoft%20Office\\root\\vfs\\\
                   Windows\\SHELLNEW\\EXCEL12.XLSX%22 \
-                  dump=C:/Users/Public,C:/Windows/Temp",
+                  dump=C:/Users/Public,C:/Windows/Temp,\
+                  C:/Users/gala/AppData/Local/Temp,\
+                  C:/gala/reports",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            // The marks a machine someone has run Excel on carries:
+            // the shared ones Word's scenario sets, Excel's own
+            // first-run mark in its Options key, and the answer to the
+            // privacy notice. Without them Office puts its wizard up,
+            // which no scenario can answer (office_word).
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Excel\Options\FirstRun = dword:0"#,
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\Privacy\SettingsStore\Anonymous\RoamingNotificationState = dword:2"#,
             "consolerun: started pid ",
+            "hook: armed: window shown -> screendump",
+            "xtask: screen ok",
+            "consolerun.exe (pid 12) exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // OF (manual): PowerPoint on the same install, opening the
+        // blank presentation the install put in its shell-new folder
+        // (what Explorer's "New > Microsoft PowerPoint Presentation"
+        // copies), as office_word and office_excel. PowerPoint has no
+        // first-run mark of its own on a machine that has run it, so
+        // the scenario sets the shared ones alone.
+        name: "office_powerpoint",
+        cmdline: "qemu_exit persist as=system hook=window/powerpnt:12=shot+2 \
+                  run=regset.exe,consolerun.exe \
+                  args=HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  ShownFirstRunOptin%20dword:1%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\General%20\
+                  FirstRun%20dword:0%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20RoamingNotificationState%20dword:2%20\
+                  HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
+                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0,\
+                  %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
+                  POWERPNT.EXE%22%20%22C:\\Program%20Files\\Microsoft%20Office\\root\\\
+                  vfs\\Windows\\SHELLNEW\\POWERPOINT.PPTX%22 \
+                  dump=C:/Users/Public,C:/Windows/Temp,\
+                  C:/Users/gala/AppData/Local/Temp,\
+                  C:/gala/reports",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\Privacy\SettingsStore\Anonymous\RoamingNotificationState = dword:2"#,
+            "consolerun: started pid ",
+            "hook: armed: window shown -> screendump",
             "xtask: screen ok",
             "consolerun.exe (pid 12) exited with status 0x00000000",
         ],
@@ -18476,6 +18640,7 @@ fn events_flag() -> String {
 const MODULE_SETS: &[(&str, &str)] = &[
     ("netprofm_dhcp", "netprofm_test"),
     ("usb_dhcp_link", "dhcp_link_test"),
+    ("usb_serial", "serial_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
     ("onecpu_lx_unix_wait", "lx_unix"),
@@ -18488,7 +18653,12 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("office_word", "office_install"),
     ("office_word", "office_word"),
     ("office_excel", "office_install"),
-    ("office_install_gui", "office_install_gui"),
+    ("office_powerpoint", "office_install"),
+    // Excel ships its own set as well as the install's. Without this
+    // line it shipped the install's files alone, so the rendering
+    // device beside EXCEL.EXE never reached the image and Excel
+    // stopped where it creates its Direct3D device.
+    ("office_excel", "office_excel"),
     ("events_process", "process_test"),
     ("events_ipc", "pipe_test"),
     ("events_pid", "process_test"),
@@ -18749,6 +18919,7 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "office_install_local",
     "office_word",
     "office_excel",
+    "office_powerpoint",
 ];
 
 /// A scenario's kernel command line as its image has it.
@@ -19061,9 +19232,16 @@ fn machine_of(name: &str) -> u8 {
 /// a card unplugged). A shared VM is set up as its group's, so such a
 /// scenario would find no card of its own, or act on another program's.
 fn own_devices(name: &str) -> bool {
-    [CARD_SCENARIOS, USB_NET_SCENARIOS, DHCP_SCENARIOS, TWO_NIC_SCENARIOS, SERIAL_SCENARIOS]
-        .iter()
-        .any(|list| list.contains(&name))
+    [
+        CARD_SCENARIOS,
+        USB_NET_SCENARIOS,
+        DHCP_SCENARIOS,
+        TWO_NIC_SCENARIOS,
+        SERIAL_SCENARIOS,
+        USB_SERIAL_SCENARIOS,
+    ]
+    .iter()
+    .any(|list| list.contains(&name))
         || LINK_STEPS.iter().any(|(n, _)| *n == name)
 }
 
@@ -19788,6 +19966,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_net", "needs xHCI and a USB network adapter"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
+    ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
     ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
     ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
     ("gala_cli", "needs a screen (shasha) and child processes"),
@@ -21238,7 +21417,9 @@ fn run_vm_once(
     // COM2 on xtask's serial peer (SERIAL_SCENARIOS), listening before
     // QEMU starts: QEMU connects to it as it starts.
     let serial_peer = if SERIAL_SCENARIOS.contains(&iso_scenario(iso)) {
-        Some(SerialPeer::start(&mut cmd)?)
+        Some(SerialPeer::start(&mut cmd, PeerOn::Com2)?)
+    } else if USB_SERIAL_SCENARIOS.contains(&iso_scenario(iso)) {
+        Some(SerialPeer::start(&mut cmd, PeerOn::UsbSerial)?)
     } else {
         None
     };
@@ -24679,6 +24860,21 @@ const OFFICE_WORD_SCREEN: ScreenCheck = ScreenCheck {
 /// Read-Only - Excel" where the file cannot be written (measured on
 /// Windows), so the marker ends with the name; the worksheet's cells are
 /// the flat white.
+/// PowerPoint's window on the blank presentation: the slide area is
+/// not white all over (its slide sits on a darker workspace), so the
+/// check is the taskbar pill its window puts up, as office_excel's.
+const OFFICE_POWERPOINT_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: shown window 'POWERPOINT.PPTX",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[PixelCheck::AnyIn(320, 784, 640, 12, 0x005fb8)],
+        },
+        ScreenStep { after: "", input: &["sendkey alt-f4"], pixels: &[] },
+    ],
+};
+
 const OFFICE_EXCEL_SCREEN: ScreenCheck = ScreenCheck {
     marker: "desktop: shown window 'EXCEL12.XLSX",
     steps: &[
@@ -24852,6 +25048,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ),
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
+    ("office_powerpoint", OFFICE_POWERPOINT_SCREEN),
     ("start_menu", START_MENU_SCREEN),
     // UAC's consent prompt (kernel/src/nt/desktop/consent.rs): the
     // dialog (456 x 262) in the middle of the 1280 x 800 screen, at
@@ -26548,6 +26745,7 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("usb_dhcp_link", DHCP_LINK_STEPS),
     ("static_link_test", STATIC_LINK_STEPS),
     ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
+    ("usb_serial", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
 ];
 
@@ -26594,6 +26792,35 @@ fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
 /// (`SerialPeer`).
 const SERIAL_SCENARIOS: &[&str] = &["serial_test"];
 
+/// Scenarios whose machine has a USB serial adapter, QEMU's usb-serial
+/// (an FTDI FT232: `USB_SERIAL_DEVICE`) on its own xHCI controller,
+/// whose chardev is xtask's serial peer (`SerialPeer`).
+const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial"];
+
+/// The adapter of USB_SERIAL_SCENARIOS on the peer's chardev: device
+/// `ser0` (`USB_SERIAL_STEPS` unplugs it and plugs it in again).
+const USB_SERIAL_DEVICE: &str = "usb-serial,id=ser0,chardev=gala_usbser,bus=xhci.0";
+
+/// user/serial_test's `hotplug` steps on `usb_serial`: the adapter
+/// unplugged under the open handle, then plugged in again on the same
+/// chardev (the peer's connection stays).
+const USB_SERIAL_STEPS: &[(&str, &str)] = &[
+    ("serial_test: unplugging COM3", "device_del ser0"),
+    (
+        "serial_test: COM3 gone; plugging it back",
+        "device_add usb-serial,id=ser0,chardev=gala_usbser,bus=xhci.0",
+    ),
+];
+
+/// Where the serial peer's end is on the machine.
+#[derive(Clone, Copy)]
+enum PeerOn {
+    /// QEMU's second `-serial`: COM2, a 16550 at 0x2f8.
+    Com2,
+    /// QEMU's usb-serial on an xHCI controller (`USB_SERIAL_DEVICE`).
+    UsbSerial,
+}
+
 /// COM2's far end for SERIAL_SCENARIOS: a socket xtask listens on and
 /// QEMU's chardev connects to, answering each line it receives (up to
 /// its `\n`) with the same line in upper case, so the guest's read of
@@ -26609,14 +26836,21 @@ impl SerialPeer {
     /// Listens on a port of the host's (the listener holds it, so no
     /// other process can take it before QEMU connects) and gives QEMU
     /// its second serial port on it.
-    fn start(cmd: &mut Command) -> Result<SerialPeer> {
+    fn start(cmd: &mut Command, on: PeerOn) -> Result<SerialPeer> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
             .map_err(|e| format!("serial peer: cannot listen: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        cmd.arg("-chardev")
-            .arg(format!("socket,id=gala_com2,host=127.0.0.1,port={port}"))
-            .args(["-serial", "chardev:gala_com2"]);
+        match on {
+            PeerOn::Com2 => cmd
+                .arg("-chardev")
+                .arg(format!("socket,id=gala_com2,host=127.0.0.1,port={port}"))
+                .args(["-serial", "chardev:gala_com2"]),
+            PeerOn::UsbSerial => cmd
+                .arg("-chardev")
+                .arg(format!("socket,id=gala_usbser,host=127.0.0.1,port={port}"))
+                .args(["-device", "qemu-xhci,id=xhci", "-device", USB_SERIAL_DEVICE]),
+        };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = stop.clone();
         let thread = thread::spawn(move || serial_peer(&listener, &flag));
@@ -26640,7 +26874,8 @@ fn serial_peer(listener: &std::net::TcpListener, stop: &std::sync::atomic::Atomi
             Ok((stream, _)) => break stream,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if stop.load(Ordering::Acquire) {
-                    return "xtask: serial peer: QEMU never connected to COM2's socket\n".into();
+                    return "xtask: serial peer: QEMU never connected to the peer's socket\n"
+                        .into();
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -27165,6 +27400,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         // office_word's disk: a copy of office_install_local's, the
         // install Word starts on (`new_disk`, INSTALL_DISK).
         name: "office_word",
+        size: 16 << 30,
+        host_mib: Some(8 << 10),
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // office_powerpoint's disk: the same copy, for PowerPoint.
+        name: "office_powerpoint",
         size: 16 << 30,
         host_mib: Some(8 << 10),
         setup: |_| {},
@@ -28540,8 +28785,11 @@ fn disk_test_check(image: &[u8]) -> Result {
 /// Scenarios that boot on a copy of another scenario's kept disk image:
 /// Word and Excel on the install office_install_local made (an hour's
 /// work no run of theirs may spoil, so each gets its own copy).
-const INSTALL_DISK: &[(&str, &str)] =
-    &[("office_word", "office_install_local"), ("office_excel", "office_install_local")];
+const INSTALL_DISK: &[(&str, &str)] = &[
+    ("office_word", "office_install_local"),
+    ("office_excel", "office_install_local"),
+    ("office_powerpoint", "office_install_local"),
+];
 
 fn reuse_disk() -> bool {
     env::var_os("XTASK_REUSE_DISK").is_some_and(|v| v == "1")

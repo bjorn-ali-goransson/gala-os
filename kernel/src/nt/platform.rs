@@ -20,6 +20,7 @@
 #[cfg(all(target_arch = "aarch64", metal))]
 pub use crate::arch::cpu::id_isar;
 pub use crate::arch::x64_frames::DebugRegs;
+use crate::usb::serial::{Failure, Info, Line, Received};
 use core::sync::atomic::AtomicU64;
 
 pub use crate::arch::interrupts::{FaultAccess, IP_NAME, SP_NAME, TrapFrame, TrapKind};
@@ -387,8 +388,10 @@ pub trait Firmware {
 }
 
 /// The machine's serial ports beyond the kernel's log (nt::serial): each
-/// a 16550's eight registers. None by default (gala-um, the browser);
-/// the kernel's are x86-64's legacy ports (`arch::uart`).
+/// a 16550's eight registers, and the USB serial adapters (CDC-ACM, FTDI:
+/// `usb::serial`'s types, the requests `usb` turns into each adapter's).
+/// None by default (gala-um, the browser); the kernel's are x86-64's
+/// legacy ports (`arch::uart`) and its xHCI controller's adapters.
 pub trait SerialPorts {
     /// How many ports there may be (each is probed).
     fn uart_count() -> usize {
@@ -408,6 +411,43 @@ pub trait SerialPorts {
     }
     /// Writes register `reg` (0-7) of port `index`.
     fn uart_write(_index: usize, _reg: u8, _value: u8) {}
+    /// Whether USB serial adapters may come (a USB controller is in use):
+    /// the ports are then followed as they come and go.
+    fn usb_serial_offered() -> bool {
+        false
+    }
+    /// Bumped each time a USB serial adapter comes or goes.
+    fn usb_serial_generation() -> u32 {
+        0
+    }
+    /// The USB serial adapters in use, into `out`; how many.
+    fn usb_serial_ports(_out: &mut [Info]) -> usize {
+        0
+    }
+    /// What adapter `id` received, into `out`, with its lines and errors.
+    fn usb_serial_receive(_id: u32, _out: &mut [u8]) -> Result<Received, Failure> {
+        Err(Failure::Gone)
+    }
+    /// Sends what of `data` adapter `id` takes now; how many bytes.
+    fn usb_serial_send(_id: u32, _data: &[u8]) -> Result<usize, Failure> {
+        Err(Failure::Gone)
+    }
+    /// Whether adapter `id` has taken everything it was sent.
+    fn usb_serial_tx_idle(_id: u32) -> Result<bool, Failure> {
+        Err(Failure::Gone)
+    }
+    /// Sets adapter `id`'s line.
+    fn usb_serial_line(_id: u32, _line: &Line) -> Result<(), Failure> {
+        Err(Failure::Gone)
+    }
+    /// Sets adapter `id`'s DTR and RTS.
+    fn usb_serial_modem(_id: u32, _dtr: bool, _rts: bool) -> Result<(), Failure> {
+        Err(Failure::Gone)
+    }
+    /// Purges adapter `id`: what it received, what it holds to send.
+    fn usb_serial_purge(_id: u32, _rx: bool, _tx: bool) -> Result<(), Failure> {
+        Err(Failure::Gone)
+    }
 }
 
 /// HTTP the host carries (nt::hosthttp): the browser's fetch. Not
@@ -795,6 +835,42 @@ pub fn uart_read(index: usize, reg: u8) -> u8 {
 #[inline]
 pub fn uart_write(index: usize, reg: u8, value: u8) {
     <P as SerialPorts>::uart_write(index, reg, value)
+}
+#[inline]
+pub fn usb_serial_offered() -> bool {
+    <P as SerialPorts>::usb_serial_offered()
+}
+#[inline]
+pub fn usb_serial_generation() -> u32 {
+    <P as SerialPorts>::usb_serial_generation()
+}
+#[inline]
+pub fn usb_serial_ports(out: &mut [Info]) -> usize {
+    <P as SerialPorts>::usb_serial_ports(out)
+}
+#[inline]
+pub fn usb_serial_receive(id: u32, out: &mut [u8]) -> Result<Received, Failure> {
+    <P as SerialPorts>::usb_serial_receive(id, out)
+}
+#[inline]
+pub fn usb_serial_send(id: u32, data: &[u8]) -> Result<usize, Failure> {
+    <P as SerialPorts>::usb_serial_send(id, data)
+}
+#[inline]
+pub fn usb_serial_tx_idle(id: u32) -> Result<bool, Failure> {
+    <P as SerialPorts>::usb_serial_tx_idle(id)
+}
+#[inline]
+pub fn usb_serial_line(id: u32, line: &Line) -> Result<(), Failure> {
+    <P as SerialPorts>::usb_serial_line(id, line)
+}
+#[inline]
+pub fn usb_serial_modem(id: u32, dtr: bool, rts: bool) -> Result<(), Failure> {
+    <P as SerialPorts>::usb_serial_modem(id, dtr, rts)
+}
+#[inline]
+pub fn usb_serial_purge(id: u32, rx: bool, tx: bool) -> Result<(), Failure> {
+    <P as SerialPorts>::usb_serial_purge(id, rx, tx)
 }
 
 #[inline]

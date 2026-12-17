@@ -1,7 +1,10 @@
 //! Compound files (MS-CFB), read-only: StgOpenStorage and
-//! StgIsStorageFile over a file on disk, with the IStorage, IStream and
+//! StgIsStorageFile over a file on disk, StgOpenStorageOnILockBytes
+//! over the bytes a program hands in, with the IStorage, IStream and
 //! IEnumSTATSTG objects they hand out. Office's Mso20win32client
-//! delay-loads StgOpenStorage and WWLIB calls it on start-up.
+//! delay-loads StgOpenStorage and WWLIB calls it on start-up; MSO.DLL
+//! delay-loads StgOpenStorageOnILockBytes, and Excel stopped on it
+//! with its window already up.
 //!
 //! The format: 512-byte sectors (4096 in version 4), a FAT of sector
 //! chains reached through the DIFAT, 128-byte directory entries in a
@@ -192,6 +195,138 @@ fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(v)
 }
 
+/// Where a document's bytes come from: a file this opened, or the
+/// ILockBytes a program handed to StgOpenStorageOnILockBytes. The
+/// document holds a reference to the lock bytes for as long as it
+/// lives, as it holds the file open.
+#[derive(Clone, Copy)]
+pub(crate) struct Source {
+    /// The file, or 0 when the bytes come from `lock`.
+    file: usize,
+    /// The ILockBytes, or NULL when the bytes come from `file`.
+    lock: *mut c_void,
+}
+
+/// ILockBytes::ReadAt, the fourth slot of its table (IUnknown's three
+/// come first), as objidl.h declares it.
+type ReadAtFn = unsafe extern "system" fn(*mut c_void, u64, *mut c_void, u32, *mut u32) -> HResult;
+/// IUnknown::AddRef and ::Release, the second and third slots.
+type RefFn = unsafe extern "system" fn(*mut c_void) -> u32;
+/// ILockBytes::Stat, its last slot.
+type StatFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> HResult;
+
+impl Source {
+    pub(crate) fn file(file: usize) -> Self {
+        Source { file, lock: core::ptr::null_mut() }
+    }
+
+    /// Takes a reference to `lock` for the document that will hold it.
+    pub(crate) fn lock_bytes(lock: *mut c_void) -> Self {
+        // SAFETY: a COM object of the caller's; slot 1 is AddRef.
+        unsafe {
+            let vtable = *lock.cast::<*const *const c_void>();
+            let add_ref: RefFn = core::mem::transmute(*vtable.add(1));
+            add_ref(lock);
+        }
+        Source { file: 0, lock }
+    }
+
+    /// Reads `len` bytes at `offset` into `buf`; false on a short read
+    /// or any failure (a truncated or corrupt document). An ILockBytes
+    /// that answers S_FALSE has read less than was asked for, which is
+    /// as short a read as a file's.
+    fn read_at(self, offset: i64, buf: *mut u8, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        if self.lock.is_null() {
+            return read_at(self.file, offset, buf, len);
+        }
+        if offset < 0 {
+            return false;
+        }
+        // SAFETY: the caller's object and a buffer of `len` bytes; slot
+        // 3 is ReadAt, which takes the offset by value.
+        unsafe {
+            let vtable = *self.lock.cast::<*const *const c_void>();
+            let read: ReadAtFn = core::mem::transmute(*vtable.add(3));
+            let mut at = 0usize;
+            while at < len {
+                let mut done = 0u32;
+                let want = (len - at).min(u32::MAX as usize) as u32;
+                let hr = read(
+                    self.lock,
+                    (offset as u64).saturating_add(at as u64),
+                    buf.add(at).cast(),
+                    want,
+                    &mut done,
+                );
+                if hr != S_OK && hr != S_FALSE {
+                    return false;
+                }
+                if done == 0 {
+                    return false;
+                }
+                at += done as usize;
+            }
+        }
+        true
+    }
+
+    /// The bytes there are, and the document's three times (written,
+    /// created, read), from the file or from ILockBytes::Stat -- which
+    /// is asked with STATFLAG_NONAME, so that it allocates no name.
+    fn size_and_times(self) -> Option<(i64, [u64; 3])> {
+        let mut times = [0u64; 3];
+        if self.lock.is_null() {
+            let mut size = 0i64;
+            // SAFETY: a handle this opened.
+            if unsafe { GetFileSizeEx(self.file, &mut size) } == 0 {
+                return None;
+            }
+            // SAFETY: as above; creation, access and write times.
+            unsafe { GetFileTime(self.file, &mut times[1], &mut times[2], &mut times[0]) };
+            return Some((size, times));
+        }
+        // STATSTG as objidl.h lays it out: the size 16 bytes in, the
+        // written, created and read times after it.
+        let mut stat = [0u8; 80];
+        // SAFETY: the caller's object; slot 9 is Stat, and
+        // STATFLAG_NONAME (1) leaves pwcsName alone.
+        let hr = unsafe {
+            let vtable = *self.lock.cast::<*const *const c_void>();
+            let stat_fn: StatFn = core::mem::transmute(*vtable.add(9));
+            stat_fn(self.lock, stat.as_mut_ptr().cast(), 1)
+        };
+        if hr != S_OK {
+            return None;
+        }
+        let size = le64(&stat, 16);
+        times[0] = le64(&stat, 24);
+        times[1] = le64(&stat, 32);
+        times[2] = le64(&stat, 40);
+        Some((size.min(i64::MAX as u64) as i64, times))
+    }
+
+    /// Lets the bytes go: the file closed, or the reference dropped.
+    fn close(self) {
+        if self.lock.is_null() {
+            if self.file != 0 {
+                // SAFETY: a handle this opened.
+                unsafe { CloseHandle(self.file) };
+            }
+            return;
+        }
+        // SAFETY: a reference this took in `lock_bytes`; slot 2 is
+        // Release.
+        unsafe {
+            let vtable = *self.lock.cast::<*const *const c_void>();
+            let release: RefFn = core::mem::transmute(*vtable.add(2));
+            release(self.lock);
+        }
+    }
+}
+
 /// Reads `len` bytes at `offset` into `buf`; false on a short read or
 /// any failure (a truncated or corrupt file).
 fn read_at(file: usize, offset: i64, buf: *mut u8, len: usize) -> bool {
@@ -303,7 +438,8 @@ fn entry_size(e: &[u8; ENTRY], sector: u32) -> u64 {
 #[repr(C)]
 struct Doc {
     refs: AtomicU32,
-    file: usize,
+    /// Where its bytes come from.
+    src: Source,
     mode: u32,
     /// The file's full path, for the root storage's Stat.
     path: *mut u16,
@@ -375,7 +511,7 @@ impl Doc {
             let n = (len - done).min(self.sector as usize - within);
             // SAFETY: a buffer of `len` bytes, filled from `done`.
             let at = unsafe { buf.add(done) };
-            if !read_at(self.file, self.sector_offset(sector) + within as i64, at, n) {
+            if !self.src.read_at(self.sector_offset(sector) + within as i64, at, n) {
                 return false;
             }
             done += n;
@@ -552,7 +688,7 @@ fn doc_release(doc: *mut Doc) {
         if (*doc).refs.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
-        CloseHandle((*doc).file);
+        (*doc).src.close();
         free((*doc).path.cast());
         free((*doc).fat.cast());
         free((*doc).mini_fat.cast());
@@ -655,7 +791,7 @@ fn child_mode(mode: u32) -> HResult {
 
 /// Reads the allocation table the header's DIFAT names; None when the
 /// file's own numbers do not hold together.
-fn read_fat(file: usize, head: &[u8; 512], sector: u32, sectors: u64) -> Option<(*mut u32, usize)> {
+fn read_fat(src: Source, head: &[u8; 512], sector: u32, sectors: u64) -> Option<(*mut u32, usize)> {
     let per = sector as usize / 4;
     let count = le32(head, 0x2c) as usize;
     if count == 0 || count as u64 > sectors + 2 {
@@ -682,7 +818,7 @@ fn read_fat(file: usize, head: &[u8; 512], sector: u32, sectors: u64) -> Option<
                     return None;
                 }
                 let at = (i64::from(difat_sector) + 1) * i64::from(sector);
-                if !read_at(file, at, difat.as_mut_ptr(), sector as usize) {
+                if !src.read_at(at, difat.as_mut_ptr(), sector as usize) {
                     free(fat.cast());
                     return None;
                 }
@@ -697,7 +833,7 @@ fn read_fat(file: usize, head: &[u8; 512], sector: u32, sectors: u64) -> Option<
             return None;
         }
         let at = (i64::from(which) + 1) * i64::from(sector);
-        if !read_at(file, at, raw.as_mut_ptr(), sector as usize) {
+        if !src.read_at(at, raw.as_mut_ptr(), sector as usize) {
             free(fat.cast());
             return None;
         }
@@ -711,7 +847,7 @@ fn read_fat(file: usize, head: &[u8; 512], sector: u32, sectors: u64) -> Option<
 
 /// Reads the mini FAT, whose sectors are a chain in the FAT.
 fn read_mini_fat(
-    file: usize,
+    src: Source,
     head: &[u8; 512],
     sector: u32,
     fat: *mut u32,
@@ -738,7 +874,7 @@ fn read_mini_fat(
             return None;
         }
         let at = (i64::from(which) + 1) * i64::from(sector);
-        if !read_at(file, at, raw.as_mut_ptr(), sector as usize) {
+        if !src.read_at(at, raw.as_mut_ptr(), sector as usize) {
             free(mini.cast());
             return None;
         }
@@ -768,45 +904,6 @@ fn open_doc(name: *const u16, mode: u32) -> Result<*mut Doc, HResult> {
         // SAFETY: a plain call.
         return Err(from_win32(unsafe { GetLastError() }));
     }
-    let close = |file: usize, err: HResult| -> Result<*mut Doc, HResult> {
-        // SAFETY: the handle just opened.
-        unsafe { CloseHandle(file) };
-        Err(err)
-    };
-    let mut head = [0u8; 512];
-    if !read_at(file, 0, head.as_mut_ptr(), 512) {
-        // Too short for a header: not a compound file.
-        return close(file, STG_E_FILEALREADYEXISTS);
-    }
-    if head[..8] != SIGNATURE || le16(&head, 0x1c) != 0xfffe {
-        return close(file, STG_E_FILEALREADYEXISTS);
-    }
-    let shift = le16(&head, 0x1e);
-    if (shift != 9 && shift != 12) || le16(&head, 0x20) != 6 {
-        return close(file, STG_E_FILEALREADYEXISTS);
-    }
-    let sector = 1u32 << shift;
-    let mut size = 0i64;
-    // SAFETY: the handle just opened.
-    if unsafe { GetFileSizeEx(file, &mut size) } == 0 {
-        // SAFETY: a plain call.
-        let err = unsafe { GetLastError() };
-        return close(file, from_win32(err));
-    }
-    let sectors = size.max(0) as u64 / u64::from(sector);
-    let Some((fat, fat_len)) = read_fat(file, &head, sector, sectors) else {
-        missing(b"ole32.dll!StgOpenStorage(corrupt allocation table)", u64::from(mode));
-        return close(file, STG_E_DOCFILECORRUPT);
-    };
-    let mini = read_mini_fat(file, &head, sector, fat, fat_len, sectors);
-    let Some((mini_fat, mini_fat_len)) = mini else {
-        free(fat.cast());
-        missing(b"ole32.dll!StgOpenStorage(corrupt mini allocation table)", u64::from(mode));
-        return close(file, STG_E_DOCFILECORRUPT);
-    };
-    let mut times = [0u64; 3];
-    // SAFETY: the handle just opened; the file's three times.
-    unsafe { GetFileTime(file, &mut times[1], &mut times[2], &mut times[0]) };
     // The name Stat gives is the file's full path, whatever name the
     // caller opened it by.
     // SAFETY: the caller's name; the length asked for first.
@@ -820,18 +917,67 @@ fn open_doc(name: *const u16, mode: u32) -> Result<*mut Doc, HResult> {
             (p, got as usize)
         }
     };
+    match open_source(Source::file(file), mode, path, path_len) {
+        Ok(doc) => Ok(doc),
+        Err(e) => {
+            free(path.cast());
+            Err(e)
+        }
+    }
+}
+
+/// The document `src` holds, whatever the bytes came from: the header
+/// read and checked, the allocation tables read once, the root entry
+/// found. `path` is the name Stat gives and is this document's to free;
+/// a document opened over an ILockBytes has none.
+fn open_source(
+    src: Source,
+    mode: u32,
+    path: *mut u16,
+    path_len: usize,
+) -> Result<*mut Doc, HResult> {
+    let close = |src: Source, err: HResult| -> Result<*mut Doc, HResult> {
+        src.close();
+        Err(err)
+    };
+    let mut head = [0u8; 512];
+    if !src.read_at(0, head.as_mut_ptr(), 512) {
+        // Too short for a header: not a compound file.
+        return close(src, STG_E_FILEALREADYEXISTS);
+    }
+    if head[..8] != SIGNATURE || le16(&head, 0x1c) != 0xfffe {
+        return close(src, STG_E_FILEALREADYEXISTS);
+    }
+    let shift = le16(&head, 0x1e);
+    if (shift != 9 && shift != 12) || le16(&head, 0x20) != 6 {
+        return close(src, STG_E_FILEALREADYEXISTS);
+    }
+    let sector = 1u32 << shift;
+    let Some((size, times)) = src.size_and_times() else {
+        return close(src, STG_E_DOCFILECORRUPT);
+    };
+    let sectors = size.max(0) as u64 / u64::from(sector);
+    let Some((fat, fat_len)) = read_fat(src, &head, sector, sectors) else {
+        missing(b"ole32.dll!StgOpenStorage(corrupt allocation table)", u64::from(mode));
+        return close(src, STG_E_DOCFILECORRUPT);
+    };
+    let mini = read_mini_fat(src, &head, sector, fat, fat_len, sectors);
+    let Some((mini_fat, mini_fat_len)) = mini else {
+        free(fat.cast());
+        missing(b"ole32.dll!StgOpenStorage(corrupt mini allocation table)", u64::from(mode));
+        return close(src, STG_E_DOCFILECORRUPT);
+    };
     let doc = alloc(core::mem::size_of::<Doc>()).cast::<Doc>();
     if doc.is_null() {
-        free(path.cast());
         free(fat.cast());
         free(mini_fat.cast());
-        return close(file, E_OUTOFMEMORY);
+        return close(src, E_OUTOFMEMORY);
     }
     // SAFETY: fresh memory of the document's size.
     unsafe {
         doc.write(Doc {
             refs: AtomicU32::new(1),
-            file,
+            src,
             mode,
             path,
             path_len,
@@ -1229,6 +1375,10 @@ extern "system" fn stg_stat(this: *mut Storage, out: *mut u8, flag: u32) -> HRes
     unsafe {
         let s = &*this;
         let name = if flag & STATFLAG_NONAME != 0 {
+            core::ptr::null_mut()
+        } else if s.root && (*s.doc).path.is_null() {
+            // A document opened over an ILockBytes has no file to name,
+            // and Windows' Stat gives none either.
             core::ptr::null_mut()
         } else if s.root {
             task_name(core::slice::from_raw_parts((*s.doc).path, (*s.doc).path_len))
@@ -1847,6 +1997,17 @@ pub extern "system" fn StgOpenStorage(
         Ok(doc) => doc,
         Err(err) => return err,
     };
+    let hr = hand_out_root(doc, mode, out);
+    if hr == S_OK {
+        reached(b"ole32.dll!StgOpenStorage(opened)", u64::from(mode));
+    }
+    hr
+}
+
+/// Hands out `doc`'s root storage through `out`, and lets go of the
+/// reference the document was opened with: the storage took it over,
+/// having counted one of its own.
+fn hand_out_root(doc: *mut Doc, mode: u32, out: *mut *mut c_void) -> HResult {
     // SAFETY: the document just opened; the root entry's children are
     // the storage's.
     let root = unsafe { (*doc).entry(0) };
@@ -1863,13 +2024,79 @@ pub extern "system" fn StgOpenStorage(
         mode,
         true,
     );
-    // The document started with one reference, which the storage took
-    // over; new_storage counted its own.
     doc_release(doc);
     if p.is_null() {
         return E_OUTOFMEMORY;
     }
     put(out, p.cast());
-    reached(b"ole32.dll!StgOpenStorage(opened)", u64::from(mode));
     S_OK
+}
+
+/// StgOpenStorageOnILockBytes: the same compound file, read through the
+/// caller's ILockBytes rather than from a file of its own. Office's
+/// MSO.DLL delay-loads it.
+///
+/// What `stg_test` measures on Windows 11 and this builds: the mode is
+/// checked as StgOpenStorage checks it (STGM_READ without a share mode
+/// is STG_E_INVALIDFLAG), a non-zero `reserved` is
+/// STG_E_INVALIDPARAMETER and a NULL ILockBytes STG_E_INVALIDPOINTER --
+/// an exclusion list STG_E_ACCESSDENIED -- and *every* one of those
+/// refusals writes NULL through the caller's out pointer and reads no
+/// byte, where StgOpenStorage leaves the pointer alone for a non-zero
+/// `reserved`. On the way in the bytes are read
+/// through ReadAt and measured through ILockBytes::Stat, which Windows
+/// asks with STATFLAG_NONAME; the storage takes its own references and
+/// gives them all back with its last release. The root storage's Stat
+/// has no name (pwcsName NULL), there being no file to name, size 0 and
+/// the mode it was opened with, and its times are the ones
+/// ILockBytes::Stat gave. A read-only storage writes none of the
+/// caller's bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn StgOpenStorageOnILockBytes(
+    lock: *mut c_void,
+    priority: *mut c_void,
+    mode: u32,
+    exclude: *mut *mut u16,
+    reserved: u32,
+    out: *mut *mut c_void,
+) -> HResult {
+    if out.is_null() {
+        return STG_E_INVALIDPOINTER;
+    }
+    // Every refusal writes NULL through the caller's pointer, the
+    // `reserved` one that StgOpenStorage leaves alone included, so the
+    // write comes before them all.
+    put(out, core::ptr::null_mut());
+    if reserved != 0 {
+        return STG_E_INVALIDPARAMETER;
+    }
+    if lock.is_null() {
+        return STG_E_INVALIDPOINTER;
+    }
+    let bad = open_mode(mode);
+    if bad != S_OK {
+        return bad;
+    }
+    if !exclude.is_null() {
+        missing(b"ole32.dll!StgOpenStorageOnILockBytes(exclusion list)", u64::from(mode));
+        return STG_E_ACCESSDENIED;
+    }
+    if !priority.is_null() {
+        missing(b"ole32.dll!StgOpenStorageOnILockBytes(priority storage)", u64::from(mode));
+    }
+    if mode & STGM_ACCESS != 0 {
+        // As for a file: the storage handed out is read-only whatever
+        // was asked for.
+        missing(b"ole32.dll!StgOpenStorageOnILockBytes(write access)", u64::from(mode));
+    }
+    // The document has no file name, so Stat gives none.
+    let doc = match open_source(Source::lock_bytes(lock), mode, core::ptr::null_mut(), 0) {
+        Ok(doc) => doc,
+        Err(err) => return err,
+    };
+    let hr = hand_out_root(doc, mode, out);
+    if hr == S_OK {
+        reached(b"ole32.dll!StgOpenStorageOnILockBytes(opened)", u64::from(mode));
+    }
+    hr
 }

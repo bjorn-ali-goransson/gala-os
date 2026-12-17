@@ -851,6 +851,199 @@ static void odd_tree(void)
     CHECK(stg->lpVtbl->Release(stg) == 0);
 }
 
+/* --- a storage over bytes of the caller's (ILockBytes) --- */
+
+/* An ILockBytes over `img`, the same bytes the file fixture holds. A
+ * read-only storage needs ReadAt and Stat of it; the writing half
+ * answers STG_E_ACCESSDENIED, which such a storage never reaches. The
+ * counters say what the storage asked of it. */
+static LONG lb_refs;
+static unsigned lb_reads;
+static unsigned lb_stats;
+static DWORD lb_stat_flag = 0xdeadbeef;
+static int lb_wrote;
+
+typedef struct {
+    ILockBytes base;
+} Bytes;
+
+static HRESULT STDMETHODCALLTYPE lb_query(ILockBytes *this, REFIID riid, void **out)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ILockBytes)) {
+        InterlockedIncrement(&lb_refs);
+        *out = this;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE lb_add_ref(ILockBytes *this)
+{
+    (void)this;
+    return (ULONG)InterlockedIncrement(&lb_refs);
+}
+
+static ULONG STDMETHODCALLTYPE lb_release(ILockBytes *this)
+{
+    (void)this;
+    return (ULONG)InterlockedDecrement(&lb_refs);
+}
+
+static HRESULT STDMETHODCALLTYPE lb_read_at(ILockBytes *this, ULARGE_INTEGER at,
+                                            void *pv, ULONG cb, ULONG *done)
+{
+    ULONG n = 0;
+    (void)this;
+    lb_reads++;
+    if (at.QuadPart < sizeof img) {
+        n = (ULONG)(sizeof img - (size_t)at.QuadPart);
+        if (n > cb) {
+            n = cb;
+        }
+        memcpy(pv, img + (size_t)at.QuadPart, n);
+    }
+    if (done) {
+        *done = n;
+    }
+    return n == cb ? S_OK : S_FALSE;
+}
+
+static HRESULT STDMETHODCALLTYPE lb_write_at(ILockBytes *this, ULARGE_INTEGER at,
+                                             const void *pv, ULONG cb, ULONG *done)
+{
+    (void)this; (void)at; (void)pv; (void)cb;
+    lb_wrote = 1;
+    if (done) {
+        *done = 0;
+    }
+    return STG_E_ACCESSDENIED;
+}
+
+static HRESULT STDMETHODCALLTYPE lb_flush(ILockBytes *this)
+{
+    (void)this;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE lb_set_size(ILockBytes *this, ULARGE_INTEGER cb)
+{
+    (void)this; (void)cb;
+    lb_wrote = 1;
+    return STG_E_ACCESSDENIED;
+}
+
+static HRESULT STDMETHODCALLTYPE lb_lock(ILockBytes *this, ULARGE_INTEGER at,
+                                         ULARGE_INTEGER cb, DWORD type)
+{
+    (void)this; (void)at; (void)cb; (void)type;
+    return STG_E_INVALIDFUNCTION;
+}
+
+static HRESULT STDMETHODCALLTYPE lb_unlock(ILockBytes *this, ULARGE_INTEGER at,
+                                           ULARGE_INTEGER cb, DWORD type)
+{
+    (void)this; (void)at; (void)cb; (void)type;
+    return STG_E_INVALIDFUNCTION;
+}
+
+static HRESULT STDMETHODCALLTYPE lb_stat(ILockBytes *this, STATSTG *st, DWORD flag)
+{
+    (void)this;
+    lb_stats++;
+    lb_stat_flag = flag;
+    memset(st, 0, sizeof *st);
+    st->type = STGTY_LOCKBYTES;
+    st->cbSize.QuadPart = sizeof img;
+    /* Times a caller's bytes may carry; the storage passes them on. */
+    st->mtime.dwLowDateTime = 0x11111111;
+    st->ctime.dwLowDateTime = 0x22222222;
+    st->atime.dwLowDateTime = 0x33333333;
+    if (!(flag & STATFLAG_NONAME)) {
+        st->pwcsName = NULL;
+    }
+    return S_OK;
+}
+
+static ILockBytesVtbl lb_vtbl = {
+    lb_query, lb_add_ref, lb_release,
+    lb_read_at, lb_write_at, lb_flush, lb_set_size,
+    lb_lock, lb_unlock, lb_stat,
+};
+static Bytes lb = { { &lb_vtbl } };
+
+static void lock_bytes(void)
+{
+    const DWORD read = STGM_READ | STGM_SHARE_DENY_WRITE;
+    ILockBytes *p = &lb.base;
+    IStorage *stg = NULL;
+    LONG before;
+    HRESULT hr;
+    STATSTG st;
+
+    /* Every refusal writes NULL through the caller's pointer and reads
+     * no byte -- where StgOpenStorage on a file leaves the pointer
+     * alone for a non-zero `reserved`. Each answer is read after the
+     * call and not in the same call's arguments, where the compiler
+     * may read the sentinel first. */
+    stg = (IStorage *)(void *)&lb;
+    hr = StgOpenStorageOnILockBytes(p, NULL, read, NULL, 1, &stg);
+    CHECK(hr == STG_E_INVALIDPARAMETER);
+    CHECK(stg == NULL);
+    stg = (IStorage *)(void *)&lb;
+    hr = StgOpenStorageOnILockBytes(NULL, NULL, read, NULL, 0, &stg);
+    CHECK(hr == STG_E_INVALIDPOINTER);
+    CHECK(stg == NULL);
+    /* A read with no share mode, as for a file. */
+    stg = (IStorage *)(void *)&lb;
+    hr = StgOpenStorageOnILockBytes(p, NULL, STGM_READ, NULL, 0, &stg);
+    CHECK(hr == STG_E_INVALIDFLAG);
+    CHECK(stg == NULL);
+    /* An exclusion list is refused outright, as it is for a file. */
+    stg = (IStorage *)(void *)&lb;
+    hr = StgOpenStorageOnILockBytes(p, NULL, read, (SNB)(void *)&lb, 0, &stg);
+    CHECK(hr == STG_E_ACCESSDENIED);
+    CHECK(stg == NULL);
+    CHECK(lb_reads == 0 && lb_stats == 0 && lb_wrote == 0);
+    stg = NULL;
+
+    /* The bytes `img` holds are the fixture's, so the same tree reads
+     * back through them as out of the file. */
+    before = lb_refs;
+    hr = StgOpenStorageOnILockBytes(p, NULL, read, NULL, 0, &stg);
+    CHECK(hr == S_OK);
+    CHECK(stg != NULL);
+    /* The storage read the bytes, measured them through Stat (which
+     * Windows asks with STATFLAG_NONAME, so that no name is
+     * allocated), and holds references of its own. */
+    CHECK(lb_reads > 0);
+    CHECK(lb_stats > 0);
+    CHECK(lb_stat_flag == STATFLAG_NONAME);
+    CHECK(lb_refs > before);
+    stream_bytes(stg, L"Small", 100, 0x80, 1);
+    stream_bytes(stg, L"Contents", 5000, 0, 1);
+
+    /* There is no file to name: Stat has none, the size is 0 and the
+     * times are the ones the caller's bytes answered with. */
+    memset(&st, 0xcc, sizeof st);
+    hr = stg->lpVtbl->Stat(stg, &st, STATFLAG_DEFAULT);
+    CHECK(hr == S_OK);
+    CHECK(st.pwcsName == NULL);
+    CHECK(st.type == STGTY_STORAGE);
+    CHECK(st.cbSize.QuadPart == 0);
+    CHECK(st.grfMode == read);
+    CHECK(st.mtime.dwLowDateTime == 0x11111111);
+    CHECK(st.ctime.dwLowDateTime == 0x22222222);
+    CHECK(st.atime.dwLowDateTime == 0x33333333);
+    CHECK(st.grfLocksSupported == 0 && st.grfStateBits == 0);
+
+    /* Nothing of the caller's bytes was written. */
+    CHECK(lb_wrote == 0);
+    CHECK(stg->lpVtbl->Release(stg) == 0);
+    /* The last object gave every reference back. */
+    CHECK(lb_refs == before);
+}
+
 int main(void)
 {
     build();
@@ -881,6 +1074,7 @@ int main(void)
     substorage();
     enumeration();
     odd_tree();
+    lock_bytes();
     CoUninitialize();
 
     DeleteFileW(FIX);

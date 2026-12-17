@@ -664,6 +664,43 @@ pub extern "system" fn GalaCreateChildDC(
     hdc
 }
 
+/// The window a DC was handed out on has a new buffer: the same DC
+/// draws into that one from now on, at `x`, `y` within it and limited
+/// to `bounds` (NULL for the whole of it, which is a top-level
+/// window's own DC).
+///
+/// A window DC follows its window on Windows: one taken before a resize
+/// draws into the window as it is afterwards, past where the old client
+/// area ended, and its clip box is the new client area (`windc_test`).
+/// gala's held the pixels it was made over as a raw pointer, so drawing
+/// through it after the window's buffer had been replaced wrote into
+/// memory that was no longer mapped -- an access violation inside
+/// StretchBlt is how Excel ended.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn GalaRepointDC(
+    hdc: Handle,
+    pixels: *mut u32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    x: i32,
+    y: i32,
+    bounds: *const [i32; 4],
+) -> i32 {
+    // SAFETY: the caller's RECT, when it gave one.
+    let b = if bounds.is_null() { [0, 0, width, height] } else { unsafe { *bounds } };
+    let done = with_dc(hdc, |dc, _| {
+        dc.surface.bits = pixels.cast();
+        dc.surface.width = width;
+        dc.surface.height = height;
+        dc.surface.stride = stride * 4;
+        dc.base = (x, y);
+        dc.bounds = b;
+    });
+    i32::from(done.is_some())
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn GalaDeleteSurfaceDC(hdc: Handle) -> i32 {
     DeleteDC(hdc)
