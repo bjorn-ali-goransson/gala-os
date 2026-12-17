@@ -2596,8 +2596,9 @@ address.
   with the frames shared and the copies made at a write since boot.
 - **Every frame in use is accounted for by its use** (`frame::Use`:
   heap, page tables, kernel stacks, user pages, section pages, devices,
-  handover, and untagged: what early boot took before the table, chiefly
-  the kernel and the boot modules). Each allocation names its use
+  handover, boot files (what the kernel kept of the bootloader's memory:
+  "The bootloader's memory"), and untagged: what early boot took before
+  the table). Each allocation names its use
   (`mm::allocate_frame(use)`), a byte per frame of the span (a table
   from the heap, `mm::init_sharing`; `mm: frames counted by use`) keeps
   it, and the allocator counts frames per use, so the counts and the
@@ -2607,6 +2608,64 @@ address.
   the heap's slab and large pages beside: the heap's frames are its
   slab pages, which it never returns, its large allocations and their
   page tables). Host-tested (`frames_are_counted_per_use_until_freed`).
+
+### The bootloader's memory
+
+Limine hands over a good part of the machine as "bootloader
+reclaimable": its own code and data, the firmware's boot services
+memory on UEFI (about 30 MiB under OVMF), the kernel's file (Limine
+reads it there before loading it) and the boot modules' contents
+(modules with a hash in limine.conf are read there to be checked, so
+the DLLs and programs C:'s boot files point into live in that memory,
+not in "executable and modules"). On a 192 MiB machine that is 50 MiB
+under SeaBIOS and 85 MiB under OVMF. The allocator does not manage it
+at first (`from_memory_map` frees only usable regions); once the
+processors are started, `take_back_boot_memory` (lib.rs) gives it to
+the allocator (`mm::take_back_boot_memory`, `FrameAllocator::adopt`):
+
+- **What is kept** is what `boot::bootloader_memory_in_use` lists:
+  everything `BootInfo` points to in Limine's memory (the command line
+  and bootloader strings, the memory map's entries, the modules'
+  `limine_file`s, paths, strings and contents, the processors' records)
+  and the boot thread's stack (64 KiB and a page on either side of
+  `arch::hotpatch::boot_stack_top`). Invariant: every pointer `BootInfo`
+  holds into Limine's memory is listed there, so the list is as
+  complete as `BootInfo`; nothing else reads Limine's responses after
+  `collect` (which copies what `early_addresses` and `early_rsdp`
+  answer for later callers, the I/O APIC's and the input's). Kept
+  frames become managed and in use as `Use::Boot` ("boot files" in the
+  `stats:` line); the rest, rounded to pages, is freed. Below 1 MiB
+  nothing is taken (`LOW_MEMORY_END`).
+- **The kernel's file** is kept only when a handover to the same kernel
+  may come (`handover=` without `handover_image=`); otherwise
+  `info.kernel_file` is set to None and its frames are freed with the
+  rest (12 MiB of a debug kernel, 5 of a release one).
+- **Only once no processor can run Limine's code.** Every processor
+  the bootloader or the firmware's MADT lists must be online, running
+  the kernel's code: one that is not (an AP that did not come, one past
+  `MAX_CPUS`, `smptest=hide` on aarch64) might still enter Limine's
+  trampoline, whose page tables are in that memory, so all of it is
+  kept then (`boot memory: the bootloader's N KiB kept: ...`, a
+  warning). A kernel that came up through a handover has none of
+  Limine's memory (its map is the record's).
+- **Debug builds fill what they free with 0xb0** first, so a read the
+  list missed shows as garbage at once instead of reading stale data
+  until the frames are reused.
+- **A kernel handover** passes the freed ranges on as usable memory
+  (`mm::boot_memory_taken_back`, carved into the next kernel's map); the
+  kept pieces stay "bootloader reclaimable" there, as before.
+- The log line: `boot memory: <n> KiB of the bootloader's <m> KiB
+  taken back (filled with 0xb0), <k> KiB kept (boot modules ... in
+  <pieces>, kernel file ..., boot stack ..., the bootloader's
+  descriptions ...)`, and whether the kernel's file went with it.
+  GlobalMemoryStatusEx's total is then 92-95% of what SMBIOS lists on a
+  192 MiB machine (`memstatus_test`, `memstatus_uefi`), as on Windows.
+- **What this does not change** is the memory needed to boot: before
+  the kernel runs, the firmware, Limine, the kernel's file and every
+  module are in memory at once (Limine stops with `High memory
+  allocator: Out of memory` when they do not fit: an x86-64 test image
+  of about 50 MiB under OVMF needs more than 160 MiB). The boot
+  modules stay resident afterwards too (ROADMAP MEM step 3).
 
 ## Virtual memory
 
@@ -2634,7 +2693,8 @@ PGE, builds the kernel address space and switches CR3:
 - nothing in the lower half (null dereferences fault).
 
 The boot stack and boot data stay valid because they live in HHDM-mapped
-bootloader-reclaimable memory.
+bootloader-reclaimable memory, which the kernel keeps when it takes the
+rest back ("The bootloader's memory").
 
 Kernel virtual windows:
 
@@ -11074,9 +11134,9 @@ that removal parks harmlessly.
   parking loop or a stale pending startup). An `ApStart` is taken once
   (`taken`): a CPU arriving late on one already used halts. An AP that
   never comes is logged (`error`) and the kernel runs on the rest.
-- TODO: bootloader-reclaimable memory must not be reclaimed while an AP
-  may still sit in Limine's parking loop (one that never started, after
-  the kernel gave up: INIT it first). MTRRs of APs the kernel starts are
+- Bootloader-reclaimable memory is taken back only when every processor
+  listed runs the kernel's code ("The bootloader's memory"): one that
+  never started may still sit in Limine's parking loop. MTRRs of APs the kernel starts are
   not synchronised with the BSP's (Limine does it for its own); x2APIC
   destinations above 255 for the startup IPIs are untested.
 
@@ -26876,9 +26936,10 @@ stacks) is usable again. When it hands over in turn, the ranges it
 received as SCAFFOLD, RECORD and KERNEL_IMAGE become usable in the next
 map, so memory does not leak across handovers (frame counts are equal in
 generations 1 and 2). The first kernel's own image (inside Limine's
-"executable and modules") and Limine's reclaimable memory are not
-returned (as on a cold boot); the running kernel's scaffold is freed
-only by the next handover.
+"executable and modules") is not returned (as on a cold boot), nor is
+what it kept of Limine's reclaimable memory; what it took back of that
+is usable in the map it passes on ("The bootloader's memory"). The
+running kernel's scaffold is freed only by the next handover.
 
 #### On aarch64
 
@@ -27700,8 +27761,8 @@ ROADMAP.
   ledger), ConnectEx with send data, IPv6, socket options with effect,
   telling a reset from a FIN on receive.
 - Struct layouts are written by hand, not generated with bindgen.
-- Bootloader-reclaimable memory is not reclaimed (it must not be reused
-  until the boot info that lives there has been copied out).
+- The boot modules stay in memory for as long as gala runs, read in
+  place as C:'s boot files ("The bootloader's memory"; ROADMAP MEM).
 - No user-mode services process: the service control manager is the
   kernel's, and a service that asks to share a process is run alone
   instead, there being no host for it ("The service control manager").

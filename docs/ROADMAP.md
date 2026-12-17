@@ -195,6 +195,7 @@ has a section under "Open items".
 | HS | Hygiene sweeps | parked | first sweep and its four leftovers done; no further sweeps until gala runs live (the owner) |
 | PS | Performance sweeps | later | wanted, not scheduled (the owner); reads of existing code for one class of performance defect at a time, each finding measured before it is fixed; beside item 12's profile against Windows |
 | KD | A smaller kernel: what moves to user mode | planned | a test for what belongs in the kernel, and the moves in order: a user-mode services host first, then the network's configuration (the Wi-Fi supplicant and MLME, profiles, DHCP), the shell's chrome and the Wayland server, the x64 translator, kiosk policy and gap-report formatting |
+| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); next: the boot modules read from the boot volume when used instead of preloaded |
 
 ### NT core services (done, by test)
 
@@ -678,6 +679,36 @@ per-application sessions come.
 **Done when**: each step's code is out of `kernel/`, its scenarios pass
 unchanged, a crash of the user-mode side is restarted and visible in
 the event stream, and ARCHITECTURE's sections say where each piece runs.
+
+### MEM. Memory needed to run
+
+**Goal** (the owner): gala's memory requirement is what gala needs,
+not what its boot leaves behind; the website states a measured figure.
+
+**Today:** on a 192 MiB machine programs see 92-95% of the memory
+SMBIOS lists (GlobalMemoryStatusEx; `memstatus_test` under SeaBIOS,
+`memstatus_uefi` under OVMF), as on Windows. Still resident for good:
+the boot modules (gala's DLLs and programs, 35 MiB in a test image),
+read in place as C:'s boot files. Booting needs more than running: the
+firmware, Limine, the kernel's file and every module are in memory at
+once before the kernel starts, so an x86-64 test image of about 50 MiB
+needs more than 160 MiB under OVMF (Limine: `High memory allocator:
+Out of memory`) and about 64 MiB under SeaBIOS.
+
+1. **The bootloader's memory taken back** (done): ARCHITECTURE "The
+   bootloader's memory".
+2. **The boot modules read when used** (next): Limine loads the kernel
+   and the signed manifest only; the kernel reads each file from the
+   boot volume when it is opened, checks it against the manifest's hash
+   (R8) and keeps it in evictable file pages. Needs, in order: the EFI
+   system partition's FAT32 read by the kernel (installed disks: AHCI,
+   NVMe and virtio-blk are there), the hash check on read, file pages
+   C:'s boot files are backed by, then the live media's devices (ATAPI
+   CDs, USB storage: ROADMAP USB). Until a medium has a driver, its
+   modules stay as today.
+3. **The website's figure**: measured with release images (`-m` lowered
+   until the desktop no longer starts, by SeaBIOS and by OVMF) once step
+   2 is in, and written to `web/src/content.ts`.
 
 ### S4. SMP, the rest
 

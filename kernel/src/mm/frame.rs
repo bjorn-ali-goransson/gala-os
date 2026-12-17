@@ -68,10 +68,14 @@ pub enum Use {
     Device = 6,
     /// A kernel handover's image and record.
     Handover = 7,
+    /// The bootloader's memory the kernel still reads after taking the
+    /// rest back (`adopt`): the boot modules, the kernel's file, the boot
+    /// stack and the bootloader's descriptions of them.
+    Boot = 8,
 }
 
 /// The number of `Use`s.
-pub const USES: usize = 8;
+pub const USES: usize = 9;
 
 impl Use {
     pub const ALL: [Use; USES] = [
@@ -83,6 +87,7 @@ impl Use {
         Use::SectionPage,
         Use::Device,
         Use::Handover,
+        Use::Boot,
     ];
 
     /// Its name in log lines.
@@ -96,6 +101,7 @@ impl Use {
             Use::SectionPage => "section pages",
             Use::Device => "devices",
             Use::Handover => "handover",
+            Use::Boot => "boot files",
         }
     }
 }
@@ -194,6 +200,30 @@ impl<'a> FrameAllocator<'a> {
         }
         alloc.low_free = alloc.free_count;
         alloc
+    }
+
+    /// Takes frames `[start, end)` into the allocator's care: the
+    /// bootloader's memory, which `from_memory_map` left unmanaged (in use
+    /// and not counted), once the kernel has finished with it. They count
+    /// as managed from now on, free if `free`, else in use for
+    /// `Use::Boot`. Only for frames never managed before (each range of
+    /// the bootloader's memory is adopted once); a frame that is free
+    /// already is left alone. Returns the frames taken.
+    pub fn adopt(&mut self, start: u64, end: u64, free: bool) -> u64 {
+        let mut taken = 0;
+        for n in start..end.min(self.frame_count) {
+            if !self.is_used(n) {
+                continue;
+            }
+            self.managed += 1;
+            taken += 1;
+            if free {
+                self.set_used(n, false);
+            } else {
+                self.tag(n, 1, Use::Boot);
+            }
+        }
+        taken
     }
 
     /// Marks frames `[start, end)` in use (kept by their owner: a kernel
@@ -614,5 +644,31 @@ mod tests {
         assert_eq!(FrameAllocator::words_for(1), 1);
         assert_eq!(FrameAllocator::words_for(64 * PAGE_SIZE), 1);
         assert_eq!(FrameAllocator::words_for(64 * PAGE_SIZE + 1), 2);
+    }
+
+    #[test]
+    fn adopt_takes_unmanaged_frames_free_or_kept() {
+        let mut bitmap = [0u64; 1];
+        let map = [MemoryRegion { base: 0, len: 4 * PAGE_SIZE, kind: RegionKind::Usable }];
+        let mut alloc = FrameAllocator::from_memory_map(&mut bitmap, map, &[]);
+        let mut tags = [0u8; 64];
+        alloc.set_use_table(&mut tags);
+        assert_eq!((alloc.free_frames(), alloc.total_frames()), (4, 4));
+        // Frames 4..8 (the bootloader's): 4 and 5 returned, 6 and 7 kept.
+        assert_eq!(alloc.adopt(4, 6, true), 2);
+        assert_eq!(alloc.adopt(6, 8, false), 2);
+        assert_eq!((alloc.free_frames(), alloc.total_frames()), (6, 8));
+        assert_eq!(alloc.uses()[Use::Boot as usize], 2);
+        // A free frame is not taken twice.
+        assert_eq!(alloc.adopt(0, 1, true), 0);
+        assert_eq!(alloc.total_frames(), 8);
+        // The returned frames are handed out.
+        let mut got = [0u64; 6];
+        for g in &mut got {
+            *g = alloc.allocate().map(|f| f.number()).unwrap_or(99);
+        }
+        got.sort_unstable();
+        assert_eq!(got, [0, 1, 2, 3, 4, 5]);
+        assert!(alloc.allocate().is_none());
     }
 }

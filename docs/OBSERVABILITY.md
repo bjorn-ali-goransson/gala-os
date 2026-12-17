@@ -77,6 +77,12 @@ piece of one, and what is missing above it is unknown.
 
 Lines that tools and agents rely on:
 
+- `boot memory:` (once, after the processors start): how much of the
+  bootloader's reclaimable memory the kernel took back and what it kept,
+  by kind (boot modules, kernel file, boot stack, the bootloader's
+  descriptions), or a warning saying why it kept all of it (a processor
+  not running the kernel's code); ARCHITECTURE "The bootloader's
+  memory".
 - `stats:` (heap in use and its peak, free and total frames and the
   fewest free since boot; then `stats: frames in use by heap N, page
   tables N, kernel stacks N, user pages N, section pages N, ...`, every
