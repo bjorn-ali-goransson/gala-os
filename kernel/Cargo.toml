@@ -88,4 +88,6 @@ libc = "=0.2.191"
 # net::dhcp's tests build a DHCP configuration, whose DNS list is
 # smoltcp's heapless::Vec (the version smoltcp already uses).
 heapless = { version = "=0.8.0", default-features = false }
+# fs::fat32's tests read volumes made by the installer's FAT32 writer.
+setup = { path = "../user/setup" }
 

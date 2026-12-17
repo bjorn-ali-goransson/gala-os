@@ -349,7 +349,45 @@ pub struct BootInfo {
     pub framebuffer_facts: Option<FramebufferFacts>,
     /// The kernel's own executable file (ELF), to hand over to next time.
     pub kernel_file: Option<&'static [u8]>,
+    /// The volume the bootloader read the kernel's file from (None after
+    /// a handover, or without a bootloader that says).
+    pub boot_volume: Option<BootVolume>,
     pub handover: Option<Received>,
+}
+
+/// Where the bootloader read the kernel's file (and the boot modules,
+/// from the same `boot():` volume) from, as Limine describes it
+/// (ARCHITECTURE "The boot volume").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootVolume {
+    /// A partition of a GPT disk: the disk's and the partition's GUIDs as
+    /// the disk stores them, and its 1-based index in the entry array.
+    Gpt { disk: [u8; 16], partition: [u8; 16], index: u32 },
+    /// A partition of an MBR disk (its signature), or the whole disk
+    /// (index 0).
+    Mbr { disk_id: u32, index: u32 },
+    /// A CD or DVD (an ISO image).
+    Optical,
+    /// The network (PXE and TFTP).
+    Network,
+}
+
+impl BootVolume {
+    fn from_limine(f: &limine::RawFile) -> Self {
+        if f.media_type == limine::MEDIA_TFTP {
+            BootVolume::Network
+        } else if f.media_type == limine::MEDIA_OPTICAL {
+            BootVolume::Optical
+        } else if f.gpt_part_uuid != [0; 16] {
+            BootVolume::Gpt {
+                disk: f.gpt_disk_uuid,
+                partition: f.gpt_part_uuid,
+                index: f.partition_index,
+            }
+        } else {
+            BootVolume::Mbr { disk_id: f.mbr_disk_id, index: f.partition_index }
+        }
+    }
 }
 
 /// The processors the bootloader (or the previous kernel) found, all
@@ -525,6 +563,8 @@ fn collect_handover(entry: HandoverEntry) -> Result<BootInfo, BootError> {
         efi: Err(efi::Missing::Handover),
         framebuffer_facts,
         kernel_file,
+        // The record does not carry it (yet): MEM step 2's limit.
+        boot_volume: None,
         handover: Some(Received {
             generation: rec.generation,
             version: rec.version,
@@ -632,6 +672,11 @@ pub fn collect(handover: Option<HandoverEntry>) -> Result<BootInfo, BootError> {
             (!f.address.is_null()).then(|| core::slice::from_raw_parts(f.address, f.size as usize))
         }
     });
+    let boot_volume = REQUESTS.executable_file.response().and_then(|r| {
+        // SAFETY: the same `limine_file`, read once here (the copy is the
+        // kernel's: nothing points into the bootloader's memory).
+        unsafe { r.executable_file.as_ref() }.map(BootVolume::from_limine)
+    });
 
     let modules = REQUESTS.modules.response().map_or(&[][..], |r| {
         if r.modules.is_null() {
@@ -679,6 +724,7 @@ pub fn collect(handover: Option<HandoverEntry>) -> Result<BootInfo, BootError> {
         efi: read_efi(firmware, hhdm_offset),
         framebuffer_facts,
         kernel_file,
+        boot_volume,
         handover: None,
     })
 }

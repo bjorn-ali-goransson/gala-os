@@ -12064,6 +12064,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit persist run=hello.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            // MEM step 2: the kernel finds the partition it was booted
+            // from by its GUID, reads it as FAT32 and checks its files
+            // against the signed manifest, one read back whole.
+            "boot volume: partition 1 of disk 0 (LBA 2048, 262144 sectors, FAT32",
+            "files there at their sizes; /boot/",
+            "read back, its SHA-256 matches",
             "persist: C: is partition 2 of the disk (LBA",
             "persist: formatted the disk",
             "Hello from user mode!",

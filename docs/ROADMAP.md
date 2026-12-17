@@ -195,7 +195,7 @@ has a section under "Open items".
 | HS | Hygiene sweeps | parked | first sweep and its four leftovers done; no further sweeps until gala runs live (the owner) |
 | PS | Performance sweeps | later | wanted, not scheduled (the owner); reads of existing code for one class of performance defect at a time, each finding measured before it is fixed; beside item 12's profile against Windows |
 | KD | A smaller kernel: what moves to user mode | planned | a test for what belongs in the kernel, and the moves in order: a user-mode services host first, then the network's configuration (the Wi-Fi supplicant and MLME, profiles, DHCP), the shell's chrome and the Wayland server, the x64 translator, kiosk policy and gap-report formatting |
-| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); next: the boot modules read from the boot volume when used instead of preloaded |
+| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); step 2a done: the boot volume found and read (FAT32), its files checked against the manifest (`boot_from_disk`); next: per-page hashes, then the boot files read from it when used instead of preloaded |
 
 ### NT core services (done, by test)
 
@@ -697,15 +697,25 @@ Out of memory`) and about 64 MiB under SeaBIOS.
 
 1. **The bootloader's memory taken back** (done): ARCHITECTURE "The
    bootloader's memory".
-2. **The boot modules read when used** (next): Limine loads the kernel
-   and the signed manifest only; the kernel reads each file from the
-   boot volume when it is opened, checks it against the manifest's hash
-   (R8) and keeps it in evictable file pages. Needs, in order: the EFI
-   system partition's FAT32 read by the kernel (installed disks: AHCI,
-   NVMe and virtio-blk are there), the hash check on read, file pages
-   C:'s boot files are backed by, then the live media's devices (ATAPI
-   CDs, USB storage: ROADMAP USB). Until a medium has a driver, its
-   modules stay as today.
+2. **The boot modules read when used** (in progress): Limine loads the
+   kernel and the signed manifest only; the kernel reads each file from
+   the boot volume when it is opened, checks it against the manifest's
+   hash (R8) and keeps it in evictable file pages. In order:
+   - a. **The boot volume found and read** (done): the EFI system
+     partition found by the GUIDs Limine gives, read by the kernel's
+     FAT32 reader, every listed file there at its size and one read
+     back against its hash (`boot_from_disk`; ARCHITECTURE "The boot
+     volume").
+   - b. **Per-page hashes** (next): the signed manifest covers a
+     SHA-256 of every 4 KiB page of every file, so a page read from the
+     disk is checked on every read, a re-read after eviction included.
+   - c. **C:'s boot files backed by the boot volume**: their pages read
+     on demand and evictable; an installed disk's Limine config without
+     the modules (its own enrolled hash); the installer writes it; a
+     memory test at the lower figure.
+   - d. **Live media**: the CD's and USB stick's devices (ATAPI, USB
+     storage: ROADMAP USB). Until a medium has a driver, its modules
+     stay as today.
 3. **The website's figure**: measured with release images (`-m` lowered
    until the desktop no longer starts, by SeaBIOS and by OVMF) once step
    2 is in, and written to `web/src/content.ts`.

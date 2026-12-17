@@ -83,6 +83,14 @@ Lines that tools and agents rely on:
   descriptions), or a warning saying why it kept all of it (a processor
   not running the kernel's code); ARCHITECTURE "The bootloader's
   memory".
+- `boot volume:` (once, after the manifest is verified): the partition
+  the boot files came from (disk, first LBA, size, cluster size), how
+  many of the manifest's files are on it at their sizes, and the file
+  read back against its SHA-256; a warning for each file missing or of
+  another size and when the read-back hash differs; or what the boot
+  medium is when it is not read (a CD, the network, an MBR disk, after a
+  handover); ARCHITECTURE "The boot volume". Its cost is the boot phase
+  `boot_volume` (after `manifest`).
 - `stats:` (heap in use and its peak, free and total frames and the
   fewest free since boot; then `stats: frames in use by heap N, page
   tables N, kernel stacks N, user pages N, section pages N, ...`, every
@@ -4166,7 +4174,7 @@ always on and cheap:
   a PC that port may be the chipset's): `phase <name> cpu <APIC id> tsc
   <TSC>` for entry, boot_info, xsave, gdt_idt, memory_map, frames,
   paging, apic, tsc_mhz, sched, smp_start, `ap_online <index>` (from
-  each AP), smp_done, drivers, manifest, program (each `run=` program),
+  each AP), smp_done, drivers, manifest, boot_volume, program (each `run=` program),
   boot_ok. The last line is how far the boot got, even when the machine
   reset before the serial log said anything.
 - **Faults**: every CPU exception in kernel mode first writes `fault

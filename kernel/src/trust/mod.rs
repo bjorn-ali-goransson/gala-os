@@ -149,6 +149,15 @@ pub fn trusted(file: &[u8]) -> Result<(), Untrusted> {
     }
 }
 
+/// The boot's verified manifest (None: an unsigned build, or none, or
+/// one refused).
+pub fn manifest() -> Option<manifest::Manifest<'static>> {
+    match *STATE.lock() {
+        State::Verified(m) => Some(m),
+        _ => None,
+    }
+}
+
 /// The last image hashed: its address, length and SHA-256 (boot modules
 /// and the kernel file do not move or change).
 static HASHED: IrqMutex<Option<(usize, usize, [u8; 32])>> = IrqMutex::new(None);
