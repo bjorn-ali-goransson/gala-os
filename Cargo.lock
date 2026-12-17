@@ -432,6 +432,10 @@ name = "conpty_test"
 version = "0.1.0"
 
 [[package]]
+name = "console_attach_test"
+version = "0.1.0"
+
+[[package]]
 name = "console_test"
 version = "0.1.0"
 

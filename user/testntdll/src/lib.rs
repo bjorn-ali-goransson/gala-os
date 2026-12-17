@@ -422,6 +422,9 @@ syscall_stubs! {
     GalaConsoleSize = 0x7f81, fn(id: u32, size: *mut u32, set: u32);
     GalaConsoleClose = 0x7f82, fn(id: u32);
     GalaConsoleTrace = 0x7f83, fn(id: u32, direction: u32, bytes: *const u8, len: usize);
+    // Moving a process between consoles (nt::conattach): FreeConsole,
+    // AllocConsole, AttachConsole, `gala console attach` and `detach`.
+    GalaConsoleAttach = 0x7f84, fn(op: u32, pid: u32, flags: u32, out: *mut [u32; 2]);
     // Object identity (gala's number, unverified): CompareObjectHandles.
     NtCompareObjects = 0x7f90, fn(first: usize, second: usize);
     // Process suspension (gala's numbers, unverified).

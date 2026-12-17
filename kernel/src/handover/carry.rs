@@ -666,7 +666,7 @@ fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessS
     if process.wow64.is_some() {
         return Err(refuse("32-bit code (WOW64)"));
     }
-    if process.console.is_some() {
+    if process.console().is_some() {
         return Err(refuse("a console window"));
     }
     if process.job.lock().is_some() {

@@ -142,6 +142,9 @@ pub const GALA_CONSOLE_CREATE: u32 = 0x7f80;
 pub const GALA_CONSOLE_SIZE: u32 = 0x7f81;
 pub const GALA_CONSOLE_CLOSE: u32 = 0x7f82;
 pub const GALA_CONSOLE_TRACE: u32 = 0x7f83;
+/// Moving a process between consoles (nt::conattach): FreeConsole,
+/// AllocConsole, AttachConsole, `gala console attach` and `detach`.
+pub const GALA_CONSOLE_ATTACH: u32 = 0x7f84;
 /// NtCompareObjects (kernelbase's CompareObjectHandles; gala's number,
 /// unverified; BR: Chromium's handle checks).
 pub const NT_COMPARE_OBJECTS: u32 = 0x7f90;
@@ -496,6 +499,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_CONSOLE_SIZE, "GalaConsoleSize", 3, gala_console_size),
     (GALA_CONSOLE_CLOSE, "GalaConsoleClose", 1, gala_console_close),
     (GALA_CONSOLE_TRACE, "GalaConsoleTrace", 4, gala_console_trace),
+    (GALA_CONSOLE_ATTACH, "GalaConsoleAttach", 4, conattach_calls::gala_console_attach),
     (NT_COMPARE_OBJECTS, "NtCompareObjects", 2, nt_compare_objects),
     (NT_SUSPEND_PROCESS, "NtSuspendProcess", 1, nt_suspend_process),
     (NT_RESUME_PROCESS, "NtResumeProcess", 1, nt_resume_process),
@@ -1171,12 +1175,13 @@ fn nt_write_file(call: &mut Call<'_>) -> NtStatus {
         }
         // A pseudo console's output goes to its terminal only (an ssh
         // session's would interleave with the log); `conpty=trace` logs it.
-        let pseudo = call.process.console.as_ref().is_some_and(|s| s.pseudo);
+        let session = call.process.console();
+        let pseudo = session.as_ref().is_some_and(|s| s.pseudo);
         if !pseudo {
             console::write_bytes(call.process.id, &chunk[..n]);
         }
         // A console window's session sees it too.
-        if let Some(session) = &call.process.console
+        if let Some(session) = &session
             && let Some(event) = session.write(&chunk[..n])
         {
             wait::set_signal(&event, 1);
@@ -2173,7 +2178,7 @@ fn gala_console_input(call: &mut Call<'_>) -> NtStatus {
 /// the number queued. STATUS_NOT_FOUND without a session.
 fn gala_console_input_events(call: &mut Call<'_>) -> NtStatus {
     use super::conhost::Key;
-    let Some(session) = call.process.console.clone() else { return NtStatus::NOT_FOUND };
+    let Some(session) = call.process.console() else { return NtStatus::NOT_FOUND };
     let (ptr, max, count, flags) =
         (arg!(call, 0), (arg!(call, 1) as usize).min(64), arg!(call, 2), arg!(call, 3));
     if max == 0 {
@@ -2194,6 +2199,10 @@ fn gala_console_input_events(call: &mut Call<'_>) -> NtStatus {
         let waited = wait::wait_for(ready, false, wait::Timeout::Infinite);
         if waited == NtStatus::THREAD_IS_TERMINATING {
             return waited;
+        }
+        // Left the session while it waited (its input event is set then).
+        if !call.process.in_console(&session) {
+            return NtStatus::NOT_FOUND;
         }
     };
     if flags & 1 == 0 {
@@ -2229,7 +2238,7 @@ fn gala_console_input_events(call: &mut Call<'_>) -> NtStatus {
 /// (ENABLE_PROCESSED_OUTPUT, DISABLE_NEWLINE_AUTO_RETURN: a pseudo
 /// console's LF translation). STATUS_NOT_FOUND without a session.
 fn gala_console_mode(call: &mut Call<'_>) -> NtStatus {
-    let Some(session) = call.process.console.clone() else { return NtStatus::NOT_FOUND };
+    let Some(session) = call.process.console() else { return NtStatus::NOT_FOUND };
     if arg!(call, 1) == 2 {
         session.set_output_mode(arg!(call, 0) as u32);
     } else if arg!(call, 1) == 1 {
@@ -2246,7 +2255,7 @@ fn gala_console_mode(call: &mut Call<'_>) -> NtStatus {
 /// with *Seen u32::MAX the count at once. STATUS_NOT_FOUND without a
 /// session.
 fn gala_console_ctrl(call: &mut Call<'_>) -> NtStatus {
-    let Some(session) = call.process.console.clone() else { return NtStatus::NOT_FOUND };
+    let Some(session) = call.process.console() else { return NtStatus::NOT_FOUND };
     let seen_ptr = arg!(call, 0);
     let mut seen = [0u8; 4];
     if call.process.read(seen_ptr, &mut seen).is_err() {
@@ -2288,6 +2297,13 @@ fn gala_console_ctrl(call: &mut Call<'_>) -> NtStatus {
         if waited == NtStatus::THREAD_IS_TERMINATING {
             return waited;
         }
+        // The process left the session (FreeConsole, `gala console
+        // detach`): its handler thread ends; AllocConsole and
+        // AttachConsole start another for the next one.
+        if !call.process.in_console(&session) {
+            session.forget_taker(call.process.id);
+            return NtStatus::NOT_FOUND;
+        }
     }
 }
 
@@ -2311,7 +2327,7 @@ const CTRL_EXIT_BACKSTOP_MS: i64 = 1000;
 /// process that took no Ctrl+C, or ends long after the others handled
 /// it, does not wait.
 fn ctrl_exit_ordered(call: &Call<'_>) {
-    let Some(session) = call.process.console.clone() else { return };
+    let Some(session) = call.process.console() else { return };
     let me = call.process.id;
     // The Ctrl+C it is ending with: the last one its handler took.
     let Some(count) = session.taken_by(me).filter(|&c| c != 0) else { return };
@@ -2421,7 +2437,7 @@ fn gala_console_size(call: &mut Call<'_>) -> NtStatus {
     let (id, ptr, set) = (arg!(call, 0) as u32, arg!(call, 1), arg!(call, 2));
     if set == 0 {
         let session = if id == 0 {
-            match call.process.console.clone() {
+            match call.process.console() {
                 Some(s) => s,
                 None => return NtStatus::NOT_FOUND,
             }
@@ -6359,6 +6375,11 @@ impl Call<'_> {
             let ea = tri!(self.ea_buffer(ea.0, ea.1));
             (tri!(super::afd::open(&ea, &self.process.quota)), file::FILE_OPENED)
         } else if let Some(body) = tri!(self.names_console(attrs_ptr)) {
+            // Without a console (FreeConsole) there is none to open, as
+            // Windows answers (ERROR_INVALID_HANDLE).
+            if self.process.console_freed.load(core::sync::atomic::Ordering::Acquire) {
+                return NtStatus::INVALID_HANDLE;
+            }
             let Ok(object) = KObject::new(body) else { return NtStatus::NO_MEMORY };
             (object, file::FILE_OPENED)
         } else if let Some(volume) = tri!(self.names_volume(attrs_ptr)) {
@@ -7475,7 +7496,7 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         // DETACHED_PROCESS: no console.
         None
     } else {
-        call.process.console.clone()
+        call.process.console()
     };
     let image = tri!(call.read_wide(u64_at(0), u32_at(8)));
     let command_line = tri!(utf8_of(&tri!(call.read_wide(u64_at(16), u32_at(24)))));
@@ -8042,13 +8063,15 @@ fn nt_read_file(call: &mut Call<'_>) -> NtStatus {
         tri!(call.write_iosb(iosb, status, 0));
         return status;
     }
-    // A console window's input: a cooked line (waits for Enter).
-    if matches!(entry.object.body, ObjectBody::ConsoleInput)
-        && let Some(session) = call.process.console.clone()
-    {
+    // A console window's input: a cooked line (waits for Enter). The
+    // process's session is looked at again after each wait: one that
+    // left it while it waited (`gala console detach`, FreeConsole; the
+    // session's input event is set then) reads from the one it is in
+    // now, or, in none, is refused as below.
+    if matches!(entry.object.body, ObjectBody::ConsoleInput) {
         let mut bytes = [0u8; 4096];
         let want = (length as usize).min(bytes.len());
-        loop {
+        while let Some(session) = call.process.console() {
             // The keys typed so far are edited (and echoed) now.
             if let Some(event) = session.cook() {
                 wait::set_signal(&event, 1);
@@ -9709,6 +9732,8 @@ mod security_calls;
 #[path = "winsta_calls.rs"]
 mod winsta_calls;
 
+#[path = "conattach_calls.rs"]
+mod conattach_calls;
 #[path = "session_calls.rs"]
 mod session_calls;
 

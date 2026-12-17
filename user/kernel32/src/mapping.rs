@@ -660,26 +660,6 @@ fn version_info(info: *mut u8, plain: u32, ex: u32) -> Bool {
     TRUE
 }
 
-#[unsafe(no_mangle)]
-pub extern "system" fn FreeConsole() -> Bool {
-    TRUE
-}
-
-/// AttachConsole(pid): every gala process gets a console (conhost) when it
-/// starts and FreeConsole keeps it, so the documented answer for a
-/// process already attached: FALSE, ERROR_ACCESS_DENIED.
-#[unsafe(no_mangle)]
-pub extern "system" fn AttachConsole(_pid: u32) -> Bool {
-    fail_with(5, FALSE)
-}
-
-/// AllocConsole(): as AttachConsole, the process has one already
-/// (ERROR_ACCESS_DENIED).
-#[unsafe(no_mangle)]
-pub extern "system" fn AllocConsole() -> Bool {
-    fail_with(5, FALSE)
-}
-
 /// SetStdHandle: replaces a standard handle in the process parameters.
 #[unsafe(no_mangle)]
 pub extern "system" fn SetStdHandle(which: u32, h: Handle) -> Bool {
