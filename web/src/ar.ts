@@ -1000,8 +1000,8 @@ export const ar: Record<string, string> = {
     "روبوت يعمل على gala: أمين المظالم في الفندق",
   "Serial ports":
     "المنافذ التسلسلية",
-  "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines and the events a program waits for.":
-    "واجهة Windows البرمجية للمنافذ التسلسلية فوق منفذ UART الثاني من نوع 16550 في الحاسوب الشخصي (COM2) وفوق محوّلات USB التسلسلية، من نوعَي CDC-ACM وFTDI، وكلٌّ منها منفذ COM بدءًا من COM3 يظهر ويختفي عند توصيله وفصله: إعدادات الخط، والمهل الزمنية، وخطوط المودم، والأحداث التي ينتظرها البرنامج.",
+  "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines, the events a program waits for and overlapped requests. Linux programs reach the same ports as /dev/ttyS1, /dev/ttyUSB0 and /dev/ttyACM0, with termios.":
+    "واجهة Windows البرمجية للمنافذ التسلسلية فوق منفذ UART الثاني من نوع 16550 في الحاسوب الشخصي (COM2) وفوق محوّلات USB التسلسلية، من نوعَي CDC-ACM وFTDI، وكلٌّ منها منفذ COM بدءًا من COM3 يظهر ويختفي عند توصيله وفصله: إعدادات الخط، والمهل الزمنية، وخطوط المودم، والأحداث التي ينتظرها البرنامج، والطلبات غير المتزامنة. وتصل برامج Linux إلى المنافذ نفسها باسم ‎/dev/ttyS1 و‎/dev/ttyUSB0 و‎/dev/ttyACM0، مع termios.",
   "Serial ports: COM ports and USB serial adapters":
     "المنافذ التسلسلية: منافذ COM ومحوّلات USB التسلسلية",
   "Kiosk mode: one application, full screen":

@@ -69,6 +69,7 @@ pub fn readiness(object: &Object) -> u16 {
         }
         Object::Socket(s) => socket::readiness(s),
         Object::Pty(end) => super::pty::readiness(end),
+        Object::Serial(t) => super::serial::readiness(t),
         Object::Unix(u) => super::unix::readiness(u),
         Object::Epoll(e) => {
             if e.has_ready() {
@@ -131,6 +132,7 @@ pub fn events_count(object: &Object) -> u64 {
         Object::PidFd(p) => u64::from(p.ended()),
         Object::Inotify(i) => i.changes(),
         Object::Pty(end) => super::pty::changes(end),
+        Object::Serial(t) => super::serial::changes(t),
         Object::Console(_) | Object::File(_) | Object::Device(_) | Object::Nt(_) => 0,
     }
 }
@@ -180,6 +182,7 @@ impl Watch {
             Object::PidFd(p) => self.add_queue(&p.life.waiters),
             Object::Inotify(i) => self.add_queue(&i.waiters),
             Object::Pty(end) => self.add_queue(&end.pty.waiters),
+            Object::Serial(t) => self.add_queue(&t.waiters),
             Object::Socket(_) | Object::Epoll(_) => self.polled = true,
             // Always ready: nothing to wait for.
             Object::Console(_) | Object::File(_) | Object::Device(_) | Object::Nt(_) => {}

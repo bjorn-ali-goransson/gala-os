@@ -160,6 +160,8 @@ pub enum Object {
     Nt(KArc<super::ntio::NtFile>),
     /// A pseudo-terminal's master or slave (`lx::pty`).
     Pty(super::pty::End),
+    /// A serial port: `/dev/ttyS1`, `/dev/ttyUSB0` (`lx::serial`).
+    Serial(KArc<super::serial::Tty>),
 }
 
 impl Drop for Fd {
@@ -192,6 +194,8 @@ impl Drop for Fd {
             // A unix socket's last description: its name is free, its
             // connection's side closes.
             Object::Unix(u) => u.release(),
+            // Its termios stays for the port's next open.
+            Object::Serial(t) => super::serial::closed(t),
             Object::Console(_)
             | Object::File(_)
             | Object::Device(_)
@@ -232,6 +236,7 @@ impl Fd {
             | Object::PidFd(_)
             | Object::Inotify(_)
             | Object::Pty(_)
+            | Object::Serial(_)
             | Object::Nt(_) => {}
         }
         Fd { object, nonblock: AtomicBool::new(nonblock), watchers: IrqMutex::new(Vec::new()) }
@@ -1057,6 +1062,7 @@ pub fn dump() {
                     crate::info!("lx: pid {} fd {i}: windows {:?}", p.pid, n.kind);
                 }
                 Object::Pty(end) => super::pty::describe(p.pid, i, end),
+                Object::Serial(t) => super::serial::describe(p.pid, i, t),
                 // Connected ones too (`unix::dump` lists only the named):
                 // an X or Wayland client's connection, its bytes queued
                 // each way and the threads on it.

@@ -387,6 +387,17 @@ pub trait Firmware {
     }
 }
 
+/// A UART's interrupt as the platform routed it (x86-64: an ISA
+/// interrupt through the I/O APIC).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UartIrq {
+    /// The global system interrupt and the vector it arrives on.
+    pub gsi: u32,
+    pub vector: u8,
+    pub level: bool,
+    pub active_low: bool,
+}
+
 /// The machine's serial ports beyond the kernel's log (nt::serial): each
 /// a 16550's eight registers, and the USB serial adapters (CDC-ACM, FTDI:
 /// `usb::serial`'s types, the requests `usb` turns into each adapter's).
@@ -411,6 +422,14 @@ pub trait SerialPorts {
     }
     /// Writes register `reg` (0-7) of port `index`.
     fn uart_write(_index: usize, _reg: u8, _value: u8) {}
+    /// Routes UART `index`'s interrupt to `handler` (called with the
+    /// index in interrupt context), masked until `uart_irq_enable`: where
+    /// it goes, or None (the platform says why in its log).
+    fn uart_route(_index: usize, _handler: fn(usize)) -> Option<UartIrq> {
+        None
+    }
+    /// Unmasks (`on`) or masks UART `index`'s routed interrupt.
+    fn uart_irq_enable(_index: usize, _on: bool) {}
     /// Whether USB serial adapters may come (a USB controller is in use):
     /// the ports are then followed as they come and go.
     fn usb_serial_offered() -> bool {
@@ -837,6 +856,14 @@ pub fn uart_write(index: usize, reg: u8, value: u8) {
     <P as SerialPorts>::uart_write(index, reg, value)
 }
 #[inline]
+pub fn uart_route(index: usize, handler: fn(usize)) -> Option<UartIrq> {
+    <P as SerialPorts>::uart_route(index, handler)
+}
+
+pub fn uart_irq_enable(index: usize, on: bool) {
+    <P as SerialPorts>::uart_irq_enable(index, on)
+}
+
 pub fn usb_serial_offered() -> bool {
     <P as SerialPorts>::usb_serial_offered()
 }

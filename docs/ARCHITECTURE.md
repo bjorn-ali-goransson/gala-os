@@ -2699,6 +2699,32 @@ and drives the tick source through `arch::timer` (x86-64's local APIC
 timer and its calibration below, in `arch/x86_64/timer.rs` and
 `apic.rs`).
 
+### Device interrupts: the I/O APIC
+
+`arch::x86_64::ioapic` (x86-64 only) carries the ISA interrupts a
+driver asks for; nothing else is routed through it yet (PCI devices
+are polled or use MSI where they have it). The first time a driver
+routes an interrupt (`ioapic::bring_up`, under the `ioapic` lock) it reads the MADT's I/O APIC entries (type 1:
+id, address, first GSI; at most 4) and its interrupt source overrides
+(type 2, bus 0: ISA IRQ to GSI with polarity and trigger; at most 16)
+(`boot::acpi::read_ioapics`, host-tested), maps each I/O APIC, masks
+every redirection entry, and masks both 8259 PICs (0x21 and 0xa1 =
+0xff) so that nothing reaches the CPU from them. `ioapic::route_isa(irq,
+handler)` finds the GSI (the override's, else the IRQ itself: ISA's
+default is edge, active high), the I/O APIC and pin that serve it,
+installs the handler on vector 0x40 + IRQ and writes the entry, still
+masked, delivered to the boot CPU's APIC id (fixed delivery, physical
+destination; an id above 255 cannot be named and fails the route);
+`set_enabled` unmasks and masks it; the handler ends with the local
+APIC's EOI. The log has each I/O APIC (`ioapic: I/O APIC 0 at
+0xfec00000: GSIs 0 to 23 (version 0x20), all masked`), each override,
+the PICs masked and each route (`ioapic: ISA IRQ 3 -> GSI 3 (I/O APIC 0
+pin 3), vector 0x43, edge, active high, to APIC id 0 (masked until its
+driver enables it)`); without a MADT I/O APIC nothing is routed and
+the driver that asked logs why (`IoApicError`) and what it loses. The first user is the
+serial driver's UART ("Serial ports"). aarch64's GIC routes no device
+interrupt yet.
+
 ### Calibration
 
 `arch::apic::calibrate`, with the arithmetic in `clockcal.rs`
@@ -12664,8 +12690,10 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
 
 ## Serial ports
 
-ROADMAP SER steps 1 to 3: a Windows program reaches a serial port as on
-Windows, a PC's UART or a USB serial adapter. `kernel/src/nt/serial/`
+ROADMAP SER steps 1 to 4: a Windows program reaches a serial port as on
+Windows, a PC's UART or a USB serial adapter, and a Linux program the
+same ports as `/dev/ttyS1`, `/dev/ttyUSB<n>` and `/dev/ttyACM<n>`
+("Linux programs" below). `kernel/src/nt/serial/`
 is the driver; kernel32's comm functions (`user/kernel32/src/comm.rs`)
 are each one or a few IOCTL_SERIAL_* requests of ntddser.h on the
 port's handle, as Microsoft documents both sides.
@@ -12747,13 +12775,31 @@ DTR and RTS (not on a gone port). FILE_FS_DEVICE_INFORMATION says
 FILE_DEVICE_SERIAL_PORT (GetFileType: FILE_TYPE_CHAR). A handover
 refuses while a port is open.
 
-**Receiving: polled.** No interrupt is routed (no I/O APIC driver, no
-xHCI interrupter: ROADMAP Known issues "The serial ports are polled"),
-so the `serial` kernel thread reads each open port every millisecond
-(the UART's line status, a USB adapter's completed transfers), moving
-up to 256 bytes into the port's input queue (`ring`, 4 KiB, grown by
-SetupComm up to 1 MiB, never shrunk), and sleeps on an event while no
-port is open and no adapter comes or goes. On the way in: a line error
+**Receiving: the UART's interrupt, a USB adapter's poll.** The UART's
+ISA IRQ (3 for COM2) is routed through the I/O APIC when the port is
+published ("Interrupts and time": vector 0x40 + IRQ, the MADT's
+override applied; a route that cannot be made leaves the port
+unpublished with a `serial:` warning) and enabled only while the port
+is open: the I/O APIC pin unmasked first, then MCR's OUT2 (which gates
+a PC UART's IRQ line) and IER's four causes (received data,
+transmitter empty, line status, modem status); the close turns them
+off in the reverse order. The IRQ is edge triggered, so the handler
+(`Port::interrupt`, under the ports' lock) reads IIR until it says
+nothing is pending, serving each cause: the bytes into the port's input
+queue, LSR's errors, MSR's changes, the transmit FIFO refilled from a
+pending write; after 32 rounds with a cause still pending it turns IER
+off and on again so the UART raises a fresh edge (counted as "raised
+again"). Then it wakes the port's waiters and the `serial` kernel
+thread, which reports what the interrupt saw (the log lines and events
+below, outside the interrupt) and completes the pending requests it
+made ready. A USB adapter has no interrupt (no xHCI interrupter:
+ROADMAP Known issues "USB serial adapters are polled"): the thread
+takes each open adapter's completed transfers every millisecond. With
+nothing to poll the thread sleeps on an event until a port is opened,
+an interrupt or a request needs it, or the earliest pending request's
+deadline. Either way, up to 256 bytes at a time go into the port's
+input queue (`ring`, 4 KiB, grown by SetupComm up to 1 MiB, never
+shrunk). On the way in: a line error
 (overrun, parity, framing, break) is counted and kept for
 ClearCommError (SERIAL_ERROR_*); ErrorChar replaces a byte with a
 parity or framing error (the UART's) and BreakChar stands for a break
@@ -12762,15 +12808,20 @@ everything while DSR is off with DSR_SENSITIVITY; a full queue loses
 the byte (SERIAL_ERROR_QUEUEOVERRUN). A receive handshake
 (DTR_HANDSHAKE, RTS_HANDSHAKE) drops its line when fewer than
 XoffLimit bytes of room are left and raises it again once no more than
-XonLimit are queued. The modem lines are read at every poll; a change
+XonLimit are queued. The modem lines are read at every interrupt or
+poll (and by GetCommModemStatus and GetCommStatus); a change
 of CTS, DSR or DCD, a ring's end, a byte, the event character, a break,
 an error, the queue 80% full and the transmitter empty are the EV_*
 events, kept when the mask holds them.
 
-**Sending.** A write is handed to the transport by the writing thread,
-as much as it has room for (the UART's 16-byte FIFO when the line
-status says it is empty, a USB adapter's free transmit slot) whenever
-no output handshake (CTS, DSR, DCD) holds it, waiting a tick between.
+**Sending.** A synchronous write is handed to the transport by the
+writing thread, as much as it has room for (the UART's 16-byte FIFO
+when the line status says it is empty, a USB adapter's free transmit
+slot) whenever no output handshake (CTS, DSR, DCD) holds it, waiting
+for the next transmitter-empty interrupt (on the UART) or a tick
+between; a pending write is fed the same way by the interrupt and the
+`serial` thread. EV_TXEMPTY is the transmitter going empty with no
+write in progress.
 It completes once its last byte is handed over: there is no output
 queue (ClearCommError's cbOutQue is 0), and FlushFileBuffers waits
 until the transmitter is idle. TransmitCommChar sends its byte at once
@@ -12798,9 +12849,30 @@ PURGE_TXABORT end the reads and writes started before them
 ends a WaitCommEvent in progress with no events. One WaitCommEvent at
 a time (a second is STATUS_INVALID_PARAMETER).
 
-**Every request completes in its call**, an overlapped handle's
-included (its event, completion routine and completion port report
-it); requests that pend are in ROADMAP SER.
+**Synchronous and overlapped handles.** On a handle opened for
+synchronous I/O (FILE_SYNCHRONOUS_IO_*, what CreateFile gives without
+FILE_FLAG_OVERLAPPED) every request completes in its call. On an
+overlapped handle a read, a write and WAIT_ON_MASK that cannot finish
+at once pend (`serial::start`): the call returns STATUS_PENDING
+(ERROR_IO_PENDING), the request (its `notify::Request`: the
+IO_STATUS_BLOCK, the event, the completion port packet reserved at the
+start, the APC) is kept on the port, at most 16 (beyond,
+STATUS_INSUFFICIENT_RESOURCES), and the `serial` thread completes it
+when its bytes have come or gone, its timeouts end (a read's total and
+interval, a write's total, measured from when it became the current
+request) or its event comes. A request that finishes in the call
+completes there through the same notification (with
+FILE_SKIP_COMPLETION_PORT_ON_SUCCESS and FILE_SKIP_SET_EVENT_ON_HANDLE
+honoured: SetFileCompletionNotificationModes). Reads are served in
+order, so are writes. Ending early, each with STATUS_CANCELLED
+(ERROR_OPERATION_ABORTED) and no bytes: NtCancelIoFileEx (CancelIo,
+CancelIoEx: the caller's requests, or the one whose IO_STATUS_BLOCK it
+names; STATUS_NOT_FOUND when none), PURGE_RXABORT (the reads),
+PURGE_TXABORT (the writes), the close (all); SetCommMask completes a
+pending WaitCommEvent successfully with mask 0. A cancelled read's
+bytes already taken from the queue are dropped (what Windows does is
+unmeasured: ROADMAP SER). FileCompletionInformation associates the
+handle with a completion port.
 
 **The requests.** BAUD_RATE and LINE_CONTROL (as the transport can
 take them, above), HANDFLOW (the documented invalid bits and limits
@@ -12817,8 +12889,9 @@ control (AUTO_TRANSMIT, AUTO_RECEIVE), RTS toggling, SET_XON, SET_XOFF
 and the rest are ledger rows (`serial`), the settings kept but not
 acted on, or STATUS_NOT_SUPPORTED / STATUS_INVALID_DEVICE_REQUEST.
 
-**Locks.** `serial.ports` (an `IrqMutex`) is taken before the USB
-controller's: the poll and the requests call the transport under the
+**Locks.** `serial.ports` (an `IrqMutex`) is taken by the UART's
+interrupt handler (so never held with interrupts on), and before the
+USB controller's: the poll and the requests call the transport under the
 ports' lock, so a setting's control transfer runs with interrupts off
 on that CPU (a limit in ROADMAP SER, until the controller has its
 interrupter); a new adapter's first settings are sent before the
@@ -12833,29 +12906,101 @@ line, and at the close), the first line error of each kind per open
 and a full queue (warnings), modem line changes, the close with the
 bytes each way, the reads and writes and the errors, and an adapter
 gone (`serial: COM3: the device is gone (... removed; pid N has it
-open: its requests fail from now on)`). The adapter's side is `usb:
+open: its requests fail from now on)`). The UART's route is logged
+when the port is published (`serial: \Device\Serial1 (COM2): a 16550
+at I/O 0x2f8, IRQ 3 (GSI 3, vector 0x43, edge; on while open); /dev/ttyS1 under Linux`, after
+the `ioapic:` line that made it), the open says whether the handle is
+synchronous or overlapped, each cancelled pending request is a line
+(`serial: COM2: a pending read of pid 4 cancelled (0 bytes it had
+taken are dropped)`), and the close line adds the requests that
+pended and were cancelled and the interrupts by cause (received,
+transmit, line status, modem status, nothing pending, raised again).
+The adapter's side is `usb:
 serial:` ("USB"). `events=serial`: attached and gone (a USB port's
 device, name, kind, USB port and device id), open (with the kind),
-refused, close (with the counts), settings, timeouts, purge, every line
-error and lost byte, lines. The state dump's `statedump: serial:` line
+refused, close (with the counts, the requests pended and cancelled and
+the interrupts by cause), settings, timeouts, purge, every line error
+(with how many of its kind) and lost byte, lines, and each request
+that pends (`pending`: the operation), completes
+(`completed`: its status and bytes) or is cancelled (`cancel`: how
+many). The state dump's `statedump: serial:` line
 has each port with its transport (`COM3 (\Device\USBSER000, FTDI on USB
 port 5 ...)`): open by whom, closed or gone, its settings, lines,
 queue, counts, errors, mask and history, its waiters (and whether one
-is in WaitCommEvent) and its timeouts.
+is in WaitCommEvent), its pending requests, its timeouts and its
+interrupt counts (or "polled every millisecond" for an adapter).
+
+**Linux programs** (`lx::serial`). Each port has a Linux name, given
+when it is named: the UART `ttyS<n>` (COM2 is `ttyS1`), an FTDI
+`ttyUSB<n>` and a CDC-ACM function `ttyACM<n>`, each the lowest number
+free (the `serial:` line that names the port says it). `open` of
+`/dev/<name>` (`DeviceKind::Serial`: a character device with Linux's
+numbers, 4:64+n, 188:n, 166:n, mode 0660) opens the port through
+`serial::open` as `Opener::Linux` (one open at a time across both
+personalities: EBUSY for a second) and makes an `Object::Serial`
+holding it until the last duplicate closes. Its termios is the port's
+setting: the speed (CBAUD, TCSETS2's BOTHER as its code; B0 drops DTR
+and RTS), CSIZE, PARENB/PARODD/CMSPAR and CSTOPB are the line through
+the port's own IOCTL_SERIAL_* requests (a setting the transport refuses
+keeps the old one, which TCGETS then shows, ledgered), CRTSCTS the
+RTS/CTS handshake (`serial::set_linux_flow`); the open sets DTR and RTS
+on and no other handshake or replacement. A port starts as stty(1)
+shows one (9600, `cs8 cread hupcl clocal`, the pty's other flags and
+characters: `Termios::fresh_serial`) and keeps its termios from one
+open to the next (`SAVED`, by Linux name). The bytes go through the
+pty's line discipline (`pty::Ldisc`): what the port received is taken
+without waiting (`serial::take`) and typed into it, its echo written
+back; a write goes through c_oflag and then to the port with no
+timeouts. Reads honour canonical mode and VMIN/VTIME as termios(3)
+says (VMIN n waits for n bytes or the count asked, VTIME the first
+byte's or the interval since the last), O_NONBLOCK returns what is
+there or EAGAIN; the port wakes the descriptor's `Waiters` with its
+own waiters (`serial::watch`), so blocking reads, poll, select and
+epoll wait there. TIOCMGET/TIOCMSET/TIOCMBIS/TIOCMBIC are DTR and RTS
+(set) and CTS, DSR, CD, RI (read); TCFLSH the queues; FIONREAD/TIOCINQ
+what the line discipline has readable; TIOCOUTQ 0; TIOCSBRK, TIOCCBRK
+and TCSBRK (a break of 250 ms, or with an argument tcdrain:
+FlushFileBuffers' wait for the transmitter); TCSETSW and TCSETSF drain
+first (TCSETSF also flushes the input); TIOCGWINSZ answers (isatty).
+Limits, each ledgered when a program asks (ROADMAP SER): a write
+blocks until handed to the transport whatever O_NONBLOCK says, and a
+signal does not interrupt it; CLOCAL off does not wait for carrier;
+HUPCL off still drops DTR and RTS at the close; PARMRK, INPCK, IGNPAR
+and IXON/IXOFF are not applied; ISIG raises nothing (a serial port is
+never a controlling terminal). The log has the open (`serial: COM2
+(16550) opened by pid P as /dev/ttyS1 (linux): ...`) and each request
+that changed something (`serial: COM2 (/dev/ttyS1): TCSETSF by pid P:
+115200 8N1, raw (VMIN 1, VTIME 0) (iflag ..., cflag ...)`, TIOCM*,
+TCFLSH, breaks), each also an `events=serial` `linux` event; the state
+dump has the descriptor (`lx: pid P fd N: /dev/ttyS1 (COM2): ...`).
 
 **Tests.** `serial_test` (scenario of the same name): QEMU's second
 serial port is a socket to xtask's peer (`SerialPeer`), which answers
 each line with the same line in upper case and logs `xtask: serial
 peer:` lines (each line and its answer, and a total) after the run.
+After the synchronous checks the test opens the port overlapped: a
+read that pends and completes with the peer's answer, a pending
+WaitCommEvent ended by a byte and one ended by SetCommMask, CancelIoEx
+(and ERROR_NOT_FOUND after), PURGE_RXABORT, a pending read ended by
+its timeout, and a completion port's packets for a read and for a
+WaitCommEvent cancelled by CancelIo.
 `usb_serial`: the same peer on QEMU's `usb-serial` (an FT232 on a
 `qemu-xhci`), COM3, `serial_test COM3 hotplug`: once the checks pass,
 xtask takes the device away (`device_del`) when the test says so, the
 test sees its handle fail and the port leave SERIALCOMM, xtask plugs it
 back (`device_add`) and the test talks through the port again. QEMU has
 no CDC-ACM device: ACM is covered by host tests only ("USB" Tests).
-Host tests: the ring, the divisor and LCR mapping, the timeouts, the
-IOCTL codes and COMMPROP layout; the USB protocols in `usb/serial` and
-`usb/xhci` tests.
+`lx_serial` and `lx_usb_serial` run user/lx/serial_test on
+`/dev/ttyS1` and `/dev/ttyUSB0` against the same peer: termios (a port
+nothing has set, raw 115200 8N1, 19200 7E2 and 8O1, CRTSCTS, BOTHER),
+the modem lines, readiness (poll, select, FIONREAD, TCFLSH), VMIN and
+VTIME, canonical lines, a break and tcdrain, the settings kept across a
+reopen; its transcript must be its expected.txt, written from the man
+pages (no Linux machine with a port has recorded it: lx_expect.rs
+`NOT_RECORDED`). Host tests: the ring, the divisor and LCR mapping,
+the timeouts, the IOCTL codes and COMMPROP layout; the USB protocols in
+`usb/serial` and `usb/xhci` tests; `lx::serial`'s device numbers and
+log text; lx_abi's `fresh_serial` against serial_test's transcript.
 
 ## Disk
 
@@ -22532,7 +22677,7 @@ leave nothing on a disk.
   shown. Not recordable
   on Linux (weston's headless backend has no input devices): its
   expected.txt is written from the protocol's specification and says so,
-  and lx-expect builds it and does not run it (`INPUT_TESTS`). Scenarios
+  and lx-expect builds it and does not run it (`NOT_RECORDED`). Scenarios
   `lx_wl_input` and `lx_wl_input_pie` (`wayland=trace`) run it on a
   headless desktop (`presenter=test`) with a screen check
   (`WL_INPUT_SCREEN`) that sends the input step by step, each after the
@@ -22748,6 +22893,9 @@ discipline):
 - Hang-up: every slave closed, the master's read is EIO (xterm's sign
   that its shell ended); every master closed, the slave reads end of
   file, its writes EIO, and the foreground group gets SIGHUP.
+- The serial ports' descriptors (`lx::serial`, "Serial ports") use the
+  same `Ldisc`: the port's received bytes are its input, its output
+  goes to the port.
 - Waits on the pty's `Waiters` (poll, select, epoll through
   `poll::Watch`). The state dump's `pty <n> master|slave` lines; the
   ledger's `pty ioctl` (requests not kept) and `pty` (IXON's VSTOP and
