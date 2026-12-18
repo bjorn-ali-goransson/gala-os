@@ -502,6 +502,12 @@ unusual), Linux 5.11+ for gala-um. The first build fetches the pinned
 Limine into `target/`. The `handover_next` kernel is built into
 `target/next`.
 
+A new handover record kind (`handover::version::KINDS`) changes the
+count the `hands over to` lines name: `handover_upgrade` expects the
+new count, `handover_downgrade_refused` (and its ARM twin) the older
+build's, one fewer (it does not know WRITER). `grep -n "section kinds"
+xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
+
 Both `handover_next` builds -- that kernel and the host unit tests
 `cargo xtask test` runs with the feature -- are made without the
 incremental cache (xtask sets `CARGO_INCREMENTAL=0` for them). They are
@@ -2292,6 +2298,17 @@ code `xtask/src/trust.rs`).
   character with a cursor sequence: for `boot_config_edited` xtask
   strips them and stops the VM at Limine's "Press a key to return to
   menu" / "System halted.".
+- **Two configs**: `boot/limine/limine.conf` is the CD's (every boot
+  file a module); `boot/limine/disk/limine.conf` is an installed
+  disk's (the plain boot files left to the kernel through
+  `/boot/gala.boot`, the boot table; ARCHITECTURE "The boot volume"),
+  enrolled in `EFI/BOOT/BOOT*.EFI` and `boot/limine/disk/
+  limine-bios.sys`. `gala setup` and xtask's `boot_disk` put the disk's
+  files in place of the CD's. So the image's `EFI/BOOT` loader refuses
+  the CD's config: a tree copied onto a disk by hand boots only once
+  `boot/limine/disk/*` is moved up into `boot/limine/`. A scenario that
+  must see a file served from the volume boots a made disk
+  (`MADE_BOOT_DISKS`); a CD scenario never does.
 - **An unsigned build** (a developer's own kernel, a quick experiment):
   `XTASK_UNSIGNED=1 cargo xtask ...` builds the kernels without a key and
   makes images without manifest, hashes or enrolment; the kernel logs

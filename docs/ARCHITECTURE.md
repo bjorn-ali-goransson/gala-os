@@ -2244,10 +2244,13 @@ references (`x64jit=off`).
 
 An installed disk (ROADMAP IN step 3; scenario `boot_from_disk`, its
 disk made by xtask's `boot_disk`) boots the same way: a GPT with an EFI
-system partition (FAT32, at 1 MiB) holding the image's tree unchanged
+system partition (FAT32, at 1 MiB) holding the image's tree
 (`EFI/BOOT/BOOTX64.EFI` is the firmware's removable-media path, so no
 boot entry is needed; Limine's `boot():` is the partition it was loaded
-from, and its enrolled hashes still match) and gala's C: partition after
+from), with the installed disk's own Limine config in place of the
+CD's: it loads the kernel, the manifest and the boot table and leaves
+the boot files on the partition, which the kernel reads a page at a
+time when they are used ("The boot volume") and gala's C: partition after
 it (`persist`, "C: kept on the disk"). On aarch64 the same layout boots
 from `EFI/BOOT/BOOTAA64.EFI`, which an aarch64 image and release carry
 in its place (`arm_install_to_disk`). xtask attaches no CD to such a
@@ -2267,8 +2270,8 @@ partition table and signature kept), which loads its second stage from
 a BIOS boot partition (GPT type `Hah!IdontNeedEFI`, partition 3, LBA 34
 to 2047: the gap before the EFI system partition); the second stage
 finds `boot/limine/limine-bios.sys` on the EFI system partition, which
-reads `boot/limine/limine.conf` there (its hash enrolled in
-limine-bios.sys as in the UEFI loader, R8). Limine sets a VBE mode for
+reads `boot/limine/limine.conf` there (the installed disk's config, its
+hash enrolled in that limine-bios.sys as in the UEFI loader, R8). Limine sets a VBE mode for
 the kernel's framebuffer request (1280x800 under QEMU's VGA), and the
 boot log says `firmware: BIOS x86_64`. The test images' BIOS boots run
 with `noscreen` (xtask), which leaves that framebuffer unused
@@ -2671,9 +2674,10 @@ the allocator (`mm::take_back_boot_memory`, `FrameAllocator::adopt`):
 
 The volume the bootloader read the kernel and the boot modules from:
 on an installed disk the EFI system partition (FAT32, IN step 3), on
-live media the CD. `fs::bootvol::find` (after `trust::boot`) looks for
-it so the boot files can be read from the disk when used instead of
-held in memory from boot (ROADMAP MEM step 2):
+live media the CD. `fs::bootvol::find` (after `trust::boot`) finds and
+checks it, and an installed disk's boot files are read from it when
+used instead of held in memory from boot (ROADMAP MEM step 2: 35 MB of
+a test image's, 12 MB of a release's, not loaded):
 
 - **Which volume**: Limine's `limine_file` for the kernel's own file
   carries the medium (`media_type`) and, for a GPT partition, the disk's
@@ -2682,9 +2686,11 @@ held in memory from boot (ROADMAP MEM step 2):
   (`nt::gpt::read` over `disk::read`) and takes the partition whose GUID
   and disk GUID are those: the GUID decides, not an index or a disk
   number, which differ between the firmware's numbering and the
-  kernel's. A CD, the network, an MBR disk and a kernel handed over to
-  (the record does not carry the volume yet) have none: their boot
-  files stay in memory as loaded.
+  kernel's. A kernel handed over to finds it the same way: the record
+  carries it (BOOT_VOLUME, "Kernel handover"), and the boot table's
+  module with the other modules (`boot_from_disk_handover`). A CD, the
+  network, an MBR disk and a record of an older writer have none: their
+  boot files stay in memory as loaded.
 - **Reading it**: `fs::fat32`, read-only, from Microsoft's FAT
   specification 1.03. Everything goes through `read(sector, buf)`
   relative to the volume, so the host tests read the installer's own
@@ -2714,8 +2720,8 @@ held in memory from boot (ROADMAP MEM step 2):
   the disk, later or again after eviction, is checked on its own
   (`bootvol::page_checked`, which holds its lock for the check only: a
   disk read waits, and lockdep stops a lock held across one). A list
-  that is not the manifest's is named with where it starts, and the
-  lists are not kept. One file (the largest up to 64 KiB) is read back a
+  that is not the manifest's is named with where it starts, and its
+  file is not served (the others' lists are kept). One file (the largest up to 64 KiB) is read back a
   page at a time, each page checked against its list and the whole
   against its SHA-256: the reader's path from a directory to a file's
   bytes, end to end, on every boot from a disk. A file's bytes are
@@ -2740,9 +2746,66 @@ held in memory from boot (ROADMAP MEM step 2):
   <what it is>; the boot files stay in memory as loaded`.
   `boot_pages_tampered` boots a disk whose `gala.pages` has a byte
   changed after sealing.
-- **Limits**: only GPT partitions; sectors of 512 bytes; the volume is
-  found and checked but its files are still read from the boot modules
-  (MEM step 2c: C:'s boot files backed by it).
+- **The boot table**: an installed disk's config (`boot/limine/disk/
+  limine.conf`, "Chain of trust" step 2) lists as modules only the
+  kernel, the manifest, what the kernel cannot read from the volume
+  itself (`tar:`/`tarw:` trees, the registry, kernels to hand over to)
+  and `/boot/gala.boot`, module string `boot table`: a line `<module
+  string>\t<path>` for every other boot file (xtask's `disk_config`).
+  The table is covered by the config's hash like any module; the files
+  it names, by the manifest's page lists. `bootvol::add_files` (the
+  module loop, in its place among the modules) opens each on the
+  volume, takes its entry in the manifest by path (its size must be the
+  file's, its page list kept) and its sectors (`fat32::runs`), and puts
+  it on C: where its module would have gone, without its bytes
+  (`ramfs::add_volume_file`). A file not there, of another size, not
+  listed or whose list was refused is not served, each with a warning.
+  With no boot volume, or a signed kernel without a verified manifest
+  and page lists, none is, and an error says so. An unsigned build
+  serves them unchecked.
+- **Serving a page** (`Backing::Volume` in `fs::ramfs`): a page of such
+  a file not in memory is missing as a page on the data area is
+  (`FsError::NotResident`, `Source::Volume`), and `nt::file::page_in`
+  reads it with the file system released (`bootvol::read_page`: the
+  page's sectors from the file's runs, copied under the table's lock,
+  read with none held, zeros past the end, then checked against its
+  list) before `fill` installs it. A page whose bytes are not its
+  list's is refused (STATUS_IO_DEVICE_ERROR to the read, a `file: page
+  <n> of <path> ... NOT read from the boot volume` warning). Reads,
+  image and data sections, `run=` (`find_program` reads a table file
+  from C:) all go through it.
+- **Leaving memory**: while the file is untouched (no write, no size
+  set, no writable view), a page read from the volume and given no
+  cluster is the volume's: `evict` lets it go like a written page
+  (`a_boot_volume_file_is_read_when_used_and_its_pages_leave_memory`),
+  `attach_area` does not dirty it, and `cache_stats` counts it apart
+  (`volume` in the `persist: free memory stays low` line). A changed
+  file is a boot module's as before: a write in part of a volume page
+  reads the page first, whatever the file's place (no data area, a
+  replay: `persist::mount` pages in and applies the record again); a
+  file cut and grown reads zeros past the cut (`fill` clears past the
+  backing's end); a snapshot of a changed file reads its other pages in
+  first (`with_pages(snapshot)`, and a read stopping short at such a
+  page is a page-in, not zeros).
+- **Invariant**: the served files do not change on the volume while a
+  kernel serves them (a page read after a change fails its check, it is
+  not taken). An update writes a release's files beside the old ones
+  and switches configs at the next boot; it does not rewrite a served
+  file in place (ROADMAP OTA).
+- **Locks**: anything reading a boot file may now wait for the disk;
+  a cache filled from one loads with its lock released and keeps the
+  first result (`nt::ntdll::cached`, `nt::wow64::dll`), since lockdep
+  stops a lock held across the read.
+- **The log lines**: `boot table: <n> files (<k> KiB) on C: read from
+  the boot volume when used, every page checked against its list when
+  read` (a warning ending `; <m> of the table's <t> NOT served` when
+  any was refused, each named before it: `boot table: <path> NOT
+  served: <why>`); at the end of a run, `boot volume: <n> files served,
+  <p> pages read (<k> KiB), <r> refused`.
+- **Limits**: only GPT partitions; sectors of 512 bytes; the live CD
+  and USB stick still load every boot file (gala has no CD or USB
+  storage driver to read them from yet); `tar:` trees are still
+  modules.
 
 ## Virtual memory
 
@@ -11853,7 +11916,12 @@ endpoint's I/O completion port.
   never sets it on accepted sockets).
 - **Invariant: a graceful shutdown follows the sends issued before
   it.** DISCONNECT with the send flag (shutdown SD_SEND/SD_BOTH) gives
-  the FIN to `net::tcp` at once only when no send is pending; otherwise
+  the FIN to `net::tcp` at once only when no send is pending, queued or
+  being served (a `Slot::Serving`: taken out by the thread copying its
+  bytes, which is often another CPU's sweep as the buffer drains; a
+  shutdown that counted only queued sends sent the FIN in that window and
+  lost the send's rest, `winsock_async_test` a few runs in ten under
+  load); otherwise
   the endpoint's `send_side` is AFTER_SENDS and the FIN goes once the
   last pending send has completed, failed or been cancelled
   (`fin_after_sends`, from `try_complete` and `cancel`). The call itself
@@ -11864,8 +11932,8 @@ endpoint's I/O completion port.
   soon as its own buffer is empty; a FIN sent then ended the stream and
   failed the send's rest (`sshd_forward` lost tens of KiB now and then;
   winsock_async_test sends 256 KiB, shuts down, and reads it all back).
-  Events (`events=net`): `afd shutdown after sends` (the sends and bytes
-  still pending), `afd send failed` (a pending send that failed: its
+  Events (`events=net`): `afd shutdown after sends` (the sends pending,
+  how many of them `serving`, and the bytes the queued ones have left), `afd send failed` (a pending send that failed: its
   status, bytes already queued and its length), `afd shutdown failed`.
 - **Receive flags** (afd_recv_params.msg_flags, Wine's layout):
   AFD_MSG_PEEK (0x80) leaves the bytes in the socket (Nginx peeks to
@@ -27001,6 +27069,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 36 | STOPPED | the tick count when the programs were stopped (optional, written with programs): the pause GalaHandoverPause reports |
 | 37 | FIRMWARE | the ACPI RSDP's physical address (optional): the next kernel reads the MADT, MCFG, FADT and SPCR again (its CPUs, PCI, PSCI, clock tables; aarch64's console and GIC before `BootInfo`, `boot::note_handover`) |
 | 38 | LEASE | the card's DHCP lease and its client's renew, rebind and expiry deadlines (optional, written whenever the client holds a lease, programs or not): the next kernel's client goes on with it ("The stack", DHCP) |
+| 39 | BOOT_VOLUME | the partition the boot files came from (`boot::BootVolume`: GPT disk and partition GUIDs and index, or MBR, CD, network; optional, written whenever the kernel knows it): the next kernel serves an installed disk's boot table from it ("The boot volume") |
 
 #### Memory
 
@@ -27473,7 +27542,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 38 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 39 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -27565,13 +27634,21 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
    of limine.conf>` puts the config's hash into the executable (Limine
    v11.4.1); it refuses an edited config with "CHECKSUM MISMATCH FOR
    CONFIG FILE". Enrollment comes before signing, so the signature
-   covers it. xtask (`seal`) enrolls it in the image's `EFI/BOOT`
-   executable (`BOOTX64.EFI`, or `BOOTAA64.EFI` in an aarch64 image) and
-   `boot/limine/limine-bios.sys`, and writes it the same way (after
-   Limine's `++CONFIG_B2SUM_SIGNATURE++` marker) into every executable
-   inside `limine-uefi-cd.bin` (the EFI system partition image a UEFI
-   machine boots a CD or USB stick from; it holds the executables of all
-   architectures and `enroll-config` patches only the first).
+   covers it. An image has two configs (xtask's `seal`): the CD's,
+   `boot/limine/limine.conf`, every boot file a module, enrolled in
+   `boot/limine/limine-bios.sys` (BIOS from the CD) and written the same
+   way (after Limine's `++CONFIG_B2SUM_SIGNATURE++` marker) into every
+   executable inside `limine-uefi-cd.bin` (the EFI system partition
+   image a UEFI machine boots a CD or USB stick from; it holds the
+   executables of all architectures and `enroll-config` patches only the
+   first); and the installed disk's, `boot/limine/disk/limine.conf`
+   (`trust::disk_config`: the plain boot files leave it for the boot
+   table, "The boot volume"), enrolled in the image's `EFI/BOOT`
+   executable (`BOOTX64.EFI`, or `BOOTAA64.EFI` in an aarch64 image),
+   which only a disk boots, and in `boot/limine/disk/limine-bios.sys`.
+   `gala setup` installs the disk's in place of the CD's
+   (`install::installed`; xtask's `boot_disk` the same,
+   `trust::as_installed`).
 3. **Config to kernel and modules**: every path in `limine.conf` (the
    kernel, each boot module, the manifest) ends in `#<BLAKE2B>`, and the
    config sets `hash_mismatch_panic: yes`, so Limine refuses a changed

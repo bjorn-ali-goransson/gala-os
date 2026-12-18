@@ -295,6 +295,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             add_tree(dir, module.path, module.data, false);
         } else if let Some(dir) = module.cmdline.strip_prefix("tarw:") {
             add_tree(dir, module.path, module.data, true);
+        } else if module.cmdline == fs::bootvol::TABLE_STRING {
+            // An installed disk's boot table: its files are read from the
+            // boot volume when used, not loaded (ROADMAP MEM step 2).
+            fs::bootvol::add_files(module.data);
         } else if module.cmdline == "registry" {
             // A scenario's registry keys (nt::registry::load_more).
             let loaded = core::str::from_utf8(module.data)
@@ -839,6 +843,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     nt::desktop::log_clock_stats();
     nt::log_armed_stats();
     info!("nt: {}", nt::stats::Summary);
+    if fs::bootvol::serving() {
+        info!("boot volume: {}", fs::bootvol::Summary);
+    }
     if nt::persist::has_area() {
         info!("persist: {}", nt::persist::Summary);
     }
@@ -1729,16 +1736,55 @@ fn join_dir<'b>(buf: &'b mut [u8; 512], dir: &str, sub: &str) -> Option<&'b str>
     core::str::from_utf8(&buf[..len]).ok()
 }
 
-/// The program `name`: a boot module, or a file in a `tar:` module (a
-/// directory tree); its file name, contents and directory on C: (in
+/// A program's bytes (`find_program`): a boot module's, or read from C:
+/// (a boot file the boot volume serves, which is in no module).
+enum ProgramData {
+    Module(&'static [u8]),
+    Read(alloc::vec::Vec<u8>),
+}
+
+impl core::ops::Deref for ProgramData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            ProgramData::Module(data) => data,
+            ProgramData::Read(data) => data,
+        }
+    }
+}
+
+/// The program `name`: a boot module, a file in a `tar:` module (a
+/// directory tree), or a file of the boot table (an installed disk's,
+/// read from C:); its file name, contents and directory on C: (in
 /// `buf`).
 fn find_program<'b>(
     info: &BootInfo,
     name: &str,
     buf: &'b mut [u8; 512],
-) -> Option<(&'static str, &'static [u8], &'b str)> {
+) -> Option<(&'static str, ProgramData, &'b str)> {
     if let Some(module) = info.modules.find(name) {
-        return Some((module.file_name(), module.data, join_dir(buf, module.cmdline, "")?));
+        let dir = join_dir(buf, module.cmdline, "")?;
+        return Some((module.file_name(), ProgramData::Module(module.data), dir));
+    }
+    if let Some((file, dir)) = fs::bootvol::table_file(name) {
+        let dir = join_dir(buf, if dir.is_empty() { "gala" } else { dir }, "")?;
+        let mut path = [0u8; 600];
+        let mut w = Cursor { buf: &mut path, at: 0 };
+        // `\\a\\b\\file`, from the volume's root (`nt::file::lookup`).
+        for part in dir.split('/').filter(|p| !p.is_empty()) {
+            let _ = core::fmt::Write::write_fmt(&mut w, format_args!("\\{part}"));
+        }
+        let _ = core::fmt::Write::write_fmt(&mut w, format_args!("\\{file}"));
+        let at = w.at;
+        let path = core::str::from_utf8(&path[..at]).ok()?;
+        let read = nt::file::lookup(path).and_then(nt::file::read_all);
+        return match read {
+            Ok(data) => Some((file, ProgramData::Read(data), dir)),
+            Err(e) => {
+                error!("run: {name} is in the boot table but C:{path} cannot be read: {e:?}");
+                None
+            }
+        };
     }
     for module in info.modules.iter() {
         let Some(dir) = module.cmdline.strip_prefix("tar:") else { continue };
@@ -1763,7 +1809,7 @@ fn find_program<'b>(
             if !entry.directory && matches {
                 let sub = entry.path.rsplit_once('/').map_or("", |(sub, _)| sub);
                 let (file, data) = (entry.name, entry.data);
-                return Some((file, data, join_dir(buf, dir, sub)?));
+                return Some((file, ProgramData::Module(data), join_dir(buf, dir, sub)?));
             }
         }
     }
@@ -1983,7 +2029,7 @@ fn start_program(
     let Some((file_name, data, directory)) = find_program(info, name, &mut buf) else {
         panic!("start: no boot module named {name:?}");
     };
-    match nt::process::spawn_from_pe(file_name, directory, data, args, None, console, false) {
+    match nt::process::spawn_from_pe(file_name, directory, &data, args, None, console, false) {
         Ok((process, _thread)) => {
             info!(
                 "start: {} (pid {}, as {})",
@@ -2258,7 +2304,7 @@ fn run_program(
             info!("run: {directory}/{file_name} ({} bytes)", data.len());
             // Suspended, so the address space below is taken before the
             // program can run: see `await_program`.
-            nt::process::spawn_from_pe(file_name, directory, data, args, cwd, console, true)
+            nt::process::spawn_from_pe(file_name, directory, &data, args, cwd, console, true)
                 .map(|(process, main)| (process, Some(main)))
         }
     };

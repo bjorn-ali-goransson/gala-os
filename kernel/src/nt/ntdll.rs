@@ -45,16 +45,29 @@ static NTDLL32: IrqMutex<Option<Option<Ntdll>>> = IrqMutex::new(None);
 #[cfg(emulates_x64)]
 static NTDLL_X64: IrqMutex<Option<Option<Ntdll>>> = IrqMutex::new(None);
 
+/// What `slot` holds, loaded with `load` first if it holds nothing yet:
+/// with the lock released, since reading the file may wait for a disk (its
+/// pages on a disk-backed C:, or an installed disk's boot volume). Two
+/// first uses at once both load; the first to finish is kept.
+fn cached(
+    slot: &IrqMutex<Option<Option<Ntdll>>>,
+    load: impl FnOnce() -> Option<Ntdll>,
+) -> Option<Ntdll> {
+    if let Some(known) = slot.lock().as_ref() {
+        return known.clone();
+    }
+    let loaded = load();
+    slot.lock().get_or_insert(loaded).clone()
+}
+
 /// The system ntdll, if there is one.
 pub fn get() -> Option<Ntdll> {
-    let mut slot = NTDLL.lock();
-    slot.get_or_insert_with(|| load(PATH, false, None)).clone()
+    cached(&NTDLL, || load(PATH, false, None))
 }
 
 /// The 32-bit ntdll (SysWOW64), if there is one: a PE32 image.
 pub fn get32() -> Option<Ntdll> {
-    let mut slot = NTDLL32.lock();
-    slot.get_or_insert_with(|| load(PATH32, true, None)).clone()
+    cached(&NTDLL32, || load(PATH32, true, None))
 }
 
 /// The ntdll of a 64-bit process of `guest`: the system one, or an x64
@@ -64,11 +77,7 @@ pub fn get_for(guest: super::abi::Guest) -> Option<Ntdll> {
         super::abi::Guest::Native => get(),
         #[cfg(emulates_x64)]
         super::abi::Guest::X64 => {
-            let mut slot = NTDLL_X64.lock();
-            slot.get_or_insert_with(|| {
-                load(PATH_X64, false, Some(super::pe::IMAGE_FILE_MACHINE_AMD64))
-            })
-            .clone()
+            cached(&NTDLL_X64, || load(PATH_X64, false, Some(super::pe::IMAGE_FILE_MACHINE_AMD64)))
         }
     }
 }

@@ -9,7 +9,11 @@
 //!   module `/boot/gala.manifest`, the page lists beside it in
 //!   `/boot/gala.pages` (read by the kernel from the boot volume, not a
 //!   module); the kernel is built with the key's public half
-//!   (`GALA_TRUST_KEY`) and checks it.
+//!   (`GALA_TRUST_KEY`) and checks it;
+//! - an installed disk's own config (`DISK_DIR`, `disk_config`): the plain
+//!   boot files leave it for the boot table `/boot/gala.boot`, which the
+//!   kernel serves from the boot volume, each page checked against its
+//!   list; enrolled in the executables only a disk boots.
 //!
 //! The test key is made on first use in `target/trust/` (never committed).
 //! `XTASK_UNSIGNED=1` builds as before R8: kernels without a key, no
@@ -39,9 +43,10 @@ pub struct Signing {
     pub edit_config: bool,
     /// Limine's own output on the serial port (`serial: yes`).
     pub limine_serial: bool,
-    /// A byte of `/boot/gala.pages` changed after sealing (the kernel
-    /// refuses the page list it is in; Limine does not read the file).
-    pub tamper_pages: bool,
+    /// A byte of this boot file's page list in `/boot/gala.pages` (a
+    /// name in /boot) changed after sealing: the kernel refuses that list
+    /// and does not serve the file (Limine does not read the lists).
+    pub tamper_pages: Option<&'static str>,
 }
 
 /// The release a test image is signed as.
@@ -53,7 +58,7 @@ pub const DEFAULT: Signing = Signing {
     tamper: None,
     edit_config: false,
     limine_serial: false,
-    tamper_pages: false,
+    tamper_pages: None,
 };
 
 /// Scenarios signed differently (by scenario name).
@@ -63,7 +68,7 @@ pub const SCENARIO_SIGNING: &[(&str, Signing)] = &[
     // Limine (UEFI) refuses a config changed after it was enrolled.
     ("boot_config_edited", Signing { edit_config: true, limine_serial: true, ..DEFAULT }),
     // The kernel refuses a page list that is not the manifest's.
-    ("boot_pages_tampered", Signing { tamper_pages: true, ..DEFAULT }),
+    ("boot_pages_tampered", Signing { tamper_pages: Some("go_os.exe"), ..DEFAULT }),
     // The kernel refuses to hand over to an image not in the manifest.
     (
         "handover_unsigned_refused",
@@ -209,11 +214,22 @@ fn unhex32(s: &str) -> Result<[u8; 32]> {
 
 /// Seals the image tree `iso_root` whose limine.conf is `config` (not
 /// written yet): the signed manifest, the config's hashes, the enrolled
-/// executables; then what `signing` changes on purpose.
+/// executables; then what `signing` changes on purpose. Also an
+/// installed disk's own config (`DISK_DIR`): the same without the boot
+/// files the kernel reads from the boot volume (`disk_config`), enrolled
+/// in the executables only a disk boots.
 pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> {
     let boot = iso_root.join("boot");
     let conf_path = boot.join("limine/limine.conf");
+    let disk_dir = iso_root.join(DISK_DIR);
+    fs::create_dir_all(&disk_dir).map_err(|e| format!("creating {disk_dir:?}: {e}"))?;
+    let disk_conf_path = disk_dir.join("limine.conf");
     if unsigned() {
+        let (disk_config, table) = disk_config(config);
+        fs::write(boot.join(TABLE_NAME), table)
+            .map_err(|e| format!("writing {TABLE_NAME}: {e}"))?;
+        fs::write(&disk_conf_path, disk_config)
+            .map_err(|e| format!("writing {disk_conf_path:?}: {e}"))?;
         fs::write(&conf_path, config).map_err(|e| format!("writing {conf_path:?}: {e}"))?;
         return Ok(config.to_string());
     }
@@ -226,6 +242,10 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
             .map_err(|e| format!("writing kernel-unsigned: {e}"))?;
         config += "    module_path: boot():/boot/kernel-unsigned\n";
     }
+    // The installed disk's config and its boot table (in the manifest
+    // like any boot file).
+    let (mut disk_config, table) = disk_config(&config);
+    fs::write(boot.join(TABLE_NAME), table).map_err(|e| format!("writing {TABLE_NAME}: {e}"))?;
     // Step 4-5: the manifest of every file in /boot (the kernel and the
     // modules), but those left out on purpose.
     let mut names: Vec<String> = fs::read_dir(&boot)
@@ -251,11 +271,14 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
     let sha = hash_files("sha256sum", &paths)?;
     let mut entries = Vec::new();
     let mut pages = Vec::new();
+    // Where each file's list starts in the lists' file.
+    let mut list_at = std::collections::HashMap::new();
     let full_paths: Vec<String> = names.iter().map(|n| format!("/boot/{n}")).collect();
     for ((path, file), hash) in full_paths.iter().zip(&paths).zip(&sha) {
         let size = fs::metadata(file).map_err(|e| format!("{file:?}: {e}"))?.len();
         let list = page_list(file, hash, size)?;
         let pages_sha256 = Some(sha256::digest(&list));
+        list_at.insert(path.clone(), pages.len());
         pages.extend_from_slice(&list);
         entries.push(manifest::Entry { path, size, sha256: unhex32(hash)?, pages_sha256 });
     }
@@ -272,9 +295,48 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
         .ok_or("manifest: a path is too long")?;
     fs::write(boot.join("gala.manifest"), &bytes)
         .map_err(|e| format!("writing gala.manifest: {e}"))?;
-    config += "    module_path: boot():/boot/gala.manifest\n    module_string: manifest\n";
+    let manifest_module =
+        "    module_path: boot():/boot/gala.manifest\n    module_string: manifest\n";
+    config += manifest_module;
+    disk_config += manifest_module;
 
     // Steps 2-3: `#<BLAKE2B>` after every path, Limine refusing a mismatch.
+    let sealed = hashed(iso_root, &config, signing)?;
+    fs::write(&conf_path, &sealed).map_err(|e| format!("writing {conf_path:?}: {e}"))?;
+    let disk_sealed = hashed(iso_root, &disk_config, signing)?;
+    fs::write(&disk_conf_path, &disk_sealed)
+        .map_err(|e| format!("writing {disk_conf_path:?}: {e}"))?;
+    let conf_hash = hash_files("b2sum", &[conf_path.clone(), disk_conf_path])?;
+    enroll(iso_root, &conf_hash[0], &conf_hash[1])?;
+
+    // What a scenario changes after sealing, for Limine to find.
+    if let Some(name) = signing.tamper {
+        let path = boot.join(name);
+        let mut b = fs::read(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
+        let at = b.len() / 2;
+        b[at] ^= 0x01;
+        fs::write(&path, b).map_err(|e| format!("writing {path:?}: {e}"))?;
+    }
+    if let Some(name) = signing.tamper_pages {
+        let path = boot.join(PAGES_NAME);
+        let mut b = fs::read(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
+        let at = *list_at
+            .get(&format!("/boot/{name}"))
+            .ok_or_else(|| format!("tamper_pages: no {name} in /boot"))?;
+        b[at] ^= 0x01;
+        fs::write(&path, b).map_err(|e| format!("writing {path:?}: {e}"))?;
+    }
+    if signing.edit_config {
+        let edited = sealed.replacen("timeout: 0", "timeout: 1", 1);
+        fs::write(&conf_path, &edited).map_err(|e| format!("writing {conf_path:?}: {e}"))?;
+        return Ok(edited);
+    }
+    Ok(sealed)
+}
+
+/// `config` with `#<BLAKE2B>` after every path (of a file in `iso_root`)
+/// and Limine's refusal of a mismatch turned on.
+fn hashed(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> {
     let mut referenced = Vec::new();
     for line in config.lines() {
         if let Some((_, rest)) = line.split_once("boot():/") {
@@ -300,31 +362,75 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
             sealed += header_lines;
         }
     }
-    fs::write(&conf_path, &sealed).map_err(|e| format!("writing {conf_path:?}: {e}"))?;
-    let conf_hash = hash_files("b2sum", std::slice::from_ref(&conf_path))?.remove(0);
-    enroll(iso_root, &conf_hash)?;
-
-    // What a scenario changes after sealing, for Limine to find.
-    if let Some(name) = signing.tamper {
-        let path = boot.join(name);
-        let mut b = fs::read(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
-        let at = b.len() / 2;
-        b[at] ^= 0x01;
-        fs::write(&path, b).map_err(|e| format!("writing {path:?}: {e}"))?;
-    }
-    if signing.tamper_pages {
-        let path = boot.join(PAGES_NAME);
-        let mut b = fs::read(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
-        let at = b.len() / 2;
-        b[at] ^= 0x01;
-        fs::write(&path, b).map_err(|e| format!("writing {path:?}: {e}"))?;
-    }
-    if signing.edit_config {
-        let edited = sealed.replacen("timeout: 0", "timeout: 1", 1);
-        fs::write(&conf_path, &edited).map_err(|e| format!("writing {conf_path:?}: {e}"))?;
-        return Ok(edited);
-    }
     Ok(sealed)
+}
+
+/// Where an image keeps an installed disk's own Limine files: its config
+/// and the BIOS stage enrolled with it. `gala setup` (and `boot_disk`)
+/// put them in `boot/limine/` in place of the CD's (`as_installed`).
+pub const DISK_DIR: &str = "boot/limine/disk";
+
+/// The boot table in /boot: what an installed disk's config leaves to the
+/// kernel (`disk_config`), a line `<module string>\t<path>` a file. Its
+/// module string (`fs::bootvol::TABLE_STRING`).
+pub const TABLE_NAME: &str = "gala.boot";
+pub const TABLE_STRING: &str = "boot table";
+
+/// An installed disk's config made from the CD's, `config`, and its boot
+/// table: the boot files the kernel can read itself (plain files: not a
+/// directory tree, the registry, the manifest or a kernel to hand over
+/// to) leave the config for the table, which is a module instead.
+pub fn disk_config(config: &str) -> (String, String) {
+    let mut lines = config.lines().peekable();
+    let (mut disk, mut table) = (String::new(), String::new());
+    while let Some(line) = lines.next() {
+        let Some(path) = line.trim_start().strip_prefix("module_path: boot():") else {
+            disk += line;
+            disk += "\n";
+            continue;
+        };
+        let string = lines
+            .peek()
+            .and_then(|l| l.trim_start().strip_prefix("module_string: "))
+            .map(str::to_string);
+        if string.is_some() {
+            lines.next();
+        }
+        let s = string.as_deref().unwrap_or("");
+        let kept = s.starts_with("tar:")
+            || s.starts_with("tarw:")
+            || s == "registry"
+            || s == "manifest"
+            // A kernel to hand over to: kernel-next, kernel-gala,
+            // kernel-unsigned (not kernel32.dll).
+            || path.starts_with("/boot/kernel-");
+        if kept {
+            disk += line;
+            disk += "\n";
+            if let Some(s) = &string {
+                disk += &format!("    module_string: {s}\n");
+            }
+        } else {
+            table += &format!("{s}\t{path}\n");
+        }
+    }
+    disk +=
+        &format!("    module_path: boot():/boot/{TABLE_NAME}\n    module_string: {TABLE_STRING}\n");
+    (disk, table)
+}
+
+/// Makes the image tree `tree` an installed disk's: the files in
+/// `DISK_DIR` in place of their namesakes in `boot/limine/` (what
+/// `gala setup` does).
+pub fn as_installed(tree: &Path) -> Result {
+    let dir = tree.join(DISK_DIR);
+    let Ok(entries) = fs::read_dir(&dir) else { return Ok(()) };
+    for e in entries.filter_map(|e| e.ok()) {
+        let to = tree.join("boot/limine").join(e.file_name());
+        fs::rename(e.path(), &to)
+            .map_err(|err| format!("moving {:?} to {to:?}: {err}", e.path()))?;
+    }
+    fs::remove_dir(&dir).map_err(|e| format!("removing {dir:?}: {e}"))
 }
 
 /// The page lists' file in /boot (`manifest::PAGES_PATH`).
@@ -369,28 +475,33 @@ fn page_list(file: &Path, sha: &str, size: u64) -> Result<Vec<u8>> {
 /// each of its executables (`limine enroll-config` writes there).
 const CONFIG_HASH_MARKER: &[u8] = b"++CONFIG_B2SUM_SIGNATURE++";
 
-/// Enrolls the config's BLAKE2B (128 hex digits) in the image's Limine
-/// executables: `limine enroll-config` on the image's UEFI one (from the
-/// tree's `EFI/BOOT`: BOOTX64.EFI, or BOOTAA64.EFI in an aarch64 image,
-/// `crate::limine_efi`; what an installed disk boots) and limine-bios.sys
-/// (BIOS); limine-uefi-cd.bin (the EFI system partition image that UEFI
-/// boots from a CD or USB stick) holds the executables for every
-/// architecture, each patched the same way.
-fn enroll(iso_root: &Path, hash: &str) -> Result {
+/// Enrolls the configs' BLAKE2Bs (128 hex digits each) in the image's
+/// Limine executables (`limine enroll-config`): the CD's (`cd`) in
+/// limine-bios.sys (BIOS from a CD) and limine-uefi-cd.bin (the EFI system
+/// partition image that UEFI boots from a CD or USB stick, holding the
+/// executables for every architecture, each patched the same way); the
+/// installed disk's (`disk`) in the tree's `EFI/BOOT` one (BOOTX64.EFI, or
+/// BOOTAA64.EFI in an aarch64 image, `crate::limine_efi`), which only a
+/// disk boots, and in a copy of limine-bios.sys in `DISK_DIR` (BIOS from
+/// the disk).
+fn enroll(iso_root: &Path, cd: &str, disk: &str) -> Result {
     let limine = crate::fetch_limine()?.join("limine");
     let efi = [false, true]
         .into_iter()
         .map(|aarch64| iso_root.join("EFI/BOOT").join(crate::limine_efi(aarch64)))
         .find(|p| p.exists())
         .ok_or_else(|| format!("{}: no Limine UEFI executable in EFI/BOOT", iso_root.display()))?;
-    for exe in [efi, iso_root.join("boot/limine/limine-bios.sys")] {
+    let bios = iso_root.join("boot/limine/limine-bios.sys");
+    let disk_bios = iso_root.join(DISK_DIR).join("limine-bios.sys");
+    fs::copy(&bios, &disk_bios).map_err(|e| format!("copying {bios:?}: {e}"))?;
+    for (exe, hash) in [(efi, disk), (disk_bios, disk), (bios, cd)] {
         crate::run_quiet(
             Command::new(&limine).arg("enroll-config").arg("--quiet").arg(&exe).arg(hash),
         )?;
     }
     let esp = iso_root.join("boot/limine/limine-uefi-cd.bin");
     let mut image = fs::read(&esp).map_err(|e| format!("reading {esp:?}: {e}"))?;
-    let n = enroll_bytes(&mut image, hash.as_bytes());
+    let n = enroll_bytes(&mut image, cd.as_bytes());
     if n == 0 {
         return Err(format!("{}: no Limine executable to enroll", esp.display()));
     }
@@ -442,5 +553,30 @@ mod tests {
         for list in lists {
             assert_eq!(list.unwrap().len(), manifest::page_list_len(data.len() as u64) as usize);
         }
+    }
+
+    #[test]
+    fn an_installed_disks_config_leaves_plain_files_to_the_boot_table() {
+        let cd = "timeout: 0\n/gala-os\n    path: boot():/boot/kernel\n    cmdline: run=a.exe\n    \
+                  module_path: boot():/boot/kernel-next\n    \
+                  module_path: boot():/boot/a.exe\n    \
+                  module_path: boot():/boot/kernel32.dll\n    module_string: Windows/System32\n    \
+                  module_path: boot():/boot/x.tree.tar\n    module_string: tar:Program Files/X\n    \
+                  module_path: boot():/boot/keys.reg\n    module_string: registry\n    \
+                  module_path: boot():/boot/x86/kernel32.dll\n    module_string: Windows/SysWOW64\n";
+        let (disk, table) = disk_config(cd);
+        assert_eq!(
+            table,
+            "\t/boot/a.exe\nWindows/System32\t/boot/kernel32.dll\n\
+             Windows/SysWOW64\t/boot/x86/kernel32.dll\n"
+        );
+        assert_eq!(
+            disk,
+            "timeout: 0\n/gala-os\n    path: boot():/boot/kernel\n    cmdline: run=a.exe\n    \
+             module_path: boot():/boot/kernel-next\n    \
+             module_path: boot():/boot/x.tree.tar\n    module_string: tar:Program Files/X\n    \
+             module_path: boot():/boot/keys.reg\n    module_string: registry\n    \
+             module_path: boot():/boot/gala.boot\n    module_string: boot table\n"
+        );
     }
 }

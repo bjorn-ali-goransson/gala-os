@@ -168,7 +168,67 @@ enum Data {
     /// cluster of the data area: such a page not in memory is read from
     /// the disk (`FsError::NotResident`). The table costs what is in
     /// memory and the runs of clusters (`pagetable`), not the file's size.
-    Paged { pages: PageTable, len: usize, backing: &'static [u8] },
+    Paged { pages: PageTable, len: usize, backing: Backing },
+}
+
+/// Where the pages of a file not made yet come from (`Data::Paged`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backing {
+    /// Bytes in memory (a boot module's).
+    Bytes(&'static [u8]),
+    /// The first `len` bytes of file `file` the boot volume serves
+    /// (`fs::bootvol`, an installed disk's boot files): such a page is
+    /// read from there first (`FsError::NotResident`, `Source::Volume`),
+    /// checked against its page list. While the file is `untouched` (no
+    /// write, no size set, no writable view), a page read from there and
+    /// not given a cluster is the volume's and may leave memory again
+    /// (`evict`).
+    Volume { file: u32, len: usize, untouched: bool },
+}
+
+impl Backing {
+    const NONE: Backing = Backing::Bytes(&[]);
+
+    /// How many bytes it holds.
+    fn len(&self) -> usize {
+        match self {
+            Backing::Bytes(b) => b.len(),
+            Backing::Volume { len, .. } => *len,
+        }
+    }
+
+    /// Its bytes, when they are in memory.
+    fn bytes(&self) -> &'static [u8] {
+        match self {
+            Backing::Bytes(b) => b,
+            Backing::Volume { .. } => &[],
+        }
+    }
+
+    /// Keeps the first `size` bytes (bytes past a file's end read as
+    /// zeros: the backing ends there too).
+    fn cut(&mut self, size: usize) {
+        match self {
+            Backing::Bytes(b) => *b = &b[..size.min(b.len())],
+            Backing::Volume { len, .. } => *len = size.min(*len),
+        }
+    }
+
+    /// A page of the file changes: its volume pages in memory stay.
+    fn touch(&mut self) {
+        if let Backing::Volume { untouched, .. } = self {
+            *untouched = false;
+        }
+    }
+}
+
+/// Where a page not in memory is read from (`PageIn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A cluster of the data area (a disk-backed C:).
+    Cluster(u32),
+    /// The boot volume's file (`fs::bootvol::read_page`).
+    Volume(u32),
 }
 
 /// The pages `[first, end)` that the bytes `bytes` of a file touch.
@@ -179,12 +239,14 @@ fn page_span(bytes: &core::ops::Range<u64>) -> (usize, usize) {
 }
 
 /// Page `i` made if it was not (from `backing`, else zero). The caller
-/// has made sure it is not a page that lives on the disk only.
+/// has made sure it is not a page that lives on the disk or the boot
+/// volume only (or that it overwrites the whole page).
 fn page_mut<'a>(
     pages: &'a mut PageTable,
-    backing: &[u8],
+    backing: &Backing,
     i: usize,
 ) -> Result<&'a mut Page, FsError> {
+    let backing = backing.bytes();
     pages.get_or_make(i, || {
         let mut page = try_box(Page([0; PAGE])).map_err(|_| FsError::NoMemory)?;
         let from = (i * PAGE).min(backing.len());
@@ -195,7 +257,7 @@ fn page_mut<'a>(
 }
 
 impl Data {
-    const EMPTY: Data = Data::Paged { pages: PageTable::new(), len: 0, backing: &[] };
+    const EMPTY: Data = Data::Paged { pages: PageTable::new(), len: 0, backing: Backing::NONE };
 
     fn len(&self) -> usize {
         match self {
@@ -223,11 +285,24 @@ impl Data {
         matches!(self, Data::Paged { pages, .. } if pages.resident(i))
     }
 
-    /// The cluster to read page `i` from: it is not in memory and lives
-    /// on the disk.
-    fn missing(&self, i: usize) -> Option<u32> {
+    /// Where to read page `i` from: it is not in memory and lives on the
+    /// disk, or is the boot volume's and not read yet.
+    fn missing(&self, i: usize) -> Option<Source> {
+        if self.resident(i) {
+            return None;
+        }
         let slot = self.slot(i);
-        (!self.resident(i) && slot.stored).then_some(slot.cluster()?)
+        if slot.stored {
+            return slot.cluster().map(Source::Cluster);
+        }
+        match self {
+            Data::Paged { backing: Backing::Volume { file, len, .. }, .. }
+                if i * PAGE < *len && slot.cluster().is_none() =>
+            {
+                Some(Source::Volume(*file))
+            }
+            _ => None,
+        }
     }
 
     /// Reads from `start` until the end, the buffer's end or a page that
@@ -254,6 +329,7 @@ impl Data {
                         }
                         None => {
                             // Not made yet: the backing's bytes, zeros past it.
+                            let backing = backing.bytes();
                             let from = at.min(backing.len());
                             let to = (at + k).min(backing.len());
                             out[..to - from].copy_from_slice(&backing[from..to]);
@@ -268,11 +344,11 @@ impl Data {
     }
 
     /// The pages, after turning static data into (lazy) pages.
-    fn paged(&mut self) -> Result<(&mut PageTable, &mut usize, &mut &'static [u8]), FsError> {
+    fn paged(&mut self) -> Result<(&mut PageTable, &mut usize, &mut Backing), FsError> {
         if let Data::Static(s) = *self {
             let mut pages = PageTable::new();
             pages.cover(s.len().div_ceil(PAGE))?;
-            *self = Data::Paged { pages, len: s.len(), backing: s };
+            *self = Data::Paged { pages, len: s.len(), backing: Backing::Bytes(s) };
         }
         match self {
             Data::Paged { pages, len, backing } => Ok((pages, len, backing)),
@@ -286,6 +362,7 @@ impl Data {
         let end = start.checked_add(data.len()).ok_or(FsError::NoMemory)?;
         let (pages, len, backing) = self.paged()?;
         pages.cover(end.div_ceil(PAGE))?;
+        backing.touch();
         let mut done = 0;
         while done < data.len() {
             let at = start + done;
@@ -304,10 +381,11 @@ impl Data {
     fn set_len(&mut self, size: usize, freed: &mut Vec<u32>) -> Result<(), FsError> {
         let (pages, len, backing) = self.paged()?;
         pages.cover(size.div_ceil(PAGE))?;
+        backing.touch();
         if size < *len {
             // Keep bytes past the end zero (mapped views show them): pages
             // not made yet read from the backing, so it ends there too.
-            *backing = &backing[..size.min(backing.len())];
+            backing.cut(size);
             let keep = size.div_ceil(PAGE);
             // Out of memory for `freed`: a cluster stays used until the
             // next mount (`Clusters::leaked` counts such).
@@ -792,13 +870,13 @@ const EVICT_RESCAN: usize = 256;
 /// Node slots below which a futile round is cheap and not skipped after.
 const EVICT_CHEAP: usize = 4096;
 
-/// A page to read from the disk (`RamFs::take_page_in`): cluster
-/// `cluster` of the data area, for page `index` of `node`.
+/// A page to read (`RamFs::take_page_in`): page `index` of `node`, from
+/// `from` (a cluster of the data area, or the boot volume's file).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageIn {
     pub node: NodeId,
     pub index: usize,
-    pub cluster: u32,
+    pub from: Source,
     serial: u64,
     epoch: u64,
 }
@@ -813,6 +891,9 @@ pub struct CacheStats {
     /// Clean but not on the disk (no cluster: a boot module's page read,
     /// a hole made): they never leave.
     pub unstored: u64,
+    /// Clean and the boot volume's (an installed disk's boot files read
+    /// from there, `Backing::Volume`): they leave as written ones do.
+    pub volume: u64,
     /// Of a file a view shows (they stay while one does).
     pub mapped: u64,
     /// Entries of the dirty list.
@@ -1269,6 +1350,29 @@ impl RamFs {
                 mode: n.mode,
                 case_sensitive: n.case_sensitive,
             }),
+        });
+        Ok(id)
+    }
+
+    /// Adds a program file whose `len` bytes are file `file` of the boot
+    /// volume (`fs::bootvol`): its pages are read from there when used
+    /// (`Backing::Volume`), as a boot module's would be read from memory.
+    pub fn add_volume_file(
+        &mut self,
+        parent: NodeId,
+        name: &[u16],
+        file: u32,
+        len: usize,
+        now: u64,
+    ) -> Result<NodeId, FsError> {
+        let mut pages = PageTable::new();
+        pages.cover(len.div_ceil(PAGE))?;
+        let id = self.add_static_file(parent, name, &[], false, now)?;
+        let node = self.node_mut(id)?;
+        node.kind = Kind::File(Data::Paged {
+            pages,
+            len,
+            backing: Backing::Volume { file, len, untouched: true },
         });
         Ok(id)
     }
@@ -2050,6 +2154,17 @@ impl RamFs {
         // A partial last page the write grows the file past (see set_size).
         let tail = Self::grown_tail(contents, end).filter(|t| !pages.contains(t) && !replaying);
         let tail_missing = tail.is_some_and(|t| contents.missing(t).is_some());
+        // A page of the boot volume's the write changes in part (or grows
+        // the file past) is read first, whatever the file's place: the
+        // volume holds what the rest of the page must be.
+        let ends = (!pages.is_empty()).then(|| [pages.start, pages.end - 1]);
+        let partial = ends.into_iter().flatten().chain(tail).find(|&i| {
+            let whole = i * PAGE >= start && (i + 1) * PAGE <= end;
+            !whole && matches!(contents.missing(i), Some(Source::Volume(_)))
+        });
+        if let Some(i) = partial {
+            return Err(self.missed(id, i));
+        }
         let on_disk = self.on_disk(id);
         if on_disk {
             if let Some(t) = tail.filter(|_| tail_missing) {
@@ -2156,7 +2271,8 @@ impl RamFs {
         // `fill`), so growing past it needs it in memory first.
         // Replayed, the disk held each page as the record found it (the
         // page was written before the record), so nothing is read then.
-        let tail = Self::grown_tail(contents, size).filter(|_| !replaying);
+        let tail = Self::grown_tail(contents, size)
+            .filter(|&t| !replaying || matches!(contents.missing(t), Some(Source::Volume(_))));
         if let Some(t) = tail
             && contents.missing(t).is_some()
         {
@@ -2335,6 +2451,11 @@ impl RamFs {
             }
         }
         if writable {
+            if let Ok(Node { kind: Kind::File(Data::Paged { backing, .. }), .. }) =
+                self.node_mut(id)
+            {
+                backing.touch();
+            }
             self.dirty_resident_in(id, pages.0..pages.1);
         }
         // Its pages may leave now.
@@ -2768,8 +2889,15 @@ impl RamFs {
                         let mut chunk = Vec::new();
                         chunk.try_reserve_exact(k).map_err(|_| FsError::NoMemory)?;
                         chunk.resize(k, 0);
-                        // Not in a cluster: in memory or the backing's.
-                        data.read_at(at, &mut chunk).map_err(|_| FsError::NotResident)?;
+                        // Not in a cluster: in memory or the backing's (a
+                        // page of the boot volume's is read first: the
+                        // caller pages it in and asks again).
+                        // A read stops short at such a page.
+                        match data.read_at(at, &mut chunk) {
+                            Ok(n) if n == k => {}
+                            Ok(n) => return Err(self.missed(id, (at + n) / PAGE)),
+                            Err(i) => return Err(self.missed(id, i)),
+                        }
                         push(Op::Write {
                             path: p()?,
                             offset: at as u64,
@@ -2877,7 +3005,7 @@ impl RamFs {
             Kind::File(d) => Some(PageIn {
                 node: id,
                 index,
-                cluster: d.missing(index)?,
+                from: d.missing(index)?,
                 serial: n.serial,
                 epoch: n.epoch,
             }),
@@ -2902,10 +3030,15 @@ impl RamFs {
             return false;
         }
         let Kind::File(data) = &mut node.kind else { return false };
-        if data.missing(req.index) != Some(req.cluster) {
+        if data.missing(req.index) != Some(req.from) {
             return false;
         }
-        let len = data.len();
+        // Past the end, and past what the volume's file still backs (a
+        // file cut and grown again reads zeros there).
+        let len = match (&data, req.from) {
+            (Data::Paged { backing, .. }, Source::Volume(_)) => data.len().min(backing.len()),
+            _ => data.len(),
+        };
         let at = req.index * PAGE;
         if len < at + PAGE {
             page.0[len.saturating_sub(at).min(PAGE)..].fill(0);
@@ -3151,7 +3284,13 @@ impl RamFs {
             if n.volume != ROOT || n.seals.is_some() {
                 continue;
             }
-            let Kind::File(Data::Paged { pages, .. }) = &mut n.kind else { continue };
+            let Kind::File(Data::Paged { pages, backing, .. }) = &mut n.kind else { continue };
+            // An untouched boot volume's file's pages read from there
+            // stay the volume's (they may leave memory: `evict`).
+            let volume = match *backing {
+                Backing::Volume { len, untouched: true, .. } => len.div_ceil(PAGE),
+                _ => 0,
+            };
             // Clusters another file (or nothing: out of range) has: the
             // page loses it (rare: a damaged log).
             let mut lost = Vec::new();
@@ -3166,7 +3305,8 @@ impl RamFs {
             }
             let mut unbacked = Vec::new();
             for (i, _) in pages.resident_pages() {
-                if pages.slot(i).cluster().is_none() && unbacked.try_push(i).is_err() {
+                if i >= volume && pages.slot(i).cluster().is_none() && unbacked.try_push(i).is_err()
+                {
                     dirty_lost = true;
                 }
             }
@@ -3465,12 +3605,18 @@ impl RamFs {
         st.scans = area.scans;
         st.skipped = area.skipped;
         for n in self.nodes.iter().flatten() {
-            let Kind::File(Data::Paged { pages, .. }) = &n.kind else { continue };
+            let Kind::File(Data::Paged { pages, backing, .. }) = &n.kind else { continue };
+            let volume = match *backing {
+                Backing::Volume { len, untouched: true, .. } => len.div_ceil(PAGE),
+                _ => 0,
+            };
             for (i, _) in pages.resident_pages() {
                 let slot = pages.slot(i);
                 st.resident += 1;
                 if slot.dirty {
                     st.dirty += 1;
+                } else if i < volume && slot.cluster().is_none() {
+                    st.volume += 1;
                 } else if !slot.stored || slot.cluster().is_none() {
                     st.unstored += 1;
                 }
@@ -3511,9 +3657,15 @@ impl RamFs {
         while gone < max && visits > 0 {
             if let Some(Some(node)) = self.nodes.get_mut(id)
                 && node.views_unlisted == 0
-                && let Kind::File(Data::Paged { pages, .. }) = &mut node.kind
+                && let Kind::File(Data::Paged { pages, backing, .. }) = &mut node.kind
             {
                 let views = &node.views;
+                // The pages an untouched boot volume's file reads from
+                // there (`Backing::Volume`).
+                let volume = match *backing {
+                    Backing::Volume { len, untouched: true, .. } => len.div_ceil(PAGE),
+                    _ => 0,
+                };
                 let mut dropped = false;
                 while gone < max {
                     // Pages in memory only (a file's chunks with none are
@@ -3524,7 +3676,9 @@ impl RamFs {
                     };
                     i = at + 1;
                     let slot = pages.slot(at);
-                    if !slot.stored || slot.dirty || slot.cluster().is_none() {
+                    let written = slot.stored && slot.cluster().is_some();
+                    let volume = at < volume && slot.cluster().is_none();
+                    if slot.dirty || !(written || volume) {
                         continue;
                     }
                     if views.iter().any(|&(a, b)| (a..b).contains(&at)) {
@@ -3696,13 +3850,156 @@ mod tests {
                 Ok(n) => at += n,
                 Err(FsError::NotResident) => {
                     let req = f.take_page_in().unwrap();
-                    assert!(f.fill(&req, Box::new(Page(disk[req.cluster as usize]))));
+                    assert!(f.fill(&req, Box::new(Page(disk[cluster_of(&req) as usize]))));
                     page_ins += 1;
                 }
                 Err(e) => panic!("{e:?}"),
             }
         }
         (out, page_ins)
+    }
+
+    /// The cluster a page is read from (tests of the data area).
+    fn cluster_of(req: &PageIn) -> u32 {
+        match req.from {
+            Source::Cluster(c) => c,
+            Source::Volume(f) => panic!("page {} of the volume's file {f}", req.index),
+        }
+    }
+
+    /// Serves page-in request `req` from the boot volume's file `volume`
+    /// (file 7), as `bootvol::read_page` would: zeros past its end.
+    fn fill_volume(f: &mut RamFs, req: &PageIn, volume: &[u8]) -> bool {
+        assert_eq!(req.from, Source::Volume(7));
+        let mut page = Box::new(Page([0; PAGE]));
+        let from = (req.index * PAGE).min(volume.len());
+        let to = (from + PAGE).min(volume.len());
+        page.0[..to - from].copy_from_slice(&volume[from..to]);
+        f.fill(req, page)
+    }
+
+    /// Reads all of `id`, its pages read from `volume` as asked.
+    fn read_volume(f: &mut RamFs, id: NodeId, volume: &[u8]) -> (Vec<u8>, usize) {
+        let mut out = vec![0u8; f.node(id).unwrap().size() as usize];
+        let (mut at, mut page_ins) = (0, 0);
+        while at < out.len() {
+            match f.read(id, at as u64, &mut out[at..]) {
+                Ok(n) => at += n,
+                Err(FsError::NotResident) => {
+                    let req = f.take_page_in().unwrap();
+                    assert!(fill_volume(f, &req, volume));
+                    page_ins += 1;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        (out, page_ins)
+    }
+
+    fn volume_bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i ^ (i >> 8)) as u8).collect()
+    }
+
+    #[test]
+    fn a_boot_volume_file_is_read_when_used_and_its_pages_leave_memory() {
+        let mut f = fs();
+        let volume = volume_bytes(2 * PAGE + 10);
+        let id = f.add_volume_file(ROOT, &w("a.dll"), 7, volume.len(), 1).unwrap();
+        // A page read before the data area is attached stays the volume's.
+        let mut first = [0u8; 4];
+        assert_eq!(f.read(id, 0, &mut first), Err(FsError::NotResident));
+        let req = f.take_page_in().unwrap();
+        assert_eq!((req.index, req.from), (0, Source::Volume(7)));
+        assert!(fill_volume(&mut f, &req, &volume));
+        f.attach_area(8).unwrap();
+        f.recording = true;
+        assert_eq!(f.dirty_queued(), 0);
+        // The rest is read when used, every page once.
+        let (got, page_ins) = read_volume(&mut f, id, &volume);
+        assert_eq!((got == volume, page_ins), (true, 2));
+        let st = f.cache_stats();
+        assert_eq!((st.resident, st.volume, st.unstored, st.dirty), (3, 3, 0, 0));
+        // Unwritten, they may leave memory, and are read again.
+        assert_eq!(f.evict(100), 3);
+        assert_eq!(f.cache_stats().resident, 0);
+        let (got, page_ins) = read_volume(&mut f, id, &volume);
+        assert_eq!((got == volume, page_ins), (true, 3));
+        // Nothing of it was a change to record.
+        let mut disk = vec![[0u8; PAGE]; 8];
+        assert!(sync(&mut f, &mut disk).is_empty());
+    }
+
+    #[test]
+    fn a_write_to_part_of_a_boot_volume_page_reads_it_first() {
+        let mut f = fs();
+        let volume = volume_bytes(PAGE + 100);
+        let id = f.add_volume_file(ROOT, &w("a.dll"), 7, volume.len(), 1).unwrap();
+        assert_eq!(f.write(id, 10, b"xy", 2), Err(FsError::NotResident));
+        let req = f.take_page_in().unwrap();
+        assert_eq!((req.index, req.from), (0, Source::Volume(7)));
+        assert!(fill_volume(&mut f, &req, &volume));
+        f.write(id, 10, b"xy", 2).unwrap();
+        // A whole page is written without reading it.
+        f.write(id, PAGE as u64, &[5u8; PAGE], 3).unwrap();
+        let mut want = volume.clone();
+        want[10..12].copy_from_slice(b"xy");
+        want.truncate(PAGE);
+        want.extend_from_slice(&[5u8; PAGE]);
+        let mut got = vec![0u8; want.len()];
+        assert_eq!(f.read(id, 0, &mut got), Ok(want.len()));
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_boot_volume_file_cut_and_grown_reads_zeros_past_the_cut() {
+        let mut f = fs();
+        let volume = volume_bytes(2 * PAGE);
+        let id = f.add_volume_file(ROOT, &w("a.dll"), 7, volume.len(), 1).unwrap();
+        f.set_size(id, 100, 2).unwrap();
+        // Growing past the partial last page reads it first.
+        assert_eq!(f.set_size(id, 2 * PAGE as u64, 3), Err(FsError::NotResident));
+        let req = f.take_page_in().unwrap();
+        assert!(fill_volume(&mut f, &req, &volume));
+        f.set_size(id, 2 * PAGE as u64, 3).unwrap();
+        let mut got = vec![1u8; 2 * PAGE];
+        assert_eq!(f.read(id, 0, &mut got), Ok(2 * PAGE));
+        assert_eq!(got[..100], volume[..100]);
+        assert!(got[100..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_snapshot_of_a_changed_boot_volume_file_reads_its_pages_first() {
+        let mut f = fs();
+        let volume = volume_bytes(2 * PAGE + 10);
+        let id = f.add_volume_file(ROOT, &w("a.dll"), 7, volume.len(), 1).unwrap();
+        f.recording = true;
+        // A whole first page written: the file is part of a snapshot,
+        // its other pages still the volume's.
+        f.write(id, 0, &[3u8; PAGE], 2).unwrap();
+        let mut page_ins = 0;
+        let snapshot = loop {
+            match f.snapshot() {
+                Ok(s) => break s,
+                Err(FsError::NotResident) => {
+                    let req = f.take_page_in().unwrap();
+                    assert!(fill_volume(&mut f, &req, &volume));
+                    page_ins += 1;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        assert_eq!(page_ins, 2);
+        let mut want = vec![3u8; PAGE];
+        want.extend_from_slice(&volume[PAGE..]);
+        let written: Vec<u8> = snapshot
+            .iter()
+            .filter_map(|o| match o {
+                Op::Write { data, .. } => Some(data.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(written, want);
     }
 
     #[test]
@@ -3894,7 +4191,7 @@ mod tests {
         f.set_size(id, 10, 3).unwrap();
         assert_eq!(f.set_size(id, 20, 4), Err(FsError::NotResident));
         let req = f.take_page_in().unwrap();
-        assert!(f.fill(&req, Box::new(Page(disk[req.cluster as usize]))));
+        assert!(f.fill(&req, Box::new(Page(disk[cluster_of(&req) as usize]))));
         f.set_size(id, 20, 4).unwrap();
         sync(&mut f, &mut disk);
         f.evict(10);

@@ -418,14 +418,33 @@ pub fn mount() {
         Mounted::Formatted => info!("persist: formatted the disk"),
         Mounted::Log(ops) => {
             let began = platform::monotonic_ns();
-            file::with_fs(|fs| {
-                for op in &ops {
-                    match fs.apply(op) {
-                        Ok(()) => applied += 1,
-                        Err(_) => skipped += 1,
+            // A record that changes part of a boot file's page the boot
+            // volume holds (`Source::Volume`) has the page read first,
+            // with the file system released, then is applied again.
+            let mut next = 0;
+            while next < ops.len() {
+                let wanted = file::with_fs(|fs| {
+                    while let Some(op) = ops.get(next) {
+                        match fs.apply(op) {
+                            Ok(()) => applied += 1,
+                            Err(crate::fs::ramfs::FsError::NotResident) => {
+                                if let Some(req) = fs.take_page_in() {
+                                    return Some(req);
+                                }
+                                skipped += 1;
+                            }
+                            Err(_) => skipped += 1,
+                        }
+                        next += 1;
                     }
+                    None
+                });
+                let Some(req) = wanted else { break };
+                if file::page_in(&req).is_err() {
+                    skipped += 1;
+                    next += 1;
                 }
-            });
+            }
             // How long it took, because the boot is not preemptible here
             // and a slow replay looks like a hang: the hang watchdog's
             // report is the only other sign of one.
@@ -889,7 +908,9 @@ fn sync(cause: Cause) {
     let mut ops = Some(ops);
     if result == Err(VolumeError::Full) {
         ops = None;
-        result = match file::with_fs(|fs| fs.snapshot()) {
+        // A boot file of the volume's that changed carries its pages,
+        // read in first (no page leaves memory while a sync runs).
+        result = match file::with_pages(|fs| fs.snapshot()) {
             Ok(snapshot) => volume.compact(&snapshot),
             Err(_) => Err(VolumeError::NoMemory),
         };
@@ -1016,12 +1037,14 @@ fn evict() {
                 "persist: free memory stays low after letting {gone} pages, {images} image \
                  frames and {paged} private pages go: {after} of {total} frames free (want {low}); files' pages in \
                  memory {} ({} dirty, {} never \
-                 written, {} of mapped files), queued dirty {}; {} scans letting pages go, {} \
+                 written, {} the boot volume's, {} of mapped files), queued dirty {}; {} scans \
+                 letting pages go, {} \
                  skipped after a futile one; heap {} KiB in use, \
                  {} slab and {} large pages; frames in use by {}",
                 c.resident,
                 c.dirty,
                 c.unstored,
+                c.volume,
                 c.mapped,
                 c.queued_dirty,
                 c.scans,
