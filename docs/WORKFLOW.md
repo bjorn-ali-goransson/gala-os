@@ -328,7 +328,7 @@ alone prints the usage.
 | `iso [--name N] [--scenario S] [--file PATH[=DIR]]... [cmdline...]` | a bootable image ("Bootable images and USB sticks") |
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
-| `um-test` | the program scenarios that `runs_in_um`, in gala-um |
+| `um-test [filter]` | the program scenarios that `runs_in_um`, in gala-um; the filter reads as `boot-test`'s and matching nothing is an error |
 | `galavm-test <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no screen, disk or network yet: ARCHITECTURE "galavm"); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
 | (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
@@ -1829,7 +1829,12 @@ hosted`) as a Linux process (docs/GALA_UM.md). `cargo xtask test` runs
 `um-test` right after the unit tests: every program scenario that
 `runs_in_um` (xtask), checked against the scenario's `expect` lines;
 about 50 programs in about 3 s. Run it alone with `cargo xtask um-test`
-while changing `kernel/src/nt`: it is the fastest check there is. A new
+while changing `kernel/src/nt`: it is the fastest check there is, and
+`cargo xtask um-test <filter>` runs one program or a few -- a substring
+of a scenario's name, `<name>$` for that name alone, or a
+comma-separated list, as `boot-test` reads it. A filter that matches no
+scenario is an error, so a word that selects nothing cannot pass for a
+run of the program you meant. A new
 test program runs in gala-um by default; if it cannot (child processes,
 a network card, a disk), add it to `NOT_IN_UM` with the reason. A
 scenario with a kernel flag gala-um does not apply (anything not in

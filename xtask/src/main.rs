@@ -4726,7 +4726,7 @@ fn main() -> ExitCode {
             .and_then(|()| stub_audit::stub_audit(&root()))
             .and_then(|()| unit_tests())
             .and_then(|()| alloc_audit(release, None, false))
-            .and_then(|()| um_test(release))
+            .and_then(|()| um_test(release, None))
             // Races once lost, explored in the deterministic simulation.
             .and_then(|()| {
                 SIM_RACE_PROGRAMS.iter().try_for_each(|&(program, seeds)| {
@@ -4768,7 +4768,9 @@ fn main() -> ExitCode {
             release,
             args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str),
         ),
-        Some("um-test") => um_test(release),
+        Some("um-test") => {
+            um_test(release, args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str))
+        }
         Some("galavm-test") => galavm::galavm_test(args.get(1)),
         Some("x64emu-decode-check") => x64emu_check::decode_check(
             &root(),
@@ -20619,11 +20621,41 @@ const UM_TIMEOUT_SECS: u32 = 30;
 /// `cargo xtask um-test`: builds um/ for the host and runs the program of
 /// each scenario that `runs_in_um` in it, checking the QEMU scenario's
 /// `expect` lines (except the boot marker).
-fn um_test(release: bool) -> Result {
+/// Whether `name` is what a scenario filter asks for: `name$` that name
+/// alone, a comma-separated list the names in it, anything else a
+/// substring. The same reading as `boot-test`'s, so one word works in
+/// both.
+fn filter_names(name: &str, filter: &str) -> bool {
+    if let Some(exact) = filter.strip_suffix('$') {
+        name == exact
+    } else if filter.contains(',') {
+        filter.split(',').any(|n| n == name)
+    } else {
+        name.contains(filter)
+    }
+}
+
+fn um_test(release: bool, filter: Option<&str>) -> Result {
     let um = build_um(release)?;
     let mut failed = Vec::new();
     let all = Instant::now();
-    let selected: Vec<&Scenario> = scenarios().iter().filter(|s| runs_in_um(s)).collect();
+    let selected: Vec<&Scenario> = scenarios()
+        .iter()
+        .filter(|s| runs_in_um(s) && filter.is_none_or(|f| filter_names(s.name, f)))
+        .collect();
+    // A filter that matches nothing is an error and never a run of
+    // everything or a pass in no time: a word that selects no scenario
+    // is a mistake in the word, and the only way to learn that is to be
+    // told.
+    if let Some(f) = filter
+        && selected.is_empty()
+    {
+        return Err(format!(
+            "um-test: no gala-um scenario matches `{f}`. The filter is a substring of a \
+             scenario's name, `<name>$` for that name alone, or a comma-separated list of \
+             names; a program gala-um does not run at all is in NOT_IN_UM with its reason."
+        ));
+    }
     for s in &selected {
         let started = Instant::now();
         // A program that hangs on purpose gets SIGQUIT (its state dump)
@@ -20817,10 +20849,9 @@ fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
         .iter()
         .filter(|s| runs_in_um(s) && scenario_program(s).is_some())
         .filter(|s| match filter {
+            // With no filter this mode runs its ratchet, not everything.
             None => INTERP_PROGRAMS.contains(&s.name),
-            Some(f) if f.ends_with('$') => s.name == f.trim_end_matches('$'),
-            Some(f) if f.contains(',') => f.split(',').any(|n| n == s.name),
-            Some(f) => s.name.contains(f),
+            Some(f) => filter_names(s.name, f),
         })
         .collect();
     if selected.is_empty() {
