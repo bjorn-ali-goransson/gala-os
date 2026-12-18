@@ -9,7 +9,10 @@
 //!
 //! What Windows answers, as Wine's dlls/windows.ui/tests/uisettings.c
 //! checks it on Windows (and `uisettings_test` here, x64 and x86):
-//! - The factory (IActivationFactory, not agile) makes UISettings
+//! - The factory (IActivationFactory, not agile -- which is what Wine's
+//!   tests expect and what Windows Server 2025 answers, while a Windows
+//!   11 client hands IAgileObject out instead, so `uisettings_test`
+//!   records that answer rather than asserting either) makes UISettings
 //!   objects with IUISettings to IUISettings6 (the interfaces' method
 //!   order from Wine's include/windows.ui.viewmanagement.idl), agile
 //!   (IAgileObject) and with weak references (IWeakReferenceSource; the

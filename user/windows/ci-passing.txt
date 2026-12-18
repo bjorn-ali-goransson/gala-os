@@ -187,6 +187,7 @@ uac_test
 ucrt_test
 udp_test
 uipi_test
+uisettings_test
 usp10_test
 vm_test
 vmcycle_test
@@ -230,6 +231,7 @@ wow64_test
 wow64_threadpool_test
 wow64_tray_test
 wow64_ucrt_test
+wow64_uisettings_test
 wow64_webservices_test
 wow64_wintrust_test
 writeback_test
