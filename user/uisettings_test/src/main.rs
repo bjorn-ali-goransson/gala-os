@@ -297,6 +297,28 @@ fn has(c: &mut Checks, obj: *mut c_void, iid: &Guid, yes: bool) -> Result<(), u3
     Ok(())
 }
 
+/// An HRESULT no one asserts: an answer real Windows machines give
+/// differently, so a run says which it met and neither is called wrong.
+fn info_hr(what: &[u8], hr: HResult) {
+    Line::new()
+        .s(NAME.as_bytes())
+        .s(b": info ")
+        .s(what)
+        .s(b" ")
+        .hex(u64::from(hr as u32))
+        .s(b"\r\n")
+        .print();
+}
+
+/// Whether `obj` answers `iid`, recorded rather than asserted.
+fn recorded(obj: *mut c_void, iid: &Guid, what: &[u8]) {
+    let (hr, out) = query(obj, iid);
+    info_hr(what, hr);
+    if !out.is_null() {
+        release(out);
+    }
+}
+
 /// A NUL-terminated UTF-16 copy of ASCII `text`.
 fn wide<const N: usize>(text: &str) -> [u16; N] {
     let mut out = [0u16; N];
@@ -432,7 +454,13 @@ fn run() -> Result<(), u32> {
         c.hr(RoGetActivationFactory(class, &IID_IACTIVATIONFACTORY, &mut factory), S_OK)?;
         has(&mut c, factory, &IID_IUNKNOWN, true)?;
         has(&mut c, factory, &IID_IINSPECTABLE, true)?;
-        has(&mut c, factory, &IID_IAGILEOBJECT, false)?;
+        // Whether the *factory* is agile is not the same on every
+        // Windows. CI's Windows Server 2025 runner refuses IAgileObject
+        // on it -- as Wine's uisettings.c expects, and as gala answers --
+        // and a Windows 11 client hands it out (measured). Both are real
+        // Windows, so this is recorded and asserted by neither. The
+        // object's own agility, below, they agree on and it is asserted.
+        recorded(factory, &IID_IAGILEOBJECT, b"IAgileObject on the factory");
         has(&mut c, factory, &IID_IUISETTINGS3, false)?;
 
         // An object and its interfaces.
@@ -556,11 +584,24 @@ fn run() -> Result<(), u32> {
             method(settings3, 7);
         let remove: extern "system" fn(*mut c_void, i64) -> HResult = method(settings3, 8);
         let mut token = 0i64;
-        c.hr(add(settings3, &mut handler, &mut token), S_OK)?;
-        c.ok(token != 0, 0)?;
-        info(b"handler references while added", handler.refs.load(Ordering::Relaxed).into());
-        c.hr(remove(settings3, token), S_OK)?;
-        info(b"handler references after removal", handler.refs.load(Ordering::Relaxed).into());
+        // Real Windows refuses this registration in a plain console
+        // process -- 0x80004021 on a Windows Server 2025 runner and on a
+        // Windows 11 client alike (measured), there being no source of
+        // colour-change events here -- while gala takes it and calls the
+        // handler. Recorded, and what a registration implies is asserted
+        // only where one happened, so gala's handler path stays checked.
+        let added = add(settings3, &mut handler, &mut token);
+        info_hr(b"ColorValuesChanged handler registered", added);
+        if added == S_OK {
+            c.ok(token != 0, 0)?;
+            info(b"handler references while added", handler.refs.load(Ordering::Relaxed).into());
+            c.hr(remove(settings3, token), S_OK)?;
+            info(b"handler references after removal", handler.refs.load(Ordering::Relaxed).into());
+        } else {
+            // Nothing was registered, so there is no token to remove and
+            // no reference to count: the out-parameter is left alone.
+            c.eq(token as u64, 0)?;
+        }
 
         release(settings);
         release(settings2);
