@@ -195,7 +195,7 @@ has a section under "Open items".
 | HS | Hygiene sweeps | parked | first sweep and its four leftovers done; no further sweeps until gala runs live (the owner) |
 | PS | Performance sweeps | later | wanted, not scheduled (the owner); reads of existing code for one class of performance defect at a time, each finding measured before it is fixed; beside item 12's profile against Windows |
 | KD | A smaller kernel: what moves to user mode | planned | a test for what belongs in the kernel, and the moves in order: a user-mode services host first, then the network's configuration (the Wi-Fi supplicant and MLME, profiles, DHCP), the shell's chrome and the Wayland server, the x64 translator, kiosk policy and gap-report formatting |
-| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); steps 2a-c done: an installed disk's boot files are read from its EFI system partition a page at a time when used, each page checked against the signed manifest's page hashes, and may leave memory again (`boot_from_disk`, `boot_pages_tampered`, `boot_from_disk_handover`, the `install_*` scenarios); step 3 done: the website states 160 MB for an installed disk, which `memory_floor` boots a desktop with a windowed program in under OVMF; next: live media (2d), and what OVMF and Limine take below 136 MiB |
+| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); steps 2a-c done: an installed disk's boot files are read from its EFI system partition a page at a time when used, each page checked against the signed manifest's page hashes, and may leave memory again (`boot_from_disk`, `boot_pages_tampered`, `boot_from_disk_handover`, the `install_*` scenarios); step 3 done: the website states 160 MB for an installed disk, which `memory_floor` boots a desktop with a windowed program in under OVMF; step 4 done: the UEFI floor named (Limine's fixed 64 MiB for the firmware, kept) and a release's kernel file without its relocation sections; next: live media (2d) |
 
 ### NT core services (done, by test)
 
@@ -695,8 +695,8 @@ A live CD or USB stick still has every boot module resident for good.
 Booting needs more than running: the
 firmware, Limine and the kernel's file are in memory at once before
 the kernel starts. An installed release disk reaches its desktop in
-136 MiB under OVMF (not 128: Limine's `High memory allocator: Out of
-memory`) and in 24 MiB under SeaBIOS; a live image needs its modules
+132 MiB under OVMF (not 128: Limine's `High memory allocator: Out of
+memory`, step 4) and in 24 MiB under SeaBIOS; a live image needs its modules
 in memory as well.
 
 1. **The bootloader's memory taken back** (done): ARCHITECTURE "The
@@ -734,27 +734,22 @@ in memory as well.
    stick's figure stays 256 MB (the whole image in memory). Measured
    (ARCHITECTURE "The bootloader's memory"): the floor is the firmware's
    and Limine's, not gala's.
-4. **Below the UEFI floor** (named; what to do is open, the owner's
-   call): on UEFI, Limine first sets aside 64 MiB of the free memory
-   below 4 GiB for the firmware (in 1 MiB pieces, from the top down;
-   Limine v11.4.1 `common/mm/pmm.s2.c`, "leave 64MiB to the firmware")
-   and only then reads the kernel's file and asks for one contiguous
-   block of the kernel's whole image, BSS included (`elf64_load`:
-   7.65 MiB for a release kernel). When no such block is left, it stops
-   with `High memory allocator: Out of memory`. Its panic goes to the
-   screen, not the serial port, and a QEMU `screendump` shows it.
-   Measured under OVMF with a bare config (the kernel and nothing
-   else): 134 MiB boots the release kernel's 10.4 MB file. 130 MiB boots
-   the same kernel without its `.rela.*` sections and symbol table
-   (6.0 MB, `llvm-objcopy --remove-section=.rela* --strip-all`), which
-   fails at 128. So the fixed 64 MiB is most of the floor. gala can cut
-   the rest a little:
-   - release images could drop the `.rela.*` sections and the symbol
-     table, which only the hot swap (test images) reads (`copy_kernel`
-     keeps them): about 4 MiB;
-   - a smaller BSS (1.9 MiB of the image).
-   Below that, the only lever is Limine's own reserve, which needs a
-   Limine built by gala instead of the release binary.
+4. **The UEFI floor, named** (done): on UEFI, Limine first sets aside
+   64 MiB of the free memory below 4 GiB for the firmware (in 1 MiB
+   pieces, from the top down; Limine v11.4.1 `common/mm/pmm.s2.c`,
+   "leave 64MiB to the firmware"), and only then reads the kernel's file
+   and asks for one contiguous block of the kernel's whole image, BSS
+   included (`elf64_load`: 7.65 MiB for a release kernel). When no such
+   block is left it stops with `High memory allocator: Out of memory`,
+   on the screen and not the serial port; a QEMU `screendump` shows it.
+   That 64 MiB is most of the floor and stays: lowering it would mean
+   building Limine ourselves to move a figure no real UEFI machine is
+   near, which is not worth it (the owner). What was waste is gone: a
+   release's kernel file no longer carries the relocation sections
+   `--emit-relocs` keeps for the hot swap (`copy_release_kernel`;
+   3.4 MB of 10.4), so it is smaller to download and install and to read
+   at every boot. An installed release disk now reaches its desktop in
+   132 MiB under OVMF (136 before; 128 still stops in Limine).
 
 ### S4. SMP, the rest
 

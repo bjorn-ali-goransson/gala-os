@@ -5620,7 +5620,11 @@ fn make_iso_unchecked(
     for dir in [&efi_boot, &boot.join("limine")] {
         fs::create_dir_all(dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
     }
-    copy_kernel(&kernel, &boot.join("kernel"))?;
+    if release_tree {
+        copy_release_kernel(&kernel, &boot.join("kernel"))?;
+    } else {
+        copy_kernel(&kernel, &boot.join("kernel"))?;
+    }
     let mut modules = String::new();
     // DLL modules (path in the tree, the build output): kept with their
     // linker maps beside a snapshot's image (`snapshot::keep_modules`).
@@ -33571,6 +33575,60 @@ mod shard_tests {
 mod release_tree_tests {
     use super::*;
 
+    /// A synthetic ELF64 with the given (name, type, flags) sections after
+    /// the null one, and its section-name table last.
+    fn elf_with_sections(sections: &[(&str, u32, u64)]) -> Vec<u8> {
+        let mut names = vec![0u8];
+        let mut at = Vec::new();
+        for (name, _, _) in sections.iter().chain([(".shstrtab", 3, 0)].iter()) {
+            at.push(names.len() as u32);
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
+        let shoff = 64 + names.len().next_multiple_of(8);
+        let count = sections.len() + 2;
+        let mut elf = vec![0u8; shoff + count * 64];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // aarch64: any machine
+        elf[0x28..0x30].copy_from_slice(&(shoff as u64).to_le_bytes());
+        elf[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&(count as u16).to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&((count - 1) as u16).to_le_bytes());
+        elf[64..64 + names.len()].copy_from_slice(&names);
+        let all: Vec<(u32, u64, u64, u64)> = sections
+            .iter()
+            .map(|&(_, kind, flags)| (kind, flags, 0, 100))
+            .chain([(3, 0, 64, names.len() as u64)])
+            .collect();
+        for (i, (kind, flags, offset, size)) in all.into_iter().enumerate() {
+            let h = shoff + (i + 1) * 64;
+            elf[h..h + 4].copy_from_slice(&at[i].to_le_bytes());
+            elf[h + 4..h + 8].copy_from_slice(&kind.to_le_bytes());
+            elf[h + 8..h + 16].copy_from_slice(&flags.to_le_bytes());
+            elf[h + 24..h + 32].copy_from_slice(&offset.to_le_bytes());
+            elf[h + 32..h + 40].copy_from_slice(&size.to_le_bytes());
+        }
+        elf
+    }
+
+    /// A release's kernel drops the relocations `--emit-relocs` keeps for
+    /// the hot swap (never loaded), and only those: a loaded relocation
+    /// section, the code and the symbols stay.
+    #[test]
+    fn release_kernel_drops_the_kept_relocations_only() {
+        let elf = elf_with_sections(&[
+            (".text", 1, 6),
+            (".rela.text", 4, 0),
+            (".rel.data", 9, 0),
+            (".rela.dyn", 4, 2),
+            (".symtab", 2, 0),
+        ]);
+        let found = kept_relocations(&elf).unwrap();
+        assert_eq!(found, vec![(".rela.text".to_string(), 100), (".rel.data".to_string(), 100)]);
+        assert!(kept_relocations(&elf_with_sections(&[(".text", 1, 6)])).unwrap().is_empty());
+        assert!(kept_relocations(b"MZ").is_err());
+    }
+
     /// A release is the system: gala's DLLs in System32, the root store
     /// and the fonts, no test DLL or program.
     #[test]
@@ -34114,6 +34172,72 @@ fn copy(from: &Path, to: &Path) -> Result {
 /// symbolized on the host from the build's own ELF, which keeps it.
 fn copy_kernel(from: &Path, to: &Path) -> Result {
     run_quiet(Command::new(objcopy()).arg("--strip-debug").arg(from).arg(to))
+}
+
+/// Copies a kernel ELF onto a release (`Output::ReleaseTree`: the tree
+/// the feed publishes and installs, `release.tar`) as `copy_kernel` does,
+/// then removes the relocation sections `--emit-relocs` keeps
+/// (`kept_relocations`): only the hot swap reads them, from a test
+/// image's kernel, and a release is never hot-swapped. They were 3.5 MB
+/// of a 10.4 MB release kernel, read into memory by Limine at every boot
+/// (ROADMAP MEM step 4). The symbols stay, so a backtrace from an
+/// installed system can be named from its own kernel file. Logs what it
+/// removed and fails if any relocation section is left.
+fn copy_release_kernel(from: &Path, to: &Path) -> Result {
+    copy_kernel(from, to)?;
+    let read = |p: &Path| fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()));
+    let found = kept_relocations(&read(to)?)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = Command::new(objcopy());
+    for (name, _) in &found {
+        cmd.arg(format!("--remove-section={name}"));
+    }
+    run_quiet(cmd.arg(to))?;
+    let left = kept_relocations(&read(to)?)?;
+    if !left.is_empty() {
+        return Err(format!("{}: relocation sections left after objcopy: {left:?}", to.display()));
+    }
+    let bytes: u64 = found.iter().map(|(_, size)| size).sum();
+    let size = fs::metadata(to).map_or(0, |m| m.len());
+    eprintln!(
+        "xtask: release kernel {}: {} relocation sections removed ({} KiB), {} KiB left",
+        to.display(),
+        found.len(),
+        bytes >> 10,
+        size >> 10
+    );
+    Ok(())
+}
+
+/// The relocation sections (SHT_RELA, SHT_REL) of a 64-bit little-endian
+/// ELF that are not loaded (no SHF_ALLOC), by name with their sizes:
+/// those `--emit-relocs` keeps in the output, of any architecture.
+fn kept_relocations(elf: &[u8]) -> Result<Vec<(String, u64)>> {
+    let bad = || "not a 64-bit little-endian ELF file".to_string();
+    if elf.get(..4) != Some(b"\x7fELF") || elf.get(4) != Some(&2) || elf.get(5) != Some(&1) {
+        return Err(bad());
+    }
+    let int = |at: usize, n: usize| -> Result<u64> {
+        let b = elf.get(at..at + n).ok_or_else(bad)?;
+        Ok(b.iter().rev().fold(0u64, |v, &x| (v << 8) | u64::from(x)))
+    };
+    let shoff = int(0x28, 8)? as usize;
+    let shentsize = int(0x3a, 2)? as usize;
+    let shnum = int(0x3c, 2)? as usize;
+    let names = int(shoff + int(0x3e, 2)? as usize * shentsize + 24, 8)? as usize;
+    let mut out = Vec::new();
+    for i in 0..shnum {
+        let h = shoff + i * shentsize;
+        let (kind, flags) = (int(h + 4, 4)?, int(h + 8, 8)?);
+        if (kind == 4 || kind == 9) && flags & 2 == 0 {
+            let at = names + int(h, 4)? as usize;
+            let name = elf.get(at..).and_then(|b| b.split(|&c| c == 0).next()).ok_or_else(bad)?;
+            out.push((String::from_utf8_lossy(name).into_owned(), int(h + 32, 8)?));
+        }
+    }
+    Ok(out)
 }
 
 /// Removes the relocations of a kernel ELF's debug sections
