@@ -329,6 +329,9 @@ impl UserMemory for Web {
     fn frame_stats() -> (u64, u64) {
         crate::mm::frame_stats()
     }
+    fn frame_span() -> u64 {
+        crate::mm::frame_span()
+    }
 }
 
 /// The panic hook: the message, where, and which thread, into the log
