@@ -466,6 +466,9 @@ impl UserMemory for Um {
     fn frame_stats() -> (u64, u64) {
         crate::mm::frame_stats()
     }
+    fn frame_span() -> u64 {
+        crate::mm::frame_span()
+    }
 }
 
 /// Runs the program `name` (its image `data`, placed in C:\gala) with

@@ -4726,7 +4726,7 @@ fn main() -> ExitCode {
             .and_then(|()| stub_audit::stub_audit(&root()))
             .and_then(|()| unit_tests())
             .and_then(|()| alloc_audit(release, None, false))
-            .and_then(|()| um_test(release))
+            .and_then(|()| um_test(release, None))
             // Races once lost, explored in the deterministic simulation.
             .and_then(|()| {
                 SIM_RACE_PROGRAMS.iter().try_for_each(|&(program, seeds)| {
@@ -4768,7 +4768,9 @@ fn main() -> ExitCode {
             release,
             args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str),
         ),
-        Some("um-test") => um_test(release),
+        Some("um-test") => {
+            um_test(release, args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str))
+        }
         Some("galavm-test") => galavm::galavm_test(args.get(1)),
         Some("x64emu-decode-check") => x64emu_check::decode_check(
             &root(),
@@ -7230,6 +7232,8 @@ const UEFI_SCENARIOS: &[&str] = &[
     // The firmware's boot services memory, taken back (memstatus_test).
     "memstatus_uefi",
     "presenter_test",
+    // A desktop to press Alt+F4 on (`CLOSEWIN_ALTF4_SCREEN`).
+    "closewin_altf4",
     // The firmware's variables (UEFI's runtime services).
     "fwenv_test",
     // A framebuffer for UAC's consent prompt (the keyboard and mouse
@@ -12805,6 +12809,34 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // Alt+F4, which closes the active window wherever a desktop
+        // has one: the program sees the key (WM_SYSKEYDOWN F4, as it
+        // does on Windows) and then the close the system posts
+        // (WM_SYSCOMMAND SC_CLOSE), which DefWindowProcW turns into
+        // WM_CLOSE and a destroyed window. The close is the desktop's
+        // to post: on Windows the same message handed to
+        // DefWindowProcW, or posted and dispatched through a program's
+        // own loop, leaves the window standing, so a program that waits
+        // for DefWindowProcW to invent one waits for ever -- which is
+        // what kept Word up when `office_word` pressed these keys
+        // (user/closewin_test, mode `altf4`).
+        name: "closewin_altf4",
+        cmdline: "qemu_exit run=closewin_test.exe args=altf4",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "closewin_test: the window is up, waiting for Alt+F4",
+            "closewin_test: the window has the key (WM_SYSKEYDOWN F4)",
+            "closewin_test: and the close the system posts (WM_SYSCOMMAND SC_CLOSE)",
+            "closewin_test: which DefWindowProcW turns into WM_CLOSE",
+            // The id and title follow, so the line names which
+            // window took the close (`Desktop::key`).
+            "desktop: Alt+F4: close to window ",
+            "closewin_test: ok",
+            "closewin_test.exe (pid 4) exited with status 0x00000000",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // Window classes, as many as a real program registers: 200 of
         // them, every one answering a distinct application atom and
         // still there afterwards. Word's startup dies in
@@ -17249,7 +17281,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
                   SettingsStore\\Anonymous%20RoamingNotificationState%20dword:2%20\
                   HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
-                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0,\
+                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  General%20ShownFirstRunOptin%20dword:1%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20DisconnectedState%20dword:2%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20UserContentDisabled%20dword:2%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20DownloadContentDisabled%20dword:2%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20ControllerConnectedServicesEnabled%20dword:2,\
                   %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   WINWORD.EXE%22%20/t%22C:\\Program%20Files\\Microsoft%20Office\\root\\\
                   Office16\\1033\\QuickStyles\\Default.dotx%22 \
@@ -17274,6 +17316,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
             r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\General\ShownFirstRunOptin = dword:1"#,
             r#"regset: HKCU\Software\Microsoft\Office\16.0\Word\Options\FirstRun = dword:0"#,
             r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\Privacy\SettingsStore\Anonymous\RoamingNotificationState = dword:2"#,
+            // And the wizard's own policy, which is what a managed
+            // machine sets and what this Office build reads: the values
+            // above in the plain hive left "Microsoft respects your
+            // privacy" standing, and a program with that dialog open
+            // refuses to close -- "You cannot close Microsoft Word
+            // because a dialog box is open", its own message box, which
+            // is what Alt+F4 brought back instead of an exit.
+            r#"regset: HKCU\Software\Policies\Microsoft\Office\16.0\Common\General\ShownFirstRunOptin = dword:1"#,
+            r#"regset: HKCU\Software\Policies\Microsoft\Office\16.0\Common\Privacy\ControllerConnectedServicesEnabled = dword:2"#,
             "consolerun: started pid ",
             // The hook is armed before Word runs, so a run that comes
             // back with no picture of Word's windows is a run where no
@@ -17300,7 +17351,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
                   SettingsStore\\Anonymous%20RoamingNotificationState%20dword:2%20\
                   HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
-                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0,\
+                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  General%20ShownFirstRunOptin%20dword:1%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20DisconnectedState%20dword:2%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20UserContentDisabled%20dword:2%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20DownloadContentDisabled%20dword:2%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20ControllerConnectedServicesEnabled%20dword:2,\
                   %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   EXCEL.EXE%22%20%22C:\\Program%20Files\\Microsoft%20Office\\root\\vfs\\\
                   Windows\\SHELLNEW\\EXCEL12.XLSX%22 \
@@ -17316,6 +17377,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // which no scenario can answer (office_word).
             r#"regset: HKCU\Software\Microsoft\Office\16.0\Excel\Options\FirstRun = dword:0"#,
             r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\Privacy\SettingsStore\Anonymous\RoamingNotificationState = dword:2"#,
+            // And the wizard's own policy, which is what a managed
+            // machine sets and what this Office build reads: the values
+            // above in the plain hive left "Microsoft respects your
+            // privacy" standing, and a program with that dialog open
+            // refuses to close -- "You cannot close Microsoft Word
+            // because a dialog box is open", its own message box, which
+            // is what Alt+F4 brought back instead of an exit.
+            r#"regset: HKCU\Software\Policies\Microsoft\Office\16.0\Common\General\ShownFirstRunOptin = dword:1"#,
+            r#"regset: HKCU\Software\Policies\Microsoft\Office\16.0\Common\Privacy\ControllerConnectedServicesEnabled = dword:2"#,
             "consolerun: started pid ",
             "hook: armed: window shown -> screendump",
             "xtask: screen ok",
@@ -17339,7 +17409,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
                   HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
                   SettingsStore\\Anonymous%20RoamingNotificationState%20dword:2%20\
                   HKCU\\Software\\Microsoft\\Office\\16.0\\Common\\Privacy\\\
-                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0,\
+                  SettingsStore\\Anonymous%20SettingsChangedNoticeVersion%20dword:0%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  General%20ShownFirstRunOptin%20dword:1%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20DisconnectedState%20dword:2%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20UserContentDisabled%20dword:2%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20DownloadContentDisabled%20dword:2%20\
+                  HKCU\\Software\\Policies\\Microsoft\\Office\\16.0\\Common\\\
+                  Privacy%20ControllerConnectedServicesEnabled%20dword:2,\
                   %22C:\\Program%20Files\\Microsoft%20Office\\root\\Office16\\\
                   POWERPNT.EXE%22%20%22C:\\Program%20Files\\Microsoft%20Office\\root\\\
                   vfs\\Windows\\SHELLNEW\\POWERPOINT.PPTX%22 \
@@ -17349,6 +17429,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             r#"regset: HKCU\Software\Microsoft\Office\16.0\Common\Privacy\SettingsStore\Anonymous\RoamingNotificationState = dword:2"#,
+            // And the wizard's own policy, which is what a managed
+            // machine sets and what this Office build reads: the values
+            // above in the plain hive left "Microsoft respects your
+            // privacy" standing, and a program with that dialog open
+            // refuses to close -- "You cannot close Microsoft Word
+            // because a dialog box is open", its own message box, which
+            // is what Alt+F4 brought back instead of an exit.
+            r#"regset: HKCU\Software\Policies\Microsoft\Office\16.0\Common\General\ShownFirstRunOptin = dword:1"#,
+            r#"regset: HKCU\Software\Policies\Microsoft\Office\16.0\Common\Privacy\ControllerConnectedServicesEnabled = dword:2"#,
             "consolerun: started pid ",
             "hook: armed: window shown -> screendump",
             "xtask: screen ok",
@@ -19168,6 +19257,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("usb_serial", "serial_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
+    ("closewin_altf4", "closewin_test"),
     ("onecpu_lx_unix_wait", "lx_unix"),
     ("d2d1_window", "d2d1_test"),
     ("d2d1_window", "d2d1_window"),
@@ -20619,11 +20709,41 @@ const UM_TIMEOUT_SECS: u32 = 30;
 /// `cargo xtask um-test`: builds um/ for the host and runs the program of
 /// each scenario that `runs_in_um` in it, checking the QEMU scenario's
 /// `expect` lines (except the boot marker).
-fn um_test(release: bool) -> Result {
+/// Whether `name` is what a scenario filter asks for: `name$` that name
+/// alone, a comma-separated list the names in it, anything else a
+/// substring. The same reading as `boot-test`'s, so one word works in
+/// both.
+fn filter_names(name: &str, filter: &str) -> bool {
+    if let Some(exact) = filter.strip_suffix('$') {
+        name == exact
+    } else if filter.contains(',') {
+        filter.split(',').any(|n| n == name)
+    } else {
+        name.contains(filter)
+    }
+}
+
+fn um_test(release: bool, filter: Option<&str>) -> Result {
     let um = build_um(release)?;
     let mut failed = Vec::new();
     let all = Instant::now();
-    let selected: Vec<&Scenario> = scenarios().iter().filter(|s| runs_in_um(s)).collect();
+    let selected: Vec<&Scenario> = scenarios()
+        .iter()
+        .filter(|s| runs_in_um(s) && filter.is_none_or(|f| filter_names(s.name, f)))
+        .collect();
+    // A filter that matches nothing is an error and never a run of
+    // everything or a pass in no time: a word that selects no scenario
+    // is a mistake in the word, and the only way to learn that is to be
+    // told.
+    if let Some(f) = filter
+        && selected.is_empty()
+    {
+        return Err(format!(
+            "um-test: no gala-um scenario matches `{f}`. The filter is a substring of a \
+             scenario's name, `<name>$` for that name alone, or a comma-separated list of \
+             names; a program gala-um does not run at all is in NOT_IN_UM with its reason."
+        ));
+    }
     for s in &selected {
         let started = Instant::now();
         // A program that hangs on purpose gets SIGQUIT (its state dump)
@@ -20817,10 +20937,9 @@ fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
         .iter()
         .filter(|s| runs_in_um(s) && scenario_program(s).is_some())
         .filter(|s| match filter {
+            // With no filter this mode runs its ratchet, not everything.
             None => INTERP_PROGRAMS.contains(&s.name),
-            Some(f) if f.ends_with('$') => s.name == f.trim_end_matches('$'),
-            Some(f) if f.contains(',') => f.split(',').any(|n| n == s.name),
-            Some(f) => s.name.contains(f),
+            Some(f) => filter_names(s.name, f),
         })
         .collect();
     if selected.is_empty() {
@@ -25437,6 +25556,14 @@ const GUI_TEST_SCREEN: ScreenCheck = ScreenCheck {
 /// window's pill, which the bare desktop has nothing near. Then Alt+F4
 /// closes Word (its document is untouched, so nothing is asked) and
 /// consolerun ends with it.
+/// Alt+F4 on the active window (`closewin_altf4`): the keys are
+/// pressed once the program says its window is up, and the program
+/// itself says what they brought it.
+const CLOSEWIN_ALTF4_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "closewin_test: the window is up, waiting for Alt+F4",
+    steps: &[ScreenStep { after: "", input: &["sendkey alt-f4"], pixels: &[] }],
+};
+
 const OFFICE_WORD_SCREEN: ScreenCheck = ScreenCheck {
     marker: "desktop: window titled 'Document1 - Word",
     steps: &[
@@ -25671,6 +25798,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    ("closewin_altf4", CLOSEWIN_ALTF4_SCREEN),
     ("office_word", OFFICE_WORD_SCREEN),
     ("office_excel", OFFICE_EXCEL_SCREEN),
     ("office_powerpoint", OFFICE_POWERPOINT_SCREEN),

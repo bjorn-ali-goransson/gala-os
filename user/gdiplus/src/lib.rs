@@ -10,7 +10,11 @@
 //! - GdiplusStartup takes GdiplusStartupInput versions 1 to 3; another
 //!   version is UnsupportedGdiplusVersion. With SuppressBackgroundThread
 //!   the caller gets the notification hook and unhook functions.
-//! - GdipCreateBitmapFromScan0: width and height above 0; with a buffer,
+//! - GdipCreateBitmapFromScan0: width and height above 0 -- stricter
+//!   than Windows, which over a caller's buffer takes them as unsigned
+//!   and makes a bitmap of width 4294967295 from -1 (measured); gala
+//!   refuses rather than carry dimensions no drawing could honour. With
+//!   a buffer,
 //!   a stride that is a multiple of four (negative: a bottom-up buffer),
 //!   which the bitmap uses as its pixels; without one, GDI+'s own zeroed
 //!   memory. 32 bpp ARGB, PARGB and RGB and 24 bpp RGB are kept here;

@@ -366,6 +366,15 @@ pub fn frame_stats() -> (u64, u64) {
     with_frames(|a| (a.free_frames(), a.total_frames())).unwrap_or((0, 0))
 }
 
+/// Frames the bitmap spans: one past the highest physical page, holes
+/// included. Not a quantity of memory -- [`frame_stats`]'s total is that,
+/// and on a machine whose memory has a hole this is the larger of the
+/// two. What SYSTEM_BASIC_INFORMATION's HighestPhysicalPageNumber is
+/// taken from.
+pub fn frame_span() -> u64 {
+    with_frames(|a| a.span()).unwrap_or(0)
+}
+
 /// What [`frame_self_check`] found.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameCheck {

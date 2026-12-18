@@ -2582,7 +2582,11 @@ address.
   (a reserved frame is in use, not unmanaged). Memory figures must use
   that one, since the commit limit and both pool quotas are derived from
   it (`nt::charge::limit`, `nt::quota::memory`); the span would make them
-  about twice the machine.
+  about twice the machine. The span has one reader of its own:
+  SYSTEM_BASIC_INFORMATION's HighestPhysicalPageNumber, which is the top
+  of the range and not a quantity of memory. `mm::frame_span` hands it
+  out, and `nt/` reaches it through the platform trait
+  (`UserMemory::frame_span`) like every other machine figure.
 - **Frames with more than one owner** (a Linux fork's copy-on-write
   pages): a `u16` per frame counts the owners beyond the first
   (`share`), from a table on the heap given to the allocator once the
@@ -4042,6 +4046,18 @@ fails, not whichever one faults next on an empty frame pool.
   held) and is tried again; a job's JOB_OBJECT_LIMIT_PROCESS_MEMORY and
   JOB_OBJECT_LIMIT_JOB_MEMORY (JobObjectExtendedLimitInformation, which
   reports PeakProcessMemoryUsed and PeakJobMemoryUsed).
+- `NtQuerySystemInformation(SystemBasicInformation)` (class 0, 64
+  bytes) reports the page size, the allocation granularity, the
+  user-mode address range, the processor count and its affinity mask,
+  and two memory figures that are not the same thing.
+  NumberOfPhysicalPages is the memory: the frame allocator's managed
+  frames. LowestPhysicalPageNumber and HighestPhysicalPageNumber bound
+  the physical page *range* that memory is spread over, and on any
+  machine with a hole in it the range is wider than the memory in it, as
+  it is on Windows. So Highest comes from `mm::frame_span` (one past the
+  top frame the bitmap covers, to within its 64-frame word) and never
+  from the count; the count in both would claim a machine whose memory
+  runs unbroken from page 1. Lowest is 1.
 - `NtQuerySystemInformation(SystemPerformanceInformation)` (class 2,
   0x158 bytes, size to be checked) fills only the memory counts:
   AvailablePages (free frames), CommittedPages, CommitLimit,
@@ -15783,6 +15799,20 @@ the program always sees WM_SIZE/WM_MOVE.
   and punctuation keys make the layout's control characters, Ctrl+[ ESC,
   Ctrl+\ FS, Ctrl+] GS, Ctrl+Shift+2 NUL, Ctrl+Shift+6 RS, Ctrl+Shift+-
   US, and the others none: Ctrl+Shift+2 types no `@`).
+- **Alt+F4 closes the active window** (`Desktop::key`, logged `desktop:
+  Alt+F4: close to window <id>, titled '<title>'`, which names the
+  window a close that changes nothing went to): the program is given the
+  key first, as on Windows, and then the desktop takes `Action::Close` -
+  the WM_SYSCOMMAND SC_CLOSE the frame's close button sends, which the
+  program answers as it likes. The close is the system's to post and not
+  DefWindowProcW's to invent: on Windows a WM_SYSKEYDOWN VK_F4 handed to
+  DefWindowProcW with Alt held, and the same message posted and
+  dispatched through a program's own loop, both leave the window
+  standing, while the key pressed on the keyboard closes it (measured on
+  a Windows host). A program may refuse: Word answers the close with a
+  message box of its own while a dialog of its is open.
+  Test: closewin_altf4 (its screen check needs a UEFI boot, so CI is its
+  oracle where an ISO does not boot).
 
 #### Where typed text goes
 
@@ -19857,9 +19887,19 @@ stations and desktops a program creates are refused until stage 3).
   pixel, a scaled one sampled bilinearly with clamped edges; on a DC
   through a 32 bpp DIB section and GdiAlphaBlend. Objects are heap
   boxes whose first field is a type tag (a wrong or NULL object is
-  InvalidParameter). Not here: pens, paths, text, transforms, clipping,
-  other compositing and interpolation modes, encoders; a negative draw
-  size (mirroring) is recorded and draws nothing.
+  InvalidParameter). One difference from Windows is named rather than
+  imitated: `GdipCreateBitmapFromScan0` over a caller's buffer does not
+  check the sign of the width or height on Windows, which takes them as
+  unsigned, so -1 makes a bitmap of width 4294967295 over whatever the
+  buffer is (measured; with no buffer, where GDI+ allocates, the same
+  width is InvalidParameter, and zero is refused either way). gala
+  refuses a dimension below 1 in both cases: such a bitmap reads far
+  past the buffer's end the first time anything draws on it, and no
+  program gala runs asks for one. `gdiplus_test` records that status on
+  both rather than asserting it. Not here: pens, paths, text,
+  transforms, clipping, other compositing and interpolation modes,
+  encoders; a negative draw size (mirroring) is recorded and draws
+  nothing.
 - windows.ui (`user/windows_ui`, x64 and x86; `uisettings_test`,
   `wow64_uisettings_test`): the Windows Runtime class
   Windows.UI.ViewManagement.UISettings, registered under
@@ -22968,6 +23008,13 @@ The running parts (milestone 1; `lxrun=`):
   out on a timeout (ETIMEDOUT) or a signal (EINTR: futex(2), and
   thread_test on Linux). Errors: EINVAL for an unaligned word or a bad
   timespec, EFAULT for an unreadable word, EAGAIN for a changed one.
+  On Linux a FUTEX_WAIT that is restarted (a stop and continue) or woken
+  spuriously waits again on the word it was called with, so a requeue
+  holds only until something disturbs the waiter: a test of REQUEUE
+  wakes the target word first and requeues a waiter it missed again
+  (thread_test), never expecting the source word to stay empty on its
+  own. gala has no stop yet and no spurious wakes, so its waiter stays
+  where the requeue put it.
 - **Signals** (`lx::signal`: plain data, host-tested; `lx::sigcalls`:
   the calls and delivery; layouts and numbers from `lx_abi::signal`):
   - the actions are the process's; the blocked mask and the

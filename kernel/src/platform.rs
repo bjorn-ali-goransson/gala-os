@@ -194,6 +194,9 @@ impl UserMemory for Kernel {
     fn frame_stats() -> (u64, u64) {
         mm::frame_stats()
     }
+    fn frame_span() -> u64 {
+        mm::frame_span()
+    }
 }
 
 /// Fills `buf` from the CPU's generator (RDRAND/RDSEED).

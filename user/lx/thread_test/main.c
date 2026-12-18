@@ -665,14 +665,26 @@ int main(void)
 	spawn(4, &ptid, (int *)&ctid, rq_waiter);
 	while (!rq_ready)
 		sys0(SYS_sched_yield);
-	tries = 0;
-	while ((r = futex6(&rq_from, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE, 0, 1, &rq_to, 0)) == 0 && tries < 100000) {
-		tries++;
-		sys0(SYS_sched_yield);
+	/* The moved waiter is woken on the second word, and only then is the
+	 * first one shown empty. A FUTEX_WAIT that is restarted or woken
+	 * spuriously waits again on the word it was called with, undoing the
+	 * requeue (measured on Linux 6.18: a SIGSTOP and SIGCONT between the
+	 * requeue and the wake send the waiter back every time, and
+	 * something does unasked about 1 run in 300), so a waiter the wake
+	 * missed is requeued again rather than looked for on the first
+	 * word. */
+	i64 woke = 0;
+	for (int round = 0; woke == 0 && round < 1000; round++) {
+		tries = 0;
+		while ((r = futex6(&rq_from, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE, 0, 1, &rq_to, 0)) == 0 && tries < 100000) {
+			tries++;
+			sys0(SYS_sched_yield);
+		}
+		woke = futex(&rq_to, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0);
 	}
 	say_ret("CMP_REQUEUE(wake 0, requeue 1) moved", r);
-	say_ret("  FUTEX_WAKE on the first word", futex(&rq_from, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0));
-	say_ret("  FUTEX_WAKE on the second word", futex(&rq_to, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0));
+	say_ret("  FUTEX_WAKE on the second word", woke);
+	say_ret("  then FUTEX_WAKE on the first word", futex(&rq_from, FUTEX_WAKE | FUTEX_PRIVATE, 1, 0));
 	join(&ctid);
 	say_ret("  the requeued waiter's FUTEX_WAIT", rq_result);
 

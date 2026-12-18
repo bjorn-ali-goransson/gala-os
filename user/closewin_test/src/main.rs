@@ -169,6 +169,10 @@ pub extern "C" fn __CxxFrameHandler3() -> ! {
 
 const STD_OUTPUT: u32 = 0xffff_fff5;
 const WM_CLOSE: u32 = 0x0010;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_CLOSE: usize = 0xf060;
+const VK_F4: u8 = 0x73;
 const WM_DESTROY: u32 = 0x0002;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00cf_0000;
 const SW_SHOW: i32 = 5;
@@ -182,6 +186,12 @@ const CHILD_EXIT: u32 = 5;
 static CHECK: AtomicU32 = AtomicU32::new(0);
 /// Whether this process (a `deaf` child) has been asked to close.
 static ASKED: AtomicU32 = AtomicU32::new(0);
+/// Whether this process is the `altf4` window (below), whose procedure
+/// says what each of the three messages was.
+static ALTF4: AtomicU32 = AtomicU32::new(0);
+static SAW_KEY: AtomicU32 = AtomicU32::new(0);
+static SAW_SYSCOMMAND: AtomicU32 = AtomicU32::new(0);
+static SAW_CLOSE: AtomicU32 = AtomicU32::new(0);
 
 fn out(text: &[u8]) {
     let mut written = 0u32;
@@ -259,6 +269,23 @@ macro_rules! check {
 }
 
 extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    // The `altf4` window says what the desktop's Alt+F4 brought it, in
+    // the order it arrived: the key first, as a program sees it on
+    // Windows, then the close the system posts.
+    if ALTF4.load(Ordering::SeqCst) != 0 {
+        if msg == WM_SYSKEYDOWN && wparam == VK_F4 as usize {
+            say(b"closewin_test: the window has the key (WM_SYSKEYDOWN F4)\r\n");
+            SAW_KEY.store(1, Ordering::SeqCst);
+        }
+        if msg == WM_SYSCOMMAND && wparam & 0xfff0 == SC_CLOSE {
+            say(b"closewin_test: and the close the system posts (WM_SYSCOMMAND SC_CLOSE)\r\n");
+            SAW_SYSCOMMAND.store(1, Ordering::SeqCst);
+        }
+        if msg == WM_CLOSE {
+            say(b"closewin_test: which DefWindowProcW turns into WM_CLOSE\r\n");
+            SAW_CLOSE.store(1, Ordering::SeqCst);
+        }
+    }
     if msg == WM_CLOSE && ASKED.load(Ordering::SeqCst) != 0 {
         // The `deaf` child: it answers the close itself and leaves its
         // window standing, as a program with a dialog box open does.
@@ -348,10 +375,29 @@ fn child(deaf: bool) -> ! {
         }
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+        if ALTF4.load(Ordering::SeqCst) != 0 {
+            // The line the scenario's screen check waits for before it
+            // presses the keys: a window that is up and has the focus.
+            say(b"closewin_test: the window is up, waiting for Alt+F4\r\n");
+        }
         let mut msg: Msg = core::mem::zeroed();
         loop {
             let got = GetMessageW(&raw mut msg, core::ptr::null_mut(), 0, 0);
             if got <= 0 {
+                if ALTF4.load(Ordering::SeqCst) != 0 {
+                    // All three, in that order, are what Alt+F4 is: the
+                    // key the program sees, the close the system posts
+                    // and the WM_CLOSE DefWindowProcW makes of it.
+                    let all = SAW_KEY.load(Ordering::SeqCst) != 0
+                        && SAW_SYSCOMMAND.load(Ordering::SeqCst) != 0
+                        && SAW_CLOSE.load(Ordering::SeqCst) != 0;
+                    if all {
+                        say(b"closewin_test: ok\r\n");
+                        ExitProcess(0);
+                    }
+                    say(b"closewin_test: Alt+F4 left one of the three out\r\n");
+                    ExitProcess(6);
+                }
                 // 0 is WM_QUIT: the code PostQuitMessage was given.
                 ExitProcess(if got == 0 { msg.wparam as u32 } else { 103 });
             }
@@ -516,6 +562,10 @@ pub extern "C" fn mainCRTStartup() -> ! {
     if let Some(mode) = argument() {
         if mode.starts_with(b"deaf") {
             child(true);
+        }
+        if mode.starts_with(b"altf4") {
+            ALTF4.store(1, Ordering::SeqCst);
+            child(false);
         }
         if mode.starts_with(b"child") {
             child(false);

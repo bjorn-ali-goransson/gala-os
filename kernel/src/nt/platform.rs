@@ -285,6 +285,11 @@ pub trait UserMemory {
     fn frame_of_heap_page(addr: usize) -> Frame;
     /// (free, total) page frames.
     fn frame_stats() -> (u64, u64);
+    /// Frames the machine's physical range spans: one past the highest
+    /// physical page, holes included. Above the total wherever memory
+    /// has a hole in it, and what SYSTEM_BASIC_INFORMATION reports as
+    /// HighestPhysicalPageNumber beside that total.
+    fn frame_span() -> u64;
 }
 
 /// Random numbers (GalaRandom: what gala's ProcessPrng draws on when the
@@ -726,6 +731,10 @@ pub fn frame_of_heap_page(addr: usize) -> Frame {
 #[inline]
 pub fn frame_stats() -> (u64, u64) {
     <P as UserMemory>::frame_stats()
+}
+#[inline]
+pub fn frame_span() -> u64 {
+    <P as UserMemory>::frame_span()
 }
 
 #[inline]
