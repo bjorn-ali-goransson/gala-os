@@ -154,7 +154,11 @@ page measures the same bytes.
     the job summary (passes, and each failing program's exit and line).
     With `user/windows/ci-passing.txt` (program names) the job fails
     when a listed program does not pass on Windows: a test's expectation
-    stopped being Windows' answer. Each program that ended with an
+    stopped being Windows' answer. A program that passes there belongs on
+    that list, or its regression fails nothing; add it once it has exited
+    0 in several consecutive runs of the job (one green run cannot tell a
+    reliable pass from a lucky one), and leave off a program that skips,
+    whose skip exits 0 anyway. Each program that ended with an
     exception status is run again under `user/windows/fault.py --report`
     (a debugger: exception code, module+offset, address, the first-chance
     exceptions before it), into the summary and `faults.md` in the
