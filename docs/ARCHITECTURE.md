@@ -15799,6 +15799,20 @@ the program always sees WM_SIZE/WM_MOVE.
   and punctuation keys make the layout's control characters, Ctrl+[ ESC,
   Ctrl+\ FS, Ctrl+] GS, Ctrl+Shift+2 NUL, Ctrl+Shift+6 RS, Ctrl+Shift+-
   US, and the others none: Ctrl+Shift+2 types no `@`).
+- **Alt+F4 closes the active window** (`Desktop::key`, logged `desktop:
+  Alt+F4: close to window <id>, titled '<title>'`, which names the
+  window a close that changes nothing went to): the program is given the
+  key first, as on Windows, and then the desktop takes `Action::Close` -
+  the WM_SYSCOMMAND SC_CLOSE the frame's close button sends, which the
+  program answers as it likes. The close is the system's to post and not
+  DefWindowProcW's to invent: on Windows a WM_SYSKEYDOWN VK_F4 handed to
+  DefWindowProcW with Alt held, and the same message posted and
+  dispatched through a program's own loop, both leave the window
+  standing, while the key pressed on the keyboard closes it (measured on
+  a Windows host). A program may refuse: Word answers the close with a
+  message box of its own while a dialog of its is open.
+  Test: closewin_altf4 (its screen check needs a UEFI boot, so CI is its
+  oracle where an ISO does not boot).
 
 #### Where typed text goes
 
