@@ -8,10 +8,14 @@
 //!
 //! - GdiplusStartup: version 1 Ok with a token; version 42
 //!   UnsupportedGdiplusVersion.
-//! - GdipCreateBitmapFromScan0: a width below 1, a buffer with stride 0
-//!   or a stride that is not a multiple of four: InvalidParameter. Over
-//!   the caller's 4x3 PixelFormat32bppARGB buffer: the bitmap draws into
-//!   that memory; GdipGetImageWidth/Height give 4 and 3.
+//! - GdipCreateBitmapFromScan0: a zero width or height, a buffer with
+//!   stride 0 or a stride that is not a multiple of four, and a negative
+//!   width with no buffer: InvalidParameter. A negative width *over the
+//!   caller's buffer* is where the two part -- Windows accepts it and
+//!   keeps it as unsigned, gala refuses it -- so that status is
+//!   recorded, not asserted (ARCHITECTURE "gdiplus"). Over the caller's
+//!   4x3 PixelFormat32bppARGB buffer: the bitmap draws into that memory;
+//!   GdipGetImageWidth/Height give 4 and 3.
 //! - Filling (SourceOver, the default): an opaque brush's colour exactly,
 //!   only in the rectangle; half-transparent blue over white about
 //!   0xFF7F7FFF (each channel within 1: rounding is not documented); a
@@ -225,6 +229,19 @@ impl Line {
     }
 }
 
+/// A status gala and Windows each answer their own way: reported, so one
+/// run says which it got, and asserted by neither.
+fn info_st(what: &str, st: u32) {
+    Line::new()
+        .s(NAME.as_bytes())
+        .s(b": info ")
+        .s(what.as_bytes())
+        .s(b" ")
+        .hex(st.into())
+        .s(b"\r\n")
+        .print();
+}
+
 struct Checks(u32);
 
 impl Checks {
@@ -291,8 +308,30 @@ fn run() -> Result<(), u32> {
         let mut bitmap: Gp = null_mut();
         let mut buf = [0u32; 12];
         let f = PIXEL_FORMAT_32BPP_ARGB;
+        // A negative width over the caller's own buffer. Windows takes
+        // the dimensions as unsigned and hands back a bitmap of width
+        // 4294967295; gala refuses it. GDI+ can afford to, having
+        // allocated nothing: the pixels are the caller's, and reading
+        // past their end is the caller's affair.
+        let st = GdipCreateBitmapFromScan0(-1, 3, 16, f, buf.as_mut_ptr(), &mut bitmap);
+        info_st("a negative width over the caller's buffer", st);
+        if st == OK && !bitmap.is_null() {
+            // Windows made one. Give it back, so the rest of the run
+            // starts from the same place on both.
+            c.st(GdipDisposeImage(bitmap), OK)?;
+            bitmap = null_mut();
+        }
+        // The same width with no buffer, where GDI+ must allocate and so
+        // does check: both refuse it.
+        c.st(GdipCreateBitmapFromScan0(-1, 3, 16, f, null_mut(), &mut bitmap), INVALID_PARAMETER)?;
+        // Zero is refused by both, buffer or no buffer: it is not the
+        // sign that GDI+ validates.
         c.st(
-            GdipCreateBitmapFromScan0(-1, 3, 16, f, buf.as_mut_ptr(), &mut bitmap),
+            GdipCreateBitmapFromScan0(0, 3, 16, f, buf.as_mut_ptr(), &mut bitmap),
+            INVALID_PARAMETER,
+        )?;
+        c.st(
+            GdipCreateBitmapFromScan0(4, 0, 16, f, buf.as_mut_ptr(), &mut bitmap),
             INVALID_PARAMETER,
         )?;
         c.st(
