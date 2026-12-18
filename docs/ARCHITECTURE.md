@@ -2582,7 +2582,11 @@ address.
   (a reserved frame is in use, not unmanaged). Memory figures must use
   that one, since the commit limit and both pool quotas are derived from
   it (`nt::charge::limit`, `nt::quota::memory`); the span would make them
-  about twice the machine.
+  about twice the machine. The span has one reader of its own:
+  SYSTEM_BASIC_INFORMATION's HighestPhysicalPageNumber, which is the top
+  of the range and not a quantity of memory. `mm::frame_span` hands it
+  out, and `nt/` reaches it through the platform trait
+  (`UserMemory::frame_span`) like every other machine figure.
 - **Frames with more than one owner** (a Linux fork's copy-on-write
   pages): a `u16` per frame counts the owners beyond the first
   (`share`), from a table on the heap given to the allocator once the
@@ -4042,6 +4046,18 @@ fails, not whichever one faults next on an empty frame pool.
   held) and is tried again; a job's JOB_OBJECT_LIMIT_PROCESS_MEMORY and
   JOB_OBJECT_LIMIT_JOB_MEMORY (JobObjectExtendedLimitInformation, which
   reports PeakProcessMemoryUsed and PeakJobMemoryUsed).
+- `NtQuerySystemInformation(SystemBasicInformation)` (class 0, 64
+  bytes) reports the page size, the allocation granularity, the
+  user-mode address range, the processor count and its affinity mask,
+  and two memory figures that are not the same thing.
+  NumberOfPhysicalPages is the memory: the frame allocator's managed
+  frames. LowestPhysicalPageNumber and HighestPhysicalPageNumber bound
+  the physical page *range* that memory is spread over, and on any
+  machine with a hole in it the range is wider than the memory in it, as
+  it is on Windows. So Highest comes from `mm::frame_span` (one past the
+  top frame the bitmap covers, to within its 64-frame word) and never
+  from the count; the count in both would claim a machine whose memory
+  runs unbroken from page 1. Lowest is 1.
 - `NtQuerySystemInformation(SystemPerformanceInformation)` (class 2,
   0x158 bytes, size to be checked) fills only the memory counts:
   AvailablePages (free frames), CommittedPages, CommitLimit,

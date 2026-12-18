@@ -5349,7 +5349,7 @@ fn nt_query_system_information(call: &mut Call<'_>) -> NtStatus {
             // The timer ticks at TICK_HZ (100 ns units).
             let resolution = (10_000_000 / platform::TICK_HZ) as u32;
             let cpus = platform::online_count().min(64) as u8;
-            let info = sysinfo::basic_information(total, cpus, resolution);
+            let info = sysinfo::basic_information(total, platform::frame_span(), cpus, resolution);
             call.return_info(&info, buffer, length, ret_ptr)
         }
         sysinfo::SYSTEM_PERFORMANCE_INFORMATION => {

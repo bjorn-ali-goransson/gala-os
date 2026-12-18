@@ -457,6 +457,29 @@ mod tests {
     }
 
     #[test]
+    fn the_span_is_the_range_and_the_total_is_the_memory_in_it() {
+        // A machine whose memory has a hole, as every machine with more
+        // than about 2 GiB has: a run low down, nothing across the hole,
+        // a run above it.
+        let map = [
+            region(0x1000, 0x1f000),  // frames 1..32
+            region(0x80000, 0x20000), // frames 128..160
+        ];
+        let mut bits = [0u64; 3];
+        assert_eq!(FrameAllocator::words_for(0xa0000), bits.len());
+        let alloc = FrameAllocator::from_memory_map(&mut bits, map, &[]);
+        // The memory is the two runs, and nothing in the hole.
+        assert_eq!(alloc.total_frames(), 31 + 32);
+        // The range reaches the top of the upper run, rounded up to the
+        // bitmap's 64 frames a word, and so is wider than the memory in
+        // it. SYSTEM_BASIC_INFORMATION reports one less than this as
+        // HighestPhysicalPageNumber, beside the total above; reporting
+        // the total in both would claim an unbroken machine.
+        assert_eq!(alloc.span(), 192);
+        assert!(alloc.span() > alloc.total_frames());
+    }
+
+    #[test]
     fn reserved_range_is_not_handed_out() {
         let mut bits = [0; 1];
         let reserved = [0x1000..0x2800, 0x7000..0x9000];
