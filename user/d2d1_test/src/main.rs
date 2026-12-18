@@ -706,6 +706,7 @@ fn ret<T: Default>(o: Obj, i: usize) -> T {
 // The factory's slots (ID2D1Factory).
 const F_GET_DESKTOP_DPI: usize = 4;
 const F_CREATE_RECT_GEOMETRY: usize = 5;
+const F_CREATE_ROUNDED_RECT_GEOMETRY: usize = 6;
 const F_CREATE_ELLIPSE_GEOMETRY: usize = 7;
 const F_CREATE_GEOMETRY_GROUP: usize = 8;
 const F_CREATE_PATH_GEOMETRY: usize = 10;
@@ -716,6 +717,7 @@ const F_CREATE_HWND_TARGET: usize = 14;
 const F_CREATE_DC_TARGET: usize = 16;
 
 // ID2D1Geometry's slots, and ID2D1GeometryGroup's own after them.
+const GEO_COMBINE: usize = 11;
 const GEO_COMPUTE_AREA: usize = 13;
 const GEO_COMPUTE_LENGTH: usize = 14;
 const GG_GET_FILL_MODE: usize = 17;
@@ -2297,6 +2299,144 @@ fn geometries(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
 
 /// Geometry groups: what a group of geometries answers, and how its own
 /// fill mode governs the figures its sources bring.
+/// ID2D1Geometry::CombineWithGeometry into a path geometry of its own,
+/// which is what a program draws with afterwards: the combination's
+/// result and the geometry holding it.
+fn combined(f: Obj, a: Obj, b: Obj, mode: u32) -> (Hr, Obj) {
+    let (_, g) = obj0(f, F_CREATE_PATH_GEOMETRY);
+    let (_, sink) = obj0(g, 17); // Open
+    let combine: extern "system" fn(Obj, Obj, u32, *const Matrix, f32, Obj) -> Hr =
+        unsafe { m(a, GEO_COMBINE) };
+    let r = combine(a, b, mode, null(), 0.25, sink);
+    hr0(sink, 9); // Close
+    release(sink);
+    (r, g)
+}
+
+/// Is `g`'s area `want`, give or take what flattening a curve to a
+/// tolerance costs? Windows' own answer for a rounded rectangle is
+/// 5 square units under its exact area at tolerance 0.25, so a
+/// combination's area is only ever this close.
+fn area_near(c: &mut Checks, g: Obj, want: f32) -> Result<(), u32> {
+    let (r, got) = area(g);
+    c.hr(r, S_OK)?;
+    c.ok((got - want).abs() < 8.0, u64::from(got.to_bits()))
+}
+
+/// What a fill of `g` covers at `p`.
+fn covers(c: &mut Checks, g: Obj, p: Point, want: i32) -> Result<(), u32> {
+    let (r, got) = fill_contains(g, p);
+    c.hr(r, S_OK)?;
+    c.eq(got as u64, want as u64)
+}
+
+/// Combining two geometries (Excel asks for a rectangle with a rounded
+/// rectangle excluded from it, five times, and stops when it is
+/// refused). Every expectation here was measured on Windows: the
+/// areas and bounds are its answers to ComputeArea and GetBounds on
+/// the path geometry the combination was streamed into, and the points
+/// are what its FillContainsPoint says of the result.
+fn combine(c: &mut Checks, f: Obj) -> Result<(), u32> {
+    section("combine");
+    let whole = rc(0.0, 0.0, 100.0, 50.0);
+    let (_, rect) = obj1(f, F_CREATE_RECT_GEOMETRY, &whole as *const RectF);
+    let inside = RoundedRect { r: rc(10.0, 10.0, 90.0, 40.0), rx: 8.0, ry: 8.0 };
+    let crossing = RoundedRect { r: rc(60.0, 10.0, 140.0, 40.0), rx: 8.0, ry: 8.0 };
+    let apart = RoundedRect { r: rc(200.0, 10.0, 280.0, 40.0), rx: 8.0, ry: 8.0 };
+    let (_, g_in) = obj1(f, F_CREATE_ROUNDED_RECT_GEOMETRY, &inside as *const RoundedRect);
+    let (_, g_cross) = obj1(f, F_CREATE_ROUNDED_RECT_GEOMETRY, &crossing as *const RoundedRect);
+    let (_, g_away) = obj1(f, F_CREATE_ROUNDED_RECT_GEOMETRY, &apart as *const RoundedRect);
+    let middle = Point { x: 50.0, y: 25.0 };
+    let corner = Point { x: 2.0, y: 2.0 };
+    let right = Point { x: 95.0, y: 45.0 };
+
+    // Exclude, the rounded rectangle wholly inside: the rectangle with
+    // a hole in it. Windows leaves the rectangle's own bounds, fills
+    // 2660.02 of its 5000, and the middle of the hole is out of the
+    // fill while the corners are in it (two figures, measured).
+    let (r, g) = combined(f, rect, g_in, 3);
+    c.hr(r, S_OK)?;
+    let (r, b) = get_bounds(g, null());
+    c.hr(r, S_OK)?;
+    c.ok(b == whole, u64::from(b.r.to_bits()))?;
+    area_near(c, g, 2660.02)?;
+    covers(c, g, middle, 0)?;
+    covers(c, g, corner, 1)?;
+    covers(c, g, right, 1)?;
+    release(g);
+
+    // Exclude, the rounded rectangle crossing the right edge: what
+    // sticks out is not in the answer (the bounds stay the
+    // rectangle's), and what overlaps is cut out of it.
+    let (r, g) = combined(f, rect, g_cross, 3);
+    c.hr(r, S_OK)?;
+    let (r, b) = get_bounds(g, null());
+    c.hr(r, S_OK)?;
+    c.ok(b == whole, u64::from(b.r.to_bits()))?;
+    area_near(c, g, 3830.01)?;
+    covers(c, g, middle, 1)?;
+    covers(c, g, Point { x: 80.0, y: 25.0 }, 0)?;
+    release(g);
+
+    // Exclude, the two apart: the rectangle, whole.
+    let (r, g) = combined(f, rect, g_away, 3);
+    c.hr(r, S_OK)?;
+    let (r, b) = get_bounds(g, null());
+    c.hr(r, S_OK)?;
+    c.ok(b == whole, u64::from(b.r.to_bits()))?;
+    area_near(c, g, 5000.0)?;
+    covers(c, g, middle, 1)?;
+    release(g);
+
+    // Union with a geometry inside it: the rectangle, whole.
+    let (r, g) = combined(f, rect, g_in, 0);
+    c.hr(r, S_OK)?;
+    let (r, b) = get_bounds(g, null());
+    c.hr(r, S_OK)?;
+    c.ok(b == whole, u64::from(b.r.to_bits()))?;
+    area_near(c, g, 5000.0)?;
+    covers(c, g, middle, 1)?;
+    release(g);
+
+    // Intersect with the crossing one: only the overlap, and the
+    // bounds shrink to it.
+    let (r, g) = combined(f, rect, g_cross, 1);
+    c.hr(r, S_OK)?;
+    let (r, b) = get_bounds(g, null());
+    c.hr(r, S_OK)?;
+    c.ok(b == rc(60.0, 10.0, 100.0, 40.0), u64::from(b.l.to_bits()))?;
+    area_near(c, g, 1169.99)?;
+    covers(c, g, middle, 0)?;
+    covers(c, g, Point { x: 80.0, y: 25.0 }, 1)?;
+    release(g);
+
+    // Xor with the crossing one: both, less the overlap, so the bounds
+    // grow to hold the part that sticks out.
+    let (r, g) = combined(f, rect, g_cross, 2);
+    c.hr(r, S_OK)?;
+    let (r, b) = get_bounds(g, null());
+    c.hr(r, S_OK)?;
+    c.ok(b == rc(0.0, 0.0, 140.0, 50.0), u64::from(b.r.to_bits()))?;
+    area_near(c, g, 5000.0)?;
+    covers(c, g, middle, 1)?;
+    covers(c, g, Point { x: 80.0, y: 25.0 }, 0)?;
+    covers(c, g, Point { x: 120.0, y: 25.0 }, 1)?;
+    release(g);
+
+    // A mode of its own: E_INVALIDARG, and nothing written. (A null
+    // other geometry and a null sink both fault inside Windows' own
+    // Direct2D, measured, so neither is asked of gala.)
+    let (r, g) = combined(f, rect, g_in, 77);
+    c.hr(r, E_INVALIDARG)?;
+    release(g);
+
+    release(g_away);
+    release(g_cross);
+    release(g_in);
+    release(rect);
+    Ok(())
+}
+
 fn geometry_groups(c: &mut Checks, f: Obj, wic: Obj) -> Result<(), u32> {
     section("geometry groups");
     // Two concentric squares, 40 x 40 around 20 x 20, each its own
@@ -2811,6 +2951,7 @@ fn run() -> Result<(), u32> {
     brushes(&mut c, f, wic)?;
     meshes(&mut c, f, wic)?;
     geometries(&mut c, f, wic)?;
+    combine(&mut c, f)?;
     geometry_groups(&mut c, f, wic)?;
     dc_target(&mut c, f)?;
     hwnd_target(&mut c, f)?;

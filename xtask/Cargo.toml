@@ -9,6 +9,9 @@ publish.workspace = true
 # R8: signs the test images' manifests (xtask/src/trust.rs); the kernel
 # verifies with the same crate.
 ed25519-compact = { version = "=2.6.0", default-features = false }
+# The manifest's SHA-256s and the page lists (xtask/src/trust.rs), the
+# kernel's own SHA-256.
+gala_sha256 = { path = "../kernel/sha256" }
 # R8 step 4: the update feed's TUF metadata (user/tuf; xtask/src/feed.rs).
 tuf = { path = "../user/tuf" }
 # LN: the analyzers of `cargo xtask lint` parse the source (xtask/src/lint.rs);

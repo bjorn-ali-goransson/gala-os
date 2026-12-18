@@ -1036,6 +1036,10 @@ name = "gala_pnp"
 version = "0.1.0"
 
 [[package]]
+name = "gala_sha256"
+version = "0.1.0"
+
+[[package]]
 name = "gala_sharedgpu"
 version = "0.1.0"
 
@@ -1440,10 +1444,12 @@ version = "0.1.0"
 dependencies = [
  "afd_abi",
  "ed25519-compact",
+ "gala_sha256",
  "heapless",
  "libc",
  "lx_abi",
  "noto-sans-mono-bitmap",
+ "setup",
  "sha1",
  "sha2",
  "smoltcp",
@@ -1701,6 +1707,10 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "memstatus_test"
+version = "0.1.0"
 
 [[package]]
 name = "metrics_test"
@@ -3267,6 +3277,7 @@ name = "tuf"
 version = "0.1.0"
 dependencies = [
  "ed25519-compact",
+ "gala_sha256",
 ]
 
 [[package]]
@@ -4128,6 +4139,7 @@ dependencies = [
  "ed25519-compact",
  "flate2",
  "fontdue",
+ "gala_sha256",
  "iced-x86",
  "libc",
  "proc-macro2",

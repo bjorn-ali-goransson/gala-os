@@ -34,6 +34,8 @@ handover_next = []
 # R8: the signed manifest's Ed25519 signature (kernel/src/trust); no
 # default features: no randomness, no std, no allocation.
 ed25519-compact = { version = "=2.6.0", default-features = false }
+# SHA-256 for the manifest and the boot files' page lists (trust::sha256).
+gala_sha256 = { path = "sha256" }
 libc = { version = "=0.2.191", optional = true }
 # The Linux personality's ABI data (signals, layouts; kernel/lx_abi,
 # host-tested against transcripts recorded on Linux).
@@ -88,4 +90,6 @@ libc = "=0.2.191"
 # net::dhcp's tests build a DHCP configuration, whose DNS list is
 # smoltcp's heapless::Vec (the version smoltcp already uses).
 heapless = { version = "=0.8.0", default-features = false }
+# fs::fat32's tests read volumes made by the installer's FAT32 writer.
+setup = { path = "../user/setup" }
 

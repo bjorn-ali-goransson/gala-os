@@ -1,6 +1,8 @@
 //! File systems.
 
+pub mod bootvol;
 pub mod clusters;
+pub mod fat32;
 pub mod log;
 pub mod pagetable;
 pub mod ramfs;

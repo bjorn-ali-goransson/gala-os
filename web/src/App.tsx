@@ -210,7 +210,10 @@ function Page() {
                   <code>kernel32.dll</code> and more than eighty other system
                   libraries. Windows programs run on it as their makers shipped
                   them. A second personality on the same kernel runs Linux
-                  programs too, on the same desktop.
+                  programs too, on the same desktop. Underneath, gala drives the
+                  machine with its own drivers, on x86_64 and ARM64: disks, USB,
+                  wired networks and Wi-Fi, sound, touch screens and serial
+                  ports.
                 </>
               }
               ar={
@@ -220,7 +223,10 @@ function Page() {
                   <code>ntdll.dll</code> و<code>kernel32.dll</code> وأكثر من
                   ثمانين مكتبة نظام أخرى. تعمل عليها برامج Windows كما أصدرها
                   صانعوها، دون أي تعديل. وشخصية ثانية فوق النواة نفسها تشغّل
-                  برامج Linux أيضًا، على سطح المكتب نفسه.
+                  برامج Linux أيضًا، على سطح المكتب نفسه. وفي الأسفل، يقود gala
+                  الجهاز بتعريفاته الخاصة، على x86_64 وARM64: الأقراص وUSB
+                  والشبكات السلكية وWi-Fi والصوت وشاشات اللمس والمنافذ
+                  التسلسلية.
                 </>
               }
             />

@@ -236,10 +236,10 @@ export const ar: Record<string, string> = {
     "لبّ النواة",
   "gala's own design, owing nothing to Windows. Everything above it is built on these pieces, and they are free to change.":
     "تصميم gala الخاص، لا يدين لـ Windows بشيء. كل ما فوقه مبني على هذه الأجزاء، وهي حرّة في التغيّر.",
-  "Limine loads the kernel from a hybrid image that starts on UEFI and BIOS machines, from a CD, a disk or a USB stick.":
-    "يحمّل Limine النواة من صورة هجينة تُقلع على أجهزة UEFI وBIOS، من قرص مضغوط أو قرص صلب أو ذاكرة USB.",
-  "Everything processor-specific sits behind one interface: x86_64 today, aarch64 being built behind the same seam.":
-    "كل ما يخص المعالج يقبع خلف واجهة واحدة: x86_64 اليوم، وaarch64 قيد البناء خلف الفاصل نفسه.",
+  "Limine loads the kernel from a hybrid image that starts on UEFI and BIOS PCs, from a CD, a disk or a USB stick, and by UEFI on ARM64; the installer puts gala onto a disk that then boots by itself.":
+    "يحمّل Limine النواة من صورة هجينة تُقلع على الحواسيب بنظامَي UEFI وBIOS، من قرص مضغوط أو قرص صلب أو ذاكرة USB، وعبر UEFI على ARM64؛ ويضع المثبّت gala على قرصٍ يُقلع منه بعد ذلك بنفسه.",
+  "Everything processor-specific sits behind one interface: x86_64, and aarch64, which boots to a desktop on QEMU's virt machine and runs ARM64, x64 and 32-bit x86 Windows programs and Linux ones there. Real ARM64 boards are next.":
+    "كل ما يخص المعالج يقبع خلف واجهة واحدة: x86_64، وaarch64 التي تُقلع حتى سطح المكتب على آلة virt في QEMU وتشغّل هناك برامج Windows لـ ARM64 وx64 وx86 ذات 32 بت، وبرامج Linux أيضًا. وتأتي بعدها لوحات ARM64 الحقيقية.",
   "Physical frames, page tables, address spaces with demand-zero paging, guard pages and copy-on-write. Every allocation can fail without the kernel panicking.":
     "الإطارات الفيزيائية وجداول الصفحات وفضاءات العناوين مع ترحيل الصفحات الصفرية عند الطلب والصفحات الحارسة والنسخ عند الكتابة. يمكن لأي تخصيص أن يفشل دون أن تنهار النواة.",
   "Kernel stacks, context switches and the scheduler, on every CPU, with priorities and affinity as Windows programs set them.":
@@ -360,8 +360,8 @@ export const ar: Record<string, string> = {
     "WebView2 وحزم MSIX",
   "ARM64":
     "ARM64",
-  "Moving gala to a second processor architecture. Because everything processor-specific already sat behind one seam, this is a port and not a rewrite. The aarch64 kernel now boots to the end on QEMU's virt machine.":
-    "نقل gala إلى معمارية معالج ثانية. ولأن كل ما يخص المعالج كان معزولًا أصلًا خلف واجهة واحدة، فهذا نقلٌ لا إعادة كتابة. باتت نواة aarch64 تُقلع حتى النهاية على آلة virt في QEMU.",
+  "Moving gala to a second processor architecture. Because everything processor-specific already sat behind one seam, this is a port and not a rewrite. The aarch64 kernel boots to a desktop on QEMU's virt machine, where Windows programs for ARM64, x64 and x86 and Linux programs run.":
+    "نقل gala إلى معمارية معالج ثانية. ولأن كل ما يخص المعالج كان معزولًا أصلًا خلف واجهة واحدة، فهذا نقلٌ لا إعادة كتابة. تُقلع نواة aarch64 حتى سطح المكتب على آلة virt في QEMU، وتعمل عليها برامج Windows لـ ARM64 وx64 وx86 وبرامج Linux.",
   "Boot, page tables, exceptions":
     "الإقلاع وجداول الصفحات والاستثناءات",
   "its own tables, faults reported":
@@ -384,8 +384,8 @@ export const ar: Record<string, string> = {
     "مُتحقَّق منها مقابل PL031 RTC",
   "User mode":
     "وضع المستخدم",
-  "156 x64 test programs and 40 Linux ones pass as ARM64 builds":
-    "156 برنامج اختبار x64 و40 برنامجًا لـ Linux تنجح كبُنى ARM64",
+  "186 x64 test programs and 50 Linux ones pass as ARM64 builds":
+    "186 برنامج اختبار x64 و50 برنامجًا لـ Linux تنجح كبُنى ARM64",
   "72 x64 test programs and 41 32-bit x86 ones run on ARM64, translated by the kernel's JIT, chained block to block and kept right when code changes, with its interpreter for the rest":
     "72 برنامج اختبار x64 و41 برنامجًا لـ x86 بـ 32 بت تعمل على ARM64، يترجمها JIT النواة كتلةً بكتلة وتبقى صحيحة حين تتغيّر الشيفرة، ومفسّرها لما تبقّى",
   "x64 programs on ARM":
@@ -786,8 +786,8 @@ export const ar: Record<string, string> = {
     "تُقلع صورة x86_64 حاسوبًا شخصيًا مباشرة، عبر BIOS أو UEFI. وعند كتابتها على ذاكرة USB تعمل بالكامل من الذاكرة وتترك أقراص الحاسوب نفسه كما كانت، ما لم تثبّت gala على أحدها من قائمة ابدأ فيها.",
   "A USB stick of 1 GB or more whose contents you can lose: writing the image erases it.":
     "ذاكرة USB بسعة 1 غيغابايت أو أكثر يمكنك الاستغناء عن محتواها: كتابة الصورة تمحوها.",
-  "A 64-bit Intel or AMD PC with 512 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction).":
-    "حاسوب شخصي 64 بت بمعالج Intel أو AMD وذاكرة 512 ميغابايت أو أكثر (Intel من 2012 أو AMD من 2015 فصاعدًا، لتعليمة الأرقام العشوائية).",
+  "A 64-bit Intel or AMD PC with 256 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction). From the stick the whole image is loaded into memory; installed on a disk, gala reads its files from there as they are used, and its desktop and programs run in 160 MB.":
+    "حاسوب Intel أو AMD بمعمارية 64 بت وذاكرة 256 ميغابايت أو أكثر (Intel من 2012 أو AMD من 2015 فصاعدًا، لأجل تعليمة الأرقام العشوائية فيه). عند التشغيل من ذاكرة USB تُحمَّل الصورة كلها في الذاكرة؛ أما بعد تثبيته على قرص فيقرأ gala ملفاته منه عند استخدامها، ويعمل سطح المكتب والبرامج في 160 ميغابايت.",
   "gala-x86_64.iso from the download above, its SHA-256 checked.":
     "الملف gala-x86_64.iso من التنزيل أعلاه، بعد التحقق من SHA-256 الخاص به.",
   "Write the image to the stick":
@@ -814,8 +814,8 @@ export const ar: Record<string, string> = {
     "إنها مُختبَرة في آلات افتراضية، بإقلاع من ذاكرة USB عبر BIOS وUEFI، لكن ليس بعدُ على حواسيب فعلية: توقّع ألّا يشغّلها بعضها. وما تعرضه الشاشة حين يتوقف أحدها يستحق الإبلاغ عنه.",
   "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).":
     "تعمل لوحة المفاتيح والفأرة كأجهزة PS/2، أو كأجهزة USB موصولة قبل بدء gala أو أثناء عملها (يقرؤها مُشغّل USB الخاص بـ gala، وقد اختُبر في آلات افتراضية؛ ولا موزّعات USB بعد، فلوحة مفاتيح خلف موزّع أو منصة توصيل لا تُرى ما لم يقدّمها البرنامج الثابت كجهاز PS/2).",
-  "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card and its Wi-Fi have no driver yet, and there is no sound.":
-    "الشبكة محوّل إيثرنت USB من النوع القياسي CDC-ECM أو NCM، يُطلب عنوانه عبر DHCP: مُختبَر في آلات افتراضية، لا على حاسوب فعلي بعد. ولا مُشغّل بعدُ لبطاقة الشبكة المدمجة في الحاسوب ولا لشبكة Wi-Fi فيه، ولا صوت.",
+  "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card, its Wi-Fi card and its sound chip have no driver yet: Wi-Fi and sound are built and tested in virtual machines only. USB serial adapters (CDC-ACM and FTDI) and USB touch screens are driven, also tested in virtual machines only.":
+    "الشبكة محوّل إيثرنت USB من النوع القياسي CDC-ECM أو NCM، يُطلب عنوانه عبر DHCP: مُختبَر في آلات افتراضية، لا على حاسوب فعلي بعد. ولا مُشغّل بعدُ لبطاقة الشبكة المدمجة في الحاسوب ولا لبطاقة Wi-Fi فيه ولا لشريحة الصوت: فـ Wi-Fi والصوت مبنيّان ومُختبَران في آلات افتراضية فقط. أما محوّلات USB التسلسلية (CDC-ACM وFTDI) وشاشات اللمس عبر USB فلها مُشغّلات، مُختبَرة كذلك في آلات افتراضية فقط.",
   "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI or BIOS PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.":
     "يضع «Install gala» في قائمة ابدأ (عبر UAC) نظام gala على قرص كامل بعد محوه، ثم يُقلع ذلك القرص gala بنفسه على حاسوب يعمل بـ UEFI أو BIOS. وهذا مُختبَر في آلات افتراضية فقط: فمُشغّلا NVMe وAHCI لدى gala، وقرص الحاسوب يحتاج أحدهما، لم يعملا بعدُ على حاسوب فعلي. وتتعامل gala مع قرص واحد، أول قرص تجده، ولا تُثبَّت بجوار نظام آخر بعد.",
   "Run it from a USB stick":
@@ -998,6 +998,34 @@ export const ar: Record<string, string> = {
     "ربط عملية قيد التشغيل بنافذة طرفية",
   "A robot on gala: the hotel ombudsman":
     "روبوت يعمل على gala: أمين المظالم في الفندق",
+  "Hardware and devices":
+    "العتاد والأجهزة",
+  "gala drives the machine with its own drivers, on x86_64 and ARM64; no Windows or Linux driver runs underneath. Each of these is tested in QEMU on every commit; physical PCs are the next step.":
+    "يقود gala الجهاز بمُشغّلاته الخاصة، على x86_64 وARM64؛ ولا يعمل تحته أي مُشغّل من Windows أو Linux. كلٌّ من هذه يُختبر في QEMU مع كل إيداع؛ والحواسيب الفعلية هي الخطوة التالية.",
+  "Wi-Fi":
+    "Wi-Fi",
+  "Windows' Wi-Fi API (wlanapi), gala wifi and the taskbar's network flyout. Scanning, association and the WPA2 and WPA3 handshakes run over real 802.11 frames against simulated access points, and a change of network can be a trial that goes back to the previous network by itself if the new one does not work. A driver for a real Wi-Fi card is next.":
+    "واجهة Wi-Fi البرمجية في Windows ‏(wlanapi)، والأمر gala wifi، ولوحة الشبكة المنبثقة في شريط المهام. يجري المسح والاقتران ومصافحات WPA2 وWPA3 عبر إطارات 802.11 حقيقية مع نقاط وصول محاكاة، ويمكن أن يكون تغيير الشبكة تجربةً تعود من تلقاء نفسها إلى الشبكة السابقة إن لم تعمل الجديدة. ويأتي بعد ذلك مُشغّلٌ لبطاقة Wi-Fi حقيقية.",
+  "USB":
+    "USB",
+  "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM) and serial adapters (CDC-ACM and FTDI), plugged in and unplugged while gala runs. Hubs and USB storage come next.":
+    "مُشغّل xHCI الخاص بـ gala والأجهزة الموصولة به: لوحات المفاتيح والفئران والألواح وشاشات اللمس (HID)، ومحوّلات الإيثرنت (CDC-ECM وNCM) والمحوّلات التسلسلية (CDC-ACM وFTDI)، تُوصَل وتُفصل أثناء عمل gala. وتأتي بعدها الموزّعات وأجهزة التخزين عبر USB.",
+  "Kiosk mode":
+    "وضع الكشك",
+  "gala kiosk shows one program full screen with no taskbar, holds back the system's key combinations, restarts the program when it ends and ends it when it stops responding: for kiosks, signage and robots.":
+    "يعرض gala kiosk برنامجًا واحدًا بملء الشاشة دون شريط مهام، ويحجب تركيبات مفاتيح النظام، ويعيد تشغيل البرنامج عند انتهائه وينهيه عندما يتوقف عن الاستجابة: للأكشاك واللافتات الرقمية والروبوتات.",
+  "Over-the-air updates":
+    "التحديثات عبر الشبكة",
+  "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. The updater inside gala, which takes each release, checks it and hands it to the kernel handover so that a machine updates with no reboot and no visit, is being built.":
+    "يُنشر كل إصدار في قناة تحديثات موقّعة (بيانات TUF الوصفية ومفاتيح Ed25519) على updates.gala-os.com. ويجري الآن بناء المحدِّث داخل gala، الذي يأخذ كل إصدار ويتحقق منه ويسلّمه إلى تسليم النواة، كي يتحدّث الجهاز دون إعادة تشغيل ودون زيارة.",
+  "The desktop":
+    "سطح المكتب",
+  "GTK, GIMP and Inkscape, and a distribution's desktop":
+    "GTK وGIMP وInkscape، وسطح مكتب توزيعة",
+  "Real ARM64 hardware":
+    "عتاد ARM64 حقيقي",
+  "a board booted by UEFI":
+    "لوحة تُقلع عبر UEFI",
   "Serial ports":
     "المنافذ التسلسلية",
   "Windows' serial API over a PC's second 16550 UART (COM2) and over USB serial adapters, CDC-ACM and FTDI, each a COM port from COM3 that comes and goes as it is plugged in and out: the line's settings, the timeouts, the modem lines, XON/XOFF flow control, the events a program waits for and overlapped requests; SetupAPI lists the ports as Windows does. Linux programs reach the same ports as /dev/ttyS1, /dev/ttyUSB0 and /dev/ttyACM0, with termios.":
@@ -1012,6 +1040,8 @@ export const ar: Record<string, string> = {
     "أسطول من الأجهزة يُدار عن بُعد",
   "A smaller kernel: what moves to user mode":
     "نواة أصغر: ما ينتقل إلى وضع المستخدم",
+  "Memory needed to run":
+    "الذاكرة اللازمة للتشغيل",
   "Cameras":
     "الكاميرات",
   "Wi-Fi: a dynamic interface, 802.11 and the Windows APIs":

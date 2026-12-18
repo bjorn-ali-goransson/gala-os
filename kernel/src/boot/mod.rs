@@ -51,9 +51,11 @@ pub fn early_rsdp() -> u64 {
     REQUESTS.rsdp.response().map_or(0, |r| r.address)
 }
 
-/// After a kernel handover, what Limine's responses would have said
-/// early (HHDM offset, the kernel's physical and virtual base, the RSDP's
-/// virtual address), from the record (`note_handover`); zero otherwise.
+/// What Limine's responses say about the HHDM offset, the kernel's
+/// physical and virtual base and the RSDP's virtual address: copied by
+/// `collect` (the responses are in the bootloader's memory, which the
+/// kernel takes back), or after a kernel handover from the record
+/// (`note_handover`); zero before either.
 static EARLY_HANDOVER: [core::sync::atomic::AtomicU64; 4] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 
@@ -255,8 +257,10 @@ impl BootModules {
         };
         let from_limine = limine.iter().filter_map(|&f| {
             // SAFETY: entries point to `limine_file`s in bootloader-reclaimable
-            // memory; the file contents live in "executable and modules"
-            // memory, which is HHDM-mapped and never reused, so `'static`.
+            // memory, and the contents of files with a hash in limine.conf
+            // are there too (Limine reads them to check them): HHDM-mapped
+            // and kept when that memory is taken back
+            // (`bootloader_memory_in_use`), so `'static`.
             unsafe {
                 let f = f.as_ref()?;
                 let data = if f.address.is_null() {
@@ -345,7 +349,73 @@ pub struct BootInfo {
     pub framebuffer_facts: Option<FramebufferFacts>,
     /// The kernel's own executable file (ELF), to hand over to next time.
     pub kernel_file: Option<&'static [u8]>,
+    /// The volume the bootloader read the kernel's file from (None after
+    /// a handover, or without a bootloader that says).
+    pub boot_volume: Option<BootVolume>,
     pub handover: Option<Received>,
+}
+
+/// Where the bootloader read the kernel's file (and the boot modules,
+/// from the same `boot():` volume) from, as Limine describes it
+/// (ARCHITECTURE "The boot volume").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootVolume {
+    /// A partition of a GPT disk: the disk's and the partition's GUIDs as
+    /// the disk stores them, and its 1-based index in the entry array.
+    Gpt { disk: [u8; 16], partition: [u8; 16], index: u32 },
+    /// A partition of an MBR disk (its signature), or the whole disk
+    /// (index 0).
+    Mbr { disk_id: u32, index: u32 },
+    /// A CD or DVD (an ISO image).
+    Optical,
+    /// The network (PXE and TFTP).
+    Network,
+}
+
+impl BootVolume {
+    /// As the handover record carries it (BOOT_VOLUME).
+    pub fn record(&self) -> record::BootVolume {
+        let mut r = record::BootVolume::default();
+        match *self {
+            BootVolume::Gpt { disk, partition, index } => {
+                (r.kind, r.disk, r.partition, r.index) = (1, disk, partition, index);
+            }
+            BootVolume::Mbr { disk_id, index } => {
+                (r.kind, r.mbr_disk_id, r.index) = (2, disk_id, index);
+            }
+            BootVolume::Optical => r.kind = 3,
+            BootVolume::Network => r.kind = 4,
+        }
+        r
+    }
+
+    /// From the handover record's BOOT_VOLUME (None: a kind this build
+    /// does not know).
+    pub fn from_record(r: &record::BootVolume) -> Option<Self> {
+        Some(match r.kind {
+            1 => BootVolume::Gpt { disk: r.disk, partition: r.partition, index: r.index },
+            2 => BootVolume::Mbr { disk_id: r.mbr_disk_id, index: r.index },
+            3 => BootVolume::Optical,
+            4 => BootVolume::Network,
+            _ => return None,
+        })
+    }
+
+    fn from_limine(f: &limine::RawFile) -> Self {
+        if f.media_type == limine::MEDIA_TFTP {
+            BootVolume::Network
+        } else if f.media_type == limine::MEDIA_OPTICAL {
+            BootVolume::Optical
+        } else if f.gpt_part_uuid != [0; 16] {
+            BootVolume::Gpt {
+                disk: f.gpt_disk_uuid,
+                partition: f.gpt_part_uuid,
+                index: f.partition_index,
+            }
+        } else {
+            BootVolume::Mbr { disk_id: f.mbr_disk_id, index: f.partition_index }
+        }
+    }
 }
 
 /// The processors the bootloader (or the previous kernel) found, all
@@ -521,6 +591,11 @@ fn collect_handover(entry: HandoverEntry) -> Result<BootInfo, BootError> {
         efi: Err(efi::Missing::Handover),
         framebuffer_facts,
         kernel_file,
+        // From the record's BOOT_VOLUME section (none from an older
+        // writer).
+        boot_volume: rec
+            .section(record::tag::BOOT_VOLUME)
+            .and_then(|mut r| BootVolume::from_record(&record::BootVolume::read(&mut r))),
         handover: Some(Received {
             generation: rec.generation,
             version: rec.version,
@@ -546,6 +621,17 @@ pub fn collect(handover: Option<HandoverEntry>) -> Result<BootInfo, BootError> {
         .executable_address
         .response()
         .map(|r| KernelAddress { physical_base: r.physical_base, virtual_base: r.virtual_base });
+    // What `early_addresses` and `early_rsdp` answer from now on: the
+    // responses live in the bootloader's memory, which the kernel takes
+    // back once it has started (`bootloader_memory_in_use`).
+    if let Some(k) = kernel_address {
+        use core::sync::atomic::Ordering;
+        EARLY_HANDOVER[1].store(k.physical_base, Ordering::Relaxed);
+        EARLY_HANDOVER[2].store(k.virtual_base, Ordering::Relaxed);
+        EARLY_HANDOVER[3]
+            .store(REQUESTS.rsdp.response().map_or(0, |r| r.address), Ordering::Relaxed);
+        EARLY_HANDOVER[0].store(hhdm_offset, Ordering::Release);
+    }
 
     // SAFETY (all `c_str` calls): response strings are NUL-terminated and live
     // in bootloader-reclaimable memory, per the protocol.
@@ -609,12 +695,18 @@ pub fn collect(handover: Option<HandoverEntry>) -> Result<BootInfo, BootError> {
     // height` bytes and only the returned wrapper touches it.
     let framebuffer = raw_framebuffer.and_then(|raw| unsafe { Framebuffer::from_raw(raw) });
     let kernel_file = REQUESTS.executable_file.response().and_then(|r| {
-        // SAFETY: a `limine_file` in bootloader-reclaimable memory whose
-        // contents are in "executable and modules" memory, never reused.
+        // SAFETY: a `limine_file` in bootloader-reclaimable memory, its
+        // contents too (Limine reads the kernel's file there): both kept
+        // when that memory is taken back (`bootloader_memory_in_use`).
         unsafe {
             let f = r.executable_file.as_ref()?;
             (!f.address.is_null()).then(|| core::slice::from_raw_parts(f.address, f.size as usize))
         }
+    });
+    let boot_volume = REQUESTS.executable_file.response().and_then(|r| {
+        // SAFETY: the same `limine_file`, read once here (the copy is the
+        // kernel's: nothing points into the bootloader's memory).
+        unsafe { r.executable_file.as_ref() }.map(BootVolume::from_limine)
     });
 
     let modules = REQUESTS.modules.response().map_or(&[][..], |r| {
@@ -663,6 +755,7 @@ pub fn collect(handover: Option<HandoverEntry>) -> Result<BootInfo, BootError> {
         efi: read_efi(firmware, hhdm_offset),
         framebuffer_facts,
         kernel_file,
+        boot_volume,
         handover: None,
     })
 }
@@ -832,3 +925,128 @@ pub fn take_frame_bitmap(
 // else is placed in and the kernel only reads.
 #[cfg_attr(target_os = "none", unsafe(link_section = ".gala_note"))]
 pub static HANDOVER_NOTE: crate::handover::version::Note = crate::handover::version::NOTE_CONTENTS;
+
+/// What of the bootloader's memory the kernel goes on reading once it has
+/// started (`bootloader_memory_in_use`): kept when the rest is taken back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootKeep {
+    /// The boot modules' contents: gala's DLLs and programs, read in place
+    /// as C:'s boot files.
+    Modules,
+    /// The kernel's own file, which a kernel handover to the same kernel
+    /// starts again (kept only when one may come: `handover=` without
+    /// `handover_image=`).
+    KernelFile,
+    /// The boot thread's stack.
+    Stack,
+    /// The bootloader's descriptions: the command line, the memory map,
+    /// the modules' and processors' records and the strings they point to.
+    Descriptions,
+}
+
+impl BootKeep {
+    pub const ALL: [BootKeep; 4] =
+        [BootKeep::Modules, BootKeep::KernelFile, BootKeep::Stack, BootKeep::Descriptions];
+
+    /// Its name in log lines.
+    pub fn name(self) -> &'static str {
+        match self {
+            BootKeep::Modules => "boot modules",
+            BootKeep::KernelFile => "kernel file",
+            BootKeep::Stack => "boot stack",
+            BootKeep::Descriptions => "the bootloader's descriptions",
+        }
+    }
+}
+
+/// Bytes kept of a `limine_file` (the protocol's struct is larger than
+/// the fields `RawFile` reads).
+const LIMINE_FILE_BYTES: u64 = 256;
+
+/// Every range of the bootloader's memory the kernel still reads, as
+/// `keep(what, physical start, physical end)`: what `BootInfo` points to
+/// (each of its pointers into Limine's memory is listed here, so the list
+/// is complete as long as `BootInfo` is) and the boot thread's stack.
+/// Ranges may overlap and are not page-aligned. Err says why the kernel
+/// cannot tell (then none of the bootloader's memory may be taken back).
+pub fn bootloader_memory_in_use(
+    info: &BootInfo,
+    keep: &mut dyn FnMut(BootKeep, u64, u64),
+) -> Result<(), &'static str> {
+    // `info.kernel_file` is None once the kernel has let its file go
+    // (`take_back_boot_memory` in lib.rs: no handover to it can come).
+    let hhdm = info.hhdm_offset;
+    let BootMemoryMap::Limine(entries) = &info.memory_map else {
+        return Err("the memory map is not Limine's");
+    };
+    let BootModules::Limine(files) = &info.modules else {
+        return Err("the modules are not Limine's");
+    };
+    let CpuList::Limine(cpus) = info.processors.cpus else {
+        return Err("the processors are not Limine's");
+    };
+    let mut note = |what: BootKeep, virt: u64, len: u64| -> Result<(), &'static str> {
+        if virt == 0 || len == 0 {
+            return Ok(());
+        }
+        let phys = virt.checked_sub(hhdm).ok_or("a pointer outside the HHDM")?;
+        keep(what, phys, phys.saturating_add(len));
+        Ok(())
+    };
+    let str_bytes = |s: &str| (s.as_ptr() as u64, s.len() as u64 + 1);
+    if let Some((name, version)) = info.bootloader {
+        for s in [name, version] {
+            let (p, n) = str_bytes(s);
+            note(BootKeep::Descriptions, p, n)?;
+        }
+    }
+    let (p, n) = str_bytes(info.cmdline);
+    note(BootKeep::Descriptions, p, n)?;
+    note(BootKeep::Descriptions, entries.as_ptr() as u64, (entries.len() * 8) as u64)?;
+    for &e in entries.iter() {
+        note(BootKeep::Descriptions, e as u64, core::mem::size_of::<MemmapEntry>() as u64)?;
+    }
+    note(BootKeep::Descriptions, files.as_ptr() as u64, (files.len() * 8) as u64)?;
+    for &f in files.iter() {
+        note(BootKeep::Descriptions, f as u64, LIMINE_FILE_BYTES)?;
+    }
+    for m in info.modules.iter() {
+        for s in [m.path, m.cmdline] {
+            let (p, n) = str_bytes(s);
+            note(BootKeep::Descriptions, p, n)?;
+        }
+        note(BootKeep::Modules, m.data.as_ptr() as u64, m.data.len() as u64)?;
+    }
+    if let Some(file) = info.kernel_file {
+        note(BootKeep::KernelFile, file.as_ptr() as u64, file.len() as u64)?;
+    }
+    note(BootKeep::Descriptions, cpus.as_ptr() as u64, (cpus.len() * 8) as u64)?;
+    for &c in cpus.iter() {
+        note(BootKeep::Descriptions, c as u64, core::mem::size_of::<limine::MpInfo>() as u64)?;
+    }
+    let top = crate::arch::hotpatch::boot_stack_top();
+    if top == 0 {
+        return Err("the boot stack's place is unknown");
+    }
+    // A page more than the stack Limine promises on either side: the top
+    // `note_boot_stack` recorded is rounded up to a page.
+    note(BootKeep::Stack, top - stack::SIZE - 4096, stack::SIZE + 2 * 4096)?;
+    Ok(())
+}
+
+/// Fills the bootloader's memory at physical `[start, end)` with 0xb0
+/// before the kernel takes it back (debug builds: `mm::take_back_boot_memory`),
+/// so that a read the kernel still makes of it shows as garbage at once
+/// rather than reading stale data until the frames are reused.
+pub fn poison_bootloader_memory(hhdm_offset: u64, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    // SAFETY: bootloader-reclaimable memory, HHDM-mapped (the kernel's
+    // tables map that type), which nothing the kernel still uses lies in:
+    // `bootloader_memory_in_use` listed every such range and the caller
+    // excluded them; the frames are not yet in the allocator's hands.
+    unsafe {
+        core::ptr::write_bytes((hhdm_offset + start) as *mut u8, 0xb0, (end - start) as usize);
+    }
+}

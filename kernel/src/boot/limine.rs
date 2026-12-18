@@ -122,7 +122,7 @@ pub struct ModuleResponse {
     pub modules: *const *const RawFile,
 }
 
-/// `struct limine_file`; only the leading fields are read.
+/// `struct limine_file`: the file, then the medium it was read from.
 #[repr(C)]
 pub struct RawFile {
     pub revision: u64,
@@ -130,7 +130,24 @@ pub struct RawFile {
     pub size: u64,
     pub path: *const c_char,
     pub string: *const c_char,
+    /// `LIMINE_MEDIA_TYPE_*`: 0 generic, 1 optical, 2 TFTP.
+    pub media_type: u32,
+    pub unused: u32,
+    pub tftp_ipv4: [u8; 4],
+    pub tftp_port: u32,
+    /// 1-based; 0 when the volume is a whole disk.
+    pub partition_index: u32,
+    pub mbr_disk_id: u32,
+    /// GUIDs as the disk stores them (all zero when not known).
+    pub gpt_disk_uuid: [u8; 16],
+    pub gpt_part_uuid: [u8; 16],
+    pub part_uuid: [u8; 16],
 }
+
+/// `LIMINE_MEDIA_TYPE_OPTICAL`.
+pub const MEDIA_OPTICAL: u32 = 1;
+/// `LIMINE_MEDIA_TYPE_TFTP`.
+pub const MEDIA_TFTP: u32 = 2;
 
 #[repr(C)]
 pub struct DateAtBootResponse {

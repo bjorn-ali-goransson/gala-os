@@ -25,13 +25,12 @@
 #![no_std]
 
 extern crate alloc;
-// The included SHA-256 file's own tests use std.
 #[cfg(test)]
 extern crate std;
 
 pub mod json;
-#[path = "../../../kernel/src/trust/sha256.rs"]
-pub mod sha256;
+/// SHA-256, the kernel's own (its crate).
+pub use gala_sha256 as sha256;
 pub mod update;
 
 use alloc::collections::BTreeMap;

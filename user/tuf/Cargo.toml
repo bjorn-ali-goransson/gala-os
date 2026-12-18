@@ -14,3 +14,4 @@ bench = false
 
 [dependencies]
 ed25519-compact = { version = "=2.6.0", default-features = false }
+gala_sha256 = { path = "../../kernel/sha256" }

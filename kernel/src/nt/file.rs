@@ -216,6 +216,18 @@ pub fn add_boot_file(
     data: &'static [u8],
     writable: bool,
 ) -> Result<(), NtStatus> {
+    in_boot_directory(directory, name, |fs, dir, name, now| {
+        fs.add_static_file(dir, name, data, writable, now)
+    })
+}
+
+/// Adds file `name` to boot directory `directory` (`a/b` on C:, made
+/// with its parents; empty: `gala`) with `add`.
+fn in_boot_directory(
+    directory: &str,
+    name: &str,
+    add: impl FnOnce(&mut RamFs, NodeId, &[u16], u64) -> Result<NodeId, FsError>,
+) -> Result<(), NtStatus> {
     let directory = if directory.is_empty() { "gala" } else { directory };
     let mut parts: Vec<Vec<u16>> = Vec::new();
     for p in directory.split(['/', '\\']).filter(|p| !p.is_empty()) {
@@ -229,7 +241,7 @@ pub fn add_boot_file(
     with_fs(|fs| {
         let now = platform::system_time();
         let dir = fs.mkdir_all(&refs, now).map_err(fs_status)?;
-        fs.add_static_file(dir, &name, data, writable, now).map_err(fs_status)?;
+        add(fs, dir, &name, now).map_err(fs_status)?;
         Ok(())
     })
 }
@@ -484,21 +496,48 @@ pub fn read_version(
     Ok(())
 }
 
-/// Reads page `req` from its cluster into memory (see `with_pages`).
-fn page_in(req: &ramfs::PageIn) -> Result<(), FsError> {
+/// Reads page `req` into memory (see `with_pages`): from its cluster of
+/// the data area, or from the boot volume's file (checked against its
+/// page list there: `fs::bootvol::read_page`).
+pub fn page_in(req: &ramfs::PageIn) -> Result<(), FsError> {
     super::persist::relieve();
     let mut page =
         crate::mm::heap::try_box(ramfs::Page([0; ramfs::PAGE])).map_err(|_| FsError::NoMemory)?;
-    if super::persist::read_cluster(req.cluster, &mut page.0).is_err() {
-        warn!(
-            "file: cannot read cluster {} (page {} of node {})",
-            req.cluster, req.index, req.node
-        );
-        return Err(FsError::NotResident);
+    match req.from {
+        ramfs::Source::Cluster(cluster) => {
+            if super::persist::read_cluster(cluster, &mut page.0).is_err() {
+                warn!(
+                    "file: cannot read cluster {cluster} (page {} of node {})",
+                    req.index, req.node
+                );
+                return Err(FsError::NotResident);
+            }
+            super::persist::note_page_in();
+        }
+        ramfs::Source::Volume(file) => {
+            if let Err(e) = crate::fs::bootvol::read_page(file, req.index as u64, &mut page.0) {
+                warn!(
+                    "file: page {} of {} (node {}) NOT read from the boot volume: {e}",
+                    req.index,
+                    crate::fs::bootvol::path_of(file),
+                    req.node
+                );
+                return Err(FsError::NotResident);
+            }
+        }
     }
-    super::persist::note_page_in();
     with_fs(|fs| fs.fill(req, page));
     Ok(())
+}
+
+/// Puts file `file` the boot volume serves (`fs::bootvol::add_files`),
+/// `len` bytes, on C: as `directory\name` (as `add_boot_file` would a
+/// module's).
+pub fn add_volume_file(directory: &str, name: &str, file: u32, len: u64) -> Result<(), NtStatus> {
+    let len = usize::try_from(len).map_err(|_| NtStatus::NO_MEMORY)?;
+    in_boot_directory(directory, name, |fs, dir, name, now| {
+        fs.add_volume_file(dir, name, file, len, now)
+    })
 }
 
 /// Reads file `node` from `offset` into `buf`: all of it, short only at

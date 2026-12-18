@@ -66,7 +66,9 @@ mod wsl_rootfs;
 mod x64emu_check;
 mod x64jit_check;
 // The manifest's format and SHA-256 are the kernel's own code (one
-// definition for the writer and the reader).
+// definition for the writer and the reader): the format included, the
+// SHA-256 its crate.
+use gala_sha256 as sha256;
 mod hotswap;
 #[path = "../../kernel/src/trust/manifest.rs"]
 #[allow(dead_code)]
@@ -76,8 +78,6 @@ mod perfetto;
 mod pins;
 mod profile;
 mod report;
-#[path = "../../kernel/src/trust/sha256.rs"]
-mod sha256;
 mod snapshot;
 mod sound;
 mod triage;
@@ -898,6 +898,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rtl_test", "kernel32.dll", "Windows/System32"),
     // IN step 4: the release gala setup installs (INSTALL_RELEASE_TAR).
     ("install_to_disk", "target/install/release.tar", "gala"),
+    // MEM step 2c: DLLs an installed disk serves from its boot volume,
+    // mapped as images a page at a time.
+    ("boot_from_disk", "ntdll.dll", "Windows/System32"),
+    ("boot_from_disk", "kernel32.dll", "Windows/System32"),
+    ("boot_from_disk", "bcryptprimitives.dll", "Windows/System32"),
     ("install_gui", "target/install/release.tar", "gala"),
     ("install_bios", "target/install/release.tar", "gala"),
     // An unattended install: the answer file on the boot medium (a boot
@@ -1230,6 +1235,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("commit_test", "kernel32.dll", "Windows/System32"),
     ("heap_test", "ntdll.dll", "Windows/System32"),
     ("heap_test", "kernel32.dll", "Windows/System32"),
+    ("memstatus_test", "ntdll.dll", "Windows/System32"),
+    ("memstatus_test", "kernel32.dll", "Windows/System32"),
+    ("memstatus_uefi", "ntdll.dll", "Windows/System32"),
+    ("memstatus_uefi", "kernel32.dll", "Windows/System32"),
     ("pagefile_test", "ntdll.dll", "Windows/System32"),
     ("pagefile_test", "kernel32.dll", "Windows/System32"),
     ("pagefile_fail", "ntdll.dll", "Windows/System32"),
@@ -4265,6 +4274,7 @@ const USER_PROGRAMS: &[&str] = &[
     "commit_test",
     "heap_test",
     "pagefile_test",
+    "memstatus_test",
     "quota_test",
     "kernel32_file_test",
     "pipe_test",
@@ -4467,6 +4477,13 @@ const SLOW_SCENARIOS: &[&str] = &[
 const MEMLOAD_MEMORY_MIB: u64 = 256;
 /// Memory for the page file's scenarios (`pagefile_test`).
 const PAGEFILE_MEMORY_MIB: u64 = 256;
+/// Memory for memstatus_test's scenarios: a small machine, where what the
+/// bootloader's memory comes to shows in the share of it programs get.
+const MEMSTATUS_MEMORY_MIB: u64 = 192;
+/// The memory the website states gala needs (`web/src/content.ts`),
+/// which `memory_floor` boots an installed disk's desktop in under OVMF
+/// (ROADMAP MEM step 3; ARCHITECTURE "The bootloader's memory").
+const MEMORY_FLOOR_MIB: u64 = 160;
 /// Memory for the Elasticsearch scenario's VM.
 const ELASTICSEARCH_MEMORY_MIB: u64 = 3072;
 /// Elasticsearch starts three JVMs and ~60 modules under TCG.
@@ -5137,6 +5154,8 @@ fn unit_tests() -> Result {
     // The Linux personality's ABI data, checked against the user/lx
     // transcripts recorded on Linux (ROADMAP LX).
     run_cmd(cargo().args(["test", "--package", "lx_abi"]))?;
+    // SHA-256 (the manifest, the boot files' page lists).
+    run_cmd(cargo().args(["test", "--package", "gala_sha256"]))?;
     // AFD's request layouts for both pointer sizes (kernel/afd_abi).
     run_cmd(cargo().args(["test", "--package", "afd_abi"]))?;
     // The Wayland wire format (kernel/wl_abi; ROADMAP LD step 2).
@@ -7208,6 +7227,8 @@ fn named_only(name: &str) -> bool {
 
 /// Boot tests that boot through UEFI, so that path stays covered.
 const UEFI_SCENARIOS: &[&str] = &[
+    // The firmware's boot services memory, taken back (memstatus_test).
+    "memstatus_uefi",
     "presenter_test",
     // A desktop to press Alt+F4 on (`CLOSEWIN_ALTF4_SCREEN`).
     "closewin_altf4",
@@ -7220,7 +7241,10 @@ const UEFI_SCENARIOS: &[&str] = &[
     "uac_manifest_yes",
     "install_from_menu",
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
+    "memory_floor",
     "boot_from_disk",
+    "boot_pages_tampered",
+    "boot_from_disk_handover",
     "install_to_disk",
     "install_gui",
     "install_unattended",
@@ -7572,6 +7596,7 @@ const AARCH64_SCENARIOS: &[&str] = &[
 /// a virtio-gpu (`aarch64_display`).
 const ARM64_TWINS: &[&str] = &[
     "startup_test",
+    "memstatus_test",
     "import_test",
     "iat_trace_test",
     "iat_repeat",
@@ -8645,6 +8670,15 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     // has, written and read back, within the scenario's time.
     if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("pagefile")) {
         memory = PAGEFILE_MEMORY_MIB;
+    }
+    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memstatus")) {
+        memory = MEMSTATUS_MEMORY_MIB;
+    }
+    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memory_floor")) {
+        memory = std::env::var("XTASK_MEMORY_FLOOR_MIB")
+            .ok()
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(MEMORY_FLOOR_MIB);
     }
     if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("linux_menu")) {
         memory = memory.max(LINUX_MENU_MEMORY_MIB);
@@ -11743,6 +11777,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["volume_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // The bootloader's memory (ARCHITECTURE "The bootloader's
+        // memory"): on a 192 MiB machine (`MEMSTATUS_MEMORY_MIB`) booted
+        // by SeaBIOS, GlobalMemoryStatusEx's total is at least 90% of the
+        // memory SMBIOS lists, as on Windows: the kernel took back what
+        // Limine no longer needs.
+        name: "memstatus_test",
+        cmdline: "qemu_exit run=memstatus_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["boot memory: ", "memstatus_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // memstatus_test booted by OVMF (UEFI_SCENARIOS): the firmware's
+        // boot services memory comes back as well.
+        name: "memstatus_uefi",
+        cmdline: "qemu_exit run=memstatus_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["boot memory: ", "memstatus_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // The page file (ROADMAP OF, the memory): a 256 MiB VM
         // (`PAGEFILE_MEMORY_MIB`) with C: on a 1 GiB disk (`persist`,
         // DISK_SCENARIOS) commits, writes and reads back 1.25 times its
@@ -12025,16 +12078,103 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // MEM step 3: the memory the website states (MEMORY_FLOOR_MIB,
+        // under OVMF) is enough for an installed disk's desktop with a
+        // windowed program on it: the program and its DLLs come from the
+        // boot table, its window is painted and checked on the screen
+        // (SCREEN_SCENARIOS), and it ends at a click.
+        name: "memory_floor",
+        cmdline: "qemu_exit persist wallpaper=night run=paint_thread_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "boot table: ",
+            "boot memory: ",
+            "paint_thread_test: painted",
+            "paint_thread_test: drew from another thread",
+            "xtask: screen ok",
+            "paint_thread_test: ok",
+            "exited with status 0x00000000",
+            " pages read (",
+            " KiB), 0 refused",
+        ],
+    },
+    Scenario {
         // IN step 3: a machine boots from its own disk, as an installed one
         // does: no CD; the disk is a GPT with an EFI system partition
         // holding the image's boot tree (Limine, the kernel, the sealed
         // config, the modules) and gala's C: partition (`boot_disk`).
         name: "boot_from_disk",
+        cmdline: "qemu_exit persist run=hello.exe,go_hello.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            // MEM step 2: the kernel finds the partition it was booted
+            // from by its GUID, reads it as FAT32 and checks its files
+            // against the signed manifest, one read back whole.
+            "boot volume: partition 1 of disk 0 (LBA 2048, 262144 sectors, FAT32",
+            // MEM step 2b: every file's page list in /boot/gala.pages is
+            // the manifest's, and the file read back is checked a page
+            // at a time.
+            "files there at their sizes, their ",
+            " page lists checked (",
+            "pages and its SHA-256 match",
+            // MEM step 2c: the installed disk's config leaves the boot
+            // files to the kernel (its boot table), which puts them on C:
+            // without their bytes: hello.exe and the DLLs it loads are
+            // read from the volume a page at a time, each page checked.
+            "boot table: ",
+            " KiB) on C: read from the boot volume when used, every page checked against its \
+             list when read",
+            "persist: C: is partition 2 of the disk (LBA",
+            "persist: formatted the disk",
+            "Hello from user mode!",
+            "exited with status 0x00000000",
+            "Hello from Go on gala!",
+            "go_hello.exe finished with status 0x00000000",
+            "boot volume: ",
+            " files served, ",
+            " pages read (",
+            " KiB), 0 refused",
+        ],
+    },
+    Scenario {
+        // MEM step 2c across a kernel handover: the record carries the
+        // boot volume (BOOT_VOLUME), so the next kernel serves the boot
+        // table's files from it as the first did, and the kernel32
+        // program goes on with its DLLs' pages read from there.
+        name: "boot_from_disk_handover",
+        cmdline: "qemu_exit persist handover=1 run=handover_k32_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "boot table: ",
+            "handover_k32_test: ready",
+            "handover: generation 1 (from generation 0)",
+            "boot volume: partition 1 of disk 0 (LBA 2048, 262144 sectors, FAT32",
+            "boot table: ",
+            " KiB) on C: read from the boot volume when used, every page checked against its \
+             list when read",
+            "handover: resumed process handover_k32_test.exe",
+            "handover_k32_test: ok",
+            "exited with status 0x00000000",
+            " pages read (",
+            " KiB), 0 refused",
+        ],
+    },
+    Scenario {
+        // MEM step 2b: boot_from_disk's disk with a byte of go_os.exe's
+        // page list in /boot/gala.pages changed after sealing
+        // (trust::SCENARIO_SIGNING; Limine does not read that file): the
+        // kernel names the file whose list it is, does not serve that
+        // file, and serves the others.
+        name: "boot_pages_tampered",
         cmdline: "qemu_exit persist run=hello.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "persist: C: is partition 2 of the disk (LBA",
-            "persist: formatted the disk",
+            "boot volume: /boot/go_os.exe's page list in /boot/gala.pages (from byte ",
+            ") is NOT the manifest's",
+            "1 of their page lists NOT the manifest's",
+            "boot table: /boot/go_os.exe NOT served: its page list is NOT the manifest's",
+            " KiB) on C: read from the boot volume when used, every page checked against its \
+             list when read; 1 of the table's ",
             "Hello from user mode!",
             "exited with status 0x00000000",
         ],
@@ -14401,7 +14541,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 38 section kinds; with programs)",
+             extended state 0xe7, 39 section kinds; with programs)",
             "handover: carrying 1 process(es), 10 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -14452,14 +14592,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 37 section kinds; with programs)",
+             extended state 0xe7, 38 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 37 section kinds)",
+             extended state 0xe7, 38 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -19205,6 +19345,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("handover_disk", "persist_test"),
     ("persist_partition", "persist_test"),
     ("handover_k32", "handover_k32_test"),
+    ("boot_from_disk_handover", "handover_k32_test"),
+    ("memory_floor", "paint_thread_test"),
     ("handover_k32_uefi", "handover_k32_test"),
     ("handover_net", "handover_net_test"),
     ("handover_net_uefi", "handover_net_test"),
@@ -20332,6 +20474,10 @@ fn run_parallel_on<J: Sync, T: Send>(
 
 /// Program scenarios gala-um does not run, and why (docs/GALA_UM.md).
 const NOT_IN_UM: &[(&str, &str)] = &[
+    (
+        "memstatus_test",
+        "the booted machine's memory: the firmware's SMBIOS memory devices and what the bootloader leaves; gala-um has neither",
+    ),
     (
         "serial_test",
         "a serial port (QEMU's second 16550 and xtask's peer on it); gala-um has no ports",
@@ -25137,6 +25283,32 @@ const D2D1_WINDOW_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The square a second thread drew on the window's DC, orange at
+/// client (40, 180) - (120, 260) of the 398 x 266 client area from
+/// (101, 133), on the blue the window's own thread painted: it is
+/// on the desktop although that thread has done nothing since
+/// (user/paint_thread_test). Then a click in the client area
+/// (client (199, 173)) ends the program.
+const PAINT_THREAD_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "paint_thread_test: drew from another thread",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(101 + 60, 133 + 200, 0xff8000),
+                PixelCheck::At(101 + 4, 133 + 4, 0x336699),
+                PixelCheck::At(101 + 300, 133 + 200, 0x336699),
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: &["mouse_move -255 -94", "mouse_move -85 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+    ],
+};
+
 const GUI_TEST_SCREEN: ScreenCheck = ScreenCheck {
     marker: "gui_test: painted",
     steps: &[
@@ -25494,39 +25666,9 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
         },
     ),
     ("gui_test", GUI_TEST_SCREEN),
-    (
-        // The square a second thread drew on the window's DC, orange at
-        // client (40, 180) - (120, 260) of the 398 x 266 client area from
-        // (101, 133), on the blue the window's own thread painted: it is
-        // on the desktop although that thread has done nothing since
-        // (user/paint_thread_test). Then a click in the client area
-        // (client (199, 173)) ends the program.
-        "paint_thread_test",
-        ScreenCheck {
-            marker: "paint_thread_test: drew from another thread",
-            steps: &[
-                ScreenStep {
-                    after: "",
-                    input: &[],
-                    pixels: &[
-                        PixelCheck::At(101 + 60, 133 + 200, 0xff8000),
-                        PixelCheck::At(101 + 4, 133 + 4, 0x336699),
-                        PixelCheck::At(101 + 300, 133 + 200, 0x336699),
-                    ],
-                },
-                ScreenStep {
-                    after: "",
-                    input: &[
-                        "mouse_move -255 -94",
-                        "mouse_move -85 0",
-                        "mouse_button 1",
-                        "mouse_button 0",
-                    ],
-                    pixels: &[],
-                },
-            ],
-        },
-    ),
+    ("paint_thread_test", PAINT_THREAD_SCREEN),
+    // The same program on an installed disk at the memory floor.
+    ("memory_floor", PAINT_THREAD_SCREEN),
     (
         // A key, Shift+key, a click at screen (300, 250) and a wheel notch,
         // each after the program has taken the one before, from QEMU's
@@ -28488,6 +28630,36 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // Made by `boot_disk` from the scenario's image (setup is not used).
+        name: "memory_floor",
+        size: BOOT_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Made by `boot_disk` from the scenario's image (setup is not used).
+        name: "boot_from_disk_handover",
+        size: BOOT_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Made by `boot_disk` from the scenario's image (setup is not used).
+        name: "boot_pages_tampered",
+        size: BOOT_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         name: "persist_partition",
         size: 64 << 20,
         host_mib: None,
@@ -28908,6 +29080,9 @@ fn partition_test_check(image: &[u8]) -> Result {
 /// Their ARM64 twins too (`arm_install_to_disk`: `boots_from_disk`).
 const DISK_BOOT_SCENARIOS: &[&str] = &[
     "boot_from_disk",
+    "memory_floor",
+    "boot_pages_tampered",
+    "boot_from_disk_handover",
     "install_to_disk",
     "install_bios",
     "install_gui",
@@ -29033,7 +29208,8 @@ fn make_release_tar(release: bool, aarch64: bool) -> Result {
 
 /// Disk-boot scenarios whose disk xtask lays out (`boot_disk`); the others
 /// start from an empty disk.
-const MADE_BOOT_DISKS: &[&str] = &["boot_from_disk"];
+const MADE_BOOT_DISKS: &[&str] =
+    &["boot_from_disk", "boot_pages_tampered", "boot_from_disk_handover", "memory_floor"];
 /// An installed disk's size in those scenarios, and its EFI system
 /// partition's (FAT32: at least 32 MiB) from 1 MiB.
 const BOOT_DISK_SIZE: usize = 256 << 20;
@@ -29081,7 +29257,8 @@ fn make_writable(path: &Path) {
 /// Lays out disk image `disk` as an installed gala disk (ROADMAP IN step
 /// 3): a GPT with an EFI system partition at 1 MiB (FAT32, `mformat`,
 /// holding the tree of `iso`: EFI/BOOT/BOOTX64.EFI, Limine, the kernel,
-/// the sealed config, the modules, copied with `mcopy`) and gala's C:
+/// the installed disk's sealed config, the boot files, copied with
+/// `mcopy`) and gala's C:
 /// partition after it, to the end. Limine's `boot():` is the partition it
 /// was loaded from, so the tree works as it is on the CD.
 fn boot_disk(iso: &Path, disk: &Path) -> Result {
@@ -29100,6 +29277,9 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
     // no write bit on anything. Made writable here, the tree can be
     // removed again -- by the next run, by a cleanup, by a person.
     make_writable(&tree);
+    // An installed disk boots with its own config (`trust::DISK_DIR`), as
+    // `gala setup` installs it.
+    trust::as_installed(&tree)?;
     let esp = work.join("esp.img");
     let esp_sectors = BOOT_DISK_ESP_SECTORS;
     run_quiet(

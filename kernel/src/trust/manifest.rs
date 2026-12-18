@@ -4,12 +4,12 @@
 //! boot; xtask (which includes this file) writes and signs it; host tests
 //! below.
 //!
-//! Format version 1, little-endian:
+//! Format version 2 (version 1 has no page-list hash), little-endian:
 //!
 //! | Offset | Size | Field |
 //! |---|---|---|
 //! | 0 | 8 | magic `GALAMANI` |
-//! | 8 | 4 | format version (1) |
+//! | 8 | 4 | format version (2; 1 is still read) |
 //! | 12 | 4 | header length (56; a newer header may be longer, readers skip the rest) |
 //! | 16 | 8 | release number (strictly increasing between releases) |
 //! | 24 | 8 | rollback floor: the oldest release that may run after this one (at most the release) |
@@ -17,20 +17,38 @@
 //! | 40 | 4 | entry count |
 //! | 44 | 4 | the entries' length in bytes |
 //! | 48 | 8 | flags (0; a reader refuses bits it does not know) |
-//! | 56 | | entries: size (u64), SHA-256 (32), path length (u16), path (UTF-8), zeros to a multiple of 8 |
+//! | 56 | | entries: size (u64), SHA-256 (32), the page list's SHA-256 (32; not in version 1), path length (u16), path (UTF-8), zeros to a multiple of 8 |
 //! | end - 64 | 64 | Ed25519 signature over every byte before it |
+//!
+//! A file's page list is the SHA-256 of each 4 KiB page of it in order
+//! (the last page only as long as the file), so a page read from a disk
+//! can be checked on its own (ROADMAP MEM step 2). The lists are not in
+//! the manifest but in `PAGES_PATH`, one after another in the entries'
+//! order (each `page_list_len` bytes); each list's own SHA-256 is in its
+//! entry, so the signature covers them.
 
 use super::sha256;
 
 pub const MAGIC: [u8; 8] = *b"GALAMANI";
 /// The format this code writes, and the newest it reads.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The oldest format it reads.
 pub const MIN_VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 56;
 pub const SIGNATURE_LEN: usize = 64;
-/// An entry's fixed part (size, hash, path length).
-const ENTRY_FIXED: usize = 8 + 32 + 2;
+/// An entry's fixed part (size, hash, page-list hash, path length);
+/// version 1's has no page-list hash.
+const ENTRY_FIXED: usize = 8 + 32 + 32 + 2;
+const ENTRY_FIXED_V1: usize = 8 + 32 + 2;
+/// The page a page list hashes.
+pub const PAGE: u64 = 4096;
+/// The file holding the page lists, on the boot volume.
+pub const PAGES_PATH: &str = "/boot/gala.pages";
+
+/// The bytes of the page list of a file of `size` bytes.
+pub fn page_list_len(size: u64) -> u64 {
+    size.div_ceil(PAGE) * 32
+}
 
 /// Why a manifest is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +111,9 @@ pub struct Entry<'a> {
     pub path: &'a str,
     pub size: u64,
     pub sha256: [u8; 32],
+    /// The SHA-256 of the file's page list (None in a version 1
+    /// manifest).
+    pub pages_sha256: Option<[u8; 32]>,
 }
 
 /// A verified manifest (its signature checked against the trusted key).
@@ -124,23 +145,30 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(x)
 }
 
-/// Reads the entry at the start of `b`: the entry and its length.
-fn entry_at(b: &[u8]) -> Option<(Entry<'_>, usize)> {
-    if b.len() < ENTRY_FIXED {
+/// Reads the entry of a manifest of format `version` at the start of
+/// `b`: the entry and its length.
+fn entry_at(b: &[u8], version: u32) -> Option<(Entry<'_>, usize)> {
+    let fixed = if version == 1 { ENTRY_FIXED_V1 } else { ENTRY_FIXED };
+    if b.len() < fixed {
         return None;
     }
     let size = u64_at(b, 0);
     let mut sha = [0u8; 32];
     sha.copy_from_slice(&b[8..40]);
-    let len = usize::from(u16::from_le_bytes([b[40], b[41]]));
-    let path = b.get(ENTRY_FIXED..ENTRY_FIXED + len)?;
+    let pages_sha256 = (version >= 2).then(|| {
+        let mut p = [0u8; 32];
+        p.copy_from_slice(&b[40..72]);
+        p
+    });
+    let len = usize::from(u16::from_le_bytes([b[fixed - 2], b[fixed - 1]]));
+    let path = b.get(fixed..fixed + len)?;
     let path = core::str::from_utf8(path).ok()?;
-    let total = (ENTRY_FIXED + len).next_multiple_of(8);
-    let pad = b.get(ENTRY_FIXED + len..total)?;
+    let total = (fixed + len).next_multiple_of(8);
+    let pad = b.get(fixed + len..total)?;
     if pad.iter().any(|&x| x != 0) {
         return None;
     }
-    Some((Entry { path, size, sha256: sha }, total))
+    Some((Entry { path, size, sha256: sha, pages_sha256 }, total))
 }
 
 /// Checks `bytes` as a manifest signed by `key` (the Ed25519 public key
@@ -188,7 +216,7 @@ pub fn verify<'a>(bytes: &'a [u8], key: &[u8; 32]) -> Result<Manifest<'a>, Manif
     let entries = &bytes[header_len..body];
     let mut at = 0;
     for _ in 0..count {
-        let (_, n) = entry_at(&entries[at..]).ok_or(ManifestError::Layout)?;
+        let (_, n) = entry_at(&entries[at..], version).ok_or(ManifestError::Layout)?;
         at += n;
     }
     if at != entries.len() {
@@ -207,7 +235,20 @@ impl<'a> Manifest<'a> {
     }
 
     pub fn entries(&self) -> Entries<'a> {
-        Entries { rest: self.entries }
+        Entries { rest: self.entries, version: self.version }
+    }
+
+    /// Each entry with where its page list starts in `PAGES_PATH` (a
+    /// version 1 manifest has no page lists: None).
+    pub fn page_lists(&self) -> Option<impl Iterator<Item = (Entry<'a>, u64)>> {
+        let mut at = 0;
+        (self.version >= 2).then(|| {
+            self.entries().map(move |e| {
+                let start = at;
+                at += page_list_len(e.size);
+                (e, start)
+            })
+        })
     }
 
     /// The entry for a file of `size` bytes hashing to `sha256`.
@@ -227,12 +268,13 @@ impl<'a> Manifest<'a> {
 
 pub struct Entries<'a> {
     rest: &'a [u8],
+    version: u32,
 }
 
 impl<'a> Iterator for Entries<'a> {
     type Item = Entry<'a>;
     fn next(&mut self) -> Option<Entry<'a>> {
-        let (e, n) = entry_at(self.rest)?;
+        let (e, n) = entry_at(self.rest, self.version)?;
         self.rest = &self.rest[n..];
         Some(e)
     }
@@ -255,7 +297,8 @@ pub fn encoded_len(entries: &[Entry<'_>]) -> usize {
 
 /// Writes a manifest into `out` (exactly `encoded_len` bytes), signed by
 /// `sign` (Ed25519 over the bytes it is given). None if a path is longer
-/// than 65535 bytes or the lengths do not fit.
+/// than 65535 bytes, an entry has no page-list hash, or the lengths do not
+/// fit.
 pub fn encode(
     out: &mut [u8],
     header: &Header,
@@ -280,7 +323,8 @@ pub fn encode(
         let len = u16::try_from(e.path.len()).ok()?;
         out[at..at + 8].copy_from_slice(&e.size.to_le_bytes());
         out[at + 8..at + 40].copy_from_slice(&e.sha256);
-        out[at + 40..at + 42].copy_from_slice(&len.to_le_bytes());
+        out[at + 40..at + 72].copy_from_slice(&e.pages_sha256?);
+        out[at + 72..at + 74].copy_from_slice(&len.to_le_bytes());
         out[at + ENTRY_FIXED..at + ENTRY_FIXED + e.path.len()].copy_from_slice(e.path.as_bytes());
         at += (ENTRY_FIXED + e.path.len()).next_multiple_of(8);
     }
@@ -303,9 +347,14 @@ mod tests {
         let a = sha256::digest(b"kernel");
         let b = sha256::digest(b"hello.exe");
         let entries = [
-            Entry { path: "/boot/kernel", size: 6, sha256: a },
-            Entry { path: "/boot/hello.exe", size: 9, sha256: b },
-            Entry { path: "", size: 0, sha256: sha256::digest(b"") },
+            Entry { path: "/boot/kernel", size: 6, sha256: a, pages_sha256: Some([1; 32]) },
+            Entry { path: "/boot/hello.exe", size: 9, sha256: b, pages_sha256: Some([2; 32]) },
+            Entry {
+                path: "",
+                size: 0,
+                sha256: sha256::digest(b""),
+                pages_sha256: Some(sha256::digest(b"")),
+            },
         ];
         let header = Header { release, floor, key_id: key_id(&pair.pk) };
         let mut out = std::vec![0u8; encoded_len(&entries)];
@@ -318,7 +367,9 @@ mod tests {
         let pair = keys(7);
         let bytes = manifest(&pair, 3, 2);
         let m = verify(&bytes, &pair.pk).unwrap();
-        assert_eq!((m.version, m.release, m.floor, m.len()), (1, 3, 2, 3));
+        assert_eq!((m.version, m.release, m.floor, m.len()), (2, 3, 2, 3));
+        let pages: Vec<_> = m.entries().map(|e| e.pages_sha256).collect();
+        assert_eq!(pages, [Some([1; 32]), Some([2; 32]), Some(sha256::digest(b""))]);
         let paths: Vec<&str> = m.entries().map(|e| e.path).collect();
         assert_eq!(paths, ["/boot/kernel", "/boot/hello.exe", ""]);
         assert_eq!(m.find(9, &sha256::digest(b"hello.exe")).unwrap().path, "/boot/hello.exe");
@@ -342,8 +393,8 @@ mod tests {
         assert_eq!(verify(&good[..good.len() - 1], &pair.pk).unwrap_err(), ManifestError::Layout);
         assert_eq!(verify(&good[..40], &pair.pk).unwrap_err(), ManifestError::Short);
         let mut v = good.clone();
-        v[8] = 2;
-        assert_eq!(verify(&v, &pair.pk).unwrap_err(), ManifestError::Version(2));
+        v[8] = 3;
+        assert_eq!(verify(&v, &pair.pk).unwrap_err(), ManifestError::Version(3));
         let mut s = good.clone();
         let last = s.len() - 1;
         s[last] ^= 1;
@@ -410,5 +461,55 @@ mod tests {
         long.extend_from_slice(&good[HEADER_LEN..]);
         let m = resign(long);
         assert_eq!(verify(&m, &pair.pk).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn page_lists_follow_one_another_in_entry_order() {
+        let pair = keys(7);
+        let entries = [
+            Entry { path: "/a", size: 1, sha256: [0; 32], pages_sha256: Some([0; 32]) },
+            Entry { path: "/b", size: 0, sha256: [0; 32], pages_sha256: Some([0; 32]) },
+            Entry { path: "/c", size: 8193, sha256: [0; 32], pages_sha256: Some([0; 32]) },
+            Entry { path: "/d", size: 4096, sha256: [0; 32], pages_sha256: Some([0; 32]) },
+        ];
+        let header = Header { release: 1, floor: 1, key_id: key_id(&pair.pk) };
+        let mut out = std::vec![0u8; encoded_len(&entries)];
+        encode(&mut out, &header, &entries, |m| *pair.sk.sign(m, None)).unwrap();
+        let m = verify(&out, &pair.pk).unwrap();
+        let at: Vec<(&str, u64)> = m.page_lists().unwrap().map(|(e, at)| (e.path, at)).collect();
+        assert_eq!(at, [("/a", 0), ("/b", 32), ("/c", 32), ("/d", 32 + 96)]);
+        assert_eq!((page_list_len(0), page_list_len(4096), page_list_len(4097)), (0, 32, 64));
+        // An entry without a page-list hash is not written.
+        let mut missing = entries;
+        missing[1].pages_sha256 = None;
+        assert!(encode(&mut out, &header, &missing, |m| *pair.sk.sign(m, None)).is_none());
+    }
+
+    #[test]
+    fn version_1_is_still_read() {
+        // Written as version 1 was: no page-list hash in the entries.
+        let pair = keys(7);
+        let mut b = std::vec![0u8; HEADER_LEN];
+        b[0..8].copy_from_slice(&MAGIC);
+        b[8..12].copy_from_slice(&1u32.to_le_bytes());
+        b[12..16].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
+        b[16..24].copy_from_slice(&3u64.to_le_bytes());
+        b[24..32].copy_from_slice(&2u64.to_le_bytes());
+        b[32..40].copy_from_slice(&key_id(&pair.pk).to_le_bytes());
+        b[40..44].copy_from_slice(&1u32.to_le_bytes());
+        let mut e = std::vec![0u8; (ENTRY_FIXED_V1 + 12).next_multiple_of(8)];
+        e[0..8].copy_from_slice(&6u64.to_le_bytes());
+        e[8..40].copy_from_slice(&sha256::digest(b"kernel"));
+        e[40..42].copy_from_slice(&12u16.to_le_bytes());
+        e[42..54].copy_from_slice(b"/boot/kernel");
+        b[44..48].copy_from_slice(&(e.len() as u32).to_le_bytes());
+        b.extend_from_slice(&e);
+        let sig = pair.sk.sign(&b, None);
+        b.extend_from_slice(&*sig);
+        let m = verify(&b, &pair.pk).unwrap();
+        assert_eq!(m.version, 1);
+        let e = m.entries().next().unwrap();
+        assert_eq!((e.path, e.size, e.pages_sha256), ("/boot/kernel", 6, None));
+        assert!(m.page_lists().is_none());
     }
 }

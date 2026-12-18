@@ -600,6 +600,7 @@ pub fn install<P: Platform>(
     let entries = crate::tar::entries(tar).map_err(|_| {
         r.fail(Step::Release, EXIT_FAILED, 0, String::from("the release is not a tar"))
     })?;
+    let entries = installed(entries);
     let firmware = r.platform.firmware();
     let what = match mode {
         Mode::Erase if firmware == Firmware::Bios => format!(
@@ -722,6 +723,36 @@ impl<P: Platform> crate::fatadd::Sectors for PartitionSectors<'_, P> {
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), u32> {
         self.platform.write_at(self.h, sector, data)
     }
+}
+
+/// Where a release keeps an installed disk's own Limine files (xtask's
+/// `trust::DISK_DIR`): its config, which leaves the boot files to the
+/// kernel (read from the EFI system partition when used, not loaded:
+/// ARCHITECTURE "The boot volume"), and the BIOS stage enrolled with it.
+pub const DISK_DIR: &str = "boot/limine/disk/";
+
+/// The release's files as an installed disk has them: those in
+/// [`DISK_DIR`] in place of their namesakes in `boot/limine/` (the CD's
+/// config and BIOS stage), and not in their own directory.
+pub fn installed(entries: Vec<crate::tar::Entry<'_>>) -> Vec<crate::tar::Entry<'_>> {
+    let disk: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e.path.strip_prefix(DISK_DIR))
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .map(String::from)
+        .collect();
+    entries
+        .into_iter()
+        .filter(|e| {
+            let replaced =
+                e.path.strip_prefix("boot/limine/").is_some_and(|n| disk.iter().any(|d| d == n));
+            !replaced && e.path.trim_end_matches('/') != DISK_DIR.trim_end_matches('/')
+        })
+        .map(|e| match e.path.strip_prefix(DISK_DIR) {
+            Some(name) => crate::tar::Entry { path: format!("boot/limine/{name}"), data: e.data },
+            None => e,
+        })
+        .collect()
 }
 
 /// The release's files by the paths they take in an EFI system partition,
@@ -1430,6 +1461,32 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::string::ToString;
     use std::vec;
+
+    #[test]
+    fn an_installed_disk_boots_with_its_own_limine_files() {
+        let e = |path: &str, data: &'static [u8]| crate::tar::Entry { path: path.into(), data };
+        let release = vec![
+            e("EFI/BOOT/BOOTX64.EFI", b"efi"),
+            e("boot/limine/limine.conf", b"cd"),
+            e("boot/limine/limine-bios.sys", b"cd bios"),
+            e("boot/limine/limine-uefi-cd.bin", b"esp"),
+            e("boot/limine/disk/limine.conf", b"disk"),
+            e("boot/limine/disk/limine-bios.sys", b"disk bios"),
+            e("boot/kernel", b"k"),
+        ];
+        let got = installed(release);
+        let got: Vec<(&str, &[u8])> = got.iter().map(|e| (e.path.as_str(), e.data)).collect();
+        assert_eq!(
+            got,
+            [
+                ("EFI/BOOT/BOOTX64.EFI", &b"efi"[..]),
+                ("boot/limine/limine-uefi-cd.bin", b"esp"),
+                ("boot/limine/limine.conf", b"disk"),
+                ("boot/limine/limine-bios.sys", b"disk bios"),
+                ("boot/kernel", b"k"),
+            ]
+        );
+    }
 
     /// A machine in memory: disks by number (their size, their sectors as
     /// written, the layout they answer with), the release file, and what

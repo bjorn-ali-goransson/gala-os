@@ -140,6 +140,11 @@ pub mod tag {
     /// goes on renewing it. Optional: a reader that skips it asks for an
     /// address from scratch.
     pub const LEASE: u32 = 38;
+    /// The partition the bootloader read the boot files from
+    /// (`BootVolume`), so that the next kernel serves an installed disk's
+    /// boot table from it as the first did (ARCHITECTURE "The boot
+    /// volume"). Optional: a reader that skips it serves none.
+    pub const BOOT_VOLUME: u32 = 39;
 }
 
 /// What a kept physical range is (KEPT section).
@@ -960,6 +965,46 @@ impl Volume {
     }
 }
 
+/// The BOOT_VOLUME section (version 1): `boot::BootVolume` as numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BootVolume {
+    /// 1 a GPT partition, 2 an MBR one, 3 a CD or DVD, 4 the network.
+    pub kind: u32,
+    pub index: u32,
+    pub mbr_disk_id: u32,
+    pub disk: [u8; 16],
+    pub partition: [u8; 16],
+}
+
+impl BootVolume {
+    pub const VERSION: u16 = 1;
+
+    pub fn write(&self, w: &mut Writer) -> Result<(), AllocError> {
+        w.section(tag::BOOT_VOLUME, Self::VERSION, 0)?;
+        w.u32(self.kind)?;
+        w.u32(self.index)?;
+        w.u32(self.mbr_disk_id)?;
+        w.u32(0)?;
+        w.blob(&self.disk)?;
+        w.blob(&self.partition)
+    }
+
+    pub fn read(r: &mut Reader<'_>) -> Self {
+        let (kind, index, mbr_disk_id) = (r.u32(), r.u32(), r.u32());
+        let _ = r.u32();
+        let mut guid = || {
+            let mut g = [0u8; 16];
+            let b = r.blob();
+            if b.len() == 16 {
+                g.copy_from_slice(b);
+            }
+            g
+        };
+        let (disk, partition) = (guid(), guid());
+        BootVolume { kind, index, mbr_disk_id, disk, partition }
+    }
+}
+
 /// A physical range (MEMORY_MAP entries, KEPT entries, KERNEL_FILE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
@@ -1089,7 +1134,19 @@ mod tests {
         .unwrap();
         Cpus { bsp_lapic_id: 0, count: 2, parked_phys: 0x400_0000 }.write(&mut w).unwrap();
         Volume { sectors: 65536, generation: 4, area: 1, tail: 9000 }.write(&mut w).unwrap();
+        BOOT_VOLUME.write(&mut w).unwrap();
         w.finish().unwrap()
+    }
+
+    const BOOT_VOLUME: BootVolume =
+        BootVolume { kind: 1, index: 1, mbr_disk_id: 0, disk: [7; 16], partition: [0x5a; 16] };
+
+    #[test]
+    fn the_boot_volume_comes_through() {
+        let bytes = sample();
+        let rec = parse(&bytes).unwrap();
+        let v = BootVolume::read(&mut rec.section(tag::BOOT_VOLUME).unwrap());
+        assert_eq!(v, BOOT_VOLUME);
     }
 
     #[test]

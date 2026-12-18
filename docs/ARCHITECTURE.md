@@ -24,7 +24,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/time.rs           periodic tick + TSC monotonic clock; clockcal.rs its arithmetic
   src/sched/            threads, round-robin preemptive scheduler for all CPUs
   src/sched/switch.rs   the scheduler's one context-switch call       [unsafe allowed]
-  src/console.rs        kprint!/kprintln!/info!/warn!/error! over COM1
+  src/console.rs        kprint!/kprintln!/info!/warn!/error! over COM1; the boot banner
   src/cmdline.rs        kernel command line parsing (host-tested)
   src/selftest.rs       in-kernel tests run at boot with `selftest`
   src/events.rs         the JSON event stream (`events=`)
@@ -2244,10 +2244,13 @@ references (`x64jit=off`).
 
 An installed disk (ROADMAP IN step 3; scenario `boot_from_disk`, its
 disk made by xtask's `boot_disk`) boots the same way: a GPT with an EFI
-system partition (FAT32, at 1 MiB) holding the image's tree unchanged
+system partition (FAT32, at 1 MiB) holding the image's tree
 (`EFI/BOOT/BOOTX64.EFI` is the firmware's removable-media path, so no
 boot entry is needed; Limine's `boot():` is the partition it was loaded
-from, and its enrolled hashes still match) and gala's C: partition after
+from), with the installed disk's own Limine config in place of the
+CD's: it loads the kernel, the manifest and the boot table and leaves
+the boot files on the partition, which the kernel reads a page at a
+time when they are used ("The boot volume") and gala's C: partition after
 it (`persist`, "C: kept on the disk"). On aarch64 the same layout boots
 from `EFI/BOOT/BOOTAA64.EFI`, which an aarch64 image and release carry
 in its place (`arm_install_to_disk`). xtask attaches no CD to such a
@@ -2267,8 +2270,8 @@ partition table and signature kept), which loads its second stage from
 a BIOS boot partition (GPT type `Hah!IdontNeedEFI`, partition 3, LBA 34
 to 2047: the gap before the EFI system partition); the second stage
 finds `boot/limine/limine-bios.sys` on the EFI system partition, which
-reads `boot/limine/limine.conf` there (its hash enrolled in
-limine-bios.sys as in the UEFI loader, R8). Limine sets a VBE mode for
+reads `boot/limine/limine.conf` there (the installed disk's config, its
+hash enrolled in that limine-bios.sys as in the UEFI loader, R8). Limine sets a VBE mode for
 the kernel's framebuffer request (1280x800 under QEMU's VGA), and the
 boot log says `firmware: BIOS x86_64`. The test images' BIOS boots run
 with `noscreen` (xtask), which leaves that framebuffer unused
@@ -2536,7 +2539,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `nomigrate` | a thread that runs user code stays on the CPU it first ran on (tells migration bugs from others) |
 | `framecheck` | user mappings of each frame are counted; freeing a frame a user space still maps panics |
 | `eagercommit` | committed private pages get their frames at once instead of at the first touch (no demand-zero faults in user code) |
-| `stop_after=<phase>` | end the boot after that boot phase (`memory_map`, `frames`, `paging`, `timer`, `sched`, `smp_start`, `smp_done`, `drivers`, `manifest`): logged (`boot: stopping after boot phase <phase> (stop_after)`; once interrupts are on, with whether the tick runs: three ticks waited for, at most 2 s), then QEMU exits with success under `qemu_exit` (else the CPU halts). The aarch64 port's scenarios use it while the phases after are unported |
+| `stop_after=<phase>` | end the boot after that boot phase (`memory_map`, `frames`, `paging`, `timer`, `sched`, `smp_start`, `smp_done`, `drivers`, `manifest`, `boot_volume`): logged (`boot: stopping after boot phase <phase> (stop_after)`; once interrupts are on, with whether the tick runs: three ticks waited for, at most 2 s), then QEMU exits with success under `qemu_exit` (else the CPU halts). The aarch64 port's scenarios use it while the phases after are unported |
 | `schedtest` | the scheduler's check, just after it starts: two kernel threads yield to each other 100 rounds each, spin until each other arrives and leaves (only the tick's preemption moves them on, also on the thread a tick switched to), sleep 10 ms and are joined; `schedtest: ok: ...` if they took turns and ended, else `schedtest: failed: ...` (scenarios `arm_sched`, `sched_selftest`) |
 | `early_fault=<ud\|pagefault\|stackoverflow>` | provoke that fault right after the exception vectors are installed, before anything else is up (`fault=` is the same later, on a scheduler thread); scenarios `arm_fault_ud`, `arm_fault_pagefault` |
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
@@ -2596,8 +2599,9 @@ address.
   with the frames shared and the copies made at a write since boot.
 - **Every frame in use is accounted for by its use** (`frame::Use`:
   heap, page tables, kernel stacks, user pages, section pages, devices,
-  handover, and untagged: what early boot took before the table, chiefly
-  the kernel and the boot modules). Each allocation names its use
+  handover, boot files (what the kernel kept of the bootloader's memory:
+  "The bootloader's memory"), and untagged: what early boot took before
+  the table). Each allocation names its use
   (`mm::allocate_frame(use)`), a byte per frame of the span (a table
   from the heap, `mm::init_sharing`; `mm: frames counted by use`) keeps
   it, and the allocator counts frames per use, so the counts and the
@@ -2607,6 +2611,210 @@ address.
   the heap's slab and large pages beside: the heap's frames are its
   slab pages, which it never returns, its large allocations and their
   page tables). Host-tested (`frames_are_counted_per_use_until_freed`).
+
+### The bootloader's memory
+
+Limine hands over a good part of the machine as "bootloader
+reclaimable": its own code and data, the firmware's boot services
+memory on UEFI (about 30 MiB under OVMF), the kernel's file (Limine
+reads it there before loading it) and the boot modules' contents
+(modules with a hash in limine.conf are read there to be checked, so
+the DLLs and programs C:'s boot files point into live in that memory,
+not in "executable and modules"). On a 192 MiB machine that is 50 MiB
+under SeaBIOS and 85 MiB under OVMF. The allocator does not manage it
+at first (`from_memory_map` frees only usable regions); once the
+processors are started, `take_back_boot_memory` (lib.rs) gives it to
+the allocator (`mm::take_back_boot_memory`, `FrameAllocator::adopt`):
+
+- **What is kept** is what `boot::bootloader_memory_in_use` lists:
+  everything `BootInfo` points to in Limine's memory (the command line
+  and bootloader strings, the memory map's entries, the modules'
+  `limine_file`s, paths, strings and contents, the processors' records)
+  and the boot thread's stack (64 KiB and a page on either side of
+  `arch::hotpatch::boot_stack_top`). Invariant: every pointer `BootInfo`
+  holds into Limine's memory is listed there, so the list is as
+  complete as `BootInfo`; nothing else reads Limine's responses after
+  `collect` (which copies what `early_addresses` and `early_rsdp`
+  answer for later callers, the I/O APIC's and the input's). Kept
+  frames become managed and in use as `Use::Boot` ("boot files" in the
+  `stats:` line); the rest, rounded to pages, is freed. Below 1 MiB
+  nothing is taken (`LOW_MEMORY_END`).
+- **The kernel's file** is kept only when a handover to the same kernel
+  may come (`handover=` without `handover_image=`); otherwise
+  `info.kernel_file` is set to None and its frames are freed with the
+  rest (12 MiB of a debug kernel, 5 of a release one).
+- **Only once no processor can run Limine's code.** Every processor
+  the bootloader or the firmware's MADT lists must be online, running
+  the kernel's code: one that is not (an AP that did not come, one past
+  `MAX_CPUS`, `smptest=hide` on aarch64) might still enter Limine's
+  trampoline, whose page tables are in that memory, so all of it is
+  kept then (`boot memory: the bootloader's N KiB kept: ...`, a
+  warning). A kernel that came up through a handover has none of
+  Limine's memory (its map is the record's).
+- **Debug builds fill what they free with 0xb0** first, so a read the
+  list missed shows as garbage at once instead of reading stale data
+  until the frames are reused.
+- **A kernel handover** passes the freed ranges on as usable memory
+  (`mm::boot_memory_taken_back`, carved into the next kernel's map); the
+  kept pieces stay "bootloader reclaimable" there, as before.
+- The log line: `boot memory: <n> KiB of the bootloader's <m> KiB
+  taken back (filled with 0xb0), <k> KiB kept (boot modules ... in
+  <pieces>, kernel file ..., boot stack ..., the bootloader's
+  descriptions ...)`, and whether the kernel's file went with it.
+  GlobalMemoryStatusEx's total is then 92-95% of what SMBIOS lists on a
+  192 MiB machine (`memstatus_test`, `memstatus_uefi`), as on Windows.
+- **What this does not change** is the memory needed to boot: before
+  the kernel runs, the firmware, Limine, the kernel's file and every
+  module are in memory at once (Limine stops with `High memory
+  allocator: Out of memory` when they do not fit). A live image's
+  modules stay resident afterwards too; an installed disk's are read
+  when used ("The boot volume").
+- **The floor, measured** (ROADMAP MEM step 3): an installed release
+  disk reaches its desktop in 136 MiB under OVMF and in 24 MiB under
+  SeaBIOS; under OVMF, Limine stops before the kernel at 128 MiB for
+  the release kernel and at 136 MiB for a debug one, with or without
+  boot files, so the UEFI floor is the firmware's and Limine's. gala
+  itself, desktop and a windowed program, used at most about 52 MiB
+  (debug build, `fewest frames free` in the `stats:` line). The website
+  states 160 MB for an installed disk, which `memory_floor` keeps
+  (`MEMORY_FLOOR_MIB`; a live stick: 256 MB).
+
+### The boot volume
+
+The volume the bootloader read the kernel and the boot modules from:
+on an installed disk the EFI system partition (FAT32, IN step 3), on
+live media the CD. `fs::bootvol::find` (after `trust::boot`) finds and
+checks it, and an installed disk's boot files are read from it when
+used instead of held in memory from boot (ROADMAP MEM step 2: 35 MB of
+a test image's, 12 MB of a release's, not loaded):
+
+- **Which volume**: Limine's `limine_file` for the kernel's own file
+  carries the medium (`media_type`) and, for a GPT partition, the disk's
+  and the partition's GUIDs as the disk stores them (`BootInfo::
+  boot_volume`, `BootVolume::Gpt`). The kernel reads every disk's GPT
+  (`nt::gpt::read` over `disk::read`) and takes the partition whose GUID
+  and disk GUID are those: the GUID decides, not an index or a disk
+  number, which differ between the firmware's numbering and the
+  kernel's. A kernel handed over to finds it the same way: the record
+  carries it (BOOT_VOLUME, "Kernel handover"), and the boot table's
+  module with the other modules (`boot_from_disk_handover`). A CD, the
+  network, an MBR disk and a record of an older writer have none: their
+  boot files stay in memory as loaded.
+- **Reading it**: `fs::fat32`, read-only, from Microsoft's FAT
+  specification 1.03. Everything goes through `read(sector, buf)`
+  relative to the volume, so the host tests read the installer's own
+  FAT32 writer's volumes (`setup::fat32::write`, a dev-dependency) and
+  hand-broken ones. What the volume says is checked, not trusted: the
+  BPB against the specification and the partition's size (FAT32 by its
+  cluster count, the active FAT when mirroring is off), every cluster
+  number against the volume's clusters, a chain no longer than the
+  volume has clusters (a loop is an error, not a hang), a file's chain
+  at least as long as its size. Names match as Windows matches them on
+  FAT: the long name (checksum and order checked) or the 8.3 name,
+  ASCII case folded. A directory is read whole, in reads of up to 64
+  KiB, and indexed by name once; the last four stay indexed, so the
+  manifest's 289 lookups in `/boot` read it once (they took 1.5 s at
+  boot under TCG when each lookup reread the root and `/boot` a sector
+  at a time; 60 ms now).
+- **Checked against the signed manifest** (R8): every file it lists
+  must be on the volume at its size. Then the page lists: manifest
+  format 2 carries, for each file, the SHA-256 of its *page list* (the
+  SHA-256 of each 4 KiB page of the file, the last page as long as the
+  file); the lists themselves are `/boot/gala.pages`, one after another
+  in the entries' order (`manifest::PAGES_PATH`, written by xtask's
+  `seal`; not a Limine module, so the kernel reads it from the volume).
+  It is read whole (370 KiB for 289 files), each list checked against
+  its entry (`trust::pages::check`), and kept when all match: the
+  signature covers every page of every boot file, and a page read from
+  the disk, later or again after eviction, is checked on its own
+  (`bootvol::page_checked`, which holds its lock for the check only: a
+  disk read waits, and lockdep stops a lock held across one). A list
+  that is not the manifest's is named with where it starts, and its
+  file is not served (the others' lists are kept). One file (the largest up to 64 KiB) is read back a
+  page at a time, each page checked against its list and the whole
+  against its SHA-256: the reader's path from a directory to a file's
+  bytes, end to end, on every boot from a disk. A file's bytes are
+  trusted only through the manifest's hashes, never through the volume.
+  A version 1 manifest (no page lists) is still read: its files are
+  checked whole only.
+- **SHA-256's speed**: `gala_sha256` (kernel/sha256, the kernel's
+  `trust::sha256`, also xtask's and user/tuf's) is a crate of its own so
+  that test builds optimize it (`profile.dev.package`, as
+  ed25519-compact): at the kernel's opt-level 1 it hashed about 2 MB/s
+  under TCG and checking the page lists took 0.3 s of a boot; optimized,
+  the whole boot-volume check takes 45 ms. xtask caches page lists in
+  `target/page-lists` by the file's SHA-256, since most files are the
+  same in every image a test run seals.
+- **The log line**: `boot volume: partition <i> of disk <n> (LBA <first>,
+  <sectors> sectors, FAT32 with <k> sectors a cluster): <found> of the
+  manifest's <listed> files there at their sizes, their <n> page lists
+  checked (<k> KiB of /boot/gala.pages); <path> (<size> bytes) read
+  back, its <p> pages and its SHA-256 match` (a warning when a file is
+  missing or of another size, a page list is not the manifest's, or a
+  page or the whole read back differs, each named), or `boot volume:
+  <what it is>; the boot files stay in memory as loaded`.
+  `boot_pages_tampered` boots a disk whose `gala.pages` has a byte
+  changed after sealing.
+- **The boot table**: an installed disk's config (`boot/limine/disk/
+  limine.conf`, "Chain of trust" step 2) lists as modules only the
+  kernel, the manifest, what the kernel cannot read from the volume
+  itself (`tar:`/`tarw:` trees, the registry, kernels to hand over to)
+  and `/boot/gala.boot`, module string `boot table`: a line `<module
+  string>\t<path>` for every other boot file (xtask's `disk_config`).
+  The table is covered by the config's hash like any module; the files
+  it names, by the manifest's page lists. `bootvol::add_files` (the
+  module loop, in its place among the modules) opens each on the
+  volume, takes its entry in the manifest by path (its size must be the
+  file's, its page list kept) and its sectors (`fat32::runs`), and puts
+  it on C: where its module would have gone, without its bytes
+  (`ramfs::add_volume_file`). A file not there, of another size, not
+  listed or whose list was refused is not served, each with a warning.
+  With no boot volume, or a signed kernel without a verified manifest
+  and page lists, none is, and an error says so. An unsigned build
+  serves them unchecked.
+- **Serving a page** (`Backing::Volume` in `fs::ramfs`): a page of such
+  a file not in memory is missing as a page on the data area is
+  (`FsError::NotResident`, `Source::Volume`), and `nt::file::page_in`
+  reads it with the file system released (`bootvol::read_page`: the
+  page's sectors from the file's runs, copied under the table's lock,
+  read with none held, zeros past the end, then checked against its
+  list) before `fill` installs it. A page whose bytes are not its
+  list's is refused (STATUS_IO_DEVICE_ERROR to the read, a `file: page
+  <n> of <path> ... NOT read from the boot volume` warning). Reads,
+  image and data sections, `run=` (`find_program` reads a table file
+  from C:) all go through it.
+- **Leaving memory**: while the file is untouched (no write, no size
+  set, no writable view), a page read from the volume and given no
+  cluster is the volume's: `evict` lets it go like a written page
+  (`a_boot_volume_file_is_read_when_used_and_its_pages_leave_memory`),
+  `attach_area` does not dirty it, and `cache_stats` counts it apart
+  (`volume` in the `persist: free memory stays low` line). A changed
+  file is a boot module's as before: a write in part of a volume page
+  reads the page first, whatever the file's place (no data area, a
+  replay: `persist::mount` pages in and applies the record again); a
+  file cut and grown reads zeros past the cut (`fill` clears past the
+  backing's end); a snapshot of a changed file reads its other pages in
+  first (`with_pages(snapshot)`, and a read stopping short at such a
+  page is a page-in, not zeros).
+- **Invariant**: the served files do not change on the volume while a
+  kernel serves them (a page read after a change fails its check, it is
+  not taken). An update writes a release's files beside the old ones
+  and switches configs at the next boot; it does not rewrite a served
+  file in place (ROADMAP OTA).
+- **Locks**: anything reading a boot file may now wait for the disk;
+  a cache filled from one loads with its lock released and keeps the
+  first result (`nt::ntdll::cached`, `nt::wow64::dll`), since lockdep
+  stops a lock held across the read.
+- **The log lines**: `boot table: <n> files (<k> KiB) on C: read from
+  the boot volume when used, every page checked against its list when
+  read` (a warning ending `; <m> of the table's <t> NOT served` when
+  any was refused, each named before it: `boot table: <path> NOT
+  served: <why>`); at the end of a run, `boot volume: <n> files served,
+  <p> pages read (<k> KiB), <r> refused`.
+- **Limits**: only GPT partitions; sectors of 512 bytes; the live CD
+  and USB stick still load every boot file (gala has no CD or USB
+  storage driver to read them from yet); `tar:` trees are still
+  modules.
 
 ## Virtual memory
 
@@ -2634,7 +2842,8 @@ PGE, builds the kernel address space and switches CR3:
 - nothing in the lower half (null dereferences fault).
 
 The boot stack and boot data stay valid because they live in HHDM-mapped
-bootloader-reclaimable memory.
+bootloader-reclaimable memory, which the kernel keeps when it takes the
+rest back ("The bootloader's memory").
 
 Kernel virtual windows:
 
@@ -8803,7 +9012,10 @@ built for x64 and x86.
   App-V pieces create it), XMLSchemaCache60 ({88D96A07-...},
   Msxml2.XMLSchemaCache.6.0; App-V's ConfigurePackage) XSLTemplate60
   ({88D96A08-...}, Msxml2.XSLTemplate.6.0; ConfigurePackage too) and
-  MXXMLWriter60 ({88D96A0F-...}, the SAX writer; Word's start-up) under
+  MXXMLWriter60 ({88D96A0F-...}, the SAX writer; Word's start-up) and
+  SAXXMLReader60 ({88D96A0C-...}, Msxml2.SAXXMLReader.6.0, the SAX
+  reader; Excel asks for it once it has read the relationships of the
+  workbook it was given) under
   `HKLM\SOFTWARE\Classes\CLSID` and
   `Classes\WOW6432Node\CLSID` (the registry seed), InprocServer32
   `%SystemRoot%\System32\msxml6.dll` (SysWOW64's for 32-bit programs,
@@ -9139,6 +9351,138 @@ built for x64 and x86.
   (`ISAXAttributes(the source would not say)`) and the attribute left
   out rather than the document lost. The writer is apartment-threaded,
   as its registration says.
+
+- **The SAX reader** (`sax.rs`; `msxml_test`'s `sax`): SAXXMLReader60,
+  which reads a document and hands each node to the handlers a program
+  puts in it. Excel creates one as soon as it has read
+  `[Content_Types].xml`, the package relationships and the `<workbook>`
+  part of the workbook it was given (ROADMAP OF). The reader drives
+  `gala_xml::Scan` -- the same character rules the DOM, galapkg and
+  webservices' reader use, a node at a time rather than a tree -- so
+  there is one XML grammar in gala and not two. ISAXXMLReader is the
+  object; ISAXLocator and ISAXAttributes are tear-offs of it (vtable
+  pointers as fields, as the writer's handlers are), which is why they
+  say what the reader last read and are good only while a callback runs,
+  as Windows' are. IVBSAXXMLReader, the Automation face, is another
+  object on Windows too and is refused by name
+  (`QI? SAXXMLReader(IVBSAXXMLReader)`).
+
+  The handlers are the content handler, the error handler and the DTD
+  handler, put in by method, and the lexical and declaration handlers,
+  put in as properties; each is held with a reference and released with
+  the reader, and a getter hands back the very pointer that was put in.
+  A parse with no handler at all reads the document and answers in
+  silence, not even handing over a locator, which is what Windows does.
+
+  The twelve properties are MSXML 6's, measured name by name for the
+  kind of value each answers with: the lexical, declaration and schema
+  declaration handlers and the schema collection are objects (the
+  collection an IDispatch, the rest IUnknown); `charset` and the three
+  `xmldecl-` properties are strings, and after a parse the three carry
+  that document's declaration (`version`, `encoding`, `standalone`,
+  read out of the declaration's own data, since they are written there
+  and are not attributes of a tag); `max-element-depth` and
+  `max-xml-size` are numbers; `input-source` is always empty, as on
+  Windows; and `dom-node` is a name the reader knows and answers E_FAIL
+  for -- Windows answers E_FAIL for it outside a parse, and this reader
+  builds no tree at all, which the row says. A property with nothing in
+  it is a NULL BSTR of type VT_BSTR, which is Windows' answer too. Any
+  other name is E_INVALIDARG, `xml-string` and `normalize-line-breaks`
+  included, as Windows refuses them. The schemas and the schema
+  declaration handler are kept and never consulted -- nothing here
+  validates -- and a `charset` or a size limit put in is likewise kept
+  and not used (the bytes say what encoding they are, and the scanner's
+  own depth limit is what stops a document); each of those says so in
+  the ledger when it is put in, so a program whose schemas go unused
+  learns it from a row and not from a document that validated when it
+  should not have.
+  `parse` takes the document as a BSTR or as an IStream (read in
+  chunks and decoded by `gala_xml::decode`, so a byte order mark and the
+  encodings it knows are honoured); a VARIANT that is neither is
+  E_INVALIDARG, and a NULL BSTR is the empty document. `parseURL` is
+  E_NOTIMPL: this reader loads nothing, and a base URL is kept and never
+  resolved against (both recorded).
+
+  The ten features a reader has are those of MSXML 6, with MSXML's own
+  defaults (`namespaces`, `namespace-prefixes`, `prohibit-dtd` and
+  `lexical-handler/parameter-entities` on, the rest off); a name nobody
+  knows is E_INVALIDARG and leaves the output alone; turning
+  `namespaces` off is E_FAIL, as MSXML 6 answers. A feature turned on
+  that nothing stands behind is remembered and recorded, so the log says
+  what a program asked for and did not get.
+
+  What the handlers are called, all of it measured on Windows first:
+  `putDocumentLocator`, then `startDocument` -- after the XML
+  declaration, which is never reported as a processing instruction --
+  the content, and `endDocument`. `startPrefixMapping` comes before the
+  `startElement` that declares the prefix and `endPrefixMapping` after
+  that element's `endElement`, both in the order the declarations are
+  written. An empty element is a `startElement` followed at once by an
+  `endElement`. CDATA text comes through `characters` between
+  `startCDATA` and `endCDATA`. `ignorableWhitespace` is never called
+  (there is no content model to make white space ignorable) and the
+  white space outside the root element is not reported at all, though
+  the scanner hands it over. The attribute list holds the ordinary
+  attributes in document order and then the namespace declarations, each
+  of those with the URI `http://www.w3.org/2000/xmlns/`, an **empty**
+  local name and the namespace it binds as its value; `xml:lang`
+  resolves to the XML namespace; every type is `CDATA`; an index outside
+  the list and a name that is not there are E_INVALIDARG with the
+  outputs cleared; and with `namespace-prefixes` off the declarations
+  leave the list. A document that is not well formed ends in
+  `fatalError` with no `endDocument` after it, and `parse` answers the
+  same code: the eighteen codes MSXML answers, measured one document at
+  a time and mapped from the scanner's reasons. MSXML groups two of
+  those reasons (no root element and a second root) under one code and
+  splits one (the scanner says the same thing for a name that is not
+  there and for a tag the text ends inside of), which the reader tells
+  apart by whether the text had run out where the error stands.
+
+  `msxml_test`'s `sax` runs against Windows' own reader as well as this
+  one -- CI's `windows` job runs every test program on the real thing --
+  so what it asserts is what both do, and what the two differ on it
+  records in the log of each instead. Reading it there is how the
+  differences below were found; three of them were this reader's
+  defects and were fixed rather than written down (the reader refused
+  ISAXLocator's opposite, answering a QI Windows refuses; a fresh
+  reader's `max-element-depth` was 0 where Windows answers 256, the
+  depth the scanner stops at anyway; and the locator stood a character
+  behind Windows' after character data, where Windows has read the
+  delimiter that ended the run).
+
+  Four differences from Windows are named here rather than imitated.
+  Windows cuts a run of character data at every entity or character
+  reference, and brackets a named entity's expansion with
+  `startEntity`/`endEntity`; it also ends a run where it turned a
+  two-character line ending into one. This reader hands each run over
+  whole, with the references already replaced and the line endings
+  already normalized by the scanner. A bare line feed ends a run on
+  neither side (measured on the same document as a string and as a
+  stream), so the two agree on every document that holds no reference
+  and no two-character line ending -- a spreadsheet's own parts
+  included. SAX lets a reader cut a run where it likes and a handler
+  has to join them, so the difference is in what a handler is called
+  with and not in what it can conclude; the ledger says when a document
+  held a reference or a two-character line ending at all, and the test
+  records the whole recording of such a document rather than asserting
+  one, because neither reader's would be true of the other. Every
+  string this reader hands a handler is terminated, an empty local name
+  and an empty namespace included, because a zero-length string is
+  otherwise a pointer to memory nothing wrote; MSXML does not terminate
+  them (43 of them in one run of the test, which records the count on
+  both) and SAX does not ask it to, a length coming with each string.
+  `parseURL` loads nothing here and is E_NOTIMPL with a ledger row,
+  where Windows' reader goes and fetches the URL. Neither `prohibit-dtd` nor `namespaces` can be turned off, because
+  the scanner reads no document type declarations and always resolves
+  namespaces: each attempt is E_FAIL and a ledger row, where Windows
+  answers S_OK to both. And the Automation face of the reader --
+  IVBSAXXMLReader and IDispatch, which Windows answers for as tear-offs
+  of the same object -- is not served: the QI is E_NOINTERFACE and a
+  ledger row naming the interface. What Windows refuses on the reader,
+  and this reader refuses too, is ISAXLocator: a locator reaches a
+  handler through `putDocumentLocator`, never a QI, while the attribute
+  list is handed out by both (all three measured by running
+  `msxml_test` itself against Windows' own reader).
 
 - **Not implemented** (E_NOTIMPL, each recorded as
   `msxml6.dll!<interface>::<method>`, "not implemented"): the character
@@ -11074,9 +11418,9 @@ that removal parks harmlessly.
   parking loop or a stale pending startup). An `ApStart` is taken once
   (`taken`): a CPU arriving late on one already used halts. An AP that
   never comes is logged (`error`) and the kernel runs on the rest.
-- TODO: bootloader-reclaimable memory must not be reclaimed while an AP
-  may still sit in Limine's parking loop (one that never started, after
-  the kernel gave up: INIT it first). MTRRs of APs the kernel starts are
+- Bootloader-reclaimable memory is taken back only when every processor
+  listed runs the kernel's code ("The bootloader's memory"): one that
+  never started may still sit in Limine's parking loop. MTRRs of APs the kernel starts are
   not synchronised with the BSP's (Limine does it for its own); x2APIC
   destinations above 255 for the startup IPIs are untested.
 
@@ -11716,7 +12060,12 @@ endpoint's I/O completion port.
   never sets it on accepted sockets).
 - **Invariant: a graceful shutdown follows the sends issued before
   it.** DISCONNECT with the send flag (shutdown SD_SEND/SD_BOTH) gives
-  the FIN to `net::tcp` at once only when no send is pending; otherwise
+  the FIN to `net::tcp` at once only when no send is pending, queued or
+  being served (a `Slot::Serving`: taken out by the thread copying its
+  bytes, which is often another CPU's sweep as the buffer drains; a
+  shutdown that counted only queued sends sent the FIN in that window and
+  lost the send's rest, `winsock_async_test` a few runs in ten under
+  load); otherwise
   the endpoint's `send_side` is AFTER_SENDS and the FIN goes once the
   last pending send has completed, failed or been cancelled
   (`fin_after_sends`, from `try_complete` and `cancel`). The call itself
@@ -11727,8 +12076,8 @@ endpoint's I/O completion port.
   soon as its own buffer is empty; a FIN sent then ended the stream and
   failed the send's rest (`sshd_forward` lost tens of KiB now and then;
   winsock_async_test sends 256 KiB, shuts down, and reads it all back).
-  Events (`events=net`): `afd shutdown after sends` (the sends and bytes
-  still pending), `afd send failed` (a pending send that failed: its
+  Events (`events=net`): `afd shutdown after sends` (the sends pending,
+  how many of them `serving`, and the bytes the queued ones have left), `afd send failed` (a pending send that failed: its
   status, bytes already queued and its length), `afd shutdown failed`.
 - **Receive flags** (afd_recv_params.msg_flags, Wine's layout):
   AFD_MSG_PEEK (0x80) leaves the bytes in the socket (Nginx peeks to
@@ -19841,6 +20190,27 @@ over a surface of one, the path Word takes instead).
   object; GetSourceGeometries fills the slots asked for, each source with
   a reference added, and zeroes the slots past the sources (all measured,
   `d2d1_test`).
+- **Combining two geometries** (CombineWithGeometry): both boundaries are
+  flattened, the second through the transform given, and read under one
+  fill rule. A union is the two wound the same way under the winding rule
+  and an xor is the two under the alternate rule, so neither needs
+  cutting -- an xor of two crossing shapes comes back as two figures,
+  which is what Windows answers. An intersection and an exclusion are cut
+  where the boundaries cross: every crossing is computed once and written
+  into both of them, so the two sides hold the same point and the kept
+  pieces chain back into closed figures on equality, needing no tolerance
+  of their own. A boundary nothing crosses is kept or dropped whole, by
+  where the midpoint of its first step falls, which is how a rectangle
+  with a rounded rectangle inside it excluded comes back as the rectangle
+  with the rounded one reversed inside it: a hole, 2660.02 of the
+  rectangle's 5000 still filled and the middle of it outside the fill
+  (all measured, `d2d1_test`). A mode past exclude is E_INVALIDARG; a
+  null other geometry and a null sink each fault inside Windows' own
+  Direct2D, so neither is asked of gala. Two limits name themselves
+  instead of answering wrongly: a crossing exactly at a vertex, or along
+  a collinear overlap, is not cut, and a chain that cannot be closed
+  leaves `ID2D1Geometry::CombineWithGeometry(not chained)` in the ledger
+  -- with the mode and both shapes' kinds -- and answers E_NOTIMPL.
 - **ComputeArea is the area a fill would cover**, so the fill mode governs
   it and summing the figures' own areas is not it: concentric figures
   wound the same way leave a hole under alternate but not under winding,
@@ -26857,6 +27227,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 36 | STOPPED | the tick count when the programs were stopped (optional, written with programs): the pause GalaHandoverPause reports |
 | 37 | FIRMWARE | the ACPI RSDP's physical address (optional): the next kernel reads the MADT, MCFG, FADT and SPCR again (its CPUs, PCI, PSCI, clock tables; aarch64's console and GIC before `BootInfo`, `boot::note_handover`) |
 | 38 | LEASE | the card's DHCP lease and its client's renew, rebind and expiry deadlines (optional, written whenever the client holds a lease, programs or not): the next kernel's client goes on with it ("The stack", DHCP) |
+| 39 | BOOT_VOLUME | the partition the boot files came from (`boot::BootVolume`: GPT disk and partition GUIDs and index, or MBR, CD, network; optional, written whenever the kernel knows it): the next kernel serves an installed disk's boot table from it ("The boot volume") |
 
 #### Memory
 
@@ -26869,9 +27240,10 @@ stacks) is usable again. When it hands over in turn, the ranges it
 received as SCAFFOLD, RECORD and KERNEL_IMAGE become usable in the next
 map, so memory does not leak across handovers (frame counts are equal in
 generations 1 and 2). The first kernel's own image (inside Limine's
-"executable and modules") and Limine's reclaimable memory are not
-returned (as on a cold boot); the running kernel's scaffold is freed
-only by the next handover.
+"executable and modules") is not returned (as on a cold boot), nor is
+what it kept of Limine's reclaimable memory; what it took back of that
+is usable in the map it passes on ("The bootloader's memory"). The
+running kernel's scaffold is freed only by the next handover.
 
 #### On aarch64
 
@@ -27328,7 +27700,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 38 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 39 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -27420,13 +27792,21 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
    of limine.conf>` puts the config's hash into the executable (Limine
    v11.4.1); it refuses an edited config with "CHECKSUM MISMATCH FOR
    CONFIG FILE". Enrollment comes before signing, so the signature
-   covers it. xtask (`seal`) enrolls it in the image's `EFI/BOOT`
-   executable (`BOOTX64.EFI`, or `BOOTAA64.EFI` in an aarch64 image) and
-   `boot/limine/limine-bios.sys`, and writes it the same way (after
-   Limine's `++CONFIG_B2SUM_SIGNATURE++` marker) into every executable
-   inside `limine-uefi-cd.bin` (the EFI system partition image a UEFI
-   machine boots a CD or USB stick from; it holds the executables of all
-   architectures and `enroll-config` patches only the first).
+   covers it. An image has two configs (xtask's `seal`): the CD's,
+   `boot/limine/limine.conf`, every boot file a module, enrolled in
+   `boot/limine/limine-bios.sys` (BIOS from the CD) and written the same
+   way (after Limine's `++CONFIG_B2SUM_SIGNATURE++` marker) into every
+   executable inside `limine-uefi-cd.bin` (the EFI system partition
+   image a UEFI machine boots a CD or USB stick from; it holds the
+   executables of all architectures and `enroll-config` patches only the
+   first); and the installed disk's, `boot/limine/disk/limine.conf`
+   (`trust::disk_config`: the plain boot files leave it for the boot
+   table, "The boot volume"), enrolled in the image's `EFI/BOOT`
+   executable (`BOOTX64.EFI`, or `BOOTAA64.EFI` in an aarch64 image),
+   which only a disk boots, and in `boot/limine/disk/limine-bios.sys`.
+   `gala setup` installs the disk's in place of the CD's
+   (`install::installed`; xtask's `boot_disk` the same,
+   `trust::as_installed`).
 3. **Config to kernel and modules**: every path in `limine.conf` (the
    kernel, each boot module, the manifest) ends in `#<BLAKE2B>`, and the
    config sets `hash_mismatch_panic: yes`, so Limine refuses a changed
@@ -27461,17 +27841,20 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
      signed manifest of release 1 (SHA-256 <first 8 bytes>..., <size>
      bytes)`), and the boot goes on (a refused boot-time `handover=` does
      not panic).
-   - SHA-256 is gala's own (`trust::sha256`, from FIPS 180-4); Ed25519
+   - SHA-256 is gala's own (`trust::sha256`, the `gala_sha256` crate,
+     from FIPS 180-4); Ed25519
      is the `ed25519-compact` crate (no default features: no allocation,
      no randomness).
 5. **Manifest format** (`trust::manifest`, table in its module comment;
    shared with xtask, which includes the same file with `#[path]` to
-   write it; invariant 3): magic `GALAMANI`, format version u32 (1), a
+   write it; invariant 3): magic `GALAMANI`, format version u32 (2; 1
+   is still read), a
    header length for growth, flags a reader refuses if unknown, release
    number u64 (strictly increasing), the minimum release that may run
-   after this one (the rollback floor), entries (path, size, SHA-256),
-   then the Ed25519 signature over everything before it, with the
-   signing key's id. Planned: a file not in the running release's
+   after this one (the rollback floor), entries (path, size, SHA-256,
+   and from version 2 the SHA-256 of the file's page list, whose lists
+   are in `/boot/gala.pages`: "The boot volume"), then the Ed25519
+   signature over everything before it, with the signing key's id. Planned: a file not in the running release's
    manifest, or whose hash differs, is not mapped as an image from the
    system tree (STATUS_INVALID_IMAGE_HASH, as Windows' code integrity
    reports it).
@@ -27693,8 +28076,8 @@ ROADMAP.
   ledger), ConnectEx with send data, IPv6, socket options with effect,
   telling a reset from a FIN on receive.
 - Struct layouts are written by hand, not generated with bindgen.
-- Bootloader-reclaimable memory is not reclaimed (it must not be reused
-  until the boot info that lives there has been copied out).
+- The boot modules stay in memory for as long as gala runs, read in
+  place as C:'s boot files ("The bootloader's memory"; ROADMAP MEM).
 - No user-mode services process: the service control manager is the
   kernel's, and a service that asks to share a process is run alone
   instead, there being no host for it ("The service control manager").

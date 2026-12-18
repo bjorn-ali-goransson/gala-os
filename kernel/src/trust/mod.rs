@@ -10,7 +10,9 @@
 //! *unsigned build*: it checks nothing and never raises the floor.
 
 pub mod manifest;
-pub mod sha256;
+pub mod pages;
+/// SHA-256, gala's own (its own crate: optimized in test builds too).
+pub use gala_sha256 as sha256;
 
 use crate::boot::BootInfo;
 use crate::sync::IrqMutex;
@@ -146,6 +148,15 @@ pub fn trusted(file: &[u8]) -> Result<(), Untrusted> {
             start.copy_from_slice(&hash[..8]);
             Err(Untrusted::NotListed { release: m.release, size: file.len() as u64, sha256: start })
         }
+    }
+}
+
+/// The boot's verified manifest (None: an unsigned build, or none, or
+/// one refused).
+pub fn manifest() -> Option<manifest::Manifest<'static>> {
+    match *STATE.lock() {
+        State::Verified(m) => Some(m),
+        _ => None,
     }
 }
 

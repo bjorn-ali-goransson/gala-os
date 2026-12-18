@@ -250,7 +250,12 @@ fn read_file(
             Err(FsError::NotResident) => {
                 let req = fs.take_page_in().ok_or(FsError::NotResident)?;
                 let mut page = Box::new(Page([0; ramfs::PAGE]));
-                let sector = first + u64::from(req.cluster) * volume::CLUSTER_SECTORS;
+                // The image's files are in its data area (none is the boot
+                // volume's: xtask adds no boot file here).
+                let ramfs::Source::Cluster(cluster) = req.from else {
+                    return Err(FsError::NotResident);
+                };
+                let sector = first + u64::from(cluster) * volume::CLUSTER_SECTORS;
                 image
                     .read_exact_at(&mut page.0, sector * volume::SECTOR as u64)
                     .map_err(|_| FsError::NotResident)?;

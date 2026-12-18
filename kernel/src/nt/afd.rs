@@ -2002,25 +2002,38 @@ fn immediate(r: &Request<'_>, ep: &EndpointState) -> Result<Immediate, NtStatus>
                 // last WSASend waits for room); shutdown itself does not
                 // wait. Sending the FIN now would lose the rest of those
                 // sends (`sshd_forward`, winsock_async_test).
+                // A send being served (taken out of its place by the
+                // thread copying its bytes, which may be another CPU's
+                // sweep as room frees) is pending as much as a queued one:
+                // its server calls `fin_after_sends` when it is done.
                 let pending = ep.pending.lock();
                 if ep.send_side.load(Ordering::Acquire) == send_side::OPEN {
-                    let sends = pending
-                        .iter()
-                        .filter_map(Slot::queued)
-                        .filter(|p| p.op.kind() == SEND_KIND);
-                    let (count, left) = sends.fold((0usize, 0usize), |(n, left), p| match &p.op {
-                        Op::Send { buffers, done } => {
-                            (n + 1, left + buffers.iter().map(|&(_, l)| l).sum::<usize>() - done)
-                        }
-                        _ => (n, left),
-                    });
-                    if count == 0 {
+                    let sends = pending.iter().filter(|s| s.kind() == SEND_KIND);
+                    let (queued, serving, left) =
+                        sends.fold((0usize, 0usize, 0usize), |(q, s, left), slot| {
+                            match slot.queued().map(|p| &p.op) {
+                                Some(Op::Send { buffers, done }) => (
+                                    q + 1,
+                                    s,
+                                    left + buffers.iter().map(|&(_, l)| l).sum::<usize>() - done,
+                                ),
+                                Some(_) => (q + 1, s, left),
+                                None => (q, s + 1, left),
+                            }
+                        });
+                    if queued + serving == 0 {
                         tcp::shutdown_send(id).map_err(status_of)?;
                         ep.send_side.store(send_side::SHUT, Ordering::Release);
                     } else {
                         ep.send_side.store(send_side::AFTER_SENDS, Ordering::Release);
+                        // `bytes`: what the queued ones have left (a
+                        // served one's is with its server).
                         afd_event(ep, "afd shutdown after sends", |f| {
-                            write!(f, r#","sends":{count},"bytes":{left}"#)
+                            write!(
+                                f,
+                                r#","sends":{},"serving":{serving},"bytes":{left}"#,
+                                queued + serving
+                            )
                         });
                     }
                 }

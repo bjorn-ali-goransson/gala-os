@@ -64,8 +64,50 @@ tools that also explain failures: ARCHITECTURE "Fault injection",
 ### Serial log
 
 The human log, shared by the kernel and program output on the serial
-port. Lines that tools and agents rely on:
+port.
 
+It opens with gala's fort, the qal'a of `docs/images/gala-banner.png`
+drawn in the characters a serial line is sure to carry
+(`console::banner`, printed before the kernel's first word and on the
+page console of the WebAssembly build too). It is not decoration:
+logs are read concatenated, pasted into reports and cut at both ends,
+and the fort is what says that a boot began here and that nothing
+before it was lost. A log that does not open on its parapet is a
+piece of one, and what is missing above it is unknown.
+
+Lines that tools and agents rely on:
+
+- `boot memory:` (once, after the processors start): how much of the
+  bootloader's reclaimable memory the kernel took back and what it kept,
+  by kind (boot modules, kernel file, boot stack, the bootloader's
+  descriptions), or a warning saying why it kept all of it (a processor
+  not running the kernel's code); ARCHITECTURE "The bootloader's
+  memory".
+- `boot volume:` (once, after the manifest is verified): the partition
+  the boot files came from (disk, first LBA, size, cluster size), how
+  many of the manifest's files are on it at their sizes, whether their
+  page lists (`/boot/gala.pages`) are the manifest's, and the file read
+  back page by page against them and against its SHA-256; a warning for
+  each file missing or of another size, each page list that is not the
+  manifest's (where it starts in the file), and when a page or the
+  whole read back differs; or what the boot
+  medium is when it is not read (a CD, the network, an MBR disk, a
+  handover from an older kernel); ARCHITECTURE "The boot volume". Its
+  cost is the boot phase `boot_volume` (after `manifest`).
+- `boot table:` (once, on an installed disk, where its module comes
+  among the modules): how many boot files (and KiB) are on C: to be
+  read from the boot volume when used, and whether every page is
+  checked; a warning `boot table: <path> NOT served: <why>` for each
+  file refused (not on the volume, another size, not in the manifest,
+  its page list refused) and the count on the summary; an error when
+  none can be (no boot volume, no verified manifest and page lists). A
+  page refused later is a warning `file: page <n> of <path> (node <id>)
+  NOT read from the boot volume: <why>` (the disk failed, or its bytes
+  are not its list's), and the read fails with STATUS_IO_DEVICE_ERROR.
+  At the end of a run, `boot volume: <n> files served, <p> pages read
+  (<k> KiB), <r> refused`. The `persist: free memory stays low` warning
+  counts the volume's pages in memory apart (`the boot volume's`): they
+  may leave as written ones do.
 - `stats:` (heap in use and its peak, free and total frames and the
   fewest free since boot; then `stats: frames in use by heap N, page
   tables N, kernel stacks N, user pages N, section pages N, ...`, every
@@ -4149,7 +4191,7 @@ always on and cheap:
   a PC that port may be the chipset's): `phase <name> cpu <APIC id> tsc
   <TSC>` for entry, boot_info, xsave, gdt_idt, memory_map, frames,
   paging, apic, tsc_mhz, sched, smp_start, `ap_online <index>` (from
-  each AP), smp_done, drivers, manifest, program (each `run=` program),
+  each AP), smp_done, drivers, manifest, boot_volume, program (each `run=` program),
   boot_ok. The last line is how far the boot got, even when the machine
   reset before the serial log said anything.
 - **Faults**: every CPU exception in kernel mode first writes `fault
