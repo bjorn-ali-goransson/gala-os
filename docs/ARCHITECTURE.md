@@ -23008,6 +23008,13 @@ The running parts (milestone 1; `lxrun=`):
   out on a timeout (ETIMEDOUT) or a signal (EINTR: futex(2), and
   thread_test on Linux). Errors: EINVAL for an unaligned word or a bad
   timespec, EFAULT for an unreadable word, EAGAIN for a changed one.
+  On Linux a FUTEX_WAIT that is restarted (a stop and continue) or woken
+  spuriously waits again on the word it was called with, so a requeue
+  holds only until something disturbs the waiter: a test of REQUEUE
+  wakes the target word first and requeues a waiter it missed again
+  (thread_test), never expecting the source word to stay empty on its
+  own. gala has no stop yet and no spurious wakes, so its waiter stays
+  where the requeue put it.
 - **Signals** (`lx::signal`: plain data, host-tested; `lx::sigcalls`:
   the calls and delivery; layouts and numbers from `lx_abi::signal`):
   - the actions are the process's; the blocked mask and the

@@ -3906,6 +3906,10 @@ source).
   The binaries are checked in under `user/lx/bin`, not `user/bin`
   (`export-tests` copies only the Windows build's outputs); the kernel's
   host tests `include_bytes!` them.
+  A machine on another Ubuntu release builds other bytes: change a
+  test's source, push, and commit what CI's `linux` job uploads when its
+  rebuild differs (the `lx-bin-built-on-the-runner` artifact, all of
+  `user/lx/bin`); a local build is only for trying the change.
 - **Transcripts**: `cargo xtask lx-expect` rebuilds them (when musl-gcc
   is there; else it runs the checked-in ones), runs each binary on this
   host as `./<name>_test first '' 'third arg'` from
