@@ -94,6 +94,8 @@ pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_SYSKEYUP: u32 = 0x0105;
 pub const VK_MENU: u8 = 0x12;
+/// F4, which with Alt closes the active window (`Desktop::key`).
+pub const VK_F4: u8 = 0x73;
 
 /// GalaWindowCreate's style: a frameless popup.
 pub const STYLE_POPUP: u32 = 0x1;
@@ -1541,7 +1543,7 @@ impl<X: Default> State<X> {
 /// A window's title for the log: ASCII (other characters as `?`), at
 /// most 64 bytes.
 #[cfg_attr(test, allow(dead_code))]
-fn ascii_title(title: &[u16]) -> ([u8; 64], usize) {
+pub(super) fn ascii_title(title: &[u16]) -> ([u8; 64], usize) {
     let mut text = [0u8; 64];
     let n = title.len().min(text.len());
     for (t, &c) in text.iter_mut().zip(&title[..n]) {

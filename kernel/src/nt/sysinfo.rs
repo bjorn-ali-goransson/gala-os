@@ -207,14 +207,28 @@ pub const MINIMUM_USER_ADDRESS: u64 = 0x1_0000;
 pub const MAXIMUM_USER_ADDRESS: u64 = 0x7fff_fffe_ffff;
 
 /// SYSTEM_BASIC_INFORMATION (64 bytes).
-pub fn basic_information(physical_pages: u64, processors: u8, timer_resolution: u32) -> [u8; 64] {
+pub fn basic_information(
+    physical_pages: u64,
+    frame_span: u64,
+    processors: u8,
+    timer_resolution: u32,
+) -> [u8; 64] {
     let mut b = [0u8; 64];
     b[4..8].copy_from_slice(&timer_resolution.to_le_bytes()); // 100 ns units
     b[8..12].copy_from_slice(&4096u32.to_le_bytes()); // PageSize
     let pages = u32::try_from(physical_pages).unwrap_or(u32::MAX);
     b[12..16].copy_from_slice(&pages.to_le_bytes()); // NumberOfPhysicalPages
     b[16..20].copy_from_slice(&1u32.to_le_bytes()); // LowestPhysicalPageNumber
-    b[20..24].copy_from_slice(&pages.to_le_bytes()); // HighestPhysicalPageNumber
+    // The top of the physical page *range*, which is not the memory
+    // count: on any machine whose memory has a hole in it (the PCI hole,
+    // above about 2 GiB) the range is wider than the memory in it, and
+    // Windows reports the range here. Reporting the count in both says
+    // the memory runs unbroken from page 1, which is false wherever it
+    // matters. `frame_span` is one past the highest frame the allocator
+    // tracks, rounded up to the 64 frames of a bitmap word, so this is
+    // that top to within a word.
+    let highest = u32::try_from(frame_span.saturating_sub(1)).unwrap_or(u32::MAX);
+    b[20..24].copy_from_slice(&highest.to_le_bytes()); // HighestPhysicalPageNumber
     b[24..28].copy_from_slice(&0x1_0000u32.to_le_bytes()); // AllocationGranularity
     b[32..40].copy_from_slice(&MINIMUM_USER_ADDRESS.to_le_bytes());
     b[40..48].copy_from_slice(&MAXIMUM_USER_ADDRESS.to_le_bytes());
@@ -433,14 +447,23 @@ mod tests {
 
     #[test]
     fn basic_information_layout() {
-        let b = basic_information(0x2_0000, 1, 10_000);
+        // A machine with a hole: 0x2_0000 pages of memory spread over a
+        // range of 0x2_8000 frames.
+        let b = basic_information(0x2_0000, 0x2_8000, 1, 10_000);
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 4096);
         assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), 0x2_0000);
+        // Lowest is 1, and Highest is one below the span -- the top of
+        // the range, which is above the memory count, not equal to it.
+        assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(b[20..24].try_into().unwrap()), 0x2_7fff);
         assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 0x1_0000);
         assert_eq!(u64::from_le_bytes(b[40..48].try_into().unwrap()), 0x7fff_fffe_ffff);
         assert_eq!(u64::from_le_bytes(b[48..56].try_into().unwrap()), 1);
         assert_eq!(b[56], 1);
-        assert_eq!(u64::from_le_bytes(basic_information(1, 4, 0)[48..56].try_into().unwrap()), 0xf);
+        assert_eq!(
+            u64::from_le_bytes(basic_information(1, 1, 4, 0)[48..56].try_into().unwrap()),
+            0xf
+        );
     }
 
     #[test]
