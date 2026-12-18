@@ -2674,10 +2674,16 @@ the allocator (`mm::take_back_boot_memory`, `FrameAllocator::adopt`):
   modules stay resident afterwards too; an installed disk's are read
   when used ("The boot volume").
 - **The floor, measured** (ROADMAP MEM step 3): an installed release
-  disk reaches its desktop in 136 MiB under OVMF and in 24 MiB under
-  SeaBIOS; under OVMF, Limine stops before the kernel at 128 MiB for
-  the release kernel and at 136 MiB for a debug one, with or without
-  boot files, so the UEFI floor is the firmware's and Limine's. gala
+  disk reaches its desktop in 132 MiB under OVMF and in 24 MiB under
+  SeaBIOS; under OVMF, 128 MiB stops in Limine before the kernel, with
+  or without boot files, so the UEFI floor is the firmware's and
+  Limine's: on UEFI, Limine leaves 64 MiB below 4 GiB to the firmware
+  before it loads anything, then needs the kernel's file and one
+  contiguous block of the kernel's image (BSS included) on top of what
+  the firmware uses (ROADMAP MEM step 4). A release's kernel file
+  carries no relocation sections (`copy_release_kernel`: only the hot
+  swap reads them, from test images), which is what gala could cut; its
+  symbols stay, to name a backtrace from an installed system. gala
   itself, desktop and a windowed program, used at most about 52 MiB
   (debug build, `fewest frames free` in the `stats:` line). The website
   states 160 MB for an installed disk, which `memory_floor` keeps
