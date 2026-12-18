@@ -734,12 +734,27 @@ in memory as well.
    stick's figure stays 256 MB (the whole image in memory). Measured
    (ARCHITECTURE "The bootloader's memory"): the floor is the firmware's
    and Limine's, not gala's.
-4. **Below the UEFI floor** (open): under OVMF, Limine stops before
-   the kernel at 128 MiB (release kernel) and 136 MiB (debug), with the
-   boot files or without; which of its allocations fails is not yet
-   named (its output does not reach the serial port). Measure it from
-   Limine's source before deciding whether a smaller kernel file or a
-   different load would lower the figure.
+4. **Below the UEFI floor** (named; what to do is open, the owner's
+   call): on UEFI, Limine first sets aside 64 MiB of the free memory
+   below 4 GiB for the firmware (in 1 MiB pieces, from the top down;
+   Limine v11.4.1 `common/mm/pmm.s2.c`, "leave 64MiB to the firmware")
+   and only then reads the kernel's file and asks for one contiguous
+   block of the kernel's whole image, BSS included (`elf64_load`:
+   7.65 MiB for a release kernel). When no such block is left, it stops
+   with `High memory allocator: Out of memory`. Its panic goes to the
+   screen, not the serial port, and a QEMU `screendump` shows it.
+   Measured under OVMF with a bare config (the kernel and nothing
+   else): 134 MiB boots the release kernel's 10.4 MB file. 130 MiB boots
+   the same kernel without its `.rela.*` sections and symbol table
+   (6.0 MB, `llvm-objcopy --remove-section=.rela* --strip-all`), which
+   fails at 128. So the fixed 64 MiB is most of the floor. gala can cut
+   the rest a little:
+   - release images could drop the `.rela.*` sections and the symbol
+     table, which only the hot swap (test images) reads (`copy_kernel`
+     keeps them): about 4 MiB;
+   - a smaller BSS (1.9 MiB of the image).
+   Below that, the only lever is Limine's own reserve, which needs a
+   Limine built by gala instead of the release binary.
 
 ### S4. SMP, the rest
 
