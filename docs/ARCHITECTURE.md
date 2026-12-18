@@ -2666,9 +2666,18 @@ the allocator (`mm::take_back_boot_memory`, `FrameAllocator::adopt`):
 - **What this does not change** is the memory needed to boot: before
   the kernel runs, the firmware, Limine, the kernel's file and every
   module are in memory at once (Limine stops with `High memory
-  allocator: Out of memory` when they do not fit: an x86-64 test image
-  of about 50 MiB under OVMF needs more than 160 MiB). The boot
-  modules stay resident afterwards too (ROADMAP MEM step 2).
+  allocator: Out of memory` when they do not fit). A live image's
+  modules stay resident afterwards too; an installed disk's are read
+  when used ("The boot volume").
+- **The floor, measured** (ROADMAP MEM step 3): an installed release
+  disk reaches its desktop in 136 MiB under OVMF and in 24 MiB under
+  SeaBIOS; under OVMF, Limine stops before the kernel at 128 MiB for
+  the release kernel and at 136 MiB for a debug one, with or without
+  boot files, so the UEFI floor is the firmware's and Limine's. gala
+  itself, desktop and a windowed program, used at most about 52 MiB
+  (debug build, `fewest frames free` in the `stats:` line). The website
+  states 160 MB for an installed disk, which `memory_floor` keeps
+  (`MEMORY_FLOOR_MIB`; a live stick: 256 MB).
 
 ### The boot volume
 

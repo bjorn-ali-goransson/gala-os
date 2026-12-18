@@ -502,6 +502,13 @@ unusual), Linux 5.11+ for gala-um. The first build fetches the pinned
 Limine into `target/`. The `handover_next` kernel is built into
 `target/next`.
 
+The memory the website states for an installed disk
+(`web/src/content.ts`, `ar.ts`) is `MEMORY_FLOOR_MIB` in xtask, which
+`memory_floor` boots under OVMF: change them together. To measure it
+again, `XTASK_MEMORY_FLOOR_MIB=<MiB> cargo xtask boot-test
+'memory_floor$'` boots the scenario at that size (the debug image stops
+in Limine at 136 MiB and passes at 144).
+
 A new handover record kind (`handover::version::KINDS`) changes the
 count the `hands over to` lines name: `handover_upgrade` expects the
 new count, `handover_downgrade_refused` (and its ARM twin) the older

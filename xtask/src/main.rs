@@ -4480,6 +4480,10 @@ const PAGEFILE_MEMORY_MIB: u64 = 256;
 /// Memory for memstatus_test's scenarios: a small machine, where what the
 /// bootloader's memory comes to shows in the share of it programs get.
 const MEMSTATUS_MEMORY_MIB: u64 = 192;
+/// The memory the website states gala needs (`web/src/content.ts`),
+/// which `memory_floor` boots an installed disk's desktop in under OVMF
+/// (ROADMAP MEM step 3; ARCHITECTURE "The bootloader's memory").
+const MEMORY_FLOOR_MIB: u64 = 160;
 /// Memory for the Elasticsearch scenario's VM.
 const ELASTICSEARCH_MEMORY_MIB: u64 = 3072;
 /// Elasticsearch starts three JVMs and ~60 modules under TCG.
@@ -7235,6 +7239,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "uac_manifest_yes",
     "install_from_menu",
     // Booted from its disk's EFI system partition (DISK_BOOT_SCENARIOS).
+    "memory_floor",
     "boot_from_disk",
     "boot_pages_tampered",
     "boot_from_disk_handover",
@@ -8666,6 +8671,12 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     }
     if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memstatus")) {
         memory = MEMSTATUS_MEMORY_MIB;
+    }
+    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memory_floor")) {
+        memory = std::env::var("XTASK_MEMORY_FLOOR_MIB")
+            .ok()
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(MEMORY_FLOOR_MIB);
     }
     if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("linux_menu")) {
         memory = memory.max(LINUX_MENU_MEMORY_MIB);
@@ -12062,6 +12073,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
             ": release done: release C:\\gala\\release.tar: ",
             ": done done (disk 0): done: disk 0 boots gala",
             "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // MEM step 3: the memory the website states (MEMORY_FLOOR_MIB,
+        // under OVMF) is enough for an installed disk's desktop with a
+        // windowed program on it: the program and its DLLs come from the
+        // boot table, its window is painted and checked on the screen
+        // (SCREEN_SCENARIOS), and it ends at a click.
+        name: "memory_floor",
+        cmdline: "qemu_exit persist wallpaper=night run=paint_thread_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "boot table: ",
+            "boot memory: ",
+            "paint_thread_test: painted",
+            "paint_thread_test: drew from another thread",
+            "xtask: screen ok",
+            "paint_thread_test: ok",
+            "exited with status 0x00000000",
+            " pages read (",
+            " KiB), 0 refused",
         ],
     },
     Scenario {
@@ -19226,6 +19258,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("persist_partition", "persist_test"),
     ("handover_k32", "handover_k32_test"),
     ("boot_from_disk_handover", "handover_k32_test"),
+    ("memory_floor", "paint_thread_test"),
     ("handover_k32_uefi", "handover_k32_test"),
     ("handover_net", "handover_net_test"),
     ("handover_net_uefi", "handover_net_test"),
@@ -25162,6 +25195,32 @@ const D2D1_WINDOW_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// The square a second thread drew on the window's DC, orange at
+/// client (40, 180) - (120, 260) of the 398 x 266 client area from
+/// (101, 133), on the blue the window's own thread painted: it is
+/// on the desktop although that thread has done nothing since
+/// (user/paint_thread_test). Then a click in the client area
+/// (client (199, 173)) ends the program.
+const PAINT_THREAD_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "paint_thread_test: drew from another thread",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(101 + 60, 133 + 200, 0xff8000),
+                PixelCheck::At(101 + 4, 133 + 4, 0x336699),
+                PixelCheck::At(101 + 300, 133 + 200, 0x336699),
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: &["mouse_move -255 -94", "mouse_move -85 0", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+    ],
+};
+
 const GUI_TEST_SCREEN: ScreenCheck = ScreenCheck {
     marker: "gui_test: painted",
     steps: &[
@@ -25511,39 +25570,9 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
         },
     ),
     ("gui_test", GUI_TEST_SCREEN),
-    (
-        // The square a second thread drew on the window's DC, orange at
-        // client (40, 180) - (120, 260) of the 398 x 266 client area from
-        // (101, 133), on the blue the window's own thread painted: it is
-        // on the desktop although that thread has done nothing since
-        // (user/paint_thread_test). Then a click in the client area
-        // (client (199, 173)) ends the program.
-        "paint_thread_test",
-        ScreenCheck {
-            marker: "paint_thread_test: drew from another thread",
-            steps: &[
-                ScreenStep {
-                    after: "",
-                    input: &[],
-                    pixels: &[
-                        PixelCheck::At(101 + 60, 133 + 200, 0xff8000),
-                        PixelCheck::At(101 + 4, 133 + 4, 0x336699),
-                        PixelCheck::At(101 + 300, 133 + 200, 0x336699),
-                    ],
-                },
-                ScreenStep {
-                    after: "",
-                    input: &[
-                        "mouse_move -255 -94",
-                        "mouse_move -85 0",
-                        "mouse_button 1",
-                        "mouse_button 0",
-                    ],
-                    pixels: &[],
-                },
-            ],
-        },
-    ),
+    ("paint_thread_test", PAINT_THREAD_SCREEN),
+    // The same program on an installed disk at the memory floor.
+    ("memory_floor", PAINT_THREAD_SCREEN),
     (
         // A key, Shift+key, a click at screen (300, 250) and a wheel notch,
         // each after the program has taken the one before, from QEMU's
@@ -28505,6 +28534,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
     },
     DiskScenario {
         // Made by `boot_disk` from the scenario's image (setup is not used).
+        name: "memory_floor",
+        size: BOOT_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Made by `boot_disk` from the scenario's image (setup is not used).
         name: "boot_from_disk_handover",
         size: BOOT_DISK_SIZE,
         host_mib: None,
@@ -28944,6 +28983,7 @@ fn partition_test_check(image: &[u8]) -> Result {
 /// Their ARM64 twins too (`arm_install_to_disk`: `boots_from_disk`).
 const DISK_BOOT_SCENARIOS: &[&str] = &[
     "boot_from_disk",
+    "memory_floor",
     "boot_pages_tampered",
     "boot_from_disk_handover",
     "install_to_disk",
@@ -29072,7 +29112,7 @@ fn make_release_tar(release: bool, aarch64: bool) -> Result {
 /// Disk-boot scenarios whose disk xtask lays out (`boot_disk`); the others
 /// start from an empty disk.
 const MADE_BOOT_DISKS: &[&str] =
-    &["boot_from_disk", "boot_pages_tampered", "boot_from_disk_handover"];
+    &["boot_from_disk", "boot_pages_tampered", "boot_from_disk_handover", "memory_floor"];
 /// An installed disk's size in those scenarios, and its EFI system
 /// partition's (FAT32: at least 32 MiB) from 1 MiB.
 const BOOT_DISK_SIZE: usize = 256 << 20;
