@@ -19887,9 +19887,19 @@ stations and desktops a program creates are refused until stage 3).
   pixel, a scaled one sampled bilinearly with clamped edges; on a DC
   through a 32 bpp DIB section and GdiAlphaBlend. Objects are heap
   boxes whose first field is a type tag (a wrong or NULL object is
-  InvalidParameter). Not here: pens, paths, text, transforms, clipping,
-  other compositing and interpolation modes, encoders; a negative draw
-  size (mirroring) is recorded and draws nothing.
+  InvalidParameter). One difference from Windows is named rather than
+  imitated: `GdipCreateBitmapFromScan0` over a caller's buffer does not
+  check the sign of the width or height on Windows, which takes them as
+  unsigned, so -1 makes a bitmap of width 4294967295 over whatever the
+  buffer is (measured; with no buffer, where GDI+ allocates, the same
+  width is InvalidParameter, and zero is refused either way). gala
+  refuses a dimension below 1 in both cases: such a bitmap reads far
+  past the buffer's end the first time anything draws on it, and no
+  program gala runs asks for one. `gdiplus_test` records that status on
+  both rather than asserting it. Not here: pens, paths, text,
+  transforms, clipping, other compositing and interpolation modes,
+  encoders; a negative draw size (mirroring) is recorded and draws
+  nothing.
 - windows.ui (`user/windows_ui`, x64 and x86; `uisettings_test`,
   `wow64_uisettings_test`): the Windows Runtime class
   Windows.UI.ViewManagement.UISettings, registered under
