@@ -502,6 +502,12 @@ unusual), Linux 5.11+ for gala-um. The first build fetches the pinned
 Limine into `target/`. The `handover_next` kernel is built into
 `target/next`.
 
+A new handover record kind (`handover::version::KINDS`) changes the
+count the `hands over to` lines name: `handover_upgrade` expects the
+new count, `handover_downgrade_refused` (and its ARM twin) the older
+build's, one fewer (it does not know WRITER). `grep -n "section kinds"
+xtask/src/main.rs docs/ARCHITECTURE.md` lists every place to update.
+
 Both `handover_next` builds -- that kernel and the host unit tests
 `cargo xtask test` runs with the feature -- are made without the
 incremental cache (xtask sets `CARGO_INCREMENTAL=0` for them). They are
