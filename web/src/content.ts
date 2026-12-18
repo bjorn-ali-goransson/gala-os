@@ -1105,7 +1105,7 @@ export const usb: {
     "The x86_64 image boots a PC directly, by BIOS or UEFI. Written to a USB stick, it runs entirely from memory and leaves the computer's own disks as they were, unless you install gala onto one from its start menu.",
   needs: [
     "A USB stick of 1 GB or more whose contents you can lose: writing the image erases it.",
-    "A 64-bit Intel or AMD PC with 256 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction). gala boots to its desktop in 192 MB; the whole image is loaded into memory, so a smaller image needs less.",
+    "A 64-bit Intel or AMD PC with 256 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction). From the stick the whole image is loaded into memory; installed on a disk, gala reads its files from there as they are used, and its desktop and programs run in 160 MB.",
     "gala-x86_64.iso from the download above, its SHA-256 checked.",
   ],
   steps: [

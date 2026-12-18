@@ -195,7 +195,7 @@ has a section under "Open items".
 | HS | Hygiene sweeps | parked | first sweep and its four leftovers done; no further sweeps until gala runs live (the owner) |
 | PS | Performance sweeps | later | wanted, not scheduled (the owner); reads of existing code for one class of performance defect at a time, each finding measured before it is fixed; beside item 12's profile against Windows |
 | KD | A smaller kernel: what moves to user mode | planned | a test for what belongs in the kernel, and the moves in order: a user-mode services host first, then the network's configuration (the Wi-Fi supplicant and MLME, profiles, DHCP), the shell's chrome and the Wayland server, the x64 translator, kiosk policy and gap-report formatting |
-| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); steps 2a-c done: an installed disk's boot files are read from its EFI system partition a page at a time when used, each page checked against the signed manifest's page hashes, and may leave memory again (`boot_from_disk`, `boot_pages_tampered`, `boot_from_disk_handover`, the `install_*` scenarios); next: the website's figure measured with release images (step 3) |
+| MEM | Memory needed to run | in progress | step 1 done: the bootloader's memory taken back (`memstatus_test`, `memstatus_uefi`); steps 2a-c done: an installed disk's boot files are read from its EFI system partition a page at a time when used, each page checked against the signed manifest's page hashes, and may leave memory again (`boot_from_disk`, `boot_pages_tampered`, `boot_from_disk_handover`, the `install_*` scenarios); step 3 done: the website states 160 MB for an installed disk, which `memory_floor` boots a desktop with a windowed program in under OVMF; next: live media (2d), and what OVMF and Limine take below 136 MiB |
 
 ### NT core services (done, by test)
 
@@ -693,10 +693,11 @@ system partition when they are used (35 MiB of a test image's files,
 12 MiB of a release's, not in memory; ARCHITECTURE "The boot volume").
 A live CD or USB stick still has every boot module resident for good.
 Booting needs more than running: the
-firmware, Limine, the kernel's file and every module are in memory at
-once before the kernel starts, so an x86-64 test image of about 50 MiB
-needs more than 160 MiB under OVMF (Limine: `High memory allocator:
-Out of memory`) and about 64 MiB under SeaBIOS.
+firmware, Limine and the kernel's file are in memory at once before
+the kernel starts. An installed release disk reaches its desktop in
+136 MiB under OVMF (not 128: Limine's `High memory allocator: Out of
+memory`) and in 24 MiB under SeaBIOS; a live image needs its modules
+in memory as well.
 
 1. **The bootloader's memory taken back** (done): ARCHITECTURE "The
    bootloader's memory".
@@ -726,10 +727,19 @@ Out of memory`) and about 64 MiB under SeaBIOS.
    - d. **Live media**: the CD's and USB stick's devices (ATAPI, USB
      storage: ROADMAP USB). Until a medium has a driver, its modules
      stay as today.
-3. **The website's figure** (next): measured with release images
-   installed on a disk (`-m` lowered until the desktop no longer starts,
-   by SeaBIOS and by OVMF), kept by a memory test at that figure, and
-   written to `web/src/content.ts` (and `ar.ts`).
+3. **The website's figure** (done): 160 MB for an installed disk,
+   kept by `memory_floor` (`MEMORY_FLOOR_MIB`: an installed test disk's
+   desktop under OVMF with `paint_thread_test` on it, its window checked
+   on the screen) and written in `web/src/content.ts` and `ar.ts`; the
+   stick's figure stays 256 MB (the whole image in memory). Measured
+   (ARCHITECTURE "The bootloader's memory"): the floor is the firmware's
+   and Limine's, not gala's.
+4. **Below the UEFI floor** (open): under OVMF, Limine stops before
+   the kernel at 128 MiB (release kernel) and 136 MiB (debug), with the
+   boot files or without; which of its allocations fails is not yet
+   named (its output does not reach the serial port). Measure it from
+   Limine's source before deciding whether a smaller kernel file or a
+   different load would lower the figure.
 
 ### S4. SMP, the rest
 

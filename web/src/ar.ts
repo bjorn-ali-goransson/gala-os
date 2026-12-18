@@ -786,8 +786,8 @@ export const ar: Record<string, string> = {
     "تُقلع صورة x86_64 حاسوبًا شخصيًا مباشرة، عبر BIOS أو UEFI. وعند كتابتها على ذاكرة USB تعمل بالكامل من الذاكرة وتترك أقراص الحاسوب نفسه كما كانت، ما لم تثبّت gala على أحدها من قائمة ابدأ فيها.",
   "A USB stick of 1 GB or more whose contents you can lose: writing the image erases it.":
     "ذاكرة USB بسعة 1 غيغابايت أو أكثر يمكنك الاستغناء عن محتواها: كتابة الصورة تمحوها.",
-  "A 64-bit Intel or AMD PC with 256 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction). gala boots to its desktop in 192 MB; the whole image is loaded into memory, so a smaller image needs less.":
-    "حاسوب Intel أو AMD بمعمارية 64 بت وذاكرة 256 ميغابايت أو أكثر (Intel من 2012 أو AMD من 2015 فصاعدًا، لأجل تعليمة الأرقام العشوائية فيه). يُقلع gala حتى سطح المكتب في 192 ميغابايت؛ إذ تُحمَّل الصورة كلها في الذاكرة، فتحتاج الصورة الأصغر إلى ذاكرة أقل.",
+  "A 64-bit Intel or AMD PC with 256 MB of memory or more (Intel from 2012 or AMD from 2015 onwards, for its random-number instruction). From the stick the whole image is loaded into memory; installed on a disk, gala reads its files from there as they are used, and its desktop and programs run in 160 MB.":
+    "حاسوب Intel أو AMD بمعمارية 64 بت وذاكرة 256 ميغابايت أو أكثر (Intel من 2012 أو AMD من 2015 فصاعدًا، لأجل تعليمة الأرقام العشوائية فيه). عند التشغيل من ذاكرة USB تُحمَّل الصورة كلها في الذاكرة؛ أما بعد تثبيته على قرص فيقرأ gala ملفاته منه عند استخدامها، ويعمل سطح المكتب والبرامج في 160 ميغابايت.",
   "gala-x86_64.iso from the download above, its SHA-256 checked.":
     "الملف gala-x86_64.iso من التنزيل أعلاه، بعد التحقق من SHA-256 الخاص به.",
   "Write the image to the stick":
