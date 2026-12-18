@@ -11916,7 +11916,12 @@ endpoint's I/O completion port.
   never sets it on accepted sockets).
 - **Invariant: a graceful shutdown follows the sends issued before
   it.** DISCONNECT with the send flag (shutdown SD_SEND/SD_BOTH) gives
-  the FIN to `net::tcp` at once only when no send is pending; otherwise
+  the FIN to `net::tcp` at once only when no send is pending, queued or
+  being served (a `Slot::Serving`: taken out by the thread copying its
+  bytes, which is often another CPU's sweep as the buffer drains; a
+  shutdown that counted only queued sends sent the FIN in that window and
+  lost the send's rest, `winsock_async_test` a few runs in ten under
+  load); otherwise
   the endpoint's `send_side` is AFTER_SENDS and the FIN goes once the
   last pending send has completed, failed or been cancelled
   (`fin_after_sends`, from `try_complete` and `cancel`). The call itself
@@ -11927,8 +11932,8 @@ endpoint's I/O completion port.
   soon as its own buffer is empty; a FIN sent then ended the stream and
   failed the send's rest (`sshd_forward` lost tens of KiB now and then;
   winsock_async_test sends 256 KiB, shuts down, and reads it all back).
-  Events (`events=net`): `afd shutdown after sends` (the sends and bytes
-  still pending), `afd send failed` (a pending send that failed: its
+  Events (`events=net`): `afd shutdown after sends` (the sends pending,
+  how many of them `serving`, and the bytes the queued ones have left), `afd send failed` (a pending send that failed: its
   status, bytes already queued and its length), `afd shutdown failed`.
 - **Receive flags** (afd_recv_params.msg_flags, Wine's layout):
   AFD_MSG_PEEK (0x80) leaves the bytes in the socket (Nginx peeks to
