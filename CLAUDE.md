@@ -19,8 +19,16 @@
   switches (not wall time).
 - Keep the docs current in the same commit as the code: ROADMAP (status
   and next steps), ARCHITECTURE (design, invariants, limits), WORKFLOW
-  (commands, conventions, pitfalls). The next session only knows what is
-  written down.
+  (commands, conventions, pitfalls), and any other document the change
+  makes wrong (README, OBSERVABILITY, SECURITY, THIRD_PARTY). The next
+  session only knows what is written down.
+- **Every change to the system updates the website too** (the owner),
+  in the same PR: what gala does, runs on or needs (hardware, memory,
+  programs, a subsystem's status) is data in `web/src/content.ts`, with
+  its Arabic in `web/src/ar.ts` for every new or changed string. Run
+  `npm run typecheck` and `npm run build` in `web/` and say in the PR
+  what changed there; a change with nothing to show on the site says so
+  in the PR.
 - The docs describe the present, each for its purpose (README's
   "Documentation" table): no devlog, no dated progress notes, no
   "(the owner, <date>)" tags, no investigation stories. When something is
