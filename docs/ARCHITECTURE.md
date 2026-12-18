@@ -9012,7 +9012,10 @@ built for x64 and x86.
   App-V pieces create it), XMLSchemaCache60 ({88D96A07-...},
   Msxml2.XMLSchemaCache.6.0; App-V's ConfigurePackage) XSLTemplate60
   ({88D96A08-...}, Msxml2.XSLTemplate.6.0; ConfigurePackage too) and
-  MXXMLWriter60 ({88D96A0F-...}, the SAX writer; Word's start-up) under
+  MXXMLWriter60 ({88D96A0F-...}, the SAX writer; Word's start-up) and
+  SAXXMLReader60 ({88D96A0C-...}, Msxml2.SAXXMLReader.6.0, the SAX
+  reader; Excel asks for it once it has read the relationships of the
+  workbook it was given) under
   `HKLM\SOFTWARE\Classes\CLSID` and
   `Classes\WOW6432Node\CLSID` (the registry seed), InprocServer32
   `%SystemRoot%\System32\msxml6.dll` (SysWOW64's for 32-bit programs,
@@ -9348,6 +9351,138 @@ built for x64 and x86.
   (`ISAXAttributes(the source would not say)`) and the attribute left
   out rather than the document lost. The writer is apartment-threaded,
   as its registration says.
+
+- **The SAX reader** (`sax.rs`; `msxml_test`'s `sax`): SAXXMLReader60,
+  which reads a document and hands each node to the handlers a program
+  puts in it. Excel creates one as soon as it has read
+  `[Content_Types].xml`, the package relationships and the `<workbook>`
+  part of the workbook it was given (ROADMAP OF). The reader drives
+  `gala_xml::Scan` -- the same character rules the DOM, galapkg and
+  webservices' reader use, a node at a time rather than a tree -- so
+  there is one XML grammar in gala and not two. ISAXXMLReader is the
+  object; ISAXLocator and ISAXAttributes are tear-offs of it (vtable
+  pointers as fields, as the writer's handlers are), which is why they
+  say what the reader last read and are good only while a callback runs,
+  as Windows' are. IVBSAXXMLReader, the Automation face, is another
+  object on Windows too and is refused by name
+  (`QI? SAXXMLReader(IVBSAXXMLReader)`).
+
+  The handlers are the content handler, the error handler and the DTD
+  handler, put in by method, and the lexical and declaration handlers,
+  put in as properties; each is held with a reference and released with
+  the reader, and a getter hands back the very pointer that was put in.
+  A parse with no handler at all reads the document and answers in
+  silence, not even handing over a locator, which is what Windows does.
+
+  The twelve properties are MSXML 6's, measured name by name for the
+  kind of value each answers with: the lexical, declaration and schema
+  declaration handlers and the schema collection are objects (the
+  collection an IDispatch, the rest IUnknown); `charset` and the three
+  `xmldecl-` properties are strings, and after a parse the three carry
+  that document's declaration (`version`, `encoding`, `standalone`,
+  read out of the declaration's own data, since they are written there
+  and are not attributes of a tag); `max-element-depth` and
+  `max-xml-size` are numbers; `input-source` is always empty, as on
+  Windows; and `dom-node` is a name the reader knows and answers E_FAIL
+  for -- Windows answers E_FAIL for it outside a parse, and this reader
+  builds no tree at all, which the row says. A property with nothing in
+  it is a NULL BSTR of type VT_BSTR, which is Windows' answer too. Any
+  other name is E_INVALIDARG, `xml-string` and `normalize-line-breaks`
+  included, as Windows refuses them. The schemas and the schema
+  declaration handler are kept and never consulted -- nothing here
+  validates -- and a `charset` or a size limit put in is likewise kept
+  and not used (the bytes say what encoding they are, and the scanner's
+  own depth limit is what stops a document); each of those says so in
+  the ledger when it is put in, so a program whose schemas go unused
+  learns it from a row and not from a document that validated when it
+  should not have.
+  `parse` takes the document as a BSTR or as an IStream (read in
+  chunks and decoded by `gala_xml::decode`, so a byte order mark and the
+  encodings it knows are honoured); a VARIANT that is neither is
+  E_INVALIDARG, and a NULL BSTR is the empty document. `parseURL` is
+  E_NOTIMPL: this reader loads nothing, and a base URL is kept and never
+  resolved against (both recorded).
+
+  The ten features a reader has are those of MSXML 6, with MSXML's own
+  defaults (`namespaces`, `namespace-prefixes`, `prohibit-dtd` and
+  `lexical-handler/parameter-entities` on, the rest off); a name nobody
+  knows is E_INVALIDARG and leaves the output alone; turning
+  `namespaces` off is E_FAIL, as MSXML 6 answers. A feature turned on
+  that nothing stands behind is remembered and recorded, so the log says
+  what a program asked for and did not get.
+
+  What the handlers are called, all of it measured on Windows first:
+  `putDocumentLocator`, then `startDocument` -- after the XML
+  declaration, which is never reported as a processing instruction --
+  the content, and `endDocument`. `startPrefixMapping` comes before the
+  `startElement` that declares the prefix and `endPrefixMapping` after
+  that element's `endElement`, both in the order the declarations are
+  written. An empty element is a `startElement` followed at once by an
+  `endElement`. CDATA text comes through `characters` between
+  `startCDATA` and `endCDATA`. `ignorableWhitespace` is never called
+  (there is no content model to make white space ignorable) and the
+  white space outside the root element is not reported at all, though
+  the scanner hands it over. The attribute list holds the ordinary
+  attributes in document order and then the namespace declarations, each
+  of those with the URI `http://www.w3.org/2000/xmlns/`, an **empty**
+  local name and the namespace it binds as its value; `xml:lang`
+  resolves to the XML namespace; every type is `CDATA`; an index outside
+  the list and a name that is not there are E_INVALIDARG with the
+  outputs cleared; and with `namespace-prefixes` off the declarations
+  leave the list. A document that is not well formed ends in
+  `fatalError` with no `endDocument` after it, and `parse` answers the
+  same code: the eighteen codes MSXML answers, measured one document at
+  a time and mapped from the scanner's reasons. MSXML groups two of
+  those reasons (no root element and a second root) under one code and
+  splits one (the scanner says the same thing for a name that is not
+  there and for a tag the text ends inside of), which the reader tells
+  apart by whether the text had run out where the error stands.
+
+  `msxml_test`'s `sax` runs against Windows' own reader as well as this
+  one -- CI's `windows` job runs every test program on the real thing --
+  so what it asserts is what both do, and what the two differ on it
+  records in the log of each instead. Reading it there is how the
+  differences below were found; three of them were this reader's
+  defects and were fixed rather than written down (the reader refused
+  ISAXLocator's opposite, answering a QI Windows refuses; a fresh
+  reader's `max-element-depth` was 0 where Windows answers 256, the
+  depth the scanner stops at anyway; and the locator stood a character
+  behind Windows' after character data, where Windows has read the
+  delimiter that ended the run).
+
+  Four differences from Windows are named here rather than imitated.
+  Windows cuts a run of character data at every entity or character
+  reference, and brackets a named entity's expansion with
+  `startEntity`/`endEntity`; it also ends a run where it turned a
+  two-character line ending into one. This reader hands each run over
+  whole, with the references already replaced and the line endings
+  already normalized by the scanner. A bare line feed ends a run on
+  neither side (measured on the same document as a string and as a
+  stream), so the two agree on every document that holds no reference
+  and no two-character line ending -- a spreadsheet's own parts
+  included. SAX lets a reader cut a run where it likes and a handler
+  has to join them, so the difference is in what a handler is called
+  with and not in what it can conclude; the ledger says when a document
+  held a reference or a two-character line ending at all, and the test
+  records the whole recording of such a document rather than asserting
+  one, because neither reader's would be true of the other. Every
+  string this reader hands a handler is terminated, an empty local name
+  and an empty namespace included, because a zero-length string is
+  otherwise a pointer to memory nothing wrote; MSXML does not terminate
+  them (43 of them in one run of the test, which records the count on
+  both) and SAX does not ask it to, a length coming with each string.
+  `parseURL` loads nothing here and is E_NOTIMPL with a ledger row,
+  where Windows' reader goes and fetches the URL. Neither `prohibit-dtd` nor `namespaces` can be turned off, because
+  the scanner reads no document type declarations and always resolves
+  namespaces: each attempt is E_FAIL and a ledger row, where Windows
+  answers S_OK to both. And the Automation face of the reader --
+  IVBSAXXMLReader and IDispatch, which Windows answers for as tear-offs
+  of the same object -- is not served: the QI is E_NOINTERFACE and a
+  ledger row naming the interface. What Windows refuses on the reader,
+  and this reader refuses too, is ISAXLocator: a locator reaches a
+  handler through `putDocumentLocator`, never a QI, while the attribute
+  list is handed out by both (all three measured by running
+  `msxml_test` itself against Windows' own reader).
 
 - **Not implemented** (E_NOTIMPL, each recorded as
   `msxml6.dll!<interface>::<method>`, "not implemented"): the character
