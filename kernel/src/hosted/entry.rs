@@ -576,6 +576,7 @@ fn start_state_dumps() {
             let n = unsafe { libc::read(read_end, (&raw mut byte).cast(), 1) };
             if n == 1 {
                 crate::statedump::full_dump();
+                super::report_interp_at_dump();
             } else if n < 0
                 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
             {

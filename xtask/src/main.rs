@@ -20802,7 +20802,10 @@ fn um_test(release: bool, filter: Option<&str>) -> Result {
 /// (com, gdiplus, msvcrt, pdh, ucrt, windowscodecs, go_hello), to keep
 /// the gate's cost to about a minute. comctl32_test passes in a release
 /// build only (its tooltip's autopop timer outruns a debug build's
-/// interpreter).
+/// interpreter). The scenarios a state dump ends (suspend_test,
+/// winshot_test, layered_test) pass with the dump's report
+/// (`INTERP_DUMP_SECS`) but take its 15 s each, so they too are left to
+/// `um-test --interp`.
 const INTERP_PROGRAMS: &[&str] = &[
     "hello",
     "crash",
@@ -20926,9 +20929,22 @@ const INTERP_PROGRAMS: &[&str] = &[
 /// x86-64 interpreter").
 const INTERP_TIMEOUT_SECS: u32 = 60;
 
-/// The line an interpreted run ends with (`arch::x64_interp::report`).
-fn interp_marker(program: &str) -> String {
-    format!("x64emu: {program}.exe: ")
+/// Seconds before an interpreted program that waits on purpose (a scenario
+/// ended by its state dump, `XTASK_DUMPS`) is asked for its dump. The
+/// native run asks after 3; interpreted, in a release build, winshot_test
+/// reaches its wait 50 ms after its start and layered_test 291 ms, and a
+/// debug build's interpreter is about ten times slower.
+const INTERP_DUMP_SECS: u32 = 10;
+
+/// The line an interpreted run ends with (`arch::x64_interp::report`): at
+/// the program's end, or, for a scenario its state dump ends, at the dump
+/// (gala-um's `report_interp_at_dump`), since such a program never ends.
+fn interp_marker(program: &str, at_dump: bool) -> String {
+    if at_dump {
+        format!("x64emu: {program}.exe (at a state dump): ")
+    } else {
+        format!("x64emu: {program}.exe: ")
+    }
 }
 
 /// `cargo xtask um-test --interp [filter]`: the scenarios of
@@ -20953,15 +20969,24 @@ fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
     let mut failed = Vec::new();
     for s in &selected {
         let started = Instant::now();
-        let run = run_um_with(&um, s, &["--interp".into()], INTERP_TIMEOUT_SECS)?;
+        // A program that waits on purpose is asked for its state dump
+        // sooner, as the native run does.
+        let at_dump = s.exit_status == XTASK_DUMPS;
+        let secs = if at_dump { INTERP_DUMP_SECS } else { INTERP_TIMEOUT_SECS };
+        let run = run_um_with(&um, s, &["--interp".into()], secs)?;
         let mut log = run.log;
-        if run.timed_out {
+        if run.timed_out && at_dump {
             log += &format!(
-                "\nxtask: gala-um --interp timed out after {INTERP_TIMEOUT_SECS}s (SIGQUIT asked \
-                 for a state dump, SIGKILL {UM_DUMP_SECS}s later)\n"
+                "\nxtask: gala-um --interp asked for its state dump after {secs}s (SIGQUIT), as \
+                 the scenario ends; SIGKILL {UM_DUMP_SECS}s later\n"
+            );
+        } else if run.timed_out {
+            log += &format!(
+                "\nxtask: gala-um --interp timed out after {secs}s (SIGQUIT asked for a state \
+                 dump, SIGKILL {UM_DUMP_SECS}s later)\n"
             );
         }
-        let marker = interp_marker(scenario_program(s).unwrap_or(s.name));
+        let marker = interp_marker(scenario_program(s).unwrap_or(s.name), at_dump);
         let mut missing: Vec<&str> =
             s.expect.iter().copied().filter(|e| !kernel_only(e) && !log.contains(*e)).collect();
         if !log.contains(&marker) {

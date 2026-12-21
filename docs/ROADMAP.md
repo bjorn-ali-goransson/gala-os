@@ -7294,14 +7294,20 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
       programs (abi, args, startup, straddle, kuser, peb, exception,
       crash, context, fpu) and most of those with DLLs; left out, named
       in its comment: the ones taking seconds interpreted in a debug
-      build. Still failing: statedump_test and suspend_test (time out:
-      they stop and inspect a thread the processor runs); xstate_test
-      (AVX state; the profile has no XSAVE); wintrust_test (over the
-      60 s deadline even in a release build, computing, not waiting,
-      when it is stopped); in a debug build only (they pass
-      in a release build): cert_test, bcrypt_test, d3d10_1_test and
-      smpcow_test over the deadline, and comctl32_test (its tooltip's
-      autopop timer outruns the interpreter).
+      build. The scenarios a state dump ends (suspend_test, winshot_test,
+      layered_test) pass with the interpreter's report at the dump
+      (`x64emu: <exe> (at a state dump):`). Still failing:
+      d3d11_inline_copy_test (under the interpreter only, with one CPU
+      as with two: after "open copy gives ..." either every thread
+      sleeps in its condition variable, or a lavapipe worker reads a
+      NULL resource pointer at vulkan_lvp.dll+0xb33cf; next to find
+      out); xstate_test (AVX state; the profile has no XSAVE);
+      wintrust_test and cert_test (over the 60 s deadline even in a
+      release build, computing, not waiting: cert_test passes in 81 s,
+      1.3 billion instructions); in a debug build only (they pass in a
+      release build): bcrypt_test, d3d10_1_test and smpcow_test over
+      the deadline, and comctl32_test (its tooltip's autopop timer
+      outruns the interpreter).
    5. Done: SSE/SSE2 floating point (`x64emu::fp`, exact in software
       under every MXCSR setting: rounding, DAZ, FZ, the six flags,
       #XM) and SSE3's SSE part, with the native oracle extended to them;

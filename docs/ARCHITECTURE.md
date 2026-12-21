@@ -1582,7 +1582,9 @@ are never disassembled.
   raise it. At exit gala-um prints `x64emu: <image>: N instructions in T
   ms (M/s); S system calls, E exceptions (page faults included), U
   unimplemented; TLB misses in L lookups`, T summed over the process's
-  threads.
+  threads; a state dump (SIGQUIT) prints the same so far, as
+  `x64emu: <image> (at a state dump): ...`, the only report of a
+  program that waits on purpose or hangs.
 - **Limits:** until the deferred frame frees (step 8), a frame another
   thread unmaps and frees during one instruction's access to it can
   still be written (each access checks the generation, the window is

@@ -82,6 +82,21 @@ pub fn interp() -> bool {
     INTERP.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// The program `run` runs, as the interpreter's report names it.
+static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// At a state dump (SIGQUIT, `entry::start_state_dumps`): what the
+/// interpreter has run so far, as the line it prints when the program
+/// ends but named `<program> (at a state dump)`. A program stopped by
+/// its dump (one that waits on purpose, or a hang) never reaches that
+/// end, and without this its dump would not say whether it ran
+/// interpreted or how far.
+pub fn report_interp_at_dump() {
+    if let (true, Some(name)) = (interp(), PROGRAM.get()) {
+        crate::arch::x64_interp::report(&alloc::format!("{name} (at a state dump)"));
+    }
+}
+
 std::thread_local! {
     /// Whether this thread runs NT-layer code now (see `nt_code`).
     static IN_NT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
@@ -482,6 +497,7 @@ pub fn run(
     args: &str,
     modules: Vec<(String, String, Vec<u8>)>,
 ) -> Result<u32, String> {
+    let _ = PROGRAM.set(String::from(name));
     // Simulation: this thread holds the baton from here on.
     if sim::on() {
         sim::start();
