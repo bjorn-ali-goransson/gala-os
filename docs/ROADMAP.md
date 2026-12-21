@@ -7235,7 +7235,8 @@ desktop: gui_test, File Explorer, Task Manager), 6 under way (hot code
 translated to WebAssembly: `x64wasm=on`, the default). The design below
 is ARCHITECTURE "The web platform", "HTTP carried by the host", "The translator to WebAssembly",
 "The x86-64 interpreter" and docs/GALA_WEB.md; what stays to do is
-milestones 2, 4 and 6, and the page checked in Firefox and Safari.
+milestones 2, 4 and 6. Chrome and Edge are the browsers it is for;
+Firefox and Safari are not supported for now.
 
 **Design**:
 - A third platform beside bare metal and gala-um (`hosted`): a `web`
@@ -7408,7 +7409,8 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
    runs `npm run check-try` (the built site served without COOP/COEP,
    in Chromium: isolated after Start, live, File Explorer from its
    tile, the analytics tag loaded, the home page outside the worker).
-   Not checked yet: Firefox and Safari (the "Done when" below).
+   Firefox and Safari are not supported for now (the "Done when"
+   below).
 6. Speed. Under way, in this order (each test first):
    1. Done: the translator to WebAssembly (ARCHITECTURE "The
       translator to WebAssembly"): `kernel/x64wasm` makes a module of a
@@ -7494,7 +7496,7 @@ waits on the host, chunked request bodies, the page checked against a
 real program's download (an installer's).
 
 **Done when**: milestone 5's page boots gala and runs a GUI program in
-a current Chrome, Firefox and Safari.
+a current Chrome and Edge. Firefox and Safari are not supported for now.
 
 ### XT. 64-bit Windows programs on ARM64
 
