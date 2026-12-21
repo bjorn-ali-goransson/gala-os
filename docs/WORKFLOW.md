@@ -2096,6 +2096,14 @@ the processor it models first, then find the instruction:
   it, `cpuid_fault` in /proc/cpuinfo). If it fails the same way, the
   cause is a code path the program takes on the profile's processor
   (SSE2 only, one logical processor), not the interpreter.
+- `um --interp-cpuid --clock=rate:<n> <program>`, with `n` about the
+  interpreter's slowdown (50 to 100), runs it natively with its clock
+  that much faster, so its timeouts expire as they do interpreted. If
+  it fails the same way, a timeout is the cause and not an
+  instruction: a program, or a library in it, gave up on work that
+  takes longer at the interpreter's speed (DXVK's 5 s GPU-hang
+  watchdog over lavapipe is the example: ROADMAP WA milestone 2 step
+  4). Rule this out before stepping, which takes hours.
 - `um --interp-check <program>` runs it natively, single-stepped, with
   the interpreter's profile, and compares every instruction with the
   interpreter's run of it from the same state: the first
@@ -2107,7 +2115,15 @@ the processor it models first, then find the instruction:
   as this project's cloud machines do: about 30,000 instructions a
   second, so a program the interpreter runs in 40 s takes hours). Run
   it in the background under `timeout`; a state dump (SIGQUIT) prints
-  the totals so far. Flags the SDM leaves
+  the totals so far. To check only the stretch before a late failure,
+  start the steps late and on one thread: `--interp-check=<n>` steps
+  only after the program's nth system call (all threads counted; the
+  log line `interp-check: stepping from here` marks it), and
+  `--interp-check-thread=<tid>` steps only that NT thread (the `tid` of
+  `--trace`'s lines), the others at the processor's speed. Find `n` in
+  a `--interp-cpuid --trace` run's lines: the failing thread's last
+  system call before the point where the interpreted run's `--trace`
+  lines part from it. Flags the SDM leaves
   undefined, segment selectors and TZCNT/LZCNT (which the host has and
   the profile does not) are not compared; another thread changing
   shared memory between the two runs of an instruction can show as a

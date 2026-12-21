@@ -279,7 +279,7 @@ fn set_regs(gregs: &mut Gregs, r: &UserRegs) {
     let mut flags = (g(gregs, REG_EFL) & !USER_SETTABLE_FLAGS) | (r.flags() & USER_SETTABLE_FLAGS);
     // `--interp-check`: program code runs single-stepped (Linux drops TF
     // on the way through a system call).
-    if super::check::on() {
+    if super::check::stepping() {
         flags |= RFLAGS_TF;
     }
     set(gregs, REG_EFL, flags);
@@ -305,6 +305,7 @@ fn return_to_user(gregs: &mut Gregs, mut regs: UserRegs) {
 /// user-return hook.
 fn dispatch_syscall(regs: &UserRegs, number: u64) -> UserRegs {
     let mut frame = SyscallFrame::from_regs(regs, number);
+    super::check::system_call(number);
     // Simulation: scheduling points before and after the service, the
     // system call's number and result in the trace.
     if super::sim::on() {
@@ -544,7 +545,7 @@ extern "C" fn on_enter(_sig: i32, _info: *mut libc::siginfo_t, context: *mut lib
             set_regs(&mut uc.uc_mcontext.gregs, &regs);
             // `--interp-check`: the program runs single-stepped from its
             // first instruction (set_regs keeps TF from then on).
-            if super::check::on() {
+            if super::check::stepping() {
                 let gr = &mut uc.uc_mcontext.gregs;
                 set(gr, libc::REG_EFL, g(gr, libc::REG_EFL) | RFLAGS_TF);
             }

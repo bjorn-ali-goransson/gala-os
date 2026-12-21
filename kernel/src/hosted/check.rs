@@ -33,6 +33,14 @@ use crate::arch::x64_frames::xstate::LEGACY_SIZE;
 use crate::arch::x64_interp::StoreLog;
 
 static ON: AtomicBool = AtomicBool::new(false);
+/// `--interp-check=<n>`: stepping starts after the program's nth system
+/// call (all threads counted); 0 steps from the first instruction.
+static FROM: AtomicU64 = AtomicU64::new(0);
+/// `--interp-check-thread=<tid>`: only the NT thread `tid` is stepped
+/// (0: every thread).
+static THREAD: AtomicU64 = AtomicU64::new(0);
+/// System calls the program has made so far.
+static CALLS: AtomicU64 = AtomicU64::new(0);
 static COMPARED: AtomicU64 = AtomicU64::new(0);
 static DIFFERED: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -81,6 +89,47 @@ pub fn set_on(on: bool) {
 
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
+}
+
+/// `--interp-check=<n>`: the system call stepping starts after.
+pub fn set_from(n: u64) {
+    FROM.store(n, Ordering::Relaxed);
+}
+
+/// `--interp-check-thread=<tid>`: the one NT thread stepped.
+pub fn set_thread(tid: u64) {
+    THREAD.store(tid, Ordering::Relaxed);
+}
+
+/// Whether this thread's program code runs single-stepped now: the check
+/// is on, the program has made the system calls `--interp-check=<n>`
+/// waits for, and this is the thread `--interp-check-thread` names (if
+/// it names one). A thread starts stepping when it next returns to
+/// program code (from a system call or a signal).
+pub fn stepping() -> bool {
+    if !on() || CALLS.load(Ordering::Relaxed) < FROM.load(Ordering::Relaxed) {
+        return false;
+    }
+    match THREAD.load(Ordering::Relaxed) {
+        0 => true,
+        tid => crate::nt::thread::current_id() == Some(tid),
+    }
+}
+
+/// A system call from program code; the one stepping starts after is
+/// logged with its number.
+pub fn system_call(number: u64) {
+    if !on() {
+        return;
+    }
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let from = FROM.load(Ordering::Relaxed);
+    if from != 0 && calls == from {
+        crate::info!(
+            "interp-check: stepping from here: system call {calls} ({number:#x}, thread {})",
+            super::threads::current()
+        );
+    }
 }
 
 /// The start of a signal handler on this thread.
@@ -279,10 +328,17 @@ pub fn report() {
         return;
     }
     crate::info!(
-        "interp-check: {} instructions compared, {} differed ({} reported), {} not compared",
+        "interp-check: {} instructions compared, {} differed ({} reported), {} not compared, \
+         {} system calls (stepping from {}, thread {})",
         COMPARED.load(Ordering::Relaxed),
         DIFFERED.load(Ordering::Relaxed),
         REPORTED.load(Ordering::Relaxed).min(MOST_REPORTED),
         SKIPPED.load(Ordering::Relaxed),
+        CALLS.load(Ordering::Relaxed),
+        FROM.load(Ordering::Relaxed),
+        match THREAD.load(Ordering::Relaxed) {
+            0 => alloc::string::String::from("all"),
+            tid => alloc::format!("tid {tid}"),
+        },
     );
 }

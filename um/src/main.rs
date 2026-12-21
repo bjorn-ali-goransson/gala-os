@@ -2,7 +2,7 @@
 //! gala's NT layer (the kernel library built with `--features hosted`) as
 //! its "kernel". The platform is `kernel::hosted` (docs/GALA_UM.md).
 //!
-//! usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--module=<directory on C:>/<name>=<host file>]... <program.exe> [arguments]
+//! usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--module=<directory on C:>/<name>=<host file>]... <program.exe> [arguments]
 //!
 //! `--failpoint`, `--failseed`: fault injection while the program runs,
 //! as the kernel's `failpoint=` and `failseed=` (kernel/src/failpoint.rs).
@@ -37,7 +37,11 @@
 //! `--interp-cpuid`: program code runs on the processor, its CPUID
 //! answered with the interpreter's profile (CPUID faulting).
 //! `--interp-check`: the same, single-stepped, each instruction compared
-//! with the interpreter's run of it (kernel/src/hosted/check.rs).
+//! with the interpreter's run of it (kernel/src/hosted/check.rs);
+//! `--interp-check=<n>` steps only after the program's nth system call
+//! (all threads counted), to check the stretch before a late divergence;
+//! `--interp-check-thread=<tid>` steps only that NT thread (the `tid` of
+//! `--trace`'s lines), the others running at the processor's speed.
 //!
 //! `--cpus`: show at most n of the host's processors (um-test: 2, as the
 //! QEMU boot tests).
@@ -51,7 +55,7 @@ use std::process::ExitCode;
 #[global_allocator]
 static ALLOCATOR: kernel::hosted::memory::Allocator = kernel::hosted::memory::Allocator;
 
-const USAGE: &str = "usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
+const USAGE: &str = "usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
     [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] \
     [--module=<dir>/<name>=<host file>]... <program.exe> [arguments]";
 
@@ -74,6 +78,8 @@ fn main() -> ExitCode {
     let mut interp = false;
     let mut interp_cpuid = false;
     let mut interp_check = false;
+    let mut check_from = 0u64;
+    let mut check_thread = 0u64;
     // The program's directory on C: (`--dir=jdk/bin`; default C:\).
     let mut directory = String::new();
     let mut settings = Settings::default();
@@ -109,6 +115,20 @@ fn main() -> ExitCode {
             interp_cpuid = true;
         } else if option == "--interp-check" {
             interp_check = true;
+        } else if let Some(n) = value("--interp-check=") {
+            let Ok(n) = n.parse() else {
+                eprintln!("um: --interp-check=<n>: n is a count of system calls, not {n}");
+                return ExitCode::from(2);
+            };
+            interp_check = true;
+            check_from = n;
+        } else if let Some(t) = value("--interp-check-thread=") {
+            let Ok(t) = t.parse() else {
+                eprintln!("um: --interp-check-thread=<tid>: tid is an NT thread id, not {t}");
+                return ExitCode::from(2);
+            };
+            interp_check = true;
+            check_thread = t;
         } else if option == "--trace" {
             // Every system call on stderr, as the kernel's `trace` flag.
             kernel::nt::syscalls::set_trace(true);
@@ -186,7 +206,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         kernel::hosted::set_interp_cpuid(interp_cpuid);
-        kernel::hosted::set_interp_check(interp_check);
+        kernel::hosted::set_interp_check(interp_check, check_from, check_thread);
     }
     if interp {
         if settings.sim.is_some() {

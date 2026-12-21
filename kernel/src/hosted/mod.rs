@@ -104,8 +104,13 @@ pub fn interp_profile() -> bool {
 
 /// `um --interp-check`: program code runs on the processor single-stepped,
 /// each instruction compared with the interpreter's run of it (`check`).
-pub fn set_interp_check(on: bool) {
+/// `from`: stepping starts after the program's nth system call
+/// (`--interp-check=<n>`), 0 from its first instruction; `thread`: the
+/// one NT thread stepped (`--interp-check-thread=<tid>`), 0 every thread.
+pub fn set_interp_check(on: bool, from: u64, thread: u64) {
     check::set_on(on);
+    check::set_from(from);
+    check::set_thread(thread);
 }
 
 /// The program `run` runs, as the interpreter's report names it.

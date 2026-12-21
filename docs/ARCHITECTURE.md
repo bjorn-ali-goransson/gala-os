@@ -1590,7 +1590,10 @@ are never disassembled.
   the interpreter's CPUID profile, and compares each instruction with
   `x64_interp::shadow_step` of it from the same state (registers, the
   status flags the SDM defines, x87 and SSE state, every byte stored);
-  `um --interp-cpuid` is the same without the steps.
+  `um --interp-cpuid` is the same without the steps. `--interp-check=<n>`
+  and `--interp-check-thread=<tid>` confine the steps to the stretch
+  after the nth system call and to one thread, for a failure that
+  comes late in a long run.
 - **Limits:** until the deferred frame frees (step 8), a frame another
   thread unmaps and frees during one instruction's access to it can
   still be written (each access checks the generation, the window is
