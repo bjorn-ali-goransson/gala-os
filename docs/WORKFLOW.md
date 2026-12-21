@@ -2074,7 +2074,10 @@ milestone 2). Its checks, all in `cargo xtask test`:
   ratchet `INTERP_PROGRAMS` (about 100 s in a debug build): a program
   that passes is added there in the same commit as what made it pass;
   one that takes seconds interpreted is left out, named in the list's
-  comment. A failure prints the repeat command line.
+  comment. A scenario its state dump ends (suspend_test, winshot_test,
+  layered_test) is asked for the dump after 10 s and wants the
+  interpreter's report from it (`x64emu: <exe> (at a state dump):`).
+  A failure prints the repeat command line.
 
 When an interpreted program fails, look first for `x64emu:
 unimplemented instruction <bytes> (...) at <rip> (<module+offset>)` in

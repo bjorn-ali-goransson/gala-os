@@ -50,7 +50,7 @@ if the program did. Options:
 | `--clock=<items>` | clock control (the kernel's `clock=`) |
 | `--quota=<limits>` | every process's pool and handle limits (the kernel's `quota=`) |
 | `--record=<file>`, `--replay=<file>` | record/replay |
-| `--interp` | program code runs in the x86-64 interpreter (ARCHITECTURE "The x86-64 interpreter"), not on the processor: no syscall user dispatch, no SIGSEGV for its faults; ends with `x64emu: <image>: N instructions in T ms (M/s); ...`. Not with `--sim` |
+| `--interp` | program code runs in the x86-64 interpreter (ARCHITECTURE "The x86-64 interpreter"), not on the processor: no syscall user dispatch, no SIGSEGV for its faults; ends with `x64emu: <image>: N instructions in T ms (M/s); ...` (and a state dump prints `x64emu: <image> (at a state dump): ...`). Not with `--sim` |
 
 `cargo xtask um-test` builds `um/` and runs every scenario that
 `runs_in_um` (below) under a deadline of xtask's own (30 s,
@@ -61,9 +61,10 @@ WORKFLOW "gala-um") with `--cpus=2` (as the QEMU tests' `-smp 2`), the scenario'
 those only a QEMU boot has (`kernel_only`: the boot marker, the NMI part
 of a state dump and the check that every CPU still ticks after it,
 `flight:`, clock calibration lines). `cargo xtask um-test --interp
-[filter]` runs them with `--interp` (60 s each, `INTERP_TIMEOUT_SECS`),
-the ratchet `INTERP_PROGRAMS` without a filter, and also wants the
-`x64emu:` line. Debugging recipes
+[filter]` runs them with `--interp` (60 s each, `INTERP_TIMEOUT_SECS`;
+a scenario its state dump ends is asked for the dump after 10 s,
+`INTERP_DUMP_SECS`), the ratchet `INTERP_PROGRAMS` without a filter,
+and also wants the `x64emu:` line (`... (at a state dump):` for those). Debugging recipes
 (gdb, signals to ignore): WORKFLOW "gala-um".
 
 ## How a Windows program runs inside a Linux process
