@@ -20857,6 +20857,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "ipv6_test",
     "isa_test",
     "xm_test",
+    "xstate_test",
     "kernel32_clr_test",
     "kernel32_env_test",
     "kernel32_file_test",
