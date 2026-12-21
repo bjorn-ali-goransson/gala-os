@@ -7295,7 +7295,9 @@ Firefox and Safari are not supported for now.
       programs (abi, args, startup, straddle, kuser, peb, exception,
       crash, context, fpu) and most of those with DLLs; left out, named
       in its comment: the ones taking seconds interpreted in a debug
-      build. The scenarios a state dump ends (suspend_test, winshot_test,
+      build. xstate_test checks what Windows gives on a processor without
+      XSAVE where CPUID says so (the profile's), and is in the ratchet.
+      The scenarios a state dump ends (suspend_test, winshot_test,
       layered_test) pass with the interpreter's report at the dump
       (`x64emu: <exe> (at a state dump):`). Still failing:
       d3d11_inline_copy_test (under the interpreter only, with one CPU
@@ -7306,7 +7308,7 @@ Firefox and Safari are not supported for now.
       CPUID profile, `um --interp-cpuid`, the program passes. Next:
       `um --interp-check`, which compares each instruction with the
       processor, names it (hours on a host that intercepts single
-      steps)); xstate_test (AVX state; the profile has no XSAVE);
+      steps));
       wintrust_test and cert_test (over the 60 s deadline even in a
       release build, computing, not waiting: cert_test passes in 81 s,
       1.3 billion instructions); in a debug build only (they pass in a

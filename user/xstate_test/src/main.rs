@@ -624,6 +624,21 @@ fn run() -> Result<(), u32> {
 
     // (1) OS support for AVX, as CPUID and XGETBV report it.
     let leaf1 = cpuid(1, 0);
+    if leaf1[2] & (1 << 27) == 0 {
+        // A processor without XSAVE (gala's x86-64 interpreter's): only
+        // the legacy x87 and SSE state is enabled, and neither XSAVE nor
+        // AVX is reported (GetEnabledXStateFeatures' documented answer on
+        // such a processor). The checks below need AVX.
+        c.ok(leaf1[2] & (1 << 28) == 0, leaf1[2].into())?; // no AVX
+        // SAFETY: plain kernel32 calls.
+        unsafe {
+            c.eq(GetEnabledXStateFeatures(), XSTATE_MASK_LEGACY)?;
+            c.ok(IsProcessorFeaturePresent(PF_XSAVE_ENABLED) == 0, 0)?;
+            c.ok(IsProcessorFeaturePresent(PF_AVX_INSTRUCTIONS_AVAILABLE) == 0, 0)?;
+        }
+        out(b"xstate_test: no XSAVE on this processor, the legacy state only\r\n");
+        return Ok(());
+    }
     c.ok(leaf1[2] & (1 << 26) != 0, leaf1[2].into())?; // XSAVE
     c.ok(leaf1[2] & (1 << 27) != 0, leaf1[2].into())?; // OSXSAVE
     c.ok(leaf1[2] & (1 << 28) != 0, leaf1[2].into())?; // AVX
