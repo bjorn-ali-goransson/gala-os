@@ -15,6 +15,7 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+mod check;
 pub mod entry;
 pub mod memory;
 pub mod sim;
@@ -80,6 +81,31 @@ pub fn set_interp(on: bool) {
 /// Whether program code runs in the x86-64 interpreter (`--interp`).
 pub fn interp() -> bool {
     INTERP.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `um --interp-cpuid`: program code runs on the processor, but its CPUID
+/// (CPUID faulting, `entry::on_fault`) and the NT layer's processor
+/// features answer with the interpreter's profile (`x64emu::cpuid`).
+static PROFILE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Answers program threads' CPUID with the interpreter's profile from
+/// now on (before `run`). Tells a failure of the interpreter apart from
+/// one of the code paths a program takes on the profile's processor:
+/// the latter fails the same way here.
+pub fn set_interp_cpuid(on: bool) {
+    PROFILE.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether program code sees the interpreter's CPUID profile (`--interp`,
+/// `--interp-cpuid` or `--interp-check`).
+pub fn interp_profile() -> bool {
+    interp() || PROFILE.load(core::sync::atomic::Ordering::Relaxed) || check::on()
+}
+
+/// `um --interp-check`: program code runs on the processor single-stepped,
+/// each instruction compared with the interpreter's run of it (`check`).
+pub fn set_interp_check(on: bool) {
+    check::set_on(on);
 }
 
 /// The program `run` runs, as the interpreter's report names it.
@@ -358,7 +384,7 @@ impl Threads for Um {
         threads::spawn(name, entry, arg, true, move || {
             // The thread keeps its address space alive, as in the kernel;
             // the interpreter reads its program's memory through it.
-            if interp() {
+            if interp() || check::on() {
                 entry::set_space(space);
             } else {
                 core::mem::forget(space);
@@ -450,7 +476,7 @@ impl UserEntry for Um {
         entry::set_mxcsr(value)
     }
     fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
-        if interp() {
+        if interp_profile() {
             return crate::arch::x64_interp::cpuid(leaf, sub);
         }
         let r = crate::arch::cpu::cpuid(leaf, sub);
@@ -572,6 +598,7 @@ pub fn run(
     if interp() {
         crate::arch::x64_interp::report(process.name);
     }
+    check::report();
     crate::nt::ledger::dump();
     crate::info!("quota: {}", crate::nt::quota::peaks());
     sim::report();

@@ -7300,8 +7300,12 @@ milestones 2, 4 and 6, and the page checked in Firefox and Safari.
       d3d11_inline_copy_test (under the interpreter only, with one CPU
       as with two: after "open copy gives ..." either every thread
       sleeps in its condition variable, or a lavapipe worker reads a
-      NULL resource pointer at vulkan_lvp.dll+0xb33cf; next to find
-      out); xstate_test (AVX state; the profile has no XSAVE);
+      NULL resource pointer at vulkan_lvp.dll+0xb33cf, about 640 million
+      instructions in. The interpreter's own error: natively with its
+      CPUID profile, `um --interp-cpuid`, the program passes. Next:
+      `um --interp-check`, which compares each instruction with the
+      processor, names it (hours on a host that intercepts single
+      steps)); xstate_test (AVX state; the profile has no XSAVE);
       wintrust_test and cert_test (over the 60 s deadline even in a
       release build, computing, not waiting: cert_test passes in 81 s,
       1.3 billion instructions); in a debug build only (they pass in a

@@ -201,9 +201,66 @@ impl Flags {
     }
 }
 
+/// The status flags the SDM leaves undefined after the instruction `i`
+/// (Vol. 2, each instruction's "Flags Affected"): where a processor's
+/// values need not be the interpreter's, so a comparison with one masks
+/// them (gala-um's `--interp-check`). A superset where the SDM's
+/// condition depends on an operand (a shift's count).
+pub fn undefined_after(i: &crate::decode::Insn) -> u64 {
+    use crate::decode::Map::{M0F, Primary};
+    match (i.map, i.op) {
+        // IMUL (two and three operands): SF, ZF, AF, PF.
+        (Primary, 0x69 | 0x6b) | (M0F, 0xaf) => SF | ZF | AF | PF,
+        // Group 3: TEST (AF), MUL and IMUL (SF, ZF, AF, PF), DIV and
+        // IDIV (all six).
+        (Primary, 0xf6 | 0xf7) => match i.ext() {
+            0 | 1 => AF,
+            4 | 5 => SF | ZF | AF | PF,
+            6 | 7 => STATUS,
+            _ => 0,
+        },
+        // AND, OR, XOR, TEST: AF.
+        (Primary, 0x08..=0x0d | 0x20..=0x25 | 0x30..=0x35 | 0x84 | 0x85 | 0xa8 | 0xa9) => AF,
+        (Primary, 0x80..=0x83) if matches!(i.ext(), 1 | 4 | 6) => AF,
+        // Shifts and rotates, SHLD, SHRD: OF for a count other than 1,
+        // AF, and CF for a count of the width or more.
+        (Primary, 0xc0 | 0xc1 | 0xd0..=0xd3) | (M0F, 0xa4 | 0xa5 | 0xac | 0xad) => CF | OF | AF,
+        // BSF, BSR: all but ZF.
+        (M0F, 0xbc | 0xbd) => CF | OF | SF | AF | PF,
+        // BT, BTS, BTR, BTC: all but CF.
+        (M0F, 0xa3 | 0xab | 0xb3 | 0xbb | 0xba) => OF | SF | ZF | AF | PF,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn undefined(code: &[u8]) -> u64 {
+        undefined_after(&crate::decode::decode_in(code, false).unwrap())
+    }
+
+    #[test]
+    fn undefined_flags_by_instruction() {
+        // imul rax, r13, 0x470 / imul eax, ecx: SF, ZF, AF, PF.
+        assert_eq!(undefined(&[0x49, 0x69, 0xc5, 0x70, 0x04, 0, 0]), SF | ZF | AF | PF);
+        assert_eq!(undefined(&[0x0f, 0xaf, 0xc1]), SF | ZF | AF | PF);
+        // bsr rax, rax: all but ZF.
+        assert_eq!(undefined(&[0x48, 0x0f, 0xbd, 0xc0]), STATUS & !ZF);
+        // div rcx: all; test eax, eax and and eax, 1: AF.
+        assert_eq!(undefined(&[0x48, 0xf7, 0xf1]), STATUS);
+        assert_eq!(undefined(&[0x85, 0xc0]), AF);
+        assert_eq!(undefined(&[0x83, 0xe0, 0x01]), AF);
+        // shl eax, cl: CF, OF, AF; bt eax, 3: all but CF.
+        assert_eq!(undefined(&[0xd3, 0xe0]), CF | OF | AF);
+        assert_eq!(undefined(&[0x0f, 0xba, 0xe0, 0x03]), STATUS & !CF);
+        // add, sub, cmp (and with 0x83, /0, /5, /7), inc: all defined.
+        assert_eq!(undefined(&[0x01, 0xc8]), 0);
+        assert_eq!(undefined(&[0x83, 0xc0, 0x01]), 0);
+        assert_eq!(undefined(&[0x83, 0xf8, 0x01]), 0);
+        assert_eq!(undefined(&[0xff, 0xc0]), 0);
+    }
 
     #[test]
     fn add_sub_flags() {

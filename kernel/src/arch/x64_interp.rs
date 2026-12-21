@@ -873,6 +873,107 @@ impl<S: GuestSpace> Bus for ShadowBus<'_, '_, S> {
     }
 }
 
+/// gala-um's lockstep check (`um --interp-check`): one instruction of
+/// `cpu` in the interpreter, on the shadow of `space` (its stores logged
+/// in `log`, none written), so that what the processor then does with
+/// the same instruction can be compared with it. How the instruction
+/// ended: with RFLAGS.TF set in `cpu` (the processor single-steps the
+/// program), a completed instruction is its single-step trap (#DB).
+#[cfg(host_std)]
+pub fn shadow_step<S: GuestSpace>(space: &S, cpu: &mut Cpu, log: &mut StoreLog) -> Exit {
+    let mut bus = SpaceBus {
+        space,
+        generation: space.generation(),
+        tlb: [EMPTY; TLB_ENTRIES],
+        lookups: 0,
+        misses: 0,
+    };
+    x64emu::run(cpu, &mut Lockstep { shadow: ShadowBus { bus: &mut bus, log } }, 1)
+}
+
+/// The shadow bus of a lockstep check: what reads a value that moves
+/// between the interpreter's step and the processor's (the time-stamp
+/// counter, RDRAND, the clocks of KUSER_SHARED_DATA) marks the log as
+/// not comparable (`StoreLog::clock`).
+#[cfg(host_std)]
+struct Lockstep<'a, 'b, S: GuestSpace> {
+    shadow: ShadowBus<'a, 'b, S>,
+}
+
+#[cfg(host_std)]
+impl<S: GuestSpace> Bus for Lockstep<'_, '_, S> {
+    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
+        self.shadow.load(addr, buf)
+    }
+    fn store(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
+        self.shadow.store(addr, data)
+    }
+    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<MemFault>) {
+        self.shadow.fetch(addr, buf)
+    }
+    fn cmpxchg(
+        &mut self,
+        addr: u64,
+        size: u8,
+        expected: u128,
+        new: u128,
+    ) -> Result<u128, MemFault> {
+        self.shadow.cmpxchg(addr, size, expected, new)
+    }
+    fn rdtsc(&mut self) -> u64 {
+        self.shadow.log.clock = true;
+        0
+    }
+    fn tsc_aux(&mut self) -> u32 {
+        self.shadow.log.clock = true;
+        0
+    }
+    fn rdrand(&mut self) -> Option<u64> {
+        self.shadow.log.clock = true;
+        None
+    }
+}
+
+/// Up to 15 bytes of code at `rip` in `space` (fewer before a page the
+/// program cannot execute): how many.
+#[cfg(host_std)]
+pub fn read_code<S: GuestSpace>(space: &S, rip: u64, out: &mut [u8; 15]) -> usize {
+    let mut bus = SpaceBus {
+        space,
+        generation: space.generation(),
+        tlb: [EMPTY; TLB_ENTRIES],
+        lookups: 0,
+        misses: 0,
+    };
+    bus.fetch(rip, out).0
+}
+
+#[cfg(host_std)]
+impl StoreLog {
+    /// After the processor ran the instruction the log is the
+    /// interpreter's shadow of: each logged byte memory does not hold
+    /// now, as (address, the interpreter's byte, memory's), at most
+    /// `out.len()` of them; how many differ.
+    pub fn differing(&self, out: &mut [(u64, u8, u8)]) -> usize {
+        let mut n = 0;
+        for (k, b) in self.bytes.iter().enumerate() {
+            // A later store of the same byte wins.
+            if self.bytes[k + 1..].iter().any(|later| later.host == b.host) {
+                continue;
+            }
+            let mut found = [0u8];
+            read_host(b.host, &mut found);
+            if found[0] != b.value {
+                if let Some(slot) = out.get_mut(n) {
+                    *slot = (b.addr, b.value, found[0]);
+                }
+                n += 1;
+            }
+        }
+        n
+    }
+}
+
 #[cfg(host_std)]
 static TOTALS: Counters = Counters::new();
 

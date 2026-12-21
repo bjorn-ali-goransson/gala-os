@@ -1584,7 +1584,13 @@ are never disassembled.
   unimplemented; TLB misses in L lookups`, T summed over the process's
   threads; a state dump (SIGQUIT) prints the same so far, as
   `x64emu: <image> (at a state dump): ...`, the only report of a
-  program that waits on purpose or hangs.
+  program that waits on purpose or hangs. The processor is the
+  interpreter's oracle for whole programs too: `um --interp-check`
+  (`hosted/check.rs`) runs the program natively, single-stepped, with
+  the interpreter's CPUID profile, and compares each instruction with
+  `x64_interp::shadow_step` of it from the same state (registers, the
+  status flags the SDM defines, x87 and SSE state, every byte stored);
+  `um --interp-cpuid` is the same without the steps.
 - **Limits:** until the deferred frame frees (step 8), a frame another
   thread unmaps and frees during one instruction's access to it can
   still be written (each access checks the generation, the window is

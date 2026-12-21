@@ -2087,6 +2087,32 @@ bytes are enough to find the instruction in the SDM; for gala's own
 binaries `objdump -d` around the offset is allowed, for Microsoft's
 never (CLEAN_ROOM).
 
+When it fails with no gap reported (a wrong value somewhere, a crash or
+a hang the native run does not have), tell the interpreter apart from
+the processor it models first, then find the instruction:
+
+- `um --interp-cpuid <program>` runs the program natively but with the
+  interpreter's CPUID profile (CPUID faulting; the host must support
+  it, `cpuid_fault` in /proc/cpuinfo). If it fails the same way, the
+  cause is a code path the program takes on the profile's processor
+  (SSE2 only, one logical processor), not the interpreter.
+- `um --interp-check <program>` runs it natively, single-stepped, with
+  the interpreter's profile, and compares every instruction with the
+  interpreter's run of it from the same state: the first
+  `[warn ] interp-check: <bytes> at <rip> (<module+offset>) differs
+  ...` line names the instruction and each register, flag or stored
+  byte that differs. The run's last line counts what was compared.
+  Slow: a single-step trap per instruction, which costs what the host
+  makes it cost (26 us under a hypervisor that intercepts single steps,
+  as this project's cloud machines do: about 30,000 instructions a
+  second, so a program the interpreter runs in 40 s takes hours). Run
+  it in the background under `timeout`; a state dump (SIGQUIT) prints
+  the totals so far. Flags the SDM leaves
+  undefined, segment selectors and TZCNT/LZCNT (which the host has and
+  the profile does not) are not compared; another thread changing
+  shared memory between the two runs of an instruction can show as a
+  difference in that memory.
+
 Pitfalls:
 
 - **An instruction that faults must leave no trace**: read and check
