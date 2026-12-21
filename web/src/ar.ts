@@ -1162,8 +1162,8 @@ export const ar: Record<string, string> = {
     "موجّه الأوامر ونافذة الترحيب ومدير المهام ومستكشف الملفات تبدأ من مربعاتها، وWin+E يفتح مستكشف الملفات.",
   "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.":
     "كل شيء يعمل في متصفحك: لا خادم يشغّل شيئًا للصفحة، وقرص gala يعيش في ذاكرة اللسان ويزول حين تغلقه.",
-  "A current Chrome, Edge or Firefox on a computer, with a few hundred megabytes of memory to spare. Tested in Chromium; Firefox and Safari are not checked yet, and phones are not expected to manage.":
-    "إصدار حديث من Chrome أو Edge أو Firefox على حاسوب، مع بضع مئات من الميغابايتات من الذاكرة المتاحة. جُرّبت في Chromium، ولم يُتحقق بعد من Firefox وSafari، ولا يُتوقع أن تقدر عليها الهواتف.",
+  "A current Chrome or Edge on a computer, with a few hundred megabytes of memory to spare. Firefox and Safari are not supported for now, and phones are not expected to manage.":
+    "إصدار حديث من Chrome أو Edge على حاسوب، مع بضع مئات من الميغابايتات من الذاكرة المتاحة. لا يُدعم Firefox وSafari في الوقت الحالي، ولا يُتوقع أن تتمكن الهواتف من تشغيله.",
   "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.":
     "خيوط النواة تتشارك ذاكرة واحدة، ولا تسمح المتصفحات بذلك إلا في صفحة معزولة عن المصادر الأخرى (cross-origin isolated). وعلى الخادم أن يطلب ذلك بترويستين، وGitHub Pages التي تخدم هذا الموقع لا تستطيع إرسالهما. لذلك تثبّت الصفحة عامل خدمة (service worker) صغيرًا يضيفهما إلى ملفات هذه الصفحة وحدها، ثم تُعيد تحميلها مرة واحدة. ولا يشمل إلا هذه الصفحة، لا شيء غيرها على gala-os.com.",
   "In a web browser":

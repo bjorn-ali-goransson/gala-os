@@ -1043,7 +1043,7 @@ export const browser = {
     "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.",
   ],
   needs:
-    "A current Chrome, Edge or Firefox on a computer, with a few hundred megabytes of memory to spare. Tested in Chromium; Firefox and Safari are not checked yet, and phones are not expected to manage.",
+    "A current Chrome or Edge on a computer, with a few hundred megabytes of memory to spare. Firefox and Safari are not supported for now, and phones are not expected to manage.",
   isolation:
     "The kernel's threads share one memory, which browsers allow only on a page that is cross-origin isolated. The server has to ask for that with two headers, and GitHub Pages, which serves this site, cannot send them. So the page installs a small service worker that adds them to this page's own files, and reloads once. It covers this page only, nothing else on gala-os.com.",
   start: "Start gala",
