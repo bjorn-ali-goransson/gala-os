@@ -249,6 +249,11 @@ pub fn set_space(space: super::memory::SharedUserSpace) {
     SPACE.with(|s| *s.borrow_mut() = Some(space));
 }
 
+/// `f` on the thread's address space (`set_space`), if it has one.
+pub fn with_space<R>(f: impl FnOnce(&super::memory::SpaceLock) -> R) -> Option<R> {
+    SPACE.with(|s| s.borrow().as_deref().map(f))
+}
+
 type Gregs = [libc::greg_t; 23];
 
 fn g(gregs: &Gregs, r: i32) -> u64 {
@@ -271,7 +276,12 @@ fn set_regs(gregs: &mut Gregs, r: &UserRegs) {
         set(gregs, reg, r.gprs()[i]);
     }
     set(gregs, REG_RIP, r.ip());
-    let flags = (g(gregs, REG_EFL) & !USER_SETTABLE_FLAGS) | (r.flags() & USER_SETTABLE_FLAGS);
+    let mut flags = (g(gregs, REG_EFL) & !USER_SETTABLE_FLAGS) | (r.flags() & USER_SETTABLE_FLAGS);
+    // `--interp-check`: program code runs single-stepped (Linux drops TF
+    // on the way through a system call).
+    if super::check::on() {
+        flags |= RFLAGS_TF;
+    }
     set(gregs, REG_EFL, flags);
 }
 
@@ -357,11 +367,13 @@ impl crate::arch::x64_interp::Host for Interpreted {
 fn with_context(context: *mut libc::c_void, f: impl FnOnce(&mut libc::ucontext_t)) {
     let uc = context.cast::<libc::ucontext_t>();
     CONTEXT.with(|c| c.set(uc));
+    super::check::handler_started();
     // The handlers run NT-layer code (system calls, exceptions, the
     // user-return hook): injected heap failures apply.
     // SAFETY: the kernel passes the interrupted thread's ucontext, valid
     // until the handler returns.
     super::nt_code(|| f(unsafe { &mut *uc }));
+    super::check::handler_ended();
     CONTEXT.with(|c| c.set(core::ptr::null_mut()));
 }
 
@@ -380,6 +392,11 @@ extern "C" fn on_sigsys(_sig: i32, _info: *mut libc::siginfo_t, context: *mut li
 extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     use libc::*;
     with_context(context, |uc| {
+        // `--interp-check`: a step's trap.
+        if super::check::on() && sig == SIGTRAP && g(&uc.uc_mcontext.gregs, REG_TRAPNO) == 1 {
+            super::check::step(uc, self::GS_BASE.with(Cell::get));
+            return;
+        }
         let gr = &mut uc.uc_mcontext.gregs;
         let rip = g(gr, REG_RIP);
         // SAFETY: si_addr is valid for the fault signals.
@@ -426,6 +443,22 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, context: *mut libc:
         // Simulation: RDTSC/RDTSCP fault (PR_TSC_SIGSEGV) and read the
         // virtual clock, and CPUID faults (CPUID faulting), in program code
         // and in the host's alike.
+        // `--interp-cpuid`: CPUID faults (CPUID faulting) and answers
+        // with the interpreter's profile, in program code and in the
+        // host's alike.
+        if super::interp_profile() && sig == SIGSEGV && g(gr, REG_TRAPNO) == 13 {
+            // SAFETY: as below.
+            let code = unsafe { core::ptr::read_unaligned(rip as *const [u8; 2]) };
+            if code == [0x0f, 0xa2] {
+                let (a, b, c, d) =
+                    crate::arch::x64_interp::cpuid(g(gr, REG_RAX) as u32, g(gr, REG_RCX) as u32);
+                for (reg, value) in [(REG_RAX, a), (REG_RBX, b), (REG_RCX, c), (REG_RDX, d)] {
+                    set(gr, reg, u64::from(value));
+                }
+                set(gr, REG_RIP, rip + 2);
+                return;
+            }
+        }
         if super::sim::on() && sig == SIGSEGV && g(gr, REG_TRAPNO) == 13 {
             // SAFETY: the instruction at rip was just fetched (a #GP, not
             // a page fault), so its bytes are readable.
@@ -509,6 +542,12 @@ extern "C" fn on_enter(_sig: i32, _info: *mut libc::siginfo_t, context: *mut lib
     with_context(context, |uc| {
         if let Some(regs) = ENTER.with(Cell::take) {
             set_regs(&mut uc.uc_mcontext.gregs, &regs);
+            // `--interp-check`: the program runs single-stepped from its
+            // first instruction (set_regs keeps TF from then on).
+            if super::check::on() {
+                let gr = &mut uc.uc_mcontext.gregs;
+                set(gr, libc::REG_EFL, g(gr, libc::REG_EFL) | RFLAGS_TF);
+            }
             // The frame holds this host thread's own x87/SSE/AVX registers
             // (inherited at clone, left by host code): never the program's.
             // As a kernel thread's save area, it starts from the initial
@@ -577,6 +616,7 @@ fn start_state_dumps() {
             if n == 1 {
                 crate::statedump::full_dump();
                 super::report_interp_at_dump();
+                super::check::report();
             } else if n < 0
                 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
             {
@@ -622,6 +662,17 @@ pub fn init_thread(personality: Personality) {
                     std::io::Error::last_os_error()
                 )
             });
+        }
+    }
+    // `--interp-cpuid`: CPUID faults, and `on_fault` answers it with the
+    // interpreter's profile.
+    if !super::interp() && super::interp_profile() {
+        // SAFETY: a plain arch_prctl on this thread.
+        if unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_SET_CPUID, 0) } != 0 {
+            panic!(
+                "--interp-cpuid: no CPUID faulting on this host ({})",
+                std::io::Error::last_os_error()
+            );
         }
     }
     let stack = alloc::vec![0u8; ALT_STACK].leak();
@@ -709,7 +760,9 @@ fn frame_xstate_size(fp: *const u8) -> usize {
 /// The components programs can use under gala-um: the host's XCR0 (Linux
 /// enables XSAVE) as gala would enable it (`xstate::usable`).
 pub fn xstate_enabled() -> u64 {
-    if super::interp() {
+    // The interpreter's profile (`--interp`, `--interp-cpuid`,
+    // `--interp-check`): its processor has no XSAVE.
+    if super::interp_profile() {
         return crate::arch::x64_interp::xstate_enabled();
     }
     static ENABLED: OnceLock<u64> = OnceLock::new();

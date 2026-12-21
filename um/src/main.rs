@@ -2,7 +2,7 @@
 //! gala's NT layer (the kernel library built with `--features hosted`) as
 //! its "kernel". The platform is `kernel::hosted` (docs/GALA_UM.md).
 //!
-//! usage: um [--trace] [--interp] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--module=<directory on C:>/<name>=<host file>]... <program.exe> [arguments]
+//! usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--module=<directory on C:>/<name>=<host file>]... <program.exe> [arguments]
 //!
 //! `--failpoint`, `--failseed`: fault injection while the program runs,
 //! as the kernel's `failpoint=` and `failseed=` (kernel/src/failpoint.rs).
@@ -34,6 +34,10 @@
 //! (ROADMAP WA milestone 2); at exit, `x64emu: <image>: N instructions in
 //! T ms (M/s)`. Not with `--sim`, whose scheduling points are the
 //! processor's signals (a named limit).
+//! `--interp-cpuid`: program code runs on the processor, its CPUID
+//! answered with the interpreter's profile (CPUID faulting).
+//! `--interp-check`: the same, single-stepped, each instruction compared
+//! with the interpreter's run of it (kernel/src/hosted/check.rs).
 //!
 //! `--cpus`: show at most n of the host's processors (um-test: 2, as the
 //! QEMU boot tests).
@@ -47,7 +51,7 @@ use std::process::ExitCode;
 #[global_allocator]
 static ALLOCATOR: kernel::hosted::memory::Allocator = kernel::hosted::memory::Allocator;
 
-const USAGE: &str = "usage: um [--trace] [--interp] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
+const USAGE: &str = "usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
     [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] \
     [--module=<dir>/<name>=<host file>]... <program.exe> [arguments]";
 
@@ -68,6 +72,8 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     let mut modules = Vec::new();
     let mut interp = false;
+    let mut interp_cpuid = false;
+    let mut interp_check = false;
     // The program's directory on C: (`--dir=jdk/bin`; default C:\).
     let mut directory = String::new();
     let mut settings = Settings::default();
@@ -99,6 +105,10 @@ fn main() -> ExitCode {
             replay = Some(path);
         } else if option == "--interp" {
             interp = true;
+        } else if option == "--interp-cpuid" {
+            interp_cpuid = true;
+        } else if option == "--interp-check" {
+            interp_check = true;
         } else if option == "--trace" {
             // Every system call on stderr, as the kernel's `trace` flag.
             kernel::nt::syscalls::set_trace(true);
@@ -168,6 +178,16 @@ fn main() -> ExitCode {
         }
     }
 
+    if interp_cpuid || interp_check {
+        // Both run program code on the processor; the simulation answers
+        // CPUID and single-steps programs itself.
+        if interp || settings.sim.is_some() {
+            eprintln!("um: --interp-cpuid and --interp-check run without --interp and --sim");
+            return ExitCode::from(2);
+        }
+        kernel::hosted::set_interp_cpuid(interp_cpuid);
+        kernel::hosted::set_interp_check(interp_check);
+    }
     if interp {
         if settings.sim.is_some() {
             eprintln!("um: --interp does not run with --sim (not implemented)");
