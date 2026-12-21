@@ -7300,15 +7300,22 @@ Firefox and Safari are not supported for now.
       The scenarios a state dump ends (suspend_test, winshot_test,
       layered_test) pass with the interpreter's report at the dump
       (`x64emu: <exe> (at a state dump):`). Still failing:
-      d3d11_inline_copy_test (under the interpreter only, with one CPU
-      as with two: after "open copy gives ..." either every thread
-      sleeps in its condition variable, or a lavapipe worker reads a
-      NULL resource pointer at vulkan_lvp.dll+0xb33cf, about 640 million
-      instructions in. The interpreter's own error: natively with its
-      CPUID profile, `um --interp-cpuid`, the program passes. Next:
-      `um --interp-check`, which compares each instruction with the
-      processor, names it (hours on a host that intercepts single
-      steps));
+      d3d11_inline_copy_test (too slow for DXVK, not wrong: one
+      submission, lavapipe compiling its shaders with LLVM and drawing,
+      takes longer than DXVK's 5 s GPU-hang watchdog at the
+      interpreter's speed, so DXVK logs `DxvkSubmissionQueue: Timeout
+      occured, GPU likely hung.`, takes the device as lost and releases
+      the command list's resources while lavapipe still runs it: either
+      lavapipe reads a NULL resource at vulkan_lvp.dll+0xb33cf or every
+      thread waits. Natively the same follows from the clock alone,
+      `um --interp-cpuid --clock=rate:100`, and `um --interp-check`
+      found no instruction that differs (95 million compared, on the
+      failing thread and the others, `--interp-check=<n>` and
+      `--interp-check-thread`). DXVK 3.2's
+      `d3d11.reproducibleCommandStream`, which is to lift the watchdog,
+      does not reach this one. What lifts it is speed: the web
+      platform's x64 JIT (6.x) or shaders compiled before the
+      submission);
       wintrust_test and cert_test (over the 60 s deadline even in a
       release build, computing, not waiting: cert_test passes in 81 s,
       1.3 billion instructions); in a debug build only (they pass in a

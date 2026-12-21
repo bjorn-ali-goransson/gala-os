@@ -52,7 +52,8 @@ if the program did. Options:
 | `--record=<file>`, `--replay=<file>` | record/replay |
 | `--interp` | program code runs in the x86-64 interpreter (ARCHITECTURE "The x86-64 interpreter"), not on the processor: no syscall user dispatch, no SIGSEGV for its faults; ends with `x64emu: <image>: N instructions in T ms (M/s); ...` (and a state dump prints `x64emu: <image> (at a state dump): ...`). Not with `--sim` |
 | `--interp-cpuid` | program code runs on the processor, but its CPUID (CPUID faulting, Intel hosts with `cpuid_fault`) and the NT layer's processor features answer with the interpreter's profile: tells an interpreter bug from a path the program takes on the profile's processor (WORKFLOW "The x86-64 interpreter") |
-| `--interp-check` | `--interp-cpuid`, single-stepped, each instruction compared with the interpreter's run of it (`interp-check: ... differs ...` lines, a total at the end; `hosted/check.rs`). Slow: a signal per instruction |
+| `--interp-check` | `--interp-cpuid`, single-stepped, each instruction compared with the interpreter's run of it (`interp-check: ... differs ...` lines, a total at the end; `hosted/check.rs`). Slow: a signal per instruction. `--interp-check=<n>`: the steps start after the program's nth system call (all threads counted) |
+| `--interp-check-thread=<tid>` | `--interp-check`, stepping only the NT thread `tid` (as `--trace` numbers it); the others run at the processor's speed |
 
 `cargo xtask um-test` builds `um/` and runs every scenario that
 `runs_in_um` (below) under a deadline of xtask's own (30 s,
