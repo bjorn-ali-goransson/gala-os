@@ -5,6 +5,7 @@ pub mod frame;
 pub mod heap;
 pub mod memmap;
 pub mod paging;
+pub mod reach;
 pub mod swap;
 pub mod vmap;
 

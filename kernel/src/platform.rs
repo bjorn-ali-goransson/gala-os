@@ -185,7 +185,9 @@ impl UserMemory for Kernel {
         paging::UserSpace::frame_with(data)
     }
     fn free_frame(frame: Frame) {
-        let _ = mm::free_frame(frame);
+        // A section's page, which views mapped: an interpreted thread may
+        // still be inside an access to it (`mm::reach`).
+        crate::mm::reach::free_user_frame(frame);
     }
     fn frame_of_heap_page(addr: usize) -> Frame {
         // Heap pages live in the HHDM: the physical address is the offset.

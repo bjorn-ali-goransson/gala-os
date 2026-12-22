@@ -16,10 +16,12 @@
 //! host platforms keep it in `FX` (`xsave`/`xrstor`/`set_mxcsr`); the
 //! aarch64 kernel in the thread's own FP/SIMD registers.
 //!
-//! Limit until the deferred frame frees (WA milestone 2 step 8): a
-//! translation is checked against the space's generation at every access,
-//! but a frame another thread unmaps and frees during one instruction's
-//! access to it can still be written.
+//! A translation is checked against the space's generation at every
+//! access, so an access that checked it just before another thread
+//! unmapped the page still lands in the frame: every call of the
+//! interpreter is bracketed by `mm::reach::enter` and `leave`, and a
+//! frame a user space unmapped is freed only once no thread that was
+//! inside then still is (`mm::reach`, the deferred frame frees).
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
@@ -888,7 +890,10 @@ pub fn shadow_step<S: GuestSpace>(space: &S, cpu: &mut Cpu, log: &mut StoreLog) 
         lookups: 0,
         misses: 0,
     };
-    x64emu::run(cpu, &mut Lockstep { shadow: ShadowBus { bus: &mut bus, log } }, 1)
+    let parity = crate::mm::reach::enter();
+    let exit = x64emu::run(cpu, &mut Lockstep { shadow: ShadowBus { bus: &mut bus, log } }, 1);
+    crate::mm::reach::leave(parity);
+    exit
 }
 
 /// The shadow bus of a lockstep check: what reads a value that moves
@@ -945,7 +950,10 @@ pub fn read_code<S: GuestSpace>(space: &S, rip: u64, out: &mut [u8; 15]) -> usiz
         lookups: 0,
         misses: 0,
     };
-    bus.fetch(rip, out).0
+    let parity = crate::mm::reach::enter();
+    let n = bus.fetch(rip, out).0;
+    crate::mm::reach::leave(parity);
+    n
 }
 
 #[cfg(host_std)]
@@ -988,6 +996,16 @@ pub fn account_run(work: &Work) {
 #[cfg(host_std)]
 pub fn report(image: &str) {
     TOTALS.report(image);
+    // The frees that waited for interpreted threads (`mm::reach`): frames
+    // still waiting at the end, or many kept, would name a thread counted
+    // inside that never left.
+    let (deferred, held, kept) = crate::mm::reach::stats();
+    if deferred | kept != 0 {
+        crate::info!(
+            "x64emu: {image}: {deferred} frame frees deferred until no interpreted thread could \
+             reach the frame ({held} still waiting, {kept} kept for want of memory)"
+        );
+    }
 }
 
 // ---- memory -----------------------------------------------------------
@@ -1100,8 +1118,9 @@ fn read_host(at: usize, buf: &mut [u8]) {
     let aligned = at.is_multiple_of(buf.len());
     // SAFETY: `at..at + buf.len()` lies in one frame of the HHDM that the
     // space maps for the program (`translate`); frames are never unmapped
-    // from the HHDM. Other threads access it only atomically or byte-wise,
-    // as here (the module's limit names a frame freed meanwhile).
+    // from the HHDM, and one unmapped meanwhile is not freed while this
+    // thread is inside the interpreter (`mm::reach`). Other threads access
+    // it only atomically or byte-wise, as here.
     unsafe {
         match buf.len() {
             8 if aligned => buf.copy_from_slice(
@@ -1149,11 +1168,89 @@ fn write_host(at: usize, data: &[u8]) {
     }
 }
 
-/// What makes a 16-byte or split compare-and-exchange atomic: one of a
-/// few locks chosen by address. Such an access is atomic against the
-/// other locked accesses to the same address (CMPXCHG16B against
-/// CMPXCHG16B), not against plain stores (a named limit).
+/// What makes a split compare-and-exchange (one not naturally aligned,
+/// or across two pages) atomic, and a 16-byte one where the host has no
+/// 16-byte compare-and-exchange (`cas16`: WebAssembly): one of a few
+/// locks chosen by address. Such an access is atomic against the other
+/// accesses under the same lock (CMPXCHG16B against CMPXCHG16B), not
+/// against the host's own atomic accesses to the same bytes (an aligned
+/// LOCK XADD on half of them) nor against plain stores: a named limit.
 static STRIPES: [crate::sync::IrqMutex<()>; 16] = [const { crate::sync::IrqMutex::new(()) }; 16];
+
+/// CMPXCHG16B at host address `at` (16-byte aligned, in one frame the
+/// program may write) by the host processor's own 16-byte
+/// compare-and-exchange: atomic against every other access to those
+/// bytes, as the SDM makes a LOCKed instruction (another thread's LOCK
+/// XADD on one half, a plain store into it: `user/cas16_test`). The bytes
+/// found there. None where the host has no such instruction
+/// (WebAssembly, whose atomics stop at 8 bytes): the caller's
+/// `STRIPES` then.
+#[allow(unreachable_code, unused_variables)]
+fn cas16(at: usize, expected: u128, new: u128) -> Option<u128> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (lo, hi): (u64, u64);
+        // SAFETY: `at` is 16-byte aligned inside one frame of the HHDM that
+        // the space maps writable for the program (`translate`), and frames
+        // are never unmapped from the HHDM. CMPXCHG16B is on every
+        // processor gala-um runs programs on: Windows 11 requires it, and
+        // gala-um runs the same programs' own CMPXCHG16B natively. rbx is
+        // LLVM's: the new low half is swapped in around the instruction.
+        // rdx:rax is what was found either way (unchanged when it was
+        // equal and the store was made).
+        unsafe {
+            core::arch::asm!(
+                "xchg {b}, rbx",
+                "lock cmpxchg16b xmmword ptr [{p}]",
+                "xchg {b}, rbx",
+                p = in(reg) at,
+                b = inout(reg) new as u64 => _,
+                in("rcx") (new >> 64) as u64,
+                inout("rax") expected as u64 => lo,
+                inout("rdx") (expected >> 64) as u64 => hi,
+                options(nostack),
+            );
+        }
+        return Some((u128::from(hi) << 64) | u128::from(lo));
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (lo, hi): (u64, u64);
+        // SAFETY: as above (the kernel's HHDM, normal memory). LDAXP/STLXP
+        // to the same 16 bytes until the store-exclusive succeeds: a
+        // successful pair is single-copy atomic, and any other write to
+        // the bytes in between (a translated LDADDAL, a plain STR) fails
+        // the STLXP. When the values differ, the bytes read are written
+        // back the same way, which is what proves the read was not torn.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "ldaxp {lo}, {hi}, [{p}]",
+                "cmp {lo}, {elo}",
+                "ccmp {hi}, {ehi}, #0, eq",
+                "b.ne 3f",
+                "stlxp {st:w}, {nlo}, {nhi}, [{p}]",
+                "cbnz {st:w}, 2b",
+                "b 4f",
+                "3:",
+                "stlxp {st:w}, {lo}, {hi}, [{p}]",
+                "cbnz {st:w}, 2b",
+                "4:",
+                p = in(reg) at,
+                elo = in(reg) expected as u64,
+                ehi = in(reg) (expected >> 64) as u64,
+                nlo = in(reg) new as u64,
+                nhi = in(reg) (new >> 64) as u64,
+                lo = out(reg) lo,
+                hi = out(reg) hi,
+                st = out(reg) _,
+                options(nostack),
+            );
+        }
+        return Some((u128::from(hi) << 64) | u128::from(lo));
+    }
+    None
+}
 
 impl<S: GuestSpace> Bus for SpaceBus<'_, S> {
     fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
@@ -1263,6 +1360,12 @@ impl<S: GuestSpace> Bus for SpaceBus<'_, S> {
             };
             return Ok(u128::from(found));
         }
+        if m == 0
+            && len == 16
+            && let Some(found) = cas16(a, expected, new)
+        {
+            return Ok(found);
+        }
         let _stripe = STRIPES[(addr / 16) as usize % STRIPES.len()].lock();
         let mut old = [0u8; 16];
         read_host(a, &mut old[..n]);
@@ -1353,6 +1456,9 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
         let started = crate::nt::platform::monotonic_ns();
         let mut jit = JitWork::default();
         let mode = cpu.cs;
+        // Inside the interpreter from here to its exit: no frame this
+        // thread may still be accessing is freed meanwhile (`mm::reach`).
+        let parity = crate::mm::reach::enter();
         let translated = if cpu.compat() && !space.translates_compat() {
             None
         } else {
@@ -1365,6 +1471,7 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
             Some(exit) => exit,
             None => x64emu::run(&mut cpu, &mut bus, H::BUDGET),
         };
+        crate::mm::reach::leave(parity);
         let s = cpu.stats;
         H::account(&Work {
             retired: s.retired - counted.retired,

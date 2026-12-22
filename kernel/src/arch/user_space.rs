@@ -104,8 +104,12 @@ impl Drop for SpaceGuard<'_> {
             // whose entries were not invalidated (see `flush_user_space`).
             crate::arch::smp::flush_user_space(root, changed_on);
         }
+        // The x86-64 interpreter (the aarch64 kernel's x64 processes)
+        // reaches frames through its own translations, which no TLB
+        // shootdown reaches: one of its threads may be inside an access
+        // to a frame unmapped here (`mm::reach`).
         for frame in frames {
-            let _ = crate::mm::free_frame(frame);
+            crate::mm::reach::free_user_frame(frame);
         }
     }
 }

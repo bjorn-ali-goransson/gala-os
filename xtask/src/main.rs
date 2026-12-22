@@ -4121,6 +4121,7 @@ const USER_PROGRAMS: &[&str] = &[
     "smc_test",
     "chain_test",
     "tso_test",
+    "cas16_test",
     "sysinfo_test",
     "threadinfo_test",
     "threadinput_test",
@@ -7912,6 +7913,7 @@ const ARM64_X64_TWINS: &[&str] = &[
     "smc_test",
     "chain_test",
     "tso_test",
+    "cas16_test",
     "smp_test",
     "vm_test",
     "isa_test",
@@ -8080,8 +8082,8 @@ const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test", "win32_misc_test", "xmodify_te
 /// The x64 twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
 /// blocks unchained, each run by the interpreter on a shadow first and
 /// compared, expecting the comparison's line with no divergence
-/// (ARCHITECTURE "The x64 JIT on ARM64"). Not here: xmodify_test and
-/// tso_test (their threads leave nothing to compare: another thread
+/// (ARCHITECTURE "The x64 JIT on ARM64"). Not here: xmodify_test,
+/// tso_test and cas16_test (their threads leave nothing to compare: another thread
 /// could change memory between the two runs) and chain_test (5M instructions, each block
 /// interpreted beside its translation: past the scenario's 120 s).
 /// Also not here: kernel32_test, pipe_test, actctx_test, msvcrt_test,
@@ -16493,6 +16495,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["tso_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // LOCK CMPXCHG16B atomic against LOCKed accesses of other widths
+        // and plain stores to its 16 bytes (user/cas16_test).
+        name: "cas16_test",
+        cmdline: "qemu_exit run=cas16_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["cas16_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         name: "args_test",
         // `args=` is percent-encoded: %20 space, %22 quote, %25 percent.
         cmdline: "qemu_exit run=args_test.exe args=alpha%20%22beta%20gamma%22",
@@ -20795,9 +20805,10 @@ fn um_test(release: bool, filter: Option<&str>) -> Result {
 /// tries others; `um-test --interp _` tries those with an underscore in
 /// their name). Programs that
 /// pass but take seconds each interpreted in a debug build (the
-/// threading and windowing tests, kernel32_test, cab_probe, the go_*
-/// programs but go_hello, gdi32, user32, controls, richedit, d2d1,
-/// dwrite, oleaut32, msxml, uisettings, ...) are left to that, all but
+/// threading and windowing tests, kernel32_sync_test and threadpool_test
+/// among them, cab_probe, the go_* programs but go_hello, gdi32, user32,
+/// controls, richedit, d2d1, dwrite, oleaut32, msxml, uisettings, ...)
+/// are left to that, all but
 /// the tier-1 fpu_test and a few that cover SSE floating point
 /// (com, gdiplus, msvcrt, pdh, ucrt, windowscodecs, go_hello), to keep
 /// the gate's cost to about a minute. comctl32_test passes in a release
@@ -20805,7 +20816,12 @@ fn um_test(release: bool, filter: Option<&str>) -> Result {
 /// interpreter). The scenarios a state dump ends (suspend_test,
 /// winshot_test, layered_test) pass with the dump's report
 /// (`INTERP_DUMP_SECS`) but take its 15 s each, so they too are left to
-/// `um-test --interp`.
+/// `um-test --interp`. The memory and SMP programs that pass but cost
+/// seconds in a debug build are left to it too (ROADMAP WA milestone 2,
+/// steps 6 and 7): vmcycle_test and xmodify_test (13 s each),
+/// safepoint_test (5.5 s) and shootdown_test (its 20 s time limit);
+/// smpcow_test passes in a release build only (42 s; over the deadline
+/// in a debug build).
 const INTERP_PROGRAMS: &[&str] = &[
     "hello",
     "crash",
@@ -20818,15 +20834,18 @@ const INTERP_PROGRAMS: &[&str] = &[
     "args_test",
     "async_test",
     "caps_test",
+    "cas16_test",
     "chain_test",
     "clusapi_test",
     "com_test",
     "combase_test",
+    "commit_test",
     "comdlg32_test",
     "console_test",
     "context_test",
     "cow_test",
     "cxx_throw",
+    "cxx_eh_test",
     "d3dkmt_test",
     "dbghelp_test",
     "dir_test",
@@ -20841,10 +20860,12 @@ const INTERP_PROGRAMS: &[&str] = &[
     "filemap_test",
     "fpu_test",
     "gdiplus_test",
+    "getprocaddress_test",
     "go_hello",
     "gpu_stub_test",
     "guard_test",
     "hardlink_test",
+    "heap_test",
     "iat_ret_test",
     "iat_unwind_test",
     "image_test",
@@ -20862,11 +20883,13 @@ const INTERP_PROGRAMS: &[&str] = &[
     "kernel32_env_test",
     "kernel32_file_test",
     "kernel32_locale_test",
+    "kernel32_misc_test",
     "kernel32_pool_test",
     "kernel32_py_test",
     "kernel32_sys_test",
     "kernel32_system_test",
     "kernel32_thread_test",
+    "kernel32_test",
     "keyed_event_test",
     "kuser_test",
     "ledger_test",
@@ -20912,6 +20935,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "timer_test",
     "tls_test",
     "token_test",
+    "tso_test",
     "ucrt_test",
     "udp_test",
     "unimplemented_test",

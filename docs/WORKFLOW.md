@@ -2071,7 +2071,7 @@ milestone 2). Its checks, all in `cargo xtask test`:
 - `cargo xtask um-test --interp [filter]`: gala-um scenarios with
   `um --interp` (the filter as `boot-test`'s: a substring, `name$`, or
   a comma list; `_` tries nearly all). Without a filter it runs the
-  ratchet `INTERP_PROGRAMS` (about 100 s in a debug build): a program
+  ratchet `INTERP_PROGRAMS` (about a minute in a debug build): a program
   that passes is added there in the same commit as what made it pass;
   one that takes seconds interpreted is left out, named in the list's
   comment. A scenario its state dump ends (suspend_test, winshot_test,
@@ -2137,6 +2137,15 @@ Pitfalls:
   faulting form.
 - **Clean room**: the SDM, the APM and the processor's observed
   behaviour only; no other emulator's source.
+- **A frame user code may have mapped is freed through
+  `mm::reach::free_user_frame`**, never `mm::free_frame` directly,
+  after the unmap moved the space's generation: an interpreted thread
+  may still be inside an access to it (ARCHITECTURE "Deferred frame
+  frees"). A new interpreter entry (a call of `x64emu::run` or a read
+  of guest memory through `SpaceBus` outside `x64_interp::run`) is
+  bracketed by `mm::reach::enter` and `leave`. A run whose `x64emu:`
+  report shows frames still waiting at its end has a thread counted
+  inside that never left.
 
 ### The x64 JIT
 
@@ -2209,7 +2218,12 @@ Pitfalls:
   the others the forbidden outcomes. `cargo test -p x64jit --test diff
   locked_forms` checks each LOCKed form against the interpreter on the
   host. The probe's line says what the processor gave the JIT (`LSE`,
-  `loads LDAPR` or `LDAR`).
+  `loads LDAPR` or `LDAR`). `cas16_test` (x86-64, gala-um, `--interp`,
+  both twins) checks CMPXCHG16B against LOCKed accesses of other widths
+  and plain stores to its bytes; each `FAILED` line names the sum or the
+  count that lost updates. It is not a `wasm_` scenario: the web
+  platform's CMPXCHG16B holds a striped lock (ARCHITECTURE "The x86-64
+  interpreter", limits).
 
 Pitfalls:
 
