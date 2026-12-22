@@ -7243,7 +7243,7 @@ gala-os.com/try/), 2 and 4 under way (the interpreter
 crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
 their oracles; gala-um's `--interp` ratchet holds 161 programs
 in a debug build, 38 of them Linux ones; the web platform
-runs programs: `wasm_hello` and 113 of gala-um's programs in Node, a
+runs programs: `wasm_hello` and 115 of gala-um's programs in Node, a
 third execution of the suite in CI's `wasm` job, and 71 Linux programs
 (`wasm_lx_*`, forks included); sockets over a loopback-only TCP stack,
 as gala-um's; threads start on a
@@ -7470,8 +7470,15 @@ Firefox and Safari are not supported for now.
    - Speed (milestone 6's): File Explorer is idle after about 1.9 s
      with the translator (12 s interpreted; 99.5 % of its start
      translated, the rest SYSCALL), the console host's first
-     paint after 2 s (8.8 s); Task Manager's one-second refresh is the
-     next to measure.
+     paint after 2 s (8.8 s). Task Manager (`wasm_taskmgr`, its
+     `tasks: ... listed the processes` line) is idle after 0.8 s and
+     refreshes every 1006 ms, its threads running 166 ms a second (178
+     with a Worker per thread, 642 interpreted); it was 2.4 s and 1160
+     ms a second, the refresh overrunning its timer, which gdi32's
+     fills had cost pixel by pixel (PatBlt reading each pixel back for a
+     ROP that does not read it) and its text realizing the font at every
+     call. Of the 166 ms, a paint's text is about 110 (Selawik's advances
+     parse the face per character, glyphs blend pixel by pixel).
    - Done in gala-um: Linux programs through the interpreter (`um
      --interp` with an ELF; a thread's SYSCALL goes to `lx::dispatch`,
      its FS and GS from the platform after each call,
@@ -7675,13 +7682,24 @@ Firefox and Safari are not supported for now.
          preemption lets them meet) at `cpus=2` and `cpus=1`, the
          thread, APC, wait, smpsched and kernel32 thread programs at
          `cpus=1`, every wasm scenario in the new mode and 14 in the
-         fallback (`wasm_thread_` twins). Open: a parked thread's
-         deadline is seen within the tick's millisecond (an
-         `Atomics.waitAsync` per deadline on the processor's Worker
-         would see it at once); a thread bound to a busy processor
-         waits while another is free until its next boundary; the
-         Firefox and Safari pages run the fallback until they ship
-         JSPI.
+         fallback (`wasm_thread_` twins). Done: a parked thread's
+         deadline and word are watched by its processor's Worker (a
+         timer to the earliest deadline, the words' `waitAsync`s, the
+         last 1.5 ms in a blocking `Atomics.wait`) and by the
+         processor's holder at each of its points (`cpus::due_on`), no
+         longer by the tick: `wake_test` at `cpus=2` measured timed
+         wakes past their deadline by 840-857 µs on average (a tail to
+         5 ms) and now by 250-300 µs (180-200 µs with a Worker per
+         thread, which waits to the nanosecond instead of whole
+         milliseconds). Done: a thread bound to a busy processor while
+         another is free no longer waits for the holder's quantum: the
+         holder, whose mask allows the free one, is poked to its next
+         user-mode boundary and moves there (`Moved::Displaced`);
+         `wake_test`'s wake-to-run went from a median of 9.9 ms (the
+         quantum) to 0.13-0.67 ms. Its bound is the holder's next
+         boundary: a holder inside a long system call keeps its
+         processor until it returns. Open: the Firefox and Safari
+         pages run the fallback until they ship JSPI.
       gala's system DLLs built native and called from emulated code
       (as first written here) is not part of this step: it is XT step
       3's boundary (b) on the web, with the guest's memory not the

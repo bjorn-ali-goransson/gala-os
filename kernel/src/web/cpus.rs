@@ -20,8 +20,9 @@
 //!   quantum, an affinity that excludes it) keeps its interpreter state,
 //!   its stack ends (`gala_thread_move`), and whichever processor takes
 //!   it next restarts it on its Worker (`gala_thread_resume`). A waiting
-//!   thread is parked (`park`): a wake, its deadline or its word (the tick
-//!   thread's look, `watch_parked`) gives it its processor back. Helper
+//!   thread is parked (`park`): a wake, its deadline or its word (its
+//!   Worker's look while the processor is free, else its holder's at a
+//!   point: `due_on`) gives it its processor back. Helper
 //!   threads keep Workers of their own.
 //! - **one per thread** (`thread`, the fallback without JSPI): each thread
 //!   has its Worker; one waiting for a processor blocks there, on its own
@@ -90,6 +91,10 @@ pub struct PerThread {
     warned: AtomicBool,
     /// When it was last given a processor (a handoff's latency).
     granted_ns: AtomicU64,
+    /// The time it held processors before the current one (its CPU time:
+    /// `held_ns`), and since when it holds that one.
+    held: AtomicU64,
+    held_since: AtomicU64,
     /// Workers as CPUs: the processor whose Worker has its stack (NONE:
     /// none yet); it is parked (off its processor until `claim`); the
     /// processors whose Workers it ran on; the interpreter state a move
@@ -114,6 +119,8 @@ impl PerThread {
             granted: Condvar::new(),
             warned: AtomicBool::new(false),
             granted_ns: AtomicU64::new(0),
+            held: AtomicU64::new(0),
+            held_since: AtomicU64::new(0),
             on: AtomicU32::new(NONE),
             parked: AtomicBool::new(false),
             ran_on: AtomicU64::new(0),
@@ -164,11 +171,13 @@ static RUN: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
 /// fresh threads it started, suspended stacks it resumed, moved threads
 /// it restarted, stacks suspended on it, stacks that ended on it at a
 /// boundary for their thread to move (to whichever processor takes it
-/// next: this one again, or another's Worker).
+/// next: this one again, or another's Worker), parked stacks it resumed
+/// for their watch while the processor was free (a deadline, a word).
 struct WorkerCounts {
     threads: AtomicU32,
     starts: AtomicU64,
     resumes: AtomicU64,
+    watched: AtomicU64,
     restarts: AtomicU64,
     suspends: AtomicU64,
     moves: AtomicU64,
@@ -179,6 +188,7 @@ static WORKER: [WorkerCounts; MAX] = [const {
         threads: AtomicU32::new(0),
         starts: AtomicU64::new(0),
         resumes: AtomicU64::new(0),
+        watched: AtomicU64::new(0),
         restarts: AtomicU64::new(0),
         suspends: AtomicU64::new(0),
         moves: AtomicU64::new(0),
@@ -192,6 +202,46 @@ static WORKER: [WorkerCounts; MAX] = [const {
 /// Moved threads restarted on another processor's Worker than the one
 /// their stack ended on (Workers as CPUs).
 static CROSSED: AtomicU64 = AtomicU64::new(0);
+
+/// Timed wakes of program threads (a wait's deadline, a sleep's end):
+/// how long after it each ran again holding its processor (`timed_wake`),
+/// counted by how late: under 0.1, 0.25, 0.5, 1 and 2 ms, and more.
+static TIMED: AtomicU64 = AtomicU64::new(0);
+static TIMED_NS: AtomicU64 = AtomicU64::new(0);
+static TIMED_MAX: AtomicU64 = AtomicU64::new(0);
+const LATE_US: [u64; 5] = [100, 250, 500, 1000, 2000];
+static TIMED_BY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A program thread whose wait timed out (or whose sleep ended) runs
+/// again holding its processor: `deadline_ns` (the page's clock) was
+/// when it was due.
+pub fn timed_wake(deadline_ns: u64) {
+    let late = threads::raw_ns().saturating_sub(deadline_ns);
+    TIMED.fetch_add(1, Relaxed);
+    TIMED_NS.fetch_add(late, Relaxed);
+    TIMED_MAX.fetch_max(late, Relaxed);
+    let i = LATE_US.iter().position(|&us| late < us * 1000).unwrap_or(LATE_US.len());
+    TIMED_BY[i].fetch_add(1, Relaxed);
+}
+
+/// `T timed wakes, past their deadline by mean M us, longest L us (under
+/// 0.1 ms a, ...)`.
+fn timed_report() -> String {
+    let n = TIMED.load(Relaxed);
+    let by = |i: usize| TIMED_BY[i].load(Relaxed);
+    alloc::format!(
+        "{n} timed wakes, past their deadline by mean {:.1} us, longest {:.1} us (under 0.1 ms \
+         {}, under 0.25 ms {}, under 0.5 ms {}, under 1 ms {}, under 2 ms {}, more {})",
+        TIMED_NS.load(Relaxed).checked_div(n).unwrap_or(0) as f64 / 1e3,
+        TIMED_MAX.load(Relaxed) as f64 / 1e3,
+        by(0),
+        by(1),
+        by(2),
+        by(3),
+        by(4),
+        by(5),
+    )
+}
 
 static HANDOFFS: AtomicU64 = AtomicU64::new(0);
 static HANDOFF_NS: AtomicU64 = AtomicU64::new(0);
@@ -255,6 +305,7 @@ pub fn here() -> Option<u32> {
 
 /// The boot makes `n` processors.
 pub fn init(n: u32) {
+    MADE_NS.store(threads::raw_ns(), Relaxed);
     if PROCS.set(Mutex::new(Processors::new(n))).is_err() {
         crate::warn!("web: processors made twice; the first {} stay", count());
     }
@@ -298,12 +349,79 @@ fn publish(cpu: u32, tid: u32) {
     js::notify(word);
 }
 
+/// After a step of the processors (under PROCS): the queue's length for
+/// `point`'s look without the lock, and the holders a point at a
+/// user-mode boundary would move to a free processor for a queued thread
+/// that cannot take it (`Processors::displaceable`) are made to reach one
+/// soon: their translated code leaves at its next block, their
+/// interpreter at its budget's end.
+fn settled(procs: &Processors) {
+    WAITING.store(procs.queue_len() as u32, Relaxed);
+    if procs.queue_len() == 0 {
+        return;
+    }
+    for t in procs.displaceable() {
+        threads::poke(ThreadId::from_raw(t as usize));
+    }
+}
+
+/// Each processor's busy time before its current holder's turn (its
+/// holders' time on it: `load`), and when the processors were made.
+static BUSY: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
+static MADE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Thread `t` now holds processor `cpu` (under PROCS).
+fn hold(t: &PerThread, cpu: u32, now: u64) {
+    t.cpu.store(cpu, Relaxed);
+    t.held_since.store(now, Relaxed);
+}
+
+/// Thread `t` gives processor `cpu` up (under PROCS): its turn goes to
+/// its CPU time and to the processor's busy time.
+fn unhold(t: &PerThread, cpu: u32, now: u64) {
+    t.cpu.store(NONE, Relaxed);
+    let turn = now.saturating_sub(t.held_since.load(Relaxed));
+    t.held.fetch_add(turn, Relaxed);
+    if let Some(b) = BUSY.get(cpu as usize) {
+        b.fetch_add(turn, Relaxed);
+    }
+}
+
+/// Thread `id`'s CPU time: the time it held processors, its current turn
+/// included (Task Manager's CPU time on the web).
+pub fn held_ns(id: ThreadId) -> u64 {
+    threads::with_cpu(id, |t| {
+        let turn = match t.cpu.load(Relaxed) {
+            NONE => 0,
+            _ => threads::raw_ns().saturating_sub(t.held_since.load(Relaxed)),
+        };
+        t.held.load(Relaxed) + turn
+    })
+    .unwrap_or(0)
+}
+
+/// Processor `cpu`'s (busy, idle) nanoseconds since the processors were
+/// made: its holders' time on it, the current turn included.
+pub fn load(cpu: usize) -> Option<(u64, u64)> {
+    let p = PROCS.get()?;
+    let procs = lock(p);
+    let now = threads::raw_ns();
+    let r = procs.running(u32::try_from(cpu).ok()?);
+    let busy = BUSY.get(cpu)?.load(Relaxed)
+        + r.map_or(0, |r| {
+            let id = ThreadId::from_raw(r.tid as usize);
+            threads::with_cpu(id, |t| now.saturating_sub(t.held_since.load(Relaxed))).unwrap_or(0)
+        });
+    let all = now.saturating_sub(MADE_NS.load(Relaxed));
+    Some((busy.min(all), all.saturating_sub(busy)))
+}
+
 /// Gives `g`'s thread its processor (under PROCS).
 fn deliver(g: Option<Grant>) {
     let Some(g) = g else { return };
     threads::with_cpu(ThreadId::from_raw(g.tid as usize), |t| {
         let now = threads::raw_ns();
-        t.cpu.store(g.cpu, Relaxed);
+        hold(t, g.cpu, now);
         t.switches.fetch_add(1, Relaxed);
         t.point_ns.store(now, Relaxed);
         t.granted_ns.store(now, Relaxed);
@@ -346,16 +464,29 @@ fn wait_for_grant(t: &PerThread) {
 /// park's claim and then a grant); its Worker runs the next thread
 /// meanwhile. Returns holding that processor again.
 fn suspend(t: &PerThread) {
+    suspend_watching(t, None);
+}
+
+/// `suspend`, for a parked thread with a watch (`park`): true when its
+/// Worker resumed it for the watch (its deadline came or its word changed
+/// while its processor was free), holding no processor; false when its
+/// processor's grant resumed it.
+fn suspend_watching(t: &PerThread, watch: Option<&Watch>) -> bool {
     let w = WORKER.get(HERE.with(Cell::get) as usize);
     if let Some(w) = w {
         w.suspends.fetch_add(1, Relaxed);
     }
-    js::cpu_switch();
+    let (due, word, expected) = watch
+        .map_or((None, 0, 0), |w| ((w.due_ns != u64::MAX).then_some(w.due_ns), w.word, w.expected));
+    let fired = js::cpu_switch(due, word, expected);
     if let Some(w) = w {
-        w.resumes.fetch_add(1, Relaxed);
+        if fired { &w.watched } else { &w.resumes }.fetch_add(1, Relaxed);
     }
-    handoff(t);
+    if !fired {
+        handoff(t);
+    }
     t.point_ns.store(threads::raw_ns(), Relaxed);
+    fired
 }
 
 /// The processor `t` may take while its stack lives: with Workers as
@@ -380,9 +511,9 @@ fn acquire(me: ThreadId, t: &PerThread) {
         bound(t),
         now,
     );
-    WAITING.store(procs.queue_len() as u32, Relaxed);
+    settled(&procs);
     if let Acquired::Now(cpu) = got {
-        t.cpu.store(cpu, Relaxed);
+        hold(t, cpu, now);
         t.switches.fetch_add(1, Relaxed);
         t.point_ns.store(now, Relaxed);
         publish(cpu, tid(me));
@@ -419,7 +550,7 @@ pub fn admit(id: ThreadId) {
         if let Acquired::Now(cpu) = procs.acquire(tid(id), t.affinity.load(Relaxed), None, now) {
             deliver(Some(Grant { tid: tid(id), cpu, waited: 0 }));
         }
-        WAITING.store(procs.queue_len() as u32, Relaxed);
+        settled(&procs);
     });
 }
 
@@ -482,10 +613,11 @@ pub fn leave() -> bool {
         }
         let Some(p) = PROCS.get() else { return false };
         let mut procs = lock(p);
-        t.cpu.store(NONE, Relaxed);
+        let now = threads::raw_ns();
+        unhold(t, cpu, now);
         t.last.store(cpu, Relaxed);
-        let next = procs.release(cpu, threads::raw_ns());
-        WAITING.store(procs.queue_len() as u32, Relaxed);
+        let next = procs.release(cpu, now);
+        settled(&procs);
         handed(cpu, next);
         true
     })
@@ -536,6 +668,8 @@ fn point_in(me: ThreadId, t: &PerThread, yielding: bool, bind: bool) -> Option<A
     }
     let now = threads::raw_ns();
     t.point_ns.store(now, Relaxed);
+    // Threads parked on this processor's Worker whose watch is due want it.
+    due_on(cpu, now);
     let resched = t.resched.load(Relaxed);
     if (!resched || bind) && WAITING.load(Relaxed) == 0 {
         return None;
@@ -553,13 +687,13 @@ fn point_in(me: ThreadId, t: &PerThread, yielding: bool, bind: bool) -> Option<A
     else {
         return None;
     };
-    WAITING.store(procs.queue_len() as u32, Relaxed);
+    settled(&procs);
     t.last.store(cpu, Relaxed);
-    t.cpu.store(NONE, Relaxed);
+    unhold(t, cpu, now);
     *t.grant.lock().unwrap_or_else(|e| e.into_inner()) = None;
     handed(cpu, next);
     if let Acquired::Now(c) = got {
-        t.cpu.store(c, Relaxed);
+        hold(t, c, now);
         t.switches.fetch_add(1, Relaxed);
         t.granted_ns.store(now, Relaxed);
         publish(c, tid(me));
@@ -626,19 +760,20 @@ pub fn exit_thread() {
         }
         let Some(p) = PROCS.get() else { return };
         let mut procs = lock(p);
-        match t.cpu.swap(NONE, Relaxed) {
+        match t.cpu.load(Relaxed) {
             NONE => procs.forget(tid(me)),
             cpu => {
-                let next = procs.release(cpu, threads::raw_ns());
+                let now = threads::raw_ns();
+                unhold(t, cpu, now);
+                let next = procs.release(cpu, now);
                 handed(cpu, next);
             }
         }
-        WAITING.store(procs.queue_len() as u32, Relaxed);
+        settled(&procs);
     });
 }
 
-/// Workers as CPUs: what a parked thread waits for besides a wake (the
-/// tick thread's look, `watch_parked`).
+/// Workers as CPUs: what a parked thread waits for besides a wake.
 #[derive(Clone, Copy, Debug)]
 pub enum Until {
     /// Nothing else.
@@ -652,22 +787,131 @@ pub enum Until {
     Word { addr: usize, expected: u32, until_ns: u64 },
 }
 
+/// A parked thread's watch: when it is due on the page's clock (u64::MAX:
+/// never), and the word it waits on (0: none) with the value it holds
+/// meanwhile.
+#[derive(Clone, Copy)]
 struct Watch {
     tid: u32,
-    until: Until,
+    due_ns: u64,
+    word: usize,
+    expected: u32,
 }
 
-/// Parked threads with something to watch (a deadline, a word).
-static PARKED: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
+/// While the programs' clock is under clock control a tick's time on the
+/// page's clock is not known in advance (it may be advanced, or run at
+/// another rate): a parked thread looks again at least this often, as one
+/// Worker per thread's waits do (threads.rs `wait_on`).
+const CONTROLLED_LOOK_NS: u64 = 2_000_000;
+
+impl Watch {
+    fn of(tid: u32, until: Until) -> Watch {
+        let (due_ns, word, expected) = match until {
+            Until::Woken => (u64::MAX, 0, 0),
+            Until::Tick(t) => {
+                let at = t.saturating_mul(1_000_000);
+                let due = if crate::clockctl::armed() {
+                    let now = threads::raw_ns();
+                    now + at.saturating_sub(threads::monotonic_ns()).min(CONTROLLED_LOOK_NS)
+                } else {
+                    // The programs' clock is the page's.
+                    at
+                };
+                (due, 0, 0)
+            }
+            Until::Ns(n) => (n, 0, 0),
+            Until::Word { addr, expected, until_ns } => (until_ns, addr, expected),
+        };
+        Watch { tid, due_ns, word, expected }
+    }
+
+    fn watches(&self) -> bool {
+        self.due_ns != u64::MAX || self.word != 0
+    }
+
+    /// Whether it is due at `now`: its time came, or its word changed.
+    fn due(&self, now: u64) -> bool {
+        if now >= self.due_ns {
+            return true;
+        }
+        if self.word == 0 {
+            return false;
+        }
+        // SAFETY: the address of a live, aligned 32-bit word the parked
+        // thread waits on (http.rs's exchange, freed only after its
+        // answer, by that thread once it runs again: after it took its
+        // watch out of WATCHES under the same lock this is read under).
+        let word = unsafe { &*(self.word as *const AtomicU32) };
+        word.load(core::sync::atomic::Ordering::SeqCst) != self.expected
+    }
+}
+
+/// Workers as CPUs: the watches of the threads parked on each processor's
+/// Worker (their stacks are there), the earliest one's time (`DUE`, the
+/// page's clock; u64::MAX: none) and how many watch a word (`WORDS`), so
+/// that the processor's holder looks at them in one load at its points
+/// (`due_on`); its Worker, while the processor is free, waits for them
+/// itself (worker.mjs `cpuLoop`, from what `gala_cpu_switch` was given).
+static WATCHES: [Mutex<Vec<Watch>>; MAX] = [const { Mutex::new(Vec::new()) }; MAX];
+static DUE: [AtomicU64; MAX] = [const { AtomicU64::new(u64::MAX) }; MAX];
+static WORDS: [AtomicU32; MAX] = [const { AtomicU32::new(0) }; MAX];
+
+fn watches(k: u32) -> Option<MutexGuard<'static, Vec<Watch>>> {
+    WATCHES.get(k as usize).map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn watch_add(k: u32, w: &Watch) {
+    let Some(mut list) = watches(k) else { return };
+    list.push(*w);
+    DUE[k as usize].fetch_min(w.due_ns, Relaxed);
+    if w.word != 0 {
+        WORDS[k as usize].fetch_add(1, Relaxed);
+    }
+}
+
+fn watch_remove(k: u32, tid: u32) {
+    let Some(mut list) = watches(k) else { return };
+    list.retain(|w| w.tid != tid);
+    let due = list.iter().map(|w| w.due_ns).min().unwrap_or(u64::MAX);
+    DUE[k as usize].store(due, Relaxed);
+    WORDS[k as usize].store(list.iter().filter(|w| w.word != 0).count() as u32, Relaxed);
+}
+
+/// The holder of processor `k` at a scheduling point: a thread parked on
+/// `k`'s Worker whose watch is due is claimed and wants `k` back (queued
+/// for it, bound: the holder's point then hands `k` on as for any
+/// waiting thread). While `k` is free its Worker sees the watches itself.
+fn due_on(k: u32, now: u64) {
+    let (Some(due), Some(words)) = (DUE.get(k as usize), WORDS.get(k as usize)) else { return };
+    if due.load(Relaxed) > now && words.load(Relaxed) == 0 {
+        return;
+    }
+    let ready: Vec<u32> = match watches(k) {
+        Some(list) => list.iter().filter(|w| w.due(now)).map(|w| w.tid).collect(),
+        None => return,
+    };
+    for t in ready {
+        let id = ThreadId::from_raw(t as usize);
+        if threads::with_cpu(id, claim) == Some(true) {
+            WATCH_CLAIMS.fetch_add(1, Relaxed);
+            unpark(id);
+        }
+    }
+}
+
+/// Parked threads claimed for their watch by their processor's holder
+/// (`due_on`), not by their Worker.
+static WATCH_CLAIMS: AtomicU64 = AtomicU64::new(0);
 
 /// Workers as CPUs: gives the calling program thread's processor up for a
 /// wait (`leave`), then parks it if `arm` (called once its processor is
 /// given up, under the caller's own lock) still finds nothing to wait
 /// for and marked it parked (`mark_parked`): its stack suspends until a
-/// `claim` (a wake, or `until`) and its processor's return. Else it takes
-/// its processor again at once. Returns holding it. false: the thread
-/// cannot park (one Worker per thread, a helper thread, a spin lock
-/// held): the caller blocks its Worker instead.
+/// `claim` (a wake, or `until`: its Worker's look while the processor is
+/// free, its holder's at a point, `due_on`) and its processor's return.
+/// Else it takes its processor again at once. Returns holding it. false:
+/// the thread cannot park (one Worker per thread, a helper thread, a spin
+/// lock held): the caller blocks its Worker instead.
 pub fn park(until: Until, arm: impl FnOnce(&PerThread) -> bool) -> bool {
     if !multiplexed() {
         return false;
@@ -681,13 +925,26 @@ pub fn park(until: Until, arm: impl FnOnce(&PerThread) -> bool) -> bool {
             acquire(me, t);
             return true;
         }
-        let watched = !matches!(until, Until::Woken);
+        // Its stack's Worker's processor: the one that takes it again.
+        let k = t.on.load(Relaxed);
+        let watch = Watch::of(tid(me), until);
+        let watched = watch.watches();
         if watched {
-            PARKED.lock().unwrap_or_else(|e| e.into_inner()).push(Watch { tid: tid(me), until });
+            watch_add(k, &watch);
         }
-        suspend(t);
+        let fired = suspend_watching(t, watched.then_some(&watch));
         if watched {
-            PARKED.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.tid != tid(me));
+            watch_remove(k, tid(me));
+        }
+        if fired {
+            // Resumed by its Worker for its watch, holding no processor:
+            // its own claim gives it its processor back; if a wake
+            // claimed it first, that wake's grant resumes it.
+            if claim(t) {
+                acquire(me, t);
+            } else {
+                suspend(t);
+            }
         }
         true
     });
@@ -724,46 +981,8 @@ pub fn unpark(id: ThreadId) {
         if let Acquired::Now(cpu) = got {
             deliver(Some(Grant { tid: tid(id), cpu, waited: 0 }));
         }
-        WAITING.store(procs.queue_len() as u32, Relaxed);
+        settled(&procs);
     });
-}
-
-/// The tick thread's look (every millisecond, with Workers as CPUs): a
-/// parked thread whose deadline passed or whose word changed is claimed
-/// and given its processor back.
-pub fn watch_parked() {
-    if !multiplexed() {
-        return;
-    }
-    let (now, tick) = (threads::raw_ns(), threads::ticks());
-    let mut due: Vec<u32> = Vec::new();
-    {
-        let parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-        for w in parked.iter() {
-            let ready = match w.until {
-                Until::Woken => false,
-                Until::Tick(t) => tick >= t,
-                Until::Ns(n) => now >= n,
-                Until::Word { addr, expected, until_ns } => {
-                    // SAFETY: the address of a live, aligned 32-bit word
-                    // the parked thread waits on (http.rs's exchange, freed
-                    // only after its answer, by that thread once it runs
-                    // again: after its entry here is gone).
-                    let word = unsafe { &*(addr as *const AtomicU32) };
-                    now >= until_ns || word.load(core::sync::atomic::Ordering::SeqCst) != expected
-                }
-            };
-            if ready {
-                due.push(w.tid);
-            }
-        }
-    }
-    for t in due {
-        let id = ThreadId::from_raw(t as usize);
-        if threads::with_cpu(id, claim) == Some(true) {
-            unpark(id);
-        }
-    }
 }
 
 /// Thread `id` may run only on the processors of `mask` (0: all).
@@ -777,7 +996,7 @@ pub fn set_affinity(id: ThreadId, mask: u64) {
         let mut procs = lock(p);
         match procs.set_mask(tid(id), mask, threads::raw_ns()) {
             Ok(granted) => {
-                WAITING.store(procs.queue_len() as u32, Relaxed);
+                settled(&procs);
                 deliver(granted);
                 false
             }
@@ -859,18 +1078,21 @@ pub fn report() -> String {
     let handoffs = HANDOFFS.load(Relaxed);
     alloc::format!(
         "processors: {}; {} switches onto one ({} after waiting for one), {} preempted at a \
-         quantum's end, {} moved by their affinity, {} yields handed on; {longest}; {} waiting \
-         now; {handoffs} handoffs ({}), mean {:.1} us, longest {:.1} us",
+         quantum's end, {} moved by their affinity, {} yields handed on, {} moved to a free \
+         processor for a thread that could take no other; {longest}; {} waiting now; {handoffs} \
+         handoffs ({}), mean {:.1} us, longest {:.1} us; {}",
         procs.count(),
         c.switches,
         c.queued,
         c.preempted,
         c.migrated,
         c.yielded,
+        c.displaced,
         procs.queue_len(),
         if multiplexed() { "stacks resumed or restarted" } else { "condition variables" },
         HANDOFF_NS.load(Relaxed).checked_div(handoffs).unwrap_or(0) as f64 / 1e3,
         HANDOFF_MAX.load(Relaxed) as f64 / 1e3,
+        timed_report(),
     )
 }
 
@@ -891,24 +1113,31 @@ pub fn workers_report() -> String {
     let mut moves = 0;
     for k in 0..n {
         let Some(w) = WORKER.get(k as usize) else { break };
-        let (starts, resumes, restarts) =
-            (w.starts.load(Relaxed), w.resumes.load(Relaxed), w.restarts.load(Relaxed));
+        let (starts, resumes, restarts, watched) = (
+            w.starts.load(Relaxed),
+            w.resumes.load(Relaxed),
+            w.restarts.load(Relaxed),
+            w.watched.load(Relaxed),
+        );
         moves += w.moves.load(Relaxed);
         each.push_str(&alloc::format!(
             "{}Worker {k}: {} threads, {} switches ({starts} starts, {resumes} resumes, \
-             {restarts} restarts), {} suspensions, {} stacks ended at a boundary",
+             {restarts} restarts, {watched} for a parked thread's watch), {} suspensions, {} \
+             stacks ended at a boundary",
             if k == 0 { "" } else { "; " },
             w.threads.load(Relaxed),
-            starts + resumes + restarts,
+            starts + resumes + restarts + watched,
             w.suspends.load(Relaxed),
             w.moves.load(Relaxed),
         ));
     }
     alloc::format!(
         "workers: one per processor ({why}): {n} Workers ran {programs} program threads ({each}); \
-         {moves} stacks ended at a boundary, {} of them restarted on another Worker; {helpers} \
-         helper threads on Workers of their own",
-        CROSSED.load(Relaxed)
+         {moves} stacks ended at a boundary, {} of them restarted on another Worker; {} parked \
+         threads claimed for their watch by their processor's holder; {helpers} helper threads \
+         on Workers of their own",
+        CROSSED.load(Relaxed),
+        WATCH_CLAIMS.load(Relaxed),
     )
 }
 

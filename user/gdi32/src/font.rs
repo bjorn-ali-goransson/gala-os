@@ -30,7 +30,7 @@ use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_wid
 
 /// LOGFONTW.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct LogFont {
     pub height: i32,
     pub width: i32,
@@ -332,7 +332,64 @@ pub fn snap_weight(weight: i32, weights: &[i32]) -> i32 {
     weights.iter().copied().min_by_key(|&w| ((w - weight).abs(), w)).unwrap_or(weight)
 }
 
+/// Fonts realized lately, newest at `next - 1`: every text call and
+/// every measure realizes its DC's font, and realizing it parses the
+/// face and measures the printable characters for the widest advance,
+/// which a window painting a few dozen strings a second did hundreds of
+/// times per paint. `realize` is a function of the LOGFONT alone (the
+/// families and the Selawik files are fixed), so a kept answer is the
+/// answer.
+struct Realized {
+    lock: AtomicBool,
+    fonts: core::cell::UnsafeCell<[Option<(LogFont, Metrics)>; REALIZED]>,
+    next: core::cell::UnsafeCell<usize>,
+}
+
+const REALIZED: usize = 16;
+
+// SAFETY: the cells are only touched under `lock`.
+unsafe impl Sync for Realized {}
+
+static REALIZED_FONTS: Realized = Realized {
+    lock: AtomicBool::new(false),
+    fonts: core::cell::UnsafeCell::new([None; REALIZED]),
+    next: core::cell::UnsafeCell::new(0),
+};
+
+/// The font `f` realizes as (`realize`), kept for the next call.
 pub fn metrics(f: &LogFont) -> Metrics {
+    let lock = &REALIZED_FONTS.lock;
+    while lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: under the lock.
+    let kept = unsafe { &*REALIZED_FONTS.fonts.get() }
+        .iter()
+        .flatten()
+        .find(|(k, _)| k == f)
+        .map(|&(_, m)| m);
+    lock.store(false, Ordering::Release);
+    if let Some(m) = kept {
+        return m;
+    }
+    // Realized outside the lock (it may note a substitution); two
+    // threads realizing the same font keep the same answer twice.
+    let m = realize(f);
+    while lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: under the lock.
+    unsafe {
+        let next = &mut *REALIZED_FONTS.next.get();
+        (*REALIZED_FONTS.fonts.get())[*next % REALIZED] = Some((*f, m));
+        *next = next.wrapping_add(1);
+    }
+    lock.store(false, Ordering::Release);
+    m
+}
+
+/// What `f` realizes as: its family's face at its size and weight.
+fn realize(f: &LogFont) -> Metrics {
     let family = family_of(f);
     let weight = snap_weight(if f.weight == 0 { 400 } else { f.weight }, family.weights);
     if family.fixed {

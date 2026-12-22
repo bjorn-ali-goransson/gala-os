@@ -158,6 +158,32 @@ impl Surface {
         }
     }
 
+    /// Writes `c` to [x0, x1) of row y, the part inside: as `put` on each
+    /// pixel, a 32-bit surface's row written in one pass (the bounds
+    /// added once), which is what fills cost.
+    pub fn fill_row(&self, x0: i32, x1: i32, y: i32, c: u32) {
+        let (x0, x1) = (x0.max(0), x1.min(self.width));
+        if x0 >= x1 || !self.contains(x0, y) {
+            return;
+        }
+        if self.bpp != 32 || self.mono {
+            for x in x0..x1 {
+                self.put(x, y, c);
+            }
+            return;
+        }
+        if !self.bounds.is_null() {
+            // SAFETY: a pointer into gdi32's static bounds table.
+            unsafe { (*self.bounds).add(x0, y, x1, y + 1) };
+        }
+        let p = self.at(x0, y).cast::<u32>();
+        let c = c & 0x00ff_ffff;
+        for i in 0..(x1 - x0) as usize {
+            // SAFETY: [x0, x1) of a row inside the surface.
+            unsafe { p.add(i).write_unaligned(c) };
+        }
+    }
+
     /// Writes (x, y) if inside.
     pub fn put(&self, x: i32, y: i32, c: u32) {
         if !self.contains(x, y) {

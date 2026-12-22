@@ -283,9 +283,7 @@ impl Dc {
         for p in parts {
             let q = [r[0].max(p[0]), r[1].max(p[1]), r[2].min(p[2]), r[3].min(p[3])];
             for yy in q[1]..q[3] {
-                for xx in q[0]..q[2] {
-                    self.surface.put(xx, yy, c);
-                }
+                self.surface.fill_row(q[0], q[2], yy, c);
             }
         }
     }

@@ -96,8 +96,9 @@ fn wait_answer(x: &Exchange, addr: usize, deadline: f64) -> Result<i32, Failure>
 }
 
 /// Waits while `x` is not answered, at most `ms`: parked with Workers as
-/// CPUs (the tick thread looks at the word every millisecond), else (or
-/// when the thread cannot park) on the word, blocking its Worker.
+/// CPUs (its Worker waits on the word while idle, and the processor's
+/// holder looks at it at each point: `cpus::due_on`), else (or when the
+/// thread cannot park) on the word, blocking its Worker.
 fn block(x: &Exchange, ms: Option<u64>) {
     let until_ns = ms.map_or(u64::MAX, |ms| {
         super::threads::raw_ns().saturating_add(ms.saturating_mul(1_000_000))
