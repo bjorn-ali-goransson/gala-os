@@ -19,7 +19,7 @@
 // Runs in Node's worker_threads and in a browser's module Worker alike.
 
 import { POOL, joinMemory, poolOffer, poolTake } from './gala.mjs';
-import { jitImports } from './x64wasm.mjs';
+import { compilerOf, jitImports } from './x64wasm.mjs';
 
 const isNode = typeof process !== 'undefined' && !!process.versions?.node;
 let post;
@@ -27,8 +27,12 @@ let writeLog;
 // Node: programs' console output, written as the log is (in order with
 // it, never behind a run's end); a page: posted to its main thread.
 let writeOut = null;
+// Makes a Worker from a module's URL (a processor's Worker makes its
+// compile Worker: x64wasm.mjs `compilerOf`).
+let makeWorker;
 if (isNode) {
-  const { parentPort } = await import('node:worker_threads');
+  const { parentPort, Worker: NodeWorker } = await import('node:worker_threads');
+  makeWorker = (url) => new NodeWorker(url);
   const fs = await import('node:fs');
   post = (m) => parentPort.postMessage(m);
   parentPort.once('message', (m) => run(m));
@@ -51,6 +55,7 @@ if (isNode) {
   };
   writeLog = writeOut;
 } else {
+  makeWorker = (url) => new Worker(url, { type: 'module' });
   post = (m) => self.postMessage(m);
   self.addEventListener('message', (e) => run(e.data), { once: true });
   writeLog = (text) => post({ t: 'log', text });
@@ -102,8 +107,16 @@ function run(init) {
   const text = (p, n) => decoder.decode(u8().slice(p >>> 0, (p >>> 0) + (n >>> 0)));
   const encoded = new TextEncoder().encode(cmdline);
 
-  // Translated x86-64 code: modules in this Worker's function table.
-  const jit = jitImports({ memory, table: () => exports?.__indirect_function_table, log: writeLog });
+  // Translated x86-64 code: modules in this Worker's function table. A
+  // processor's Worker compiles them off its threads, in a compile Worker
+  // of its own (x64wasm.mjs); every other Worker on its thread.
+  const cpuWorker = processor !== undefined && jspi;
+  const jit = jitImports({
+    memory,
+    table: () => exports?.__indirect_function_table,
+    log: writeLog,
+    compiler: cpuWorker ? compilerOf(makeWorker, isNode) : null,
+  });
   const gala = {
     ...jit.imports,
     gala_log: (p, n) => writeLog(text(p, n)),
@@ -177,6 +190,14 @@ function run(init) {
     gala_thread_move: () => {
       throw MOVE;
     },
+    // A thread waiting for a module compiled off it lets this Worker take
+    // what arrived (x64wasm.mjs): its stack suspends, the event loop
+    // runs.
+    gala_jit_receive: cpuWorker
+      ? new WebAssembly.Suspending((words) => jit.receive(words))
+      : () => {
+        throw new Error(`gala_jit_receive on ${name}, which compiles on its threads`);
+      },
     // HTTP the page's fetch carries (http.mjs, on the main thread): the
     // request's bytes copied now; the answer comes in the exchange's
     // words, which the kernel thread waits on.
@@ -213,6 +234,8 @@ function run(init) {
       ` joined, ${memoryLine()}\n`);
   }
   if (processor !== undefined) {
+    // Its compile Worker comes up while the boot goes on.
+    if (cpuWorker) jit.start();
     cpuLoop().catch((e) => {
       writeLog(`web: ${name} stopped: ${e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : e}\n`);
       post({ t: 'trap', id: current ?? 0, name, message: String(e) });

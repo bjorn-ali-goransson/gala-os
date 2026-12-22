@@ -2100,6 +2100,61 @@ fn loops() {
     );
 }
 
+/// `Options::blocks_run` (the measure of how many of a region's blocks
+/// run, `x64wasm_blocks=on`): each block that passed its entry's checks
+/// sets its bit in the context block's `RAN` word, and only those. The
+/// loop of `loops` run to its INT3 enters every block of its module; a
+/// budget of 3 runs the entry block and stops at the loop's next one;
+/// a stop word set runs none; without the option the word is left as
+/// it was given.
+#[test]
+fn blocks_run() {
+    let mut code = vec![0xb9];
+    code.extend_from_slice(&200u32.to_le_bytes());
+    let top = code.len();
+    code.extend_from_slice(&[0x48, 0x03, 0x04, 0xce]);
+    let call_at = code.len();
+    code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+    code.extend_from_slice(&[0xff, 0xc9]);
+    let jnz_at = code.len();
+    code.extend_from_slice(&[0x75, 0]);
+    code[jnz_at + 1] = (top as i64 - (jnz_at as i64 + 2)) as i8 as u8;
+    code.push(0xcc);
+    let f = code.len();
+    code.extend_from_slice(&[0x48, 0x31, 0xc2, 0x48, 0xc1, 0xc2, 0x07, 0xc3]);
+    let rel = (f as i32 - (call_at as i32 + 5)).to_le_bytes();
+    code[call_at + 1..call_at + 5].copy_from_slice(&rel);
+    let mut guest = layout(9);
+    guest.poke(CODE, &code);
+    let counted = Options { blocks_run: true, ..opts() };
+    let m = translate::translate(&mut guest, CODE, counted).unwrap();
+    let plain = translate::translate(&mut guest, CODE, opts()).unwrap();
+    let all = (1u64 << m.blocks.len()) - 1;
+    let mut batch = Batch::default();
+    let mi = batch.module(&m.bytes);
+    let pi = batch.module(&plain.bytes);
+    let mut rng = Rng(91);
+    let mut cpu = state(&mut rng);
+    cpu.gpr[6] = DATA;
+    batch.case(0, mi, &m, cpu.clone(), &guest, 100_000);
+    batch.case(1, mi, &m, cpu.clone(), &guest, 3);
+    batch.case_stop(2, mi, &m, cpu.clone(), &guest, 100_000, 1);
+    batch.case(3, pi, &plain, cpu, &guest, 100_000);
+    let out = batch.run("blocks-run");
+    let mut tally = Tally::default();
+    for (case, o) in batch.cases.iter().zip(&out) {
+        check(case, o, &mut tally).unwrap_or_else(|e| panic!("case {}: {e}", case.name));
+    }
+    assert_eq!(out[0].exit, exit::INTERP, "the loop ran to its INT3");
+    assert_eq!(out[0].ctx.ran, all, "every block of the loop's module ran");
+    let entry = 1u64 << m.block_at(CODE).unwrap();
+    assert_eq!(out[1].ctx.ran & entry, entry, "the entry block ran");
+    assert_ne!(out[1].ctx.ran, all, "a budget of 3 stops before the loop's other blocks");
+    assert_eq!(out[2].ctx.ran, 0, "a stop word set: no block ran");
+    assert_eq!(out[3].ctx.ran, 0, "without blocks_run the word is untouched");
+    eprintln!("blocks_run: {} blocks, mask {:#x}", m.blocks.len(), out[0].ctx.ran);
+}
+
 // ---- code on pages not there yet --------------------------------------------------------
 
 /// Code the translator cannot fetch (its page not mapped yet: an image's

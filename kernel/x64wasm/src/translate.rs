@@ -65,6 +65,10 @@ pub struct Options {
     /// atomic one (sequentially consistent), as the interpreter's are;
     /// else every access is a plain one, ordered by the host.
     pub ordered: bool,
+    /// Each block that runs sets its bit in the context block's `RAN`
+    /// word (a measurement: `x64wasm_blocks=on`; four instructions per
+    /// block entered).
+    pub blocks_run: bool,
 }
 
 impl Default for Options {
@@ -75,6 +79,7 @@ impl Default for Options {
             span_pages: 1,
             memory_max_pages: 65536,
             ordered: false,
+            blocks_run: false,
         }
     }
 }
@@ -477,6 +482,14 @@ impl<C: Code> Tr<'_, C> {
         self.f.if_();
         self.exit_to(exit::BUDGET, Rip::Const(start));
         self.f.end();
+        if self.opts.blocks_run && j < 64 {
+            self.f.local_get(CTX);
+            self.f.local_get(CTX);
+            self.f.i64_load(ctx::RAN);
+            self.f.u64_const(1 << j);
+            self.f.i64_or();
+            self.f.i64_store(ctx::RAN);
+        }
         let mut stop = None;
         loop {
             if self.k >= self.opts.max_insns {

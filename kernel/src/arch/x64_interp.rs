@@ -278,6 +278,26 @@ pub struct JitWork {
     pub modules: u64,
     pub compiles: u64,
     pub compile_ns: u64,
+    /// Compiling off the thread (Workers as CPUs: a compile Worker
+    /// compiles a module and its functions while the thread runs the
+    /// region interpreted): modules handed to it, the thread's waits for
+    /// those that arrived to be installed (its stack suspended while its
+    /// Worker takes them) and their time, modules dropped while their
+    /// compile was in flight (never installed), and instructions the
+    /// interpreter ran while one of the thread's compiles was in flight.
+    pub compiles_off: u64,
+    pub receives: u64,
+    pub receive_ns: u64,
+    pub stale: u64,
+    pub while_compiling: u64,
+    /// Of those, the modules that arrived and were installed, and the
+    /// time from the thread's hand-off to its install (the latency the
+    /// interpreter covers).
+    pub arrived: u64,
+    pub arrival_ns: u64,
+    /// With `x64wasm_blocks=on`: blocks seen running (each counted once,
+    /// at its first run: `Options::blocks_run`), of `blocks` translated.
+    pub ran_blocks: u64,
     pub next_exits: u64,
     pub interp_exits: u64,
     pub mem_exits: u64,
@@ -446,11 +466,17 @@ impl JitWork {
     }
 }
 
-const JIT_FIELDS: usize = 32;
+const JIT_FIELDS: usize = 40;
 
 /// The JIT's counters of a process (`Counters`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct JitCounters([AtomicU64; JIT_FIELDS]);
+
+impl Default for JitCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl JitCounters {
     const fn new() -> Self {
@@ -491,6 +517,14 @@ impl JitCounters {
             w.retired32,
             w.blocks32,
             w.by_unaligned,
+            w.compiles_off,
+            w.receives,
+            w.receive_ns,
+            w.stale,
+            w.while_compiling,
+            w.ran_blocks,
+            w.arrived,
+            w.arrival_ns,
         ]
     }
 
@@ -538,6 +572,14 @@ impl JitCounters {
             retired32: v(29),
             blocks32: v(30),
             by_unaligned: v(31),
+            compiles_off: v(32),
+            receives: v(33),
+            receive_ns: v(34),
+            stale: v(35),
+            while_compiling: v(36),
+            ran_blocks: v(37),
+            arrived: v(38),
+            arrival_ns: v(39),
             top: Top::default(),
         }
     }
@@ -709,10 +751,15 @@ fn wasm_line(what: &impl core::fmt::Display, j: &JitWork, interpreted: u64, ns: 
     let share = j.retired * 100_000 / all.max(1);
     let per = j.words * 10 / j.translated.max(1);
     let compile_us = j.compile_ns / 1000;
+    let receive_us = j.receive_ns / 1000;
+    let arrival_us = j.arrival_ns / 1000 / j.arrived.max(1);
     crate::info!(
         "x64wasm: {what}: {} instructions in translated code ({}.{:03} %), {} in the \
          interpreter, {}.{:03} M/s together; {} modules ({} blocks, {} instructions, {} bytes, \
-         {}.{} bytes each), {} compiled by a Worker in {}.{:03} ms; {} calls, {}.{} \
+         {}.{} bytes each), {} compiled on the thread in {}.{:03} ms, {} off it (a compile \
+         Worker; {} installed {}.{:03} ms after their hand-off on average; {} waits for \
+         arrivals, {}.{:03} ms; {} dropped while compiling; {} instructions interpreted \
+         while compiling); {} calls, {}.{} \
          instructions each; exits: {} to a rip without a block, {} to the interpreter, {} for \
          memory ({} TLB fills, {} faults), {} at the budget, {} at a stop; {} not translated \
          for want of room; modules dropped: {} for writes to their code, {} for mapping \
@@ -733,6 +780,15 @@ fn wasm_line(what: &impl core::fmt::Display, j: &JitWork, interpreted: u64, ns: 
         j.compiles,
         compile_us / 1000,
         compile_us % 1000,
+        j.compiles_off,
+        j.arrived,
+        arrival_us / 1000,
+        arrival_us % 1000,
+        j.receives,
+        receive_us / 1000,
+        receive_us % 1000,
+        j.stale,
+        j.while_compiling,
         j.entries,
         j.retired / j.entries.max(1),
         j.retired * 10 / j.entries.max(1) % 10,
@@ -750,6 +806,20 @@ fn wasm_line(what: &impl core::fmt::Display, j: &JitWork, interpreted: u64, ns: 
         j.by_full,
         j.hot,
     );
+    if j.ran_blocks != 0 {
+        let ran = j.ran_blocks * 1000 / j.blocks.max(1);
+        crate::info!(
+            "x64wasm: {what}: x64wasm_blocks=on: {} of the {} blocks translated ran ({}.{} %), \
+             {}.{} per module of the {} made",
+            j.ran_blocks,
+            j.blocks,
+            ran / 10,
+            ran % 10,
+            j.ran_blocks / j.modules.max(1),
+            j.ran_blocks * 10 / j.modules.max(1) % 10,
+            j.modules,
+        );
+    }
 }
 
 /// The run's counters on the host platforms (one program at a time).

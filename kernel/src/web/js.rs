@@ -59,12 +59,21 @@ unsafe extern "C" {
     /// node-run.mjs exits with it, the page shows it).
     safe fn gala_run_done(status: u32);
     /// Translated code (jit.rs, wasm/js/x64wasm.mjs): module `id`'s slot
-    /// in this Worker's function table, compiled from the `len` bytes at
-    /// `ptr` if the Worker has not compiled it; 0 if it does not compile
-    /// (the page logs why).
-    fn gala_jit_bind(id: u32, ptr: *const u8, len: usize) -> u32;
-    /// Module `id` is dropped: this Worker frees its slot.
-    safe fn gala_jit_drop(id: u32);
+    /// in this Worker's function table, from the `len` bytes at `ptr` if
+    /// the Worker has not got it (`len` 0: asked before); 0 if it does
+    /// not compile (the page logs why). `words` 0: compiled now, on the
+    /// calling thread; else the processor's arrival words (`ARRIVALS`):
+    /// compiled off the thread, `PENDING_NEW` (or `PENDING`) returned
+    /// until it arrived.
+    fn gala_jit_bind(id: u32, ptr: *const u8, len: usize, words: usize) -> u32;
+    /// Module `id` is dropped: this Worker frees its slot; 1 if it was
+    /// still compiling (it is never installed).
+    safe fn gala_jit_drop(id: u32) -> u32;
+    /// Workers as CPUs: suspends the calling thread's stack (a
+    /// `WebAssembly.Suspending` import) until its Worker took a module
+    /// that arrived from its compile Worker (`words`' first word above
+    /// 0), at once if none is on its way.
+    safe fn gala_jit_receive(words: usize) -> u32;
     /// Whether the page has JSPI's standard API (`WebAssembly.Suspending`,
     /// `WebAssembly.promising`): 1 if it has.
     safe fn gala_jspi() -> u32;
@@ -201,14 +210,25 @@ pub fn bundle() -> Option<Vec<u8>> {
 }
 
 /// Module `id`'s `run` in this Worker's function table (`gala_jit_bind`):
-/// its slot, 0 if the Worker could not compile `bytes`.
-pub fn jit_bind(id: u32, bytes: &[u8]) -> u32 {
+/// its slot, 0 if the Worker could not compile `bytes`, or `PENDING_NEW`
+/// / `PENDING` while it compiles off the thread (`words` not 0).
+pub fn jit_bind(id: u32, bytes: &[u8], words: usize) -> u32 {
     // SAFETY: a valid buffer of that length, read during the call.
-    unsafe { gala_jit_bind(id, bytes.as_ptr(), bytes.len()) }
+    unsafe { gala_jit_bind(id, bytes.as_ptr(), bytes.len(), words) }
 }
 
-pub fn jit_drop(id: u32) {
-    gala_jit_drop(id)
+/// `gala_jit_bind`'s answers while a module compiles off the thread:
+/// handed to the compile Worker now, or still in flight.
+pub const PENDING_NEW: u32 = u32::MAX;
+pub const PENDING: u32 = u32::MAX - 1;
+
+/// Whether module `id` was still compiling when dropped.
+pub fn jit_drop(id: u32) -> bool {
+    gala_jit_drop(id) == 1
+}
+
+pub fn jit_receive(words: usize) {
+    gala_jit_receive(words);
 }
 
 /// Tells the page `run=` ended with `status`.

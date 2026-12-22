@@ -480,6 +480,18 @@ jobs:
           node-version: "24.24.0"
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
+      # The pinned downloads the scenarios use (glibc for wasm_lx_dyn, the
+      # JDK...), kept between runs as in the linux job (each
+      # checksum-checked at use).
+      - name: Cache the pinned prebuilt programs
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/prebuilt
+            !target/prebuilt/chromium-syms
+            !target/prebuilt/debs
+          key: gala-prebuilt-wasm-${{ hashFiles('xtask/src/pins/**') }}
+          restore-keys: gala-prebuilt-wasm-
       - name: The translator's tests, then build the module and boot its scenarios in Node
         run: cargo xtask wasm-test
       - name: Keep what explains a failure (the log, the frames, the state dump)

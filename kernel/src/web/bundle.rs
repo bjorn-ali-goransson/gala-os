@@ -10,6 +10,12 @@
 //! The format, little-endian: a `u32` count of files, then per file a
 //! `u32` length and the bytes of its directory on C: (`Windows/System32`,
 //! empty for C:\), of its name, and of its contents.
+//!
+//! A Linux program (`lxrun=`) is a file like any other, in the directory
+//! its Linux path names (`/lx/hello_test`: `lx`, `hello_test`), with the
+//! libraries its loader opens where the shared tree finds them
+//! (`lib/x86_64-linux-gnu`); `run_linux` starts it as the kernel's
+//! `lxrun=` does (`lx::exec::spawn`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -90,38 +96,190 @@ pub fn load() {
     let _ = FILES.set(files);
 }
 
+/// What `run=` or `lxrun=` runs (one per page).
+struct Job {
+    /// `lxrun=`'s Linux programs rather than `run=`'s Windows ones.
+    linux: bool,
+    /// The programs, comma-separated: `run=`'s names on C:\, `lxrun=`'s
+    /// Linux paths.
+    programs: &'static str,
+    /// Their arguments, comma-separated, percent-encoded: `args=`'s
+    /// command lines, `lxargs=`'s argv lists (shell words).
+    args: &'static str,
+    /// `lxenv=`: the Linux programs' environment (shell words).
+    env: &'static str,
+}
+
+/// The page's job, for the thread that runs it to read (one per page).
+static JOB: std::sync::OnceLock<Job> = std::sync::OnceLock::new();
+
+/// The last program the job ran and its status (`u32::MAX`: none),
+/// while it runs (status None) and after: what the end-of-run report
+/// names (`report_ran`).
+static LAST: std::sync::Mutex<Option<(String, Option<u32>)>> = std::sync::Mutex::new(None);
+
 /// `run=`: the programs `names` (comma-separated, on C:\) one after
 /// another with their `args` (comma-separated, percent-encoded), on a
 /// thread of their own; then the page gets the last one's status.
 pub fn run(names: &str, args: &str) {
-    let job: &'static str = String::from(names).leak();
-    let args: &'static str = String::from(args).leak();
-    // The pair lives in a static for the thread to read (one `run=`).
-    static JOB: std::sync::OnceLock<(&str, &str)> = std::sync::OnceLock::new();
-    if JOB.set((job, args)).is_err() {
-        crate::warn!("web: run: a second run= ignored");
+    start(Job { linux: false, programs: leak(names), args: leak(args), env: "" });
+}
+
+/// `lxrun=`: the Linux programs `paths` (comma-separated, as the shared
+/// tree names them: `/lx/hello_test` is C:\lx\hello_test, from the
+/// bundle) one after another, each with its argv from `lxargs`
+/// (comma-separated, percent-encoded shell words, argv[0] first; none:
+/// the path alone) and all with the environment `lxenv` (the same
+/// encoding), as the kernel's `lxrun=` and gala-um's `run_linux`; then
+/// the page gets the last one's status (its exit code, or the status
+/// of the signal that killed it).
+pub fn run_linux(paths: &str, lxargs: &str, lxenv: &str) {
+    start(Job { linux: true, programs: leak(paths), args: leak(lxargs), env: leak(lxenv) });
+}
+
+fn leak(text: &str) -> &'static str {
+    String::from(text).leak()
+}
+
+/// Runs `job` on a thread of its own.
+fn start(job: Job) {
+    let what = if job.linux { "lxrun=" } else { "run=" };
+    let programs = job.programs;
+    if JOB.set(job).is_err() {
+        crate::warn!("web: {what}{programs} ignored: the page runs one run= or lxrun=");
         return;
     }
     fn run_thread(_: usize) {
-        let Some(&(names, args)) = JOB.get() else { return };
+        let Some(job) = JOB.get() else { return };
         let mut status = 0;
-        let mut args = args.split(',');
-        for name in names.split(',').filter(|n| !n.is_empty()) {
-            let mut decoded = Vec::new();
-            let _ = crate::cmdline::percent_decode(args.next().unwrap_or(""), &mut decoded);
-            status = run_one(name, &String::from_utf8_lossy(&decoded));
+        let mut args = job.args.split(',');
+        for program in job.programs.split(',').filter(|n| !n.is_empty()) {
+            let encoded = args.next().unwrap_or("");
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((String::from(program), None));
+            status = if job.linux {
+                run_linux_one(program, encoded, job.env)
+            } else {
+                let mut decoded = Vec::new();
+                let _ = crate::cmdline::percent_decode(encoded, &mut decoded);
+                run_one(program, &String::from_utf8_lossy(&decoded))
+            };
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((String::from(program), Some(status)));
         }
-        // How promptly the page started the programs' threads, and how
-        // they shared gala's processors.
+        // The end-of-run report: the program, how promptly the page
+        // started its threads, and how they shared gala's processors.
+        report_ran();
         crate::info!("web: {}", threads::STARTS);
         crate::info!("web: {}", super::cpus::report());
         crate::info!("web: {}", super::cpus::workers_report());
         js::run_done(status);
     }
     if let Err(e) = threads::spawn("run", run_thread, 0, || {}) {
-        crate::error!("web: run: no thread for {names} ({e:?})");
+        crate::error!("web: {what}: no thread for {programs} ({e:?})");
         js::run_done(u32::MAX);
     }
+}
+
+/// The end-of-run report's line of the page's job (`web: end of run:
+/// the page's program: ...`): `run=`'s or `lxrun=`'s last program and how
+/// it ended (or that it still runs); nothing without a job.
+pub fn report_ran() {
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some((program, status)) = last else { return };
+    let what = if JOB.get().is_some_and(|j| j.linux) { "Linux program" } else { "program" };
+    match status {
+        Some(u32::MAX) => crate::info!(
+            "web: end of run: the page's {what} {program} did not start or left no status"
+        ),
+        Some(s) => {
+            crate::info!("web: end of run: the page's {what} {program} ended with status {s:#010x}")
+        }
+        None => crate::info!("web: end of run: the page's {what} {program} still runs"),
+    }
+}
+
+/// The bundle's file at the Linux path `path` (`/lx/hello_test`:
+/// directory `lx`, name `hello_test`), if the page carries it.
+fn linux_file(path: &str) -> Option<&'static File<'static>> {
+    let (directory, name) = path.trim_start_matches('/').rsplit_once('/').unwrap_or(("", path));
+    FILES.get()?.iter().find(|f| {
+        f.name == name
+            && f.directory
+                .split(['/', '\\'])
+                .filter(|p| !p.is_empty())
+                .eq(directory.split('/').filter(|p| !p.is_empty()))
+    })
+}
+
+/// The words of `encoded` (percent-encoded shell words, as the kernel's
+/// `lxargs=` and `lxenv=`), or why not.
+fn words(encoded: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut text = Vec::new();
+    crate::cmdline::percent_decode(encoded, &mut text)
+        .map_err(|_| String::from("out of memory"))?;
+    let mut words = Vec::new();
+    crate::cmdline::shell_words(&text, &mut words)
+        .map_err(|e| alloc::format!("{encoded:?} is not a list of words: {e:?}"))?;
+    Ok(words)
+}
+
+/// Runs the Linux program at `path` (from the bundle, in C:) with the argv
+/// `lxargs` and the environment `lxenv` and waits for it: its exit
+/// status (`u32::MAX` if it did not start), with the lines the kernel's
+/// `lxrun=` and gala-um's `run_linux` log: `run: begin <path>`, `run:
+/// <path> is pid <n>`, its `lx: pid <n> stdout:` lines, `run: <name>
+/// finished with status`, the interpreter's report, `run: end <path>`;
+/// one it cannot start says why (`run: cannot start <path>: <why>`).
+fn run_linux_one(path: &str, lxargs: &str, lxenv: &str) -> u32 {
+    crate::info!("run: begin {path}");
+    let status = linux_one(path, lxargs, lxenv).unwrap_or_else(|why| {
+        crate::error!("run: cannot start {path}: {why}");
+        u32::MAX
+    });
+    crate::nt::ledger::dump();
+    crate::info!("run: end {path}");
+    status
+}
+
+fn linux_one(path: &str, lxargs: &str, lxenv: &str) -> Result<u32, String> {
+    if linux_file(path).is_none() {
+        let carried = FILES.get().map_or(0, Vec::len);
+        return Err(alloc::format!(
+            "not in the bundle ({carried} files; a Linux program's path is its directory on C: \
+             and its name)"
+        ));
+    }
+    let argv = words(lxargs).map_err(|e| alloc::format!("lxargs: {e}"))?;
+    let envp = words(lxenv).map_err(|e| alloc::format!("lxenv: {e}"))?;
+    // The /tmp Linux programs expect (1777), as the kernel's `lxrun=`.
+    if let Err(e) = crate::nt::file::with_fs(crate::lx::file::tmp_dir) {
+        crate::warn!("lxrun: no /tmp: {e:?}");
+    }
+    let mut args: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+    if args.is_empty() {
+        args.push(path.as_bytes());
+    }
+    let env: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
+    // `lx::exec` logs `lx: exec <path> failed: <why>` too.
+    let process = crate::lx::exec::spawn(path, &args, &env).map_err(|e| alloc::format!("{e}"))?;
+    // Which process the run is (the transcript check needs it, xtask
+    // lx_expect), as the kernel's `lxrun=` says it.
+    crate::info!("run: {path} is pid {}", process.id);
+    let body = crate::nt::object::ObjectBody::Process(process.clone());
+    let object = crate::nt::object::KObject::new(body)
+        .map_err(|_| String::from("out of memory waiting for it"))?;
+    crate::nt::wait::wait_for(
+        core::slice::from_ref(&object),
+        false,
+        crate::nt::wait::Timeout::Infinite,
+    );
+    let status = process.exit_status();
+    match status {
+        Some(s) => crate::info!("run: {} finished with status {:#010x}", process.name, s.0),
+        None => crate::warn!("run: {} ended without an exit status", process.name),
+    }
+    crate::arch::x64_interp::report(process.name);
+    Ok(status.map_or(u32::MAX, |s| s.0))
 }
 
 /// Runs the program `name` from C:\ and waits for it: its exit status

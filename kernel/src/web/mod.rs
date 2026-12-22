@@ -15,7 +15,9 @@
 //! Workers). The NT layer itself is the same code as in the kernel.
 //!
 //! User mode (entry.rs): a program thread's x86-64 code runs in the
-//! interpreter (`arch::x64_interp`) on its own Worker, its hot regions
+//! interpreter (`arch::x64_interp`) on its own Worker (a Windows
+//! program's or a Linux one's: its SYSCALL goes to its personality's
+//! dispatcher, `lx::dispatch` for Linux, with its FS and GS bases), its hot regions
 //! translated to WebAssembly modules the Worker instantiates
 //! (jit.rs, `x64wasm=`). Its files come in
 //! the page's bundle (`bundle`: what `run=` runs and the DLLs it loads,
@@ -317,6 +319,13 @@ impl UserEntry for Web {
     fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
         crate::arch::x64_interp::cpuid(leaf, sub)
     }
+    /// A Linux thread's FS (its TLS) and GS (entry.rs).
+    fn user_bases() -> (u64, u64) {
+        entry::user_bases()
+    }
+    fn set_user_bases(fs: Option<u64>, gs: Option<u64>) -> bool {
+        entry::set_user_bases(fs, gs)
+    }
 }
 
 impl UserMemory for Web {
@@ -380,6 +389,12 @@ pub fn boot() -> ! {
     // as plain ones (the host's ordering) or atomic ones (x86's ordering
     // on any host; jit.rs).
     jit::set_order(cmdline.value("x64wasm_order"));
+    // `x64wasm_compile=<worker|thread>`: with Workers as CPUs, modules
+    // compiled off the thread in a compile Worker (the default) or on it.
+    jit::set_compile(cmdline.value("x64wasm_compile"));
+    // `x64wasm_blocks=on`: the blocks of each region that run are counted
+    // (a measurement).
+    jit::set_blocks(cmdline.value("x64wasm_blocks"));
     if let Err(e) = memory::init() {
         panic!("web: memory: {e}");
     }
@@ -404,9 +419,17 @@ pub fn boot() -> ! {
     // processor with the threads multiplexed on them (cpus.rs); else the
     // page's JSPI decides.
     cpus::choose_workers(cmdline.value("workers"), js::jspi());
+    // `trace`: every system call on the log (`trace:` lines, NT's and
+    // Linux's), as the kernel's flag and gala-um's `--trace`.
+    crate::nt::syscalls::set_trace(cmdline.flag("trace"));
     crate::nt::init();
     // The page's files (the programs and their DLLs), as boot modules.
     bundle::load();
+    // The Linux view's user database, as the kernel's boot publishes it
+    // (lx::identity): /etc/passwd, /etc/group, the boot user's profile.
+    if let Err(e) = crate::lx::identity::publish() {
+        crate::error!("lx: identity: cannot publish the user database: {e:?}");
+    }
     block::publish();
     // The desktop's wallpaper (`wallpaper=<name>`, else the drawn one:
     // there are no boot files to choose from).
@@ -432,6 +455,15 @@ pub fn boot() -> ! {
     if let Some(names) = cmdline.value("run") {
         bundle::run(names, cmdline.value("args").unwrap_or(""));
     }
+    // `lxrun=/lx/a,/lx/b` (with `lxargs=`, `lxenv=`): Linux programs from
+    // the bundle, as the kernel's `lxrun=` (bundle.rs).
+    if let Some(paths) = cmdline.value("lxrun") {
+        bundle::run_linux(
+            paths,
+            cmdline.value("lxargs").unwrap_or(""),
+            cmdline.value("lxenv").unwrap_or(""),
+        );
+    }
     block::control_thread(0);
     threads::exit()
 }
@@ -448,6 +480,9 @@ pub fn end_of_run() {
         block::BLOCK.read.load(core::sync::atomic::Ordering::Relaxed),
         block::BLOCK.refused.load(core::sync::atomic::Ordering::Relaxed),
     );
+    // The program the page's `run=` or `lxrun=` ran last, and how it
+    // ended.
+    bundle::report_ran();
     crate::info!("web: {}", threads::STARTS);
     crate::info!("web: {}", cpus::report());
     crate::info!("web: {}", cpus::workers_report());

@@ -3,12 +3,13 @@
 //
 //   node wasm/js/node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]
 //
-// --bundle=<file>: the files `run=` runs and loads (xtask's wasm::bundle;
-// kernel/src/web/bundle.rs). `{http_port}` in the command line starts the
+// --bundle=<file>: the files `run=` (or `lxrun=`, a Linux program) runs and
+// loads (xtask's wasm::bundle; kernel/src/web/bundle.rs). `{http_port}` in the command line starts the
 // test HTTP server below on 127.0.0.1 and stands for its port (programs'
-// requests are carried by Node's fetch: wasm/js/http.mjs). When `run=` ends, node-run exits with the
-// last program's exit status (its low byte; 1 for a status whose low byte
-// is 0).
+// requests are carried by Node's fetch: wasm/js/http.mjs). When `run=` or
+// `lxrun=` ends, node-run exits with the last program's exit status (its
+// low byte; 1 for a status whose low byte is 0; a Linux program's is its
+// exit code).
 //
 // The kernel's log goes to standard error. Each line on standard input is
 // a command, answered by one line on standard output (the protocol is in
@@ -144,5 +145,5 @@ input.on('line', (line) => {
   const n = ++commands;
   queue = queue.then(() => command(n, line)).catch((e) => reply(`error ${e?.message ?? e}`));
 });
-// With run=, the run ends at its end (onDone), not here.
-input.on('close', () => queue.then(() => /(^|\s)run=/.test(cmdline) || process.exit(0)));
+// With run= or lxrun=, the run ends at its end (onDone), not here.
+input.on('close', () => queue.then(() => /(^|\s)(lx)?run=/.test(cmdline) || process.exit(0)));

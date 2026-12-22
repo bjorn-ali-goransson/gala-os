@@ -1936,8 +1936,13 @@ WebAssembly" below) from a bundle xtask makes
 program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
 programs started from the desktop), `wasm_cmd` `cmd_prompt`'s (keys
-typed at the Command Prompt), with the page's bundle (about 100
-s for all of them on 4 processors). A failed program scenario's command
+typed at the Command Prompt), with the page's bundle; `wasm_lx_*`
+run the Linux programs of `WASM_LX_PROGRAMS` (`lxrun=`, the ELF and its
+libraries in the bundle by `lx_files`, the resolution gala-um's
+`um_linux_command` uses), each transcript checked against its
+expected.txt as on QEMU and gala-um (`lx_expect::check_boot`) and
+node-run's exit status its exit code (about 100 s for the Windows ones
+on 4 processors, 40 s for the Linux ones). A failed program scenario's command
 is printed: rerun it as is. The bundle takes each program from
 `user/bin`, not from a fresh build: after changing a test program, run
 `cargo xtask export-tests` before `wasm-test`, or the web runs the
@@ -1955,8 +1960,8 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   one per processor (the page has JSPI)`); the `wasm_thread_` twins
   with one per thread (the fallback a page without JSPI gets);
   `wasm-test --workers=thread|cpu` runs every scenario in one mode
-  (a scenario that chooses its own, as `wasm_cpus_test`'s
-  `workers=cpu`, keeps it).
+  (a scenario that chooses its own, as `wasm_cpus_test`'s,
+  `wasm_chain_test`'s and `wasm_fpu_test`'s `workers=cpu`, keeps it).
 - **A program thread must not block a processor's Worker**: a new wait
   in the web platform goes through `cpus::park` (or `cpus::off` where it
   cannot park), never `js::wait` on a program thread alone, or every
@@ -1975,6 +1980,10 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   flags, `RUSTC_BOOTSTRAP=1`, `target/wasm`); a plain `cargo build -p
   gala_wasm` makes a module without shared memory, which the page
   refuses (`the module's memory is not shared`).
+- **A Linux program's wasm scenario takes its files from its QEMU
+  scenario** (`extra_modules` of the `lx_` scenario it names, found by
+  `wasm::lx_base`): a library the program needs goes there, not into
+  the wasm list, and gala-um, QEMU and the web all get it.
 - **A program that passes in gala-um `--interp` but not as a wasm
   scenario** is the web platform's to explain (its threads, clock,
   Workers), not the interpreter's: they share it. Add a program to
@@ -2038,6 +2047,22 @@ translator to WebAssembly", ROADMAP WA milestone 6). Its checks:
 - Each process's `x64wasm:` line says how much ran translated, what
   left translated code and what was dropped; the opcodes it ran most in
   the interpreter (`x64emu:` top line) are what to translate next.
+- Compiling is off the thread with Workers as CPUs (a compile Worker per
+  processor's Worker; ARCHITECTURE "The translator to WebAssembly",
+  Compiling): the `x64wasm:` line's `N compiled on the thread` is 0
+  there and the time the thread lost is `W waits for arrivals`;
+  `x64wasm_compile=thread` compiles on the thread for a comparison (it
+  measures V8's compile at the first call too: modules are warmed), as
+  `x64wasm=diff` always does (what it compares must not depend on when
+  a compile Worker answers).
+  `wasm/js/x64wasm-check.mjs` (run by `wasm-test` without a filter, or
+  alone with Node) checks the Worker side with a real compile Worker.
+  `x64wasm_blocks=on` counts the blocks of each region that ever run.
+- **A module in a Worker's table only at a lookup's request**: an
+  arrival from the compile Worker is made ready, never installed by
+  itself, so a module dropped meanwhile cannot run (`gala_jit_drop`
+  forgets it). A change to x64wasm.mjs keeps that: installing at
+  arrival would put dropped modules in the table until the next sweep.
 
 Pitfalls:
 
