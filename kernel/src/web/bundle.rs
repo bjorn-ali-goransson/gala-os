@@ -9,7 +9,16 @@
 //!
 //! The format, little-endian: a `u32` count of files, then per file a
 //! `u32` length and the bytes of its directory on C: (`Windows/System32`,
-//! empty for C:\), of its name, and of its contents.
+//! empty for C:\), of its name, and of its contents; then a `u32` count
+//! of hard links, per link its directory and name as a file's and the
+//! `u32` index of the file it is another name of. The links are an
+//! install's: busybox-w32's applets in `C:\Program Files\BusyBox`, each
+//! `<applet>.exe` a name of busybox.exe, as `busybox --install` makes
+//! them (busybox-w32 runs the applet its own file name names), at no
+//! cost in bytes. A file in directory `registry` is no file on C: but
+//! registry keys (`nt::registry::load_more`'s format), as the kernel's
+//! `registry` boot modules and gala-um's `--module=registry/<file>`:
+//! the install's Path.
 //!
 //! A Linux program (`lxrun=`) is a file like any other, in the directory
 //! its Linux path names (`/lx/hello_test`: `lx`, `hello_test`), with the
@@ -30,6 +39,20 @@ struct File<'a> {
     directory: &'a str,
     name: &'a str,
     data: &'a [u8],
+}
+
+/// One hard link of the bundle: `directory\name` another name of file
+/// `file` (an index in the files).
+struct Link<'a> {
+    directory: &'a str,
+    name: &'a str,
+    file: usize,
+}
+
+/// A bundle's files and hard links.
+struct Parsed<'a> {
+    files: Vec<File<'a>>,
+    links: Vec<Link<'a>>,
 }
 
 /// A cursor over the bundle's bytes.
@@ -55,8 +78,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Reads the bundle's files out of `bytes`; None if it is malformed.
-fn parse(bytes: &[u8]) -> Option<Vec<File<'_>>> {
+/// Reads the bundle's files and links out of `bytes`; None if it is
+/// malformed (a link to no file among them included).
+fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
     let mut r = Reader { bytes, at: 0 };
     let count = r.word()?;
     let mut files = Vec::new();
@@ -67,7 +91,16 @@ fn parse(bytes: &[u8]) -> Option<Vec<File<'_>>> {
         let data = r.field()?;
         files.push(File { directory, name, data });
     }
-    (r.at == bytes.len()).then_some(files)
+    let count = r.word()?;
+    let mut links = Vec::new();
+    links.try_reserve(count).ok()?;
+    for _ in 0..count {
+        let directory = core::str::from_utf8(r.field()?).ok()?;
+        let name = core::str::from_utf8(r.field()?).ok()?;
+        let file = r.word().filter(|&i| i < files.len())?;
+        links.push(Link { directory, name, file });
+    }
+    (r.at == bytes.len()).then_some(Parsed { files, links })
 }
 
 /// Adds the page's files to C: (`nt::file::add_boot_file`, as boot
@@ -76,13 +109,32 @@ pub fn load() {
     let Some(bytes) = js::bundle() else { return };
     // The files' contents are the bundle's, for good (as boot modules).
     let bytes: &'static [u8] = bytes.leak();
-    let Some(files) = parse(bytes) else {
+    let Some(Parsed { files, links }) = parse(bytes) else {
         crate::error!("web: bundle: {} bytes that are not a bundle; no files added", bytes.len());
         crate::nt::ledger::record("web", "a malformed bundle", bytes.len() as u64);
         return;
     };
     let mut added = 0;
     for f in &files {
+        if f.directory == REGISTRY {
+            // Registry keys, not a file (as the kernel's `registry` boot
+            // modules): loaded before any program starts.
+            let loaded = core::str::from_utf8(f.data)
+                .map_err(|_| crate::nt::status::NtStatus::INVALID_PARAMETER)
+                .and_then(|text| {
+                    crate::nt::registry::load_more(text, crate::nt::platform::system_time())
+                });
+            match loaded {
+                Ok(()) => {
+                    added += 1;
+                    crate::info!("web: bundle: registry keys of {} loaded", f.name);
+                }
+                Err(e) => {
+                    crate::warn!("web: bundle: registry keys of {}: not loaded ({e:?})", f.name)
+                }
+            }
+            continue;
+        }
         match crate::nt::file::add_boot_file(f.directory, f.name, f.data, false) {
             Ok(()) => added += 1,
             Err(e) => crate::warn!("web: bundle: {}/{}: not added ({e:?})", f.directory, f.name),
@@ -93,7 +145,64 @@ pub fn load() {
         files.len(),
         bytes.len() / 1024
     );
+    add_links(&files, &links);
     let _ = FILES.set(files);
+}
+
+/// A bundle's directory (`a/b`; empty: `gala`, `add_boot_file`'s) as
+/// Windows writes it (`a\\b`).
+struct Win<'a>(&'a str);
+
+impl core::fmt::Display for Win<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let dir = if self.0.is_empty() { "gala" } else { self.0 };
+        for (i, part) in dir.split('/').enumerate() {
+            if i > 0 {
+                f.write_str("\\")?;
+            }
+            f.write_str(part)?;
+        }
+        Ok(())
+    }
+}
+
+/// The directory of a bundle's registry keys (`load`).
+const REGISTRY: &str = "registry";
+
+/// Adds the bundle's hard links (`nt::file::add_boot_link`) and logs, per
+/// file and directory, how many were added and where (`web: bundle: 180
+/// of 180 hard links to C:\Program Files\BusyBox\busybox.exe in
+/// C:\Program Files\BusyBox`), and each one that was not and why.
+fn add_links(files: &[File<'_>], links: &[Link<'_>]) {
+    let mut i = 0;
+    while i < links.len() {
+        // A run of links to one file in one directory: one line.
+        let (file, directory) = (links[i].file, links[i].directory);
+        let run =
+            links[i..].iter().take_while(|l| l.file == file && l.directory == directory).count();
+        let target = &files[file];
+        let mut added = 0;
+        for l in &links[i..i + run] {
+            match crate::nt::file::add_boot_link(l.directory, l.name, target.directory, target.name)
+            {
+                Ok(()) => added += 1,
+                Err(e) => crate::warn!(
+                    "web: bundle: link {}/{} to {}/{}: not added ({e:?})",
+                    l.directory,
+                    l.name,
+                    target.directory,
+                    target.name
+                ),
+            }
+        }
+        crate::info!(
+            "web: bundle: {added} of {run} hard links to C:\\{}\\{} in C:\\{}",
+            Win(target.directory),
+            target.name,
+            Win(directory)
+        );
+        i += run;
+    }
 }
 
 /// What `run=` or `lxrun=` runs (one per page).

@@ -706,6 +706,16 @@ the desktop are the same code.
   the website never builds the module; it takes the page bundle
   (`cargo xtask wasm-page`) that images.yml published from main's latest
   green commit, every file checked against the bundle's manifest.
+  Invariant: a GPL program the page bundle ships goes out with its
+  corresponding source, its license and a notice the page links to
+  (busybox-w32: `licenses.txt`, GALA_WEB "The page's Command Prompt"),
+  the source the PREBUILT archive of the very commit its build script
+  checks (xtask refuses a pin that names another).
+- **The bundle** (`web/bundle.rs`; GALA_WEB "The bundle"): the page's
+  files, an install's hard links (busybox-w32's applets beside
+  busybox.exe, as `busybox --install` makes them:
+  `nt::file::add_boot_link`) and registry keys (a `registry` file,
+  `nt::registry::load_more`), all in place before any program runs.
 - **The network**: the TCP stack (`net::tcp::start(None, None, None)`,
   as gala-um's) on its loopback interface alone, started after the NT
   layer (`web: network: the loopback stack is up ...`): 127.0.0.1/8 and
@@ -3943,7 +3953,16 @@ numbers and the version reported to programs depend on it.
   user's environment: user `gala` (as GetUserName says), profile
   `C:\Users\gala` with `AppData\Roaming` and `AppData\Local`,
   `C:\ProgramData`, `C:\Program Files`, COMPUTERNAME `GALA`;
-  `file::init` makes those directories. The computer's names: NetBIOS
+  `file::init` makes those directories. Its `Path` is the machine's, as
+  Windows' logon reads it (`process::logon_path`): `Session
+  Manager\Environment`'s `Path` value, expanded when REG_EXPAND_SZ
+  (`C:\Windows\system32;C:\Windows` from registry.seed), so a directory
+  an installer adds there is on the PATH of what the desktop and the
+  boot start (busybox-w32 on the browser page: GALA_WEB "The page's
+  Command Prompt"); the constant `Path` stands when the value cannot be
+  read. Logged once per value: `process: the logon's Path=...
+  (Session Manager\Environment)`. The user's `HKCU\Environment` is not
+  read yet. The computer's names: NetBIOS
   `GALA`, DNS host `gala` (ws2_32's gethostname agrees), no DNS domain.
 - **KUSER_SHARED_DATA** is mapped ("Time and KUSER_SHARED_DATA").
 - **ntdll** (`nt::ntdll`): if `C:\Windows\System32\ntdll.dll` exists
@@ -10981,7 +11000,8 @@ of their own, clients of it) is the yardstick.
   not have is answered from it all the same (Windows Server 2025). The test uses one property per list, the shape
   both answer alike.
 - **cmd.exe** (`user/cmd`, built as a program and placed in System32;
-  `cmd_test`, the `cmd_prompt` and `wasm_cmd` screen scenarios), from
+  `cmd_test`, the `cmd_prompt`, `wasm_cmd` and `wasm_busybox_cmd` screen
+  scenarios, `busybox_cmd`), from
   `cmd /?`, `help <command>` and observed behaviour:
   - **`/c` and `/k`** (and the switches before them): cmd's documented
     quote rules, then the line; `/c` ends with its `%ERRORLEVEL%` (1 for
@@ -19147,9 +19167,9 @@ PATH.
 - TODO: real symbolic links once the file system has them (winget's
   way), then shims only as the fallback.
 - TODO: programs see PATH as their parent gave it. winget broadcasts
-  WM_SETTINGCHANGE; gala's logon environment does not read
-  `HKCU\Environment` yet (userenv's CreateEnvironmentBlock does), so the
-  test takes the new value from `HKCU\Environment` as a new shell
+  WM_SETTINGCHANGE; gala's logon environment reads the machine's Path
+  but not `HKCU\Environment` yet (userenv's CreateEnvironmentBlock
+  does), so the test takes the new value from `HKCU\Environment` as a new shell
   would.
 
 ### Transactions

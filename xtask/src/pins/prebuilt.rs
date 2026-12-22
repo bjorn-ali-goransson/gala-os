@@ -382,6 +382,18 @@ pub const PREBUILT: &[Prebuilt] = &[
         members: &["bin/busybox.static"],
         excludes: &[],
     },
+    // busybox-w32's corresponding source (GPL-2.0), published beside the
+    // page bundle that ships user/bin/busybox.exe (`cargo xtask
+    // wasm-page`): GitHub's archive of the commit user/busybox/build.sh
+    // builds (`git archive` of that commit, gzipped), not unpacked. The
+    // SHA-256 pinned at the first fetch.
+    Prebuilt {
+        name: "busybox-w32-source",
+        url: "https://github.com/rmyorston/busybox-w32/archive/5f09fb446adf81d005f0aad9dc47eca19ac3b74c.tar.gz",
+        checksum: "5fe1444e4a15aa6b5f96590016df1ac994803eaf2d4042a5ec856289ad924839",
+        members: &["5f09fb446adf81d005f0aad9dc47eca19ac3b74c.tar.gz"],
+        excludes: &[],
+    },
     Prebuilt {
         name: "busybox-linux",
         url: "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox",

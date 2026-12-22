@@ -11,12 +11,14 @@ boots, is drawn on a canvas and takes the page's pointer, keys and wheel;
 programs run, their hot x86-64 code translated to WebAssembly and the
 rest in the interpreter (ARCHITECTURE "The translator to WebAssembly",
 "The x86-64 interpreter"), their files from the page's bundle: hello.exe and
-115 of gala-um's test programs pass as wasm scenarios
-(`wasm_<program>`); GUI programs show their windows on the canvas
+116 of gala-um's test programs pass as wasm scenarios
+(`wasm_<program>`; busybox-w32's `busybox` among them); GUI programs show their windows on the canvas
 (`wasm_gui_test`: gui_test_headless's screen check) and start from the
 desktop (`wasm_launch`: the start menu's tiles, Win+E: gui_test, File
 Explorer, Task Manager; `wasm_cmd`: the Command Prompt's tile and
-commands typed at gala's cmd.exe in its console window); Linux programs
+commands typed at gala's cmd.exe in its console window;
+`wasm_busybox_cmd`: busybox-w32's commands typed there, "The page's
+Command Prompt"); Linux programs
 run through the same interpreter ("Linux programs": 71 of them as
 `wasm_lx_*` scenarios, forks included); the website publishes the page
 ("The published page").
@@ -131,11 +133,14 @@ its script) around this directory's loader. How the two pipelines hand
 it over (WORKFLOW "The website"):
 
 1. `cargo xtask wasm-page <dir>` writes the page bundle: `gala_wasm.wasm`
-   (2.8 MiB), `bundle.bin` (the start menu's programs, PAGE_PROGRAMS,
-   4.2 MiB; nothing run at boot), `gala.mjs`, `worker.mjs`, `page.mjs`,
-   and `manifest.json`: format 1, the commit, whether the tree had
-   changes (`dirty`), the build's date, the boot's command line, the
-   programs, and each file's size and SHA-256.
+   (4.5 MiB), `bundle.bin` (the start menu's programs and busybox-w32,
+   PAGE_PROGRAMS, 5.5 MiB; nothing run at boot), the loader (`gala.mjs`,
+   `worker.mjs`, `page.mjs` and the rest of PAGE_LOADER), busybox-w32's
+   corresponding source, its license and `licenses.txt`, the notice the
+   page links to ("The page's Command Prompt"; 3.6 MiB, not downloaded
+   to run the page), and `manifest.json`: format 1, the commit, whether
+   the tree had changes (`dirty`), the build's date, the boot's command
+   line, the programs, and each file's size and SHA-256.
 2. images.yml's `page` job builds it nightly from main's latest green
    commit (none when the published one is that commit's already) and
    uploads it to the R2 bucket's `web/latest/`
@@ -464,26 +469,80 @@ the shared memory are copied before `TextDecoder` or
 
 The files programs need, which a kernel gets as boot modules: a `u32`
 count, then per file three fields of a `u32` length and its bytes: the
-directory on C: (`Windows/System32`; empty for C:\), the name, the
-contents (little-endian). xtask's `wasm::bundle` makes it for a
-scenario's `run=` from `um_modules`, the resolution gala-um's runs use
-(a program's DLLs, its data files). The page's bundle (`wasm-serve`,
+directory on C: (`Windows/System32`; empty for C:\gala, as a boot
+module's), the name, the contents; then a `u32` count of hard links,
+per link its directory and name as a file's and the `u32` index of the
+file it is another name of (little-endian). A file in directory
+`registry` is registry keys, not a file (`nt::registry::load_more`'s
+format, as the kernel's `registry` boot modules and gala-um's
+`--module=registry/<file>`), loaded before any program runs: `web:
+bundle: registry keys of <file> loaded`. xtask's `wasm::bundle` makes it
+for a scenario's `run=` from `um_modules`, the resolution gala-um's runs
+use (a program's DLLs, its data files). The page's bundle (`wasm-serve`,
 and the scenarios of `PAGE_SCENARIOS`) also carries the start menu's
 programs, `PAGE_PROGRAMS`, where its tiles look for them: cmd.exe and
 conhost.exe (Command Prompt), gui_test.exe in C:\gala (Hello window),
-taskmgr.exe (Task Manager) and explorer.exe (File Explorer), with the
-DLLs their import tables name, closed over the DLLs' own
-(`program_dlls`), and those a program loads at run time, listed beside
-it: 17 files, about 4.2 MiB (xtask prints it; the kernel logs `web:
-bundle: N of M files added (K KiB)`). The module itself is 2.8 MiB. The page gives it to the boot
-Worker (`new Gala({ bundle })`); the kernel copies it out with
-`gala_bundle_read` in 16 MiB pieces, adds its files to C: and logs `web:
-bundle: N of M files added (K KiB)`. A program the start menu asks for (a
+taskmgr.exe (Task Manager) and explorer.exe (File Explorer), and
+busybox-w32 ("The page's Command Prompt" below), with the DLLs their
+import tables name, closed over the DLLs' own (`program_dlls`), and
+those a program loads at run time, listed beside it: 21 files and 180
+links, about 5.5 MiB (xtask prints it). The module itself is 4.5 MiB.
+The page gives it to the boot Worker (`new Gala({ bundle })`); the
+kernel copies it out with `gala_bundle_read` in 16 MiB pieces, adds its
+files to C: and logs `web: bundle: N of M files added (K KiB)`, then its
+links (`nt::file::add_boot_link`), one line per file and directory they
+name: `web: bundle: 180 of 180 hard links to C:\Program
+Files\BusyBox\busybox.exe in C:\Program Files\BusyBox`, and a warning
+for each link not added and why. A program the start menu asks for (a
 tile, Win+E, Ctrl+Shift+Esc) is started from it as on the kernel
 (`action::start_from_menu`: `desktop: start menu starts ...`). `run=`
 runs the programs from C:\ on a "run" thread, logging `run: <program> finished with status
 ...` and the interpreter's `x64emu: ...` line for each, and calls
 `gala_run_done` with the last status.
+
+### The page's Command Prompt
+
+The page's cmd has busybox-w32's commands (ROADMAP WA milestone 5):
+`ls`, `cat`, `grep`, `sed`, `vi`, `head`, `wc`, `find`, `sh` and the
+rest of its 180 applets, typed by name, and pipelines between them and
+cmd's own commands (`echo hi | wc -c`). It is installed the way a
+busybox-w32 user installs it: busybox.exe in `C:\Program Files\BusyBox`
+and, beside it, each applet's `<applet>.exe` a hard link of it, what
+`busybox --install` makes there (busybox-w32 runs the applet its own
+file name names). The bundle carries the links ready made
+(`PAGE_BUSYBOX`: the list is user/busybox/applets.txt, `busybox
+--list`'s), so they cost it a few bytes each where copies would cost
+700 KiB each, and the page runs nothing at boot to make them; the QEMU
+twin, `busybox_cmd`, runs the real `busybox --install`
+(CreateHardLinkA). The directory is on the machine's Path as an
+installer puts it there: the bundle's `registry/busybox.regseed` sets
+`Session Manager\Environment`'s `Path`, which the logon environment
+reads (`nt::process::logon_path`; `process: the logon's Path=...` once
+per value), so cmd finds `ls` there through PATH and PATHEXT as on
+Windows. cmd's own commands (`dir`, `echo`, `type`, `cd`, `set`...) stay
+cmd's: it looks for them before PATH. A command that is nowhere gets
+cmd's "'name' is not recognized ..." message.
+
+busybox-w32 is GPL-2.0, so the page publishes its corresponding source
+beside the binary: `cargo xtask wasm-page` puts the archive of the
+commit user/busybox/build.sh builds
+(`busybox-w32-<commit>.tar.gz`, GitHub's `git archive` of it, pinned
+by SHA-256 as `busybox-w32-source` in PREBUILT and checked against
+build.sh's `COMMIT=`), its license (`busybox-w32-LICENSE.txt`, out of
+the archive) and `licenses.txt` (what the page runs, its licenses,
+where the source is) into the page bundle, listed in the manifest like
+every file; the try page links to `/try/licenses.txt` ("Licenses and
+source code"). They are not part of what a visitor downloads to run the
+page. busybox.exe adds 702 KiB to `bundle.bin` and its DLLs that the
+page had not yet (msvcrt, ws2_32, mswsock) 250 KiB.
+
+wasm-test's `wasm_busybox_cmd` types at the page's Command Prompt
+(xtask BUSYBOX_CMD_SCREEN): `ls c:\`, `echo hi | wc -c | sed
+"s/^/count=/"`, a file `grep` reads, `sh -c "echo sum=$((40+2))"`, the
+count of `busybox --list` and a command that is nowhere, each output
+checked in the log (the console's output is there, between the
+kernel's lines); `wasm_busybox` is the QEMU `busybox` scenario's
+pipelines inside busybox's own `sh`.
 
 ## Linux programs
 
@@ -514,7 +573,7 @@ exit status its exit code; `wasm_thread_lx_*` in the fallback mode,
 fails. lx_dyn and lx_dyn_pie (glibc, ld.so from C:) take about a second
 each in Node; lx_epoll and lx_socket's TCP runs on the loopback stack
 ("Sockets" above). Left out, named in `WASM_LX_PROGRAMS`: the scenarios
-a state dump ends, the long QEMU ones (busybox, httpd, GIMP, Inkscape)
+a state dump ends, the long QEMU ones (Linux busybox, httpd, GIMP, Inkscape)
 and the Wayland and X11 programs. The published page carries no Linux
 program yet (`PAGE_PROGRAMS`: ROADMAP WA milestone 4 has the plan).
 
@@ -570,6 +629,14 @@ desktop through `desktop::inject` and bumps `read`.
   web server is up: <url>`. Nginx's access log is
   `C:\nginx\logs\access.log` (nginx-web.conf), its error log the
   kernel's log.
+- The bundle: `web: bundle: N of M files added (K KiB)`, `web: bundle:
+  registry keys of <file> loaded` (or why not), one line per run of
+  hard links (`web: bundle: 180 of 180 hard links to C:\Program
+  Files\BusyBox\busybox.exe in C:\Program Files\BusyBox`) and a warn
+  line for each link not added with its status; then the logon's
+  `process: the logon's Path=... (Session Manager\Environment)`, the
+  PATH cmd searches: a command it cannot find (cmd's "'name' is not
+  recognized ...", `%ERRORLEVEL%` 9009) is read against these.
 - The loopback stack: `web: network: the loopback stack is up ...` at
   boot (or `... did not start (<why>)`), the stack's `net: ...` counters
   and the sockets still open in the end-of-run report, `statedump: net:

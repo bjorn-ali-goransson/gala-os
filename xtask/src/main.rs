@@ -2400,6 +2400,20 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("busybox_script", "bcryptprimitives.dll", "Windows/System32"),
     ("busybox_script", "user/bin/busybox.exe", "gala"),
     ("busybox_script", "user/busybox/script.sh", "gala"),
+    // busybox-w32 installed as the page installs it (GALA_WEB "The page's
+    // Command Prompt"): in C:\Program Files\BusyBox, on the machine's
+    // Path (busybox.regseed), run from cmd by its applets' names.
+    ("busybox_cmd", "ntdll.dll", "Windows/System32"),
+    ("busybox_cmd", "kernel32.dll", "Windows/System32"),
+    ("busybox_cmd", "ws2_32.dll", "Windows/System32"),
+    ("busybox_cmd", "mswsock.dll", "Windows/System32"),
+    ("busybox_cmd", "msvcrt.dll", "Windows/System32"),
+    ("busybox_cmd", "advapi32.dll", "Windows/System32"),
+    ("busybox_cmd", "user32.dll", "Windows/System32"),
+    ("busybox_cmd", "bcryptprimitives.dll", "Windows/System32"),
+    ("busybox_cmd", "user/bin/cmd.exe", "gala"),
+    ("busybox_cmd", "user/bin/busybox.exe", "Program Files/BusyBox"),
+    ("busybox_cmd", "user/busybox/busybox.regseed", "registry"),
     ("tcc", "ntdll.dll", "Windows/System32"),
     ("tcc", "kernel32.dll", "Windows/System32"),
     ("tcc", "ws2_32.dll", "Windows/System32"),
@@ -13893,6 +13907,36 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "aXc",
             "count=2",
             "busybox.exe (pid 4) exited with status 0x00000003",
+        ],
+    },
+    Scenario {
+        // ROADMAP WA milestone 5's twin (`wasm_busybox_cmd`): busybox-w32
+        // in C:\\Program Files\\BusyBox, its directory on the machine's
+        // Path (user/busybox/busybox.regseed, which the logon reads), and
+        // gala's cmd running
+        //   busybox --install & ls C:\\ & echo hi | wc -c | sed "s/^/count=/"
+        //   & sh -c "echo sum=$((40+2))"
+        //   & busybox --list | wc -l | sed "s/^/applets=/"
+        //   & dir /b "C:\\Program Files\\BusyBox\\ls.exe" & nosuch
+        // `busybox --install` makes each applet's hard link beside
+        // busybox.exe (CreateHardLinkA), as a busybox-w32 user installs
+        // it; the page's bundle carries the same links ready made. Then
+        // the applets by name (cmd finds them on the Path), the pipelines
+        // cmd joins (echo's "hi " and CR LF: 5 bytes), as many applets as
+        // the page links (user/busybox/applets.txt), and a command that
+        // is nowhere: cmd's message, `/c`'s exit code 1.
+        name: "busybox_cmd",
+        cmdline: "qemu_exit run=cmd.exe args=/c%20busybox%20--install%20%26%20ls%20C%3A%5C%20%26%20echo%20hi%20%7C%20wc%20-c%20%7C%20sed%20%22s/%5E/count=/%22%20%26%20sh%20-c%20%22echo%20sum=$((40+2))%22%20%26%20busybox%20--list%20%7C%20wc%20-l%20%7C%20sed%20%22s/%5E/applets=/%22%20%26%20dir%20/b%20%22C%3A%5CProgram%20Files%5CBusyBox%5Cls.exe%22%20%26%20nosuch",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "process: the logon's Path=C:\\Windows\\system32;C:\\Windows;C:\\Program Files\\BusyBox (Session Manager\\Environment)",
+            "ProgramData",
+            "count=5",
+            "sum=42",
+            "applets=181",
+            "ls.exe",
+            "'nosuch' is not recognized as an internal or external command,",
+            "cmd.exe (pid 4) exited with status 0x00000001",
         ],
     },
     Scenario {
@@ -25557,6 +25601,219 @@ const CMD_PROMPT_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// busybox-w32's commands typed at the page's Command Prompt
+/// (`wasm_busybox_cmd`; GALA_WEB "The page's Command Prompt"): the start
+/// menu's tile as CMD_PROMPT_SCREEN clicks it, then `ls c:\`, a
+/// pipeline from cmd's `echo` through `wc -c` and `sed`, a file `grep`
+/// reads, `sh`'s arithmetic, the count of `busybox --list` (the applets
+/// the bundle links), and a command that is nowhere, which gets cmd's
+/// own message. Each waits for the one before it to print (the console's
+/// output is in the log, between the kernel's lines: `sed` labels the
+/// counts so that a line of the log names them).
+const BUSYBOX_CMD_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: session 1 is live",
+    steps: &[
+        ScreenStep {
+            after: "",
+            // To the start button (640, 776), a click: the menu.
+            input: &["mouse_move 0 255", "mouse_move 0 121", "mouse_button 1", "mouse_button 0"],
+            pixels: &[PixelCheck::AnyIn(398, 226, 32, 32, 0x333333)], // Command Prompt
+        },
+        ScreenStep {
+            after: "",
+            // The Command Prompt's tile (414, 242), a click.
+            input: &[
+                "mouse_move -226 -255",
+                "mouse_move 0 -255",
+                "mouse_move 0 -24",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[],
+        },
+        ScreenStep { after: "desktop: shown window 'cmd.exe'", input: &[], pixels: &[] },
+        ScreenStep {
+            after: "gala's own cmd.exe, written from Microsoft's documentation.",
+            // ls c:\
+            input: typed!("l", "s", "spc", "c", "shift-semicolon", "backslash"),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "ProgramData",
+            // echo hi | wc -c | sed "s/^/count=/"
+            input: typed!(
+                "e",
+                "c",
+                "h",
+                "o",
+                "spc",
+                "h",
+                "i",
+                "spc",
+                "shift-backslash",
+                "spc",
+                "w",
+                "c",
+                "spc",
+                "minus",
+                "c",
+                "spc",
+                "shift-backslash",
+                "spc",
+                "s",
+                "e",
+                "d",
+                "spc",
+                "shift-apostrophe",
+                "s",
+                "slash",
+                "shift-6",
+                "slash",
+                "c",
+                "o",
+                "u",
+                "n",
+                "t",
+                "equal",
+                "slash",
+                "shift-apostrophe"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "count=5",
+            // echo galaxy>g.txt
+            input: typed!(
+                "e",
+                "c",
+                "h",
+                "o",
+                "spc",
+                "g",
+                "a",
+                "l",
+                "a",
+                "x",
+                "y",
+                "shift-dot",
+                "g",
+                "dot",
+                "t",
+                "x",
+                "t"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "",
+            // grep -n lax g.txt
+            input: typed!(
+                "g", "r", "e", "p", "spc", "minus", "n", "spc", "l", "a", "x", "spc", "g", "dot",
+                "t", "x", "t"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "1:galaxy",
+            // sh -c "echo sum=$((40+2))"
+            input: typed!(
+                "s",
+                "h",
+                "spc",
+                "minus",
+                "c",
+                "spc",
+                "shift-apostrophe",
+                "e",
+                "c",
+                "h",
+                "o",
+                "spc",
+                "s",
+                "u",
+                "m",
+                "equal",
+                "shift-4",
+                "shift-9",
+                "shift-9",
+                "4",
+                "0",
+                "shift-equal",
+                "2",
+                "shift-0",
+                "shift-0",
+                "shift-apostrophe"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "sum=42",
+            // busybox --list | wc -l | sed "s/^/applets=/"
+            input: typed!(
+                "b",
+                "u",
+                "s",
+                "y",
+                "b",
+                "o",
+                "x",
+                "spc",
+                "minus",
+                "minus",
+                "l",
+                "i",
+                "s",
+                "t",
+                "spc",
+                "shift-backslash",
+                "spc",
+                "w",
+                "c",
+                "spc",
+                "minus",
+                "l",
+                "spc",
+                "shift-backslash",
+                "spc",
+                "s",
+                "e",
+                "d",
+                "spc",
+                "shift-apostrophe",
+                "s",
+                "slash",
+                "shift-6",
+                "slash",
+                "a",
+                "p",
+                "p",
+                "l",
+                "e",
+                "t",
+                "s",
+                "equal",
+                "slash",
+                "shift-apostrophe"
+            ),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "applets=181",
+            // nosuch
+            input: typed!("n", "o", "s", "u", "c", "h"),
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "'nosuch' is not recognized as an internal or external command,",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(200, 200, 40, 40, 0x0c0c0c), // the console's background
+                PixelCheck::AnyIn(64, 94, 900, 540, 0xcccccc), // its text
+            ],
+        },
+    ],
+};
+
 /// gui_test's window: 400 x 300 at (100, 100); the desktop's frame is a
 /// 1-pixel outline and a 32-pixel caption (Windows 11's metrics), so its
 /// client area starts at (101, 133) (kernel/src/nt/desktop). The screen is
@@ -26269,6 +26526,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wasm_launch", WASM_LAUNCH_SCREEN),
     ("wasm_taskmgr", WASM_TASKMGR_SCREEN),
     ("wasm_cmd", CMD_PROMPT_SCREEN),
+    ("wasm_busybox_cmd", BUSYBOX_CMD_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("install_bios", DESKTOP_AT_BOOT_SCREEN),
     ("install_gui", DESKTOP_AT_BOOT_SCREEN),
