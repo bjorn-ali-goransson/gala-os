@@ -7389,8 +7389,11 @@ Firefox and Safari are not supported for now.
       runtime program gala-um runs passes interpreted (release build;
       none needed a fix): kernel32_test (2.1M instructions, 0.7 s in a
       debug build), kernel32_misc_test (1.9M, 0.9 s), cxx_eh_test (MSVC's
-      vcruntime140 and gala's ucrtbase; 1.6M, 0.6 s), seh_test (0.4M,
-      0.1 s) and getprocaddress_test (0.5M, 0.2 s) joined the ratchet;
+      vcruntime140 and gala's ucrtbase; 1.6M, 0.6 s) and
+      getprocaddress_test (0.5M, 0.2 s) joined the ratchet; seh_test
+      passes `um --interp` too (0.4M) but is no gala-um scenario (its
+      scenario reads the kernel's `events=` lines, which gala-um does
+      not apply);
       kernel32_sync_test (11M, 4.5 s in a debug build, most of it its
       own waits) and threadpool_test (2.8M, 3.5 s) pass and are left to
       `um-test --interp` for their cost. msvcrt_test, ucrt_test,

@@ -20913,7 +20913,6 @@ const INTERP_PROGRAMS: &[&str] = &[
     "rtl_test",
     "section_test",
     "security_test",
-    "seh_test",
     "setupapi_test",
     "setupcab_test",
     "slc_test",

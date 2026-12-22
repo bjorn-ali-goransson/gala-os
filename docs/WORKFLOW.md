@@ -2071,7 +2071,7 @@ milestone 2). Its checks, all in `cargo xtask test`:
 - `cargo xtask um-test --interp [filter]`: gala-um scenarios with
   `um --interp` (the filter as `boot-test`'s: a substring, `name$`, or
   a comma list; `_` tries nearly all). Without a filter it runs the
-  ratchet `INTERP_PROGRAMS` (about 75 s in a debug build): a program
+  ratchet `INTERP_PROGRAMS` (about a minute in a debug build): a program
   that passes is added there in the same commit as what made it pass;
   one that takes seconds interpreted is left out, named in the list's
   comment. A scenario its state dump ends (suspend_test, winshot_test,

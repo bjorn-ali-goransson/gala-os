@@ -1732,7 +1732,7 @@ the same on Windows, gala-um, `--interp` and the web platform. The decoder's len
 instruction of gala's own x64 binaries in user/bin, and of its x86
 ones decoded in 32-bit mode (`cargo xtask x64emu-decode-check`).
 The programs: `cargo xtask um-test --interp`, the gala-um scenarios run
-interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 124 programs, from
+interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 123 programs, from
 hello and the tier-1 tests importing nothing to DLL-heavy ones).
 
 ## The x64 JIT on ARM64
