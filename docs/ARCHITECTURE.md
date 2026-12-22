@@ -735,20 +735,23 @@ once as it had, and could not pin one (the processor number was always
   quantum of `QUANTUM_TICKS` (10 ms); affinity is a hard mask.
 - **Scheduling points**, all on the thread itself: a platform wait
   (`threads::wait`, unless the wake came first), a sleep, the page's
-  HTTP answer (`cpus::off`), a yield (NtYieldExecution, a zero delay:
-  handed on only to a waiting thread), its end, and `cpus::point` at
-  each system call's, exception's and interruption's return (after the
-  user-return hook) and at each budget's end of its interpreter
-  (`x64_interp::Host::budget_end`). At a point the thread moves if its
+  HTTP answer (`cpus::off`, or a park), a yield (NtYieldExecution, a
+  zero delay: handed on only to a waiting thread), its end, and
+  `cpus::boundary` at the top of its interpreter's loop
+  (`x64_interp::Host::boundary`: after each system call's, exception's
+  and interruption's return, each budget's end and each exit of
+  translated code). At a point the thread moves if its
   quantum is spent while a queued thread may run there (to the queue's
   tail: round robin) or if its mask no longer allows its processor.
   `SetThreadAffinityMask` on the caller moves it at its system call's
   return; on another running thread it sets the thread's stop word
   (`threads::poke`), so translated code leaves at its next block and the
   interpreter at its budget's end.
-- **Mechanism**: each thread still has its Worker; one waiting for a
-  processor blocks on its own condition variable until a thread that
-  gives one up grants it (`deliver`).
+- **Mechanism**: "Workers as CPUs" below: one Worker per processor
+  whose threads suspend their stacks (JSPI), or, where the page lacks
+  JSPI, one Worker per thread, which blocks on its own condition
+  variable until a thread that gives a processor up grants it
+  (`deliver`).
 - **What programs see**: RDTSCP's TSC_AUX and NtGetCurrentProcessorNumber
   are the thread's processor; ContextSwitches (SystemProcessInformation)
   counts the times it was given one.
@@ -785,7 +788,7 @@ Limits: a thread's kernel code is not preempted (a long system call
 keeps its processor to its return: the watchdog's line); a thread in the
 interpreter (not translated code) moves for its affinity at its
 budget's end, up to 100,000 instructions later; helper threads run
-beside the N processors; a thread still costs a Worker.
+beside the N processors (on Workers of their own).
 
 Tests: `sched::cpus`'s host tests (free processors then the queue, the
 last processor preferred, a quantum handed on only to a waiting thread,
@@ -798,83 +801,154 @@ shared-memory ping-pong on two processors with few context switches,
 event round trips between threads pinned apart); every wasm scenario
 on 2 processors.
 
-### Workers as CPUs (the plan)
+### Workers as CPUs
 
-ROADMAP WA milestone 6 step 3.2, not built: one Worker per processor,
-gala's processors above as the scheduler, and threads multiplexed on
+ROADMAP WA milestone 6 step 3.2: one Worker per processor, gala's
+processors above as the scheduler, and program threads multiplexed on
 the Workers, so a thread that waits costs no Worker. Each Worker has its
 own instance of the module (4.2 MiB, compiled per instance) and its own
-compiled copies of the translated modules it runs. Measured: the
-desktop with gui_test, File Explorer and Task Manager started
-(`wasm_launch`) makes 10 threads, helpers included, so 10 Workers;
-programs with thread pools of their own make more.
+compiled copies of the translated modules it runs, so Workers are what
+memory follows. Two modes, chosen at boot (`cpus::choose_workers`):
 
-- **Why a thread needs its Worker today**: a thread that blocks is in
-  the middle of the kernel (an NT service's wait), on its Worker's
-  WebAssembly call stack, which an engine does not let code save or
-  move. Its shadow stack (the 1 MiB `spawn` allocates) and its
-  thread-local storage are linear memory and would move; the call stack
-  does not. So multiplexing needs the engine's stack switching:
-  JavaScript Promise Integration (JSPI).
-- **The switch**: each processor's Worker runs a loop (JavaScript) over
-  what its processor is granted. A thread's entry is called through
-  `WebAssembly.promising` (a stack of its own), and the processor wait
-  (`leave`'s, `point`'s) through an import wrapped in
-  `WebAssembly.Suspending`: a thread that gives its processor up
-  suspends its stack there, the Worker's loop sets `__stack_pointer` and
-  `__tls_base` (both exported already) to the next thread's and starts
-  it or resumes it (resolving the promise its suspension returned). A
-  thread's thread-locals stay its own: they are its storage block,
-  found through `__tls_base`. The kernel's code does not change; the
-  scheduling points are this step's.
-- **Pinning**: a suspended stack belongs to the Worker it was made on.
-  A thread stays on its processor while it has a stack: the policy gets
-  a binding per queued thread (`Queued.bound`), and a mask that excludes
-  its processor, or balancing, moves only a thread at a user-mode
-  boundary (a budget's end, a system call's return): its interpreter
-  state (`x64emu::Cpu`: registers, lazy flags, the FXSAVE image, the
-  mode) goes to its record, its stack ends with a throw (as
-  `gala_thread_exit`'s), and the target Worker starts
-  `x64_interp::run` from the record (`gala_thread_resume`). What a
-  Worker keeps per thread (the translator's slots in its function
-  table) is keyed by Worker, and a moved thread's own cache of slots is
-  dropped.
-- **What must not block a processor's Worker**: a block that does not
-  give the processor up blocks every thread of that Worker. Every block
-  of a program thread goes through `leave`/`come_back` already (waits,
-  sleeps, the page's HTTP answer); `Atomics.wait` stays for the helper
-  threads, which keep Workers of their own. The platform's own std
-  mutexes are never held at a point, and the spin-lock invariant above
-  holds (a holder suspended on the Worker of a thread spinning for its
-  lock would never run again). The watchdog's line names a block that
-  breaks it.
-- **For free**: a Worker that suspends returns to its event loop, so a
-  promise reaches it: `WebAssembly.compile` off the thread ("The
-  translator to WebAssembly", open question 3).
+- **One per processor** (`workers=cpu`, the default where the page has
+  JSPI's standard API: `WebAssembly.Suspending` and
+  `WebAssembly.promising`, Chrome and Edge 137 and later, Node 24).
+- **One per thread** (`workers=thread`, the fallback where it has not:
+  Firefox, Safari, an older Chrome): each thread has its Worker, which
+  blocks (`Atomics.wait`) while its thread waits or waits for a
+  processor. The policy and the scheduling points are the same.
 
-Decisions it needs (the owner's):
-1. JSPI's standard API (`WebAssembly.Suspending`, `WebAssembly.promising`)
-   is in Chrome and Edge from 137. Node 22.23 (CI's pin; V8 12.4) has
-   neither, only an older experimental API behind
-   `--experimental-wasm-jspi`, so the Node tests need a newer Node.
-2. One Worker per thread dropped, or kept as the mechanism where JSPI is
-   missing (Firefox, Safari, an older Chrome), chosen by feature
-   detection: the policy and the points are the same, so keeping it
-   costs little. The recommendation is to keep it.
-3. Cost against benefit, measured first: Workers and memory per Worker
-   on File Explorer's start and the desktop's (the end-of-run report's
-   threads made), a JSPI suspension and resumption against a Worker's
-   condition-variable handoff (switch counts per second, not wall time).
+Helper threads (timers, the page's input, the tick, the run and control
+threads) keep Workers of their own in both: they block in
+`Atomics.wait`, which a processor's Worker must not.
 
-Tests (each first): a program whose threads outnumber the processors
-(`user/cpus_test`: 2N + 1 threads that spin on a shared barrier without
-system calls, so only preemption lets them all arrive, each then seeing
-a processor number below N, as on Windows), at `cpus=1` and `cpus=2`;
-smp_test and smpsched_test; suspension, APCs and termination of a
-thread waiting for a processor (suspend_test, apc_test, thread_test
-twins at `cpus=1`); the Workers made in the end-of-run report bounded by
-the processors and the helper threads. The measure is the switch counts
-of `web: processors:` and the Workers made, not elapsed time.
+- **Why a stack switch**: a thread that blocks is in the middle of the
+  kernel (an NT service's wait), on its Worker's WebAssembly call stack,
+  which an engine does not let code save or move. Its shadow stack (the
+  1 MiB its spawn allocates) and its thread-local storage are linear
+  memory; the call stack is the engine's. JSPI lets a stack suspend.
+- **A processor's Worker** (`worker.mjs`'s `cpuLoop`) runs, one turn at
+  a time, the thread its processor's word names (`cpus::RUN[k]`: the
+  holder's launch block, `threads::Launch`, written under the
+  processors' lock at every grant and release; 0 when free, waited on
+  with `Atomics.waitAsync`). A turn resumes a suspended stack of that
+  thread (`__stack_pointer` and `__tls_base` set back first), or starts
+  a fresh one (`gala_thread_start` through `WebAssembly.promising`, its
+  storage initialized with `__wasm_init_tls`), or restarts a moved one
+  (`gala_thread_resume`, its storage kept: `__tls_base` set to its
+  block). A turn ends when the thread suspends or its stack ends.
+- **Giving the processor up in the kernel** (a wait for a processor, a
+  preemption or yield in the middle of a service): the thread suspends
+  its stack in `gala_cpu_switch` (a `WebAssembly.Suspending` import)
+  after its processor is handed on. A suspended stack belongs to its
+  Worker, so the thread is **bound**: the policy queues it with
+  `Queued.bound` (`Processors::acquire_bound`, `point_in`'s `bind`), and
+  only that processor takes it, whatever its mask says, until it is
+  back at a user-mode boundary.
+- **Moving at a user-mode boundary** (`x64_interp::Host::boundary`, at
+  the top of the interpreter's loop: a system call's, exception's or
+  interruption's return, a budget's end, translated code's exit): a
+  thread due to move (its quantum spent with a thread waiting, its mask
+  no longer allowing its processor, a yield handed on) saves its
+  interpreter state (`x64emu::Cpu`: registers, lazy flags, FXSAVE image,
+  mode) into its record (`PerThread.moved`), requeues unbound, marks its
+  launch block for a restart (`threads::moving`) and ends its stack with
+  a throw (`gala_thread_move`, as `gala_thread_exit`'s). Whichever
+  processor takes it next restarts it there (`entry::resume_user` into
+  `x64_interp::resume`). The block's `live` word keeps a moved thread
+  from running on two stacks: a Worker waits for it to clear before it
+  starts or restarts the thread.
+- **Waits park**: a program thread's platform wait, sleep and the page's
+  HTTP answer (`threads::wait`, `sleep_ms`, `http::wait_answer`) give the
+  processor up and, if still nothing to wait for under the caller's lock
+  (`cpus::park`'s `arm`), park: the stack suspends with the thread in no
+  queue. A wake claims it under the same lock (`claim`) and gives it its
+  processor back (`unpark`: queued bound, or at once if it is free). A
+  deadline or a watched word (HTTP's exchange state) is the tick
+  thread's (`watch_parked`, every millisecond).
+- **The translator's slots** in a Worker's function table are the
+  Worker's: a thread's cache of slots (`jit.rs`) is dropped when it runs
+  on another Worker than before, and modules dropped are swept per
+  processor (`DEAD_SEEN` per processor).
+
+Invariants:
+- A thread runs on at most one stack: its suspended stack is resumed
+  only by its Worker (it is bound), and a moved thread is restarted
+  only once its old stack ended (`live`).
+- A program thread on a processor's Worker never blocks it: every block
+  goes through `park` (waits, sleeps, HTTP) or `suspend` (the processor
+  waits). What still uses `Atomics.wait` (a block that cannot park: a
+  spin lock held, or a call that does not go through them) blocks the
+  Worker's other threads with it, and says so (`web: thread N blocks
+  processor K's Worker in Atomics.wait`).
+- The spin-lock invariant above holds, and matters more: a holder
+  suspended on the Worker of a thread spinning for its lock would
+  never run again. The platform's std mutexes are never held at a
+  point.
+- No JavaScript frame is between a thread's start and its suspension
+  (imports called from the kernel return before it suspends), or the
+  engine refuses to suspend (`SuspendError`: `web: thread N could not
+  suspend its stack on processor K's Worker`, then the trap's report).
+
+Measured (Node 24.24, `cpus=2` but `wasm_launch`'s 4; the end-of-run
+`web: page:` and `web: processors:` lines; the handoff is the time from
+a processor's grant to the thread running on it):
+
+| run | mode | Workers made | resident | switches | handoffs, mean |
+|---|---|---|---|---|---|
+| `wasm_launch` (desktop, 3 programs) | thread | 15 | 654 MiB | 11 | none waited |
+| | cpu | 10 (4 for processors) | 594 MiB | 16 | 16, 1.4 ms |
+| `wasm_kernel32_sync_test` | thread | 39 | 442 MiB | 29,539 | 4,377 (condition variables), 32 µs |
+| | cpu | 9 (2 for processors) | 315 MiB | 37,960 | 37,570 (stacks resumed), 18 µs |
+| `wasm_threadpool_test` | thread | 29 | 422 MiB | 3,013 | 23, 280 µs |
+| | cpu | 12 (2) | 336 MiB | 1,205 | 1,149, 87 µs |
+
+With one Worker per processor, a thread that waits and is woken switches
+twice (its stack suspends, then resumes): that is the switches and
+handoffs it adds; a JSPI resumption costs less than a Worker's wake on
+its condition variable, and Workers no longer grow with a program's
+threads (the pool keeps one Worker ready for helper threads, against
+four).
+
+Limits: a parked thread's deadline or watched word is seen within the
+tick's millisecond, not at once; a thread bound to its processor waits
+for it while another is free (until its next boundary); helper threads
+still cost a Worker each; the first turn of a processor's Worker pays
+for the module's instantiation there (the `on processors' Workers`
+thread starts).
+
+Observability: `web: workers: one per processor (WHY): N Workers,
+program threads multiplexed on them ...` or `web: workers: one per thread
+(WHY)` at boot (WHY: `the page has JSPI`, `the page has no JSPI`,
+`workers=thread`, `workers=cpu`; a warning for `workers=cpu` without
+JSPI); at `run=`'s end and in the state dump, `web: workers: one per
+processor (WHY): N Workers ran P program threads (Worker k: T threads, S
+switches (a starts, b resumes, c restarts), d suspensions, e stacks ended
+at a boundary; ...); M stacks ended at a boundary, X of them restarted on
+another Worker; H helper threads on Workers of their own`; `web:
+processors:` adds the handoffs (`stacks resumed or restarted` or
+`condition variables`) with their mean and longest; the state dump's
+`statedump: web: thread N (name): on processor K | parked (waiting) |
+waiting for a processor; a Worker of its own | its stack on processor
+K's Worker | no stack (moved: ...) | no Worker yet`; Node's `web: page:
+N Workers made (P for processors, ...) ...; the process's R MiB
+resident` at the end.
+
+Tests: `sched::cpus`'s host tests for binding (a bound thread waits for
+its processor while another is free, a free processor goes to the first
+queued thread that may run there, a bound point ignores the mask);
+`user/cpus_test` (2N + 1 threads spin on a shared barrier without
+system calls, so only preemption lets them all arrive, each seeing a
+processor number below N, as on Windows): `wasm_cpus_test`,
+`wasm_cpu1_cpus_test` (both `workers=cpu`, checking N Workers ran 2N + 2
+program threads) and `wasm_thread_cpus_test`; the `wasm_cpu1_` twins
+(cpus_test, thread_test, apc_test, wait_test, smpsched_test,
+kernel32_thread_test: waits, APCs, suspension and a thread's end with
+every program thread on one Worker); every wasm scenario in the default
+mode, and the `wasm_thread_` twins (14 programs of threads, waits,
+APCs, processors, timers, the I/O completion port and the thread pool)
+in the fallback; `cargo xtask wasm-test --workers=thread|cpu` runs
+every scenario in one mode.
 
 **gala's system DLLs built native** (milestone 6 step 3's second half
 as first written) is not part of this step. It is XT step 3's boundary

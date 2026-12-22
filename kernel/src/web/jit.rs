@@ -21,7 +21,12 @@
 //!   instance's slot in the Worker's function table (one kernel instance
 //!   per Worker, so one table per Worker);
 //! - the thread (`THREAD`): its context block and TLB in linear memory,
-//!   the generation its TLB is of, the slots it knows.
+//!   the generation its TLB is of, the slots it knows, keyed by the Worker
+//!   it learnt them on (with Workers as CPUs a thread that moves to
+//!   another processor's Worker drops them: `Thread::on`);
+//! - with Workers as CPUs, the processor's Worker: how much of the list
+//!   of dropped modules it was told (`DEAD_SEEN`), whichever of its
+//!   threads told it.
 //!
 //! The code's state is precise at every exit (x64wasm's invariant: a
 //! block's memory probes come before any change to registers or flags),
@@ -137,6 +142,11 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// seen to its Worker to free (`THREAD.dead_seen`). A limit: 4 bytes per
 /// module ever dropped, for the page's life.
 static DEAD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// With Workers as CPUs, how much of `DEAD` each processor's Worker was
+/// handed (by any thread it runs; `Thread::sweep`).
+static DEAD_SEEN: [core::sync::atomic::AtomicUsize; crate::sched::cpus::MAX] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::sched::cpus::MAX];
 
 /// Every thread's mark (`x64wasm::shoot`): whether it is inside
 /// translated code, and of which space. A mark lives as long as its
@@ -523,7 +533,12 @@ struct Thread {
     generation: u64,
     /// Module id -> its slot in this Worker's function table.
     slots: BTreeMap<u32, u32>,
-    /// How much of `DEAD` it has handed to its Worker.
+    /// The Worker `slots` are of (Workers as CPUs: its processor; NONE:
+    /// one Worker per thread, the thread's own).
+    on: u32,
+    /// How much of `DEAD` it has handed to its Worker (one Worker per
+    /// thread) or taken out of `slots` (Workers as CPUs: the Worker's own
+    /// count is `DEAD_SEEN`).
     dead_seen: usize,
     /// Its mark in `MARKS`: inside translated code or not.
     mark: &'static Mark,
@@ -532,6 +547,9 @@ struct Thread {
 std::thread_local! {
     static THREAD: RefCell<Option<Thread>> = const { RefCell::new(None) };
 }
+
+/// `Thread::on` with one Worker per thread.
+const NOT_MULTIPLEXED: u32 = u32::MAX;
 
 impl Thread {
     fn new() -> Option<Thread> {
@@ -545,8 +563,15 @@ impl Thread {
             let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
             marks.try_push(mark).ok()?;
         }
-        let mut t =
-            Thread { ctx, tlb, generation: u64::MAX, slots: BTreeMap::new(), dead_seen: 0, mark };
+        let mut t = Thread {
+            ctx,
+            tlb,
+            generation: u64::MAX,
+            slots: BTreeMap::new(),
+            on: NOT_MULTIPLEXED,
+            dead_seen: 0,
+            mark,
+        };
         t.clear_tlb();
         Some(t)
     }
@@ -572,12 +597,29 @@ impl Thread {
     /// pool Worker serves thread after thread; the page ignores ids it
     /// does not hold).
     fn sweep(&mut self) {
+        // With Workers as CPUs: slots learnt on another processor's
+        // Worker are not this one's (the thread moved).
+        let here = super::cpus::here();
+        let on = here.unwrap_or(NOT_MULTIPLEXED);
+        if on != self.on {
+            self.slots.clear();
+            self.on = on;
+        }
         let dead = DEAD.lock().unwrap_or_else(|e| e.into_inner());
         for &id in &dead[self.dead_seen.min(dead.len())..] {
             self.slots.remove(&id);
-            super::js::jit_drop(id);
+            if here.is_none() {
+                super::js::jit_drop(id);
+            }
         }
         self.dead_seen = dead.len();
+        // The Worker's own count: one thread of it hands each id once.
+        if let Some(seen) = here.and_then(|k| DEAD_SEEN.get(k as usize)) {
+            let from = seen.swap(dead.len(), core::sync::atomic::Ordering::Relaxed);
+            for &id in &dead[from.min(dead.len())..] {
+                super::js::jit_drop(id);
+            }
+        }
     }
 
     /// The TLB entries a MEM exit's access needs (`ctx.exit_va`,

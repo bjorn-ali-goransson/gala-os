@@ -122,11 +122,17 @@ pub trait Host {
     /// Whether the thread is to pass through the hook now (asked since
     /// the last call).
     fn take_interrupt() -> bool;
-    /// A budget ran out (no lock held, outside `mm::reach`): where a
-    /// platform that hands out processors itself preempts the thread (the
-    /// web platform's, kernel/src/web/cpus.rs). Nothing elsewhere: the
-    /// kernel's tick preempts, gala-um's host does.
-    fn budget_end() {}
+    /// A user-mode boundary: the top of the thread's loop, `cpu` whole
+    /// (every register, the mode, the x87/SSE state) between two of its
+    /// instructions, after the user-return hook of whatever left the
+    /// interpreter (a system call, an exception, a budget's end), no lock
+    /// held, outside `mm::reach` and translated code. Where a platform
+    /// that hands out processors itself preempts the thread (the web
+    /// platform's, kernel/src/web/cpus.rs), and where it may move the
+    /// thread to another host thread: it keeps `cpu` and never returns,
+    /// and `resume` goes on from it there. Nothing elsewhere: the kernel's
+    /// tick preempts, gala-um's host does.
+    fn boundary(_cpu: &Cpu) {}
     /// The thread's x87/SSE state (an FXSAVE image) as the NT layer left
     /// it, before the interpreter runs again.
     #[cfg(host_std)]
@@ -1448,6 +1454,13 @@ fn save_regs<H: Host>(cpu: &Cpu) -> UserRegs {
 pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> ! {
     let mut cpu = Cpu { gs_base, fs_base: H::fs_base(), ..Cpu::default() };
     load_regs::<H>(&mut cpu, regs);
+    resume::<S, H>(space, cpu)
+}
+
+/// Goes on running the thread's program code from `cpu`, as `run` does:
+/// the state `Host::boundary` kept when it moved the thread to another
+/// host thread (the web platform's Workers as CPUs), or `run`'s start.
+pub fn resume<S: GuestSpace, H: Host>(space: &S, mut cpu: Cpu) -> ! {
     let mut bus = SpaceBus {
         space,
         generation: space.generation(),
@@ -1464,6 +1477,7 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
     // changed) goes on without it unless a budget's worth has run.
     let mut since_hook = 0;
     loop {
+        H::boundary(&cpu);
         H::running_at(Some(cpu.rip));
         let started = crate::nt::platform::monotonic_ns();
         let mut jit = JitWork::default();
@@ -1503,7 +1517,6 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
                 if cs != mode && since_hook < H::BUDGET {
                     continue;
                 }
-                H::budget_end();
                 if !H::take_interrupt() {
                     continue;
                 }

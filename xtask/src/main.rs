@@ -4633,9 +4633,11 @@ commands:
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
                wasm-test [filter] [--x64wasm=<off|on|diff>: every scenario in that
-               mode of the translator to WebAssembly]; without a filter, the
-               translator's tests (kernel/x64wasm, in Node) first; `test
-               --no-wasm` leaves it out of the gate
+               mode of the translator to WebAssembly] [--workers=<thread|cpu>:
+               every scenario with one Worker per thread, or one per processor
+               (Workers as CPUs, JSPI; the default where Node has it)]; without
+               a filter, the translator's tests (kernel/x64wasm, in Node) first;
+               `test --no-wasm` leaves it out of the gate
   wasm-serve   build it and serve it to a browser on 127.0.0.1 (cross-origin
                isolated): wasm-serve [--port N] [--run=<program>.exe[,...]: serve
                their bundle; the URL it prints runs them] [--check: load it in
@@ -4785,6 +4787,7 @@ fn main() -> ExitCode {
         Some("wasm-test") => wasm::wasm_test_in(
             args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str),
             args.iter().find_map(|a| a.strip_prefix("--x64wasm=")),
+            args.iter().find_map(|a| a.strip_prefix("--workers=")),
         ),
         Some("replay-test") => replay_test(release),
         Some("fault-test") => fault_test(

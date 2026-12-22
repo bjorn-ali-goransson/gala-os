@@ -32,7 +32,8 @@ page").
 | `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`PAGE_LOADER`: `gala.mjs`, `worker.mjs`, `x64wasm.mjs`, `page.mjs`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "run=<program>.exe"` | one program in Node (wasm-test's bundles are `target/wasm/<scenario>.bundle.bin`); exits with the program's status (its low byte, 1 when that is 0 and the status is not) |
 
-Needs Node 22 or later (`XTASK_NODE` names another binary) and, for
+Needs Node 24 or later, for JSPI (`XTASK_NODE` names another binary;
+CI pins 24.24.0) and, for
 `--check`, Playwright where Node's `require` finds it (a global install,
 `NODE_PATH`). The page's command line is `?cmdline=` (default
 `presenter=test`); `wallpaper=`, `presenter=` and the kernel's other
@@ -73,10 +74,13 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
 - `wasm/src/lib.rs`: the module's exports (`gala_boot`,
   `gala_thread_start`, `gala_boot_tls`, `gala_memory_end`) and its global allocator.
 - `wasm/js/gala.mjs`: the page's side, for Node and the browser: the
-  shared memory, a Worker per kernel thread, the web block (frame,
+  shared memory, the Workers (one per processor for program threads
+  where the page has JSPI, else one per thread; one per helper
+  thread), the web block (frame,
   input ring, control requests), DOM key codes to scan codes.
-- `wasm/js/worker.mjs`: one kernel thread: the instance, its stack and
-  storage, the imports.
+- `wasm/js/worker.mjs`: one kernel thread, or a processor's program
+  threads (`cpuLoop`): the instance, the stacks and storage, the
+  imports.
 - `wasm/js/x64wasm.mjs`: the translator's Worker side: a module's
   bytes compiled and instantiated on the shared memory, its `run` put
   in the kernel's function table (`gala_jit_bind`), dropped modules'
@@ -278,10 +282,21 @@ The page's main thread never waits (`Atomics.wait` is not allowed
 there): it polls or uses `Atomics.waitAsync`. Every wait of the kernel
 is on a Worker.
 
-A program thread's Worker runs it only while the thread holds one of
-gala's processors (`cpus=`; kernel/src/web/cpus.rs, ARCHITECTURE
-"Processors"): a thread that wants one while all are taken blocks its
-Worker on a condition variable of its own until one is handed to it.
+A program thread runs only while it holds one of gala's processors
+(`cpus=`; kernel/src/web/cpus.rs, ARCHITECTURE "Processors"). Where the
+page has JSPI (`WebAssembly.Suspending`, `WebAssembly.promising`:
+Chrome and Edge 137, Node 24), program threads do not get a Worker
+each: the kernel asks for one per processor (`gala_cpu_workers`, the
+page's `cpus` message), and each runs the threads its processor is
+given, one turn at a time (worker.mjs `cpuLoop`, ARCHITECTURE "Workers
+as CPUs"): a thread spawned there is admitted to a processor
+(`cpus::admit`) instead of `gala_spawn`; one that gives its processor up
+or waits suspends its stack in `gala_cpu_switch`; one that moves at a
+user-mode boundary ends its stack (`gala_thread_move`) and is restarted
+by whichever processor's Worker takes it (`gala_thread_resume`). The
+pool then keeps one Worker ready, for helper threads. Without JSPI, or
+with `workers=thread`, each program thread has its Worker, which blocks
+on a condition variable of its own while it waits for a processor.
 `web: processors: ...` at `run=`'s end and in the end-of-run report says
 how they were shared (switches, preemptions, moves for an affinity,
 yields, the longest wait for one); the state dump lists each processor's
@@ -299,7 +314,12 @@ Worker's bundle), `gala_run_done` (the page's `onDone`),
 compiled on first use; 0 and a log line when the Worker refuses it),
 `gala_jit_drop` (ids of dropped modules, their slots freed),
 `gala_http` (an op of an HTTP exchange, posted to the page's main
-thread: "HTTP"); and
+thread: "HTTP"), and Workers as CPUs' `gala_jspi` (whether the page
+has JSPI), `gala_cpu_workers` (make a Worker per processor, given the
+processors' words), `gala_cpu_switch` (a `WebAssembly.Suspending`: the
+thread's stack suspends until its processor's Worker resumes it) and
+`gala_thread_move` (ends the stack for a move); the module exports
+`gala_thread_resume` beside `gala_thread_start`; and
 `env.memory`, the shared memory. Bytes read from
 the shared memory are copied before `TextDecoder` or
 `crypto.getRandomValues` see them (neither takes a shared buffer).
@@ -361,7 +381,11 @@ desktop through `desktop::inject` and bumps `read`.
   synchronously, waiting out a full pipe), a program's line kept whole
   by the line discipline (`web/line.rs`).
   The platform's lines start with `web:`; the page's own with `web:
-  page:` (Node's version, the memory at start, Workers made at the end).
+  page:` (Node's version and whether it has JSPI, the memory at start,
+  the Workers made at the end: for processors, on the pool, and the
+  process's resident memory). The Worker mode chosen and why, and what
+  each processor's Worker ran: `web: workers: ...` (ARCHITECTURE
+  "Workers as CPUs", Observability).
 - Each thread's start latency (from `spawn` to `start`): `web: thread
   N (name) started T ms after it was made, on a new Worker` when over
   10 ms (info: a new Worker is slow by nature, the boot's threads before

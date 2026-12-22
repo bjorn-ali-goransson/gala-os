@@ -1,19 +1,22 @@
-//! The browser's threads, waits and clock: one Web Worker per NT thread
-//! (and per NT-layer helper thread) on the one shared memory, a mutex and
-//! condition variable per thread for `prepare_wait`/`wait`/`wake` (the
-//! standard library's, which wait with `memory.atomic.wait32`), and the
-//! page's clocks. As gala-um's threads (kernel/src/hosted/threads.rs),
-//! with Workers for host threads.
+//! The browser's threads, waits and clock: Web Workers on the one shared
+//! memory, a mutex and condition variable per thread for
+//! `prepare_wait`/`wait`/`wake` (the standard library's, which wait with
+//! `memory.atomic.wait32`), and the page's clocks. As gala-um's threads
+//! (kernel/src/hosted/threads.rs), with Workers for host threads.
 //!
 //! A thread is made here (its id, its stack and its thread-local storage
-//! from the heap) and started by the page: `js::spawn` hands it to one of
+//! from the heap). A helper thread, and a program thread with one Worker
+//! per thread, is started by the page: `js::spawn` hands it to one of
 //! the page's started Workers (its pool: the module already
 //! instantiated, waiting for a thread), or, when none is idle, asks the
 //! page's main thread for a new Worker. Either sets its stack pointer and
 //! storage and calls `gala_thread_start(id)` (wasm/src/lib.rs), which is
-//! `start` here. How long that took is each thread's start latency
-//! (`StartStats`: the end-of-run report and the state dump; a slow one
-//! is a warn line).
+//! `start` here. With Workers as CPUs (cpus.rs) a program thread is
+//! admitted to the processors instead, and the Worker of the first
+//! processor it is given starts it from its launch block (`Launch`); a
+//! wait parks it (`park_wait`) instead of blocking a Worker. How long a
+//! start took is the thread's start latency (`StartStats`: the end-of-run
+//! report and the state dump; a slow one is a warn line).
 //! A thread's stack has no guard page: a canary at its end is checked at
 //! every wait, so an overflow is reported instead of corrupting the heap
 //! silently.
@@ -34,6 +37,26 @@ pub const STACK: usize = 1 << 20;
 /// The canary at the low end of a thread's stack (`check_stack`).
 const CANARY: u64 = 0x6761_6c61_5f73_7461; // "gala_sta"
 const CANARY_WORDS: usize = 8;
+
+/// A program thread's launch block (Workers as CPUs): what a processor's
+/// Worker reads when the processor's word names it (cpus.rs `RUN`;
+/// worker.mjs `cpuLoop`, its `LAUNCH` offsets): the thread, its stack's
+/// top, its storage, how it starts (`FRESH`: `gala_thread_start`, its
+/// storage initialized; `RESTART`: `gala_thread_resume`, its storage
+/// kept), and whether a stack of it lives (1 from a Worker's start of it
+/// to that stack's end: a Worker that would start it waits for 0, so a
+/// moved thread never runs on two stacks).
+#[repr(C)]
+pub struct Launch {
+    tid: AtomicU32,
+    top: AtomicU32,
+    tls: AtomicU32,
+    state: AtomicU32,
+    live: AtomicU32,
+}
+
+const FRESH: u32 = 0;
+const RESTART: u32 = 1;
 
 #[derive(Default)]
 struct WaitState {
@@ -65,6 +88,10 @@ struct Slot {
     how: AtomicU32,
     /// Its processor (a program thread's: cpus.rs).
     cpu: cpus::PerThread,
+    /// A program thread (else a helper, or the boot thread).
+    program: bool,
+    /// Its launch block (Workers as CPUs).
+    launch: Launch,
 }
 
 static SLOTS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
@@ -73,8 +100,9 @@ std::thread_local! {
     static CURRENT: core::cell::Cell<Option<ThreadId>> = const { core::cell::Cell::new(None) };
 }
 
-fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize) -> ThreadId {
+fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize, program: bool) -> ThreadId {
     let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let tid = slots.len() as u32 + 1;
     slots.push(Arc::new(Slot {
         name,
         state: Mutex::new(WaitState::default()),
@@ -86,9 +114,48 @@ fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize) -> Threa
         made_ns: AtomicU64::new(0),
         how: AtomicU32::new(0),
         cpu: cpus::PerThread::new(),
+        program,
+        launch: Launch {
+            tid: AtomicU32::new(tid),
+            top: AtomicU32::new(0),
+            tls: AtomicU32::new(0),
+            state: AtomicU32::new(FRESH),
+            live: AtomicU32::new(0),
+        },
     }));
     // Id 0 is never used (the kernel's boot thread).
     ThreadId::from_raw(slots.len())
+}
+
+/// The address of thread `id`'s launch block (cpus.rs's `RUN`).
+pub(super) fn launch(id: ThreadId) -> usize {
+    slot(id).map_or(0, |s| &s.launch as *const Launch as usize)
+}
+
+/// Thread `id` (the caller) moves (cpus.rs `boundary`): the Worker that
+/// takes it next restarts it from what it kept.
+pub(super) fn moving(id: ThreadId) {
+    if let Some(s) = slot(id) {
+        s.launch.state.store(RESTART, Relaxed);
+    }
+}
+
+/// The program threads and helper threads made so far.
+pub fn program_and_helper_counts() -> (usize, usize) {
+    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let programs = slots.iter().filter(|s| s.program).count();
+    // The boot thread (no stack of its own) is neither.
+    let helpers = slots.iter().filter(|s| !s.program && s.stack_low != 0).count();
+    (programs, helpers)
+}
+
+/// The state dump's line of each program thread: its processor and its
+/// Worker (cpus.rs `dump_thread`).
+pub fn dump() {
+    let slots: Vec<Arc<Slot>> = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (i, s) in slots.iter().enumerate() {
+        cpus::dump_thread(ThreadId::from_raw(i + 1), s.name, &s.cpu);
+    }
 }
 
 fn slot(id: ThreadId) -> Option<Arc<Slot>> {
@@ -105,7 +172,7 @@ pub fn current() -> ThreadId {
     CURRENT.with(|c| match c.get() {
         Some(id) => id,
         None => {
-            let id = new_slot("boot", None, 0);
+            let id = new_slot("boot", None, 0, false);
             c.set(Some(id));
             id
         }
@@ -127,13 +194,35 @@ pub fn count() -> usize {
     SLOTS.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
-/// Starts `entry(arg)` on a new thread (a Worker the page makes);
-/// `setup` runs first on it.
+/// Starts `entry(arg)` on a new helper thread (a Worker of its own, the
+/// page's); `setup` runs first on it.
 pub fn spawn(
     name: &'static str,
     entry: fn(usize),
     arg: usize,
     setup: impl FnOnce() + Send + 'static,
+) -> Result<ThreadId, SpawnError> {
+    spawn_in(name, entry, arg, setup, false)
+}
+
+/// Starts `entry(arg)` on a new program thread (`setup` first): a Worker
+/// of its own, or with Workers as CPUs the Worker of the first processor
+/// it is given.
+pub fn spawn_program(
+    name: &'static str,
+    entry: fn(usize),
+    arg: usize,
+    setup: impl FnOnce() + Send + 'static,
+) -> Result<ThreadId, SpawnError> {
+    spawn_in(name, entry, arg, setup, true)
+}
+
+fn spawn_in(
+    name: &'static str,
+    entry: fn(usize),
+    arg: usize,
+    setup: impl FnOnce() + Send + 'static,
+    program: bool,
 ) -> Result<ThreadId, SpawnError> {
     let mut stack: Vec<u64> = Vec::new();
     stack.try_reserve_exact(STACK / 8).map_err(|_| SpawnError::OutOfMemory)?;
@@ -159,13 +248,24 @@ pub fn spawn(
         setup();
         entry(arg);
     });
-    let id = new_slot(name, Some(run), low);
+    let id = new_slot(name, Some(run), low, program);
     // The stack grows down from its top, 16-byte aligned.
     let top = (low + STACK) & !15;
     let Ok(raw) = u32::try_from(id.as_usize()) else { return Err(SpawnError::OutOfMemory) };
     let made = slot(id);
     if let Some(s) = &made {
         s.made_ns.store(raw_ns(), Relaxed);
+        s.launch.top.store(top as u32, Relaxed);
+        s.launch.tls.store(tls as u32, Relaxed);
+    }
+    if program && cpus::multiplexed() {
+        // Its first processor's Worker starts it (cpus.rs `RUN`).
+        if let Some(s) = &made {
+            s.how.store(CPU_STARTED, Relaxed);
+        }
+        STARTS.cpus.given.fetch_add(1, Relaxed);
+        cpus::admit(id);
+        return Ok(id);
     }
     // The page may start it before this returns: what it says of how is
     // recorded after, and `start` waits for nothing of it.
@@ -248,22 +348,33 @@ impl core::fmt::Display for Latency {
 }
 
 /// How the page started the threads it was given (`spawn`, `start`): on
-/// the started Workers of its pool, or on new ones.
+/// the started Workers of its pool, on new ones, or (Workers as CPUs) on
+/// the Worker of the first processor a program thread was given.
 pub struct StartStats {
     pooled: Latency,
     fresh: Latency,
+    cpus: Latency,
 }
 
-pub static STARTS: StartStats = StartStats { pooled: Latency::new(), fresh: Latency::new() };
+pub static STARTS: StartStats =
+    StartStats { pooled: Latency::new(), fresh: Latency::new(), cpus: Latency::new() };
 
-/// `thread starts: on the pool's Workers ...; on new Workers ...`.
+/// `Slot::how` of a program thread its processor's Worker starts.
+const CPU_STARTED: u32 = 3;
+
+/// `thread starts: on the pool's Workers ...; on new Workers ...[; on
+/// processors' Workers ...]`.
 impl core::fmt::Display for StartStats {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
             "thread starts: on the pool's Workers {}; on new Workers {}",
             self.pooled, self.fresh
-        )
+        )?;
+        if cpus::multiplexed() {
+            write!(f, "; on processors' Workers {}", self.cpus)?;
+        }
+        Ok(())
     }
 }
 
@@ -275,7 +386,20 @@ pub fn start(id: u32) -> ! {
     CURRENT.with(|c| c.set(Some(id)));
     if let Some(s) = slot(id) {
         let latency = raw_ns().saturating_sub(s.made_ns.load(Relaxed));
-        let fresh = s.how.load(Relaxed) == js::Started::Fresh as u32;
+        let how = s.how.load(Relaxed);
+        if how == CPU_STARTED {
+            // On the Worker of the processor it was given: its wait for
+            // one is part of its latency, which is no Worker's.
+            STARTS.cpus.record(raw, latency);
+            cpus::begin_here(false);
+            let run = s.start.lock().unwrap_or_else(|e| e.into_inner()).take();
+            match run {
+                Some(run) => run(),
+                None => crate::error!("web: thread {raw} started with nothing to run"),
+            }
+            exit()
+        }
+        let fresh = how == js::Started::Fresh as u32;
         if fresh { &STARTS.fresh } else { &STARTS.pooled }.record(raw, latency);
         if latency > SLOW_START_NS {
             // `how` may not be stored yet when the start beat `spawn`'s
@@ -307,8 +431,30 @@ pub fn start(id: u32) -> ! {
     exit()
 }
 
+/// A moved program thread's restart (`gala_thread_resume`, Workers as
+/// CPUs), on the Worker of the processor it was given, on its own stack
+/// and storage (kept: `CURRENT` is its id already): its program code goes
+/// on from the interpreter state it kept (cpus.rs `boundary`).
+pub fn restart(id: u32) -> ! {
+    if current_if_known() != Some(ThreadId::from_raw(id as usize)) {
+        crate::error!(
+            "web: thread {id} restarted on storage that is thread {:?}'s",
+            current_if_known().map(ThreadId::as_usize)
+        );
+    }
+    cpus::begin_here(true);
+    match cpus::take_moved() {
+        Some(cpu) => super::entry::resume_user(cpu),
+        None => {
+            crate::error!("web: thread {id} restarted with no state kept to go on from");
+            exit()
+        }
+    }
+}
+
 /// Ends the calling thread: its processor goes to the next thread, its
-/// Worker unwinds and closes.
+/// Worker unwinds and closes (with Workers as CPUs, its stack ends and
+/// its processor's Worker runs the next).
 pub fn exit() -> ! {
     cpus::exit_thread();
     js::thread_exit()
@@ -336,7 +482,8 @@ pub fn prepare_wait(deadline: Option<u64>) {
 }
 
 /// Waits for `wake` or the deadline `prepare_wait` set, off its
-/// processor (cpus.rs) unless the wake came first.
+/// processor (cpus.rs) unless the wake came first: blocking its Worker
+/// (one per thread), or parked (Workers as CPUs).
 pub fn wait() -> WakeReason {
     let Some(s) = slot(current()) else { return WakeReason::Woken };
     {
@@ -346,7 +493,43 @@ pub fn wait() -> WakeReason {
             return WakeReason::Woken;
         }
     }
+    if cpus::multiplexed() && s.cpu.takes() {
+        return park_wait(&s);
+    }
     cpus::off(|| wait_on(&s))
+}
+
+/// `wait` with Workers as CPUs: the thread parks (its stack suspended, its
+/// processor given up) until a wake or its deadline (the tick thread's
+/// look), and checks again holding its processor. One that cannot park (a
+/// spin lock held) blocks its Worker and keeps its processor, as with one
+/// Worker per thread.
+fn park_wait(s: &Slot) -> WakeReason {
+    loop {
+        let until = {
+            let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.woken {
+                state.woken = false;
+                return WakeReason::Woken;
+            }
+            match state.deadline {
+                Some(d) if ticks() >= d => return WakeReason::TimedOut,
+                Some(d) => cpus::Until::Tick(d),
+                None => cpus::Until::Woken,
+            }
+        };
+        let parked = cpus::park(until, |t| {
+            let state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+            let due = state.woken || state.deadline.is_some_and(|d| ticks() >= d);
+            if !due {
+                cpus::mark_parked(t);
+            }
+            !due
+        });
+        if !parked {
+            return wait_on(s);
+        }
+    }
 }
 
 fn wait_on(s: &Slot) -> WakeReason {
@@ -376,8 +559,16 @@ fn wait_on(s: &Slot) -> WakeReason {
 
 pub fn wake(id: ThreadId) {
     if let Some(s) = slot(id) {
-        s.state.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
+        let claimed = {
+            let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.woken = true;
+            // Parked (Workers as CPUs): it wants its processor back.
+            cpus::claim(&s.cpu)
+        };
         s.wake.notify_all();
+        if claimed {
+            cpus::unpark(id);
+        }
     }
 }
 
@@ -431,6 +622,26 @@ pub fn stop_requested() -> bool {
 pub fn sleep_ms(ms: u64) {
     if ms == 0 {
         cpus::point(true);
+        return;
+    }
+    if cpus::multiplexed() && slot(current()).is_some_and(|s| s.cpu.takes()) {
+        // Parked until the page's clock reaches its end (the tick
+        // thread's look); a wake meanwhile parks it again.
+        let end = raw_ns().saturating_add(ms.saturating_mul(1_000_000));
+        while raw_ns() < end {
+            let parked = cpus::park(cpus::Until::Ns(end), |t| {
+                let due = raw_ns() >= end;
+                if !due {
+                    cpus::mark_parked(t);
+                }
+                !due
+            });
+            if !parked {
+                // It cannot park (a spin lock held): it blocks its Worker.
+                std::thread::sleep(Duration::from_nanos(end.saturating_sub(raw_ns())));
+                return;
+            }
+        }
         return;
     }
     cpus::off(|| std::thread::sleep(Duration::from_millis(ms)))
@@ -510,6 +721,7 @@ pub fn start_ticks(callback: fn(u64)) {
         loop {
             sleep_ms(1);
             callback(ticks());
+            cpus::watch_parked();
             n = n.wrapping_add(1);
             if n.is_multiple_of(100) {
                 cpus::watch();

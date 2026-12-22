@@ -115,6 +115,7 @@ pub fn run(names: &str, args: &str) {
         // they shared gala's processors.
         crate::info!("web: {}", threads::STARTS);
         crate::info!("web: {}", super::cpus::report());
+        crate::info!("web: {}", super::cpus::workers_report());
         js::run_done(status);
     }
     if let Err(e) = threads::spawn("run", run_thread, 0, || {}) {

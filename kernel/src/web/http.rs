@@ -70,8 +70,13 @@ fn ask(
     let addr = x as *const Exchange as usize;
     js::http(op as u32, addr, data, p, n);
     let deadline = js::now_ns() + f64::from(timeout_ms) * 1e6;
-    // Off the thread's processor while the page answers (cpus.rs).
-    super::cpus::off(|| wait_answer(x, addr, deadline))
+    // Off the thread's processor while the page answers (cpus.rs): parked
+    // with Workers as CPUs (`block`), else its Worker blocks.
+    if super::cpus::multiplexed() {
+        wait_answer(x, addr, deadline)
+    } else {
+        super::cpus::off(|| wait_answer(x, addr, deadline))
+    }
 }
 
 /// `ask`'s wait for the page's answer, at most until `deadline`.
@@ -81,13 +86,33 @@ fn wait_answer(x: &Exchange, addr: usize, deadline: f64) -> Result<i32, Failure>
         if left <= 0.0 {
             js::http(Op::Close as u32, addr, &[], 0, 0);
             while x.state.load(Ordering::SeqCst) == 0 {
-                js::wait(&x.state, 0, None);
+                block(x, None);
             }
             return Err(Failure::TimedOut);
         }
-        js::wait(&x.state, 0, Some(left.ceil() as u64));
+        block(x, Some(left.ceil() as u64));
     }
     Ok(x.result.load(Ordering::SeqCst))
+}
+
+/// Waits while `x` is not answered, at most `ms`: parked with Workers as
+/// CPUs (the tick thread looks at the word every millisecond), else (or
+/// when the thread cannot park) on the word, blocking its Worker.
+fn block(x: &Exchange, ms: Option<u64>) {
+    let until_ns = ms.map_or(u64::MAX, |ms| {
+        super::threads::raw_ns().saturating_add(ms.saturating_mul(1_000_000))
+    });
+    let addr = x.state.as_ptr() as usize;
+    let parked = super::cpus::park(super::cpus::Until::Word { addr, expected: 0, until_ns }, |t| {
+        let due = x.state.load(Ordering::SeqCst) != 0;
+        if !due {
+            super::cpus::mark_parked(t);
+        }
+        !due
+    });
+    if !parked {
+        js::wait(&x.state, 0, ms);
+    }
 }
 
 /// Starts `request` (hosthttp's form): the exchange's id and the

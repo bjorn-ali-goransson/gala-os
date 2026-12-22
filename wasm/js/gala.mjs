@@ -1,7 +1,10 @@
 // gala in WebAssembly: the page's side (ROADMAP WA; docs/GALA_WEB.md).
 // Runs on the page's main thread (a browser page, or Node's main thread in
-// node-run.mjs): it makes the shared memory and a Worker per kernel thread
-// (worker.mjs instantiates the module on each), and talks to the kernel
+// node-run.mjs): it makes the shared memory and the Workers (worker.mjs
+// instantiates the module on each): one per kernel thread, or, with
+// Workers as CPUs (the kernel's choice where the page has JSPI: `jspi`),
+// one per gala processor for program threads and one per helper thread
+// (kernel/src/web/cpus.rs), and talks to the kernel
 // through the web block (kernel/src/web/block.rs): it reads the console
 // session's frame there and writes the page's input and requests.
 //
@@ -265,6 +268,11 @@ export class Gala {
     this.origin = performance.timeOrigin + performance.now();
     this.cpus = Math.max(1, Math.min(64,
       (globalThis.navigator && navigator.hardwareConcurrency) || 1));
+    // JSPI's standard API (Workers as CPUs: the kernel multiplexes program
+    // threads on one Worker per processor where the page has it).
+    this.jspi = typeof WebAssembly.Suspending === 'function' &&
+      typeof WebAssembly.promising === 'function';
+    this.processorWorkers = 0;
     this.trapped = null;
     this.started = 0;
     this.pool = makePool();
@@ -323,6 +331,7 @@ export class Gala {
       cmdline: this.cmdline,
       origin: this.origin,
       cpus: this.cpus,
+      jspi: this.jspi,
       ...extra,
     };
   }
@@ -360,6 +369,17 @@ export class Gala {
       case 'spawn':
         this.spawn(m);
         break;
+      case 'cpus':
+        // Workers as CPUs: one Worker per processor, each running the
+        // thread its processor's word names.
+        for (let k = 0; k < m.n; k++) this.newWorker({ processor: k, runAt: m.runAt, name: `processor ${k}` });
+        this.processorWorkers += m.n;
+        // Only helper threads start on the pool's Workers now (program
+        // threads run on the processors'), and few start after the
+        // boot: one kept ready is enough.
+        this.poolSize = Math.min(this.poolSize, 1);
+        this.log(`web: page: ${m.n} Workers for gala's processors (JSPI); the pool keeps ${this.poolSize} ready for helper threads\n`);
+        break;
       case 'idle':
         // A new pool Worker is ready.
         this.poolStarting--;
@@ -388,9 +408,12 @@ export class Gala {
         this.out(m.bytes);
         break;
       case 'exit': {
-        // The thread ended; its Worker went back to the pool or ends.
+        // The thread ended; its Worker went back to the pool or ends (a
+        // processor's Worker runs the next thread).
         this.workers.delete(m.id);
-        if (m.rejoin) {
+        if (m.processor !== undefined) {
+          // Stays.
+        } else if (m.rejoin) {
           this.rejoined++;
         } else {
           this.byNumber.get(m.worker)?.terminate();
@@ -530,6 +553,8 @@ export class Gala {
     return {
       workers: this.workers.size,
       workersMade: this.workersMade,
+      processorWorkers: this.processorWorkers,
+      jspi: this.jspi,
       poolTaken: this.poolTaken,
       poolIdle: Atomics.load(this.pool, POOL.idle),
       rejoined: this.rejoined,
