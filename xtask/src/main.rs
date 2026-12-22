@@ -21416,6 +21416,38 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
 /// `--lxenv=` (the same encoding), its other boot modules as
 /// `--module=`.
 fn um_linux_command(um: &Path, s: &Scenario, path: &str, options: &[String]) -> Result<Command> {
+    let files = lx_files(s, path)?;
+    let mut cmd = Command::new(um);
+    cmd.arg("--cpus=2").args(options).arg(format!("--dir={}", files.directory));
+    for key in ["lxargs", "lxenv"] {
+        let prefix = format!("{key}=");
+        if let Some(words) = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix(&prefix)) {
+            cmd.arg(format!("--{key}={words}"));
+        }
+    }
+    for (dir, file_name, host) in &files.modules {
+        cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
+    }
+    cmd.arg(&files.host);
+    Ok(cmd)
+}
+
+/// The files a Linux program's scenario (`lxrun=<path>`) runs with, as
+/// gala-um and the web platform's bundle (`wasm::bundle`) give them.
+pub(crate) struct LxFiles {
+    /// The program's directory on C: (`lx` for `/lx/hello_test`).
+    pub directory: String,
+    /// Its file name there.
+    pub binary: String,
+    /// Its host file.
+    pub host: PathBuf,
+    /// Its other boot modules: (directory on C:, file name, host file),
+    /// prebuilt libraries (glibc's) fetched and checked on first use.
+    pub modules: Vec<(&'static str, &'static str, PathBuf)>,
+}
+
+/// [`LxFiles`] of scenario `s`, which runs the Linux program `path`.
+pub(crate) fn lx_files(s: &Scenario, path: &str) -> Result<LxFiles> {
     let name = s.name;
     let (directory, binary) = path
         .trim_start_matches('/')
@@ -21427,27 +21459,23 @@ fn um_linux_command(um: &Path, s: &Scenario, path: &str, options: &[String]) -> 
         .find(|(file, dir)| *dir == directory && file.rsplit('/').next() == Some(binary))
         .map(|(file, _)| root().join(file))
         .ok_or(format!("{name}: no boot module is {path}"))?;
-    let mut cmd = Command::new(um);
-    cmd.arg("--cpus=2").args(options).arg(format!("--dir={directory}"));
-    for key in ["lxargs", "lxenv"] {
-        let prefix = format!("{key}=");
-        if let Some(words) = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix(&prefix)) {
-            cmd.arg(format!("--{key}={words}"));
-        }
-    }
+    let mut others = Vec::new();
     for (file, dir) in modules {
         if root().join(file) == host && dir == directory {
             continue;
         }
-        // Prebuilt libraries (glibc's), fetched and checked on first use.
         if file.starts_with("target/prebuilt/") {
             fetch_prebuilt(file.trim_end_matches('/'))?;
         }
         let file_name = file.rsplit('/').next().unwrap_or(file);
-        cmd.arg(format!("--module={dir}/{file_name}={}", root().join(file).display()));
+        others.push((dir, file_name, root().join(file)));
     }
-    cmd.arg(host);
-    Ok(cmd)
+    Ok(LxFiles {
+        directory: directory.to_string(),
+        binary: binary.to_string(),
+        host,
+        modules: others,
+    })
 }
 
 /// The boot modules of scenario `name` running `program` as gala-um and

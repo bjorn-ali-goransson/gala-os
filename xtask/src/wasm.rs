@@ -163,6 +163,20 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP WA milestone 4: a Linux program the bundle does not carry
+        // fails to start and says why, and the page gets no status.
+        name: "wasm_lxrun_missing",
+        cmdline: "presenter=none lxrun=/lx/missing_test",
+        exit_status: 255,
+        expect: &[
+            "run: begin /lx/missing_test",
+            "run: cannot start /lx/missing_test: not in the bundle",
+            "run: end /lx/missing_test",
+            "web: end of run: the page's Linux program /lx/missing_test did not start",
+            "web: page: run= ended with status 0xffffffff",
+        ],
+    },
+    Scenario {
         // HTTP carried by the host (nt::hosthttp, wasm/js/http.mjs): WinHTTP
         // and WinINet requests made by the page's fetch, against
         // node-run's test server (`{http_port}`): a GET with its length, a
@@ -422,6 +436,161 @@ fn program_scenario(program: &str, prefix: &str, extra: &str, more: &[String]) -
     })
 }
 
+/// Linux programs run as wasm scenarios (`wasm_<scenario>`, ROADMAP WA
+/// milestone 4; GALA_WEB "Linux programs"): their scenario's `lxrun=`,
+/// `lxargs=` and `lxenv=` with `presenter=none`, the program and its
+/// libraries in the bundle where the kernel's boot modules put them
+/// (`bundle`), the transcript checked against its expected.txt
+/// (`lx_expect::check_boot`, as gala-um's and QEMU's runs are), the
+/// run's lines and node-run's exit status the program's exit code
+/// (`lx_exit`). Every Linux program `cargo xtask um-test` runs, static
+/// and static-pie, glibc's dynamic ones (ld.so and libc from C:) among
+/// them, and those that fork, which gala-um cannot run (LX_FORKS) and
+/// the web platform can: it holds many processes' address spaces.
+/// Left out: lx_epoll and lx_socket (TCP over loopback: the web platform
+/// starts no TCP stack, ARCHITECTURE "The web platform"), lx_statedump
+/// (a scenario its state dump ends), lx_busybox, lx_httpd and the
+/// GIMP and Inkscape batches (QEMU's: a network, minutes of work), the
+/// Wayland and X11 programs (a compositor's window: LD's).
+pub(crate) const WASM_LX_PROGRAMS: &[&str] = &[
+    "lx_hello",
+    "lx_hello_pie",
+    "lx_write_exit",
+    "lx_write_exit_pie",
+    "lx_brk",
+    "lx_brk_pie",
+    "lx_arch_prctl",
+    "lx_arch_prctl_pie",
+    "lx_auxv",
+    "lx_auxv_pie",
+    "lx_fileio",
+    "lx_fileio_pie",
+    "lx_procfs",
+    "lx_procfs_pie",
+    "lx_inotify",
+    "lx_inotify_pie",
+    "lx_fsid",
+    "lx_fsid_pie",
+    "lx_fdbits",
+    "lx_fdbits_pie",
+    "lx_timerfd",
+    "lx_timerfd_pie",
+    "lx_caps",
+    "lx_caps_pie",
+    "lx_fdioctl",
+    "lx_fdioctl_pie",
+    "lx_sysinfo",
+    "lx_sysinfo_pie",
+    "lx_statfs",
+    "lx_statfs_pie",
+    "lx_fs",
+    "lx_fs_pie",
+    "lx_id",
+    "lx_id_pie",
+    "lx_run",
+    "lx_run_pie",
+    "lx_dyn",
+    "lx_dyn_pie",
+    "lx_altstack",
+    "lx_altstack_pie",
+    "lx_eventfd",
+    "lx_eventfd_pie",
+    "lx_exec",
+    "lx_exec_pie",
+    "lx_forkmem",
+    "lx_forkmem_pie",
+    "lx_memfd",
+    "lx_memfd_pie",
+    "lx_mmap",
+    "lx_mmap_pie",
+    "lx_pidfd",
+    "lx_pidfd_pie",
+    "lx_pipe",
+    "lx_poll",
+    "lx_poll_pie",
+    "lx_prctl",
+    "lx_prctl_pie",
+    "lx_pty",
+    "lx_pty_pie",
+    "lx_seccomp",
+    "lx_seccomp_pie",
+    "lx_shm",
+    "lx_shm_pie",
+    "lx_thread",
+    "lx_thread_pie",
+    "lx_unix",
+    "lx_unix_pie",
+];
+
+/// Linux programs of WASM_LX_PROGRAMS that also run with one Worker per
+/// thread (`workers=thread`, `wasm_thread_<scenario>`), as
+/// WASM_THREAD_TWINS: the fallback's own run of Linux programs (threads
+/// with CLONE_SETTLS and futexes, fork, pidfd's waits, timers, ld.so).
+pub(crate) const WASM_LX_THREAD_TWINS: &[&str] =
+    &["lx_hello", "lx_write_exit", "lx_timerfd", "lx_thread", "lx_forkmem", "lx_pidfd", "lx_dyn"];
+
+/// A wasm scenario of the Linux program scenario `base`
+/// (`wasm_<prefix><base>`): its `lxrun=`, `lxargs=`, `lxenv=` (and any
+/// other flag but `qemu_exit`) with `presenter=none`, two processors and
+/// `extra`; its expected lines (those a kernel's boot alone prints left
+/// out) with the run's own (`run: <path> is pid`, the interpreter's
+/// report naming the program) and `more`.
+fn lx_scenario(base: &str, prefix: &str, extra: &str, more: &[String]) -> Result<Scenario> {
+    let s = super::scenarios()
+        .iter()
+        .find(|s| s.name == base)
+        .ok_or(format!("wasm scenarios: no scenario {base}"))?;
+    let path =
+        super::lx_program(s).ok_or(format!("wasm scenarios: {base} runs no Linux program"))?;
+    let binary = path.rsplit('/').next().unwrap_or(path);
+    let mut cmdline: Vec<&str> =
+        s.cmdline.split_whitespace().filter(|w| *w != "qemu_exit").collect();
+    cmdline.extend(extra.split_whitespace());
+    let mut expect: Vec<&'static str> =
+        s.expect.iter().copied().filter(|e| !super::kernel_only(e)).collect();
+    for line in [
+        format!("run: {path} is pid "),
+        format!("run: {binary} finished with status "),
+        format!("x64emu: {binary}: "),
+        format!("web: end of run: the page's Linux program {path} ended with status "),
+    ]
+    .iter()
+    .chain(more)
+    {
+        expect.push(Box::leak(line.clone().into_boxed_str()));
+    }
+    Ok(Scenario {
+        name: Box::leak(format!("wasm_{prefix}{base}").into_boxed_str()),
+        cmdline: Box::leak(format!("presenter=none cpus=2 {}", cmdline.join(" ")).into_boxed_str()),
+        exit_status: lx_exit(path)?,
+        expect: Box::leak(expect.into_boxed_slice()),
+    })
+}
+
+/// node-run's exit status for the Linux program `path`: the exit code its
+/// expected.txt ends with (`-- exit status <n>`), as the web platform
+/// reports a Linux process's status (its exit code).
+fn lx_exit(path: &str) -> Result<i32> {
+    let binary = path.rsplit('/').next().unwrap_or(path);
+    let test = binary.strip_suffix("-pie").unwrap_or(binary);
+    let file = root().join("user/lx").join(test).join("expected.txt");
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{file:?}: {e}"))?;
+    let code = text
+        .lines()
+        .last()
+        .and_then(|l| l.strip_prefix("-- exit status "))
+        .and_then(|n| n.parse::<i32>().ok())
+        .ok_or(format!("{file:?}: does not end with `-- exit status <n>`"))?;
+    Ok(code & 0xff)
+}
+
+/// The Linux program scenario a wasm scenario runs (`wasm_lx_hello`,
+/// `wasm_thread_lx_hello`: `lx_hello`), for its transcript's check.
+fn lx_base(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("wasm_")?;
+    rest.find("lx_").map(|at| &rest[at..])
+}
+
 /// WASM_SCENARIOS, the scenarios of WASM_PROGRAMS and their twins.
 pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
     let mut all = WASM_SCENARIOS.to_vec();
@@ -465,6 +634,20 @@ pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
         more.extend(workers_lines(program, 2, false));
         all.push(program_scenario(program, "thread_", "workers=thread", &more)?);
     }
+    for &base in WASM_LX_PROGRAMS {
+        all.push(lx_scenario(base, "", "", &[])?);
+    }
+    for &base in WASM_LX_THREAD_TWINS {
+        if !WASM_LX_PROGRAMS.contains(&base) {
+            return Err(format!("WASM_LX_THREAD_TWINS: {base} is not in WASM_LX_PROGRAMS"));
+        }
+        let more = [String::from("web: workers: one per thread (workers=thread)")];
+        all.push(lx_scenario(base, "thread_", "workers=thread", &more)?);
+    }
+    // `trace`: a Linux program's calls on the log as gala-um's `--trace`
+    // and the kernel's flag show them (lx::dispatch's `trace:` lines).
+    let more = [String::from("trace: pid "), String::from(" linux write(0x1, ")];
+    all.push(lx_scenario("lx_hello", "trace_", "trace", &more)?);
     Ok(all)
 }
 
@@ -486,8 +669,12 @@ fn expected_exit(expect: &[&str]) -> i32 {
     }
 }
 
-/// The program a scenario's `run=` names (without `.exe`), if any.
+/// The program a scenario's `run=` names (without `.exe`), or the path
+/// its `lxrun=` does (a Linux program's), if any: the run ends at its end.
 fn run_program(s: &Scenario) -> Option<&'static str> {
+    if let Some(path) = super::lx_program(s) {
+        return Some(path);
+    }
     let names = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("run="))?;
     names.split(',').next()?.strip_suffix(".exe")
 }
@@ -549,6 +736,18 @@ pub(crate) fn bundle(s: &Scenario) -> Result<PathBuf> {
         add(&mut files, (String::new(), name.to_string(), root().join("user/bin").join(name)));
         for m in super::um_modules(program, program)? {
             add(&mut files, m);
+        }
+    }
+    // A Linux program (`lxrun=`) and its libraries where its scenario's
+    // boot modules put them (`lx_files`, as gala-um's run gets them).
+    // (A scenario of no Linux program's, `wasm_lxrun_missing`, carries
+    // none.)
+    let base = lx_base(s.name).and_then(|b| super::scenarios().iter().find(|s| s.name == b));
+    if let (Some(path), Some(base)) = (super::lx_program(s), base) {
+        let lx = super::lx_files(base, path)?;
+        add(&mut files, (lx.directory, lx.binary, lx.host));
+        for (dir, name, host) in lx.modules {
+            add(&mut files, (dir.to_string(), name.to_string(), host));
         }
     }
     if PAGE_SCENARIOS.contains(&s.name) {
@@ -1158,7 +1357,16 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
         let ended = run.ask_logged("end", ANSWER_WAIT);
         result.and_then(|()| ended.map(drop))
     };
-    let result = result.and_then(|()| check_log(&run.log(), s));
+    let result = result.and_then(|()| check_log(&run.log(), s)).and_then(|()| {
+        // A Linux program's transcript against its expected.txt, as its
+        // QEMU and gala-um runs are checked.
+        match (super::lx_program(s), lx_base(s.name)) {
+            (Some(_), Some(base)) => {
+                super::lx_expect::check_boot(base, super::twin_base(base), s.cmdline, &run.log())
+            }
+            _ => Ok(()),
+        }
+    });
     if let Err(e) = &result {
         // What explains it: the kernel's state dump, then the log and the
         // last frame kept.

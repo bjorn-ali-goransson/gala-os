@@ -23,8 +23,12 @@ static EXCEPTION_HANDLER: OnceLock<fn(&mut TrapFrame, Option<u64>)> = OnceLock::
 std::thread_local! {
     /// Registers the current system call returns with (NtContinue).
     static PENDING: Cell<Option<UserRegs>> = const { Cell::new(None) };
-    /// This thread's user GS base (its TEB).
+    /// This thread's user GS base (its TEB; a Linux thread's GS).
     static GS_BASE: Cell<u64> = const { Cell::new(0) };
+    /// This thread's user FS base: a Linux thread's TLS (arch_prctl,
+    /// CLONE_SETTLS, a new image: `set_user_bases`); 0 for an NT thread
+    /// (Windows' x64 code has no use for FS).
+    static FS_BASE: Cell<u64> = const { Cell::new(0) };
     /// This thread's personality (its process's).
     static PERSONALITY: Cell<Personality> = const { Cell::new(Personality::Nt) };
     /// The thread's address space, which the interpreter reads its
@@ -55,6 +59,28 @@ pub fn set_user_exception_handler(handler: fn(&mut TrapFrame, Option<u64>)) {
 
 pub fn continue_with(regs: UserRegs) {
     PENDING.with(|p| p.set(Some(regs)));
+}
+
+/// The calling thread's user FS and GS bases (`UserEntry::user_bases`:
+/// Linux's arch_prctl, a clone's or a fork's thread).
+pub fn user_bases() -> (u64, u64) {
+    (FS_BASE.with(Cell::get), GS_BASE.with(Cell::get))
+}
+
+/// Sets the calling thread's user FS and/or GS base from now on
+/// (`UserEntry::set_user_bases`: arch_prctl, CLONE_SETTLS, a new image,
+/// a new thread's start). The interpreter takes them after the call
+/// that set them (`Interpreted::user_bases`) or at the thread's entry
+/// (`Interpreted::fs_base`, `enter_user`); they are the thread's own
+/// storage, so they go with it to another processor's Worker.
+pub fn set_user_bases(fs: Option<u64>, gs: Option<u64>) -> bool {
+    if let Some(fs) = fs {
+        FS_BASE.with(|f| f.set(fs));
+    }
+    if let Some(gs) = gs {
+        GS_BASE.with(|g| g.set(gs));
+    }
+    true
 }
 
 /// A program thread's setup, on its own Worker before its entry runs:
@@ -128,6 +154,16 @@ impl crate::arch::x64_interp::Host for Interpreted {
     }
     fn take_interrupt() -> bool {
         super::threads::take_interrupt()
+    }
+    /// A Linux thread's TLS as its start left it (`set_user_bases`); 0
+    /// for an NT thread.
+    fn fs_base() -> u64 {
+        FS_BASE.with(Cell::get)
+    }
+    /// A Linux thread's bases as its system calls left them
+    /// (`set_user_bases`: arch_prctl, execve); an NT thread's are its own.
+    fn user_bases(fs: u64, gs: u64) -> (u64, u64) {
+        if PERSONALITY.with(Cell::get) == Personality::Linux { user_bases() } else { (fs, gs) }
     }
     /// The run's counters (`report`, at `run=`'s end) and the process's
     /// (its `x64emu:` and `x64wasm:` lines when it ends).

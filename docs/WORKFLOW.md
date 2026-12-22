@@ -1936,8 +1936,13 @@ WebAssembly" below) from a bundle xtask makes
 program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
 programs started from the desktop), `wasm_cmd` `cmd_prompt`'s (keys
-typed at the Command Prompt), with the page's bundle (about 100
-s for all of them on 4 processors). A failed program scenario's command
+typed at the Command Prompt), with the page's bundle; `wasm_lx_*`
+run the Linux programs of `WASM_LX_PROGRAMS` (`lxrun=`, the ELF and its
+libraries in the bundle by `lx_files`, the resolution gala-um's
+`um_linux_command` uses), each transcript checked against its
+expected.txt as on QEMU and gala-um (`lx_expect::check_boot`) and
+node-run's exit status its exit code (about 100 s for the Windows ones
+on 4 processors, 40 s for the Linux ones). A failed program scenario's command
 is printed: rerun it as is. The bundle takes each program from
 `user/bin`, not from a fresh build: after changing a test program, run
 `cargo xtask export-tests` before `wasm-test`, or the web runs the
@@ -1975,6 +1980,10 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   flags, `RUSTC_BOOTSTRAP=1`, `target/wasm`); a plain `cargo build -p
   gala_wasm` makes a module without shared memory, which the page
   refuses (`the module's memory is not shared`).
+- **A Linux program's wasm scenario takes its files from its QEMU
+  scenario** (`extra_modules` of the `lx_` scenario it names, found by
+  `wasm::lx_base`): a library the program needs goes there, not into
+  the wasm list, and gala-um, QEMU and the web all get it.
 - **A program that passes in gala-um `--interp` but not as a wasm
   scenario** is the web platform's to explain (its threads, clock,
   Workers), not the interpreter's: they share it. Add a program to

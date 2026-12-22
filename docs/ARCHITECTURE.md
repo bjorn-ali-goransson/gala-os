@@ -635,7 +635,15 @@ the desktop are the same code.
   translated code reads at each block's entry (`threads::interrupt`).
   RDTSC reads the platform's monotonic clock in nanoseconds. Each
   process's end (and the end-of-run report, for those still running)
-  logs its `x64emu:` and `x64wasm:` lines.
+  logs its `x64emu:` and `x64wasm:` lines. A Linux thread's SYSCALL goes
+  to its process's personality's dispatcher (`lx::dispatch`), and its
+  FS and GS bases are the thread's own storage
+  (`entry::set_user_bases`, `UserEntry::user_bases`: arch_prctl,
+  CLONE_SETTLS, execve and a new thread's start set them), which the
+  interpreter takes after each call (`Interpreted::user_bases`) and at
+  the thread's entry; the storage goes with the thread to another
+  processor's Worker. Invariant: an NT thread's bases are the
+  interpreter's own (its GS the TEB), never replaced after a call.
 - **The bundle** (`web/bundle.rs`): the page's files, which the kernel
   takes as boot modules: a `u32` count, then per file three
   length-prefixed fields (its directory on C:, its name, its bytes).
@@ -643,7 +651,17 @@ the desktop are the same code.
   (`um_modules`); the page hands it over through `gala_bundle_size` and
   `gala_bundle_read`. `run=` (and `args=`) run its programs one after
   another on a "run" thread, as the kernel's boot does; the page learns
-  the last one's exit status (`gala_run_done`). A malformed bundle is an
+  the last one's exit status (`gala_run_done`). `lxrun=` (with
+  `lxargs=`, `lxenv=`) runs Linux programs from it the same way, as the
+  kernel's `lxrun=` and gala-um's `run_linux` (`lx::exec::spawn`; the
+  ELF in the directory its Linux path names, a dynamic program's
+  libraries where its scenario's boot modules put them; docs/GALA_WEB.md
+  "Linux programs"); a path the bundle lacks fails with `run: cannot
+  start <path>: not in the bundle`. The platform holds many processes'
+  address spaces, so a Linux fork works here (`single_process` is
+  false, unlike gala-um's), and nothing runs natively, so the layout
+  question gala-um answers with `lx::mm::LAYOUT_TOP` does not arise. A
+  malformed bundle is an
   error line and a ledger row, and no file is added. The page's bundle
   carries the start menu's own programs where its tiles look for them
   (xtask `PAGE_PROGRAMS`), and the input thread starts what the start
@@ -690,7 +708,9 @@ the desktop are the same code.
 
 Limits: no disk (programs come in the bundle); no network below HTTP
 (WinHTTP and WinINet requests are the browser's `fetch`, "HTTP carried
-by the host"; Winsock has no network); programs are
+by the host"; Winsock has no network, and no TCP stack runs even over
+loopback, so a Linux program's TCP sockets fail: lx_epoll's and
+lx_socket's); programs are
 slow to paint (File Explorer about 1.9 s to its first idle with the
 translator, 12 s interpreted: ROADMAP WA milestone 6); a
 console program started from the start menu (the Hello window tile)
