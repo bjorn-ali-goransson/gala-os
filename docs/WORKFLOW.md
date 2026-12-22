@@ -1962,6 +1962,14 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   for its first paint, and its pixels are then checked within
   PIXELS_WAIT. The log notes when each step's line came and its pixels
   matched (`xtask: step N: ...`).
+- **Wasm scenarios run on two of gala's processors** (`cpus=2`, as
+  QEMU's `-smp 2` and gala-um's `--cpus=2`): a program whose threads
+  spin for each other without system calls runs only through the 10 ms
+  quantum, as on a two-processor machine. To see a failure that
+  depends on how many run at once, run its node-run command line again
+  with `cpus=1` (every thread then waits for the one processor) and
+  read `web: processors:` at its end; a thread that keeps a processor
+  through a long block says so (`has passed no scheduling point`).
 - **A program that gives a new thread a moment** (to block, to start)
   depends on the pool of started Workers: a thread started on a new
   Worker shows in the log (`web: thread N (...) started T ms after it

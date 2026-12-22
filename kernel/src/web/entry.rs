@@ -57,19 +57,24 @@ pub fn continue_with(regs: UserRegs) {
     PENDING.with(|p| p.set(Some(regs)));
 }
 
-/// A program thread's setup, on its own Worker before its entry runs.
+/// A program thread's setup, on its own Worker before its entry runs:
+/// from here on it runs only on one of gala's processors (cpus.rs).
 pub fn init_thread(space: SharedUserSpace, gs_base: u64, personality: Personality) {
     SPACE.with(|s| *s.borrow_mut() = Some(space));
     GS_BASE.with(|g| g.set(gs_base));
     PERSONALITY.with(|p| p.set(personality));
+    super::cpus::start_thread();
 }
 
-/// The user-return hook (APCs, suspension, termination).
+/// The user-return hook (APCs, suspension, termination), then the
+/// processor's scheduling point (cpus.rs: a spent quantum, an affinity
+/// that moved the thread), where it holds no lock.
 fn user_return(regs: &mut UserRegs) {
     if let Some(hook) = RETURN_HOOK.get() {
         // No 32-bit code runs here.
         hook(regs, false);
     }
+    super::cpus::point(false);
 }
 
 /// A system call: the personality's dispatcher, then the registers it
@@ -113,6 +118,10 @@ impl crate::arch::x64_interp::Host for Interpreted {
         let mut regs = *regs;
         user_return(&mut regs);
         regs
+    }
+    /// A budget's end: the processor's scheduling point (cpus.rs).
+    fn budget_end() {
+        super::cpus::point(false);
     }
     fn take_interrupt() -> bool {
         super::threads::take_interrupt()

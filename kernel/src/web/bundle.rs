@@ -111,8 +111,10 @@ pub fn run(names: &str, args: &str) {
             let _ = crate::cmdline::percent_decode(args.next().unwrap_or(""), &mut decoded);
             status = run_one(name, &String::from_utf8_lossy(&decoded));
         }
-        // How promptly the page started the programs' threads.
+        // How promptly the page started the programs' threads, and how
+        // they shared gala's processors.
         crate::info!("web: {}", threads::STARTS);
+        crate::info!("web: {}", super::cpus::report());
         js::run_done(status);
     }
     if let Err(e) = threads::spawn("run", run_thread, 0, || {}) {

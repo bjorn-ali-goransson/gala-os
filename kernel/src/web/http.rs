@@ -70,6 +70,12 @@ fn ask(
     let addr = x as *const Exchange as usize;
     js::http(op as u32, addr, data, p, n);
     let deadline = js::now_ns() + f64::from(timeout_ms) * 1e6;
+    // Off the thread's processor while the page answers (cpus.rs).
+    super::cpus::off(|| wait_answer(x, addr, deadline))
+}
+
+/// `ask`'s wait for the page's answer, at most until `deadline`.
+fn wait_answer(x: &Exchange, addr: usize, deadline: f64) -> Result<i32, Failure> {
     while x.state.load(Ordering::SeqCst) == 0 {
         let left = (deadline - js::now_ns()) / 1e6;
         if left <= 0.0 {

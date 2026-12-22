@@ -7228,11 +7228,12 @@ gala-os.com/try/), 2 and 4 under way (the interpreter
 crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
 their oracles; gala-um's `--interp` runs 152 of the 161 gala-um
 programs in a debug build, 111 of them in the ratchet; the web platform
-runs programs: `wasm_hello` and 95 of gala-um's programs in Node, a
+runs programs: `wasm_hello` and 107 of gala-um's programs in Node, a
 third execution of the suite in CI's `wasm` job; threads start on a
 pool of started Workers; GUI programs on the canvas, started from the
 desktop: gui_test, File Explorer, Task Manager), 6 under way (hot code
-translated to WebAssembly: `x64wasm=on`, the default). The design below
+translated to WebAssembly: `x64wasm=on`, the default; gala's own
+processors, `cpus=`). The design below
 is ARCHITECTURE "The web platform", "HTTP carried by the host", "The translator to WebAssembly",
 "The x86-64 interpreter" and docs/GALA_WEB.md; what stays to do is
 milestones 2, 4 and 6. Chrome and Edge are the browsers it is for;
@@ -7251,8 +7252,10 @@ Firefox and Safari are not supported for now.
 - Threads: one Web Worker per NT thread on one shared
   `WebAssembly.Memory`, waits through `Atomics.wait`/`notify` (gala-um's
   host thread per NT thread); the browser's main thread only draws and
-  forwards input. Later, Workers as CPUs with gala's own scheduler,
-  once WebAssembly's stack switching (JSPI) is in the browsers.
+  forwards input. A program thread runs only on one of gala's N
+  processors (`cpus=`, the kernel scheduler's policy: milestone 6 step
+  3.1). Next, Workers as CPUs (step 3.2): one Worker per processor,
+  threads multiplexed on them through JSPI.
 - The desktop drawn by the Test presenter into a frame in shared
   memory, copied to a canvas when it changes; DOM input injected
   through SESSION_INPUT's path.
@@ -7406,13 +7409,12 @@ Firefox and Safari are not supported for now.
       discipline), `wasm_hello` in Node (about 0.2 s from the start to
       the program's end), and the seed of milestone 3: gala-um's
       programs as `wasm_<program>` scenarios (`WASM_PROGRAMS`; left
-      out, named in its comment: the network programs, access_test, the
-      processor-pinning ones).
+      out, named in its comment: the network programs, access_test).
       `wasm-serve --run=` serves a bundle to the browser page;
       `--check` runs hello.exe there.
    11. Go.
 3. Done. gala's test programs headless in Node in CI, a third
-   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (104,
+   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (107,
    about a minute in all on 4 processors), run by `wasm-test` in CI's
    `wasm` job; a pool of started Workers (docs/GALA_WEB.md "Threads"),
    so a new thread starts in a millisecond or two instead of tens,
@@ -7555,8 +7557,51 @@ Firefox and Safari are not supported for now.
          translated code to leave at its next block's entry), and the
          block entered with the generation of its lookup (a dropped
          module ran when a page was unmapped between the two).
-   3. Workers as CPUs; gala's system DLLs built native, called from
-      emulated code (XT step 3's boundary).
+   3. Workers as CPUs (ARCHITECTURE "Processors", "Workers as CPUs
+      (the plan)"), in two steps, each test first:
+      1. Done: gala's processors. A program thread runs its code and
+         its system calls only while it holds one of N processors
+         (`cpus=N`, else the host's count; the wasm scenarios run with
+         `cpus=2` as QEMU's and gala-um's), handed out with the kernel
+         scheduler's policy (round robin, a 10 ms quantum, affinity as a
+         hard mask; `sched::cpus`, host-tested) at the thread's own
+         scheduling points: waits, sleeps, yields, its end, each system
+         call's return and each budget's end. The processor number
+         (RDTSCP, NtGetCurrentProcessorNumber) and ContextSwitches are
+         gala's: `wasm_smp_test` and `wasm_smpsched_test` pass (they
+         were left out, the processor number not following the
+         affinity). Each thread still has its Worker, which blocks while
+         it waits for a processor. Measured (`web: processors:` at
+         `run=`'s end) at `cpus=1`: tso_test 100,005 switches, all but 1
+         at its yields; kernel32_sync_test 37,311 (10 preemptions); the
+         thread, wait, lock, APC, I/O completion, timer and thread pool
+         programs (13) pass at `cpus=1` as at 2.
+      2. Workers as CPUs: one Worker per processor, threads multiplexed
+         on them, a thread that gives its processor up suspending its
+         stack through JSPI (`WebAssembly.Suspending`/`promising`) and
+         its Worker running the next. Designed (ARCHITECTURE "Workers
+         as CPUs (the plan)": the switch, pinning to a Worker while a
+         thread has a stack, moving a thread at a user-mode boundary,
+         what must not block a processor's Worker), not started: it
+         waits for the owner's decisions there: (1) a Node with JSPI's
+         standard API for the tests (CI's Node 22.23 has only an older
+         experimental one), (2) one Worker per thread kept as the
+         mechanism where JSPI is missing (recommended) or dropped, (3)
+         whether it pays: the desktop with three programs makes 10
+         threads (10 Workers), so the measure first is Workers and
+         memory on real programs' starts and a JSPI switch's cost
+         against a Worker's handoff. Its tests: `user/cpus_test` (more
+         spinning threads than processors, only preemption lets them all
+         arrive), the thread, APC and suspension programs at `cpus=1`,
+         Workers made bounded by processors and helpers.
+      gala's system DLLs built native and called from emulated code
+      (as first written here) is not part of this step: it is XT step
+      3's boundary (b) on the web, with the guest's memory not the
+      module's to point into (a software TLB between them); File
+      Explorer's start runs 99.5 % translated, so it waits, as XT's
+      (b) does, for a profile of real programs past their warm-up that
+      shows the system DLLs' share large (ARCHITECTURE "Workers as
+      CPUs (the plan)", last paragraph).
 
 **Networking**: done at the request level: WinHTTP's and WinINet's
 requests are the page's `fetch` (ARCHITECTURE "HTTP carried by the

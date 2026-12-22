@@ -115,6 +115,11 @@ pub trait Host {
     /// Whether the thread is to pass through the hook now (asked since
     /// the last call).
     fn take_interrupt() -> bool;
+    /// A budget ran out (no lock held, outside `mm::reach`): where a
+    /// platform that hands out processors itself preempts the thread (the
+    /// web platform's, kernel/src/web/cpus.rs). Nothing elsewhere: the
+    /// kernel's tick preempts, gala-um's host does.
+    fn budget_end() {}
     /// The thread's x87/SSE state (an FXSAVE image) as the NT layer left
     /// it, before the interpreter runs again.
     #[cfg(host_std)]
@@ -1491,6 +1496,7 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
                 if cs != mode && since_hook < H::BUDGET {
                     continue;
                 }
+                H::budget_end();
                 if !H::take_interrupt() {
                     continue;
                 }
