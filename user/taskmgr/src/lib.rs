@@ -1116,8 +1116,12 @@ impl Stats {
         for window in WINDOWS {
             let slot = &mut self.refs[window.index()];
             let stale = slot.1.is_empty() || now_ns.saturating_sub(slot.0) > window.ns();
+            // Every window that ages out in this refresh takes the sample
+            // before it, so it is copied, not taken: a second window
+            // aging out with the first would otherwise find nothing and
+            // start over from this sample, a span of zero.
             if stale {
-                *slot = (self.now_ns, core::mem::take(&mut self.threads));
+                *slot = (self.now_ns, self.threads.clone());
             }
         }
         // The first sample is every window's reference, so nothing is
@@ -2187,6 +2191,33 @@ mod stats_tests {
         assert!(stats.span_ns(Window::TenSeconds) <= 10_000_000_000);
         assert!(stats.span_ns(Window::TenSeconds) >= 1_000_000_000);
         assert_eq!(stats.span_ns(Window::Minute), 12_000_000_000);
+    }
+
+    /// Windows that age out in the same refresh each keep the sample
+    /// before it as their reference: a refresh is a little over a second
+    /// apart, so the one-second window ages out at every refresh and the
+    /// ten-second one with it every tenth, which must not leave the
+    /// longer window reading over a span of nothing (its numbers blank,
+    /// the Copy text with no window).
+    #[test]
+    fn windows_that_age_out_together_each_keep_a_reference() {
+        let mut stats = Stats::default();
+        let t = thread(9, 4, 8, "nt thread");
+        stats.update(0, vec![t.clone()]);
+        for k in 1..=130u64 {
+            let now = k * 1_050_000_000;
+            let mut t = t.clone();
+            t.cpu_ns = now / 2;
+            stats.update(now, vec![t]);
+            for window in WINDOWS {
+                let span = stats.span_ns(window);
+                assert!(span >= 1_050_000_000, "{window:?} at sample {k} covers {span} ns");
+                assert!(span <= window.ns() + 1_050_000_000, "{window:?} at sample {k}: {span} ns");
+                let rows = stats.rows(window, 1, StatSort::default(), "");
+                let row = rows.iter().find(|r| r.sched_id == 9).map(|r| r.cpu);
+                assert_eq!(row, Some(500), "{window:?} at sample {k}: half a processor");
+            }
+        }
     }
 
     /// Blocked time split by what is waited on: the classes that have

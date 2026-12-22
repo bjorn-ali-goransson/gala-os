@@ -751,7 +751,26 @@ fn gala_checks(c: &mut Checks, tasks: &Tasks, tids: [u32; 4]) -> Result<(), u32>
         "a thread blocked for good is not switched to",
     )?;
     // The sleeping thread: a timer wait of about the sleep, every time.
-    c.ok(sleeper.wait == WAIT_TIMER, "the sleeping thread waits on Timer")?;
+    // Where it waits is a property of the moment it waits; it wakes every
+    // SLEEP_MS and runs between its sleeps, which a read can land in (on
+    // a slow processor too often to call it rare). So the claim is
+    // checked on a read that finds it waiting: reads SLEEP_MS / 5 apart,
+    // over four of its periods, of which it spends almost all asleep.
+    let mut waiting = None;
+    let mut reads = 0;
+    while reads < 20 && waiting.is_none() {
+        reads += 1;
+        let (_, _, now_threads) = tasks.threads().unwrap_or((0, 0, Vec::new()));
+        waiting = by_tid(&now_threads, sleep_tid).filter(|t| t.waiting_ns > 0).cloned();
+        if waiting.is_none() {
+            // SAFETY: a plain call.
+            unsafe { Sleep(SLEEP_MS / 5) };
+        }
+    }
+    let mut s = String::new();
+    let _ = write!(s, "the sleeping thread is found waiting (read {reads} times)");
+    c.ok(waiting.is_some(), &s)?;
+    c.ok(waiting.map(|t| t.wait) == Some(WAIT_TIMER), "the sleeping thread waits on Timer")?;
     let p50 = sleeper.blocked.quantile(500);
     let mut s = String::new();
     let _ = write!(s, "its blocked p50 is about the {SLEEP_MS} ms it sleeps (read {p50} ns)");
