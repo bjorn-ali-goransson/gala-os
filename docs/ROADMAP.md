@@ -7331,9 +7331,44 @@ Firefox and Safari are not supported for now.
       ARM64 (XT step 4.2). Left for when a program needs it: the SSE3
       bit in CPUID, RCPPS/RSQRTPS, MMX, SSSE3 and SSE4.1. #XM reaches
       programs as Windows reports it (`xm_test`, `x87_test`).
-   6. The memory and APC programs; 7. atomics and SMP; 8. `user/smc_test`,
-      the block cache and deferred frame frees; 9. kernel32 and the C
-      runtimes.
+   6. Done: the memory and APC programs. In the ratchet: commit_test
+      and heap_test beside vm_test, section_test, cow_test,
+      filemap_test, guard_test, apc_test and ioapc_test (APCs delivered
+      to an interpreted thread at its alertable waits and its system
+      calls), context_test (a suspended computing thread's state) and
+      smpmem_test (memory freed, write-protected or unmapped under a
+      thread computing on another processor faults it promptly: the
+      software TLB checks the space's generation at every access).
+      vmcycle_test passes, left to `um-test --interp` (13 s in a debug
+      build). Not run interpreted because gala-um does not run them at
+      all (`um_gap`): memload_test and pagefile_test (a disk),
+      memstatus_test (the booted machine's memory), quota_test (child
+      processes). Limit, not the interpreter's: a special user APC
+      waits for a computing thread's next system call (ARCHITECTURE
+      "Special user APCs"), natively as interpreted.
+   7. Done: atomics and SMP. CMPXCHG16B is the host processor's own
+      16-byte compare-and-exchange on x86-64 and ARM64 hosts (LOCK
+      CMPXCHG16B; LDAXP/STLXP), atomic against other threads' LOCKed
+      accesses of other widths and plain stores to its bytes as the SDM
+      makes it: `user/cas16_test` (mixed widths and plain stores against
+      a CMPXCHG16B loop, the threads overlapping however different
+      their speeds) lost updates interpreted before (in gala-um and in
+      `arm_x64_interp_cas16_test`) and passes natively, in gala-um,
+      interpreted and in both ARM64 twins. In the ratchet: cas16_test,
+      tso_test, smp_test, smpsem_test, smpsched_test, smpmem_test.
+      Passing, left to `um-test --interp` for their debug-build cost:
+      xmodify_test (13 s), safepoint_test (5.5 s), shootdown_test (its
+      20 s time limit), smpcow_test (release only, 42 s). Not run
+      interpreted (gala-um runs no child processes): smprace_test,
+      waitidle_test. Named limit: on the web platform, whose atomics
+      stop at 8 bytes, CMPXCHG16B and split LOCKed accesses still hold a
+      striped lock that other accesses to the same bytes do not take,
+      so cas16_test fails there and is not a `wasm_` scenario
+      (ARCHITECTURE "The x86-64 interpreter", limits; lifting it puts
+      the translator's and the interpreter's LOCKed accesses under the
+      same lock, a design change for when a program mixes them).
+   8. `user/smc_test`, the block cache and deferred frame frees; 9.
+      kernel32 and the C runtimes.
    10. Done: the web platform's user mode (spawn and entry through the
       interpreter, the file bundle, `run=`, the console's line
       discipline), `wasm_hello` in Node (about 0.2 s from the start to

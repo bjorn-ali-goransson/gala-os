@@ -20815,7 +20815,12 @@ fn um_test(release: bool, filter: Option<&str>) -> Result {
 /// interpreter). The scenarios a state dump ends (suspend_test,
 /// winshot_test, layered_test) pass with the dump's report
 /// (`INTERP_DUMP_SECS`) but take its 15 s each, so they too are left to
-/// `um-test --interp`.
+/// `um-test --interp`. The memory and SMP programs that pass but cost
+/// seconds in a debug build are left to it too (ROADMAP WA milestone 2,
+/// steps 6 and 7): vmcycle_test and xmodify_test (13 s each),
+/// safepoint_test (5.5 s) and shootdown_test (its 20 s time limit);
+/// smpcow_test passes in a release build only (42 s; over the deadline
+/// in a debug build).
 const INTERP_PROGRAMS: &[&str] = &[
     "hello",
     "crash",
@@ -20828,10 +20833,12 @@ const INTERP_PROGRAMS: &[&str] = &[
     "args_test",
     "async_test",
     "caps_test",
+    "cas16_test",
     "chain_test",
     "clusapi_test",
     "com_test",
     "combase_test",
+    "commit_test",
     "comdlg32_test",
     "console_test",
     "context_test",
@@ -20855,6 +20862,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "gpu_stub_test",
     "guard_test",
     "hardlink_test",
+    "heap_test",
     "iat_ret_test",
     "iat_unwind_test",
     "image_test",
@@ -20922,6 +20930,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "timer_test",
     "tls_test",
     "token_test",
+    "tso_test",
     "ucrt_test",
     "udp_test",
     "unimplemented_test",
