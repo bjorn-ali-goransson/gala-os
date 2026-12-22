@@ -21042,9 +21042,9 @@ const INTERP_PROGRAMS: &[&str] = &[
     "writeback_test",
     "xmllite_test",
     // Linux programs (user/lx; GALA_UM "Linux programs"): all that gala-um
-    // runs but lx_dyn and lx_dyn_pie, whose glibc finds no ISA level in
-    // the interpreter's CPUID profile (its vendor is not one glibc knows;
-    // ROADMAP WA).
+    // runs but lx_dyn and lx_dyn_pie (glibc's loader and libc: 12 million
+    // instructions, 7-8 s each in a debug build), which pass and are left
+    // to `um-test --interp` for their cost.
     "lx_hello",
     "lx_hello_pie",
     "lx_write_exit",

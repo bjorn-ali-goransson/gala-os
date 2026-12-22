@@ -1734,7 +1734,9 @@ are never disassembled.
   too); a conversion to an integer that does not fit gives the integer
   indefinite (IE). The host's floating point is never used.
 - **CPUID** is one profile (`x64emu::cpuid`), what is implemented and
-  nothing more: vendor "GalaWasmCPU ", family 6; FPU, TSC, CX8, CMOV,
+  nothing more: vendor "GenuineIntel" (a vendor programs know, so they
+  read the feature leaves: glibc finds no ISA level for an unknown one
+  and refuses to start), the brand string gala's, family 6; FPU, TSC, CX8, CMOV,
   CLFSH, MMX, FXSR, SSE, SSE2, CX16, POPCNT, RDRAND (the platform's
   entropy through `Bus::rdrand`: the NT layer's, recorded and replayed),
   LAHF/SAHF, SYSCALL, NX, RDTSCP, long mode; a brand string. No SSE3
@@ -24902,6 +24904,12 @@ host tests there), `kernel/src/sched/mod.rs` (where they are counted),
   60 s therefore costs the kernel nothing, needs no decay logic and no
   epoch, and any reader may choose its own window; the cost is the
   payload (800 bytes a thread) and 576 bytes resident per thread.
+  Task Manager keeps one reference sample a window; every window that
+  ages out in a refresh takes a copy of the sample before it (the 1 s
+  one ages out at each refresh, a little over a second apart, so the
+  10 s one ages out with it), so no window ever reads over a span of
+  zero (`Stats::update`; its test
+  `windows_that_age_out_together_each_keep_a_reference`).
 - **Where a thread waits** (`sched::stats::WaitClass`: None, Event,
   Timer, Pipe, Socket, Disk, Lock, Input, Process, Other) is gala's own
   account of itself, not an ABI. Windows' own answer is no use for it:
