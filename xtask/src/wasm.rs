@@ -193,12 +193,12 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
 /// `presenter=none`, their expected lines (those a kernel's boot alone
 /// prints left out, as for gala-um) and the interpreter's report line;
 /// node-run's exit status is the one the scenario expects of the program
-/// (`expected_exit`). Add a program as it passes. Each costs about half a
+/// (`expected_exit`). Every one runs on two of gala's processors
+/// (`cpus=2`, `program_scenario`). Add a program as it passes. Each costs about half a
 /// second (a Node and a boot of its own). Left out: access_test (needs the
 /// galatest account `um_command` makes), afd_poll_test, ipv6_test,
 /// udp_test and sshfwd_test (the web platform has no network),
-/// smp_test and smpsched_test (no processors to pin a thread to: the
-/// processor number does not follow the affinity), smpmem_test
+/// smpmem_test
 /// (passes, in 11 s), cas16_test (fails: WebAssembly's atomics stop at 8
 /// bytes, so the interpreter's CMPXCHG16B holds a striped lock that the
 /// other thread's LOCK XADD and plain stores do not take; ARCHITECTURE
@@ -284,6 +284,8 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "setupcab_test",
     "slc_test",
     "smc_test",
+    "smp_test",
+    "smpsched_test",
     "smpsem_test",
     "spi_test",
     "sspi_test",
@@ -361,7 +363,9 @@ fn program_scenario(program: &str, prefix: &str, extra: &str, more: &[String]) -
     }
     Ok(Scenario {
         name: Box::leak(format!("wasm_{prefix}{program}").into_boxed_str()),
-        cmdline: Box::leak(format!("presenter=none {}", cmdline.join(" ")).into_boxed_str()),
+        // Two processors, as the QEMU boot tests' `-smp 2` and gala-um's
+        // `--cpus=2` (ARCHITECTURE "The web platform", "Processors").
+        cmdline: Box::leak(format!("presenter=none cpus=2 {}", cmdline.join(" ")).into_boxed_str()),
         exit_status: expected_exit(base.expect),
         expect: Box::leak(expect.into_boxed_slice()),
     })

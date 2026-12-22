@@ -11,7 +11,7 @@ boots, is drawn on a canvas and takes the page's pointer, keys and wheel;
 programs run, their hot x86-64 code translated to WebAssembly and the
 rest in the interpreter (ARCHITECTURE "The translator to WebAssembly",
 "The x86-64 interpreter"), their files from the page's bundle: hello.exe and
-95 of gala-um's test programs pass as wasm scenarios
+107 of gala-um's test programs pass as wasm scenarios
 (`wasm_<program>`); GUI programs show their windows on the canvas
 (`wasm_gui_test`: gui_test_headless's screen check) and start from the
 desktop (`wasm_launch`: the start menu's tiles, Win+E: gui_test, File
@@ -41,7 +41,10 @@ options apply as at a kernel's boot where the platform has them;
 default), and so is `x64wasm_order=plain|atomic` (translated code's
 memory accesses: the page adds `plain` on a host it knows is x86-64,
 `atomic` elsewhere, and logs `web: page: the host is ...`; ARCHITECTURE
-"The translator to WebAssembly", memory ordering).
+"The translator to WebAssembly", memory ordering); `cpus=N` (1 to 64)
+sets gala's processors, the count programs see and the most program
+threads that run at once (the host's count by default; the wasm
+scenarios use 2: ARCHITECTURE "Processors").
 
 The build is xtask's alone (`wasm::build`): `cargo build -p gala_wasm
 --target wasm32-unknown-unknown --profile wasm
@@ -274,6 +277,15 @@ shows it in its status line.
 The page's main thread never waits (`Atomics.wait` is not allowed
 there): it polls or uses `Atomics.waitAsync`. Every wait of the kernel
 is on a Worker.
+
+A program thread's Worker runs it only while the thread holds one of
+gala's processors (`cpus=`; kernel/src/web/cpus.rs, ARCHITECTURE
+"Processors"): a thread that wants one while all are taken blocks its
+Worker on a condition variable of its own until one is handed to it.
+`web: processors: ...` at `run=`'s end and in the end-of-run report says
+how they were shared (switches, preemptions, moves for an affinity,
+yields, the longest wait for one); the state dump lists each processor's
+thread and those waiting.
 
 ## The imports
 

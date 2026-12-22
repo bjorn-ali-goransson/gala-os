@@ -14,6 +14,10 @@
 //! preempted must be an `IrqMutex`. The timer interrupt can then only
 //! preempt code that holds no locks.
 
+/// gala's processors on a host that gives it threads only (the web
+/// platform's; host-tested).
+#[cfg(any(test, feature = "web"))]
+pub mod cpus;
 pub mod stats;
 #[allow(unsafe_code)]
 mod switch;
@@ -38,8 +42,9 @@ use crate::time;
 
 pub use stats::{Hist, ThreadStats, WaitClass};
 
-/// Timer ticks a thread may run before it is preempted.
-const QUANTUM_TICKS: u32 = 10;
+/// Timer ticks a thread may run before it is preempted (also the web
+/// platform's processors' quantum, `cpus`).
+pub const QUANTUM_TICKS: u32 = 10;
 
 /// A thread's id: its slot in the scheduler's table (`index`, the low
 /// `INDEX_BITS` bits) and that slot's generation (the bits above), so

@@ -6,6 +6,8 @@
 //! `Web` implements `nt::platform`'s traits with the page's means, as
 //! gala-um's `Um` does with a Linux process's: threads.rs (one Web Worker
 //! per thread, waits with `memory.atomic.wait32`, the page's clocks),
+//! cpus.rs (gala's processors: which program threads run, the kernel
+//! scheduler's policy over the Workers),
 //! memory.rs (a block of linear memory as physical memory, user spaces in
 //! software), block.rs (the frame the page draws and the input it
 //! brings) and js.rs (the imports: the log, the clock, random numbers,
@@ -28,6 +30,7 @@
 
 pub mod block;
 pub mod bundle;
+pub mod cpus;
 pub mod entry;
 pub mod http;
 pub mod jit;
@@ -233,7 +236,10 @@ impl Threads for Web {
     fn exit() -> ! {
         threads::exit()
     }
-    fn yield_now() {}
+    /// Hands the processor to a thread waiting for it (cpus.rs).
+    fn yield_now() {
+        cpus::point(true)
+    }
     fn sleep_ms(ms: u64) {
         sleep_ms(ms)
     }
@@ -249,13 +255,15 @@ impl Threads for Web {
     fn interrupt(id: ThreadId) {
         threads::interrupt(id)
     }
-    // The page schedules its Workers.
-    fn set_affinity(_: ThreadId, _: u64) {}
-    fn context_switches(_: ThreadId) -> u32 {
-        0
+    /// gala's processors (cpus.rs): a hard mask, as the kernel's.
+    fn set_affinity(id: ThreadId, mask: u64) {
+        cpus::set_affinity(id, mask)
+    }
+    fn context_switches(id: ThreadId) -> u32 {
+        cpus::switches(id)
     }
     fn current_cpu() -> u32 {
-        0
+        cpus::current_cpu()
     }
     fn online_count() -> u32 {
         threads::cpu_count()
@@ -371,7 +379,23 @@ pub fn boot() -> ! {
     if let Err(e) = memory::init() {
         panic!("web: memory: {e}");
     }
-    crate::info!("smp: {} CPUs online (host)", threads::cpu_count());
+    // `cpus=N`: gala's processors (cpus.rs), else as many as the host has.
+    let host = js::cpus().clamp(1, 64);
+    match cmdline.value("cpus").map(str::parse::<u32>) {
+        Some(Ok(n)) if (1..=64).contains(&n) => {
+            if let Err(used) = threads::set_cpu_count(n) {
+                crate::warn!("web: cpus={n} too late: {used} processors were counted already");
+            }
+        }
+        Some(_) => crate::warn!("web: cpus= takes 1 to 64; the host's {host} processors"),
+        None => {}
+    }
+    cpus::init(threads::cpu_count());
+    crate::info!(
+        "smp: {} CPUs online (gala's processors, quantum {} ms; the host has {host})",
+        threads::cpu_count(),
+        crate::sched::QUANTUM_TICKS
+    );
     crate::nt::init();
     // The page's files (the programs and their DLLs), as boot modules.
     bundle::load();
@@ -417,6 +441,7 @@ pub fn end_of_run() {
         block::BLOCK.refused.load(core::sync::atomic::Ordering::Relaxed),
     );
     crate::info!("web: {}", threads::STARTS);
+    crate::info!("web: {}", cpus::report());
     // The processes still running (a desktop's): what the interpreter and
     // the translator did for each so far, as a process's end reports it.
     if let Ok(running) = crate::nt::process::running() {
@@ -431,4 +456,6 @@ pub fn end_of_run() {
 /// The platform's part of the state dump: how its threads started.
 pub fn dump() {
     crate::info!("statedump: web: {} threads made; {}", threads::count(), threads::STARTS);
+    crate::info!("statedump: web: {}", cpus::report());
+    cpus::dump();
 }
