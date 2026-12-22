@@ -26,12 +26,12 @@ run through the same interpreter ("Linux programs": 67 of them as
 | Command | What it does |
 |---|---|
 | `cargo xtask wasm` | builds the module: `target/wasm/wasm32-unknown-unknown/wasm/gala_wasm.wasm` |
-| `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out); without a filter, the translator's own tests first (`cargo test -p x64wasm --release`, in Node), then `wasm/js/memory-check.mjs` ("Threads") |
+| `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out); without a filter, the translator's own tests first (`cargo test -p x64wasm --release`, in Node), then `wasm/js/memory-check.mjs` ("Threads") and `wasm/js/x64wasm-check.mjs` (compiling off the thread) |
 | `cargo xtask wasm-test --x64wasm=<off\|on\|diff> [filter]` | the same with the translator in that mode (`x64wasm=` added to each command line that names none) |
 | `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated) |
 | `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs in the page's bundle (`/bundle.bin`, always served: the start menu's programs); the URL it prints runs them (`run=` in `?cmdline=`) |
 | `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click, its File Explorer tile starting explorer.exe from the bundle and its window painted, and `run=hello.exe` (or `--run=`) ending with status 0; prints the live time, the window's time, the copy cost, Workers and memory |
-| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`PAGE_LOADER`: `gala.mjs`, `worker.mjs`, `x64wasm.mjs`, `page.mjs`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
+| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`PAGE_LOADER`: `gala.mjs`, `worker.mjs`, `x64wasm.mjs`, `x64wasm-compile.mjs`, `page.mjs`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "run=<program>.exe"` | one program in Node (wasm-test's bundles are `target/wasm/<scenario>.bundle.bin`); exits with the program's status (its low byte, 1 when that is 0 and the status is not) |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "lxrun=/lx/hello_test lxargs=... lxenv=..."` | one Linux program in Node ("Linux programs"); exits with its exit code |
 
@@ -42,10 +42,14 @@ CI pins 24.24.0) and, for
 `presenter=test`); `wallpaper=`, `presenter=` and the kernel's other
 options apply as at a kernel's boot where the platform has them;
 `x64wasm=off|on|diff` is the web's own (the translator; `on` by
-default), and so is `x64wasm_order=plain|atomic` (translated code's
+default), and so are `x64wasm_order=plain|atomic` (translated code's
 memory accesses: the page adds `plain` on a host it knows is x86-64,
 `atomic` elsewhere, and logs `web: page: the host is ...`; ARCHITECTURE
-"The translator to WebAssembly", memory ordering); `cpus=N` (1 to 64)
+"The translator to WebAssembly", memory ordering),
+`x64wasm_compile=worker|thread` (with Workers as CPUs, modules compiled
+off the thread in a compile Worker, the default, or on it) and
+`x64wasm_blocks=on` (a measurement: how many of the blocks translated
+run); `cpus=N` (1 to 64)
 sets gala's processors, the count programs see and the most program
 threads that run at once (the host's count by default; the wasm
 scenarios use 2: ARCHITECTURE "Processors"). `trace` puts every system
@@ -87,9 +91,16 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
   threads (`cpuLoop`): the instance, the stacks and storage, the
   imports.
 - `wasm/js/x64wasm.mjs`: the translator's Worker side: a module's
-  bytes compiled and instantiated on the shared memory, its `run` put
+  bytes compiled, warmed (each function called once, which is when V8
+  compiles it) and instantiated on the shared memory, its `run` put
   in the kernel's function table (`gala_jit_bind`), dropped modules'
-  slots freed (`gala_jit_drop`).
+  slots freed (`gala_jit_drop`); with Workers as CPUs the compile and
+  the warming are a compile Worker's (`wasm/js/x64wasm-compile.mjs`,
+  one per processor's Worker), the module posted back and taken while
+  the thread suspends in `gala_jit_receive`.
+- `wasm/js/x64wasm-check.mjs`: compiling off the thread, the Worker
+  side driven as the kernel drives it with a real compile Worker
+  (wasm-test runs it).
 - `kernel/x64wasm/`: the translator (x86-64 region to a WebAssembly
   module), safe and `no_std`; its tests run modules in Node.
 - `kernel/src/web/http.rs` and `wasm/js/http.mjs`: HTTP carried by
@@ -316,8 +327,13 @@ Module `gala` (kernel/src/web/js.rs has each one's contract):
 `gala_web_block`, `gala_bundle_size`, `gala_bundle_read` (the boot
 Worker's bundle), `gala_run_done` (the page's `onDone`),
 `gala_jit_bind` (a module's bytes to its slot in this Worker's table,
-compiled on first use; 0 and a log line when the Worker refuses it),
-`gala_jit_drop` (ids of dropped modules, their slots freed),
+compiled on first use, on the thread or, given the processor's arrival
+words, off it: pending until it arrived; 0 and a log line when the
+Worker refuses it), `gala_jit_drop` (ids of dropped modules, their
+slots freed; 1 for one still compiling, which is never installed),
+`gala_jit_receive` (a `WebAssembly.Suspending` on a processor's
+Worker: the thread's stack suspends while its Worker takes a module
+that arrived from its compile Worker),
 `gala_http` (an op of an HTTP exchange, posted to the page's main
 thread: "HTTP"), and Workers as CPUs' `gala_jspi` (whether the page
 has JSPI), `gala_cpu_workers` (make a Worker per processor, given the
@@ -478,8 +494,10 @@ desktop through `desktop::inject` and bumps `read`.
   N): ...` (instructions interpreted; an unimplemented instruction: a
   warn line with its bytes, `module+offset` and the branches it came
   by, and a ledger row) and `x64wasm: <name> (pid N): ...`
-  (instructions translated and interpreted, modules, compiles and
-  their time, exits, modules dropped: ARCHITECTURE "The translator to
+  (instructions translated and interpreted, modules, compiles on the
+  thread and their time, compiles off it with the thread's waits for
+  their arrival, those dropped while compiling and the instructions
+  interpreted meanwhile, exits, modules dropped: ARCHITECTURE "The translator to
   WebAssembly"; processes still running at the end of a run report
   theirs in the end-of-run report, `(pid N, running)`), then `web: end
   of run: the page's program <name> ended with status ...` (`the page's

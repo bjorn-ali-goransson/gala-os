@@ -389,6 +389,12 @@ pub fn boot() -> ! {
     // as plain ones (the host's ordering) or atomic ones (x86's ordering
     // on any host; jit.rs).
     jit::set_order(cmdline.value("x64wasm_order"));
+    // `x64wasm_compile=<worker|thread>`: with Workers as CPUs, modules
+    // compiled off the thread in a compile Worker (the default) or on it.
+    jit::set_compile(cmdline.value("x64wasm_compile"));
+    // `x64wasm_blocks=on`: the blocks of each region that run are counted
+    // (a measurement).
+    jit::set_blocks(cmdline.value("x64wasm_blocks"));
     if let Err(e) = memory::init() {
         panic!("web: memory: {e}");
     }

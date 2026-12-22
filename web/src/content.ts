@@ -98,7 +98,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "In a web browser",
         path: "kernel/src/web",
         status: "building",
-        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. It runs on this site; making programs fast there is under way.",
+        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly and compiled by a Worker of its own while the program goes on interpreted. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. It runs on this site; making programs fast there is under way.",
       },
     ],
   },

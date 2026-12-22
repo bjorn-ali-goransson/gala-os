@@ -1960,8 +1960,8 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   one per processor (the page has JSPI)`); the `wasm_thread_` twins
   with one per thread (the fallback a page without JSPI gets);
   `wasm-test --workers=thread|cpu` runs every scenario in one mode
-  (a scenario that chooses its own, as `wasm_cpus_test`'s
-  `workers=cpu`, keeps it).
+  (a scenario that chooses its own, as `wasm_cpus_test`'s,
+  `wasm_chain_test`'s and `wasm_fpu_test`'s `workers=cpu`, keeps it).
 - **A program thread must not block a processor's Worker**: a new wait
   in the web platform goes through `cpus::park` (or `cpus::off` where it
   cannot park), never `js::wait` on a program thread alone, or every
@@ -2047,6 +2047,22 @@ translator to WebAssembly", ROADMAP WA milestone 6). Its checks:
 - Each process's `x64wasm:` line says how much ran translated, what
   left translated code and what was dropped; the opcodes it ran most in
   the interpreter (`x64emu:` top line) are what to translate next.
+- Compiling is off the thread with Workers as CPUs (a compile Worker per
+  processor's Worker; ARCHITECTURE "The translator to WebAssembly",
+  Compiling): the `x64wasm:` line's `N compiled on the thread` is 0
+  there and the time the thread lost is `W waits for arrivals`;
+  `x64wasm_compile=thread` compiles on the thread for a comparison (it
+  measures V8's compile at the first call too: modules are warmed), as
+  `x64wasm=diff` always does (what it compares must not depend on when
+  a compile Worker answers).
+  `wasm/js/x64wasm-check.mjs` (run by `wasm-test` without a filter, or
+  alone with Node) checks the Worker side with a real compile Worker.
+  `x64wasm_blocks=on` counts the blocks of each region that ever run.
+- **A module in a Worker's table only at a lookup's request**: an
+  arrival from the compile Worker is made ready, never installed by
+  itself, so a module dropped meanwhile cannot run (`gala_jit_drop`
+  forgets it). A change to x64wasm.mjs keeps that: installing at
+  arrival would put dropped modules in the table until the next sweep.
 
 Pitfalls:
 

@@ -7574,23 +7574,35 @@ Firefox and Safari are not supported for now.
          `memory.fill` by page: File Explorer's start 86 % to 99.5 %
          translated (only SYSCALL left interpreted), its idle about
          the same (1.86 s, 1.81 s), fpu_test unchanged (0.7 s).
-      5. Compiling off the thread (a compile pause is 0.2-2 ms, beyond
-         a 1 ms clock tick; File Explorer's start compiles 462 modules
-         in 138 ms, 0.3 ms each). Measured: V8 compiles at a function's
-         first call, so the pause is the region's first run, and
-         `new WebAssembly.Module` only validates (0.054 ms against
-         0.229 ms eager, ARCHITECTURE "The translator to WebAssembly",
-         Limits and open question 3); next, how many of a region's
-         blocks run, which decides whether a function per block pays
-         for its spills. Not started: a thread's Worker never
-         returns to its event loop, and a browser Worker takes a
-         message, so a Module compiled elsewhere, only there (Node's
-         `receiveMessageOnPort` has no browser counterpart), so
-         `WebAssembly.compile`'s promise and a compile Worker's reply
-         both never arrive. The ways left: a module of one function per
-         block, so that an engine compiling lazily (V8 can) compiles
-         only the blocks that run, or the thread handed to another Worker while its own
-         compiles (ARCHITECTURE's open question 3).
+      5. Done: compiling off the thread (ARCHITECTURE "The translator
+         to WebAssembly", Compiling). V8 compiles at a function's first
+         call, so a module is warmed (each function called once on a
+         scratch memory) before it is installed; with Workers as CPUs a
+         compile Worker per processor's Worker compiles and warms it
+         while the thread runs the region interpreted, and the thread
+         suspends its stack a moment (`gala_jit_receive`) for its
+         Worker to take what arrived; one dropped while compiling is
+         never installed. One Worker per thread (no JSPI) still
+         compiles on the thread (a named limit), and so does
+         `x64wasm=diff` (its comparisons independent of timing).
+         Measured on `wasm_launch` (File Explorer's process, 4 runs
+         each): compiled on the thread (`x64wasm_compile=thread`, V8's
+         compile at the first call included), 471-521 modules in
+         158-249 ms of the thread's time; off it, none on the thread,
+         377-380 waits for arrivals in 13-21 ms, a module installed
+         3-8 ms after its hand-off on average and 0.3 M instructions
+         interpreted meanwhile; Explorer input idle 1464-1636 ms
+         against 1381-1420 ms; 50-60 MiB more resident (four compile
+         Workers). Tests:
+         `x64wasm-check.mjs` (a module in flight, arrived, installed
+         when asked; dropped in flight and after arriving, never
+         installed; refused), `wasm_chain_test` and `wasm_fpu_test`
+         expecting none compiled on the thread, x64wasm's
+         `blocks_run`. Next, by `x64wasm_blocks=on`'s count (27-32 % of
+         the blocks translated ever run): a module of one function per
+         block, which would compile a third of the work and shorten
+         the latency the interpreter covers; sharing a module between
+         processors' Workers (ARCHITECTURE's open question 3).
       6. Done: the shootdown that closes the one-block window of a
          cross-thread write to code being translated (`x64wasm::shoot`:
          a mapping change waits for every thread of the space inside

@@ -887,9 +887,12 @@ threads) keep Workers of their own in both: they block in
   deadline or a watched word (HTTP's exchange state) is the tick
   thread's (`watch_parked`, every millisecond).
 - **The translator's slots** in a Worker's function table are the
-  Worker's: a thread's cache of slots (`jit.rs`) is dropped when it runs
-  on another Worker than before, and modules dropped are swept per
-  processor (`DEAD_SEEN` per processor).
+  Worker's: a thread's cache of slots (`jit.rs`) and its compiles in
+  flight are dropped when it runs on another Worker than before, and
+  modules dropped are swept per processor (`DEAD_SEEN` per processor).
+  Each processor's Worker compiles modules off its threads in a compile
+  Worker of its own, which a thread lets it take by suspending its
+  stack ("The translator to WebAssembly", Compiling).
 
 Invariants:
 - A thread runs on at most one stack: its suspended stack is resumed
@@ -985,9 +988,10 @@ DLLs' translated code a large share of the whole.
 ### The translator to WebAssembly
 
 ROADMAP WA milestone 6: a program thread's hot x86-64 code translated a
-region at a time into a WebAssembly module, which the thread's Worker
-compiles and instantiates on the kernel's own shared memory; the
-kernel calls it through its function table. The web counterpart of
+region at a time into a WebAssembly module, which is compiled (off the
+thread, in a compile Worker, with Workers as CPUs: "Compiling" below)
+and instantiated on the kernel's own shared memory; the kernel calls it
+through its function table. The web counterpart of
 "The x64 JIT on ARM64", with that design's choices where the platform
 allows (the interpreter as reference and fallback, the lazy flags
 record, precise state at every exit, write-protected code, a diff
@@ -1005,7 +1009,8 @@ oracle). No other translator was read; nothing is borrowed.
   the dispatcher (`GuestSpace::run_translated` of the web platform's
   space, called by `x64_interp::run` before each budget).
   `wasm/js/x64wasm.mjs`, the Worker's side (`gala_jit_bind`,
-  `gala_jit_drop`). The kernel is linked with `--export-table
+  `gala_jit_drop`, `gala_jit_receive`); `wasm/js/x64wasm-compile.mjs`,
+  a compile Worker. The kernel is linked with `--export-table
   --growable-table`.
 - **Memory.** A module imports the kernel's memory (`(memory 0 65536
   shared)`: an import matches any memory whose limits lie within its
@@ -1153,16 +1158,70 @@ oracle). No other translator was read; nothing is borrowed.
   i32` built from the slot (`call_indirect`, type-checked at the call;
   the one `unsafe` of the integration). Tables are per instance, so per
   Worker: a thread asks its Worker for the slot of module id M
-  (`gala_jit_bind`), which compiles on the Worker's first use. Ids are
+  (`gala_jit_bind`), which compiles on the Worker's first use
+  ("Compiling"). Ids are
   global and never reused, so a pool Worker that served one process's
   thread and then another's never confuses them.
+- **Compiling.** V8 compiles a module's functions at their first call:
+  `new WebAssembly.Module` and `WebAssembly.compile` only validate, so
+  an asynchronous compile alone still pauses the thread at the region's
+  first run. A module is therefore warmed before it is installed
+  (x64wasm.mjs `warm`): an instance of it on a one-page scratch memory
+  of its own calls `run` with a block index out of range (its BAD exit,
+  touching only the scratch context block) and the pure `status` and
+  `mulhu`, which compiles them; compiled code belongs to the module, so
+  an instance made from it elsewhere, or a module posted to another
+  Worker, runs without compiling (measured in Node 24: a posted warmed
+  module's first call 0.005 ms against 0.4 ms cold). Where:
+  - *Off the thread* (Workers as CPUs, `x64wasm_compile=worker`, the
+    default): each processor's Worker makes a compile Worker at its
+    first module. The thread hands it the module (`gala_jit_bind` with
+    its processor's arrival words, `PENDING_NEW`) and runs the region in
+    the interpreter meanwhile: no pause at all. The compile Worker
+    compiles, warms, posts the module back and adds one to the
+    processor's `ARRIVING` word (jit.rs `ARRIVALS`). A posted module is
+    received only in its Worker's event loop, which a running thread
+    does not return to; so a thread with a compile in flight
+    (`Thread::pending`) reads that word at the top of each dispatch
+    and, when one waits, suspends its stack in `gala_jit_receive` (a
+    `WebAssembly.Suspending`) until its Worker took it (an instance on
+    the kernel's memory, kept ready; `TAKEN` moved): a few hundredths
+    of a millisecond. It then asks again (`len` 0: no bytes copied) and
+    the Worker installs the module in its table. A thread suspended for
+    any other reason lets its Worker take arrivals the same way.
+  - *On the thread* (one Worker per thread, the fallback without JSPI,
+    `x64wasm_compile=thread`, and `x64wasm=diff`, whose comparisons must
+    not depend on when a compile Worker answers): `gala_jit_bind`
+    compiles, warms and
+    installs at once, and the thread waits: a named limit, as that
+    Worker never returns to its event loop while its thread runs.
+  Measured (Node 24.24, a 4-core x86-64 host; `wasm_launch` at
+  `cpus=4`, File Explorer's process, 4 runs each; `x64wasm_compile=`
+  chooses):
+
+  | | on the thread | off the thread |
+  |---|---|---|
+  | modules compiled on the thread, their time | 471-521, 158-249 ms (0.33-0.49 ms each) | 0 |
+  | handed to a compile Worker | 0 | 378-381 (1-5 dropped while compiling) |
+  | the thread's waits for arrivals | none | 377-380, 13-21 ms in all (0.04-0.06 ms each) |
+  | hand-off to install, mean | | 2.8-7.7 ms |
+  | instructions interpreted while compiling | | 0.28-0.34 M |
+  | Explorer input idle after its start | 1464-1636 ms | 1381-1420 ms |
+  | the process resident | 578-593 MiB | 638-646 MiB |
+
+  (On the thread the time includes V8's compile at the first call,
+  which the summary used to leave out: `new WebAssembly.Module` alone is
+  0.054 ms of a module's 0.3-0.7 ms.) chain_test: 33 modules, 10-30 ms
+  on the thread against 7-8 ms of waits off it.
 - **Caches.** Per process (the space's `web::jit::Cache`, under the
   space lock): modules' bytes, rip to (module, block), guarded page to
   modules, the heat of branch targets, refused rips. Per Worker
-  (x64wasm.mjs): module id to compiled instance and slot. Per thread
+  (x64wasm.mjs): module id to compiled instance and slot, the modules
+  in flight to its compile Worker and those arrived, not yet
+  installed. Per thread
   (a thread local): the context block, the TLB, its generation, the
   slots it knows, how much of the dropped-id list it has handed to its
-  Worker.
+  Worker, its compiles in flight.
 - **Code that changes.** The pages a module was made from are guarded:
   `SoftSpace::host_page` reports them read-only to the interpreter and
   to TLB fills, and guarding moves the space's generation, which
@@ -1199,7 +1258,15 @@ oracle). No other translator was read; nothing is borrowed.
   NtFlushInstructionCache and a full cache (32 MiB of module bytes per
   process) drop modules too; a page written 8 times (`HOT_WRITES`) is
   left to the interpreter. A dropped id is listed; each thread hands
-  the ids it has not seen to its Worker, which frees their slots.
+  the ids it has not seen to its Worker, which frees their slots. A
+  module dropped while its compile is in flight, or after it arrived
+  and before a lookup asked for it, is never installed: the Worker
+  forgets it (`gala_jit_drop` answers 1, counted `dropped while
+  compiling`), and an arrival it no longer waits for is left to the
+  collector. Compiling changes nothing of this: the pages are guarded
+  and the module listed under them when it is made, under the space's
+  lock, before any compile; the shootdown only waits for threads inside
+  translated code, which a thread waiting for a compile is not.
 - **Code not there yet.** The translator never makes a block of code it
   cannot fetch whole (its page not mapped yet: an image's page before
   its first touch, or not executable): a branch to it and a fall-through
@@ -1233,13 +1300,32 @@ Invariants:
   bytes changed is dropped at once.
 - Translated code runs only modules the current process made: rips are
   looked up in the process's own cache.
+- A module enters a Worker's table only when a thread asks for it
+  (`gala_jit_bind`) having just seen it live: a lookup under the space's
+  lock, or the dropped list read (`Thread::refresh` sweeps first); an
+  arrival is only made ready. So a module dropped before it was asked
+  for never runs anywhere, and one dropped after is the same window as
+  a compile on the thread: never found again, its entry's generation
+  check, its slot freed at the next sweep.
+- A thread suspends for an arrival only at the top of the dispatcher's
+  loop: no lock held, outside translated code (its mark even), no
+  JavaScript frame below it; it holds its processor meanwhile (no
+  other thread runs on its Worker until it resumes).
 
 Observability: `x64wasm: <process> (pid N): ...` when a process ends and
 in the end-of-run report for those still running (`(pid N, running)`):
 instructions translated and interpreted and their rate together,
-modules, blocks, bytes, compiles and their time, calls, exits by kind,
+modules, blocks, bytes, the modules compiled on the thread and their
+time (the compile at the first call included: warmed), those compiled
+off it (`N off it (a compile Worker; I installed T ms after their
+hand-off on average; W waits for arrivals, T ms; S dropped while
+compiling; X instructions interpreted while compiling)`: the latency the
+interpreter covers, the thread's suspensions to take arrivals, the
+modules never installed, the interpreter's share), calls, exits by kind,
 TLB fills, faults, modules dropped by write, mapping change, flush and
-a full cache; the opcodes run most in the interpreter (what to
+a full cache; with `x64wasm_blocks=on`, `x64wasm: <process>:
+x64wasm_blocks=on: N of the M blocks translated ran (P %), B per module
+of the K made`; the opcodes run most in the interpreter (what to
 translate next); with `x64wasm=diff`, blocks compared, diverged and not
 compared (another thread in the process, an exit inside the block (a
 REP's iterations count as instructions, so a block that ran at least
@@ -1249,7 +1335,11 @@ kernel moves between the two runs: `StoreLog::clock`, as in the ARM64
 JIT's diff mode). A divergence: `x64wasm: diverged at <rip> in
 <process> (module M block B, N instructions): ...`, both register sets
 and the block's guest bytes. A refused module: `x64wasm: module M (N
-bytes) refused by this Worker: ...` (the Worker's reason). An
+bytes) refused by this Worker: ...` (the Worker's reason; `...: its
+compile Worker: ...` for one refused off the thread). A compile Worker
+that failed: `x64wasm: the compile Worker failed (...); modules compile
+on the thread from now on, ...` (its modules in flight compiled on the
+thread at their next lookup). An
 instruction left to the interpreter: a ledger row `x64wasm <opcode>
 interpreted`. wasm-test fails a run with any of these
 (`FAILURE_LINES`).
@@ -1272,12 +1362,23 @@ instructions' atomicity (four Workers run one loop at once, run.mjs's R
 record and race-worker.mjs, each iteration adding one to a counter
 through LOCK ADD/INC/DEC/SUB/ADC, XADD, a CMPXCHG loop, or an XCHG or
 BTS/BTR spinlock round a plain increment, plain and ordered: the counter
-ends exact); code on missing pages; the `status` and `mulhu` helpers; the
+ends exact); code on missing pages; the `status` and `mulhu` helpers;
+`Options::blocks_run` (each block that runs sets its bit and only
+those: a loop run to its end sets every block's, a stop word none); the
 shootdown's protocol (tests/shoot.rs: threads entering, reading the
 generation and leaving against a changer that moves it and waits; one
 still inside after the wait for a newer generation fails it);
-every module through `WebAssembly.validate`. The wasm scenarios run
-translated; `wasm_diff_<program>` (`WASM_DIFF_TWINS`) with
+every module through `WebAssembly.validate`. Compiling off the
+thread: `wasm/js/x64wasm-check.mjs` (run by `wasm-test` without a
+filter) drives x64wasm.mjs as the kernel does, with a real compile
+Worker: a module pending, arrived but not in the table until asked
+again, then running; one dropped while in flight and one dropped after
+it arrived, neither ever installed; one the compile Worker refuses; one
+compiled on the thread; every arrival taken. `wasm_chain_test` and
+`wasm_fpu_test` expect `0 compiled on the thread in 0.000 ms` (they
+choose Workers as CPUs, `workers=cpu`), `wasm_thread_chain_test`
+nothing off it. The wasm scenarios
+run translated; `wasm_diff_<program>` (`WASM_DIFF_TWINS`) with
 `x64wasm=diff`, `wasm_interp_<program>` (`WASM_INTERP_TWINS`, the
 translator's own test programs) with `x64wasm=off`; `wasm-test
 --x64wasm=<mode>` runs every scenario in a mode.
@@ -1292,17 +1393,21 @@ Limits:
   in the interpreter, the module leaving and coming back. File
   Explorer's start runs 99.5 % translated (a REP's iterations counted
   as instructions), what is left SYSCALL.
-- Compiling is synchronous, in the thread's Worker: a new module pauses
-  its thread for 0.2-2 ms (more on a loaded machine). Code that assumes
-  it is not paused longer than a clock tick (1 ms here) sees it. V8
-  compiles a module's functions lazily, so most of that pause is at the
-  region's first call, not in `gala_jit_bind`: `new WebAssembly.Module`
-  only validates (Node 22, V8 12.4, the 1190 modules `wasm_launch`
-  translates, median 12 KiB: 0.054 ms each, against 0.229 ms with
-  `--no-wasm-lazy-compilation`), and the bind in gala's Workers (copy,
-  module, instance, table) is about 0.1 ms. The `x64wasm:` summary's
-  `compiled by a Worker in N ms` is that bind and leaves out the
-  compile at the first call.
+- With one Worker per thread (a page without JSPI) compiling is on the
+  thread: a new module pauses it for 0.3-0.7 ms (compile, warm,
+  instance, table; more on a loaded machine), beyond a 1 ms clock
+  tick now and then. Off the thread, a region runs interpreted until
+  its module is installed, on average 3-8 ms after its hand-off in File
+  Explorer's start (the compile Worker takes a burst of modules one at
+  a time), 0.3 M instructions there. A compile Worker comes up
+  in tens of milliseconds after its processor's Worker (made then, not
+  at the first module), so a program run at boot may end before its
+  first modules arrive (exception_test, 0.1 s: none some runs).
+- Off the thread costs a compile Worker per processor's Worker (about
+  15 MiB each: `wasm_launch` 638-646 MiB resident against 578-593);
+  a module whose thread moved to another processor before it arrived
+  is compiled again there, the first copy kept ready until the module
+  is dropped.
 - An access crossing a page is always interpreted (its MEM exit fills
   nothing).
 - A thread's context block and TLB (8 KiB) live as long as its
@@ -1321,23 +1426,17 @@ Open questions:
    thread.
 2. A misaligned LOCKed access (and CMPXCHG8B/16B) is the interpreter's;
    none is in a measured start.
-3. Compiling off the thread: the thread's Worker never returns to its
-   event loop, and in a browser that is the only place a message (a
-   `WebAssembly.Module` posted by a compile Worker) or a promise
-   (`WebAssembly.compile`) arrives; Node's `receiveMessageOnPort` has
-   no browser counterpart. Left: one function per block, or handing
-   the thread to another Worker while its own compiles; and sharing
-   compiled modules between Workers. V8 does compile at a function's
-   first call (Limits above): with a function per block, a region's
-   first call would compile its entry block alone and each other block
-   when first reached, so what a region costs would follow the blocks
-   that run rather than those translated. Against it: a block boundary
-   inside a module stops being a branch round the loop with the
-   registers in locals, and becomes a call that spills them to the
-   context block (or a tail call, `return_call`). Measured next: how
-   many of a region's blocks ever run (a bit per block in the context
-   block), and the first call's time per module, which the summary
-   lacks.
+3. What a compile costs off the thread now that it pauses nothing:
+   the latency the interpreter covers (3-8 ms a module on average in
+   File Explorer's start) and the compile Workers' time. Measured
+   with `x64wasm_blocks=on`: 27-32 % of the blocks translated ever run
+   (7.7-9.8 a module, of 31 on average). A module of one function per
+   block would compile only those (V8 compiles at the first call), a
+   third of the work, at the price of a block boundary inside a module
+   becoming a call that spills the registers to the context block (or
+   a `return_call`) instead of a branch round the loop. Also open:
+   sharing a compiled module between processors' Workers (one compile,
+   the module posted to each) instead of a compile per Worker.
 4. Chaining between modules: today every module change goes through
    the dispatcher (a NEXT exit and a lookup); the tail-call proposal's
    `return_call_indirect` (Chrome 112, Firefox 121, Safari 18.2) and an
@@ -2921,6 +3020,8 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `presenter=test`, `presenter=none` | a headless desktop: the console session's desktop is shown by a frame in memory (screen checks read it) or by nothing, with or without a screen; every session's desktop is live ("Presenters") |
 | `presenter_size=WxH` | the size of `presenter=test`'s frame, so of the console session's desktop and its screen metrics (DEFAULT_SIZE, 1280x800, without it; each side 1 to 4096, else ignored with a warning); the browser's page passes its window's ("Presenters") |
 | `x64wasm=on`, `x64wasm=off`, `x64wasm=diff` | the web platform: program code translated to WebAssembly where hot (the default), the interpreter alone, or each translated block compared with the interpreter ("The translator to WebAssembly") |
+| `x64wasm_compile=worker`, `x64wasm_compile=thread` | the web platform with Workers as CPUs: translated modules compiled off the thread in a compile Worker while the region runs interpreted (the default), or on the thread as the fallback does ("The translator to WebAssembly", Compiling) |
+| `x64wasm_blocks=on` | the web platform: a measurement, the blocks of each translated region that run counted (`x64wasm: ...: x64wasm_blocks=on: N of the M blocks translated ran`) |
 | `noscreen` | keep the console on the serial port only (no framebuffer text) |
 | `display=virtio` | the screen is the first virtio-gpu instead of the bootloader's framebuffer (`display=fb`, the default); without one the framebuffer is used ("Plan: graphics and GPU", G1) |
 | `profile=server` | never bring up the graphical interface: nothing draws a desktop even with a screen (each session's keeps its windows, shown by none), `console=` starts no console window (ROADMAP SD) |
