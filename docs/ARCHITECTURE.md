@@ -702,15 +702,29 @@ the desktop are the same code.
   the website never builds the module; it takes the page bundle
   (`cargo xtask wasm-page`) that images.yml published from main's latest
   green commit, every file checked against the bundle's manifest.
+- **The network**: the TCP stack (`net::tcp::start(None, None, None)`,
+  as gala-um's) on its loopback interface alone, started after the NT
+  layer (`web: network: the loopback stack is up ...`): 127.0.0.1/8 and
+  ::1, its "net" thread a helper thread (no processor). A program sees
+  the machine gala-um's is and a QEMU boot without a card is: one
+  adapter, the software loopback (iphlpapi's tables, GetAdaptersAddresses,
+  none for GetAdaptersInfo), no gateway and no route off the machine,
+  so a connect elsewhere fails at once with STATUS_NETWORK_UNREACHABLE
+  (WSAENETUNREACH; ENETUNREACH for a Linux program). Winsock, AFD's
+  polls, UDP and a Linux program's sockets work over loopback
+  (`noroute_test`, `afd_poll_test`, `ipv6_test`, `udp_test`, lx_epoll,
+  lx_socket). HTTP is not the stack's: WinHTTP's and WinINet's requests
+  are the page's `fetch` whatever the stack offers ("HTTP carried by the
+  host"). The end-of-run report has the stack's `net:` line, the state
+  dump its `statedump: net:` lines.
 - **Width**: wasm32's `usize` is 32 bits; guest addresses stay `u64`.
   `ThreadId` keeps 24 bits of slot under 32-bit addresses
   (`sched::INDEX_BITS`).
 
-Limits: no disk (programs come in the bundle); no network below HTTP
-(WinHTTP and WinINet requests are the browser's `fetch`, "HTTP carried
-by the host"; Winsock has no network, and no TCP stack runs even over
-loopback, so a Linux program's TCP sockets fail: lx_epoll's and
-lx_socket's); programs are
+Limits: no disk (programs come in the bundle); no network off the
+machine below HTTP (WinHTTP and WinINet requests are the browser's
+`fetch`, "HTTP carried by the host"; sockets reach loopback only);
+programs are
 slow to paint (File Explorer about 1.9 s to its first idle with the
 translator, 12 s interpreted: ROADMAP WA milestone 6); a
 console program started from the start menu (the Hello window tile)
@@ -11815,7 +11829,12 @@ callback); the resolve and connect status callbacks do not fire;
 Content-Length is the server's, which is the encoded size when the
 browser decoded a Content-Encoding; a header the browser does not let a
 page set is left out; a thread waiting on the host is not interrupted
-before its time-out; no sockets (Winsock, FTP, SFTP).
+before its time-out; no sockets off the machine (Winsock, FTP, SFTP:
+the web platform's stack is loopback only). A request to a loopback
+address (127.0.0.1, localhost) goes to the host's loopback, not to
+gala's, so a program's own server there is not reached by WinHTTP
+(revocation_test's CRLs: it is not a wasm scenario), and a published
+page's request to the visitor's own machine is the browser's to allow.
 
 ## Processors
 

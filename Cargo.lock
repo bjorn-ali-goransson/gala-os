@@ -1898,6 +1898,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "noroute_test"
+version = "0.1.0"
+
+[[package]]
 name = "noto-sans-mono-bitmap"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

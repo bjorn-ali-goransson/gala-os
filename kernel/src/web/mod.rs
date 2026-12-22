@@ -423,6 +423,16 @@ pub fn boot() -> ! {
     // Linux's), as the kernel's flag and gala-um's `--trace`.
     crate::nt::syscalls::set_trace(cmdline.flag("trace"));
     crate::nt::init();
+    // The TCP stack on its loopback interface alone, as gala-um's: the
+    // page opens no sockets, so there is no card and no route off the
+    // machine (HTTP goes to the page's fetch instead: nt::hosthttp).
+    match crate::net::tcp::start(None, None, None) {
+        Ok(()) => crate::info!(
+            "web: network: the loopback stack is up (127.0.0.1/8, ::1); no network card, \
+             no route off the machine (WinHTTP and WinINet use the page's fetch)"
+        ),
+        Err(e) => crate::warn!("web: network: the loopback stack did not start ({e:?})"),
+    }
     // The page's files (the programs and their DLLs), as boot modules.
     bundle::load();
     // The Linux view's user database, as the kernel's boot publishes it
@@ -483,6 +493,9 @@ pub fn end_of_run() {
     // The program the page's `run=` or `lxrun=` ran last, and how it
     // ended.
     bundle::report_ran();
+    // The loopback stack's counters and the sockets still open, as the
+    // kernel's boot ends with them (`net: ...`).
+    crate::net::log_stats();
     crate::info!("web: {}", threads::STARTS);
     crate::info!("web: {}", cpus::report());
     crate::info!("web: {}", cpus::workers_report());

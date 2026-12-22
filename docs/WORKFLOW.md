@@ -1988,6 +1988,14 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   scenario** is the web platform's to explain (its threads, clock,
   Workers), not the interpreter's: they share it. Add a program to
   `WASM_PROGRAMS` as it passes, or name why it is left out.
+- **The web's sockets are loopback only, and its HTTP is the host's**:
+  the platform starts gala-um's loopback-only TCP stack, so a socket
+  program that passes in gala-um passes here too; but WinHTTP and
+  WinINet go to the page's `fetch` whatever the URL, so `127.0.0.1` in
+  a WinHTTP request is the host's loopback (node-run's test server in
+  `wasm_hosthttp`), not gala's: a program that serves itself over
+  HTTP and fetches with WinHTTP (revocation_test) does not reach its
+  server here (GALA_WEB "Sockets").
 - **A screen step waits for an event, not a time**: interpreted, a
   window takes seconds to paint (Explorer about 12 s), and how many
   depends on the machine. A step's `after` names the line that says the

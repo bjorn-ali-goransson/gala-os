@@ -1637,6 +1637,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("ipv6_test", "ntdll.dll", "Windows/System32"),
     ("ipv6_test", "kernel32.dll", "Windows/System32"),
     ("ipv6_test", "ws2_32.dll", "Windows/System32"),
+    ("noroute_test", "ntdll.dll", "Windows/System32"),
+    ("noroute_test", "kernel32.dll", "Windows/System32"),
+    ("noroute_test", "ws2_32.dll", "Windows/System32"),
+    ("noroute_test", "iphlpapi.dll", "Windows/System32"),
     ("hostnet", "ntdll.dll", "Windows/System32"),
     ("hostnet", "kernel32.dll", "Windows/System32"),
     ("hostnet", "ws2_32.dll", "Windows/System32"),
@@ -4270,6 +4274,7 @@ const USER_PROGRAMS: &[&str] = &[
     "sshfwd_test",
     "hostnet_test",
     "ipv6_test",
+    "noroute_test",
     "winsock_async_test",
     "udp_test",
     "process_test",
@@ -9770,6 +9775,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=ipv6_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["ipv6_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // A machine with no network adapter (QEMU's `-nic none`, gala-um,
+        // the web platform): loopback alone, and no route off it.
+        name: "noroute_test",
+        cmdline: "qemu_exit run=noroute_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["noroute_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // A page from the host network: hostnet_test fetches
@@ -20989,6 +21002,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "iphlpapi_test",
     "ipv6_test",
     "isa_test",
+    "noroute_test",
     "xm_test",
     "xstate_test",
     "kernel32_clr_test",

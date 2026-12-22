@@ -182,11 +182,14 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         // node-run's test server (`{http_port}`): a GET with its length, a
         // 404, a POST with a header and a body echoed, a redirect
         // followed, a HEAD, a port nobody listens on refused at the send,
-        // and WinINet's InternetOpenUrlW.
+        // and WinINet's InternetOpenUrlW. The platform's loopback stack
+        // is up beside it (sockets on 127.0.0.1 and ::1, no route off the
+        // machine), and WinHTTP still goes to the page's fetch.
         name: "wasm_hosthttp",
         cmdline: "presenter=none run=hosthttp_test.exe args={http_port}",
         exit_status: 0,
         expect: &[
+            "web: network: the loopback stack is up (127.0.0.1/8, ::1); no network card, no route off the machine",
             "web: page: test server: GET /hello (0 body bytes)",
             "web: page: test server: POST /echo (4 body bytes)",
             "web: page: test server: GET /redirect (0 body bytes)",
@@ -209,9 +212,14 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
 /// node-run's exit status is the one the scenario expects of the program
 /// (`expected_exit`). Every one runs on two of gala's processors
 /// (`cpus=2`, `program_scenario`). Add a program as it passes. Each costs about half a
-/// second (a Node and a boot of its own). Left out: access_test (needs the
-/// galatest account `um_command` makes), afd_poll_test, ipv6_test,
-/// udp_test and sshfwd_test (the web platform has no network),
+/// second (a Node and a boot of its own). The socket programs
+/// (afd_poll_test, ipv6_test, udp_test, sshfwd_test, noroute_test) run on
+/// the platform's loopback stack, as in gala-um (ARCHITECTURE "The web
+/// platform", the network). Left out: access_test (needs the
+/// galatest account `um_command` makes), revocation_test (its CRLs are
+/// served by its own server on gala's loopback, and the chain engine's
+/// WinHTTP fetch goes to the page's `fetch`, which reaches the host's
+/// loopback instead: ARCHITECTURE "HTTP carried by the host", limits),
 /// smpmem_test
 /// (passes, in 11 s), cas16_test (fails: WebAssembly's atomics stop at 8
 /// bytes, so the interpreter's CMPXCHG16B holds a striped lock that the
@@ -222,12 +230,14 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "abi_test",
     "actctx_test",
     "advapi32_test",
+    "afd_poll_test",
     "apc_test",
     "args_test",
     "chain_test",
     "async_test",
     "caps_test",
     "clusapi_test",
+    "browser_api_test",
     "combase_test",
     "comdlg32_test",
     "console_test",
@@ -260,6 +270,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "ioapc_test",
     "iocp_test",
     "iphlpapi_test",
+    "ipv6_test",
     "isa_test",
     "kernel32_clr_test",
     "kernel32_env_test",
@@ -282,6 +293,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "missing_import_test",
     "moniker_test",
     "netapi32_test",
+    "noroute_test",
     "object_test",
     "olelink_test",
     "oleload_test",
@@ -303,6 +315,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "smpsched_test",
     "smpsem_test",
     "spi_test",
+    "sshfwd_test",
     "sspi_test",
     "startup_test",
     "straddle_test",
@@ -317,6 +330,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "tls_test",
     "token_test",
     "tso_test",
+    "udp_test",
     "unimplemented_test",
     "vm_test",
     "wait_test",
@@ -470,8 +484,8 @@ fn program_scenario(program: &str, prefix: &str, extra: &str, more: &[String]) -
 /// and static-pie, glibc's dynamic ones (ld.so and libc from C:) among
 /// them, and those that fork, which gala-um cannot run (LX_FORKS) and
 /// the web platform can: it holds many processes' address spaces.
-/// Left out: lx_epoll and lx_socket (TCP over loopback: the web platform
-/// starts no TCP stack, ARCHITECTURE "The web platform"), lx_statedump
+/// lx_epoll and lx_socket's TCP runs on the platform's loopback stack.
+/// Left out: lx_statedump
 /// (a scenario its state dump ends), lx_busybox, lx_httpd and the
 /// GIMP and Inkscape batches (QEMU's: a network, minutes of work), the
 /// Wayland and X11 programs (a compositor's window: LD's).
@@ -543,6 +557,10 @@ pub(crate) const WASM_LX_PROGRAMS: &[&str] = &[
     "lx_thread_pie",
     "lx_unix",
     "lx_unix_pie",
+    "lx_epoll",
+    "lx_epoll_pie",
+    "lx_socket",
+    "lx_socket_pie",
 ];
 
 /// Linux programs of WASM_LX_PROGRAMS that also run with one Worker per

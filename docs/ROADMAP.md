@@ -240,7 +240,7 @@ has a section under "Open items".
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
-| WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 67 of them); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`) |
+| WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 71 of them; sockets over a loopback-only stack); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`) |
 | HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); step 2 done: `galavm.exe` (CI artifact) boots the same kernel on a Windows PC through the Windows Hypervisor Platform, `hello.exe` run and exit 33; then a screen, a disk, input and the network ("HV") |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
@@ -7243,9 +7243,10 @@ gala-os.com/try/), 2 and 4 under way (the interpreter
 crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
 their oracles; gala-um's `--interp` ratchet holds 161 programs
 in a debug build, 38 of them Linux ones; the web platform
-runs programs: `wasm_hello` and 107 of gala-um's programs in Node, a
-third execution of the suite in CI's `wasm` job, and 67 Linux programs
-(`wasm_lx_*`, forks included); threads start on a
+runs programs: `wasm_hello` and 113 of gala-um's programs in Node, a
+third execution of the suite in CI's `wasm` job, and 71 Linux programs
+(`wasm_lx_*`, forks included); sockets over a loopback-only TCP stack,
+as gala-um's; threads start on a
 pool of started Workers; GUI programs on the canvas, started from the
 desktop: gui_test, File Explorer, Task Manager), 6 under way (hot code
 translated to WebAssembly: `x64wasm=on`, the default; gala's own
@@ -7431,7 +7432,7 @@ Firefox and Safari are not supported for now.
       `--check` runs hello.exe there.
    11. Go.
 3. Done. gala's test programs headless in Node in CI, a third
-   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (107,
+   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (113,
    about a minute in all on 4 processors), run by `wasm-test` in CI's
    `wasm` job; a pool of started Workers (docs/GALA_WEB.md "Threads"),
    so a new thread starts in a millisecond or two instead of tens,
@@ -7485,7 +7486,7 @@ Firefox and Safari are not supported for now.
      the bundle (`bundle::run_linux`, `lx::exec::spawn`), a thread's
      SYSCALL goes to `lx::dispatch` with its FS and GS bases its own
      (`UserEntry::user_bases`); fork works, the platform holding many
-     processes. 67 `wasm_lx_*` scenarios, each transcript checked
+     processes. 71 `wasm_lx_*` scenarios, each transcript checked
      against its expected.txt: every Linux program gala-um runs (static,
      static-pie, glibc's lx_dyn and lx_dyn_pie with ld.so from C:, about
      1 s each in Node) and those that fork (LX_FORKS: threads with
@@ -7493,13 +7494,42 @@ Firefox and Safari are not supported for now.
      with Workers as CPUs and 7 as `wasm_thread_lx_*` twins in the
      fallback (every one passes `wasm-test --workers=thread`);
      `wasm_trace_lx_hello` (`trace`), `wasm_lxrun_missing` (a start that
-     fails, saying why). Left out: lx_epoll and lx_socket (TCP over
-     loopback: the web platform starts no TCP stack; whether it should
-     start a loopback one is the owner's call, as Winsock's network
-     programs are left out for the same reason). Next: a Linux program
-     on the published page (`PAGE_PROGRAMS` carries none; a start menu
-     tile or `wasm-serve --run=` for an ELF, and a console window for
-     its output).
+     fails, saying why); lx_epoll and lx_socket on the loopback stack
+     ("Networking" below).
+   - Next: a Linux program on the published page (`PAGE_PROGRAMS`
+     carries none). Planned, not started: it waits for the owner's
+     choice of program (below). The design:
+     1. A start menu tile for a Linux program, listed only when present
+        as gala's own tiles are (`desktop::PROGRAMS`, its path a Win32
+        one on C:, e.g. `C:\gala\linux\<name>`, which is the shared
+        tree's `/gala/linux/<name>`), after File Explorer so the page's
+        existing tiles keep their places (`WASM_LAUNCH_SCREEN`).
+     2. `action::start_in_window_as` takes an ELF (its first bytes
+        `\x7fELF`) as a console program: conhost.exe first, as for a
+        Windows console program, and at the host's first idle
+        (`console_host_idle`) `lx::exec::spawn_in` on the shared tree
+        with `console: Some(session)` and fds 0-2 on the session's
+        console input and output through `lx::ntio` (`Terminal` with
+        the session, `NtFile` of ConsoleInput/ConsoleOutput objects), as
+        GalaLxSpawn gives wsl.exe's children their console; the
+        `console` event `program start` and `desktop: started <path>
+        (pid N) in its console window` as for a Windows program.
+     3. `PAGE_PROGRAMS` takes an ELF (no import table: `page_files`
+        skips `program_dlls` for it), and `wasm-page`'s manifest lists
+        it with the others; the bundle's growth reported in this item
+        (today 17 files, 4.2 MiB).
+     4. Test first: `wasm_lx_launch`, the page's bundle, a screen check
+        that clicks the tile, waits for `window: conhost.exe is input
+        idle`, types a command if the program reads one, and expects
+        its output in the log (the console session's ring goes there)
+        and its exit; plus a QEMU twin through the same tile.
+     The owner's choice: busybox's `sh` (an interactive shell, the
+     demonstration a visitor would want; 1.1 MB, GPL-2.0, fetched by
+     xtask today, so publishing it from updates.gala-os.com needs its
+     corresponding source offered beside it, THIRD_PARTY), or a small
+     interactive Linux program of gala's own in `user/lx` (a program
+     that only prints and exits closes its console window at once, as
+     Windows closes a finished console program's).
 5. Done: "gala in your browser" on gala-os.com/try/ (and /ar/try/).
    `cargo xtask wasm-page` writes the page bundle (module, the start
    menu's programs, loader, manifest with sizes, SHA-256s, commit and
@@ -7666,9 +7696,23 @@ requests are the page's `fetch` (ARCHITECTURE "HTTP carried by the
 host", `wasm_hosthttp`); a request the browser will not carry (CORS,
 no answer, plain http from the https page) fails with
 ERROR_WINHTTP_CANNOT_CONNECT and the page tells the person, who can set
-a CORS proxy. Not done, by choice for now (the owner): sockets
-(Winsock, and so FTP, SFTP and programs with their own HTTP), which a
-browser page cannot open (a relay over WebSocket would be the way).
+a CORS proxy. Done: sockets between a page's programs, over the
+kernel's TCP stack started on its loopback interface alone, as gala-um
+starts it (ARCHITECTURE "The web platform", the network; GALA_WEB
+"Sockets"): programs see one adapter, the software loopback, and no
+route off the machine (`noroute_test`, also on QEMU without a card and
+in gala-um; `afd_poll_test`, `ipv6_test`, `udp_test`, `sshfwd_test`,
+lx_epoll and lx_socket pass on the web in both Worker modes). Not done,
+by choice for now (the owner): sockets off the machine (Winsock, and so
+FTP, SFTP and programs with their own HTTP), which a browser page
+cannot open (a relay over WebSocket would be the way). Open, the
+owner's call: a WinHTTP request to a loopback address goes to the
+page's `fetch` (the host's loopback) rather than to gala's loopback
+stack, so a program's own HTTP server is not reached by its WinHTTP
+(revocation_test, left out of the wasm scenarios for it); sending
+loopback URLs to the Winsock path would fix that and needs
+`wasm_hosthttp`'s test server addressed by a name that is not
+loopback.
 Open: redirects as WinHTTP's options ask (the browser follows them),
 the resolve and connect status callbacks, interrupting a thread that
 waits on the host, chunked request bodies, the page checked against a

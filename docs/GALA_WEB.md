@@ -11,13 +11,13 @@ boots, is drawn on a canvas and takes the page's pointer, keys and wheel;
 programs run, their hot x86-64 code translated to WebAssembly and the
 rest in the interpreter (ARCHITECTURE "The translator to WebAssembly",
 "The x86-64 interpreter"), their files from the page's bundle: hello.exe and
-107 of gala-um's test programs pass as wasm scenarios
+113 of gala-um's test programs pass as wasm scenarios
 (`wasm_<program>`); GUI programs show their windows on the canvas
 (`wasm_gui_test`: gui_test_headless's screen check) and start from the
 desktop (`wasm_launch`: the start menu's tiles, Win+E: gui_test, File
 Explorer, Task Manager; `wasm_cmd`: the Command Prompt's tile and
 commands typed at gala's cmd.exe in its console window); Linux programs
-run through the same interpreter ("Linux programs": 67 of them as
+run through the same interpreter ("Linux programs": 71 of them as
 `wasm_lx_*` scenarios, forks included); the website publishes the page
 ("The published page").
 
@@ -246,6 +246,23 @@ InternetOpenUrlW) against `test-server.mjs` on a free port
 (`{http_port}` in the command line); Node's fetch has no CORS, so the
 refusal is a closed port.
 
+## Sockets
+
+The boot starts the kernel's TCP stack on its loopback interface alone,
+as gala-um does (`web: network: the loopback stack is up (127.0.0.1/8,
+::1); no network card, no route off the machine ...`): Winsock, AFD,
+UDP and Linux sockets between a page's programs work; nothing leaves
+the page through them (a browser page opens no sockets), so a program
+sees one adapter, the software loopback, and a connect off the machine
+fails with WSAENETUNREACH (ENETUNREACH). ARCHITECTURE "The web
+platform", the network. Tests: `wasm_noroute_test` (the adapters, the
+address table, connects off the machine, a loopback connection),
+`wasm_afd_poll_test`, `wasm_ipv6_test`, `wasm_udp_test`,
+`wasm_sshfwd_test`, `wasm_lx_epoll`, `wasm_lx_socket`. HTTP stays the
+page's `fetch` (above), also for a loopback URL: a program's own HTTP
+server on gala's loopback is not what WinHTTP reaches here
+(revocation_test is left out for it).
+
 ## Threads
 
 Every kernel thread is a Worker running the module on the one shared
@@ -397,11 +414,11 @@ checked against its expected.txt (`lx_expect::check_boot`) and node-run's
 exit status its exit code; `wasm_thread_lx_*` in the fallback mode,
 `wasm_trace_lx_hello` with `trace`, `wasm_lxrun_missing` a start that
 fails. lx_dyn and lx_dyn_pie (glibc, ld.so from C:) take about a second
-each in Node. Left out, named in `WASM_LX_PROGRAMS`: lx_epoll and
-lx_socket (TCP over loopback: the web platform starts no TCP stack),
-the scenarios a state dump ends, the long QEMU ones (busybox, httpd,
-GIMP, Inkscape) and the Wayland and X11 programs. The published page
-carries no Linux program yet (`PAGE_PROGRAMS`: ROADMAP WA milestone 4).
+each in Node; lx_epoll and lx_socket's TCP runs on the loopback stack
+("Sockets" above). Left out, named in `WASM_LX_PROGRAMS`: the scenarios
+a state dump ends, the long QEMU ones (busybox, httpd, GIMP, Inkscape)
+and the Wayland and X11 programs. The published page carries no Linux
+program yet (`PAGE_PROGRAMS`: ROADMAP WA milestone 4 has the plan).
 
 ## The web block
 
@@ -440,6 +457,11 @@ desktop through `desktop::inject` and bumps `read`.
   process's resident memory). The Worker mode chosen and why, and what
   each processor's Worker ran: `web: workers: ...` (ARCHITECTURE
   "Workers as CPUs", Observability).
+- The loopback stack: `web: network: the loopback stack is up ...` at
+  boot (or `... did not start (<why>)`), the stack's `net: ...` counters
+  and the sockets still open in the end-of-run report, `statedump: net:
+  loopback only; no card` and AFD's pending requests (`statedump: afd`)
+  in the state dump.
 - Each thread's start latency (from `spawn` to `start`): `web: thread
   N (name) started T ms after it was made, on a new Worker` when over
   10 ms (info: a new Worker is slow by nature, the boot's threads before
