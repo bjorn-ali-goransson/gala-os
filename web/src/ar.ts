@@ -410,8 +410,8 @@ export const ar: Record<string, string> = {
     "initdb، ثم الخادم يجيب psql من المضيف",
   "key and password logins, an interactive shell, sftp":
     "تسجيل الدخول بالمفتاح وكلمة المرور، وصدفة تفاعلية، وsftp",
-  "master and worker processes, HTTPS with OpenSSL":
-    "عملية رئيسية وعمليات عاملة، وHTTPS مع OpenSSL",
+  "master and worker processes, HTTPS with OpenSSL; in the browser too, its page opened in a tab":
+    "عملية رئيسية وعمليات عاملة، وHTTPS مع OpenSSL؛ وفي المتصفح أيضًا، تُفتح صفحته في تبويب",
   "goroutines, garbage collection, child processes, net/http":
     "goroutines وجمع المهملات والعمليات الفرعية وnet/http",
   "runs a command and prints its version table":
@@ -1090,8 +1090,8 @@ export const ar: Record<string, string> = {
     "مشغّلات Windows، مرحلية ومعزولة",
   "Run it in your browser":
     "شغّلها في متصفحك",
-  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly and compiled by a Worker of its own while the program goes on interpreted. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. Programs' sockets reach each other over the tab's own loopback (127.0.0.1 and ::1), with no route off the machine; their HTTP requests go out through the browser's fetch. It runs on this site; making programs fast there is under way.":
-    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل معالج Web Worker تتناوب عليه خيوط البرامج وفق مجدوِل gala نفسه (عبر JSPI؛ ولكل خيط Worker خاص به حيث لا يدعمه المتصفح)، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64 وتُترجَم شيفرتها الأكثر تنفيذًا إلى WebAssembly ويصرّفها Worker خاص بها بينما يواصل البرنامج عمله بالمفسّر. وتعمل فيها برامج Linux أيضًا عبر المفسّر نفسه: الساكنة منها والمبنية على glibc، مع fork والخيوط، ومخرجات كل اختبار مطابقة لمخرجات Linux الحقيقي. وتتصل مقابس البرامج ببعضها عبر واجهة الاسترجاع المحلية (loopback) الخاصة بالتبويب (127.0.0.1 و ::1)، بلا مسار إلى خارج الجهاز، أما طلبات HTTP فتخرج عبر fetch في المتصفح. تعمل على هذا الموقع، والعمل جارٍ على جعل البرامج سريعة فيها.",
+  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly and compiled by a Worker of its own while the program goes on interpreted. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. Programs' sockets reach each other over the tab's own loopback (127.0.0.1 and ::1), with no route off the machine; their HTTP requests go out through the browser's fetch, except those to this machine, which go to its own sockets. Nginx runs there, and its page opens in a tab of the browser itself: the page's service worker carries the tab's requests to Nginx over gala's loopback. It runs on this site; making programs fast there is under way.":
+    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل معالج Web Worker تتناوب عليه خيوط البرامج وفق مجدوِل gala نفسه (عبر JSPI؛ ولكل خيط Worker خاص به حيث لا يدعمه المتصفح)، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64 وتُترجَم شيفرتها الأكثر تنفيذًا إلى WebAssembly ويصرّفها Worker خاص بها بينما يواصل البرنامج عمله بالمفسّر. وتعمل فيها برامج Linux أيضًا عبر المفسّر نفسه: الساكنة منها والمبنية على glibc، مع fork والخيوط، ومخرجات كل اختبار مطابقة لمخرجات Linux الحقيقي. وتتصل مقابس البرامج ببعضها عبر واجهة الاسترجاع المحلية (loopback) الخاصة بالتبويب (127.0.0.1 و ::1)، بلا مسار إلى خارج الجهاز، أما طلبات HTTP فتخرج عبر fetch في المتصفح، إلا الموجّهة إلى هذا الجهاز نفسه فتذهب إلى مقابسه. ويعمل فيها Nginx، وتُفتح صفحته في تبويب من المتصفح نفسه: يحمل عامل الخدمة (service worker) في الصفحة طلبات التبويب إلى Nginx عبر واجهة الاسترجاع المحلية في gala. تعمل على هذا الموقع، والعمل جارٍ على جعل البرامج سريعة فيها.",
   "In your browser, or from bootable images of the latest build for a virtual machine or a PC. The images are early developer images: they show the kernel booting and running programs, not a desktop to use yet.":
     "في متصفحك، أو من صور قابلة للإقلاع لأحدث بناء، لآلة افتراضية أو لحاسوب شخصي. الصور نسخ مبكرة للمطوّرين: تُظهر النواة وهي تُقلع وتشغّل البرامج، لا سطح مكتب للاستخدام بعد.",
   "gala in your browser":
@@ -1156,6 +1156,8 @@ export const ar: Record<string, string> = {
     "مفتاح Windows",
   "State dump to the log":
     "تفريغ الحالة إلى السجل",
+  "Open gala's web server":
+    "افتح خادم الويب في gala",
   "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.":
     "تُفتح قائمة ابدأ بمفتاح Windows (أو بالزر تحت الشاشة) أو بنقرة على زر ابدأ.",
   "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.":

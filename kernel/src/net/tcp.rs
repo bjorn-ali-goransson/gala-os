@@ -271,7 +271,19 @@ impl From<u64> for Owner {
     }
 }
 
+/// A token's bit for a kernel thread's own socket: the poll wakes the
+/// thread whose id is the rest of the token (`Owner::thread`) instead of
+/// telling the notify hook.
+pub const WAKE_THREAD: u64 = 1 << 63;
+
 impl Owner {
+    /// The owner of the calling kernel thread's own socket (the web
+    /// platform's bridge): a change wakes the thread, which then looks
+    /// at it (`readiness`); no quota, the default buffers.
+    pub fn thread() -> Owner {
+        Owner::from(WAKE_THREAD | sched::current().as_usize() as u64)
+    }
+
     /// The receive and send buffers' sizes its sockets get.
     pub fn buffers(&self) -> (usize, usize) {
         (self.rx.clamp(BUFFER, MAX_BUFFER), self.tx.clamp(BUFFER, MAX_BUFFER))
@@ -2023,8 +2035,12 @@ fn net_thread(_: usize) {
             stack.poll_delay_ms()
         };
         let hook = *NOTIFY.lock();
-        if let Some(hook) = hook {
-            for &token in &changed {
+        for &token in &changed {
+            // A kernel thread's own socket (`Owner::thread`): the thread
+            // is woken to look at it; the rest are the hook's (AFD's).
+            if token & WAKE_THREAD != 0 {
+                sched::wake(sched::ThreadId::from_raw((token & !WAKE_THREAD) as usize));
+            } else if let Some(hook) = hook {
                 hook(token);
             }
         }
@@ -2451,6 +2467,19 @@ pub fn readiness(id: SocketId) -> Result<Readiness, NetError> {
             }
         })
     })
+}
+
+/// Whether a listener takes connections to the loopback's `port` (bound
+/// to a loopback or the unspecified address).
+pub fn listening(port: u16) -> bool {
+    with_stack_quiet(|s| {
+        Ok(s.entries.iter().flatten().any(|e| {
+            matches!(e.kind, Kind::Listener(_))
+                && e.local.port == port
+                && (e.local.ip.is_loopback() || e.local.ip.is_unspecified())
+        }))
+    })
+    .unwrap_or(false)
 }
 
 /// Counters for the log: (polls, loopback packets, loopback drops,

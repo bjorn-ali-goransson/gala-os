@@ -1954,6 +1954,25 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // wasm_hosthttp: the page's fetch).
     ("hosthttp_test", "winhttp.dll", "Windows/System32"),
     ("hosthttp_test", "wininet.dll", "Windows/System32"),
+    // A web server on this machine through WinHTTP (user/nginx_client_test;
+    // the wasm scenario wasm_nginx): Nginx's files as the `nginx`
+    // scenario's, started beside it (`start=nginx.exe`).
+    ("nginx_client_test", "winhttp.dll", "Windows/System32"),
+    ("nginx_client_test", "ws2_32.dll", "Windows/System32"),
+    ("nginx_client_test", "mswsock.dll", "Windows/System32"),
+    ("nginx_client_test", "ntdll.dll", "Windows/System32"),
+    ("nginx_client_test", "kernel32.dll", "Windows/System32"),
+    ("nginx_client_test", "msvcrt.dll", "Windows/System32"),
+    ("nginx_client_test", "advapi32.dll", "Windows/System32"),
+    ("nginx_client_test", "user32.dll", "Windows/System32"),
+    ("nginx_client_test", "crypt32.dll", "Windows/System32"),
+    ("nginx_client_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("nginx_client_test", "user/bin/nginx.exe", "nginx"),
+    ("nginx_client_test", "user/nginx/conf/nginx.conf", "nginx/conf"),
+    ("nginx_client_test", "user/nginx/conf/nginx-master.conf", "nginx/conf"),
+    ("nginx_client_test", "user/nginx/html/index.html", "nginx/html"),
+    ("nginx_client_test", "user/nginx/logs/keep-logs.txt", "nginx/logs"),
+    ("nginx_client_test", "user/nginx/temp/keep-temp.txt", "nginx/temp"),
     ("wininet_test", "msvcrt.dll", "Windows/System32"),
     ("wininet_test", "wininet.dll", "Windows/System32"),
     ("wininet_test", "user/bin/wininet_test.exe", "gala"),
@@ -3219,6 +3238,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("sqlite", "user/sqlite/writer.sql", "gala"),
     ("sqlite", "user/sqlite/concurrent.sql", "gala"),
     ("nginx", "user/nginx/conf/nginx.conf", "nginx/conf"),
+    // The web page's configuration (wasm_nginx_bridge, PAGE_PROGRAMS).
+    ("nginx", "user/nginx/conf/nginx-web.conf", "nginx/conf"),
     ("nginx", "user/nginx/html/index.html", "nginx/html"),
     ("nginx", "user/nginx/logs/keep-logs.txt", "nginx/logs"),
     ("nginx", "user/nginx/temp/keep-temp.txt", "nginx/temp"),
@@ -4334,6 +4355,7 @@ const USER_PROGRAMS: &[&str] = &[
     "d2d1_test",
     "trace_from_test",
     "hosthttp_test",
+    "nginx_client_test",
     "winhttp_cb_test",
     "runas_test",
     "uac_test",

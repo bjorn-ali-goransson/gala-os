@@ -30,10 +30,12 @@ run through the same interpreter ("Linux programs": 71 of them as
 | `cargo xtask wasm-test --x64wasm=<off\|on\|diff> [filter]` | the same with the translator in that mode (`x64wasm=` added to each command line that names none) |
 | `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated) |
 | `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs in the page's bundle (`/bundle.bin`, always served: the start menu's programs); the URL it prints runs them (`run=` in `?cmdline=`) |
-| `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click, its File Explorer tile starting explorer.exe from the bundle and its window painted, and `run=hello.exe` (or `--run=`) ending with status 0; prints the live time, the window's time, the copy cost, Workers and memory |
-| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`PAGE_LOADER`: `gala.mjs`, `worker.mjs`, `x64wasm.mjs`, `x64wasm-compile.mjs`, `page.mjs`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
+| `cargo xtask wasm-serve --nginx` | the same with Nginx in the bundle, started at boot with the page's configuration (`start=nginx.exe`, `user/nginx/conf/nginx-web.conf`: port 80); the page's "Open gala's web server" opens its page in a tab ("The bridge") |
+| `cargo xtask wasm-serve --check` | the same in Playwright's Chromium, with `--nginx`: the desktop drawn, the start menu from the Windows key, closed by a click, its File Explorer tile starting explorer.exe from the bundle and its window painted, `run=hello.exe` (or `--run=`) ending with status 0, and Nginx's page (and its rewrite, `/old`) opened in a tab through the bridge; prints the live time, the window's time, the copy cost, Workers, memory and the bridged page's time |
+| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`PAGE_LOADER`: `gala.mjs`, `worker.mjs`, `x64wasm.mjs`, `x64wasm-compile.mjs`, `http.mjs`, `bridge.mjs`, `page.mjs`, and the service worker's `bridge-sw.js`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "run=<program>.exe"` | one program in Node (wasm-test's bundles are `target/wasm/<scenario>.bundle.bin`); exits with the program's status (its low byte, 1 when that is 0 and the status is not) |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "lxrun=/lx/hello_test lxargs=... lxenv=..."` | one Linux program in Node ("Linux programs"); exits with its exit code |
+| `node wasm/js/node-run.mjs --bundle=<file> <module> "start=nginx.exe start_args=..."` | programs started at boot, the boot user's, beside `run=` or alone (`start=a.exe,b.exe`, `start_args=` percent-encoded, the same for each; each found on C:\ first, then anywhere in the bundle); with stdin's commands (`bridge GET 80 /`: "The bridge") |
 
 Needs Node 24 or later, for JSPI (`XTASK_NODE` names another binary;
 CI pins 24.24.0) and, for
@@ -105,6 +107,9 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
   module), safe and `no_std`; its tests run modules in Node.
 - `kernel/src/web/http.rs` and `wasm/js/http.mjs`: HTTP carried by
   the host ("HTTP"); `wasm/js/test-server.mjs` the test's HTTP server.
+- `kernel/src/web/bridge.rs`, `kernel/src/net/http1.rs`,
+  `wasm/js/bridge.mjs` and `wasm/js/bridge-sw.js`: the bridge from the
+  visitor's browser to gala's own servers ("The bridge").
 - `wasm/js/node-run.mjs`: wasm-test's driver (Node).
 - `wasm/js/memory-check.mjs`: the shared memory as newly made Workers
   see it while another grows it, joined and not (wasm-test runs it;
@@ -219,7 +224,11 @@ site.
 ## HTTP
 
 WinHTTP's and WinINet's requests are the page's `fetch` (ARCHITECTURE
-"HTTP carried by the host" has the kernel's side). A thread's
+"HTTP carried by the host" has the kernel's side), except those to this
+machine: a loopback host (127.0.0.0/8, `::1`, `localhost`) is gala's
+own, so its requests go to gala's sockets, as on QEMU (the kernel says
+so per origin: `http: http://127.0.0.1:8460 is this machine (a loopback
+host): its requests go to gala's own sockets, not the host's`). A thread's
 `gala_http(op, x, data, len, p, n)` posts the op to the page's main
 thread (`{t: 'http'}`), where `HttpHost` (http.mjs) answers in the
 exchange's two words at `x` (state, result) and notifies: start (the
@@ -243,8 +252,15 @@ program needs the https address).
 Test: `wasm_hosthttp` runs `hosthttp_test` (GET, 404, POST with a
 header both ways, a redirect, HEAD, a refused port, WinINet's
 InternetOpenUrlW) against `test-server.mjs` on a free port
-(`{http_port}` in the command line); Node's fetch has no CORS, so the
-refusal is a closed port.
+(`{http_port}` in the command line), under the name `hosthttp.test`,
+not a loopback one (a loopback host would be gala's own): node-run
+gives Gala `httpHosts: {'hosthttp.test': '127.0.0.1'}`, and http.mjs
+sends a request for a host it names there to that address instead
+(`web: page: http: http://hosthttp.test:<port> is reached at
+127.0.0.1:<port> (the page's own name for it)`). Node's fetch has no
+CORS, so the refusal is a closed port. `wasm_revocation_test` is the
+loopback's: its WinHTTP requests reach its own HTTP server on gala's
+127.0.0.1, and `wasm_nginx` WinHTTP's to Nginx.
 
 ## Sockets
 
@@ -258,10 +274,87 @@ fails with WSAENETUNREACH (ENETUNREACH). ARCHITECTURE "The web
 platform", the network. Tests: `wasm_noroute_test` (the adapters, the
 address table, connects off the machine, a loopback connection),
 `wasm_afd_poll_test`, `wasm_ipv6_test`, `wasm_udp_test`,
-`wasm_sshfwd_test`, `wasm_lx_epoll`, `wasm_lx_socket`. HTTP stays the
-page's `fetch` (above), also for a loopback URL: a program's own HTTP
-server on gala's loopback is not what WinHTTP reaches here
-(revocation_test is left out for it).
+`wasm_sshfwd_test`, `wasm_lx_epoll`, `wasm_lx_socket`,
+`wasm_revocation_test` (WinHTTP to a loopback host: "HTTP"). Nginx
+serves on these sockets: `wasm_nginx` (one process, as QEMU's `nginx`)
+and `wasm_nginx_master` (a master and its worker, as `nginx_master`)
+start it from the bundle (`start=nginx.exe`) and run
+`nginx_client_test`, which fetches its page with WinHTTP over the
+loopback (the page, the rewrite, a 404, a HEAD); its error log is on the
+kernel's log (stderr), as on QEMU.
+
+## The bridge
+
+A tab of the visitor's own browser opens what a server inside gala
+serves: the page's service worker answers
+`<page's directory>localhost/<port>/<path>` with the answer of
+`127.0.0.1:<port>` inside gala, so Nginx's page is a page of the
+browser. No browser runs inside gala; nothing reaches beyond gala's own
+loopback.
+
+The path of a request, each piece the only one that can do its part:
+
+1. The tab asks the page's service worker (`bridge-sw.js`: wasm-serve's
+   page registers it; the website's `coi-sw.js` imports it and asks it
+   first). `localhost/80` is redirected to `localhost/80/`; a URL
+   naming no port is a 404, a method other than GET or HEAD a 405, no
+   tab of this scope running gala a 503, all with a sentence saying why.
+2. The worker cannot reach gala's memory: it posts `{t: 'gala-bridge',
+   method, port, path, headers}` with a MessagePort to the window
+   running gala (a client of its scope that is not itself a bridged
+   page, the focused one first).
+3. The page (`page.mjs` → `bridge.mjs` `serveBridge`) keeps the
+   request headers the bridge carries (Accept, Accept-Language,
+   If-None-Match, If-Modified-Since, Range, Cache-Control) and asks the
+   kernel (`Gala.bridge`): it claims one of the bridge area's slots,
+   writes `METHOD PORT PATH\nname: value...`, sets it ASKED and rings
+   the doorbell.
+4. The kernel's "web bridge" thread starts a "bridge" thread per asked
+   slot, which parses the request again (`net::http1::Ask`: GET or HEAD,
+   a port 1-65535, a path of visible ASCII starting with one `/`, at
+   most 4 KiB, the carried headers alone, each at most 1 KiB), connects
+   to 127.0.0.1:port over `net::tcp` (refused at once when nothing
+   listens), sends `HTTP/1.1` with `Host: localhost:<port>` and
+   `Connection: close`, and reads the answer: the head (at most 16 KiB,
+   hop-by-hop headers dropped), then the body by its framing (length,
+   chunked, or to the close), decoded.
+5. The answer goes back through the slot a piece at a time: HEAD (the
+   status line and headers), each PIECE (at most 64 KiB, the slot's
+   window), each taken by the page (WANT) before the next, and END
+   with the body's length or a failure. The page posts them on the
+   port (`{t: 'head'}`, `{t: 'data'}`, `{t: 'end'}` or `{t: 'error',
+   failure, why}`), and the worker's Response streams the body as it
+   comes, with the page's COOP/COEP/CORP headers.
+
+Bounds: 4 requests at once (a fifth waits for a free slot); 64 MiB of
+body and 30 s per answer (a longer one ends TOO_BIG or TIMED_OUT); the
+worker waits 35 s for the page. Failures (the slot's result): -1
+REFUSED (nothing listens), -2 BAD_REQUEST, -3 TIMED_OUT, -4 TOO_BIG,
+-5 BAD_RESPONSE (not HTTP/1.x), -6 NO_RESOURCES.
+
+The area (`kernel/src/web/bridge.rs`, whose layout gala.mjs's
+`BRIDGE` mirrors; the web block's word 15 has its address): magic
+`BRDG` (0x47445242), version, slots, a slot's size, the request's
+room, the window's, the doorbell, and `serving` (1 while something
+listens on 127.0.0.1:80); then the slots: state, length, result,
+serial, the request (8 KiB) and the window (64 KiB). States: 0 FREE,
+1 CLAIMED, 2 ASKED, 3 TAKEN, 4 HEAD, 5 PIECE, 6 WANT, 7 END, 8 CANCEL
+(the page's: the tab went away; the kernel closes the connection).
+
+The page shows "Open gala's web server" (`mount`'s `onServing(url)`)
+while `serving` is 1, linking `localhost/80/` under its directory.
+
+Tests: `wasm_nginx_bridge` starts Nginx with `nginx-web.conf` (port
+80) and makes requests as the service worker's reach the page
+(node-run's `bridge METHOD PORT PATH [FILE]`: `serveBridge` on a
+MessageChannel): its page, the rewrite, a HEAD, a 404, Nginx's own 7
+MiB program (113 windows, compared with the file), and three the
+kernel refuses (a POST, a target that is not a path, a port nothing
+listens on). `wasm-serve --check` opens `localhost/80/` and
+`localhost/80/old` in a second tab of Chromium, through the real
+service worker. The website's page carries no server yet
+(`PAGE_PROGRAMS`: Nginx would add about 7.5 MiB to its bundle), so its
+link stays hidden.
 
 ## Threads
 
@@ -440,6 +533,7 @@ program yet (`PAGE_PROGRAMS`: ROADMAP WA milestone 4 has the plan).
 | 10, 11 | input written, input read |
 | 12, 13 | the ring's size (256), input the desktop refused |
 | 14 | 1 while something on the console session's desktop takes typed text (`desktop::Typing`; version 2) |
+| 15 | the bridge's area ("The bridge"; 0: none; version 3) |
 | 16... | the ring: 4 words an entry (kind, a, b, c) |
 
 Input kinds: 1 pointer (x, y, buttons: 1 left, 2 right, 4 middle), 2
@@ -462,6 +556,20 @@ desktop through `desktop::inject` and bumps `read`.
   process's resident memory). The Worker mode chosen and why, and what
   each processor's Worker ran: `web: workers: ...` (ARCHITECTURE
   "Workers as CPUs", Observability).
+- The bridge: `web: bridge: up (4 requests at once, ...)` at boot, `web:
+  bridge: 127.0.0.1:80 is served: the page offers to open it` when a
+  server starts listening there (and `... nothing listens on
+  127.0.0.1:80 any more`), one
+  line per request with its status, body bytes and time (`web: bridge:
+  GET 80 /: 200, 896 body bytes in 15 ms`) or a warn line saying why it
+  failed (`... nothing listens on that port of 127.0.0.1`), and each
+  refusal with its reason and the request (`web: bridge: request 5
+  refused (only GET and HEAD are bridged): "POST 80 /"`); the page's
+  own line per request (`web: page: bridge: GET :80/: 200, 896 bytes in
+  18 ms`, or `not carried (<why>; failure N)`), and `web: page: gala's
+  web server is up: <url>`. Nginx's access log is
+  `C:\nginx\logs\access.log` (nginx-web.conf), its error log the
+  kernel's log.
 - The loopback stack: `web: network: the loopback stack is up ...` at
   boot (or `... did not start (<why>)`), the stack's `net: ...` counters
   and the sockets still open in the end-of-run report, `statedump: net:

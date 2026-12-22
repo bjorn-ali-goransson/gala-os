@@ -37,7 +37,9 @@ const fail = (why) => {
 const browser = await chromium.launch();
 // A touch screen beside the mouse: the mouse's clicks stay a mouse's,
 // a tap is a finger's (checkTouchKeyboard).
-const page = await browser.newPage({ viewport: { width: 1400, height: 1000 }, hasTouch: true });
+// One context: the bridge's tab is under the page's service worker.
+const context = await browser.newContext({ viewport: { width: 1400, height: 1000 }, hasTouch: true });
+const page = await context.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => {
@@ -57,6 +59,7 @@ try {
     if (run !== 0) fail(`run= ended with status 0x${run.toString(16)}`);
   }
   console.error(`browser-check: ${await measured(page, windowMs)}`);
+  if (new URL(url).searchParams.get('cmdline')?.includes('start=nginx.exe')) await checkBridge(page, fail);
   await checkTouchKeyboard(page, fail);
 } catch (e) {
   fail(e.message);
@@ -66,6 +69,32 @@ await page.screenshot({ path: shot });
 const log = await page.evaluate(() => document.getElementById('log').textContent).catch(() => '');
 if (process.exitCode) console.error(`browser-check: the kernel's log:\n${log}`);
 await browser.close();
+
+// The bridge (docs/GALA_WEB.md "The bridge"): Nginx, started in gala by
+// the page's command line, serves port 80 of gala's loopback; the page's
+// link "Open gala's web server" shows, and the URL it names, opened in a
+// tab of this browser, is Nginx's page, answered by the page's service
+// worker through the kernel's loopback TCP (the kernel's `web: bridge:`
+// line says so).
+async function checkBridge(page, fail) {
+  const link = page.locator('#serving');
+  await link.waitFor({ state: 'visible', timeout: 120000 });
+  const href = await link.getAttribute('href');
+  const tab = await page.context().newPage();
+  const started = performance.now();
+  const response = await tab.goto(href);
+  const title = await tab.title();
+  const ms = (performance.now() - started).toFixed(0);
+  if (response?.status() !== 200 || title !== 'Welcome to nginx!') {
+    fail(`${href}: status ${response?.status()}, title ${JSON.stringify(title)}, not Nginx's page`);
+  }
+  const old = await tab.goto(href.replace(/\/$/, '/old'));
+  if (old?.status() !== 200 || (await tab.title()) !== 'Welcome to nginx!') fail(`${href}old: not Nginx's page`);
+  await tab.close();
+  const log = await page.evaluate(() => document.getElementById('log').textContent);
+  if (!log.includes('web: bridge: GET 80 /: 200')) fail('the kernel did not log the bridged GET /');
+  console.error(`browser-check: the bridge: ${href} is Nginx's page in a tab (${ms} ms)`);
+}
 
 // The device's keyboard on a touch screen (page.mjs; docs/GALA_WEB.md
 // "The device's keyboard"): a tap on the start button opens the start

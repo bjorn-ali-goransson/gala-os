@@ -1,7 +1,9 @@
 //! HTTP through WinHTTP and WinINet where the host carries the requests
 //! (ARCHITECTURE "HTTP carried by the host": gala in a browser, whose
 //! requests are the page's fetch; under Node, wasm-test's). The server is
-//! node-run's (`--http-server`, wasm/js/node-run.mjs), on 127.0.0.1 at
+//! node-run's (`{http_port}`, wasm/js/node-run.mjs), named `hosthttp.test`
+//! (which node-run's fetch reaches at 127.0.0.1; a loopback name would be
+//! gala's own machine, whose requests go to gala's sockets instead), at
 //! the port this program's command line ends with:
 //!
 //! - `GET /hello`: 200, `Content-Type: text/plain`, `Content-Length: 20`,
@@ -23,9 +25,9 @@
 //! 4. GET /redirect: followed (WinHTTP's default policy): status 200, the
 //!    body of /hello.
 //! 5. HEAD /hello: status 200, no body (WinHttpReadData reads 0).
-//! 6. GET to 127.0.0.1:1, where nothing listens: WinHttpSendRequest fails
-//!    with ERROR_WINHTTP_CANNOT_CONNECT.
-//! 7. WinINet: InternetOpenUrlW of http://127.0.0.1:<port>/hello:
+//! 6. GET to hosthttp.test:1, where nothing listens: WinHttpSendRequest
+//!    fails with ERROR_WINHTTP_CANNOT_CONNECT.
+//! 7. WinINet: InternetOpenUrlW of http://hosthttp.test:<port>/hello:
 //!    HttpQueryInfoW's status "200", InternetReadFile reads the body.
 //!
 //! Prints `hosthttp_test: ok`, or `hosthttp_test: check N got X (line
@@ -323,6 +325,9 @@ fn request(
     Ok(r)
 }
 
+/// The test server's name (node-run's).
+const HOST: &[u8] = b"hosthttp.test";
+
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
     let (digits, k, port) = port();
@@ -332,7 +337,7 @@ fn run() -> Result<(), u32> {
     let session =
         unsafe { WinHttpOpen(agent.p(), WINHTTP_ACCESS_TYPE_NO_PROXY, null(), null(), 0) };
     c.ok(session != 0, u64::from(unsafe { GetLastError() }))?;
-    let host = W::new(&[b"127.0.0.1"]);
+    let host = W::new(&[HOST]);
     // SAFETY: our session.
     let connect = unsafe { WinHttpConnect(session, host.p(), port, 0) };
     c.ok(connect != 0, u64::from(unsafe { GetLastError() }))?;
@@ -438,7 +443,7 @@ fn run() -> Result<(), u32> {
     // SAFETY: a NUL-terminated agent.
     let inet = unsafe { InternetOpenW(agent.p(), INTERNET_OPEN_TYPE_DIRECT, null(), null(), 0) };
     c.ok(inet != 0, u64::from(unsafe { GetLastError() }))?;
-    let url = W::new(&[b"http://127.0.0.1:", &digits[..k], b"/hello"]);
+    let url = W::new(&[b"http://", HOST, b":", &digits[..k], b"/hello"]);
     // SAFETY: our session and URL.
     let r = unsafe { InternetOpenUrlW(inet, url.p(), null(), 0, INTERNET_FLAG_RELOAD, 0) };
     c.ok(r != 0, u64::from(unsafe { GetLastError() }))?;

@@ -9,6 +9,7 @@
 
 pub mod card;
 pub mod dhcp;
+pub mod http1;
 pub mod loopback;
 pub mod route;
 pub mod tcp;

@@ -65,6 +65,10 @@ const WAIT_SITES: &[(&str, &str)] = &[
     // change wakes it) and looks at their readiness again after
     // prepare_wait.
     ("wayland/mod.rs", "serve"),
+    // The bridge's request threads: their socket's owner is the thread
+    // (`tcp::Owner::thread`: the net thread wakes it on each change), and
+    // the readiness is looked at again after prepare_wait.
+    ("web/bridge.rs", "until"),
     // The selftest of preemption between prepare_wait and wait: its
     // waiter waits for nothing (it takes the wait back itself).
     ("selftest.rs", "waiter"),

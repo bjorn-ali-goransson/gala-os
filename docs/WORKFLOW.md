@@ -337,7 +337,7 @@ alone prints the usage.
 | (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
-| `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium), write the page bundle the website publishes ("gala in WebAssembly", "The website") |
+| `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--nginx] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--nginx`: Nginx started at boot, its page opened in a tab through the bridge; `--check`: in Playwright's Chromium, with Nginx), write the page bundle the website publishes ("gala in WebAssembly", "The website") |
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
 | `replay-test` | record programs' inputs in gala-um and replay them, live and simulated |
@@ -1988,14 +1988,24 @@ on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
   scenario** is the web platform's to explain (its threads, clock,
   Workers), not the interpreter's: they share it. Add a program to
   `WASM_PROGRAMS` as it passes, or name why it is left out.
-- **The web's sockets are loopback only, and its HTTP is the host's**:
-  the platform starts gala-um's loopback-only TCP stack, so a socket
-  program that passes in gala-um passes here too; but WinHTTP and
-  WinINet go to the page's `fetch` whatever the URL, so `127.0.0.1` in
-  a WinHTTP request is the host's loopback (node-run's test server in
-  `wasm_hosthttp`), not gala's: a program that serves itself over
-  HTTP and fetches with WinHTTP (revocation_test) does not reach its
-  server here (GALA_WEB "Sockets").
+- **The web's sockets are loopback only, and a loopback host is
+  gala's**: the platform starts gala-um's loopback-only TCP stack, so a
+  socket program that passes in gala-um passes here too; WinHTTP and
+  WinINet go to the page's `fetch`, except for a loopback host
+  (127.0.0.0/8, `::1`, `localhost`), which is gala's own sockets. A
+  test server on the host must therefore be named by something else:
+  `wasm_hosthttp`'s is `hosthttp.test`, which node-run maps to
+  127.0.0.1 (`httpHosts`); a new host-side test server needs its own
+  name there (GALA_WEB "HTTP").
+- **A server on the web is started with `start=`, a test of it is a
+  client program or the bridge**: `start=nginx.exe start_args=...`
+  starts it from the bundle (its files where its scenario's
+  `EXTRA_MODULES` put them: the scenario named after the `start=`
+  program, or the `run=` one) and does not wait for it; a `run=`
+  client (nginx_client_test) retries its connect until the server
+  listens, or a scenario of `BRIDGE_CHECKS` (wasm.rs) waits for `web:
+  bridge: 127.0.0.1:80 is served` and makes node-run's `bridge`
+  requests (GALA_WEB "The bridge").
 - **A screen step waits for an event, not a time**: interpreted, a
   window takes seconds to paint (Explorer about 12 s), and how many
   depends on the machine. A step's `after` names the line that says the

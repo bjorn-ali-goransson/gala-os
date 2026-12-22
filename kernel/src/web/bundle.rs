@@ -282,25 +282,69 @@ fn linux_one(path: &str, lxargs: &str, lxenv: &str) -> Result<u32, String> {
     Ok(status.map_or(u32::MAX, |s| s.0))
 }
 
-/// Runs the program `name` from C:\ and waits for it: its exit status
-/// (`u32::MAX` if it did not start or left none), with the lines the
-/// kernel's `run=` and gala-um log.
-fn run_one(name: &str, args: &str) -> u32 {
+/// The bundle's program `name`: the file of that name on C:\, else in the
+/// first directory that has one (`C:\nginx\nginx.exe`), as the kernel's
+/// boot finds a boot module by its name.
+fn program(name: &str) -> Option<&'static File<'static>> {
+    let files = FILES.get()?;
+    let named = |f: &&File| f.name.eq_ignore_ascii_case(name);
+    files.iter().filter(named).find(|f| f.directory.is_empty()).or_else(|| files.iter().find(named))
+}
+
+/// Starts the program `name` from the bundle with `args`, not waiting
+/// for it: its process, or None (logged).
+fn spawn(
+    what: &str,
+    name: &str,
+    args: &str,
+) -> Option<crate::mm::heap::KArc<crate::nt::process::Process>> {
     let name: &'static str = String::from(name).leak();
-    let program = FILES.get().and_then(|f| {
-        f.iter().find(|f| f.directory.is_empty() && f.name.eq_ignore_ascii_case(name))
-    });
-    let Some(data) = program.map(|f| f.data) else {
-        crate::error!("run: {name}: not in the bundle");
-        return u32::MAX;
+    let Some(file) = program(name) else {
+        let carried = FILES.get().map_or(0, Vec::len);
+        crate::error!("{what}: {name}: not in the bundle ({carried} files)");
+        return None;
     };
-    let process = match crate::nt::process::spawn_from_pe(name, "", data, args, None, None, false) {
-        Ok((process, _main_thread)) => process,
+    match crate::nt::process::spawn_from_pe(
+        name,
+        file.directory,
+        file.data,
+        args,
+        None,
+        None,
+        false,
+    ) {
+        Ok((process, _main_thread)) => Some(process),
         Err(e) => {
-            crate::error!("run: starting {name}: {e:?}");
-            return u32::MAX;
+            crate::error!("{what}: starting {name}: {e:?}");
+            None
         }
-    };
+    }
+}
+
+/// `start=a.exe,b.exe` (with `start_args=`, comma-separated,
+/// percent-encoded): programs started before `run=`'s and not waited
+/// for, as the kernel's boot starts them (a server the `run=` programs
+/// talk to: Nginx). Each logs `start: <name> (pid N, as the boot user)`.
+pub fn start_programs(names: &str, args: &str) {
+    let mut args = args.split(',');
+    for name in names.split(',').filter(|n| !n.is_empty()) {
+        let mut decoded = Vec::new();
+        if crate::cmdline::percent_decode(args.next().unwrap_or(""), &mut decoded).is_err() {
+            crate::error!("start: out of memory for {name}'s arguments");
+            continue;
+        }
+        if let Some(p) = spawn("start", name, &String::from_utf8_lossy(&decoded)) {
+            crate::info!("start: {} (pid {}, as the boot user)", p.name, p.id);
+        }
+    }
+}
+
+/// Runs the program `name` from the bundle (`program`) and waits for it:
+/// its exit status (`u32::MAX` if it did not start or left none), with
+/// the lines the kernel's `run=` and gala-um log.
+fn run_one(name: &str, args: &str) -> u32 {
+    let Some(process) = spawn("run", name, args) else { return u32::MAX };
+    let name = process.name;
     let body = crate::nt::object::ObjectBody::Process(process.clone());
     let Ok(object) = crate::nt::object::KObject::new(body) else {
         crate::error!("run: out of memory waiting for {name}");

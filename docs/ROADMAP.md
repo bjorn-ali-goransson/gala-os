@@ -7246,7 +7246,8 @@ in a debug build, 38 of them Linux ones; the web platform
 runs programs: `wasm_hello` and 115 of gala-um's programs in Node, a
 third execution of the suite in CI's `wasm` job, and 71 Linux programs
 (`wasm_lx_*`, forks included); sockets over a loopback-only TCP stack,
-as gala-um's; threads start on a
+as gala-um's, Nginx serving on it and its page opened in a tab of the
+browser through the page's service worker (the bridge); threads start on a
 pool of started Workers; GUI programs on the canvas, started from the
 desktop: gui_test, File Explorer, Task Manager), 6 under way (hot code
 translated to WebAssembly: `x64wasm=on`, the default; gala's own
@@ -7462,6 +7463,11 @@ Firefox and Safari are not supported for now.
      Chromium and sees its window (11 s). Task Manager and File Explorer
      run on the web although their QEMU scenarios do not run in gala-um
      (those need a screen and Linux programs).
+   - Done: a server's page in the browser itself: Nginx started at boot
+     (`start=`, `wasm-serve --nginx`), its page opened in a tab through
+     the page's service worker and the kernel's bridge ("Networking"
+     below; `wasm-serve --check` opens it in Chromium). Not on the
+     published page: its bundle would grow by about 7.5 MiB.
    - Done: a console program started from the start menu waits for its
      console window (`action::start_in_window`: started when its host is
      first input idle, ARCHITECTURE "Console windows"), as Windows makes
@@ -7723,14 +7729,27 @@ in gala-um; `afd_poll_test`, `ipv6_test`, `udp_test`, `sshfwd_test`,
 lx_epoll and lx_socket pass on the web in both Worker modes). Not done,
 by choice for now (the owner): sockets off the machine (Winsock, and so
 FTP, SFTP and programs with their own HTTP), which a browser page
-cannot open (a relay over WebSocket would be the way). Open, the
-owner's call: a WinHTTP request to a loopback address goes to the
-page's `fetch` (the host's loopback) rather than to gala's loopback
-stack, so a program's own HTTP server is not reached by its WinHTTP
-(revocation_test, left out of the wasm scenarios for it); sending
-loopback URLs to the Winsock path would fix that and needs
-`wasm_hosthttp`'s test server addressed by a name that is not
-loopback.
+cannot open (a relay over WebSocket would be the way). Done: a loopback
+host is gala's own (the owner): WinHTTP's and WinINet's requests to
+127.0.0.0/8, `::1` or `localhost` go to gala's sockets, not the page's
+`fetch` (ARCHITECTURE "HTTP carried by the host", the probe;
+`wasm_revocation_test`; `wasm_hosthttp`'s test server is `hosthttp.test`,
+which the harness maps to the host). Done: Nginx on the web
+(`wasm_nginx`, one process as QEMU's `nginx`; `wasm_nginx_master`, a
+master and its worker), started from the bundle by `start=` and
+fetched over the loopback by `nginx_client_test`'s WinHTTP, in both
+Worker modes. Done: the bridge (the owner: the real browser shows
+Nginx's page, no browser inside gala): the page's service worker
+answers `<page>/localhost/<port>/<path>` with what gala's
+127.0.0.1:<port> serves, through the page and the kernel's bridge area
+(ARCHITECTURE "The web platform", the bridge; GALA_WEB "The bridge"):
+GET and HEAD, 4 at once, 64 MiB and 30 s an answer, nothing beyond
+gala's loopback (`wasm_nginx_bridge` in Node, `wasm-serve --check` in
+Chromium through the real service worker; the page links "Open gala's
+web server" while port 80 is served). Open: the published page's
+bundle carries no server (Nginx and its DLLs would add about 7.5 MiB to
+its 4.2 MiB), so the website's link stays hidden; a start menu tile
+for Nginx needs its arguments (`desktop::Program` has none).
 Open: redirects as WinHTTP's options ask (the browser follows them),
 the resolve and connect status callbacks, interrupting a thread that
 waits on the host, chunked request bodies, the page checked against a

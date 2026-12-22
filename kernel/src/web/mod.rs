@@ -32,6 +32,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 pub mod block;
+pub mod bridge;
 pub mod bundle;
 pub mod cpus;
 pub mod entry;
@@ -432,14 +433,19 @@ pub fn boot() -> ! {
     crate::nt::init();
     // The TCP stack on its loopback interface alone, as gala-um's: the
     // page opens no sockets, so there is no card and no route off the
-    // machine (HTTP goes to the page's fetch instead: nt::hosthttp).
+    // machine (HTTP goes to the page's fetch instead: nt::hosthttp, but
+    // for a loopback host's, which is this machine's own).
     match crate::net::tcp::start(None, None, None) {
         Ok(()) => crate::info!(
             "web: network: the loopback stack is up (127.0.0.1/8, ::1); no network card, \
-             no route off the machine (WinHTTP and WinINet use the page's fetch)"
+             no route off the machine (WinHTTP and WinINet use the page's fetch, and these \
+             sockets for a loopback host)"
         ),
         Err(e) => crate::warn!("web: network: the loopback stack did not start ({e:?})"),
     }
+    // The bridge: the page's service worker's requests to gala's own
+    // servers, over that stack (bridge.rs).
+    bridge::start();
     // The page's files (the programs and their DLLs), as boot modules.
     bundle::load();
     // The Linux view's user database, as the kernel's boot publishes it
@@ -467,6 +473,11 @@ pub fn boot() -> ! {
     let ms = (threads::raw_ns() - started) / 1_000_000;
     crate::info!("web: booted in {ms} ms; {} threads", threads::count());
     crate::info!("{}", crate::BOOT_OK_MARKER);
+    // `start=a.exe,b.exe` (with `start_args=`): programs started first
+    // and not waited for, as the kernel's boot starts them (bundle.rs).
+    if let Some(names) = cmdline.value("start") {
+        bundle::start_programs(names, cmdline.value("start_args").unwrap_or(""));
+    }
     // `run=a.exe,b.exe` (with `args=`): the programs one after another,
     // on a thread of their own; this one answers the page.
     if let Some(names) = cmdline.value("run") {

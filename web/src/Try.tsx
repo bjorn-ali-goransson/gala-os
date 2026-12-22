@@ -87,6 +87,9 @@ function Try() {
           <button className="btn btn-quiet" id="dump" type="button" disabled hidden>
             {t(browser.dump)}
           </button>
+          <a className="btn btn-quiet" id="serving" target="_blank" rel="noopener" hidden>
+            {t(browser.serving)}
+          </a>
         </div>
         <div className="try-net" id="net" role="alert" hidden>
           <p id="net-text"></p>

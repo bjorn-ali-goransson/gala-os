@@ -7,8 +7,11 @@
 //! head and Content-Length's body), so a server nobody answers for fails
 //! the send, as a refused connection does.
 //!
-//! GalaHttpOpen with no message asks whether the kernel offers it at all:
-//! asked once per process (`offered`).
+//! GalaHttpOpen with no message asks whether the kernel offers it at all
+//! (asked once per process: `offered`) and, with an origin, whether it
+//! carries that origin's requests (`Exchange::carried`, each connection):
+//! a loopback host's are this machine's, which the engine reaches over its
+//! own sockets (gala's loopback stack), as on any other platform.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -110,10 +113,18 @@ impl Exchange {
     ) -> Result<Exchange, u32> {
         let mut origin = Vec::new();
         put(&mut origin, if secure { b"https://" } else { b"http://" })?;
+        // An IPv6 address in brackets, as a URL has it (`[::1]:8080`).
+        let v6 = host.contains(&u16::from(b':'));
+        if v6 {
+            put(&mut origin, b"[")?;
+        }
         for &c in host {
             // Hosts are ASCII by the time they are on the wire (IDNs are
             // the caller's to encode).
             put(&mut origin, &[if c < 0x80 { c as u8 } else { b'?' }])?;
+        }
+        if v6 {
+            put(&mut origin, b"]")?;
         }
         if port != if secure { 443 } else { 80 } {
             let mut d = [0u8; 5];
@@ -131,6 +142,23 @@ impl Exchange {
             put(&mut origin, &d[i..])?;
         }
         Ok(Exchange { dll, origin, message: Vec::new(), handle: 0, timeout_ms })
+    }
+
+    /// Whether the kernel carries this exchange's origin: not a loopback
+    /// host's (this machine: the engine connects to it over Winsock).
+    pub fn carried(&self) -> bool {
+        // SAFETY: the question form (no handle, no message), our origin.
+        let status = unsafe {
+            GalaHttpOpen(
+                core::ptr::null_mut(),
+                self.origin.as_ptr(),
+                self.origin.len() as u32,
+                core::ptr::null(),
+                0,
+                0,
+            )
+        };
+        status == STATUS_SUCCESS
     }
 
     /// More of the message; sent once it is whole.

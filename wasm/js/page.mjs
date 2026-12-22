@@ -14,6 +14,7 @@
 // (browser-check.mjs reads it).
 
 import { Gala, CONTROL, hostArch, toRGBA } from './gala.mjs';
+import { BRIDGE_PATH, serveBridge } from './bridge.mjs';
 
 export { CONTROL };
 
@@ -71,9 +72,13 @@ export async function fetchBytes(url, onProgress, expected) {
 // onTrap(message): the kernel stopped; onDone(status): run= ended;
 // onHttpFailure({ method, url, failure }): a program's HTTP request the
 // page's fetch could not carry (http.mjs: its failure says why, for the
-// person to act on); httpProxy: a URL prefix the requests go through.
+// person to act on); httpProxy: a URL prefix the requests go through;
+// onServing(url): a server inside gala serves its loopback's web port
+// (80), which `url` (`<this page's directory>localhost/80/`) opens in the
+// visitor's browser through the page's service worker (bridge-sw.js), or
+// null once nothing does (the bridge: bridge.mjs).
 // Returns { gala, stats, press(code), dump(), setHttpProxy(prefix) }.
-export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, onTrap, onDone, onHttpFailure, httpProxy }) {
+export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, onTrap, onDone, onHttpFailure, httpProxy, onServing }) {
   const ctx = canvas.getContext('2d');
   // The page's measurements; runStatus: run='s exit status, once it ended.
   const stats = { frames: 0, blitMs: 0, lastBlitMs: 0, liveMs: 0, bootStarted: performance.now(), runStatus: null };
@@ -100,6 +105,27 @@ export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, on
   });
   globalThis.gala = { gala, stats };
   hostArch().then((host) => gala.start(host));
+
+  // The bridge: the service worker's requests for `localhost/<port>/...`
+  // under this page's directory, carried to gala's servers.
+  const bridgeUrl = new URL(`./${BRIDGE_PATH}80/`, location.href).href;
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      if (e.data?.t !== 'gala-bridge' || !e.ports[0]) return;
+      const port = e.ports[0];
+      serveBridge(gala, e.data, (m, transfer) => port.postMessage(m, transfer ?? []), log)
+        .catch((error) => port.postMessage({ t: 'error', failure: 0, why: String(error?.message ?? error) }));
+    });
+    navigator.serviceWorker.startMessages();
+  }
+  let serving = false;
+  setInterval(() => {
+    const now = gala.serving();
+    if (now === serving) return;
+    serving = now;
+    log(`web: page: ${now ? `gala's web server is up: ${bridgeUrl}` : 'gala\'s web server is down'}\n`);
+    onServing?.(now ? bridgeUrl : null);
+  }, 1000);
 
   // The frame: copied when the kernel flushed (its flush count moved).
   let shown = { generation: -1, flushes: -1 };

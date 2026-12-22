@@ -2055,8 +2055,9 @@ fn hosted_session(call: &Call<'_>, id: u32) -> Result<KArc<super::conhost::Sessi
 /// TimeoutMs): has the host carry an HTTP/1.1 request message for the
 /// origin (`https://host:port`), waiting at most TimeoutMs for the
 /// response's head; the handle reads the response (GalaHttpRead). With no
-/// Handle and no Message: STATUS_SUCCESS if the host carries requests at
-/// all, else STATUS_NOT_SUPPORTED (nt::hosthttp).
+/// Handle and no Message, a question: STATUS_SUCCESS if the host carries
+/// requests at all (no Origin) or those for Origin (not a loopback host's:
+/// `hosthttp::carries`), else STATUS_NOT_SUPPORTED (nt::hosthttp).
 fn gala_http_open(call: &mut Call<'_>) -> NtStatus {
     let (out, origin, origin_len) = (arg!(call, 0), arg!(call, 1), arg!(call, 2) as u32 as usize);
     let (message, message_len) = (arg!(call, 3), arg!(call, 4) as u32 as usize);
@@ -2064,10 +2065,24 @@ fn gala_http_open(call: &mut Call<'_>) -> NtStatus {
     if !super::platform::http_offered() {
         return NtStatus::NOT_SUPPORTED;
     }
-    if out == 0 && message == 0 {
-        return NtStatus::SUCCESS;
+    if origin_len > 300 {
+        return NtStatus::INVALID_PARAMETER;
     }
-    if out == 0 || origin_len > 300 || message_len > super::hosthttp::MAX_MESSAGE {
+    if out == 0 && message == 0 {
+        if origin == 0 || origin_len == 0 {
+            return NtStatus::SUCCESS;
+        }
+        let mut o = [0u8; 300];
+        if call.process.read(origin, &mut o[..origin_len]).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        return if super::hosthttp::carries(&o[..origin_len]) {
+            NtStatus::SUCCESS
+        } else {
+            NtStatus::NOT_SUPPORTED
+        };
+    }
+    if out == 0 || message_len > super::hosthttp::MAX_MESSAGE {
         return NtStatus::INVALID_PARAMETER;
     }
     let mut bytes = Vec::new();

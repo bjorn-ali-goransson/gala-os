@@ -14,8 +14,12 @@
 //! chunked: the host's body is decoded, so its length is no longer the
 //! server's Content-Length, which is kept for what the program shows);
 //! NtClose ends it. GalaHttpOpen with no message asks whether the host
-//! carries requests at all (STATUS_SUCCESS, else STATUS_NOT_SUPPORTED: the
-//! engine then uses its sockets).
+//! carries requests at all (no origin) or those for an origin
+//! (`carries`): STATUS_SUCCESS, else STATUS_NOT_SUPPORTED, and the engine
+//! then uses its sockets. A loopback host (127.0.0.0/8, ::1, localhost)
+//! is this machine, whose sockets are gala's own (the web platform's
+//! loopback stack: a program's own server), never the host's: the host's
+//! loopback is the visitor's computer.
 //!
 //! A browser refuses what a server does not allow this page to read
 //! (CORS) and what a secure page may not ask (plain http); the first it
@@ -126,6 +130,121 @@ fn trim(mut s: &[u8]) -> &[u8] {
 
 fn put(v: &mut Vec<u8>, s: &[u8]) -> Result<(), NtStatus> {
     v.try_extend_from_slice(s).map_err(|_| NtStatus::NO_MEMORY)
+}
+
+/// Whether the host carries requests for `origin` (`scheme://host[:port]`,
+/// an IPv6 host in brackets): not for a loopback host, which is this
+/// machine (`loopback_origin`). Logs the choice for a loopback one, which
+/// the engine then makes over gala's own sockets.
+pub fn carries(origin: &[u8]) -> bool {
+    if !loopback_origin(origin) {
+        return true;
+    }
+    crate::info!(
+        "http: {} is this machine (a loopback host): its requests go to gala's own sockets, \
+         not the host's",
+        core::str::from_utf8(origin).unwrap_or("?")
+    );
+    false
+}
+
+/// The host of `origin` (`http://host:port`, `https://[::1]:8443`).
+fn origin_host(origin: &[u8]) -> &[u8] {
+    let rest = match origin.windows(3).position(|w| w == b"://") {
+        Some(i) => &origin[i + 3..],
+        None => origin,
+    };
+    let rest = rest.split(|&b| b == b'/').next().unwrap_or(b"");
+    if let Some(inner) = rest.strip_prefix(b"[") {
+        return inner.split(|&b| b == b']').next().unwrap_or(b"");
+    }
+    match rest.iter().filter(|&&b| b == b':').count() {
+        // An IPv6 host without brackets (no port can follow it).
+        2.. => rest,
+        _ => rest.split(|&b| b == b':').next().unwrap_or(b""),
+    }
+}
+
+/// Whether `origin`'s host is a loopback one: `localhost` (with or without
+/// its final dot, any case), an IPv4 address in 127.0.0.0/8 (dotted
+/// decimal), `::1` or an IPv4-mapped 127.0.0.0/8 address.
+pub fn loopback_origin(origin: &[u8]) -> bool {
+    let host = origin_host(origin);
+    let host = host.strip_suffix(b".").unwrap_or(host);
+    same(host, b"localhost") || ipv4(host).is_some_and(|a| a[0] == 127) || ipv6_loopback(host)
+}
+
+/// A dotted-decimal IPv4 address (four parts of 0 to 255).
+fn ipv4(s: &[u8]) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = s.split(|&b| b == b'.');
+    for o in &mut out {
+        let p = parts.next()?;
+        if p.is_empty() || p.len() > 3 || !p.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        *o = core::str::from_utf8(p).ok()?.parse().ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// Whether `s` is an IPv6 loopback address: `::1` in any of its spellings,
+/// or `::ffff:127.x.y.z`.
+fn ipv6_loopback(s: &[u8]) -> bool {
+    let Some(words) = ipv6(s) else { return false };
+    words == [0, 0, 0, 0, 0, 0, 0, 1]
+        || (words[..6] == [0, 0, 0, 0, 0, 0xffff] && words[6] >> 8 == 127)
+}
+
+/// The eight words of an IPv6 address (`::` for a run of zeros, an IPv4
+/// address in the last 32 bits).
+fn ipv6(s: &[u8]) -> Option<[u16; 8]> {
+    if !s.contains(&b':') {
+        return None;
+    }
+    let mut head = [0u16; 8];
+    let mut tail = [0u16; 8];
+    let (mut nh, mut nt) = (0usize, 0usize);
+    let (front, back) = match s.windows(2).position(|w| w == b"::") {
+        Some(i) => (&s[..i], Some(&s[i + 2..])),
+        None => (s, None),
+    };
+    fn fill(part: &[u8], into: &mut [u16; 8], n: &mut usize) -> Option<()> {
+        if part.is_empty() {
+            return Some(());
+        }
+        let mut groups = part.split(|&b| b == b':').peekable();
+        while let Some(g) = groups.next() {
+            if groups.peek().is_none() && g.contains(&b'.') {
+                let a = ipv4(g)?;
+                for pair in [[a[0], a[1]], [a[2], a[3]]] {
+                    *into.get_mut(*n)? = u16::from_be_bytes(pair);
+                    *n += 1;
+                }
+                continue;
+            }
+            if g.is_empty() || g.len() > 4 {
+                return None;
+            }
+            *into.get_mut(*n)? = u16::from_str_radix(core::str::from_utf8(g).ok()?, 16).ok()?;
+            *n += 1;
+        }
+        Some(())
+    }
+    fill(front, &mut head, &mut nh)?;
+    match back {
+        Some(back) => {
+            fill(back, &mut tail, &mut nt)?;
+            if nh + nt > 7 {
+                return None;
+            }
+        }
+        None if nh != 8 => return None,
+        None => {}
+    }
+    let mut words = head;
+    words[8 - nt..].copy_from_slice(&tail[..nt]);
+    Some(words)
 }
 
 /// A request as the host makes it.
@@ -492,6 +611,35 @@ mod tests {
         let (head, _) = response_head(b"304 Not Modified\n", &r).unwrap();
         assert!(!head.windows(7).any(|w| w == b"chunked"));
         assert!(response_head(b"abc\n", &r).is_err());
+    }
+
+    #[test]
+    fn loopback_hosts_are_this_machines() {
+        for o in [
+            &b"http://127.0.0.1:8460"[..],
+            b"http://127.1.2.3",
+            b"https://localhost:8443",
+            b"http://LocalHost.",
+            b"http://[::1]:80",
+            b"http://[0:0:0:0:0:0:0:1]",
+            b"http://[::ffff:127.0.0.1]:7",
+            b"http://::1",
+        ] {
+            assert!(loopback_origin(o), "{}", core::str::from_utf8(o).unwrap());
+        }
+        for o in [
+            &b"http://hosthttp.test:8080"[..],
+            b"https://example.org",
+            b"http://128.0.0.1",
+            b"http://127.0.0.1.example.org",
+            b"http://localhost.example.org",
+            b"http://[::2]",
+            b"http://[::ffff:10.0.0.1]",
+            b"http://127.0.0.256",
+            b"http://[1:2:3:4:5:6:7:8:9]",
+        ] {
+            assert!(!loopback_origin(o), "{}", core::str::from_utf8(o).unwrap());
+        }
     }
 
     #[test]
