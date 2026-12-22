@@ -141,7 +141,10 @@ fn dispatch(frame: &mut SyscallFrame) {
     let arg0 = call.arg(0);
     let traced = crate::events::enabled(crate::events::Category::Syscall)
         && crate::events::syscall_pid_wanted(call.process.id);
-    let args = if traced { core::array::from_fn(|i| call.arg(i)) } else { [0; 6] };
+    // The `trace` flag (gala-um's `--trace`): every call on the log, as
+    // NT's (`nt::syscalls::tracing`).
+    let logged = crate::nt::syscalls::tracing();
+    let args = if traced || logged { core::array::from_fn(|i| call.arg(i)) } else { [0; 6] };
     let started = if traced { platform::monotonic_ns() } else { 0 };
     // A thread's seccomp filters (or strict mode) answer first.
     let result = match super::seccomp::check(&call, number) {
@@ -174,6 +177,12 @@ fn dispatch(frame: &mut SyscallFrame) {
             ),
         );
     }
+    if logged {
+        crate::kprintln!(
+            "{}",
+            TraceLine { pid: call.process.id, tid, number, args: &args, result: rax }
+        );
+    }
     // An expired timer's SIGALRM is delivered with the others below.
     super::timer::fire(&call);
     crate::flight::record(
@@ -186,7 +195,7 @@ fn dispatch(frame: &mut SyscallFrame) {
     // nearly all in the kernel, gimp reading its libraries at startup, is
     // otherwise reported as a thread stuck in the kernel, because the only
     // other thing that counts is a timer tick that lands in user mode.
-    crate::flight::progress(crate::sched::current().as_usize());
+    crate::flight::progress(platform::current().as_usize());
     if let Some(me) = thread::current() {
         thread::set_in_linux_call(&me, None);
     }
@@ -517,6 +526,39 @@ fn missing(call: &Call<'_>, number: u64) -> Result {
         }
     );
     Err(ENOSYS)
+}
+
+/// One `trace` line (the `trace` flag, gala-um's `--trace`): `trace: pid
+/// P tid T linux <name>(<six arguments>) -> <result>`, a failure as
+/// `-<errno> (<ENAME>)`. Every argument register is shown: the table
+/// has no argument counts.
+struct TraceLine<'a> {
+    pid: u64,
+    tid: u64,
+    number: u64,
+    args: &'a [u64; 6],
+    result: u64,
+}
+
+impl core::fmt::Display for TraceLine<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "trace: pid {} tid {} linux ", self.pid, self.tid)?;
+        match syscalls::name(self.number) {
+            Some(name) => f.write_str(name)?,
+            None => write!(f, "syscall_{}", self.number)?,
+        }
+        let a = self.args;
+        write!(
+            f,
+            "({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) -> ",
+            a[0], a[1], a[2], a[3], a[4], a[5]
+        )?;
+        let r = self.result as i64;
+        match u16::try_from(-r).ok().filter(|_| (-4095..0).contains(&r)) {
+            Some(e) => write!(f, "{r} ({})", errno::name(e).unwrap_or("?")),
+            None => write!(f, "{:#x}", self.result),
+        }
+    }
 }
 
 /// The log line of an unimplemented system call: the program, the call
@@ -1195,6 +1237,27 @@ fn write_bytes(call: &Call<'_>, fd: u64, data: &[u8]) -> Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `trace`'s line: the call by its name with its six argument
+    /// registers, a result in hex, a failure as `-errno (NAME)`.
+    #[test]
+    fn a_traced_call_names_itself_and_its_errno() {
+        let line = |number, result: u64| {
+            let args = [1, 0x40_2030, 0x17, 0, 0, 0];
+            alloc::format!("{}", TraceLine { pid: 4, tid: 8, number, args: &args, result })
+        };
+        assert_eq!(
+            line(1, 0x17),
+            "trace: pid 4 tid 8 linux write(0x1, 0x402030, 0x17, 0x0, 0x0, 0x0) -> 0x17"
+        );
+        assert_eq!(
+            line(2, errno::to_return(errno::ENOENT)),
+            "trace: pid 4 tid 8 linux open(0x1, 0x402030, 0x17, 0x0, 0x0, 0x0) -> -2 (ENOENT)"
+        );
+        assert!(line(9999, 0).contains(" linux syscall_9999("));
+        // A large result (an address) is not an errno.
+        assert!(line(9, 0x7fff_f7ff_0000).ends_with("-> 0x7ffff7ff0000"));
+    }
 
     #[test]
     fn a_missing_call_is_named_from_the_table() {

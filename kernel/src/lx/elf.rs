@@ -50,7 +50,13 @@ pub const USER_END: u64 = 0x7fff_ffff_f000;
 /// for a small one). gala's loader uses this one base for both until it
 /// randomizes: a program finds itself through AT_PHDR and AT_ENTRY, not
 /// by its address.
+#[cfg(not(feature = "hosted"))]
 pub const DEFAULT_DYN_BASE: u64 = 0x5555_5555_4000;
+/// gala-um's: where Linux's is relative to its top (two thirds of the way
+/// up, page-aligned down), with gala-um's top (`lx::mm::LAYOUT_TOP`):
+/// Linux's own is the address gala-um's host binary is loaded at.
+#[cfg(feature = "hosted")]
+pub const DEFAULT_DYN_BASE: u64 = super::mm::LAYOUT_TOP / 3 * 2 / PAGE_SIZE * PAGE_SIZE;
 
 const ELF_HEADER_SIZE: usize = 64;
 const PHDR_SIZE: usize = 56;

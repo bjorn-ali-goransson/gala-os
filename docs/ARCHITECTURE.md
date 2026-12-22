@@ -22426,7 +22426,11 @@ the `unsafe` allow-list). Allocation is fallible (`TryVec`,
   template. Linux places a dynamic PIE at 0x5555_5555_4000 and a
   static-pie like an mmap below the mmap base (observed, `setarch -R`);
   gala uses `DEFAULT_DYN_BASE` (the former) for both until it
-  randomizes. Errors (`ElfError`) carry the values that explain them and
+  randomizes. gala-um's layout is Linux's moved down under its host
+  (`lx::mm::LAYOUT_TOP` = `hosted::HOST_START`: the stack's top, the
+  mmap top and `DEFAULT_DYN_BASE`, two thirds of the way up, keep their
+  distances from it), and no Linux mapping goes past `lx::mm::MAP_END`
+  (there: `HOST_START`; an image that would is `ExecError::AboveMapEnd`). Errors (`ElfError`) carry the values that explain them and
   print as one line; `LoadPlan` prints one line per segment.
 - **`lx::stack`**: `build(end, max, &StackParams)` lays out the initial
   stack as bytes ending at the page-aligned `end`: the end marker, the
@@ -22512,9 +22516,13 @@ The running parts (milestone 1; `lxrun=`):
 - **FS/GS bases**: the scheduler keeps a user FS base per thread beside
   the GS base; the switch writes IA32_FS_BASE only when it differs from
   the per-CPU cached value (NT threads all have 0: no cost between
-  them). `arch_prctl` sets them through `platform::set_user_bases`
-  (gala-um refuses: its host libc owns FS). FSGSBASE stays off, so user
-  code cannot change them behind the kernel's back.
+  them). `arch_prctl` sets them through `platform::set_user_bases`.
+  FSGSBASE stays off, so user code cannot change them behind the
+  kernel's back. gala-um, whose host libc owns FS, keeps a Linux
+  thread's FS as `PROGRAM_FS` and switches FS at each signal handler's
+  edges, finding the host's in the alternate signal stack's header
+  (GALA_UM "Linux programs"); interpreted, the interpreter takes both
+  bases from the platform after each call (`Host::user_bases`).
 - **State** (`lx::state`, a table keyed by pid): the break, the fd table
   (fds 0-2 on the console, or on the NT handles of the program that
   started it: `lx::ntio`, "The WSL facade"; slots holding a shared open
@@ -23263,7 +23271,9 @@ The running parts (milestone 1; `lxrun=`):
   wrong with it: `its interpreter /lib64/ld-linux-x86-64.so.2: cannot
   read it (ENOENT)`) and emits an `lx exec failed` event (path, errno,
   why); every call goes to the flight recorder (number |
-  pid << 32); an unimplemented call logs `<name> (pid <p>):
+  pid << 32), and with the `trace` flag (gala-um's `--trace`) to the log
+  as `trace: pid <p> tid <t> linux <name>(<six argument registers>) ->
+  <result, or -<errno> (<ENAME>)>`; an unimplemented call logs `<name> (pid <p>):
   unimplemented system call <name> (<nr>) (dispatcher lx::dispatch,
   personality linux): ENOSYS` once per process and number, and goes to
   the ledger every time as `{"service":"<name>","what":"linux syscall
@@ -23344,7 +23354,8 @@ The running parts (milestone 1; `lxrun=`):
   system: the shared one's and `/run`'s); a /dev
   directory and /proc; datagram sockets (AF_INET; AF_UNIX ones by
   name), SCM_CREDENTIALS; process groups
-  and sessions; a vDSO; Linux in gala-um; the
+  and sessions; a vDSO; a fork in gala-um (one process per host
+  process: ROADMAP U4); the
   system-call numbers 462..=469 (Linux 6.18 has them; our sources do not
   name them yet).
 

@@ -49,6 +49,10 @@ pub enum ExecError {
     Stack(StackError),
     /// Mapping the image or the stack failed.
     Map(&'static str, NtStatus),
+    /// An image (the program's or its interpreter's, at a fixed address)
+    /// ends past `mm::MAP_END`, the end of the range Linux programs are
+    /// mapped in on this platform (gala-um's: its host lives above).
+    AboveMapEnd(u64),
     OutOfMemory,
 }
 
@@ -100,6 +104,12 @@ impl fmt::Display for ExecError {
             ExecError::Map(what, s) => {
                 write!(f, "mapping the {what} failed (status {:#010x})", s.0)
             }
+            ExecError::AboveMapEnd(end) => write!(
+                f,
+                "an image ends at {end:#x}, past {:#x}, where this platform maps Linux programs \
+                 up to (gala-um: its host's part of the address space is above)",
+                mm::MAP_END
+            ),
             ExecError::OutOfMemory => f.write_str("out of memory"),
         }
     }
@@ -120,7 +130,7 @@ impl ExecError {
             ExecError::Interpreter(..) => ELIBBAD,
             ExecError::Stack(StackError::TooBig { .. }) => E2BIG,
             ExecError::Stack(_) => EINVAL,
-            ExecError::Map(..) => ENOMEM,
+            ExecError::Map(..) | ExecError::AboveMapEnd(_) => ENOMEM,
         }
     }
 }
@@ -368,6 +378,11 @@ fn prepare(
         }
         None => None,
     };
+    if let Some(end) =
+        [plan.end].into_iter().chain(interp.as_ref().map(|i| i.plan.end)).find(|&e| e > mm::MAP_END)
+    {
+        return Err(ExecError::AboveMapEnd(end));
+    }
     // The stack: STACK_SIZE committed (frames on touch), executable only
     // if PT_GNU_STACK asks (or is missing, as Linux does for old images).
     let stack_exec = image.gnu_stack.is_none_or(|p| p.exec);

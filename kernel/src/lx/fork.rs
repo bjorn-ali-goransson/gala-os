@@ -24,7 +24,10 @@
 //! event (ppid set); a failed fork logs why. A clone with flags beyond
 //! the exit signal is `"what":"linux clone flags missing"` in the ledger
 //! (ENOSYS); wait4's rusage is `"linux syscall stub"` (zeros), a
-//! process-group pid `"linux option missing"`.
+//! process-group pid `"linux option missing"`. On a platform that holds
+//! one process (gala-um, `platform::single_process`) a fork fails with
+//! EAGAIN, logged `lx: pid <p> fork failed: this platform runs one
+//! process ...` and ledgered as `"linux fork on a one-process platform"`.
 
 use super::dispatch::{Call, Result, return_regs};
 use super::errno::{EAGAIN, ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS};
@@ -153,6 +156,17 @@ fn fork_with(call: &Call<'_>, stack: Option<u64>, vfork: bool, tids: Tids) -> Re
         crate::warn!("lx: pid {} fork failed: {why}", parent.id);
         Err(errno)
     };
+    // A platform that holds one process (gala-um): no room for the child,
+    // as a process limit refuses one (EAGAIN), never a child mapped over
+    // its parent.
+    if platform::single_process() {
+        ledger::record("fork", "linux fork on a one-process platform", 0);
+        return failed(
+            "this platform runs one process (gala-um: a child needs a host process of its own, \
+             ROADMAP U4)",
+            EAGAIN,
+        );
+    }
     let CopiedSpace { space, vad, views, counts } = match copy_space(parent) {
         Ok(v) => v,
         Err(why) => return failed(why, ENOMEM),

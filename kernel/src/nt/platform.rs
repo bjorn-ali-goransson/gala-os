@@ -290,6 +290,14 @@ pub trait UserMemory {
     /// has a hole in it, and what SYSTEM_BASIC_INFORMATION reports as
     /// HighestPhysicalPageNumber beside that total.
     fn frame_span() -> u64;
+    /// Whether the platform holds one user process's address space only,
+    /// the program it started (gala-um: program code runs at its own
+    /// addresses in one host process, so a second process's pages would
+    /// land on the first's; ROADMAP U4). A Linux fork there fails, saying
+    /// why, instead of mapping the child over its parent.
+    fn single_process() -> bool {
+        false
+    }
 }
 
 /// Random numbers (GalaRandom: what gala's ProcessPrng draws on when the
@@ -735,6 +743,10 @@ pub fn frame_stats() -> (u64, u64) {
 #[inline]
 pub fn frame_span() -> u64 {
     <P as UserMemory>::frame_span()
+}
+#[inline]
+pub fn single_process() -> bool {
+    <P as UserMemory>::single_process()
 }
 
 #[inline]

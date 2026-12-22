@@ -547,7 +547,9 @@ Lines that tools and agents rely on:
   refused: its N KiB of buffers are over the budget (... their buffers
   .. KiB of the stack's .. KiB ...)`, once until a socket goes.
 - Kernel command-line options that add lines: `trace` (every system
-  call; `um --trace` in gala-um), `gputrace` (every virtio-gpu command
+  call, NT's as `trace: pid P tid T NtName(...) -> 0xSTATUS` and a
+  Linux program's as `trace: pid P tid T linux write(0x1, ...) -> 0x17`
+  or `-> -2 (ENOENT)`; `um --trace` in gala-um), `gputrace` (every virtio-gpu command
   and its result), `logtee=C:/dir` (what programs write below a
   directory, as `logtee: <file>: <line>`; sshd's and sshd-session's logs
   in the sshd scenarios), `conpty=trace` (a pseudo console's VT traffic

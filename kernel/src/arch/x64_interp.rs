@@ -112,6 +112,13 @@ pub trait Host {
     fn fs_base() -> u64 {
         0
     }
+    /// The FS and GS bases the thread goes on with after the platform
+    /// ran (a system call, an exception), from `fs` and `gs`, those it
+    /// had: where a call can change them (a Linux thread's arch_prctl,
+    /// gala-um's `--interp`) the platform's; else unchanged.
+    fn user_bases(fs: u64, gs: u64) -> (u64, u64) {
+        (fs, gs)
+    }
     /// Whether the thread is to pass through the hook now (asked since
     /// the last call).
     fn take_interrupt() -> bool;
@@ -1512,6 +1519,7 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
             }
         };
         since_hook = 0;
+        (cpu.fs_base, cpu.gs_base) = H::user_bases(cpu.fs_base, cpu.gs_base);
         load_regs::<H>(&mut cpu, &next);
     }
 }
