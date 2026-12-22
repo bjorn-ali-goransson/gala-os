@@ -532,8 +532,8 @@ export const ar: Record<string, string> = {
     "المجموعة كاملة: اختبارات الوحدات وgala-um والتسجيل والإعادة، ثم كل سيناريو إقلاع",
   "only the scenarios whose name matches":
     "السيناريوهات التي يطابق اسمها فقط",
-  "the test programs in gala-um, in seconds rather than minutes":
-    "برامج الاختبار في gala-um، في ثوانٍ بدل دقائق",
+  "the Windows and Linux test programs in gala-um, in seconds rather than minutes":
+    "برامج اختبار Windows وLinux في gala-um، في ثوانٍ بدل دقائق",
   "every test program on gala, checked against the same run on Windows 11":
     "كل برنامج اختبار على gala، مقارنًا بالتشغيل نفسه على Windows 11",
   "the Linux test programs against transcripts from real Linux":
@@ -580,8 +580,8 @@ export const ar: Record<string, string> = {
     "ترقيع مكتبات DLL أو دوال النواة المعدّلة في الآلة المستأنفة. لا يُحتسب نجاحًا أبدًا",
   "Beside the code":
     "بجانب الشيفرة",
-  "the NT layer built as an ordinary Linux process. Windows test programs run in milliseconds, under gdb, perf and sanitizers, with no virtual machine.":
-    "طبقة NT مبنية كعملية Linux عادية. تعمل برامج اختبار Windows في أجزاء من الثانية، تحت gdb وperf وأدوات التعقيم، دون آلة افتراضية.",
+  "the NT layer and the Linux personality built as an ordinary Linux process. Windows test programs and Linux ones that do not fork run in milliseconds, under gdb, perf and sanitizers, with no virtual machine, or through the x86-64 interpreter.":
+    "طبقة NT وشخصية Linux مبنيتان كعملية Linux عادية. تعمل برامج اختبار Windows وبرامج Linux التي لا تستدعي fork في أجزاء من الثانية، تحت gdb وperf وأدوات التعقيم، دون آلة افتراضية، أو عبر مفسّر x86-64.",
   "cargo xtask lint before every commit, and CI's Clippy checks before every push, so a problem is caught before it reaches anyone else.":
     "cargo xtask lint قبل كل commit، وفحوص Clippy في CI قبل كل push، فتُكتشف المشكلة قبل أن تصل إلى أي أحد.",
   "Python helpers: the import survey (what a program needs that gala lacks), the Office survey, the Linux roots built from Ubuntu's packages.":

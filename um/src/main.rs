@@ -2,7 +2,7 @@
 //! gala's NT layer (the kernel library built with `--features hosted`) as
 //! its "kernel". The platform is `kernel::hosted` (docs/GALA_UM.md).
 //!
-//! usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--module=<directory on C:>/<name>=<host file>]... <program.exe> [arguments]
+//! usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] [--module=<directory on C:>/<name>=<host file>]... <program.exe or Linux ELF program> [arguments]
 //!
 //! `--failpoint`, `--failseed`: fault injection while the program runs,
 //! as the kernel's `failpoint=` and `failseed=` (kernel/src/failpoint.rs).
@@ -46,6 +46,12 @@
 //! `--cpus`: show at most n of the host's processors (um-test: 2, as the
 //! QEMU boot tests).
 //!
+//! A Linux program (an ELF image; ROADMAP LX "Linux in gala-um") runs
+//! as the kernel's `lxrun=` runs one: from `/<dir>/<name>` in the shared
+//! tree, with argv `[that path, arguments...]`, or the whole argv from
+//! `--lxargs=` and the environment from `--lxenv=` (the kernel's
+//! `lxargs=` and `lxenv=`: percent-encoded shell words).
+//!
 //! Modules are what the kernel gets as boot modules (gala's ntdll.dll in
 //! Windows/System32, test DLLs in gala, ...).
 
@@ -56,8 +62,8 @@ use std::process::ExitCode;
 static ALLOCATOR: kernel::hosted::memory::Allocator = kernel::hosted::memory::Allocator;
 
 const USAGE: &str = "usage: um [--trace] [--interp] [--interp-cpuid] [--interp-check[=<n>]] [--interp-check-thread=<tid>] [--sim=<seed>] [--clock=<spec>] [--record=<file>] \
-    [--replay=<file>] [--dir=<directory on C:>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] \
-    [--module=<dir>/<name>=<host file>]... <program.exe> [arguments]";
+    [--replay=<file>] [--dir=<directory on C:>] [--lxargs=<words>] [--lxenv=<words>] [--cpus=<n>] [--failpoint=<rules>] [--failseed=<n>] [--failtrace] [--quota=<limits>] [--wlan=<mode>] \
+    [--module=<dir>/<name>=<host file>]... <program.exe or Linux ELF program> [arguments]";
 
 /// The settings a recording keeps (`--record`) and a replay restores.
 #[derive(Default)]
@@ -80,8 +86,11 @@ fn main() -> ExitCode {
     let mut interp_check = false;
     let mut check_from = 0u64;
     let mut check_thread = 0u64;
-    // The program's directory on C: (`--dir=jdk/bin`; default C:\).
+    // The program's directory on C: (`--dir=jdk/bin`; default C:\gala).
     let mut directory = String::new();
+    // A Linux program's argv and environment, as the kernel's `lxargs=`
+    // and `lxenv=` (percent-encoded shell words).
+    let (mut lxargs, mut lxenv) = (None, None);
     let mut settings = Settings::default();
     let (mut record, mut replay) = (None, None);
     while let Some(option) = args.next_if(|a| a.starts_with("--")) {
@@ -132,6 +141,10 @@ fn main() -> ExitCode {
         } else if option == "--trace" {
             // Every system call on stderr, as the kernel's `trace` flag.
             kernel::nt::syscalls::set_trace(true);
+        } else if let Some(words) = value("--lxargs=") {
+            lxargs = Some(words);
+        } else if let Some(words) = value("--lxenv=") {
+            lxenv = Some(words);
         } else if let Some(d) = value("--dir=") {
             directory = d;
         } else if let Some(n) = value("--cpus=") {
@@ -161,8 +174,10 @@ fn main() -> ExitCode {
     let name = std::path::Path::new(&path)
         .file_name()
         .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-    // The rest of the command line, as one string (the kernel's `args=`).
-    let mut arguments = args.collect::<Vec<_>>().join(" ");
+    // The rest of the command line: a Linux program's argv[1..] as they
+    // are, a Windows program's as one string (the kernel's `args=`).
+    let words = args.collect::<Vec<_>>();
+    let mut arguments = words.join(" ");
 
     // A replay runs with the recorded settings unless given here.
     if let Some(file) = &replay {
@@ -190,6 +205,13 @@ fn main() -> ExitCode {
         }
         if arguments.is_empty() {
             arguments = recorded("args").unwrap_or_default();
+        }
+        // A Linux program's argv and environment, as recorded.
+        if lxargs.is_none() {
+            lxargs = recorded("lxargs");
+        }
+        if lxenv.is_none() {
+            lxenv = recorded("lxenv");
         }
         if let Some(program) = recorded("program")
             && program != name
@@ -273,6 +295,11 @@ fn main() -> ExitCode {
         let cpus = kernel::hosted::threads::cpu_count().to_string();
         kernel::replay::info("program", &name);
         kernel::replay::info("args", &arguments);
+        for (key, value) in [("lxargs", &lxargs), ("lxenv", &lxenv)] {
+            if let Some(value) = value {
+                kernel::replay::info(key, value);
+            }
+        }
         kernel::replay::info("cpus", &cpus);
         for (key, value) in [
             ("sim", &settings.sim),
@@ -287,7 +314,35 @@ fn main() -> ExitCode {
             }
         }
     }
-    match kernel::hosted::run(&name, &directory, image, &arguments, modules) {
+    // A Linux program (ELF): argv[0] its path in the shared tree unless
+    // `--lxargs=` gives the whole argv, as the kernel's `lxrun=`.
+    let run = if kernel::hosted::is_elf(&image) {
+        let words_of = |encoded: &Option<String>| match encoded {
+            Some(e) => kernel::hosted::linux_words(e),
+            None => Ok(Vec::new()),
+        };
+        let (argv, envp) = match (words_of(&lxargs), words_of(&lxenv)) {
+            (Ok(mut argv), Ok(envp)) => {
+                if lxargs.is_none() {
+                    argv.push(kernel::hosted::linux_path(&directory, &name).into_bytes());
+                    argv.extend(words.iter().map(|w| w.clone().into_bytes()));
+                }
+                (argv, envp)
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("um: --lxargs/--lxenv: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        kernel::hosted::run_linux(&name, &directory, image, &argv, &envp, modules)
+    } else {
+        if lxargs.is_some() || lxenv.is_some() {
+            eprintln!("um: --lxargs and --lxenv are for a Linux (ELF) program; {path} is not one");
+            return ExitCode::from(2);
+        }
+        kernel::hosted::run(&name, &directory, image, &arguments, modules)
+    };
+    match run {
         // The program's exit status decides: 0 for success.
         Ok(status) => ExitCode::from(if status == 0 { 0 } else { 1 }),
         Err(e) => {

@@ -187,7 +187,7 @@ has a section under "Open items".
 | O2 | Window pictures without a screen | done | a window's own pixels through the state dump, read out with `memsave`, for every window a session holds -- children and all, 128 of them at most, each with what it hangs from and its control id, a dialog's words being in its children; `winshot_test` (in gala-um too); OBSERVABILITY "Window pictures" |
 | O3 | A hung run's own logs | done | the files `dump=` names, printed by the state dump as well as at the end of a run. `dump=` prints once the `run=` programs have ended, which a run cut short by a timeout never reaches, so a hang's own account of itself -- Word's log of its start-up, a crashing JVM's report -- was missing from exactly the runs that needed it; it is part 2's last step now, and a failed scenario's files are written out under `target/failed/<name>.dump/` as before. xtask waits while the dump keeps printing (20 s of run time with nothing printed, or 180 s in all, ends the wait) rather than on a budget guessed in advance, and says how long the dump took and how much it printed. A file's padding (the NUL from a preallocated file's last written byte to its end) is counted and not printed: Word's 20 MiB diagnostics log spent a whole dump's cap on 10 MiB of NUL, so the dump never ended and the paths named after it were never printed, and a shorter file padded the same way was called binary and not printed at all. A dump whose threads part is missing blames the boot thread only when it printed nothing; one cut off mid-file names that file in the triage instead. What the run armed and what it saw is printed there for the same reason: the stack captures', the call trace's, the ETW session's and the import trace's own summaries (`nt::log_armed_stats`), at the end of a run and in the dump both. An arming that produced nothing cannot say whether its filter passed every call over or the service was never reached, and the one line that tells those apart used to be an end-of-run step alone: an `office_word` capture armed on six of Word's log writes took none of them and the run said not a word about it, a failed screen check being a run cut short like any other. `statedump_test` hangs on purpose, leaves a note (with padding after it) on C: and names it in `dump=`, and arms a capture whose filter matches no write it makes, so the line that says so is held to by a scenario; OBSERVABILITY "Guest files", "State dump" |
 | U1-U3 | gala-um | done | 109 programs in seconds; GALA_UM.md |
-| U4 | gala-um: more than one NT process | planned | child processes and `start=`; GALA_UM "Limits and open questions" |
+| U4 | gala-um: more than one NT process | planned | child processes and `start=`, a Linux program's fork; GALA_UM "Limits and open questions" |
 | U5 | gala-um: a window on the host | planned | the desktop in a host window (X11/Wayland), with its input; headless in um-test |
 | U6 | Windows applications in CI through gala-um | planned | a Windows app and its FlaUI tests headless in a stock GitHub Actions runner; needs U4 and U5 |
 | LN | Lints before every commit | in progress | `cargo xtask lint` from a committed pre-commit hook: architecture code, check-then-sleep, split atomic operations, hard-coded answers |
@@ -235,7 +235,7 @@ has a section under "Open items".
 | TLS | Schannel and the HTTP stacks on it | in progress | Schannel, winhttp and wininet (synchronous, one engine, redirects), curl and Git's https remotes (curl's `--cacert` too), `gala install`'s downloads with a public CA bundle, crypt32's chain engine (Schannel's trust decision), ECDSA server keys, session resumption, client certificates, revocation from CRLs -- with the CRL fetched from the distribution points the certificate names (`revocation_test`: the trust decision measured against this host's crypt32, the URLs asked in Windows' order, http only, one cache per process) -- done; winhttp keeping its credential handle so it resumes, a server asking for client certificates and the MY store's automatic client certificate next. Limits, not guesses: the fetch cache goes with the process where Windows keeps a per-user on-disk one (CryptnetUrlCache) that other processes see; an https or ldap distribution point is not fetched; a cached CRL that has gone out of date is not revalidated, so the certificate is offline until the process ends; pRevocationInfo stays NULL; OCSP is not asked at all, so a certificate with an OCSP responder and no CRL distribution point is offline (ARCHITECTURE "CRLs and revocation") |
 | AG | API gaps in the shell and runtime DLLs | in progress | 13 groups done; filler |
 | WD | Windows divergences: the test programs on real Windows | in progress | triage in `user/windows/` (build 26200); the first fixes done; probes to come back |
-| LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2)  The aarch64 busybox pin is a **stopgap**: Alpine's main repository serves only the revision current for the release and deletes the one before it, so `busybox-static-1.37.0-r31` became a 404 and every branch's boot shards failed at the fetch at once -- thirteen Linux-personality and WSL scenarios across five of the six shards, none of them a scenario that ran and failed. It is bumped to r32, and it will rot again at the next rebuild: Alpine has no archive host to pin against (`archive.alpinelinux.org` does not resolve), which is why the glibc pin can name Ubuntu's pool and this one cannot. The replacement is a source that does not move -- a static aarch64 busybox we build, or a mirror we keep. |
+| LX | Linux personality | in progress | seams 2, 3, 6 and milestone 1 done, seam 4's Linux side (links, case-sensitive directories, modes kept); static busybox runs (milestone 2), TCP sockets, threads, futex, epoll; file mappings, glibc's dynamic programs (LD step 1); seam 5's first core object, AF_UNIX sockets, and memfd (LD step 2); Linux programs that do not fork in gala-um, natively and interpreted (GALA_UM "Linux programs").  The aarch64 busybox pin is a **stopgap**: Alpine's main repository serves only the revision current for the release and deletes the one before it, so `busybox-static-1.37.0-r31` became a 404 and every branch's boot shards failed at the fetch at once -- thirteen Linux-personality and WSL scenarios across five of the six shards, none of them a scenario that ran and failed. It is bumped to r32, and it will rot again at the next rebuild: Alpine has no archive host to pin against (`archive.alpinelinux.org` does not resolve), which is why the glibc pin can name Ubuntu's pool and this one cannot. The replacement is a source that does not move -- a static aarch64 busybox we build, or a mirror we keep. |
 | CT | Linux containers: Podman and Docker on Linux, reached from Windows | in progress | the WSL facade's core (`wsl`, `wsl_terminal`); next the Linux side first: rootless Podman, then cgroups, networking, rootful Podman and Docker Engine, nesting, then Kubernetes (k3s, kind); then Docker's Windows CLI over a relayed `\\.\pipe\docker_engine` and Podman for Windows; Docker Desktop in "Later" |
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
@@ -326,7 +326,8 @@ the in-process TLS 1.3 and 1.2 server included.
    out of `NOT_IN_UM`.
 
 Also needed by CP step 3: programs started from gala-um's interactive
-prompt are child processes.
+prompt are child processes; and by Linux programs in gala-um, whose
+fork fails with EAGAIN until then (`LX_FORKS`, ROADMAP LX).
 
 **Done when**: schannel_test and process_test pass in um-test.
 
@@ -6290,6 +6291,15 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
   a waiter the wake missed, then shows the first word empty; with the
   stop and continue forced it prints its expected transcript, and
   undisturbed 3000 runs of 3000 do.
+- Linux in gala-um, first slice (GALA_UM "Linux programs"): `um` runs an
+  ELF as `lxrun=` does, through `lx::exec` (static, static-pie, and
+  dynamic glibc programs with their ld.so from C:), the system calls to
+  `lx::dispatch` by syscall user dispatch, with the layout moved below
+  the host (`lx::mm::LAYOUT_TOP`, `MAP_END`), FS switched between the
+  program's TLS and the host's at each signal handler, CLONE_THREAD
+  threads on host threads; `um --interp` too. um-test runs the 40 `lx_`
+  scenarios that do not fork with their transcript check (38 of them in
+  the `--interp` ratchet), and `--trace` names Linux calls.
 
 **Next**:
 1. Milestone 2's rest: the rest of signal_test and fork_test
@@ -6322,7 +6332,12 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
    reparse point), then pipes and TCP sockets' state (with wait queues
    instead of TCP's 1 ms look).
 6. Also open (ARCHITECTURE "The lx module"): address randomization, a
-   vDSO, Linux in gala-um, the system-call numbers 462..=469.
+   vDSO, the system-call numbers 462..=469.
+7. Linux in gala-um, the rest: fork, which needs a host process per
+   process (U4: the 36 `LX_FORKS` scenarios wait for it, the WSL
+   facade's and the desktop's Linux processes too); `--sim` and
+   `--interp-check` for Linux threads (their FS changes hands at each
+   signal); the Wayland and presenter scenarios with U5's screen.
 
 **Done when** (each milestone): every corpus program of the milestone
 runs as a boot scenario whose transcript equals its `expected.txt`.
@@ -7226,8 +7241,8 @@ it is the same system.
 **Status**: milestones 1, 3 and 5 done (the page at
 gala-os.com/try/), 2 and 4 under way (the interpreter
 crate: its decoder, the integer instructions and SSE/SSE2/SSE3 with
-their oracles; gala-um's `--interp` runs 152 of the 161 gala-um
-programs in a debug build, 111 of them in the ratchet; the web platform
+their oracles; gala-um's `--interp` ratchet holds 161 programs
+in a debug build, 38 of them Linux ones; the web platform
 runs programs: `wasm_hello` and 95 of gala-um's programs in Node, a
 third execution of the suite in CI's `wasm` job; threads start on a
 pool of started Workers; GUI programs on the canvas, started from the
@@ -7452,12 +7467,21 @@ Firefox and Safari are not supported for now.
      translated, the rest SYSCALL), the console host's first
      paint after 2 s (8.8 s); Task Manager's one-second refresh is the
      next to measure.
-   - Not yet: Linux programs through the interpreter. Not cheap now:
-     the interpreter's part is there (a thread's SYSCALL goes to its
-     personality's dispatcher, `lx::dispatch` for Linux), but neither
-     host platform starts a Linux process yet (gala-um's NOT_IN_UM: "no
-     LX in gala-um"): ELF loading from the bundle and a distribution's
-     root on C: come first, in gala-um, then here.
+   - Done in gala-um: Linux programs through the interpreter (`um
+     --interp` with an ELF; a thread's SYSCALL goes to `lx::dispatch`,
+     its FS and GS from the platform after each call,
+     `Host::user_bases`): 38 `lx_` scenarios in `INTERP_PROGRAMS`.
+     lx_dyn and lx_dyn_pie stay out: glibc finds no ISA level in the
+     interpreter's CPUID profile, whose vendor ("GalaWasmCPU ") is not
+     one it reads the feature leaves for, and refuses to start ("CPU ISA
+     level is lower than required"; with GenuineIntel as the vendor
+     they pass, `um --interp-cpuid` tells it is the profile). Whether
+     the profile names a known vendor is the owner's question.
+   - Not yet: Linux programs on the web platform: `kernel/src/web` has
+     no `run_linux` (gala-um's, `hosted::run_linux`, is the model: the
+     ELF from the bundle into C:, `lx::exec::spawn`), the bundle carries
+     no ELF programs, and the layout question gala-um answers with
+     `LAYOUT_TOP` does not arise there (nothing runs natively).
 5. Done: "gala in your browser" on gala-os.com/try/ (and /ar/try/).
    `cargo xtask wasm-page` writes the page bundle (module, the start
    menu's programs, loader, manifest with sizes, SHA-256s, commit and

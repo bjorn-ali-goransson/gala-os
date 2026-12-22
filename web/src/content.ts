@@ -766,7 +766,7 @@ export const toolGroups: ToolGroup[] = [
       { cmd: "cargo xtask boot-test sqlite", what: "only the scenarios whose name matches" },
       {
         cmd: "cargo xtask um-test",
-        what: "the test programs in gala-um, in seconds rather than minutes",
+        what: "the Windows and Linux test programs in gala-um, in seconds rather than minutes",
       },
       {
         cmd: "cargo xtask report / compare",
@@ -862,7 +862,7 @@ export const insideTools: InsideTool[] = [
 export const repoTools: InsideTool[] = [
   {
     name: "gala-um",
-    what: "the NT layer built as an ordinary Linux process. Windows test programs run in milliseconds, under gdb, perf and sanitizers, with no virtual machine.",
+    what: "the NT layer and the Linux personality built as an ordinary Linux process. Windows test programs and Linux ones that do not fork run in milliseconds, under gdb, perf and sanitizers, with no virtual machine, or through the x86-64 interpreter.",
   },
   {
     name: "Git hooks",

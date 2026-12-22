@@ -1,7 +1,9 @@
 # gala-um: the NT layer as a Linux process
 
 gala-um runs unmodified Windows test programs inside one ordinary Linux
-process, with gala's real NT layer as their "kernel". The NT layer is the
+process, with gala's real NT layer as their "kernel", and Linux programs
+(static and dynamic ELF) with its Linux personality (`kernel/src/lx`),
+as the kernel's `lxrun=` runs them ("Linux programs" below). The NT layer is the
 same code as in the kernel (`kernel/src/nt`), built with the kernel
 crate's `hosted` feature; `kernel/src/hosted` is the host platform and
 `um/` the binary. ROADMAP items U1 (the seam), U2 (the host mechanism,
@@ -32,19 +34,21 @@ mode sees them.
 
 ## Running it
 
-    target/debug/um [options] <program.exe> [arguments]
+    target/debug/um [options] <program.exe or Linux ELF program> [arguments]
 
 `um` (a thin std binary) calls `kernel::hosted::run`, which does what the
 kernel's `run=` does: `nt::init`, the image as `C:\gala\<name>`,
 `spawn_from_pe`, wait for the process, the ledger dump; it exits with 0
-if the program did. Options:
+if the program did. An ELF image goes to `kernel::hosted::run_linux`
+instead, the kernel's `lxrun=` ("Linux programs"). Options:
 
 | Option | Meaning |
 |---|---|
 | `--module=<directory on C:>/<name>=<host file>` | add a file as the kernel's boot modules do (gala's ntdll.dll, kernel32.dll, ... under their `test*` names; a `registry` module seeds accounts) |
-| `--dir=<directory on C:>` | the program's directory (default `C:\`) |
+| `--dir=<directory on C:>` | the program's directory (default `C:\gala`); a Linux program's path is `/<directory>/<name>` |
+| `--lxargs=<words>`, `--lxenv=<words>` | a Linux program's whole argv (argv[0] first) and its environment, as the kernel's `lxargs=` and `lxenv=` (percent-encoded shell words); without `--lxargs=` its argv is its path and um's arguments |
 | `--cpus=<n>` | cap the processor count |
-| `--trace` | every system call on stderr (the kernel's `trace`) |
+| `--trace` | every system call on stderr (the kernel's `trace`): NT's `trace: pid P tid T NtName(...) -> 0xSTATUS`, Linux's `trace: pid P tid T linux <name>(<six argument registers>) -> <result or -errno (ENAME)>` |
 | `--failpoint=<rules>`, `--failseed=<n>`, `--failtrace` | fault injection |
 | `--sim=<seed>` | deterministic simulation |
 | `--clock=<items>` | clock control (the kernel's `clock=`) |
@@ -56,7 +60,7 @@ if the program did. Options:
 | `--interp-check-thread=<tid>` | `--interp-check`, stepping only the NT thread `tid` (as `--trace` numbers it); the others run at the processor's speed |
 
 `cargo xtask um-test` builds `um/` and runs every scenario that
-`runs_in_um` (below) under a deadline of xtask's own (30 s,
+`runs_in_um` (below), Linux programs' (`lxrun=`) too, under a deadline of xtask's own (30 s,
 `UM_TIMEOUT_SECS`; `run_with_deadline`, not `timeout -s QUIT -k 5`:
 WORKFLOW "gala-um") with `--cpus=2` (as the QEMU tests' `-smp 2`), the scenario's
 `extra_modules` from `user/bin`, its `args=` (percent-decoded) and its
@@ -102,6 +106,47 @@ Each thread clears its signal mask first: a thread created inside a
 SIGSYS handler inherits SIGSYS blocked, and a blocked SIGSYS from
 syscall user dispatch kills the process. An exiting thread parks for
 ever (it may be inside a signal handler).
+
+### Linux programs
+
+A Linux program runs as the kernel's `lxrun=` runs one, through the
+same code: `lx::exec::spawn` loads the ELF (a static or static-pie
+program; a dynamic one with its interpreter, glibc's ld.so, from C:,
+`--module=lib64/ld-linux-x86-64.so.2=...`), builds its stack and auxv
+(`lx::stack`) and starts its first thread with personality linux, so
+its system calls reach `lx::dispatch` through the same syscall user
+dispatch as NT's (`entry::dispatch_syscall` picks the thread's
+personality's dispatcher). um-test runs a `lxrun=` scenario with
+`--dir=` its directory, `--lxargs=` and `--lxenv=` its `lxargs=` and
+`lxenv=`, its other boot modules (glibc's libraries) as `--module=`,
+and checks its transcript against the program's expected.txt
+(`lx_expect::check_boot`, as its boot test). Its log is the kernel's:
+`run: begin <path>`, `run: <path> is pid <n>`, `lx: pid <n> stdout:
+...`, `run: end <path>`. A program it cannot start says why:
+`lx: exec <path> failed: <why>` (the ELF error with its values, or
+`its interpreter <path>: cannot read it (ENOENT)`), then `run: cannot
+start <path>: <why>`, and um exits with 2.
+
+What differs from the kernel:
+
+| Need | gala-um |
+|---|---|
+| The address-space layout | Linux places its stack, mmap area and PIE base below TASK_SIZE, where gala-um's host has its binary (0x5555_5555_4000 without ASLR), libraries and stack. gala-um's Linux layout is Linux's moved down to below `HOST_START` (`lx::mm::LAYOUT_TOP`): stack top 0x4fff_fffe_0000, the mmap area under it, PIEs at 0x3555_5555_5000 (two thirds of the way up, as Linux's); a mapping, hint or image past `HOST_START` fails (`lx::mm::MAP_END`; `lx: exec ... an image ends at ...` for an ET_EXEC linked there). Programs find themselves through auxv, not their addresses |
+| FS (TLS) | Linux leaves FS alone when it delivers a signal, so a handler starts with the program's TLS as FS, and Rust's and glibc's thread-locals (errno too) would read program memory. A Linux thread's alternate signal stack starts with a header holding the host's FS (`entry::AltHeader`); each handler first puts it back (RDFSBASE/WRFSBASE, or arch_prctl where the host has no FSGSBASE) and gives the program its own (`PROGRAM_FS`, what arch_prctl and CLONE_SETTLS set) when it returns to program code (`entry::HostFs`). GS is the program's alone and set at once |
+| Threads | clone with CLONE_THREAD: a host thread, as an NT thread is |
+| Signals | Linux signals are the personality's own (`lx::sigcalls`), delivered on the way back from a system call; another thread's `kill` reaches a running thread through `Threads::interrupt` (SIGURG), as NT's suspension does |
+| vDSO | none, as on the kernel (auxv has no AT_SYSINFO_EHDR): libc's clock_gettime and friends make the system call |
+| /etc/passwd, /tmp | published as the kernel's boot does (`lx::identity::publish`, `lx::file::tmp_dir`) |
+| fork | one process per gala-um: a fork fails with EAGAIN, `lx: pid <p> fork failed: this platform runs one process ...` and the ledger's `"linux fork on a one-process platform"` (`platform::single_process`), never a child mapped over its parent (ROADMAP U4) |
+
+`um --interp` runs a Linux program's code in the interpreter as it runs
+a Windows program's (a thread's SYSCALL goes to its personality's
+dispatcher; its FS and GS bases come from `set_user_bases` after each
+call, `Host::user_bases`); the report line names the binary
+(`x64emu: hello_test: ...`). `--sim` and `--interp-check` refuse Linux
+programs (their scheduling points and single steps know NT threads
+only); `--interp-cpuid` and `--record`/`--replay` (which keep
+`--lxargs=` and `--lxenv=`) work.
 
 ### Memory
 
@@ -206,12 +251,14 @@ business), and `P`, the type that implements them.
 
 ## What runs in gala-um
 
-`runs_in_um` in xtask: every program's own scenario (`run=<name>.exe`)
-runs in gala-um by default, so there is no list of passing programs to
-maintain. **Invariant: a scenario runs in gala-um with all of its kernel
-flags or not at all.** `UM_FLAGS` lists the flags um applies
-(`qemu_exit`, `run=`, `args=`, `clock=`, and `calstall`, which only
-touches the kernel's clock calibration); a scenario with any other flag
+`runs_in_um` in xtask: every program's own scenario (`run=<name>.exe`,
+or a Linux program's `lxrun=/<dir>/<binary>`) runs in gala-um by
+default, so there is no list of passing programs to maintain.
+**Invariant: a scenario runs in gala-um with all of its kernel flags or
+not at all.** `UM_FLAGS` lists the flags um applies (`qemu_exit`,
+`run=`, `args=`, `clock=`, `quota=`, `wlan=`, `lxrun=`, `lxargs=`,
+`lxenv=`, and `calstall`, which only touches the kernel's clock
+calibration); a scenario with any other flag
 is left out, and `um_command` refuses to run it, since the program would
 run without part of its setup. `um_gap` gives the reason a scenario is
 left out; um-test ends with every program scenario it did not run and
@@ -230,6 +277,9 @@ Excluded:
 | `NOT_IN_UM`: memstatus_test | the booted machine's memory: the firmware's SMBIOS memory devices (GetPhysicallyInstalledSystemMemory) and what the bootloader leaves; gala-um has neither |
 | `NOT_IN_UM`: watch_test | hardware watchpoints: the debug registers are a processor's, and gala-um's threads are the host's, which lends them none (ARCHITECTURE "Watchpoints"). A program that arms one is answered with a ledger row rather than a silence |
 | kernel scenarios (selftest, fault-*, trace, events) | not program scenarios: they test the kernel itself with kernel flags |
+| `LX_FORKS`: the Linux programs that fork (lx_pipe, lx_exec, lx_forkmem, lx_thread, lx_busybox, ...) | one process per gala-um: their fork fails with EAGAIN ("Linux programs") |
+| `arm_lx_*` | the aarch64 kernel's runs of the Linux programs: gala-um runs their x86-64 builds (`lx_*`) |
+| NT programs that start Linux processes (wsl, wsl_terminal, taskmgr, explorer, linux_menu) | a second process (and a screen for some) |
 
 `NOT_IN_UM` in `xtask/src/main.rs` is the authoritative list, with the
 reason for each.
@@ -338,7 +388,8 @@ running at its deadline, and SIGKILL `UM_DUMP_SECS` later.
 
 ## Limits and open questions
 
-- **One NT process per Linux process**: no child processes, and no
+- **One process per Linux process**: no child processes (a Linux
+  program's fork fails with EAGAIN), and no
   `start=` (a server next to the test, as schannel_test's Nginx).
   Running them needs a host process per NT process sharing one NT layer
   (objects, the loopback TCP stack), or several address spaces in one;

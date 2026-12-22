@@ -1873,8 +1873,12 @@ Run a program directly:
   `--replay=<f>` record and replay outside inputs.
 - The kernel's log goes to stderr, the program's output to stdout.
 - Program code must stay below 0x5000_0000_0000 (above is the host's,
-  where `syscall` is not caught). Needs Linux 5.11+ (syscall user
+  where `syscall` is not caught; a Linux program's layout is moved down
+  below it, GALA_UM "Linux programs"). Needs Linux 5.11+ (syscall user
   dispatch).
+- A Linux program (an ELF) runs as `lxrun=` runs it: `um --dir=lx
+  [--lxargs=<words>] [--lxenv=<words>] user/lx/bin/<binary>` (WORKFLOW
+  "Linux test programs").
 - gala-um re-executes itself without ASLR under the name `exe`: `gdb -p`
   that process (`handle SIGSYS nostop noprint`, `handle SIGURG nostop
   noprint`), and `thread apply all bt` shows where NT threads are inside
@@ -4084,6 +4088,21 @@ source).
   (pipe_test waits for each). A new user/lx test that should
   boot needs its two entries in EXTRA_MODULES and SCENARIOS (copy an
   `lx_` pair).
+- **The same scenarios in gala-um** (GALA_UM "Linux programs"): `cargo
+  xtask um-test lx_` runs every `lx_` scenario that does not fork
+  (`LX_FORKS`: gala-um runs one process, a fork fails with EAGAIN)
+  with the same transcript check, in milliseconds; `cargo xtask um-test
+  --interp lx_` interprets them (all but lx_dyn and lx_dyn_pie are in
+  `INTERP_PROGRAMS`). A new test that forks goes into `LX_FORKS`. By
+  hand:
+
+      target/debug/um --dir=lx --lxargs=./hello_test%20first \
+          user/lx/bin/hello_test
+      target/debug/um --trace --interp --dir=lx user/lx/bin/hello_test a b
+
+  (`--lxargs=`/`--lxenv=` take the scenario's `lxargs=`/`lxenv=` as
+  they are; without `--lxargs=` argv is the path and the arguments; a
+  failing run's um-test line prints its command.)
 - **Bring-up of a new Linux program**: run it with `lxrun=`, then read
   the `unimplemented system call <name>` lines and the `ledger:` lines
   (`"what":"linux syscall missing"`, by hits) after `run: end`: that is

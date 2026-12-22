@@ -72,8 +72,12 @@ std::thread_local! {
     /// `xrstor` or `set_mxcsr` made it before the thread's first entry
     /// (no signal frame to put it in yet), the initial state otherwise.
     static ENTER_FX: RefCell<Option<XState>> = const { RefCell::new(None) };
-    /// This thread's user GS base (its TEB).
+    /// This thread's user GS base (its TEB; a Linux thread's own).
     static GS_BASE: Cell<u64> = const { Cell::new(0) };
+    /// A Linux thread's FS base (its TLS: arch_prctl(ARCH_SET_FS),
+    /// CLONE_SETTLS), which the processor has while program code runs
+    /// and the host's own FS replaces while a handler runs (`HostFs`).
+    static PROGRAM_FS: Cell<u64> = const { Cell::new(0) };
     /// This thread's personality (its process's): where its system calls
     /// are dispatched.
     static PERSONALITY: Cell<Personality> = const { Cell::new(Personality::Nt) };
@@ -244,6 +248,33 @@ pub fn set_gs_base(base: u64) {
     GS_BASE.with(|g| g.set(base));
 }
 
+/// The calling thread's user FS and GS bases (`UserEntry::user_bases`):
+/// a Linux thread's TLS (`PROGRAM_FS`) and GS.
+pub fn user_bases() -> (u64, u64) {
+    (PROGRAM_FS.with(Cell::get), GS_BASE.with(Cell::get))
+}
+
+/// Sets the calling thread's user FS and/or GS base from now on
+/// (`UserEntry::set_user_bases`: arch_prctl, CLONE_SETTLS, a new
+/// image). GS is the program's alone (host code never uses it) and
+/// changes at once; FS is the host's while host code runs, so the
+/// program gets it back when it is resumed (`HostFs`). Interpreted, the
+/// interpreter takes both from here after the call (`Interpreted`).
+pub fn set_user_bases(fs: Option<u64>, gs: Option<u64>) -> bool {
+    if let Some(fs) = fs {
+        PROGRAM_FS.with(|f| f.set(fs));
+    }
+    if let Some(gs) = gs {
+        GS_BASE.with(|g| g.set(gs));
+        if !super::interp() {
+            // SAFETY: GS is unused by Rust and glibc on x86_64 (see
+            // `enter_user`): only the program's code reads it.
+            unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_SET_GS, gs) };
+        }
+    }
+    true
+}
+
 /// `--interp`: the address space the thread's interpreter reads through.
 pub fn set_space(space: super::memory::SharedUserSpace) {
     SPACE.with(|s| *s.borrow_mut() = Some(space));
@@ -363,6 +394,132 @@ impl crate::arch::x64_interp::Host for Interpreted {
     fn take_interrupt() -> bool {
         INTERRUPTED.with(|i| i.swap(false, Ordering::Relaxed))
     }
+    /// A Linux thread's TLS (`PROGRAM_FS`): 0 until it sets one.
+    fn fs_base() -> u64 {
+        PROGRAM_FS.with(Cell::get)
+    }
+    /// A Linux thread's bases as its arch_prctl calls left them
+    /// (`set_user_bases`); an NT thread's are its own.
+    fn user_bases(fs: u64, gs: u64) -> (u64, u64) {
+        if PERSONALITY.with(Cell::get) == Personality::Linux { user_bases() } else { (fs, gs) }
+    }
+}
+
+/// asm/prctl.h.
+const ARCH_SET_FS: u64 = 0x1002;
+const ARCH_GET_FS: u64 = 0x1003;
+/// AT_HWCAP2's bit for FSGSBASE: RDFSBASE/WRFSBASE allowed in user mode.
+const HWCAP2_FSGSBASE: u64 = 1 << 1;
+/// What a Linux thread's alternate signal stack starts with (its lowest
+/// bytes, far from where its handlers' frames grow down from), the one
+/// place a handler can find the host's FS base before it has it: a
+/// thread-local needs FS, and FS is the program's when a handler starts.
+#[repr(C)]
+struct AltHeader {
+    /// `ALT_MAGIC`: the stack is one of ours (`HostFs::enter` checks
+    /// before believing the rest).
+    magic: u64,
+    /// The host thread's own FS base (its TLS: Rust's and glibc's).
+    host_fs: u64,
+    /// The thread runs a Linux program on the processor: FS changes
+    /// hands at each handler (NT programs leave FS to the host).
+    linux: u64,
+}
+const ALT_MAGIC: u64 = 0x6761_6c61_2d66_7321;
+/// Whether this host has FSGSBASE (else arch_prctl switches FS).
+static FSGSBASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The current FS base, without touching a thread-local or errno.
+fn read_fs() -> u64 {
+    let mut v: u64 = 0;
+    if FSGSBASE.load(Ordering::Relaxed) {
+        // SAFETY: RDFSBASE, allowed in user mode where AT_HWCAP2 says so.
+        unsafe { core::arch::asm!("rdfsbase {}", out(reg) v, options(nomem, nostack)) };
+    } else {
+        // SAFETY: arch_prctl(ARCH_GET_FS, &v) as a raw system call (host
+        // code: syscall user dispatch lets it through), which writes `v`.
+        unsafe {
+            core::arch::asm!("syscall", inlateout("rax") libc::SYS_arch_prctl as u64 => _,
+                in("rdi") ARCH_GET_FS, in("rsi") &raw mut v, lateout("rcx") _, lateout("r11") _,
+                options(nostack))
+        };
+    }
+    v
+}
+
+/// Sets the FS base, without touching a thread-local or errno.
+fn write_fs(v: u64) {
+    if FSGSBASE.load(Ordering::Relaxed) {
+        // SAFETY: WRFSBASE (see `read_fs`); the caller switches between
+        // the host's TLS and the program's at a handler's edges.
+        unsafe { core::arch::asm!("wrfsbase {}", in(reg) v, options(nomem, nostack)) };
+    } else {
+        // SAFETY: arch_prctl(ARCH_SET_FS, v) as a raw system call.
+        unsafe {
+            core::arch::asm!("syscall", inlateout("rax") libc::SYS_arch_prctl as u64 => _,
+                in("rdi") ARCH_SET_FS, in("rsi") v, lateout("rcx") _, lateout("r11") _,
+                options(nostack))
+        };
+    }
+}
+
+/// The host's FS around a signal handler on a thread that runs a Linux
+/// program on the processor. Linux leaves FS alone when it delivers a
+/// signal, so the handler starts with the program's TLS as FS, and
+/// Rust's and glibc's thread-locals (errno too) would read the
+/// program's memory: the very first thing a handler does is put the
+/// host's back, found in its alternate stack's header (`AltHeader`), and
+/// the last is to give the program its own (`PROGRAM_FS`) when it goes
+/// back to program code. NT threads keep the host's FS throughout
+/// (Windows x64 code does not use FS).
+struct HostFs(bool);
+
+impl HostFs {
+    /// Before anything else in a handler: `context` is its ucontext,
+    /// whose uc_stack is the thread's alternate stack.
+    fn enter(context: *mut libc::c_void) -> HostFs {
+        // SAFETY: the kernel passes the interrupted thread's ucontext;
+        // uc_stack describes the thread's alternate signal stack. Its
+        // header is read only when the stack has our size and is in use,
+        // and only believed with its magic.
+        unsafe {
+            let st = (*context.cast::<libc::ucontext_t>()).uc_stack;
+            if st.ss_flags & libc::SS_DISABLE != 0 || st.ss_sp.is_null() || st.ss_size != ALT_STACK
+            {
+                return HostFs(false);
+            }
+            let header = st.ss_sp.cast::<AltHeader>().read_unaligned();
+            if header.magic != ALT_MAGIC || header.linux == 0 {
+                return HostFs(false);
+            }
+            if read_fs() != header.host_fs {
+                write_fs(header.host_fs);
+            }
+        }
+        HostFs(true)
+    }
+
+    /// Last thing in a handler: back in program code (the interrupted, or
+    /// newly set, rip is the program's), the program's FS.
+    fn leave(self, context: *mut libc::c_void) {
+        if !self.0 {
+            return;
+        }
+        // SAFETY: as in `enter`.
+        let rip = unsafe {
+            (*context.cast::<libc::ucontext_t>()).uc_mcontext.gregs[libc::REG_RIP as usize]
+        } as u64;
+        if rip < HOST_START {
+            write_fs(PROGRAM_FS.with(Cell::get));
+        }
+    }
+}
+
+/// Runs a signal handler's body `f` with the host's FS (`HostFs`).
+fn in_host_fs(context: *mut libc::c_void, f: impl FnOnce()) {
+    let fs = HostFs::enter(context);
+    f();
+    fs.leave(context);
 }
 
 fn with_context(context: *mut libc::c_void, f: impl FnOnce(&mut libc::ucontext_t)) {
@@ -378,7 +535,11 @@ fn with_context(context: *mut libc::c_void, f: impl FnOnce(&mut libc::ucontext_t
     CONTEXT.with(|c| c.set(core::ptr::null_mut()));
 }
 
-extern "C" fn on_sigsys(_sig: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+extern "C" fn on_sigsys(sig: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    in_host_fs(context, || on_sigsys_body(sig, info, context));
+}
+
+fn on_sigsys_body(_sig: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     use libc::*;
     with_context(context, |uc| {
         let gr = &mut uc.uc_mcontext.gregs;
@@ -391,6 +552,10 @@ extern "C" fn on_sigsys(_sig: i32, _info: *mut libc::siginfo_t, context: *mut li
 }
 
 extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    in_host_fs(context, || on_fault_body(sig, info, context));
+}
+
+fn on_fault_body(sig: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     use libc::*;
     with_context(context, |uc| {
         // `--interp-check`: a step's trap.
@@ -502,7 +667,11 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, context: *mut libc:
     });
 }
 
-extern "C" fn on_interrupt(_sig: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+extern "C" fn on_interrupt(sig: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    in_host_fs(context, || on_interrupt_body(sig, info, context));
+}
+
+fn on_interrupt_body(_sig: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     use libc::*;
     // SAFETY: the kernel passes the interrupted thread's ucontext.
     let rip = unsafe { (*context.cast::<ucontext_t>()).uc_mcontext.gregs[REG_RIP as usize] } as u64;
@@ -539,7 +708,11 @@ extern "C" fn on_interrupt(_sig: i32, _info: *mut libc::siginfo_t, context: *mut
     });
 }
 
-extern "C" fn on_enter(_sig: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+extern "C" fn on_enter(sig: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    in_host_fs(context, || on_enter_body(sig, info, context));
+}
+
+fn on_enter_body(_sig: i32, _info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     with_context(context, |uc| {
         if let Some(regs) = ENTER.with(Cell::take) {
             set_regs(&mut uc.uc_mcontext.gregs, &regs);
@@ -575,6 +748,9 @@ fn install(sig: i32, handler: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc
 /// Installs the process's signal handlers (once, before any thread runs
 /// program code).
 pub fn init() {
+    // SAFETY: getauxval reads this process's auxiliary vector.
+    let hwcap2 = unsafe { libc::getauxval(libc::AT_HWCAP2) };
+    FSGSBASE.store(hwcap2 & HWCAP2_FSGSBASE != 0, Ordering::Relaxed);
     install(libc::SIGSYS, on_sigsys);
     for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP] {
         install(sig, on_fault);
@@ -590,7 +766,11 @@ static DUMP_PIPE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32:
 /// SIGQUIT (xtask sends it at a run's deadline): wakes
 /// the dump thread. Only write(2) here: the signal may land on any
 /// thread, in program code too.
-extern "C" fn on_quit(_sig: i32, _info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
+extern "C" fn on_quit(sig: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    in_host_fs(context, || on_quit_body(sig, info, context));
+}
+
+fn on_quit_body(_sig: i32, _info: *mut libc::siginfo_t, _context: *mut libc::c_void) {
     let fd = DUMP_PIPE.load(Ordering::Relaxed);
     if fd >= 0 {
         // SAFETY: writes one byte from a static to our own pipe.
@@ -677,6 +857,16 @@ pub fn init_thread(personality: Personality) {
         }
     }
     let stack = alloc::vec![0u8; ALT_STACK].leak();
+    // Its header: where the handlers find the host's FS (`HostFs`). A
+    // Linux program run on the processor has FS for its own TLS.
+    let header = AltHeader {
+        magic: ALT_MAGIC,
+        host_fs: read_fs(),
+        linux: u64::from(personality == Personality::Linux && !super::interp()),
+    };
+    // SAFETY: the buffer is ALT_STACK bytes, more than the header; it may
+    // be unaligned for it.
+    unsafe { stack.as_mut_ptr().cast::<AltHeader>().write_unaligned(header) };
     let ss = libc::stack_t { ss_sp: stack.as_mut_ptr().cast(), ss_flags: 0, ss_size: ALT_STACK };
     // SAFETY: a leaked buffer that lives as long as the process.
     if unsafe { libc::sigaltstack(&ss, core::ptr::null_mut()) } != 0 {

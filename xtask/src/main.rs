@@ -20512,11 +20512,23 @@ const NOT_IN_UM: &[(&str, &str)] = &[
         "watch_test",
         "hardware watchpoints: the debug registers are a processor's, and gala-um's threads are the host's (ARCHITECTURE \"Watchpoints\")",
     ),
-    ("taskmgr", "needs a screen (Task Manager's window) and Linux programs (no LX in gala-um yet)"),
+    (
+        "taskmgr",
+        "needs a screen (Task Manager's window), and starts Linux processes (a second process: gala-um runs one)",
+    ),
     ("taskstats", "needs a screen (Task Manager's window and the Copy button's clipboard)"),
-    ("explorer", "needs a screen (Explorer's window) and Linux programs (no LX in gala-um yet)"),
-    ("wsl", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
-    ("wsl_terminal", "Linux programs (the WSL facade's distributions): no LX in gala-um yet"),
+    (
+        "explorer",
+        "needs a screen (Explorer's window), and starts Linux processes (a second process: gala-um runs one)",
+    ),
+    (
+        "wsl",
+        "starts Linux processes from the WSL facade's distributions (a second process: gala-um runs one)",
+    ),
+    (
+        "wsl_terminal",
+        "starts Linux processes from the WSL facade's distributions (a second process: gala-um runs one)",
+    ),
     ("wow64_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_thread_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_import_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -20636,7 +20648,10 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("persist_second_disk", "two disks"),
     ("install_free_space", "a disk, two boots and the installed disk's desktop"),
     ("install_free_space_esp", "a disk, two boots and a restart of the machine"),
-    ("linux_menu", "needs a screen (the start menu) and Linux programs (no LX in gala-um yet)"),
+    (
+        "linux_menu",
+        "needs a screen (the start menu), and starts Linux processes (a second process: gala-um runs one)",
+    ),
     ("tray_test", "needs a screen (the notification area is on the taskbar)"),
     ("wifi_cli", "starts gala.exe (child processes: one NT process per Linux process)"),
     ("wifi_none", "starts gala.exe (child processes: one NT process per Linux process)"),
@@ -20644,6 +20659,50 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("no_i8042", "a machine with no PS/2 controller: gala-um has no I/O ports and no input thread"),
+];
+
+/// The Linux programs' scenarios gala-um does not run because the
+/// program forks: gala-um holds one process (its fork fails with EAGAIN,
+/// `lx::fork`, `platform::single_process`), so their transcripts, real
+/// Linux's, cannot match there (docs/GALA_UM.md "Linux programs"; ROADMAP
+/// U4). Each was seen to fail on that alone.
+const LX_FORKS: &[&str] = &[
+    "lx_altstack",
+    "lx_altstack_pie",
+    "lx_busybox",
+    "lx_eventfd",
+    "lx_eventfd_pie",
+    "lx_exec",
+    "lx_exec_pie",
+    "lx_forkmem",
+    "lx_forkmem_pie",
+    "lx_gimp_batch",
+    "lx_httpd",
+    "lx_inkscape_batch",
+    "lx_memfd",
+    "lx_memfd_pie",
+    "lx_mmap",
+    "lx_mmap_pie",
+    "lx_pidfd",
+    "lx_pidfd_pie",
+    "lx_pipe",
+    "lx_poll",
+    "lx_poll_pie",
+    "lx_prctl",
+    "lx_prctl_pie",
+    "lx_pty",
+    "lx_pty_pie",
+    "lx_seccomp",
+    "lx_seccomp_pie",
+    "lx_shm",
+    "lx_shm_pie",
+    "lx_socket",
+    "lx_socket_pie",
+    "lx_statedump",
+    "lx_thread",
+    "lx_thread_pie",
+    "lx_unix",
+    "lx_unix_pie",
 ];
 
 /// The kernel flags gala-um applies to a scenario's run (`um_command`),
@@ -20658,6 +20717,9 @@ const UM_FLAGS: &[(&str, &str)] = &[
     ("quota", "um --quota="),
     ("wlan", "um --wlan="),
     ("calstall", "stalls the kernel's clock calibration; gala-um has none"),
+    ("lxrun", "the Linux program (um's program argument, in --dir=)"),
+    ("lxargs", "its argv, um --lxargs="),
+    ("lxenv", "its environment, um --lxenv="),
 ];
 
 /// The first kernel flag of `s` that gala-um does not apply (UM_FLAGS).
@@ -20674,7 +20736,7 @@ fn um_unapplied_flag(s: &Scenario) -> Option<&'static str> {
 /// xtask's client), disk scenarios (no virtio-blk in a Linux process) and
 /// NOT_IN_UM.
 fn um_gap(s: &Scenario) -> Option<String> {
-    if scenario_program(s).is_none() {
+    if scenario_program(s).is_none() && lx_program(s).is_none() {
         return Some("not a program's own scenario".into());
     }
     if net_marker(s.name).is_some() || host_page_scenario(s.name) {
@@ -20685,6 +20747,21 @@ fn um_gap(s: &Scenario) -> Option<String> {
     }
     if let Some((_, why)) = NOT_IN_UM.iter().find(|(n, _)| *n == s.name) {
         return Some(why.to_string());
+    }
+    if lx_program(s).is_some() {
+        if let Some(base) = twin_base(s.name) {
+            return Some(format!(
+                "the aarch64 kernel's run of {base}'s program (gala-um runs x86-64 Linux \
+                 programs: {base})"
+            ));
+        }
+        if LX_FORKS.contains(&s.name) {
+            return Some(
+                "a Linux program that forks (gala-um runs one process: its fork fails with \
+                 EAGAIN; ROADMAP U4)"
+                    .into(),
+            );
+        }
     }
     um_unapplied_flag(s)
         .map(|flag| format!("kernel flag {flag} (gala-um does not apply it, UM_FLAGS)"))
@@ -20773,14 +20850,21 @@ fn um_test(release: bool, filter: Option<&str>) -> Result {
         }
         let missing: Vec<_> =
             s.expect.iter().filter(|e| !kernel_only(e) && !log.contains(**e)).collect();
-        if missing.is_empty() {
+        // A user/lx program: its output and exit status exactly as real
+        // Linux's (its expected.txt), as its boot test checks.
+        let transcript = lx_transcript(s, &log);
+        if missing.is_empty() && transcript.is_ok() {
             eprintln!(
                 "xtask: um test {:<20} ok  ({:.1} ms)",
                 s.name,
                 started.elapsed().as_secs_f64() * 1e3
             );
         } else {
-            eprintln!("xtask: um test {:<20} FAILED, missing {missing:?}; output:\n{log}", s.name);
+            let why = transcript.err().map_or(String::new(), |e| format!("; {e}"));
+            eprintln!(
+                "xtask: um test {:<20} FAILED, missing {missing:?}{why}; output:\n{log}",
+                s.name
+            );
             failed.push(s.name);
         }
     }
@@ -20791,12 +20875,23 @@ fn um_test(release: bool, filter: Option<&str>) -> Result {
     );
     // What it left out, each with its reason (um_gap), so that a program
     // missing here is explained rather than silently absent.
-    for s in scenarios().iter().filter(|s| scenario_program(s).is_some()) {
+    for s in scenarios().iter().filter(|s| scenario_program(s).is_some() || lx_program(s).is_some())
+    {
         if let Some(why) = um_gap(s) {
             eprintln!("xtask: um-test: not run: {:<20} {why}", s.name);
         }
     }
     if failed.is_empty() { Ok(()) } else { Err(format!("um tests failed: {failed:?}")) }
+}
+
+/// A Linux program's transcript in gala-um's log checked against its
+/// expected.txt (`lx_expect::check_boot`, as its boot test); Ok for any
+/// other scenario.
+fn lx_transcript(s: &Scenario, log: &str) -> Result {
+    if lx_program(s).is_none() {
+        return Ok(());
+    }
+    lx_expect::check_boot(s.name, twin_base(s.name), s.cmdline, log)
 }
 
 /// The programs `cargo xtask test` runs in gala-um with their code run
@@ -20946,6 +21041,48 @@ const INTERP_PROGRAMS: &[&str] = &[
     "wofutil_test",
     "writeback_test",
     "xmllite_test",
+    // Linux programs (user/lx; GALA_UM "Linux programs"): all that gala-um
+    // runs but lx_dyn and lx_dyn_pie, whose glibc finds no ISA level in
+    // the interpreter's CPUID profile (its vendor is not one glibc knows;
+    // ROADMAP WA).
+    "lx_hello",
+    "lx_hello_pie",
+    "lx_write_exit",
+    "lx_write_exit_pie",
+    "lx_brk",
+    "lx_brk_pie",
+    "lx_arch_prctl",
+    "lx_arch_prctl_pie",
+    "lx_auxv",
+    "lx_auxv_pie",
+    "lx_fileio",
+    "lx_fileio_pie",
+    "lx_procfs",
+    "lx_procfs_pie",
+    "lx_inotify",
+    "lx_inotify_pie",
+    "lx_fsid",
+    "lx_fsid_pie",
+    "lx_fdbits",
+    "lx_fdbits_pie",
+    "lx_timerfd",
+    "lx_timerfd_pie",
+    "lx_caps",
+    "lx_caps_pie",
+    "lx_fdioctl",
+    "lx_fdioctl_pie",
+    "lx_sysinfo",
+    "lx_sysinfo_pie",
+    "lx_statfs",
+    "lx_statfs_pie",
+    "lx_epoll",
+    "lx_epoll_pie",
+    "lx_fs",
+    "lx_fs_pie",
+    "lx_id",
+    "lx_id_pie",
+    "lx_run",
+    "lx_run_pie",
 ];
 
 /// Seconds an interpreted program may run: interpreting costs about two
@@ -20964,11 +21101,11 @@ const INTERP_DUMP_SECS: u32 = 10;
 /// The line an interpreted run ends with (`arch::x64_interp::report`): at
 /// the program's end, or, for a scenario its state dump ends, at the dump
 /// (gala-um's `report_interp_at_dump`), since such a program never ends.
-fn interp_marker(program: &str, at_dump: bool) -> String {
+fn interp_marker(image: &str, at_dump: bool) -> String {
     if at_dump {
-        format!("x64emu: {program}.exe (at a state dump): ")
+        format!("x64emu: {image} (at a state dump): ")
     } else {
-        format!("x64emu: {program}.exe: ")
+        format!("x64emu: {image}: ")
     }
 }
 
@@ -20980,7 +21117,7 @@ fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
     let um = build_um(release)?;
     let selected: Vec<&Scenario> = scenarios()
         .iter()
-        .filter(|s| runs_in_um(s) && scenario_program(s).is_some())
+        .filter(|s| runs_in_um(s) && um_image_name(s).is_some())
         .filter(|s| match filter {
             // With no filter this mode runs its ratchet, not everything.
             None => INTERP_PROGRAMS.contains(&s.name),
@@ -21011,14 +21148,16 @@ fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
                  dump, SIGKILL {UM_DUMP_SECS}s later)\n"
             );
         }
-        let marker = interp_marker(scenario_program(s).unwrap_or(s.name), at_dump);
+        let image = um_image_name(s).unwrap_or_else(|| s.name.to_string());
+        let marker = interp_marker(&image, at_dump);
         let mut missing: Vec<&str> =
             s.expect.iter().copied().filter(|e| !kernel_only(e) && !log.contains(*e)).collect();
         if !log.contains(&marker) {
             missing.push(&marker);
         }
+        let transcript = lx_transcript(s, &log);
         let report = log.lines().find(|l| l.contains(&marker)).unwrap_or("").trim().to_string();
-        if missing.is_empty() {
+        if missing.is_empty() && transcript.is_ok() {
             eprintln!(
                 "xtask: um test --interp {:<20} ok  ({:.1} ms) {}",
                 s.name,
@@ -21027,8 +21166,9 @@ fn um_interp_test(release: bool, filter: Option<&str>) -> Result {
             );
         } else {
             let cmd = um_command(&um, s, &["--interp".into()])?;
+            let why = transcript.err().map_or(String::new(), |e| format!("; {e}"));
             eprintln!(
-                "xtask: um test --interp {:<20} FAILED, missing {missing:?}; repeat with: {}\n\
+                "xtask: um test --interp {:<20} FAILED, missing {missing:?}{why}; repeat with: {}\n\
                  output:\n{log}",
                 s.name,
                 shell_line(&cmd)
@@ -21216,12 +21356,15 @@ fn run_with_deadline(cmd: &mut Command, deadline: Duration, grace: Duration) -> 
 /// its deadline is `run_with_deadline`'s, not timeout(1)'s.
 fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
     let name = s.name;
-    let program = scenario_program(s).ok_or(format!("{name}: not a program scenario"))?;
     // Never a run without part of its setup (a server `start=` starts, a
     // token `as=` gives): it would fail in a way that says nothing.
     if let Some(flag) = um_unapplied_flag(s) {
         return Err(format!("{name}: gala-um does not apply kernel flag {flag} (UM_FLAGS)"));
     }
+    if let Some(path) = lx_program(s) {
+        return um_linux_command(um, s, path, options);
+    }
+    let program = scenario_program(s).ok_or(format!("{name}: not a program scenario"))?;
     // The scenario's `args=` (percent-encoded), as one command-line string.
     let args = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("args=")).unwrap_or("");
     // As many processors as the QEMU boot tests (-smp 2). A hung program
@@ -21247,6 +21390,46 @@ fn um_command(um: &Path, s: &Scenario, options: &[String]) -> Result<Command> {
         cmd.arg(format!("--module={dir}/{file_name}={}", host.display()));
     }
     cmd.arg(root().join("user/bin").join(format!("{program}.exe"))).arg(percent_decode(args));
+    Ok(cmd)
+}
+
+/// `um_command` for a Linux program's scenario (`lxrun=<path>`): the
+/// program from its boot module's host file, placed where `lxrun=` finds
+/// it (`--dir=`), its `lxargs=` and `lxenv=` as um's `--lxargs=` and
+/// `--lxenv=` (the same encoding), its other boot modules as
+/// `--module=`.
+fn um_linux_command(um: &Path, s: &Scenario, path: &str, options: &[String]) -> Result<Command> {
+    let name = s.name;
+    let (directory, binary) = path
+        .trim_start_matches('/')
+        .rsplit_once('/')
+        .ok_or(format!("{name}: lxrun={path} is not in a directory"))?;
+    let modules = extra_modules(name);
+    let host = modules
+        .iter()
+        .find(|(file, dir)| *dir == directory && file.rsplit('/').next() == Some(binary))
+        .map(|(file, _)| root().join(file))
+        .ok_or(format!("{name}: no boot module is {path}"))?;
+    let mut cmd = Command::new(um);
+    cmd.arg("--cpus=2").args(options).arg(format!("--dir={directory}"));
+    for key in ["lxargs", "lxenv"] {
+        let prefix = format!("{key}=");
+        if let Some(words) = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix(&prefix)) {
+            cmd.arg(format!("--{key}={words}"));
+        }
+    }
+    for (file, dir) in modules {
+        if root().join(file) == host && dir == directory {
+            continue;
+        }
+        // Prebuilt libraries (glibc's), fetched and checked on first use.
+        if file.starts_with("target/prebuilt/") {
+            fetch_prebuilt(file.trim_end_matches('/'))?;
+        }
+        let file_name = file.rsplit('/').next().unwrap_or(file);
+        cmd.arg(format!("--module={dir}/{file_name}={}", root().join(file).display()));
+    }
+    cmd.arg(host);
     Ok(cmd)
 }
 
@@ -21654,7 +21837,9 @@ fn sim_test(
         .collect::<Result<_>>()?;
     if all {
         // Every gala-um program (traces need not differ across seeds).
-        let more = scenarios().iter().filter(|s| runs_in_um(s));
+        // Linux programs are not simulated yet (ROADMAP LX "Linux in
+        // gala-um").
+        let more = scenarios().iter().filter(|s| runs_in_um(s) && scenario_program(s).is_some());
         let more: Vec<_> =
             more.filter(|s| !programs.iter().any(|(p, _)| p.name == s.name)).collect();
         programs.extend(more.into_iter().map(|s| (s, false)));
@@ -21800,6 +21985,25 @@ fn scenario_program(scenario: &Scenario) -> Option<&'static str> {
     let program = scenario.cmdline.split_whitespace().find_map(|w| w.strip_prefix("run="))?;
     let program = program.strip_suffix(".exe")?;
     (program == scenario.name).then_some(program)
+}
+
+/// The Linux program a scenario runs (`lxrun=/lx/<binary>`, one
+/// program), as its path in the shared tree: a user/lx program's
+/// scenario (ROADMAP LX), which gala-um runs too (`um_command`).
+fn lx_program(scenario: &Scenario) -> Option<&'static str> {
+    let path = scenario.cmdline.split_whitespace().find_map(|w| w.strip_prefix("lxrun="))?;
+    (!path.contains(',') && path.starts_with('/')).then_some(path)
+}
+
+/// The name a program scenario's run carries in gala-um's lines (the
+/// interpreter's report, `x64emu: <name>: ...`): a Windows program's
+/// `<program>.exe`, a Linux program's binary.
+fn um_image_name(scenario: &Scenario) -> Option<String> {
+    match (scenario_program(scenario), lx_program(scenario)) {
+        (Some(program), _) => Some(format!("{program}.exe")),
+        (None, Some(path)) => path.rsplit('/').next().map(str::to_string),
+        (None, None) => None,
+    }
 }
 
 fn report_dir() -> PathBuf {
@@ -35380,6 +35584,33 @@ mod um_scenarios {
         }
         let schannel = scenarios().iter().find(|s| s.name == "schannel_test").unwrap();
         assert!(um_gap(schannel).is_some_and(|why| why.starts_with("kernel flag start=nginx.exe")));
+    }
+
+    /// A user/lx program's scenario runs in gala-um as `lxrun=` runs it:
+    /// the binary from its boot module, in its directory, with the
+    /// scenario's `lxargs=` and `lxenv=` as they are; its aarch64 twin and
+    /// the programs that fork (gala-um runs one process) are left out,
+    /// each with its reason, and every name LX_FORKS lists is a scenario.
+    #[test]
+    fn linux_programs_run_in_um_as_lxrun_runs_them() {
+        let find = |name: &str| scenarios().iter().find(|s| s.name == name).unwrap();
+        let hello = find("lx_hello");
+        assert!(runs_in_um(hello), "{:?}", um_gap(hello));
+        assert_eq!(um_image_name(hello).as_deref(), Some("hello_test"));
+        let cmd = um_command(Path::new("um"), hello, &["--interp".into()]).unwrap();
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.contains(&"--interp".to_string()) && args.contains(&"--dir=lx".to_string()));
+        assert!(
+            args.contains(&"--lxargs=./hello_test%20first%20%27%27%20%27third%20arg%27".into())
+        );
+        assert!(args.contains(&"--lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27".into()));
+        assert!(args.last().is_some_and(|a| a.ends_with("user/lx/bin/hello_test")), "{args:?}");
+        let twin = find("arm_lx_hello");
+        assert!(um_gap(twin).is_some_and(|why| why.contains("aarch64")), "{:?}", um_gap(twin));
+        assert!(um_gap(find("lx_pipe")).is_some_and(|why| why.contains("forks")));
+        for name in LX_FORKS {
+            assert!(scenarios().iter().any(|s| s.name == *name), "{name} is not a scenario");
+        }
     }
 
     /// The state dump's check that every CPU still ticks after the NMI
