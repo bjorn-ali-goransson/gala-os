@@ -8,7 +8,9 @@
 //! Windows answers them against this Nginx and its configuration:
 //!
 //! 1. GET / (sent again every 100 ms while it fails with
-//!    ERROR_WINHTTP_CANNOT_CONNECT: Nginx is starting; at most 120 s):
+//!    ERROR_WINHTTP_CANNOT_CONNECT, or ERROR_WINHTTP_CONNECTION_ERROR when
+//!    the master's listening socket closed under a connection before its
+//!    worker opened its own: Nginx is starting; at most 120 s):
 //!    status 200, `Content-Type: text/html`, a `Server` header starting
 //!    `nginx/`, Content-Length as a number equal to the body's length, the
 //!    body holding `<title>Welcome to nginx!</title>`.
@@ -86,6 +88,7 @@ unsafe extern "system" {
 }
 
 const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
+const ERROR_WINHTTP_CONNECTION_ERROR: u32 = 12030;
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
 const QUERY_CONTENT_LENGTH: u32 = 5;
 const QUERY_CONTENT_TYPE: u32 = 1;
@@ -347,25 +350,45 @@ fn run() -> Result<(), u32> {
     let mut buf = [0u8; 4096];
     let mut text = [0u8; 64];
 
-    // 1. GET /, while Nginx starts.
-    let mut tries = 1u64;
+    // 1. GET /, while Nginx starts. Nginx counts as up once a response
+    // arrives, not once a connection is accepted: on Windows the master
+    // opens its listening sockets while it reads the configuration and
+    // closes them just before it starts its worker, which opens its own
+    // (os/win32/ngx_process_cycle.c). A connection accepted in that gap is
+    // reset, ERROR_WINHTTP_CONNECTION_ERROR, as on Windows.
+    let (mut tries, mut refused, mut reset) = (1u64, 0u64, 0u64);
     let r = loop {
-        match send(connect, b"GET", b"/") {
-            Ok(r) => break r,
-            Err(ERROR_WINHTTP_CANNOT_CONNECT) if tries < 1200 => {
-                tries += 1;
-                // SAFETY: a plain wait.
-                unsafe { Sleep(100) };
+        let e = match send(connect, b"GET", b"/") {
+            // SAFETY: our request.
+            Ok(r) if unsafe { WinHttpReceiveResponse(r, 0) } != 0 => break r,
+            Ok(r) => {
+                // SAFETY: a plain call.
+                let e = unsafe { GetLastError() };
+                // SAFETY: ours.
+                unsafe { WinHttpCloseHandle(r) };
+                e
             }
-            Err(e) => {
-                c.eq(e.into(), 0)?;
-            }
-        }
+            Err(e) => e,
+        };
+        match e {
+            ERROR_WINHTTP_CANNOT_CONNECT if tries < 1200 => refused += 1,
+            ERROR_WINHTTP_CONNECTION_ERROR if tries < 1200 => reset += 1,
+            e => c.eq(e.into(), 0)?,
+        };
+        tries += 1;
+        // SAFETY: a plain wait.
+        unsafe { Sleep(100) };
     };
-    Line::new().s(NAME.as_bytes()).s(b": Nginx answered at try ").dec(tries).s(b"\r\n").print();
-    // SAFETY: our request.
-    let got = unsafe { WinHttpReceiveResponse(r, 0) };
-    c.ok(got != 0, u64::from(unsafe { GetLastError() }))?;
+    Line::new()
+        .s(NAME.as_bytes())
+        .s(b": Nginx answered at try ")
+        .dec(tries)
+        .s(b" (")
+        .dec(refused)
+        .s(b" refused, ")
+        .dec(reset)
+        .s(b" reset while it started its worker)\r\n")
+        .print();
     let code = status(&mut c, r)?;
     c.eq(code.into(), 200)?;
     let n = header(&mut c, r, QUERY_CONTENT_TYPE, &mut text)?;
