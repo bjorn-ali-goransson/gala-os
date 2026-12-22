@@ -497,7 +497,9 @@ impl UserMemory for Um {
         memory::UserSpace::frame_with(data)
     }
     fn free_frame(frame: Frame) {
-        let _ = crate::mm::free_frame(frame);
+        // A section's page, which views mapped: an interpreted thread may
+        // still be inside an access to it (`mm::reach`).
+        crate::mm::reach::free_user_frame(frame);
     }
     fn frame_of_heap_page(addr: usize) -> Frame {
         match memory::frame_of_heap_page(addr) {

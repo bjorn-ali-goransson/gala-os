@@ -209,7 +209,9 @@ impl<M: Mirror> SoftSpace<M> {
             Some(old) => {
                 self.page_changed(page);
                 if !old.borrowed {
-                    let _ = mm::free_frame(old.frame);
+                    // An interpreted thread may be inside an access to it
+                    // (`mm::reach`).
+                    mm::reach::free_user_frame(old.frame);
                 }
             }
             // A page where there was none (demand paging): code cut off
@@ -266,7 +268,7 @@ impl<M: Mirror> SoftSpace<M> {
                 M::remove(page);
                 self.page_changed(page);
                 if !old.borrowed {
-                    let _ = mm::free_frame(old.frame);
+                    mm::reach::free_user_frame(old.frame);
                 }
                 true
             }
