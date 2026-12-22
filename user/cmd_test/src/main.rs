@@ -38,6 +38,10 @@
 //!   that matches nothing `File Not Found`.
 //! - `prompt` with the `$` codes `$P$G$_$Q$S$L$B$A$F$C$$`.
 //! - `cmd /k echo kk`: no banner, the command, then the prompt.
+//! - Pipelines: `echo piped | prog cat` (the space before `|` is echo's
+//!   text), `prog print | prog cat`, three stages, `%ERRORLEVEL%` the
+//!   last stage's exit code, `type a.txt | prog cat > f` (a stage's own
+//!   redirection).
 //!
 //! The child modes of this program: `child N` (exit N), `print` ("hello"
 //! on stdout), `cat` (stdin to stdout), `both` ("out" on stdout, "err" on
@@ -619,8 +623,40 @@ fn prompt_tests(c: &Checks, me: &[u16], tmp: &[u16]) -> Result<(), u32> {
     c.ok(o.starts_with(b"kk\r\n"), o.len() as u64)?;
     c.ok(has(o, &B::new().s("kk\r\n\r\n").w(dir).s(">exit 7")), 0)?;
 
+    // Pipelines: an internal command's output (the space before `|` is
+    // echo's: "piped "), a program's, three stages, the last stage's exit
+    // code in %ERRORLEVEL%, and a stage's own redirection.
+    let script = B::new()
+        .s("echo piped | \"")
+        .w(me)
+        .s("\" cat\r\n\"")
+        .w(me)
+        .s("\" print | \"")
+        .w(me)
+        .s("\" cat\r\necho three| \"")
+        .w(me)
+        .s("\" cat | \"")
+        .w(me)
+        .s("\" cat\r\n\"")
+        .w(me)
+        .s("\" child 0 | \"")
+        .w(me)
+        .s("\" child 6\r\necho [%ERRORLEVEL%]\r\ntype a.txt | \"")
+        .w(me)
+        .s("\" cat > piped.txt\r\ntype piped.txt\r\nexit\r\n");
+    let code = run_prompt("cmd.exe", &script, dir, tmp, &mut out);
+    let o = out.get();
+    c.context(o);
+    c.eq(code.into(), 0)?;
+    c.ok(has(o, &B::new().s("\r\npiped \r\n\r\n")), o.len() as u64)?;
+    c.ok(has(o, &B::new().s(" cat\r\nhello\r\n")), 0)?;
+    c.ok(has(o, &B::new().s(" cat\r\nthree\r\n\r\n")), 0)?;
+    c.ok(has(o, &B::new().s("\r\n[6]\r\n")), 0)?;
+    c.ok(has(o, &B::new().s(">type piped.txt\r\ntext\r\n")), 0)?;
+
     // SAFETY: our paths.
     unsafe {
+        DeleteFileW(W::new().w(dir).s("\\piped.txt").ptr());
         DeleteFileW(W::new().w(dir).s("\\a.txt").ptr());
         RemoveDirectoryW(W::new().w(dir).s("\\sub").ptr());
         RemoveDirectoryW(W::new().w(dir).ptr());

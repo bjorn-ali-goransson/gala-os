@@ -40,7 +40,13 @@
 //!   recognized as an internal or external command," / "operable program
 //!   or batch file." on stderr, `%ERRORLEVEL%` 9009, and `/c`'s exit code
 //!   1 (Windows 11 25H2 measured).
-//! - Not yet: `|`, `( )`, batch files, `if`/`for`/`goto`/`call`, `set /a`
+//! - Pipelines, `a | b | c`: the stages run at once, each one's standard
+//!   output a pipe into the next one's standard input (a stage's own
+//!   redirections over those); a program runs as itself, an internal
+//!   command in a child `cmd.exe /S /D /c" <stage>"` (as Windows' cmd:
+//!   `echo hi | wc -c` counts "hi ", the space before `|` included, and
+//!   CR LF); `%ERRORLEVEL%` is the last stage's exit code.
+//! - Not yet: `( )`, batch files, `if`/`for`/`goto`/`call`, `set /a`
 //!   and `/p`, the file commands (`copy`, `del`, `md`, ...), several of
 //!   `dir`'s switches. Each says so on stderr, is reported to the
 //!   missing-features ledger (`cmd.exe!...`), fails (`%ERRORLEVEL%` 1),
@@ -109,6 +115,14 @@ unsafe extern "system" {
     fn GetFullPathNameW(name: *const u16, size: u32, buf: *mut u16, file: *mut *mut u16) -> u32;
     fn SetFilePointerEx(h: Handle, distance: i64, new: *mut i64, method: u32) -> Bool;
     fn GetCurrentProcess() -> Handle;
+    fn GetModuleFileNameW(module: Handle, name: *mut u16, size: u32) -> u32;
+    fn CreatePipe(
+        read: *mut Handle,
+        write: *mut Handle,
+        sa: *const SecurityAttributes,
+        size: u32,
+    ) -> Bool;
+    fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> Bool;
     fn FindFirstFileW(pattern: *const u16, data: *mut FindData) -> Handle;
     fn FindNextFileW(h: Handle, data: *mut FindData) -> Bool;
     fn FindClose(h: Handle) -> Bool;
@@ -240,6 +254,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x2000;
 const DUPLICATE_SAME_ACCESS: u32 = 2;
+const HANDLE_FLAG_INHERIT: u32 = 1;
 const ENABLE_LINE_INPUT: u32 = 0x2;
 const ENABLE_ECHO_INPUT: u32 = 0x4;
 const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
@@ -795,10 +810,13 @@ enum Join {
     IfOk,
     /// After `||`: run if it failed.
     IfFailed,
+    /// After `|`: the next stage of a pipeline (its standard input the
+    /// standard output of the one before, both running at once).
+    Pipe,
 }
 
 /// The commands of a line: `&`, `&&`, `||` outside quotes and not after
-/// `^` (nor the `&` of `>&`); a `|` alone is a pipeline (not yet).
+/// `^` (nor the `&` of `>&`); a `|` alone joins a pipeline's stages.
 fn split(line: &[u16], out: &mut [(usize, usize, Join); MAX_COMMANDS]) -> Result<usize, Outcome> {
     let (amp, bar) = (u16::from(b'&'), u16::from(b'|'));
     let mut count = 0;
@@ -819,9 +837,6 @@ fn split(line: &[u16], out: &mut [(usize, usize, Join); MAX_COMMANDS]) -> Result
                 && (line[i - 1] == u16::from(b'>') || line[i - 1] == u16::from(b'<'));
             if !redirect {
                 let double = line.get(i + 1) == Some(&c);
-                if c == bar && !double {
-                    return Err(unsupported(b"pipelines (|)"));
-                }
                 if count == MAX_COMMANDS {
                     return Err(unsupported(b"more than 64 commands on a line"));
                 }
@@ -830,7 +845,8 @@ fn split(line: &[u16], out: &mut [(usize, usize, Join); MAX_COMMANDS]) -> Result
                 join = match (c == amp, double) {
                     (true, false) => Join::Always,
                     (true, true) => Join::IfOk,
-                    _ => Join::IfFailed,
+                    (false, true) => Join::IfFailed,
+                    (false, false) => Join::Pipe,
                 };
                 i += if double { 2 } else { 1 };
                 start = i;
@@ -1155,12 +1171,16 @@ fn open_redirect(name: &[u16], input: bool, append: bool) -> Option<Handle> {
     Some(h)
 }
 
-/// The three standard handles the command gets, after its redirections
-/// (inheritable copies where they change), and which of them cmd opened
-/// (closed after the command); None if a file cannot be opened (reported
-/// on stderr).
-fn standard_handles(c: &Command, names: &Text) -> Option<([Handle; 3], [bool; 3])> {
-    let mut std = [stdin(), stdout(), stderr()];
+/// The three standard handles the command gets, `base` (cmd's own, or a
+/// pipeline stage's) after its redirections (inheritable copies where
+/// they change), and which of them cmd opened (closed after the
+/// command); None if a file cannot be opened (reported on stderr).
+fn standard_handles(
+    c: &Command,
+    names: &Text,
+    base: [Handle; 3],
+) -> Option<([Handle; 3], [bool; 3])> {
+    let mut std = base;
     let mut opened = [false; 3];
     // Files first, then handle copies (2>&1 after > file).
     for &(handle, target) in &c.redirects {
@@ -1212,6 +1232,72 @@ const NOT_YET: &[&str] = &[
     "date", "time", "vol", "verify", "assoc", "ftype", "mklink", "color", "break", "dpath",
 ];
 
+/// A command of a line as it runs: leading whitespace and `@` (not
+/// echoed, which only a batch file or an echoed input line shows) off.
+fn command_text(text: &[u16]) -> &[u16] {
+    let text = trim_start(text);
+    &text[text.iter().position(|&c| c != u16::from(b'@')).unwrap_or(text.len())..]
+}
+
+/// "'name' is not recognized ..." on `err`.
+fn not_found(err: Handle, word: &[u16]) {
+    write_ascii(err, b"'");
+    write_text(err, word);
+    write_ascii(err, b"' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n");
+}
+
+/// Whether `word` names one of cmd's internal commands (those `execute`
+/// runs itself, and NOT_YET's): what a pipeline runs in a child cmd.
+fn is_internal(word: &[u16]) -> bool {
+    const INTERNAL: &[&str] = &[
+        "echo", "echo.", "rem", "exit", "cd", "chdir", "set", "prompt", "ver", "cls", "title",
+        "pause", "type", "dir",
+    ];
+    let cd_form = |name: &str| {
+        word.len() > name.len()
+            && same_ascii(&word[..name.len()], name)
+            && (word[name.len()] == u16::from(b'.') || word[name.len()] == u16::from(b'\\'))
+    };
+    INTERNAL.iter().chain(NOT_YET).any(|n| same_ascii(word, n))
+        || cd_form("cd")
+        || cd_form("chdir")
+        || word.first() == Some(&u16::from(b':'))
+        || (word.len() == 2 && word[1] == u16::from(b':'))
+}
+
+/// Starts `program` with command line `line` and standard handles `std`
+/// (inherited); its process handle, None if it did not start.
+fn start(program: &mut Text, line: &mut Text, std: &[Handle; 3]) -> Option<Handle> {
+    let mut startup = [0u8; 104];
+    startup[0] = 104;
+    startup[60..64].copy_from_slice(&STARTF_USESTDHANDLES.to_le_bytes());
+    for (k, h) in std.iter().enumerate() {
+        startup[80 + 8 * k..88 + 8 * k].copy_from_slice(&(*h as u64).to_le_bytes());
+    }
+    let mut info = [0usize; 3];
+    let null = core::ptr::null_mut();
+    // SAFETY: NUL-terminated strings; our structures.
+    unsafe {
+        if CreateProcessW(
+            program.ptr(),
+            line.ptr(),
+            null,
+            null,
+            1,
+            0,
+            null,
+            core::ptr::null(),
+            startup.as_ptr(),
+            &mut info,
+        ) == 0
+        {
+            return None;
+        }
+        CloseHandle(info[1] as Handle);
+    }
+    Some(info[0] as Handle)
+}
+
 impl Shell {
     fn new(prompt: bool) -> Shell {
         Shell { errorlevel: 0, echo: true, prompt, not_found: false, input: Input::new() }
@@ -1230,20 +1316,32 @@ impl Shell {
             }
         };
         let mut last_ok = true;
-        for &(start, end, join) in &commands[..count] {
+        let mut k = 0;
+        while k < count {
+            let (start, end, join) = commands[k];
+            // A pipeline: this command and the stages `|` joins to it.
+            let stages =
+                1 + commands[k + 1..count].iter().take_while(|c| c.2 == Join::Pipe).count();
+            k += stages;
             let run = match join {
-                Join::Always => true,
+                Join::Always | Join::Pipe => true,
                 Join::IfOk => last_ok,
                 Join::IfFailed => !last_ok,
             };
             if !run {
                 continue;
             }
-            let text = trim_start(&expanded.as_slice()[start..end]);
-            // `@`: not echoed (which only a batch file or an echoed
-            // input line shows).
-            let text =
-                &text[text.iter().position(|&c| c != u16::from(b'@')).unwrap_or(text.len())..];
+            if stages > 1 {
+                let mut texts: [&[u16]; MAX_COMMANDS] = [&[]; MAX_COMMANDS];
+                for (t, &(s, e, _)) in texts.iter_mut().zip(&commands[k - stages..k]) {
+                    *t = command_text(&expanded.as_slice()[s..e]);
+                }
+                let outcome = self.run_pipeline(&texts[..stages]);
+                self.record(outcome);
+                last_ok = outcome.ok;
+                continue;
+            }
+            let text = command_text(&expanded.as_slice()[start..end]);
             if text.iter().all(|&c| is_space(c)) {
                 continue;
             }
@@ -1252,6 +1350,121 @@ impl Shell {
             last_ok = outcome.ok;
         }
         Ok(())
+    }
+
+    /// A pipeline (`a | b | c`): every stage started at once, each one's
+    /// standard output a pipe that is the next one's standard input (a
+    /// stage's own redirections over those), then all waited for; its
+    /// result is the last stage's exit code. A program runs as itself; an
+    /// internal command (`echo`, `dir`, `type`, ...) in a child cmd,
+    /// `cmd.exe /S /D /c" <stage>"`, as Windows' cmd runs one (so `echo
+    /// hi | wc -c` counts "hi " and CR LF: the space before `|` is the
+    /// stage's). A stage cmd cannot find says so and gets no process; the
+    /// stage after it reads the end of its input at once.
+    fn run_pipeline(&mut self, stages: &[&[u16]]) -> Outcome {
+        let null = core::ptr::null_mut();
+        let mut processes: [Handle; MAX_COMMANDS] = [null; MAX_COMMANDS];
+        let mut last = failed(1);
+        // The read end of the pipe the stage before wrote to.
+        let mut input: Handle = null;
+        for (i, &stage) in stages.iter().enumerate() {
+            let (mut read, mut write) = (null, null);
+            if i + 1 < stages.len() {
+                // Not inheritable: only the stage it is for gets an end.
+                let sa = SecurityAttributes { length: 24, descriptor: null, inherit: 0 };
+                // SAFETY: our handles and attributes.
+                if unsafe { CreatePipe(&mut read, &mut write, &sa, 0) } == 0 {
+                    write_ascii(stderr(), b"The pipe could not be created.\r\n");
+                    read = null;
+                    write = null;
+                }
+            }
+            let base = [
+                if input.is_null() { stdin() } else { input },
+                if write.is_null() { stdout() } else { write },
+                stderr(),
+            ];
+            for h in [input, write].into_iter().filter(|h| !h.is_null()) {
+                // SAFETY: our pipe's handle.
+                unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+            }
+            let (process, outcome) = self.start_stage(stage, base);
+            processes[i] = process;
+            last = outcome;
+            // cmd keeps no end a stage has: the reader sees the end of
+            // its input when the writer ends.
+            for h in [input, write].into_iter().filter(|h| !h.is_null()) {
+                // SAFETY: our pipe's handle, now the stage's.
+                unsafe { CloseHandle(h) };
+            }
+            input = read;
+        }
+        for p in processes[..stages.len()].iter().filter(|p| !p.is_null()) {
+            let mut code = 0;
+            // SAFETY: a process cmd started.
+            unsafe {
+                WaitForSingleObject(*p, u32::MAX);
+                GetExitCodeProcess(*p, &mut code);
+                CloseHandle(*p);
+            }
+            if core::ptr::eq(*p, processes[stages.len() - 1]) {
+                last = Outcome { level: Some(code), ok: code == 0 };
+            }
+        }
+        last
+    }
+
+    /// Starts one stage of a pipeline with standard handles `base`: its
+    /// process (null when none started) and, when none did, why.
+    fn start_stage(&mut self, stage: &[u16], base: [Handle; 3]) -> (Handle, Outcome) {
+        let null = core::ptr::null_mut();
+        let (word, _) = first_word(stage);
+        if is_internal(word) {
+            // `cmd.exe /S /D /c" <stage>"`, its redirections its own.
+            let mut me = Text::new();
+            // SAFETY: our buffer.
+            let n = unsafe { GetModuleFileNameW(null, me.b.as_mut_ptr(), MAX as u32) } as usize;
+            me.n = n.min(MAX - 1);
+            let mut line = Text::new();
+            line.push(u16::from(b'"'));
+            line.push_all(me.as_slice());
+            line.push_str("\" /S /D /c\" ");
+            line.push_all(stage);
+            line.push(u16::from(b'"'));
+            return match start(&mut me, &mut line, &base) {
+                Some(p) => (p, DONE),
+                None => {
+                    write_ascii(stderr(), b"The system cannot execute the specified program.\r\n");
+                    (null, failed(1))
+                }
+            };
+        }
+        let mut names = Text::new();
+        let mut c = match parse(stage, &mut names) {
+            Ok(c) => c,
+            Err(o) => return (null, o),
+        };
+        let Some((std, opened)) = standard_handles(&c, &names, base) else {
+            return (null, failed(1));
+        };
+        let (word, _) = first_word(c.text.as_slice());
+        let mut word_buf = Short::new();
+        word_buf.push_all(word);
+        let result = match resolve(word_buf.as_slice()) {
+            None => {
+                not_found(std[2], word_buf.as_slice());
+                (null, failed(NOT_FOUND_LEVEL))
+            }
+            Some(mut program) => match start(&mut program, &mut c.text, &std) {
+                Some(p) => (p, DONE),
+                None => {
+                    write_ascii(std[2], b"The system cannot execute the specified program.\r\n");
+                    (null, failed(1))
+                }
+            },
+        };
+        close_opened(&std, &opened);
+        result
     }
 
     fn record(&mut self, o: Outcome) {
@@ -1275,7 +1488,10 @@ impl Shell {
         if c.text.as_slice().iter().all(|&ch| is_space(ch)) {
             return Ok(DONE);
         }
-        let Some((std, opened)) = standard_handles(&c, &names) else { return Ok(failed(1)) };
+        let Some((std, opened)) = standard_handles(&c, &names, [stdin(), stdout(), stderr()])
+        else {
+            return Ok(failed(1));
+        };
         let result = self.execute(&mut c, &std);
         close_opened(&std, &opened);
         if let Ok(o) = result
@@ -1514,9 +1730,7 @@ impl Shell {
     /// for.
     fn program(&mut self, c: &mut Command, word: &[u16], std: &[Handle; 3]) -> Outcome {
         let Some(mut program) = resolve(word) else {
-            write_ascii(std[2], b"'");
-            write_text(std[2], word);
-            write_ascii(std[2], b"' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n");
+            not_found(std[2], word);
             return failed(NOT_FOUND_LEVEL);
         };
         let ext_at = program.as_slice().iter().rposition(|&ch| ch == u16::from(b'.')).unwrap_or(0);
@@ -1526,45 +1740,24 @@ impl Shell {
             return unsupported(b"batch files");
         }
         let gui = self.prompt && is_gui(&mut program);
-        let mut startup = [0u8; 104];
-        startup[0] = 104;
-        startup[60..64].copy_from_slice(&STARTF_USESTDHANDLES.to_le_bytes());
-        for (k, h) in std.iter().enumerate() {
-            startup[80 + 8 * k..88 + 8 * k].copy_from_slice(&(*h as u64).to_le_bytes());
-        }
-        let mut info = [0usize; 3];
-        let null = core::ptr::null_mut();
-        // SAFETY: NUL-terminated strings; our structures.
+        let Some(process) = start(&mut program, &mut c.text, std) else {
+            write_ascii(std[2], b"The system cannot execute the specified program.\r\n");
+            return failed(1);
+        };
+        // At the prompt a GUI program runs on its own.
+        let mut code = 0;
+        // SAFETY: the process cmd started.
         unsafe {
-            if CreateProcessW(
-                program.ptr(),
-                c.text.ptr(),
-                null,
-                null,
-                1,
-                0,
-                null,
-                core::ptr::null(),
-                startup.as_ptr(),
-                &mut info,
-            ) == 0
-            {
-                write_ascii(std[2], b"The system cannot execute the specified program.\r\n");
-                return failed(1);
-            }
-            // At the prompt a GUI program runs on its own.
-            let mut code = 0;
             if !gui {
-                WaitForSingleObject(info[0] as Handle, u32::MAX);
-                GetExitCodeProcess(info[0] as Handle, &mut code);
+                WaitForSingleObject(process, u32::MAX);
+                GetExitCodeProcess(process, &mut code);
             }
-            CloseHandle(info[0] as Handle);
-            CloseHandle(info[1] as Handle);
-            if gui {
-                return DONE;
-            }
-            Outcome { level: Some(code), ok: code == 0 }
+            CloseHandle(process);
         }
+        if gui {
+            return DONE;
+        }
+        Outcome { level: Some(code), ok: code == 0 }
     }
 
     /// The prompt, from `%PROMPT%` (`$P$G` without one), its `$` codes

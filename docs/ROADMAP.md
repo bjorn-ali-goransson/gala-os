@@ -1476,11 +1476,11 @@ console later.
    profile; a test-only flag skips it for scenarios.
 5. gala's cmd.exe as the shell. Its interactive prompt is there
    (`PROMPT`, lines through the console's cooked mode or from a pipe,
-   `cd`, `dir`, `set`, `type`, `&`/`&&`/`||`, programs and
+   `cd`, `dir`, `set`, `type`, `&`/`&&`/`||`, pipelines, programs and
    `%ERRORLEVEL%`: ARCHITECTURE "Other DLLs and programs", scenarios
    `cmd_prompt`, `wasm_cmd`, `cmd_test`). What a shell still needs,
    each in the ledger as `cmd.exe!...` when used: batch files with
-   `if`, `for`, `goto`, `call`, `setlocal`; pipelines and `( )` blocks;
+   `if`, `for`, `goto`, `call`, `setlocal`; `( )` blocks;
    `copy`, `del`, `md`, `rd`, `ren`, `move`, `pushd`/`popd`, `start`,
    `set /a` and `/p`; line editing beyond Backspace (arrows, history:
    the cooked read in `nt::conhost`) and Ctrl+C dropping a typed line.

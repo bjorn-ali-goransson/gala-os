@@ -11007,6 +11007,18 @@ of their own, clients of it) is the yardstick.
     written: the spaces before it end the program's command line and
     `echo x > f` writes "x " (as Windows' cmd does). Handles cmd opens
     for a command are closed after it.
+  - **Pipelines** (`a | b | c`): every stage started at once, each
+    one's standard output an anonymous pipe that is the next one's
+    standard input, a stage's own redirections over those, then all
+    waited for; `%ERRORLEVEL%` is the last stage's exit code. A program
+    runs as itself, an internal command in a child `cmd.exe /S /D /c"
+    <stage>"`, as Windows' cmd runs one (`echo hi | wc -c` counts "hi
+    " and CR LF). The pipe's handles are made not inheritable and each
+    end is made inheritable only for the stage it is for and closed in
+    cmd once that stage has started, so a reader sees the end of its
+    input when its writer ends (no other stage holds a copy of the
+    write end). A stage cmd cannot find gets its message and no
+    process; the next stage reads the end of its input at once.
   - **Internal commands**: `echo` (`echo.`, on/off), `exit [/b] [n]`
     (without `n`, %ERRORLEVEL%),
     `rem`, `cd`/`chdir` (`/d`, `cd..`; each drive's own directory in the
@@ -11021,7 +11033,7 @@ of their own, clients of it) is the yardstick.
     started with the command as written and waited for (at the prompt a
     GUI program, by its PE subsystem, is not); its exit code is
     `%ERRORLEVEL%`. Not found: cmd's message and `%ERRORLEVEL%` 9009.
-  - Limits: pipelines, `( )` blocks, batch files, `if`/`for`/`goto`/
+  - Limits: `( )` blocks, batch files, `if`/`for`/`goto`/
     `call`, `set /a` and `/p`, the file commands (`copy`, `del`, `md`,
     `rd`, `ren`, `move`), `pushd`/`popd`, `start`, `dir`'s other
     switches (`/w`, `/s`, `/o`, ...) say so on stderr, are recorded
