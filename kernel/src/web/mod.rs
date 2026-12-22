@@ -268,6 +268,13 @@ impl Threads for Web {
     fn context_switches(id: ThreadId) -> u32 {
         cpus::switches(id)
     }
+    /// The time it held one of gala's processors (cpus.rs).
+    fn cpu_time_ns(id: ThreadId) -> u64 {
+        cpus::held_ns(id)
+    }
+    fn cpu_load(cpu: usize) -> Option<(u64, u64)> {
+        cpus::load(cpu)
+    }
     fn current_cpu() -> u32 {
         cpus::current_cpu()
     }

@@ -73,6 +73,11 @@ const MOVE = Symbol('gala thread move');
 // it lives.
 const LAUNCH = { tid: 0, top: 1, tls: 2, state: 3, live: 4 };
 
+// An idle processor's Worker waits for a parked thread's deadline with
+// Atomics.waitAsync until this many milliseconds before it, then blocks
+// for the rest (`idleWait`).
+const EXACT_MS = 1.5;
+
 function run(init) {
   const { module, memory, pool, poolSize, cmdline, origin, cpus, boot, poolNumber, bundle, worker, processor, runAt, jspi } = init;
   let { id, stackTop, tls, name } = init;
@@ -183,7 +188,7 @@ function run(init) {
     gala_jspi: () => (jspi ? 1 : 0),
     gala_cpu_workers: (n, run) => post({ t: 'cpus', n: n >>> 0, runAt: run >>> 0 }),
     gala_cpu_switch: processor !== undefined && jspi
-      ? new WebAssembly.Suspending(() => cpuSwitch())
+      ? new WebAssembly.Suspending((due, word, expected) => cpuSwitch(due, word, expected))
       : () => {
         throw new Error(`gala_cpu_switch on ${name}, which is no processor's Worker`);
       },
@@ -302,17 +307,79 @@ function run(init) {
 
   // The running thread gives its processor up in the middle of the
   // kernel (`gala_cpu_switch`): its stack suspends here, with its stack
-  // pointer and storage kept for its resumption, and this turn ends.
-  function cpuSwitch() {
-    const rec = { sp: exports.__stack_pointer.value, tls: exports.__tls_base.value, resume: null };
+  // pointer and storage kept for its resumption, and this turn ends. A
+  // parked thread's watch comes with it: when it is due (`due`, the
+  // page's clock in ns as gala_now_ns gives it; 0: never) and the word it
+  // waits on (`word`'s address, 0: none, while it holds `expected`). The
+  // stack resumes with 0 when its processor's word names it (it holds the
+  // processor), with 1 when this Worker, its processor free, saw its
+  // watch due (it holds none: kernel/src/web/cpus.rs `park`).
+  function cpuSwitch(due, word, expected) {
+    const rec = {
+      sp: exports.__stack_pointer.value,
+      tls: exports.__tls_base.value,
+      resume: null,
+      due: due > 0 ? due : Infinity,
+      word: (word >>> 0) >>> 2,
+      expected: expected | 0,
+      wordWait: null,
+    };
     const resumed = new Promise((r) => { rec.resume = r; });
     suspended.set(current, rec);
     endTurn({ suspended: true });
     return resumed;
   }
 
+  // The page's clock as gala_now_ns gives it (a function: the loop below
+  // starts before this point of `run` is reached).
+  function nowNs() {
+    return (performance.timeOrigin + performance.now() - origin) * 1e6;
+  }
+
+  // A suspended stack whose watch is due now (its time came, or its word
+  // no longer holds what it did), the earliest first; null if none.
+  function dueWatch() {
+    const now = nowNs();
+    let found = null;
+    for (const [tid, rec] of suspended) {
+      const ready = rec.due <= now || (rec.word !== 0 && Atomics.load(i32(), rec.word) !== rec.expected);
+      if (ready && (found === null || rec.due < found[1].due)) found = [tid, rec];
+    }
+    return found;
+  }
+
   // Waits (without blocking this Worker's event loop, which resumes its
-  // stacks) while word `index` holds `value`.
+  // stacks) while the processor's word `index` holds 0 (free), at most
+  // until the earliest watch's time or a watched word's change.
+  async function idleWait(index) {
+    let next = Infinity;
+    const words = [];
+    for (const rec of suspended.values()) {
+      next = Math.min(next, rec.due);
+      if (rec.word === 0) continue;
+      if (rec.wordWait === null) {
+        // Settled by any notify of the word: made again while it waits.
+        const r = Atomics.waitAsync(i32(), rec.word, rec.expected);
+        rec.wordWait = r.async ? r.value.then(() => { rec.wordWait = null; }) : Promise.resolve();
+      }
+      words.push(rec.wordWait);
+    }
+    const ms = next === Infinity ? Infinity : Math.max(0, (next - nowNs()) / 1e6);
+    if (words.length === 0 && ms <= EXACT_MS) {
+      // The last stretch blocks: an engine's waitAsync timeout comes late
+      // by up to a millisecond (Node's event loop timers), Atomics.wait's
+      // by tens of microseconds. Nothing else needs this Worker's event
+      // loop meanwhile: no thread runs on it, and a grant ends the wait
+      // (the processor's word changes).
+      Atomics.wait(i32(), index, 0, ms);
+      return;
+    }
+    const r = Atomics.waitAsync(i32(), index, 0, words.length ? ms : ms - EXACT_MS);
+    if (!r.async) return;
+    await (words.length ? Promise.race([r.value, ...words]) : r.value);
+  }
+
+  // Waits (as idleWait) while word `index` holds `value`.
   async function waitWhile(index, value) {
     const r = Atomics.waitAsync(i32(), index, value);
     if (r.async) await r.value;
@@ -323,10 +390,12 @@ function run(init) {
   // one turn at a time: a suspended stack of it resumed (its stack
   // pointer and storage set back first), or a fresh thread started (its
   // storage initialized), or a moved one restarted (its storage kept)
-  // once no other stack of it lives. A turn ends when the thread
-  // suspends (it gave the processor up) or its stack ends (its end, or
-  // a move: then its launch block's `live` is cleared for the Worker
-  // that restarts it).
+  // once no other stack of it lives. While the processor is free, a
+  // parked thread's stack whose watch is due is resumed (for it to claim
+  // itself and take its processor). A turn ends when the thread suspends
+  // (it gave the processor up) or its stack ends (its end, or a move:
+  // then its launch block's `live` is cleared for the Worker that
+  // restarts it).
   async function cpuLoop() {
     const start = WebAssembly.promising(exports.gala_thread_start);
     const restart = WebAssembly.promising(exports.gala_thread_resume);
@@ -334,36 +403,48 @@ function run(init) {
     if (isNode) setInterval(() => {}, 1 << 30); // keeps the Worker alive between turns
     for (;;) {
       const at = Atomics.load(i32(), word) >>> 0;
+      let turn;
       if (at === 0) {
-        await waitWhile(word, 0);
-        continue;
-      }
-      const w = at >>> 2;
-      const tid = Atomics.load(i32(), w + LAUNCH.tid) >>> 0;
-      const turn = new Promise((r) => { endTurn = r; });
-      const rec = suspended.get(tid);
-      if (rec) {
+        const due = dueWatch();
+        if (due === null) {
+          await idleWait(word);
+          continue;
+        }
+        const [tid, rec] = due;
+        turn = new Promise((r) => { endTurn = r; });
         suspended.delete(tid);
         current = tid;
         exports.__stack_pointer.value = rec.sp;
         exports.__tls_base.value = rec.tls;
-        rec.resume();
+        rec.resume(1);
       } else {
-        // A moved thread: its stack on another Worker ends first.
-        while (Atomics.load(i32(), w + LAUNCH.live) !== 0) await waitWhile(w + LAUNCH.live, 1);
-        // Its processor is still its own: only it gives it up.
-        const fresh = Atomics.load(i32(), w + LAUNCH.state) === 0;
-        Atomics.store(i32(), w + LAUNCH.live, 1);
-        current = tid;
-        exports.__stack_pointer.value = Atomics.load(i32(), w + LAUNCH.top) >>> 0;
-        const block = Atomics.load(i32(), w + LAUNCH.tls) >>> 0;
-        if (fresh) exports.__wasm_init_tls(block);
-        else exports.__tls_base.value = block;
-        // Settles when this stack ends, whichever turn that is in.
-        (fresh ? start : restart)(tid).then(
-          () => endTurn({ tid, w, error: new Error('its entry returned') }),
-          (error) => endTurn({ tid, w, error }),
-        );
+        const w = at >>> 2;
+        const tid = Atomics.load(i32(), w + LAUNCH.tid) >>> 0;
+        turn = new Promise((r) => { endTurn = r; });
+        const rec = suspended.get(tid);
+        if (rec) {
+          suspended.delete(tid);
+          current = tid;
+          exports.__stack_pointer.value = rec.sp;
+          exports.__tls_base.value = rec.tls;
+          rec.resume(0);
+        } else {
+          // A moved thread: its stack on another Worker ends first.
+          while (Atomics.load(i32(), w + LAUNCH.live) !== 0) await waitWhile(w + LAUNCH.live, 1);
+          // Its processor is still its own: only it gives it up.
+          const fresh = Atomics.load(i32(), w + LAUNCH.state) === 0;
+          Atomics.store(i32(), w + LAUNCH.live, 1);
+          current = tid;
+          exports.__stack_pointer.value = Atomics.load(i32(), w + LAUNCH.top) >>> 0;
+          const block = Atomics.load(i32(), w + LAUNCH.tls) >>> 0;
+          if (fresh) exports.__wasm_init_tls(block);
+          else exports.__tls_base.value = block;
+          // Settles when this stack ends, whichever turn that is in.
+          (fresh ? start : restart)(tid).then(
+            () => endTurn({ tid, w, error: new Error('its entry returned') }),
+            (error) => endTurn({ tid, w, error }),
+          );
+        }
       }
       const r = await turn;
       current = null;

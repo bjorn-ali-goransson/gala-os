@@ -493,15 +493,28 @@ pub fn wait() -> WakeReason {
             return WakeReason::Woken;
         }
     }
-    if cpus::multiplexed() && s.cpu.takes() {
-        return park_wait(&s);
+    let deadline = s.state.lock().unwrap_or_else(|e| e.into_inner()).deadline;
+    let reason = if cpus::multiplexed() && s.cpu.takes() {
+        park_wait(&s)
+    } else {
+        cpus::off(|| wait_on(&s))
+    };
+    if let Some(d) = deadline
+        && reason == WakeReason::TimedOut
+        && s.cpu.takes()
+        && !crate::clockctl::armed()
+    {
+        // Due when the programs' clock (the page's, not armed) reached
+        // its tick.
+        cpus::timed_wake(d.saturating_mul(1_000_000));
     }
-    cpus::off(|| wait_on(&s))
+    reason
 }
 
 /// `wait` with Workers as CPUs: the thread parks (its stack suspended, its
-/// processor given up) until a wake or its deadline (the tick thread's
-/// look), and checks again holding its processor. One that cannot park (a
+/// processor given up) until a wake or its deadline (its Worker's timer
+/// while idle, the processor's holder at each point: `cpus::due_on`), and
+/// checks again holding its processor. One that cannot park (a
 /// spin lock held) blocks its Worker and keeps its processor, as with one
 /// Worker per thread.
 fn park_wait(s: &Slot) -> WakeReason {
@@ -545,12 +558,16 @@ fn wait_on(s: &Slot) -> WakeReason {
                 if now >= d {
                     return WakeReason::TimedOut;
                 }
-                let ms = if crate::clockctl::armed() { (d - now).min(2) } else { d - now };
-                state = s
-                    .wake
-                    .wait_timeout(state, Duration::from_millis(ms))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                // Until the tick's start on the page's clock (the
+                // programs' clock when not armed), not whole milliseconds
+                // from now: those end up to one past it. Under clock
+                // control it looks again every 2 ms.
+                let wait = if crate::clockctl::armed() {
+                    Duration::from_millis((d - now).min(2))
+                } else {
+                    Duration::from_nanos(d.saturating_mul(1_000_000).saturating_sub(raw_ns()))
+                };
+                state = s.wake.wait_timeout(state, wait).unwrap_or_else(|e| e.into_inner()).0;
             }
             None => state = s.wake.wait(state).unwrap_or_else(|e| e.into_inner()),
         }
@@ -624,10 +641,18 @@ pub fn sleep_ms(ms: u64) {
         cpus::point(true);
         return;
     }
-    if cpus::multiplexed() && slot(current()).is_some_and(|s| s.cpu.takes()) {
+    let program = slot(current()).is_some_and(|s| s.cpu.takes());
+    let end = raw_ns().saturating_add(ms.saturating_mul(1_000_000));
+    sleep_until(end, program);
+    if program {
+        cpus::timed_wake(end);
+    }
+}
+
+fn sleep_until(end: u64, program: bool) {
+    if cpus::multiplexed() && program {
         // Parked until the page's clock reaches its end (the tick
         // thread's look); a wake meanwhile parks it again.
-        let end = raw_ns().saturating_add(ms.saturating_mul(1_000_000));
         while raw_ns() < end {
             let parked = cpus::park(cpus::Until::Ns(end), |t| {
                 let due = raw_ns() >= end;
@@ -644,7 +669,7 @@ pub fn sleep_ms(ms: u64) {
         }
         return;
     }
-    cpus::off(|| std::thread::sleep(Duration::from_millis(ms)))
+    cpus::off(|| std::thread::sleep(Duration::from_nanos(end.saturating_sub(raw_ns()))))
 }
 
 /// gala's processors (`cpus=`, else the host's: navigator.
@@ -708,7 +733,11 @@ pub fn system_time() -> u64 {
     crate::clockctl::offset_system(t, crate::clockctl::system_offset())
 }
 
-/// Calls `callback(ticks)` every millisecond on a thread of its own.
+/// Calls `callback(ticks)` every millisecond on a thread of its own (the
+/// kernel's tick: kuser's clock, its timers), with the processors'
+/// watchdog every 100 ticks. A parked thread's deadline or word is not
+/// its business: its Worker and its processor's holder watch those
+/// (`cpus::due_on`), within the millisecond the tick could not keep.
 pub fn start_ticks(callback: fn(u64)) {
     static CALLBACK: OnceLock<fn(u64)> = OnceLock::new();
     if CALLBACK.set(callback).is_err() {
@@ -721,7 +750,6 @@ pub fn start_ticks(callback: fn(u64)) {
         loop {
             sleep_ms(1);
             callback(ticks());
-            cpus::watch_parked();
             n = n.wrapping_add(1);
             if n.is_multiple_of(100) {
                 cpus::watch();

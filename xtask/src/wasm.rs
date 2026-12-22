@@ -115,6 +115,23 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP WA milestone 4: Task Manager's refresh on the page
+        // (WASM_TASKMGR_SCREEN): started from its start menu tile and
+        // kept open for ten of its one-second refreshes, which the
+        // kernel's `tasks:` line times (how often it lists the
+        // processes, what its threads ran per listing, what a listing
+        // took).
+        name: "wasm_taskmgr",
+        cmdline: "presenter=test",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: start menu starts Task Manager: C:\\Windows\\System32\\Taskmgr.exe",
+            "desktop: shown window 'Task Manager' by Taskmgr.exe",
+            "(Taskmgr.exe) listed the processes 10 times: the last 9 every ",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // ROADMAP SM step 2 on the page: the start menu's Command Prompt,
         // gala's cmd.exe interpreted in its console window, typed at
         // (CMD_PROMPT_SCREEN, as `cmd_prompt` on QEMU): `ver`, `dir`, `cd
@@ -248,6 +265,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "file_test",
     "filemap_test",
     "fpu_test",
+    "gdi32_test",
     "gpu_stub_test",
     "guard_test",
     "hardlink_test",
@@ -320,6 +338,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "unimplemented_test",
     "vm_test",
     "wait_test",
+    "wake_test",
     "webservices_test",
     "wofutil_test",
     "writeback_test",
@@ -388,6 +407,7 @@ pub(crate) const WASM_THREAD_TWINS: &[&str] = &[
     "threadpool_test",
     "tso_test",
     "chain_test",
+    "wake_test",
 ];
 
 /// The Workers cpus_test's run is to report (`web: workers:` at `run=`'s
@@ -730,7 +750,7 @@ const PAGE_PROGRAMS: &[(&str, &str, &[&str])] = &[
 /// The scenarios whose bundle is the page's (PAGE_PROGRAMS beside what
 /// `run=` names): those that check what the browser page offers.
 const PAGE_SCENARIOS: &[&str] =
-    &["wasm_gui_test", "wasm_launch", "wasm_cmd", "wasm_serve", "wasm_page"];
+    &["wasm_gui_test", "wasm_launch", "wasm_taskmgr", "wasm_cmd", "wasm_serve", "wasm_page"];
 
 /// PAGE_PROGRAMS's files and their DLLs.
 fn page_files() -> Result<Vec<(String, String, PathBuf)>> {

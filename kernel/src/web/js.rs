@@ -84,8 +84,11 @@ unsafe extern "C" {
     /// Workers as CPUs: suspends the calling thread's stack (a
     /// `WebAssembly.Suspending` import: its Worker runs the next thread)
     /// until its processor's Worker resumes it, holding the processor
-    /// again.
-    safe fn gala_cpu_switch();
+    /// again (0). A parked thread's watch: `due_ns` (the page's clock,
+    /// `now_ns`'s; 0: none) and the 32-bit word at `word` (0: none) no
+    /// longer holding `expected`; while its processor is free its Worker
+    /// resumes it when either comes (1: it holds no processor then).
+    safe fn gala_cpu_switch(due_ns: f64, word: usize, expected: u32) -> u32;
     /// Workers as CPUs: ends the calling thread's stack (a JavaScript
     /// exception its Worker catches) for it to move: the Worker then
     /// marks its launch block's stack gone (`live`).
@@ -250,8 +253,10 @@ pub fn cpu_workers(n: u32, run: usize) {
     gala_cpu_workers(n, run)
 }
 
-pub fn cpu_switch() {
-    gala_cpu_switch()
+/// `gala_cpu_switch`: true when the thread's watch resumed it (it holds
+/// no processor), false when its processor's grant did.
+pub fn cpu_switch(due_ns: Option<u64>, word: usize, expected: u32) -> bool {
+    gala_cpu_switch(due_ns.map_or(0.0, |ns| ns as f64), word, expected) == 1
 }
 
 pub fn thread_move() -> ! {
