@@ -61,13 +61,16 @@ export class HttpHost {
    * memory: the kernel's shared WebAssembly.Memory; log(text): the
    * kernel's log; onFailure({ method, url, failure }): a request the
    * browser would not carry; proxy: a URL prefix every request goes
-   * through (a CORS proxy the person chose), or ''.
+   * through (a CORS proxy the person chose), or ''; hosts: names fetch
+   * reaches at another address instead of looking them up (`{ name:
+   * 'host' }`: node-run's test server, `hosthttp.test`), or none.
    */
-  constructor({ memory, log, onFailure, proxy = '' }) {
+  constructor({ memory, log, onFailure, proxy = '', hosts = {} }) {
     this.memory = memory;
     this.log = log;
     this.onFailure = onFailure;
     this.proxy = proxy;
+    this.hosts = new Map(Object.entries(hosts ?? {}));
     this.exchanges = new Map();
   }
 
@@ -129,7 +132,7 @@ export class HttpHost {
       }
     }
     const hasBody = r.body.length > 0 && r.method !== 'GET' && r.method !== 'HEAD';
-    const target = this.proxy ? this.proxy + r.url : r.url;
+    const target = this.proxy ? this.proxy + this.resolve(r.url) : this.resolve(r.url);
     let response;
     try {
       response = await fetch(target, {
@@ -163,6 +166,17 @@ export class HttpHost {
       this.log(`web: http: ${r.method} ${r.url}: redirected to ${response.url}\n`);
     }
     this.answer(x, e.head.length);
+  }
+
+  // `url` with its host given an address of `hosts`, logged.
+  resolve(url) {
+    if (this.hosts.size === 0) return url;
+    const u = new URL(url);
+    const address = this.hosts.get(u.hostname);
+    if (address === undefined) return url;
+    u.hostname = address;
+    this.log(`web: page: http: ${u.protocol}//${new URL(url).host} is reached at ${u.host} (the page's own name for it)\n`);
+    return u.href;
   }
 
   // What can be told of why the request failed.

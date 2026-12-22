@@ -41,6 +41,10 @@ type Loader = {
     onFrame?: () => void;
     onHttpFailure?: (f: { method: string; url: string; failure: number }) => void;
     httpProxy?: string;
+    // A server inside gala serves port 80 (the bridge): the URL that
+    // opens it in a tab, or null (a page bundle older than the bridge
+    // never calls it).
+    onServing?: (url: string | null) => void;
   }): {
     gala: { whenBlock(): Promise<void> };
     press(code: string): Promise<void>;
@@ -255,6 +259,11 @@ async function start() {
         net.hidden = false;
       },
       httpProxy: session(HTTP_PROXY) ?? "",
+      onServing: (url) => {
+        const link = $<HTMLAnchorElement>("serving");
+        link.hidden = !url;
+        if (url) link.href = url;
+      },
     });
     netProxy.value = session(HTTP_PROXY) ?? "";
     netForm.onsubmit = (e) => {

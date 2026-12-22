@@ -1887,6 +1887,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nginx_client_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "nic_hotplug_test"
 version = "0.1.0"
 

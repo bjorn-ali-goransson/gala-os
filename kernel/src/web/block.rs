@@ -6,7 +6,8 @@
 //! and brings to the desktop through SESSION_INPUT's path) and requests
 //! for the control thread (a state dump, the end-of-run report). It also
 //! says whether something on the desktop takes typed text (the page shows
-//! a touch screen's keyboard then).
+//! a touch screen's keyboard then) and where the bridge's area is (the
+//! page's requests to gala's own servers: `bridge`).
 //!
 //! The page's side is wasm/js/gala.mjs; the word offsets below are its
 //! `BLOCK` table and must match.
@@ -19,7 +20,7 @@ use crate::nt::desktop::Injected;
 /// "GALA", the block's first word.
 pub const MAGIC: u32 = 0x414c_4147;
 /// The layout's version (the page checks it).
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Entries of the input ring.
 pub const RING: usize = 256;
 
@@ -77,7 +78,9 @@ pub struct Block {
     /// window's edit control or console), else 0; the page shows a touch
     /// screen's keyboard then (version 2).
     pub text_input: AtomicU32,
-    _reserved: AtomicU32,
+    /// The bridge's area (`bridge`: the page's requests to gala's own
+    /// servers), 0 without one (version 3).
+    pub bridge: AtomicU32,
     pub ring: [Entry; RING],
 }
 
@@ -106,12 +109,13 @@ pub static BLOCK: Block = Block {
     ring_size: AtomicU32::new(RING as u32),
     refused: AtomicU32::new(0),
     text_input: AtomicU32::new(0),
-    _reserved: AtomicU32::new(0),
+    bridge: AtomicU32::new(0),
     ring: [const { entry() }; RING],
 };
 
-/// Tells the page where the block is.
+/// Tells the page where the block is (and in it, the bridge's area).
 pub fn publish() {
+    BLOCK.bridge.store(super::bridge::address() as u32, Ordering::Release);
     js::web_block(&BLOCK as *const Block as usize);
 }
 

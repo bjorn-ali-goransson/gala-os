@@ -98,7 +98,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "In a web browser",
         path: "kernel/src/web",
         status: "building",
-        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly and compiled by a Worker of its own while the program goes on interpreted. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. Programs' sockets reach each other over the tab's own loopback (127.0.0.1 and ::1), with no route off the machine; their HTTP requests go out through the browser's fetch. It runs on this site; making programs fast there is under way.",
+        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly and compiled by a Worker of its own while the program goes on interpreted. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. Programs' sockets reach each other over the tab's own loopback (127.0.0.1 and ::1), with no route off the machine; their HTTP requests go out through the browser's fetch, except those to this machine, which go to its own sockets. Nginx runs there, and its page opens in a tab of the browser itself: the page's service worker carries the tab's requests to Nginx over gala's loopback. It runs on this site; making programs fast there is under way.",
       },
     ],
   },
@@ -484,7 +484,7 @@ export const windowsPrograms: Program[] = [
   {
     name: "Nginx",
     version: "1.30",
-    what: "master and worker processes, HTTPS with OpenSSL",
+    what: "master and worker processes, HTTPS with OpenSSL; in the browser too, its page opened in a tab",
     scenarios: ["nginx_master", "nginx_tls"],
   },
   {
@@ -1053,6 +1053,8 @@ export const browser = {
   showLog: "Show the kernel's log",
   hideLog: "Hide the kernel's log",
   dump: "State dump to the log",
+  /** The link to what a server inside gala serves (the bridge). */
+  serving: "Open gala's web server",
   /** A program's HTTP request the browser would not carry (try.ts). */
   net: {
     refused:

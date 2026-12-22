@@ -199,9 +199,12 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         // node-run's test server (`{http_port}`): a GET with its length, a
         // 404, a POST with a header and a body echoed, a redirect
         // followed, a HEAD, a port nobody listens on refused at the send,
-        // and WinINet's InternetOpenUrlW. The platform's loopback stack
-        // is up beside it (sockets on 127.0.0.1 and ::1, no route off the
-        // machine), and WinHTTP still goes to the page's fetch.
+        // and WinINet's InternetOpenUrlW. The server is named
+        // `hosthttp.test`, which node-run's fetch reaches at 127.0.0.1: a
+        // loopback host is gala's own machine, whose requests go to its
+        // sockets instead (wasm_revocation_test). The platform's loopback
+        // stack is up beside it (sockets on 127.0.0.1 and ::1, no route
+        // off the machine).
         name: "wasm_hosthttp",
         cmdline: "presenter=none run=hosthttp_test.exe args={http_port}",
         exit_status: 0,
@@ -211,13 +214,81 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
             "web: page: test server: POST /echo (4 body bytes)",
             "web: page: test server: GET /redirect (0 body bytes)",
             "web: page: test server: HEAD /hello (0 body bytes)",
-            "http: GET http://127.0.0.1:",
+            "web: page: http: http://hosthttp.test:",
+            " is reached at 127.0.0.1:",
+            "http: GET http://hosthttp.test:",
             "/hello (host): 200 OK, 20 body bytes",
             "/missing (host): 404 Not Found, 13 body bytes",
-            "http: GET http://127.0.0.1:1/: the browser gave no answer this page may read",
-            "web: page: http: GET http://127.0.0.1:1/ not carried (failure -1)",
+            "http: GET http://hosthttp.test:1/: the browser gave no answer this page may read",
+            "web: page: http: GET http://hosthttp.test:1/ not carried (failure -1)",
             "hosthttp_test: ok",
             "run: hosthttp_test.exe finished with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ROADMAP WA "Networking": Nginx on the web, started as QEMU's
+        // `nginx` scenario starts it (one process, its page on port 7),
+        // beside nginx_client_test, whose WinHTTP requests to 127.0.0.1
+        // go over gala's loopback stack (a loopback host is this
+        // machine's: ARCHITECTURE "HTTP carried by the host"): the page,
+        // the rewrite, a 404, a HEAD.
+        name: "wasm_nginx",
+        cmdline: "presenter=none cpus=2 start=nginx.exe \
+                  start_args=-p%20C:/nginx/%20-c%20conf/nginx.conf \
+                  run=nginx_client_test.exe args=7",
+        exit_status: 0,
+        expect: &[
+            "start: nginx.exe (pid ",
+            "using the \"select\" event method",
+            "nginx/1.30.6",
+            "http: http://127.0.0.1:7 is this machine (a loopback host)",
+            "nginx_client_test: Nginx answered at try ",
+            "nginx_client_test: Server: nginx/1.30.6",
+            "nginx_client_test: GET / 200, ",
+            "nginx_client_test: ok",
+            "run: nginx_client_test.exe finished with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The bridge (ARCHITECTURE "The web platform", the bridge): Nginx
+        // with the page's configuration (nginx-web.conf: its page on port
+        // 80, the access log in C:\nginx\logs), and requests to it made as
+        // the page's service worker makes them for a tab of the visitor's
+        // browser (BRIDGE_CHECKS: node-run's `bridge`), over gala's
+        // loopback TCP: the page, the rewrite, a HEAD, a 404, and three
+        // the kernel refuses.
+        name: "wasm_nginx_bridge",
+        cmdline: "presenter=none cpus=2 start=nginx.exe \
+                  start_args=-p%20C:/nginx/%20-c%20conf/nginx-web.conf",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "web: bridge: up (4 requests at once",
+            "start: nginx.exe (pid ",
+            "web: bridge: GET 80 /: 200, 896 body bytes in ",
+            "web: page: bridge: GET :80/: 200, 896 bytes in ",
+            "web: bridge: HEAD 80 /: 200, 0 body bytes in ",
+            "web: bridge: GET 80 /nope: 404, ",
+            "web: bridge: GET 80 /nginx.exe: 200, 7472128 body bytes in ",
+            " refused (only GET and HEAD are bridged): \"POST 80 /\"",
+            " refused (the target is not a path): \"GET 80 http://example.org/\"",
+            "web: bridge: GET 81 /: nothing listens on that port of 127.0.0.1",
+            "xtask: bridge ok",
+        ],
+    },
+    Scenario {
+        // Nginx's normal mode on the web (QEMU's `nginx_master`): the
+        // master starts a worker process (CreateProcess), which serves
+        // the page.
+        name: "wasm_nginx_master",
+        cmdline: "presenter=none cpus=2 start=nginx.exe \
+                  start_args=-p%20C:/nginx/%20-c%20conf/nginx-master.conf \
+                  run=nginx_client_test.exe args=7",
+        exit_status: 0,
+        expect: &[
+            "start worker process",
+            "nginx_client_test: GET / 200, ",
+            "nginx_client_test: ok",
+            "run: nginx_client_test.exe finished with status 0x00000000",
         ],
     },
 ];
@@ -232,12 +303,11 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
 /// second (a Node and a boot of its own). The socket programs
 /// (afd_poll_test, ipv6_test, udp_test, sshfwd_test, noroute_test) run on
 /// the platform's loopback stack, as in gala-um (ARCHITECTURE "The web
-/// platform", the network). Left out: access_test (needs the
-/// galatest account `um_command` makes), revocation_test (its CRLs are
-/// served by its own server on gala's loopback, and the chain engine's
-/// WinHTTP fetch goes to the page's `fetch`, which reaches the host's
-/// loopback instead: ARCHITECTURE "HTTP carried by the host", limits),
-/// smpmem_test
+/// platform", the network), and so does revocation_test, whose CRLs its
+/// own server serves on 127.0.0.1, which WinHTTP reaches over those
+/// sockets (a loopback host is this machine, not the page's fetch:
+/// ARCHITECTURE "HTTP carried by the host"). Left out: access_test (needs
+/// the galatest account `um_command` makes), smpmem_test
 /// (passes, in 11 s), cas16_test (fails: WebAssembly's atomics stop at 8
 /// bytes, so the interpreter's CMPXCHG16B holds a striped lock that the
 /// other thread's LOCK XADD and plain stores do not take; ARCHITECTURE
@@ -321,6 +391,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "process_test",
     "registry_test",
     "replay_test",
+    "revocation_test",
     "rpcrt4_test",
     "rtl_test",
     "section_test",
@@ -360,6 +431,15 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "xmllite_test",
     "xmodify_test",
 ];
+
+/// Lines a program of WASM_PROGRAMS has on the web beside its
+/// scenario's: revocation_test's CRL server is this machine's, which
+/// WinHTTP reaches over gala's sockets, not the page's fetch.
+const WEB_LINES: &[(&str, &str)] = &[(
+    "revocation_test",
+    "http: http://127.0.0.1:8460 is this machine (a loopback host): its requests go to gala's \
+     own sockets",
+)];
 
 /// Programs of WASM_PROGRAMS that also run with `x64wasm=diff`
 /// (`wasm_diff_<name>`; ARCHITECTURE "The translator to WebAssembly"):
@@ -667,6 +747,7 @@ pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
         };
         let mut more = workers_lines(program, 2, true);
         more.extend(compile_lines(program, true));
+        more.extend(WEB_LINES.iter().filter(|l| l.0 == program).map(|l| l.1.to_string()));
         all.push(program_scenario(program, "", args, &more)?);
     }
     for &program in WASM_DIFF_TWINS {
@@ -803,6 +884,23 @@ pub(crate) fn bundle(s: &Scenario) -> Result<PathBuf> {
         let program =
             name.strip_suffix(".exe").ok_or(format!("{}: run={name}: not an .exe", s.name))?;
         add(&mut files, (String::new(), name.to_string(), root().join("user/bin").join(name)));
+        for m in super::um_modules(program, program)? {
+            add(&mut files, m);
+        }
+    }
+    // A `start=` program (a server the `run=` ones talk to, or the run's
+    // whole: Nginx) where its own scenario's boot modules put it, with
+    // those modules (`um_modules`).
+    let started = s.cmdline.split_whitespace().find_map(|w| w.strip_prefix("start=")).unwrap_or("");
+    for name in started.split(',').filter(|n| !n.is_empty()) {
+        let program =
+            name.strip_suffix(".exe").ok_or(format!("{}: start={name}: not an .exe", s.name))?;
+        let exe = format!("user/bin/{name}");
+        let dir = super::extra_modules(program)
+            .into_iter()
+            .find(|(file, _)| *file == exe)
+            .map_or(String::new(), |(_, dir)| dir.to_string());
+        add(&mut files, (dir, name.to_string(), root().join(&exe)));
         for m in super::um_modules(program, program)? {
             add(&mut files, m);
         }
@@ -1076,7 +1174,8 @@ impl NodeRun {
     fn start(module: &Path, s: &Scenario, log_file: &Path) -> Result<NodeRun> {
         let mut cmd = Command::new(node()?);
         cmd.arg(root().join("wasm/js/node-run.mjs"));
-        if run_program(s).is_some() || PAGE_SCENARIOS.contains(&s.name) {
+        let starts = s.cmdline.split_whitespace().any(|w| w.starts_with("start="));
+        if run_program(s).is_some() || starts || PAGE_SCENARIOS.contains(&s.name) {
             cmd.arg(format!("--bundle={}", bundle(s)?.display()));
         }
         cmd.arg(module)
@@ -1426,6 +1525,9 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
         Some(_) => drive(&mut run, s, &dir),
         None => Ok(()),
     };
+    // The bridge's requests (a scenario of BRIDGE_CHECKS), once its
+    // server is up.
+    let screen = screen.and_then(|()| bridge(&mut run, s));
     let result = if run_program(s).is_some() {
         // The program's end ends the run (node-run exits with its status).
         screen.and_then(|()| run.finished()).and_then(|code| {
@@ -1486,6 +1588,49 @@ fn drive(run: &mut NodeRun, s: &Scenario, dir: &Path) -> Result {
     run.wait_for(check.marker)?;
     screen(run, s, check, dir)?;
     run.note("xtask: screen ok");
+    Ok(())
+}
+
+/// Requests to a server inside gala that wasm-test makes as the page's
+/// service worker does (node-run's `bridge`: bridge.mjs's `serveBridge`,
+/// kernel/src/web/bridge.rs), per scenario: the log line to wait for,
+/// then each request (`METHOD PORT PATH`) and the start of its reply.
+const BRIDGE_CHECKS: &[(&str, &str, &[BridgeRequest])] = &[(
+    "wasm_nginx_bridge",
+    "web: bridge: 127.0.0.1:80 is served",
+    &[
+        ("GET 80 /", "bridged 200 896 Welcome to nginx!"),
+        // PCRE2's rewrite.
+        ("GET 80 /old", "bridged 200 896 Welcome to nginx!"),
+        ("HEAD 80 /", "bridged 200 0 -"),
+        ("GET 80 /nope", "bridged 404 "),
+        // An answer of many windows (Nginx's own 7 MiB program).
+        ("GET 80 /nginx.exe user/bin/nginx.exe", "bridged 200 7472128 the same as "),
+        // Refused by the kernel: not GET or HEAD, not a path, a port
+        // nothing listens on.
+        ("POST 80 /", "not bridged -2 "),
+        ("GET 80 http://example.org/", "not bridged -2 "),
+        ("GET 81 /", "not bridged -1 "),
+    ],
+)];
+
+/// A bridged request (`METHOD PORT PATH [FILE]`) and its reply's start.
+type BridgeRequest = (&'static str, &'static str);
+
+/// Makes scenario `s`'s BRIDGE_CHECKS requests, each reply checked.
+fn bridge(run: &mut NodeRun, s: &Scenario) -> Result {
+    let Some((_, ready, requests)) = BRIDGE_CHECKS.iter().find(|c| c.0 == s.name) else {
+        return Ok(());
+    };
+    run.wait_for(ready)?;
+    for (request, want) in *requests {
+        let reply = run.ask(&format!("bridge {request}"), ANSWER_WAIT)?;
+        run.note(&format!("xtask: bridge {request}: {reply}"));
+        if !reply.starts_with(want) {
+            return Err(format!("bridge {request}: {reply:?}, not {want:?}..."));
+        }
+    }
+    run.note("xtask: bridge ok");
     Ok(())
 }
 
@@ -1672,6 +1817,11 @@ mod tests {
     }
 }
 
+/// wasm-serve's `--nginx`: Nginx from the bundle with the page's
+/// configuration (nginx-web.conf, its page on port 80), as
+/// wasm_nginx_bridge starts it.
+const NGINX_START: &str = "start=nginx.exe start_args=-p%20C:/nginx/%20-c%20conf/nginx-web.conf";
+
 /// The files `wasm-serve` serves (and nothing else): the page, its
 /// scripts, the module and, with `--run=`, the bundle (`/bundle.bin`; the
 /// page runs without one when it is not there).
@@ -1688,6 +1838,8 @@ fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, 
             (js.join("x64wasm-compile.mjs"), "text/javascript; charset=utf-8")
         }
         "/http.mjs" => (js.join("http.mjs"), "text/javascript; charset=utf-8"),
+        "/bridge.mjs" => (js.join("bridge.mjs"), "text/javascript; charset=utf-8"),
+        "/bridge-sw.js" => (js.join("bridge-sw.js"), "text/javascript; charset=utf-8"),
         "/gala_wasm.wasm" => (module.to_path_buf(), "application/wasm"),
         _ => return None,
     })
@@ -1739,28 +1891,35 @@ fn answer(mut stream: std::net::TcpStream, module: &Path, bundle: Option<&Path>)
 pub fn serve(args: &[String]) -> Result {
     let mut port = 8080u16;
     let mut check = false;
+    let mut nginx = false;
     let mut run = None;
     let mut it = args.iter();
     const USAGE: &str =
-        "usage: cargo xtask wasm-serve [--port N] [--run=<program>.exe[,...]] [--check]";
+        "usage: cargo xtask wasm-serve [--port N] [--run=<program>.exe[,...]] [--nginx] [--check]";
     while let Some(a) = it.next() {
         match a.as_str() {
             "--port" => port = it.next().and_then(|p| p.parse().ok()).ok_or(USAGE)?,
             "--check" => check = true,
+            "--nginx" => nginx = true,
             other if other.starts_with("--run=") => run = Some(&other["--run=".len()..]),
             other => return Err(format!("wasm-serve: {other:?} is not an option; {USAGE}")),
         }
     }
-    // The check runs hello.exe on the page too (the browser's user mode).
+    // The check runs hello.exe on the page too (the browser's user mode),
+    // and Nginx, whose page it opens in a tab through the bridge.
     if check {
         run = run.or(Some("hello.exe"));
+        nginx = true;
     }
     let module = build()?;
     // The page's bundle: its start menu's programs (PAGE_PROGRAMS) and
     // --run='s, made as wasm-test's are.
+    // --nginx: Nginx started at boot with the page's configuration
+    // (nginx-web.conf: port 80), its page opened through the bridge.
+    let start = if nginx { NGINX_START } else { "" };
     let bundle = Some(bundle(&Scenario {
         name: "wasm_serve",
-        cmdline: Box::leak(format!("run={}", run.unwrap_or("")).into_boxed_str()),
+        cmdline: Box::leak(format!("run={} {start}", run.unwrap_or("")).into_boxed_str()),
         exit_status: 0,
         expect: &[],
     })?);
@@ -1768,10 +1927,28 @@ pub fn serve(args: &[String]) -> Result {
     let listener = std::net::TcpListener::bind(("127.0.0.1", if check { 0 } else { port }))
         .map_err(|e| format!("wasm-serve: 127.0.0.1:{port}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let url = match run {
-        // The page's command line runs them (the page's default, with run=).
-        Some(names) => format!("http://{addr}/?cmdline=presenter%3Dtest%20run%3D{names}"),
-        None => format!("http://{addr}/"),
+    // The page's command line (the page's default, with run= and
+    // start=), percent-encoded as a query's value.
+    let mut cmdline = String::from("presenter=test");
+    if let Some(names) = run {
+        cmdline += &format!(" run={names}");
+    }
+    if nginx {
+        cmdline += &format!(" {NGINX_START}");
+    }
+    let query: String = cmdline
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b',' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let url = if cmdline == "presenter=test" {
+        format!("http://{addr}/")
+    } else {
+        format!("http://{addr}/?cmdline={query}")
     };
     let serving = module.clone();
     let bundle_served = bundle.clone();
@@ -1812,8 +1989,18 @@ pub fn serve(args: &[String]) -> Result {
 /// what a page calls to show the desktop. wasm-serve's own page
 /// (index.html) is not among them: the website brings its own. Each is
 /// also one of `served`'s.
-const PAGE_LOADER: &[&str] =
-    &["gala.mjs", "worker.mjs", "x64wasm.mjs", "x64wasm-compile.mjs", "http.mjs", "page.mjs"];
+const PAGE_LOADER: &[&str] = &[
+    "gala.mjs",
+    "worker.mjs",
+    "x64wasm.mjs",
+    "x64wasm-compile.mjs",
+    "http.mjs",
+    "bridge.mjs",
+    "page.mjs",
+    // The service worker's side of the bridge (the website's coi-sw.js
+    // imports it; wasm-serve's page registers it).
+    "bridge-sw.js",
+];
 
 /// `cargo xtask wasm-page <dir>`: the page bundle, what the website
 /// publishes at gala-os.com/try/ (docs/GALA_WEB.md "The published page";

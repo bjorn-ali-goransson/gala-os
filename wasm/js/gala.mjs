@@ -32,10 +32,33 @@ export const BLOCK = {
   ringSize: 12,
   refused: 13,
   textInput: 14,
+  bridge: 15,
   ring: 16,
 };
 export const BLOCK_MAGIC = 0x414c4147;
-export const BLOCK_VERSION = 2;
+export const BLOCK_VERSION = 3;
+
+// The bridge's area (kernel/src/web/bridge.rs `Area`, `Slot`): the page's
+// requests to gala's own servers over its loopback stack. Words of the
+// area, then of each slot (its request bytes at `request`, its window
+// after them), and the slot's states and END's failures.
+export const BRIDGE = {
+  magic: 0, version: 1, slots: 2, slotSize: 3, requestMax: 4, window: 5, doorbell: 6, serving: 7,
+  slot: 32, // bytes: the first slot
+  state: 0, len: 1, result: 2, serial: 3, request: 16, // a slot's words; request in bytes
+};
+export const BRIDGE_MAGIC = 0x47445242;
+export const BRIDGE_STATE = {
+  free: 0, claimed: 1, asked: 2, taken: 3, head: 4, piece: 5, want: 6, end: 7, cancel: 8,
+};
+export const BRIDGE_FAILURES = {
+  '-1': 'nothing listens on that port of gala\'s loopback',
+  '-2': 'not a request the bridge carries (GET or HEAD of a path)',
+  '-3': 'no answer within 30 s',
+  '-4': 'an answer over 64 MiB',
+  '-5': 'the server\'s answer is not HTTP/1.x',
+  '-6': 'gala had no memory, thread or socket for it',
+};
 // Input kinds (`block::POINTER` ...) and control requests.
 export const INPUT = { pointer: 1, key: 2, wheel: 3 };
 export const CONTROL = { dump: 1, end: 2 };
@@ -242,8 +265,9 @@ export class Gala {
   // onHttpFailure({ method, url, failure }): a request a program made that
   // the page's fetch could not carry (http.mjs's failures); httpProxy: a
   // URL prefix every such request goes through (a CORS proxy the person
-  // chose), or ''.
-  constructor({ bytes, cmdline, bundle, makeWorker, log, out, onTrap, onExit, onDone, poolSize, onHttpFailure, httpProxy }) {
+  // chose), or ''; httpHosts: names the page's fetch reaches at another
+  // address (`{ name: 'host:port' }`: node-run's test server).
+  constructor({ bytes, cmdline, bundle, makeWorker, log, out, onTrap, onExit, onDone, poolSize, onHttpFailure, httpProxy, httpHosts }) {
     this.module = new WebAssembly.Module(bytes);
     const limits = memoryLimits(bytes);
     if (!limits.shared) throw new Error('the module\'s memory is not shared (built without atomics?)');
@@ -283,7 +307,9 @@ export class Gala {
     this.poolStarting = 0;
     this.poolTaken = 0;
     this.rejoined = 0;
-    this.http = new HttpHost({ memory: this.memory, log, onFailure: onHttpFailure, proxy: httpProxy ?? '' });
+    this.http = new HttpHost({
+      memory: this.memory, log, onFailure: onHttpFailure, proxy: httpProxy ?? '', hosts: httpHosts,
+    });
   }
 
   // The memory's words (made again when it grew).
@@ -459,6 +485,126 @@ export class Gala {
       }
     }
     return true;
+  }
+
+  // Whether something inside gala serves the loopback's web port (80):
+  // the page offers to open it then (the bridge's `serving` word).
+  serving() {
+    const area = this.block ? this.word(BLOCK.bridge) : 0;
+    return !!area && Atomics.load(this.words(), (area >>> 2) + BRIDGE.serving) === 1;
+  }
+
+  // A request to a server inside gala, carried by the bridge over gala's
+  // loopback TCP (kernel/src/web/bridge.rs): GET or HEAD `path` on 127.0.0.1
+  // `port`, with `headers` ([name, value]; the kernel carries a few). The
+  // answer comes to `sink`: `head({ status, statusText, headers })`, then
+  // `data(bytes)` per piece (awaited; returning false stops it). Resolves
+  // to { ok: true, bytes } or { ok: false, failure, why } (BRIDGE_FAILURES;
+  // `failure` 0 for one the page found itself). At most `ms` in all.
+  async bridge({ method, port, path, headers = [] }, sink, ms = 35000) {
+    const deadline = performance.now() + ms;
+    const fail = (failure, why) => ({ ok: false, failure, why });
+    await this.whenBlock();
+    const area = this.block ? this.word(BLOCK.bridge) : 0;
+    if (!area) return fail(0, 'this kernel has no bridge');
+    const a = area >>> 2;
+    const w = this.words();
+    if (Atomics.load(w, a + BRIDGE.magic) >>> 0 !== BRIDGE_MAGIC) return fail(0, 'the bridge\'s area is not one');
+    const count = Atomics.load(w, a + BRIDGE.slots);
+    const size = Atomics.load(w, a + BRIDGE.slotSize);
+    const max = Atomics.load(w, a + BRIDGE.requestMax);
+    let text = `${method} ${port} ${path}\n`;
+    for (const [name, value] of headers) text += `${name}: ${value}\n`;
+    const request = new TextEncoder().encode(text);
+    if (request.length > max) return fail(0, `a request over ${max} bytes`);
+    // A free slot, waiting for one while all are busy. One the kernel
+    // ended that no request of this page's holds (a request that gave
+    // up before the kernel's END) is free too.
+    this.bridgeHeld ??= new Set();
+    let at = -1;
+    for (;;) {
+      for (let i = 0; i < count && at < 0; i++) {
+        const base = area + BRIDGE.slot + i * size;
+        const claim = (from) => Atomics.compareExchange(this.words(), base >>> 2, from, BRIDGE_STATE.claimed) === from;
+        if (claim(BRIDGE_STATE.free) || (!this.bridgeHeld.has(base) && claim(BRIDGE_STATE.end))) at = base;
+      }
+      if (at >= 0) break;
+      if (performance.now() > deadline) return fail(0, 'every slot of the bridge stayed busy');
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    this.bridgeHeld.add(at);
+    try {
+      return await this.bridgeAsk(a, at, request, max, sink, deadline);
+    } finally {
+      this.bridgeHeld.delete(at);
+    }
+  }
+
+  // `bridge`'s exchange in the slot at `at` (claimed).
+  async bridgeAsk(a, at, request, max, sink, deadline) {
+    const fail = (failure, why) => ({ ok: false, failure, why });
+    const s = at >>> 2;
+    new Uint8Array(this.memory.buffer).set(request, at + BRIDGE.request);
+    Atomics.store(this.words(), s + BRIDGE.len, request.length);
+    Atomics.store(this.words(), s + BRIDGE.state, BRIDGE_STATE.asked);
+    Atomics.add(this.words(), a + BRIDGE.doorbell, 1);
+    Atomics.notify(this.words(), a + BRIDGE.doorbell);
+    const windowAt = at + BRIDGE.request + max;
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    for (;;) {
+      const state = await this.bridgeTurn(s, deadline);
+      const words = this.words();
+      const len = Atomics.load(words, s + BRIDGE.len);
+      if (state === BRIDGE_STATE.head) {
+        // `STATUS REASON`, then a line per header (bridge.rs, http1.rs).
+        const lines = decoder.decode(new Uint8Array(this.memory.buffer).slice(windowAt, windowAt + len)).split('\n');
+        const first = lines.shift();
+        const head = { status: Number(first.slice(0, 3)), statusText: first.slice(4), headers: [] };
+        for (const line of lines) {
+          const colon = line.indexOf(':');
+          if (colon > 0) head.headers.push([line.slice(0, colon).trim(), line.slice(colon + 1).trim()]);
+        }
+        sink.head(head);
+      } else if (state === BRIDGE_STATE.piece) {
+        const piece = new Uint8Array(this.memory.buffer).slice(windowAt, windowAt + len);
+        bytes += len;
+        if ((await sink.data(piece)) === false) {
+          Atomics.store(this.words(), s + BRIDGE.state, BRIDGE_STATE.cancel);
+          Atomics.notify(this.words(), s + BRIDGE.state);
+          return fail(0, 'stopped by the page');
+        }
+      } else if (state === BRIDGE_STATE.end) {
+        const result = Atomics.load(words, s + BRIDGE.result);
+        Atomics.store(words, s + BRIDGE.state, BRIDGE_STATE.free);
+        return result === 0 ? { ok: true, bytes } : fail(result, BRIDGE_FAILURES[result] ?? `failure ${result}`);
+      } else {
+        // The kernel did not answer in time (`ms`): its own deadline (30
+        // s) ends the exchange and frees the slot.
+        return fail(0, 'the kernel did not answer');
+      }
+      if (state !== BRIDGE_STATE.end) {
+        Atomics.store(this.words(), s + BRIDGE.state, BRIDGE_STATE.want);
+        Atomics.notify(this.words(), s + BRIDGE.state);
+      }
+    }
+  }
+
+  // The slot's state once it is the page's turn (HEAD, PIECE, END), or -1
+  // past the deadline.
+  async bridgeTurn(s, deadline) {
+    for (;;) {
+      const state = Atomics.load(this.words(), s + BRIDGE.state);
+      if (state === BRIDGE_STATE.head || state === BRIDGE_STATE.piece || state === BRIDGE_STATE.end) return state;
+      const left = deadline - performance.now();
+      if (left <= 0) return -1;
+      if (Atomics.waitAsync) {
+        const r = Atomics.waitAsync(this.words(), s + BRIDGE.state, state, Math.min(left, 100));
+        if (r.async) await r.value;
+      } else {
+        await new Promise((res) => setTimeout(res, 2));
+      }
+    }
   }
 
   // Puts an event in the input ring (waiting while it is full); returns

@@ -19,12 +19,23 @@
 // (they go to the network unchanged and must satisfy COEP themselves: the
 // analytics tag is loaded with CORS for that).
 
+// The bridge to gala's own servers (the page bundle's bridge-sw.js,
+// docs/GALA_WEB.md "The bridge"): `<this directory>localhost/<port>/...`
+// is answered by a server running inside gala on this page, through the
+// page; nothing else. A bundle older than the bridge has no such file.
+try {
+  importScripts("/try/bridge-sw.js");
+} catch {
+  self.galaBridgeFetch = () => false;
+}
+
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   if (new URL(request.url).origin !== self.location.origin) return;
+  if (self.galaBridgeFetch(event)) return;
   // A request only the cache may answer, from another origin's context,
   // cannot be refetched (fetch() throws on it).
   if (request.cache === "only-if-cached" && request.mode !== "same-origin") return;

@@ -651,7 +651,11 @@ the desktop are the same code.
   (`um_modules`); the page hands it over through `gala_bundle_size` and
   `gala_bundle_read`. `run=` (and `args=`) run its programs one after
   another on a "run" thread, as the kernel's boot does; the page learns
-  the last one's exit status (`gala_run_done`). `lxrun=` (with
+  the last one's exit status (`gala_run_done`). `start=` (and
+  `start_args=`) starts programs before them that the run does not wait
+  for (a server: Nginx), each the boot user's, found on C:\ first and
+  then in any directory of the bundle (`start: <name> (pid N, as the
+  boot user)`). `lxrun=` (with
   `lxargs=`, `lxenv=`) runs Linux programs from it the same way, as the
   kernel's `lxrun=` and gala-um's `run_linux` (`lx::exec::spawn`; the
   ELF in the directory its Linux path names, a dynamic program's
@@ -713,17 +717,39 @@ the desktop are the same code.
   (WSAENETUNREACH; ENETUNREACH for a Linux program). Winsock, AFD's
   polls, UDP and a Linux program's sockets work over loopback
   (`noroute_test`, `afd_poll_test`, `ipv6_test`, `udp_test`, lx_epoll,
-  lx_socket). HTTP is not the stack's: WinHTTP's and WinINet's requests
-  are the page's `fetch` whatever the stack offers ("HTTP carried by the
-  host"). The end-of-run report has the stack's `net:` line, the state
-  dump its `statedump: net:` lines.
+  lx_socket, Nginx: `wasm_nginx`, `wasm_nginx_master`). WinHTTP's and
+  WinINet's requests are the page's `fetch` ("HTTP carried by the
+  host"), but a loopback host's, which are this stack's as on QEMU
+  (revocation_test). The end-of-run report has the stack's `net:` line,
+  the state dump its `statedump: net:` lines.
+- **The bridge** (`web/bridge.rs`, `net::http1`; GALA_WEB "The bridge"
+  has the protocol): a tab of the visitor's browser opens what a server
+  in gala serves. The page's service worker answers
+  `<scope>localhost/<port>/<path>` by asking the page, which asks the
+  kernel through a shared area (its address in the web block's word
+  15): 4 slots, each a request (at most 8 KiB) and a 64 KiB window the
+  answer comes back through a piece at a time, turn by turn (the
+  kernel writes a piece, the page takes it). A "bridge" thread per
+  request makes it an HTTP/1.1 request to 127.0.0.1:port over
+  `net::tcp` (its waits are the thread's own: `tcp::Owner::thread`)
+  and decodes the answer's framing. Invariants: only GET and HEAD of a
+  path, with a fixed list of request headers, to gala's own loopback
+  (the kernel parses the request again; the page's word is not
+  trusted); an answer is at most 64 MiB and 30 s; a slot is reused
+  only once the page has seen its END. Each request is a `web: bridge:`
+  line (status, body bytes, time) or a warn line with why; the "web
+  bridge" thread notes when port 80 starts or stops being served, which
+  the page shows as its link "Open gala's web server".
 - **Width**: wasm32's `usize` is 32 bits; guest addresses stay `u64`.
   `ThreadId` keeps 24 bits of slot under 32-bit addresses
   (`sched::INDEX_BITS`).
 
 Limits: no disk (programs come in the bundle); no network off the
 machine below HTTP (WinHTTP and WinINet requests are the browser's
-`fetch`, "HTTP carried by the host"; sockets reach loopback only);
+`fetch`, "HTTP carried by the host"; sockets reach loopback only); the
+bridge carries GET and HEAD only, no request body, no WebSocket, one
+connection per request (`Connection: close`), and the published page's
+bundle has no server in it (Nginx would add about 7.5 MiB);
 programs are
 slow to paint (File Explorer about 1.9 s to its first idle with the
 translator, 12 s interpreted: ROADMAP WA milestone 6); a
@@ -11824,6 +11850,13 @@ options and error codes are unchanged; only the connection differs.
 - **The probe**: `host::offered()` calls `GalaHttpOpen` with no message
   once per process; STATUS_NOT_SUPPORTED (the kernel's and gala-um's
   platforms, `nt::platform::Network`'s default) keeps the Winsock path.
+  Where it is offered, each connection asks again with its origin and no
+  message (`Exchange::carried`): STATUS_NOT_SUPPORTED for a loopback
+  host (127.0.0.0/8, `::1`, `localhost`: `hosthttp::carries`, which
+  logs `http: <origin> is this machine (a loopback host): its requests
+  go to gala's own sockets, not the host's`), whose connection is then
+  Winsock's over gala's own stack, as on QEMU. Invariant: a loopback
+  host means gala, never the host's machine.
 - **The exchange** (`user/http_client/src/host.rs`): an offered
   `Conn::open` makes no socket. The request's bytes the engine writes
   are kept until they are one whole HTTP/1.1 message (the head, and a
@@ -11868,11 +11901,12 @@ Content-Length is the server's, which is the encoded size when the
 browser decoded a Content-Encoding; a header the browser does not let a
 page set is left out; a thread waiting on the host is not interrupted
 before its time-out; no sockets off the machine (Winsock, FTP, SFTP:
-the web platform's stack is loopback only). A request to a loopback
-address (127.0.0.1, localhost) goes to the host's loopback, not to
-gala's, so a program's own server there is not reached by WinHTTP
-(revocation_test's CRLs: it is not a wasm scenario), and a published
-page's request to the visitor's own machine is the browser's to allow.
+the web platform's stack is loopback only). A loopback host is gala's
+own (the probe above), so a page's program cannot ask the visitor's
+own machine (`localhost`) for anything; another name for it (a LAN
+address) is the browser's to allow. A test server on the host
+(`wasm_hosthttp`'s) is reached by a name of the page's own, which
+http.mjs maps to an address (`httpHosts`).
 
 ## Processors
 

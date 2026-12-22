@@ -10,7 +10,10 @@
   on a shared memory (which needs this page cross-origin isolated:
   `cargo xtask wasm-serve` sends the COOP/COEP headers). The console
   session's desktop is drawn on the canvas; the canvas's pointer, keys
-  and wheel are brought to it through SESSION_INPUT's path.
+  and wheel are brought to it through SESSION_INPUT's path. Its service
+  worker (bridge-sw.js) carries localhost/<port>/ under this page to
+  gala's own servers (the bridge): "Open gala's web server" shows once
+  something in gala serves port 80 (`wasm-serve --nginx`).
 -->
 <style>
   :root { color-scheme: light dark; --bg: #f3f3f3; --fg: #1b1b1b; --muted: #666; --line: #d0d0d0; }
@@ -32,6 +35,7 @@
   <b>gala</b>
   <span id="status">loading the module...</span>
   <button id="dump" type="button" disabled>State dump to the log</button>
+  <a id="serving" target="_blank" rel="noopener" hidden>Open gala's web server</a>
 </header>
 <main>
   <canvas id="screen" width="1280" height="800" tabindex="0" aria-label="The gala desktop"></canvas>
@@ -64,6 +68,16 @@ if (missing.length) {
   throw new Error(`missing: ${missing.join(', ')}`);
 }
 
+// The bridge's service worker: it answers localhost/<port>/ under this
+// page from gala's servers (bridge-sw.js); the page carries its requests
+// (page.mjs). Registered before the kernel starts, so a tab opened later
+// is under it.
+if (navigator.serviceWorker) {
+  await navigator.serviceWorker.register('./bridge-sw.js', { scope: './' })
+    .then(() => navigator.serviceWorker.ready)
+    .catch((e) => log(`web: page: no service worker for the bridge (${e.message})\n`));
+}
+
 const params = new URLSearchParams(location.search);
 const bytes = await fetchBytes('./gala_wasm.wasm');
 // The programs' files (the start menu's, and `cargo xtask wasm-serve
@@ -78,6 +92,11 @@ const page = mount({
   log,
   onFrame: (stats, s, f) => { status.textContent = statusLine(stats, s, f); },
   onTrap: (why) => { status.textContent = why; },
+  onServing: (url) => {
+    const link = document.getElementById('serving');
+    link.hidden = !url;
+    if (url) link.href = url;
+  },
 });
 canvas.focus();
 await page.gala.whenBlock();

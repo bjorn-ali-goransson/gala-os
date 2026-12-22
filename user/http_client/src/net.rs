@@ -292,16 +292,19 @@ impl Conn {
                 t.port,
                 host_timeout(t.receive_timeout),
             )?;
-            return Ok(Conn {
-                dll: t.dll,
-                socket: usize::MAX,
-                tls: None,
-                raw: Vec::new(),
-                target: Vec::new(),
-                send_timeout: t.send_timeout,
-                receive_timeout: t.receive_timeout,
-                host: Some(exchange),
-            });
+            // A loopback host is this machine: its own sockets (below).
+            if exchange.carried() {
+                return Ok(Conn {
+                    dll: t.dll,
+                    socket: usize::MAX,
+                    tls: None,
+                    raw: Vec::new(),
+                    target: Vec::new(),
+                    send_timeout: t.send_timeout,
+                    receive_timeout: t.receive_timeout,
+                    host: Some(exchange),
+                });
+            }
         }
         // SAFETY: Winsock's start, balanced by Drop's WSACleanup.
         let started = unsafe {

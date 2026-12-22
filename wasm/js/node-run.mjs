@@ -5,8 +5,10 @@
 //
 // --bundle=<file>: the files `run=` (or `lxrun=`, a Linux program) runs and
 // loads (xtask's wasm::bundle; kernel/src/web/bundle.rs). `{http_port}` in the command line starts the
-// test HTTP server below on 127.0.0.1 and stands for its port (programs'
-// requests are carried by Node's fetch: wasm/js/http.mjs). When `run=` or
+// test HTTP server below on 127.0.0.1 and stands for its port; programs
+// name it `hosthttp.test` (TEST_HOST), which Node's fetch reaches at
+// 127.0.0.1 (http.mjs's `hosts`): a loopback name would be gala's own
+// machine, whose requests go to gala's sockets, not the page's fetch. When `run=` or
 // `lxrun=` ends, node-run exits with the last program's exit status (its
 // low byte; 1 for a status whose low byte is 0; a Linux program's is its
 // exit code).
@@ -14,7 +16,12 @@
 // The kernel's log goes to standard error. Each line on standard input is
 // a command, answered by one line on standard output (the protocol is in
 // xtask/src/wasm.rs): pointer <x> <y> <buttons>, key <DOM code> <down|up>,
-// wheel <notches>, frame <file>, dump, end. Exits 2 when a kernel thread
+// wheel <notches>, frame <file>, dump, end, bridge <METHOD> <port> <path>
+// (a request to a server inside gala, carried as the page's service
+// worker's are: bridge.mjs's `serveBridge` on a MessageChannel; the reply
+// `bridged <status> <bytes> <title>`, or with a file after the path whether
+// the body is that file's bytes, or `not bridged <failure> <why>`).
+// Exits 2 when a kernel thread
 // trapped (after its line in the log), 0 when standard input ends.
 // Programs' console output goes to standard error with the log, written
 // by their Workers (worker.mjs); standard output carries the replies.
@@ -29,6 +36,7 @@ import { testServer } from './test-server.mjs';
 import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Gala, CONTROL, hostArch, toPPM } from './gala.mjs';
+import { serveBridge } from './bridge.mjs';
 
 const argv = process.argv.slice(2);
 const bundleArg = argv.find((a) => a.startsWith('--bundle='));
@@ -44,6 +52,10 @@ async function httpServer() {
   server.unref();
   return server.address().port;
 }
+
+// The test server's name (no loopback name: ARCHITECTURE "HTTP carried by
+// the host"), as hosthttp_test has it.
+const TEST_HOST = 'hosthttp.test';
 
 const cmdline = givenCmdline.includes('{http_port}')
   ? givenCmdline.replaceAll('{http_port}', String(await httpServer()))
@@ -78,6 +90,7 @@ const gala = new Gala({
     process.exit(2);
   },
   onHttpFailure: ({ method, url, failure }) => log(`web: page: http: ${method} ${url} not carried (failure ${failure})\n`),
+  httpHosts: { [TEST_HOST]: '127.0.0.1' },
 });
 log(`web: page: Node ${process.version} (JSPI ${gala.jspi ? 'present' : 'missing'}), memory ${gala.memory.buffer.byteLength >> 20} MiB at start, ${gala.cpus} CPUs${bundle ? `, a bundle of ${bundle.byteLength} bytes` : ''}\n`);
 gala.start(await hostArch());
@@ -91,6 +104,33 @@ function workersLine() {
 }
 
 const reply = (line) => writeSync(1, `${line}\n`);
+
+// A bridged request as the page carries the service worker's: the
+// answer's messages on a MessageChannel's other port, gathered; the
+// reply names the status, the body's length and its <title>.
+async function bridged(request, file) {
+  const { port1, port2 } = new MessageChannel();
+  const chunks = [];
+  let head = null;
+  const done = new Promise((resolve) => {
+    port1.on('message', (m) => {
+      if (m.t === 'head') head = m;
+      else if (m.t === 'data') chunks.push(Buffer.from(m.bytes));
+      else resolve(m);
+    });
+  });
+  serveBridge(gala, request, (m, transfer) => port2.postMessage(m, transfer ?? []), log);
+  const last = await done;
+  port1.close();
+  if (last.t === 'error') return `not bridged ${last.failure} ${last.why}`;
+  const bytes = Buffer.concat(chunks);
+  if (file) {
+    const same = bytes.equals(readFileSync(file));
+    return `bridged ${head?.status} ${bytes.length} ${same ? 'the same as' : 'not the same as'} ${file}`;
+  }
+  const title = /<title>([^<]*)<\/title>/.exec(bytes.toString('latin1'))?.[1] ?? '-';
+  return `bridged ${head?.status} ${bytes.length} ${title}`;
+}
 // The reply to command `n`, after the log's line that the log is whole up
 // to the answer (the kernel's lines for it were written, synchronously,
 // before it answered).
@@ -131,6 +171,11 @@ async function command(n, line) {
       const ok = await gala.control(CONTROL.end, WAIT_MS);
       log(`web: page: ${workersLine()}\n`);
       return replyLogged(n, ok ? 'ended' : 'error no answer to end');
+    }
+    case 'bridge': {
+      const [method, port, path, file] = args;
+      const r = await bridged({ method, port: Number(port), path, headers: [['Accept', 'text/html']] }, file);
+      return reply(r);
     }
     default:
       return reply(`error ${name} is not a command`);
