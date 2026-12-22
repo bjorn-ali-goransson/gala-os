@@ -491,9 +491,110 @@ mod live {
         sid_string(&binary[..sid.len()], out).map_err(no_memory)
     }
 
+    /// A caller's listings of the processes (op 0), counted from its
+    /// first: a task manager's refresh, which a log line times every
+    /// `LISTINGS_LOGGED` of them (`note_listing`).
+    #[derive(Clone, Copy)]
+    struct Listings {
+        pid: u64,
+        count: u64,
+        /// The first's and the last's start (the monotonic clock), the
+        /// caller's CPU time at the first, the longest gap between two
+        /// starts, and the time the listings themselves took.
+        first_ns: u64,
+        last_ns: u64,
+        cpu_first_ns: u64,
+        longest_gap_ns: u64,
+        took_ns: u64,
+    }
+
+    const NO_LISTINGS: Listings = Listings {
+        pid: 0,
+        count: 0,
+        first_ns: 0,
+        last_ns: 0,
+        cpu_first_ns: 0,
+        longest_gap_ns: 0,
+        took_ns: 0,
+    };
+
+    /// A line every this many listings of a caller (its 10th, 20th, ...;
+    /// a task manager lists them every second).
+    const LISTINGS_LOGGED: u64 = 10;
+
+    /// The callers' listings (a slot per caller, the oldest reused).
+    static LISTINGS: crate::sync::IrqMutex<[Listings; 8]> =
+        crate::sync::IrqMutex::new([NO_LISTINGS; 8]);
+    static NEXT_LISTINGS: AtomicU64 = AtomicU64::new(0);
+
+    /// `caller` listed the processes from `start_ns` to now (the
+    /// monotonic clock): every LISTINGS_LOGGED listings, how often it
+    /// lists them, what its threads ran meanwhile (its CPU time: a task
+    /// manager's refresh and repaint, per listing) and what a listing
+    /// took (the query's own share of it).
+    fn note_listing(caller: &Process, start_ns: u64) {
+        let end = platform::monotonic_ns();
+        let cpu = caller.cpu_time_ns();
+        let pid = caller.id;
+        let done = {
+            let mut all = LISTINGS.lock();
+            let at = match all.iter().position(|l| l.pid == pid && l.count != 0) {
+                Some(i) => i,
+                None => {
+                    let i = NEXT_LISTINGS.fetch_add(1, Ordering::Relaxed) as usize % all.len();
+                    all[i] = Listings {
+                        pid,
+                        first_ns: start_ns,
+                        last_ns: start_ns,
+                        cpu_first_ns: cpu,
+                        ..NO_LISTINGS
+                    };
+                    i
+                }
+            };
+            let l = &mut all[at];
+            if l.count != 0 {
+                l.longest_gap_ns = l.longest_gap_ns.max(start_ns.saturating_sub(l.last_ns));
+            }
+            l.count += 1;
+            l.last_ns = start_ns;
+            l.took_ns += end.saturating_sub(start_ns);
+            let done = l.count.is_multiple_of(LISTINGS_LOGGED).then_some(*l);
+            if done.is_some() {
+                // The next line covers the listings from this one on.
+                *l = Listings {
+                    first_ns: start_ns,
+                    cpu_first_ns: cpu,
+                    longest_gap_ns: 0,
+                    took_ns: 0,
+                    ..*l
+                };
+            }
+            done
+        };
+        let Some(l) = done else { return };
+        let ms = |ns: u64| ns as f64 / 1e6;
+        // The gaps between the starts the line covers: the previous
+        // line's last listing to this one, or the first to this one.
+        let gaps = if l.count == LISTINGS_LOGGED { LISTINGS_LOGGED - 1 } else { LISTINGS_LOGGED };
+        let span = l.last_ns.saturating_sub(l.first_ns);
+        crate::info!(
+            "tasks: pid {pid} ({}) listed the processes {} times: the last {gaps} every {:.0} ms \
+             on average (longest {:.0} ms); its threads ran {:.1} ms per listing meanwhile (CPU \
+             time), a listing itself took {:.2} ms",
+            caller.name,
+            l.count,
+            ms(span / gaps),
+            ms(l.longest_gap_ns),
+            ms(cpu.saturating_sub(l.cpu_first_ns) / gaps),
+            ms(l.took_ns / LISTINGS_LOGGED.min(l.count)),
+        );
+    }
+
     /// Every running process of both personalities (GalaTasks op 0), for
     /// `caller`.
     pub fn processes(caller: &Process) -> Result<Vec<u8>, NtStatus> {
+        let start_ns = platform::monotonic_ns();
         // `process::running` keeps the ending ones (the state dump must
         // still show a process stuck in teardown); the list does not
         // (`still_themselves`).
@@ -599,6 +700,7 @@ mod live {
                 caller.id
             ),
         );
+        note_listing(caller, start_ns);
         Ok(out)
     }
 

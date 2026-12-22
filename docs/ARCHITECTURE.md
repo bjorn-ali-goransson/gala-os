@@ -702,15 +702,29 @@ the desktop are the same code.
   the website never builds the module; it takes the page bundle
   (`cargo xtask wasm-page`) that images.yml published from main's latest
   green commit, every file checked against the bundle's manifest.
+- **The network**: the TCP stack (`net::tcp::start(None, None, None)`,
+  as gala-um's) on its loopback interface alone, started after the NT
+  layer (`web: network: the loopback stack is up ...`): 127.0.0.1/8 and
+  ::1, its "net" thread a helper thread (no processor). A program sees
+  the machine gala-um's is and a QEMU boot without a card is: one
+  adapter, the software loopback (iphlpapi's tables, GetAdaptersAddresses,
+  none for GetAdaptersInfo), no gateway and no route off the machine,
+  so a connect elsewhere fails at once with STATUS_NETWORK_UNREACHABLE
+  (WSAENETUNREACH; ENETUNREACH for a Linux program). Winsock, AFD's
+  polls, UDP and a Linux program's sockets work over loopback
+  (`noroute_test`, `afd_poll_test`, `ipv6_test`, `udp_test`, lx_epoll,
+  lx_socket). HTTP is not the stack's: WinHTTP's and WinINet's requests
+  are the page's `fetch` whatever the stack offers ("HTTP carried by the
+  host"). The end-of-run report has the stack's `net:` line, the state
+  dump its `statedump: net:` lines.
 - **Width**: wasm32's `usize` is 32 bits; guest addresses stay `u64`.
   `ThreadId` keeps 24 bits of slot under 32-bit addresses
   (`sched::INDEX_BITS`).
 
-Limits: no disk (programs come in the bundle); no network below HTTP
-(WinHTTP and WinINet requests are the browser's `fetch`, "HTTP carried
-by the host"; Winsock has no network, and no TCP stack runs even over
-loopback, so a Linux program's TCP sockets fail: lx_epoll's and
-lx_socket's); programs are
+Limits: no disk (programs come in the bundle); no network off the
+machine below HTTP (WinHTTP and WinINet requests are the browser's
+`fetch`, "HTTP carried by the host"; sockets reach loopback only);
+programs are
 slow to paint (File Explorer about 1.9 s to its first idle with the
 translator, 12 s interpreted: ROADMAP WA milestone 6); a
 console program started from the start menu (the Hello window tile)
@@ -762,7 +776,11 @@ once as it had, and could not pin one (the processor number was always
   and interruption's return, each budget's end and each exit of
   translated code). At a point the thread moves if its
   quantum is spent while a queued thread may run there (to the queue's
-  tail: round robin) or if its mask no longer allows its processor.
+  tail: round robin) or if its mask no longer allows its processor, or
+  is **displaced**: a thread bound to its processor (below) waits for it
+  while the thread's mask allows a free one (`Moved::Displaced`).
+  Whenever the queue changes (`settled`), the holders that
+  `Processors::displaceable` names are poked to their next point.
   `SetThreadAffinityMask` on the caller moves it at its system call's
   return; on another running thread it sets the thread's stop word
   (`threads::poke`), so translated code leaves at its next block and the
@@ -774,7 +792,11 @@ once as it had, and could not pin one (the processor number was always
   (`deliver`).
 - **What programs see**: RDTSCP's TSC_AUX and NtGetCurrentProcessorNumber
   are the thread's processor; ContextSwitches (SystemProcessInformation)
-  counts the times it was given one.
+  counts the times it was given one; a thread's CPU time (its
+  KernelTime, what Task Manager shows) is the time it held a processor
+  (`cpus::held_ns`), and a processor's busy and idle times
+  (SystemProcessorPerformanceInformation) are its holders' added up
+  against the time since boot (`cpus::load`).
 
 Invariants:
 - A thread is on at most one processor, never both on one and queued;
@@ -794,8 +816,10 @@ Invariants:
 Observability: `smp: N CPUs online (gala's processors, quantum 10 ms;
 the host has H)` at boot; `web: processors: N; S switches onto one (Q
 after waiting for one), P preempted at a quantum's end, M moved by their
-affinity, Y yields handed on; longest wait for a processor T ms (thread
-K name); W waiting now` at the end of a run and in the state dump, which
+affinity, Y yields handed on, D moved to a free processor for a thread
+that could take no other; longest wait for a processor T ms (thread K
+name); W waiting now; ...; T timed wakes, past their deadline by mean M
+us, longest L us (under 0.1 ms a, ..., more f)` at the end of a run and in the state dump, which
 also lists each processor's thread (`statedump: web: processor K: thread
 N (name) for T ms`) and the queue; `web: thread N (name) leaves processor
 K: its affinity no longer allows it`; `web: thread N (name) waits
@@ -805,7 +829,8 @@ N (name) has passed no scheduling point for T ms while W threads wait
 for a processor` (once per processor and holder, after 1 s).
 
 Limits: a thread's kernel code is not preempted (a long system call
-keeps its processor to its return: the watchdog's line); a thread in the
+keeps its processor to its return: the watchdog's line), and so a
+displaced holder moves at its system call's return; a thread in the
 interpreter (not translated code) moves for its affinity at its
 budget's end, up to 100,000 instructions later; helper threads run
 beside the N processors (on Workers of their own).
@@ -814,7 +839,8 @@ Tests: `sched::cpus`'s host tests (free processors then the queue, the
 last processor preferred, a quantum handed on only to a waiting thread,
 7 threads on 3 processors all finishing without an idle processor,
 affinity as a hard mask, a mask that grows, a pinned thread moving at
-its next point, yields, a thread ending while queued); `wasm_smp_test`
+its next point, yields, a thread ending while queued, a holder displaced
+by a bound thread, a pinned one never); `wasm_smp_test`
 (the count is `cpus=`'s) and `wasm_smpsched_test` (pinning to each
 processor, RDTSCP and NtGetCurrentProcessorNumber following it, a
 shared-memory ping-pong on two processors with few context switches,
@@ -884,8 +910,16 @@ threads) keep Workers of their own in both: they block in
   (`cpus::park`'s `arm`), park: the stack suspends with the thread in no
   queue. A wake claims it under the same lock (`claim`) and gives it its
   processor back (`unpark`: queued bound, or at once if it is free). A
-  deadline or a watched word (HTTP's exchange state) is the tick
-  thread's (`watch_parked`, every millisecond).
+  parked thread's deadline and watched word (HTTP's exchange state) are
+  its processor's (`cpus::WATCHES[k]`): `gala_cpu_switch` hands them to
+  the Worker, which, idle, waits for the processor's word, the earliest
+  deadline (a timer to 1.5 ms before it, then a blocking
+  `Atomics.wait` for the rest: a `waitAsync` timeout is late by up to a
+  millisecond) and the watched words' `waitAsync`s, and resumes a due
+  thread itself (`resume(1)`, claimed there); a holder looks at its
+  processor's watches at each point (`cpus::due_on`) and claims the due
+  ones. With a Worker per thread, a wait's deadline is the thread's own
+  `Atomics.wait` to the nanosecond.
 - **The translator's slots** in a Worker's function table are the
   Worker's: a thread's cache of slots (`jit.rs`) and its compiles in
   flight are dropped when it runs on another Worker than before, and
@@ -933,9 +967,17 @@ its condition variable, and Workers no longer grow with a program's
 threads (the pool keeps one Worker ready for helper threads, against
 four).
 
-Limits: a parked thread's deadline or watched word is seen within the
-tick's millisecond, not at once; a thread bound to its processor waits
-for it while another is free (until its next boundary); helper threads
+Measured with `wake_test` (`cpus=2`, Node 24.24): timed wakes past
+their deadline by 250-300 µs on average (most under 0.25 ms; 840-857
+µs when the tick looked); a thread woken while its processor's holder
+spins runs after a median of 0.13-0.67 ms (9.9 ms, the holder's
+quantum, before the holder was displaced); with a Worker per thread
+180-200 µs and 70-100 µs.
+
+Limits: a parked thread's deadline is seen as late as the host's timer
+and its holder's next point allow (a holder in translated code reaches
+one at its next exit); a bound thread whose holder is in a long
+system call waits for its return; helper threads
 still cost a Worker each; the first turn of a processor's Worker pays
 for the module's instantiation there (the `on processors' Workers`
 thread starts).
@@ -950,7 +992,10 @@ switches (a starts, b resumes, c restarts), d suspensions, e stacks ended
 at a boundary; ...); M stacks ended at a boundary, X of them restarted on
 another Worker; H helper threads on Workers of their own`; `web:
 processors:` adds the handoffs (`stacks resumed or restarted` or
-`condition variables`) with their mean and longest; the state dump's
+`condition variables`) with their mean and longest, `d moved to a free
+processor ...` and the timed wakes; the workers line counts per Worker
+the resumes `for a parked thread's watch` and in all `N parked threads
+claimed for their watch by their processor's holder`; the state dump's
 `statedump: web: thread N (name): on processor K | parked (waiting) |
 waiting for a processor; a Worker of its own | its stack on processor
 K's Worker | no stack (moved: ...) | no Worker yet`; Node's `web: page:
@@ -959,7 +1004,14 @@ resident` at the end.
 
 Tests: `sched::cpus`'s host tests for binding (a bound thread waits for
 its processor while another is free, a free processor goes to the first
-queued thread that may run there, a bound point ignores the mask);
+queued thread that may run there, a bound point ignores the mask, the
+holder of a bound thread's processor displaced to a free one);
+`user/wake_test` (150 timed waits and delays of 1-3 ms with their
+lateness, early ones counted, not failed: Windows lets a wait shorter
+than the clock's resolution end early, its due time counted from the
+last tick, and the bare-metal kernel does too, a few in 150 under QEMU; a thread woken while processor 1 spins and its
+own processor 0's holder runs, its wake-to-run median under 2 ms):
+`wasm_wake_test` and `wasm_thread_wake_test`;
 `user/cpus_test` (2N + 1 threads spin on a shared barrier without
 system calls, so only preemption lets them all arrive, each seeing a
 processor number below N, as on Windows): `wasm_cpus_test`,
@@ -11815,7 +11867,12 @@ callback); the resolve and connect status callbacks do not fire;
 Content-Length is the server's, which is the encoded size when the
 browser decoded a Content-Encoding; a header the browser does not let a
 page set is left out; a thread waiting on the host is not interrupted
-before its time-out; no sockets (Winsock, FTP, SFTP).
+before its time-out; no sockets off the machine (Winsock, FTP, SFTP:
+the web platform's stack is loopback only). A request to a loopback
+address (127.0.0.1, localhost) goes to the host's loopback, not to
+gala's, so a program's own server there is not reached by WinHTTP
+(revocation_test's CRLs: it is not a wasm scenario), and a published
+page's request to the visitor's own machine is the browser's to allow.
 
 ## Processors
 
@@ -24927,7 +24984,11 @@ scheduling statistics). Tests: `taskmgr_test`, scenario `taskmgr`
   `has_network`).
 - Observability: OBSERVABILITY `process` events (`tasks query`, `tasks
   end`, `process terminate`), `tasks:` log lines (each caller's first
-  query, every end), and the ledger: `tasks`/`linux uninterruptible
+  query, every end; every 10th listing of the processes, `tasks: pid N
+  (name) listed the processes C times: the last G every X ms on average
+  (longest L ms); its threads ran Y ms per listing meanwhile (CPU time),
+  a listing itself took Z ms`, which tells a refresh that overruns its
+  timer from a slow query), and the ledger: `tasks`/`linux uninterruptible
   wait` (no record carries a D-state: gala's Linux waits are all
   interruptible) and taskmgr.exe's columns without a counter
   (`taskmgr.exe!Processes(Disk)`, `(Network)`, `(GPU)`, `(Power usage)`).

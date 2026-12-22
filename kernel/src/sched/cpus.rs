@@ -29,7 +29,11 @@
 //! thread, so only that processor can take it again, whatever its mask
 //! (the mask moves it at its next point at a user-mode boundary, where
 //! the glue asks for no binding). Work conservation is then: no processor
-//! is free while a queued thread may run there (`may_run`).
+//! is free while a queued thread may run there (`may_run`). A queued
+//! thread that may run on no free processor (bound, or pinned) waits for
+//! its processor's holder only until that holder's next point at a
+//! user-mode boundary, if the holder may use a free processor: it moves
+//! there (`Moved::Displaced`, `displaceable`), whatever its quantum.
 //!
 //! Nothing here reads a clock or blocks: times are given.
 
@@ -110,6 +114,9 @@ pub enum Moved {
     Migrated,
     /// It yielded and a queued thread may run there.
     Yielded,
+    /// A queued thread may run there and on no free processor, and its
+    /// mask allows a free one: it moves there, so that both run.
+    Displaced,
 }
 
 /// What a scheduling point did to the thread on processor `cpu`.
@@ -132,6 +139,7 @@ pub struct Counts {
     pub preempted: u64,
     pub migrated: u64,
     pub yielded: u64,
+    pub displaced: u64,
     /// The longest wait in the queue, and whose.
     pub longest_wait: u64,
     pub longest_tid: Tid,
@@ -305,6 +313,10 @@ impl Processors {
             return Point::Stays;
         } else if yielding {
             Moved::Yielded
+        } else if !bind && self.free_for(r.mask, None).is_some() {
+            // Whoever waits for this processor can take no free one (work
+            // conservation), and this thread can: no quantum to wait for.
+            Moved::Displaced
         } else if now.saturating_sub(r.slice) >= quantum {
             Moved::Preempted
         } else {
@@ -314,12 +326,24 @@ impl Processors {
             Moved::Preempted => self.counts.preempted += 1,
             Moved::Migrated => self.counts.migrated += 1,
             Moved::Yielded => self.counts.yielded += 1,
+            Moved::Displaced => self.counts.displaced += 1,
         }
         self.cpus[cpu as usize] = None;
         let next = self.hand_on(cpu, now);
         // Round robin: behind every thread that waited before it.
         let now_acq = self.acquire_bound(r.tid, r.mask, Some(cpu), bind.then_some(cpu), now);
         Point::Moved { why, next, now: now_acq }
+    }
+
+    /// The holders whose next point at a user-mode boundary moves them
+    /// (`Moved::Displaced`): a queued thread may run on their processor
+    /// and on no free one (bound to it, or its mask), and their mask
+    /// allows a free processor. The glue makes them reach that point soon.
+    pub fn displaceable(&self) -> impl Iterator<Item = Tid> + '_ {
+        (0..self.count()).filter_map(move |c| {
+            let r = self.running(c)?;
+            (self.wanted(c) && self.free_for(r.mask, None).is_some()).then_some(r.tid)
+        })
     }
 
     /// Thread `tid`'s affinity is now `mask`. A queued thread may then be
@@ -524,7 +548,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bound_thread_waits_for_its_processor_while_another_is_free() {
+    fn a_free_processor_is_not_given_to_a_thread_bound_elsewhere() {
         let mut p = Processors::new(2);
         assert_eq!(p.acquire(1, 0, None, 0), Acquired::Now(0));
         // Its stack is on processor 0's host thread: 1 is free, not for it.
@@ -532,9 +556,56 @@ mod tests {
         ok(&p);
         // An unbound thread queued behind it takes processor 1 at once.
         assert_eq!(p.acquire(3, 0, None, 2), Acquired::Now(1));
+        assert_eq!(p.displaceable().count(), 0);
         // 1's release skips nobody that may run there; 0's goes to 2.
         assert_eq!(p.release(1, 3), None);
         assert_eq!(p.release(0, 4), Some(Grant { tid: 2, cpu: 0, waited: 3 }));
+        ok(&p);
+    }
+
+    #[test]
+    fn the_holder_of_a_bound_threads_processor_moves_to_a_free_one() {
+        let mut p = Processors::new(2);
+        p.acquire(1, 0, None, 0);
+        // 2 is bound to processor 0, which 1 holds; processor 1 is free.
+        assert_eq!(p.acquire_bound(2, 0, Some(0), Some(0), 1), Acquired::Queued);
+        assert_eq!(p.displaceable().collect::<Vec<_>>(), [1]);
+        // In the middle of the kernel (bound itself) 1 cannot move.
+        assert_eq!(p.point_in(0, 2, Q, false, true), Point::Stays);
+        // At a boundary it moves, long before its quantum's end.
+        assert_eq!(
+            p.point(0, 3, Q, false),
+            Point::Moved {
+                why: Moved::Displaced,
+                next: Some(Grant { tid: 2, cpu: 0, waited: 2 }),
+                now: Acquired::Now(1)
+            }
+        );
+        ok(&p);
+        assert_eq!(p.displaceable().count(), 0);
+        assert_eq!(p.counts().displaced, 1);
+    }
+
+    #[test]
+    fn a_pinned_threads_processor_is_given_up_for_a_free_one() {
+        let mut p = Processors::new(2);
+        p.acquire(1, 0, None, 0);
+        p.acquire(2, 0, None, 0);
+        // 3 may run on processor 0 only; then 2 waits, and processor 1 is
+        // free.
+        assert_eq!(p.acquire(3, 0b01, None, 1), Acquired::Queued);
+        assert_eq!(p.release(1, 2), None);
+        ok(&p);
+        assert_eq!(p.displaceable().collect::<Vec<_>>(), [1]);
+        // A holder whose mask allows no free processor stays too.
+        p.set_mask(1, 0b01, 3).unwrap();
+        assert_eq!(p.displaceable().count(), 0);
+        assert_eq!(p.point(0, 4, Q, false), Point::Stays);
+        p.set_mask(1, 0, 5).unwrap();
+        assert!(matches!(
+            p.point(0, 6, Q, false),
+            Point::Moved { why: Moved::Displaced, now: Acquired::Now(1), .. }
+        ));
         ok(&p);
     }
 

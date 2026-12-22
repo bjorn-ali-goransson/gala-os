@@ -11,13 +11,13 @@ boots, is drawn on a canvas and takes the page's pointer, keys and wheel;
 programs run, their hot x86-64 code translated to WebAssembly and the
 rest in the interpreter (ARCHITECTURE "The translator to WebAssembly",
 "The x86-64 interpreter"), their files from the page's bundle: hello.exe and
-107 of gala-um's test programs pass as wasm scenarios
+115 of gala-um's test programs pass as wasm scenarios
 (`wasm_<program>`); GUI programs show their windows on the canvas
 (`wasm_gui_test`: gui_test_headless's screen check) and start from the
 desktop (`wasm_launch`: the start menu's tiles, Win+E: gui_test, File
 Explorer, Task Manager; `wasm_cmd`: the Command Prompt's tile and
 commands typed at gala's cmd.exe in its console window); Linux programs
-run through the same interpreter ("Linux programs": 67 of them as
+run through the same interpreter ("Linux programs": 71 of them as
 `wasm_lx_*` scenarios, forks included); the website publishes the page
 ("The published page").
 
@@ -246,6 +246,23 @@ InternetOpenUrlW) against `test-server.mjs` on a free port
 (`{http_port}` in the command line); Node's fetch has no CORS, so the
 refusal is a closed port.
 
+## Sockets
+
+The boot starts the kernel's TCP stack on its loopback interface alone,
+as gala-um does (`web: network: the loopback stack is up (127.0.0.1/8,
+::1); no network card, no route off the machine ...`): Winsock, AFD,
+UDP and Linux sockets between a page's programs work; nothing leaves
+the page through them (a browser page opens no sockets), so a program
+sees one adapter, the software loopback, and a connect off the machine
+fails with WSAENETUNREACH (ENETUNREACH). ARCHITECTURE "The web
+platform", the network. Tests: `wasm_noroute_test` (the adapters, the
+address table, connects off the machine, a loopback connection),
+`wasm_afd_poll_test`, `wasm_ipv6_test`, `wasm_udp_test`,
+`wasm_sshfwd_test`, `wasm_lx_epoll`, `wasm_lx_socket`. HTTP stays the
+page's `fetch` (above), also for a loopback URL: a program's own HTTP
+server on gala's loopback is not what WinHTTP reaches here
+(revocation_test is left out for it).
+
 ## Threads
 
 Every kernel thread is a Worker running the module on the one shared
@@ -307,7 +324,11 @@ page's `cpus` message), and each runs the threads its processor is
 given, one turn at a time (worker.mjs `cpuLoop`, ARCHITECTURE "Workers
 as CPUs"): a thread spawned there is admitted to a processor
 (`cpus::admit`) instead of `gala_spawn`; one that gives its processor up
-or waits suspends its stack in `gala_cpu_switch`; one that moves at a
+or waits suspends its stack in `gala_cpu_switch` (a parked one with its
+deadline and watched word, which the Worker waits for while idle: a
+timer, the word's `Atomics.waitAsync`, the last 1.5 ms in a blocking
+`Atomics.wait`, since a `waitAsync` timeout is up to a millisecond
+late); one that moves at a
 user-mode boundary ends its stack (`gala_thread_move`) and is restarted
 by whichever processor's Worker takes it (`gala_thread_resume`). The
 pool then keeps one Worker ready, for helper threads. Without JSPI, or
@@ -315,7 +336,8 @@ with `workers=thread`, each program thread has its Worker, which blocks
 on a condition variable of its own while it waits for a processor.
 `web: processors: ...` at `run=`'s end and in the end-of-run report says
 how they were shared (switches, preemptions, moves for an affinity,
-yields, the longest wait for one); the state dump lists each processor's
+yields, holders moved to a free processor for a thread bound to theirs,
+the longest wait for one, how late timed wakes were); the state dump lists each processor's
 thread and those waiting.
 
 ## The imports
@@ -397,11 +419,11 @@ checked against its expected.txt (`lx_expect::check_boot`) and node-run's
 exit status its exit code; `wasm_thread_lx_*` in the fallback mode,
 `wasm_trace_lx_hello` with `trace`, `wasm_lxrun_missing` a start that
 fails. lx_dyn and lx_dyn_pie (glibc, ld.so from C:) take about a second
-each in Node. Left out, named in `WASM_LX_PROGRAMS`: lx_epoll and
-lx_socket (TCP over loopback: the web platform starts no TCP stack),
-the scenarios a state dump ends, the long QEMU ones (busybox, httpd,
-GIMP, Inkscape) and the Wayland and X11 programs. The published page
-carries no Linux program yet (`PAGE_PROGRAMS`: ROADMAP WA milestone 4).
+each in Node; lx_epoll and lx_socket's TCP runs on the loopback stack
+("Sockets" above). Left out, named in `WASM_LX_PROGRAMS`: the scenarios
+a state dump ends, the long QEMU ones (busybox, httpd, GIMP, Inkscape)
+and the Wayland and X11 programs. The published page carries no Linux
+program yet (`PAGE_PROGRAMS`: ROADMAP WA milestone 4 has the plan).
 
 ## The web block
 
@@ -440,6 +462,11 @@ desktop through `desktop::inject` and bumps `read`.
   process's resident memory). The Worker mode chosen and why, and what
   each processor's Worker ran: `web: workers: ...` (ARCHITECTURE
   "Workers as CPUs", Observability).
+- The loopback stack: `web: network: the loopback stack is up ...` at
+  boot (or `... did not start (<why>)`), the stack's `net: ...` counters
+  and the sockets still open in the end-of-run report, `statedump: net:
+  loopback only; no card` and AFD's pending requests (`statedump: afd`)
+  in the state dump.
 - Each thread's start latency (from `spawn` to `start`): `web: thread
   N (name) started T ms after it was made, on a new Worker` when over
   10 ms (info: a new Worker is slow by nature, the boot's threads before
@@ -464,9 +491,10 @@ desktop through `desktop::inject` and bumps `read`.
   processors (Node; Chromium about the same), translated (`x64wasm=off`
   in brackets): the console host's first paint 2.1 s (8.8 s), File
   Explorer 1.9 s (12 s; in Chromium 11.5 s interpreted from the tile's
-  click), Task Manager's client area about
-  22 s interpreted (its frame at once; it repaints every second and
-  never goes idle).
+  click), Task Manager 0.8 s (2.6 s; `wasm_taskmgr`, cpus=2), which then
+  lists the processes and repaints every second (`tasks: pid N
+  (Taskmgr.exe) listed the processes ...`: every 1006 ms, its threads
+  running 166 ms of each second, 642 interpreted).
 - `web: booted in N ms; T threads` and `gala: boot ok` end the boot;
   `web: end of run: ...` (threads made, frames free, input read and
   refused) ends a run, after the ledger and the clock's statistics.
@@ -523,6 +551,12 @@ desktop through `desktop::inject` and bumps `read`.
 - **32-bit `usize`**: code that packs into a `usize` or shifts it by 32
   breaks on wasm32 (`ThreadId` keeps 24 bits of slot there); a constant
   wider than 32 bits fails to build, which is how the rest shows.
+- **An `Atomics.waitAsync` timeout is late**: by 0.2 ms on average and
+  up to a millisecond or more (Node 24; `Atomics.wait` is late by 0.15
+  ms, most under 0.25), and a 1 ms loop that looks at deadlines is late
+  by its own millisecond besides. A processor's Worker times its idle
+  wait to 1.5 ms before the earliest deadline and blocks the rest in
+  `Atomics.wait`, where nothing else can wake it but its word.
 - **Standard error is a non-blocking pipe** under wasm-test:
   `fs.writeSync` can fail with EAGAIN when the pipe is full, which in a
   Worker would trap the kernel thread; worker.mjs waits a millisecond

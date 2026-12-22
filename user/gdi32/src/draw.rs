@@ -57,6 +57,13 @@ fn uses_source(rop: u32) -> bool {
     ((t >> 2) & 0x33) != (t & 0x33)
 }
 
+/// Whether ternary raster operation `rop` reads the destination: its
+/// result differs between destination bits 0 and 1.
+fn uses_dest(rop: u32) -> bool {
+    let t = (rop >> 16) & 0xff;
+    (t >> 1) & 0x55 != t & 0x55
+}
+
 /// Whether ternary raster operation `rop` reads the pattern (the brush):
 /// its result differs between pattern bits 0 and 1.
 fn uses_pattern(rop: u32) -> bool {
@@ -80,6 +87,12 @@ pub extern "system" fn PatBlt(hdc: Handle, x: i32, y: i32, w: i32, h: i32, rop: 
         let (x0, y0) = dc.device_point(x, y);
         let (x1, y1) = dc.device_point(x.saturating_add(w), y.saturating_add(h));
         let (dx, dy, w, h) = norm(x0, y0, x1 - x0, y1 - y0);
+        if !uses_dest(rop) {
+            // One colour whatever is there (PATCOPY: FillRect; BLACKNESS,
+            // WHITENESS): a fill, a row at a time.
+            dc.fill(dx, dy, w, h, rop3(rop, p, 0, 0));
+            return 1;
+        }
         for yy in dy..dy + h {
             for xx in dx..dx + w {
                 if dc.visible(xx, yy) {

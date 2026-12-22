@@ -1637,6 +1637,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("ipv6_test", "ntdll.dll", "Windows/System32"),
     ("ipv6_test", "kernel32.dll", "Windows/System32"),
     ("ipv6_test", "ws2_32.dll", "Windows/System32"),
+    ("noroute_test", "ntdll.dll", "Windows/System32"),
+    ("noroute_test", "kernel32.dll", "Windows/System32"),
+    ("noroute_test", "ws2_32.dll", "Windows/System32"),
+    ("noroute_test", "iphlpapi.dll", "Windows/System32"),
     ("hostnet", "ntdll.dll", "Windows/System32"),
     ("hostnet", "kernel32.dll", "Windows/System32"),
     ("hostnet", "ws2_32.dll", "Windows/System32"),
@@ -4145,6 +4149,7 @@ const USER_PROGRAMS: &[&str] = &[
     "smp_test",
     "smpsched_test",
     "cpus_test",
+    "wake_test",
     "smpmem_test",
     "smpcow_test",
     "vmcycle_test",
@@ -4270,6 +4275,7 @@ const USER_PROGRAMS: &[&str] = &[
     "sshfwd_test",
     "hostnet_test",
     "ipv6_test",
+    "noroute_test",
     "winsock_async_test",
     "udp_test",
     "process_test",
@@ -9145,6 +9151,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // How soon a waiting thread runs again: timed wakes reported, and
+        // a thread woken while its processor spins and another is free
+        // runs at once (ARCHITECTURE "Workers as CPUs"; on the web,
+        // `wasm_wake_test` and its twin).
+        name: "wake_test",
+        cmdline: "qemu_exit run=wake_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " timed wakes, past what was asked by mean ",
+            "wake_test: a thread woken while processor 1 spins: 20 rounds",
+            "wake_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         name: "smpmem_test",
         cmdline: "qemu_exit run=smpmem_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -9770,6 +9791,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=ipv6_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["ipv6_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // A machine with no network adapter (QEMU's `-nic none`, gala-um,
+        // the web platform): loopback alone, and no route off it.
+        name: "noroute_test",
+        cmdline: "qemu_exit run=noroute_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["noroute_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // A page from the host network: hostnet_test fetches
@@ -20989,6 +21018,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "iphlpapi_test",
     "ipv6_test",
     "isa_test",
+    "noroute_test",
     "xm_test",
     "xstate_test",
     "kernel32_clr_test",
@@ -25302,6 +25332,36 @@ const WASM_LAUNCH_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// Task Manager on the page (`wasm_taskmgr`, ROADMAP WA milestone 4): the
+/// start menu's Task Manager tile, its window's frame, then ten of its
+/// one-second refreshes (the kernel's `tasks:` line for its tenth
+/// listing of the processes, which times them).
+const WASM_TASKMGR_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "web: input thread reads the page's input",
+    steps: &[
+        ScreenStep {
+            after: "",
+            // The start menu, from its middle to the Task Manager tile
+            // (592, 242), a click.
+            input: &["sendkey meta_l", "mouse_move -48 -158", "mouse_button 1", "mouse_button 0"],
+            pixels: &[],
+        },
+        ScreenStep {
+            after: "desktop: shown window 'Task Manager'",
+            input: &[],
+            pixels: &[
+                PixelCheck::AnyIn(130, 48, 100, 16, 0x1b1b1b), // its caption's title
+                PixelCheck::AnyIn(1128, 48, 16, 16, 0x1b1b1b), // its close button
+            ],
+        },
+        ScreenStep {
+            after: "(Taskmgr.exe) listed the processes 10 times",
+            input: &[],
+            pixels: &[],
+        },
+    ],
+};
+
 const START_MENU_SCREEN: ScreenCheck = ScreenCheck {
     marker: "start_menu_test: ready",
     steps: &[
@@ -26185,6 +26245,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),
     ("wasm_gui_test", GUI_TEST_SCREEN),
     ("wasm_launch", WASM_LAUNCH_SCREEN),
+    ("wasm_taskmgr", WASM_TASKMGR_SCREEN),
     ("wasm_cmd", CMD_PROMPT_SCREEN),
     ("install_to_disk", DESKTOP_AT_BOOT_SCREEN),
     ("install_bios", DESKTOP_AT_BOOT_SCREEN),
