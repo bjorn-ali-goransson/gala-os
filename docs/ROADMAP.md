@@ -7472,13 +7472,12 @@ Firefox and Safari are not supported for now.
    - Done in gala-um: Linux programs through the interpreter (`um
      --interp` with an ELF; a thread's SYSCALL goes to `lx::dispatch`,
      its FS and GS from the platform after each call,
-     `Host::user_bases`): 38 `lx_` scenarios in `INTERP_PROGRAMS`.
-     lx_dyn and lx_dyn_pie stay out: glibc finds no ISA level in the
-     interpreter's CPUID profile, whose vendor ("GalaWasmCPU ") is not
-     one it reads the feature leaves for, and refuses to start ("CPU ISA
-     level is lower than required"; with GenuineIntel as the vendor
-     they pass, `um --interp-cpuid` tells it is the profile). Whether
-     the profile names a known vendor is the owner's question.
+     `Host::user_bases`): 38 `lx_` scenarios in `INTERP_PROGRAMS`;
+     glibc's dynamic ones (lx_dyn, lx_dyn_pie) pass too since the
+     profile's vendor is GenuineIntel (glibc finds no ISA level for a
+     vendor it does not know, and refuses to start), left to `um-test
+     --interp` for their 7-8 s each in a debug build (12 million
+     instructions, under 1 s in a release one).
    - Not yet: Linux programs on the web platform: `kernel/src/web` has
      no `run_linux` (gala-um's, `hosted::run_linux`, is the model: the
      ELF from the bundle into C:, `lx::exec::spawn`), the bundle carries

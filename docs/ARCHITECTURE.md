@@ -1734,7 +1734,9 @@ are never disassembled.
   too); a conversion to an integer that does not fit gives the integer
   indefinite (IE). The host's floating point is never used.
 - **CPUID** is one profile (`x64emu::cpuid`), what is implemented and
-  nothing more: vendor "GalaWasmCPU ", family 6; FPU, TSC, CX8, CMOV,
+  nothing more: vendor "GenuineIntel" (a vendor programs know, so they
+  read the feature leaves: glibc finds no ISA level for an unknown one
+  and refuses to start), the brand string gala's, family 6; FPU, TSC, CX8, CMOV,
   CLFSH, MMX, FXSR, SSE, SSE2, CX16, POPCNT, RDRAND (the platform's
   entropy through `Bus::rdrand`: the NT layer's, recorded and replayed),
   LAHF/SAHF, SYSCALL, NX, RDTSCP, long mode; a brand string. No SSE3

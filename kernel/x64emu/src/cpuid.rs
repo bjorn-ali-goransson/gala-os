@@ -7,8 +7,13 @@
 //! key). Bits from the SDM Vol. 2 CPUID tables; a bit is added when its
 //! instructions are (ARCHITECTURE "The x86-64 interpreter").
 
-/// Leaf 0's vendor: "GalaWasmCPU " in EBX, EDX, ECX order.
-pub const VENDOR: &[u8; 12] = b"GalaWasmCPU ";
+/// Leaf 0's vendor: "GenuineIntel" in EBX, EDX, ECX order. A vendor
+/// programs know, so that they read the feature leaves at all: glibc
+/// finds a processor's ISA level only for vendors it knows, and refuses
+/// to start below x86-64's baseline ("CPU ISA level is lower than
+/// required") on any other. What the profile implements is still only
+/// what its feature bits say; the brand string names the interpreter.
+pub const VENDOR: &[u8; 12] = b"GenuineIntel";
 /// Leaves 0x80000002-4: the brand string.
 pub const BRAND: &[u8; 48] = b"gala x86-64 user-mode interpreter\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
