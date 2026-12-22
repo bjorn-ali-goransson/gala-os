@@ -1946,6 +1946,26 @@ CI runs it in its own `wasm` job (the linux job's
 `cargo xtask test --no-wasm`). `cargo xtask wasm-serve` serves the page
 on 127.0.0.1:8080; `--check` loads it in Playwright's Chromium.
 
+- **Node 24 or later** (CI pins 24.24.0; xtask's `NODE_MAJOR` refuses
+  an older one; `XTASK_NODE=<node>` names the binary): its V8 has JSPI's
+  standard API unflagged (`WebAssembly.Suspending`,
+  `WebAssembly.promising`), which Workers as CPUs needs (ARCHITECTURE
+  "Workers as CPUs"). Node 22 has only an older experimental API. The
+  scenarios run with one Worker per processor (the log's `web: workers:
+  one per processor (the page has JSPI)`); the `wasm_thread_` twins
+  with one per thread (the fallback a page without JSPI gets);
+  `wasm-test --workers=thread|cpu` runs every scenario in one mode
+  (a scenario that chooses its own, as `wasm_cpus_test`'s
+  `workers=cpu`, keeps it).
+- **A program thread must not block a processor's Worker**: a new wait
+  in the web platform goes through `cpus::park` (or `cpus::off` where it
+  cannot park), never `js::wait` on a program thread alone, or every
+  thread of that Worker waits with it (`web: thread N blocks processor
+  K's Worker in Atomics.wait`). An import the kernel calls must return
+  before the thread suspends: a JavaScript frame between a thread's
+  start and its suspension makes the engine refuse it (`could not
+  suspend its stack`).
+
 - **A change to the NT layer or the desktop reaches WebAssembly too**:
   `cargo clippy -p kernel --lib --features web --target
   wasm32-unknown-unknown -- -D warnings` (CI's Clippy step) is the

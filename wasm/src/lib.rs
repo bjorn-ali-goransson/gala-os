@@ -27,6 +27,14 @@ pub extern "C" fn gala_thread_start(id: u32) {
     kernel::web::threads::start(id)
 }
 
+/// A moved program thread's restart (Workers as CPUs), on the Worker of
+/// the processor it was given, its stack pointer and storage set to its
+/// own (`kernel::web::threads::restart`).
+#[unsafe(no_mangle)]
+pub extern "C" fn gala_thread_resume(id: u32) {
+    kernel::web::threads::restart(id)
+}
+
 /// The shared memory's size as the kernel's heap last grew it
 /// (`kernel::web::memory::grown_to`): what worker.mjs compares with the
 /// size its own instance sees, at a thread's start and in a trap's lines.

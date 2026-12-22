@@ -65,6 +65,22 @@ unsafe extern "C" {
     fn gala_jit_bind(id: u32, ptr: *const u8, len: usize) -> u32;
     /// Module `id` is dropped: this Worker frees its slot.
     safe fn gala_jit_drop(id: u32);
+    /// Whether the page has JSPI's standard API (`WebAssembly.Suspending`,
+    /// `WebAssembly.promising`): 1 if it has.
+    safe fn gala_jspi() -> u32;
+    /// Workers as CPUs (cpus.rs): asks the page for `n` Workers, one per
+    /// processor, each running the thread its word of the `n` at `run`
+    /// names (worker.mjs `cpuLoop`).
+    safe fn gala_cpu_workers(n: u32, run: usize);
+    /// Workers as CPUs: suspends the calling thread's stack (a
+    /// `WebAssembly.Suspending` import: its Worker runs the next thread)
+    /// until its processor's Worker resumes it, holding the processor
+    /// again.
+    safe fn gala_cpu_switch();
+    /// Workers as CPUs: ends the calling thread's stack (a JavaScript
+    /// exception its Worker catches) for it to move: the Worker then
+    /// marks its launch block's stack gone (`live`).
+    safe fn gala_thread_move() -> !;
     /// Asks the page's main thread for HTTP operation `op` on the exchange
     /// at `x` (`super::http`; wasm/js/http.mjs answers in its words): the
     /// `len` bytes at `data` (copied before the call returns), and `n`
@@ -204,4 +220,20 @@ pub fn http(op: u32, x: usize, data: &[u8], p: usize, n: usize) {
 
 pub fn run_done(status: u32) {
     gala_run_done(status)
+}
+
+pub fn jspi() -> bool {
+    gala_jspi() == 1
+}
+
+pub fn cpu_workers(n: u32, run: usize) {
+    gala_cpu_workers(n, run)
+}
+
+pub fn cpu_switch() {
+    gala_cpu_switch()
+}
+
+pub fn thread_move() -> ! {
+    gala_thread_move()
 }

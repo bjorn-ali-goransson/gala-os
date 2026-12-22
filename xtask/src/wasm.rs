@@ -219,6 +219,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "console_test",
     "context_test",
     "cow_test",
+    "cpus_test",
     "cxx_throw",
     "d3dkmt_test",
     "dbghelp_test",
@@ -344,6 +345,56 @@ pub(crate) const WASM_DIFF_TWINS: &[&str] = &[
 pub(crate) const WASM_INTERP_TWINS: &[&str] =
     &["chain_test", "smc_test", "tso_test", "xmodify_test", "fpu_test", "isa_test"];
 
+/// Programs of WASM_PROGRAMS that also run on one processor (`cpus=1`,
+/// `wasm_cpu1_<name>`; ARCHITECTURE "Workers as CPUs"): every thread then
+/// waits for the one processor, so a wait, a suspension
+/// (kernel32_thread_test's), an APC and a thread's end all happen to
+/// threads waiting for it, and with Workers as
+/// CPUs every program thread shares one Worker. cpus_test's 3 spinning
+/// threads arrive only by preemption.
+pub(crate) const WASM_CPU1_TWINS: &[&str] =
+    &["cpus_test", "thread_test", "apc_test", "wait_test", "smpsched_test", "kernel32_thread_test"];
+
+/// Programs of WASM_PROGRAMS that also run with one Worker per thread
+/// (`workers=thread`, `wasm_thread_<name>`): the fallback where the page
+/// has no JSPI, kept tested on the programs of threads, waits, APCs,
+/// suspension (kernel32_thread_test's), processors and HTTP's kin (the I/O completion port) while
+/// the rest run with Workers as CPUs.
+pub(crate) const WASM_THREAD_TWINS: &[&str] = &[
+    "cpus_test",
+    "thread_test",
+    "apc_test",
+    "wait_test",
+    "smp_test",
+    "smpsched_test",
+    "kernel32_sync_test",
+    "kernel32_thread_test",
+    "timer_test",
+    "iocp_test",
+    "threadpool_test",
+    "tso_test",
+    "chain_test",
+];
+
+/// The Workers cpus_test's run is to report (`web: workers:` at `run=`'s
+/// end; ARCHITECTURE "Workers as CPUs"): its 2N + 2 program threads (N
+/// the `cpus`) on N Workers with Workers as CPUs (`multiplexed`, which
+/// its scenarios choose: `workers=cpu`), each on its own without. None
+/// for other programs.
+fn workers_lines(program: &str, cpus: u32, multiplexed: bool) -> Vec<String> {
+    if program != "cpus_test" {
+        return Vec::new();
+    }
+    let threads = 2 * cpus + 2;
+    vec![if multiplexed {
+        format!(
+            "web: workers: one per processor (workers=cpu): {cpus} Workers ran {threads} program threads"
+        )
+    } else {
+        format!("web: workers: one per thread (workers=thread): {threads} program threads and ")
+    }]
+}
+
 /// A wasm scenario of program `program` (its gala-um scenario's command
 /// line with `presenter=none` and `extra`, its expected lines with the
 /// interpreter's line and `more`): `wasm_<prefix><program>`.
@@ -375,7 +426,11 @@ fn program_scenario(program: &str, prefix: &str, extra: &str, more: &[String]) -
 pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
     let mut all = WASM_SCENARIOS.to_vec();
     for &program in WASM_PROGRAMS {
-        all.push(program_scenario(program, "", "", &[])?);
+        // cpus_test checks Workers as CPUs' Workers: it chooses that
+        // mode, which `--workers=thread` then leaves (its twin is that
+        // mode's).
+        let args = if program == "cpus_test" { "workers=cpu" } else { "" };
+        all.push(program_scenario(program, "", args, &workers_lines(program, 2, true))?);
     }
     for &program in WASM_DIFF_TWINS {
         if !WASM_PROGRAMS.contains(&program) {
@@ -392,6 +447,23 @@ pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
             return Err(format!("WASM_INTERP_TWINS: {program} is not in WASM_PROGRAMS"));
         }
         all.push(program_scenario(program, "interp_", "x64wasm=off", &[])?);
+    }
+    for &program in WASM_CPU1_TWINS {
+        if !WASM_PROGRAMS.contains(&program) {
+            return Err(format!("WASM_CPU1_TWINS: {program} is not in WASM_PROGRAMS"));
+        }
+        let mut more = vec![String::from("smp: 1 CPUs online (gala's processors")];
+        more.extend(workers_lines(program, 1, true));
+        let args = if program == "cpus_test" { "cpus=1 workers=cpu" } else { "cpus=1" };
+        all.push(program_scenario(program, "cpu1_", args, &more)?);
+    }
+    for &program in WASM_THREAD_TWINS {
+        if !WASM_PROGRAMS.contains(&program) {
+            return Err(format!("WASM_THREAD_TWINS: {program} is not in WASM_PROGRAMS"));
+        }
+        let mut more = vec![String::from("web: workers: one per thread (workers=thread)")];
+        more.extend(workers_lines(program, 2, false));
+        all.push(program_scenario(program, "thread_", "workers=thread", &more)?);
     }
     Ok(all)
 }
@@ -930,40 +1002,59 @@ impl Drop for NodeRun {
 }
 
 /// Node, which runs the module: `XTASK_NODE`, else `node` on the PATH.
+/// Node 24 or later: its V8 has JSPI's standard API unflagged
+/// (`WebAssembly.Suspending`, `WebAssembly.promising`), which Workers as
+/// CPUs need (the scenarios run with it, their `wasm_thread_` twins
+/// without it); CI pins NODE_PINNED.
 fn node() -> Result<PathBuf> {
     let node = std::env::var_os("XTASK_NODE").map_or_else(|| PathBuf::from("node"), PathBuf::from);
     let out = Command::new(&node).arg("--version").output().map_err(|e| {
         format!(
-            "wasm-test needs Node 22 or later ({node:?}: {e}); install it or set XTASK_NODE \
-             (docs/WORKFLOW.md, \"gala in WebAssembly\")"
+            "wasm-test needs Node {NODE_MAJOR} or later ({node:?}: {e}); install {NODE_PINNED} \
+             or set XTASK_NODE (docs/WORKFLOW.md, \"gala in WebAssembly\")"
         )
     })?;
     let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let major: u32 =
         version.trim_start_matches('v').split('.').next().unwrap_or("").parse().unwrap_or(0);
-    if major < 22 {
-        return Err(format!("wasm-test needs Node 22 or later, {node:?} is {version:?}"));
+    if major < NODE_MAJOR {
+        return Err(format!(
+            "wasm-test needs Node {NODE_MAJOR} or later (JSPI, for Workers as CPUs), {node:?} is \
+             {version:?}; install {NODE_PINNED} or set XTASK_NODE"
+        ));
     }
     Ok(node)
 }
 
+/// The oldest Node wasm-test takes, and the one CI pins (ci.yml's `wasm`
+/// job; docs/WORKFLOW.md).
+const NODE_MAJOR: u32 = 24;
+const NODE_PINNED: &str = "Node 24.24.0";
+
 /// `wasm_test_in` with no mode chosen (`cargo xtask test`'s).
 pub fn wasm_test(filter: Option<&str>) -> Result {
-    wasm_test_in(filter, None)
+    wasm_test_in(filter, None, None)
 }
 
 /// `cargo xtask wasm-test [filter] [--x64wasm=<off|on|diff>]`: builds the
 /// module and runs each scenario of WASM_SCENARIOS (those whose name
 /// contains `filter`) in Node. `--x64wasm=` runs them in that mode of the
 /// translator to WebAssembly (`x64wasm=` added to each command line that
-/// does not choose one itself: the twins). Without a filter, the
+/// does not choose one itself: the twins); `--workers=` likewise with
+/// `workers=` (one Worker per thread, or one per processor: Workers as
+/// CPUs). Without a filter, the
 /// translator's own tests run first (`translator_test`). A failure keeps
 /// the log, the last frame and the state dump in `target/failed/`.
-pub fn wasm_test_in(filter: Option<&str>, x64wasm: Option<&str>) -> Result {
+pub fn wasm_test_in(filter: Option<&str>, x64wasm: Option<&str>, workers: Option<&str>) -> Result {
     if let Some(mode) = x64wasm
         && !matches!(mode, "off" | "on" | "diff")
     {
         return Err(format!("wasm-test: --x64wasm={mode}: the modes are off, on and diff"));
+    }
+    if let Some(mode) = workers
+        && !matches!(mode, "thread" | "cpu")
+    {
+        return Err(format!("wasm-test: --workers={mode}: the modes are thread and cpu"));
     }
     if filter.is_none() {
         translator_test()?;
@@ -977,6 +1068,11 @@ pub fn wasm_test_in(filter: Option<&str>, x64wasm: Option<&str>) -> Result {
             && !s.cmdline.split_whitespace().any(|w| w.starts_with("x64wasm="))
         {
             s.cmdline = Box::leak(format!("{} x64wasm={mode}", s.cmdline).into_boxed_str());
+        }
+        if let Some(mode) = workers
+            && !s.cmdline.split_whitespace().any(|w| w.starts_with("workers="))
+        {
+            s.cmdline = Box::leak(format!("{} workers={mode}", s.cmdline).into_boxed_str());
         }
         let started = Instant::now();
         match run_scenario(&module, &s) {

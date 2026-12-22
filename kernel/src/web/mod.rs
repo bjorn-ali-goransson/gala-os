@@ -4,10 +4,11 @@
 //! top-level `wasm/` crate and its JavaScript loader (wasm/js).
 //!
 //! `Web` implements `nt::platform`'s traits with the page's means, as
-//! gala-um's `Um` does with a Linux process's: threads.rs (one Web Worker
-//! per thread, waits with `memory.atomic.wait32`, the page's clocks),
+//! gala-um's `Um` does with a Linux process's: threads.rs (Web Workers,
+//! waits with `memory.atomic.wait32` or parked, the page's clocks),
 //! cpus.rs (gala's processors: which program threads run, the kernel
-//! scheduler's policy over the Workers),
+//! scheduler's policy; one Worker per processor with the threads
+//! multiplexed on them through JSPI, or one per thread),
 //! memory.rs (a block of linear memory as physical memory, user spaces in
 //! software), block.rs (the frame the page draws and the input it
 //! brings) and js.rs (the imports: the log, the clock, random numbers,
@@ -216,8 +217,9 @@ impl Threads for Web {
     fn spawn(name: &'static str, entry: fn(usize), arg: usize) -> Result<ThreadId, SpawnError> {
         spawn_helper(name, entry, arg)
     }
-    /// A program's thread: a Worker of its own whose interpreter runs the
-    /// program's code (entry.rs).
+    /// A program's thread, whose interpreter runs the program's code
+    /// (entry.rs): on a Worker of its own, or with Workers as CPUs on its
+    /// processor's.
     fn spawn_user(
         name: &'static str,
         entry: fn(usize),
@@ -228,7 +230,9 @@ impl Threads for Web {
         // No event stream here.
         _client: u64,
     ) -> Result<ThreadId, SpawnError> {
-        threads::spawn(name, entry, arg, move || entry::init_thread(space, gs_base, personality))
+        threads::spawn_program(name, entry, arg, move || {
+            entry::init_thread(space, gs_base, personality)
+        })
     }
     fn current() -> ThreadId {
         threads::current()
@@ -396,6 +400,10 @@ pub fn boot() -> ! {
         threads::cpu_count(),
         crate::sched::QUANTUM_TICKS
     );
+    // `workers=<thread|cpu>`: one Worker per program thread, or one per
+    // processor with the threads multiplexed on them (cpus.rs); else the
+    // page's JSPI decides.
+    cpus::choose_workers(cmdline.value("workers"), js::jspi());
     crate::nt::init();
     // The page's files (the programs and their DLLs), as boot modules.
     bundle::load();
@@ -442,6 +450,7 @@ pub fn end_of_run() {
     );
     crate::info!("web: {}", threads::STARTS);
     crate::info!("web: {}", cpus::report());
+    crate::info!("web: {}", cpus::workers_report());
     // The processes still running (a desktop's): what the interpreter and
     // the translator did for each so far, as a process's end reports it.
     if let Ok(running) = crate::nt::process::running() {
@@ -457,5 +466,7 @@ pub fn end_of_run() {
 pub fn dump() {
     crate::info!("statedump: web: {} threads made; {}", threads::count(), threads::STARTS);
     crate::info!("statedump: web: {}", cpus::report());
+    crate::info!("statedump: web: {}", cpus::workers_report());
     cpus::dump();
+    threads::dump();
 }

@@ -7269,8 +7269,9 @@ Firefox and Safari are not supported for now.
   host thread per NT thread); the browser's main thread only draws and
   forwards input. A program thread runs only on one of gala's N
   processors (`cpus=`, the kernel scheduler's policy: milestone 6 step
-  3.1). Next, Workers as CPUs (step 3.2): one Worker per processor,
-  threads multiplexed on them through JSPI.
+  3.1), and where the page has JSPI one Worker per processor carries
+  them, a thread that waits suspending its stack (Workers as CPUs, step
+  3.2); one Worker per thread where it has not.
 - The desktop drawn by the Test presenter into a frame in shared
   memory, copied to a canvas when it changes; DOM input injected
   through SESSION_INPUT's path.
@@ -7599,24 +7600,30 @@ Firefox and Safari are not supported for now.
          at its yields; kernel32_sync_test 37,311 (10 preemptions); the
          thread, wait, lock, APC, I/O completion, timer and thread pool
          programs (13) pass at `cpus=1` as at 2.
-      2. Workers as CPUs: one Worker per processor, threads multiplexed
-         on them, a thread that gives its processor up suspending its
-         stack through JSPI (`WebAssembly.Suspending`/`promising`) and
-         its Worker running the next. Designed (ARCHITECTURE "Workers
-         as CPUs (the plan)": the switch, pinning to a Worker while a
-         thread has a stack, moving a thread at a user-mode boundary,
-         what must not block a processor's Worker), not started: it
-         waits for the owner's decisions there: (1) a Node with JSPI's
-         standard API for the tests (CI's Node 22.23 has only an older
-         experimental one), (2) one Worker per thread kept as the
-         mechanism where JSPI is missing (recommended) or dropped, (3)
-         whether it pays: the desktop with three programs makes 10
-         threads (10 Workers), so the measure first is Workers and
-         memory on real programs' starts and a JSPI switch's cost
-         against a Worker's handoff. Its tests: `user/cpus_test` (more
-         spinning threads than processors, only preemption lets them all
-         arrive), the thread, APC and suspension programs at `cpus=1`,
-         Workers made bounded by processors and helpers.
+      2. Done: Workers as CPUs (ARCHITECTURE "Workers as CPUs"). Where
+         the page has JSPI's standard API (Chrome and Edge 137, Node 24:
+         CI's pin is 24.24.0), one Worker per processor runs the program
+         threads its processor is given, a thread that gives it up in
+         the kernel suspending its stack (bound to that processor until
+         its next user-mode boundary), a thread that moves at a boundary
+         restarting on another Worker from its saved interpreter state,
+         and waits, sleeps and the page's HTTP answer parking the thread
+         off any queue. One Worker per thread stays as the fallback
+         (feature detection; `workers=thread|cpu` forces one). Measured:
+         `wasm_launch` 10 Workers against 15, 594 MiB resident against
+         654; kernel32_sync_test 9 against 39 (315 MiB against 442), a
+         resumption 18 µs on average against a condition variable's 32.
+         Tests: `user/cpus_test` (2N + 1 spinning threads, only
+         preemption lets them meet) at `cpus=2` and `cpus=1`, the
+         thread, APC, wait, smpsched and kernel32 thread programs at
+         `cpus=1`, every wasm scenario in the new mode and 14 in the
+         fallback (`wasm_thread_` twins). Open: a parked thread's
+         deadline is seen within the tick's millisecond (an
+         `Atomics.waitAsync` per deadline on the processor's Worker
+         would see it at once); a thread bound to a busy processor
+         waits while another is free until its next boundary; the
+         Firefox and Safari pages run the fallback until they ship
+         JSPI.
       gala's system DLLs built native and called from emulated code
       (as first written here) is not part of this step: it is XT step
       3's boundary (b) on the web, with the guest's memory not the

@@ -9,6 +9,13 @@
 // instantiates the module at once and waits for a thread to be offered,
 // then runs it as any other.
 //
+// A processor's Worker (`processor` in its first message: Workers as
+// CPUs, kernel/src/web/cpus.rs) runs program threads one at a time,
+// whichever holds its processor (`cpuLoop`), each on a stack of its own
+// through JSPI: a thread that gives the processor up suspends its stack
+// in the import `gala_cpu_switch` (a `WebAssembly.Suspending`), and the
+// loop runs the next.
+//
 // Runs in Node's worker_threads and in a browser's module Worker alike.
 
 import { POOL, joinMemory, poolOffer, poolTake } from './gala.mjs';
@@ -49,13 +56,32 @@ if (isNode) {
   writeLog = (text) => post({ t: 'log', text });
 }
 
-// What gala_thread_exit throws to leave the module.
+// What gala_thread_exit throws to leave the module, and what
+// gala_thread_move throws to end a thread's stack for it to move to
+// another processor's Worker.
 const EXIT = Symbol('gala thread exit');
+const MOVE = Symbol('gala thread move');
+
+// A program thread's launch block (kernel/src/web/threads.rs `Launch`),
+// in 32-bit words: the thread, its stack's top, its storage, how it
+// starts (0: fresh, 1: restart from its kept state), whether a stack of
+// it lives.
+const LAUNCH = { tid: 0, top: 1, tls: 2, state: 3, live: 4 };
 
 function run(init) {
-  const { module, memory, pool, poolSize, cmdline, origin, cpus, boot, poolNumber, bundle, worker } = init;
+  const { module, memory, pool, poolSize, cmdline, origin, cpus, boot, poolNumber, bundle, worker, processor, runAt, jspi } = init;
   let { id, stackTop, tls, name } = init;
   if (poolNumber !== undefined) name = `pool Worker ${poolNumber}`;
+  if (processor !== undefined) name = `processor ${processor}'s Worker`;
+  // A processor's Worker: the thread running on it now (its id), the
+  // stacks suspended on it (thread id -> { sp, tls, resume }), and the
+  // end of the current turn (`cpuLoop`).
+  let current = null;
+  const suspended = new Map();
+  let endTurn = null;
+  // Program threads that blocked this processor's Worker in Atomics.wait
+  // (each said once).
+  const blockedWarned = new Set();
   let exports;
   let words;
   let bytesView;
@@ -117,6 +143,13 @@ function run(init) {
       throw EXIT;
     },
     gala_wait: (addr, expected, ms) => {
+      if (current !== null && !blockedWarned.has(current)) {
+        // A wait that does not give the processor up: every thread of
+        // this Worker waits with it.
+        blockedWarned.add(current);
+        writeLog(`web: thread ${current} blocks ${name} in Atomics.wait (a wait that does not` +
+          ` park: the Worker's other threads wait with it)\n`);
+      }
       const r = Atomics.wait(i32(), (addr >>> 0) >>> 2, expected | 0, ms < 0 ? Infinity : ms);
       return r === 'ok' ? 0 : r === 'not-equal' ? 1 : 2;
     },
@@ -133,6 +166,17 @@ function run(init) {
       return 1;
     },
     gala_run_done: (status) => post({ t: 'done', status: status >>> 0 }),
+    // Workers as CPUs (kernel/src/web/cpus.rs).
+    gala_jspi: () => (jspi ? 1 : 0),
+    gala_cpu_workers: (n, run) => post({ t: 'cpus', n: n >>> 0, runAt: run >>> 0 }),
+    gala_cpu_switch: processor !== undefined && jspi
+      ? new WebAssembly.Suspending(() => cpuSwitch())
+      : () => {
+        throw new Error(`gala_cpu_switch on ${name}, which is no processor's Worker`);
+      },
+    gala_thread_move: () => {
+      throw MOVE;
+    },
     // HTTP the page's fetch carries (http.mjs, on the main thread): the
     // request's bytes copied now; the answer comes in the exchange's
     // words, which the kernel thread waits on.
@@ -168,6 +212,14 @@ function run(init) {
     writeLog(`web: Worker ${worker} (${name}) instantiated the module behind the heap: ${behind};` +
       ` joined, ${memoryLine()}\n`);
   }
+  if (processor !== undefined) {
+    cpuLoop().catch((e) => {
+      writeLog(`web: ${name} stopped: ${e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : e}\n`);
+      post({ t: 'trap', id: current ?? 0, name, message: String(e) });
+    });
+    return;
+  }
+
   // A pool Worker waits for its first thread; every Worker whose thread
   // ended goes back to the pool while it has fewer than `poolSize` idle
   // (the instance serves the next thread as a new one would: a thread is
@@ -223,5 +275,96 @@ function run(init) {
     post({ t: 'exit', worker, id, rejoin });
     if (!rejoin) return;
     waiting = true;
+  }
+
+  // The running thread gives its processor up in the middle of the
+  // kernel (`gala_cpu_switch`): its stack suspends here, with its stack
+  // pointer and storage kept for its resumption, and this turn ends.
+  function cpuSwitch() {
+    const rec = { sp: exports.__stack_pointer.value, tls: exports.__tls_base.value, resume: null };
+    const resumed = new Promise((r) => { rec.resume = r; });
+    suspended.set(current, rec);
+    endTurn({ suspended: true });
+    return resumed;
+  }
+
+  // Waits (without blocking this Worker's event loop, which resumes its
+  // stacks) while word `index` holds `value`.
+  async function waitWhile(index, value) {
+    const r = Atomics.waitAsync(i32(), index, value);
+    if (r.async) await r.value;
+  }
+
+  // A processor's Worker: runs the thread its processor's word names
+  // (`runAt`, kernel/src/web/cpus.rs `RUN`: the holder's launch block),
+  // one turn at a time: a suspended stack of it resumed (its stack
+  // pointer and storage set back first), or a fresh thread started (its
+  // storage initialized), or a moved one restarted (its storage kept)
+  // once no other stack of it lives. A turn ends when the thread
+  // suspends (it gave the processor up) or its stack ends (its end, or
+  // a move: then its launch block's `live` is cleared for the Worker
+  // that restarts it).
+  async function cpuLoop() {
+    const start = WebAssembly.promising(exports.gala_thread_start);
+    const restart = WebAssembly.promising(exports.gala_thread_resume);
+    const word = (runAt >>> 2) + processor;
+    if (isNode) setInterval(() => {}, 1 << 30); // keeps the Worker alive between turns
+    for (;;) {
+      const at = Atomics.load(i32(), word) >>> 0;
+      if (at === 0) {
+        await waitWhile(word, 0);
+        continue;
+      }
+      const w = at >>> 2;
+      const tid = Atomics.load(i32(), w + LAUNCH.tid) >>> 0;
+      const turn = new Promise((r) => { endTurn = r; });
+      const rec = suspended.get(tid);
+      if (rec) {
+        suspended.delete(tid);
+        current = tid;
+        exports.__stack_pointer.value = rec.sp;
+        exports.__tls_base.value = rec.tls;
+        rec.resume();
+      } else {
+        // A moved thread: its stack on another Worker ends first.
+        while (Atomics.load(i32(), w + LAUNCH.live) !== 0) await waitWhile(w + LAUNCH.live, 1);
+        // Its processor is still its own: only it gives it up.
+        const fresh = Atomics.load(i32(), w + LAUNCH.state) === 0;
+        Atomics.store(i32(), w + LAUNCH.live, 1);
+        current = tid;
+        exports.__stack_pointer.value = Atomics.load(i32(), w + LAUNCH.top) >>> 0;
+        const block = Atomics.load(i32(), w + LAUNCH.tls) >>> 0;
+        if (fresh) exports.__wasm_init_tls(block);
+        else exports.__tls_base.value = block;
+        // Settles when this stack ends, whichever turn that is in.
+        (fresh ? start : restart)(tid).then(
+          () => endTurn({ tid, w, error: new Error('its entry returned') }),
+          (error) => endTurn({ tid, w, error }),
+        );
+      }
+      const r = await turn;
+      current = null;
+      if (r.suspended) continue;
+      Atomics.store(i32(), r.w + LAUNCH.live, 0);
+      Atomics.notify(i32(), r.w + LAUNCH.live);
+      if (r.error === MOVE) continue;
+      if (r.error === EXIT) {
+        post({ t: 'exit', worker, id: r.tid, rejoin: false, processor });
+        continue;
+      }
+      const e = r.error;
+      const message = e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e);
+      if (typeof WebAssembly.SuspendError === 'function' && e instanceof WebAssembly.SuspendError) {
+        writeLog(`web: thread ${r.tid} could not suspend its stack on ${name} (a host call between` +
+          ` its start and its suspension, or an import that is not Suspending): ${message}\n`);
+      } else {
+        writeLog(`web: thread ${r.tid} trapped on ${name}: ${message}\n`);
+      }
+      writeLog(`web: thread ${r.tid} trapped on ${name}: its stack pointer at` +
+        ` ${exports.__stack_pointer.value >>> 0}, its storage at ${exports.__tls_base.value >>> 0}` +
+        ` (${exports.__tls_size.value} bytes); ${memoryLine()}\n`);
+      post({ t: 'trap', id: r.tid, name, message });
+      return;
+    }
   }
 }

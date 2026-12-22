@@ -69,6 +69,7 @@ const gala = new Gala({
   onDone: (status) => {
     const code = status === 0 ? 0 : (status & 0xff) || 1;
     log(`web: page: run= ended with status 0x${status.toString(16).padStart(8, '0')}; ${((performance.now() - gala.started) / 1000).toFixed(2)} s since the start; exit status ${code}\n`);
+    log(`web: page: ${workersLine()}\n`);
     process.exit(code);
   },
   onTrap: () => {
@@ -77,8 +78,16 @@ const gala = new Gala({
   },
   onHttpFailure: ({ method, url, failure }) => log(`web: page: http: ${method} ${url} not carried (failure ${failure})\n`),
 });
-log(`web: page: Node ${process.version}, memory ${gala.memory.buffer.byteLength >> 20} MiB at start, ${gala.cpus} CPUs${bundle ? `, a bundle of ${bundle.byteLength} bytes` : ''}\n`);
+log(`web: page: Node ${process.version} (JSPI ${gala.jspi ? 'present' : 'missing'}), memory ${gala.memory.buffer.byteLength >> 20} MiB at start, ${gala.cpus} CPUs${bundle ? `, a bundle of ${bundle.byteLength} bytes` : ''}\n`);
 gala.start(await hostArch());
+
+// The Workers the page made and the process's memory (Workers as CPUs'
+// measure: each Worker has its own instance of the module).
+function workersLine() {
+  const s = gala.stats();
+  const m = process.memoryUsage();
+  return `${s.workersMade} Workers made (${s.processorWorkers} for processors, ${s.poolTaken} threads started on the pool's, ${s.poolIdle} idle, ${s.rejoined} back to it after their thread), ${s.workers} running; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB shared, the process's ${(m.rss / 1048576).toFixed(1)} MiB resident`;
+}
 
 const reply = (line) => writeSync(1, `${line}\n`);
 // The reply to command `n`, after the log's line that the log is whole up
@@ -119,8 +128,7 @@ async function command(n, line) {
       return replyLogged(n, (await gala.control(CONTROL.dump, WAIT_MS)) ? 'dumped' : 'error no answer to dump');
     case 'end': {
       const ok = await gala.control(CONTROL.end, WAIT_MS);
-      const s = gala.stats();
-      log(`web: page: ${s.workersMade} Workers made (${s.poolTaken} threads started on the pool's, ${s.poolIdle} idle, ${s.rejoined} back to it after their thread), ${s.workers} running; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB\n`);
+      log(`web: page: ${workersLine()}\n`);
       return replyLogged(n, ok ? 'ended' : 'error no answer to end');
     }
     default:

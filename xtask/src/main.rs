@@ -4144,6 +4144,7 @@ const USER_PROGRAMS: &[&str] = &[
     "getprocaddress_test",
     "smp_test",
     "smpsched_test",
+    "cpus_test",
     "smpmem_test",
     "smpcow_test",
     "vmcycle_test",
@@ -4632,9 +4633,11 @@ commands:
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
                wasm-test [filter] [--x64wasm=<off|on|diff>: every scenario in that
-               mode of the translator to WebAssembly]; without a filter, the
-               translator's tests (kernel/x64wasm, in Node) first; `test
-               --no-wasm` leaves it out of the gate
+               mode of the translator to WebAssembly] [--workers=<thread|cpu>:
+               every scenario with one Worker per thread, or one per processor
+               (Workers as CPUs, JSPI; the default where Node has it)]; without
+               a filter, the translator's tests (kernel/x64wasm, in Node) first;
+               `test --no-wasm` leaves it out of the gate
   wasm-serve   build it and serve it to a browser on 127.0.0.1 (cross-origin
                isolated): wasm-serve [--port N] [--run=<program>.exe[,...]: serve
                their bundle; the URL it prints runs them] [--check: load it in
@@ -4784,6 +4787,7 @@ fn main() -> ExitCode {
         Some("wasm-test") => wasm::wasm_test_in(
             args.get(1).filter(|a| !a.starts_with("--")).map(String::as_str),
             args.iter().find_map(|a| a.strip_prefix("--x64wasm=")),
+            args.iter().find_map(|a| a.strip_prefix("--workers=")),
         ),
         Some("replay-test") => replay_test(release),
         Some("fault-test") => fault_test(
@@ -9126,6 +9130,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=smpsched_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["smpsched_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // More spinning threads than processors (2N + 1), met at a
+        // barrier only preemption lets them all reach (ARCHITECTURE
+        // "Workers as CPUs"; on the web, `wasm_cpus_test` and its twins).
+        name: "cpus_test",
+        cmdline: "qemu_exit run=cpus_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " threads met 00000003 times on ",
+            "cpus_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         name: "smpmem_test",

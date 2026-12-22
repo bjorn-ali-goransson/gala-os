@@ -22,6 +22,15 @@
 //! - a thread runs only on a processor its mask allows, but between the
 //!   mask's change and its next scheduling point (`point` moves it).
 //!
+//! A queued thread may be bound to one processor (`Queued::bound`): where
+//! each processor is a host thread that multiplexes the program threads
+//! (the web platform's Workers as CPUs), a thread that gave its processor
+//! up in the middle of the kernel left its call stack on that host
+//! thread, so only that processor can take it again, whatever its mask
+//! (the mask moves it at its next point at a user-mode boundary, where
+//! the glue asks for no binding). Work conservation is then: no processor
+//! is free while a queued thread may run there (`may_run`).
+//!
 //! Nothing here reads a clock or blocks: times are given.
 
 // Only in host tests and the web platform (std's allocator; a failure
@@ -56,8 +65,21 @@ pub struct Queued {
     pub mask: u64,
     /// The processor it ran on last (preferred when free).
     pub last: Option<u32>,
+    /// The one processor it may take (its call stack is there), whatever
+    /// its mask; None: any its mask allows.
+    pub bound: Option<u32>,
     /// Since when it waits.
     pub since: u64,
+}
+
+impl Queued {
+    /// Whether it may take processor `cpu`.
+    pub fn may_run(&self, cpu: u32) -> bool {
+        match self.bound {
+            Some(b) => b == cpu,
+            None => self.mask & (1 << cpu) != 0,
+        }
+    }
 }
 
 /// Who was given a processor by a step (the glue tells it).
@@ -193,23 +215,40 @@ impl Processors {
 
     /// Thread `tid` (not on a processor, not queued) wants one.
     pub fn acquire(&mut self, tid: Tid, mask: u64, last: Option<u32>, now: u64) -> Acquired {
+        self.acquire_bound(tid, mask, last, None, now)
+    }
+
+    /// `acquire`, for a thread bound to processor `bound` (if any): only
+    /// that one, free or as soon as it is given up.
+    pub fn acquire_bound(
+        &mut self,
+        tid: Tid,
+        mask: u64,
+        last: Option<u32>,
+        bound: Option<u32>,
+        now: u64,
+    ) -> Acquired {
         let mask = self.effective(mask);
-        match self.free_for(mask, last) {
+        let free = match bound {
+            Some(b) => self.cpus.get(b as usize).is_some_and(Option::is_none).then_some(b),
+            None => self.free_for(mask, last),
+        };
+        match free {
             Some(cpu) => {
                 self.put(cpu, tid, mask, now);
                 Acquired::Now(cpu)
             }
             None => {
-                self.queue.push_back(Queued { tid, mask, last, since: now });
+                self.queue.push_back(Queued { tid, mask, last, bound, since: now });
                 Acquired::Queued
             }
         }
     }
 
-    /// Hands free processor `cpu` to the first queued thread its mask
-    /// allows, if any.
+    /// Hands free processor `cpu` to the first queued thread that may run
+    /// there, if any.
     fn hand_on(&mut self, cpu: u32, now: u64) -> Option<Grant> {
-        let at = self.queue.iter().position(|q| q.mask & (1 << cpu) != 0)?;
+        let at = self.queue.iter().position(|q| q.may_run(cpu))?;
         let q = self.queue.remove(at)?;
         self.put(cpu, q.tid, q.mask, now);
         let waited = now.saturating_sub(q.since);
@@ -231,15 +270,30 @@ impl Processors {
 
     /// Whether a queued thread may run on `cpu`.
     fn wanted(&self, cpu: u32) -> bool {
-        self.queue.iter().any(|q| q.mask & (1 << cpu) != 0)
+        self.queue.iter().any(|q| q.may_run(cpu))
     }
 
     /// A scheduling point of the thread on `cpu` (a system call's return,
     /// a budget's end; `yielding`: NtYieldExecution, a zero sleep):
     /// whether it keeps the processor. `quantum` in the units of `now`.
     pub fn point(&mut self, cpu: u32, now: u64, quantum: u64, yielding: bool) -> Point {
+        self.point_in(cpu, now, quantum, yielding, false)
+    }
+
+    /// `point`; `bind`: the thread is in the middle of the kernel, its
+    /// call stack on `cpu`'s host thread: it does not move for its mask
+    /// here (at its next point at a user-mode boundary it does), and it
+    /// waits for `cpu` alone when it hands it on.
+    pub fn point_in(
+        &mut self,
+        cpu: u32,
+        now: u64,
+        quantum: u64,
+        yielding: bool,
+        bind: bool,
+    ) -> Point {
         let Some(r) = self.running(cpu) else { return Point::Stays };
-        let why = if r.mask & (1 << cpu) == 0 {
+        let why = if !bind && r.mask & (1 << cpu) == 0 {
             Moved::Migrated
         } else if !self.wanted(cpu) {
             if now.saturating_sub(r.slice) >= quantum {
@@ -264,7 +318,7 @@ impl Processors {
         self.cpus[cpu as usize] = None;
         let next = self.hand_on(cpu, now);
         // Round robin: behind every thread that waited before it.
-        let now_acq = self.acquire(r.tid, r.mask, Some(cpu), now);
+        let now_acq = self.acquire_bound(r.tid, r.mask, Some(cpu), bind.then_some(cpu), now);
         Point::Moved { why, next, now: now_acq }
     }
 
@@ -282,6 +336,10 @@ impl Processors {
         }
         let Some(at) = self.queue.iter().position(|q| q.tid == tid) else { return Ok(None) };
         self.queue[at].mask = mask;
+        // Bound to its processor: the mask moves it at its next point.
+        if self.queue[at].bound.is_some() {
+            return Ok(None);
+        }
         let Some(cpu) = self.free_for(mask, self.queue[at].last) else { return Ok(None) };
         let Some(q) = self.queue.remove(at) else { return Ok(None) };
         self.put(cpu, q.tid, q.mask, now);
@@ -308,8 +366,7 @@ impl Processors {
                 return Err("a thread both on a processor and queued (or queued twice)");
             }
             seen.push(q.tid);
-            if (0..self.count()).any(|c| q.mask & (1 << c) != 0 && self.cpus[c as usize].is_none())
-            {
+            if (0..self.count()).any(|c| q.may_run(c) && self.cpus[c as usize].is_none()) {
                 return Err("a processor free while a queued thread may run there");
             }
         }
@@ -463,6 +520,71 @@ mod tests {
                 now: Acquired::Queued
             }
         ));
+        ok(&p);
+    }
+
+    #[test]
+    fn a_bound_thread_waits_for_its_processor_while_another_is_free() {
+        let mut p = Processors::new(2);
+        assert_eq!(p.acquire(1, 0, None, 0), Acquired::Now(0));
+        // Its stack is on processor 0's host thread: 1 is free, not for it.
+        assert_eq!(p.acquire_bound(2, 0, Some(0), Some(0), 1), Acquired::Queued);
+        ok(&p);
+        // An unbound thread queued behind it takes processor 1 at once.
+        assert_eq!(p.acquire(3, 0, None, 2), Acquired::Now(1));
+        // 1's release skips nobody that may run there; 0's goes to 2.
+        assert_eq!(p.release(1, 3), None);
+        assert_eq!(p.release(0, 4), Some(Grant { tid: 2, cpu: 0, waited: 3 }));
+        ok(&p);
+    }
+
+    #[test]
+    fn a_free_processor_goes_to_the_first_queued_thread_that_may_run_there() {
+        let mut p = Processors::new(2);
+        p.acquire(1, 0, None, 0);
+        p.acquire(2, 0, None, 0);
+        // 3 is bound to processor 0, 4 to none.
+        assert_eq!(p.acquire_bound(3, 0, Some(0), Some(0), 1), Acquired::Queued);
+        assert_eq!(p.acquire(4, 0, None, 2), Acquired::Queued);
+        ok(&p);
+        // Processor 1 given up: 3 may not take it, 4 does.
+        assert_eq!(p.release(1, 5), Some(Grant { tid: 4, cpu: 1, waited: 3 }));
+        assert_eq!(p.release(0, 6), Some(Grant { tid: 3, cpu: 0, waited: 5 }));
+        ok(&p);
+    }
+
+    #[test]
+    fn a_bound_point_waits_for_the_same_processor_and_ignores_the_mask() {
+        let mut p = Processors::new(2);
+        p.acquire(1, 0, None, 0);
+        p.acquire(2, 0, None, 0);
+        p.acquire(3, 0, None, 0);
+        // Pinned to processor 1 while on 0: in the middle of the kernel it
+        // does not move for it.
+        assert_eq!(p.set_mask(1, 0b10, 1), Err(0));
+        assert_eq!(p.point_in(0, 2, Q, false, true), Point::Stays);
+        // A yield hands 0 on, and it waits for 0 again (its stack is there).
+        assert_eq!(
+            p.point_in(0, 3, Q, true, true),
+            Point::Moved {
+                why: Moved::Yielded,
+                next: Some(Grant { tid: 3, cpu: 0, waited: 3 }),
+                now: Acquired::Queued
+            }
+        );
+        ok(&p);
+        assert_eq!(p.queue().next().map(|q| q.bound), Some(Some(0)));
+        // A mask change does not grant a bound thread another processor.
+        assert_eq!(p.release(1, 4), None);
+        assert_eq!(p.set_mask(1, 0b11, 5), Ok(None));
+        ok(&p);
+        // Back on 0, at a boundary (no binding) its mask moves it.
+        assert_eq!(p.release(0, 6), Some(Grant { tid: 1, cpu: 0, waited: 3 }));
+        assert_eq!(p.set_mask(1, 0b10, 7), Err(0));
+        assert_eq!(
+            p.point_in(0, 8, Q, false, false),
+            Point::Moved { why: Moved::Migrated, next: None, now: Acquired::Now(1) }
+        );
         ok(&p);
     }
 

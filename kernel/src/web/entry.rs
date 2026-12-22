@@ -66,15 +66,14 @@ pub fn init_thread(space: SharedUserSpace, gs_base: u64, personality: Personalit
     super::cpus::start_thread();
 }
 
-/// The user-return hook (APCs, suspension, termination), then the
-/// processor's scheduling point (cpus.rs: a spent quantum, an affinity
-/// that moved the thread), where it holds no lock.
+/// The user-return hook (APCs, suspension, termination). The processor's
+/// scheduling point follows at the interpreter's loop's top
+/// (`Interpreted::boundary`).
 fn user_return(regs: &mut UserRegs) {
     if let Some(hook) = RETURN_HOOK.get() {
         // No 32-bit code runs here.
         hook(regs, false);
     }
-    super::cpus::point(false);
 }
 
 /// A system call: the personality's dispatcher, then the registers it
@@ -119,9 +118,13 @@ impl crate::arch::x64_interp::Host for Interpreted {
         user_return(&mut regs);
         regs
     }
-    /// A budget's end: the processor's scheduling point (cpus.rs).
-    fn budget_end() {
-        super::cpus::point(false);
+    /// Between two instructions, after any user-return hook: the
+    /// processor's scheduling point (cpus.rs: a spent quantum, an
+    /// affinity that moved the thread), where with Workers as CPUs the
+    /// thread may move to another processor's Worker (it keeps `cpu` and
+    /// its stack ends; `resume_user` goes on there).
+    fn boundary(cpu: &x64emu::Cpu) {
+        super::cpus::boundary(cpu);
     }
     fn take_interrupt() -> bool {
         super::threads::take_interrupt()
@@ -136,17 +139,37 @@ impl crate::arch::x64_interp::Host for Interpreted {
     }
 }
 
+/// The thread's address space, which `init_thread` gave it for good (a
+/// reference, not a clone: a stack that ends by a throw, at the thread's
+/// end or at a move to another Worker, drops nothing it holds).
+fn space() -> &'static super::memory::SpaceLock {
+    let space =
+        SPACE.with(|s| s.borrow().as_ref().map(|a| &**a as *const super::memory::SpaceLock));
+    match space {
+        // SAFETY: the address of the space `SPACE` holds, which
+        // `init_thread` set once and nothing clears or replaces: it lives
+        // as long as the thread's storage, which is the thread's for good
+        // (threads.rs); the reference is only used on this thread.
+        Some(p) => unsafe { &*p },
+        None => {
+            crate::error!(
+                "x64emu: thread {} has no address space",
+                super::threads::current().as_usize()
+            );
+            super::threads::exit();
+        }
+    }
+}
+
 /// Enters the program's code with `regs`: the interpreter runs it on this
 /// Worker from now on.
 pub fn enter_user(regs: &UserRegs) -> ! {
     let gs = GS_BASE.with(Cell::get);
-    let space = SPACE.with(|s| s.borrow().clone());
-    let Some(space) = space else {
-        crate::error!(
-            "x64emu: thread {} has no address space",
-            super::threads::current().as_usize()
-        );
-        super::threads::exit();
-    };
-    crate::arch::x64_interp::run::<_, Interpreted>(&*space, regs, gs)
+    crate::arch::x64_interp::run::<_, Interpreted>(space(), regs, gs)
+}
+
+/// Goes on with the program's code from `cpu`, which the thread kept when
+/// it moved here from another processor's Worker (`cpus::boundary`).
+pub fn resume_user(cpu: x64emu::Cpu) -> ! {
+    crate::arch::x64_interp::resume::<_, Interpreted>(space(), cpu)
 }
