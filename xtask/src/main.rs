@@ -4144,6 +4144,7 @@ const USER_PROGRAMS: &[&str] = &[
     "getprocaddress_test",
     "smp_test",
     "smpsched_test",
+    "cpus_test",
     "smpmem_test",
     "smpcow_test",
     "vmcycle_test",
@@ -9126,6 +9127,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=smpsched_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["smpsched_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // More spinning threads than processors (2N + 1), met at a
+        // barrier only preemption lets them all reach (ARCHITECTURE
+        // "Workers as CPUs"; on the web, `wasm_cpus_test` and its twins).
+        name: "cpus_test",
+        cmdline: "qemu_exit run=cpus_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " threads met 00000003 times on ",
+            "cpus_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         name: "smpmem_test",
