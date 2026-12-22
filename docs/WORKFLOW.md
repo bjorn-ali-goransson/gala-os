@@ -2137,6 +2137,15 @@ Pitfalls:
   faulting form.
 - **Clean room**: the SDM, the APM and the processor's observed
   behaviour only; no other emulator's source.
+- **A frame user code may have mapped is freed through
+  `mm::reach::free_user_frame`**, never `mm::free_frame` directly,
+  after the unmap moved the space's generation: an interpreted thread
+  may still be inside an access to it (ARCHITECTURE "Deferred frame
+  frees"). A new interpreter entry (a call of `x64emu::run` or a read
+  of guest memory through `SpaceBus` outside `x64_interp::run`) is
+  bracketed by `mm::reach::enter` and `leave`. A run whose `x64emu:`
+  report shows frames still waiting at its end has a thread counted
+  inside that never left.
 
 ### The x64 JIT
 

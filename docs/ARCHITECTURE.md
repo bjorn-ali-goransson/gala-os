@@ -1477,7 +1477,10 @@ ROADMAP WA milestone 2 and XT step 1: a program's x86-64 code run in
 software, one instruction at a time, where the processor cannot run it
 (the web platform) or should not (gala-um's `--interp`, its test bed:
 the same programs, the same NT layer, a processor that can say what it
-did). Correctness first; speed (a block cache, then a JIT) comes after.
+did). Correctness first; speed comes from the translators that use it as
+their reference and fallback (the web platform's to WebAssembly, the
+aarch64 kernel's JIT) and, for what they leave to it, the block cache
+planned below.
 Sources: the Intel SDM and the AMD64 APM, and the processor's observed
 behaviour (the native oracle below). No other emulator's source is read
 (QEMU, Bochs and Unicorn are not used as references); Microsoft binaries
@@ -1602,10 +1605,47 @@ are never disassembled.
   and `--interp-check-thread=<tid>` confine the steps to the stretch
   after the nth system call and to one thread, for a failure that
   comes late in a long run.
-- **Limits:** until the deferred frame frees (step 8), a frame another
-  thread unmaps and frees during one instruction's access to it can
-  still be written (each access checks the generation, the window is
-  the access itself). A striped compare-and-exchange (above) is not
+- **Deferred frame frees** (`mm::reach`). Each access checks the
+  space's generation, so one that checked it just before another thread
+  unmapped its page still lands in the frame. A frame a user space
+  unmapped is therefore freed through `mm::reach::free_user_frame`: at
+  once when no thread is inside the interpreter, else retired and freed
+  once every thread that was inside has left. A thread is inside from
+  `reach::enter` to `reach::leave`, which bracket each call of the
+  interpreter in `x64_interp::run` (`x64emu::run` or the space's
+  translated code: to the next system call, exception or budget), and
+  the lockstep check's step and code reads. An epoch scheme, as the
+  JIT's retired blocks: threads inside are counted by the parity of the
+  epoch they entered in; the epoch moves from e to e + 1 when no thread
+  of e - 1 is left; a frame retired in e is freed from e + 2.
+  **Invariant: no frame a user space unmapped is freed while a thread
+  that was inside the interpreter at the unmap is still inside.** The
+  lock-free test (`INSIDE`) is a Dekker pair with the generation: the
+  thread counts itself, a fence, then reads the generation at its next
+  access; the free follows the generation's move, a fence, then reads
+  the count. What goes through it: soft spaces' unmapped and replaced
+  owned frames (gala-um, the web platform), `UserSpace`'s deferred list
+  after the TLB shootdown (every kernel; on x86-64 nothing is ever
+  inside, so the free is immediate), and the frames sections own
+  (`UserMemory::free_frame`, freed after the views that mapped them).
+  One list for the system (`EPOCHS`), not per space: sections free
+  their frames with no space at hand. A frame whose retirement cannot be
+  recorded (no memory) is kept for good, counted, with a warning, as
+  `UserSpace` does. Reported at a run's end and at a state dump
+  (`x64emu: <image>: N frame frees deferred until no interpreted thread
+  could reach the frame (W still waiting, K kept for want of memory)`):
+  frames still waiting at the end name a thread counted inside that
+  never left. Host-tested: `mm::reach`'s tests.
+- **Limits:** heap pages mapped into user space do not go through
+  `mm::reach`: an image layout's pages (read-only to programs, so no
+  stale store reaches them) and a file's pages, which a writable view
+  maps and the file frees only when it is truncated or deleted after
+  its views are gone; a store begun before such a view's unmap could
+  land in a page freed just after it. A store begun before a protection
+  change can complete after the change returned (the processor's TLB
+  shootdown forbids that; the interpreter's generation check is per
+  access, and the store's re-check after it writes serves only the
+  code guard). A striped compare-and-exchange (above) is not
   atomic against another thread's LOCKed access of another width to the
   same bytes or its plain store into them, translated or interpreted:
   on the web platform `cas16_test` loses updates so and is not a
@@ -1613,11 +1653,62 @@ are never disassembled.
   CMPXCHG16B's bytes under the same lock (the translator's and the
   interpreter's LOCKed accesses at least; plain stores cannot be), a
   design change left until a program needs it: none met so far mixes
-  them. `--interp` does not run with `--sim` (whose scheduling points
-  are the processor's signals). Speed: about 25 million instructions
-  per second in a release build (median of the gala-um programs; 20-29
-  between the quartiles), 2-4 in a debug build: no block cache yet,
-  every instruction decoded every time.
+  them.
+  `--interp` does not run with `--sim` (whose scheduling
+  points are the processor's signals). Speed: about 25 million
+  instructions per second in a release build (median of the gala-um
+  programs; 20-29 between the quartiles), 2-4 in a debug build: every
+  instruction decoded every time (the block cache below is the plan).
+- **The block cache (planned; WA milestone 2 step 8).** Decoded
+  instructions kept by rip, so a hot instruction is fetched and decoded
+  once rather than at every run. What it is for: the code the
+  translators leave to the interpreter (cold code below the web
+  translator's `HOT` visits, refused instructions, pages written too
+  often), gala-um's `--interp` (the ratchet's cost, and debug builds in
+  particular) and the aarch64 kernel's `x64jit=off`. To be measured
+  before it is built: the share of an interpreted run spent in
+  `Bus::fetch` and `decode` (a profile of release gala-um on the
+  ratchet's slowest programs, `bcrypt_test`, `cert_test`, `gdi32_test`);
+  built only if that share promises at least twice the instructions per
+  second, and kept only if the ratchet's median shows it.
+  - **Where.** `x64emu` stays without allocation: it gains a run over
+    already decoded instructions (`run_decoded(cpu, bus, code, budget)`
+    with a `Code` trait that yields an instruction's decoding by rip, or
+    None to fall back to fetch and decode), and the cache is the
+    platform's (`x64_interp`): per thread, direct-mapped by rip (4096
+    entries, allocated fallibly when the thread first runs; without the
+    memory the thread runs uncached), so no lock and no sharing.
+  - **Invariant: a cached decoding is used only while no store can have
+    changed its bytes since they were fetched.** Through the space's
+    code guard, the one the translators use (`guard_code`,
+    `unguard_code`, today the web platform's and the aarch64 kernel's,
+    generalised to gala-um): a page whose bytes are cached is guarded,
+    read-only to the interpreter's TLB and the processor's; the first
+    store to it, from any thread or the kernel (`copy_in`), unguards it
+    and moves a per-space code generation, distinct from the mapping
+    generation (which moves at every change of any mapped page, a
+    VirtualFree or a protection change of data, so would empty the
+    cache far too often); every unmap, protection change or replacement of a
+    guarded page moves it too. Each thread compares the code generation
+    at each cached instruction's start (one load) and empties its cache
+    when it moved.
+  - **Self-modifying code** as `smc_test` asks: a store by the running
+    thread into its own following instructions unguards the page (the
+    store's `code_written`) and moves the code generation, which the
+    next instruction's check sees; another thread's store is seen at
+    the running thread's next instruction (x86 asks for no more without
+    a serializing instruction). A page written through a second mapping
+    of the same frames is not guarded by that mapping: such code needs
+    NtFlushInstructionCache, which empties the caches (the translators'
+    named limit, and what Windows asks of such a program).
+  - **Proved by** `smc_test` (in the ratchet: same thread, across
+    threads, protections toggled, freed and reallocated at the same
+    base, two views of one section) and `xmodify_test`, both in
+    `um-test --interp`; `um --interp-check` over the cached runs (the
+    processor's lockstep); a host unit test of the cache's invalidation
+    (a guarded page written, unmapped, protected; the code generation
+    moved by another thread); and the ratchet's `x64emu:` lines for the
+    speed.
 - **Not yet** (an `Unimplemented` exit: a ledger row and #UD): RCPPS and
   RSQRTPS, MMX, the 0F38/0F3A maps (SSSE3, SSE4.1), VEX, far control
   transfers to selectors other than 0x23 and 0x33 (#GP), the 32-bit
@@ -1641,7 +1732,7 @@ the same on Windows, gala-um, `--interp` and the web platform. The decoder's len
 instruction of gala's own x64 binaries in user/bin, and of its x86
 ones decoded in 32-bit mode (`cargo xtask x64emu-decode-check`).
 The programs: `cargo xtask um-test --interp`, the gala-um scenarios run
-interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 119 programs, from
+interpreted (`INTERP_PROGRAMS` in xtask, a ratchet: 124 programs, from
 hello and the tier-1 tests importing nothing to DLL-heavy ones).
 
 ## The x64 JIT on ARM64

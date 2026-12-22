@@ -16,10 +16,12 @@
 //! host platforms keep it in `FX` (`xsave`/`xrstor`/`set_mxcsr`); the
 //! aarch64 kernel in the thread's own FP/SIMD registers.
 //!
-//! Limit until the deferred frame frees (WA milestone 2 step 8): a
-//! translation is checked against the space's generation at every access,
-//! but a frame another thread unmaps and frees during one instruction's
-//! access to it can still be written.
+//! A translation is checked against the space's generation at every
+//! access, so an access that checked it just before another thread
+//! unmapped the page still lands in the frame: every call of the
+//! interpreter is bracketed by `mm::reach::enter` and `leave`, and a
+//! frame a user space unmapped is freed only once no thread that was
+//! inside then still is (`mm::reach`, the deferred frame frees).
 
 use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
@@ -888,7 +890,10 @@ pub fn shadow_step<S: GuestSpace>(space: &S, cpu: &mut Cpu, log: &mut StoreLog) 
         lookups: 0,
         misses: 0,
     };
-    x64emu::run(cpu, &mut Lockstep { shadow: ShadowBus { bus: &mut bus, log } }, 1)
+    let parity = crate::mm::reach::enter();
+    let exit = x64emu::run(cpu, &mut Lockstep { shadow: ShadowBus { bus: &mut bus, log } }, 1);
+    crate::mm::reach::leave(parity);
+    exit
 }
 
 /// The shadow bus of a lockstep check: what reads a value that moves
@@ -945,7 +950,10 @@ pub fn read_code<S: GuestSpace>(space: &S, rip: u64, out: &mut [u8; 15]) -> usiz
         lookups: 0,
         misses: 0,
     };
-    bus.fetch(rip, out).0
+    let parity = crate::mm::reach::enter();
+    let n = bus.fetch(rip, out).0;
+    crate::mm::reach::leave(parity);
+    n
 }
 
 #[cfg(host_std)]
@@ -988,6 +996,16 @@ pub fn account_run(work: &Work) {
 #[cfg(host_std)]
 pub fn report(image: &str) {
     TOTALS.report(image);
+    // The frees that waited for interpreted threads (`mm::reach`): frames
+    // still waiting at the end, or many kept, would name a thread counted
+    // inside that never left.
+    let (deferred, held, kept) = crate::mm::reach::stats();
+    if deferred | kept != 0 {
+        crate::info!(
+            "x64emu: {image}: {deferred} frame frees deferred until no interpreted thread could \
+             reach the frame ({held} still waiting, {kept} kept for want of memory)"
+        );
+    }
 }
 
 // ---- memory -----------------------------------------------------------
@@ -1100,8 +1118,9 @@ fn read_host(at: usize, buf: &mut [u8]) {
     let aligned = at.is_multiple_of(buf.len());
     // SAFETY: `at..at + buf.len()` lies in one frame of the HHDM that the
     // space maps for the program (`translate`); frames are never unmapped
-    // from the HHDM. Other threads access it only atomically or byte-wise,
-    // as here (the module's limit names a frame freed meanwhile).
+    // from the HHDM, and one unmapped meanwhile is not freed while this
+    // thread is inside the interpreter (`mm::reach`). Other threads access
+    // it only atomically or byte-wise, as here.
     unsafe {
         match buf.len() {
             8 if aligned => buf.copy_from_slice(
@@ -1437,6 +1456,9 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
         let started = crate::nt::platform::monotonic_ns();
         let mut jit = JitWork::default();
         let mode = cpu.cs;
+        // Inside the interpreter from here to its exit: no frame this
+        // thread may still be accessing is freed meanwhile (`mm::reach`).
+        let parity = crate::mm::reach::enter();
         let translated = if cpu.compat() && !space.translates_compat() {
             None
         } else {
@@ -1449,6 +1471,7 @@ pub fn run<S: GuestSpace, H: Host>(space: &S, regs: &UserRegs, gs_base: u64) -> 
             Some(exit) => exit,
             None => x64emu::run(&mut cpu, &mut bus, H::BUDGET),
         };
+        crate::mm::reach::leave(parity);
         let s = cpu.stats;
         H::account(&Work {
             retired: s.retired - counted.retired,
