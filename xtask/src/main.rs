@@ -20795,9 +20795,10 @@ fn um_test(release: bool, filter: Option<&str>) -> Result {
 /// tries others; `um-test --interp _` tries those with an underscore in
 /// their name). Programs that
 /// pass but take seconds each interpreted in a debug build (the
-/// threading and windowing tests, kernel32_test, cab_probe, the go_*
-/// programs but go_hello, gdi32, user32, controls, richedit, d2d1,
-/// dwrite, oleaut32, msxml, uisettings, ...) are left to that, all but
+/// threading and windowing tests, kernel32_sync_test and threadpool_test
+/// among them, cab_probe, the go_* programs but go_hello, gdi32, user32,
+/// controls, richedit, d2d1, dwrite, oleaut32, msxml, uisettings, ...)
+/// are left to that, all but
 /// the tier-1 fpu_test and a few that cover SSE floating point
 /// (com, gdiplus, msvcrt, pdh, ucrt, windowscodecs, go_hello), to keep
 /// the gate's cost to about a minute. comctl32_test passes in a release
@@ -20827,6 +20828,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "context_test",
     "cow_test",
     "cxx_throw",
+    "cxx_eh_test",
     "d3dkmt_test",
     "dbghelp_test",
     "dir_test",
@@ -20841,6 +20843,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "filemap_test",
     "fpu_test",
     "gdiplus_test",
+    "getprocaddress_test",
     "go_hello",
     "gpu_stub_test",
     "guard_test",
@@ -20862,11 +20865,13 @@ const INTERP_PROGRAMS: &[&str] = &[
     "kernel32_env_test",
     "kernel32_file_test",
     "kernel32_locale_test",
+    "kernel32_misc_test",
     "kernel32_pool_test",
     "kernel32_py_test",
     "kernel32_sys_test",
     "kernel32_system_test",
     "kernel32_thread_test",
+    "kernel32_test",
     "keyed_event_test",
     "kuser_test",
     "ledger_test",
@@ -20890,6 +20895,7 @@ const INTERP_PROGRAMS: &[&str] = &[
     "rtl_test",
     "section_test",
     "security_test",
+    "seh_test",
     "setupapi_test",
     "setupcab_test",
     "slc_test",

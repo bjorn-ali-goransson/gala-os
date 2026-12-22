@@ -7331,9 +7331,38 @@ Firefox and Safari are not supported for now.
       ARM64 (XT step 4.2). Left for when a program needs it: the SSE3
       bit in CPUID, RCPPS/RSQRTPS, MMX, SSSE3 and SSE4.1. #XM reaches
       programs as Windows reports it (`xm_test`, `x87_test`).
-   6. The memory and APC programs; 7. atomics and SMP; 8. `user/smc_test`,
-      the block cache and deferred frame frees; 9. kernel32 and the C
-      runtimes.
+   6. The memory and APC programs; 7. atomics and SMP.
+   8. `user/smc_test`, the block cache and deferred frame frees.
+      `smc_test` runs interpreted and is in the ratchet (every case:
+      same thread, across threads, protections toggled, a region freed
+      and reallocated, two views of one section), as `xmodify_test`
+      passes `um-test --interp`. Done: the deferred frame frees
+      (ARCHITECTURE "The x86-64 interpreter", "Deferred frame frees";
+      `mm::reach`, host-tested): a frame a user space unmapped, or a
+      section's, is freed only once no thread that was inside the
+      interpreter then still is (epochs over each call of the
+      interpreter), on gala-um, the web platform and the aarch64
+      kernel's x64 processes. Left, named there: heap pages a view maps
+      (an image layout's, a file's) are freed outside it. Next: the
+      block cache, agreed as designed in ARCHITECTURE ("The block
+      cache"): a profile of release gala-um's interpreted runs first
+      (the share of fetch and decode), then decoded instructions per
+      thread by rip behind the space's code guard and a code
+      generation, `smc_test` and `xmodify_test` its proof, the ratchet's
+      `x64emu:` lines its measure.
+   9. Done: kernel32 and the C runtimes. Every kernel32 and C/C++
+      runtime program gala-um runs passes interpreted (release build;
+      none needed a fix): kernel32_test (2.1M instructions, 0.7 s in a
+      debug build), kernel32_misc_test (1.9M, 0.9 s), cxx_eh_test (MSVC's
+      vcruntime140 and gala's ucrtbase; 1.6M, 0.6 s), seh_test (0.4M,
+      0.1 s) and getprocaddress_test (0.5M, 0.2 s) joined the ratchet;
+      kernel32_sync_test (11M, 4.5 s in a debug build, most of it its
+      own waits) and threadpool_test (2.8M, 3.5 s) pass and are left to
+      `um-test --interp` for their cost. msvcrt_test, ucrt_test,
+      cxx_throw and the kernel32_* rest were in already. Of the gala-um
+      programs outside the ratchet, every one that passes natively
+      passes interpreted but wintrust_test, over the deadline (named in
+      step 4).
    10. Done: the web platform's user mode (spawn and entry through the
       interpreter, the file bundle, `run=`, the console's line
       discipline), `wasm_hello` in Node (about 0.2 s from the start to
