@@ -1006,8 +1006,10 @@ Tests: `sched::cpus`'s host tests for binding (a bound thread waits for
 its processor while another is free, a free processor goes to the first
 queued thread that may run there, a bound point ignores the mask, the
 holder of a bound thread's processor displaced to a free one);
-`user/wake_test` (150 timed waits and delays of 1-3 ms, none early,
-with their lateness; a thread woken while processor 1 spins and its
+`user/wake_test` (150 timed waits and delays of 1-3 ms with their
+lateness, early ones counted, not failed: Windows lets a wait shorter
+than the clock's resolution end early, its due time counted from the
+last tick, and the bare-metal kernel does too, a few in 150 under QEMU; a thread woken while processor 1 spins and its
 own processor 0's holder runs, its wake-to-run median under 2 ms):
 `wasm_wake_test` and `wasm_thread_wake_test`;
 `user/cpus_test` (2N + 1 threads spin on a shared barrier without
