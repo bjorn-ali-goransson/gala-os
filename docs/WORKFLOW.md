@@ -2209,7 +2209,12 @@ Pitfalls:
   the others the forbidden outcomes. `cargo test -p x64jit --test diff
   locked_forms` checks each LOCKed form against the interpreter on the
   host. The probe's line says what the processor gave the JIT (`LSE`,
-  `loads LDAPR` or `LDAR`).
+  `loads LDAPR` or `LDAR`). `cas16_test` (x86-64, gala-um, `--interp`,
+  both twins) checks CMPXCHG16B against LOCKed accesses of other widths
+  and plain stores to its bytes; each `FAILED` line names the sum or the
+  count that lost updates. It is not a `wasm_` scenario: the web
+  platform's CMPXCHG16B holds a striped lock (ARCHITECTURE "The x86-64
+  interpreter", limits).
 
 Pitfalls:
 

@@ -199,7 +199,10 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
 /// udp_test and sshfwd_test (the web platform has no network),
 /// smp_test and smpsched_test (no processors to pin a thread to: the
 /// processor number does not follow the affinity), smpmem_test
-/// (passes, in 11 s).
+/// (passes, in 11 s), cas16_test (fails: WebAssembly's atomics stop at 8
+/// bytes, so the interpreter's CMPXCHG16B holds a striped lock that the
+/// other thread's LOCK XADD and plain stores do not take; ARCHITECTURE
+/// "The x86-64 interpreter", limits).
 pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "crash",
     "abi_test",

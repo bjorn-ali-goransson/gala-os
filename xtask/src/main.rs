@@ -4121,6 +4121,7 @@ const USER_PROGRAMS: &[&str] = &[
     "smc_test",
     "chain_test",
     "tso_test",
+    "cas16_test",
     "sysinfo_test",
     "threadinfo_test",
     "threadinput_test",
@@ -7912,6 +7913,7 @@ const ARM64_X64_TWINS: &[&str] = &[
     "smc_test",
     "chain_test",
     "tso_test",
+    "cas16_test",
     "smp_test",
     "vm_test",
     "isa_test",
@@ -8080,8 +8082,8 @@ const ARM64_X64_JIT_ONLY: &[&str] = &["fpu_test", "win32_misc_test", "xmodify_te
 /// The x64 twins also run with `x64jit=diff` (`arm_x64_diff_<name>`):
 /// blocks unchained, each run by the interpreter on a shadow first and
 /// compared, expecting the comparison's line with no divergence
-/// (ARCHITECTURE "The x64 JIT on ARM64"). Not here: xmodify_test and
-/// tso_test (their threads leave nothing to compare: another thread
+/// (ARCHITECTURE "The x64 JIT on ARM64"). Not here: xmodify_test,
+/// tso_test and cas16_test (their threads leave nothing to compare: another thread
 /// could change memory between the two runs) and chain_test (5M instructions, each block
 /// interpreted beside its translation: past the scenario's 120 s).
 /// Also not here: kernel32_test, pipe_test, actctx_test, msvcrt_test,
@@ -16491,6 +16493,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=tso_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["tso_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // LOCK CMPXCHG16B atomic against LOCKed accesses of other widths
+        // and plain stores to its 16 bytes (user/cas16_test).
+        name: "cas16_test",
+        cmdline: "qemu_exit run=cas16_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["cas16_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         name: "args_test",

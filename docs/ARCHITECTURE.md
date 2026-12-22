@@ -1567,9 +1567,17 @@ are never disassembled.
   direct-mapped software TLB of 256 pages over the page map, the
   frames' bytes through the HHDM with atomic loads (acquire) and stores
   (release), flushed whenever the space's generation (bumped by every
-  replace, protection change, unmap and move) differs. CMPXCHG of 16
-  bytes or across a page holds one of 16 striped locks, atomic against
-  other such exchanges but not against plain stores (a named limit).
+  replace, protection change, unmap and move) differs. A naturally
+  aligned compare-and-exchange of up to 8 bytes is the host's atomic;
+  CMPXCHG16B is the host processor's own 16-byte one (`cas16`: LOCK
+  CMPXCHG16B on x86-64, an LDAXP/STLXP loop on ARM64), atomic against
+  every other access to its bytes as the SDM makes a LOCKed instruction
+  (`user/cas16_test`: LOCK XADD and LOCK INC on its halves, plain stores
+  into it, from another processor). A split one (not naturally aligned,
+  or across a page) and CMPXCHG16B on the web platform (WebAssembly's
+  atomics stop at 8 bytes) hold one of 16 striped locks instead: atomic
+  against the other accesses under that lock, not against the host's
+  atomics or plain stores to the same bytes (a named limit, below).
   The thread's x87/SSE state is an FXSAVE image (`FX`) while the NT
   layer runs, which is what `xsave`, `xrstor` and `set_mxcsr` read and
   write; `xstate_enabled` is x87 and SSE; `nt::platform::cpuid` answers
@@ -1597,11 +1605,19 @@ are never disassembled.
 - **Limits:** until the deferred frame frees (step 8), a frame another
   thread unmaps and frees during one instruction's access to it can
   still be written (each access checks the generation, the window is
-  the access itself). `--interp` does not run with `--sim` (whose
-  scheduling points are the processor's signals). Speed: about 25 million
-  instructions per second in a release build (median of the gala-um
-  programs; 20-29 between the quartiles), 2-4 in a debug build: no block
-  cache yet, every instruction decoded every time.
+  the access itself). A striped compare-and-exchange (above) is not
+  atomic against another thread's LOCKed access of another width to the
+  same bytes or its plain store into them, translated or interpreted:
+  on the web platform `cas16_test` loses updates so and is not a
+  `wasm_` scenario. Lifting it there takes every access that can meet a
+  CMPXCHG16B's bytes under the same lock (the translator's and the
+  interpreter's LOCKed accesses at least; plain stores cannot be), a
+  design change left until a program needs it: none met so far mixes
+  them. `--interp` does not run with `--sim` (whose scheduling points
+  are the processor's signals). Speed: about 25 million instructions
+  per second in a release build (median of the gala-um programs; 20-29
+  between the quartiles), 2-4 in a debug build: no block cache yet,
+  every instruction decoded every time.
 - **Not yet** (an `Unimplemented` exit: a ledger row and #UD): RCPPS and
   RSQRTPS, MMX, the 0F38/0F3A maps (SSSE3, SSE4.1), VEX, far control
   transfers to selectors other than 0x23 and 0x33 (#GP), the 32-bit

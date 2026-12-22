@@ -7523,7 +7523,7 @@ Windows on ARM's x64 programs see its ARM64X DLLs (`nt::sysview`, the
 x64 view of System32: opens below System32 served from SysX8664 where
 it has the name, every name reported back System32's; ARCHITECTURE "x64
 programs on ARM64"; `user/sysdir_test`). The boundary is chosen (step 3
-below): x64 DLLs, the system call boundary translated. 72 x64
+below): x64 DLLs, the system call boundary translated. 73 x64
 scenarios pass as `arm_x64_*` twins (`ARM64_X64_TWINS`, a ratchet:
 hello, crash, threads, waits, files, sections, copy-on-write, images,
 the ledger, SMP, isa_test, whose SSE is the interpreter's own floating
