@@ -103,6 +103,60 @@ pub fn set_order(text: Option<&str>) {
     );
 }
 
+/// Where modules compile with Workers as CPUs: off the thread (a compile
+/// Worker per processor's Worker, the default) or on it
+/// (`x64wasm_compile=thread`, as the fallback always does).
+static OFF_THREAD: AtomicU8 = AtomicU8::new(1);
+
+/// `x64wasm_compile=<worker|thread>` from the command line (`None`: the
+/// default, worker); logged either way.
+pub fn set_compile(text: Option<&str>) {
+    let off = match text {
+        Some("worker") | None => true,
+        Some("thread") => false,
+        Some(other) => {
+            crate::warn!("x64wasm: unknown compile {other:?} (worker, thread); worker");
+            true
+        }
+    };
+    OFF_THREAD.store(u8::from(off), Ordering::Relaxed);
+    crate::info!(
+        "x64wasm: modules compile {}{}",
+        if off {
+            "off the thread, in a compile Worker, with Workers as CPUs (on it with one Worker \
+             per thread)"
+        } else {
+            "on the thread"
+        },
+        if text.is_some() { "" } else { " (the default)" }
+    );
+}
+
+/// `x64wasm_blocks=on`: the translated code marks the blocks that run
+/// (`Options::blocks_run`), and the report says how many of those
+/// translated ran (a measurement: four instructions per block entered).
+static BLOCKS_RUN: AtomicU8 = AtomicU8::new(0);
+
+/// `x64wasm_blocks=<on|off>` from the command line (`None`: off).
+pub fn set_blocks(text: Option<&str>) {
+    let on = match text {
+        Some("on") => true,
+        Some("off") | None => false,
+        Some(other) => {
+            crate::warn!("x64wasm: unknown blocks {other:?} (on, off); off");
+            false
+        }
+    };
+    BLOCKS_RUN.store(u8::from(on), Ordering::Relaxed);
+    if on {
+        crate::info!("x64wasm: x64wasm_blocks=on: the blocks that run are counted");
+    }
+}
+
+fn counting_blocks() -> bool {
+    BLOCKS_RUN.load(Ordering::Relaxed) != 0
+}
+
 fn enabled() -> bool {
     MODE.load(Ordering::Relaxed) != OFF
 }
@@ -130,6 +184,7 @@ fn options() -> Options {
     Options {
         max_insns: MAX_INSNS,
         ordered: ORDERED.load(Ordering::Relaxed) != 0,
+        blocks_run: counting_blocks(),
         ..Options::default()
     }
 }
@@ -147,6 +202,19 @@ static DEAD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// handed (by any thread it runs; `Thread::sweep`).
 static DEAD_SEEN: [core::sync::atomic::AtomicUsize; crate::sched::cpus::MAX] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; crate::sched::cpus::MAX];
+
+/// Per processor (Workers as CPUs), its Worker's arrivals from its
+/// compile Worker (wasm/js/x64wasm.mjs): `[ARRIVING, TAKEN]`, modules
+/// posted back and not yet taken (the compile Worker adds one after its
+/// post, the Worker takes one away when it took the module: briefly below
+/// 0 when the Worker was first), and modules taken, which tells a
+/// thread waiting for one to ask again. Read by the thread without a
+/// call: a thread whose compile arrived lets its Worker take it
+/// (`Thread::receive`).
+static ARRIVALS: [[AtomicU32; 2]; crate::sched::cpus::MAX] =
+    [const { [AtomicU32::new(0), AtomicU32::new(0)] }; crate::sched::cpus::MAX];
+const ARRIVING: usize = 0;
+const TAKEN: usize = 1;
 
 /// Every thread's mark (`x64wasm::shoot`): whether it is inside
 /// translated code, and of which space. A mark lives as long as its
@@ -184,6 +252,8 @@ struct Mod {
     blocks: Vec<(u64, u32, u32)>,
     first_page: u64,
     last_page: u64,
+    /// With `x64wasm_blocks=on`: its blocks seen running (bit j).
+    ran: u64,
 }
 
 /// What a rip is to the dispatcher.
@@ -349,7 +419,13 @@ impl Cache {
         space.jit.bytes += m.bytes.len();
         space.jit.modules.insert(
             id,
-            Mod { bytes: m.bytes, blocks, first_page: m.first_page, last_page: m.last_page },
+            Mod {
+                bytes: m.bytes,
+                blocks,
+                first_page: m.first_page,
+                last_page: m.last_page,
+                ran: 0,
+            },
         );
         // Its code pages: guarded (read-only to the program, so a write
         // to them reaches `page_written`), the other threads' TLBs
@@ -412,6 +488,15 @@ impl Cache {
     /// The bytes of module `id`, for a Worker that has not compiled it.
     fn bytes_of(&self, id: u32) -> Option<Vec<u8>> {
         self.modules.get(&id).and_then(|m| copy(&m.bytes))
+    }
+
+    /// `x64wasm_blocks=on`: module `id`'s blocks in `bits` ran; how many
+    /// of them for the first time.
+    fn ran(&mut self, id: u32, bits: u64) -> u64 {
+        let Some(m) = self.modules.get_mut(&id) else { return 0 };
+        let new = bits & !m.ran;
+        m.ran |= bits;
+        u64::from(new.count_ones())
     }
 
     /// The program (or the kernel for it) wrote to guarded page `page`:
@@ -542,10 +627,18 @@ struct Thread {
     dead_seen: usize,
     /// Its mark in `MARKS`: inside translated code or not.
     mark: &'static Mark,
+    /// Modules its Worker compiles off the thread for it (Workers as
+    /// CPUs) -> the Worker's count of arrivals taken (`ARRIVALS`'
+    /// `TAKEN`) when it last asked (it asks again once that moved), and
+    /// when it first asked.
+    pending: BTreeMap<u32, (u32, u64)>,
 }
 
 std::thread_local! {
     static THREAD: RefCell<Option<Thread>> = const { RefCell::new(None) };
+    /// Whether a compile of the thread's is in flight (its `pending` not
+    /// empty), for `one`'s count of instructions interpreted meanwhile.
+    static COMPILING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// `Thread::on` with one Worker per thread.
@@ -571,6 +664,7 @@ impl Thread {
             on: NOT_MULTIPLEXED,
             dead_seen: 0,
             mark,
+            pending: BTreeMap::new(),
         };
         t.clear_tlb();
         Some(t)
@@ -596,20 +690,23 @@ impl Thread {
     /// Worker's table, whichever thread of the Worker compiled them (a
     /// pool Worker serves thread after thread; the page ignores ids it
     /// does not hold).
-    fn sweep(&mut self) {
+    fn sweep(&mut self, work: &mut JitWork) {
         // With Workers as CPUs: slots learnt on another processor's
-        // Worker are not this one's (the thread moved).
+        // Worker are not this one's (the thread moved), nor are the
+        // compiles in flight there (asked again here).
         let here = super::cpus::here();
         let on = here.unwrap_or(NOT_MULTIPLEXED);
         if on != self.on {
             self.slots.clear();
+            self.pending.clear();
             self.on = on;
         }
         let dead = DEAD.lock().unwrap_or_else(|e| e.into_inner());
         for &id in &dead[self.dead_seen.min(dead.len())..] {
             self.slots.remove(&id);
-            if here.is_none() {
-                super::js::jit_drop(id);
+            self.pending.remove(&id);
+            if here.is_none() && super::js::jit_drop(id) {
+                work.stale += 1;
             }
         }
         self.dead_seen = dead.len();
@@ -617,9 +714,71 @@ impl Thread {
         if let Some(seen) = here.and_then(|k| DEAD_SEEN.get(k as usize)) {
             let from = seen.swap(dead.len(), core::sync::atomic::Ordering::Relaxed);
             for &id in &dead[from.min(dead.len())..] {
-                super::js::jit_drop(id);
+                // Dropped while its compile was in flight (or arrived and
+                // not yet installed): never installed.
+                if super::js::jit_drop(id) {
+                    work.stale += 1;
+                }
             }
         }
+    }
+
+    /// Workers as CPUs, a compile of the thread's in flight: when modules
+    /// arrived at its Worker that it has not taken, the thread lets it
+    /// take them (its stack suspends while the Worker's event loop runs:
+    /// the only place a posted module is received). A thread that never
+    /// gives its processor up would otherwise never see its modules.
+    fn receive(&mut self, work: &mut JitWork) {
+        let Some(words) = super::cpus::here().and_then(|k| ARRIVALS.get(k as usize)) else {
+            return;
+        };
+        if words[ARRIVING].load(Ordering::Acquire) as i32 <= 0 {
+            return;
+        }
+        let started = crate::nt::platform::monotonic_ns();
+        super::js::jit_receive(words.as_ptr() as usize);
+        work.receives += 1;
+        work.receive_ns += crate::nt::platform::monotonic_ns().saturating_sub(started);
+    }
+
+    /// Its compiles in flight, asked about again once its Worker took
+    /// arrivals since it last asked (`TAKEN` moved), after the dropped
+    /// list's news: those that arrived installed, those refused
+    /// forgotten. A module the thread does not
+    /// reach again leaves its list so, and the instructions interpreted
+    /// after are not counted as while compiling.
+    fn refresh(&mut self, work: &mut JitWork) {
+        let Some(words) = super::cpus::here().and_then(|k| ARRIVALS.get(k as usize)) else {
+            return;
+        };
+        let taken = words[TAKEN].load(Ordering::Acquire);
+        if self.pending.values().all(|&(seen, _)| seen == taken) {
+            return;
+        }
+        // Those dropped meanwhile first: out of the list, and the Worker
+        // told (it forgets them). The rest were live a moment ago, as a
+        // lookup's are.
+        self.sweep(work);
+        let at = words.as_ptr() as usize;
+        let now = crate::nt::platform::monotonic_ns();
+        self.pending.retain(|&id, (seen, asked)| {
+            if *seen == taken {
+                return true;
+            }
+            match super::js::jit_bind(id, &[], at) {
+                super::js::PENDING_NEW | super::js::PENDING => {
+                    *seen = taken;
+                    true
+                }
+                0 => false,
+                slot => {
+                    work.arrived += 1;
+                    work.arrival_ns += now.saturating_sub(*asked);
+                    self.slots.insert(id, slot);
+                    false
+                }
+            }
+        });
     }
 
     /// The TLB entries a MEM exit's access needs (`ctx.exit_va`,
@@ -670,32 +829,78 @@ fn call(slot: u32, ctx: *mut Ctx, block: u32) -> i32 {
     f(ctx as usize as u32, block)
 }
 
-/// The slot of module `id` in this Worker's table, compiling it from
-/// `bytes` (or the cache's) if the Worker has not: None if it cannot
-/// (the page's reason is in its log).
+/// What `slot_of` found.
+enum Slot {
+    /// In this Worker's table.
+    Ready(u32),
+    /// Compiling off the thread: the interpreter runs the region
+    /// meanwhile.
+    Pending,
+    /// The Worker could not compile it (the page's reason in its log).
+    Refused,
+}
+
+/// The slot of module `id` in this Worker's table: compiled from `bytes`
+/// (or the cache's) if the Worker has not got it, on the thread or, with
+/// Workers as CPUs, off it (`Slot::Pending` until it arrived).
 fn slot_of<M: Mirror>(
     t: &mut Thread,
     space: &SpaceLock<M>,
     id: u32,
     bytes: Option<Vec<u8>>,
     work: &mut JitWork,
-) -> Option<u32> {
+) -> Slot {
     if let Some(&slot) = t.slots.get(&id) {
-        return Some(slot);
+        return Slot::Ready(slot);
     }
-    let bytes = match bytes {
-        Some(b) => b,
-        None => space.lock().jit.bytes_of(id)?,
+    // `x64wasm=diff` compiles on the thread: which blocks it compares
+    // must not depend on when a compile Worker answers.
+    let words = super::cpus::here()
+        .filter(|_| OFF_THREAD.load(Ordering::Relaxed) != 0 && !diffing())
+        .and_then(|k| ARRIVALS.get(k as usize));
+    let taken = words.map_or(0, |w| w[TAKEN].load(Ordering::Acquire));
+    let asked = t.pending.get(&id).copied();
+    if asked.is_some_and(|(seen, _)| seen == taken) {
+        return Slot::Pending;
+    }
+    // Asked before: the Worker has its bytes (or forgot them: 0, then
+    // asked again with them).
+    let bytes = match (asked, bytes) {
+        (Some(_), _) => Vec::new(),
+        (None, Some(b)) => b,
+        (None, None) => match space.lock().jit.bytes_of(id) {
+            Some(b) => b,
+            None => return Slot::Refused,
+        },
     };
+    let at = words.map_or(0, |w| w.as_ptr() as usize);
     let started = crate::nt::platform::monotonic_ns();
-    let slot = super::js::jit_bind(id, &bytes);
-    work.compiles += 1;
-    work.compile_ns += crate::nt::platform::monotonic_ns().saturating_sub(started);
+    let slot = super::js::jit_bind(id, &bytes, at);
+    match slot {
+        super::js::PENDING_NEW | super::js::PENDING => {
+            if slot == super::js::PENDING_NEW {
+                work.compiles_off += 1;
+            }
+            t.pending.insert(id, (taken, asked.map_or(started, |(_, at)| at)));
+            return Slot::Pending;
+        }
+        _ => {}
+    }
+    if let Some((_, at)) = t.pending.remove(&id)
+        && slot != 0
+    {
+        work.arrived += 1;
+        work.arrival_ns += started.saturating_sub(at);
+    }
+    if !bytes.is_empty() && at == 0 {
+        work.compiles += 1;
+        work.compile_ns += crate::nt::platform::monotonic_ns().saturating_sub(started);
+    }
     if slot == 0 {
-        return None;
+        return Slot::Refused;
     }
     t.slots.insert(id, slot);
-    Some(slot)
+    Slot::Ready(slot)
 }
 
 /// One instruction in the interpreter; an exit other than the budget's
@@ -707,6 +912,9 @@ fn one(
     left: &mut u64,
 ) -> Option<Exit> {
     work.interpreted += 1;
+    if COMPILING.with(core::cell::Cell::get) {
+        work.while_compiling += 1;
+    }
     *left = left.saturating_sub(1);
     match interpret(cpu, 1, None) {
         Exit::Budget => None,
@@ -746,12 +954,19 @@ fn run_with<M: Mirror>(
     work: &mut JitWork,
     interpret: &mut Interpret<'_>,
 ) -> Exit {
-    t.sweep();
+    t.sweep(work);
     let mut left = budget;
     // Whether rip was reached by a branch (a region starts there): at a
     // NEXT exit, or when the interpreter's last instruction branched.
     let mut branched = true;
     while left > 0 {
+        // A compile of its in flight: what arrived taken first, and
+        // those of its modules installed.
+        if !t.pending.is_empty() {
+            t.receive(work);
+            t.refresh(work);
+        }
+        COMPILING.with(|c| c.set(!t.pending.is_empty()));
         // The trap flag: the interpreter traps after each instruction.
         if cpu.rflags() & x64emu::flags::TF != 0 {
             if let Some(e) = one(interpret, cpu, work, &mut left) {
@@ -784,16 +999,24 @@ fn run_with<M: Mirror>(
                 continue;
             }
         };
-        let Some(slot) = slot_of(t, space, id, bytes, work) else {
-            // This Worker could not compile it: the interpreter, this
-            // time (counted: a module the page refuses is a bug).
-            work.no_room += 1;
-            let at = cpu.branch_at;
-            if let Some(e) = one(interpret, cpu, work, &mut left) {
-                return e;
+        let slot = match slot_of(t, space, id, bytes, work) {
+            Slot::Ready(slot) => slot,
+            pending_or_refused => {
+                // Compiling off the thread: the interpreter runs the
+                // region meanwhile. Refused by this Worker: the
+                // interpreter, this time (counted: a module the page
+                // refuses is a bug).
+                match pending_or_refused {
+                    Slot::Refused => work.no_room += 1,
+                    _ => COMPILING.with(|c| c.set(true)),
+                }
+                let at = cpu.branch_at;
+                if let Some(e) = one(interpret, cpu, work, &mut left) {
+                    return e;
+                }
+                branched = cpu.branch_at != at;
+                continue;
             }
-            branched = cpu.branch_at != at;
-            continue;
         };
         // `x64wasm=diff`: one block, the interpreter's run of it first.
         let shadow = if diffing() { Shadow::run(cpu, insns, interpret, work) } else { None };
@@ -804,10 +1027,14 @@ fn run_with<M: Mirror>(
         t.ctx.stop_at = super::threads::stop_word() as u32;
         t.ctx.gen_at = space.generation_word() as u32;
         t.ctx.gen_ = t.generation as u32;
+        t.ctx.ran = 0;
         t.mark.enter(space.generation_word());
         let code = call(slot, core::ptr::addr_of_mut!(*t.ctx), index);
         t.mark.leave();
         work.entries += 1;
+        if counting_blocks() && t.ctx.ran != 0 {
+            work.ran_blocks += space.lock().jit.ran(id, t.ctx.ran);
+        }
         let ran = given.saturating_sub(t.ctx.budget).max(0) as u64;
         if let Err(bad) = t.ctx.store(cpu) {
             return broken(cpu, id, index, "a flags record it cannot write", bad, left, interpret);

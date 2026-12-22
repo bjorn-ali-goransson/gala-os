@@ -51,6 +51,11 @@ pub const XMM: u32 = 240;
 /// MXCSR (u32): translated code reads it where an instruction depends
 /// on it and writes the flags it raises into it.
 pub const MXCSR: u32 = 496;
+/// The blocks of the module that ran (u64, bit j for block j), with
+/// `Options::blocks_run`: each block that passes its entry's checks sets
+/// its bit (the measure of how many of a region's blocks ever run).
+/// Untouched without it.
+pub const RAN: u32 = 504;
 /// The size of the block.
 pub const CTX_SIZE: usize = 512;
 
@@ -156,7 +161,8 @@ pub struct Ctx {
     /// here: its alignment differs between targets).
     pub xmm: [[u64; 2]; 16],
     pub mxcsr: u32,
-    pub pad2: [u32; 3],
+    pub pad2: u32,
+    pub ran: u64,
 }
 
 const _: () = {
@@ -180,6 +186,7 @@ const _: () = {
     assert!(offset_of!(Ctx, gen_) == GEN as usize);
     assert!(offset_of!(Ctx, xmm) == XMM as usize);
     assert!(offset_of!(Ctx, mxcsr) == MXCSR as usize);
+    assert!(offset_of!(Ctx, ran) == RAN as usize);
     assert!(size_of::<Ctx>() == CTX_SIZE);
 };
 
@@ -260,6 +267,7 @@ impl Ctx {
             put(XMM + 16 * k as u32 + 8, &x[1].to_le_bytes());
         }
         put(MXCSR, &self.mxcsr.to_le_bytes());
+        put(RAN, &self.ran.to_le_bytes());
         b
     }
 
@@ -304,7 +312,8 @@ impl Ctx {
             pad: 0,
             xmm,
             mxcsr: d(MXCSR),
-            pad2: [0; 3],
+            pad2: 0,
+            ran: q(RAN),
         }
     }
 }

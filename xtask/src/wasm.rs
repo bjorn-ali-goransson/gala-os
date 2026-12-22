@@ -395,6 +395,29 @@ fn workers_lines(program: &str, cpus: u32, multiplexed: bool) -> Vec<String> {
     }]
 }
 
+/// Where programs whose `x64wasm:` line the scenarios check compile their
+/// modules (ARCHITECTURE "The translator to WebAssembly", compiling off
+/// the thread): with Workers as CPUs none on the thread (each in its
+/// processor's compile Worker, the thread interpreting meanwhile), with
+/// one Worker per thread none off it. The translator's own test programs
+/// (chaining; long loops), whose scenarios choose Workers as CPUs
+/// (`workers=cpu`, as cpus_test's). None for other programs.
+const COMPILE_CHECKED: &[&str] = &["chain_test", "fpu_test"];
+
+fn compile_lines(program: &str, multiplexed: bool) -> Vec<String> {
+    if !COMPILE_CHECKED.contains(&program) {
+        return Vec::new();
+    }
+    vec![
+        format!("x64wasm: {program}.exe (pid "),
+        String::from(if multiplexed {
+            " bytes each), 0 compiled on the thread in 0.000 ms, "
+        } else {
+            " off it (a compile Worker; 0 installed 0.000 ms after their hand-off on average; 0 waits for arrivals, 0.000 ms; 0 dropped while compiling; 0 instructions interpreted while compiling)"
+        }),
+    ]
+}
+
 /// A wasm scenario of program `program` (its gala-um scenario's command
 /// line with `presenter=none` and `extra`, its expected lines with the
 /// interpreter's line and `more`): `wasm_<prefix><program>`.
@@ -426,11 +449,18 @@ fn program_scenario(program: &str, prefix: &str, extra: &str, more: &[String]) -
 pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
     let mut all = WASM_SCENARIOS.to_vec();
     for &program in WASM_PROGRAMS {
-        // cpus_test checks Workers as CPUs' Workers: it chooses that
-        // mode, which `--workers=thread` then leaves (its twin is that
-        // mode's).
-        let args = if program == "cpus_test" { "workers=cpu" } else { "" };
-        all.push(program_scenario(program, "", args, &workers_lines(program, 2, true))?);
+        // cpus_test checks Workers as CPUs' Workers, and
+        // COMPILE_CHECKED's programs its compiles off the thread: they
+        // choose that mode, which `--workers=thread` then leaves (their
+        // twins are that mode's).
+        let args = if program == "cpus_test" || COMPILE_CHECKED.contains(&program) {
+            "workers=cpu"
+        } else {
+            ""
+        };
+        let mut more = workers_lines(program, 2, true);
+        more.extend(compile_lines(program, true));
+        all.push(program_scenario(program, "", args, &more)?);
     }
     for &program in WASM_DIFF_TWINS {
         if !WASM_PROGRAMS.contains(&program) {
@@ -463,6 +493,7 @@ pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
         }
         let mut more = vec![String::from("web: workers: one per thread (workers=thread)")];
         more.extend(workers_lines(program, 2, false));
+        more.extend(compile_lines(program, false));
         all.push(program_scenario(program, "thread_", "workers=thread", &more)?);
     }
     Ok(all)
@@ -1059,6 +1090,7 @@ pub fn wasm_test_in(filter: Option<&str>, x64wasm: Option<&str>, workers: Option
     if filter.is_none() {
         translator_test()?;
         memory_check()?;
+        compile_check()?;
     }
     let module = build()?;
     let mut failed = Vec::new();
@@ -1127,6 +1159,23 @@ pub fn memory_check() -> Result {
         Ok(())
     } else {
         Err(format!("xtask: wasm-test: memory-check.mjs failed ({status})"))
+    }
+}
+
+/// wasm/js/x64wasm-check.mjs: compiling off the thread, a Worker's side
+/// driven as the kernel drives it with a real compile Worker (a module
+/// installed only once it arrived and was asked for again; one dropped
+/// while compiling never installed; one refused refused).
+pub fn compile_check() -> Result {
+    let node = node()?;
+    let script = root().join("wasm/js/x64wasm-check.mjs");
+    eprintln!("xtask: wasm-test: compiling off the thread (x64wasm-check.mjs)");
+    let status =
+        Command::new(&node).arg(&script).status().map_err(|e| format!("running {node:?}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("xtask: wasm-test: x64wasm-check.mjs failed ({status})"))
     }
 }
 
@@ -1389,6 +1438,9 @@ fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, 
         "/worker.mjs" => (js.join("worker.mjs"), "text/javascript; charset=utf-8"),
         "/page.mjs" => (js.join("page.mjs"), "text/javascript; charset=utf-8"),
         "/x64wasm.mjs" => (js.join("x64wasm.mjs"), "text/javascript; charset=utf-8"),
+        "/x64wasm-compile.mjs" => {
+            (js.join("x64wasm-compile.mjs"), "text/javascript; charset=utf-8")
+        }
         "/http.mjs" => (js.join("http.mjs"), "text/javascript; charset=utf-8"),
         "/gala_wasm.wasm" => (module.to_path_buf(), "application/wasm"),
         _ => return None,
@@ -1514,7 +1566,8 @@ pub fn serve(args: &[String]) -> Result {
 /// what a page calls to show the desktop. wasm-serve's own page
 /// (index.html) is not among them: the website brings its own. Each is
 /// also one of `served`'s.
-const PAGE_LOADER: &[&str] = &["gala.mjs", "worker.mjs", "x64wasm.mjs", "http.mjs", "page.mjs"];
+const PAGE_LOADER: &[&str] =
+    &["gala.mjs", "worker.mjs", "x64wasm.mjs", "x64wasm-compile.mjs", "http.mjs", "page.mjs"];
 
 /// `cargo xtask wasm-page <dir>`: the page bundle, what the website
 /// publishes at gala-os.com/try/ (docs/GALA_WEB.md "The published page";
