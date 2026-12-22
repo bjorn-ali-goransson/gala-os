@@ -214,17 +214,24 @@ mod host_cpu {
     /// the kernel's interrupt flag does: when the last is released, a
     /// pending "timer interrupt" may preempt the thread there
     /// (`hosted::sim::lock_point`). Otherwise nothing.
+    ///
+    /// The web platform counts them too: a thread holding one never gives
+    /// its processor up (kernel/src/web/cpus.rs).
     pub fn disable_interrupts() -> bool {
         #[cfg(feature = "hosted")]
         if crate::hosted::sim::on() {
             crate::hosted::sim::lock_taken();
             return true;
         }
-        false
+        #[cfg(feature = "web")]
+        crate::web::cpus::lock_taken();
+        cfg!(feature = "web")
     }
     pub fn enable_interrupts() {
         #[cfg(feature = "hosted")]
         crate::hosted::sim::lock_released();
+        #[cfg(feature = "web")]
+        crate::web::cpus::lock_released();
     }
     /// In gala-um the holder is a host thread the host may deschedule
     /// (the kernel's holders run with interrupts off): spinning would keep

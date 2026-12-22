@@ -98,7 +98,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "In a web browser",
         path: "kernel/src/web",
         status: "building",
-        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.",
+        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, programs' threads sharing gala's own processors by its scheduler's rules, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.",
       },
     ],
   },
@@ -766,7 +766,7 @@ export const toolGroups: ToolGroup[] = [
       { cmd: "cargo xtask boot-test sqlite", what: "only the scenarios whose name matches" },
       {
         cmd: "cargo xtask um-test",
-        what: "the test programs in gala-um, in seconds rather than minutes",
+        what: "the Windows and Linux test programs in gala-um, in seconds rather than minutes",
       },
       {
         cmd: "cargo xtask report / compare",
@@ -862,7 +862,7 @@ export const insideTools: InsideTool[] = [
 export const repoTools: InsideTool[] = [
   {
     name: "gala-um",
-    what: "the NT layer built as an ordinary Linux process. Windows test programs run in milliseconds, under gdb, perf and sanitizers, with no virtual machine.",
+    what: "the NT layer and the Linux personality built as an ordinary Linux process. Windows test programs and Linux ones that do not fork run in milliseconds, under gdb, perf and sanitizers, with no virtual machine, or through the x86-64 interpreter.",
   },
   {
     name: "Git hooks",

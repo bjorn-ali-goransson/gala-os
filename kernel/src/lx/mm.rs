@@ -52,9 +52,29 @@ pub const PAGE: u64 = 4096;
 /// The end of the user address space for Linux's checks (TASK_SIZE on
 /// x86_64 with 4-level paging; elf::USER_END).
 pub const TASK_SIZE: u64 = super::elf::USER_END;
+/// Where the layout below is placed from: Linux's own top (TASK_SIZE),
+/// or in gala-um the start of its host's part of the address space
+/// (`hosted::HOST_START`: its binary, libraries and stack are there, and
+/// code there would run with its system calls not intercepted), so a
+/// Linux program's stack, mmap area and PIE base sit as far below it as
+/// Linux places them below TASK_SIZE (docs/GALA_UM.md "Linux programs").
+#[cfg(not(feature = "hosted"))]
+pub const LAYOUT_TOP: u64 = TASK_SIZE;
+#[cfg(feature = "hosted")]
+pub const LAYOUT_TOP: u64 = crate::hosted::HOST_START;
+/// The end of the range a Linux mapping (mmap, mremap, shmat, an ELF
+/// image) may take: the NT layer's user range, or in gala-um
+/// `LAYOUT_TOP` (a mapping above it would meet the host's, or put
+/// program code where its system calls are not caught). A fixed
+/// mapping or hint above it fails as one past TASK_SIZE does.
+#[cfg(not(feature = "hosted"))]
+pub const MAP_END: u64 = vad::USER_MAX;
+#[cfg(feature = "hosted")]
+pub const MAP_END: u64 = LAYOUT_TOP;
 /// The top of the main thread's stack (its last byte is below), and its
 /// size (RLIMIT_STACK's usual 8 MiB, committed, given frames on touch).
-pub const STACK_END: u64 = 0x7fff_fffe_0000;
+/// Linux's is 0x7fff_fffe_0000, 0x1f000 below TASK_SIZE.
+pub const STACK_END: u64 = LAYOUT_TOP - 0x1f000;
 pub const STACK_SIZE: u64 = 8 << 20;
 /// The page holding `machine::SIGRETURN_CODE` (where it has any), read
 /// and execute, mapped at exec just above the stack: a handler
@@ -313,7 +333,7 @@ pub fn mmap(
         views.try_reserve(1).map_err(|_| ENOMEM)?;
         let mut vad = process.vad.lock();
         let start = if fixed {
-            let end = addr.checked_add(len).filter(|&e| e <= vad::USER_MAX).ok_or(ENOMEM)?;
+            let end = addr.checked_add(len).filter(|&e| e <= MAP_END).ok_or(ENOMEM)?;
             if addr < vad::USER_MIN {
                 return Err(ENOMEM);
             }
@@ -330,7 +350,7 @@ pub fn mmap(
             let usable = hint >= vad::USER_MIN
                 && hint
                     .checked_add(len)
-                    .is_some_and(|e| e <= vad::USER_MAX && vad.is_range_free(hint, e));
+                    .is_some_and(|e| e <= MAP_END && vad.is_range_free(hint, e));
             if usable { hint } else { vad.find_free_below(len, MMAP_TOP).ok_or(ENOMEM)? }
         };
         let done = vad
@@ -371,7 +391,7 @@ pub fn attach(
     let mut vad = process.vad.lock();
     let start = match at {
         Some(addr) => {
-            let end = addr.checked_add(len).filter(|&e| e <= vad::USER_MAX).ok_or(EINVAL)?;
+            let end = addr.checked_add(len).filter(|&e| e <= MAP_END).ok_or(EINVAL)?;
             if addr < vad::USER_MIN || !vad.is_range_free(addr, end) {
                 return Err(EINVAL);
             }
@@ -560,7 +580,7 @@ pub fn mremap(
     if fixed {
         let new_end = new_addr.checked_add(new_len).ok_or(EINVAL)?;
         if !new_addr.is_multiple_of(PAGE)
-            || new_end > vad::USER_MAX
+            || new_end > MAP_END
             || new_addr < vad::USER_MIN
             || new_addr < old_end && old < new_end
         {
@@ -864,7 +884,7 @@ mod tests {
     #[test]
     fn the_layout_leaves_room() {
         const { assert!(MMAP_TOP < STACK_END - STACK_SIZE) };
-        const { assert!(STACK_END <= vad::USER_MAX && STACK_END.is_multiple_of(PAGE)) };
+        const { assert!(STACK_END + PAGE <= MAP_END && STACK_END.is_multiple_of(PAGE)) };
         // A static-pie's base and mmap_test's 8 GiB hint are below it.
         const { assert!(super::super::elf::DEFAULT_DYN_BASE < MMAP_TOP) };
     }

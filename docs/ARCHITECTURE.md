@@ -614,7 +614,9 @@ the desktop are the same code.
   thread (`memory.atomic.wait32`), as gala-um's are a host thread's.
   The page's main thread only draws, forwards input and makes Workers:
   it never waits. Invariant: nothing in the kernel waits on the page's
-  main thread (it cannot run while a wait blocks it).
+  main thread (it cannot run while a wait blocks it). A program thread
+  runs only while it holds one of gala's processors ("Processors"
+  below), which its Worker waits for when all are taken.
 - **Memory**: "physical memory" is a 64 MiB block of linear memory
   (`web::memory::MEMORY_SIZE`) with the kernel's own frame allocator on
   it; the HHDM is the block. The module's global allocator
@@ -697,8 +699,194 @@ window can show after the program's own and cover it (Windows makes the
 console before the program runs: ROADMAP WA); a thread's
 stack is never freed; a thread made while no pool Worker is idle (the
 boot's, a burst of more than the pool's 4) waits tens of milliseconds
-for a new Worker; no processors to pin a thread to (the processor
-number does not follow the affinity).
+for a new Worker; a thread costs a Worker even while it waits (Workers
+as CPUs, below, is the plan that lifts it).
+
+### Processors
+
+ROADMAP WA milestone 6 step 3.1: the web platform has N processors of
+its own, and a program thread runs its code and its system calls only
+while it holds one. The host gives threads (Workers) and no processors,
+so before this a program saw the host's count, ran as many threads at
+once as it had, and could not pin one (the processor number was always
+0). The policy is plain data in `kernel/src/sched/cpus.rs`
+(`Processors`, host-tested); the glue is `kernel/src/web/cpus.rs`.
+
+- **How many**: `cpus=N` (1 to 64), else the host's count
+  (`navigator.hardwareConcurrency`). It is the count every view
+  reports: SystemBasicInformation, the PEB, KUSER_SHARED_DATA,
+  GetSystemInfo, the affinity masks (`online_count`, `online_mask`).
+  CPUID stays the interpreter's one profile (x64emu's: maximum leaf 1,
+  one logical processor per package, no topology leaves, initial APIC
+  id 0): it describes a processor, not how many there are, and Windows
+  programs count through the NT layer. Named difference: leaf 1's APIC
+  id does not follow the processor the thread is on (RDTSCP's TSC_AUX
+  and NtGetCurrentProcessorNumber do). The wasm scenarios run with
+  `cpus=2`, as the QEMU boot tests (`-smp 2`) and gala-um (`--cpus=2`).
+- **Who takes one**: program threads (`spawn_user`), from their setup
+  on their Worker (`entry::init_thread`) to their end. The NT layer's
+  helper threads (timers, the page's input, the run and control
+  threads, the tick) take none: they are the kernel's own work, as the
+  kernel's interrupts and its threads beside the processors' programs.
+- **Policy** (the kernel scheduler's, `sched`): one queue in order;
+  a free processor the thread's mask allows is taken at once (the one it
+  last ran on first), else the thread waits in the queue; a processor
+  given up goes to the first queued thread whose mask allows it; a
+  quantum of `QUANTUM_TICKS` (10 ms); affinity is a hard mask.
+- **Scheduling points**, all on the thread itself: a platform wait
+  (`threads::wait`, unless the wake came first), a sleep, the page's
+  HTTP answer (`cpus::off`), a yield (NtYieldExecution, a zero delay:
+  handed on only to a waiting thread), its end, and `cpus::point` at
+  each system call's, exception's and interruption's return (after the
+  user-return hook) and at each budget's end of its interpreter
+  (`x64_interp::Host::budget_end`). At a point the thread moves if its
+  quantum is spent while a queued thread may run there (to the queue's
+  tail: round robin) or if its mask no longer allows its processor.
+  `SetThreadAffinityMask` on the caller moves it at its system call's
+  return; on another running thread it sets the thread's stop word
+  (`threads::poke`), so translated code leaves at its next block and the
+  interpreter at its budget's end.
+- **Mechanism**: each thread still has its Worker; one waiting for a
+  processor blocks on its own condition variable until a thread that
+  gives one up grants it (`deliver`).
+- **What programs see**: RDTSCP's TSC_AUX and NtGetCurrentProcessorNumber
+  are the thread's processor; ContextSwitches (SystemProcessInformation)
+  counts the times it was given one.
+
+Invariants:
+- A thread is on at most one processor, never both on one and queued;
+  no processor is free while a queued thread's mask allows it (work
+  conserving); a thread runs only on a processor its mask allows, but
+  between the mask's change and its next point (`Processors::check`,
+  after every step of the host tests).
+- A thread never gives its processor up while it holds a spin lock
+  (`IrqMutex`, counted per thread through sync.rs's `host_cpu`, as
+  gala-um's simulation counts them): a thread spinning on that lock may
+  hold the processor it needs. One that would keeps it and says so.
+- A thread waiting for a processor is outside the interpreter
+  (`mm::reach`) and outside translated code, so neither a deferred free
+  nor a shootdown waits for it: every point is after `reach::leave` and
+  outside `run_translated`.
+
+Observability: `smp: N CPUs online (gala's processors, quantum 10 ms;
+the host has H)` at boot; `web: processors: N; S switches onto one (Q
+after waiting for one), P preempted at a quantum's end, M moved by their
+affinity, Y yields handed on; longest wait for a processor T ms (thread
+K name); W waiting now` at the end of a run and in the state dump, which
+also lists each processor's thread (`statedump: web: processor K: thread
+N (name) for T ms`) and the queue; `web: thread N (name) leaves processor
+K: its affinity no longer allows it`; `web: thread N (name) waits
+holding K spin locks: it keeps processor P` (the invariant's breach,
+once per thread); the tick thread's watchdog: `web: processor K: thread
+N (name) has passed no scheduling point for T ms while W threads wait
+for a processor` (once per processor and holder, after 1 s).
+
+Limits: a thread's kernel code is not preempted (a long system call
+keeps its processor to its return: the watchdog's line); a thread in the
+interpreter (not translated code) moves for its affinity at its
+budget's end, up to 100,000 instructions later; helper threads run
+beside the N processors; a thread still costs a Worker.
+
+Tests: `sched::cpus`'s host tests (free processors then the queue, the
+last processor preferred, a quantum handed on only to a waiting thread,
+7 threads on 3 processors all finishing without an idle processor,
+affinity as a hard mask, a mask that grows, a pinned thread moving at
+its next point, yields, a thread ending while queued); `wasm_smp_test`
+(the count is `cpus=`'s) and `wasm_smpsched_test` (pinning to each
+processor, RDTSCP and NtGetCurrentProcessorNumber following it, a
+shared-memory ping-pong on two processors with few context switches,
+event round trips between threads pinned apart); every wasm scenario
+on 2 processors.
+
+### Workers as CPUs (the plan)
+
+ROADMAP WA milestone 6 step 3.2, not built: one Worker per processor,
+gala's processors above as the scheduler, and threads multiplexed on
+the Workers, so a thread that waits costs no Worker. Each Worker has its
+own instance of the module (4.2 MiB, compiled per instance) and its own
+compiled copies of the translated modules it runs. Measured: the
+desktop with gui_test, File Explorer and Task Manager started
+(`wasm_launch`) makes 10 threads, helpers included, so 10 Workers;
+programs with thread pools of their own make more.
+
+- **Why a thread needs its Worker today**: a thread that blocks is in
+  the middle of the kernel (an NT service's wait), on its Worker's
+  WebAssembly call stack, which an engine does not let code save or
+  move. Its shadow stack (the 1 MiB `spawn` allocates) and its
+  thread-local storage are linear memory and would move; the call stack
+  does not. So multiplexing needs the engine's stack switching:
+  JavaScript Promise Integration (JSPI).
+- **The switch**: each processor's Worker runs a loop (JavaScript) over
+  what its processor is granted. A thread's entry is called through
+  `WebAssembly.promising` (a stack of its own), and the processor wait
+  (`leave`'s, `point`'s) through an import wrapped in
+  `WebAssembly.Suspending`: a thread that gives its processor up
+  suspends its stack there, the Worker's loop sets `__stack_pointer` and
+  `__tls_base` (both exported already) to the next thread's and starts
+  it or resumes it (resolving the promise its suspension returned). A
+  thread's thread-locals stay its own: they are its storage block,
+  found through `__tls_base`. The kernel's code does not change; the
+  scheduling points are this step's.
+- **Pinning**: a suspended stack belongs to the Worker it was made on.
+  A thread stays on its processor while it has a stack: the policy gets
+  a binding per queued thread (`Queued.bound`), and a mask that excludes
+  its processor, or balancing, moves only a thread at a user-mode
+  boundary (a budget's end, a system call's return): its interpreter
+  state (`x64emu::Cpu`: registers, lazy flags, the FXSAVE image, the
+  mode) goes to its record, its stack ends with a throw (as
+  `gala_thread_exit`'s), and the target Worker starts
+  `x64_interp::run` from the record (`gala_thread_resume`). What a
+  Worker keeps per thread (the translator's slots in its function
+  table) is keyed by Worker, and a moved thread's own cache of slots is
+  dropped.
+- **What must not block a processor's Worker**: a block that does not
+  give the processor up blocks every thread of that Worker. Every block
+  of a program thread goes through `leave`/`come_back` already (waits,
+  sleeps, the page's HTTP answer); `Atomics.wait` stays for the helper
+  threads, which keep Workers of their own. The platform's own std
+  mutexes are never held at a point, and the spin-lock invariant above
+  holds (a holder suspended on the Worker of a thread spinning for its
+  lock would never run again). The watchdog's line names a block that
+  breaks it.
+- **For free**: a Worker that suspends returns to its event loop, so a
+  promise reaches it: `WebAssembly.compile` off the thread ("The
+  translator to WebAssembly", open question 3).
+
+Decisions it needs (the owner's):
+1. JSPI's standard API (`WebAssembly.Suspending`, `WebAssembly.promising`)
+   is in Chrome and Edge from 137. Node 22.23 (CI's pin; V8 12.4) has
+   neither, only an older experimental API behind
+   `--experimental-wasm-jspi`, so the Node tests need a newer Node.
+2. One Worker per thread dropped, or kept as the mechanism where JSPI is
+   missing (Firefox, Safari, an older Chrome), chosen by feature
+   detection: the policy and the points are the same, so keeping it
+   costs little. The recommendation is to keep it.
+3. Cost against benefit, measured first: Workers and memory per Worker
+   on File Explorer's start and the desktop's (the end-of-run report's
+   threads made), a JSPI suspension and resumption against a Worker's
+   condition-variable handoff (switch counts per second, not wall time).
+
+Tests (each first): a program whose threads outnumber the processors
+(`user/cpus_test`: 2N + 1 threads that spin on a shared barrier without
+system calls, so only preemption lets them all arrive, each then seeing
+a processor number below N, as on Windows), at `cpus=1` and `cpus=2`;
+smp_test and smpsched_test; suspension, APCs and termination of a
+thread waiting for a processor (suspend_test, apc_test, thread_test
+twins at `cpus=1`); the Workers made in the end-of-run report bounded by
+the processors and the helper threads. The measure is the switch counts
+of `web: processors:` and the Workers made, not elapsed time.
+
+**gala's system DLLs built native** (milestone 6 step 3's second half
+as first written) is not part of this step. It is XT step 3's boundary
+(b) on the web ("The boundary"), with a further obstacle: a guest's
+memory is not the module's linear memory as the guest sees it (its pages
+are frames reached through a software TLB, its addresses 64-bit in a
+32-bit module), so a DLL compiled to WebAssembly could not use the
+guest's pointers and structures directly; every access would go through
+the TLB. File Explorer's start runs 99.5 % translated, so what the DLLs
+cost is the translator's speed. Like XT's, it is a step to take only
+when a profile of real programs past their warm-up shows the system
+DLLs' translated code a large share of the whole.
 
 ### The translator to WebAssembly
 
@@ -22426,7 +22614,11 @@ the `unsafe` allow-list). Allocation is fallible (`TryVec`,
   template. Linux places a dynamic PIE at 0x5555_5555_4000 and a
   static-pie like an mmap below the mmap base (observed, `setarch -R`);
   gala uses `DEFAULT_DYN_BASE` (the former) for both until it
-  randomizes. Errors (`ElfError`) carry the values that explain them and
+  randomizes. gala-um's layout is Linux's moved down under its host
+  (`lx::mm::LAYOUT_TOP` = `hosted::HOST_START`: the stack's top, the
+  mmap top and `DEFAULT_DYN_BASE`, two thirds of the way up, keep their
+  distances from it), and no Linux mapping goes past `lx::mm::MAP_END`
+  (there: `HOST_START`; an image that would is `ExecError::AboveMapEnd`). Errors (`ElfError`) carry the values that explain them and
   print as one line; `LoadPlan` prints one line per segment.
 - **`lx::stack`**: `build(end, max, &StackParams)` lays out the initial
   stack as bytes ending at the page-aligned `end`: the end marker, the
@@ -22512,9 +22704,13 @@ The running parts (milestone 1; `lxrun=`):
 - **FS/GS bases**: the scheduler keeps a user FS base per thread beside
   the GS base; the switch writes IA32_FS_BASE only when it differs from
   the per-CPU cached value (NT threads all have 0: no cost between
-  them). `arch_prctl` sets them through `platform::set_user_bases`
-  (gala-um refuses: its host libc owns FS). FSGSBASE stays off, so user
-  code cannot change them behind the kernel's back.
+  them). `arch_prctl` sets them through `platform::set_user_bases`.
+  FSGSBASE stays off, so user code cannot change them behind the
+  kernel's back. gala-um, whose host libc owns FS, keeps a Linux
+  thread's FS as `PROGRAM_FS` and switches FS at each signal handler's
+  edges, finding the host's in the alternate signal stack's header
+  (GALA_UM "Linux programs"); interpreted, the interpreter takes both
+  bases from the platform after each call (`Host::user_bases`).
 - **State** (`lx::state`, a table keyed by pid): the break, the fd table
   (fds 0-2 on the console, or on the NT handles of the program that
   started it: `lx::ntio`, "The WSL facade"; slots holding a shared open
@@ -23263,7 +23459,9 @@ The running parts (milestone 1; `lxrun=`):
   wrong with it: `its interpreter /lib64/ld-linux-x86-64.so.2: cannot
   read it (ENOENT)`) and emits an `lx exec failed` event (path, errno,
   why); every call goes to the flight recorder (number |
-  pid << 32); an unimplemented call logs `<name> (pid <p>):
+  pid << 32), and with the `trace` flag (gala-um's `--trace`) to the log
+  as `trace: pid <p> tid <t> linux <name>(<six argument registers>) ->
+  <result, or -<errno> (<ENAME>)>`; an unimplemented call logs `<name> (pid <p>):
   unimplemented system call <name> (<nr>) (dispatcher lx::dispatch,
   personality linux): ENOSYS` once per process and number, and goes to
   the ledger every time as `{"service":"<name>","what":"linux syscall
@@ -23344,7 +23542,8 @@ The running parts (milestone 1; `lxrun=`):
   system: the shared one's and `/run`'s); a /dev
   directory and /proc; datagram sockets (AF_INET; AF_UNIX ones by
   name), SCM_CREDENTIALS; process groups
-  and sessions; a vDSO; Linux in gala-um; the
+  and sessions; a vDSO; a fork in gala-um (one process per host
+  process: ROADMAP U4); the
   system-call numbers 462..=469 (Linux 6.18 has them; our sources do not
   name them yet).
 

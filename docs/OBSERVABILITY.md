@@ -54,7 +54,7 @@ rather than free text.
 | Early boot (QEMU side, phases) | `xtask/src/telemetry.rs`, `arch::bootphase` | `.qemu.log`, `.bios.log`, `.phases.log`, `xtask:` lines |
 | Screen | kernel screen console; Test presenter frames (`presenter=test`, GalaSession) | `cargo xtask screenshot`; `test-<scenario>.screen<n>.png`; ARCHITECTURE "Presenters (B3a)" |
 | Benchmarks | `user/bench` | `cargo xtask bench` (docs/PERF.md) |
-| gala in WebAssembly | `kernel/src/web`, `wasm/js` | `web:` lines (the platform), `web: page:` lines (the page), `web: thread N (name) trapped:` and `web: thread N trapped on Worker W:` (its stack, storage and the memory as its Worker sees it against the heap's); wasm-test's `target/wasm/<scenario>.log` and `target/failed/`; the page's state-dump button; docs/GALA_WEB.md "Observability" |
+| gala in WebAssembly | `kernel/src/web`, `wasm/js` | `web:` lines (the platform), `web: page:` lines (the page), `web: thread N (name) trapped:` and `web: thread N trapped on Worker W:` (its stack, storage and the memory as its Worker sees it against the heap's); `web: processors:` (how gala's processors were shared), `statedump: web: processor K:`, `web: processor K: thread N ... has passed no scheduling point` and `web: thread N ... waits holding K spin locks` (ARCHITECTURE "Processors"); wasm-test's `target/wasm/<scenario>.log` and `target/failed/`; the page's state-dump button; docs/GALA_WEB.md "Observability" |
 
 Fault injection, deterministic simulation and record/replay are test
 tools that also explain failures: ARCHITECTURE "Fault injection",
@@ -547,7 +547,9 @@ Lines that tools and agents rely on:
   refused: its N KiB of buffers are over the budget (... their buffers
   .. KiB of the stack's .. KiB ...)`, once until a socket goes.
 - Kernel command-line options that add lines: `trace` (every system
-  call; `um --trace` in gala-um), `gputrace` (every virtio-gpu command
+  call, NT's as `trace: pid P tid T NtName(...) -> 0xSTATUS` and a
+  Linux program's as `trace: pid P tid T linux write(0x1, ...) -> 0x17`
+  or `-> -2 (ENOENT)`; `um --trace` in gala-um), `gputrace` (every virtio-gpu command
   and its result), `logtee=C:/dir` (what programs write below a
   directory, as `logtee: <file>: <line>`; sshd's and sshd-session's logs
   in the sshd scenarios), `conpty=trace` (a pseudo console's VT traffic

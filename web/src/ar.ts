@@ -532,8 +532,8 @@ export const ar: Record<string, string> = {
     "المجموعة كاملة: اختبارات الوحدات وgala-um والتسجيل والإعادة، ثم كل سيناريو إقلاع",
   "only the scenarios whose name matches":
     "السيناريوهات التي يطابق اسمها فقط",
-  "the test programs in gala-um, in seconds rather than minutes":
-    "برامج الاختبار في gala-um، في ثوانٍ بدل دقائق",
+  "the Windows and Linux test programs in gala-um, in seconds rather than minutes":
+    "برامج اختبار Windows وLinux في gala-um، في ثوانٍ بدل دقائق",
   "every test program on gala, checked against the same run on Windows 11":
     "كل برنامج اختبار على gala، مقارنًا بالتشغيل نفسه على Windows 11",
   "the Linux test programs against transcripts from real Linux":
@@ -580,8 +580,8 @@ export const ar: Record<string, string> = {
     "ترقيع مكتبات DLL أو دوال النواة المعدّلة في الآلة المستأنفة. لا يُحتسب نجاحًا أبدًا",
   "Beside the code":
     "بجانب الشيفرة",
-  "the NT layer built as an ordinary Linux process. Windows test programs run in milliseconds, under gdb, perf and sanitizers, with no virtual machine.":
-    "طبقة NT مبنية كعملية Linux عادية. تعمل برامج اختبار Windows في أجزاء من الثانية، تحت gdb وperf وأدوات التعقيم، دون آلة افتراضية.",
+  "the NT layer and the Linux personality built as an ordinary Linux process. Windows test programs and Linux ones that do not fork run in milliseconds, under gdb, perf and sanitizers, with no virtual machine, or through the x86-64 interpreter.":
+    "طبقة NT وشخصية Linux مبنيتان كعملية Linux عادية. تعمل برامج اختبار Windows وبرامج Linux التي لا تستدعي fork في أجزاء من الثانية، تحت gdb وperf وأدوات التعقيم، دون آلة افتراضية، أو عبر مفسّر x86-64.",
   "cargo xtask lint before every commit, and CI's Clippy checks before every push, so a problem is caught before it reaches anyone else.":
     "cargo xtask lint قبل كل commit، وفحوص Clippy في CI قبل كل push، فتُكتشف المشكلة قبل أن تصل إلى أي أحد.",
   "Python helpers: the import survey (what a program needs that gala lacks), the Office survey, the Linux roots built from Ubuntu's packages.":
@@ -1090,8 +1090,8 @@ export const ar: Record<string, string> = {
     "مشغّلات Windows، مرحلية ومعزولة",
   "Run it in your browser":
     "شغّلها في متصفحك",
-  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.":
-    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل خيط Web Worker خاص به، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64 وتُترجَم شيفرتها الأكثر تنفيذًا إلى WebAssembly. تعمل على هذا الموقع، والعمل جارٍ على جعل البرامج سريعة فيها.",
+  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per thread, programs' threads sharing gala's own processors by its scheduler's rules, the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly. It runs on this site; making programs fast there is under way.":
+    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل خيط Web Worker خاص به، وخيوط البرامج تتقاسم معالجات gala الخاصة وفق قواعد مجدوِله، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64 وتُترجَم شيفرتها الأكثر تنفيذًا إلى WebAssembly. تعمل على هذا الموقع، والعمل جارٍ على جعل البرامج سريعة فيها.",
   "In your browser, or from bootable images of the latest build for a virtual machine or a PC. The images are early developer images: they show the kernel booting and running programs, not a desktop to use yet.":
     "في متصفحك، أو من صور قابلة للإقلاع لأحدث بناء، لآلة افتراضية أو لحاسوب شخصي. الصور نسخ مبكرة للمطوّرين: تُظهر النواة وهي تُقلع وتشغّل البرامج، لا سطح مكتب للاستخدام بعد.",
   "gala in your browser":

@@ -468,6 +468,14 @@ impl UserEntry for Um {
     fn continue_with(regs: UserRegs) {
         entry::continue_with(regs)
     }
+    // A Linux thread's TLS bases (arch_prctl): FS is the host's while
+    // host code runs (entry.rs, `HostFs`).
+    fn user_bases() -> (u64, u64) {
+        entry::user_bases()
+    }
+    fn set_user_bases(fs: Option<u64>, gs: Option<u64>) -> bool {
+        entry::set_user_bases(fs, gs)
+    }
     fn xsave() -> XState {
         entry::xsave()
     }
@@ -517,19 +525,57 @@ impl UserMemory for Um {
     fn frame_span() -> u64 {
         crate::mm::frame_span()
     }
+    // One process per gala-um run (docs/GALA_UM.md "Limits").
+    fn single_process() -> bool {
+        true
+    }
 }
 
-/// Runs the program `name` (its image `data`, placed in C:\gala) with
-/// command-line arguments `args` and returns its exit status, as the
-/// kernel's `run=` does. `modules` are (directory on C:, name, data), what
-/// the kernel gets as boot modules (e.g. ntdll.dll in Windows/System32).
-pub fn run(
+/// Whether `data` is an ELF image (a Linux program, `run_linux`) rather
+/// than a PE one (`run`).
+pub fn is_elf(data: &[u8]) -> bool {
+    data.starts_with(b"\x7fELF")
+}
+
+/// The words of a percent-encoded, shell-quoted list, as the kernel's
+/// `lxargs=` and `lxenv=` read theirs (`cmdline::percent_decode`,
+/// `cmdline::shell_words`): um's `--lxargs=` and `--lxenv=`.
+pub fn linux_words(encoded: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut text = Vec::new();
+    crate::cmdline::percent_decode(encoded, &mut text)
+        .map_err(|_| String::from("out of memory"))?;
+    let mut words = Vec::new();
+    crate::cmdline::shell_words(&text, &mut words)
+        .map_err(|e| alloc::format!("{encoded:?} is not a list of words: {e:?}"))?;
+    Ok(words)
+}
+
+/// The Linux path of a program placed in `directory` on C: (`""`: the
+/// boot directory, `gala`), as the shared tree names it: `C:\a\b` is
+/// `/a/b` (lx::exec).
+pub fn linux_path(directory: &str, name: &str) -> String {
+    let directory = if directory.is_empty() { "gala" } else { directory };
+    let mut path = String::new();
+    for part in directory.split(['/', '\\']).filter(|p| !p.is_empty()) {
+        path.push('/');
+        path.push_str(part);
+    }
+    path.push('/');
+    path.push_str(name);
+    path
+}
+
+/// What `run` and `run_linux` share before the program starts: the NT
+/// layer (with the Linux personality's dispatcher) on gala-um's memory,
+/// threads and signals, the loopback network, the boot modules and the
+/// program's own file in `directory` (as `name`). Returns the program's
+/// data, placed for good.
+fn start_layer(
     name: &str,
     directory: &str,
     data: Vec<u8>,
-    args: &str,
     modules: Vec<(String, String, Vec<u8>)>,
-) -> Result<u32, String> {
+) -> Result<(&'static str, &'static [u8]), String> {
     let _ = PROGRAM.set(String::from(name));
     // Simulation: this thread holds the baton from here on.
     if sim::on() {
@@ -557,6 +603,11 @@ pub fn run(
         crate::nt::file::add_boot_file(&directory, &file, contents.leak(), false)
             .map_err(|e| alloc::format!("adding {directory}/{file}: {e:?}"))?;
     }
+    // The Linux view's user database, as the kernel's boot publishes it
+    // (lx::identity): /etc/passwd, /etc/group, the boot user's profile.
+    if let Err(e) = crate::lx::identity::publish() {
+        crate::error!("lx: identity: cannot publish the user database: {e:?}");
+    }
     let name: &'static str = String::from(name).leak();
     let data: &'static [u8] = data.leak();
     // A program that is also one of the modules (`--dir=jdk/bin` with
@@ -572,28 +623,14 @@ pub fn run(
     crate::failpoint::arm();
     // Clock control (`--clock=`) from the program's start on.
     threads::arm_clock_control();
-    let started = nt_code(|| {
-        let (process, main_thread) =
-            crate::nt::process::spawn_from_pe(name, directory, data, args, None, None, false)
-                .map_err(Ok)?;
-        drop(main_thread);
-        let body = crate::nt::object::ObjectBody::Process(process.clone());
-        let object = crate::nt::object::KObject::new(body).map_err(Err)?;
-        crate::nt::wait::wait_for(
-            core::slice::from_ref(&object),
-            false,
-            crate::nt::wait::Timeout::Infinite,
-        );
-        Ok(process)
-    });
-    crate::failpoint::disarm();
-    if crate::failpoint::configured() {
-        crate::info!("failpoint: {}", crate::failpoint::Summary);
-    }
-    let process = started.map_err(|e| match e {
-        Ok(load) => alloc::format!("starting {name}: {load:?}"),
-        Err(_) => String::from("out of memory"),
-    })?;
+    Ok((name, data))
+}
+
+/// What `run` and `run_linux` share after the program: its exit status
+/// as the kernel reports it, the interpreter's and the checker's
+/// reports, the ledger, the quota peaks, the simulation's trace, the end
+/// of a recording. Returns the status (u32::MAX: none).
+fn finish_layer(process: &crate::nt::process::Process) -> u32 {
     // As the kernel after each `run=` program.
     match process.exit_status() {
         Some(status) => {
@@ -610,5 +647,117 @@ pub fn run(
     crate::info!("quota: {}", crate::nt::quota::peaks());
     sim::report();
     crate::replay::finish();
-    Ok(process.exit_status().map_or(u32::MAX, |s| s.0))
+    process.exit_status().map_or(u32::MAX, |s| s.0)
+}
+
+/// Waits for every thread of `process` to end.
+fn wait_for_process(
+    process: &crate::mm::heap::KArc<crate::nt::process::Process>,
+) -> Result<(), crate::mm::heap::AllocError> {
+    let body = crate::nt::object::ObjectBody::Process(process.clone());
+    let object = crate::nt::object::KObject::new(body)?;
+    crate::nt::wait::wait_for(
+        core::slice::from_ref(&object),
+        false,
+        crate::nt::wait::Timeout::Infinite,
+    );
+    Ok(())
+}
+
+/// Runs the program `name` (its image `data`, placed in C:\gala) with
+/// command-line arguments `args` and returns its exit status, as the
+/// kernel's `run=` does. `modules` are (directory on C:, name, data), what
+/// the kernel gets as boot modules (e.g. ntdll.dll in Windows/System32).
+pub fn run(
+    name: &str,
+    directory: &str,
+    data: Vec<u8>,
+    args: &str,
+    modules: Vec<(String, String, Vec<u8>)>,
+) -> Result<u32, String> {
+    let (name, data) = start_layer(name, directory, data, modules)?;
+    let started = nt_code(|| {
+        let (process, main_thread) =
+            crate::nt::process::spawn_from_pe(name, directory, data, args, None, None, false)
+                .map_err(Ok)?;
+        drop(main_thread);
+        wait_for_process(&process).map_err(Err)?;
+        Ok(process)
+    });
+    crate::failpoint::disarm();
+    if crate::failpoint::configured() {
+        crate::info!("failpoint: {}", crate::failpoint::Summary);
+    }
+    let process = started.map_err(|e| match e {
+        Ok(load) => alloc::format!("starting {name}: {load:?}"),
+        Err(_) => String::from("out of memory"),
+    })?;
+    Ok(finish_layer(&process))
+}
+
+/// Runs the Linux program `name` (its ELF image `data`, placed in
+/// `directory` on C:, which the shared tree names `/<directory>/<name>`)
+/// with `argv` (argv[0] first; empty: its path alone) and `envp`, as the
+/// kernel's `lxrun=` does (`lx::exec::spawn`: the shared tree, the boot
+/// user, the console), and returns its exit status (its exit code, or the
+/// status of the signal that killed it). Its log lines are the kernel's:
+/// `run: begin <path>`, `run: <path> is pid <n>`, the `lx: pid <n>
+/// stdout: ...` lines, `run: end <path>`; one it cannot start says why
+/// (`lx: exec <path> failed: <why>`, then `run: cannot start <path>:
+/// <why>`).
+pub fn run_linux(
+    name: &str,
+    directory: &str,
+    data: Vec<u8>,
+    argv: &[Vec<u8>],
+    envp: &[Vec<u8>],
+    modules: Vec<(String, String, Vec<u8>)>,
+) -> Result<u32, String> {
+    // Not yet: the simulation's scheduling points and the checker's
+    // single steps know NT threads only (a Linux thread's FS changes
+    // hands at each signal, `entry::HostFs`).
+    if sim::on() || check::on() {
+        return Err(String::from(
+            "--sim and --interp-check run Windows programs only (Linux programs: ROADMAP LX \
+             \"Linux in gala-um\")",
+        ));
+    }
+    let path = linux_path(directory, name);
+    let directory = if directory.is_empty() { "gala" } else { directory };
+    start_layer(name, directory, data, modules)?;
+    // The /tmp Linux programs expect (1777), as `lxrun=`'s.
+    if let Err(e) = crate::nt::file::with_fs(crate::lx::file::tmp_dir) {
+        crate::warn!("lxrun: no /tmp: {e:?}");
+    }
+    crate::info!("run: begin {path}");
+    let started = nt_code(|| {
+        let mut args: Vec<&[u8]> = argv.iter().map(Vec::as_slice).collect();
+        if args.is_empty() {
+            args.push(path.as_bytes());
+        }
+        let env: Vec<&[u8]> = envp.iter().map(Vec::as_slice).collect();
+        let process = crate::lx::exec::spawn(&path, &args, &env).map_err(Ok)?;
+        // Which process the run is (the transcript check needs it, xtask
+        // lx_expect), as the kernel's `lxrun=` says it.
+        crate::info!("run: {path} is pid {}", process.id);
+        wait_for_process(&process).map_err(Err)?;
+        Ok(process)
+    });
+    crate::failpoint::disarm();
+    if crate::failpoint::configured() {
+        crate::info!("failpoint: {}", crate::failpoint::Summary);
+    }
+    let process = match started {
+        Ok(process) => process,
+        Err(Ok(e)) => {
+            // `lx::exec` logged `lx: exec <path> failed: <why>` already.
+            crate::error!("run: cannot start {path}: {e}");
+            crate::info!("run: end {path}");
+            return Err(alloc::format!("starting {path}: {e}"));
+        }
+        Err(Err(_)) => return Err(String::from("out of memory")),
+    };
+    let status = finish_layer(&process);
+    crate::info!("run: end {path}");
+    Ok(status)
 }

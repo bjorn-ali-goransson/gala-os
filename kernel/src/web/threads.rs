@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use crate::sched::{SpawnError, ThreadId, WakeReason};
 
-use super::js;
+use super::{cpus, js};
 
 /// Each thread's stack (the boot thread's is the module's own, 1 MiB).
 pub const STACK: usize = 1 << 20;
@@ -63,6 +63,8 @@ struct Slot {
     /// and how (`js::Started`).
     made_ns: AtomicU64,
     how: AtomicU32,
+    /// Its processor (a program thread's: cpus.rs).
+    cpu: cpus::PerThread,
 }
 
 static SLOTS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
@@ -83,6 +85,7 @@ fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize) -> Threa
         stop: AtomicU32::new(0),
         made_ns: AtomicU64::new(0),
         how: AtomicU32::new(0),
+        cpu: cpus::PerThread::new(),
     }));
     // Id 0 is never used (the kernel's boot thread).
     ThreadId::from_raw(slots.len())
@@ -90,6 +93,11 @@ fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize) -> Threa
 
 fn slot(id: ThreadId) -> Option<Arc<Slot>> {
     SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(id.as_usize().checked_sub(1)?).cloned()
+}
+
+/// `f` on thread `id`'s processor state (cpus.rs), if it has a slot.
+pub(super) fn with_cpu<R>(id: ThreadId, f: impl FnOnce(&cpus::PerThread) -> R) -> Option<R> {
+    slot(id).map(|s| f(&s.cpu))
 }
 
 /// The calling thread's id (the boot thread gets one on first use).
@@ -299,8 +307,10 @@ pub fn start(id: u32) -> ! {
     exit()
 }
 
-/// Ends the calling thread: its Worker unwinds and closes.
+/// Ends the calling thread: its processor goes to the next thread, its
+/// Worker unwinds and closes.
 pub fn exit() -> ! {
+    cpus::exit_thread();
     js::thread_exit()
 }
 
@@ -325,8 +335,21 @@ pub fn prepare_wait(deadline: Option<u64>) {
     }
 }
 
+/// Waits for `wake` or the deadline `prepare_wait` set, off its
+/// processor (cpus.rs) unless the wake came first.
 pub fn wait() -> WakeReason {
     let Some(s) = slot(current()) else { return WakeReason::Woken };
+    {
+        let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.woken {
+            state.woken = false;
+            return WakeReason::Woken;
+        }
+    }
+    cpus::off(|| wait_on(&s))
+}
+
+fn wait_on(s: &Slot) -> WakeReason {
     let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if state.woken {
@@ -368,6 +391,16 @@ pub fn interrupt(id: ThreadId) {
     }
 }
 
+/// Makes thread `id`, running program code, reach its next scheduling
+/// point soon (cpus.rs: its affinity moved it): its translated code
+/// leaves at the next block (the stop word), without the user-return
+/// hook's request.
+pub(super) fn poke(id: ThreadId) {
+    if let Some(s) = slot(id) {
+        s.stop.store(1, Relaxed);
+    }
+}
+
 /// Whether the calling thread was asked to (see `interrupt`), clearing it.
 pub fn take_interrupt() -> bool {
     slot(current()).is_some_and(|s| {
@@ -393,14 +426,26 @@ pub fn stop_requested() -> bool {
     slot(current()).is_some_and(|s| s.stop.load(Relaxed) != 0)
 }
 
-/// Blocks for at least `ms` milliseconds.
+/// Blocks for at least `ms` milliseconds (off its processor; a zero
+/// sleep is a yield).
 pub fn sleep_ms(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms))
+    if ms == 0 {
+        cpus::point(true);
+        return;
+    }
+    cpus::off(|| std::thread::sleep(Duration::from_millis(ms)))
 }
 
-/// The host's processors (navigator.hardwareConcurrency, at most 64).
+/// gala's processors (`cpus=`, else the host's: navigator.
+/// hardwareConcurrency; at most 64).
 pub fn cpu_count() -> u32 {
     *CPUS.get_or_init(|| js::cpus().clamp(1, 64))
+}
+
+/// The boot's choice of the processor count (`cpus=`): `Err` with the
+/// count already in use when something asked for it first.
+pub fn set_cpu_count(n: u32) -> Result<(), u32> {
+    CPUS.set(n.clamp(1, 64)).map_err(|_| cpu_count())
 }
 
 static CPUS: OnceLock<u32> = OnceLock::new();
@@ -461,9 +506,14 @@ pub fn start_ticks(callback: fn(u64)) {
     }
     fn tick_thread(_: usize) {
         let Some(&callback) = CALLBACK.get() else { return };
+        let mut n = 0u32;
         loop {
             sleep_ms(1);
             callback(ticks());
+            n = n.wrapping_add(1);
+            if n.is_multiple_of(100) {
+                cpus::watch();
+            }
         }
     }
     if let Err(e) = spawn("tick", tick_thread, 0, || {}) {
