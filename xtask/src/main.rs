@@ -3440,6 +3440,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_crt_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_crt_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
     ("wow64_crt_test", "user/bin/wow64_crt_test.exe", "gala"),
+    ("wow64_layout_test", "wow64.dll", "Windows/System32"),
+    ("wow64_layout_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_layout_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_layout_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_layout_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_layout_test", "x86/gdi32.dll", "Windows/SysWOW64"),
     ("wow64_gui_test", "wow64.dll", "Windows/System32"),
     ("wow64_gui_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_gui_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -4426,6 +4432,7 @@ const USER_PROGRAMS: &[&str] = &[
 /// 32-bit test programs (`user/<name>`, built for USER_TARGET_X86, ntrt's
 /// x86 runtime), shipped and exported like USER_PROGRAMS.
 const USER_PROGRAMS_X86: &[&str] = &[
+    "wow64_layout_test",
     "wow64_gdiplus_test",
     "wow64_uisettings_test",
     "wow64_tray_test",
@@ -17581,6 +17588,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["wow64_k32_test: hello", "wow64_k32_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // What gala's 32-bit DLLs read at x86 offsets and in x86 argument
+        // slots: SleepConditionVariableCS's RecursionCount, wvsprintfW's
+        // and wsprintfW's slots, __dllonexit's entries.
+        name: "wow64_layout_test",
+        cmdline: "qemu_exit run=wow64_layout_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_layout_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // WOW64 stage 3: a plain 32-bit C program (user/wow64_c_test:
         // clang-built, checked-in binary; stdcall imports through an
         // import library, not large-address-aware) on the 32-bit kernel32.
@@ -21049,6 +21065,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_c_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_crt_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_gui_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_layout_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_inno", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_sock_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("pk_install_inno32", "32-bit code (WOW64): its segments are the kernel's GDT"),

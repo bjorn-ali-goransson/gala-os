@@ -362,13 +362,32 @@ pub extern "system" fn ReleaseMutex(h: Handle) -> Bool {
     if status != STATUS_SUCCESS { fail(status, FALSE) } else { TRUE }
 }
 
-/// RTL_CRITICAL_SECTION (40 bytes on x64; on x86 24, smaller than this:
-/// only a pointer to it is passed): ntdll's (RtlEnterCriticalSection
-/// and friends), so sections work whichever DLL a program calls.
+/// RTL_CRITICAL_SECTION (winnt.h: 40 bytes on x64, 24 on x86):
+/// ntdll's (RtlEnterCriticalSection and friends), so sections work
+/// whichever DLL a program calls. Laid out field by field, since the
+/// offsets differ by bitness: RecursionCount is at 12 on x64 and 8 on
+/// x86, where 12 is OwningThread.
 #[repr(C)]
+#[allow(dead_code, reason = "ntdll owns the fields; kernel32 reads only RecursionCount")]
 pub struct CriticalSection {
-    words: [usize; 5],
+    debug_info: usize,
+    lock_count: i32,
+    recursion_count: i32,
+    owning_thread: usize,
+    lock_semaphore: usize,
+    spin_count: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    core::mem::size_of::<CriticalSection>() == 40
+        && core::mem::offset_of!(CriticalSection, recursion_count) == 12
+);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    core::mem::size_of::<CriticalSection>() == 24
+        && core::mem::offset_of!(CriticalSection, recursion_count) == 8
+);
 
 #[cfg_attr(
     target_arch = "x86",
@@ -660,9 +679,11 @@ pub extern "system" fn SleepConditionVariableCS(
     ms: u32,
 ) -> Bool {
     let seen = srw(cv).load(Ordering::Acquire);
-    // SAFETY: the caller owns the critical section; RecursionCount is
-    // the 32-bit field at offset 12.
-    let depth = unsafe { cs.cast::<i32>().add(3).read() };
+    // SAFETY: the caller owns the critical section, so its
+    // RecursionCount is its own and stable. Windows requires the section
+    // entered exactly once here; leaving it as often as it was entered
+    // only makes a recursive hold work too.
+    let depth = unsafe { core::ptr::addr_of!((*cs).recursion_count).read() };
     for _ in 0..depth {
         LeaveCriticalSection(cs);
     }

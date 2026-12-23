@@ -22176,9 +22176,10 @@ CONTEXT: x86 stdcall arguments written on its stack, SLIST_HEADER: 8
 bytes changed by cmpxchg8b), and the structures with pointer-sized fields
 are `repr(C)` with `usize` fields, so one definition has both layouts
 (the basic information classes, whose x86 lengths wow64.dll requires,
-MEMORY_BASIC_INFORMATION, OVERLAPPED, STARTUPINFO, toolhelp's entries;
-GalaCreateProcess's block keeps its 8-byte fields, handles
-sign-extended). The compiler's runtime symbols (`memcpy`, `__aulldiv`,
+MEMORY_BASIC_INFORMATION, OVERLAPPED, STARTUPINFO, toolhelp's entries,
+RTL_CRITICAL_SECTION, whose RecursionCount SleepConditionVariableCS reads
+at 8 on x86 and 12 on x64; GalaCreateProcess's block keeps its 8-byte
+fields, handles sign-extended). The compiler's runtime symbols (`memcpy`, `__aulldiv`,
 `__chkstk`) come from ntrt's x86 runtime, not from ntdll as on x64: a
 raw-dylib import does not define the symbol the compiler calls on x86.
 Its x86 answers: GetSystemInfo PROCESSOR_ARCHITECTURE_INTEL with the
@@ -22202,7 +22203,9 @@ its own width. Done too: the 32-bit user32 and gdi32 (`user/user32`,
 procedures directly in user mode (no kernel callbacks), so a 32-bit
 window procedure is just stdcall; its structures with pointers
 (MSG, WNDCLASSEXW, CREATESTRUCTW, PAINTSTRUCT) are `repr(C)` with
-pointer-sized fields; the records it hands the kernel (window
+pointer-sized fields; wsprintfW and wvsprintfW read pointer-sized
+argument slots, an `I64` argument taking two on x86 (`wsprintf.rs`'s
+`Args::next64`), as msvcrt's `va` walker does; the records it hands the kernel (window
 information, send requests, input events) are fixed-width little-endian
 bytes alike for both, so wow64.dll passes them through, and an HWND,
 WPARAM or LPARAM it passes as a u64 takes two words (`Hi`); gala's own

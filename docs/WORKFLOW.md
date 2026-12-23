@@ -3619,7 +3619,15 @@ numbers, 0x7f.., fail there).
   never byte offsets of the x64 layout; a query of an information class
   with such fields passes the struct's size (wow64.dll answers only the
   x86 length). TEB and PEB fields: the arch module's named offsets
-  (`teb_read(TEB_LAST_ERROR)`), never `gs:[0x68]`.
+  (`teb_read(TEB_LAST_ERROR)`), never `gs:[0x68]`. The same holds for
+  a caller's argument slots and tables of pointers: a `va_list` or a
+  table entry is `usize`, never `u64` or a `/ 8`. kernel32's
+  SleepConditionVariableCS read RecursionCount at x64's offset 12, which
+  is OwningThread on x86 (the thread id taken for a depth broke the
+  section's mutual exclusion), user32's wvsprintfW read 8-byte slots and
+  msvcrt's __dllonexit counted entries of 8 bytes, until
+  `wow64_layout_test`; such code needs a WOW64 test, since its x64 one
+  cannot see it.
 - A 32-bit C program: `user/wow64_c_test` (main.c, `build.sh`: clang
   for i686-pc-windows-msvc, an import library from a .def file with the
   stdcall names `Name@N` and `llvm-dlltool -m i386 --kill-at`, lld-link

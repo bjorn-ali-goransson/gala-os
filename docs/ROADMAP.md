@@ -8231,6 +8231,11 @@ wow64.dll converts 32-bit system calls in user mode).
   GetSystemWow64DirectoryW/A (`C:\Windows\SysWOW64`, which exists),
   IsWow64Process and IsWow64Process2 of a native process and of a
   32-bit child (`win32_misc_test`), from ProcessWow64Information.
+- The layouts gala's 32-bit DLLs read where x86's differ from x64's
+  (`wow64_layout_test`): SleepConditionVariableCS's RecursionCount
+  (offset 8 of the x86 RTL_CRITICAL_SECTION), wvsprintfW's and
+  wsprintfW's 4-byte argument slots (two for `I64`), __dllonexit's
+  4-byte table entries.
 - Observability: the process start line and event (`32-bit x86
   (WOW64)`, `"machine":"x86"`), crash reports with the 32-bit registers
   (`wow64_crash`), the thread dump's 32-bit caller, the state dump's

@@ -889,7 +889,8 @@ pub extern "C" fn __dllonexit(func: usize, begin: *mut *mut usize, end: *mut *mu
     }
     // SAFETY: the caller's table pointers; the table came from malloc.
     unsafe {
-        let count = ((*end) as usize - (*begin) as usize) / 8;
+        // Entries are pointers: 4 bytes each on x86, 8 on x64.
+        let count = ((*end) as usize - (*begin) as usize) / size_of::<usize>();
         let grown =
             crate::heap::realloc((*begin).cast(), (count + 1) * size_of::<usize>()).cast::<usize>();
         if grown.is_null() {
