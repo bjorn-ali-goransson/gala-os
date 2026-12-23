@@ -45,6 +45,8 @@ type Loader = {
     // opens it in a tab, or null (a page bundle older than the bridge
     // never calls it).
     onServing?: (url: string | null) => void;
+    // The manifest, whose packages the page may ask for.
+    manifest?: Manifest;
   }): {
     gala: { whenBlock(): Promise<void> };
     press(code: string): Promise<void>;
@@ -52,6 +54,11 @@ type Loader = {
     // Absent from a page bundle older than HTTP carried by the host
     // (the site can publish before the nightly bundle does).
     setHttpProxy?(prefix: string): void;
+    // Absent from a page bundle older than packages: a package fetched
+    // from beside the loader, checked against the manifest's SHA-256,
+    // installed and its program started (once a visit; rejects saying
+    // why not).
+    requestPackage?(name: string, onProgress?: (got: number, total: number) => void): Promise<unknown>;
   };
 };
 
@@ -60,6 +67,8 @@ type Manifest = {
   commit: string;
   bytes: number;
   files: { name: string; bytes: number; sha256: string }[];
+  // The extra packages (absent from a bundle older than them).
+  packages?: { name: string; title: string; file: string; bytes: number; sha256: string }[];
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -85,6 +94,7 @@ const net = $("net");
 const netText = $("net-text");
 const netForm = $<HTMLFormElement>("net-form");
 const netProxy = $<HTMLInputElement>("net-proxy");
+const webServer = $<HTMLButtonElement>("package-nginx");
 
 function session(key: string, value?: string | null): string | null {
   // Storage can be refused (a browser's privacy settings): then the page
@@ -263,8 +273,37 @@ async function start() {
         const link = $<HTMLAnchorElement>("serving");
         link.hidden = !url;
         if (url) link.href = url;
+        // The server is up: its link takes the button's place.
+        if (url) webServer.hidden = true;
       },
+      manifest,
     });
+    // Nginx, a package the page fetches only when asked for (GALA_WEB
+    // "Packages"); a page bundle that does not offer it shows no button.
+    const nginx = manifest.packages?.find((p) => p.name === "nginx");
+    const request = page.requestPackage;
+    if (nginx && request) {
+      webServer.hidden = false;
+      webServer.onclick = () => {
+        webServer.disabled = true;
+        webServer.textContent = fill(m.packageFetching, { got: megabytes(0), total: megabytes(nginx.bytes) });
+        request("nginx", (got) => {
+          webServer.textContent =
+            got < nginx.bytes
+              ? fill(m.packageFetching, { got: megabytes(got), total: megabytes(nginx.bytes) })
+              : m.packageStarting;
+        }).then(
+          () => {
+            webServer.textContent = m.packageStarting;
+          },
+          (e: Error) => {
+            webServer.textContent = fill(m.packageFailed, { why: e.message });
+            webServer.disabled = false;
+          },
+        );
+        canvas.focus();
+      };
+    }
     netProxy.value = session(HTTP_PROXY) ?? "";
     netForm.onsubmit = (e) => {
       e.preventDefault();

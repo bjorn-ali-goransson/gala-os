@@ -240,7 +240,7 @@ has a section under "Open items".
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
-| WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 71 of them; sockets over a loopback-only stack); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`), busybox-w32's commands at its Command Prompt |
+| WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 71 of them; sockets over a loopback-only stack); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`), busybox-w32's commands at its Command Prompt, Nginx as a package the page fetches when asked for |
 | HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); step 2 done: `galavm.exe` (CI artifact) boots the same kernel on a Windows PC through the Windows Hypervisor Platform, `hello.exe` run and exit 33; then a screen, a disk, input and the network ("HV") |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
@@ -7463,11 +7463,16 @@ Firefox and Safari are not supported for now.
      Chromium and sees its window (11 s). Task Manager and File Explorer
      run on the web although their QEMU scenarios do not run in gala-um
      (those need a screen and Linux programs).
-   - Done: a server's page in the browser itself: Nginx started at boot
-     (`start=`, `wasm-serve --nginx`), its page opened in a tab through
-     the page's service worker and the kernel's bridge ("Networking"
-     below; `wasm-serve --check` opens it in Chromium). Not on the
-     published page: its bundle would grow by about 7.5 MiB.
+   - Done: a server's page in the browser itself: Nginx, its page
+     opened in a tab through the page's service worker and the kernel's
+     bridge ("Networking" below). On the published page it is a package
+     (the owner: fetched when they ask for it): the bar's "Start a web
+     server (Nginx)" fetches `nginx.bin` (7.4 MiB, 2.9 MB gzipped; the
+     page's own download at Start is unchanged), checks it against the
+     manifest's SHA-256, installs it into the running gala and starts
+     Nginx with the page's configuration (GALA_WEB "Packages";
+     `wasm_nginx_package`, `wasm_package_refused`, `wasm-serve --check`
+     and the website's `check-try` press it in Chromium).
    - Done: a console program started from the start menu waits for its
      console window (`action::start_in_window`: started when its host is
      first input idle, ARCHITECTURE "Console windows"), as Windows makes
@@ -7758,10 +7763,18 @@ answers `<page>/localhost/<port>/<path>` with what gala's
 GET and HEAD, 4 at once, 64 MiB and 30 s an answer, nothing beyond
 gala's loopback (`wasm_nginx_bridge` in Node, `wasm-serve --check` in
 Chromium through the real service worker; the page links "Open gala's
-web server" while port 80 is served). Open: the published page's
-bundle carries no server (Nginx and its DLLs would add about 7.5 MiB to
-its 4.2 MiB), so the website's link stays hidden; a start menu tile
-for Nginx needs its arguments (`desktop::Program` has none).
+web server" while port 80 is served). Done: Nginx on the published
+page as an extra package (the owner: fetched when they ask for it; not
+in the page's initial download): any package of `PAGE_PACKAGES` is a
+bundle beside the page bundle's files, listed in its manifest with its
+size and SHA-256, fetched once a visit when the visitor asks for it,
+refused with its reason on a mismatch, handed to the kernel through
+the web block and installed into the running gala, which starts the
+program its `start` entry names with that entry's arguments (GALA_WEB
+"Packages"). Open: a start-menu entry with arguments (a shortcut's
+Arguments field; `desktop::Program` has none): the package starts its
+program itself, so Nginx needs none, but a tile for it, or for any
+program run with arguments, would.
 Open: redirects as WinHTTP's options ask (the browser follows them),
 the resolve and connect status callbacks, interrupting a thread that
 waits on the host, chunked request bodies, the page checked against a

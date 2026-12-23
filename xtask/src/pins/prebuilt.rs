@@ -394,6 +394,17 @@ pub const PREBUILT: &[Prebuilt] = &[
         members: &["5f09fb446adf81d005f0aad9dc47eca19ac3b74c.tar.gz"],
         excludes: &[],
     },
+    // Nginx's release source (BSD-2-Clause), the archive user/nginx/build.sh
+    // builds user/bin/nginx.exe from (its VERSION and SHA256), not
+    // unpacked: `cargo xtask wasm-page` takes its LICENSE out of it for
+    // the page's notice, beside the package that carries nginx.exe.
+    Prebuilt {
+        name: "nginx-source",
+        url: "https://nginx.org/download/nginx-1.30.6.tar.gz",
+        checksum: "3cf46f5ed7504d460125866b7bea99fb357f31d887e2e63b35503310e9b8b6c8",
+        members: &["nginx-1.30.6.tar.gz"],
+        excludes: &[],
+    },
     Prebuilt {
         name: "busybox-linux",
         url: "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox",

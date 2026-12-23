@@ -181,8 +181,10 @@ jobs:
       # Start installs the service worker and the page comes back
       # isolated, the desktop goes live and File Explorer starts from its
       # tile (wasm-serve --check's checks), the analytics tag still loads,
-      # the home page is not under the worker, and the Arabic page is
-      # isolated by its own copy. web/check-try.mjs.
+      # the bar's "Start a web server" fetches the Nginx package and its
+      # page opens in a second tab (where the bundle offers it), the home
+      # page is not under the worker, and the Arabic page is isolated by
+      # its own copy. web/check-try.mjs.
       - name: Install Playwright's Chromium (pinned)
         run: |
           npm install -g playwright@1.63.0

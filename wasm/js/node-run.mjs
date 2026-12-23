@@ -1,8 +1,15 @@
 // gala in WebAssembly under Node (ROADMAP WA; docs/GALA_WEB.md): what
 // `cargo xtask wasm-test` runs. Usage:
 //
-//   node wasm/js/node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]
+//   node wasm/js/node-run.mjs [--bundle=<file>] [--packages=<dir>] <module.wasm> [<command line>]
 //
+// --packages=<dir>: the page's packages (`cargo xtask wasm-page`'s, or
+// wasm-test's: the files and the manifest.json that lists them), served
+// over HTTP on 127.0.0.1 as the page's own directory serves them; the
+// command `package <name>` asks for one as the page does (package.mjs's
+// requestPackage: fetched, its SHA-256 checked against the manifest,
+// installed into gala, its program started) and replies `installed
+// <name> <bytes>` or `not installed <name>: <why>`.
 // --bundle=<file>: the files `run=` (or `lxrun=`, a Linux program) runs and
 // loads (xtask's wasm::bundle; kernel/src/web/bundle.rs). `{http_port}` in the command line starts the
 // test HTTP server below on 127.0.0.1 and stands for its port; programs
@@ -37,14 +44,38 @@ import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Gala, CONTROL, hostArch, toPPM } from './gala.mjs';
 import { serveBridge } from './bridge.mjs';
+import { requestPackage } from './package.mjs';
+import { createServer } from 'node:http';
+import { resolve as resolvePath } from 'node:path';
 
 const argv = process.argv.slice(2);
 const bundleArg = argv.find((a) => a.startsWith('--bundle='));
-const [modulePath, givenCmdline = ''] = argv.filter((a) => !a.startsWith('--bundle='));
+const packagesArg = argv.find((a) => a.startsWith('--packages='));
+const [modulePath, givenCmdline = ''] = argv.filter((a) => !a.startsWith('--bundle=') && !a.startsWith('--packages='));
 if (!modulePath) {
-  process.stderr.write('usage: node node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]\n');
+  process.stderr.write('usage: node node-run.mjs [--bundle=<file>] [--packages=<dir>] <module.wasm> [<command line>]\n');
   process.exit(64);
 }
+
+// The packages' directory served as the page's is: its manifest.json and
+// the files it lists, nothing else. Resolves to the directory's URL.
+async function servePackages(dir) {
+  const manifest = JSON.parse(readFileSync(resolvePath(dir, 'manifest.json'), 'utf8'));
+  const names = new Set(['manifest.json', ...(manifest.files ?? []).map((f) => f.name)]);
+  const server = createServer((req, res) => {
+    const name = decodeURIComponent(new URL(req.url, 'http://x/').pathname.slice(1));
+    if (req.method !== 'GET' || !names.has(name)) {
+      res.writeHead(404).end();
+      return;
+    }
+    const body = readFileSync(resolvePath(dir, name));
+    res.writeHead(200, { 'Content-Length': body.length }).end(body);
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  server.unref();
+  return `http://127.0.0.1:${server.address().port}/`;
+}
+const packagesBase = packagesArg ? await servePackages(packagesArg.slice('--packages='.length)) : null;
 // The test HTTP server (test-server.mjs), when the command line asks for
 // its port.
 async function httpServer() {
@@ -176,6 +207,19 @@ async function command(n, line) {
       const [method, port, path, file] = args;
       const r = await bridged({ method, port: Number(port), path, headers: [['Accept', 'text/html']] }, file);
       return reply(r);
+    }
+    case 'package': {
+      // As the page asks for one: its manifest fetched from where the
+      // page's is, then requestPackage (package.mjs).
+      if (!packagesBase) return reply('error no --packages=');
+      const asked = args[0];
+      try {
+        const manifest = await (await fetch(new URL('manifest.json', packagesBase))).json();
+        const r = await requestPackage(gala, { manifest, base: packagesBase, name: asked, log });
+        return reply(`installed ${asked} ${r.bytes}`);
+      } catch (e) {
+        return reply(`not installed ${asked}: ${e?.message ?? e}`);
+      }
     }
     default:
       return reply(`error ${name} is not a command`);

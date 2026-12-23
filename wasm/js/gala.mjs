@@ -33,10 +33,34 @@ export const BLOCK = {
   refused: 13,
   textInput: 14,
   bridge: 15,
-  ring: 16,
+  // A package the page hands over (`install`; version 4): its state
+  // (PACKAGE_STATE), its length, its name's, where the kernel made room
+  // for both, and the kernel's answer (0, or PACKAGE_FAILURES').
+  package: 16,
+  packageLen: 17,
+  packageNameLen: 18,
+  packageAt: 19,
+  packageResult: 20,
+  ring: 21,
 };
 export const BLOCK_MAGIC = 0x414c4147;
-export const BLOCK_VERSION = 3;
+export const BLOCK_VERSION = 4;
+
+// The package handover's states (kernel/src/web/block.rs): the page asked
+// (ASKED, then the control request), the kernel made room (ROOM), the page
+// is writing (WRITING: the kernel no longer gives up on it) and wrote
+// (WRITTEN), the kernel answered (DONE); the page frees it (FREE).
+export const PACKAGE_STATE = { free: 0, asked: 1, room: 2, writing: 3, written: 4, done: 5 };
+// The kernel's answers that are failures (kernel/src/web/bundle.rs).
+export const PACKAGE_FAILURES = {
+  '-1': 'not a package (its bytes are no bundle)',
+  '-2': 'gala had no memory for it',
+  '-3': 'it is installed already',
+  '-4': 'not every one of its files could be added (C: has one of those names)',
+  '-5': 'its program did not start',
+  '-6': 'the page did not write it in time',
+  '-7': 'its name or size is not one a package may have',
+};
 
 // The bridge's area (kernel/src/web/bridge.rs `Area`, `Slot`): the page's
 // requests to gala's own servers over its loopback stack. Words of the
@@ -61,7 +85,7 @@ export const BRIDGE_FAILURES = {
 };
 // Input kinds (`block::POINTER` ...) and control requests.
 export const INPUT = { pointer: 1, key: 2, wheel: 3 };
-export const CONTROL = { dump: 1, end: 2 };
+export const CONTROL = { dump: 1, end: 2, package: 3 };
 
 // The pool of started Workers (docs/GALA_WEB.md "Threads"): Workers that
 // instantiated the module and wait for a thread, so the kernel's
@@ -692,6 +716,57 @@ export class Gala {
     Atomics.store(words, base + BLOCK.control, request);
     Atomics.notify(words, base + BLOCK.control);
     return this.waitWord(BLOCK.answered, answered, ms);
+  }
+
+  // Hands package `name` (its `bytes`, a bundle: kernel/src/web/bundle.rs,
+  // checked by the caller: package.mjs) to the kernel, which adds its
+  // files to C: and starts its program: the control request PACKAGE and
+  // the block's package words. The kernel makes room for the name and the
+  // bytes in its own memory and the page copies them there. Resolves to
+  // { ok: true } or { ok: false, failure, why } (PACKAGE_FAILURES;
+  // `failure` 0 for one the page found itself). One at a time.
+  install(name, bytes, ms = 60000) {
+    const next = (this.installing ?? Promise.resolve()).then(() => this.installNow(name, bytes, ms));
+    this.installing = next.catch(() => {});
+    return next;
+  }
+
+  async installNow(name, bytes, ms) {
+    const fail = (failure, why) => ({ ok: false, failure, why });
+    await this.whenBlock();
+    if (!this.block) return fail(0, 'the web block is not valid (see the log)');
+    const base = this.block >>> 2;
+    const at = (i) => base + i;
+    const nameBytes = new TextEncoder().encode(name);
+    let w = this.words();
+    if (Atomics.load(w, at(BLOCK.package)) !== PACKAGE_STATE.free) return fail(0, 'the kernel has another package in hand');
+    Atomics.store(w, at(BLOCK.packageLen), bytes.length);
+    Atomics.store(w, at(BLOCK.packageNameLen), nameBytes.length);
+    Atomics.store(w, at(BLOCK.packageResult), 0);
+    Atomics.store(w, at(BLOCK.package), PACKAGE_STATE.asked);
+    const answered = Atomics.load(w, at(BLOCK.answered)) >>> 0;
+    Atomics.store(w, at(BLOCK.control), CONTROL.package);
+    Atomics.notify(w, at(BLOCK.control));
+    // Room, or an answer at once (no memory, a bad size).
+    await this.waitWord(BLOCK.package, PACKAGE_STATE.asked, ms);
+    w = this.words();
+    if (Atomics.compareExchange(w, at(BLOCK.package), PACKAGE_STATE.room, PACKAGE_STATE.writing) === PACKAGE_STATE.room) {
+      // The memory may have grown since: a view of it as it is now.
+      const where = Atomics.load(w, at(BLOCK.packageAt)) >>> 0;
+      const memory = new Uint8Array(this.memory.buffer);
+      memory.set(nameBytes, where);
+      memory.set(bytes, where + nameBytes.length);
+      Atomics.store(w, at(BLOCK.package), PACKAGE_STATE.written);
+      Atomics.notify(w, at(BLOCK.package));
+    }
+    const ok = await this.waitWord(BLOCK.answered, answered, ms);
+    w = this.words();
+    const state = Atomics.load(w, at(BLOCK.package));
+    if (!ok || state !== PACKAGE_STATE.done) return fail(0, `the kernel did not answer within ${ms / 1000} s (its package state is ${state})`);
+    const result = Atomics.load(w, at(BLOCK.packageResult)) | 0;
+    Atomics.store(w, at(BLOCK.package), PACKAGE_STATE.free);
+    if (result === 0) return { ok: true };
+    return fail(result, PACKAGE_FAILURES[result] ?? `failure ${result}`);
   }
 
   // What the page knows of the run (its statistics line).

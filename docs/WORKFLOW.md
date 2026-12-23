@@ -337,7 +337,7 @@ alone prints the usage.
 | (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
-| `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--nginx] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser (`--run=`: with those programs' bundle; `--nginx`: Nginx started at boot, its page opened in a tab through the bridge; `--check`: in Playwright's Chromium, with Nginx), write the page bundle the website publishes ("gala in WebAssembly", "The website") |
+| `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser with its packages (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium, the Nginx package asked for and its page opened in a tab through the bridge), write the page bundle the website publishes, its packages beside it ("gala in WebAssembly", "The website") |
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
 | `replay-test` | record programs' inputs in gala-um and replay them, live and simulated |
@@ -1937,7 +1937,10 @@ program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
 programs started from the desktop), `wasm_cmd` `cmd_prompt`'s (keys
 typed at the Command Prompt) and `wasm_busybox_cmd` busybox-w32's
-commands typed there, with the page's bundle; `wasm_lx_*`
+commands typed there, with the page's bundle; `wasm_nginx_package` and
+`wasm_package_refused` ask for the page's Nginx package (node-run's
+`--packages=`, the files and manifest xtask writes in
+`target/wasm/<scenario>.packages`; GALA_WEB "Packages"); `wasm_lx_*`
 run the Linux programs of `WASM_LX_PROGRAMS` (`lxrun=`, the ELF and its
 libraries in the bundle by `lx_files`, the resolution gala-um's
 `um_linux_command` uses), each transcript checked against its
@@ -2707,7 +2710,21 @@ where the site learns it.
   another commit means re-pinning that archive (its URL and SHA-256) and
   writing user/busybox/applets.txt from the new `busybox --list` in the
   same change: `wasm-page` refuses an archive of another commit, and
-  `wasm_busybox_cmd` and `busybox_cmd` check the applets' count.
+  `wasm_busybox_cmd` and `busybox_cmd` check the applets' count. The
+  Nginx package's notice is its BSD-2 license, `nginx-LICENSE.txt`, out
+  of the release archive (PREBUILT `nginx-source`, which xtask checks
+  against user/nginx/build.sh's `VERSION=` and `SHA256=`: rebuilding
+  Nginx at another release means re-pinning it in the same change).
+- **The page's packages** (`PAGE_PACKAGES` in xtask/src/wasm.rs; GALA_WEB
+  "Packages"): a package is its files, the DLLs its program needs that
+  `bundle.bin` lacks (xtask leaves out the ones it has: two files of
+  one name would make the kernel refuse the install) and the program it
+  starts with its arguments. `wasm-page` writes each beside the page's
+  files and lists it twice in the manifest, among `files` (so the
+  upload and fetch-page carry and check it with no list of their own)
+  and in `packages` (what the page offers). A package that grows the
+  page bundle's own download is a mistake: the page fetches packages
+  only when asked.
 - **Building the site locally**: without network access to the bucket,
   or to try a loader not published yet, `cargo xtask wasm-page
   ../target/wasm/page` from the repository root and then
@@ -2721,8 +2738,11 @@ where the site learns it.
   page and the page come back cross-origin isolated, the desktop live and
   File Explorer started from its tile (wasm/js/desktop-check.mjs, the
   checks `wasm-serve --check` runs), the analytics tag loaded on the
-  isolated page, the home page outside the worker's scope, and the Arabic
-  page isolated by its own copy. About a minute. Playwright is taken from
+  isolated page, the bar's "Start a web server (Nginx)" fetching the
+  package and Nginx's page opening in a second tab (skipped, saying so,
+  for a page bundle that offers no package), the home page outside the
+  worker's scope, and the Arabic page isolated by its own copy. About a
+  minute. Playwright is taken from
   where Node finds it (`NODE_PATH="$(npm root -g)"` after `npm i -g
   playwright@1.63.0`, as website.yml does).
 - **The service worker** (`web/public/try/coi-sw.js`, copied to

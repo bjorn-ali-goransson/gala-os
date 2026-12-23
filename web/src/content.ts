@@ -98,7 +98,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "In a web browser",
         path: "kernel/src/web",
         status: "building",
-        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly and compiled by a Worker of its own while the program goes on interpreted. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. Programs' sockets reach each other over the tab's own loopback (127.0.0.1 and ::1), with no route off the machine; their HTTP requests go out through the browser's fetch, except those to this machine, which go to its own sockets. Nginx runs there, and its page opens in a tab of the browser itself: the page's service worker carries the tab's requests to Nginx over gala's loopback. Its Command Prompt has BusyBox's commands (busybox-w32), ls, grep, sed, sh and the rest, piped into each other. It runs on this site; making programs fast there is under way.",
+        what: "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly and compiled by a Worker of its own while the program goes on interpreted. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. Programs' sockets reach each other over the tab's own loopback (127.0.0.1 and ::1), with no route off the machine; their HTTP requests go out through the browser's fetch, except those to this machine, which go to its own sockets. Nginx runs there when the visitor asks for it, a package the page downloads then and checks against its list of files, and its page opens in a tab of the browser itself: the page's service worker carries the tab's requests to Nginx over gala's loopback. Its Command Prompt has BusyBox's commands (busybox-w32), ls, grep, sed, sh and the rest, piped into each other. It runs on this site; making programs fast there is under way.",
       },
     ],
   },
@@ -1041,6 +1041,7 @@ export const browser = {
     "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.",
     "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.",
     "The Command Prompt has BusyBox's commands (busybox-w32): ls, cat, grep, sed, vi, find, sh and the rest, typed by name, and pipelines such as echo hi | wc -c.",
+    "A web server runs inside gala when you ask for it: \"Start a web server (Nginx)\" in the bar above the desktop downloads Nginx (about 7.7 MB more, checked against the page's list of files), installs and starts it, and \"Open gala's web server\" then opens its page in a tab of your own browser.",
     "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.",
   ],
   needs:
@@ -1059,6 +1060,9 @@ export const browser = {
   dump: "State dump to the log",
   /** The link to what a server inside gala serves (the bridge). */
   serving: "Open gala's web server",
+  /** The bar's button that fetches the Nginx package and starts it
+   * (docs/GALA_WEB.md "Packages"; try.ts). */
+  webServer: "Start a web server (Nginx)",
   /** A program's HTTP request the browser would not carry (try.ts). */
   net: {
     refused:
@@ -1082,6 +1086,10 @@ export const browser = {
     notIsolated:
       "the page was reloaded under its service worker but is still not cross-origin isolated, which this browser has not done for it.",
     missing: "it lacks {what}.",
+    /** The web server's package, while it downloads, starts, or did not. */
+    packageFetching: "Downloading the web server: {got} of {total}",
+    packageStarting: "Starting the web server…",
+    packageFailed: "The web server did not start: {why}. Press to try again.",
   },
 };
 

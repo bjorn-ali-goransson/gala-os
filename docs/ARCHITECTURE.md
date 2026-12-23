@@ -694,8 +694,9 @@ the desktop are the same code.
   SESSION_INPUT's path (`desktop::inject`).
 - **The web block** (`web/block.rs`, wasm/js/gala.mjs `BLOCK`): the
   words the page and the kernel share besides the imports: magic,
-  version, the frame, the input ring, and control requests (a state
-  dump, the end-of-run report) the control thread answers.
+  version, the frame, the input ring, control requests (a state dump,
+  the end-of-run report, a package) the control thread answers, and the
+  package handover's words.
 - **The pages** (wasm/js/page.mjs `mount`): what a page that shows the
   desktop does (start the kernel, copy the frame, bring the canvas's
   input) is one module, used by wasm-serve's page and by the published
@@ -710,12 +711,30 @@ the desktop are the same code.
   corresponding source, its license and a notice the page links to
   (busybox-w32: `licenses.txt`, GALA_WEB "The page's Command Prompt"),
   the source the PREBUILT archive of the very commit its build script
-  checks (xtask refuses a pin that names another).
+  checks (xtask refuses a pin that names another); a BSD-licensed one
+  with its license (Nginx: `nginx-LICENSE.txt`, out of the release
+  archive its build script pins).
+- **Packages** (`web/bundle.rs` `install_package`, wasm/js/package.mjs;
+  GALA_WEB "Packages"): what the page does not download at Start, the
+  visitor asks for: a bundle of its own beside the page bundle's files
+  (`PAGE_PACKAGES`: Nginx, 7.4 MiB), listed in the manifest with its
+  size and SHA-256. The page fetches it, checks it, and copies it into
+  room the kernel's control thread made for it (the web block's package
+  words, control request 3); the kernel adds its files to C: as the
+  boot's bundle and starts its `start` entries (Nginx with the page's
+  configuration). Invariants: no byte reaches the kernel that did not
+  match the manifest's SHA-256 (no WebCrypto, no install); a package is
+  installed once a boot, and one not wholly added starts nothing; the
+  page fetches it once a visit and stores nothing (the browser's HTTP
+  cache alone).
 - **The bundle** (`web/bundle.rs`; GALA_WEB "The bundle"): the page's
   files, an install's hard links (busybox-w32's applets beside
   busybox.exe, as `busybox --install` makes them:
   `nt::file::add_boot_link`) and registry keys (a `registry` file,
-  `nt::registry::load_more`), all in place before any program runs.
+  `nt::registry::load_more`), all in place before any program runs,
+  and programs to start once they are (a `start` file: its name the
+  program, its contents the arguments, as a shortcut's; a package's
+  Nginx).
 - **The network**: the TCP stack (`net::tcp::start(None, None, None)`,
   as gala-um's) on its loopback interface alone, started after the NT
   layer (`web: network: the loopback stack is up ...`): 127.0.0.1/8 and
@@ -758,8 +777,9 @@ Limits: no disk (programs come in the bundle); no network off the
 machine below HTTP (WinHTTP and WinINet requests are the browser's
 `fetch`, "HTTP carried by the host"; sockets reach loopback only); the
 bridge carries GET and HEAD only, no request body, no WebSocket, one
-connection per request (`Connection: close`), and the published page's
-bundle has no server in it (Nginx would add about 7.5 MiB);
+connection per request (`Connection: close`); a package is fetched
+whole before any of it is checked (its 7.4 MiB in memory twice while
+it is handed over);
 programs are
 slow to paint (File Explorer about 1.9 s to its first idle with the
 translator, 12 s interpreted: ROADMAP WA milestone 6); a

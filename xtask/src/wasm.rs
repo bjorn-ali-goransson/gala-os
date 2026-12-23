@@ -18,6 +18,8 @@
 //! | `frame <file>` | `frame <w>x<h> flushes <n>`: the Test frame as a PPM in `<file>` |
 //! | `dump` | `dumped`: the kernel wrote its state dump to the log |
 //! | `end` | `ended`: the end-of-run report (the ledger, the clock) is in the log |
+//! | `bridge <METHOD> <port> <path> [<file>]` | `bridged <status> <bytes> <title>` (or whether the body is `<file>`'s), or `not bridged <failure> <why>` |
+//! | `package <name>` | `installed <name> <bytes>` once the kernel installed it and started its program (fetched from `--packages=` as the page fetches it), or `not installed <name>: <why>` |
 //!
 //! or `error <why>`. The log and the replies are two pipes, read by two
 //! threads of xtask's, so a reply can reach xtask before the lines
@@ -296,6 +298,47 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
             " refused (the target is not a path): \"GET 80 http://example.org/\"",
             "web: bridge: GET 81 /: nothing listens on that port of 127.0.0.1",
             "xtask: bridge ok",
+        ],
+    },
+    Scenario {
+        // An extra package the page fetches when the visitor asks for it
+        // (GALA_WEB "Packages"): the page boots with its own bundle and no
+        // Nginx; `package nginx` (node-run, package.mjs's requestPackage,
+        // the page's path) fetches the package PAGE_PACKAGES makes from
+        // the packages' manifest, checks its SHA-256, hands it to the
+        // kernel, which installs its files and starts Nginx as the
+        // package says (nginx-web.conf: port 80); the bridge then serves
+        // its page, and a second request fetches nothing (once a visit).
+        name: "wasm_nginx_package",
+        cmdline: "presenter=none cpus=2",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "web: page: package nginx: fetching ",
+            " bytes from http://127.0.0.1:",
+            "SHA-256 ok",
+            "web: package nginx: ",
+            " files added (",
+            "start: nginx.exe (pid ",
+            "web: package nginx: installed (",
+            "web: page: package nginx: installed ",
+            "web: bridge: GET 80 /: 200, 896 body bytes in ",
+            "web: page: package nginx: installed already, this visit",
+            "xtask: package ok",
+        ],
+    },
+    Scenario {
+        // The same package with a SHA-256 in the manifest that is not its
+        // own: the page refuses it, saying why, and hands the kernel
+        // nothing (no Nginx: the bridge finds nothing on port 80).
+        name: "wasm_package_refused",
+        cmdline: "presenter=none cpus=2",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "web: page: package nginx: fetching ",
+            "web: page: package nginx: refused: its SHA-256 is ",
+            ", the manifest says 0000",
+            "web: bridge: GET 80 /: nothing listens on that port of 127.0.0.1",
+            "xtask: package ok",
         ],
     },
     Scenario {
@@ -909,6 +952,8 @@ pub(crate) fn busybox_applets() -> Result<Vec<String>> {
 /// The scenarios whose bundle is the page's (PAGE_PROGRAMS beside what
 /// `run=` names): those that check what the browser page offers.
 const PAGE_SCENARIOS: &[&str] = &[
+    "wasm_nginx_package",
+    "wasm_package_refused",
     "wasm_gui_test",
     "wasm_launch",
     "wasm_taskmgr",
@@ -1006,39 +1051,268 @@ pub(crate) fn bundle(s: &Scenario) -> Result<PathBuf> {
             links.push((BUSYBOX_DIR, format!("{applet}.exe"), busybox));
         }
     }
-    let mut out = Vec::new();
-    let field = |out: &mut Vec<u8>, bytes: &[u8]| -> Result {
-        let n = u32::try_from(bytes.len()).map_err(|_| format!("{}: over 4 GiB", s.name))?;
-        out.extend_from_slice(&n.to_le_bytes());
-        out.extend_from_slice(bytes);
-        Ok(())
-    };
-    let count = u32::try_from(files.len()).map_err(|_| "too many files")?;
-    out.extend_from_slice(&count.to_le_bytes());
-    for (dir, name, host) in &files {
-        let data = std::fs::read(host).map_err(|e| format!("{}: {host:?}: {e}", s.name))?;
-        for bytes in [dir.as_bytes(), name.as_bytes(), &data] {
-            field(&mut out, bytes)?;
-        }
+    let mut contents = Vec::new();
+    for (dir, name, host) in files {
+        let data = std::fs::read(&host).map_err(|e| format!("{}: {host:?}: {e}", s.name))?;
+        contents.push((dir, name, data));
     }
-    let count = u32::try_from(links.len()).map_err(|_| "too many links")?;
-    out.extend_from_slice(&count.to_le_bytes());
-    for (dir, name, file) in &links {
-        field(&mut out, dir.as_bytes())?;
-        field(&mut out, name.as_bytes())?;
-        out.extend_from_slice(&u32::try_from(*file).map_err(|_| "too many files")?.to_le_bytes());
-    }
+    let count = contents.len();
+    let out = encode(s.name, &contents, &links)?;
     let path = target_dir().join("wasm").join(format!("{}.bundle.bin", s.name));
     std::fs::create_dir_all(target_dir().join("wasm")).map_err(|e| e.to_string())?;
     std::fs::write(&path, &out).map_err(|e| format!("{path:?}: {e}"))?;
     eprintln!(
         "xtask: wasm: bundle {} ({} files, {} hard links, {} KiB)",
         path.display(),
-        files.len(),
+        count,
         links.len(),
         out.len() / 1024
     );
     Ok(path)
+}
+
+/// A bundle's bytes (kernel/src/web/bundle.rs's format): the files
+/// (directory on C:, name, contents), then the hard links (directory,
+/// name, the index of the file they name). `what` names it in errors.
+fn encode(
+    what: &str,
+    files: &[(String, String, Vec<u8>)],
+    links: &[(&str, String, usize)],
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let field = |out: &mut Vec<u8>, bytes: &[u8]| -> Result {
+        let n = u32::try_from(bytes.len()).map_err(|_| format!("{what}: over 4 GiB"))?;
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(bytes);
+        Ok(())
+    };
+    let count = u32::try_from(files.len()).map_err(|_| "too many files")?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (dir, name, data) in files {
+        for bytes in [dir.as_bytes(), name.as_bytes(), data] {
+            field(&mut out, bytes)?;
+        }
+    }
+    let count = u32::try_from(links.len()).map_err(|_| "too many links")?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (dir, name, file) in links {
+        field(&mut out, dir.as_bytes())?;
+        field(&mut out, name.as_bytes())?;
+        out.extend_from_slice(&u32::try_from(*file).map_err(|_| "too many files")?.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// An extra package of the page (GALA_WEB "Packages"): a bundle of its
+/// own that the page fetches only when the visitor asks for it, from
+/// beside its own files, checked against the SHA-256 the page bundle's
+/// manifest lists for it, then installed into the running gala and its
+/// program started, as an installer that runs what it installed (the
+/// bundle's `start` entry: kernel/src/web/bundle.rs).
+pub(crate) struct PagePackage {
+    /// Its name (`package <name>`, the manifest's `packages[].name`).
+    pub name: &'static str,
+    /// What the page calls it.
+    pub title: &'static str,
+    /// Its file beside the page bundle's.
+    pub file: &'static str,
+    /// Its files: (the file in the repository, its directory on C:).
+    pub files: &'static [(&'static str, &'static str)],
+    /// The DLLs its program loads at run time, beside its import table's
+    /// (`program_dlls`): carried unless the page's bundle has them.
+    pub dynamic: &'static [&'static str],
+    /// The program it starts once installed and that program's command
+    /// line arguments (the bundle's `start/<program>` entry).
+    pub start: (&'static str, &'static str),
+}
+
+/// The page's packages. Nginx: the web server whose page the bridge opens
+/// in a tab ("The bridge"), started with the page's configuration
+/// (nginx-web.conf: port 80, its access log in C:\nginx\logs). Its 7 MiB
+/// are not in `bundle.bin`: a visitor who does not ask for it does not
+/// download it.
+pub(crate) const PAGE_PACKAGES: &[PagePackage] = &[PagePackage {
+    name: "nginx",
+    title: "Web server (Nginx)",
+    file: "nginx.bin",
+    files: &[
+        ("user/bin/nginx.exe", "nginx"),
+        ("user/nginx/conf/nginx-web.conf", "nginx/conf"),
+        ("user/nginx/html/index.html", "nginx/html"),
+        ("user/nginx/logs/keep-logs.txt", "nginx/logs"),
+        ("user/nginx/temp/keep-temp.txt", "nginx/temp"),
+    ],
+    // As the `nginx` scenario's modules: Winsock's provider and the
+    // random numbers OpenSSL asks for.
+    dynamic: &["mswsock.dll", "bcryptprimitives.dll"],
+    start: ("nginx.exe", "-p C:/nginx/ -c conf/nginx-web.conf"),
+}];
+
+/// The directory of a bundle's `start` entries (kernel/src/web/bundle.rs):
+/// `start/<program>`, its contents the program's arguments.
+const START_DIR: &str = "start";
+
+/// A package's bytes: its files, the DLLs its programs need that the page
+/// bundle does not carry (`page_files`: two files of one name in one
+/// directory would be refused), and its `start` entry. (The bytes, how
+/// many files.)
+fn package_bytes(p: &PagePackage) -> Result<(Vec<u8>, usize)> {
+    let page = page_files()?;
+    let carried =
+        |dir: &str, name: &str| page.iter().any(|f| f.0 == dir && f.1.eq_ignore_ascii_case(name));
+    let mut files: Vec<(String, String, PathBuf)> = Vec::new();
+    let mut add = |m: (String, String, PathBuf)| {
+        if !carried(&m.0, &m.1)
+            && !files.iter().any(|f| f.0 == m.0 && f.1.eq_ignore_ascii_case(&m.1))
+        {
+            files.push(m);
+        }
+    };
+    for &(file, dir) in p.files {
+        let host = root().join(file);
+        let name = file.rsplit('/').next().unwrap_or(file).to_string();
+        if name.ends_with(".exe") {
+            for m in super::program_dlls(&host)? {
+                add(m);
+            }
+        }
+        add((dir.to_string(), name, host));
+    }
+    for dll in p.dynamic {
+        let host = super::shipped_dll(dll);
+        for m in super::program_dlls(&host)? {
+            add(m);
+        }
+        add(("Windows/System32".into(), dll.to_string(), host));
+    }
+    let mut contents = Vec::new();
+    for (dir, name, host) in files {
+        let data =
+            std::fs::read(&host).map_err(|e| format!("package {}: {host:?}: {e}", p.name))?;
+        contents.push((dir, name, data));
+    }
+    let count = contents.len();
+    let (program, args) = p.start;
+    if !contents.iter().any(|f| f.1.eq_ignore_ascii_case(program)) {
+        return Err(format!("package {}: it starts {program}, which it does not carry", p.name));
+    }
+    contents.push((START_DIR.into(), program.into(), args.as_bytes().to_vec()));
+    Ok((encode(p.name, &contents, &[])?, count))
+}
+
+/// A package as the manifest lists it (`packages`): its name, title, file,
+/// size and SHA-256 (`sha256`: the file's own, or, for the test of a
+/// refusal, one that is not) and the program it starts.
+fn package_listing(p: &PagePackage, bytes: usize, sha256: &str, files: usize) -> String {
+    format!(
+        "    {{ \"name\": \"{}\", \"title\": \"{}\", \"file\": \"{}\", \"bytes\": {bytes}, \
+         \"sha256\": \"{sha256}\", \"files\": {files}, \"start\": \"{}\" }}",
+        p.name, p.title, p.file, p.start.0
+    )
+}
+
+/// The page's packages written into `dir` (made if needed): each file and
+/// (the manifest's) its `files` entry and its `packages` entry. With
+/// `wrong_hash`, the listing's SHA-256 is not the file's (the refusal's
+/// test). Returns (files entries, packages entries, bytes written).
+fn write_packages(dir: &Path, wrong_hash: bool) -> Result<(Vec<String>, Vec<String>, u64)> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{dir:?}: {e}"))?;
+    let (mut files, mut packages, mut total) = (Vec::new(), Vec::new(), 0u64);
+    for p in PAGE_PACKAGES {
+        let (bytes, count) = package_bytes(p)?;
+        let sha256 = tuf::hex(&super::sha256::digest(&bytes));
+        std::fs::write(dir.join(p.file), &bytes).map_err(|e| format!("{dir:?}/{}: {e}", p.file))?;
+        files.push(format!(
+            "    {{ \"name\": \"{}\", \"bytes\": {}, \"sha256\": \"{sha256}\" }}",
+            p.file,
+            bytes.len()
+        ));
+        let listed = if wrong_hash { "0".repeat(64) } else { sha256 };
+        packages.push(package_listing(p, bytes.len(), &listed, count));
+        total += bytes.len() as u64;
+        eprintln!(
+            "xtask: wasm: package {} ({}: {count} files, {} KiB)",
+            p.name,
+            dir.join(p.file).display(),
+            bytes.len() / 1024
+        );
+    }
+    Ok((files, packages, total))
+}
+
+/// The scenarios that ask for a package (node-run's `--packages=`: the
+/// packages and a manifest that lists them, served over HTTP as the page
+/// serves them): whether the manifest's SHA-256 is wrong, then the
+/// steps: a log line to wait for (`Wait`), or a command and the start of
+/// its reply (`Ask`).
+const PACKAGE_CHECKS: &[(&str, bool, &[PackageStep])] = &[
+    (
+        "wasm_nginx_package",
+        false,
+        &[
+            PackageStep::Ask("bridge GET 80 /", "not bridged -1 "),
+            PackageStep::Ask("package nginx", "installed nginx "),
+            PackageStep::Wait("web: bridge: 127.0.0.1:80 is served"),
+            PackageStep::Ask("bridge GET 80 /", "bridged 200 896 Welcome to nginx!"),
+            PackageStep::Ask("package nginx", "installed nginx "),
+        ],
+    ),
+    (
+        "wasm_package_refused",
+        true,
+        &[
+            PackageStep::Ask("package nginx", "not installed nginx: refused: its SHA-256 is "),
+            PackageStep::Ask("bridge GET 80 /", "not bridged -1 "),
+        ],
+    ),
+];
+
+#[derive(Clone, Copy)]
+enum PackageStep {
+    Wait(&'static str),
+    Ask(&'static str, &'static str),
+}
+
+/// How long `package` may take: the fetch (7 MiB), its hash, the install.
+const PACKAGE_WAIT: Duration = Duration::from_secs(60);
+
+/// The packages' directory of a scenario of PACKAGE_CHECKS (written now),
+/// with its manifest.json.
+fn scenario_packages(name: &str, wrong_hash: bool) -> Result<PathBuf> {
+    let dir = target_dir().join("wasm").join(format!("{name}.packages"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (files, packages, _) = write_packages(&dir, wrong_hash)?;
+    let manifest = format!(
+        "{{\n  \"format\": 1,\n  \"files\": [\n{}\n  ],\n  \"packages\": [\n{}\n  ]\n}}\n",
+        files.join(",\n"),
+        packages.join(",\n")
+    );
+    std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| format!("{dir:?}: {e}"))?;
+    Ok(dir)
+}
+
+/// Runs scenario `s`'s PACKAGE_CHECKS steps, each reply checked.
+fn package_steps(run: &mut NodeRun, s: &Scenario) -> Result {
+    let Some((_, _, steps)) = PACKAGE_CHECKS.iter().find(|c| c.0 == s.name) else {
+        return Ok(());
+    };
+    // Booted: the control thread answers.
+    run.wait_for(BOOT_OK_MARKER)?;
+    for step in *steps {
+        match *step {
+            PackageStep::Wait(line) => run.wait_for(line)?,
+            PackageStep::Ask(command, want) => {
+                let wait = if command.starts_with("package ") { PACKAGE_WAIT } else { ANSWER_WAIT };
+                let reply = run.ask(command, wait)?;
+                run.note(&format!("xtask: {command}: {reply}"));
+                if !reply.starts_with(want) {
+                    return Err(format!("{command}: {reply:?}, not {want:?}..."));
+                }
+            }
+        }
+    }
+    run.note("xtask: package ok");
+    Ok(())
 }
 
 /// How long one wasm-test scenario may run, all of it (a boot takes a
@@ -1270,6 +1544,9 @@ impl NodeRun {
         let starts = s.cmdline.split_whitespace().any(|w| w.starts_with("start="));
         if run_program(s).is_some() || starts || PAGE_SCENARIOS.contains(&s.name) {
             cmd.arg(format!("--bundle={}", bundle(s)?.display()));
+        }
+        if let Some((_, wrong_hash, _)) = PACKAGE_CHECKS.iter().find(|c| c.0 == s.name) {
+            cmd.arg(format!("--packages={}", scenario_packages(s.name, *wrong_hash)?.display()));
         }
         cmd.arg(module)
             .arg(s.cmdline)
@@ -1621,6 +1898,8 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
     // The bridge's requests (a scenario of BRIDGE_CHECKS), once its
     // server is up.
     let screen = screen.and_then(|()| bridge(&mut run, s));
+    // The packages asked for (a scenario of PACKAGE_CHECKS).
+    let screen = screen.and_then(|()| package_steps(&mut run, s));
     let result = if run_program(s).is_some() {
         // The program's end ends the run (node-run exits with its status).
         screen.and_then(|()| run.finished()).and_then(|code| {
@@ -1848,6 +2127,42 @@ mod tests {
         );
     }
 
+    /// The Nginx source pinned for the page's notice is the release
+    /// user/nginx/build.sh builds nginx.exe from.
+    #[test]
+    fn nginx_source_is_the_built_release() {
+        let (version, pin, path) = nginx_source().unwrap();
+        assert!(pin.url.ends_with(&format!("nginx-{version}.tar.gz")), "{}", pin.url);
+        assert!(path.ends_with(&format!("nginx-{version}.tar.gz")));
+    }
+
+    /// Each package carries the program it starts and no file the page's
+    /// bundle has already (the kernel would refuse the install), and its
+    /// file is one `served` serves and a plain name the website copies.
+    #[test]
+    fn page_packages_are_whole() {
+        let page = page_files().unwrap();
+        for p in PAGE_PACKAGES {
+            let (bytes, files) = package_bytes(p).unwrap();
+            assert!(files >= p.files.len(), "{}: {files} files", p.name);
+            // Its `start/<program>` entry, as encoded: each a length and
+            // its bytes.
+            let mut entry = Vec::new();
+            for field in [START_DIR, p.start.0] {
+                entry.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                entry.extend_from_slice(field.as_bytes());
+            }
+            assert!(bytes.windows(entry.len()).any(|w| w == entry), "{}: no start entry", p.name);
+            for &(file, dir) in p.files {
+                let name = file.rsplit('/').next().unwrap();
+                assert!(!page.iter().any(|f| f.0 == dir && f.1 == name), "{}: {file}", p.name);
+            }
+            assert!(p.file.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)));
+            let dir = Path::new("/nowhere");
+            assert!(served(&format!("/{}", p.file), dir, None, dir).is_some());
+        }
+    }
+
     #[test]
     fn monitor_input_becomes_absolute() {
         let mut at = WebPointer::default();
@@ -1902,7 +2217,10 @@ mod tests {
     fn the_loaders_imports_are_published_and_served() {
         let module = Path::new("gala_wasm.wasm");
         for &file in PAGE_LOADER {
-            assert!(served(&format!("/{file}"), module, None).is_some(), "{file} is not served");
+            assert!(
+                served(&format!("/{file}"), module, None, module).is_some(),
+                "{file} is not served"
+            );
             let text = std::fs::read_to_string(root().join("wasm/js").join(file)).unwrap();
             for import in text.split("from './").skip(1) {
                 let name = import.split('\'').next().unwrap();
@@ -1927,16 +2245,23 @@ mod tests {
     }
 }
 
-/// wasm-serve's `--nginx`: Nginx from the bundle with the page's
-/// configuration (nginx-web.conf, its page on port 80), as
-/// wasm_nginx_bridge starts it.
-const NGINX_START: &str = "start=nginx.exe start_args=-p%20C:/nginx/%20-c%20conf/nginx-web.conf";
-
 /// The files `wasm-serve` serves (and nothing else): the page, its
-/// scripts, the module and, with `--run=`, the bundle (`/bundle.bin`; the
-/// page runs without one when it is not there).
-fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, &'static str)> {
+/// scripts, the module, the bundle (`/bundle.bin`; the page runs without
+/// one when it is not there), and the page's packages with the manifest
+/// that lists them (`packages`: PAGE_PACKAGES, which the page offers).
+fn served(
+    path: &str,
+    module: &Path,
+    bundle: Option<&Path>,
+    packages: &Path,
+) -> Option<(PathBuf, &'static str)> {
     let js = root().join("wasm").join("js");
+    if path == "/manifest.json" {
+        return Some((packages.join("manifest.json"), "application/json"));
+    }
+    if let Some(p) = PAGE_PACKAGES.iter().find(|p| path.strip_prefix('/') == Some(p.file)) {
+        return Some((packages.join(p.file), "application/octet-stream"));
+    }
     Some(match path {
         "/bundle.bin" => (bundle?.to_path_buf(), "application/octet-stream"),
         "/" | "/index.html" => (js.join("index.html"), "text/html; charset=utf-8"),
@@ -1949,6 +2274,7 @@ fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, 
         }
         "/http.mjs" => (js.join("http.mjs"), "text/javascript; charset=utf-8"),
         "/bridge.mjs" => (js.join("bridge.mjs"), "text/javascript; charset=utf-8"),
+        "/package.mjs" => (js.join("package.mjs"), "text/javascript; charset=utf-8"),
         "/bridge-sw.js" => (js.join("bridge-sw.js"), "text/javascript; charset=utf-8"),
         "/gala_wasm.wasm" => (module.to_path_buf(), "application/wasm"),
         _ => return None,
@@ -1958,7 +2284,7 @@ fn served(path: &str, module: &Path, bundle: Option<&Path>) -> Option<(PathBuf, 
 /// Answers one HTTP request: a GET of a `served` file, with the headers
 /// that make the page cross-origin isolated (SharedArrayBuffer, which the
 /// module's shared memory is, needs them).
-fn answer(mut stream: std::net::TcpStream, module: &Path, bundle: Option<&Path>) {
+fn answer(mut stream: std::net::TcpStream, module: &Path, bundle: Option<&Path>, packages: &Path) {
     let mut request = Vec::new();
     let mut buf = [0u8; 4096];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 65536 {
@@ -1971,7 +2297,7 @@ fn answer(mut stream: std::net::TcpStream, module: &Path, bundle: Option<&Path>)
     let mut words = request.split_whitespace();
     let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
     let path = target.split('?').next().unwrap_or("");
-    let (status, kind, body) = match (method, served(path, module, bundle)) {
+    let (status, kind, body) = match (method, served(path, module, bundle, packages)) {
         ("GET", Some((file, kind))) => match std::fs::read(&file) {
             Ok(body) => ("200 OK", kind, body),
             Err(e) => {
@@ -1994,45 +2320,42 @@ fn answer(mut stream: std::net::TcpStream, module: &Path, bundle: Option<&Path>)
 }
 
 /// `cargo xtask wasm-serve [--port N] [--check]`: builds the module and
-/// serves the page (wasm/js/index.html) on 127.0.0.1. With `--check`,
-/// loads it in Playwright's Chromium (wasm/js/browser-check.mjs: the
-/// desktop drawn on the canvas, the start menu from the Windows key and
-/// from a click), prints what it measured and stops.
+/// serves the page (wasm/js/index.html) on 127.0.0.1, with the page's
+/// packages (PAGE_PACKAGES), which it offers. With `--check`, loads it in
+/// Playwright's Chromium (wasm/js/browser-check.mjs: the desktop drawn on
+/// the canvas, the start menu from the Windows key and from a click, a
+/// package asked for and Nginx's page opened in a second tab), prints
+/// what it measured and stops.
 pub fn serve(args: &[String]) -> Result {
     let mut port = 8080u16;
     let mut check = false;
-    let mut nginx = false;
     let mut run = None;
     let mut it = args.iter();
     const USAGE: &str =
-        "usage: cargo xtask wasm-serve [--port N] [--run=<program>.exe[,...]] [--nginx] [--check]";
+        "usage: cargo xtask wasm-serve [--port N] [--run=<program>.exe[,...]] [--check]";
     while let Some(a) = it.next() {
         match a.as_str() {
             "--port" => port = it.next().and_then(|p| p.parse().ok()).ok_or(USAGE)?,
             "--check" => check = true,
-            "--nginx" => nginx = true,
             other if other.starts_with("--run=") => run = Some(&other["--run=".len()..]),
             other => return Err(format!("wasm-serve: {other:?} is not an option; {USAGE}")),
         }
     }
-    // The check runs hello.exe on the page too (the browser's user mode),
-    // and Nginx, whose page it opens in a tab through the bridge.
+    // The check runs hello.exe on the page too (the browser's user mode).
     if check {
         run = run.or(Some("hello.exe"));
-        nginx = true;
     }
     let module = build()?;
     // The page's bundle: its start menu's programs (PAGE_PROGRAMS) and
-    // --run='s, made as wasm-test's are.
-    // --nginx: Nginx started at boot with the page's configuration
-    // (nginx-web.conf: port 80), its page opened through the bridge.
-    let start = if nginx { NGINX_START } else { "" };
+    // --run='s, made as wasm-test's are; its packages beside it, as the
+    // published page's are.
     let bundle = Some(bundle(&Scenario {
         name: "wasm_serve",
-        cmdline: Box::leak(format!("run={} {start}", run.unwrap_or("")).into_boxed_str()),
+        cmdline: Box::leak(format!("run={}", run.unwrap_or("")).into_boxed_str()),
         exit_status: 0,
         expect: &[],
     })?);
+    let packages = scenario_packages("wasm_serve", false)?;
     // --check: a free port of the system's choosing.
     let listener = std::net::TcpListener::bind(("127.0.0.1", if check { 0 } else { port }))
         .map_err(|e| format!("wasm-serve: 127.0.0.1:{port}: {e}"))?;
@@ -2042,9 +2365,6 @@ pub fn serve(args: &[String]) -> Result {
     let mut cmdline = String::from("presenter=test");
     if let Some(names) = run {
         cmdline += &format!(" run={names}");
-    }
-    if nginx {
-        cmdline += &format!(" {NGINX_START}");
     }
     let query: String = cmdline
         .bytes()
@@ -2066,7 +2386,8 @@ pub fn serve(args: &[String]) -> Result {
         for stream in listener.incoming().flatten() {
             let module = serving.clone();
             let bundle = bundle_served.clone();
-            thread::spawn(move || answer(stream, &module, bundle.as_deref()));
+            let packages = packages.clone();
+            thread::spawn(move || answer(stream, &module, bundle.as_deref(), &packages));
         }
     });
     if !check {
@@ -2106,6 +2427,7 @@ const PAGE_LOADER: &[&str] = &[
     "x64wasm-compile.mjs",
     "http.mjs",
     "bridge.mjs",
+    "package.mjs",
     "page.mjs",
     // The service worker's side of the bridge (the website's coi-sw.js
     // imports it; wasm-serve's page registers it).
@@ -2147,6 +2469,11 @@ pub fn page(args: &[String]) -> Result {
     files.extend(PAGE_LOADER.iter().map(|f| (f.to_string(), js.join(f))));
     let mut listed = Vec::new();
     let mut total = 0u64;
+    let download: u64 = files
+        .iter()
+        .take(2)
+        .map(|(_, from)| std::fs::metadata(from).map(|m| m.len()).unwrap_or(0))
+        .sum();
     for (name, from) in &files {
         let data = std::fs::read(from).map_err(|e| format!("{from:?}: {e}"))?;
         std::fs::write(dir.join(name), &data).map_err(|e| format!("{dir:?}/{name}: {e}"))?;
@@ -2188,6 +2515,12 @@ pub fn page(args: &[String]) -> Result {
         ));
         files.push((name, from));
     }
+    // The packages a visitor can ask for (PAGE_PACKAGES): each file beside
+    // the others, listed among them (so the website's build checks and
+    // copies it as any) and in `packages`.
+    let (package_files, packages, package_bytes) = write_packages(&dir, false)?;
+    listed.extend(package_files);
+    total += package_bytes;
     let programs = PAGE_PROGRAMS
         .iter()
         .map(|(file, dir, _)| format!("\"C:/{dir}/{file}\""))
@@ -2196,17 +2529,21 @@ pub fn page(args: &[String]) -> Result {
     let manifest = format!(
         "{{\n  \"format\": 1,\n  \"commit\": \"{commit}\",\n  \"dirty\": {dirty},\n  \
          \"built\": \"{}\",\n  \"cmdline\": \"presenter=test\",\n  \"programs\": [{programs}],\n  \
-         \"bytes\": {total},\n  \"files\": [\n{}\n  ]\n}}\n",
+         \"bytes\": {total},\n  \"files\": [\n{}\n  ],\n  \"packages\": [\n{}\n  ]\n}}\n",
         utc_now(),
-        listed.join(",\n")
+        listed.join(",\n"),
+        packages.join(",\n")
     );
     std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| format!("{dir:?}: {e}"))?;
     eprintln!(
-        "xtask: wasm-page: {} ({} files, {:.1} MiB; commit {commit}{})",
+        "xtask: wasm-page: {} ({} files, {:.1} MiB; commit {commit}{}): the page downloads \
+         {:.1} MiB at Start (the module and bundle.bin), the packages {:.1} MiB more when asked for",
         dir.display(),
-        files.len() + 1,
+        listed.len() + 1,
         total as f64 / (1024.0 * 1024.0),
-        if dirty { ", with changes not committed" } else { "" }
+        if dirty { ", with changes not committed" } else { "" },
+        download as f64 / (1024.0 * 1024.0),
+        package_bytes as f64 / (1024.0 * 1024.0),
     );
     Ok(())
 }
@@ -2242,6 +2579,36 @@ fn busybox_source() -> Result<(&'static super::Prebuilt, String)> {
         ));
     }
     Ok((p, format!("target/prebuilt/{}/{file}", p.name)))
+}
+
+/// Nginx's pin as user/nginx/build.sh names it: (its version, the
+/// release archive's SHA-256), from the script's `VERSION=` and
+/// `SHA256=` lines, and the PREBUILT pin of that archive (checked to be
+/// the same release) with the path it is fetched to.
+fn nginx_source() -> Result<(String, &'static super::Prebuilt, String)> {
+    let path = root().join("user/nginx/build.sh");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    let value = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(|v| v.trim().to_string())
+            .ok_or(format!("{path:?}: no {name} line"))
+    };
+    let (version, sha256) = (value("VERSION=")?, value("SHA256=")?);
+    let p = super::PREBUILT
+        .iter()
+        .find(|p| p.name == "nginx-source")
+        .ok_or("no PREBUILT nginx-source")?;
+    let file = format!("nginx-{version}.tar.gz");
+    if p.members != [file.as_str()] || !p.url.ends_with(&format!("/{file}")) || p.checksum != sha256
+    {
+        return Err(format!(
+            "PREBUILT nginx-source ({}, {}) is not user/nginx/build.sh's release {version} \
+             ({sha256}): re-pin it with the build",
+            p.url, p.checksum
+        ));
+    }
+    Ok((version, p, format!("target/prebuilt/{}/{file}", p.name)))
 }
 
 /// What the page publishes beside its bundle because busybox-w32 is
@@ -2297,11 +2664,46 @@ fn page_licenses(commit: &str) -> Result<Vec<(String, PathBuf)>> {
          the archive of that commit (also at {}).\n",
         pin.checksum, pin.url
     );
+    // Nginx (the `nginx` package): BSD-2-Clause, whose notice goes with
+    // the binary: its LICENSE, out of the release archive build.sh builds.
+    let (nginx_version, nginx_pin, nginx_archive) = nginx_source()?;
+    super::fetch_prebuilt(&nginx_archive)?;
+    let nginx_archive = root().join(nginx_archive);
+    let nginx_license = Command::new("tar")
+        .arg("-xzOf")
+        .arg(&nginx_archive)
+        .arg(format!("nginx-{nginx_version}/LICENSE"))
+        .output()
+        .map_err(|e| format!("tar: {e}"))?;
+    if !nginx_license.status.success() || nginx_license.stdout.is_empty() {
+        return Err(format!("{nginx_archive:?}: no LICENSE in it ({})", nginx_license.status));
+    }
+    let nginx_license_file = out.join("nginx-LICENSE.txt");
+    std::fs::write(&nginx_license_file, &nginx_license.stdout)
+        .map_err(|e| format!("{nginx_license_file:?}: {e}"))?;
+    let notice = format!(
+        "{notice}\n\
+         Nginx\n\
+         \n\
+         The web server the page starts when asked (\"Start a web server\": the\n\
+         package nginx.bin beside this file, fetched only then) is Nginx\n\
+         {nginx_version}, C:\\nginx\\nginx.exe once installed, built unmodified from\n\
+         its release {} (SHA-256 {})\n\
+         by user/nginx/build.sh in gala's repository, with zlib, PCRE2 and\n\
+         OpenSSL built into it (the versions and their sources are in that\n\
+         script). Nginx is licensed under the 2-clause BSD license:\n\
+         nginx-LICENSE.txt beside this file. zlib is under the zlib license,\n\
+         PCRE2 under the 3-clause BSD license (with the PCRE2 exception) and\n\
+         OpenSSL under the Apache License 2.0; THIRD_PARTY.md at gala's commit\n\
+         lists them.\n",
+        nginx_pin.url, nginx_pin.checksum
+    );
     let notice_file = out.join("licenses.txt");
     std::fs::write(&notice_file, notice).map_err(|e| format!("{notice_file:?}: {e}"))?;
     Ok(vec![
         (source_name, archive),
         ("busybox-w32-LICENSE.txt".into(), license_file),
+        ("nginx-LICENSE.txt".into(), nginx_license_file),
         ("licenses.txt".into(), notice_file),
     ])
 }

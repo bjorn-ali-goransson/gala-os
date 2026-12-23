@@ -18,7 +18,17 @@
 //! cost in bytes. A file in directory `registry` is no file on C: but
 //! registry keys (`nt::registry::load_more`'s format), as the kernel's
 //! `registry` boot modules and gala-um's `--module=registry/<file>`:
-//! the install's Path.
+//! the install's Path. A file in directory `start` is no file either but
+//! a program to start once the files are in: its name is the program's
+//! (found as `start=` finds one), its contents the program's arguments,
+//! as a shortcut's target and arguments (an installer that runs what it
+//! installed: a package's Nginx with the page's configuration).
+//!
+//! A package (docs/GALA_WEB.md "Packages") is a bundle of the same format
+//! that the page fetches when the visitor asks for it, checks against its
+//! manifest and hands over while gala runs (the web block's package
+//! words, `install_package`): its files are added beside the boot's and
+//! its `start` programs started.
 //!
 //! A Linux program (`lxrun=`) is a file like any other, in the directory
 //! its Linux path names (`/lx/hello_test`: `lx`, `hello_test`), with the
@@ -31,10 +41,24 @@ use alloc::vec::Vec;
 
 use super::{js, threads};
 
-/// The bundle's files (`load`), for `run=` to find its programs in.
-static FILES: std::sync::OnceLock<Vec<File<'static>>> = std::sync::OnceLock::new();
+/// The bundle's files (`load`) and those of the packages installed since
+/// (`install_package`), for `run=` and `start=` to find their programs in.
+static FILES: std::sync::Mutex<Vec<File<'static>>> = std::sync::Mutex::new(Vec::new());
+
+/// The boot bundle's `start` entries, started where `start=`'s are
+/// (`start_bundled`).
+static BOOT_STARTS: std::sync::Mutex<Vec<File<'static>>> = std::sync::Mutex::new(Vec::new());
+
+/// The packages installed (their names), each once.
+static INSTALLED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The files a page's job looks its programs up in.
+fn files() -> std::sync::MutexGuard<'static, Vec<File<'static>>> {
+    FILES.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// One file of the bundle.
+#[derive(Clone, Copy)]
 struct File<'a> {
     directory: &'a str,
     name: &'a str,
@@ -109,13 +133,42 @@ pub fn load() {
     let Some(bytes) = js::bundle() else { return };
     // The files' contents are the bundle's, for good (as boot modules).
     let bytes: &'static [u8] = bytes.leak();
-    let Some(Parsed { files, links }) = parse(bytes) else {
+    let Some(parsed) = parse(bytes) else {
         crate::error!("web: bundle: {} bytes that are not a bundle; no files added", bytes.len());
         crate::nt::ledger::record("web", "a malformed bundle", bytes.len() as u64);
         return;
     };
+    let added = add("web: bundle", bytes.len(), &parsed);
+    *BOOT_STARTS.lock().unwrap_or_else(|e| e.into_inner()) = added.starts;
+}
+
+/// What `add` did: how many files and links were added of how many, and
+/// the bundle's `start` entries (not started yet).
+struct Added {
+    files: usize,
+    of: usize,
+    links: usize,
+    links_of: usize,
+    starts: Vec<File<'static>>,
+}
+
+/// Adds a bundle's files to C: (registry keys loaded, `start` entries
+/// kept for the caller), its links, and its files to FILES; logs `<what>:
+/// N of M files added (K KiB)` and each one not added, and why.
+fn add(what: &str, len: usize, parsed: &Parsed<'static>) -> Added {
     let mut added = 0;
-    for f in &files {
+    let mut starts = Vec::new();
+    let mut of = 0;
+    for f in &parsed.files {
+        if f.directory == START {
+            if starts.try_reserve(1).is_ok() {
+                starts.push(*f);
+            } else {
+                crate::warn!("{what}: no memory to keep start entry {}", f.name);
+            }
+            continue;
+        }
+        of += 1;
         if f.directory == REGISTRY {
             // Registry keys, not a file (as the kernel's `registry` boot
             // modules): loaded before any program starts.
@@ -127,26 +180,241 @@ pub fn load() {
             match loaded {
                 Ok(()) => {
                     added += 1;
-                    crate::info!("web: bundle: registry keys of {} loaded", f.name);
+                    crate::info!("{what}: registry keys of {} loaded", f.name);
                 }
-                Err(e) => {
-                    crate::warn!("web: bundle: registry keys of {}: not loaded ({e:?})", f.name)
-                }
+                Err(e) => crate::warn!("{what}: registry keys of {}: not loaded ({e:?})", f.name),
             }
             continue;
         }
         match crate::nt::file::add_boot_file(f.directory, f.name, f.data, false) {
             Ok(()) => added += 1,
-            Err(e) => crate::warn!("web: bundle: {}/{}: not added ({e:?})", f.directory, f.name),
+            Err(e) => crate::warn!("{what}: {}/{}: not added ({e:?})", f.directory, f.name),
         }
     }
+    crate::info!("{what}: {added} of {of} files added ({} KiB)", len / 1024);
+    let links = add_links(what, &parsed.files, &parsed.links);
+    let mut all = files();
+    if all.try_reserve(parsed.files.len()).is_ok() {
+        all.extend(parsed.files.iter().filter(|f| f.directory != START).copied());
+    } else {
+        crate::warn!("{what}: no memory to list its files for start= and run=");
+    }
+    Added { files: added, of, links, links_of: parsed.links.len(), starts }
+}
+
+/// The boot bundle's `start` entries, started as `start=`'s are, before
+/// them (the boot calls it where it handles `start=`).
+pub fn start_bundled() {
+    let starts = core::mem::take(&mut *BOOT_STARTS.lock().unwrap_or_else(|e| e.into_inner()));
+    for f in &starts {
+        start_entry("start", f);
+    }
+}
+
+/// Starts a bundle's `start` entry `f` (its name the program, its contents
+/// the arguments), logging `start: <name> (pid N, as the boot user)`;
+/// whether it started.
+fn start_entry(what: &str, f: &File<'static>) -> bool {
+    let Ok(args) = core::str::from_utf8(f.data) else {
+        crate::error!("{what}: {}: its arguments are not UTF-8; not started", f.name);
+        return false;
+    };
+    match spawn(what, f.name, args) {
+        Some(p) => {
+            crate::info!("start: {} (pid {}, as the boot user)", p.name, p.id);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The kernel's answers to a package (the block's `package_result`, as
+/// i32; gala.mjs `PACKAGE_FAILURES`).
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    /// Not a bundle.
+    Malformed = -1,
+    NoMemory = -2,
+    /// A package of that name was installed already.
+    Installed = -3,
+    /// Not every file was added (a name C: has already).
+    Incomplete = -4,
+    /// Its program did not start.
+    NotStarted = -5,
+    /// The page did not write it within PACKAGE_WAIT_MS.
+    TimedOut = -6,
+    /// A name or size no package has.
+    BadRequest = -7,
+}
+
+/// The largest package the kernel takes.
+const PACKAGE_MAX: usize = 256 << 20;
+/// How long the kernel waits for the page to write a package it made room
+/// for (the page copies it at once).
+const PACKAGE_WAIT_MS: u64 = 30_000;
+
+/// The control request PACKAGE (`block::control_thread`): the page has a
+/// package (fetched, checked against its manifest: wasm/js/package.mjs)
+/// and its name's and its lengths in the block. Makes room for both,
+/// waits for the page to write them, installs the package (`install`)
+/// and answers in `package_result`. Logs what it did, and why not.
+pub fn install_package() {
+    use core::sync::atomic::Ordering;
+    let b = &super::block::BLOCK;
+    if b.package.load(Ordering::Acquire) != super::block::PACKAGE_ASKED {
+        crate::warn!(
+            "web: package: the page asked for an install without a package (state {})",
+            b.package.load(Ordering::Relaxed)
+        );
+        return;
+    }
+    let answer = |result: Result<(), Failure>| {
+        let code = match result {
+            Ok(()) => 0,
+            Err(f) => f as i32,
+        };
+        b.package_result.store(code as u32, Ordering::Relaxed);
+        b.package.store(super::block::PACKAGE_DONE, Ordering::Release);
+        js::notify(&b.package);
+    };
+    let len = b.package_len.load(Ordering::Relaxed) as usize;
+    let name_len = b.package_name_len.load(Ordering::Relaxed) as usize;
+    if len == 0 || len > PACKAGE_MAX || name_len == 0 || name_len > 64 {
+        crate::error!(
+            "web: package: refused: a package of {len} bytes named in {name_len} (at most {} MiB, \
+             a name of 1 to 64)",
+            PACKAGE_MAX >> 20
+        );
+        crate::nt::ledger::record("web", "a package of a size refused", len as u64);
+        return answer(Err(Failure::BadRequest));
+    }
+    let mut room: Vec<u8> = Vec::new();
+    if room.try_reserve_exact(name_len + len).is_err() {
+        crate::error!("web: package: no memory for its {len} bytes; not installed");
+        crate::nt::ledger::record("web", "no memory for a package", len as u64);
+        return answer(Err(Failure::NoMemory));
+    }
+    room.resize(name_len + len, 0);
+    b.package_at.store(room.as_ptr() as usize as u32, Ordering::Relaxed);
+    b.package.store(super::block::PACKAGE_ROOM, Ordering::Release);
+    js::notify(&b.package);
+    // The page writes at once; once it began (WRITING), it is waited for.
+    let began = js::now_ns();
+    loop {
+        let state = b.package.load(Ordering::Acquire);
+        if state == super::block::PACKAGE_WRITTEN {
+            break;
+        }
+        let waited = ((js::now_ns() - began) / 1e6) as u64;
+        if state == super::block::PACKAGE_ROOM && waited >= PACKAGE_WAIT_MS {
+            if b.package
+                .compare_exchange(
+                    super::block::PACKAGE_ROOM,
+                    super::block::PACKAGE_DONE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                crate::error!(
+                    "web: package: the page did not write its {len} bytes within {} s; not installed",
+                    PACKAGE_WAIT_MS / 1000
+                );
+                b.package_result.store(Failure::TimedOut as i32 as u32, Ordering::Relaxed);
+                js::notify(&b.package);
+                return;
+            }
+            continue;
+        }
+        let timeout = if state == super::block::PACKAGE_ROOM {
+            Some(PACKAGE_WAIT_MS - waited)
+        } else {
+            Some(100)
+        };
+        js::wait(&b.package, state, timeout);
+    }
+    let name = match core::str::from_utf8(&room[..name_len]) {
+        Ok(n) if n.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) => {
+            String::from(n)
+        }
+        _ => {
+            crate::error!("web: package: refused: its name is not letters, digits, '.', '_', '-'");
+            return answer(Err(Failure::BadRequest));
+        }
+    };
+    room.drain(..name_len);
+    answer(install(&name, room));
+}
+
+/// Installs package `name` (its bytes, a bundle): its files added to C:,
+/// its `start` programs started; once a package name. Logs `web: package
+/// <name>: ...` lines: its files (`add`), each program started, the
+/// install's summary, or why it was not installed.
+fn install(name: &str, bytes: Vec<u8>) -> Result<(), Failure> {
+    let what = alloc::format!("web: package {name}");
+    let len = bytes.len();
+    let refuse = |why: &str, failure: Failure| {
+        crate::error!("{what}: not installed: {why}");
+        crate::nt::ledger::record("web", "a package not installed", len as u64);
+        Err(failure)
+    };
+    let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
+    if installed.iter().any(|n| n == name) {
+        return refuse("a package of that name is installed already", Failure::Installed);
+    }
+    if installed.try_reserve(1).is_err() {
+        return refuse("no memory to note it", Failure::NoMemory);
+    }
+    if parse(&bytes).is_none() {
+        return refuse(&alloc::format!("its {len} bytes are not a bundle"), Failure::Malformed);
+    }
+    // Its files' contents are the package's, for good (as the bundle's).
+    let bytes: &'static [u8] = bytes.leak();
+    let Some(parsed) = parse(bytes) else {
+        return refuse("its bytes are not a bundle", Failure::Malformed);
+    };
     crate::info!(
-        "web: bundle: {added} of {} files added ({} KiB)",
-        files.len(),
-        bytes.len() / 1024
+        "{what}: {len} bytes from the page: {} files, {} hard links",
+        parsed.files.len(),
+        parsed.links.len()
     );
-    add_links(&files, &links);
-    let _ = FILES.set(files);
+    let added = add(&what, len, &parsed);
+    // Its files are on C: now (some, at least): never installed twice.
+    installed.push(String::from(name));
+    drop(installed);
+    if added.files < added.of || added.links < added.links_of {
+        return refuse(
+            &alloc::format!(
+                "{} of {} files and {} of {} hard links added (the lines above say why); \
+                 nothing started",
+                added.files,
+                added.of,
+                added.links,
+                added.links_of
+            ),
+            Failure::Incomplete,
+        );
+    }
+    let mut started = 0;
+    for f in &added.starts {
+        if start_entry(&what, f) {
+            started += 1;
+        }
+    }
+    if started < added.starts.len() {
+        return refuse(
+            &alloc::format!("{started} of its {} programs started", added.starts.len()),
+            Failure::NotStarted,
+        );
+    }
+    crate::info!(
+        "{what}: installed ({} files, {} hard links, {} KiB; {started} program{} started)",
+        added.files,
+        added.links,
+        len / 1024,
+        if started == 1 { "" } else { "s" }
+    );
+    Ok(())
 }
 
 /// A bundle's directory (`a/b`; empty: `gala`, `add_boot_file`'s) as
@@ -169,11 +437,16 @@ impl core::fmt::Display for Win<'_> {
 /// The directory of a bundle's registry keys (`load`).
 const REGISTRY: &str = "registry";
 
+/// The directory of a bundle's programs to start (`add`, `start_entry`).
+const START: &str = "start";
+
 /// Adds the bundle's hard links (`nt::file::add_boot_link`) and logs, per
 /// file and directory, how many were added and where (`web: bundle: 180
 /// of 180 hard links to C:\Program Files\BusyBox\busybox.exe in
-/// C:\Program Files\BusyBox`), and each one that was not and why.
-fn add_links(files: &[File<'_>], links: &[Link<'_>]) {
+/// C:\Program Files\BusyBox`), and each one that was not and why; how
+/// many were added.
+fn add_links(what: &str, files: &[File<'_>], links: &[Link<'_>]) -> usize {
+    let mut total = 0;
     let mut i = 0;
     while i < links.len() {
         // A run of links to one file in one directory: one line.
@@ -187,7 +460,7 @@ fn add_links(files: &[File<'_>], links: &[Link<'_>]) {
             {
                 Ok(()) => added += 1,
                 Err(e) => crate::warn!(
-                    "web: bundle: link {}/{} to {}/{}: not added ({e:?})",
+                    "{what}: link {}/{} to {}/{}: not added ({e:?})",
                     l.directory,
                     l.name,
                     target.directory,
@@ -196,13 +469,15 @@ fn add_links(files: &[File<'_>], links: &[Link<'_>]) {
             }
         }
         crate::info!(
-            "web: bundle: {added} of {run} hard links to C:\\{}\\{} in C:\\{}",
+            "{what}: {added} of {run} hard links to C:\\{}\\{} in C:\\{}",
             Win(target.directory),
             target.name,
             Win(directory)
         );
+        total += added;
         i += run;
     }
+    total
 }
 
 /// What `run=` or `lxrun=` runs (one per page).
@@ -309,9 +584,9 @@ pub fn report_ran() {
 
 /// The bundle's file at the Linux path `path` (`/lx/hello_test`:
 /// directory `lx`, name `hello_test`), if the page carries it.
-fn linux_file(path: &str) -> Option<&'static File<'static>> {
+fn linux_file(path: &str) -> Option<File<'static>> {
     let (directory, name) = path.trim_start_matches('/').rsplit_once('/').unwrap_or(("", path));
-    FILES.get()?.iter().find(|f| {
+    files().iter().copied().find(|f| {
         f.name == name
             && f.directory
                 .split(['/', '\\'])
@@ -352,7 +627,7 @@ fn run_linux_one(path: &str, lxargs: &str, lxenv: &str) -> u32 {
 
 fn linux_one(path: &str, lxargs: &str, lxenv: &str) -> Result<u32, String> {
     if linux_file(path).is_none() {
-        let carried = FILES.get().map_or(0, Vec::len);
+        let carried = files().len();
         return Err(alloc::format!(
             "not in the bundle ({carried} files; a Linux program's path is its directory on C: \
              and its name)"
@@ -394,10 +669,15 @@ fn linux_one(path: &str, lxargs: &str, lxenv: &str) -> Result<u32, String> {
 /// The bundle's program `name`: the file of that name on C:\, else in the
 /// first directory that has one (`C:\nginx\nginx.exe`), as the kernel's
 /// boot finds a boot module by its name.
-fn program(name: &str) -> Option<&'static File<'static>> {
-    let files = FILES.get()?;
+fn program(name: &str) -> Option<File<'static>> {
+    let files = files();
     let named = |f: &&File| f.name.eq_ignore_ascii_case(name);
-    files.iter().filter(named).find(|f| f.directory.is_empty()).or_else(|| files.iter().find(named))
+    files
+        .iter()
+        .filter(named)
+        .find(|f| f.directory.is_empty())
+        .or_else(|| files.iter().find(named))
+        .copied()
 }
 
 /// Starts the program `name` from the bundle with `args`, not waiting
@@ -409,7 +689,7 @@ fn spawn(
 ) -> Option<crate::mm::heap::KArc<crate::nt::process::Process>> {
     let name: &'static str = String::from(name).leak();
     let Some(file) = program(name) else {
-        let carried = FILES.get().map_or(0, Vec::len);
+        let carried = files().len();
         crate::error!("{what}: {name}: not in the bundle ({carried} files)");
         return None;
     };

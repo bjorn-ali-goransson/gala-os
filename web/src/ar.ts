@@ -1090,8 +1090,8 @@ export const ar: Record<string, string> = {
     "مشغّلات Windows، مرحلية ومعزولة",
   "Run it in your browser":
     "شغّلها في متصفحك",
-  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly and compiled by a Worker of its own while the program goes on interpreted. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. Programs' sockets reach each other over the tab's own loopback (127.0.0.1 and ::1), with no route off the machine; their HTTP requests go out through the browser's fetch, except those to this machine, which go to its own sockets. Nginx runs there, and its page opens in a tab of the browser itself: the page's service worker carries the tab's requests to Nginx over gala's loopback. Its Command Prompt has BusyBox's commands (busybox-w32), ls, grep, sed, sh and the rest, piped into each other. It runs on this site; making programs fast there is under way.":
-    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل معالج Web Worker تتناوب عليه خيوط البرامج وفق مجدوِل gala نفسه (عبر JSPI؛ ولكل خيط Worker خاص به حيث لا يدعمه المتصفح)، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64 وتُترجَم شيفرتها الأكثر تنفيذًا إلى WebAssembly ويصرّفها Worker خاص بها بينما يواصل البرنامج عمله بالمفسّر. وتعمل فيها برامج Linux أيضًا عبر المفسّر نفسه: الساكنة منها والمبنية على glibc، مع fork والخيوط، ومخرجات كل اختبار مطابقة لمخرجات Linux الحقيقي. وتتصل مقابس البرامج ببعضها عبر واجهة الاسترجاع المحلية (loopback) الخاصة بالتبويب (127.0.0.1 و ::1)، بلا مسار إلى خارج الجهاز، أما طلبات HTTP فتخرج عبر fetch في المتصفح، إلا الموجّهة إلى هذا الجهاز نفسه فتذهب إلى مقابسه. ويعمل فيها Nginx، وتُفتح صفحته في تبويب من المتصفح نفسه: يحمل عامل الخدمة (service worker) في الصفحة طلبات التبويب إلى Nginx عبر واجهة الاسترجاع المحلية في gala. وفي موجّه الأوامر فيها أوامر BusyBox (busybox-w32)، مثل ls وgrep وsed وsh وغيرها، موصولة بعضها ببعض بالأنابيب. تعمل على هذا الموقع، والعمل جارٍ على جعل البرامج سريعة فيها.",
+  "A third platform beside bare metal and Linux: the kernel compiled to WebAssembly, one Web Worker per processor with programs' threads taking turns on them by gala's own scheduler (JSPI; one Worker per thread where the browser lacks it), the desktop drawn on a canvas and Windows programs run by an x86-64 interpreter, their hot code translated to WebAssembly and compiled by a Worker of its own while the program goes on interpreted. Linux programs run there too, through the same interpreter: static and glibc ones, forks and threads, each test's output matching real Linux's. Programs' sockets reach each other over the tab's own loopback (127.0.0.1 and ::1), with no route off the machine; their HTTP requests go out through the browser's fetch, except those to this machine, which go to its own sockets. Nginx runs there when the visitor asks for it, a package the page downloads then and checks against its list of files, and its page opens in a tab of the browser itself: the page's service worker carries the tab's requests to Nginx over gala's loopback. Its Command Prompt has BusyBox's commands (busybox-w32), ls, grep, sed, sh and the rest, piped into each other. It runs on this site; making programs fast there is under way.":
+    "منصة ثالثة إلى جانب العتاد المجرّد وLinux: النواة مترجمة إلى WebAssembly، لكل معالج Web Worker تتناوب عليه خيوط البرامج وفق مجدوِل gala نفسه (عبر JSPI؛ ولكل خيط Worker خاص به حيث لا يدعمه المتصفح)، وسطح المكتب مرسوم على canvas، وبرامج Windows يشغّلها مفسّر لتعليمات x86-64 وتُترجَم شيفرتها الأكثر تنفيذًا إلى WebAssembly ويصرّفها Worker خاص بها بينما يواصل البرنامج عمله بالمفسّر. وتعمل فيها برامج Linux أيضًا عبر المفسّر نفسه: الساكنة منها والمبنية على glibc، مع fork والخيوط، ومخرجات كل اختبار مطابقة لمخرجات Linux الحقيقي. وتتصل مقابس البرامج ببعضها عبر واجهة الاسترجاع المحلية (loopback) الخاصة بالتبويب (127.0.0.1 و ::1)، بلا مسار إلى خارج الجهاز، أما طلبات HTTP فتخرج عبر fetch في المتصفح، إلا الموجّهة إلى هذا الجهاز نفسه فتذهب إلى مقابسه. ويعمل فيها Nginx حين يطلبه الزائر، حزمةً تنزّلها الصفحة حينها وتتحقق منها مقابل قائمة ملفاتها، وتُفتح صفحته في تبويب من المتصفح نفسه: يحمل عامل الخدمة (service worker) في الصفحة طلبات التبويب إلى Nginx عبر واجهة الاسترجاع المحلية في gala. وفي موجّه الأوامر فيها أوامر BusyBox (busybox-w32)، مثل ls وgrep وsed وsh وغيرها، موصولة بعضها ببعض بالأنابيب. تعمل على هذا الموقع، والعمل جارٍ على جعل البرامج سريعة فيها.",
   "In your browser, or from bootable images of the latest build for a virtual machine or a PC. The images are early developer images: they show the kernel booting and running programs, not a desktop to use yet.":
     "في متصفحك، أو من صور قابلة للإقلاع لأحدث بناء، لآلة افتراضية أو لحاسوب شخصي. الصور نسخ مبكرة للمطوّرين: تُظهر النواة وهي تُقلع وتشغّل البرامج، لا سطح مكتب للاستخدام بعد.",
   "gala in your browser":
@@ -1126,6 +1126,12 @@ export const ar: Record<string, string> = {
     "أُعيد تحميل الصفحة تحت عامل الخدمة الخاص بها، لكنها ما زالت غير معزولة عن المصادر الأخرى (cross-origin isolated)، ولم يفعل هذا المتصفح ذلك لها.",
   "it lacks {what}.":
     "ينقصه {what}.",
+  "Downloading the web server: {got} of {total}":
+    "تنزيل خادم الويب: {got} من {total}",
+  "Starting the web server…":
+    "تشغيل خادم الويب…",
+  "The web server did not start: {why}. Press to try again.":
+    "لم يبدأ خادم الويب: {why}. اضغط للمحاولة مرة أخرى.",
   "A program asked for {url}, but the browser gave this page no answer it may read: the server does not let other sites' pages read its answers (CORS), or there was no answer at all.":
     "طلب برنامج {url}، لكن المتصفح لم يعطِ هذه الصفحة جوابًا يحق لها قراءته: إما أن الخادم لا يسمح لصفحات المواقع الأخرى بقراءة أجوبته (CORS)، وإما أنه لم يكن ثمة جواب أصلًا.",
   "A program asked for {url}, but a secure page may not make plain http requests; the program would need the https address.":
@@ -1160,12 +1166,16 @@ export const ar: Record<string, string> = {
     "تفريغ الحالة إلى السجل",
   "Open gala's web server":
     "افتح خادم الويب في gala",
+  "Start a web server (Nginx)":
+    "شغّل خادم ويب (Nginx)",
   "The start menu opens with the Windows key (or the button below the screen) or a click on the start button.":
     "تُفتح قائمة ابدأ بمفتاح Windows (أو بالزر تحت الشاشة) أو بنقرة على زر ابدأ.",
   "Command Prompt, the Hello window, Task Manager and File Explorer start from its tiles; Win+E opens File Explorer.":
     "موجّه الأوامر ونافذة الترحيب ومدير المهام ومستكشف الملفات تبدأ من مربعاتها، وWin+E يفتح مستكشف الملفات.",
   "The Command Prompt has BusyBox's commands (busybox-w32): ls, cat, grep, sed, vi, find, sh and the rest, typed by name, and pipelines such as echo hi | wc -c.":
     "في موجّه الأوامر أوامر BusyBox (busybox-w32): ls وcat وgrep وsed وvi وfind وsh وغيرها، تُكتب بأسمائها، والأنابيب مثل echo hi | wc -c.",
+  "A web server runs inside gala when you ask for it: \"Start a web server (Nginx)\" in the bar above the desktop downloads Nginx (about 7.7 MB more, checked against the page's list of files), installs and starts it, and \"Open gala's web server\" then opens its page in a tab of your own browser.":
+    "يعمل خادم ويب داخل gala حين تطلبه: يُنزّل زر «شغّل خادم ويب (Nginx)» في الشريط فوق سطح المكتب Nginx (نحو 7.7 ميغابايت إضافية، يُتحقق منها مقابل قائمة ملفات الصفحة)، ثم يثبّته ويشغّله، وبعدها يفتح «افتح خادم الويب في gala» صفحته في تبويب من متصفحك أنت.",
   "Everything runs in your browser: no server runs anything for the page, and gala's disk lives in the tab's memory, gone when you close it.":
     "كل شيء يعمل في متصفحك: لا خادم يشغّل شيئًا للصفحة، وقرص gala يعيش في ذاكرة اللسان ويزول حين تغلقه.",
   "A current Chrome or Edge on a computer, with a few hundred megabytes of memory to spare. Firefox and Safari are not supported for now, and phones are not expected to manage.":

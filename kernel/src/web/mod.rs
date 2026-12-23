@@ -475,6 +475,7 @@ pub fn boot() -> ! {
     crate::info!("{}", crate::BOOT_OK_MARKER);
     // `start=a.exe,b.exe` (with `start_args=`): programs started first
     // and not waited for, as the kernel's boot starts them (bundle.rs).
+    bundle::start_bundled();
     if let Some(names) = cmdline.value("start") {
         bundle::start_programs(names, cmdline.value("start_args").unwrap_or(""));
     }

@@ -9,7 +9,9 @@
 // website's check of the published page shares); then, on the touch
 // screen the page is given, that the device's keyboard follows where
 // typed text goes (`checkTouchKeyboard`). Prints what it measured; keeps
-// a screenshot. Usage:
+// a screenshot; and that the page's Nginx package, asked for with its
+// button, is fetched, installed and started, and its page opens in a
+// second tab through the bridge (`checkPackage`). Usage:
 //
 //   node wasm/js/browser-check.mjs <url> <screenshot.png>
 //
@@ -59,7 +61,7 @@ try {
     if (run !== 0) fail(`run= ended with status 0x${run.toString(16)}`);
   }
   console.error(`browser-check: ${await measured(page, windowMs)}`);
-  if (new URL(url).searchParams.get('cmdline')?.includes('start=nginx.exe')) await checkBridge(page, fail);
+  await checkPackage(page, fail);
   await checkTouchKeyboard(page, fail);
 } catch (e) {
   fail(e.message);
@@ -70,15 +72,28 @@ const log = await page.evaluate(() => document.getElementById('log').textContent
 if (process.exitCode) console.error(`browser-check: the kernel's log:\n${log}`);
 await browser.close();
 
-// The bridge (docs/GALA_WEB.md "The bridge"): Nginx, started in gala by
-// the page's command line, serves port 80 of gala's loopback; the page's
-// link "Open gala's web server" shows, and the URL it names, opened in a
-// tab of this browser, is Nginx's page, answered by the page's service
-// worker through the kernel's loopback TCP (the kernel's `web: bridge:`
-// line says so).
-async function checkBridge(page, fail) {
+// A package asked for (docs/GALA_WEB.md "Packages"), then the bridge
+// ("The bridge"): the page booted without Nginx (no link, nothing on
+// port 80); its button fetches the package, which the page checks against
+// the manifest's SHA-256 and the kernel installs and starts; Nginx then
+// serves port 80 of gala's loopback, the page's link "Open gala's web
+// server" shows, and the URL it names, opened in a second tab of this
+// browser, is Nginx's page, answered by the page's service worker through
+// the kernel's loopback TCP (the kernel's `web: bridge:` line says so).
+async function checkPackage(page, fail) {
   const link = page.locator('#serving');
+  if (await link.isVisible()) fail('the page offers a web server before Nginx was asked for');
+  const button = page.locator('#package-nginx');
+  await button.waitFor({ state: 'visible', timeout: 10000 });
+  const asked = performance.now();
+  await button.click();
   await link.waitFor({ state: 'visible', timeout: 120000 });
+  const servingMs = (performance.now() - asked).toFixed(0);
+  const logged = await page.evaluate(() => document.getElementById('log').textContent);
+  for (const line of ['web: page: package nginx: fetching ', 'SHA-256 ok', 'web: package nginx: installed (', 'start: nginx.exe (pid ']) {
+    if (!logged.includes(line)) fail(`the log has no ${JSON.stringify(line)} for the package`);
+  }
+  console.error(`browser-check: the package: Nginx asked for, fetched, installed and serving in ${servingMs} ms`);
   const href = await link.getAttribute('href');
   const tab = await page.context().newPage();
   const started = performance.now();
