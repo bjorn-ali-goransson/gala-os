@@ -1518,6 +1518,19 @@ impl Section {
         *slot
     }
 
+    /// Whether page `index` is still at `frame` (`frame`'s answer, looked
+    /// up without making the page or reading it in): a file's page may
+    /// have left memory since (evicted, then read in again elsewhere).
+    /// Takes the file system's lock only, delivering nothing (callers
+    /// hold a process's views lock: `SectionPage::current`).
+    pub fn frame_is(&self, index: usize, frame: Frame) -> bool {
+        match &self.file {
+            Some(f) => super::file::resident_page_address(f.node, index)
+                .is_some_and(|addr| platform::frame_of_heap_page(addr) == frame),
+            None => self.pages.lock().get(index).copied().flatten() == Some(frame),
+        }
+    }
+
     /// For a data section on a file: the file object it was made from and
     /// the file's node.
     pub fn mapped_file(&self) -> Option<(&ObjectRef, crate::fs::ramfs::NodeId)> {
@@ -1930,6 +1943,8 @@ pub struct SectionPage {
     section: Option<ObjectRef>,
     /// An image page's layout, index and view base.
     image: Option<(KArc<ImageLayout>, usize, u64)>,
+    /// The page's index in its section.
+    index: usize,
     pub frame: Frame,
 }
 
@@ -1949,10 +1964,26 @@ impl SectionPage {
     /// process's views lock (`unmap_everywhere`), so a page checked here
     /// and mapped before the lock goes is unmapped by it, and one taken
     /// out first fails this check (the fault looks again).
+    ///
+    /// A data section's page: the view at `addr` shows this very page of
+    /// the section (a view unmapped since and another mapped there, at
+    /// another offset, shows another), and the section still has it at
+    /// this frame (`Section::frame_is`). Invariant: a file's page leaves
+    /// memory only while no view lists it (`RamFs::view_started`, under
+    /// the views lock as the view is made), so a page found here, under
+    /// that lock, in a view that lists it stays until the view ends,
+    /// which unmaps it first; one evicted after the lookup (its view
+    /// unmapped meanwhile) fails this check and the fault looks again.
     pub fn current(&self, process: &Process, views: &[View], addr: u64) -> bool {
-        let there = match &self.section {
-            Some(s) => in_view_of(views, addr, s),
-            None => executable_page(process, addr).is_some(),
+        let there = match (&self.section, &self.image) {
+            (Some(s), Some(_)) => in_view_of(views, addr, s),
+            (Some(s), None) => views.iter().any(|v| {
+                (v.base..v.base + v.size).contains(&addr)
+                    && core::ptr::eq(&*v.section, &**s)
+                    && (addr - v.base + v.offset) / PAGE_SIZE == self.index as u64
+                    && v.section().frame_is(self.index, self.frame)
+            }),
+            (None, _) => executable_page(process, addr).is_some(),
         };
         there
             && match &self.image {
@@ -1998,7 +2029,7 @@ pub fn frame_for(process: &Process, addr: u64) -> Option<SectionPage> {
         let layout = layout.clone();
         let frame = layout.shared_frame(index)?;
         let image = Some((layout, index, process.image.0));
-        return Some(SectionPage { section: None, image, frame });
+        return Some(SectionPage { section: None, image, index, frame });
     };
     // An image view's page: its shared (or shared relocated) frame, made
     // now; None for a view with private pages (mapped with the view) or
@@ -2010,12 +2041,13 @@ pub fn frame_for(process: &Process, addr: u64) -> Option<SectionPage> {
             Some(SectionPage {
                 section: Some(section),
                 image: Some((image, index, view_base)),
+                index,
                 frame,
             })
         }
         None => {
             let frame = section_of(&section).frame(index)?;
-            Some(SectionPage { section: Some(section), image: None, frame })
+            Some(SectionPage { section: Some(section), image: None, index, frame })
         }
     }
 }

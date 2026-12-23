@@ -5089,7 +5089,15 @@ address-space teardown never free.
   its process's views lock, that the layout still has it
   (`SectionPage::current`), so a page the trimmer takes out is either
   refused there or unmapped by it; only listed processes map layout
-  frames (a handover's carried image pages come back by faults). A
+  frames (a handover's carried image pages come back by faults). A data
+  section's page, looked up with no lock held, is mapped only if, under
+  the views lock, the view at the address shows that very page of the
+  section and the section still has it at that frame
+  (`Section::frame_is`, a lookup that makes and delivers nothing): a
+  file's page leaves memory only while no view lists it, so a page that
+  passes stays until its view ends, and one evicted after the lookup
+  (its view unmapped and another mapped there meanwhile) is looked up
+  again. A
   layout made from memory, or from a file a writable data section maps,
   is built whole and never dropped; a pinned one (`pin_all`: a view
   that needs private relocated pages, built under its process's locks)

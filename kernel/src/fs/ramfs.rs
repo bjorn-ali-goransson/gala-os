@@ -2481,6 +2481,17 @@ impl RamFs {
         }
     }
 
+    /// The address of page `index` of file `id` if it is in memory (made
+    /// and read in by nothing: `page_address` does that).
+    pub fn resident_page_address(&self, id: NodeId, index: usize) -> Option<usize> {
+        match &self.node(id)?.kind {
+            Kind::File(Data::Paged { pages, .. }) => {
+                pages.get(index).map(|p| p as *const Page as usize)
+            }
+            _ => None,
+        }
+    }
+
     /// The address of page `index` of mapped file `id` (see `map`):
     /// NotResident while it is on the disk only, NoMemory if it cannot be
     /// made.
