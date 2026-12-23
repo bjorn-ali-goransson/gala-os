@@ -16,7 +16,10 @@
 //!   GlobalMemoryStatusEx), and both DLLs are checked again while it is
 //!   held: on gala the pressure drops their pages (the scenario expects
 //!   the kernel's `section: dropped ...` line), which come back from the
-//!   files with the same bytes, relocated again for the copy.
+//!   files with the same bytes, relocated again for the copy. Then an
+//!   eight-byte load across each of their page boundaries: one
+//!   instruction that needs two image pages, which must complete however
+//!   short memory is (the `imagetrim_always` scenario: every fault trims).
 //!
 //! Prints `imagetrim_test: ok`, or `imagetrim_test: check N got X (line
 //! L)` and exits with N.
@@ -188,6 +191,45 @@ fn first_wrong(module: usize) -> Option<usize> {
     (0..PTRS).find(|&i| !core::ptr::eq(ptrs[i], &data[i * 16])).map(|i| WORDS + i)
 }
 
+/// Reads across every page boundary in the DLL's data, one instruction
+/// for both pages (an unaligned eight-byte load): the index of the first
+/// word whose read is wrong, or None. An instruction that needs two image
+/// pages completes however short memory is (gala's kernel keeps the pages
+/// a thread's last faults brought in: `image_trim=always` in the
+/// `imagetrim_always` scenario trims at every fault).
+fn first_wrong_across_pages(module: usize) -> Option<usize> {
+    // SAFETY: an export of a loaded DLL.
+    let data = unsafe { GetProcAddress(module, c"TRIM_DATA".as_ptr().cast()) };
+    if data == 0 {
+        return Some(usize::MAX);
+    }
+    let end = data + WORDS * 4;
+    let mut page = (data + 4096) & !4095;
+    while page + 4 <= end {
+        let at = page - 4;
+        let got: u64;
+        // SAFETY: eight bytes inside the DLL's data; one load, so both
+        // pages are needed by the same instruction.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("mov {got}, qword ptr [{at}]", at = in(reg) at, got = out(reg) got,
+                options(nostack, readonly, preserves_flags));
+        }
+        // SAFETY: as above (ARM64 loads unaligned from normal memory).
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("ldr {got}, [{at}]", at = in(reg) at, got = out(reg) got,
+                options(nostack, readonly, preserves_flags));
+        }
+        let i = (at - data) / 4;
+        if got != u64::from(word(i)) | (u64::from(word(i + 1)) << 32) {
+            return Some(i);
+        }
+        page += 4096;
+    }
+    None
+}
+
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
     let name = wide::<32>("imagetrim_dll.dll");
@@ -238,6 +280,11 @@ fn run() -> Result<(), u32> {
     // Both DLLs again, while the memory is held.
     c.ok(first_wrong(first).is_none(), first_wrong(first).unwrap_or(0) as u64)?;
     c.ok(first_wrong(second).is_none(), first_wrong(second).unwrap_or(0) as u64)?;
+    // Reads that need two of a DLL's pages at once.
+    for module in [first, second] {
+        let wrong = first_wrong_across_pages(module);
+        c.ok(wrong.is_none(), wrong.unwrap_or(0) as u64)?;
+    }
     if held != 0 {
         // SAFETY: the region allocated above.
         c.ok(unsafe { VirtualFree(held, 0, MEM_RELEASE) } != 0, 0)?;

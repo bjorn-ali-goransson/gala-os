@@ -490,6 +490,8 @@ pub fn boot() -> ! {
     let ms = (threads::raw_ns() - started) / 1_000_000;
     crate::info!("web: booted in {ms} ms; {} threads", threads::count());
     crate::info!("{}", crate::BOOT_OK_MARKER);
+    // `image_trim=always` (nt::section), as on the other platforms.
+    crate::nt::section::configure_trim_from(&cmdline);
     // `start=a.exe,b.exe` (with `start_args=`): programs started first
     // and not waited for, as the kernel's boot starts them (bundle.rs).
     if let Some(names) = cmdline.value("start") {

@@ -1005,6 +1005,10 @@ fn evict() {
         if free >= low + 16 * 256 {
             SHORT.store(false, Ordering::Relaxed);
         }
+        // `image_trim=always`: image pages go at every fault all the same.
+        if super::section::trims_always() {
+            super::section::relieve();
+        }
         return;
     }
     let want = (low + 16 * 256 - free) as usize;

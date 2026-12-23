@@ -152,6 +152,11 @@ fn resolve_once(process: &Process, addr: u64, kind: AccessKind) -> Fault {
     let Some(space_of) = process.space_now() else { return Fault::Denied };
     let looked_up = !space_of.lock().is_mapped(addr);
     let section_page = if looked_up { super::section::frame_for(process, addr) } else { None };
+    // Kept for this thread until it moves on (forward progress: the
+    // trimmer cannot drop it before the instruction that faulted runs).
+    if let Some(page) = &section_page {
+        super::thread::hold_fault_page(page);
+    }
     let views = process.views.lock();
     let mut vad = process.vad.lock();
     let Some(PageState { committed: true, protect }) = vad.page(addr) else {
