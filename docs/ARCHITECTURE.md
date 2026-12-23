@@ -5009,13 +5009,17 @@ address-space teardown never free.
   handle's, checked at map time (`Section::allows`, `view_access`).
   NtProtectVirtualMemory and MEM_COMMIT on a view's pages go through
   `vad::view_protection`: access beyond the maximum is
-  STATUS_SECTION_PROTECTION, write asked of a copy-on-write view (an
-  image, a PAGE_WRITECOPY view) becomes copy-on-write, and caching
+  STATUS_SECTION_PROTECTION, write asked of an image's pages becomes
+  copy-on-write while a PAGE_WRITECOPY data view refuses read/write
+  (STATUS_SECTION_PROTECTION; it takes PAGE_WRITECOPY), and caching
   modifiers are STATUS_INVALID_PAGE_PROTECTION, at map time too (a
-  section's frames are mapped write-back everywhere else). MEM_COMMIT in a view committed
-  whole (an image's, a SEC_COMMIT section's) is
-  STATUS_ALREADY_COMMITTED; a SEC_RESERVE section's view commits within
-  its maximum. Each refusal is logged (`vm: pid N: ... refused in the
+  section's frames are mapped write-back everywhere else). MEM_COMMIT
+  in a view is checked against the maximum first
+  (STATUS_SECTION_PROTECTION); within it, a view committed whole (an
+  image's, a SEC_COMMIT section's) is STATUS_ALREADY_COMMITTED and a
+  SEC_RESERVE section's view commits. The refusals of read/write on a
+  PAGE_WRITECOPY view and of MEM_COMMIT beyond a view's protection are
+  measured on Windows (`cow_test`, `section_test` in the `windows` job). Each refusal is logged (`vm: pid N: ... refused in the
   view|image at ...`). **Invariant**: no user call makes a frame
   writable through a view unless the view's maximum allows writing to
   that frame (a shared one) or the write is a private copy; the fault

@@ -11,7 +11,6 @@ const STATUS_NOT_MAPPED_VIEW: NtStatus = 0xc000_0019;
 const STATUS_UNABLE_TO_DELETE_SECTION: NtStatus = 0xc000_001b;
 const STATUS_INVALID_VIEW_SIZE: NtStatus = 0xc000_001f;
 const STATUS_SECTION_PROTECTION: NtStatus = 0xc000_004e;
-const STATUS_ALREADY_COMMITTED: NtStatus = 0xc000_0021;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_NOCACHE: u32 = 0x200;
 
@@ -166,7 +165,7 @@ fn run() -> Result<(), u32> {
     c.eq(query(r).1.protect.into(), PAGE_READONLY.into())?;
     c.eq(
         allocate(r, 0x1000, MEM_COMMIT, PAGE_READWRITE).0.into(),
-        STATUS_ALREADY_COMMITTED.into(),
+        STATUS_SECTION_PROTECTION.into(),
     )?;
     c.eq(query(r).1.protect.into(), PAGE_READONLY.into())?;
     // Less than the view's protection, and back, is allowed.

@@ -140,7 +140,10 @@ fn run() -> Result<(), u32> {
     // be a valid one, and a size that runs past the address space fails.
     let (st, base, _) = allocate(0, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     c.eq(st, STATUS_SUCCESS)?;
-    let (st, b, n) = allocate(base + 0x10, 0x1000, MEM_RESET, PAGE_NOACCESS);
+    // Whole pages (VirtualAlloc's own example: PAGE_NOACCESS); a range
+    // that is not page aligned is refused on Windows (measured:
+    // STATUS_CONFLICTING_ADDRESSES), which this does not depend on.
+    let (st, b, n) = allocate(base, 0x2000, MEM_RESET, PAGE_NOACCESS);
     c.eq(st, STATUS_SUCCESS)?;
     c.eq(b as u64, base as u64)?;
     c.eq(n as u64, 0x2000)?;

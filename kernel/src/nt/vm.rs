@@ -63,16 +63,18 @@ fn within_view(
     new: u32,
     call: &str,
 ) -> Result<u32, NtStatus> {
-    vad::view_protection(q.allocation_protect, new).inspect_err(|status| {
-        crate::info!(
-            "vm: pid {}: {call} {new:#x} refused in the {} at {:#x} (mapped {:#x}): {:#x}",
-            process.id,
-            if q.kind == vad::MEM_IMAGE { "image" } else { "view" },
-            q.allocation_base,
-            q.allocation_protect,
-            status.0,
-        );
-    })
+    vad::view_protection(q.allocation_protect, new, q.kind == vad::MEM_IMAGE).inspect_err(
+        |status| {
+            crate::info!(
+                "vm: pid {}: {call} {new:#x} refused in the {} at {:#x} (mapped {:#x}): {:#x}",
+                process.id,
+                if q.kind == vad::MEM_IMAGE { "image" } else { "view" },
+                q.allocation_base,
+                q.allocation_protect,
+                status.0,
+            );
+        },
+    )
 }
 
 /// Whether `kind` (a VAD allocation's) is a view of a section.
@@ -553,11 +555,12 @@ fn allocate_once(
 
 /// The protection a MEM_COMMIT at `base` (inside an existing allocation)
 /// gives its pages. Private memory takes `protect` as it is. A view's
-/// pages are committed with its section's, so a view of a SEC_COMMIT
-/// section and an image view (committed whole) refuse it
-/// (STATUS_ALREADY_COMMITTED: "the specified address range is already
-/// committed"); a view of a SEC_RESERVE section commits its pages within
-/// the view's protection (`vad::view_protection`).
+/// pages stay within the view's protection (`vad::view_protection`:
+/// more is STATUS_SECTION_PROTECTION, checked first, as Windows does:
+/// section_test); a view of a SEC_RESERVE section then commits its pages,
+/// and a view of a SEC_COMMIT section or an image view (committed with
+/// its section) refuses (STATUS_ALREADY_COMMITTED: "the specified
+/// address range is already committed").
 fn view_commit(
     process: &Process,
     views: &[super::section::View],
@@ -569,6 +572,7 @@ fn view_commit(
     if !is_view(q.kind) {
         return Ok(protect);
     }
+    let protect = within_view(process, &q, protect, "MEM_COMMIT")?;
     let reserved = q.kind == vad::MEM_MAPPED
         && views.iter().any(|v| {
             (v.base..v.base + v.size).contains(&base)
@@ -584,7 +588,7 @@ fn view_commit(
         );
         return Err(NtStatus::ALREADY_COMMITTED);
     }
-    within_view(process, &q, protect, "MEM_COMMIT")
+    Ok(protect)
 }
 
 /// NtFreeVirtualMemory core.
