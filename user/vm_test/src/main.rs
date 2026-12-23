@@ -7,7 +7,7 @@
 use ntrt::*;
 
 const MEM_RESET: u32 = 0x8_0000;
-const STATUS_INVALID_PARAMETER_5: NtStatus = 0xc000_00f3;
+const STATUS_INVALID_PARAMETER: NtStatus = 0xc000_000d;
 const PAGE_NOCACHE: u32 = 0x200;
 const PAGE_WRITECOMBINE: u32 = 0x400;
 
@@ -140,15 +140,16 @@ fn run() -> Result<(), u32> {
     // be a valid one, and a size that runs past the address space fails.
     let (st, base, _) = allocate(0, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     c.eq(st, STATUS_SUCCESS)?;
-    // Whole pages (VirtualAlloc's own example: PAGE_NOACCESS); a range
-    // that is not page aligned is refused on Windows (measured:
-    // STATUS_CONFLICTING_ADDRESSES), which this does not depend on.
+    // At a base that is not page aligned it is refused (measured on
+    // Windows: STATUS_CONFLICTING_ADDRESSES).
+    let (st, _, _) = allocate(base + 0x10, 0x1000, MEM_RESET, PAGE_NOACCESS);
+    c.eq(st, STATUS_CONFLICTING_ADDRESSES)?;
     let (st, b, n) = allocate(base, 0x2000, MEM_RESET, PAGE_NOACCESS);
     c.eq(st, STATUS_SUCCESS)?;
     c.eq(b as u64, base as u64)?;
     c.eq(n as u64, 0x2000)?;
     let (st, _, _) = allocate(base, 0x1000, MEM_RESET | MEM_COMMIT, PAGE_READWRITE);
-    c.eq(st, STATUS_INVALID_PARAMETER_5)?;
+    c.eq(st, STATUS_INVALID_PARAMETER)?;
     let (st, _, _) = allocate(base, 0x1000, MEM_RESET, 0);
     c.eq(st, STATUS_INVALID_PAGE_PROTECTION)?;
     let (st, _, _) = allocate(base, usize::MAX, MEM_RESET, PAGE_READWRITE);

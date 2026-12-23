@@ -180,7 +180,7 @@ fn run() -> Result<(), u32> {
     // Constants: PAGE_NOCACHE "can be used only when allocating private
     // memory").
     let nocache = PAGE_READWRITE | PAGE_NOCACHE;
-    c.eq(protect(w, 0x1000, nocache).0.into(), STATUS_INVALID_PAGE_PROTECTION.into())?;
+    c.eq(protect(w, 0x1000, nocache).0.into(), STATUS_INVALID_PARAMETER_4.into())?;
     c.eq(query(w).1.protect.into(), PAGE_READWRITE.into())?;
     c.eq(unmap_view(w).into(), ok)?;
     c.eq(unmap_view(r).into(), ok)?;

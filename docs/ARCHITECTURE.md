@@ -4587,7 +4587,7 @@ unless the runs grow, then only the shift of the runs after it (bench
   (STATUS_FREE_VM_NOT_AT_BASE).
   **MEM_RESET** keeps the contents (Windows may discard them; keeping
   them is allowed) and MEM_RESET_UNDO, alone in the allocation type, then
-  succeeds. MEM_RESET goes alone too (else STATUS_INVALID_PARAMETER_5),
+  succeeds. MEM_RESET goes alone too (else STATUS_INVALID_PARAMETER) at a page-aligned base (else STATUS_CONFLICTING_ADDRESSES; both measured on Windows),
   with a valid protection, and a range past the end of the address
   space is STATUS_INVALID_PARAMETER; whether the range is committed is
   not checked (not measured on Windows).
@@ -5012,14 +5012,17 @@ address-space teardown never free.
   STATUS_SECTION_PROTECTION, write asked of an image's pages becomes
   copy-on-write while a PAGE_WRITECOPY data view refuses read/write
   (STATUS_SECTION_PROTECTION; it takes PAGE_WRITECOPY), and caching
-  modifiers are STATUS_INVALID_PAGE_PROTECTION, at map time too (a
-  section's frames are mapped write-back everywhere else). MEM_COMMIT
-  in a view is checked against the maximum first
-  (STATUS_SECTION_PROTECTION); within it, a view committed whole (an
-  image's, a SEC_COMMIT section's) is STATUS_ALREADY_COMMITTED and a
-  SEC_RESERVE section's view commits. The refusals of read/write on a
-  PAGE_WRITECOPY view and of MEM_COMMIT beyond a view's protection are
-  measured on Windows (`cow_test`, `section_test` in the `windows` job). Each refusal is logged (`vm: pid N: ... refused in the
+  modifiers are refused (NtProtectVirtualMemory:
+  STATUS_INVALID_PARAMETER_4; at map time and in MEM_COMMIT
+  STATUS_INVALID_PAGE_PROTECTION), since a section's frames are mapped
+  write-back everywhere else. MEM_COMMIT in an image's view or a file's
+  data view is STATUS_ALREADY_COMMITTED whatever it asks; in a page-file
+  section's view it is checked against the maximum first
+  (STATUS_SECTION_PROTECTION), then a SEC_COMMIT section's view is
+  STATUS_ALREADY_COMMITTED and a SEC_RESERVE section's commits. Measured
+  on Windows (`cow_test`, `section_test`, `vm_test` in the `windows`
+  job): read/write refused on a PAGE_WRITECOPY view, MEM_COMMIT's two
+  orders, and NtProtectVirtualMemory's caching-modifier status. Each refusal is logged (`vm: pid N: ... refused in the
   view|image at ...`). **Invariant**: no user call makes a frame
   writable through a view unless the view's maximum allows writing to
   that frame (a shared one) or the write is a private copy; the fault

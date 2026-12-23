@@ -6,9 +6,9 @@
 //! and their writable data pages become private (PAGE_READWRITE) on write.
 //! A view's protection is the most it can be given: read/write asked of
 //! an image's page is copy-on-write, a copy-on-write file view takes only
-//! copy-on-write and a read-only one cannot be made writable, nor
-//! committed writable (STATUS_SECTION_PROTECTION), and MEM_COMMIT within
-//! an image view's protection changes nothing (STATUS_ALREADY_COMMITTED):
+//! copy-on-write and a read-only one cannot be made writable
+//! (STATUS_SECTION_PROTECTION), and MEM_COMMIT in a file's or an image's
+//! view changes nothing whatever it asks (STATUS_ALREADY_COMMITTED):
 //! neither the file nor the image's shared pages see this process's
 //! writes.
 //! Prints `cow_test: ok` or exits with the number of the failing check.
@@ -158,7 +158,7 @@ fn run() -> Result<(), u32> {
     c.eq(protect(ro, 0x1000, PAGE_EXECUTE_READWRITE).0.into(), STATUS_SECTION_PROTECTION.into())?;
     c.eq(
         allocate(ro, 0x1000, MEM_COMMIT, PAGE_READWRITE).0.into(),
-        STATUS_SECTION_PROTECTION.into(),
+        STATUS_ALREADY_COMMITTED.into(),
     )?;
     c.eq(protection(ro), PAGE_READONLY.into())?;
     c.eq(at(ro + 0x1006).into(), u64::from(b'G'))?;

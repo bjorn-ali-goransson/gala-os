@@ -1376,6 +1376,12 @@ fn unmap_everywhere(layout: &KArc<ImageLayout>, batch: &[Taken]) {
 }
 
 impl Section {
+    /// Whether its pages are a file's (a data section on a file) rather
+    /// than the page file's: such a section is committed whole.
+    pub fn on_file(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// Its page table's size in bytes (charged to its creator's paged
     /// pool quota, nt::quota): one slot per page of a pagefile-backed
     /// section, none for a file or image section (their pages are the
