@@ -225,6 +225,32 @@ pub enum InitError {
     NoVersion1,
     /// The device cleared FEATURES_OK.
     FeaturesRefused,
+    /// A structure's capability puts it (offset, length) past the end of
+    /// its BAR.
+    OutsideBar {
+        bar: u8,
+        offset: u32,
+        length: u32,
+    },
+    /// Queue `queue`'s notify address (queue_notify_off times the
+    /// multiplier) is past the notify structure.
+    NotifyOutside {
+        queue: u16,
+        offset: u64,
+    },
+}
+
+/// Whether a queue's notify address, `queue_notify_off` times the
+/// notify capability's multiplier, leaves the 2 bytes written there
+/// inside the notify structure of `len` bytes (virtio 1.2, 4.1.4.4).
+fn notify_fits(queue_notify_off: u16, multiplier: u32, len: u32) -> bool {
+    u64::from(queue_notify_off) * u64::from(multiplier) + 2 <= u64::from(len)
+}
+
+/// Whether a structure at `offset`, `len` bytes, lies inside a BAR of
+/// `bar_len` bytes.
+fn inside_bar(offset: u32, len: u64, bar_len: u64) -> bool {
+    u64::from(offset).checked_add(len).is_some_and(|end| end <= bar_len)
 }
 
 /// Resets every virtio device on the PCI bus (status 0), whichever driver
@@ -346,6 +372,8 @@ pub struct ModernDevice {
     common: u64,
     notify: u64,
     notify_multiplier: u32,
+    /// The notify structure's length (at least 2).
+    notify_len: u32,
     device: u64,
     device_len: u32,
     wanted: u64,
@@ -375,6 +403,16 @@ impl ModernDevice {
         let map = |r: CapRef, min: u64| -> Result<u64, InitError> {
             let base = function.memory_bar(r.bar).ok_or(InitError::NoMemoryBar)?;
             let len = u64::from(r.length).max(min);
+            // The capability is the device's word: what is mapped (and
+            // later written) stays inside the BAR it names.
+            let bar_len = function.memory_bar_len(r.bar).ok_or(InitError::NoMemoryBar)?;
+            if !inside_bar(r.offset, len, bar_len) {
+                return Err(InitError::OutsideBar {
+                    bar: r.bar,
+                    offset: r.offset,
+                    length: r.length,
+                });
+            }
             super::paging::map_mmio(base + u64::from(r.offset), len)
                 .map_err(|_| InitError::OutOfMemory)
         };
@@ -391,6 +429,7 @@ impl ModernDevice {
             common,
             notify,
             notify_multiplier: layout.notify_multiplier,
+            notify_len: layout.notify.length.max(2),
             device,
             device_len,
             wanted: wanted | F_VERSION_1,
@@ -525,6 +564,15 @@ impl ModernDevice {
         if max == 0 {
             return Err(InitError::NoQueue(index));
         }
+        // Where `notify` will write, checked before the device is given
+        // the queue.
+        let notify_off: u16 = self.read(C_QUEUE_NOTIFY_OFF);
+        if !notify_fits(notify_off, self.notify_multiplier, self.notify_len) {
+            return Err(InitError::NotifyOutside {
+                queue: index,
+                offset: u64::from(notify_off) * u64::from(self.notify_multiplier),
+            });
+        }
         // A ring for the buffers asked for (a chained request takes two
         // descriptors), as far as the device allows: a power of two.
         let needed = if chained { slots.saturating_mul(2) } else { slots };
@@ -540,7 +588,7 @@ impl ModernDevice {
             self.write(offset, addr as u32);
             self.write(offset + 4, (addr >> 32) as u32);
         }
-        self.queue_notify[i] = self.read(C_QUEUE_NOTIFY_OFF);
+        self.queue_notify[i] = notify_off;
         self.write(C_QUEUE_ENABLE, 1u16);
         self.queues[i] = Some(queue);
         Ok(())
@@ -596,8 +644,8 @@ impl ModernDevice {
         let at = u64::from(self.queue_notify[i]) * u64::from(self.notify_multiplier);
         let addr = core::ptr::with_exposed_provenance_mut::<u16>((self.notify + at) as usize);
         // SAFETY: the queue's notify address inside the notify structure
-        // this value mapped (the device gives queue_notify_off and the
-        // multiplier so that it lies inside); writing the queue's index
+        // this value mapped (`setup` refused a queue_notify_off whose
+        // address with the multiplier is outside); writing the queue's index
         // makes the device read that queue, which this value owns.
         unsafe { addr.write_volatile(index) };
     }
@@ -745,7 +793,23 @@ fn overlap(base: usize, size: usize, offset: usize, len: usize) -> Option<(usize
 
 #[cfg(test)]
 mod tests {
-    use super::{CapRef, ModernLayout, find_layout, layout, overlap};
+    use super::{CapRef, ModernLayout, find_layout, inside_bar, layout, notify_fits, overlap};
+
+    /// A device's queue_notify_off and multiplier, and its capabilities'
+    /// offsets and lengths, are checked against what was mapped: a write
+    /// to a notify address or a mapping past the structure is refused.
+    #[test]
+    fn notify_addresses_and_structures_stay_inside() {
+        // QEMU's: 4-byte multiplier, a 0x1000-byte notify structure.
+        assert!(notify_fits(0, 4, 0x1000));
+        assert!(notify_fits(0x3ff, 4, 0x1000));
+        assert!(!notify_fits(0x400, 4, 0x1000));
+        assert!(!notify_fits(u16::MAX, u32::MAX, 0x1000));
+        assert!(notify_fits(7, 0, 2), "multiplier 0: every queue at offset 0");
+        assert!(inside_bar(0x3000, 0x1000, 0x4000));
+        assert!(!inside_bar(0x3000, 0x1001, 0x4000));
+        assert!(!inside_bar(u32::MAX, u64::MAX, u64::MAX));
+    }
 
     #[test]
     fn modern_layout_from_capabilities() {

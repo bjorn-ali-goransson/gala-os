@@ -104,6 +104,11 @@ pub enum Error {
     Timeout {
         opcode: u8,
     },
+    /// CAP.MQES says one entry per queue (0, zero-based), which the
+    /// specification calls invalid: a queue needs two.
+    QueueSize {
+        mqes: u16,
+    },
     /// No namespace 1.
     NoNamespace,
     /// Namespace 1's format: logical blocks of this many bytes, with
@@ -133,6 +138,9 @@ impl core::fmt::Display for Error {
                 write!(f, "admin command {opcode:#04x} failed: {status}")
             }
             Error::Timeout { opcode } => write!(f, "admin command {opcode:#04x} did not complete"),
+            Error::QueueSize { mqes } => {
+                write!(f, "CAP.MQES {mqes} is invalid (a queue needs at least 2 entries)")
+            }
             Error::NoNamespace => write!(f, "no namespace 1"),
             Error::Format { block, metadata } => write!(
                 f,
@@ -354,8 +362,13 @@ impl<P: Platform> Nvme<P> {
         if DOORBELLS + 4 * stride > REGS_LEN {
             return Err(Error::Stride { dstrd });
         }
-        // MQES is zero-based; at least 2 entries.
-        let entries = QUEUE_ENTRIES.min((cap & 0xffff) as u16 + 1);
+        // MQES is zero-based (0xffff: 65536 entries) and 0 is invalid: a
+        // queue of one entry is always full.
+        let mqes = (cap & 0xffff) as u16;
+        if mqes == 0 {
+            return Err(Error::QueueSize { mqes });
+        }
+        let entries = QUEUE_ENTRIES.min(mqes.saturating_add(1));
         let ready_timeout = (cap >> 24 & 0xff).max(1) * 500 * hw::MS;
         let control = p.alloc(CONTROL_LEN).ok_or(Error::NoMemory)?;
         let data = p.alloc(MAX_TRANSFER).ok_or(Error::NoMemory)?;
@@ -1068,6 +1081,26 @@ mod tests {
         let (fake, state) = nvme(64);
         state.borrow_mut().cap |= 1 << 48;
         assert_eq!(Nvme::start(fake).err(), Some(Error::PageSize { mpsmin: 1 }));
+    }
+
+    /// CAP.MQES (zero-based) of 0xffff is 65536 entries, the most a
+    /// controller may declare: gala's queues stay at QUEUE_ENTRIES. 0 is
+    /// invalid (NVMe base specification, CAP.MQES): the controller is
+    /// refused.
+    #[test]
+    fn the_queue_size_follows_mqes_whatever_it_says() {
+        let (fake, state) = nvme(64);
+        state.borrow_mut().cap |= 0xffff;
+        let mut dev = Nvme::start(fake).unwrap();
+        assert_eq!(state.borrow().aqa, 7 << 16 | 7);
+        for _ in 0..2 * QUEUE_ENTRIES {
+            dev.start_read(0, 512).unwrap();
+            assert!(run(&mut dev));
+            dev.finish_read(&mut [0u8; 512]).unwrap();
+        }
+        let (fake, state) = nvme(64);
+        state.borrow_mut().cap &= !0xffff;
+        assert_eq!(Nvme::start(fake).err(), Some(Error::QueueSize { mqes: 0 }));
     }
 
     #[test]

@@ -12309,7 +12309,15 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   DMAs: `ModernDevice` owns its queues and resets the device in `drop`
   before the queue memory is freed (fields drop after `drop`). A
   queue's ring is sized for the buffers the driver asks for (twice for
-  chained requests), as far as the device allows.
+  chained requests), as far as the device allows. What the device says
+  of its own layout is checked before it is mapped or written: each
+  structure (its capability's offset and length) must lie inside its
+  BAR, sized as the PCI specification says (`Function::memory_bar_len`:
+  all ones written with memory decoding off, the BAR restored), and a
+  queue's notify address (queue_notify_off times the multiplier, 2
+  bytes) inside the notify structure; otherwise the device is refused
+  (`InitError::OutsideBar`, `NotifyOutside`, in its driver's log line)
+  before it is given a queue.
   Each `Virtqueue` has physically contiguous ring memory and a buffer
   region of up to 64 fixed slots; slot *i* is descriptor *i*, and a bit
   mask tracks which slots the device owns (chained slots for block
@@ -15063,7 +15071,10 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   (16 MiB), 1 virtio-blk (24 MiB), 2 NVMe (32 MiB), 3 AHCI (40 MiB)`, or
   `disk: no disk`). A device that is found but not usable says why
   (`disk: NVMe at ...: not usable: ...`, `disk: AHCI at ...: no ATA
-  disk`) and gets no number. The AHCI and NVMe drivers need the
+  disk`) and gets no number. NVMe's queues have 8 entries, fewer only
+  where CAP.MQES allows fewer (0xffff, 65536 entries, included);
+  MQES 0, which the specification calls invalid, refuses the controller
+  (`CAP.MQES 0 is invalid`). The AHCI and NVMe drivers need the
   calibrated clock for the specifications' timeouts (without it they are
   not looked for, logged). Both are generic over `disk::hw::Platform`
   (32-bit register access, DMA memory, a clock; the kernel's is

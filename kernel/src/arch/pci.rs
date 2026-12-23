@@ -55,6 +55,21 @@ impl Function {
         memory_bar(|o| read_u32(self.address, o), index)
     }
 
+    /// The length in bytes of memory BAR `index` (PCI Local Bus
+    /// specification, "Address Maps": all ones written, the size read
+    /// back from the bits that stay clear, the BAR restored), with memory
+    /// decoding off meanwhile; None for an I/O BAR or an unimplemented
+    /// one. Only for a device whose driver owns it, before it uses the
+    /// BAR.
+    pub fn memory_bar_len(&self, index: u8) -> Option<u64> {
+        let command = read_u32(self.address, COMMAND) as u16;
+        write_u16(self.address, COMMAND, command & !COMMAND_MEMORY);
+        let len =
+            bar_len(|o| read_u32(self.address, o), |o, v| write_u16(self.address, o, v), index);
+        write_u16(self.address, COMMAND, command);
+        len
+    }
+
     /// The capability list: (offset, id) of each capability, in order.
     pub fn capabilities(&self, f: impl FnMut(u8, u8)) {
         capabilities(|o| read_u32(self.address, o), f)
@@ -78,6 +93,41 @@ fn memory_bar(read: impl Fn(u8) -> u32, index: u8) -> Option<u64> {
         base |= u64::from(read(0x10 + 4 * (index + 1))) << 32;
     }
     (base != 0).then_some(base)
+}
+
+/// Sizes memory BAR `index` through `read` (a dword) and `write` (a
+/// halfword): `Function::memory_bar_len`.
+fn bar_len(read: impl Fn(u8) -> u32, write: impl Fn(u8, u16), index: u8) -> Option<u64> {
+    if index > 5 {
+        return None;
+    }
+    let at = 0x10 + 4 * index;
+    let low = read(at);
+    if low & 1 != 0 {
+        return None;
+    }
+    let wide = (low >> 1) & 3 == 2;
+    if wide && index == 5 {
+        return None;
+    }
+    let put = |o: u8, v: u32| {
+        write(o, v as u16);
+        write(o + 2, (v >> 16) as u16);
+    };
+    let sized = |o: u8| {
+        let was = read(o);
+        put(o, u32::MAX);
+        let mask = read(o);
+        put(o, was);
+        mask
+    };
+    let low_mask = sized(at) & !0xf;
+    let high_mask = if wide { sized(at + 4) } else { u32::MAX };
+    let mask = u64::from(high_mask) << 32 | u64::from(low_mask);
+    let len = (!mask).wrapping_add(1);
+    // An unimplemented BAR keeps no bit set.
+    let implemented = if wide { mask != 0 } else { low_mask != 0 };
+    (implemented && len != 0).then_some(len)
 }
 
 /// Walks the capability list in the configuration dwords `read` returns.
@@ -151,8 +201,9 @@ pub fn for_each(mut f: impl FnMut(&Function)) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Address, capabilities, ecam_offset, memory_bar};
+    use super::{Address, bar_len, capabilities, ecam_offset, memory_bar};
     use crate::boot::acpi::Ecam;
+    use core::cell::RefCell;
 
     #[test]
     fn ecam_offsets() {
@@ -169,6 +220,40 @@ mod tests {
     /// A configuration space as dwords.
     fn space(dwords: &[(u8, u32)]) -> impl Fn(u8) -> u32 + '_ {
         move |o| dwords.iter().find(|d| d.0 == o).map_or(0, |d| d.1)
+    }
+
+    /// BARs sized as the specification says: the bits a write of all
+    /// ones leaves clear are the size; the BAR keeps its address.
+    #[test]
+    fn bars_are_sized() {
+        // A register file: BAR 0 32-bit memory of 16 KiB at 0xfebf_0000,
+        // BAR 2 64-bit of 8 GiB at 0x8_0000_0000, BAR 4 I/O, BAR 5 none.
+        let sizes: [u64; 6] = [16 << 10, 0, 8 << 30, 0, 0x100, 0];
+        let regs = RefCell::new([0xfebf_0000u32, 0, 0x0000_000c, 0x8, 0xc001, 0]);
+        let mask = |i: usize| -> u32 {
+            match i {
+                0 => !(sizes[0] as u32 - 1),
+                2 => !(sizes[2] - 1) as u32,
+                3 => (!(sizes[2] - 1) >> 32) as u32,
+                4 => !(sizes[4] as u32 - 1),
+                _ => 0,
+            }
+        };
+        let flags = [0u32, 0, 0xc, 0, 1, 0];
+        let read = |o: u8| regs.borrow()[usize::from((o - 0x10) / 4)];
+        let write = |o: u8, v: u16| {
+            let i = usize::from((o - 0x10) / 4);
+            let mut r = regs.borrow_mut();
+            let shift = 8 * u32::from(o & 2);
+            let w = r[i] & !(0xffff << shift) | u32::from(v) << shift;
+            r[i] = w & mask(i) & !0xf | flags[i] | if i == 3 { w & mask(i) } else { 0 };
+        };
+        assert_eq!(bar_len(read, write, 0), Some(16 << 10));
+        assert_eq!(bar_len(read, write, 2), Some(8 << 30));
+        assert_eq!(bar_len(read, write, 4), None);
+        assert_eq!(bar_len(read, write, 5), None);
+        assert_eq!(regs.borrow()[0], 0xfebf_0000);
+        assert_eq!(regs.borrow()[3], 0x8);
     }
 
     #[test]
