@@ -266,6 +266,17 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // QEMU's `imagetrim_always` on the page, where the livelock it
+        // guards against was seen (conhost faulting on one gdi32 page for
+        // ever while the page's low mark was all of its memory): every
+        // fault trims image pages, and imagetrim_test's loads across its
+        // DLL's page boundaries still complete (nt::section `FaultHolds`).
+        name: "wasm_imagetrim_always",
+        cmdline: "presenter=none image_trim=always run=imagetrim_test.exe",
+        exit_status: 0,
+        expect: &["section: image_trim=always", "section: dropped", "imagetrim_test: ok"],
+    },
+    Scenario {
         // ROADMAP WA "Networking": Nginx on the web, started as QEMU's
         // `nginx` scenario starts it (one process, its page on port 7),
         // beside nginx_client_test, whose WinHTTP requests to 127.0.0.1

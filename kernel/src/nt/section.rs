@@ -128,6 +128,9 @@ struct Slot {
     recent: bool,
     /// Dropped before: its next build counts as a rebuild.
     dropped: bool,
+    /// Threads whose recent faults brought it in (`FaultHolds`): not
+    /// dropped while any holds it.
+    held: u16,
 }
 
 /// A layout's pages and what may happen to them, under one lock.
@@ -225,7 +228,86 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// until FUTILE_AFTER more pages were built (their work in proportion to
 /// what can go, as the file cache's eviction).
 static FUTILE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Second chances the trimmer took away (`take_cold`): a pass that took
+/// some was not futile, as those pages can go at the next.
+static CHANCES_TAKEN: AtomicU64 = AtomicU64::new(0);
 const FUTILE_AFTER: u64 = 256;
+
+/// Pages some thread's recent faults hold (`FaultHolds`), of all layouts.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Pages held by threads' recent faults now (`FaultHolds`).
+pub fn held_pages() -> u64 {
+    HELD.load(Ordering::Relaxed)
+}
+
+/// Image pages a thread's last faults brought in, at most this many, are
+/// kept however short memory is (`FaultHolds`).
+pub const FAULT_HOLDS: usize = 8;
+
+/// The image pages a thread's last FAULT_HOLDS faults brought in, which
+/// the trimmer leaves (`take_cold`). Invariant (forward progress): an
+/// instruction that touches up to FAULT_HOLDS image pages finds every one
+/// of them in memory after its last fault, so it completes however short
+/// memory is; without it the trimmer could drop one page while a fault
+/// made the next, and the instruction faulted for ever (conhost on the
+/// web page: one page of gdi32 built over a million times). It costs at
+/// most FAULT_HOLDS pages a thread, and keeps their layouts alive until
+/// the holds go. A newer hold lets the oldest go; a thread's end lets
+/// them all go (`release_all`, also on drop). Both hand back the layouts
+/// let go, for the caller to drop once its locks are gone (the last
+/// reference to a layout may let its file go).
+pub struct FaultHolds {
+    ring: [Option<(KArc<ImageLayout>, usize)>; FAULT_HOLDS],
+    next: usize,
+}
+
+impl FaultHolds {
+    pub const fn new() -> Self {
+        Self { ring: [const { None }; FAULT_HOLDS], next: 0 }
+    }
+
+    /// A fault brought page `index` of `layout` in (or found it there).
+    /// Returns the layout of the hold let go, if any.
+    #[must_use]
+    pub fn hold(&mut self, layout: &KArc<ImageLayout>, index: usize) -> Option<KArc<ImageLayout>> {
+        let same = |e: &Option<(KArc<ImageLayout>, usize)>| {
+            e.as_ref().is_some_and(|(l, i)| *i == index && KArc::ptr_eq(l, layout))
+        };
+        if self.ring.iter().any(same) || !layout.hold_page(index, true) {
+            return None;
+        }
+        let old = self.ring[self.next].replace((layout.clone(), index));
+        self.next = (self.next + 1) % FAULT_HOLDS;
+        old.map(|(old, i)| {
+            old.hold_page(i, false);
+            old
+        })
+    }
+
+    /// Lets every hold go (the thread ended); returns their layouts.
+    #[must_use]
+    pub fn release_all(&mut self) -> [Option<KArc<ImageLayout>>; FAULT_HOLDS] {
+        self.ring.each_mut().map(|entry| {
+            entry.take().map(|(layout, i)| {
+                layout.hold_page(i, false);
+                layout
+            })
+        })
+    }
+}
+
+impl Default for FaultHolds {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for FaultHolds {
+    fn drop(&mut self) {
+        drop(self.release_all());
+    }
+}
 
 /// The counters: (built, built again, dropped).
 pub fn page_counts() -> (u64, u64, u64) {
@@ -247,7 +329,12 @@ impl core::fmt::Display for PageStats {
             Some((resident, all)) => write!(f, "{resident} of {all} in memory")?,
             None => f.write_str("(lock held)")?,
         }
-        write!(f, "; built {built} (again after a drop {again}), dropped {dropped}")
+        write!(
+            f,
+            "; built {built} (again after a drop {again}), dropped {dropped}; held by \
+             threads' last faults {}",
+            held_pages()
+        )
     }
 }
 
@@ -788,6 +875,21 @@ impl ImageLayout {
         super::pe::find_export(&bytes, name)
     }
 
+    /// One more (`hold`) or one fewer thread's fault holds page `index`
+    /// (`FaultHolds`). Whether there is such a page.
+    fn hold_page(&self, index: usize, hold: bool) -> bool {
+        let mut pages = self.pages.lock();
+        let Some(slot) = pages.slots.get_mut(index) else { return false };
+        if hold {
+            slot.held = slot.held.saturating_add(1);
+            HELD.fetch_add(u64::from(slot.held == 1), Ordering::Relaxed);
+        } else if slot.held > 0 {
+            slot.held -= 1;
+            HELD.fetch_sub(u64::from(slot.held == 0), Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Builds every page and keeps them all until the guard goes (a view
     /// with private relocated pages copies them under its process's
     /// locks, where nothing may be built). None without the memory.
@@ -842,9 +944,10 @@ impl ImageLayout {
                 i = 0;
             }
             let slot = &mut pages.slots[i];
-            if slot.page.is_some() || slot.relocated.is_some() {
+            if (slot.page.is_some() || slot.relocated.is_some()) && slot.held == 0 {
                 if slot.recent {
                     slot.recent = false;
+                    CHANCES_TAKEN.fetch_add(1, Ordering::Relaxed);
                 } else {
                     batch[n] = Some((i, slot.page.take(), slot.relocated.take()));
                     slot.dropped = true;
@@ -1058,10 +1161,47 @@ pub fn low_mark(total: u64) -> u64 {
 pub fn relieve() -> usize {
     let (free, total) = platform::frame_stats();
     let low = low_mark(total);
+    if TRIM_ALWAYS.load(Ordering::Relaxed) {
+        return trim(16 * 256);
+    }
     if free >= low {
         return 0;
     }
     trim((low + 16 * 256 - free) as usize)
+}
+
+/// `image_trim=always`: every fault trims as if memory were short (the
+/// test of forward progress: `FaultHolds`; the web page did this while
+/// its low mark was all of its memory).
+static TRIM_ALWAYS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `image_trim=` from the boot command line, logged; an unknown mode is
+/// an error line.
+pub fn configure_trim_from(cmdline: &crate::cmdline::Cmdline<'_>) {
+    if let Some(mode) = cmdline.value("image_trim") {
+        if configure_trim(mode) {
+            crate::info!("section: image_trim={mode}");
+        } else {
+            crate::error!("section: image_trim={mode:?}: not a mode (always, short)");
+        }
+    }
+}
+
+/// Whether `image_trim=always` is set.
+pub fn trims_always() -> bool {
+    TRIM_ALWAYS.load(Ordering::Relaxed)
+}
+
+/// `image_trim=`: `always` (every fault trims) or `short` (the default:
+/// only while memory is short). Whether `mode` is one of them.
+pub fn configure_trim(mode: &str) -> bool {
+    let always = match mode {
+        "always" => true,
+        "short" => false,
+        _ => return false,
+    };
+    TRIM_ALWAYS.store(always, Ordering::Relaxed);
+    true
 }
 
 /// Lets image pages go while memory is short: pages of layouts that can
@@ -1074,10 +1214,16 @@ pub fn relieve() -> usize {
 pub fn trim(want: usize) -> usize {
     let built = BUILT.load(Ordering::Relaxed);
     let futile = FUTILE_AT.load(Ordering::Relaxed);
-    if futile != u64::MAX && built < futile.saturating_add(FUTILE_AFTER) {
+    // `image_trim=always` trims at every fault, futile or not: what it
+    // tests is a trimmer that never lets a page stay.
+    if futile != u64::MAX
+        && built < futile.saturating_add(FUTILE_AFTER)
+        && !TRIM_ALWAYS.load(Ordering::Relaxed)
+    {
         return 0;
     }
     static START: AtomicUsize = AtomicUsize::new(0);
+    let chances = CHANCES_TAKEN.load(Ordering::Relaxed);
     let count = IMAGE_CACHE.lock().len();
     let start = START.fetch_add(1, Ordering::Relaxed);
     let mut gone = 0;
@@ -1132,8 +1278,10 @@ pub fn trim(want: usize) -> usize {
     }
     if gone == 0 {
         // Nothing could go in all it looked at: not again until pages
-        // were built (a scan cut short by its budget is not futile).
-        if budget > 0 {
+        // were built (a scan cut short by its budget is not futile, nor
+        // one that took second chances away: those pages can go next, nor
+        // one with no layouts to look at).
+        if count > 0 && budget > 0 && CHANCES_TAKEN.load(Ordering::Relaxed) == chances {
             FUTILE_AT.store(built, Ordering::Relaxed);
         }
         return 0;
@@ -1775,6 +1923,14 @@ pub struct SectionPage {
 }
 
 impl SectionPage {
+    /// An image page: kept while it is among the last `holds` (the
+    /// faulting thread's: `FaultHolds`).
+    #[must_use]
+    pub fn hold_in(&self, holds: &mut FaultHolds) -> Option<KArc<ImageLayout>> {
+        let (layout, index, _) = self.image.as_ref()?;
+        holds.hold(layout, *index)
+    }
+
     /// Whether `addr` still shows this page: its view is still there
     /// (`views`: the process's, locked by the caller) and an image page
     /// is still its layout's. Invariant: the trimmer takes a page out of
@@ -1952,6 +2108,57 @@ mod layout_tests {
         for total in [1, 16 * MIB, 64 * MIB, 100 * MIB, 4096 * MIB] {
             assert!(low_mark(total) <= total / 2, "{total}");
         }
+    }
+
+    /// Forward progress: the last FAULT_HOLDS image pages a thread's faults
+    /// brought in stay, however short memory is, so an instruction that
+    /// touches several image pages finds them all after its last fault
+    /// (the trimmer once dropped each page while another was made, and the
+    /// instruction never completed). Older ones go as before; a thread's
+    /// end lets its holds go.
+    #[test]
+    fn a_threads_last_faulted_pages_stay_until_it_moves_on() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/bin/testkernel32.dll");
+        let data = std::fs::read(path).unwrap();
+        let lazy = KArc::try_new(ImageLayout::lazy_from_bytes(&data).unwrap()).ok().unwrap();
+        let count = lazy.page_protect.len();
+        assert!(count > FAULT_HOLDS + 2, "{count} pages");
+        let mut holds = FaultHolds::new();
+        for i in 0..count {
+            lazy.shared_frame(i).unwrap();
+        }
+        // The fault of page 0, then FAULT_HOLDS - 1 more: all held.
+        for i in 0..FAULT_HOLDS {
+            assert!(holds.hold(&lazy, i).is_none());
+        }
+        // Holding one again is no new hold.
+        assert!(holds.hold(&lazy, 0).is_none());
+        let mut batch: Vec<Taken> = (0..count).map(|_| None).collect();
+        let mut gone = 0;
+        for _ in 0..4 {
+            gone += lazy.take_cold(&mut batch, &mut { usize::MAX });
+            batch.iter_mut().for_each(|b| *b = None);
+        }
+        assert_eq!(gone, count - FAULT_HOLDS);
+        assert!((0..FAULT_HOLDS).all(|i| lazy.resident_frame(i).is_some()));
+        // One more fault (its page built again): the oldest hold (page 0)
+        // is let go, and can go.
+        lazy.shared_frame(FAULT_HOLDS).unwrap();
+        assert!(holds.hold(&lazy, FAULT_HOLDS).is_some());
+        lazy.take_cold(&mut batch, &mut { usize::MAX });
+        batch.iter_mut().for_each(|b| *b = None);
+        lazy.take_cold(&mut batch, &mut { usize::MAX });
+        assert!(lazy.resident_frame(0).is_none());
+        assert!((1..=FAULT_HOLDS).all(|i| lazy.resident_frame(i).is_some()));
+        assert_eq!(held_pages(), FAULT_HOLDS as u64);
+        // The thread ends: nothing is held.
+        assert_eq!(holds.release_all().iter().flatten().count(), FAULT_HOLDS);
+        assert_eq!(held_pages(), 0);
+        for _ in 0..2 {
+            lazy.take_cold(&mut batch, &mut { usize::MAX });
+            batch.iter_mut().for_each(|b| *b = None);
+        }
+        assert!((0..count).all(|i| lazy.resident_frame(i).is_none()));
     }
 
     /// A layout built at first touch has the bytes of one built whole; its

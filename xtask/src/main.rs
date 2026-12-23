@@ -7750,6 +7750,7 @@ const ARM64_TWINS: &[&str] = &[
     "cab_probe",
     "writeback_test",
     "imagetrim_test",
+    "imagetrim_always",
     "wofutil_test",
     "sppc_test",
     "windowscodecs_test",
@@ -13332,6 +13333,25 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=imagetrim_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            "section: dropped",
+            "imagetrim_dll.dll",
+            "imagetrim_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // Forward progress under image-page trimming (nt::section
+        // `FaultHolds`): imagetrim_test with `image_trim=always`, so every
+        // fault trims image pages as if memory were always short; its
+        // eight-byte loads across the DLL's page boundaries need two
+        // image pages in one instruction, and complete because the pages
+        // a thread's last faults brought in stay until it moves on. Its
+        // files are imagetrim_test's (MODULE_SETS).
+        name: "imagetrim_always",
+        cmdline: "qemu_exit image_trim=always run=imagetrim_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "section: image_trim=always",
             "section: dropped",
             "imagetrim_dll.dll",
             "imagetrim_test: ok",
@@ -19407,6 +19427,7 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("imagetrim_always", "imagetrim_test"),
     ("netprofm_dhcp", "netprofm_test"),
     ("audio_capture", "audio_test"),
     ("audio_mix", "audio_test"),

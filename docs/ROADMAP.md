@@ -5291,6 +5291,8 @@ gaps"): survey, one run, rank, implement a batch, verify.
      the registry 16 MiB (22 000 keys, 31 000 values), other 20 MiB.
      Done: image pages built at their first touch and dropped under
      memory pressure (built again from their files; `imagetrim_test`),
+     with forward progress however short memory stays (a thread's last
+     faulted pages kept: ARCHITECTURE "Sections"; `imagetrim_always`),
      and a file's page tables as extents (pages in memory in chunks,
      clusters as runs: `fs::pagetable`). At 512 MiB the run then reached
      the same point (the publish, `integrator.exe` returning 0, then the

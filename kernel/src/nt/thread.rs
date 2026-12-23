@@ -62,6 +62,10 @@ pub struct NtThread {
     start: UserRegs,
     /// ThreadQuerySetWin32StartAddress.
     pub win32_start: u64,
+    /// The image pages its last faults brought in, kept for it however
+    /// short memory is (`section::FaultHolds`: forward progress); let go
+    /// when it ends.
+    image_holds: IrqMutex<super::section::FaultHolds>,
     /// ThreadNameInformation (SetThreadDescription), UTF-16; empty if
     /// none was set. Not carried across a kernel handover.
     pub name: IrqMutex<Vec<u16>>,
@@ -698,6 +702,16 @@ fn unbind_sched(id: ThreadId, object: &ObjectRef) {
     }
 }
 
+/// A fault of the running thread made `page` (or found it): an image page
+/// stays among its last ones (`section::FaultHolds`). Nothing for a
+/// kernel thread. Called with no lock held but the fault's own.
+pub fn hold_fault_page(page: &super::section::SectionPage) {
+    if let Some(me) = current() {
+        let let_go = page.hold_in(&mut as_thread(&me).image_holds.lock());
+        drop(let_go);
+    }
+}
+
 /// The NT thread object of the running thread (None for kernel threads).
 pub fn current() -> Option<ObjectRef> {
     let me = platform::current();
@@ -947,6 +961,7 @@ fn create_inner(
         owns_stack: core::sync::atomic::AtomicBool::new(false),
         start: regs,
         win32_start,
+        image_holds: IrqMutex::named("thread.image_holds", super::section::FaultHolds::new()),
         name: IrqMutex::named("thread.name", Vec::new()),
         create_time: platform::system_time(),
         exit_time: IrqMutex::named("thread.exit_time", 0),
@@ -1757,6 +1772,7 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         owns_stack: core::sync::atomic::AtomicBool::new(false),
         start: UserRegs::default(),
         win32_start: a.win32_start,
+        image_holds: IrqMutex::named("thread.image_holds", super::section::FaultHolds::new()),
         name: IrqMutex::named("thread.name", Vec::new()),
         create_time: a.create_time,
         exit_time: IrqMutex::named("thread.exit_time", a.exited.map_or(0, |e| e.1)),
@@ -2356,6 +2372,10 @@ pub fn exit_current(status: NtStatus) -> ! {
             format_args!(r#""pid":{},"tid":{},"status":{}"#, t.process.id, t.id, status.0),
         );
         *t.exit_time.lock() = platform::system_time();
+        // Its faults' image pages need keeping no more (their layouts
+        // dropped with the lock gone).
+        let let_go = t.image_holds.lock().release_all();
+        drop(let_go);
         if status != NtStatus::SUCCESS && !process_is_exiting(t) {
             // A thread dying alone with an error is worth a line (a hang
             // that follows is often its consequence).

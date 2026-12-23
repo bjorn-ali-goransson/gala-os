@@ -5069,14 +5069,33 @@ address-space teardown never free.
   (`vm::resolve_fault`, through `persist::relieve`: the file cache's
   pages first, then cold private pages to the page file, "The page
   file"), from the lazy writer each second, and at a fault that
-  found no memory; a call that dropped nothing makes the next return at
-  once until 256 more pages were built. It says what it dropped
+  found no memory; a call that dropped nothing (and took no second
+  chance away) makes the next return at once until 256 more pages were
+  built. **Invariant (forward progress)**: the pages a thread's last
+  eight faults brought in are not dropped until it moves on
+  (`section::FaultHolds`, a ring per thread: `Slot::held` counts the
+  threads holding a page, and the trimmer passes it by; a ninth fault
+  lets the oldest go, the thread's exit all of them). An instruction
+  that needs several image pages (a load across a page boundary, a
+  `rep movs` from one image to another) otherwise never completes when
+  memory stays short: each fault builds one page while the trim before
+  it drops the other, which on the page, with its low mark once all of
+  its memory, kept conhost rebuilding one gdi32 page for ever. At most
+  eight pages a thread stay; the layouts a hold lets go are dropped
+  after the thread's lock is released (a hold can be a layout's last
+  reference). `image_trim=always` on the boot command line trims at
+  every fault, futile or not, as if memory never sufficed (logged
+  `section: image_trim=always`; scenarios `imagetrim_always` and
+  `wasm_imagetrim_always`). It says what it dropped
   (`section: dropped N image frames (...): <image> <pages>, ...`, a
   line a second at most; an `image trim` event per layout); the end of
   a run and the state dump print `image pages: R of T in memory; built
   B (again after a drop A), dropped D` (`section::PageStats`), the low
-  memory warning too. Host tests: `dropped_pages_are_built_again_the_same`,
-  `image_holds_keep_a_file_s_contents`; boot test `imagetrim_test`.
+  memory warning too, with `held by threads' last faults H`. Host tests:
+  `dropped_pages_are_built_again_the_same`,
+  `image_holds_keep_a_file_s_contents`,
+  `a_threads_last_faulted_pages_stay_until_it_moves_on`; boot tests
+  `imagetrim_test` and `imagetrim_always`.
 - **Image bases**: an image view goes to the image's preferred base, or,
   when that is taken (every x64 DLL MSVC links prefers 0x180000000), to
   the image's system-wide alternative base, given once per image layout

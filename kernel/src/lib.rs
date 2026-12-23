@@ -623,6 +623,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     {
         error!("wlan: {mode:?}: not a mode (sim, off)");
     }
+    // `image_trim=always`: every fault trims image pages as if memory were
+    // short (nt::section; the forward-progress test).
+    nt::section::configure_trim_from(&cmdline);
     // `quota=paged:<bytes>,nonpaged:<bytes>,handles:<n>`: every process's
     // pool and handle limits (nt::quota; tests give small ones).
     if let Some(spec) = cmdline.value("quota") {

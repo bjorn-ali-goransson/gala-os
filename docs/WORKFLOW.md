@@ -918,6 +918,16 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   needs a renewal caps them with `dhcp_max_lease=<s>` and passes the
   same `s` to `dhcp_test renew <s>` (`dhcp_renew`).
 
+- Memory need not be short to test the image-page trimmer:
+  `image_trim=always` on a scenario's command line trims image pages at
+  every user fault (logged `section: image_trim=always`; `short`, the
+  default, trims only below the low mark), which is how `imagetrim_always`
+  and `wasm_imagetrim_always` check that an instruction needing several
+  image pages completes (ARCHITECTURE "Sections", the forward-progress
+  invariant). A scenario that slows down sharply under it, with
+  `stats: image pages:`'s "again after a drop" close to "built", is
+  rebuilding what it touches; one that stops is a page the holds miss.
+
 - Wi-Fi needs no card: `wlan=sim` on a scenario's command line gives
   the kernel's simulated wireless adapter (one interface connected to
   "gala-wpa2", three networks in range, one profile; ARCHITECTURE
