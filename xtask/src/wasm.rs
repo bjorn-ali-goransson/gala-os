@@ -19,7 +19,6 @@
 //! | `dump` | `dumped`: the kernel wrote its state dump to the log |
 //! | `end` | `ended`: the end-of-run report (the ledger, the clock) is in the log |
 //! | `bridge <METHOD> <port> <path> [<file>]` | `bridged <status> <bytes> <title>` (or whether the body is `<file>`'s), or `not bridged <failure> <why>` |
-//! | `package <name>` | `installed <name> <bytes>` once the kernel installed it and started its program (fetched from `--packages=` as the page fetches it), or `not installed <name>: <why>` |
 //!
 //! or `error <why>`. The log and the replies are two pipes, read by two
 //! threads of xtask's, so a reply can reach xtask before the lines
@@ -44,8 +43,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{
-    BOOT_OK_MARKER, PIXELS_WAIT, Result, Scenario, ScreenCheck, XTASK_STOPS, cargo, check_pixels,
-    ppm_to_png, read_ppm, root, screen_check, target_dir,
+    BOOT_OK_MARKER, PIXELS_WAIT, PixelCheck, Result, Scenario, ScreenCheck, ScreenStep,
+    XTASK_STOPS, cargo, check_pixels, ppm_to_png, read_ppm, root, screen_check, target_dir,
 };
 
 pub const WASM_TARGET: &str = "wasm32-unknown-unknown";
@@ -180,6 +179,22 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // A start menu entry with arguments on the page, as QEMU's
+        // `start_menu_args` (START_MENU_ARGS_SCREEN): the "Arguments
+        // test" tile starts args_test.exe from the bundle (QEMU's
+        // scenario's files: WASM_FILES_OF) with the tile's arguments in
+        // its console window, interpreted.
+        name: "wasm_start_menu_args",
+        cmdline: "presenter=test",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: start menu starts Arguments test: C:\\gala\\args\\args_test.exe; command \
+             line \"C:\\gala\\args\\args_test.exe\" alpha \"beta gamma\"",
+            "args_test: ok",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // ROADMAP WA milestone 4: a GUI program on the canvas: gui_test's
         // window on the console session's desktop, interpreted, with
         // gui_test_headless's screen check (GUI_TEST_SCREEN: its window,
@@ -303,40 +318,63 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
     Scenario {
         // An extra package the page fetches when the visitor asks for it
         // (GALA_WEB "Packages"): the page boots with its own bundle and no
-        // Nginx; `package nginx` (node-run, package.mjs's requestPackage,
-        // the page's path) fetches the package PAGE_PACKAGES makes from
-        // the packages' manifest, checks its SHA-256, hands it to the
-        // kernel, which installs its files and starts Nginx as the
-        // package says (nginx-web.conf: port 80); the bridge then serves
-        // its page, and a second request fetches nothing (once a visit).
+        // Nginx, offering the package (`packages=nginx`, node-run's
+        // --packages, as page.mjs offers it); the start menu's "Web server
+        // (Nginx)" tile asks the page for it through the web block, the
+        // harness fetches it as the page does (package.mjs), checks its
+        // SHA-256 and hands it over, the kernel installs it and the tile
+        // starts Nginx with its arguments (nginx-web.conf: port 80); the
+        // bridge then serves its page. The tile again starts a second
+        // nginx.exe, as Windows' would, which cannot have port 80 and
+        // ends saying so; the first still serves (PACKAGE_CHECKS).
         name: "wasm_nginx_package",
-        cmdline: "presenter=none cpus=2",
+        cmdline: "presenter=test cpus=2",
         exit_status: XTASK_STOPS,
         expect: &[
+            "web: the page offers packages: nginx",
+            "desktop: start menu: Web server (Nginx) is not installed: the page's package nginx \
+             is asked for",
+            "web: package nginx: asked for by the start menu (session 1, its tile \"Web server \
+             (Nginx)\"): request 1 to the page",
+            "web: page: package nginx: asked for by gala (request 1)",
             "web: page: package nginx: fetching ",
             " bytes from http://127.0.0.1:",
+            "web: package nginx: the page is fetching it (request 1)",
             "SHA-256 ok",
-            "web: package nginx: ",
+            "web: package nginx: the page checked it against its manifest and hands it over",
             " files added (",
-            "start: nginx.exe (pid ",
             "web: package nginx: installed (",
+            "web: package nginx: installed for the start menu's \"Web server (Nginx)\" \
+             (request 1); it starts now",
+            "desktop: start menu starts Web server (Nginx): C:\\nginx\\nginx.exe; command line \
+             \"C:\\nginx\\nginx.exe\" -p C:/nginx/ -c conf/nginx-web.conf",
             "web: page: package nginx: installed ",
             "web: bridge: GET 80 /: 200, 896 body bytes in ",
-            "web: page: package nginx: installed already, this visit",
+            "desktop: start menu starts Web server (Nginx): C:\\nginx\\nginx.exe; command line",
+            "bind() to 0.0.0.0:80 failed",
+            "still could not bind()",
+            "process nginx.exe (pid ",
+            "exited with status 0x00000001",
             "xtask: package ok",
         ],
     },
     Scenario {
         // The same package with a SHA-256 in the manifest that is not its
-        // own: the page refuses it, saying why, and hands the kernel
-        // nothing (no Nginx: the bridge finds nothing on port 80).
+        // own: the tile asks for it, the page refuses it, saying why, and
+        // hands the kernel nothing; the kernel hears why and the tile's
+        // bar turns red, the notification saying the download is not what
+        // the manifest says (no Nginx: the bridge finds nothing on port
+        // 80).
         name: "wasm_package_refused",
-        cmdline: "presenter=none cpus=2",
+        cmdline: "presenter=test cpus=2",
         exit_status: XTASK_STOPS,
         expect: &[
+            "web: package nginx: asked for by the start menu",
             "web: page: package nginx: fetching ",
             "web: page: package nginx: refused: its SHA-256 is ",
             ", the manifest says 0000",
+            "web: package nginx: the page did not install it: the download is not what the \
+             page's manifest says (request 1, failure 3",
             "web: bridge: GET 80 /: nothing listens on that port of 127.0.0.1",
             "xtask: package ok",
         ],
@@ -949,6 +987,12 @@ pub(crate) fn busybox_applets() -> Result<Vec<String>> {
         .collect())
 }
 
+/// Scenarios whose bundle carries a QEMU scenario's boot modules (its
+/// EXTRA_MODULES, where that scenario's image puts them, with the DLLs
+/// their programs import): the same files, for the same check on the
+/// web. (The wasm scenario, the QEMU one.)
+const WASM_FILES_OF: &[(&str, &str)] = &[("wasm_start_menu_args", "start_menu_args")];
+
 /// The scenarios whose bundle is the page's (PAGE_PROGRAMS beside what
 /// `run=` names): those that check what the browser page offers.
 const PAGE_SCENARIOS: &[&str] = &[
@@ -1031,6 +1075,16 @@ pub(crate) fn bundle(s: &Scenario) -> Result<PathBuf> {
             add(&mut files, (dir.to_string(), name.to_string(), host));
         }
     }
+    if let Some(&(_, base)) = WASM_FILES_OF.iter().find(|(w, _)| *w == s.name) {
+        for m in super::um_modules(base, "")? {
+            if m.1.ends_with(".exe") {
+                for dll in super::program_dlls(&m.2)? {
+                    add(&mut files, dll);
+                }
+            }
+            add(&mut files, m);
+        }
+    }
     if PAGE_SCENARIOS.contains(&s.name) {
         // A program `run=` put on C:\ already is not carried twice.
         for m in page_files()? {
@@ -1104,11 +1158,12 @@ fn encode(
 }
 
 /// An extra package of the page (GALA_WEB "Packages"): a bundle of its
-/// own that the page fetches only when the visitor asks for it, from
-/// beside its own files, checked against the SHA-256 the page bundle's
-/// manifest lists for it, then installed into the running gala and its
-/// program started, as an installer that runs what it installed (the
-/// bundle's `start` entry: kernel/src/web/bundle.rs).
+/// own that the page fetches only when the visitor asks for it (its tile
+/// in gala's start menu: kernel nt::desktop::PROGRAMS, whose entry of it
+/// names its program and that program's arguments), from beside its own
+/// files, checked against the SHA-256 the page bundle's manifest lists
+/// for it, then installed into the running gala; the tile then starts
+/// its program.
 pub(crate) struct PagePackage {
     /// Its name (`package <name>`, the manifest's `packages[].name`).
     pub name: &'static str,
@@ -1121,9 +1176,9 @@ pub(crate) struct PagePackage {
     /// The DLLs its program loads at run time, beside its import table's
     /// (`program_dlls`): carried unless the page's bundle has them.
     pub dynamic: &'static [&'static str],
-    /// The program it starts once installed and that program's command
-    /// line arguments (the bundle's `start/<program>` entry).
-    pub start: (&'static str, &'static str),
+    /// Its program (its tile's target: `C:\nginx\nginx.exe` is
+    /// `nginx.exe` in `nginx`), which it must carry.
+    pub program: &'static str,
 }
 
 /// The page's packages. Nginx: the web server whose page the bridge opens
@@ -1145,17 +1200,12 @@ pub(crate) const PAGE_PACKAGES: &[PagePackage] = &[PagePackage {
     // As the `nginx` scenario's modules: Winsock's provider and the
     // random numbers OpenSSL asks for.
     dynamic: &["mswsock.dll", "bcryptprimitives.dll"],
-    start: ("nginx.exe", "-p C:/nginx/ -c conf/nginx-web.conf"),
+    program: "nginx.exe",
 }];
-
-/// The directory of a bundle's `start` entries (kernel/src/web/bundle.rs):
-/// `start/<program>`, its contents the program's arguments.
-const START_DIR: &str = "start";
 
 /// A package's bytes: its files, the DLLs its programs need that the page
 /// bundle does not carry (`page_files`: two files of one name in one
-/// directory would be refused), and its `start` entry. (The bytes, how
-/// many files.)
+/// directory would be refused). (The bytes, how many files.)
 fn package_bytes(p: &PagePackage) -> Result<(Vec<u8>, usize)> {
     let page = page_files()?;
     let carried =
@@ -1192,22 +1242,21 @@ fn package_bytes(p: &PagePackage) -> Result<(Vec<u8>, usize)> {
         contents.push((dir, name, data));
     }
     let count = contents.len();
-    let (program, args) = p.start;
+    let program = p.program;
     if !contents.iter().any(|f| f.1.eq_ignore_ascii_case(program)) {
-        return Err(format!("package {}: it starts {program}, which it does not carry", p.name));
+        return Err(format!("package {}: its program {program} is not among its files", p.name));
     }
-    contents.push((START_DIR.into(), program.into(), args.as_bytes().to_vec()));
     Ok((encode(p.name, &contents, &[])?, count))
 }
 
 /// A package as the manifest lists it (`packages`): its name, title, file,
 /// size and SHA-256 (`sha256`: the file's own, or, for the test of a
-/// refusal, one that is not) and the program it starts.
+/// refusal, one that is not) and how many files it has.
 fn package_listing(p: &PagePackage, bytes: usize, sha256: &str, files: usize) -> String {
     format!(
         "    {{ \"name\": \"{}\", \"title\": \"{}\", \"file\": \"{}\", \"bytes\": {bytes}, \
-         \"sha256\": \"{sha256}\", \"files\": {files}, \"start\": \"{}\" }}",
-        p.name, p.title, p.file, p.start.0
+         \"sha256\": \"{sha256}\", \"files\": {files} }}",
+        p.name, p.title, p.file
     )
 }
 
@@ -1242,39 +1291,100 @@ fn write_packages(dir: &Path, wrong_hash: bool) -> Result<(Vec<String>, Vec<Stri
 
 /// The scenarios that ask for a package (node-run's `--packages=`: the
 /// packages and a manifest that lists them, served over HTTP as the page
-/// serves them): whether the manifest's SHA-256 is wrong, then the
-/// steps: a log line to wait for (`Wait`), or a command and the start of
-/// its reply (`Ask`).
+/// serves them and offered to gala as the page offers them): whether the
+/// manifest's SHA-256 is wrong, then the steps: a log line to wait for
+/// (`Wait`), a command and the start of its reply (`Ask`), or input and
+/// pixels as a screen check's (`Screen`: the start menu's tile).
 const PACKAGE_CHECKS: &[(&str, bool, &[PackageStep])] = &[
     (
         "wasm_nginx_package",
         false,
         &[
             PackageStep::Ask("bridge GET 80 /", "not bridged -1 "),
-            PackageStep::Ask("package nginx", "installed nginx "),
+            PackageStep::Screen(NGINX_TILE_FIRST),
             PackageStep::Wait("web: bridge: 127.0.0.1:80 is served"),
             PackageStep::Ask("bridge GET 80 /", "bridged 200 896 Welcome to nginx!"),
-            PackageStep::Ask("package nginx", "installed nginx "),
+            PackageStep::Screen(NGINX_TILE_AGAIN),
+            // The second nginx.exe tries port 80 five times, half a
+            // second apart, then ends (its own error in its console
+            // window and the log, its exit status 1); the first still
+            // serves.
+            PackageStep::Wait("still could not bind()"),
+            PackageStep::Wait("exited with status 0x00000001"),
+            PackageStep::Ask("bridge GET 80 /", "bridged 200 896 Welcome to nginx!"),
         ],
     ),
     (
         "wasm_package_refused",
         true,
         &[
-            PackageStep::Ask("package nginx", "not installed nginx: refused: its SHA-256 is "),
+            PackageStep::Screen(NGINX_TILE_REFUSED),
             PackageStep::Ask("bridge GET 80 /", "not bridged -1 "),
         ],
     ),
+];
+
+/// The page's start menu (600 x 640 at (340, 100) on the 1280 x 800
+/// frame) opened with the Windows key: its fifth tile, after Command
+/// Prompt, Hello window, Task Manager and File Explorer, is "Web server
+/// (Nginx)" (kernel nt::desktop::PROGRAMS), the cell (728, 216, 85, 80):
+/// its icon from (756, 226), the download badge (the accent) at its
+/// bottom right while it is not installed, its name below, its bar at
+/// (740, 284), 61 x 4.
+const NGINX_TILE_OPEN: ScreenStep = ScreenStep {
+    after: "",
+    // Esc first: a menu left open is closed, so that the key opens it.
+    input: &["sendkey esc", "sendkey meta_l"],
+    pixels: &[
+        PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8), // the menu
+        PixelCheck::AnyIn(728, 264, 85, 30, 0x1b1b1b), // "Web server (Nginx)"
+    ],
+};
+
+/// A click on the tile (772, 242) from the middle, where a screen check's
+/// pointer starts.
+const NGINX_TILE_CLICK: ScreenStep = ScreenStep {
+    after: "",
+    input: &["mouse_move 132 -158", "mouse_button 1", "mouse_button 0"],
+    pixels: &[],
+};
+
+/// The first click: the badge says it is not installed; the click asks
+/// the page for it.
+const NGINX_TILE_FIRST: &[ScreenStep] = &[
+    ScreenStep {
+        after: "",
+        input: NGINX_TILE_OPEN.input,
+        pixels: &[
+            PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8),
+            PixelCheck::AnyIn(776, 248, 12, 12, 0x005fb8), // the download badge
+        ],
+    },
+    NGINX_TILE_CLICK,
+    ScreenStep { after: "web: package nginx: the page is fetching it", input: &[], pixels: &[] },
+];
+
+/// The tile again, installed: a second nginx.exe.
+const NGINX_TILE_AGAIN: &[ScreenStep] = &[NGINX_TILE_OPEN, NGINX_TILE_CLICK];
+
+/// The tile when the page refuses the package: its bar red, in front of
+/// the open menu.
+const NGINX_TILE_REFUSED: &[ScreenStep] = &[
+    NGINX_TILE_OPEN,
+    NGINX_TILE_CLICK,
+    ScreenStep {
+        after: "web: package nginx: the page did not install it",
+        input: &[],
+        pixels: &[PixelCheck::AnyIn(740, 284, 61, 4, 0xc42b1c)],
+    },
 ];
 
 #[derive(Clone, Copy)]
 enum PackageStep {
     Wait(&'static str),
     Ask(&'static str, &'static str),
+    Screen(&'static [ScreenStep]),
 }
-
-/// How long `package` may take: the fetch (7 MiB), its hash, the install.
-const PACKAGE_WAIT: Duration = Duration::from_secs(60);
 
 /// The packages' directory of a scenario of PACKAGE_CHECKS (written now),
 /// with its manifest.json.
@@ -1291,8 +1401,9 @@ fn scenario_packages(name: &str, wrong_hash: bool) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Runs scenario `s`'s PACKAGE_CHECKS steps, each reply checked.
-fn package_steps(run: &mut NodeRun, s: &Scenario) -> Result {
+/// Runs scenario `s`'s PACKAGE_CHECKS steps, each reply checked, each
+/// screen's pixels in frames kept in `dir`.
+fn package_steps(run: &mut NodeRun, s: &Scenario, dir: &Path) -> Result {
     let Some((_, _, steps)) = PACKAGE_CHECKS.iter().find(|c| c.0 == s.name) else {
         return Ok(());
     };
@@ -1301,9 +1412,11 @@ fn package_steps(run: &mut NodeRun, s: &Scenario) -> Result {
     for step in *steps {
         match *step {
             PackageStep::Wait(line) => run.wait_for(line)?,
+            PackageStep::Screen(steps) => {
+                screen(run, s, &ScreenCheck { marker: "", steps }, dir, false)?;
+            }
             PackageStep::Ask(command, want) => {
-                let wait = if command.starts_with("package ") { PACKAGE_WAIT } else { ANSWER_WAIT };
-                let reply = run.ask(command, wait)?;
+                let reply = run.ask(command, ANSWER_WAIT)?;
                 run.note(&format!("xtask: {command}: {reply}"));
                 if !reply.starts_with(want) {
                     return Err(format!("{command}: {reply:?}, not {want:?}..."));
@@ -1542,7 +1655,8 @@ impl NodeRun {
         let mut cmd = Command::new(node()?);
         cmd.arg(root().join("wasm/js/node-run.mjs"));
         let starts = s.cmdline.split_whitespace().any(|w| w.starts_with("start="));
-        if run_program(s).is_some() || starts || PAGE_SCENARIOS.contains(&s.name) {
+        let files_of = WASM_FILES_OF.iter().any(|(w, _)| *w == s.name);
+        if run_program(s).is_some() || starts || files_of || PAGE_SCENARIOS.contains(&s.name) {
             cmd.arg(format!("--bundle={}", bundle(s)?.display()));
         }
         if let Some((_, wrong_hash, _)) = PACKAGE_CHECKS.iter().find(|c| c.0 == s.name) {
@@ -1899,7 +2013,7 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
     // server is up.
     let screen = screen.and_then(|()| bridge(&mut run, s));
     // The packages asked for (a scenario of PACKAGE_CHECKS).
-    let screen = screen.and_then(|()| package_steps(&mut run, s));
+    let screen = screen.and_then(|()| package_steps(&mut run, s, &dir));
     let result = if run_program(s).is_some() {
         // The program's end ends the run (node-run exits with its status).
         screen.and_then(|()| run.finished()).and_then(|code| {
@@ -1958,7 +2072,7 @@ fn run_scenario(module: &Path, s: &Scenario) -> Result {
 fn drive(run: &mut NodeRun, s: &Scenario, dir: &Path) -> Result {
     let check = screen_check(s.name).ok_or(format!("{}: no screen check", s.name))?;
     run.wait_for(check.marker)?;
-    screen(run, s, check, dir)?;
+    screen(run, s, check, dir, true)?;
     run.note("xtask: screen ok");
     Ok(())
 }
@@ -2009,7 +2123,10 @@ fn bridge(run: &mut NodeRun, s: &Scenario) -> Result {
 /// Runs `check`'s steps: each step's input (QEMU's monitor commands,
 /// translated by `web_input`) and then its pixels on the Test frame,
 /// dumped as a PPM until they match or PIXELS_WAIT passes.
-fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path) -> Result {
+/// With `whole`, the check is the scenario's whole screen check, whose
+/// frames' flush count must have moved (a few steps of one, a package's,
+/// may see a single frame).
+fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path, whole: bool) -> Result {
     let mut at = WebPointer::default();
     // The frame's flush counts, first and last: a browser page redraws
     // only when it moves, so it must have moved with the pixels.
@@ -2064,7 +2181,7 @@ fn screen(run: &mut NodeRun, s: &Scenario, check: &ScreenCheck, dir: &Path) -> R
         let _ = ppm_to_png(&ppm, &ppm.with_extension("png"));
     }
     match flushes {
-        Some((first, last)) if last <= first => Err(format!(
+        Some((first, last)) if whole && last <= first => Err(format!(
             "the frame's flush count stayed at {first} while its pixels changed: a page \
              would never redraw (the block's flush address is stale?)"
         )),
@@ -2137,23 +2254,36 @@ mod tests {
         assert!(path.ends_with(&format!("nginx-{version}.tar.gz")));
     }
 
-    /// Each package carries the program it starts and no file the page's
-    /// bundle has already (the kernel would refuse the install), and its
-    /// file is one `served` serves and a plain name the website copies.
+    /// Each package carries its program, where the kernel's start menu
+    /// tile of it looks for it (nt::desktop::PROGRAMS: its
+    /// `Package::Page` entry's target), files alone (no command line: the
+    /// tile has its arguments), and no file the page's bundle has
+    /// already (the kernel would refuse the install); its file is one
+    /// `served` serves and a plain name the website copies.
     #[test]
     fn page_packages_are_whole() {
         let page = page_files().unwrap();
+        let desktop = std::fs::read_to_string(root().join("kernel/src/nt/desktop/mod.rs")).unwrap();
         for p in PAGE_PACKAGES {
             let (bytes, files) = package_bytes(p).unwrap();
             assert!(files >= p.files.len(), "{}: {files} files", p.name);
-            // Its `start/<program>` entry, as encoded: each a length and
-            // its bytes.
-            let mut entry = Vec::new();
-            for field in [START_DIR, p.start.0] {
-                entry.extend_from_slice(&(field.len() as u32).to_le_bytes());
-                entry.extend_from_slice(field.as_bytes());
-            }
-            assert!(bytes.windows(entry.len()).any(|w| w == entry), "{}: no start entry", p.name);
+            let dir = p
+                .files
+                .iter()
+                .find(|(f, _)| f.ends_with(&format!("/{}", p.program)))
+                .map(|&(_, d)| d)
+                .unwrap_or_else(|| panic!("{}: does not carry {}", p.name, p.program));
+            // The tile: the entry before its `Package::Page("<name>")`
+            // names the program where the package puts it.
+            let at = desktop
+                .find(&format!("Package::Page(\"{}\")", p.name))
+                .unwrap_or_else(|| panic!("{}: no start menu tile asks for it", p.name));
+            let entry = &desktop[desktop[..at].rfind("Program {").unwrap()..at];
+            let target = format!("C:\\\\{}\\\\{}", dir.replace('/', "\\\\"), p.program);
+            assert!(entry.contains(&target), "{}: its tile has no {target}: {entry}", p.name);
+            // No `start` directory: the format's files are its own.
+            let start = [&5u32.to_le_bytes()[..], b"start"].concat();
+            assert!(!bytes.windows(start.len()).any(|w| w == start), "{}: a start entry", p.name);
             for &(file, dir) in p.files {
                 let name = file.rsplit('/').next().unwrap();
                 assert!(!page.iter().any(|f| f.0 == dir && f.1 == name), "{}: {file}", p.name);
@@ -2723,8 +2853,9 @@ fn page_licenses(commit: &str) -> Result<Vec<(String, PathBuf)>> {
         "{notice}\n\
          Nginx\n\
          \n\
-         The web server the page starts when asked (\"Start a web server\": the\n\
-         package nginx.bin beside this file, fetched only then) is Nginx\n\
+         The web server the page starts when asked (the start menu's \"Web\n\
+         server (Nginx)\": the package nginx.bin beside this file, fetched\n\
+         only then) is Nginx\n\
          {nginx_version}, C:\\nginx\\nginx.exe once installed, built unmodified from\n\
          its release {} (SHA-256 {})\n\
          by user/nginx/build.sh in gala's repository, with zlib, PCRE2 and\n\

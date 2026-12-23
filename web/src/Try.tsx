@@ -16,7 +16,6 @@ export function tryTexts(lang: Lang) {
   return {
     messages: Object.fromEntries(Object.entries(m).map(([k, v]) => [k, t(v)])) as typeof m,
     net: Object.fromEntries(Object.entries(browser.net).map(([k, v]) => [k, t(v)])) as typeof browser.net,
-    webServer: t(browser.webServer),
     showLog: t(browser.showLog),
     hideLog: t(browser.hideLog),
   };
@@ -92,11 +91,6 @@ function Try() {
           </button>
           <button className="btn btn-quiet" id="dump" type="button" disabled hidden>
             {t(browser.dump)}
-          </button>
-          {/* Shown when the page bundle offers the Nginx package
-              (manifest.json's `packages`): try.ts fetches it on a press. */}
-          <button className="btn btn-quiet" id="package-nginx" type="button" hidden>
-            {texts.webServer}
           </button>
           <a className="btn btn-quiet" id="serving" target="_blank" rel="noopener" hidden>
             {t(browser.serving)}

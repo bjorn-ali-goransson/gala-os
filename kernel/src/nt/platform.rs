@@ -508,6 +508,24 @@ pub trait Network {
     }
     /// Ends the exchange (none of its operations is outstanding).
     fn http_close(_id: usize) {}
+    /// Whether the host offers package `name` to fetch (the browser
+    /// page's manifest lists it: docs/GALA_WEB.md "Packages"), for the
+    /// start menu's tile of it. No host but the page offers any.
+    fn package_offered(_name: &str) -> bool {
+        false
+    }
+    /// Asks the host for package `name` for the tile of `program` on
+    /// `session`'s start menu: the host fetches it, checks it, hands it
+    /// over to be installed, and the tile's program then starts; the
+    /// tile hears where it is (`desktop::package_progress`). Err: why it
+    /// was not asked (a `desktop::pkg::PAGE_*` code; logged).
+    fn package_ask(
+        _name: &'static str,
+        _session: u32,
+        _program: &'static super::desktop::Program,
+    ) -> Result<(), i32> {
+        Err(super::desktop::pkg::PAGE_NOT_ASKED)
+    }
 }
 
 // The NT layer's calls. Thin and inlined: the kernel implementation costs
@@ -924,6 +942,18 @@ pub fn usb_serial_purge(id: u32, rx: bool, tx: bool) -> Result<(), Failure> {
 #[inline]
 pub fn http_offered() -> bool {
     <P as Network>::http_offered()
+}
+#[inline]
+pub fn package_offered(name: &str) -> bool {
+    <P as Network>::package_offered(name)
+}
+#[inline]
+pub fn package_ask(
+    name: &'static str,
+    session: u32,
+    program: &'static super::desktop::Program,
+) -> Result<(), i32> {
+    <P as Network>::package_ask(name, session, program)
 }
 #[inline]
 pub fn http_start(

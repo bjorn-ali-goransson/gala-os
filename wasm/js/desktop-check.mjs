@@ -75,3 +75,38 @@ export async function measured(page, windowMs) {
   const s = await page.evaluate(() => ({ ...window.gala.stats, ...window.gala.gala.stats() }));
   return `live in ${s.liveMs.toFixed(0)} ms; File Explorer's window ${windowMs === null ? 'not seen' : `painted ${windowMs} ms after its tile's click`}${s.runStatus === null ? '' : `; run= ended with status ${s.runStatus}`}; ${s.frames} frames copied, ${(s.blitMs / s.frames).toFixed(2)} ms each on average; ${s.workers} threads' Workers, ${s.workersMade} made, ${s.poolTaken} threads started on the pool's; memory ${(s.memoryBytes / 1048576).toFixed(1)} MiB`;
 }
+
+// The start menu's "Web server (Nginx)" tile (docs/GALA_WEB.md
+// "Packages"), on a page whose manifest offers the package: Escape (a
+// menu left open closes), the Windows key, then a click on the tile, the
+// menu's fifth (its icon at 756..788 x 226..258, the download badge at
+// its bottom right while it is not installed). Resolves once clicked;
+// false (and `fail` told) if the tile did not show.
+export async function chooseWebServerTile(page, fail) {
+  // Whether any pixel of the badge's square (776..788 x 248..260) is the
+  // accent (0x005fb8; its arrow is white).
+  const badged = () => page.evaluate(() => {
+    const c = document.getElementById('screen');
+    const d = c.getContext('2d').getImageData(776, 248, 12, 12).data;
+    for (let i = 0; i < d.length; i += 4) {
+      const [r, g, b] = [d[i], d[i + 1], d[i + 2]];
+      if (r < 0x30 && g > 0x40 && g < 0x80 && b > 0x98 && b < 0xd8) return true;
+    }
+    return false;
+  });
+  await page.focus('#screen');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Meta');
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (await badged()) {
+      const box = await page.locator('#screen').boundingBox();
+      const scale = box.width / 1280;
+      await page.mouse.click(box.x + 772 * scale, box.y + 242 * scale);
+      return true;
+    }
+    await page.waitForTimeout(100);
+  }
+  fail('the start menu shows no "Web server (Nginx)" tile not yet installed: no download badge in (776, 248, 12, 12)');
+  return false;
+}

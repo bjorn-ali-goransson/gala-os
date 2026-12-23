@@ -191,7 +191,7 @@ fn names(programs: &[Program], (tiles, n): ([Entry; MAX_TILES], usize)) -> Vec<(
 fn the_start_menu_lists_default_programs_and_the_catalog() {
     // gala's cmd.exe where every image has it (a boot module in C:\gala):
     // the Command Prompt; the catalog always, none of it installed.
-    let tiles = list_programs(PROGRAMS, &mut on_disk(&["C:\\gala\\cmd.exe"]));
+    let tiles = list_programs(PROGRAMS, &mut on_disk(&["C:\\gala\\cmd.exe"]), &mut |_| false);
     assert_eq!(
         names(PROGRAMS, tiles),
         [
@@ -219,7 +219,7 @@ fn the_start_menu_lists_default_programs_and_the_catalog() {
         "C:\\Users\\gala\\AppData\\Local\\Programs\\Git\\git-bash.exe",
         "C:\\Program Files\\7-Zip\\7zFM.exe",
     ];
-    let tiles = list_programs(PROGRAMS, &mut on_disk(present));
+    let tiles = list_programs(PROGRAMS, &mut on_disk(present), &mut |_| false);
     let listed = names(PROGRAMS, tiles);
     assert_eq!(listed.len(), 9);
     assert!(listed.iter().all(|&(_, installed)| installed), "{listed:?}");
@@ -228,24 +228,70 @@ fn the_start_menu_lists_default_programs_and_the_catalog() {
     assert!(PROGRAMS.len() <= MAX_TILES);
 }
 
+/// The page's Nginx tile is there only where the page offers its
+/// package (no QEMU start menu has it), installed or not, after File
+/// Explorer; the arguments test's only where its program is.
+#[test]
+fn a_page_package_is_listed_only_where_the_page_offers_it() {
+    let present = &["C:\\Windows\\explorer.exe", "C:\\gala\\args\\args_test.exe"];
+    let offers_nginx = &mut |name: &str| name == "nginx";
+    let listed = names(PROGRAMS, list_programs(PROGRAMS, &mut on_disk(present), offers_nginx));
+    assert_eq!(
+        listed[..3],
+        [("Arguments test", true), ("File Explorer", true), (WEB_SERVER, false)]
+    );
+    let installed = &["C:\\nginx\\nginx.exe"];
+    let listed = names(PROGRAMS, list_programs(PROGRAMS, &mut on_disk(installed), offers_nginx));
+    assert_eq!(listed[0], (WEB_SERVER, true));
+    // Not offered: no tile, even with Nginx on C: (QEMU's nginx images).
+    let listed = names(PROGRAMS, list_programs(PROGRAMS, &mut on_disk(installed), &mut |_| false));
+    assert!(listed.iter().all(|&(n, _)| n != WEB_SERVER), "{listed:?}");
+}
+
 #[test]
 fn the_listing_has_one_tile_per_name_and_finds_the_first_existing_path() {
     const TABLE: &[Program] = &[
-        Program { name: "Tool", paths: &["C:\\a\\tool.exe"], colors: (0, 0), package: None },
-        Program { name: "Tool", paths: &["C:\\b\\tool.exe"], colors: (0, 0), package: None },
-        Program { name: "Gone", paths: &["C:\\gone.exe"], colors: (0, 0), package: None },
+        Program {
+            name: "Tool",
+            paths: &["C:\\a\\tool.exe"],
+            arguments: "",
+            colors: (0, 0),
+            package: None,
+        },
+        Program {
+            name: "Tool",
+            paths: &["C:\\b\\tool.exe"],
+            arguments: "",
+            colors: (0, 0),
+            package: None,
+        },
+        Program {
+            name: "Gone",
+            paths: &["C:\\gone.exe"],
+            arguments: "",
+            colors: (0, 0),
+            package: None,
+        },
         Program {
             name: "App",
             paths: &["%LOCALAPPDATA%\\App\\app.exe", "%ProgramFiles%\\App\\app.exe"],
+            arguments: "",
             colors: (0, 0),
-            package: Some("Vendor.App"),
+            package: Some(Package::Winget("Vendor.App")),
         },
-        Program { name: "App", paths: &["C:\\app.exe"], colors: (0, 0), package: None },
+        Program {
+            name: "App",
+            paths: &["C:\\app.exe"],
+            arguments: "",
+            colors: (0, 0),
+            package: None,
+        },
     ];
     // The first "Tool" is missing, the second is there: one tile, the
     // second's. "Gone" (no package) is not listed; "App" once, not
     // installed.
-    let tiles = list_programs(TABLE, &mut on_disk(&["C:\\b\\tool.exe", "C:\\app.exe"]));
+    let tiles =
+        list_programs(TABLE, &mut on_disk(&["C:\\b\\tool.exe", "C:\\app.exe"]), &mut |_| false);
     assert_eq!(
         tiles.0[..tiles.1],
         [Entry { program: 1, installed: true }, Entry { program: 3, installed: false },]
@@ -1827,7 +1873,10 @@ fn the_taskbars_context_menu_starts_task_manager() {
 
 #[test]
 fn task_manager_is_listed_where_windows_has_it() {
-    let tiles = list_programs(PROGRAMS, &mut on_disk(&["C:\\Windows\\System32\\Taskmgr.exe"]));
+    let tiles =
+        list_programs(PROGRAMS, &mut on_disk(&["C:\\Windows\\System32\\Taskmgr.exe"]), &mut |_| {
+            false
+        });
     assert_eq!(
         names(PROGRAMS, tiles),
         [

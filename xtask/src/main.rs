@@ -875,6 +875,16 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("start_menu", "user/bin/conhost.exe", "Windows/System32"),
     ("start_menu", "advapi32.dll", "Windows/System32"),
     ("start_menu", "bcryptprimitives.dll", "Windows/System32"),
+    // start_menu_args: the start menu's "Arguments test" tile, whose
+    // program is args_test in C:\gala\args (not C:\gala, where every
+    // image has it and the tile would show in every start menu), in a
+    // console window (conhost in System32, as the Command Prompt's).
+    ("start_menu_args", "user/bin/args_test.exe", "gala/args"),
+    ("start_menu_args", "user/bin/conhost.exe", "Windows/System32"),
+    ("start_menu_args", "ntdll.dll", "Windows/System32"),
+    ("start_menu_args", "kernel32.dll", "Windows/System32"),
+    ("start_menu_args", "user32.dll", "Windows/System32"),
+    ("start_menu_args", "gdi32.dll", "Windows/System32"),
     // cmd_prompt: the start menu's Command Prompt, System32's as on Windows.
     ("cmd_prompt", "user/bin/cmd.exe", "Windows/System32"),
     ("cmd_prompt", "user/bin/conhost.exe", "Windows/System32"),
@@ -7337,6 +7347,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "console_attach",
     "wsl_terminal",
     "start_menu",
+    "start_menu_args",
     // Kiosk mode's program covers the screen (the host reads its pixels).
     "kiosk",
     "kiosk_watchdog",
@@ -11203,6 +11214,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "Hello from user mode!",
             "boot: the boot thread's work is done; it ends",
             "desktop: session 1 is live",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
+        // A start menu entry with arguments, as a Windows shortcut has
+        // them (its Arguments field): the "Arguments test" tile, whose
+        // target is args_test.exe and whose arguments are `alpha "beta
+        // gamma"`, started with the command line `"<target>" <arguments>`
+        // as Explorer starts a shortcut's target; args_test splits its
+        // command line by CommandLineToArgvW's rules and checks it is its
+        // path, `alpha`, `beta gamma` (what it checks on Windows, where
+        // the same shortcut gives the same command line).
+        // START_MENU_ARGS_SCREEN clicks the tile; `wasm_start_menu_args`
+        // is the same on the web.
+        name: "start_menu_args",
+        cmdline: "wallpaper=night run=hello.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "desktop: start menu starts Arguments test: C:\\gala\\args\\args_test.exe; command \
+             line \"C:\\gala\\args\\args_test.exe\" alpha \"beta gamma\"",
+            "args_test: ok",
             "xtask: screen ok",
         ],
     },
@@ -20746,6 +20778,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("kiosk", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
     ("kiosk_watchdog", "needs a screen (kiosk mode's program covers the desktop) and sshd"),
     ("cmd_prompt", "needs a screen (the start menu and the console window are on the desktop)"),
+    ("start_menu_args", "needs a screen (the start menu is on the desktop)"),
     ("uac_consent_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("uac_consent_no", "needs a screen (UAC's consent prompt is on the desktop)"),
     ("uac_manifest_yes", "needs a screen (UAC's consent prompt is on the desktop)"),
@@ -25529,6 +25562,52 @@ const START_MENU_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// A start menu tile with arguments (`start_menu_args`, and
+/// `wasm_start_menu_args` in WebAssembly): the start button (640, 776)
+/// clicked, "arg" typed in the search (the menu takes the typing), which
+/// leaves the "Arguments test" tile alone and first, at (372, 216), its
+/// icon in its grey (0x7a8a9a at its top; the Command Prompt's, whose
+/// place it takes on QEMU, is 0x444444 at most); then a click on it
+/// (414, 242). args_test runs in its console window and says whether its
+/// command line is its path and the tile's arguments (its console window
+/// shows it too).
+const START_MENU_ARGS_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "desktop: session 1 is live",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["mouse_move 0 255", "mouse_move 0 121", "mouse_button 1", "mouse_button 0"],
+            pixels: &[PixelCheck::AnyIn(590, 600, 20, 20, 0xf2f4f8)], // the menu
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey a", "sendkey r", "sendkey g"],
+            pixels: &[
+                PixelCheck::AnyIn(398, 226, 32, 32, 0x738393), // Arguments test
+                PixelCheck::AnyIn(372, 264, 85, 14, 0x1b1b1b), // "Arguments"
+            ],
+        },
+        ScreenStep {
+            after: "",
+            input: &[
+                "mouse_move -226 -255",
+                "mouse_move 0 -255",
+                "mouse_move 0 -24",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[],
+        },
+        ScreenStep {
+            // Its console window (conhost's, at (60, 60)): Campbell's
+            // background, the menu gone.
+            after: "args_test: ok",
+            input: &[],
+            pixels: &[PixelCheck::AnyIn(200, 300, 40, 40, 0x0c0c0c)],
+        },
+    ],
+};
+
 /// The start menu's Command Prompt (`cmd_prompt`, and `wasm_cmd` in
 /// WebAssembly): the start button and the Command Prompt's tile clicked
 /// as in START_MENU_SCREEN, then commands typed at gala's cmd.exe in its
@@ -26519,6 +26598,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
         },
     ),
     ("cmd_prompt", CMD_PROMPT_SCREEN),
+    ("start_menu_args", START_MENU_ARGS_SCREEN),
+    ("wasm_start_menu_args", START_MENU_ARGS_SCREEN),
     ("desktop_at_boot", DESKTOP_AT_BOOT_SCREEN),
     // gala in WebAssembly (wasm::WASM_SCENARIOS): the same desktop, in Node.
     ("wasm_desktop", DESKTOP_AT_BOOT_SCREEN),

@@ -1,4 +1,6 @@
-//! Where the install of a catalog package is, for its start menu tile.
+//! Where the install of a catalog package is, for its start menu tile:
+//! a winget package's (`gala install`) or a browser page's package
+//! (`page_failure`), whose tile draws the page's download the same way.
 //!
 //! A tile whose program is not installed runs `gala install <id>`
 //! (ROADMAP SM) without a window: gala says where the install is through
@@ -88,6 +90,35 @@ pub fn install_failure(exit: i32) -> Option<&'static str> {
     }
 }
 
+/// What a page package's failure code (`Progress::Failed` of a tile
+/// whose package is the page's: `web::packages`) says, as a clause: the
+/// tile's notification `The install failed: <this>.` The page's own log
+/// line says more (the URL, the hashes); None for a code this kernel
+/// does not know.
+pub fn page_failure(code: i32) -> Option<&'static str> {
+    match code {
+        PAGE_NOT_LISTED => Some("the page lists no such package"),
+        PAGE_NOT_FETCHED => Some("the page could not download it"),
+        PAGE_REFUSED => Some("the download is not what the page's manifest says"),
+        PAGE_NOT_INSTALLED => Some("gala could not install what the page downloaded"),
+        PAGE_NO_ANSWER => Some("the page did not answer"),
+        PAGE_NOT_ASKED => Some("gala could not ask the page for it"),
+        _ => None,
+    }
+}
+
+/// The page packages' failure codes (`page_failure`; the page's side is
+/// wasm/js/package.mjs `WANT_FAILURE`, 1 to 4, and must match).
+pub const PAGE_NOT_LISTED: i32 = 1;
+pub const PAGE_NOT_FETCHED: i32 = 2;
+pub const PAGE_REFUSED: i32 = 3;
+pub const PAGE_NOT_INSTALLED: i32 = 4;
+/// The kernel's own: the page did not take the request, or went silent.
+pub const PAGE_NO_ANSWER: i32 = 5;
+/// The kernel's own: no memory, a request in flight, a name the page
+/// does not offer.
+pub const PAGE_NOT_ASKED: i32 = 6;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +151,22 @@ mod tests {
         assert_eq!(install_failure(4), None);
         assert_eq!(install_failure(7), None);
         assert_eq!(install_failure(-1), None);
+    }
+
+    /// Each page failure says something of its own, and a code from a
+    /// newer page says nothing rather than guess.
+    #[test]
+    fn every_page_failure_says_what_it_knows() {
+        let said: alloc::vec::Vec<&str> = (1..=6).map(|c| page_failure(c).unwrap()).collect();
+        for (i, s) in said.iter().enumerate() {
+            assert!(
+                !s.is_empty() && !said[..i].contains(s),
+                "code {} says what another does",
+                i + 1
+            );
+        }
+        assert_eq!(page_failure(0), None);
+        assert_eq!(page_failure(7), None);
     }
 
     #[test]

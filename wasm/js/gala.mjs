@@ -41,10 +41,26 @@ export const BLOCK = {
   packageNameLen: 18,
   packageAt: 19,
   packageResult: 20,
-  ring: 21,
+  // A package the kernel asks for (`watchWants`; version 5: the start
+  // menu's tile of one): the request's number, the last one the page
+  // took, the name's length and its bytes (WANT_NAME_MAX), then the
+  // page's word on it (`answerWant`: its number, WANT_STATE, the value).
+  want: 21,
+  wantTaken: 22,
+  wantNameLen: 23,
+  wantName: 24,
+  answerSerial: 40,
+  answerState: 41,
+  answerValue: 42,
+  ring: 43,
 };
 export const BLOCK_MAGIC = 0x414c4147;
-export const BLOCK_VERSION = 4;
+export const BLOCK_VERSION = 5;
+export const WANT_NAME_MAX = 64;
+// The page's word on a package the kernel asked for (kernel/src/web/
+// packages.rs ANSWER_*): fetching (the value its percent), checked and
+// being handed over, failed (the value package.mjs's WANT_FAILURE).
+export const WANT_STATE = { fetching: 1, handingOver: 2, failed: 3 };
 
 // The package handover's states (kernel/src/web/block.rs): the page asked
 // (ASKED, then the control request), the kernel made room (ROOM), the page
@@ -57,7 +73,6 @@ export const PACKAGE_FAILURES = {
   '-2': 'gala had no memory for it',
   '-3': 'it is installed already',
   '-4': 'not every one of its files could be added (C: has one of those names)',
-  '-5': 'its program did not start',
   '-6': 'the page did not write it in time',
   '-7': 'its name or size is not one a package may have',
 };
@@ -85,7 +100,7 @@ export const BRIDGE_FAILURES = {
 };
 // Input kinds (`block::POINTER` ...) and control requests.
 export const INPUT = { pointer: 1, key: 2, wheel: 3 };
-export const CONTROL = { dump: 1, end: 2, package: 3 };
+export const CONTROL = { dump: 1, end: 2, package: 3, wantAnswer: 4 };
 
 // The pool of started Workers (docs/GALA_WEB.md "Threads"): Workers that
 // instantiated the module and wait for a thread, so the kernel's
@@ -707,9 +722,23 @@ export class Gala {
     return null;
   }
 
+  // Runs `job` once the control requests before it are answered: the
+  // block has one control word, so the page's requests (a dump, a
+  // package handed over, its word on a package the kernel asked for)
+  // take turns.
+  exclusive(job) {
+    const next = (this.controlling ?? Promise.resolve()).then(job);
+    this.controlling = next.catch(() => {});
+    return next;
+  }
+
   // Asks the kernel's control thread for `request` (CONTROL.dump, .end);
   // false if it did not answer within `ms`.
-  async control(request, ms) {
+  control(request, ms) {
+    return this.exclusive(() => this.controlNow(request, ms));
+  }
+
+  async controlNow(request, ms) {
     const words = this.words();
     const base = this.block >>> 2;
     const answered = Atomics.load(words, base + BLOCK.answered) >>> 0;
@@ -718,17 +747,50 @@ export class Gala {
     return this.waitWord(BLOCK.answered, answered, ms);
   }
 
+  // Calls onWant(name, serial) for each package the kernel asks for (the
+  // start menu's tile of one: kernel/src/web/packages.rs), once the page
+  // took it (the block's wantTaken), for as long as the page runs.
+  async watchWants(onWant) {
+    await this.whenBlock();
+    if (!this.block) return;
+    for (;;) {
+      const want = this.word(BLOCK.want);
+      if (want !== this.word(BLOCK.wantTaken)) {
+        const len = Math.min(this.word(BLOCK.wantNameLen), WANT_NAME_MAX);
+        const at = this.block + BLOCK.wantName * 4;
+        const name = new TextDecoder().decode(new Uint8Array(this.memory.buffer, at, len).slice());
+        Atomics.store(this.words(), (this.block >>> 2) + BLOCK.wantTaken, want);
+        onWant(name, want);
+        continue;
+      }
+      await this.waitWord(BLOCK.want, want, 60000);
+    }
+  }
+
+  // The page's word on request `serial` (WANT_STATE `state`, `value`):
+  // the control request WANT_ANSWER, which the start menu's tile draws.
+  // False if the kernel did not take it within `ms`.
+  answerWant(serial, state, value, ms = 10000) {
+    return this.exclusive(async () => {
+      const w = this.words();
+      const base = this.block >>> 2;
+      Atomics.store(w, base + BLOCK.answerSerial, serial);
+      Atomics.store(w, base + BLOCK.answerState, state);
+      Atomics.store(w, base + BLOCK.answerValue, value | 0);
+      return this.controlNow(CONTROL.wantAnswer, ms);
+    });
+  }
+
   // Hands package `name` (its `bytes`, a bundle: kernel/src/web/bundle.rs,
   // checked by the caller: package.mjs) to the kernel, which adds its
   // files to C: and starts its program: the control request PACKAGE and
   // the block's package words. The kernel makes room for the name and the
-  // bytes in its own memory and the page copies them there. Resolves to
+  // bytes in its own memory and the page copies them there; the tile that
+  // asked for it then starts its program. Resolves to
   // { ok: true } or { ok: false, failure, why } (PACKAGE_FAILURES;
   // `failure` 0 for one the page found itself). One at a time.
   install(name, bytes, ms = 60000) {
-    const next = (this.installing ?? Promise.resolve()).then(() => this.installNow(name, bytes, ms));
-    this.installing = next.catch(() => {});
-    return next;
+    return this.exclusive(() => this.installNow(name, bytes, ms));
   }
 
   async installNow(name, bytes, ms) {

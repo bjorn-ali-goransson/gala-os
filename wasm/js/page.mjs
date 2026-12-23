@@ -15,7 +15,7 @@
 
 import { Gala, CONTROL, hostArch, toRGBA } from './gala.mjs';
 import { BRIDGE_PATH, serveBridge } from './bridge.mjs';
-import { fetchBytes, packagesOf, requestPackage } from './package.mjs';
+import { fetchBytes, packagesOf, packagesWord, servePackages } from './package.mjs';
 
 export { CONTROL, fetchBytes, packagesOf };
 
@@ -52,17 +52,19 @@ export function missingFeatures() {
 // (80), which `url` (`<this page's directory>localhost/80/`) opens in the
 // visitor's browser through the page's service worker (bridge-sw.js), or
 // null once nothing does (the bridge: bridge.mjs); manifest: the page
-// bundle's manifest.json, whose `packages` the page may ask for
-// (package.mjs), fetched from beside this file.
+// bundle's manifest.json, whose `packages` gala's start menu offers as
+// tiles and the page fetches when one is chosen (package.mjs), from
+// beside this file.
 // Returns { gala, stats, press(code), dump(), setHttpProxy(prefix),
-// packages(), requestPackage(name, onProgress) }.
+// packages() }.
 export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, onTrap, onDone, onHttpFailure, httpProxy, onServing, manifest }) {
   const ctx = canvas.getContext('2d');
   // The page's measurements; runStatus: run='s exit status, once it ended.
   const stats = { frames: 0, blitMs: 0, lastBlitMs: 0, liveMs: 0, bootStarted: performance.now(), runStatus: null };
   const gala = new Gala({
     bytes,
-    cmdline: cmdline ?? 'presenter=test',
+    // The packages the manifest offers, for the start menu's tiles.
+    cmdline: [cmdline ?? 'presenter=test', packagesWord(manifest)].filter(Boolean).join(' '),
     bundle,
     onDone: (s) => {
       stats.runStatus = s;
@@ -83,6 +85,12 @@ export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, on
   });
   globalThis.gala = { gala, stats };
   hostArch().then((host) => gala.start(host));
+  // A package a tile asks for: fetched from beside the loader's files,
+  // checked against the manifest's SHA-256 and installed (package.mjs;
+  // once a visit); the tile then starts its program.
+  if (packagesOf(manifest).length) {
+    servePackages(gala, { manifest, base: new URL('./', import.meta.url).href, log });
+  }
 
   // The bridge: the service worker's requests for `localhost/<port>/...`
   // under this page's directory, carried to gala's servers.
@@ -297,15 +305,9 @@ export function mount({ canvas, bytes, bundle, cmdline, log, onFrame, onLive, on
       await gala.key(code, false);
     },
     dump: () => gala.control(CONTROL.dump, 10000),
-    // The packages the page offers (the manifest's), and one asked for:
-    // fetched from beside the loader's files, checked against the
-    // manifest's SHA-256 and installed into this gala, its program
-    // started (package.mjs; once a visit). Resolves once it is installed;
-    // rejects saying why not.
+    // The packages the page offers (the manifest's): the start menu's
+    // tiles of them.
     packages: () => packagesOf(manifest),
-    requestPackage: (name, onProgress) => requestPackage(gala, {
-      manifest, base: new URL('./', import.meta.url).href, name, log, onProgress,
-    }),
     // The CORS proxy the person chose ('' for none), for the requests
     // made from now on.
     setHttpProxy(prefix) {

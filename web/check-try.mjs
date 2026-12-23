@@ -14,10 +14,11 @@
 //   page is never under the service worker;
 // - the Arabic page (/ar/try/) is isolated by its own copy and goes live;
 // - where the page bundle offers the Nginx package (its manifest's
-//   `packages`), the bar's "Start a web server" fetches and starts it, and
-//   "Open gala's web server" then opens Nginx's page in a second tab
-//   through the page's service worker (a bundle older than packages
-//   shows no such button, and the check says it skipped this).
+//   `packages`), the start menu's "Web server (Nginx)" tile fetches it,
+//   installs it and starts Nginx, and "Open gala's web server" then opens
+//   Nginx's page in a second tab through the page's service worker (a
+//   bundle older than packages offers none, and the check says it
+//   skipped this).
 //
 // Usage (after `npm run build`): npm run check-try [-- <screenshot.png>]
 // Playwright is not a dependency of the site: it is taken from wherever
@@ -28,7 +29,7 @@ import { createRequire } from "node:module";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkDesktop, measured } from "../wasm/js/desktop-check.mjs";
+import { checkDesktop, chooseWebServerTile, measured } from "../wasm/js/desktop-check.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dist = resolve(here, "dist");
@@ -131,17 +132,18 @@ if (process.exitCode) {
 }
 await page.close();
 
-// The Nginx package, asked for from the bar (try.ts): its page in a tab.
+// The Nginx package, asked for from its start menu tile: its page in a tab.
 async function checkWebServer(page) {
-  const button = page.locator("#package-nginx");
-  if (await button.isHidden()) {
+  const offered = await page.evaluate(async () => {
+    const manifest = await (await fetch("./manifest.json")).json();
+    return (manifest.packages ?? []).some((p) => p.name === "nginx");
+  });
+  if (!offered) {
     console.error("check-try: /try/: the page bundle offers no Nginx package: its check skipped");
     return;
   }
   const asked = performance.now();
-  // The bar waits above the top edge: pressed as a visitor's pointer
-  // would once it came down.
-  await button.evaluate((b) => b.click());
+  if (!(await chooseWebServerTile(page, fail))) return;
   const link = page.locator("#serving");
   await link.waitFor({ state: "attached", timeout: 120000 });
   await page.waitForFunction(() => !document.getElementById("serving").hidden, null, { timeout: 120000 });
@@ -153,7 +155,7 @@ async function checkWebServer(page) {
   if (response?.status() !== 200 || title !== "Welcome to nginx!") {
     fail(`${href}: status ${response?.status()}, title ${JSON.stringify(title)}, not Nginx's page`);
   }
-  console.error(`check-try: /try/: Nginx asked for and its page open in a tab ${(performance.now() - asked).toFixed(0)} ms after the press`);
+  console.error(`check-try: /try/: Nginx asked for from its tile and its page open in a tab ${(performance.now() - asked).toFixed(0)} ms after the click`);
 }
 
 // The home page: never under the service worker, its tag loaded.

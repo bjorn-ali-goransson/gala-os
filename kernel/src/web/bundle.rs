@@ -18,17 +18,16 @@
 //! cost in bytes. A file in directory `registry` is no file on C: but
 //! registry keys (`nt::registry::load_more`'s format), as the kernel's
 //! `registry` boot modules and gala-um's `--module=registry/<file>`:
-//! the install's Path. A file in directory `start` is no file either but
-//! a program to start once the files are in: its name is the program's
-//! (found as `start=` finds one), its contents the program's arguments,
-//! as a shortcut's target and arguments (an installer that runs what it
-//! installed: a package's Nginx with the page's configuration).
+//! the install's Path.
 //!
 //! A package (docs/GALA_WEB.md "Packages") is a bundle of the same format
-//! that the page fetches when the visitor asks for it, checks against its
-//! manifest and hands over while gala runs (the web block's package
-//! words, `install_package`): its files are added beside the boot's and
-//! its `start` programs started.
+//! that the page fetches when the start menu's tile of it asks
+//! (`packages`), checks against its manifest and hands over while gala
+//! runs (the web block's package words, `install_package`): its files are
+//! added beside the boot's, and the tile that asked starts its program
+//! with the tile's arguments (`packages::installed`). A package carries
+//! files, not a command line: what starts it, and how, is the tile's, as
+//! a shortcut's target and Arguments are.
 //!
 //! A Linux program (`lxrun=`) is a file like any other, in the directory
 //! its Linux path names (`/lx/hello_test`: `lx`, `hello_test`), with the
@@ -44,10 +43,6 @@ use super::{js, threads};
 /// The bundle's files (`load`) and those of the packages installed since
 /// (`install_package`), for `run=` and `start=` to find their programs in.
 static FILES: std::sync::Mutex<Vec<File<'static>>> = std::sync::Mutex::new(Vec::new());
-
-/// The boot bundle's `start` entries, started where `start=`'s are
-/// (`start_bundled`).
-static BOOT_STARTS: std::sync::Mutex<Vec<File<'static>>> = std::sync::Mutex::new(Vec::new());
 
 /// The packages installed (their names), each once.
 static INSTALLED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -138,37 +133,24 @@ pub fn load() {
         crate::nt::ledger::record("web", "a malformed bundle", bytes.len() as u64);
         return;
     };
-    let added = add("web: bundle", bytes.len(), &parsed);
-    *BOOT_STARTS.lock().unwrap_or_else(|e| e.into_inner()) = added.starts;
+    add("web: bundle", bytes.len(), &parsed);
 }
 
-/// What `add` did: how many files and links were added of how many, and
-/// the bundle's `start` entries (not started yet).
+/// What `add` did: how many files and links were added of how many.
 struct Added {
     files: usize,
     of: usize,
     links: usize,
     links_of: usize,
-    starts: Vec<File<'static>>,
 }
 
-/// Adds a bundle's files to C: (registry keys loaded, `start` entries
-/// kept for the caller), its links, and its files to FILES; logs `<what>:
-/// N of M files added (K KiB)` and each one not added, and why.
+/// Adds a bundle's files to C: (registry keys loaded), its links, and its
+/// files to FILES; logs `<what>: N of M files added (K KiB)` and each one
+/// not added, and why.
 fn add(what: &str, len: usize, parsed: &Parsed<'static>) -> Added {
     let mut added = 0;
-    let mut starts = Vec::new();
-    let mut of = 0;
+    let of = parsed.files.len();
     for f in &parsed.files {
-        if f.directory == START {
-            if starts.try_reserve(1).is_ok() {
-                starts.push(*f);
-            } else {
-                crate::warn!("{what}: no memory to keep start entry {}", f.name);
-            }
-            continue;
-        }
-        of += 1;
         if f.directory == REGISTRY {
             // Registry keys, not a file (as the kernel's `registry` boot
             // modules): loaded before any program starts.
@@ -195,37 +177,17 @@ fn add(what: &str, len: usize, parsed: &Parsed<'static>) -> Added {
     let links = add_links(what, &parsed.files, &parsed.links);
     let mut all = files();
     if all.try_reserve(parsed.files.len()).is_ok() {
-        all.extend(parsed.files.iter().filter(|f| f.directory != START).copied());
+        all.extend(parsed.files.iter().copied());
     } else {
         crate::warn!("{what}: no memory to list its files for start= and run=");
     }
-    Added { files: added, of, links, links_of: parsed.links.len(), starts }
+    Added { files: added, of, links, links_of: parsed.links.len() }
 }
 
-/// The boot bundle's `start` entries, started as `start=`'s are, before
-/// them (the boot calls it where it handles `start=`).
-pub fn start_bundled() {
-    let starts = core::mem::take(&mut *BOOT_STARTS.lock().unwrap_or_else(|e| e.into_inner()));
-    for f in &starts {
-        start_entry("start", f);
-    }
-}
-
-/// Starts a bundle's `start` entry `f` (its name the program, its contents
-/// the arguments), logging `start: <name> (pid N, as the boot user)`;
-/// whether it started.
-fn start_entry(what: &str, f: &File<'static>) -> bool {
-    let Ok(args) = core::str::from_utf8(f.data) else {
-        crate::error!("{what}: {}: its arguments are not UTF-8; not started", f.name);
-        return false;
-    };
-    match spawn(what, f.name, args) {
-        Some(p) => {
-            crate::info!("start: {} (pid {}, as the boot user)", p.name, p.id);
-            true
-        }
-        None => false,
-    }
+/// Whether package `name` was installed (`packages::ask` asks for none
+/// twice).
+pub fn installed(name: &str) -> bool {
+    INSTALLED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|n| n == name)
 }
 
 /// The kernel's answers to a package (the block's `package_result`, as
@@ -239,8 +201,6 @@ enum Failure {
     Installed = -3,
     /// Not every file was added (a name C: has already).
     Incomplete = -4,
-    /// Its program did not start.
-    NotStarted = -5,
     /// The page did not write it within PACKAGE_WAIT_MS.
     TimedOut = -6,
     /// A name or size no package has.
@@ -343,13 +303,19 @@ pub fn install_package() {
         }
     };
     room.drain(..name_len);
-    answer(install(&name, room));
+    let result = install(&name, room);
+    answer(result);
+    // The tile that asked for it, if one did: its program starts now
+    // (after the page heard the answer), or the tile shows the failure.
+    match result {
+        Ok(()) => super::packages::installed(&name),
+        Err(_) => super::packages::not_installed(&name),
+    }
 }
 
-/// Installs package `name` (its bytes, a bundle): its files added to C:,
-/// its `start` programs started; once a package name. Logs `web: package
-/// <name>: ...` lines: its files (`add`), each program started, the
-/// install's summary, or why it was not installed.
+/// Installs package `name` (its bytes, a bundle): its files added to C:;
+/// once a package name. Logs `web: package <name>: ...` lines: its files
+/// (`add`), the install's summary, or why it was not installed.
 fn install(name: &str, bytes: Vec<u8>) -> Result<(), Failure> {
     let what = alloc::format!("web: package {name}");
     let len = bytes.len();
@@ -386,7 +352,7 @@ fn install(name: &str, bytes: Vec<u8>) -> Result<(), Failure> {
         return refuse(
             &alloc::format!(
                 "{} of {} files and {} of {} hard links added (the lines above say why); \
-                 nothing started",
+                 its tile does not start it",
                 added.files,
                 added.of,
                 added.links,
@@ -395,24 +361,11 @@ fn install(name: &str, bytes: Vec<u8>) -> Result<(), Failure> {
             Failure::Incomplete,
         );
     }
-    let mut started = 0;
-    for f in &added.starts {
-        if start_entry(&what, f) {
-            started += 1;
-        }
-    }
-    if started < added.starts.len() {
-        return refuse(
-            &alloc::format!("{started} of its {} programs started", added.starts.len()),
-            Failure::NotStarted,
-        );
-    }
     crate::info!(
-        "{what}: installed ({} files, {} hard links, {} KiB; {started} program{} started)",
+        "{what}: installed ({} files, {} hard links, {} KiB)",
         added.files,
         added.links,
-        len / 1024,
-        if started == 1 { "" } else { "s" }
+        len / 1024
     );
     Ok(())
 }
@@ -436,9 +389,6 @@ impl core::fmt::Display for Win<'_> {
 
 /// The directory of a bundle's registry keys (`load`).
 const REGISTRY: &str = "registry";
-
-/// The directory of a bundle's programs to start (`add`, `start_entry`).
-const START: &str = "start";
 
 /// Adds the bundle's hard links (`nt::file::add_boot_link`) and logs, per
 /// file and directory, how many were added and where (`web: bundle: 180

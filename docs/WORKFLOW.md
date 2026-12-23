@@ -1938,9 +1938,13 @@ program's status, which the scenario compares; `wasm_gui_test` and
 programs started from the desktop), `wasm_cmd` `cmd_prompt`'s (keys
 typed at the Command Prompt) and `wasm_busybox_cmd` busybox-w32's
 commands typed there, with the page's bundle; `wasm_nginx_package` and
-`wasm_package_refused` ask for the page's Nginx package (node-run's
-`--packages=`, the files and manifest xtask writes in
-`target/wasm/<scenario>.packages`; GALA_WEB "Packages"); `wasm_lx_*`
+`wasm_package_refused` click the start menu's "Web server (Nginx)",
+which asks for the page's Nginx package (node-run's `--packages=`, the
+files and manifest xtask writes in `target/wasm/<scenario>.packages`;
+the steps, waits, bridge requests and the tile's screen checks, are
+`PACKAGE_CHECKS`; GALA_WEB "Packages"); `wasm_start_menu_args` is
+`start_menu_args` on the page (`WASM_FILES_OF`: a bundle of a QEMU
+scenario's boot modules and their DLLs); `wasm_lx_*`
 run the Linux programs of `WASM_LX_PROGRAMS` (`lxrun=`, the ELF and its
 libraries in the bundle by `lx_files`, the resolution gala-um's
 `um_linux_command` uses), each transcript checked against its
@@ -2744,7 +2748,7 @@ where the site learns it.
   page and the page come back cross-origin isolated, the desktop live and
   File Explorer started from its tile (wasm/js/desktop-check.mjs, the
   checks `wasm-serve --check` runs), the analytics tag loaded on the
-  isolated page, the bar's "Start a web server (Nginx)" fetching the
+  isolated page, the start menu's "Web server (Nginx)" tile fetching the
   package and Nginx's page opening in a second tab (skipped, saying so,
   for a page bundle that offers no package), the home page outside the
   worker's scope, and the Arabic page isolated by its own copy. About a

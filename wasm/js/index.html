@@ -14,9 +14,10 @@
   worker (bridge-sw.js) carries localhost/<port>/ under this page to
   gala's own servers (the bridge): "Open gala's web server" shows once
   something in gala serves port 80. The page's packages (manifest.json's
-  `packages`, which wasm-serve serves beside the page) are offered as
-  buttons: Nginx, fetched only when asked for, checked against the
-  manifest's SHA-256, installed and started (package.mjs).
+  `packages`, which wasm-serve serves beside the page) are tiles of gala's
+  start menu: Nginx's "Web server (Nginx)", fetched only when chosen,
+  checked against the manifest's SHA-256, installed, then started by the
+  tile (package.mjs).
 -->
 <style>
   :root { color-scheme: light dark; --bg: #f3f3f3; --fg: #1b1b1b; --muted: #666; --line: #d0d0d0; }
@@ -38,7 +39,6 @@
   <b>gala</b>
   <span id="status">loading the module...</span>
   <button id="dump" type="button" disabled>State dump to the log</button>
-  <span id="packages"></span>
   <a id="serving" target="_blank" rel="noopener" hidden>Open gala's web server</a>
 </header>
 <main>
@@ -110,27 +110,6 @@ canvas.focus();
 await page.gala.whenBlock();
 document.getElementById('dump').disabled = false;
 document.getElementById('dump').onclick = () => page.dump();
-// A button per package (`package-<name>`): fetched, checked and installed
-// when pressed; it says how far it got, and why not.
-for (const p of page.packages()) {
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.id = `package-${p.name}`;
-  button.textContent = `Start ${p.title}`;
-  button.onclick = async () => {
-    button.disabled = true;
-    try {
-      await page.requestPackage(p.name, (got, total) => {
-        button.textContent = `Fetching ${p.title}: ${(got / 1e6).toFixed(1)} of ${(total / 1e6).toFixed(1)} MB`;
-      });
-      button.textContent = `${p.title}: started`;
-    } catch (e) {
-      button.textContent = `${p.title}: ${e.message} (press to try again)`;
-      button.disabled = false;
-    }
-  };
-  document.getElementById('packages').append(button);
-}
 </script>
 </body>
 </html>

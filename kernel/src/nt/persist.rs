@@ -996,7 +996,8 @@ pub fn relieve() {
 }
 
 /// Lets written pages leave memory while free memory is below a quarter
-/// of it (at least 64 MiB), back up to that plus 16 MiB.
+/// of it (at least 64 MiB, at most half: `section::low_mark`), back up to
+/// that plus 16 MiB.
 fn evict() {
     let (free, total) = platform::frame_stats();
     let low = super::section::low_mark(total);
