@@ -60,6 +60,11 @@ function Try() {
           </button>
           <p className="try-links">
             <a href={pagePath[lang]}>{t(browser.about)}</a>
+            {/* The notice the page bundle carries (cargo xtask wasm-page):
+                what the page runs, its licenses, BusyBox's source beside it. */}
+            <a href="/try/licenses.txt" hrefLang="en">
+              {t(browser.licenses)}
+            </a>
             <a href={tryPath[other]} hrefLang={other} lang={other}>
               {other === "ar" ? "العربية" : "English"}
             </a>

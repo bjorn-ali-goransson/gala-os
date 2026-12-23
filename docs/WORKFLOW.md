@@ -1936,7 +1936,8 @@ WebAssembly" below) from a bundle xtask makes
 program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
 programs started from the desktop), `wasm_cmd` `cmd_prompt`'s (keys
-typed at the Command Prompt), with the page's bundle; `wasm_lx_*`
+typed at the Command Prompt) and `wasm_busybox_cmd` busybox-w32's
+commands typed there, with the page's bundle; `wasm_lx_*`
 run the Linux programs of `WASM_LX_PROGRAMS` (`lxrun=`, the ELF and its
 libraries in the bundle by `lx_files`, the resolution gala-um's
 `um_linux_command` uses), each transcript checked against its
@@ -2694,6 +2695,19 @@ where the site learns it.
   the published bundle's commit is not the live page's
   (`gala-os.com/try/manifest.json`); a manual run of the Website workflow
   does it at once.
+- **What ships GPL code ships its source.** The page bundle carries
+  busybox-w32 (GPL-2.0), so `wasm-page` puts its corresponding source
+  beside it: `busybox-w32-<commit>.tar.gz` (PREBUILT
+  `busybox-w32-source`, the archive of user/busybox/build.sh's
+  `COMMIT=`, fetched into `target/prebuilt/` once, 3.6 MiB),
+  `busybox-w32-LICENSE.txt` out of it, and `licenses.txt`, the notice the
+  try page links to; the manifest lists them, so the upload and
+  fetch-page carry them to `updates.gala-os.com/web/latest/` and
+  `gala-os.com/try/` beside `bundle.bin`. Rebuilding busybox.exe at
+  another commit means re-pinning that archive (its URL and SHA-256) and
+  writing user/busybox/applets.txt from the new `busybox --list` in the
+  same change: `wasm-page` refuses an archive of another commit, and
+  `wasm_busybox_cmd` and `busybox_cmd` check the applets' count.
 - **Building the site locally**: without network access to the bucket,
   or to try a loader not published yet, `cargo xtask wasm-page
   ../target/wasm/page` from the repository root and then

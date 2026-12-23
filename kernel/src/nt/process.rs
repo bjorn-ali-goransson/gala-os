@@ -750,6 +750,77 @@ const ENVIRONMENT: &[&str] = &[
     "windir=C:\\Windows",
 ];
 
+/// The machine's registry key of the system's environment variables,
+/// from the registry's root (`registry::ROOT`).
+const SYSTEM_ENVIRONMENT_KEY: [&str; 6] =
+    ["MACHINE", "SYSTEM", "CurrentControlSet", "Control", "Session Manager", "Environment"];
+
+/// `Path=` and the machine's Path as Windows' logon gives it to the boot
+/// user's programs: `Session Manager\Environment`'s `Path` value (its
+/// `%NAME%`s expanded against ENVIRONMENT when it is REG_EXPAND_SZ),
+/// written into `buf`. What an installer adds there (the page bundle's
+/// busybox-w32, `C:\Program Files\BusyBox`: kernel::web::bundle) is on
+/// the PATH of the programs the desktop starts, as on Windows after the
+/// next logon. None without the value or when it cannot be read
+/// (ENVIRONMENT's Path stands). The user's own `HKCU\Environment` Path
+/// is not read yet (ARCHITECTURE "The package manager": the logon
+/// environment).
+fn logon_path(buf: &mut Vec<u8>) -> Option<&str> {
+    const REG_EXPAND_SZ: u32 = 2;
+    let mut raw = Vec::new();
+    let expand = super::registry::with(|r| {
+        let mut at = super::registry::ROOT;
+        let mut part = Vec::new();
+        for name in SYSTEM_ENVIRONMENT_KEY.iter().chain(["Path"].iter()) {
+            part.clear();
+            for u in name.encode_utf16() {
+                part.try_push(u).map_err(|_| NtStatus::NO_MEMORY)?;
+            }
+            if *name != "Path" {
+                at = r.lookup(at, &part)?;
+                continue;
+            }
+            let value = r.value(at, &part)?;
+            let units = value.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+            for c in char::decode_utf16(units.take_while(|&u| u != 0)) {
+                let mut utf8 = [0u8; 4];
+                let c = c.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut utf8);
+                raw.try_extend_from_slice(c.as_bytes()).map_err(|_| NtStatus::NO_MEMORY)?;
+            }
+            return Ok(value.kind == REG_EXPAND_SZ);
+        }
+        Err(NtStatus::OBJECT_NAME_NOT_FOUND)
+    })
+    .ok()?;
+    let text = core::str::from_utf8(&raw).ok()?;
+    // Expanded, each `%NAME%` a value of ENVIRONMENT's (none is longer
+    // than 64 bytes).
+    let names = text.matches('%').count() / 2;
+    buf.try_reserve_exact(5 + text.len() + names * 64).ok()?;
+    buf.try_extend_from_slice(b"Path=").ok()?;
+    if expand {
+        let start = buf.len();
+        buf.resize(buf.capacity(), 0);
+        let n = expand_environment(text, &mut buf[start..])?.len();
+        buf.truncate(start + n);
+    } else {
+        buf.try_extend_from_slice(text.as_bytes()).ok()?;
+    }
+    let path = core::str::from_utf8(buf).ok()?;
+    // Said once per value: what PATH the desktop's programs search (a
+    // command cmd cannot find is read against this).
+    let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    if LOGON_PATH_SAID.swap(hash, core::sync::atomic::Ordering::Relaxed) != hash {
+        crate::info!("process: the logon's {path} (Session Manager\\Environment)");
+    }
+    Some(path)
+}
+
+/// The hash of the logon Path `logon_path` last logged.
+static LOGON_PATH_SAID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// What a LocalSystem service's environment has in place of the boot
 /// user's (ENVIRONMENT): SYSTEM's profile, the system's temporary
 /// directory, the machine account as USERNAME (`<COMPUTERNAME>$`) and
@@ -1069,9 +1140,16 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
     let cpus = platform::online_count();
     let mut cpus_var = [0u8; 24];
     let cpus_var = number_variable(&mut cpus_var, "NUMBER_OF_PROCESSORS=", cpus);
+    // The machine's Path, as the logon reads it (`logon_path`).
+    let mut path_var = Vec::new();
+    let path_var = if environment.is_none() { logon_path(&mut path_var) } else { None };
     let mut environment_default = [""; ENVIRONMENT.len()];
     for (slot, var) in environment_default.iter_mut().zip(ENVIRONMENT) {
-        *slot = if *var == "NUMBER_OF_PROCESSORS=" { cpus_var } else { var };
+        *slot = match *var {
+            "NUMBER_OF_PROCESSORS=" => cpus_var,
+            v if v.starts_with("Path=") => path_var.unwrap_or(v),
+            v => v,
+        };
     }
     // As WOW64 sets it for the process's bitness (nt::wow64).
     let adjusted = super::wow64::environment(environment.unwrap_or(&environment_default), info.x86)

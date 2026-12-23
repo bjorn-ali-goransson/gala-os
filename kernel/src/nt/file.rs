@@ -221,6 +221,35 @@ pub fn add_boot_file(
     })
 }
 
+/// Adds `C:\\<directory>\\<name>` (the directory made if needed; empty:
+/// `gala`) as another name, a hard link, of the boot file
+/// `C:\\<to_directory>\\<to_name>` (empty: `gala` too): what an
+/// install's links are (the page bundle's busybox-w32 applets,
+/// `web::bundle`, as `busybox --install` makes them). Fails
+/// (`fs_status`) when that file is not there or the name is taken.
+pub fn add_boot_link(
+    directory: &str,
+    name: &str,
+    to_directory: &str,
+    to_name: &str,
+) -> Result<(), NtStatus> {
+    // An empty directory is `gala`'s, as `add_boot_file`'s.
+    let to_directory = if to_directory.is_empty() { "gala" } else { to_directory };
+    let mut parts: Vec<Vec<u16>> = Vec::new();
+    for p in to_directory.split(['/', '\\']).chain([to_name]).filter(|p| !p.is_empty()) {
+        parts.try_push(wide(p)?).map_err(|_| NtStatus::NO_MEMORY)?;
+    }
+    let mut target: Vec<&[u16]> = Vec::new();
+    for p in &parts {
+        target.try_push(p).map_err(|_| NtStatus::NO_MEMORY)?;
+    }
+    in_boot_directory(directory, name, |fs, dir, name, _| {
+        let id = fs.resolve(ramfs::ROOT, &target)?;
+        fs.link(id, dir, name)?;
+        Ok(id)
+    })
+}
+
 /// Adds file `name` to boot directory `directory` (`a/b` on C:, made
 /// with its parents; empty: `gala`) with `add`.
 fn in_boot_directory(

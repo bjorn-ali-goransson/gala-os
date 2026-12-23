@@ -132,6 +132,29 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP WA milestone 5: busybox-w32's commands in the page's
+        // Command Prompt (BUSYBOX_CMD_SCREEN; GALA_WEB "The page's Command
+        // Prompt"): the page bundle's busybox.exe and its applets' hard
+        // links in C:\Program Files\BusyBox, on the machine's Path, typed
+        // at by name as on Windows after `busybox --install`.
+        name: "wasm_busybox_cmd",
+        cmdline: "presenter=test",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "web: bundle: registry keys of busybox.regseed loaded",
+            "web: bundle: 180 of 180 hard links to C:\\Program Files\\BusyBox\\busybox.exe in C:\\Program Files\\BusyBox",
+            "process: the logon's Path=C:\\Windows\\system32;C:\\Windows;C:\\Program Files\\BusyBox (Session Manager\\Environment)",
+            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            "ProgramData",
+            "count=5",
+            "1:galaxy",
+            "sum=42",
+            "applets=181",
+            "'nosuch' is not recognized as an internal or external command,",
+            "xtask: screen ok",
+        ],
+    },
+    Scenario {
         // ROADMAP SM step 2 on the page: the start menu's Command Prompt,
         // gala's cmd.exe interpreted in its console window, typed at
         // (CMD_PROMPT_SCREEN, as `cmd_prompt` on QEMU): `ver`, `dir`, `cd
@@ -325,6 +348,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "caps_test",
     "clusapi_test",
     "browser_api_test",
+    "busybox",
     "combase_test",
     "comdlg32_test",
     "console_test",
@@ -844,16 +868,61 @@ const PAGE_PROGRAMS: &[(&str, &str, &[&str])] = &[
     // the DLLs their gala scenarios list beside their import tables.
     ("taskmgr.exe", "Windows/System32", &["advapi32.dll"]),
     ("explorer.exe", "Windows", &["advapi32.dll", "comctl32.dll"]),
+    // busybox-w32's commands in the Command Prompt (`ls`, `grep`, `sh`
+    // ...: PAGE_BUSYBOX's links, its directory on the machine's Path), with
+    // the DLLs its `busybox` scenario lists beside its import table's
+    // (it loads them by name).
+    (
+        "busybox.exe",
+        BUSYBOX_DIR,
+        &["ws2_32.dll", "mswsock.dll", "advapi32.dll", "user32.dll", "bcryptprimitives.dll"],
+    ),
 ];
+
+/// Where the page installs busybox-w32 (PAGE_PROGRAMS), as a program
+/// installed for the machine: `C:\Program Files\BusyBox`.
+const BUSYBOX_DIR: &str = "Program Files/BusyBox";
+
+/// busybox-w32 installed on the page as `busybox --install` installs it
+/// (GALA_WEB "The page's Command Prompt"): its applets (`busybox
+/// --list`'s, user/busybox/applets.txt), each `<applet>.exe` a hard link
+/// of busybox.exe beside it (busybox-w32 runs the applet its own file
+/// name names; a link costs the bundle a few bytes, a copy 700 KiB), and
+/// the registry keys that put that directory on the machine's Path
+/// (user/busybox/busybox.regseed; the logon reads it). (The list file,
+/// the keys' file.)
+const PAGE_BUSYBOX: (&str, &str) = ("user/busybox/applets.txt", "user/busybox/busybox.regseed");
+
+/// busybox-w32's applets (user/busybox/applets.txt, `#` comments), less
+/// `busybox` itself (the file the links name).
+pub(crate) fn busybox_applets() -> Result<Vec<String>> {
+    let path = root().join(PAGE_BUSYBOX.0);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && *l != "busybox")
+        .map(String::from)
+        .collect())
+}
 
 /// The scenarios whose bundle is the page's (PAGE_PROGRAMS beside what
 /// `run=` names): those that check what the browser page offers.
-const PAGE_SCENARIOS: &[&str] =
-    &["wasm_gui_test", "wasm_launch", "wasm_taskmgr", "wasm_cmd", "wasm_serve", "wasm_page"];
+const PAGE_SCENARIOS: &[&str] = &[
+    "wasm_gui_test",
+    "wasm_launch",
+    "wasm_taskmgr",
+    "wasm_cmd",
+    "wasm_busybox_cmd",
+    "wasm_serve",
+    "wasm_page",
+];
 
-/// PAGE_PROGRAMS's files and their DLLs.
+/// PAGE_PROGRAMS's files and their DLLs, and busybox-w32's registry
+/// keys (PAGE_BUSYBOX: a file in the bundle's `registry` directory).
 fn page_files() -> Result<Vec<(String, String, PathBuf)>> {
-    let mut files = Vec::new();
+    let keys = root().join(PAGE_BUSYBOX.1);
+    let mut files = vec![("registry".to_string(), "busybox.regseed".to_string(), keys)];
     for &(file, dir, dynamic) in PAGE_PROGRAMS {
         let exe = root().join("user/bin").join(file);
         files.push((dir.to_string(), file.to_string(), exe.clone()));
@@ -925,24 +994,48 @@ pub(crate) fn bundle(s: &Scenario) -> Result<PathBuf> {
             }
         }
     }
+    // The page's busybox-w32 applets (PAGE_BUSYBOX): hard links of its
+    // busybox.exe, beside it.
+    let mut links: Vec<(&str, String, usize)> = Vec::new();
+    if PAGE_SCENARIOS.contains(&s.name) {
+        let busybox = files
+            .iter()
+            .position(|f| f.0 == BUSYBOX_DIR && f.1 == "busybox.exe")
+            .ok_or(format!("{}: no {BUSYBOX_DIR}/busybox.exe in the bundle", s.name))?;
+        for applet in busybox_applets()? {
+            links.push((BUSYBOX_DIR, format!("{applet}.exe"), busybox));
+        }
+    }
     let mut out = Vec::new();
+    let field = |out: &mut Vec<u8>, bytes: &[u8]| -> Result {
+        let n = u32::try_from(bytes.len()).map_err(|_| format!("{}: over 4 GiB", s.name))?;
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(bytes);
+        Ok(())
+    };
     let count = u32::try_from(files.len()).map_err(|_| "too many files")?;
     out.extend_from_slice(&count.to_le_bytes());
     for (dir, name, host) in &files {
         let data = std::fs::read(host).map_err(|e| format!("{}: {host:?}: {e}", s.name))?;
-        for field in [dir.as_bytes(), name.as_bytes(), &data] {
-            let n = u32::try_from(field.len()).map_err(|_| format!("{host:?}: over 4 GiB"))?;
-            out.extend_from_slice(&n.to_le_bytes());
-            out.extend_from_slice(field);
+        for bytes in [dir.as_bytes(), name.as_bytes(), &data] {
+            field(&mut out, bytes)?;
         }
+    }
+    let count = u32::try_from(links.len()).map_err(|_| "too many links")?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (dir, name, file) in &links {
+        field(&mut out, dir.as_bytes())?;
+        field(&mut out, name.as_bytes())?;
+        out.extend_from_slice(&u32::try_from(*file).map_err(|_| "too many files")?.to_le_bytes());
     }
     let path = target_dir().join("wasm").join(format!("{}.bundle.bin", s.name));
     std::fs::create_dir_all(target_dir().join("wasm")).map_err(|e| e.to_string())?;
     std::fs::write(&path, &out).map_err(|e| format!("{path:?}: {e}"))?;
     eprintln!(
-        "xtask: wasm: bundle {} ({} files, {} KiB)",
+        "xtask: wasm: bundle {} ({} files, {} hard links, {} KiB)",
         path.display(),
         files.len(),
+        links.len(),
         out.len() / 1024
     );
     Ok(path)
@@ -1738,6 +1831,23 @@ fn check_log(log: &str, s: &Scenario) -> Result {
 mod tests {
     use super::*;
 
+    /// The archive the page publishes as busybox-w32's source is that of
+    /// the commit build.sh builds, and the applets' list is busybox's.
+    #[test]
+    fn busybox_source_is_the_built_commit() {
+        let (tag, commit) = busybox_pin().unwrap();
+        assert!(tag.starts_with("FRP-") && commit.len() == 40, "{tag} {commit}");
+        let (pin, path) = busybox_source().unwrap();
+        assert!(pin.url.contains(&commit) && path.ends_with(&format!("{commit}.tar.gz")));
+        let applets = busybox_applets().unwrap();
+        assert_eq!(applets.len(), 180);
+        assert!(
+            ["ls", "grep", "sed", "sh", "vi", "wc", "find"]
+                .iter()
+                .all(|a| applets.iter().any(|x| x == a))
+        );
+    }
+
     #[test]
     fn monitor_input_becomes_absolute() {
         let mut at = WebPointer::default();
@@ -2032,8 +2142,9 @@ pub fn page(args: &[String]) -> Result {
     let bundle = bundle(&Scenario { name: "wasm_page", cmdline: "", exit_status: 0, expect: &[] })?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir:?}: {e}"))?;
     let js = root().join("wasm").join("js");
-    let mut files: Vec<(&str, PathBuf)> = vec![("gala_wasm.wasm", module), ("bundle.bin", bundle)];
-    files.extend(PAGE_LOADER.iter().map(|f| (*f, js.join(f))));
+    let mut files: Vec<(String, PathBuf)> =
+        vec![("gala_wasm.wasm".into(), module), ("bundle.bin".into(), bundle)];
+    files.extend(PAGE_LOADER.iter().map(|f| (f.to_string(), js.join(f))));
     let mut listed = Vec::new();
     let mut total = 0u64;
     for (name, from) in &files {
@@ -2064,6 +2175,19 @@ pub fn page(args: &[String]) -> Result {
     let commit = git(&["rev-parse", "HEAD"])?;
     // Changes not committed make the bundle something no commit names.
     let dirty = !git(&["status", "--porcelain", "--untracked-files=no"])?.is_empty();
+    // busybox-w32 is GPL-2.0: its corresponding source, its license and
+    // the page's notice of both go beside the binary (`page_licenses`).
+    for (name, from) in page_licenses(&commit)? {
+        let data = std::fs::read(&from).map_err(|e| format!("{from:?}: {e}"))?;
+        std::fs::write(dir.join(&name), &data).map_err(|e| format!("{dir:?}/{name}: {e}"))?;
+        total += data.len() as u64;
+        listed.push(format!(
+            "    {{ \"name\": \"{name}\", \"bytes\": {}, \"sha256\": \"{}\" }}",
+            data.len(),
+            tuf::hex(&super::sha256::digest(&data))
+        ));
+        files.push((name, from));
+    }
     let programs = PAGE_PROGRAMS
         .iter()
         .map(|(file, dir, _)| format!("\"C:/{dir}/{file}\""))
@@ -2085,6 +2209,101 @@ pub fn page(args: &[String]) -> Result {
         if dirty { ", with changes not committed" } else { "" }
     );
     Ok(())
+}
+
+/// busybox-w32's pin as user/busybox/build.sh names it: (its tag, its
+/// commit), from the script's `TAG=` and `COMMIT=` lines.
+pub(crate) fn busybox_pin() -> Result<(String, String)> {
+    let path = root().join("user/busybox/build.sh");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    let value = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(|v| v.trim().to_string())
+            .ok_or(format!("{path:?}: no {name} line"))
+    };
+    Ok((value("TAG=")?, value("COMMIT=")?))
+}
+
+/// The PREBUILT pin of busybox-w32's source archive (GitHub's archive of
+/// build.sh's commit) and the path it is fetched to.
+fn busybox_source() -> Result<(&'static super::Prebuilt, String)> {
+    let (_, commit) = busybox_pin()?;
+    let p = super::PREBUILT
+        .iter()
+        .find(|p| p.name == "busybox-w32-source")
+        .ok_or("no PREBUILT busybox-w32-source")?;
+    let file = format!("{commit}.tar.gz");
+    if p.members != [file.as_str()] || !p.url.ends_with(&format!("/{file}")) {
+        return Err(format!(
+            "PREBUILT busybox-w32-source ({}) is not the archive of user/busybox/build.sh's \
+             commit {commit}: re-pin it with the build",
+            p.url
+        ));
+    }
+    Ok((p, format!("target/prebuilt/{}/{file}", p.name)))
+}
+
+/// What the page publishes beside its bundle because busybox-w32 is
+/// GPL-2.0 (THIRD_PARTY.md; GALA_WEB "The page's Command Prompt"): the
+/// corresponding source of the busybox.exe it carries (the archive of
+/// the commit user/busybox/build.sh builds, `busybox-w32-<commit>.tar.gz`,
+/// fetched once and checked against its pin), the license out of it
+/// (`busybox-w32-LICENSE.txt`) and the notice the page links to
+/// (`licenses.txt`: what the page runs, under which licenses, where
+/// the source is). `commit` is gala's. (name in the page bundle, file.)
+fn page_licenses(commit: &str) -> Result<Vec<(String, PathBuf)>> {
+    let (tag, bb_commit) = busybox_pin()?;
+    let (pin, archive) = busybox_source()?;
+    super::fetch_prebuilt(&archive)?;
+    let archive = root().join(archive);
+    let out = target_dir().join("wasm");
+    std::fs::create_dir_all(&out).map_err(|e| format!("{out:?}: {e}"))?;
+    // The license, as the source tree has it.
+    let license = Command::new("tar")
+        .arg("-xzOf")
+        .arg(&archive)
+        .arg(format!("busybox-w32-{bb_commit}/LICENSE"))
+        .output()
+        .map_err(|e| format!("tar: {e}"))?;
+    if !license.status.success() || license.stdout.is_empty() {
+        return Err(format!("{archive:?}: no LICENSE in it ({})", license.status));
+    }
+    let license_file = out.join("busybox-w32-LICENSE.txt");
+    std::fs::write(&license_file, &license.stdout).map_err(|e| format!("{license_file:?}: {e}"))?;
+    let source_name = format!("busybox-w32-{bb_commit}.tar.gz");
+    let notice = format!(
+        "gala in your browser: what this page runs, and its licenses\n\
+         \n\
+         This page runs gala, built from commit {commit} of\n\
+         https://github.com/bjorn-ali-goransson/gala-os. gala's own code is\n\
+         not licensed for use (LICENSE in that repository); the third-party\n\
+         code it carries is listed, with where it comes from and its license,\n\
+         in THIRD_PARTY.md at that commit.\n\
+         \n\
+         BusyBox for Windows (busybox-w32)\n\
+         \n\
+         The Command Prompt's commands (ls, grep, sed, sh, vi and the rest)\n\
+         are busybox-w32, C:\\Program Files\\BusyBox\\busybox.exe in this\n\
+         page's bundle.bin, built unmodified from its {tag} release, commit\n\
+         {bb_commit} of https://github.com/rmyorston/busybox-w32\n\
+         (user/busybox/build.sh in gala's repository). It is licensed under\n\
+         the GNU General Public License, version 2: busybox-w32-LICENSE.txt\n\
+         beside this file.\n\
+         \n\
+         Its complete corresponding source is beside this file too:\n\
+         {source_name}\n\
+         (SHA-256 {}),\n\
+         the archive of that commit (also at {}).\n",
+        pin.checksum, pin.url
+    );
+    let notice_file = out.join("licenses.txt");
+    std::fs::write(&notice_file, notice).map_err(|e| format!("{notice_file:?}: {e}"))?;
+    Ok(vec![
+        (source_name, archive),
+        ("busybox-w32-LICENSE.txt".into(), license_file),
+        ("licenses.txt".into(), notice_file),
+    ])
 }
 
 /// Now, as RFC 3339 in UTC to the second (the manifest's `built`).

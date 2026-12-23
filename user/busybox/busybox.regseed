@@ -1,0 +1,11 @@
+; busybox-w32 installed in C:\Program Files\BusyBox (the page bundle,
+; the `busybox_cmd` scenario): its directory on the machine's Path, as
+; an installer adds it, so the Command Prompt finds `ls`, `grep`, `sh`
+; and the other applets there (the logon reads this value:
+; kernel nt::process::logon_path). The value is registry.seed's with
+; the directory added. Loaded after registry.seed (module string
+; `registry`; in the page bundle, its `registry` directory). Format:
+; see registry.seed.
+
+[\Registry\Machine\SYSTEM\CurrentControlSet\Control\Session Manager\Environment]
+"Path"=expand:%SystemRoot%\system32;%SystemRoot%;%ProgramFiles%\BusyBox

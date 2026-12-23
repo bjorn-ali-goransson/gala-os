@@ -240,7 +240,7 @@ has a section under "Open items".
 | LD | Desktop Linux applications | in progress | step 1: dynamically linked glibc programs run through ld.so (`lx_dyn`); step 2: memfd and AF_UNIX sockets with SCM_RIGHTS (`lx_memfd`, `lx_unix`), the Wayland wire format (`wl_abi`) and the first in-kernel Wayland server (wl_compositor, wl_shm, xdg_wm_base, wl_output; toplevels as desktop windows: `lx_wl`), wl_seat input and window control (`lx_wl_input`), weston-simple-shm (`lx_simple_shm`), popups (`lx_wl_popup`); step 3: the first GTK program, its window drawn and clicked (`lx_gtk`, GTK 3 on a Linux root of Ubuntu's packages); step 5: X11 programs through rootless Xwayland, gala its window manager, xterm on a pty (`lx_xterm`), GTK under X11 (`lx_gtk_x11`); step 6's first part: a distribution's desktop in one window (`lx_xdesktop`); step 7: Linux distributions in the start menu (`linux_menu`); step 9: GIMP 3.2 in batch mode, its saved file Ubuntu 26.04's byte for byte (`lx_gimp_batch`; System V shared memory: `lx_shm`; sysinfo: `lx_sysinfo`), and on the desktop: its window, in.png opened, Colors > Invert and File > Export, the exported file Ubuntu 26.04's byte for byte (`lx_gimp`); next: all of GIMP's plug-ins |
 | AR | ARM64 port | in progress | the aarch64 kernel boots on QEMU `virt` with its own page tables, GIC, scheduler, CPUs, virtio disk and network (`arm_*` scenarios); ARM64 Windows programs run through gala's ntdll, bound to ARM64 DLLs, with threads, SEH and APCs; 186 x64 scenarios run on it as ARM64 twins, 18 more as x64 code in the interpreter (`arm_x64_*`, XT); state dumps at a timeout; Linux programs run on aarch64 too (50 `arm_lx_*` twins); virtio-input keyboard and mouse; kernel handover; the desktop on ARM: the boot ends on a usable desktop (`desktop_at_boot`), GTK, xterm, a distribution's desktop, GIMP and Inkscape run (`arm_lx_*` twins); left: a real ARM64 machine |
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
-| WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 71 of them; sockets over a loopback-only stack); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`) |
+| WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 71 of them; sockets over a loopback-only stack); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`), busybox-w32's commands at its Command Prompt |
 | HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); step 2 done: `galavm.exe` (CI artifact) boots the same kernel on a Windows PC through the Windows Hypervisor Platform, `hello.exe` run and exit 33; then a screen, a disk, input and the network ("HV") |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
@@ -1476,11 +1476,11 @@ console later.
    profile; a test-only flag skips it for scenarios.
 5. gala's cmd.exe as the shell. Its interactive prompt is there
    (`PROMPT`, lines through the console's cooked mode or from a pipe,
-   `cd`, `dir`, `set`, `type`, `&`/`&&`/`||`, programs and
+   `cd`, `dir`, `set`, `type`, `&`/`&&`/`||`, pipelines, programs and
    `%ERRORLEVEL%`: ARCHITECTURE "Other DLLs and programs", scenarios
    `cmd_prompt`, `wasm_cmd`, `cmd_test`). What a shell still needs,
    each in the ledger as `cmd.exe!...` when used: batch files with
-   `if`, `for`, `goto`, `call`, `setlocal`; pipelines and `( )` blocks;
+   `if`, `for`, `goto`, `call`, `setlocal`; `( )` blocks;
    `copy`, `del`, `md`, `rd`, `ren`, `move`, `pushd`/`popd`, `start`,
    `set /a` and `/p`; line editing beyond Backspace (arrows, history:
    the cooked read in `nt::conhost`) and Ctrl+C dropping a typed line.
@@ -7572,6 +7572,18 @@ Firefox and Safari are not supported for now.
    tile, the analytics tag loaded, the home page outside the worker).
    Firefox and Safari are not supported for now (the "Done when"
    below).
+   Done too: the page's Command Prompt has busybox-w32's commands
+   (GALA_WEB "The page's Command Prompt"): busybox.exe in C:\Program
+   Files\BusyBox with its 180 applets as hard links beside it, as
+   `busybox --install` makes them (the bundle carries the links, a few
+   bytes each), its directory on the machine's Path (registry keys in
+   the bundle, which the logon environment reads), and cmd's pipelines
+   (`echo hi | wc -c`); 950 KiB more in `bundle.bin`. Being GPL-2.0, its
+   corresponding source, license and a notice go out with the page
+   bundle (`licenses.txt`, linked from the page). `wasm_busybox_cmd`
+   types the commands at the page's prompt; `busybox_cmd` is its QEMU
+   twin, with the real `busybox --install`. Next: `vi` and `less` full
+   screen in the page's console window (not tried yet).
 6. Speed. Under way, in this order (each test first):
    1. Done: the translator to WebAssembly (ARCHITECTURE "The
       translator to WebAssembly"): `kernel/x64wasm` makes a module of a
