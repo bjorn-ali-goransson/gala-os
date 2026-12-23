@@ -147,15 +147,32 @@ pub struct Volume<B: Blocks> {
     /// (`reserve`) so that appending needs no memory: a sync that writes
     /// what lets memory go must not fail for lack of it.
     scratch: Vec<u8>,
+    /// How the log ended when it was mounted.
+    log_end: LogEnd,
 }
 
 /// Records are written to the disk as soon as this much is encoded (whole
 /// sectors; the rest waits for the next record).
 const STREAM: usize = CHUNK;
 /// What `reserve` keeps for encoding: a flush's worth, plus the largest
-/// record (a Clusters record of 4096 runs, a 64 KiB Write, a long path,
-/// with headers), plus a sector of the last partial one.
+/// record of an ordinary path (a Clusters record of 4096 runs or a 64
+/// KiB Write, with a path of 32 K units and headers), plus a sector of
+/// the last partial one. A record of a longer path grows the buffer
+/// (fallibly: a sync short of memory fails and is tried again).
 pub const SCRATCH: usize = STREAM + 160 * 1024 + SECTOR;
+
+/// How the active area's log ended when it was read (`log_end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogEnd {
+    /// At zeros, or at bytes of another generation (an older log), or
+    /// at the area's end: where a log ends.
+    Clean,
+    /// At a record of this generation that does not check out (a torn
+    /// last write, damage, or a record of a newer format), or whose
+    /// length runs past the area: `at` bytes into the area. What
+    /// follows is not read; the next append overwrites it.
+    Damaged { at: u64 },
+}
 
 /// What mounting found.
 #[derive(Debug, PartialEq, Eq)]
@@ -214,6 +231,7 @@ impl<B: Blocks> Volume<B> {
             last: [0; SECTOR],
             floor: if valid { Floor::read(&s) } else { Floor::default() },
             scratch: Vec::new(),
+            log_end: LogEnd::Clean,
         };
         if !valid {
             // A fresh volume: an empty log of generation 1 in area 0.
@@ -258,30 +276,49 @@ impl<B: Blocks> Volume<B> {
         (self.version >= 2).then(|| (self.dev.sectors() - CRASH_SECTORS, CRASH_SECTORS))
     }
 
-    /// Reads the active area's records, leaving `tail` after the last.
+    /// Reads the active area's records, leaving `tail` after the last and
+    /// `log_end` saying how the log ended. The area is read in whole
+    /// sectors from `base`, which stays a sector boundary: what has been
+    /// used is dropped only up to the sector the next record starts in,
+    /// so the tail's partial sector is always in `buf` at the end.
     fn read_log(&mut self) -> Result<Vec<Op>, VolumeError> {
         let area_bytes = self.area_sectors * SECTOR as u64;
         let start = self.area_start(self.area);
         let mut ops = Vec::new();
-        // Bytes of the area from `base` on.
+        // Whole sectors of the area from `base` on; the next record at
+        // `at` in it.
         let mut buf: Vec<u8> = Vec::new();
         let mut base = 0u64;
         let mut at = 0usize;
-        loop {
+        self.log_end = loop {
             match log::decode(&buf[at..], self.generation) {
                 Decoded::Record(op, n) => {
                     ops.try_push(op).map_err(|_| VolumeError::NoMemory)?;
                     at += n;
                 }
                 Decoded::Need(n) => {
-                    let have = base + buf.len() as u64;
-                    if have >= area_bytes {
-                        break;
+                    let pos = base + at as u64;
+                    if pos >= area_bytes {
+                        break LogEnd::Clean;
                     }
-                    // Drop what was used, then read more whole sectors.
-                    buf.drain(..at);
-                    base += at as u64;
-                    at = 0;
+                    if pos + n as u64 > area_bytes {
+                        // Not even a header fits (the area's last bytes,
+                        // zeros), or a record runs past the area's end:
+                        // no record that append wrote can.
+                        let head = &buf[at..];
+                        break if n == log::HEADER && head.iter().all(|&b| b == 0) {
+                            LogEnd::Clean
+                        } else {
+                            LogEnd::Damaged { at: pos }
+                        };
+                    }
+                    // Drop what was used, up to the sector `pos` is in,
+                    // then read more whole sectors.
+                    let keep = (pos - pos % SECTOR as u64 - base) as usize;
+                    buf.drain(..keep);
+                    base += keep as u64;
+                    at -= keep;
+                    let have = base + buf.len() as u64;
                     let want = (n.max(CHUNK) as u64).min(area_bytes - have) as usize;
                     let want = want.next_multiple_of(SECTOR);
                     let old = buf.len();
@@ -290,17 +327,21 @@ impl<B: Blocks> Volume<B> {
                     let sector = start + have / SECTOR as u64;
                     io(self.dev.read(sector, &mut buf[old..]))?;
                 }
-                Decoded::End => break,
+                Decoded::End => {
+                    let pos = base + at as u64;
+                    break if log::of_generation(&buf[at..], self.generation) {
+                        LogEnd::Damaged { at: pos }
+                    } else {
+                        LogEnd::Clean
+                    };
+                }
                 Decoded::NoMemory => return Err(VolumeError::NoMemory),
             }
-        }
+        };
         self.tail = base + at as u64;
         let partial = (self.tail % SECTOR as u64) as usize;
-        let sector_at = at - partial;
         self.last = [0; SECTOR];
-        if partial > 0 {
-            self.last[..partial].copy_from_slice(&buf[sector_at..at]);
-        }
+        self.last[..partial].copy_from_slice(&buf[at - partial..at]);
         Ok(ops)
     }
 
@@ -464,6 +505,11 @@ impl<B: Blocks> Volume<B> {
         Ok(new)
     }
 
+    /// How the log ended when the volume was mounted.
+    pub fn log_end(&self) -> LogEnd {
+        self.log_end
+    }
+
     pub fn area_bytes(&self) -> u64 {
         self.area_sectors * SECTOR as u64
     }
@@ -563,6 +609,108 @@ mod tests {
         assert_eq!(m, Mounted::Log(all));
     }
 
+    /// The area offset of the byte at `at` of the volume's active area
+    /// (the disk's bytes), for tests that damage a record.
+    fn area_byte(v: &Volume<MemDisk>, at: u64) -> usize {
+        (v.area_start(v.area) * SECTOR as u64 + at) as usize
+    }
+
+    #[test]
+    fn a_log_ending_just_before_a_read_boundary_mounts() {
+        // A record whose end is 8 bytes before the first 64 KiB read
+        // boundary: less than a header is left, so the reader drops what
+        // it used and reads on, finding the end of the log there. The
+        // tail is then in the middle of a sector the reader no longer
+        // holds from its start.
+        let (mut v, _) = Volume::mount(disk(4000)).unwrap();
+        // 52 bytes of header and fields, then the data: 65528 in all.
+        let first = write_op(1, CHUNK - 8 - 52);
+        v.append(core::slice::from_ref(&first)).unwrap();
+        assert_eq!(v.used(), CHUNK as u64 - 8);
+        let (mut v, m) = remount(v);
+        assert_eq!(m, Mounted::Log(vec![first.clone()]));
+        assert_eq!(v.used(), CHUNK as u64 - 8);
+        // Appending after it continues the log (the partial sector kept).
+        v.append(&[write_op(2, 100)]).unwrap();
+        let (_, m) = remount(v);
+        assert_eq!(m, Mounted::Log(vec![first, write_op(2, 100)]));
+    }
+
+    #[test]
+    fn a_record_torn_across_a_read_boundary_ends_the_log_there() {
+        // The second record starts before 64 KiB and ends after it; its
+        // bytes past the boundary never reached the disk (a power cut).
+        let (mut v, _) = Volume::mount(disk(4000)).unwrap();
+        let first = write_op(1, 60_000);
+        v.append(core::slice::from_ref(&first)).unwrap();
+        let tail = v.used();
+        v.append(&[write_op(2, 20_000)]).unwrap();
+        let at = area_byte(&v, CHUNK as u64);
+        let mut d = v.into_device();
+        d.data[at..at + 10_000].fill(0);
+        let (mut v, m) = Volume::mount(d).unwrap();
+        assert_eq!(m, Mounted::Log(vec![first.clone()]));
+        assert_eq!(v.used(), tail);
+        assert_eq!(v.log_end(), LogEnd::Damaged { at: tail });
+        // The next append takes the torn record's place.
+        v.append(&[write_op(3, 10)]).unwrap();
+        let (v, m) = remount(v);
+        assert_eq!(m, Mounted::Log(vec![first, write_op(3, 10)]));
+        assert_eq!(v.log_end(), LogEnd::Clean);
+    }
+
+    #[test]
+    fn a_damaged_header_whose_length_runs_past_the_area_ends_the_log() {
+        let (mut v, _) = Volume::mount(disk(4000)).unwrap();
+        let first = write_op(1, 100);
+        v.append(core::slice::from_ref(&first)).unwrap();
+        let tail = v.used();
+        v.append(&[write_op(2, 100)]).unwrap();
+        // The second record's length now reaches past the area's end.
+        let at = area_byte(&v, tail) + 4;
+        let mut d = v.into_device();
+        d.data[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (v, m) = Volume::mount(d).unwrap();
+        assert_eq!(m, Mounted::Log(vec![first]));
+        assert_eq!(v.used(), tail);
+        assert_eq!(v.log_end(), LogEnd::Damaged { at: tail });
+    }
+
+    #[test]
+    fn records_larger_than_a_read_are_read_back_and_so_is_what_follows() {
+        // A path of 70,000 units (as deep trees reached by relative opens
+        // make): its Create and Rename records are over 128 KiB, a Write
+        // with 64 KiB of data too. All of them and the records after them
+        // come back.
+        let deep: Vec<u16> = core::iter::once(u16::from(b'\\'))
+            .chain((0..70_000).map(|i| u16::from(b'a' + (i % 26) as u8)))
+            .collect();
+        let mut other = deep.clone();
+        other.push(u16::from(b'2'));
+        let ops = vec![
+            Op::Create {
+                path: deep.clone(),
+                directory: false,
+                attributes: 0x20,
+                created: 1,
+                written: 2,
+                mode: None,
+                case_sensitive: false,
+            },
+            Op::Write { path: deep.clone(), offset: 0, data: vec![7; 64 * 1024], written: 3 },
+            Op::Rename { from: deep, to: other },
+            write_op(5, 10),
+        ];
+        let (mut v, _) = Volume::mount(disk(20_000)).unwrap(); // areas of 1 MiB
+        v.reserve().unwrap();
+        v.append(&ops).unwrap();
+        v.append(&[write_op(6, 10)]).unwrap();
+        let (_, m) = remount(v);
+        let mut all = ops;
+        all.push(write_op(6, 10));
+        assert_eq!(m, Mounted::Log(all));
+    }
+
     #[test]
     fn a_fresh_disk_is_formatted_and_records_survive_remounts() {
         let (mut v, m) = Volume::mount(disk(200)).unwrap();
@@ -655,6 +803,7 @@ mod tests {
             last: [0; SECTOR],
             floor: Floor::default(),
             scratch: Vec::new(),
+            log_end: LogEnd::Clean,
         };
         let sb = old.superblock();
         old.dev.write(0, &sb).unwrap();

@@ -4187,6 +4187,13 @@ always on and cheap:
   2.1 s for an installed Office before its arena stopped scanning for
   free slots (ARCHITECTURE "Registry"), and the only thing that had
   reported it was a hang watchdog line under a busy host.
+- **Where a log stopped being replayed, and why**: `persist: the change
+  log ends at byte N of its area at a record that does not check out
+  ...` when C:'s log ends at a record of its own generation that fails
+  its checks (a torn last write, damage, a newer format's record, a
+  length past the area), rather than at zeros or an older log's bytes.
+  A replay count smaller than expected with this line names the offset
+  to read with `cargo xtask disk-files`.
 - **CPU count**: xtask compares the kernel's `smp: N CPUs online` with
   the vCPUs it asked for (2, or 1 for `onecpu_*`); a boot short of CPUs
   is booted once more (not with a disk), and a failure on one says first

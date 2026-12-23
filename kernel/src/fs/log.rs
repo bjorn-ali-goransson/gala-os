@@ -116,8 +116,8 @@ pub struct Run {
     pub count: u32,
 }
 
-/// The most runs one Clusters record carries (its payload stays well
-/// under MAX_PAYLOAD with the longest path).
+/// The most runs one Clusters record carries (64 KiB of runs, as a Write
+/// carries at most MAX_WRITE of data).
 pub const MAX_RUNS: usize = 4096;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"GLOG");
@@ -137,8 +137,6 @@ const NO_MODE: u32 = u32::MAX;
 /// Create's flag bit: a case-sensitive directory.
 const CASE_SENSITIVE: u32 = 1;
 pub const HEADER: usize = 24;
-/// The largest payload a record may have (a Write's data is split).
-pub const MAX_PAYLOAD: usize = 128 * 1024;
 /// How much data one Write record carries at most.
 pub const MAX_WRITE: usize = 64 * 1024;
 
@@ -354,6 +352,15 @@ impl Reader<'_> {
     }
 }
 
+/// Whether `bytes` start with a record header of log generation
+/// `generation` (whether or not the record checks out): a log that ends
+/// at one ended at a torn or damaged record, not at its end.
+pub fn of_generation(bytes: &[u8], generation: u64) -> bool {
+    bytes.len() >= 16
+        && bytes[0..4] == MAGIC.to_le_bytes()
+        && bytes[8..16] == generation.to_le_bytes()
+}
+
 /// Decodes the record at the start of `bytes` if it belongs to log
 /// generation `generation`.
 pub fn decode(bytes: &[u8], generation: u64) -> Decoded {
@@ -363,14 +370,14 @@ pub fn decode(bytes: &[u8], generation: u64) -> Decoded {
     let field =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     let len = field(4) as usize;
-    if field(0) != MAGIC
-        || u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([0; 8])) != generation
-        || len > MAX_PAYLOAD
-        || bytes[17] > VERSION
-    {
+    if !of_generation(bytes, generation) || bytes[17] > VERSION {
         return Decoded::End;
     }
-    let total = (HEADER + len).next_multiple_of(8);
+    // Any length: a record is as long as what it carries (a path has no
+    // bound), and the reader's bound is the area it is in.
+    let Some(total) = HEADER.checked_add(len).and_then(|n| n.checked_next_multiple_of(8)) else {
+        return Decoded::End;
+    };
     if bytes.len() < HEADER + len {
         return Decoded::Need(total);
     }
@@ -497,6 +504,25 @@ fn parse(kind: u8, version: u8, r: &mut Reader<'_>) -> Option<Result<Op, NoMemor
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn records_of_any_size_decode() {
+        // A Rename between two paths of 40,000 units: a payload over
+        // 128 KiB, which the reader once took for the log's end although
+        // the writer wrote it.
+        let long: Vec<u16> = (0..40_000).map(|i| u16::from(b'a' + (i % 26) as u8)).collect();
+        let op = Op::Rename { from: long.clone(), to: long };
+        let mut out = Vec::new();
+        op.encode(3, &mut out).unwrap();
+        assert!(out.len() > 128 * 1024);
+        assert_eq!(decode(&out[..100], 3), Decoded::Need(out.len()));
+        assert_eq!(decode(&out, 3), Decoded::Record(op, out.len()));
+        // A header that names a length no buffer can hold is not a record.
+        let mut huge = out[..HEADER].to_vec();
+        huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(decode(&huge, 3), Decoded::Need(_) | Decoded::End));
+        assert!(of_generation(&huge, 3) && !of_generation(&huge, 4));
+    }
 
     #[test]
     fn records_carry_their_format_version() {

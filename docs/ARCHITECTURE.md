@@ -15543,7 +15543,13 @@ carries their data (Write records).
   has none any more). Each
   record carries the log's generation, its format version and a CRC-32;
   the first record that does not check out, or is of a newer version,
-  ends the log.
+  ends the log. **A record is as long as what it carries**: paths have
+  no bound (RootDirectory-relative opens and Linux's `*at` calls build
+  trees of any depth), so the reader takes a record of any length that
+  fits in the log area, the one bound the writer also has (`append`
+  refuses what does not fit: a compaction). A reader bound below the
+  writer's ends the log at the first long record and loses everything
+  after it.
 - `RamFs` (`fs::ramfs`) records while `recording` is on: each mutator
   (create, write, set_size, set_basic, set_security, set_mode, symlink,
   set_reparse, delete_reparse, link, rename, unlink, and removal when the last handle of a
@@ -15572,7 +15578,15 @@ carries their data (Write records).
   partial last sector) and flushes. When the area is full, `compact`
   writes a snapshot with the next generation into the other area,
   flushes, and only then switches the superblock. **Invariant: a crash
-  leaves one of the two logs complete.** An empty or foreign disk is
+  leaves one of the two logs complete.** Mounting reads the area in
+  whole sectors from a sector boundary, dropping what it used only up
+  to the sector the next record starts in, so the last partial sector
+  (which the next append rewrites) is always in hand whatever offset the
+  log ends at. A log that ends at a record of its generation that does
+  not check out (a torn write, damage, a newer format's record, a
+  length past the area) is reported (`persist: the change log ends at
+  byte N of its area at a record that does not check out ...`); zeros or
+  another generation's bytes are a log's ordinary end. An empty or foreign disk is
   formatted when mounted.
 - `nt::persist`: `mount` (after the boot's files and profiles, before
   programs run) replays the log, turns recording on and starts the lazy

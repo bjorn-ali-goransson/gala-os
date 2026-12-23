@@ -30,7 +30,7 @@ use super::reglog::{self, RegOp};
 use super::status::NtStatus;
 use super::{file, platform, registry};
 use crate::fs::ramfs::{FsError, NodeId, ROOT, RamFs, Writeback};
-use crate::fs::volume::{Blocks, IoError, Mounted, Volume, VolumeError};
+use crate::fs::volume::{Blocks, IoError, LogEnd, Mounted, Volume, VolumeError};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
@@ -454,6 +454,15 @@ pub fn mount() {
                 volume.used() / 1024,
                 volume.area_bytes() / 1024
             );
+            if let LogEnd::Damaged { at } = volume.log_end() {
+                // Where and why the replay stopped: what follows is not
+                // replayed, and the next sync writes over it.
+                warn!(
+                    "persist: the change log ends at byte {at} of its area at a record that does \
+                     not check out (a torn last write, damage, or a newer format's record); \
+                     nothing after it is replayed"
+                );
+            }
         }
     }
     if let Some((first, count)) = volume.data_area() {
