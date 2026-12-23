@@ -378,7 +378,12 @@ impl Data {
     /// Sets the length; the clusters of pages that go are added to
     /// `freed`. A partial last page on the disk only must be in memory
     /// first (see `RamFs::set_size`).
-    fn set_len(&mut self, size: usize, freed: &mut Vec<u32>) -> Result<(), FsError> {
+    fn set_len(
+        &mut self,
+        size: usize,
+        freed: &mut Vec<u32>,
+        cut: impl FnMut(usize, Box<Page>),
+    ) -> Result<(), FsError> {
         let (pages, len, backing) = self.paged()?;
         pages.cover(size.div_ceil(PAGE))?;
         backing.touch();
@@ -389,7 +394,7 @@ impl Data {
             let keep = size.div_ceil(PAGE);
             // Out of memory for `freed`: a cluster stays used until the
             // next mount (`Clusters::leaked` counts such).
-            pages.truncate(keep, freed);
+            pages.truncate(keep, freed, cut);
             if !size.is_multiple_of(PAGE)
                 && let Some(last) = pages.get_mut(keep - 1)
             {
@@ -514,6 +519,11 @@ pub struct Node {
     /// Live views not in `views` (no memory to list one): every page
     /// stays while there are any.
     views_unlisted: u32,
+    /// Pages a shrink cut off while a live view could show them (a Linux
+    /// view reaches past the file's end): their frames stay until no view
+    /// shows them (`view_ended`), so a frame a process maps is never
+    /// freed under it.
+    cut_pages: Vec<(usize, Box<Page>)>,
     write_maps: u32,
     mapped_size: u64,
     /// Its security descriptor (self-relative; nt::security), if one was
@@ -945,6 +955,7 @@ impl RamFs {
             map_count: 0,
             views: Vec::new(),
             views_unlisted: 0,
+            cut_pages: Vec::new(),
             write_maps: 0,
             mapped_size: 0,
             security: None,
@@ -1279,6 +1290,7 @@ impl RamFs {
             map_count: 0,
             views: Vec::new(),
             views_unlisted: 0,
+            cut_pages: Vec::new(),
             write_maps: 0,
             mapped_size: 0,
             security: None,
@@ -2334,8 +2346,25 @@ impl RamFs {
         let cut = (size < contents.len() && !size.is_multiple_of(PAGE)).then_some(size / PAGE);
         let mut freed = Vec::new();
         let node = self.node_mut(id)?;
-        let Kind::File(contents) = &mut node.kind else { return Err(FsError::IsADirectory) };
-        contents.set_len(size, &mut freed)?;
+        let Node { kind, views, views_unlisted, cut_pages, .. } = node;
+        let Kind::File(contents) = kind else { return Err(FsError::IsADirectory) };
+        // A page cut off that a live view may show keeps its frame until
+        // the view ends; one with no memory to be kept is leaked rather
+        // than freed under a process that maps it.
+        contents.set_len(size, &mut freed, |i, page| {
+            if *views_unlisted == 0 && !views.iter().any(|&(a, b)| (a..b).contains(&i)) {
+                return;
+            }
+            if cut_pages.try_reserve(1).is_err() {
+                warn!(
+                    "ramfs: page {i} of node {id}, cut off under a view, is leaked (no memory to keep it)"
+                );
+                Box::leak(page);
+                return;
+            }
+            // (Reserved: cannot fail.)
+            let _ = cut_pages.try_push((i, page));
+        })?;
         // A page whose cluster holds bytes now past (or newly inside) the
         // end goes to the disk again, cleared.
         let redo = [tail, cut]
@@ -2501,6 +2530,11 @@ impl RamFs {
                     node.views.swap_remove(i);
                 }
                 None => node.views_unlisted = node.views_unlisted.saturating_sub(1),
+            }
+            // Pages a shrink cut off go once no view left shows them.
+            let Node { views, views_unlisted, cut_pages, .. } = node;
+            if *views_unlisted == 0 {
+                cut_pages.retain(|&(i, _)| views.iter().any(|&(a, b)| (a..b).contains(&i)));
             }
         }
         if writable {
@@ -4709,6 +4743,39 @@ mod tests {
         assert_eq!(f.set_size(id, 50, 6), Err(FsError::UserMapped));
         f.unmap(id, false);
         f.set_size(id, 50, 7).unwrap();
+    }
+
+    #[test]
+    fn a_page_cut_off_under_a_view_lives_until_the_view_ends() {
+        // A Linux view reaching past the end (mmap 8192 of a 4096-byte
+        // file), the file grown and its second page shown, then cut back
+        // above the size mapped: the page's frame stays where it was until
+        // the view is gone (a process still maps it).
+        let mut f = fs();
+        let id = f.create(ROOT, &w("cut"), false, 1).unwrap();
+        f.set_size(id, PAGE as u64, 1).unwrap();
+        f.map(id, PAGE as u64, true).unwrap();
+        f.view_started(id, 0..2 * PAGE as u64);
+        f.set_size(id, 2 * PAGE as u64, 2).unwrap();
+        let second = f.page_address(id, 1).unwrap();
+        f.write(id, PAGE as u64, b"second page", 3).unwrap();
+        f.set_size(id, PAGE as u64, 4).unwrap();
+        let node = f.node(id).unwrap();
+        assert_eq!(node.cut_pages.len(), 1, "the cut page is kept");
+        assert_eq!(node.cut_pages[0].0, 1);
+        let kept = &*node.cut_pages[0].1 as *const Page as usize;
+        assert_eq!(kept, second, "at the address the view maps");
+        // Grown again: a new page, zeros, not the one the view still has.
+        f.set_size(id, 2 * PAGE as u64, 5).unwrap();
+        let mut back = [1u8; 11];
+        f.read(id, PAGE as u64, &mut back).unwrap();
+        assert_eq!(back, [0; 11]);
+        f.view_ended(id, true, 0..2 * PAGE as u64);
+        assert!(f.node(id).unwrap().cut_pages.is_empty(), "freed once no view shows it");
+        f.unmap(id, true);
+        // A cut with no view keeps nothing.
+        f.set_size(id, 0, 6).unwrap();
+        assert!(f.node(id).unwrap().cut_pages.is_empty());
     }
 
     #[test]

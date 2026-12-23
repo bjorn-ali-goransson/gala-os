@@ -5044,8 +5044,20 @@ address-space teardown never free.
   `addr - hhdm`), and the section's frames are those pages, mapped
   borrowed into views. Views, other sections and NtReadFile/NtWriteFile
   therefore see the same bytes. The section keeps the file object open;
-  ramfs counts mappings and refuses to shrink a file below its mapped
-  size (STATUS_USER_MAPPED_FILE).
+  ramfs counts mappings and refuses to shrink a file below the largest
+  size a section mapped when it was made (STATUS_USER_MAPPED_FILE, as
+  Windows refuses it). A Linux view can reach past that size (mmap(2)
+  maps past the end, and a file grown since shows its new pages), so a
+  shrink that is allowed can cut pages a view maps. **Invariant: a file
+  page a live view may show is never freed**: `RamFs::set_size` moves
+  such cut pages to the node's `cut_pages` (leaks one it has no memory
+  to keep, with the warning `ramfs: page <i> of node <n>, cut off under
+  a view, is leaked`) and `view_ended` frees them once no view shows them. Limit:
+  until then the view keeps showing the old page past the end (Linux
+  raises SIGBUS there), and a page grown again is a new one the old
+  mapping does not show. Test: `lx_memfd` under `framecheck` (a 4096-byte
+  memfd mapped 8192, grown, written past the old end, cut back, grown
+  again: the frame is not freed under the mapping).
 - **Image sections** (SEC_IMAGE on a file handle with FILE_READ_DATA)
   keep an `ImageLayout`: the file laid out at its RVAs, with a
   Windows-style protection per page (writable sections are WRITECOPY).
@@ -24058,8 +24070,11 @@ The running parts (milestone 1; `lxrun=`):
 - **TODO** (ROADMAP LX, LD): randomization (the stack gap, AT_RANDOM's
   source, the bases); the program and its interpreter mapped as file
   views (shared text, as libraries are) instead of copied; rseq; the
-  shrinking of a mapped file (ramfs refuses it while
-  mapped, as NT's truncation is: EBUSY); `/proc/self/exe` is a node id
+  shrinking of a mapped file below the size it had at mmap (ramfs
+  refuses it, as NT's truncation is: EBUSY), and SIGBUS past a mapped
+  file's end (a shrink above that size is allowed, and the cut pages
+  stay mapped, shown as they were, until the view ends: "Sections");
+  `/proc/self/exe` is a node id
   (`LxProcess::exe`), not a held file, so a program deleted while it
   runs does not read as Linux's `<path> (deleted)`; the signal calls
   and deliveries listed as not yet above; vfork sharing its parent's

@@ -8,6 +8,13 @@
 //! given, with their sizes, and with `--out` copies them there, so a run
 //! that hung or was stopped still leaves its programs' logs to read.
 
+/// The kernel's `warn!` for the file system's code read here: to stderr.
+macro_rules! warn {
+    ($($t:tt)*) => {
+        eprintln!("disk-files: {}", format_args!($($t)*))
+    };
+}
+
 #[path = "../../kernel/src/fs/clusters.rs"]
 #[allow(dead_code)]
 pub mod clusters;

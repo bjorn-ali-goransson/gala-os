@@ -6718,7 +6718,12 @@ the next breakthroughs).
      at exec;
    - rseq (glibc registers one; ENOSYS, ledgered, until the scheduler
      keeps its cpu_id and aborts its critical sections), shrinking a
-     mapped file (ramfs refuses it while mapped: EBUSY, ledgered);
+     mapped file below its size at mmap (ramfs refuses it: EBUSY,
+     ledgered) and SIGBUS past a mapped file's end (a shrink above that
+     size keeps the cut pages, shown as they were, until the view ends:
+     ARCHITECTURE "Sections"; the next step is to unmap them from every
+     view, as image trimming's `unmap_everywhere` does, and fault them as
+     SIGBUS);
      sigaltstack (glibc 2.39 installs its SIGRT_1 handler with
      SA_ONSTACK, ledgered: without an alternate stack the current one is
      used, as on Linux, so it changes nothing until a program sets one);

@@ -18497,9 +18497,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // user/lx/memfd_test (LD step 2): memfd_create, mappings every
         // process shares, the seals; its transcript must be its
-        // expected.txt (real Linux's; `lx_expect::check_boot`).
+        // expected.txt (real Linux's; `lx_expect::check_boot`). With
+        // `framecheck`: a frame freed while a process maps it (the file
+        // cut back under a mapping that reaches past its end) panics.
         name: "lx_memfd",
-        cmdline: "qemu_exit lxrun=/lx/memfd_test lxargs=./memfd_test",
+        cmdline: "qemu_exit framecheck lxrun=/lx/memfd_test lxargs=./memfd_test",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["personality linux", "run: end /lx/memfd_test", BOOT_OK_MARKER],
     },
