@@ -272,11 +272,32 @@ fn narrow(wide: &[u16]) -> *mut u8 {
 /// ("Parsing C command-line arguments"): white space separates, double
 /// quotes group, 2n backslashes before a quote become n (and the quote
 /// toggles), 2n+1 become n and a literal quote; other backslashes are
-/// literal. Calls `f` with each argument.
+/// literal. Calls `f` with each argument, whole: an argument is never
+/// longer than the line it comes from, so one buffer of the line's
+/// length holds any of them (a command line may be 32767 characters,
+/// one argument most of it). Without the memory for that buffer nothing
+/// is split, and the ledger says so.
 pub(crate) fn split_args(line: &[u16], mut f: impl FnMut(&[u16])) {
     const BS: u16 = b'\\' as u16;
     const QUOTE: u16 = b'"' as u16;
-    let mut arg = [0u16; 1024];
+    let mut small = [0u16; 256];
+    let big = if line.len() > small.len() {
+        let p = malloc(size_of_val(line)).cast::<u16>();
+        if p.is_null() {
+            missing(b"msvcrt.dll!__getmainargs(no memory for an argument)", line.len() as u64);
+            return;
+        }
+        p
+    } else {
+        null_mut()
+    };
+    let arg: &mut [u16] = if big.is_null() {
+        &mut small
+    } else {
+        // SAFETY: a block of `line.len()` units, ours until it is freed
+        // below.
+        unsafe { core::slice::from_raw_parts_mut(big, line.len()) }
+    };
     let mut i = 0;
     while i < line.len() {
         while i < line.len() && (line[i] == b' ' as u16 || line[i] == b'\t' as u16) {
@@ -285,6 +306,8 @@ pub(crate) fn split_args(line: &[u16], mut f: impl FnMut(&[u16])) {
         if i == line.len() {
             break;
         }
+        // `n` <= `i` throughout: every unit stored was consumed from the
+        // line, so `arg[n]` is in bounds.
         let (mut n, mut quoted) = (0usize, false);
         while i < line.len() {
             let c = line[i];
@@ -300,16 +323,12 @@ pub(crate) fn split_args(line: &[u16], mut f: impl FnMut(&[u16])) {
                 let before_quote = i < line.len() && line[i] == QUOTE;
                 let keep = if before_quote { count / 2 } else { count };
                 for _ in 0..keep {
-                    if n < arg.len() {
-                        arg[n] = BS;
-                        n += 1;
-                    }
+                    arg[n] = BS;
+                    n += 1;
                 }
                 if before_quote && count % 2 == 1 {
-                    if n < arg.len() {
-                        arg[n] = QUOTE;
-                        n += 1;
-                    }
+                    arg[n] = QUOTE;
+                    n += 1;
                     i += 1;
                 }
                 continue;
@@ -317,10 +336,8 @@ pub(crate) fn split_args(line: &[u16], mut f: impl FnMut(&[u16])) {
             if c == QUOTE {
                 if quoted && i + 1 < line.len() && line[i + 1] == QUOTE {
                     // "" inside quotes: a literal quote.
-                    if n < arg.len() {
-                        arg[n] = QUOTE;
-                        n += 1;
-                    }
+                    arg[n] = QUOTE;
+                    n += 1;
                     i += 2;
                     continue;
                 }
@@ -328,13 +345,14 @@ pub(crate) fn split_args(line: &[u16], mut f: impl FnMut(&[u16])) {
                 i += 1;
                 continue;
             }
-            if n < arg.len() {
-                arg[n] = c;
-                n += 1;
-            }
+            arg[n] = c;
+            n += 1;
             i += 1;
         }
         f(&arg[..n]);
+    }
+    if !big.is_null() {
+        free(big.cast());
     }
 }
 
@@ -461,21 +479,34 @@ pub extern "C" fn _initterm(begin: *const usize, end: *const usize) {
     }
 }
 
-const MAX_EXIT_HANDLERS: usize = 64;
-static mut EXIT_HANDLERS: [usize; MAX_EXIT_HANDLERS] = [0; MAX_EXIT_HANDLERS];
+/// The process's exit functions (atexit, _onexit, the UCRT's
+/// _crt_atexit): a heap table that doubles when full, so the number
+/// registered is limited only by memory, as documented.
+static mut EXIT_HANDLERS: *mut usize = null_mut();
+static mut EXIT_CAPACITY: usize = 0;
 static mut EXIT_COUNT: usize = 0;
 static EXIT_LOCK: Lock = Lock::new();
 
-/// _onexit(f): registers `f` to run at exit; returns it (NULL if full).
+/// _onexit(f): registers `f` to run at exit; returns it (NULL, with a
+/// ledger row, when the table cannot grow).
 #[unsafe(no_mangle)]
 pub extern "C" fn _onexit(f: usize) -> usize {
     EXIT_LOCK.with(|| {
-        // SAFETY: the table and count, under EXIT_LOCK.
+        // SAFETY: the table, its capacity and count, under EXIT_LOCK; the
+        // table is a block of this runtime's heap of EXIT_CAPACITY slots.
         unsafe {
-            if EXIT_COUNT == MAX_EXIT_HANDLERS {
-                return 0;
+            if EXIT_COUNT == EXIT_CAPACITY {
+                let grown = (EXIT_CAPACITY * 2).max(32);
+                let p = crate::heap::realloc(EXIT_HANDLERS.cast(), grown * size_of::<usize>())
+                    .cast::<usize>();
+                if p.is_null() {
+                    missing(b"msvcrt.dll!atexit(no memory)", EXIT_COUNT as u64);
+                    return 0;
+                }
+                EXIT_HANDLERS = p;
+                EXIT_CAPACITY = grown;
             }
-            (*(&raw mut EXIT_HANDLERS))[EXIT_COUNT] = f;
+            *EXIT_HANDLERS.add(EXIT_COUNT) = f;
             EXIT_COUNT += 1;
         }
         f
@@ -497,7 +528,7 @@ fn run_exit_handlers() {
                     return 0;
                 }
                 EXIT_COUNT -= 1;
-                (*(&raw const EXIT_HANDLERS))[EXIT_COUNT]
+                *EXIT_HANDLERS.add(EXIT_COUNT)
             }
         });
         if f == 0 {

@@ -8326,6 +8326,17 @@ runtime of mingw-w64 programs.
   block (inheritable handles only, so a child never trusts a value it did
   not inherit) and DLL attach reads it; kernel32 passes it through
   GalaCreateProcess (flag 8).
+- **Arguments and exit functions**: `split_args` (`__getmainargs`,
+  `__wgetmainargs`, the UCRT's `_configure_*_argv`) builds each argument
+  in one buffer of the command line's length, so an argument is limited
+  only by the line (32767 characters); without the memory for it nothing
+  is split and the ledger has `msvcrt.dll!__getmainargs(no memory for an
+  argument)`. atexit, `_onexit` and the UCRT's `_crt_atexit` append to a
+  heap table that doubles from 32 entries (the number is limited only by
+  memory, as documented); a table that cannot grow fails the call (NULL,
+  -1) with the ledger row `msvcrt.dll!atexit(no memory)`. `ucrt_test`
+  and `wow64_ucrt_test` check both (a child started with a 3000-character
+  argument, 202 exit functions).
 - **Processes**: `_execl`/`_execv` start the program and end the caller
   with status 0, as msvcrt's exec does on Windows (no process
   replacement). `_beginthread` runs the routine through a trampoline
