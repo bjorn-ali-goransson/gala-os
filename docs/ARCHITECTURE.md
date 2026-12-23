@@ -5472,6 +5472,27 @@ the volume device `\Device\HarddiskVolume1`, linked as `\??\C:`; with
 `persist` its changes are kept on the disk ("Disk"). Both personalities
 share it (LX seam 4; the Linux side is `lx::file`, "The lx module"):
 
+- **A directory being deleted accepts no entries**: one whose delete is
+  pending (NT's disposition) or whose name is gone while it is open
+  (Linux's rmdir, a POSIX delete) takes no new file, directory, hard
+  link or rename target (`RamFs::accepts_entries`, checked in `make`,
+  `link`, `rename` and `rename_entry`, so every caller of either
+  personality gets it): STATUS_DELETE_PENDING for NT, as Windows
+  refuses a create in a delete-pending directory, and ENOENT for Linux,
+  as Linux refuses one in a removed directory. So such a directory is
+  empty when it goes, and **no node's parent is ever a freed id** (which
+  the next node made would take, giving orphans, wrong paths and parent
+  cycles). Its last close checks it again: one that is not empty keeps
+  its name, as a failed delete would. A node whose name is gone cannot
+  be renamed back into a directory (STATUS_OBJECT_NAME_NOT_FOUND, as
+  `link` refuses it; Windows' own status is not measured yet). The walks
+  up the parents (`path_of`, `relative_name`, rename's ancestor check)
+  stop with an error after as many steps as there are nodes, so a cycle
+  could never spin under the file system's lock. Tests: `dir_test` (a
+  delete-pending directory refuses a file and a subdirectory), `lx_fs`
+  (mkdirat and openat O_CREAT through the fd of an rmdir'ed directory:
+  ENOENT), host tests in `fs::ramfs`.
+
 - **Case sensitivity per directory**: names compare case-insensitively
   (NTFS collation, ASCII folding so far) unless the directory's
   `case_sensitive` flag is set, Windows' per-directory case sensitivity

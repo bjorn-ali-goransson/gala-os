@@ -1021,7 +1021,7 @@ impl RamFs {
         let mut chain: Vec<NodeId> = Vec::new();
         let mut at = parent;
         while at != dir {
-            if !tree || self.is_root(at) {
+            if !tree || self.is_root(at) || chain.len() > self.walk_bound() {
                 return None;
             }
             chain.try_push(at).ok()?;
@@ -1299,6 +1299,29 @@ impl RamFs {
         }
     }
 
+    /// Whether directory `dir` may take a new entry: not while its delete
+    /// is pending, nor once its name is gone (detached), as Windows
+    /// refuses a create in a delete-pending directory
+    /// (STATUS_DELETE_PENDING) and Linux one in a removed directory
+    /// (ENOENT): `FsError::DeletePending`, which is each of those. So a
+    /// directory being deleted is empty when it goes, and no node is ever
+    /// left with a parent that is gone (whose id a new node would take).
+    fn accepts_entries(&self, dir: NodeId) -> Result<(), FsError> {
+        let n = self.node(dir).ok_or(FsError::NotFound)?;
+        if n.delete_pending || n.detached {
+            return Err(FsError::DeletePending);
+        }
+        Ok(())
+    }
+
+    /// The most steps a walk up the parents takes: every node once. A walk
+    /// that takes more found a cycle (which the rules above keep from
+    /// being made) and stops with an error instead of spinning under the
+    /// file system's lock.
+    fn walk_bound(&self) -> usize {
+        self.nodes.len() + 1
+    }
+
     /// Puts `node` in a free slot of the table; its id.
     fn slot(&mut self, node: Node) -> Result<NodeId, FsError> {
         Ok(match self.nodes.iter().position(Option::is_none) {
@@ -1325,6 +1348,7 @@ impl RamFs {
         if self.find(parent, name)?.is_some() {
             return Err(FsError::Exists);
         }
+        self.accepts_entries(parent)?;
         let mut owned_name = Vec::new();
         owned_name.try_extend_from_slice(name).map_err(|_| FsError::NoMemory)?;
         let directory = matches!(kind, Kind::Directory(_));
@@ -1454,7 +1478,13 @@ impl RamFs {
                 return;
             }
             if node.detached {
-                // Its name went at the unlink (and was recorded then).
+                // Its name went at the unlink (and was recorded then). A
+                // detached directory takes no entries (`accepts_entries`),
+                // so it is empty; were it not, it stays (its children's
+                // parent must never be a freed id that a new node takes).
+                if self.children(id).is_ok_and(|c| !c.is_empty()) {
+                    return;
+                }
                 if let Some(node) = self.nodes[id].take() {
                     self.release(&node);
                 }
@@ -1463,6 +1493,15 @@ impl RamFs {
             self.remove_pending_links(id);
             let Ok(node) = self.node_mut(id) else { return };
             if node.delete_pending {
+                // A directory is removed only empty: a delete-pending one
+                // takes no entries, and one that has them all the same
+                // keeps its name, as a delete that failed would.
+                if self.children(id).is_ok() && !self.is_empty_dir(id).unwrap_or(false) {
+                    if let Ok(node) = self.node_mut(id) {
+                        node.delete_pending = false;
+                    }
+                    return;
+                }
                 self.record_removal(id);
                 self.remove(id);
             }
@@ -1529,6 +1568,9 @@ impl RamFs {
         let mut chain = Vec::new();
         let mut at = id;
         while !self.is_root(at) {
+            if chain.len() > self.walk_bound() {
+                return Err(FsError::PathNotFound);
+            }
             chain.try_push(at).map_err(|_| FsError::NoMemory)?;
             at = self.node(at).ok_or(FsError::NotFound)?.parent;
         }
@@ -1584,14 +1626,23 @@ impl RamFs {
             return Err(FsError::AccessDenied);
         }
         self.same_volume(id, parent)?;
+        // A node whose name is gone (a POSIX delete while open) is in no
+        // directory to move from, as `link` refuses it a new name.
+        if self.node(id).ok_or(FsError::NotFound)?.detached {
+            return Err(FsError::NotFound);
+        }
+        self.accepts_entries(parent)?;
         // A directory cannot move below itself.
         let mut up = parent;
-        loop {
+        for steps in 0.. {
             if up == id {
                 return Err(FsError::AccessDenied);
             }
             if self.is_root(up) {
                 break;
+            }
+            if steps > self.walk_bound() {
+                return Err(FsError::PathNotFound);
             }
             up = self.node(up).ok_or(FsError::PathNotFound)?.parent;
         }
@@ -1672,6 +1723,7 @@ impl RamFs {
         };
         self.children(parent)?;
         self.same_volume(id, parent)?;
+        self.accepts_entries(parent)?;
         if let Some(t) = self.find(parent, name)?
             && t != id
         {
@@ -1778,6 +1830,7 @@ impl RamFs {
         if self.find(parent, name)?.is_some() {
             return Err(FsError::Exists);
         }
+        self.accepts_entries(parent)?;
         let owned = copy(name).ok_or(FsError::NoMemory)?;
         let paths = if self.recording && self.logged(parent) {
             Some((self.path_of(id), self.entry_path(parent, name)))
@@ -4414,6 +4467,74 @@ mod tests {
         f.close(id, RW, NONE);
         assert_eq!(f.find(dir, &w("x")), Ok(None));
         f.set_delete_pending(dir, true).unwrap();
+    }
+
+    #[test]
+    fn a_directory_being_deleted_takes_no_new_entries() {
+        let mut f = fs();
+        let elsewhere = f.create(ROOT, &w("e"), true, 1).unwrap();
+        let file = f.create(elsewhere, &w("f"), false, 1).unwrap();
+        // Delete pending (NT's disposition), still open.
+        let dir = f.create(ROOT, &w("d"), true, 1).unwrap();
+        f.open(dir, R, SHARE_R).unwrap();
+        f.set_delete_pending(dir, true).unwrap();
+        assert_eq!(f.create(dir, &w("x"), false, 1), Err(FsError::DeletePending));
+        assert_eq!(f.create(dir, &w("y"), true, 1), Err(FsError::DeletePending));
+        assert_eq!(f.link(file, dir, &w("l")), Err(FsError::DeletePending));
+        assert_eq!(f.rename(file, dir, &w("m"), false), Err(FsError::DeletePending));
+        assert_eq!(
+            f.rename_entry(elsewhere, &w("f"), dir, &w("n"), false),
+            Err(FsError::DeletePending)
+        );
+        // The delete withdrawn: it takes entries again.
+        f.set_delete_pending(dir, false).unwrap();
+        let x = f.create(dir, &w("x"), false, 1).unwrap();
+        f.unlink(dir, &w("x")).unwrap();
+        assert!(f.node(x).is_none());
+        f.set_delete_pending(dir, true).unwrap();
+        f.close(dir, R, SHARE_R);
+        assert_eq!(f.find(ROOT, &w("d")), Ok(None));
+        // Unlinked while open (Linux's rmdir, a POSIX delete): the same,
+        // and it goes at its last close without leaving anything behind.
+        let gone = f.create(ROOT, &w("g"), true, 1).unwrap();
+        f.open(gone, R, SHARE_R).unwrap();
+        f.unlink(ROOT, &w("g")).unwrap();
+        assert_eq!(f.create(gone, &w("x"), false, 1), Err(FsError::DeletePending));
+        assert_eq!(f.rename(file, gone, &w("m"), false), Err(FsError::DeletePending));
+        f.close(gone, R, SHARE_R);
+        assert!(f.node(gone).is_none());
+        // Nothing points at a freed directory: every node's parent is a
+        // node.
+        for n in f.nodes.iter().flatten() {
+            assert!(f.node(n.parent).is_some());
+        }
+    }
+
+    #[test]
+    fn a_file_whose_name_is_gone_cannot_be_renamed_back_in() {
+        let mut f = fs();
+        let id = f.create(ROOT, &w("a"), false, 1).unwrap();
+        f.open(id, RW, NONE).unwrap();
+        f.unlink(ROOT, &w("a")).unwrap();
+        assert_eq!(f.rename(id, ROOT, &w("b"), false), Err(FsError::NotFound));
+        assert_eq!(f.find(ROOT, &w("b")), Ok(None));
+        f.close(id, RW, NONE);
+        assert!(f.node(id).is_none());
+    }
+
+    #[test]
+    fn walks_up_a_parent_cycle_end() {
+        // A cycle the rules no longer let anything make (a directory
+        // freed under its children, its id taken by one of them): the
+        // walks stop with an error rather than spin.
+        let mut f = fs();
+        let d = f.create(ROOT, &w("d"), true, 1).unwrap();
+        let e = f.create(d, &w("e"), true, 1).unwrap();
+        f.node_mut(d).unwrap().parent = e;
+        let file = f.create(ROOT, &w("f"), false, 1).unwrap();
+        assert_eq!(f.rename(file, e, &w("g"), false), Err(FsError::PathNotFound));
+        assert_eq!(f.path_of(e), Err(FsError::PathNotFound));
+        assert_eq!(f.relative_name(ROOT, e, &w("x"), true), None);
     }
 
     impl Share {

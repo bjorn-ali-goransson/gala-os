@@ -227,6 +227,11 @@ getdents64(d) now: [. dir] [.. dir]
 getdents64(.): [. dir] [.. dir] [b reg] [cd dir] [d dir] [dangling lnk] [f reg] [f2 reg] [long lnk] [loop1 lnk] [loop2 lnk] [missing reg] [moved reg] [new reg]
   every d_reclen 8-aligned = yes
   every d_reclen = align8(19 + name + NUL) = yes
+-- a removed directory takes no entries
+rmdir(gone) while open = 0
+mkdirat(gone's fd, x) = -2 (ENOENT)
+openat(gone's fd, f, O_CREAT) = -2 (ENOENT)
+stat(gone) = -2 (ENOENT)
 -- layouts
 sizeof(struct stat) = 144
 offsetof(stat, st_dev) = 0
