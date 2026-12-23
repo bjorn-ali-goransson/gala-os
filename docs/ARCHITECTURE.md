@@ -15838,7 +15838,16 @@ rather than a format of their own.
   SetSecurity, RenameKey (the old full name and the new component);
   keyed by the full name `\REGISTRY\...`, CRC-checked like
   `fs::log`) are appended to `C:\Windows\System32\config\gala.reglog`,
-  which the change log of C: keeps.
+  which the change log of C: keeps. **A record is as long as what it
+  carries**: NtSetValueKey takes values up to 16 MiB (Windows' limit is
+  "available memory", "Registry element size limits"), and the reader
+  takes a record of any length the file holds, so the writer and the
+  reader have one bound. When the file ends at a record that does not
+  check out (a torn write, damage), the mount cuts the file back to the
+  records before it and says so (`persist: the registry's log ends at
+  byte N of M at a record that does not check out; the rest is cut
+  off`): later changes are appended after the last good record, never
+  behind a bad one that would hide them from every later replay.
 - The `Registry` records like the ramfs (boot keys, dirty keys,
   tombstones of deleted boot keys, `apply`, `snapshot`). Volatile keys
   are never recorded, so they are gone after a restart, as on Windows.
@@ -15885,8 +15894,10 @@ rather than a format of their own.
   after `registry.seed` and the boot's `registry` modules. Replayed
   value changes keep the key's last-write time.
 - Tests: `persist_test`'s registry part (HKCU values of three types, a
+  3 MiB value set before the rest, a
   subkey, a deleted value and key, a volatile key, a renamed key with
-  its value and subkey) and host tests of the records, replay and
+  its value and subkey) and host tests (a 3 MiB value and the changes
+  after it; a torn record and a length past the file's end) of the records, replay and
   snapshot (a renamed boot key and a renamed new key).
 
 ## Windows on the screen

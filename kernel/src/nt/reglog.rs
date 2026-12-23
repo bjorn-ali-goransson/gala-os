@@ -7,7 +7,10 @@
 //! A record: magic `GREG`, payload length (u32), kind (u8, 3 reserved
 //! bytes), CRC-32 of the header (CRC field zero) and payload, then the
 //! payload, padded to 8 bytes; a record that does not check out ends the
-//! log. Names are u32 length + UTF-16 units; data u32 length + bytes.
+//! log (mounting cuts the file back to the records before it, so later
+//! changes are not appended behind it). Records have no length bound
+//! but the file's: a value is as large as NtSetValueKey took it. Names
+//! are u32 length + UTF-16 units; data u32 length + bytes.
 
 use crate::fs::log::crc32;
 use crate::mm::heap::TryVec;
@@ -51,8 +54,6 @@ pub enum RegOp {
 
 const MAGIC: u32 = u32::from_le_bytes(*b"GREG");
 const HEADER: usize = 16;
-/// Values hold at most about a megabyte on Windows; records a bit more.
-const MAX_PAYLOAD: usize = 2 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoMemory;
@@ -161,8 +162,14 @@ impl Reader<'_> {
     }
 }
 
-/// Decodes all of `bytes` up to the first record that does not check out.
-pub fn decode_all(bytes: &[u8]) -> Result<Vec<RegOp>, NoMemory> {
+/// Decodes all of `bytes` up to the first record that does not check out:
+/// the records, and how many bytes they took (less than `bytes.len()`
+/// when the log ends at a record that does not check out: a torn last
+/// write or damage). A record may be of any length the file holds: the
+/// writer takes values of any size NtSetValueKey does, so a reader bound
+/// below it would end the log at the first large value and lose every
+/// change after it.
+pub fn decode_all(bytes: &[u8]) -> Result<(Vec<RegOp>, usize), NoMemory> {
     let mut ops = Vec::new();
     let mut at = 0;
     while let Some(rest) = bytes.get(at..) {
@@ -171,21 +178,22 @@ pub fn decode_all(bytes: &[u8]) -> Result<Vec<RegOp>, NoMemory> {
         }
         let field = |i: usize| u32::from_le_bytes([rest[i], rest[i + 1], rest[i + 2], rest[i + 3]]);
         let len = field(4) as usize;
-        if field(0) != MAGIC || len > MAX_PAYLOAD || rest.len() < HEADER + len {
+        let Some(end) = HEADER.checked_add(len).filter(|&end| end <= rest.len()) else { break };
+        if field(0) != MAGIC {
             break;
         }
         let mut header = [0u8; HEADER];
         header.copy_from_slice(&rest[..HEADER]);
         header[12..16].fill(0);
-        if crc32(crc32(0, &header), &rest[HEADER..HEADER + len]) != field(12) {
+        if crc32(crc32(0, &header), &rest[HEADER..end]) != field(12) {
             break;
         }
-        let mut r = Reader { b: &rest[HEADER..HEADER + len], at: 0 };
+        let mut r = Reader { b: &rest[HEADER..end], at: 0 };
         let Some(op) = parse(rest[8], &mut r) else { break };
         ops.try_push(op?).map_err(|_| NoMemory)?;
-        at += (HEADER + len).next_multiple_of(8);
+        at += end.next_multiple_of(8);
     }
-    Ok(ops)
+    Ok((ops, at.min(bytes.len())))
 }
 
 fn parse(kind: u8, r: &mut Reader<'_>) -> Option<Result<RegOp, NoMemory>> {
@@ -240,6 +248,28 @@ mod tests {
     }
 
     #[test]
+    fn a_value_of_any_size_round_trips_and_so_do_later_changes() {
+        // NtSetValueKey takes values up to 16 MiB (registry_calls'
+        // MAX_VALUE_DATA); a 3 MiB one and the changes after it come back.
+        let key = w("\\REGISTRY\\USER\\x");
+        let ops = vec![
+            RegOp::SetValue {
+                key: key.clone(),
+                name: w("big"),
+                kind: 3,
+                data: (0..3 << 20).map(|i| (i % 251) as u8).collect(),
+            },
+            RegOp::SetValue { key: key.clone(), name: w("after"), kind: 4, data: vec![7, 0, 0, 0] },
+            RegOp::DeleteValue { key, name: w("gone") },
+        ];
+        let mut bytes = Vec::new();
+        for op in &ops {
+            op.encode(&mut bytes).unwrap();
+        }
+        assert_eq!(decode_all(&bytes).unwrap(), (ops, bytes.len()));
+    }
+
+    #[test]
     fn registry_records_round_trip_and_end_at_damage() {
         let ops = vec![
             RegOp::CreateKey {
@@ -263,11 +293,22 @@ mod tests {
         for op in &ops {
             op.encode(&mut bytes).unwrap();
         }
-        assert_eq!(decode_all(&bytes).unwrap(), ops);
-        // A torn last record is dropped, nothing before it.
+        assert_eq!(decode_all(&bytes).unwrap(), (ops.clone(), bytes.len()));
+        // A torn last record is dropped, nothing before it; what was read
+        // ends where it starts.
+        let mut last = Vec::new();
+        ops[5].encode(&mut last).unwrap();
         let cut = bytes.len() - 10; // past the padding, into the payload
-        assert_eq!(decode_all(&bytes[..cut]).unwrap(), ops[..5]);
+        assert_eq!(
+            decode_all(&bytes[..cut]).unwrap(),
+            (ops[..5].to_vec(), bytes.len() - last.len())
+        );
+        // A length past the file's end, too.
+        let mut long = bytes.clone();
+        let at = bytes.len() - last.len() + 4;
+        long[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(decode_all(&long).unwrap(), (ops[..5].to_vec(), bytes.len() - last.len()));
         bytes[HEADER + 1] ^= 1;
-        assert_eq!(decode_all(&bytes).unwrap(), vec![]);
+        assert_eq!(decode_all(&bytes).unwrap(), (vec![], 0));
     }
 }

@@ -613,13 +613,30 @@ fn mount_registry() {
         b.truncate(n);
         Ok(b)
     });
-    let ops = match bytes.map(|b| reglog::decode_all(&b)) {
-        Ok(Ok(ops)) => ops,
+    let (ops, used, len) = match bytes.map(|b| (reglog::decode_all(&b), b.len())) {
+        Ok((Ok((ops, used)), len)) => (ops, used, len),
         _ => {
             warn!("persist: cannot read the registry's log; registry changes are not kept");
             return;
         }
     };
+    if used < len {
+        // A record that does not check out (a torn last write, damage):
+        // the file is cut back to the records before it, or every later
+        // change would be appended behind it and never replayed.
+        let cut = file::with_pages(|fs| {
+            let id = reglog_node(fs, false)?.ok_or(FsError::NotFound)?;
+            fs.set_size(id, used as u64, platform::system_time())
+        });
+        warn!(
+            "persist: the registry's log ends at byte {used} of {len} at a record that does not \
+             check out; {}",
+            match cut {
+                Ok(_) => "the rest is cut off",
+                Err(_) => "the rest cannot be cut off (later changes may not be replayed)",
+            }
+        );
+    }
     let began = platform::monotonic_ns();
     let result = registry::with(|r| {
         let mut skipped = 0;

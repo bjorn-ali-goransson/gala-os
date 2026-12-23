@@ -22,7 +22,10 @@
 //!   are gone (ERROR_FILE_NOT_FOUND), and so is a volatile subkey
 //!   (REG_OPTION_VOLATILE: volatile keys do not survive a restart); a
 //!   subkey renamed (RegRenameKey) is there under its new name with its
-//!   value and its own subkey, and not under the old one.
+//!   value and its own subkey, and not under the old one; a 3 MiB
+//!   REG_BINARY value, set before all of them (Windows takes values of any
+//!   size memory allows, "Registry element size limits"), is there whole,
+//!   and so is every change made after it.
 //!
 //! Prints `persist_test: first boot` the first time, then `persist_test:
 //! ok` or exits with the number of the failing check.
@@ -212,6 +215,15 @@ const NAME: [u8; 10] = [b'g', 0, b'a', 0, b'l', 0, b'a', 0, 0, 0];
 const BLOB: [u8; 5] = [1, 2, 3, 0xfe, 0xff];
 
 const BIG: usize = 200_000;
+/// The large registry value's size: over what one record of the
+/// registry's log once read back (2 MiB).
+const LARGE: usize = 3 << 20;
+/// The large value's data, and the buffer it is read back into.
+static mut LARGE_DATA: [u8; LARGE] = [0; LARGE];
+
+fn large_byte(i: usize) -> u8 {
+    (i * 7 % 251) as u8
+}
 const TEXT: &[u8] = b"hello from the first boot\r\n";
 /// A fixed last-write time and an earlier last-access time (FILETIMEs).
 const WRITTEN: u64 = 0x01d9_1234_5678_9abc;
@@ -613,6 +625,12 @@ fn registry_first(c: &mut Checks) -> Result<(), u32> {
     let key = reg_create(HKEY_CURRENT_USER, "Software\\GalaPersist", 0);
     c.ok(key.is_ok(), key.err().unwrap_or(0).into())?;
     let key = key.unwrap_or(core::ptr::null_mut());
+    // SAFETY: the program's one thread is the only user of the buffer.
+    let large = unsafe { &mut *core::ptr::addr_of_mut!(LARGE_DATA) };
+    for (i, b) in large.iter_mut().enumerate() {
+        *b = large_byte(i);
+    }
+    c.eq(reg_set(key, "Large", REG_BINARY, large).into(), 0)?;
     c.eq(reg_set(key, "Name", REG_SZ, &NAME).into(), 0)?;
     c.eq(reg_set(key, "Count", REG_DWORD, &42u32.to_le_bytes()).into(), 0)?;
     c.eq(reg_set(key, "Blob", REG_BINARY, &BLOB).into(), 0)?;
@@ -679,6 +697,21 @@ fn registry_second(c: &mut Checks) -> Result<(), u32> {
             &mut key,
         );
         c.eq(e.into(), 0)?;
+        let large = &mut *core::ptr::addr_of_mut!(LARGE_DATA);
+        let (mut kind, mut len) = (0u32, LARGE as u32);
+        let e = RegQueryValueExW(
+            key,
+            w("Large").p(),
+            core::ptr::null_mut(),
+            &mut kind,
+            large.as_mut_ptr(),
+            &mut len,
+        );
+        c.eq(e.into(), 0)?;
+        c.eq(kind.into(), REG_BINARY.into())?;
+        c.eq(len.into(), LARGE as u64)?;
+        let wrong = large.iter().enumerate().position(|(i, &b)| b != large_byte(i));
+        c.eq(wrong.map_or(u64::MAX, |i| i as u64), u64::MAX)?;
         reg_check(c, key, "Name", REG_SZ, &NAME)?;
         reg_check(c, key, "Count", REG_DWORD, &42u32.to_le_bytes())?;
         reg_check(c, key, "Blob", REG_BINARY, &BLOB)?;
