@@ -10752,6 +10752,22 @@ Each entry: what, why it matters, the structural fix, the owning item.
 
 ### Stopgaps (to replace)
 
+- **No page file on aarch64** (`mm::paging::WRITES_TRACKED`,
+  `nt::pagefile::create`): the page out keeps a page that was written
+  after its copy only by the page tables' dirty bit (ARCHITECTURE "The
+  page file", its invariant), and the aarch64 kernel's is a software
+  bit nothing sets on a write (FEAT_HAFDBS is off, and clean pages are
+  not mapped read-only to catch a first write). A page file there would
+  lose such writes, so the aarch64 kernel makes none (`pagefile: none
+  on this architecture ...`, `arm_pagefile_off`): its commit limit is
+  memory, and a machine short of memory fails commits instead of
+  paging. Structural fix: dirty tracking on aarch64, either hardware
+  (FEAT_HAFDBS: TCR_EL1.HD with DBM set in writable leaves, a clean page
+  being read-only until the processor marks it) or software (clean
+  pages read-only, the first write's permission fault setting DIRTY),
+  then the page file's aging made safe there and `WRITES_TRACKED` gone.
+  Item AR.
+
 - **USB serial adapters are polled** (nt::serial, `Usb` transport):
   the xHCI driver has no interrupter, so the `serial` kernel thread
   takes an open adapter's completed bulk transfers off the

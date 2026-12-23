@@ -7656,6 +7656,7 @@ const AARCH64_SCENARIOS: &[&str] = &[
     "arm_net_echo",
     "arm_persist",
     "arm_persist_newer",
+    "arm_pagefile_off",
     "arm_clock",
     "arm_smp_missed",
     "arm_watchdog",
@@ -9788,6 +9789,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "persist: C: is not kept this boot: the disk's gala volume is refused: it is of \
              layout version 4, newer than this kernel's 3",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // The aarch64 kernel has no page file (ROADMAP "Known issues and
+        // stopgaps": its page tables keep no dirty bit, which the page
+        // out relies on), on a disk where x86-64's would make one: the
+        // commit limit is memory.
+        name: "arm_pagefile_off",
+        cmdline: "qemu_exit persist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: formatted the disk",
+            "pagefile: none on this architecture (its page tables keep no dirty bit",
             "gala: boot ok",
         ],
     },
@@ -29107,6 +29122,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         setup: |_| {},
         check: |_| Ok(()),
         earlier_boots: &[&["persist: formatted the disk", "gala: boot ok"]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Room for a page file (a quarter of the data area: 64 MiB).
+        name: "arm_pagefile_off",
+        size: 256 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
         earlier_fail: false,
     },
     DiskScenario {

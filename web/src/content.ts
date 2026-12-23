@@ -412,6 +412,11 @@ export const focus: Focus[] = [
         detail: "checked against the PL031 RTC",
       },
       {
+        label: "The page file",
+        status: "planned",
+        detail: "none yet: its page tables do not record writes, which paging out needs",
+      },
+      {
         label: "User mode",
         status: "building",
         detail: "186 x64 test programs and 50 Linux ones pass as ARM64 builds",

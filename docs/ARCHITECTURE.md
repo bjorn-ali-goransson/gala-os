@@ -492,9 +492,11 @@ faults, its exit).
   Aff0 below 16 only; no `stop_others` (its one user, the hot swap, is
   x86-64's); in user mode the unwinder does not read SVE state or
   the trap-frame and x64-context codes (a frame that needs one ends the
-  walk, the ledger names the code); the page file's aging is not safe
-  here (it relies on hardware-set accessed and dirty bits: FEAT_HAFDBS
-  is not turned on); entered at EL2 with VHE the timer would
+  walk, the ledger names the code); no page file (the page out relies
+  on a dirty bit the processor sets, and FEAT_HAFDBS is not turned on:
+  `mm::paging::WRITES_TRACKED`, logged `pagefile: none on this
+  architecture ...`, `arm_pagefile_off`; ROADMAP "Known issues and
+  stopgaps"); entered at EL2 with VHE the timer would
   be EL2's (PPI 28).
 
 ## galavm: gala's own virtual machine program
@@ -4865,7 +4867,9 @@ so a machine commits more than its memory, as Windows does.
   hold leaves the dirty bit set: the processor's writes set it, and so
   do the kernel's writes into user memory, which go through the HHDM
   (`UserSpace::copy_in` sets it on every page it wrote), and
-  `update_flags_4k` keeps the accessed and dirty bits.
+  `update_flags_4k` keeps the accessed and dirty bits. Only where the
+  processor sets the dirty bit (`mm::paging::WRITES_TRACKED`: x86-64);
+  the aarch64 kernel has no page file.
 - **How it comes back** (`page_in`, from `vm::resolve_fault`):
   `resolve_once` finds the token under the locks before anything else
   (nothing may map over it: a zero page there would lose the data) and
