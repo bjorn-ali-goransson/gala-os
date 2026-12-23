@@ -7383,9 +7383,14 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
             } else {
                 None
             };
-            let flags = tri!(super::afd::get_events(&entry.object, event.as_ref()));
+            let (flags, failure) = tri!(super::afd::get_events(&entry.object, event.as_ref()));
+            // afd_get_events_params: the flags, then a status per event
+            // bit (AFD_POLL_CONNECT_ERR is bit 8).
             let mut out = [0u8; 56];
             out[0..4].copy_from_slice(&flags.to_le_bytes());
+            if let Some(status) = failure {
+                out[4 + 4 * 8..][..4].copy_from_slice(&status.0.to_le_bytes());
+            }
             if call.process.write(output, &out).is_err() {
                 return NtStatus::ACCESS_VIOLATION;
             }

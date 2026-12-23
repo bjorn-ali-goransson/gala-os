@@ -1658,6 +1658,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("hostnet", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
     ("chromium_host", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
     ("winsock_test", "ntdll.dll", "Windows/System32"),
+    ("tcptimeout_test", "ntdll.dll", "Windows/System32"),
+    ("tcptimeout_test", "kernel32.dll", "Windows/System32"),
+    ("tcptimeout_test", "ws2_32.dll", "Windows/System32"),
     ("winsock_test", "kernel32.dll", "Windows/System32"),
     ("winsock_test", "ws2_32.dll", "Windows/System32"),
     ("sshfwd_test", "ntdll.dll", "Windows/System32"),
@@ -4326,6 +4329,7 @@ const USER_PROGRAMS: &[&str] = &[
     "replay_test",
     "kernel32_env_test",
     "winsock_test",
+    "tcptimeout_test",
     "sshfwd_test",
     "hostnet_test",
     "ipv6_test",
@@ -7724,6 +7728,7 @@ const ARM64_TWINS: &[&str] = &[
     "smprace_test",
     "sshfwd_test",
     "winsock_test",
+    "tcptimeout_test",
     "ipv6_test",
     "hostnet",
     "bench",
@@ -9869,6 +9874,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=ipv6_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["ipv6_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // TCP connection attempts nobody answers give up as Windows'
+        // do, after 21 s, with WSAETIMEDOUT (select's except set and
+        // SO_ERROR, FD_CONNECT's error, a blocking connect); the 21 s
+        // passed with clock control. A card on QEMU's user network
+        // (CARD_SCENARIOS), whose silent addresses it connects to.
+        name: "tcptimeout_test",
+        cmdline: "qemu_exit clock=control run=tcptimeout_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: tcp connect from 10.0.2.15",
+            "to 10.0.2.79:9 gave up: no answer in 21 s",
+            "tcptimeout_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // A machine with no network adapter (QEMU's `-nic none`, gala-um,
@@ -20954,6 +20975,10 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("lx_usb_serial", "needs xHCI and QEMU's usb-serial"),
     ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
     ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
+    (
+        "tcptimeout_test",
+        "needs a network card on QEMU's user network, whose silent addresses it connects to; gala-um has no card",
+    ),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("console_attach", "needs a screen (the console windows are on the desktop)"),
@@ -28529,7 +28554,8 @@ const QMP_INPUT_SCENARIOS: &[&str] = &["touch", "usb_tablet"];
 /// 10.0.2.0/24, the kernel's static address's) and no client: the card
 /// is found and set up, nothing connects (`add_card`); `LINK_STEPS` may
 /// take its link down.
-const CARD_SCENARIOS: &[&str] = &["arm_boot", "static_link_test"];
+const CARD_SCENARIOS: &[&str] =
+    &["arm_boot", "static_link_test", "tcptimeout_test", "arm_tcptimeout_test"];
 
 /// A virtio-net card on QEMU's user network, nothing forwarded to it.
 fn add_card(cmd: &mut Command) {

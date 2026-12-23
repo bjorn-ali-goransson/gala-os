@@ -12636,9 +12636,57 @@ The kernel's socket API, independent of NT: `listen(local, backlog)`,
   listener's backlog fills, `tcp syn ignored` (with the client's
   address) for each SYN Ignore drops.
 - Port 0 gets an ephemeral port (49152-65535, as Windows).
-- Closing is graceful: the socket sends FIN and stays in the set until
-  it is closed or in TIME-WAIT, then it is removed and its buffers freed
-  (`reap` in the poll loop).
+- Closing is graceful: the socket sends FIN and stays in the set
+  (`lingering`, the stack's alone, its owner's quota charge given back)
+  until it is closed or in TIME-WAIT, then it is removed and its buffers
+  freed (`reap` in the poll loop); a closing connection whose peer never
+  finishes is reset at its give-up time (below).
+- **Give-up times** (`Stack::give_up`, at the start of every poll; the
+  net thread wakes for the next one, `next_give_up_ms`): whatever TCP
+  waits for from its peer is bounded, so a peer that stops answering
+  holds a socket, its backlog place and its share of the buffer budget
+  for a known time. Counted on the kernel's monotonic clock (clock
+  control moves them: tcptimeout_test), from the moment kept in the
+  socket's `Bill` (`since`):
+  - a **connection attempt** (SYN-SENT) with no answer fails after
+    `CONNECT_GIVE_UP_NS`, 21 s, Windows' default (TcpMaxConnectRetransmissions
+    2: the SYN at 0, 3 and 9 s, given up at 21 s), counted from the
+    connect, whether or not a SYN could leave (no ARP answer included):
+    the socket is reset and the attempt fails with `NetError::TimedOut`
+    (STATUS_IO_TIMEOUT, ws2_32's WSAETIMEDOUT: a blocking connect,
+    select's except set with SO_ERROR, FD_CONNECT's error; lx:
+    ETIMEDOUT). `tcptimeout_test`;
+  - a listener's **half-open connection** (SYN-RECEIVED) whose handshake
+    does not end within `HANDSHAKE_GIVE_UP_NS`, 21 s (Windows'
+    TcpMaxConnectResponseRetransmissions 2, the same schedule), counted
+    from the SYN it took, is reset and leaves the backlog, so SYNs that
+    are never followed up (a flood, or clients that lost their network)
+    fill a backlog for 21 s at most, not for good;
+  - an established connection whose peer sends nothing for
+    `DATA_GIVE_UP_NS`, 100 s (RFC 1122 4.2.3.5's R2 for data, at least
+    100 s), while sent data waits for its acknowledgement is reset; the
+    owner's send and recv then fail with TimedOut (WSAETIMEDOUT, as
+    Windows documents for a connection dropped because the peer failed
+    to respond). The silence is smoltcp's (`Socket::last_heard`, a gala
+    addition): a peer that answers, a zero window's probes included,
+    keeps the connection, and an idle connection with nothing owed is
+    never given up (no keep-alive yet);
+  - a connection its owner closed (FIN-WAIT-1, FIN-WAIT-2, CLOSING,
+    LAST-ACK) still finishing after `ORPHAN_LIFE_NS`, 120 s (Windows'
+    default TcpTimedWaitDelay, the longest it documents a closed
+    connection lingering), is reset and reaped, so a peer that ACKs the
+    FIN and never closes its side holds the socket's 128 KiB for two
+    minutes, not until reboot.
+  Each give-up is an `events=net` event (`tcp connect timed out`, `tcp
+  handshake given up`, `tcp connection timed out`, `tcp orphan reset`)
+  and a count in `tcp::GAVE_UP`, which the boot's end logs (`net: tcp
+  gave up on ...`, when any); a connect's also logs `net: tcp connect
+  from <a> to <b> gave up: no answer in 21 s`. Across a kernel handover
+  the times start again (a `Bill` is not carried).
+- A connect that fails before it starts (no route, no memory, an
+  address smoltcp refuses) leaves nothing behind: the binding it made
+  for an unbound socket is closed with it, so its ephemeral port is free
+  again (`a_failed_connect_leaves_no_binding`).
 - Buffers are 64 KiB each way unless the owner asks for more
   (`Owner::rx`/`tx`: SO_RCVBUF/SO_SNDBUF, at least 64 KiB, at most
   `MAX_BUFFER`, 4 MiB), owned by each socket (a listening socket's too:
@@ -12658,7 +12706,10 @@ The kernel's socket API, independent of NT: `listen(local, backlog)`,
   a short stream lost its bytes. They start at 0 for a connection
   adopted after a handover.
 - Errors: a connection attempt answered by RST is refused
-  (STATUS_CONNECTION_REFUSED), an established one reset by the peer is
+  (STATUS_CONNECTION_REFUSED), one nobody answered times out
+  (STATUS_IO_TIMEOUT; AFD gives the reason with AFD_POLL_CONNECT_ERR, in
+  the poll entry's status and in IOCTL_AFD_GET_EVENTS' status of that
+  bit), an established one reset by the peer is
   STATUS_CONNECTION_RESET. TODO: smoltcp ends a reset and a FIN both in
   CLOSED, so a receive on a reset connection reports end of stream.
 

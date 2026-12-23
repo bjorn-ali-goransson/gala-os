@@ -1495,6 +1495,15 @@ impl<'a> Socket<'a> {
         self.local_rx_dup_acks = 0;
         Ok(())
     }
+
+    /// gala: the moment smoltcp's own timeout counts from: when the
+    /// remote endpoint last sent a segment, or, for data queued on an
+    /// idle connection, when it was first sent (None until then). gala
+    /// gives up on a peer that stays silent while data waits for its
+    /// acknowledgement by it (`net::tcp`).
+    pub fn last_heard(&self) -> Option<Instant> {
+        self.remote_last_ts
+    }
     // gala: end
 
     fn set_state(&mut self, state: State) {

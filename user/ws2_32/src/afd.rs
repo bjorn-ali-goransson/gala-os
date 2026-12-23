@@ -66,6 +66,13 @@ pub fn get_poll(b: &[u8], i: usize) -> (usize, u32) {
     (L.get_ptr(b, at) as usize, u32::from_le_bytes([b[e], b[e + 1], b[e + 2], b[e + 3]]))
 }
 
+/// Poll entry `i`'s status (the NTSTATUS AFD gives with an error event:
+/// why a connection attempt failed with AFD_POLL_CONNECT_ERR).
+pub fn get_poll_status(b: &[u8], i: usize) -> u32 {
+    let at = poll_entry(i) + L.poll_status();
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
 /// The input of a poll of `n` entries.
 pub fn poll_len(n: usize) -> usize {
     poll_entry(n)

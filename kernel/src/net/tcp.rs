@@ -80,6 +80,44 @@ const INITIAL_SLOTS: usize = 16;
 /// is a socket of its own when it comes). 65535 is the top of Windows'
 /// SOMAXCONN_HINT range.
 pub const MAX_BACKLOG: usize = 65535;
+
+// Give-up times (ARCHITECTURE "Networking", "Give-up times"): what TCP
+// waits for from its peer is bounded, so a peer that stops answering
+// costs a socket for a known time, not for ever. Counted on the kernel's
+// monotonic clock (clock control moves it), checked each poll
+// (`Stack::give_up`).
+const SECOND_NS: u64 = 1_000_000_000;
+/// A connection attempt (SYN-SENT) with no answer fails after this:
+/// Windows' default, TcpMaxConnectRetransmissions 2, the SYN sent at 0,
+/// 3 and 9 s and the attempt given up at 21 s (connect: WSAETIMEDOUT;
+/// Linux: ETIMEDOUT).
+pub const CONNECT_GIVE_UP_NS: u64 = 21 * SECOND_NS;
+/// A connection a listener took a SYN for (SYN-RECEIVED) whose
+/// handshake does not end within this is dropped and its backlog place
+/// freed: Windows' TcpMaxConnectResponseRetransmissions 2, the same
+/// schedule as a connect's.
+pub const HANDSHAKE_GIVE_UP_NS: u64 = 21 * SECOND_NS;
+/// A connection whose peer sends nothing for this while sent data waits
+/// for its acknowledgement is reset (send and recv then fail with
+/// TimedOut: WSAETIMEDOUT): RFC 1122 4.2.3.5's R2 for data, at least
+/// 100 s. A peer that answers (a zero window's probes included) and an
+/// idle connection with nothing owed never time out.
+pub const DATA_GIVE_UP_NS: u64 = 100 * SECOND_NS;
+/// A connection its owner closed gets this long to finish closing
+/// (FIN-WAIT-1, FIN-WAIT-2, CLOSING, LAST-ACK, whatever its peer does),
+/// then it is reset and its buffers freed: Windows' default
+/// TcpTimedWaitDelay, the longest it documents a closed connection
+/// lingering. (smoltcp's own TIME-WAIT is 10 s, and a socket there is
+/// reaped at once: `reap`.)
+pub const ORPHAN_LIFE_NS: u64 = 120 * SECOND_NS;
+
+/// Connections given up since boot, by what they waited for (`log_stats`'
+/// "tcp gave up" line): connects, handshakes, data, orphans.
+pub(super) static GAVE_UP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const GAVE_UP_CONNECT: usize = 0;
+const GAVE_UP_HANDSHAKE: usize = 1;
+const GAVE_UP_DATA: usize = 2;
+const GAVE_UP_ORPHAN: usize = 3;
 const EPHEMERAL: core::ops::RangeInclusive<u16> = 49152..=65535;
 
 use super::{Ip, Scope};
@@ -105,6 +143,10 @@ pub enum NetError {
     NoSocket,
     /// A datagram larger than the interface carries.
     TooLarge,
+    /// The peer did not answer within its give-up time (a connection
+    /// attempt: CONNECT_GIVE_UP_NS; data: DATA_GIVE_UP_NS): the
+    /// connection was reset.
+    TimedOut,
 }
 
 /// An IPv4 or IPv6 address and port.
@@ -301,6 +343,13 @@ impl Owner {
 pub(super) struct Bill {
     bytes: u64,
     charge: Option<Held>,
+    /// When the wait its give-up time counts from began (monotonic ns):
+    /// the socket's making (a connect), the SYN a listener took (`tend`),
+    /// its owner's close (`close`).
+    since: u64,
+    /// The stack gave up on the peer and reset the connection (`give_up`):
+    /// the owner's calls fail with TimedOut, not Refused or Reset.
+    timed_out: bool,
 }
 
 /// What a listener does with a connection request (a SYN) that finds its
@@ -782,7 +831,7 @@ impl Stack {
                 Some(Held::try_new(purse, Pool::NonPaged, bytes).map_err(|_| NetError::OverQuota)?)
             }
         };
-        Ok(Bill { bytes, charge })
+        Ok(Bill { bytes, charge, since: time::monotonic_ns(), timed_out: false })
     }
 
     /// A TCP socket for `side` with `owner`'s buffers, and its bill
@@ -1082,6 +1131,10 @@ impl Stack {
             }
             l.catchers[slot] = None;
             if state.is_some() && l.waiting() < l.backlog && l.opening.try_push(sock).is_ok() {
+                // Its handshake's give-up time counts from now.
+                if let Some(bill) = self.bill(sock) {
+                    bill.since = time::monotonic_ns();
+                }
                 continue;
             }
             // Over the backlog (WhenFull::Ignore, or two interfaces'
@@ -1154,6 +1207,168 @@ impl Stack {
         }
     }
 
+    /// Gives up on peers that stopped answering (the give-up times above):
+    /// a listener's half-open connections past HANDSHAKE_GIVE_UP_NS are
+    /// reset and leave its backlog; a connection attempt past
+    /// CONNECT_GIVE_UP_NS and a connection whose sent data has waited
+    /// DATA_GIVE_UP_NS on a silent peer are reset and fail their owner's
+    /// calls with TimedOut; a closed connection still finishing after
+    /// ORPHAN_LIFE_NS is reset (and reaped by `reap`). Each leaves an
+    /// `events=net` event and counts in `GAVE_UP`; a connect's also a log
+    /// line. `now`: monotonic ns.
+    fn give_up(&mut self, now: u64) {
+        let past = |since: u64, limit: u64| now.saturating_sub(since) >= limit;
+        let heard = |t: &tcp::Socket<'static>| t.last_heard().map(ns_of);
+        for i in 0..self.entries.len() {
+            let Some(entry) = self.entries[i].as_mut() else { continue };
+            let id = SocketId { index: i as u32, generation: entry.generation };
+            let local = entry.local;
+            match &mut entry.kind {
+                Kind::Listener(l) => {
+                    let mut opening = core::mem::take(&mut l.opening);
+                    let mut n = 0;
+                    while n < opening.len() {
+                        let sock = opening[n];
+                        let since = self.bill(sock).map_or(now, |b| b.since);
+                        let Some(t) = self.tcp(sock) else {
+                            n += 1;
+                            continue;
+                        };
+                        if t.state() != State::SynReceived || !past(since, HANDSHAKE_GIVE_UP_NS) {
+                            n += 1;
+                            continue;
+                        }
+                        let remote = t.remote_endpoint().map(Addr::from_endpoint);
+                        // Reset; it lingers until the RST is out (`reap`).
+                        t.abort();
+                        opening.remove(n);
+                        self.orphan(sock, now);
+                        GAVE_UP[GAVE_UP_HANDSHAKE].fetch_add(1, Ordering::Relaxed);
+                        net_event("tcp handshake given up", id, local, remote);
+                    }
+                    if let Some(Some(Entry { kind: Kind::Listener(l), .. })) =
+                        self.entries.get_mut(i)
+                    {
+                        l.opening = opening;
+                    }
+                }
+                Kind::Conn { sock, connected } => {
+                    let (sock, connected) = (*sock, *connected);
+                    let since = self.bill(sock).map_or(now, |b| b.since);
+                    let Some(t) = self.tcp(sock) else { continue };
+                    let (what, slot) = match t.state() {
+                        State::SynSent | State::SynReceived
+                            if !connected && past(since, CONNECT_GIVE_UP_NS) =>
+                        {
+                            ("tcp connect timed out", GAVE_UP_CONNECT)
+                        }
+                        State::Established | State::CloseWait
+                            if t.send_queue() > 0
+                                && heard(t).is_some_and(|h| past(h, DATA_GIVE_UP_NS)) =>
+                        {
+                            ("tcp connection timed out", GAVE_UP_DATA)
+                        }
+                        _ => continue,
+                    };
+                    let remote = t.remote_endpoint().map(Addr::from_endpoint);
+                    t.abort();
+                    if let Some(bill) = self.bill(sock) {
+                        bill.timed_out = true;
+                    }
+                    GAVE_UP[slot].fetch_add(1, Ordering::Relaxed);
+                    net_event(what, id, local, remote);
+                    if slot == GAVE_UP_CONNECT {
+                        let remote = remote.unwrap_or_default();
+                        log!(
+                            info,
+                            "net: tcp connect from {}:{} to {}:{} gave up: no answer in {} s",
+                            local.ip,
+                            local.port,
+                            remote.ip,
+                            remote.port,
+                            CONNECT_GIVE_UP_NS / SECOND_NS
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        for n in 0..self.lingering.len() {
+            let sock = self.lingering[n];
+            let since = self.bill(sock).map_or(now, |b| b.since);
+            let Some(t) = self.tcp(sock) else { continue };
+            if matches!(t.state(), State::Closed | State::TimeWait) || !past(since, ORPHAN_LIFE_NS)
+            {
+                continue;
+            }
+            let local = t.local_endpoint().map(Addr::from_endpoint).unwrap_or_default();
+            let remote = t.remote_endpoint().map(Addr::from_endpoint);
+            t.abort();
+            GAVE_UP[GAVE_UP_ORPHAN].fetch_add(1, Ordering::Relaxed);
+            // No id: its owner closed it.
+            crate::events::emit(
+                crate::events::Category::Net,
+                "tcp orphan reset",
+                format_args!(r#""local":{local},"remote":{}"#, remote.unwrap_or_default()),
+            );
+        }
+    }
+
+    /// The earliest give-up time still ahead (`give_up`), as a delay from
+    /// `now` in ms: the net thread must look then even if smoltcp has
+    /// nothing to do (a connect whose SYN cannot leave, an orphan in
+    /// FIN-WAIT-2). Data waiting on a silent peer needs nothing here:
+    /// smoltcp retransmits it, and its timer brings the polls.
+    fn next_give_up_ms(&mut self, now: u64) -> Option<u64> {
+        let mut next: Option<u64> = None;
+        let mut consider = |s: &mut Stack, sock: Sock, wanted: &[State], limit: u64| {
+            let waiting = s.tcp(sock).is_some_and(|t| wanted.contains(&t.state()));
+            if let Some(bill) = s.bill(sock).filter(|b| waiting && !b.timed_out) {
+                let deadline = bill.since.saturating_add(limit);
+                next = Some(next.map_or(deadline, |n| n.min(deadline)));
+            }
+        };
+        for i in 0..self.entries.len() {
+            match &self.entries[i] {
+                Some(Entry { kind: Kind::Listener(l), .. }) => {
+                    for n in 0..l.opening.len() {
+                        let Some(Some(Entry { kind: Kind::Listener(l), .. })) = self.entries.get(i)
+                        else {
+                            break;
+                        };
+                        let Some(&sock) = l.opening.get(n) else { break };
+                        consider(self, sock, &[State::SynReceived], HANDSHAKE_GIVE_UP_NS);
+                    }
+                }
+                Some(Entry { kind: Kind::Conn { sock, connected: false }, .. }) => {
+                    let sock = *sock;
+                    consider(self, sock, &[State::SynSent, State::SynReceived], CONNECT_GIVE_UP_NS);
+                }
+                _ => {}
+            }
+        }
+        for n in 0..self.lingering.len() {
+            let sock = self.lingering[n];
+            let closing = [State::FinWait1, State::FinWait2, State::Closing, State::LastAck];
+            consider(self, sock, &closing, ORPHAN_LIFE_NS);
+        }
+        next.map(|n| n.saturating_sub(now).div_ceil(1_000_000))
+    }
+
+    /// `sock` is the stack's alone from now on (its owner closed it, or
+    /// it was a listener's): it lingers until it has finished closing,
+    /// for ORPHAN_LIFE_NS at most (`give_up`, `reap`).
+    fn orphan(&mut self, sock: Sock, now: u64) {
+        if self.lingering.try_push(sock).is_err() {
+            self.remove(sock);
+        } else {
+            self.unbill(sock);
+            if let Some(bill) = self.bill(sock) {
+                bill.since = now;
+            }
+        }
+    }
+
     /// Removes lingering sockets that have finished closing.
     fn reap(&mut self) {
         let mut i = 0;
@@ -1218,6 +1433,9 @@ impl Stack {
     /// Polls every interface; returns the tokens of changed entries.
     fn poll(&mut self, changed: &mut Vec<u64>) {
         POLLS.fetch_add(1, Ordering::Relaxed);
+        // Peers given up on first, so that the resets go out below (and
+        // `reap` then frees what is done).
+        self.give_up(time::monotonic_ns());
         // Loopback traffic answers itself: poll until quiet (bounded).
         for _ in 0..64 {
             let mut busy = self.poll_side(Side::Lo);
@@ -1664,9 +1882,13 @@ impl Stack {
         let lo = self.lo.iface.poll_delay(now, &self.lo.sockets);
         // The cards have no interrupts: poll them every millisecond.
         let cards = self.any_card().then(|| smoltcp::time::Duration::from_millis(1));
-        match (lo, cards) {
+        let smoltcp = match (lo, cards) {
             (Some(a), Some(b)) => Some(a.min(b).total_millis()),
             (a, b) => a.or(b).map(|d| d.total_millis()),
+        };
+        match (smoltcp, self.next_give_up_ms(time::monotonic_ns())) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 }
@@ -2195,12 +2417,12 @@ pub fn connect(
     owner: impl Into<Owner>,
 ) -> Result<SocketId, NetError> {
     let owner = owner.into();
-    let id = match id {
-        Some(id) => id,
+    let (id, implicit) = match id {
+        Some(id) => (id, false),
         // The unspecified address of the remote's family.
-        None => bind(Addr { ip: remote.ip.unspecified_like(), port: 0 }, owner.clone())?,
+        None => (bind(Addr { ip: remote.ip.unspecified_like(), port: 0 }, owner.clone())?, true),
     };
-    with_stack(|s| {
+    let r = with_stack(|s| {
         let bound = s.entry(id)?.local.ip;
         let side = s.side_from(bound, remote.ip)?;
         let card_ip = s.card_at(side).and_then(|c| c.ip);
@@ -2232,7 +2454,13 @@ pub fn connect(
         entry.kind = Kind::Conn { sock, connected: false };
         net_event("tcp connect", id, local, Some(remote));
         Ok(id)
-    })
+    });
+    // A binding made here for the attempt goes with it: the caller has no
+    // id to close (its port would stay taken until reboot).
+    if r.is_err() && implicit {
+        close(id, true);
+    }
+    r
 }
 
 /// Whether a connection attempt finished: Ok once established,
@@ -2248,6 +2476,7 @@ pub fn connected(id: SocketId) -> Result<(), NetError> {
         let state = s.tcp(sock).ok_or(NetError::NoSocket)?.state();
         match state {
             State::SynSent | State::SynReceived => Err(NetError::WouldBlock),
+            State::Closed if s.bill(sock).is_some_and(|b| b.timed_out) => Err(NetError::TimedOut),
             State::Closed => Err(NetError::Refused),
             _ => {
                 if let Kind::Conn { connected, .. } = &mut s.entry(id)?.kind {
@@ -2273,6 +2502,9 @@ fn conn<R>(
         // the next poll must report the socket whatever it finds.
         entry.last = STALE;
         let mut bytes = entry.bytes;
+        if s.bill(sock).is_some_and(|b| b.timed_out) {
+            return Err(NetError::TimedOut);
+        }
         let socket = s.tcp(sock).ok_or(NetError::NoSocket)?;
         if !connected && matches!(socket.state(), State::SynSent | State::SynReceived) {
             return Err(NetError::NotConnected);
@@ -2386,11 +2618,7 @@ pub fn close(id: SocketId, abort: bool) {
             if let Some(t) = s.tcp(sock) {
                 if abort { t.abort() } else { t.close() }
             }
-            if s.lingering.try_push(sock).is_err() {
-                s.remove(sock);
-            } else {
-                s.unbill(sock);
-            }
+            s.orphan(sock, time::monotonic_ns());
         };
         match entry.kind {
             Kind::Bound => {}
@@ -2429,6 +2657,9 @@ pub struct Readiness {
     pub connected: bool,
     /// A connection attempt failed.
     pub refused: bool,
+    /// The stack gave up on the peer (`NetError::TimedOut`): a connection
+    /// attempt that failed so, or a connection reset so.
+    pub timed_out: bool,
     /// Bytes buffered to receive (a connection), connections waiting to
     /// be accepted (a listener): Linux's epoll tells new arrivals by them
     /// (EPOLLET, `lx::socket::arrivals`).
@@ -2446,6 +2677,7 @@ pub fn readiness(id: SocketId) -> Result<Readiness, NetError> {
                 ..Readiness::default()
             },
             Kind::Conn { sock, connected } => {
+                let timed_out = s.bill(sock).is_some_and(|b| b.timed_out);
                 let t = s.tcp(sock).ok_or(NetError::NoSocket)?;
                 let state = t.state();
                 let opening = matches!(state, State::SynSent | State::SynReceived);
@@ -2457,6 +2689,7 @@ pub fn readiness(id: SocketId) -> Result<Readiness, NetError> {
                     acceptable: false,
                     connected: !opening && !refused,
                     refused,
+                    timed_out,
                     queued: t.recv_queue(),
                 }
             }
@@ -3532,6 +3765,172 @@ mod tests {
         for _ in 0..n {
             poll();
         }
+    }
+
+    /// The stack's give-up check as if the clock read `at` (ns).
+    fn give_up_at(at: u64) {
+        with_stack_quiet(|s| {
+            s.give_up(at);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Loopback loses every packet from now on (`lose`), or not.
+    fn lose(on: bool) {
+        with_stack_quiet(|s| {
+            s.lo.dev.lose = on;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A listener's half-open connections and listening sockets.
+    fn half_open(listener: SocketId) -> (usize, usize) {
+        with_stack_quiet(|s| match &s.entry(listener)?.kind {
+            Kind::Listener(l) => Ok((l.opening.len(), l.catchers.iter().flatten().count())),
+            _ => Err(NetError::InvalidState),
+        })
+        .unwrap()
+    }
+
+    /// A connection over loopback: (client, server).
+    fn established(addr: Addr) -> (SocketId, SocketId) {
+        let listener = bind(addr, 1).unwrap();
+        listen(listener, 4, WhenFull::Refuse).unwrap();
+        let client = connect(None, addr, 2).unwrap();
+        polls(4);
+        let (sequence, _) = pending(listener).unwrap();
+        let server = accept(listener, sequence, 3).unwrap();
+        close(listener, false);
+        polls(2);
+        assert_eq!(connected(client), Ok(()));
+        (client, server)
+    }
+
+    /// A listener's half-open connection (SYN-RECEIVED, its SYN-ACK
+    /// lost) is given up after HANDSHAKE_GIVE_UP_NS and its backlog
+    /// place freed: the listener takes connections again. The connection
+    /// attempt that made it fails with TimedOut after CONNECT_GIVE_UP_NS
+    /// (both 21 s, Windows'), and nothing is left for the net thread to
+    /// wake for.
+    #[test]
+    fn a_half_open_connection_is_given_up_and_the_backlog_recovers() {
+        let _turn = turn();
+        loopback_stack();
+        let addr = Addr::v4([127, 0, 0, 1], 4500);
+        let listener = bind(addr, 1).unwrap();
+        listen(listener, 1, WhenFull::Refuse).unwrap();
+        let client = connect(None, addr, 2).unwrap();
+        let t0 = time::monotonic_ns();
+        // The SYN reaches the listener; nothing gets through after it.
+        with_stack_quiet(|s| {
+            let now = now();
+            s.lo.egress(now);
+            while s.lo.ingress_one(now) {
+                s.tend_all();
+            }
+            s.lo.dev.lose = true;
+            Ok(())
+        })
+        .unwrap();
+        polls(2);
+        assert_eq!(half_open(listener), (1, 0), "the backlog is full: no listening socket");
+        assert_eq!(connected(client), Err(NetError::WouldBlock));
+        let wake = with_stack_quiet(|s| Ok(s.next_give_up_ms(t0))).unwrap();
+        assert!(wake.is_some_and(|ms| ms <= 21_000), "{wake:?}");
+        give_up_at(t0 + 20 * SECOND_NS);
+        assert_eq!(half_open(listener), (1, 0));
+        assert_eq!(connected(client), Err(NetError::WouldBlock));
+        give_up_at(t0 + 22 * SECOND_NS);
+        assert_eq!(connected(client), Err(NetError::TimedOut));
+        assert!(readiness(client).unwrap().timed_out);
+        lose(false);
+        polls(2);
+        assert_eq!(half_open(listener), (0, 1), "a listening socket again");
+        let wake = with_stack_quiet(|s| Ok(s.next_give_up_ms(t0 + 22 * SECOND_NS))).unwrap();
+        assert_eq!(wake, None);
+        let again = connect(None, addr, 3).unwrap();
+        polls(4);
+        assert_eq!(connected(again), Ok(()));
+        *STACK.lock() = None;
+    }
+
+    /// A connection whose peer stops answering while sent data waits is
+    /// reset after DATA_GIVE_UP_NS: send and recv fail with TimedOut. An
+    /// idle connection (nothing owed) is never given up.
+    #[test]
+    fn a_connection_whose_peer_goes_silent_times_out() {
+        let _turn = turn();
+        loopback_stack();
+        let (client, server) = established(Addr::v4([127, 0, 0, 1], 4501));
+        give_up_at(time::monotonic_ns() + 3600 * SECOND_NS);
+        let mut buf = [0u8; 8];
+        assert_eq!(recv(client, &mut buf), Err(NetError::WouldBlock), "idle, kept");
+        lose(true);
+        assert_eq!(send(client, b"lost").unwrap(), 4);
+        polls(1);
+        let t1 = time::monotonic_ns();
+        give_up_at(t1 + 99 * SECOND_NS);
+        assert_eq!(recv(client, &mut buf), Err(NetError::WouldBlock));
+        give_up_at(t1 + 101 * SECOND_NS);
+        assert_eq!(recv(client, &mut buf), Err(NetError::TimedOut));
+        assert_eq!(send(client, b"more"), Err(NetError::TimedOut));
+        assert!(readiness(client).unwrap().timed_out);
+        // The other end owes nothing: it stays.
+        assert_eq!(recv(server, &mut buf), Err(NetError::WouldBlock));
+        *STACK.lock() = None;
+    }
+
+    /// A connection its owner closed whose peer never closes its side
+    /// (FIN-WAIT-2 for ever) is reset after ORPHAN_LIFE_NS and its
+    /// buffers freed.
+    #[test]
+    fn an_orphan_is_reset_after_its_life() {
+        let _turn = turn();
+        loopback_stack();
+        let (_client, server) = established(Addr::v4([127, 0, 0, 1], 4502));
+        let bytes = with_stack_quiet(|s| Ok(s.bytes)).unwrap();
+        close(server, false);
+        polls(4);
+        let t1 = time::monotonic_ns();
+        let lingering = || {
+            with_stack_quiet(|s| {
+                let states: Vec<State> = s
+                    .lingering
+                    .clone()
+                    .into_iter()
+                    .filter_map(|sock| s.tcp(sock).map(|t| t.state()))
+                    .collect();
+                Ok(states)
+            })
+            .unwrap()
+        };
+        assert_eq!(lingering(), [State::FinWait2]);
+        give_up_at(t1 + 119 * SECOND_NS);
+        assert_eq!(lingering(), [State::FinWait2]);
+        give_up_at(t1 + 121 * SECOND_NS);
+        polls(1);
+        assert_eq!(lingering(), []);
+        assert!(with_stack_quiet(|s| Ok(s.bytes)).unwrap() < bytes, "its buffers are freed");
+        *STACK.lock() = None;
+    }
+
+    /// A connect that fails makes no lasting binding: the implicit bind
+    /// it made goes with it (its port is free again).
+    #[test]
+    fn a_failed_connect_leaves_no_binding() {
+        let _turn = turn();
+        loopback_stack();
+        let entries = || with_stack_quiet(|s| Ok(s.entries.iter().flatten().count())).unwrap();
+        let before = entries();
+        let far =
+            Addr { ip: Ip::V6([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), port: 80 };
+        for _ in 0..3 {
+            assert_eq!(connect(None, far, 4), Err(NetError::Unreachable));
+        }
+        assert_eq!(entries(), before);
+        *STACK.lock() = None;
     }
 
     fn recv_all(id: SocketId, want: usize) -> Vec<u8> {
