@@ -504,6 +504,7 @@ fn start(job: Job) {
         // started its threads, and how they shared gala's processors.
         report_ran();
         crate::info!("web: {}", threads::STARTS);
+        crate::info!("web: {}", threads::stacks_report());
         crate::info!("web: {}", super::cpus::report());
         crate::info!("web: {}", super::cpus::workers_report());
         js::run_done(status);

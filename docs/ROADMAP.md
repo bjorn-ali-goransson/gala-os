@@ -204,7 +204,7 @@ has a section under "Open items".
 | Virtual memory: VAD, demand-zero paging, allocate/free/protect/query, guard pages and stack growth, copy-on-write | `vm_test`, `guard_test`, `cow_test`, `vmcycle_test`, `commit_test` |
 | Objects, handles, names, symbolic links; pool and handle quotas | `object_test`, `symlink_test`, `quota_test` |
 | Waits, events, mutants, semaphores, keyed events, timers | `wait_test`, `sync_test`, `keyed_event_test`, `timer_test`, `smpsem_test`, `smprace_test` |
-| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadinfo_test`, `context_test`, `kuser_test`, `peb_test`, `startup_test` |
+| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadchurn_test`, `threadinfo_test`, `context_test`, `kuser_test`, `peb_test`, `startup_test` |
 | Sections, image sections, memory-mapped files | `section_test`, `image_test`, `filemap_test` |
 | Files, directories, async I/O, APCs, IOCP, file locks, change notification, reparse points and NT symbolic links | `file_test`, `dir_test`, `async_test`, `apc_test`, `ioapc_test`, `iocp_test`, `lock_test`, `dirchange_test`, `reparse_test` |
 | User-mode exceptions, SEH and unwinding, C++ exceptions, x87/SSE | `exception_test`, `seh_test`, `cxx_eh_test`, `cxx_throw`, `fpu_test`, `safepoint_test`; watchpoints in the debug registers, a program's own and the kernel's (`watch=`) `watch_test` |
@@ -7448,7 +7448,7 @@ Firefox and Safari are not supported for now.
       `--check` runs hello.exe there.
    11. Go.
 3. Done. gala's test programs headless in Node in CI, a third
-   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (113,
+   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (119,
    about a minute in all on 4 processors), run by `wasm-test` in CI's
    `wasm` job; a pool of started Workers (docs/GALA_WEB.md "Threads"),
    so a new thread starts in a millisecond or two instead of tens,

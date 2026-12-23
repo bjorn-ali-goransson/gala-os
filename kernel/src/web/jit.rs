@@ -217,10 +217,15 @@ const ARRIVING: usize = 0;
 const TAKEN: usize = 1;
 
 /// Every thread's mark (`x64wasm::shoot`): whether it is inside
-/// translated code, and of which space. A mark lives as long as its
-/// thread's storage (never freed, as its context block); 8 bytes of list
-/// per thread that ever ran translated code.
+/// translated code, and of which space. A mark is never freed
+/// (`shootdown` reads the list without the threads): an ended thread's
+/// goes to `SPARE_MARKS` for the next thread to take, so the list is as
+/// long as the most threads that ran translated code at once.
 static MARKS: Mutex<Vec<&'static Mark>> = Mutex::new(Vec::new());
+
+/// Marks of ended threads (outside translated code for good), listed in
+/// `MARKS` already, for new threads (`Thread::new`, `thread_ended`).
+static SPARE_MARKS: Mutex<Vec<&'static Mark>> = Mutex::new(Vec::new());
 
 /// The space whose generation word is at `gen_word` changed a mapping
 /// (`SoftSpace::changed`, under its lock, the generation moved): waits
@@ -641,6 +646,33 @@ std::thread_local! {
     static COMPILING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
+/// The calling thread ends (`threads::exit`, on its own stack): its
+/// context block, TLB and module lists are freed (its storage is freed
+/// after it, which runs no destructor) and its mark is left for the next
+/// thread. None of it is reached again: the thread runs no more
+/// translated code, and the module and its Workers hold no pointer to
+/// its context block between calls.
+pub fn thread_ended() {
+    let taken = THREAD.with(|t| t.try_borrow_mut().map(|mut t| t.take()));
+    let t = match taken {
+        Ok(Some(t)) => t,
+        Ok(None) => return,
+        Err(_) => {
+            // Ended from inside `run` (it holds the state): kept for good.
+            crate::warn!(
+                "x64wasm: thread {} ended inside translated code's run: its context block and \
+                 TLB are kept for good",
+                super::threads::current().as_usize()
+            );
+            return;
+        }
+    };
+    let mut spare = SPARE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    // No room to keep it spare: it stays listed, 8 bytes, outside
+    // translated code for good.
+    let _ = spare.try_push(t.mark);
+}
+
 /// `Thread::on` with one Worker per thread.
 const NOT_MULTIPLEXED: u32 = u32::MAX;
 
@@ -649,13 +681,18 @@ impl Thread {
         let ctx = crate::mm::heap::try_box(Ctx::default()).ok()?;
         let tlb = crate::mm::heap::try_box([0u8; ctx::TLB_BYTES]).ok()?;
         // Listed before it runs any: a thread `shootdown` cannot see
-        // runs no translated code.
-        let mark: &'static Mark =
-            alloc::boxed::Box::leak(crate::mm::heap::try_box(Mark::new()).ok()?);
-        {
-            let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
-            marks.try_push(mark).ok()?;
-        }
+        // runs no translated code. An ended thread's mark first (listed).
+        let spare = SPARE_MARKS.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mark: &'static Mark = match spare {
+            Some(mark) => mark,
+            None => {
+                let mark: &'static Mark =
+                    alloc::boxed::Box::leak(crate::mm::heap::try_box(Mark::new()).ok()?);
+                let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+                marks.try_push(mark).ok()?;
+                mark
+            }
+        };
         let mut t = Thread {
             ctx,
             tlb,

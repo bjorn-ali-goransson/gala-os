@@ -4156,6 +4156,7 @@ const USER_PROGRAMS: &[&str] = &[
     "wait_test",
     "object_test",
     "thread_test",
+    "threadchurn_test",
     "kuser_test",
     "section_test",
     "file_test",
@@ -7702,6 +7703,7 @@ const ARM64_TWINS: &[&str] = &[
     "import_answer_bytes",
     "import_threads",
     "thread_test",
+    "threadchurn_test",
     "sync_test",
     "wait_test",
     "exception_test",
@@ -17878,6 +17880,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=thread_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["thread_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Threads made and ended in a loop, many more than memory holds
+        // at once: what an ended thread kept (on the web platform its
+        // host stack) is given back.
+        name: "threadchurn_test",
+        cmdline: "qemu_exit run=threadchurn_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["threadchurn_test: ok, 1600 threads", "exited with status 0x00000000"],
     },
     Scenario {
         name: "object_test",

@@ -606,6 +606,19 @@ the desktop are the same code.
   a SharedArrayBuffer of their own) takes it at once, else the page's
   main thread makes a new one; a Worker whose thread ended goes back to
   the pool. Each start's latency is measured (`threads::STARTS`).
+  A thread's stack and storage are freed once it ended and no Worker
+  is on them any more (`threads::reclaim`, at the next `spawn` and at
+  each `web: thread stacks:` report): `exit` lists the ended thread,
+  and its launch block's `live` word says when its Worker left the
+  stack (a Worker of its own clears it after `gala_thread_exit`'s
+  exception unwound out of the module, worker.mjs asking for the
+  word's address with `gala_thread_live` before the start; a
+  processor's Worker clears it when the thread's stack ended).
+  Invariant: freeing a thread's storage runs no thread-local
+  destructor, so what a thread-local holds on the heap is freed by
+  `exit` on the thread itself first (`jit::thread_ended`: the
+  translator's context block and TLB; its mark goes to the next
+  thread). A thread's slot stays (thread ids are never reused).
   Invariant: a Worker runs no thread before it joined the shared
   memory (`joinMemory`: `memory.grow(0)` right after instantiating),
   as an engine may leave a new Worker's view of the memory's size (what
@@ -801,8 +814,7 @@ translator, 12 s interpreted: ROADMAP WA milestone 6); a
 console program started from the start menu (the Hello window tile)
 starts beside its console host, and while the host is slow its console
 window can show after the program's own and cover it (Windows makes the
-console before the program runs: ROADMAP WA); a thread's
-stack is never freed; a thread made while no pool Worker is idle (the
+console before the program runs: ROADMAP WA); a thread made while no pool Worker is idle (the
 boot's, a burst of more than the pool's 4) waits tens of milliseconds
 for a new Worker; a thread costs a Worker even while it waits (Workers
 as CPUs, below, is the plan that lifts it).
@@ -1533,8 +1545,13 @@ Limits:
   is dropped.
 - An access crossing a page is always interpreted (its MEM exit fills
   nothing).
-- A thread's context block and TLB (8 KiB) live as long as its
-  thread-local storage, which is never freed (as its stack).
+- A thread's context block and TLB (8 KiB) are freed when it ends
+  (`jit::thread_ended`, from `threads::exit`); its mark is never freed
+  (`shootdown` reads the list without the threads) but serves the next
+  thread, so the list is as long as the most threads that ran
+  translated code at once. A thread that ended inside the translator's
+  run (none does: a system call leaves it first) would keep them, with
+  a warn line.
 - Each Worker compiles its own copy of a module it runs; the function
   table never shrinks (slots of dropped modules are reused).
 - With `x64wasm_order=atomic`, a misaligned access is not ordered (as

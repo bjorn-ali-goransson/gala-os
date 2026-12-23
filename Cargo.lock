@@ -3212,6 +3212,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "threadchurn_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "threadinfo_test"
 version = "0.1.0"
 dependencies = [

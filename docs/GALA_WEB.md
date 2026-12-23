@@ -506,7 +506,10 @@ once (`gala_spawn` returns 1); when none is idle the Worker that asks
 posts to the page's main thread, which makes a new Worker (returns 2; a
 Worker's own Workers would end with it). Either sets `__stack_pointer`
 to the stack's top, calls `__wasm_init_tls` with the storage, then
-`gala_thread_start(id)`.
+`gala_thread_start(id)`. The thread's stack and storage go back to the
+heap once it ended and its Worker left them (the launch block's `live`
+word, which a Worker of one thread clears after its `gala_thread_exit`
+unwound: `gala_thread_live` gives its address).
 
 Every Worker joins the shared memory right after it instantiated the
 module, before it runs or waits for a thread (`joinMemory` in gala.mjs:
@@ -821,6 +824,13 @@ desktop through `desktop::inject` and bumps `read`.
   Workers ...`) at `run=`'s end, in the end-of-run report and in the
   state dump (`statedump: web: ...`). The page's `end` line counts its
   Workers: made, threads started on the pool's, idle, back to it.
+- Threads' stacks: `web: thread stacks: M made, F freed after their
+  threads ended, H held (K KiB with their storage), at most P at once,
+  W of ended threads waiting for their Worker to leave them` at
+  `run=`'s end, in the end-of-run report and in the state dump; `, L
+  kept for good` and a warn line `web: thread N (name) ended with no
+  memory to list its stack for freeing` when one could not be listed
+  (ARCHITECTURE "The web platform", threads).
 - **node-run's replies and its log are two pipes** (standard output and
   standard error), so a reply can reach a reader before the lines
   written ahead of it. A reply that promises lines in the log (`dump`,

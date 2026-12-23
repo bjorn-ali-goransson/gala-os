@@ -262,6 +262,7 @@ function run(init) {
     // Where the thread's start stands, for a trap before it ran (its
     // storage's address and size against the memory this Worker sees).
     let started = false;
+    let live = 0;
     try {
       if (boot) {
         // The module's own stack (the stack pointer's initial value) and a
@@ -281,10 +282,18 @@ function run(init) {
         }
         exports.__stack_pointer.value = stackTop;
         exports.__wasm_init_tls(tls);
+        // The word to clear once this Worker left the thread's stack
+        // (the kernel frees the stack then: threads.rs `reclaim`).
+        live = exports.gala_thread_live(id) >>> 0;
         started = true;
         exports.gala_thread_start(id);
       }
     } catch (e) {
+      if (e === EXIT && live) {
+        // Unwound out of the module: its stack and storage are the
+        // kernel's to free.
+        Atomics.store(i32(), live >>> 2, 0);
+      }
       if (e !== EXIT) {
         const message = e instanceof Error ? `${e.message}\n${e.stack ?? ''}` : String(e);
         writeLog(`web: thread ${id} (${name}) trapped: ${message}\n`);
