@@ -15,9 +15,28 @@ const IA32_EFER: u32 = 0xc000_0080;
 const EFER_SCE: u64 = 1 << 0;
 const IA32_STAR: u32 = 0xc000_0081;
 const IA32_LSTAR: u32 = 0xc000_0082;
+const IA32_CSTAR: u32 = 0xc000_0083;
 const IA32_FMASK: u32 = 0xc000_0084;
-/// RFLAGS bits cleared on SYSCALL: TF, IF, DF, AC.
-const FMASK: u64 = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 18);
+const IA32_SYSENTER_CS: u32 = 0x174;
+const IA32_SYSENTER_ESP: u32 = 0x175;
+const IA32_SYSENTER_EIP: u32 = 0x176;
+/// RFLAGS bits cleared on SYSCALL: TF, IF, DF, NT, AC. NT because user
+/// mode may set it (POPFQ at CPL 3) and SYSCALL would otherwise carry it
+/// into the kernel, where the next IRETQ -- an interrupt's return, the
+/// return through `enter_user_regs`, a switch to a thread preempted in
+/// one -- raises #GP with NT set (Intel SDM Vol. 2, IRET). Interrupt and
+/// trap gates clear NT themselves, so with it here no path into the
+/// kernel keeps it (ARCHITECTURE "Processor state from user mode").
+const FMASK: u64 = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 14) | (1 << 18);
+/// RFLAGS bits no return to user mode may carry, whatever the saved
+/// flags say: IOPL (12-13), VM (17), VIF (19) and VIP (20). User mode
+/// cannot set them; a SYSRET's r11 that had one would be a kernel bug,
+/// and this keeps it from becoming user I/O privilege.
+const NEVER_USER_FLAGS: u64 = (0b11 << 12) | (1 << 17) | (1 << 19) | (1 << 20);
+/// The error code the 32-bit SYSCALL entry gives the #UD it raises
+/// (`gala_syscall32_entry`), which `interrupts::dispatch` recognises: a
+/// real #UD has none, so its stub pushes 0.
+pub(super) const SYSCALL32_MARK: u64 = 0x5c32;
 
 global_asm!(
     r#"
@@ -66,14 +85,47 @@ gala_syscall_entry:
     swapgs
     pop rsp
     sysretq
+
+    // SYSCALL from 32-bit code (compatibility mode). On Intel it is #UD
+    // and never arrives; AMD's processors enter here, at IA32_CSTAR, with
+    // CS from STAR, the user's RSP and GS, rcx the 32-bit instruction
+    // after the SYSCALL and r11 the flags (AMD APM Vol. 3, SYSCALL), and
+    // interrupts off (FMASK). It is not a system call gala has: build the
+    // frame of the #UD an Intel processor raises at the instruction, on
+    // the kernel stack, and hand it to the interrupt path as from 32-bit
+    // user mode, so the thread gets STATUS_ILLEGAL_INSTRUCTION on both
+    // vendors (ARCHITECTURE "WOW64"). ecx and r11 are as SYSCALL left
+    // them: what they held before is gone.
+    .global gala_syscall32_entry
+gala_syscall32_entry:
+    swapgs
+    mov gs:[{user_rsp}], rsp
+    mov rsp, gs:[{kernel_rsp}]
+    push {user_ss}
+    push qword ptr gs:[{user_rsp}]
+    mov dword ptr [rsp + 4], 0
+    push r11
+    push {user32_cs}
+    push rcx
+    sub qword ptr [rsp], 2
+    mov dword ptr [rsp + 4], 0
+    push {mark}
+    push 6
+    // gala_isr_common swaps GS for a frame from user mode itself.
+    swapgs
+    jmp gala_isr_common
     "#,
     user_rsp = const USER_RSP_OFFSET,
     kernel_rsp = const KERNEL_RSP_OFFSET,
     dispatch = sym dispatch,
+    user_ss = const USER_SS as u64,
+    user32_cs = const USER32_CS as u64,
+    mark = const SYSCALL32_MARK,
 );
 
 unsafe extern "C" {
     fn gala_syscall_entry();
+    fn gala_syscall32_entry();
 }
 
 pub type Handler = fn(&mut SyscallFrame);
@@ -103,15 +155,26 @@ pub fn set_handler(personality: Personality, name: &'static str, handler: Handle
 /// (gdt.rs's tests check both vendors' rules).
 pub(super) const STAR: u64 = (USER32_CS as u64) << 48 | (KERNEL_CS as u64) << 32;
 
+///
+/// Every way into ring 0 an instruction gives user mode is set here, none
+/// left to the firmware: LSTAR (64-bit SYSCALL), CSTAR (32-bit SYSCALL,
+/// which AMD's processors take: `gala_syscall32_entry`) and the SYSENTER
+/// MSRs, whose CS of 0 makes SYSENTER #GP in user mode on Intel (it is #UD
+/// in long mode on AMD), so it is an exception of the program's and
+/// never an entry.
 pub fn init_cpu() {
     let star = STAR;
-    // SAFETY: architected MSRs. The entry point switches to the kernel
+    // SAFETY: architected MSRs. Both entry points switch to the kernel
     // stack set by `percpu::set_kernel_stack` before touching memory, and
-    // FMASK keeps interrupts off until it has.
+    // FMASK keeps interrupts off until they have.
     unsafe {
         cpu::wrmsr(IA32_STAR, star);
         cpu::wrmsr(IA32_LSTAR, gala_syscall_entry as *const () as u64);
+        cpu::wrmsr(IA32_CSTAR, gala_syscall32_entry as *const () as u64);
         cpu::wrmsr(IA32_FMASK, FMASK);
+        cpu::wrmsr(IA32_SYSENTER_CS, 0);
+        cpu::wrmsr(IA32_SYSENTER_ESP, 0);
+        cpu::wrmsr(IA32_SYSENTER_EIP, 0);
         cpu::wrmsr(IA32_EFER, cpu::rdmsr(IA32_EFER) | EFER_SCE);
     }
 }
@@ -136,14 +199,15 @@ extern "C" fn dispatch(frame: &mut SyscallFrame) {
     let mut regs = pending.unwrap_or_else(|| syscall_regs(frame));
     // A system call always returns to 64-bit code.
     let changed = run_user_return_hook(&mut regs, false);
-    if pending.is_some() || changed {
+    // SYSRET to a non-canonical rip would fault in ring 0 with the user's
+    // stack (Intel's SYSRET checks rcx after the switch): such a return
+    // goes through IRETQ, whose own check of the registers is
+    // `enter_user_regs`'.
+    if pending.is_some() || changed || frame.rip >= USER_END - 0x1000 {
         // Nothing on this stack needs dropping: the handler has returned.
         enter_user_regs(&regs);
     }
-    // SYSRET to a non-canonical rip would fault in ring 0; never allow it.
-    if frame.rip >= USER_END - 0x1000 {
-        panic!("syscall return to invalid rip {:#x}", frame.rip);
-    }
+    frame.rflags &= !NEVER_USER_FLAGS;
 }
 
 /// Runs the system call in `frame` as if the thread had just made it
@@ -204,10 +268,16 @@ pub fn enter_user(entry: u64, stack: u64, arg: u64) -> ! {
 
 /// Enters user mode with every general-purpose register from `regs`, using
 /// the GS base set by `percpu::set_user_gs_base`. Never returns.
+///
+/// A rip or rsp outside user space is not given to IRETQ (a non-canonical
+/// rip faults in ring 0, after the `swapgs`): the thread takes the fault
+/// the program's own jump there would have (`interrupts::refuse_return`),
+/// and goes on with whatever its personality made of it.
 pub fn enter_user_regs(regs: &UserRegs) -> ! {
-    assert!(regs.is_valid(), "user entry outside user space");
+    // A system call's or a new thread's return is to 64-bit code.
+    let mut r =
+        if regs.is_valid() { *regs } else { super::interrupts::refuse_return(regs, false).0 };
     assert!(percpu::kernel_stack() != 0, "no kernel stack for user entry");
-    let mut r = *regs;
     r.rflags = (r.rflags & USER_SETTABLE_FLAGS) | USER_RFLAGS;
     // SAFETY: as in `enter_user`; `r` lives on this stack, which stays
     // mapped until the `iretq` (the last instruction reading it).

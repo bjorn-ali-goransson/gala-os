@@ -195,6 +195,24 @@ Lines that tools and agents rely on:
   (`unimplemented system service 0x.. (dispatcher nt::syscalls,
   personality nt)`); a thread whose personality has no dispatcher logs
   `syscall: no dispatcher for personality ..`.
+- Processor state a program handed the kernel and the kernel refused
+  (ARCHITECTURE "Processor state from user mode"), a warning each:
+  `debug registers: <name> (pid P) thread T: refused DR7 bits .., DR6
+  bits .., and disarmed address registers 0b.... (outside user space,
+  or an I/O watch); DR7 is now ..` when a CONTEXT's debug registers
+  held what the processor does not take from a program (a watchpoint
+  that never fires because it was disarmed says so here);
+  `syscall32: thread T executed SYSCALL in 32-bit code at ..; the
+  processor entered through IA32_CSTAR, and the thread gets an invalid
+  opcode as on Intel` (AMD and TCG only: on Intel the processor raises
+  #UD itself and there is no line; the exception is the `exception`
+  event as any other); `user return refused: thread T would return to
+  rip .. rsp .. (aarch64: pc, sp), outside user space; it takes a page
+  fault (an abort) at .. instead` when a path handed the arch layer
+  registers outside user space. The last two stop after 16 lines, the
+  16th saying so. A Linux signal whose handler is outside user space
+  is `lx: pid P (thread T): cannot deliver signal N (NAME) to its
+  handler ..: the handler is outside user space`, then the SIGSEGV.
 - gala's File Explorer (`explorer.exe`, ARCHITECTURE "The file
   explorer"): `explorer: navigate <parsing name> (<n> items)`, `explorer:
   open <path>: started|no association (<code>)`, `explorer: copy|paste|

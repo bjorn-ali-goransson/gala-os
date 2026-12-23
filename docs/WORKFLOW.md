@@ -7025,6 +7025,20 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   the frame's CS 0x23: a trap frame redirected there gets CS 0x33 and
   SS 0x2b too (`process::deliver_to_user`), on the thread's 64-bit stack,
   not the 32-bit one.
+- **Registers, flags and debug registers from a program are checked
+  where they come in** (ARCHITECTURE "Processor state from user mode"):
+  a new path that takes a rip, rsp or flags from user memory checks
+  `is_valid()` and answers as its ABI says, before it calls
+  `continue_with` or sets a frame; a debug register goes through
+  `DebugRegs::sanitized`. The arch layer's `refuse_return` is a last
+  guard, not the check. A test of such a case expects the kernel to
+  survive, so before the fix it is a kernel panic: `cpu_entry_test
+  <case>` runs one of its cases alone, to see each fail on its own.
+- **QEMU's TCG (xtask's `-cpu max`) takes a 32-bit SYSCALL through
+  IA32_CSTAR** (as AMD's processors do), and KVM on an Intel host raises
+  #UD in the processor: `wow64_syscall_test` passes both ways, but only
+  the first reaches `gala_syscall32_entry` and logs `syscall32:`. A
+  local TCG run is the way to exercise that entry on an Intel machine.
 
 ### gala's DLLs
 

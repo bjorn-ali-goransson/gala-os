@@ -236,6 +236,9 @@ pub(super) fn from_svc(frame: &mut super::interrupts::TrapFrame) {
     dispatch(personality, &mut call);
     let mut regs = crate::sched::take_pending_continue().unwrap_or(call.regs);
     run_user_return_hook(&mut regs);
+    if !regs.is_valid() {
+        regs = super::interrupts::refuse_return(&regs);
+    }
     super::cpu::disable_interrupts();
     frame.set_user_regs(for_user(regs));
 }
@@ -276,11 +279,14 @@ pub fn enter_user(entry: u64, stack: u64, arg: u64) -> ! {
 /// Enters user mode with `regs` (x18 the NT thread's TEB; a Linux
 /// thread's TLS base in TPIDR_EL0): a `TrapFrame` at the top of the
 /// thread's kernel stack, then the vectors' return path. Never returns.
+///
+/// A pc or sp outside user space is refused as a return from an
+/// exception is (`interrupts::refuse_return`).
 pub fn enter_user_regs(regs: &UserRegs) -> ! {
-    assert!(regs.is_valid(), "user entry outside user space");
+    let regs = if regs.is_valid() { *regs } else { super::interrupts::refuse_return(regs) };
     let top = super::percpu::kernel_stack();
     assert!(top != 0, "no kernel stack for user entry");
-    let r = for_user(*regs);
+    let r = for_user(regs);
     if super::percpu::personality() == Personality::Linux {
         let tls = super::percpu::user_fs_base();
         // SAFETY: TPIDR_EL0 is user mode's thread pointer; only its value

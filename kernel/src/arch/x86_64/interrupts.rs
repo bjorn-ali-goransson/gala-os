@@ -9,9 +9,13 @@ use super::gdt::{self, KERNEL_CS};
 use super::sync::HwCell;
 
 pub use crate::arch::trap::{CpuMode, Fault, FaultAccess, TrapKind};
+use crate::arch::x64_frames::UserRegs;
 pub use crate::arch::x64_frames::{
     TrapFrame, VECTOR_BREAKPOINT, VECTOR_DOUBLE_FAULT, VECTOR_NMI, VECTOR_PAGE_FAULT,
 };
+
+/// #UD, invalid opcode.
+const VECTOR_INVALID_OPCODE: u8 = 6;
 
 /// First vector available for device and IPI interrupts.
 pub const FIRST_EXTERNAL_VECTOR: u8 = 32;
@@ -37,6 +41,8 @@ gala_isr_stubs:
         .set vec, vec + 1
     .endr
 
+    // Also the 32-bit SYSCALL entry's way to its #UD (syscall.rs).
+    .global gala_isr_common
 gala_isr_common:
     test byte ptr [rsp + 24], 3
     jz 1f
@@ -222,6 +228,9 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
         nmi(frame);
         return;
     }
+    if vector == VECTOR_INVALID_OPCODE && frame.error_code == super::syscall::SYSCALL32_MARK {
+        syscall32(frame);
+    }
     if vector < FIRST_EXTERNAL_VECTOR && frame.from_user_mode() {
         let raw = USER_EXCEPTION_HANDLER.load(Ordering::Acquire);
         if raw != 0 {
@@ -290,8 +299,114 @@ fn nmi(frame: &TrapFrame) {
 fn user_return(frame: &mut TrapFrame) {
     let mut regs = crate::arch::x64_frames::trap_regs(frame);
     let compat = frame.cs == u64::from(super::gdt::USER32_CS);
-    if super::syscall::run_user_return_hook(&mut regs, compat) {
+    let changed = super::syscall::run_user_return_hook(&mut regs, compat);
+    // What the frame's IRETQ returns to: a rip or rsp outside user space
+    // from whoever changed it (the hook, or a handler before it) is
+    // refused here rather than faulting in ring 0.
+    let valid = regs.is_valid();
+    if !valid {
+        let (after, (cs, ss)) = refuse_return(&regs, compat);
+        regs = after;
+        frame.set_segments(cs, ss);
+    }
+    if changed || !valid {
         crate::arch::x64_frames::set_trap_regs(frame, &regs);
+    }
+}
+
+/// How many refused returns `refuse_return` logs; the rest are counted
+/// in the line that says so.
+const REFUSALS_LOGGED: u64 = 16;
+static REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// A return to user mode with a rip or rsp outside user space, which no
+/// IRETQ is given (one to a non-canonical rip faults in ring 0, on the
+/// user's GS; ARCHITECTURE "Processor state from user mode"). Every path
+/// that takes registers from a program checks them first (NtContinue,
+/// NtSetContextThread, rt_sigreturn, a signal's handler), so this is the
+/// last guard, for a path that forgot: the thread takes the page fault
+/// its own jump there would have -- an instruction fetch at rip, or a
+/// write at rsp -- through the personality's exception handler, and the
+/// registers it resumes with are those the handler and the user-return
+/// hook leave (an exception dispatcher's, or none: the hook ends a
+/// terminated thread). Logged with the thread and the registers.
+///
+/// Returns the registers and the code and stack selectors (a WOW64
+/// thread's exception dispatcher is 64-bit code). Panics only if the
+/// handler and the hook leave a state outside user space again, which is
+/// a broken personality, not a program.
+pub(super) fn refuse_return(regs: &UserRegs, compat: bool) -> (UserRegs, (u64, u64)) {
+    const PF_WRITE: u64 = 1 << 1;
+    const PF_USER: u64 = 1 << 2;
+    const PF_FETCH: u64 = 1 << 4;
+    let (address, error) = if regs.ip() >= crate::mm::paging::USER_END {
+        (regs.ip(), PF_USER | PF_FETCH)
+    } else {
+        (regs.sp(), PF_USER | PF_WRITE)
+    };
+    let n = REFUSALS.fetch_add(1, Ordering::Relaxed);
+    if n < REFUSALS_LOGGED {
+        crate::warn!(
+            "user return refused: thread {} would return to rip {:#x} rsp {:#x}, outside user \
+             space; it takes a page fault at {address:#x} instead{}",
+            crate::sched::current(),
+            regs.ip(),
+            regs.sp(),
+            if n + 1 == REFUSALS_LOGGED { " (further refusals are not logged)" } else { "" }
+        );
+    }
+    let (cs, ss) = if compat {
+        (super::gdt::USER32_CS, super::gdt::USER_SS)
+    } else {
+        (super::gdt::USER_CS, super::gdt::USER_SS)
+    };
+    let mut frame = TrapFrame::from_user(
+        regs,
+        u64::from(VECTOR_PAGE_FAULT),
+        error,
+        u64::from(cs),
+        u64::from(ss),
+    );
+    let raw = USER_EXCEPTION_HANDLER.load(Ordering::Acquire);
+    assert!(raw != 0, "a user return outside user space, and no user exception handler");
+    // SAFETY: only `set_user_exception_handler` stores non-zero values,
+    // and it stores `UserExceptionHandler`s.
+    let handler = unsafe { core::mem::transmute::<usize, UserExceptionHandler>(raw) };
+    handler(&mut frame, Some(address));
+    let mut after = crate::arch::x64_frames::trap_regs(&frame);
+    let segments = frame.segments();
+    super::syscall::run_user_return_hook(
+        &mut after,
+        segments.0 == u64::from(super::gdt::USER32_CS),
+    );
+    assert!(
+        after.is_valid(),
+        "the personality's exception handler left rip {:#x} rsp {:#x} outside user space",
+        after.ip(),
+        after.sp()
+    );
+    (after, segments)
+}
+
+/// How many 32-bit SYSCALLs `syscall32` logs.
+const SYSCALL32_LOGGED: u64 = 16;
+static SYSCALL32S: AtomicU64 = AtomicU64::new(0);
+
+/// A SYSCALL from 32-bit code that the processor delivered to
+/// `gala_syscall32_entry` (AMD's, and QEMU's TCG) rather than raising
+/// #UD itself (Intel's): logged, then an invalid opcode like Intel's,
+/// its error code the 0 a real #UD has.
+fn syscall32(frame: &mut TrapFrame) {
+    frame.error_code = 0;
+    let n = SYSCALL32S.fetch_add(1, Ordering::Relaxed);
+    if n < SYSCALL32_LOGGED {
+        crate::warn!(
+            "syscall32: thread {} executed SYSCALL in 32-bit code at {:#x}; the processor \
+             entered through IA32_CSTAR, and the thread gets an invalid opcode as on Intel{}",
+            crate::sched::current(),
+            frame.rip,
+            if n + 1 == SYSCALL32_LOGGED { " (further ones are not logged)" } else { "" }
+        );
     }
 }
 

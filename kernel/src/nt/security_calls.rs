@@ -196,7 +196,8 @@ impl Call<'_> {
         if attrs_ptr == 0 {
             return Ok(None);
         }
-        match self.read_u64(attrs_ptr + 32)? {
+        let field = attrs_ptr.checked_add(32).ok_or(NtStatus::ACCESS_VIOLATION)?;
+        match self.read_u64(field)? {
             0 => Ok(None),
             sd => Ok(Some(self.capture_descriptor(sd)?)),
         }
@@ -212,8 +213,36 @@ pub(super) fn assign_object(
     object: &KObject,
     attrs_ptr: u64,
 ) -> Result<(), NtStatus> {
+    let captured = capture_object_security(call, attrs_ptr)?;
+    assign_captured(call, object, captured)
+}
+
+/// What `assign_object` reads of OBJECT_ATTRIBUTES: the descriptor given
+/// and whether the object is named. Taken by a service before it makes
+/// anything (NtCreateThread), so a bad pointer fails it with nothing
+/// made.
+pub(super) struct ObjectSecurity {
+    given: Option<Descriptor>,
+    named: bool,
+}
+
+pub(super) fn capture_object_security(
+    call: &Call<'_>,
+    attrs_ptr: u64,
+) -> Result<ObjectSecurity, NtStatus> {
     let given = call.attributes_descriptor(attrs_ptr)?;
+    // ObjectName, at +16: below the descriptor's +32 just read.
     let named = attrs_ptr != 0 && call.read_u64(attrs_ptr + 16)? != 0;
+    Ok(ObjectSecurity { given, named })
+}
+
+/// `assign_object` with OBJECT_ATTRIBUTES already read.
+pub(super) fn assign_captured(
+    call: &Call<'_>,
+    object: &KObject,
+    captured: ObjectSecurity,
+) -> Result<(), NtStatus> {
+    let ObjectSecurity { given, named } = captured;
     if given.is_none() && !named {
         return Ok(());
     }

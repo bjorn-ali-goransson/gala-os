@@ -10,8 +10,9 @@
 //! discarded, handler, ignored, killed, taken); a process killed by a
 //! signal logs `lx: pid <p> (thread <t>): killed by signal <n> (<name>),
 //! its default action` before its `-- killed by signal <n>` line; a frame
-//! that cannot be written, or a bad one given to rt_sigreturn, logs why
-//! and kills the process with SIGSEGV as Linux does. Actions not
+//! that cannot be written, a handler outside user space, or a bad frame
+//! given to rt_sigreturn, logs why and kills the process with SIGSEGV as
+//! Linux does. Actions not
 //! implemented go to the ledger: a Stop default action (`"what":"linux
 //! signal action missing"`).
 //!
@@ -712,6 +713,13 @@ fn push_frame(
     let fx = platform::xsave();
     let frame = machine::build_frame(regs, sp, saved, sig, info, action, old_mask, &fx)
         .ok_or("no room below the stack pointer")?;
+    // rt_sigaction takes any handler, as Linux's does; one outside user
+    // space (a kernel or non-canonical address) is the fault Linux's
+    // return to it is, not a return the processor is given
+    // (badhandler_test).
+    if !frame.regs.is_valid() {
+        return Err("the handler is outside user space");
+    }
     // The FPU state beside the frame where the architecture puts it there
     // (x86_64's fpstate; aarch64's is inside the frame).
     if frame.fp_len != 0 {

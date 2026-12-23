@@ -2920,6 +2920,77 @@ exceptions are fatal (panic with a register dump) except #BP, which is
 counted and returns; the #BP gate has DPL 3 so `int3` works from user
 mode. Vectors 32..255 go to handlers registered with `set_handler`.
 
+### Processor state from user mode
+
+Since a kernel-mode exception is fatal, nothing a program chooses may
+become one. A program hands the kernel processor state in four ways --
+the instructions that enter ring 0, the flags it enters with, the
+registers it asks to resume with (NtContinue, NtSetContextThread,
+rt_sigreturn, a signal handler's address) and its debug registers --
+and each is checked where it comes in, not where the processor would
+fault on it. `cpu_entry_test`, `wow64_syscall_test` and
+`lx_badhandler` are the cases, each a kernel panic before its check.
+
+- **Every entry instruction is the kernel's.** `syscall::init_cpu` sets
+  LSTAR (64-bit SYSCALL), CSTAR and the SYSENTER MSRs on every CPU,
+  none left to the firmware. SYSCALL from 32-bit code is #UD on Intel;
+  AMD's processors (and QEMU's TCG) enter at CSTAR instead, with the
+  user's RSP and GS. CSTAR is `gala_syscall32_entry`, which swaps GS,
+  takes the kernel stack and builds the frame of the #UD Intel raises
+  (rip at the SYSCALL, CS 0x23, error code `SYSCALL32_MARK`), then goes
+  through `gala_isr_common` as any exception from 32-bit code: the
+  thread gets STATUS_ILLEGAL_INSTRUCTION on both vendors, and a
+  `syscall32:` line says the CPU took the CSTAR path. Limits: ecx and
+  r11 are what SYSCALL left in them (the values before are gone), and
+  the rip is two bytes before the next instruction, so a SYSCALL with
+  prefixes is reported inside them. SYSENTER_CS 0 makes SYSENTER #GP in
+  user mode on Intel; it is #UD in long mode on AMD.
+- **No flag a program sets survives into the kernel.** FMASK clears TF,
+  IF, DF, NT and AC on SYSCALL; interrupt gates clear TF and NT (and IF)
+  themselves. NT matters because IRETQ with NT set is #GP: a program
+  that set it with POPFQ and made a system call would otherwise fault
+  the kernel's next IRETQ -- its own return through `enter_user_regs`,
+  an interrupt's return, a switch to a thread preempted inside one.
+  Every return to user mode takes only the flags a program may choose:
+  IRETQ through `USER_SETTABLE_FLAGS` (`enter_user_regs`,
+  `set_trap_regs`), SYSRET with IOPL, VM, VIF and VIP cleared.
+- **No return to user mode leaves user space.** A rip or rsp at or above
+  `USER_END` is never given to IRETQ (a non-canonical rip faults in ring
+  0, after the `swapgs`) or SYSRET (a rip near the top returns through
+  IRETQ instead). The services that take registers check them and
+  answer as their ABI says (NtContinue and NtSetContextThread fail with
+  STATUS_INVALID_PARAMETER, a bad rt_sigreturn frame or a handler
+  outside user space kills with SIGSEGV, as Linux's return to such a
+  handler faults: `lx_badhandler`). The arch layer is the last guard
+  for a path that forgot: `interrupts::refuse_return` (both
+  architectures) gives the thread the page fault (aarch64: the abort)
+  its own jump there would have -- a fetch at rip, else a write at rsp
+  -- through the personality's exception handler, logs `user return
+  refused:`, and resumes with what the handler and the user-return hook
+  leave. It panics only if they leave an invalid state again, which is
+  a broken personality rather than a program.
+- **Debug registers are masked before they are kept.** A thread's DR7
+  keeps only L0-L3, G0-G3, the R/W and LEN fields and bit 10
+  (`DR7_USER`): not GD (it makes the kernel's next MOV DR a #DB in ring
+  0), LE/GE, RTM, the reserved bits or bits 63:32 (a MOV to DR7 with one
+  of them set is #GP). DR6 keeps its low 32 bits. An address register
+  whose watched range is not inside user space (a kernel address, a
+  non-canonical one, or eight bytes reaching past `USER_END`) is
+  disarmed and zeroed, enabled or not, and so is an I/O watch (R/W 10).
+  `DebugRegs::sanitized` does it where a CONTEXT is read
+  (`context::read_debug`), so NtGetContextThread reports what was kept,
+  and again in `percpu::load_debug_regs`, so no record reaches the
+  processor unmasked. What was refused is a `debug registers:` line. A
+  watchpoint on kernel data or code was the dangerous case: #DB has no
+  IST stack, so one taken on the kernel's `sysretq` or on the per-CPU
+  `user_rsp` would have pushed its frame at the user's RSP.
+- **Pointer arithmetic on user values is checked.** A user pointer near
+  the top of the address space overflows `ptr + k`, which panics a
+  kernel built with overflow checks (every test boot): a structure is
+  read whole from its pointer (NtCreateThread's INITIAL_TEB), or the
+  addition is `checked_add` (OBJECT_ATTRIBUTES' descriptor field), and
+  NtCreateThread reads both before it makes the thread.
+
 ## Firmware tables
 
 What the firmware says about the machine it booted, which programs read
@@ -4516,6 +4587,9 @@ back as STATUS_SINGLE_STEP, with DR6 naming which of the four matched.
   it: DR7 with none of its eight enable bits set disarms the lot, and the
   addresses read back as zero too; DR7 with one set reads back with bit
   10 set, which is how the processor reads that bit whatever is written.
+  Only what the processor may be given for a user thread is kept: DR7's
+  enables and fields, DR6's low half, no watch outside user space
+  ("Processor state from user mode"; `cpu_entry_test`).
 - DR6 is written by the processor and cleared only by software. The trap
   reads it into the thread's record (`platform::note_debug_status`), the
   handler clears it in the CONTEXT, and NtContinue puts that back -- so a
@@ -21665,7 +21739,7 @@ Win32 Structured Exception Handling", MSJ 1997).
 | 32-bit threads: NtCreateThread's WOW64 path, the 64-bit stack, freeing at exit, the 32-bit stack's guard page | `nt/syscalls.rs` (`create_wow64_thread`), `nt/wow64.rs` (`reserve_stack64`, `release_thread`), `nt/vm.rs` (`guard_hit`), `nt/thread.rs` (`current_stack32`, `Parked::compat`) |
 | The x86 IO_STATUS_BLOCK | `Process::write_iosb` |
 | The 32-bit runtime of test programs | `user/ntrt/src/x86.rs` (i686-pc-windows-msvc; `syscall`, `nr`) |
-| Tests | `user/wow64_test` (32-bit; scenarios `wow64_test`, `wow64_crash`), `user/wow64_thread_test`, `win32_misc_test`'s `wow64`, `user/wow64_import_test` (with `user/testdll32`), `user/wow64_seh_test` (`wow64_seh_test`, `wow64_seh_crash`), `user/wow64_fs_test`, `user/wow64_k32_test`, `user/wow64_c_test` (C, clang-built), `user/wow64_crt_test` (C on msvcrt, mingw-built), `user/wow64_adv_test` (advapi32, the registry's 32-bit view), `user/wow64_ucrt_test` (the UCRT: `user/ucrt_test` built for x86), `user/wow64_gui_test` (C on user32/gdi32, mingw-built: a window, its messages, extra bytes, GetClassInfoW, class longs, GetObjectW, painting), scenario `wow64_inno` (Inno Setup 6.5.4's x86 installer), `user/wow64_sock_test` (C on ws2_32: TCP, UDP, select, getaddrinfo) |
+| Tests | `user/wow64_test` (32-bit; scenarios `wow64_test`, `wow64_crash`), `user/wow64_thread_test`, `win32_misc_test`'s `wow64`, `user/wow64_import_test` (with `user/testdll32`), `user/wow64_seh_test` (`wow64_seh_test`, `wow64_seh_crash`), `user/wow64_syscall_test` (`syscall` in 32-bit code: an invalid opcode), `user/wow64_fs_test`, `user/wow64_k32_test`, `user/wow64_c_test` (C, clang-built), `user/wow64_crt_test` (C on msvcrt, mingw-built), `user/wow64_adv_test` (advapi32, the registry's 32-bit view), `user/wow64_ucrt_test` (the UCRT: `user/ucrt_test` built for x86), `user/wow64_gui_test` (C on user32/gdi32, mingw-built: a window, its messages, extra bytes, GetClassInfoW, class longs, GetObjectW, painting), scenario `wow64_inno` (Inno Setup 6.5.4's x86 installer), `user/wow64_sock_test` (C on ws2_32: TCP, UDP, select, getaddrinfo) |
 
 ### Decisions
 
@@ -21681,7 +21755,10 @@ Win32 Structured Exception Handling", MSJ 1997).
   has (64-bit code and a 64-bit TEB in every 32-bit process); and
   SYSCALL raises #UD in compatibility mode on Intel CPUs, so a direct
   32-bit entry would need another entry path (SYSENTER or an interrupt
-  gate). The kernel does what only it can: the 32-bit address space,
+  gate). AMD's CPUs take a 32-bit SYSCALL into ring 0 at IA32_CSTAR
+  instead; gala's CSTAR entry raises the same #UD, so 32-bit code gets
+  STATUS_ILLEGAL_INSTRUCTION on both (`wow64_syscall_test`; "Processor
+  state from user mode"). The kernel does what only it can: the 32-bit address space,
   the PEB32/TEB32 beside the 64-bit ones, the compatibility-mode
   segments, mapping wow64.dll, the answers about a process's machine
   (ProcessWow64Information), the IO_STATUS_BLOCK in the x86 layout
