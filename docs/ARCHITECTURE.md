@@ -4587,7 +4587,14 @@ unless the runs grow, then only the shift of the runs after it (bench
   (STATUS_FREE_VM_NOT_AT_BASE).
   **MEM_RESET** keeps the contents (Windows may discard them; keeping
   them is allowed) and MEM_RESET_UNDO, alone in the allocation type, then
-  succeeds.
+  succeeds. MEM_RESET goes alone too (else STATUS_INVALID_PARAMETER) at a page-aligned base (else STATUS_CONFLICTING_ADDRESSES; both measured on Windows),
+  with a valid protection, and a range past the end of the address
+  space is STATUS_INVALID_PARAMETER; whether the range is committed is
+  not checked (not measured on Windows).
+- **Protection modifiers**: PAGE_NOCACHE and PAGE_WRITECOMBINE go neither
+  together nor with PAGE_GUARD (STATUS_INVALID_PAGE_PROTECTION), and not
+  on views ("Sections"). Private uncached memory still aliases the
+  HHDM's write-back mapping of the same frame (a limit).
 - **What went away**: the map keeps the last 32 ranges the process
   unmapped (`vad::Gone`: the range, whether it was released,
   decommitted, or a view of a section or of an image, where the call
@@ -4996,6 +5003,34 @@ address-space teardown never free.
 - **Pagefile-backed sections** own their frames (allocated zeroed on
   first access through any view) and are freed with their last handle
   and view.
+- **A view's maximum protection** is the protection it was mapped with
+  (the VAD allocation's AllocationProtect; an image's is
+  PAGE_EXECUTE_WRITECOPY), itself within the section's and the
+  handle's, checked at map time (`Section::allows`, `view_access`).
+  NtProtectVirtualMemory and MEM_COMMIT on a view's pages go through
+  `vad::view_protection`: access beyond the maximum is
+  STATUS_SECTION_PROTECTION, write asked of an image's pages becomes
+  copy-on-write while a PAGE_WRITECOPY data view refuses read/write
+  (STATUS_SECTION_PROTECTION; it takes PAGE_WRITECOPY), and caching
+  modifiers are refused (NtProtectVirtualMemory:
+  STATUS_INVALID_PARAMETER_4; at map time and in MEM_COMMIT
+  STATUS_INVALID_PAGE_PROTECTION), since a section's frames are mapped
+  write-back everywhere else. MEM_COMMIT in an image's view or a file's
+  data view is STATUS_ALREADY_COMMITTED whatever it asks; in a page-file
+  section's view it is checked against the maximum first
+  (STATUS_SECTION_PROTECTION), then a SEC_COMMIT section's view is
+  STATUS_ALREADY_COMMITTED and a SEC_RESERVE section's commits. Measured
+  on Windows (`cow_test`, `section_test`, `vm_test` in the `windows`
+  job): read/write refused on a PAGE_WRITECOPY view, MEM_COMMIT's two
+  orders, and NtProtectVirtualMemory's caching-modifier status. Each refusal is logged (`vm: pid N: ... refused in the
+  view|image at ...`). **Invariant**: no user call makes a frame
+  writable through a view unless the view's maximum allows writing to
+  that frame (a shared one) or the write is a private copy; the fault
+  path and `sync_range` map a section's frame with the VAD's protection,
+  so the VAD is where it is kept (`views_keep_within_their_mapped_protection`;
+  `section_test`, `cow_test`). Not measured on Windows: the statuses of
+  MEM_COMMIT in a view and of caching modifiers on one, and whether a
+  read-only view may take PAGE_WRITECOPY (refused here).
 - **Rules**: view protections must be a subset of the section's
   (STATUS_SECTION_PROTECTION); offsets are 64 KiB aligned;
   NtFreeVirtualMemory on a view is STATUS_UNABLE_TO_DELETE_SECTION. For
@@ -5061,7 +5096,15 @@ address-space teardown never free.
   its process's views lock, that the layout still has it
   (`SectionPage::current`), so a page the trimmer takes out is either
   refused there or unmapped by it; only listed processes map layout
-  frames (a handover's carried image pages come back by faults). A
+  frames (a handover's carried image pages come back by faults). A data
+  section's page, looked up with no lock held, is mapped only if, under
+  the views lock, the view at the address shows that very page of the
+  section and the section still has it at that frame
+  (`Section::frame_is`, a lookup that makes and delivers nothing): a
+  file's page leaves memory only while no view lists it, so a page that
+  passes stays until its view ends, and one evicted after the lookup
+  (its view unmapped and another mapped there meanwhile) is looked up
+  again. A
   layout made from memory, or from a file a writable data section maps,
   is built whole and never dropped; a pinned one (`pin_all`: a view
   that needs private relocated pages, built under its process's locks)

@@ -601,6 +601,15 @@ pub fn page_address(node: NodeId, index: usize) -> Option<usize> {
     with_pages(|fs| fs.page_address(node, index)).ok()
 }
 
+/// The address of mapped file `node`'s page `index` if it is in memory
+/// now; nothing is made or read in. Only the file system's lock is taken
+/// and nothing is delivered (`with_fs` delivers change notifications,
+/// which write user memory), so it may be called under a process's views
+/// lock (`section::Section::frame_is`).
+pub fn resident_page_address(node: NodeId, index: usize) -> Option<usize> {
+    FS.lock().as_ref()?.resident_page_address(node, index)
+}
+
 pub fn fs_status(e: FsError) -> NtStatus {
     match e {
         FsError::NotFound => NtStatus::OBJECT_NAME_NOT_FOUND,

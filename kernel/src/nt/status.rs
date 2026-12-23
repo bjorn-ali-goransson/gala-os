@@ -30,6 +30,9 @@ impl NtStatus {
     pub const UNABLE_TO_DELETE_SECTION: NtStatus = NtStatus(0xc000_001b);
     pub const INVALID_VIEW_SIZE: NtStatus = NtStatus(0xc000_001f);
     pub const SECTION_PROTECTION: NtStatus = NtStatus(0xc000_004e);
+    /// MEM_COMMIT in a view committed whole (an image's, a SEC_COMMIT
+    /// section's): `vm::allocate`.
+    pub const ALREADY_COMMITTED: NtStatus = NtStatus(0xc000_0021);
     pub const SECTION_TOO_BIG: NtStatus = NtStatus(0xc000_0040);
     pub const MAPPED_ALIGNMENT: NtStatus = NtStatus(0xc000_0220);
     pub const END_OF_FILE: NtStatus = NtStatus(0xc000_0011);

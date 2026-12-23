@@ -6,6 +6,11 @@
 
 use ntrt::*;
 
+const MEM_RESET: u32 = 0x8_0000;
+const STATUS_INVALID_PARAMETER: NtStatus = 0xc000_000d;
+const PAGE_NOCACHE: u32 = 0x200;
+const PAGE_WRITECOMBINE: u32 = 0x400;
+
 struct Checks(u32);
 
 impl Checks {
@@ -122,6 +127,37 @@ fn run() -> Result<(), u32> {
     // Invalid protection.
     let (st, _, _) = allocate(0, 0x1000, MEM_RESERVE | MEM_COMMIT, 0);
     c.eq(st, STATUS_INVALID_PAGE_PROTECTION)?;
+    // PAGE_NOCACHE and PAGE_WRITECOMBINE "cannot be used with the
+    // PAGE_GUARD" flag (Memory Protection Constants).
+    for modifier in [PAGE_NOCACHE, PAGE_WRITECOMBINE] {
+        let guarded = PAGE_READWRITE | PAGE_GUARD | modifier;
+        let (st, _, _) = allocate(0, 0x1000, MEM_RESERVE | MEM_COMMIT, guarded);
+        c.eq(st, STATUS_INVALID_PAGE_PROTECTION)?;
+    }
+
+    // MEM_RESET: on committed memory it succeeds (the contents may go);
+    // it "cannot be used with any other value", its protection must still
+    // be a valid one, and a size that runs past the address space fails.
+    let (st, base, _) = allocate(0, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    c.eq(st, STATUS_SUCCESS)?;
+    // At a base that is not page aligned it is refused (measured on
+    // Windows: STATUS_CONFLICTING_ADDRESSES).
+    let (st, _, _) = allocate(base + 0x10, 0x1000, MEM_RESET, PAGE_NOACCESS);
+    c.eq(st, STATUS_CONFLICTING_ADDRESSES)?;
+    let (st, b, n) = allocate(base, 0x2000, MEM_RESET, PAGE_NOACCESS);
+    c.eq(st, STATUS_SUCCESS)?;
+    c.eq(b as u64, base as u64)?;
+    c.eq(n as u64, 0x2000)?;
+    let (st, _, _) = allocate(base, 0x1000, MEM_RESET | MEM_COMMIT, PAGE_READWRITE);
+    c.eq(st, STATUS_INVALID_PARAMETER)?;
+    let (st, _, _) = allocate(base, 0x1000, MEM_RESET, 0);
+    c.eq(st, STATUS_INVALID_PAGE_PROTECTION)?;
+    let (st, _, _) = allocate(base, usize::MAX, MEM_RESET, PAGE_READWRITE);
+    c.eq(st & 0xc000_0000 == 0xc000_0000, true)?;
+    let (st, _, _) = allocate(base, usize::MAX - base + 1, MEM_RESET, PAGE_READWRITE);
+    c.eq(st & 0xc000_0000 == 0xc000_0000, true)?;
+    let (st, _, _) = free(base, 0, MEM_RELEASE);
+    c.eq(st, STATUS_SUCCESS)?;
 
     // The image is MEM_IMAGE; its headers are read-only.
     let (st, mbi) = query(image_base());

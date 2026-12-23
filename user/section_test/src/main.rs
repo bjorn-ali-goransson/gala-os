@@ -11,6 +11,8 @@ const STATUS_NOT_MAPPED_VIEW: NtStatus = 0xc000_0019;
 const STATUS_UNABLE_TO_DELETE_SECTION: NtStatus = 0xc000_001b;
 const STATUS_INVALID_VIEW_SIZE: NtStatus = 0xc000_001f;
 const STATUS_SECTION_PROTECTION: NtStatus = 0xc000_004e;
+const PAGE_EXECUTE_READ: u32 = 0x20;
+const PAGE_NOCACHE: u32 = 0x200;
 
 struct Checks(u32);
 
@@ -139,7 +141,50 @@ fn run() -> Result<(), u32> {
     let (_, ro) = create_section(None, Some(0x1000), PAGE_READONLY);
     c.eq(map_view(ro, 0, 0, PAGE_READWRITE).0.into(), STATUS_SECTION_PROTECTION.into())?;
     c.eq(map_view(ro, 0, 0x2000, PAGE_READONLY).0.into(), STATUS_INVALID_VIEW_SIZE.into())?;
+    // A read-only view of a read-only section cannot be made writable.
+    let (st, rov, _) = map_view(ro, 0, 0, PAGE_READONLY);
+    c.eq(st.into(), ok)?;
+    c.eq(protect(rov, 0x1000, PAGE_READWRITE).0.into(), STATUS_SECTION_PROTECTION.into())?;
+    c.eq(query(rov).1.protect.into(), PAGE_READONLY.into())?;
+    c.eq(unmap_view(rov).into(), ok)?;
     close(ro);
+
+    // A view's protection is the most it can be given (VirtualProtect: a
+    // mapped view's new protection "must be compatible with the access
+    // protection specified when the view was mapped"): a read-only view
+    // of a read-write section stays read-only, and MEM_COMMIT in the
+    // view of a SEC_COMMIT section (committed whole) changes nothing.
+    let (_, rw) = create_section(None, Some(0x2000), PAGE_READWRITE);
+    let (st, w, _) = map_view(rw, 0, 0, PAGE_READWRITE);
+    c.eq(st.into(), ok)?;
+    poke(w, 0x7777);
+    let (st, r, _) = map_view(rw, 0, 0, PAGE_READONLY);
+    c.eq(st.into(), ok)?;
+    c.eq(protect(r, 0x1000, PAGE_READWRITE).0.into(), STATUS_SECTION_PROTECTION.into())?;
+    c.eq(protect(r, 0x1000, PAGE_EXECUTE_READ).0.into(), STATUS_SECTION_PROTECTION.into())?;
+    c.eq(query(r).1.protect.into(), PAGE_READONLY.into())?;
+    c.eq(
+        allocate(r, 0x1000, MEM_COMMIT, PAGE_READWRITE).0.into(),
+        STATUS_SECTION_PROTECTION.into(),
+    )?;
+    c.eq(query(r).1.protect.into(), PAGE_READONLY.into())?;
+    // Less than the view's protection, and back, is allowed.
+    c.eq(protect(r, 0x1000, PAGE_NOACCESS).0.into(), ok)?;
+    c.eq(protect(r, 0x1000, PAGE_READONLY).0.into(), ok)?;
+    c.eq(peek(r), 0x7777)?;
+    c.eq(protect(w, 0x1000, PAGE_READONLY).0.into(), ok)?;
+    c.eq(protect(w, 0x1000, PAGE_READWRITE).0.into(), ok)?;
+    poke(w, 0x8888);
+    c.eq(peek(r), 0x8888)?;
+    // Caching modifiers are for private memory only (Memory Protection
+    // Constants: PAGE_NOCACHE "can be used only when allocating private
+    // memory").
+    let nocache = PAGE_READWRITE | PAGE_NOCACHE;
+    c.eq(protect(w, 0x1000, nocache).0.into(), STATUS_INVALID_PARAMETER_4.into())?;
+    c.eq(query(w).1.protect.into(), PAGE_READWRITE.into())?;
+    c.eq(unmap_view(w).into(), ok)?;
+    c.eq(unmap_view(r).into(), ok)?;
+    close(rw);
 
     // A view at an offset.
     let (_, big) = create_section(None, Some(0x20000), PAGE_READWRITE);

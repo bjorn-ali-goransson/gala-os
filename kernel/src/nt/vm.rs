@@ -52,15 +52,34 @@ fn after_copy(protect: u32) -> u32 {
     (protect & !0xff) | base
 }
 
-/// Image pages cannot become shared-writable: Windows turns a request for
-/// read/write on them into copy-on-write.
-fn image_protection(protect: u32) -> u32 {
-    let base = match protect & 0xff {
-        vad::PAGE_READWRITE => vad::PAGE_WRITECOPY,
-        vad::PAGE_EXECUTE_READWRITE => vad::PAGE_EXECUTE_WRITECOPY,
-        other => other,
-    };
-    (protect & !0xff) | base
+/// The protection `new` comes to on the view (or image) whose allocation
+/// `q` describes (`vad::view_protection`: never beyond the view's
+/// protection, copy-on-write where the view is). A refusal is logged:
+/// it answers a program that asked for more than its view allows, and a
+/// program that then fails says nothing of why.
+fn within_view(
+    process: &Process,
+    q: &vad::RegionInfo,
+    new: u32,
+    call: &str,
+) -> Result<u32, NtStatus> {
+    vad::view_protection(q.allocation_protect, new, q.kind == vad::MEM_IMAGE).inspect_err(
+        |status| {
+            crate::info!(
+                "vm: pid {}: {call} {new:#x} refused in the {} at {:#x} (mapped {:#x}): {:#x}",
+                process.id,
+                if q.kind == vad::MEM_IMAGE { "image" } else { "view" },
+                q.allocation_base,
+                q.allocation_protect,
+                status.0,
+            );
+        },
+    )
+}
+
+/// Whether `kind` (a VAD allocation's) is a view of a section.
+fn is_view(kind: u32) -> bool {
+    kind == vad::MEM_MAPPED || kind == vad::MEM_IMAGE
 }
 
 /// Kind of user access that faulted.
@@ -475,13 +494,34 @@ fn allocate_once(
         return Err(NtStatus::INVALID_PARAMETER_5);
     }
     if kind & (MEM_RESET | MEM_RESET_UNDO) != 0 {
+        // MEM_RESET "cannot be used with any other value", and its
+        // protection, though ignored, must be a valid one (VirtualAlloc).
+        // Measured on Windows (vm_test): with another type it is
+        // STATUS_INVALID_PARAMETER, and at a base that is not page aligned
+        // STATUS_CONFLICTING_ADDRESSES.
+        if kind & MEM_RESET != 0 {
+            if kind != MEM_RESET {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+            vad::access_of(protect)?;
+            if !base.is_multiple_of(PAGE_SIZE) {
+                return Err(NtStatus::CONFLICTING_ADDRESSES);
+            }
+        }
         // Contents may be discarded; keeping them is a valid implementation
         // (and MEM_RESET_UNDO then finds them intact: success).
-        return Ok((base / PAGE_SIZE * PAGE_SIZE, size.next_multiple_of(PAGE_SIZE)));
+        let (start, end) = vad::page_round(base, size)?;
+        if end > vad::USER_MAX {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        return Ok((start, end - start));
     }
+    let reserve = kind & vad::MEM_RESERVE != 0 || base == 0;
+    // A commit inside an existing allocation that is a view looks at the
+    // view's section (`view_commit`): the views lock first, in its order.
+    let views = (!reserve).then(|| process.views.lock());
     let mut vad = process.vad.lock();
     charge::sync(process, vad.private_commit());
-    let reserve = kind & vad::MEM_RESERVE != 0 || base == 0;
     let (base, size) = if reserve {
         let at = (base != 0).then_some(base);
         vad.reserve(at, size, protect, vad::MEM_PRIVATE, kind & MEM_TOP_DOWN != 0)?
@@ -489,6 +529,10 @@ fn allocate_once(
         (base, size)
     };
     if kind & vad::MEM_COMMIT != 0 {
+        let protect = match &views {
+            Some(views) => view_commit(process, views, &vad, base, protect)?,
+            None => protect,
+        };
         // Charged before the VAD takes it; a failed commit is given back.
         *need = vad.commit_cost(base, size);
         let charged = charge::try_charge(process, *need);
@@ -515,6 +559,50 @@ fn allocate_once(
     Ok((base, size))
 }
 
+/// The protection a MEM_COMMIT at `base` (inside an existing allocation)
+/// gives its pages. Private memory takes `protect` as it is. An image
+/// view and a view of a file's data section are committed whole and
+/// refuse it whatever `protect` is (STATUS_ALREADY_COMMITTED: "the
+/// specified address range is already committed"; measured on Windows:
+/// cow_test). A view of a page-file section holds `protect` to the view's
+/// protection first (`vad::view_protection`: more is
+/// STATUS_SECTION_PROTECTION, measured: section_test); within it, a
+/// SEC_RESERVE section's view commits its pages and a SEC_COMMIT
+/// section's refuses (STATUS_ALREADY_COMMITTED).
+fn view_commit(
+    process: &Process,
+    views: &[super::section::View],
+    vad: &vad::Vad,
+    base: u64,
+    protect: u32,
+) -> Result<u32, NtStatus> {
+    let Ok(q) = vad.query(base) else { return Ok(protect) };
+    if !is_view(q.kind) {
+        return Ok(protect);
+    }
+    let section =
+        views.iter().find(|v| (v.base..v.base + v.size).contains(&base)).map(|v| v.section());
+    let on_file = q.kind == vad::MEM_IMAGE || section.is_some_and(|s| s.on_file());
+    let refuse = |why: &str| {
+        crate::info!(
+            "vm: pid {}: MEM_COMMIT {protect:#x} refused in the {} at {:#x}: {why} \
+             (STATUS_ALREADY_COMMITTED)",
+            process.id,
+            if q.kind == vad::MEM_IMAGE { "image" } else { "view" },
+            q.allocation_base,
+        );
+        NtStatus::ALREADY_COMMITTED
+    };
+    if on_file {
+        return Err(refuse("a file's pages, committed whole"));
+    }
+    let protect = within_view(process, &q, protect, "MEM_COMMIT")?;
+    if !section.is_some_and(|s| s.attributes & super::section::SEC_RESERVE != 0) {
+        return Err(refuse("committed whole"));
+    }
+    Ok(protect)
+}
+
 /// NtFreeVirtualMemory core.
 pub fn free(
     process: &Process,
@@ -524,15 +612,12 @@ pub fn free(
     by: vad::By,
 ) -> Result<(u64, u64), NtStatus> {
     process.live_space()?;
-    if process
-        .vad
-        .lock()
-        .query(base)
-        .is_ok_and(|q| q.kind == vad::MEM_MAPPED || q.kind == vad::MEM_IMAGE)
-    {
+    // The kind is checked under the hold that frees: a view mapped at once
+    // where the range was must not lose its VAD allocation here.
+    let mut vad = process.vad.lock();
+    if vad.query(base).is_ok_and(|q| is_view(q.kind)) {
         return Err(NtStatus::UNABLE_TO_DELETE_SECTION);
     }
-    let mut vad = process.vad.lock();
     let (range, how) = match free_type {
         MEM_DECOMMIT => (vad.decommit(base, size)?, vad::How::Decommitted),
         MEM_RELEASE => (vad.release(base, size)?, vad::How::Released),
@@ -557,8 +642,25 @@ pub fn protect(
 ) -> Result<(u32, u64, u64), NtStatus> {
     process.live_space()?;
     let mut vad = process.vad.lock();
-    let image = vad.query(base).is_ok_and(|q| q.kind == vad::MEM_IMAGE);
-    let result = vad.protect(base, size, if image { image_protection(new) } else { new })?;
+    // A view's pages stay within its protection (`vad::view_protection`),
+    // checked under the same hold as the change (a range is inside one
+    // allocation, or `Vad::protect` refuses it).
+    let new = match vad.query(base) {
+        // A caching modifier on a view's pages is refused as an invalid
+        // fourth parameter (measured on Windows: section_test).
+        Ok(q) if is_view(q.kind) && new & (vad::PAGE_NOCACHE | vad::PAGE_WRITECOMBINE) != 0 => {
+            crate::info!(
+                "vm: pid {}: protection {new:#x} refused in the view at {:#x}: caching modifiers \
+                 are for private memory (STATUS_INVALID_PARAMETER_4)",
+                process.id,
+                q.allocation_base,
+            );
+            return Err(NtStatus::INVALID_PARAMETER_4);
+        }
+        Ok(q) if is_view(q.kind) => within_view(process, &q, new, "protection")?,
+        _ => new,
+    };
+    let result = vad.protect(base, size, new)?;
     sync_range(process, &vad, result.1, result.2);
     Ok(result)
 }

@@ -124,6 +124,15 @@ async function taken(n) {
   check('a dropped slot is freed', drop(5) === 0 && table.get(slot) === null);
 }
 
+// The compile Worker adds to ARRIVING after its post, and this thread
+// may take the post first (x64wasm.mjs: the word goes below 0 for a
+// moment): the last add can still be on its way, so wait for it.
+{
+  const until = performance.now() + 10000;
+  while (Atomics.load(words, 0) < 0 && performance.now() < until) {
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
 check('every arrival taken', Atomics.load(words, 0) === 0 && Atomics.load(words, 1) === 4,
   `arriving ${Atomics.load(words, 0)}, taken ${Atomics.load(words, 1)}`);
 process.exit(failed ? 1 : 0);
