@@ -6802,6 +6802,11 @@ enum Boot {
 /// What scenarios' event streams must hold (an entry starting with `!`:
 /// must not hold).
 const EVENT_EXPECT: &[(&str, &[&str])] = &[
+    // C: not kept although the disk holds a volume or data: the event
+    // whatever the mask (`persist::not_kept`).
+    ("persist_superblock_damaged", &[r#""ev":"volume refused","why":"damaged""#]),
+    ("persist_superblock_newer", &[r#""ev":"volume refused","why":"newer""#]),
+    ("persist_not_blank", &[r#""ev":"volume refused","why":"not blank""#]),
     (
         // A playback stream's life (`events=sound`): set up, started,
         // starved only once the whole tone was played, stopped, closed;
@@ -7636,6 +7641,7 @@ const AARCH64_SCENARIOS: &[&str] = &[
     "arm_boot",
     "arm_net_echo",
     "arm_persist",
+    "arm_persist_newer",
     "arm_clock",
     "arm_smp_missed",
     "arm_watchdog",
@@ -9753,6 +9759,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "disk: virtio-blk",
             "persist: data area of 29 MiB at sector 4104",
             "rollback: release 1 runs on a disk whose floor is 1",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // persist_superblock_newer on the aarch64 kernel: a newer layout's
+        // volume is refused and left as it is.
+        name: "arm_persist_newer",
+        cmdline: "qemu_exit persist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: C: is not kept this boot: the disk's gala volume is refused: it is of \
+             layout version 4, newer than this kernel's 3",
             "gala: boot ok",
         ],
     },
@@ -11959,6 +11977,69 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit persist run=persist_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["persist_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // A gala volume whose superblock and its copy both fail their CRC
+        // (DISK_SCENARIOS lays it out): never formatted. The boot goes on
+        // with C: in memory, says why loudly, and the check finds the disk
+        // byte for byte as it was.
+        name: "persist_superblock_damaged",
+        cmdline: "qemu_exit persist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: C: is not kept this boot: the disk's gala volume is refused: its \
+             superblock and the superblock's copy do not check out; the disk is left as it is",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // A volume of a newer layout (as a later release would leave it,
+        // booted after a rollback): refused, untouched.
+        name: "persist_superblock_newer",
+        cmdline: "qemu_exit persist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: C: is not kept this boot: the disk's gala volume is refused: it is of \
+             layout version 4, newer than this kernel's 3",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // Sector 0 torn (its CRC fails), the copy good: mounted from the
+        // copy, its record replayed, sector 0 written back (the check).
+        name: "persist_superblock_torn",
+        cmdline: "qemu_exit persist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: C:'s superblock did not check out",
+            "mounted from its copy, which was written back to sector 0",
+            "persist: replayed 1 changes",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // The volume was made on 16 MiB of a disk now 32 MiB: mounted at
+        // the size it was made on (the check: its superblock still says 16).
+        name: "persist_grown",
+        cmdline: "qemu_exit persist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: the disk has 65536 sectors, more than the 32768 C:'s volume was made on",
+            "persist: replayed 1 changes",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
+        // A whole disk with no boot signature but data (a GPT header at
+        // LBA 1 whose protective MBR is gone): not gala's, not blank, so
+        // not formatted with `persist`.
+        name: "persist_not_blank",
+        cmdline: "qemu_exit persist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: C: is not kept this boot: the disk holds no gala volume and is not blank",
+            "gala: boot ok",
+        ],
     },
     Scenario {
         // persist_test with C: on an NVMe disk (DISK_CONTROLLERS): the
@@ -29450,6 +29531,60 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        name: "persist_superblock_damaged",
+        size: 32 << 20,
+        host_mib: None,
+        setup: superblock_damaged_setup,
+        check: |image| unchanged(image, superblock_damaged_setup),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "persist_superblock_newer",
+        size: 32 << 20,
+        host_mib: None,
+        setup: superblock_newer_setup,
+        check: |image| unchanged(image, superblock_newer_setup),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "arm_persist_newer",
+        size: 32 << 20,
+        host_mib: None,
+        setup: superblock_newer_setup,
+        check: |image| unchanged(image, superblock_newer_setup),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "persist_superblock_torn",
+        size: 32 << 20,
+        host_mib: None,
+        setup: superblock_torn_setup,
+        check: superblock_torn_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "persist_grown",
+        size: 32 << 20,
+        host_mib: None,
+        setup: grown_setup,
+        check: grown_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "persist_not_blank",
+        size: 32 << 20,
+        host_mib: None,
+        setup: not_blank_setup,
+        check: |image| unchanged(image, not_blank_setup),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         name: "persist_test",
         size: 32 << 20,
         host_mib: None,
@@ -30475,6 +30610,137 @@ fn persist_partition_setup(image: &mut [u8]) {
         ],
     );
     image[first as usize * 512..(last as usize + 1) * 512].fill(PERSIST_PARTITION_FILL);
+}
+
+/// A disk in memory over a scenario's image, for laying out a volume with
+/// the kernel's own code (`fs::volume`).
+struct SliceDisk<'a>(&'a mut [u8]);
+
+impl diskimage::volume::Blocks for SliceDisk<'_> {
+    fn sectors(&self) -> u64 {
+        (self.0.len() / 512) as u64
+    }
+    fn read(
+        &mut self,
+        sector: u64,
+        buf: &mut [u8],
+    ) -> std::result::Result<(), diskimage::volume::IoError> {
+        let at = sector as usize * 512;
+        buf.copy_from_slice(self.0.get(at..at + buf.len()).ok_or(diskimage::volume::IoError)?);
+        Ok(())
+    }
+    fn write(
+        &mut self,
+        sector: u64,
+        data: &[u8],
+    ) -> std::result::Result<(), diskimage::volume::IoError> {
+        let at = sector as usize * 512;
+        self.0
+            .get_mut(at..at + data.len())
+            .ok_or(diskimage::volume::IoError)?
+            .copy_from_slice(data);
+        Ok(())
+    }
+    fn flush(&mut self) -> std::result::Result<(), diskimage::volume::IoError> {
+        Ok(())
+    }
+}
+
+/// Formats `image` as the kernel would and logs one change (C:\kept, a
+/// directory), so a mount that works replays 1 change.
+fn volume_setup(image: &mut [u8]) {
+    let mut v = diskimage::volume::Volume::format(SliceDisk(image)).expect("format");
+    let path = "\\kept".encode_utf16().collect();
+    let create = diskimage::log::Op::Create {
+        path,
+        directory: true,
+        attributes: 0x10,
+        created: 0,
+        written: 0,
+        mode: None,
+        case_sensitive: false,
+    };
+    v.append(&[create]).expect("append");
+}
+
+/// The sector of the superblock's copy on a layout 3 volume of `image`'s
+/// size: the one after the two log areas (the first sector of the gap
+/// before the 4 KiB-aligned data area).
+fn superblock_copy(image: &[u8]) -> usize {
+    let mut probe = vec![0u8; image.len()];
+    let v = diskimage::volume::Volume::format(SliceDisk(&mut probe)).expect("format");
+    let first = 1 + 2 * (v.area_bytes() / 512) as usize;
+    assert_ne!(probe[first * 512..first * 512 + 8], [0; 8], "no copy at sector {first}");
+    first
+}
+
+/// Sector `sector`'s CRC broken (a byte of its generation changed).
+fn break_crc(image: &mut [u8], sector: usize) {
+    image[sector * 512 + 16] ^= 0xff;
+}
+
+fn superblock_damaged_setup(image: &mut [u8]) {
+    volume_setup(image);
+    let copy = superblock_copy(image);
+    break_crc(image, 0);
+    break_crc(image, copy);
+}
+
+fn superblock_newer_setup(image: &mut [u8]) {
+    volume_setup(image);
+    // Layout version 4 in both, their CRCs made good.
+    for sector in [0, superblock_copy(image)] {
+        let s = &mut image[sector * 512..sector * 512 + 512];
+        s[8..12].copy_from_slice(&4u32.to_le_bytes());
+        let crc = diskimage::log::crc32(0, &s[..32]);
+        s[32..36].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+fn superblock_torn_setup(image: &mut [u8]) {
+    volume_setup(image);
+    break_crc(image, 0);
+}
+
+/// After persist_superblock_torn's boot: sector 0 is the copy again.
+fn superblock_torn_check(image: &[u8]) -> Result {
+    let copy = superblock_copy(image);
+    if image[..512] != image[copy * 512..copy * 512 + 512] {
+        return Err("sector 0 was not written back from the superblock's copy".into());
+    }
+    Ok(())
+}
+
+/// A volume made on the image's first 16 MiB (its superblock records
+/// 32768 sectors); the image is 32 MiB.
+fn grown_setup(image: &mut [u8]) {
+    volume_setup(&mut image[..16 << 20]);
+}
+
+/// After persist_grown's boot: the superblock still records 16 MiB.
+fn grown_check(image: &[u8]) -> Result {
+    let recorded = u64::from_le_bytes(image[24..32].try_into().unwrap());
+    if recorded != 32768 {
+        return Err(format!("the superblock records {recorded} sectors, not 32768"));
+    }
+    Ok(())
+}
+
+/// A GPT header at LBA 1 and no protective MBR (sector 0 zeros): another
+/// system's disk that gala does not read as a GPT.
+fn not_blank_setup(image: &mut [u8]) {
+    image[512..520].copy_from_slice(b"EFI PART");
+    image[520..524].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+}
+
+/// The image is what `setup` made: the boot wrote nothing.
+fn unchanged(image: &[u8], setup: fn(&mut [u8])) -> Result {
+    let mut want = vec![0u8; image.len()];
+    setup(&mut want);
+    match image.iter().zip(&want).position(|(a, b)| a != b) {
+        None => Ok(()),
+        Some(at) => Err(format!("the disk was written: byte {at} (sector {}) changed", at / 512)),
+    }
 }
 
 /// After persist_partition's boots: the volume (gala's superblock magic)

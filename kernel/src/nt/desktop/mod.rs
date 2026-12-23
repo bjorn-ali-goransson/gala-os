@@ -4228,6 +4228,12 @@ fn ensure_live(shell: &Shell, d: &mut Desktop) -> Result<(), NtStatus> {
             kind.name()
         );
         platform::local_input();
+        // A boot problem the user must know of: C: not kept although the
+        // disk holds a volume (`persist::not_kept`), told once.
+        if let Some((title, text)) = crate::nt::persist::boot_notice() {
+            crate::info!("desktop: session {} told: {title}: {text}", shell.session);
+            d.announce(title, &[text]);
+        }
     } else {
         crate::info!(
             "desktop: session {} is live ({w}x{h}), shown by {} (the console shows {})",

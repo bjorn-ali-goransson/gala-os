@@ -1090,7 +1090,11 @@ image, what the image must hold afterwards).
   disk-backed C:, ARCHITECTURE "A disk-backed C:"): a scenario that
   writes more than the VM's memory (`volume_test`, `memload_test`,
   `office_install`)
-  needs it; without it a disk is left alone (the raw disk tests).
+  needs it; without it a disk is left alone (the raw disk tests). A
+  whole disk is formatted only when blank (its first 34 sectors zeros,
+  as a fresh image is): a setup that writes there makes the boot keep no
+  C: (`persist_not_blank`). A disk holding a gala volume is never
+  formatted: a test that needs a fresh one starts from a fresh image.
 - With `persist` on a disk whose data area has room (a quarter of its
   free space at least 16 MiB) the kernel makes `C:\pagefile.sys`
   (ARCHITECTURE "The page file"): free space drops by its size, and

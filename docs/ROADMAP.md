@@ -10166,7 +10166,13 @@ volume instead).
    CheckSum and PartitionId (0 until measured on Windows).
 2. C: in a partition: done (`persist_partition`; ARCHITECTURE "C: kept
    on the disk"): on a GPT disk C: is the partition of gala's C: type;
-   a partitioned disk without one, or an MBR disk, is never formatted.
+   a partitioned disk without one, or an MBR disk, is never formatted;
+   nor is any disk but a blank one or the installer's C: partition (a
+   gala volume that does not check out, or of a newer layout, is left as
+   it is and C: is not kept that boot). Open: a command that formats or
+   grows C: on request (the installer's erase is the only way now), and
+   growing a volume onto a disk that grew (it keeps the size it was made
+   on).
 3. Booting from the installed disk: the layout done (`boot_from_disk`,
    ARCHITECTURE "Boot"): a GPT whose EFI system partition (FAT32) holds
    the image's boot tree as it is, found by the firmware's removable-media

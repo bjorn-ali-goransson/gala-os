@@ -213,7 +213,8 @@ NT layer's start, the tick seen running, PCI through the ECAM, the disk
 and network drivers set up on their devices, the manifest verified),
 `arm_net_echo` (the kernel's echo server: frames both ways through the
 card), `arm_persist` (C: kept on the disk: formatted by a first boot,
-read back by the second), `arm_clock` (the counter's rate made wrong by
+read back by the second), `arm_persist_newer` (a newer layout's volume
+refused and left as it is), `arm_clock` (the counter's rate made wrong by
 `calwrong`, caught by the RTC check against the PL031, taken again),
 `arm_sched` (`schedtest`: kernel threads
 switched, woken, joined), `arm_fault_ud` and `arm_fault_pagefault` (the
@@ -15195,7 +15196,8 @@ as `\\.\PhysicalDrive<n>` needs.
     `Cancelled`.
   A failure stops at its step (`Failure`: the step, the exit code, the
   error, the words). C: is not written: the first boot from the disk
-  formats it. A machine whose disk has gala's C: partition keeps C:
+  formats it (the partition's type is the request; a partition of that
+  type that already holds a gala volume is mounted, never formatted). A machine whose disk has gala's C: partition keeps C:
   without `persist` on its command line (`persist::installed`, logged),
   as a release's has none.
 - **Into free space** (`install::Mode::FreeSpace`; `gala setup <disk>
@@ -15518,7 +15520,7 @@ carries their data (Write records).
   (or any sector 0 with the boot signature) and no gala volume in sector
   0 keeps no C: either: a disk gala did not make is never formatted, and
   C: is never kept in an MBR partition. Otherwise the whole disk, as
-  before partitions. Each choice is logged (`persist: C: is partition N
+  before partitions, which is formatted only when blank (below). Each choice is logged (`persist: C: is partition N
   of the disk (LBA ..., ... sectors)`). Test: `persist_partition` (an EFI
   system partition before C:'s; the table, the gap and partition 1 stay
   as written). xtask boots BIOS scenarios from the CD first (`-boot
@@ -15573,8 +15575,19 @@ carries their data (Write records).
   data area from the next 4 KiB boundary up to the crash record). The
   active area holds the log of the superblock's generation from its
   start. Fresh disks get layout 3; layout 1 and 2 disks mount as they
-  are; a kernel from before layout 3 formats a layout 3 disk (as one from
-  before layout 2 did a layout 2 one). `append` writes after the last record (rewriting the
+  are (kernels from before the rule below formatted a disk of a newer
+  layout). A layout 3 volume keeps **a copy of the superblock** in the
+  sector after the second area (the data area starts at the next 4 KiB
+  boundary, and the areas end on an odd sector, so that sector is never
+  data); every superblock is written to sector 0, flushed, then to the
+  copy, so a torn or lost sector 0 is mounted from the copy and written
+  back (`persist: C:'s superblock did not check out (...): mounted from
+  its copy ...`), and a copy that is missing or older than sector 0 is
+  rewritten at the mount (an older copy could name an area since
+  reused). The geometry follows the size the superblock records: **a
+  disk that grew keeps its volume as it was made** (`persist: the disk
+  has N sectors, more than the M C:'s volume was made on ...`); growing
+  the volume is not done yet. `append` writes after the last record (rewriting the
   partial last sector) and flushes. When the area is full, `compact`
   writes a snapshot with the next generation into the other area,
   flushes, and only then switches the superblock. **Invariant: a crash
@@ -15586,8 +15599,39 @@ carries their data (Write records).
   not check out (a torn write, damage, a newer format's record, a
   length past the area) is reported (`persist: the change log ends at
   byte N of its area at a record that does not check out ...`); zeros or
-  another generation's bytes are a log's ordinary end. An empty or foreign disk is
-  formatted when mounted.
+  another generation's bytes are a log's ordinary end. Once the log ends
+  on a sector boundary the next sector is written zeros with it, and
+  `format` zeroes each area's first sector, so a volume made over an
+  older one (whose generation also started at 1) never reads its
+  records.
+- **Invariant: a disk is never formatted except on an explicit
+  request.** `Volume::mount` writes nothing but a superblock repair:
+  a disk with nothing of gala's magic in sector 0 or the copy is
+  `NotAVolume`, and a gala volume it must not mount is `Refused`
+  (damaged with no good copy; a newer layout or format, as after a
+  rollback; a disk now smaller than the volume). `Volume::format` makes
+  a volume, and `persist::mount` calls it only for the installer's
+  request, a partition of gala's C: type that holds no volume (the
+  installer leaves C: for the first boot to format), or for a whole
+  disk (`persist`) whose first 34 sectors are all zeros (`persist:
+  formatted the disk (a blank disk)`): a whole disk holding anything
+  there (another system's volume, a GPT whose protective MBR is gone)
+  is someone's. In every other case the boot goes on with C: in memory
+  only, the disk untouched, and says so loudly: `persist: C: is not
+  kept this boot: <why>; the disk is left as it is ...` (an error
+  line), a `volume refused` event whatever the mask (`"why"`:
+  `damaged`, `newer`, `shrunk`, `not blank`), and a notice on the
+  console's desktop when it comes up (`persist::boot_notice`,
+  `desktop: session N told: C: is not kept on the disk: ...`). A
+  refused volume's rollback floor still holds (`persist::floor`, from
+  `Volume::floor_on`): a newer release's disk keeps an older release
+  off it (R8). No command formats a disk yet: the installer (`gala
+  setup --erase`) remakes one. Tests: `persist_superblock_damaged`,
+  `persist_superblock_newer` (and `arm_persist_newer`) and
+  `persist_not_blank` (refused, each image byte for byte as it was),
+  `persist_superblock_torn` (mounted from the copy, sector 0 written
+  back), `persist_grown` (a 16 MiB volume on a 32 MiB disk keeps 16
+  MiB); host tests in `fs::volume`.
 - `nt::persist`: `mount` (after the boot's files and profiles, before
   programs run) replays the log, turns recording on and starts the lazy
   writer; `file::with_fs` notes pending records. **Durability is
