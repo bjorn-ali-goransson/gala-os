@@ -184,7 +184,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Security",
         status: "works",
-        what: "Access tokens, security descriptors, access checks on every open, LSA logons, user profiles, sessions, integrity levels.",
+        what: "Access tokens, security descriptors with Windows' defaults on the system's files and keys, access checks on every open, UAC elevation, LSA logons, user profiles, sessions, integrity levels.",
       },
       {
         name: "Services",

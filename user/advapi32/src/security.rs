@@ -18,6 +18,7 @@ use super::{ERROR_INSUFFICIENT_BUFFER, fail, missing};
 #[cfg_attr(not(target_arch = "x86"), link(name = "kernel32", kind = "raw-dylib"))]
 unsafe extern "system" {
     fn LocalAlloc(flags: u32, bytes: usize) -> *mut u8;
+    fn LocalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn LoadLibraryA(name: *const u8) -> usize;
     fn GetProcAddress(module: usize, name: *const u8) -> usize;
 }
@@ -590,82 +591,107 @@ pub extern "system" fn GetUserNameW(buffer: *mut u16, size: *mut u32) -> i32 {
 
 // ---- Local accounts (the kernel's account database) ----
 //
-// The accounts beyond `gala` are the subkeys of HKLM\SAM\Gala\Users
-// (nt::accounts): their names, and their RID in the value `Rid`. SIDs are
-// the machine's (USER_SUBS without the RID) with that RID.
+// The accounts beyond `gala` are the kernel's (nt::accounts, under
+// HKLM\SAM\Gala\Users, which only SYSTEM opens): their names and RIDs
+// come from GalaAccountNames, as LSA answers anyone's lookups on Windows.
+// SIDs are the machine's (USER_SUBS without the RID) with that RID.
 
-const SAM_USERS: &str = "SAM\\Gala\\Users";
+/// Runs `f` on the entries of GalaAccountNames' list `which` (0: the
+/// local users, 1: the SID-to-name mappings) until it gives an answer.
+pub(crate) fn account_names<T>(which: u32, mut f: impl FnMut(&[u8]) -> Option<T>) -> Option<T> {
+    #[cfg_attr(
+        target_arch = "x86",
+        link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+    )]
+    #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+    unsafe extern "system" {
+        fn GalaAccountNames(which: u32, buffer: *mut u8, length: u32, needed: *mut u32) -> u32;
+    }
+    const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
+    let mut size = 4096u32;
+    for _ in 0..4 {
+        // SAFETY: a plain allocation of `size` bytes, freed below.
+        let p = unsafe { LocalAlloc(0, size as usize) };
+        if p.is_null() {
+            return None;
+        }
+        let mut needed = 0u32;
+        // SAFETY: our buffer of `size` bytes.
+        let status = unsafe { GalaAccountNames(which, p, size, &mut needed) };
+        let found = if status == 0 {
+            // SAFETY: the kernel wrote `needed` bytes there.
+            let all = unsafe { core::slice::from_raw_parts(p, needed.min(size) as usize) };
+            Some(f(all))
+        } else {
+            None
+        };
+        // SAFETY: allocated above.
+        unsafe { LocalFree(p.cast()) };
+        match (found, status) {
+            (Some(answer), _) => return answer,
+            (None, STATUS_BUFFER_TOO_SMALL) if needed > size => size = needed,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The next length-prefixed field of a GalaAccountNames entry (a u32
+/// count of `unit`-byte units, padded to 4 bytes) at `*at`.
+pub(crate) fn account_field<'a>(all: &'a [u8], at: &mut usize, unit: usize) -> Option<&'a [u8]> {
+    let n = u32::from_le_bytes(all.get(*at..*at + 4)?.try_into().ok()?) as usize;
+    let bytes = all.get(*at + 4..*at + 4 + n * unit)?;
+    *at += 4 + (n * unit).div_ceil(4) * 4;
+    Some(bytes)
+}
+
+/// Whether UTF-16LE `bytes` is `name`, ignoring ASCII case.
+fn same_name(bytes: &[u8], name: &[u16]) -> bool {
+    bytes.len() == 2 * name.len()
+        && bytes.chunks_exact(2).zip(name).all(|(b, &c)| {
+            let a = u16::from_le_bytes([b[0], b[1]]);
+            let lower = |c: u16| if (0x41..=0x5a).contains(&c) { c + 0x20 } else { c };
+            lower(a) == lower(c)
+        })
+}
+
+/// Each local user (RID, name as UTF-16LE bytes) until `f` answers.
+fn each_user<T>(mut f: impl FnMut(u32, &[u8]) -> Option<T>) -> Option<T> {
+    account_names(0, |all| {
+        let mut at = 0;
+        while at + 4 <= all.len() {
+            let rid = u32::from_le_bytes(all[at..at + 4].try_into().ok()?);
+            at += 4;
+            let name = account_field(all, &mut at, 2)?;
+            if let Some(answer) = f(rid, name) {
+                return Some(Some(answer));
+            }
+        }
+        Some(None)
+    })
+    .flatten()
+}
 
 /// The RID of account `name` (not `gala`, which ACCOUNTS has).
 fn sam_rid(name: &[u16]) -> Option<u32> {
     if name.is_empty() || name.len() > 200 || name.contains(&u16::from(b'\\')) {
         return None;
     }
-    // `SAM_USERS\name`, NUL-terminated (name is at most 200 characters).
-    let mut path = [0u16; 256];
-    let chars = SAM_USERS
-        .encode_utf16()
-        .chain(core::iter::once(u16::from(b'\\')))
-        .chain(name.iter().copied());
-    for (slot, c) in path.iter_mut().zip(chars) {
-        *slot = c;
-    }
-    let value = [b'R', b'i', b'd', 0].map(u16::from);
-    let mut rid = 0u32;
-    let mut size = 4u32;
-    // RRF_RT_REG_DWORD (0x10).
-    let r = {
-        super::registry::RegGetValueW(
-            0x8000_0002,
-            path.as_ptr(),
-            value.as_ptr(),
-            0x10,
-            core::ptr::null_mut(),
-            (&raw mut rid).cast(),
-            &mut size,
-        )
-    };
-    (r == 0).then_some(rid)
+    each_user(|rid, n| same_name(n, name).then_some(rid))
 }
 
 /// The name of the account with RID `rid` into `out` (NUL-terminated).
 fn sam_name(rid: u32, out: &mut [u16; 256]) -> Option<()> {
-    let mut users = [0u16; 32];
-    for (slot, c) in users.iter_mut().zip(SAM_USERS.encode_utf16()) {
-        *slot = c;
-    }
-    let mut key = 0;
-    // KEY_READ.
-    if super::registry::RegOpenKeyExW(0x8000_0002, users.as_ptr(), 0, 0x2_0019, &mut key) != 0 {
-        return None;
-    }
-    let mut found = None;
-    for index in 0..1024 {
-        let mut name = [0u16; 256];
-        let mut len = 256u32;
-        let r = {
-            super::registry::RegEnumKeyExW(
-                key,
-                index,
-                name.as_mut_ptr(),
-                &mut len,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            )
-        };
-        if r != 0 {
-            break;
+    each_user(|r, n| {
+        if r != rid || n.len() / 2 >= out.len() {
+            return None;
         }
-        if sam_rid(&name[..len as usize]) == Some(rid) {
-            *out = name;
-            found = Some(());
-            break;
+        for (slot, b) in out.iter_mut().zip(n.chunks_exact(2)) {
+            *slot = u16::from_le_bytes([b[0], b[1]]);
         }
-    }
-    super::registry::RegCloseKey(key);
-    found
+        out[n.len() / 2] = 0;
+        Some(())
+    })
 }
 
 // ---- ACLs ----

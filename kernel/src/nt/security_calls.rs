@@ -44,32 +44,204 @@ fn with_token<R>(call: &Call<'_>, f: impl FnOnce(&TokenData) -> R) -> R {
     }
 }
 
-/// What files and keys without a descriptor of their own (those the
-/// boot puts there) have: fixed, whoever asks (as Windows' system files
-/// are): owner Administrators, all access for the boot user `gala`,
-/// Administrators and SYSTEM, reading and executing for BUILTIN\\Users
-/// (inherited by children with `flags`).
-fn default_for(all: u32, read: u32, flags: u8) -> Result<Descriptor, NtStatus> {
-    let user = super::super::token::USER;
-    let dacl = security::allow_acl(&[
-        (all, user, flags),
-        (all, ADMINISTRATORS, flags),
-        (all, LOCAL_SYSTEM, flags),
-        (read, USERS, flags),
-    ])?;
+// The boot's files, directories and keys (and keys and directories a
+// program makes without a descriptor reaching them) have no descriptor
+// stored. They have Windows' layout instead: an explicit DACL at each of
+// the places Windows sets one (`FILE_ANCHORS`, `KEY_ANCHORS`, the users'
+// hives), and below those what that DACL passes on by inheritance, as
+// if the boot had made them there (`security::inherit_from`). So a
+// boot-made file reports, and is checked against, the descriptor it
+// would have on Windows, and a program's new file inherits the same.
+
+const EVERYONE: Sid = Sid::new(1, &[0]);
+const AUTHENTICATED_USERS: Sid = Sid::new(5, &[11]);
+const RESTRICTED: Sid = Sid::new(5, &[12]);
+const CREATOR_OWNER: Sid = security::CREATOR_OWNER;
+const OICI: u8 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+const IO: u8 = security::INHERIT_ONLY_ACE;
+
+const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00a9;
+/// icacls' (M): reading, writing, executing and deleting, not changing
+/// the DACL or the owner.
+const FILE_MODIFY: u32 = 0x0013_01bf;
+/// FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_EA |
+/// FILE_WRITE_ATTRIBUTES (icacls' WD,AD,WEA,WA): what ProgramData and
+/// Public let Users do in a folder: make things (theirs, by CREATOR
+/// OWNER), not change what others made.
+const FILE_CREATE_CHILDREN: u32 = 0x0000_0116;
+/// SYNCHRONIZE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE
+/// (icacls' S,WD,AD,X): `C:\Windows\Temp`'s for Users, who make files
+/// there without listing it.
+const FILE_CREATE_UNLISTED: u32 = 0x0010_0026;
+const KEY_READ: u32 = 0x0002_0019;
+const READ_CONTROL_WRITE_DAC: u32 = READ_CONTROL | WRITE_DAC;
+
+/// A place with Windows' own DACL: its path in lower case (a volume
+/// path without the leading `\`, or a registry name), its owner and its
+/// ACEs (mask, SID, inheritance).
+struct Anchor {
+    path: &'static str,
+    owner: Sid,
+    aces: &'static [(u32, Sid, u8)],
+}
+
+/// Full control for TrustedInstaller, SYSTEM and Administrators (and a
+/// creator, who is one of them), reading and executing for Users: the
+/// Windows tree's and Program Files' (icacls on Windows 11).
+const SYSTEM_TREE: &[(u32, Sid, u8)] = &[
+    (FILE_ALL_ACCESS, TRUSTED_INSTALLER, OICI),
+    (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+    (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+    (FILE_ALL_ACCESS, CREATOR_OWNER, OICI | IO),
+    (FILE_GENERIC_READ_EXECUTE, USERS, OICI),
+];
+
+/// A shared folder anyone may add to, each keeping what they made:
+/// ProgramData's and Public's.
+const SHARED_TREE: &[(u32, Sid, u8)] = &[
+    (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+    (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+    (FILE_ALL_ACCESS, CREATOR_OWNER, OICI | IO),
+    (FILE_GENERIC_READ_EXECUTE, USERS, OICI),
+    (FILE_CREATE_CHILDREN, USERS, CONTAINER_INHERIT_ACE),
+];
+
+/// The volume paths with Windows' explicit DACLs. The root's is Windows'
+/// `C:\`: Authenticated Users may make folders there (not files), and
+/// a folder made there is theirs to change (Modify, inherited); the
+/// rest read it. So a folder the boot makes at the root (`C:\gala`, the
+/// run directory with the run's programs and data, and the trees
+/// scenarios unpack there) is what a user's own working folder at the
+/// root is on Windows: its programs and data readable, new files
+/// anyone's to make and change, the boot's program files still no one's
+/// to replace (Modify has no FILE_DELETE_CHILD).
+const FILE_ANCHORS: &[Anchor] = &[
+    Anchor {
+        path: "",
+        owner: TRUSTED_INSTALLER,
+        aces: &[
+            (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+            (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+            (FILE_GENERIC_READ_EXECUTE, USERS, OICI),
+            (FILE_MODIFY, AUTHENTICATED_USERS, OICI | IO),
+            (FILE_ADD_SUBDIRECTORY, AUTHENTICATED_USERS, 0),
+        ],
+    },
+    Anchor { path: "windows", owner: TRUSTED_INSTALLER, aces: SYSTEM_TREE },
+    Anchor {
+        path: "windows\\temp",
+        owner: LOCAL_SYSTEM,
+        aces: &[
+            (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+            (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+            (FILE_ALL_ACCESS, CREATOR_OWNER, OICI | IO),
+            (FILE_CREATE_UNLISTED, USERS, CONTAINER_INHERIT_ACE),
+        ],
+    },
+    // The registry's files (the log holds the SAM's hashes) and
+    // SYSTEM's profile: SYSTEM's and Administrators' alone.
+    Anchor {
+        path: "windows\\system32\\config",
+        owner: LOCAL_SYSTEM,
+        aces: &[(FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI), (FILE_ALL_ACCESS, ADMINISTRATORS, OICI)],
+    },
+    Anchor { path: "program files", owner: TRUSTED_INSTALLER, aces: SYSTEM_TREE },
+    Anchor { path: "program files (x86)", owner: TRUSTED_INSTALLER, aces: SYSTEM_TREE },
+    Anchor { path: "programdata", owner: LOCAL_SYSTEM, aces: SHARED_TREE },
+    Anchor {
+        path: "users",
+        owner: LOCAL_SYSTEM,
+        aces: &[
+            (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+            (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+            (FILE_GENERIC_READ_EXECUTE, USERS, OICI),
+            (FILE_GENERIC_READ_EXECUTE, EVERYONE, OICI),
+        ],
+    },
+    Anchor { path: "users\\public", owner: LOCAL_SYSTEM, aces: SHARED_TREE },
+];
+
+/// The machine's and the users' roots: SYSTEM's and Administrators',
+/// read by everyone (their hives have their own).
+const REGISTRY_ROOT: &[(u32, Sid, u8)] = &[
+    (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+    (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+    (KEY_READ, EVERYONE, CONTAINER_INHERIT_ACE),
+];
+
+/// HKLM\SOFTWARE's and HKLM\SYSTEM's: full control for SYSTEM,
+/// Administrators and TrustedInstaller (and a creator), reading for
+/// Users.
+const MACHINE_HIVE: &[(u32, Sid, u8)] = &[
+    (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+    (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+    (KEY_ALL_ACCESS, TRUSTED_INSTALLER, CONTAINER_INHERIT_ACE),
+    (KEY_ALL_ACCESS, CREATOR_OWNER, CONTAINER_INHERIT_ACE | IO),
+    (KEY_READ, USERS, CONTAINER_INHERIT_ACE),
+];
+
+/// HKLM\SAM's and HKLM\SECURITY's (regedit's Permissions on Windows):
+/// SYSTEM all access; Administrators READ_CONTROL and WRITE_DAC only (an
+/// administrator may change the DACL, not read the secrets without
+/// doing so); nobody else anything.
+const SECRET_HIVE: &[(u32, Sid, u8)] = &[
+    (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+    (READ_CONTROL_WRITE_DAC, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+];
+
+const KEY_ANCHORS: &[Anchor] = &[
+    Anchor { path: "\\registry", owner: ADMINISTRATORS, aces: REGISTRY_ROOT },
+    Anchor { path: "\\registry\\machine", owner: ADMINISTRATORS, aces: REGISTRY_ROOT },
+    Anchor { path: "\\registry\\machine\\sam", owner: ADMINISTRATORS, aces: SECRET_HIVE },
+    Anchor { path: "\\registry\\machine\\security", owner: ADMINISTRATORS, aces: SECRET_HIVE },
+    Anchor { path: "\\registry\\machine\\software", owner: ADMINISTRATORS, aces: MACHINE_HIVE },
+    Anchor { path: "\\registry\\machine\\system", owner: ADMINISTRATORS, aces: MACHINE_HIVE },
+    Anchor { path: "\\registry\\user", owner: ADMINISTRATORS, aces: REGISTRY_ROOT },
+    Anchor {
+        path: "\\registry\\user\\.default",
+        owner: LOCAL_SYSTEM,
+        aces: &[
+            (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+            (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+            (KEY_READ, USERS, CONTAINER_INHERIT_ACE),
+        ],
+    },
+];
+
+/// Where nothing is inherited: SYSTEM's and Administrators' (what a
+/// creator with an administrator's default DACL would give).
+const FALLBACK: &[(u32, Sid, u8)] =
+    &[(FILE_ALL_ACCESS, LOCAL_SYSTEM, 0), (FILE_ALL_ACCESS, ADMINISTRATORS, 0)];
+const KEY_FALLBACK: &[(u32, Sid, u8)] =
+    &[(KEY_ALL_ACCESS, LOCAL_SYSTEM, 0), (KEY_ALL_ACCESS, ADMINISTRATORS, 0)];
+
+/// An anchor's descriptor: its owner, SYSTEM's group, its DACL
+/// auto-inherited (and protected below the root, as Windows' are).
+fn anchor_descriptor(
+    owner: Sid,
+    aces: &[(u32, Sid, u8)],
+    top: bool,
+) -> Result<Descriptor, NtStatus> {
+    let mut control = SE_DACL_PRESENT | security::SE_DACL_AUTO_INHERITED;
+    if !top {
+        control |= security::SE_DACL_PROTECTED;
+    }
     Ok(Descriptor {
-        control: SE_DACL_PRESENT,
-        owner: Some(ADMINISTRATORS),
+        control,
+        owner: Some(owner),
         group: Some(LOCAL_SYSTEM),
-        dacl: Some(dacl),
+        dacl: Some(security::allow_acl(aces)?),
         sacl: None,
     })
 }
 
-fn file_default(directory: bool) -> Result<Descriptor, NtStatus> {
-    const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00a9;
-    let flags = if directory { OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE } else { 0 };
-    default_for(FILE_ALL_ACCESS, FILE_GENERIC_READ_EXECUTE, flags)
+/// Whether `path` (UTF-16) is `lower` (ASCII, lower case), ignoring case.
+fn same_path(path: &[u16], lower: &str) -> bool {
+    path.len() == lower.len()
+        && path
+            .iter()
+            .zip(lower.bytes())
+            .all(|(&c, p)| u8::try_from(c).is_ok_and(|c| c.to_ascii_lowercase() == p))
 }
 
 /// NT SERVICE\\TrustedInstaller, the owner of Windows' system files.
@@ -84,7 +256,6 @@ const TRUSTED_INSTALLER: Sid =
 /// FILE_DELETE_CHILD on its directory, as on Windows. A copy is the
 /// copier's (its descriptor inherited from where it goes).
 fn program_file_default() -> Result<Descriptor, NtStatus> {
-    const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00a9;
     let dacl = security::allow_acl(&[
         (FILE_ALL_ACCESS, TRUSTED_INSTALLER, 0),
         (FILE_GENERIC_READ_EXECUTE, ADMINISTRATORS, 0),
@@ -100,32 +271,177 @@ fn program_file_default() -> Result<Descriptor, NtStatus> {
     })
 }
 
-fn key_default() -> Result<Descriptor, NtStatus> {
-    const KEY_READ: u32 = 0x0002_0019;
-    default_for(KEY_ALL_ACCESS, KEY_READ, CONTAINER_INHERIT_ACE)
+/// One node on the way from a tree's root to a file (`node_descriptor`).
+struct Step {
+    stored: Option<alloc::vec::Vec<u8>>,
+    directory: bool,
+    program: bool,
+    anchor: Option<&'static Anchor>,
 }
 
-/// The descriptor of file system node `node` (its own or the default).
+/// The descriptor of file system node `node`: its own, else (a boot
+/// file or directory) Windows' layout's (`FILE_ANCHORS`), inherited down
+/// from the nearest node above it that has one of its own or is an
+/// anchor. The boot's program files have a system file's.
 fn node_descriptor(node: NodeId) -> Result<Descriptor, NtStatus> {
-    let stored = file::with_fs(|fs| {
-        fs.node(node).map(|n| {
-            (n.security.as_deref().map(Descriptor::parse), n.is_dir(), n.is_program_file())
-        })
-    });
-    match stored {
-        Some((Some(d), _, _)) => d,
-        Some((None, _, true)) => program_file_default(),
-        Some((None, directory, false)) => file_default(directory),
-        None => Err(NtStatus::FILE_DELETED),
-    }
+    use crate::mm::heap::TryVec;
+    let steps = file::with_fs(|fs| -> Result<alloc::vec::Vec<Step>, NtStatus> {
+        let mut ids = alloc::vec::Vec::new();
+        let mut at = node;
+        loop {
+            let n = fs.node(at).ok_or(NtStatus::FILE_DELETED)?;
+            ids.try_push(at).map_err(|_| NtStatus::NO_MEMORY)?;
+            // A boot file with no descriptor needs nothing above it.
+            if ids.len() == 1 && n.security.is_none() && n.is_program_file() {
+                break;
+            }
+            if n.security.is_some() || at == n.volume() || n.parent() == at {
+                break;
+            }
+            at = n.parent();
+        }
+        ids.reverse();
+        // The anchors are C:'s (the root tree's); another volume's root
+        // has the root's DACL.
+        let top = ids[0];
+        let c_tree = fs.node(top).is_some_and(|n| n.volume() == crate::fs::ramfs::ROOT);
+        let at_root = fs.node(top).is_some_and(|n| top == n.volume() || n.parent() == top);
+        // The path so far, without its leading `\`: the walk may have
+        // stopped at a node with a descriptor of its own, and anchors
+        // below it are still matched by their full path.
+        let mut path = if at_root {
+            alloc::vec::Vec::new()
+        } else {
+            let mut p = fs.path_of(top).map_err(|_| NtStatus::NO_MEMORY)?;
+            p.remove(0);
+            p
+        };
+        let mut steps = alloc::vec::Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let n = fs.node(id).ok_or(NtStatus::FILE_DELETED)?;
+            if i > 0 {
+                if !path.is_empty() {
+                    path.try_push(u16::from(b'\\')).map_err(|_| NtStatus::NO_MEMORY)?;
+                }
+                path.try_extend_from_slice(n.name()).map_err(|_| NtStatus::NO_MEMORY)?;
+            }
+            let anchor = if i == 0 && at_root {
+                Some(&FILE_ANCHORS[0])
+            } else if c_tree {
+                FILE_ANCHORS[1..].iter().find(|a| same_path(&path, a.path))
+            } else {
+                None
+            };
+            let stored = match n.security.as_deref() {
+                Some(b) => Some(security::copy_bytes(b)?),
+                None => None,
+            };
+            steps
+                .try_push(Step {
+                    stored,
+                    directory: n.is_dir(),
+                    program: n.is_program_file(),
+                    anchor,
+                })
+                .map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(steps)
+    })?;
+    fold_steps(&steps)
 }
 
-fn key_descriptor(id: registry::KeyId) -> Result<Descriptor, NtStatus> {
-    let stored = registry::with(|r| Ok(r.security(id)?.0.map(Descriptor::parse)))?;
-    match stored {
-        Some(d) => d,
-        None => key_default(),
+/// The descriptor of the last of `steps` (root first): the deepest one
+/// with a descriptor of its own or an anchor's, inherited the rest of
+/// the way down.
+fn fold_steps(steps: &[Step]) -> Result<Descriptor, NtStatus> {
+    let last = steps.len().checked_sub(1).ok_or(NtStatus::FILE_DELETED)?;
+    if steps[last].stored.is_none() && steps[last].program {
+        return program_file_default();
     }
+    let start = steps
+        .iter()
+        .rposition(|s| s.stored.is_some() || s.anchor.is_some())
+        .ok_or(NtStatus::FILE_DELETED)?;
+    let own = |s: &Step| -> Result<Descriptor, NtStatus> {
+        match (&s.stored, s.anchor) {
+            (Some(b), _) => Descriptor::parse(b),
+            (None, Some(a)) => anchor_descriptor(a.owner, a.aces, a.path.is_empty()),
+            (None, None) => Err(NtStatus::FILE_DELETED),
+        }
+    };
+    let mut d = own(&steps[start])?;
+    for s in &steps[start + 1..] {
+        d = if s.stored.is_none() && s.program {
+            program_file_default()?
+        } else {
+            security::inherit_from(&d, s.directory, &FILE_MAPPING, FALLBACK)?
+        };
+    }
+    Ok(d)
+}
+
+/// The DACL a user's hive (`HKEY_USERS\<SID>`, `<SID>_Classes`) has on
+/// Windows: full control for the user, SYSTEM and Administrators,
+/// reading for RESTRICTED.
+fn user_hive(name: &[u16]) -> Option<Sid> {
+    let prefix = "\\registry\\user\\";
+    if name.len() <= prefix.len() || !same_path(&name[..prefix.len()], prefix) {
+        return None;
+    }
+    let rest = &name[prefix.len()..];
+    if rest.contains(&u16::from(b'\\')) {
+        return None;
+    }
+    let suffix = "_classes";
+    let text = if rest.len() > suffix.len() && same_path(&rest[rest.len() - suffix.len()..], suffix)
+    {
+        &rest[..rest.len() - suffix.len()]
+    } else {
+        rest
+    };
+    super::super::accounts::parse_sid_text(text)
+}
+
+/// The descriptor of key `id`: its own, else Windows' layout's
+/// (`KEY_ANCHORS` and the users' hives), inherited down from the nearest
+/// key above it that has one of its own or is an anchor.
+fn key_descriptor(id: registry::KeyId) -> Result<Descriptor, NtStatus> {
+    use crate::mm::heap::TryVec;
+    let chain = registry::with(|r| r.security_chain(id))?;
+    let mut name: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
+    // (stored, anchor, the user of a hive) for each key, root first.
+    let mut start = None;
+    let mut found: alloc::vec::Vec<(Option<&'static Anchor>, Option<Sid>)> = alloc::vec::Vec::new();
+    for (i, (part, stored)) in chain.iter().enumerate() {
+        name.try_push(u16::from(b'\\')).map_err(|_| NtStatus::NO_MEMORY)?;
+        name.try_extend_from_slice(part).map_err(|_| NtStatus::NO_MEMORY)?;
+        let anchor = KEY_ANCHORS.iter().find(|a| same_path(&name, a.path));
+        let hive = if anchor.is_none() { user_hive(&name) } else { None };
+        if stored.is_some() || anchor.is_some() || hive.is_some() {
+            start = Some(i);
+        }
+        found.try_push((anchor, hive)).map_err(|_| NtStatus::NO_MEMORY)?;
+    }
+    let start = start.ok_or(NtStatus::INVALID_HANDLE)?;
+    let mut d = match (&chain[start].1, found[start]) {
+        (Some(b), _) => Descriptor::parse(b)?,
+        (None, (Some(a), _)) => anchor_descriptor(a.owner, a.aces, start == 0)?,
+        (None, (None, Some(user))) => anchor_descriptor(
+            user,
+            &[
+                (KEY_ALL_ACCESS, user, CONTAINER_INHERIT_ACE),
+                (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+                (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+                (KEY_READ, RESTRICTED, CONTAINER_INHERIT_ACE),
+            ],
+            false,
+        )?,
+        (None, (None, None)) => return Err(NtStatus::INVALID_HANDLE),
+    };
+    for _ in &chain[start + 1..] {
+        d = security::inherit_from(&d, true, &KEY_MAPPING, KEY_FALLBACK)?;
+    }
+    Ok(d)
 }
 
 /// The descriptor `object` has of its own (stored, or its type's
@@ -597,16 +913,129 @@ pub(super) fn check_key(
     desired: u32,
     backup: bool,
 ) -> Result<u32, NtStatus> {
-    with_access_token(call, |t| {
+    check_key_as(call, id, desired, backup, "open")
+}
+
+fn check_key_as(
+    call: &Call<'_>,
+    id: registry::KeyId,
+    desired: u32,
+    backup: bool,
+    what: &str,
+) -> Result<u32, NtStatus> {
+    let result = with_access_token(call, |t| {
         let d = key_descriptor(id)?;
         security::access_check(&d, t, desired, &KEY_MAPPING, backup)
-    })
+    });
+    if let Err(status @ NtStatus::ACCESS_DENIED) = result {
+        let name = registry::with(|r| r.full_name(id)).unwrap_or_default();
+        denied_open(call, "key", "", &name, what, desired, status);
+    }
+    result
 }
 
 /// Creating a subkey of `parent` needs KEY_CREATE_SUB_KEY on it.
 pub(super) fn check_key_create(call: &Call<'_>, parent: registry::KeyId) -> Result<(), NtStatus> {
     const KEY_CREATE_SUB_KEY: u32 = 0x0004;
-    check_key(call, parent, KEY_CREATE_SUB_KEY, false).map(drop)
+    check_key_as(call, parent, KEY_CREATE_SUB_KEY, false, "create a subkey of").map(drop)
+}
+
+/// UTF-16 text as it is (unpaired surrogates replaced), for log lines.
+struct Plain<'a>(&'a [u16]);
+
+impl core::fmt::Display for Plain<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write;
+        for c in char::decode_utf16(self.0.iter().copied()) {
+            f.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER))?;
+        }
+        Ok(())
+    }
+}
+
+/// Who a token is, for a refusal's record: its user, its integrity
+/// level, and whether it is an administrator's filtered or elevated
+/// half or an impersonation.
+struct Who {
+    user: Sid,
+    level: u32,
+    elevation_type: u32,
+    impersonating: bool,
+}
+
+impl core::fmt::Display for Who {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let level = match self.level {
+            0 => "Untrusted",
+            0x1000 => "Low",
+            0x2000 => "Medium",
+            0x2100 => "Medium Plus",
+            0x3000 => "High",
+            0x4000 => "System",
+            _ => "other",
+        };
+        write!(f, "{} at {level}", self.user)?;
+        match self.elevation_type {
+            2 => f.write_str(", elevated")?,
+            3 => f.write_str(", filtered (not elevated)")?,
+            _ => {}
+        }
+        if self.impersonating {
+            f.write_str(", impersonating")?;
+        }
+        Ok(())
+    }
+}
+
+/// How many file and key opens were refused (the first ones, then every
+/// hundredth, are log lines).
+static OPEN_DENIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Records that `call`'s process may not `what` (open, create, create a
+/// subkey of) file or key `name` (`prefix` before it: `C:` for a volume
+/// path) with `access` (for a file's creation: of its directory): an `access denied` event
+/// in the `file` category with the object, the token and the access, and
+/// a `security:` warning for the first 64 and every hundredth after.
+fn denied_open(
+    call: &Call<'_>,
+    kind: &str,
+    prefix: &str,
+    name: &[u16],
+    what: &str,
+    access: u32,
+    status: NtStatus,
+) {
+    let who = with_token(call, |t| Who {
+        user: t.user.sid,
+        level: t.integrity_level(),
+        elevation_type: t.elevation_type,
+        impersonating: t.level().is_some(),
+    });
+    let n = OPEN_DENIALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 64 || n.is_multiple_of(100) {
+        crate::warn!(
+            "security: pid {} ({}) may not {what} {kind} {prefix}{}: access {access:#010x}{} \
+             denied to token {who}: {:#010x} ({n} file and key refusals so far)",
+            call.process.id,
+            call.process.name,
+            Plain(name),
+            if what == "create" && kind != "key" { " of its directory" } else { "" },
+            status.0,
+        );
+    }
+    crate::events::emit(
+        crate::events::Category::File,
+        "access denied",
+        format_args!(
+            r#""by":{},"type":"{kind}","what":"{what}","name":{},"desired":{access},"user":"{}","integrity":{},"elevation_type":{},"status":{}"#,
+            call.process.id,
+            crate::events::Utf16(name),
+            who.user,
+            who.level,
+            who.elevation_type,
+            status.0
+        ),
+    );
 }
 
 // Directory and file rights the checks use.
@@ -635,7 +1064,9 @@ pub(super) fn file_access(
     let (node, parent) = file::lookup_path(path)?;
     let backup = options & FILE_OPEN_FOR_BACKUP_INTENT != 0;
     let maximum = desired & security::MAXIMUM_ALLOWED != 0;
-    with_access_token(call, |t| {
+    // What a refused creation needed of the directory (for the record).
+    let mut needed = 0;
+    let result = with_access_token(call, |t| {
         let parent_grants = match parent {
             Some(p) => {
                 let pd = node_descriptor(p)?;
@@ -655,6 +1086,7 @@ pub(super) fn file_access(
                 FILE_ADD_FILE
             };
             if parent_grants & need == 0 {
+                needed = need;
                 return Err(NtStatus::ACCESS_DENIED);
             }
             return Ok(FILE_MAPPING.map(desired));
@@ -678,7 +1110,24 @@ pub(super) fn file_access(
             }
             Err(e) => Err(e),
         }
-    })
+    });
+    if let Err(status @ NtStatus::ACCESS_DENIED) = result {
+        let name = file::with_fs(|fs| match (node, parent) {
+            (Some(n), _) => fs.path_of(n).ok(),
+            (None, Some(p)) => file::components(&path.name, path.start != crate::fs::ramfs::ROOT)
+                .ok()
+                .and_then(|parts| parts.last().and_then(|last| fs.entry_path(p, last).ok())),
+            (None, None) => None,
+        });
+        let (what, access) = if needed != 0 { ("create", needed) } else { ("open", desired) };
+        let directory = match node {
+            Some(n) => file::with_fs(|fs| fs.node(n).is_some_and(|n| n.is_dir())),
+            None => options & FILE_DIRECTORY_FILE != 0,
+        };
+        let kind = if directory { "directory" } else { "file" };
+        denied_open(call, kind, "C:", name.as_deref().unwrap_or(&[]), what, access, status);
+    }
+    result
 }
 
 /// Runs `f` on the caller's effective token if it may act for the

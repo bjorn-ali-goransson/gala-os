@@ -78,6 +78,9 @@ pub type KeyId = usize;
 /// The root, `\REGISTRY`.
 pub const ROOT: KeyId = 0;
 
+/// A key on the way down to another: its name and stored descriptor.
+pub type ChainLink = (Vec<u16>, Option<Vec<u8>>);
+
 pub struct Value {
     pub name: Vec<u16>,
     pub kind: u32,
@@ -268,6 +271,30 @@ impl Registry {
     pub fn security(&self, id: KeyId) -> Result<(Option<&[u8]>, KeyId), NtStatus> {
         let n = self.node(id)?;
         Ok((n.security.as_deref(), n.parent))
+    }
+
+    /// The keys from the root down to `id` (`id` last): each one's name
+    /// and stored descriptor (copied), what `security_calls` folds into
+    /// the descriptor of a key that has none of its own.
+    pub fn security_chain(&self, id: KeyId) -> Result<Vec<ChainLink>, NtStatus> {
+        let mut chain = Vec::new();
+        let mut at = id;
+        loop {
+            let n = self.node(at)?;
+            let mut name = Vec::new();
+            name.try_extend_from_slice(&n.name).map_err(nomem)?;
+            let stored = match n.security.as_deref() {
+                Some(b) => Some(copy_bytes(b).ok_or(NtStatus::NO_MEMORY)?),
+                None => None,
+            };
+            chain.try_push((name, stored)).map_err(nomem)?;
+            if at == ROOT {
+                break;
+            }
+            at = n.parent;
+        }
+        chain.reverse();
+        Ok(chain)
     }
 
     pub fn set_security(&mut self, id: KeyId, sd: Vec<u8>) -> Result<(), NtStatus> {

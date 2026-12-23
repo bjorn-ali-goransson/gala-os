@@ -18,9 +18,11 @@
 //! - WritePrivateProfileStringW with a NULL value deletes the key, with a
 //!   NULL key the whole section.
 //! - A file name without a path is in the Windows directory
-//!   (GetProfileStringW/WriteProfileStringW: win.ini there).
+//!   (GetProfileStringW/WriteProfileStringW: win.ini there), which only
+//!   an elevated program writes: unelevated, both writes fail with
+//!   ERROR_ACCESS_DENIED (`kernel32_misc_admin` runs the elevated half).
 
-use super::{Checks, Handle};
+use super::{Checks, GetLastError, Handle};
 
 type Bool = i32;
 
@@ -144,6 +146,39 @@ fn put_file(p: &[u16; 300], bytes: &[u8]) {
         let mut n = 0;
         WriteFile(h, bytes.as_ptr(), bytes.len() as u32, &mut n, core::ptr::null_mut());
         CloseHandle(h);
+    }
+}
+
+const ERROR_ACCESS_DENIED: u64 = 5;
+
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> Bool;
+    fn GetTokenInformation(
+        token: Handle,
+        class: u32,
+        info: *mut u8,
+        length: u32,
+        returned: *mut u32,
+    ) -> Bool;
+}
+
+/// Whether this process's token is elevated (TokenElevation), as an
+/// administrator's full token or SYSTEM's is.
+fn elevated() -> bool {
+    const TOKEN_QUERY: u32 = 8;
+    const TOKEN_ELEVATION: u32 = 20;
+    let mut token: Handle = core::ptr::null_mut();
+    let mut elevated = 0u32;
+    let mut n = 0;
+    // SAFETY: our process's token, into our variables.
+    unsafe {
+        if OpenProcessToken(usize::MAX as Handle, TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let ok = GetTokenInformation(token, TOKEN_ELEVATION, (&raw mut elevated).cast(), 4, &mut n);
+        CloseHandle(token);
+        ok != 0 && elevated != 0
     }
 }
 
@@ -336,18 +371,30 @@ pub fn profiles(c: &mut Checks) -> Result<(), u32> {
         DeleteFileW(f);
 
         // A bare name is in the Windows directory; win.ini is there too.
+        // The Windows directory is the administrators': an unelevated
+        // program (not virtualized: this one is 64-bit) is refused both,
+        // with ERROR_ACCESS_DENIED; an elevated one writes them
+        // (kernel32_misc_admin).
         let mut windir = [0u16; 260];
         GetWindowsDirectoryW(windir.as_mut_ptr(), 260);
         let bare = w("gala_profile_test.ini");
-        c.ok(
-            WritePrivateProfileStringW(
-                w("A").as_ptr(),
-                w("b").as_ptr(),
-                w("c").as_ptr(),
-                bare.as_ptr(),
-            ) != 0,
-            0,
-        )?;
+        let written = WritePrivateProfileStringW(
+            w("A").as_ptr(),
+            w("b").as_ptr(),
+            w("c").as_ptr(),
+            bare.as_ptr(),
+        );
+        if !elevated() {
+            c.ok(written == 0, 0)?;
+            c.eq(GetLastError().into(), ERROR_ACCESS_DENIED)?;
+            c.ok(
+                WriteProfileStringW(w("GalaTest").as_ptr(), w("x").as_ptr(), w("1").as_ptr()) == 0,
+                0,
+            )?;
+            c.eq(GetLastError().into(), ERROR_ACCESS_DENIED)?;
+            return Ok(());
+        }
+        c.ok(written != 0, 0)?;
         let full = path(&windir, "gala_profile_test.ini");
         c.ok(file_bytes(&full, &mut bytes) > 0, 0)?;
         DeleteFileW(full.as_ptr());

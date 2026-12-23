@@ -552,6 +552,71 @@ pub(super) fn impersonate_pipe_client(end: &super::super::pipe::PipeEnd) -> NtSt
     NtStatus::SUCCESS
 }
 
+/// GalaAccountNames(Which, Buffer, Length, *ReturnLength): the account
+/// database's names, for anyone, as LSA's lookups (LookupAccountNameW,
+/// LookupAccountSidW) answer anyone on Windows while the database itself
+/// (HKLM\SAM) is SYSTEM's alone. Which 0: the local users, each entry
+/// (RID: u32, characters: u32, the name in UTF-16, padded to 4 bytes);
+/// 1: the SID-to-name mappings, each (SID bytes: u32, the SID padded to
+/// 4, domain characters: u32, the domain padded, account characters:
+/// u32, the account padded; no account for a domain's own). Nothing
+/// else of an account (its password hash) leaves the kernel.
+/// STATUS_BUFFER_TOO_SMALL with the size needed in *ReturnLength.
+pub(super) fn gala_account_names(call: &mut Call<'_>) -> NtStatus {
+    let (which, buffer, length, needed) =
+        (arg!(call, 0) as u32, arg!(call, 1), arg!(call, 2) as usize, arg!(call, 3));
+    let mut out: Vec<u8> = Vec::new();
+    fn put(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), NtStatus> {
+        out.try_extend_from_slice(&(bytes.len() as u32).to_le_bytes())
+            .map_err(|_| NtStatus::NO_MEMORY)?;
+        out.try_extend_from_slice(bytes).map_err(|_| NtStatus::NO_MEMORY)?;
+        while !out.len().is_multiple_of(4) {
+            out.try_push(0).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(())
+    }
+    fn units(out: &mut Vec<u8>, text: &[u16]) -> Result<(), NtStatus> {
+        out.try_extend_from_slice(&(text.len() as u32).to_le_bytes())
+            .map_err(|_| NtStatus::NO_MEMORY)?;
+        for c in text {
+            out.try_extend_from_slice(&c.to_le_bytes()).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        while !out.len().is_multiple_of(4) {
+            out.try_push(0).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(())
+    }
+    let built = match which {
+        0 => super::super::accounts::local_users().and_then(|users| {
+            for (name, rid) in users {
+                out.try_extend_from_slice(&rid.to_le_bytes()).map_err(|_| NtStatus::NO_MEMORY)?;
+                units(&mut out, &name)?;
+            }
+            Ok(())
+        }),
+        1 => super::super::accounts::name_mappings().and_then(|mappings| {
+            for (sid, domain, account) in mappings {
+                put(&mut out, &sid)?;
+                units(&mut out, &domain)?;
+                units(&mut out, &account)?;
+            }
+            Ok(())
+        }),
+        _ => Err(NtStatus::INVALID_PARAMETER),
+    };
+    tri!(built);
+    if needed != 0 {
+        tri!(call.write_u32(needed, out.len() as u32));
+    }
+    if length < out.len() {
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    match call.process.write(buffer, &out) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(_) => NtStatus::ACCESS_VIOLATION,
+    }
+}
+
 /// GalaLogonUser(*UserName, *Domain, *Password, LogonType, *TokenHandle):
 /// LogonUserW's logon (nt::accounts) as gala's own service: a primary
 /// token handle with TOKEN_ALL_ACCESS; STATUS_LOGON_FAILURE.

@@ -561,16 +561,24 @@ pub(super) fn nt_create_key(call: &mut Call<'_>) -> NtStatus {
     }
     // A new key needs KEY_CREATE_SUB_KEY on its parent (the access check,
     // docs/SECURITY.md S3); an existing one is opened as NtOpenKey would.
+    // Where the parents are missing too (they are made with it), the
+    // deepest key that exists is the one asked.
     let existing = registry::with(|r| Ok(r.lookup(start, &name).ok()));
     if let Ok(None) = existing {
-        let split = name.iter().rposition(|&c| c == u16::from(b'\\'));
-        let parent = match split {
-            Some(i) => registry::with(|r| r.lookup(start, &name[..i])),
-            None => Ok(start),
+        let mut end = name.len();
+        let parent = loop {
+            let split = name[..end].iter().rposition(|&c| c == u16::from(b'\\'));
+            match split {
+                Some(i) => {
+                    if let Ok(id) = registry::with(|r| r.lookup(start, &name[..i])) {
+                        break id;
+                    }
+                    end = i;
+                }
+                None => break start,
+            }
         };
-        if let Ok(parent) = parent {
-            tri!(super::security_calls::check_key_create(call, parent));
-        }
+        tri!(super::security_calls::check_key_create(call, parent));
     }
     let made = registry::with(|r| {
         let (id, created) = r.create(start, &name, options, &class, now)?;

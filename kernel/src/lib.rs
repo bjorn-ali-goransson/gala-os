@@ -602,11 +602,14 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // their (percent-encoded) command-line arguments in the same order;
     // `cwd=C:/dir` (percent-encoded) is their current directory (default
     // C:\gala).
-    // `as=system`: they run as SYSTEM (the services' account), else as
-    // the boot user (nt::token).
+    // `as=system`: they run as SYSTEM (the services' account); `as=admin`:
+    // as the boot user elevated; else as the boot user (nt::token).
     // `wait=all`: a program has ended when the processes it left running
     // have too (sshd -d hands its connection to sshd-session and exits).
     nt::token::set_boot_system(cmdline.value("as") == Some("system"));
+    // `as=admin`: as the boot user elevated (its full token), as
+    // "Run as administrator" answered Yes starts a program.
+    nt::token::set_boot_admin(cmdline.value("as") == Some("admin"));
     let wait_all = cmdline.value("wait") == Some("all");
     // `failpoint=heap:every:97,...` (and `failseed=<n>`): fault injection
     // while the programs run (kernel/src/failpoint.rs).
@@ -2038,12 +2041,7 @@ fn start_program(
     };
     match nt::process::spawn_from_pe(file_name, directory, &data, args, None, console, false) {
         Ok((process, _thread)) => {
-            info!(
-                "start: {} (pid {}, as {})",
-                process.name,
-                process.id,
-                if nt::token::boot_system() { "SYSTEM" } else { "the boot user" }
-            );
+            info!("start: {} (pid {}, as {})", process.name, process.id, nt::token::boot_account());
             Some(process)
         }
         Err(e) => {

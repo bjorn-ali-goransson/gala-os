@@ -1,8 +1,9 @@
 //! DPAPI: CryptProtectData / CryptUnprotectData. Windows protects with the
-//! user's master key; gala has one user and nothing persists across boots,
-//! so the master key is 32 random bytes made on first use and kept in the
-//! registry (HKLM\SOFTWARE\gala\DPAPI, MasterKey: in memory, readable by
-//! that user's processes, which is DPAPI's scope). A blob is gala's own:
+//! user's master key, kept in the user's profile; gala's is 32 random
+//! bytes made on first use and kept in the user's own registry
+//! (HKCU\Software\gala\DPAPI, MasterKey: readable by that user's
+//! processes, which is DPAPI's scope; another user's programs neither read
+//! nor change it). A blob is gala's own:
 //! "GDP1", a random IV, an HMAC-SHA256 over the rest, then AES-256-CBC of
 //! (description length, description, data); the keys come from the master
 //! key and the optional entropy (HMAC-SHA256). The cryptography is gala's
@@ -123,7 +124,7 @@ unsafe extern "system" {
     fn LocalFree(p: *mut u8) -> *mut u8;
 }
 
-const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+const HKEY_CURRENT_USER: usize = 0x8000_0001;
 const KEY_ALL_ACCESS: u32 = 0xf003f;
 const REG_BINARY: u32 = 3;
 const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 8;
@@ -203,13 +204,13 @@ fn hmac(a: &Api, key: &[u8], parts: &[&[u8]]) -> Option<[u8; 32]> {
 /// The user's master key (made on first use).
 fn master_key(a: &Api) -> Option<[u8; 32]> {
     let mut key = 0;
-    let path = wide("SOFTWARE\\gala\\DPAPI");
+    let path = wide("Software\\gala\\DPAPI");
     let name = wide("MasterKey");
     let mut value = [0u8; 32];
     // SAFETY: registry and bcrypt calls with buffers of ours.
     unsafe {
         let r = (a.reg_create)(
-            HKEY_LOCAL_MACHINE,
+            HKEY_CURRENT_USER,
             path.as_ptr(),
             0,
             core::ptr::null(),
@@ -494,7 +495,7 @@ fn process_salt(a: &Api) -> Option<[u8; 32]> {
 
 /// CryptProtectMemory's work: AES-256 in CBC mode with a zero IV and no
 /// padding, in place (the length is a multiple of 16), under a key from
-/// the machine's DPAPI master key (which lives until restart) and, for
+/// the user's DPAPI master key and, for
 /// the process scope, a random secret of this process.
 pub(crate) fn protect_memory(buf: &mut [u8], scope: MemoryScope, encrypt: bool) -> bool {
     let Some(a) = api() else { return fail(ERROR_NOT_ENOUGH_MEMORY, false) };

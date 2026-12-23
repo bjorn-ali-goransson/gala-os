@@ -397,6 +397,7 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f1f, &[H, U, U, U, U]),     // NtQuerySecurityObject
     (0x7f20, &[H, U, Sd]),          // NtSetSecurityObject
     (0x7f21, &[Us, Us, Us, U, Oh]), // GalaLogonUser
+    (0x7f2f, &[U, U, U, U]),        // GalaAccountNames
     (0x7f22, &[U]),                 // NtAllocateLocallyUniqueId
     (0x7f24, &[Oh, U, Oa]),         // NtCreateDirectoryObject
     // GENERIC_MAPPING is four ULONGs; the result is self-relative.

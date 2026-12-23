@@ -14,6 +14,13 @@ name = "access_test"
 version = "0.1.0"
 
 [[package]]
+name = "acl_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "actctx_test"
 version = "0.1.0"
 dependencies = [

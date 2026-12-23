@@ -270,8 +270,8 @@ export const ar: Record<string, string> = {
     "ntdll وkernel32 وuser32 وgdi32 وws2_32 وole32 وshell32 وcrypt32 وأكثر من ثمانين مكتبة أخرى، مكتوبة انطلاقًا من التوثيق. تحمّل البرامج المكتبات التي تتوقعها.",
   "Keys, values, notifications and access checks, seeded at boot and kept on disk.":
     "المفاتيح والقيم والإشعارات وفحوص الوصول، تُهيّأ عند الإقلاع وتُحفظ على القرص.",
-  "Access tokens, security descriptors, access checks on every open, LSA logons, user profiles, sessions, integrity levels.":
-    "رموز الوصول وواصفات الأمان وفحوص الوصول عند كل فتح، وتسجيلات دخول LSA، وملفات تعريف المستخدمين، والجلسات، ومستويات السلامة.",
+  "Access tokens, security descriptors with Windows' defaults on the system's files and keys, access checks on every open, UAC elevation, LSA logons, user profiles, sessions, integrity levels.":
+    "رموز الوصول وواصفات الأمان بإعدادات Windows الافتراضية على ملفات النظام ومفاتيحه، وفحوص الوصول عند كل فتح، ورفع الصلاحيات عبر UAC، وتسجيلات دخول LSA، وملفات تعريف المستخدمين، والجلسات، ومستويات السلامة.",
   "A service control manager: services start at boot, are restarted when they die, and answer their installers' calls.":
     "مدير للتحكم في الخدمات: تبدأ الخدمات عند الإقلاع، ويُعاد تشغيلها حين تتوقف، وتستجيب لاستدعاءات مثبّتيها.",
   "Schannel with TLS 1.2 and 1.3, client and server, plus winhttp, wininet and the certificate chain engine.":

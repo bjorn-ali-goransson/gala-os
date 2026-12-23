@@ -440,7 +440,7 @@ used (the full list is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 | `args=x,y` | their command lines, percent-encoded (`%20` space, `%22` quote, `%25` percent) |
 | `start=srv.exe` | start servers first, without waiting for them |
 | `restart=srv.exe` | make a `run=` program a service, started again when it ends |
-| `as=system`, `cwd=C:/dir` | run the programs as SYSTEM; set their current directory |
+| `as=system`, `as=admin`, `cwd=C:/dir` | run the programs as SYSTEM, or as the boot user elevated; set their current directory |
 | `lxrun=/lx/prog` (`lxargs=`, `lxenv=`) | run a Linux program |
 | `persist` | keep changes to C: and the registry on the virtio-blk disk |
 | `profile=server` | never bring up the desktop |

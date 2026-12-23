@@ -3143,6 +3143,20 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   ntdll's GalaConsoleCreate): on Windows gala's private service numbers
   have bit 12 set, reach win32k's table, and the first call faults
   (STATUS_FATAL_USER_CALLBACK_EXCEPTION), so a status check comes too late.
+- **A test that writes the machine's state runs elevated.** The boot
+  user's token is filtered (not elevated), and the system's files and
+  keys have Windows' DACLs (SECURITY "Security descriptors on objects"):
+  a file in `C:\Windows`, `C:\Program Files` or the root, a key under
+  HKLM\SOFTWARE or HKLM\SYSTEM, any of HKLM\SAM, is refused to it
+  (ERROR_ACCESS_DENIED, and a `security: pid P (x.exe) may not create
+  ...` line naming the path and the token). Do as Windows has it: write
+  per-user state (HKCU, the profile, `%TEMP%`, a folder at the root such
+  as `C:\gala`), or run the program elevated: its manifest's
+  `requireAdministrator`, a scenario's `as=admin` (the boot user's full
+  token) or `as=system`. A test that checks both halves reads
+  TokenElevation and has a second scenario `as=admin`
+  (`kernel32_misc_test` and `kernel32_misc_admin`, `acl_test` and
+  `acl_admin`). Never widen a default DACL to make a test pass.
 - **testntdll is gala's stand-in ntdll**, shipped only in scenarios that
   list it in `EXTRA_MODULES`: a small loader (LdrLoadDll and friends),
   the exception/APC dispatchers and the stubs. Adding an export there

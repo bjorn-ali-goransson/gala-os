@@ -301,6 +301,8 @@ syscall_stubs! {
         user: *const UnicodeString, domain: *const UnicodeString,
         password: *const UnicodeString, kind: u32, token: *mut usize
     );
+    // gala's account lookups (LookupAccountName/Sid in LSA's role).
+    GalaAccountNames = 0x7f2f, fn(which: u32, buffer: *mut u8, length: u32, needed: *mut u32);
     NtAllocateLocallyUniqueId = 0x7f22, fn(luid: *mut u64);
     NtSetInformationToken = 0x7f23, fn(token: usize, class: u32, info: *const u8, length: u32);
     NtUnmapViewOfSection = 0x2a, fn(process: isize, base: usize);

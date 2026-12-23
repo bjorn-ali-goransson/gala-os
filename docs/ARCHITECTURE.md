@@ -3208,6 +3208,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `console=<program>` | that `start=`/`run=` program (module or file name) gets a console window ("Console windows") |
 | `cwd=C:/dir` | their current directory (default `C:\gala\`) |
 | `as=system` | the `run=` programs run as SYSTEM instead of the boot user ("Access tokens"; the sshd scenarios) |
+| `as=admin` | the `run=` programs run with the boot user's full token (elevated, High: what Yes to the consent prompt gives) instead of its filtered one; for scenarios whose programs write the machine's state (`acl_admin`, `kernel32_misc_admin`) |
 | `wait=all` | after each `run=` program, wait for every process still running too (a service that hands its work to a child and exits, as `sshd -d` does) |
 | `restart=<file>[:<max>][,...]` | those `run=` programs are services: started again 1 s after they end, at most `max` times (default 10; a run of over a minute resets the count), logged as `service: ... restarting it (n of max)` and a `service restart` event (scenario `service_restart`) |
 | `persist` | keep what programs change on C: and in the registry on the virtio-blk disk (a log replayed at the next boot; "Disk") |
@@ -6501,6 +6502,8 @@ SECURITY.md phase S1 holds the model; the kernel side is
     BUILTIN\Administrators, an owner group, Everyone, Authenticated
     Users, the System label; the system logon session 0x3e7, session 0;
     LocalSystem's privileges, enabled as in a service.
+  - `as=admin`: the boot user's full token (below) for the processes
+    the kernel starts, as if each had been run elevated.
   - **Elevation** (SECURITY.md "Elevation"): the boot user is an
     administrator with UAC on, so its token above is the filtered one of
     a split pair: BUILTIN\Administrators deny-only (listed after
@@ -6638,11 +6641,28 @@ SECURITY.md phase S2; rules in `kernel/src/nt/security.rs`, services in
     attributes when it creates the file, keys from NtCreateKey's when it
     creates the key.
 - **Defaults** for objects nothing assigned one: boot files and keys
-  report a fixed descriptor, whoever asks, as Windows' system files have
-  (owner Administrators; all access for the boot user `gala`,
-  Administrators and SYSTEM; read and execute, KEY_READ for keys, for
-  BUILTIN\Users; inherited OI|CI by directories' children, CI by
-  subkeys). Processes and threads get one at creation
+  have Windows' layout (`security_calls::node_descriptor`,
+  `key_descriptor`). Fixed paths carry Windows' explicit DACLs
+  (`FILE_ANCHORS` on C:'s tree: the root, `Windows`, `Windows\Temp`,
+  `Windows\System32\config`, `Program Files`, `Program Files (x86)`,
+  `ProgramData`, `Users`, `Users\Public`; `KEY_ANCHORS`: `\REGISTRY`,
+  `MACHINE`, `USER`, `SAM`, `SECURITY`, `SOFTWARE`, `SYSTEM`, `.DEFAULT`,
+  and each user hive `USER\<SID>` and `<SID>_Classes`, its user's).
+  Every other boot-made node folds inheritance down from the nearest
+  ancestor that has a stored descriptor or an anchor
+  (`security::inherit_from`: the parent's inheritable ACEs, CREATOR
+  OWNER replaced by the parent's owner, marked inherited when the parent
+  is auto-inherited), so a boot file reports exactly what a file made
+  there would have, and a descriptor stored on a directory (a profile,
+  LoadUserProfileW's) reaches the boot files below it. Other volumes'
+  roots have C:'s root's DACL. The boot's program files keep
+  `program_file_default` (TrustedInstaller's). What the layout grants:
+  SECURITY.md "Security descriptors on objects"; the run directory
+  `C:\gala` is a folder at the root (Authenticated Users Modify,
+  inherited), so programs write their working files there while a boot
+  program file in it is still unreplaceable. A node where nothing is
+  inherited (an anchor's subtree that propagates nothing) has
+  `FALLBACK`/`KEY_FALLBACK`: SYSTEM and Administrators. Processes and threads get one at creation
   (`process::default_descriptor`: the primary token's owner, group and
   default DACL mapped through PROCESS_MAPPING/THREAD_MAPPING, and its
   integrity level as a mandatory label with no-write-up and
@@ -6831,7 +6851,12 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   `C:\Users\<lpUserName>` (full control for the user, SYSTEM and
   Administrators, inherited), its ProfileList entry and the user's hive
   HKEY_USERS\<SID>, returned as hProfile; UnloadUserProfile closes it.
-- TODO: the account key is readable by programs; NetUserAdd;
+- **GalaAccountNames** (0x7f2f; advapi32's LookupAccountNameW,
+  LookupAccountSidW, NetUserGetInfo): the local users (RID, name) and
+  the SID-to-name mappings (SID, domain, account), for any caller, as
+  LSA answers lookups; the account key itself (HKLM\SAM) is SYSTEM's,
+  so hashes stay in the kernel.
+- TODO: NetUserAdd;
   KERB_S4U_LOGON; untrusted callers' S4U tokens should be
   identification-level; the default profile's contents, NTUSER.DAT (D3).
 
@@ -8971,17 +8996,20 @@ definition for both layouts, "Plan: WOW64").
   of 24 bytes gets fHasFreshnessTime and dwFreshnessTime, the age of the
   CRL that decided.
 - **DPAPI** (`dpapi.rs`; `dpapi_test`): CryptProtectData/
-  CryptUnprotectData with a per-machine master key (32 random bytes kept
-  in `HKLM\SOFTWARE\gala\DPAPI` MasterKey, made on first use). gala's own
+  CryptUnprotectData with a per-user master key (32 random bytes kept
+  in the user's `HKCU\Software\gala\DPAPI` MasterKey, made on first
+  use; HKLM is not the user's to write, and DPAPI's scope is the user). gala's own
   blob format (not Windows'): "GDP1", a 16-byte IV, an HMAC-SHA256 of the
   rest, then AES-256-CBC of (description length, description, data); the
   keys are HMACs of the master key with the optional entropy, so a wrong
-  entropy or a changed byte fails (ERROR_INVALID_DATA). No user scope
-  (every blob is machine-bound), no prompts.
+  entropy or a changed byte fails (ERROR_INVALID_DATA). No machine
+  scope: CRYPTPROTECT_LOCAL_MACHINE blobs are the user's too (another
+  user cannot open them, as Windows' would let it), no prompts.
   CryptProtectMemory/CryptUnprotectMemory encrypt in place with
   AES-256-CBC, zero IV, no padding (sizes are multiples of 16), under
   HMACs of the same master key: CROSS_PROCESS and SAME_LOGON (one session
-  per user) with a fixed label, SAME_PROCESS also with 32 random bytes
+  per user) with a fixed label (so CROSS_PROCESS holds between one user's
+  processes only), SAME_PROCESS also with 32 random bytes
   made once per process.
 - **crypt32 misc** (`misc.rs`): CryptMemAlloc/Realloc/Free (the process
   heap), PFXIsPFXBlob (the outer SEQUENCE { INTEGER, ContentInfo }; the
