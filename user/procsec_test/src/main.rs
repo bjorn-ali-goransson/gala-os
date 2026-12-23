@@ -34,6 +34,13 @@
 //!   ERROR_ACCESS_DENIED; with DUPLICATE_SAME_ACCESS, or asking for
 //!   PROCESS_QUERY_LIMITED_INFORMATION only, it works, and the copy still
 //!   reads no memory (ReadProcessMemory: ERROR_ACCESS_DENIED).
+//! - (A runs in session 1, B in session 2: TokenSessionId.) Hosting
+//!   SYSTEM's pseudo console by its id (GalaConsoleHost, gala's conhost's
+//!   call) is STATUS_ACCESS_DENIED; creating an event in
+//!   `\Sessions\2\BaseNamedObjects` is STATUS_ACCESS_DENIED; a file
+//!   mapping `Global\...` is ERROR_ACCESS_DENIED without
+//!   SeCreateGlobalPrivilege (CreateFileMapping's remark), `Local\...`
+//!   is made.
 //! - NtOpenSymbolicLinkObject of a link whose DACL grants SYSTEM only is
 //!   STATUS_ACCESS_DENIED; CreateProcessW of a copy of this program whose
 //!   DACL grants everyone FILE_GENERIC_READ but not FILE_EXECUTE is
@@ -93,6 +100,15 @@ unsafe extern "system" {
         attributes: *const ObjectAttributes,
         target: *const UnicodeString,
     ) -> u32;
+    fn NtCreateEvent(
+        event: *mut Handle,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        kind: u32,
+        initial: u8,
+    ) -> u32;
+    fn GalaConsoleCreate(flags: u32, size: u32, info: *mut [u32; 2]) -> u32;
+    fn GalaConsoleHost(id: u32, event: Handle) -> u32;
     fn NtOpenSymbolicLinkObject(
         link: *mut Handle,
         access: u32,
@@ -163,6 +179,15 @@ unsafe extern "system" {
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> Bool;
     fn GetProcessId(h: Handle) -> u32;
+    fn CreateEventW(sa: *const c_void, manual: Bool, initial: Bool, name: *const u16) -> Handle;
+    fn CreateFileMappingW(
+        file: Handle,
+        sa: *const c_void,
+        protect: u32,
+        high: u32,
+        low: u32,
+        name: *const u16,
+    ) -> Handle;
     fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: Bool) -> Bool;
     fn DeleteFileW(name: *const u16) -> Bool;
     fn TerminateProcess(h: Handle, code: u32) -> Bool;
@@ -293,6 +318,8 @@ const SECURITY_IMPERSONATION: u32 = 2;
 const TOKEN_PRIMARY: u32 = 1;
 const TOKEN_IMPERSONATION: u32 = 2;
 const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+const TOKEN_SESSION_ID: u32 = 12;
+const PAGE_READWRITE: u32 = 4;
 const SE_GROUP_INTEGRITY: u32 = 0x20;
 const SE_PRIVILEGE_ENABLED: u32 = 2;
 const SE_DEBUG: u32 = 20;
@@ -493,7 +520,7 @@ fn open_own_file() -> bool {
 fn child_a(arg: &[u64; 8]) -> Result<(), u32> {
     let c = Checks { n: core::cell::Cell::new(0), who: b"child A: " };
     let null = core::ptr::null_mut();
-    let [system_pid, system_tid, limited, system_token, b_pid, b_tid, b_token, _] = *arg;
+    let [system_pid, system_tid, limited, system_token, b_pid, b_tid, b_token, console] = *arg;
     let (limited, system_token, b_token) =
         (limited as Handle, system_token as Handle, b_token as Handle);
     // SAFETY: plain calls with our buffers and handles throughout.
@@ -539,6 +566,40 @@ fn child_a(arg: &[u64; 8]) -> Result<(), u32> {
             last_error(),
         )?;
         CloseHandle(copy);
+
+        // SYSTEM's pseudo console: not ours to host (its id alone is no
+        // handle to it).
+        let event = CreateEventW(core::ptr::null(), 1, 0, core::ptr::null());
+        c.ok(!event.is_null(), last_error())?;
+        c.eq(GalaConsoleHost(console as u32, event).into(), 0xc000_0022)?;
+        CloseHandle(event);
+        // Session 2's objects (B's session) are not ours to create; a
+        // global file mapping takes SeCreateGlobalPrivilege from session 1
+        // (ours), a local one does not.
+        let mut b = [0u16; 64];
+        let name = unicode("\\Sessions\\2\\BaseNamedObjects\\procsec-event", &mut b);
+        let oa = attributes(&name, core::ptr::null());
+        let mut h = null;
+        c.eq(NtCreateEvent(&mut h, 0x001f_0003, &oa, 0, 0).into(), 0xc000_0022)?;
+        let global = w::<32>("Global\\procsec-map");
+        let invalid = -1isize as Handle;
+        c.fails(
+            CreateFileMappingW(
+                invalid,
+                core::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                4096,
+                global.as_ptr(),
+            )
+            .is_null(),
+            ERROR_ACCESS_DENIED,
+        )?;
+        let local = w::<32>("Local\\procsec-map");
+        let h =
+            CreateFileMappingW(invalid, core::ptr::null(), PAGE_READWRITE, 0, 4096, local.as_ptr());
+        c.ok(!h.is_null(), last_error())?;
+        CloseHandle(h);
 
         // A symbolic link only SYSTEM may open.
         let mut b = [0u16; 64];
@@ -900,6 +961,10 @@ fn run() -> Result<(), u32> {
             SetTokenInformation(high, TOKEN_INTEGRITY_LEVEL, label.as_ptr(), 28) != 0,
             last_error(),
         )?;
+        // B runs in session 2 and A in session 1 (TokenSessionId, which
+        // SeTcbPrivilege allows SYSTEM to set).
+        let two = 2u32.to_le_bytes();
+        c.ok(SetTokenInformation(high, TOKEN_SESSION_ID, two.as_ptr(), 4) != 0, last_error())?;
         let mut line = command_line(exe, "wait", &[]);
         let mut b_info = [0usize; 3];
         c.ok(
@@ -919,6 +984,11 @@ fn run() -> Result<(), u32> {
             last_error(),
         )?;
         let (b_pid, b_tid) = (b_info[2] as u32, (b_info[2] >> 32) as u32);
+
+        // A pseudo console of SYSTEM's (GalaConsoleCreate, as
+        // CreatePseudoConsole makes one), for A to fail to host.
+        let mut console = [0u32; 2];
+        c.eq(GalaConsoleCreate(1, 80 | (25 << 16), &mut console).into(), 0)?;
 
         // What A inherits.
         let inherit = SecurityAttributes { length: 24, descriptor: null, inherit: 1 };
@@ -955,6 +1025,7 @@ fn run() -> Result<(), u32> {
             u64::from(b_pid),
             u64::from(b_tid),
             b_token as u64,
+            u64::from(console[0]),
         ];
         // The link and the program A may not use.
         let (mut sd, text) = (null, w::<16>("D:(A;;GA;;;SY)"));
@@ -988,6 +1059,8 @@ fn run() -> Result<(), u32> {
         )?;
         c.ok(SetFileSecurityW(noexec.as_ptr(), DACL_SECURITY_INFORMATION, sd) != 0, last_error())?;
 
+        let one = 1u32.to_le_bytes();
+        c.ok(SetTokenInformation(user, TOKEN_SESSION_ID, one.as_ptr(), 4) != 0, last_error())?;
         let mut line = command_line(exe, "child", &numbers);
         let mut a_info = [0usize; 3];
         c.ok(

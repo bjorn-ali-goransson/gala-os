@@ -1881,6 +1881,10 @@ fn console_window(
             return None;
         }
     };
+    // The boot's programs' (and so its host's) token.
+    if let Ok(t) = nt::token::TokenData::boot() {
+        session.set_user(&t);
+    }
     let mut args = [0u8; 160];
     let mut w = Cursor { buf: &mut args, at: 0 };
     let _ = core::fmt::write(&mut w, format_args!("{} {}", session.id, file));

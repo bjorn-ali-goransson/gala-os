@@ -1213,6 +1213,10 @@ pub fn start_in_window_as(
         return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
     };
     let session = super::conhost::create()?;
+    match &token {
+        Some(t) => session.set_user_of(t),
+        None => session.set_user(&super::token::TokenData::boot()?),
+    }
     let file = path.rsplit('\\').next().unwrap_or(path);
     // conhost.exe's arguments: the session's id and the program's name.
     let mut digits = [0u8; 10];

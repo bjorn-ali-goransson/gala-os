@@ -498,6 +498,56 @@ pub(super) fn descriptor_bytes(object: &ObjectRef) -> Result<alloc::vec::Vec<u8>
     }
 }
 
+/// Whether the caller may create `object` in object directory `dir`.
+/// The sessions' BaseNamedObjects directories are their sessions' (on
+/// Windows, a session's directory's DACL grants its logon's user;
+/// gala's sessions are named by number): a process of another session
+/// creates nothing in `\Sessions\<n>\BaseNamedObjects` unless it is
+/// SYSTEM or holds SeTcbPrivilege. In the global `\BaseNamedObjects`,
+/// a file mapping (section) from a session other than 0 takes
+/// SeCreateGlobalPrivilege (CreateFileMapping: "Creating a file mapping
+/// object in the global namespace from a session other than session
+/// zero requires the SeCreateGlobalPrivilege privilege"). Other
+/// directories keep their own descriptors' checks (none yet: see
+/// SECURITY "Status"). A refusal is a `security:` warning:
+/// STATUS_ACCESS_DENIED.
+pub(super) fn may_create_in(
+    call: &Call<'_>,
+    dir: &ObjectRef,
+    object: &ObjectRef,
+) -> Result<(), NtStatus> {
+    const SE_TCB: u64 = 7;
+    const SE_CREATE_GLOBAL: u64 = 30;
+    let Some(session) =
+        super::super::session::ids().map_err(|_| NtStatus::NO_MEMORY)?.into_iter().find(|&id| {
+            super::super::session::bno(id).is_some_and(|d| crate::mm::heap::KArc::ptr_eq(&d, dir))
+        })
+    else {
+        return Ok(());
+    };
+    let mine = call.process.session;
+    let system = with_token(call, |t| t.user.sid == LOCAL_SYSTEM);
+    let refused = if session != 0 {
+        session != mine && !system && !holds_privilege(call, SE_TCB)
+    } else {
+        matches!(object.body, ObjectBody::Section(_))
+            && mine != 0
+            && !holds_privilege(call, SE_CREATE_GLOBAL)
+    };
+    if !refused {
+        return Ok(());
+    }
+    crate::warn!(
+        "security: pid {} ({}, session {mine}) may not create {} in session {session}'s \
+         BaseNamedObjects{}",
+        call.process.id,
+        call.process.name,
+        object.type_name(),
+        if session == 0 { " (no SeCreateGlobalPrivilege)" } else { "" }
+    );
+    Err(NtStatus::ACCESS_DENIED)
+}
+
 /// How many process, thread and token opens were refused (the first
 /// ones, then every hundredth, are log lines).
 static DENIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

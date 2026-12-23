@@ -1867,6 +1867,12 @@ fn nt_create_event(call: &mut Call<'_>) -> NtStatus {
     let (object, existed, handle_attributes, _pin) = match attrs {
         Some(a) if !a.name.is_empty() || a.root.is_some() => {
             let open_if = a.attributes & OBJ_OPENIF != 0;
+            // As `link_new_object`: the directory's rules for a new name.
+            if let Ok((dir, false)) =
+                namespace::parent(a.root.as_ref(), &a.name, a.case_insensitive())
+            {
+                tri!(security_calls::may_create_in(call, &dir, &object));
+            }
             let (pin, existed) = tri!(namespace::create_pinned(
                 a.root.as_ref(),
                 &a.name,
@@ -2039,10 +2045,31 @@ fn gala_console_host(call: &mut Call<'_>) -> NtStatus {
     let id = arg!(call, 0) as u32;
     let event = tri!(event_object(call, Handle(arg!(call, 1)), EVENT_MODIFY_STATE));
     let Some(session) = super::conhost::find(id) else { return NtStatus::INVALID_PARAMETER };
+    if !session.may_use(&call.process) {
+        return console_refused(call, id, "host");
+    }
     if let Some(e) = tri!(session.set_host(call.process.id, event)) {
         wait::set_signal(&e, 1);
     }
     NtStatus::SUCCESS
+}
+
+/// A console session the caller may not host or start a program in
+/// (`conhost::Session::may_use`): a `security:` warning and a `console
+/// denied` event; STATUS_ACCESS_DENIED.
+fn console_refused(call: &Call<'_>, id: u32, what: &str) -> NtStatus {
+    crate::warn!(
+        "security: pid {} ({}) may not {what} console {id}: not its creator's, its user's or \
+         SYSTEM's",
+        call.process.id,
+        call.process.name
+    );
+    crate::events::emit(
+        crate::events::Category::Console,
+        "console denied",
+        format_args!(r#""id":{id},"pid":{},"what":"{what}""#, call.process.id),
+    );
+    NtStatus::ACCESS_DENIED
 }
 
 /// The session `id` if the caller hosts it.
@@ -2419,6 +2446,7 @@ fn gala_console_create(call: &mut Call<'_>) -> NtStatus {
     }
     let pseudo = flags & 1 != 0;
     let session = tri!(super::conhost::create_with(pseudo, call.process.id, size));
+    session.set_user_of(&call.process.token.lock().clone());
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&session.id.to_le_bytes());
     out[4..8].copy_from_slice(&u32::from(super::conhost::tracing()).to_le_bytes());
@@ -5660,6 +5688,7 @@ fn set_quota_limits(call: &Call<'_>, entry: &HandleEntry, buffer: u64, length: u
 /// whether it already existed, the handle attributes, and the pin that
 /// keeps its name until the caller's handle exists (`NamePin`).
 fn link_new_object(
+    call: &Call<'_>,
     attrs: Option<Attributes>,
     object: ObjectRef,
     same_type: fn(&KObject) -> bool,
@@ -5667,6 +5696,14 @@ fn link_new_object(
     match attrs {
         Some(a) if !a.name.is_empty() || a.root.is_some() => {
             let open_if = a.attributes & OBJ_OPENIF != 0;
+            // A new name: the directory's rules for who creates there
+            // (an existing one is an open, checked as such). A walk that
+            // fails is left to `create_pinned` to report.
+            if let Ok((dir, false)) =
+                namespace::parent(a.root.as_ref(), &a.name, a.case_insensitive())
+            {
+                security_calls::may_create_in(call, &dir, &object)?;
+            }
             let (pin, existed) = namespace::create_pinned(
                 a.root.as_ref(),
                 &a.name,
@@ -5703,7 +5740,8 @@ fn create_object(
 ) -> NtStatus {
     let attrs = tri!(call.object_attributes(attrs_ptr, DIRECTORY_CREATE_OBJECT));
     tri!(security_calls::assign_object(call, &object, attrs_ptr));
-    let (object, existed, handle_attributes, _pin) = tri!(link_new_object(attrs, object, same));
+    let (object, existed, handle_attributes, _pin) =
+        tri!(link_new_object(call, attrs, object, same));
     let status = if existed {
         call.return_opened(out, object, access, handle_attributes)
     } else {
@@ -6054,7 +6092,7 @@ fn finish_create_section(
     let Ok(object) = KObject::new(ObjectBody::Section(body)) else { return NtStatus::NO_MEMORY };
     tri!(security_calls::assign_object(call, &object, attrs_ptr));
     let (object, existed, handle_attributes, _pin) =
-        tri!(link_new_object(attrs, object, is_section));
+        tri!(link_new_object(call, attrs, object, is_section));
     let status = if existed {
         call.return_opened(out, object, access, handle_attributes)
     } else {
@@ -7542,7 +7580,11 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         if call.process.read(ptr + 160, &mut id).is_err() {
             return NtStatus::ACCESS_VIOLATION;
         }
-        match super::conhost::find(u32::from_le_bytes(id)) {
+        let id = u32::from_le_bytes(id);
+        match super::conhost::find(id) {
+            Some(s) if !s.is_closed() && !s.may_use(&call.process) => {
+                return console_refused(call, id, "start a program in");
+            }
             Some(s) if !s.is_closed() => Some(s),
             _ => return NtStatus::INVALID_HANDLE,
         }

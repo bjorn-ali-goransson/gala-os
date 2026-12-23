@@ -6294,7 +6294,15 @@ xtask types: "hi" with ReadFile, echoed, the program getting "hi\r\n";
   program runs too; without the wait a slow host (interpreted on the
   web) painted its window seconds after the program's. `console=` at
   boot still starts both at once. Its system calls: GalaConsoleHost(id, event) 0x7f3a (become
-  the host; the event is set when output arrives or the session ends),
+  the host; the event is set when output arrives or the session ends;
+  only a process `Session::may_use` allows: the session's creator, a
+  process in it, SYSTEM, or one of the user the session was made for
+  (`set_user`) at or above its integrity level; a refusal is
+  STATUS_ACCESS_DENIED, a `security:` warning and a `console denied`
+  event; GalaCreateProcess's console id, ConPTY's attribute, and
+  AttachConsole(pid) take the same rule, and `gala console
+  attach`/`detach` need PROCESS_DUP_HANDLE | PROCESS_SET_INFORMATION on
+  the target),
   GalaConsoleRead(id, buffer, length, *count) 0x7f3b (take output,
   without waiting), GalaConsoleInput(id, records, count) 0x7f3c (queue
   keys), GalaConsoleSize (report its size).
@@ -22498,6 +22506,15 @@ will make them and refuse unknown ids). Sessions are never removed yet.
   - session n's are `\Sessions\<n>\BaseNamedObjects`, a real directory
     with `Global` -> `\BaseNamedObjects`, `Local` -> itself, `Session` ->
     `\Sessions\BNOLINKS`; `\Sessions\BNOLINKS\<n>` links to it;
+  - who creates there (`security_calls::may_create_in`, every named
+    creation's new name, `link_new_object` and NtCreateEvent): a
+    session's directory takes new objects from its own processes,
+    SYSTEM's and SeTcbPrivilege holders' only (Windows' DACL grants
+    the session's logon); in `\BaseNamedObjects` a section (file
+    mapping) from a session other than 0 takes SeCreateGlobalPrivilege
+    (CreateFileMapping's remark); STATUS_ACCESS_DENIED and a
+    `security:` warning otherwise. Other directories have no
+    descriptors yet;
   - window station directories: `\Windows\WindowStations` (session 0)
     and `\Sessions\<n>\Windows\WindowStations`, holding the session's
     window stations ("Window stations and desktops (B3a)").

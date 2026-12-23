@@ -24,10 +24,10 @@ are unrelated.)
 |---|---|---|---|
 | **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined`, `uac_test`, `uac_consent_yes`, `uac_consent_no`, `uac_manifest_test`, `uac_manifest_user`, `uac_manifest_yes` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; the credentials prompt, COM elevation ("Elevation") |
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
-| **S3** Access checks at open, a second account | `access_test`, `procsec_test`, `procsec_lx` | done for files, keys, named objects, processes, threads and tokens; impersonation's rules; Linux signals between users (kill(2)'s permission) | pipes and other devices, traversal |
+| **S3** Access checks at open, a second account | `access_test`, `procsec_test`, `procsec_lx` | done for files, keys, named objects, processes, threads and tokens; impersonation's rules; Linux signals between users (kill(2)'s permission) | pipes and other devices, traversal; object directories' own descriptors (only the sessions' BaseNamedObjects rules hold) |
 | **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; the account key is readable by programs |
 | **S5** Restricted tokens and integrity | `restricted_test` | done | labels on objects that low tokens create |
-| **S6** The desktop's windows (UIPI, sessions) | `uipi_test`, `gala_cli_test`, `session_test` | UIPI and per-session desktops done | SeCreateGlobalPrivilege for `Global\` file mappings; uiAccess; hooks across levels; window handle validation from lower levels |
+| **S6** The desktop's windows (UIPI, sessions) | `uipi_test`, `gala_cli_test`, `session_test`, `procsec_test` | UIPI and per-session desktops done; a session's named objects and consoles are its own; SeCreateGlobalPrivilege for `Global\` file mappings | uiAccess; hooks across levels; window handle validation from lower levels |
 
 Persistence (the disk items): D1 virtio-blk (`disk_test`;
 `\\.\PhysicalDrive0` for Administrators and SYSTEM only), D2 a file

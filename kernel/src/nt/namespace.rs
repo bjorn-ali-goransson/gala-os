@@ -362,6 +362,22 @@ pub fn create_pinned(
     Ok((NamePin::new(object), existed))
 }
 
+/// The directory a new object named `path` would go in, and whether the
+/// name exists there already (`link`'s walk, without linking).
+pub fn parent(
+    start: Option<&ObjectRef>,
+    path: &[u16],
+    ci: bool,
+) -> Result<(ObjectRef, bool), NtStatus> {
+    let guard = NAMESPACE.lock();
+    let root = guard.as_ref().ok_or(NtStatus::OBJECT_PATH_NOT_FOUND)?;
+    let Found::Parent(dir, last) = walk(root, start, path, ci, Want::Parent)? else {
+        return Err(NtStatus::OBJECT_NAME_INVALID);
+    };
+    let exists = find(&dir, &last, ci).is_some();
+    Ok((dir, exists))
+}
+
 /// `create`'s work, under the namespace's lock.
 fn link(
     root: &ObjectRef,
