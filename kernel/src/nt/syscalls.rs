@@ -3716,6 +3716,7 @@ fn nt_create_timer(call: &mut Call<'_>) -> NtStatus {
         dispatcher: Dispatcher::new(0),
         synchronization,
         state: IrqMutex::new(TimerState::default()),
+        serial: Timer::serial(),
     };
     let Ok(object) = KObject::new(ObjectBody::Timer(timer)) else { return NtStatus::NO_MEMORY };
     create_object(call, out, access, attrs_ptr, object, is_timer)

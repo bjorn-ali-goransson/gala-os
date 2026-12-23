@@ -479,6 +479,10 @@ pub struct UserApc {
     /// Who queued it: `queue_apc` fills this in, so a crash report of an
     /// exception `routine` raises can name them.
     pub by: ApcBy,
+    /// The timer whose expiry queued it (`object::Timer::serial`; 0:
+    /// none): a timer has one APC outstanding, which setting it again
+    /// or cancelling it removes (`nt::timer`).
+    pub timer: u64,
 }
 
 impl UserApc {
@@ -486,12 +490,17 @@ impl UserApc {
     /// here: the thread that builds one (an I/O request's completion
     /// routine) need not be the one whose call queues it.
     pub fn new(routine: u64, args: [u64; 3], special: bool) -> UserApc {
-        UserApc { routine, args, special, by: ApcBy::Unset }
+        UserApc { routine, args, special, by: ApcBy::Unset, timer: 0 }
+    }
+
+    /// Timer `serial`'s APC.
+    pub fn of_timer(self, serial: u64) -> UserApc {
+        UserApc { timer: serial, ..self }
     }
 
     /// One carried across a handover, whose queuer is not carried.
     pub fn carried(routine: u64, args: [u64; 3], special: bool) -> UserApc {
-        UserApc { routine, args, special, by: ApcBy::Carried }
+        UserApc { routine, args, special, by: ApcBy::Carried, timer: 0 }
     }
 }
 
@@ -1197,6 +1206,24 @@ pub fn request_termination(object: &ObjectRef, status: NtStatus) {
 /// alertable wait (NtQueueApcThread).
 pub fn queue_user_apc(object: &ObjectRef, apc: UserApc) -> Result<(), NtStatus> {
     queue_apc(object, apc, false)
+}
+
+/// Whether timer `serial`'s APC is queued on thread `object`, not yet
+/// delivered.
+pub fn timer_apc_queued(object: &ObjectRef, serial: u64) -> bool {
+    let ObjectBody::Thread(t) = &object.body else { return false };
+    t.apcs.lock().iter().any(|a| a.timer == serial)
+}
+
+/// Removes timer `serial`'s APC from thread `object`'s queue (the timer
+/// set again or cancelled: CancelWaitableTimer cancels outstanding APCs).
+/// How many went.
+pub fn remove_timer_apcs(object: &ObjectRef, serial: u64) -> usize {
+    let ObjectBody::Thread(t) = &object.body else { return 0 };
+    let mut apcs = t.apcs.lock();
+    let before = apcs.len();
+    apcs.retain(|a| a.timer != serial);
+    before - apcs.len()
 }
 
 /// Keeps room in `object`'s APC queue for the completion routine of an
@@ -2366,6 +2393,9 @@ pub fn exit_current(status: NtStatus) -> ! {
             t.exit_status.lock().get_or_insert(status);
             t.apcs.lock().clear();
         });
+        // A timer it set with a routine is cancelled, its state kept
+        // (SetWaitableTimer).
+        super::timer::setter_exited(&object);
         crate::events::emit(
             crate::events::Category::Thread,
             "thread exit",

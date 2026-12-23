@@ -5461,8 +5461,20 @@ Invariants:
     timer's state lock, and NtSetTimer resets the signal and re-arms in
     one hold of it (lock order: timer state, then the dispatcher), so an
     expiry of the previous setting never signals after a re-arm
-    (`smprace_test` round 2). The APC is queued after the lock (an
-    expiry decided first queues it, as on Windows).
+    (`smprace_test` round 2). The APC is queued in that hold too (lock
+    order: timer state, dispatcher, a thread's APC queue; the timer list
+    `timer.list` is never held under a timer's state).
+  - A timer has one APC outstanding (`UserApc::timer`, the timer's
+    `serial`): an expiry while its last APC waits in the thread's queue
+    queues none, so a periodic timer whose thread is not alertable runs
+    its routine once when it is, not once per period missed. Setting it
+    again and cancelling it remove that APC (CancelWaitableTimer
+    "cancels outstanding APCs"), under the state lock, and a one-shot
+    timer that fired keeps naming the thread for that (a handover
+    carries no routine of a disarmed timer). The thread that set a
+    timer with a routine ending cancels the timer, its signal state
+    unchanged (`timer::setter_exited`, from `exit_current`), as
+    SetWaitableTimer documents. `timer_test`.
 - **I/O completion ports** (`ObjectBody::IoCompletion`; `iocp_test`): a
   FIFO of (key, context, status, information) packets, signaled while
   non-empty. FileCompletionInformation binds a file to a port and key;
