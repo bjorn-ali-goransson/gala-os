@@ -9749,7 +9749,10 @@ update themselves (R8).
    releases, the CA bundle). Its first finding is known: `rsa` 0.9 has
    RUSTSEC-2023-0071 (Marvin, a timing side channel in RSA decryption,
    no fixed version), used by `user/bcrypt/src/rsa.rs` for private-key
-   operations any program can call; decide between another
+   operations any program can call. Every one of them is blinded (the
+   crate's `sign_with_rng` and `decrypt_blinded`, its offered
+   mitigation), so its time no longer follows the key on a chosen or
+   known input; what is left to decide is between a constant-time
    implementation and a documented exception.
 2. A private path for fixes: CI publishes every commit on main, so a
    fix committed there discloses its hole. A disclosure policy in

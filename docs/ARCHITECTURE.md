@@ -8787,7 +8787,15 @@ definition for both layouts, "Plan: WOW64").
     of the padding's hash: MD2, MD4, MD5, SHA-1, SHA-2; none without one)
     and BCRYPT_PAD_PSS (STATUS_INVALID_SIGNATURE when it does not
     verify), BCryptEncrypt/Decrypt with PKCS1, OAEP (a UTF-8 label only)
-    and PAD_NONE; KeyLength/KeyStrength/BlockLength of a key.
+    and PAD_NONE; KeyLength/KeyStrength/BlockLength of a key. Every
+    private-key operation (signing with PKCS#1 v1.5 or PSS, decryption
+    with PKCS1, OAEP or none) is blinded with ProcessPrng's randomness
+    (the crate's `sign_with_rng`, `decrypt_blinded`): the crate's
+    big-integer modpow is not constant-time (RUSTSEC-2023-0071), and
+    without blinding its time follows the private key on inputs a peer
+    chooses or knows (schannel signs every TLS 1.2 ServerKeyExchange
+    through here). Blinding is the mitigation the crate offers, not a
+    constant-time implementation (ROADMAP SU).
   - ECDSA (`ecdsa.rs`, RustCrypto's `p256`/`p384`): keys on P-256 and
     P-384 (BCRYPT_ECDSA_P256/P384_ALGORITHM and their pseudo-handles)
     imported from an ECCPUBLICBLOB or an ECCPRIVATEBLOB (X, Y, d: the
