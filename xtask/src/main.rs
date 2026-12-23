@@ -1084,6 +1084,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("system_test", "bcryptprimitives.dll", "Windows/System32"),
     ("system_test", "bcrypt.dll", "Windows/System32"),
     ("system_test", "user/access_test/access_test.regseed", "registry"),
+    ("procsec_test", "ntdll.dll", "Windows/System32"),
+    ("procsec_test", "kernel32.dll", "Windows/System32"),
+    ("procsec_test", "advapi32.dll", "Windows/System32"),
+    ("procsec_test", "secur32.dll", "Windows/System32"),
+    ("procsec_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("procsec_test", "bcrypt.dll", "Windows/System32"),
+    ("procsec_test", "user/access_test/access_test.regseed", "registry"),
     ("fwenv_test", "ntdll.dll", "Windows/System32"),
     ("fwenv_test", "kernel32.dll", "Windows/System32"),
     ("fwenv_test", "advapi32.dll", "Windows/System32"),
@@ -4285,6 +4292,7 @@ const USER_PROGRAMS: &[&str] = &[
     "access_test",
     "logon_test",
     "system_test",
+    "procsec_test",
     "fwenv_test",
     "session_test",
     "presenter_test",
@@ -7752,6 +7760,7 @@ const ARM64_TWINS: &[&str] = &[
     "token_test",
     "security_test",
     "access_test",
+    "procsec_test",
     "logon_test",
     "cmd_test",
     "dirchange_test",
@@ -10272,6 +10281,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit as=system run=system_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["system_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Security model S3 (docs/SECURITY.md): access checks on
+        // processes, threads and tokens, duplication and impersonation's
+        // rules; as SYSTEM, with a standard user's children
+        // (user/procsec_test).
+        name: "procsec_test",
+        cmdline: "qemu_exit as=system run=procsec_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["procsec_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // The firmware's variables (ROADMAP IN step 3; user/fwenv_test):
@@ -20975,6 +20994,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("uia_test", "a child process (one NT process per Linux process)"),
     ("logon_test", "child processes (one NT process per Linux process)"),
     ("system_test", "child processes; run as SYSTEM (a boot option)"),
+    ("procsec_test", "child processes; run as SYSTEM (a boot option)"),
     ("session_test", "child processes; run as SYSTEM (a boot option)"),
     ("presenter_test", "a child process; run as SYSTEM (a boot option)"),
     ("winsta_test", "child processes (one NT process per Linux process)"),

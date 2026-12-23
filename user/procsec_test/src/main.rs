@@ -1,0 +1,754 @@
+//! Access checks on processes, threads and tokens, and the rules for
+//! impersonation (docs/SECURITY.md, phase S3), with the results Windows
+//! gives by its documented contracts ("Process Security and Access
+//! Rights", "Thread Security and Access Rights", "Mandatory Integrity
+//! Control", "Privilege Constants" (SeDebugPrivilege), CreateProcess's and
+//! DuplicateTokenEx's "default security descriptor", DuplicateHandle,
+//! OpenProcessToken, ImpersonateLoggedOnUser's three conditions).
+//!
+//! It runs as SYSTEM (gala's boot option `as=system`; on Windows `psexec
+//! -s`; any other account's run says "skipped") and needs the second
+//! local account `galatest` (see access_test).
+//!
+//! As SYSTEM, with the objects' default descriptors (no attributes given
+//! anywhere):
+//! - A process it starts suspended, whose DACL it then empties, opens for
+//!   PROCESS_VM_READ while SeDebugPrivilege is enabled (SYSTEM's token has
+//!   it enabled) and not once it is disabled (ERROR_ACCESS_DENIED).
+//! - It logs `galatest` on and starts two children with that token: `B`
+//!   at the High integrity level (SetTokenInformation(TokenIntegrityLevel)
+//!   raising it, which SYSTEM's SeTcbPrivilege allows), which only waits,
+//!   and `A` at Medium, the standard user's own, which inherits three
+//!   handles: one to this process with PROCESS_QUERY_LIMITED_INFORMATION
+//!   only, an impersonation token of SYSTEM's and one of B's
+//!   (SecurityImpersonation, TOKEN_IMPERSONATE | TOKEN_QUERY).
+//!
+//! A, a standard user at Medium:
+//! - OpenProcess of SYSTEM's process is ERROR_ACCESS_DENIED for
+//!   PROCESS_VM_WRITE and for PROCESS_QUERY_LIMITED_INFORMATION (SYSTEM's
+//!   default DACL grants SYSTEM and Administrators only); OpenThread of
+//!   its thread for THREAD_QUERY_LIMITED_INFORMATION too.
+//! - OpenProcessToken through the inherited QUERY_LIMITED handle is
+//!   ERROR_ACCESS_DENIED (the token's descriptor is SYSTEM's).
+//! - DuplicateHandle of that handle asking for PROCESS_VM_READ is
+//!   ERROR_ACCESS_DENIED; with DUPLICATE_SAME_ACCESS, or asking for
+//!   PROCESS_QUERY_LIMITED_INFORMATION only, it works, and the copy still
+//!   reads no memory (ReadProcessMemory: ERROR_ACCESS_DENIED).
+//! - B (the same user, High): OpenProcess for
+//!   PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE works (the DACL grants
+//!   the user everything; the label leaves those); PROCESS_VM_WRITE (no
+//!   write up), PROCESS_VM_READ and PROCESS_QUERY_INFORMATION (the process
+//!   label's no read up) are ERROR_ACCESS_DENIED; OpenThread of its thread
+//!   for THREAD_GET_CONTEXT too, for SYNCHRONIZE |
+//!   THREAD_QUERY_LIMITED_INFORMATION it works.
+//! - SetThreadToken with SYSTEM's impersonation token succeeds, but A
+//!   holds no SeImpersonatePrivilege, the token is another user's and no
+//!   logon of A's made it: the thread gets it at identification level, so
+//!   CreateFileW is ERROR_BAD_IMPERSONATION_LEVEL. The same for B's token
+//!   (A's user, but above A's integrity level).
+//! - ImpersonateSelf(SecurityImpersonation), and a token of its own
+//!   LogonUserW (explicit credentials, A's own logon), impersonate fully:
+//!   CreateFileW opens.
+//!
+//! Prints `procsec_test: ok` (or `skipped`) and exits with 0, or prints
+//! `procsec_test: check N got X (line L)` and exits with N (A's failing
+//! check is A's own line, and the parent's check of A's exit code fails).
+
+#![no_std]
+#![no_main]
+
+use core::ffi::c_void;
+
+use ntrt as _;
+
+type Bool = i32;
+type Handle = *mut c_void;
+
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit: Bool,
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetLastError() -> u32;
+    fn SetLastError(e: u32);
+    fn GetStdHandle(which: u32) -> Handle;
+    fn WriteFile(h: Handle, buf: *const u8, len: u32, written: *mut u32, ov: *mut c_void) -> Bool;
+    fn ExitProcess(code: u32) -> !;
+    fn CloseHandle(h: Handle) -> Bool;
+    fn GetCurrentProcess() -> Handle;
+    fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn GetCommandLineW() -> *const u16;
+    fn GetModuleFileNameW(module: Handle, name: *mut u16, size: u32) -> u32;
+    fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn GetExitCodeProcess(h: Handle, code: *mut u32) -> Bool;
+    fn TerminateProcess(h: Handle, code: u32) -> Bool;
+    fn Sleep(ms: u32);
+    fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> Handle;
+    fn OpenThread(access: u32, inherit: Bool, tid: u32) -> Handle;
+    fn DuplicateHandle(
+        source_process: Handle,
+        source: Handle,
+        target_process: Handle,
+        target: *mut Handle,
+        access: u32,
+        inherit: Bool,
+        options: u32,
+    ) -> Bool;
+    fn ReadProcessMemory(
+        process: Handle,
+        address: *const c_void,
+        buffer: *mut c_void,
+        size: usize,
+        read: *mut usize,
+    ) -> Bool;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        sa: *const SecurityAttributes,
+        disposition: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+    #[allow(clippy::too_many_arguments)]
+    fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *mut c_void,
+        thread_attributes: *mut c_void,
+        inherit: Bool,
+        flags: u32,
+        environment: *mut c_void,
+        directory: *const u16,
+        startup: *const u8,
+        info: *mut [usize; 3],
+    ) -> Bool;
+}
+
+#[link(name = "advapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn LogonUserW(
+        user: *const u16,
+        domain: *const u16,
+        password: *const u16,
+        kind: u32,
+        provider: u32,
+        token: *mut Handle,
+    ) -> Bool;
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> Bool;
+    fn DuplicateTokenEx(
+        token: Handle,
+        access: u32,
+        attributes: *const SecurityAttributes,
+        level: u32,
+        kind: u32,
+        out: *mut Handle,
+    ) -> Bool;
+    fn SetTokenInformation(token: Handle, class: u32, info: *const u8, length: u32) -> Bool;
+    fn GetTokenInformation(
+        token: Handle,
+        class: u32,
+        out: *mut u8,
+        len: u32,
+        ret: *mut u32,
+    ) -> Bool;
+    fn AdjustTokenPrivileges(
+        token: Handle,
+        disable_all: Bool,
+        new: *const u32,
+        length: u32,
+        previous: *mut u8,
+        ret: *mut u32,
+    ) -> Bool;
+    fn EqualSid(a: *const u8, b: *const u8) -> Bool;
+    fn SetThreadToken(thread: *mut Handle, token: Handle) -> Bool;
+    fn RevertToSelf() -> Bool;
+    fn ImpersonateSelf(level: u32) -> Bool;
+    fn ImpersonateLoggedOnUser(token: Handle) -> Bool;
+    fn SetKernelObjectSecurity(h: Handle, info: u32, sd: *const c_void) -> Bool;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        sd: *mut *mut c_void,
+        size: *mut u32,
+    ) -> Bool;
+    #[allow(clippy::too_many_arguments)]
+    fn CreateProcessAsUserW(
+        token: Handle,
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *mut c_void,
+        thread_attributes: *mut c_void,
+        inherit: Bool,
+        flags: u32,
+        environment: *mut c_void,
+        directory: *const u16,
+        startup: *const u8,
+        info: *mut [usize; 3],
+    ) -> Bool;
+}
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const PROCESS_VM_READ: u32 = 0x0010;
+const PROCESS_VM_WRITE: u32 = 0x0020;
+const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const THREAD_GET_CONTEXT: u32 = 0x0008;
+const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_IMPERSONATE: u32 = 0x0004;
+const TOKEN_DUPLICATE: u32 = 0x0002;
+const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+const TOKEN_ALL_ACCESS: u32 = 0x000f_01ff;
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+const CREATE_SUSPENDED: u32 = 4;
+const DACL_SECURITY_INFORMATION: u32 = 4;
+const SECURITY_IMPERSONATION: u32 = 2;
+const TOKEN_PRIMARY: u32 = 1;
+const TOKEN_IMPERSONATION: u32 = 2;
+const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+const SE_GROUP_INTEGRITY: u32 = 0x20;
+const SE_PRIVILEGE_ENABLED: u32 = 2;
+const SE_DEBUG: u32 = 20;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_BAD_IMPERSONATION_LEVEL: u32 = 1346;
+
+const SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+/// The High mandatory level, S-1-16-12288.
+const HIGH_LABEL: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0, 0x30, 0, 0];
+
+fn out(text: &[u8]) {
+    let mut written = 0;
+    // SAFETY: valid buffer and output pointer.
+    unsafe {
+        WriteFile(
+            GetStdHandle(-11i32 as u32),
+            text.as_ptr(),
+            text.len() as u32,
+            &mut written,
+            core::ptr::null_mut(),
+        )
+    };
+}
+
+fn dec(mut v: u64, b: &mut [u8; 20]) -> &[u8] {
+    let mut i = b.len();
+    loop {
+        i -= 1;
+        b[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    &b[i..]
+}
+
+fn hex(v: u32) -> [u8; 8] {
+    let mut s = [0u8; 8];
+    for (i, c) in s.iter_mut().enumerate() {
+        let d = (v >> (28 - 4 * i)) & 0xf;
+        *c = if d < 10 { b'0' + d as u8 } else { b'a' + d as u8 - 10 };
+    }
+    s
+}
+
+struct Checks {
+    n: core::cell::Cell<u32>,
+    who: &'static [u8],
+}
+
+impl Checks {
+    #[track_caller]
+    fn ok(&self, cond: bool, got: u64) -> Result<(), u32> {
+        self.n.set(self.n.get() + 1);
+        if cond {
+            return Ok(());
+        }
+        let mut b = [0u8; 20];
+        out(b"procsec_test: ");
+        out(self.who);
+        out(b"check ");
+        out(dec(self.n.get().into(), &mut b));
+        out(b" got 0x");
+        out(&hex(got as u32));
+        out(b" (line ");
+        out(dec(core::panic::Location::caller().line().into(), &mut b));
+        out(b")\r\n");
+        Err(self.n.get())
+    }
+
+    #[track_caller]
+    fn eq(&self, got: u64, want: u64) -> Result<(), u32> {
+        self.ok(got == want, got)
+    }
+
+    /// A call that returned `failed` (its failure value) with last error
+    /// `error`.
+    #[track_caller]
+    fn fails(&self, failed: bool, error: u32) -> Result<(), u32> {
+        let e = last_error();
+        self.ok(failed && e == u64::from(error), if failed { e } else { 0x5ecce55 })
+    }
+}
+
+fn last_error() -> u64 {
+    // SAFETY: a plain call.
+    u64::from(unsafe { GetLastError() })
+}
+
+fn w<const N: usize>(s: &str) -> [u16; N] {
+    let mut b = [0u16; N];
+    for (slot, c) in b.iter_mut().zip(s.encode_utf16()) {
+        *slot = c;
+    }
+    b
+}
+
+#[repr(C, align(8))]
+struct Buf([u8; 512]);
+
+/// The process's command line's words after the program's name.
+fn words() -> ([u64; 8], usize, [u16; 16], usize) {
+    let mut numbers = [0u64; 8];
+    let mut count = 0;
+    let mut verb = [0u16; 16];
+    let mut verb_len = 0;
+    // SAFETY: the process's command line, NUL-terminated.
+    let line = unsafe {
+        let p = GetCommandLineW();
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(p, n)
+    };
+    // Skip the quoted program name.
+    let mut i = 0;
+    if line.first() == Some(&u16::from(b'"')) {
+        i = 1 + line[1..].iter().position(|&c| c == u16::from(b'"')).map_or(line.len(), |p| p + 1);
+    } else {
+        while i < line.len() && line[i] != u16::from(b' ') {
+            i += 1;
+        }
+    }
+    let mut word = 0;
+    while i < line.len() {
+        while i < line.len() && line[i] == u16::from(b' ') {
+            i += 1;
+        }
+        let start = i;
+        while i < line.len() && line[i] != u16::from(b' ') {
+            i += 1;
+        }
+        if start == i {
+            break;
+        }
+        if word == 0 {
+            verb_len = (i - start).min(16);
+            verb[..verb_len].copy_from_slice(&line[start..start + verb_len]);
+        } else if count < numbers.len() {
+            numbers[count] =
+                line[start..i].iter().fold(0u64, |v, &c| v * 10 + u64::from(c.wrapping_sub(48)));
+            count += 1;
+        }
+        word += 1;
+    }
+    (numbers, count, verb, verb_len)
+}
+
+/// Whether `token`'s privilege `luid` was set to `on`.
+fn set_privilege(token: Handle, luid: u32, on: bool) -> bool {
+    let new = [1u32, luid, 0, if on { SE_PRIVILEGE_ENABLED } else { 0 }];
+    // SAFETY: our TOKEN_PRIVILEGES and token handle.
+    unsafe {
+        SetLastError(0xdead);
+        AdjustTokenPrivileges(
+            token,
+            0,
+            new.as_ptr(),
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        ) != 0
+            && GetLastError() == 0
+    }
+}
+
+/// Opens this program's own file for reading (what the impersonation
+/// checks try), closing it again; whether it opened.
+fn open_own_file() -> bool {
+    let mut exe = [0u16; 260];
+    // SAFETY: our buffer; the handle is closed.
+    unsafe {
+        if GetModuleFileNameW(core::ptr::null_mut(), exe.as_mut_ptr(), 260) == 0 {
+            return false;
+        }
+        let h = CreateFileW(
+            exe.as_ptr(),
+            GENERIC_READ,
+            7,
+            core::ptr::null(),
+            3,
+            0x80,
+            core::ptr::null_mut(),
+        );
+        if h as isize == -1 {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
+}
+
+/// Child A: a standard user at Medium, given this process's id and
+/// thread, a QUERY_LIMITED handle to it, SYSTEM's impersonation token, B's
+/// id and thread and B's impersonation token.
+fn child_a(arg: &[u64; 8]) -> Result<(), u32> {
+    let c = Checks { n: core::cell::Cell::new(0), who: b"child A: " };
+    let null = core::ptr::null_mut();
+    let [system_pid, system_tid, limited, system_token, b_pid, b_tid, b_token, _] = *arg;
+    let (limited, system_token, b_token) =
+        (limited as Handle, system_token as Handle, b_token as Handle);
+    // SAFETY: plain calls with our buffers and handles throughout.
+    unsafe {
+        // SYSTEM's process and thread: nothing for a standard user.
+        c.fails(
+            OpenProcess(PROCESS_VM_WRITE, 0, system_pid as u32).is_null(),
+            ERROR_ACCESS_DENIED,
+        )?;
+        c.fails(
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, system_pid as u32).is_null(),
+            ERROR_ACCESS_DENIED,
+        )?;
+        c.fails(
+            OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, system_tid as u32).is_null(),
+            ERROR_ACCESS_DENIED,
+        )?;
+        // Its token, through the handle it was given: denied.
+        let mut token = null;
+        c.fails(OpenProcessToken(limited, TOKEN_QUERY, &mut token) == 0, ERROR_ACCESS_DENIED)?;
+        // Duplication grants no more than the handle has.
+        let me = GetCurrentProcess();
+        let mut copy = null;
+        c.fails(
+            DuplicateHandle(me, limited, me, &mut copy, PROCESS_VM_READ, 0, 0) == 0,
+            ERROR_ACCESS_DENIED,
+        )?;
+        c.ok(
+            DuplicateHandle(me, limited, me, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS) != 0,
+            last_error(),
+        )?;
+        let mut byte = 0u8;
+        let mut read = 0usize;
+        c.fails(
+            ReadProcessMemory(copy, (&raw const read).cast(), (&raw mut byte).cast(), 1, &mut read)
+                == 0,
+            ERROR_ACCESS_DENIED,
+        )?;
+        CloseHandle(copy);
+        c.ok(
+            DuplicateHandle(me, limited, me, &mut copy, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0)
+                != 0,
+            last_error(),
+        )?;
+        CloseHandle(copy);
+
+        // B: the same user, above A's level.
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, b_pid as u32);
+        c.ok(!h.is_null(), last_error())?;
+        c.eq(WaitForSingleObject(h, 0).into(), 0x102)?; // running: timeout
+        CloseHandle(h);
+        c.fails(OpenProcess(PROCESS_VM_WRITE, 0, b_pid as u32).is_null(), ERROR_ACCESS_DENIED)?;
+        c.fails(OpenProcess(PROCESS_VM_READ, 0, b_pid as u32).is_null(), ERROR_ACCESS_DENIED)?;
+        c.fails(
+            OpenProcess(PROCESS_QUERY_INFORMATION, 0, b_pid as u32).is_null(),
+            ERROR_ACCESS_DENIED,
+        )?;
+        c.fails(OpenThread(THREAD_GET_CONTEXT, 0, b_tid as u32).is_null(), ERROR_ACCESS_DENIED)?;
+        let h = OpenThread(SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION, 0, b_tid as u32);
+        c.ok(!h.is_null(), last_error())?;
+        CloseHandle(h);
+
+        // Impersonation: our own file opens as ourselves.
+        c.ok(open_own_file(), last_error())?;
+        // SYSTEM's token: identification level only.
+        c.ok(SetThreadToken(null.cast(), system_token) != 0, last_error())?;
+        c.fails(!open_own_file(), ERROR_BAD_IMPERSONATION_LEVEL)?;
+        c.ok(RevertToSelf() != 0, last_error())?;
+        // Our own user's, above our level: the same.
+        c.ok(SetThreadToken(null.cast(), b_token) != 0, last_error())?;
+        c.fails(!open_own_file(), ERROR_BAD_IMPERSONATION_LEVEL)?;
+        c.ok(RevertToSelf() != 0, last_error())?;
+        // Ourselves: fully.
+        c.ok(ImpersonateSelf(SECURITY_IMPERSONATION) != 0, last_error())?;
+        c.ok(open_own_file(), last_error())?;
+        c.ok(RevertToSelf() != 0, last_error())?;
+        // A logon of our own (explicit credentials): fully.
+        let mut logon = null;
+        let (user, dot, password) = (w::<16>("galatest"), w::<4>("."), w::<16>("Gala-Test-1"));
+        c.ok(
+            LogonUserW(user.as_ptr(), dot.as_ptr(), password.as_ptr(), 2, 0, &mut logon) != 0,
+            last_error(),
+        )?;
+        c.ok(ImpersonateLoggedOnUser(logon) != 0, last_error())?;
+        c.ok(open_own_file(), last_error())?;
+        c.ok(RevertToSelf() != 0, last_error())?;
+        CloseHandle(logon);
+    }
+    Ok(())
+}
+
+/// The command line `"<exe>" <verb> <numbers...>`.
+fn command_line(exe: &[u16], verb: &str, numbers: &[u64]) -> [u16; 400] {
+    let mut line = [0u16; 400];
+    let mut n = 0;
+    let mut push = |c: u16| {
+        if n < line.len() - 1 {
+            line[n] = c;
+            n += 1;
+        }
+    };
+    push(u16::from(b'"'));
+    exe.iter().copied().for_each(&mut push);
+    push(u16::from(b'"'));
+    push(u16::from(b' '));
+    verb.encode_utf16().for_each(&mut push);
+    for &v in numbers {
+        push(u16::from(b' '));
+        let mut b = [0u8; 20];
+        dec(v, &mut b).iter().for_each(|&d| push(u16::from(d)));
+    }
+    line
+}
+
+/// What a skipped run returns: the machine lacks what the test needs.
+const SKIPPED: u32 = u32::MAX;
+
+fn run() -> Result<(), u32> {
+    let c = Checks { n: core::cell::Cell::new(0), who: b"" };
+    let null = core::ptr::null_mut();
+    // SAFETY: plain calls with our buffers and handles throughout.
+    unsafe {
+        let mut token = null;
+        c.ok(
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_PRIVILEGES,
+                &mut token,
+            ) != 0,
+            last_error(),
+        )?;
+        let mut b = Buf([0; 512]);
+        let mut n = 0;
+        c.ok(GetTokenInformation(token, 1, b.0.as_mut_ptr(), 512, &mut n) != 0, last_error())?;
+        if EqualSid(b.0.as_ptr().cast::<*const u8>().read(), SYSTEM.as_ptr()) == 0 {
+            return Err(SKIPPED);
+        }
+        let mut exe = [0u16; 260];
+        let len = GetModuleFileNameW(null, exe.as_mut_ptr(), 260) as usize;
+        c.ok(len > 0, 0)?;
+        let exe = &exe[..len];
+        let mut startup = [0u8; 104];
+        startup[0] = 104;
+
+        // SeDebugPrivilege: a process whose DACL grants nothing.
+        let mut line = command_line(exe, "wait", &[]);
+        let mut info = [0usize; 3];
+        c.ok(
+            CreateProcessW(
+                exe.as_ptr(),
+                line.as_mut_ptr(),
+                null,
+                null,
+                0,
+                CREATE_SUSPENDED,
+                null,
+                core::ptr::null(),
+                startup.as_ptr(),
+                &mut info,
+            ) != 0,
+            last_error(),
+        )?;
+        let (process, pid) = (info[0] as Handle, info[2] as u32);
+        let (mut sd, text) = (null, w::<4>("D:"));
+        c.ok(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &mut sd,
+                null.cast(),
+            ) != 0,
+            last_error(),
+        )?;
+        c.ok(SetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION, sd) != 0, last_error())?;
+        let h = OpenProcess(PROCESS_VM_READ, 0, pid);
+        c.ok(!h.is_null(), last_error())?;
+        CloseHandle(h);
+        c.ok(set_privilege(token, SE_DEBUG, false), last_error())?;
+        c.fails(OpenProcess(PROCESS_VM_READ, 0, pid).is_null(), ERROR_ACCESS_DENIED)?;
+        c.ok(set_privilege(token, SE_DEBUG, true), last_error())?;
+        TerminateProcess(process, 0);
+        CloseHandle(info[1] as Handle);
+        CloseHandle(process);
+
+        // galatest's logon, and B: the same user at High.
+        let mut user = null;
+        let (name, dot, password) = (w::<16>("galatest"), w::<4>("."), w::<16>("Gala-Test-1"));
+        c.ok(
+            LogonUserW(name.as_ptr(), dot.as_ptr(), password.as_ptr(), 2, 0, &mut user) != 0,
+            last_error(),
+        )?;
+        let mut high = null;
+        c.ok(
+            DuplicateTokenEx(
+                user,
+                TOKEN_ALL_ACCESS,
+                core::ptr::null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut high,
+            ) != 0,
+            last_error(),
+        )?;
+        // TOKEN_MANDATORY_LABEL: the SID's pointer and attributes, the SID
+        // after them.
+        let mut label = [0u8; 32];
+        label[16..28].copy_from_slice(&HIGH_LABEL);
+        let sid_at = label.as_ptr().add(16) as usize;
+        label[..8].copy_from_slice(&sid_at.to_le_bytes());
+        label[8..12].copy_from_slice(&SE_GROUP_INTEGRITY.to_le_bytes());
+        c.ok(
+            SetTokenInformation(high, TOKEN_INTEGRITY_LEVEL, label.as_ptr(), 28) != 0,
+            last_error(),
+        )?;
+        let mut line = command_line(exe, "wait", &[]);
+        let mut b_info = [0usize; 3];
+        c.ok(
+            CreateProcessAsUserW(
+                high,
+                exe.as_ptr(),
+                line.as_mut_ptr(),
+                null,
+                null,
+                0,
+                0,
+                null,
+                core::ptr::null(),
+                startup.as_ptr(),
+                &mut b_info,
+            ) != 0,
+            last_error(),
+        )?;
+        let (b_pid, b_tid) = (b_info[2] as u32, (b_info[2] >> 32) as u32);
+
+        // What A inherits.
+        let inherit = SecurityAttributes { length: 24, descriptor: null, inherit: 1 };
+        let limited = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 1, GetCurrentProcessId());
+        c.ok(!limited.is_null(), last_error())?;
+        let (mut system_token, mut b_token) = (null, null);
+        c.ok(
+            DuplicateTokenEx(
+                token,
+                TOKEN_IMPERSONATE | TOKEN_QUERY,
+                &inherit,
+                SECURITY_IMPERSONATION,
+                TOKEN_IMPERSONATION,
+                &mut system_token,
+            ) != 0,
+            last_error(),
+        )?;
+        c.ok(
+            DuplicateTokenEx(
+                high,
+                TOKEN_IMPERSONATE | TOKEN_QUERY,
+                &inherit,
+                SECURITY_IMPERSONATION,
+                TOKEN_IMPERSONATION,
+                &mut b_token,
+            ) != 0,
+            last_error(),
+        )?;
+        let numbers = [
+            u64::from(GetCurrentProcessId()),
+            u64::from(GetCurrentThreadId()),
+            limited as u64,
+            system_token as u64,
+            u64::from(b_pid),
+            u64::from(b_tid),
+            b_token as u64,
+        ];
+        let mut line = command_line(exe, "child", &numbers);
+        let mut a_info = [0usize; 3];
+        c.ok(
+            CreateProcessAsUserW(
+                user,
+                exe.as_ptr(),
+                line.as_mut_ptr(),
+                null,
+                null,
+                1,
+                0,
+                null,
+                core::ptr::null(),
+                startup.as_ptr(),
+                &mut a_info,
+            ) != 0,
+            last_error(),
+        )?;
+        c.eq(u64::from(WaitForSingleObject(a_info[0] as Handle, 60_000)), 0)?;
+        let mut code = 0;
+        c.ok(GetExitCodeProcess(a_info[0] as Handle, &mut code) != 0, last_error())?;
+        c.eq(code.into(), 0)?;
+        TerminateProcess(b_info[0] as Handle, 0);
+        for h in [a_info[0], a_info[1], b_info[0], b_info[1]] {
+            CloseHandle(h as Handle);
+        }
+        for h in [limited, system_token, b_token, high, user, token] {
+            CloseHandle(h);
+        }
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mainCRTStartup() -> ! {
+    let (numbers, _, verb, verb_len) = words();
+    let verb = &verb[..verb_len];
+    let code = if verb == w::<4>("wait") {
+        // B and the SeDebugPrivilege target: wait to be ended.
+        // SAFETY: plain calls.
+        unsafe {
+            Sleep(120_000);
+            ExitProcess(0)
+        }
+    } else if verb == w::<5>("child") {
+        child_a(&numbers).err().unwrap_or(0)
+    } else {
+        match run() {
+            Ok(()) => {
+                out(b"procsec_test: ok\r\n");
+                0
+            }
+            Err(SKIPPED) => {
+                out(b"procsec_test: skipped (needs SYSTEM)\r\n");
+                0
+            }
+            Err(id) => id,
+        }
+    };
+    // SAFETY: ends the process.
+    unsafe { ExitProcess(code) }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    // SAFETY: ends the process.
+    unsafe { ExitProcess(0xc000_0409) }
+}

@@ -998,6 +998,13 @@ fn create_inner(
     };
     let thread = crate::mm::heap::try_box(thread).map_err(|_| NtStatus::NO_MEMORY)?;
     let object = KObject::new(ObjectBody::Thread(thread)).map_err(|_| NtStatus::NO_MEMORY)?;
+    // Its descriptor, from its process's primary token (CreateThread's
+    // default; without memory the same default is computed when asked).
+    let token = process.token.lock().clone();
+    *object.security.lock() =
+        super::process::default_descriptor(&token, &super::object::THREAD_MAPPING)
+            .and_then(|d| d.to_bytes(u32::MAX))
+            .ok();
     THREADS.lock().try_push(object.clone()).map_err(|_| NtStatus::NO_MEMORY)?;
     if let Err(status) = process.add_thread(object.clone()) {
         THREADS.lock().retain(|o| !KArc::ptr_eq(o, &object));

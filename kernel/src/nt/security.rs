@@ -97,6 +97,11 @@ fn nomem<T>(_: T) -> NtStatus {
     NtStatus::NO_MEMORY
 }
 
+/// `b` copied (fallibly).
+pub fn copy_bytes(b: &[u8]) -> Result<Vec<u8>, NtStatus> {
+    copy(b)
+}
+
 fn copy(b: &[u8]) -> Result<Vec<u8>, NtStatus> {
     let mut v = Vec::new();
     v.try_extend_from_slice(b).map_err(nomem)?;
@@ -269,6 +274,39 @@ pub fn allow_acl(list: &[(u32, Sid, u8)]) -> Result<Vec<u8>, NtStatus> {
         push_ace(&mut b, 0, *flags, *mask, sid)?;
     }
     build_acl(ACL_REVISION, &b, list.len())
+}
+
+/// The mandatory label policies (SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+/// _NO_READ_UP).
+pub const LABEL_NO_WRITE_UP: u32 = NO_WRITE_UP;
+pub const LABEL_NO_READ_UP: u32 = NO_READ_UP;
+
+/// A SACL holding one SYSTEM_MANDATORY_LABEL_ACE: integrity level `level`
+/// (the label's RID: 0x2000 Medium) with `policy`.
+pub fn label_acl(level: u32, policy: u32) -> Result<Vec<u8>, NtStatus> {
+    let mut b = Vec::new();
+    push_ace(&mut b, MANDATORY_LABEL_ACE, 0, policy, &Sid::new(16, &[level]))?;
+    build_acl(ACL_REVISION, &b, 1)
+}
+
+/// The descriptor an object of a type that always has one (processes,
+/// threads, tokens) gets when created without one, as documented for
+/// CreateProcess, CreateThread and DuplicateTokenEx ("the ACLs in the
+/// default security descriptor ... come from the primary or impersonation
+/// token of the creator"): owner and group `token`'s, its default DACL
+/// (generic rights mapped through `mapping`), and a mandatory label of
+/// integrity `level` with `policy` (processes: no-write-up and
+/// no-read-up, "Mandatory Integrity Control").
+pub fn creator_default(
+    token: &TokenData,
+    mapping: &GenericMapping,
+    level: u32,
+    policy: u32,
+) -> Result<Descriptor, NtStatus> {
+    let mut d = assign(None, None, false, token, mapping, false)?;
+    d.sacl = Some(label_acl(level, policy)?);
+    d.control |= SE_SACL_PRESENT;
+    Ok(d)
 }
 
 /// The token's default DACL with generic rights mapped (what an object

@@ -1377,6 +1377,9 @@ fn read_token(e: &mut Reader<'_>) -> Result<(u32, ObjectRef), NtStatus> {
         elevation_type: t.elevation_type,
         source: (t.source_name, t.source_id),
         sandbox_inert: t.sandbox_inert,
+        // Not carried: after a handover a logon's token is impersonated
+        // fully only by holders of SeImpersonatePrivilege or its user.
+        logon_creator: 0,
     };
     let token = Token::adopt(t.token_id, t.origin, data);
     Ok((t.id, new_object(ObjectBody::Token(token))?))

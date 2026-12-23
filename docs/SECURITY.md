@@ -24,10 +24,10 @@ are unrelated.)
 |---|---|---|---|
 | **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined`, `uac_test`, `uac_consent_yes`, `uac_consent_no`, `uac_manifest_test`, `uac_manifest_user`, `uac_manifest_yes` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; the credentials prompt, COM elevation ("Elevation") |
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
-| **S3** Access checks at open, a second account | `access_test` | done for files, keys, named objects | processes and threads (NtOpenProcess/NtOpenThread grant what is asked), pipes and other devices, traversal |
+| **S3** Access checks at open, a second account | `access_test`, `procsec_test` | done for files, keys, named objects, processes, threads and tokens; impersonation's rules | pipes and other devices, traversal |
 | **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; the account key is readable by programs |
 | **S5** Restricted tokens and integrity | `restricted_test` | done | labels on objects that low tokens create |
-| **S6** The desktop's windows (UIPI, sessions) | `uipi_test`, `gala_cli_test`, `session_test` | UIPI and per-session desktops done | SeCreateGlobalPrivilege for `Global\` file mappings; process DACLs; uiAccess; hooks across levels; window handle validation from lower levels |
+| **S6** The desktop's windows (UIPI, sessions) | `uipi_test`, `gala_cli_test`, `session_test` | UIPI and per-session desktops done | SeCreateGlobalPrivilege for `Global\` file mappings; uiAccess; hooks across levels; window handle validation from lower levels |
 
 Persistence (the disk items): D1 virtio-blk (`disk_test`;
 `\\.\PhysicalDrive0` for Administrators and SYSTEM only), D2 a file
@@ -76,7 +76,28 @@ restricting SIDs (CreateRestrictedToken); source; elevation type.
   programs as SYSTEM.
 - A thread may hold an impersonation token
   (NtSetInformationThread(ThreadImpersonationToken), or a pipe server
-  impersonating its client).
+  impersonating its client). As ImpersonateLoggedOnUser,
+  ImpersonateNamedPipeClient and SetThreadToken document, it holds one
+  at impersonation level or above only if its process has
+  SeImpersonatePrivilege enabled, or the token is its own user's at or
+  below its integrity level, or the token comes from a logon with
+  explicit credentials (LogonUserW) by a process in its logon session;
+  otherwise it gets the token at identification level, which opens
+  nothing. A pipe client's context is at the level its
+  SECURITY_QUALITY_OF_SERVICE allows (CreateFile's SECURITY_SQOS_PRESENT
+  flags; without them, impersonation).
+- An identification-level (or anonymous) impersonation token holds no
+  privileges and no elevation for the system's checks (the firmware's
+  variables, the REALTIME class, symbolic links, SeTcbPrivilege's
+  gates): its holder may identify the client, not act as it.
+- OpenProcessToken and OpenThreadToken need
+  PROCESS_QUERY_LIMITED_INFORMATION (THREAD_QUERY_LIMITED_INFORMATION) on
+  the process (thread), then pass the token's own descriptor: a token
+  nothing assigned one to (a logon's, a process's) has its own owner,
+  default DACL and a label of its integrity level, a duplicate or
+  filtered copy its creator's defaults (DuplicateTokenEx). OpenAsSelf
+  checks with the process's primary token, otherwise with the effective
+  token.
 - Tokens carry their lineage (the logon token they derive from).
   Creating a process with a token needs either the caller's own lineage
   or SeAssignPrimaryTokenPrivilege, as CreateProcessAsUser documents.
@@ -112,8 +133,13 @@ for the accounts gala has:
   through TokenLinkedToken. The boot user `gala` is such an
   administrator: its programs run with the filtered token. Without
   SeTcbPrivilege, TokenLinkedToken gives an identification-level token,
-  which cannot open anything nor start a program, so the only way to
-  the full token is an elevation. Scenario accounts (LogonUserW's) are
+  which cannot open anything, start a program or lend its privileges
+  (enabled on it and impersonated, they count for nothing), so the only
+  way to the full token is an elevation. The elevated program's process
+  is the full token's: its DACL (Administrators and SYSTEM, read and
+  execute for the logon SID) and High label give the filtered side's
+  programs PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE, never its
+  memory, threads or token for writing. Scenario accounts (LogonUserW's) are
   standard users and SYSTEM (`as=system`) is not split: their tokens are
   TokenElevationTypeDefault (1), with no linked token. An account whose
   SAM entry has `Admin` = 1 is an administrator whose logons (SSH's
@@ -250,6 +276,17 @@ named objects (events, mutants, semaphores, sections, timers,
 directories, symbolic links), files and directories (on the ramfs node,
 and on disk with `persist`), registry keys, processes, threads, tokens.
 
+- Processes and threads get theirs at creation from the process's
+  primary token, as CreateProcess, CreateProcessAsUser and CreateThread
+  document ("the ACLs in the default security descriptor ... come from
+  the primary token"): owner and group the token's, its default DACL,
+  and a mandatory label of its integrity level with no-write-up and
+  no-read-up (Mandatory Integrity Control's policy for processes). A
+  standard user's process is its user's and SYSTEM's; SYSTEM's is
+  SYSTEM's, with reading and executing for Administrators; an elevated one is
+  Administrators' and SYSTEM's, with reading and executing for the logon
+  SID. Tokens: see "Tokens".
+
 - At creation the descriptor is the caller's (SECURITY_ATTRIBUTES),
   completed by the documented inheritance rules: the parent's
   inheritable ACEs (OI/CI/NP/IO, CREATOR OWNER/GROUP replaced, the
@@ -311,9 +348,17 @@ service control manager's connections and service handles (the SCM's
 and each service's documented descriptors, SC_MANAGER_* and SERVICE_*
 rights: a standard user connects, enumerates and queries but creates,
 starts and stops nothing; ARCHITECTURE "The service control manager"),
-and (not yet) NtOpenProcess/NtOpenThread. The handle gets the rights
-granted; handle duplication never grants more than the source handle
-has; services then check the handle's access mask.
+NtOpenProcess and NtOpenThread (by client id; SeDebugPrivilege enabled
+opens any process or thread, "Privilege Constants"), and
+NtOpenProcessToken/NtOpenThreadToken. The handle gets the rights
+granted; services then check the handle's access mask. Duplicating a
+handle (NtDuplicateObject) keeps its rights, or a subset of them; more
+than the source handle has goes through the same check against the
+object's own descriptor, so it never adds what an open would not have
+granted (processes, threads and tokens always have one; an unnamed
+object of another type created without one has none, as on Windows,
+and only its handles reach it). The handle a process's creator gets
+(CreateProcess) has every right, as on Windows.
 
 ## A shared GPU resource
 

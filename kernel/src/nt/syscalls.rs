@@ -1436,8 +1436,10 @@ fn nt_terminate_process(call: &mut Call<'_>) -> NtStatus {
 
 /// NtOpenProcess(*ProcessHandle, DesiredAccess, ObjectAttributes, ClientId):
 /// the process with CLIENT_ID.UniqueProcess (or, if that is 0, the
-/// process of UniqueThread); STATUS_INVALID_CID if there is none.
-/// Access is granted as asked (the open is not access-checked yet).
+/// process of UniqueThread); STATUS_INVALID_CID if there is none. The
+/// open is checked against the process's descriptor (its token's default
+/// DACL and integrity label; SeDebugPrivilege opens any:
+/// `security_calls::check_object`).
 fn nt_open_process(call: &mut Call<'_>) -> NtStatus {
     let (out, access, attrs, cid) =
         (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2), arg!(call, 3));
@@ -1456,14 +1458,15 @@ fn nt_open_process(call: &mut Call<'_>) -> NtStatus {
     };
     let Some(p) = found else { return NtStatus::INVALID_CID };
     let Ok(object) = KObject::new(ObjectBody::Process(p)) else { return NtStatus::NO_MEMORY };
-    call.return_handle(out, object, access, attributes)
+    call.return_opened(out, object, access, attributes)
 }
 
 /// NtOpenThread(*ThreadHandle, DesiredAccess, ObjectAttributes, ClientId):
 /// a handle to the thread ClientId.UniqueThread names (its process, when
 /// ClientId.UniqueProcess is not 0, must be that one): the thread's own
 /// object, so waiting on it waits for the thread. STATUS_INVALID_CID for
-/// a thread that does not exist (or not in that process).
+/// a thread that does not exist (or not in that process). Checked as
+/// NtOpenProcess is, against the thread's descriptor.
 fn nt_open_thread(call: &mut Call<'_>) -> NtStatus {
     let (out, access, attrs, cid) =
         (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2), arg!(call, 3));
@@ -1477,7 +1480,7 @@ fn nt_open_thread(call: &mut Call<'_>) -> NtStatus {
     if pid != 0 && thread::process_of(tid).is_none_or(|p| p.id != pid) {
         return NtStatus::INVALID_CID;
     }
-    call.return_handle(out, object, access, attributes)
+    call.return_opened(out, object, access, attributes)
 }
 
 /// PROCESS_VM_OPERATION: what changing another process's memory needs.
@@ -6458,7 +6461,7 @@ impl Call<'_> {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
                 != 0;
-            let client = tri!(token_calls::client_token(self));
+            let client = tri!(token_calls::client_token(self, attrs_ptr));
             let end = tri!(super::pipe::open_client(&name, synchronous, Some(client)));
             let Ok(object) = KObject::new(ObjectBody::Pipe(end)) else {
                 return NtStatus::NO_MEMORY;

@@ -16,7 +16,7 @@ use super::super::security::{
 };
 use super::super::status::NtStatus;
 use super::super::thread;
-use super::super::token::{LOCAL_SYSTEM, Sid, TokenData};
+use super::super::token::{LOCAL_SYSTEM, Sid, TOKEN_MAPPING, TokenData};
 use super::Call;
 use crate::fs::ramfs::NodeId;
 
@@ -106,7 +106,7 @@ fn key_default() -> Result<Descriptor, NtStatus> {
 }
 
 /// The descriptor of file system node `node` (its own or the default).
-fn node_descriptor(_token: &TokenData, node: NodeId) -> Result<Descriptor, NtStatus> {
+fn node_descriptor(node: NodeId) -> Result<Descriptor, NtStatus> {
     let stored = file::with_fs(|fs| {
         fs.node(node).map(|n| {
             (n.security.as_deref().map(Descriptor::parse), n.is_dir(), n.is_program_file())
@@ -120,7 +120,7 @@ fn node_descriptor(_token: &TokenData, node: NodeId) -> Result<Descriptor, NtSta
     }
 }
 
-fn key_descriptor(_token: &TokenData, id: registry::KeyId) -> Result<Descriptor, NtStatus> {
+fn key_descriptor(id: registry::KeyId) -> Result<Descriptor, NtStatus> {
     let stored = registry::with(|r| Ok(r.security(id)?.0.map(Descriptor::parse)))?;
     match stored {
         Some(d) => d,
@@ -128,21 +128,104 @@ fn key_descriptor(_token: &TokenData, id: registry::KeyId) -> Result<Descriptor,
     }
 }
 
-/// The descriptor `object` has (its own or the default).
-fn descriptor_of(token: &TokenData, object: &ObjectRef) -> Result<Descriptor, NtStatus> {
-    match &object.body {
-        ObjectBody::File(f) => node_descriptor(token, f.node),
-        ObjectBody::Key(k) => key_descriptor(token, k.id),
-        _ => match object.security.lock().as_deref() {
-            Some(b) => Descriptor::parse(b),
-            None => security::assign(None, None, false, token, &object.mapping(), false),
+/// The descriptor `object` has of its own (stored, or its type's
+/// default), or None for an object of a type that needs none and has
+/// none (an unnamed event made without one), which `descriptor_of`
+/// completes from the asker's defaults. Computed before any token's lock
+/// is taken: the object may be the asker's own token, or a process or
+/// thread whose token it is.
+fn known_descriptor(object: &ObjectRef) -> Option<Result<Descriptor, NtStatus>> {
+    let stored = || object.security.lock().as_deref().map(Descriptor::parse);
+    Some(match &object.body {
+        ObjectBody::File(f) => node_descriptor(f.node),
+        ObjectBody::Key(k) => key_descriptor(k.id),
+        // Processes, threads and tokens always have one (Windows' types
+        // that require security): stored at creation, else (a kernel
+        // handover's object) the same default computed now -- never the
+        // asker's.
+        ObjectBody::Process(p) => {
+            let stored = p.security.lock().as_deref().map(Descriptor::parse);
+            match stored {
+                Some(d) => d,
+                None => {
+                    let token = p.token.lock().clone();
+                    super::super::process::default_descriptor(&token, &object.mapping())
+                }
+            }
+        }
+        ObjectBody::Thread(t) => match stored() {
+            Some(d) => d,
+            None => {
+                let token = t.process.token.lock().clone();
+                super::super::process::default_descriptor(&token, &object.mapping())
+            }
         },
+        ObjectBody::Token(t) => match stored() {
+            Some(d) => d,
+            None => token_default(&t.data.lock()),
+        },
+        _ => stored()?,
+    })
+}
+
+/// The descriptor `object` has (`known`: its `known_descriptor`), checked
+/// or reported to the holder of `token`.
+fn descriptor_of(
+    known: Option<Result<Descriptor, NtStatus>>,
+    token: &TokenData,
+    object: &ObjectRef,
+) -> Result<Descriptor, NtStatus> {
+    match known {
+        Some(d) => d,
+        None => security::assign(None, None, false, token, &object.mapping(), false),
     }
+}
+
+/// The descriptor of a token nothing assigned one to (a logon's, a new
+/// process's copy of its creator's): owner, group and default DACL its
+/// own, so its user (and SYSTEM) may open it and others may not, and a
+/// label of its own integrity level with no-write-up (a Low process may
+/// still adjust its own token).
+pub(super) fn token_default(data: &TokenData) -> Result<Descriptor, NtStatus> {
+    let level = data.integrity_level();
+    security::creator_default(data, &TOKEN_MAPPING, level, security::LABEL_NO_WRITE_UP)
+}
+
+/// Stores on token object `token`, made by the caller (NtDuplicateToken,
+/// NtFilterToken), the descriptor DuplicateTokenEx documents for one made
+/// without attributes: the creator's effective token's default DACL and
+/// owner, with a label of the new token's own level.
+pub(super) fn assign_token(call: &Call<'_>, token: &ObjectRef) -> Result<(), NtStatus> {
+    let ObjectBody::Token(t) = &token.body else { return Ok(()) };
+    let level = t.data.lock().integrity_level();
+    let d = with_token(call, |creator| {
+        security::creator_default(creator, &TOKEN_MAPPING, level, security::LABEL_NO_WRITE_UP)
+    })?;
+    *token.security.lock() = Some(d.to_bytes(u32::MAX)?);
+    Ok(())
+}
+
+/// Before token `token`'s default DACL changes (TokenDefaultDacl): a
+/// token whose descriptor is still its own default keeps the one it had,
+/// as Windows' token keeps the descriptor it was created with.
+pub(super) fn keep_token_descriptor(token: &ObjectRef) -> Result<(), NtStatus> {
+    let ObjectBody::Token(t) = &token.body else { return Ok(()) };
+    let mut stored = token.security.lock();
+    if stored.is_none() {
+        *stored = Some(token_default(&t.data.lock())?.to_bytes(u32::MAX)?);
+    }
+    Ok(())
 }
 
 fn store(object: &ObjectRef, d: &Descriptor) -> Result<(), NtStatus> {
     let bytes = d.to_bytes(u32::MAX)?;
     match &object.body {
+        // A process's descriptor is the process's, whichever object
+        // wraps it.
+        ObjectBody::Process(p) => {
+            *p.security.lock() = Some(bytes);
+            Ok(())
+        }
         ObjectBody::File(f) => {
             file::with_fs(|fs| fs.set_security(f.node, bytes)).map_err(|_| NtStatus::FILE_DELETED)
         }
@@ -264,7 +347,7 @@ pub(super) fn assign_file(
     let (parent, directory) = file::with_fs(|fs| fs.node(f.node).map(|n| (n.parent(), n.is_dir())))
         .ok_or(NtStatus::FILE_DELETED)?;
     let d = with_token(call, |t| -> Result<Descriptor, NtStatus> {
-        let parent = node_descriptor(t, parent)?;
+        let parent = node_descriptor(parent)?;
         security::assign(Some(&parent), given, directory, t, &FILE_MAPPING, true)
     })?;
     store(object, &d)
@@ -280,7 +363,7 @@ pub(super) fn assign_key(
     let given = call.attributes_descriptor(attrs_ptr)?;
     let parent = registry::with(|r| Ok(r.security(id)?.1))?;
     let d = with_token(call, |t| -> Result<Descriptor, NtStatus> {
-        let parent = key_descriptor(t, parent)?;
+        let parent = key_descriptor(parent)?;
         security::assign(Some(&parent), given, true, t, &KEY_MAPPING, true)
     })?;
     let bytes = d.to_bytes(u32::MAX)?;
@@ -295,7 +378,8 @@ pub(super) fn nt_query_security_object(call: &mut Call<'_>) -> NtStatus {
         (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2), arg!(call, 3) as u32, arg!(call, 4));
     let entry = tri!(call.handle(Handle(h)));
     tri!(entry.require(needed_access(info, false)));
-    let d = tri!(with_token(call, |t| descriptor_of(t, &entry.object)));
+    let known = known_descriptor(&entry.object);
+    let d = tri!(with_token(call, |t| descriptor_of(known, t, &entry.object)));
     let bytes = tri!(d.to_bytes(info));
     if needed != 0 {
         tri!(call.write_u32(needed, bytes.len() as u32));
@@ -319,8 +403,11 @@ pub(super) fn nt_set_security_object(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::ACCESS_VIOLATION;
     }
     let new = tri!(call.capture_descriptor(ptr));
-    let result = with_token(call, |t| -> Result<Descriptor, NtStatus> {
-        let mut d = descriptor_of(t, &entry.object)?;
+    // The setter's token decides which owners it may set and whether its
+    // privileges count: an identification-level one may not act.
+    let known = known_descriptor(&entry.object);
+    let result = with_access_token(call, |t| -> Result<Descriptor, NtStatus> {
+        let mut d = descriptor_of(known, t, &entry.object)?;
         security::set(&mut d, info, new, t)?;
         Ok(d)
     });
@@ -344,17 +431,113 @@ fn with_access_token<R>(
     })
 }
 
+/// SeDebugPrivilege's LUID.
+const SE_DEBUG: u64 = 20;
+
 /// The access an open of `object` (not a file or key) with `desired` is
-/// granted (STATUS_ACCESS_DENIED).
+/// granted (STATUS_ACCESS_DENIED). A process or thread opens with any
+/// access for a caller whose effective token has SeDebugPrivilege
+/// enabled, whatever its descriptor and label say ("Privilege
+/// Constants": "Required to debug and adjust the memory of a process
+/// owned by another account"). A denial of a process, thread or token is
+/// recorded (`denied`).
 pub(super) fn check_object(
     call: &Call<'_>,
     object: &ObjectRef,
     desired: u32,
 ) -> Result<u32, NtStatus> {
-    with_access_token(call, |t| {
-        let d = descriptor_of(t, object)?;
-        security::access_check(&d, t, desired, &object.mapping(), false)
-    })
+    let known = known_descriptor(object);
+    let result = with_access_token(call, |t| {
+        let mapping = object.mapping();
+        let debug = matches!(object.body, ObjectBody::Process(_) | ObjectBody::Thread(_))
+            && t.privileges.iter().any(|p| p.luid == SE_DEBUG && p.attributes & 2 != 0);
+        if debug && desired & security::ACCESS_SYSTEM_SECURITY == 0 {
+            let wanted = security::map_mask(desired & !security::MAXIMUM_ALLOWED, &mapping);
+            let all = if desired & security::MAXIMUM_ALLOWED != 0 { mapping.all } else { 0 };
+            return Ok(wanted | all);
+        }
+        let d = descriptor_of(known, t, object)?;
+        security::access_check(&d, t, desired, &mapping, false)
+    });
+    if let Err(status) = result {
+        denied(call, object, desired, status);
+    }
+    result
+}
+
+/// `check_object` with the caller's process's primary token, whatever
+/// its thread impersonates (OpenThreadToken's OpenAsSelf).
+pub(super) fn check_object_as_process(
+    call: &Call<'_>,
+    object: &ObjectRef,
+    desired: u32,
+) -> Result<u32, NtStatus> {
+    let token = call.process.token.lock().clone();
+    let ObjectBody::Token(t) = &token.body else { return Err(NtStatus::NO_TOKEN) };
+    let known = known_descriptor(object);
+    let result = {
+        let data = t.data.lock();
+        descriptor_of(known, &data, object)
+            .and_then(|d| security::access_check(&d, &data, desired, &object.mapping(), false))
+    };
+    if let Err(status) = result {
+        denied(call, object, desired, status);
+    }
+    result
+}
+
+/// `object`'s descriptor (its own or its type's default), self-relative.
+pub(super) fn descriptor_bytes(object: &ObjectRef) -> Result<alloc::vec::Vec<u8>, NtStatus> {
+    let stored = object.security.lock().as_deref().map(security::copy_bytes);
+    match stored {
+        Some(b) => b,
+        None => match &object.body {
+            ObjectBody::Token(t) => token_default(&t.data.lock())?.to_bytes(u32::MAX),
+            _ => Err(NtStatus::INVALID_PARAMETER),
+        },
+    }
+}
+
+/// How many process, thread and token opens were refused (the first
+/// ones, then every hundredth, are log lines).
+static DENIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Records that `call`'s process may not have `desired` of process,
+/// thread or token `object` (`status`: STATUS_ACCESS_DENIED, or
+/// STATUS_BAD_IMPERSONATION_LEVEL for an identification token): an
+/// `access denied` event in the `process` category, and a log line for
+/// the first 64 and every hundredth after (a task manager polling what
+/// it may not open would otherwise fill the log).
+fn denied(call: &Call<'_>, object: &ObjectRef, desired: u32, status: NtStatus) {
+    let (kind, id, name) = match &object.body {
+        ObjectBody::Process(p) => ("process", p.id, p.name),
+        ObjectBody::Thread(t) => ("thread", t.id, t.process.name),
+        ObjectBody::Token(t) => ("token", t.id, ""),
+        _ => return,
+    };
+    let n = DENIALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 64 || n.is_multiple_of(100) {
+        crate::warn!(
+            "security: pid {} ({}) denied {} access {:#010x} to {} {} ({}): {:#010x} ({} refusals so far)",
+            call.process.id,
+            call.process.name,
+            kind,
+            desired,
+            kind,
+            id,
+            name,
+            status.0,
+            n
+        );
+    }
+    crate::events::emit(
+        crate::events::Category::Process,
+        "access denied",
+        format_args!(
+            r#""by":{},"type":"{kind}","id":{id},"desired":{desired},"status":{}"#,
+            call.process.id, status.0
+        ),
+    );
 }
 
 /// The access an open of key `id` is granted.
@@ -365,7 +548,7 @@ pub(super) fn check_key(
     backup: bool,
 ) -> Result<u32, NtStatus> {
     with_access_token(call, |t| {
-        let d = key_descriptor(t, id)?;
+        let d = key_descriptor(id)?;
         security::access_check(&d, t, desired, &KEY_MAPPING, backup)
     })
 }
@@ -405,7 +588,7 @@ pub(super) fn file_access(
     with_access_token(call, |t| {
         let parent_grants = match parent {
             Some(p) => {
-                let pd = node_descriptor(t, p)?;
+                let pd = node_descriptor(p)?;
                 security::access_check(&pd, t, security::MAXIMUM_ALLOWED, &FILE_MAPPING, backup)
                     .unwrap_or(0)
             }
@@ -426,7 +609,7 @@ pub(super) fn file_access(
             }
             return Ok(FILE_MAPPING.map(desired));
         };
-        let d = node_descriptor(t, node)?;
+        let d = node_descriptor(node)?;
         let mut extra = 0;
         if parent_grants & FILE_DELETE_CHILD != 0 {
             extra |= DELETE;
@@ -448,22 +631,42 @@ pub(super) fn file_access(
     })
 }
 
-/// Whether the caller's effective token holds privilege `luid`, enabled
-/// or not.
-pub(super) fn holds_privilege(call: &Call<'_>, luid: u64) -> bool {
-    with_token(call, |t| t.privileges.iter().any(|p| p.luid == luid))
+/// Runs `f` on the caller's effective token if it may act for the
+/// caller: a primary token, or an impersonation token at impersonation
+/// level or above. A thread impersonating at identification or anonymous
+/// level holds no privileges and is no one's elevation (its holder may
+/// identify the client, "cannot impersonate the client"), so the
+/// privilege and elevation checks answer `None` for it.
+fn with_acting_token<R>(call: &Call<'_>, f: impl FnOnce(&TokenData) -> R) -> Option<R> {
+    with_token(call, |t| {
+        if t.level().is_some_and(|l| l < super::super::token::SECURITY_IMPERSONATION) {
+            return None;
+        }
+        Some(f(t))
+    })
 }
 
-/// Whether privilege `luid` is enabled in the caller's effective token.
+/// Whether the caller's effective token holds privilege `luid`, enabled
+/// or not (never an identification-level token: `with_acting_token`).
+pub(super) fn holds_privilege(call: &Call<'_>, luid: u64) -> bool {
+    with_acting_token(call, |t| t.privileges.iter().any(|p| p.luid == luid)).unwrap_or(false)
+}
+
+/// Whether privilege `luid` is enabled in the caller's effective token
+/// (never an identification-level token's).
 pub(super) fn effective_privilege(call: &Call<'_>, luid: u64) -> bool {
-    with_token(call, |t| t.privileges.iter().any(|p| p.luid == luid && p.attributes & 2 != 0))
+    with_acting_token(call, |t| {
+        t.privileges.iter().any(|p| p.luid == luid && p.attributes & 2 != 0)
+    })
+    .unwrap_or(false)
 }
 
 /// Whether the caller's effective token is elevated (BUILTIN\\Administrators
 /// enabled, not deny-only) or LocalSystem's: wlanapi's plaintext keys
-/// (WLAN_PROFILE_GET_PLAINTEXT_KEY) are for these only.
+/// (WLAN_PROFILE_GET_PLAINTEXT_KEY) are for these only. An
+/// identification-level token is not.
 pub(super) fn effective_elevated(call: &Call<'_>) -> bool {
-    with_token(call, |t| t.elevated() || t.user.sid == LOCAL_SYSTEM)
+    with_acting_token(call, |t| t.elevated() || t.user.sid == LOCAL_SYSTEM).unwrap_or(false)
 }
 
 /// The token a private-object call names (`h`, needing TOKEN_QUERY), or

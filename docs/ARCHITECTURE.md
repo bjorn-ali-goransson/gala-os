@@ -4256,8 +4256,8 @@ current process, -2 = current thread.
   run_program's teardown check.
 - **NtOpenProcess** takes CLIENT_ID.UniqueProcess (or the process of
   UniqueThread), fails with STATUS_INVALID_CID (ERROR_INVALID_PARAMETER)
-  otherwise, and grants the access asked for (processes are not
-  access-checked yet; "Access checks").
+  otherwise, and grants what the process's descriptor allows the
+  caller (STATUS_ACCESS_DENIED; "Access checks").
 - **NtQuerySystemInformation(SystemProcessInformation)** lists the idle
   process (id 0, no image, as on Windows) and every running NT process
   (exited ones are not listed; Linux processes never: "The task
@@ -6534,9 +6534,27 @@ SECURITY.md phase S1 holds the model; the kernel side is
   (`NtThread::impersonation`): NtSetInformationThread
   ThreadImpersonationToken (impersonation tokens only), and
   FSCTL_PIPE_IMPERSONATE, which gives the server a copy of the client's
-  effective token at impersonation level, captured when it connected.
-  advapi32's ImpersonateSelf, SetThreadToken, RevertToSelf,
-  ImpersonateNamedPipeClient and ImpersonateLoggedOnUser set it.
+  effective token captured when it connected, at the level the client's
+  SECURITY_QUALITY_OF_SERVICE allows (kernel32's CreateFileW passes
+  SECURITY_SQOS_PRESENT's level and SECURITY_EFFECTIVE_ONLY in the
+  OBJECT_ATTRIBUTES; none: impersonation). Both go through
+  `token_calls::may_impersonate`, the documented conditions: the
+  thread's process has SeImpersonatePrivilege enabled, or the token is
+  its user's at or below its integrity level, or `TokenData::
+  logon_creator` (the logon session of the process whose GalaLogonUser
+  made the logon with a password; kept by copies, not by a kernel
+  handover) is its logon session. Otherwise the thread holds a copy at
+  identification level with the original's descriptor
+  (`as_permitted`), logged. advapi32's ImpersonateSelf, SetThreadToken,
+  RevertToSelf, ImpersonateNamedPipeClient and ImpersonateLoggedOnUser
+  set it.
+- **Acting tokens**: the privilege and elevation checks
+  (`security_calls::holds_privilege`, `effective_privilege`,
+  `effective_elevated`) and NtSetSecurityObject's owner and privilege
+  rules take the effective token only at impersonation level or above;
+  an identification-level one holds nothing (`uac_test`: the linked
+  full token, its privilege enabled and impersonated, leaves REALTIME a
+  HIGH class).
 - **Lineage** (`Token::origin`): the logon token a token derives from by
   duplication, filtering or a new process's copy. Process creation with a
   token (GalaCreateProcess flag 16; kernel32's CreateProcessAsUserW,
@@ -6548,7 +6566,16 @@ SECURITY.md phase S1 holds the model; the kernel side is
   kernel32's CreateProcessAsUserW enables SeAssignPrimaryTokenPrivilege
   for the call and restores it (a service holds it disabled).
 - **Services** (0x7f16-0x7f1e, 0x7f23):
-  - NtOpenProcessToken(Ex), NtOpenThreadToken(Ex) (STATUS_NO_TOKEN);
+  - NtOpenProcessToken(Ex) (PROCESS_QUERY_LIMITED_INFORMATION on the
+    process), NtOpenThreadToken(Ex) (THREAD_QUERY_LIMITED_INFORMATION;
+    STATUS_NO_TOKEN), each then checked against the token's descriptor
+    (`check_object`; OpenAsSelf with the process's primary token,
+    `check_object_as_process`). A token object nothing assigned a
+    descriptor to has its own (`security_calls::token_default`: its
+    owner, group and default DACL, a label of its level with
+    no-write-up), fixed before a TokenDefaultDacl change
+    (`keep_token_descriptor`); NtDuplicateToken's and NtFilterToken's
+    copies get their creator's defaults (`assign_token`);
   - NtQueryInformationToken: the TOKEN_* layouts with pointers into the
     caller's buffer; STATUS_BUFFER_TOO_SMALL with the size;
     TokenImpersonationLevel of a primary token is INVALID_INFO_CLASS (not
@@ -6605,9 +6632,18 @@ SECURITY.md phase S2; rules in `kernel/src/nt/security.rs`, services in
   (owner Administrators; all access for the boot user `gala`,
   Administrators and SYSTEM; read and execute, KEY_READ for keys, for
   BUILTIN\Users; inherited OI|CI by directories' children, CI by
-  subkeys); processes, threads and unnamed objects created without one
+  subkeys). Processes and threads get one at creation
+  (`process::default_descriptor`: the primary token's owner, group and
+  default DACL mapped through PROCESS_MAPPING/THREAD_MAPPING, and its
+  integrity level as a mandatory label with no-write-up and
+  no-read-up), kept in `Core::security` (a process: every handle's
+  KObject wraps the same process) and on the thread's KObject; one a
+  kernel handover carried computes the same default when asked. Tokens:
+  "Access tokens". Unnamed objects of other types created without one
   report the asking token's defaults (named objects keep their creator's
-  from creation on).
+  from creation on). `security_calls::known_descriptor` computes an
+  object's own descriptor before any token's lock is taken (the object
+  may be the asker's own token, or a process whose token it is).
 - **Services** (0x7f1f-0x7f20): NtQuerySecurityObject (the parts asked
   for, self-relative; READ_CONTROL, ACCESS_SYSTEM_SECURITY for the SACL;
   STATUS_BUFFER_TOO_SMALL with the size) and NtSetSecurityObject
@@ -6686,10 +6722,15 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   grants what was asked), registry keys (NtOpenKey(Ex), NtCreateKey of an
   existing key; a new key needs KEY_CREATE_SUB_KEY on its parent) and
   named objects (the NtOpen* services and the NtCreate* ones that open an
-  existing object). The handle gets the rights granted.
-- **Not checked yet**: processes and threads (NtOpenProcess/
-  NtOpenThread), pipes and other devices, traversal (SeChangeNotify is
-  enabled for everyone).
+  existing object), processes and threads (NtOpenProcess, NtOpenThread:
+  `return_opened`; an effective token with SeDebugPrivilege enabled is
+  granted any access to them), tokens (NtOpenProcessToken,
+  NtOpenThreadToken) and NtDuplicateObject asking for more than the
+  source handle has. The handle gets the rights granted. A refused
+  process, thread or token is a `security:` warning and an `access
+  denied` event (`security_calls::denied`).
+- **Not checked yet**: pipes and other devices, traversal (SeChangeNotify
+  is enabled for everyone).
 - kernel32 asks for what Windows' kernel32 asks for: CreateFileW adds
   FILE_READ_ATTRIBUTES and, for synchronous handles, SYNCHRONIZE;
   DeleteFileW/RemoveDirectoryW open with DELETE | FILE_READ_ATTRIBUTES

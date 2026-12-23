@@ -13,7 +13,7 @@ use super::super::token::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, Token, TokenType,
 };
 use super::{Call, HANDLE_ATTRIBUTES};
-use crate::mm::heap::TryVec;
+use crate::mm::heap::{KArc, TryVec};
 use alloc::vec::Vec;
 
 /// THREAD_SET_THREAD_TOKEN: what NtSetInformationThread(ThreadImpersonationToken) needs.
@@ -91,7 +91,10 @@ fn open_process_token(
     let ObjectBody::Process(p) = &entry.object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     tri!(entry.require(PROCESS_QUERY_LIMITED_INFORMATION));
     let token = p.token.lock().clone();
-    call.return_handle(out, token, access, attributes & HANDLE_ATTRIBUTES)
+    // The token's own descriptor decides, as for any open
+    // (OpenProcessToken: "the access rights ... are compared with the
+    // discretionary access control list of the token").
+    call.return_opened(out, token, access, attributes & HANDLE_ATTRIBUTES)
 }
 
 /// NtOpenProcessToken(ProcessHandle, DesiredAccess, *TokenHandle)
@@ -107,13 +110,16 @@ pub(super) fn nt_open_process_token_ex(call: &mut Call<'_>) -> NtStatus {
     open_process_token(call, h, access, attributes, out)
 }
 
-/// The thread's impersonation token, or STATUS_NO_TOKEN. (OpenAsSelf
-/// decides whose context the access check runs in; with no enforcement
-/// yet both are the same. TODO(S3).)
+/// The thread's impersonation token, or STATUS_NO_TOKEN, checked
+/// against the token's descriptor in the context OpenAsSelf names
+/// (OpenThreadToken): TRUE, the process's primary token; FALSE, the
+/// caller's effective token (an identification-level one cannot open:
+/// STATUS_BAD_IMPERSONATION_LEVEL).
 fn open_thread_token(
     call: &mut Call<'_>,
     h: u64,
     access: u32,
+    as_self: bool,
     attributes: u32,
     out: u64,
 ) -> NtStatus {
@@ -121,21 +127,32 @@ fn open_thread_token(
     let ObjectBody::Thread(t) = &entry.object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     tri!(entry.require(THREAD_QUERY_LIMITED_INFORMATION));
     let Some(token) = t.impersonation.lock().clone() else { return NtStatus::NO_TOKEN };
-    call.return_handle(out, token, access, attributes & HANDLE_ATTRIBUTES)
+    let granted = if as_self {
+        super::security_calls::check_object_as_process(call, &token, access)
+    } else {
+        super::security_calls::check_object(call, &token, access)
+    };
+    call.return_handle(out, token, tri!(granted), attributes & HANDLE_ATTRIBUTES)
 }
 
 /// NtOpenThreadToken(ThreadHandle, DesiredAccess, OpenAsSelf, *TokenHandle)
 pub(super) fn nt_open_thread_token(call: &mut Call<'_>) -> NtStatus {
-    let (h, access, out) = (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 3));
-    open_thread_token(call, h, access, 0, out)
+    let (h, access, as_self, out) =
+        (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2) as u8 != 0, arg!(call, 3));
+    open_thread_token(call, h, access, as_self, 0, out)
 }
 
 /// NtOpenThreadTokenEx(ThreadHandle, DesiredAccess, OpenAsSelf,
 /// HandleAttributes, *TokenHandle)
 pub(super) fn nt_open_thread_token_ex(call: &mut Call<'_>) -> NtStatus {
-    let (h, access, attributes, out) =
-        (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 3) as u32, arg!(call, 4));
-    open_thread_token(call, h, access, attributes, out)
+    let (h, access, as_self, attributes, out) = (
+        arg!(call, 0),
+        arg!(call, 1) as u32,
+        arg!(call, 2) as u8 != 0,
+        arg!(call, 3) as u32,
+        arg!(call, 4),
+    );
+    open_thread_token(call, h, access, as_self, attributes, out)
 }
 
 /// NtQueryInformationToken(TokenHandle, Class, Information, Length,
@@ -305,6 +322,7 @@ pub(super) fn nt_duplicate_token(call: &mut Call<'_>) -> NtStatus {
     };
     let new = tri!(t.duplicate(kind, effective_only || qos_effective));
     let Ok(new) = KObject::new(ObjectBody::Token(new)) else { return NtStatus::NO_MEMORY };
+    tri!(super::security_calls::assign_token(call, &new));
     call.return_handle(out, new, access, attributes & HANDLE_ATTRIBUTES)
 }
 
@@ -333,6 +351,7 @@ pub(super) fn nt_filter_token(call: &mut Call<'_>) -> NtStatus {
     let restrict = tri!(call.read_groups(restrict_ptr));
     let new = tri!(t.filter(flags, &disable, &luids, &restrict));
     let Ok(new) = KObject::new(ObjectBody::Token(new)) else { return NtStatus::NO_MEMORY };
+    tri!(super::security_calls::assign_token(call, &new));
     call.return_handle(out, new, entry.access, 0)
 }
 
@@ -391,39 +410,144 @@ pub(super) fn set_thread_token(
     if !impersonation {
         return NtStatus::BAD_TOKEN_TYPE;
     }
+    let token = tri!(as_permitted(&t.process, token, "SetThreadToken"));
     *t.impersonation.lock() = Some(token);
     NtStatus::SUCCESS
 }
 
-/// A pipe client's security context when it connects: a copy of its
-/// effective token (the thread's impersonation token, else the process's
-/// primary token) at impersonation level (CreateFile without
-/// SECURITY_SQOS_PRESENT asks for SecurityImpersonation).
-pub(super) fn client_token(call: &Call<'_>) -> Result<ObjectRef, NtStatus> {
+/// SeImpersonatePrivilege's LUID.
+const SE_IMPERSONATE: u64 = 29;
+
+/// Why a thread of a process with primary token `holder` may impersonate
+/// `token` at impersonation level or above, or None if it may not: the
+/// conditions ImpersonateLoggedOnUser, ImpersonateNamedPipeClient and
+/// SetThreadToken document. The holder has SeImpersonatePrivilege
+/// enabled; or the token is the holder's user's and its integrity level
+/// is not above the holder's; or it came from a logon with explicit
+/// credentials (LogonUserW) by a process in the holder's logon session.
+/// A token below impersonation level asks for nothing.
+pub(super) fn may_impersonate(
+    holder: &token::TokenData,
+    token: &token::TokenData,
+) -> Option<&'static str> {
+    if token.level().is_some_and(|l| l < SECURITY_IMPERSONATION) {
+        return Some("below impersonation level");
+    }
+    if holder.privileges.iter().any(|p| p.luid == SE_IMPERSONATE && p.attributes & 2 != 0) {
+        return Some("SeImpersonatePrivilege");
+    }
+    if holder.user.sid == token.user.sid && token.integrity_level() <= holder.integrity_level() {
+        return Some("its own user");
+    }
+    if token.logon_creator != 0 && token.logon_creator == holder.authentication_id {
+        return Some("a logon of its own");
+    }
+    None
+}
+
+/// The token a thread of `process` gets when it impersonates `token`
+/// (`service` names the way, for the log): `token` itself when
+/// `may_impersonate` allows it, else a copy at identification level
+/// (with the original's descriptor), which Windows gives instead of a
+/// failure. The downgrade is a log line and a `logon` event
+/// (`impersonation`).
+pub(super) fn as_permitted(
+    process: &super::super::process::Process,
+    token: ObjectRef,
+    service: &str,
+) -> Result<ObjectRef, NtStatus> {
+    let holder = process.token.lock().clone();
+    let (Some(h), Some(t)) = (token_of(&holder), token_of(&token)) else {
+        return Err(NtStatus::OBJECT_TYPE_MISMATCH);
+    };
+    // (Two locks: never the same token's, which is primary and not an
+    // impersonation token.)
+    let allowed = KArc::ptr_eq(&holder, &token) || {
+        let (hd, td) = (h.data.lock(), t.data.lock());
+        may_impersonate(&hd, &td).is_some()
+    };
+    if allowed {
+        return Ok(token);
+    }
+    let copy = t.duplicate(TokenType::Impersonation(SECURITY_IDENTIFICATION), false)?;
+    let copy = KObject::new(ObjectBody::Token(copy)).map_err(|_| NtStatus::NO_MEMORY)?;
+    let descriptor = super::security_calls::descriptor_bytes(&token)?;
+    *copy.security.lock() = Some(descriptor);
+    crate::info!(
+        "security: pid {} ({}) impersonates token {} at identification level ({}): it holds no SeImpersonatePrivilege, and the token is neither its own user's at or below its integrity level nor from a logon of its own",
+        process.id,
+        process.name,
+        t.id,
+        service
+    );
+    crate::events::emit(
+        crate::events::Category::Logon,
+        "impersonation",
+        format_args!(
+            r#""pid":{},"token":{},"how":{},"level":{}"#,
+            process.id,
+            t.id,
+            crate::events::Str(service),
+            SECURITY_IDENTIFICATION
+        ),
+    );
+    Ok(copy)
+}
+
+/// A pipe client's security context when it connects (`attrs_ptr`: its
+/// NtCreateFile's OBJECT_ATTRIBUTES): a copy of its effective token (the
+/// thread's impersonation token, else the process's primary token) at
+/// the level its SECURITY_QUALITY_OF_SERVICE asks for (kernel32's
+/// CreateFileW with SECURITY_SQOS_PRESENT; anonymous, identification,
+/// impersonation or delegation; EffectiveOnly drops the disabled groups
+/// and privileges), else at impersonation level (CreateFile without
+/// SECURITY_SQOS_PRESENT is SecurityImpersonation). A client token below
+/// the level asked stays at its own.
+pub(super) fn client_token(call: &Call<'_>, attrs_ptr: u64) -> Result<ObjectRef, NtStatus> {
     let impersonation = thread::current().and_then(|me| match &me.body {
         ObjectBody::Thread(t) => t.impersonation.lock().clone(),
         _ => None,
     });
     let effective = impersonation.unwrap_or_else(|| call.process.token.lock().clone());
     let t = token_of(&effective).ok_or(NtStatus::NO_TOKEN)?;
-    let copy = t.duplicate(TokenType::Impersonation(SECURITY_IMPERSONATION), false);
-    // An identification-level client token stays at its level.
-    let copy = match copy {
-        Ok(c) => c,
-        Err(NtStatus::BAD_IMPERSONATION_LEVEL) => {
-            t.duplicate(TokenType::Impersonation(SECURITY_IDENTIFICATION), false)?
-        }
-        Err(e) => return Err(e),
+    let (level, effective_only) = match quality_of_service(call, attrs_ptr)? {
+        Some((level, effective_only)) => (level.min(SECURITY_DELEGATION), effective_only),
+        None => (SECURITY_IMPERSONATION, false),
     };
-    KObject::new(ObjectBody::Token(copy)).map_err(|_| NtStatus::NO_MEMORY)
+    let have = t.data.lock().level().unwrap_or(SECURITY_DELEGATION);
+    let copy = t.duplicate(TokenType::Impersonation(level.min(have)), effective_only)?;
+    let object = KObject::new(ObjectBody::Token(copy)).map_err(|_| NtStatus::NO_MEMORY)?;
+    // The copy keeps the client token's descriptor: who may open the
+    // client's token may open the server thread's copy of it.
+    *object.security.lock() = Some(super::security_calls::descriptor_bytes(&effective)?);
+    Ok(object)
+}
+
+/// OBJECT_ATTRIBUTES' SECURITY_QUALITY_OF_SERVICE: its
+/// ImpersonationLevel and EffectiveOnly, or None when there is none.
+fn quality_of_service(call: &Call<'_>, ptr: u64) -> Result<Option<(u32, bool)>, NtStatus> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let mut oa = [0u8; 48];
+    call.read_bytes(ptr, &mut oa)?;
+    let qos = u64::from_le_bytes(oa[40..48].try_into().map_err(|_| NtStatus::INVALID_PARAMETER)?);
+    if qos == 0 {
+        return Ok(None);
+    }
+    let mut q = [0u8; 12];
+    call.read_bytes(qos, &mut q)?;
+    Ok(Some((u32::from_le_bytes([q[4], q[5], q[6], q[7]]), q[9] != 0)))
 }
 
 /// FSCTL_PIPE_IMPERSONATE: the calling thread impersonates the pipe's
-/// client (the token captured when it connected).
+/// client (the token captured when it connected, at the level the client
+/// allowed), at identification level unless `may_impersonate` allows more.
 pub(super) fn impersonate_pipe_client(end: &super::super::pipe::PipeEnd) -> NtStatus {
     let Some(me) = thread::current() else { return NtStatus::INVALID_HANDLE };
     let ObjectBody::Thread(t) = &me.body else { return NtStatus::INVALID_HANDLE };
     let Some(client) = end.client_token() else { return NtStatus::CANNOT_IMPERSONATE };
+    let client = tri!(as_permitted(&t.process, client, "ImpersonateNamedPipeClient"));
     *t.impersonation.lock() = Some(client);
     NtStatus::SUCCESS
 }
@@ -488,7 +612,18 @@ pub(super) fn gala_logon_user(call: &mut Call<'_>) -> NtStatus {
     // sshd's among them, are session 0's); a SeTcbPrivilege holder moves
     // it with SetTokenInformation(TokenSessionId).
     data.session = call.process.session;
+    // A logon with the caller's own credentials (a password): its
+    // threads, and those of every process in its logon session, may
+    // impersonate the token (ImpersonateLoggedOnUser's third condition).
+    if !s4u && !virtual_account {
+        let own = call.process.token.lock().clone();
+        data.logon_creator = token_of(&own).map_or(0, |t| t.data.lock().authentication_id);
+    }
     let object = tri!(token::object(data));
+    // Its descriptor is its creator's defaults (as a duplicate's): the
+    // caller that logged on may open the token again (OpenThreadToken
+    // while impersonating it).
+    tri!(super::security_calls::assign_token(call, &object));
     call.return_handle(out, object, token::TOKEN_ALL_ACCESS, 0)
 }
 
@@ -577,6 +712,9 @@ pub(super) fn nt_set_information_token(call: &mut Call<'_>) -> NtStatus {
                 }
                 bytes
             };
+            // The token's own descriptor stays what it was (it is not
+            // derived from the default DACL after creation).
+            tri!(super::security_calls::keep_token_descriptor(&object));
             // Its dynamic part is charged for what the new default DACL
             // takes (nt::quota; the data's lock is not held meanwhile: the
             // quota's is taken before it when the token is claimed).

@@ -2256,6 +2256,13 @@ name = "process_test"
 version = "0.1.0"
 
 [[package]]
+name = "procsec_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "profile_test"
 version = "0.1.0"
 

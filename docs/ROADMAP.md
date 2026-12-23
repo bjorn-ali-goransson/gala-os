@@ -9727,8 +9727,8 @@ update themselves (R8).
    (THIRD_PARTY.md lists them all).
 2. gala's own code, the largest source for an OS: every system call
    from user mode (NT and LX), the network stack, the security model
-   (SECURITY "Status" lists its known gaps, e.g. NtOpenProcess granting
-   what is asked), and every parser of untrusted bytes (PE images, the
+   (SECURITY "Status" lists its known gaps, e.g. pipes and devices
+   opened without an access check), and every parser of untrusted bytes (PE images, the
    registry log, zip and cabinets, TUF metadata, X.509, fonts, TLS).
 3. Microsoft's advisories (MSRC, Patch Tuesday): gala reimplements
    Windows' behaviour, so a flaw Microsoft fixes in an API's semantics

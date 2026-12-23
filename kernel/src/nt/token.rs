@@ -200,6 +200,12 @@ pub struct TokenData {
     pub source: ([u8; 8], u64),
     /// Created with SANDBOX_INERT.
     pub sandbox_inert: bool,
+    /// The logon session (AuthenticationId) of the process whose
+    /// LogonUserW made this token's logon with explicit credentials (0:
+    /// none, or not known: a kernel handover does not carry it). A thread
+    /// of a process in that logon session may impersonate it fully
+    /// (`may_impersonate`), as ImpersonateLoggedOnUser documents.
+    pub logon_creator: u64,
 }
 
 /// A token object.
@@ -635,6 +641,7 @@ impl TokenData {
             elevation_type: 1,
             source: (*b"*SYSTEM*", 0),
             sandbox_inert: false,
+            logon_creator: 0,
         })
     }
 
@@ -668,6 +675,7 @@ impl TokenData {
             elevation_type: 1,
             source: (*b"User32 \0", logon),
             sandbox_inert: false,
+            logon_creator: 0,
         })
     }
 
@@ -687,6 +695,7 @@ impl TokenData {
             elevation_type: self.elevation_type,
             source: self.source,
             sandbox_inert: self.sandbox_inert,
+            logon_creator: self.logon_creator,
         })
     }
 

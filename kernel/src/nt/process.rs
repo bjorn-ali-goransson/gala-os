@@ -85,6 +85,12 @@ pub struct Core {
     pub naming: IrqMutex<Naming>,
     /// The primary token (nt::token).
     pub token: IrqMutex<ObjectRef>,
+    /// Its security descriptor (self-relative, nt::security): the one its
+    /// primary token gave it at creation (`default_descriptor`), or the
+    /// one NtSetSecurityObject set; None (a process a kernel handover
+    /// carried over, or no memory at creation): its token's default, as
+    /// `default_descriptor` computes it when asked.
+    pub security: IrqMutex<Option<Vec<u8>>>,
     /// Its session (nt::session): its primary token's TokenSessionId when
     /// it was created; fixed for its life (PEB.SessionId,
     /// ProcessSessionInformation, where `Local\` names go).
@@ -159,6 +165,37 @@ pub struct Process {
     /// the processor.
     #[cfg(any(emulates_x64, feature = "web"))]
     pub x64emu: crate::nt::platform::x64_guest::Counters,
+}
+
+/// The descriptor a process or thread gets from primary token `token`
+/// when created without one (CreateProcess, CreateProcessAsUser and
+/// CreateThread document "the ACLs in the default security descriptor"
+/// as the token's): owner and group the token's, its default DACL mapped
+/// through the object's `mapping`, and a mandatory label of the token's
+/// integrity level with no-write-up and no-read-up ("Mandatory Integrity
+/// Control": a process at a lower level neither writes nor reads it,
+/// while PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE, which the
+/// label leaves, stay open to the DACL).
+pub fn default_descriptor(
+    token: &ObjectRef,
+    mapping: &super::object::GenericMapping,
+) -> Result<super::security::Descriptor, NtStatus> {
+    use super::security::{LABEL_NO_READ_UP, LABEL_NO_WRITE_UP, creator_default};
+    match &token.body {
+        ObjectBody::Token(t) => {
+            let data = t.data.lock();
+            let level = data.integrity_level();
+            creator_default(&data, mapping, level, LABEL_NO_WRITE_UP | LABEL_NO_READ_UP)
+        }
+        _ => Err(NtStatus::NO_TOKEN),
+    }
+}
+
+/// A new process's stored descriptor (None without memory: the same
+/// default is then computed when asked).
+fn initial_security(token: &ObjectRef) -> Option<Vec<u8>> {
+    let d = default_descriptor(token, &super::object::PROCESS_MAPPING).ok()?;
+    d.to_bytes(u32::MAX).ok()
 }
 
 impl core::ops::Deref for Process {
@@ -1261,6 +1298,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             commit_ended: core::sync::atomic::AtomicBool::new(false),
             cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
             naming: IrqMutex::new(Naming::EMPTY),
+            security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
             session,
             desk,
@@ -1576,6 +1614,7 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
             commit_ended: core::sync::atomic::AtomicBool::new(false),
             cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
             naming: IrqMutex::new(Naming::EMPTY),
+            security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
             session,
             desk,
@@ -2121,6 +2160,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
             commit_ended: AtomicBool::new(false),
             cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
             naming: IrqMutex::new(Naming::EMPTY),
+            security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
             session,
             desk,

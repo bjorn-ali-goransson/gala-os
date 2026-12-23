@@ -80,6 +80,15 @@ unsafe extern "system" {
     fn NtQuerySystemInformation(class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> u32;
     fn GalaTasks(op: u32, arg: usize, buffer: *mut u8, length: u32, returned: *mut u32) -> u32;
     fn GalaConsoleAttach(op: u32, pid: u32, flags: u32, out: *mut [u32; 2]) -> u32;
+    fn NtOpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> u32;
+    fn NtAdjustPrivilegesToken(
+        token: Handle,
+        disable_all: u8,
+        new: *const u32,
+        length: u32,
+        previous: *mut c_void,
+        returned: *mut u32,
+    ) -> u32;
 }
 
 #[allow(dead_code)]
@@ -1173,6 +1182,33 @@ fn same_program(name: &[u16], want: &[u16]) -> bool {
 }
 
 /// `gala kill <pid|name>`.
+/// Enables SeDebugPrivilege in this process's token if the token holds
+/// it ("Enabling and Disabling Privileges"); a token without it is left
+/// as it is (STATUS_NOT_ALL_ASSIGNED), and opens what its DACLs allow.
+fn enable_debug_privilege() {
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const SE_DEBUG_PRIVILEGE: u32 = 20;
+    const SE_PRIVILEGE_ENABLED: u32 = 2;
+    let mut token: Handle = core::ptr::null_mut();
+    // SAFETY: our own process's pseudo handle, our TOKEN_PRIVILEGES; the
+    // token handle is closed.
+    unsafe {
+        if NtOpenProcessToken(-1isize as Handle, TOKEN_ADJUST_PRIVILEGES, &mut token) != 0 {
+            return;
+        }
+        let enable = [1u32, SE_DEBUG_PRIVILEGE, 0, SE_PRIVILEGE_ENABLED];
+        NtAdjustPrivilegesToken(
+            token,
+            0,
+            enable.as_ptr(),
+            0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        CloseHandle(token);
+    }
+}
+
 fn kill(a: &Args, p: &Parsed) -> u32 {
     let Some(at) = p.at("target") else {
         return fail(EXIT_USAGE, &["kill what? (gala kill <pid|name>)"]);
@@ -1210,6 +1246,10 @@ fn kill(a: &Args, p: &Parsed) -> u32 {
             }
         }
     }
+    // Another user's process opens only with SeDebugPrivilege enabled
+    // (an administrator's elevated token holds it, disabled), as Windows'
+    // own tools enable it to end any process.
+    enable_debug_privilege();
     let mut code = 0;
     for &pid in &pids[..n] {
         // SAFETY: plain calls; the handle is closed.
