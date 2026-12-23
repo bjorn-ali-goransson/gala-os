@@ -15,7 +15,7 @@ use crate::nt::syscalls::Call;
 
 /// x86-64's debug registers: the same type on every platform, since
 /// every one of them answers an x64 process's CONTEXT.
-pub use crate::nt::platform::DebugRegs;
+pub use crate::nt::platform::{DebugRegs, RefusedDebugRegs};
 
 #[cfg(guest_x64)]
 pub use crate::nt::platform::{

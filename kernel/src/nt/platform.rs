@@ -19,7 +19,7 @@
 /// processor features user mode is told of.
 #[cfg(all(target_arch = "aarch64", metal))]
 pub use crate::arch::cpu::id_isar;
-pub use crate::arch::x64_frames::DebugRegs;
+pub use crate::arch::x64_frames::{DebugRegs, Refused as RefusedDebugRegs};
 use crate::usb::serial::{Failure, Info, Line, Received};
 use core::sync::atomic::AtomicU64;
 

@@ -272,7 +272,65 @@ pub(super) extern "C" fn lower_sync(frame: &mut TrapFrame) -> u64 {
 fn user_return(frame: &mut TrapFrame) {
     let mut regs = frame.regs;
     super::syscall::run_user_return_hook(&mut regs);
+    if !regs.is_valid() {
+        regs = refuse_return(&regs);
+    }
     frame.regs = super::syscall::for_user(regs);
+}
+
+/// How many refused returns `refuse_return` logs.
+const REFUSALS_LOGGED: u64 = 16;
+static REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A return to EL0 with a pc or sp outside user space (ARCHITECTURE
+/// "Processor state from user mode"), as x86-64's `refuse_return`: the
+/// last guard for a path that took registers from a program and forgot
+/// to check them. An ERET there would not fault in the kernel; the
+/// thread's first fetch at EL0 would, as long as no page there is
+/// executable at EL0, which this does not leave to the page tables (the
+/// boot-time mappings among them): the thread takes the abort its own
+/// branch there would -- an instruction abort at pc, or a data abort
+/// writing at sp -- through the personality's exception handler, and
+/// resumes with what the handler and the user-return hook leave. Panics
+/// only if they leave a state outside user space again (a broken
+/// personality).
+pub(super) fn refuse_return(regs: &UserRegs) -> UserRegs {
+    /// ISS's fault status code for a level-0 translation fault.
+    const TRANSLATION_FAULT_L0: u64 = 0b00_0100;
+    /// ESR_EL1.IL: a 32-bit instruction.
+    const IL: u64 = 1 << 25;
+    let (address, esr) = if regs.ip() >= crate::mm::paging::USER_END {
+        (regs.ip(), EC_INSTRUCTION_ABORT_LOWER << 26 | IL | TRANSLATION_FAULT_L0)
+    } else {
+        (regs.sp(), EC_DATA_ABORT_LOWER << 26 | IL | ISS_WNR | TRANSLATION_FAULT_L0)
+    };
+    let n = REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n < REFUSALS_LOGGED {
+        crate::warn!(
+            "user return refused: thread {} would return to pc {:#x} sp {:#x}, outside user \
+             space; it takes an abort at {address:#x} instead{}",
+            crate::sched::current(),
+            regs.ip(),
+            regs.sp(),
+            if n + 1 == REFUSALS_LOGGED { " (further refusals are not logged)" } else { "" }
+        );
+    }
+    let mut frame = TrapFrame { regs: *regs, esr, far: address };
+    let raw = USER_EXCEPTION_HANDLER.load(core::sync::atomic::Ordering::Acquire);
+    assert!(raw != 0, "a user return outside user space, and no user exception handler");
+    // SAFETY: only `set_user_exception_handler` stores non-zero values,
+    // and it stores `UserExceptionHandler`s.
+    let handler = unsafe { core::mem::transmute::<usize, UserExceptionHandler>(raw) };
+    handler(&mut frame, Some(address));
+    let mut after = frame.regs;
+    super::syscall::run_user_return_hook(&mut after);
+    assert!(
+        after.is_valid(),
+        "the personality's exception handler left pc {:#x} sp {:#x} outside user space",
+        after.ip(),
+        after.sp()
+    );
+    after
 }
 
 pub type Handler = fn(&mut TrapFrame);

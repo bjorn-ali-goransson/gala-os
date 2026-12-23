@@ -256,7 +256,14 @@ pub fn set_user_fs_base(base: u64) {
 /// DR7 is cleared first: an address register written while its own bits
 /// in DR7 are still set would arm an address for an instant that no
 /// thread asked to watch.
+///
+/// What is loaded is `DebugRegs::sanitized`: the NT layer stores only
+/// sanitized registers, and this keeps the processor from ever taking a
+/// DR6 or DR7 it refuses (#GP), GD (a #DB at the next MOV DR) or an
+/// address outside user space (a #DB in ring 0) whatever a caller hands
+/// it (ARCHITECTURE "Processor state from user mode").
 pub fn load_debug_regs(d: &crate::arch::x64_frames::DebugRegs) {
+    let (d, _) = d.sanitized();
     let block = current();
     // SAFETY: called with interrupts disabled from a context switch, or
     // for the thread running here under the scheduler's lock, so nothing

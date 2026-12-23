@@ -12,7 +12,7 @@
 //! SSE live in CONTEXT.FltSave).
 
 use super::host::xstate::{self, LEGACY, LEGACY_SIZE};
-use super::host::{DebugRegs, UserRegs, XState};
+use super::host::{DebugRegs, RefusedDebugRegs, UserRegs, XState};
 
 pub const SIZE: usize = 0x4d0;
 /// sizeof(CONTEXT_EX).
@@ -197,26 +197,32 @@ pub fn fill_debug(b: &mut [u8], d: &DebugRegs) {
     put(b, DR7, &d.control.to_le_bytes());
 }
 
-/// The debug registers a CONTEXT asks for, as Windows takes them, or
-/// None if it does not ask (CONTEXT_DEBUG_REGISTERS absent).
+/// The debug registers a CONTEXT asks for, as Windows takes them, and
+/// what of them was refused; None if it does not ask
+/// (CONTEXT_DEBUG_REGISTERS absent).
 ///
 /// What Windows stores is not the bytes as written: DR7 with no
 /// watchpoint enabled disarms the lot, addresses and all, and DR7 with
 /// one enabled keeps bit 10 set (`DR7_READ_AS_ONE`), so that what the
-/// next NtGetContextThread reports is what the processor would say.
-pub fn read_debug(ctx: &[u8], flags: u32) -> Option<DebugRegs> {
+/// next NtGetContextThread reports is what the processor would say. And
+/// only what the processor may be given for a user thread is kept
+/// (`DebugRegs::sanitized`: DR7's enables and fields, DR6's low half, no
+/// watch outside user space), so the record a switch loads is never one
+/// that faults or traps in the kernel (cpu_entry_test).
+pub fn read_debug(ctx: &[u8], flags: u32) -> Option<(DebugRegs, RefusedDebugRegs)> {
     if !has(flags, CONTEXT_DEBUG_REGISTERS) {
         return None;
-    }
-    let control = u64_at(ctx, DR7);
-    if control & DR7_ENABLED == 0 {
-        return Some(DebugRegs { address: [0; 4], status: u64_at(ctx, DR6), control: 0 });
     }
     let mut address = [0u64; 4];
     for (i, a) in address.iter_mut().enumerate() {
         *a = u64_at(ctx, DR0 + 8 * i);
     }
-    Some(DebugRegs { address, status: u64_at(ctx, DR6), control: control | DR7_READ_AS_ONE })
+    let written = DebugRegs { address, status: u64_at(ctx, DR6), control: u64_at(ctx, DR7) };
+    let (mut debug, refused) = written.sanitized();
+    if debug.control & DR7_ENABLED != 0 {
+        debug.control |= DR7_READ_AS_ONE;
+    }
+    Some((debug, refused))
 }
 
 /// A full CONTEXT (CONTEXT_FULL | CONTEXT_SEGMENTS) for user registers

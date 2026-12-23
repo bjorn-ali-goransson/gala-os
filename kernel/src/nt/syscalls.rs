@@ -4032,10 +4032,22 @@ fn nt_create_thread(call: &mut Call<'_>) -> NtStatus {
     }
     let ctx = &*ctx;
     let (regs, win32_start) = super::abi::thread_start(call.process.guest, ctx);
-    // INITIAL_TEB { OldStackBase, OldStackLimit, StackBase, StackLimit, StackAllocationBase }
-    let stack_base = tri!(call.read_u64(teb_ptr + 16));
-    let stack_limit = tri!(call.read_u64(teb_ptr + 24));
-    let stack_bottom = tri!(call.read_u64(teb_ptr + 32));
+    // INITIAL_TEB { OldStackBase, OldStackLimit, StackBase, StackLimit,
+    // StackAllocationBase }, read whole: a pointer near the top of the
+    // address space is a failed read, never arithmetic past its end.
+    let mut initial_teb = [0u8; 40];
+    if call.process.read(teb_ptr, &mut initial_teb).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let word = |i: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&initial_teb[8 * i..8 * i + 8]);
+        u64::from_le_bytes(w)
+    };
+    let (stack_base, stack_limit, stack_bottom) = (word(2), word(3), word(4));
+    // OBJECT_ATTRIBUTES' descriptor, taken before the thread exists: a
+    // bad pointer fails the call with nothing made, as on Windows.
+    let security = tri!(security_calls::capture_object_security(call, attrs));
     let object = if call.process.wow64.is_some() {
         tri!(create_wow64_thread(call, ctx, (stack_base, stack_limit, stack_bottom), suspended))
     } else {
@@ -4050,7 +4062,7 @@ fn nt_create_thread(call: &mut Call<'_>) -> NtStatus {
     let ObjectBody::Thread(t) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     let tid = t.id;
     // OBJECT_ATTRIBUTES: the thread's descriptor and OBJ_INHERIT.
-    tri!(security_calls::assign_object(call, &object, attrs));
+    tri!(security_calls::assign_captured(call, &object, security));
     let handle_attributes = tri!(call.handle_attributes(attrs));
     let status = call.return_handle(out, object.clone(), access, handle_attributes);
     if status != NtStatus::SUCCESS {
@@ -8295,7 +8307,7 @@ fn post_completion(call: &Call<'_>, file: &file::FileObject, iosb: u64, status: 
         return;
     }
     let Some((port, key)) = file.completion.lock().clone() else { return };
-    let information = call.read_u64(iosb + 8).unwrap_or(0);
+    let information = iosb.checked_add(8).and_then(|at| call.read_u64(at).ok()).unwrap_or(0);
     let packet =
         super::object::CompletionPacket::new(key, call.arg(3).unwrap_or(0), status.0, information);
     post_packet(&port, packet);

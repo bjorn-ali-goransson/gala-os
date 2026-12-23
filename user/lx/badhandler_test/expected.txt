@@ -1,0 +1,5 @@
+a handler in the kernel's half: killed by 11
+a handler above user space: killed by 11
+a handler on an unmapped page: killed by 11
+badhandler_test: ok
+-- exit status 0

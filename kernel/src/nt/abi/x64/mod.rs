@@ -57,8 +57,33 @@ fn debug_regs(object: &ObjectRef) -> Option<platform::DebugRegs> {
 ///
 /// Where none can be armed the attempt is a ledger row: a program that
 /// armed a watchpoint and never gets a trap would otherwise wait for one
-/// in silence, which is the failure hardest to read from outside.
-fn arm_debug_regs(object: Option<&ObjectRef>, debug: platform::DebugRegs) {
+/// in silence, which is the failure hardest to read from outside. What
+/// `context::read_debug` refused of them (bits the processor does not
+/// take from a program, a watch outside user space) is a log line naming
+/// the process, the thread and each part refused, so a watchpoint that
+/// never fires because it was disarmed says so.
+fn arm_debug_regs(
+    process: &Process,
+    object: Option<&ObjectRef>,
+    (debug, refused): (platform::DebugRegs, platform::RefusedDebugRegs),
+) {
+    if refused.any() {
+        let tid = match object.map(|o| &o.body) {
+            Some(ObjectBody::Thread(t)) => t.id,
+            _ => 0,
+        };
+        crate::warn!(
+            "debug registers: {} (pid {}) thread {tid}: refused DR7 bits {:#x}, DR6 bits {:#x}, \
+             and disarmed address registers {:#06b} (outside user space, or an I/O watch); \
+             DR7 is now {:#x}",
+            process.name,
+            process.id,
+            refused.control,
+            refused.status,
+            refused.slots,
+            debug.control
+        );
+    }
     let armed = match object.map(|o| &o.body) {
         Some(ObjectBody::Thread(t)) => t.set_debug_regs(debug),
         _ => false,
@@ -364,7 +389,7 @@ pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
     }
     let flags = c::flags(&ctx);
     if let Some(debug) = c::read_debug(&ctx, flags) {
-        arm_debug_regs(Some(&object), debug);
+        arm_debug_regs(&call.process, Some(&object), debug);
     }
     if is_current_thread(&object) {
         let mut regs = caller_regs(call);
@@ -511,7 +536,7 @@ pub(in crate::nt) fn nt_continue(call: &mut Call<'_>) -> NtStatus {
     // through here, and the DR6 it cleared in the CONTEXT is how the next
     // trap on the same watchpoint can be told from this one.
     if let Some(debug) = self::context::read_debug(&ctx, self::context::flags(&ctx)) {
-        arm_debug_regs(thread::current().as_ref(), debug);
+        arm_debug_regs(&call.process, thread::current().as_ref(), debug);
     }
     let (state, changed) = tri!(resume_state(call, ctx_ptr, &ctx, platform::xsave()));
     // Accounted for before the APC: a thread raising and continuing past

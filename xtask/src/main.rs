@@ -653,6 +653,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("iocp_test", "ntdll.dll", "Windows/System32"),
     ("context_test", "ntdll.dll", "Windows/System32"),
     ("watch_test", "ntdll.dll", "Windows/System32"),
+    ("cpu_entry_test", "ntdll.dll", "Windows/System32"),
     ("timer_test", "ntdll.dll", "Windows/System32"),
     ("loader_test", "ntdll.dll", "Windows/System32"),
     ("loader_test", "testdll.dll", "gala"),
@@ -1739,6 +1740,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_procfs_pie", "user/lx/bin/procfs_test-pie", "lx"),
     ("lx_altstack", "user/lx/bin/altstack_test", "lx"),
     ("lx_altstack_pie", "user/lx/bin/altstack_test-pie", "lx"),
+    ("lx_badhandler", "user/lx/bin/badhandler_test", "lx"),
+    ("lx_badhandler_pie", "user/lx/bin/badhandler_test-pie", "lx"),
     ("lx_pidfd", "user/lx/bin/pidfd_test", "lx"),
     ("lx_pidfd_pie", "user/lx/bin/pidfd_test-pie", "lx"),
     ("lx_inotify", "user/lx/bin/inotify_test", "lx"),
@@ -3376,6 +3379,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_seh_test", "wow64.dll", "Windows/System32"),
     ("wow64_seh_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_seh_crash", "wow64.dll", "Windows/System32"),
+    // `syscall` in 32-bit code: an invalid opcode on either vendor.
+    ("wow64_syscall_test", "wow64.dll", "Windows/System32"),
+    ("wow64_syscall_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     // The x87 under WOW64: #MF through the 32-bit ntdll's dispatcher.
     ("x87_test", "wow64.dll", "Windows/System32"),
     ("x87_test", "x86/ntdll.dll", "Windows/SysWOW64"),
@@ -4184,6 +4190,7 @@ const USER_PROGRAMS: &[&str] = &[
     "iocp_test",
     "context_test",
     "watch_test",
+    "cpu_entry_test",
     "timer_test",
     "clock_test",
     "handover_test",
@@ -4402,6 +4409,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_import_test",
     "wow64_hotswap_test",
     "wow64_seh_test",
+    "wow64_syscall_test",
     "x87_test",
     "wow64_fs_test",
     "wow64_k32_test",
@@ -7846,6 +7854,7 @@ const ARM64_TWINS: &[&str] = &[
     "lx_pty",
     "lx_procfs",
     "lx_altstack",
+    "lx_badhandler",
     "lx_pidfd",
     "lx_inotify",
     "lx_fsid",
@@ -16638,6 +16647,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["watch_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // Processor state a program hands the kernel (ARCHITECTURE
+        // "Processor state from user mode"): debug registers outside
+        // what the processor accepts, RFLAGS.NT on the way in, pointers
+        // at the top of the address space. Each refusal is logged.
+        name: "cpu_entry_test",
+        cmdline: "qemu_exit run=cpu_entry_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "cpu_entry_test: ok",
+            "debug registers: cpu_entry_test.exe (pid ",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         name: "iocp_test",
         cmdline: "qemu_exit run=iocp_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -17374,6 +17397,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "handled exception: wow64_seh_test.exe raised 0xe0001234 (exception) at 0x",
             "exited with status 0x00000000",
         ],
+    },
+    Scenario {
+        // `syscall` in 32-bit code (ARCHITECTURE "WOW64"): an invalid
+        // opcode whatever the processor, delivered through the 32-bit
+        // ntdll's dispatcher. The kernel says which entry raised it (on
+        // AMD and under TCG the CPU enters at IA32_CSTAR; on Intel it
+        // raises #UD itself, and the line is not there).
+        name: "wow64_syscall_test",
+        cmdline: "qemu_exit run=wow64_syscall_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_syscall_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // The x87 as a 32-bit program sees it (ROADMAP XT step 4): the
@@ -18632,6 +18666,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit lxrun=/lx/altstack_test-pie lxargs=./altstack_test",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["personality linux", "run: end /lx/altstack_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/badhandler_test: signal handlers at addresses no user
+        // code runs at; each child dies of SIGSEGV, as on Linux, and the
+        // kernel says why. Its transcript must be its expected.txt.
+        name: "lx_badhandler",
+        cmdline: "qemu_exit lxrun=/lx/badhandler_test lxargs=./badhandler_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "is outside user space",
+            "run: end /lx/badhandler_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/lx/badhandler_test as a static-pie.
+        name: "lx_badhandler_pie",
+        cmdline: "qemu_exit lxrun=/lx/badhandler_test-pie lxargs=./badhandler_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/badhandler_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
         // user/lx/pidfd_test (LD: GLib 2.88 watches each child with a
@@ -20761,6 +20816,10 @@ const NOT_IN_UM: &[(&str, &str)] = &[
         "hardware watchpoints: the debug registers are a processor's, and gala-um's threads are the host's (ARCHITECTURE \"Watchpoints\")",
     ),
     (
+        "cpu_entry_test",
+        "the processor's own entry into the kernel: debug registers, flags and the system call instruction are the host's in gala-um",
+    ),
+    (
         "taskmgr",
         "needs a screen (Task Manager's window), and starts Linux processes (a second process: gala-um runs one)",
     ),
@@ -20781,6 +20840,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_thread_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_import_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_seh_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_syscall_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("x87_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_fs_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_k32_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
@@ -20918,6 +20978,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
 const LX_FORKS: &[&str] = &[
     "lx_altstack",
     "lx_altstack_pie",
+    "lx_badhandler",
+    "lx_badhandler_pie",
     "lx_busybox",
     "lx_eventfd",
     "lx_eventfd_pie",

@@ -52,6 +52,40 @@ pub struct DebugRegs {
     pub control: u64,
 }
 
+/// DR7's bits a thread may arm: L0-L3 and G0-G3 (bits 0-7), bit 10
+/// (which reads as one) and each register's R/W and LEN fields (bits
+/// 16-31). Not LE and GE (8-9), RTM (11), GD (13: it makes the kernel's
+/// own next MOV to a debug register a debug exception in ring 0), the
+/// reserved bits, or bits 63:32, which a MOV to DR7 refuses with #GP
+/// (Intel SDM Vol. 3 "Debug Control Register (DR7)", Vol. 2 MOV DR).
+pub const DR7_USER: u64 = 0xffff_04ff;
+/// DR6's bits a thread may write back: the low 32 (bits 63:32 are
+/// reserved, and a MOV to DR6 with one of them set is #GP).
+pub const DR6_USER: u64 = 0xffff_ffff;
+/// DR7's eight enable bits (L0, G0, ... L3, G3).
+const DR7_ENABLES: u64 = 0xff;
+/// RW 10: an I/O watch, which the architecture defines only with CR4.DE
+/// set (and gala has no port a program may watch).
+const RW_IO: u64 = 0b10;
+
+/// What `DebugRegs::sanitized` took away from a thread's registers.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Refused {
+    /// The DR7 bits outside `DR7_USER`.
+    pub control: u64,
+    /// The DR6 bits outside `DR6_USER`.
+    pub status: u64,
+    /// The address registers disarmed (bit i for DRi): one that watched
+    /// (or held) an address outside user space, or an I/O watch.
+    pub slots: u8,
+}
+
+impl Refused {
+    pub fn any(&self) -> bool {
+        self.control != 0 || self.status != 0 || self.slots != 0
+    }
+}
+
 impl DebugRegs {
     /// Whether the registers hold anything that matters to this thread:
     /// it watches an address, or a trap left a status a handler has yet
@@ -59,6 +93,50 @@ impl DebugRegs {
     /// what makes the switch free for them.
     pub fn in_use(&self) -> bool {
         self.control != 0 || self.status != 0
+    }
+
+    /// The registers as the processor may be given them for a user
+    /// thread (ARCHITECTURE "Processor state from user mode"), and what
+    /// that took away. DR7 and DR6 keep only `DR7_USER` and `DR6_USER`.
+    /// An address register whose watched range is not inside user space
+    /// -- a kernel address, a non-canonical one, or one whose length
+    /// reaches past `USER_END` -- is disarmed: its enables and fields
+    /// cleared and its address zeroed, whether or not it was enabled
+    /// (no kernel address is ever loaded into DR0-DR3). So is an I/O
+    /// watch. With no enable left, the record is the empty one, as
+    /// Windows reads back a DR7 with none set.
+    pub fn sanitized(&self) -> (DebugRegs, Refused) {
+        let mut d = *self;
+        let mut refused =
+            Refused { control: d.control & !DR7_USER, status: d.status & !DR6_USER, slots: 0 };
+        d.control &= DR7_USER;
+        d.status &= DR6_USER;
+        for (i, address) in d.address.iter_mut().enumerate() {
+            let enables = 0b11u64 << (2 * i);
+            let shift = 16 + 4 * i;
+            let fields = (d.control >> shift) & 0xf;
+            let armed = d.control & enables != 0;
+            let rw = fields & 0b11;
+            // LEN 00, 01, 11, 10: 1, 2, 4, 8 bytes; an instruction
+            // breakpoint (RW 00) is one byte whatever LEN says.
+            let len = match (rw, fields >> 2) {
+                (0b00, _) | (_, 0b00) => 1,
+                (_, 0b01) => 2,
+                (_, 0b11) => 4,
+                _ => 8,
+            };
+            let inside = address.checked_add(len).is_some_and(|end| end <= USER_END);
+            if !inside || (armed && rw == RW_IO) {
+                d.control &= !(enables | 0xf << shift);
+                *address = 0;
+                refused.slots |= 1 << i;
+            }
+        }
+        if d.control & DR7_ENABLES == 0 {
+            d.control = 0;
+            d.address = [0; 4];
+        }
+        (d, refused)
     }
 }
 
@@ -884,5 +962,69 @@ pub mod xstate {
             assert_eq!(s.bv(), 7);
             assert_eq!(s.0[576], 9);
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_regs_tests {
+    use super::*;
+
+    /// DR7 for a 4-byte write watch in DR0 (watch_test's DR7_WRITE_4).
+    const WRITE_4: u64 = 1 | (0b01 << 16) | (0b11 << 18);
+
+    fn regs(address: u64, status: u64, control: u64) -> DebugRegs {
+        DebugRegs { address: [address, 0, 0, 0], status, control }
+    }
+
+    #[test]
+    fn a_valid_watch_is_kept_as_written() {
+        let d = regs(0x40_1000, 0xffff_0ff1, WRITE_4 | 0x400);
+        assert_eq!(d.sanitized(), (d, Refused::default()));
+    }
+
+    #[test]
+    fn dr7_and_dr6_keep_only_what_the_processor_accepts_from_a_program() {
+        let gd = 1 << 13;
+        let (d, r) = regs(0x40_1000, 1 << 40 | 1, WRITE_4 | 1 << 32 | gd | 0x300).sanitized();
+        assert_eq!(d, regs(0x40_1000, 1, WRITE_4));
+        assert_eq!(r, Refused { control: 1 << 32 | gd | 0x300, status: 1 << 40, slots: 0 });
+        assert!(r.any());
+    }
+
+    #[test]
+    fn a_watch_outside_user_space_is_disarmed() {
+        // In the kernel's half, not canonical, and one whose eight bytes
+        // reach past the end of user space.
+        let write_8 = 1 | (0b01 << 16) | (0b10 << 18);
+        for address in [0xffff_f800_0000_0000, USER_END, USER_END - 4] {
+            let (d, r) = regs(address, 0, write_8).sanitized();
+            assert_eq!(d, DebugRegs::default(), "{address:#x}");
+            assert_eq!(r.slots, 1);
+        }
+        // Eight bytes that end exactly at the end are inside.
+        let (d, r) = regs(USER_END - 8, 0, write_8).sanitized();
+        assert_eq!((d.address[0], r.slots), (USER_END - 8, 0));
+        // An instruction breakpoint is one byte whatever LEN says.
+        let exec = 1 | (0b11 << 18);
+        assert_eq!(regs(USER_END - 1, 0, exec).sanitized().1.slots, 0);
+    }
+
+    #[test]
+    fn a_kernel_address_in_a_disabled_register_is_not_kept_either() {
+        let mut d = regs(0x40_1000, 0, WRITE_4);
+        d.address[2] = 0xffff_ffff_8000_0000;
+        let (s, r) = d.sanitized();
+        assert_eq!(s, regs(0x40_1000, 0, WRITE_4));
+        assert_eq!(r.slots, 0b100);
+    }
+
+    #[test]
+    fn an_io_watch_is_disarmed_and_the_rest_stays() {
+        let io = (1 << 2) | (0b10 << 20) | (0b11 << 22);
+        let mut d = regs(0x40_1000, 0, WRITE_4 | io);
+        d.address[1] = 0x80;
+        let (s, r) = d.sanitized();
+        assert_eq!(s, regs(0x40_1000, 0, WRITE_4));
+        assert_eq!(r.slots, 0b10);
     }
 }
