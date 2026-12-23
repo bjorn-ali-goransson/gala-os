@@ -10892,6 +10892,16 @@ Each entry: what, why it matters, the structural fix, the owning item.
   choice and the fallback goes. Item PK.
 
 ### Defects known, not yet fixed
+- **Node's memory grows with thread starts under one Worker per thread**
+  (open, web platform): with `workers=thread` nearly every thread start
+  makes a new Worker (1604 for `threadchurn_test`'s 1600 threads), and
+  Node's resident memory reached 3.5-8.3 GiB in that scenario against
+  about 300 MiB with Workers as CPUs. It is outside the kernel's heap
+  (whose thread stacks and storage are freed: `web: thread stacks:`) and
+  predates that fix. Not yet known: whether ended Workers' memory is
+  leaked or only not yet given back by V8. Next: measure it across a
+  forced collection, then reuse a thread's ended Worker for the next
+  start (a pool) if Workers are what holds it. Item WA.
 - **`isa_test`'s boot scenario fails under TCG** (open): its case
   `addsd SNaN+QNaN` (an SNaN first operand, a QNaN second) gets the
   second operand's QNaN from QEMU 11.1.3's TCG, where the processor
