@@ -34,6 +34,10 @@
 //!   ERROR_ACCESS_DENIED; with DUPLICATE_SAME_ACCESS, or asking for
 //!   PROCESS_QUERY_LIMITED_INFORMATION only, it works, and the copy still
 //!   reads no memory (ReadProcessMemory: ERROR_ACCESS_DENIED).
+//! - NtOpenSymbolicLinkObject of a link whose DACL grants SYSTEM only is
+//!   STATUS_ACCESS_DENIED; CreateProcessW of a copy of this program whose
+//!   DACL grants everyone FILE_GENERIC_READ but not FILE_EXECUTE is
+//!   ERROR_ACCESS_DENIED.
 //! - B (the same user, High): OpenProcess for
 //!   PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE works (the DACL grants
 //!   the user everything; the label leaves those); PROCESS_VM_WRITE (no
@@ -49,6 +53,15 @@
 //! - ImpersonateSelf(SecurityImpersonation), and a token of its own
 //!   LogonUserW (explicit credentials, A's own logon), impersonate fully:
 //!   CreateFileW opens.
+//!
+//! With the argument `linux` (scenario `procsec_lx`; needs busybox in
+//! `C:\lx`), kill(2)'s permission rule instead ("Permissions" in
+//! kill(2)): as SYSTEM (root, uid 0) it starts a Linux `busybox sleep`
+//! (GalaLxSpawn, gala's WSL facade), then a child as `galatest` (a
+//! standard user, uid 1001) whose `busybox kill -0` and `busybox kill
+//! -TERM` of root's process fail (EPERM: busybox exits with 1), while
+//! the same of a sleep of its own succeed (0); root's sleep is still
+//! running afterwards.
 //!
 //! Prints `procsec_test: ok` (or `skipped`) and exits with 0, or prints
 //! `procsec_test: check N got X (line L)` and exits with N (A's failing
@@ -71,6 +84,69 @@ struct SecurityAttributes {
     inherit: Bool,
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GalaLxSpawn(record: *const u8, length: usize, process: *mut Handle) -> u32;
+    fn NtCreateSymbolicLinkObject(
+        link: *mut Handle,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        target: *const UnicodeString,
+    ) -> u32;
+    fn NtOpenSymbolicLinkObject(
+        link: *mut Handle,
+        access: u32,
+        attributes: *const ObjectAttributes,
+    ) -> u32;
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root: Handle,
+    name: *const UnicodeString,
+    attributes: u32,
+    descriptor: *const c_void,
+    qos: *const c_void,
+}
+
+/// A symbolic link only SYSTEM may open (its descriptor's DACL), made by
+/// the parent for A to fail to open (NtOpenSymbolicLinkObject checks the
+/// link's descriptor).
+const LINK_NAME: &str = "\\BaseNamedObjects\\procsec-link";
+/// A copy of this program whose DACL grants reading but not executing
+/// (FILE_GENERIC_READ for everyone): CreateProcess of it is denied.
+const NOEXEC_NAME: &str = "C:\\gala\\procsec-noexec.exe";
+
+/// The UTF-16 of `s` (at most 63 units) and its length in bytes.
+fn unicode(s: &str, b: &mut [u16; 64]) -> UnicodeString {
+    let mut n = 0;
+    for c in s.encode_utf16().take(63) {
+        b[n] = c;
+        n += 1;
+    }
+    UnicodeString { length: (2 * n) as u16, maximum: (2 * n + 2) as u16, buffer: b.as_ptr() }
+}
+
+/// OBJECT_ATTRIBUTES for `name` (case-insensitive) with `descriptor`.
+fn attributes(name: &UnicodeString, descriptor: *const c_void) -> ObjectAttributes {
+    ObjectAttributes {
+        length: core::mem::size_of::<ObjectAttributes>() as u32,
+        root: core::ptr::null_mut(),
+        name,
+        attributes: 0x40,
+        descriptor,
+        qos: core::ptr::null(),
+    }
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetLastError() -> u32;
@@ -86,6 +162,9 @@ unsafe extern "system" {
     fn GetModuleFileNameW(module: Handle, name: *mut u16, size: u32) -> u32;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
     fn GetExitCodeProcess(h: Handle, code: *mut u32) -> Bool;
+    fn GetProcessId(h: Handle) -> u32;
+    fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: Bool) -> Bool;
+    fn DeleteFileW(name: *const u16) -> Bool;
     fn TerminateProcess(h: Handle, code: u32) -> Bool;
     fn Sleep(ms: u32);
     fn OpenProcess(access: u32, inherit: Bool, pid: u32) -> Handle;
@@ -171,6 +250,7 @@ unsafe extern "system" {
     fn ImpersonateSelf(level: u32) -> Bool;
     fn ImpersonateLoggedOnUser(token: Handle) -> Bool;
     fn SetKernelObjectSecurity(h: Handle, info: u32, sd: *const c_void) -> Bool;
+    fn SetFileSecurityW(name: *const u16, info: u32, sd: *const c_void) -> Bool;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         text: *const u16,
         revision: u32,
@@ -460,6 +540,33 @@ fn child_a(arg: &[u64; 8]) -> Result<(), u32> {
         )?;
         CloseHandle(copy);
 
+        // A symbolic link only SYSTEM may open.
+        let mut b = [0u16; 64];
+        let name = unicode(LINK_NAME, &mut b);
+        let oa = attributes(&name, core::ptr::null());
+        let mut link = null;
+        c.eq(NtOpenSymbolicLinkObject(&mut link, 1, &oa).into(), 0xc000_0022)?; // SYMBOLIC_LINK_QUERY
+        // A program it may read but not execute.
+        let noexec = w::<64>(NOEXEC_NAME);
+        let mut startup = [0u8; 104];
+        startup[0] = 104;
+        let mut info = [0usize; 3];
+        c.fails(
+            CreateProcessW(
+                noexec.as_ptr(),
+                null.cast(),
+                null,
+                null,
+                0,
+                0,
+                null,
+                core::ptr::null(),
+                startup.as_ptr(),
+                &mut info,
+            ) == 0,
+            ERROR_ACCESS_DENIED,
+        )?;
+
         // B: the same user, above A's level.
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, b_pid as u32);
         c.ok(!h.is_null(), last_error())?;
@@ -526,6 +633,171 @@ fn command_line(exe: &[u16], verb: &str, numbers: &[u64]) -> [u16; 400] {
         dec(v, &mut b).iter().for_each(|&d| push(u16::from(d)));
     }
     line
+}
+
+/// Starts `busybox <args>` (NUL-separated, each NUL-terminated) on the
+/// Linux personality rooted at C:\ (its `/lx/busybox`), with this
+/// process's standard output as its fds 0-2: its process handle, or the
+/// NTSTATUS.
+fn busybox(args: &[u8]) -> Result<Handle, u32> {
+    const FILE_TRAVERSE: u32 = 0x20;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let root_name = w::<4>("C:\\");
+    let path = b"/lx/busybox";
+    // SAFETY: our buffers; the handles are ours.
+    unsafe {
+        let root = CreateFileW(
+            root_name.as_ptr(),
+            FILE_TRAVERSE,
+            7,
+            core::ptr::null(),
+            3,
+            BACKUP_SEMANTICS,
+            core::ptr::null_mut(),
+        );
+        if root as isize == -1 {
+            return Err(GetLastError());
+        }
+        let std = GetStdHandle(-11i32 as u32) as u64;
+        let mut r = [0u8; 120];
+        r[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let fields: [u64; 14] = [
+            root as u64,
+            std,
+            std,
+            std,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            args.as_ptr() as u64,
+            args.len() as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        for (i, v) in fields.iter().enumerate() {
+            r[8 + 8 * i..16 + 8 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut process = core::ptr::null_mut();
+        let status = GalaLxSpawn(r.as_ptr(), r.len(), &mut process);
+        CloseHandle(root);
+        if status != 0 { Err(status) } else { Ok(process) }
+    }
+}
+
+/// `busybox <args>`'s exit code once it ends.
+fn busybox_code(args: &[u8]) -> Result<u64, u32> {
+    let h = busybox(args)?;
+    let mut code = 0xdead;
+    // SAFETY: our process handle, closed.
+    unsafe {
+        WaitForSingleObject(h, 60_000);
+        GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+    }
+    Ok(code.into())
+}
+
+/// `kill <signal> <pid>` as busybox's arguments.
+fn kill_args(signal: &[u8], pid: u32, b: &mut [u8; 48]) -> usize {
+    let mut n = 0;
+    let mut digits = [0u8; 20];
+    for part in [&b"busybox"[..], b"kill", signal, dec(pid.into(), &mut digits)] {
+        b[n..n + part.len()].copy_from_slice(part);
+        b[n + part.len()] = 0;
+        n += part.len() + 1;
+    }
+    n
+}
+
+/// The standard user's side of `linux`: root's sleep `root_pid` may not
+/// be signalled, its own may.
+fn linux_child(root_pid: u32) -> Result<(), u32> {
+    let c = Checks { n: core::cell::Cell::new(0), who: b"linux child: " };
+    let mut b = [0u8; 48];
+    for signal in [&b"-0"[..], b"-TERM"] {
+        let n = kill_args(signal, root_pid, &mut b);
+        c.eq(busybox_code(&b[..n]).unwrap_or_else(|s| 1 << 32 | u64::from(s)), 1)?;
+    }
+    let mine = busybox(b"busybox\0sleep\x0060\0");
+    c.ok(mine.is_ok(), u64::from(mine.err().unwrap_or(0)))?;
+    let mine = mine.unwrap_or(core::ptr::null_mut());
+    // SAFETY: our process handle.
+    let pid = unsafe { GetProcessId(mine) };
+    for signal in [&b"-0"[..], b"-KILL"] {
+        let n = kill_args(signal, pid, &mut b);
+        c.eq(busybox_code(&b[..n]).unwrap_or_else(|s| 1 << 32 | u64::from(s)), 0)?;
+    }
+    // SAFETY: our process handle, closed.
+    unsafe {
+        c.eq(WaitForSingleObject(mine, 30_000).into(), 0)?;
+        CloseHandle(mine);
+    }
+    Ok(())
+}
+
+/// `linux`: root's sleep, then the standard user's child.
+fn run_linux() -> Result<(), u32> {
+    let c = Checks { n: core::cell::Cell::new(0), who: b"" };
+    let null = core::ptr::null_mut();
+    // SAFETY: plain calls with our buffers and handles throughout.
+    unsafe {
+        let mut token = null;
+        c.ok(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0, last_error())?;
+        let mut b = Buf([0; 512]);
+        let mut n = 0;
+        c.ok(GetTokenInformation(token, 1, b.0.as_mut_ptr(), 512, &mut n) != 0, last_error())?;
+        if EqualSid(b.0.as_ptr().cast::<*const u8>().read(), SYSTEM.as_ptr()) == 0 {
+            return Err(SKIPPED);
+        }
+        CloseHandle(token);
+        let root = busybox(b"busybox\0sleep\x00120\0");
+        c.ok(root.is_ok(), u64::from(root.err().unwrap_or(0)))?;
+        let root = root.unwrap_or(null);
+        let root_pid = GetProcessId(root);
+        let mut user = null;
+        let (name, dot, password) = (w::<16>("galatest"), w::<4>("."), w::<16>("Gala-Test-1"));
+        c.ok(
+            LogonUserW(name.as_ptr(), dot.as_ptr(), password.as_ptr(), 2, 0, &mut user) != 0,
+            last_error(),
+        )?;
+        let mut exe = [0u16; 260];
+        let len = GetModuleFileNameW(null, exe.as_mut_ptr(), 260) as usize;
+        c.ok(len > 0, 0)?;
+        let mut line = command_line(&exe[..len], "lxchild", &[root_pid.into()]);
+        let mut startup = [0u8; 104];
+        startup[0] = 104;
+        let mut info = [0usize; 3];
+        c.ok(
+            CreateProcessAsUserW(
+                user,
+                exe.as_ptr(),
+                line.as_mut_ptr(),
+                null,
+                null,
+                0,
+                0,
+                null,
+                core::ptr::null(),
+                startup.as_ptr(),
+                &mut info,
+            ) != 0,
+            last_error(),
+        )?;
+        c.eq(u64::from(WaitForSingleObject(info[0] as Handle, 120_000)), 0)?;
+        let mut code = 0;
+        c.ok(GetExitCodeProcess(info[0] as Handle, &mut code) != 0, last_error())?;
+        c.eq(code.into(), 0)?;
+        // Root's sleep was not ended by the refused SIGTERM.
+        c.eq(WaitForSingleObject(root, 0).into(), 0x102)?;
+        TerminateProcess(root, 0);
+        for h in [info[0] as Handle, info[1] as Handle, root, user] {
+            CloseHandle(h);
+        }
+    }
+    Ok(())
 }
 
 /// What a skipped run returns: the machine lacks what the test needs.
@@ -684,6 +956,38 @@ fn run() -> Result<(), u32> {
             u64::from(b_tid),
             b_token as u64,
         ];
+        // The link and the program A may not use.
+        let (mut sd, text) = (null, w::<16>("D:(A;;GA;;;SY)"));
+        c.ok(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &mut sd,
+                null.cast(),
+            ) != 0,
+            last_error(),
+        )?;
+        let (mut b1, mut b2) = ([0u16; 64], [0u16; 64]);
+        let (name, target) = (unicode(LINK_NAME, &mut b1), unicode("\\??\\C:", &mut b2));
+        let oa = attributes(&name, sd);
+        let mut link = null;
+        c.eq(NtCreateSymbolicLinkObject(&mut link, 0x000f_0001, &oa, &target).into(), 0)?;
+        let mut exe_z = [0u16; 261];
+        exe_z[..exe.len()].copy_from_slice(exe);
+        let noexec = w::<64>(NOEXEC_NAME);
+        c.ok(CopyFileW(exe_z.as_ptr(), noexec.as_ptr(), 0) != 0, last_error())?;
+        let (mut sd, text) = (null, w::<16>("D:(A;;FR;;;WD)"));
+        c.ok(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &mut sd,
+                null.cast(),
+            ) != 0,
+            last_error(),
+        )?;
+        c.ok(SetFileSecurityW(noexec.as_ptr(), DACL_SECURITY_INFORMATION, sd) != 0, last_error())?;
+
         let mut line = command_line(exe, "child", &numbers);
         let mut a_info = [0usize; 3];
         c.ok(
@@ -710,7 +1014,8 @@ fn run() -> Result<(), u32> {
         for h in [a_info[0], a_info[1], b_info[0], b_info[1]] {
             CloseHandle(h as Handle);
         }
-        for h in [limited, system_token, b_token, high, user, token] {
+        DeleteFileW(noexec.as_ptr());
+        for h in [limited, system_token, b_token, high, user, token, link] {
             CloseHandle(h);
         }
     }
@@ -730,8 +1035,11 @@ pub extern "C" fn mainCRTStartup() -> ! {
         }
     } else if verb == w::<5>("child") {
         child_a(&numbers).err().unwrap_or(0)
+    } else if verb == w::<7>("lxchild") {
+        linux_child(numbers[0] as u32).err().unwrap_or(0)
     } else {
-        match run() {
+        let result = if verb == w::<5>("linux") { run_linux() } else { run() };
+        match result {
             Ok(()) => {
                 out(b"procsec_test: ok\r\n");
                 0

@@ -1,7 +1,9 @@
 //! Thread information kernel32 relies on, with results expected to match
 //! real Windows: NtYieldExecution; NtQueryInformationThread start address,
 //! "am I the last thread", times and termination; NtSetInformationThread
-//! hide-from-debugger and priorities; private, zeroed TLS slots in the TEB.
+//! hide-from-debugger and priorities (a real-time ThreadPriority needs
+//! SeIncreaseBasePriorityPrivilege, which an unelevated caller lacks);
+//! private, zeroed TLS slots in the TEB.
 //! (Assumes no other threads in the process, as for an exe without
 //! imports.) Prints `threadinfo_test: ok` or exits with the number of the
 //! failing check.
@@ -20,6 +22,7 @@ unsafe extern "C" {
 const STATUS_NO_YIELD_PERFORMED: NtStatus = 0x4000_0024;
 const STATUS_INFO_LENGTH_MISMATCH: NtStatus = 0xc000_0004;
 const STATUS_INVALID_PARAMETER: NtStatus = 0xc000_000d;
+const STATUS_PRIVILEGE_NOT_HELD: NtStatus = 0xc000_0061;
 const THREAD_TIMES: u32 = 1;
 const THREAD_PRIORITY: u32 = 2;
 const THREAD_BASE_PRIORITY: u32 = 3;
@@ -189,6 +192,12 @@ fn run() -> Result<(), u32> {
     c.eq(
         set_thread(t, THREAD_PRIORITY, &Al(32i32.to_le_bytes()).0).into(),
         STATUS_INVALID_PARAMETER.into(),
+    )?;
+    // A real-time priority (16..31) takes SeIncreaseBasePriorityPrivilege,
+    // which the (unelevated) caller does not hold.
+    c.eq(
+        set_thread(t, THREAD_PRIORITY, &Al(20i32.to_le_bytes()).0).into(),
+        STATUS_PRIVILEGE_NOT_HELD.into(),
     )?;
 
     // After exit: terminated, ExitTime set.

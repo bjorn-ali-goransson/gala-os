@@ -4343,10 +4343,25 @@ fn nt_set_information_thread(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::ACCESS_VIOLATION;
     }
     let value = i32::from_le_bytes(v);
+    // A real-time priority (16 and above, LOW_REALTIME_PRIORITY) takes
+    // SeIncreaseBasePriorityPrivilege, as the REALTIME class does.
+    const LOW_REALTIME_PRIORITY: i32 = 16;
+    if class == THREAD_PRIORITY
+        && (LOW_REALTIME_PRIORITY..=MAXIMUM_PRIORITY).contains(&value)
+        && !security_calls::holds_privilege(call, 14)
+    {
+        crate::info!(
+            "security: pid {} ({}) may not set thread priority {value}: no \
+             SeIncreaseBasePriorityPrivilege",
+            call.process.id,
+            call.process.name
+        );
+        return NtStatus::PRIVILEGE_NOT_HELD;
+    }
     let mut p = t.priority.lock();
     match class {
         THREAD_PRIORITY => {
-            // KPRIORITY: 1..31 (raising into real time would need a privilege).
+            // KPRIORITY: 1..31.
             if !(1..=MAXIMUM_PRIORITY).contains(&value) {
                 return NtStatus::INVALID_PARAMETER;
             }
@@ -5850,7 +5865,8 @@ fn nt_open_symbolic_link(call: &mut Call<'_>) -> NtStatus {
     let (out, access) = (arg!(call, 0), arg!(call, 1) as u32);
     // Opening a symbolic link opens the link, not its target.
     let (object, attributes) = tri!(call.open_named_with(arg!(call, 2), is_symbolic_link, false));
-    call.return_handle(out, object.clone(), access, attributes & HANDLE_ATTRIBUTES)
+    // Checked against the link's descriptor, as every named object's open.
+    call.return_opened(out, object.clone(), access, attributes & HANDLE_ATTRIBUTES)
 }
 
 /// NtQuerySymbolicLinkObject(LinkHandle, *LinkTarget, *ReturnedLength): the
@@ -7591,6 +7607,24 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
     let copy = tri!(crate::mm::heap::try_to_vec(&image).map_err(|_| NtStatus::NO_MEMORY));
     let path = tri!(call.resolve_file_name(0, copy, OBJ_CASE_INSENSITIVE));
     let path = tri!(file::resolve_links(path, true));
+    // The caller must be allowed to execute the image (CreateProcess opens
+    // it for FILE_EXECUTE to map it), as its own open would be checked.
+    if let Err(e) = security_calls::file_access(
+        call,
+        &path,
+        FILE_EXECUTE,
+        file::FILE_OPEN,
+        file::FILE_NON_DIRECTORY_FILE,
+    ) {
+        crate::warn!(
+            "security: pid {} ({}) may not execute {}: {:#010x}",
+            call.process.id,
+            call.process.name,
+            core::str::from_utf8(&tri!(utf8_of(&image))).unwrap_or("?"),
+            e.0
+        );
+        return e;
+    }
     let opened = tri!(file::create(
         &path,
         file::FILE_READ_DATA,

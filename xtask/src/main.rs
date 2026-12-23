@@ -1091,6 +1091,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("procsec_test", "bcryptprimitives.dll", "Windows/System32"),
     ("procsec_test", "bcrypt.dll", "Windows/System32"),
     ("procsec_test", "user/access_test/access_test.regseed", "registry"),
+    // kill(2)'s permission: busybox's sleep and kill (`procsec_lx`).
+    ("procsec_lx", "target/prebuilt/busybox-linux/busybox", "lx"),
     ("fwenv_test", "ntdll.dll", "Windows/System32"),
     ("fwenv_test", "kernel32.dll", "Windows/System32"),
     ("fwenv_test", "advapi32.dll", "Windows/System32"),
@@ -10291,6 +10293,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit as=system run=procsec_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["procsec_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // kill(2)'s permission across users: root's (SYSTEM's) Linux
+        // process may not be signalled by a standard user's, whose own
+        // may (user/procsec_test `linux`, busybox's kill and sleep).
+        name: "procsec_lx",
+        cmdline: "qemu_exit as=system run=procsec_test.exe args=linux",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "may not signal linux process ",
+            "procsec_test: ok",
+            "process procsec_test.exe (pid 4) exited with status 0x00000000",
+        ],
     },
     Scenario {
         // The firmware's variables (ROADMAP IN step 3; user/fwenv_test):
@@ -19650,6 +19665,8 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("procsec_lx", "procsec_test"),
+    ("procsec_lx", "procsec_lx"),
     ("imagetrim_always", "imagetrim_test"),
     ("netprofm_dhcp", "netprofm_test"),
     ("audio_capture", "audio_test"),
@@ -20995,6 +21012,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("logon_test", "child processes (one NT process per Linux process)"),
     ("system_test", "child processes; run as SYSTEM (a boot option)"),
     ("procsec_test", "child processes; run as SYSTEM (a boot option)"),
+    ("procsec_lx", "child processes and Linux ones; run as SYSTEM (a boot option)"),
     ("session_test", "child processes; run as SYSTEM (a boot option)"),
     ("presenter_test", "a child process; run as SYSTEM (a boot option)"),
     ("winsta_test", "child processes (one NT process per Linux process)"),

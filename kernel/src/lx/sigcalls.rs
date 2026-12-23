@@ -289,6 +289,41 @@ pub fn seccomp_trap(call: &Call<'_>, nr: i32, data: i32, ip: u64) {
     raise_for(&call.lx, call.process.id, call.tid, info, Target::Thread(call.tid));
 }
 
+/// kill(2)'s permission (its "Permissions" paragraph): the sender may
+/// signal Linux process `pid` if it is privileged (CAP_KILL: uid 0, the
+/// capabilities gala's uids carry, `lx::caps`) or its real or effective
+/// uid is the target's real or saved uid (in gala the one uid each
+/// process's token gives, `lx::identity`). A process that is no longer
+/// there is left to the caller's ESRCH or zombie answer.
+fn may_signal(sender: &Process, pid: u64) -> bool {
+    let from = super::identity::of_process(sender).uid;
+    from == 0 || process::by_id(pid).is_none_or(|t| super::identity::of_process(&t).uid == from)
+}
+
+/// The EPERM of a signal `may_signal` refused: a `security:` line for
+/// the first refusals (then every hundredth) and a `signal denied` event.
+fn refused(call: &Call<'_>, service: &str, pid: u64, sig: u64) -> Result {
+    static REFUSALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let n = REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 64 || n.is_multiple_of(100) {
+        crate::warn!(
+            "security: pid {} ({}) may not signal linux process {pid} ({service}, signal {sig}): \
+             another user's (EPERM; {n} refusals so far)",
+            call.process.id,
+            call.process.name
+        );
+    }
+    crate::events::emit(
+        crate::events::Category::Process,
+        "signal denied",
+        format_args!(
+            r#""by":{},"pid":{pid},"signal":{sig},"service":"{service}""#,
+            call.process.id
+        ),
+    );
+    Err(errno::EPERM)
+}
+
 pub fn kill_call(call: &Call<'_>, pid: u64, sig: u64) -> Result {
     let pid = pid as i32;
     if sig > u64::from(abi::NSIG) {
@@ -309,16 +344,27 @@ pub fn kill_call(call: &Call<'_>, pid: u64, sig: u64) -> Result {
         if pids.is_empty() {
             return Err(errno::ESRCH);
         }
+        // A group succeeds if any member could be signalled; EPERM only
+        // when none could (kill(2)).
+        let mut result = Err(errno::EPERM);
         for p in pids {
-            kill_call(call, p, sig)?;
+            match kill_call(call, p, sig) {
+                Ok(_) => result = Ok(0),
+                Err(e) if result.is_err() && e != errno::EPERM => result = Err(e),
+                Err(_) => {}
+            }
         }
-        return Ok(0);
+        return result;
     }
     let Some(target) = super::state::get(pid as u64) else {
         // A zombie (ended, not reaped) takes a signal as Linux's does:
         // nothing happens, 0.
         return if super::state::is_zombie(pid as u64) { Ok(0) } else { Err(errno::ESRCH) };
     };
+    // The permission holds for signal 0 too (the existence check).
+    if !may_signal(&call.process, pid as u64) {
+        return refused(call, "kill", pid as u64, sig);
+    }
     if sig == 0 {
         return Ok(0);
     }
@@ -379,6 +425,9 @@ pub fn tgkill(call: &Call<'_>, tgid: Option<u64>, tid: u64, sig: u64) -> Result 
         }
         None => super::state::find_thread(tid as u64).ok_or(errno::ESRCH)?,
     };
+    if !may_signal(&call.process, target.pid) {
+        return refused(call, if tgid.is_some() { "tgkill" } else { "tkill" }, target.pid, sig);
+    }
     if sig == 0 {
         return Ok(0);
     }

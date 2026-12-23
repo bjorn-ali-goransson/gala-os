@@ -4296,7 +4296,9 @@ current process, -2 = current thread.
   BasePriority), which are reported and validated but not scheduled on;
   THREAD_BASIC_INFORMATION's BasePriority is the increment over the
   process's base (as on Windows; GetThreadPriority returns it), the
-  absolute one stays in SYSTEM_THREAD_INFORMATION.
+  absolute one stays in SYSTEM_THREAD_INFORMATION. A ThreadPriority in
+  the real-time range (16-31) takes SeIncreaseBasePriorityPrivilege
+  (STATUS_PRIVILEGE_NOT_HELD otherwise), as the REALTIME class does.
   No processor time is accounted (TODO, in the scheduler): thread times
   are zero and kernel32's GetSystemTimes reports every processor idle
   since boot. ThreadBasicInformation's TebBaseAddress is NULL once the
@@ -6722,7 +6724,10 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   grants what was asked), registry keys (NtOpenKey(Ex), NtCreateKey of an
   existing key; a new key needs KEY_CREATE_SUB_KEY on its parent) and
   named objects (the NtOpen* services and the NtCreate* ones that open an
-  existing object), processes and threads (NtOpenProcess, NtOpenThread:
+  existing object; NtOpenSymbolicLinkObject too), the image a process
+  starts from (GalaCreateProcess needs FILE_EXECUTE on it, as
+  CreateProcess's open of the image for mapping; a refusal is a
+  `security:` warning), processes and threads (NtOpenProcess, NtOpenThread:
   `return_opened`; an effective token with SeDebugPrivilege enabled is
   granted any access to them), tokens (NtOpenProcessToken,
   NtOpenThreadToken) and NtDuplicateObject asking for more than the
@@ -24131,6 +24136,15 @@ The running parts (milestone 1; `lxrun=`):
   - tgkill and tkill (SI_TKILL with the sender's pid and uid; EINVAL
     for a tid or tgid not above 0 or a bad signal, ESRCH for no such
     thread in the group; SIGKILL ends the process);
+  - permission (kill(2)'s "Permissions"; `sigcalls::may_signal`): kill,
+    tgkill, tkill and pidfd_send_signal, signal 0 included, need the
+    sender to be uid 0 (CAP_KILL: gala's capabilities follow the uid,
+    `lx::caps`) or to have the target's uid (gala's processes have one
+    uid each, real, effective and saved alike, from their token:
+    "Linux identity"); otherwise EPERM, a `security:` warning
+    (rate-limited) and a `signal denied` event. A process group
+    succeeds if any member could be signalled, EPERM only if none
+    could (`procsec_lx`);
   - rt_sigaction (EINVAL: sigsetsize != 8, a bad number, changing
     SIGKILL/SIGSTOP; the new action read before the change, the old
     written after; sa_mask without SIGKILL/SIGSTOP), rt_sigprocmask
