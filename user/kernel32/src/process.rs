@@ -84,38 +84,98 @@ const MAX_ATTRIBUTES: u32 = 16;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 
-/// The program's path from the application name or, without one, the
-/// first token of the command line (quoted or up to a space), with `.exe`
-/// appended if it has no extension.
-fn program_token(
-    application: *const u16,
-    command_line: *const u16,
-    out: &mut PathBuf,
-) -> Result<(), u32> {
-    if !application.is_null() {
-        return out.push(wide_slice(application));
-    }
-    if command_line.is_null() {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let line = wide_slice(command_line);
-    let token = if line.first() == Some(&u16::from(b'"')) {
-        let end =
-            line[1..].iter().position(|&c| c == u16::from(b'"')).map_or(line.len(), |i| i + 1);
-        &line[1..end]
-    } else {
-        let end = line
-            .iter()
-            .position(|&c| c == u16::from(b' ') || c == u16::from(b'\t'))
-            .unwrap_or(line.len());
-        &line[..end]
-    };
+/// `token` as a program name: `.exe` appended if its file name has no
+/// extension.
+fn program_name(token: &[u16], out: &mut PathBuf) -> Result<(), u32> {
     out.push(token)?;
     let name_start = token.iter().rposition(|&c| is_sep(c)).map_or(0, |i| i + 1);
     if !token[name_start..].contains(&u16::from(b'.')) {
         out.push(&[u16::from(b'.'), u16::from(b'e'), u16::from(b'x'), u16::from(b'e')])?;
     }
     Ok(())
+}
+
+fn is_blank(c: u16) -> bool {
+    c == u16::from(b' ') || c == u16::from(b'\t')
+}
+
+/// Where a program name is: as given when it names a directory (or a
+/// drive), else searched for.
+fn locate(name: PathBuf) -> Result<PathBuf, u32> {
+    if name.as_slice().iter().any(|&c| is_sep(c) || c == u16::from(b':')) {
+        Ok(name)
+    } else {
+        search(&name)
+    }
+}
+
+/// The program CreateProcess starts: the application name, or without
+/// one the command line's first token. A quoted token is the name; an
+/// unquoted one may contain spaces, and the documented candidates are
+/// tried in order -- the line up to each blank, then all of it (for
+/// `c:\program files\sub dir\program name`: c:\program.exe, c:\program
+/// files\sub.exe, c:\program files\sub dir\program.exe, then c:\program
+/// files\sub dir\program name.exe) -- each with `.exe` appended if it
+/// has no extension, the first that is a file winning. When none is, the
+/// first candidate stands, failing as it always did.
+fn find_program(application: *const u16, command_line: *const u16) -> Result<PathBuf, u32> {
+    let mut name = PathBuf::new();
+    if !application.is_null() {
+        name.push(wide_slice(application))?;
+        return locate(name);
+    }
+    if command_line.is_null() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let line = wide_slice(command_line);
+    if line.first() == Some(&u16::from(b'"')) {
+        let end =
+            line[1..].iter().position(|&c| c == u16::from(b'"')).map_or(line.len(), |i| i + 1);
+        program_name(&line[1..end], &mut name)?;
+        return locate(name);
+    }
+    let first_end = line.iter().position(|&c| is_blank(c)).unwrap_or(line.len());
+    // Each candidate ends at a blank that follows a non-blank (or at the
+    // line's end).
+    let ends = (first_end..=line.len())
+        .filter(|&i| (i == line.len() || is_blank(line[i])) && i > 0 && !is_blank(line[i - 1]));
+    for end in ends {
+        let mut candidate = PathBuf::new();
+        program_name(&line[..end], &mut candidate)?;
+        if end == first_end {
+            // The first candidate: what the token alone gives, kept for
+            // the error when no candidate is a file.
+            match locate(candidate) {
+                Ok(p) if is_file(&p) || end == line.len() => return Ok(p),
+                Ok(p) => name = p,
+                Err(e) if end == line.len() => return Err(e),
+                Err(_) => {}
+            }
+            continue;
+        }
+        if let Ok(p) = locate(candidate)
+            && is_file(&p)
+        {
+            return Ok(p);
+        }
+    }
+    if name.as_slice().is_empty() {
+        // The first candidate had no directory and was not found.
+        program_name(&line[..first_end], &mut name)?;
+        return search(&name);
+    }
+    Ok(name)
+}
+
+/// Whether `path` names an existing file (not a directory).
+fn is_file(path: &PathBuf) -> bool {
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    let mut z = PathBuf::new();
+    if z.push(path.as_slice()).is_err() || z.push(&[0]).is_err() {
+        return false;
+    }
+    let attributes = GetFileAttributesW(z.chars.as_ptr());
+    attributes != u32::MAX && attributes & FILE_ATTRIBUTE_DIRECTORY == 0
 }
 
 /// Whether a file exists at `path` (NUL-terminated).
@@ -435,16 +495,7 @@ fn create_process(
         unsupported(b"kernel32.dll!CreateProcessW(flags)", unknown.into());
     }
     // The image: as given (with a directory), or searched for.
-    let mut program_name = PathBuf::new();
-    if let Err(e) = program_token(application, command_line, &mut program_name) {
-        return fail_with(e, FALSE);
-    }
-    let found = if program_name.as_slice().iter().any(|&c| is_sep(c) || c == u16::from(b':')) {
-        Ok(program_name)
-    } else {
-        search(&program_name)
-    };
-    let program = match found {
+    let program = match find_program(application, command_line) {
         Ok(p) => p,
         Err(e) => return fail_with(e, FALSE),
     };

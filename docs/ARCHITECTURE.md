@@ -4127,7 +4127,14 @@ one flat structure, 120 bytes plus the extensions its flags name:
   for as CreateProcess documents: the caller's executable's directory,
   the current directory, System32, the Windows directory, then each
   directory of the caller's PATH; `.exe` is appended to a name without an
-  extension.
+  extension. With no application name, an unquoted first token of the
+  command line may hold spaces: the line up to each blank, then all of
+  it, is tried in turn as documented (`c:\program files\sub dir\program
+  name` tries c:\program.exe, c:\program files\sub.exe, ...\sub
+  dir\program.exe, then ...\program name.exe), the first that is a file
+  winning; when none is, the first candidate fails as before
+  (`process_test`). The kernel's `process <name> (pid N, ...): starting`
+  line names the file that was taken.
 - **Run level** (kernel32): the image's manifest (RT_MANIFEST 1, else
   `<image>.manifest` beside it, read by the activation-context parser,
   `actctx::requested_run_level`) may ask for `highestAvailable` or
