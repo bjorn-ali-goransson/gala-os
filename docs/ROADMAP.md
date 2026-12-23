@@ -6219,7 +6219,8 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
   F_GETPIPE_SZ/F_SETPIPE_SZ, a full pipe takes a small write only when
   a page is free), the old `pipe` call, lseek (ESPIPE), dup, dup2, dup3,
   F_DUPFD(_CLOEXEC), close-on-exec per fd, O_NONBLOCK shared by dups
-  (F_SETFL). Signals (`lx::signal`, `lx::sigcalls`, on `lx_abi`, now a
+  (F_SETFL); several readers of one pipe take turns, each byte reaching
+  one of them (`lx_jobserver`, make's jobserver pattern). Signals (`lx::signal`, `lx::sigcalls`, on `lx_abi`, now a
   kernel dependency): rt_sigaction, rt_sigprocmask, rt_sigpending,
   rt_sigtimedwait, rt_sigreturn; SIGPIPE from a pipe with no reader;
   delivery on the way back from a system call (default actions, SIG_IGN,

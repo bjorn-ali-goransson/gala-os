@@ -1,0 +1,17 @@
+-- one-byte reads, one-byte writes (make's jobserver)
+  bytes written = 8192
+  workers that exited 0 = 4
+  bytes the workers read = 8192
+  each byte read by exactly one worker = yes
+-- one-byte reads, writes of 5
+  bytes written = 8192
+  workers that exited 0 = 4
+  bytes the workers read = 8192
+  each byte read by exactly one worker = yes
+-- reads of up to 64 bytes, writes of 16
+  bytes written = 8192
+  workers that exited 0 = 4
+  bytes the workers read = 8192
+  each byte read by exactly one worker = yes
+jobserver_test: ok
+-- exit status 0

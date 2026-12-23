@@ -23470,7 +23470,16 @@ The running parts (milestone 1; `lxrun=`):
   PIPE_BUF (4096) are whole or nothing, a larger one takes what room
   there is and, blocking, waits for the rest (`pipe_write`, the one path
   of write, writev and sendfile: a signal ends it with what was written,
-  a buffer fault before anything was written is EFAULT). readv reads
+  a buffer fault before anything was written is EFAULT). A read copies
+  the bytes at the front out to the program without the pipe's lock (a
+  page of the program's may have to come from disk) and takes them out
+  only once the copy succeeded, so a read into a bad buffer is EFAULT
+  with the bytes still there (brk_test); readers take turns for that
+  copy (`PipeState::begin_read`/`end_read`, the pipe's `reading` turn:
+  a second reader waits on the pipe's queue), so each byte reaches
+  exactly one reader and a read's bytes are one run of the pipe, however
+  many processes read it at once (make's jobserver: jobserver_test,
+  `lx_jobserver`). readv reads
   into one vector after another while each fills. Anything else:
   `errno::to_return(ENOSYS)`.
 - **Linux identity** (`lx::identity`; id_test, `lx_id`): a Linux
@@ -24268,7 +24277,8 @@ as uid 65534), which the personality must match:
 What each corpus program covers: fs_test (open/openat flags,
 getdents64, the stat family, statx, rename/renameat2, unlink,
 mkdir/rmdir, symlinks, errnos), pipe_test (pipe2 flags, EOF, EAGAIN,
-EPIPE/SIGPIPE, dup/dup2/dup3, fcntl), fork_test
+EPIPE/SIGPIPE, dup/dup2/dup3, fcntl), jobserver_test (four processes
+reading one pipe: each byte reaches one reader), fork_test
 (fork/vfork/execve/wait4/waitid, statuses, groups and sessions, a
 subreaper), thread_test (clone threads, futex), signal_test (actions,
 masks, pending, siginfo, the rt_sigframe, sigaltstack, SIGCHLD, default

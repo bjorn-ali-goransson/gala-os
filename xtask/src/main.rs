@@ -1777,6 +1777,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_thread", "user/lx/bin/thread_test", "lx"),
     ("lx_forkmem", "user/lx/bin/forkmem_test", "lx"),
     ("lx_forkmem_pie", "user/lx/bin/forkmem_test-pie", "lx"),
+    ("lx_jobserver", "user/lx/bin/jobserver_test", "lx"),
+    ("lx_jobserver_pie", "user/lx/bin/jobserver_test-pie", "lx"),
     ("lx_thread_pie", "user/lx/bin/thread_test-pie", "lx"),
     ("lx_poll", "user/lx/bin/poll_test", "lx"),
     ("lx_poll_pie", "user/lx/bin/poll_test-pie", "lx"),
@@ -7844,6 +7846,7 @@ const ARM64_TWINS: &[&str] = &[
     "lx_brk",
     "lx_pipe",
     "lx_forkmem",
+    "lx_jobserver",
     "lx_mmap",
     "lx_fileio",
     "lx_exec",
@@ -18374,6 +18377,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["personality linux", "run: end /lx/pipe_test", BOOT_OK_MARKER],
     },
     Scenario {
+        // user/lx/jobserver_test: four processes reading one pipe at
+        // once (make's jobserver); its transcript must be its expected.txt
+        // (real Linux's; `lx_expect::check_boot`): each byte reaches
+        // exactly one reader.
+        name: "lx_jobserver",
+        cmdline: "qemu_exit lxrun=/lx/jobserver_test lxargs=./jobserver_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/jobserver_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        name: "lx_jobserver_pie",
+        cmdline: "qemu_exit lxrun=/lx/jobserver_test-pie lxargs=./jobserver_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/jobserver_test-pie", BOOT_OK_MARKER],
+    },
+    Scenario {
         // user/lx/forkmem_test (LD step 1): fork's memory, its transcript
         // real Linux's (`lx_expect::check_boot`); a fork shares its
         // private pages copy-on-write and copies none (the fork line).
@@ -20987,6 +21006,8 @@ const LX_FORKS: &[&str] = &[
     "lx_exec_pie",
     "lx_forkmem",
     "lx_forkmem_pie",
+    "lx_jobserver",
+    "lx_jobserver_pie",
     "lx_gimp_batch",
     "lx_httpd",
     "lx_inkscape_batch",
