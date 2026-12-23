@@ -361,14 +361,14 @@ fn sleep(timeout: Timeout, guard: crate::sync::IrqGuard<'_, ()>) -> Result<WakeR
     platform::prepare_wait(timeout.deadline());
     super::thread::wake_if_terminating();
     drop(guard);
-    let reason =
-        if until && SYSTEM_TIME_CHANGES.load(core::sync::atomic::Ordering::SeqCst) != changes {
-            // Moved after the deadline was worked out: look again (the
-            // prepared wait is ended by the next one).
-            WakeReason::Woken
-        } else {
-            platform::wait()
-        };
+    if until && SYSTEM_TIME_CHANGES.load(core::sync::atomic::Ordering::SeqCst) != changes {
+        // Moved after the deadline was worked out (a wake then found
+        // this thread not yet waiting): woken now, so the prepared wait
+        // ends at once and the caller looks again. A prepared wait is
+        // always ended by `wait` (sched::prepare_wait).
+        platform::wake(me);
+    }
+    let reason = platform::wait();
     if until {
         let mut waiters = UNTIL_WAITERS.lock();
         if let Some(i) = waiters.iter().position(|&t| t == me) {

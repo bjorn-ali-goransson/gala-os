@@ -1027,6 +1027,7 @@ pub fn sleep_ms(ms: u64) {
     let ticks = ms.saturating_mul(time::TICK_HZ).div_ceil(1000).max(1);
     with(|s| {
         let id = s.current();
+        debug_assert!(s.thread(id).state == State::Running, "a sleep after a prepared wait");
         s.thread(id).state = State::Sleeping { until_tick: time::raw_ticks() + ticks + 1 };
     });
     schedule();
@@ -1053,6 +1054,7 @@ pub fn join(id: ThreadId) -> Result<(), JoinError> {
                 return Ok(false);
             }
             target.joiners.try_push(me).map_err(|_| JoinError::OutOfMemory)?;
+            debug_assert!(s.thread(me).state == State::Running, "a join after a prepared wait");
             s.thread(me).state = State::Blocked;
             Ok(true)
         })?;
@@ -1138,6 +1140,15 @@ pub fn prepare_wait(deadline: Option<u64>) {
     with(|s| {
         let id = s.current();
         let t = s.thread(id);
+        // A prepared wait is always ended by `wait`: one left behind
+        // would leave this running thread waiting (descheduled at its
+        // next preemption) or queued while it runs.
+        debug_assert!(
+            t.state == State::Running,
+            "{} prepared a wait at {site} with one prepared at {:?} not waited for",
+            t.name,
+            t.wait_site
+        );
         t.wake_reason = WakeReason::Woken;
         t.wait_site = Some(site);
         t.state = State::Waiting { until_tick: deadline };

@@ -5401,6 +5401,14 @@ Invariants:
   waits for (NtResumeThread's wake-up, a stale waiter list entry): a
   sleep that waits once ends early when its thread is suspended and
   resumed (`smprace_test` round 5).
+- A prepared wait is always ended by `wait`, never abandoned by
+  returning: a thread that returns still `Waiting` keeps running while
+  the scheduler counts it as waiting (descheduled at its next
+  preemption until a wake, or queued as ready while it runs if its
+  deadline had passed). A path that finds it need not sleep after
+  preparing wakes itself and waits (`nt::wait::sleep` when the system
+  time moved, `lx::wait::abandon`); `sched::prepare_wait`, `sleep_ms`
+  and `join` assert (debug builds) that the thread is running.
 - A signal state that depends on its old value (a semaphore's count) is
   changed only through `wait::update_signal`, which reads and writes it
   under one hold of the lock: a `signal_state()` read followed by
