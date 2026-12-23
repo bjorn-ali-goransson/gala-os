@@ -2,7 +2,10 @@
 //! size, volume), flush, rename, delete on close and
 //! relative opens (RootDirectory = directory handle) under
 //! `\??\C:\Users\Public\gala_dir_test`, with results expected to match real
-//! Windows (NTFS). Prints `dir_test: ok` or exits with the number of the
+//! Windows (NTFS). A directory whose delete is pending takes no new file or
+//! subdirectory (STATUS_DELETE_PENDING: "a non-close operation has been
+//! requested of a file object that has a delete pending") and goes at its
+//! last close. Prints `dir_test: ok` or exits with the number of the
 //! failing check.
 
 #![no_std]
@@ -18,6 +21,7 @@ const STATUS_ACCESS_DENIED: NtStatus = 0xc000_0022;
 const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xc000_0034;
 const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xc000_0035;
 const STATUS_DIRECTORY_NOT_EMPTY: NtStatus = 0xc000_0101;
+const STATUS_DELETE_PENDING: NtStatus = 0xc000_0056;
 
 const FILE_DIRECTORY_INFORMATION: u32 = 1;
 const FILE_BOTH_DIRECTORY_INFORMATION: u32 = 3;
@@ -382,6 +386,8 @@ fn run() -> Result<(), u32> {
     c.eq(st(set_file(dir, FILE_DISPOSITION_INFORMATION, &[1])), st(STATUS_DIRECTORY_NOT_EMPTY))?;
     clean(dir);
     c.eq(st(set_file(dir, FILE_DISPOSITION_INFORMATION, &[1])), ok)?;
+    c.eq(st(make(dir, &wide!("late.txt"), b"x", FILE)), st(STATUS_DELETE_PENDING))?;
+    c.eq(st(make(dir, &wide!("late"), &[], DIR)), st(STATUS_DELETE_PENDING))?;
     close(dir);
     c.eq(
         st(open_file(&dir_attrs, GENERIC_READ, SHARE_ALL, DIR).0),

@@ -6718,7 +6718,12 @@ the next breakthroughs).
      at exec;
    - rseq (glibc registers one; ENOSYS, ledgered, until the scheduler
      keeps its cpu_id and aborts its critical sections), shrinking a
-     mapped file (ramfs refuses it while mapped: EBUSY, ledgered);
+     mapped file below its size at mmap (ramfs refuses it: EBUSY,
+     ledgered) and SIGBUS past a mapped file's end (a shrink above that
+     size keeps the cut pages, shown as they were, until the view ends:
+     ARCHITECTURE "Sections"; the next step is to unmap them from every
+     view, as image trimming's `unmap_everywhere` does, and fault them as
+     SIGBUS);
      sigaltstack (glibc 2.39 installs its SIGRT_1 handler with
      SA_ONSTACK, ledgered: without an alternate stack the current one is
      used, as on Linux, so it changes nothing until a program sets one);
@@ -10166,7 +10171,13 @@ volume instead).
    CheckSum and PartitionId (0 until measured on Windows).
 2. C: in a partition: done (`persist_partition`; ARCHITECTURE "C: kept
    on the disk"): on a GPT disk C: is the partition of gala's C: type;
-   a partitioned disk without one, or an MBR disk, is never formatted.
+   a partitioned disk without one, or an MBR disk, is never formatted;
+   nor is any disk but a blank one or the installer's C: partition (a
+   gala volume that does not check out, or of a newer layout, is left as
+   it is and C: is not kept that boot). Open: a command that formats or
+   grows C: on request (the installer's erase is the only way now), and
+   growing a volume onto a disk that grew (it keeps the size it was made
+   on).
 3. Booting from the installed disk: the layout done (`boot_from_disk`,
    ARCHITECTURE "Boot"): a GPT whose EFI system partition (FAT32) holds
    the image's boot tree as it is, found by the firmware's removable-media

@@ -8,6 +8,13 @@
 //! given, with their sizes, and with `--out` copies them there, so a run
 //! that hung or was stopped still leaves its programs' logs to read.
 
+/// The kernel's `warn!` for the file system's code read here: to stderr.
+macro_rules! warn {
+    ($($t:tt)*) => {
+        eprintln!("disk-files: {}", format_args!($($t)*))
+    };
+}
+
 #[path = "../../kernel/src/fs/clusters.rs"]
 #[allow(dead_code)]
 pub mod clusters;
@@ -284,12 +291,13 @@ pub fn inject(image: &Path, source: &Path, under: &str) -> Result<(u64, u64)> {
         .map_err(|e| format!("{}: {e}", image.display()))?;
     let sectors = file.metadata().map_err(|e| e.to_string())?.len() / volume::SECTOR as u64;
     let writer = file.try_clone().map_err(|e| e.to_string())?;
-    let (mut vol, mounted) =
-        Volume::mount(Image { file: Source::Raw(file), sectors, writable: true })
-            .map_err(|e| format!("{}: {e:?}", image.display()))?;
-    if !matches!(mounted, Mounted::Formatted) {
-        return Err(format!("{}: not a fresh image", image.display()));
+    let reader = file.try_clone().map_err(|e| e.to_string())?;
+    match Volume::mount(Image { file: Source::Raw(reader), sectors, writable: false }) {
+        Err(volume::VolumeError::NotAVolume) => {}
+        _ => return Err(format!("{}: not a fresh image", image.display())),
     }
+    let mut vol = Volume::format(Image { file: Source::Raw(file), sectors, writable: true })
+        .map_err(|e| format!("{}: {e:?}", image.display()))?;
     let (first, count) = vol.data_area().ok_or("the volume has no data area")?;
     // NT time (100 ns since 1601) of now.
     let now = std::time::SystemTime::now()

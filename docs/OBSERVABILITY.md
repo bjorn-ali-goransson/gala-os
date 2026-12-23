@@ -4187,6 +4187,32 @@ always on and cheap:
   2.1 s for an installed Office before its arena stopped scanning for
   free slots (ARCHITECTURE "Registry"), and the only thing that had
   reported it was a hang watchdog line under a busy host.
+- **Where a log stopped being replayed, and why**: `persist: the change
+  log ends at byte N of its area at a record that does not check out
+  ...` when C:'s log ends at a record of its own generation that fails
+  its checks (a torn last write, damage, a newer format's record, a
+  length past the area), rather than at zeros or an older log's bytes.
+  A replay count smaller than expected with this line names the offset
+  to read with `cargo xtask disk-files`. The registry's: `persist: the
+  registry's log ends at byte N of M at a record that does not check
+  out; the rest is cut off`.
+- **Why C: is not kept although the disk holds something**: `persist:
+  C: is not kept this boot: <why>; the disk is left as it is ...` (an
+  error line; why: the volume's superblock and its copy do not check
+  out, a newer layout version, a disk smaller than the volume, or a
+  whole disk that holds no gala volume and is not blank), with a
+  `volume refused` event whatever the mask (`"why":"damaged"`,
+  `"newer"`, `"shrunk"`, `"not blank"`) and the desktop's notice
+  (`desktop: session N told: C: is not kept on the disk: ...`). What
+  the mount repaired or kept: `persist: C:'s superblock did not check
+  out (...): mounted from its copy, which was written back to sector
+  0`, `persist: C:'s superblock copied to its second place`, `persist:
+  the disk has N sectors, more than the M C:'s volume was made on ...`,
+  `persist: the superblock's repair was not written` / `the
+  superblock's copy was not written` (a disk that failed the write).
+  Why a disk was formatted: `persist: formatted the disk (a blank
+  disk)` or `(gala's C: partition, which the installer made, held
+  none)`.
 - **CPU count**: xtask compares the kernel's `smp: N CPUs online` with
   the vCPUs it asked for (2, or 1 for `onecpu_*`); a boot short of CPUs
   is booted once more (not with a disk), and a failure on one says first

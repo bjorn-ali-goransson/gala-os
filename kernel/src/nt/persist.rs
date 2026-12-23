@@ -30,15 +30,16 @@ use super::reglog::{self, RegOp};
 use super::status::NtStatus;
 use super::{file, platform, registry};
 use crate::fs::ramfs::{FsError, NodeId, ROOT, RamFs, Writeback};
-use crate::fs::volume::{Blocks, IoError, Mounted, Volume, VolumeError};
+use crate::fs::volume::{Blocks, Floor, IoError, LogEnd, Mounted, Refusal, Volume, VolumeError};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// C:'s part of the kernel's disk as a `Blocks` device: the whole disk,
 /// or gala's partition of a GPT disk (`volume_range`). Sectors are the
 /// volume's; the disk's are `first` on.
+#[derive(Clone, Copy)]
 pub struct DiskBlocks {
     first: u64,
     sectors: u64,
@@ -328,12 +329,87 @@ pub fn installed() -> bool {
     yes
 }
 
+/// What C:'s sectors are (`volume_range`), which decides whether a volume
+/// may be made there when there is none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// A partition of gala's C: type: the installer made it for C:, which
+    /// the first boot formats (its explicit request).
+    Partition,
+    /// The whole disk (`persist`, no partition table): formatted only when
+    /// blank (`blank`).
+    WholeDisk,
+}
+
+/// Sectors a whole disk must have all zeros in to be formatted: a
+/// protective MBR, a GPT's header and its 128 entries.
+const BLANK_SECTORS: u64 = 34;
+
+/// Whether `blocks` is blank where a partition table or another
+/// system's volume would begin (its first BLANK_SECTORS sectors are
+/// zeros): a whole disk is formatted for C: only then. A disk with
+/// anything there (ext4, LVM, a GPT whose protective MBR was wiped, a raw
+/// data disk) is someone's, and is left alone.
+fn blank(blocks: &mut DiskBlocks) -> bool {
+    let mut s = [0u8; 512];
+    (0..BLANK_SECTORS.min(blocks.sectors))
+        .all(|lba| blocks.read(lba, &mut s).is_ok() && s.iter().all(|&b| b == 0))
+}
+
+/// Why C: is not kept this boot although the disk holds a volume, or data
+/// of someone else's (0: it is kept, or no disk): a `Refusal`'s number,
+/// or NOT_BLANK. The desktop tells the user (`boot_notice`).
+static NOT_KEPT: AtomicU8 = AtomicU8::new(0);
+const NOT_BLANK: u8 = 4;
+/// Whether the desktop has told it.
+static NOTICE_TOLD: AtomicBool = AtomicBool::new(false);
+/// The rollback floor of a volume that was refused (R8 still holds for
+/// it: a newer release's disk keeps an older release off).
+static REFUSED_FLOOR: IrqMutex<Option<Floor>> = IrqMutex::new(None);
+
+/// What the desktop's notice says for each NOT_KEPT reason.
+const NOTICE_TEXT: [&str; 4] = [
+    "Its volume on the disk does not check out. The disk is left as it is; \
+     nothing changed on C: this session is kept.",
+    "Its volume on the disk was made by a newer release of gala. The disk is \
+     left as it is; nothing changed on C: this session is kept.",
+    "The disk is smaller than the volume on it. The disk is left as it is; \
+     nothing changed on C: this session is kept.",
+    "The disk holds data gala did not write, so it was not formatted; nothing \
+     changed on C: this session is kept.",
+];
+
+/// The notice for the desktop, once (`desktop::ensure_live`): its title
+/// and text, when C: is not kept this boot although the disk holds a
+/// volume or another system's data.
+pub fn boot_notice() -> Option<(&'static str, &'static str)> {
+    let why = usize::from(NOT_KEPT.load(Ordering::Acquire));
+    let text = NOTICE_TEXT.get(why.checked_sub(1)?)?;
+    if NOTICE_TOLD.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    Some(("C: is not kept on the disk", text))
+}
+
+/// C: is not kept this boot although the disk holds `why` (a volume this
+/// kernel refuses, or someone else's data): said loudly (an error line,
+/// an event whatever the mask, the desktop's notice) and the disk left as
+/// it is. Nothing is written to it this boot.
+fn not_kept(why: core::fmt::Arguments, reason: u8, event: &str) {
+    error!(
+        "persist: C: is not kept this boot: {why}; the disk is left as it is, and nothing \
+         programs change on C: is written to it (only the installer formats a disk)"
+    );
+    crate::events::emit_always(format_args!(r#""ev":"volume refused","why":"{event}""#));
+    NOT_KEPT.store(reason, Ordering::Release);
+}
+
 /// Where C: is kept (ROADMAP IN step 2), by what the disk holds: on a GPT
 /// disk, its partition of gala's C: type (`gpt::GALA_C_TYPE`; none: C:
 /// is not kept); on a disk with an MBR (or any sector 0 with the boot
 /// signature) and no gala volume, nowhere (a disk gala did not make is
 /// not formatted); otherwise the whole disk, as before partitions. Logged.
-fn volume_range() -> Option<DiskBlocks> {
+fn volume_range() -> Option<(DiskBlocks, Place)> {
     let sectors = platform::disk_sectors(system_disk());
     let read = |lba: u64, buf: &mut [u8]| {
         platform::disk_read(system_disk(), lba, buf).map_err(super::disk::status)
@@ -356,7 +432,7 @@ fn volume_range() -> Option<DiskBlocks> {
                 blocks.first,
                 blocks.sectors
             );
-            Some(blocks)
+            Some((blocks, Place::Partition))
         }
         Ok(None) => {
             let mut s = [0u8; 512];
@@ -380,7 +456,7 @@ fn volume_range() -> Option<DiskBlocks> {
                 }
                 return None;
             }
-            Some(DiskBlocks { first: 0, sectors })
+            Some((DiskBlocks { first: 0, sectors }, Place::WholeDisk))
         }
         Err(e) => {
             warn!("persist: the disk's partition table cannot be read ({e:?}); C: is not kept");
@@ -397,15 +473,75 @@ pub fn mount() {
         warn!("persist: no disk; C: is not kept");
         return;
     }
-    let Some(blocks) = volume_range() else { return };
+    let Some((mut blocks, place)) = volume_range() else { return };
     let base = blocks.first;
     let (volume, mounted) = match Volume::mount(blocks) {
         Ok(v) => v,
+        // No volume: made only where asked for (the installer's partition)
+        // or on a blank disk.
+        Err(VolumeError::NotAVolume) => {
+            let why = match place {
+                Place::Partition => "gala's C: partition, which the installer made, held none",
+                Place::WholeDisk if blank(&mut blocks) => "a blank disk",
+                Place::WholeDisk => {
+                    not_kept(
+                        format_args!(
+                            "the disk holds no gala volume and is not blank (its first \
+                             {BLANK_SECTORS} sectors hold data: another system's)"
+                        ),
+                        NOT_BLANK,
+                        "not blank",
+                    );
+                    return;
+                }
+            };
+            match Volume::format(blocks) {
+                Ok(v) => {
+                    info!("persist: formatted the disk ({why})");
+                    (v, Mounted::Formatted)
+                }
+                Err(e) => {
+                    warn!("persist: cannot format the disk ({e:?}); C: is not kept");
+                    return;
+                }
+            }
+        }
+        Err(VolumeError::Refused(why)) => {
+            // Its rollback floor still holds (R8): a newer release's disk
+            // keeps an older release off it.
+            *REFUSED_FLOOR.lock() = Some(Volume::floor_on(&mut blocks));
+            let (reason, event) = match why {
+                Refusal::Damaged => (1, "damaged"),
+                Refusal::Newer(_) => (2, "newer"),
+                Refusal::Shrunk { .. } => (3, "shrunk"),
+            };
+            not_kept(format_args!("the disk's gala volume is refused: {why}"), reason, event);
+            return;
+        }
         Err(e) => {
             warn!("persist: cannot mount the disk ({e:?}); C: is not kept");
             return;
         }
     };
+    let found = volume.found();
+    if let Some(why) = found.recovered {
+        warn!(
+            "persist: C:'s superblock did not check out ({why}): mounted from its copy, \
+             which was written back to sector 0"
+        );
+    } else if found.copy_rewritten {
+        info!("persist: C:'s superblock copied to its second place (it was missing or older)");
+    }
+    if found.repair_failed {
+        warn!("persist: the superblock's repair was not written (again with the next superblock)");
+    }
+    if let Some(now) = found.grown {
+        info!(
+            "persist: the disk has {now} sectors, more than the {} C:'s volume was made on: \
+             the volume keeps its size, the rest is not used",
+            volume.sectors()
+        );
+    }
     // The crash record a panic of the previous boot left (version 2
     // volumes); `crashtest` panics on purpose when there is none.
     let had_record =
@@ -415,7 +551,7 @@ pub fn mount() {
     }
     let (mut applied, mut skipped) = (0usize, 0usize);
     match mounted {
-        Mounted::Formatted => info!("persist: formatted the disk"),
+        Mounted::Formatted => {}
         Mounted::Log(ops) => {
             let began = platform::monotonic_ns();
             // A record that changes part of a boot file's page the boot
@@ -454,6 +590,15 @@ pub fn mount() {
                 volume.used() / 1024,
                 volume.area_bytes() / 1024
             );
+            if let LogEnd::Damaged { at } = volume.log_end() {
+                // Where and why the replay stopped: what follows is not
+                // replayed, and the next sync writes over it.
+                warn!(
+                    "persist: the change log ends at byte {at} of its area at a record that does \
+                     not check out (a torn last write, damage, or a newer format's record); \
+                     nothing after it is replayed"
+                );
+            }
         }
     }
     if let Some((first, count)) = volume.data_area() {
@@ -516,9 +661,10 @@ pub fn position() -> Option<crate::handover::record::Volume> {
     Some(crate::handover::record::Volume { sectors: v.sectors(), generation, area, tail: v.used() })
 }
 
-/// The rollback floor kept on the mounted volume (R8), if one is mounted.
+/// The rollback floor kept on the mounted volume (R8), if one is mounted,
+/// or on a volume that was refused (its floor still holds).
 pub fn floor() -> Option<crate::fs::volume::Floor> {
-    VOLUME.lock().as_ref().map(|v| v.floor())
+    VOLUME.lock().as_ref().map(|v| v.floor()).or_else(|| *REFUSED_FLOOR.lock())
 }
 
 /// Raises the mounted volume's rollback floor (R8): the floor kept, or
@@ -604,13 +750,30 @@ fn mount_registry() {
         b.truncate(n);
         Ok(b)
     });
-    let ops = match bytes.map(|b| reglog::decode_all(&b)) {
-        Ok(Ok(ops)) => ops,
+    let (ops, used, len) = match bytes.map(|b| (reglog::decode_all(&b), b.len())) {
+        Ok((Ok((ops, used)), len)) => (ops, used, len),
         _ => {
             warn!("persist: cannot read the registry's log; registry changes are not kept");
             return;
         }
     };
+    if used < len {
+        // A record that does not check out (a torn last write, damage):
+        // the file is cut back to the records before it, or every later
+        // change would be appended behind it and never replayed.
+        let cut = file::with_pages(|fs| {
+            let id = reglog_node(fs, false)?.ok_or(FsError::NotFound)?;
+            fs.set_size(id, used as u64, platform::system_time())
+        });
+        warn!(
+            "persist: the registry's log ends at byte {used} of {len} at a record that does not \
+             check out; {}",
+            match cut {
+                Ok(_) => "the rest is cut off",
+                Err(_) => "the rest cannot be cut off (later changes may not be replayed)",
+            }
+        );
+    }
     let began = platform::monotonic_ns();
     let result = registry::with(|r| {
         let mut skipped = 0;
@@ -916,6 +1079,9 @@ fn sync(cause: Cause) {
         };
         if result.is_ok() {
             info!("persist: compacted the log ({} KiB)", volume.used() / 1024);
+        }
+        if volume.copy_failed() {
+            warn!("persist: the superblock's copy was not written (again with the next one)");
         }
     }
     let written = result.is_ok();

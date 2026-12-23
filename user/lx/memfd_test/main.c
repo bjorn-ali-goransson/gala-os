@@ -3,7 +3,8 @@
  * read, write, lseek, ftruncate and fstat; mmap(MAP_SHARED) whose pages
  * every mapping shares (two mappings in one process, a forked child's
  * old and new mappings), MAP_PRIVATE copies, a mapping at an offset, one
- * grown with mremap after the file grew, a mapping outliving its fd;
+ * grown with mremap after the file grew, a mapping outliving its fd, one
+ * reaching past the end while the file is grown and cut back under it;
  * MFD_CLOEXEC and MFD_ALLOW_SEALING; the seals (fcntl F_ADD_SEALS and
  * F_GET_SEALS: F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE, F_SEAL_SEAL) and
  * what each refuses; MFD_NOEXEC_SEAL (F_SEAL_EXEC); fallocate (allocate,
@@ -232,6 +233,27 @@ int main(void)
 	a = (char *)grown;
 	say_same("grown map shows the fourth page", a + 3 * PAGE, "fourth page");
 	say_same("grown map kept the first", a, "hello, memfd");
+
+	/* A shared mapping reaching past the file's end, the file grown under
+	 * it and written through it, then cut back while still mapped
+	 * (ftruncate(2) is allowed on a mapped file; mmap(2): the pages past
+	 * the new end are no longer the file's), then grown again: its new
+	 * page reads as zeros. What the mapping shows past the end is not
+	 * printed (Linux raises SIGBUS there). */
+	i64 t = sys2(SYS_memfd_create, "cut", 0);
+	sys2(SYS_ftruncate, t, PAGE);
+	i64 tm = map(2 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, t, 0);
+	say_bool("mmap 8192 of a 4096-byte memfd", is_map(tm));
+	say_ret("ftruncate 8192 under the mapping", sys2(SYS_ftruncate, t, 2 * PAGE));
+	lx_memcpy((char *)tm + PAGE, "second page", 11);
+	say_pread("pread sees the store past the old end", t, PAGE, "second page");
+	say_ret("ftruncate 4096 under the mapping", sys2(SYS_ftruncate, t, PAGE));
+	say_ret("ftruncate 8192 again", sys2(SYS_ftruncate, t, 2 * PAGE));
+	char z[8];
+	i64 zr = sys4(SYS_pread64, t, z, sizeof z, PAGE);
+	say_bool("the page grown again is zeros", zr == 8 && lx_memeq(z, "\0\0\0\0\0\0\0", 8));
+	say_ret("munmap", sys2(SYS_munmap, tm, 2 * PAGE));
+	sys1(SYS_close, t);
 
 	/* Seals. */
 	int pfd[2];

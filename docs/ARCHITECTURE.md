@@ -213,7 +213,8 @@ NT layer's start, the tick seen running, PCI through the ECAM, the disk
 and network drivers set up on their devices, the manifest verified),
 `arm_net_echo` (the kernel's echo server: frames both ways through the
 card), `arm_persist` (C: kept on the disk: formatted by a first boot,
-read back by the second), `arm_clock` (the counter's rate made wrong by
+read back by the second), `arm_persist_newer` (a newer layout's volume
+refused and left as it is), `arm_clock` (the counter's rate made wrong by
 `calwrong`, caught by the RTC check against the PL031, taken again),
 `arm_sched` (`schedtest`: kernel threads
 switched, woken, joined), `arm_fault_ud` and `arm_fault_pagefault` (the
@@ -5043,8 +5044,20 @@ address-space teardown never free.
   `addr - hhdm`), and the section's frames are those pages, mapped
   borrowed into views. Views, other sections and NtReadFile/NtWriteFile
   therefore see the same bytes. The section keeps the file object open;
-  ramfs counts mappings and refuses to shrink a file below its mapped
-  size (STATUS_USER_MAPPED_FILE).
+  ramfs counts mappings and refuses to shrink a file below the largest
+  size a section mapped when it was made (STATUS_USER_MAPPED_FILE, as
+  Windows refuses it). A Linux view can reach past that size (mmap(2)
+  maps past the end, and a file grown since shows its new pages), so a
+  shrink that is allowed can cut pages a view maps. **Invariant: a file
+  page a live view may show is never freed**: `RamFs::set_size` moves
+  such cut pages to the node's `cut_pages` (leaks one it has no memory
+  to keep, with the warning `ramfs: page <i> of node <n>, cut off under
+  a view, is leaked`) and `view_ended` frees them once no view shows them. Limit:
+  until then the view keeps showing the old page past the end (Linux
+  raises SIGBUS there), and a page grown again is a new one the old
+  mapping does not show. Test: `lx_memfd` under `framecheck` (a 4096-byte
+  memfd mapped 8192, grown, written past the old end, cut back, grown
+  again: the frame is not freed under the mapping).
 - **Image sections** (SEC_IMAGE on a file handle with FILE_READ_DATA)
   keep an `ImageLayout`: the file laid out at its RVAs, with a
   Windows-style protection per page (writable sections are WRITECOPY).
@@ -5470,6 +5483,27 @@ share-access accounting, delete pending until the last open closes. It is
 the volume device `\Device\HarddiskVolume1`, linked as `\??\C:`; with
 `persist` its changes are kept on the disk ("Disk"). Both personalities
 share it (LX seam 4; the Linux side is `lx::file`, "The lx module"):
+
+- **A directory being deleted accepts no entries**: one whose delete is
+  pending (NT's disposition) or whose name is gone while it is open
+  (Linux's rmdir, a POSIX delete) takes no new file, directory, hard
+  link or rename target (`RamFs::accepts_entries`, checked in `make`,
+  `link`, `rename` and `rename_entry`, so every caller of either
+  personality gets it): STATUS_DELETE_PENDING for NT, as Windows
+  refuses a create in a delete-pending directory, and ENOENT for Linux,
+  as Linux refuses one in a removed directory. So such a directory is
+  empty when it goes, and **no node's parent is ever a freed id** (which
+  the next node made would take, giving orphans, wrong paths and parent
+  cycles). Its last close checks it again: one that is not empty keeps
+  its name, as a failed delete would. A node whose name is gone cannot
+  be renamed back into a directory (STATUS_OBJECT_NAME_NOT_FOUND, as
+  `link` refuses it; Windows' own status is not measured yet). The walks
+  up the parents (`path_of`, `relative_name`, rename's ancestor check)
+  stop with an error after as many steps as there are nodes, so a cycle
+  could never spin under the file system's lock. Tests: `dir_test` (a
+  delete-pending directory refuses a file and a subdirectory), `lx_fs`
+  (mkdirat and openat O_CREAT through the fd of an rmdir'ed directory:
+  ENOENT), host tests in `fs::ramfs`.
 
 - **Case sensitivity per directory**: names compare case-insensitively
   (NTFS collation, ASCII folding so far) unless the directory's
@@ -15195,7 +15229,8 @@ as `\\.\PhysicalDrive<n>` needs.
     `Cancelled`.
   A failure stops at its step (`Failure`: the step, the exit code, the
   error, the words). C: is not written: the first boot from the disk
-  formats it. A machine whose disk has gala's C: partition keeps C:
+  formats it (the partition's type is the request; a partition of that
+  type that already holds a gala volume is mounted, never formatted). A machine whose disk has gala's C: partition keeps C:
   without `persist` on its command line (`persist::installed`, logged),
   as a release's has none.
 - **Into free space** (`install::Mode::FreeSpace`; `gala setup <disk>
@@ -15518,7 +15553,7 @@ carries their data (Write records).
   (or any sector 0 with the boot signature) and no gala volume in sector
   0 keeps no C: either: a disk gala did not make is never formatted, and
   C: is never kept in an MBR partition. Otherwise the whole disk, as
-  before partitions. Each choice is logged (`persist: C: is partition N
+  before partitions, which is formatted only when blank (below). Each choice is logged (`persist: C: is partition N
   of the disk (LBA ..., ... sectors)`). Test: `persist_partition` (an EFI
   system partition before C:'s; the table, the gap and partition 1 stay
   as written). xtask boots BIOS scenarios from the CD first (`-boot
@@ -15543,7 +15578,13 @@ carries their data (Write records).
   has none any more). Each
   record carries the log's generation, its format version and a CRC-32;
   the first record that does not check out, or is of a newer version,
-  ends the log.
+  ends the log. **A record is as long as what it carries**: paths have
+  no bound (RootDirectory-relative opens and Linux's `*at` calls build
+  trees of any depth), so the reader takes a record of any length that
+  fits in the log area, the one bound the writer also has (`append`
+  refuses what does not fit: a compaction). A reader bound below the
+  writer's ends the log at the first long record and loses everything
+  after it.
 - `RamFs` (`fs::ramfs`) records while `recording` is on: each mutator
   (create, write, set_size, set_basic, set_security, set_mode, symlink,
   set_reparse, delete_reparse, link, rename, unlink, and removal when the last handle of a
@@ -15567,13 +15608,63 @@ carries their data (Write records).
   data area from the next 4 KiB boundary up to the crash record). The
   active area holds the log of the superblock's generation from its
   start. Fresh disks get layout 3; layout 1 and 2 disks mount as they
-  are; a kernel from before layout 3 formats a layout 3 disk (as one from
-  before layout 2 did a layout 2 one). `append` writes after the last record (rewriting the
+  are (kernels from before the rule below formatted a disk of a newer
+  layout). A layout 3 volume keeps **a copy of the superblock** in the
+  sector after the second area (the data area starts at the next 4 KiB
+  boundary, and the areas end on an odd sector, so that sector is never
+  data); every superblock is written to sector 0, flushed, then to the
+  copy, so a torn or lost sector 0 is mounted from the copy and written
+  back (`persist: C:'s superblock did not check out (...): mounted from
+  its copy ...`), and a copy that is missing or older than sector 0 is
+  rewritten at the mount (an older copy could name an area since
+  reused). The geometry follows the size the superblock records: **a
+  disk that grew keeps its volume as it was made** (`persist: the disk
+  has N sectors, more than the M C:'s volume was made on ...`); growing
+  the volume is not done yet. `append` writes after the last record (rewriting the
   partial last sector) and flushes. When the area is full, `compact`
   writes a snapshot with the next generation into the other area,
   flushes, and only then switches the superblock. **Invariant: a crash
-  leaves one of the two logs complete.** An empty or foreign disk is
-  formatted when mounted.
+  leaves one of the two logs complete.** Mounting reads the area in
+  whole sectors from a sector boundary, dropping what it used only up
+  to the sector the next record starts in, so the last partial sector
+  (which the next append rewrites) is always in hand whatever offset the
+  log ends at. A log that ends at a record of its generation that does
+  not check out (a torn write, damage, a newer format's record, a
+  length past the area) is reported (`persist: the change log ends at
+  byte N of its area at a record that does not check out ...`); zeros or
+  another generation's bytes are a log's ordinary end. Once the log ends
+  on a sector boundary the next sector is written zeros with it, and
+  `format` zeroes each area's first sector, so a volume made over an
+  older one (whose generation also started at 1) never reads its
+  records.
+- **Invariant: a disk is never formatted except on an explicit
+  request.** `Volume::mount` writes nothing but a superblock repair:
+  a disk with nothing of gala's magic in sector 0 or the copy is
+  `NotAVolume`, and a gala volume it must not mount is `Refused`
+  (damaged with no good copy; a newer layout or format, as after a
+  rollback; a disk now smaller than the volume). `Volume::format` makes
+  a volume, and `persist::mount` calls it only for the installer's
+  request, a partition of gala's C: type that holds no volume (the
+  installer leaves C: for the first boot to format), or for a whole
+  disk (`persist`) whose first 34 sectors are all zeros (`persist:
+  formatted the disk (a blank disk)`): a whole disk holding anything
+  there (another system's volume, a GPT whose protective MBR is gone)
+  is someone's. In every other case the boot goes on with C: in memory
+  only, the disk untouched, and says so loudly: `persist: C: is not
+  kept this boot: <why>; the disk is left as it is ...` (an error
+  line), a `volume refused` event whatever the mask (`"why"`:
+  `damaged`, `newer`, `shrunk`, `not blank`), and a notice on the
+  console's desktop when it comes up (`persist::boot_notice`,
+  `desktop: session N told: C: is not kept on the disk: ...`). A
+  refused volume's rollback floor still holds (`persist::floor`, from
+  `Volume::floor_on`): a newer release's disk keeps an older release
+  off it (R8). No command formats a disk yet: the installer (`gala
+  setup --erase`) remakes one. Tests: `persist_superblock_damaged`,
+  `persist_superblock_newer` (and `arm_persist_newer`) and
+  `persist_not_blank` (refused, each image byte for byte as it was),
+  `persist_superblock_torn` (mounted from the copy, sector 0 written
+  back), `persist_grown` (a 16 MiB volume on a 32 MiB disk keeps 16
+  MiB); host tests in `fs::volume`.
 - `nt::persist`: `mount` (after the boot's files and profiles, before
   programs run) replays the log, turns recording on and starts the lazy
   writer; `file::with_fs` notes pending records. **Durability is
@@ -15824,7 +15915,16 @@ rather than a format of their own.
   SetSecurity, RenameKey (the old full name and the new component);
   keyed by the full name `\REGISTRY\...`, CRC-checked like
   `fs::log`) are appended to `C:\Windows\System32\config\gala.reglog`,
-  which the change log of C: keeps.
+  which the change log of C: keeps. **A record is as long as what it
+  carries**: NtSetValueKey takes values up to 16 MiB (Windows' limit is
+  "available memory", "Registry element size limits"), and the reader
+  takes a record of any length the file holds, so the writer and the
+  reader have one bound. When the file ends at a record that does not
+  check out (a torn write, damage), the mount cuts the file back to the
+  records before it and says so (`persist: the registry's log ends at
+  byte N of M at a record that does not check out; the rest is cut
+  off`): later changes are appended after the last good record, never
+  behind a bad one that would hide them from every later replay.
 - The `Registry` records like the ramfs (boot keys, dirty keys,
   tombstones of deleted boot keys, `apply`, `snapshot`). Volatile keys
   are never recorded, so they are gone after a restart, as on Windows.
@@ -15871,8 +15971,10 @@ rather than a format of their own.
   after `registry.seed` and the boot's `registry` modules. Replayed
   value changes keep the key's last-write time.
 - Tests: `persist_test`'s registry part (HKCU values of three types, a
+  3 MiB value set before the rest, a
   subkey, a deleted value and key, a volatile key, a renamed key with
-  its value and subkey) and host tests of the records, replay and
+  its value and subkey) and host tests (a 3 MiB value and the changes
+  after it; a torn record and a length past the file's end) of the records, replay and
   snapshot (a renamed boot key and a renamed new key).
 
 ## Windows on the screen
@@ -23968,8 +24070,11 @@ The running parts (milestone 1; `lxrun=`):
 - **TODO** (ROADMAP LX, LD): randomization (the stack gap, AT_RANDOM's
   source, the bases); the program and its interpreter mapped as file
   views (shared text, as libraries are) instead of copied; rseq; the
-  shrinking of a mapped file (ramfs refuses it while
-  mapped, as NT's truncation is: EBUSY); `/proc/self/exe` is a node id
+  shrinking of a mapped file below the size it had at mmap (ramfs
+  refuses it, as NT's truncation is: EBUSY), and SIGBUS past a mapped
+  file's end (a shrink above that size is allowed, and the cut pages
+  stay mapped, shown as they were, until the view ends: "Sections");
+  `/proc/self/exe` is a node id
   (`LxProcess::exe`), not a held file, so a program deleted while it
   runs does not read as Linux's `<path> (deleted)`; the signal calls
   and deliveries listed as not yet above; vfork sharing its parent's

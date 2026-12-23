@@ -18,9 +18,24 @@
 //! to a data area of 4 KiB clusters that hold files' pages (`data_area`;
 //! the log's Clusters records say which page is in which cluster). Version
 //! 1 and 2 volumes (no data area: files' contents are in the log) are still
-//! read as they are (ARCHITECTURE invariant 3); a kernel from before
-//! version 3 formats a version 3 disk, as one from before version 2 did a
-//! version 2 one.
+//! read as they are (ARCHITECTURE invariant 3).
+//!
+//! A version 3 volume keeps a copy of the superblock in the sector after
+//! the second area (`copy_sector`; the data area starts at the next 4 KiB
+//! boundary, so that sector is never data). Each superblock is written to
+//! sector 0, flushed, then to the copy: a torn or lost sector 0 is mounted
+//! from the copy and written back. The geometry follows the size the
+//! superblock records, not the device's: a disk that grew keeps its
+//! volume as it was made.
+//!
+//! **Mounting never formats.** A disk with nothing of gala's magic in
+//! sector 0 or the copy is `NotAVolume`, and a gala volume this kernel
+//! must not mount (damaged with no good copy, a newer layout, a disk now
+//! smaller than the volume) is `Refused`: either way nothing is written.
+//! `format` makes a volume, on an explicit request only (`nt::persist`:
+//! the installer's C: partition, or a blank disk). Kernels from before
+//! this rule formatted any disk whose superblock failed a check,
+//! including a version 3 disk under a kernel from before version 3.
 //!
 //! The rollback floor (R8, ARCHITECTURE "Chain of trust" step 6) is a block
 //! of its own at byte 64 of the superblock's sector, with its own magic,
@@ -122,6 +137,63 @@ pub enum VolumeError {
     Full,
     /// Too small to hold a volume.
     TooSmall,
+    /// Neither sector 0 nor the superblock's copy holds a gala volume
+    /// (nothing of gala's magic): a disk to format only when asked
+    /// (`format`).
+    NotAVolume,
+    /// A gala volume this kernel must not mount: nothing was written.
+    Refused(Refusal),
+}
+
+/// Why a gala volume is not mounted (`VolumeError::Refused`). The disk is
+/// left as it is: **a disk is never formatted except on an explicit
+/// request** (`Volume::format`), whatever its superblock says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The superblock has gala's magic but does not check out (its CRC),
+    /// and has no copy that does.
+    Damaged,
+    /// A layout version newer than this kernel's (a newer release made
+    /// the volume; this one would misread it).
+    Newer(u32),
+    /// The disk is smaller than the volume it holds: its areas or data
+    /// would run past the disk's end.
+    Shrunk { recorded: u64, now: u64 },
+}
+
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Refusal::Damaged => {
+                write!(f, "its superblock and the superblock's copy do not check out")
+            }
+            Refusal::Newer(v) => write!(
+                f,
+                "it is of layout version {v}, newer than this kernel's {VERSION} (a newer \
+                 release made it)"
+            ),
+            Refusal::Shrunk { recorded, now } => write!(
+                f,
+                "the disk has {now} sectors, fewer than the {recorded} the volume was made on"
+            ),
+        }
+    }
+}
+
+/// What mounting found besides the log, for the mount's report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Found {
+    /// Sector 0 did not check out (this) and the volume was mounted from
+    /// the superblock's copy, which was written back to sector 0.
+    pub recovered: Option<Refusal>,
+    /// The copy was missing or older and was written again.
+    pub copy_rewritten: bool,
+    /// The disk is larger than the volume (its sectors now): the volume
+    /// keeps the size it was made on, the rest is not used.
+    pub grown: Option<u64>,
+    /// A repair above could not be written (a read-only device, or a
+    /// failed write): the next superblock written repairs both.
+    pub repair_failed: bool,
 }
 
 impl From<NoMemory> for VolumeError {
@@ -132,8 +204,12 @@ impl From<NoMemory> for VolumeError {
 
 pub struct Volume<B: Blocks> {
     dev: B,
-    /// The layout version found or made (1 or 2).
+    /// The layout version found or made (1, 2 or 3).
     version: u32,
+    /// The volume's size in sectors, as its superblock records it: the
+    /// geometry (areas, data area, crash area) follows it, not the
+    /// device's size, so a disk that grew keeps its volume as it was.
+    sectors: u64,
     area: u32,
     generation: u64,
     area_sectors: u64,
@@ -147,23 +223,77 @@ pub struct Volume<B: Blocks> {
     /// (`reserve`) so that appending needs no memory: a sync that writes
     /// what lets memory go must not fail for lack of it.
     scratch: Vec<u8>,
+    /// How the log ended when it was mounted.
+    log_end: LogEnd,
+    /// What mounting found (`found`).
+    found: Found,
+    /// The last superblock written did not reach its copy.
+    copy_failed: bool,
 }
 
 /// Records are written to the disk as soon as this much is encoded (whole
 /// sectors; the rest waits for the next record).
 const STREAM: usize = CHUNK;
 /// What `reserve` keeps for encoding: a flush's worth, plus the largest
-/// record (a Clusters record of 4096 runs, a 64 KiB Write, a long path,
-/// with headers), plus a sector of the last partial one.
-pub const SCRATCH: usize = STREAM + 160 * 1024 + SECTOR;
+/// record of an ordinary path (a Clusters record of 4096 runs or a 64
+/// KiB Write, with a path of 32 K units and headers), plus a sector of
+/// the last partial one and the zeroed sector that may follow the log. A
+/// record of a longer path grows the buffer (fallibly: a sync short of
+/// memory fails and is tried again).
+pub const SCRATCH: usize = STREAM + 160 * 1024 + 2 * SECTOR;
+
+/// How the active area's log ended when it was read (`log_end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogEnd {
+    /// At zeros, or at bytes of another generation (an older log), or
+    /// at the area's end: where a log ends.
+    Clean,
+    /// At a record of this generation that does not check out (a torn
+    /// last write, damage, or a record of a newer format), or whose
+    /// length runs past the area: `at` bytes into the area. What
+    /// follows is not read; the next append overwrites it.
+    Damaged { at: u64 },
+}
 
 /// What mounting found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mounted {
-    /// No volume was there: an empty one was made.
+    /// No volume was there and an empty one was made (`format`, on an
+    /// explicit request).
     Formatted,
     /// The log's records, to replay in order.
     Log(Vec<Op>),
+}
+
+/// The fields of a superblock that checks out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Super {
+    version: u32,
+    area: u32,
+    generation: u64,
+    sectors: u64,
+}
+
+/// What sector `s` holds: a superblock, or why not (None: no gala magic).
+fn parse_super(s: &[u8; SECTOR]) -> Result<Super, Option<Refusal>> {
+    if !s.starts_with(&MAGIC[..7]) {
+        return Err(None);
+    }
+    let found = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
+    if s[7] != MAGIC[7] || found > VERSION {
+        // A newer format (the magic's last byte) or layout.
+        return Err(Some(Refusal::Newer(found.max(u32::from(s[7])))));
+    }
+    let crc = u32::from_le_bytes([s[32], s[33], s[34], s[35]]);
+    if found == 0 || crc != log::crc32(0, &s[..32]) {
+        return Err(Some(Refusal::Damaged));
+    }
+    Ok(Super {
+        version: found,
+        area: u32::from_le_bytes([s[12], s[13], s[14], s[15]]) & 1,
+        generation: u64::from_le_bytes(s[16..24].try_into().unwrap_or([0; 8])),
+        sectors: u64::from_le_bytes(s[24..32].try_into().unwrap_or([0; 8])),
+    })
 }
 
 fn io<T>(r: Result<T, IoError>) -> Result<T, VolumeError> {
@@ -181,51 +311,193 @@ impl<B: Blocks> Volume<B> {
         s[8..12].copy_from_slice(&self.version.to_le_bytes());
         s[12..16].copy_from_slice(&self.area.to_le_bytes());
         s[16..24].copy_from_slice(&self.generation.to_le_bytes());
-        s[24..32].copy_from_slice(&self.dev.sectors().to_le_bytes());
+        s[24..32].copy_from_slice(&self.sectors.to_le_bytes());
         let crc = log::crc32(0, &s[..32]);
         s[32..36].copy_from_slice(&crc.to_le_bytes());
         self.floor.write(&mut s);
         s
     }
 
-    /// Reads the volume on `dev`, or makes an empty one if it holds none.
+    /// Where the superblock's copy is on a layout 3 volume of `sectors`:
+    /// the sector after the second area, which the data area (from the
+    /// next 4 KiB boundary: the areas end on an odd sector) never uses.
+    /// Older layouts have no copy.
+    fn copy_sector(version: u32, sectors: u64) -> Option<u64> {
+        (version >= 3).then(|| 1 + 2 * Self::area_sectors_of(3, sectors))
+    }
+
+    /// The smallest disk a volume can be on.
+    fn too_small(sectors: u64) -> bool {
+        sectors < 1 + 2 * 8 + CRASH_SECTORS
+    }
+
+    /// Mounts the volume on `dev`: its log's records, to replay in order.
+    /// Never writes the disk except to repair one superblock from the
+    /// other: a disk holding no gala volume is `NotAVolume` (formatted
+    /// only by `format`, on an explicit request), and a gala volume this
+    /// kernel cannot mount is `Refused`, untouched. A torn or damaged
+    /// sector 0 is recovered from the copy (layout 3); a disk larger than
+    /// its volume keeps the volume's size.
     pub fn mount(mut dev: B) -> Result<(Self, Mounted), VolumeError> {
-        let sectors = dev.sectors();
-        if sectors < 1 + 2 * 8 + CRASH_SECTORS {
+        let now = dev.sectors();
+        if Self::too_small(now) {
             return Err(VolumeError::TooSmall);
         }
         let mut s = [0u8; SECTOR];
         io(dev.read(0, &mut s))?;
-        let crc = u32::from_le_bytes([s[32], s[33], s[34], s[35]]);
-        let found = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
-        let valid = &s[0..8] == MAGIC
-            && (1..=VERSION).contains(&found)
-            && crc == log::crc32(0, &s[..32])
-            && u64::from_le_bytes(s[24..32].try_into().unwrap_or([0; 8])) == sectors;
-        let version = if valid { found } else { VERSION };
-        let area_sectors = Self::area_sectors_of(version, sectors);
+        let mut found = Found::default();
+        let (sb, sector) = match parse_super(&s) {
+            Ok(sb) => (sb, s),
+            // A newer volume is never read through an older copy.
+            Err(Some(newer @ Refusal::Newer(_))) => {
+                return Err(VolumeError::Refused(newer));
+            }
+            Err(why) => {
+                // The copy where a volume of this disk's size keeps it.
+                let mut c = [0u8; SECTOR];
+                let at = Self::copy_sector(VERSION, now).filter(|&at| at < now);
+                let copy = match at {
+                    Some(at) => {
+                        io(dev.read(at, &mut c))?;
+                        parse_super(&c).ok().filter(|sb| {
+                            Self::copy_sector(sb.version, sb.sectors) == Some(at)
+                                && sb.sectors <= now
+                        })
+                    }
+                    None => None,
+                };
+                match copy {
+                    Some(sb) => {
+                        // Repaired where the disk takes writes (a
+                        // read-only reader mounts all the same).
+                        found.repair_failed = dev.write(0, &c).and_then(|()| dev.flush()).is_err();
+                        found.recovered = Some(why.unwrap_or(Refusal::Damaged));
+                        (sb, c)
+                    }
+                    None => {
+                        return Err(match why {
+                            Some(why) => VolumeError::Refused(why),
+                            None => VolumeError::NotAVolume,
+                        });
+                    }
+                }
+            }
+        };
+        if sb.sectors > now || Self::too_small(sb.sectors) {
+            return Err(VolumeError::Refused(Refusal::Shrunk { recorded: sb.sectors, now }));
+        }
+        if sb.sectors < now {
+            found.grown = Some(now);
+        }
         let mut v = Volume {
             dev,
-            version,
+            version: sb.version,
+            sectors: sb.sectors,
+            area: sb.area,
+            generation: sb.generation,
+            area_sectors: Self::area_sectors_of(sb.version, sb.sectors),
+            tail: 0,
+            last: [0; SECTOR],
+            floor: Floor::read(&sector),
+            scratch: Vec::new(),
+            log_end: LogEnd::Clean,
+            found,
+            copy_failed: false,
+        };
+        // The copy says what sector 0 says, or a torn write of sector 0
+        // later could fall back on an older state whose area has since
+        // been reused.
+        if let Some(at) = Self::copy_sector(v.version, v.sectors) {
+            let mut c = [0u8; SECTOR];
+            io(v.dev.read(at, &mut c))?;
+            if c != sector {
+                let written = v.dev.write(at, &sector).and_then(|()| v.dev.flush());
+                v.found.copy_rewritten = written.is_ok();
+                v.found.repair_failed |= written.is_err();
+            }
+        }
+        let ops = v.read_log()?;
+        Ok((v, Mounted::Log(ops)))
+    }
+
+    /// Makes an empty volume (layout 3) on `dev`, whatever it holds: only
+    /// on an explicit request (a disk the installer partitioned for
+    /// gala's C:, a blank disk: `nt::persist`; `cargo xtask` laying out a
+    /// test image). The first sector of each area is zeroed, so nothing a
+    /// disk held before reads as a record.
+    pub fn format(mut dev: B) -> Result<Self, VolumeError> {
+        let sectors = dev.sectors();
+        if Self::too_small(sectors) {
+            return Err(VolumeError::TooSmall);
+        }
+        let area_sectors = Self::area_sectors_of(VERSION, sectors);
+        io(dev.write(1, &[0; SECTOR]))?;
+        io(dev.write(1 + area_sectors, &[0; SECTOR]))?;
+        let mut v = Volume {
+            dev,
+            version: VERSION,
+            sectors,
             area: 0,
             generation: 1,
             area_sectors,
             tail: 0,
             last: [0; SECTOR],
-            floor: if valid { Floor::read(&s) } else { Floor::default() },
+            floor: Floor::default(),
             scratch: Vec::new(),
+            log_end: LogEnd::Clean,
+            found: Found::default(),
+            copy_failed: false,
         };
-        if !valid {
-            // A fresh volume: an empty log of generation 1 in area 0.
-            let sb = v.superblock();
-            io(v.dev.write(0, &sb))?;
-            io(v.dev.flush())?;
-            return Ok((v, Mounted::Formatted));
+        v.write_superblock()?;
+        Ok(v)
+    }
+
+    /// Writes the superblock (with the floor) to sector 0, flushes, then
+    /// to its copy (layout 3), and flushes: a write of sector 0 cut short
+    /// leaves the copy as it was, which describes a complete log (the
+    /// area a compaction left is not reused before the next superblock).
+    /// An error is sector 0's; a copy the disk failed to take is noted
+    /// (`copy_failed`) and written again with the next superblock, or by
+    /// the next mount.
+    fn write_superblock(&mut self) -> Result<(), VolumeError> {
+        let sb = self.superblock();
+        io(self.dev.write(0, &sb))?;
+        io(self.dev.flush())?;
+        if let Some(at) = Self::copy_sector(self.version, self.sectors) {
+            let copied = io(self.dev.write(at, &sb)).and_then(|()| io(self.dev.flush()));
+            self.copy_failed = copied.is_err();
         }
-        v.area = u32::from_le_bytes([s[12], s[13], s[14], s[15]]) & 1;
-        v.generation = u64::from_le_bytes(s[16..24].try_into().unwrap_or([0; 8]));
-        let ops = v.read_log()?;
-        Ok((v, Mounted::Log(ops)))
+        Ok(())
+    }
+
+    /// Whether the last superblock written did not reach its copy.
+    pub fn copy_failed(&self) -> bool {
+        self.copy_failed
+    }
+
+    /// What mounting found besides the log.
+    pub fn found(&self) -> Found {
+        self.found
+    }
+
+    /// The rollback floor on `dev` (R8), read without mounting: from
+    /// sector 0, or the superblock's copy where a volume of this size
+    /// keeps it; the default (0) with neither. For a volume `mount`
+    /// refuses, whose floor still holds (a newer release's disk).
+    pub fn floor_on(dev: &mut B) -> Floor {
+        let mut s = [0u8; SECTOR];
+        let mut floor = Floor::default();
+        if dev.read(0, &mut s).is_ok() {
+            floor = Floor::read(&s);
+        }
+        if floor == Floor::default()
+            && let Some(at) =
+                Self::copy_sector(VERSION, dev.sectors()).filter(|&at| at < dev.sectors())
+            && dev.read(at, &mut s).is_ok()
+        {
+            floor = Floor::read(&s);
+        }
+        floor
     }
 
     /// Each area's sectors in layout `version` on a disk of `sectors`.
@@ -248,40 +520,59 @@ impl<B: Blocks> Volume<B> {
             return None;
         }
         let first = (1 + 2 * self.area_sectors).next_multiple_of(CLUSTER_SECTORS);
-        let end = self.dev.sectors() - CRASH_SECTORS;
+        let end = self.sectors - CRASH_SECTORS;
         let clusters = end.saturating_sub(first) / CLUSTER_SECTORS;
         (clusters > 0).then(|| (first, u32::try_from(clusters).unwrap_or(u32::MAX)))
     }
 
     /// The crash record's sectors (first, count): version 2 volumes only.
     pub fn crash_area(&self) -> Option<(u64, u64)> {
-        (self.version >= 2).then(|| (self.dev.sectors() - CRASH_SECTORS, CRASH_SECTORS))
+        (self.version >= 2).then(|| (self.sectors - CRASH_SECTORS, CRASH_SECTORS))
     }
 
-    /// Reads the active area's records, leaving `tail` after the last.
+    /// Reads the active area's records, leaving `tail` after the last and
+    /// `log_end` saying how the log ended. The area is read in whole
+    /// sectors from `base`, which stays a sector boundary: what has been
+    /// used is dropped only up to the sector the next record starts in,
+    /// so the tail's partial sector is always in `buf` at the end.
     fn read_log(&mut self) -> Result<Vec<Op>, VolumeError> {
         let area_bytes = self.area_sectors * SECTOR as u64;
         let start = self.area_start(self.area);
         let mut ops = Vec::new();
-        // Bytes of the area from `base` on.
+        // Whole sectors of the area from `base` on; the next record at
+        // `at` in it.
         let mut buf: Vec<u8> = Vec::new();
         let mut base = 0u64;
         let mut at = 0usize;
-        loop {
+        self.log_end = loop {
             match log::decode(&buf[at..], self.generation) {
                 Decoded::Record(op, n) => {
                     ops.try_push(op).map_err(|_| VolumeError::NoMemory)?;
                     at += n;
                 }
                 Decoded::Need(n) => {
-                    let have = base + buf.len() as u64;
-                    if have >= area_bytes {
-                        break;
+                    let pos = base + at as u64;
+                    if pos >= area_bytes {
+                        break LogEnd::Clean;
                     }
-                    // Drop what was used, then read more whole sectors.
-                    buf.drain(..at);
-                    base += at as u64;
-                    at = 0;
+                    if pos + n as u64 > area_bytes {
+                        // Not even a header fits (the area's last bytes,
+                        // zeros), or a record runs past the area's end:
+                        // no record that append wrote can.
+                        let head = &buf[at..];
+                        break if n == log::HEADER && head.iter().all(|&b| b == 0) {
+                            LogEnd::Clean
+                        } else {
+                            LogEnd::Damaged { at: pos }
+                        };
+                    }
+                    // Drop what was used, up to the sector `pos` is in,
+                    // then read more whole sectors.
+                    let keep = (pos - pos % SECTOR as u64 - base) as usize;
+                    buf.drain(..keep);
+                    base += keep as u64;
+                    at -= keep;
+                    let have = base + buf.len() as u64;
                     let want = (n.max(CHUNK) as u64).min(area_bytes - have) as usize;
                     let want = want.next_multiple_of(SECTOR);
                     let old = buf.len();
@@ -290,17 +581,21 @@ impl<B: Blocks> Volume<B> {
                     let sector = start + have / SECTOR as u64;
                     io(self.dev.read(sector, &mut buf[old..]))?;
                 }
-                Decoded::End => break,
+                Decoded::End => {
+                    let pos = base + at as u64;
+                    break if log::of_generation(&buf[at..], self.generation) {
+                        LogEnd::Damaged { at: pos }
+                    } else {
+                        LogEnd::Clean
+                    };
+                }
                 Decoded::NoMemory => return Err(VolumeError::NoMemory),
             }
-        }
+        };
         self.tail = base + at as u64;
         let partial = (self.tail % SECTOR as u64) as usize;
-        let sector_at = at - partial;
         self.last = [0; SECTOR];
-        if partial > 0 {
-            self.last[..partial].copy_from_slice(&buf[sector_at..at]);
-        }
+        self.last[..partial].copy_from_slice(&buf[at - partial..at]);
         Ok(ops)
     }
 
@@ -374,7 +669,15 @@ impl<B: Blocks> Volume<B> {
             }
         }
         let end = buf.len();
-        let padded = end.next_multiple_of(SECTOR);
+        let mut padded = end.next_multiple_of(SECTOR);
+        // The bytes after the last record must not read as a record of
+        // this generation (a volume formatted over an older one of the
+        // same generation, or a compaction's area): the zeros after it
+        // in its sector end the log, and when it ends on a sector
+        // boundary so does a zeroed next sector.
+        if padded == end && self.tail + added < self.area_sectors * SECTOR as u64 {
+            padded += SECTOR;
+        }
         buf.try_reserve(padded - end).map_err(|_| VolumeError::NoMemory)?;
         buf.resize(padded, 0);
         if padded > 0 {
@@ -417,25 +720,15 @@ impl<B: Blocks> Volume<B> {
         let streamed = self.stream(new_area, &mut buf, snapshot, generation);
         buf.clear();
         self.scratch = buf;
-        let written = streamed.and_then(|()| {
-            // The sector after the log must not look like a record of the
-            // new generation; the zeros after the last record (in its
-            // sector) end it, and so does a zeroed next sector.
-            if self.tail.is_multiple_of(SECTOR as u64) && self.tail < area_bytes {
-                let sector = self.area_start(new_area) + self.tail / SECTOR as u64;
-                io(self.dev.write(sector, &[0; SECTOR]))?;
-            }
-            io(self.dev.flush())
-        });
+        // (`stream` ends the new log with zeros.)
+        let written = streamed.and_then(|()| io(self.dev.flush()));
         if let Err(e) = written {
             (self.area, self.tail, self.last) = (old_area, old_tail, old_last);
             return Err(e);
         }
         self.area = new_area;
         self.generation = generation;
-        let sb = self.superblock();
-        io(self.dev.write(0, &sb))?;
-        io(self.dev.flush())
+        self.write_superblock()
     }
 
     /// The rollback floor kept on the volume.
@@ -455,13 +748,16 @@ impl<B: Blocks> Volume<B> {
         }
         let old = self.floor;
         self.floor = new;
-        let sb = self.superblock();
-        let written = io(self.dev.write(0, &sb)).and_then(|()| io(self.dev.flush()));
-        if let Err(e) = written {
+        if let Err(e) = self.write_superblock() {
             self.floor = old;
             return Err(e);
         }
         Ok(new)
+    }
+
+    /// How the log ended when the volume was mounted.
+    pub fn log_end(&self) -> LogEnd {
+        self.log_end
     }
 
     pub fn area_bytes(&self) -> u64 {
@@ -478,8 +774,9 @@ impl<B: Blocks> Volume<B> {
         (self.area, self.generation)
     }
 
+    /// The volume's size (its superblock's; the disk may be larger).
     pub fn sectors(&self) -> u64 {
-        self.dev.sectors()
+        self.sectors
     }
 
     pub fn into_device(self) -> B {
@@ -526,6 +823,11 @@ mod tests {
         MemDisk { data: vec![0; sectors * SECTOR], writes_left: None }
     }
 
+    /// A volume formatted on a blank disk of `sectors`.
+    fn fresh(sectors: usize) -> (Volume<MemDisk>, Mounted) {
+        (Volume::format(disk(sectors)).unwrap(), Mounted::Formatted)
+    }
+
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
     }
@@ -544,7 +846,7 @@ mod tests {
     fn appends_stream_through_the_reserved_buffer_without_growing_it() {
         // Records past the stream size, in several appends: all read back,
         // and the reserved buffer never had to grow (no memory needed).
-        let (mut v, _) = Volume::mount(disk(4000)).unwrap();
+        let (mut v, _) = fresh(4000);
         v.reserve().unwrap();
         let cap = v.scratch.capacity();
         let mut all = Vec::new();
@@ -563,9 +865,111 @@ mod tests {
         assert_eq!(m, Mounted::Log(all));
     }
 
+    /// The area offset of the byte at `at` of the volume's active area
+    /// (the disk's bytes), for tests that damage a record.
+    fn area_byte(v: &Volume<MemDisk>, at: u64) -> usize {
+        (v.area_start(v.area) * SECTOR as u64 + at) as usize
+    }
+
+    #[test]
+    fn a_log_ending_just_before_a_read_boundary_mounts() {
+        // A record whose end is 8 bytes before the first 64 KiB read
+        // boundary: less than a header is left, so the reader drops what
+        // it used and reads on, finding the end of the log there. The
+        // tail is then in the middle of a sector the reader no longer
+        // holds from its start.
+        let (mut v, _) = fresh(4000);
+        // 52 bytes of header and fields, then the data: 65528 in all.
+        let first = write_op(1, CHUNK - 8 - 52);
+        v.append(core::slice::from_ref(&first)).unwrap();
+        assert_eq!(v.used(), CHUNK as u64 - 8);
+        let (mut v, m) = remount(v);
+        assert_eq!(m, Mounted::Log(vec![first.clone()]));
+        assert_eq!(v.used(), CHUNK as u64 - 8);
+        // Appending after it continues the log (the partial sector kept).
+        v.append(&[write_op(2, 100)]).unwrap();
+        let (_, m) = remount(v);
+        assert_eq!(m, Mounted::Log(vec![first, write_op(2, 100)]));
+    }
+
+    #[test]
+    fn a_record_torn_across_a_read_boundary_ends_the_log_there() {
+        // The second record starts before 64 KiB and ends after it; its
+        // bytes past the boundary never reached the disk (a power cut).
+        let (mut v, _) = fresh(4000);
+        let first = write_op(1, 60_000);
+        v.append(core::slice::from_ref(&first)).unwrap();
+        let tail = v.used();
+        v.append(&[write_op(2, 20_000)]).unwrap();
+        let at = area_byte(&v, CHUNK as u64);
+        let mut d = v.into_device();
+        d.data[at..at + 10_000].fill(0);
+        let (mut v, m) = Volume::mount(d).unwrap();
+        assert_eq!(m, Mounted::Log(vec![first.clone()]));
+        assert_eq!(v.used(), tail);
+        assert_eq!(v.log_end(), LogEnd::Damaged { at: tail });
+        // The next append takes the torn record's place.
+        v.append(&[write_op(3, 10)]).unwrap();
+        let (v, m) = remount(v);
+        assert_eq!(m, Mounted::Log(vec![first, write_op(3, 10)]));
+        assert_eq!(v.log_end(), LogEnd::Clean);
+    }
+
+    #[test]
+    fn a_damaged_header_whose_length_runs_past_the_area_ends_the_log() {
+        let (mut v, _) = fresh(4000);
+        let first = write_op(1, 100);
+        v.append(core::slice::from_ref(&first)).unwrap();
+        let tail = v.used();
+        v.append(&[write_op(2, 100)]).unwrap();
+        // The second record's length now reaches past the area's end.
+        let at = area_byte(&v, tail) + 4;
+        let mut d = v.into_device();
+        d.data[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let (v, m) = Volume::mount(d).unwrap();
+        assert_eq!(m, Mounted::Log(vec![first]));
+        assert_eq!(v.used(), tail);
+        assert_eq!(v.log_end(), LogEnd::Damaged { at: tail });
+    }
+
+    #[test]
+    fn records_larger_than_a_read_are_read_back_and_so_is_what_follows() {
+        // A path of 70,000 units (as deep trees reached by relative opens
+        // make): its Create and Rename records are over 128 KiB, a Write
+        // with 64 KiB of data too. All of them and the records after them
+        // come back.
+        let deep: Vec<u16> = core::iter::once(u16::from(b'\\'))
+            .chain((0..70_000).map(|i| u16::from(b'a' + (i % 26) as u8)))
+            .collect();
+        let mut other = deep.clone();
+        other.push(u16::from(b'2'));
+        let ops = vec![
+            Op::Create {
+                path: deep.clone(),
+                directory: false,
+                attributes: 0x20,
+                created: 1,
+                written: 2,
+                mode: None,
+                case_sensitive: false,
+            },
+            Op::Write { path: deep.clone(), offset: 0, data: vec![7; 64 * 1024], written: 3 },
+            Op::Rename { from: deep, to: other },
+            write_op(5, 10),
+        ];
+        let (mut v, _) = fresh(20_000); // areas of 1 MiB
+        v.reserve().unwrap();
+        v.append(&ops).unwrap();
+        v.append(&[write_op(6, 10)]).unwrap();
+        let (_, m) = remount(v);
+        let mut all = ops;
+        all.push(write_op(6, 10));
+        assert_eq!(m, Mounted::Log(all));
+    }
+
     #[test]
     fn a_fresh_disk_is_formatted_and_records_survive_remounts() {
-        let (mut v, m) = Volume::mount(disk(200)).unwrap();
+        let (mut v, m) = fresh(200);
         assert_eq!(m, Mounted::Formatted);
         v.append(&[write_op(1, 10)]).unwrap();
         v.append(&[write_op(2, 700), write_op(3, 5)]).unwrap();
@@ -580,8 +984,119 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_without_a_volume_is_not_formatted_by_mounting() {
+        // Blank, or someone else's bytes: NotAVolume, nothing written.
+        for fill in [0u8, 0x5a] {
+            let mut d = disk(200);
+            d.data.fill(fill);
+            d.writes_left = Some(0);
+            assert_eq!(Volume::mount(d).err(), Some(VolumeError::NotAVolume));
+        }
+    }
+
+    /// A volume with a log of two records, and its disk's bytes.
+    fn made(sectors: usize) -> (MemDisk, Vec<Op>) {
+        let (mut v, _) = fresh(sectors);
+        let ops = vec![write_op(1, 10), write_op(2, 700)];
+        v.append(&ops).unwrap();
+        (v.into_device(), ops)
+    }
+
+    /// Mounting `d` is refused with `why`, and nothing is written: the
+    /// disk takes no write (one would fail the mount with Io instead).
+    fn refused(mut d: MemDisk, why: Refusal) {
+        d.writes_left = Some(0);
+        assert_eq!(Volume::mount(d).err(), Some(VolumeError::Refused(why)));
+    }
+
+    #[test]
+    fn a_torn_superblock_is_recovered_from_its_copy() {
+        let (mut d, ops) = made(200);
+        let good = d.data[..SECTOR].to_vec();
+        // Torn (the CRC fails), then lost altogether (zeros).
+        for damage in [|s: &mut [u8]| s[20] ^= 0xff, |s: &mut [u8]| s.fill(0)] {
+            damage(&mut d.data[..SECTOR]);
+            let (v, m) = Volume::mount(d).unwrap();
+            assert_eq!(m, Mounted::Log(ops.clone()));
+            assert!(v.found().recovered.is_some());
+            d = v.into_device();
+            assert_eq!(d.data[..SECTOR], good[..]);
+        }
+        // Both copies damaged: refused, untouched.
+        d.data[20] ^= 0xff;
+        let at = 1 + 2 * Volume::<MemDisk>::area_sectors_of(3, 200) as usize;
+        d.data[at * SECTOR + 20] ^= 0xff;
+        refused(d, Refusal::Damaged);
+    }
+
+    #[test]
+    fn a_newer_volume_is_refused_untouched_and_its_floor_still_read() {
+        let (d, _) = made(200);
+        let mut v = Volume::mount(d).unwrap().0;
+        v.raise_floor(Floor { floor: 7, highest: 9 }).unwrap();
+        let mut d = v.into_device();
+        // Layout version 4, as a later kernel might write it.
+        d.data[8..12].copy_from_slice(&4u32.to_le_bytes());
+        let crc = log::crc32(0, &d.data[..32]);
+        d.data[32..36].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(Volume::floor_on(&mut d), Floor { floor: 7, highest: 9 });
+        refused(d, Refusal::Newer(4));
+    }
+
+    #[test]
+    fn a_grown_disk_keeps_its_volume_and_a_shrunk_one_is_refused() {
+        let (d, ops) = made(200);
+        let mut data = d.data.clone();
+        data.resize(400 * SECTOR, 0);
+        let (mut v, m) = Volume::mount(MemDisk { data, writes_left: None }).unwrap();
+        assert_eq!(m, Mounted::Log(ops.clone()));
+        assert_eq!(v.found().grown, Some(400));
+        assert_eq!(v.sectors(), 200);
+        assert_eq!(v.data_area(), Volume::format(disk(200)).unwrap().data_area());
+        assert_eq!(v.crash_area(), Some((200 - CRASH_SECTORS, CRASH_SECTORS)));
+        // Its superblock goes on recording the size it was made on.
+        v.compact(&[write_op(3, 10)]).unwrap();
+        let (v, m) = remount(v);
+        assert_eq!(m, Mounted::Log(vec![write_op(3, 10)]));
+        assert_eq!(v.sectors(), 200);
+        let mut d = v.into_device();
+        d.data.truncate(150 * SECTOR);
+        refused(d, Refusal::Shrunk { recorded: 200, now: 150 });
+    }
+
+    #[test]
+    fn a_volume_from_before_the_copy_gets_one() {
+        let (mut d, ops) = made(200);
+        let at = 1 + 2 * Volume::<MemDisk>::area_sectors_of(3, 200) as usize;
+        d.data[at * SECTOR..(at + 1) * SECTOR].fill(0);
+        let (v, m) = Volume::mount(d).unwrap();
+        assert_eq!(m, Mounted::Log(ops));
+        assert!(v.found().copy_rewritten);
+        let d = v.into_device();
+        assert_eq!(d.data[at * SECTOR..(at + 1) * SECTOR], d.data[..SECTOR]);
+    }
+
+    #[test]
+    fn a_volume_formatted_over_an_older_one_reads_none_of_its_records() {
+        // Records of 512 bytes: the new log's tail is on a sector boundary
+        // where the old log (also generation 1) has its second record.
+        let (mut v, _) = fresh(200);
+        v.append(&[write_op(1, 460), write_op(2, 460)]).unwrap();
+        let mut v = Volume::format(v.into_device()).unwrap();
+        v.append(&[write_op(3, 460)]).unwrap();
+        let (_, m) = remount(v);
+        assert_eq!(m, Mounted::Log(vec![write_op(3, 460)]));
+        // An empty new log too.
+        let (mut v, _) = fresh(200);
+        v.append(&[write_op(1, 460)]).unwrap();
+        let v = Volume::format(v.into_device()).unwrap();
+        let (_, m) = remount(v);
+        assert_eq!(m, Mounted::Log(vec![]));
+    }
+
+    #[test]
     fn a_full_area_is_compacted_into_the_other() {
-        let (mut v, _) = Volume::mount(disk(97)).unwrap(); // areas of 20 sectors
+        let (mut v, _) = fresh(97); // areas of 20 sectors
         let mut appended = 0;
         let full = loop {
             match v.append(&[write_op(appended, 1000)]) {
@@ -604,7 +1119,7 @@ mod tests {
 
     #[test]
     fn a_crash_loses_at_most_the_write_in_progress() {
-        let (mut v, _) = Volume::mount(disk(200)).unwrap();
+        let (mut v, _) = fresh(200);
         v.append(&[write_op(1, 600)]).unwrap();
         // The next append's write never reaches the disk.
         let mut d = v.into_device();
@@ -615,7 +1130,7 @@ mod tests {
         assert_eq!(m, Mounted::Log(vec![write_op(1, 600)]));
 
         // A compaction cut short leaves the old log in force.
-        let (mut v, _) = Volume::mount(disk(200)).unwrap();
+        let (mut v, _) = fresh(200);
         v.append(&[write_op(1, 10)]).unwrap();
         let mut d = v.into_device();
         d.writes_left = Some(1); // the snapshot, not the superblock
@@ -627,7 +1142,7 @@ mod tests {
 
     #[test]
     fn a_too_large_snapshot_is_refused() {
-        let (mut v, _) = Volume::mount(disk(97)).unwrap();
+        let (mut v, _) = fresh(97);
         assert_eq!(v.compact(&[write_op(1, 30_000)]), Err(VolumeError::Full));
         let (_, m) = remount(v);
         assert_eq!(m, Mounted::Log(vec![]));
@@ -636,7 +1151,7 @@ mod tests {
     #[test]
     fn new_volumes_keep_a_crash_area_and_version_1_volumes_still_mount() {
         // A new volume: the last CRASH_SECTORS sectors kept.
-        let (mut v, _) = Volume::mount(disk(200)).unwrap();
+        let (mut v, _) = fresh(200);
         assert_eq!(v.crash_area(), Some((200 - CRASH_SECTORS, CRASH_SECTORS)));
         v.append(&[write_op(1, 10)]).unwrap();
         let (v, m) = remount(v);
@@ -655,6 +1170,10 @@ mod tests {
             last: [0; SECTOR],
             floor: Floor::default(),
             scratch: Vec::new(),
+            log_end: LogEnd::Clean,
+            sectors: 200,
+            found: Found::default(),
+            copy_failed: false,
         };
         let sb = old.superblock();
         old.dev.write(0, &sb).unwrap();
@@ -668,7 +1187,7 @@ mod tests {
     #[test]
     fn new_volumes_have_a_data_area_after_small_log_areas() {
         // A small disk: areas of a quarter each, the rest is data.
-        let (v, _) = Volume::mount(disk(97)).unwrap();
+        let (v, _) = fresh(97);
         assert_eq!(v.area_bytes(), 20 * SECTOR as u64);
         // Data from sector 48 (41 rounded up to 8) to the crash area.
         assert_eq!(v.data_area(), Some((48, (97 - 16 - 48) / 8)));
@@ -682,7 +1201,7 @@ mod tests {
 
     #[test]
     fn the_rollback_floor_is_kept_and_only_raised() {
-        let (mut v, _) = Volume::mount(disk(97)).unwrap();
+        let (mut v, _) = fresh(97);
         assert_eq!(v.floor(), Floor::default());
         let two = Floor { floor: 2, highest: 2 };
         assert_eq!(v.raise_floor(two).unwrap(), two);

@@ -133,10 +133,17 @@ impl PageTable {
         Ok(())
     }
 
-    /// Keeps the first `keep` pages: the others leave memory, and their
-    /// clusters are added to `freed` (one that does not fit stays used
-    /// until the next mount, as before).
-    pub fn truncate(&mut self, keep: usize, freed: &mut Vec<u32>) {
+    /// Keeps the first `keep` pages: the others leave memory (each one in
+    /// memory is handed to `cut`, which decides whether it may be freed
+    /// yet: a view may still map it), and their clusters are added to
+    /// `freed` (one that does not fit stays used until the next mount, as
+    /// before).
+    pub fn truncate(
+        &mut self,
+        keep: usize,
+        freed: &mut Vec<u32>,
+        mut cut: impl FnMut(usize, Box<Page>),
+    ) {
         if keep >= self.len {
             return;
         }
@@ -144,9 +151,10 @@ impl PageTable {
             let (c, k) = (i / CHUNK, i % CHUNK);
             let chunk = &mut self.chunks[c];
             if let Some(pages) = chunk.pages.as_mut()
-                && pages[k].take().is_some()
+                && let Some(page) = pages[k].take()
             {
                 chunk.resident -= 1;
+                cut(i, page);
             }
             set_bit(&mut chunk.dirty, k, false);
             set_bit(&mut chunk.stored, k, false);
@@ -475,7 +483,9 @@ mod tests {
         t.insert(3, page(3)).unwrap();
         t.set_slot(1500, Slot { dirty: true, ..t.slot(1500) }).unwrap();
         let mut freed = Vec::new();
-        t.truncate(1000, &mut freed);
+        let mut cut = Vec::new();
+        t.truncate(1000, &mut freed, |i, _| cut.push(i));
+        assert_eq!(cut, [1999]);
         assert_eq!(t.len(), 1000);
         assert_eq!(freed, (1000..2000).collect::<Vec<u32>>());
         assert!(t.get(1999).is_none() && t.get(3).is_some());

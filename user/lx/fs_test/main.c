@@ -1,6 +1,7 @@
 /* fs_test: files and directories as the raw system calls give them:
  * open/openat and their flags, getdents64, the stat family and statx,
- * rename/renameat2, unlink of an open file, mkdir/rmdir, symlinks, and
+ * rename/renameat2, unlink of an open file, mkdir/rmdir (a removed
+ * directory open by fd takes no new entry: ENOENT), symlinks, and
  * the errors (ENOENT, EEXIST, ENOTDIR, EISDIR, ENOTEMPTY, EBADF, ELOOP).
  *
  * Works in a directory it makes (`w`, in lx-expect's fresh run directory;
@@ -582,6 +583,15 @@ int main(void)
 	list_dir("getdents64(d) now", "d");
 	sys1(SYS_close, dfd);
 	list_dir("getdents64(.)", ".");
+
+	say_text("-- a removed directory takes no entries");
+	sys2(SYS_mkdir, "gone", 0700);
+	i64 gfd = open_("gone", O_RDONLY | O_DIRECTORY, 0);
+	say_ret("rmdir(gone) while open", sys1(SYS_rmdir, "gone"));
+	say_ret("mkdirat(gone's fd, x)", sys3(SYS_mkdirat, gfd, "x", 0700));
+	say_ret("openat(gone's fd, f, O_CREAT)", sys4(SYS_openat, gfd, "f", O_RDWR | O_CREAT, 0600));
+	sys1(SYS_close, gfd);
+	stat_path("stat(gone)", "gone");
 
 	layouts();
 	say_text("fs_test: ok");
