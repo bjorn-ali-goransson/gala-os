@@ -21,7 +21,9 @@
 //! timeBeginPeriod/timeEndPeriod/timeGetTime; ntdll's
 //! RtlGetNtVersionNumbers (10.0, build 26100 with the high bits); advapi32
 //! RegOpenKeyExW/A of a key that does not exist, RegCloseKey of a
-//! predefined key; GetComputerNameW/ExW; ncrypt's NCryptFreeObject of a
+//! predefined key; GetComputerNameW/ExW (too small a buffer:
+//! ERROR_BUFFER_OVERFLOW and ERROR_MORE_DATA, each with the size needed);
+//! FormatMessageW of a 6000-character format; ncrypt's NCryptFreeObject of a
 //! null handle, the software key storage provider (opened, no such key,
 //! freed); initialization files (`profile.rs`); what Inno Setup's IDE
 //! imports: FileTimeToDosDateTime and FindStringOrdinal (`ide.rs`). Prints
@@ -516,6 +518,13 @@ fn heaps(c: &mut Checks) -> Result<(), u32> {
         c.ok(GetComputerNameExW(5, dns.as_mut_ptr(), &mut small) == 0, 0)?;
         c.eq(GetLastError().into(), 234)?; // ERROR_MORE_DATA
         c.eq(small.into(), u64::from(n_dns) + 1)?;
+        // GetComputerNameW's own error for too small a buffer:
+        // ERROR_BUFFER_OVERFLOW, with the size needed (its NUL included).
+        let mut small = 1u32;
+        SetLastError(0);
+        c.ok(GetComputerNameW(netbios.as_mut_ptr(), &mut small) == 0, 0)?;
+        c.eq(GetLastError().into(), 111)?;
+        c.eq(small.into(), u64::from(n_bios) + 1)?;
 
         // ncrypt: no object behind a null handle (NTE_INVALID_HANDLE).
         c.eq(NCryptFreeObject(0) as u32 as u64, 0x8009_0026)?;
@@ -800,6 +809,52 @@ fn run() -> Result<(), u32> {
             core::ptr::null_mut(),
         );
         c.ok(expect(b"%1 has %2!d! items (%3!x!)%%%n", &buf[..n as usize]), n.into())?;
+        // A format of 6000 characters (the limit is the 64K-byte output
+        // buffer), its insert at the end: all of it, into an allocated
+        // buffer and into the caller's.
+        const LONG: usize = 6000;
+        let heap = GetProcessHeap();
+        let fmt = HeapAlloc(heap, 0, 2 * (LONG + 1)).cast::<u16>();
+        let into = HeapAlloc(heap, 0, 2 * 8192).cast::<u16>();
+        c.ok(!fmt.is_null() && !into.is_null(), 0)?;
+        for i in 0..LONG - 2 {
+            *fmt.add(i) = u16::from(b'a' + (i % 26) as u8);
+        }
+        *fmt.add(LONG - 2) = u16::from(b'%');
+        *fmt.add(LONG - 1) = u16::from(b'1');
+        *fmt.add(LONG) = 0;
+        let end = wide("end");
+        let args: [usize; 1] = [end.as_ptr() as usize];
+        let whole = |got: *const u16, n: u32| {
+            let got = core::slice::from_raw_parts(got, n as usize + 1);
+            n as usize == LONG + 1
+                && got[..LONG - 2] == *core::slice::from_raw_parts(fmt, LONG - 2)
+                && expect(b"end\0", &got[LONG - 2..])
+        };
+        let mut p: *mut u16 = core::ptr::null_mut();
+        let n = FormatMessageW(
+            0x400 | 0x2000 | 0x100, // FROM_STRING, ARGUMENT_ARRAY, ALLOCATE_BUFFER
+            fmt.cast(),
+            0,
+            0,
+            (&mut p as *mut *mut u16).cast(),
+            0,
+            args.as_ptr() as *mut c_void,
+        );
+        c.ok(!p.is_null() && whole(p, n), n.into())?;
+        LocalFree(p.cast());
+        let n = FormatMessageW(
+            0x400 | 0x2000,
+            fmt.cast(),
+            0,
+            0,
+            into,
+            8192,
+            args.as_ptr() as *mut c_void,
+        );
+        c.ok(whole(into, n), n.into())?;
+        HeapFree(heap, 0, fmt.cast());
+        HeapFree(heap, 0, into.cast());
     }
     heaps(&mut c)?;
     global::global_memory(&mut c)?;

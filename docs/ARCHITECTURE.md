@@ -8197,7 +8197,21 @@ ntdll imports.
   blocks, ANSI or UTF-16 entries), then the system's messages if
   FROM_SYSTEM is also given; inserts (%1..%99 with printf-style formats,
   %n %r %t %b %0 %%), IGNORE_INSERTS, argument arrays or va_lists,
-  ALLOCATE_BUFFER (LocalAlloc).
+  ALLOCATE_BUFFER (LocalAlloc). The source is read whole and the
+  message built on the process heap; the only limit is the documented
+  64K-byte output buffer (32767 UTF-16 units, 65535 ANSI bytes), past
+  which the call fails with ERROR_INSUFFICIENT_BUFFER
+  (`kernel32_misc_test`: a 6000-character format).
+- **Environment in ANSI**: GetEnvironmentVariableA measures and converts
+  the value under the environment's lock, SetEnvironmentVariableA
+  converts into a heap block of the value's size: no length limit but
+  the environment's (`kernel32_env_test`: a 6000-character value).
+  GetModuleFileNameA's truncation test is whether the UTF-8 form fitted,
+  never a UTF-8 byte count against a UTF-16 one (a cut never splits a
+  character, so fewer than nSize - 1 bytes may be written; it still
+  returns nSize with ERROR_INSUFFICIENT_BUFFER). GetComputerNameW/A
+  answer too small a buffer with ERROR_BUFFER_OVERFLOW, the Ex forms
+  with ERROR_MORE_DATA, each with the size needed.
 - **Consoles** (`console.rs`, `pty.rs`): "Consoles".
 - **Initialization files** (`profile.rs`; `kernel32_misc_test`):
   Get/WritePrivateProfileStringW and the win.ini forms read the whole

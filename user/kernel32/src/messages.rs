@@ -108,24 +108,66 @@ const MESSAGES: &[(u32, &str)] = &[
 const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x200;
 const FORMAT_MESSAGE_ARGUMENT_ARRAY: u32 = 0x2000;
 
-/// The longest message formatted.
-const MAX_MESSAGE: usize = 4096;
+/// The longest message formatted, in characters without the NUL: the
+/// output buffer "cannot be larger than 64K bytes" (FormatMessage's
+/// documentation), so 32767 UTF-16 units or 65535 ANSI bytes.
+fn max_message(wide: bool) -> usize {
+    if wide { 32767 } else { 65535 }
+}
 
-/// A message being built (UTF-16).
+/// A block of UTF-16 units on the process heap, freed when dropped.
+struct Units {
+    p: *mut u16,
+    cap: usize,
+}
+
+impl Units {
+    /// Room for `cap` units, or ERROR_NOT_ENOUGH_MEMORY.
+    fn new(cap: usize) -> Result<Self, u32> {
+        let bytes = cap.max(1) * size_of::<u16>();
+        let p = super::heap::HeapAlloc(super::heap::GetProcessHeap(), 0, bytes).cast::<u16>();
+        if p.is_null() { Err(ERROR_NOT_ENOUGH_MEMORY) } else { Ok(Self { p, cap }) }
+    }
+
+    fn slice(&self, len: usize) -> &[u16] {
+        // SAFETY: our block; callers pass a length they filled (<= cap).
+        unsafe { core::slice::from_raw_parts(self.p, len.min(self.cap)) }
+    }
+}
+
+impl Drop for Units {
+    fn drop(&mut self) {
+        super::heap::HeapFree(super::heap::GetProcessHeap(), 0, self.p.cast());
+    }
+}
+
+/// A message being built (UTF-16), up to `max_message` units.
 struct Out {
-    text: [u16; MAX_MESSAGE],
+    text: Units,
     len: usize,
 }
 
 impl Out {
+    fn new(wide: bool) -> Result<Self, u32> {
+        Ok(Self { text: Units::new(max_message(wide))?, len: 0 })
+    }
+
     fn push(&mut self, c: u16) -> Result<(), u32> {
-        *self.text.get_mut(self.len).ok_or(ERROR_INSUFFICIENT_BUFFER)? = c;
+        if self.len == self.text.cap {
+            return Err(ERROR_INSUFFICIENT_BUFFER);
+        }
+        // SAFETY: within the block's `cap` units.
+        unsafe { *self.text.p.add(self.len) = c };
         self.len += 1;
         Ok(())
     }
 
     fn push_str(&mut self, s: &str) -> Result<(), u32> {
         s.encode_utf16().try_for_each(|c| self.push(c))
+    }
+
+    fn text(&self) -> &[u16] {
+        self.text.slice(self.len)
     }
 }
 
@@ -176,42 +218,43 @@ fn source(
     }
 }
 
-/// The source's code units (UTF-16; ANSI is ASCII/UTF-8 bytes).
-fn source_units(src: &Source, out: &mut [u16; MAX_MESSAGE]) -> usize {
-    let mut n = 0;
+/// The source's length in code units (UTF-16; ANSI is ASCII/UTF-8
+/// bytes, one unit each), all of it.
+fn source_len(src: &Source) -> usize {
     match *src {
-        Source::System(text) => {
-            for c in text.encode_utf16() {
-                out[n] = c;
-                n += 1;
-            }
-        }
-        Source::Table(bytes, true) => {
-            for pair in bytes.chunks_exact(2).take(MAX_MESSAGE) {
-                out[n] = u16::from_le_bytes([pair[0], pair[1]]);
-                n += 1;
-            }
-        }
-        Source::Table(bytes, false) => {
-            for &b in bytes.iter().take(MAX_MESSAGE) {
-                out[n] = b.into();
-                n += 1;
-            }
-        }
+        Source::System(text) => text.encode_utf16().count(),
+        Source::Table(bytes, true) => bytes.len() / 2,
+        Source::Table(bytes, false) => bytes.len(),
+        Source::Wide(p) => wide_len(p),
         // SAFETY: the caller's NUL-terminated string.
-        Source::Wide(p) => unsafe {
-            while n < MAX_MESSAGE && *p.add(n) != 0 {
-                out[n] = *p.add(n);
-                n += 1;
-            }
-        },
+        Source::Ansi(p) => unsafe { strlen(p) },
+    }
+}
+
+/// The source's code units, `out` holding `source_len` of them.
+fn source_units(src: &Source, out: &mut Units) -> usize {
+    let mut n = 0;
+    let mut put = |c: u16| {
+        if n < out.cap {
+            // SAFETY: within the block's `cap` units.
+            unsafe { *out.p.add(n) = c };
+            n += 1;
+        }
+    };
+    match *src {
+        Source::System(text) => text.encode_utf16().for_each(put),
+        Source::Table(bytes, true) => {
+            bytes.chunks_exact(2).for_each(|pair| put(u16::from_le_bytes([pair[0], pair[1]])))
+        }
+        Source::Table(bytes, false) => bytes.iter().for_each(|&b| put(b.into())),
+        // SAFETY: the caller's NUL-terminated string, `source_len` long.
+        Source::Wide(p) => {
+            unsafe { core::slice::from_raw_parts(p, wide_len(p)) }.iter().for_each(|&c| put(c))
+        }
         // SAFETY: as above.
-        Source::Ansi(p) => unsafe {
-            while n < MAX_MESSAGE && *p.add(n) != 0 {
-                out[n] = u16::from(*p.add(n));
-                n += 1;
-            }
-        },
+        Source::Ansi(p) => {
+            unsafe { core::slice::from_raw_parts(p, strlen(p)) }.iter().for_each(|&b| put(b.into()))
+        }
     }
     n
 }
@@ -340,9 +383,9 @@ fn format(
 ) -> Result<(), u32> {
     let source = source(flags, src, id, language, wide)?;
     let system = matches!(source, Source::System(_));
-    let mut units = [0u16; MAX_MESSAGE];
-    let n = source_units(&source, &mut units);
-    let units = &units[..n];
+    let mut buffer = Units::new(source_len(&source))?;
+    let n = source_units(&source, &mut buffer);
+    let units = buffer.slice(n);
     let one_line = flags & FORMAT_MESSAGE_MAX_WIDTH_MASK == FORMAT_MESSAGE_MAX_WIDTH_MASK;
     if flags & FORMAT_MESSAGE_IGNORE_INSERTS != 0 {
         units.iter().try_for_each(|&c| out.push(c))?;
@@ -446,9 +489,12 @@ pub extern "system" fn FormatMessageW(
     if buffer.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, 0);
     }
-    let mut out = Out { text: [0; MAX_MESSAGE], len: 0 };
+    let mut out = match Out::new(true) {
+        Ok(out) => out,
+        Err(e) => return fail_with(e, 0),
+    };
     match format(flags, src, message, language, args, true, &mut out) {
-        Ok(()) => deliver(flags, &out.text[..out.len], buffer.cast(), size, true),
+        Ok(()) => deliver(flags, out.text(), buffer.cast(), size, true),
         Err(e) => fail_with(e, 0),
     }
 }
@@ -468,9 +514,12 @@ pub extern "system" fn FormatMessageA(
     if buffer.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, 0);
     }
-    let mut out = Out { text: [0; MAX_MESSAGE], len: 0 };
+    let mut out = match Out::new(false) {
+        Ok(out) => out,
+        Err(e) => return fail_with(e, 0),
+    };
     match format(flags, src, message, language, args, false, &mut out) {
-        Ok(()) => deliver(flags, &out.text[..out.len], buffer.cast(), size, false),
+        Ok(()) => deliver(flags, out.text(), buffer.cast(), size, false),
         Err(e) => fail_with(e, 0),
     }
 }

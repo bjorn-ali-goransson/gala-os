@@ -223,8 +223,10 @@ fn computer_name(kind: u32, out: &mut [u8; 16]) -> Option<usize> {
 }
 
 /// Copies the name into the caller's buffer of `*size` characters: the
-/// length without the NUL, or ERROR_MORE_DATA with `*size` the size needed.
-fn put_name<T: From<u8> + Copy>(name: &[u8], buf: *mut T, size: *mut u32) -> Bool {
+/// length without the NUL, or `too_small` with `*size` the size needed
+/// (GetComputerNameEx's ERROR_MORE_DATA, GetComputerName's
+/// ERROR_BUFFER_OVERFLOW, as each is documented).
+fn put_name<T: From<u8> + Copy>(name: &[u8], buf: *mut T, size: *mut u32, too_small: u32) -> Bool {
     if size.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
@@ -232,7 +234,7 @@ fn put_name<T: From<u8> + Copy>(name: &[u8], buf: *mut T, size: *mut u32) -> Boo
     unsafe {
         if buf.is_null() || (*size as usize) <= name.len() {
             *size = name.len() as u32 + 1;
-            return fail_with(ERROR_MORE_DATA, FALSE);
+            return fail_with(too_small, FALSE);
         }
         for (i, &c) in name.iter().enumerate() {
             *buf.add(i) = T::from(c);
@@ -249,7 +251,7 @@ pub extern "system" fn GetComputerNameExW(kind: u32, buf: *mut u16, size: *mut u
     let Some(n) = computer_name(kind, &mut name) else {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     };
-    put_name(&name[..n], buf, size)
+    put_name(&name[..n], buf, size, ERROR_MORE_DATA)
 }
 
 #[unsafe(no_mangle)]
@@ -258,18 +260,29 @@ pub extern "system" fn GetComputerNameExA(kind: u32, buf: *mut u8, size: *mut u3
     let Some(n) = computer_name(kind, &mut name) else {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     };
-    put_name(&name[..n], buf, size)
+    put_name(&name[..n], buf, size, ERROR_MORE_DATA)
 }
 
-/// GetComputerNameW / A: the NetBIOS name.
+/// ERROR_BUFFER_OVERFLOW: GetComputerName's answer to too small a buffer.
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
+
+/// GetComputerNameW / A: the NetBIOS name (ComputerNameNetBIOS).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> Bool {
-    GetComputerNameExW(0, buf, size)
+    let mut name = [0u8; 16];
+    let Some(n) = computer_name(0, &mut name) else {
+        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    };
+    put_name(&name[..n], buf, size, ERROR_BUFFER_OVERFLOW)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetComputerNameA(buf: *mut u8, size: *mut u32) -> Bool {
-    GetComputerNameExA(0, buf, size)
+    let mut name = [0u8; 16];
+    let Some(n) = computer_name(0, &mut name) else {
+        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    };
+    put_name(&name[..n], buf, size, ERROR_BUFFER_OVERFLOW)
 }
 
 #[cfg_attr(
