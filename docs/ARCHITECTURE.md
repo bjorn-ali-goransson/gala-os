@@ -14021,7 +14021,14 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   layout where the descriptor gives none), absolute where X and Y are
   (no Relative flag: a tablet, QEMU's `usb-tablet`, whose positions,
   scaled from their logical extents to 0..=65535, put the pointer
-  where they say: `hid::Event::Absolute`). Logged per port (`usb: port
+  where they say: `hid::Event::Absolute`). A report descriptor is
+  device input and is bounded as it is walked (`hid::walk`): a report
+  longer than 65536 bits (Report Size times Report Count past what a
+  field's u16 bit offset addresses, `MAX_REPORT_BITS`) refuses the
+  descriptor (`ParseError::TooLarge`) before any field of it is walked,
+  logged `usb: port N: report descriptor not understood (TooLarge)`,
+  and the interface is not used (a boot mouse falls back to the boot
+  protocol). Logged per port (`usb: port
   N: device connected, speed S`, `usb: port N: device V:P on slot S`,
   `usb: port N: read as a keyboard|mouse|tablet|touch screen|...` at
   boot, `usb: <kind> on port N`, or why not). A device that
