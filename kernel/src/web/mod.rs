@@ -41,6 +41,7 @@ pub mod jit;
 pub mod js;
 mod line;
 pub mod memory;
+mod packages;
 pub mod threads;
 
 use alloc::string::String;
@@ -85,6 +86,17 @@ impl crate::nt::platform::Network for Web {
     }
     fn http_close(id: usize) {
         http::close(id)
+    }
+    /// The packages the page's manifest offers (`packages=`).
+    fn package_offered(name: &str) -> bool {
+        packages::offered(name)
+    }
+    fn package_ask(
+        name: &'static str,
+        session: u32,
+        program: &'static crate::nt::desktop::Program,
+    ) -> Result<(), i32> {
+        packages::ask(name, session, program)
     }
 }
 
@@ -448,6 +460,11 @@ pub fn boot() -> ! {
     bridge::start();
     // The page's files (the programs and their DLLs), as boot modules.
     bundle::load();
+    // `packages=nginx`: the packages the page's manifest offers, which
+    // the start menu has tiles for (packages.rs).
+    if let Some(names) = cmdline.value("packages") {
+        packages::offer(names);
+    }
     // The Linux view's user database, as the kernel's boot publishes it
     // (lx::identity): /etc/passwd, /etc/group, the boot user's profile.
     if let Err(e) = crate::lx::identity::publish() {

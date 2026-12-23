@@ -13,7 +13,11 @@
   and wheel are brought to it through SESSION_INPUT's path. Its service
   worker (bridge-sw.js) carries localhost/<port>/ under this page to
   gala's own servers (the bridge): "Open gala's web server" shows once
-  something in gala serves port 80 (`wasm-serve --nginx`).
+  something in gala serves port 80. The page's packages (manifest.json's
+  `packages`, which wasm-serve serves beside the page) are tiles of gala's
+  start menu: Nginx's "Web server (Nginx)", fetched only when chosen,
+  checked against the manifest's SHA-256, installed, then started by the
+  tile (package.mjs).
 -->
 <style>
   :root { color-scheme: light dark; --bg: #f3f3f3; --fg: #1b1b1b; --muted: #666; --line: #d0d0d0; }
@@ -84,7 +88,11 @@ const bytes = await fetchBytes('./gala_wasm.wasm');
 // --run=`'s), if served: run= in the command line runs them.
 const served = await fetch('./bundle.bin');
 const bundle = served.ok ? new Uint8Array(await served.arrayBuffer()) : null;
+// The manifest, for the packages the page offers (none without one).
+const listed = await fetch('./manifest.json');
+const manifest = listed.ok ? await listed.json() : null;
 const page = mount({
+  manifest,
   canvas,
   bytes,
   bundle,

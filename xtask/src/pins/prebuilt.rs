@@ -394,6 +394,45 @@ pub const PREBUILT: &[Prebuilt] = &[
         members: &["5f09fb446adf81d005f0aad9dc47eca19ac3b74c.tar.gz"],
         excludes: &[],
     },
+    // Nginx's release source (BSD-2-Clause), the archive user/nginx/build.sh
+    // builds user/bin/nginx.exe from (its VERSION and SHA256), not
+    // unpacked: `cargo xtask wasm-page` takes its LICENSE out of it for
+    // the page's notice, beside the package that carries nginx.exe.
+    Prebuilt {
+        name: "nginx-source",
+        url: "https://nginx.org/download/nginx-1.30.6.tar.gz",
+        checksum: "3cf46f5ed7504d460125866b7bea99fb357f31d887e2e63b35503310e9b8b6c8",
+        members: &["nginx-1.30.6.tar.gz"],
+        excludes: &[],
+    },
+    // The license texts of the libraries user/nginx/build.sh builds into
+    // nginx.exe (its ZLIB, PCRE2 and OPENSSL): zlib, PCRE2 (BSD-3-Clause)
+    // and OpenSSL (Apache-2.0) require their texts to go with the binary,
+    // and `cargo xtask wasm-page` publishes them beside the nginx package.
+    // Each is the file at the release's tag, byte for byte the one in the
+    // release archive build.sh checks (compared when pinned), so the page
+    // build need not fetch 58 MB of sources for 15 KB of text.
+    Prebuilt {
+        name: "nginx-zlib-license",
+        url: "https://raw.githubusercontent.com/madler/zlib/v1.3.2/LICENSE",
+        checksum: "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+        members: &["LICENSE"],
+        excludes: &[],
+    },
+    Prebuilt {
+        name: "nginx-pcre2-license",
+        url: "https://raw.githubusercontent.com/PCRE2Project/pcre2/pcre2-10.49/LICENCE.md",
+        checksum: "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811",
+        members: &["LICENCE.md"],
+        excludes: &[],
+    },
+    Prebuilt {
+        name: "nginx-openssl-license",
+        url: "https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.9/LICENSE.txt",
+        checksum: "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
+        members: &["LICENSE.txt"],
+        excludes: &[],
+    },
     Prebuilt {
         name: "busybox-linux",
         url: "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox",

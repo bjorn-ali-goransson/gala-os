@@ -45,6 +45,9 @@ type Loader = {
     // opens it in a tab, or null (a page bundle older than the bridge
     // never calls it).
     onServing?: (url: string | null) => void;
+    // The manifest, whose packages gala's start menu offers as tiles
+    // (the page fetches one when its tile is chosen).
+    manifest?: Manifest;
   }): {
     gala: { whenBlock(): Promise<void> };
     press(code: string): Promise<void>;
@@ -60,6 +63,8 @@ type Manifest = {
   commit: string;
   bytes: number;
   files: { name: string; bytes: number; sha256: string }[];
+  // The extra packages (absent from a bundle older than them).
+  packages?: { name: string; title: string; file: string; bytes: number; sha256: string }[];
 };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -264,6 +269,7 @@ async function start() {
         link.hidden = !url;
         if (url) link.href = url;
       },
+      manifest,
     });
     netProxy.value = session(HTTP_PROXY) ?? "";
     netForm.onsubmit = (e) => {

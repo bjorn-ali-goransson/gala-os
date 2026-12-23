@@ -145,18 +145,39 @@ const CURSOR: [&[u8; 12]; 19] = [
 ];
 
 /// A start menu entry: one of gala's own programs, or a catalog entry
-/// (`package`) installed on a click (ROADMAP SM).
+/// (`package`) installed on a click (ROADMAP SM). An entry is what a
+/// Windows start menu shortcut is: a target (the first of `paths` that
+/// exists) and its Arguments, started with the command line `"<target>"
+/// <arguments>` as Explorer starts a shortcut's target
+/// (`nt::action::start_from_menu`), in the target's own directory (what
+/// a shortcut Explorer makes for a program has as its "Start in").
 pub struct Program {
     pub name: &'static str,
     /// Where its program is, in order: Win32 paths whose `%NAME%`s are
     /// the boot user's environment variables
     /// (`process::expand_environment`). The first that exists is started.
     pub paths: &'static [&'static str],
+    /// The shortcut's Arguments: what follows the quoted target on the
+    /// program's command line ("" for none).
+    pub arguments: &'static str,
     /// The icon's gradient.
     pub colors: (u32, u32),
-    /// The winget package that installs it (`gala install <id>`); None
-    /// for gala's own programs, listed only when present.
-    pub package: Option<&'static str>,
+    /// What installs it when it is not there; None for gala's own
+    /// programs, listed only when present.
+    pub package: Option<Package>,
+}
+
+/// Where a catalog entry's program comes from (`Program::package`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Package {
+    /// The winget package that installs it (`gala install <id>`): listed
+    /// installed or not.
+    Winget(&'static str),
+    /// A package the browser page offers (docs/GALA_WEB.md "Packages"),
+    /// which the page fetches, checks and installs when the tile asks
+    /// (`platform::package_ask`): listed only where the page offers it
+    /// (`platform::package_offered`), so on no other machine.
+    Page(&'static str),
 }
 
 /// The start menu's programs, in the order it shows them: gala's own
@@ -173,6 +194,7 @@ pub const PROGRAMS: &[Program] = &[
     Program {
         name: "Command Prompt",
         paths: &["%SystemRoot%\\System32\\cmd.exe", "C:\\gala\\cmd.exe"],
+        arguments: "",
         colors: (0x00_4a_4a_4a, 0x00_1e_1e_1e),
         package: None,
     },
@@ -180,7 +202,20 @@ pub const PROGRAMS: &[Program] = &[
     Program {
         name: "Hello window",
         paths: &["C:\\gui_test.exe", "C:\\gala\\gui_test.exe"],
+        arguments: "",
         colors: (0x00_5b_9b_ff, 0x00_2f_5f_d8),
+        package: None,
+    },
+    // gala's test of a shortcut's Arguments (args_test, which checks
+    // that its command line splits into its path, `alpha` and `beta
+    // gamma`), when the image has it: scenario `start_menu_args` puts it
+    // in C:\gala\args, where no other image has it (every QEMU image has
+    // the test programs in C:\gala: their start menus stay as they were).
+    Program {
+        name: ARGUMENTS_TEST,
+        paths: &["C:\\gala\\args\\args_test.exe"],
+        arguments: "alpha \"beta gamma\"",
+        colors: (0x00_7a_8a_9a, 0x00_4a_5a_6a),
         package: None,
     },
     // gala's wsl.exe (user/wsl) as the "Linux" tile (gala's UI says
@@ -189,6 +224,7 @@ pub const PROGRAMS: &[Program] = &[
     Program {
         name: "Linux",
         paths: &["%SystemRoot%\\System32\\wsl.exe"],
+        arguments: "",
         colors: (0x00_f0_a0_30, 0x00_c0_60_10),
         package: None,
     },
@@ -198,6 +234,7 @@ pub const PROGRAMS: &[Program] = &[
     Program {
         name: TASK_MANAGER,
         paths: &["%SystemRoot%\\System32\\Taskmgr.exe"],
+        arguments: "",
         colors: (0x00_3b_9a_e1, 0x00_17_5c_b0),
         package: None,
     },
@@ -207,8 +244,21 @@ pub const PROGRAMS: &[Program] = &[
     Program {
         name: FILE_EXPLORER,
         paths: &["%SystemRoot%\\explorer.exe"],
+        arguments: "",
         colors: (0x00_f8_c8_4a, 0x00_e0_9b_1a),
         package: None,
+    },
+    // The browser page's Nginx (docs/GALA_WEB.md "Packages"), where the
+    // page offers its package: fetched on the tile's first click, then
+    // started as a shortcut to it would be, with the page's
+    // configuration (nginx-web.conf: its page on port 80, which the
+    // bridge opens in a tab of the visitor's browser).
+    Program {
+        name: WEB_SERVER,
+        paths: &["C:\\nginx\\nginx.exe"],
+        arguments: "-p C:/nginx/ -c conf/nginx-web.conf",
+        colors: (0x00_2f_a8_4f, 0x00_0f_6e_2f),
+        package: Some(Package::Page("nginx")),
     },
     // The installer (ROADMAP IN step 4b): on an image that carries the
     // release it installs, the graphical installer (installer.exe),
@@ -217,6 +267,7 @@ pub const PROGRAMS: &[Program] = &[
     Program {
         name: INSTALL_GALA,
         paths: &["C:\\gala\\release.tar"],
+        arguments: "",
         colors: (0x00_3d_8b_5a, 0x00_1f_5e_3a),
         package: None,
     },
@@ -225,8 +276,9 @@ pub const PROGRAMS: &[Program] = &[
     Program {
         name: "Microsoft Office",
         paths: &["%ProgramFiles%\\Microsoft Office\\root\\Office16\\WINWORD.EXE"],
+        arguments: "",
         colors: (0x00_e8_6a_3a, 0x00_b7_47_2a),
-        package: Some("Microsoft.Office"),
+        package: Some(Package::Winget("Microsoft.Office")),
     },
     // FileZilla's NSIS installer's default directory, and the portable
     // placement of the `filezilla` scenarios. winget-pkgs has no
@@ -237,15 +289,17 @@ pub const PROGRAMS: &[Program] = &[
             "%ProgramFiles%\\FileZilla FTP Client\\filezilla.exe",
             "C:\\filezilla\\filezilla.exe",
         ],
+        arguments: "",
         colors: (0x00_e0_4f_3f, 0x00_a3_2a_20),
-        package: Some("TimKosse.FileZilla.Client"),
+        package: Some(Package::Winget("TimKosse.FileZilla.Client")),
     },
     // The .NET SDK's bundle (burn, machine scope).
     Program {
         name: ".NET",
         paths: &["%ProgramFiles%\\dotnet\\dotnet.exe"],
+        arguments: "",
         colors: (0x00_8a_5c_f5, 0x00_51_2b_d4),
-        package: Some("Microsoft.DotNet.SDK.9"),
+        package: Some(Package::Winget("Microsoft.DotNet.SDK.9")),
     },
     // python.org's installer (burn): DefaultJustForMeTargetDir for the
     // user scope, DefaultAllUsersTargetDir for the machine's.
@@ -255,8 +309,9 @@ pub const PROGRAMS: &[Program] = &[
             "%LOCALAPPDATA%\\Programs\\Python\\Python313\\python.exe",
             "%ProgramFiles%\\Python313\\python.exe",
         ],
+        arguments: "",
         colors: (0x00_3c_7d_c0, 0x00_f5_c5_18),
-        package: Some("Python.Python.3.13"),
+        package: Some(Package::Winget("Python.Python.3.13")),
     },
     // Chromium's mini_installer: per user under %LOCALAPPDATA%, with
     // --system-level (the machine scope) under Program Files.
@@ -266,8 +321,9 @@ pub const PROGRAMS: &[Program] = &[
             "%LOCALAPPDATA%\\Chromium\\Application\\chrome.exe",
             "%ProgramFiles%\\Chromium\\Application\\chrome.exe",
         ],
+        arguments: "",
         colors: (0x00_5f_a8_f5, 0x00_1a_5f_c8),
-        package: Some("Hibbiki.Chromium"),
+        package: Some(Package::Winget("Hibbiki.Chromium")),
     },
     // Git for Windows' Inno Setup installer: {autopf}\Git, which is
     // %LOCALAPPDATA%\Programs for a user install.
@@ -277,16 +333,18 @@ pub const PROGRAMS: &[Program] = &[
             "%LOCALAPPDATA%\\Programs\\Git\\git-bash.exe",
             "%ProgramFiles%\\Git\\git-bash.exe",
         ],
+        arguments: "",
         colors: (0x00_f0_6a_3f, 0x00_c8_3a_1e),
-        package: Some("Git.Git"),
+        package: Some(Package::Winget("Git.Git")),
     },
     // 7-Zip's installer (machine scope; the manifest's
     // DefaultInstallLocation %ProgramFiles%\7-Zip).
     Program {
         name: "7-Zip",
         paths: &["%ProgramFiles%\\7-Zip\\7zFM.exe"],
+        arguments: "",
         colors: (0x00_3a_3a_3a, 0x00_10_10_10),
-        package: Some("7zip.7zip"),
+        package: Some(Package::Winget("7zip.7zip")),
     },
 ];
 
@@ -304,6 +362,12 @@ pub const FILE_EXPLORER: &str = "File Explorer";
 
 /// The start menu's installer tile (`PROGRAMS`, `action::install_gala`).
 pub const INSTALL_GALA: &str = "Install gala";
+
+/// The tile of gala's test of a shortcut's Arguments (`PROGRAMS`).
+pub const ARGUMENTS_TEST: &str = "Arguments test";
+
+/// The page's Nginx tile (`PROGRAMS`, `Package::Page`).
+pub const WEB_SERVER: &str = "Web server (Nginx)";
 
 fn file_explorer() -> Option<usize> {
     PROGRAMS.iter().position(|p| p.name == FILE_EXPLORER)
@@ -450,17 +514,25 @@ impl Program {
 }
 
 /// The tiles for `programs`, one per name (the first entry of a name
-/// wins): gala's own programs whose file exists, every catalog entry,
-/// installed or not; how many. At most MAX_TILES. Reads the file system
-/// through `exists`: not under the desktop's lock.
+/// wins): gala's own programs whose file exists, every winget catalog
+/// entry, installed or not, and the page's packages that `offered` says
+/// the page offers (`platform::package_offered`), installed or not; how
+/// many. At most MAX_TILES. Reads the file system through `exists`: not
+/// under the desktop's lock.
 pub fn list_programs(
     programs: &[Program],
     exists: &mut impl FnMut(&str) -> bool,
+    offered: &mut impl FnMut(&str) -> bool,
 ) -> ([Entry; MAX_TILES], usize) {
     let mut out = [Entry { program: 0, installed: false }; MAX_TILES];
     let mut n = 0;
     for (i, p) in programs.iter().enumerate() {
         if n == MAX_TILES || out[..n].iter().any(|e| programs[e.program].name == p.name) {
+            continue;
+        }
+        if let Some(Package::Page(name)) = p.package
+            && !offered(name)
+        {
             continue;
         }
         let installed = p.find(exists, &mut [0; 260]).is_some();
@@ -2428,11 +2500,24 @@ impl Desktop {
         if let Some(p) = progress {
             let _ = self.installs.try_push((program, p));
         }
-        if let Some(name) = PROGRAMS.get(program).map(|p| p.name) {
+        if let Some(entry) = PROGRAMS.get(program) {
+            // A page's package is fetched for a click on its tile, which
+            // then starts the program (`nt::action::page_package_done`);
+            // a winget install's tile is clicked again.
+            let page = matches!(entry.package, Some(Package::Page(_)));
             match progress {
-                None if before.is_some() && !failed(before) => self.install_done(name),
-                Some(pkg::Progress::Failed(exit)) if !failed(before) => {
-                    self.install_failed(name, pkg::install_failure(exit));
+                None if before.is_some() && !failed(before) => {
+                    let done = if page {
+                        "Installed. It starts now."
+                    } else {
+                        "Installed. Its tile starts it now."
+                    };
+                    self.announce(entry.name, &[done]);
+                }
+                Some(pkg::Progress::Failed(code)) if !failed(before) => {
+                    let why =
+                        if page { pkg::page_failure(code) } else { pkg::install_failure(code) };
+                    self.install_failed(entry.name, why);
                 }
                 _ => {}
             }
@@ -4758,7 +4843,9 @@ fn download_badge(c: &mut Canvas, x: i64, y: i64) {
 /// The start menu's tiles (`list_programs` of PROGRAMS). Reads the file
 /// system: not under the desktop's lock.
 fn available_programs() -> ([Entry; MAX_TILES], usize) {
-    list_programs(PROGRAMS, &mut |path| super::process::program_exists(path))
+    list_programs(PROGRAMS, &mut |path| super::process::program_exists(path), &mut |name| {
+        super::platform::package_offered(name)
+    })
 }
 
 /// The boot user's hive below `\REGISTRY` (the start menu's user:
@@ -5101,6 +5188,24 @@ pub fn install_progress(
     Ok(())
 }
 
+/// Where the fetch of a page's package is, for the tile of `program`
+/// on `session`'s start menu (the page's answers: `web::packages`;
+/// `nt::action::start_from_menu` when it asked): None once it is
+/// installed (the tile is listed installed again), a failure's code
+/// `pkg::page_failure`'s. No pid to watch: the page is no process, and
+/// a page that stops answering is the asker's to time out.
+pub fn package_progress(session: u32, program: &'static Program, progress: Option<pkg::Progress>) {
+    let Some(desk) = super::session::desk(session) else { return };
+    let Some(k) = PROGRAMS.iter().position(|p| core::ptr::eq(p, program)) else { return };
+    let listed = if progress.is_none() { Some(available_programs()) } else { None };
+    let mut d = desk.shell.d.lock();
+    if let Some((tiles, n)) = &listed {
+        d.set_programs(&tiles[..*n]);
+    }
+    d.install_progress(k, progress);
+    redraw_damage(&mut d);
+}
+
 /// What became of the `gala install` a tile asked for: its pid, or
 /// None when it never started (`nt::action::start_from_menu`). A tile
 /// whose installer never started, or whose installer later ends without
@@ -5166,7 +5271,9 @@ pub fn linux_install_started(session: u32, name: linux::Name, pid: Option<u64>) 
 /// case as `gala install` matches them.
 fn program_with_package(id: &[u8]) -> Option<usize> {
     let id = core::str::from_utf8(id).ok()?;
-    PROGRAMS.iter().position(|p| p.package.is_some_and(|w| w.eq_ignore_ascii_case(id)))
+    PROGRAMS
+        .iter()
+        .position(|p| matches!(p.package, Some(Package::Winget(w)) if w.eq_ignore_ascii_case(id)))
 }
 
 /// An install's progress for `shell`'s start menu (GalaDesktopAction's
@@ -5199,8 +5306,9 @@ pub fn linux_progress(
 }
 
 /// The start menu's installed programs, each with the path that starts it
-/// (GalaDesktopAction's program list and `gala start <name>`).
-pub fn start_menu() -> Vec<(&'static str, &'static str)> {
+/// and its entry's arguments (GalaDesktopAction's program list and `gala
+/// start <name>`).
+pub fn start_menu() -> Vec<(&'static str, &'static str, &'static str)> {
     let (tiles, n) = available_programs();
     let mut out = Vec::new();
     for e in tiles[..n].iter().filter(|e| e.installed) {
@@ -5212,7 +5320,7 @@ pub fn start_menu() -> Vec<(&'static str, &'static str)> {
             continue;
         };
         let Ok(path) = super::process::intern(path) else { break };
-        if out.try_push((program.name, path)).is_err() {
+        if out.try_push((program.name, path, program.arguments)).is_err() {
             break;
         }
     }

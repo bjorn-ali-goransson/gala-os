@@ -296,7 +296,9 @@ fn kiosk(r: &Request, caller: &Caller, out: &mut Vec<u8>) -> Result<(), NtStatus
     if program.is_empty() {
         return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
     }
-    let path = resolve(program, &caller.desk.shell)?;
+    let (path, own) = resolve(program, &caller.desk.shell)?;
+    let mut joined = [0u8; MAX_TEXT + 64];
+    let args = entry_args(own, args, &mut joined)?;
     let watchdog = match r.args[1] {
         -1 => kiosk::WATCHDOG_DEFAULT_S,
         s if s >= 0 => s as u32,
@@ -451,7 +453,7 @@ pub fn run(
             }
             let programs = desktop::start_menu();
             list_header(&mut out, programs.len())?;
-            for (name, path) in &programs {
+            for (name, path, _) in &programs {
                 program_entry(&mut out, name, path)?;
             }
         }
@@ -601,9 +603,10 @@ const SEARCH: [&str; 3] = ["C:\\gala\\", "C:\\", "C:\\Windows\\System32\\"];
 
 /// Starts the program `text` names (a path on C:, a start menu name, or a
 /// file name found in SEARCH, `.exe` added if missing), with the rest of
-/// `text` as its arguments, under primary token `token` (see
-/// `start_path`); its process id. STATUS_OBJECT_NAME_NOT_FOUND when there
-/// is no such program.
+/// `text` as its arguments (after a start menu entry's own, as a
+/// shortcut's Arguments come before what is added to them), under
+/// primary token `token` (see `start_path`); its process id.
+/// STATUS_OBJECT_NAME_NOT_FOUND when there is no such program.
 pub fn start(
     text: &[u16],
     token: Option<super::object::ObjectRef>,
@@ -615,8 +618,19 @@ pub fn start(
     if program.is_empty() {
         return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
     }
-    let path = resolve(program, shell)?;
-    start_path(path, args, token)
+    let (path, own) = resolve(program, shell)?;
+    let mut joined = [0u8; MAX_TEXT + 64];
+    start_path(path, entry_args(own, args, &mut joined)?, token)
+}
+
+/// A start menu entry's own arguments (`own`, a shortcut's Arguments),
+/// then those given after its name, in `buf`.
+fn entry_args<'b>(own: &str, args: &'b str, buf: &'b mut [u8]) -> Result<&'b str, NtStatus> {
+    if own.is_empty() {
+        return Ok(args);
+    }
+    let sep: &[u8] = if args.is_empty() { b"" } else { b" " };
+    join(buf, &[own.as_bytes(), sep, args.as_bytes()]).ok_or(NtStatus::BUFFER_TOO_SMALL)
 }
 
 /// Starts the program at `path` (shasha's start menu: `token` None, the
@@ -642,23 +656,29 @@ pub fn start_path(
 /// What a start menu tile does (`menu_request`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuRequest {
-    /// Start the program at its path with this index (it exists).
+    /// Start the program at its path with this index (it exists), with
+    /// the entry's arguments.
     Start(usize),
     /// Install its package: `gala install <id>`.
     Install(&'static str),
+    /// Ask the page for its package (`platform::package_ask`), then start
+    /// it.
+    Fetch(&'static str),
     /// Nothing: one of gala's own programs whose file is gone.
     Missing,
 }
 
 /// What a click on `program`'s tile does, `exists` saying whether a path
-/// exists: start the program where it is, else install its package.
+/// exists: start the program where it is, else install its package (a
+/// winget package's `gala install`, a page's package asked of the page).
 pub fn menu_request(
     program: &desktop::Program,
     exists: &mut impl FnMut(&str) -> bool,
 ) -> MenuRequest {
     match (program.find(exists, &mut [0; 260]), program.package) {
         (Some((i, _)), _) => MenuRequest::Start(i),
-        (None, Some(id)) => MenuRequest::Install(id),
+        (None, Some(desktop::Package::Winget(id))) => MenuRequest::Install(id),
+        (None, Some(desktop::Package::Page(name))) => MenuRequest::Fetch(name),
         (None, None) => MenuRequest::Missing,
     }
 }
@@ -679,7 +699,7 @@ pub fn conhost_exe() -> Option<&'static str> {
 
 /// The first of `paths` that exists (expanded; interned).
 fn first_existing(paths: &'static [&'static str]) -> Option<&'static str> {
-    let p = desktop::Program { name: "", paths, colors: (0, 0), package: None };
+    let p = desktop::Program { name: "", paths, arguments: "", colors: (0, 0), package: None };
     let mut buf = [0; 260];
     let (_, path) = p.find(&mut |path| super::process::program_exists(path), &mut buf)?;
     super::process::intern(path).ok()
@@ -740,8 +760,34 @@ pub fn start_from_menu(session: u32, launch: desktop::Launch) {
                 desktop::install_started(session, program, None);
                 return;
             };
-            crate::info!("desktop: start menu starts {}: {path}", program.name);
-            ("start", path, start_in_window(path, ""))
+            let args = program.arguments;
+            let sep = if args.is_empty() { "" } else { " " };
+            crate::info!(
+                "desktop: start menu starts {}: {path}; command line \"{path}\"{sep}{args}",
+                program.name
+            );
+            ("start", path, start_in_window(path, args))
+        }
+        MenuRequest::Fetch(name) => {
+            crate::info!(
+                "desktop: start menu: {} is not installed: the page's package {name} is asked for",
+                program.name
+            );
+            let asked = super::platform::package_ask(name, session, program);
+            let progress = match asked {
+                Ok(()) => desktop::pkg::Progress::Resolving,
+                Err(code) => {
+                    crate::warn!(
+                        "desktop: start menu: {}: the page's package {name} was not asked for: {}",
+                        program.name,
+                        desktop::pkg::page_failure(code).unwrap_or("no reason known")
+                    );
+                    super::ledger::record("start menu", "page package not asked for", 0);
+                    desktop::pkg::Progress::Failed(code)
+                }
+            };
+            desktop::package_progress(session, program, Some(progress));
+            ("fetch", name, asked.map(|()| 0).map_err(|_| NtStatus::NOT_SUPPORTED))
         }
         MenuRequest::Install(id) => {
             let Some(gala) = first_existing(GALA_EXE) else {
@@ -1306,18 +1352,19 @@ fn join<'b>(buf: &'b mut [u8], parts: &[&[u8]]) -> Option<&'b str> {
     core::str::from_utf8(&buf[..n]).ok()
 }
 
-/// The path of the program `name` names (see `start`; the start menu's
-/// names when `shell`'s desktop is on the screen).
-fn resolve(name: &str, shell: &desktop::Shell) -> Result<&'static str, NtStatus> {
+/// The path of the program `name` names and the arguments that come
+/// with it (see `start`; the start menu's names, with their entries'
+/// arguments, when `shell`'s desktop is on the screen; none otherwise).
+fn resolve(name: &str, shell: &desktop::Shell) -> Result<(&'static str, &'static str), NtStatus> {
     let mut path = [0u8; MAX_TEXT + 32];
     let has_drive = name.len() > 2 && name.as_bytes()[1] == b':';
     if !has_drive {
         // A start menu name.
         if desktop::has_shell(shell)
-            && let Some((_, path)) =
-                desktop::start_menu().iter().find(|(n, _)| n.eq_ignore_ascii_case(name))
+            && let Some(&(_, path, args)) =
+                desktop::start_menu().iter().find(|(n, _, _)| n.eq_ignore_ascii_case(name))
         {
-            return Ok(path);
+            return Ok((path, args));
         }
     }
     let exe = if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
@@ -1341,7 +1388,8 @@ fn resolve(name: &str, shell: &desktop::Shell) -> Result<&'static str, NtStatus>
             let candidate =
                 core::str::from_utf8(&path[..n]).map_err(|_| NtStatus::OBJECT_NAME_NOT_FOUND)?;
             if super::process::program_exists(candidate) {
-                return super::process::intern(candidate).map_err(|_| NtStatus::NO_MEMORY);
+                let path = super::process::intern(candidate).map_err(|_| NtStatus::NO_MEMORY)?;
+                return Ok((path, ""));
             }
         }
     }
@@ -1403,6 +1451,18 @@ mod tests {
         assert_eq!(menu_request(find("Python"), &mut |p| p == python), MenuRequest::Start(1));
         let cmd = "C:\\gala\\cmd.exe";
         assert_eq!(menu_request(find("Command Prompt"), &mut |p| p == cmd), MenuRequest::Start(1));
+        // The page's package: asked of the page until its program is
+        // there, then started with the entry's arguments.
+        let nginx = find(desktop::WEB_SERVER);
+        assert_eq!(menu_request(nginx, none), MenuRequest::Fetch("nginx"));
+        let exe = "C:\\nginx\\nginx.exe";
+        assert_eq!(menu_request(nginx, &mut |p| p == exe), MenuRequest::Start(0));
+        assert_eq!(nginx.arguments, "-p C:/nginx/ -c conf/nginx-web.conf");
+        // A shortcut with arguments: its target and its Arguments.
+        let args = find(desktop::ARGUMENTS_TEST);
+        let exe = "C:\\gala\\args\\args_test.exe";
+        assert_eq!(menu_request(args, &mut |p| p == exe), MenuRequest::Start(0));
+        assert_eq!(args.arguments, "alpha \"beta gamma\"");
     }
 
     #[test]

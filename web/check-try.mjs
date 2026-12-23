@@ -12,7 +12,13 @@
 //   the analytics host is stood in for by a script that answers as the
 //   real one does, with Access-Control-Allow-Origin: *), and the home
 //   page is never under the service worker;
-// - the Arabic page (/ar/try/) is isolated by its own copy and goes live.
+// - the Arabic page (/ar/try/) is isolated by its own copy and goes live;
+// - where the page bundle offers the Nginx package (its manifest's
+//   `packages`), the start menu's "Web server (Nginx)" tile fetches it,
+//   installs it and starts Nginx, and "Open gala's web server" then opens
+//   Nginx's page in a second tab through the page's service worker (a
+//   bundle older than packages offers none, and the check says it
+//   skipped this).
 //
 // Usage (after `npm run build`): npm run check-try [-- <screenshot.png>]
 // Playwright is not a dependency of the site: it is taken from wherever
@@ -23,7 +29,7 @@ import { createRequire } from "node:module";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkDesktop, measured } from "../wasm/js/desktop-check.mjs";
+import { checkDesktop, chooseWebServerTile, measured } from "../wasm/js/desktop-check.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dist = resolve(here, "dist");
@@ -115,6 +121,7 @@ try {
   // Live, the page says nothing over the desktop.
   const status = await page.textContent("#status");
   if (status) fail(`/try/'s status line still says ${JSON.stringify(status)} over the live desktop`);
+  await checkWebServer(page);
 } catch (e) {
   fail(`/try/: ${e.message}`);
 }
@@ -124,6 +131,32 @@ if (process.exitCode) {
   console.error(`check-try: the kernel's log:\n${log}`);
 }
 await page.close();
+
+// The Nginx package, asked for from its start menu tile: its page in a tab.
+async function checkWebServer(page) {
+  const offered = await page.evaluate(async () => {
+    const manifest = await (await fetch("./manifest.json")).json();
+    return (manifest.packages ?? []).some((p) => p.name === "nginx");
+  });
+  if (!offered) {
+    console.error("check-try: /try/: the page bundle offers no Nginx package: its check skipped");
+    return;
+  }
+  const asked = performance.now();
+  if (!(await chooseWebServerTile(page, fail))) return;
+  const link = page.locator("#serving");
+  await link.waitFor({ state: "attached", timeout: 120000 });
+  await page.waitForFunction(() => !document.getElementById("serving").hidden, null, { timeout: 120000 });
+  const href = await link.getAttribute("href");
+  const tab = await page.context().newPage();
+  const response = await tab.goto(href);
+  const title = await tab.title();
+  await tab.close();
+  if (response?.status() !== 200 || title !== "Welcome to nginx!") {
+    fail(`${href}: status ${response?.status()}, title ${JSON.stringify(title)}, not Nginx's page`);
+  }
+  console.error(`check-try: /try/: Nginx asked for from its tile and its page open in a tab ${(performance.now() - asked).toFixed(0)} ms after the click`);
+}
 
 // The home page: never under the service worker, its tag loaded.
 const home = await context.newPage();

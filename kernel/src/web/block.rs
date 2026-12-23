@@ -7,7 +7,11 @@
 //! for the control thread (a state dump, the end-of-run report). It also
 //! says whether something on the desktop takes typed text (the page shows
 //! a touch screen's keyboard then) and where the bridge's area is (the
-//! page's requests to gala's own servers: `bridge`).
+//! page's requests to gala's own servers: `bridge`), and carries the
+//! packages the page hands over (`bundle::install_package`: the control
+//! request PACKAGE and the package words) and the kernel's requests for
+//! them (`packages`: the start menu's tile of one asks; the want words,
+//! answered by the control request WANT_ANSWER).
 //!
 //! The page's side is wasm/js/gala.mjs; the word offsets below are its
 //! `BLOCK` table and must match.
@@ -20,7 +24,7 @@ use crate::nt::desktop::Injected;
 /// "GALA", the block's first word.
 pub const MAGIC: u32 = 0x414c_4147;
 /// The layout's version (the page checks it).
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 5;
 /// Entries of the input ring.
 pub const RING: usize = 256;
 
@@ -32,6 +36,27 @@ pub const WHEEL: u32 = 3;
 /// Control requests (`Block::control`).
 pub const DUMP: u32 = 1;
 pub const END: u32 = 2;
+/// A package the page fetched (`Block::package`): installed, and its
+/// program started (`bundle::install_package`).
+pub const PACKAGE: u32 = 3;
+/// The page says where a package the kernel asked for is (`Block::want`:
+/// `packages::answer`).
+pub const WANT_ANSWER: u32 = 4;
+
+/// The longest package name the kernel asks for (`Block::want_name`).
+pub const WANT_NAME_MAX: usize = 64;
+
+/// The package handover's states (`Block::package`; gala.mjs
+/// `PACKAGE_STATE`): the page set the lengths and asked; the kernel made
+/// room (`package_at`); the page is writing (from then on the kernel
+/// waits for it) and wrote; the kernel answered (`package_result`); the
+/// page read it and freed the words.
+pub const PACKAGE_FREE: u32 = 0;
+pub const PACKAGE_ASKED: u32 = 1;
+pub const PACKAGE_ROOM: u32 = 2;
+pub const PACKAGE_WRITING: u32 = 3;
+pub const PACKAGE_WRITTEN: u32 = 4;
+pub const PACKAGE_DONE: u32 = 5;
 
 /// One input event: POINTER (x, y, buttons), KEY (the set 1 scan code,
 /// unused, bit 0 extended | bit 1 released: the page translates the DOM's
@@ -81,6 +106,29 @@ pub struct Block {
     /// The bridge's area (`bridge`: the page's requests to gala's own
     /// servers), 0 without one (version 3).
     pub bridge: AtomicU32,
+    /// A package the page hands over (version 4): the state
+    /// (PACKAGE_FREE...), the package's length and its name's, where the
+    /// kernel made room for the name and then the package, and its
+    /// answer (0, or `bundle::Failure`'s as i32).
+    pub package: AtomicU32,
+    pub package_len: AtomicU32,
+    pub package_name_len: AtomicU32,
+    pub package_at: AtomicU32,
+    pub package_result: AtomicU32,
+    /// A package the kernel asks the page for (version 5: `packages`):
+    /// the request's number (bumped, then notified, once the name is
+    /// written; 0 none yet), the number of the last one the page took,
+    /// the name's length and its bytes (WANT_NAME_MAX, four to a word).
+    pub want: AtomicU32,
+    pub want_taken: AtomicU32,
+    pub want_name_len: AtomicU32,
+    pub want_name: [AtomicU32; WANT_NAME_MAX / 4],
+    /// The page's word on a request (the control request WANT_ANSWER):
+    /// its number, the state (`packages::ANSWER_*`) and the state's value
+    /// (a percent, a failure's code).
+    pub answer_serial: AtomicU32,
+    pub answer_state: AtomicU32,
+    pub answer_value: AtomicU32,
     pub ring: [Entry; RING],
 }
 
@@ -110,6 +158,18 @@ pub static BLOCK: Block = Block {
     refused: AtomicU32::new(0),
     text_input: AtomicU32::new(0),
     bridge: AtomicU32::new(0),
+    package: AtomicU32::new(PACKAGE_FREE),
+    package_len: AtomicU32::new(0),
+    package_name_len: AtomicU32::new(0),
+    package_at: AtomicU32::new(0),
+    package_result: AtomicU32::new(0),
+    want: AtomicU32::new(0),
+    want_taken: AtomicU32::new(0),
+    want_name_len: AtomicU32::new(0),
+    want_name: [const { AtomicU32::new(0) }; WANT_NAME_MAX / 4],
+    answer_serial: AtomicU32::new(0),
+    answer_state: AtomicU32::new(0),
+    answer_value: AtomicU32::new(0),
     ring: [const { entry() }; RING],
 };
 
@@ -230,19 +290,30 @@ pub fn input_thread(_: usize) {
 }
 
 /// The control thread: answers the page's requests (a state dump, the
-/// end-of-run report), one at a time.
+/// end-of-run report, a package to install, the page's word on a package
+/// the kernel asked for), one at a time; while the kernel has asked for
+/// a package, it also looks every second whether the page is late with
+/// it (`packages::tick`).
 pub fn control_thread(_: usize) {
     let b = &BLOCK;
     loop {
         let request = b.control.load(Ordering::Acquire);
         if request == 0 {
-            js::wait(&b.control, 0, None);
+            let pending = super::packages::pending();
+            js::wait(&b.control, 0, pending.then_some(1000));
+            if pending {
+                super::packages::tick();
+            }
             continue;
         }
         match request {
             DUMP => crate::statedump::full_dump(),
             END => super::end_of_run(),
-            other => crate::warn!("web: control request {other} is not one (1 dump, 2 end)"),
+            PACKAGE => super::bundle::install_package(),
+            WANT_ANSWER => super::packages::answer(),
+            other => crate::warn!(
+                "web: control request {other} is not one (1 dump, 2 end, 3 package, 4 answer)"
+            ),
         }
         b.control.store(0, Ordering::Release);
         b.answered.fetch_add(1, Ordering::Release);

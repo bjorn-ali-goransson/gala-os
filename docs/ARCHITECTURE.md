@@ -694,8 +694,10 @@ the desktop are the same code.
   SESSION_INPUT's path (`desktop::inject`).
 - **The web block** (`web/block.rs`, wasm/js/gala.mjs `BLOCK`): the
   words the page and the kernel share besides the imports: magic,
-  version, the frame, the input ring, and control requests (a state
-  dump, the end-of-run report) the control thread answers.
+  version (5), the frame, the input ring, control requests (a state
+  dump, the end-of-run report, a package, an answer to a want) the
+  control thread answers, the package handover's words, and the want
+  words: a package the kernel asks the page for and the page's answer.
 - **The pages** (wasm/js/page.mjs `mount`): what a page that shows the
   desktop does (start the kernel, copy the frame, bring the canvas's
   input) is one module, used by wasm-serve's page and by the published
@@ -710,12 +712,41 @@ the desktop are the same code.
   corresponding source, its license and a notice the page links to
   (busybox-w32: `licenses.txt`, GALA_WEB "The page's Command Prompt"),
   the source the PREBUILT archive of the very commit its build script
-  checks (xtask refuses a pin that names another).
+  checks (xtask refuses a pin that names another); a BSD-licensed one
+  with its license (Nginx: `nginx-LICENSE.txt`, out of the release
+  archive its build script pins), and the license texts of the
+  libraries built into it (`zlib-LICENSE.txt`, `pcre2-LICENCE.txt`,
+  `openssl-LICENSE.txt`, PREBUILT pins of the files at the tags of the
+  releases its build script names).
+- **Packages** (`web/packages.rs`, `web/bundle.rs` `install_package`,
+  wasm/js/package.mjs; GALA_WEB "Packages"): what the page does not
+  download at Start, the visitor asks for from the start menu: a bundle
+  of its own beside the page bundle's files (`PAGE_PACKAGES`: Nginx,
+  7.4 MiB), listed in the manifest with its size and SHA-256. The page
+  names what it offers on the boot's command line (`packages=`); the
+  start menu lists a `Package::Page` tile for each offered name it has
+  an entry for ("Web server (Nginx)"). Its click asks the page through
+  the web block's want words; the page fetches the package, checks it,
+  answers as it goes (control request 4: the tile's bar), and copies it
+  into room the kernel's control thread made for it (the web block's
+  package words, control request 3); the kernel adds its files to C:
+  as the boot's bundle and the tile that asked starts its program with
+  its arguments (Nginx with the page's configuration). Invariants: the
+  kernel asks only for a name the page offered, the page fetches only
+  a name its manifest lists; no byte reaches the kernel that did not
+  match the manifest's SHA-256 (no WebCrypto, no install); a package
+  holds files, never a command line (what starts it is the tile's); a
+  package is installed once a boot, and one not wholly added starts
+  nothing; the page fetches it once a visit and stores nothing (the
+  browser's HTTP cache alone).
 - **The bundle** (`web/bundle.rs`; GALA_WEB "The bundle"): the page's
   files, an install's hard links (busybox-w32's applets beside
   busybox.exe, as `busybox --install` makes them:
   `nt::file::add_boot_link`) and registry keys (a `registry` file,
-  `nt::registry::load_more`), all in place before any program runs.
+  `nt::registry::load_more`), all in place before any program runs,
+  and programs to start once they are (a `start` file: its name the
+  program, its contents the arguments, as a shortcut's; a package's
+  Nginx).
 - **The network**: the TCP stack (`net::tcp::start(None, None, None)`,
   as gala-um's) on its loopback interface alone, started after the NT
   layer (`web: network: the loopback stack is up ...`): 127.0.0.1/8 and
@@ -758,8 +789,9 @@ Limits: no disk (programs come in the bundle); no network off the
 machine below HTTP (WinHTTP and WinINet requests are the browser's
 `fetch`, "HTTP carried by the host"; sockets reach loopback only); the
 bridge carries GET and HEAD only, no request body, no WebSocket, one
-connection per request (`Connection: close`), and the published page's
-bundle has no server in it (Nginx would add about 7.5 MiB);
+connection per request (`Connection: close`); a package is fetched
+whole before any of it is checked (its 7.4 MiB in memory twice while
+it is handed over);
 programs are
 slow to paint (File Explorer about 1.9 s to its first idle with the
 translator, 12 s interpreted: ROADMAP WA milestone 6); a
@@ -5015,7 +5047,10 @@ address-space teardown never free.
   outlives its names (detached until its last layout goes). Every
   layout that holds its file is in the cache (a second one laid out at
   once is dropped). While free memory is below the mark (a quarter, at
-  least 64 MiB: the file cache's), `section::trim` lets image pages go: a
+  least 64 MiB, at most half: the file cache's; invariant: a machine
+  with most of its memory free is never short, or a small one, the web
+  platform's 64 MiB of frames, would trim at every fault),
+  `section::trim` lets image pages go: a
   clock with a second chance (`Slot::recent`, set when a page is built or
   given to a fault) round the cache's layouts, at most 8192 pages looked
   at per call; a page taken out of its layout (laid-out page and
@@ -15606,7 +15641,7 @@ more than the machine's memory (Office's 5.4 GB on a VM of 512 MiB:
   can hold a mix of older and newer pages (as on Windows, unflushed
   data is not ordered); flushed data and the tree are whole.
 - **Leaving memory and coming back**: while free memory is below a
-  quarter (at least 64 MiB) the sync, and a page read about to allocate
+  quarter (at least 64 MiB, at most half: `section::low_mark`) the sync, and a page read about to allocate
   (`persist::relieve`, only when no sync runs: a sync's copies must be
   on the disk before their pages may go), let pages on the disk go, back
   to 16 MiB above the mark, except those a live view shows. A
@@ -15988,8 +16023,19 @@ session's is shown by nothing unless GalaSession attaches a presenter
   with the fortress as the avatar. The tiles are `desktop::PROGRAMS`
   (ROADMAP SM): each a name, candidate paths (`%NAME%` of the boot
   user's environment expanded by `process::expand_environment`; the
-  first that exists is the program) and, for a catalog entry, a winget
-  id. gala's own programs (Command Prompt: System32's cmd.exe, else
+  first that exists is the program), its arguments and, for an entry
+  that can be installed, its package (`Package::Winget(<id>)` for the
+  catalog, `Package::Page(<name>)` for a package the web page offers).
+  An entry is a Windows shortcut's target and Arguments: the program
+  starts with the command line `"<target>" <arguments>` (`process::
+  launch` quotes the path; the arguments go as written, for the
+  program's own parsing, CommandLineToArgvW's rules for a C program),
+  in the target's own directory, which is what Explorer puts in a new
+  shortcut's "Start in" (gala has no other working directory for an
+  entry). The Arguments test tile (args_test.exe in C:\gala\args, `alpha
+  "beta gamma"`) is where that is tested (`start_menu_args`, on QEMU
+  and the web); a tile with arguments gets its own run of the program
+  per click, as a shortcut does. gala's own programs (Command Prompt: System32's cmd.exe, else
   C:\gala's; gui_test's "Hello window") are listed when present, the
   catalog always (Microsoft Office, FileZilla, .NET, Python, Chromium,
   Git, 7-Zip; their paths are where each package's installer puts the
@@ -16002,16 +16048,25 @@ session's is shown by nothing unless GalaSession attaches a presenter
   checks again outside the lock (`menu_request`): a program that exists
   starts (`process::launch`: the boot user, its directory current, new
   console handles) and the menu closes, else `C:\gala\gala.exe install
-  <id>` runs. A console program (IMAGE_SUBSYSTEM_WINDOWS_CUI) gets a
+  <id>` runs, or, for a page's package, the web page is asked for it
+  (`platform::package_ask`; GALA_WEB "Packages": the tile shows the
+  page's progress and failures as a winget install's, `pkg::
+  page_failure`, and once the page handed it over and the kernel
+  installed it, the tile's program starts). A `Package::Page` tile is
+  listed only where the platform says the page offers that package
+  (`platform::package_offered`: false on QEMU and gala-um, whose start
+  menus never show one). A console program (IMAGE_SUBSYSTEM_WINDOWS_CUI) gets a
   console window, as one started from Explorer does: a console session
   hosted by conhost.exe (System32's, else C:\gala's), started first with
   the session's id and the program's name; that window stays after the
-  program ends. Logged (`desktop: start menu starts <name>: <path>`,
-  `desktop: start menu: <name> is not installed: <gala> install <id>
-  (no window)`, `desktop: started <path> (pid N) in a console window`)
-  and a `window` event `start menu` (op start, install or missing;
+  program ends. Logged (`desktop: start menu starts <name>: <path>;
+  command line "<path>" <arguments>`, `desktop: start menu: <name> is
+  not installed: <gala> install <id> (no window)` or `... the page's
+  package <name> is asked for`, `desktop: started <path> (pid N) in a console window`)
+  and a `window` event `start menu` (op start, install, fetch or missing;
   session, name, target, pid, status). Scenario `start_menu`
-  (start_menu_test, screen check).
+  (start_menu_test, screen check); `start_menu_args` (a tile's
+  arguments).
   - **An install happens on the tile**, as a Linux distribution's does:
     the install runs with no window at all, the menu stays open and the
     tile keeps the click's place with a progress bar in the row under
@@ -16072,8 +16127,10 @@ session's is shown by nothing unless GalaSession attaches a presenter
     functions drain it (`tell_quiet`).
   - **An install that ends is told above the notification area**, since
     the tile it ran on is out of sight as soon as the menu is closed:
-    the program's name over "Installed. Its tile starts it now." or
-    "The install failed[: <what the exit code says>]." on the card a
+    the program's name over "Installed. Its tile starts it now." (a
+    page's package: "Installed. It starts now.", since its tile starts
+    it at once) or "The install failed[: <what the exit code, or the
+    page, says>]." on the card a
     program's balloon uses ("The notification area"). It is told once
     and always: the listing that draws the tile installed is what tells
     it, the install's own last word tells it when the listing has not

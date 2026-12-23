@@ -28,7 +28,8 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 cd "$WORK"
 curl -sSfL -o nginx.tar.gz "https://nginx.org/download/nginx-$VERSION.tar.gz"
-curl -sSfL -o zlib.tar.gz "https://zlib.net/zlib-$ZLIB.tar.gz"
+# zlib.net keeps only its newest release; GitHub keeps each (same SHA-256).
+curl -sSfL -o zlib.tar.gz "https://github.com/madler/zlib/releases/download/v$ZLIB/zlib-$ZLIB.tar.gz"
 curl -sSfL -o pcre2.tar.gz \
     "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-$PCRE2/pcre2-$PCRE2.tar.gz"
 curl -sSfL -o openssl.tar.gz \

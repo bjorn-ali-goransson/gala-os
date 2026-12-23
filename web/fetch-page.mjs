@@ -1,6 +1,6 @@
 // Puts the published page bundle into dist/try/: what the "gala in your
-// browser" page runs (the module, the start menu's programs, the loader
-// and manifest.json). The bundle is not built here: the system's
+// browser" page runs (the module, the start menu's programs, the loader,
+// the packages it fetches when asked, Nginx's, and manifest.json). The bundle is not built here: the system's
 // pipeline builds it (`cargo xtask wasm-page`, .github/workflows/
 // images.yml) and publishes it beside the downloadable images, and the
 // website takes it from there, so a website build never builds the
@@ -55,6 +55,15 @@ const manifest = JSON.parse(manifestBytes.toString("utf8"));
 if (manifest.format !== 1) fail(`${from}/manifest.json: format ${manifest.format}, this build reads 1`);
 for (const name of NEEDED) {
   if (!manifest.files.some((f) => f.name === name)) fail(`${from}/manifest.json lists no ${name}`);
+}
+// The packages the page fetches on request (Nginx's): each one's file is
+// among the files, with the size and SHA-256 the page checks it against,
+// so it is copied and checked here like the rest.
+for (const p of manifest.packages ?? []) {
+  const f = manifest.files.find((f) => f.name === p.file);
+  if (!f || f.bytes !== p.bytes || f.sha256 !== p.sha256) {
+    fail(`${from}/manifest.json: package ${p.name}'s ${p.file} is not among its files as the package says (${p.bytes} bytes, ${p.sha256})`);
+  }
 }
 mkdirSync(out, { recursive: true });
 let total = 0;

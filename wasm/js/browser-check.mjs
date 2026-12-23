@@ -9,7 +9,9 @@
 // website's check of the published page shares); then, on the touch
 // screen the page is given, that the device's keyboard follows where
 // typed text goes (`checkTouchKeyboard`). Prints what it measured; keeps
-// a screenshot. Usage:
+// a screenshot; and that the page's Nginx package, asked for with its
+// start menu tile, is fetched, installed and started by the tile, and its
+// page opens in a second tab through the bridge (`checkPackage`). Usage:
 //
 //   node wasm/js/browser-check.mjs <url> <screenshot.png>
 //
@@ -17,7 +19,7 @@
 // wherever Node finds it (NODE_PATH, a global install).
 
 import { createRequire } from 'node:module';
-import { checkDesktop, measured } from './desktop-check.mjs';
+import { checkDesktop, chooseWebServerTile, measured } from './desktop-check.mjs';
 
 const [url, shot] = process.argv.slice(2);
 const require = createRequire(import.meta.url);
@@ -59,8 +61,10 @@ try {
     if (run !== 0) fail(`run= ended with status 0x${run.toString(16)}`);
   }
   console.error(`browser-check: ${await measured(page, windowMs)}`);
-  if (new URL(url).searchParams.get('cmdline')?.includes('start=nginx.exe')) await checkBridge(page, fail);
+  // The touch screen's check first: the package's Nginx adds a console
+  // window (a taskbar button, which moves the start button).
   await checkTouchKeyboard(page, fail);
+  await checkPackage(page, fail);
 } catch (e) {
   fail(e.message);
 }
@@ -70,15 +74,32 @@ const log = await page.evaluate(() => document.getElementById('log').textContent
 if (process.exitCode) console.error(`browser-check: the kernel's log:\n${log}`);
 await browser.close();
 
-// The bridge (docs/GALA_WEB.md "The bridge"): Nginx, started in gala by
-// the page's command line, serves port 80 of gala's loopback; the page's
-// link "Open gala's web server" shows, and the URL it names, opened in a
-// tab of this browser, is Nginx's page, answered by the page's service
-// worker through the kernel's loopback TCP (the kernel's `web: bridge:`
-// line says so).
-async function checkBridge(page, fail) {
+// A package asked for (docs/GALA_WEB.md "Packages"), then the bridge
+// ("The bridge"): the page booted without Nginx (no link, nothing on
+// port 80); its start menu tile "Web server (Nginx)" asks the page for the
+// package, which the page fetches and checks against the manifest's
+// SHA-256 and the kernel installs; the tile starts Nginx with its
+// arguments; Nginx then
+// serves port 80 of gala's loopback, the page's link "Open gala's web
+// server" shows, and the URL it names, opened in a second tab of this
+// browser, is Nginx's page, answered by the page's service worker through
+// the kernel's loopback TCP (the kernel's `web: bridge:` line says so).
+async function checkPackage(page, fail) {
   const link = page.locator('#serving');
+  if (await link.isVisible()) fail('the page offers a web server before Nginx was asked for');
+  const asked = performance.now();
+  if (!(await chooseWebServerTile(page, fail))) return;
   await link.waitFor({ state: 'visible', timeout: 120000 });
+  const servingMs = (performance.now() - asked).toFixed(0);
+  const logged = await page.evaluate(() => document.getElementById('log').textContent);
+  const lines = [
+    'web: package nginx: asked for by the start menu', 'web: page: package nginx: fetching ', 'SHA-256 ok',
+    'web: package nginx: installed (', 'desktop: start menu starts Web server (Nginx): C:\\nginx\\nginx.exe; command line "C:\\nginx\\nginx.exe" -p C:/nginx/ -c conf/nginx-web.conf',
+  ];
+  for (const line of lines) {
+    if (!logged.includes(line)) fail(`the log has no ${JSON.stringify(line)} for the package`);
+  }
+  console.error(`browser-check: the package: Nginx asked for, fetched, installed and serving in ${servingMs} ms`);
   const href = await link.getAttribute('href');
   const tab = await page.context().newPage();
   const started = performance.now();

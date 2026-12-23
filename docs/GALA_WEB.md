@@ -30,14 +30,14 @@ run through the same interpreter ("Linux programs": 71 of them as
 | `cargo xtask wasm` | builds the module: `target/wasm/wasm32-unknown-unknown/wasm/gala_wasm.wasm` |
 | `cargo xtask wasm-test [filter]` | builds it and runs `wasm::WASM_SCENARIOS` in Node (`cargo xtask test` runs it too, `--no-wasm` leaves it out); without a filter, the translator's own tests first (`cargo test -p x64wasm --release`, in Node), then `wasm/js/memory-check.mjs` ("Threads") and `wasm/js/x64wasm-check.mjs` (compiling off the thread) |
 | `cargo xtask wasm-test --x64wasm=<off\|on\|diff> [filter]` | the same with the translator in that mode (`x64wasm=` added to each command line that names none) |
-| `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated) |
+| `cargo xtask wasm-serve [--port N]` | builds it and serves the page on `http://127.0.0.1:8080/` (cross-origin isolated), with the page's packages and a `manifest.json` listing them, which the start menu offers as tiles ("Web server (Nginx)": "Packages") |
 | `cargo xtask wasm-serve --run=<program>.exe[,...]` | the same with those programs in the page's bundle (`/bundle.bin`, always served: the start menu's programs); the URL it prints runs them (`run=` in `?cmdline=`) |
-| `cargo xtask wasm-serve --nginx` | the same with Nginx in the bundle, started at boot with the page's configuration (`start=nginx.exe`, `user/nginx/conf/nginx-web.conf`: port 80); the page's "Open gala's web server" opens its page in a tab ("The bridge") |
-| `cargo xtask wasm-serve --check` | the same in Playwright's Chromium, with `--nginx`: the desktop drawn, the start menu from the Windows key, closed by a click, its File Explorer tile starting explorer.exe from the bundle and its window painted, `run=hello.exe` (or `--run=`) ending with status 0, and Nginx's page (and its rewrite, `/old`) opened in a tab through the bridge; prints the live time, the window's time, the copy cost, Workers, memory and the bridged page's time |
-| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the loader (`PAGE_LOADER`: `gala.mjs`, `worker.mjs`, `x64wasm.mjs`, `x64wasm-compile.mjs`, `http.mjs`, `bridge.mjs`, `page.mjs`, and the service worker's `bridge-sw.js`) and `manifest.json` (commit, build date, each file's size and SHA-256) |
+| `cargo xtask wasm-serve --check` | the same in Playwright's Chromium: the desktop drawn, the start menu from the Windows key, closed by a click, its File Explorer tile starting explorer.exe from the bundle and its window painted, `run=hello.exe` (or `--run=`) ending with status 0, then the start menu's "Web server (Nginx)" clicked on a page that booted without it ("Packages"), and once "Open gala's web server" shows, Nginx's page (and its rewrite, `/old`) opened in a second tab through the bridge; prints the live time, the window's time, the copy cost, Workers, memory, the package's time to serving and the bridged page's time |
+| `cargo xtask wasm-page <dir>` | the page bundle the website publishes ("The published page"): the module, the start menu's programs (`bundle.bin`), the packages a visitor can ask for (`PAGE_PACKAGES`: `nginx.bin`), the loader (`PAGE_LOADER`: `gala.mjs`, `worker.mjs`, `x64wasm.mjs`, `x64wasm-compile.mjs`, `http.mjs`, `bridge.mjs`, `package.mjs`, `page.mjs`, and the service worker's `bridge-sw.js`) and `manifest.json` (commit, build date, each file's size and SHA-256, the packages); prints what the page downloads at Start and what the packages add |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "run=<program>.exe"` | one program in Node (wasm-test's bundles are `target/wasm/<scenario>.bundle.bin`); exits with the program's status (its low byte, 1 when that is 0 and the status is not) |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "lxrun=/lx/hello_test lxargs=... lxenv=..."` | one Linux program in Node ("Linux programs"); exits with its exit code |
 | `node wasm/js/node-run.mjs --bundle=<file> <module> "start=nginx.exe start_args=..."` | programs started at boot, the boot user's, beside `run=` or alone (`start=a.exe,b.exe`, `start_args=` percent-encoded, the same for each; each found on C:\ first, then anywhere in the bundle); with stdin's commands (`bridge GET 80 /`: "The bridge") |
+| `node wasm/js/node-run.mjs --bundle=<file> --packages=<dir> <module> ...` | with the packages of `<dir>` (`wasm-page`'s, or wasm-test's `target/wasm/<scenario>.packages`: the files and the `manifest.json` that lists them) served on 127.0.0.1 as the page's directory serves them and offered to gala as the page offers them (`packages=`), the kernel's requests served as the page serves them ("Packages") |
 
 Needs Node 24 or later, for JSPI (`XTASK_NODE` names another binary;
 CI pins 24.24.0) and, for
@@ -80,7 +80,8 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
   `memory.rs`, `block.rs` (the web block), `js.rs` (the imports),
   `entry.rs` (user mode through the interpreter), `jit.rs` (the
   translator's dispatcher, its caches and diff mode), `bundle.rs` (the
-  page's files, `run=`, `lxrun=`), `line.rs` (the console's line discipline).
+  page's files, `run=`, `lxrun=`, the packages installed while gala
+  runs), `line.rs` (the console's line discipline).
 - `kernel/src/arch/wasm/`: the architecture without a processor: what
   needs one panics naming it (`wasm: <what> has no WebAssembly
   counterpart`).
@@ -116,6 +117,13 @@ The toolchain file lists the `wasm32-unknown-unknown` target and the
 - `wasm/js/memory-check.mjs`: the shared memory as newly made Workers
   see it while another grows it, joined and not (wasm-test runs it;
   "Threads").
+- `wasm/js/package.mjs`: the page's packages ("Packages"):
+  `packagesWord` (what the manifest offers, on the boot's command
+  line), `servePackages` (the kernel's requests, from the start menu's
+  tiles: each fetched, its size and SHA-256 checked against the
+  manifest, handed to the kernel, once a visit, the kernel told where
+  it is), `fetchBytes` with progress, `sha256Hex`; node-run and both
+  pages use it. `kernel/src/web/packages.rs` is the kernel's side.
 - `wasm/js/page.mjs`: what a page that shows the desktop does
   (`mount`: the kernel started, the frame copied to the canvas, the
   canvas's input brought to the kernel, `window.gala`; `fetchBytes`
@@ -134,13 +142,21 @@ it over (WORKFLOW "The website"):
 
 1. `cargo xtask wasm-page <dir>` writes the page bundle: `gala_wasm.wasm`
    (4.5 MiB), `bundle.bin` (the start menu's programs and busybox-w32,
-   PAGE_PROGRAMS, 5.5 MiB; nothing run at boot), the loader (`gala.mjs`,
+   PAGE_PROGRAMS, 5.5 MiB; nothing run at boot), `nginx.bin` (the Nginx
+   package, 7.4 MiB, 2.9 MB gzipped, fetched only when the visitor asks
+   for it: "Packages"), the loader (`gala.mjs`,
    `worker.mjs`, `page.mjs` and the rest of PAGE_LOADER), busybox-w32's
-   corresponding source, its license and `licenses.txt`, the notice the
-   page links to ("The page's Command Prompt"; 3.6 MiB, not downloaded
-   to run the page), and `manifest.json`: format 1, the commit, whether
-   the tree had changes (`dirty`), the build's date, the boot's command
-   line, the programs, and each file's size and SHA-256.
+   corresponding source, its license, Nginx's license
+   (`nginx-LICENSE.txt`, out of the release archive build.sh pins), the
+   license texts of zlib, PCRE2 and OpenSSL built into nginx.exe
+   (`zlib-LICENSE.txt`, `pcre2-LICENCE.txt`, `openssl-LICENSE.txt`) and
+   `licenses.txt`, the notice the page links to ("The page's Command
+   Prompt"; 3.6 MiB, not downloaded to run the page), and
+   `manifest.json`: format 1, the commit, whether the tree had changes
+   (`dirty`), the build's date, the boot's command line, the programs,
+   each file's size and SHA-256, and `packages` (each package's name,
+   title, file, size, SHA-256, file count and the program it starts;
+   its file is among `files` too).
 2. images.yml's `page` job builds it nightly from main's latest green
    commit (none when the published one is that commit's already) and
    uploads it to the R2 bucket's `web/latest/`
@@ -148,12 +164,15 @@ it over (WORKFLOW "The website"):
    reads the public copy back as the website does.
 3. The website's build (`web/fetch-page.mjs`, in `npm run build`) takes
    it from there (`GALA_PAGE_URL`), or from a local directory
-   (`GALA_PAGE_DIR`), checks every file against the manifest and puts
+   (`GALA_PAGE_DIR`), checks every file against the manifest (and that
+   each package's file is among them, as the package lists it) and puts
    it in `dist/try/`; the page reads the manifest for the download's
    progress (its commit is in the log). website.yml's nightly schedule rebuilds the site when the
    published bundle's commit is not the live page's.
 
-The page downloads nothing large until Start is pressed. Start, on a
+The page downloads nothing large until Start is pressed, and at Start
+only the module and `bundle.bin` (10.0 MiB): a package waits until the
+visitor asks for it. Start, on a
 page that is not cross-origin isolated, registers `coi-sw.js` (scope:
 the page's own directory) and reloads once; the service worker gives
 the page's same-origin responses `Cross-Origin-Opener-Policy:
@@ -213,7 +232,10 @@ built `dist/` without COOP/COEP, as Pages does, and in Playwright's
 Chromium presses Start, sees the page come back isolated under its
 service worker, the desktop go live and File Explorer start from its
 tile (`desktop-check.mjs`, wasm-serve --check's checks), the analytics
-tag load, the home page stay outside the worker, and the Arabic page
+tag load, the start menu's "Web server (Nginx)" tile fetch the package and
+Nginx's page open in a second tab through the bridge (skipped, saying
+so, for a page bundle that offers no package), the home page stay
+outside the worker, and the Arabic page
 isolated by its own copy and live, and that the page says nothing over
 the live desktop. `cargo xtask wasm-serve --check` (browser-check.mjs)
 runs the same desktop checks on the repository's own build, then the
@@ -355,11 +377,122 @@ Tests: `wasm_nginx_bridge` starts Nginx with `nginx-web.conf` (port
 MessageChannel): its page, the rewrite, a HEAD, a 404, Nginx's own 7
 MiB program (113 windows, compared with the file), and three the
 kernel refuses (a POST, a target that is not a path, a port nothing
-listens on). `wasm-serve --check` opens `localhost/80/` and
-`localhost/80/old` in a second tab of Chromium, through the real
-service worker. The website's page carries no server yet
-(`PAGE_PROGRAMS`: Nginx would add about 7.5 MiB to its bundle), so its
-link stays hidden.
+listens on). `wasm_nginx_package` reaches the same Nginx as a package
+("Packages") and bridges its page. `wasm-serve --check` and the
+website's `check-try` click the start menu's "Web server (Nginx)", then open
+`localhost/80/` (and wasm-serve's `localhost/80/old`) in a second tab of
+Chromium, through the real service worker.
+
+## Packages
+
+What the page does not download at Start, a visitor can ask for: an
+extra package is a bundle of its own ("The bundle"'s format) published
+beside the page bundle's files (`cargo xtask wasm-page`: `PAGE_PACKAGES`,
+today one, `nginx.bin`), listed in the manifest's `packages` with its
+size and SHA-256, and fetched, checked and installed into the running
+gala when asked for. Nginx is the one there is: 7.4 MiB (2.9 MB
+gzipped) that a visitor who does not ask for a web server never
+downloads; the page's own download at Start stays the module and
+`bundle.bin`.
+
+What a visitor does: gala's start menu has a "Web server (Nginx)" tile,
+with the download badge, where the page offers the package (and only
+there: QEMU's start menus have no such tile). Clicked, its bar shows the
+download, then the install; the notification says "Installed. It starts
+now.", and the tile starts Nginx in its console window, as a shortcut
+with arguments would. Once Nginx listens on port 80 the page shows
+"Open gala's web server" ("The bridge"), whose page opens in a tab of
+the visitor's own browser. A failure turns the bar red and the
+notification says why ("The install failed: the download is not what
+the page's manifest says."); a click asks again. Once installed, the
+tile starts `C:\nginx\nginx.exe` as any other: a second Nginx cannot
+have port 80, says so in its window (`bind() to 0.0.0.0:80 failed`,
+five tries half a second apart) and ends with status 1, the first one
+still serving.
+
+The tile is a start-menu entry with arguments (kernel
+`nt::desktop::PROGRAMS`: `WEB_SERVER`, its target `C:\nginx\nginx.exe`,
+its arguments `-p C:/nginx/ -c conf/nginx-web.conf`, its package
+`Package::Page("nginx")`); what is a page's package is the start menu's
+to list and the page's to fetch.
+
+The path, each step logged (Observability):
+
+1. The page names the packages its manifest offers on the boot's
+   command line (`packages=nginx`: `package.mjs` `packagesWord`); the
+   kernel keeps that list (`web::packages::offer`) and the start menu
+   lists a `Package::Page` tile only for a name in it
+   (`platform::package_offered`).
+2. A click on the tile whose program is not on C: (`nt::action`
+   `MenuRequest::Fetch`) asks the page (`platform::package_ask` →
+   `web::packages::ask`): only a name the page offered, not installed
+   already, one request at a time (a request the page has not taken in
+   10 s is dropped; one it took but did not answer in 120 s is
+   failed). The kernel writes the name into the web block's want words
+   (`want_name`, its length, a serial in `want`) and notifies.
+3. The page (`servePackages`, Gala's `watchWants`) reads the name,
+   takes it (`want_taken`) and fetches the package as the manifest
+   lists it: only a name the manifest has (anything else is refused,
+   failure 1), from beside the loader's files (`new URL('./',
+   import.meta.url)`: `/try/` on the site, where fetch-page put it),
+   with progress. It answers the kernel as it goes (`answerWant`: the
+   answer words and the control request WANT_ANSWER, 4): fetching and
+   the percent in steps of 5, the tile's bar.
+4. It checks the bytes against the manifest: their count, then their
+   SHA-256 (WebCrypto; a page without it refuses, never installs
+   unchecked). A mismatch is refused, naming both hashes; nothing
+   reaches the kernel, which hears failure 3. Checked, it answers
+   "handing over" and hands the bytes over through the web block
+   (`Gala.install`, words 16-20): the lengths, state ASKED and the
+   control request PACKAGE (3); the kernel's control thread makes room
+   in its own memory for the name and the bytes (ROOM, `package_at`),
+   the page copies them there (WRITING, then WRITTEN; the kernel gives
+   up after 30 s on a page that never began), and the kernel answers in
+   `package_result` (DONE).
+5. The kernel (`bundle::install_package`) installs it as the boot's
+   bundle: its files on C: (`add_boot_file`: Nginx in `C:\nginx`, the
+   DLL the page's bundle lacks, crypt32, in System32; xtask leaves out
+   those the page has, whose names C: would refuse), its registry keys
+   and links. A package is installed once. Then the tile that asked
+   starts its program (`web::packages::installed` →
+   `nt::action::start_from_menu`), with its arguments, in the session
+   whose start menu asked; a package not wholly added starts nothing
+   and its tile turns red.
+
+A package holds files, not a command line: what starts it and how is
+the tile's, as a shortcut's target and arguments are, and the package
+has no `start` entries (an earlier package started its program itself;
+two starts of one install would race for port 80). Once a visit: the
+page fetches a package once (a second request gets the first's answer);
+a failed one may be asked for again. The browser's HTTP cache is the
+only cache; the page stores nothing.
+
+What the tile shows on a failure (`pkg::page_failure`, the page's
+`WANT_FAILURE` and the kernel's own): 1 the page lists no such package,
+2 the page could not download it, 3 the download is not what the page's
+manifest says, 4 gala could not install what the page downloaded, 5 the
+page did not answer (the timeouts above), 6 gala could not ask the page
+for it (not offered, installed already, a request still waiting, no
+memory: the kernel's log says which).
+
+The kernel's answers to a handover (`package_result`, gala.mjs
+`PACKAGE_FAILURES`): 0 installed; -1 not a bundle, -2 no memory, -3
+installed already, -4 not every file added, -6 the page did not write
+it within 30 s, -7 a name or size no package has (a name of 1-64
+letters, digits, `.`, `_`, `-`; at most 256 MiB).
+
+Tests: `wasm_nginx_package` (on the page's bundle, offered by node-run's
+`--packages`: nothing on port 80 before; the Windows key and a click on
+the tile, whose badge shows; the package asked for, fetched over HTTP,
+checked, installed and Nginx started with the tile's command line; the
+bridge's GET / is its page; the tile again: a second nginx.exe that
+cannot bind port 80 and ends with status 1, the first still serving)
+and `wasm_package_refused` (a manifest whose SHA-256 is not the
+package's: refused, saying both hashes; the tile's bar red; nothing on
+port 80 after), in both Worker modes; `wasm-serve --check` and
+`check-try` in Chromium (the tile clicked, its page in a second tab:
+above). The start menu's arguments themselves: `start_menu_args` and
+`wasm_start_menu_args` (ARCHITECTURE "Start menu").
 
 ## Threads
 
@@ -476,7 +609,9 @@ file it is another name of (little-endian). A file in directory
 `registry` is registry keys, not a file (`nt::registry::load_more`'s
 format, as the kernel's `registry` boot modules and gala-um's
 `--module=registry/<file>`), loaded before any program runs: `web:
-bundle: registry keys of <file> loaded`. xtask's `wasm::bundle` makes it
+bundle: registry keys of <file> loaded`. A bundle starts nothing
+itself: the boot's `run=` and `start=` start programs, a package's tile
+its own ("Packages"). xtask's `wasm::bundle` makes it
 for a scenario's `run=` from `um_modules`, the resolution gala-um's runs
 use (a program's DLLs, its data files). The page's bundle (`wasm-serve`,
 and the scenarios of `PAGE_SCENARIOS`) also carries the start menu's
@@ -588,12 +723,16 @@ program yet (`PAGE_PROGRAMS`: ROADMAP WA milestone 4 has the plan).
 | 2-4 | the console session's Test frame: pixels' address (0: none), width, height |
 | 5 | the address of the frame's flush count (a u64; it moves when pixels changed) |
 | 6, 7 | the session it shows; a generation bumped when the frame is placed or goes |
-| 8, 9 | a control request (1 state dump, 2 end-of-run report), requests answered |
+| 8, 9 | a control request (1 state dump, 2 end-of-run report, 3 a package, 4 an answer to a want), requests answered |
 | 10, 11 | input written, input read |
 | 12, 13 | the ring's size (256), input the desktop refused |
 | 14 | 1 while something on the console session's desktop takes typed text (`desktop::Typing`; version 2) |
 | 15 | the bridge's area ("The bridge"; 0: none; version 3) |
-| 16... | the ring: 4 words an entry (kind, a, b, c) |
+| 16-20 | a package the page hands over ("Packages"; version 4): its state (0 FREE, 1 ASKED, 2 ROOM, 3 WRITING, 4 WRITTEN, 5 DONE), its length, its name's length, where the kernel made room for both, the kernel's answer |
+| 21-23 | a package the kernel wants ("Packages"; version 5): its serial (bumped per request), the serial the page took, its name's length |
+| 24-39 | its name (at most 64 bytes, little-endian in the words) |
+| 40-42 | the page's answer: the serial it answers, its state (1 fetching, 2 handing over, 3 failed), its value (the percent fetched, or the failure) |
+| 43... | the ring: 4 words an entry (kind, a, b, c) |
 
 Input kinds: 1 pointer (x, y, buttons: 1 left, 2 right, 4 middle), 2
 key (set 1 scan code, unused, bit 0 extended, bit 1 released), 3 wheel
@@ -637,6 +776,37 @@ desktop through `desktop::inject` and bumps `read`.
   `process: the logon's Path=... (Session Manager\Environment)`, the
   PATH cmd searches: a command it cannot find (cmd's "'name' is not
   recognized ...", `%ERRORLEVEL%` 9009) is read against these.
+- A package ("Packages"): the kernel's `web: the page offers packages:
+  nginx` at boot; a click on its tile, `desktop: start menu: Web server
+  (Nginx) is not installed: the page's package nginx is asked for` and
+  `web: package nginx: asked for by the start menu (session 1, its tile
+  "Web server (Nginx)"): request 1 to the page` (or `... not asked for:
+  <why>`, a warn line, a ledger row `web` / `page package not asked
+  for` and the tile's failure 6; `... asked for again` while one is
+  waiting); the page's `web: page: package nginx: asked for by gala
+  (request 1)`, `... fetching 7722738 bytes from <url>`, then `...
+  7722738 bytes in 30 ms, SHA-256 ok; handing it to the kernel` or `...
+  refused: its SHA-256 is <hex>, the manifest says <hex>` (or a name
+  the manifest does not list, a size that is not the manifest's, a
+  fetch that failed: `... failed: not fetched (<why>)`), and `...
+  installed 61 ms after the request` or `... failed: the kernel did not
+  install it: <why> (failure N)`; the kernel's answers as they change,
+  `web: package nginx: the page is fetching it (request 1)`, `... the
+  page checked it against its manifest and hands it over (request 1)`
+  or `... the page did not install it: <why> (request 1, failure N;
+  ...)` (an error line, a ledger row `web` / `page package not
+  installed`; `... the page did not take it` and `... the page did not
+  answer` for the timeouts); the install's `web: package nginx: 7722738
+  bytes from the page: 6 files, 0 hard links`, `... 6 of 6 files added
+  (7541 KiB)` and each file not added with its status, then `web:
+  package nginx: installed (6 files, 0 hard links, 7541 KiB)` or `...
+  not installed: <why>` (an error line and a ledger row `web` / `a
+  package not installed`), `web: package: ...` for a handover it
+  refused (a size, no memory, a page that never wrote it); last `web:
+  package nginx: installed for the start menu's "Web server (Nginx)"
+  (request 1); it starts now` and the start menu's own `desktop: start
+  menu starts Web server (Nginx): C:\nginx\nginx.exe; command line
+  "C:\nginx\nginx.exe" -p C:/nginx/ -c conf/nginx-web.conf`.
 - The loopback stack: `web: network: the loopback stack is up ...` at
   boot (or `... did not start (<why>)`), the stack's `net: ...` counters
   and the sockets still open in the end-of-run report, `statedump: net:

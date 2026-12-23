@@ -1,8 +1,15 @@
 // gala in WebAssembly under Node (ROADMAP WA; docs/GALA_WEB.md): what
 // `cargo xtask wasm-test` runs. Usage:
 //
-//   node wasm/js/node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]
+//   node wasm/js/node-run.mjs [--bundle=<file>] [--packages=<dir>] <module.wasm> [<command line>]
 //
+// --packages=<dir>: the page's packages (`cargo xtask wasm-page`'s, or
+// wasm-test's: the files and the manifest.json that lists them), served
+// over HTTP on 127.0.0.1 as the page's own directory serves them, and
+// offered to gala as the page offers them: named on the boot's command
+// line (`packages=`, the start menu's tiles), and each one gala's start
+// menu asks for fetched, checked against the manifest's SHA-256 and
+// installed as the page does it (package.mjs's servePackages).
 // --bundle=<file>: the files `run=` (or `lxrun=`, a Linux program) runs and
 // loads (xtask's wasm::bundle; kernel/src/web/bundle.rs). `{http_port}` in the command line starts the
 // test HTTP server below on 127.0.0.1 and stands for its port; programs
@@ -37,14 +44,42 @@ import { readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { Gala, CONTROL, hostArch, toPPM } from './gala.mjs';
 import { serveBridge } from './bridge.mjs';
+import { packagesWord, servePackages } from './package.mjs';
+import { createServer } from 'node:http';
+import { resolve as resolvePath } from 'node:path';
 
 const argv = process.argv.slice(2);
 const bundleArg = argv.find((a) => a.startsWith('--bundle='));
-const [modulePath, givenCmdline = ''] = argv.filter((a) => !a.startsWith('--bundle='));
+const packagesArg = argv.find((a) => a.startsWith('--packages='));
+const [modulePath, givenCmdline = ''] = argv.filter((a) => !a.startsWith('--bundle=') && !a.startsWith('--packages='));
 if (!modulePath) {
-  process.stderr.write('usage: node node-run.mjs [--bundle=<file>] <module.wasm> [<command line>]\n');
+  process.stderr.write('usage: node node-run.mjs [--bundle=<file>] [--packages=<dir>] <module.wasm> [<command line>]\n');
   process.exit(64);
 }
+
+// The packages' directory served as the page's is: its manifest.json and
+// the files it lists, nothing else. Resolves to the directory's URL.
+async function servePackagesDir(dir) {
+  const manifest = JSON.parse(readFileSync(resolvePath(dir, 'manifest.json'), 'utf8'));
+  const names = new Set(['manifest.json', ...(manifest.files ?? []).map((f) => f.name)]);
+  const server = createServer((req, res) => {
+    const name = decodeURIComponent(new URL(req.url, 'http://x/').pathname.slice(1));
+    if (req.method !== 'GET' || !names.has(name)) {
+      res.writeHead(404).end();
+      return;
+    }
+    const body = readFileSync(resolvePath(dir, name));
+    res.writeHead(200, { 'Content-Length': body.length }).end(body);
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  server.unref();
+  return `http://127.0.0.1:${server.address().port}/`;
+}
+const packagesDir = packagesArg?.slice('--packages='.length);
+const packagesBase = packagesDir ? await servePackagesDir(packagesDir) : null;
+const packagesManifest = packagesDir
+  ? JSON.parse(readFileSync(resolvePath(packagesDir, 'manifest.json'), 'utf8'))
+  : null;
 // The test HTTP server (test-server.mjs), when the command line asks for
 // its port.
 async function httpServer() {
@@ -57,9 +92,12 @@ async function httpServer() {
 // the host"), as hosthttp_test has it.
 const TEST_HOST = 'hosthttp.test';
 
-const cmdline = givenCmdline.includes('{http_port}')
-  ? givenCmdline.replaceAll('{http_port}', String(await httpServer()))
-  : givenCmdline;
+const cmdline = [
+  givenCmdline.includes('{http_port}')
+    ? givenCmdline.replaceAll('{http_port}', String(await httpServer()))
+    : givenCmdline,
+  packagesWord(packagesManifest),
+].filter(Boolean).join(' ');
 
 const bundle = bundleArg ? new Uint8Array(readFileSync(bundleArg.slice('--bundle='.length))) : null;
 
@@ -94,6 +132,7 @@ const gala = new Gala({
 });
 log(`web: page: Node ${process.version} (JSPI ${gala.jspi ? 'present' : 'missing'}), memory ${gala.memory.buffer.byteLength >> 20} MiB at start, ${gala.cpus} CPUs${bundle ? `, a bundle of ${bundle.byteLength} bytes` : ''}\n`);
 gala.start(await hostArch());
+if (packagesManifest) servePackages(gala, { manifest: packagesManifest, base: packagesBase, log });
 
 // The Workers the page made and the process's memory (Workers as CPUs'
 // measure: each Worker has its own instance of the module).

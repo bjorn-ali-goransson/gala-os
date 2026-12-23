@@ -1040,9 +1040,15 @@ pub fn release_image_holds(node: crate::fs::ramfs::NodeId) {
 }
 
 /// Free frames below which memory is short: a quarter of the machine's,
-/// at least 64 MiB (the file cache's mark too: `persist::evict`).
+/// at least 64 MiB, but never more than half of it (the file cache's
+/// mark too: `persist::evict`). Invariant: a machine with most of its
+/// memory free is not short. Without the cap, one of 128 MiB or less
+/// (the web platform's 64 MiB of frames) was short for good, so every
+/// fault trimmed (`relieve`) and an instruction that needs two image
+/// pages could drop each one while making the other, never ending
+/// (conhost on the web page).
 pub fn low_mark(total: u64) -> u64 {
-    (total / 4).max(64 * 256)
+    (total / 4).max(64 * 256).min(total / 2)
 }
 
 /// While free memory is below the mark, image pages go (`trim`) until it
@@ -1930,6 +1936,21 @@ mod layout_tests {
             let mut got = [0u8; 4096];
             layout.relocated_page(i, 0x10000, &mut got).unwrap();
             assert!(want == got, "page {i}");
+        }
+    }
+
+    /// Memory is short below a quarter of the machine's, at least 64 MiB,
+    /// at most half: a small machine (the web's 64 MiB of frames) with
+    /// most of its memory free is not short.
+    #[test]
+    fn a_machine_with_most_of_its_memory_free_is_not_short() {
+        const MIB: u64 = 256;
+        assert_eq!(low_mark(64 * MIB), 32 * MIB);
+        assert_eq!(low_mark(128 * MIB), 64 * MIB);
+        assert_eq!(low_mark(200 * MIB), 64 * MIB);
+        assert_eq!(low_mark(1024 * MIB), 256 * MIB);
+        for total in [1, 16 * MIB, 64 * MIB, 100 * MIB, 4096 * MIB] {
+            assert!(low_mark(total) <= total / 2, "{total}");
         }
     }
 
