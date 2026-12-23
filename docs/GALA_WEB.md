@@ -144,7 +144,9 @@ it over (WORKFLOW "The website"):
    for it: "Packages"), the loader (`gala.mjs`,
    `worker.mjs`, `page.mjs` and the rest of PAGE_LOADER), busybox-w32's
    corresponding source, its license, Nginx's license
-   (`nginx-LICENSE.txt`, out of the release archive build.sh pins) and
+   (`nginx-LICENSE.txt`, out of the release archive build.sh pins), the
+   license texts of zlib, PCRE2 and OpenSSL built into nginx.exe
+   (`zlib-LICENSE.txt`, `pcre2-LICENCE.txt`, `openssl-LICENSE.txt`) and
    `licenses.txt`, the notice the page links to ("The page's Command
    Prompt"; 3.6 MiB, not downloaded to run the page), and
    `manifest.json`: format 1, the commit, whether the tree had changes

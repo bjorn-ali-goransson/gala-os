@@ -713,7 +713,10 @@ the desktop are the same code.
   the source the PREBUILT archive of the very commit its build script
   checks (xtask refuses a pin that names another); a BSD-licensed one
   with its license (Nginx: `nginx-LICENSE.txt`, out of the release
-  archive its build script pins).
+  archive its build script pins), and the license texts of the
+  libraries built into it (`zlib-LICENSE.txt`, `pcre2-LICENCE.txt`,
+  `openssl-LICENSE.txt`, PREBUILT pins of the files at the tags of the
+  releases its build script names).
 - **Packages** (`web/bundle.rs` `install_package`, wasm/js/package.mjs;
   GALA_WEB "Packages"): what the page does not download at Start, the
   visitor asks for: a bundle of its own beside the page bundle's files

@@ -2715,6 +2715,12 @@ where the site learns it.
   of the release archive (PREBUILT `nginx-source`, which xtask checks
   against user/nginx/build.sh's `VERSION=` and `SHA256=`: rebuilding
   Nginx at another release means re-pinning it in the same change).
+  The same goes for the libraries built into it: the PREBUILT pins
+  `nginx-zlib-license`, `nginx-pcre2-license` and
+  `nginx-openssl-license` are their license files at the release's tag,
+  and xtask refuses one whose URL is not of build.sh's `ZLIB=`, `PCRE2=`
+  or `OPENSSL=`. Re-pinning one means checking that its file is byte
+  for byte the one in the release archive build.sh checks.
 - **The page's packages** (`PAGE_PACKAGES` in xtask/src/wasm.rs; GALA_WEB
   "Packages"): a package is its files, the DLLs its program needs that
   `bundle.bin` lacks (xtask leaves out the ones it has: two files of

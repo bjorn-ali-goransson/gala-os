@@ -2131,6 +2131,7 @@ mod tests {
     /// user/nginx/build.sh builds nginx.exe from.
     #[test]
     fn nginx_source_is_the_built_release() {
+        assert_eq!(nginx_library_licenses().unwrap().len(), 3);
         let (version, pin, path) = nginx_source().unwrap();
         assert!(pin.url.ends_with(&format!("nginx-{version}.tar.gz")), "{}", pin.url);
         assert!(path.ends_with(&format!("nginx-{version}.tar.gz")));
@@ -2611,6 +2612,43 @@ fn nginx_source() -> Result<(String, &'static super::Prebuilt, String)> {
     Ok((version, p, format!("target/prebuilt/{}/{file}", p.name)))
 }
 
+/// The license texts of the libraries built into nginx.exe, as
+/// `(published name, path)`, from their PREBUILT pins; refused unless each
+/// pin's URL names the release user/nginx/build.sh builds (its ZLIB, PCRE2
+/// and OPENSSL), so a version bump there re-pins them too.
+fn nginx_library_licenses() -> Result<Vec<(String, std::path::PathBuf)>> {
+    let path = root().join("user/nginx/build.sh");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path:?}: {e}"))?;
+    let value = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(|v| v.trim().to_string())
+            .ok_or(format!("{path:?}: no {name} line"))
+    };
+    let mut out = Vec::new();
+    for (pin, var, tag, published) in [
+        ("nginx-zlib-license", "ZLIB=", "/v", "zlib-LICENSE.txt"),
+        ("nginx-pcre2-license", "PCRE2=", "/pcre2-", "pcre2-LICENCE.txt"),
+        ("nginx-openssl-license", "OPENSSL=", "/openssl-", "openssl-LICENSE.txt"),
+    ] {
+        let version = value(var)?;
+        let p =
+            super::PREBUILT.iter().find(|p| p.name == pin).ok_or(format!("no PREBUILT {pin}"))?;
+        if !p.url.contains(&format!("{tag}{version}/")) {
+            return Err(format!(
+                "PREBUILT {pin} ({}) is not of user/nginx/build.sh's {var}{version}: \
+                 re-pin it with the build",
+                p.url
+            ));
+        }
+        out.push((
+            published.to_string(),
+            root().join(format!("target/prebuilt/{pin}/{}", p.members[0])),
+        ));
+    }
+    Ok(out)
+}
+
 /// What the page publishes beside its bundle because busybox-w32 is
 /// GPL-2.0 (THIRD_PARTY.md; GALA_WEB "The page's Command Prompt"): the
 /// corresponding source of the busybox.exe it carries (the archive of
@@ -2692,12 +2730,21 @@ fn page_licenses(commit: &str) -> Result<Vec<(String, PathBuf)>> {
          by user/nginx/build.sh in gala's repository, with zlib, PCRE2 and\n\
          OpenSSL built into it (the versions and their sources are in that\n\
          script). Nginx is licensed under the 2-clause BSD license:\n\
-         nginx-LICENSE.txt beside this file. zlib is under the zlib license,\n\
-         PCRE2 under the 3-clause BSD license (with the PCRE2 exception) and\n\
-         OpenSSL under the Apache License 2.0; THIRD_PARTY.md at gala's commit\n\
-         lists them.\n",
+         nginx-LICENSE.txt beside this file. zlib is under the zlib license\n\
+         (zlib-LICENSE.txt), PCRE2 under the 3-clause BSD license with the\n\
+         PCRE2 exception (pcre2-LICENCE.txt) and OpenSSL under the Apache\n\
+         License 2.0 (openssl-LICENSE.txt), each beside this file, as the\n\
+         releases built carry them.\n",
         nginx_pin.url, nginx_pin.checksum
     );
+    let mut library_licenses = Vec::new();
+    for (name, from) in nginx_library_licenses()? {
+        let rel = from.strip_prefix(root()).map_err(|e| format!("{from:?}: {e}"))?;
+        super::fetch_prebuilt(&rel.to_string_lossy())?;
+        let to = out.join(&name);
+        std::fs::copy(&from, &to).map_err(|e| format!("{from:?} to {to:?}: {e}"))?;
+        library_licenses.push((name, to));
+    }
     let notice_file = out.join("licenses.txt");
     std::fs::write(&notice_file, notice).map_err(|e| format!("{notice_file:?}: {e}"))?;
     Ok(vec![
@@ -2705,7 +2752,10 @@ fn page_licenses(commit: &str) -> Result<Vec<(String, PathBuf)>> {
         ("busybox-w32-LICENSE.txt".into(), license_file),
         ("nginx-LICENSE.txt".into(), nginx_license_file),
         ("licenses.txt".into(), notice_file),
-    ])
+    ]
+    .into_iter()
+    .chain(library_licenses)
+    .collect())
 }
 
 /// Now, as RFC 3339 in UTC to the second (the manifest's `built`).
