@@ -158,6 +158,15 @@ Lines that tools and agents rely on:
   the cache` / `changes while in use: its layout built whole (N KiB)`
   when a file an image layout holds is written, truncated or mapped
   writable.
+- `vm: pid N: protection P refused in the view|image at B (mapped M):
+  S` and `vm: pid N: MEM_COMMIT P refused in the view|image at B: ...`
+  when NtProtectVirtualMemory or MEM_COMMIT asks a section's view for
+  more than it was mapped with (STATUS_SECTION_PROTECTION,
+  STATUS_ALREADY_COMMITTED, or a caching modifier's
+  STATUS_INVALID_PAGE_PROTECTION; ARCHITECTURE "Sections"), and
+  `section: pid N: view protection P refused: ...` for a caching
+  modifier at map time: the answer is the program's, the line says why
+  it got it.
 - `process x.exe (pid 4, session 1): starting at ..., personality nt`
   (with `, 32-bit x86 (WOW64)` for a 32-bit program; `wow64:` lines say
   which wow64.dll is used, or why a 32-bit program cannot start, e.g.

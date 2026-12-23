@@ -57,7 +57,10 @@ pub fn access_of(protect: u32) -> Result<Access, NtStatus> {
     {
         return Err(NtStatus::INVALID_PAGE_PROTECTION);
     }
-    if (modifiers & PAGE_NOCACHE != 0) && (modifiers & PAGE_WRITECOMBINE != 0) {
+    // PAGE_NOCACHE and PAGE_WRITECOMBINE go neither together nor with
+    // PAGE_GUARD (Memory Protection Constants).
+    let cache = modifiers & (PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    if cache == PAGE_NOCACHE | PAGE_WRITECOMBINE || (cache != 0 && modifiers & PAGE_GUARD != 0) {
         return Err(NtStatus::INVALID_PAGE_PROTECTION);
     }
     let (read, write, execute) = match base {
@@ -72,6 +75,52 @@ pub fn access_of(protect: u32) -> Result<Access, NtStatus> {
         return Err(NtStatus::INVALID_PAGE_PROTECTION);
     }
     Ok(Access { read, write, execute })
+}
+
+/// The protection a page of a view (MEM_MAPPED or MEM_IMAGE) gets when
+/// `new` is asked of it (NtProtectVirtualMemory, MEM_COMMIT), given the
+/// most its view allows, `max`: the protection the view was mapped with
+/// (an image's is PAGE_EXECUTE_WRITECOPY), itself within the section's
+/// and the handle's (`section::map_view`). VirtualProtect: for mapped
+/// views the new protection "must be compatible with the access
+/// protection specified when the view was mapped".
+///
+/// - Access beyond `max`'s is STATUS_SECTION_PROTECTION: a read-only
+///   view stays read-only, a view mapped without execute never executes.
+/// - Write asked of a copy-on-write view (an image's pages, a
+///   PAGE_WRITECOPY view) is copy-on-write: the write gives the view a
+///   private copy, never the section's shared frame (Windows turns
+///   read/write on an image's pages into copy-on-write).
+/// - Caching modifiers are refused (STATUS_INVALID_PAGE_PROTECTION):
+///   PAGE_NOCACHE "can be used only when allocating private memory",
+///   and a section's frames, which other views and the kernel map
+///   write-back, must not be mapped with another memory type.
+///
+/// Invariant: no user call makes a frame writable through a view unless
+/// the view's maximum allows writing to that frame (a shared one) or the
+/// write is a private copy. Every NT change of a view page's protection
+/// goes through here (`vm::protect`, `vm::allocate`); a copy-on-write
+/// fault's PAGE_READWRITE is set on a page already made private.
+pub fn view_protection(max: u32, new: u32) -> Result<u32, NtStatus> {
+    let want = access_of(new)?;
+    if new & (PAGE_NOCACHE | PAGE_WRITECOMBINE) != 0 {
+        return Err(NtStatus::INVALID_PAGE_PROTECTION);
+    }
+    let have = access_of(max)?;
+    let within = |w: bool, h: bool| !w || h;
+    if !(within(want.read, have.read || have.execute)
+        && within(want.write, have.write)
+        && within(want.execute, have.execute))
+    {
+        return Err(NtStatus::SECTION_PROTECTION);
+    }
+    let copy = matches!(max & 0xff, PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY);
+    let base = match new & 0xff {
+        PAGE_READWRITE if copy => PAGE_WRITECOPY,
+        PAGE_EXECUTE_READWRITE if copy => PAGE_EXECUTE_WRITECOPY,
+        other => other,
+    };
+    Ok((new & !0xff) | base)
 }
 
 /// State of a run of pages inside an allocation.
@@ -289,7 +338,9 @@ pub struct Vad {
     gone_lost: u64,
 }
 
-fn page_round(start: u64, size: u64) -> Result<(u64, u64), NtStatus> {
+/// `[start, start + size)` widened to whole pages; INVALID_PARAMETER if it
+/// runs past the end of the address space.
+pub fn page_round(start: u64, size: u64) -> Result<(u64, u64), NtStatus> {
     let end = start.checked_add(size).ok_or(NtStatus::INVALID_PARAMETER)?;
     let s = start / PAGE * PAGE;
     let e = end.checked_next_multiple_of(PAGE).ok_or(NtStatus::INVALID_PARAMETER)?;
@@ -1033,6 +1084,57 @@ mod tests {
         );
         assert_eq!(access_of(PAGE_NOACCESS | PAGE_GUARD), Err(NtStatus::INVALID_PAGE_PROTECTION));
         assert_eq!(access_of(PAGE_READWRITE | 0x1000), Err(NtStatus::INVALID_PAGE_PROTECTION));
+        for cache in [PAGE_NOCACHE, PAGE_WRITECOMBINE] {
+            assert!(access_of(PAGE_READWRITE | cache).is_ok());
+            assert_eq!(
+                access_of(PAGE_READWRITE | PAGE_GUARD | cache),
+                Err(NtStatus::INVALID_PAGE_PROTECTION)
+            );
+        }
+        assert_eq!(
+            access_of(PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE),
+            Err(NtStatus::INVALID_PAGE_PROTECTION)
+        );
+    }
+
+    #[test]
+    fn views_keep_within_their_mapped_protection() {
+        let denied = Err(NtStatus::SECTION_PROTECTION);
+        // A read-only view: less or the same, never write or execute.
+        assert_eq!(view_protection(PAGE_READONLY, PAGE_READONLY), Ok(PAGE_READONLY));
+        assert_eq!(view_protection(PAGE_READONLY, PAGE_NOACCESS), Ok(PAGE_NOACCESS));
+        let guarded = PAGE_READONLY | PAGE_GUARD;
+        assert_eq!(view_protection(PAGE_READONLY, guarded), Ok(guarded));
+        for more in [
+            PAGE_READWRITE,
+            PAGE_WRITECOPY,
+            PAGE_EXECUTE,
+            PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_WRITECOPY,
+        ] {
+            assert_eq!(view_protection(PAGE_READONLY, more), denied, "{more:#x}");
+        }
+        // A shared read/write view: writes through, or a private copy.
+        assert_eq!(view_protection(PAGE_READWRITE, PAGE_READWRITE), Ok(PAGE_READWRITE));
+        assert_eq!(view_protection(PAGE_READWRITE, PAGE_WRITECOPY), Ok(PAGE_WRITECOPY));
+        assert_eq!(view_protection(PAGE_READWRITE, PAGE_EXECUTE_READ), denied);
+        // Copy-on-write views and images: write is copy-on-write.
+        assert_eq!(view_protection(PAGE_WRITECOPY, PAGE_READWRITE), Ok(PAGE_WRITECOPY));
+        let image = PAGE_EXECUTE_WRITECOPY;
+        assert_eq!(view_protection(image, PAGE_READWRITE), Ok(PAGE_WRITECOPY));
+        assert_eq!(view_protection(image, PAGE_EXECUTE_READWRITE), Ok(image));
+        assert_eq!(
+            view_protection(image, PAGE_EXECUTE_READWRITE | PAGE_GUARD),
+            Ok(image | PAGE_GUARD)
+        );
+        assert_eq!(view_protection(image, PAGE_EXECUTE_READ), Ok(PAGE_EXECUTE_READ));
+        // No caching modifiers on a section's frames; invalid values as
+        // anywhere.
+        let invalid = Err(NtStatus::INVALID_PAGE_PROTECTION);
+        assert_eq!(view_protection(PAGE_READWRITE, PAGE_READWRITE | PAGE_NOCACHE), invalid);
+        assert_eq!(view_protection(image, PAGE_READONLY | PAGE_WRITECOMBINE), invalid);
+        assert_eq!(view_protection(PAGE_READWRITE, 0), invalid);
     }
 
     #[test]

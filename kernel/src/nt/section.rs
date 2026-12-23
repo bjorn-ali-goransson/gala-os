@@ -1688,6 +1688,17 @@ pub fn map_view(
         return Ok(mapped);
     }
     section.allows(protect)?;
+    // A section's frames are mapped write-back by every other view and by
+    // the kernel: no view maps them with another memory type
+    // (`vad::view_protection`, which holds the view to this protection).
+    if protect & (vad::PAGE_NOCACHE | vad::PAGE_WRITECOMBINE) != 0 {
+        crate::info!(
+            "section: pid {}: view protection {protect:#x} refused: caching modifiers are for \
+             private memory (STATUS_INVALID_PAGE_PROTECTION)",
+            process.id
+        );
+        return Err(NtStatus::INVALID_PAGE_PROTECTION);
+    }
     if !offset.is_multiple_of(vad::ALLOCATION_GRANULARITY) {
         return Err(NtStatus::MAPPED_ALIGNMENT);
     }

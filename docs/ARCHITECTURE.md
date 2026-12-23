@@ -4587,7 +4587,14 @@ unless the runs grow, then only the shift of the runs after it (bench
   (STATUS_FREE_VM_NOT_AT_BASE).
   **MEM_RESET** keeps the contents (Windows may discard them; keeping
   them is allowed) and MEM_RESET_UNDO, alone in the allocation type, then
-  succeeds.
+  succeeds. MEM_RESET goes alone too (else STATUS_INVALID_PARAMETER_5),
+  with a valid protection, and a range past the end of the address
+  space is STATUS_INVALID_PARAMETER; whether the range is committed is
+  not checked (not measured on Windows).
+- **Protection modifiers**: PAGE_NOCACHE and PAGE_WRITECOMBINE go neither
+  together nor with PAGE_GUARD (STATUS_INVALID_PAGE_PROTECTION), and not
+  on views ("Sections"). Private uncached memory still aliases the
+  HHDM's write-back mapping of the same frame (a limit).
 - **What went away**: the map keeps the last 32 ranges the process
   unmapped (`vad::Gone`: the range, whether it was released,
   decommitted, or a view of a section or of an image, where the call
@@ -4996,6 +5003,27 @@ address-space teardown never free.
 - **Pagefile-backed sections** own their frames (allocated zeroed on
   first access through any view) and are freed with their last handle
   and view.
+- **A view's maximum protection** is the protection it was mapped with
+  (the VAD allocation's AllocationProtect; an image's is
+  PAGE_EXECUTE_WRITECOPY), itself within the section's and the
+  handle's, checked at map time (`Section::allows`, `view_access`).
+  NtProtectVirtualMemory and MEM_COMMIT on a view's pages go through
+  `vad::view_protection`: access beyond the maximum is
+  STATUS_SECTION_PROTECTION, write asked of a copy-on-write view (an
+  image, a PAGE_WRITECOPY view) becomes copy-on-write, and caching
+  modifiers are STATUS_INVALID_PAGE_PROTECTION, at map time too (a
+  section's frames are mapped write-back everywhere else). MEM_COMMIT in a view committed
+  whole (an image's, a SEC_COMMIT section's) is
+  STATUS_ALREADY_COMMITTED; a SEC_RESERVE section's view commits within
+  its maximum. Each refusal is logged (`vm: pid N: ... refused in the
+  view|image at ...`). **Invariant**: no user call makes a frame
+  writable through a view unless the view's maximum allows writing to
+  that frame (a shared one) or the write is a private copy; the fault
+  path and `sync_range` map a section's frame with the VAD's protection,
+  so the VAD is where it is kept (`views_keep_within_their_mapped_protection`;
+  `section_test`, `cow_test`). Not measured on Windows: the statuses of
+  MEM_COMMIT in a view and of caching modifiers on one, and whether a
+  read-only view may take PAGE_WRITECOPY (refused here).
 - **Rules**: view protections must be a subset of the section's
   (STATUS_SECTION_PROTECTION); offsets are 64 KiB aligned;
   NtFreeVirtualMemory on a view is STATUS_UNABLE_TO_DELETE_SECTION. For

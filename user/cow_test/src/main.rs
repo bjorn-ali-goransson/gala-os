@@ -4,6 +4,12 @@
 //! file writes no longer reach, while other views, untouched pages and the
 //! file itself keep sharing; image views of testdll keep identical code
 //! and their writable data pages become private (PAGE_READWRITE) on write.
+//! A view's protection is the most it can be given: read/write asked of a
+//! copy-on-write view or an image's page is copy-on-write, a read-only
+//! file view cannot be made writable (STATUS_SECTION_PROTECTION), and
+//! MEM_COMMIT in a view committed whole changes nothing
+//! (STATUS_ALREADY_COMMITTED): neither the file nor the image's shared
+//! pages see this process's writes.
 //! Prints `cow_test: ok` or exits with the number of the failing check.
 
 #![no_std]
@@ -17,7 +23,10 @@ static TEST_DLL: &[u8] = include_bytes!(concat!(
 ));
 
 const PAGE_WRITECOPY: u32 = 0x08;
+const FILE_READ_DATA: u32 = 0x01;
 const PAGE_EXECUTE_READ: u32 = 0x20;
+const STATUS_SECTION_PROTECTION: NtStatus = 0xc000_004e;
+const STATUS_ALREADY_COMMITTED: NtStatus = 0xc000_0021;
 const FILE_DISPOSITION_INFORMATION: u32 = 13;
 const SYNC: u32 = FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -126,6 +135,34 @@ fn run() -> Result<(), u32> {
     put(shared + 0x2000, b'S');
     c.eq(at(cow + 0x2000).into(), u64::from(b'S'))?;
 
+    // A copy-on-write view asked for read/write stays copy-on-write: the
+    // write gives it a private copy and never reaches the file.
+    c.eq(protect(cow + 0x2000, 0x1000, PAGE_READWRITE).0.into(), ok)?;
+    put(cow + 0x2000, b'P');
+    c.eq(at(cow + 0x2000).into(), u64::from(b'P'))?;
+    c.eq(at(shared + 0x2000).into(), u64::from(b'S'))?;
+    c.eq(file_byte(file, 0x2000).into(), u64::from(b'S'))?;
+
+    // A view of a file opened for reading only (a read-only section)
+    // cannot be made writable, nor committed again writable.
+    let (s, reader, _) = open_file(&attrs, FILE_READ_DATA | SYNCHRONIZE, SHARE_ALL, SYNC);
+    c.eq(s.into(), ok)?;
+    let (s, ro_section) = create_file_section(reader, None, PAGE_READONLY);
+    c.eq(s.into(), ok)?;
+    let (s, ro, _) = map_view(ro_section, 0, 0, PAGE_READONLY);
+    c.eq(s.into(), ok)?;
+    c.eq(protect(ro, 0x1000, PAGE_READWRITE).0.into(), STATUS_SECTION_PROTECTION.into())?;
+    c.eq(protect(ro, 0x1000, PAGE_EXECUTE_READWRITE).0.into(), STATUS_SECTION_PROTECTION.into())?;
+    c.eq(
+        allocate(ro, 0x1000, MEM_COMMIT, PAGE_READWRITE).0.into(),
+        STATUS_ALREADY_COMMITTED.into(),
+    )?;
+    c.eq(protection(ro), PAGE_READONLY.into())?;
+    c.eq(at(ro + 0x1006).into(), u64::from(b'G'))?;
+    c.eq(unmap_view(ro).into(), ok)?;
+    close(ro_section);
+    close(reader);
+
     for v in [cow, shared] {
         c.eq(unmap_view(v).into(), ok)?;
     }
@@ -156,6 +193,24 @@ fn run() -> Result<(), u32> {
             == core::slice::from_raw_parts(add_b as *const u8, 16)
     };
     c.ok(same, 0)?;
+    let mut code = [0u8; 16];
+    for (i, b) in code.iter_mut().enumerate() {
+        *b = at(add_a + i);
+    }
+    // MEM_COMMIT in an image view (committed whole) changes nothing: its
+    // shared code pages are not made writable.
+    let code_page = add_b & !0xfff;
+    let rwx = PAGE_EXECUTE_READWRITE;
+    c.eq(allocate(code_page, 0x1000, MEM_COMMIT, rwx).0.into(), STATUS_ALREADY_COMMITTED.into())?;
+    c.eq(protection(add_b), PAGE_EXECUTE_READ.into())?;
+    // Read/write on an image's page is copy-on-write: the write is this
+    // view's own.
+    c.eq(protect(add_a, 16, rwx).0.into(), ok)?;
+    c.eq(protection(add_a), PAGE_EXECUTE_WRITECOPY.into())?;
+    put(add_a, 0xcc);
+    c.eq(at(add_a).into(), 0xcc)?;
+    c.eq(protection(add_a), PAGE_EXECUTE_READWRITE.into())?;
+    c.eq(at(add_b).into(), code[0].into())?;
     let (Some(value_a), Some(value_b)) =
         (find_export(a, b"GALA_VALUE"), find_export(b, b"GALA_VALUE"))
     else {
@@ -170,6 +225,26 @@ fn run() -> Result<(), u32> {
     for v in [a, b] {
         c.eq(unmap_view(v).into(), ok)?;
     }
+    // The image's shared pages (what every other process mapping the DLL
+    // there sees) and its file are as they were.
+    let (s, again, _) = map_view(image, 0, 0, PAGE_READWRITE);
+    c.ok(s == STATUS_SUCCESS || s == 0x4000_0003, s.into())?;
+    let Some(add_again) = find_export(again, b"gala_add") else {
+        return c.ok(false, 2);
+    };
+    for (i, &b) in code.iter().enumerate() {
+        c.eq(at(add_again + i).into(), b.into())?;
+    }
+    c.eq(unmap_view(again).into(), ok)?;
+    let (s, buf, _) = allocate(0, TEST_DLL.len(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    c.eq(s.into(), ok)?;
+    // SAFETY: just committed, TEST_DLL.len() bytes, read/write.
+    let on_disk = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, TEST_DLL.len()) };
+    let (s, n) = read_file(dll, on_disk, Some(0));
+    c.eq(s.into(), ok)?;
+    c.eq(n as u64, TEST_DLL.len() as u64)?;
+    c.ok(*on_disk == *TEST_DLL, 0)?;
+    free(buf, 0, MEM_RELEASE);
     close(image);
     c.eq(set_file(dll, FILE_DISPOSITION_INFORMATION, &[1]).into(), ok)?;
     close(dll);
