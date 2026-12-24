@@ -415,6 +415,12 @@ script or `busybox.exe` is missing as skipped with that reason (a round
 that copied only `user/bin` has seven such skips). Copy `user/` (or
 those five directories) and check the count.
 
+A program still running at the timeout is killed and reported as timed
+out. When the kill itself is refused (TerminateProcess answers access
+denied for a process already on its way out), the report says so in
+that program's `skipped` text and the sweep goes on: no one program's
+end may stop the report of the others.
+
 Run it from an ordinary directory, never one under `%TEMP%`: Windows
 treats a temporary path differently, so a test that works from its
 current directory reads that instead of Windows. shell32_test's check
