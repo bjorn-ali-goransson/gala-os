@@ -72,7 +72,16 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
   pull request cancels the older run). Work reaches main through a pull
   request once its checks are green, or by a direct push after the local
   gate (`cargo xtask test`) passed; main's ruleset allows both for now.
-  Its jobs:
+  The workflow's token can read the repository and nothing more
+  (`permissions: contents: read`), every checkout is made with
+  `persist-credentials: false` (no token is left in `.git/config` for a
+  build script or test program to read; nothing in CI pushes), and every
+  action is pinned by its commit with the tag beside it
+  (`actions/checkout@<sha> # v4.4.0`): a tag can be moved, a commit
+  cannot. Moving to a newer release means writing its commit
+  (`git ls-remote --tags https://github.com/actions/<name>` names the
+  commit each tag is at) and its tag, in every workflow that uses it.
+  Its jobs, and `ci-ok` after them ("The two pipelines stay apart"):
   - `linux` (Ubuntu 26.04): the format and clippy lines, `cargo xtask
     lx-expect && git diff --exit-code user/lx`, `cargo xtask test
     --no-boot` (everything but the boots), `cargo xtask export-tests &&
@@ -3071,14 +3080,19 @@ is arranged is easy to break:
   website-only merge starts no QEMU or Windows runner - and publishes no
   release either, since `release.yml` runs off CI's completion.
 - `ci.yml`'s **pull_request** trigger is deliberately *not* path-filtered.
-  The `linux` and `windows` checks are required by the `main-run-ci`
-  ruleset, and a workflow that a path filter skips never reports its
-  checks: the pull request then waits forever for a status that cannot
-  arrive. Instead ci.yml's first job, `changes`, compares the merge base
-  against the head, and the heavy jobs carry
+  The check the `main-run-ci` ruleset requires comes from ci.yml, and a
+  workflow that a path filter skips never reports its checks: the pull
+  request then waits forever for a status that cannot arrive. Instead
+  ci.yml's first job, `changes`, compares the merge base against the
+  head, and the heavy jobs carry
   `if: needs.changes.outputs.code == 'true'`, so on a website-only pull
-  request they are skipped (a skipped job reports a conclusion, which the
-  ruleset accepts) and nothing expensive runs.
+  request they are skipped and nothing expensive runs. The last job,
+  `ci-ok`, gathers every job's conclusion (`if: always()`) and accepts a
+  skipped job only when `changes` succeeded and said `code=false`: GitHub
+  counts a skipped required check as passed, so a required check that
+  can be skipped (a failed `changes` skips everything after it) would
+  let a pull request through with nothing run. `ci-ok` is the check to
+  require, and a new ci.yml job goes in its `needs`.
 
 - The one thing the website takes from the system is the published page
   bundle of "gala in your browser" (above), and it takes it as a file
