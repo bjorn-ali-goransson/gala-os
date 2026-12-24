@@ -842,8 +842,10 @@ export const ar: Record<string, string> = {
     "على حاسوب آخر، افتح محرك الذاكرة المسمّى GALA REPORT ومجلده GALA-REPORT: الملف report-1.txt للإقلاع الأول، وreport-2.txt للذي يليه، وهكذا. وقد يعرض Windows أيضًا أقسام الذاكرة الأخرى، وفيها الصورة، ويعرض تهيئتها: اختر Cancel (إلغاء).",
   "Send it":
     "أرسله",
-  "Please send the report file to gala's developers, also when gala did not start at all: a report of what went wrong on a real machine is what gets it fixed. It is plain text, so you can read all of it before you send it.":
-    "نرجو أن ترسل ملف التقرير إلى مطوّري gala، حتى إن لم يعمل gala إطلاقًا: فتقرير عمّا أخفق على جهاز حقيقي هو ما يتيح إصلاحه. وهو نص عادي، فيمكنك قراءته كله قبل إرساله.",
+  "Please send the report file, also when gala did not start at all: a report of what went wrong on a real machine is what gets it fixed. The button below opens a hardware report on gala's GitHub page, where you name the PC, say what you saw and attach the file. It is plain text, so you can read all of it before you send it.":
+    "نرجو أن ترسل ملف التقرير، حتى إن لم يعمل gala إطلاقًا: فتقرير عمّا أخفق على جهاز حقيقي هو ما يتيح إصلاحه. يفتح الزر أدناه تقريرًا عن العتاد في صفحة gala على GitHub، تذكر فيه اسم الحاسوب وما رأيته وترفق الملف. وهو نص عادي، فيمكنك قراءته كله قبل إرساله.",
+  "Send a hardware report on GitHub":
+    "أرسل تقريرًا عن العتاد على GitHub",
   "What the file holds: the processor, the firmware and the PC's maker, model and BIOS version, the memory, the ACPI tables, every PCI device with the driver gala has for it (or none), the USB devices, the disks, the screen, the keyboard and mouse, and gala's log of the boot. Serial numbers and network (MAC) addresses are left out.":
     "ما يحويه الملف: المعالج، والبرنامج الثابت مع الشركة المصنّعة للحاسوب وطرازه وإصدار BIOS، والذاكرة، وجداول ACPI، وكل جهاز PCI مع المُشغّل الذي لدى gala له (أو لا شيء)، وأجهزة USB، والأقراص، والشاشة، ولوحة المفاتيح والفأرة، وسجلّ gala للإقلاع. وتُستبعد الأرقام التسلسلية وعناوين الشبكة (MAC).",
   "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).":

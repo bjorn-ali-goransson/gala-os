@@ -14,6 +14,7 @@ import {
   repoTools,
   report,
   reportImage,
+  reportIssueUrl,
   shots,
   statusLabel,
   toolGroups,
@@ -173,6 +174,11 @@ function ReportPart() {
           </li>
         ))}
       </ol>
+      <p className="dl-links">
+        <a className="btn" href={reportIssueUrl}>
+          {t("Send a hardware report on GitHub")}
+        </a>
+      </p>
       <p>{r.holds}</p>
     </div>
   );

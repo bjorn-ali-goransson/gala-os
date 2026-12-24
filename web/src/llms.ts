@@ -18,6 +18,7 @@ import {
   repoTools,
   report,
   reportImage,
+  reportIssueUrl,
   statusLabel,
   toolGroups,
   usb,
@@ -222,6 +223,8 @@ export function llmsText(): string {
     out.push(step.body);
     out.push("");
   });
+  out.push(`Send it here: ${reportIssueUrl}`);
+  out.push("");
   out.push(report.holds);
   out.push("");
 

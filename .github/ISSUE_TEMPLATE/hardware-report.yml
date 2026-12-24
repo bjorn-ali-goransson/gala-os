@@ -1,0 +1,33 @@
+name: Hardware report
+description: What gala found on a PC it booted on, from the hardware report image (gala-report.iso).
+title: "Hardware report: "
+labels: ["hardware report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for trying gala on your PC. The report image wrote a text
+        file, `GALA-REPORT/report-<n>.txt`, on the stick's drive named
+        GALA REPORT. It leaves out serial numbers and network (MAC)
+        addresses; read it before you attach it if you like.
+  - type: input
+    id: machine
+    attributes:
+      label: The PC
+      description: Its maker and model, as you know it (the report names what the firmware says too).
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What you saw
+      description: How far gala got on the screen (the desktop, a message, nothing at all), and anything you did.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: The report file
+      description: Drag report-<n>.txt here (each boot writes the next number; attach the latest, or all of them). If gala did not start at all and no file was written, say so.
+    validations:
+      required: true

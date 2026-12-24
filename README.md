@@ -474,6 +474,10 @@ so the result can be read on any other computer and sent back.
    boot's, `report-2.txt` the next one's, and so on. Windows may also
    show the stick's other partitions (the image's own) and offer to
    format them: say **Cancel**, formatting erases the image.
+6. Send it as a hardware report on GitHub (the "Hardware report" issue
+   form: https://github.com/bjorn-ali-goransson/gala-os/issues/new?template=hardware-report.yml),
+   with the PC's maker and model and what the screen showed, and the
+   file attached; also when gala did not start at all.
 
 The report is plain text: the processor and its features, the firmware
 (UEFI or BIOS, SMBIOS: the maker, model and BIOS version), the memory

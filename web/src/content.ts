@@ -1040,6 +1040,11 @@ export const reportImage = {
 
 /** Using the hardware report image (the USB section's last part; kernel
  * hwreport, README "First boot on hardware"). */
+/** Where a hardware report is sent: a new issue on gala's repository with
+ * the hardware report form (.github/ISSUE_TEMPLATE/hardware-report.yml). */
+export const reportIssueUrl =
+  "https://github.com/bjorn-ali-goransson/gala-os/issues/new?template=hardware-report.yml";
+
 export const report: { title: string; intro: string; steps: UsbStep[]; holds: string } = {
   title: "Tell us how your PC did",
   intro:
@@ -1059,7 +1064,7 @@ export const report: { title: string; intro: string; steps: UsbStep[]; holds: st
     },
     {
       title: "Send it",
-      body: "Please send the report file to gala's developers, also when gala did not start at all: a report of what went wrong on a real machine is what gets it fixed. It is plain text, so you can read all of it before you send it.",
+      body: "Please send the report file, also when gala did not start at all: a report of what went wrong on a real machine is what gets it fixed. The button below opens a hardware report on gala's GitHub page, where you name the PC, say what you saw and attach the file. It is plain text, so you can read all of it before you send it.",
     },
   ],
   holds:
