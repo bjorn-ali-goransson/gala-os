@@ -27,7 +27,7 @@
 //! The driver is generic over `hw::Platform` so that its logic runs on
 //! the host against a model of a controller (`tests`).
 
-use super::{cdc, hid, serial, touch};
+use super::{cdc, hid, serial, storage, touch};
 use crate::disk::hw::{self, MS, Mem, Platform, SECOND};
 
 // Capability registers.
@@ -98,7 +98,9 @@ const TRB_IDT: u32 = 1 << 6;
 const TRB_DIR_IN: u32 = 1 << 16;
 
 const CC_SUCCESS: u8 = 1;
+const CC_STALL: u8 = 6;
 const CC_SHORT_PACKET: u8 = 13;
+const TRB_STOP_ENDPOINT: u32 = 15;
 
 const PAGE: usize = 4096;
 /// TRBs in a ring (a page), the last a Link TRB.
@@ -123,6 +125,13 @@ const NET_SLOTS: usize = 8;
 /// a transfer of up to `SER_SLOT` bytes.
 const SER_SLOT: usize = 512;
 const SER_SLOTS: usize = 8;
+/// A stick's bounce buffer: 64 KiB, of which a 32 KiB window that does
+/// not cross a 64 KiB boundary (a TRB's buffer may not: xHCI 1.2,
+/// 6.4.1) carries every phase of a command, one TRB each.
+const MSC_BUF: usize = 64 * 1024;
+pub const MSC_WINDOW: usize = 32 * 1024;
+/// The devices seen (set up or not) the hardware report lists.
+pub const SEEN: usize = 16;
 /// HID transfer events read by `drain` and not yet by `poll`.
 const PENDING: usize = MAX_DEVICES * INTERRUPT_TRBS;
 /// Events a command's or a control transfer's wait passed over, kept for
@@ -183,7 +192,7 @@ impl core::fmt::Display for Error {
             Error::NoEvent(what) => write!(f, "no completion for {what}"),
             Error::Descriptor(what) => write!(f, "bad descriptor: {what}"),
             Error::NoInterface => f.write_str(
-                "no HID keyboard or mouse interface, nor a CDC Ethernet or USB serial function",
+                "no HID keyboard or mouse interface, nor a CDC Ethernet, USB serial or Bulk-Only mass storage function",
             ),
             Error::NoSlot => f.write_str("no device slot left"),
         }
@@ -270,6 +279,8 @@ pub enum Kind {
     Net(cdc::Model),
     /// A serial adapter (`Xhci::serial_send`, `serial_receive`).
     Serial(serial::Model),
+    /// A USB stick (Bulk-Only mass storage; `Xhci::storage_start`).
+    Storage,
 }
 
 impl Kind {
@@ -281,6 +292,7 @@ impl Kind {
             Kind::Touch(_) => "touch screen",
             Kind::Net(model) => model.name(),
             Kind::Serial(model) => model.name(),
+            Kind::Storage => "mass storage",
         }
     }
 }
@@ -321,9 +333,59 @@ struct Device<M> {
     configurations: u8,
     net: Option<Net<M>>,
     ser: Option<Ser<M>>,
+    msc: Option<Msc<M>>,
     /// Which device set up since the controller started this is (from
     /// 1): an adapter unplugged and plugged in again is another.
     id: u32,
+    /// bDeviceClass, and the interfaces of its first configuration (class,
+    /// subclass, protocol), for the hardware report.
+    class: u8,
+    interfaces: [(u8, u8, u8); 4],
+    n_interfaces: u8,
+}
+
+/// A stick's bulk endpoints, its bounce buffer and the transfer in
+/// flight (one at a time: a Bulk-Only command's phases follow each
+/// other).
+struct Msc<M> {
+    function: storage::Function,
+    in_dci: u8,
+    out_dci: u8,
+    in_ring: Ring<M>,
+    out_ring: Ring<M>,
+    buf: M,
+    /// Where in `buf` the window starts.
+    window: usize,
+    /// The transfer queued: its DCI, its TRB's address, the bytes asked.
+    busy: Option<(u8, u64, usize)>,
+    /// Its completion once `drain` read it: the completion code and the
+    /// bytes not moved.
+    done: Option<(u8, usize)>,
+    /// Get Max LUN's answer (0 when the stick stalled it: one LUN).
+    max_lun: u8,
+}
+
+/// A device the controller saw on a port, set up or not: what the
+/// hardware report lists (ARCHITECTURE "The hardware report").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub port: u8,
+    pub speed: u32,
+    /// Zero when the device did not get as far as its descriptor.
+    pub vendor: u16,
+    pub product: u16,
+    pub class: u8,
+    pub interfaces: [(u8, u8, u8); 4],
+    pub n_interfaces: u8,
+    /// What it is read as, or None and why not.
+    pub kind: Option<&'static str>,
+    pub error: Option<Error>,
+}
+
+impl Seen {
+    pub fn speed_name(&self) -> &'static str {
+        speed_name(self.speed)
+    }
 }
 
 /// An Ethernet function's bulk endpoints and their buffers.
@@ -639,9 +701,21 @@ struct Hc<P: Platform> {
     port_events: u64,
     /// Transfer events of a disabled slot, dropped.
     stale: u64,
+    /// The devices seen on the ports, set up or not (the hardware
+    /// report's), and those past SEEN not kept.
+    seen: [Option<Seen>; SEEN],
+    seen_lost: u32,
 }
 
 impl<P: Platform> Hc<P> {
+    /// Keeps what was seen of a device for the hardware report.
+    fn note(&mut self, seen: Seen) {
+        match self.seen.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => *slot = Some(seen),
+            None => self.seen_lost += 1,
+        }
+    }
+
     fn alloc(&mut self, bytes: usize) -> Result<P::Mem, Error> {
         let m = self.p.alloc(bytes).ok_or(Error::NoMemory)?;
         if !self.ac64 && m.phys() + m.len() as u64 > 1 << 32 {
@@ -995,7 +1069,11 @@ impl<P: Platform> Hc<P> {
             configurations: 0,
             net: None,
             ser: None,
+            msc: None,
             id: 0,
+            class: 0,
+            interfaces: [(0, 0, 0); 4],
+            n_interfaces: 0,
         })
     }
 
@@ -1040,6 +1118,7 @@ impl<P: Platform> Hc<P> {
         let ids = dev.buf.read32(DATA_AT + 8);
         dev.vendor = ids as u16;
         dev.product = (ids >> 16) as u16;
+        dev.class = dev.buf.read32(DATA_AT + 4) as u8;
         dev.configurations = (dev.buf.read32(DATA_AT + 16) >> 8) as u8;
         Ok(())
     }
@@ -1051,6 +1130,7 @@ impl<P: Platform> Hc<P> {
     fn configure(&mut self, dev: &mut Device<P::Mem>) -> Result<Kind, Error> {
         let mut net = None;
         let mut ser = None;
+        let mut msc = None;
         for index in 0..dev.configurations.max(1) {
             let value = 0x0200 | u16::from(index);
             self.get_descriptor(dev, value, 9)?;
@@ -1063,6 +1143,9 @@ impl<P: Platform> Hc<P> {
             let mut desc = [0u8; DATA_LEN];
             let desc = &mut desc[..usize::from(total)];
             dev.buf.copy_out(DATA_AT, desc);
+            if index == 0 {
+                note_interfaces(dev, desc);
+            }
             if let Some(hid) = find_hid(desc) {
                 return self.configure_hid(dev, hid);
             }
@@ -1073,11 +1156,15 @@ impl<P: Platform> Hc<P> {
                 ser = serial::find_acm(desc)
                     .or_else(|| serial::find_ftdi(dev.vendor, dev.product, desc));
             }
+            if msc.is_none() {
+                msc = storage::find(desc);
+            }
         }
-        match (net, ser) {
-            (Some(function), _) => self.configure_net(dev, function),
-            (None, Some(function)) => self.configure_serial(dev, function),
-            (None, None) => Err(Error::NoInterface),
+        match (net, ser, msc) {
+            (Some(function), _, _) => self.configure_net(dev, function),
+            (None, Some(function), _) => self.configure_serial(dev, function),
+            (None, None, Some(function)) => self.configure_storage(dev, function),
+            (None, None, None) => Err(Error::NoInterface),
         }
     }
 
@@ -1514,6 +1601,68 @@ impl<P: Platform> Hc<P> {
         Ok(Kind::Serial(function.model))
     }
 
+    /// Configures the device for its Bulk-Only mass-storage interface:
+    /// the bulk endpoints, the configuration, the interface's setting,
+    /// Get Max LUN (BOT 3.2; a stick with one LUN may stall it). The
+    /// stick is readied and read by `storage::Bot` through
+    /// `Xhci::storage_start` and `storage_poll`, outside set-up.
+    fn configure_storage(
+        &mut self,
+        dev: &mut Device<P::Mem>,
+        function: storage::Function,
+    ) -> Result<Kind, Error> {
+        let (bin, bout) = (function.bulk_in, function.bulk_out);
+        if bin.mps == 0 || bout.mps == 0 {
+            return Err(Error::Descriptor("bulk endpoint packet size 0"));
+        }
+        let buf = self.alloc(MSC_BUF)?;
+        let off = (buf.phys() % MSC_BUF as u64) as usize;
+        let window = if off + MSC_WINDOW <= MSC_BUF { 0 } else { MSC_BUF - off };
+        let (in_dci, out_dci, in_ring, out_ring) =
+            self.configure_endpoints(dev, bin, bout, None, MSC_WINDOW)?;
+        // SET_CONFIGURATION.
+        self.control(dev, 0x00, 9, u16::from(function.configuration), 0, 0)?;
+        let iface = u16::from(function.interface);
+        if function.alt != 0 {
+            // SET_INTERFACE: the Bulk-Only setting.
+            self.control(dev, 0x01, 11, u16::from(function.alt), iface, 0)?;
+        }
+        let max_lun = match self.control(dev, 0xa1, storage::REQUEST_MAX_LUN, 0, iface, 1) {
+            Ok(()) => dev.buf.read32(DATA_AT) as u8 & 0x0f,
+            Err(_) => {
+                self.recover_ep0(dev)?;
+                0
+            }
+        };
+        log!(
+            info,
+            "usb: mass storage on port {} ({:04x}:{:04x}), interface {} setting {}, bulk in {:#x}/{} out {:#x}/{}, {} LUN(s) (LUN 0 read)",
+            dev.port,
+            dev.vendor,
+            dev.product,
+            function.interface,
+            function.alt,
+            bin.address,
+            bin.mps,
+            bout.address,
+            bout.mps,
+            u32::from(max_lun) + 1
+        );
+        dev.msc = Some(Msc {
+            function,
+            in_dci,
+            out_dci,
+            in_ring,
+            out_ring,
+            buf,
+            window,
+            busy: None,
+            done: None,
+            max_lun,
+        });
+        Ok(Kind::Storage)
+    }
+
     /// Queues a bulk IN transfer into a serial adapter's rx slot `k`.
     fn queue_ser_rx(ser: &mut Ser<P::Mem>, k: usize) {
         let at = ser.rx.phys() + (k * SER_SLOT) as u64;
@@ -1794,6 +1943,8 @@ impl<P: Platform> Xhci<P> {
             gone: 0,
             port_events: 0,
             stale: 0,
+            seen: [None; SEEN],
+            seen_lost: 0,
         };
         log!(
             info,
@@ -2136,6 +2287,20 @@ impl<P: Platform> Xhci<P> {
                 continue;
             }
             let cc = completion(&ev);
+            // A stick's transfer, failed or not: `storage_poll` says what
+            // its completion means (a stall is part of Bulk-Only's
+            // protocol, not a broken device).
+            if let Some(msc) = dev.msc.as_mut()
+                && (dci == msc.in_dci || dci == msc.out_dci)
+            {
+                match msc.busy {
+                    Some((d, at, _)) if d == dci && param(&ev) == at => {
+                        msc.done = Some((cc, (ev[2] & 0xff_ffff) as usize));
+                    }
+                    _ => self.hc.stray(&ev),
+                }
+                continue;
+            }
             if !matches!(cc, CC_SUCCESS | CC_SHORT_PACKET) {
                 self.stats.errors += 1;
                 dev.dead = true;
@@ -2799,6 +2964,177 @@ impl<P: Platform> Xhci<P> {
         Ok(())
     }
 
+    /// The devices seen on the ports since the controller started (set
+    /// up or not), and how many more there were than SEEN.
+    pub fn seen(&self) -> (impl Iterator<Item = &Seen> + '_, u32) {
+        (self.hc.seen.iter().flatten(), self.hc.seen_lost)
+    }
+
+    /// The sticks in use: each one's id into `out`; how many.
+    pub fn storage_ids(&self, out: &mut [u32]) -> usize {
+        let mut n = 0;
+        for d in self.devices.iter().flatten().filter(|d| !d.dead && d.msc.is_some()) {
+            if let Some(slot) = out.get_mut(n) {
+                *slot = d.id;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Stick `id`'s port, vendor and product, and its LUNs.
+    pub fn storage_device(&self, id: u32) -> Option<(u8, u16, u16, u8)> {
+        let d = self.devices.iter().flatten().find(|d| d.id == id && !d.dead)?;
+        Some((d.port, d.vendor, d.product, d.msc.as_ref()?.max_lun + 1))
+    }
+
+    fn msc_dev(&mut self, id: u32) -> Result<&mut Device<P::Mem>, storage::Fail> {
+        self.devices
+            .iter_mut()
+            .flatten()
+            .find(|d| d.id == id && !d.dead && d.msc.is_some())
+            .ok_or(storage::Fail::Gone)
+    }
+
+    /// Queues one bulk transfer on stick `id`: `data` out (OUT), or `len`
+    /// bytes in; at most MSC_WINDOW bytes, one TRB in the window.
+    /// `storage_poll` says when it is done.
+    pub fn storage_start(
+        &mut self,
+        id: u32,
+        out: Option<&[u8]>,
+        len: usize,
+    ) -> Result<(), storage::Fail> {
+        let dev = self.msc_dev(id)?;
+        let slot = dev.slot;
+        let Some(msc) = dev.msc.as_mut() else { return Err(storage::Fail::Gone) };
+        if msc.busy.is_some() {
+            return Err(storage::Fail::Code(0));
+        }
+        let len = out.map_or(len, <[u8]>::len).min(MSC_WINDOW);
+        if let Some(data) = out {
+            msc.buf.copy_in(msc.window, &data[..len]);
+        }
+        let at = msc.buf.phys() + msc.window as u64;
+        let trb = [at as u32, (at >> 32) as u32, len as u32, TRB_NORMAL << 10 | TRB_IOC | TRB_ISP];
+        let (dci, ring) = match out {
+            Some(_) => (msc.out_dci, &mut msc.out_ring),
+            None => (msc.in_dci, &mut msc.in_ring),
+        };
+        let trb_at = ring.push(trb);
+        msc.busy = Some((dci, trb_at, len));
+        msc.done = None;
+        self.hc.ring(slot, u32::from(dci));
+        Ok(())
+    }
+
+    /// Whether stick `id`'s transfer is done (the controller's events read
+    /// first): the bytes moved, an IN transfer's copied into `into`; a
+    /// stall (the endpoint is halted until `storage_clear_halt`) or
+    /// another failure.
+    pub fn storage_poll(
+        &mut self,
+        id: u32,
+        into: &mut [u8],
+    ) -> Option<Result<usize, storage::Fail>> {
+        self.drain(RING_TRBS);
+        let dev = match self.msc_dev(id) {
+            Ok(d) => d,
+            Err(e) => return Some(Err(e)),
+        };
+        let msc = dev.msc.as_mut()?;
+        let (cc, residual) = msc.done.take()?;
+        let (dci, _, len) = msc.busy.take()?;
+        let moved = len.saturating_sub(residual);
+        match cc {
+            CC_SUCCESS | CC_SHORT_PACKET => {
+                if dci == msc.in_dci {
+                    let n = moved.min(into.len());
+                    msc.buf.copy_out(msc.window, &mut into[..n]);
+                }
+                Some(Ok(moved))
+            }
+            CC_STALL => Some(Err(storage::Fail::Stall)),
+            cc => Some(Err(storage::Fail::Code(cc))),
+        }
+    }
+
+    /// Clears stick `id`'s halted bulk endpoint (OUT or IN): the
+    /// controller's Reset Endpoint and its dequeue pointer set past the
+    /// transfer (xHCI 1.2, 4.6.8, 4.6.10), then the device's
+    /// CLEAR_FEATURE(ENDPOINT_HALT) (USB 2.0, 9.4.1), which also resets
+    /// its data toggle.
+    pub fn storage_clear_halt(&mut self, id: u32, out: bool) -> Result<(), storage::Fail> {
+        let index = self
+            .devices
+            .iter()
+            .position(|d| d.as_ref().is_some_and(|d| d.id == id && !d.dead && d.msc.is_some()))
+            .ok_or(storage::Fail::Gone)?;
+        let Some(mut dev) = self.devices[index].take() else { return Err(storage::Fail::Gone) };
+        let r = self.clear_halt(&mut dev, out);
+        self.devices[index] = Some(dev);
+        r.map_err(|e| {
+            log!(warn, "usb: mass storage: halt not cleared ({e})");
+            storage::Fail::Gone
+        })
+    }
+
+    fn clear_halt(&mut self, dev: &mut Device<P::Mem>, out: bool) -> Result<(), Error> {
+        let slot = u32::from(dev.slot) << 24;
+        let Some(msc) = dev.msc.as_mut() else { return Err(Error::NoInterface) };
+        msc.busy = None;
+        msc.done = None;
+        let (dci, ring, address) = if out {
+            (msc.out_dci, &msc.out_ring, msc.function.bulk_out.address)
+        } else {
+            (msc.in_dci, &msc.in_ring, msc.function.bulk_in.address)
+        };
+        let ep = u32::from(dci) << 16;
+        let deq = (ring.mem.phys() + (ring.enq * 16) as u64) | u64::from(ring.cycle);
+        // Reset Endpoint answers Context State Error on an endpoint that
+        // is not halted (the device stalled, the controller did not see
+        // it so): the dequeue pointer is set all the same.
+        let _ = self.hc.command([0, 0, 0, TRB_RESET_ENDPOINT << 10 | slot | ep]);
+        self.hc.command([
+            deq as u32,
+            (deq >> 32) as u32,
+            0,
+            TRB_SET_TR_DEQUEUE << 10 | slot | ep,
+        ])?;
+        self.hc.control(dev, 0x02, 1, 0, u16::from(address), 0)
+    }
+
+    /// The Bulk-Only Mass Storage Reset class request to stick `id`.
+    pub fn storage_reset(&mut self, id: u32) -> Result<(), storage::Fail> {
+        let index = self
+            .devices
+            .iter()
+            .position(|d| d.as_ref().is_some_and(|d| d.id == id && !d.dead && d.msc.is_some()))
+            .ok_or(storage::Fail::Gone)?;
+        let Some(mut dev) = self.devices[index].take() else { return Err(storage::Fail::Gone) };
+        let iface = dev.msc.as_ref().map_or(0, |m| u16::from(m.function.interface));
+        let r = self.hc.control_out(&mut dev, 0x21, storage::REQUEST_RESET, 0, iface, &[]);
+        self.devices[index] = Some(dev);
+        r.map_err(|e| {
+            log!(warn, "usb: mass storage: Bulk-Only reset not taken ({e})");
+            storage::Fail::Gone
+        })
+    }
+
+    /// Gives up on stick `id` (a transfer that never completed): its
+    /// endpoints stopped and the device no longer used.
+    pub fn storage_abandon(&mut self, id: u32) {
+        let Ok(dev) = self.msc_dev(id) else { return };
+        dev.dead = true;
+        let slot = u32::from(dev.slot) << 24;
+        let dcis = dev.msc.as_ref().map(|m| [m.in_dci, m.out_dci]);
+        for dci in dcis.into_iter().flatten() {
+            let _ =
+                self.hc.command([0, 0, 0, TRB_STOP_ENDPOINT << 10 | slot | u32::from(dci) << 16]);
+        }
+        self.stats.errors += 1;
+    }
+
     /// Events no one asked for, since the start.
     pub fn strays(&self) -> u64 {
         self.hc.strays
@@ -2877,6 +3213,7 @@ fn connected_ports<P: Platform>(hc: &mut Hc<P>) -> [Option<(u8, u32)>; 32] {
             hc.p.write32(r, v & PORT_PRESERVE | PORT_PR);
             if !hw::wait_for(&hc.p, 500 * MS, |p| p.read32(r) & PORT_PRC != 0) {
                 log!(warn, "usb: port {port}: reset did not complete");
+                hc.note(port_failure(port, "the port's reset"));
                 continue;
             }
             // The reset recovery time (USB 2.0, 7.1.7.5).
@@ -2886,6 +3223,7 @@ fn connected_ports<P: Platform>(hc: &mut Hc<P>) -> [Option<(u8, u32)>; 32] {
         hc.p.write32(r, v & PORT_PRESERVE | PORT_CHANGES);
         if v & PORT_PED == 0 {
             log!(warn, "usb: port {port}: device present but the port is not enabled");
+            hc.note(port_failure(port, "the port to be enabled"));
             continue;
         }
         let speed = v >> 10 & 0xf;
@@ -2896,6 +3234,21 @@ fn connected_ports<P: Platform>(hc: &mut Hc<P>) -> [Option<(u8, u32)>; 32] {
         }
     }
     out
+}
+
+/// A device on `port` that never got as far as a slot.
+fn port_failure(port: u8, what: &'static str) -> Seen {
+    Seen {
+        port,
+        speed: 0,
+        vendor: 0,
+        product: 0,
+        class: 0,
+        interfaces: [(0, 0, 0); 4],
+        n_interfaces: 0,
+        kind: None,
+        error: Some(Error::Timeout(what)),
+    }
 }
 
 fn speed_name(speed: u32) -> &'static str {
@@ -2909,8 +3262,62 @@ fn speed_name(speed: u32) -> &'static str {
     }
 }
 
+/// What the hardware report keeps of `dev`.
+fn seen_of<M>(dev: &Device<M>, kind: Option<&'static str>, error: Option<Error>) -> Seen {
+    Seen {
+        port: dev.port,
+        speed: dev.speed,
+        vendor: dev.vendor,
+        product: dev.product,
+        class: dev.class,
+        interfaces: dev.interfaces,
+        n_interfaces: dev.n_interfaces,
+        kind,
+        error,
+    }
+}
+
+/// The interfaces of a device's first configuration (class, subclass,
+/// protocol of each first setting), for the hardware report.
+fn note_interfaces<M>(dev: &mut Device<M>, desc: &[u8]) {
+    let mut at = 0;
+    dev.n_interfaces = 0;
+    while at + 2 <= desc.len() {
+        let len = usize::from(desc[at]);
+        if len < 2 || at + len > desc.len() {
+            break;
+        }
+        let d = &desc[at..at + len];
+        if d[1] == 4
+            && len >= 9
+            && d[3] == 0
+            && usize::from(dev.n_interfaces) < dev.interfaces.len()
+        {
+            dev.interfaces[usize::from(dev.n_interfaces)] = (d[5], d[6], d[7]);
+            dev.n_interfaces += 1;
+        }
+        at += len;
+    }
+}
+
 fn setup<P: Platform>(hc: &mut Hc<P>, port: u8, speed: u32) -> Result<Device<P::Mem>, Error> {
-    let mut dev = hc.address(port, speed)?;
+    let mut dev = match hc.address(port, speed) {
+        Ok(dev) => dev,
+        Err(e) => {
+            hc.note(Seen {
+                port,
+                speed,
+                vendor: 0,
+                product: 0,
+                class: 0,
+                interfaces: [(0, 0, 0); 4],
+                n_interfaces: 0,
+                kind: None,
+                error: Some(e),
+            });
+            return Err(e);
+        }
+    };
     log!(
         info,
         "usb: port {port}: device {:04x}:{:04x} on slot {}",
@@ -2921,10 +3328,20 @@ fn setup<P: Platform>(hc: &mut Hc<P>, port: u8, speed: u32) -> Result<Device<P::
     let kind = match hc.configure(&mut dev) {
         Ok(kind) => kind,
         Err(e) => {
+            hc.note(seen_of(&dev, None, Some(e)));
+            if dev.class == 9 {
+                log!(
+                    warn,
+                    "usb: port {port}: a hub ({:04x}:{:04x}); gala drives no hubs, so the devices behind it are not seen",
+                    dev.vendor,
+                    dev.product
+                );
+            }
             hc.release(dev);
             return Err(e);
         }
     };
+    hc.note(seen_of(&dev, Some(kind.name()), None));
     log!(info, "usb: {} on port {port}", kind.name());
     dev.kind = Some(kind);
     Ok(dev)

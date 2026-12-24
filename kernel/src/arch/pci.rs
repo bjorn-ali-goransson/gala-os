@@ -181,6 +181,28 @@ pub fn ecam_offset(ecam: crate::boot::acpi::Ecam, at: Address, offset: u8) -> Op
     )
 }
 
+/// The functions a driver took (`claim`): the hardware report's "driver"
+/// column (ARCHITECTURE "The hardware report").
+static CLAIMS: crate::sync::IrqMutex<[Option<(Address, &'static str)>; 32]> =
+    crate::sync::IrqMutex::new([None; 32]);
+
+/// Says that `driver` took function `at` (when it chose it, before it
+/// set it up: whether that worked is the driver's log line).
+pub fn claim(at: Address, driver: &'static str) {
+    let mut claims = CLAIMS.lock();
+    if claims.iter().flatten().any(|c| c.0 == at) {
+        return;
+    }
+    if let Some(slot) = claims.iter_mut().find(|c| c.is_none()) {
+        *slot = Some((at, driver));
+    }
+}
+
+/// The driver that took function `at`, if one did.
+pub fn claimed(at: Address) -> Option<&'static str> {
+    CLAIMS.lock().iter().flatten().find(|c| c.0 == at).map(|c| c.1)
+}
+
 /// Calls `f` for every function on every bus.
 pub fn for_each(mut f: impl FnMut(&Function)) {
     for bus in 0..=255u8 {
