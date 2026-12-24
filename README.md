@@ -2,10 +2,11 @@
 
 ![Gala - the Saudi operating system](docs/images/gala-banner.png)
 
-gala is a from-scratch x86_64 kernel in Rust that runs unmodified 64-bit
-Windows programs. It implements the Windows NT system call interface and
-ships its own clean-room `ntdll.dll`, `kernel32.dll`, `msvcrt.dll`,
-`ws2_32.dll` and about fifty other system DLLs, so `.exe` files built for
+gala is a from-scratch x86_64 kernel in Rust (an aarch64 port is in
+progress) that runs unmodified 64-bit and 32-bit Windows programs. It
+implements the Windows NT system call interface and ships its own
+clean-room `ntdll.dll`, `kernel32.dll`, `msvcrt.dll`, `ws2_32.dll` and
+about ninety other system DLLs, so `.exe` files built for
 Windows (by MSVC, mingw-w64, Go or Rust, or downloaded as their makers
 ship them) run on it as they are. A Linux personality on the same core
 runs static Linux programs: busybox's shell and tools, its httpd and
@@ -190,23 +191,24 @@ window drawn and clicked (`lx_gtk`; ROADMAP items LX and LD).
 
 ### Not there yet
 
-- **Few drivers.** Storage is virtio-blk, the network card virtio-net,
-  the screen the bootloader's framebuffer or a virtio-gpu (2D), input a
-  PS/2 keyboard and mouse; devices are polled (no device interrupts). On
-  a real PC gala boots from a CD or USB stick and runs the programs on
-  its command line, showing their output on the screen; without a virtio
-  disk, files live in memory and are gone at reboot.
-- 32-bit programs (WOW64) only on ntdll and kernel32: x86 executables
-  run with their imports bound by gala's 32-bit ntdll, threads,
-  exceptions (x86 SEH) and APCs included, and see the 32-bit file system
-  view and environment; there is no 32-bit msvcrt or other system DLL
-  yet (ROADMAP WOW); no
-  service control manager (services are
-  started from the kernel command line; `restart=` keeps them running),
-  no IPv6, no GPU acceleration (Direct3D, Vulkan and OpenGL are planned
-  in software first), no registry hives in Windows' file format;
-  `gala install` reads manifests from a local snapshot only (not yet
-  from GitHub).
+- **Tested in virtual machines, not yet on a physical PC** (ROADMAP HW).
+  The drivers are for what QEMU offers: storage on virtio-blk, AHCI or
+  NVMe; the network on virtio-net or a USB Ethernet adapter (CDC-ECM or
+  NCM); a PS/2 or USB keyboard and mouse (xHCI, on the root ports: no
+  USB hubs yet); the screen on the firmware's framebuffer or a
+  virtio-gpu. Most devices are polled (device interrupts are next,
+  ROADMAP USB). A PC's built-in network card, Wi-Fi card and sound chip
+  have no driver yet; gala's Wi-Fi and sound are tested in virtual
+  machines only. What a stick or an installed disk needs is under
+  [Booting a PC from a USB stick](#booting-a-pc-from-a-usb-stick).
+- **No hardware graphics acceleration.** OpenGL and Vulkan render in
+  software; Direct3D 11's shared textures are in progress and the
+  virtio-gpu 3D path is parked (ROADMAP GPU).
+- IPv6 only on loopback and in dual-stack sockets: the network card has
+  no IPv6 address yet (ROADMAP N3, parked); no registry hives in
+  Windows' file format; `gala install` installs zip, portable, NSIS and
+  Inno Setup packages, not yet MSI or MSIX ones (ROADMAP PK); the
+  aarch64 kernel runs in QEMU only (ROADMAP AR).
 - Some system call numbers are gala's own guesses for the pinned Windows
   build (marked `UNVERIFIED` in `kernel/src/nt/syscalls.rs`); programs
   that go through ntdll are not affected.
@@ -421,12 +423,18 @@ physical PCs.)
    or Esc). On UEFI machines turn **Secure Boot off**: the Limine
    bootloader on the image is not signed.
 
-The screen shows gala's boot log, the programs' output and then
-`gala: boot ok`; the machine then idles until powered off. Needed: an
-x86_64 CPU with an APIC, RDRAND for programs that ask for random numbers
-(Intel since 2012, AMD since 2015), and 512 MB of memory. Input is PS/2
-only, the stick is not read after boot (everything is loaded into memory
-by the bootloader), and only virtio-net network cards are supported.
+The screen shows gala's boot log, then what the image was built to do:
+the downloadable images (gala-os.com) end on gala's desktop, an image
+built with `--scenario` runs that scenario's programs and prints
+`gala: boot ok`. Needed: an x86_64 CPU with an APIC, RDRAND for programs
+that ask for random numbers (Intel since 2012, AMD since 2015), and 256
+MB of memory: the stick is not read after boot (the bootloader loads the
+whole image into memory). Installed on a disk (the start menu's "Install
+gala"), gala reads its files from the disk as they are used, and the
+desktop and its programs run in 160 MB. Input is a PS/2 or USB keyboard
+and mouse; the network a virtio-net card or a USB Ethernet adapter (see
+[Not there yet](#not-there-yet)). The website's section on USB sticks
+says the same for people who only want to try it.
 
 ### The kernel command line
 
