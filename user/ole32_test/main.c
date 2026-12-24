@@ -119,8 +119,10 @@
  *   count stands, and the first OleInitialize answers S_OK however many
  *   CoInitializeEx are already held. The other three clipboard calls
  *   never gate at all, and OleIsCurrentClipboard is S_FALSE in every
- *   state, a NULL argument included -- Word's WWLIB delay-loads it. The
- *   section itself says the rest; none of it opens the clipboard.
+ *   OLE state, a NULL argument included -- Word's WWLIB delay-loads it.
+ *   All of it is asked with an apartment standing: on a thread with none
+ *   Windows faults inside ole32. The section itself says the rest; none
+ *   of it opens the clipboard.
  *
  * - A server process's lifetime (Delphi's ComServer looks these up; Inno
  *   Setup): CoAddRefServerProcess returns the new count (1, 2),
@@ -139,6 +141,12 @@
 
 static int check;
 #define CHECK(cond) do { check++; if (!(cond)) { printf("ole32_test: check %d (line %d) failed\n", check, __LINE__); fflush(stdout); ExitProcess(check); } } while (0)
+/* The step the program is about to take, printed (and flushed) before
+   its first call: a fault inside a system DLL ends the process with
+   nothing of the program's own on its output, and then the last of
+   these lines -- what run-all.ps1's report shows beside the fault -- is
+   the step that faulted. */
+#define STEP(what) do { printf("ole32_test: info step %s\n", what); fflush(stdout); } while (0)
 
 /* A COM object counting its references, optionally an IRunnableObject. */
 typedef struct {
@@ -1329,13 +1337,21 @@ static void ole_init_count(void) {
    WINWORD.EXE ended 31.5 s into office_word.
 
    Measured on Windows 11: S_FALSE whatever the pointer and whatever the
-   initialisation state, and the pointer is never read -- (IDataObject *)1
-   and 0xdeadbeef are answered, not faulted on. So the function compares
-   an address against whatever this process last put on the clipboard and
+   OLE state, and the pointer is never read -- (IDataObject *)1 and
+   0xdeadbeef are answered, not faulted on. So the function compares an
+   address against whatever this process last put on the clipboard and
    does nothing else, and with nothing there every address fails the
-   comparison. The documented OLE_E_NOTRUNNING never appears, not even
-   with no apartment at all: a process that never initialised OLE owns no
-   clipboard object, and S_FALSE says exactly that.
+   comparison. The documented OLE_E_NOTRUNNING never appears: a process
+   that never initialised OLE owns no clipboard object, and S_FALSE says
+   exactly that.
+
+   Every one of these is asked with an apartment standing, as COM's
+   contract has it (CoInitializeEx: a thread initialises the library
+   before it calls any of its functions but CoGetMalloc and the memory
+   allocators), and never on a thread with none: Windows Server 2025
+   (build 26100) faults there, a read of address 0 inside ole32, where
+   gala answers as it does with one. So a thread without an apartment is
+   not asked, and gala's answer there is not Windows'.
 
    The three functions around it (OleGetClipboard with somewhere to put
    the object, OleSetClipboard with one, OleFlushClipboard) open the
@@ -1356,13 +1372,20 @@ static void not_the_clipboard(void) {
     CHECK(OleGetClipboard(NULL) == E_INVALIDARG);
 }
 
-/* The same answer with OLE up and after it has gone again. */
+/* The same answer in an apartment without OLE, with OLE up and after it
+   has gone again; the apartment is taken down after, which leaves the
+   thread as it was. */
 static void clipboard_owner(void) {
+    STEP("clipboard: an apartment without OLE");
+    CHECK(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_OK);
     not_the_clipboard();
+    STEP("clipboard: OLE up");
     CHECK(OleInitialize(NULL) == S_OK);
     not_the_clipboard();
+    STEP("clipboard: OLE gone, the apartment standing");
     OleUninitialize();
     not_the_clipboard();
+    CoUninitialize();
 }
 
 int main(void) {
@@ -1373,6 +1396,7 @@ int main(void) {
        filter is E_INVALIDARG and removes nothing, so this registration
        stands for the rest of the program. Nothing asks the filter for an
        interface or holds a reference on it. */
+    STEP("CoRegisterActivationFilter");
     CHECK(CoRegisterActivationFilter(NULL) == E_INVALIDARG);
     CHECK(CoRegisterActivationFilter(&the_filter) == S_OK);
     CHECK(CoRegisterActivationFilter(&the_filter) == S_OK);
@@ -1383,6 +1407,7 @@ int main(void) {
     /* ole32 and combase answer with one and the same function: Windows
        forwards ole32's entry to combase's, gala combase's to ole32's. */
     {
+        STEP("CoRegisterActivationFilter: ole32's and combase's");
         HMODULE combase = LoadLibraryW(L"combase.dll");
         FARPROC mine = GetProcAddress(GetModuleHandleW(L"ole32.dll"),
                                       "CoRegisterActivationFilter");
@@ -1390,10 +1415,13 @@ int main(void) {
         CHECK(GetProcAddress(combase, "CoRegisterActivationFilter") == mine);
     }
     clipboard_owner();
+    STEP("CoInitializeEx: the MTA");
     CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
+    STEP("clipboard: the MTA");
     not_the_clipboard();
     PROPVARIANT pv;
 
+    STEP("PropVariantClear");
     /* PropVariantClear: values that own nothing, and invalid types. */
     PropVariantInit(&pv);
     pv.vt = VT_I4;
@@ -1457,6 +1485,7 @@ int main(void) {
     pv.puuid = CoTaskMemAlloc(sizeof(CLSID));
     CHECK(PropVariantClear(&pv) == S_OK && zeroed(&pv));
 
+    STEP("ReleaseStgMedium");
     /* ReleaseStgMedium. */
     STGMEDIUM m;
     memset(&m, 0, sizeof m);
@@ -1492,6 +1521,7 @@ int main(void) {
     m.tymed = TYMED_NULL;
     ReleaseStgMedium(&m);
 
+    STEP("OleRun, OleLockRunning, OleSetContainedObject");
     /* OleRun, OleLockRunning, OleSetContainedObject. */
     make(&o, FALSE);
     CHECK(OleRun((IUnknown *)&o) == S_OK && OleLockRunning((IUnknown *)&o, TRUE, FALSE) == S_OK);
@@ -1503,6 +1533,7 @@ int main(void) {
     CHECK(OleSetContainedObject((IUnknown *)&o, TRUE) == S_OK && o.contained == 1);
     CHECK(o.refs == 1);
 
+    STEP("CoSetProxyBlanket, CoQueryProxyBlanket");
     /* Proxy blankets on an object that is not a proxy. */
     make(&o, FALSE);
     CHECK(CoSetProxyBlanket((IUnknown *)&o, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL,
@@ -1514,6 +1545,7 @@ int main(void) {
     CHECK(o.refs == 1);
     CoFreeUnusedLibraries();
 
+    STEP("CoCreateInstanceEx");
     /* CoCreateInstanceEx: CUIAutomation (registered on Windows and gala)
      * asked for three interfaces, one it does not have. */
     static const CLSID clsid_uia = {0xff48dba4, 0x60ef, 0x4201, {0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}};
@@ -1544,6 +1576,7 @@ int main(void) {
     CHECK(one.hr == REGDB_E_CLASSNOTREG && one.pItf == NULL);
     CHECK(CoCreateInstanceEx(&clsid_uia, NULL, CLSCTX_INPROC_SERVER, NULL, 0, &one) == E_INVALIDARG);
 
+    STEP("the activation filter on CoCreateInstance");
     /* The activation filter is consulted on every activation: the class
        asked for first, with the activation type 0 and a replacement
        CLSID that is GUID_NULL on entry. */
@@ -1555,6 +1588,7 @@ int main(void) {
     made = NULL;
     CHECK(filter_calls >= 1 && filter_type[0] == 0 && filter_entry_was_null[0]);
     CHECK(IsEqualCLSID(&filter_seen[0], &clsid_uia));
+    STEP("the activation filter on CoGetClassObject");
     /* CoGetClassObject asks it too, not only CoCreateInstance; nothing is
        created, so it is asked about that class alone. */
     IClassFactory *cf = NULL;
@@ -1563,6 +1597,7 @@ int main(void) {
                            (void **)&cf) == S_OK && cf);
     IClassFactory_Release(cf);
     CHECK(filter_calls == 1 && IsEqualCLSID(&filter_seen[0], &clsid_uia));
+    STEP("the activation filter replacing a class");
     /* A filter that names another class has that one activated instead,
        and is asked about the replacement as well; it stops replacing when
        it leaves the replacement alone (here: when it is asked about the
@@ -1578,6 +1613,7 @@ int main(void) {
     made = NULL;
     CHECK(filter_calls >= 2 && IsEqualCLSID(&filter_seen[0], &iid_none));
     CHECK(IsEqualCLSID(&filter_seen[1], &clsid_uia));
+    STEP("the activation filter failing");
     /* A filter that fails makes the activation E_ACCESSDENIED, whatever
        it returned, and nothing is created or asked about. */
     filter_mode = FILTER_FAIL;
@@ -1587,6 +1623,7 @@ int main(void) {
     CHECK(filter_calls == 1);
     filter_mode = FILTER_COUNT;
 
+    STEP("CreateBindCtx");
     /* CreateBindCtx: bound objects, parameters, bind options. */
     IBindCtx *ctx = NULL;
     CHECK(CreateBindCtx(0, &ctx) == S_OK && ctx != NULL);
@@ -1637,10 +1674,12 @@ int main(void) {
     CHECK(CreateBindCtx(0xffffffff, &ctx) == E_INVALIDARG && ctx == (IBindCtx *)1);
     CHECK(CreateBindCtx(0, NULL) == E_INVALIDARG);
 
+    STEP("CoImpersonateClient, CoRevertToSelf");
     /* Outside a COM call there is no client to impersonate. */
     CHECK(CoImpersonateClient() == RPC_E_CALL_COMPLETE);
     CHECK(CoRevertToSelf() == RPC_E_CALL_COMPLETE);
 
+    STEP("HSTRING");
     /* HSTRING. */
     {
         static const WCHAR text[] = L"gala";
@@ -1670,6 +1709,7 @@ int main(void) {
         CHECK(WindowsDeleteString(s2) == S_OK && WindowsDeleteString(d) == S_OK);
         CHECK(WindowsDeleteString(NULL) == S_OK);
 
+        STEP("RoGetActivationFactory, RoActivateInstance");
         /* No Windows Runtime class of this name exists. */
         static const WCHAR name[] = L"Gala.Test.NoSuchClass";
         HSTRING cls;
@@ -1680,6 +1720,7 @@ int main(void) {
         CHECK(RoActivateInstance(cls, &inst) == REGDB_E_CLASSNOTREG && inst == NULL);
     }
 
+    STEP("marshaling in the object's own apartment");
     /* Marshaling in the object's own apartment. */
     {
         Obj m = { &vtbl, 1, FALSE, 0, 0, 0, 0 };
@@ -1706,6 +1747,7 @@ int main(void) {
         CHECK(CoReleaseMarshalData(stream) == S_OK && m.refs == 1);
         IStream_Release(stream);
 
+        STEP("RoGetAgileReference");
         HRESULT (WINAPI *agile)(DWORD, REFIID, IUnknown *, IAgileReference **) =
             (void *)GetProcAddress(GetModuleHandleA("ole32.dll"), "RoGetAgileReference");
         IAgileReference *ref = NULL;
@@ -1718,12 +1760,14 @@ int main(void) {
         CHECK(m.refs == 2);
     }
 
+    STEP("CoRegisterMessageFilter");
     /* The MTA has no message filter. */
     {
         IMessageFilter *old = (IMessageFilter *)1;
         CHECK(CoRegisterMessageFilter(NULL, &old) == CO_E_NOT_SUPPORTED);
     }
 
+    STEP("PropVariantCopy");
     /* PropVariantCopy. */
     {
         Obj u = { &vtbl, 1, FALSE, 0, 0, 0, 0 };
@@ -1764,17 +1808,27 @@ int main(void) {
         CHECK(PropVariantClear(&a) == STG_E_INVALIDPARAMETER);
     }
 
+    STEP("CreateStreamOnHGlobal");
     hglobal_streams();
+    STEP("OleSaveToStream, OleLoadFromStream");
     persist_streams();
+    STEP("CoRegisterClassObject");
     class_objects();
+    STEP("class objects: counts");
     class_object_counts();
+    STEP("class objects: more");
     class_object_more();
+    STEP("class objects: edges");
     class_object_edges();
+    STEP("CoFileTimeNow, CoGetCurrentProcess");
     time_and_numbers();
+    STEP("OleInitialize's count");
     ole_init_count();
 
-    CoUninitialize();
+    STEP("clipboard: the apartment ole_init_count left");
     not_the_clipboard();
+    CoUninitialize();
+    STEP("CoAddRefServerProcess, CoReleaseServerProcess");
     CHECK(CoAddRefServerProcess() == 1 && CoAddRefServerProcess() == 2);
     CHECK(CoReleaseServerProcess() == 1 && CoReleaseServerProcess() == 0);
     CHECK(CoSuspendClassObjects() == S_OK && CoResumeClassObjects() == S_OK);

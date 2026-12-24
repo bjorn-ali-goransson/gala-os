@@ -3889,6 +3889,18 @@ check:
   does not export yet (26.04's nginx.exe imports msvcrt's `_stat`;
   wow64_gui_test the 32-bit msvcrt's `__p___winitenv`): run the
   program's scenarios after a rebuild, not only the comparison.
+- A checked-in binary can be older than its source: the binary is
+  what Windows ran, so checks added to the source after it was built
+  have never run there, however their comments read. The rebuilt
+  ole32_test.exe was the first to carry its clipboard checks on a
+  thread with no apartment, and Windows faulted in ole32 on the first
+  of them. Before calling a rebuilt test's Windows failure a toolchain
+  difference, compare what the two binaries call (the CHECK line
+  numbers in their `mov $<line>,%r8d` immediates say which source each
+  was built from). A C test prints `<name>: info step <what>` before
+  each step (ole32_test's `STEP`), so a fault inside a system DLL,
+  which leaves nothing of the program's own, shows the step it reached
+  as the report's line.
 - A new checked-in binary gets its line in the same commit; a new
   `build.sh` that needs a package the job does not install adds it to
   the job's install line.

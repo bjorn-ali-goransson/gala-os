@@ -9463,9 +9463,12 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   `(IDataObject *)1` and 0xdeadbeef are answered rather than faulted on,
   so the function compares an address against whatever this process last
   published and does nothing else; the documented OLE_E_NOTRUNNING never
-  appears, not even with no apartment at all. OleGetClipboard(NULL) is
-  E_INVALIDARG in every state, its argument checked before the clipboard
-  is reached. OleSetClipboard(NULL), the documented way to clear the
+  appears. OleGetClipboard(NULL) is E_INVALIDARG in every state, its
+  argument checked before the clipboard is reached. All of this is with
+  an apartment standing, as COM's contract asks of a caller: on a thread
+  with none Windows faults inside ole32 (a read of address 0, CI's
+  Windows Server 2025), so `ole32_test` does not ask there, and gala
+  answers as it does with an apartment rather than imitating the fault. OleSetClipboard(NULL), the documented way to clear the
   clipboard, clears the window station's. Limit: a data object has
   nowhere to go while a delayed-rendering entry is kept but never
   rendered (ROADMAP LD step 3), because publishing its formats means
