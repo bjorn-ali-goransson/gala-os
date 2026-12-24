@@ -4068,7 +4068,9 @@ numbers and the version reported to programs depend on it.
   (default `C:\gala\`, `cwd=`) with an open directory handle
   (FILE_TRAVERSE | SYNCHRONIZE), DllPath, WindowTitle, RuntimeData (the C
   runtime's descriptors, 0xe0) and an environment block with
-  EnvironmentSize. The block is as large as its strings need (whole
+  EnvironmentSize. Its strings are the kernel's UTF-8 ones encoded as
+  UTF-16 (a character one unit, or two outside the BMP: never one unit
+  a byte). The block is as large as its strings need (whole
   pages, one region below the first TEB): each string up to a
   UNICODE_STRING's 32767 characters, as on Windows (Elasticsearch starts
   its server with a ~5000-character command line), the environment after
@@ -4127,7 +4129,16 @@ one flat structure, 120 bytes plus the extensions its flags name:
   for as CreateProcess documents: the caller's executable's directory,
   the current directory, System32, the Windows directory, then each
   directory of the caller's PATH; `.exe` is appended to a name without an
-  extension.
+  extension. With no application name, an unquoted first token of the
+  command line may hold spaces: the line up to each blank, then all of
+  it, is tried in turn as documented (`c:\program files\sub dir\program
+  name` tries c:\program.exe, c:\program files\sub.exe, ...\sub
+  dir\program.exe, then ...\program name.exe), the first that is a file
+  winning; when none is, the first candidate fails as before. When a
+  candidate past the first blank wins, the child's command line has
+  that part quoted, as Windows hands it (measured: `c:\a b\prog name
+  arg` reaches the child as `"c:\a b\prog name" arg`) (`process_test`). The kernel's `process <name> (pid N, ...): starting`
+  line names the file that was taken.
 - **Run level** (kernel32): the image's manifest (RT_MANIFEST 1, else
   `<image>.manifest` beside it, read by the activation-context parser,
   `actctx::requested_run_level`) may ask for `highestAvailable` or
@@ -7375,8 +7386,17 @@ reads like a gap in the DLL and not a gap in the list.
   `LdrGetDllHandle`/`LdrUnloadDll`, 256 modules with up to 64
   dependencies each, with reference counts; a DLL not found, a full table
   and a full dependency list are in the ledger. Each module keeps the
-  path it was loaded from (LdrGetDllFullName, for GetModuleFileName). The
-  executable's static imports are pinned: FreeLibrary never unloads them.
+  path it was loaded from (LdrGetDllFullName, for GetModuleFileName). A
+  module's name is its file name (the path's last component, which
+  Windows limits to 255 units), lowercased, with `.dll` added when it has
+  no extension; names and paths are UTF-16 throughout, the directories
+  before the name of any characters and length (`Jürgen
+  Программы\<70 characters>\tëst.dll`, `loader_test`; an executable under
+  such a directory, `process_test`). A file name over 255 units or not
+  valid UTF-16, and a whole path over the 296 units the loader opens, is
+  refused with a ledger row (`ntdll.dll!LdrLoadDll(file name
+  over 255 characters)`, `(file name not UTF-16)`, `(path too long)`)
+  before the load fails. The executable's static imports are pinned: FreeLibrary never unloads them.
   LdrAddRefDll takes a reference (or pins); GetModuleHandleEx takes one
   unless GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT is given (the JVM
   pairs it with FreeLibrary). A recursive loader lock serializes
@@ -7411,7 +7431,15 @@ reads like a gap in the DLL and not a gap in the list.
   directory only, and is the loaded module only if that one came from
   the same file: a DLL of the same name from another directory is a
   second module (DXVK's `dxgi.dll` beside a program, and the Vulkan
-  loader's `System32\dxgi.dll`; `loader_test`). Its imports are searched as usual, or, with
+  loader's `System32\dxgi.dll`; `loader_test`). A name with a relative
+  directory (`plugins\x.dll`, `..\lib\x.dll`) is searched for as a bare
+  name is, with all of it after each directory searched ("the entire
+  relative path is appended to every token in the DLL search path",
+  LoadLibraryEx), and is the loaded module only if that one came from the
+  file found (`loader_test`'s `gala_rel\testdll.dll`). A path relative to
+  a drive (`\x\y.dll`, `C:x\y.dll`) is not resolved: its file name is
+  searched for, with a ledger row (`ntdll.dll!LdrLoadDll(path relative to
+  a drive)`). A DLL's imports are searched as usual, or, with
   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (LdrLoadDll's DllPath with its low bit
   set, from LoadLibraryExW), first in that directory, for every
   dependency of that load (CPython loads `DLLs\_ctypes.pyd` and its
@@ -7468,6 +7496,12 @@ reads like a gap in the DLL and not a gap in the list.
   call) and kernel32's condition variables sleep there, so a word is
   woken whichever DLL changed it (OffReg.dll takes its SRW lock and
   one-time initialization from ntdll, programs from kernel32). A
+  forwarder's module part is everything before its last dot, named as
+  LoadLibrary names a module: `.dll` is added only when it has no
+  extension, so `testdll.dot.gala_add` is the gala_add of a file named
+  `testdll.dot`, and with only `testdll.dot.dll` beside it the forwarder
+  is STATUS_ENTRYPOINT_NOT_FOUND (both measured on Windows by
+  `loader_test`). A
   forwarder to a function gala lacks resolves to nothing: GetProcAddress
   is NULL and an import of it is a missing export in the ledger (under
   the API set's name), as an absent export would be; it works once the
@@ -7555,7 +7589,24 @@ reads like a gap in the DLL and not a gap in the list.
   load order; Windows does this in LdrInitializeThunk) and ExitThread
   calls LdrShutdownThread (DLL_THREAD_DETACH in reverse, then the blocks
   are freed). DisableThreadLibraryCalls is
-  LdrDisableThreadCalloutsForDll.
+  LdrDisableThreadCalloutsForDll. The last FreeLibrary of a DLL calls
+  its DllMain, then its TLS callbacks, with DLL_PROCESS_DETACH while it
+  is still in the module table and PEB.Ldr (GetModuleHandle and
+  GetModuleFileName of itself work there, as on Windows), and only then
+  unlinks it (`tls_test`).
+  An unloaded image's index is free again once its blocks are freed in
+  every thread; there are as many indexes as the module table has
+  modules, and one for the executable, so they cannot run out first, and
+  should none be free the load fails with STATUS_NO_MEMORY and
+  `ntdll.dll!TLS(too many images)` rather than run the image with the
+  `_tls_index` its file holds (0, the executable's block). The loader
+  lists each thread's array with a handle to the thread (up to 1024 at
+  once, `ntdll.dll!TLS(too many threads)` beyond): a thread ended by
+  TerminateThread, which runs no DLL_THREAD_DETACH and frees nothing,
+  as documented, leaves its entry, and when the list is full the
+  entries whose thread handle is signaled are freed before a thread is
+  refused one (`tls_limits`: 100 loads of tlsdll.dll, 1100 terminated
+  threads).
 - **Also in ntdll**: the exception and APC dispatchers and vectored
   handlers ("Exceptions"), the account of the exceptions a program's own
   handlers took (`handled.rs`, OBSERVABILITY "Handled exceptions"), `RtlNtStatusToDosError`, C runtime helpers
@@ -7570,7 +7621,8 @@ reads like a gap in the DLL and not a gap in the list.
   blocks from 32 bytes to 64 KiB carved from 1 MiB regions, larger blocks
   with their own pages, a 48-byte header for those (the links into one of
   the heap's two lists of them, what the allocation holds, then the usual
-  16-byte class and size), one spinlock. kernel32's Heap* functions and
+  16-byte class and size), one spinlock (the state it guards is in an
+  UnsafeCell, borrowed mutably only by its holder). kernel32's Heap* functions and
   GetProcessHeap are thin wrappers, as on Windows; msvcrt keeps its own
   allocator.
 - **What a freed block leaves behind** is part of the contract, because
@@ -8197,7 +8249,21 @@ ntdll imports.
   blocks, ANSI or UTF-16 entries), then the system's messages if
   FROM_SYSTEM is also given; inserts (%1..%99 with printf-style formats,
   %n %r %t %b %0 %%), IGNORE_INSERTS, argument arrays or va_lists,
-  ALLOCATE_BUFFER (LocalAlloc).
+  ALLOCATE_BUFFER (LocalAlloc). The source is read whole and the
+  message built on the process heap; the only limit is the documented
+  64K-byte output buffer (32767 UTF-16 units, 65535 ANSI bytes), past
+  which the call fails with ERROR_INSUFFICIENT_BUFFER
+  (`kernel32_misc_test`: a 6000-character format).
+- **Environment in ANSI**: GetEnvironmentVariableA measures and converts
+  the value under the environment's lock, SetEnvironmentVariableA
+  converts into a heap block of the value's size: no length limit but
+  the environment's (`kernel32_env_test`: a 6000-character value).
+  GetModuleFileNameA's truncation test is whether the UTF-8 form fitted,
+  never a UTF-8 byte count against a UTF-16 one (a cut never splits a
+  character, so fewer than nSize - 1 bytes may be written; it still
+  returns nSize with ERROR_INSUFFICIENT_BUFFER). GetComputerNameW/A
+  answer too small a buffer with ERROR_BUFFER_OVERFLOW, the Ex forms
+  with ERROR_MORE_DATA, each with the size needed.
 - **Consoles** (`console.rs`, `pty.rs`): "Consoles".
 - **Initialization files** (`profile.rs`; `kernel32_misc_test`):
   Get/WritePrivateProfileStringW and the win.ini forms read the whole
@@ -8326,6 +8392,17 @@ runtime of mingw-w64 programs.
   block (inheritable handles only, so a child never trusts a value it did
   not inherit) and DLL attach reads it; kernel32 passes it through
   GalaCreateProcess (flag 8).
+- **Arguments and exit functions**: `split_args` (`__getmainargs`,
+  `__wgetmainargs`, the UCRT's `_configure_*_argv`) builds each argument
+  in one buffer of the command line's length, so an argument is limited
+  only by the line (32767 characters); without the memory for it nothing
+  is split and the ledger has `msvcrt.dll!__getmainargs(no memory for an
+  argument)`. atexit, `_onexit` and the UCRT's `_crt_atexit` append to a
+  heap table that doubles from 32 entries (the number is limited only by
+  memory, as documented); a table that cannot grow fails the call (NULL,
+  -1) with the ledger row `msvcrt.dll!atexit(no memory)`. `ucrt_test`
+  and `wow64_ucrt_test` check both (a child started with a 3000-character
+  argument, 202 exit functions).
 - **Processes**: `_execl`/`_execv` start the program and end the caller
   with status 0, as msvcrt's exec does on Windows (no process
   replacement). `_beginthread` runs the routine through a trampoline
@@ -8776,7 +8853,15 @@ definition for both layouts, "Plan: WOW64").
     of the padding's hash: MD2, MD4, MD5, SHA-1, SHA-2; none without one)
     and BCRYPT_PAD_PSS (STATUS_INVALID_SIGNATURE when it does not
     verify), BCryptEncrypt/Decrypt with PKCS1, OAEP (a UTF-8 label only)
-    and PAD_NONE; KeyLength/KeyStrength/BlockLength of a key.
+    and PAD_NONE; KeyLength/KeyStrength/BlockLength of a key. Every
+    private-key operation (signing with PKCS#1 v1.5 or PSS, decryption
+    with PKCS1, OAEP or none) is blinded with ProcessPrng's randomness
+    (the crate's `sign_with_rng`, `decrypt_blinded`): the crate's
+    big-integer modpow is not constant-time (RUSTSEC-2023-0071), and
+    without blinding its time follows the private key on inputs a peer
+    chooses or knows (schannel signs every TLS 1.2 ServerKeyExchange
+    through here). Blinding is the mitigation the crate offers, not a
+    constant-time implementation (ROADMAP SU).
   - ECDSA (`ecdsa.rs`, RustCrypto's `p256`/`p384`): keys on P-256 and
     P-384 (BCRYPT_ECDSA_P256/P384_ALGORITHM and their pseudo-handles)
     imported from an ECCPUBLICBLOB or an ECCPRIVATEBLOB (X, Y, d: the
@@ -17953,7 +18038,11 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   itself is the station's: "The clipboard").
 - **Hooks** (`hook.rs`): per kind and thread, newest first;
   CallNextHookEx ignores its handle (as documented) and continues from
-  the hook running on the thread. WH_CBT is called on creation
+  the hook running on the thread, which a table of 16 entries keeps for
+  each thread while one of its hooks runs (free again once the outermost
+  returns; a 17th thread in a hook at the same moment gets no older
+  hooks, recorded as `user32.dll!CallNextHookEx(more than 16 threads in
+  hooks)`; `win32_misc_test` runs the chain on 40 threads in turn). WH_CBT is called on creation
   (HCBT_CREATEWND before any message; a nonzero result refuses the
   window) and destruction (HCBT_DESTROYWND), WH_GETMESSAGE when
   GetMessage/PeekMessage return a message (the hook may change it),
@@ -22176,9 +22265,10 @@ CONTEXT: x86 stdcall arguments written on its stack, SLIST_HEADER: 8
 bytes changed by cmpxchg8b), and the structures with pointer-sized fields
 are `repr(C)` with `usize` fields, so one definition has both layouts
 (the basic information classes, whose x86 lengths wow64.dll requires,
-MEMORY_BASIC_INFORMATION, OVERLAPPED, STARTUPINFO, toolhelp's entries;
-GalaCreateProcess's block keeps its 8-byte fields, handles
-sign-extended). The compiler's runtime symbols (`memcpy`, `__aulldiv`,
+MEMORY_BASIC_INFORMATION, OVERLAPPED, STARTUPINFO, toolhelp's entries,
+RTL_CRITICAL_SECTION, whose RecursionCount SleepConditionVariableCS reads
+at 8 on x86 and 12 on x64; GalaCreateProcess's block keeps its 8-byte
+fields, handles sign-extended). The compiler's runtime symbols (`memcpy`, `__aulldiv`,
 `__chkstk`) come from ntrt's x86 runtime, not from ntdll as on x64: a
 raw-dylib import does not define the symbol the compiler calls on x86.
 Its x86 answers: GetSystemInfo PROCESSOR_ARCHITECTURE_INTEL with the
@@ -22202,7 +22292,9 @@ its own width. Done too: the 32-bit user32 and gdi32 (`user/user32`,
 procedures directly in user mode (no kernel callbacks), so a 32-bit
 window procedure is just stdcall; its structures with pointers
 (MSG, WNDCLASSEXW, CREATESTRUCTW, PAINTSTRUCT) are `repr(C)` with
-pointer-sized fields; the records it hands the kernel (window
+pointer-sized fields; wsprintfW and wvsprintfW read pointer-sized
+argument slots, an `I64` argument taking two on x86 (`wsprintf.rs`'s
+`Args::next64`), as msvcrt's `va` walker does; the records it hands the kernel (window
 information, send requests, input events) are fixed-width little-endian
 bytes alike for both, so wow64.dll passes them through, and an HWND,
 WPARAM or LPARAM it passes as a u64 takes two words (`Hi`); gala's own
@@ -26461,6 +26553,17 @@ GPU or a screen (`presenter=test`).
   `d3d10_1.dll` answers Direct3D 10.1 over DXVK's Direct3D 11
   ("Direct3D 10.1"), which is the device Word draws with, and
   `d3d10.dll` keeps G0's stub.
+- **The release is 3.2.1, not 3.2**: 3.2's submission queue starts its
+  threads in the constructor's initializer list, ahead of the member
+  holding the GPU watchdog's 5 s timeout, and the thread that waits for
+  the GPU reads that member as its first step. Started ahead of its
+  creator, it waits for the first command list with a timeout of 0,
+  lavapipe answers VK_TIMEOUT, and DXVK takes the device as lost and
+  releases the list's resources while it still runs: a Map that waited
+  on them reads the memory as it was (zeros for a new staging
+  texture), and no call reports an error. A loaded host is what puts
+  the new thread first; gala's layer leaves the row that names it
+  (**The layer**, below). 3.2.1 starts the threads last.
 - **Test**: `d3d11_test` (user/d3d11_test, C): d3d11.dll loaded at run
   time, D3D11CreateDeviceAndSwapChain at feature level 11_0 with a
   swap chain on a 400 x 300 window, the adapter behind the device named
@@ -26580,6 +26683,14 @@ GPU or a screen (`presenter=test`).
     catch-up is a no-op once it is there. The wait is the one request
     of the device that blocks, and it blocks in the kernel, on
     Vulkan's nanoseconds turned into an NT timeout (or for ever).
+    Every `vkWaitSemaphores` passes through the layer, shared or not,
+    and one that ends in VK_TIMEOUT leaves a "reached" row:
+    `vkWaitSemaphores timed out` with the timeout asked for (ns) as
+    its detail, or `vkWaitSemaphores not done at a zero timeout` for a
+    poll. DXVK takes its GPU watchdog's timeout as a lost device and
+    then frees what the GPU still uses, so a frame read back as zeros
+    with either row in the ledger is a wait that gave up, not a copy
+    that went wrong (DXVK 3.2 asked for 0 where it meant 5 s, above).
   - **The one thing the layer checks.** A descriptor of an image can
     only be built out of a usage bit the image was created with:
     `SAMPLED_IMAGE` and `COMBINED_IMAGE_SAMPLER` need

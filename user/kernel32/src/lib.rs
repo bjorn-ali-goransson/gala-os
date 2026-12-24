@@ -2940,6 +2940,12 @@ fn same_name(a: &[u16], b: &[u16]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| upper(x) == upper(y))
 }
 
+/// Calls `f` with the value of environment variable `name` (under the
+/// environment's lock); None when it is not set.
+pub(crate) fn with_env_value<R>(name: &[u16], f: impl FnOnce(&[u16]) -> R) -> Option<R> {
+    with_env(|| env_entries().map(split_entry).find(|(n, _)| same_name(n, name)).map(|(_, v)| f(v)))
+}
+
 fn wide_slice(s: *const u16) -> &'static [u16] {
     // SAFETY: callers pass NUL-terminated strings.
     unsafe { core::slice::from_raw_parts(s, wide_len(s)) }

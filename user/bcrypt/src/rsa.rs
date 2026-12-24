@@ -532,7 +532,9 @@ pub extern "system" fn BCryptSignHash(
     let digest = bytes(hash, hash_len);
     let signature = match flags {
         BCRYPT_PAD_PKCS1 => match pkcs1_sign(info) {
-            Some(p) => private.sign(p, digest),
+            // Blinded: the private exponentiation's time does not follow
+            // the input (the crate's modpow is not constant-time).
+            Some(p) => private.sign_with_rng(&mut Prng, p, digest),
             None => return STATUS_NOT_SUPPORTED,
         },
         BCRYPT_PAD_PSS => match pss(info) {
@@ -634,9 +636,11 @@ pub fn crypt(
             return STATUS_INVALID_BUFFER_SIZE;
         }
         match flags {
-            BCRYPT_PAD_PKCS1 => private.decrypt(Pkcs1v15Encrypt, data),
+            // Every private-key operation is blinded, as the raw one below
+            // is: the crate's modpow is not constant-time.
+            BCRYPT_PAD_PKCS1 => private.decrypt_blinded(&mut Prng, Pkcs1v15Encrypt, data),
             BCRYPT_PAD_OAEP => match oaep(info) {
-                Some(p) => private.decrypt(p, data),
+                Some(p) => private.decrypt_blinded(&mut Prng, p, data),
                 None => return STATUS_NOT_SUPPORTED,
             },
             BCRYPT_PAD_NONE => rsa::hazmat::rsa_decrypt_and_check(

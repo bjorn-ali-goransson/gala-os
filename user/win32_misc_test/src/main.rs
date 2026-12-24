@@ -117,6 +117,16 @@ unsafe extern "system" {
     ) -> Handle;
     fn GetSystemInfo(info: *mut u8);
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn CreateThread(
+        attrs: *mut c_void,
+        stack: usize,
+        start: extern "system" fn(*mut c_void) -> u32,
+        param: *mut c_void,
+        flags: u32,
+        id: *mut u32,
+    ) -> Handle;
+    fn GetCurrentThreadId() -> u32;
+    fn GetExitCodeThread(thread: Handle, code: *mut u32) -> Bool;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn FindResourceW(module: Handle, name: *const u16, kind: *const u16) -> Handle;
     fn FindResourceExW(module: Handle, kind: *const u16, name: *const u16, lang: u16) -> Handle;
@@ -213,6 +223,16 @@ unsafe extern "system" {
         needed: *mut u32,
     ) -> Bool;
     fn LoadStringW(instance: Handle, id: u32, buf: *mut u16, max: i32) -> i32;
+    fn SetWindowsHookExW(
+        kind: i32,
+        proc_: extern "system" fn(i32, usize, isize) -> isize,
+        module: Handle,
+        thread: u32,
+    ) -> Handle;
+    fn CallNextHookEx(hook: Handle, code: i32, wparam: usize, lparam: isize) -> isize;
+    fn UnhookWindowsHookEx(hook: Handle) -> Bool;
+    fn PostThreadMessageW(thread: u32, msg: u32, wparam: usize, lparam: isize) -> Bool;
+    fn PeekMessageW(msg: *mut [usize; 6], hwnd: Handle, min: u32, max: u32, remove: u32) -> Bool;
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -2149,8 +2169,93 @@ fn app_user_model_id(c: &mut Checks) -> Result<(), u32> {
     Ok(())
 }
 
+/// What the older WH_GETMESSAGE hook of `hook_thread` saw (its wParam
+/// plus 1), and the newer one's CallNextHookEx answer.
+static OLDER_SAW: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static NEWER_GOT: core::sync::atomic::AtomicIsize = core::sync::atomic::AtomicIsize::new(0);
+
+extern "system" fn older_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    OLDER_SAW.store(wparam + 1, core::sync::atomic::Ordering::SeqCst);
+    let _ = (code, lparam);
+    0x51
+}
+
+extern "system" fn newer_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    // SAFETY: the documented call, from inside a hook.
+    let r = unsafe { CallNextHookEx(core::ptr::null_mut(), code, wparam, lparam) };
+    NEWER_GOT.store(r, core::sync::atomic::Ordering::SeqCst);
+    0
+}
+
+/// A thread with two WH_GETMESSAGE hooks of its own: the newer one is
+/// called when PeekMessage takes a posted message, and its
+/// CallNextHookEx calls the older one and answers what it returned.
+/// Exit code 0 when both ran so.
+extern "system" fn hook_thread(_: *mut c_void) -> u32 {
+    const WH_GETMESSAGE: i32 = 3;
+    const PM_REMOVE: u32 = 1;
+    OLDER_SAW.store(0, core::sync::atomic::Ordering::SeqCst);
+    NEWER_GOT.store(0, core::sync::atomic::Ordering::SeqCst);
+    // SAFETY: documented calls on this thread's own hooks and queue.
+    unsafe {
+        let me = GetCurrentThreadId();
+        let older = SetWindowsHookExW(WH_GETMESSAGE, older_hook, core::ptr::null_mut(), me);
+        let newer = SetWindowsHookExW(WH_GETMESSAGE, newer_hook, core::ptr::null_mut(), me);
+        if older.is_null() || newer.is_null() {
+            return 1;
+        }
+        let mut msg = [0usize; 6];
+        // A first call makes the thread's queue (as documented).
+        PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, 0);
+        if PostThreadMessageW(me, 0x8000 + 5, 0, 0) == 0 {
+            return 2;
+        }
+        if PeekMessageW(&mut msg, core::ptr::null_mut(), 0x8000 + 5, 0x8000 + 5, PM_REMOVE) == 0 {
+            return 3;
+        }
+        UnhookWindowsHookEx(newer);
+        UnhookWindowsHookEx(older);
+    }
+    let older_saw = OLDER_SAW.load(core::sync::atomic::Ordering::SeqCst);
+    let newer_got = NEWER_GOT.load(core::sync::atomic::Ordering::SeqCst);
+    if older_saw != 2 {
+        return 0x100 + older_saw as u32;
+    }
+    if newer_got != 0x51 {
+        return 0x200 + newer_got as u32;
+    }
+    0
+}
+
+/// Hook chains on 40 threads one after the other: each thread's chain is
+/// whole (a thread's place among those running hooks is not kept after
+/// its hooks return, so threads that come and go do not use them up).
+fn hook_chains(c: &mut Checks) -> Result<(), u32> {
+    for round in 0..40u64 {
+        // SAFETY: a thread of ours, waited for.
+        unsafe {
+            let t = CreateThread(
+                core::ptr::null_mut(),
+                0,
+                hook_thread,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+            );
+            c.ok(!t.is_null(), round)?;
+            c.eq(WaitForSingleObject(t, 30_000).into(), 0)?;
+            let mut code = u32::MAX;
+            GetExitCodeThread(t, &mut code);
+            CloseHandle(t);
+            c.eq(code.into(), 0)?;
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
+    hook_chains(&mut c)?;
     inno_startup(&mut c)?;
     installer_helpers(&mut c)?;
     characters(&mut c)?;

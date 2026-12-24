@@ -17,7 +17,10 @@
 //!   first, skipping NULLs, and empties the table; -1 for a NULL table);
 //!   `_configure_narrow_argv`/`_configure_wide_argv` and `__p___argc`,
 //!   `__p___argv`, `__p___wargv` (argv[0] names this program, argv[argc]
-//!   is NULL); `_initialize_narrow_environment`/`_wide_` and
+//!   is NULL; a child started with one argument of 3000 characters,
+//!   spaces inside its quotes, gets all of it in argv[1] and wargv[1]:
+//!   the command line's limit is 32767 characters, an argument's only
+//!   that); `_initialize_narrow_environment`/`_wide_` and
 //!   `__p__environ`/`__p__wenviron` (`name=value` entries);
 //!   `_get_narrow_winmain_command_line` and `_wide_` (the command line
 //!   after the program name: quotes toggle, then blanks are skipped);
@@ -68,7 +71,9 @@
 //! - It ends with `exit(0)`: the callback of
 //!   `_register_thread_local_exe_atexit_callback` runs first (with
 //!   DLL_PROCESS_DETACH), then the `_crt_atexit` functions, last
-//!   registered first; the last one prints `<name>: atexit ran in order`.
+//!   registered first, 202 of them (the number is limited only by
+//!   memory, as atexit's documentation says); the last one prints
+//!   `<name>: atexit ran in order`.
 //!
 //! Prints `<name>: ok` and exits with 0 (through `exit`), or prints
 //! `<name>: check N got X (line L)` and exits with N.
@@ -109,6 +114,20 @@ unsafe extern "system" {
     fn CloseHandle(h: Handle) -> i32;
     fn SetLastError(error: u32);
     fn GetLastError() -> u32;
+    fn GetModuleFileNameW(module: usize, buf: *mut u16, len: u32) -> u32;
+    fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_security: usize,
+        thread_security: usize,
+        inherit: i32,
+        flags: u32,
+        environment: usize,
+        directory: *const u16,
+        startup: *const u32,
+        info: *mut [usize; 4],
+    ) -> i32;
+    fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
 }
 
 /// `_onexit_table_t` (corecrt_startup.h).
@@ -1575,18 +1594,116 @@ extern "C" fn at_exit_2() {
     EXIT_ORDER.store(EXIT_ORDER.load(Ordering::Relaxed) * 10 + 2, Ordering::Relaxed);
 }
 
+/// How many atexit functions are registered between `at_exit_3` and
+/// `at_exit_2`: more than any fixed table of 64.
+const MANY_EXITS: u32 = 200;
+static MANY_RAN: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn at_exit_many() {
+    MANY_RAN.fetch_add(1, Ordering::Relaxed);
+}
+
 extern "C" fn at_exit_3() {
     let order = EXIT_ORDER.load(Ordering::Relaxed) * 10 + 3;
-    if order == 123 {
+    let many = MANY_RAN.load(Ordering::Relaxed);
+    if order == 123 && many == MANY_EXITS {
         Line::new().s(NAME.as_bytes()).s(b": atexit ran in order\r\n").print();
     } else {
-        Line::new().s(NAME.as_bytes()).s(b": atexit order ").dec(order.into()).s(b"\r\n").print();
+        Line::new()
+            .s(NAME.as_bytes())
+            .s(b": atexit order ")
+            .dec(order.into())
+            .s(b", ")
+            .dec(many.into())
+            .s(b" of the many ran\r\n")
+            .print();
     }
+}
+
+/// The argument the child is started with: 3000 characters, spaces among
+/// them, in quotes.
+const LONG_ARG_LEN: usize = 3000;
+
+fn long_arg_char(i: usize) -> u8 {
+    if i % 10 == 9 { b' ' } else { b'a' + (i % 26) as u8 }
+}
+
+/// The child: argv[1] and wargv[1] are the long argument, whole. Exits
+/// with 0, or with the number of the failing check.
+fn long_argument_child() -> u32 {
+    let mut c = Checks(0);
+    let run = |c: &mut Checks| -> Result<(), u32> {
+        // SAFETY: the runtime's argument arrays, built by the configure
+        // calls, NUL-terminated strings.
+        unsafe {
+            c.eq(_configure_narrow_argv(1).into(), 0)?;
+            c.eq(_configure_wide_argv(1).into(), 0)?;
+            c.eq((*__p___argc()).into(), 2)?;
+            let arg = cstr(*(*__p___argv()).add(1));
+            c.eq(arg.len() as i64, LONG_ARG_LEN as i64)?;
+            c.ok(arg.iter().enumerate().all(|(i, &b)| b == long_arg_char(i)), 0)?;
+            let warg = wcstr(*(*__p___wargv()).add(1));
+            c.eq(warg.len() as i64, LONG_ARG_LEN as i64)?;
+            c.ok(warg.iter().enumerate().all(|(i, &u)| u == u16::from(long_arg_char(i))), 0)?;
+        }
+        Ok(())
+    };
+    match run(&mut c) {
+        Ok(()) => 0,
+        Err(n) => n,
+    }
+}
+
+/// Starts this program again with the long argument; its exit code (0
+/// when the child found the argument whole).
+fn long_argument(c: &mut Checks) -> Result<(), u32> {
+    // SAFETY: our buffers, NUL-terminated; the handles are ours.
+    unsafe {
+        let mut path = [0u16; 512];
+        let n = GetModuleFileNameW(0, path.as_mut_ptr(), path.len() as u32) as usize;
+        c.ok(n > 0 && n < path.len(), GetLastError().into())?;
+        let mut line = [0u16; 4096];
+        let mut k = 0;
+        for &u in [u16::from(b'"')].iter().chain(&path[..n]).chain(&[u16::from(b'"'), 32, 34]) {
+            line[k] = u;
+            k += 1;
+        }
+        for i in 0..LONG_ARG_LEN {
+            line[k] = u16::from(long_arg_char(i));
+            k += 1;
+        }
+        line[k] = u16::from(b'"');
+        let mut startup = [0u32; 26];
+        // STARTUPINFOW's cb: 104 bytes on x64, 68 on x86.
+        startup[0] = if size_of::<usize>() == 8 { 104 } else { 68 };
+        let mut info = [0usize; 4];
+        let ok = CreateProcessW(
+            null(),
+            line.as_mut_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null(),
+            startup.as_ptr(),
+            &mut info,
+        );
+        c.ok(ok != 0, GetLastError().into())?;
+        c.eq(WaitForSingleObject(info[0], 60_000).into(), 0)?;
+        let mut code = u32::MAX;
+        GetExitCodeProcess(info[0], &mut code);
+        CloseHandle(info[0]);
+        CloseHandle(info[1]);
+        c.eq(code.into(), 0)?;
+    }
+    Ok(())
 }
 
 fn run() -> Result<(), u32> {
     let mut c = Checks(0);
     startup(&mut c)?;
+    long_argument(&mut c)?;
     invalid_parameter(&mut c)?;
     printf(&mut c)?;
     scanf(&mut c)?;
@@ -1599,14 +1716,26 @@ fn run() -> Result<(), u32> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mainCRTStartup() -> ! {
+    // Started by `long_argument` (one argument): the child's checks only.
+    // SAFETY: the runtime's argument count, built by the configure call.
+    if unsafe { _configure_narrow_argv(1) == 0 && *__p___argc() == 2 } {
+        // SAFETY: ends the process.
+        unsafe { ExitProcess(long_argument_child()) }
+    }
     match run() {
         Ok(()) => {
             Line::new().s(NAME.as_bytes()).s(b": ok\r\n").print();
             // SAFETY: registered once; plain functions.
             unsafe {
                 _register_thread_local_exe_atexit_callback(tls_exit);
-                _crt_atexit(at_exit_3);
-                _crt_atexit(at_exit_2);
+                let mut registered = _crt_atexit(at_exit_3) == 0;
+                for _ in 0..MANY_EXITS {
+                    registered &= _crt_atexit(at_exit_many) == 0;
+                }
+                registered &= _crt_atexit(at_exit_2) == 0;
+                if !registered {
+                    Line::new().s(NAME.as_bytes()).s(b": _crt_atexit failed\r\n").print();
+                }
                 exit(0)
             }
         }

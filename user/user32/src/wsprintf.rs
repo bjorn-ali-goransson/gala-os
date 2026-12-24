@@ -4,43 +4,69 @@
 //! characters written, NUL included, and the count without the NUL
 //! returned). NSIS installers format their numbers and paths with it.
 //!
-//! The arguments come one 8-byte slot each, as x64 passes variadic
-//! arguments: wvsprintfW's `va_list` is a pointer to them; wsprintfW
-//! takes up to sixteen (a C variadic function cannot be written in stable
-//! Rust; on x64 the caller's slots are those of a function with that many
-//! fixed arguments, and slots it did not fill are never read unless the
-//! format asks for them).
+//! The arguments come one pointer-sized slot each (8 bytes on x64, 4 on
+//! x86), except that an `I64` argument takes 8 bytes on both: two slots
+//! on x86, as the stack of a cdecl call and a `va_list` lay them out
+//! (msvcrt's `va` walker reads them the same way). wvsprintfW's
+//! `va_list` is a pointer to the slots; wsprintfW takes up to sixteen
+//! (a C variadic function cannot be written in stable Rust; the caller's
+//! slots are those of a cdecl function with that many fixed arguments
+//! on both architectures, and slots it did not fill are never read
+//! unless the format asks for them).
 
 const LIMIT: usize = 1024;
 
-/// The next argument slot.
+/// The caller's argument slots, in order.
 trait Args {
-    fn next(&mut self) -> u64;
+    /// The next pointer-sized slot.
+    fn next(&mut self) -> usize;
+
+    /// The next 8-byte argument (`I64`): one slot on x64, two on x86
+    /// (low half first).
+    fn next64(&mut self) -> u64 {
+        if cfg!(target_pointer_width = "64") {
+            self.next() as u64
+        } else {
+            let low = self.next() as u64;
+            low | ((self.next() as u64) << 32)
+        }
+    }
 }
 
 struct Slots<'a>(&'a [usize], usize);
 
 impl Args for Slots<'_> {
-    fn next(&mut self) -> u64 {
+    fn next(&mut self) -> usize {
         let v = self.0.get(self.1).copied().unwrap_or(0);
         self.1 += 1;
-        v as u64
+        v
     }
 }
 
-struct VaList(*const u64);
+struct VaList(*const usize);
 
 impl Args for VaList {
-    fn next(&mut self) -> u64 {
+    fn next(&mut self) -> usize {
         if self.0.is_null() {
             return 0;
         }
-        // SAFETY: the caller's va_list: one 8-byte slot per argument the
-        // format names.
-        let v = unsafe { *self.0 };
+        // SAFETY: the caller's va_list: one pointer-sized slot per
+        // argument the format names (two for an I64 one on x86).
+        let v = unsafe { self.0.read_unaligned() };
         self.0 = self.0.wrapping_add(1);
         v
     }
+}
+
+/// The size an integer argument has: the format's size prefix.
+#[derive(Clone, Copy, PartialEq)]
+enum Size {
+    /// No prefix (or h, l, I32): an int.
+    Int,
+    /// `I` alone, and `%p`: pointer-sized.
+    Ptr,
+    /// `I64`.
+    I64,
 }
 
 struct Out {
@@ -102,19 +128,19 @@ fn format(buf: *mut u16, fmt: *const u16, args: &mut dyn Args) -> i32 {
             precision = Some(p);
         }
         // Size: h (narrow strings/chars), l and w (wide), I64, I32.
-        let (mut wide64, mut narrow, mut wide) = (false, false, false);
+        let (mut size, mut narrow, mut wide) = (Size::Int, false, false);
         loop {
             match at(i) {
                 0x68 => narrow = true,      // 'h'
                 0x6c | 0x77 => wide = true, // 'l', 'w'
                 0x49 if at(i + 1) == u16::from(b'6') && at(i + 2) == u16::from(b'4') => {
-                    wide64 = true;
+                    size = Size::I64;
                     i += 2;
                 }
                 0x49 if at(i + 1) == u16::from(b'3') && at(i + 2) == u16::from(b'2') => i += 2,
-                // I alone: pointer-sized (64 bits on x64; NSIS prints its
-                // handles with %Id).
-                0x49 => wide64 = true,
+                // I alone: pointer-sized (64 bits on x64, 32 on x86; NSIS
+                // prints its handles with %Id).
+                0x49 => size = Size::Ptr,
                 _ => break,
             }
             i += 1;
@@ -145,26 +171,29 @@ fn format(buf: *mut u16, fmt: *const u16, args: &mut dyn Args) -> i32 {
             0x73 | 0x53 => {
                 // s: a wide string (S or hs: an ANSI one); NULL is "(null)".
                 numeric = false;
-                let p = args.next() as usize as *const u8;
+                let p = args.next() as *const u8;
                 let ansi = (ty == 0x53 && !wide) || narrow;
                 long_text = Some((p, ansi));
             }
             0x64 | 0x69 | 0x75 | 0x78 | 0x58 | 0x70 => {
-                let raw = args.next();
                 let (signed, base) = match ty {
                     0x64 | 0x69 => (true, 10),
                     0x75 => (false, 10),
                     _ => (false, 16),
                 };
-                let bits64 = wide64 || ty == 0x70;
-                let (neg, mut v) = if signed {
-                    let s = if bits64 { raw as i64 } else { i64::from(raw as u32 as i32) };
-                    (s < 0, s.unsigned_abs())
-                } else if bits64 {
-                    (false, raw)
-                } else {
-                    (false, u64::from(raw as u32))
+                let size = if ty == 0x70 { Size::Ptr } else { size };
+                // The value with its sign extended from the argument's
+                // own width.
+                let value: i64 = match size {
+                    Size::Int if signed => i64::from(args.next() as u32 as i32),
+                    Size::Int => i64::from(args.next() as u32),
+                    Size::Ptr if signed => args.next() as isize as i64,
+                    Size::Ptr => args.next() as u64 as i64,
+                    Size::I64 => args.next64() as i64,
                 };
+                let raw = value as u64;
+                let (neg, mut v) =
+                    if signed { (value < 0, value.unsigned_abs()) } else { (false, raw) };
                 let upper = ty == 0x58 || ty == 0x70;
                 let mut digits = [0u8; 20];
                 let mut d = 0;
@@ -183,7 +212,9 @@ fn format(buf: *mut u16, fmt: *const u16, args: &mut dyn Args) -> i32 {
                         break;
                     }
                 }
-                let min_digits = if ty == 0x70 { 16 } else { precision.unwrap_or(1) };
+                // %p: every digit of a pointer (16 on x64, 8 on x86).
+                let min_digits =
+                    if ty == 0x70 { 2 * size_of::<usize>() } else { precision.unwrap_or(1) };
                 while d < min_digits && d < digits.len() {
                     digits[d] = b'0';
                     d += 1;
@@ -274,7 +305,7 @@ fn string_len(p: *const u8, ansi: bool, precision: Option<usize>) -> usize {
 
 /// wvsprintfW(buf, format, va_list).
 #[unsafe(no_mangle)]
-pub extern "system" fn wvsprintfW(buf: *mut u16, fmt: *const u16, args: *const u64) -> i32 {
+pub extern "system" fn wvsprintfW(buf: *mut u16, fmt: *const u16, args: *const usize) -> i32 {
     format(buf, fmt, &mut VaList(args))
 }
 

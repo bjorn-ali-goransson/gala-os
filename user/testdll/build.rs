@@ -7,4 +7,8 @@ fn main() {
     for (name, ordinal) in [("gala_add", 1), ("gala_get_value", 3)] {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name},@{ordinal}");
     }
+    // A forwarder to a module whose name has a dot (loader_test copies
+    // testdll.dll beside itself as testdll.dot.dll): its module part is
+    // `testdll.dot`, without the ".dll" a forwarder never carries.
+    println!("cargo:rustc-cdylib-link-arg=/EXPORT:gala_dotted_add=testdll.dot.gala_add");
 }

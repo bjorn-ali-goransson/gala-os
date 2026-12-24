@@ -14,6 +14,14 @@
 //!   existed before the load still gets its own initialized block (no
 //!   DLL_THREAD_ATTACH for it, but DLL_THREAD_DETACH when it exits);
 //!   threads started after the load get blocks and DLL_THREAD_ATTACH.
+//!   Unloaded, its TLS callback sees DLL_PROCESS_DETACH, and its DllMain
+//!   sees it while the DLL is still in PEB.Ldr's load-order list.
+//!
+//! - With the argument `limits` (scenario `tls_limits`, alone for the
+//!   time it takes), only this: the DLL loaded and unloaded 100 times has
+//!   its template's values each time, and its writes leave the
+//!   executable's TLS alone; after 1100 threads ended by TerminateThread,
+//!   a thread started after them still has its TLS.
 //!
 //! Prints `tls_test: ok` or exits with the number of the failing check.
 
@@ -53,6 +61,8 @@ unsafe extern "system" {
     fn GetModuleHandleA(name: *const u8) -> Handle;
     fn GetModuleHandleExA(flags: u32, name: *const u8, module: *mut Handle) -> Bool;
     fn FreeLibrary(module: Handle) -> Bool;
+    fn TerminateThread(thread: Handle, code: u32) -> Bool;
+    fn GetCommandLineA() -> *const u8;
 }
 
 #[allow(dead_code)]
@@ -391,10 +401,110 @@ fn run() -> Result<(), u32> {
         let mut h2 = core::ptr::null_mut();
         c.ok(GetModuleHandleExA(4 | 2, get_dll as usize as *const u8, &mut h2) != 0, 0)?;
         c.eq(h2 as u64, dll as u64)?;
-        // The last reference: LoadLibrary's.
+        // The last reference: LoadLibrary's. Its DLL_PROCESS_DETACH
+        // goes to the TLS callback too (the PE format's four reasons are
+        // a TLS callback's as well as DllMain's), and DllMain gets it
+        // while the DLL is still in PEB.Ldr's list.
+        let report = GetProcAddress(dll, c"tls_report".as_ptr().cast());
+        c.ok(!report.is_null(), 0)?;
+        let report = core::mem::transmute::<*mut c_void, extern "C" fn(*mut u32)>(report);
+        let mut detach = [0u32; 2];
+        report(detach.as_mut_ptr());
         c.ok(FreeLibrary(dll) != 0, 0)?;
         c.ok(GetModuleHandleA(name).is_null(), 0)?;
+        let detach = core::ptr::read_volatile(&detach);
+        c.eq(detach[0].into(), 1)?;
+        c.eq(detach[1].into(), 1)?;
     }
+    Ok(())
+}
+
+/// `tls_limits`: what runs out after many images or threads.
+fn limits(c: &mut Checks) -> Result<(), u32> {
+    set(1, 0x9999);
+    reloads(c)?;
+    terminated(c)
+}
+
+/// A DLL with TLS loaded and unloaded 100 times: each time its block
+/// holds its template (a fresh index each time, or one freed again), and
+/// the executable's TLS is untouched by its writes.
+fn reloads(c: &mut Checks) -> Result<(), u32> {
+    for round in 0..100u64 {
+        // SAFETY: plain calls; the exports have these signatures.
+        unsafe {
+            let dll = LoadLibraryA(c"tlsdll.dll".as_ptr().cast());
+            c.ok(!dll.is_null(), GetLastError().into())?;
+            let g = GetProcAddress(dll, c"tls_get".as_ptr().cast());
+            let s = GetProcAddress(dll, c"tls_set".as_ptr().cast());
+            c.ok(!g.is_null() && !s.is_null(), round)?;
+            let get_dll = core::mem::transmute::<*mut c_void, TlsGet>(g);
+            let set_dll = core::mem::transmute::<*mut c_void, TlsSet>(s);
+            c.eq(get_dll(1), 0x5151)?;
+            set_dll(1, 0x4000 + round);
+            c.eq(get_dll(1), 0x4000 + round)?;
+            c.ok(FreeLibrary(dll) != 0, round)?;
+        }
+        c.eq(get(1), 0x9999)?;
+    }
+    Ok(())
+}
+
+/// Whether the command line ends with ` limits`.
+fn limits_mode() -> bool {
+    // SAFETY: the process's NUL-terminated command line.
+    unsafe {
+        let line = GetCommandLineA();
+        let mut n = 0;
+        // Read volatile: the loop must not become a call to strlen,
+        // which this program has none of.
+        while line.add(n).read_volatile() != 0 {
+            n += 1;
+        }
+        core::slice::from_raw_parts(line, n).ends_with(b" limits")
+    }
+}
+
+/// Set by `parked` once it runs (past its thread start).
+static PARKED: AtomicU32 = AtomicU32::new(0);
+
+/// A thread that waits to be terminated.
+extern "system" fn parked(_: *mut c_void) -> u32 {
+    PARKED.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: our event, never set.
+    unsafe { WaitForSingleObject(GO_NEVER.load(Ordering::SeqCst) as Handle, 0xffff_ffff) };
+    0
+}
+
+static GO_NEVER: AtomicU64 = AtomicU64::new(0);
+
+/// 1100 threads ended by TerminateThread (which runs no DLL_THREAD_DETACH
+/// and does not free their TLS, as documented): a thread started after
+/// them still has its TLS, with the template's values.
+fn terminated(c: &mut Checks) -> Result<(), u32> {
+    // SAFETY: plain calls on handles of ours.
+    unsafe {
+        let never = CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null());
+        c.ok(!never.is_null(), GetLastError().into())?;
+        GO_NEVER.store(never as u64, Ordering::SeqCst);
+        for round in 0..1100u32 {
+            let thread = start(parked);
+            c.ok(!thread.is_null(), GetLastError().into())?;
+            // Running (its start, under the loader lock, is over) before
+            // it is ended.
+            while PARKED.load(Ordering::SeqCst) <= round {
+                core::hint::spin_loop();
+            }
+            c.ok(TerminateThread(thread, 7) != 0, GetLastError().into())?;
+            c.eq(WaitForSingleObject(thread, 30_000).into(), 0)?;
+            CloseHandle(thread);
+        }
+        CloseHandle(never);
+    }
+    THREAD_SAW[0].store(0, Ordering::SeqCst);
+    DLL_GET.store(0, Ordering::SeqCst); // the DLL is gone
+    c.ok(join(start(quick)), 0)?;
+    c.eq(THREAD_SAW[0].load(Ordering::SeqCst), 0x1111)?;
     Ok(())
 }
 
@@ -402,12 +512,24 @@ fn run() -> Result<(), u32> {
 pub extern "C" fn mainCRTStartup() -> ! {
     ATTACH_AT_ENTRY.store(SEEN[1].load(Ordering::SeqCst), Ordering::SeqCst);
     EARLY_APC_AT_ENTRY.store(EARLY_APC.load(Ordering::SeqCst), Ordering::SeqCst);
-    let code = match run() {
-        Ok(()) => {
-            out(b"tls_test: ok\r\n");
-            0
+    let code = if limits_mode() {
+        // `tls_limits`: on its own, for the time its loads and threads
+        // take.
+        match limits(&mut Checks(0)) {
+            Ok(()) => {
+                out(b"tls_test: limits ok\r\n");
+                0
+            }
+            Err(id) => id,
         }
-        Err(id) => id,
+    } else {
+        match run() {
+            Ok(()) => {
+                out(b"tls_test: ok\r\n");
+                0
+            }
+            Err(id) => id,
+        }
     };
     // SAFETY: ends the process.
     unsafe { ExitProcess(code) }

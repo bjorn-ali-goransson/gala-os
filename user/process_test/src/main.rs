@@ -27,6 +27,12 @@
 //! ERROR_BROKEN_PIPE (the CreatePipe docs' pattern: the parent's ends are
 //! not inheritable, and it closes the child's ends after CreateProcess).
 //! A child started with a 20000-character command line sees all of it.
+//! With no application name, an unquoted program path with spaces is
+//! tried as the documented candidates in order, up to each space, `.exe`
+//! appended (`<temp>\gala ps ü\sub dir\prog name` starts `prog name.exe`
+//! there), and the child gets the whole line; GetModuleFileNameA cuts
+//! that path short, for every size too small, with the size and
+//! ERROR_INSUFFICIENT_BUFFER.
 //! Last, job objects: limits, accounting, and a one-process limit that
 //! stops this process from starting another (ERROR_NOT_ENOUGH_QUOTA).
 //! Prints `process_test: ok` or exits with the number of the failing check.
@@ -83,7 +89,9 @@ unsafe extern "system" {
     fn WriteFile(h: Handle, buf: *const u8, len: u32, written: *mut u32, ov: *mut c_void) -> Bool;
     fn GetCommandLineW() -> *const u16;
     fn GetModuleFileNameW(module: Handle, buf: *mut u16, size: u32) -> u32;
+    fn GetModuleFileNameA(module: Handle, buf: *mut u8, size: u32) -> u32;
     fn GetLastError() -> u32;
+    fn SetLastError(error: u32);
     fn CreateEventW(
         attributes: *const SecurityAttributes,
         manual: Bool,
@@ -135,6 +143,11 @@ unsafe extern "system" {
     fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> Bool;
     fn CloseHandle(h: Handle) -> Bool;
     fn ExitProcess(code: u32) -> !;
+    fn GetTempPathW(size: u32, buf: *mut u16) -> u32;
+    fn CreateDirectoryW(path: *const u16, security: *const c_void) -> Bool;
+    fn RemoveDirectoryW(path: *const u16) -> Bool;
+    fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: Bool) -> Bool;
+    fn DeleteFileW(path: *const u16) -> Bool;
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -210,6 +223,23 @@ fn out(text: &[u8]) {
             core::ptr::null_mut(),
         )
     };
+}
+
+/// An `info` line naming `what` and a UTF-16 line (units past ASCII as
+/// `?`) with its length: what Windows passed, for the record.
+fn info_line(what: &[u8], line: &[u16]) {
+    out(b"process_test: info ");
+    out(what);
+    out(b" ");
+    out(&hex(line.len() as u32));
+    out(b" units: ");
+    let mut buf = [0u8; 400];
+    let n = line.len().min(buf.len());
+    for (b, &u) in buf.iter_mut().zip(&line[..n]) {
+        *b = if (0x20..0x7f).contains(&u) { u as u8 } else { b'?' };
+    }
+    out(&buf[..n]);
+    out(b"\r\n");
 }
 
 fn hex(v: u32) -> [u8; 8] {
@@ -766,8 +796,126 @@ fn run() -> Result<(), u32> {
         c.eq(code.into(), LONG_LINE as u64)?;
         CloseHandle(info.thread);
         CloseHandle(info.process);
+        spaced(&mut c, &path, n)?;
         pipes(&mut c, &path, n)?;
         jobs(&mut c, &path)?;
+    }
+    Ok(())
+}
+
+/// The word that ends the command line of `spaced`'s child.
+const SPACED_WORD: &[u8; 13] = b" spaced-child";
+
+/// No application name and an unquoted program path with spaces: the
+/// documented candidates are tried in order (`<temp>\gala.exe`,
+/// `<temp>\gala ps.exe`, `<temp>\gala ps ü\sub.exe`, `<temp>\gala ps
+/// ü\sub dir\prog.exe`, `<temp>\gala ps ü\sub dir\prog name.exe`), the
+/// last of which is a copy of this program. The child's line has the
+/// part that named it quoted (measured on Windows: `"<temp>\gala ps
+/// ü\sub dir\prog name" spaced-child`, two units longer than the line
+/// sent); the child checks GetModuleFileNameA's truncation of its path
+/// that is not ASCII ([`ansi_file_name`]) and exits with its line's
+/// length, or 0x20000 + it if the line does not start with that quote,
+/// or 0x10000 + the size that answered wrong.
+fn spaced(c: &mut Checks, path: &[u16; 260], n: usize) -> Result<(), u32> {
+    // SAFETY: documented calls with NUL-terminated paths of ours.
+    unsafe {
+        let mut temp = [0u16; 260];
+        let t = GetTempPathW(260, temp.as_mut_ptr()) as usize;
+        c.ok(t > 0 && t < 200, t as u64)?;
+        let mut top = temp;
+        let mut at = t;
+        for u in "gala ps \u{fc}\0".encode_utf16() {
+            top[at] = u;
+            at += 1;
+        }
+        let mut sub = top;
+        let at_sub = put(&mut sub, at - 1, b"\\sub dir\0");
+        let mut exe = sub;
+        let at_exe = put(&mut exe, at_sub - 1, b"\\prog name.exe\0");
+        // An earlier run's leftovers first.
+        DeleteFileW(exe.as_ptr());
+        RemoveDirectoryW(sub.as_ptr());
+        RemoveDirectoryW(top.as_ptr());
+        c.ok(CreateDirectoryW(top.as_ptr(), core::ptr::null()) != 0, GetLastError().into())?;
+        c.ok(CreateDirectoryW(sub.as_ptr(), core::ptr::null()) != 0, GetLastError().into())?;
+        let mut from = *path;
+        from[n] = 0;
+        c.ok(CopyFileW(from.as_ptr(), exe.as_ptr(), 0) != 0, GetLastError().into())?;
+        // The line: the path without ".exe", unquoted, then the word.
+        let mut line = [0u16; 400];
+        let stem = at_exe - 1 - 4;
+        line[..stem].copy_from_slice(&exe[..stem]);
+        let end = put(&mut line, stem, SPACED_WORD);
+        line[end] = 0;
+        info_line(b"spaced: the line sent", &line[..end]);
+        let startup = StartupInfo { cb: 104, rest: [0; 100] };
+        let mut info = ProcessInformation {
+            process: core::ptr::null_mut(),
+            thread: core::ptr::null_mut(),
+            process_id: 0,
+            thread_id: 0,
+        };
+        let ok = CreateProcessW(
+            core::ptr::null(),
+            line.as_mut_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            // Handles inherited: the child's info line reaches a
+            // redirected stdout.
+            1,
+            0,
+            core::ptr::null(),
+            core::ptr::null(),
+            &startup,
+            &mut info,
+        );
+        let started = ok != 0;
+        let error = GetLastError();
+        let mut code = u32::MAX;
+        if started {
+            WaitForSingleObject(info.process, INFINITE);
+            GetExitCodeProcess(info.process, &mut code);
+            CloseHandle(info.thread);
+            CloseHandle(info.process);
+        }
+        DeleteFileW(exe.as_ptr());
+        RemoveDirectoryW(sub.as_ptr());
+        RemoveDirectoryW(top.as_ptr());
+        c.ok(started, error.into())?;
+        c.eq(code.into(), end as u64 + 2)?;
+    }
+    Ok(())
+}
+
+/// GetModuleFileNameA of a path that is not ASCII (`spaced`'s child, in
+/// `gala ps ü`): for each buffer size up to the whole path's, the path cut
+/// short, the size returned and ERROR_INSUFFICIENT_BUFFER; with room for
+/// the NUL, the length. Err(size) for a size that answered otherwise.
+fn ansi_file_name() -> Result<(), u32> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut full = [0u8; 400];
+    // SAFETY: documented calls with buffers of ours.
+    unsafe {
+        let n = GetModuleFileNameA(core::ptr::null_mut(), full.as_mut_ptr(), 400);
+        if n == 0 || n >= 399 {
+            return Err(0xffff);
+        }
+        for size in 1..=n + 1 {
+            let mut buf = [0u8; 400];
+            SetLastError(0);
+            let got = GetModuleFileNameA(core::ptr::null_mut(), buf.as_mut_ptr(), size);
+            let error = GetLastError();
+            let fits = size == n + 1;
+            let right = if fits {
+                got == n && buf[..n as usize] == full[..n as usize]
+            } else {
+                got == size && error == ERROR_INSUFFICIENT_BUFFER
+            };
+            if !right {
+                return Err(size);
+            }
+        }
     }
     Ok(())
 }
@@ -859,6 +1007,17 @@ pub extern "C" fn mainCRTStartup() -> ! {
         }
         core::slice::from_raw_parts(p, n)
     };
+    if line.ends_with(&SPACED_WORD.map(u16::from)) {
+        info_line(b"spaced: the child's line", line);
+        let quoted = line.first() == Some(&u16::from(b'"'));
+        let code = match ansi_file_name() {
+            Err(bad) => 0x1_0000 + bad,
+            Ok(()) if !quoted => 0x2_0000 + line.len() as u32,
+            Ok(()) => line.len() as u32,
+        };
+        // SAFETY: ends the process.
+        unsafe { ExitProcess(code) }
+    }
     let mut args: [&[u16]; 4] = [&[]; 4];
     let argc = arguments(line, &mut args);
     let child_word: [u16; 5] = b"child".map(u16::from);

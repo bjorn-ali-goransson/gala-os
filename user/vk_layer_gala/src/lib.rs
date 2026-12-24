@@ -69,6 +69,17 @@
 //! far as Windows goes (a current discrete driver reports
 //! `externalMemoryFeatures 0x6` and `compatibleHandleTypes 0x4` for an
 //! OPAQUE_WIN32_KMT image, which is what this layer reports).
+//!
+//! The layer also sits under every `vkWaitSemaphores`, and a wait that
+//! ends in VK_TIMEOUT leaves a "reached" row with the timeout it was
+//! asked for: `wait timed out` with the nanoseconds as its detail, or
+//! `wait not done at a zero timeout` for a poll. DXVK treats a timeout
+//! of its GPU watchdog as a lost device and releases the command list's
+//! resources while the driver still runs it, so the reads that follow
+//! see the memory as it was before -- a frame of zeros with no error
+//! anywhere a program looks. The row is what says that the wait gave
+//! up, and after how long it was asked to (DXVK 3.2's queue race asked
+//! for 0 where it meant 5 s; THIRD_PARTY.md, `xtask/src/pins/prebuilt.rs`).
 
 #![no_std]
 #![allow(non_snake_case)]
@@ -3372,7 +3383,10 @@ fn wait_semaphores(
                         catch_up(device, gdpa, semaphores[0], values[0]);
                         VK_SUCCESS
                     }
-                    Err(STATUS_TIMEOUT) => VK_TIMEOUT,
+                    Err(STATUS_TIMEOUT) => {
+                        wait_timed_out(timeout);
+                        VK_TIMEOUT
+                    }
                     Err(status) => {
                         unsupported(b"vk_layer_gala.dll!timeline wait refused", u64::from(status));
                         VK_ERROR_INVALID_EXTERNAL_HANDLE
@@ -3392,7 +3406,23 @@ fn wait_semaphores(
     // SAFETY: the next link answered for this very name.
     let wait: Pfn = unsafe { typed(down) };
     // SAFETY: the caller's arguments, passed on unchanged.
-    unsafe { wait(device, info, timeout) }
+    let result = unsafe { wait(device, info, timeout) };
+    if result == VK_TIMEOUT {
+        wait_timed_out(timeout);
+    }
+    result
+}
+
+/// The row of a `vkWaitSemaphores` that ended in VK_TIMEOUT: the
+/// timeout it was asked for (ns), a poll's apart, since a wait that a
+/// caller meant to last and that came with a timeout of 0 is a bug of
+/// the caller's that nothing else shows (the crate's doc).
+fn wait_timed_out(timeout: u64) {
+    if timeout == 0 {
+        reached(b"vk_layer_gala.dll!vkWaitSemaphores not done at a zero timeout", 0);
+    } else {
+        reached(b"vk_layer_gala.dll!vkWaitSemaphores timed out", timeout);
+    }
 }
 
 extern "system" fn vkWaitSemaphores(

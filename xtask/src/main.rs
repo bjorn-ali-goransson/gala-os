@@ -1002,6 +1002,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("tls_test", "ntdll.dll", "Windows/System32"),
     ("tls_test", "kernel32.dll", "Windows/System32"),
     ("tls_test", "tlsdll.dll", "gala"),
+    ("tls_limits", "ntdll.dll", "Windows/System32"),
+    ("tls_limits", "kernel32.dll", "Windows/System32"),
+    ("tls_limits", "tlsdll.dll", "gala"),
     ("dirchange_test", "ntdll.dll", "Windows/System32"),
     ("dirchange_test", "kernel32.dll", "Windows/System32"),
     ("afd_poll_test", "ntdll.dll", "Windows/System32"),
@@ -1404,8 +1407,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d3d11_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d11_test", "user/bin/d3d11_test.exe", "gala"),
     // d3d11_keyedmutex_test (GPU G2): one keyed mutex seen from both
@@ -1437,8 +1440,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_keyedmutex_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d3d11_keyedmutex_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d11_keyedmutex_test", "user/bin/d3d11_keyedmutex_test.exe", "gala"),
     // d3d11_inline_copy_test (GPU G2): a copy out of the bound render
@@ -1478,8 +1481,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_inline_copy_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d3d11_inline_copy_test", "user/bin/d3d11_inline_copy_test.exe", "gala"),
     // d2d1_device_test (GPU G2): Direct2D on the program's own Direct3D
     // 11 device, so it ships d3d11_test's stack (DXVK beside the program,
@@ -1514,8 +1517,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d2d1_device_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d2d1_device_test", "user/dxvk/dxvk.conf", "gala"),
     ("d2d1_device_test", "user/bin/d2d1_device_test.exe", "gala"),
     // d3d10_1_test (GPU G2): Direct3D 10.1 over the program's own
@@ -1553,8 +1556,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d10_1_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d3d10_1_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d10_1_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_d3d10_test: d3d10_1_test's disk, with the trace armed.
@@ -1589,8 +1592,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_d3d10_test", "vk_layer_gala.dll", "Windows/System32"),
     ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("trace_from_d3d10_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_d3d10_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_across_test: the same disk, with the trace armed in
@@ -1626,8 +1629,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_across_test", "vk_layer_gala.dll", "Windows/System32"),
     ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("trace_from_across_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_across_test", "user/bin/d3d10_1_test.exe", "gala"),
     ("dwrite_test", "ntdll.dll", "Windows/System32"),
@@ -3440,6 +3443,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_crt_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_crt_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
     ("wow64_crt_test", "user/bin/wow64_crt_test.exe", "gala"),
+    ("wow64_layout_test", "wow64.dll", "Windows/System32"),
+    ("wow64_layout_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_layout_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_layout_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_layout_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_layout_test", "x86/gdi32.dll", "Windows/SysWOW64"),
     ("wow64_gui_test", "wow64.dll", "Windows/System32"),
     ("wow64_gui_test", "x86/ntdll.dll", "Windows/SysWOW64"),
     ("wow64_gui_test", "x86/kernel32.dll", "Windows/SysWOW64"),
@@ -3559,12 +3568,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // and Mesa's lavapipe in System32, lavapipe registered.
     (
         "office_word",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     (
         "office_word",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     // DXVK reads dxvk.conf from the working directory, which is the
@@ -3596,12 +3605,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // 0x010833c0 with no window shown).
     (
         "office_excel",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     (
         "office_excel",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     ("office_excel", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
@@ -3622,12 +3631,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // office_powerpoint: the same again, for PowerPoint.
     (
         "office_powerpoint",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     (
         "office_powerpoint",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     ("office_powerpoint", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
@@ -4426,6 +4435,7 @@ const USER_PROGRAMS: &[&str] = &[
 /// 32-bit test programs (`user/<name>`, built for USER_TARGET_X86, ntrt's
 /// x86 runtime), shipped and exported like USER_PROGRAMS.
 const USER_PROGRAMS_X86: &[&str] = &[
+    "wow64_layout_test",
     "wow64_gdiplus_test",
     "wow64_uisettings_test",
     "wow64_tray_test",
@@ -7726,6 +7736,7 @@ const ARM64_TWINS: &[&str] = &[
     "wait_test",
     "exception_test",
     "tls_test",
+    "tls_limits",
     "apc_test",
     "crash_dispatched",
     "crash_filtered",
@@ -10183,6 +10194,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=tls_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["tls_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Static TLS past its old limits: a DLL with TLS loaded and
+        // unloaded 100 times (ntdll reuses an unloaded image's index), and
+        // 1100 threads ended by TerminateThread, which leave their TLS
+        // entries behind (ntdll frees those of ended threads when its list
+        // is full). Apart from tls_test, whose x64 twins (each load is
+        // translated afresh) it would take minutes.
+        name: "tls_limits",
+        cmdline: "qemu_exit run=tls_test.exe args=limits",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["tls_test: limits ok", "exited with status 0x00000000"],
     },
     Scenario {
         // P1 (JDK): the thread pool and what else msvcp140 imports.
@@ -17581,6 +17604,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["wow64_k32_test: hello", "wow64_k32_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // What gala's 32-bit DLLs read at x86 offsets and in x86 argument
+        // slots: SleepConditionVariableCS's RecursionCount, wvsprintfW's
+        // and wsprintfW's slots, __dllonexit's entries.
+        name: "wow64_layout_test",
+        cmdline: "qemu_exit run=wow64_layout_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_layout_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // WOW64 stage 3: a plain 32-bit C program (user/wow64_c_test:
         // clang-built, checked-in binary; stdcall imports through an
         // import library, not large-address-aware) on the 32-bit kernel32.
@@ -20988,6 +21020,10 @@ const NOT_IN_UM: &[(&str, &str)] = &[
         "starts gala.exe (a child process) and talks to it over pipes; the protocol's own tests are gala's host tests",
     ),
     ("closewin_test", "a child process whose window it closes (one NT process per Linux process)"),
+    (
+        "ucrt_test",
+        "starts a copy of itself with a 3000-character argument (a child process: one NT process per Linux process)",
+    ),
     ("imagetrim_test", "memory pressure: gala-um's memory is the host's, never short"),
     (
         "watch_test",
@@ -21049,6 +21085,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_c_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_crt_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_gui_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_layout_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_inno", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_sock_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("pk_install_inno32", "32-bit code (WOW64): its segments are the kernel's GDT"),

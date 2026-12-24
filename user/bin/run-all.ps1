@@ -313,15 +313,25 @@ foreach ($exe in Get-ChildItem -Path $here -Filter *.exe | Sort-Object Name) {
     $stdout = $process.StandardOutput.ReadToEndAsync()
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         $sw.Stop()
-        $process.Kill()
-        $process.WaitForExit()
+        # TerminateProcess is refused (access denied) for a process that
+        # is already on its way out at the timeout: that is not the run's
+        # end, and the program is reported with what the kill said.
+        $killed = ""
+        try {
+            $process.Kill()
+        } catch {
+            $killed = "; the kill failed: " + $_.Exception.Message.Trim()
+        }
+        if (-not $process.WaitForExit(10000)) {
+            $killed += "; still running 10 s after"
+        }
         Stop-Descendants $process.Id $runStart
         $results += [ordered]@{
             program = $name; exit = $null; line = ""
             ms = [int]$sw.Elapsed.TotalMilliseconds
-            skipped = "timed out after $TimeoutSeconds s"
+            skipped = "timed out after $TimeoutSeconds s$killed"
         }
-        Write-Host ("{0,-18} timed out" -f $name)
+        Write-Host ("{0,-18} timed out{1}" -f $name, $killed)
         continue
     }
     $sw.Stop()

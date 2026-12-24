@@ -8,7 +8,10 @@
 //! APPDATA, LOCALAPPDATA, ProgramData: existing directories),
 //! GetSystemDirectoryW / GetWindowsDirectoryW, AddDllDirectory /
 //! RemoveDllDirectory / SetDefaultDllDirectories, ExpandEnvironmentStringsW/A
-//! (unset variables and a lone % stay as they are). Prints
+//! (unset variables and a lone % stay as they are); SetEnvironmentVariableA
+//! and GetEnvironmentVariableA of a 6000-character value (a value may be
+//! 32767 characters: the size needed with its NUL when the buffer is too
+//! small, then the whole value). Prints
 //! `kernel32_env_test: ok` or exits with the number of the failing check.
 
 #![no_std]
@@ -26,6 +29,8 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn SetLastError(code: u32);
     fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32;
+    fn GetEnvironmentVariableA(name: *const u8, buf: *mut u8, size: u32) -> u32;
+    fn SetEnvironmentVariableA(name: *const u8, value: *const u8) -> Bool;
     fn SetEnvironmentVariableW(name: *const u16, value: *const u16) -> Bool;
     fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16, size: u32) -> u32;
     fn ExpandEnvironmentStringsA(src: *const u8, dst: *mut u8, size: u32) -> u32;
@@ -181,6 +186,31 @@ fn run() -> Result<(), u32> {
         c.eq(GetEnvironmentVariableW(w!("GALA_VAR"), buf.as_mut_ptr(), 300).into(), 0)?;
         c.eq(GetLastError().into(), ERROR_ENVVAR_NOT_FOUND.into())?;
         c.ok(!block_has(b"GALA_VAR=fortress"), 0)?;
+        // A long value through the ANSI functions: set whole, and read back
+        // whole (after the size needed with its NUL).
+        const LONG: usize = 6000;
+        static mut LONG_VALUE: [u8; LONG + 1] = [b'v'; LONG + 1];
+        static mut LONG_READ: [u8; LONG + 8] = [0; LONG + 8];
+        // SAFETY: this thread's only use of the two statics.
+        let (value, read) = (
+            core::slice::from_raw_parts_mut((&raw mut LONG_VALUE).cast::<u8>(), LONG + 1),
+            core::slice::from_raw_parts_mut((&raw mut LONG_READ).cast::<u8>(), LONG + 8),
+        );
+        value[LONG] = 0;
+        value[LONG - 1] = b'z';
+        let name = c"GALA_LONG".as_ptr().cast::<u8>();
+        c.ok(SetEnvironmentVariableA(name, value.as_ptr()) != 0, GetLastError().into())?;
+        c.eq(GetEnvironmentVariableA(name, read.as_mut_ptr(), 16).into(), LONG as u64 + 1)?;
+        c.eq(
+            GetEnvironmentVariableA(name, read.as_mut_ptr(), (LONG + 8) as u32).into(),
+            LONG as u64,
+        )?;
+        c.ok(read[..LONG] == value[..LONG] && read[LONG] == 0, 0)?;
+        c.eq(
+            GetEnvironmentVariableW(w!("GALA_LONG"), buf.as_mut_ptr(), 300).into(),
+            LONG as u64 + 1,
+        )?;
+        c.ok(SetEnvironmentVariableA(name, core::ptr::null()) != 0, 0)?;
         // Variables from the start still there.
         c.ok(GetEnvironmentVariableW(w!("SystemRoot"), buf.as_mut_ptr(), 300) > 0, 0)?;
 

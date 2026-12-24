@@ -106,15 +106,16 @@ fn put_string(
     s: &str,
     capacity: u64,
 ) -> Option<()> {
-    let units = s.len() as u64;
+    // The kernel keeps them as UTF-8; the process reads UTF-16.
+    let units = s.encode_utf16().count() as u64;
     let room = (units + 1).max(capacity);
     let end = *cursor + 2 * room;
     if room * 2 > u64::from(u16::MAX) {
         return None;
     }
     grow(b, end).ok()?;
-    for (i, c) in s.bytes().enumerate() {
-        put(b, *cursor + 2 * i as u64, &u16::from(c).to_le_bytes());
+    for (i, c) in s.encode_utf16().enumerate() {
+        put(b, *cursor + 2 * i as u64, &c.to_le_bytes());
     }
     put(b, field, &((units * 2) as u16).to_le_bytes()); // Length
     put(b, field + 2, &((room * 2) as u16).to_le_bytes()); // MaximumLength
@@ -211,10 +212,10 @@ fn build_shaped(
     let start = cursor.next_multiple_of(16);
     let mut at = start;
     for var in p.environment {
-        let end = at + 2 * (var.len() as u64 + 1);
+        let end = at + 2 * (var.encode_utf16().count() as u64 + 1);
         grow(&mut b, end + 2)?;
-        for (i, c) in var.bytes().enumerate() {
-            put(&mut b, at + 2 * i as u64, &u16::from(c).to_le_bytes());
+        for (i, c) in var.encode_utf16().enumerate() {
+            put(&mut b, at + 2 * i as u64, &c.to_le_bytes());
         }
         at = end;
     }
@@ -246,7 +247,33 @@ mod tests {
         let ptr = u64_at(b, field + 8) - base;
         assert_eq!(u16_at(b, ptr + len), 0, "null-terminated");
         assert!(u64::from(u16_at(b, field + 2)) >= len + 2);
-        (0..len / 2).map(|i| u16_at(b, ptr + 2 * i) as u8 as char).collect()
+        let units: Vec<u16> = (0..len / 2).map(|i| u16_at(b, ptr + 2 * i)).collect();
+        String::from_utf16(&units).unwrap()
+    }
+
+    #[test]
+    fn strings_that_are_not_ascii_are_utf16() {
+        // The kernel's strings are UTF-8; each character is one UTF-16
+        // unit (two for one outside the BMP), never one per byte.
+        let base = 0x7ff0_0001_0000;
+        let p = ProcessParameters {
+            image_path: "C:\\gala ps \u{fc}\\x.exe",
+            command_line: "C:\\gala ps \u{fc}\\x \u{1f600}",
+            current_directory: "C:\\\u{444}\\",
+            current_directory_handle: 0,
+            dll_path: "",
+            std_handles: [0; 3],
+            environment: &["\u{e9}=\u{fc}"],
+            runtime_data: &[],
+        };
+        let b = build(&p, base).unwrap();
+        assert_eq!(string(&b, base, params::IMAGE_PATH_NAME), "C:\\gala ps \u{fc}\\x.exe");
+        assert_eq!(u16_at(&b, params::COMMAND_LINE), 2 * 17);
+        assert_eq!(string(&b, base, params::COMMAND_LINE), "C:\\gala ps \u{fc}\\x \u{1f600}");
+        assert_eq!(string(&b, base, params::CURRENT_DIRECTORY), "C:\\\u{444}\\");
+        let env = u64_at(&b, params::ENVIRONMENT) - base;
+        let units: Vec<u16> = (0..4).map(|i| u16_at(&b, env + 2 * i)).collect();
+        assert_eq!(units, [0xe9, u16::from(b'='), 0xfc, 0]);
     }
 
     #[test]

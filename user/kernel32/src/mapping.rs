@@ -419,7 +419,7 @@ pub extern "system" fn GetCommandLineA() -> *const u8 {
     if buf.is_null() {
         return c"".as_ptr().cast();
     }
-    let n = narrow_into(wide, buf, size);
+    let (n, _) = narrow_into(wide, buf, size);
     // SAFETY: n < size.
     unsafe { *buf.add(n) = 0 };
     match LINE.compare_exchange(
@@ -436,61 +436,80 @@ pub extern "system" fn GetCommandLineA() -> *const u8 {
     }
 }
 
-/// Writes `wide` as UTF-8 into `out` (at most `size - 1` bytes); returns
-/// the byte count.
-fn narrow_into(wide: &[u16], out: *mut u8, size: usize) -> usize {
+/// Writes `wide` as UTF-8 into `out` (at most `size - 1` bytes, never
+/// part of a character); returns the byte count and whether all of
+/// `wide` fit.
+fn narrow_into(wide: &[u16], out: *mut u8, size: usize) -> (usize, bool) {
     let mut n = 0;
     for c in char::decode_utf16(wide.iter().copied()) {
         let mut b = [0u8; 4];
         let s = c.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut b);
         if n + s.len() + 1 > size {
-            break;
+            return (n, false);
         }
         // SAFETY: within `size` bytes of the caller's buffer.
         unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), out.add(n), s.len()) };
         n += s.len();
     }
-    n
+    (n, true)
 }
 
-/// GetEnvironmentVariableA: as GetEnvironmentVariableW, in UTF-8.
+/// The UTF-8 length of `wide` (unpaired surrogates as U+FFFD).
+fn narrow_len(wide: &[u16]) -> usize {
+    char::decode_utf16(wide.iter().copied())
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER).len_utf8())
+        .sum()
+}
+
+/// GetEnvironmentVariableA: as GetEnvironmentVariableW, in UTF-8: the
+/// length without the NUL, or the size needed with it when `size` is too
+/// small. Any value fits (up to the environment's 32767 characters).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetEnvironmentVariableA(name: *const u8, buf: *mut u8, size: u32) -> u32 {
     let mut wname = [0u16; 260];
-    if ansi_to_wide(name, &mut wname).is_none() {
+    let Some(n) = ansi_to_wide(name, &mut wname) else {
         return fail_with(ERROR_INVALID_PARAMETER, 0);
-    }
-    let mut value = [0u16; 4096];
-    let n = GetEnvironmentVariableW(wname.as_ptr(), value.as_mut_ptr(), value.len() as u32);
-    if n == 0 || n as usize >= value.len() {
-        return 0; // not found (last error set), or too long for us
-    }
-    let mut bytes = [0u8; 3 * 4096];
-    let len = narrow_into(&value[..n as usize], bytes.as_mut_ptr(), bytes.len());
-    if len + 1 > size as usize {
-        return (len + 1) as u32;
-    }
-    // SAFETY: the caller's buffer of `size` bytes.
-    unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, len);
-        *buf.add(len) = 0;
-    }
-    len as u32
+    };
+    let found = with_env_value(&wname[..n], |value| {
+        let len = narrow_len(value);
+        if buf.is_null() || len + 1 > size as usize {
+            return (len + 1) as u32;
+        }
+        let (written, _) = narrow_into(value, buf, size as usize);
+        // SAFETY: the caller's buffer of `size` bytes; written < size.
+        unsafe { *buf.add(written) = 0 };
+        written as u32
+    });
+    found.unwrap_or_else(|| fail_with(ERROR_ENVVAR_NOT_FOUND, 0))
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn SetEnvironmentVariableA(name: *const u8, value: *const u8) -> Bool {
-    let (mut wname, mut wvalue) = ([0u16; 260], [0u16; 4096]);
+    let mut wname = [0u16; 260];
     if ansi_to_wide(name, &mut wname).is_none() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
     if value.is_null() {
         return SetEnvironmentVariableW(wname.as_ptr(), core::ptr::null());
     }
-    if ansi_to_wide(value, &mut wvalue).is_none() {
-        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    // The value in UTF-16 needs at most as many units as it has bytes:
+    // a heap block of that size, so a value of any length converts.
+    // SAFETY: the caller's NUL-terminated string.
+    let units = unsafe { strlen(value) } + 1;
+    let heap = super::heap::GetProcessHeap();
+    let block = super::heap::HeapAlloc(heap, 0, units * size_of::<u16>()).cast::<u16>();
+    if block.is_null() {
+        return fail_with(ERROR_NOT_ENOUGH_MEMORY, FALSE);
     }
-    SetEnvironmentVariableW(wname.as_ptr(), wvalue.as_ptr())
+    // SAFETY: our block of `units` units.
+    let wvalue = unsafe { core::slice::from_raw_parts_mut(block, units) };
+    let result = if ansi_to_wide(value, wvalue).is_none() {
+        fail_with(ERROR_INVALID_PARAMETER, FALSE)
+    } else {
+        SetEnvironmentVariableW(wname.as_ptr(), block)
+    };
+    super::heap::HeapFree(heap, 0, block.cast());
+    result
 }
 
 /// The PEB's ImageBaseAddress.
@@ -574,11 +593,12 @@ pub extern "system" fn GetModuleFileNameA(module: Handle, buf: *mut u8, size: u3
     if size == 0 {
         return fail_with(ERROR_INSUFFICIENT_BUFFER, 0);
     }
-    let n = narrow_into(path, buf, size as usize);
+    let (n, whole) = narrow_into(path, buf, size as usize);
     // SAFETY: n < size.
     unsafe { *buf.add(n) = 0 };
-    if n + 1 >= size as usize && path.len() > n {
-        // Truncated, as documented: the buffer size and this error.
+    if !whole {
+        // Truncated, as documented: the buffer size and this error (the
+        // cut never splits a character, so fewer bytes may be written).
         return fail_with(ERROR_INSUFFICIENT_BUFFER, size);
     }
     n as u32
