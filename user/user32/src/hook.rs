@@ -59,7 +59,10 @@ fn with<R>(f: impl FnOnce(&mut [Hook; MAX_HOOKS]) -> R) -> R {
     r
 }
 
-/// The hook each thread is running now (thread, slot), for CallNextHookEx.
+/// The hook each thread is running now (thread, its seq), for
+/// CallNextHookEx: an entry is a thread's while one of its hooks runs, and
+/// free again once the outermost returns, so it bounds the threads in a
+/// hook at one time, not the threads that ever ran one.
 static RUNNING: [(AtomicU32, AtomicU32); 16] =
     [const { (AtomicU32::new(0), AtomicU32::new(0)) }; 16];
 
@@ -86,10 +89,25 @@ fn run(thread: u32, seq: u32, p: HookProc, code: i32, wparam: usize, lparam: isi
             .iter()
             .find(|r| r.0.compare_exchange(0, thread, Ordering::AcqRel, Ordering::Relaxed).is_ok())
     });
+    if entry.is_none() {
+        // CallNextHookEx inside this hook then finds no running hook and
+        // calls none of the older ones.
+        crate::window::unsupported(
+            b"user32.dll!CallNextHookEx(more than 16 threads in hooks)",
+            u64::from(thread),
+        );
+    }
     let previous = entry.map(|e| e.1.swap(seq, Ordering::Relaxed));
     let r = p(code, wparam, lparam);
     if let (Some(e), Some(prev)) = (entry, previous) {
-        e.1.store(prev, Ordering::Relaxed);
+        if prev == 0 {
+            // The outermost hook of this thread returned: the entry is
+            // free for any thread.
+            e.1.store(0, Ordering::Relaxed);
+            e.0.store(0, Ordering::Release);
+        } else {
+            e.1.store(prev, Ordering::Relaxed);
+        }
     }
     r
 }

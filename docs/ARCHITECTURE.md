@@ -18025,7 +18025,11 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   itself is the station's: "The clipboard").
 - **Hooks** (`hook.rs`): per kind and thread, newest first;
   CallNextHookEx ignores its handle (as documented) and continues from
-  the hook running on the thread. WH_CBT is called on creation
+  the hook running on the thread, which a table of 16 entries keeps for
+  each thread while one of its hooks runs (free again once the outermost
+  returns; a 17th thread in a hook at the same moment gets no older
+  hooks, recorded as `user32.dll!CallNextHookEx(more than 16 threads in
+  hooks)`; `win32_misc_test` runs the chain on 40 threads in turn). WH_CBT is called on creation
   (HCBT_CREATEWND before any message; a nonzero result refuses the
   window) and destruction (HCBT_DESTROYWND), WH_GETMESSAGE when
   GetMessage/PeekMessage return a message (the hook may change it),
