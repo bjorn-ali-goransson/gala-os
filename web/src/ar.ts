@@ -608,14 +608,14 @@ export const ar: Record<string, string> = {
     "موجّه الأوامر، ومضيف وحدة التحكم خلف كل نافذة وحدة تحكم وجلسة SSH، والباب إلى توزيعات Linux.",
   "Bootable images of the latest build, for a virtual machine or a PC. They are early developer images: they show the kernel booting and running programs, not a desktop to use yet.":
     "صور قابلة للإقلاع من أحدث بناء، لآلة افتراضية أو لحاسوب شخصي. إنها صور مبكرة للمطوّرين: تُظهر النواة وهي تُقلع وتشغّل البرامج، وليست بعدُ سطح مكتب للاستخدام.",
-  "about 55 MB":
-    "نحو 55 ميغابايت",
+  "about 90 MB":
+    "نحو 90 ميغابايت",
   "For PCs and x86_64 virtual machines. A hybrid image: it boots by BIOS or UEFI, from a CD drive or written to a USB stick.":
     "للحواسيب الشخصية والآلات الافتراضية x86_64. صورة هجينة: تُقلع عبر BIOS أو UEFI، من محرك أقراص مدمجة أو بعد كتابتها على ذاكرة USB.",
   "QEMU (the qemu-system-x86 package, or qemu from Homebrew).":
     "QEMU (الحزمة qemu-system-x86، أو qemu من Homebrew).",
-  "about 22 MB":
-    "نحو 22 ميغابايت",
+  "about 50 MB":
+    "نحو 50 ميغابايت",
   "For QEMU's virt machine on ARM64, booted by UEFI. Real ARM64 hardware is not supported yet.":
     "لآلة virt في QEMU على ARM64، بإقلاع عبر UEFI. عتاد ARM64 الحقيقي غير مدعوم بعد.",
   "QEMU and its ARM64 UEFI firmware: QEMU_EFI.fd from the qemu-efi-aarch64 package (in /usr/share/qemu-efi-aarch64/), or edk2-aarch64-code.fd, which comes with QEMU (Homebrew: $(brew --prefix)/share/qemu/).":

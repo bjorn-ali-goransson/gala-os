@@ -1000,7 +1000,7 @@ export const images: Image[] = [
   {
     arch: "x86_64",
     file: "gala-x86_64.iso",
-    size: "about 55 MB",
+    size: "about 90 MB",
     what: "For PCs and x86_64 virtual machines. A hybrid image: it boots by BIOS or UEFI, from a CD drive or written to a USB stick.",
     qemu:
       "qemu-system-x86_64 -cpu max -m 1G -smp 2 -serial stdio \\\n" +
@@ -1010,7 +1010,7 @@ export const images: Image[] = [
   {
     arch: "aarch64",
     file: "gala-aarch64.iso",
-    size: "about 22 MB",
+    size: "about 50 MB",
     what: "For QEMU's virt machine on ARM64, booted by UEFI. Real ARM64 hardware is not supported yet.",
     qemu:
       "qemu-system-aarch64 -machine virt,gic-version=3 -cpu max -m 1G -smp 2 -serial stdio \\\n" +
