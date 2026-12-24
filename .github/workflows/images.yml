@@ -7,7 +7,12 @@ name: Images
 # overwriting the previous build (only the latest is kept): each image with
 # its SHA-256 and the commit it was built from, the image first so the
 # checksum never names a file not there yet. Public at
-# https://updates.gala-os.com/images/latest/.
+# https://updates.gala-os.com/images/latest/. The x86_64 job also builds
+# the hardware report image (`cargo xtask iso --report`, gala-report.iso:
+# README "First boot on hardware"), from the same build, uploaded beside
+# the others the same way. It is a download only: no feed or manifest
+# lists the images, and the installer takes the release from the image it
+# runs on (C:\gala\release.tar), the updater from the feed (release.yml).
 #
 # Beside them, the page bundle of "gala in your browser" (the `page` job;
 # WORKFLOW "The website"): `cargo xtask wasm-page`, the kernel compiled to
@@ -59,12 +64,19 @@ jobs:
     steps:
       # The commit to build: main's newest whose CI passed on a push (a red
       # main never replaces a good image); none to build when the bucket's
-      # image is that commit's already.
+      # images are that commit's already. The x86_64 job's images: the
+      # demo and the hardware report (both rebuilt when either is behind).
       - name: Main's latest green commit, unless already built
         id: head
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "${{ matrix.arch }}" = x86_64 ]; then
+            images="gala-x86_64 gala-report"
+          else
+            images="gala-aarch64"
+          fi
+          echo "IMAGES_BUILT=$images" >> "$GITHUB_ENV"
           sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
             --event push --status success --limit 1 --json headSha --jq '.[0].headSha')
           if [ -z "$sha" ]; then
@@ -72,14 +84,20 @@ jobs:
             exit 1
           fi
           echo "SHA=$sha" >> "$GITHUB_ENV"
-          built=$(curl -sSfL "$IMAGES_URL/gala-${{ matrix.arch }}.commit" 2>/dev/null || true)
-          if [ "$built" = "$sha" ]; then
+          behind=""
+          for f in $images; do
+            built=$(curl -sSfL "$IMAGES_URL/$f.commit" 2>/dev/null || true)
+            if [ "$built" != "$sha" ]; then
+              behind="$behind $f.iso (was ${built:-none})"
+            fi
+          done
+          if [ -z "$behind" ]; then
             echo "current=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::gala-${{ matrix.arch }}.iso is $sha's already: nothing to build"
-            echo "Not built: the image is already $sha's." >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::$images: $sha's already, nothing to build"
+            echo "Not built: $images are already $sha's." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "current=true" >> "$GITHUB_OUTPUT"
-            echo "Building $sha (the image was ${built:-none})." >> "$GITHUB_STEP_SUMMARY"
+            echo "Building $sha:$behind." >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.head.outputs.current == 'true'
@@ -116,9 +134,10 @@ jobs:
       - name: Date the sources for cargo
         if: steps.head.outputs.current == 'true'
         run: .github/restore-mtimes.sh target/cache-stamp
-      - name: Install xorriso
+      # mtools: the hardware report image's FAT32 partition (`report_volume`).
+      - name: Install xorriso and mtools
         if: steps.head.outputs.current == 'true'
-        run: .github/apt-install.sh xorriso
+        run: .github/apt-install.sh xorriso mtools
       - name: Install Go (the x86_64 demo's Go programs; pinned in xtask GO_TOOLCHAIN)
         if: steps.head.outputs.current == 'true' && matrix.arch == 'x86_64'
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -135,15 +154,25 @@ jobs:
           name=$([ "${{ matrix.arch }}" = aarch64 ] && echo gala-aarch64 || echo gala-demo)
           mkdir -p out
           cp "target/release/$name.iso" "out/gala-${{ matrix.arch }}.iso"
-          (cd out && sha256sum "gala-${{ matrix.arch }}.iso" > "gala-${{ matrix.arch }}.iso.sha256")
-          echo "$SHA" > "out/gala-${{ matrix.arch }}.commit"
-          {
-            echo "### gala-${{ matrix.arch }}.iso"
-            echo "commit $SHA, $(stat -c %s "out/gala-${{ matrix.arch }}.iso") bytes"
-            echo '```'
-            cat "out/gala-${{ matrix.arch }}.iso.sha256"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          rm "target/release/$name.iso"
+          # The hardware report image (x86_64 only: `iso --report` refuses
+          # aarch64), from the same build.
+          if [ "${{ matrix.arch }}" = x86_64 ]; then
+            cargo xtask iso --release --report
+            cp target/release/gala-report.iso out/gala-report.iso
+            rm target/release/gala-report.iso
+          fi
+          for f in $IMAGES_BUILT; do
+            (cd out && sha256sum "$f.iso" > "$f.iso.sha256")
+            echo "$SHA" > "out/$f.commit"
+            {
+              echo "### $f.iso"
+              echo "commit $SHA, $(stat -c %s "out/$f.iso") bytes"
+              echo '```'
+              cat "out/$f.iso.sha256"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
       - name: Save the build cache
         if: steps.head.outputs.current == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -165,7 +194,7 @@ jobs:
             target/release/.fingerprint
             target/cache-stamp
           key: gala-target-images-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.SHA }}
-      - name: Upload (the image, then its checksum and commit)
+      - name: Upload (each image, then its checksum and commit)
         if: steps.head.outputs.current == 'true'
         # In the step, not the workflow's env: the R2 variables are the
         # release environment's, which the workflow-level env cannot see
@@ -183,17 +212,21 @@ jobs:
             echo "::error::R2_ACCOUNT_ID or R2_BUCKET is empty in this job (the release environment's variables)"
             exit 1
           fi
-          f="gala-${{ matrix.arch }}"
-          aws s3 cp "out/$f.iso" "$IMAGES/$f.iso" --content-type application/x-iso9660-image --cache-control no-cache --no-progress
-          aws s3 cp "out/$f.iso.sha256" "$IMAGES/$f.iso.sha256" --content-type text/plain --cache-control no-cache --no-progress
-          aws s3 cp "out/$f.commit" "$IMAGES/$f.commit" --content-type text/plain --cache-control no-cache --no-progress
-      - name: Check the public download
+          for f in $IMAGES_BUILT; do
+            aws s3 cp "out/$f.iso" "$IMAGES/$f.iso" --content-type application/x-iso9660-image --cache-control no-cache --no-progress
+            aws s3 cp "out/$f.iso.sha256" "$IMAGES/$f.iso.sha256" --content-type text/plain --cache-control no-cache --no-progress
+            aws s3 cp "out/$f.commit" "$IMAGES/$f.commit" --content-type text/plain --cache-control no-cache --no-progress
+          done
+      - name: Check the public downloads
         if: steps.head.outputs.current == 'true'
         run: |
-          f="gala-${{ matrix.arch }}"
-          curl -sSfL -o "check.iso" "$IMAGES_URL/$f.iso"
-          curl -sSfL "$IMAGES_URL/$f.iso.sha256" | sed "s/$f.iso/check.iso/" | sha256sum -c -
-          echo "$IMAGES_URL/$f.iso" >> "$GITHUB_STEP_SUMMARY"
+          for f in $IMAGES_BUILT; do
+            curl -sSfL -o "check.iso" "$IMAGES_URL/$f.iso"
+            curl -sSfL "$IMAGES_URL/$f.iso.sha256" | sed "s/$f.iso/check.iso/" | sha256sum -c -
+            test "$(curl -sSfL "$IMAGES_URL/$f.commit")" = "$SHA"
+            rm check.iso
+            echo "$IMAGES_URL/$f.iso" >> "$GITHUB_STEP_SUMMARY"
+          done
 
   # The page bundle of gala-os.com/try/ (`cargo xtask wasm-page`): main's
   # latest green commit, unless the published bundle is that commit's

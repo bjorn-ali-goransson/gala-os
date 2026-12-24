@@ -117,6 +117,7 @@ impl VirtioInput {
         let mut functions: Vec<Function> = Vec::new();
         pci::for_each(|f| {
             if f.vendor == VENDOR_VIRTIO && f.device == DEVICE_INPUT {
+                pci::claim(f.address, "virtio-input");
                 // A machine has a handful: one that does not fit is
                 // logged below as not driven.
                 let _ = functions.try_push(*f);

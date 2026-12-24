@@ -22,14 +22,15 @@ macro_rules! log {
 pub mod cdc;
 pub mod hid;
 pub mod serial;
+pub mod storage;
 pub mod touch;
 pub mod xhci;
 
 #[cfg(not(test))]
 pub use kernel::{
-    dump, init, log_net_stats, net_adapter, net_receive, net_send, net_states, poll, present,
-    serial_generation, serial_line, serial_modem, serial_ports, serial_purge, serial_receive,
-    serial_send, serial_tx_idle, stats, touch_screens,
+    Stick, dump, init, log_net_stats, net_adapter, net_receive, net_send, net_states, poll,
+    present, seen, serial_generation, serial_line, serial_modem, serial_ports, serial_purge,
+    serial_receive, serial_send, serial_tx_idle, stats, sticks, touch_screens,
 };
 
 #[cfg(test)]
@@ -117,10 +118,17 @@ pub fn serial_purge(_: u32, _: bool, _: bool) -> Result<(), serial::Failure> {
 #[cfg(test)]
 pub fn log_net_stats() {}
 
+/// The devices the controller saw (the hardware report's list).
+#[cfg(test)]
+pub fn seen(_: impl FnMut(&xhci::Seen)) -> Option<u32> {
+    None
+}
+
 #[cfg(not(test))]
 mod kernel {
     use super::hid;
     use super::serial;
+    use super::storage;
     use super::xhci::{Stats, Xhci};
     use crate::arch::mmio::Mmio;
     use crate::arch::pci::{self, Function};
@@ -146,6 +154,7 @@ mod kernel {
         pci::for_each(|f| {
             let prog_if = f.config_u32(0x08) >> 8 & 0xff;
             if found.is_none() && f.class == 0x0c && f.subclass == 0x03 && prog_if == 0x30 {
+                pci::claim(f.address, "xhci");
                 found = Some(*f);
             }
         });
@@ -272,6 +281,159 @@ mod kernel {
             }
             Change::Failed { port } => {
                 emit(Category::Usb, "usb failed", format_args!(r#""port":{port}"#))
+            }
+        }
+    }
+
+    /// The devices the controller saw on its ports since it started, set
+    /// up or not, each handed to `f`; how many more there were than were
+    /// kept. None when no controller is in use.
+    pub fn seen(mut f: impl FnMut(&super::xhci::Seen)) -> Option<u32> {
+        let guard = USB.lock();
+        let dev = guard.as_ref()?;
+        let (list, n) = dev.seen();
+        for s in list {
+            f(s);
+        }
+        Some(n)
+    }
+
+    /// How long a stick's transfer may take before the stick is given up
+    /// on: a write of the 32 KiB window to a slow stick takes tens of
+    /// milliseconds, a stick flushing its cache a few hundred.
+    const STICK_TIMEOUT_MS: u64 = 10_000;
+
+    /// A stick's bulk endpoints through the controller: each transfer
+    /// started under the lock, then waited for with the lock released
+    /// between looks (the `usb` thread and the input thread go on).
+    struct KernelPipe {
+        id: u32,
+    }
+
+    impl storage::Pipe for KernelPipe {
+        fn max_transfer(&self) -> usize {
+            super::xhci::MSC_WINDOW
+        }
+
+        fn send(&mut self, data: &[u8]) -> Result<(), storage::Fail> {
+            self.transfer(Some(data), &mut []).map(|_| ())
+        }
+
+        fn receive(&mut self, buf: &mut [u8]) -> Result<usize, storage::Fail> {
+            let len = buf.len();
+            self.transfer(None, buf).map(|n| n.min(len))
+        }
+
+        fn clear_halt(&mut self, out: bool) -> Result<(), storage::Fail> {
+            match USB.lock().as_mut() {
+                Some(x) => x.storage_clear_halt(self.id, out),
+                None => Err(storage::Fail::Gone),
+            }
+        }
+
+        fn reset(&mut self) -> Result<(), storage::Fail> {
+            match USB.lock().as_mut() {
+                Some(x) => x.storage_reset(self.id),
+                None => Err(storage::Fail::Gone),
+            }
+        }
+    }
+
+    impl KernelPipe {
+        fn transfer(
+            &mut self,
+            out: Option<&[u8]>,
+            into: &mut [u8],
+        ) -> Result<usize, storage::Fail> {
+            match USB.lock().as_mut() {
+                Some(x) => x.storage_start(self.id, out, into.len())?,
+                None => return Err(storage::Fail::Gone),
+            }
+            let start = crate::time::raw_monotonic_ns();
+            loop {
+                if let Some(r) = USB.lock().as_mut().and_then(|x| x.storage_poll(self.id, into)) {
+                    return r;
+                }
+                if crate::time::raw_monotonic_ns().saturating_sub(start)
+                    > STICK_TIMEOUT_MS * 1_000_000
+                {
+                    warn!(
+                        "usb: mass storage: a transfer of the stick (id {}) did not complete in {STICK_TIMEOUT_MS} ms; the stick is no longer used",
+                        self.id
+                    );
+                    if let Some(x) = USB.lock().as_mut() {
+                        x.storage_abandon(self.id);
+                    }
+                    return Err(storage::Fail::Timeout);
+                }
+                crate::runtime::sleep_ms(1);
+            }
+        }
+    }
+
+    /// A USB stick readied for reading and writing (`sticks`).
+    pub struct Stick {
+        pipe: KernelPipe,
+        bot: storage::Bot,
+        pub info: storage::Info,
+        pub port: u8,
+        pub vendor: u16,
+        pub product: u16,
+    }
+
+    impl Stick {
+        pub fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), storage::Error> {
+            self.bot.read(&mut self.pipe, &self.info, lba, buf)
+        }
+
+        pub fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), storage::Error> {
+            self.bot.write(&mut self.pipe, &self.info, lba, data)
+        }
+
+        pub fn sync(&mut self) -> Result<(), storage::Error> {
+            self.bot.sync(&mut self.pipe)
+        }
+    }
+
+    /// Each USB stick in use, readied (INQUIRY, TEST UNIT READY until it
+    /// is, READ CAPACITY) and handed to `f`; those that cannot be readied
+    /// logged and passed over.
+    pub fn sticks(mut f: impl FnMut(Stick)) {
+        let mut ids = [0u32; 8];
+        let n = match USB.lock().as_ref() {
+            Some(x) => x.storage_ids(&mut ids),
+            None => return,
+        };
+        for &id in &ids[..n] {
+            let Some((port, vendor, product, luns)) =
+                USB.lock().as_ref().and_then(|x| x.storage_device(id))
+            else {
+                continue;
+            };
+            let mut pipe = KernelPipe { id };
+            let mut bot = storage::Bot::default();
+            // A stick just set up may answer NOT READY for a second or two.
+            let opened = bot.open(&mut pipe, |n| {
+                crate::runtime::sleep_ms(100);
+                n < 50
+            });
+            match opened {
+                Ok(info) => {
+                    info!(
+                        "usb: mass storage on port {port} ({vendor:04x}:{product:04x}): \"{} {}\" revision {}, {} blocks of 512 bytes ({} MiB){}{}",
+                        storage::Ascii(&info.vendor),
+                        storage::Ascii(&info.product),
+                        storage::Ascii(&info.revision),
+                        info.blocks,
+                        info.blocks / 2048,
+                        if info.removable { ", removable" } else { "" },
+                        if luns > 1 { ", LUN 0 of several" } else { "" }
+                    );
+                    f(Stick { pipe, bot, info, port, vendor, product });
+                }
+                Err(e) => warn!(
+                    "usb: mass storage on port {port} ({vendor:04x}:{product:04x}) not readied: {e}"
+                ),
             }
         }
     }

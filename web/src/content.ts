@@ -130,7 +130,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "USB",
         path: "kernel/src/usb",
         status: "building",
-        what: "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM) and serial adapters (CDC-ACM and FTDI), plugged in and unplugged while gala runs. Hubs and USB storage come next.",
+        what: "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM), serial adapters (CDC-ACM and FTDI) and USB sticks (Bulk-Only mass storage, which the hardware report writes to), plugged in and unplugged while gala runs. Hubs, and USB sticks as disks, come next.",
       },
       {
         name: "Screen and input",
@@ -715,7 +715,7 @@ export const planned: Planned[] = [
   },
   {
     name: "Sound and USB",
-    what: "winmm's waveOut and DirectSound over WASAPI; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
+    what: "winmm's waveOut and DirectSound over WASAPI; USB hubs, and USB sticks as disks (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged; a stick is read and written for the hardware report)",
   },
   {
     name: "Beside Windows",
@@ -1000,7 +1000,7 @@ export const images: Image[] = [
   {
     arch: "x86_64",
     file: "gala-x86_64.iso",
-    size: "about 55 MB",
+    size: "about 90 MB",
     what: "For PCs and x86_64 virtual machines. A hybrid image: it boots by BIOS or UEFI, from a CD drive or written to a USB stick.",
     qemu:
       "qemu-system-x86_64 -cpu max -m 1G -smp 2 -serial stdio \\\n" +
@@ -1010,7 +1010,7 @@ export const images: Image[] = [
   {
     arch: "aarch64",
     file: "gala-aarch64.iso",
-    size: "about 22 MB",
+    size: "about 50 MB",
     what: "For QEMU's virt machine on ARM64, booted by UEFI. Real ARM64 hardware is not supported yet.",
     qemu:
       "qemu-system-aarch64 -machine virt,gic-version=3 -cpu max -m 1G -smp 2 -serial stdio \\\n" +
@@ -1022,6 +1022,54 @@ export const images: Image[] = [
       "QEMU and its ARM64 UEFI firmware: QEMU_EFI.fd from the qemu-efi-aarch64 package (in /usr/share/qemu-efi-aarch64/), or edk2-aarch64-code.fd, which comes with QEMU (Homebrew: $(brew --prefix)/share/qemu/).",
   },
 ];
+
+/**
+ * The hardware report image (README "First boot on hardware"; xtask
+ * `iso --report`, REPORT_CMDLINE): built nightly by images.yml from the
+ * same build as gala-x86_64.iso and published beside it, with its own
+ * `.sha256` and `.commit`. Not one of `images`: it is for a USB stick
+ * only, and what to do with it is `report` (the USB section).
+ */
+export const reportImage = {
+  file: "gala-report.iso",
+  size: "about 130 MB",
+  title: "Hardware report",
+  what: "For a PC gala has not run on yet. Written to a USB stick and booted, it is the x86_64 image that also writes a text file about the machine onto that same stick, and nothing else: not to the PC's own disks, not to any other stick.",
+  label: "How to use it",
+};
+
+/** Using the hardware report image (the USB section's last part; kernel
+ * hwreport, README "First boot on hardware"). */
+/** Where a hardware report is sent: a new issue on gala's repository with
+ * the hardware report form (.github/ISSUE_TEMPLATE/hardware-report.yml). */
+export const reportIssueUrl =
+  "https://github.com/bjorn-ali-goransson/gala-os/issues/new?template=hardware-report.yml";
+
+export const report: { title: string; intro: string; steps: UsbStep[]; holds: string } = {
+  title: "Tell us how your PC did",
+  intro:
+    "gala has not yet been tried on physical PCs, and a report from yours is the most useful thing you can give it. The hardware report image boots like the one above and writes what gala found on the machine into a text file on the stick it booted from, so you can read it on another computer and send it.",
+  steps: [
+    {
+      title: "Write it to a USB stick",
+      body: "Download gala-report.iso and write it to a stick of 256 MB or more as above: it erases the stick. Put the stick in a USB port of the PC itself, not in a hub or a dock, which gala does not drive yet; a blue USB 3 port is fine.",
+    },
+    {
+      title: "Start the PC from it",
+      body: "With Secure Boot off, start the PC from the stick, by UEFI or by the legacy BIOS mode. The screen shows gala's log. When it says that the report is on the USB stick, the file is written (that can take a minute), and gala's desktop follows 20 seconds later. The file is written again every 30 seconds while the log grows, so you can turn the PC off at any time. If the boot stops before that line, wait a minute anyway: what was gathered so far is on the stick. If the screen says the report could not be written, take a photo of the screen instead.",
+    },
+    {
+      title: "Read the report",
+      body: "On another computer, open the stick's drive named GALA REPORT and its GALA-REPORT folder: report-1.txt is the first boot's, report-2.txt the next one's, and so on. Windows may also show the stick's other partitions, which hold the image, and offer to format them: choose Cancel.",
+    },
+    {
+      title: "Send it",
+      body: "Please send the report file, also when gala did not start at all: a report of what went wrong on a real machine is what gets it fixed. The button below opens a hardware report on gala's GitHub page, where you name the PC, say what you saw and attach the file. It is plain text, so you can read all of it before you send it.",
+    },
+  ],
+  holds:
+    "What the file holds: the processor, the firmware and the PC's maker, model and BIOS version, the memory, the ACPI tables, every PCI device with the driver gala has for it (or none), the USB devices, the disks, the screen, the keyboard and mouse, and gala's log of the boot. Serial numbers and network (MAC) addresses are left out.",
+};
 
 /** What a downloaded image does when it boots (xtask DEMO_CMDLINE*). */
 export const imageDemo =
@@ -1163,7 +1211,7 @@ export const usb: {
     },
   ],
   limits: [
-    "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. What the screen shows when one stops is worth reporting.",
+    "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. The hardware report image below writes what gala found on yours to the stick.",
     "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).",
     "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card, its Wi-Fi card and its sound chip have no driver yet: Wi-Fi and sound are built and tested in virtual machines only. USB serial adapters (CDC-ACM and FTDI) and USB touch screens are driven, also tested in virtual machines only.",
     "Its start menu's “Install gala” (through UAC) puts gala onto a whole disk, erasing it, and on a UEFI or BIOS PC that disk then starts gala by itself. This is tested in virtual machines only: gala's NVMe and AHCI drivers, one of which a PC's disk needs, have not yet run on a physical one. gala drives one disk, the first it finds, and does not install beside another system yet.",

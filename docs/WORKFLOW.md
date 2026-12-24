@@ -1074,7 +1074,14 @@ image, what the image must hold afterwards).
   and checked as a file by `FILE_DISKS` (scenario, lay out, check):
   `install_free_space` and `install_free_space_esp`, whose checks read
   the table back, compare the partitions' bytes, and run `fsck.fat -n`
-  and `mtype` (dosfstools, mtools) on an EFI system partition.
+  and `mtype` (dosfstools, mtools) on an EFI system partition; and the
+  hardware report's `hwreport_uefi` and `hwreport_bios`, whose disk is
+  a 2 GiB USB stick (`Controller::UsbStorage`: `usb-storage` on a
+  `qemu-xhci` of its own, the machine's only USB controller) with the
+  scenario's report image written to its start (`hwreport_lay_out`,
+  as `dd` writes one), booted with no CD, and whose check reads the
+  report partition back (`fsck.fat -n`, `mtype`) and looks for the
+  report's sections (`hwreport_check_text`).
 - A disk scenario boots by BIOS unless it is in `UEFI_SCENARIOS`, its
   disk boots included: `install_bios` installs under SeaBIOS and boots
   its disk by SeaBIOS (Limine's first stage in sector 0), where the
@@ -2472,6 +2479,31 @@ To try a new program: `cargo xtask iso --file path/to/app.exe
 run=app.exe "args=..."` and boot it with QEMU (`-cpu max`), then follow
 the ledger and the program's own error messages.
 
+The hardware report image: `cargo xtask iso --report` writes
+`target/<profile>/gala-report.iso`, the hybrid ISO with a FAT32
+partition labelled `GALA REPORT` added after it and the command line
+`hwreport=<volume id> bootlog run=hello.exe` (ARCHITECTURE "The
+hardware report"). Booted from a stick it was written to, the kernel
+writes `GALA-REPORT/report-<n>.txt` into that partition; README "First
+boot on hardware" has the steps, and the website's USB section the same
+for people who download it (`report` in `web/src/content.ts`). CI
+publishes it nightly as `gala-report.iso` ("Downloadable images"). Each
+build gets a new volume id, so a stick written with an older report
+image is not written to by a newer kernel looking for its own; every
+stick written from one download shares that build's id. `--report` takes no command line,
+`--scenario` or `--arch aarch64`. Its scenarios are `hwreport_uefi` and
+`hwreport_bios` ("Disk tests"); to read a scenario's report yourself,
+run it with `XTASK_REUSE_DISK=1` (the stick is kept, and a second run
+writes `report-2.txt` beside the first, which the scenario's expected
+lines then refuse: delete the disk image after) and `mtype -i
+target/<profile>/test-hwreport_uefi.disk.img@@<start*512>
+::/GALA-REPORT/report-1.txt`, the start being the MBR's fourth entry's.
+Pitfall: the report partition cannot be xorriso's `-append_partition`:
+Limine's `bios-install` turns the hybrid's GPT into an MBR only when it
+has at most four entries, and refuses a larger one (`Installing to a
+GPT device, but no BIOS boot partition specified or detected`); xtask
+adds the partition to the MBR Limine leaves (`append_report_partition`).
+
 An image that installs itself with no questions (ROADMAP IN step 4,
 ARCHITECTURE "Installing gala onto a disk"): `cargo xtask iso --file
 path/to/gala-unattend.txt` (the file must have that name: the kernel
@@ -2619,7 +2651,20 @@ is kept), `Cache-Control: no-cache` so the domain's cache revalidates.
 Each image carries the release `gala setup` installs, of its own
 machine, `C:\gala\release.tar` (made from the image's own build, about
 24 MiB; `release_tar`; ROADMAP IN step 4), so its start menu has
-"Install gala". The x86_64 image booted in
+"Install gala". The x86_64 job also builds the hardware report
+image from the same build (`cargo xtask iso --release --report`;
+"Bootable images and USB sticks") and uploads it the same way, as
+`gala-report.iso` with its `.sha256` and `.commit`: its commit check
+looks at both of the job's images and rebuilds both when either is
+behind (the night after a new image is added, the other is current
+but the new one missing). It is a separate download, never a system
+image: nothing chooses images by listing the bucket (the installer
+takes the release from `C:\gala\release.tar` on the image it runs on,
+the updater from the feed, which lists no images), and the website
+links it under its own name (`reportImage`). The job installs mtools
+for its FAT32 partition. A change to the image names changes the
+workflow's lists of them (`images` in its first step), README's download
+list and `content.ts` together. The x86_64 image booted in
 QEMU by UEFI with an empty virtio disk beside the CD (`-drive
 if=virtio,format=raw,file=disk.img`; gala has no IDE driver, and the
 installed disk boots by UEFI only, ROADMAP IN step 3), the image

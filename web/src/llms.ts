@@ -16,6 +16,9 @@ import {
   liveCapabilities,
   planned,
   repoTools,
+  report,
+  reportImage,
+  reportIssueUrl,
   statusLabel,
   toolGroups,
   usb,
@@ -180,6 +183,8 @@ export function llmsText(): string {
     out.push("  ```");
     out.push("");
   }
+  out.push(`- **${reportImage.title}** (x86_64, ${reportImage.size}): ${imagesUrl}/${reportImage.file} (SHA-256: ${imagesUrl}/${reportImage.file}.sha256). ${reportImage.what}`);
+  out.push("");
 
   out.push("## Run it from a USB stick");
   out.push("");
@@ -206,6 +211,21 @@ export function llmsText(): string {
   });
   out.push("Limits for now:");
   for (const l of usb.limits) out.push(`- ${l}`);
+  out.push("");
+
+  out.push(`## ${report.title}`);
+  out.push("");
+  out.push(report.intro);
+  out.push("");
+  report.steps.forEach((step, i) => {
+    out.push(`### ${i + 1}. ${step.title}`);
+    out.push("");
+    out.push(step.body);
+    out.push("");
+  });
+  out.push(`Send it here: ${reportIssueUrl}`);
+  out.push("");
+  out.push(report.holds);
   out.push("");
 
   out.push("## Principles");

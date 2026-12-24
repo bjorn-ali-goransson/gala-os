@@ -737,6 +737,7 @@ mod kernel {
                 && prog_if == PROG_IF_AHCI
                 && n < N
             {
+                pci::claim(f.address, "ahci");
                 found[n] = Some(*f);
                 n += 1;
             }

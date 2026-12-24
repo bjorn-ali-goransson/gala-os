@@ -70,6 +70,7 @@ impl VirtioNet {
                 && (f.device == DEVICE_NET_MODERN
                     || (f.device == DEVICE_NET_TRANSITIONAL && f.subsystem == SUBSYSTEM_NET));
             if net && found.is_none() {
+                pci::claim(f.address, "virtio-net");
                 found = Some(*f);
             }
         });

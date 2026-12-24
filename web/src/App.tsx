@@ -12,6 +12,9 @@ import {
   liveCapabilities,
   planned,
   repoTools,
+  report,
+  reportImage,
+  reportIssueUrl,
   shots,
   statusLabel,
   toolGroups,
@@ -143,7 +146,41 @@ function UsbSection() {
           ))}
         </ul>
       </div>
+      <ReportPart />
     </Section>
+  );
+}
+
+/** The hardware report image's use (`report`), in the USB section. */
+function ReportPart() {
+  const lang = useLang();
+  const t = useT();
+  const r = localize(lang, report);
+  return (
+    <div className="usb-report" id="report">
+      <h3>{r.title}</h3>
+      <p>{r.intro}</p>
+      <p className="dl-links">
+        <a className="btn" href={`${imagesUrl}/${reportImage.file}`}>
+          {t("Download")} <span dir="ltr">{reportImage.file}</span>
+        </a>
+        <a href={`${imagesUrl}/${reportImage.file}.sha256`}>SHA-256</a>
+      </p>
+      <ol className="usb-steps">
+        {r.steps.map((s) => (
+          <li key={s.title}>
+            <h4>{s.title}</h4>
+            <p>{s.body}</p>
+          </li>
+        ))}
+      </ol>
+      <p className="dl-links">
+        <a className="btn" href={reportIssueUrl}>
+          {t("Send a hardware report on GitHub")}
+        </a>
+      </p>
+      <p>{r.holds}</p>
+    </div>
   );
 }
 
@@ -612,6 +649,28 @@ function Page() {
                   </p>
                 </li>
               ))}
+              {(() => {
+                const r = L(reportImage);
+                return (
+                  <li id="get-report">
+                    <div className="card-top">
+                      <h4>{r.title}</h4>
+                      <span className="dl-size">{r.size}</span>
+                    </div>
+                    <p>{r.what}</p>
+                    <p className="dl-links">
+                      <a className="btn" href={`${imagesUrl}/${r.file}`}>
+                        {t("Download")} <span dir="ltr">{r.file}</span>
+                      </a>
+                      <a href={`${imagesUrl}/${r.file}.sha256`}>SHA-256</a>
+                      <a href={`${imagesUrl}/${r.file.replace(/\.iso$/, "")}.commit`}>commit</a>
+                    </p>
+                    <p>
+                      <a href="#report">{r.label}</a>
+                    </p>
+                  </li>
+                );
+              })()}
             </ul>
 
             <div className="explain">

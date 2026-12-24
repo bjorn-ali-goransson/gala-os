@@ -247,6 +247,11 @@ pub fn init_firmware(table: Smbios) {
     *SMBIOS.lock() = Some(table);
 }
 
+/// The firmware's SMBIOS table, if one was kept (the hardware report).
+pub fn smbios_table() -> Option<&'static [u8]> {
+    SMBIOS.lock().as_ref().map(|s| s.table)
+}
+
 /// The machine's network is AFD's (nt::afd): no host carries requests.
 impl crate::nt::platform::Network for Kernel {}
 

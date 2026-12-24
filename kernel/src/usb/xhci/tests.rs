@@ -6,7 +6,9 @@
 //! whose bulk endpoints carry the frames a test gives and takes and whose
 //! notification endpoint the notifications a test gives; and the serial
 //! adapters, a CDC-ACM function (with its SERIAL_STATE endpoint) and an
-//! FTDI FT232 (bulk endpoints only, a status header on every packet in).
+//! FTDI FT232 (bulk endpoints only, a status header on every packet in);
+//! and a USB stick (`storage::tests::Stick` behind its bulk endpoints,
+//! stalls and halts included).
 
 use super::*;
 use crate::disk::hw::fake::{Clock, FakeMem, Phys, Shared};
@@ -40,6 +42,10 @@ enum What {
     /// A touch screen: Microsoft's parallel/hybrid sample descriptor
     /// with its configuration collection (`touch_descriptor`).
     Touch,
+    /// A USB stick (Bulk-Only mass storage).
+    Storage,
+    /// A hub (gala drives none).
+    Hub,
 }
 
 /// The model touch screen's report descriptor.
@@ -55,7 +61,7 @@ const TOUCH_MAX: u8 = 6;
 impl What {
     /// A device whose bulk endpoints are 0x81 IN and 0x02 OUT.
     fn bulk(self) -> bool {
-        matches!(self, What::Net(_) | What::Acm | What::Ftdi)
+        matches!(self, What::Net(_) | What::Acm | What::Ftdi | What::Storage)
     }
 }
 
@@ -68,6 +74,18 @@ const NET_OUT_DCI: u8 = 4;
 /// Its notification endpoint (0x83, 16 bytes, every 32 ms).
 const NET_NOTIFY_DCI: u8 = 7;
 const NET_MPS: usize = 64;
+
+/// The model stick's size in blocks.
+const STICK_BLOCKS: usize = 4096;
+
+/// The index of bulk DCI `dci` in a device's halted and reset flags.
+fn bulk_index(dci: u32) -> usize {
+    match dci {
+        d if d == u32::from(NET_IN_DCI) => 0,
+        d if d == u32::from(NET_OUT_DCI) => 1,
+        d => panic!("bulk endpoint DCI {d}"),
+    }
+}
 
 /// A ring the model reads: where it is and the cycle it expects.
 #[derive(Default, Clone, Copy)]
@@ -137,6 +155,11 @@ struct FakeDevice {
     out_partial: Vec<u8>,
     sent: Vec<Vec<u8>>,
     out_trbs: Vec<usize>,
+    /// A stick's disk and protocol, and its bulk endpoints halted (IN,
+    /// OUT) and reset by the controller since.
+    stick: Option<storage::tests::Stick>,
+    bulk_halted: [bool; 2],
+    bulk_reset: [bool; 2],
 }
 
 #[derive(Default)]
@@ -358,7 +381,7 @@ impl Model {
                         cursors[n] = Cursor::from(deq);
                     }
                     let d = self.device(slot);
-                    assert_eq!(d.what, What::Ftdi);
+                    assert!(matches!(d.what, What::Ftdi | What::Storage));
                     (d.bulk_in, d.bulk_out) = (cursors[0], cursors[1]);
                     1
                 }
@@ -377,6 +400,34 @@ impl Model {
                     d.intr = Cursor::from(deq);
                     1
                 }
+                TRB_RESET_ENDPOINT if trb[3] >> 16 & 0x1f != 1 => {
+                    let k = bulk_index(trb[3] >> 16 & 0x1f);
+                    let d = self.device(slot);
+                    if d.bulk_halted[k] {
+                        d.bulk_reset[k] = true;
+                        1
+                    } else {
+                        19 // context state error: not halted
+                    }
+                }
+                TRB_SET_TR_DEQUEUE if trb[3] >> 16 & 0x1f != 1 => {
+                    let k = bulk_index(trb[3] >> 16 & 0x1f);
+                    let d = self.device(slot);
+                    assert!(
+                        d.bulk_reset[k] || !d.bulk_halted[k],
+                        "dequeue set on a halted endpoint not reset"
+                    );
+                    let c = Cursor::from(param(&trb));
+                    if k == 0 {
+                        d.bulk_in = c;
+                    } else {
+                        d.bulk_out = c;
+                    }
+                    d.bulk_halted[k] = false;
+                    d.bulk_reset[k] = false;
+                    1
+                }
+                TRB_STOP_ENDPOINT => 1,
                 TRB_RESET_ENDPOINT => {
                     assert_eq!(trb[3] >> 16 & 0x1f, 1, "reset of endpoint 0");
                     let d = self.device(slot);
@@ -443,6 +494,14 @@ impl Model {
                         }
                     }
                     TRB_STATUS => {
+                        if let Some(stick) = d.stick.as_mut() {
+                            match (d.setup[0] as u8, (d.setup[0] >> 8) as u8) {
+                                // CLEAR_FEATURE(ENDPOINT_HALT) of 0x81 or 0x02.
+                                (0x02, 1) => stick.clear(d.setup[1] & 0xff == 0x02),
+                                (0x21, storage::REQUEST_RESET) => stick.reset(),
+                                _ => {}
+                            }
+                        }
                         if d.setup[0] & 0x80 == 0 {
                             let request = d.setup[0];
                             d.requests.push((
@@ -463,6 +522,53 @@ impl Model {
             self.event(
                 phys,
                 [e[0], e[1], e[2], TRB_TRANSFER_EVENT << 10 | 1 << 16 | u32::from(slot) << 24],
+            );
+        }
+    }
+
+    /// A stick's transfers on bulk endpoint DCI `dci`: each TRB a
+    /// transfer, handed to the stick (stalls halt the endpoint).
+    fn stick(&mut self, phys: &Shared, slot: u8, dci: u32) {
+        let mut events = Vec::new();
+        {
+            let d = self.device(slot);
+            let k = bulk_index(dci);
+            while !d.bulk_halted[k] {
+                let cursor = if k == 0 { &mut d.bulk_in } else { &mut d.bulk_out };
+                let Some((at, trb)) = cursor.next(phys) else { break };
+                assert_eq!(trb_type(&trb), TRB_NORMAL);
+                let len = (trb[2] & 0x1ffff) as usize;
+                assert!(
+                    param(&trb) / 65536 == (param(&trb) + len.max(1) as u64 - 1) / 65536,
+                    "a TRB's buffer crosses a 64 KiB boundary"
+                );
+                let stick = d.stick.as_mut().unwrap();
+                let r = if k == 0 {
+                    stick.input(len).map(|data| {
+                        phys.borrow_mut().write(param(&trb), &data);
+                        data.len()
+                    })
+                } else {
+                    let mut data = std::vec![0u8; len];
+                    phys.borrow_mut().read(param(&trb), &mut data);
+                    stick.out(&data).map(|()| len)
+                };
+                let (cc, n) = match r {
+                    Ok(n) if n < len => (13, n),
+                    Ok(n) => (1, n),
+                    Err(storage::Fail::Stall) => {
+                        d.bulk_halted[k] = true;
+                        (6, 0)
+                    }
+                    Err(e) => panic!("the stick: {e:?}"),
+                };
+                events.push([at as u32, (at >> 32) as u32, cc << 24 | (len - n) as u32]);
+            }
+        }
+        for e in events {
+            self.event(
+                phys,
+                [e[0], e[1], e[2], TRB_TRANSFER_EVENT << 10 | dci << 16 | u32::from(slot) << 24],
             );
         }
     }
@@ -531,6 +637,9 @@ impl FakeDevice {
             out_partial: Vec::new(),
             sent: Vec::new(),
             out_trbs: Vec::new(),
+            stick: (what == What::Storage).then(|| storage::tests::Stick::new(STICK_BLOCKS)),
+            bulk_halted: [false; 2],
+            bulk_reset: [false; 2],
         }
     }
 
@@ -604,6 +713,17 @@ impl FakeDevice {
         ]
     }
 
+    /// A stick: one interface, Bulk-Only SCSI, its bulk endpoints.
+    fn storage_config() -> Vec<u8> {
+        let mps = NET_MPS as u8;
+        std::vec![
+            9, 2, 32, 0, 1, 1, 0, 0x80, 50, //
+            9, 4, 0, 0, 2, 8, 6, 0x50, 0, //
+            7, 5, 0x81, 2, mps, 0, 0, //
+            7, 5, 0x02, 2, mps, 0, 0,
+        ]
+    }
+
     fn config(&self) -> Vec<u8> {
         let (protocol, report_len, mps) = match self.what {
             What::Keyboard => (1, 63u16, 8),
@@ -614,6 +734,13 @@ impl FakeDevice {
             }
             What::Acm => return Self::acm_config(),
             What::Ftdi => return Self::ftdi_config(),
+            What::Storage => return Self::storage_config(),
+            What::Hub => {
+                return std::vec![
+                    9, 2, 25, 0, 1, 1, 0, 0xe0, 0, 9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 3, 1, 0,
+                    12
+                ];
+            }
         };
         let mut c = std::vec![9, 2, 0, 0, 1, 1, 0, 0xa0, 50];
         c.extend_from_slice(&[9, 4, 0, 0, 1, 3, 1, protocol, 0]);
@@ -649,8 +776,11 @@ impl FakeDevice {
                     What::Acm => (0x1234, 0x0004, 1),
                     What::Ftdi => (0x0403, 0x6001, 1),
                     What::Touch => (0x1234, 0x0005, 1),
+                    What::Storage => (0x1234, 0x0006, 1),
+                    What::Hub => (0x1234, 0x0007, 1),
                 };
-                let mut d = std::vec![18, 1, 0x00, 0x02, 0, 0, 0, 8];
+                let class = if self.what == What::Hub { 9 } else { 0 };
+                let mut d = std::vec![18, 1, 0x00, 0x02, class, 0, 0, 8];
                 d.extend_from_slice(&vendor.to_le_bytes());
                 d.extend_from_slice(&product.to_le_bytes());
                 d.extend_from_slice(&[0, 4, 0, 0, 0, configurations]);
@@ -683,6 +813,8 @@ impl FakeDevice {
             (0x81, 6, 0x2200) if self.what == What::Touch => touch_descriptor(),
             // GET_REPORT, feature report 1: Contact Count Maximum.
             (0xa1, 1, 0x0301) if self.what == What::Touch => std::vec![1, TOUCH_MAX],
+            // Get Max LUN: one.
+            (0xa1, storage::REQUEST_MAX_LUN, 0) if self.what == What::Storage => std::vec![0],
             r => panic!("{:?}: request {r:x?} not modelled", self.what),
         }
     }
@@ -802,8 +934,10 @@ impl Platform for Fake {
                 let slot = ((o - DB) / 4) as u8;
                 assert_ne!(m.enabled & 1 << slot, 0, "a doorbell of slot {slot}, not enabled");
                 let net = m.device(slot).what.bulk();
+                let stick = m.device(slot).what == What::Storage;
                 match value {
                     1 => m.control(&self.phys, slot),
+                    t if stick => m.stick(&self.phys, slot, t),
                     t if net && t == u32::from(NET_OUT_DCI) => m.bulk_out(&self.phys, slot),
                     t if net => assert!(
                         t == u32::from(NET_IN_DCI) || t == u32::from(NET_NOTIFY_DCI),
@@ -1778,4 +1912,112 @@ fn an_ftdi_chip_gets_its_vendor_requests_and_its_status_bytes_are_taken_off() {
     assert!(changes[0].is_serial(), "{changes:?}");
     assert_eq!(x.serial_modem(1, false, false), Err(serial::Failure::Gone));
     assert_eq!(x.stats.errors, 0);
+}
+
+/// A stick through the driver: each transfer started, then polled.
+struct UsbPipe<'a> {
+    x: &'a mut Xhci<Fake>,
+    id: u32,
+}
+
+impl storage::Pipe for UsbPipe<'_> {
+    fn max_transfer(&self) -> usize {
+        MSC_WINDOW
+    }
+    fn send(&mut self, data: &[u8]) -> Result<(), storage::Fail> {
+        self.x.storage_start(self.id, Some(data), data.len())?;
+        self.x.storage_poll(self.id, &mut []).expect("the model completes at once").map(|_| ())
+    }
+    fn receive(&mut self, buf: &mut [u8]) -> Result<usize, storage::Fail> {
+        self.x.storage_start(self.id, None, buf.len())?;
+        self.x.storage_poll(self.id, buf).expect("the model completes at once")
+    }
+    fn clear_halt(&mut self, out: bool) -> Result<(), storage::Fail> {
+        self.x.storage_clear_halt(self.id, out)
+    }
+    fn reset(&mut self) -> Result<(), storage::Fail> {
+        self.x.storage_reset(self.id)
+    }
+}
+
+#[test]
+fn a_usb_stick_is_set_up_read_and_written_through_its_bulk_endpoints() {
+    let (mut x, bus) =
+        start(std::vec![FakeDevice::new(What::Keyboard, 1), FakeDevice::new(What::Storage, 2)]);
+    let mut ids = [0u32; 4];
+    assert_eq!(x.storage_ids(&mut ids), 1);
+    let id = ids[0];
+    assert_eq!(x.storage_device(id), Some((2, 0x1234, 0x0006, 1)));
+    let (seen, lost) = x.seen();
+    let seen: Vec<Seen> = seen.copied().collect();
+    assert_eq!(lost, 0);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        (seen[1].port, seen[1].kind, seen[1].interfaces[0]),
+        (2, Some("mass storage"), (8, 6, 0x50))
+    );
+    // SET_CONFIGURATION 1.
+    assert!(bus.device(2, |d| d.requests.contains(&(0x00, 9, 1))));
+    let mut bot = storage::Bot::default();
+    let mut p = UsbPipe { x: &mut x, id };
+    let info = bot.open(&mut p, |_| true).unwrap();
+    assert_eq!(info.blocks, STICK_BLOCKS as u64);
+    // 80 blocks: more than one window.
+    let data: Vec<u8> = (0..80 * 512).map(|i| (i % 251) as u8).collect();
+    bot.write(&mut p, &info, 7, &data).unwrap();
+    let mut back = std::vec![0u8; data.len()];
+    bot.read(&mut p, &info, 7, &mut back).unwrap();
+    assert_eq!(back, data);
+    bot.sync(&mut p).unwrap();
+    bus.device(2, |d| {
+        assert_eq!(d.stick.as_ref().unwrap().disk[7 * 512..87 * 512], data[..]);
+    });
+    // A stalled data phase: the controller's endpoint and the device's
+    // halt both cleared, the next command read.
+    bus.m
+        .borrow_mut()
+        .devices
+        .iter_mut()
+        .find(|d| d.port == 2)
+        .unwrap()
+        .stick
+        .as_mut()
+        .unwrap()
+        .faults
+        .stall_data_in = true;
+    let mut p = UsbPipe { x: &mut x, id };
+    assert!(matches!(
+        bot.read(&mut p, &info, 0, &mut [0u8; 512]),
+        Err(storage::Error::Check(Some(_)))
+    ));
+    bot.read(&mut p, &info, 7, &mut back[..512]).unwrap();
+    assert_eq!(back[..512], data[..512]);
+    // A phase error: reset recovery, the stick read again.
+    bus.m
+        .borrow_mut()
+        .devices
+        .iter_mut()
+        .find(|d| d.port == 2)
+        .unwrap()
+        .stick
+        .as_mut()
+        .unwrap()
+        .faults
+        .phase_error = true;
+    assert_eq!(bot.read(&mut p, &info, 0, &mut [0u8; 512]), Err(storage::Error::Phase));
+    bot.read(&mut p, &info, 7, &mut back[..512]).unwrap();
+    bus.device(2, |d| assert_eq!(d.stick.as_ref().unwrap().resets, 1));
+    // The keyboard still works beside it, and the stick is still in use.
+    assert_eq!(x.storage_ids(&mut ids), 1);
+}
+
+#[test]
+fn a_hub_is_seen_and_said_to_be_unsupported() {
+    let (x, _bus) = start(std::vec![FakeDevice::new(What::Hub, 1)]);
+    let (seen, _) = x.seen();
+    let seen: Vec<Seen> = seen.copied().collect();
+    assert_eq!(seen.len(), 1);
+    assert_eq!((seen[0].class, seen[0].kind), (9, None));
+    assert_eq!(seen[0].error, Some(Error::NoInterface));
+    assert_eq!(x.storage_ids(&mut [0; 4]), 0);
 }

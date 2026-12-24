@@ -14228,7 +14228,10 @@ a USB Ethernet adapter (`usb::cdc`, CDC 1.2, ECM 1.2, NCM 1.0), a
 real machine's wired network without a vendor driver (ROADMAP USB, HW),
 and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
 1.2, the FTDI FT232 from FTDI's application notes), which
-`nt::serial` makes COM ports ("Serial ports", ROADMAP SER).
+`nt::serial` makes COM ports ("Serial ports", ROADMAP SER), and USB
+sticks (`usb::storage`: the Mass Storage Class Bulk-Only Transport 1.0
+carrying SCSI commands from SPC-4 and SBC-3), which only the hardware
+report writes to today ("The hardware report").
 
 - **Controller** (`usb::init`): the first PCI function of class
   0c/03/30. The capability registers give the window's length (the
@@ -14256,7 +14259,9 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   either its first HID interface with an interrupt IN endpoint taken
   (Set Configuration) or, where no configuration has one, its first
   CDC Ethernet function (below), or else a serial function (a CDC-ACM
-  one, or an FTDI chip known by its vendor and product: below): a
+  one, or an FTDI chip known by its vendor and product: below), or
+  else a Bulk-Only mass-storage interface (class 08, subclass 06,
+  protocol 50: "Mass storage", below): a
   keyboard (protocol
   1) is put in the boot protocol; any other HID interface's report
   descriptor is read: a touch screen's (Digitizers page, Touch Screen
@@ -14278,7 +14283,46 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   boot, `usb: <kind> on port N`, or why not). A device that
   cannot be set up gives its slot back (Disable Slot) and its port is
   `Failed` until it is unplugged. Each device set up has an `id`
-  counting from 1, so a device plugged in again is another.
+  counting from 1, so a device plugged in again is another. Every
+  device a port showed is kept, set up or not (`Xhci::seen`, at most
+  `SEEN`: port, speed, vendor and product, device class, its first
+  configuration's interfaces, what it was read as or the error): the
+  hardware report's list. A hub (device class 9) is one of those not
+  set up, said so (`usb: port N: a hub (V:P); gala drives no hubs, so
+  the devices behind it are not seen`).
+- **Mass storage** (`usb::storage`, `Xhci::storage_*`, `usb::sticks`):
+  a stick's bulk IN and OUT endpoints (`configure_endpoints`), Set
+  Configuration, Set Interface where the Bulk-Only setting is not the
+  first (a UAS stick's usually is: UAS, protocol 62, is not driven),
+  Get Max LUN (a stall is one LUN; LUN 0 is used). Each command is a
+  31-byte CBW, its data, a 13-byte CSW (`storage::Bot::command`), one
+  TRB each in a 32 KiB window of a 64 KiB bounce buffer that crosses
+  no 64 KiB boundary (a TRB's buffer may not). The transfer's
+  completion is noted by `drain` on the device (`Msc::done`) before
+  any dead-marking: a stall is Bulk-Only's protocol, not a broken
+  device. BOT's error handling, host side: a stalled data phase is
+  cleared (the controller's Reset Endpoint and Set TR Dequeue Pointer
+  past the transfer, then CLEAR_FEATURE(ENDPOINT_HALT), which also
+  resets the device's toggle) and the CSW read; a stalled CSW is
+  cleared and read once more; a CSW that is not one (signature, tag,
+  13 bytes) or a phase error is reset recovery (the Bulk-Only Mass
+  Storage Reset, both halts cleared); a failed command is followed by
+  REQUEST SENSE. A stick is readied (`Bot::open`: INQUIRY, TEST UNIT
+  READY until it is ready, 100 ms apart for at most 5 s, READ CAPACITY)
+  and read and written with READ(10) and WRITE(10) (a UNIT ATTENTION
+  on a write tried once more), SYNCHRONIZE CACHE after a write (a stick
+  that has no such command has no cache). `usb::KernelPipe` waits for
+  each transfer with the controller's lock released between looks
+  (`sleep_ms(1)`), so the `usb` and input threads go on; a transfer
+  that takes more than 10 s gives the stick up (Stop Endpoint, the
+  device no longer used, logged). Logged: `usb: mass storage on port N
+  (V:P), interface I setting A, bulk in E/M out E/M, n LUN(s)`, and
+  once readied `usb: mass storage on port N (V:P): "<vendor>
+  <product>" revision R, B blocks of 512 bytes (M MiB), removable`.
+  Limits: 512-byte blocks only (another size is refused, said so), the
+  first 2 TiB (READ(10)), one command at a time, LUN 0; a stick is not
+  a disk of `disk::` (no file system mounts it, no program sees it:
+  ROADMAP USB step 4).
 - **Plugged in and unplugged** (`Xhci::service`, every 10 ms from the
   `usb` thread, which `usb::init` starts): each root port's PORTSC is
   read and its change bits cleared; a port is a small state machine
@@ -14466,7 +14510,13 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   line, the lines, a break, bytes each way, SERIAL_STATE, the status
   bytes taken off, a purge, unplugged; a touch screen set to multiple
   input, its maximum read, two contacts reported, both lifted when it
-  is unplugged), HID's parsing (`usb/hid.rs`: a tablet's absolute
+  is unplugged; a stick set up, opened, written and read across more
+  than one window, a stalled data phase cleared at the controller and
+  the device, a phase error's reset recovery; a hub seen and said to
+  be unsupported), the Bulk-Only transport (`usb/storage/tests.rs`,
+  against a model stick: not ready after a reset, a stalled data
+  phase, a phase error, a CSW that is not one, another block size, the
+  interface found beside HID and UAS ones), HID's parsing (`usb/hid.rs`: a tablet's absolute
   positions, an unsigned maximum in one byte), touch screens'
   (`usb/touch/tests.rs`, over Microsoft's published sample descriptors:
   the single-finger hybrid one laid out and its five-contact frame as
@@ -14495,6 +14545,126 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   and no USB touch screen: ACM and the HID digitizer are host-tested
   only (the touch path past them is booted through virtio-input:
   "Touch").
+
+## The hardware report
+
+What gala found on a machine, written to the USB stick it booted from
+as a text file its owner reads on any other computer (ROADMAP HW): the
+first boots on hardware report back without a serial cable.
+
+- **The image** (`cargo xtask iso --report`, `gala-report.iso`): the
+  hybrid ISO (BIOS and UEFI) with a partition after the ISO's own
+  (`append_report_partition`). Limine's `bios-install` turns xorriso's
+  GPT into an MBR of three entries (and refuses a GPT of more than
+  four, which is why the partition is not xorriso's
+  `-append_partition`): the report partition is added after it, at the
+  next MiB past the ISO, as the MBR's fourth entry, type 0x0c (FAT32
+  LBA), which Windows, macOS and Linux mount from a stick. It holds
+  40 MiB of FAT32 (`mformat`, one sector a cluster, label `GALA
+  REPORT`, a volume id random per image, a scenario's from its name) with `GALA-REPORT/README.txt`;
+  the BPB's hidden sectors say where the partition starts. The MBR's
+  disk signature stays Limine's. The kernel
+  command line (`REPORT_CMDLINE`) is `hwreport=<volume id> bootlog
+  run=hello.exe`: the screen shows the log, and a Windows program runs.
+  The downloadable system images (`gala-x86_64.iso`, `gala-aarch64.iso`)
+  are not report images and never write to their stick; the report
+  image is published beside them as `gala-report.iso` (`images.yml`,
+  one volume id per nightly build: every stick written from that
+  download carries it, and still no other disk does). It carries the
+  same `C:\gala\release.tar` as the others, so its "Install gala"
+  installs the same release; no feed or manifest lists images, so the
+  updater (the feed) never sees it.
+- **Which disk** (`hwreport::machine::locate`): only USB mass-storage
+  devices are looked at, and only the one with a partition (from its
+  MBR, and from its GPT where the MBR has a protective entry:
+  `hwreport::partitions`) whose FAT32 boot sector has the volume id the
+  command line names and the label `GALA REPORT`
+  (`is_report_volume`). **Invariant: nothing is written to any disk
+  but that partition.** The writer's volume (`Volume`) refuses a
+  sector outside the partition. Where the bootloader said what it booted
+  from (an MBR signature, a GPT disk GUID), the log says whether it is
+  this stick; it is not required (the id is the proof). The stick is
+  looked for once a second for 30 s (a USB 3 stick's link may train
+  late); not found, the report stays on the screen and the log says so.
+- **What is kept** (`hwreport::capture`): with `hwreport=` the
+  console's lines (`console::print`) and the programs' output
+  (`console::write_bytes`) are kept from the moment the command line is
+  read: in a 32 KiB static buffer until the heap is up (`grow`), then
+  in 4 MiB reserved at once, so a print never allocates; what does not
+  fit is counted and the report says so. What the boot information says
+  is noted before it goes (`note_boot`: the firmware, the bootloader,
+  SMBIOS's version, the memory map's totals, the framebuffer, the
+  bootloader's boot volume, the MADT's processors, and every ACPI table
+  header the root table lists, read before the boot's memory is taken
+  back).
+- **The report** (`hwreport::machine::build`), plain text in sections:
+  `[firmware]` (UEFI or BIOS, the bootloader, the boot volume, SMBIOS
+  types 0-4 and 17: the BIOS's vendor, version and date, the system's
+  and board's manufacturer, product and version, the chassis, the
+  processor's socket and name, the memory devices; serial numbers, the
+  UUID and asset tags are not read), `[cpu]` (CPUID's vendor, brand,
+  family, model and stepping, the features gala uses or looks at,
+  XSAVE's state, the processors running and the MADT's count),
+  `[memory]`, `[acpi]` (each table's signature, revision, length and
+  OEM ids), `[pci]` (every function: address, vendor and device, class,
+  subclass, prog-if and revision, the subsystem ids, the BARs as the
+  firmware set them, not sized, and the driver that took it: the
+  drivers say so with `arch::pci::claim` when they choose a function),
+  `[usb]` (`Xhci::seen`), `[storage]` (`disk::identity`), `[display]`,
+  `[input]` (USB HID devices, the log's `input:` lines: PS/2 is probed
+  when the desktop starts), `[ledger]` (the log's ledger rows) and
+  `[log]`, the whole log. **Invariant: no serial number and no network
+  address is in the file**: the log is copied through `redact` (the
+  word after `serial `, up to ` firmware ` where the disk lines have it;
+  every MAC address), and nothing else the report writes reads one.
+- **When it is written** (the `hwreport` thread): at each stage the
+  boot asks for (`stage`: after the drivers start, when the boot's
+  work is done), and every 30 s while the log grows, 20 times at most;
+  each write replaces the file of this boot, `report-<n>.txt` with `n`
+  one past the highest there (a new number each boot). The boot waits
+  up to 120 s for its last stage's write, says on the screen where the
+  file is, and on a machine (not under xtask) keeps the screen 20 s
+  before the desktop takes it. A write is `fs::fatwrite`'s, then
+  SYNCHRONIZE CACHE; logged `hwreport: GALA-REPORT/report-<n>.txt
+  written (K KiB; stage: S) in T ms`, or why not (then the FAT is read
+  again before the next try).
+- **Writing FAT32** (`fs::fatwrite`): files into a volume that is
+  there (Microsoft's FAT specification 1.03), the FAT held whole in
+  memory, every allocation fallible. **Invariant: a write cut short at
+  any sector leaves the old file or the new one**, never a file naming
+  clusters that were not written: a new file's clusters first, the FAT
+  (every copy, or the active one when mirroring is off), then its
+  directory's sectors in order with the short entry's last (long-name
+  entries before it; a directory's new cluster zeroed and linked first);
+  a file replaced is copy-on-write: the new chain, the FAT, the one
+  sector holding the short entry (first cluster and size switch
+  together), then the old chain freed. At worst clusters stay marked
+  used with no entry naming them, which a volume check reclaims.
+  FSInfo's free count and hint are set to unknown at the first write.
+  Short names are Windows' kind (`REPORT~1.TXT`, the base cut to make
+  room for a longer tail). Limits: FAT32, 512-byte sectors, files under
+  4 GiB, names compared without regard to ASCII case; only "make a
+  directory in the root" and "write a file whole".
+- **Tests**: host tests (`fs/fatwrite/tests.rs`: volumes the installer's
+  writer and `mkfs.fat` make, read back by `fs::fat32` and mtools and
+  checked by `fsck.fat`; directory growth and unique short names; a
+  full volume and bad names refused with nothing written; a write cut
+  after every one of its sector writes, new and replaced, leaving the
+  old file or the new; `hwreport/tests.rs`: the redaction, the
+  partitions of a hybrid layout, the volume's id and label, the report
+  names, SMBIOS's strings, the capture). Boot scenarios
+  `hwreport_uefi` (OVMF) and `hwreport_bios` (SeaBIOS) boot the report
+  image written to a 2 GiB USB stick (`usb-storage` on its own
+  `qemu-xhci`, no CD), and xtask reads the stick's report partition
+  back (`hwreport_check`: `fsck.fat`, then the sections: SMBIOS's
+  QEMU strings, the q35 host bridge and the xHCI function with its
+  driver, the stick in `[usb]`, the log through hello.exe's output).
+- **Limits**: x86-64 only (the aarch64 kernel builds the module, `iso
+  --report` refuses `--arch aarch64`); sticks on the first xHCI
+  controller's root ports only (no hubs, no EHCI: a USB 2 port routed to
+  an EHCI controller, as on some older machines, is not seen); a report
+  is not written once the machine stops (a panic, a hang: the last write
+  stands); the CPU section is x86-64's CPUID.
 
 ## Touch
 

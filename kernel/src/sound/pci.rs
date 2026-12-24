@@ -62,6 +62,7 @@ impl VirtioSoundPci {
         let mut found: Option<Function> = None;
         pci::for_each(|f| {
             if f.vendor == VENDOR_VIRTIO && f.device == DEVICE_SOUND && found.is_none() {
+                pci::claim(f.address, "virtio-sound");
                 found = Some(*f);
             }
         });

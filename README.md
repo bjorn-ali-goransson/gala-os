@@ -375,6 +375,10 @@ they came from:
   https://updates.gala-os.com/images/latest/gala-x86_64.iso
 - aarch64 (UEFI, QEMU `virt`):
   https://updates.gala-os.com/images/latest/gala-aarch64.iso
+- the hardware report (x86_64, for a USB stick; it writes a text file
+  about the machine onto the stick it boots from, see
+  [First boot on hardware](#first-boot-on-hardware-how-to-report)):
+  https://updates.gala-os.com/images/latest/gala-report.iso
 
 Each has `.sha256` and `.commit` beside it (`.../gala-x86_64.iso.sha256`).
 
@@ -429,12 +433,61 @@ built with `--scenario` runs that scenario's programs and prints
 `gala: boot ok`. Needed: an x86_64 CPU with an APIC, RDRAND for programs
 that ask for random numbers (Intel since 2012, AMD since 2015), and 256
 MB of memory: the stick is not read after boot (the bootloader loads the
-whole image into memory). Installed on a disk (the start menu's "Install
-gala"), gala reads its files from the disk as they are used, and the
+whole image into memory; only the report image below writes to it).
+Installed on a disk (the start menu's "Install gala"), gala reads its files from the disk as they are used, and the
 desktop and its programs run in 160 MB. Input is a PS/2 or USB keyboard
 and mouse; the network a virtio-net card or a USB Ethernet adapter (see
 [Not there yet](#not-there-yet)). The website's section on USB sticks
 says the same for people who only want to try it.
+
+### First boot on hardware: how to report
+
+gala has not yet run on a physical PC. The report image boots like the
+one above and writes what gala found on the machine back onto the stick,
+so the result can be read on any other computer and sent back.
+
+1. Download it, a separate image from the ones above (the same nightly
+   build, with its `.sha256` and `.commit` beside it):
+   https://updates.gala-os.com/images/latest/gala-report.iso
+   Or build it: `cargo xtask iso --report` (it prints where the image is,
+   `target/debug/gala-report.iso`). Each build has its own volume id,
+   and the kernel writes only to a USB stick whose report partition has
+   it: never to the machine's disks, nor to a stick made from another
+   build.
+2. Write it to a USB stick of at least 256 MB, as in step 2 above (`dd`,
+   or Rufus in "DD image mode", or balenaEtcher). **This erases the
+   stick.** Put it in a USB port of the machine itself, not in a hub or
+   a dock (gala drives no hubs yet); a blue USB 3 port is fine.
+3. In the firmware's setup turn **Secure Boot off**, then boot from the
+   stick (the boot menu key is often F12, F11, F10 or Esc). UEFI or the
+   legacy BIOS mode both work.
+4. The screen shows the boot's log. When it says `hwreport: the report
+   is on the USB stick (port N): GALA-REPORT/report-<n>.txt`, the
+   report is written (wait for it; it can take a minute). The desktop
+   starts 20 seconds later; the report is written again every 30 seconds
+   while the log grows, and the machine can be switched off at any
+   time. If the boot stops before that line, wait a minute anyway: what
+   was gathered up to the last write is on the stick. If the screen says
+   the report could not be written, take a photo of the screen instead.
+5. On another computer, open the stick's `GALA REPORT` drive (a FAT32
+   partition) and its `GALA-REPORT` folder: `report-1.txt` is the first
+   boot's, `report-2.txt` the next one's, and so on. Windows may also
+   show the stick's other partitions (the image's own) and offer to
+   format them: say **Cancel**, formatting erases the image.
+6. Send it as a hardware report on GitHub (the "Hardware report" issue
+   form: https://github.com/bjorn-ali-goransson/gala-os/issues/new?template=hardware-report.yml),
+   with the PC's maker and model and what the screen showed, and the
+   file attached; also when gala did not start at all.
+
+The report is plain text: the processor and its features, the firmware
+(UEFI or BIOS, SMBIOS: the maker, model and BIOS version), the memory
+map's totals, the ACPI tables, every PCI device with the driver gala
+has for it (or none), the USB devices seen, the disks, the screen's
+mode, the input devices, the ledger's rows and the boot's whole log.
+Serial numbers (of the machine, its boards and disks) and network (MAC)
+addresses are left out; nothing else in it is about the person, and
+gala writes to no disk of the machine, only to the stick's report
+partition.
 
 ### The kernel command line
 

@@ -502,8 +502,8 @@ export const ar: Record<string, string> = {
     "binder وبيئة تشغيل Android والرسوميات البرمجية، بدءًا بصور x86_64",
   "every system action described once, so AI clients can use it as a tool and the start menu can take requests in plain language":
     "كل إجراء في النظام موصوف مرة واحدة، فيستخدمه عملاء الذكاء الاصطناعي أداةً، وتتلقى قائمة ابدأ الطلبات بلغة عادية",
-  "winmm's waveOut and DirectSound over WASAPI; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)":
-    "waveOut في winmm وDirectSound فوق WASAPI؛ وتخزين USB والموزّعات (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل)",
+  "winmm's waveOut and DirectSound over WASAPI; USB hubs, and USB sticks as disks (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged; a stick is read and written for the hardware report)":
+    "waveOut في winmm وDirectSound فوق WASAPI؛ وموزّعات USB، وذواكر USB أقراصًا (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل؛ وتُقرأ الذاكرة ويُكتب إليها من أجل تقرير العتاد)",
   "a tool on Windows shrinks its C: drive, the installer puts gala in the space freed, and the boot menu offers both systems":
     "أداة على Windows تقلّص محرك C: فيها، ويضع المثبّت gala في المساحة المحرَّرة، وتعرض قائمة الإقلاع النظامين كليهما",
   "disk, USB, network and power drivers, so a laptop runs gala and takes every update by itself":
@@ -608,14 +608,14 @@ export const ar: Record<string, string> = {
     "موجّه الأوامر، ومضيف وحدة التحكم خلف كل نافذة وحدة تحكم وجلسة SSH، والباب إلى توزيعات Linux.",
   "Bootable images of the latest build, for a virtual machine or a PC. They are early developer images: they show the kernel booting and running programs, not a desktop to use yet.":
     "صور قابلة للإقلاع من أحدث بناء، لآلة افتراضية أو لحاسوب شخصي. إنها صور مبكرة للمطوّرين: تُظهر النواة وهي تُقلع وتشغّل البرامج، وليست بعدُ سطح مكتب للاستخدام.",
-  "about 55 MB":
-    "نحو 55 ميغابايت",
+  "about 90 MB":
+    "نحو 90 ميغابايت",
   "For PCs and x86_64 virtual machines. A hybrid image: it boots by BIOS or UEFI, from a CD drive or written to a USB stick.":
     "للحواسيب الشخصية والآلات الافتراضية x86_64. صورة هجينة: تُقلع عبر BIOS أو UEFI، من محرك أقراص مدمجة أو بعد كتابتها على ذاكرة USB.",
   "QEMU (the qemu-system-x86 package, or qemu from Homebrew).":
     "QEMU (الحزمة qemu-system-x86، أو qemu من Homebrew).",
-  "about 22 MB":
-    "نحو 22 ميغابايت",
+  "about 50 MB":
+    "نحو 50 ميغابايت",
   "For QEMU's virt machine on ARM64, booted by UEFI. Real ARM64 hardware is not supported yet.":
     "لآلة virt في QEMU على ARM64، بإقلاع عبر UEFI. عتاد ARM64 الحقيقي غير مدعوم بعد.",
   "QEMU and its ARM64 UEFI firmware: QEMU_EFI.fd from the qemu-efi-aarch64 package (in /usr/share/qemu-efi-aarch64/), or edk2-aarch64-code.fd, which comes with QEMU (Homebrew: $(brew --prefix)/share/qemu/).":
@@ -814,8 +814,40 @@ export const ar: Record<string, string> = {
     "صِل الذاكرة، وشغّل الحاسوب واضغط مفتاح قائمة الإقلاع (غالبًا F12 أو F11 أو F10 أو F9 أو Esc)، ثم اختر ذاكرة USB؛ وإن ظهرت مرتين، فاختر مُدخل UEFI. على حاسوب Mac بمعالج Intel، اضغط مطولًا على مفتاح Option عند التشغيل. أما أجهزة Mac بمعالجات Apple silicon فلا يمكنها تشغيلها.",
   "gala's boot screen, then its log scrolling as it starts, and then its desktop with the taskbar and the start menu. To leave, hold the power button until the PC turns off and take the stick out: the PC then starts its usual system.":
     "شاشة إقلاع gala، ثم سجل أحداثها يتمرّر أثناء بدء التشغيل، ثم سطح مكتبها مع شريط المهام وقائمة ابدأ. للخروج، اضغط مطولًا على زر التشغيل حتى ينطفئ الحاسوب وأخرج الذاكرة: عندها يبدأ الحاسوب نظامه المعتاد.",
-  "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. What the screen shows when one stops is worth reporting.":
-    "إنها مُختبَرة في آلات افتراضية، بإقلاع من ذاكرة USB عبر BIOS وUEFI، لكن ليس بعدُ على حواسيب فعلية: توقّع ألّا يشغّلها بعضها. وما تعرضه الشاشة حين يتوقف أحدها يستحق الإبلاغ عنه.",
+  "It is tested in virtual machines, booted from a USB stick under BIOS and UEFI, but not yet on physical PCs: expect some not to start it. The hardware report image below writes what gala found on yours to the stick.":
+    "إنها مُختبَرة في آلات افتراضية، بإقلاع من ذاكرة USB عبر BIOS وUEFI، لكن ليس بعدُ على حواسيب فعلية: توقّع ألّا يشغّلها بعضها. وصورة تقرير العتاد أدناه تكتب على ذاكرة USB ما وجده gala في حاسوبك.",
+  "about 130 MB":
+    "نحو 130 ميغابايت",
+  "Hardware report":
+    "تقرير العتاد",
+  "For a PC gala has not run on yet. Written to a USB stick and booted, it is the x86_64 image that also writes a text file about the machine onto that same stick, and nothing else: not to the PC's own disks, not to any other stick.":
+    "لحاسوب لم يعمل عليه gala بعد. حين تُكتب على ذاكرة USB ويُقلع منها، فهي صورة x86_64 نفسها، تكتب أيضًا ملفًا نصيًا عن الجهاز على تلك الذاكرة نفسها، ولا شيء غيره: لا على أقراص الحاسوب، ولا على أي ذاكرة أخرى.",
+  "How to use it":
+    "طريقة استخدامها",
+  "Tell us how your PC did":
+    "أخبرنا كيف جرى الأمر على حاسوبك",
+  "gala has not yet been tried on physical PCs, and a report from yours is the most useful thing you can give it. The hardware report image boots like the one above and writes what gala found on the machine into a text file on the stick it booted from, so you can read it on another computer and send it.":
+    "لم يُجرَّب gala بعدُ على حواسيب فعلية، وتقرير من حاسوبك أنفع ما يمكنك تقديمه له. تُقلع صورة تقرير العتاد كالصورة أعلاه، وتكتب ما وجده gala في الجهاز في ملف نصي على ذاكرة USB التي أقلع منها، فتقرؤه على حاسوب آخر وترسله.",
+  "Write it to a USB stick":
+    "اكتبها على ذاكرة USB",
+  "Download gala-report.iso and write it to a stick of 256 MB or more as above: it erases the stick. Put the stick in a USB port of the PC itself, not in a hub or a dock, which gala does not drive yet; a blue USB 3 port is fine.":
+    "نزّل gala-report.iso واكتبه على ذاكرة سعتها 256 ميغابايت أو أكثر كما في الأعلى: الكتابة تمحو الذاكرة. ضع الذاكرة في منفذ USB في الحاسوب نفسه، لا في موزّع ولا في قاعدة توصيل، فـ gala لا يشغّلهما بعد؛ ومنفذ USB 3 الأزرق مناسب.",
+  "Start the PC from it":
+    "شغّل الحاسوب منها",
+  "With Secure Boot off, start the PC from the stick, by UEFI or by the legacy BIOS mode. The screen shows gala's log. When it says that the report is on the USB stick, the file is written (that can take a minute), and gala's desktop follows 20 seconds later. The file is written again every 30 seconds while the log grows, so you can turn the PC off at any time. If the boot stops before that line, wait a minute anyway: what was gathered so far is on the stick. If the screen says the report could not be written, take a photo of the screen instead.":
+    "بعد إيقاف Secure Boot، شغّل الحاسوب من الذاكرة، عبر UEFI أو وضع BIOS القديم. تعرض الشاشة سجلّ gala. حين يقول إن التقرير على ذاكرة USB، يكون الملف قد كُتب (وقد يستغرق ذلك دقيقة)، ثم يظهر سطح مكتب gala بعد 20 ثانية. ويُكتب الملف من جديد كل 30 ثانية ما دام السجل يطول، فيمكنك إطفاء الحاسوب في أي وقت. وإن توقّف الإقلاع قبل ذلك السطر، فانتظر دقيقة على أي حال: ما جُمع حتى الآن موجود على الذاكرة. وإن قالت الشاشة إن التقرير تعذّرت كتابته، فالتقط صورة للشاشة بدلًا منه.",
+  "Read the report":
+    "اقرأ التقرير",
+  "On another computer, open the stick's drive named GALA REPORT and its GALA-REPORT folder: report-1.txt is the first boot's, report-2.txt the next one's, and so on. Windows may also show the stick's other partitions, which hold the image, and offer to format them: choose Cancel.":
+    "على حاسوب آخر، افتح محرك الذاكرة المسمّى GALA REPORT ومجلده GALA-REPORT: الملف report-1.txt للإقلاع الأول، وreport-2.txt للذي يليه، وهكذا. وقد يعرض Windows أيضًا أقسام الذاكرة الأخرى، وفيها الصورة، ويعرض تهيئتها: اختر Cancel (إلغاء).",
+  "Send it":
+    "أرسله",
+  "Please send the report file, also when gala did not start at all: a report of what went wrong on a real machine is what gets it fixed. The button below opens a hardware report on gala's GitHub page, where you name the PC, say what you saw and attach the file. It is plain text, so you can read all of it before you send it.":
+    "نرجو أن ترسل ملف التقرير، حتى إن لم يعمل gala إطلاقًا: فتقرير عمّا أخفق على جهاز حقيقي هو ما يتيح إصلاحه. يفتح الزر أدناه تقريرًا عن العتاد في صفحة gala على GitHub، تذكر فيه اسم الحاسوب وما رأيته وترفق الملف. وهو نص عادي، فيمكنك قراءته كله قبل إرساله.",
+  "Send a hardware report on GitHub":
+    "أرسل تقريرًا عن العتاد على GitHub",
+  "What the file holds: the processor, the firmware and the PC's maker, model and BIOS version, the memory, the ACPI tables, every PCI device with the driver gala has for it (or none), the USB devices, the disks, the screen, the keyboard and mouse, and gala's log of the boot. Serial numbers and network (MAC) addresses are left out.":
+    "ما يحويه الملف: المعالج، والبرنامج الثابت مع الشركة المصنّعة للحاسوب وطرازه وإصدار BIOS، والذاكرة، وجداول ACPI، وكل جهاز PCI مع المُشغّل الذي لدى gala له (أو لا شيء)، وأجهزة USB، والأقراص، والشاشة، ولوحة المفاتيح والفأرة، وسجلّ gala للإقلاع. وتُستبعد الأرقام التسلسلية وعناوين الشبكة (MAC).",
   "The keyboard and mouse work as PS/2 devices, or as USB ones, plugged in before gala starts or while it runs (gala's own USB driver reads them, tested in virtual machines; no USB hubs yet, so a keyboard behind a hub or a dock is not seen unless the firmware presents it as PS/2).":
     "تعمل لوحة المفاتيح والفأرة كأجهزة PS/2، أو كأجهزة USB موصولة قبل بدء gala أو أثناء عملها (يقرؤها مُشغّل USB الخاص بـ gala، وقد اختُبر في آلات افتراضية؛ ولا موزّعات USB بعد، فلوحة مفاتيح خلف موزّع أو منصة توصيل لا تُرى ما لم يقدّمها البرنامج الثابت كجهاز PS/2).",
   "The network is a USB Ethernet adapter of the standard CDC-ECM or NCM kind, its address asked for by DHCP: tested in virtual machines, not yet on a physical PC. A PC's built-in network card, its Wi-Fi card and its sound chip have no driver yet: Wi-Fi and sound are built and tested in virtual machines only. USB serial adapters (CDC-ACM and FTDI) and USB touch screens are driven, also tested in virtual machines only.":
@@ -1012,8 +1044,8 @@ export const ar: Record<string, string> = {
     "واجهة Wi-Fi البرمجية في Windows ‏(wlanapi)، والأمر gala wifi، ولوحة الشبكة المنبثقة في شريط المهام. يجري المسح والاقتران ومصافحات WPA2 وWPA3 عبر إطارات 802.11 حقيقية مع نقاط وصول محاكاة، ويمكن أن يكون تغيير الشبكة تجربةً تعود من تلقاء نفسها إلى الشبكة السابقة إن لم تعمل الجديدة. ويأتي بعد ذلك مُشغّلٌ لبطاقة Wi-Fi حقيقية.",
   "USB":
     "USB",
-  "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM) and serial adapters (CDC-ACM and FTDI), plugged in and unplugged while gala runs. Hubs and USB storage come next.":
-    "مُشغّل xHCI الخاص بـ gala والأجهزة الموصولة به: لوحات المفاتيح والفئران والألواح وشاشات اللمس (HID)، ومحوّلات الإيثرنت (CDC-ECM وNCM) والمحوّلات التسلسلية (CDC-ACM وFTDI)، تُوصَل وتُفصل أثناء عمل gala. وتأتي بعدها الموزّعات وأجهزة التخزين عبر USB.",
+  "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM), serial adapters (CDC-ACM and FTDI) and USB sticks (Bulk-Only mass storage, which the hardware report writes to), plugged in and unplugged while gala runs. Hubs, and USB sticks as disks, come next.":
+    "مُشغّل xHCI الخاص بـ gala والأجهزة الموصولة به: لوحات المفاتيح والفئران والألواح وشاشات اللمس (HID)، ومحوّلات الإيثرنت (CDC-ECM وNCM)، والمحوّلات التسلسلية (CDC-ACM وFTDI)، وذواكر USB (التخزين الكبير بنقل Bulk-Only، ويكتب إليها تقرير العتاد)، تُوصَل وتُفصل أثناء عمل gala. وتأتي بعدها الموزّعات، وذواكر USB أقراصًا.",
   "Kiosk mode":
     "وضع الكشك",
   "gala kiosk shows one program full screen with no taskbar, holds back the system's key combinations, restarts the program when it ends and ends it when it stops responding: for kiosks, signage and robots.":

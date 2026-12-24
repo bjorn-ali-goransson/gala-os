@@ -265,9 +265,9 @@ has a section under "Open items".
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b, the RDP server, next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
-| USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`); next device interrupts, hubs, storage |
+| USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`), Bulk-Only mass storage for the hardware report (`hwreport_uefi`, `hwreport_bios`); next device interrupts, hubs, sticks as disks |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
-| HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
+| HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): the hardware report image, which writes what gala found back onto its boot stick (step 0, done in QEMU: `hwreport_uefi`, `hwreport_bios`), AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | RB | A robot on gala: the hotel ombudsman | in progress | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; done: SER's COM ports, SND's playback and capture with WASAPI, USB's touch screens, KI; next: WF's real card (DR's driver host), FL's fleet over `gala mcp`, then trying it all on the robot's hardware |
 | SER | Serial ports: COM ports and USB serial adapters | in progress (steps 1 to 4: Windows' serial API over a 16550 (`\\.\COM2`, interrupt driven) and over USB adapters, CDC-ACM and FTDI FT232, each a COM port from COM3 that comes and goes as it is plugged in and out, listed in SERIALCOMM and as a Ports-class device with a COMPORT interface for SetupAPI, with its settings, timeouts, modem lines, XON/XOFF flow control, events and overlapped requests that pend; the same ports for Linux programs as `/dev/ttyS1`, `/dev/ttyUSB<n>`, `/dev/ttyACM<n>` with termios, IXON and IXOFF: `serial_test`, `usb_serial`, `lx_serial`, `lx_usb_serial`; next the CP210x from AN571) | `\\.\COMn` with Windows' serial API over USB CDC-ACM and the common adapter chips; what a servo controller or a microcontroller board is reached through |
 | KI | Kiosk mode: one application, full screen | done (follow-ups listed) | `gala kiosk`: the program full screen with no taskbar or start menu and the system's key combinations held back, restarted with a back-off when it ends, ended by a watchdog when it stops taking its input, left only by an administrator (`gala kiosk off`); scenarios `kiosk`, `kiosk_watchdog`; ARCHITECTURE "Kiosk mode". Follow-ups in the section |
@@ -1945,7 +1945,10 @@ controller. A machine with
 no PS/2 devices and no USB ones still gets the diagnosis (`input: the
 PS/2 controller (ports 0x60 and 0x64) never answered`, scenario
 `no_i8042`). The image boots from a USB stick through the firmware,
-not through gala.
+not through gala. A USB stick is driven too (Bulk-Only transport, SCSI
+commands: ARCHITECTURE "USB", "Mass storage"), for the hardware report
+only (scenarios `hwreport_uefi`, `hwreport_bios`: `usb-storage` on
+`qemu-xhci`); a hub on a root port is seen and said to be unsupported.
 
 **Next** (each step test first):
 1. Device interrupts: MSI/MSI-X for PCI devices, the virtio devices
@@ -1968,8 +1971,12 @@ not through gala.
    test on hardware, the owner's own laptop (its internal keyboard and
    touchpad are USB on the newest machines; a touchpad behind I2C-HID
    is not USB at all).
-4. Mass storage (bulk-only transport, SCSI commands) as a disk under
-   gala's file systems; `usb-storage` in a scenario.
+4. Mass storage (done: the Bulk-Only transport and SCSI commands, a
+   stick read and written by the hardware report, `usb-storage` in
+   `hwreport_uefi` and `hwreport_bios`; left: the stick as a disk of
+   `disk::` under gala's file systems and `\\.\PhysicalDrive<n>`, UAS,
+   more than one command in flight, blocks other than 512 bytes, a
+   stick unplugged while it is written).
 5. What Windows programs see: `hid.dll` and HID collections, device
    enumeration through SetupAPI and cfgmgr32 (the display's two
    devices today, out of the registry, with no tree shape to walk:
@@ -10420,7 +10427,20 @@ and takes every release from the update feed by itself (R8's updater,
 R9's live update).
 
 **Today**: gala runs in QEMU only (virtio network, GPU and input; PS/2
-on x86-64). The disk is virtio-blk, NVMe or AHCI (step 1's drivers,
+on x86-64). The hardware report image (`cargo xtask iso --report`;
+README "First boot on hardware: how to report"; ARCHITECTURE "The
+hardware report") is how the first boots on a real machine report back:
+booted from a USB stick, it writes `GALA-REPORT/report-<n>.txt` onto
+the stick (the CPU, SMBIOS, the memory map, ACPI tables, every PCI
+function and its driver, the USB devices, disks, screen, input, the
+ledger and the whole log; no serial numbers or MAC addresses), in
+stages, so a boot that stops leaves what it gathered; scenarios
+`hwreport_uefi` and `hwreport_bios` boot it as a USB stick behind xHCI
+and read the report back. It is a download of its own, `gala-report.iso`,
+built nightly by `images.yml` beside the other images (WORKFLOW
+"Downloadable images") and offered on the website with its steps; the
+downloadable system images carry no report partition and never write
+to their stick. Not yet run on a physical machine. The disk is virtio-blk, NVMe or AHCI (step 1's drivers,
 tested in QEMU: `disk_test_ahci`, `disk_test_nvme`, their resets,
 `persist_nvme`; not yet on a real machine). USB keyboards and mice
 work through gala's xHCI driver (item USB, `usb_input`; polled, root
@@ -10430,6 +10450,13 @@ input devices the input thread says so and stops.
 
 **Next** (each test first, in QEMU with the same device, then on the
 owner's laptop):
+0. The first report from the owner's laptop (an Intel one; the report
+   image above, nothing in it specific to a model): what it says
+   decides the order of the steps below. Left in the report itself:
+   sticks behind a hub or on a second xHCI controller (a dock, some
+   laptops' USB-C ports) are not seen, PS/2 is probed only when the
+   desktop starts (its lines come in a later write), and aarch64 has no
+   report image.
 1. Disks: AHCI (`-device ahci`) and NVMe (`-device nvme`) drivers from
    their published specifications, as disks under gala's file systems
    and `\\.\PhysicalDrive<n>`. Done in QEMU (ARCHITECTURE "Disk":
