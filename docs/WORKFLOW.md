@@ -4168,7 +4168,12 @@ source).
   tests in its `AARCH64_TESTS` into `user/lx/bin/aarch64/` (static
   ET_EXEC) with clang `--target=aarch64-linux-musl` and ld.lld against
   musl 1.2.5, which it fetches (checksum checked) and builds for aarch64
-  into `target/lx-aarch64-musl` once; and its `AARCH64_GLIBC_TESTS`
+  into `target/lx-aarch64-musl` once (`user/lx/aarch64-musl.sh`, which
+  `user/lx/busybox/build-aarch64.sh` shares to build
+  `user/lx/bin/aarch64/busybox`: busybox 1.35.0 with busybox.net's
+  x86-64 build's configuration as far as its `busybox --list` shows it,
+  defconfig and the same applets but `tc`; the aarch64 images' WSL
+  distribution and `/lx/busybox`); and its `AARCH64_GLIBC_TESTS`
   (dyn_test, as build.sh's GLIBC_TESTS: the program and PIE, its
   libraries) with clang `--target=aarch64-linux-gnu` against a sysroot
   of Ubuntu's arm64 libc6, libc6-dev, libgcc and kernel headers
@@ -4442,7 +4447,8 @@ source).
   user database: the kernel makes `/etc/passwd` and `/etc/group` from
   gala's accounts (ARCHITECTURE "The lx module", Linux identity).
 - **Linux programs that are not tests** (busybox): fetched as a
-  `PREBUILT` (never run on the host), shipped to `C:\lx` by an
+  `PREBUILT` (never run on the host; aarch64's busybox is built and
+  checked in instead, "aarch64 builds" above), shipped to `C:\lx` by an
   EXTRA_MODULES entry, driven by a script of ours in
   `user/lx/<program>/` (`lx_busybox` runs `busybox sh /lx/shell.sh` with
   `lxenv=PATH=/lx`). Their transcript is per scenario,
@@ -4647,7 +4653,8 @@ A root is what its workload opened on real 26.04, traced:
   Host tests of wsl.exe's parts: `cargo test -p wsl` (`--lib` for
   clippy on the host: the program itself links Windows DLLs).
 - The distribution is `target/wsl/bb-rootfs.tar` and `.tar.gz`
-  (`xtask/src/wsl_rootfs.rs`, made from the busybox PREBUILT whenever a
+  (`xtask/src/wsl_rootfs.rs`, made from the busybox PREBUILT, an aarch64
+  image's from `user/lx/bin/aarch64/busybox`, whenever a
   scenario ships them, deterministic). On Windows: copy both beside
   `wsl_test.exe`; without them, or with a `bb` or `bb2` distribution
   already there, it prints a SKIP line and touches nothing. Its `info`

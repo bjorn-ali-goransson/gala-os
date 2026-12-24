@@ -1,7 +1,9 @@
 //! The WSL scenarios' distribution (ROADMAP CT step 2): a busybox root
 //! file system as a rootfs tarball, `target/wsl/bb-rootfs.tar` and the
 //! same gzip'd (`.tar.gz`), as `wsl --import` takes them. Made from the
-//! `busybox-linux` PREBUILT (busybox.net's static musl build): /bin/busybox,
+//! `busybox-linux` PREBUILT (busybox.net's static musl build; aarch64's
+//! from user/lx/bin/aarch64/busybox, the same release and configuration
+//! built by user/lx/busybox/build-aarch64.sh): /bin/busybox,
 //! its applets as symbolic links to it (and one hard link, `bin/bb`),
 //! /etc/passwd (root, shell /bin/sh, home /root), /etc/group,
 //! /etc/profile (the prompt), /root (0700), /tmp (1777). Deterministic:
@@ -79,9 +81,9 @@ pub fn make(root: &std::path::Path, dir: &str, busybox: &[u8]) -> Result<PathBuf
     member(&mut tar, "./etc", &Member::Dir(0o755));
     member(&mut tar, "./etc/passwd", &Member::File(0o644, b"root:x:0:0:root:/root:/bin/sh\n"));
     member(&mut tar, "./etc/group", &Member::File(0o644, b"root:x:0:\n"));
-    // The directory as $PWD, not `\w`: busybox 1.37 shortens $HOME to
-    // `~` there and 1.35 does not, and the two machines' distributions
-    // carry those two (x86-64 busybox.net's, aarch64 Alpine's).
+    // The directory as $PWD, not `\w`: busybox shortens $HOME to `~`
+    // there from 1.37 on and 1.35 does not, so the prompt does not
+    // depend on the release.
     member(&mut tar, "./etc/profile", &Member::File(0o644, b"export PS1='root@bb:$PWD# '\n"));
     member(&mut tar, "./root", &Member::Dir(0o700));
     member(&mut tar, "./tmp", &Member::Dir(0o1777));

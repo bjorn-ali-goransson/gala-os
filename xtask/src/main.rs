@@ -6022,11 +6022,15 @@ fn make_wsl_rootfs() -> Result {
     }
     // x86-64's in target/wsl, aarch64's (an ARM64 image ships it in its
     // place, under the same names) in target/wsl/aarch64.
+    // aarch64's busybox is built and checked in, not fetched
+    // (user/lx/busybox/build-aarch64.sh).
     for (busybox, dir) in [
         ("target/prebuilt/busybox-linux/busybox", "wsl"),
-        ("target/prebuilt/busybox-linux-aarch64/busybox.static", "wsl/aarch64"),
+        ("user/lx/bin/aarch64/busybox", "wsl/aarch64"),
     ] {
-        fetch_prebuilt(busybox)?;
+        if busybox.starts_with("target/prebuilt/") {
+            fetch_prebuilt(busybox)?;
+        }
         let data = fs::read(root().join(busybox)).map_err(|e| format!("reading {busybox}: {e}"))?;
         wsl_rootfs::make(&root(), dir, &data)?;
     }
@@ -20156,12 +20160,10 @@ const GLIBC_ARM64: &[(Module, Module)] = &[
         ("target/prebuilt/libffi/libffi.so.8", "lib/x86_64-linux-gnu"),
         ("target/prebuilt/libffi-arm64/libffi.so.8", "lib/aarch64-linux-gnu"),
     ),
-    // The scripts' busybox (the batch scenarios' checksums): Alpine's
-    // static aarch64 one, under busybox.net's x86_64 one's name.
-    (
-        ("target/prebuilt/busybox-linux/busybox", "lx"),
-        ("target/prebuilt/busybox-linux-aarch64/busybox.static@busybox", "lx"),
-    ),
+    // The scripts' busybox (the batch scenarios' checksums): the same
+    // release and configuration built for aarch64
+    // (user/lx/busybox/build-aarch64.sh), under the same name.
+    (("target/prebuilt/busybox-linux/busybox", "lx"), ("user/lx/bin/aarch64/busybox", "lx")),
 ];
 
 /// The boot modules (file, directory) scenario `name` ships besides the
