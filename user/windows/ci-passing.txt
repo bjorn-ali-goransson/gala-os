@@ -173,8 +173,10 @@ taskmgr_test
 tcc
 tcc_make
 tcc_self
+tcptimeout_test
 text_focus_test
 thread_test
+threadchurn_test
 threadinfo_test
 threadinput_test
 threadpool_test

@@ -9926,9 +9926,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
     Scenario {
         // TCP connection attempts nobody answers give up as Windows'
         // do, after 21 s, with WSAETIMEDOUT (select's except set and
-        // SO_ERROR, FD_CONNECT's error, a blocking connect); the 21 s
-        // passed with clock control. A card on QEMU's user network
-        // (CARD_SCENARIOS), whose silent addresses it connects to.
+        // SO_ERROR, FD_CONNECT's error, a blocking connect), all three
+        // under way at once; the 21 s passed with clock control. A card
+        // on QEMU's user network (CARD_SCENARIOS), on whose subnet it
+        // connects to addresses nothing holds: no ARP answer, nothing
+        // else (QEMU answers any address off the subnet itself, with a
+        // reset, even with `restrict=on`).
         name: "tcptimeout_test",
         cmdline: "qemu_exit clock=control run=tcptimeout_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,

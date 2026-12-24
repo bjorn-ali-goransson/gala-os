@@ -3580,10 +3580,6 @@ fn default_stack_commit() -> usize {
     image_optional_field(OPTIONAL_STACK_COMMIT)
 }
 
-/// gala's NtSetInformationThread class: the thread's stack is freed when it
-/// ends (the kernel's GALA_THREAD_FREE_STACK).
-const GALA_THREAD_FREE_STACK: u32 = 0x4761_0001;
-
 /// CreateThread: the stack is reserved and partly committed here, with a
 /// guard page (see below), then NtCreateThread starts the thread at
 /// `thread_start`. SECURITY_ATTRIBUTES give the thread's descriptor and
@@ -3656,23 +3652,15 @@ pub extern "system" fn CreateThread(
             &mut cid,
             &context,
             &initial_teb,
-            1, // suspended until the stack is the thread's (below)
+            // The stack goes with the thread when it ends itself (the
+            // kernel frees INITIAL_TEB's StackAllocationBase, as Windows).
+            u8::from(flags & CREATE_SUSPENDED != 0),
         )
     })
     .unwrap_or(0xc000_000d); // STATUS_INVALID_PARAMETER
     if status != STATUS_SUCCESS {
         VirtualFree(stack as *mut c_void, 0, 0x8000);
         return fail(status, core::ptr::null_mut());
-    }
-    // The stack goes with the thread when it ends, as Windows frees a
-    // CreateThread thread's stack (gala's own information class; before
-    // the thread can run, so it cannot end first).
-    // SAFETY: a handle just made; the class takes no data.
-    unsafe { NtSetInformationThread(h, GALA_THREAD_FREE_STACK, core::ptr::null(), 0) };
-    if flags & CREATE_SUSPENDED == 0 {
-        let mut previous = 0;
-        // SAFETY: a handle just made.
-        unsafe { NtResumeThread(h, &mut previous) };
     }
     if !thread_id.is_null() {
         // SAFETY: the caller's output pointer.

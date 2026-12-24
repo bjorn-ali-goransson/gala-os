@@ -454,6 +454,7 @@ impl Cache {
         if !(Fetch { space: &mut *space, seen, lost: false }).unchanged() {
             space.jit.drop_module(id);
             work.by_write += 1;
+            work.changed_while_made += 1;
             return Found::Interpret(0);
         }
         for (k, b) in m.blocks.iter().enumerate() {

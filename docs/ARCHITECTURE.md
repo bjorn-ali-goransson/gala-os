@@ -1457,8 +1457,10 @@ hand-off on average; W waits for arrivals, T ms; S dropped while
 compiling; X instructions interpreted while compiling)`: the latency the
 interpreter covers, the thread's suspensions to take arrivals, the
 modules never installed, the interpreter's share), calls, exits by kind,
-TLB fills, faults, modules dropped by write, mapping change, flush and
-a full cache; with `x64wasm_blocks=on`, `x64wasm: <process>:
+TLB fills, faults, modules dropped by write (`N of them changed while
+they were made`: another thread wrote the code between the translator's
+read and the guard, found by the second read, never run), mapping
+change, flush and a full cache; with `x64wasm_blocks=on`, `x64wasm: <process>:
 x64wasm_blocks=on: N of the M blocks translated ran (P %), B per module
 of the K made`; the opcodes run most in the interpreter (what to
 translate next); with `x64wasm=diff`, blocks compared, diverged and not
@@ -2094,6 +2096,16 @@ are never disassembled.
   frames' bytes through the HHDM with atomic loads (acquire) and stores
   (release), flushed whenever the space's generation (bumped by every
   replace, protection change, unmap and move) differs. A naturally
+  aligned load or store of 1, 2, 4 or 8 bytes is one atomic access, any
+  other byte by byte. An instruction is fetched by the aligned 8-byte
+  words that hold its bytes, each one atomic load (`arch::code_fetch`):
+  another thread's aligned store into code (a JIT patching an
+  immediate, `xmodify_test`'s phase 3) is then fetched whole or not at
+  all, as x86 executes the old instruction or the new one; fetched byte
+  by byte, an instruction could take some of the store's bytes from
+  before it and some from after (an immediate 0x12ff rewritten to
+  0x1300 run as 0x13ff), which no one wrote (host-tested: a fetch
+  against a thread rewriting an immediate). A naturally
   aligned compare-and-exchange of up to 8 bytes is the host's atomic;
   CMPXCHG16B is the host processor's own 16-byte one (`cas16`: LOCK
   CMPXCHG16B on x86-64, an LDAXP/STLXP loop on ARM64), atomic against
@@ -4324,24 +4336,29 @@ current process, -2 = current thread.
   again).
 - **What an ended thread leaves**: when a thread ends and its process
   goes on, the kernel frees its TEB (and a WOW64 thread's 64-bit stack
-  and TEB32), and, if the thread ended itself and its creator gave it its
-  stack, that stack: the reservation INITIAL_TEB.StackAllocationBase
-  named (a WOW64 thread's 32-bit one; `thread::release_user_memory`; a
-  failure is a `thread: ... cannot free an ended thread's ...` line).
-  kernel32's CreateThread gives it, as Windows frees a CreateThread
-  thread's stack when it ends ("the thread's stack is freed when the
-  thread terminates"): it creates the thread suspended, says so with
-  gala's own NtSetInformationThread class GALA_THREAD_FREE_STACK
-  (0x47610001, no data; wow64.dll passes it on), then resumes it. A raw
-  NtCreateThread's stack stays the caller's (`wow64_thread_test` frees
-  its own after the thread ends), and so does the stack of a thread
-  another one ended (TerminateThread: Windows keeps it too). A process's
-  last thread leaves all of it to the address space's end. Invariant:
-  making and ending CreateThread threads does not grow a process's
-  commit or reservations (`memload_test`: 2000 threads; kept, the
-  Click-to-Run client's thousands of short threads held 200 MiB of a
-  512 MiB machine). The scheduler's record of a dead thread stays (ids
-  are not reused) but its save area goes when its stack is reaped.
+  and TEB32), and, if the thread ended itself, the user stack it was
+  created with: the reservation INITIAL_TEB.StackAllocationBase named
+  (its TEB's DeallocationStack; a WOW64 thread's 32-bit one;
+  `thread::release_user_memory`; a failure is a `thread: ... cannot free
+  an ended thread's ...` line), whoever allocated it. Windows does so
+  for kernel32's CreateThread ("the thread's stack is freed when the
+  thread terminates") and for a raw NtCreateThread alike: once a thread
+  made with ntrt's `create_thread` ended itself with NtTerminateThread,
+  Windows 11 reports its stack's address free and fails a MEM_RELEASE
+  of it with STATUS_MEMORY_NOT_ALLOCATED (`threadchurn_test`;
+  `wow64_thread_test` checks the same of a 32-bit thread on gala, where
+  Windows refuses a WOW64 NtCreateThread). A caller of NtCreateThread
+  therefore never frees the stack of a thread that ended itself. The
+  stack of a thread another one ended stays (TerminateThread: "the
+  target thread's initial stack is not deallocated"), as does one whose
+  NtCreateThread failed after the thread was made (the caller frees
+  it). A process's last thread leaves all of it to the address space's
+  end. Invariant: making and ending threads does not grow a process's
+  commit or reservations (`memload_test`: 2000 CreateThread threads;
+  `threadchurn_test`: 1600 NtCreateThread ones; kept, the Click-to-Run
+  client's thousands of short threads held 200 MiB of a 512 MiB
+  machine). The scheduler's record of a dead thread stays (ids are not
+  reused) but its save area goes when its stack is reaped.
 - **NtCreateThread** takes DeallocationStack from
   INITIAL_TEB.StackAllocationBase and the CONTEXT's integer and control
   registers; its floating-point part (MxCsr, FltSave, the XSTATE area) is
@@ -12869,7 +12886,8 @@ The kernel's socket API, independent of NT: `listen(local, backlog)`,
   socket's `Bill` (`since`):
   - a **connection attempt** (SYN-SENT) with no answer fails after
     `CONNECT_GIVE_UP_NS`, 21 s, Windows' default (TcpMaxConnectRetransmissions
-    2: the SYN at 0, 3 and 9 s, given up at 21 s), counted from the
+    2, the Internet template's MaxSynRetransmissions 2 and InitialRto
+    3000 ms: the SYN at 0, 3 and 9 s, given up at 21 s), counted from the
     connect, whether or not a SYN could leave (no ARP answer included):
     the socket is reset and the attempt fails with `NetError::TimedOut`
     (STATUS_IO_TIMEOUT, ws2_32's WSAETIMEDOUT: a blocking connect,

@@ -1,11 +1,18 @@
 //! Threads made and ended in a loop, many more than a machine could hold
 //! at once: ROUNDS rounds of BATCH threads, each round started together
-//! and joined before the next, every thread's exit code checked and its
-//! stack freed once it ended. On Windows each thread's system resources
-//! (its kernel stack, its TEB) are given back when it ends, so the loop
-//! runs to its end however long it is; a system that kept something per
-//! ended thread runs out of memory partway (on the web platform, each
-//! thread's 1 MiB host stack: ARCHITECTURE "The web platform", threads).
+//! and joined before the next, every thread's exit code checked. On
+//! Windows each thread's resources (its kernel stack, its TEB, and the
+//! user stack it was created with, though NtCreateThread's caller
+//! allocated it) are given back when it ends itself, so the loop runs to
+//! its end however long it is; a system that kept something per ended
+//! thread runs out of memory partway (on the web platform, each thread's
+//! 1 MiB host stack: ARCHITECTURE "The web platform", threads).
+//!
+//! Each thread reports its TEB's StackLimit and DeallocationStack, both
+//! the base of the 64 KiB stack `create_thread` allocated and named in
+//! INITIAL_TEB; once it ended (NtTerminateThread on itself) that address
+//! is free (NtQueryVirtualMemory: MEM_FREE) and freeing it again fails
+//! with STATUS_MEMORY_NOT_ALLOCATED, as Windows 11 gives.
 //! Prints `threadchurn_test: ok, N threads` or exits with the failing
 //! check's number.
 
@@ -21,15 +28,20 @@ use ntrt::*;
 const BATCH: usize = 4;
 const ROUNDS: usize = 400;
 
-/// TEB's StackLimit (NT_TIB): the low end of the stack `create_thread`
-/// allocated, which the thread reports for its creator to free.
+/// TEB's StackLimit (NT_TIB): INITIAL_TEB's StackLimit, the low end of
+/// the stack `create_thread` allocated (all of it committed).
 const TEB_STACK_LIMIT: usize = 0x10;
+/// TEB's DeallocationStack: INITIAL_TEB's StackAllocationBase.
+const TEB_DEALLOCATION_STACK: usize = 0x1478;
+const STATUS_MEMORY_NOT_ALLOCATED: NtStatus = 0xc000_00a0;
 
 static STACKS: [AtomicUsize; BATCH] = [const { AtomicUsize::new(0) }; BATCH];
+static DEALLOCATION: [AtomicUsize; BATCH] = [const { AtomicUsize::new(0) }; BATCH];
 static RAN: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn worker(n: usize) -> ! {
     STACKS[n % BATCH].store(teb_field(TEB_STACK_LIMIT), Ordering::SeqCst);
+    DEALLOCATION[n % BATCH].store(teb_field(TEB_DEALLOCATION_STACK), Ordering::SeqCst);
     RAN.fetch_add(1, Ordering::SeqCst);
     exit_thread(0x7000 + n as u32)
 }
@@ -71,10 +83,16 @@ fn run() -> Result<(), u32> {
             c.ok(st == STATUS_SUCCESS, round, st.into())?;
             c.ok(exit == 0x7000 + n as u32, round, exit.into())?;
             close(*h);
-            // Its stack is the creator's to free once it ended.
+            // Its stack went with it: the address INITIAL_TEB named is
+            // free, and freeing it fails.
             let stack = STACKS[i].swap(0, Ordering::SeqCst);
-            let (st, _, _) = free(stack, 0, MEM_RELEASE);
+            let deallocation = DEALLOCATION[i].swap(0, Ordering::SeqCst);
+            c.ok(stack != 0 && deallocation == stack, round, deallocation as u64)?;
+            let (st, mbi) = query(stack);
             c.ok(st == STATUS_SUCCESS, round, st.into())?;
+            c.ok(mbi.state == MEM_FREE, round, mbi.state.into())?;
+            let (st, _, _) = free(stack, 0, MEM_RELEASE);
+            c.ok(st == STATUS_MEMORY_NOT_ALLOCATED, round, st.into())?;
         }
         if (round + 1) % 100 == 0 {
             print("threadchurn_test: ");

@@ -1,21 +1,31 @@
 //! TCP connection attempts that nobody answers give up, as Windows
 //! documents for connect: "WSAETIMEDOUT: An attempt to connect timed out
-//! without establishing a connection". With Windows' defaults
-//! (TcpMaxConnectRetransmissions 2: the SYN and two retransmissions,
-//! 3 s, 6 s and 12 s apart) that is after about 21 seconds:
+//! without establishing a connection". With Windows' defaults (the
+//! Internet TCP template: InitialRto 3000 ms, MaxSynRetransmissions 2:
+//! the SYN and two retransmissions, 3 s, 6 s and 12 s apart) that is after
+//! about 21 seconds:
 //!
 //! - a non-blocking connect is still in progress well before that
 //!   (select reports nothing), then select reports it in the except set
-//!   (not the write set) and SO_ERROR is WSAETIMEDOUT (10060);
+//!   (not the write set), no sooner than the retransmissions allow
+//!   (18 s), and SO_ERROR is WSAETIMEDOUT (10060);
 //! - with WSAEventSelect, FD_CONNECT comes with the error WSAETIMEDOUT;
 //! - a blocking connect returns SOCKET_ERROR with WSAETIMEDOUT.
 //!
-//! The addresses are on the machine's own subnet (QEMU's user network,
-//! 10.0.2.0/24) where nothing answers: no ARP reply, no SYN-ACK, no RST.
+//! The three attempts are under way at once, so the test takes the one
+//! give-up time, not three (the Windows runner allows a program 60 s).
+//! The addresses are ones nothing answers, no SYN-ACK, no RST, no ICMP,
+//! on the machine at hand: elsewhere TEST-NET-1's (192.0.2.0/24, RFC
+//! 5737: assigned to no host, routed nowhere, never this machine's own
+//! subnet); on gala, in QEMU's user network, hosts of its own subnet
+//! (10.0.2.0/24) that nobody holds (no ARP answer), since QEMU answers
+//! every address off the subnet itself, TEST-NET-1's included, with a
+//! reset (with `restrict=on` too).
 //! On gala (booted with `clock=control`) the 21 seconds are passed with
 //! clock control's CLOCK_ADVANCE (every view of the clock jumps, the
 //! stack's timers included) instead of waited for; elsewhere the test
-//! waits for them (each wait allows 30 s).
+//! waits for them (each wait allows 40 s from the start). It prints
+//! when each attempt gave up, in ms from its start.
 //!
 //! Prints `tcptimeout_test: ok` or exits with the number of the failing
 //! check (`check N got X (line L)`).
@@ -25,7 +35,7 @@
 
 use core::ffi::c_void;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 type Socket = usize;
 type Handle = *mut c_void;
@@ -36,6 +46,7 @@ unsafe extern "system" {
     fn WriteFile(h: Handle, buf: *const u8, len: u32, written: *mut u32, ov: *mut c_void) -> i32;
     fn ExitProcess(code: u32) -> !;
     fn Sleep(ms: u32);
+    fn GetTickCount64() -> u64;
     fn CreateEventW(attrs: *const c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
     fn CreateThread(
         attrs: *const c_void,
@@ -83,8 +94,22 @@ const WSAETIMEDOUT: i32 = 10060;
 const ADDR_LEN: i32 = 16;
 /// 100 ns units.
 const SECOND: i64 = 10_000_000;
-/// Nothing answers these (the user network's hosts are .2 and .3).
-const SILENT: [[u8; 4]; 3] = [[10, 0, 2, 77], [10, 0, 2, 78], [10, 0, 2, 79]];
+/// Nothing answers these: TEST-NET-1 (RFC 5737), on no network.
+const TEST_NET: [[u8; 4]; 3] = [[192, 0, 2, 1], [192, 0, 2, 2], [192, 0, 2, 3]];
+/// Nothing answers these on QEMU's user network (its hosts are .2 and
+/// .3, the guest .15).
+const QEMU_SILENT: [[u8; 4]; 3] = [[10, 0, 2, 77], [10, 0, 2, 78], [10, 0, 2, 79]];
+
+/// The `i`th address nothing answers on this machine.
+fn silent(i: usize) -> [u8; 4] {
+    if ntrt::on_gala() { QEMU_SILENT[i] } else { TEST_NET[i] }
+}
+/// The least time before an unanswered connect may give up: the SYN's two
+/// retransmissions (3 s and 6 s after it) and most of the last wait.
+const GIVE_UP_AFTER_MS: i64 = 18_000;
+/// How long each wait for a give-up allows, from the start.
+const WAIT_MS: u64 = 40_000;
+const WAIT_TIMEOUT: i64 = 0x102;
 
 #[repr(C)]
 struct WsaData {
@@ -200,19 +225,44 @@ fn nonblocking() -> Socket {
     }
 }
 
-/// The blocking connect has returned.
-static CONNECTED: AtomicBool = AtomicBool::new(false);
+/// The blocking connect's thread has made its socket and is about to
+/// connect; its result and WSAGetLastError, and when it returned.
+static STARTED: AtomicBool = AtomicBool::new(false);
+static RESULT: AtomicI32 = AtomicI32::new(0);
+static ERROR: AtomicI32 = AtomicI32::new(0);
+static TOOK_MS: AtomicU64 = AtomicU64::new(0);
 
-/// The blocking connect's helper thread: until the connect returns, the
-/// clock moves past the give-up time every half second (once the connect
-/// is under way, the next move ends it).
-extern "system" fn later(_: *mut c_void) -> u32 {
-    while !CONNECTED.load(Ordering::Acquire) {
-        // SAFETY: a plain call.
-        unsafe { Sleep(500) };
-        advance(22);
+/// A blocking connect to `silent(2)`, on a thread of its own so that the
+/// other two attempts are waited for meanwhile.
+extern "system" fn blocking(_: *mut c_void) -> u32 {
+    // SAFETY: plain Winsock and kernel32 calls with valid buffers.
+    unsafe {
+        let s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        let to = SockaddrIn::new(silent(2), 9);
+        let start = GetTickCount64();
+        STARTED.store(true, Ordering::Release);
+        let r = connect(s, &to, ADDR_LEN);
+        ERROR.store(WSAGetLastError(), Ordering::Relaxed);
+        RESULT.store(r, Ordering::Relaxed);
+        TOOK_MS.store(GetTickCount64() - start, Ordering::Release);
+        closesocket(s);
     }
     0
+}
+
+/// `tcptimeout_test: <what> gave up after N ms`.
+fn report(what: &[u8], ms: u64) {
+    out(b"tcptimeout_test: ");
+    out(what);
+    out(b" gave up after ");
+    out_dec(ms);
+    out(b" ms\r\n");
+}
+
+/// What is left of WAIT_MS since `start`, in ms.
+fn left(start: u64) -> u64 {
+    // SAFETY: a plain call.
+    WAIT_MS.saturating_sub(unsafe { GetTickCount64() } - start)
 }
 
 fn run() -> Result<(), u32> {
@@ -221,54 +271,75 @@ fn run() -> Result<(), u32> {
     unsafe {
         let mut data = core::mem::zeroed::<WsaData>();
         c.eq(WSAStartup(0x0202, &mut data).into(), 0)?;
+        let start = GetTickCount64();
 
-        // select: nothing for 19 s, then the except set.
-        let s = nonblocking();
-        let to = SockaddrIn::new(SILENT[0], 9);
-        c.eq(connect(s, &to, ADDR_LEN).into(), SOCKET_ERROR.into())?;
+        // All three under way at once. For select:
+        let a = nonblocking();
+        let to = SockaddrIn::new(silent(0), 9);
+        c.eq(connect(a, &to, ADDR_LEN).into(), SOCKET_ERROR.into())?;
         c.eq(WSAGetLastError().into(), WSAEWOULDBLOCK.into())?;
+        // For WSAEventSelect:
+        let b = nonblocking();
+        let event = CreateEventW(core::ptr::null(), 1, 0, core::ptr::null());
+        c.eq(WSAEventSelect(b, event, FD_CONNECT).into(), 0)?;
+        let to = SockaddrIn::new(silent(1), 9);
+        c.eq(connect(b, &to, ADDR_LEN).into(), SOCKET_ERROR.into())?;
+        c.eq(WSAGetLastError().into(), WSAEWOULDBLOCK.into())?;
+        // And a blocking connect, on its thread.
+        let helper = CreateThread(core::ptr::null(), 0, blocking, null_mut(), 0, null_mut());
+        c.eq(helper.is_null().into(), 0)?;
+        while !STARTED.load(Ordering::Acquire) {
+            Sleep(1);
+        }
+
+        // Nothing yet, well before the give-up.
         advance(19);
-        let (mut w, mut e) = (FdSet::one(s), FdSet::one(s));
+        let (mut w, mut e) = (FdSet::one(a), FdSet::one(a));
         c.eq(select(0, null_mut(), &mut w, &mut e, &[0, 200_000]).into(), 0)?;
+        c.eq(WaitForSingleObject(event, 0).into(), WAIT_TIMEOUT)?;
+
+        // select: the except set, with SO_ERROR WSAETIMEDOUT.
         advance(3);
-        let (mut w, mut e) = (FdSet::one(s), FdSet::one(s));
-        c.eq(select(0, null_mut(), &mut w, &mut e, &[30, 0]).into(), 1)?;
+        let (mut w, mut e) = (FdSet::one(a), FdSet::one(a));
+        let timeout = [(left(start) / 1000) as i32, 0];
+        c.eq(select(0, null_mut(), &mut w, &mut e, &timeout).into(), 1)?;
+        let took = GetTickCount64() - start;
+        report(b"select's connect", took);
+        c.eq((took as i64 >= GIVE_UP_AFTER_MS).into(), 1)?;
         c.eq(w.count.into(), 0)?;
         c.eq(e.count.into(), 1)?;
         let (mut error, mut len) = (0i32, 4i32);
-        c.eq(getsockopt(s, SOL_SOCKET, SO_ERROR, (&raw mut error).cast(), &mut len).into(), 0)?;
+        c.eq(getsockopt(a, SOL_SOCKET, SO_ERROR, (&raw mut error).cast(), &mut len).into(), 0)?;
         c.eq(error.into(), WSAETIMEDOUT.into())?;
-        c.eq(closesocket(s).into(), 0)?;
+        c.eq(closesocket(a).into(), 0)?;
 
         // WSAEventSelect: FD_CONNECT with WSAETIMEDOUT.
-        let s = nonblocking();
-        let event = CreateEventW(core::ptr::null(), 1, 0, core::ptr::null());
-        c.eq(WSAEventSelect(s, event, FD_CONNECT).into(), 0)?;
-        let to = SockaddrIn::new(SILENT[1], 9);
-        c.eq(connect(s, &to, ADDR_LEN).into(), SOCKET_ERROR.into())?;
-        c.eq(WSAGetLastError().into(), WSAEWOULDBLOCK.into())?;
-        advance(22);
-        c.eq(WaitForSingleObject(event, 30_000).into(), 0)?;
+        c.eq(WaitForSingleObject(event, left(start) as u32).into(), 0)?;
+        report(b"WSAEventSelect's connect", GetTickCount64() - start);
         let mut got = NetworkEvents { events: 0, errors: [0; 10] };
-        c.eq(WSAEnumNetworkEvents(s, event, &mut got).into(), 0)?;
+        c.eq(WSAEnumNetworkEvents(b, event, &mut got).into(), 0)?;
         c.eq(got.events.into(), FD_CONNECT.into())?;
         c.eq(got.errors[FD_CONNECT_BIT].into(), WSAETIMEDOUT.into())?;
-        c.eq(closesocket(s).into(), 0)?;
+        c.eq(closesocket(b).into(), 0)?;
         CloseHandle(event);
 
-        // A blocking connect: SOCKET_ERROR, WSAETIMEDOUT.
-        let s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        let helper = CreateThread(core::ptr::null(), 0, later, null_mut(), 0, null_mut());
-        c.eq(helper.is_null().into(), 0)?;
-        let to = SockaddrIn::new(SILENT[2], 9);
-        let r = connect(s, &to, ADDR_LEN);
-        let error = WSAGetLastError();
-        CONNECTED.store(true, Ordering::Release);
-        c.eq(r.into(), SOCKET_ERROR.into())?;
-        c.eq(error.into(), WSAETIMEDOUT.into())?;
-        c.eq(closesocket(s).into(), 0)?;
-        c.eq(WaitForSingleObject(helper, 30_000).into(), 0)?;
+        // The blocking connect: SOCKET_ERROR, WSAETIMEDOUT. Until it
+        // returns the clock moves past the give-up time every half second
+        // on gala (once it is under way, the next move ends it).
+        // Half seconds, as many as WAIT_MS has (counted, not read off the
+        // clock, which the moves make jump).
+        let mut ended = WaitForSingleObject(helper, 0);
+        let mut tries = WAIT_MS / 500;
+        while ended != 0 && tries > 0 {
+            advance(22);
+            ended = WaitForSingleObject(helper, 500);
+            tries -= 1;
+        }
+        c.eq(ended.into(), 0)?;
         CloseHandle(helper);
+        report(b"the blocking connect", TOOK_MS.load(Ordering::Acquire));
+        c.eq(RESULT.load(Ordering::Relaxed).into(), SOCKET_ERROR.into())?;
+        c.eq(ERROR.load(Ordering::Relaxed).into(), WSAETIMEDOUT.into())?;
     }
     Ok(())
 }

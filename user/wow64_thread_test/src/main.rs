@@ -20,7 +20,10 @@
 //!   wait once resumed.
 //! - The calling thread's own context: SegCs 0x23, on its stack.
 //! - Sixteen threads one after another (each runs, sees its argument and
-//!   a TEB32 of its own, and exits).
+//!   a TEB32 of its own, and exits); once one ended itself the stack it
+//!   was created with is gone (MEM_FREE, and freeing it fails with
+//!   STATUS_MEMORY_NOT_ALLOCATED), as a 64-bit thread's is on Windows
+//!   (threadchurn_test).
 //!
 //! Prints `wow64_thread_test: ok` and exits with 0, or exits with the
 //! number of the failing check (`(line 0x...) wow64_thread_test: check N
@@ -168,6 +171,9 @@ struct Started {
 }
 
 const STACK: usize = 0x1_0000;
+/// MEMORY_BASIC_INFORMATION.State of an address nothing holds.
+const MEM_FREE_STATE: u32 = 0x1_0000;
+const STATUS_MEMORY_NOT_ALLOCATED: u32 = 0xc000_00a0;
 
 fn create(entry: usize, param: usize, suspended: bool) -> Started {
     let (status, bottom, _) = allocate(0, STACK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -368,8 +374,11 @@ fn run(c: &mut Checks) -> Result<(), u32> {
         let (_, info, _) = basic(t.handle);
         c.eq(info[0] as u64, EXIT_A.into())?;
         c.eq(close(t.handle).into(), 0)?;
-        let (status, _, _) = free(t.bottom, 0, MEM_RELEASE);
+        let (status, mbi, _) = query(t.bottom);
         c.eq(status.into(), 0)?;
+        c.eq(mbi.state.into(), MEM_FREE_STATE.into())?;
+        let (status, _, _) = free(t.bottom, 0, MEM_RELEASE);
+        c.eq(status.into(), STATUS_MEMORY_NOT_ALLOCATED.into())?;
     }
     Ok(())
 }

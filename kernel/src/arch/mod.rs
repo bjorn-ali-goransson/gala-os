@@ -12,6 +12,10 @@
 //! `virtio`, and `dma` and `mmio`, which give the drivers outside `arch`
 //! device memory and registers without `unsafe` of their own).
 
+/// Program code read for the x86-64 interpreter's fetch: whole aligned
+/// words, so another thread's patch of an instruction is seen whole.
+#[cfg(any(test, all(guest_x64, host_std), emulates_x64))]
+pub mod code_fetch;
 pub mod dma;
 /// UEFI's runtime services (the firmware's variables), on the
 /// architectures booted by UEFI.

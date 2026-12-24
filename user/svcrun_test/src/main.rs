@@ -806,6 +806,27 @@ fn delete_if_there(scm: Handle, name: &W) {
         if h != 0 {
             let mut st = ServiceStatus::default();
             ControlService(h, SERVICE_CONTROL_STOP, &mut st);
+            // A stop is asynchronous, and a service deleted while it still
+            // runs stays marked for delete (CreateService of its name is
+            // then ERROR_SERVICE_MARKED_FOR_DELETE) until its process ends:
+            // wait for SERVICE_STOPPED first, within the stop's wait hint
+            // (10 s at most), and say so if it never came.
+            let mut waited = 0;
+            while QueryServiceStatus(h, &mut st) != 0
+                && st.state != SERVICE_STOPPED
+                && waited < 10_000
+            {
+                Sleep(50);
+                waited += 50;
+            }
+            if st.state != SERVICE_STOPPED {
+                Line::new()
+                    .s(NAME.as_bytes())
+                    .s(b": info a leftover service did not stop in 10 s; state ")
+                    .dec(u64::from(st.state))
+                    .s(b"\r\n")
+                    .print();
+            }
             DeleteService(h);
             CloseServiceHandle(h);
         }
