@@ -354,34 +354,6 @@ pub const PREBUILT: &[Prebuilt] = &[
         members: &["chromedriver_win32/chromedriver.exe"],
         excludes: &[],
     },
-    // busybox 1.35.0 for Linux, static (musl), as busybox.net publishes
-    // it (a single ELF file, not an archive: the file is the download;
-    // no published checksum, the SHA-256 pinned at the first fetch). The
-    // Linux personality's milestone 2 target (ROADMAP LX); it runs only
-    // inside gala.
-    // aarch64's: Alpine's static busybox (musl, static PIE; busybox.net
-    // has no aarch64 build), for the WSL distribution of the aarch64
-    // images (make_wsl_rootfs). An apk: gzipped tar streams.
-    //
-    // STOPGAP, and the revision is the whole of it: Alpine's main
-    // repository serves only the package revision current for the
-    // release and deletes the ones before it, so r31 and then r32 became a 404 and
-    // every branch's boot shards failed at the fetch at once -- not a
-    // scenario failing, the download never completing. The comment here
-    // called it "the release's pinned package", which it is not: a
-    // release's packages keep being rebuilt under it. Alpine has no
-    // archive host to pin against either (`archive.alpinelinux.org`
-    // does not resolve), which is why the glibc pin below can name
-    // Ubuntu's pool and this one cannot. So this will rot again at the
-    // next rebuild, and the replacement is a source that does not move
-    // -- a build of our own, or a mirror we keep (ROADMAP LX).
-    Prebuilt {
-        name: "busybox-linux-aarch64",
-        url: "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r35.apk",
-        checksum: "dccb891593802ade9f50584c5f88f1e7f3899e34bb13b4c5d9c56ee37441b0f8",
-        members: &["bin/busybox.static"],
-        excludes: &[],
-    },
     // busybox-w32's corresponding source (GPL-2.0), published beside the
     // page bundle that ships user/bin/busybox.exe (`cargo xtask
     // wasm-page`): GitHub's archive of the commit user/busybox/build.sh
@@ -433,6 +405,16 @@ pub const PREBUILT: &[Prebuilt] = &[
         members: &["LICENSE.txt"],
         excludes: &[],
     },
+    // busybox 1.35.0 for Linux, static (musl), as busybox.net publishes
+    // it (a single ELF file, not an archive: the file is the download;
+    // no published checksum, the SHA-256 pinned at the first fetch). The
+    // Linux personality's milestone 2 target (ROADMAP LX); it runs only
+    // inside gala.
+    // aarch64's is not a download (busybox.net publishes no aarch64
+    // build): user/lx/busybox/build-aarch64.sh builds the same release,
+    // with this build's configuration as far as its `busybox --list`
+    // shows it, into the checked-in user/lx/bin/aarch64/busybox, which
+    // make_wsl_rootfs and GLIBC_ARM64 ship.
     Prebuilt {
         name: "busybox-linux",
         url: "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox",

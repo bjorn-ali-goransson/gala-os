@@ -23507,7 +23507,9 @@ dyn_test (glibc, dynamic:
 `lx_dyn`, `lx_dyn_pie`, with Ubuntu's glibc in the image), and clock_test, fork_test,
 proc_test, pty_test, signal_test, whose transcripts recorded on Linux
 fix `lx_abi`'s layouts and are the spec for what is still missing. The
-static busybox from busybox.net (a `PREBUILT`) runs our scripts in
+static busybox from busybox.net (a `PREBUILT`; on aarch64 the same
+release and configuration built by `user/lx/busybox/build-aarch64.sh`
+and checked in) runs our scripts in
 `user/lx/busybox/` (`lx_busybox`: the shell and coreutils-style applets,
 called by their own names through symbolic links to busybox;
 `lx_httpd`: httpd and wget over loopback).

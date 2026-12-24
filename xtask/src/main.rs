@@ -6022,11 +6022,15 @@ fn make_wsl_rootfs() -> Result {
     }
     // x86-64's in target/wsl, aarch64's (an ARM64 image ships it in its
     // place, under the same names) in target/wsl/aarch64.
+    // aarch64's busybox is built and checked in, not fetched
+    // (user/lx/busybox/build-aarch64.sh).
     for (busybox, dir) in [
         ("target/prebuilt/busybox-linux/busybox", "wsl"),
-        ("target/prebuilt/busybox-linux-aarch64/busybox.static", "wsl/aarch64"),
+        ("user/lx/bin/aarch64/busybox", "wsl/aarch64"),
     ] {
-        fetch_prebuilt(busybox)?;
+        if busybox.starts_with("target/prebuilt/") {
+            fetch_prebuilt(busybox)?;
+        }
         let data = fs::read(root().join(busybox)).map_err(|e| format!("reading {busybox}: {e}"))?;
         wsl_rootfs::make(&root(), dir, &data)?;
     }
@@ -20156,12 +20160,10 @@ const GLIBC_ARM64: &[(Module, Module)] = &[
         ("target/prebuilt/libffi/libffi.so.8", "lib/x86_64-linux-gnu"),
         ("target/prebuilt/libffi-arm64/libffi.so.8", "lib/aarch64-linux-gnu"),
     ),
-    // The scripts' busybox (the batch scenarios' checksums): Alpine's
-    // static aarch64 one, under busybox.net's x86_64 one's name.
-    (
-        ("target/prebuilt/busybox-linux/busybox", "lx"),
-        ("target/prebuilt/busybox-linux-aarch64/busybox.static@busybox", "lx"),
-    ),
+    // The scripts' busybox (the batch scenarios' checksums): the same
+    // release and configuration built for aarch64
+    // (user/lx/busybox/build-aarch64.sh), under the same name.
+    (("target/prebuilt/busybox-linux/busybox", "lx"), ("user/lx/bin/aarch64/busybox", "lx")),
 ];
 
 /// The boot modules (file, directory) scenario `name` ships besides the
@@ -24607,7 +24609,10 @@ const GIMP_SCREEN: ScreenCheck = ScreenCheck {
             pixels: &[PixelCheck::AnyIn(262, 185, 330, 450, 0xfac828)],
         },
         // Colors > Invert through "/", GIMP's action search: once its
-        // popup shows (screen6.png), "invert" and Enter.
+        // popup shows (screen6.png), "invert"; Enter only once the search
+        // has listed its results for the whole word (screen7.png), since
+        // GIMP fills the list after the keys arrive and an Enter before it
+        // runs nothing (or the first match of a shorter query).
         ScreenStep { after: "", input: &["sendkey slash"], pixels: &[] },
         ScreenStep {
             after: "desktop: shown window 'Search Actions'",
@@ -24616,19 +24621,21 @@ const GIMP_SCREEN: ScreenCheck = ScreenCheck {
         },
         ScreenStep {
             after: "",
-            input: &[
-                "sendkey i",
-                "sendkey n",
-                "sendkey v",
-                "sendkey e",
-                "sendkey r",
-                "sendkey t",
-                "sendkey ret",
+            input: &["sendkey i", "sendkey n", "sendkey v", "sendkey e", "sendkey r", "sendkey t"],
+            pixels: &[
+                // The first result's name, "Invert" (menu: Colors), in
+                // the list under the entry: none of the toolbox there
+                // before has its light grey.
+                PixelCheck::AnyIn(154, 190, 38, 13, 0xdcdcdc),
+                // The list's own background below its fourth row:
+                // "invert" matches four actions, and a shorter query's
+                // longer list would cover this.
+                PixelCheck::At(220, 450, 0x242424),
             ],
-            pixels: &[],
         },
+        ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
         // Inverted: the title marks the image changed, and the rectangle
-        // is its inverse, blue (5, 55, 215) (screen8.png).
+        // is its inverse, blue (5, 55, 215) (screen9.png).
         ScreenStep {
             after: "desktop: window titled '*[in]",
             input: &[],
