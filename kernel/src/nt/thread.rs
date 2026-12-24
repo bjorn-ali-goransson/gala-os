@@ -30,8 +30,9 @@ pub struct NtThread {
     /// A WOW64 thread's 32-bit TEB (its FS in 32-bit code); 0 otherwise.
     pub teb32: u64,
     /// The reservation of the user stack it was created with (INITIAL_TEB's
-    /// StackAllocationBase; a WOW64 thread's 32-bit one), freed with its
-    /// TEB when it ends itself (`release_user_memory`); 0: none.
+    /// StackAllocationBase, its TEB's DeallocationStack; a WOW64 thread's
+    /// 32-bit one), freed with its TEB when it ends itself, as Windows
+    /// does (`release_user_memory`); 0: none.
     user_stack: u64,
     pub process: KArc<Process>,
     /// Scheduler thread, once spawned.
@@ -53,9 +54,6 @@ pub struct NtThread {
     terminate_request: IrqMutex<Option<NtStatus>>,
     /// Another thread ended it (TerminateThread): its stack stays.
     ended_by_other: core::sync::atomic::AtomicBool,
-    /// Its creator gave it its stack (kernel32's CreateThread:
-    /// GALA_THREAD_FREE_STACK): freed when it ends itself.
-    owns_stack: core::sync::atomic::AtomicBool,
     /// What it starts with: its registers. Its x87/SSE state is always
     /// fresh (MXCSR 0x1f80, XMM 0): NtCreateThread ignores the CONTEXT's
     /// floating-point part, as Windows 11 does.
@@ -531,11 +529,6 @@ pub fn base_increment(base: i32) -> i32 {
 }
 
 impl NtThread {
-    /// Its stack goes with it when it ends itself (GALA_THREAD_FREE_STACK).
-    pub fn free_stack_on_exit(&self) {
-        self.owns_stack.store(true, Ordering::Relaxed);
-    }
-
     pub fn affinity(&self) -> u64 {
         self.affinity.load(core::sync::atomic::Ordering::Relaxed)
     }
@@ -967,7 +960,6 @@ fn create_inner(
         suspends: AtomicU32::new(0),
         terminate_request: IrqMutex::new(None),
         ended_by_other: core::sync::atomic::AtomicBool::new(false),
-        owns_stack: core::sync::atomic::AtomicBool::new(false),
         start: regs,
         win32_start,
         image_holds: IrqMutex::named("thread.image_holds", super::section::FaultHolds::new()),
@@ -1803,7 +1795,6 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         suspends: AtomicU32::new(0),
         terminate_request: IrqMutex::new(None),
         ended_by_other: core::sync::atomic::AtomicBool::new(false),
-        owns_stack: core::sync::atomic::AtomicBool::new(false),
         start: UserRegs::default(),
         win32_start: a.win32_start,
         image_holds: IrqMutex::named("thread.image_holds", super::section::FaultHolds::new()),
@@ -2446,10 +2437,11 @@ pub fn exit_current(status: NtStatus) -> ! {
         let process = t.process.clone();
         let (teb, teb32) = (t.teb, t.teb32);
         // Ended by another thread (TerminateThread): its stack stays, as
-        // TerminateThread's documentation says of Windows.
+        // TerminateThread's documentation says of Windows. Ended itself:
+        // its stack goes, however it was made (a raw NtCreateThread's
+        // too: threadchurn_test on Windows finds it freed).
         let by_other = t.ended_by_other.load(Ordering::Relaxed);
-        let owns = t.owns_stack.load(Ordering::Relaxed);
-        let user_stack = if by_other || !owns { 0 } else { t.user_stack };
+        let user_stack = if by_other { 0 } else { t.user_stack };
         let last = process.remove_thread(&object);
         // What the thread's user mode had (a process's last thread leaves
         // it to its address space's end).
@@ -2470,10 +2462,12 @@ pub fn exit_current(status: NtStatus) -> ! {
 /// Frees an ended thread's user-mode memory while its process goes on: its
 /// TEB, a WOW64 thread's 64-bit stack and TEB32, and the user stack it
 /// was created with (`user_stack`, 0 to keep it). Windows frees a
-/// thread's TEB when it ends, and its stack when it ends itself
-/// (CreateThread's documentation: "the thread's stack is freed when the
-/// thread terminates"); kept, each thread a program makes and ends would
-/// leave both behind (the Click-to-Run client makes thousands).
+/// thread's TEB when it ends, and its stack when it ends itself, whoever
+/// allocated it (CreateThread's documentation: "the thread's stack is
+/// freed when the thread terminates"; a raw NtCreateThread's stack is
+/// gone too once its thread ended itself: threadchurn_test); kept, each
+/// thread a program makes and ends would leave both behind (the
+/// Click-to-Run client makes thousands).
 fn release_user_memory(process: &Process, teb: u64, teb32: u64, user_stack: u64) {
     if teb32 != 0 {
         super::wow64::release_thread(process, teb, teb32);

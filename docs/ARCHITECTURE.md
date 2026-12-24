@@ -4324,24 +4324,29 @@ current process, -2 = current thread.
   again).
 - **What an ended thread leaves**: when a thread ends and its process
   goes on, the kernel frees its TEB (and a WOW64 thread's 64-bit stack
-  and TEB32), and, if the thread ended itself and its creator gave it its
-  stack, that stack: the reservation INITIAL_TEB.StackAllocationBase
-  named (a WOW64 thread's 32-bit one; `thread::release_user_memory`; a
-  failure is a `thread: ... cannot free an ended thread's ...` line).
-  kernel32's CreateThread gives it, as Windows frees a CreateThread
-  thread's stack when it ends ("the thread's stack is freed when the
-  thread terminates"): it creates the thread suspended, says so with
-  gala's own NtSetInformationThread class GALA_THREAD_FREE_STACK
-  (0x47610001, no data; wow64.dll passes it on), then resumes it. A raw
-  NtCreateThread's stack stays the caller's (`wow64_thread_test` frees
-  its own after the thread ends), and so does the stack of a thread
-  another one ended (TerminateThread: Windows keeps it too). A process's
-  last thread leaves all of it to the address space's end. Invariant:
-  making and ending CreateThread threads does not grow a process's
-  commit or reservations (`memload_test`: 2000 threads; kept, the
-  Click-to-Run client's thousands of short threads held 200 MiB of a
-  512 MiB machine). The scheduler's record of a dead thread stays (ids
-  are not reused) but its save area goes when its stack is reaped.
+  and TEB32), and, if the thread ended itself, the user stack it was
+  created with: the reservation INITIAL_TEB.StackAllocationBase named
+  (its TEB's DeallocationStack; a WOW64 thread's 32-bit one;
+  `thread::release_user_memory`; a failure is a `thread: ... cannot free
+  an ended thread's ...` line), whoever allocated it. Windows does so
+  for kernel32's CreateThread ("the thread's stack is freed when the
+  thread terminates") and for a raw NtCreateThread alike: once a thread
+  made with ntrt's `create_thread` ended itself with NtTerminateThread,
+  Windows 11 reports its stack's address free and fails a MEM_RELEASE
+  of it with STATUS_MEMORY_NOT_ALLOCATED (`threadchurn_test`;
+  `wow64_thread_test` checks the same of a 32-bit thread on gala, where
+  Windows refuses a WOW64 NtCreateThread). A caller of NtCreateThread
+  therefore never frees the stack of a thread that ended itself. The
+  stack of a thread another one ended stays (TerminateThread: "the
+  target thread's initial stack is not deallocated"), as does one whose
+  NtCreateThread failed after the thread was made (the caller frees
+  it). A process's last thread leaves all of it to the address space's
+  end. Invariant: making and ending threads does not grow a process's
+  commit or reservations (`memload_test`: 2000 CreateThread threads;
+  `threadchurn_test`: 1600 NtCreateThread ones; kept, the Click-to-Run
+  client's thousands of short threads held 200 MiB of a 512 MiB
+  machine). The scheduler's record of a dead thread stays (ids are not
+  reused) but its save area goes when its stack is reaped.
 - **NtCreateThread** takes DeallocationStack from
   INITIAL_TEB.StackAllocationBase and the CONTEXT's integer and control
   registers; its floating-point part (MxCsr, FltSave, the XSTATE area) is

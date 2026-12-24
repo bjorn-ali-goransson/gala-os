@@ -420,11 +420,8 @@ fn set_thread(a: &Args) -> Res<NtStatus> {
         }
         // KPRIORITY, ULONGs (ThreadIdealProcessor: the previous one is the
         // status, passed back as it is), PROCESSOR_NUMBER
-        // (ThreadIdealProcessorEx), ThreadHideFromDebugger and gala's
-        // GALA_THREAD_FREE_STACK (no data).
-        2 | 3 | 13 | 17 | 33 | 0x4761_0001 => {
-            pass(NT_SET_INFORMATION_THREAD, a, &[K::H, K::U, K::U, K::U])
-        }
+        // (ThreadIdealProcessorEx) and ThreadHideFromDebugger (no data).
+        2 | 3 | 13 | 17 | 33 => pass(NT_SET_INFORMATION_THREAD, a, &[K::H, K::U, K::U, K::U]),
         _ => no_class(b"wow64.dll!NtSetInformationThread(class)", class),
     }
 }
