@@ -744,6 +744,7 @@ mod kernel {
                 && f.subclass == SUBCLASS_NVM
                 && prog_if == PROG_IF_NVME
             {
+                pci::claim(f.address, "nvme");
                 found[n] = Some(*f);
                 n += 1;
             }

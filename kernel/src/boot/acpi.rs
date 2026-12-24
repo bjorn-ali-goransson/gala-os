@@ -513,6 +513,34 @@ pub fn read_mcfg(hhdm_offset: u64, rsdp_virt: u64) -> Option<Ecam> {
     read_table(hhdm_offset, rsdp_virt, b"MCFG").ok().flatten().and_then(parse_mcfg)
 }
 
+/// The header (its first SDT_HEADER_LEN bytes) of every table the root
+/// table lists, in its order, handed to `f`; then the root table's own
+/// signature (RSDT or XSDT) is returned. For the hardware report.
+pub fn read_headers(
+    hhdm_offset: u64,
+    rsdp_virt: u64,
+    mut f: impl FnMut(&[u8]),
+) -> Result<&'static [u8], AcpiError> {
+    if rsdp_virt == 0 {
+        return Err(AcpiError::NoRsdp);
+    }
+    let rsdp_phys = rsdp_virt.wrapping_sub(hhdm_offset);
+    // SAFETY (all `phys` calls): as in `read_table`; only headers are read
+    // past the root table.
+    let rsdp = unsafe { phys(hhdm_offset, rsdp_phys, 36) };
+    let (root_phys, xsdt) = parse_rsdp(rsdp)?;
+    let header = unsafe { phys(hhdm_offset, root_phys, SDT_HEADER_LEN) };
+    let len = table_len(header).ok_or(AcpiError::BadTable("root"))?;
+    let root = unsafe { phys(hhdm_offset, root_phys, len) };
+    for table in root_entries(root, xsdt)? {
+        if table == 0 {
+            continue;
+        }
+        f(unsafe { phys(hhdm_offset, table, SDT_HEADER_LEN) });
+    }
+    Ok(&header[..4])
+}
+
 /// The first table with signature `sig` the root table lists.
 fn read_table(
     hhdm_offset: u64,

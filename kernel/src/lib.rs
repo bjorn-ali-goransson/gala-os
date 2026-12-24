@@ -37,6 +37,7 @@ pub mod handover;
 #[cfg(feature = "hosted")]
 #[allow(unsafe_code)]
 pub mod hosted;
+pub mod hwreport;
 /// The browser's platform: the NT layer and its desktop in a web page
 /// (wasm32-unknown-unknown; docs/GALA_WEB.md).
 #[cfg(feature = "web")]
@@ -123,6 +124,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     };
     arch::bootphase::mark("boot_info");
     let cmdline = Cmdline::new(info.cmdline);
+    // `hwreport=<volume id>`: the hardware report (ARCHITECTURE "The
+    // hardware report"): the log kept from here, for the file.
+    let hwreport = cmdline.value("hwreport").and_then(|v| u32::from_str_radix(v, 16).ok());
+    if hwreport.is_some() {
+        hwreport::enable();
+        info!("gala-os kernel {} (the hardware report is on)", env!("CARGO_PKG_VERSION"));
+    }
     // Where the event stream goes, where the machine says (aarch64's file).
     arch::debugcon::configure(&cmdline);
     // `bootstack`: the boot stack's use measured (boot::stack).
@@ -153,6 +161,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     log_boot_info(&info);
     handover::report(&info);
     let summary = log_memory_map(&info);
+    #[cfg(all(metal, not(test)))]
+    if let Some(id) = hwreport {
+        hwreport::note_boot(&info, &summary, id);
+    }
     phase(&cmdline, "memory_map");
     // `noscreen`: serial only (boot tests read the serial log; drawing text
     // is slow under emulation).
@@ -182,6 +194,12 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         panic!("frame allocator: {e:?}");
     }
     phase(&cmdline, "frames");
+    if hwreport.is_some() && !hwreport::grow() {
+        warn!(
+            "hwreport: no room for the log on the heap; only its first {} KiB are kept",
+            hwreport::EARLY / 1024
+        );
+    }
     let (free, total) = mm::frame_stats();
     info!(
         "frames: {} free of {} tracked ({} MiB free)",
@@ -263,6 +281,13 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // Before the desktop (`nt::init`) starts the input thread, which
     // reads the USB keyboards and mice found here.
     usb::init();
+    // The hardware report: the stick looked for, the first write as soon
+    // as it is found (the drivers' findings so far).
+    #[cfg(all(metal, not(test)))]
+    if hwreport.is_some() {
+        hwreport::start();
+        hwreport::stage("the drivers started");
+    }
     // The sound device (virtio-sound), before programs can open its
     // streams.
     sound::init();
@@ -908,6 +933,10 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             e => panic!("handover: failed: {e:?}"),
         }
     }
+    #[cfg(all(metal, not(test)))]
+    if hwreport.is_some() {
+        finish_report();
+    }
     arch::bootphase::mark("boot_ok");
     kprintln!("{BOOT_OK_MARKER}");
     stop(QemuExitCode::Success)
@@ -1072,6 +1101,33 @@ fn phase(cmdline: &Cmdline, name: &str) {
             qemu::exit(QemuExitCode::Success);
         }
         arch::cpu::halt_forever();
+    }
+}
+
+/// The hardware report's last write of the boot's work, waited for, and
+/// where to find it said on the screen (which keeps the log a while
+/// before the desktop takes it: the person reads it there).
+#[cfg(all(metal, not(test)))]
+fn finish_report() {
+    hwreport::stage("the boot's work is done");
+    if hwreport::wait_written(120_000)
+        && let Some((n, size, port)) = hwreport::written()
+    {
+        info!(
+            "hwreport: the report is on the USB stick (port {port}): {}/{}{n}{} ({} KiB). It is written again while the log grows (every 30 s, 20 times at most); the machine can be switched off at any time.",
+            hwreport::DIR,
+            hwreport::PREFIX,
+            hwreport::SUFFIX,
+            size / 1024
+        );
+    } else {
+        warn!(
+            "hwreport: the report could not be written to the stick (the lines above say why); it is only on this screen"
+        );
+    }
+    if !QEMU_EXIT.load(Ordering::Relaxed) {
+        info!("hwreport: the desktop starts in 20 seconds");
+        sched::sleep_ms(20_000);
     }
 }
 

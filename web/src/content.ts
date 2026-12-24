@@ -130,7 +130,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "USB",
         path: "kernel/src/usb",
         status: "building",
-        what: "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM) and serial adapters (CDC-ACM and FTDI), plugged in and unplugged while gala runs. Hubs and USB storage come next.",
+        what: "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM), serial adapters (CDC-ACM and FTDI) and USB sticks (Bulk-Only mass storage, which the hardware report writes to), plugged in and unplugged while gala runs. Hubs, and USB sticks as disks, come next.",
       },
       {
         name: "Screen and input",
@@ -715,7 +715,7 @@ export const planned: Planned[] = [
   },
   {
     name: "Sound and USB",
-    what: "winmm's waveOut and DirectSound over WASAPI; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)",
+    what: "winmm's waveOut and DirectSound over WASAPI; USB hubs, and USB sticks as disks (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged; a stick is read and written for the hardware report)",
   },
   {
     name: "Beside Windows",

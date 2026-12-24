@@ -56,6 +56,7 @@ impl VirtioGpuPci {
         let mut found: Option<Function> = None;
         pci::for_each(|f| {
             if f.vendor == VENDOR_VIRTIO && f.device == DEVICE_GPU && found.is_none() {
+                pci::claim(f.address, "virtio-gpu");
                 found = Some(*f);
             }
         });

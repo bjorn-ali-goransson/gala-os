@@ -83,6 +83,7 @@ impl VirtioBlk {
                 && (f.device == DEVICE_BLK_MODERN
                     || (f.device == DEVICE_BLK_TRANSITIONAL && f.subsystem == SUBSYSTEM_BLK));
             if blk && n < N {
+                pci::claim(f.address, "virtio-blk");
                 found[n] = Some(*f);
                 n += 1;
             }

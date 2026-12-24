@@ -70,6 +70,7 @@ pub fn init() {
     let mut found: Option<Function> = None;
     pci::for_each(|f| {
         if is_console(f) && found.is_none() {
+            pci::claim(f.address, "virtio-console (the event stream)");
             found = Some(*f);
         }
     });

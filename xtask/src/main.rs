@@ -5926,6 +5926,19 @@ fn make_iso_unchecked(
     } else {
         cmdline.to_string()
     };
+    // `hwreport` on the command line: the hardware report's image, with a
+    // report partition of its own (`report_volume`) whose volume id the
+    // kernel is told (`hwreport=<id>`).
+    let report =
+        cmdline.split_whitespace().any(|w| w == "hwreport").then(|| report_volume_id(name));
+    let cmdline = match report {
+        Some(id) => cmdline
+            .split_whitespace()
+            .map(|w| if w == "hwreport" { format!("hwreport={id:08x}") } else { w.to_string() })
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => cmdline,
+    };
     let config = format!(
         "timeout: 0\nquiet: yes\n\n/gala-os\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: {cmdline}\n{modules}"
     );
@@ -5938,19 +5951,26 @@ fn make_iso_unchecked(
     let iso = out.join(format!("{name}.iso"));
     // The ISO is as large as its tree.
     check_disk_space(name, (tree_size(&iso_root) >> 20) + 64)?;
-    run_quiet(
-        Command::new("xorriso")
-            .args(["-as", "mkisofs", "-R", "-r", "-J", "-quiet"])
-            .args(["-b", "boot/limine/limine-bios-cd.bin", "-no-emul-boot", "-boot-load-size", "4"])
-            .args(["-boot-info-table"])
-            .args(["--efi-boot", "boot/limine/limine-uefi-cd.bin"])
-            .args(["-efi-boot-part", "--efi-boot-image", "--protective-msdos-label"])
-            .arg(&iso_root)
-            .arg("-o")
-            .arg(&iso),
-    )?;
+    let volume = match report {
+        Some(id) => Some(report_volume(&out.join(format!("{name}.report.img")), id)?),
+        None => None,
+    };
+    let mut xorriso = Command::new("xorriso");
+    xorriso
+        .args(["-as", "mkisofs", "-R", "-r", "-J", "-quiet"])
+        .args(["-b", "boot/limine/limine-bios-cd.bin", "-no-emul-boot", "-boot-load-size", "4"])
+        .args(["-boot-info-table"])
+        .args(["--efi-boot", "boot/limine/limine-uefi-cd.bin"])
+        .args(["-efi-boot-part", "--efi-boot-image", "--protective-msdos-label"]);
+    run_quiet(xorriso.arg(&iso_root).arg("-o").arg(&iso))?;
     // Hybrid image: bootable by BIOS (Limine's stages) and UEFI.
     run_quiet(Command::new(limine.join("limine")).arg("bios-install").arg(&iso))?;
+    // The report's partition after the ISO's own (`append_report_partition`).
+    if let Some(v) = &volume {
+        let appended = append_report_partition(&iso, v);
+        let _ = fs::remove_file(v);
+        appended?;
+    }
     // What a machine snapshot of it must match (snapshot.rs).
     let _ = fs::remove_file(snapshot::digests_path(&iso));
     let _ = fs::remove_dir_all(snapshot::modules_dir(&iso));
@@ -5964,6 +5984,243 @@ fn make_iso_unchecked(
         eprintln!("xtask: built {}", iso.display());
     }
     Ok(iso)
+}
+
+/// The hardware report's partition (ARCHITECTURE "The hardware report"):
+/// 40 MiB of FAT32, room for a few hundred reports.
+const REPORT_VOLUME_MIB: u64 = 40;
+/// Its label: the kernel looks for it (`hwreport::LABEL`).
+const REPORT_LABEL: &str = "GALA REPORT";
+/// What the person who finds the stick's partition reads first.
+const REPORT_README: &str = "This partition is where gala writes its hardware report.\r\n\r\n\
+Booted from this stick, gala writes GALA-REPORT\\report-<n>.txt here: what it found on the machine \
+(processor, firmware, memory, ACPI tables, PCI devices and their drivers, USB devices, disks, screen, \
+input) and the whole log of the boot. A new number each boot; within a boot the file is rewritten as \
+the boot goes on, so a boot that stops still leaves what it gathered.\r\n\r\n\
+Serial numbers and network (MAC) addresses are left out of the report. Nothing is written to any \
+other disk of the machine.\r\n\r\nhttps://gala-os.com\r\n";
+
+/// A volume id for report image `name`: random for each image built
+/// (`iso --report`), so the kernel writes only to the stick this image is
+/// on, not to one an earlier report image was written to; a scenario's
+/// is its name's (FNV-1a), so a run on its kept disk (XTASK_REUSE_DISK)
+/// finds the volume again and writes the next report beside the first.
+fn report_volume_id(name: &str) -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    if name.starts_with("test-") {
+        let h =
+            name.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+        return h.max(1);
+    }
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    (h.finish() as u32).max(1)
+}
+
+/// Makes the report partition's FAT32 volume (`mformat`: volume id `id`,
+/// REPORT_LABEL, one sector a cluster) with GALA-REPORT/README.txt.
+fn report_volume(path: &Path, id: u32) -> Result<PathBuf> {
+    let _ = fs::remove_file(path);
+    let sectors = (REPORT_VOLUME_MIB << 20) / 512;
+    fs::File::create(path)
+        .and_then(|f| f.set_len(REPORT_VOLUME_MIB << 20))
+        .map_err(|e| format!("{path:?}: {e}"))?;
+    run_quiet(
+        Command::new("mformat")
+            .args(["-F", "-c", "1", "-T", &sectors.to_string(), "-h", "64", "-s", "32"])
+            .args(["-v", REPORT_LABEL, "-N", &format!("{id:08x}"), "-i"])
+            .arg(path)
+            .arg("::"),
+    )
+    .map_err(|e| format!("{e} (mformat is in mtools)"))?;
+    run_quiet(Command::new("mmd").arg("-i").arg(path).arg("::/GALA-REPORT"))
+        .map_err(|e| format!("{e} (mmd is in mtools)"))?;
+    let readme = path.with_extension("README.txt");
+    fs::write(&readme, REPORT_README).map_err(|e| format!("{readme:?}: {e}"))?;
+    let copied = run_quiet(
+        Command::new("mcopy").arg("-i").arg(path).arg(&readme).arg("::/GALA-REPORT/README.txt"),
+    );
+    let _ = fs::remove_file(&readme);
+    copied.map_err(|e| format!("{e} (mcopy is in mtools)"))?;
+    Ok(path.to_path_buf())
+}
+
+/// Where the report partition starts in the image (MBR entry type 0x0c),
+/// and its sectors.
+fn report_partition(image: &Path) -> Result<(u64, u64)> {
+    let mbr = read_image_at(image, 0, 512)?;
+    (0..4)
+        .map(|k| &mbr[446 + k * 16..446 + (k + 1) * 16])
+        .find(|e| e[4] == 0x0c)
+        .map(|e| {
+            let at = |o: usize| {
+                u64::from(u32::from_le_bytes(e[o..o + 4].try_into().unwrap_or_default()))
+            };
+            (at(8), at(12))
+        })
+        .ok_or_else(|| format!("{}: no report partition (MBR type 0x0c)", image.display()))
+}
+
+/// Appends the report volume `volume` to the image, after Limine's
+/// `bios-install` (which turns the hybrid's GPT into an MBR of three
+/// entries, and refuses a GPT of more than four): at the next MiB past
+/// the ISO, as the MBR's fourth entry, type 0x0c (FAT32, LBA), which
+/// Windows, macOS and Linux mount from a stick. Its BPB is told where it
+/// starts (the hidden sectors, in the boot sector and its backup).
+fn append_report_partition(iso: &Path, volume: &Path) -> Result {
+    let mbr = read_image_at(iso, 0, 512)?;
+    if mbr[510..512] != [0x55, 0xaa] || mbr[446 + 4] == 0xee {
+        return Err(format!(
+            "{}: Limine left no MBR to add the report partition to (a GPT?)",
+            iso.display()
+        ));
+    }
+    let free = (0..4).find(|k| mbr[446 + k * 16 + 4] == 0).ok_or_else(|| {
+        format!("{}: the MBR has no free entry for the report partition", iso.display())
+    })?;
+    let len = fs::metadata(iso).map_err(|e| format!("{iso:?}: {e}"))?.len();
+    let start = len.div_ceil(1 << 20) * (1 << 20) / 512;
+    let fat = fs::read(volume).map_err(|e| format!("{volume:?}: {e}"))?;
+    let sectors = fat.len() as u64 / 512;
+    write_image_at(iso, start * 512, &fat)?;
+    let mut e = [0u8; 16];
+    // No CHS: LBA only (0xfe/0xff/0xff, as the specification's "too far").
+    e[1..4].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    e[4] = 0x0c;
+    e[5..8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    e[8..12].copy_from_slice(&(start as u32).to_le_bytes());
+    e[12..16].copy_from_slice(&(sectors as u32).to_le_bytes());
+    write_image_at(iso, 446 + free as u64 * 16, &e)?;
+    let backup = u64::from(u16::from_le_bytes([fat[50], fat[51]]));
+    write_image_at(iso, start * 512 + 28, &(start as u32).to_le_bytes())?;
+    if (1..32).contains(&backup) {
+        write_image_at(iso, (start + backup) * 512 + 28, &(start as u32).to_le_bytes())?;
+    }
+    Ok(())
+}
+
+/// The kernel command line of the report image (`iso --report`): the
+/// report, its log on the screen, and a program run (that gala runs one
+/// on the machine is itself a finding).
+const REPORT_CMDLINE: &str = "hwreport bootlog run=hello.exe";
+/// The hardware report scenarios' (HWREPORT_SCENARIOS).
+const HWREPORT_SCENARIO_CMDLINE: &str = "qemu_exit hwreport run=hello.exe";
+const HWREPORT_EXPECT: &[&str] = &[
+    "usb: mass storage on port ",
+    "hwreport: the report's volume is on the stick on port ",
+    "hwreport: GALA-REPORT/report-1.txt written (",
+    "stage: the drivers started",
+    "stage: the boot's work is done",
+    "hwreport: the report is on the USB stick",
+    "gala: boot ok",
+];
+/// The stick the report scenarios boot from: larger than the image, as a
+/// real one is (sparse: only the image and what is written take room).
+const HWREPORT_STICK: usize = 2 << 30;
+const HWREPORT_STICK_HOST_MIB: u64 = 1536;
+
+/// The report scenarios' stick: the scenario's image written to it, as
+/// `dd` writes one.
+fn hwreport_lay_out(disk: &Path, _aarch64: bool) -> Result {
+    let iso = disk.with_extension("").with_extension("iso");
+    let mut from = fs::File::open(&iso).map_err(|e| format!("{iso:?}: {e}"))?;
+    let mut to =
+        fs::OpenOptions::new().write(true).open(disk).map_err(|e| format!("{disk:?}: {e}"))?;
+    std::io::copy(&mut from, &mut to).map_err(|e| format!("copying {iso:?} to {disk:?}: {e}"))?;
+    Ok(())
+}
+
+/// The report the scenario's boot wrote, read back from the stick's
+/// report partition (mtools), its sections checked: the kernel's own
+/// FAT writing is checked by `fsck.fat` as well.
+fn hwreport_check(disk: &Path, _aarch64: bool) -> Result {
+    let (start, sectors) = report_partition(disk)?;
+    let work = disk.with_extension("report-check");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| format!("creating {work:?}: {e}"))?;
+    let volume = work.join("report.img");
+    fs::write(&volume, read_image_at(disk, start * 512, (sectors * 512) as usize)?)
+        .map_err(|e| format!("{volume:?}: {e}"))?;
+    let result = hwreport_check_volume(&volume);
+    if result.is_ok() {
+        let _ = fs::remove_dir_all(&work);
+    } else {
+        eprintln!("xtask: the stick's report volume is kept in {}", volume.display());
+    }
+    result
+}
+
+fn hwreport_check_volume(volume: &Path) -> Result {
+    let fsck = Command::new("fsck.fat")
+        .arg("-n")
+        .arg(volume)
+        .output()
+        .map_err(|e| format!("fsck.fat (in dosfstools): {e}"))?;
+    if !fsck.status.success() {
+        return Err(format!(
+            "fsck.fat -n finds the report volume damaged:\n{}",
+            String::from_utf8_lossy(&fsck.stdout)
+        ));
+    }
+    let out = Command::new("mtype")
+        .arg("-i")
+        .arg(volume)
+        .arg("::/GALA-REPORT/report-1.txt")
+        .output()
+        .map_err(|e| format!("mtype (in mtools): {e}"))?;
+    if !out.status.success() {
+        let dir = Command::new("mdir").arg("-i").arg(volume).arg("::/GALA-REPORT").output();
+        return Err(format!(
+            "the stick has no GALA-REPORT/report-1.txt; the directory holds:\n{}",
+            dir.map(|d| String::from_utf8_lossy(&d.stdout).into_owned()).unwrap_or_default()
+        ));
+    }
+    let report = String::from_utf8_lossy(&out.stdout);
+    hwreport_check_text(&report)
+}
+
+/// What a report from QEMU's q35 machine must say.
+fn hwreport_check_text(report: &str) -> Result {
+    let want: &[(&str, &str)] = &[
+        ("the header", "gala hardware report 1"),
+        ("the privacy note", "Serial numbers (of the machine, its boards, disks and sticks)"),
+        ("the firmware section", "[firmware]"),
+        ("SMBIOS's system strings", "  system: manufacturer \"QEMU\""),
+        ("SMBIOS's BIOS strings", "  BIOS: vendor \""),
+        ("the CPU section", "[cpu]"),
+        ("the CPU's features", " sse2=yes"),
+        ("the memory map", "[memory] the firmware's memory map"),
+        ("the ACPI tables", "  FACP revision "),
+        ("the PCI list", "[pci] every function"),
+        ("q35's host bridge", " 8086:29c0 06.00.00 rev "),
+        ("the xHCI controller and its driver", " 1b36:000d 0c.03.30 rev "),
+        ("the xHCI driver's claim", ", driver: xhci"),
+        ("the USB section", "[usb]"),
+        ("the stick", " interfaces 08.06.50: mass storage"),
+        ("the storage section", "[storage]"),
+        ("the display section", "[display]"),
+        ("the input section", "[input]"),
+        ("the ledger section", "[ledger]"),
+        ("the log", "[log] the boot's log, "),
+        ("the log's first lines", "(the hardware report is on)"),
+        ("the last stage", "stage: the boot's work is done"),
+        ("the end", "[end] write "),
+    ];
+    let missing: Vec<&str> =
+        want.iter().filter(|(_, text)| !report.contains(text)).map(|(what, _)| *what).collect();
+    if !missing.is_empty() {
+        let head: String = report.lines().take(80).collect::<Vec<_>>().join("\n");
+        return Err(format!("the report lacks {}; it begins:\n{head}", missing.join(", ")));
+    }
+    // The last stage's write has the log up to it: the program ran.
+    if !report.contains("Hello from user mode!") {
+        return Err("the report's log does not have hello.exe's output".into());
+    }
+    Ok(())
 }
 
 /// The module sets whose files make `linux_menu`'s Ubuntu stand-in: LD
@@ -7360,6 +7617,8 @@ fn named_only(name: &str) -> bool {
 
 /// Boot tests that boot through UEFI, so that path stays covered.
 const UEFI_SCENARIOS: &[&str] = &[
+    // The hardware report written to the stick booted by OVMF.
+    "hwreport_uefi",
     // The firmware's boot services memory, taken back (memstatus_test).
     "memstatus_uefi",
     "presenter_test",
@@ -12447,6 +12706,26 @@ const BASE_SCENARIOS: &[Scenario] = &[
             " pages read (",
             " KiB), 0 refused",
         ],
+    },
+    Scenario {
+        // The hardware report (ARCHITECTURE "The hardware report"): the
+        // report image (`iso --report`'s, with its report partition)
+        // boots from a USB stick on xHCI, as on a laptop, by OVMF; the
+        // kernel finds the stick through its own USB mass-storage driver
+        // and writes GALA-REPORT/report-1.txt into the stick's report
+        // partition, which xtask reads back (`hwreport_check`).
+        name: "hwreport_uefi",
+        cmdline: HWREPORT_SCENARIO_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: HWREPORT_EXPECT,
+    },
+    Scenario {
+        // The same stick booted by SeaBIOS (Limine's BIOS stages from the
+        // stick's MBR).
+        name: "hwreport_bios",
+        cmdline: HWREPORT_SCENARIO_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: HWREPORT_EXPECT,
     },
     Scenario {
         // IN step 3: a machine boots from its own disk, as an installed one
@@ -29239,6 +29518,9 @@ enum Controller {
     /// has the CD).
     Ahci,
     Nvme,
+    /// A USB stick (`usb-storage`) on its own xHCI controller: the
+    /// hardware report's stick (HWREPORT_SCENARIOS).
+    UsbStorage,
 }
 
 /// Scenarios whose disk is not on virtio-blk (the kernel's AHCI and NVMe
@@ -29249,6 +29531,8 @@ const DISK_CONTROLLERS: &[(&str, Controller)] = &[
     ("disk_test_nvme", Controller::Nvme),
     ("disk_reset_nvme", Controller::Nvme),
     ("persist_nvme", Controller::Nvme),
+    ("hwreport_uefi", Controller::UsbStorage),
+    ("hwreport_bios", Controller::UsbStorage),
 ];
 
 fn disk_controller(scenario: &str) -> Controller {
@@ -29288,6 +29572,12 @@ fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool,
         Controller::Nvme => {
             cmd.arg("-device").arg(format!("nvme,serial=gala{n},drive=d{n}{index}"))
         }
+        // A stick on a USB 3 port, as one plugged into a laptop's.
+        Controller::UsbStorage => cmd
+            .arg("-device")
+            .arg(format!("qemu-xhci,id=xhcis{n}"))
+            .arg("-device")
+            .arg(format!("usb-storage,drive=d{n},bus=xhcis{n}.0,removable=on{index}")),
     };
 }
 
@@ -29814,6 +30104,27 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // The scenario's image copied onto a stick larger than it (as `dd`
+        // writes it to one: `hwreport_lay_out`), read back by
+        // `hwreport_check` (FILE_DISKS).
+        name: "hwreport_uefi",
+        size: HWREPORT_STICK,
+        host_mib: Some(HWREPORT_STICK_HOST_MIB),
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "hwreport_bios",
+        size: HWREPORT_STICK,
+        host_mib: Some(HWREPORT_STICK_HOST_MIB),
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // Made by `boot_disk` from the scenario's image (setup is not used).
         name: "boot_from_disk",
         size: BOOT_DISK_SIZE,
@@ -30327,6 +30638,8 @@ fn partition_test_check(image: &[u8]) -> Result {
 /// CD image, `earlier-install_to_disk`).
 /// Their ARM64 twins too (`arm_install_to_disk`: `boots_from_disk`).
 const DISK_BOOT_SCENARIOS: &[&str] = &[
+    "hwreport_uefi",
+    "hwreport_bios",
     "boot_from_disk",
     "memory_floor",
     "boot_pages_tampered",
@@ -30577,6 +30890,8 @@ fn file_disk(name: &str) -> Option<(&'static FileDisk, bool)> {
     FILE_DISKS.iter().find(|(n, _, _)| *n == base).map(|d| (d, is_aarch64_scenario(name)))
 }
 const FILE_DISKS: &[FileDisk] = &[
+    ("hwreport_uefi", hwreport_lay_out, hwreport_check),
+    ("hwreport_bios", hwreport_lay_out, hwreport_check),
     ("install_free_space", free_space_setup, free_space_check),
     ("install_free_space_esp", free_space_esp_setup, free_space_esp_check),
 ];
@@ -35083,6 +35398,19 @@ mod release_tree_tests {
         );
         assert!(boots_from_disk("arm_install_free_space_esp"));
     }
+
+    /// The report scenarios' check names what a report lacks, and a
+    /// scenario's volume id is its name's.
+    #[test]
+    fn a_report_without_its_sections_is_refused() {
+        let e = hwreport_check_text("gala hardware report 1\n[cpu]\n").unwrap_err();
+        assert!(e.contains("the PCI list") && e.contains("SMBIOS's system strings"), "{e}");
+        assert!(!e.contains("the CPU section"), "{e}");
+        assert_eq!(report_volume_id("test-hwreport_uefi"), report_volume_id("test-hwreport_uefi"));
+        assert_ne!(report_volume_id("test-hwreport_uefi"), report_volume_id("test-hwreport_bios"));
+        assert!(boots_from_disk("hwreport_bios") && boots_from_disk("hwreport_uefi"));
+        assert_eq!(disk_controller("hwreport_uefi"), Controller::UsbStorage);
+    }
 }
 
 /// What `cargo xtask iso` runs without a command line: a few programs that
@@ -35130,10 +35458,13 @@ fn iso(release: bool, args: &[String]) -> Result {
     // --file PATH[=DIR]: a file of the host's, as C:\DIR\<its name> (DIR
     // gala by default).
     let mut files: Vec<(String, String)> = Vec::new();
+    let mut report = false;
     let mut it = args.iter().filter(|a| *a != "--release");
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--name" => name = Some(it.next().ok_or("--name needs a value")?.clone()),
+            // The hardware report image (README "First boot on hardware").
+            "--report" => report = true,
             "--scenario" => scenario = Some(it.next().ok_or("--scenario needs a name")?.clone()),
             // The image's machine: x86_64 (the default) or aarch64 (QEMU
             // `virt`: the aarch64 kernel, the ARM64 builds).
@@ -35150,6 +35481,16 @@ fn iso(release: bool, args: &[String]) -> Result {
             }
             _ => cmdline.push(arg.as_str()),
         }
+    }
+    if report && aarch64 {
+        return Err("--report: the report image is x86-64's for now (ROADMAP HW)".into());
+    }
+    if report && (scenario.is_some() || !cmdline.is_empty()) {
+        return Err("--report makes the report image, with its own command line".into());
+    }
+    if report {
+        cmdline.push(REPORT_CMDLINE);
+        name.get_or_insert_with(|| "report".to_string());
     }
     if cmdline.is_empty() && scenario.is_none() {
         cmdline.push(if aarch64 { DEMO_CMDLINE_AARCH64 } else { DEMO_CMDLINE });
@@ -35191,7 +35532,24 @@ fn iso(release: bool, args: &[String]) -> Result {
         );
         return Ok(());
     }
-    println!("xtask: QEMU: qemu-system-x86_64 -cpu max -m 1G -smp 2 -cdrom {}", path.display());
+    if report {
+        println!(
+            "xtask: the hardware report image: write it to a USB stick (erases it), boot the \
+             machine from it with Secure Boot off, and read GALA-REPORT/report-<n>.txt from the \
+             stick's \"GALA REPORT\" partition afterwards (README \"First boot on hardware\"); \
+             the command line's `hwreport` is this image's volume id in limine.conf"
+        );
+        // Booted as a CD it finds no stick to write to: as a stick it
+        // does (on a copy, so the image itself stays as built).
+        println!(
+            "xtask: QEMU, as a USB stick: cp {0} stick.img && qemu-system-x86_64 -cpu max -m 1G \
+             -smp 2 -device qemu-xhci,id=x -drive if=none,id=s,format=raw,file=stick.img \
+             -device usb-storage,drive=s,bus=x.0,removable=on,bootindex=0",
+            path.display()
+        );
+    } else {
+        println!("xtask: QEMU: qemu-system-x86_64 -cpu max -m 1G -smp 2 -cdrom {}", path.display());
+    }
     println!(
         "xtask: USB stick (erases it): sudo dd if={} of=/dev/sdX bs=4M conv=fsync",
         path.display()

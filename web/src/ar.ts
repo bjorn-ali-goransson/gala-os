@@ -502,8 +502,8 @@ export const ar: Record<string, string> = {
     "binder وبيئة تشغيل Android والرسوميات البرمجية، بدءًا بصور x86_64",
   "every system action described once, so AI clients can use it as a tool and the start menu can take requests in plain language":
     "كل إجراء في النظام موصوف مرة واحدة، فيستخدمه عملاء الذكاء الاصطناعي أداةً، وتتلقى قائمة ابدأ الطلبات بلغة عادية",
-  "winmm's waveOut and DirectSound over WASAPI; USB storage and hubs (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged)":
-    "waveOut في winmm وDirectSound فوق WASAPI؛ وتخزين USB والموزّعات (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل)",
+  "winmm's waveOut and DirectSound over WASAPI; USB hubs, and USB sticks as disks (USB keyboards, mice and network adapters already work, and can be plugged in and unplugged; a stick is read and written for the hardware report)":
+    "waveOut في winmm وDirectSound فوق WASAPI؛ وموزّعات USB، وذواكر USB أقراصًا (لوحات مفاتيح USB وفئرانها ومحوّلات الشبكة تعمل بالفعل، ويمكن توصيلها وفصلها أثناء التشغيل؛ وتُقرأ الذاكرة ويُكتب إليها من أجل تقرير العتاد)",
   "a tool on Windows shrinks its C: drive, the installer puts gala in the space freed, and the boot menu offers both systems":
     "أداة على Windows تقلّص محرك C: فيها، ويضع المثبّت gala في المساحة المحرَّرة، وتعرض قائمة الإقلاع النظامين كليهما",
   "disk, USB, network and power drivers, so a laptop runs gala and takes every update by itself":
@@ -1012,8 +1012,8 @@ export const ar: Record<string, string> = {
     "واجهة Wi-Fi البرمجية في Windows ‏(wlanapi)، والأمر gala wifi، ولوحة الشبكة المنبثقة في شريط المهام. يجري المسح والاقتران ومصافحات WPA2 وWPA3 عبر إطارات 802.11 حقيقية مع نقاط وصول محاكاة، ويمكن أن يكون تغيير الشبكة تجربةً تعود من تلقاء نفسها إلى الشبكة السابقة إن لم تعمل الجديدة. ويأتي بعد ذلك مُشغّلٌ لبطاقة Wi-Fi حقيقية.",
   "USB":
     "USB",
-  "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM) and serial adapters (CDC-ACM and FTDI), plugged in and unplugged while gala runs. Hubs and USB storage come next.":
-    "مُشغّل xHCI الخاص بـ gala والأجهزة الموصولة به: لوحات المفاتيح والفئران والألواح وشاشات اللمس (HID)، ومحوّلات الإيثرنت (CDC-ECM وNCM) والمحوّلات التسلسلية (CDC-ACM وFTDI)، تُوصَل وتُفصل أثناء عمل gala. وتأتي بعدها الموزّعات وأجهزة التخزين عبر USB.",
+  "gala's own xHCI driver and the devices behind it: keyboards, mice, tablets and touch screens (HID), Ethernet adapters (CDC-ECM and NCM), serial adapters (CDC-ACM and FTDI) and USB sticks (Bulk-Only mass storage, which the hardware report writes to), plugged in and unplugged while gala runs. Hubs, and USB sticks as disks, come next.":
+    "مُشغّل xHCI الخاص بـ gala والأجهزة الموصولة به: لوحات المفاتيح والفئران والألواح وشاشات اللمس (HID)، ومحوّلات الإيثرنت (CDC-ECM وNCM)، والمحوّلات التسلسلية (CDC-ACM وFTDI)، وذواكر USB (التخزين الكبير بنقل Bulk-Only، ويكتب إليها تقرير العتاد)، تُوصَل وتُفصل أثناء عمل gala. وتأتي بعدها الموزّعات، وذواكر USB أقراصًا.",
   "Kiosk mode":
     "وضع الكشك",
   "gala kiosk shows one program full screen with no taskbar, holds back the system's key combinations, restarts the program when it ends and ends it when it stops responding: for kiosks, signage and robots.":

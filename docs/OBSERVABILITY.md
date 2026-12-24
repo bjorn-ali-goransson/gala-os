@@ -33,6 +33,7 @@ rather than free text.
 | Missing-features ledger | `kernel/src/nt/ledger.rs` | `ledger:` lines; `cargo xtask report`; `ledger_except=<text>[,<text>...]` for the gaps to leave out of the table, each dump saying how many records every text kept out (`?except` lines) |
 | `gala mcp`'s log | `user/gala/src/mcp.rs`, `user/gala/src/main.rs` | its standard error: a line per message (`request tools/call`), per command run (`ran gala ps: exit 0, N bytes out, N bytes err, N ms`), per refusal, and `input ended after N messages`; a test client prints it on a failure (`mcp_test`) |
 | Where typed text goes | `kernel/src/nt/desktop/mod.rs` (`note_typing`), `wasm/js/page.mjs` | the kernel's log: `desktop: typing goes to the start menu's search`, `... to window N '<title>'`, `... nowhere` (with the session) each time it moves (ARCHITECTURE "Where typed text goes"; scenarios `text_focus_test`, `cmd_prompt`, `wasm_cmd`); a record that could not tell the desktop: a `window: ... its text focus is not the desktop's` warning; the browser page's log: `web: page: the device's keyboard is up` / `is down`, and a character the device's keyboard typed that no key makes (dropped, once per character) |
+| Hardware report (a real machine's findings, on its boot stick) | `kernel/src/hwreport/`, `kernel/src/fs/fatwrite.rs`, `kernel/src/usb/storage.rs` | `GALA-REPORT/report-<n>.txt` in the report image's stick's `GALA REPORT` partition (`cargo xtask iso --report`; README "First boot on hardware"); `hwreport:` lines say where it went or why not |
 | Gap reports (one program's ledger, kept) | `kernel/src/nt/gapreport.rs`, `kernel/src/nt/redact.rs` | `gap report:` lines; `C:\gala\reports\<id>.json`; `gala gaps`; `no_gap_reports` turns it off |
 | Triage of a failed log | `xtask/src/triage.rs` | end of every failed log; `cargo xtask triage` |
 | Run history, health | `xtask/src/main.rs` (`record_history`) | `target/report/history.jsonl`, `xtask: health:` lines |
@@ -380,6 +381,33 @@ Lines that tools and agents rely on:
   card's)` with its warning when another card holds 10.0.2.15), or `net:
   the usb adapter on port P (device I) is not adopted: 8 cards are in
   use`, once. A card's DHCP lines name its interface.
+- A USB stick (ARCHITECTURE "USB", "Mass storage"): `usb: mass storage
+  on port N (V:P), interface I setting A, bulk in E/M out E/M, n LUN(s)`
+  at set-up; `usb: mass storage on port N (V:P): "<vendor> <product>"
+  revision R, B blocks of 512 bytes (M MiB)` once readied, or `... not
+  readied: <why>` (the SCSI sense key, ASC and ASCQ of a failed
+  command; `blocks of N bytes` for a size gala does not read); a
+  transfer that never completes: `usb: mass storage: a transfer of the
+  stick (id I) did not complete in 10000 ms; the stick is no longer
+  used`; a halt or reset the stick does not take: `usb: mass storage:
+  halt not cleared (...)`, `Bulk-Only reset not taken (...)`. A hub on
+  a root port: `usb: port N: a hub (V:P); gala drives no hubs, so the
+  devices behind it are not seen`.
+- The hardware report (ARCHITECTURE "The hardware report"): `hwreport:
+  looking for the USB stick with the report's volume <id>`; per stick
+  `hwreport: the report's volume is on the stick on port N ..., partition
+  at sector S (K sectors); <whether the bootloader booted from it>` or
+  `... has no report volume <id>; not written to`; `hwreport: the
+  report's volume: C clusters of B bytes, F free; n report(s) there,
+  this one is number m`; each write `hwreport: GALA-REPORT/report-<n>.txt
+  written (K KiB; stage: S) in T ms` or `... not written (<why>); tried
+  again at the next stage`; at the end `hwreport: the report is on the
+  USB stick (port N): ...` or `the report could not be written to the
+  stick (...); it is only on this screen`. No stick after 30 s: `hwreport:
+  no USB stick with the report's volume <id> after 30 s (...)`. The
+  report itself is the record a real machine's boot leaves: its log
+  through its last write, with serial numbers and MAC addresses left
+  out.
 - The serial ports (`kernel/src/nt/serial/`, ARCHITECTURE "Serial
   ports"): at boot `serial: \Device\Serial1 (COM2): a 16550 at I/O
   0x2f8, IRQ 3 (GSI 3, vector 0x43, edge; on while open); /dev/ttyS1

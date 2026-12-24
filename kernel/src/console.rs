@@ -462,6 +462,7 @@ pub fn print(args: fmt::Arguments) {
         }
         let _ = KernelOut { port: &mut port, held: &mut held }.write_fmt(args);
     }
+    crate::hwreport::capture_fmt(args);
     if let Some(screen) = SCREEN.lock().as_mut() {
         let _ = screen.write_fmt(args);
     }
@@ -487,6 +488,7 @@ pub fn write_bytes(pid: u64, bytes: &[u8]) {
             }
         }
     }
+    crate::hwreport::capture(bytes);
     if let Some(screen) = SCREEN.lock().as_mut() {
         for &b in bytes {
             screen.put_char(if b.is_ascii() { char::from(b) } else { '?' });

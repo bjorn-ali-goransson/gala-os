@@ -1074,7 +1074,14 @@ image, what the image must hold afterwards).
   and checked as a file by `FILE_DISKS` (scenario, lay out, check):
   `install_free_space` and `install_free_space_esp`, whose checks read
   the table back, compare the partitions' bytes, and run `fsck.fat -n`
-  and `mtype` (dosfstools, mtools) on an EFI system partition.
+  and `mtype` (dosfstools, mtools) on an EFI system partition; and the
+  hardware report's `hwreport_uefi` and `hwreport_bios`, whose disk is
+  a 2 GiB USB stick (`Controller::UsbStorage`: `usb-storage` on a
+  `qemu-xhci` of its own, the machine's only USB controller) with the
+  scenario's report image written to its start (`hwreport_lay_out`,
+  as `dd` writes one), booted with no CD, and whose check reads the
+  report partition back (`fsck.fat -n`, `mtype`) and looks for the
+  report's sections (`hwreport_check_text`).
 - A disk scenario boots by BIOS unless it is in `UEFI_SCENARIOS`, its
   disk boots included: `install_bios` installs under SeaBIOS and boots
   its disk by SeaBIOS (Limine's first stage in sector 0), where the
@@ -2471,6 +2478,28 @@ file=...,format=raw` under SeaBIOS and OVMF and as `usb-storage` behind
 To try a new program: `cargo xtask iso --file path/to/app.exe
 run=app.exe "args=..."` and boot it with QEMU (`-cpu max`), then follow
 the ledger and the program's own error messages.
+
+The hardware report image: `cargo xtask iso --report` writes
+`target/<profile>/gala-report.iso`, the hybrid ISO with a FAT32
+partition labelled `GALA REPORT` added after it and the command line
+`hwreport=<volume id> bootlog run=hello.exe` (ARCHITECTURE "The
+hardware report"). Booted from a stick it was written to, the kernel
+writes `GALA-REPORT/report-<n>.txt` into that partition; README "First
+boot on hardware" has the owner's steps. Each build gets a new volume
+id, so a stick written with an older report image is not written to by
+a newer kernel looking for its own. `--report` takes no command line,
+`--scenario` or `--arch aarch64`. Its scenarios are `hwreport_uefi` and
+`hwreport_bios` ("Disk tests"); to read a scenario's report yourself,
+run it with `XTASK_REUSE_DISK=1` (the stick is kept, and a second run
+writes `report-2.txt` beside the first, which the scenario's expected
+lines then refuse: delete the disk image after) and `mtype -i
+target/<profile>/test-hwreport_uefi.disk.img@@<start*512>
+::/GALA-REPORT/report-1.txt`, the start being the MBR's fourth entry's.
+Pitfall: the report partition cannot be xorriso's `-append_partition`:
+Limine's `bios-install` turns the hybrid's GPT into an MBR only when it
+has at most four entries, and refuses a larger one (`Installing to a
+GPT device, but no BIOS boot partition specified or detected`); xtask
+adds the partition to the MBR Limine leaves (`append_report_partition`).
 
 An image that installs itself with no questions (ROADMAP IN step 4,
 ARCHITECTURE "Installing gala onto a disk"): `cargo xtask iso --file
