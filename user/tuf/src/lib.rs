@@ -32,6 +32,9 @@ pub mod json;
 /// SHA-256, the kernel's own (its crate).
 pub use gala_sha256 as sha256;
 pub mod update;
+/// The signature crate, for writers of feeds (xtask, the tests of
+/// programs that read them).
+pub use ed25519_compact;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -335,6 +338,13 @@ pub struct Release {
     pub number: u64,
     /// The oldest release that may run after this one.
     pub floor: u64,
+    /// The id of the key the release's GALAMANI manifest is signed with
+    /// (`custom.release_key`, 16 hex digits; the first 8 bytes of the
+    /// SHA-256 of its public key, little-endian, as the manifest names
+    /// it). None in a feed from before the release key: what the kernels
+    /// of its releases trust is not recorded. `cargo xtask feed publish`
+    /// refuses a release signed by another key than its predecessor's.
+    pub key: Option<u64>,
 }
 
 /// Targets' `signed` part.
@@ -348,11 +358,20 @@ pub fn targets(version: u64, expires: i64, release: Release, files: &[(&str, Tar
         "targets",
         version,
         expires,
-        [
-            ("targets", Value::Object(m)),
-            ("custom", obj([("release", int(release.number)), ("floor", int(release.floor))])),
-        ],
+        [("targets", Value::Object(m)), ("custom", custom(&release))],
     )
+}
+
+/// Targets' `custom` field: the release number and floor, and the
+/// release key's id when known.
+fn custom(release: &Release) -> Value {
+    let mut m = BTreeMap::new();
+    m.insert("release".to_string(), int(release.number));
+    m.insert("floor".to_string(), int(release.floor));
+    if let Some(key) = release.key {
+        m.insert("release_key".to_string(), Value::Str(format!("{key:016x}")));
+    }
+    Value::Object(m)
 }
 
 /// Metadata as published: `signed` and each key's signature over its
@@ -754,8 +773,17 @@ impl Client {
             });
         }
         let custom = d.field(&env.signed, "custom")?;
+        let key = match custom.get("release_key") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .filter(|s| s.len() == 16)
+                    .and_then(|s| u64::from_str_radix(s, 16).ok())
+                    .ok_or_else(|| d.err("\"release_key\" is not 16 hex digits"))?,
+            ),
+        };
         let release =
-            Release { number: d.uint(&custom, "release")?, floor: d.uint(&custom, "floor")? };
+            Release { number: d.uint(&custom, "release")?, floor: d.uint(&custom, "floor")?, key };
         if release.floor > release.number {
             return Err(d.err(format!(
                 "rollback floor {} above release {}",

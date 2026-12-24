@@ -273,6 +273,10 @@ pub const GALA_REQUEST_HANDOVER: u32 = 0x7f5a;
 /// gala's test-only report of the last kernel handover's pause (how long
 /// the programs were stopped), also in user/ntrt.
 pub const GALA_HANDOVER_PAUSE: u32 = 0x7f5b;
+/// gala's updater (ROADMAP R8 and R9; nt::update_calls): a staged
+/// release's manifest and kernel checked and held, its handover started,
+/// the rollback floor kept once it passed its self-check.
+pub const GALA_UPDATE: u32 = 0x7f5e;
 /// gala's own: ntdll reports the exception no handler took (its record
 /// and context), or none when the top-level filter continued execution
 /// (nt::crashreport).
@@ -538,6 +542,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_DESKTOP_ACTION, "GalaDesktopAction", 5, gala_desktop_action),
     (GALA_REQUEST_HANDOVER, "GalaRequestHandover", 0, gala_request_handover),
     (GALA_HANDOVER_PAUSE, "GalaHandoverPause", 1, gala_handover_pause),
+    (GALA_UPDATE, "GalaUpdate", 5, update_calls::gala_update),
     (GALA_UNHANDLED_EXCEPTION, "GalaUnhandledException", 3, gala_unhandled_exception),
     (GALA_HANDLED_EXCEPTION, "GalaHandledException", 4, gala_handled_exception),
     (GALA_USER_OBJECT_OPEN, "GalaUserObjectOpen", 6, winsta_calls::gala_user_object_open),
@@ -5012,6 +5017,25 @@ pub fn allow_handover_requests() -> Result<ObjectRef, NtStatus> {
     .map_err(|_| NtStatus::NO_MEMORY)?;
     *HANDOVER_REQUEST.lock() = Some(event.clone());
     Ok(event)
+}
+
+/// Whether this boot takes handover requests (`handover=`; GalaUpdate's
+/// status).
+fn handover_offered() -> bool {
+    HANDOVER_REQUEST.lock().is_some()
+}
+
+/// Asks for a kernel handover as GalaRequestHandover does: false where
+/// this boot takes none.
+fn request_handover() -> bool {
+    let event = HANDOVER_REQUEST.lock().clone();
+    match event {
+        Some(event) => {
+            wait::set_signal(&event, 1);
+            true
+        }
+        None => false,
+    }
 }
 
 /// The system calls a kernel handover can carry a thread blocked in: while
@@ -9842,6 +9866,9 @@ mod winsta_calls;
 mod conattach_calls;
 #[path = "session_calls.rs"]
 mod session_calls;
+
+#[path = "update_calls.rs"]
+mod update_calls;
 
 #[path = "sound_calls.rs"]
 mod sound_calls;

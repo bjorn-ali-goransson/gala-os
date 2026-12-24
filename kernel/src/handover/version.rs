@@ -132,7 +132,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   a reader that skips it asks for an address from scratch, as before).
 /// - BOOT_VOLUME 1: the partition the boot files came from (optional: a
 ///   reader that skips it serves no boot table's files, as before).
-pub const KINDS: [Kind; 39] = [
+/// - RELEASE 1: the staged release's signed manifest (optional: a reader
+///   that skips it runs as the boot's release).
+pub const KINDS: [Kind; 40] = [
     kind(tag::MEMORY_MAP, "MEMORY_MAP", 1, 0, false),
     kind(tag::PLATFORM, "PLATFORM", 1, 0, false),
     kind(tag::FRAMEBUFFER, "FRAMEBUFFER", 1, 0, false),
@@ -178,6 +180,8 @@ pub const KINDS: [Kind; 39] = [
     kind(tag::LEASE, "LEASE", 1, 0, false),
     // The boot volume (optional, as above).
     kind(tag::BOOT_VOLUME, "BOOT_VOLUME", 1, 0, false),
+    // The release an update handed over for (optional, as above).
+    kind(tag::RELEASE, "RELEASE", 1, 0, false),
 ];
 
 /// This build's facts about section `tag` (None: it does not know it).

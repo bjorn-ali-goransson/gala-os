@@ -1951,6 +1951,22 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("linux_menu", "user32.dll", "Windows/System32"),
     ("linux_menu", "gdi32.dll", "Windows/System32"),
     ("linux_menu", "msvcrt.dll", "Windows/System32"),
+    // The updater's scenarios (UPDATE_SCENARIOS): gala.exe fetches the
+    // feeds over winhttp (which it loads), the trusted root shipped.
+    ("update", "ntdll.dll", "Windows/System32"),
+    ("update", "kernel32.dll", "Windows/System32"),
+    ("update", "advapi32.dll", "Windows/System32"),
+    ("update", "bcryptprimitives.dll", "Windows/System32"),
+    ("update", "msvcrt.dll", "Windows/System32"),
+    ("update", "winhttp.dll", "Windows/System32"),
+    ("update", "ws2_32.dll", "Windows/System32"),
+    ("update", "mswsock.dll", "Windows/System32"),
+    ("update", "secur32.dll", "Windows/System32"),
+    ("update", "schannel.dll", "Windows/System32"),
+    ("update", "crypt32.dll", "Windows/System32"),
+    ("update", "bcrypt.dll", "Windows/System32"),
+    ("update", "ncrypt.dll", "Windows/System32"),
+    ("update", UPDATE_ROOT, "Windows/System32/gala"),
     ("linux_menu", "winhttp.dll", "Windows/System32"),
     ("linux_menu", "ws2_32.dll", "Windows/System32"),
     ("linux_menu", "mswsock.dll", "Windows/System32"),
@@ -4327,6 +4343,7 @@ const USER_PROGRAMS: &[&str] = &[
     "cmd_test",
     "gala",
     "gala_cli_test",
+    "update_test",
     "mcp_test",
     "gaps_test",
     "start_menu_test",
@@ -5785,6 +5802,11 @@ fn make_iso_unchecked(
         // The WSL scenarios' rootfs tarballs, made from busybox.
         if file.starts_with("target/wsl/") {
             make_wsl_rootfs()?;
+        }
+        // The update scenarios' feeds and the root the image ships
+        // (UPDATE_SCENARIOS), offering this image's kernel as release 4.
+        if *file == UPDATE_ROOT {
+            make_update_feeds(name, &boot.join("kernel"))?;
         }
         // The release an installer copies (IN step 4), of the image's
         // architecture.
@@ -15286,7 +15308,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 39 section kinds; with programs)",
+             extended state 0xe7, 40 section kinds; with programs)",
             "handover: carrying 1 process(es), 10 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -15337,14 +15359,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 38 section kinds; with programs)",
+             extended state 0xe7, 39 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 38 section kinds)",
+             extended state 0xe7, 39 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -15424,6 +15446,131 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "manifest: release 1 verified",
             "rollback: refused: release 1 is below the rollback floor 2",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // the feed's timestamp has expired (a frozen feed): refused before anything is fetched past it. Refused with the reason, nothing staged or changed.
+        name: "update_refused_expired",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=expired",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "timestamp: expired at",
+            "update_test: expired: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // the feed signed by keys its trusted root does not list. Refused with the reason, nothing staged or changed.
+        name: "update_refused_keys",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=keys",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "timestamp: 0 valid signatures of the 1 its keys must give",
+            "update_test: keys: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // the release's kernel changed after the feed signed it: not kept. Refused with the reason, nothing staged or changed.
+        name: "update_refused_tampered",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=tampered",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            ": refused: boot/kernel: SHA-256 ",
+            "update_test: tampered: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // a feed whose newer timestamp lists an older targets than the store trusts. Refused with the reason, nothing staged or changed.
+        name: "update_refused_rollback",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=rollback",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "targets 3 taken",
+            "targets: version 1 below the trusted 3: a rollback",
+            "update_test: rollback: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // a sound feed whose release manifest is signed by another key than the release key. Refused with the reason, nothing staged or changed.
+        name: "update_refused_otherkey",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=otherkey",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: the release pid ",
+            "is refused: ",
+            "nothing is staged",
+            "update_test: otherkey: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // a sound feed calling release 4 a manifest of release 2, below the floor. Refused with the reason, nothing staged or changed.
+        name: "update_refused_floor",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=floor",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: the release pid ",
+            "is refused: ",
+            "below the rollback floor",
+            "nothing is staged",
+            "update_test: floor: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // The updater end to end (ROADMAP R8 and R9): `gala system update
+        // apply` fetches and checks release 4, the kernel stages it, the
+        // handover runs its kernel with gala.exe carried across, the
+        // updater checks it against the feed again and commits it (the
+        // disk's highest release); update_test then sees release 4 run.
+        // The release's kernel is this image's own build (the feeds'),
+        // numbered release 4 by its manifest.
+        name: "update_handover",
+        cmdline: "qemu_exit persist handover=1 as=admin run=gala.exe,update_test.exe \
+                  args=system%20update%20apply%20--feed%20http://10.0.2.100/good/,after",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "asked for the handover to release 4",
+            "handover: generation 1 (from generation 0)",
+            "manifest: release 4 verified (handed over to by an update",
+            "handover: resumed process gala.exe",
+            "update: release 4 checked by pid ",
+            "highest release seen 4 (was ",
+            "update_test: after: release 4 runs and is committed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // The updater takes the sound feed's release 4: fetched, checked,
+        // staged by the kernel (its manifest checked with the release
+        // key); with no `handover=` it stays staged.
+        name: "update_staged",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=staged",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "boot/kernel: ",
+            "update: release 4 staged by pid ",
+            "update: release 4 stays staged: this boot takes no handover requests",
+            "update_test: staged: release 4 is staged and waits for a handover",
+            "update_test: ok",
         ],
     },
     Scenario {
@@ -20084,6 +20231,14 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("update_refused_expired", "update"),
+    ("update_refused_keys", "update"),
+    ("update_refused_tampered", "update"),
+    ("update_refused_rollback", "update"),
+    ("update_refused_otherkey", "update"),
+    ("update_refused_floor", "update"),
+    ("update_staged", "update"),
+    ("update_handover", "update"),
     ("procsec_lx", "procsec_test"),
     ("procsec_lx", "procsec_lx"),
     ("imagetrim_always", "imagetrim_test"),
@@ -29391,7 +29546,62 @@ fn add_dhcp_card(cmd: &mut Command, scenario: &str) {
 
 /// Scenarios whose guest fetches `http://10.0.2.100/` from the host
 /// (`add_host_page_net`).
-const HOST_PAGE_SCENARIOS: &[&str] = &["hostnet", "chromium_host", "chromium_wpt", "linux_menu"];
+const HOST_PAGE_SCENARIOS: &[&str] = &[
+    "hostnet",
+    "chromium_host",
+    "chromium_wpt",
+    "linux_menu",
+    "update_refused_expired",
+    "update_refused_keys",
+    "update_refused_tampered",
+    "update_refused_rollback",
+    "update_refused_otherkey",
+    "update_refused_floor",
+    "update_staged",
+    "update_handover",
+];
+
+/// The scenarios of gala's updater (user/update_test, ROADMAP R8): their
+/// image ships UPDATE_ROOT as the updater's trusted root, and serve-page
+/// serves their feeds (`feed::update_feeds`, made with the image) at
+/// `http://10.0.2.100/<feed>/`.
+const UPDATE_SCENARIOS: &[&str] = &[
+    "update_refused_expired",
+    "update_refused_keys",
+    "update_refused_tampered",
+    "update_refused_rollback",
+    "update_refused_otherkey",
+    "update_refused_floor",
+    "update_staged",
+    "update_handover",
+];
+
+/// The root the update scenarios' images ship (their feeds' first root;
+/// every scenario's feeds have the same keys).
+const UPDATE_ROOT: &str = "target/update/update-root.json";
+
+/// Where scenario `name`'s update feeds are.
+fn update_feed_dir(name: &str) -> PathBuf {
+    root().join("target/update").join(name)
+}
+
+/// Makes scenario `name`'s update feeds (`feed::update_feeds`) around
+/// `kernel`, now (their timestamps last a day), and the root its image
+/// ships, written whole before it replaces the last one (another
+/// scenario's image may be reading it; its keys are the same).
+fn make_update_feeds(name: &str, kernel: &Path) -> Result {
+    let scenario = name.strip_prefix("test-").unwrap_or(name);
+    let out = update_feed_dir(scenario);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    feed::update_feeds(&out, kernel, now)?;
+    let shipped = root().join(UPDATE_ROOT);
+    let tmp = shipped.with_extension(format!("{}.{scenario}.tmp", std::process::id()));
+    fs::copy(out.join("update-root.json"), &tmp).map_err(|e| format!("{tmp:?}: {e}"))?;
+    fs::rename(&tmp, &shipped).map_err(|e| format!("{shipped:?}: {e}"))
+}
 
 /// The page `serve-page` serves (user/hostnet_test checks it byte for
 /// byte).
@@ -29429,6 +29639,13 @@ fn host_page_fwd(cmd: &mut Command, log: &Path) -> Result<String> {
     // linux_menu: the suggested distributions' stand-ins, by file name,
     // held part-way until the screen check has seen the progress
     // (HELD_DOWNLOADS).
+    // The update scenarios: their feeds, by path.
+    let log_name = log.to_string_lossy();
+    if let Some(name) =
+        UPDATE_SCENARIOS.iter().filter(|n| log_name.contains(*n)).max_by_key(|n| n.len())
+    {
+        cmd.env("XTASK_SERVE_FEED", update_feed_dir(name).join("feeds"));
+    }
     if log.to_string_lossy().contains("linux_menu") {
         cmd.env("XTASK_SERVE_DIR", linux_menu_rootfs()?);
         let release = log.with_extension("release");
@@ -29461,6 +29678,34 @@ fn serve_page() -> Result {
         && let Ok(mut log) = fs::OpenOptions::new().append(true).create(true).open(path)
     {
         let _ = writeln!(log, "xtask: serve-page: {first:?}");
+    }
+    // XTASK_SERVE_FEED: the update scenarios' feeds, a file by its path
+    // under the directory (`/<feed>/<path>`), 404 for one not there.
+    if let Some(dir) = env::var_os("XTASK_SERVE_FEED") {
+        let target = first.split(' ').nth(1).unwrap_or("");
+        let path = target.split('?').next().unwrap_or("").trim_start_matches('/');
+        let ok = !path.is_empty()
+            && path.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && !c.contains('\\'));
+        let file = ok.then(|| Path::new(&dir).join(path)).filter(|p| p.is_file());
+        let mut out = std::io::stdout().lock();
+        let (status, data) = match &file {
+            Some(p) => ("200 OK", fs::read(p).map_err(|e| format!("reading {p:?}: {e}"))?),
+            None => ("404 Not Found", Vec::new()),
+        };
+        if let Ok(path) = env::var("XTASK_SERVE_PAGE_LOG")
+            && let Ok(mut log) = fs::OpenOptions::new().append(true).create(true).open(path)
+        {
+            let _ = writeln!(log, "xtask: serve-page: {status}, {} bytes", data.len());
+        }
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        );
+        return out
+            .write_all(head.as_bytes())
+            .and_then(|()| out.write_all(&data))
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string());
     }
     // A file of XTASK_SERVE_DIR named by the request's last component
     // (linux_menu's rootfs tarballs), else the page.
@@ -29762,6 +30007,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
     DiskScenario {
         // R9 (a): the volume handed over between kernels.
         name: "handover_disk",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // The updater's handover and commit (user/update_test).
+        name: "update_handover",
         size: 32 << 20,
         host_mib: None,
         setup: |_| {},
@@ -35126,9 +35381,11 @@ fn system_modules() -> Vec<(&'static str, &'static str)> {
 
 /// `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]`.
 fn release_tree_cli(release: bool, args: &[String]) -> Result {
-    let usage = "usage: cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]";
+    let usage = "usage: cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release] \
+                 [--feed <feed dir> --feed-url <URL>]";
     let mut dir = None;
     let mut aarch64 = false;
+    let (mut feed, mut url) = (None, None);
     let mut it = args.iter().filter(|a| *a != "--release");
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -35137,22 +35394,49 @@ fn release_tree_cli(release: bool, args: &[String]) -> Result {
                 Some("aarch64") => aarch64 = true,
                 other => return Err(format!("--arch: x86_64 or aarch64, not {other:?}")),
             },
+            "--feed" => feed = Some(Path::new(it.next().ok_or(usage)?)),
+            "--feed-url" => url = Some(it.next().ok_or(usage)?.as_str()),
             a if a.starts_with("--") || dir.is_some() => return Err(usage.into()),
             a => dir = Some(a),
         }
     }
-    release_tree(release, aarch64, Path::new(dir.ok_or(usage)?))
+    let feed = match (feed, url) {
+        (Some(f), Some(u)) => Some((f, u)),
+        (None, None) => None,
+        _ => return Err(format!("--feed and --feed-url go together ({usage})")),
+    };
+    release_tree(release, aarch64, Path::new(dir.ok_or(usage)?), feed)
 }
 
-/// `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]`:
+/// What a release tree ships for the updater (`gala system update`,
+/// ARCHITECTURE "The updater"), written by `release_tree --feed`: the
+/// feed's latest root (the updater's first trust) and the feed's URL.
+const RELEASE_UPDATE_ROOT: &str = "target/update-release/update-root.json";
+const RELEASE_UPDATE_FEED: &str = "target/update-release/update-feed.txt";
+
+/// The release a tree made against `feed` is (its latest release + 1, or
+/// 1 for an empty feed) and its rollback floor: the release itself, so a
+/// machine that has run it refuses every older one.
+fn next_release(feed: &Path) -> Result<trust::Signing> {
+    let latest = feed::latest_release(feed)?;
+    let number = latest.map_or(1, |r| r.number + 1);
+    Ok(trust::Signing { release: number, floor: number, ..trust::DEFAULT })
+}
+
+/// `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]
+/// [--feed <feed dir> --feed-url <URL>]`:
 /// the files of a release (what the update feed publishes, ARCHITECTURE
 /// "The update feed"): the image tree `make_iso` stages, with the kernel,
 /// system_modules, Limine, the sealed config and the signed manifest, and
 /// no test programs, test DLLs or scenario modules. The kernel command
 /// line is `release_cmdline`'s (the address from DHCP). aarch64's has the
 /// aarch64 kernel, the DLLs' ARM64 builds and `EFI/BOOT/BOOTAA64.EFI`.
-/// `dir` must not exist or be empty.
-fn release_tree(release: bool, aarch64: bool, dir: &Path) -> Result {
+/// `dir` must not exist or be empty. With `--feed` (the feed's metadata,
+/// pulled) the release is the feed's next (`next_release`), its manifest
+/// signed with the release key (`trust::release_key`), and it ships the
+/// feed's latest root and `--feed-url` for the updater; without, it is
+/// release 1 and ships no updater configuration.
+fn release_tree(release: bool, aarch64: bool, dir: &Path, feed: Option<(&Path, &str)>) -> Result {
     if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{}: not empty (release-tree writes a new tree)", dir.display()));
     }
@@ -35177,13 +35461,35 @@ fn release_tree(release: bool, aarch64: bool, dir: &Path) -> Result {
         }
         run_cmd(&mut cmd)?;
     }
-    let modules = system_modules();
+    let mut modules = system_modules();
+    let mut signing = trust::DEFAULT;
+    if let Some((feed, url)) = feed {
+        signing = next_release(feed)?;
+        let root_file = feed::latest_root(feed)?
+            .ok_or_else(|| format!("{}: an empty feed has no root to ship", feed.display()))?;
+        let out = root().join(RELEASE_UPDATE_ROOT);
+        if let Some(d) = out.parent() {
+            fs::create_dir_all(d).map_err(|e| format!("creating {d:?}: {e}"))?;
+        }
+        fs::write(&out, &root_file).map_err(|e| format!("writing {out:?}: {e}"))?;
+        let url_file = root().join(RELEASE_UPDATE_FEED);
+        fs::write(&url_file, format!("{url}\n")).map_err(|e| format!("{url_file:?}: {e}"))?;
+        modules.push((RELEASE_UPDATE_ROOT, "Windows/System32/gala"));
+        modules.push((RELEASE_UPDATE_FEED, "Windows/System32/gala"));
+        eprintln!(
+            "xtask: release tree: release {} (floor {}), the next of {}; it ships the feed's \
+             latest root and {url} for the updater",
+            signing.release,
+            signing.floor,
+            feed.display()
+        );
+    }
     make_iso_unchecked(
         release,
         release_image_name(aarch64),
         release_cmdline(aarch64),
         &modules,
-        &trust::DEFAULT,
+        &signing,
         Output::ReleaseTree(dir),
     )?;
     let files = tree_size(dir);

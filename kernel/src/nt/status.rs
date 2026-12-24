@@ -167,6 +167,11 @@ impl NtStatus {
     pub const INVALID_IMAGE_NOT_MZ: NtStatus = NtStatus(0xc000_012f);
     /// The file is not the image it was (a kernel handover checks digests).
     pub const INVALID_IMAGE_HASH: NtStatus = NtStatus(0xc000_0428);
+    /// A signature does not verify, or is by another key (GalaUpdate's
+    /// refused manifest).
+    pub const INVALID_SIGNATURE: NtStatus = NtStatus(0xc000_a000);
+    /// A release below the rollback floor, or not newer (GalaUpdate).
+    pub const REVISION_MISMATCH: NtStatus = NtStatus(0xc000_0059);
     pub const INTERNAL_ERROR: NtStatus = NtStatus(0xc000_00e5);
     pub const INVALID_FILE_FOR_SECTION: NtStatus = NtStatus(0xc000_0020);
     pub const IMAGE_NOT_AT_BASE: NtStatus = NtStatus(0x4000_0003);

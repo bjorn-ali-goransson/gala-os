@@ -21,6 +21,7 @@ bench = false
 galapkg = { path = "../galapkg" }
 taskmgr = { path = "../taskmgr" }
 setup = { path = "../setup" }
+tuf = { path = "../tuf" }
 
 [target.'cfg(windows)'.dependencies]
 # The bin's allocator (the host tests have std's).

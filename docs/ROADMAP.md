@@ -288,7 +288,7 @@ has a section under "Open items".
 | R5 | Deterministic simulation in gala-um | done | `cargo xtask sim-test`; one refinement open |
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
-| R8 | Chain of trust for updates | in progress | steps 2-6 built; Secure Boot next |
+| R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); a periodic run and Secure Boot next |
 | R9 | Live update, kernel included | in progress | handover milestones (a)-(e) done |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
@@ -8686,12 +8686,15 @@ Done (steps 2-6; scenarios `boot_tampered`, `boot_config_edited`,
 `handover_unsigned_refused`, `rollback_refused`): Limine's per-file
 BLAKE2B hashes and enrolled config hash, an Ed25519-signed manifest
 (GALAMANI version 1) checked by the kernel and by a handover, a rollback
-floor in the superblock's sector. Next:
+floor in the superblock's sector. Done too: the release key
+(`GALA_RELEASE_KEY`, kept with the feed keys and made by the first
+publish whose feed records none; ARCHITECTURE "Chain of trust" step 7),
+and an update's floor raised only after the updater's self-check
+(ARCHITECTURE "The updater"). Next:
 1. Step 1: Secure Boot with OVMF test keys (ARCHITECTURE "Chain of
    trust" lists what it needs).
 2. Images from the system tree checked against the manifest.
-3. A release key separate from the test key; the rollback floor kept in
-   a TPM NV counter, and raised only after the new release's self-check.
+3. The rollback floor kept in a TPM NV counter.
 4. The update feed (the owner): releases published to object storage as
    static files in TUF's format, so any bucket, CDN or mirror serves
    them untrusted; one rolling channel, no LTS (the owner: none unless
@@ -8720,26 +8723,39 @@ floor in the superblock's sector. Next:
    price that whoever controls CI controls the trust chain; root's
    validity is short (90 days, re-signed monthly; targets 30 days,
    snapshot 7, timestamp 1), so a later move of root offline is one
-   rotation that every client takes within weeks. Next:
-   - The first real run: the owner's one-time setup (WORKFLOW "The
-     update feed"), then a publish that proves what the local tests
-     cannot (R2's 404 for an absent file at the public URL, `aws`
-     against R2's endpoint, the head-object guard, the job summary).
-   - The updater in gala (test first; the owner: next after item IN,
-     so that item HW's laptop takes every release by itself): a
-     scenario where xtask serves a
-     feed from a local directory (a fake bucket) and gala's updater
-     (`tuf::update` over winhttp and C:, the trusted root in the image)
-     takes a release, and hands the staged release to R9's live update;
-     raises the rollback floor after the self-check. Refusal scenarios
-     for an expired timestamp, a rolled-back targets version, a
-     tampered blob and a key not in root. Every step and refusal as
-     events.
-   - The release tree's GALAMANI manifest signed with a release key
-     and numbered as the feed's release (today the runner's throwaway
-     test key and release 1, so the kernels of two releases do not
-     trust each other's manifests; item 3), or derived from targets /
-     replaced by it: one signed list of a release's files, not two.
+   rotation that every client takes within weeks. The feed is live:
+   `cargo xtask feed check https://updates.gala-os.com` passes (root 2,
+   release 120, 116 files). Done, the release key: each release tree is
+   the feed's next release (`release-tree --feed`), its manifest signed
+   with the release key, which its kernel trusts, and `feed publish`
+   numbers the release by that manifest and records the key's id in
+   targets (ARCHITECTURE "Chain of trust" step 7 for why a key of its
+   own). Done, the updater (`gala system update check|apply|status`,
+   ARCHITECTURE "The updater"): TUF over winhttp into a store on C:,
+   from the root the release tree ships; the kernel checks the
+   release's manifest with the release key and the rollback floor
+   before it stages the kernel; the handover runs it with the updater
+   carried across; the floor is committed after the self-check.
+   Scenarios `update_refused_expired`, `_keys`, `_tampered`, `_rollback`
+   (TUF's refusals), `_otherkey`, `_floor` (the kernel's), each refused
+   with nothing staged or changed; `update_staged` (no handover on that
+   boot: it stays staged); `update_handover` (taken, carried, checked,
+   committed). Next:
+   - Run it by itself: a service that runs `gala system update apply`
+     as SYSTEM every 6 hours (and at boot), once R9 carries a running
+     desktop across a handover (R9 "Next" 2) and real machines take
+     handover requests (today only `handover=` boots do).
+   - The rest of a release: an update swaps the kernel alone today; the
+     system DLLs, programs and the boot files on the disk come with R9's
+     user-mode half (R9 "Next" 7), and until then a cold boot runs the
+     installed release again (which is why a commit keeps the floor at
+     or below the boot files' release).
+   - The downloadable images and the installer's `release.tar`
+     (`images.yml`, `make_release_tar`) are still signed with the
+     building runner's test key as release 1 and ship no updater
+     configuration: they must be the feed's latest release (its tree,
+     its root and URL) for item HW's laptop to take every release by
+     itself.
    - Root keys offline and a key rotation (`feed` can only renew root
      with the same keys today).
    - A staged rollout field in targets (a share of machines by
@@ -8796,7 +8812,10 @@ handover refuse cleanly with the reason.
    Nginx's logs need `persist`), a shorter window without network (stop it
    after the image is prepared).
 5. Free the first kernel's image and Limine's reclaimable memory.
-6. R8's rest (Secure Boot, a release key).
+6. R8's rest (Secure Boot). The updater's handover (`gala system
+   update apply`, scenario `update_handover`) is R9's first user: it
+   is offered only where the boot takes handover requests, which a
+   machine with a desktop cannot until item 2 carries the desktop.
 7. The user-mode half: versioned system images behind an atomic
    pointer, processes restarted one at a time. On an installed disk the
    running kernel serves the boot files from the EFI system partition

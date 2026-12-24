@@ -74,7 +74,19 @@ pub const SCENARIO_SIGNING: &[(&str, Signing)] = &[
         "handover_unsigned_refused",
         Signing { unsigned_kernel: true, leave_out: &["kernel-unsigned"], ..DEFAULT },
     ),
+    // The updater's scenarios run release 3 (floor 3); their feeds offer
+    // release 4 (`feed::update_feeds`).
+    ("update_refused_expired", RELEASE_3),
+    ("update_refused_keys", RELEASE_3),
+    ("update_refused_tampered", RELEASE_3),
+    ("update_refused_rollback", RELEASE_3),
+    ("update_refused_otherkey", RELEASE_3),
+    ("update_refused_floor", RELEASE_3),
+    ("update_staged", RELEASE_3),
+    ("update_handover", RELEASE_3),
 ];
+
+const RELEASE_3: Signing = Signing { release: 3, floor: 3, ..DEFAULT };
 
 /// Disk scenarios whose earlier boots run another release (the image is
 /// made again, signed so).
@@ -156,7 +168,48 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Builds the kernel with the test key's public half (`GALA_TRUST_KEY`),
+/// The environment variable that holds the release key (CI's: the
+/// Ed25519 seed as 64 hex digits, from the private key bucket,
+/// `.github/feed-keys.sh`).
+pub const RELEASE_KEY_VAR: &str = "GALA_RELEASE_KEY";
+
+/// The key releases are signed with and kernels trust: the release key
+/// from `GALA_RELEASE_KEY` when it is set (then never the test key; set
+/// but empty or not a seed is an error, the value never shown), else the
+/// test key. Its source in words, for the logs.
+pub fn release_key() -> Result<(KeyPair, &'static str)> {
+    match env::var_os(RELEASE_KEY_VAR) {
+        None => Ok((test_key()?, "the test key in target/trust")),
+        Some(v) => Ok((parse_release_key(&v.to_string_lossy())?, RELEASE_KEY_VAR)),
+    }
+}
+
+/// `GALA_RELEASE_KEY`'s value: 64 hex digits (the seed), surrounding
+/// white space and `#` comment lines allowed. No message shows any of it.
+pub fn parse_release_key(text: &str) -> Result<KeyPair> {
+    let words: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let seed = match words.as_slice() {
+        [] => {
+            return Err(format!(
+                "{RELEASE_KEY_VAR} is set but empty (a secret this job cannot see?); the test \
+                 key is not used in its place"
+            ));
+        }
+        // `release <seed>`, as `feed release-keygen` writes it.
+        ["release", seed] | [seed] => *seed,
+        _ => return Err(format!("{RELEASE_KEY_VAR} is not one seed (its value is not shown)")),
+    };
+    let bytes = tuf::unhex::<32>(seed)
+        .ok_or_else(|| format!("{RELEASE_KEY_VAR}: the seed is not 64 hex digits (not shown)"))?;
+    KeyPair::try_from_seed(Seed::new(bytes)).map_err(|e| format!("{RELEASE_KEY_VAR}: {e}"))
+}
+
+/// Builds the kernel with the release key's public half (`GALA_TRUST_KEY`),
 /// unless `XTASK_UNSIGNED` is set, and with no incremental cache.
 ///
 /// No incremental cache, for every kernel build: the kernel is built in
@@ -173,7 +226,7 @@ pub fn kernel_env(cmd: &mut Command) -> Result {
     if unsigned() {
         cmd.env_remove("GALA_TRUST_KEY");
     } else {
-        cmd.env("GALA_TRUST_KEY", hex(&test_key()?.pk[..]));
+        cmd.env("GALA_TRUST_KEY", hex(&release_key()?.0.pk[..]));
     }
     Ok(())
 }
@@ -284,7 +337,16 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
     }
     // The page lists, in the entries' order (`manifest::PAGES_PATH`).
     fs::write(boot.join(PAGES_NAME), &pages).map_err(|e| format!("writing {PAGES_NAME}: {e}"))?;
-    let key = test_key()?;
+    let (key, source) = release_key()?;
+    if env::var_os(RELEASE_KEY_VAR).is_some() {
+        eprintln!(
+            "xtask: manifest: release {} (floor {}) signed with the release key (id {:016x}, from \
+             {source})",
+            signing.release,
+            signing.floor,
+            manifest::key_id(&key.pk)
+        );
+    }
     let header = manifest::Header {
         release: signing.release,
         floor: signing.floor,
@@ -332,6 +394,42 @@ pub fn seal(iso_root: &Path, config: &str, signing: &Signing) -> Result<String> 
         return Ok(edited);
     }
     Ok(sealed)
+}
+
+/// Writes `<root>/boot/gala.manifest` for a release made of the files in
+/// `<root>/boot` (an update scenario's release: its kernel and what else
+/// it ships), signed with `key` as release `release` with floor `floor`.
+/// The page lists are hashed into it as `seal` does, though such a
+/// release is never booted from a volume.
+pub fn release_manifest(root: &Path, release: u64, floor: u64, key: &KeyPair) -> Result {
+    let boot = root.join("boot");
+    let mut names: Vec<String> = fs::read_dir(&boot)
+        .map_err(|e| format!("reading {boot:?}: {e}"))?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n != "gala.manifest")
+        .collect();
+    names.sort();
+    let paths: Vec<PathBuf> = names.iter().map(|n| boot.join(n)).collect();
+    let sha = hash_files("sha256sum", &paths)?;
+    let full: Vec<String> = names.iter().map(|n| format!("/boot/{n}")).collect();
+    let mut entries = Vec::new();
+    for ((path, file), hash) in full.iter().zip(&paths).zip(&sha) {
+        let size = fs::metadata(file).map_err(|e| format!("{file:?}: {e}"))?.len();
+        let list = page_list(file, hash, size)?;
+        entries.push(manifest::Entry {
+            path,
+            size,
+            sha256: unhex32(hash)?,
+            pages_sha256: Some(sha256::digest(&list)),
+        });
+    }
+    let header = manifest::Header { release, floor, key_id: manifest::key_id(&key.pk) };
+    let mut bytes = vec![0u8; manifest::encoded_len(&entries)];
+    manifest::encode(&mut bytes, &header, &entries, |m| *key.sk.sign(m, None))
+        .ok_or("manifest: a path is too long")?;
+    fs::write(boot.join("gala.manifest"), &bytes).map_err(|e| format!("writing gala.manifest: {e}"))
 }
 
 /// `config` with `#<BLAKE2B>` after every path (of a file in `iso_root`)

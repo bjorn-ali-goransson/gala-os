@@ -4,9 +4,13 @@
 # object `feed-keys` (a GALA_FEED_KEYS value), never in the public feed
 # bucket. The first publish against an empty feed makes them there; every
 # later run reads them. They reach the job's later steps as GALA_FEED_KEYS,
-# each seed masked in the log first.
+# each seed masked in the log first. A publish also reads the release key
+# (the object `release-key`, made by the first publish whose feed records
+# none) into GALA_RELEASE_KEY. Whoever controls this repository's Release
+# workflow (its `release` environment's R2 credentials) controls these keys.
 #
-#   feed-keys.sh publish   read the keys, or make them for an empty feed
+#   feed-keys.sh publish   read the keys, or make them for an empty feed;
+#                          the release key too (needs target/feed pulled)
 #   feed-keys.sh sign      read the keys (refresh, renew-root)
 #
 # Needs FEED_URL, FEED_BUCKET, KEYS_BUCKET, AWS_ENDPOINT_URL and the R2
@@ -66,4 +70,40 @@ done < "$keys"
   echo "GALA_FEED_KEYS<<GALA_FEED_KEYS_END"
   cat "$keys"
   echo "GALA_FEED_KEYS_END"
+} >> "$GITHUB_ENV"
+
+# The release key (publish only): the key every release's manifest is
+# signed with and every kernel trusts (ARCHITECTURE "Chain of trust"). It
+# is the object `release-key` beside `feed-keys`, a GALA_RELEASE_KEY
+# value. The first publish whose feed records no release key makes it; a
+# feed whose latest release records one needs that one (a new key would
+# be refused by every kernel released so far). Needs the feed's metadata
+# pulled into target/feed.
+[ "$mode" = publish ] || exit 0
+release=$(mktemp)
+trap 'rm -f "$keys" "$err" "$release"' EXIT
+recorded=$(cargo xtask feed release-key target/feed)
+if aws s3 cp "$KEYS_BUCKET/release-key" "$release" --only-show-errors 2>"$err"; then
+  echo "release key: read from $KEYS_BUCKET/release-key (the feed records ${recorded})"
+else
+  grep -q "(404)" "$err" || { cat "$err" >&2; fail "reading $KEYS_BUCKET/release-key failed"; }
+  [ "$recorded" = none ] ||
+    fail "$KEYS_BUCKET/release-key is missing but the feed's latest release was signed by release key $recorded: the key is lost (put back a copy; every kernel released so far trusts only it)"
+  # The key id goes to the log (stderr); the seed only to the file.
+  cargo xtask feed release-keygen > "$release"
+  aws s3api put-object --bucket "${KEYS_BUCKET#s3://}" --key release-key \
+    --body "$release" --if-none-match '*' > /dev/null ||
+    fail "storing a new release key in $KEYS_BUCKET/release-key failed (made by another run?)"
+  echo "release key: made (the feed recorded none) and stored in $KEYS_BUCKET/release-key"
+  echo "A new release key made and stored in \`$KEYS_BUCKET/release-key\` (keep a copy offline)." >> "$GITHUB_STEP_SUMMARY"
+fi
+while read -r word seed; do
+  case $word in ''|'#'*) continue ;; esac
+  [ -n "${seed:-}" ] || fail "release-key: the line has no seed"
+  echo "::add-mask::$seed"
+done < "$release"
+{
+  echo "GALA_RELEASE_KEY<<GALA_RELEASE_KEY_END"
+  cat "$release"
+  echo "GALA_RELEASE_KEY_END"
 } >> "$GITHUB_ENV"

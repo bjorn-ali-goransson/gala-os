@@ -256,10 +256,10 @@ export const ar: Record<string, string> = {
     "تسلّم النواة العاملة الجهاز إلى صورة نواة جديدة دون إعادة تشغيل، حتى لو كانت إصدارًا أحدث، وتستمر البرامج في العمل: تُعاد الطلبات المعلّقة للخيوط المحجوبة وتبقى اتصالات TCP وUDP المفتوحة.",
   "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.":
     "وحدات التحكم والمهام وطلبات الأنابيب ومنافذ الإكمال الجارية، وسطح المكتب ونوافذه، وIPv6 والمقابس الخام. ما دام برنامج يستخدم أحدها، يرفض التسليم ويذكر السبب.",
-  "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The images offered for download are each signed with a key made for that build and numbered release 1, so the floor does not yet refuse an older one; a release signing key comes with the updater.":
-    "يُتحقّق من كل ملف إقلاع مقابل بصمته، وتتحقّق النواة من بيان موقّع بـ Ed25519 قبل كل تسليم أيضًا، ويرفض حدّ أدنى للتراجع الصور الأقدم. أما الصور المتاحة للتنزيل فكلٌّ منها موقّع بمفتاح أُنشئ لبنائه ومرقّم بالإصدار 1، فلا يرفض الحدّ بعدُ صورةً أقدم؛ ويأتي مفتاح لتوقيع الإصدارات مع أداة التحديث.",
-  "The chain of trust started from the firmware's own keys, and a release signing key.":
-    "سلسلة الثقة بدءًا من مفاتيح البرنامج الثابت نفسه، ومفتاح لتوقيع الإصدارات.",
+  "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The releases on the update feed are signed with one release key, which their kernels trust, and numbered in order. The images offered for download are still each signed with a key made for that build and numbered release 1, so their floor does not yet refuse an older one.":
+    "يُتحقّق من كل ملف إقلاع مقابل بصمته، وتتحقّق النواة من بيان موقّع بـ Ed25519 قبل كل تسليم أيضًا، ويرفض حدّ أدنى للتراجع الصور الأقدم. والإصدارات في قناة التحديثات موقّعة بمفتاح إصدار واحد تثق به نوى تلك الإصدارات، ومرقّمة بالترتيب. أما الصور المتاحة للتنزيل فما زال كلٌّ منها موقّعًا بمفتاح أُنشئ لبنائه ومرقّمًا بالإصدار 1، فلا يرفض حدّها بعدُ صورةً أقدم.",
+  "The chain of trust started from the firmware's own keys.":
+    "سلسلة الثقة بدءًا من مفاتيح البرنامج الثابت نفسه.",
   "The Windows personality":
     "شخصية Windows",
   "This layer makes programs believe they are on Windows 11. It reproduces what programs can observe at the system call boundary, and nothing of Windows' internals.":
@@ -1052,8 +1052,8 @@ export const ar: Record<string, string> = {
     "يعرض gala kiosk برنامجًا واحدًا بملء الشاشة دون شريط مهام، ويحجب تركيبات مفاتيح النظام، ويعيد تشغيل البرنامج عند انتهائه وينهيه عندما يتوقف عن الاستجابة: للأكشاك واللافتات الرقمية والروبوتات.",
   "Over-the-air updates":
     "التحديثات عبر الشبكة",
-  "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. The updater inside gala, which takes each release, checks it and hands it to the kernel handover so that a machine updates with no reboot and no visit, is being built.":
-    "يُنشر كل إصدار في قناة تحديثات موقّعة (بيانات TUF الوصفية ومفاتيح Ed25519) على updates.gala-os.com. ويجري الآن بناء المحدِّث داخل gala، الذي يأخذ كل إصدار ويتحقق منه ويسلّمه إلى تسليم النواة، كي يتحدّث الجهاز دون إعادة تشغيل ودون زيارة.",
+  "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Today it swaps the kernel alone and runs only where the boot allows a handover: the desktop is not carried across one yet, and nothing runs it by itself on a schedule.":
+    "يُنشر كل إصدار في قناة تحديثات موقّعة (بيانات TUF الوصفية ومفاتيح Ed25519) على updates.gala-os.com. يجلب الأمر gala system update إصدارًا أحدث ويتحقق منه بتواقيع القناة، ثم تتحقق النواة منه بمفتاح الإصدار وبالحدّ الأدنى للتراجع، وتأخذ نواته الجديدة بتسليم والبرامج تعمل، ولا تُثبّت الحدّ الجديد إلا بعد أن يتحقق الإصدار الجديد من نفسه. وهو اليوم يبدّل النواة وحدها، ولا يعمل إلا حيث يسمح الإقلاع بالتسليم: فسطح المكتب لا يُنقل عبره بعد، ولا شيء يشغّله من تلقاء نفسه على جدول.",
   "The desktop":
     "سطح المكتب",
   "GTK, GIMP and Inkscape, and a distribution's desktop":
