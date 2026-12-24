@@ -1245,8 +1245,18 @@ a {
 }
 
 .usb-needs h3,
-.usb-limits h3 {
+.usb-limits h3,
+.usb-report h3 {
   font-size: 1.125rem;
+}
+
+/* The hardware report image's part, after the limits. */
+.usb-report {
+  margin-top: 2.5rem;
+}
+
+.usb-report > p {
+  color: var(--ink-soft);
 }
 
 .usb-steps {
@@ -1280,7 +1290,8 @@ a {
   font-size: 0.95rem;
 }
 
-.usb-steps h3 {
+.usb-steps h3,
+.usb-steps h4 {
   font-size: 1.125rem;
   margin-bottom: 0.3rem;
 }

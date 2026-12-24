@@ -14566,7 +14566,14 @@ first boots on hardware report back without a serial cable.
   disk signature stays Limine's. The kernel
   command line (`REPORT_CMDLINE`) is `hwreport=<volume id> bootlog
   run=hello.exe`: the screen shows the log, and a Windows program runs.
-  The downloadable images are not report images.
+  The downloadable system images (`gala-x86_64.iso`, `gala-aarch64.iso`)
+  are not report images and never write to their stick; the report
+  image is published beside them as `gala-report.iso` (`images.yml`,
+  one volume id per nightly build: every stick written from that
+  download carries it, and still no other disk does). It carries the
+  same `C:\gala\release.tar` as the others, so its "Install gala"
+  installs the same release; no feed or manifest lists images, so the
+  updater (the feed) never sees it.
 - **Which disk** (`hwreport::machine::locate`): only USB mass-storage
   devices are looked at, and only the one with a partition (from its
   MBR, and from its GPT where the MBR has a protective entry:

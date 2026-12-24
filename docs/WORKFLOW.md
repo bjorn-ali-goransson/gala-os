@@ -2485,9 +2485,12 @@ partition labelled `GALA REPORT` added after it and the command line
 `hwreport=<volume id> bootlog run=hello.exe` (ARCHITECTURE "The
 hardware report"). Booted from a stick it was written to, the kernel
 writes `GALA-REPORT/report-<n>.txt` into that partition; README "First
-boot on hardware" has the owner's steps. Each build gets a new volume
-id, so a stick written with an older report image is not written to by
-a newer kernel looking for its own. `--report` takes no command line,
+boot on hardware" has the steps, and the website's USB section the same
+for people who download it (`report` in `web/src/content.ts`). CI
+publishes it nightly as `gala-report.iso` ("Downloadable images"). Each
+build gets a new volume id, so a stick written with an older report
+image is not written to by a newer kernel looking for its own; every
+stick written from one download shares that build's id. `--report` takes no command line,
 `--scenario` or `--arch aarch64`. Its scenarios are `hwreport_uefi` and
 `hwreport_bios` ("Disk tests"); to read a scenario's report yourself,
 run it with `XTASK_REUSE_DISK=1` (the stick is kept, and a second run
@@ -2648,7 +2651,20 @@ is kept), `Cache-Control: no-cache` so the domain's cache revalidates.
 Each image carries the release `gala setup` installs, of its own
 machine, `C:\gala\release.tar` (made from the image's own build, about
 24 MiB; `release_tar`; ROADMAP IN step 4), so its start menu has
-"Install gala". The x86_64 image booted in
+"Install gala". The x86_64 job also builds the hardware report
+image from the same build (`cargo xtask iso --release --report`;
+"Bootable images and USB sticks") and uploads it the same way, as
+`gala-report.iso` with its `.sha256` and `.commit`: its commit check
+looks at both of the job's images and rebuilds both when either is
+behind (the night after a new image is added, the other is current
+but the new one missing). It is a separate download, never a system
+image: nothing chooses images by listing the bucket (the installer
+takes the release from `C:\gala\release.tar` on the image it runs on,
+the updater from the feed, which lists no images), and the website
+links it under its own name (`reportImage`). The job installs mtools
+for its FAT32 partition. A change to the image names changes the
+workflow's lists of them (`images` in its first step), README's download
+list and `content.ts` together. The x86_64 image booted in
 QEMU by UEFI with an empty virtio disk beside the CD (`-drive
 if=virtio,format=raw,file=disk.img`; gala has no IDE driver, and the
 installed disk boots by UEFI only, ROADMAP IN step 3), the image

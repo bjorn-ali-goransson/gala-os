@@ -10436,7 +10436,11 @@ function and its driver, the USB devices, disks, screen, input, the
 ledger and the whole log; no serial numbers or MAC addresses), in
 stages, so a boot that stops leaves what it gathered; scenarios
 `hwreport_uefi` and `hwreport_bios` boot it as a USB stick behind xHCI
-and read the report back. Not yet run on a physical machine. The disk is virtio-blk, NVMe or AHCI (step 1's drivers,
+and read the report back. It is a download of its own, `gala-report.iso`,
+built nightly by `images.yml` beside the other images (WORKFLOW
+"Downloadable images") and offered on the website with its steps; the
+downloadable system images carry no report partition and never write
+to their stick. Not yet run on a physical machine. The disk is virtio-blk, NVMe or AHCI (step 1's drivers,
 tested in QEMU: `disk_test_ahci`, `disk_test_nvme`, their resets,
 `persist_nvme`; not yet on a real machine). USB keyboards and mice
 work through gala's xHCI driver (item USB, `usb_input`; polled, root
@@ -10446,13 +10450,13 @@ input devices the input thread says so and stops.
 
 **Next** (each test first, in QEMU with the same device, then on the
 owner's laptop):
-0. The first report from the owner's laptop (the report image above):
-   what it says decides the order of the steps below. Left in the
-   report itself: sticks behind a hub or on a second xHCI controller
-   (a dock, some laptops' USB-C ports) are not seen, PS/2 is probed only
-   when the desktop starts (its lines come in a later write), aarch64
-   has no report image, and whether the downloadable images should
-   carry the report partition too is the owner's to decide.
+0. The first report from the owner's laptop (an Intel one; the report
+   image above, nothing in it specific to a model): what it says
+   decides the order of the steps below. Left in the report itself:
+   sticks behind a hub or on a second xHCI controller (a dock, some
+   laptops' USB-C ports) are not seen, PS/2 is probed only when the
+   desktop starts (its lines come in a later write), and aarch64 has no
+   report image.
 1. Disks: AHCI (`-device ahci`) and NVMe (`-device nvme`) drivers from
    their published specifications, as disks under gala's file systems
    and `\\.\PhysicalDrive<n>`. Done in QEMU (ARCHITECTURE "Disk":
