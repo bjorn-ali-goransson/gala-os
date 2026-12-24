@@ -37,7 +37,9 @@
 //!
 //! A DLL's path is UTF-16, with directories as long as a file name may
 //! be: one under `Jürgen Программы\<70 characters>\` named `tëst.dll`
-//! loads, and is found by that name. A relative path with a directory
+//! loads, and is found by that name. A forwarder to a module whose name
+//! has a dot (`testdll.dot.gala_add`) is that module's export. A relative
+//! path with a directory
 //! (`gala_rel\testdll.dll`) is searched for with all of it after each
 //! directory searched, and is not the testdll.dll beside the executable.
 //!
@@ -1093,6 +1095,27 @@ fn run() -> Result<(), u32> {
     c.eq(s.into(), STATUS_DLL_NOT_FOUND.into())?;
     remove_path(&rel_copy, false);
     remove_path(&rel_dir, true);
+
+    // A forwarder to a module whose name has a dot: testdll's
+    // gala_dotted_add is `testdll.dot.gala_add`, the gala_add of
+    // testdll.dot.dll (a copy beside the executable), not of a file named
+    // `testdll.dot`.
+    let dotted = Path::new().units(exe_dir()).s("\\testdll.dot.dll");
+    c.eq(copy_file(&from, &dotted).into(), STATUS_SUCCESS.into())?;
+    let (s, dll) = api.load(&wide!("testdll.dll"));
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    let (s, forwarded) = api.proc(dll, b"gala_dotted_add");
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    let (s, dot) = api.handle(&wide!("testdll.dot.dll"));
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    c.ok(dot != dll, dot as u64)?;
+    let (s, add) = api.proc(dot, b"gala_add");
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    c.eq(forwarded as u64, add as u64)?;
+    c.eq((api.unload)(dll).into(), STATUS_SUCCESS.into())?;
+    // The copy stays while the forwarder's module is loaded; replaced
+    // by the next run's.
+    remove_path(&dotted, false);
 
     // No leftovers (an earlier round's moved later checks).
     for name in ["\\testdll.dll", "\\testdll2.dll"] {

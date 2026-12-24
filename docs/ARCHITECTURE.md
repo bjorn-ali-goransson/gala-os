@@ -7494,6 +7494,9 @@ reads like a gap in the DLL and not a gap in the list.
   call) and kernel32's condition variables sleep there, so a word is
   woken whichever DLL changed it (OffReg.dll takes its SRW lock and
   one-time initialization from ntdll, programs from kernel32). A
+  forwarder's module part is everything before its last dot, with
+  `.dll` always added (`windows.storage.Func` is windows.storage.dll's
+  Func; `loader_test`'s `testdll.dot.gala_add`). A
   forwarder to a function gala lacks resolves to nothing: GetProcAddress
   is NULL and an import of it is a missing export in the ledger (under
   the API set's name), as an absent export would be; it works once the
