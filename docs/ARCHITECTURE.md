@@ -6821,7 +6821,10 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   LocalSystem as a SidTypeUser account (Win32-OpenSSH accepts only user
   accounts and runs as SYSTEM on Windows); GetUserNameA/W and secur32's
   GetUserNameExW name the caller's effective token's user.
-- **Profiles**: after the boot modules are in place,
+- **Profiles**: after the boot modules are in place (the kernel's boot,
+  the web page's bundle and gala-um's modules alike: a platform whose
+  boot skips it leaves the profile inheriting `C:\Users`' read-only DACL,
+  and the user cannot write their own folder),
   `accounts::assign_boot_profiles` gives every ProfileList entry's
   `C:\Users\<name>` directory that the boot made, and everything in it,
   a profile's descriptor (owner the user; full control for the user,
@@ -16460,9 +16463,22 @@ session's is shown by nothing unless GalaSession attaches a presenter
   starts with the command line `"<target>" <arguments>` (`process::
   launch` quotes the path; the arguments go as written, for the
   program's own parsing, CommandLineToArgvW's rules for a C program),
-  in the target's own directory, which is what Explorer puts in a new
-  shortcut's "Start in" (gala has no other working directory for an
-  entry). The Arguments test tile (args_test.exe in C:\gala\args, `alpha
+  in its "Start in" directory (`Program::start_in`, the shortcut's
+  working directory, its `%NAME%`s the boot user's environment, whom
+  the tile starts as; `Program::start_directory`): Command Prompt's is
+  the user's profile, `%HOMEDRIVE%%HOMEPATH%` (C:\Users\gala), as
+  Windows' Command Prompt shortcut has it, so its prompt is where the
+  user may write and not System32, which only administrators and
+  TrustedInstaller may (SECURITY); Git Bash's is the same, as Git for
+  Windows' installer makes it. Every other entry's is empty: the
+  target's own directory, what Explorer puts in a new shortcut's "Start
+  in" and what the other installers' shortcuts have. A "Start in" that
+  is not a directory starts nothing (a warning naming it; the event's
+  status STATUS_NOT_A_DIRECTORY, CreateProcess's ERROR_DIRECTORY). The
+  directory goes down to the process (`process::launch`'s `directory`;
+  a console program's through the `Waiting` record until its window is
+  up); its console host, and every program not started by a tile, stay
+  in their own directory. The Arguments test tile (args_test.exe in C:\gala\args, `alpha
   "beta gamma"`) is where that is tested (`start_menu_args`, on QEMU
   and the web); a tile with arguments gets its own run of the program
   per click, as a shortcut does. gala's own programs (Command Prompt: System32's cmd.exe, else
@@ -16476,7 +16492,7 @@ session's is shown by nothing unless GalaSession attaches a presenter
   badge (an accent circle with a white arrow). A click (or Enter, the
   first tile) hands the program to `nt::action::start_from_menu`, which
   checks again outside the lock (`menu_request`): a program that exists
-  starts (`process::launch`: the boot user, its directory current, new
+  starts (`process::launch`: the boot user, its "Start in" current, new
   console handles) and the menu closes, else `C:\gala\gala.exe install
   <id>` runs, or, for a page's package, the web page is asked for it
   (`platform::package_ask`; GALA_WEB "Packages": the tile shows the
@@ -16490,7 +16506,7 @@ session's is shown by nothing unless GalaSession attaches a presenter
   hosted by conhost.exe (System32's, else C:\gala's), started first with
   the session's id and the program's name; that window stays after the
   program ends. Logged (`desktop: start menu starts <name>: <path>;
-  command line "<path>" <arguments>`, `desktop: start menu: <name> is
+  command line "<path>" <arguments>; in <directory>`, `desktop: start menu: <name> is
   not installed: <gala> install <id> (no window)` or `... the page's
   package <name> is asked for`, `desktop: started <path> (pid N) in a console window`)
   and a `window` event `start menu` (op start, install, fetch or missing;

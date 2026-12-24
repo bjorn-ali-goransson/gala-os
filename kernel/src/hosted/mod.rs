@@ -603,6 +603,11 @@ fn start_layer(
         crate::nt::file::add_boot_file(&directory, &file, contents.leak(), false)
             .map_err(|e| alloc::format!("adding {directory}/{file}: {e:?}"))?;
     }
+    // Profiles among the boot's files belong to their users, as the
+    // kernel's boot makes them.
+    if let Err(e) = crate::nt::accounts::assign_boot_profiles() {
+        crate::warn!("profiles: {e:?}");
+    }
     // The Linux view's user database, as the kernel's boot publishes it
     // (lx::identity): /etc/passwd, /etc/group, the boot user's profile.
     if let Err(e) = crate::lx::identity::publish() {

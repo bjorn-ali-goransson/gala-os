@@ -145,7 +145,8 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
             "web: bundle: registry keys of busybox.regseed loaded",
             "web: bundle: 180 of 180 hard links to C:\\Program Files\\BusyBox\\busybox.exe in C:\\Program Files\\BusyBox",
             "process: the logon's Path=C:\\Windows\\system32;C:\\Windows;C:\\Program Files\\BusyBox (Session Manager\\Environment)",
-            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe; command \
+             line \"C:\\Windows\\System32\\cmd.exe\"; in C:\\Users\\gala\\",
             "ProgramData",
             "count=5",
             "1:galaxy",
@@ -165,13 +166,15 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "desktop: typing goes to the start menu's search",
-            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe; command \
+             line \"C:\\Windows\\System32\\cmd.exe\"; in C:\\Users\\gala\\",
             "desktop: typing goes to window ",
             "Microsoft Windows [Version 10.0.26100.1]",
             "gala's own cmd.exe, written from Microsoft's documentation.",
             " Volume Serial Number is ",
-            " Directory of C:\\",
+            " Directory of C:\\Users\\gala",
             " Dir(s) ",
+            "C:\\Users>",
             "level 5",
             "exited with status 0x00000005",
             "exited with status 0x00000003",
@@ -189,7 +192,7 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "desktop: start menu starts Arguments test: C:\\gala\\args\\args_test.exe; command \
-             line \"C:\\gala\\args\\args_test.exe\" alpha \"beta gamma\"",
+             line \"C:\\gala\\args\\args_test.exe\" alpha \"beta gamma\"; in C:\\gala\\args\\",
             "args_test: ok",
             "xtask: screen ok",
         ],

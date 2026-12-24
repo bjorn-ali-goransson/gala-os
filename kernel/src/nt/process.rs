@@ -2255,19 +2255,21 @@ pub fn expand_environment<'b>(text: &str, buf: &'b mut [u8]) -> Option<&'b str> 
 }
 
 /// Starts the program at Win32 path `path` with arguments `args` (after
-/// the quoted path on its command line) in its own directory, with new
-/// console handles, under primary token `token` (None: the boot user's,
-/// shasha's start menu; GalaDesktopAction's Start passes a copy of the
-/// caller's, as CreateProcess would), in console session `console` (a
-/// console window's, `nt::action::start_from_menu`; None: none); its
-/// process id.
+/// the quoted path on its command line) in `directory` (a Win32 path
+/// with a trailing backslash, a start menu shortcut's "Start in"; None:
+/// the program's own directory), with new console handles, under
+/// primary token `token` (None: the boot user's, shasha's start menu;
+/// GalaDesktopAction's Start passes a copy of the caller's, as
+/// CreateProcess would), in console session `console` (a console
+/// window's, `nt::action::start_from_menu`; None: none); its process id.
 pub fn launch(
     path: &'static str,
     args: &str,
+    directory: Option<&str>,
     token: Option<ObjectRef>,
     console: Option<KArc<super::conhost::Session>>,
 ) -> Result<u64, NtStatus> {
-    launch_process(path, args, token, console).map(|p| p.id)
+    launch_process(path, args, directory, token, console).map(|p| p.id)
 }
 
 /// `launch`, with the process itself: one that may end at once is still
@@ -2275,10 +2277,17 @@ pub fn launch(
 pub fn launch_process(
     path: &'static str,
     args: &str,
+    directory: Option<&str>,
     token: Option<ObjectRef>,
     console: Option<KArc<super::conhost::Session>>,
 ) -> Result<KArc<Process>, NtStatus> {
-    spawn_program(path, args, token, console, false).map(|(p, _)| p)
+    spawn_program(path, args, directory, token, console, false).map(|(p, _)| p)
+}
+
+/// Whether Win32 path `path` names a directory that can be a process's
+/// current directory (a start menu shortcut's "Start in").
+pub fn directory_exists(path: &str) -> bool {
+    open_directory(path).is_some()
 }
 
 /// `launch`, its main thread waiting for `thread::resume`: the caller
@@ -2290,12 +2299,13 @@ pub fn launch_suspended(
     args: &str,
     token: Option<ObjectRef>,
 ) -> Result<(KArc<Process>, ObjectRef), NtStatus> {
-    spawn_program(path, args, token, None, true)
+    spawn_program(path, args, None, token, None, true)
 }
 
 fn spawn_program(
     path: &'static str,
     args: &str,
+    directory: Option<&str>,
     token: Option<ObjectRef>,
     console: Option<KArc<super::conhost::Session>>,
     suspended: bool,
@@ -2304,7 +2314,7 @@ fn spawn_program(
     let ObjectBody::File(f) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
     let layout = super::section::image_layout(f.node)?;
     let file_name = path.rsplit('\\').next().unwrap_or(path);
-    let directory = &path[..path.len() - file_name.len()];
+    let directory = directory.unwrap_or(&path[..path.len() - file_name.len()]);
     let name = intern(file_name).map_err(|_| NtStatus::NO_MEMORY)?;
     let mut command_line: Vec<u8> = Vec::new();
     for b in [b"\"", path.as_bytes(), b"\""] {

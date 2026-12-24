@@ -265,7 +265,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Compositor and shell",
         status: "works",
-        what: "Windows, a taskbar, a start menu with search whose tiles start their programs with arguments as Windows shortcuts do, snapping, wallpapers, UI Automation for testers and screen readers.",
+        what: "Windows, a taskbar, a start menu with search whose tiles start their programs with arguments and in the folder Windows shortcuts give them (Command Prompt in the user's own folder), snapping, wallpapers, UI Automation for testers and screen readers.",
       },
       {
         name: "Task manager",

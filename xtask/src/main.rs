@@ -11345,7 +11345,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "desktop: start menu starts Arguments test: C:\\gala\\args\\args_test.exe; command \
-             line \"C:\\gala\\args\\args_test.exe\" alpha \"beta gamma\"",
+             line \"C:\\gala\\args\\args_test.exe\" alpha \"beta gamma\"; in C:\\gala\\args\\",
             "args_test: ok",
             "xtask: screen ok",
         ],
@@ -11362,14 +11362,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "desktop: typing goes to the start menu's search",
-            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            // In the user's profile, as Windows' Command Prompt shortcut
+            // ("Start in" %HOMEDRIVE%%HOMEPATH%): `dir` lists it, `cd ..`
+            // is C:\Users.
+            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe; command \
+             line \"C:\\Windows\\System32\\cmd.exe\"; in C:\\Users\\gala\\",
             "desktop: typing goes to window ",
             "Microsoft Windows [Version 10.0.26100.1]",
             "gala's own cmd.exe, written from Microsoft's documentation.",
             " Volume Serial Number is ",
-            " Directory of C:\\Windows\\System32",
+            " Directory of C:\\Users\\gala",
             " Dir(s) ",
-            "C:\\Windows>",
+            "C:\\Users>",
             "level 5",
             "exited with status 0x00000005",
             "exited with status 0x00000003",
@@ -11404,7 +11408,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "start_menu_test: listed",
-            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe; command \
+             line \"C:\\Windows\\System32\\cmd.exe\"; in C:\\Users\\gala\\",
             "desktop: started C:\\Windows\\System32\\cmd.exe (pid",
             "gala's own cmd.exe, written from Microsoft's documentation.",
             "start_menu_test: command prompt window",

@@ -302,8 +302,8 @@ export const ar: Record<string, string> = {
     "shasha، سطح المكتب",
   "shasha (Arabic for “screen”) is gala's graphical shell. Everything it does can also be done with the gala command, and a server never starts it.":
     "shasha (بالعربية «شاشة») هي الواجهة الرسومية لـ gala. كل ما تفعله يمكن فعله أيضًا بالأمر gala، ولا يشغّلها الخادم أبدًا.",
-  "Windows, a taskbar, a start menu with search whose tiles start their programs with arguments as Windows shortcuts do, snapping, wallpapers, UI Automation for testers and screen readers.":
-    "النوافذ، وشريط المهام، وقائمة ابدأ مع البحث تشغّل مربعاتها برامجها مع وسائطها كما تفعل اختصارات Windows، والإلصاق، وخلفيات الشاشة، وUI Automation للمختبرين وقارئات الشاشة.",
+  "Windows, a taskbar, a start menu with search whose tiles start their programs with arguments and in the folder Windows shortcuts give them (Command Prompt in the user's own folder), snapping, wallpapers, UI Automation for testers and screen readers.":
+    "النوافذ، وشريط المهام، وقائمة ابدأ مع البحث تشغّل مربعاتها برامجها مع وسائطها وفي المجلد الذي تعطيه إياها اختصارات Windows (موجّه الأوامر في مجلد المستخدم نفسه)، والإلصاق، وخلفيات الشاشة، وUI Automation للمختبرين وقارئات الشاشة.",
   "One list for Windows and Linux processes alike, Linux ones grouped by distribution, with CPU, memory, performance graphs and “Not responding”, an End task button that works on either kind, a Statistics view with every thread's percentiles and what it is waiting on, and a Copy button that puts a view on the clipboard as text.":
     "قائمة واحدة لعمليات Windows وLinux على حدّ سواء، تُجمّع عمليات Linux حسب التوزيعة، مع المعالج والذاكرة ورسوم الأداء و«لا يستجيب»، وزر «إنهاء المهمة» يعمل على النوعين، وعرض «الإحصائيات» مع مئينات كل خيط وما ينتظره، وزر «نسخ» ينقل العرض إلى الحافظة نصًا.",
   "A process's threads with their stacks, its open handles, and a dump file, from the task manager.":

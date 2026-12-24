@@ -460,6 +460,12 @@ pub fn boot() -> ! {
     bridge::start();
     // The page's files (the programs and their DLLs), as boot modules.
     bundle::load();
+    // Profiles among the page's files belong to their users, as the
+    // kernel's boot makes them (the boot user's C:\Users\gala, where the
+    // start menu's Command Prompt starts, is theirs to write).
+    if let Err(e) = crate::nt::accounts::assign_boot_profiles() {
+        crate::warn!("profiles: {e:?}");
+    }
     // `packages=nginx`: the packages the page's manifest offers, which
     // the start menu has tiles for (packages.rs).
     if let Some(names) = cmdline.value("packages") {

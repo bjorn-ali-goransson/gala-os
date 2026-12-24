@@ -1029,7 +1029,10 @@ Arguments field: the tile starts `"<target>" <arguments>` (the
 Arguments test tile, `start_menu_args` on QEMU and
 `wasm_start_menu_args` on the web; the web page's "Web server (Nginx)",
 a package the page fetches when its tile is clicked: GALA_WEB
-"Packages"). Tests: the desktop's, `nt::action`'s and galapkg's host
+"Packages"), and a "Start in" directory, as a shortcut's working
+directory: the Command Prompt (and Git Bash) start in the user's
+profile (`%HOMEDRIVE%%HOMEPATH%`, as Windows' shortcuts), the others in
+their program's own directory. Tests: the desktop's, `nt::action`'s and galapkg's host
 tests, scenario `start_menu` (start_menu_test and a screen check: the
 tiles, the Command Prompt clicked, 7-Zip's install started with no
 console window of its own, its tile's bar red when it failed and its
@@ -1058,13 +1061,7 @@ a screenshot):
    anything installed appears without a catalog entry; the catalog then
    only names what can be installed. With SH, all of this moves to
    `shasha.exe`.
-2. The Command Prompt starts in C:\Windows\System32 (`process::launch`
-   gives a program started from the menu its own directory, as a new
-   shortcut's "Start in" is its target's folder); Windows' Command
-   Prompt shortcut starts it in the user's profile
-   (`%HOMEDRIVE%%HOMEPATH%`). The entries have arguments; they want a
-   working directory of their own (a shortcut's "Start in").
-3. A scenario that installs a catalog package on a click from a source
+2. A scenario that installs a catalog package on a click from a source
    the test serves (needs a way to give the boot user's environment
    `%GALA_WINGET_SOURCE%`; the kernel's initial environment is fixed),
    so that a bar filling over a download is tested and not only its

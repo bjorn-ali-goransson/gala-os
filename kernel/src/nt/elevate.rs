@@ -178,7 +178,7 @@ pub fn answered(id: u64, yes: bool, by: &str) {
     if yes {
         let args = core::str::from_utf8(&p.args).unwrap_or("");
         let started =
-            super::action::start_in_window_as(p.path, args, Some(p.token), p.reply.clone());
+            super::action::start_in_window_as(p.path, args, None, Some(p.token), p.reply.clone());
         match started {
             Ok(pid) if super::process::is_console_program(p.path).unwrap_or(false) => {
                 crate::info!(

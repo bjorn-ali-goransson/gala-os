@@ -147,7 +147,7 @@ fn start_host(s: &Session, title: &str, token: &ObjectRef) -> Result<u64, NtStat
     let at = w.at;
     let args = core::str::from_utf8(&buf[..at]).map_err(|_| NtStatus::INVALID_PARAMETER)?;
     let token = super::token::for_new_process(Some(token))?;
-    super::action::start_path(host, args, Some(token))
+    super::action::start_path(host, args, None, Some(token))
 }
 
 /// Text formatted into a fixed buffer (a conhost.exe command line).
