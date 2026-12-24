@@ -123,6 +123,27 @@ jobs:
           grep -q 'id="usb"' web/dist/ar/index.html
           grep -q 'hreflang="ar" href="https://gala-os.com/ar/"' web/dist/index.html
           grep -q "<loc>https://gala-os.com/ar/</loc>" web/dist/sitemap.xml
+      # The roadmap section's rows are parsed from docs/ROADMAP.md at
+      # build time (vite.config.ts's `roadmap` plugin), so the page's
+      # script carries IDs, titles and states and none of the roadmap's
+      # text. A build that went back to shipping the file would make every
+      # visitor download it (it was 70% of the script), so the middle of
+      # each long line of the roadmap must be in no asset.
+      - name: The page's script carries the roadmap's rows, not its text
+        run: |
+          node -e '
+            const fs = require("fs");
+            const assets = fs.readdirSync("web/dist/assets").map((n) => [n, fs.readFileSync(`web/dist/assets/${n}`, "utf8")]);
+            const lines = fs.readFileSync("docs/ROADMAP.md", "utf8").split("\n").filter((l) => l.length > 200);
+            if (lines.length === 0) throw new Error("docs/ROADMAP.md has no long line to look for");
+            for (const l of lines) {
+              const probe = l.slice(l.length / 2 - 40, l.length / 2 + 40);
+              for (const [n, text] of assets)
+                if (text.includes(probe)) throw new Error(`${n} carries the roadmap text "${probe}"`);
+            }
+            for (const [n] of assets) console.log(`${n}: ${fs.statSync(`web/dist/assets/${n}`).size} bytes`);
+            console.log(`none of the ${lines.length} long lines of docs/ROADMAP.md is in the assets`);
+          '
       # Losing the counter would show up only as traffic quietly going to
       # zero, weeks later. The site id is checked as well as the script:
       # a build that kept the tag but dropped the attribute would load

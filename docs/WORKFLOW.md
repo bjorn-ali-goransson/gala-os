@@ -2817,9 +2817,14 @@ where the site learns it.
   otherwise runs the output through Jekyll, which drops files beginning
   with an underscore). The Website workflow asserts both survive a build.
 - Screenshots live in `web/public/shots/` and are listed in `content.ts` (`shots`).
-- **The roadmap section is read from `docs/ROADMAP.md`** (`web/src/roadmap.ts`,
-  imported with Vite's `?raw`): every row of the "Status at a glance"
-  tables that have a State column, with its ID, title and state. A
+- **The roadmap section is read from `docs/ROADMAP.md`** at build time:
+  `vite.config.ts`'s `roadmap` plugin reads the file, parses it with
+  `web/src/roadmap-parse.ts` and gives the page the result as the module
+  `virtual:roadmap` (`web/src/roadmap.ts` imports it): every row of the
+  "Status at a glance" tables that have a State column, with its ID,
+  title and state, and nothing else of the file, so the page's script
+  does not grow with the roadmap's notes (website.yml checks that no
+  asset carries the roadmap's text). A
   State cell must start with done, in progress, planned, later or
   parked (or name a step done, which counts as in progress); any other
   fails the build naming the row. A new or retitled row needs its title
@@ -2871,7 +2876,8 @@ where the site learns it.
   Pages source is "GitHub Actions"); the nightly schedule does the same
   when a newer page bundle was published. The build asserts what a silent
   regression would cost: the domain files, real markup rather than an
-  empty shell, the Arabic page present and right to left, the crawler files agreeing with each other, the
+  empty shell, the Arabic page present and right to left, the page's
+  script carrying the roadmap's rows and not its text, the crawler files agreeing with each other, the
   analytics script still carrying its site id, and the browser page
   published whole (both languages' pages, the service worker in both
   scopes, the home pages' links, the sitemap entry, every file of the
