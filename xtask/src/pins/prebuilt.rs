@@ -598,7 +598,7 @@ pub const PREBUILT: &[Prebuilt] = &[
         ],
         excludes: &[],
     },
-    // DXVK 3.2 for x64 (github.com/doitsujin/dxvk, zlib/libpng;
+    // DXVK 3.2.1 for x64 (github.com/doitsujin/dxvk, zlib/libpng;
     // THIRD_PARTY.md): Direct3D over Vulkan. It ships beside the program
     // that uses it, never in System32, so that System32's dxgi stays
     // gala's -- the Vulkan loader calls that one (GPU G2, `d3d11_test`).
@@ -612,11 +612,24 @@ pub const PREBUILT: &[Prebuilt] = &[
     // E_INVALIDARG for its shared handle. Both measured on Windows 11
     // with these binaries over the pinned lavapipe; the crash is what
     // `office_word` stopped on (ROADMAP G2).
+    //
+    // Not 3.2: its submission queue starts the thread that waits for the
+    // GPU in the constructor's initializer list, before the member that
+    // holds the wait's 5 s timeout is initialized, and the thread reads
+    // that member as its first step. A thread that gets there first
+    // waits for the first command list with a timeout of 0, which lavapipe
+    // answers VK_TIMEOUT; DXVK then takes the device as lost and releases
+    // the command list's resources while it still runs, so a Map that
+    // waited on it reads what was there before (`d3d10_1_test` read back
+    // zeros once on a loaded CI host; with the creating thread held back
+    // 30 ms after CreateThread, 12 of 20 runs). 3.2.1 starts the threads
+    // last (upstream 736e80b, "Defer queue thread initialization"): 0 of
+    // 20 under the same delay, every wait asking 5 s.
     Prebuilt {
         name: "dxvk",
-        url: "https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz",
-        checksum: "17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692",
-        members: &["dxvk-3.2/x64/d3d11.dll", "dxvk-3.2/x64/dxgi.dll"],
+        url: "https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz",
+        checksum: "18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c",
+        members: &["dxvk-3.2.1/x64/d3d11.dll", "dxvk-3.2.1/x64/dxgi.dll"],
         excludes: &[],
     },
 ];

@@ -866,7 +866,7 @@ worked example, and its expected colours are what the host gives.
 Three runs answer three different questions. Put the exe in an empty
 directory and run it: that is real Windows, real Direct3D, and whatever
 it prints is the expected result. Copy
-`target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll` and `dxgi.dll` beside it,
+`target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll` and `dxgi.dll` beside it,
 together with the Vulkan loader's `vulkan-1.dll`, Mesa's
 `vulkan_lvp.dll` and `lvp_icd.x86_64.json`, and point the loader at the
 ICD with `VK_DRIVER_FILES=<full path to the json>`: that is the same
@@ -1544,7 +1544,7 @@ When one fails:
 - A captured frame inside the shipped `d3d11.dll` is an offset into a
   stripped binary, so the name comes from building DXVK from source and
   resolving the RVA against its symbol table: clone the tag with its
-  submodules (`git clone --branch v3.2 --recurse-submodules`, since the
+  submodules (`git clone --branch v3.2.1 --recurse-submodules`, since the
   release snapshot under `target/prebuilt` carries none), build it with
   meson and the mingw-w64 cross file, and `objcopy --strip-debug` the
   result, which takes it from about 380 MB to something a scenario can
@@ -1581,6 +1581,16 @@ When one fails:
   structure` carries the sType the layer did not expect, which is what
   a newer DXVK sending something else looks like. `vk_share_test`
   fails on its own before `office_word` does.
+- A frame read back as zeros (a staging texture's Map answering S_OK
+  over memory nothing wrote) with `vk_layer_gala.dll!vkWaitSemaphores
+  not done at a zero timeout` or `... timed out` in the ledger is a
+  GPU wait that gave up: DXVK takes its watchdog's VK_TIMEOUT as a lost
+  device and frees what the GPU still uses, and says so only in its own
+  `<program>_d3d11.log`, which no scenario prints. A zero timeout where
+  DXVK means 5 s is the race of DXVK 3.2's queue threads, the reason
+  3.2.1 is pinned (`xtask/src/pins/prebuilt.rs`). Holding the creating thread back after `CreateThread`
+  (a `Sleep` there in a local build of kernel32) is what made 3.2's
+  race show in 12 runs of 20 instead of 1 in about 1000.
 - Mesa's own `MESA:` lines are in the serial log.
 - A frame that renders (the read-back pixels are right) but is not on
   the screen is user32's presentation of a kept DC (ARCHITECTURE

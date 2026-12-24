@@ -1407,8 +1407,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d3d11_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d3d11_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d3d11_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d11_test", "user/bin/d3d11_test.exe", "gala"),
     // d3d11_keyedmutex_test (GPU G2): one keyed mutex seen from both
@@ -1440,8 +1440,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_keyedmutex_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d3d11_keyedmutex_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d3d11_keyedmutex_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d3d11_keyedmutex_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d11_keyedmutex_test", "user/bin/d3d11_keyedmutex_test.exe", "gala"),
     // d3d11_inline_copy_test (GPU G2): a copy out of the bound render
@@ -1481,8 +1481,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d11_inline_copy_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d3d11_inline_copy_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d3d11_inline_copy_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d3d11_inline_copy_test", "user/bin/d3d11_inline_copy_test.exe", "gala"),
     // d2d1_device_test (GPU G2): Direct2D on the program's own Direct3D
     // 11 device, so it ships d3d11_test's stack (DXVK beside the program,
@@ -1517,8 +1517,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d2d1_device_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d2d1_device_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d2d1_device_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d2d1_device_test", "user/dxvk/dxvk.conf", "gala"),
     ("d2d1_device_test", "user/bin/d2d1_device_test.exe", "gala"),
     // d3d10_1_test (GPU G2): Direct3D 10.1 over the program's own
@@ -1556,8 +1556,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("d3d10_1_test", "vk_layer_gala.dll", "Windows/System32"),
     ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("d3d10_1_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("d3d10_1_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("d3d10_1_test", "user/dxvk/dxvk.conf", "gala"),
     ("d3d10_1_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_d3d10_test: d3d10_1_test's disk, with the trace armed.
@@ -1592,8 +1592,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_d3d10_test", "vk_layer_gala.dll", "Windows/System32"),
     ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("trace_from_d3d10_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("trace_from_d3d10_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("trace_from_d3d10_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_d3d10_test", "user/bin/d3d10_1_test.exe", "gala"),
     // trace_from_across_test: the same disk, with the trace armed in
@@ -1629,8 +1629,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("trace_from_across_test", "vk_layer_gala.dll", "Windows/System32"),
     ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("trace_from_across_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
-    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll", "gala"),
-    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll", "gala"),
+    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll", "gala"),
+    ("trace_from_across_test", "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll", "gala"),
     ("trace_from_across_test", "user/dxvk/dxvk.conf", "gala"),
     ("trace_from_across_test", "user/bin/d3d10_1_test.exe", "gala"),
     ("dwrite_test", "ntdll.dll", "Windows/System32"),
@@ -3568,12 +3568,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // and Mesa's lavapipe in System32, lavapipe registered.
     (
         "office_word",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     (
         "office_word",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     // DXVK reads dxvk.conf from the working directory, which is the
@@ -3605,12 +3605,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // 0x010833c0 with no window shown).
     (
         "office_excel",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     (
         "office_excel",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     ("office_excel", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),
@@ -3631,12 +3631,12 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // office_powerpoint: the same again, for PowerPoint.
     (
         "office_powerpoint",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/d3d11.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/d3d11.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     (
         "office_powerpoint",
-        "target/prebuilt/dxvk/dxvk-3.2/x64/dxgi.dll",
+        "target/prebuilt/dxvk/dxvk-3.2.1/x64/dxgi.dll",
         "Program Files/Microsoft Office/root/Office16",
     ),
     ("office_powerpoint", "user/dxvk/dxvk.conf", "Program Files/Microsoft Office/root/Office16"),

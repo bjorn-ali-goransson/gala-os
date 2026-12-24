@@ -26553,6 +26553,17 @@ GPU or a screen (`presenter=test`).
   `d3d10_1.dll` answers Direct3D 10.1 over DXVK's Direct3D 11
   ("Direct3D 10.1"), which is the device Word draws with, and
   `d3d10.dll` keeps G0's stub.
+- **The release is 3.2.1, not 3.2**: 3.2's submission queue starts its
+  threads in the constructor's initializer list, ahead of the member
+  holding the GPU watchdog's 5 s timeout, and the thread that waits for
+  the GPU reads that member as its first step. Started ahead of its
+  creator, it waits for the first command list with a timeout of 0,
+  lavapipe answers VK_TIMEOUT, and DXVK takes the device as lost and
+  releases the list's resources while it still runs: a Map that waited
+  on them reads the memory as it was (zeros for a new staging
+  texture), and no call reports an error. A loaded host is what puts
+  the new thread first; gala's layer leaves the row that names it
+  (**The layer**, below). 3.2.1 starts the threads last.
 - **Test**: `d3d11_test` (user/d3d11_test, C): d3d11.dll loaded at run
   time, D3D11CreateDeviceAndSwapChain at feature level 11_0 with a
   swap chain on a 400 x 300 window, the adapter behind the device named
@@ -26672,6 +26683,14 @@ GPU or a screen (`presenter=test`).
     catch-up is a no-op once it is there. The wait is the one request
     of the device that blocks, and it blocks in the kernel, on
     Vulkan's nanoseconds turned into an NT timeout (or for ever).
+    Every `vkWaitSemaphores` passes through the layer, shared or not,
+    and one that ends in VK_TIMEOUT leaves a "reached" row:
+    `vkWaitSemaphores timed out` with the timeout asked for (ns) as
+    its detail, or `vkWaitSemaphores not done at a zero timeout` for a
+    poll. DXVK takes its GPU watchdog's timeout as a lost device and
+    then frees what the GPU still uses, so a frame read back as zeros
+    with either row in the ledger is a wait that gave up, not a copy
+    that went wrong (DXVK 3.2 asked for 0 where it meant 5 s, above).
   - **The one thing the layer checks.** A descriptor of an image can
     only be built out of a usage bit the image was created with:
     `SAMPLED_IMAGE` and `COMBINED_IMAGE_SAMPLER` need
