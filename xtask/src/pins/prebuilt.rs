@@ -365,7 +365,7 @@ pub const PREBUILT: &[Prebuilt] = &[
     //
     // STOPGAP, and the revision is the whole of it: Alpine's main
     // repository serves only the package revision current for the
-    // release and deletes the one before it, so r31 became a 404 and
+    // release and deletes the ones before it, so r31 and then r32 became a 404 and
     // every branch's boot shards failed at the fetch at once -- not a
     // scenario failing, the download never completing. The comment here
     // called it "the release's pinned package", which it is not: a
@@ -377,8 +377,8 @@ pub const PREBUILT: &[Prebuilt] = &[
     // -- a build of our own, or a mirror we keep (ROADMAP LX).
     Prebuilt {
         name: "busybox-linux-aarch64",
-        url: "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r32.apk",
-        checksum: "677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834",
+        url: "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/busybox-static-1.37.0-r35.apk",
+        checksum: "dccb891593802ade9f50584c5f88f1e7f3899e34bb13b4c5d9c56ee37441b0f8",
         members: &["bin/busybox.static"],
         excludes: &[],
     },
