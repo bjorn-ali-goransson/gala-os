@@ -1188,9 +1188,25 @@ fn full_path(path: &[u16]) -> Result<PathBuf, u32> {
             return Err(3);
         }
         let cwd_root = if drive { 2 } else { unc_root_len(&cwd[..n]).unwrap_or(2) };
-        if drive || (!path.is_empty() && is_sep(path[0])) {
-            base.push(&cwd[..cwd_root])?; // the current drive ("X:rel" keeps it simple)
+        let upper =
+            |c: u16| if (u16::from(b'a')..=u16::from(b'z')).contains(&c) { c - 32 } else { c };
+        let same_drive = drive && cwd[1] == u16::from(b':') && upper(cwd[0]) == upper(path[0]);
+        if drive && !same_drive {
+            // `X:rel` on another drive: that drive's current directory,
+            // which the environment keeps as `=X:` (GetFullPathNameW's
+            // documentation), else its root.
+            let name = [u16::from(b'='), upper(path[0]), u16::from(b':'), 0];
+            let m = GetEnvironmentVariableW(name.as_ptr(), cwd.as_mut_ptr(), MAX_PATH_CHARS as u32)
+                as usize;
+            let usable = (3..MAX_PATH_CHARS).contains(&m)
+                && upper(cwd[0]) == upper(path[0])
+                && is_sep(cwd[2]);
+            base.push(if usable { &cwd[..m] } else { &path[..2] })?;
+        } else if !same_drive && is_sep(path[0]) {
+            base.push(&cwd[..cwd_root])?; // `\rel`: the current drive's root
         } else {
+            // A relative path, or `X:rel` on the current directory's
+            // drive: the current directory.
             base.push(&cwd[..n])?;
         }
         root_len = cwd_root;

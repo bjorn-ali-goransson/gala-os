@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds user/bin/cxx_eh_test.exe and user/bin/cxx_throw.exe (throw.cpp)
-# with clang and lld-link (LLVM 18 was used for the checked-in binaries):
+# with clang and lld-link (the checked-in binaries: Ubuntu 26.04's clang 21):
 # freestanding programs (no CRT) that import kernel32 and Microsoft's
 # vcruntime140.dll (the C++ runtime, app-local in the scenarios).
 # Ubuntu's clang 18.1.3 does not finish main.cpp at -O1 with

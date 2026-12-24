@@ -49,6 +49,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod alloc_audit;
+mod binaries;
 mod clockcheck;
 mod diskimage;
 mod feed;
@@ -1259,6 +1260,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("winsock_async_test", "kernel32.dll", "Windows/System32"),
     ("winsock_async_test", "ws2_32.dll", "Windows/System32"),
     ("winsock_async_test", "mswsock.dll", "Windows/System32"),
+    ("winsock_async_sampled", "ntdll.dll", "Windows/System32"),
+    ("winsock_async_sampled", "kernel32.dll", "Windows/System32"),
+    ("winsock_async_sampled", "ws2_32.dll", "Windows/System32"),
+    ("winsock_async_sampled", "mswsock.dll", "Windows/System32"),
     ("process_test", "ntdll.dll", "Windows/System32"),
     ("process_test", "kernel32.dll", "Windows/System32"),
     ("commit_test", "ntdll.dll", "Windows/System32"),
@@ -4709,6 +4714,9 @@ commands:
   gen-trace    generate the wrapper of every vtable slot of gala's DLLs, each
                recording the first call that reaches its method (checked in)
   export-tests copy the built test programs to user/bin/ (checked in)
+  binaries     check user/binaries.txt (what makes each checked-in binary
+               export-tests does not) against the tree; --build runs every
+               build script it names (CI then requires an unchanged tree)
   screenshot   boot and save PNG screenshots of the screen:
                screenshot [--uefi] [--at 1,3,5] [--name N] [kernel cmdline...]
                (default: the boot log, at 3 s; files in target/screenshots/)
@@ -4760,9 +4768,10 @@ commands:
   alloc-audit  find infallible allocations in the kernel's machine code (calls that
                abort on out-of-memory: Vec::clone, collect, ...; clippy cannot see
                them): alloc-audit [kernel ELF] [--all: also growth after try_reserve]
-  lint         the analyzers (event resets, wait sites) and cargo fmt --check; the
-               pre-commit hook (hooks/, enabled by any xtask run) runs it;
-               --full also runs CI's Clippy commands (the pre-push hook)
+  lint         the analyzers (event resets, wait sites), cargo fmt --check and
+               `binaries`; the pre-commit hook (hooks/, enabled by any xtask
+               run) runs it; --full also runs CI's Clippy commands (the
+               pre-push hook)
   feed         the update feed (TUF metadata over content-addressed files; R8):
                feed publish <files dir> <feed dir> [--release N] [--floor F] |
                feed refresh <feed dir> (re-sign snapshot and timestamp) |
@@ -4820,12 +4829,17 @@ fn main() -> ExitCode {
         Some("build") => build(release, "gala-os", "").map(drop),
         Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
         // gala-um first: it fails in seconds, before minutes of boots.
-        Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
+        Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full"))
+            .and_then(|()| binaries::check(&root(), &exported_files())),
         Some("test") => lint::cli(&root(), false)
+            .and_then(|()| binaries::check(&root(), &exported_files()))
             .and_then(|()| stub_audit::stub_audit(&root()))
             .and_then(|()| unit_tests())
             .and_then(|()| alloc_audit(release, None, false))
             .and_then(|()| um_test(release, None))
+            // "Never panic on OOM", run: FAULT_PROGRAMS under injected
+            // allocation, frame and network failures (under two minutes).
+            .and_then(|()| fault_test(release, None, None))
             // Races once lost, explored in the deterministic simulation.
             .and_then(|()| {
                 SIM_RACE_PROGRAMS.iter().try_for_each(|&(program, seeds)| {
@@ -4853,6 +4867,10 @@ fn main() -> ExitCode {
         Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
         Some("hotswap-diff") => hotswap_diff(&args[1..]),
         Some("gen-trace") => gentrace::gen_trace(&root()),
+        Some("binaries") if args.iter().any(|a| a == "--build") => {
+            binaries::build(&root(), &|path| fetch_prebuilt(path))
+        }
+        Some("binaries") => binaries::check(&root(), &exported_files()),
         Some("export-tests") => build_kernel(release)
             .and_then(|()| build_arm64_programs())
             .and_then(|()| export_tests()),
@@ -14157,11 +14175,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // N1c: overlapped Winsock with a completion port (what Go uses).
-        // events=net,sample: the sampling interrupts and the net events
-        // written under the stack's lock preempt connect's thread often
-        // enough that the FD_CONNECT rounds hit the moment the endpoint
-        // once lost its handshake's report (every run without the fix).
+        // The program's own scenario, which gala-um and fault-test run
+        // too (FAULT_PROGRAMS).
         name: "winsock_async_test",
+        cmdline: "qemu_exit run=winsock_async_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["winsock_async_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same under events=net,sample: the sampling interrupts and
+        // the net events written under the stack's lock preempt connect's
+        // thread often enough that the FD_CONNECT rounds hit the moment
+        // the endpoint once lost its handshake's report (every run
+        // without the fix). Kernel flags gala-um does not apply, so a
+        // scenario of its own.
+        name: "winsock_async_sampled",
         cmdline: "qemu_exit events=net,sample run=winsock_async_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["winsock_async_test: ok", "exited with status 0x00000000"],
@@ -33584,14 +33612,29 @@ fn judge_log(scenario: &Scenario, status: Option<i32>, timed_out: bool, serial: 
     })
 }
 
+/// The kernel's own `cmdline:` line (kernel/src/lib.rs), which repeats
+/// the scenario's command line: a scenario's expect lines are matched
+/// against the log without it, so text the command line carries (an
+/// `args=` of `echo hello`) never matches itself instead of the
+/// program's output.
+const CMDLINE_LINE: &str = "[info ] cmdline: ";
+
+fn without_cmdline(serial: &str) -> std::borrow::Cow<'_, str> {
+    if !serial.contains(CMDLINE_LINE) {
+        return serial.into();
+    }
+    serial.split_inclusive('\n').filter(|l| !l.starts_with(CMDLINE_LINE)).collect::<String>().into()
+}
+
 fn judge_log_inner(
     scenario: &Scenario,
     status: Option<i32>,
     timed_out: bool,
     serial: &str,
 ) -> Result {
+    let output = without_cmdline(serial);
     let missing: Vec<&str> =
-        scenario.expect.iter().copied().filter(|e| !serial.contains(e)).collect();
+        scenario.expect.iter().copied().filter(|e| !output.contains(e)).collect();
     if scenario.exit_status == XTASK_DUMPS {
         return match () {
             _ if !timed_out => Err(format!("expected to time out, QEMU exited with {status:?}")),
@@ -35470,6 +35513,21 @@ fn export_tests() -> Result {
     Ok(())
 }
 
+/// The files `export_tests` writes, relative to `user/bin` (the list
+/// `binaries` checks the tree and user/binaries.txt against).
+fn exported_files() -> Vec<String> {
+    let mut out: Vec<String> = USER_PROGRAMS
+        .iter()
+        .chain(GO_PROGRAMS)
+        .chain(USER_PROGRAMS_X86)
+        .map(|p| format!("{p}.exe"))
+        .collect();
+    out.extend(USER_DLLS.iter().chain(USER_DLLS_X86).map(|d| d.exported_as.to_string()));
+    out.extend(EXPORTED_TEST_DATA.iter().map(|(_, exported_as)| exported_as.to_string()));
+    out.extend(arm64_programs().iter().map(|p| format!("arm64/{p}.exe")));
+    out
+}
+
 fn copy(from: &Path, to: &Path) -> Result {
     fs::copy(from, to).map(drop).map_err(|e| format!("copying {from:?} to {to:?}: {e}"))
 }
@@ -36141,6 +36199,45 @@ mod judging {
         assert!(text.starts_with("first line\n"));
         assert!(text.contains("check \u{fffd} failed"));
         assert!(text.ends_with("last line\n"));
+    }
+
+    /// An expect line found only in the kernel's `cmdline:` line (the
+    /// scenario's own arguments) is missing: the program never wrote it.
+    #[test]
+    fn the_command_line_does_not_answer_for_the_program() {
+        let s = Scenario {
+            name: "x",
+            cmdline: "qemu_exit run=busybox.exe args=sh%20-c%20%22echo%20hello%22",
+            exit_status: QEMU_EXIT_SUCCESS,
+            expect: &["hello", "exited with status 0x00000000"],
+        };
+        let log = |output: &str| {
+            format!(
+                "[info ] firmware: UEFI x86_64\n[info ] cmdline: {:?}\n{output}\
+                 busybox.exe (pid 4) exited with status 0x00000000\n{BOOT_OK_MARKER}\n",
+                s.cmdline
+            )
+        };
+        let err = judge_log(&s, Some(QEMU_EXIT_SUCCESS), false, &log("")).unwrap_err();
+        assert!(err.contains(r#"lacks ["hello"]"#), "{err}");
+        assert!(judge_log(&s, Some(QEMU_EXIT_SUCCESS), false, &log("hello\n")).is_ok());
+        // Nothing else is taken out: an expect line the kernel logs right
+        // after the command line still counts.
+        let after = Scenario { expect: &["hhdm offset"], ..s };
+        let text = log("[info ] hhdm offset: 0xffff800000000000\n");
+        assert!(judge_log(&after, Some(QEMU_EXIT_SUCCESS), false, &text).is_ok());
+    }
+
+    /// Every program fault-test runs is one gala-um runs: a scenario
+    /// whose command line gains a kernel flag gala-um does not apply
+    /// leaves the list, and fault-test would refuse to start.
+    #[test]
+    fn every_fault_program_runs_in_gala_um() {
+        for p in FAULT_PROGRAMS.iter().chain(FAULT_SWEEPS) {
+            let s = scenarios().iter().find(|s| s.name == *p);
+            let s = s.unwrap_or_else(|| panic!("{p}: no such scenario"));
+            assert!(runs_in_um(s), "{p}: {}", um_gap(s).unwrap_or_default());
+        }
     }
 
     #[test]

@@ -346,6 +346,18 @@ pub extern "C" fn _wfreopen(path: *const u16, mode: *const u16, file: *mut u8) -
 /// __winitenv: the environment main got (set by __wgetmainargs).
 #[unsafe(no_mangle)]
 pub static mut __winitenv: *mut *mut u16 = null_mut();
+
+/// __p___winitenv: the address of `__winitenv`. mingw-w64's i686 startup
+/// code for a wide (`-municode`) program reaches it through this accessor
+/// and not through the data export, as it does `__initenv` through
+/// `__p___initenv`. msvcrt's (ucrtbase's startup is
+/// `_get_initial_wide_environment`).
+#[cfg(not(ucrt))]
+#[unsafe(no_mangle)]
+pub extern "C" fn __p___winitenv() -> *mut *mut *mut u16 {
+    &raw mut __winitenv
+}
+
 /// _wpgmptr: the program's path (set by __wgetmainargs).
 #[unsafe(no_mangle)]
 pub static mut _wpgmptr: *mut u16 = null_mut();

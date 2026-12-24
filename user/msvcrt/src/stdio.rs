@@ -989,6 +989,39 @@ pub extern "C" fn _stat64(path: *const u8, buf: *mut u8) -> i32 {
     0
 }
 
+/// _stat(path, buf) of the 64-bit msvcrt: `_stat64`'s answer in the
+/// 48-byte `struct _stat64i32` (mingw-w64's `_mingw_stat64.h`, which maps
+/// its `_stat64i32` to this export on 64-bit Windows): the fields of
+/// `_stat64` up to st_rdev, then st_size as an i32 at 20 and the three
+/// times as i64 at 24, 32 and 40. Nothing past the 48 bytes is written. A
+/// size st_size cannot hold gives -1 and EOVERFLOW (POSIX's answer for
+/// the same case; Windows' is not measured). The 32-bit msvcrt's `_stat`
+/// is the other layout (32-bit times) and is not exported there, nor in
+/// ucrtbase, which names its forms (`_stat64i32`, ucrt/compat.rs).
+#[cfg(all(not(target_arch = "x86"), not(ucrt)))]
+#[unsafe(no_mangle)]
+pub extern "C" fn _stat(path: *const u8, buf: *mut u8) -> i32 {
+    const EOVERFLOW: i32 = 132;
+    let mut wide = [0u8; 56];
+    if _stat64(path, wide.as_mut_ptr()) != 0 {
+        return -1;
+    }
+    let i64_at = |at: usize| i64::from_le_bytes(wide[at..at + 8].try_into().unwrap_or([0; 8]));
+    let Ok(size) = i32::try_from(i64_at(24)) else {
+        set_errno(EOVERFLOW);
+        return -1;
+    };
+    // SAFETY: the caller's struct _stat64i32 (48 bytes).
+    unsafe {
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), buf, 20);
+        core::ptr::write_unaligned(buf.add(20).cast::<i32>(), size);
+        core::ptr::write_unaligned(buf.add(24).cast::<i64>(), i64_at(32));
+        core::ptr::write_unaligned(buf.add(32).cast::<i64>(), i64_at(40));
+        core::ptr::write_unaligned(buf.add(40).cast::<i64>(), i64_at(48));
+    }
+    0
+}
+
 /// _filbuf: the refill behind mingw's inline getc (see Stream): the next
 /// byte, or -1 (EOF); `_cnt` is set back to 0.
 #[unsafe(no_mangle)]

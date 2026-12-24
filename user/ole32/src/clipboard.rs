@@ -8,9 +8,12 @@
 //! The init gate, as measured on Windows 11 24H2 and asserted by
 //! user/ole32_test: only OleSetClipboard reads OleInitialize's own
 //! per-thread count (lib.rs) and is refused with CO_E_NOTINITIALIZED
-//! until it stands. The other three never look at it, and
-//! OleIsCurrentClipboard answers S_FALSE in every state, a NULL argument
-//! included -- which is the answer Word's delay load is after.
+//! until it stands. The other three never look at it here, and
+//! OleIsCurrentClipboard answers S_FALSE, a NULL argument included --
+//! which is the answer Word's delay load is after: Windows' answer with
+//! OLE up, the state the test asks in. Where Windows faults inside ole32
+//! (OleGetClipboard(NULL), a read of address 0, measured on Windows
+//! Server 2025), gala answers rather than imitating the fault.
 //!
 //! The clipboard underneath is gala's Win32 one, the window station's
 //! (ARCHITECTURE "The clipboard"), reached through ntdll's services
@@ -96,9 +99,9 @@ pub extern "system" fn OleSetClipboard(data: *mut c_void) -> HResult {
 /// OleGetClipboard(ppDataObj): a data object for what is on the
 /// clipboard, Win32 formats wrapped included. gala has no such wrapper
 /// yet, so there is nothing to hand back; the gate is not consulted
-/// (measured). A NULL ppDataObj is E_INVALIDARG in every state, the
-/// argument checked before the clipboard is reached, which is what made
-/// that one measurable from a window station that refuses the clipboard.
+/// (measured). A NULL ppDataObj is E_INVALIDARG, the argument checked
+/// before the clipboard is reached; Windows faults on it instead (a read
+/// of address 0 inside ole32, measured), which gala does not imitate.
 #[unsafe(no_mangle)]
 pub extern "system" fn OleGetClipboard(out: *mut *mut c_void) -> HResult {
     if out.is_null() {
@@ -123,7 +126,8 @@ pub extern "system" fn OleFlushClipboard() -> HResult {
 /// OleIsCurrentClipboard(pDataObj): S_OK while that object is the one
 /// OleSetClipboard put on the clipboard, S_FALSE otherwise -- which is
 /// every state here, a NULL argument included, until a data object can
-/// be set at all. The gate is not consulted (measured).
+/// be set at all. The gate is not consulted. A thread without OLE up,
+/// where Windows faults, gets the same answer.
 #[unsafe(no_mangle)]
 pub extern "system" fn OleIsCurrentClipboard(_data: *mut c_void) -> HResult {
     reached(b"ole32.dll!OleIsCurrentClipboard", 0);

@@ -61,7 +61,7 @@ All must pass:
 cargo fmt --all
 # every clippy/build line CI runs (selected by content, not line number)
 grep -E '^ +cargo (clippy|build --release)' .github/workflows/ci.yml | sed 's/^ *//' | bash -e
-cargo xtask test            # stub-audit, host tests, alloc-audit, gala-um, replay, every boot scenario
+cargo xtask test            # lint, binaries, stub-audit, host tests, alloc-audit, gala-um, fault-test, replay, every boot scenario
 cargo xtask export-tests    # refresh user/bin (CI compares)
 cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
 ```
@@ -72,14 +72,27 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
   pull request cancels the older run). Work reaches main through a pull
   request once its checks are green, or by a direct push after the local
   gate (`cargo xtask test`) passed; main's ruleset allows both for now.
-  Its jobs:
+  The workflow's token can read the repository and nothing more
+  (`permissions: contents: read`), every checkout is made with
+  `persist-credentials: false` (no token is left in `.git/config` for a
+  build script or test program to read; nothing in CI pushes), and every
+  action is pinned by its commit with the tag beside it
+  (`actions/checkout@<sha> # v4.4.0`): a tag can be moved, a commit
+  cannot. Moving to a newer release means writing its commit
+  (`git ls-remote --tags https://github.com/actions/<name>` names the
+  commit each tag is at) and its tag, in every workflow that uses it.
+  Its jobs, and `ci-ok` after them ("The two pipelines stay apart"):
   - `linux` (Ubuntu 26.04): the format and clippy lines, `cargo xtask
     lx-expect && git diff --exit-code user/lx`, `cargo xtask test
-    --no-boot` (everything but the boots), `cargo xtask export-tests &&
-    git diff --exit-code user/bin` (checked-in binaries and transcripts
-    must match their sources) and `cargo xtask gen-trace && git diff
-    --exit-code user/d2d1 user/d3d10_1 user/xmllite` ("Generated
-    code").
+    --no-boot` (everything but the boots), `cargo xtask export-tests`
+    with an unchanged `user/bin` and `user/pk_install_test` after it
+    (checked-in binaries and transcripts must match their sources) and
+    `cargo xtask gen-trace && git diff --exit-code user/d2d1
+    user/d3d10_1 user/xmllite` ("Generated code").
+  - `binaries` (Ubuntu 26.04): every build script `user/binaries.txt`
+    names, run with Ubuntu's mingw-w64, clang, lld, Mono and glslang
+    packages (`cargo xtask binaries --build`), then an unchanged tree
+    ("Checked-in binaries").
 
 ### Generated code
 
@@ -327,6 +340,7 @@ alone prints the usage.
 | `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `um-test --interp`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
 | `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
+| `binaries [--build]` | check `user/binaries.txt` (what makes each checked-in binary export-tests does not) against the tree; `--build` runs every build script it names ("Checked-in binaries") |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
 | `hotswap-diff <old> <old.map> <new> <new.map>` | what `--hot-swap-unsafe` would patch in a DLL or the kernel, or why it refuses ("Hot swapping DLLs and the kernel into a snapshot") |
 | `iso [--name N] [--scenario S] [--file PATH[=DIR]]... [cmdline...]` | a bootable image ("Bootable images and USB sticks") |
@@ -577,7 +591,10 @@ ARCHITECTURE "Kernel command line").
 A boot scenario (`SCENARIOS` in xtask) is a kernel command line, the
 boot modules, the expected exit status and the lines its serial log must
 contain. Expected lines are only searched for, so a program that prints
-several similar steps labels each line with its step. An expected line
+several similar steps labels each line with its step. They are searched
+for in the log without the kernel's own `cmdline:` line, which repeats
+the command line: an `args=` of `echo hello` does not answer for the
+program's `hello`. An expected line
 never pins a measured number (a duration's leading digit): the program
 checks its own bounds (handover_test bounds a sleep by the measured
 pause) and the scenario expects only its label. The lists in
@@ -2808,9 +2825,14 @@ where the site learns it.
   otherwise runs the output through Jekyll, which drops files beginning
   with an underscore). The Website workflow asserts both survive a build.
 - Screenshots live in `web/public/shots/` and are listed in `content.ts` (`shots`).
-- **The roadmap section is read from `docs/ROADMAP.md`** (`web/src/roadmap.ts`,
-  imported with Vite's `?raw`): every row of the "Status at a glance"
-  tables that have a State column, with its ID, title and state. A
+- **The roadmap section is read from `docs/ROADMAP.md`** at build time:
+  `vite.config.ts`'s `roadmap` plugin reads the file, parses it with
+  `web/src/roadmap-parse.ts` and gives the page the result as the module
+  `virtual:roadmap` (`web/src/roadmap.ts` imports it): every row of the
+  "Status at a glance" tables that have a State column, with its ID,
+  title and state, and nothing else of the file, so the page's script
+  does not grow with the roadmap's notes (website.yml checks that no
+  asset carries the roadmap's text). A
   State cell must start with done, in progress, planned, later or
   parked (or name a step done, which counts as in progress); any other
   fails the build naming the row. A new or retitled row needs its title
@@ -2862,7 +2884,8 @@ where the site learns it.
   Pages source is "GitHub Actions"); the nightly schedule does the same
   when a newer page bundle was published. The build asserts what a silent
   regression would cost: the domain files, real markup rather than an
-  empty shell, the Arabic page present and right to left, the crawler files agreeing with each other, the
+  empty shell, the Arabic page present and right to left, the page's
+  script carrying the roadmap's rows and not its text, the crawler files agreeing with each other, the
   analytics script still carrying its site id, and the browser page
   published whole (both languages' pages, the service worker in both
   scopes, the home pages' links, the sitemap entry, every file of the
@@ -3071,22 +3094,32 @@ is arranged is easy to break:
   website-only merge starts no QEMU or Windows runner - and publishes no
   release either, since `release.yml` runs off CI's completion.
 - `ci.yml`'s **pull_request** trigger is deliberately *not* path-filtered.
-  The `linux` and `windows` checks are required by the `main-run-ci`
-  ruleset, and a workflow that a path filter skips never reports its
-  checks: the pull request then waits forever for a status that cannot
-  arrive. Instead ci.yml's first job, `changes`, compares the merge base
-  against the head, and the heavy jobs carry
+  The check the `main-run-ci` ruleset requires comes from ci.yml, and a
+  workflow that a path filter skips never reports its checks: the pull
+  request then waits forever for a status that cannot arrive. Instead
+  ci.yml's first job, `changes`, compares the merge base against the
+  head, and the heavy jobs carry
   `if: needs.changes.outputs.code == 'true'`, so on a website-only pull
-  request they are skipped (a skipped job reports a conclusion, which the
-  ruleset accepts) and nothing expensive runs.
+  request they are skipped and nothing expensive runs. The last job,
+  `ci-ok`, gathers every job's conclusion (`if: always()`) and accepts a
+  skipped job only when `changes` succeeded and said `code=false`: GitHub
+  counts a skipped required check as passed, so a required check that
+  can be skipped (a failed `changes` skips everything after it) would
+  let a pull request through with nothing run. `ci-ok` is the check to
+  require, and a new ci.yml job goes in its `needs`.
 
-- The one thing the website takes from the system is the published page
-  bundle of "gala in your browser" (above), and it takes it as a file
-  from the bucket, never by starting or waiting on a system run:
-  images.yml publishes it and does nothing to the site; website.yml's
-  schedule notices a newer one and rebuilds. A system change to the
-  loader (`wasm/js/`) therefore reaches the site a night later, or at
-  a manual run of the Website workflow.
+- The website takes two things from the system. The published page
+  bundle of "gala in your browser" (above) it takes as a file from the
+  bucket, never by starting or waiting on a system run: images.yml
+  publishes it and does nothing to the site; website.yml's schedule
+  notices a newer one and rebuilds. A system change to the loader
+  (`wasm/js/`) therefore reaches the site a night later, or at a manual
+  run of the Website workflow. The page's check (`web/check-try.mjs`)
+  imports `wasm/js/desktop-check.mjs`, the desktop checks `wasm-serve
+  --check` runs, from the same checkout: website.yml's path filters
+  name that file, so a change to it runs both pipelines (it is system
+  code to ci.yml's `changes` job): the pull request that changes the
+  checker also runs the website's build and check with it.
 
 Adding a required check, or moving the website out of `web/`, means
 revisiting all three.
@@ -3465,8 +3498,9 @@ Two rules when you touch either side:
 - **DLL tests in C** (`user/<dll>_test/main.c`, mingw; oleaut32_test,
   shlwapi_test, ole32_test, shell32_test, comdlg32_test, dbghelp_test,
   msvcrt_test; the 32-bit wow64_crt_test, "32-bit test programs"):
-  `build.sh` rebuilds the checked-in `user/bin/<name>.exe` (xtask does
-  not; run it after editing main.c and commit the binary).
+  `build.sh` rebuilds the checked-in `user/bin/<name>.exe` (not
+  export-tests: run it after editing main.c and commit the binary; CI's
+  `binaries` job reruns it, "Checked-in binaries").
   `user/msvcrt_test` builds against msvcrt's own stdio, and its main.c
   must also build with TinyCC's headers (the `tcc_self` scenario).
 - **C++ exception tests**: `user/cxx_eh_test` is C++ built with clang
@@ -3475,14 +3509,15 @@ Two rules when you touch either side:
   vcruntime140 (the JDK's, app-local); the binary is checked in and the
   build is reproducible. `throw.cpp` is `cxx_throw.exe` (a throw nothing
   catches: scenario `cxx_throw` checks the crash report's decoding of it;
-  run-all.ps1 expects its 0xe06d7363). Pitfall: Ubuntu 24.04's clang
-  18.1.3 does not finish main.cpp at -O1 with -fasync-exceptions (it
-  loops); `build.sh throw` builds cxx_throw.exe alone.
+  run-all.ps1 expects its 0xe06d7363). The checked-in binaries are
+  Ubuntu 26.04's clang 21 build. Pitfall: Ubuntu 24.04's clang 18.1.3
+  does not finish main.cpp at -O1 with -fasync-exceptions (it loops);
+  `build.sh throw` builds cxx_throw.exe alone.
 - **Managed (.NET) tests** are C# in `user/<name>/` built by its
   `build.sh` with Mono's `mcs` (apt package `mono-mcs`) into `user/bin`
-  (reproducible: the script pins the MVID and timestamp). CI does not
-  rebuild them, as for the other third-party-tool builds. FlaUI tests:
-  "FlaUI".
+  (reproducible: the script pins the MVID and timestamp); CI's
+  `binaries` job rebuilds them as it does every `build.sh` output
+  ("Checked-in binaries"). FlaUI tests: "FlaUI".
 
 ### ARM64 test programs (the aarch64 kernel)
 
@@ -3816,6 +3851,59 @@ something under `target/`): its bytes then change with that output, on
 every branch that changes it, and with whatever an earlier build left
 there (bench.exe embedded kernel32.dll; it now makes its test DLL
 itself).
+
+### Checked-in binaries
+
+Every executable in the tree is either remade by CI or pinned to the
+sources it came from, so an edit to a source without its binary fails a
+check:
+
+- `cargo xtask export-tests` writes gala's Rust test programs and DLLs
+  and their derived data (`exported_files()` in xtask lists them); the
+  `linux` job reruns it and requires `user/bin` and
+  `user/pk_install_test` unchanged.
+- `user/binaries.txt` names how every other one is made (its header
+  says the forms): `build <script>` for what a `build.sh` writes (the C,
+  C++ and C# tests, busybox, nginx, tcc, lua, sqlite and the rest),
+  `source` for files written by hand, `vendored` for bytes taken as they
+  are (THIRD_PARTY.md), and `pinned <sha256> <input>...` for the few CI
+  cannot remake byte for byte: the hash covers the file and the inputs
+  it is made from, so changing either without renewing the line fails.
+  The one pinned file is `user/wintrust_test/data/selfsigned.cab`,
+  whose `make_cab.py` signs with a key it makes on every run.
+- `cargo xtask binaries` (in `lint`, so in `cargo xtask test`) checks
+  the list against the tree: every file under `user/bin` is
+  export-tests' or listed, every other tracked file that starts with
+  `MZ` or `\x7fELF` is listed (but `user/lx/bin`'s, which `lx-expect`
+  rebuilds and checks), every listed path and script is tracked, and
+  every pinned hash holds.
+- CI's `binaries` job runs every listed script with the toolchains of
+  Ubuntu 26.04's archive (`cargo xtask binaries --build`; the plain
+  amd64 builds, as for `user/lx`) and requires an unchanged tree. So a
+  `build.sh` output is committed as that release's packages build it:
+  rebuild in an Ubuntu 26.04 machine or container (with the packages
+  the job installs) and commit what it writes. Another release's
+  mingw-w64 links other CRT imports (24.04's imports `_onexit` and
+  `_stat64` where 26.04's does not) and so other bytes.
+- A program rebuilt with a newer toolchain can import a function gala
+  does not export yet (26.04's nginx.exe imports msvcrt's `_stat`;
+  wow64_gui_test the 32-bit msvcrt's `__p___winitenv`): run the
+  program's scenarios after a rebuild, not only the comparison.
+- A checked-in binary can be older than its source: the binary is
+  what Windows ran, so checks added to the source after it was built
+  have never run there, however their comments read. The rebuilt
+  ole32_test.exe was the first to carry its clipboard checks on a
+  thread with no apartment, and Windows faulted in ole32 on the first
+  of them. Before calling a rebuilt test's Windows failure a toolchain
+  difference, compare what the two binaries call (the CHECK line
+  numbers in their `mov $<line>,%r8d` immediates say which source each
+  was built from). A C test prints `<name>: info step <what>` before
+  each step (ole32_test's `STEP`), so a fault inside a system DLL,
+  which leaves nothing of the program's own, shows the step it reached
+  as the report's line.
+- A new checked-in binary gets its line in the same commit; a new
+  `build.sh` that needs a package the job does not install adds it to
+  the job's install line.
 
 ### The Office survey (ROADMAP OF)
 
@@ -6472,7 +6560,12 @@ before blaming CI:
 `FAULT_RULES` (`heap:every:2`..`heap:every:499`, `heap:random:20`,
 `frame:every:3`, `frame:every:61`, `frame:random:20`, `net_tx:every:3`, a
 mixed rule; seeds 1-3; ARCHITECTURE "Fault injection") and sweeps
-`FAULT_SWEEPS`: about 3200 runs in about 40 s. Each run must end without a
+`FAULT_SWEEPS`: about 13,600 runs in under two minutes; `cargo xtask test`
+runs it after gala-um's scenarios (so CI's `linux` job does too), and a
+host test (`every_fault_program_runs_in_gala_um`) refuses a
+`FAULT_PROGRAMS` entry gala-um does not run (a kernel flag added to its
+command line takes it out: give the flagged run a scenario of its own,
+as `winsock_async_sampled` is). Each run must end without a
 panic, an abort, a hang (10 s) or a valid image reported as a bad one.
 `--sweep` fails each heap allocation of each program in turn
 (`heap:nth:k`), `--sweep=frame` each frame allocation, `--sweep=net_tx`

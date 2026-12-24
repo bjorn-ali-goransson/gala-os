@@ -29,7 +29,8 @@
  * iswupper (and iswcntrl, iswgraph, iswascii), _wtol and difftime; what
  * Git for Windows' curl imports: rand_s (two draws differ), _sys_nerr
  * (43) and _sys_errlist (strerror's texts); _snwprintf (what mingw's
- * inline swprintf calls) and wcsrchr, which waitidle_test needs. Built against msvcrt
+ * inline swprintf calls) and wcsrchr, which waitidle_test needs; what
+ * Nginx's OpenSSL imports: _stat (x64's 48-byte layout). Built against msvcrt
  * (not mingw's own stdio) by build.sh.
  * Prints "msvcrt_test: ok" or exits with the number of the failing check. */
 #define _CRT_RAND_S /* rand_s */
@@ -122,6 +123,28 @@ static void curl_checks(void) {
     for (int e = 0; e < _sys_nerr; e++)
         CHECK(strcmp(strerror(e), _sys_errlist[e]) == 0);
     CHECK(strcmp(strerror(_sys_nerr), "Unknown error") == 0);
+}
+
+/* Nginx's OpenSSL: _stat, which on x64 fills the 48-byte struct
+ * _stat64i32 (mingw-w64's _mingw_stat64.h: 64-bit times, a 32-bit
+ * size; the 64-bit msvcrt.dll's _stat) and writes nothing past it. */
+static void nginx_checks(void) {
+    FILE *f = fopen("ng_stat.txt", "w");
+    CHECK(f != NULL && fputs("abcdefg", f) >= 0);
+    fclose(f);
+    struct __utimbuf64 times = {1000000000, 1000000000};
+    CHECK(_wutime64(L"ng_stat.txt", &times) == 0);
+    union { struct _stat st; unsigned char bytes[64]; } u;
+    CHECK(sizeof u.st == 48);
+    memset(u.bytes, 0xaa, sizeof u.bytes);
+    CHECK(_stat("ng_stat.txt", &u.st) == 0);
+    CHECK(u.st.st_size == 7 && (u.st.st_mode & _S_IFMT) == _S_IFREG);
+    CHECK(u.st.st_mtime == 1000000000);
+    for (int i = 48; i < 64; i++) CHECK(u.bytes[i] == 0xaa);
+    CHECK(_stat(".", &u.st) == 0 && (u.st.st_mode & _S_IFMT) == _S_IFDIR);
+    CHECK(remove("ng_stat.txt") == 0);
+    errno = 0;
+    CHECK(_stat("ng_stat.txt", &u.st) == -1 && errno == ENOENT);
 }
 #endif
 
@@ -609,6 +632,7 @@ int main(void) {
         wide_checks();
         filezilla_checks();
         curl_checks();
+        nginx_checks();
     }
 #endif
 

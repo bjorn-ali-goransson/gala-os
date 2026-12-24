@@ -24,11 +24,17 @@ on:
       - web/**
       - docs/ROADMAP.md
       - .github/workflows/website.yml
+      # The page's check (web/check-try.mjs) imports the system's desktop
+      # checks; a change to them is the system's too (ci.yml runs it).
+      - wasm/js/desktop-check.mjs
   pull_request:
     paths:
       - web/**
       - docs/ROADMAP.md
       - .github/workflows/website.yml
+      # The page's check (web/check-try.mjs) imports the system's desktop
+      # checks; a change to them is the system's too (ci.yml runs it).
+      - wasm/js/desktop-check.mjs
   # Nightly, after images.yml (02:23 UTC) has published main's page
   # bundle: the site is rebuilt only when that bundle is newer than the
   # live page's (the `newer` job).
@@ -83,8 +89,10 @@ jobs:
     if: always() && (needs.newer.result == 'skipped' || needs.newer.outputs.build == 'true')
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
@@ -121,6 +129,27 @@ jobs:
           grep -q 'id="usb"' web/dist/ar/index.html
           grep -q 'hreflang="ar" href="https://gala-os.com/ar/"' web/dist/index.html
           grep -q "<loc>https://gala-os.com/ar/</loc>" web/dist/sitemap.xml
+      # The roadmap section's rows are parsed from docs/ROADMAP.md at
+      # build time (vite.config.ts's `roadmap` plugin), so the page's
+      # script carries IDs, titles and states and none of the roadmap's
+      # text. A build that went back to shipping the file would make every
+      # visitor download it (it was 70% of the script), so the middle of
+      # each long line of the roadmap must be in no asset.
+      - name: The page's script carries the roadmap's rows, not its text
+        run: |
+          node -e '
+            const fs = require("fs");
+            const assets = fs.readdirSync("web/dist/assets").map((n) => [n, fs.readFileSync(`web/dist/assets/${n}`, "utf8")]);
+            const lines = fs.readFileSync("docs/ROADMAP.md", "utf8").split("\n").filter((l) => l.length > 200);
+            if (lines.length === 0) throw new Error("docs/ROADMAP.md has no long line to look for");
+            for (const l of lines) {
+              const probe = l.slice(l.length / 2 - 40, l.length / 2 + 40);
+              for (const [n, text] of assets)
+                if (text.includes(probe)) throw new Error(`${n} carries the roadmap text "${probe}"`);
+            }
+            for (const [n] of assets) console.log(`${n}: ${fs.statSync(`web/dist/assets/${n}`).size} bytes`);
+            console.log(`none of the ${lines.length} long lines of docs/ROADMAP.md is in the assets`);
+          '
       # Losing the counter would show up only as traffic quietly going to
       # zero, weeks later. The site id is checked as well as the script:
       # a build that kept the tag but dropped the attribute would load
@@ -195,12 +224,12 @@ jobs:
         run: NODE_PATH="$(npm root -g)" npm run check-try -- "$RUNNER_TEMP/check-try.png"
       - name: Keep the page's screenshot (when the check failed)
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: check-try
           path: ${{ runner.temp }}/check-try.png
           if-no-files-found: ignore
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:
           path: web/dist
 
@@ -221,7 +250,7 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
       # IndexNow tells Bing, Yandex, Seznam and Naver that the page changed,
       # instead of waiting for them to come back on their own schedule.
       # Google does not take part: it finds the page through robots.txt's

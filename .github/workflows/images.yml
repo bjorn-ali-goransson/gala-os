@@ -81,10 +81,11 @@ jobs:
             echo "current=true" >> "$GITHUB_OUTPUT"
             echo "Building $sha (the image was ${built:-none})." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.head.outputs.current == 'true'
         with:
           ref: ${{ env.SHA }}
+          persist-credentials: false
       - name: Free disk space (the runner's Android, .NET and GHC toolchains; gala needs none)
         if: steps.head.outputs.current == 'true'
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
@@ -92,7 +93,7 @@ jobs:
       # image build's; sources dated for cargo by restore-mtimes.sh.
       - name: Restore the build cache
         if: steps.head.outputs.current == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -120,7 +121,7 @@ jobs:
         run: .github/apt-install.sh xorriso
       - name: Install Go (the x86_64 demo's Go programs; pinned in xtask GO_TOOLCHAIN)
         if: steps.head.outputs.current == 'true' && matrix.arch == 'x86_64'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.24.7"
           cache: false
@@ -145,7 +146,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Save the build cache
         if: steps.head.outputs.current == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -225,10 +226,11 @@ jobs:
             echo "current=true" >> "$GITHUB_OUTPUT"
             echo "Building the page bundle of $sha (it was ${built:-none})." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.head.outputs.current == 'true'
         with:
           ref: ${{ env.SHA }}
+          persist-credentials: false
       - name: Install toolchain
         if: steps.head.outputs.current == 'true'
         run: rustup show active-toolchain || rustup toolchain install
@@ -277,7 +279,7 @@ jobs:
             aws s3 cp "out/page/$f" "$PAGE/$f" --content-type "$(ctype "$f")" --cache-control no-cache --no-progress
           done
           aws s3 cp out/page/manifest.json "$PAGE/manifest.json" --content-type application/json --cache-control no-cache --no-progress
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: steps.head.outputs.current == 'true'
         with:
           node-version: "24"

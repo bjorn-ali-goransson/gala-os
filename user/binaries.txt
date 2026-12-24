@@ -1,0 +1,94 @@
+# What makes each checked-in binary that `cargo xtask export-tests` does
+# not (xtask/src/binaries.rs; WORKFLOW "Checked-in binaries"). One file
+# per line, then how it is made:
+#   build <script> [<prebuilt file>...]  the script writes it, with
+#       Ubuntu 26.04's toolchains; CI runs every script
+#       (`cargo xtask binaries --build`) and requires an unchanged tree
+#   export-tests   written by export-tests' derived data
+#   source         written by hand
+#   vendored       bytes taken unmodified from elsewhere (THIRD_PARTY.md)
+#   pinned <sha256> <input>...  CI cannot remake it to the same bytes
+#       (said above the line); the hash is of `sha256sum <file> <input>...`
+#       run from the repository root, renewed when either is remade
+# `cargo xtask binaries` (part of `cargo xtask lint`) checks this list:
+# every file under user/bin is export-tests' or here, and every other
+# checked-in executable (but user/lx/bin's, lx-expect's) is here.
+
+# user/bin: gala's C, C++ and C# tests and the third-party programs.
+user/bin/busybox.exe                 build user/busybox/build.sh
+user/bin/cfgmgr32_test.exe           build user/cfgmgr32_test/build.sh
+user/bin/comctl32_test.exe           build user/comctl32_test/build.sh
+user/bin/comdlg32_test.exe           build user/comdlg32_test/build.sh
+user/bin/controls_test.exe           build user/controls_test/build.sh
+user/bin/credman_test.exe            build user/credman_test/build.sh
+user/bin/wow64_credman_test.exe      build user/credman_test/build.sh
+user/bin/cxx_eh_test.exe             build user/cxx_eh_test/build.sh
+user/bin/cxx_throw.exe               build user/cxx_eh_test/build.sh
+user/bin/d2d1_device_test.exe        build user/d2d1_device_test/build.sh
+user/bin/d3d10_1_test.exe            build user/d3d10_1_test/build.sh
+user/bin/d3d11_inline_copy_test.exe  build user/d3d11_inline_copy_test/build.sh
+user/bin/d3d11_keyedmutex_test.exe   build user/d3d11_keyedmutex_test/build.sh
+user/bin/d3d11_test.exe              build user/d3d11_test/build.sh
+user/bin/dbghelp_test.exe            build user/dbghelp_test/build.sh
+user/bin/dotnet_hello.dll            build user/dotnet_hello/build.sh
+user/bin/filezilla_flaui.dll         build user/flaui_test/build.sh target/prebuilt/flaui-core/lib/net8.0-windows7.0/FlaUI.Core.dll target/prebuilt/flaui-uia3/lib/net8.0-windows7.0/FlaUI.UIA3.dll target/prebuilt/uiautomation-interop/lib/netcoreapp3.0/Interop.UIAutomationClient.dll
+user/bin/flaui_target.exe            build user/flaui_test/build.sh
+user/bin/flaui_test.dll              build user/flaui_test/build.sh target/prebuilt/flaui-core/lib/net8.0-windows7.0/FlaUI.Core.dll target/prebuilt/flaui-uia3/lib/net8.0-windows7.0/FlaUI.UIA3.dll target/prebuilt/uiautomation-interop/lib/netcoreapp3.0/Interop.UIAutomationClient.dll
+user/bin/gdi32_test.exe              build user/gdi32_test/build.sh
+user/bin/gl_test.exe                 build user/gl_test/build.sh
+user/bin/hook_test.exe               build user/hook_test/build.sh
+user/bin/lua.tar                     build user/lua/build.sh
+user/bin/memload_test.exe            build user/memload_test/build.sh
+user/bin/mlang_test.exe              build user/mlang_test/build.sh
+user/bin/moniker_test.exe            build user/moniker_test/build.sh
+user/bin/msctf_test.exe              build user/msctf_test/build.sh
+user/bin/msvcrt_test.exe             build user/msvcrt_test/build.sh
+user/bin/netprofm_test.exe           build user/netprofm_test/build.sh
+user/bin/nginx.exe                   build user/nginx/build.sh
+user/bin/ole32_test.exe              build user/ole32_test/build.sh
+user/bin/oleaut32_test.exe           build user/oleaut32_test/build.sh
+user/bin/olelink_test.exe            build user/olelink_test/build.sh
+user/bin/oleload_test.exe            build user/oleload_test/build.sh
+user/bin/richedit_test.exe           build user/richedit_test/build.sh
+user/bin/shell32_test.exe            build user/shell32_test/build.sh
+user/bin/shlwapi_test.exe            build user/shlwapi_test/build.sh
+user/bin/wow64_shlwapi_test.exe      build user/shlwapi_test/build.sh
+user/bin/sqlite-amalgamation.zip     build user/sqlite/build.sh
+user/bin/stg_test.exe                build user/stg_test/build.sh
+user/bin/tcc.tar                     build user/tcc/build.sh
+user/bin/uia_chromium_test.exe       build user/uia_chromium_test/build.sh
+user/bin/uia_test.exe                build user/uia_test/build.sh
+user/bin/uipi_test.exe               build user/uipi_test/build.sh
+user/bin/urlmon_test.exe             build user/urlmon_test/build.sh
+user/bin/user32_test.exe             build user/user32_test/build.sh
+user/bin/usp10_test.exe              build user/usp10_test/build.sh
+user/bin/vk_share_test.exe           build user/vk_share_test/build.sh
+user/bin/vk_test.exe                 build user/vk_test/build.sh
+user/bin/waitidle_child.exe          build user/waitidle_test/build.sh
+user/bin/waitidle_test.exe           build user/waitidle_test/build.sh
+user/bin/wow64_waitidle_child.exe    build user/waitidle_test/build.sh
+user/bin/wow64_waitidle_test.exe     build user/waitidle_test/build.sh
+user/bin/wbemprox_test.exe           build user/wbemprox_test/build.sh
+user/bin/windows_across_test.exe     build user/windows_across_test/build.sh
+user/bin/winevent_test.exe           build user/winevent_test/build.sh
+user/bin/winhttp_test.exe            build user/winhttp_test/build.sh
+user/bin/wininet_test.exe            build user/wininet_test/build.sh
+user/bin/wow64_wininet_test.exe      build user/wininet_test/build.sh
+user/bin/wow64_c_test.exe            build user/wow64_c_test/build.sh
+user/bin/wow64_crt_test.exe          build user/wow64_crt_test/build.sh
+user/bin/wow64_gui_test.exe          build user/wow64_gui_test/build.sh
+user/bin/wow64_sock_test.exe         build user/wow64_sock_test/build.sh
+user/bin/README.md                   source
+user/bin/run-all.ps1                 source
+
+# Outside user/bin.
+user/kernel32_clr_test/x86_native.dll                   build user/dotnet_hello/build.sh
+user/pk_install_test/source/installers/innosetup-2.0.exe export-tests
+user/pk_install_test/source/installers/pknsis-1.0.0.exe export-tests
+user/pk_install_test/source/installers/pknsis-1.1.0.exe export-tests
+# Wine's SelfSignedFile32/64 test images (THIRD_PARTY.md).
+user/wintrust_test/data/selfsigned32.exe                vendored
+user/wintrust_test/data/selfsigned64.exe                vendored
+# make_cab.py makes a new signing key on every run, so no two runs give
+# the same bytes: the checked-in cabinet is the one of record.
+user/wintrust_test/data/selfsigned.cab pinned 0d8182b7ca091f5be085bbdcd71445fa168b2276b197c8b4efd03add5d045ab1 user/wintrust_test/data/make_cab.py

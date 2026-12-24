@@ -5891,7 +5891,11 @@ share it (LX seam 4; the Linux side is `lx::file`, "The lx module"):
   (FILE_DEVICE_NULL); kernel32 maps the DOS name `NUL` to `\??\NUL`.
 - **Win32 paths** (kernel32's `full_path`, under every file function and
   GetFullPathNameW): relative paths join the current directory, a
-  leading separator takes the current drive, `.`/`..` are resolved. An
+  leading separator takes the current drive, a drive-relative `X:rel`
+  joins the current directory when it is on drive X (so `X:` alone is
+  the current directory, and msvcrt's `_chdrive` of the current drive
+  moves nothing) and otherwise the `=X:` environment variable's
+  directory or X's root, `.`/`..` are resolved. An
   empty path names nothing: ERROR_PATH_NOT_FOUND, never the current
   directory (`kernel32_file_test`; ledger `kernel32.dll!empty path`).
   Invariant: no path function turns "" into a real path. A program that
@@ -9454,14 +9458,17 @@ What CoreCLR imports, and what UI Automation needs (`com_test`,
   OleUninitialize with the count already at zero does nothing whatever,
   the COM count included, which is what makes an unbalanced call
   survivable rather than a stolen apartment. The other three never
-  gate, and OleIsCurrentClipboard is S_FALSE in every state, a NULL
-  argument included: the pointer is not read, as on Windows, where
+  gate in gala, and OleIsCurrentClipboard is S_FALSE in every state, a
+  NULL argument included: the pointer is not read, as on Windows, where
   `(IDataObject *)1` and 0xdeadbeef are answered rather than faulted on,
   so the function compares an address against whatever this process last
   published and does nothing else; the documented OLE_E_NOTRUNNING never
-  appears, not even with no apartment at all. OleGetClipboard(NULL) is
-  E_INVALIDARG in every state, its argument checked before the clipboard
-  is reached. OleSetClipboard(NULL), the documented way to clear the
+  appears. These answers are Windows' with OLE up (OleInitialize
+  standing), the state `ole32_test` asks them in. OleGetClipboard(NULL)
+  faults inside Windows' ole32 (a read of address 0, measured on CI's
+  Windows Server 2025, with OLE up as without it); gala answers
+  E_INVALIDARG, its argument checked before the clipboard is reached,
+  rather than imitating the fault, and the test does not ask it. OleSetClipboard(NULL), the documented way to clear the
   clipboard, clears the window station's. Limit: a data object has
   nowhere to go while a delayed-rendering entry is kept but never
   rendered (ROADMAP LD step 3), because publishing its formats means
@@ -27833,13 +27840,14 @@ the caller then fails as it would for real.
   around host code inside it (thread creation, page-table bookkeeping,
   console output), so only the NT layer's allocations fail.
 - **Tests**: host unit tests (parsing, counting, the random mode's
-  repeatability). `cargo xtask fault-test` runs FAULT_PROGRAMS (27
+  repeatability). `cargo xtask fault-test` runs FAULT_PROGRAMS (28
   programs, among them go_hello) in gala-um under FAULT_RULES (heap
   every:2..499, random with three seeds, frame and net_tx rules) plus
   the whole heap sweep of FAULT_SWEEPS (hello, pipe_test,
-  exception_test: programs that found bugs), about 3200 runs in about
-  40 s, and checks each run ends without a panic, an abort (an
-  infallible allocation), a hang or a valid image reported as a bad one;
+  exception_test: programs that found bugs), about 13,600 runs in under
+  two minutes, and checks each run ends without a panic, an abort (an
+  infallible allocation), a hang or a valid image reported as a bad one
+  (`cargo xtask test` runs it, so CI does);
   `--sweep[=point]` fails each occurrence of a program in turn
   (`heap:nth:k` for every k: about 14,800 runs, four minutes; `frame`:
   about 3,500). QEMU scenarios `failpoint_heap`, `failpoint_frame`,

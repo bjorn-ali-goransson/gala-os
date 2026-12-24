@@ -256,8 +256,8 @@ export const ar: Record<string, string> = {
     "تسلّم النواة العاملة الجهاز إلى صورة نواة جديدة دون إعادة تشغيل، حتى لو كانت إصدارًا أحدث، وتستمر البرامج في العمل: تُعاد الطلبات المعلّقة للخيوط المحجوبة وتبقى اتصالات TCP وUDP المفتوحة.",
   "Consoles, jobs, pipe and completion-port requests in flight, the desktop and its windows, IPv6 and raw sockets. While a program uses one of these, a handover refuses and says why.":
     "وحدات التحكم والمهام وطلبات الأنابيب ومنافذ الإكمال الجارية، وسطح المكتب ونوافذه، وIPv6 والمقابس الخام. ما دام برنامج يستخدم أحدها، يرفض التسليم ويذكر السبب.",
-  "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images.":
-    "يُتحقّق من كل ملف إقلاع مقابل بصمته، وتتحقّق النواة من بيان موقّع بـ Ed25519 قبل كل تسليم أيضًا، ويرفض حدّ أدنى للتراجع الصور الأقدم.",
+  "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The images offered for download are each signed with a key made for that build and numbered release 1, so the floor does not yet refuse an older one; a release signing key comes with the updater.":
+    "يُتحقّق من كل ملف إقلاع مقابل بصمته، وتتحقّق النواة من بيان موقّع بـ Ed25519 قبل كل تسليم أيضًا، ويرفض حدّ أدنى للتراجع الصور الأقدم. أما الصور المتاحة للتنزيل فكلٌّ منها موقّع بمفتاح أُنشئ لبنائه ومرقّم بالإصدار 1، فلا يرفض الحدّ بعدُ صورةً أقدم؛ ويأتي مفتاح لتوقيع الإصدارات مع أداة التحديث.",
   "The chain of trust started from the firmware's own keys, and a release signing key.":
     "سلسلة الثقة بدءًا من مفاتيح البرنامج الثابت نفسه، ومفتاح لتوقيع الإصدارات.",
   "The Windows personality":
