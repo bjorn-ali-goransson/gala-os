@@ -81,12 +81,20 @@ extern "system" fn cancelling_apc(context: usize, _low: u32, _high: i32) {
 /// NtSetTimer, for the thread that sets a timer and ends.
 static SET: AtomicU64 = AtomicU64::new(0);
 
-/// Sets timer `h` (a 20 ms periodic timer with an APC) and ends.
+/// The system time just before `set_and_exit` set its timer.
+static SET_AT: AtomicU64 = AtomicU64::new(0);
+
+/// How long `set_and_exit`'s timer runs before its first expiry.
+const ENDED_DUE: i64 = 200 * MS;
+
+/// Sets timer `h` (a periodic timer with an APC, ENDED_DUE to its first
+/// expiry) and ends.
 extern "C" fn set_and_exit(h: usize) -> ! {
     // SAFETY: NtSetTimer's address, stored before this thread started.
     let set = unsafe { core::mem::transmute::<usize, Set>(SET.load(Ordering::SeqCst) as usize) };
-    let due = -20 * MS;
+    let due = -ENDED_DUE;
     let mut previous = 0;
+    SET_AT.store(now() as u64, Ordering::SeqCst);
     let s = set(Handle(h), &due, timer_apc as *const () as usize, 0, 0, 20, &mut previous);
     exit_thread(s)
 }
@@ -254,13 +262,33 @@ fn run() -> Result<(), u32> {
 
     // The thread that set a timer with a routine ends: the timer is
     // cancelled, its state unchanged (not signaled: it never expired).
+    // That says something only if the thread ended before the timer was
+    // due: a thread held off the processor between setting it and ending
+    // (a loaded machine, on Windows as well) sees it expire first. The
+    // thread notes the time before it sets the timer and this thread the
+    // time its wait for the thread returns: within the due time (less two
+    // ticks of the system time's resolution) the thread ended before the
+    // expiry; otherwise the round proves nothing, says so, and is run
+    // again, five rounds at most.
     SET.store(set as u64, Ordering::SeqCst);
-    c.st(api.arm(t, -100 * SECOND, 0), ok)?; // not signaled
-    let (s, thread, _) = create_thread(set_and_exit, t.0, false);
-    c.st(s, ok)?;
-    c.st(wait(thread, Some(-5 * SECOND)), ok)?;
-    close(thread);
-    c.st(wait(t, Some(-200 * MS)), STATUS_TIMEOUT)?;
+    let mut ended_before_due = false;
+    for _ in 0..5 {
+        c.st(api.arm(t, -100 * SECOND, 0), ok)?; // not signaled
+        let (s, thread, _) = create_thread(set_and_exit, t.0, false);
+        c.st(s, ok)?;
+        c.st(wait(thread, Some(-5 * SECOND)), ok)?;
+        let ended = now() - SET_AT.load(Ordering::SeqCst) as i64;
+        close(thread);
+        if ended + 2 * 16 * MS < ENDED_DUE {
+            ended_before_due = true;
+            break;
+        }
+        print("timer_test: info the thread setting the timer ended ");
+        write_file(stdout(), &hex32((ended / MS) as u32));
+        print(" ms (hex) after setting it, not before it was due; again\r\n");
+    }
+    c.ok(ended_before_due, 0)?;
+    c.st(wait(t, Some(-ENDED_DUE)), STATUS_TIMEOUT)?;
     c.eq(api.state(t).2.into(), 0)?;
     c.eq(APC_CALLS.load(Ordering::SeqCst), 0)?;
     close(t);
