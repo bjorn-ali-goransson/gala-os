@@ -61,7 +61,7 @@ All must pass:
 cargo fmt --all
 # every clippy/build line CI runs (selected by content, not line number)
 grep -E '^ +cargo (clippy|build --release)' .github/workflows/ci.yml | sed 's/^ *//' | bash -e
-cargo xtask test            # lint, binaries, stub-audit, host tests, alloc-audit, gala-um, replay, every boot scenario
+cargo xtask test            # lint, binaries, stub-audit, host tests, alloc-audit, gala-um, fault-test, replay, every boot scenario
 cargo xtask export-tests    # refresh user/bin (CI compares)
 cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
 ```
@@ -591,7 +591,10 @@ ARCHITECTURE "Kernel command line").
 A boot scenario (`SCENARIOS` in xtask) is a kernel command line, the
 boot modules, the expected exit status and the lines its serial log must
 contain. Expected lines are only searched for, so a program that prints
-several similar steps labels each line with its step. An expected line
+several similar steps labels each line with its step. They are searched
+for in the log without the kernel's own `cmdline:` line, which repeats
+the command line: an `args=` of `echo hello` does not answer for the
+program's `hello`. An expected line
 never pins a measured number (a duration's leading digit): the program
 checks its own bounds (handover_test bounds a sleep by the measured
 pause) and the scenario expects only its label. The lists in
@@ -3105,13 +3108,18 @@ is arranged is easy to break:
   let a pull request through with nothing run. `ci-ok` is the check to
   require, and a new ci.yml job goes in its `needs`.
 
-- The one thing the website takes from the system is the published page
-  bundle of "gala in your browser" (above), and it takes it as a file
-  from the bucket, never by starting or waiting on a system run:
-  images.yml publishes it and does nothing to the site; website.yml's
-  schedule notices a newer one and rebuilds. A system change to the
-  loader (`wasm/js/`) therefore reaches the site a night later, or at
-  a manual run of the Website workflow.
+- The website takes two things from the system. The published page
+  bundle of "gala in your browser" (above) it takes as a file from the
+  bucket, never by starting or waiting on a system run: images.yml
+  publishes it and does nothing to the site; website.yml's schedule
+  notices a newer one and rebuilds. A system change to the loader
+  (`wasm/js/`) therefore reaches the site a night later, or at a manual
+  run of the Website workflow. The page's check (`web/check-try.mjs`)
+  imports `wasm/js/desktop-check.mjs`, the desktop checks `wasm-serve
+  --check` runs, from the same checkout: website.yml's path filters
+  name that file, so a change to it runs both pipelines (it is system
+  code to ci.yml's `changes` job): the pull request that changes the
+  checker also runs the website's build and check with it.
 
 Adding a required check, or moving the website out of `web/`, means
 revisiting all three.
@@ -6540,7 +6548,12 @@ before blaming CI:
 `FAULT_RULES` (`heap:every:2`..`heap:every:499`, `heap:random:20`,
 `frame:every:3`, `frame:every:61`, `frame:random:20`, `net_tx:every:3`, a
 mixed rule; seeds 1-3; ARCHITECTURE "Fault injection") and sweeps
-`FAULT_SWEEPS`: about 3200 runs in about 40 s. Each run must end without a
+`FAULT_SWEEPS`: about 13,600 runs in under two minutes; `cargo xtask test`
+runs it after gala-um's scenarios (so CI's `linux` job does too), and a
+host test (`every_fault_program_runs_in_gala_um`) refuses a
+`FAULT_PROGRAMS` entry gala-um does not run (a kernel flag added to its
+command line takes it out: give the flagged run a scenario of its own,
+as `winsock_async_sampled` is). Each run must end without a
 panic, an abort, a hang (10 s) or a valid image reported as a bad one.
 `--sweep` fails each heap allocation of each program in turn
 (`heap:nth:k`), `--sweep=frame` each frame allocation, `--sweep=net_tx`

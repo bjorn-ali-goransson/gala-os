@@ -70,11 +70,17 @@ including those for the Linux personality, are in `CLEAN_ROOM.md`.
 
 ## Tech stack
 
-- Rust, `no_std` plus `alloc`, x86_64 only.
+- Rust, `no_std` plus `alloc`. One kernel, four platforms: x86_64 on
+  bare metal (the main one), aarch64 on bare metal (in progress, QEMU's
+  `virt` machine; ROADMAP AR), gala-um (the kernel as a Linux host
+  process, `docs/GALA_UM.md`) and WebAssembly (in a browser or Node,
+  `docs/GALA_WEB.md`; published at gala-os.com/try).
 - Limine bootloader; hybrid images that boot on UEFI and BIOS.
 - Developed and tested in QEMU (KVM when available), with virtio devices
-  for disk, network and display.
-- Display: the bootloader's framebuffer (UEFI GOP) or a virtio-gpu (2D).
+  for disk, network and display, and the AHCI, NVMe and USB devices a PC
+  has (ROADMAP HW).
+- Display: the bootloader's framebuffer (UEFI GOP) or a virtio-gpu (2D
+  scan-out; OpenGL and Vulkan render in software, ROADMAP GPU).
 - C-layout Windows structures generated from mingw-w64 headers with
   `bindgen`, as `#[repr(C)]`.
 - `unsafe` confined to a thin, reviewed layer (the list is in

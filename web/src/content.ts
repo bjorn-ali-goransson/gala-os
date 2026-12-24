@@ -82,7 +82,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "Signed system images",
         path: "kernel/src/trust",
         status: "works",
-        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images.",
+        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The images offered for download are each signed with a key made for that build and numbered release 1, so the floor does not yet refuse an older one; a release signing key comes with the updater.",
       },
       {
         name: "Over-the-air updates",

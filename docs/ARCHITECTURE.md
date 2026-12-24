@@ -27837,13 +27837,14 @@ the caller then fails as it would for real.
   around host code inside it (thread creation, page-table bookkeeping,
   console output), so only the NT layer's allocations fail.
 - **Tests**: host unit tests (parsing, counting, the random mode's
-  repeatability). `cargo xtask fault-test` runs FAULT_PROGRAMS (27
+  repeatability). `cargo xtask fault-test` runs FAULT_PROGRAMS (28
   programs, among them go_hello) in gala-um under FAULT_RULES (heap
   every:2..499, random with three seeds, frame and net_tx rules) plus
   the whole heap sweep of FAULT_SWEEPS (hello, pipe_test,
-  exception_test: programs that found bugs), about 3200 runs in about
-  40 s, and checks each run ends without a panic, an abort (an
-  infallible allocation), a hang or a valid image reported as a bad one;
+  exception_test: programs that found bugs), about 13,600 runs in under
+  two minutes, and checks each run ends without a panic, an abort (an
+  infallible allocation), a hang or a valid image reported as a bad one
+  (`cargo xtask test` runs it, so CI does);
   `--sweep[=point]` fails each occurrence of a program in turn
   (`heap:nth:k` for every k: about 14,800 runs, four minutes; `frame`:
   about 3,500). QEMU scenarios `failpoint_heap`, `failpoint_frame`,
