@@ -1056,8 +1056,13 @@ fn resolve_dots(dir: &mut [u16]) -> usize {
 fn open_dll(dir: &[u16], dll: &[u8]) -> Result<usize, u32> {
     let mut path = [0u16; 300];
     let prefix = *b"\\??\\";
-    if prefix.len() + dir.len() + dll.len() > path.len() {
-        return Err(STATUS_DLL_NOT_FOUND);
+    let mut units = [0u16; MAX_COMPONENT + 4];
+    let units_len = name_units(dll, &mut units);
+    let file = &units[..units_len];
+    if prefix.len() + dir.len() + file.len() > path.len() {
+        // Longer than any path gala keeps (MAX_PATH, with room for a
+        // directory's `.` and `..` to come out).
+        return Err(refuse(b"ntdll.dll!LdrLoadDll(path too long)", dir.len() + file.len()));
     }
     for (i, &b) in prefix.iter().enumerate() {
         path[i] = u16::from(b);
@@ -1069,10 +1074,8 @@ fn open_dll(dir: &[u16], dll: &[u8]) -> Result<usize, u32> {
         *slot = if c == u16::from(b'/') { u16::from(b'\\') } else { c };
     }
     let dir_len = resolve_dots(&mut path[prefix.len()..prefix.len() + dir.len()]);
-    let total = prefix.len() + dir_len + dll.len();
-    for (i, &b) in dll.iter().enumerate() {
-        path[prefix.len() + dir_len + i] = u16::from(b);
-    }
+    let total = prefix.len() + dir_len + file.len();
+    path[prefix.len() + dir_len..total].copy_from_slice(file);
     let name = UnicodeString {
         length: (total * 2) as u16,
         maximum_length: (total * 2) as u16,
@@ -1163,14 +1166,19 @@ pub(crate) const MODULE_COUNT: usize = MAX_MODULES;
 /// DLLs one module imports from (ucrtbase alone imports from about 30
 /// api-ms-win-core sets).
 const MAX_DEPENDENCIES: usize = 64;
-const MAX_NAME: usize = 64;
+/// A module's base name in bytes: its file name (at most 255 UTF-16
+/// units, a component's limit), lowercased, as UTF-8 (at most 3 bytes a
+/// unit), with ".dll" appended.
+const MAX_NAME: usize = 3 * MAX_COMPONENT + 4;
+/// The longest file name a path's component may be (UTF-16 units).
+const MAX_COMPONENT: usize = 255;
 /// The longest module path kept.
 const MAX_PATH: usize = 260;
 /// Reference count of modules that are never unloaded (ntdll, the exe).
 const PINNED: u32 = u32::MAX;
 
 /// A loaded image: its base (0 for a free slot), reference count, base
-/// name (lowercase ASCII), whether DllMain has seen DLL_PROCESS_ATTACH,
+/// name (lowercased, UTF-8), whether DllMain has seen DLL_PROCESS_ATTACH,
 /// and the modules its imports hold references on.
 #[derive(Clone, Copy)]
 struct Module {
@@ -1872,18 +1880,18 @@ fn find_module(name: &[u8]) -> Option<usize> {
 /// `\`, `.` and `..` resolved). Another directory's DLL of that name is
 /// another module.
 fn find_module_at(dir: &[u16], name: &[u8]) -> Option<usize> {
+    let mut units = [0u16; MAX_COMPONENT + 4];
+    let units_len = name_units(name, &mut units);
     let mut want = [0u16; MAX_PATH];
-    if dir.len() + name.len() > want.len() {
+    if dir.len() + units_len > want.len() {
         return None;
     }
     for (slot, &c) in want.iter_mut().zip(dir) {
         *slot = if c == u16::from(b'/') { u16::from(b'\\') } else { c };
     }
     let n = resolve_dots(&mut want[..dir.len()]);
-    for (i, &b) in name.iter().enumerate() {
-        want[n + i] = u16::from(b);
-    }
-    let want = &want[..n + name.len()];
+    want[n..n + units_len].copy_from_slice(&units[..units_len]);
+    let want = &want[..n + units_len];
     let fold = |c: u16| if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) { c + 32 } else { c };
     with_modules(|m| {
         m.iter().position(|m| {
@@ -1912,31 +1920,75 @@ fn add_module(name: &[u8], base: usize, refs: u32) -> Result<usize, u32> {
     })
 }
 
-/// A module's normalized name: the file part of `path`, lowercased, with
-/// ".dll" appended if it has no extension.
+/// Records why the loader refused a module name or path, with a detail
+/// (its length), in the ledger: such a refusal is never silent.
+fn refuse(what: &[u8], detail: usize) -> u32 {
+    GalaRecordMissing(what.as_ptr(), what.len(), 2, detail as u64);
+    STATUS_DLL_NOT_FOUND
+}
+
+/// A module's normalized name: the file part of `path` (its last
+/// component; the directories before it may hold any character and be of
+/// any length), lowercased, as UTF-8, with ".dll" appended if it has no
+/// extension. A file name over 255 units (no file system has one) or one
+/// that is not UTF-16 (an unpaired surrogate) is refused, with a ledger
+/// row.
 fn normalize(path: impl Iterator<Item = u16>, out: &mut [u8; MAX_NAME]) -> Result<usize, u32> {
-    let mut n = 0;
-    let mut dot = false;
+    let mut part = [0u16; MAX_COMPONENT];
+    let (mut n, mut over) = (0usize, 0usize);
     for c in path {
         if c == u16::from(b'\\') || c == u16::from(b'/') {
-            n = 0;
-            dot = false;
+            (n, over) = (0, 0);
             continue;
         }
-        let c = u8::try_from(c).ok().filter(u8::is_ascii).ok_or(STATUS_DLL_NOT_FOUND)?;
-        *out.get_mut(n).ok_or(STATUS_DLL_NOT_FOUND)? = c.to_ascii_lowercase();
-        dot |= c == b'.';
-        n += 1;
+        match part.get_mut(n) {
+            Some(slot) => {
+                *slot = c;
+                n += 1;
+            }
+            None => over += 1,
+        }
+    }
+    if over != 0 {
+        return Err(refuse(b"ntdll.dll!LdrLoadDll(file name over 255 characters)", n + over));
+    }
+    let mut len = 0;
+    let mut dot = false;
+    for c in char::decode_utf16(part[..n].iter().copied()) {
+        let Ok(c) = c else {
+            return Err(refuse(b"ntdll.dll!LdrLoadDll(file name not UTF-16)", n));
+        };
+        // Windows compares module names without case: one lowercase form
+        // for each (a character whose lowercase is several stays as it is).
+        let mut lower = c.to_lowercase();
+        let c = match (lower.next(), lower.next()) {
+            (Some(l), None) => l,
+            _ => c,
+        };
+        dot |= c == '.';
+        len += c.encode_utf8(&mut out[len..]).len();
     }
     if !dot {
-        out.get_mut(n..n + 4).ok_or(STATUS_DLL_NOT_FOUND)?.copy_from_slice(b".dll");
-        n += 4;
+        out[len..len + 4].copy_from_slice(b".dll");
+        len += 4;
     }
-    if let Some(host) = api_set_host(&out[..n]) {
+    if let Some(host) = api_set_host(&out[..len]) {
         out[..host.len()].copy_from_slice(host);
-        n = host.len();
+        len = host.len();
     }
-    Ok(n)
+    Ok(len)
+}
+
+/// A normalized name's UTF-16 form, for a path (`out` holds MAX_COMPONENT
+/// + 4 units, as many as a name has); its length.
+fn name_units(name: &[u8], out: &mut [u16]) -> usize {
+    let text = core::str::from_utf8(name).unwrap_or("");
+    let mut n = 0;
+    for (slot, c) in out.iter_mut().zip(text.encode_utf16()) {
+        *slot = c;
+        n += 1;
+    }
+    n
 }
 
 /// RtlDllShutdownInProgress: whether the process is shutting down (DLLs

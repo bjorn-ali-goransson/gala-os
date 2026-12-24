@@ -4068,7 +4068,9 @@ numbers and the version reported to programs depend on it.
   (default `C:\gala\`, `cwd=`) with an open directory handle
   (FILE_TRAVERSE | SYNCHRONIZE), DllPath, WindowTitle, RuntimeData (the C
   runtime's descriptors, 0xe0) and an environment block with
-  EnvironmentSize. The block is as large as its strings need (whole
+  EnvironmentSize. Its strings are the kernel's UTF-8 ones encoded as
+  UTF-16 (a character one unit, or two outside the BMP: never one unit
+  a byte). The block is as large as its strings need (whole
   pages, one region below the first TEB): each string up to a
   UNICODE_STRING's 32767 characters, as on Windows (Elasticsearch starts
   its server with a ~5000-character command line), the environment after
@@ -7382,8 +7384,17 @@ reads like a gap in the DLL and not a gap in the list.
   `LdrGetDllHandle`/`LdrUnloadDll`, 256 modules with up to 64
   dependencies each, with reference counts; a DLL not found, a full table
   and a full dependency list are in the ledger. Each module keeps the
-  path it was loaded from (LdrGetDllFullName, for GetModuleFileName). The
-  executable's static imports are pinned: FreeLibrary never unloads them.
+  path it was loaded from (LdrGetDllFullName, for GetModuleFileName). A
+  module's name is its file name (the path's last component, which
+  Windows limits to 255 units), lowercased, with `.dll` added when it has
+  no extension; names and paths are UTF-16 throughout, the directories
+  before the name of any characters and length (`Jürgen
+  Программы\<70 characters>\tëst.dll`, `loader_test`; an executable under
+  such a directory, `process_test`). A file name over 255 units or not
+  valid UTF-16, and a whole path over the 296 units the loader opens, is
+  refused with a ledger row (`ntdll.dll!LdrLoadDll(file name
+  over 255 characters)`, `(file name not UTF-16)`, `(path too long)`)
+  before the load fails. The executable's static imports are pinned: FreeLibrary never unloads them.
   LdrAddRefDll takes a reference (or pins); GetModuleHandleEx takes one
   unless GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT is given (the JVM
   pairs it with FreeLibrary). A recursive loader lock serializes

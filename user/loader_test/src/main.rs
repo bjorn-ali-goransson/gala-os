@@ -35,6 +35,10 @@
 //! `gala_no_body` from that section and nothing else, so that writing a
 //! shipped DLL's missing body cannot take the example away.
 //!
+//! A DLL's path is UTF-16, with directories as long as a file name may
+//! be: one under `Jürgen Программы\<70 characters>\` named `tëst.dll`
+//! loads, and is found by that name.
+//!
 //! A DLL loaded by path takes its dependencies from the usual places, or
 //! with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR from its own directory first
 //! (the program copies both DLLs to %TEMP%\gala_loader\sub, and removes
@@ -1020,6 +1024,45 @@ fn run() -> Result<(), u32> {
         c.eq(address as u64, 0)?;
         (api.unload)(stubs);
     }
+
+    // Paths are UTF-16 and their directories as long as a file name may
+    // be: testdll.dll copied to `%TEMP%\gala_loader\Jürgen Программы\`
+    // + a directory of 70 characters, as `tëst.dll`, loads from there
+    // (the file mapped is that one), and LdrGetDllHandle finds it by that
+    // name.
+    let wide_dir = Path::new()
+        .units(top.get())
+        .s("\\J\u{fc}rgen \u{41f}\u{440}\u{43e}\u{433}\u{440}\u{430}\u{43c}\u{43c}\u{44b}");
+    let mut long = Path::new().units(wide_dir.get()).s("\\");
+    for _ in 0..70 {
+        long = long.s("d");
+    }
+    let tail = Path::new().units(&long.get()[top.get().len()..]).s("\\t\u{eb}st.dll");
+    let in_long = Path::new().units(top.get()).units(tail.get());
+    c.eq(make_dir(&wide_dir).into(), STATUS_SUCCESS.into())?;
+    c.eq(make_dir(&long).into(), STATUS_SUCCESS.into())?;
+    let from = Path::new().units(exe_dir()).s("\\testdll.dll");
+    c.eq(copy_file(&from, &in_long).into(), STATUS_SUCCESS.into())?;
+    let mut wide_dll = 0;
+    let s = (api.load)(
+        core::ptr::null(),
+        core::ptr::null(),
+        &UnicodeString::new(in_long.get()),
+        &mut wide_dll,
+    );
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    let mut buf = [0u8; 600];
+    c.ok(
+        mapped_file_name(wide_dll, &mut buf).is_ok_and(|name| ends_with_units(name, tail.get())),
+        0,
+    )?;
+    let (s, found) = api.handle(Path::new().s("t\u{eb}st.dll").get());
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    c.eq(found as u64, wide_dll as u64)?;
+    c.eq((api.unload)(wide_dll).into(), STATUS_SUCCESS.into())?;
+    remove_path(&in_long, false);
+    remove_path(&long, true);
+    remove_path(&wide_dir, true);
 
     // No leftovers (an earlier round's moved later checks).
     for name in ["\\testdll.dll", "\\testdll2.dll"] {

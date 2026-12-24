@@ -29,8 +29,10 @@
 //! A child started with a 20000-character command line sees all of it.
 //! With no application name, an unquoted program path with spaces is
 //! tried as the documented candidates in order, up to each space, `.exe`
-//! appended (`<temp>\gala ps\sub dir\prog name` starts `prog name.exe`
-//! there), and the child gets the whole line.
+//! appended (`<temp>\gala ps ü\sub dir\prog name` starts `prog name.exe`
+//! there), and the child gets the whole line; GetModuleFileNameA cuts
+//! that path short, for every size too small, with the size and
+//! ERROR_INSUFFICIENT_BUFFER.
 //! Last, job objects: limits, accounting, and a one-process limit that
 //! stops this process from starting another (ERROR_NOT_ENOUGH_QUOTA).
 //! Prints `process_test: ok` or exits with the number of the failing check.
@@ -87,7 +89,9 @@ unsafe extern "system" {
     fn WriteFile(h: Handle, buf: *const u8, len: u32, written: *mut u32, ov: *mut c_void) -> Bool;
     fn GetCommandLineW() -> *const u16;
     fn GetModuleFileNameW(module: Handle, buf: *mut u16, size: u32) -> u32;
+    fn GetModuleFileNameA(module: Handle, buf: *mut u8, size: u32) -> u32;
     fn GetLastError() -> u32;
+    fn SetLastError(error: u32);
     fn CreateEventW(
         attributes: *const SecurityAttributes,
         manual: Bool,
@@ -786,11 +790,13 @@ fn run() -> Result<(), u32> {
 const SPACED_WORD: &[u8; 13] = b" spaced-child";
 
 /// No application name and an unquoted program path with spaces: the
-/// documented candidates are tried in order (`<temp>\gala ps.exe`,
-/// `<temp>\gala ps\sub.exe`, `<temp>\gala ps\sub dir\prog.exe`,
-/// `<temp>\gala ps\sub dir\prog name.exe`), the last of which is a copy
-/// of this program; the child, given the whole line, exits with its
-/// length.
+/// documented candidates are tried in order (`<temp>\gala.exe`,
+/// `<temp>\gala ps.exe`, `<temp>\gala ps ü\sub.exe`, `<temp>\gala ps
+/// ü\sub dir\prog.exe`, `<temp>\gala ps ü\sub dir\prog name.exe`), the
+/// last of which is a copy of this program; the child, given the whole
+/// line, checks GetModuleFileNameA's truncation of its path that is not
+/// ASCII ([`ansi_file_name`]) and exits with the line's length (or
+/// 0x10000 + the size that answered wrong).
 fn spaced(c: &mut Checks, path: &[u16; 260], n: usize) -> Result<(), u32> {
     // SAFETY: documented calls with NUL-terminated paths of ours.
     unsafe {
@@ -798,7 +804,11 @@ fn spaced(c: &mut Checks, path: &[u16; 260], n: usize) -> Result<(), u32> {
         let t = GetTempPathW(260, temp.as_mut_ptr()) as usize;
         c.ok(t > 0 && t < 200, t as u64)?;
         let mut top = temp;
-        let at = put(&mut top, t, b"gala ps\0");
+        let mut at = t;
+        for u in "gala ps \u{fc}\0".encode_utf16() {
+            top[at] = u;
+            at += 1;
+        }
         let mut sub = top;
         let at_sub = put(&mut sub, at - 1, b"\\sub dir\0");
         let mut exe = sub;
@@ -851,6 +861,38 @@ fn spaced(c: &mut Checks, path: &[u16; 260], n: usize) -> Result<(), u32> {
         RemoveDirectoryW(top.as_ptr());
         c.ok(started, error.into())?;
         c.eq(code.into(), end as u64)?;
+    }
+    Ok(())
+}
+
+/// GetModuleFileNameA of a path that is not ASCII (`spaced`'s child, in
+/// `gala ps ü`): for each buffer size up to the whole path's, the path cut
+/// short, the size returned and ERROR_INSUFFICIENT_BUFFER; with room for
+/// the NUL, the length. Err(size) for a size that answered otherwise.
+fn ansi_file_name() -> Result<(), u32> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut full = [0u8; 400];
+    // SAFETY: documented calls with buffers of ours.
+    unsafe {
+        let n = GetModuleFileNameA(core::ptr::null_mut(), full.as_mut_ptr(), 400);
+        if n == 0 || n >= 399 {
+            return Err(0xffff);
+        }
+        for size in 1..=n + 1 {
+            let mut buf = [0u8; 400];
+            SetLastError(0);
+            let got = GetModuleFileNameA(core::ptr::null_mut(), buf.as_mut_ptr(), size);
+            let error = GetLastError();
+            let fits = size == n + 1;
+            let right = if fits {
+                got == n && buf[..n as usize] == full[..n as usize]
+            } else {
+                got == size && error == ERROR_INSUFFICIENT_BUFFER
+            };
+            if !right {
+                return Err(size);
+            }
+        }
     }
     Ok(())
 }
@@ -943,8 +985,9 @@ pub extern "C" fn mainCRTStartup() -> ! {
         core::slice::from_raw_parts(p, n)
     };
     if line.ends_with(&SPACED_WORD.map(u16::from)) {
+        let code = ansi_file_name().map_or_else(|bad| 0x1_0000 + bad, |()| line.len() as u32);
         // SAFETY: ends the process.
-        unsafe { ExitProcess(line.len() as u32) }
+        unsafe { ExitProcess(code) }
     }
     let mut args: [&[u16]; 4] = [&[]; 4];
     let argc = arguments(line, &mut args);
