@@ -88,6 +88,18 @@ pub struct Sid {
     subs: [u32; 15],
 }
 
+/// `S-1-5-32-544`, as ConvertSidToStringSid writes it.
+impl core::fmt::Display for Sid {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let authority = self.authority.iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
+        write!(f, "S-1-{authority}")?;
+        for sub in &self.subs[..usize::from(self.count).min(15)] {
+            write!(f, "-{sub}")?;
+        }
+        Ok(())
+    }
+}
+
 impl Sid {
     /// A SID whose identifier authority fits in its last byte (all the
     /// well-known ones do: 1 world, 2 local, 5 NT, 16 mandatory label).
@@ -200,6 +212,12 @@ pub struct TokenData {
     pub source: ([u8; 8], u64),
     /// Created with SANDBOX_INERT.
     pub sandbox_inert: bool,
+    /// The logon session (AuthenticationId) of the process whose
+    /// LogonUserW made this token's logon with explicit credentials (0:
+    /// none, or not known: a kernel handover does not carry it). A thread
+    /// of a process in that logon session may impersonate it fully
+    /// (`may_impersonate`), as ImpersonateLoggedOnUser documents.
+    pub logon_creator: u64,
 }
 
 /// A token object.
@@ -284,6 +302,26 @@ pub fn set_boot_system(on: bool) {
 /// Whether the processes the kernel starts now run as SYSTEM.
 pub fn boot_system() -> bool {
     BOOT_SYSTEM.load(Ordering::Relaxed)
+}
+
+static BOOT_ADMIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The boot option `as=admin`: processes the kernel starts run with the
+/// boot user's full token, elevated, as "Run as administrator" answered
+/// Yes would start them (unless `as=system` or `start_as=system` holds).
+pub fn set_boot_admin(on: bool) {
+    BOOT_ADMIN.store(on, Ordering::Relaxed);
+}
+
+/// Who the processes the kernel starts now run as, for log lines.
+pub fn boot_account() -> &'static str {
+    if BOOT_SYSTEM.load(Ordering::Relaxed) {
+        "SYSTEM"
+    } else if BOOT_ADMIN.load(Ordering::Relaxed) {
+        "the boot user, elevated"
+    } else {
+        "the boot user"
+    }
 }
 
 static NEXT_LUID: AtomicU64 = AtomicU64::new(0x0010_0000);
@@ -547,10 +585,13 @@ impl TokenData {
     }
 
     /// The token processes the kernel starts get: SYSTEM's with the boot
-    /// option `as=system` (set_boot_system), else the boot user's.
+    /// option `as=system` (set_boot_system), the boot user's full one with
+    /// `as=admin` (set_boot_admin), else the boot user's filtered one.
     pub fn boot() -> Result<TokenData, NtStatus> {
         if BOOT_SYSTEM.load(Ordering::Relaxed) {
             TokenData::system()
+        } else if BOOT_ADMIN.load(Ordering::Relaxed) {
+            TokenData::boot_user_full()
         } else {
             TokenData::boot_user()
         }
@@ -635,6 +676,7 @@ impl TokenData {
             elevation_type: 1,
             source: (*b"*SYSTEM*", 0),
             sandbox_inert: false,
+            logon_creator: 0,
         })
     }
 
@@ -668,6 +710,7 @@ impl TokenData {
             elevation_type: 1,
             source: (*b"User32 \0", logon),
             sandbox_inert: false,
+            logon_creator: 0,
         })
     }
 
@@ -687,6 +730,7 @@ impl TokenData {
             elevation_type: self.elevation_type,
             source: self.source,
             sandbox_inert: self.sandbox_inert,
+            logon_creator: self.logon_creator,
         })
     }
 

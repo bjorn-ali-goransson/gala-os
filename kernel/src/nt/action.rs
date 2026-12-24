@@ -620,7 +620,7 @@ pub fn start(
     }
     let (path, own) = resolve(program, shell)?;
     let mut joined = [0u8; MAX_TEXT + 64];
-    start_path(path, entry_args(own, args, &mut joined)?, token)
+    start_path(path, entry_args(own, args, &mut joined)?, None, token)
 }
 
 /// A start menu entry's own arguments (`own`, a shortcut's Arguments),
@@ -633,15 +633,18 @@ fn entry_args<'b>(own: &str, args: &'b str, buf: &'b mut [u8]) -> Result<&'b str
     join(buf, &[own.as_bytes(), sep, args.as_bytes()]).ok_or(NtStatus::BUFFER_TOO_SMALL)
 }
 
-/// Starts the program at `path` (shasha's start menu: `token` None, the
-/// boot user; `gala start`: a copy of the caller's primary token); its
-/// process id, logged.
+/// Starts the program at `path` in `directory` (a start menu tile's
+/// "Start in", `desktop::Program::start_directory`; None: the program's
+/// own directory) (shasha's start menu: `token` None, the boot user;
+/// `gala start`: a copy of the caller's primary token); its process id,
+/// logged.
 pub fn start_path(
     path: &'static str,
     args: &str,
+    directory: Option<&str>,
     token: Option<super::object::ObjectRef>,
 ) -> Result<u64, NtStatus> {
-    match super::process::launch(path, args, token, None) {
+    match super::process::launch(path, args, directory, token, None) {
         Ok(pid) => {
             crate::info!("desktop: started {path} (pid {pid})");
             Ok(pid)
@@ -699,7 +702,14 @@ pub fn conhost_exe() -> Option<&'static str> {
 
 /// The first of `paths` that exists (expanded; interned).
 fn first_existing(paths: &'static [&'static str]) -> Option<&'static str> {
-    let p = desktop::Program { name: "", paths, arguments: "", colors: (0, 0), package: None };
+    let p = desktop::Program {
+        name: "",
+        paths,
+        arguments: "",
+        start_in: "",
+        colors: (0, 0),
+        package: None,
+    };
     let mut buf = [0; 260];
     let (_, path) = p.find(&mut |path| super::process::program_exists(path), &mut buf)?;
     super::process::intern(path).ok()
@@ -760,13 +770,40 @@ pub fn start_from_menu(session: u32, launch: desktop::Launch) {
                 desktop::install_started(session, program, None);
                 return;
             };
+            // Its "Start in", as the boot user's environment expands it
+            // (the user the tile starts as: their profile for Command
+            // Prompt), else the target's own directory.
+            let mut dir = [0u8; 260];
+            let directory = program
+                .start_directory(path, &mut dir)
+                .and_then(|d| super::process::intern(d).ok());
+            let Some(directory) = directory else {
+                crate::warn!(
+                    "desktop: start menu: {}'s start-in directory {:?} does not fit or no memory",
+                    program.name,
+                    program.start_in
+                );
+                desktop::install_started(session, program, None);
+                return;
+            };
             let args = program.arguments;
             let sep = if args.is_empty() { "" } else { " " };
             crate::info!(
-                "desktop: start menu starts {}: {path}; command line \"{path}\"{sep}{args}",
+                "desktop: start menu starts {}: {path}; command line \"{path}\"{sep}{args}; in {directory}",
                 program.name
             );
-            ("start", path, start_in_window(path, args))
+            // A shortcut whose "Start in" is not a directory starts
+            // nothing: CreateProcess fails with ERROR_DIRECTORY.
+            if super::process::directory_exists(directory) {
+                ("start", path, start_in_window(path, args, Some(directory)))
+            } else {
+                crate::warn!(
+                    "desktop: start menu: {} not started: its start-in directory {directory} ({}) is not a directory",
+                    program.name,
+                    program.start_in
+                );
+                ("start", path, Err(NtStatus::NOT_A_DIRECTORY))
+            }
         }
         MenuRequest::Fetch(name) => {
             crate::info!(
@@ -809,7 +846,7 @@ pub fn start_from_menu(session: u32, launch: desktop::Launch) {
             // log (a process without a console writes there).
             let mut buf = [0u8; 160];
             let started = match join(&mut buf, &[b"install ", id.as_bytes()]) {
-                Some(args) => start_path(gala, args, None),
+                Some(args) => start_path(gala, args, None, None),
                 None => Err(NtStatus::BUFFER_TOO_SMALL),
             };
             ("install", id, started)
@@ -945,7 +982,7 @@ fn install_gala(session: u32) -> Result<u64, NtStatus> {
         }
         Err(NtStatus::NO_SUCH_LOGON_SESSION) if super::elevate::is_elevated(&own) => {
             crate::info!("desktop: start menu: {gala}, elevated already (no prompt)");
-            start_in_window_as(gala, "", Some(own), None)
+            start_in_window_as(gala, "", None, Some(own), None)
         }
         Err(e) => {
             crate::warn!(
@@ -1137,7 +1174,11 @@ pub fn start_linux(session: u32, r: desktop::linux::Request) {
     let started = match (program, args) {
         (Some(program), Some(args)) => {
             crate::info!("desktop: start menu: {op} {name_text}: {program} {args}");
-            if window { start_in_window(program, args) } else { start_path(program, args, None) }
+            if window {
+                start_in_window(program, args, None)
+            } else {
+                start_path(program, args, None, None)
+            }
         }
         (None, _) => {
             crate::warn!(
@@ -1181,11 +1222,17 @@ pub fn start_linux(session: u32, r: desktop::linux::Request) {
 /// (`console_host_idle`), and is dropped if the host ends before that
 /// (`console_host_ended`). A console program's process id is therefore
 /// its host's (the program's own is logged when it starts).
-fn start_in_window(path: &'static str, args: &str) -> Result<u64, NtStatus> {
-    start_in_window_as(path, args, None, None)
+fn start_in_window(
+    path: &'static str,
+    args: &str,
+    directory: Option<&'static str>,
+) -> Result<u64, NtStatus> {
+    start_in_window_as(path, args, directory, None, None)
 }
 
-/// `start_in_window` under primary token `token` (None: the boot user's),
+/// `start_in_window` in `directory` (None: the program's own; the
+/// program's, not its console host's, which starts in its own) under
+/// primary token `token` (None: the boot user's),
 /// the console's host under it too (an elevated program's console is
 /// not a process the filtered token may write to, as on Windows).
 /// `reply` (UAC's GalaElevate, `nt::elevate`) hears the program's
@@ -1195,14 +1242,16 @@ fn start_in_window(path: &'static str, args: &str) -> Result<u64, NtStatus> {
 pub fn start_in_window_as(
     path: &'static str,
     args: &str,
+    directory: Option<&'static str>,
     token: Option<super::object::ObjectRef>,
     reply: Option<crate::mm::heap::KArc<super::elevate::Reply>>,
 ) -> Result<u64, NtStatus> {
     if !super::process::is_console_program(path)? {
-        let Some(reply) = reply else { return start_path(path, args, token) };
-        let process = super::process::launch_process(path, args, token, None).inspect_err(|e| {
-            crate::warn!("desktop: cannot start {path}: {e:?}");
-        })?;
+        let Some(reply) = reply else { return start_path(path, args, directory, token) };
+        let process = super::process::launch_process(path, args, directory, token, None)
+            .inspect_err(|e| {
+                crate::warn!("desktop: cannot start {path}: {e:?}");
+            })?;
         let pid = process.id;
         crate::info!("desktop: started {path} (pid {pid})");
         reply.finish(Ok(process));
@@ -1213,6 +1262,10 @@ pub fn start_in_window_as(
         return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
     };
     let session = super::conhost::create()?;
+    match &token {
+        Some(t) => session.set_user_of(t),
+        None => session.set_user(&super::token::TokenData::boot()?),
+    }
     let file = path.rsplit('\\').next().unwrap_or(path);
     // conhost.exe's arguments: the session's id and the program's name.
     let mut digits = [0u8; 10];
@@ -1234,12 +1287,13 @@ pub fn start_in_window_as(
     // Reserved before the host starts, so that a host already idle cannot
     // find the list without room for its program.
     WAITING.lock().try_reserve(1).map_err(|_| NtStatus::NO_MEMORY)?;
-    let host_pid = start_path(host, host_args, token.clone())?;
+    let host_pid = start_path(host, host_args, None, token.clone())?;
     let id = session.id;
     let waiting = Waiting {
         host: host_pid,
         path,
         args: owned,
+        directory,
         session,
         since: super::platform::monotonic_ns(),
         token,
@@ -1258,6 +1312,8 @@ struct Waiting {
     host: u64,
     path: &'static str,
     args: Vec<u8>,
+    /// Where it starts (None: its own directory).
+    directory: Option<&'static str>,
     session: crate::mm::heap::KArc<super::conhost::Session>,
     /// When it began to wait (monotonic ns).
     since: u64,
@@ -1283,7 +1339,13 @@ pub fn console_host_idle(pid: u64) {
     let args = core::str::from_utf8(&waiting.args).unwrap_or("");
     let id = waiting.session.id;
     let path = waiting.path;
-    let started = super::process::launch_process(path, args, waiting.token, Some(waiting.session));
+    let started = super::process::launch_process(
+        path,
+        args,
+        waiting.directory,
+        waiting.token,
+        Some(waiting.session),
+    );
     let (child, status) = match &started {
         Ok(child) => {
             let child = child.id;

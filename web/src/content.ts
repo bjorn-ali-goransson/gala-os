@@ -184,7 +184,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Security",
         status: "works",
-        what: "Access tokens, security descriptors, access checks on every open, LSA logons, user profiles, sessions, integrity levels.",
+        what: "Access tokens, security descriptors with Windows' defaults on the system's files and keys, access checks on every open, UAC elevation, LSA logons, user profiles, sessions, integrity levels.",
       },
       {
         name: "Services",
@@ -265,7 +265,7 @@ export const componentGroups: ComponentGroup[] = [
       {
         name: "Compositor and shell",
         status: "works",
-        what: "Windows, a taskbar, a start menu with search whose tiles start their programs with arguments as Windows shortcuts do, snapping, wallpapers, UI Automation for testers and screen readers.",
+        what: "Windows, a taskbar, a start menu with search whose tiles start their programs with arguments and in the folder Windows shortcuts give them (Command Prompt in the user's own folder), snapping, wallpapers, UI Automation for testers and screen readers.",
       },
       {
         name: "Task manager",

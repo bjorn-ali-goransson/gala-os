@@ -3208,6 +3208,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `console=<program>` | that `start=`/`run=` program (module or file name) gets a console window ("Console windows") |
 | `cwd=C:/dir` | their current directory (default `C:\gala\`) |
 | `as=system` | the `run=` programs run as SYSTEM instead of the boot user ("Access tokens"; the sshd scenarios) |
+| `as=admin` | the `run=` programs run with the boot user's full token (elevated, High: what Yes to the consent prompt gives) instead of its filtered one; for scenarios whose programs write the machine's state (`acl_admin`, `kernel32_misc_admin`) |
 | `wait=all` | after each `run=` program, wait for every process still running too (a service that hands its work to a child and exits, as `sshd -d` does) |
 | `restart=<file>[:<max>][,...]` | those `run=` programs are services: started again 1 s after they end, at most `max` times (default 10; a run of over a minute resets the count), logged as `service: ... restarting it (n of max)` and a `service restart` event (scenario `service_restart`) |
 | `persist` | keep what programs change on C: and in the registry on the virtio-blk disk (a log replayed at the next boot; "Disk") |
@@ -4256,8 +4257,8 @@ current process, -2 = current thread.
   run_program's teardown check.
 - **NtOpenProcess** takes CLIENT_ID.UniqueProcess (or the process of
   UniqueThread), fails with STATUS_INVALID_CID (ERROR_INVALID_PARAMETER)
-  otherwise, and grants the access asked for (processes are not
-  access-checked yet; "Access checks").
+  otherwise, and grants what the process's descriptor allows the
+  caller (STATUS_ACCESS_DENIED; "Access checks").
 - **NtQuerySystemInformation(SystemProcessInformation)** lists the idle
   process (id 0, no image, as on Windows) and every running NT process
   (exited ones are not listed; Linux processes never: "The task
@@ -4296,7 +4297,9 @@ current process, -2 = current thread.
   BasePriority), which are reported and validated but not scheduled on;
   THREAD_BASIC_INFORMATION's BasePriority is the increment over the
   process's base (as on Windows; GetThreadPriority returns it), the
-  absolute one stays in SYSTEM_THREAD_INFORMATION.
+  absolute one stays in SYSTEM_THREAD_INFORMATION. A ThreadPriority in
+  the real-time range (16-31) takes SeIncreaseBasePriorityPrivilege
+  (STATUS_PRIVILEGE_NOT_HELD otherwise), as the REALTIME class does.
   No processor time is accounted (TODO, in the scheduler): thread times
   are zero and kernel32's GetSystemTimes reports every processor idle
   since boot. ThreadBasicInformation's TebBaseAddress is NULL once the
@@ -6292,7 +6295,15 @@ xtask types: "hi" with ReadFile, echoed, the program getting "hi\r\n";
   program runs too; without the wait a slow host (interpreted on the
   web) painted its window seconds after the program's. `console=` at
   boot still starts both at once. Its system calls: GalaConsoleHost(id, event) 0x7f3a (become
-  the host; the event is set when output arrives or the session ends),
+  the host; the event is set when output arrives or the session ends;
+  only a process `Session::may_use` allows: the session's creator, a
+  process in it, SYSTEM, or one of the user the session was made for
+  (`set_user`) at or above its integrity level; a refusal is
+  STATUS_ACCESS_DENIED, a `security:` warning and a `console denied`
+  event; GalaCreateProcess's console id, ConPTY's attribute, and
+  AttachConsole(pid) take the same rule, and `gala console
+  attach`/`detach` need PROCESS_DUP_HANDLE | PROCESS_SET_INFORMATION on
+  the target),
   GalaConsoleRead(id, buffer, length, *count) 0x7f3b (take output,
   without waiting), GalaConsoleInput(id, records, count) 0x7f3c (queue
   keys), GalaConsoleSize (report its size).
@@ -6491,6 +6502,8 @@ SECURITY.md phase S1 holds the model; the kernel side is
     BUILTIN\Administrators, an owner group, Everyone, Authenticated
     Users, the System label; the system logon session 0x3e7, session 0;
     LocalSystem's privileges, enabled as in a service.
+  - `as=admin`: the boot user's full token (below) for the processes
+    the kernel starts, as if each had been run elevated.
   - **Elevation** (SECURITY.md "Elevation"): the boot user is an
     administrator with UAC on, so its token above is the filtered one of
     a split pair: BUILTIN\Administrators deny-only (listed after
@@ -6534,9 +6547,27 @@ SECURITY.md phase S1 holds the model; the kernel side is
   (`NtThread::impersonation`): NtSetInformationThread
   ThreadImpersonationToken (impersonation tokens only), and
   FSCTL_PIPE_IMPERSONATE, which gives the server a copy of the client's
-  effective token at impersonation level, captured when it connected.
-  advapi32's ImpersonateSelf, SetThreadToken, RevertToSelf,
-  ImpersonateNamedPipeClient and ImpersonateLoggedOnUser set it.
+  effective token captured when it connected, at the level the client's
+  SECURITY_QUALITY_OF_SERVICE allows (kernel32's CreateFileW passes
+  SECURITY_SQOS_PRESENT's level and SECURITY_EFFECTIVE_ONLY in the
+  OBJECT_ATTRIBUTES; none: impersonation). Both go through
+  `token_calls::may_impersonate`, the documented conditions: the
+  thread's process has SeImpersonatePrivilege enabled, or the token is
+  its user's at or below its integrity level, or `TokenData::
+  logon_creator` (the logon session of the process whose GalaLogonUser
+  made the logon with a password; kept by copies, not by a kernel
+  handover) is its logon session. Otherwise the thread holds a copy at
+  identification level with the original's descriptor
+  (`as_permitted`), logged. advapi32's ImpersonateSelf, SetThreadToken,
+  RevertToSelf, ImpersonateNamedPipeClient and ImpersonateLoggedOnUser
+  set it.
+- **Acting tokens**: the privilege and elevation checks
+  (`security_calls::holds_privilege`, `effective_privilege`,
+  `effective_elevated`) and NtSetSecurityObject's owner and privilege
+  rules take the effective token only at impersonation level or above;
+  an identification-level one holds nothing (`uac_test`: the linked
+  full token, its privilege enabled and impersonated, leaves REALTIME a
+  HIGH class).
 - **Lineage** (`Token::origin`): the logon token a token derives from by
   duplication, filtering or a new process's copy. Process creation with a
   token (GalaCreateProcess flag 16; kernel32's CreateProcessAsUserW,
@@ -6548,7 +6579,16 @@ SECURITY.md phase S1 holds the model; the kernel side is
   kernel32's CreateProcessAsUserW enables SeAssignPrimaryTokenPrivilege
   for the call and restores it (a service holds it disabled).
 - **Services** (0x7f16-0x7f1e, 0x7f23):
-  - NtOpenProcessToken(Ex), NtOpenThreadToken(Ex) (STATUS_NO_TOKEN);
+  - NtOpenProcessToken(Ex) (PROCESS_QUERY_LIMITED_INFORMATION on the
+    process), NtOpenThreadToken(Ex) (THREAD_QUERY_LIMITED_INFORMATION;
+    STATUS_NO_TOKEN), each then checked against the token's descriptor
+    (`check_object`; OpenAsSelf with the process's primary token,
+    `check_object_as_process`). A token object nothing assigned a
+    descriptor to has its own (`security_calls::token_default`: its
+    owner, group and default DACL, a label of its level with
+    no-write-up), fixed before a TokenDefaultDacl change
+    (`keep_token_descriptor`); NtDuplicateToken's and NtFilterToken's
+    copies get their creator's defaults (`assign_token`);
   - NtQueryInformationToken: the TOKEN_* layouts with pointers into the
     caller's buffer; STATUS_BUFFER_TOO_SMALL with the size;
     TokenImpersonationLevel of a primary token is INVALID_INFO_CLASS (not
@@ -6601,13 +6641,39 @@ SECURITY.md phase S2; rules in `kernel/src/nt/security.rs`, services in
     attributes when it creates the file, keys from NtCreateKey's when it
     creates the key.
 - **Defaults** for objects nothing assigned one: boot files and keys
-  report a fixed descriptor, whoever asks, as Windows' system files have
-  (owner Administrators; all access for the boot user `gala`,
-  Administrators and SYSTEM; read and execute, KEY_READ for keys, for
-  BUILTIN\Users; inherited OI|CI by directories' children, CI by
-  subkeys); processes, threads and unnamed objects created without one
+  have Windows' layout (`security_calls::node_descriptor`,
+  `key_descriptor`). Fixed paths carry Windows' explicit DACLs
+  (`FILE_ANCHORS` on C:'s tree: the root, `Windows`, `Windows\Temp`,
+  `Windows\System32\config`, `Program Files`, `Program Files (x86)`,
+  `ProgramData`, `Users`, `Users\Public`; `KEY_ANCHORS`: `\REGISTRY`,
+  `MACHINE`, `USER`, `SAM`, `SECURITY`, `SOFTWARE`, `SYSTEM`, `.DEFAULT`,
+  and each user hive `USER\<SID>` and `<SID>_Classes`, its user's).
+  Every other boot-made node folds inheritance down from the nearest
+  ancestor that has a stored descriptor or an anchor
+  (`security::inherit_from`: the parent's inheritable ACEs, CREATOR
+  OWNER replaced by the parent's owner, marked inherited when the parent
+  is auto-inherited), so a boot file reports exactly what a file made
+  there would have, and a descriptor stored on a directory (a profile,
+  LoadUserProfileW's) reaches the boot files below it. Other volumes'
+  roots have C:'s root's DACL. The boot's program files keep
+  `program_file_default` (TrustedInstaller's). What the layout grants:
+  SECURITY.md "Security descriptors on objects"; the run directory
+  `C:\gala` is a folder at the root (Authenticated Users Modify,
+  inherited), so programs write their working files there while a boot
+  program file in it is still unreplaceable. A node where nothing is
+  inherited (an anchor's subtree that propagates nothing) has
+  `FALLBACK`/`KEY_FALLBACK`: SYSTEM and Administrators. Processes and threads get one at creation
+  (`process::default_descriptor`: the primary token's owner, group and
+  default DACL mapped through PROCESS_MAPPING/THREAD_MAPPING, and its
+  integrity level as a mandatory label with no-write-up and
+  no-read-up), kept in `Core::security` (a process: every handle's
+  KObject wraps the same process) and on the thread's KObject; one a
+  kernel handover carried computes the same default when asked. Tokens:
+  "Access tokens". Unnamed objects of other types created without one
   report the asking token's defaults (named objects keep their creator's
-  from creation on).
+  from creation on). `security_calls::known_descriptor` computes an
+  object's own descriptor before any token's lock is taken (the object
+  may be the asker's own token, or a process whose token it is).
 - **Services** (0x7f1f-0x7f20): NtQuerySecurityObject (the parts asked
   for, self-relative; READ_CONTROL, ACCESS_SYSTEM_SECURITY for the SACL;
   STATUS_BUFFER_TOO_SMALL with the size) and NtSetSecurityObject
@@ -6686,10 +6752,18 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   grants what was asked), registry keys (NtOpenKey(Ex), NtCreateKey of an
   existing key; a new key needs KEY_CREATE_SUB_KEY on its parent) and
   named objects (the NtOpen* services and the NtCreate* ones that open an
-  existing object). The handle gets the rights granted.
-- **Not checked yet**: processes and threads (NtOpenProcess/
-  NtOpenThread), pipes and other devices, traversal (SeChangeNotify is
-  enabled for everyone).
+  existing object; NtOpenSymbolicLinkObject too), the image a process
+  starts from (GalaCreateProcess needs FILE_EXECUTE on it, as
+  CreateProcess's open of the image for mapping; a refusal is a
+  `security:` warning), processes and threads (NtOpenProcess, NtOpenThread:
+  `return_opened`; an effective token with SeDebugPrivilege enabled is
+  granted any access to them), tokens (NtOpenProcessToken,
+  NtOpenThreadToken) and NtDuplicateObject asking for more than the
+  source handle has. The handle gets the rights granted. A refused
+  process, thread or token is a `security:` warning and an `access
+  denied` event (`security_calls::denied`).
+- **Not checked yet**: pipes and other devices, traversal (SeChangeNotify
+  is enabled for everyone).
 - kernel32 asks for what Windows' kernel32 asks for: CreateFileW adds
   FILE_READ_ATTRIBUTES and, for synchronous handles, SYNCHRONIZE;
   DeleteFileW/RemoveDirectoryW open with DELETE | FILE_READ_ATTRIBUTES
@@ -6747,7 +6821,10 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   LocalSystem as a SidTypeUser account (Win32-OpenSSH accepts only user
   accounts and runs as SYSTEM on Windows); GetUserNameA/W and secur32's
   GetUserNameExW name the caller's effective token's user.
-- **Profiles**: after the boot modules are in place,
+- **Profiles**: after the boot modules are in place (the kernel's boot,
+  the web page's bundle and gala-um's modules alike: a platform whose
+  boot skips it leaves the profile inheriting `C:\Users`' read-only DACL,
+  and the user cannot write their own folder),
   `accounts::assign_boot_profiles` gives every ProfileList entry's
   `C:\Users\<name>` directory that the boot made, and everything in it,
   a profile's descriptor (owner the user; full control for the user,
@@ -6777,7 +6854,12 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   `C:\Users\<lpUserName>` (full control for the user, SYSTEM and
   Administrators, inherited), its ProfileList entry and the user's hive
   HKEY_USERS\<SID>, returned as hProfile; UnloadUserProfile closes it.
-- TODO: the account key is readable by programs; NetUserAdd;
+- **GalaAccountNames** (0x7f2f; advapi32's LookupAccountNameW,
+  LookupAccountSidW, NetUserGetInfo): the local users (RID, name) and
+  the SID-to-name mappings (SID, domain, account), for any caller, as
+  LSA answers lookups; the account key itself (HKLM\SAM) is SYSTEM's,
+  so hashes stay in the kernel.
+- TODO: NetUserAdd;
   KERB_S4U_LOGON; untrusted callers' S4U tokens should be
   identification-level; the default profile's contents, NTUSER.DAT (D3).
 
@@ -8917,17 +8999,20 @@ definition for both layouts, "Plan: WOW64").
   of 24 bytes gets fHasFreshnessTime and dwFreshnessTime, the age of the
   CRL that decided.
 - **DPAPI** (`dpapi.rs`; `dpapi_test`): CryptProtectData/
-  CryptUnprotectData with a per-machine master key (32 random bytes kept
-  in `HKLM\SOFTWARE\gala\DPAPI` MasterKey, made on first use). gala's own
+  CryptUnprotectData with a per-user master key (32 random bytes kept
+  in the user's `HKCU\Software\gala\DPAPI` MasterKey, made on first
+  use; HKLM is not the user's to write, and DPAPI's scope is the user). gala's own
   blob format (not Windows'): "GDP1", a 16-byte IV, an HMAC-SHA256 of the
   rest, then AES-256-CBC of (description length, description, data); the
   keys are HMACs of the master key with the optional entropy, so a wrong
-  entropy or a changed byte fails (ERROR_INVALID_DATA). No user scope
-  (every blob is machine-bound), no prompts.
+  entropy or a changed byte fails (ERROR_INVALID_DATA). No machine
+  scope: CRYPTPROTECT_LOCAL_MACHINE blobs are the user's too (another
+  user cannot open them, as Windows' would let it), no prompts.
   CryptProtectMemory/CryptUnprotectMemory encrypt in place with
   AES-256-CBC, zero IV, no padding (sizes are multiples of 16), under
   HMACs of the same master key: CROSS_PROCESS and SAME_LOGON (one session
-  per user) with a fixed label, SAME_PROCESS also with 32 random bytes
+  per user) with a fixed label (so CROSS_PROCESS holds between one user's
+  processes only), SAME_PROCESS also with 32 random bytes
   made once per process.
 - **crypt32 misc** (`misc.rs`): CryptMemAlloc/Realloc/Free (the process
   heap), PFXIsPFXBlob (the outer SEQUENCE { INTEGER, ContentInfo }; the
@@ -16378,9 +16463,22 @@ session's is shown by nothing unless GalaSession attaches a presenter
   starts with the command line `"<target>" <arguments>` (`process::
   launch` quotes the path; the arguments go as written, for the
   program's own parsing, CommandLineToArgvW's rules for a C program),
-  in the target's own directory, which is what Explorer puts in a new
-  shortcut's "Start in" (gala has no other working directory for an
-  entry). The Arguments test tile (args_test.exe in C:\gala\args, `alpha
+  in its "Start in" directory (`Program::start_in`, the shortcut's
+  working directory, its `%NAME%`s the boot user's environment, whom
+  the tile starts as; `Program::start_directory`): Command Prompt's is
+  the user's profile, `%HOMEDRIVE%%HOMEPATH%` (C:\Users\gala), as
+  Windows' Command Prompt shortcut has it, so its prompt is where the
+  user may write and not System32, which only administrators and
+  TrustedInstaller may (SECURITY); Git Bash's is the same, as Git for
+  Windows' installer makes it. Every other entry's is empty: the
+  target's own directory, what Explorer puts in a new shortcut's "Start
+  in" and what the other installers' shortcuts have. A "Start in" that
+  is not a directory starts nothing (a warning naming it; the event's
+  status STATUS_NOT_A_DIRECTORY, CreateProcess's ERROR_DIRECTORY). The
+  directory goes down to the process (`process::launch`'s `directory`;
+  a console program's through the `Waiting` record until its window is
+  up); its console host, and every program not started by a tile, stay
+  in their own directory. The Arguments test tile (args_test.exe in C:\gala\args, `alpha
   "beta gamma"`) is where that is tested (`start_menu_args`, on QEMU
   and the web); a tile with arguments gets its own run of the program
   per click, as a shortcut does. gala's own programs (Command Prompt: System32's cmd.exe, else
@@ -16394,7 +16492,7 @@ session's is shown by nothing unless GalaSession attaches a presenter
   badge (an accent circle with a white arrow). A click (or Enter, the
   first tile) hands the program to `nt::action::start_from_menu`, which
   checks again outside the lock (`menu_request`): a program that exists
-  starts (`process::launch`: the boot user, its directory current, new
+  starts (`process::launch`: the boot user, its "Start in" current, new
   console handles) and the menu closes, else `C:\gala\gala.exe install
   <id>` runs, or, for a page's package, the web page is asked for it
   (`platform::package_ask`; GALA_WEB "Packages": the tile shows the
@@ -16408,7 +16506,7 @@ session's is shown by nothing unless GalaSession attaches a presenter
   hosted by conhost.exe (System32's, else C:\gala's), started first with
   the session's id and the program's name; that window stays after the
   program ends. Logged (`desktop: start menu starts <name>: <path>;
-  command line "<path>" <arguments>`, `desktop: start menu: <name> is
+  command line "<path>" <arguments>; in <directory>`, `desktop: start menu: <name> is
   not installed: <gala> install <id> (no window)` or `... the page's
   package <name> is asked for`, `desktop: started <path> (pid N) in a console window`)
   and a `window` event `start menu` (op start, install, fetch or missing;
@@ -22452,6 +22550,15 @@ will make them and refuse unknown ids). Sessions are never removed yet.
   - session n's are `\Sessions\<n>\BaseNamedObjects`, a real directory
     with `Global` -> `\BaseNamedObjects`, `Local` -> itself, `Session` ->
     `\Sessions\BNOLINKS`; `\Sessions\BNOLINKS\<n>` links to it;
+  - who creates there (`security_calls::may_create_in`, every named
+    creation's new name, `link_new_object` and NtCreateEvent): a
+    session's directory takes new objects from its own processes,
+    SYSTEM's and SeTcbPrivilege holders' only (Windows' DACL grants
+    the session's logon); in `\BaseNamedObjects` a section (file
+    mapping) from a session other than 0 takes SeCreateGlobalPrivilege
+    (CreateFileMapping's remark); STATUS_ACCESS_DENIED and a
+    `security:` warning otherwise. Other directories have no
+    descriptors yet;
   - window station directories: `\Windows\WindowStations` (session 0)
     and `\Sessions\<n>\Windows\WindowStations`, holding the session's
     window stations ("Window stations and desktops (B3a)").
@@ -24090,6 +24197,15 @@ The running parts (milestone 1; `lxrun=`):
   - tgkill and tkill (SI_TKILL with the sender's pid and uid; EINVAL
     for a tid or tgid not above 0 or a bad signal, ESRCH for no such
     thread in the group; SIGKILL ends the process);
+  - permission (kill(2)'s "Permissions"; `sigcalls::may_signal`): kill,
+    tgkill, tkill and pidfd_send_signal, signal 0 included, need the
+    sender to be uid 0 (CAP_KILL: gala's capabilities follow the uid,
+    `lx::caps`) or to have the target's uid (gala's processes have one
+    uid each, real, effective and saved alike, from their token:
+    "Linux identity"); otherwise EPERM, a `security:` warning
+    (rate-limited) and a `signal denied` event. A process group
+    succeeds if any member could be signalled, EPERM only if none
+    could (`procsec_lx`);
   - rt_sigaction (EINVAL: sigsetsize != 8, a bad number, changing
     SIGKILL/SIGSTOP; the new action read before the change, the old
     written after; sa_mask without SIGKILL/SIGSTOP), rt_sigprocmask

@@ -22,6 +22,12 @@
 //!   (TokenType 2, TokenImpersonationLevel 1), which cannot become a
 //!   primary token (DuplicateTokenEx: ERROR_BAD_IMPERSONATION_LEVEL), so
 //!   the filtered side cannot start a program with the full token.
+//!   Nor can the filtered side use the full token's privileges through
+//!   it: enabled (AdjustTokenPrivileges) and set on the thread
+//!   (SetThreadToken), an identification-level token holds no privilege
+//!   for the system's checks, so SetPriorityClass(REALTIME_PRIORITY_CLASS),
+//!   which needs SeIncreaseBasePriorityPrivilege, still gives
+//!   HIGH_PRIORITY_CLASS (as for any caller without it).
 //! - A token that is not split (type 1: a standard user, SYSTEM) has no
 //!   linked token: ERROR_NO_SUCH_LOGON_SESSION.
 //!
@@ -48,6 +54,8 @@ unsafe extern "system" {
     fn CloseHandle(h: Handle) -> i32;
     fn GetLastError() -> u32;
     fn GetCurrentProcess() -> Handle;
+    fn SetPriorityClass(process: Handle, class: u32) -> i32;
+    fn GetPriorityClass(process: Handle) -> u32;
 }
 
 #[link(name = "advapi32", kind = "raw-dylib")]
@@ -61,6 +69,16 @@ unsafe extern "system" {
         returned: *mut u32,
     ) -> i32;
     fn CheckTokenMembership(token: Handle, sid: *const u8, member: *mut i32) -> i32;
+    fn AdjustTokenPrivileges(
+        token: Handle,
+        disable_all: i32,
+        new: *const u32,
+        length: u32,
+        previous: *mut c_void,
+        returned: *mut u32,
+    ) -> i32;
+    fn SetThreadToken(thread: *mut Handle, token: Handle) -> i32;
+    fn RevertToSelf() -> i32;
     fn DuplicateTokenEx(
         token: Handle,
         access: u32,
@@ -90,6 +108,11 @@ const SECURITY_IMPERSONATION: u32 = 2;
 const TOKEN_PRIMARY: u32 = 1;
 const ERROR_NO_SUCH_LOGON_SESSION: u32 = 1312;
 const ERROR_BAD_IMPERSONATION_LEVEL: u32 = 1346;
+const SE_INCREASE_BASE_PRIORITY: u32 = 14;
+const SE_PRIVILEGE_ENABLED: u32 = 2;
+const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+const HIGH_PRIORITY_CLASS: u32 = 0x80;
+const REALTIME_PRIORITY_CLASS: u32 = 0x100;
 /// SECURITY_MANDATORY_MEDIUM_RID and _HIGH_RID.
 const MEDIUM: u32 = 0x2000;
 const HIGH: u32 = 0x3000;
@@ -375,6 +398,29 @@ fn run(c: &mut Checks) -> Result<(), u32> {
     c.eq(u64::from(ok != 0), 0)?;
     // SAFETY: a plain call.
     c.eq(unsafe { GetLastError() }.into(), ERROR_BAD_IMPERSONATION_LEVEL.into())?;
+    if kind == 3 {
+        // The full token's privileges, enabled and impersonated at
+        // identification level, count for nothing.
+        let enable = [1u32, SE_INCREASE_BASE_PRIORITY, 0, SE_PRIVILEGE_ENABLED];
+        // SAFETY: our TOKEN_PRIVILEGES, the linked token, our process.
+        unsafe {
+            AdjustTokenPrivileges(
+                other,
+                0,
+                enable.as_ptr(),
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            );
+            c.ok(SetThreadToken(core::ptr::null_mut(), other) != 0, GetLastError().into())?;
+            let set = SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS);
+            let class = GetPriorityClass(GetCurrentProcess());
+            c.ok(RevertToSelf() != 0, GetLastError().into())?;
+            SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+            c.ok(set != 0, GetLastError().into())?;
+            c.eq(class.into(), HIGH_PRIORITY_CLASS.into())?;
+        }
+    }
     Line::new()
         .s(b"uac_test: split token: elevation type ")
         .dec(kind.into())

@@ -21,8 +21,8 @@
 use core::ffi::c_void;
 
 use super::registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 
 #[cfg_attr(
@@ -193,72 +193,42 @@ fn extends(domain: &[u8], sid: &[u8]) -> bool {
         && sid[8..domain.len()] == domain[8..]
 }
 
-/// Calls `f(index, name)` for the subkeys of `path` until it returns
-/// Some.
-fn each_subkey<T>(path: &Path, mut f: impl FnMut(&[u16]) -> Option<T>) -> Option<T> {
-    let mut key = 0;
-    if RegOpenKeyExW(HKLM, path.ptr(), 0, KEY_READ, &mut key) != 0 {
-        return None;
-    }
-    let mut found = None;
-    for index in 0..4096 {
-        let mut name = [0u16; 256];
-        let mut len = 256u32;
-        let r = RegEnumKeyExW(
-            key,
-            index,
-            name.as_mut_ptr(),
-            &mut len,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        );
-        if r != 0 {
-            break;
-        }
-        found = f(&name[..len as usize]);
-        if found.is_some() {
-            break;
-        }
-    }
-    RegCloseKey(key);
-    found
-}
-
 /// The mapping of `sid`: (domain, account; empty for the domain itself),
-/// each NUL-terminated in its buffer, with their lengths.
+/// each NUL-terminated in its buffer, with their lengths. The mappings
+/// are the kernel's answer (GalaAccountNames), as LSA's lookups answer
+/// anyone: HKLM\SAM, where they are kept, is SYSTEM's alone.
 pub(crate) fn mapped_name(
     sid: &[u8],
     account: &mut [u16; 256],
     domain: &mut [u16; 256],
 ) -> Option<(usize, usize)> {
-    let root = Path::new(MAPPINGS);
-    each_subkey(&root, |d| {
-        let dpath = Path::new(MAPPINGS).push(d)?;
-        let mut dsid = [0u8; 68];
-        let n = stored_sid(&dpath, &mut dsid)?;
-        let dsid = &dsid[..n];
-        let account_len = if dsid == sid {
-            Some(0)
-        } else if extends(dsid, sid) {
-            each_subkey(&dpath, |a| {
-                let apath = Path::new(MAPPINGS).push(d)?.push(a)?;
-                let mut asid = [0u8; 68];
-                let m = stored_sid(&apath, &mut asid)?;
-                (&asid[..m] == sid).then(|| {
-                    account[..a.len()].copy_from_slice(a);
-                    account[a.len()] = 0;
-                    a.len()
-                })
-            })
-        } else {
-            None
-        }?;
-        domain[..d.len()].copy_from_slice(d);
-        domain[d.len()] = 0;
-        Some((account_len, d.len()))
+    use super::security::account_field;
+    let copy = |bytes: &[u8], out: &mut [u16; 256]| -> Option<usize> {
+        let n = bytes.len() / 2;
+        if n >= out.len() {
+            return None;
+        }
+        for (slot, b) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+            *slot = u16::from_le_bytes([b[0], b[1]]);
+        }
+        out[n] = 0;
+        Some(n)
+    };
+    super::security::account_names(1, |all| {
+        let mut at = 0;
+        while at < all.len() {
+            let s = account_field(all, &mut at, 1)?;
+            let d = account_field(all, &mut at, 2)?;
+            let a = account_field(all, &mut at, 2)?;
+            if s == sid {
+                let account_len = copy(a, account)?;
+                let domain_len = copy(d, domain)?;
+                return Some(Some((account_len, domain_len)));
+            }
+        }
+        Some(None)
     })
+    .flatten()
 }
 
 /// Whether the caller's token (the thread's, else the process's) has

@@ -107,6 +107,8 @@ pub const NT_QUERY_SECURITY_OBJECT: u32 = 0x7f1f;
 pub const NT_SET_SECURITY_OBJECT: u32 = 0x7f20;
 /// gala's logon service (LogonUserW; docs/SECURITY.md S3).
 pub const GALA_LOGON_USER: u32 = 0x7f21;
+/// gala's account lookups (LSA's role for LookupAccountName/Sid; docs/SECURITY.md S4).
+pub const GALA_ACCOUNT_NAMES: u32 = 0x7f2f;
 /// NtAllocateLocallyUniqueId: gala's number until verified.
 pub const NT_ALLOCATE_LOCALLY_UNIQUE_ID: u32 = 0x7f22;
 /// NtSetInformationToken: gala's number until verified.
@@ -647,6 +649,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     ),
     (NT_SET_SECURITY_OBJECT, "NtSetSecurityObject", 3, security_calls::nt_set_security_object),
     (GALA_LOGON_USER, "GalaLogonUser", 5, token_calls::gala_logon_user),
+    (GALA_ACCOUNT_NAMES, "GalaAccountNames", 4, token_calls::gala_account_names),
     (
         GALA_NEW_SECURITY_OBJECT,
         "GalaNewSecurityObject",
@@ -1436,8 +1439,10 @@ fn nt_terminate_process(call: &mut Call<'_>) -> NtStatus {
 
 /// NtOpenProcess(*ProcessHandle, DesiredAccess, ObjectAttributes, ClientId):
 /// the process with CLIENT_ID.UniqueProcess (or, if that is 0, the
-/// process of UniqueThread); STATUS_INVALID_CID if there is none.
-/// Access is granted as asked (the open is not access-checked yet).
+/// process of UniqueThread); STATUS_INVALID_CID if there is none. The
+/// open is checked against the process's descriptor (its token's default
+/// DACL and integrity label; SeDebugPrivilege opens any:
+/// `security_calls::check_object`).
 fn nt_open_process(call: &mut Call<'_>) -> NtStatus {
     let (out, access, attrs, cid) =
         (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2), arg!(call, 3));
@@ -1456,14 +1461,15 @@ fn nt_open_process(call: &mut Call<'_>) -> NtStatus {
     };
     let Some(p) = found else { return NtStatus::INVALID_CID };
     let Ok(object) = KObject::new(ObjectBody::Process(p)) else { return NtStatus::NO_MEMORY };
-    call.return_handle(out, object, access, attributes)
+    call.return_opened(out, object, access, attributes)
 }
 
 /// NtOpenThread(*ThreadHandle, DesiredAccess, ObjectAttributes, ClientId):
 /// a handle to the thread ClientId.UniqueThread names (its process, when
 /// ClientId.UniqueProcess is not 0, must be that one): the thread's own
 /// object, so waiting on it waits for the thread. STATUS_INVALID_CID for
-/// a thread that does not exist (or not in that process).
+/// a thread that does not exist (or not in that process). Checked as
+/// NtOpenProcess is, against the thread's descriptor.
 fn nt_open_thread(call: &mut Call<'_>) -> NtStatus {
     let (out, access, attrs, cid) =
         (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2), arg!(call, 3));
@@ -1477,7 +1483,7 @@ fn nt_open_thread(call: &mut Call<'_>) -> NtStatus {
     if pid != 0 && thread::process_of(tid).is_none_or(|p| p.id != pid) {
         return NtStatus::INVALID_CID;
     }
-    call.return_handle(out, object, access, attributes)
+    call.return_opened(out, object, access, attributes)
 }
 
 /// PROCESS_VM_OPERATION: what changing another process's memory needs.
@@ -1864,6 +1870,12 @@ fn nt_create_event(call: &mut Call<'_>) -> NtStatus {
     let (object, existed, handle_attributes, _pin) = match attrs {
         Some(a) if !a.name.is_empty() || a.root.is_some() => {
             let open_if = a.attributes & OBJ_OPENIF != 0;
+            // As `link_new_object`: the directory's rules for a new name.
+            if let Ok((dir, false)) =
+                namespace::parent(a.root.as_ref(), &a.name, a.case_insensitive())
+            {
+                tri!(security_calls::may_create_in(call, &dir, &object));
+            }
             let (pin, existed) = tri!(namespace::create_pinned(
                 a.root.as_ref(),
                 &a.name,
@@ -2036,10 +2048,31 @@ fn gala_console_host(call: &mut Call<'_>) -> NtStatus {
     let id = arg!(call, 0) as u32;
     let event = tri!(event_object(call, Handle(arg!(call, 1)), EVENT_MODIFY_STATE));
     let Some(session) = super::conhost::find(id) else { return NtStatus::INVALID_PARAMETER };
+    if !session.may_use(&call.process) {
+        return console_refused(call, id, "host");
+    }
     if let Some(e) = tri!(session.set_host(call.process.id, event)) {
         wait::set_signal(&e, 1);
     }
     NtStatus::SUCCESS
+}
+
+/// A console session the caller may not host or start a program in
+/// (`conhost::Session::may_use`): a `security:` warning and a `console
+/// denied` event; STATUS_ACCESS_DENIED.
+fn console_refused(call: &Call<'_>, id: u32, what: &str) -> NtStatus {
+    crate::warn!(
+        "security: pid {} ({}) may not {what} console {id}: not its creator's, its user's or \
+         SYSTEM's",
+        call.process.id,
+        call.process.name
+    );
+    crate::events::emit(
+        crate::events::Category::Console,
+        "console denied",
+        format_args!(r#""id":{id},"pid":{},"what":"{what}""#, call.process.id),
+    );
+    NtStatus::ACCESS_DENIED
 }
 
 /// The session `id` if the caller hosts it.
@@ -2416,6 +2449,7 @@ fn gala_console_create(call: &mut Call<'_>) -> NtStatus {
     }
     let pseudo = flags & 1 != 0;
     let session = tri!(super::conhost::create_with(pseudo, call.process.id, size));
+    session.set_user_of(&call.process.token.lock().clone());
     let mut out = [0u8; 8];
     out[0..4].copy_from_slice(&session.id.to_le_bytes());
     out[4..8].copy_from_slice(&u32::from(super::conhost::tracing()).to_le_bytes());
@@ -4340,10 +4374,25 @@ fn nt_set_information_thread(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::ACCESS_VIOLATION;
     }
     let value = i32::from_le_bytes(v);
+    // A real-time priority (16 and above, LOW_REALTIME_PRIORITY) takes
+    // SeIncreaseBasePriorityPrivilege, as the REALTIME class does.
+    const LOW_REALTIME_PRIORITY: i32 = 16;
+    if class == THREAD_PRIORITY
+        && (LOW_REALTIME_PRIORITY..=MAXIMUM_PRIORITY).contains(&value)
+        && !security_calls::holds_privilege(call, 14)
+    {
+        crate::info!(
+            "security: pid {} ({}) may not set thread priority {value}: no \
+             SeIncreaseBasePriorityPrivilege",
+            call.process.id,
+            call.process.name
+        );
+        return NtStatus::PRIVILEGE_NOT_HELD;
+    }
     let mut p = t.priority.lock();
     match class {
         THREAD_PRIORITY => {
-            // KPRIORITY: 1..31 (raising into real time would need a privilege).
+            // KPRIORITY: 1..31.
             if !(1..=MAXIMUM_PRIORITY).contains(&value) {
                 return NtStatus::INVALID_PARAMETER;
             }
@@ -5642,6 +5691,7 @@ fn set_quota_limits(call: &Call<'_>, entry: &HandleEntry, buffer: u64, length: u
 /// whether it already existed, the handle attributes, and the pin that
 /// keeps its name until the caller's handle exists (`NamePin`).
 fn link_new_object(
+    call: &Call<'_>,
     attrs: Option<Attributes>,
     object: ObjectRef,
     same_type: fn(&KObject) -> bool,
@@ -5649,6 +5699,14 @@ fn link_new_object(
     match attrs {
         Some(a) if !a.name.is_empty() || a.root.is_some() => {
             let open_if = a.attributes & OBJ_OPENIF != 0;
+            // A new name: the directory's rules for who creates there
+            // (an existing one is an open, checked as such). A walk that
+            // fails is left to `create_pinned` to report.
+            if let Ok((dir, false)) =
+                namespace::parent(a.root.as_ref(), &a.name, a.case_insensitive())
+            {
+                security_calls::may_create_in(call, &dir, &object)?;
+            }
             let (pin, existed) = namespace::create_pinned(
                 a.root.as_ref(),
                 &a.name,
@@ -5685,7 +5743,8 @@ fn create_object(
 ) -> NtStatus {
     let attrs = tri!(call.object_attributes(attrs_ptr, DIRECTORY_CREATE_OBJECT));
     tri!(security_calls::assign_object(call, &object, attrs_ptr));
-    let (object, existed, handle_attributes, _pin) = tri!(link_new_object(attrs, object, same));
+    let (object, existed, handle_attributes, _pin) =
+        tri!(link_new_object(call, attrs, object, same));
     let status = if existed {
         call.return_opened(out, object, access, handle_attributes)
     } else {
@@ -5847,7 +5906,8 @@ fn nt_open_symbolic_link(call: &mut Call<'_>) -> NtStatus {
     let (out, access) = (arg!(call, 0), arg!(call, 1) as u32);
     // Opening a symbolic link opens the link, not its target.
     let (object, attributes) = tri!(call.open_named_with(arg!(call, 2), is_symbolic_link, false));
-    call.return_handle(out, object.clone(), access, attributes & HANDLE_ATTRIBUTES)
+    // Checked against the link's descriptor, as every named object's open.
+    call.return_opened(out, object.clone(), access, attributes & HANDLE_ATTRIBUTES)
 }
 
 /// NtQuerySymbolicLinkObject(LinkHandle, *LinkTarget, *ReturnedLength): the
@@ -6035,7 +6095,7 @@ fn finish_create_section(
     let Ok(object) = KObject::new(ObjectBody::Section(body)) else { return NtStatus::NO_MEMORY };
     tri!(security_calls::assign_object(call, &object, attrs_ptr));
     let (object, existed, handle_attributes, _pin) =
-        tri!(link_new_object(attrs, object, is_section));
+        tri!(link_new_object(call, attrs, object, is_section));
     let status = if existed {
         call.return_opened(out, object, access, handle_attributes)
     } else {
@@ -6458,7 +6518,7 @@ impl Call<'_> {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
                 != 0;
-            let client = tri!(token_calls::client_token(self));
+            let client = tri!(token_calls::client_token(self, attrs_ptr));
             let end = tri!(super::pipe::open_client(&name, synchronous, Some(client)));
             let Ok(object) = KObject::new(ObjectBody::Pipe(end)) else {
                 return NtStatus::NO_MEMORY;
@@ -7523,7 +7583,11 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         if call.process.read(ptr + 160, &mut id).is_err() {
             return NtStatus::ACCESS_VIOLATION;
         }
-        match super::conhost::find(u32::from_le_bytes(id)) {
+        let id = u32::from_le_bytes(id);
+        match super::conhost::find(id) {
+            Some(s) if !s.is_closed() && !s.may_use(&call.process) => {
+                return console_refused(call, id, "start a program in");
+            }
             Some(s) if !s.is_closed() => Some(s),
             _ => return NtStatus::INVALID_HANDLE,
         }
@@ -7588,6 +7652,24 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
     let copy = tri!(crate::mm::heap::try_to_vec(&image).map_err(|_| NtStatus::NO_MEMORY));
     let path = tri!(call.resolve_file_name(0, copy, OBJ_CASE_INSENSITIVE));
     let path = tri!(file::resolve_links(path, true));
+    // The caller must be allowed to execute the image (CreateProcess opens
+    // it for FILE_EXECUTE to map it), as its own open would be checked.
+    if let Err(e) = security_calls::file_access(
+        call,
+        &path,
+        FILE_EXECUTE,
+        file::FILE_OPEN,
+        file::FILE_NON_DIRECTORY_FILE,
+    ) {
+        crate::warn!(
+            "security: pid {} ({}) may not execute {}: {:#010x}",
+            call.process.id,
+            call.process.name,
+            core::str::from_utf8(&tri!(utf8_of(&image))).unwrap_or("?"),
+            e.0
+        );
+        return e;
+    }
     let opened = tri!(file::create(
         &path,
         file::FILE_READ_DATA,

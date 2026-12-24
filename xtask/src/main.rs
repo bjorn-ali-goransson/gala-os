@@ -1084,6 +1084,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("system_test", "bcryptprimitives.dll", "Windows/System32"),
     ("system_test", "bcrypt.dll", "Windows/System32"),
     ("system_test", "user/access_test/access_test.regseed", "registry"),
+    ("procsec_test", "ntdll.dll", "Windows/System32"),
+    ("procsec_test", "kernel32.dll", "Windows/System32"),
+    ("procsec_test", "advapi32.dll", "Windows/System32"),
+    ("procsec_test", "secur32.dll", "Windows/System32"),
+    ("procsec_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("procsec_test", "bcrypt.dll", "Windows/System32"),
+    ("procsec_test", "user/access_test/access_test.regseed", "registry"),
+    // kill(2)'s permission: busybox's sleep and kill (`procsec_lx`).
+    ("procsec_lx", "target/prebuilt/busybox-linux/busybox", "lx"),
     ("fwenv_test", "ntdll.dll", "Windows/System32"),
     ("fwenv_test", "kernel32.dll", "Windows/System32"),
     ("fwenv_test", "advapi32.dll", "Windows/System32"),
@@ -1154,6 +1163,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("uac_test", "secur32.dll", "Windows/System32"),
     ("uac_test", "bcryptprimitives.dll", "Windows/System32"),
     ("uac_test", "bcrypt.dll", "Windows/System32"),
+    // The system's files and keys' DACLs (user/acl_test).
+    ("acl_test", "ntdll.dll", "Windows/System32"),
+    ("acl_test", "kernel32.dll", "Windows/System32"),
+    ("acl_test", "advapi32.dll", "Windows/System32"),
+    ("acl_test", "secur32.dll", "Windows/System32"),
+    ("acl_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("acl_test", "bcrypt.dll", "Windows/System32"),
     ("token_test", "ntdll.dll", "Windows/System32"),
     ("token_test", "kernel32.dll", "Windows/System32"),
     ("token_test", "advapi32.dll", "Windows/System32"),
@@ -4285,6 +4301,7 @@ const USER_PROGRAMS: &[&str] = &[
     "access_test",
     "logon_test",
     "system_test",
+    "procsec_test",
     "fwenv_test",
     "session_test",
     "presenter_test",
@@ -4397,6 +4414,7 @@ const USER_PROGRAMS: &[&str] = &[
     "winhttp_cb_test",
     "runas_test",
     "uac_test",
+    "acl_test",
     "uac_manifest_test",
     "combase_test",
     "consolerun",
@@ -7752,6 +7770,8 @@ const ARM64_TWINS: &[&str] = &[
     "token_test",
     "security_test",
     "access_test",
+    "procsec_test",
+    "acl_test",
     "logon_test",
     "cmd_test",
     "dirchange_test",
@@ -10274,6 +10294,29 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["system_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // Security model S3 (docs/SECURITY.md): access checks on
+        // processes, threads and tokens, duplication and impersonation's
+        // rules; as SYSTEM, with a standard user's children
+        // (user/procsec_test).
+        name: "procsec_test",
+        cmdline: "qemu_exit as=system run=procsec_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["procsec_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // kill(2)'s permission across users: root's (SYSTEM's) Linux
+        // process may not be signalled by a standard user's, whose own
+        // may (user/procsec_test `linux`, busybox's kill and sleep).
+        name: "procsec_lx",
+        cmdline: "qemu_exit as=system run=procsec_test.exe args=linux",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "may not signal linux process ",
+            "procsec_test: ok",
+            "process procsec_test.exe (pid 4) exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // The firmware's variables (ROADMAP IN step 3; user/fwenv_test):
         // booted by UEFI (UEFI_SCENARIOS, OVMF's variable store a copy of
         // its own), as SYSTEM, the program reads BootOrder and the option
@@ -11302,7 +11345,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "desktop: start menu starts Arguments test: C:\\gala\\args\\args_test.exe; command \
-             line \"C:\\gala\\args\\args_test.exe\" alpha \"beta gamma\"",
+             line \"C:\\gala\\args\\args_test.exe\" alpha \"beta gamma\"; in C:\\gala\\args\\",
             "args_test: ok",
             "xtask: screen ok",
         ],
@@ -11319,14 +11362,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: XTASK_STOPS,
         expect: &[
             "desktop: typing goes to the start menu's search",
-            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            // In the user's profile, as Windows' Command Prompt shortcut
+            // ("Start in" %HOMEDRIVE%%HOMEPATH%): `dir` lists it, `cd ..`
+            // is C:\Users.
+            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe; command \
+             line \"C:\\Windows\\System32\\cmd.exe\"; in C:\\Users\\gala\\",
             "desktop: typing goes to window ",
             "Microsoft Windows [Version 10.0.26100.1]",
             "gala's own cmd.exe, written from Microsoft's documentation.",
             " Volume Serial Number is ",
-            " Directory of C:\\Windows\\System32",
+            " Directory of C:\\Users\\gala",
             " Dir(s) ",
-            "C:\\Windows>",
+            "C:\\Users>",
             "level 5",
             "exited with status 0x00000005",
             "exited with status 0x00000003",
@@ -11361,7 +11408,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "start_menu_test: listed",
-            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe",
+            "desktop: start menu starts Command Prompt: C:\\Windows\\System32\\cmd.exe; command \
+             line \"C:\\Windows\\System32\\cmd.exe\"; in C:\\Users\\gala\\",
             "desktop: started C:\\Windows\\System32\\cmd.exe (pid",
             "gala's own cmd.exe, written from Microsoft's documentation.",
             "start_menu_test: command prompt window",
@@ -12501,6 +12549,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["kernel32_misc_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // kernel32_misc_test elevated (the boot user's full token): the
+        // profile files in the Windows directory are written, where the
+        // unelevated run is refused them.
+        name: "kernel32_misc_admin",
+        cmdline: "qemu_exit as=admin run=kernel32_misc_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["elevated token", "kernel32_misc_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // gala's UCRT (ucrtbase.dll) called directly: start-up, printf and
         // scanf with the UCRT's options, streams, strings, locale, math,
         // the exit sequence (user/ucrt_test).
@@ -12542,11 +12599,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // registers it as Windows registers one and runs a copy of
         // itself from inside it: the copy finds the package's files at
         // the tokens' real paths, and the parent, outside the package,
-        // finds none of them.
+        // finds none of them. Registering a package is a machine-wide
+        // install (HKLM\SOFTWARE\Microsoft\AppVISV, a directory in
+        // C:\Program Files\Common Files), which Windows lets only an
+        // administrator's elevated token do, as Office's Click-to-Run
+        // installer runs: so it runs elevated (`as=admin`), as it does
+        // in the Windows job (run-all.ps1, elevated).
         name: "pkgview_test",
-        cmdline: "qemu_exit run=pkgview_test.exe",
+        cmdline: "qemu_exit as=admin run=pkgview_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            "elevated token",
             "pkgview_test: in the package: ok",
             "pkgview_test: ok",
             "exited with status 0x00000000",
@@ -12583,6 +12646,48 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "uac_test: ok",
             "exited with status 0x00000000",
         ],
+    },
+    Scenario {
+        // The system's files and keys have Windows' DACLs (user/acl_test;
+        // docs/SECURITY.md "Security descriptors on objects"): the boot
+        // user's filtered token writes none of System32, Program Files,
+        // C:\gala, HKLM\SOFTWARE or HKLM\SYSTEM and opens neither SAM nor
+        // SECURITY; every refusal is a `security:` line naming the object,
+        // the token and the access.
+        name: "acl_test",
+        cmdline: "qemu_exit run=acl_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "security: pid ",
+            "may not create file C:\\Windows\\System32\\acl_test.tmp: access 0x00000002 of \
+             its directory denied to token S-1-5-21-1000000001-1000000002-1000000003-1001 at \
+             Medium, filtered (not elevated)",
+            "may not create a subkey of key \\REGISTRY\\MACHINE\\SOFTWARE: access 0x00000004",
+            "may not open key \\REGISTRY\\MACHINE\\SAM: access 0x00020019",
+            "acl_test: as a user (not elevated): ",
+            "acl_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The same elevated (`as=admin`: the boot user's full token):
+        // everything but the secret hives' contents.
+        name: "acl_admin",
+        cmdline: "qemu_exit as=admin run=acl_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "elevated token",
+            "acl_test: as an elevated administrator: ",
+            "acl_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // And as SYSTEM: everything.
+        name: "acl_system",
+        cmdline: "qemu_exit as=system run=acl_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["acl_test: as SYSTEM: ", "acl_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // SYSTEM's token is not split: no linked token.
@@ -17512,8 +17617,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // 32-bit DLLs (the files, the Start menu's shortcuts through the
         // 32-bit shell32's ShellLink, the uninstall entry), then the
         // installed 32-bit Compil32.exe /ASSOC; Inno's own log is dumped.
+        // The log goes in the run directory: a standard user makes no file
+        // at C:\'s root, as on Windows.
         name: "wow64_inno",
-        cmdline: "qemu_exit run=innosetup-6.5.4.exe args=/SP-%20/VERYSILENT%20/SUPPRESSMSGBOXES%20/NORESTART%20/CURRENTUSER%20/LOG=C:\\inno.log dump=C:/inno.log",
+        cmdline: "qemu_exit run=innosetup-6.5.4.exe args=/SP-%20/VERYSILENT%20/SUPPRESSMSGBOXES%20/NORESTART%20/CURRENTUSER%20/LOG=C:\\gala\\inno.log dump=C:/gala/inno.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "64-bit install mode: No",
@@ -19631,6 +19738,8 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("procsec_lx", "procsec_test"),
+    ("procsec_lx", "procsec_lx"),
     ("imagetrim_always", "imagetrim_test"),
     ("netprofm_dhcp", "netprofm_test"),
     ("audio_capture", "audio_test"),
@@ -19718,6 +19827,9 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("runas_declined", "runas_test"),
     ("fwenv_bios", "fwenv_test"),
     ("uac_system", "uac_test"),
+    ("acl_admin", "acl_test"),
+    ("kernel32_misc_admin", "kernel32_misc_test"),
+    ("acl_system", "acl_test"),
     ("uac_consent_yes", "runas_test"),
     ("uac_consent_yes", "uac_consent"),
     ("uac_consent_no", "runas_test"),
@@ -20975,6 +21087,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("uia_test", "a child process (one NT process per Linux process)"),
     ("logon_test", "child processes (one NT process per Linux process)"),
     ("system_test", "child processes; run as SYSTEM (a boot option)"),
+    ("procsec_test", "child processes; run as SYSTEM (a boot option)"),
+    ("procsec_lx", "child processes and Linux ones; run as SYSTEM (a boot option)"),
     ("session_test", "child processes; run as SYSTEM (a boot option)"),
     ("presenter_test", "a child process; run as SYSTEM (a boot option)"),
     ("winsta_test", "child processes (one NT process per Linux process)"),

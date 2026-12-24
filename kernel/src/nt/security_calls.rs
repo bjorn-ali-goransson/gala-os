@@ -16,7 +16,7 @@ use super::super::security::{
 };
 use super::super::status::NtStatus;
 use super::super::thread;
-use super::super::token::{LOCAL_SYSTEM, Sid, TokenData};
+use super::super::token::{LOCAL_SYSTEM, Sid, TOKEN_MAPPING, TokenData};
 use super::Call;
 use crate::fs::ramfs::NodeId;
 
@@ -44,32 +44,204 @@ fn with_token<R>(call: &Call<'_>, f: impl FnOnce(&TokenData) -> R) -> R {
     }
 }
 
-/// What files and keys without a descriptor of their own (those the
-/// boot puts there) have: fixed, whoever asks (as Windows' system files
-/// are): owner Administrators, all access for the boot user `gala`,
-/// Administrators and SYSTEM, reading and executing for BUILTIN\\Users
-/// (inherited by children with `flags`).
-fn default_for(all: u32, read: u32, flags: u8) -> Result<Descriptor, NtStatus> {
-    let user = super::super::token::USER;
-    let dacl = security::allow_acl(&[
-        (all, user, flags),
-        (all, ADMINISTRATORS, flags),
-        (all, LOCAL_SYSTEM, flags),
-        (read, USERS, flags),
-    ])?;
+// The boot's files, directories and keys (and keys and directories a
+// program makes without a descriptor reaching them) have no descriptor
+// stored. They have Windows' layout instead: an explicit DACL at each of
+// the places Windows sets one (`FILE_ANCHORS`, `KEY_ANCHORS`, the users'
+// hives), and below those what that DACL passes on by inheritance, as
+// if the boot had made them there (`security::inherit_from`). So a
+// boot-made file reports, and is checked against, the descriptor it
+// would have on Windows, and a program's new file inherits the same.
+
+const EVERYONE: Sid = Sid::new(1, &[0]);
+const AUTHENTICATED_USERS: Sid = Sid::new(5, &[11]);
+const RESTRICTED: Sid = Sid::new(5, &[12]);
+const CREATOR_OWNER: Sid = security::CREATOR_OWNER;
+const OICI: u8 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+const IO: u8 = security::INHERIT_ONLY_ACE;
+
+const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00a9;
+/// icacls' (M): reading, writing, executing and deleting, not changing
+/// the DACL or the owner.
+const FILE_MODIFY: u32 = 0x0013_01bf;
+/// FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_EA |
+/// FILE_WRITE_ATTRIBUTES (icacls' WD,AD,WEA,WA): what ProgramData and
+/// Public let Users do in a folder: make things (theirs, by CREATOR
+/// OWNER), not change what others made.
+const FILE_CREATE_CHILDREN: u32 = 0x0000_0116;
+/// SYNCHRONIZE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE
+/// (icacls' S,WD,AD,X): `C:\Windows\Temp`'s for Users, who make files
+/// there without listing it.
+const FILE_CREATE_UNLISTED: u32 = 0x0010_0026;
+const KEY_READ: u32 = 0x0002_0019;
+const READ_CONTROL_WRITE_DAC: u32 = READ_CONTROL | WRITE_DAC;
+
+/// A place with Windows' own DACL: its path in lower case (a volume
+/// path without the leading `\`, or a registry name), its owner and its
+/// ACEs (mask, SID, inheritance).
+struct Anchor {
+    path: &'static str,
+    owner: Sid,
+    aces: &'static [(u32, Sid, u8)],
+}
+
+/// Full control for TrustedInstaller, SYSTEM and Administrators (and a
+/// creator, who is one of them), reading and executing for Users: the
+/// Windows tree's and Program Files' (icacls on Windows 11).
+const SYSTEM_TREE: &[(u32, Sid, u8)] = &[
+    (FILE_ALL_ACCESS, TRUSTED_INSTALLER, OICI),
+    (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+    (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+    (FILE_ALL_ACCESS, CREATOR_OWNER, OICI | IO),
+    (FILE_GENERIC_READ_EXECUTE, USERS, OICI),
+];
+
+/// A shared folder anyone may add to, each keeping what they made:
+/// ProgramData's and Public's.
+const SHARED_TREE: &[(u32, Sid, u8)] = &[
+    (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+    (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+    (FILE_ALL_ACCESS, CREATOR_OWNER, OICI | IO),
+    (FILE_GENERIC_READ_EXECUTE, USERS, OICI),
+    (FILE_CREATE_CHILDREN, USERS, CONTAINER_INHERIT_ACE),
+];
+
+/// The volume paths with Windows' explicit DACLs. The root's is Windows'
+/// `C:\`: Authenticated Users may make folders there (not files), and
+/// a folder made there is theirs to change (Modify, inherited); the
+/// rest read it. So a folder the boot makes at the root (`C:\gala`, the
+/// run directory with the run's programs and data, and the trees
+/// scenarios unpack there) is what a user's own working folder at the
+/// root is on Windows: its programs and data readable, new files
+/// anyone's to make and change, the boot's program files still no one's
+/// to replace (Modify has no FILE_DELETE_CHILD).
+const FILE_ANCHORS: &[Anchor] = &[
+    Anchor {
+        path: "",
+        owner: TRUSTED_INSTALLER,
+        aces: &[
+            (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+            (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+            (FILE_GENERIC_READ_EXECUTE, USERS, OICI),
+            (FILE_MODIFY, AUTHENTICATED_USERS, OICI | IO),
+            (FILE_ADD_SUBDIRECTORY, AUTHENTICATED_USERS, 0),
+        ],
+    },
+    Anchor { path: "windows", owner: TRUSTED_INSTALLER, aces: SYSTEM_TREE },
+    Anchor {
+        path: "windows\\temp",
+        owner: LOCAL_SYSTEM,
+        aces: &[
+            (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+            (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+            (FILE_ALL_ACCESS, CREATOR_OWNER, OICI | IO),
+            (FILE_CREATE_UNLISTED, USERS, CONTAINER_INHERIT_ACE),
+        ],
+    },
+    // The registry's files (the log holds the SAM's hashes) and
+    // SYSTEM's profile: SYSTEM's and Administrators' alone.
+    Anchor {
+        path: "windows\\system32\\config",
+        owner: LOCAL_SYSTEM,
+        aces: &[(FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI), (FILE_ALL_ACCESS, ADMINISTRATORS, OICI)],
+    },
+    Anchor { path: "program files", owner: TRUSTED_INSTALLER, aces: SYSTEM_TREE },
+    Anchor { path: "program files (x86)", owner: TRUSTED_INSTALLER, aces: SYSTEM_TREE },
+    Anchor { path: "programdata", owner: LOCAL_SYSTEM, aces: SHARED_TREE },
+    Anchor {
+        path: "users",
+        owner: LOCAL_SYSTEM,
+        aces: &[
+            (FILE_ALL_ACCESS, LOCAL_SYSTEM, OICI),
+            (FILE_ALL_ACCESS, ADMINISTRATORS, OICI),
+            (FILE_GENERIC_READ_EXECUTE, USERS, OICI),
+            (FILE_GENERIC_READ_EXECUTE, EVERYONE, OICI),
+        ],
+    },
+    Anchor { path: "users\\public", owner: LOCAL_SYSTEM, aces: SHARED_TREE },
+];
+
+/// The machine's and the users' roots: SYSTEM's and Administrators',
+/// read by everyone (their hives have their own).
+const REGISTRY_ROOT: &[(u32, Sid, u8)] = &[
+    (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+    (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+    (KEY_READ, EVERYONE, CONTAINER_INHERIT_ACE),
+];
+
+/// HKLM\SOFTWARE's and HKLM\SYSTEM's: full control for SYSTEM,
+/// Administrators and TrustedInstaller (and a creator), reading for
+/// Users.
+const MACHINE_HIVE: &[(u32, Sid, u8)] = &[
+    (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+    (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+    (KEY_ALL_ACCESS, TRUSTED_INSTALLER, CONTAINER_INHERIT_ACE),
+    (KEY_ALL_ACCESS, CREATOR_OWNER, CONTAINER_INHERIT_ACE | IO),
+    (KEY_READ, USERS, CONTAINER_INHERIT_ACE),
+];
+
+/// HKLM\SAM's and HKLM\SECURITY's (regedit's Permissions on Windows):
+/// SYSTEM all access; Administrators READ_CONTROL and WRITE_DAC only (an
+/// administrator may change the DACL, not read the secrets without
+/// doing so); nobody else anything.
+const SECRET_HIVE: &[(u32, Sid, u8)] = &[
+    (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+    (READ_CONTROL_WRITE_DAC, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+];
+
+const KEY_ANCHORS: &[Anchor] = &[
+    Anchor { path: "\\registry", owner: ADMINISTRATORS, aces: REGISTRY_ROOT },
+    Anchor { path: "\\registry\\machine", owner: ADMINISTRATORS, aces: REGISTRY_ROOT },
+    Anchor { path: "\\registry\\machine\\sam", owner: ADMINISTRATORS, aces: SECRET_HIVE },
+    Anchor { path: "\\registry\\machine\\security", owner: ADMINISTRATORS, aces: SECRET_HIVE },
+    Anchor { path: "\\registry\\machine\\software", owner: ADMINISTRATORS, aces: MACHINE_HIVE },
+    Anchor { path: "\\registry\\machine\\system", owner: ADMINISTRATORS, aces: MACHINE_HIVE },
+    Anchor { path: "\\registry\\user", owner: ADMINISTRATORS, aces: REGISTRY_ROOT },
+    Anchor {
+        path: "\\registry\\user\\.default",
+        owner: LOCAL_SYSTEM,
+        aces: &[
+            (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+            (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+            (KEY_READ, USERS, CONTAINER_INHERIT_ACE),
+        ],
+    },
+];
+
+/// Where nothing is inherited: SYSTEM's and Administrators' (what a
+/// creator with an administrator's default DACL would give).
+const FALLBACK: &[(u32, Sid, u8)] =
+    &[(FILE_ALL_ACCESS, LOCAL_SYSTEM, 0), (FILE_ALL_ACCESS, ADMINISTRATORS, 0)];
+const KEY_FALLBACK: &[(u32, Sid, u8)] =
+    &[(KEY_ALL_ACCESS, LOCAL_SYSTEM, 0), (KEY_ALL_ACCESS, ADMINISTRATORS, 0)];
+
+/// An anchor's descriptor: its owner, SYSTEM's group, its DACL
+/// auto-inherited (and protected below the root, as Windows' are).
+fn anchor_descriptor(
+    owner: Sid,
+    aces: &[(u32, Sid, u8)],
+    top: bool,
+) -> Result<Descriptor, NtStatus> {
+    let mut control = SE_DACL_PRESENT | security::SE_DACL_AUTO_INHERITED;
+    if !top {
+        control |= security::SE_DACL_PROTECTED;
+    }
     Ok(Descriptor {
-        control: SE_DACL_PRESENT,
-        owner: Some(ADMINISTRATORS),
+        control,
+        owner: Some(owner),
         group: Some(LOCAL_SYSTEM),
-        dacl: Some(dacl),
+        dacl: Some(security::allow_acl(aces)?),
         sacl: None,
     })
 }
 
-fn file_default(directory: bool) -> Result<Descriptor, NtStatus> {
-    const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00a9;
-    let flags = if directory { OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE } else { 0 };
-    default_for(FILE_ALL_ACCESS, FILE_GENERIC_READ_EXECUTE, flags)
+/// Whether `path` (UTF-16) is `lower` (ASCII, lower case), ignoring case.
+fn same_path(path: &[u16], lower: &str) -> bool {
+    path.len() == lower.len()
+        && path
+            .iter()
+            .zip(lower.bytes())
+            .all(|(&c, p)| u8::try_from(c).is_ok_and(|c| c.to_ascii_lowercase() == p))
 }
 
 /// NT SERVICE\\TrustedInstaller, the owner of Windows' system files.
@@ -84,7 +256,6 @@ const TRUSTED_INSTALLER: Sid =
 /// FILE_DELETE_CHILD on its directory, as on Windows. A copy is the
 /// copier's (its descriptor inherited from where it goes).
 fn program_file_default() -> Result<Descriptor, NtStatus> {
-    const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00a9;
     let dacl = security::allow_acl(&[
         (FILE_ALL_ACCESS, TRUSTED_INSTALLER, 0),
         (FILE_GENERIC_READ_EXECUTE, ADMINISTRATORS, 0),
@@ -100,49 +271,277 @@ fn program_file_default() -> Result<Descriptor, NtStatus> {
     })
 }
 
-fn key_default() -> Result<Descriptor, NtStatus> {
-    const KEY_READ: u32 = 0x0002_0019;
-    default_for(KEY_ALL_ACCESS, KEY_READ, CONTAINER_INHERIT_ACE)
+/// One node on the way from a tree's root to a file (`node_descriptor`).
+struct Step {
+    stored: Option<alloc::vec::Vec<u8>>,
+    directory: bool,
+    program: bool,
+    anchor: Option<&'static Anchor>,
 }
 
-/// The descriptor of file system node `node` (its own or the default).
-fn node_descriptor(_token: &TokenData, node: NodeId) -> Result<Descriptor, NtStatus> {
-    let stored = file::with_fs(|fs| {
-        fs.node(node).map(|n| {
-            (n.security.as_deref().map(Descriptor::parse), n.is_dir(), n.is_program_file())
-        })
-    });
-    match stored {
-        Some((Some(d), _, _)) => d,
-        Some((None, _, true)) => program_file_default(),
-        Some((None, directory, false)) => file_default(directory),
-        None => Err(NtStatus::FILE_DELETED),
+/// The descriptor of file system node `node`: its own, else (a boot
+/// file or directory) Windows' layout's (`FILE_ANCHORS`), inherited down
+/// from the nearest node above it that has one of its own or is an
+/// anchor. The boot's program files have a system file's.
+fn node_descriptor(node: NodeId) -> Result<Descriptor, NtStatus> {
+    use crate::mm::heap::TryVec;
+    let steps = file::with_fs(|fs| -> Result<alloc::vec::Vec<Step>, NtStatus> {
+        let mut ids = alloc::vec::Vec::new();
+        let mut at = node;
+        loop {
+            let n = fs.node(at).ok_or(NtStatus::FILE_DELETED)?;
+            ids.try_push(at).map_err(|_| NtStatus::NO_MEMORY)?;
+            // A boot file with no descriptor needs nothing above it.
+            if ids.len() == 1 && n.security.is_none() && n.is_program_file() {
+                break;
+            }
+            if n.security.is_some() || at == n.volume() || n.parent() == at {
+                break;
+            }
+            at = n.parent();
+        }
+        ids.reverse();
+        // The anchors are C:'s (the root tree's); another volume's root
+        // has the root's DACL.
+        let top = ids[0];
+        let c_tree = fs.node(top).is_some_and(|n| n.volume() == crate::fs::ramfs::ROOT);
+        let at_root = fs.node(top).is_some_and(|n| top == n.volume() || n.parent() == top);
+        // The path so far, without its leading `\`: the walk may have
+        // stopped at a node with a descriptor of its own, and anchors
+        // below it are still matched by their full path.
+        let mut path = if at_root {
+            alloc::vec::Vec::new()
+        } else {
+            let mut p = fs.path_of(top).map_err(|_| NtStatus::NO_MEMORY)?;
+            p.remove(0);
+            p
+        };
+        let mut steps = alloc::vec::Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let n = fs.node(id).ok_or(NtStatus::FILE_DELETED)?;
+            if i > 0 {
+                if !path.is_empty() {
+                    path.try_push(u16::from(b'\\')).map_err(|_| NtStatus::NO_MEMORY)?;
+                }
+                path.try_extend_from_slice(n.name()).map_err(|_| NtStatus::NO_MEMORY)?;
+            }
+            let anchor = if i == 0 && at_root {
+                Some(&FILE_ANCHORS[0])
+            } else if c_tree {
+                FILE_ANCHORS[1..].iter().find(|a| same_path(&path, a.path))
+            } else {
+                None
+            };
+            let stored = match n.security.as_deref() {
+                Some(b) => Some(security::copy_bytes(b)?),
+                None => None,
+            };
+            steps
+                .try_push(Step {
+                    stored,
+                    directory: n.is_dir(),
+                    program: n.is_program_file(),
+                    anchor,
+                })
+                .map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+        Ok(steps)
+    })?;
+    fold_steps(&steps)
+}
+
+/// The descriptor of the last of `steps` (root first): the deepest one
+/// with a descriptor of its own or an anchor's, inherited the rest of
+/// the way down.
+fn fold_steps(steps: &[Step]) -> Result<Descriptor, NtStatus> {
+    let last = steps.len().checked_sub(1).ok_or(NtStatus::FILE_DELETED)?;
+    if steps[last].stored.is_none() && steps[last].program {
+        return program_file_default();
     }
-}
-
-fn key_descriptor(_token: &TokenData, id: registry::KeyId) -> Result<Descriptor, NtStatus> {
-    let stored = registry::with(|r| Ok(r.security(id)?.0.map(Descriptor::parse)))?;
-    match stored {
-        Some(d) => d,
-        None => key_default(),
+    let start = steps
+        .iter()
+        .rposition(|s| s.stored.is_some() || s.anchor.is_some())
+        .ok_or(NtStatus::FILE_DELETED)?;
+    let own = |s: &Step| -> Result<Descriptor, NtStatus> {
+        match (&s.stored, s.anchor) {
+            (Some(b), _) => Descriptor::parse(b),
+            (None, Some(a)) => anchor_descriptor(a.owner, a.aces, a.path.is_empty()),
+            (None, None) => Err(NtStatus::FILE_DELETED),
+        }
+    };
+    let mut d = own(&steps[start])?;
+    for s in &steps[start + 1..] {
+        d = if s.stored.is_none() && s.program {
+            program_file_default()?
+        } else {
+            security::inherit_from(&d, s.directory, &FILE_MAPPING, FALLBACK)?
+        };
     }
+    Ok(d)
 }
 
-/// The descriptor `object` has (its own or the default).
-fn descriptor_of(token: &TokenData, object: &ObjectRef) -> Result<Descriptor, NtStatus> {
-    match &object.body {
-        ObjectBody::File(f) => node_descriptor(token, f.node),
-        ObjectBody::Key(k) => key_descriptor(token, k.id),
-        _ => match object.security.lock().as_deref() {
-            Some(b) => Descriptor::parse(b),
-            None => security::assign(None, None, false, token, &object.mapping(), false),
+/// The DACL a user's hive (`HKEY_USERS\<SID>`, `<SID>_Classes`) has on
+/// Windows: full control for the user, SYSTEM and Administrators,
+/// reading for RESTRICTED.
+fn user_hive(name: &[u16]) -> Option<Sid> {
+    let prefix = "\\registry\\user\\";
+    if name.len() <= prefix.len() || !same_path(&name[..prefix.len()], prefix) {
+        return None;
+    }
+    let rest = &name[prefix.len()..];
+    if rest.contains(&u16::from(b'\\')) {
+        return None;
+    }
+    let suffix = "_classes";
+    let text = if rest.len() > suffix.len() && same_path(&rest[rest.len() - suffix.len()..], suffix)
+    {
+        &rest[..rest.len() - suffix.len()]
+    } else {
+        rest
+    };
+    super::super::accounts::parse_sid_text(text)
+}
+
+/// The descriptor of key `id`: its own, else Windows' layout's
+/// (`KEY_ANCHORS` and the users' hives), inherited down from the nearest
+/// key above it that has one of its own or is an anchor.
+fn key_descriptor(id: registry::KeyId) -> Result<Descriptor, NtStatus> {
+    use crate::mm::heap::TryVec;
+    let chain = registry::with(|r| r.security_chain(id))?;
+    let mut name: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
+    // (stored, anchor, the user of a hive) for each key, root first.
+    let mut start = None;
+    let mut found: alloc::vec::Vec<(Option<&'static Anchor>, Option<Sid>)> = alloc::vec::Vec::new();
+    for (i, (part, stored)) in chain.iter().enumerate() {
+        name.try_push(u16::from(b'\\')).map_err(|_| NtStatus::NO_MEMORY)?;
+        name.try_extend_from_slice(part).map_err(|_| NtStatus::NO_MEMORY)?;
+        let anchor = KEY_ANCHORS.iter().find(|a| same_path(&name, a.path));
+        let hive = if anchor.is_none() { user_hive(&name) } else { None };
+        if stored.is_some() || anchor.is_some() || hive.is_some() {
+            start = Some(i);
+        }
+        found.try_push((anchor, hive)).map_err(|_| NtStatus::NO_MEMORY)?;
+    }
+    let start = start.ok_or(NtStatus::INVALID_HANDLE)?;
+    let mut d = match (&chain[start].1, found[start]) {
+        (Some(b), _) => Descriptor::parse(b)?,
+        (None, (Some(a), _)) => anchor_descriptor(a.owner, a.aces, start == 0)?,
+        (None, (None, Some(user))) => anchor_descriptor(
+            user,
+            &[
+                (KEY_ALL_ACCESS, user, CONTAINER_INHERIT_ACE),
+                (KEY_ALL_ACCESS, LOCAL_SYSTEM, CONTAINER_INHERIT_ACE),
+                (KEY_ALL_ACCESS, ADMINISTRATORS, CONTAINER_INHERIT_ACE),
+                (KEY_READ, RESTRICTED, CONTAINER_INHERIT_ACE),
+            ],
+            false,
+        )?,
+        (None, (None, None)) => return Err(NtStatus::INVALID_HANDLE),
+    };
+    for _ in &chain[start + 1..] {
+        d = security::inherit_from(&d, true, &KEY_MAPPING, KEY_FALLBACK)?;
+    }
+    Ok(d)
+}
+
+/// The descriptor `object` has of its own (stored, or its type's
+/// default), or None for an object of a type that needs none and has
+/// none (an unnamed event made without one), which `descriptor_of`
+/// completes from the asker's defaults. Computed before any token's lock
+/// is taken: the object may be the asker's own token, or a process or
+/// thread whose token it is.
+fn known_descriptor(object: &ObjectRef) -> Option<Result<Descriptor, NtStatus>> {
+    let stored = || object.security.lock().as_deref().map(Descriptor::parse);
+    Some(match &object.body {
+        ObjectBody::File(f) => node_descriptor(f.node),
+        ObjectBody::Key(k) => key_descriptor(k.id),
+        // Processes, threads and tokens always have one (Windows' types
+        // that require security): stored at creation, else (a kernel
+        // handover's object) the same default computed now -- never the
+        // asker's.
+        ObjectBody::Process(p) => {
+            let stored = p.security.lock().as_deref().map(Descriptor::parse);
+            match stored {
+                Some(d) => d,
+                None => {
+                    let token = p.token.lock().clone();
+                    super::super::process::default_descriptor(&token, &object.mapping())
+                }
+            }
+        }
+        ObjectBody::Thread(t) => match stored() {
+            Some(d) => d,
+            None => {
+                let token = t.process.token.lock().clone();
+                super::super::process::default_descriptor(&token, &object.mapping())
+            }
         },
+        ObjectBody::Token(t) => match stored() {
+            Some(d) => d,
+            None => token_default(&t.data.lock()),
+        },
+        _ => stored()?,
+    })
+}
+
+/// The descriptor `object` has (`known`: its `known_descriptor`), checked
+/// or reported to the holder of `token`.
+fn descriptor_of(
+    known: Option<Result<Descriptor, NtStatus>>,
+    token: &TokenData,
+    object: &ObjectRef,
+) -> Result<Descriptor, NtStatus> {
+    match known {
+        Some(d) => d,
+        None => security::assign(None, None, false, token, &object.mapping(), false),
     }
+}
+
+/// The descriptor of a token nothing assigned one to (a logon's, a new
+/// process's copy of its creator's): owner, group and default DACL its
+/// own, so its user (and SYSTEM) may open it and others may not, and a
+/// label of its own integrity level with no-write-up (a Low process may
+/// still adjust its own token).
+pub(super) fn token_default(data: &TokenData) -> Result<Descriptor, NtStatus> {
+    let level = data.integrity_level();
+    security::creator_default(data, &TOKEN_MAPPING, level, security::LABEL_NO_WRITE_UP)
+}
+
+/// Stores on token object `token`, made by the caller (NtDuplicateToken,
+/// NtFilterToken), the descriptor DuplicateTokenEx documents for one made
+/// without attributes: the creator's effective token's default DACL and
+/// owner, with a label of the new token's own level.
+pub(super) fn assign_token(call: &Call<'_>, token: &ObjectRef) -> Result<(), NtStatus> {
+    let ObjectBody::Token(t) = &token.body else { return Ok(()) };
+    let level = t.data.lock().integrity_level();
+    let d = with_token(call, |creator| {
+        security::creator_default(creator, &TOKEN_MAPPING, level, security::LABEL_NO_WRITE_UP)
+    })?;
+    *token.security.lock() = Some(d.to_bytes(u32::MAX)?);
+    Ok(())
+}
+
+/// Before token `token`'s default DACL changes (TokenDefaultDacl): a
+/// token whose descriptor is still its own default keeps the one it had,
+/// as Windows' token keeps the descriptor it was created with.
+pub(super) fn keep_token_descriptor(token: &ObjectRef) -> Result<(), NtStatus> {
+    let ObjectBody::Token(t) = &token.body else { return Ok(()) };
+    let mut stored = token.security.lock();
+    if stored.is_none() {
+        *stored = Some(token_default(&t.data.lock())?.to_bytes(u32::MAX)?);
+    }
+    Ok(())
 }
 
 fn store(object: &ObjectRef, d: &Descriptor) -> Result<(), NtStatus> {
     let bytes = d.to_bytes(u32::MAX)?;
     match &object.body {
+        // A process's descriptor is the process's, whichever object
+        // wraps it.
+        ObjectBody::Process(p) => {
+            *p.security.lock() = Some(bytes);
+            Ok(())
+        }
         ObjectBody::File(f) => {
             file::with_fs(|fs| fs.set_security(f.node, bytes)).map_err(|_| NtStatus::FILE_DELETED)
         }
@@ -264,7 +663,7 @@ pub(super) fn assign_file(
     let (parent, directory) = file::with_fs(|fs| fs.node(f.node).map(|n| (n.parent(), n.is_dir())))
         .ok_or(NtStatus::FILE_DELETED)?;
     let d = with_token(call, |t| -> Result<Descriptor, NtStatus> {
-        let parent = node_descriptor(t, parent)?;
+        let parent = node_descriptor(parent)?;
         security::assign(Some(&parent), given, directory, t, &FILE_MAPPING, true)
     })?;
     store(object, &d)
@@ -280,7 +679,7 @@ pub(super) fn assign_key(
     let given = call.attributes_descriptor(attrs_ptr)?;
     let parent = registry::with(|r| Ok(r.security(id)?.1))?;
     let d = with_token(call, |t| -> Result<Descriptor, NtStatus> {
-        let parent = key_descriptor(t, parent)?;
+        let parent = key_descriptor(parent)?;
         security::assign(Some(&parent), given, true, t, &KEY_MAPPING, true)
     })?;
     let bytes = d.to_bytes(u32::MAX)?;
@@ -295,7 +694,8 @@ pub(super) fn nt_query_security_object(call: &mut Call<'_>) -> NtStatus {
         (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2), arg!(call, 3) as u32, arg!(call, 4));
     let entry = tri!(call.handle(Handle(h)));
     tri!(entry.require(needed_access(info, false)));
-    let d = tri!(with_token(call, |t| descriptor_of(t, &entry.object)));
+    let known = known_descriptor(&entry.object);
+    let d = tri!(with_token(call, |t| descriptor_of(known, t, &entry.object)));
     let bytes = tri!(d.to_bytes(info));
     if needed != 0 {
         tri!(call.write_u32(needed, bytes.len() as u32));
@@ -319,8 +719,11 @@ pub(super) fn nt_set_security_object(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::ACCESS_VIOLATION;
     }
     let new = tri!(call.capture_descriptor(ptr));
-    let result = with_token(call, |t| -> Result<Descriptor, NtStatus> {
-        let mut d = descriptor_of(t, &entry.object)?;
+    // The setter's token decides which owners it may set and whether its
+    // privileges count: an identification-level one may not act.
+    let known = known_descriptor(&entry.object);
+    let result = with_access_token(call, |t| -> Result<Descriptor, NtStatus> {
+        let mut d = descriptor_of(known, t, &entry.object)?;
         security::set(&mut d, info, new, t)?;
         Ok(d)
     });
@@ -344,17 +747,163 @@ fn with_access_token<R>(
     })
 }
 
+/// SeDebugPrivilege's LUID.
+const SE_DEBUG: u64 = 20;
+
 /// The access an open of `object` (not a file or key) with `desired` is
-/// granted (STATUS_ACCESS_DENIED).
+/// granted (STATUS_ACCESS_DENIED). A process or thread opens with any
+/// access for a caller whose effective token has SeDebugPrivilege
+/// enabled, whatever its descriptor and label say ("Privilege
+/// Constants": "Required to debug and adjust the memory of a process
+/// owned by another account"). A denial of a process, thread or token is
+/// recorded (`denied`).
 pub(super) fn check_object(
     call: &Call<'_>,
     object: &ObjectRef,
     desired: u32,
 ) -> Result<u32, NtStatus> {
-    with_access_token(call, |t| {
-        let d = descriptor_of(t, object)?;
-        security::access_check(&d, t, desired, &object.mapping(), false)
-    })
+    let known = known_descriptor(object);
+    let result = with_access_token(call, |t| {
+        let mapping = object.mapping();
+        let debug = matches!(object.body, ObjectBody::Process(_) | ObjectBody::Thread(_))
+            && t.privileges.iter().any(|p| p.luid == SE_DEBUG && p.attributes & 2 != 0);
+        if debug && desired & security::ACCESS_SYSTEM_SECURITY == 0 {
+            let wanted = security::map_mask(desired & !security::MAXIMUM_ALLOWED, &mapping);
+            let all = if desired & security::MAXIMUM_ALLOWED != 0 { mapping.all } else { 0 };
+            return Ok(wanted | all);
+        }
+        let d = descriptor_of(known, t, object)?;
+        security::access_check(&d, t, desired, &mapping, false)
+    });
+    if let Err(status) = result {
+        denied(call, object, desired, status);
+    }
+    result
+}
+
+/// `check_object` with the caller's process's primary token, whatever
+/// its thread impersonates (OpenThreadToken's OpenAsSelf).
+pub(super) fn check_object_as_process(
+    call: &Call<'_>,
+    object: &ObjectRef,
+    desired: u32,
+) -> Result<u32, NtStatus> {
+    let token = call.process.token.lock().clone();
+    let ObjectBody::Token(t) = &token.body else { return Err(NtStatus::NO_TOKEN) };
+    let known = known_descriptor(object);
+    let result = {
+        let data = t.data.lock();
+        descriptor_of(known, &data, object)
+            .and_then(|d| security::access_check(&d, &data, desired, &object.mapping(), false))
+    };
+    if let Err(status) = result {
+        denied(call, object, desired, status);
+    }
+    result
+}
+
+/// `object`'s descriptor (its own or its type's default), self-relative.
+pub(super) fn descriptor_bytes(object: &ObjectRef) -> Result<alloc::vec::Vec<u8>, NtStatus> {
+    let stored = object.security.lock().as_deref().map(security::copy_bytes);
+    match stored {
+        Some(b) => b,
+        None => match &object.body {
+            ObjectBody::Token(t) => token_default(&t.data.lock())?.to_bytes(u32::MAX),
+            _ => Err(NtStatus::INVALID_PARAMETER),
+        },
+    }
+}
+
+/// Whether the caller may create `object` in object directory `dir`.
+/// The sessions' BaseNamedObjects directories are their sessions' (on
+/// Windows, a session's directory's DACL grants its logon's user;
+/// gala's sessions are named by number): a process of another session
+/// creates nothing in `\Sessions\<n>\BaseNamedObjects` unless it is
+/// SYSTEM or holds SeTcbPrivilege. In the global `\BaseNamedObjects`,
+/// a file mapping (section) from a session other than 0 takes
+/// SeCreateGlobalPrivilege (CreateFileMapping: "Creating a file mapping
+/// object in the global namespace from a session other than session
+/// zero requires the SeCreateGlobalPrivilege privilege"). Other
+/// directories keep their own descriptors' checks (none yet: see
+/// SECURITY "Status"). A refusal is a `security:` warning:
+/// STATUS_ACCESS_DENIED.
+pub(super) fn may_create_in(
+    call: &Call<'_>,
+    dir: &ObjectRef,
+    object: &ObjectRef,
+) -> Result<(), NtStatus> {
+    const SE_TCB: u64 = 7;
+    const SE_CREATE_GLOBAL: u64 = 30;
+    let Some(session) =
+        super::super::session::ids().map_err(|_| NtStatus::NO_MEMORY)?.into_iter().find(|&id| {
+            super::super::session::bno(id).is_some_and(|d| crate::mm::heap::KArc::ptr_eq(&d, dir))
+        })
+    else {
+        return Ok(());
+    };
+    let mine = call.process.session;
+    let system = with_token(call, |t| t.user.sid == LOCAL_SYSTEM);
+    let refused = if session != 0 {
+        session != mine && !system && !holds_privilege(call, SE_TCB)
+    } else {
+        matches!(object.body, ObjectBody::Section(_))
+            && mine != 0
+            && !holds_privilege(call, SE_CREATE_GLOBAL)
+    };
+    if !refused {
+        return Ok(());
+    }
+    crate::warn!(
+        "security: pid {} ({}, session {mine}) may not create {} in session {session}'s \
+         BaseNamedObjects{}",
+        call.process.id,
+        call.process.name,
+        object.type_name(),
+        if session == 0 { " (no SeCreateGlobalPrivilege)" } else { "" }
+    );
+    Err(NtStatus::ACCESS_DENIED)
+}
+
+/// How many process, thread and token opens were refused (the first
+/// ones, then every hundredth, are log lines).
+static DENIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Records that `call`'s process may not have `desired` of process,
+/// thread or token `object` (`status`: STATUS_ACCESS_DENIED, or
+/// STATUS_BAD_IMPERSONATION_LEVEL for an identification token): an
+/// `access denied` event in the `process` category, and a log line for
+/// the first 64 and every hundredth after (a task manager polling what
+/// it may not open would otherwise fill the log).
+fn denied(call: &Call<'_>, object: &ObjectRef, desired: u32, status: NtStatus) {
+    let (kind, id, name) = match &object.body {
+        ObjectBody::Process(p) => ("process", p.id, p.name),
+        ObjectBody::Thread(t) => ("thread", t.id, t.process.name),
+        ObjectBody::Token(t) => ("token", t.id, ""),
+        _ => return,
+    };
+    let n = DENIALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 64 || n.is_multiple_of(100) {
+        crate::warn!(
+            "security: pid {} ({}) denied {} access {:#010x} to {} {} ({}): {:#010x} ({} refusals so far)",
+            call.process.id,
+            call.process.name,
+            kind,
+            desired,
+            kind,
+            id,
+            name,
+            status.0,
+            n
+        );
+    }
+    crate::events::emit(
+        crate::events::Category::Process,
+        "access denied",
+        format_args!(
+            r#""by":{},"type":"{kind}","id":{id},"desired":{desired},"status":{}"#,
+            call.process.id, status.0
+        ),
+    );
 }
 
 /// The access an open of key `id` is granted.
@@ -364,16 +913,129 @@ pub(super) fn check_key(
     desired: u32,
     backup: bool,
 ) -> Result<u32, NtStatus> {
-    with_access_token(call, |t| {
-        let d = key_descriptor(t, id)?;
+    check_key_as(call, id, desired, backup, "open")
+}
+
+fn check_key_as(
+    call: &Call<'_>,
+    id: registry::KeyId,
+    desired: u32,
+    backup: bool,
+    what: &str,
+) -> Result<u32, NtStatus> {
+    let result = with_access_token(call, |t| {
+        let d = key_descriptor(id)?;
         security::access_check(&d, t, desired, &KEY_MAPPING, backup)
-    })
+    });
+    if let Err(status @ NtStatus::ACCESS_DENIED) = result {
+        let name = registry::with(|r| r.full_name(id)).unwrap_or_default();
+        denied_open(call, "key", "", &name, what, desired, status);
+    }
+    result
 }
 
 /// Creating a subkey of `parent` needs KEY_CREATE_SUB_KEY on it.
 pub(super) fn check_key_create(call: &Call<'_>, parent: registry::KeyId) -> Result<(), NtStatus> {
     const KEY_CREATE_SUB_KEY: u32 = 0x0004;
-    check_key(call, parent, KEY_CREATE_SUB_KEY, false).map(drop)
+    check_key_as(call, parent, KEY_CREATE_SUB_KEY, false, "create a subkey of").map(drop)
+}
+
+/// UTF-16 text as it is (unpaired surrogates replaced), for log lines.
+struct Plain<'a>(&'a [u16]);
+
+impl core::fmt::Display for Plain<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write;
+        for c in char::decode_utf16(self.0.iter().copied()) {
+            f.write_char(c.unwrap_or(char::REPLACEMENT_CHARACTER))?;
+        }
+        Ok(())
+    }
+}
+
+/// Who a token is, for a refusal's record: its user, its integrity
+/// level, and whether it is an administrator's filtered or elevated
+/// half or an impersonation.
+struct Who {
+    user: Sid,
+    level: u32,
+    elevation_type: u32,
+    impersonating: bool,
+}
+
+impl core::fmt::Display for Who {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let level = match self.level {
+            0 => "Untrusted",
+            0x1000 => "Low",
+            0x2000 => "Medium",
+            0x2100 => "Medium Plus",
+            0x3000 => "High",
+            0x4000 => "System",
+            _ => "other",
+        };
+        write!(f, "{} at {level}", self.user)?;
+        match self.elevation_type {
+            2 => f.write_str(", elevated")?,
+            3 => f.write_str(", filtered (not elevated)")?,
+            _ => {}
+        }
+        if self.impersonating {
+            f.write_str(", impersonating")?;
+        }
+        Ok(())
+    }
+}
+
+/// How many file and key opens were refused (the first ones, then every
+/// hundredth, are log lines).
+static OPEN_DENIALS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Records that `call`'s process may not `what` (open, create, create a
+/// subkey of) file or key `name` (`prefix` before it: `C:` for a volume
+/// path) with `access` (for a file's creation: of its directory): an `access denied` event
+/// in the `file` category with the object, the token and the access, and
+/// a `security:` warning for the first 64 and every hundredth after.
+fn denied_open(
+    call: &Call<'_>,
+    kind: &str,
+    prefix: &str,
+    name: &[u16],
+    what: &str,
+    access: u32,
+    status: NtStatus,
+) {
+    let who = with_token(call, |t| Who {
+        user: t.user.sid,
+        level: t.integrity_level(),
+        elevation_type: t.elevation_type,
+        impersonating: t.level().is_some(),
+    });
+    let n = OPEN_DENIALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 64 || n.is_multiple_of(100) {
+        crate::warn!(
+            "security: pid {} ({}) may not {what} {kind} {prefix}{}: access {access:#010x}{} \
+             denied to token {who}: {:#010x} ({n} file and key refusals so far)",
+            call.process.id,
+            call.process.name,
+            Plain(name),
+            if what == "create" && kind != "key" { " of its directory" } else { "" },
+            status.0,
+        );
+    }
+    crate::events::emit(
+        crate::events::Category::File,
+        "access denied",
+        format_args!(
+            r#""by":{},"type":"{kind}","what":"{what}","name":{},"desired":{access},"user":"{}","integrity":{},"elevation_type":{},"status":{}"#,
+            call.process.id,
+            crate::events::Utf16(name),
+            who.user,
+            who.level,
+            who.elevation_type,
+            status.0
+        ),
+    );
 }
 
 // Directory and file rights the checks use.
@@ -402,10 +1064,12 @@ pub(super) fn file_access(
     let (node, parent) = file::lookup_path(path)?;
     let backup = options & FILE_OPEN_FOR_BACKUP_INTENT != 0;
     let maximum = desired & security::MAXIMUM_ALLOWED != 0;
-    with_access_token(call, |t| {
+    // What a refused creation needed of the directory (for the record).
+    let mut needed = 0;
+    let result = with_access_token(call, |t| {
         let parent_grants = match parent {
             Some(p) => {
-                let pd = node_descriptor(t, p)?;
+                let pd = node_descriptor(p)?;
                 security::access_check(&pd, t, security::MAXIMUM_ALLOWED, &FILE_MAPPING, backup)
                     .unwrap_or(0)
             }
@@ -422,11 +1086,12 @@ pub(super) fn file_access(
                 FILE_ADD_FILE
             };
             if parent_grants & need == 0 {
+                needed = need;
                 return Err(NtStatus::ACCESS_DENIED);
             }
             return Ok(FILE_MAPPING.map(desired));
         };
-        let d = node_descriptor(t, node)?;
+        let d = node_descriptor(node)?;
         let mut extra = 0;
         if parent_grants & FILE_DELETE_CHILD != 0 {
             extra |= DELETE;
@@ -445,25 +1110,62 @@ pub(super) fn file_access(
             }
             Err(e) => Err(e),
         }
+    });
+    if let Err(status @ NtStatus::ACCESS_DENIED) = result {
+        let name = file::with_fs(|fs| match (node, parent) {
+            (Some(n), _) => fs.path_of(n).ok(),
+            (None, Some(p)) => file::components(&path.name, path.start != crate::fs::ramfs::ROOT)
+                .ok()
+                .and_then(|parts| parts.last().and_then(|last| fs.entry_path(p, last).ok())),
+            (None, None) => None,
+        });
+        let (what, access) = if needed != 0 { ("create", needed) } else { ("open", desired) };
+        let directory = match node {
+            Some(n) => file::with_fs(|fs| fs.node(n).is_some_and(|n| n.is_dir())),
+            None => options & FILE_DIRECTORY_FILE != 0,
+        };
+        let kind = if directory { "directory" } else { "file" };
+        denied_open(call, kind, "C:", name.as_deref().unwrap_or(&[]), what, access, status);
+    }
+    result
+}
+
+/// Runs `f` on the caller's effective token if it may act for the
+/// caller: a primary token, or an impersonation token at impersonation
+/// level or above. A thread impersonating at identification or anonymous
+/// level holds no privileges and is no one's elevation (its holder may
+/// identify the client, "cannot impersonate the client"), so the
+/// privilege and elevation checks answer `None` for it.
+fn with_acting_token<R>(call: &Call<'_>, f: impl FnOnce(&TokenData) -> R) -> Option<R> {
+    with_token(call, |t| {
+        if t.level().is_some_and(|l| l < super::super::token::SECURITY_IMPERSONATION) {
+            return None;
+        }
+        Some(f(t))
     })
 }
 
 /// Whether the caller's effective token holds privilege `luid`, enabled
-/// or not.
+/// or not (never an identification-level token: `with_acting_token`).
 pub(super) fn holds_privilege(call: &Call<'_>, luid: u64) -> bool {
-    with_token(call, |t| t.privileges.iter().any(|p| p.luid == luid))
+    with_acting_token(call, |t| t.privileges.iter().any(|p| p.luid == luid)).unwrap_or(false)
 }
 
-/// Whether privilege `luid` is enabled in the caller's effective token.
+/// Whether privilege `luid` is enabled in the caller's effective token
+/// (never an identification-level token's).
 pub(super) fn effective_privilege(call: &Call<'_>, luid: u64) -> bool {
-    with_token(call, |t| t.privileges.iter().any(|p| p.luid == luid && p.attributes & 2 != 0))
+    with_acting_token(call, |t| {
+        t.privileges.iter().any(|p| p.luid == luid && p.attributes & 2 != 0)
+    })
+    .unwrap_or(false)
 }
 
 /// Whether the caller's effective token is elevated (BUILTIN\\Administrators
 /// enabled, not deny-only) or LocalSystem's: wlanapi's plaintext keys
-/// (WLAN_PROFILE_GET_PLAINTEXT_KEY) are for these only.
+/// (WLAN_PROFILE_GET_PLAINTEXT_KEY) are for these only. An
+/// identification-level token is not.
 pub(super) fn effective_elevated(call: &Call<'_>) -> bool {
-    with_token(call, |t| t.elevated() || t.user.sid == LOCAL_SYSTEM)
+    with_acting_token(call, |t| t.elevated() || t.user.sid == LOCAL_SYSTEM).unwrap_or(false)
 }
 
 /// The token a private-object call names (`h`, needing TOKEN_QUERY), or

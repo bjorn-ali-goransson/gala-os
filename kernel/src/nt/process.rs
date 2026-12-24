@@ -85,6 +85,12 @@ pub struct Core {
     pub naming: IrqMutex<Naming>,
     /// The primary token (nt::token).
     pub token: IrqMutex<ObjectRef>,
+    /// Its security descriptor (self-relative, nt::security): the one its
+    /// primary token gave it at creation (`default_descriptor`), or the
+    /// one NtSetSecurityObject set; None (a process a kernel handover
+    /// carried over, or no memory at creation): its token's default, as
+    /// `default_descriptor` computes it when asked.
+    pub security: IrqMutex<Option<Vec<u8>>>,
     /// Its session (nt::session): its primary token's TokenSessionId when
     /// it was created; fixed for its life (PEB.SessionId,
     /// ProcessSessionInformation, where `Local\` names go).
@@ -159,6 +165,37 @@ pub struct Process {
     /// the processor.
     #[cfg(any(emulates_x64, feature = "web"))]
     pub x64emu: crate::nt::platform::x64_guest::Counters,
+}
+
+/// The descriptor a process or thread gets from primary token `token`
+/// when created without one (CreateProcess, CreateProcessAsUser and
+/// CreateThread document "the ACLs in the default security descriptor"
+/// as the token's): owner and group the token's, its default DACL mapped
+/// through the object's `mapping`, and a mandatory label of the token's
+/// integrity level with no-write-up and no-read-up ("Mandatory Integrity
+/// Control": a process at a lower level neither writes nor reads it,
+/// while PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE, which the
+/// label leaves, stay open to the DACL).
+pub fn default_descriptor(
+    token: &ObjectRef,
+    mapping: &super::object::GenericMapping,
+) -> Result<super::security::Descriptor, NtStatus> {
+    use super::security::{LABEL_NO_READ_UP, LABEL_NO_WRITE_UP, creator_default};
+    match &token.body {
+        ObjectBody::Token(t) => {
+            let data = t.data.lock();
+            let level = data.integrity_level();
+            creator_default(&data, mapping, level, LABEL_NO_WRITE_UP | LABEL_NO_READ_UP)
+        }
+        _ => Err(NtStatus::NO_TOKEN),
+    }
+}
+
+/// A new process's stored descriptor (None without memory: the same
+/// default is then computed when asked).
+fn initial_security(token: &ObjectRef) -> Option<Vec<u8>> {
+    let d = default_descriptor(token, &super::object::PROCESS_MAPPING).ok()?;
+    d.to_bytes(u32::MAX).ok()
 }
 
 impl core::ops::Deref for Process {
@@ -1261,6 +1298,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             commit_ended: core::sync::atomic::AtomicBool::new(false),
             cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
             naming: IrqMutex::new(Naming::EMPTY),
+            security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
             session,
             desk,
@@ -1576,6 +1614,7 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
             commit_ended: core::sync::atomic::AtomicBool::new(false),
             cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
             naming: IrqMutex::new(Naming::EMPTY),
+            security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
             session,
             desk,
@@ -2121,6 +2160,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
             commit_ended: AtomicBool::new(false),
             cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
             naming: IrqMutex::new(Naming::EMPTY),
+            security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
             session,
             desk,
@@ -2215,19 +2255,21 @@ pub fn expand_environment<'b>(text: &str, buf: &'b mut [u8]) -> Option<&'b str> 
 }
 
 /// Starts the program at Win32 path `path` with arguments `args` (after
-/// the quoted path on its command line) in its own directory, with new
-/// console handles, under primary token `token` (None: the boot user's,
-/// shasha's start menu; GalaDesktopAction's Start passes a copy of the
-/// caller's, as CreateProcess would), in console session `console` (a
-/// console window's, `nt::action::start_from_menu`; None: none); its
-/// process id.
+/// the quoted path on its command line) in `directory` (a Win32 path
+/// with a trailing backslash, a start menu shortcut's "Start in"; None:
+/// the program's own directory), with new console handles, under
+/// primary token `token` (None: the boot user's, shasha's start menu;
+/// GalaDesktopAction's Start passes a copy of the caller's, as
+/// CreateProcess would), in console session `console` (a console
+/// window's, `nt::action::start_from_menu`; None: none); its process id.
 pub fn launch(
     path: &'static str,
     args: &str,
+    directory: Option<&str>,
     token: Option<ObjectRef>,
     console: Option<KArc<super::conhost::Session>>,
 ) -> Result<u64, NtStatus> {
-    launch_process(path, args, token, console).map(|p| p.id)
+    launch_process(path, args, directory, token, console).map(|p| p.id)
 }
 
 /// `launch`, with the process itself: one that may end at once is still
@@ -2235,10 +2277,17 @@ pub fn launch(
 pub fn launch_process(
     path: &'static str,
     args: &str,
+    directory: Option<&str>,
     token: Option<ObjectRef>,
     console: Option<KArc<super::conhost::Session>>,
 ) -> Result<KArc<Process>, NtStatus> {
-    spawn_program(path, args, token, console, false).map(|(p, _)| p)
+    spawn_program(path, args, directory, token, console, false).map(|(p, _)| p)
+}
+
+/// Whether Win32 path `path` names a directory that can be a process's
+/// current directory (a start menu shortcut's "Start in").
+pub fn directory_exists(path: &str) -> bool {
+    open_directory(path).is_some()
 }
 
 /// `launch`, its main thread waiting for `thread::resume`: the caller
@@ -2250,12 +2299,13 @@ pub fn launch_suspended(
     args: &str,
     token: Option<ObjectRef>,
 ) -> Result<(KArc<Process>, ObjectRef), NtStatus> {
-    spawn_program(path, args, token, None, true)
+    spawn_program(path, args, None, token, None, true)
 }
 
 fn spawn_program(
     path: &'static str,
     args: &str,
+    directory: Option<&str>,
     token: Option<ObjectRef>,
     console: Option<KArc<super::conhost::Session>>,
     suspended: bool,
@@ -2264,7 +2314,7 @@ fn spawn_program(
     let ObjectBody::File(f) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
     let layout = super::section::image_layout(f.node)?;
     let file_name = path.rsplit('\\').next().unwrap_or(path);
-    let directory = &path[..path.len() - file_name.len()];
+    let directory = directory.unwrap_or(&path[..path.len() - file_name.len()]);
     let name = intern(file_name).map_err(|_| NtStatus::NO_MEMORY)?;
     let mut command_line: Vec<u8> = Vec::new();
     for b in [b"\"", path.as_bytes(), b"\""] {

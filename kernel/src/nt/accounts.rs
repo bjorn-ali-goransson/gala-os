@@ -194,6 +194,53 @@ pub fn local_users() -> Result<Vec<(Vec<u16>, u32)>, NtStatus> {
     Ok(users)
 }
 
+/// A SID-to-name mapping: (SID bytes, domain, account).
+pub type NameMapping = (Vec<u8>, Vec<u16>, Vec<u16>);
+
+/// The SID-to-name mappings LsaManageSidNameMapping made (sshd's virtual
+/// accounts), under `SAM\Gala\Mappings\<domain>[\<account>]` (value
+/// `Sid`): (SID bytes, domain, account; empty for the domain's own), in
+/// the registry's order.
+pub fn name_mappings() -> Result<Vec<NameMapping>, NtStatus> {
+    let nomem = |_| NtStatus::NO_MEMORY;
+    let mut out: Vec<NameMapping> = Vec::new();
+    let mut path = Vec::new();
+    push_ascii(&mut path, "\\Registry\\Machine\\SAM\\Gala\\Mappings")?;
+    let sid_name = b"Sid".map(u16::from);
+    let last = |full: &[u16]| -> Result<Vec<u16>, NtStatus> {
+        let name = full.rsplit(|&c| c == u16::from(b'\\')).next().unwrap_or(&[]);
+        let mut owned = Vec::new();
+        owned.try_extend_from_slice(name).map_err(nomem)?;
+        Ok(owned)
+    };
+    registry::with(|r| {
+        let relative = registry::Registry::absolute(&path)?;
+        let Ok(root) = r.lookup(registry::ROOT, relative) else { return Ok(()) };
+        for d in 0.. {
+            let Ok(domain) = r.subkey(root, d) else { break };
+            let domain_name = last(&r.full_name(domain)?)?;
+            if let Ok(v) = r.value(domain, &sid_name) {
+                let mut sid = Vec::new();
+                sid.try_extend_from_slice(&v.data).map_err(nomem)?;
+                let mut d = Vec::new();
+                d.try_extend_from_slice(&domain_name).map_err(nomem)?;
+                out.try_push((sid, d, Vec::new())).map_err(nomem)?;
+            }
+            for a in 0.. {
+                let Ok(account) = r.subkey(domain, a) else { break };
+                let Ok(v) = r.value(account, &sid_name) else { continue };
+                let mut sid = Vec::new();
+                sid.try_extend_from_slice(&v.data).map_err(nomem)?;
+                let mut d = Vec::new();
+                d.try_extend_from_slice(&domain_name).map_err(nomem)?;
+                out.try_push((sid, d, last(&r.full_name(account)?)?)).map_err(nomem)?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// The SID of local account RID `rid`.
 pub fn user_sid(rid: u32) -> Sid {
     Sid::new(5, &[MACHINE[0], MACHINE[1], MACHINE[2], MACHINE[3], rid])
@@ -337,7 +384,7 @@ pub fn virtual_logon(name: &[u16], domain: &[u16], kind: u32) -> Result<TokenDat
 
 /// A SID from its text (`S-1-<authority>-<sub>...`), for authorities
 /// below 256 (all of NT's).
-fn parse_sid_text(text: &[u16]) -> Option<Sid> {
+pub fn parse_sid_text(text: &[u16]) -> Option<Sid> {
     let head = b"S-1-".map(u16::from);
     let rest = text.strip_prefix(&head[..])?;
     let mut numbers = [0u32; 16];

@@ -351,21 +351,35 @@ fn predefined(key: usize) -> Option<usize> {
         .then(|| low - HKEY_CLASSES_ROOT)
 }
 
-/// `\REGISTRY\USER\S-1-5-21-...` of the current user into `out`.
+/// `\REGISTRY\USER\<SID>` of the process's user into `out`: as on
+/// Windows, HKEY_CURRENT_USER is the hive of the user the process runs as
+/// (its primary token's, not an impersonated client's: that is
+/// RegOpenCurrentUser's). The boot user's when the token cannot be read.
 fn current_user_path(out: &mut [u16; 128]) -> usize {
-    let mut n = 0;
-    let mut push = |c: u8, n: &mut usize| {
-        out[*n] = c.into();
-        *n += 1;
-    };
-    for &c in b"\\REGISTRY\\USER\\S-1-5" {
-        push(c, &mut n);
+    #[cfg_attr(
+        target_arch = "x86",
+        link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+    )]
+    #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+    unsafe extern "system" {
+        fn NtOpenProcessToken(process: usize, access: u32, token: *mut usize) -> u32;
+        fn NtQueryInformationToken(
+            token: usize,
+            class: u32,
+            buf: *mut u8,
+            len: u32,
+            ret: *mut u32,
+        ) -> u32;
     }
-    for sub in super::security::USER_SUBS {
-        push(b'-', &mut n);
-        let mut digits = [0u8; 10];
-        let mut v = sub;
-        let mut d = 0;
+    fn push(out: &mut [u16; 128], n: &mut usize, c: u8) {
+        if *n < out.len() {
+            out[*n] = c.into();
+            *n += 1;
+        }
+    }
+    fn decimal(out: &mut [u16; 128], n: &mut usize, v: u64) {
+        let mut digits = [0u8; 20];
+        let (mut v, mut d) = (v, 0);
         loop {
             digits[d] = b'0' + (v % 10) as u8;
             d += 1;
@@ -375,7 +389,54 @@ fn current_user_path(out: &mut [u16; 128]) -> usize {
             }
         }
         for &c in digits[..d].iter().rev() {
-            push(c, &mut n);
+            push(out, n, c);
+        }
+    }
+    let mut n = 0;
+    for &c in b"\\REGISTRY\\USER\\S-1" {
+        push(out, &mut n, c);
+    }
+    // TOKEN_USER (TOKEN_QUERY): a SID_AND_ATTRIBUTES, the SID after it.
+    let mut token = 0;
+    let mut b = [0usize; 16];
+    let mut len = 0;
+    // SAFETY: our process's token, into our buffer.
+    let sid = unsafe {
+        if NtOpenProcessToken(usize::MAX, 8, &mut token) == 0 {
+            let status = NtQueryInformationToken(
+                token,
+                1,
+                b.as_mut_ptr().cast(),
+                size_of_val(&b) as u32,
+                &mut len,
+            );
+            NtClose(token);
+            (status == 0).then(|| b[0] as *const u8)
+        } else {
+            None
+        }
+    };
+    match sid {
+        // SAFETY: the SID the token query wrote into our buffer
+        // (revision, count, a 6-byte authority, the sub-authorities).
+        Some(sid) => unsafe {
+            let count = usize::from(sid.add(1).read()).min(15);
+            let authority = (2..8).fold(0u64, |a, i| (a << 8) | u64::from(sid.add(i).read()));
+            push(out, &mut n, b'-');
+            decimal(out, &mut n, authority);
+            for i in 0..count {
+                let sub = sid.add(8 + 4 * i).cast::<u32>().read_unaligned();
+                push(out, &mut n, b'-');
+                decimal(out, &mut n, sub.into());
+            }
+        },
+        None => {
+            push(out, &mut n, b'-');
+            decimal(out, &mut n, 5);
+            for sub in super::security::USER_SUBS {
+                push(out, &mut n, b'-');
+                decimal(out, &mut n, sub.into());
+            }
         }
     }
     n
@@ -501,7 +562,19 @@ pub(crate) fn resolve(key: usize) -> Result<usize, i32> {
             return Err(ERROR_INVALID_HANDLE);
         }
     };
-    let h = nt_open(0, &path[..n], MAXIMUM_ALLOWED)?;
+    // A user whose hive is not loaded has HKEY_USERS\.DEFAULT as its
+    // HKEY_CURRENT_USER (as on Windows: SYSTEM's, a service account's).
+    let h = match nt_open(0, &path[..n], MAXIMUM_ALLOWED) {
+        Err(ERROR_FILE_NOT_FOUND) if index == 1 || index == 7 => {
+            let mut path = [0u16; 128];
+            let mut n = copy_ascii(&mut path, "\\REGISTRY\\USER\\.DEFAULT");
+            if index == 7 {
+                n += copy_ascii(&mut path[n..], "\\Software\\Classes\\Local Settings");
+            }
+            nt_open(0, &path[..n], MAXIMUM_ALLOWED)?
+        }
+        other => other?,
+    };
     match PREDEFINED[index].compare_exchange(0, h, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Ok(h),
         Err(other) => {

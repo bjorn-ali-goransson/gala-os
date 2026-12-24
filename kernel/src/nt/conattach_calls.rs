@@ -6,14 +6,17 @@
 //! - ALLOC: AllocConsole for the caller (STATUS_ACCESS_DENIED when it
 //!   has a console).
 //! - ATTACH_TO: AttachConsole(ProcessId) for the caller (u32::MAX: its
-//!   parent's console): STATUS_ACCESS_DENIED when it has a console,
+//!   parent's console): STATUS_ACCESS_DENIED when it has a console or
+//!   may not use that console (`conhost::Session::may_use`),
 //!   STATUS_INVALID_PARAMETER for no such process, STATUS_INVALID_HANDLE
 //!   for one without a console.
 //! - ATTACH: `gala console attach`: a console window for process
 //!   ProcessId, its standard handles swapped onto it (Flags 1: its
 //!   running descendants too). STATUS_INVALID_CID for no such process,
 //!   STATUS_ACCESS_DENIED for one of a higher integrity level than the
-//!   caller's (as UIPI rules for windows), STATUS_INVALID_DEVICE_STATE
+//!   caller's (as UIPI rules for windows) or whose descriptor does not
+//!   grant the caller PROCESS_DUP_HANDLE | PROCESS_SET_INFORMATION (its
+//!   handles change; the same for DETACH), STATUS_INVALID_DEVICE_STATE
 //!   for one in a console window already, STATUS_NOT_SUPPORTED without a
 //!   screen.
 //! - DETACH: `gala console detach`: process ProcessId leaves its console
@@ -59,6 +62,21 @@ pub fn gala_console_attach(call: &mut Call<'_>) -> NtStatus {
                 );
                 return NtStatus::ACCESS_DENIED;
             }
+            // Its standard handles change: what another process may do
+            // to it only with PROCESS_DUP_HANDLE and PROCESS_SET_INFORMATION
+            // on it (its descriptor's check, refusals logged there).
+            let Ok(object) = super::super::object::KObject::new(
+                super::super::object::ObjectBody::Process(target.clone()),
+            ) else {
+                return NtStatus::NO_MEMORY;
+            };
+            const PROCESS_DUP_HANDLE: u32 = 0x0040;
+            const PROCESS_SET_INFORMATION: u32 = 0x0200;
+            tri!(super::security_calls::check_object(
+                call,
+                &object,
+                PROCESS_DUP_HANDLE | PROCESS_SET_INFORMATION
+            ));
             if op == ATTACH {
                 let (s, host) = tri!(conattach::attach(&target, flags & 1 != 0));
                 (s.id, host as u32)

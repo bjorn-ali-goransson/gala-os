@@ -65,6 +65,10 @@ pub struct Session {
     /// What made it (`Origin` as u8): a session made for a running
     /// process closes when the last process leaves it (nt::conattach).
     origin: core::sync::atomic::AtomicU8,
+    /// Whose it is: the user SID and integrity level of the token it was
+    /// made for (`set_user`; None until then: only SYSTEM, the creator
+    /// and the host may use it).
+    user: IrqMutex<Option<(super::token::Sid, u32)>>,
 }
 
 /// What made a session.
@@ -225,8 +229,44 @@ impl Session {
             ctrl_raised_ns: core::sync::atomic::AtomicU64::new(0),
             ctrl_taken,
             origin: core::sync::atomic::AtomicU8::new(Origin::Start as u8),
+            user: IrqMutex::new(None),
         })
         .map_err(|_| NtStatus::NO_MEMORY)
+    }
+
+    /// Records whose session this is: the holder of `token` (the creator,
+    /// or the program a kernel-made console is for).
+    pub fn set_user(&self, token: &super::token::TokenData) {
+        *self.user.lock() = Some((token.user.sid, token.integrity_level()));
+    }
+
+    /// `set_user` with token object `token`.
+    pub fn set_user_of(&self, token: &ObjectRef) {
+        if let ObjectBody::Token(t) = &token.body {
+            self.set_user(&t.data.lock());
+        }
+    }
+
+    /// Whether `process` may host the session or start a program in it
+    /// by its id (a pseudo console's HPCON is its creator's handle on
+    /// Windows; gala names it by id, so the id alone grants nothing): its
+    /// creator, its host, a process already in it, SYSTEM, or a process
+    /// of the session's user at or above its integrity level.
+    pub fn may_use(&self, process: &super::process::Process) -> bool {
+        if process.id == self.owner
+            || process.id == self.host()
+            || process.console().is_some_and(|c| c.id == self.id)
+        {
+            return true;
+        }
+        let token = process.token.lock().clone();
+        let ObjectBody::Token(t) = &token.body else { return false };
+        let t = t.data.lock();
+        if t.user.sid == super::token::LOCAL_SYSTEM {
+            return true;
+        }
+        let user = *self.user.lock();
+        user.is_some_and(|(sid, level)| t.user.sid == sid && t.integrity_level() >= level)
     }
 
     /// What made it.

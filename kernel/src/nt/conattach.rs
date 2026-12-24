@@ -147,7 +147,7 @@ fn start_host(s: &Session, title: &str, token: &ObjectRef) -> Result<u64, NtStat
     let at = w.at;
     let args = core::str::from_utf8(&buf[..at]).map_err(|_| NtStatus::INVALID_PARAMETER)?;
     let token = super::token::for_new_process(Some(token))?;
-    super::action::start_path(host, args, Some(token))
+    super::action::start_path(host, args, None, Some(token))
 }
 
 /// Text formatted into a fixed buffer (a conhost.exe command line).
@@ -214,6 +214,7 @@ pub fn attach(target: &KArc<Process>, children: bool) -> Result<(KArc<Session>, 
     let session = conhost::create()?;
     session.set_origin(Origin::Attach);
     let token = target.token.lock().clone();
+    session.set_user_of(&token);
     let host = match start_host(&session, target.name, &token) {
         Ok(pid) => pid,
         Err(e) => {
@@ -556,6 +557,7 @@ pub fn alloc(caller: &KArc<Process>) -> Result<Option<KArc<Session>>, NtStatus> 
         let session = conhost::create()?;
         session.set_origin(Origin::Alloc);
         let token = caller.token.lock().clone();
+        session.set_user_of(&token);
         match start_host(&session, caller.name, &token) {
             Ok(host) => {
                 crate::info!(
@@ -615,6 +617,19 @@ pub fn attach_to(caller: &KArc<Process>, pid: u32) -> Result<Option<KArc<Session
     let session = target.console();
     if session.as_ref().is_some_and(|s| s.is_closed()) {
         return Err(NtStatus::INVALID_HANDLE);
+    }
+    // Another user's console (or a higher level's) is not joined by
+    // naming one of its processes.
+    if let Some(s) = session.as_ref().filter(|s| !s.may_use(caller)) {
+        crate::warn!(
+            "security: pid {} ({}) may not attach to console {} of pid {} ({}): another user's",
+            caller.id,
+            caller.name,
+            s.id,
+            target.id,
+            target.name
+        );
+        return Err(NtStatus::ACCESS_DENIED);
     }
     caller.set_console(session.clone());
     caller.console_freed.store(false, Ordering::Release);

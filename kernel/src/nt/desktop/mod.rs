@@ -149,8 +149,8 @@ const CURSOR: [&[u8; 12]; 19] = [
 /// Windows start menu shortcut is: a target (the first of `paths` that
 /// exists) and its Arguments, started with the command line `"<target>"
 /// <arguments>` as Explorer starts a shortcut's target
-/// (`nt::action::start_from_menu`), in the target's own directory (what
-/// a shortcut Explorer makes for a program has as its "Start in").
+/// (`nt::action::start_from_menu`), in its "Start in" directory
+/// (`start_in`: the shortcut's working directory).
 pub struct Program {
     pub name: &'static str,
     /// Where its program is, in order: Win32 paths whose `%NAME%`s are
@@ -160,6 +160,11 @@ pub struct Program {
     /// The shortcut's Arguments: what follows the quoted target on the
     /// program's command line ("" for none).
     pub arguments: &'static str,
+    /// The shortcut's "Start in" (its working directory): a Win32 path
+    /// whose `%NAME%`s are the boot user's environment variables, the
+    /// user tiles start as (`process::expand_environment`, as `paths`);
+    /// "" for the target's own directory (`start_directory`).
+    pub start_in: &'static str,
     /// The icon's gradient.
     pub colors: (u32, u32),
     /// What installs it when it is not there; None for gala's own
@@ -187,14 +192,21 @@ pub enum Package {
 /// DefaultInstallLocation) or, when the manifest names none, the
 /// installer's documented default for that scope: the user scope's under
 /// %LOCALAPPDATA% first (what `gala install` picks for the boot user, who
-/// is no administrator), then the machine scope's.
+/// is no administrator), then the machine scope's. Each starts in the
+/// directory its Windows shortcut names ("Start in", `start_in`): the
+/// user's profile for Command Prompt and Git Bash, the program's own
+/// directory for the others (what the shortcuts their installers make
+/// have, or, for gala's own programs, a shortcut Explorer makes).
 pub const PROGRAMS: &[Program] = &[
     // gala's cmd.exe (user/cmd): System32 as on Windows, C:\gala in
-    // images that ship it as a boot module.
+    // images that ship it as a boot module. Windows' Command Prompt
+    // shortcut starts in the user's profile (%HOMEDRIVE%%HOMEPATH%), so
+    // its prompt is there, not in System32, which the user may not write.
     Program {
         name: "Command Prompt",
         paths: &["%SystemRoot%\\System32\\cmd.exe", "C:\\gala\\cmd.exe"],
         arguments: "",
+        start_in: "%HOMEDRIVE%%HOMEPATH%",
         colors: (0x00_4a_4a_4a, 0x00_1e_1e_1e),
         package: None,
     },
@@ -203,6 +215,7 @@ pub const PROGRAMS: &[Program] = &[
         name: "Hello window",
         paths: &["C:\\gui_test.exe", "C:\\gala\\gui_test.exe"],
         arguments: "",
+        start_in: "",
         colors: (0x00_5b_9b_ff, 0x00_2f_5f_d8),
         package: None,
     },
@@ -215,6 +228,7 @@ pub const PROGRAMS: &[Program] = &[
         name: ARGUMENTS_TEST,
         paths: &["C:\\gala\\args\\args_test.exe"],
         arguments: "alpha \"beta gamma\"",
+        start_in: "",
         colors: (0x00_7a_8a_9a, 0x00_4a_5a_6a),
         package: None,
     },
@@ -225,6 +239,7 @@ pub const PROGRAMS: &[Program] = &[
         name: "Linux",
         paths: &["%SystemRoot%\\System32\\wsl.exe"],
         arguments: "",
+        start_in: "",
         colors: (0x00_f0_a0_30, 0x00_c0_60_10),
         package: None,
     },
@@ -235,6 +250,7 @@ pub const PROGRAMS: &[Program] = &[
         name: TASK_MANAGER,
         paths: &["%SystemRoot%\\System32\\Taskmgr.exe"],
         arguments: "",
+        start_in: "",
         colors: (0x00_3b_9a_e1, 0x00_17_5c_b0),
         package: None,
     },
@@ -245,6 +261,7 @@ pub const PROGRAMS: &[Program] = &[
         name: FILE_EXPLORER,
         paths: &["%SystemRoot%\\explorer.exe"],
         arguments: "",
+        start_in: "",
         colors: (0x00_f8_c8_4a, 0x00_e0_9b_1a),
         package: None,
     },
@@ -257,6 +274,7 @@ pub const PROGRAMS: &[Program] = &[
         name: WEB_SERVER,
         paths: &["C:\\nginx\\nginx.exe"],
         arguments: "-p C:/nginx/ -c conf/nginx-web.conf",
+        start_in: "",
         colors: (0x00_2f_a8_4f, 0x00_0f_6e_2f),
         package: Some(Package::Page("nginx")),
     },
@@ -268,6 +286,7 @@ pub const PROGRAMS: &[Program] = &[
         name: INSTALL_GALA,
         paths: &["C:\\gala\\release.tar"],
         arguments: "",
+        start_in: "",
         colors: (0x00_3d_8b_5a, 0x00_1f_5e_3a),
         package: None,
     },
@@ -277,6 +296,7 @@ pub const PROGRAMS: &[Program] = &[
         name: "Microsoft Office",
         paths: &["%ProgramFiles%\\Microsoft Office\\root\\Office16\\WINWORD.EXE"],
         arguments: "",
+        start_in: "",
         colors: (0x00_e8_6a_3a, 0x00_b7_47_2a),
         package: Some(Package::Winget("Microsoft.Office")),
     },
@@ -290,6 +310,7 @@ pub const PROGRAMS: &[Program] = &[
             "C:\\filezilla\\filezilla.exe",
         ],
         arguments: "",
+        start_in: "",
         colors: (0x00_e0_4f_3f, 0x00_a3_2a_20),
         package: Some(Package::Winget("TimKosse.FileZilla.Client")),
     },
@@ -298,6 +319,7 @@ pub const PROGRAMS: &[Program] = &[
         name: ".NET",
         paths: &["%ProgramFiles%\\dotnet\\dotnet.exe"],
         arguments: "",
+        start_in: "",
         colors: (0x00_8a_5c_f5, 0x00_51_2b_d4),
         package: Some(Package::Winget("Microsoft.DotNet.SDK.9")),
     },
@@ -310,6 +332,7 @@ pub const PROGRAMS: &[Program] = &[
             "%ProgramFiles%\\Python313\\python.exe",
         ],
         arguments: "",
+        start_in: "",
         colors: (0x00_3c_7d_c0, 0x00_f5_c5_18),
         package: Some(Package::Winget("Python.Python.3.13")),
     },
@@ -322,11 +345,14 @@ pub const PROGRAMS: &[Program] = &[
             "%ProgramFiles%\\Chromium\\Application\\chrome.exe",
         ],
         arguments: "",
+        start_in: "",
         colors: (0x00_5f_a8_f5, 0x00_1a_5f_c8),
         package: Some(Package::Winget("Hibbiki.Chromium")),
     },
     // Git for Windows' Inno Setup installer: {autopf}\Git, which is
-    // %LOCALAPPDATA%\Programs for a user install.
+    // %LOCALAPPDATA%\Programs for a user install. Its Git Bash shortcut
+    // starts in the user's profile (%HOMEDRIVE%%HOMEPATH%), as Command
+    // Prompt's does.
     Program {
         name: "Git",
         paths: &[
@@ -334,6 +360,7 @@ pub const PROGRAMS: &[Program] = &[
             "%ProgramFiles%\\Git\\git-bash.exe",
         ],
         arguments: "",
+        start_in: "%HOMEDRIVE%%HOMEPATH%",
         colors: (0x00_f0_6a_3f, 0x00_c8_3a_1e),
         package: Some(Package::Winget("Git.Git")),
     },
@@ -343,6 +370,7 @@ pub const PROGRAMS: &[Program] = &[
         name: "7-Zip",
         paths: &["%ProgramFiles%\\7-Zip\\7zFM.exe"],
         arguments: "",
+        start_in: "",
         colors: (0x00_3a_3a_3a, 0x00_10_10_10),
         package: Some(Package::Winget("7zip.7zip")),
     },
@@ -510,6 +538,28 @@ impl Program {
         }
         let (i, n) = found?;
         Some((i, core::str::from_utf8(&buf[..n]).ok()?))
+    }
+
+    /// The directory its target `target` (an expanded path of `paths`)
+    /// starts in, with a trailing backslash as a process's parameters
+    /// keep it, in `buf`: `start_in` expanded, or the target's own
+    /// directory when it is empty. None when it does not fit.
+    pub fn start_directory<'b>(&self, target: &str, buf: &'b mut [u8; 260]) -> Option<&'b str> {
+        let n = if self.start_in.is_empty() {
+            let file = target.rsplit('\\').next().unwrap_or(target);
+            let dir = &target[..target.len() - file.len()];
+            buf.get_mut(..dir.len())?.copy_from_slice(dir.as_bytes());
+            dir.len()
+        } else {
+            super::process::expand_environment(self.start_in, &mut buf[..259])?.len()
+        };
+        let n = if n > 0 && buf[n - 1] != b'\\' {
+            buf[n] = b'\\';
+            n + 1
+        } else {
+            n
+        };
+        core::str::from_utf8(&buf[..n]).ok()
     }
 }
 

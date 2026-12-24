@@ -1336,6 +1336,43 @@ fn with_object_attributes_sa<R>(
     sa: *mut c_void,
     f: impl FnOnce(&ObjectAttributes) -> R,
 ) -> Result<R, u32> {
+    with_object_attributes_qos(path, sa, 0, f)
+}
+
+/// SECURITY_QUALITY_OF_SERVICE.
+#[repr(C)]
+struct SecurityQos {
+    length: u32,
+    level: u32,
+    context_tracking: u8,
+    effective_only: u8,
+}
+
+/// CreateFileW's SECURITY_SQOS_PRESENT and the flags that go with it
+/// (the level in bits 16-17, SECURITY_CONTEXT_TRACKING,
+/// SECURITY_EFFECTIVE_ONLY): what a pipe server may do with the caller's
+/// identity (CreateFile: "Named pipes ... the server's impersonation
+/// level"). None without the flag: the server may impersonate.
+fn quality_of_service(flags: u32) -> Option<SecurityQos> {
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_CONTEXT_TRACKING: u32 = 0x0004_0000;
+    const SECURITY_EFFECTIVE_ONLY: u32 = 0x0008_0000;
+    (flags & SECURITY_SQOS_PRESENT != 0).then_some(SecurityQos {
+        length: core::mem::size_of::<SecurityQos>() as u32,
+        level: (flags >> 16) & 3,
+        context_tracking: u8::from(flags & SECURITY_CONTEXT_TRACKING != 0),
+        effective_only: u8::from(flags & SECURITY_EFFECTIVE_ONLY != 0),
+    })
+}
+
+/// with_object_attributes_sa with SECURITY_QUALITY_OF_SERVICE `qos` (0:
+/// none).
+fn with_object_attributes_qos<R>(
+    path: *const u16,
+    sa: *mut c_void,
+    qos: usize,
+    f: impl FnOnce(&ObjectAttributes) -> R,
+) -> Result<R, u32> {
     let nt = nt_path(path)?;
     let name = UnicodeString {
         length: (nt.len * 2) as u16,
@@ -1349,7 +1386,7 @@ fn with_object_attributes_sa<R>(
         // OBJ_CASE_INSENSITIVE, OBJ_INHERIT
         attributes: 0x40 | if sync::inheritable(sa) { 0x2 } else { 0 },
         security_descriptor: security_descriptor(sa),
-        security_quality_of_service: 0,
+        security_quality_of_service: qos,
     };
     Ok(f(&attributes))
 }
@@ -1438,8 +1475,25 @@ fn open_path_status(
     attributes: u32,
     sa: *mut c_void,
 ) -> Result<(Handle, usize), OpenFailed> {
+    open_path_status_qos(path, access, share, disposition, options, attributes, sa, None)
+}
+
+/// open_path_status with a SECURITY_QUALITY_OF_SERVICE (CreateFileW's
+/// SECURITY_SQOS_PRESENT).
+#[allow(clippy::too_many_arguments)]
+fn open_path_status_qos(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+    attributes: u32,
+    sa: *mut c_void,
+    qos: Option<&SecurityQos>,
+) -> Result<(Handle, usize), OpenFailed> {
     let (mut h, mut iosb) = (core::ptr::null_mut(), [0usize; 2]);
-    let status = with_object_attributes_sa(path, sa, |oa| {
+    let qos = qos.map_or(0, |q| core::ptr::from_ref(q) as usize);
+    let status = with_object_attributes_qos(path, sa, qos, |oa| {
         // SAFETY: valid pointers for the call.
         unsafe {
             NtCreateFile(
@@ -1563,7 +1617,18 @@ pub extern "system" fn CreateFileW(
     // installers open their temporary data file so).
     let delete = if flags & FILE_FLAG_DELETE_ON_CLOSE != 0 { 0x0001_0000 } else { 0 };
     let access = access | synchronize | FILE_READ_ATTRIBUTES | delete;
-    match open_path_status(path, access, share, nt_disposition, options, flags & 0x7fff, security) {
+    let qos = quality_of_service(flags);
+    let opened = open_path_status_qos(
+        path,
+        access,
+        share,
+        nt_disposition,
+        options,
+        flags & 0x7fff,
+        security,
+        qos.as_ref(),
+    );
+    match opened {
         Ok((h, information)) => {
             // OPEN_ALWAYS/CREATE_ALWAYS on an existing file: success, with
             // ERROR_ALREADY_EXISTS (FILE_OPENED = 1, FILE_OVERWRITTEN = 3).

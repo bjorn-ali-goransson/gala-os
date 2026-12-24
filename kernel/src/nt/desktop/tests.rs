@@ -255,6 +255,7 @@ fn the_listing_has_one_tile_per_name_and_finds_the_first_existing_path() {
             name: "Tool",
             paths: &["C:\\a\\tool.exe"],
             arguments: "",
+            start_in: "",
             colors: (0, 0),
             package: None,
         },
@@ -262,6 +263,7 @@ fn the_listing_has_one_tile_per_name_and_finds_the_first_existing_path() {
             name: "Tool",
             paths: &["C:\\b\\tool.exe"],
             arguments: "",
+            start_in: "",
             colors: (0, 0),
             package: None,
         },
@@ -269,6 +271,7 @@ fn the_listing_has_one_tile_per_name_and_finds_the_first_existing_path() {
             name: "Gone",
             paths: &["C:\\gone.exe"],
             arguments: "",
+            start_in: "",
             colors: (0, 0),
             package: None,
         },
@@ -276,6 +279,7 @@ fn the_listing_has_one_tile_per_name_and_finds_the_first_existing_path() {
             name: "App",
             paths: &["%LOCALAPPDATA%\\App\\app.exe", "%ProgramFiles%\\App\\app.exe"],
             arguments: "",
+            start_in: "",
             colors: (0, 0),
             package: Some(Package::Winget("Vendor.App")),
         },
@@ -283,6 +287,7 @@ fn the_listing_has_one_tile_per_name_and_finds_the_first_existing_path() {
             name: "App",
             paths: &["C:\\app.exe"],
             arguments: "",
+            start_in: "",
             colors: (0, 0),
             package: None,
         },
@@ -300,6 +305,56 @@ fn the_listing_has_one_tile_per_name_and_finds_the_first_existing_path() {
     let mut buf = [0; 260];
     let found = TABLE[3].find(&mut on_disk(&["C:\\Program Files\\App\\app.exe"]), &mut buf);
     assert_eq!(found, Some((1, "C:\\Program Files\\App\\app.exe")));
+}
+
+/// A tile starts where its Windows shortcut's "Start in" says: Command
+/// Prompt (and Git Bash) in the user's profile, %HOMEDRIVE%%HOMEPATH%
+/// as the boot user's environment has it; the others in their target's
+/// own directory.
+#[test]
+fn a_tile_starts_in_its_shortcuts_start_in_directory() {
+    let tile = |name: &str| PROGRAMS.iter().find(|p| p.name == name).unwrap();
+    let mut buf = [0; 260];
+    assert_eq!(
+        tile("Command Prompt").start_directory("C:\\Windows\\System32\\cmd.exe", &mut buf),
+        Some("C:\\Users\\gala\\")
+    );
+    let mut buf = [0; 260];
+    assert_eq!(
+        tile("Git").start_directory("C:\\Program Files\\Git\\git-bash.exe", &mut buf),
+        Some("C:\\Users\\gala\\")
+    );
+    let mut buf = [0; 260];
+    assert_eq!(
+        tile(TASK_MANAGER).start_directory("C:\\Windows\\System32\\Taskmgr.exe", &mut buf),
+        Some("C:\\Windows\\System32\\")
+    );
+    let mut buf = [0; 260];
+    assert_eq!(
+        tile(ARGUMENTS_TEST).start_directory("C:\\gala\\args\\args_test.exe", &mut buf),
+        Some("C:\\gala\\args\\")
+    );
+    // A "Start in" with its own trailing backslash keeps one; one that
+    // does not fit is None.
+    let mut p = Program {
+        name: "",
+        paths: &[],
+        arguments: "",
+        start_in: "%SystemDrive%\\",
+        colors: (0, 0),
+        package: None,
+    };
+    let mut buf = [0; 260];
+    assert_eq!(p.start_directory("C:\\x\\a.exe", &mut buf), Some("C:\\"));
+    const LONG: &str = concat!(
+        "%ProgramFiles%%ProgramFiles%%ProgramFiles%%ProgramFiles%%ProgramFiles%",
+        "%ProgramFiles%%ProgramFiles%%ProgramFiles%%ProgramFiles%%ProgramFiles%",
+        "%ProgramFiles%%ProgramFiles%%ProgramFiles%%ProgramFiles%%ProgramFiles%",
+        "%ProgramFiles%%ProgramFiles%%ProgramFiles%%ProgramFiles%%ProgramFiles%"
+    );
+    p.start_in = LONG;
+    let mut buf = [0; 260];
+    assert_eq!(p.start_directory("C:\\x\\a.exe", &mut buf), None);
 }
 
 #[test]

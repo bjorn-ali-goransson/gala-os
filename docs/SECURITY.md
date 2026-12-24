@@ -24,10 +24,10 @@ are unrelated.)
 |---|---|---|---|
 | **S1** Tokens in the kernel, elevation | `token_test`, `runas_test`, `runas_declined`, `uac_test`, `uac_consent_yes`, `uac_consent_no`, `uac_manifest_test`, `uac_manifest_user`, `uac_manifest_yes` | done | NtAccessCheck, NtImpersonateThread, NtAdjustGroupsToken; the credentials prompt, COM elevation ("Elevation") |
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
-| **S3** Access checks at open, a second account | `access_test` | done for files, keys, named objects | processes and threads (NtOpenProcess/NtOpenThread grant what is asked), pipes and other devices, traversal |
-| **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; the account key is readable by programs |
+| **S3** Access checks at open, a second account | `access_test`, `procsec_test`, `procsec_lx`, `acl_test`, `acl_admin`, `acl_system` | done for files, keys, named objects, processes, threads and tokens; impersonation's rules; Linux signals between users (kill(2)'s permission); the system's files and keys with Windows' DACLs | pipes and other devices, traversal; object directories' own descriptors (only the sessions' BaseNamedObjects rules hold); UAC virtualization (a legacy program writing Program Files or HKLM\SOFTWARE is refused, ROADMAP UAC); gala's own programs (`gala.exe`, `installer.exe`) in the run directory `C:\gala`, which users write, rather than in a directory only administrators write (ROADMAP SEC) |
+| **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work; the account database (HKLM\SAM) is SYSTEM's, its names answered to anyone by the kernel | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; changes to account rights and SID mappings are made in the caller, so only SYSTEM makes them (an elevated administrator's are refused, where Windows' LSA makes them) |
 | **S5** Restricted tokens and integrity | `restricted_test` | done | labels on objects that low tokens create |
-| **S6** The desktop's windows (UIPI, sessions) | `uipi_test`, `gala_cli_test`, `session_test` | UIPI and per-session desktops done | SeCreateGlobalPrivilege for `Global\` file mappings; process DACLs; uiAccess; hooks across levels; window handle validation from lower levels |
+| **S6** The desktop's windows (UIPI, sessions) | `uipi_test`, `gala_cli_test`, `session_test`, `procsec_test` | UIPI and per-session desktops done; a session's named objects and consoles are its own; SeCreateGlobalPrivilege for `Global\` file mappings | uiAccess; hooks across levels; window handle validation from lower levels |
 
 Persistence (the disk items): D1 virtio-blk (`disk_test`;
 `\\.\PhysicalDrive0` for Administrators and SYSTEM only), D2 a file
@@ -76,7 +76,28 @@ restricting SIDs (CreateRestrictedToken); source; elevation type.
   programs as SYSTEM.
 - A thread may hold an impersonation token
   (NtSetInformationThread(ThreadImpersonationToken), or a pipe server
-  impersonating its client).
+  impersonating its client). As ImpersonateLoggedOnUser,
+  ImpersonateNamedPipeClient and SetThreadToken document, it holds one
+  at impersonation level or above only if its process has
+  SeImpersonatePrivilege enabled, or the token is its own user's at or
+  below its integrity level, or the token comes from a logon with
+  explicit credentials (LogonUserW) by a process in its logon session;
+  otherwise it gets the token at identification level, which opens
+  nothing. A pipe client's context is at the level its
+  SECURITY_QUALITY_OF_SERVICE allows (CreateFile's SECURITY_SQOS_PRESENT
+  flags; without them, impersonation).
+- An identification-level (or anonymous) impersonation token holds no
+  privileges and no elevation for the system's checks (the firmware's
+  variables, the REALTIME class, symbolic links, SeTcbPrivilege's
+  gates): its holder may identify the client, not act as it.
+- OpenProcessToken and OpenThreadToken need
+  PROCESS_QUERY_LIMITED_INFORMATION (THREAD_QUERY_LIMITED_INFORMATION) on
+  the process (thread), then pass the token's own descriptor: a token
+  nothing assigned one to (a logon's, a process's) has its own owner,
+  default DACL and a label of its integrity level, a duplicate or
+  filtered copy its creator's defaults (DuplicateTokenEx). OpenAsSelf
+  checks with the process's primary token, otherwise with the effective
+  token.
 - Tokens carry their lineage (the logon token they derive from).
   Creating a process with a token needs either the caller's own lineage
   or SeAssignPrimaryTokenPrivilege, as CreateProcessAsUser documents.
@@ -112,8 +133,13 @@ for the accounts gala has:
   through TokenLinkedToken. The boot user `gala` is such an
   administrator: its programs run with the filtered token. Without
   SeTcbPrivilege, TokenLinkedToken gives an identification-level token,
-  which cannot open anything nor start a program, so the only way to
-  the full token is an elevation. Scenario accounts (LogonUserW's) are
+  which cannot open anything, start a program or lend its privileges
+  (enabled on it and impersonated, they count for nothing), so the only
+  way to the full token is an elevation. The elevated program's process
+  is the full token's: its DACL (Administrators and SYSTEM, read and
+  execute for the logon SID) and High label give the filtered side's
+  programs PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE, never its
+  memory, threads or token for writing. Scenario accounts (LogonUserW's) are
   standard users and SYSTEM (`as=system`) is not split: their tokens are
   TokenElevationTypeDefault (1), with no linked token. An account whose
   SAM entry has `Admin` = 1 is an administrator whose logons (SSH's
@@ -145,8 +171,10 @@ for the accounts gala has:
     (`shell32.dll!ShellExecute(runas: credentials prompt)`), and so is
     a request no prompt can be shown for (`... (runas: no screen for the
     prompt)`) and a document's program (`... (runas: a document)`).
-  - An installer that needs an administrator therefore runs as SYSTEM
-    (`as=system`), as Configuration Manager and Intune run them. As
+  - An installer that needs an administrator therefore runs elevated:
+    with the boot user's full token (`as=admin`, what Yes to the
+    prompt gives) or as SYSTEM (`as=system`), as Configuration Manager
+    and Intune run them. As
     SYSTEM it is in session 0, whose desktop nothing shows; to be seen
     it is started on the console's desktop by `consolerun.exe`, as
     `psexec -s -i` and MDT's ServiceUI do: SYSTEM's token duplicated,
@@ -241,7 +269,14 @@ With `persist` the registry log keeps them across reboots.
   primary token through the kernel, with the groups Windows gives that
   logon type.
 - There is no LSA process: secur32's and advapi32's LSA functions run in
-  the caller, over GalaLogonUser and the registry keys above.
+  the caller, over GalaLogonUser and the registry keys above. The keys
+  are SYSTEM's alone (HKLM\SAM, "Security descriptors on objects"), so
+  the lookups anyone may make (LookupAccountNameW, LookupAccountSidW,
+  NetUserGetInfo) get the accounts' names, RIDs and the SID-to-name
+  mappings from the kernel (GalaAccountNames, in LSA's role); nothing
+  else of an account leaves it. Changes (LsaAddAccountRights,
+  LsaManageSidNameMapping) are still written by the caller, which takes
+  SYSTEM ("Status").
 
 ## Security descriptors on objects
 
@@ -249,6 +284,17 @@ Every securable object keeps a self-relative descriptor in the kernel:
 named objects (events, mutants, semaphores, sections, timers,
 directories, symbolic links), files and directories (on the ramfs node,
 and on disk with `persist`), registry keys, processes, threads, tokens.
+
+- Processes and threads get theirs at creation from the process's
+  primary token, as CreateProcess, CreateProcessAsUser and CreateThread
+  document ("the ACLs in the default security descriptor ... come from
+  the primary token"): owner and group the token's, its default DACL,
+  and a mandatory label of its integrity level with no-write-up and
+  no-read-up (Mandatory Integrity Control's policy for processes). A
+  standard user's process is its user's and SYSTEM's; SYSTEM's is
+  SYSTEM's, with reading and executing for Administrators; an elevated one is
+  Administrators' and SYSTEM's, with reading and executing for the logon
+  SID. Tokens: see "Tokens".
 
 - At creation the descriptor is the caller's (SECURITY_ATTRIBUTES),
   completed by the documented inheritance rules: the parent's
@@ -268,15 +314,59 @@ and on disk with `persist`), registry keys, processes, threads, tokens.
   SetPrivateObjectSecurity*), the rules chosen by the caller's SEF_*
   flags and checked against the client token it names (ARCHITECTURE
   "Security descriptors").
-- Files and keys the boot made have no descriptor stored; they report
-  a fixed one (`security_calls::file_default`, `key_default`). The
-  boot's program files (modules not marked writable) report a Windows
-  system file's: owner and full control NT SERVICE\TrustedInstaller,
-  reading and executing for Administrators, SYSTEM and Users. So no
-  program writes one; a delete needs FILE_DELETE_CHILD on its
-  directory; a copy (whose descriptor is inherited where it goes) is
-  its copier's, as on Windows. Their attributes are Windows'
-  (FILE_ATTRIBUTE_ARCHIVE).
+- Files, directories and keys the boot made have no descriptor stored;
+  they have Windows' layout (`security_calls::FILE_ANCHORS`,
+  `KEY_ANCHORS`): each place where Windows sets an explicit DACL has it,
+  and everything below inherits it, as if the boot had made it there,
+  so what such a file reports is what it is checked against:
+  - `C:\Windows` (and below it), `C:\Program Files` and `C:\Program
+    Files (x86)`: full control for TrustedInstaller, SYSTEM and
+    Administrators, reading and executing for Users. The boot user's
+    filtered token (Administrators deny-only) adds, changes and deletes
+    nothing there; its elevated token does. `C:\Windows\Temp`: Users
+    make files there (theirs, by CREATOR OWNER) without listing it.
+    `C:\Windows\System32\config` (the registry's log, which holds the
+    accounts' hashes, and SYSTEM's profile): SYSTEM and Administrators
+    only.
+  - `C:\`: Windows' root: Administrators and SYSTEM full control, Users
+    read, Authenticated Users make folders (not files) and may change
+    what is in a folder made there (Modify, inherited). The run
+    directory `C:\gala` (the programs and data a run is given, and the
+    programs' default current directory) and the trees scenarios unpack
+    at the root are such folders, as a user's own working folder at the
+    root is on Windows.
+  - `C:\ProgramData` and `C:\Users\Public`: Users read and make files
+    and folders, each keeping what they made (CREATOR OWNER).
+    `C:\Users`: read by everyone. A profile (`C:\Users\<name>`) is its
+    user's, SYSTEM's and Administrators' (`accounts::assign_boot_profiles`,
+    LoadUserProfileW).
+  - The registry: HKLM\SOFTWARE and HKLM\SYSTEM full control for SYSTEM,
+    Administrators and TrustedInstaller, reading for Users; HKLM\SAM and
+    HKLM\SECURITY SYSTEM's alone (Administrators READ_CONTROL and
+    WRITE_DAC, to change the DACL); HKLM and HKEY_USERS themselves read
+    by everyone; a user's hive (HKEY_USERS\<SID>, `<SID>_Classes`) its
+    user's, SYSTEM's and Administrators'; `.DEFAULT` read by Users.
+  - The boot's program files (modules not marked writable) report a
+    Windows system file's: owner and full control NT
+    SERVICE\TrustedInstaller, reading and executing for Administrators,
+    SYSTEM and Users. So no program writes one; a delete needs
+    FILE_DELETE_CHILD on its directory (which Modify does not give); a
+    copy (whose descriptor is inherited where it goes) is its copier's,
+    as on Windows. Their attributes are Windows' (FILE_ATTRIBUTE_ARCHIVE).
+
+  So a program the boot user starts unelevated writes per-user state
+  (its profile, HKCU, `C:\ProgramData`, a folder at the root) and nothing
+  of the machine's (`acl_test`); one that writes machine state (an
+  installer, a COM server registering itself in HKLM\SOFTWARE\Classes)
+  runs elevated, as on Windows: its manifest's `requireAdministrator`,
+  "runas" through the consent prompt, or a scenario's `as=admin` (the
+  boot user's full token, what Yes to the prompt gives) or `as=system`.
+  HKEY_CURRENT_USER is the process's own user's hive (HKEY_USERS\.DEFAULT
+  for a user whose hive is not loaded: SYSTEM, service accounts), so a
+  process of another user does not reach the boot user's. Every refusal
+  of a file or key is a `security:` line and an `access denied` event
+  naming the object, the token and the access (ARCHITECTURE "Access
+  checks"). The kernel's own boot writes do not pass the check.
 - The disk keeps descriptors with their objects: the file system stores
   one per file or directory, the registry log each key's. A format that
   stores files stores their descriptor from the start (shared ones once
@@ -311,9 +401,17 @@ service control manager's connections and service handles (the SCM's
 and each service's documented descriptors, SC_MANAGER_* and SERVICE_*
 rights: a standard user connects, enumerates and queries but creates,
 starts and stops nothing; ARCHITECTURE "The service control manager"),
-and (not yet) NtOpenProcess/NtOpenThread. The handle gets the rights
-granted; handle duplication never grants more than the source handle
-has; services then check the handle's access mask.
+NtOpenProcess and NtOpenThread (by client id; SeDebugPrivilege enabled
+opens any process or thread, "Privilege Constants"), and
+NtOpenProcessToken/NtOpenThreadToken. The handle gets the rights
+granted; services then check the handle's access mask. Duplicating a
+handle (NtDuplicateObject) keeps its rights, or a subset of them; more
+than the source handle has goes through the same check against the
+object's own descriptor, so it never adds what an open would not have
+granted (processes, threads and tokens always have one; an unnamed
+object of another type created without one has none, as on Windows,
+and only its handles reach it). The handle a process's creator gets
+(CreateProcess) has every right, as on Windows.
 
 ## A shared GPU resource
 

@@ -77,7 +77,7 @@ const AUDIT_FLAGS: u8 = 0xc0;
 const ACL_REVISION: u8 = 2;
 
 /// CREATOR OWNER (S-1-3-0) and CREATOR GROUP (S-1-3-1).
-const CREATOR_OWNER: Sid = Sid::new(3, &[0]);
+pub const CREATOR_OWNER: Sid = Sid::new(3, &[0]);
 const CREATOR_GROUP: Sid = Sid::new(3, &[1]);
 
 const GENERIC_BITS: u32 = 0xf000_0000;
@@ -95,6 +95,11 @@ pub struct Descriptor {
 
 fn nomem<T>(_: T) -> NtStatus {
     NtStatus::NO_MEMORY
+}
+
+/// `b` copied (fallibly).
+pub fn copy_bytes(b: &[u8]) -> Result<Vec<u8>, NtStatus> {
+    copy(b)
 }
 
 fn copy(b: &[u8]) -> Result<Vec<u8>, NtStatus> {
@@ -269,6 +274,77 @@ pub fn allow_acl(list: &[(u32, Sid, u8)]) -> Result<Vec<u8>, NtStatus> {
         push_ace(&mut b, 0, *flags, *mask, sid)?;
     }
     build_acl(ACL_REVISION, &b, list.len())
+}
+
+/// The mandatory label policies (SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+/// _NO_READ_UP).
+pub const LABEL_NO_WRITE_UP: u32 = NO_WRITE_UP;
+pub const LABEL_NO_READ_UP: u32 = NO_READ_UP;
+
+/// A SACL holding one SYSTEM_MANDATORY_LABEL_ACE: integrity level `level`
+/// (the label's RID: 0x2000 Medium) with `policy`.
+pub fn label_acl(level: u32, policy: u32) -> Result<Vec<u8>, NtStatus> {
+    let mut b = Vec::new();
+    push_ace(&mut b, MANDATORY_LABEL_ACE, 0, policy, &Sid::new(16, &[level]))?;
+    build_acl(ACL_REVISION, &b, 1)
+}
+
+/// The descriptor an object of a type that always has one (processes,
+/// threads, tokens) gets when created without one, as documented for
+/// CreateProcess, CreateThread and DuplicateTokenEx ("the ACLs in the
+/// default security descriptor ... come from the primary or impersonation
+/// token of the creator"): owner and group `token`'s, its default DACL
+/// (generic rights mapped through `mapping`), and a mandatory label of
+/// integrity `level` with `policy` (processes: no-write-up and
+/// no-read-up, "Mandatory Integrity Control").
+pub fn creator_default(
+    token: &TokenData,
+    mapping: &GenericMapping,
+    level: u32,
+    policy: u32,
+) -> Result<Descriptor, NtStatus> {
+    let mut d = assign(None, None, false, token, mapping, false)?;
+    d.sacl = Some(label_acl(level, policy)?);
+    d.control |= SE_SACL_PRESENT;
+    Ok(d)
+}
+
+/// The descriptor of an object made in `parent` (a container or not)
+/// by its own owner, with none given: what an object the boot (not a
+/// program) puts in a directory or under a key has. Owner and group are
+/// `parent`'s; the DACL is `parent`'s inheritable ACEs (CREATOR OWNER
+/// and CREATOR GROUP become that owner and group), marked inherited when
+/// `parent`'s DACL is auto-inherited, as `assign` makes them. A parent
+/// with a NULL DACL passes it on; one with nothing to inherit gives
+/// `fallback`'s ACEs (what a creator's default DACL would be).
+pub fn inherit_from(
+    parent: &Descriptor,
+    container: bool,
+    mapping: &GenericMapping,
+    fallback: &[(u32, Sid, u8)],
+) -> Result<Descriptor, NtStatus> {
+    let owner = parent.owner.unwrap_or(super::token::LOCAL_SYSTEM);
+    let group = parent.group.unwrap_or(owner);
+    let auto = parent.control & SE_DACL_AUTO_INHERITED != 0;
+    let mut control = SE_DACL_PRESENT;
+    let dacl = match parent.dacl.as_deref() {
+        None if parent.control & SE_DACL_PRESENT != 0 => None,
+        acl => {
+            let (aces, count) = match acl {
+                Some(acl) => inherited_aces(acl, container, &owner, &group, mapping, auto)?,
+                None => (Vec::new(), 0),
+            };
+            if count == 0 {
+                Some(allow_acl(fallback)?)
+            } else {
+                if auto {
+                    control |= SE_DACL_AUTO_INHERITED;
+                }
+                Some(build_acl(ACL_REVISION, &aces, count)?)
+            }
+        }
+    };
+    Ok(Descriptor { control, owner: Some(owner), group: Some(group), dacl, sacl: None })
 }
 
 /// The token's default DACL with generic rights mapped (what an object
@@ -1484,5 +1560,47 @@ mod tests {
         let r = restricted.data.lock();
         assert!(access_check(&d, &r, 0x8000_0000, &FILE_MAPPING, false).is_err());
         assert!(access_check(&d2, &r, 0x8000_0000, &FILE_MAPPING, false).is_ok());
+    }
+
+    #[test]
+    fn boot_nodes_inherit_a_protected_tree() {
+        // Program Files' DACL (an anchor, owned by SYSTEM here):
+        // Administrators and SYSTEM all, the creator owner all
+        // (inherit-only), Users read and execute.
+        let admins = Sid::new(5, &[32, 544]);
+        let users = Sid::new(5, &[32, 545]);
+        const OICI: u8 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        let mut anchor = parent(&[
+            (0x001f_01ff, SYSTEM, OICI),
+            (0x001f_01ff, admins, OICI),
+            (0x1000_0000, CREATOR_OWNER, OICI | INHERIT_ONLY_ACE),
+            (0x0012_00a9, users, OICI),
+        ]);
+        anchor.owner = Some(SYSTEM);
+        anchor.group = Some(SYSTEM);
+        let dir = inherit_from(&anchor, true, &FILE_MAPPING, &[]).unwrap();
+        let file = inherit_from(&dir, false, &FILE_MAPPING, &[]).unwrap();
+        assert_eq!(dir.control, SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED);
+        assert_eq!(dir.owner, Some(SYSTEM));
+        let list = ace_list(file.dacl.as_ref().unwrap());
+        assert!(list.iter().all(|a| a.1 & INHERITED_ACE != 0), "{list:?}");
+        // CREATOR OWNER became the parent's owner.
+        assert!(list.iter().all(|a| a.3 != CREATOR_OWNER), "{list:?}");
+        let filtered = TokenData::boot_user().unwrap();
+        let full = TokenData::boot_user_full().unwrap();
+        let probe = |d: &Descriptor, t: &TokenData, want| {
+            access_check(d, t, want, &FILE_MAPPING, false).is_ok()
+        };
+        // FILE_ADD_FILE in the directory, writing the file: refused to the
+        // filtered token (Administrators deny-only), granted to the full
+        // one; reading and executing granted to both.
+        assert!(!probe(&dir, &filtered, 0x0000_0002));
+        assert!(probe(&dir, &full, 0x0000_0002));
+        assert!(!probe(&file, &filtered, 0x0000_0002));
+        assert!(probe(&file, &filtered, 0x0012_00a9));
+        // Nothing inheritable: the fallback.
+        let bare = parent(&[(0x001f_01ff, SYSTEM, 0)]);
+        let d = inherit_from(&bare, false, &FILE_MAPPING, &[(0x001f_01ff, admins, 0)]).unwrap();
+        assert_eq!(ace_list(d.dacl.as_ref().unwrap()), [(0, 0, 0x001f_01ff, admins)]);
     }
 }

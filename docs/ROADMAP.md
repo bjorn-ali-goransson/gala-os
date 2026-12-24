@@ -229,7 +229,7 @@ has a section under "Open items".
 | H11 | busybox httpd and wget over loopback | in progress | Linux busybox done (`lx_httpd`); busybox-w32 and the Winsock client open |
 | WOW | 32-bit x86 programs (WOW64) | done (follow-ups listed) | stages 1-2 done: `wow64_test`, `wow64_thread_test`, `wow64_crash`, `win32_misc_test`'s WOW64 answers; stage 3's 32-bit ntdll, exceptions, APCs, redirection and environment: `wow64_import_test`, `wow64_seh_test`, `wow64_seh_crash`, `wow64_fs_test`; the 32-bit kernel32: `wow64_k32_test`, `wow64_c_test`; the 32-bit msvcrt: `wow64_crt_test`; the 32-bit advapi32 and the registry's 32-bit view: `wow64_adv_test`; the 32-bit crypt32 and ncrypt: `wow64_cert_test`; msi: `wow64_msi_test`; stage 4's 32-bit user32 and gdi32: `wow64_gui_test`; an x86 Inno Setup installer: `wow64_inno`, under `gala install`: `pk_install_inno32`; ARCHITECTURE "Plan: WOW64". Follow-up: import tracing (`imports=`) is unavailable to a 32-bit process, because `GalaImports` (0x7f2c) has no WOW64 descriptor -- its operations pass 64-bit-shaped buffers, so it needs a conversion of its own and not a row of argument kinds; the process is told STATUS_NOT_IMPLEMENTED, lives with it, and leaves `wow64.dll!service 0x7f2c` in the ledger to say so (OBSERVABILITY "Import tracing") |
 | P1 | Unmodified prebuilt programs | in progress | Caddy, JDK, .NET, PowerShell, Elasticsearch, LocalDB, OpenSSH, PostgreSQL, MinGit, FileZilla Server, Python (pip, venv, asyncio, multiprocessing, numpy) done; Git Bash parked |
-| SEC | Security model: tokens, descriptors, access checks, logons, integrity, UIPI | done | SECURITY "Status": phases S1-S6 (leftovers listed there) |
+| SEC | Security model: tokens, descriptors, access checks, logons, integrity, UIPI | done | SECURITY "Status": phases S1-S6 (leftovers listed there);; the system's files and keys have Windows' DACLs (`acl_test`, `acl_admin`, `acl_system`: an unelevated program writes no machine state, an elevated one does; a refusal names the object, the token and the access). Next: gala's own programs (`gala.exe`, `installer.exe`, the shell's) out of the run directory `C:\gala`, which users write, into a directory only administrators write, since elevated starts load them from there; HKEY_CLASSES_ROOT as the merge of HKCU\Software\Classes over HKLM's (today HKLM's alone, so a per-user COM registration is not seen through HKCR); LsaAddAccountRights and LsaManageSidNameMapping through the kernel, as LSA's (made in the caller today, so only SYSTEM's calls succeed); UAC virtualization (row UAC) |
 | UAC | User Account Control: the consent prompt | in progress (done: the boot user's split token and TokenLinkedToken, `uac_test`; `runas` through the consent prompt, drawn by the desktop shell and answered only by the keyboard and mouse, the program started by the kernel with the full token, `uac_consent_yes`, `uac_consent_no`; the start menu's "Install gala" through it, `install_from_menu`; manifests' `requireAdministrator` and `highestAvailable`, CreateProcess's ERROR_ELEVATION_REQUIRED and ShellExecute elevating them, `uac_manifest_test`, `uac_manifest_user`, `uac_manifest_yes`) | next: COM elevation (`Elevation:Administrator!new:`); the credentials prompt for a standard user; the prompt on the web build (the page's input is injected input today, so it declines); the prompt moved to SH step 3's trusted user-mode process; UAC virtualization of Program Files and HKLM for legacy programs (SECURITY "Elevation") |
 | D1-D4 | Disk: virtio-blk, a C: kept on disk, written back lazily | done | virtio-blk, C: kept (`persist`), the registry kept, files' contents in the disk's data area (a disk-backed C:: free space is the disk's, files larger than memory), written back lazily as Windows' cache manager does (FlushFileBuffers, write-through and unbuffered handles at once; a dirty limit throttling writers); `disk_test`, `persist_test`, `volume_test`, `sqllocaldb_persist`, `writeback_test`, `writeback_crash`, `writeback_lazy`; ARCHITECTURE "Disk", "A disk-backed C:" |
 | TLS | Schannel and the HTTP stacks on it | in progress | Schannel, winhttp and wininet (synchronous, one engine, redirects), curl and Git's https remotes (curl's `--cacert` too), `gala install`'s downloads with a public CA bundle, crypt32's chain engine (Schannel's trust decision), ECDSA server keys, session resumption, client certificates, revocation from CRLs -- with the CRL fetched from the distribution points the certificate names (`revocation_test`: the trust decision measured against this host's crypt32, the URLs asked in Windows' order, http only, one cache per process) -- done; winhttp keeping its credential handle so it resumes, a server asking for client certificates and the MY store's automatic client certificate next. Limits, not guesses: the fetch cache goes with the process where Windows keeps a per-user on-disk one (CryptnetUrlCache) that other processes see; an https or ldap distribution point is not fetched; a cached CRL that has gone out of date is not revalidated, so the certificate is offline until the process ends; pRevocationInfo stays NULL; OCSP is not asked at all, so a certificate with an OCSP responder and no CRL distribution point is offline (ARCHITECTURE "CRLs and revocation") |
@@ -1029,7 +1029,10 @@ Arguments field: the tile starts `"<target>" <arguments>` (the
 Arguments test tile, `start_menu_args` on QEMU and
 `wasm_start_menu_args` on the web; the web page's "Web server (Nginx)",
 a package the page fetches when its tile is clicked: GALA_WEB
-"Packages"). Tests: the desktop's, `nt::action`'s and galapkg's host
+"Packages"), and a "Start in" directory, as a shortcut's working
+directory: the Command Prompt (and Git Bash) start in the user's
+profile (`%HOMEDRIVE%%HOMEPATH%`, as Windows' shortcuts), the others in
+their program's own directory. Tests: the desktop's, `nt::action`'s and galapkg's host
 tests, scenario `start_menu` (start_menu_test and a screen check: the
 tiles, the Command Prompt clicked, 7-Zip's install started with no
 console window of its own, its tile's bar red when it failed and its
@@ -1058,13 +1061,7 @@ a screenshot):
    anything installed appears without a catalog entry; the catalog then
    only names what can be installed. With SH, all of this moves to
    `shasha.exe`.
-2. The Command Prompt starts in C:\Windows\System32 (`process::launch`
-   gives a program started from the menu its own directory, as a new
-   shortcut's "Start in" is its target's folder); Windows' Command
-   Prompt shortcut starts it in the user's profile
-   (`%HOMEDRIVE%%HOMEPATH%`). The entries have arguments; they want a
-   working directory of their own (a shortcut's "Start in").
-3. A scenario that installs a catalog package on a click from a source
+2. A scenario that installs a catalog package on a click from a source
    the test serves (needs a way to give the boot user's environment
    `%GALA_WINGET_SOURCE%`; the kernel's initial environment is fixed),
    so that a bar filling over a download is tested and not only its
@@ -9727,8 +9724,8 @@ update themselves (R8).
    (THIRD_PARTY.md lists them all).
 2. gala's own code, the largest source for an OS: every system call
    from user mode (NT and LX), the network stack, the security model
-   (SECURITY "Status" lists its known gaps, e.g. NtOpenProcess granting
-   what is asked), and every parser of untrusted bytes (PE images, the
+   (SECURITY "Status" lists its known gaps, e.g. pipes and devices
+   opened without an access check), and every parser of untrusted bytes (PE images, the
    registry log, zip and cabinets, TUF metadata, X.509, fonts, TLS).
 3. Microsoft's advisories (MSRC, Patch Tuesday): gala reimplements
    Windows' behaviour, so a flaw Microsoft fixes in an API's semantics
