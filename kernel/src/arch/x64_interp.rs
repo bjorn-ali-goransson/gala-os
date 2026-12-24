@@ -27,6 +27,7 @@ use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use x64emu::{Bus, Cpu, Exit, MemFault};
 
+use crate::arch::code_fetch;
 use crate::arch::x64_frames::UserRegs;
 use crate::arch::x64_frames::xstate::LEGACY_SIZE;
 use crate::mm::paging::PageFlags;
@@ -295,6 +296,10 @@ pub struct JitWork {
     /// interpreter covers).
     pub arrived: u64,
     pub arrival_ns: u64,
+    /// Of `by_write`, the web platform's modules whose code another
+    /// thread changed between the translator's read and the guard of its
+    /// pages: found by the second read (`jit::Cache::find`), never run.
+    pub changed_while_made: u64,
     /// With `x64wasm_blocks=on`: blocks seen running (each counted once,
     /// at its first run: `Options::blocks_run`), of `blocks` translated.
     pub ran_blocks: u64,
@@ -466,7 +471,7 @@ impl JitWork {
     }
 }
 
-const JIT_FIELDS: usize = 40;
+const JIT_FIELDS: usize = 41;
 
 /// The JIT's counters of a process (`Counters`).
 #[derive(Debug)]
@@ -525,6 +530,7 @@ impl JitCounters {
             w.ran_blocks,
             w.arrived,
             w.arrival_ns,
+            w.changed_while_made,
         ]
     }
 
@@ -580,6 +586,7 @@ impl JitCounters {
             ran_blocks: v(37),
             arrived: v(38),
             arrival_ns: v(39),
+            changed_while_made: v(40),
             top: Top::default(),
         }
     }
@@ -762,9 +769,9 @@ fn wasm_line(what: &impl core::fmt::Display, j: &JitWork, interpreted: u64, ns: 
          while compiling); {} calls, {}.{} \
          instructions each; exits: {} to a rip without a block, {} to the interpreter, {} for \
          memory ({} TLB fills, {} faults), {} at the budget, {} at a stop; {} not translated \
-         for want of room; modules dropped: {} for writes to their code, {} for mapping \
-         changes, {} by NtFlushInstructionCache, {} for a full cache; {} pages left to the \
-         interpreter for being written",
+         for want of room; modules dropped: {} for writes to their code ({} of them changed \
+         while they were made), {} for mapping changes, {} by NtFlushInstructionCache, {} for \
+         a full cache; {} pages left to the interpreter for being written",
         j.retired,
         share / 1000,
         share % 1000,
@@ -801,6 +808,7 @@ fn wasm_line(what: &impl core::fmt::Display, j: &JitWork, interpreted: u64, ns: 
         j.irq_exits,
         j.no_room,
         j.by_write,
+        j.changed_while_made,
         j.by_mapping,
         j.by_flush,
         j.by_full,
@@ -1369,7 +1377,7 @@ impl<S: GuestSpace> Bus for SpaceBus<'_, S> {
     fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<MemFault>) {
         let first = ((PAGE - (addr & (PAGE - 1))) as usize).min(buf.len());
         match self.translate(addr, Access::Fetch) {
-            Ok(a) => read_host(a, &mut buf[..first]),
+            Ok(a) => code_fetch::read(a, &mut buf[..first]),
             Err(f) => return (0, Some(f)),
         }
         if first == buf.len() {
@@ -1377,7 +1385,7 @@ impl<S: GuestSpace> Bus for SpaceBus<'_, S> {
         }
         match self.translate(addr.wrapping_add(first as u64), Access::Fetch) {
             Ok(b) => {
-                read_host(b, &mut buf[first..]);
+                code_fetch::read(b, &mut buf[first..]);
                 (buf.len(), None)
             }
             Err(f) => (first, Some(f)),

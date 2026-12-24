@@ -1457,8 +1457,10 @@ hand-off on average; W waits for arrivals, T ms; S dropped while
 compiling; X instructions interpreted while compiling)`: the latency the
 interpreter covers, the thread's suspensions to take arrivals, the
 modules never installed, the interpreter's share), calls, exits by kind,
-TLB fills, faults, modules dropped by write, mapping change, flush and
-a full cache; with `x64wasm_blocks=on`, `x64wasm: <process>:
+TLB fills, faults, modules dropped by write (`N of them changed while
+they were made`: another thread wrote the code between the translator's
+read and the guard, found by the second read, never run), mapping
+change, flush and a full cache; with `x64wasm_blocks=on`, `x64wasm: <process>:
 x64wasm_blocks=on: N of the M blocks translated ran (P %), B per module
 of the K made`; the opcodes run most in the interpreter (what to
 translate next); with `x64wasm=diff`, blocks compared, diverged and not
@@ -2094,6 +2096,16 @@ are never disassembled.
   frames' bytes through the HHDM with atomic loads (acquire) and stores
   (release), flushed whenever the space's generation (bumped by every
   replace, protection change, unmap and move) differs. A naturally
+  aligned load or store of 1, 2, 4 or 8 bytes is one atomic access, any
+  other byte by byte. An instruction is fetched by the aligned 8-byte
+  words that hold its bytes, each one atomic load (`arch::code_fetch`):
+  another thread's aligned store into code (a JIT patching an
+  immediate, `xmodify_test`'s phase 3) is then fetched whole or not at
+  all, as x86 executes the old instruction or the new one; fetched byte
+  by byte, an instruction could take some of the store's bytes from
+  before it and some from after (an immediate 0x12ff rewritten to
+  0x1300 run as 0x13ff), which no one wrote (host-tested: a fetch
+  against a thread rewriting an immediate). A naturally
   aligned compare-and-exchange of up to 8 bytes is the host's atomic;
   CMPXCHG16B is the host processor's own 16-byte one (`cas16`: LOCK
   CMPXCHG16B on x86-64, an LDAXP/STLXP loop on ARM64), atomic against

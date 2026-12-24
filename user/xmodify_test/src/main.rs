@@ -14,7 +14,9 @@
 //! architecture asks of the processor that runs modified code) and then
 //! calls the functions, which must return at least the round it saw.
 //! Phase 3: the runner calls the functions in a tight loop while the main
-//! thread rewrites them; every value read must be one that was written.
+//! thread rewrites them; every value read must be one that was written,
+//! of a round no newer than the one the writer had published (a fetch
+//! that mixed the bytes of two stores reads a round not written yet).
 //! Phase 4: phase 1 again, the main thread also calling each function
 //! after rewriting it: code translated while it changed (an emulator's
 //! cache of translated code) must not outlive the next change.
@@ -56,7 +58,9 @@ static ROUND: AtomicU32 = AtomicU32::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 /// The runner has left phase 3.
 static STOPPED: AtomicBool = AtomicBool::new(false);
-/// First wrong value seen: (phase << 60) | (function << 40) | (round << 20) | got.
+/// First wrong value seen: (phase << 60) | (function << 40) | (round << 20) | got
+/// (the round and the value's low 20 bits; in phase 3 the round the writer
+/// had published when the value was read).
 static BAD: AtomicUsize = AtomicUsize::new(0);
 static GO_EVENT: AtomicUsize = AtomicUsize::new(0);
 static DONE_EVENT: AtomicUsize = AtomicUsize::new(0);
@@ -226,12 +230,18 @@ extern "C" fn runner(_: usize) -> ! {
         DONE.store(round as usize, Ordering::Release);
     }
     // Phase 3: calls while the code changes; values must be ones written
-    // (a round's value or the one before it, never a mix).
+    // (a round's value or the one before it, never a mix). The writer
+    // publishes a round before its stores, so a value read is of a round
+    // at most the one published after the call: a mix of two rounds'
+    // bytes (the immediate's second byte of one round, its third of the
+    // next: 0x12ff then 0x1300 read as 0x13ff) is a round not written
+    // yet.
     while !STOP.load(Ordering::Acquire) {
         for i in 0..FUNCS {
             let got = call(base, i);
-            if got & 0xff != i as u32 || got >> 8 >= FINAL {
-                note(3, i, ROUND.load(Ordering::Relaxed), got);
+            let round = ROUND.load(Ordering::Acquire).max(2 * ROUNDS);
+            if got & 0xff != i as u32 || got >> 8 > round {
+                note(3, i, round, got);
             }
         }
     }
@@ -316,7 +326,7 @@ fn run() -> Result<(), u32> {
     }
     // Phase 3.
     for round in (2 * ROUNDS + 1..).take(LIVE_ROUNDS as usize) {
-        ROUND.store(round, Ordering::Relaxed);
+        ROUND.store(round, Ordering::Release);
         for i in 0..FUNCS {
             patch(base, i, value(i, round));
         }
