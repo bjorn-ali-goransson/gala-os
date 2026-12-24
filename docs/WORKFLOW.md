@@ -61,7 +61,7 @@ All must pass:
 cargo fmt --all
 # every clippy/build line CI runs (selected by content, not line number)
 grep -E '^ +cargo (clippy|build --release)' .github/workflows/ci.yml | sed 's/^ *//' | bash -e
-cargo xtask test            # stub-audit, host tests, alloc-audit, gala-um, replay, every boot scenario
+cargo xtask test            # lint, binaries, stub-audit, host tests, alloc-audit, gala-um, replay, every boot scenario
 cargo xtask export-tests    # refresh user/bin (CI compares)
 cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
 ```
@@ -84,11 +84,15 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
   Its jobs, and `ci-ok` after them ("The two pipelines stay apart"):
   - `linux` (Ubuntu 26.04): the format and clippy lines, `cargo xtask
     lx-expect && git diff --exit-code user/lx`, `cargo xtask test
-    --no-boot` (everything but the boots), `cargo xtask export-tests &&
-    git diff --exit-code user/bin` (checked-in binaries and transcripts
-    must match their sources) and `cargo xtask gen-trace && git diff
-    --exit-code user/d2d1 user/d3d10_1 user/xmllite` ("Generated
-    code").
+    --no-boot` (everything but the boots), `cargo xtask export-tests`
+    with an unchanged `user/bin` and `user/pk_install_test` after it
+    (checked-in binaries and transcripts must match their sources) and
+    `cargo xtask gen-trace && git diff --exit-code user/d2d1
+    user/d3d10_1 user/xmllite` ("Generated code").
+  - `binaries` (Ubuntu 26.04): every build script `user/binaries.txt`
+    names, run with Ubuntu's mingw-w64, clang, lld, Mono and glslang
+    packages (`cargo xtask binaries --build`), then an unchanged tree
+    ("Checked-in binaries").
 
 ### Generated code
 
@@ -336,6 +340,7 @@ alone prints the usage.
 | `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `um-test --interp`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
 | `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
+| `binaries [--build]` | check `user/binaries.txt` (what makes each checked-in binary export-tests does not) against the tree; `--build` runs every build script it names ("Checked-in binaries") |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
 | `hotswap-diff <old> <old.map> <new> <new.map>` | what `--hot-swap-unsafe` would patch in a DLL or the kernel, or why it refuses ("Hot swapping DLLs and the kernel into a snapshot") |
 | `iso [--name N] [--scenario S] [--file PATH[=DIR]]... [cmdline...]` | a bootable image ("Bootable images and USB sticks") |
@@ -3485,8 +3490,9 @@ Two rules when you touch either side:
 - **DLL tests in C** (`user/<dll>_test/main.c`, mingw; oleaut32_test,
   shlwapi_test, ole32_test, shell32_test, comdlg32_test, dbghelp_test,
   msvcrt_test; the 32-bit wow64_crt_test, "32-bit test programs"):
-  `build.sh` rebuilds the checked-in `user/bin/<name>.exe` (xtask does
-  not; run it after editing main.c and commit the binary).
+  `build.sh` rebuilds the checked-in `user/bin/<name>.exe` (not
+  export-tests: run it after editing main.c and commit the binary; CI's
+  `binaries` job reruns it, "Checked-in binaries").
   `user/msvcrt_test` builds against msvcrt's own stdio, and its main.c
   must also build with TinyCC's headers (the `tcc_self` scenario).
 - **C++ exception tests**: `user/cxx_eh_test` is C++ built with clang
@@ -3495,14 +3501,15 @@ Two rules when you touch either side:
   vcruntime140 (the JDK's, app-local); the binary is checked in and the
   build is reproducible. `throw.cpp` is `cxx_throw.exe` (a throw nothing
   catches: scenario `cxx_throw` checks the crash report's decoding of it;
-  run-all.ps1 expects its 0xe06d7363). Pitfall: Ubuntu 24.04's clang
-  18.1.3 does not finish main.cpp at -O1 with -fasync-exceptions (it
-  loops); `build.sh throw` builds cxx_throw.exe alone.
+  run-all.ps1 expects its 0xe06d7363). The checked-in binaries are
+  Ubuntu 26.04's clang 21 build. Pitfall: Ubuntu 24.04's clang 18.1.3
+  does not finish main.cpp at -O1 with -fasync-exceptions (it loops);
+  `build.sh throw` builds cxx_throw.exe alone.
 - **Managed (.NET) tests** are C# in `user/<name>/` built by its
   `build.sh` with Mono's `mcs` (apt package `mono-mcs`) into `user/bin`
-  (reproducible: the script pins the MVID and timestamp). CI does not
-  rebuild them, as for the other third-party-tool builds. FlaUI tests:
-  "FlaUI".
+  (reproducible: the script pins the MVID and timestamp); CI's
+  `binaries` job rebuilds them as it does every `build.sh` output
+  ("Checked-in binaries"). FlaUI tests: "FlaUI".
 
 ### ARM64 test programs (the aarch64 kernel)
 
@@ -3836,6 +3843,47 @@ something under `target/`): its bytes then change with that output, on
 every branch that changes it, and with whatever an earlier build left
 there (bench.exe embedded kernel32.dll; it now makes its test DLL
 itself).
+
+### Checked-in binaries
+
+Every executable in the tree is either remade by CI or pinned to the
+sources it came from, so an edit to a source without its binary fails a
+check:
+
+- `cargo xtask export-tests` writes gala's Rust test programs and DLLs
+  and their derived data (`exported_files()` in xtask lists them); the
+  `linux` job reruns it and requires `user/bin` and
+  `user/pk_install_test` unchanged.
+- `user/binaries.txt` names how every other one is made (its header
+  says the forms): `build <script>` for what a `build.sh` writes (the C,
+  C++ and C# tests, busybox, nginx, tcc, lua, sqlite and the rest),
+  `source` for files written by hand, `vendored` for bytes taken as they
+  are (THIRD_PARTY.md), and `pinned <sha256> <input>...` for the few CI
+  cannot remake byte for byte: the hash covers the file and the inputs
+  it is made from, so changing either without renewing the line fails.
+  The one pinned file is `user/wintrust_test/data/selfsigned.cab`,
+  whose `make_cab.py` signs with a key it makes on every run.
+- `cargo xtask binaries` (in `lint`, so in `cargo xtask test`) checks
+  the list against the tree: every file under `user/bin` is
+  export-tests' or listed, every other tracked file that starts with
+  `MZ` or `\x7fELF` is listed (but `user/lx/bin`'s, which `lx-expect`
+  rebuilds and checks), every listed path and script is tracked, and
+  every pinned hash holds.
+- CI's `binaries` job runs every listed script with the toolchains of
+  Ubuntu 26.04's archive (`cargo xtask binaries --build`; the plain
+  amd64 builds, as for `user/lx`) and requires an unchanged tree. So a
+  `build.sh` output is committed as that release's packages build it:
+  rebuild in an Ubuntu 26.04 machine or container (with the packages
+  the job installs) and commit what it writes. Another release's
+  mingw-w64 links other CRT imports (24.04's imports `_onexit` and
+  `_stat64` where 26.04's does not) and so other bytes.
+- A program rebuilt with a newer toolchain can import a function gala
+  does not export yet (26.04's nginx.exe imports msvcrt's `_stat`;
+  wow64_gui_test the 32-bit msvcrt's `__p___winitenv`): run the
+  program's scenarios after a rebuild, not only the comparison.
+- A new checked-in binary gets its line in the same commit; a new
+  `build.sh` that needs a package the job does not install adds it to
+  the job's install line.
 
 ### The Office survey (ROADMAP OF)
 

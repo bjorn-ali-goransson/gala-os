@@ -49,6 +49,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod alloc_audit;
+mod binaries;
 mod clockcheck;
 mod diskimage;
 mod feed;
@@ -4709,6 +4710,9 @@ commands:
   gen-trace    generate the wrapper of every vtable slot of gala's DLLs, each
                recording the first call that reaches its method (checked in)
   export-tests copy the built test programs to user/bin/ (checked in)
+  binaries     check user/binaries.txt (what makes each checked-in binary
+               export-tests does not) against the tree; --build runs every
+               build script it names (CI then requires an unchanged tree)
   screenshot   boot and save PNG screenshots of the screen:
                screenshot [--uefi] [--at 1,3,5] [--name N] [kernel cmdline...]
                (default: the boot log, at 3 s; files in target/screenshots/)
@@ -4760,9 +4764,10 @@ commands:
   alloc-audit  find infallible allocations in the kernel's machine code (calls that
                abort on out-of-memory: Vec::clone, collect, ...; clippy cannot see
                them): alloc-audit [kernel ELF] [--all: also growth after try_reserve]
-  lint         the analyzers (event resets, wait sites) and cargo fmt --check; the
-               pre-commit hook (hooks/, enabled by any xtask run) runs it;
-               --full also runs CI's Clippy commands (the pre-push hook)
+  lint         the analyzers (event resets, wait sites), cargo fmt --check and
+               `binaries`; the pre-commit hook (hooks/, enabled by any xtask
+               run) runs it; --full also runs CI's Clippy commands (the
+               pre-push hook)
   feed         the update feed (TUF metadata over content-addressed files; R8):
                feed publish <files dir> <feed dir> [--release N] [--floor F] |
                feed refresh <feed dir> (re-sign snapshot and timestamp) |
@@ -4820,8 +4825,10 @@ fn main() -> ExitCode {
         Some("build") => build(release, "gala-os", "").map(drop),
         Some("run") => build(release, "gala-os", "").and_then(|iso| run(&iso, headless)),
         // gala-um first: it fails in seconds, before minutes of boots.
-        Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full")),
+        Some("lint") => lint::cli(&root(), args.iter().any(|a| a == "--full"))
+            .and_then(|()| binaries::check(&root(), &exported_files())),
         Some("test") => lint::cli(&root(), false)
+            .and_then(|()| binaries::check(&root(), &exported_files()))
             .and_then(|()| stub_audit::stub_audit(&root()))
             .and_then(|()| unit_tests())
             .and_then(|()| alloc_audit(release, None, false))
@@ -4853,6 +4860,10 @@ fn main() -> ExitCode {
         Some("snapshots") => snapshot::cli(&target_dir(), &args[1..]),
         Some("hotswap-diff") => hotswap_diff(&args[1..]),
         Some("gen-trace") => gentrace::gen_trace(&root()),
+        Some("binaries") if args.iter().any(|a| a == "--build") => {
+            binaries::build(&root(), &|path| fetch_prebuilt(path))
+        }
+        Some("binaries") => binaries::check(&root(), &exported_files()),
         Some("export-tests") => build_kernel(release)
             .and_then(|()| build_arm64_programs())
             .and_then(|()| export_tests()),
@@ -35468,6 +35479,21 @@ fn export_tests() -> Result {
         Command::new("python3").arg("-I").arg(root().join("user/pk_install_test/make_source.py")),
     )?;
     Ok(())
+}
+
+/// The files `export_tests` writes, relative to `user/bin` (the list
+/// `binaries` checks the tree and user/binaries.txt against).
+fn exported_files() -> Vec<String> {
+    let mut out: Vec<String> = USER_PROGRAMS
+        .iter()
+        .chain(GO_PROGRAMS)
+        .chain(USER_PROGRAMS_X86)
+        .map(|p| format!("{p}.exe"))
+        .collect();
+    out.extend(USER_DLLS.iter().chain(USER_DLLS_X86).map(|d| d.exported_as.to_string()));
+    out.extend(EXPORTED_TEST_DATA.iter().map(|(_, exported_as)| exported_as.to_string()));
+    out.extend(arm64_programs().iter().map(|p| format!("arm64/{p}.exe")));
+    out
 }
 
 fn copy(from: &Path, to: &Path) -> Result {
