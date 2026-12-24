@@ -24607,7 +24607,10 @@ const GIMP_SCREEN: ScreenCheck = ScreenCheck {
             pixels: &[PixelCheck::AnyIn(262, 185, 330, 450, 0xfac828)],
         },
         // Colors > Invert through "/", GIMP's action search: once its
-        // popup shows (screen6.png), "invert" and Enter.
+        // popup shows (screen6.png), "invert"; Enter only once the search
+        // has listed its results for the whole word (screen7.png), since
+        // GIMP fills the list after the keys arrive and an Enter before it
+        // runs nothing (or the first match of a shorter query).
         ScreenStep { after: "", input: &["sendkey slash"], pixels: &[] },
         ScreenStep {
             after: "desktop: shown window 'Search Actions'",
@@ -24616,19 +24619,21 @@ const GIMP_SCREEN: ScreenCheck = ScreenCheck {
         },
         ScreenStep {
             after: "",
-            input: &[
-                "sendkey i",
-                "sendkey n",
-                "sendkey v",
-                "sendkey e",
-                "sendkey r",
-                "sendkey t",
-                "sendkey ret",
+            input: &["sendkey i", "sendkey n", "sendkey v", "sendkey e", "sendkey r", "sendkey t"],
+            pixels: &[
+                // The first result's name, "Invert" (menu: Colors), in
+                // the list under the entry: none of the toolbox there
+                // before has its light grey.
+                PixelCheck::AnyIn(154, 190, 38, 13, 0xdcdcdc),
+                // The list's own background below its fourth row:
+                // "invert" matches four actions, and a shorter query's
+                // longer list would cover this.
+                PixelCheck::At(220, 450, 0x242424),
             ],
-            pixels: &[],
         },
+        ScreenStep { after: "", input: &["sendkey ret"], pixels: &[] },
         // Inverted: the title marks the image changed, and the rectangle
-        // is its inverse, blue (5, 55, 215) (screen8.png).
+        // is its inverse, blue (5, 55, 215) (screen9.png).
         ScreenStep {
             after: "desktop: window titled '*[in]",
             input: &[],

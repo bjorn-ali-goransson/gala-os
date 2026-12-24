@@ -4090,6 +4090,17 @@ for the framebuffer.
   nothing near the pill, so this tells a window from an empty desktop.
   Each check ends with Alt+F4, which closes the app and with it
   `consolerun`, whose status is the app's.
+- **A key that confirms waits for what it confirms.** A step's input is
+  sent as soon as its `after` line is there, and its pixels are checked
+  after it; a step that types a query and presses Enter in one burst
+  lets Enter overtake a program that fills its results after the keys
+  arrive (GIMP's action search: `GIMP_SCREEN` once ran nothing, the
+  list still empty). Type in one step whose pixels ask for the result
+  the Enter acts on, the whole query's and not a shorter one's (the
+  first row's text, and the list ending where the full query's does),
+  and press Enter in the next. `PixelCheck::Varied` over the screen
+  is no such wait: any frame passes it, the one before the program
+  drew the typed text included.
 
 ### Linux test programs (user/lx, ROADMAP LX)
 
