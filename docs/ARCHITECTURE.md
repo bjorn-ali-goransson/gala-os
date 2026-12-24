@@ -7429,7 +7429,15 @@ reads like a gap in the DLL and not a gap in the list.
   directory only, and is the loaded module only if that one came from
   the same file: a DLL of the same name from another directory is a
   second module (DXVK's `dxgi.dll` beside a program, and the Vulkan
-  loader's `System32\dxgi.dll`; `loader_test`). Its imports are searched as usual, or, with
+  loader's `System32\dxgi.dll`; `loader_test`). A name with a relative
+  directory (`plugins\x.dll`, `..\lib\x.dll`) is searched for as a bare
+  name is, with all of it after each directory searched ("the entire
+  relative path is appended to every token in the DLL search path",
+  LoadLibraryEx), and is the loaded module only if that one came from the
+  file found (`loader_test`'s `gala_rel\testdll.dll`). A path relative to
+  a drive (`\x\y.dll`, `C:x\y.dll`) is not resolved: its file name is
+  searched for, with a ledger row (`ntdll.dll!LdrLoadDll(path relative to
+  a drive)`). A DLL's imports are searched as usual, or, with
   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (LdrLoadDll's DllPath with its low bit
   set, from LoadLibraryExW), first in that directory, for every
   dependency of that load (CPython loads `DLLs\_ctypes.pyd` and its

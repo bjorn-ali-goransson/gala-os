@@ -862,12 +862,20 @@ enum Search<'a> {
     /// This directory only (a path with a directory was given; ends with
     /// a backslash).
     Dir(&'a [u16]),
+    /// As `Default`, with this relative directory (ending with a
+    /// backslash) after each directory searched: LoadLibrary's
+    /// `plugins\x.dll`, whose "entire relative path is appended to every
+    /// token in the DLL search path" (LoadLibraryEx's documentation).
+    Under(&'a [u16]),
 }
 
 fn map_dll(dll: &[u8], search: Search) -> Result<usize, u32> {
-    if let Search::Dir(dir) = search {
-        return open_dll(dir, dll);
-    }
+    let sub = match search {
+        Search::Dir(dir) => return open_dll(dir, &[], dll),
+        Search::Under(sub) => sub,
+        Search::Default => &[],
+    };
+    let open_dll = |dir: &[u16], dll: &[u8]| open_dll(dir, sub, dll);
     // Tries `dir`; Ok(None) when the DLL is not there.
     let try_dir = |dir: &[u16]| match open_dll(dir, dll) {
         Err(STATUS_DLL_NOT_FOUND) => Ok(None),
@@ -988,7 +996,6 @@ unsafe impl Sync for DllDirectory {}
 
 static DLL_DIRECTORY: DllDirectory = DllDirectory(core::cell::UnsafeCell::new(([0; MAX_PATH], 0)));
 
-/// Opens `dir` + `dll` (`dir` ends with a backslash) and maps it.
 /// The Win32 path of the DLL `open_dll` opened last (used under the
 /// loader lock, right after it returns).
 struct LastPath(core::cell::UnsafeCell<([u16; MAX_PATH], usize)>);
@@ -1053,16 +1060,19 @@ fn resolve_dots(dir: &mut [u16]) -> usize {
     write
 }
 
-fn open_dll(dir: &[u16], dll: &[u8]) -> Result<usize, u32> {
+/// Opens `dir` + `sub` + `dll` (`dir` and a non-empty `sub` end with a
+/// backslash) and maps it.
+fn open_dll(dir: &[u16], sub: &[u16], dll: &[u8]) -> Result<usize, u32> {
     let mut path = [0u16; 300];
     let prefix = *b"\\??\\";
     let mut units = [0u16; MAX_COMPONENT + 4];
     let units_len = name_units(dll, &mut units);
     let file = &units[..units_len];
-    if prefix.len() + dir.len() + file.len() > path.len() {
+    let dirs = dir.len() + sub.len();
+    if prefix.len() + dirs + file.len() > path.len() {
         // Longer than any path gala keeps (MAX_PATH, with room for a
         // directory's `.` and `..` to come out).
-        return Err(refuse(b"ntdll.dll!LdrLoadDll(path too long)", dir.len() + file.len()));
+        return Err(refuse(b"ntdll.dll!LdrLoadDll(path too long)", dirs + file.len()));
     }
     for (i, &b) in prefix.iter().enumerate() {
         path[i] = u16::from(b);
@@ -1070,10 +1080,11 @@ fn open_dll(dir: &[u16], dll: &[u8]) -> Result<usize, u32> {
     // A DOS path's forward slashes are backslashes in an NT path, and its
     // `.` and `..` components are resolved (as RtlDosPathNameToNtPathName
     // makes them).
-    for (slot, &c) in path[prefix.len()..prefix.len() + dir.len()].iter_mut().zip(dir) {
+    let both = dir.iter().chain(sub);
+    for (slot, &c) in path[prefix.len()..prefix.len() + dirs].iter_mut().zip(both) {
         *slot = if c == u16::from(b'/') { u16::from(b'\\') } else { c };
     }
-    let dir_len = resolve_dots(&mut path[prefix.len()..prefix.len() + dir.len()]);
+    let dir_len = resolve_dots(&mut path[prefix.len()..prefix.len() + dirs]);
     let total = prefix.len() + dir_len + file.len();
     path[prefix.len() + dir_len..total].copy_from_slice(file);
     let name = UnicodeString {
@@ -2143,6 +2154,8 @@ fn load_module(name: &[u8], search: Search) -> Result<usize, u32> {
     let loaded = match search {
         Search::Dir(dir) => find_module_at(dir, name),
         Search::Default => find_module(name),
+        // Which file it is is known once it is found (below).
+        Search::Under(_) => None,
     };
     if let Some(i) = loaded {
         return Ok(with_modules(|m| {
@@ -2164,6 +2177,22 @@ fn load_module(name: &[u8], search: Search) -> Result<usize, u32> {
             return Err(status);
         }
     };
+    // A relative path found a file: the module mapped from it, if one is
+    // loaded already, is that one.
+    if let Search::Under(_) = search {
+        // SAFETY: under the loader lock; map_dll's last open_dll succeeded.
+        let (path, n) = unsafe { *LAST_PATH.0.get() };
+        let dir = path[..n].iter().rposition(|&c| c == u16::from(b'\\')).map_or(0, |i| i + 1);
+        if let Some(i) = find_module_at(&path[..dir], name) {
+            NtUnmapViewOfSection(-1, base);
+            return Ok(with_modules(|m| {
+                if m[i].refs != PINNED {
+                    m[i].refs += 1;
+                }
+                i
+            }));
+        }
+    }
     // The executable's static imports (loaded at startup) stay for the
     // process's lifetime, as on Windows: FreeLibrary does not unload them.
     let refs = if STARTUP.load(core::sync::atomic::Ordering::Relaxed) { PINNED } else { 1 };
@@ -2679,12 +2708,18 @@ unsafe extern "system" fn ldr_load_dll(
     // As on newer Windows, LoadLibraryExW's LOAD_LIBRARY_SEARCH_* flags come
     // in `path` with its low bit set (a real path is 2-byte aligned).
     let flags = if path as usize & 1 != 0 { path as usize & !1 } else { 0 };
-    // A name with an absolute directory loads from that directory only.
-    let dir = explicit_dir(name);
+    // A name with an absolute directory loads from that directory only;
+    // one with a relative directory is searched for under it.
+    let (dir, absolute) = match explicit_dir(name) {
+        Some((d, absolute)) => (Some(d), absolute),
+        None => (None, false),
+    };
     let search = match dir {
-        Some(d) => Search::Dir(d),
+        Some(d) if absolute => Search::Dir(d),
+        Some(d) => Search::Under(d),
         None => Search::Default,
     };
+    let dir = dir.filter(|_| absolute);
     // SAFETY: under the loader lock (LdrLoadDll holds it); the outer
     // load's directory and flags are kept for a DllMain that loads
     // another DLL.
@@ -2716,10 +2751,12 @@ unsafe extern "system" fn ldr_load_dll(
     }
 }
 
-/// The directory of an absolute DLL path (`C:\dir\x.dll` or
-/// `\\server\...`), up to and including its last backslash; None for a
-/// bare or relative name.
-fn explicit_dir(name: *const UnicodeString) -> Option<&'static [u16]> {
+/// The directory of a DLL path, up to and including its last separator,
+/// and whether it is absolute (`C:\dir\x.dll` or `\\server\...`) or
+/// relative (`plugins\x.dll`, `..\lib\x.dll`); None for a bare name, and
+/// for one relative to a drive (`\x\y.dll`, `C:x\y.dll`), which gala does
+/// not resolve (its file name is searched for, and the ledger says so).
+fn explicit_dir(name: *const UnicodeString) -> Option<(&'static [u16], bool)> {
     if name.is_null() {
         return None;
     }
@@ -2734,8 +2771,16 @@ fn explicit_dir(name: *const UnicodeString) -> Option<&'static [u16]> {
     let slash = |c: u16| c == u16::from(b'\\') || c == u16::from(b'/');
     let absolute = (units.len() > 2 && units[1] == u16::from(b':') && slash(units[2]))
         || (units.len() > 1 && slash(units[0]) && slash(units[1]));
+    // Relative to the current drive's root (`\dir\x.dll`) or to a
+    // drive's current directory (`C:dir\x.dll`): not resolved, the file
+    // name searched for as before.
+    if !absolute && (units.first().is_some_and(|&c| slash(c)) || units.get(1) == Some(&0x3a)) {
+        let what = b"ntdll.dll!LdrLoadDll(path relative to a drive)";
+        GalaRecordMissing(what.as_ptr(), what.len(), 2, units.len() as u64);
+        return None;
+    }
     let end = units.iter().rposition(|&c| slash(c))?;
-    absolute.then(|| &units[..=end])
+    Some((&units[..=end], absolute))
 }
 
 /// LdrGetDllHandle(DllPath, DllCharacteristics, DllName, DllHandle): the

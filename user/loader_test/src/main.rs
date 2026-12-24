@@ -37,7 +37,9 @@
 //!
 //! A DLL's path is UTF-16, with directories as long as a file name may
 //! be: one under `Jürgen Программы\<70 characters>\` named `tëst.dll`
-//! loads, and is found by that name.
+//! loads, and is found by that name. A relative path with a directory
+//! (`gala_rel\testdll.dll`) is searched for with all of it after each
+//! directory searched, and is not the testdll.dll beside the executable.
 //!
 //! A DLL loaded by path takes its dependencies from the usual places, or
 //! with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR from its own directory first
@@ -1063,6 +1065,34 @@ fn run() -> Result<(), u32> {
     remove_path(&in_long, false);
     remove_path(&long, true);
     remove_path(&wide_dir, true);
+
+    // A relative path with a directory: "the entire relative path is
+    // appended to every token in the DLL search path" (LoadLibraryEx), so
+    // `gala_rel\testdll.dll` is the copy in the executable's directory's
+    // `gala_rel`, not the testdll.dll beside the executable; loaded again
+    // it is the same module, and a name found under no directory is not
+    // found.
+    let rel_dir = Path::new().units(exe_dir()).s("\\gala_rel");
+    let rel_copy = Path::new().units(rel_dir.get()).s("\\testdll.dll");
+    c.eq(make_dir(&rel_dir).into(), STATUS_SUCCESS.into())?;
+    c.eq(copy_file(&from, &rel_copy).into(), STATUS_SUCCESS.into())?;
+    let (s, relative) = api.load(&wide!("gala_rel\\testdll.dll"));
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    let mut buf = [0u8; 600];
+    c.ok(
+        mapped_file_name(relative, &mut buf)
+            .is_ok_and(|name| ends_with_ci(name, "\\gala_rel\\testdll.dll")),
+        0,
+    )?;
+    let (s, again) = api.load(&wide!("gala_rel\\testdll.dll"));
+    c.eq(s.into(), STATUS_SUCCESS.into())?;
+    c.eq(again as u64, relative as u64)?;
+    c.eq((api.unload)(again).into(), STATUS_SUCCESS.into())?;
+    c.eq((api.unload)(relative).into(), STATUS_SUCCESS.into())?;
+    let (s, _) = api.load(&wide!("gala_rel\\testdll2.dll"));
+    c.eq(s.into(), STATUS_DLL_NOT_FOUND.into())?;
+    remove_path(&rel_copy, false);
+    remove_path(&rel_dir, true);
 
     // No leftovers (an earlier round's moved later checks).
     for name in ["\\testdll.dll", "\\testdll2.dll"] {
