@@ -12874,7 +12874,8 @@ The kernel's socket API, independent of NT: `listen(local, backlog)`,
   socket's `Bill` (`since`):
   - a **connection attempt** (SYN-SENT) with no answer fails after
     `CONNECT_GIVE_UP_NS`, 21 s, Windows' default (TcpMaxConnectRetransmissions
-    2: the SYN at 0, 3 and 9 s, given up at 21 s), counted from the
+    2, the Internet template's MaxSynRetransmissions 2 and InitialRto
+    3000 ms: the SYN at 0, 3 and 9 s, given up at 21 s), counted from the
     connect, whether or not a SYN could leave (no ARP answer included):
     the socket is reset and the attempt fails with `NetError::TimedOut`
     (STATUS_IO_TIMEOUT, ws2_32's WSAETIMEDOUT: a blocking connect,

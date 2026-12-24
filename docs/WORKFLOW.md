@@ -3121,6 +3121,17 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   them reached the ledger as `?user`, the name it has no room for --
   which is why its scenario expects the name of the *second* report and
   not only of the first.
+- **A test's real waits fit run-all.ps1's 60 s a program**: what
+  gala passes with clock control (`clock=control`, CLOCK_ADVANCE) is
+  waited for on Windows, so independent waits are made at once, not
+  one after another (`tcptimeout_test`'s three 21 s connect give-ups),
+  and the test prints what it measured, since a program killed at the
+  timeout leaves no line in the report. An address meant to go
+  unanswered must be silent on each machine: on Windows TEST-NET-1
+  (192.0.2.0/24, RFC 5737), not an address of QEMU's subnet, which a
+  runner may route or hold; on QEMU's user network an address of its
+  own subnet nobody holds, since QEMU answers every address off the
+  subnet itself with a reset, `restrict=on` included.
 - **A test must hold on an ordinary user's machine too** (run-all.ps1
   runs as a non-admin user in session 1, with many CPUs, a battery, its
   own UI language): files and directories go in `%TEMP%` (GetTempPathW),
