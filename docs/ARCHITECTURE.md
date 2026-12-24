@@ -7616,7 +7616,8 @@ reads like a gap in the DLL and not a gap in the list.
   blocks from 32 bytes to 64 KiB carved from 1 MiB regions, larger blocks
   with their own pages, a 48-byte header for those (the links into one of
   the heap's two lists of them, what the allocation holds, then the usual
-  16-byte class and size), one spinlock. kernel32's Heap* functions and
+  16-byte class and size), one spinlock (the state it guards is in an
+  UnsafeCell, borrowed mutably only by its holder). kernel32's Heap* functions and
   GetProcessHeap are thin wrappers, as on Windows; msvcrt keeps its own
   allocator.
 - **What a freed block leaves behind** is part of the contract, because

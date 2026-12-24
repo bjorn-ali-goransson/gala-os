@@ -13,10 +13,13 @@
 //! a kept block can be given out again. Nothing but a large block of
 //! KEEP bytes or more is released before RtlDestroyHeap, which is what
 //! Windows leaves behind as well. A spinlock per heap serializes it
-//! (HEAP_NO_SERIALIZE is not needed for correctness).
+//! (HEAP_NO_SERIALIZE is not needed for correctness); the heap's state is
+//! behind it in an UnsafeCell, so threads share the control page as `&Heap`
+//! and only the lock's holder borrows the state mutably.
 
+use core::cell::UnsafeCell;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{NtAllocateVirtualMemory, NtFreeVirtualMemory};
 
@@ -59,10 +62,21 @@ const LARGE: u64 = u64::MAX;
 const KEEP: usize = 0xff_000;
 const MAGIC: u64 = u64::from_le_bytes(*b"galaheap");
 
+/// Shared by every thread that has the handle: only the magic and the
+/// lock are touched without the lock held; the rest is borrowed mutably
+/// under it (`with_lock`), so no two `&mut` to it ever live at once.
 #[repr(C)]
 struct Heap {
-    magic: u64,
+    magic: AtomicU64,
     lock: AtomicBool,
+    state: UnsafeCell<HeapState>,
+}
+
+// SAFETY: `state` is only reached under `lock`.
+unsafe impl Sync for Heap {}
+
+/// What the heap's lock guards.
+struct HeapState {
     free: [*mut u8; CLASSES],
     next: usize,
     end: usize,
@@ -138,7 +152,7 @@ unsafe fn unlink(list: &mut *mut u8, start: *mut u8) {
 /// The smallest block the heap kept that holds `size` bytes, taken off
 /// the kept list: the start of its allocation and what it holds. The
 /// smallest, so that a request that needs a big one still finds it.
-fn unlink_kept(heap: &mut Heap, size: usize) -> Option<(*mut u8, usize)> {
+fn unlink_kept(heap: &mut HeapState, size: usize) -> Option<(*mut u8, usize)> {
     if size >= KEEP {
         return None;
     }
@@ -162,16 +176,17 @@ fn unlink_kept(heap: &mut Heap, size: usize) -> Option<(*mut u8, usize)> {
 }
 
 /// The heap behind a handle, if it is one of ours.
-fn heap<'a>(h: *mut u8) -> Option<&'a mut Heap> {
+fn heap<'a>(h: *mut u8) -> Option<&'a Heap> {
     if h.is_null() {
         return None;
     }
-    // SAFETY: heap handles point to their control page.
-    let heap = unsafe { &mut *h.cast::<Heap>() };
-    (heap.magic == MAGIC).then_some(heap)
+    // SAFETY: heap handles point to their control page; shared, its
+    // state behind the lock.
+    let heap = unsafe { &*h.cast::<Heap>() };
+    (heap.magic.load(Ordering::Relaxed) == MAGIC).then_some(heap)
 }
 
-fn with_lock<R>(heap: &mut Heap, f: impl FnOnce(&mut Heap) -> R) -> R {
+fn with_lock<R>(heap: &Heap, f: impl FnOnce(&mut HeapState) -> R) -> R {
     while heap
         .lock
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -179,7 +194,8 @@ fn with_lock<R>(heap: &mut Heap, f: impl FnOnce(&mut Heap) -> R) -> R {
     {
         core::hint::spin_loop();
     }
-    let r = f(heap);
+    // SAFETY: the lock is held: this is the only borrow of the state.
+    let r = f(unsafe { &mut *heap.state.get() });
     heap.lock.store(false, Ordering::Release);
     r
 }
@@ -195,7 +211,7 @@ fn class_size(class: usize) -> usize {
 }
 
 /// A block of class `class`: from its free list or the current region.
-fn take(heap: &mut Heap, class: usize) -> *mut u8 {
+fn take(heap: &mut HeapState, class: usize) -> *mut u8 {
     let head = heap.free[class];
     if !head.is_null() {
         // SAFETY: free blocks keep the next free block after the header.
@@ -236,14 +252,16 @@ pub extern "system" fn RtlCreateHeap(
         return page;
     }
     let heap = Heap {
-        magic: MAGIC,
+        magic: AtomicU64::new(MAGIC),
         lock: AtomicBool::new(false),
-        free: [null_mut(); CLASSES],
-        next: 0,
-        end: 0,
-        regions: null_mut(),
-        large: null_mut(),
-        kept: null_mut(),
+        state: UnsafeCell::new(HeapState {
+            free: [null_mut(); CLASSES],
+            next: 0,
+            end: 0,
+            regions: null_mut(),
+            large: null_mut(),
+            kept: null_mut(),
+        }),
     };
     // SAFETY: a fresh page, large enough.
     unsafe { page.cast::<Heap>().write(heap) };
@@ -258,8 +276,8 @@ pub extern "system" fn RtlDestroyHeap(h: *mut u8) -> *mut u8 {
     if h == process_heap() {
         return h;
     }
-    let (mut region, large, kept) = (heap.regions, heap.large, heap.kept);
-    heap.magic = 0;
+    let (mut region, large, kept) = with_lock(heap, |heap| (heap.regions, heap.large, heap.kept));
+    heap.magic.store(0, Ordering::Relaxed);
     // SAFETY: the heap's own lists of its allocations.
     unsafe {
         while !region.is_null() {
@@ -448,7 +466,7 @@ pub extern "system" fn RtlValidateHeap(h: *mut u8, _flags: u32, _p: *const u8) -
 /// current region (nothing is returned to the system).
 #[unsafe(no_mangle)]
 pub extern "system" fn RtlCompactHeap(h: *mut u8, _flags: u32) -> usize {
-    heap(h).map_or(0, |heap| heap.end - heap.next)
+    heap(h).map_or(0, |heap| with_lock(heap, |heap| heap.end - heap.next))
 }
 
 /// PEB.ProcessHeap.
