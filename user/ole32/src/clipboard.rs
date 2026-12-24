@@ -10,11 +10,10 @@
 //! per-thread count (lib.rs) and is refused with CO_E_NOTINITIALIZED
 //! until it stands. The other three never look at it here, and
 //! OleIsCurrentClipboard answers S_FALSE, a NULL argument included --
-//! which is the answer Word's delay load is after. Windows gives these
-//! answers with OLE up; in an apartment without OleInitialize one of
-//! them faults inside ole32 (a read of address 0, measured on Windows
-//! Server 2025), so the test asks only with OLE up, and gala answers
-//! the same in every state rather than imitating the fault.
+//! which is the answer Word's delay load is after: Windows' answer with
+//! OLE up, the state the test asks in. Where Windows faults inside ole32
+//! (OleGetClipboard(NULL), a read of address 0, measured on Windows
+//! Server 2025), gala answers rather than imitating the fault.
 //!
 //! The clipboard underneath is gala's Win32 one, the window station's
 //! (ARCHITECTURE "The clipboard"), reached through ntdll's services
@@ -100,9 +99,9 @@ pub extern "system" fn OleSetClipboard(data: *mut c_void) -> HResult {
 /// OleGetClipboard(ppDataObj): a data object for what is on the
 /// clipboard, Win32 formats wrapped included. gala has no such wrapper
 /// yet, so there is nothing to hand back; the gate is not consulted
-/// (measured). A NULL ppDataObj is E_INVALIDARG in every state, the
-/// argument checked before the clipboard is reached, which is what made
-/// that one measurable from a window station that refuses the clipboard.
+/// (measured). A NULL ppDataObj is E_INVALIDARG, the argument checked
+/// before the clipboard is reached; Windows faults on it instead (a read
+/// of address 0 inside ole32, measured), which gala does not imitate.
 #[unsafe(no_mangle)]
 pub extern "system" fn OleGetClipboard(out: *mut *mut c_void) -> HResult {
     if out.is_null() {

@@ -119,9 +119,9 @@
  *   count stands, and the first OleInitialize answers S_OK however many
  *   CoInitializeEx are already held. With OLE up, OleIsCurrentClipboard
  *   is S_FALSE, a NULL argument included -- Word's WWLIB delay-loads it
- *   -- and OleGetClipboard(NULL) E_INVALIDARG. They are asked only with
- *   OLE up: in an apartment without OleInitialize one of them faults
- *   inside Windows' ole32. The section itself says the rest; none of it
+ *   -- asked with OLE up, the state measured; OleGetClipboard(NULL)
+ *   faults inside Windows' ole32 (a read of address 0), so it is not
+ *   asked. The section itself says the rest; none of it
  *   opens the clipboard.
  *
  * - A server process's lifetime (Delphi's ComServer looks these up; Inno
@@ -1345,13 +1345,12 @@ static void ole_init_count(void) {
    that never initialised OLE owns no clipboard object, and S_FALSE says
    exactly that.
 
-   Every one of these is asked with an apartment standing, as COM's
-   contract has it (CoInitializeEx: a thread initialises the library
-   before it calls any of its functions but CoGetMalloc and the memory
-   allocators), and never on a thread with none: Windows Server 2025
-   (build 26100) faults there, a read of address 0 inside ole32, where
-   gala answers as it does with one. So a thread without an apartment is
-   not asked, and gala's answer there is not Windows'.
+   These are asked with OLE up (OleInitialize standing), the state they
+   were measured in on Windows Server 2025 (build 26100).
+   OleGetClipboard(NULL) is not asked at all: Windows faults on it, a
+   read of address 0 inside ole32, with OLE up as without it (measured:
+   the step line before the fault named it), where gala answers
+   E_INVALIDARG rather than imitating the fault.
 
    The three functions around it (OleGetClipboard with somewhere to put
    the object, OleSetClipboard with one, OleFlushClipboard) open the
@@ -1361,8 +1360,7 @@ static void ole_init_count(void) {
    the contract. What survives that refusal is everything decided before
    the clipboard is touched at all, and that is what is asserted: the
    gate OleSetClipboard keeps on OleInitialize's own count
-   (ole_init_count above) and OleGetClipboard(NULL), E_INVALIDARG in
-   every state. Their success paths -- which formats a data object
+   (ole_init_count above). Their success paths -- which formats a data object
    publishes, what OleFlushClipboard renders -- wait on a measurement
    from a desktop. */
 static void not_the_clipboard(void) {
@@ -1372,8 +1370,6 @@ static void not_the_clipboard(void) {
     CHECK(OleIsCurrentClipboard((IDataObject *)(UINT_PTR)1) == S_FALSE);
     STEP("clipboard: OleIsCurrentClipboard(0xdeadbeef)");
     CHECK(OleIsCurrentClipboard((IDataObject *)(UINT_PTR)0xdeadbeef) == S_FALSE);
-    STEP("clipboard: OleGetClipboard(NULL)");
-    CHECK(OleGetClipboard(NULL) == E_INVALIDARG);
 }
 
 /* The same answer with OLE up in an apartment of this thread. The
