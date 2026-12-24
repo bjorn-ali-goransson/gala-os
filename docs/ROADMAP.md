@@ -208,7 +208,7 @@ has a section under "Open items".
 | Sections, image sections, memory-mapped files | `section_test`, `image_test`, `filemap_test` |
 | Files, directories, async I/O, APCs, IOCP, file locks, change notification, reparse points and NT symbolic links | `file_test`, `dir_test`, `async_test`, `apc_test`, `ioapc_test`, `iocp_test`, `lock_test`, `dirchange_test`, `reparse_test` |
 | User-mode exceptions, SEH and unwinding, C++ exceptions, x87/SSE | `exception_test`, `seh_test`, `cxx_eh_test`, `cxx_throw`, `fpu_test`, `safepoint_test`; watchpoints in the debug registers, a program's own and the kernel's (`watch=`) `watch_test` |
-| Loader: imports, dynamic loading, static TLS, API sets | `import_test`, `loader_test`, `tls_test`, `missing_import_test` |
+| Loader: imports, dynamic loading, static TLS, API sets | `import_test`, `loader_test`, `tls_test`, `tls_limits`, `missing_import_test` |
 | System and process information | `sysinfo_test` |
 | Pipes, child processes with redirected stdio | `pipe_test`, `process_test` |
 | Registry, change notification, rename | `registry_test`, `regnotify_test`, `wow64_regnotify_test`; ARCHITECTURE "Registry" |

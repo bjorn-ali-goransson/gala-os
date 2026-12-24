@@ -15,28 +15,50 @@
 //! kernel32's ExitThread calls it on Windows). Threads that existed before
 //! a DLL was loaded get no DLL_THREAD_ATTACH from it, but its detach.
 //!
+//! An unloaded image's index is free again (its blocks are freed in every
+//! thread first). There are as many indexes as the module table has
+//! modules, and the executable's, so the table is full before they run
+//! out; should none be free all the same, the load fails with
+//! STATUS_NO_MEMORY and a ledger row, because an image run with the
+//! `_tls_index` its file holds (0) would use the executable's block.
+//!
+//! The threads' arrays are listed, with a handle to each thread, so that
+//! a DLL loaded later can give each a block. A thread that ends without
+//! LdrShutdownThread (TerminateThread) leaves its entry behind; when the
+//! list is full, the entries of threads that have ended are freed (their
+//! handles are signaled) before a new thread is refused one.
+//!
 //! Everything here runs under the loader lock (`loader_lock`).
 
 use crate::{
-    GalaRecordMissing, MODULE_COUNT, PEB_PROCESS_HEAP, PTR, directory, entry_point, heap, peb,
-    rd32, rdp, set_tls_array, tls_array, with_modules,
+    GalaRecordMissing, MODULE_COUNT, NtClose, NtDuplicateObject, NtWaitForSingleObject,
+    PEB_PROCESS_HEAP, PTR, directory, entry_point, heap, peb, rd32, rdp, set_tls_array, tls_array,
+    with_modules,
 };
 
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 pub const DLL_THREAD_ATTACH: u32 = 2;
 pub const DLL_THREAD_DETACH: u32 = 3;
 
-/// TLS indexes (images with TLS in the process's lifetime).
-const MAX_TLS: usize = 64;
-/// Threads with a TLS array.
+/// TLS indexes: one for each module the table can hold, and the
+/// executable's (which is not in it).
+const MAX_TLS: usize = MODULE_COUNT + 1;
+/// Threads with a TLS array at one time.
 const MAX_THREADS: usize = 1024;
 
+/// A thread's TLS array and a handle to the thread (to tell, once the
+/// list is full, whether it has ended).
+#[derive(Clone, Copy)]
+struct Thread {
+    array: usize,
+    handle: usize,
+}
+
 struct State {
-    /// The image owning each index (0: none or unloaded).
+    /// The image owning each index (0: free).
     owners: [usize; MAX_TLS],
-    next: usize,
-    /// The TLS arrays of the threads (0: free).
-    threads: [usize; MAX_THREADS],
+    /// The threads with a TLS array (array 0: a free entry).
+    threads: [Thread; MAX_THREADS],
 }
 
 struct Shared(core::cell::UnsafeCell<State>);
@@ -46,8 +68,7 @@ unsafe impl Sync for Shared {}
 
 static STATE: Shared = Shared(core::cell::UnsafeCell::new(State {
     owners: [0; MAX_TLS],
-    next: 0,
-    threads: [0; MAX_THREADS],
+    threads: [Thread { array: 0, handle: 0 }; MAX_THREADS],
 }));
 
 fn state() -> &'static mut State {
@@ -87,22 +108,75 @@ fn current_array() -> usize {
     tls_array()
 }
 
+/// Frees a thread's blocks and its array.
+fn free_array(array: usize) {
+    for index in 0..MAX_TLS {
+        let slot = (array + PTR * index) as *const usize;
+        // SAFETY: a thread's array; blocks came from the heap.
+        unsafe {
+            if *slot != 0 {
+                heap::RtlFreeHeap(process_heap(), 0, *slot as *mut u8);
+            }
+        }
+    }
+    heap::RtlFreeHeap(process_heap(), 0, array as *mut u8);
+}
+
+/// Frees the entries of threads that have ended without LdrShutdownThread
+/// (their handles are signaled); how many.
+fn reap(s: &mut State) -> usize {
+    let mut freed = 0;
+    let now = 0i64;
+    for t in s.threads.iter_mut().filter(|t| t.array != 0 && t.handle != 0) {
+        if NtWaitForSingleObject(t.handle, 0, &now) == 0 {
+            free_array(t.array);
+            NtClose(t.handle);
+            *t = Thread { array: 0, handle: 0 };
+            freed += 1;
+        }
+    }
+    freed
+}
+
+/// A free entry of the thread list, those of ended threads freed first if
+/// none is.
+fn free_entry(s: &mut State) -> Option<usize> {
+    let free = |s: &State| s.threads.iter().position(|t| t.array == 0);
+    free(s).or_else(|| {
+        reap(s);
+        free(s)
+    })
+}
+
 /// Gives the current thread its TLS array and a block for every image with
 /// TLS (those it does not have yet).
 pub fn thread_init() {
     let s = state();
     let mut array = current_array();
     if array == 0 {
-        array = heap::RtlAllocateHeap(process_heap(), 0x8, PTR * MAX_TLS) as usize;
-        if array == 0 {
-            return;
-        }
-        let Some(free) = s.threads.iter_mut().find(|t| **t == 0) else {
+        let Some(entry) = free_entry(s) else {
             let what = b"ntdll.dll!TLS(too many threads)";
             GalaRecordMissing(what.as_ptr(), what.len(), 2, MAX_THREADS as u64);
             return;
         };
-        *free = array;
+        // A handle to this thread (the pseudo-handle -2, duplicated
+        // with its access), to see later whether it has ended.
+        let mut handle = 0usize;
+        let status = NtDuplicateObject(-1, -2isize as usize, -1, &mut handle, 0, 0, 2);
+        if status != 0 {
+            // Its entry is then freed only by LdrShutdownThread.
+            let what = b"ntdll.dll!TLS(no handle to the thread)";
+            GalaRecordMissing(what.as_ptr(), what.len(), 2, u64::from(status));
+            handle = 0;
+        }
+        array = heap::RtlAllocateHeap(process_heap(), 0x8, PTR * MAX_TLS) as usize;
+        if array == 0 {
+            if handle != 0 {
+                NtClose(handle);
+            }
+            return;
+        }
+        s.threads[entry] = Thread { array, handle };
         set_tls_array(array);
     }
     for (index, &owner) in s.owners.iter().enumerate() {
@@ -117,37 +191,37 @@ pub fn thread_init() {
 }
 
 /// Assigns the image at `base` its TLS index, if it has a TLS directory,
-/// and gives every thread a block; whether it has TLS.
-pub fn register(base: usize) -> bool {
-    let Some((_, _, index_at, _, _)) = tls_directory(base) else { return false };
+/// and gives every thread a block; whether it has TLS. Err when no index
+/// is free (the image must not run with the index its file holds).
+pub fn register(base: usize) -> Result<bool, u32> {
+    const STATUS_NO_MEMORY: u32 = 0xc000_0017;
+    let Some((_, _, index_at, _, _)) = tls_directory(base) else { return Ok(false) };
     let s = state();
-    if s.next >= MAX_TLS {
+    let Some(index) = s.owners.iter().position(|&o| o == 0) else {
         let what = b"ntdll.dll!TLS(too many images)";
         GalaRecordMissing(what.as_ptr(), what.len(), 2, MAX_TLS as u64);
-        return false;
-    }
-    let index = s.next;
-    s.next += 1;
+        return Err(STATUS_NO_MEMORY);
+    };
     s.owners[index] = base;
     // SAFETY: the image's _tls_index (writable data).
     unsafe { *(index_at as *mut u32) = index as u32 };
-    for &array in s.threads.iter().filter(|&&a| a != 0) {
+    for t in s.threads.iter().filter(|t| t.array != 0) {
         // SAFETY: a thread's array of MAX_TLS slots.
-        unsafe { *((array + PTR * index) as *mut usize) = new_block(base) };
+        unsafe { *((t.array + PTR * index) as *mut usize) = new_block(base) };
     }
-    true
+    Ok(true)
 }
 
-/// Forgets an unloaded image's TLS (its blocks are freed in every thread;
-/// the index is not reused).
+/// Forgets an unloaded image's TLS: its blocks are freed in every thread,
+/// and its index is free for another image.
 pub fn unregister(base: usize) {
     let s = state();
-    for index in 0..s.next {
+    for index in 0..MAX_TLS {
         if s.owners[index] != base {
             continue;
         }
         s.owners[index] = 0;
-        for &array in s.threads.iter().filter(|&&a| a != 0) {
+        for &Thread { array, .. } in s.threads.iter().filter(|t| t.array != 0) {
             let slot = (array + PTR * index) as *mut usize;
             // SAFETY: a thread's array; the block came from the heap.
             unsafe {
@@ -186,19 +260,13 @@ fn thread_exit() {
         return;
     }
     let s = state();
-    for index in 0..MAX_TLS {
-        let slot = (array + PTR * index) as *const usize;
-        // SAFETY: this thread's array; blocks came from the heap.
-        unsafe {
-            if *slot != 0 {
-                heap::RtlFreeHeap(process_heap(), 0, *slot as *mut u8);
-            }
+    if let Some(t) = s.threads.iter_mut().find(|t| t.array == array) {
+        if t.handle != 0 {
+            NtClose(t.handle);
         }
+        *t = Thread { array: 0, handle: 0 };
     }
-    if let Some(t) = s.threads.iter_mut().find(|t| **t == array) {
-        *t = 0;
-    }
-    heap::RtlFreeHeap(process_heap(), 0, array as *mut u8);
+    free_array(array);
     set_tls_array(0);
 }
 
@@ -269,5 +337,6 @@ pub extern "system" fn LdrDisableThreadCalloutsForDll(base: usize) -> u32 {
 /// (before its imports load).
 pub fn process_init(image: usize) {
     thread_init();
-    register(image);
+    // The first index: always free.
+    let _ = register(image);
 }

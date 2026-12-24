@@ -7582,6 +7582,19 @@ reads like a gap in the DLL and not a gap in the list.
   calls LdrShutdownThread (DLL_THREAD_DETACH in reverse, then the blocks
   are freed). DisableThreadLibraryCalls is
   LdrDisableThreadCalloutsForDll.
+  An unloaded image's index is free again once its blocks are freed in
+  every thread; there are as many indexes as the module table has
+  modules, and one for the executable, so they cannot run out first, and
+  should none be free the load fails with STATUS_NO_MEMORY and
+  `ntdll.dll!TLS(too many images)` rather than run the image with the
+  `_tls_index` its file holds (0, the executable's block). The loader
+  lists each thread's array with a handle to the thread (up to 1024 at
+  once, `ntdll.dll!TLS(too many threads)` beyond): a thread ended by
+  TerminateThread, which runs no DLL_THREAD_DETACH and frees nothing,
+  as documented, leaves its entry, and when the list is full the
+  entries whose thread handle is signaled are freed before a thread is
+  refused one (`tls_limits`: 100 loads of tlsdll.dll, 1100 terminated
+  threads).
 - **Also in ntdll**: the exception and APC dispatchers and vectored
   handlers ("Exceptions"), the account of the exceptions a program's own
   handlers took (`handled.rs`, OBSERVABILITY "Handled exceptions"), `RtlNtStatusToDosError`, C runtime helpers

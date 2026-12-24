@@ -2212,7 +2212,7 @@ fn load_module(name: &[u8], search: Search) -> Result<usize, u32> {
         }
         bind_imports(base, Some(slot))?;
         // Its TLS, then its TLS callbacks and DllMain (DLL_PROCESS_ATTACH).
-        if tls::register(base) {
+        if tls::register(base)? {
             tls::callbacks(base, tls::DLL_PROCESS_ATTACH);
         }
         with_modules(|m| m[slot].attached = true);

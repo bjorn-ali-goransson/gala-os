@@ -1002,6 +1002,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("tls_test", "ntdll.dll", "Windows/System32"),
     ("tls_test", "kernel32.dll", "Windows/System32"),
     ("tls_test", "tlsdll.dll", "gala"),
+    ("tls_limits", "ntdll.dll", "Windows/System32"),
+    ("tls_limits", "kernel32.dll", "Windows/System32"),
+    ("tls_limits", "tlsdll.dll", "gala"),
     ("dirchange_test", "ntdll.dll", "Windows/System32"),
     ("dirchange_test", "kernel32.dll", "Windows/System32"),
     ("afd_poll_test", "ntdll.dll", "Windows/System32"),
@@ -7733,6 +7736,7 @@ const ARM64_TWINS: &[&str] = &[
     "wait_test",
     "exception_test",
     "tls_test",
+    "tls_limits",
     "apc_test",
     "crash_dispatched",
     "crash_filtered",
@@ -10190,6 +10194,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=tls_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["tls_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Static TLS past its old limits: a DLL with TLS loaded and
+        // unloaded 100 times (ntdll reuses an unloaded image's index), and
+        // 1100 threads ended by TerminateThread, which leave their TLS
+        // entries behind (ntdll frees those of ended threads when its list
+        // is full). Apart from tls_test, whose x64 twins (each load is
+        // translated afresh) it would take minutes.
+        name: "tls_limits",
+        cmdline: "qemu_exit run=tls_test.exe args=limits",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["tls_test: limits ok", "exited with status 0x00000000"],
     },
     Scenario {
         // P1 (JDK): the thread pool and what else msvcp140 imports.
