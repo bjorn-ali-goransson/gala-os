@@ -106,9 +106,15 @@ pub enum Category {
     /// the device's XRUN and jack events, a failed request, a device
     /// reset; the stream and the process.
     Sound = 16777216,
+    /// gala's updater (GalaUpdate, nt::update_calls): each release
+    /// staged or refused, each handover asked for, each self-check's
+    /// commit of the rollback floor; the process, the step, its outcome
+    /// and the release.
+    Update = 33554432,
 }
 
-const NAMES: [(&str, u32); 25] = [
+const NAMES: [(&str, u32); 26] = [
+    ("update", Category::Update as u32),
     ("sound", Category::Sound as u32),
     ("kiosk", Category::Kiosk as u32),
     ("serial", Category::Serial as u32),

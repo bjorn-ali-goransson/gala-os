@@ -201,6 +201,7 @@ pub enum Id {
     Setup,
     Kiosk,
     KioskOff,
+    Update,
     Mcp,
 }
 
@@ -649,6 +650,28 @@ pub static COMMANDS: &[Command] = &[
         summary: "leave kiosk mode: the shell comes back, the program keeps running (an administrator only)",
         more: "Over SSH as an administrator, or from an elevated prompt; the program at the screen cannot. Kept: the next boot starts with the shell too.",
         ..cmd(Id::KioskOff, &["kiosk", "off"], C::Machine, E::Changes)
+    },
+    Command {
+        summary: "gala's own updates: the update feed checked and a newer release fetched (check, the default), handed over to and kept (apply; an administrator only), or what runs and is staged (status)",
+        more: "The feed's signed metadata (TUF) is checked from the trusted root the image ships, and every file of a newer release against it before it is kept (C:\\ProgramData\\gala\\update). apply hands the release's manifest and kernel to the kernel, which checks them with the release key built into it, then hands the machine over to the new kernel with the programs running; once the new kernel runs, the updater checks it and the disk's rollback floor is kept for it. Where this boot takes no handover the release stays staged. A refusal (a frozen feed, a rollback, a changed file, a key root does not list, a manifest of another key or below the rollback floor) is printed and nothing is staged.",
+        args: &[
+            opt(
+                "action",
+                Kind::Choice(&["check", "apply", "status"]),
+                "what to do (default: check)",
+            ),
+            shown(opt("feed", Kind::Value, "the feed's URL (else the image's)"), "<URL>"),
+            shown(
+                opt("store", Kind::Value, "where the updater keeps what it trusts and fetched"),
+                "<dir>",
+            ),
+            shown(
+                opt("root", Kind::Value, "the trusted root to start from (else the image's)"),
+                "<root.json>",
+            ),
+        ],
+        open_world: true,
+        ..cmd(Id::Update, &["system", "update"], C::Machine, E::Changes)
     },
     Command {
         summary: "a Model Context Protocol server on standard input and output: these commands as tools",

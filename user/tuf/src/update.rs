@@ -15,6 +15,7 @@
 //! caller's log (gala's event stream).
 
 use crate::{Client, Refusal, Release, Updated};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -109,6 +110,9 @@ pub struct Outcome {
     pub bytes: u64,
     /// The versions trusted now: root, timestamp, snapshot, targets.
     pub versions: [u64; 4],
+    /// The release's files as the signed targets list them (each kept in
+    /// the store by its SHA-256).
+    pub targets: BTreeMap<String, crate::Target>,
 }
 
 fn refused(file: &str, refusal: Refusal) -> Error {
@@ -235,5 +239,6 @@ pub fn update(
         files: targets.files.len(),
         bytes,
         versions,
+        targets: targets.files.clone(),
     })
 }

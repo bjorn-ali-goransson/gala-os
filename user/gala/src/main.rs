@@ -41,6 +41,7 @@ mod gaps;
 mod linux;
 mod pkg;
 mod setup;
+mod updater;
 mod wlan;
 
 use core::ffi::c_void;
@@ -1585,6 +1586,7 @@ fn run_args(a: &Args) -> u32 {
         Id::Setup => setup::run(a),
         Id::Kiosk => kiosk(a, &p),
         Id::KioskOff => kiosk_off(),
+        Id::Update => updater::run(a, &p),
         Id::Mcp => mcp(),
     }
 }

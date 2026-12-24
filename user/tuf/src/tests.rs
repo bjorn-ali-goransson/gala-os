@@ -51,7 +51,7 @@ struct Feed {
 /// A feed at `version` of every role, with one file, `boot/kernel`.
 fn feed(k: &Keys, version: u64) -> Feed {
     let blob = vec![version as u8; 1000];
-    let release = Release { number: version, floor: 1 };
+    let release = Release { number: version, floor: 1, key: None };
     let t = targets(version, NOW + 30 * DAY, release, &[("boot/kernel", Target::of(&blob))]);
     let targets = sign(&t, &[&k.targets]);
     let s = snapshot(version, NOW + 7 * DAY, &MetaFile::of(version, &targets));
@@ -79,7 +79,7 @@ fn a_feed_passes() {
     let c = updated(&f);
     c.check_target("boot/kernel", &f.blob).unwrap();
     let t = c.targets.as_ref().unwrap();
-    assert_eq!(t.release, Release { number: 1, floor: 1 });
+    assert_eq!(t.release, Release { number: 1, floor: 1, key: None });
     assert_eq!(
         c.target("boot/kernel").unwrap().blob_path(),
         format!("blobs/sha256/{}", hex(&sha256::digest(&f.blob)))
@@ -117,6 +117,33 @@ fn an_expired_timestamp_is_a_frozen_feed() {
 }
 
 #[test]
+fn the_release_key_id_is_read_back() {
+    let k = keys();
+    let mut c = updated(&feed(&k, 1));
+    let release = Release { number: 2, floor: 2, key: Some(0x0123_4567_89ab_cdef) };
+    let t = sign(&targets(2, NOW + DAY, release, &[]), &[&k.targets]);
+    let s = sign(&snapshot(2, NOW + DAY, &MetaFile::of(2, &t)), &[&k.snapshot]);
+    let ts = sign(&timestamp(2, NOW + DAY, &MetaFile::of(2, &s)), &[&k.timestamp]);
+    c.update_timestamp(&ts, Some(NOW)).unwrap();
+    c.update_snapshot(&s, Some(NOW)).unwrap();
+    c.update_targets(&t, Some(NOW)).unwrap();
+    assert_eq!(c.targets.as_ref().unwrap().release, release);
+    // One that is not 16 hex digits is refused, signed or not.
+    let mut v = targets(3, NOW + DAY, release, &[]);
+    if let Value::Object(m) = &mut v
+        && let Some(Value::Object(custom)) = m.get_mut("custom")
+    {
+        custom.insert("release_key".into(), Value::Str("xyz".into()));
+    }
+    let t = sign(&v, &[&k.targets]);
+    let s = sign(&snapshot(3, NOW + DAY, &MetaFile::of(3, &t)), &[&k.snapshot]);
+    let ts = sign(&timestamp(3, NOW + DAY, &MetaFile::of(3, &s)), &[&k.timestamp]);
+    c.update_timestamp(&ts, Some(NOW)).unwrap();
+    c.update_snapshot(&s, Some(NOW)).unwrap();
+    assert!(matches!(c.update_targets(&t, Some(NOW)), Err(Refusal::Format { .. })));
+}
+
+#[test]
 fn rollbacks_are_refused() {
     let k = keys();
     let mut c = updated(&feed(&k, 3));
@@ -126,7 +153,10 @@ fn rollbacks_are_refused() {
         Err(Refusal::Rollback { role: "timestamp", trusted: 3, offered: 2 })
     );
     // A newer timestamp and snapshot that list an older targets.
-    let t = sign(&targets(2, NOW + DAY, Release { number: 2, floor: 1 }, &[]), &[&k.targets]);
+    let t = sign(
+        &targets(2, NOW + DAY, Release { number: 2, floor: 1, key: None }, &[]),
+        &[&k.targets],
+    );
     let s = sign(&snapshot(4, NOW + DAY, &MetaFile::of(2, &t)), &[&k.snapshot]);
     let ts = sign(&timestamp(4, NOW + DAY, &MetaFile::of(4, &s)), &[&k.timestamp]);
     assert_eq!(c.update_timestamp(&ts, Some(NOW)), Ok(Updated::Newer));
@@ -358,7 +388,7 @@ mod flow {
         let lib = b"a library that stays".to_vec();
         let files = [("boot/kernel", Target::of(kernel)), ("boot/lib.dll", Target::of(&lib))];
         let t = sign(
-            &targets(v, NOW + 30 * DAY, Release { number: v, floor: 1 }, &files),
+            &targets(v, NOW + 30 * DAY, Release { number: v, floor: 1, key: None }, &files),
             &[&k.targets],
         );
         let s = sign(&snapshot(v, NOW + 7 * DAY, &MetaFile::of(v, &t)), &[&k.snapshot]);
@@ -396,7 +426,7 @@ mod flow {
         let o = r.unwrap();
         assert_eq!(
             (o.release, o.newer, o.fetched, o.files, o.versions),
-            (Release { number: 1, floor: 1 }, true, 2, 2, [1, 1, 1, 1])
+            (Release { number: 1, floor: 1, key: None }, true, 2, 2, [1, 1, 1, 1])
         );
         assert_eq!(d.blobs.len(), 2);
         assert!(d.meta.contains_key("timestamp") && d.meta.contains_key("targets"));
@@ -418,7 +448,7 @@ mod flow {
         let o = r.unwrap();
         assert_eq!(
             (o.release, o.newer, o.fetched, o.versions),
-            (Release { number: 2, floor: 1 }, true, 1, [1, 2, 2, 2])
+            (Release { number: 2, floor: 1, key: None }, true, 1, [1, 2, 2, 2])
         );
         assert!(b.fetched.contains(&Target::of(b"kernel 2").blob_path()));
         assert!(
