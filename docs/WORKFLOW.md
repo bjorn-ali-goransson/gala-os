@@ -1001,6 +1001,14 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   which answers with `HOST_PAGE`. Nothing is leased; its requests show
   as `xtask: serve-page: "GET / ..."` in the log. To serve something
   else, change `HOST_PAGE` (user/hostnet_test checks it byte for byte).
+  The updater's scenarios (`UPDATE_SCENARIOS`) are served a directory
+  instead (`XTASK_SERVE_FEED`, a file by its path, 404 for one not
+  there, each answer's status logged): their update feeds, which xtask
+  makes with the image (`feed::update_feeds` into
+  `target/update/<scenario>/feeds`, with the image's kernel as release
+  4; `target/update/update-root.json` is the root the image ships). A
+  feed for a new case goes in `update_feeds`, whose host test checks
+  that each refuses as it says.
 
 - A net scenario gets a virtio-net card on QEMU's user network with a
   host port forwarded to guest port 7 (TCP and UDP, the same port number
@@ -2534,6 +2542,14 @@ code `xtask/src/trust.rs`).
   needs another release or a file left out goes in
   `trust::SCENARIO_SIGNING` (or `EARLIER_SIGNING` for the earlier boots
   of a disk scenario).
+- **The release key**: with `GALA_RELEASE_KEY` set (64 hex digits, or
+  `release <seed>` as `cargo xtask feed release-keygen` prints it), every
+  kernel xtask builds trusts it and every manifest is signed with it in
+  place of the test key (the Release workflow sets it from the key
+  bucket; locally, `export GALA_RELEASE_KEY="$(cargo xtask feed
+  release-keygen)"` tries a release build). Unset, the test key: what
+  local and test builds use. Set but empty or malformed is an error,
+  whose message never shows the value.
 - **limine.conf** has `#<BLAKE2B>` after every path and its own hash
   enrolled in the Limine executables: editing it on a USB stick (the
   command line) makes Limine refuse to boot (`CHECKSUM MISMATCH FOR
@@ -2692,10 +2708,19 @@ website's build reads it ("The website").
 
 - `cargo xtask feed publish <files dir> <feed dir> [--release N]
   [--floor F]`: a release of every file under `<files dir>` (paths
-  relative to it). The first publish writes `1.root.json`; the release
-  number defaults to the last one plus 1, the floor to the last floor;
-  a release or floor below the last is refused. Blobs already in the
-  feed are kept (and must hash to their name).
+  relative to it). The first publish writes `1.root.json`. A tree with
+  a `boot/gala.manifest` is the release its manifest says: the manifest
+  must verify with the release key (`GALA_RELEASE_KEY`, else the test
+  key) and be signed by the same key as the previous release (targets'
+  `custom.release_key`), and `--release`/`--floor` must agree with it.
+  A tree without one: the release number defaults to the last one plus
+  1, the floor to the last floor. A release or floor below the last is
+  refused. Blobs already in the feed are kept (and must hash to their
+  name).
+- `cargo xtask feed release-keygen`: a new release key (the seed on
+  standard output, its id on standard error); `cargo xtask feed
+  release-key <feed dir>`: the release key id the feed's latest release
+  records, or `none`.
 - `cargo xtask feed refresh <feed dir>`: new snapshot and timestamp
   over the same targets (what a scheduled CI job runs, more often than
   the timestamp's 1-day expiry), and targets signed again (same
@@ -2715,12 +2740,16 @@ website's build reads it ("The website").
   what changed since, blobs first and `timestamp.json` last, refusing to
   overwrite a published version. `s3://` runs the `aws` CLI with its
   usual environment (`AWS_ENDPOINT_URL`, credentials).
-- `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]`:
+- `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]
+  [--feed <feed dir> --feed-url <URL>]`:
   the files of a release (kernel, system DLLs, Limine, sealed config,
   manifest; no test programs), what CI publishes (x86_64's). aarch64's
   holds the aarch64 kernel, the DLLs' ARM64 builds and
   `EFI/BOOT/BOOTAA64.EFI`; it is what an aarch64 image's
-  `C:\gala\release.tar` holds.
+  `C:\gala\release.tar` holds. With `--feed` (a pulled feed) it is the
+  feed's next release with that number as its floor, and ships the
+  feed's latest root and the URL for the updater
+  (`Windows/System32/gala/update-root.json`, `update-feed.txt`).
 - Keys: `GALA_FEED_KEYS` (one `<role> <64 hex>` line each for `root-1`,
   `root-2`, `root-3`, `targets`, `snapshot`, `timestamp`) when set;
   otherwise test keys made on first use in `target/trust/feed-root-{1,2,3}`,
@@ -2735,6 +2764,14 @@ website's build reads it ("The website").
   public URL. The job summary lists the release, files, new blobs and
   each role's expiry. A manual run: Actions, "Release", "Run workflow",
   choose publish (from main), refresh or renew-root.
+- **The release key in CI**: `feed-keys.sh publish` (after the pull)
+  also reads the object `release-key` from the key bucket into
+  `GALA_RELEASE_KEY` (masked); the first publish whose feed records no
+  release key makes it (`feed release-keygen`, the same conditional
+  put); a feed that records one and a missing object fails the job (the
+  key is lost: put back the copy). Keep a copy of `release-key` offline
+  with `feed-keys`. Whoever controls the Release workflow controls this
+  key too.
 - **Keys in CI** (`.github/feed-keys.sh`, a step before each job signs):
   they live in a second, private R2 bucket (`gala-os-signing-keys`, `KEYS_BUCKET` in release.yml) as the
   object `feed-keys`, a `GALA_FEED_KEYS` value; the step reads it, masks

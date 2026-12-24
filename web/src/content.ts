@@ -82,17 +82,17 @@ export const componentGroups: ComponentGroup[] = [
         name: "Signed system images",
         path: "kernel/src/trust",
         status: "works",
-        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The images offered for download are each signed with a key made for that build and numbered release 1, so the floor does not yet refuse an older one; a release signing key comes with the updater.",
+        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The releases on the update feed are signed with one release key, which their kernels trust, and numbered in order. The images offered for download are still each signed with a key made for that build and numbered release 1, so their floor does not yet refuse an older one.",
       },
       {
         name: "Over-the-air updates",
         status: "building",
-        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. The updater inside gala, which takes each release, checks it and hands it to the kernel handover so that a machine updates with no reboot and no visit, is being built.",
+        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Today it swaps the kernel alone and runs only where the boot allows a handover: the desktop is not carried across one yet, and nothing runs it by itself on a schedule.",
       },
       {
         name: "Secure Boot",
         status: "planned",
-        what: "The chain of trust started from the firmware's own keys, and a release signing key.",
+        what: "The chain of trust started from the firmware's own keys.",
       },
       {
         name: "In a web browser",

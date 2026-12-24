@@ -3993,6 +3993,7 @@ numbers and the version reported to programs depend on it.
 | 0x7f5a, 0x7f5b | GalaRequestHandover, GalaHandoverPause | "Kernel handover" |
 | 0x7f5c | GalaUnhandledException | OBSERVABILITY "Crash reports (programs)" |
 | 0x7f5d | GalaHandledException | OBSERVABILITY "Handled exceptions" |
+| 0x7f5e | GalaUpdate | "The updater" |
 | 0x7fa0-0x7fa5 | GalaUserObjectOpen, GalaUserObjectConnection, GalaUserObjectSet, GalaUserObjectClose, GalaUserObjectInformation, GalaUserObjectEnum | "Window stations and desktops" |
 | 0x7fd0-0x7fd5 | GalaScmOpen, GalaServiceOpen, GalaServiceCreate, GalaServiceQuery, GalaServiceEnum, GalaServiceControl | "The service control manager" |
 | 0x7fe0-0x7fe2 | GalaLxNode, GalaLxSpawn, GalaLxDistro | "The WSL facade" (records: `kernel/src/nt/wsl_calls.rs`) |
@@ -28760,6 +28761,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 37 | FIRMWARE | the ACPI RSDP's physical address (optional): the next kernel reads the MADT, MCFG, FADT and SPCR again (its CPUs, PCI, PSCI, clock tables; aarch64's console and GIC before `BootInfo`, `boot::note_handover`) |
 | 38 | LEASE | the card's DHCP lease and its client's renew, rebind and expiry deadlines (optional, written whenever the client holds a lease, programs or not): the next kernel's client goes on with it ("The stack", DHCP) |
 | 39 | BOOT_VOLUME | the partition the boot files came from (`boot::BootVolume`: GPT disk and partition GUIDs and index, or MBR, CD, network; optional, written whenever the kernel knows it): the next kernel serves an installed disk's boot table from it ("The boot volume") |
+| 40 | RELEASE | (physical address, length) of the signed manifest of the release the next kernel is (optional; kept pages, `KEPT`-style carved out of the map): written when the updater staged a release, or when this kernel itself came by an update; the next kernel verifies it with its own key, checks that its own image is listed, and runs as that release ("The updater") |
 
 #### Memory
 
@@ -29232,7 +29234,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 39 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 40 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is
@@ -29408,13 +29410,19 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
      disk's floor is release 2 (was 0), highest release seen 2`); never
      lowered. A release normally names itself as floor; one that names a
      lower floor allows going back to it.
+   - A release that came by an update ("The updater") is committed by
+     the updater after its self-check: the highest release seen goes to
+     its number, the floor to the lower of its floor and the boot
+     files' release (`trust::update::committed_floor`): the boot volume
+     still holds the release the machine booted, which the next cold
+     boot runs, and a floor above it would refuse that boot.
    - Limits: a disk wiped or rewritten offline loses the floor (no TPM
      NV index yet; a TPM index the kernel can only increase is the
      design); a kernel from before R8 rewrites the superblock without
-     the block when it compacts; the floor is raised at the end of the
-     boot's work, not yet after a self-check. Without a TPM, someone who
-     can write the disk offline can lower it; the disk then needs its
-     own protection (full-disk encryption, not planned).
+     the block when it compacts; a cold boot's floor is raised at the
+     end of the boot's work, without a self-check. Without a TPM,
+     someone who can write the disk offline can lower it; the disk then
+     needs its own protection (full-disk encryption, not planned).
 7. **Keys**:
    - Built: the kernel trusts one public key, built in from the
      `GALA_TRUST_KEY` environment variable (64 hex digits) at compile
@@ -29425,6 +29433,40 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
      kernel with it. The key id is the first 8 bytes of SHA-256 of the
      public key; a manifest of another key is refused by id first
      (`signed by key X, this kernel trusts Y`).
+   - The **release key**: the published releases' manifests are signed
+     with one persistent Ed25519 key, `GALA_RELEASE_KEY` (the 32-byte
+     seed as 64 hex digits, or `release <seed>` as `cargo xtask feed
+     release-keygen` writes it), and their kernels are built to trust it
+     (`trust::release_key`: when the variable is set, `kernel_env`'s
+     `GALA_TRUST_KEY` and `seal`'s signature both use it, never the test
+     key; set but empty or malformed is an error that never shows the
+     value). Without it, the test key, so local and test builds work as
+     before. CI keeps it beside the feed keys in the private R2 bucket
+     (the object `release-key`, `.github/feed-keys.sh`): the first
+     publish whose feed records no release key makes it there
+     (put-object `--if-none-match`), every later publish reads it, and a
+     feed whose latest release records one refuses to go on without
+     that very key (a new one would be refused by every kernel released
+     so far). **Whoever controls CI controls this key**, as the feed
+     keys (ROADMAP R8).
+   - Why a key of its own rather than the TUF targets key or the
+     targets list itself: the manifest is what the kernel checks at
+     every boot and handover, with no JSON parser and no feed in reach,
+     and its signature covers what the feed does not (the page lists,
+     the files' paths as the kernel serves them); a separate key keeps
+     the two formats' signatures apart (no signature of one is ever a
+     valid signature of the other) and lets the feed's keys rotate
+     (`renew-root`, a later rotation) without a kernel that trusts a
+     new key. The feed records the release key's id in targets
+     (`custom.release_key`), and `feed publish` takes a tree's release
+     number and floor from its verified manifest, so targets and
+     manifest never disagree.
+   - Release numbers: `release-tree --feed` numbers a tree as the
+     feed's latest release + 1, with that number as its floor (a machine
+     that has run it refuses every older release). The releases the feed
+     published before the release key (1 to 120) were signed by each CI
+     runner's throwaway test key and all said release 1; the first
+     release of the release key is the feed's next.
    - An *unsigned build* (no `GALA_TRUST_KEY`: plain `cargo build`, CI's
      clippy lines, `XTASK_UNSIGNED=1`) logs so, checks nothing, takes any
      image and never raises the floor.
@@ -29455,7 +29497,7 @@ format (The Update Framework, specification 1.0) that any bucket, CDN or
 mirror serves without being trusted. The metadata code is `user/tuf`
 (safe, `no_std` with `alloc`, host-tested): xtask writes and checks
 feeds with it (`xtask/src/feed.rs`, `cargo xtask feed`), and gala's
-update client will check them with the same `Client`.
+updater checks them with the same `Client` ("The updater").
 
 - **Layout** (consistent snapshots: every version of a role is its own
   file, so a mirror caught mid-upload never mixes two):
@@ -29466,9 +29508,9 @@ update client will check them with the same `Client`.
   published.
 - **Roles and keys** (Ed25519, key id = SHA-256 of the key object's
   canonical JSON): root (3 keys, threshold 2; root N+1 must
-  carry a threshold of root N's root keys and of its own), targets (the
-  release key: each file's length and SHA-256, the release number and
-  rollback floor in `custom`), snapshot (the targets metadata's version,
+  carry a threshold of root N's root keys and of its own), targets (each
+  file's length and SHA-256; the release number, rollback floor and the
+  release key's id, `release_key`, in `custom`), snapshot (the targets metadata's version,
   length and hash), timestamp (the snapshot's). Expiry: root 90 days,
   targets 30, snapshot 7, timestamp 1; `feed refresh` re-signs snapshot
   and timestamp on a schedule (online keys), so a client can tell a
@@ -29547,8 +29589,17 @@ update client will check them with the same `Client`.
   (steps 2-5 of "Chain of trust" cover exactly these files) and the
   system `cargo xtask iso` ships, minus what only tests use; the
   32-bit DLLs (SysWOW64) are not in it yet, as they are in no full
-  image. The manifest is signed with the building machine's test key
-  and says release 1 (ROADMAP R8 step 4's next items).
+  image. `--feed <dir> --feed-url <URL>` (the Release workflow) makes
+  it the feed's next release (`next_release`: the latest + 1, floor the
+  same), its manifest signed with the release key, and ships the
+  updater's configuration: the feed's latest root as
+  `Windows/System32/gala/update-root.json` and the URL as
+  `update-feed.txt`. Without it, release 1 with the building machine's
+  key and no updater configuration. `feed publish` of a tree with a
+  manifest verifies it with the release key, refuses another key than
+  the previous release's (`custom.release_key`) and `--release` or
+  `--floor` that disagree with it, and numbers the release as the
+  manifest does.
 - **Publishing** (`.github/workflows/release.yml`, jobs in the
   environment `release`, one run at a time: `concurrency: feed`). Each
   job starts from an empty directory: `feed pull <public URL>` fetches
@@ -29590,6 +29641,100 @@ update client will check them with the same `Client`.
   command (renew-root keeps the keys); no delegations, no staged
   rollout field yet; files are hashed whole in memory; the bucket's
   old versions and blobs are never deleted.
+
+### The updater
+
+`gala system update [check|apply|status] [--feed <URL>] [--store <dir>]
+[--root <root.json>]` (ROADMAP R8 and R9): the machine's half of the
+update feed. Its checks and store are `gala::update` (host-tested);
+the program (`user/gala/src/updater.rs`) gives them winhttp for the feed
+(`fetch`), kernel32 for C: (galapkg's host) and the kernel's half,
+GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
+`update_refused_expired`, `_keys`, `_tampered`, `_rollback`,
+`_otherkey`, `_floor`, `update_staged` and `update_handover`
+(user/update_test, against feeds xtask makes with the `feed publish`
+machinery and serves from the host: `feed::update_feeds`,
+`XTASK_SERVE_FEED`).
+
+- **What it trusts**: the root the image ships
+  (`C:\Windows\System32\gala\update-root.json`, the feed's latest root
+  when the release was built), then whatever the store holds
+  (`C:\ProgramData\gala\update`: `root.json`, `timestamp.json`,
+  `snapshot.json`, `targets.json`, the newest of each it took, TUF's
+  rollback floor; `blobs\<SHA-256>`, the release's files). The feed's
+  URL is `update-feed.txt` beside the root, or `--feed`.
+- **check**: `tuf::update::update` over the feed and the store (every
+  rule in "The update feed": signatures, expiry, rollback, lengths and
+  hashes); a newer release's files are fetched, each checked before it
+  is kept. Nothing reaches the kernel.
+- **apply** (an administrator: GalaUpdate's stage, apply and commit are
+  refused, STATUS_PRIVILEGE_NOT_HELD, to anyone else): a check, then
+  `boot/gala.manifest` and `boot/kernel` of the newer release (read
+  back from the store and checked against the targets again) given to
+  the kernel. **The kernel's checks** (`trust::stage`,
+  `trust::update::check`, host-tested): the manifest verifies with the
+  key built into the kernel (the release key); its release is at or
+  above the rollback floor (the running release's and the disk's,
+  whichever is higher) and above the running release; it lists
+  `/boot/kernel` with the given kernel's size and SHA-256. The kernel
+  copies both into pages it keeps (and checks the copies again), and
+  `version::trusted` takes the staged kernel through the staged
+  manifest (`manifest: ... (staged by the updater)`). Then the handover
+  is asked for (UPDATE_APPLY): `handover::go` hands over to the staged
+  kernel (`next_image`: the staged kernel first), writing the manifest
+  as the RELEASE record section and carving both out of the next
+  kernel's memory map; the updater, carried across, waits for the
+  kernel generation to change.
+- **The next kernel** verifies the RELEASE manifest with its own key,
+  checks that its own image is listed in it, and runs as that release
+  (`manifest: release 4 verified (handed over to by an update; ...):
+  this kernel is its /boot/kernel; the boot files are release 3's`);
+  one that does not verify is logged and the kernel runs as the boot
+  files' release.
+- **Self-check and commit**: the updater checks that the kernel that
+  runs is the staged release, come by the update, and that the feed
+  still checks out and names it (fetched again from the new kernel,
+  its network carried); then UPDATE_COMMIT raises the disk's highest
+  release seen to it and the floor to `committed_floor` (Chain of
+  trust, step 6). Nothing is committed before the self-check; a run of
+  `apply` that finds a release that came by an update and was never
+  committed commits it.
+- **What is swapped and what is not**: the kernel, and the release
+  number the machine runs as. Not swapped: the system DLLs, programs and
+  every other file of the release (the boot files on C: stay the boot
+  release's: R9 "Next" 7, the user-mode half), and the boot volume:
+  the next cold boot runs the installed release again (its floor is
+  why the committed floor stays at or below the boot release). Where
+  the boot takes no handover requests (no `handover=`; R9 "Next" 2:
+  the desktop is not carried yet), apply stops after staging (`update:
+  release 4 stays staged: this boot takes no handover requests`, exit
+  3), and nothing else changes.
+- **Refusals**: each is printed with its reason (`gala: update
+  refused: timestamp.json: refused: timestamp: expired at ... : nothing
+  is staged`), said to the kernel (UPDATE_REPORT: an `update: pid N:
+  refused: ...` warning and an `update` event), and leaves nothing
+  staged and nothing changed: the kernel's status (release, floor,
+  staged, disk floor) is the same, and the store holds only what
+  checked out (no file of refused metadata; not a changed blob). The
+  kernel's own refusals log `update: the release pid N gave is
+  refused: <why>; nothing is staged` with STATUS_INVALID_SIGNATURE
+  (another key, damage), STATUS_REVISION_MISMATCH (below the floor, not
+  newer), STATUS_INVALID_IMAGE_HASH (a kernel not the manifest's).
+- **Exit codes**: 0 done or nothing newer, 1 usage, 3 staged but this
+  boot takes no handover, 4 refused or failed, 6 needs an
+  administrator.
+- **GalaUpdate(op, a, b, c, d)**: UPDATE_STATUS (eleven u64: running
+  release, floor, key id, boot release, staged release and floor, disk
+  floor and highest, kernel generation, flags SIGNED, BY_UPDATE,
+  HANDOVER_OFFERED, staged kernel size), UPDATE_STAGE (manifest and
+  kernel buffers, at most 1 and 64 MiB), UPDATE_APPLY, UPDATE_COMMIT,
+  UPDATE_REPORT (a line of the updater's for the log, at most 512
+  bytes).
+- **Limits**: nothing runs it periodically yet (the plan: a service
+  running `gala system update apply` as SYSTEM every 6 hours, once the
+  handover carries a running desktop); only the kernel is swapped; one
+  release staged per boot; the staged kernel and manifest stay in
+  memory until the handover.
 
 ## Known limits
 
