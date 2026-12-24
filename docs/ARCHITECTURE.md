@@ -7584,7 +7584,11 @@ reads like a gap in the DLL and not a gap in the list.
   load order; Windows does this in LdrInitializeThunk) and ExitThread
   calls LdrShutdownThread (DLL_THREAD_DETACH in reverse, then the blocks
   are freed). DisableThreadLibraryCalls is
-  LdrDisableThreadCalloutsForDll.
+  LdrDisableThreadCalloutsForDll. The last FreeLibrary of a DLL calls
+  its DllMain, then its TLS callbacks, with DLL_PROCESS_DETACH while it
+  is still in the module table and PEB.Ldr (GetModuleHandle and
+  GetModuleFileName of itself work there, as on Windows), and only then
+  unlinks it (`tls_test`).
   An unloaded image's index is free again once its blocks are freed in
   every thread; there are as many indexes as the module table has
   modules, and one for the executable, so they cannot run out first, and

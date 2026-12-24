@@ -9,7 +9,7 @@
 #![no_std]
 #![allow(non_upper_case_globals)]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// The template: TLS_START, the values, then TLS_END marks its end.
 #[used]
@@ -64,10 +64,56 @@ pub static _tls_used: TlsDirectory = TlsDirectory {
 static CALLBACK_SEEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 static DLLMAIN_SEEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
+/// Where to report the DLL_PROCESS_DETACH notifications, which come when
+/// nothing can ask `tls_seen` any more (`tls_report`; 0: nowhere).
+static REPORT: AtomicUsize = AtomicUsize::new(0);
+
 extern "system" fn tls_callback(_module: usize, reason: u32, _reserved: usize) {
     if let Some(c) = CALLBACK_SEEN.get(reason as usize) {
         c.fetch_add(1, Ordering::SeqCst);
     }
+    let report = REPORT.load(Ordering::SeqCst);
+    if reason == 0 && report != 0 {
+        // SAFETY: the caller's two u32s (`tls_report`).
+        unsafe { *(report as *mut u32) += 1 };
+    }
+}
+
+/// Has the DLL_PROCESS_DETACH notifications reported at `report` (two
+/// u32s): the first counts the TLS callback's, the second is DllMain's
+/// view of PEB.Ldr then (1: this DLL still listed, 2: not).
+#[unsafe(no_mangle)]
+pub extern "C" fn tls_report(report: *mut u32) {
+    REPORT.store(report as usize, Ordering::SeqCst);
+}
+
+/// Whether the module at `base` is in PEB.Ldr's load-order list
+/// (PEB+0x18 Ldr, +0x10 InLoadOrderModuleList; an entry's DllBase at
+/// +0x30: the documented x64 layouts).
+fn listed(base: usize) -> bool {
+    let peb: usize;
+    // SAFETY: gs:[0x60] is TEB.ProcessEnvironmentBlock.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("mov {}, gs:[0x60]", out(reg) peb, options(nostack, readonly))
+    };
+    // SAFETY: the same field through x18, which holds the TEB on ARM64.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("ldr {}, [x18, #0x60]", out(reg) peb, options(nostack, readonly))
+    };
+    // SAFETY: the loader's lists, walked under the loader lock (DllMain).
+    unsafe {
+        let head = *((peb + 0x18) as *const usize) + 0x10;
+        let mut link = *(head as *const usize);
+        while link != head && link != 0 {
+            if *((link + 0x30) as *const usize) == base {
+                return true;
+            }
+            link = *(link as *const usize);
+        }
+    }
+    false
 }
 
 /// This thread's copy of 8-byte slot `i` of the TLS block: 0 is
@@ -121,9 +167,14 @@ pub extern "C" fn tls_seen(dllmain: u32, reason: u32) -> u32 {
 
 /// DllMain: counts each notification.
 #[unsafe(no_mangle)]
-pub extern "system" fn mainCRTStartup(_instance: usize, reason: u32, _reserved: usize) -> i32 {
+pub extern "system" fn mainCRTStartup(instance: usize, reason: u32, _reserved: usize) -> i32 {
     if let Some(c) = DLLMAIN_SEEN.get(reason as usize) {
         c.fetch_add(1, Ordering::SeqCst);
+    }
+    let report = REPORT.load(Ordering::SeqCst);
+    if reason == 0 && report != 0 {
+        // SAFETY: the caller's two u32s (`tls_report`).
+        unsafe { *((report + 4) as *mut u32) = if listed(instance) { 1 } else { 2 } };
     }
     1
 }

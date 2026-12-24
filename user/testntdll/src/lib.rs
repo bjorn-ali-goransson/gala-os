@@ -2269,13 +2269,17 @@ fn unload_module(slot: usize) {
     let Some(module) = module else { return };
     // Recorded while its slot still has its path and its image is mapped.
     record_unload(slot);
+    // DLL_PROCESS_DETACH to its DllMain, then its TLS callbacks (the
+    // reverse of the attach), while it is still listed, as on Windows:
+    // GetModuleHandle and GetModuleFileName of itself work in there.
+    if module.attached {
+        if let Some(entry) = entry_point(module.base) {
+            entry(module.base, 0, 0);
+        }
+        tls::callbacks(module.base, tls::DLL_PROCESS_DETACH);
+    }
     with_modules(|m| m[slot] = FREE);
     ldr_unlink(slot);
-    if module.attached
-        && let Some(entry) = entry_point(module.base)
-    {
-        entry(module.base, 0, 0); // DLL_PROCESS_DETACH
-    }
     tls::unregister(module.base);
     NtUnmapViewOfSection(-1, module.base);
     for &dependency in module.dependencies[..module.dependency_count].iter().rev() {

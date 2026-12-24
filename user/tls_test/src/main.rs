@@ -14,6 +14,8 @@
 //!   existed before the load still gets its own initialized block (no
 //!   DLL_THREAD_ATTACH for it, but DLL_THREAD_DETACH when it exits);
 //!   threads started after the load get blocks and DLL_THREAD_ATTACH.
+//!   Unloaded, its TLS callback sees DLL_PROCESS_DETACH, and its DllMain
+//!   sees it while the DLL is still in PEB.Ldr's load-order list.
 //!
 //! - With the argument `limits` (scenario `tls_limits`, alone for the
 //!   time it takes), only this: the DLL loaded and unloaded 100 times has
@@ -399,9 +401,20 @@ fn run() -> Result<(), u32> {
         let mut h2 = core::ptr::null_mut();
         c.ok(GetModuleHandleExA(4 | 2, get_dll as usize as *const u8, &mut h2) != 0, 0)?;
         c.eq(h2 as u64, dll as u64)?;
-        // The last reference: LoadLibrary's.
+        // The last reference: LoadLibrary's. Its DLL_PROCESS_DETACH
+        // goes to the TLS callback too (the PE format's four reasons are
+        // a TLS callback's as well as DllMain's), and DllMain gets it
+        // while the DLL is still in PEB.Ldr's list.
+        let report = GetProcAddress(dll, c"tls_report".as_ptr().cast());
+        c.ok(!report.is_null(), 0)?;
+        let report = core::mem::transmute::<*mut c_void, extern "C" fn(*mut u32)>(report);
+        let mut detach = [0u32; 2];
+        report(detach.as_mut_ptr());
         c.ok(FreeLibrary(dll) != 0, 0)?;
         c.ok(GetModuleHandleA(name).is_null(), 0)?;
+        let detach = core::ptr::read_volatile(&detach);
+        c.eq(detach[0].into(), 1)?;
+        c.eq(detach[1].into(), 1)?;
     }
     Ok(())
 }
