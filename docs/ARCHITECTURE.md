@@ -5891,7 +5891,11 @@ share it (LX seam 4; the Linux side is `lx::file`, "The lx module"):
   (FILE_DEVICE_NULL); kernel32 maps the DOS name `NUL` to `\??\NUL`.
 - **Win32 paths** (kernel32's `full_path`, under every file function and
   GetFullPathNameW): relative paths join the current directory, a
-  leading separator takes the current drive, `.`/`..` are resolved. An
+  leading separator takes the current drive, a drive-relative `X:rel`
+  joins the current directory when it is on drive X (so `X:` alone is
+  the current directory, and msvcrt's `_chdrive` of the current drive
+  moves nothing) and otherwise the `=X:` environment variable's
+  directory or X's root, `.`/`..` are resolved. An
   empty path names nothing: ERROR_PATH_NOT_FOUND, never the current
   directory (`kernel32_file_test`; ledger `kernel32.dll!empty path`).
   Invariant: no path function turns "" into a real path. A program that

@@ -7,7 +7,8 @@
 //! without a dot too), GetFileInformationByHandleEx's directory
 //! classes, GetVolumeInformationByHandleW, GetFinalPathNameByHandleW,
 //! GetFileTime/SetFileTime (each time its own, the access time too),
-//! GetFullPathNameW, GetShortPathNameW,
+//! GetFullPathNameW (a drive-relative `C:x` on the current drive is
+//! relative to the current directory, and `C:` is it), GetShortPathNameW,
 //! GetCompressedFileSizeW, DeleteFileW, QueryDosDeviceW (C: and NUL),
 //! WriteFileGather/ReadFileScatter (page segments, overlapped),
 //! WriteFileEx/ReadFileEx (the completion routine runs in the next
@@ -868,6 +869,21 @@ fn run() -> Result<(), u32> {
         let mut now = [0u16; 300];
         let nn = GetCurrentDirectoryW(300, now.as_mut_ptr()) as usize;
         let dir_len = dir.buf.iter().position(|&ch| ch == 0).unwrap_or(0);
+        c.ok(nn == dir_len && now[..nn] == dir.buf[..nn], nn as u64)?;
+        // A drive-relative path on the current directory's drive
+        // (`C:x.txt`) is relative to the current directory, not to the
+        // root (GetFullPathNameW's documentation); `C:` alone is the
+        // current directory, so SetCurrentDirectoryW("C:") (msvcrt's
+        // _chdrive of the current drive) leaves it where it is.
+        let drive = [dir.buf[0], u16::from(b':')];
+        let rel = Path::new(&drive, b"x.txt");
+        let mut full = [0u16; 300];
+        let n = GetFullPathNameW(rel.ptr(), 300, full.as_mut_ptr(), core::ptr::null_mut()) as usize;
+        let expect = Path::new(&dir.buf[..dir_len], b"\\x.txt");
+        c.ok(n == dir_len + 6 && full[..n] == expect.buf[..n], n as u64)?;
+        let bare = Path::new(&drive, b"");
+        c.ok(SetCurrentDirectoryW(bare.ptr()) != 0, GetLastError().into())?;
+        let nn = GetCurrentDirectoryW(300, now.as_mut_ptr()) as usize;
         c.ok(nn == dir_len && now[..nn] == dir.buf[..nn], nn as u64)?;
         c.ok(SetCurrentDirectoryW(before.as_ptr()) != 0, GetLastError().into())?;
 
