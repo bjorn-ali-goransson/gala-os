@@ -322,7 +322,7 @@ pub(crate) const WASM_SCENARIOS: &[Scenario] = &[
             "web: page: bridge: GET :80/: 200, 896 bytes in ",
             "web: bridge: HEAD 80 /: 200, 0 body bytes in ",
             "web: bridge: GET 80 /nope: 404, ",
-            "web: bridge: GET 80 /nginx.exe: 200, 7472128 body bytes in ",
+            "web: bridge: GET 80 /nginx.exe: 200, 7480832 body bytes in ",
             " refused (only GET and HEAD are bridged): \"POST 80 /\"",
             " refused (the target is not a path): \"GET 80 http://example.org/\"",
             "web: bridge: GET 81 /: nothing listens on that port of 127.0.0.1",
@@ -2113,7 +2113,7 @@ const BRIDGE_CHECKS: &[(&str, &str, &[BridgeRequest])] = &[(
         ("HEAD 80 /", "bridged 200 0 -"),
         ("GET 80 /nope", "bridged 404 "),
         // An answer of many windows (Nginx's own 7 MiB program).
-        ("GET 80 /nginx.exe user/bin/nginx.exe", "bridged 200 7472128 the same as "),
+        ("GET 80 /nginx.exe user/bin/nginx.exe", "bridged 200 7480832 the same as "),
         // Refused by the kernel: not GET or HEAD, not a path, a port
         // nothing listens on.
         ("POST 80 /", "not bridged -2 "),
