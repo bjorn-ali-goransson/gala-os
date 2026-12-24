@@ -235,7 +235,10 @@ fn run() -> Result<(), u32> {
     c.st(delay(-100 * MS), ok)?;
     c.st((api.cancel)(t, &mut current), ok)?;
     c.eq(current.into(), 1)?;
-    c.st(delay_alertable(0), ok)?;
+    // A short alertable delay, not a zero one: with nothing to deliver a
+    // zero delay's status says whether another thread ran
+    // (STATUS_NO_YIELD_PERFORMED when none did, measured on Windows).
+    c.st(delay_alertable(-MS), ok)?;
     c.eq(APC_CALLS.load(Ordering::SeqCst), 0)?;
     c.st(wait(t, Some(0)), ok)?;
 
@@ -245,7 +248,7 @@ fn run() -> Result<(), u32> {
     let later = -100 * SECOND;
     c.st((api.set)(t, &later, 0, 0, 0, 0, &mut previous), ok)?;
     c.eq(previous.into(), 1)?;
-    c.st(delay_alertable(0), ok)?;
+    c.st(delay_alertable(-MS), ok)?;
     c.eq(APC_CALLS.load(Ordering::SeqCst), 0)?;
     c.st((api.cancel)(t, &mut current), ok)?;
 

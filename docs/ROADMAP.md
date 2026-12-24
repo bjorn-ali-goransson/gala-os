@@ -10892,6 +10892,12 @@ Each entry: what, why it matters, the structural fix, the owning item.
   choice and the fallback goes. Item PK.
 
 ### Defects known, not yet fixed
+- **A zero NtDelayExecution never says it did not yield** (open): on
+  Windows a zero delay (or NtYieldExecution) with no other thread ready
+  returns STATUS_NO_YIELD_PERFORMED (measured: `timer_test` on the
+  `windows` job); gala's returns STATUS_SUCCESS whatever ran
+  (`wait::delay`'s poll, `nt_yield_execution`). Fix: have the
+  scheduler's yield say whether it switched, and return that status.
 - **Node's memory grows with thread starts under one Worker per thread**
   (open, web platform): with `workers=thread` nearly every thread start
   makes a new Worker (1604 for `threadchurn_test`'s 1600 threads), and
