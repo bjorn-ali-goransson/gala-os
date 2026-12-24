@@ -92,6 +92,13 @@ pub struct Geometry {
     pub clusters: u32,
     /// The root directory's first cluster.
     pub root: u32,
+    /// The reserved sectors before the first FAT, the FATs there are,
+    /// the one in use alone when mirroring is off (BPB_ExtFlags), and
+    /// FSInfo's sector (a writer's: `fs::fatwrite`).
+    pub reserved: u32,
+    pub fats: u32,
+    pub active: Option<u32>,
+    pub fsinfo: u16,
 }
 
 /// A file or directory: its first cluster, its size (0 for a directory)
@@ -132,12 +139,12 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 }
 
 /// The checksum of an 8.3 name that its long-name entries carry.
-fn checksum(short: &[u8]) -> u8 {
+pub(super) fn checksum(short: &[u8]) -> u8 {
     short.iter().fold(0u8, |s, &b| ((s & 1) << 7).wrapping_add(s >> 1).wrapping_add(b))
 }
 
 /// The long name being collected from the entries before a short entry.
-struct Long {
+pub(super) struct Long {
     units: [u16; LONG_MAX + 13],
     len: usize,
     /// The ordinal the next entry must have (0: none being collected).
@@ -146,11 +153,16 @@ struct Long {
 }
 
 impl Long {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Long { units: [0; LONG_MAX + 13], len: 0, expect: 0, sum: 0 }
     }
 
-    fn take(&mut self, e: &[u8]) {
+    /// Forgets the name being collected (an entry that ends it).
+    pub(super) fn reset(&mut self) {
+        self.expect = 0;
+    }
+
+    pub(super) fn take(&mut self, e: &[u8]) {
         let ord = e[0] & 0x3f;
         if e[0] & 0x40 != 0 {
             if ord == 0 || ord as usize * 13 > LONG_MAX + 13 {
@@ -171,7 +183,7 @@ impl Long {
     }
 
     /// The long name that belongs to the short entry `short`, if any.
-    fn name(&self, short: &[u8]) -> Option<&[u16]> {
+    pub(super) fn name(&self, short: &[u8]) -> Option<&[u16]> {
         if self.expect != 1 || checksum(short) != self.sum {
             return None;
         }
@@ -255,7 +267,7 @@ impl Index {
 
 /// The 11-byte short name as "BASE.EXT" (the first byte 0x05 stands for
 /// 0xE5), as UTF-16 units (OEM bytes above 0x7F kept as their values).
-fn short_units(short: &[u8]) -> impl Iterator<Item = u16> + '_ {
+pub(super) fn short_units(short: &[u8]) -> impl Iterator<Item = u16> + '_ {
     let base = short[..8].iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
     let ext = short[8..11].iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
     let first =
@@ -324,6 +336,10 @@ impl<E, R: FnMut(u64, &mut [u8]) -> Result<(), E>> Fat32<R> {
             data_start,
             clusters,
             root,
+            reserved: reserved as u32,
+            fats: fats as u32,
+            active: (flags & 0x80 != 0).then_some(active as u32),
+            fsinfo: u16_at(&b, 48),
         };
         Ok(Fat32 { read, g, fat: None, dirs: Vec::new() })
     }
