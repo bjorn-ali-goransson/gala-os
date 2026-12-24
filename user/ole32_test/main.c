@@ -117,12 +117,12 @@
  *   zero and separate from the COM count in both directions;
  *   OleSetClipboard is refused with CO_E_NOTINITIALIZED until that
  *   count stands, and the first OleInitialize answers S_OK however many
- *   CoInitializeEx are already held. The other three clipboard calls
- *   never gate at all, and OleIsCurrentClipboard is S_FALSE in every
- *   OLE state, a NULL argument included -- Word's WWLIB delay-loads it.
- *   All of it is asked with an apartment standing: on a thread with none
- *   Windows faults inside ole32. The section itself says the rest; none
- *   of it opens the clipboard.
+ *   CoInitializeEx are already held. With OLE up, OleIsCurrentClipboard
+ *   is S_FALSE, a NULL argument included -- Word's WWLIB delay-loads it
+ *   -- and OleGetClipboard(NULL) E_INVALIDARG. They are asked only with
+ *   OLE up: in an apartment without OleInitialize one of them faults
+ *   inside Windows' ole32. The section itself says the rest; none of it
+ *   opens the clipboard.
  *
  * - A server process's lifetime (Delphi's ComServer looks these up; Inno
  *   Setup): CoAddRefServerProcess returns the new count (1, 2),
@@ -1366,26 +1366,27 @@ static void ole_init_count(void) {
    publishes, what OleFlushClipboard renders -- wait on a measurement
    from a desktop. */
 static void not_the_clipboard(void) {
+    STEP("clipboard: OleIsCurrentClipboard(NULL)");
     CHECK(OleIsCurrentClipboard(NULL) == S_FALSE);
+    STEP("clipboard: OleIsCurrentClipboard(1)");
     CHECK(OleIsCurrentClipboard((IDataObject *)(UINT_PTR)1) == S_FALSE);
+    STEP("clipboard: OleIsCurrentClipboard(0xdeadbeef)");
     CHECK(OleIsCurrentClipboard((IDataObject *)(UINT_PTR)0xdeadbeef) == S_FALSE);
+    STEP("clipboard: OleGetClipboard(NULL)");
     CHECK(OleGetClipboard(NULL) == E_INVALIDARG);
 }
 
-/* The same answer in an apartment without OLE, with OLE up and after it
-   has gone again; the apartment is taken down after, which leaves the
-   thread as it was. */
+/* The same answer with OLE up in an apartment of this thread. The
+   clipboard functions are OLE's: on Windows they need OleInitialize, and
+   one of them faults reading address 0 in an apartment without it
+   (measured on CI's Windows, build 26100), so no state without OLE is
+   checked; the apartment is taken down after, which leaves the thread as
+   it was. */
 static void clipboard_owner(void) {
-    STEP("clipboard: an apartment without OLE");
-    CHECK(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_OK);
-    not_the_clipboard();
     STEP("clipboard: OLE up");
     CHECK(OleInitialize(NULL) == S_OK);
     not_the_clipboard();
-    STEP("clipboard: OLE gone, the apartment standing");
     OleUninitialize();
-    not_the_clipboard();
-    CoUninitialize();
 }
 
 int main(void) {
@@ -1417,8 +1418,6 @@ int main(void) {
     clipboard_owner();
     STEP("CoInitializeEx: the MTA");
     CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
-    STEP("clipboard: the MTA");
-    not_the_clipboard();
     PROPVARIANT pv;
 
     STEP("PropVariantClear");
@@ -1825,8 +1824,6 @@ int main(void) {
     STEP("OleInitialize's count");
     ole_init_count();
 
-    STEP("clipboard: the apartment ole_init_count left");
-    not_the_clipboard();
     CoUninitialize();
     STEP("CoAddRefServerProcess, CoReleaseServerProcess");
     CHECK(CoAddRefServerProcess() == 1 && CoAddRefServerProcess() == 2);

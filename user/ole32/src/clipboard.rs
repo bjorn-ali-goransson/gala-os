@@ -8,13 +8,13 @@
 //! The init gate, as measured on Windows 11 24H2 and asserted by
 //! user/ole32_test: only OleSetClipboard reads OleInitialize's own
 //! per-thread count (lib.rs) and is refused with CO_E_NOTINITIALIZED
-//! until it stands. The other three never look at it, and
-//! OleIsCurrentClipboard answers S_FALSE in every OLE state, a NULL
-//! argument included -- which is the answer Word's delay load is after.
-//! All of that is with an apartment standing, as COM's contract asks of
-//! a caller. On a thread with none Windows faults inside ole32 (a read
-//! of address 0, on Windows Server 2025); gala answers there as it does
-//! with an apartment rather than imitating the fault.
+//! until it stands. The other three never look at it here, and
+//! OleIsCurrentClipboard answers S_FALSE, a NULL argument included --
+//! which is the answer Word's delay load is after. Windows gives these
+//! answers with OLE up; in an apartment without OleInitialize one of
+//! them faults inside ole32 (a read of address 0, measured on Windows
+//! Server 2025), so the test asks only with OLE up, and gala answers
+//! the same in every state rather than imitating the fault.
 //!
 //! The clipboard underneath is gala's Win32 one, the window station's
 //! (ARCHITECTURE "The clipboard"), reached through ntdll's services
@@ -127,8 +127,8 @@ pub extern "system" fn OleFlushClipboard() -> HResult {
 /// OleIsCurrentClipboard(pDataObj): S_OK while that object is the one
 /// OleSetClipboard put on the clipboard, S_FALSE otherwise -- which is
 /// every state here, a NULL argument included, until a data object can
-/// be set at all. The gate is not consulted (measured). A thread without
-/// an apartment, where Windows faults, gets the same answer.
+/// be set at all. The gate is not consulted. A thread without OLE up,
+/// where Windows faults, gets the same answer.
 #[unsafe(no_mangle)]
 pub extern "system" fn OleIsCurrentClipboard(_data: *mut c_void) -> HResult {
     reached(b"ole32.dll!OleIsCurrentClipboard", 0);
