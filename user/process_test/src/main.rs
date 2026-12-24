@@ -225,6 +225,23 @@ fn out(text: &[u8]) {
     };
 }
 
+/// An `info` line naming `what` and a UTF-16 line (units past ASCII as
+/// `?`) with its length: what Windows passed, for the record.
+fn info_line(what: &[u8], line: &[u16]) {
+    out(b"process_test: info ");
+    out(what);
+    out(b" ");
+    out(&hex(line.len() as u32));
+    out(b" units: ");
+    let mut buf = [0u8; 400];
+    let n = line.len().min(buf.len());
+    for (b, &u) in buf.iter_mut().zip(&line[..n]) {
+        *b = if (0x20..0x7f).contains(&u) { u as u8 } else { b'?' };
+    }
+    out(&buf[..n]);
+    out(b"\r\n");
+}
+
 fn hex(v: u32) -> [u8; 8] {
     let mut s = [0u8; 8];
     for (i, c) in s.iter_mut().enumerate() {
@@ -828,6 +845,7 @@ fn spaced(c: &mut Checks, path: &[u16; 260], n: usize) -> Result<(), u32> {
         line[..stem].copy_from_slice(&exe[..stem]);
         let end = put(&mut line, stem, SPACED_WORD);
         line[end] = 0;
+        info_line(b"spaced: the line sent", &line[..end]);
         let startup = StartupInfo { cb: 104, rest: [0; 100] };
         let mut info = ProcessInformation {
             process: core::ptr::null_mut(),
@@ -840,7 +858,9 @@ fn spaced(c: &mut Checks, path: &[u16; 260], n: usize) -> Result<(), u32> {
             line.as_mut_ptr(),
             core::ptr::null(),
             core::ptr::null(),
-            0,
+            // Handles inherited: the child's info line reaches a
+            // redirected stdout.
+            1,
             0,
             core::ptr::null(),
             core::ptr::null(),
@@ -985,6 +1005,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
         core::slice::from_raw_parts(p, n)
     };
     if line.ends_with(&SPACED_WORD.map(u16::from)) {
+        info_line(b"spaced: the child's line", line);
         let code = ansi_file_name().map_or_else(|bad| 0x1_0000 + bad, |()| line.len() as u32);
         // SAFETY: ends the process.
         unsafe { ExitProcess(code) }

@@ -1105,6 +1105,18 @@ fn run() -> Result<(), u32> {
     let (s, dll) = api.load(&wide!("testdll.dll"));
     c.eq(s.into(), STATUS_SUCCESS.into())?;
     let (s, forwarded) = api.proc(dll, b"gala_dotted_add");
+    // What resolves the forwarder, for the record: whether its module
+    // was loaded under the name with ".dll", and, if the forwarder did
+    // not resolve, the same with a copy named `testdll.dot` beside it.
+    info("forwarder testdll.dot.gala_add, testdll.dot.dll beside", s.into());
+    info("testdll.dot.dll then loaded", api.handle(&wide!("testdll.dot.dll")).0.into());
+    if u64::from(s) != u64::from(STATUS_SUCCESS) {
+        let bare = Path::new().units(exe_dir()).s("\\testdll.dot");
+        info("copy as testdll.dot", copy_file(&from, &bare).into());
+        info("forwarder, testdll.dot beside too", api.proc(dll, b"gala_dotted_add").0.into());
+        info("testdll.dot then loaded", api.handle(&wide!("testdll.dot")).0.into());
+        remove_path(&bare, false);
+    }
     c.eq(s.into(), STATUS_SUCCESS.into())?;
     let (s, dot) = api.handle(&wide!("testdll.dot.dll"));
     c.eq(s.into(), STATUS_SUCCESS.into())?;
