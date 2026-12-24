@@ -12599,11 +12599,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // registers it as Windows registers one and runs a copy of
         // itself from inside it: the copy finds the package's files at
         // the tokens' real paths, and the parent, outside the package,
-        // finds none of them.
+        // finds none of them. Registering a package is a machine-wide
+        // install (HKLM\SOFTWARE\Microsoft\AppVISV, a directory in
+        // C:\Program Files\Common Files), which Windows lets only an
+        // administrator's elevated token do, as Office's Click-to-Run
+        // installer runs: so it runs elevated (`as=admin`), as it does
+        // in the Windows job (run-all.ps1, elevated).
         name: "pkgview_test",
-        cmdline: "qemu_exit run=pkgview_test.exe",
+        cmdline: "qemu_exit as=admin run=pkgview_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            "elevated token",
             "pkgview_test: in the package: ok",
             "pkgview_test: ok",
             "exited with status 0x00000000",

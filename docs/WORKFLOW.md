@@ -3153,7 +3153,10 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   per-user state (HKCU, the profile, `%TEMP%`, a folder at the root such
   as `C:\gala`), or run the program elevated: its manifest's
   `requireAdministrator`, a scenario's `as=admin` (the boot user's full
-  token) or `as=system`. A test that checks both halves reads
+  token) or `as=system`; a test that stands in for a machine-wide
+  installer runs `as=admin`, as the installer does on Windows
+  (`pkgview_test` registers a package under HKLM and writes Program
+  Files). A test that checks both halves reads
   TokenElevation and has a second scenario `as=admin`
   (`kernel32_misc_test` and `kernel32_misc_admin`, `acl_test` and
   `acl_admin`). Never widen a default DACL to make a test pass.
