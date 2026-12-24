@@ -534,6 +534,7 @@ pub fn end_of_run() {
     // kernel's boot ends with them (`net: ...`).
     crate::net::log_stats();
     crate::info!("web: {}", threads::STARTS);
+    crate::info!("web: {}", threads::stacks_report());
     crate::info!("web: {}", cpus::report());
     crate::info!("web: {}", cpus::workers_report());
     // The processes still running (a desktop's): what the interpreter and
@@ -550,6 +551,7 @@ pub fn end_of_run() {
 /// The platform's part of the state dump: how its threads started.
 pub fn dump() {
     crate::info!("statedump: web: {} threads made; {}", threads::count(), threads::STARTS);
+    crate::info!("statedump: web: {}", threads::stacks_report());
     crate::info!("statedump: web: {}", cpus::report());
     crate::info!("statedump: web: {}", cpus::workers_report());
     cpus::dump();

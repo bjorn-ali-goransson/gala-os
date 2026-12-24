@@ -15,7 +15,7 @@ use crate::mm::heap::{KArc, TryVec};
 use crate::sync::IrqMutex;
 
 /// Armed timers (pruned by the worker once expired or closed).
-static TIMERS: IrqMutex<Vec<ObjectRef>> = IrqMutex::new(Vec::new());
+static TIMERS: IrqMutex<Vec<ObjectRef>> = IrqMutex::named("timer.list", Vec::new());
 static WORKER: IrqMutex<Option<ThreadId>> = IrqMutex::named("timer.worker", None);
 
 /// Longest the worker sleeps without looking (covers a timer armed while
@@ -87,6 +87,13 @@ pub fn arm(
     let previous = {
         let mut state = timer.state.lock();
         let previous = wait::set_signal(object, 0) > 0;
+        // The timer stops before it is set again: an APC its last
+        // setting queued and was not delivered goes. Under the lock the
+        // worker queues under, so neither an old expiry's APC comes after
+        // this nor is a new one's removed.
+        if let Some((thread, ..)) = state.apc.take() {
+            thread::remove_timer_apcs(&thread, timer.serial);
+        }
         *state = super::object::TimerState { due: Some(due), due_time, period, absolute, apc };
         previous
     };
@@ -121,8 +128,41 @@ pub fn adopt(object: &ObjectRef) -> Result<(), NtStatus> {
 /// NtCancelTimer: disarms `object`. Returns its signal state.
 pub fn cancel(object: &ObjectRef) -> Result<bool, NtStatus> {
     let timer = timer_of(object).ok_or(NtStatus::OBJECT_TYPE_MISMATCH)?;
-    *timer.state.lock() = super::object::TimerState::default();
+    let mut state = timer.state.lock();
+    // CancelWaitableTimer cancels outstanding APCs (under the lock the
+    // worker queues under); the signal stays.
+    if let Some((thread, ..)) = state.apc.take() {
+        thread::remove_timer_apcs(&thread, timer.serial);
+    }
+    *state = super::object::TimerState::default();
+    drop(state);
     Ok(timer.dispatcher.signal_state() > 0)
+}
+
+/// Thread `thread` ends: the timers it set with a routine are cancelled,
+/// their signal state unchanged (SetWaitableTimer: "If the thread that
+/// set the timer terminates and there is an associated completion
+/// routine, the timer is canceled").
+pub fn setter_exited(thread: &ObjectRef) {
+    let armed: Vec<ObjectRef> = {
+        let list = TIMERS.lock();
+        let mut copy = Vec::new();
+        if copy.try_reserve(list.len()).is_err() {
+            crate::warn!("timer: no memory to cancel the timers of an ending thread");
+            return;
+        }
+        for t in list.iter() {
+            let _ = copy.try_push(t.clone());
+        }
+        copy
+    };
+    for object in &armed {
+        let Some(timer) = timer_of(object) else { continue };
+        let mut state = timer.state.lock();
+        if state.apc.as_ref().is_some_and(|(t, ..)| KArc::ptr_eq(t, thread)) {
+            *state = super::object::TimerState::default();
+        }
+    }
 }
 
 /// 100 ns units until `object` expires as asked (0 if disarmed or due).
@@ -172,8 +212,9 @@ fn worker(_: usize) {
             // Decided and signaled in one hold of the timer's lock: a
             // re-arm (`arm`) or cancel in between would otherwise be
             // followed by this stale expiry's signal (smprace_test). Lock
-            // order: the timer's state, then the dispatcher.
-            let fired = {
+            // order: the timer's state, then the dispatcher, then a
+            // thread's APC queue.
+            {
                 let mut state = timer.state.lock();
                 // An absolute due time is due when the system time reaches
                 // it, wherever the system time was moved meanwhile.
@@ -188,7 +229,21 @@ fn worker(_: usize) {
                     Some(due) if due <= now => {
                         state.absolute = false;
                         wait::set_signal(object, 1);
-                        let apc = state.apc.clone();
+                        // Queued under the lock, so a re-arm or cancel
+                        // (which remove it) comes wholly before or after;
+                        // and once only: a timer has one APC outstanding,
+                        // so a periodic timer whose thread is not
+                        // alertable queues it once, not once per expiry.
+                        if let Some((thread, routine, context)) = &state.apc
+                            && !thread::timer_apc_queued(thread, timer.serial)
+                        {
+                            // TimerApcRoutine(TimerContext, TimerLowValue,
+                            // TimerHighValue)
+                            let at = platform::system_time();
+                            let args = [*context, at & 0xffff_ffff, at >> 32];
+                            let apc = UserApc::new(*routine, args, false).of_timer(timer.serial);
+                            let _ = thread::queue_user_apc(thread, apc);
+                        }
                         if state.period > 0 {
                             let mut d = due;
                             while d <= now {
@@ -198,25 +253,15 @@ fn worker(_: usize) {
                             state.due = Some(d);
                             next = next.min(d);
                         } else {
+                            // Disarmed; `apc` stays, naming where its
+                            // APC may wait, for a cancel or re-arm to
+                            // remove it.
                             state.due = None;
-                            state.apc = None;
                         }
-                        Some(apc)
                     }
-                    Some(due) => {
-                        next = next.min(due);
-                        None
-                    }
-                    None => None,
+                    Some(due) => next = next.min(due),
+                    None => {}
                 }
-            };
-            // Queued after the lock: an expiry decided before a re-arm
-            // queues its APC as it would have had it come first.
-            if let Some(Some((thread, routine, context))) = fired {
-                // TimerApcRoutine(TimerContext, TimerLowValue, TimerHighValue)
-                let at = platform::system_time();
-                let args = [context, at & 0xffff_ffff, at >> 32];
-                let _ = thread::queue_user_apc(&thread, UserApc::new(routine, args, false));
             }
         }
         drop(timers);

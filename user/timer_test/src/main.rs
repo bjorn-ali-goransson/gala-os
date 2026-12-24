@@ -64,6 +64,33 @@ extern "system" fn timer_apc(context: usize, low: u32, high: i32) {
     APC_TIME.store((u64::from(high as u32) << 32) | u64::from(low), Ordering::SeqCst);
 }
 
+/// NtCancelTimer, for the APC that cancels its own timer.
+static CANCEL: AtomicU64 = AtomicU64::new(0);
+
+/// A periodic timer's APC that cancels the timer (`context`, its handle)
+/// when it runs: an expiry after its delivery began queues no other.
+extern "system" fn cancelling_apc(context: usize, _low: u32, _high: i32) {
+    APC_CALLS.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: NtCancelTimer's address, stored before the timer was set.
+    let cancel =
+        unsafe { core::mem::transmute::<usize, Cancel>(CANCEL.load(Ordering::SeqCst) as usize) };
+    let mut current = 0;
+    cancel(Handle(context), &mut current);
+}
+
+/// NtSetTimer, for the thread that sets a timer and ends.
+static SET: AtomicU64 = AtomicU64::new(0);
+
+/// Sets timer `h` (a 20 ms periodic timer with an APC) and ends.
+extern "C" fn set_and_exit(h: usize) -> ! {
+    // SAFETY: NtSetTimer's address, stored before this thread started.
+    let set = unsafe { core::mem::transmute::<usize, Set>(SET.load(Ordering::SeqCst) as usize) };
+    let due = -20 * MS;
+    let mut previous = 0;
+    let s = set(Handle(h), &due, timer_apc as *const () as usize, 0, 0, 20, &mut previous);
+    exit_thread(s)
+}
+
 struct Checks(u32);
 
 impl Checks {
@@ -179,6 +206,63 @@ fn run() -> Result<(), u32> {
     c.eq(APC_CONTEXT.load(Ordering::SeqCst), 0x42)?;
     let fired = APC_TIME.load(Ordering::SeqCst) as i64;
     c.ok(fired >= armed && fired <= now(), ((fired - armed) / MS) as u64)?;
+    close(t);
+
+    // A timer has one APC outstanding: a periodic timer's expiries while
+    // its thread is not alertable queue it once (SetWaitableTimer: the
+    // routine is queued when the timer is signaled; the timer's APC is
+    // one). The routine cancels the timer, which removes any queued
+    // since (CancelWaitableTimer cancels outstanding APCs).
+    CANCEL.store(cancel as u64, Ordering::SeqCst);
+    APC_CALLS.store(0, Ordering::SeqCst);
+    let (s, t) = api.new_timer(NOTIFICATION_TIMER);
+    c.st(s, ok)?;
+    let due = -10 * MS;
+    c.st((api.set)(t, &due, cancelling_apc as *const () as usize, t.0, 0, 10, &mut previous), ok)?;
+    c.st(delay(-200 * MS), ok)?;
+    c.eq(APC_CALLS.load(Ordering::SeqCst), 0)?;
+    c.st(delay_alertable(0), STATUS_USER_APC)?;
+    c.eq(APC_CALLS.load(Ordering::SeqCst), 1)?;
+    c.st(delay_alertable(-50 * MS), ok)?;
+    c.eq(APC_CALLS.load(Ordering::SeqCst), 1)?;
+    close(t);
+
+    // Cancelling removes the APC an expiry queued; the signal stays.
+    APC_CALLS.store(0, Ordering::SeqCst);
+    let (s, t) = api.new_timer(NOTIFICATION_TIMER);
+    c.st(s, ok)?;
+    c.st((api.set)(t, &due, timer_apc as *const () as usize, 0, 0, 0, &mut previous), ok)?;
+    c.st(delay(-100 * MS), ok)?;
+    c.st((api.cancel)(t, &mut current), ok)?;
+    c.eq(current.into(), 1)?;
+    // A short alertable delay, not a zero one: with nothing to deliver a
+    // zero delay's status says whether another thread ran
+    // (STATUS_NO_YIELD_PERFORMED when none did, measured on Windows).
+    c.st(delay_alertable(-MS), ok)?;
+    c.eq(APC_CALLS.load(Ordering::SeqCst), 0)?;
+    c.st(wait(t, Some(0)), ok)?;
+
+    // Setting it again does too (the timer stops before it is reset).
+    c.st((api.set)(t, &due, timer_apc as *const () as usize, 0, 0, 0, &mut previous), ok)?;
+    c.st(delay(-100 * MS), ok)?;
+    let later = -100 * SECOND;
+    c.st((api.set)(t, &later, 0, 0, 0, 0, &mut previous), ok)?;
+    c.eq(previous.into(), 1)?;
+    c.st(delay_alertable(-MS), ok)?;
+    c.eq(APC_CALLS.load(Ordering::SeqCst), 0)?;
+    c.st((api.cancel)(t, &mut current), ok)?;
+
+    // The thread that set a timer with a routine ends: the timer is
+    // cancelled, its state unchanged (not signaled: it never expired).
+    SET.store(set as u64, Ordering::SeqCst);
+    c.st(api.arm(t, -100 * SECOND, 0), ok)?; // not signaled
+    let (s, thread, _) = create_thread(set_and_exit, t.0, false);
+    c.st(s, ok)?;
+    c.st(wait(thread, Some(-5 * SECOND)), ok)?;
+    close(thread);
+    c.st(wait(t, Some(-200 * MS)), STATUS_TIMEOUT)?;
+    c.eq(api.state(t).2.into(), 0)?;
+    c.eq(APC_CALLS.load(Ordering::SeqCst), 0)?;
     close(t);
 
     // Named timers open by name.

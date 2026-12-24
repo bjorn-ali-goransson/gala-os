@@ -17,6 +17,10 @@ pub struct Loopback {
     count: usize,
     pub packets: u64,
     pub dropped: u64,
+    /// Host tests: every packet sent from now on is lost (a peer that
+    /// stopped answering, `net::tcp`'s give-up tests).
+    #[cfg(test)]
+    pub lose: bool,
 }
 
 impl Default for Loopback {
@@ -27,7 +31,15 @@ impl Default for Loopback {
 
 impl Loopback {
     pub const fn new() -> Self {
-        Self { queue: [const { None }; SLOTS], head: 0, count: 0, packets: 0, dropped: 0 }
+        Self {
+            queue: [const { None }; SLOTS],
+            head: 0,
+            count: 0,
+            packets: 0,
+            dropped: 0,
+            #[cfg(test)]
+            lose: false,
+        }
     }
 }
 
@@ -53,8 +65,12 @@ impl phy::TxToken for TxToken<'_> {
         // Within the reserved capacity (smoltcp keeps to the MTU).
         packet.resize(len.min(MTU), 0);
         let result = f(&mut packet);
+        #[cfg(test)]
+        let lost = lo.lose;
+        #[cfg(not(test))]
+        let lost = false;
         // Fault injection: the packet is lost (TCP retransmits).
-        if crate::failpoint::hit(crate::failpoint::Point::NetTx) {
+        if lost || crate::failpoint::hit(crate::failpoint::Point::NetTx) {
             lo.dropped += 1;
             return result;
         }

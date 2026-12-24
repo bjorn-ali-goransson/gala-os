@@ -3143,6 +3143,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcptimeout_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
 name = "tds_test"
 version = "0.1.0"
 
@@ -3199,6 +3206,13 @@ dependencies = [
 
 [[package]]
 name = "thread_test"
+version = "0.1.0"
+dependencies = [
+ "ntrt",
+]
+
+[[package]]
+name = "threadchurn_test"
 version = "0.1.0"
 dependencies = [
  "ntrt",

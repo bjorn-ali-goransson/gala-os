@@ -1658,6 +1658,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("hostnet", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
     ("chromium_host", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
     ("winsock_test", "ntdll.dll", "Windows/System32"),
+    ("tcptimeout_test", "ntdll.dll", "Windows/System32"),
+    ("tcptimeout_test", "kernel32.dll", "Windows/System32"),
+    ("tcptimeout_test", "ws2_32.dll", "Windows/System32"),
     ("winsock_test", "kernel32.dll", "Windows/System32"),
     ("winsock_test", "ws2_32.dll", "Windows/System32"),
     ("sshfwd_test", "ntdll.dll", "Windows/System32"),
@@ -1777,6 +1780,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_thread", "user/lx/bin/thread_test", "lx"),
     ("lx_forkmem", "user/lx/bin/forkmem_test", "lx"),
     ("lx_forkmem_pie", "user/lx/bin/forkmem_test-pie", "lx"),
+    ("lx_jobserver", "user/lx/bin/jobserver_test", "lx"),
+    ("lx_jobserver_pie", "user/lx/bin/jobserver_test-pie", "lx"),
     ("lx_thread_pie", "user/lx/bin/thread_test-pie", "lx"),
     ("lx_poll", "user/lx/bin/poll_test", "lx"),
     ("lx_poll_pie", "user/lx/bin/poll_test-pie", "lx"),
@@ -4151,6 +4156,7 @@ const USER_PROGRAMS: &[&str] = &[
     "wait_test",
     "object_test",
     "thread_test",
+    "threadchurn_test",
     "kuser_test",
     "section_test",
     "file_test",
@@ -4324,6 +4330,7 @@ const USER_PROGRAMS: &[&str] = &[
     "replay_test",
     "kernel32_env_test",
     "winsock_test",
+    "tcptimeout_test",
     "sshfwd_test",
     "hostnet_test",
     "ipv6_test",
@@ -7650,6 +7657,7 @@ const AARCH64_SCENARIOS: &[&str] = &[
     "arm_net_echo",
     "arm_persist",
     "arm_persist_newer",
+    "arm_pagefile_off",
     "arm_clock",
     "arm_smp_missed",
     "arm_watchdog",
@@ -7695,6 +7703,7 @@ const ARM64_TWINS: &[&str] = &[
     "import_answer_bytes",
     "import_threads",
     "thread_test",
+    "threadchurn_test",
     "sync_test",
     "wait_test",
     "exception_test",
@@ -7722,6 +7731,7 @@ const ARM64_TWINS: &[&str] = &[
     "smprace_test",
     "sshfwd_test",
     "winsock_test",
+    "tcptimeout_test",
     "ipv6_test",
     "hostnet",
     "bench",
@@ -7844,6 +7854,7 @@ const ARM64_TWINS: &[&str] = &[
     "lx_brk",
     "lx_pipe",
     "lx_forkmem",
+    "lx_jobserver",
     "lx_mmap",
     "lx_fileio",
     "lx_exec",
@@ -9784,6 +9795,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // The aarch64 kernel has no page file (ROADMAP "Known issues and
+        // stopgaps": its page tables keep no dirty bit, which the page
+        // out relies on), on a disk where x86-64's would make one: the
+        // commit limit is memory.
+        name: "arm_pagefile_off",
+        cmdline: "qemu_exit persist",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "persist: formatted the disk",
+            "pagefile: none on this architecture (its page tables keep no dirty bit",
+            "gala: boot ok",
+        ],
+    },
+    Scenario {
         // N1a: a kernel TCP echo server on port 7 behind QEMU's user-mode
         // network; xtask connects through a host port forward (see
         // `net_client`) and appends its verdict to the log.
@@ -9866,6 +9891,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=ipv6_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["ipv6_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // TCP connection attempts nobody answers give up as Windows'
+        // do, after 21 s, with WSAETIMEDOUT (select's except set and
+        // SO_ERROR, FD_CONNECT's error, a blocking connect); the 21 s
+        // passed with clock control. A card on QEMU's user network
+        // (CARD_SCENARIOS), whose silent addresses it connects to.
+        name: "tcptimeout_test",
+        cmdline: "qemu_exit clock=control run=tcptimeout_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "net: tcp connect from 10.0.2.15",
+            "to 10.0.2.79:9 gave up: no answer in 21 s",
+            "tcptimeout_test: ok",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         // A machine with no network adapter (QEMU's `-nic none`, gala-um,
@@ -17841,6 +17882,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["thread_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // Threads made and ended in a loop, many more than memory holds
+        // at once: what an ended thread kept (on the web platform its
+        // host stack) is given back.
+        name: "threadchurn_test",
+        cmdline: "qemu_exit run=threadchurn_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["threadchurn_test: ok, 1600 threads", "exited with status 0x00000000"],
+    },
+    Scenario {
         name: "object_test",
         cmdline: "qemu_exit run=object_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -18372,6 +18422,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit lxrun=/lx/pipe_test lxargs=./pipe_test",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["personality linux", "run: end /lx/pipe_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        // user/lx/jobserver_test: four processes reading one pipe at
+        // once (make's jobserver); its transcript must be its expected.txt
+        // (real Linux's; `lx_expect::check_boot`): each byte reaches
+        // exactly one reader.
+        name: "lx_jobserver",
+        cmdline: "qemu_exit lxrun=/lx/jobserver_test lxargs=./jobserver_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/jobserver_test", BOOT_OK_MARKER],
+    },
+    Scenario {
+        name: "lx_jobserver_pie",
+        cmdline: "qemu_exit lxrun=/lx/jobserver_test-pie lxargs=./jobserver_test%20first%20%27%27%20%27third%20arg%27 lxenv=A=1%20EMPTY=%20%27LONGER_NAME=some%20value%27",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["personality linux", "run: end /lx/jobserver_test-pie", BOOT_OK_MARKER],
     },
     Scenario {
         // user/lx/forkmem_test (LD step 1): fork's memory, its transcript
@@ -20935,6 +21001,10 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("lx_usb_serial", "needs xHCI and QEMU's usb-serial"),
     ("multi_nic_test", "needs two network cards, one plugged in through QEMU's monitor"),
     ("static_link_test", "needs a network card whose link QEMU's monitor takes down (set_link)"),
+    (
+        "tcptimeout_test",
+        "needs a network card on QEMU's user network, whose silent addresses it connects to; gala-um has no card",
+    ),
     ("gala_cli", "needs a screen (shasha) and child processes"),
     ("console_window", "needs a screen (the console window is on the desktop)"),
     ("console_attach", "needs a screen (the console windows are on the desktop)"),
@@ -20987,6 +21057,8 @@ const LX_FORKS: &[&str] = &[
     "lx_exec_pie",
     "lx_forkmem",
     "lx_forkmem_pie",
+    "lx_jobserver",
+    "lx_jobserver_pie",
     "lx_gimp_batch",
     "lx_httpd",
     "lx_inkscape_batch",
@@ -28508,7 +28580,8 @@ const QMP_INPUT_SCENARIOS: &[&str] = &["touch", "usb_tablet"];
 /// 10.0.2.0/24, the kernel's static address's) and no client: the card
 /// is found and set up, nothing connects (`add_card`); `LINK_STEPS` may
 /// take its link down.
-const CARD_SCENARIOS: &[&str] = &["arm_boot", "static_link_test"];
+const CARD_SCENARIOS: &[&str] =
+    &["arm_boot", "static_link_test", "tcptimeout_test", "arm_tcptimeout_test"];
 
 /// A virtio-net card on QEMU's user network, nothing forwarded to it.
 fn add_card(cmd: &mut Command) {
@@ -29060,6 +29133,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         setup: |_| {},
         check: |_| Ok(()),
         earlier_boots: &[&["persist: formatted the disk", "gala: boot ok"]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Room for a page file (a quarter of the data area: 64 MiB).
+        name: "arm_pagefile_off",
+        size: 256 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
         earlier_fail: false,
     },
     DiskScenario {

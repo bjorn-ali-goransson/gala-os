@@ -35,6 +35,16 @@ pub extern "C" fn gala_thread_resume(id: u32) {
     kernel::web::threads::restart(id)
 }
 
+/// The address of thread `id`'s word that its Worker clears once it left
+/// the thread's stack (`kernel::web::threads::reclaim`): worker.mjs asks
+/// for it on the thread's own stack before starting it, and clears it
+/// after the thread's `gala_thread_exit`. A leaf that reads the thread
+/// table.
+#[unsafe(no_mangle)]
+pub extern "C" fn gala_thread_live(id: u32) -> usize {
+    kernel::web::threads::live_word(id)
+}
+
 /// The shared memory's size as the kernel's heap last grew it
 /// (`kernel::web::memory::grown_to`): what worker.mjs compares with the
 /// size its own instance sees, at a thread's start and in a trap's lines.

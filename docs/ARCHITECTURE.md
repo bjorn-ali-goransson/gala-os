@@ -492,9 +492,11 @@ faults, its exit).
   Aff0 below 16 only; no `stop_others` (its one user, the hot swap, is
   x86-64's); in user mode the unwinder does not read SVE state or
   the trap-frame and x64-context codes (a frame that needs one ends the
-  walk, the ledger names the code); the page file's aging is not safe
-  here (it relies on hardware-set accessed and dirty bits: FEAT_HAFDBS
-  is not turned on); entered at EL2 with VHE the timer would
+  walk, the ledger names the code); no page file (the page out relies
+  on a dirty bit the processor sets, and FEAT_HAFDBS is not turned on:
+  `mm::paging::WRITES_TRACKED`, logged `pagefile: none on this
+  architecture ...`, `arm_pagefile_off`; ROADMAP "Known issues and
+  stopgaps"); entered at EL2 with VHE the timer would
   be EL2's (PPI 28).
 
 ## galavm: gala's own virtual machine program
@@ -604,6 +606,19 @@ the desktop are the same code.
   a SharedArrayBuffer of their own) takes it at once, else the page's
   main thread makes a new one; a Worker whose thread ended goes back to
   the pool. Each start's latency is measured (`threads::STARTS`).
+  A thread's stack and storage are freed once it ended and no Worker
+  is on them any more (`threads::reclaim`, at the next `spawn` and at
+  each `web: thread stacks:` report): `exit` lists the ended thread,
+  and its launch block's `live` word says when its Worker left the
+  stack (a Worker of its own clears it after `gala_thread_exit`'s
+  exception unwound out of the module, worker.mjs asking for the
+  word's address with `gala_thread_live` before the start; a
+  processor's Worker clears it when the thread's stack ended).
+  Invariant: freeing a thread's storage runs no thread-local
+  destructor, so what a thread-local holds on the heap is freed by
+  `exit` on the thread itself first (`jit::thread_ended`: the
+  translator's context block and TLB; its mark goes to the next
+  thread). A thread's slot stays (thread ids are never reused).
   Invariant: a Worker runs no thread before it joined the shared
   memory (`joinMemory`: `memory.grow(0)` right after instantiating),
   as an engine may leave a new Worker's view of the memory's size (what
@@ -799,8 +814,7 @@ translator, 12 s interpreted: ROADMAP WA milestone 6); a
 console program started from the start menu (the Hello window tile)
 starts beside its console host, and while the host is slow its console
 window can show after the program's own and cover it (Windows makes the
-console before the program runs: ROADMAP WA); a thread's
-stack is never freed; a thread made while no pool Worker is idle (the
+console before the program runs: ROADMAP WA); a thread made while no pool Worker is idle (the
 boot's, a burst of more than the pool's 4) waits tens of milliseconds
 for a new Worker; a thread costs a Worker even while it waits (Workers
 as CPUs, below, is the plan that lifts it).
@@ -1531,8 +1545,13 @@ Limits:
   is dropped.
 - An access crossing a page is always interpreted (its MEM exit fills
   nothing).
-- A thread's context block and TLB (8 KiB) live as long as its
-  thread-local storage, which is never freed (as its stack).
+- A thread's context block and TLB (8 KiB) are freed when it ends
+  (`jit::thread_ended`, from `threads::exit`); its mark is never freed
+  (`shootdown` reads the list without the threads) but serves the next
+  thread, so the list is as long as the most threads that ran
+  translated code at once. A thread that ended inside the translator's
+  run (none does: a system call leaves it first) would keep them, with
+  a warn line.
 - Each Worker compiles its own copy of a module it runs; the function
   table never shrinks (slots of dropped modules are reused).
 - With `x64wasm_order=atomic`, a misaligned access is not ordered (as
@@ -4865,7 +4884,9 @@ so a machine commits more than its memory, as Windows does.
   hold leaves the dirty bit set: the processor's writes set it, and so
   do the kernel's writes into user memory, which go through the HHDM
   (`UserSpace::copy_in` sets it on every page it wrote), and
-  `update_flags_4k` keeps the accessed and dirty bits.
+  `update_flags_4k` keeps the accessed and dirty bits. Only where the
+  processor sets the dirty bit (`mm::paging::WRITES_TRACKED`: x86-64);
+  the aarch64 kernel has no page file.
 - **How it comes back** (`page_in`, from `vm::resolve_fault`):
   `resolve_once` finds the token under the locks before anything else
   (nothing may map over it: a zero page there would lose the data) and
@@ -5401,6 +5422,14 @@ Invariants:
   waits for (NtResumeThread's wake-up, a stale waiter list entry): a
   sleep that waits once ends early when its thread is suspended and
   resumed (`smprace_test` round 5).
+- A prepared wait is always ended by `wait`, never abandoned by
+  returning: a thread that returns still `Waiting` keeps running while
+  the scheduler counts it as waiting (descheduled at its next
+  preemption until a wake, or queued as ready while it runs if its
+  deadline had passed). A path that finds it need not sleep after
+  preparing wakes itself and waits (`nt::wait::sleep` when the system
+  time moved, `lx::wait::abandon`); `sched::prepare_wait`, `sleep_ms`
+  and `join` assert (debug builds) that the thread is running.
 - A signal state that depends on its old value (a semaphore's count) is
   changed only through `wait::update_signal`, which reads and writes it
   under one hold of the lock: a `signal_state()` read followed by
@@ -5453,8 +5482,20 @@ Invariants:
     timer's state lock, and NtSetTimer resets the signal and re-arms in
     one hold of it (lock order: timer state, then the dispatcher), so an
     expiry of the previous setting never signals after a re-arm
-    (`smprace_test` round 2). The APC is queued after the lock (an
-    expiry decided first queues it, as on Windows).
+    (`smprace_test` round 2). The APC is queued in that hold too (lock
+    order: timer state, dispatcher, a thread's APC queue; the timer list
+    `timer.list` is never held under a timer's state).
+  - A timer has one APC outstanding (`UserApc::timer`, the timer's
+    `serial`): an expiry while its last APC waits in the thread's queue
+    queues none, so a periodic timer whose thread is not alertable runs
+    its routine once when it is, not once per period missed. Setting it
+    again and cancelling it remove that APC (CancelWaitableTimer
+    "cancels outstanding APCs"), under the state lock, and a one-shot
+    timer that fired keeps naming the thread for that (a handover
+    carries no routine of a disarmed timer). The thread that set a
+    timer with a routine ending cancels the timer, its signal state
+    unchanged (`timer::setter_exited`, from `exit_current`), as
+    SetWaitableTimer documents. `timer_test`.
 - **I/O completion ports** (`ObjectBody::IoCompletion`; `iocp_test`): a
   FIFO of (key, context, status, information) packets, signaled while
   non-empty. FileCompletionInformation binds a file to a port and key;
@@ -12309,7 +12350,15 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   DMAs: `ModernDevice` owns its queues and resets the device in `drop`
   before the queue memory is freed (fields drop after `drop`). A
   queue's ring is sized for the buffers the driver asks for (twice for
-  chained requests), as far as the device allows.
+  chained requests), as far as the device allows. What the device says
+  of its own layout is checked before it is mapped or written: each
+  structure (its capability's offset and length) must lie inside its
+  BAR, sized as the PCI specification says (`Function::memory_bar_len`:
+  all ones written with memory decoding off, the BAR restored), and a
+  queue's notify address (queue_notify_off times the multiplier, 2
+  bytes) inside the notify structure; otherwise the device is refused
+  (`InitError::OutsideBar`, `NotifyOutside`, in its driver's log line)
+  before it is given a queue.
   Each `Virtqueue` has physically contiguous ring memory and a buffer
   region of up to 64 fixed slots; slot *i* is descriptor *i*, and a bit
   mask tracks which slots the device owns (chained slots for block
@@ -12636,9 +12685,57 @@ The kernel's socket API, independent of NT: `listen(local, backlog)`,
   listener's backlog fills, `tcp syn ignored` (with the client's
   address) for each SYN Ignore drops.
 - Port 0 gets an ephemeral port (49152-65535, as Windows).
-- Closing is graceful: the socket sends FIN and stays in the set until
-  it is closed or in TIME-WAIT, then it is removed and its buffers freed
-  (`reap` in the poll loop).
+- Closing is graceful: the socket sends FIN and stays in the set
+  (`lingering`, the stack's alone, its owner's quota charge given back)
+  until it is closed or in TIME-WAIT, then it is removed and its buffers
+  freed (`reap` in the poll loop); a closing connection whose peer never
+  finishes is reset at its give-up time (below).
+- **Give-up times** (`Stack::give_up`, at the start of every poll; the
+  net thread wakes for the next one, `next_give_up_ms`): whatever TCP
+  waits for from its peer is bounded, so a peer that stops answering
+  holds a socket, its backlog place and its share of the buffer budget
+  for a known time. Counted on the kernel's monotonic clock (clock
+  control moves them: tcptimeout_test), from the moment kept in the
+  socket's `Bill` (`since`):
+  - a **connection attempt** (SYN-SENT) with no answer fails after
+    `CONNECT_GIVE_UP_NS`, 21 s, Windows' default (TcpMaxConnectRetransmissions
+    2: the SYN at 0, 3 and 9 s, given up at 21 s), counted from the
+    connect, whether or not a SYN could leave (no ARP answer included):
+    the socket is reset and the attempt fails with `NetError::TimedOut`
+    (STATUS_IO_TIMEOUT, ws2_32's WSAETIMEDOUT: a blocking connect,
+    select's except set with SO_ERROR, FD_CONNECT's error; lx:
+    ETIMEDOUT). `tcptimeout_test`;
+  - a listener's **half-open connection** (SYN-RECEIVED) whose handshake
+    does not end within `HANDSHAKE_GIVE_UP_NS`, 21 s (Windows'
+    TcpMaxConnectResponseRetransmissions 2, the same schedule), counted
+    from the SYN it took, is reset and leaves the backlog, so SYNs that
+    are never followed up (a flood, or clients that lost their network)
+    fill a backlog for 21 s at most, not for good;
+  - an established connection whose peer sends nothing for
+    `DATA_GIVE_UP_NS`, 100 s (RFC 1122 4.2.3.5's R2 for data, at least
+    100 s), while sent data waits for its acknowledgement is reset; the
+    owner's send and recv then fail with TimedOut (WSAETIMEDOUT, as
+    Windows documents for a connection dropped because the peer failed
+    to respond). The silence is smoltcp's (`Socket::last_heard`, a gala
+    addition): a peer that answers, a zero window's probes included,
+    keeps the connection, and an idle connection with nothing owed is
+    never given up (no keep-alive yet);
+  - a connection its owner closed (FIN-WAIT-1, FIN-WAIT-2, CLOSING,
+    LAST-ACK) still finishing after `ORPHAN_LIFE_NS`, 120 s (Windows'
+    default TcpTimedWaitDelay, the longest it documents a closed
+    connection lingering), is reset and reaped, so a peer that ACKs the
+    FIN and never closes its side holds the socket's 128 KiB for two
+    minutes, not until reboot.
+  Each give-up is an `events=net` event (`tcp connect timed out`, `tcp
+  handshake given up`, `tcp connection timed out`, `tcp orphan reset`)
+  and a count in `tcp::GAVE_UP`, which the boot's end logs (`net: tcp
+  gave up on ...`, when any); a connect's also logs `net: tcp connect
+  from <a> to <b> gave up: no answer in 21 s`. Across a kernel handover
+  the times start again (a `Bill` is not carried).
+- A connect that fails before it starts (no route, no memory, an
+  address smoltcp refuses) leaves nothing behind: the binding it made
+  for an unbound socket is closed with it, so its ephemeral port is free
+  again (`a_failed_connect_leaves_no_binding`).
 - Buffers are 64 KiB each way unless the owner asks for more
   (`Owner::rx`/`tx`: SO_RCVBUF/SO_SNDBUF, at least 64 KiB, at most
   `MAX_BUFFER`, 4 MiB), owned by each socket (a listening socket's too:
@@ -12658,7 +12755,10 @@ The kernel's socket API, independent of NT: `listen(local, backlog)`,
   a short stream lost its bytes. They start at 0 for a connection
   adopted after a handover.
 - Errors: a connection attempt answered by RST is refused
-  (STATUS_CONNECTION_REFUSED), an established one reset by the peer is
+  (STATUS_CONNECTION_REFUSED), one nobody answered times out
+  (STATUS_IO_TIMEOUT; AFD gives the reason with AFD_POLL_CONNECT_ERR, in
+  the poll entry's status and in IOCTL_AFD_GET_EVENTS' status of that
+  bit), an established one reset by the peer is
   STATUS_CONNECTION_RESET. TODO: smoltcp ends a reset and a FIN both in
   CLOSED, so a receive on a reset connection reports end of stream.
 
@@ -13970,7 +14070,14 @@ and USB serial adapters (`usb::serial`: CDC-ACM from CDC 1.2 and PSTN
   layout where the descriptor gives none), absolute where X and Y are
   (no Relative flag: a tablet, QEMU's `usb-tablet`, whose positions,
   scaled from their logical extents to 0..=65535, put the pointer
-  where they say: `hid::Event::Absolute`). Logged per port (`usb: port
+  where they say: `hid::Event::Absolute`). A report descriptor is
+  device input and is bounded as it is walked (`hid::walk`): a report
+  longer than 65536 bits (Report Size times Report Count past what a
+  field's u16 bit offset addresses, `MAX_REPORT_BITS`) refuses the
+  descriptor (`ParseError::TooLarge`) before any field of it is walked,
+  logged `usb: port N: report descriptor not understood (TooLarge)`,
+  and the interface is not used (a boot mouse falls back to the boot
+  protocol). Logged per port (`usb: port
   N: device connected, speed S`, `usb: port N: device V:P on slot S`,
   `usb: port N: read as a keyboard|mouse|tablet|touch screen|...` at
   boot, `usb: <kind> on port N`, or why not). A device that
@@ -15005,7 +15112,10 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   (16 MiB), 1 virtio-blk (24 MiB), 2 NVMe (32 MiB), 3 AHCI (40 MiB)`, or
   `disk: no disk`). A device that is found but not usable says why
   (`disk: NVMe at ...: not usable: ...`, `disk: AHCI at ...: no ATA
-  disk`) and gets no number. The AHCI and NVMe drivers need the
+  disk`) and gets no number. NVMe's queues have 8 entries, fewer only
+  where CAP.MQES allows fewer (0xffff, 65536 entries, included);
+  MQES 0, which the specification calls invalid, refuses the controller
+  (`CAP.MQES 0 is invalid`). The AHCI and NVMe drivers need the
   calibrated clock for the specifications' timeouts (without it they are
   not looked for, logged). Both are generic over `disk::hw::Platform`
   (32-bit register access, DMA memory, a clock; the kernel's is
@@ -23470,7 +23580,16 @@ The running parts (milestone 1; `lxrun=`):
   PIPE_BUF (4096) are whole or nothing, a larger one takes what room
   there is and, blocking, waits for the rest (`pipe_write`, the one path
   of write, writev and sendfile: a signal ends it with what was written,
-  a buffer fault before anything was written is EFAULT). readv reads
+  a buffer fault before anything was written is EFAULT). A read copies
+  the bytes at the front out to the program without the pipe's lock (a
+  page of the program's may have to come from disk) and takes them out
+  only once the copy succeeded, so a read into a bad buffer is EFAULT
+  with the bytes still there (brk_test); readers take turns for that
+  copy (`PipeState::begin_read`/`end_read`, the pipe's `reading` turn:
+  a second reader waits on the pipe's queue), so each byte reaches
+  exactly one reader and a read's bytes are one run of the pipe, however
+  many processes read it at once (make's jobserver: jobserver_test,
+  `lx_jobserver`). readv reads
   into one vector after another while each fills. Anything else:
   `errno::to_return(ENOSYS)`.
 - **Linux identity** (`lx::identity`; id_test, `lx_id`): a Linux
@@ -24268,7 +24387,8 @@ as uid 65534), which the personality must match:
 What each corpus program covers: fs_test (open/openat flags,
 getdents64, the stat family, statx, rename/renameat2, unlink,
 mkdir/rmdir, symlinks, errnos), pipe_test (pipe2 flags, EOF, EAGAIN,
-EPIPE/SIGPIPE, dup/dup2/dup3, fcntl), fork_test
+EPIPE/SIGPIPE, dup/dup2/dup3, fcntl), jobserver_test (four processes
+reading one pipe: each byte reaches one reader), fork_test
 (fork/vfork/execve/wait4/waitid, statuses, groups and sessions, a
 subreaper), thread_test (clone threads, futex), signal_test (actions,
 masks, pending, siginfo, the rt_sigframe, sigaltstack, SIGCHLD, default

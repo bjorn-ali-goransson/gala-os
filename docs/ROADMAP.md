@@ -204,7 +204,7 @@ has a section under "Open items".
 | Virtual memory: VAD, demand-zero paging, allocate/free/protect/query, guard pages and stack growth, copy-on-write | `vm_test`, `guard_test`, `cow_test`, `vmcycle_test`, `commit_test` |
 | Objects, handles, names, symbolic links; pool and handle quotas | `object_test`, `symlink_test`, `quota_test` |
 | Waits, events, mutants, semaphores, keyed events, timers | `wait_test`, `sync_test`, `keyed_event_test`, `timer_test`, `smpsem_test`, `smprace_test` |
-| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadinfo_test`, `context_test`, `kuser_test`, `peb_test`, `startup_test` |
+| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadchurn_test`, `threadinfo_test`, `context_test`, `kuser_test`, `peb_test`, `startup_test` |
 | Sections, image sections, memory-mapped files | `section_test`, `image_test`, `filemap_test` |
 | Files, directories, async I/O, APCs, IOCP, file locks, change notification, reparse points and NT symbolic links | `file_test`, `dir_test`, `async_test`, `apc_test`, `ioapc_test`, `iocp_test`, `lock_test`, `dirchange_test`, `reparse_test` |
 | User-mode exceptions, SEH and unwinding, C++ exceptions, x87/SSE | `exception_test`, `seh_test`, `cxx_eh_test`, `cxx_throw`, `fpu_test`, `safepoint_test`; watchpoints in the debug registers, a program's own and the kernel's (`watch=`) `watch_test` |
@@ -221,7 +221,7 @@ has a section under "Open items".
 | G1 | kernel32, first part | done | `kernel32_test` |
 | G2 | Go hello world | done | `go_hello` |
 | G3 | Workable Go programs | done | `go_goroutines`, `go_time`, `go_gc`, `go_os`, `go_exit` |
-| N1 | Networking: virtio-net, TCP/IP, AFD, ws2_32, UDP | done | `net_echo`, `winsock_test` (also many listeners, a full backlog), `winsock_async_test`, `go_http`, `udp_test`, `udp_echo`; UDP limits, listeners and the socket limit in ARCHITECTURE "Networking" |
+| N1 | Networking: virtio-net, TCP/IP, AFD, ws2_32, UDP | done | `net_echo`, `winsock_test` (also many listeners, a full backlog), `winsock_async_test`, `go_http`, `udp_test`, `udp_echo`, `tcptimeout_test` (connects nobody answers fail with WSAETIMEDOUT after 21 s; half-open, unacknowledged and closing connections are given up at bounded times: ARCHITECTURE "TCP: `net::tcp`", give-up times); UDP limits, listeners and the socket limit in ARCHITECTURE "Networking". Next: SO_KEEPALIVE (accepted, not yet acted on: an idle connection to a vanished peer is kept) |
 | N2 | Nginx (x64 build, master/worker, zlib, PCRE2, OpenSSL) | done | `nginx`, `nginx_master`, `nginx_tls`; WORKFLOW "Nginx" |
 | N3 | IPv6 sockets: loopback ::1, IPV6_V6ONLY and dual stack, the card's addresses | parked (steps 1 and 2 done: `ipv6_test`: ::1, IPv4-mapped addresses and dual stack, IPV6_V6ONLY, ports per family, AF_UNSPEC localhost; step 3, the card's addresses and AAAA queries, out of scope for now: ARCHITECTURE "Plan: IPv6") | ARCHITECTURE "Plan: IPv6"; Chromium probes AF_INET6 (BR) |
 | N4 | TCP buffers that grow: receive window auto-tuning | later | wanted, not scheduled (the owner); a socket's buffers are fixed at 64 KiB each way when it is made, which caps one download at 64 KiB per round trip (about 1.3 MB/s at 50 ms) where Windows grows the window; measure first |
@@ -6219,7 +6219,8 @@ milestone, test first against real Linux (CLEAN_ROOM "Linux").
   F_GETPIPE_SZ/F_SETPIPE_SZ, a full pipe takes a small write only when
   a page is free), the old `pipe` call, lseek (ESPIPE), dup, dup2, dup3,
   F_DUPFD(_CLOEXEC), close-on-exec per fd, O_NONBLOCK shared by dups
-  (F_SETFL). Signals (`lx::signal`, `lx::sigcalls`, on `lx_abi`, now a
+  (F_SETFL); several readers of one pipe take turns, each byte reaching
+  one of them (`lx_jobserver`, make's jobserver pattern). Signals (`lx::signal`, `lx::sigcalls`, on `lx_abi`, now a
   kernel dependency): rt_sigaction, rt_sigprocmask, rt_sigpending,
   rt_sigtimedwait, rt_sigreturn; SIGPIPE from a pipe with no reader;
   delivery on the way back from a system call (default actions, SIG_IGN,
@@ -7447,7 +7448,7 @@ Firefox and Safari are not supported for now.
       `--check` runs hello.exe there.
    11. Go.
 3. Done. gala's test programs headless in Node in CI, a third
-   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (113,
+   execution of the suite beside QEMU and gala-um: `WASM_PROGRAMS` (119,
    about a minute in all on 4 processors), run by `wasm-test` in CI's
    `wasm` job; a pool of started Workers (docs/GALA_WEB.md "Threads"),
    so a new thread starts in a millisecond or two instead of tens,
@@ -10751,6 +10752,22 @@ Each entry: what, why it matters, the structural fix, the owning item.
 
 ### Stopgaps (to replace)
 
+- **No page file on aarch64** (`mm::paging::WRITES_TRACKED`,
+  `nt::pagefile::create`): the page out keeps a page that was written
+  after its copy only by the page tables' dirty bit (ARCHITECTURE "The
+  page file", its invariant), and the aarch64 kernel's is a software
+  bit nothing sets on a write (FEAT_HAFDBS is off, and clean pages are
+  not mapped read-only to catch a first write). A page file there would
+  lose such writes, so the aarch64 kernel makes none (`pagefile: none
+  on this architecture ...`, `arm_pagefile_off`): its commit limit is
+  memory, and a machine short of memory fails commits instead of
+  paging. Structural fix: dirty tracking on aarch64, either hardware
+  (FEAT_HAFDBS: TCR_EL1.HD with DBM set in writable leaves, a clean page
+  being read-only until the processor marks it) or software (clean
+  pages read-only, the first write's permission fault setting DIRTY),
+  then the page file's aging made safe there and `WRITES_TRACKED` gone.
+  Item AR.
+
 - **USB serial adapters are polled** (nt::serial, `Usb` transport):
   the xHCI driver has no interrupter, so the `serial` kernel thread
   takes an open adapter's completed bulk transfers off the
@@ -10875,6 +10892,22 @@ Each entry: what, why it matters, the structural fix, the owning item.
   choice and the fallback goes. Item PK.
 
 ### Defects known, not yet fixed
+- **A zero NtDelayExecution never says it did not yield** (open): on
+  Windows a zero delay (or NtYieldExecution) with no other thread ready
+  returns STATUS_NO_YIELD_PERFORMED (measured: `timer_test` on the
+  `windows` job); gala's returns STATUS_SUCCESS whatever ran
+  (`wait::delay`'s poll, `nt_yield_execution`). Fix: have the
+  scheduler's yield say whether it switched, and return that status.
+- **Node's memory grows with thread starts under one Worker per thread**
+  (open, web platform): with `workers=thread` nearly every thread start
+  makes a new Worker (1604 for `threadchurn_test`'s 1600 threads), and
+  Node's resident memory reached 3.5-8.3 GiB in that scenario against
+  about 300 MiB with Workers as CPUs. It is outside the kernel's heap
+  (whose thread stacks and storage are freed: `web: thread stacks:`) and
+  predates that fix. Not yet known: whether ended Workers' memory is
+  leaked or only not yet given back by V8. Next: measure it across a
+  forced collection, then reuse a thread's ended Worker for the next
+  start (a pool) if Workers are what holds it. Item WA.
 - **`isa_test`'s boot scenario fails under TCG** (open): its case
   `addsd SNaN+QNaN` (an SNaN first operand, a QNaN second) gets the
   second operand's QNaN from QEMU 11.1.3's TCG, where the processor

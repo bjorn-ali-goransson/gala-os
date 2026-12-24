@@ -324,6 +324,12 @@ impl<T> ReservedVec<T> {
     pub fn clear(&mut self) {
         self.items.clear();
     }
+
+    /// Keeps the items `keep` says to (the capacity, so the reserved
+    /// room, stays).
+    pub fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.items.retain(keep);
+    }
 }
 
 impl<T> core::ops::Deref for ReservedVec<T> {

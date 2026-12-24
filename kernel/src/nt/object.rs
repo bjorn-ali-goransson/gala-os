@@ -386,6 +386,17 @@ pub struct Timer {
     /// SynchronizationTimer: a satisfied wait resets it.
     pub synchronization: bool,
     pub state: IrqMutex<TimerState>,
+    /// This timer among all timers (`Timer::serial`), as its queued APC
+    /// is tagged (`UserApc::timer`).
+    pub serial: u64,
+}
+
+impl Timer {
+    /// A new timer's serial: never 0 (an APC of no timer), never reused.
+    pub fn serial() -> u64 {
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 #[derive(Clone, Default)]

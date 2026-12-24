@@ -143,6 +143,9 @@ pub fn sizes(memory_pages: u64, free_clusters: u32) -> (u32, u32) {
 pub enum Created {
     /// Too little room: the free data area, in clusters.
     None(u32),
+    /// None on an architecture whose page tables keep no dirty bit
+    /// (`mm::paging::WRITES_TRACKED`).
+    Unsupported,
     /// Made: its size and maximum (pages), its runs of clusters.
     Made(u32, u32, usize),
     Failed(FsError),
@@ -153,6 +156,9 @@ pub enum Created {
 /// small.
 pub fn create(fs: &mut RamFs) -> Option<Created> {
     let (_, free) = fs.area_size()?;
+    if !platform::WRITES_TRACKED {
+        return Some(Created::Unsupported);
+    }
     let (_, memory) = platform::frame_stats();
     let (initial, max) = sizes(memory, free);
     if initial < MIN_PAGES {
@@ -170,6 +176,10 @@ pub fn report(created: Created) {
         Created::None(free) => crate::info!(
             "pagefile: none (the data area has {} MiB free; the commit limit is memory)",
             u64::from(free) * 4 / 1024
+        ),
+        Created::Unsupported => crate::info!(
+            "pagefile: none on this architecture (its page tables keep no dirty bit, which \
+             the page out needs: a write would be lost); the commit limit is memory"
         ),
         Created::Made(initial, max, runs) => crate::info!(
             "pagefile: created \\pagefile.sys of {} MiB (up to {} MiB) in {runs} runs of \

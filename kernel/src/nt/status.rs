@@ -186,6 +186,9 @@ impl NtStatus {
     pub const INVALID_CONNECTION: NtStatus = NtStatus(0xc000_0140);
     pub const INVALID_ADDRESS_COMPONENT: NtStatus = NtStatus(0xc000_0207);
     pub const ADDRESS_ALREADY_EXISTS: NtStatus = NtStatus(0xc000_020a);
+    /// STATUS_IO_TIMEOUT: a TCP peer that did not answer in time (AFD;
+    /// ws2_32's WSAETIMEDOUT).
+    pub const IO_TIMEOUT: NtStatus = NtStatus(0xc000_00b5);
     pub const CONNECTION_RESET: NtStatus = NtStatus(0xc000_020d);
     pub const CONNECTION_REFUSED: NtStatus = NtStatus(0xc000_0236);
     pub const NETWORK_UNREACHABLE: NtStatus = NtStatus(0xc000_023c);

@@ -45,7 +45,9 @@ const CANARY_WORDS: usize = 8;
 /// storage initialized; `RESTART`: `gala_thread_resume`, its storage
 /// kept), and whether a stack of it lives (1 from a Worker's start of it
 /// to that stack's end: a Worker that would start it waits for 0, so a
-/// moved thread never runs on two stacks).
+/// moved thread never runs on two stacks; with a Worker of its own, 1
+/// from `spawn` until that Worker left its stack after its end; an ended
+/// thread's stack is freed at 0: `reclaim`).
 #[repr(C)]
 pub struct Launch {
     tid: AtomicU32,
@@ -90,11 +92,50 @@ struct Slot {
     cpu: cpus::PerThread,
     /// A program thread (else a helper, or the boot thread).
     program: bool,
-    /// Its launch block (Workers as CPUs).
+    /// Its launch block (Workers as CPUs; its `live` word is also how a
+    /// Worker of one thread says it left the thread's stack).
     launch: Launch,
+    /// Its stack and storage, freed once it ended and no Worker is on
+    /// them (`reclaim`); None for the boot thread and once freed.
+    owned: Mutex<Option<Owned>>,
+}
+
+/// A thread's stack and thread-local storage, from the heap.
+struct Owned {
+    /// Held to be freed: the thread reaches it by its stack pointer.
+    _stack: Vec<u64>,
+    tls: Option<(core::ptr::NonNull<u8>, core::alloc::Layout)>,
+}
+
+// SAFETY: the storage pointer is the thread's block from the global
+// allocator, freed once (`reclaim`) by whichever thread finds the thread
+// ended; nothing else reaches it through this value.
+unsafe impl Send for Owned {}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if let Some((p, layout)) = self.tls.take() {
+            // SAFETY: allocated by `spawn_in` with this layout, freed here
+            // once; its thread has ended and no Worker is on it.
+            unsafe { std::alloc::dealloc(p.as_ptr(), layout) };
+        }
+    }
 }
 
 static SLOTS: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
+
+/// Ended threads whose stacks are not freed yet (`reclaim`).
+static ENDED: Mutex<Vec<Arc<Slot>>> = Mutex::new(Vec::new());
+
+/// Thread stacks made, and freed after their threads ended (the end of
+/// run's `web: thread stacks:` line).
+static STACKS_MADE: AtomicU64 = AtomicU64::new(0);
+static STACKS_FREED: AtomicU64 = AtomicU64::new(0);
+/// The most stacks held at once (made, not yet freed).
+static STACKS_PEAK: AtomicU64 = AtomicU64::new(0);
+/// Ended threads whose stacks could not be listed for freeing (no
+/// memory): kept for good.
+static STACKS_LOST: AtomicU64 = AtomicU64::new(0);
 
 std::thread_local! {
     static CURRENT: core::cell::Cell<Option<ThreadId>> = const { core::cell::Cell::new(None) };
@@ -122,6 +163,7 @@ fn new_slot(name: &'static str, start: Option<Start>, stack_low: usize, program:
             state: AtomicU32::new(FRESH),
             live: AtomicU32::new(0),
         },
+        owned: Mutex::new(None),
     }));
     // Id 0 is never used (the kernel's boot thread).
     ThreadId::from_raw(slots.len())
@@ -224,25 +266,27 @@ fn spawn_in(
     setup: impl FnOnce() + Send + 'static,
     program: bool,
 ) -> Result<ThreadId, SpawnError> {
+    // Ended threads' stacks first: what they free may serve this one.
+    reclaim();
     let mut stack: Vec<u64> = Vec::new();
     stack.try_reserve_exact(STACK / 8).map_err(|_| SpawnError::OutOfMemory)?;
     stack.resize(STACK / 8, 0);
     stack[..CANARY_WORDS].fill(CANARY);
-    // The thread's for good (its Worker ends with it; M1 leaks it then).
-    let stack = stack.leak();
+    // The thread's until it ended and its Worker left it (`reclaim`).
     let low = stack.as_ptr() as usize;
     let (size, align) = js::tls_layout();
+    let mut owned = Owned { _stack: stack, tls: None };
     let tls = if size == 0 {
         0
     } else {
         let layout = core::alloc::Layout::from_size_align(size, align.max(1))
             .map_err(|_| SpawnError::OutOfMemory)?;
-        // SAFETY: a non-zero size; the thread's storage for good.
+        // SAFETY: a non-zero size; the thread's storage, freed with
+        // `owned`.
         let p = unsafe { std::alloc::alloc_zeroed(layout) };
-        if p.is_null() {
-            return Err(SpawnError::OutOfMemory);
-        }
-        p as usize
+        let Some(p) = core::ptr::NonNull::new(p) else { return Err(SpawnError::OutOfMemory) };
+        owned.tls = Some((p, layout));
+        p.as_ptr() as usize
     };
     let run: Start = Box::new(move || {
         setup();
@@ -257,6 +301,16 @@ fn spawn_in(
         s.made_ns.store(raw_ns(), Relaxed);
         s.launch.top.store(top as u32, Relaxed);
         s.launch.tls.store(tls as u32, Relaxed);
+        *s.owned.lock().unwrap_or_else(|e| e.into_inner()) = Some(owned);
+        let made = STACKS_MADE.fetch_add(1, Relaxed) + 1;
+        STACKS_PEAK.fetch_max(made.saturating_sub(STACKS_FREED.load(Relaxed)), Relaxed);
+        if !(program && cpus::multiplexed()) {
+            // A Worker of its own is on its stack from its start until it
+            // ended (worker.mjs clears the word then: `gala_thread_live`).
+            // With Workers as CPUs a processor's Worker sets it and
+            // clears it each time it runs the thread's stack.
+            s.launch.live.store(1, Relaxed);
+        }
     }
     if program && cpus::multiplexed() {
         // Its first processor's Worker starts it (cpus.rs `RUN`).
@@ -272,6 +326,13 @@ fn spawn_in(
     let how = js::spawn(raw, top, tls, name);
     if how == js::Started::Not {
         crate::warn!("web: the page could not start thread {raw} ({name})");
+        // Never started: its stack is free at once.
+        if let Some(s) = &made {
+            s.launch.live.store(0, Relaxed);
+            if s.owned.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+                STACKS_FREED.fetch_add(1, Relaxed);
+            }
+        }
         return Err(SpawnError::OutOfMemory);
     }
     if let Some(s) = &made {
@@ -454,10 +515,100 @@ pub fn restart(id: u32) -> ! {
 
 /// Ends the calling thread: its processor goes to the next thread, its
 /// Worker unwinds and closes (with Workers as CPUs, its stack ends and
-/// its processor's Worker runs the next).
+/// its processor's Worker runs the next). Its stack and storage are
+/// freed by the next `reclaim` after its Worker left them.
 pub fn exit() -> ! {
+    if let Some(s) = current_if_known().and_then(slot)
+        && s.stack_low != 0
+    {
+        // What its storage points to, before the storage goes (freeing
+        // it runs no thread-local destructor).
+        super::jit::thread_ended();
+        let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        if ended.try_reserve(1).is_ok() {
+            ended.push(s);
+        } else {
+            STACKS_LOST.fetch_add(1, Relaxed);
+            drop(ended);
+            crate::warn!(
+                "web: thread {} ({}) ended with no memory to list its stack for freeing: its {} \
+                 KiB are kept for good",
+                s.launch.tid.load(Relaxed),
+                s.name,
+                STACK / 1024
+            );
+        }
+    }
     cpus::exit_thread();
     js::thread_exit()
+}
+
+/// Frees the stacks and storage of ended threads that no Worker is on
+/// any more (their launch block's `live` word 0): a Worker of one
+/// thread clears it once the thread's stack unwound (worker.mjs, after
+/// `gala_thread_exit`'s exception), a processor's Worker when the
+/// thread's stack ended. The thread's slot stays (its id and `stop`
+/// word are never reused).
+pub fn reclaim() {
+    let gone: Vec<Arc<Slot>> = {
+        let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        if gone.try_reserve(ended.len()).is_err() {
+            return;
+        }
+        ended.retain(|s| {
+            let left = s.launch.live.load(core::sync::atomic::Ordering::Acquire) == 0;
+            if left {
+                gone.push(s.clone());
+            }
+            !left
+        });
+        gone
+    };
+    for s in gone {
+        if s.owned.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+            STACKS_FREED.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// The address of thread `id`'s `live` word (`gala_thread_live`, for a
+/// Worker of one thread to clear once it left the thread's stack).
+pub fn live_word(id: u32) -> usize {
+    slot(ThreadId::from_raw(id as usize)).map_or(0, |s| &s.launch.live as *const AtomicU32 as usize)
+}
+
+/// `thread stacks: M made, F freed after their threads ended, H held
+/// (K KiB with their storage), at most P at once, W of ended threads
+/// waiting for their Worker to leave them[, L kept for good]` (`reclaim`
+/// first).
+pub fn stacks_report() -> impl core::fmt::Display {
+    reclaim();
+    let made = STACKS_MADE.load(Relaxed);
+    let freed = STACKS_FREED.load(Relaxed);
+    let waiting = ENDED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let lost = STACKS_LOST.load(Relaxed);
+    let held = made.saturating_sub(freed);
+    let (size, _) = js::tls_layout();
+    let kib = held * (STACK + size) as u64 / 1024;
+    let peak = STACKS_PEAK.load(Relaxed);
+    struct Line(u64, u64, u64, u64, u64, usize, u64);
+    impl core::fmt::Display for Line {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let Line(made, freed, held, kib, peak, waiting, lost) = *self;
+            write!(
+                f,
+                "thread stacks: {made} made, {freed} freed after their threads ended, {held} \
+                 held ({kib} KiB with their storage), at most {peak} at once, {waiting} of \
+                 ended threads waiting for their Worker to leave them"
+            )?;
+            if lost > 0 {
+                write!(f, ", {lost} kept for good (no memory to list them)")?;
+            }
+            Ok(())
+        }
+    }
+    Line(made, freed, held, kib, peak, waiting, lost)
 }
 
 /// Panics if the calling thread's stack overflowed into its canary.
@@ -466,7 +617,7 @@ fn check_stack(s: &Slot) {
         return;
     }
     // SAFETY: the canary words at the low end of this thread's own stack
-    // (leaked, never freed while the thread lives), read as plain u64s.
+    // (freed only after the thread ended: `reclaim`), read as plain u64s.
     let intact = (0..CANARY_WORDS)
         .all(|i| unsafe { (s.stack_low as *const u64).add(i).read_volatile() } == CANARY);
     if !intact {

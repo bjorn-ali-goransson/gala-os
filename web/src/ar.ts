@@ -382,6 +382,10 @@ export const ar: Record<string, string> = {
     "الساعة",
   "checked against the PL031 RTC":
     "مُتحقَّق منها مقابل PL031 RTC",
+  "The page file":
+    "ملف الترحيل",
+  "none yet: its page tables do not record writes, which paging out needs":
+    "لا يوجد بعد: جداول صفحاته لا تسجّل الكتابة، وهو ما يحتاجه ترحيل الصفحات إلى القرص",
   "User mode":
     "وضع المستخدم",
   "186 x64 test programs and 50 Linux ones pass as ARM64 builds":

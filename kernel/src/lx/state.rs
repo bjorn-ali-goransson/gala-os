@@ -90,6 +90,24 @@ pub struct PipeState {
     /// moved since the last report.
     pub read_events: u64,
     pub write_events: u64,
+    /// A reader is copying bytes it found at the front out to its
+    /// program (`begin_read` .. `end_read`): the copy is made without the
+    /// lock (a page of the program's may have to be read from disk), and
+    /// the bytes leave the pipe only once it succeeded (EFAULT leaves
+    /// them there: brk_test). Readers take turns, so no two copy the same
+    /// bytes (pipe(7): each byte reaches one reader; jobserver_test).
+    pub reading: bool,
+}
+
+/// What a reader found when it came for bytes (`PipeState::begin_read`).
+pub enum ReadStart {
+    /// Another reader is copying bytes out: wait for its `end_read`.
+    Busy,
+    /// No bytes (an end of file if no writer is left).
+    Empty,
+    /// Up to the count asked for, copied from the front; the reader holds
+    /// the turn until `end_read`.
+    Bytes(Vec<u8>),
 }
 
 impl PipeState {
@@ -105,8 +123,45 @@ impl PipeState {
         (self.head + self.data.len()).div_ceil(PIPE_PAGE) * PIPE_PAGE < self.capacity
     }
 
+    /// A read of up to `count` bytes starts: a copy of the bytes at the
+    /// front, and the turn (`reading`) until `end_read`.
+    pub fn begin_read(&mut self, count: usize) -> Result<ReadStart, AllocError> {
+        if self.reading {
+            return Ok(ReadStart::Busy);
+        }
+        let n = self.data.len().min(count);
+        if n == 0 {
+            return Ok(ReadStart::Empty);
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(n).map_err(|_| AllocError)?;
+        data.extend(self.data.iter().take(n));
+        self.reading = true;
+        Ok(ReadStart::Bytes(data))
+    }
+
+    /// The read `begin_read` started ends: its `n` bytes leave the pipe if
+    /// they reached the program (`copied`), else they stay at the front
+    /// for the next read. Either way the turn passes on.
+    pub fn end_read(&mut self, n: usize, copied: bool) {
+        self.reading = false;
+        if copied {
+            self.consumed(n);
+        } else {
+            // Readers waiting for the turn.
+            self.waiters.wake_all();
+        }
+    }
+
     /// `n` bytes were read from the front.
     pub fn consumed(&mut self, n: usize) {
+        if n > self.data.len() {
+            // Only a reader holding the turn consumes, and only what it
+            // found: more than the pipe holds is a broken turn, not a
+            // reason to stop the machine.
+            crate::error!("lx: pipe read consumed {n} bytes of {}", self.data.len());
+        }
+        let n = n.min(self.data.len());
         self.data.drain(..n);
         self.head = if self.data.is_empty() { 0 } else { (self.head + n) % PIPE_PAGE };
         self.changed_for_writers();
@@ -1106,6 +1161,7 @@ pub fn new_pipe() -> Result<KArc<Pipe>, AllocError> {
             waiters: WaitQueue::new(),
             read_events: 0,
             write_events: 0,
+            reading: false,
         }),
     })
 }
@@ -1152,6 +1208,25 @@ mod tests {
         let n = st.data.len();
         st.consumed(n);
         assert_eq!((st.head, st.free()), (0, PIPE_CAPACITY));
+    }
+
+    #[test]
+    fn pipe_readers_take_turns() {
+        // jobserver_test: a byte reaches one reader. The second reader of
+        // one byte waits while the first copies it out.
+        let pipe = new_pipe().unwrap();
+        let mut st = pipe.state.lock();
+        st.data.extend(b"ab");
+        let Ok(ReadStart::Bytes(a)) = st.begin_read(1) else { panic!("first reader") };
+        assert_eq!(a, b"a");
+        assert!(matches!(st.begin_read(1), Ok(ReadStart::Busy)));
+        // A copy into a bad buffer (EFAULT) leaves the byte there.
+        st.end_read(1, false);
+        let Ok(ReadStart::Bytes(again)) = st.begin_read(2) else { panic!("second reader") };
+        assert_eq!(again, b"ab");
+        st.end_read(2, true);
+        assert!(st.data.is_empty());
+        assert!(matches!(st.begin_read(1), Ok(ReadStart::Empty)));
     }
 
     #[test]

@@ -560,6 +560,18 @@ fn poll_events(state: &EndpointState) -> u32 {
     events
 }
 
+/// Why a connection attempt failed, for AFD_POLL_CONNECT_ERR's status
+/// (the poll entry's, and WSAEnumNetworkEvents' FD_CONNECT error):
+/// STATUS_IO_TIMEOUT when the stack gave up on the peer (ws2_32's
+/// WSAETIMEDOUT), else STATUS_CONNECTION_REFUSED (WSAECONNREFUSED).
+fn connect_failure(state: &EndpointState) -> NtStatus {
+    let Some(id) = *state.socket.lock() else { return NtStatus::CONNECTION_REFUSED };
+    match tcp::readiness(id) {
+        Ok(r) if r.timed_out => NtStatus::IO_TIMEOUT,
+        _ => NtStatus::CONNECTION_REFUSED,
+    }
+}
+
 /// The AFD_POLL_* events of FD_CONNECT: WSAEventSelect reports them once
 /// per socket (Windows documents no function that re-enables FD_CONNECT),
 /// where the others are recorded again while they hold.
@@ -609,15 +621,28 @@ pub fn event_select(socket: &ObjectRef, event: Option<ObjectRef>, mask: u32) -> 
 /// the selection's lock, as documented ("copying the network event
 /// record, clearing it and resetting any associated event object are
 /// atomic"): what `check_select` records after it signals again.
-pub fn get_events(socket: &ObjectRef, event: Option<&ObjectRef>) -> Result<u32, NtStatus> {
+///
+/// With AFD_POLL_CONNECT_ERR recorded, also why the connection attempt
+/// failed (`connect_failure`: the status afd_get_events_params gives
+/// that event).
+pub fn get_events(
+    socket: &ObjectRef,
+    event: Option<&ObjectRef>,
+) -> Result<(u32, Option<NtStatus>), NtStatus> {
     let ObjectBody::Socket(endpoint) = &socket.body else { return Err(NtStatus::INVALID_HANDLE) };
     let state = &endpoint.state;
-    let _select = state.select.lock();
-    let recorded = state.recorded.swap(0, Ordering::AcqRel);
-    if let Some(e) = event {
-        wait::set_signal(e, 0);
-    }
-    Ok(recorded)
+    let recorded = {
+        let _select = state.select.lock();
+        let recorded = state.recorded.swap(0, Ordering::AcqRel);
+        if let Some(e) = event {
+            wait::set_signal(e, 0);
+        }
+        recorded
+    };
+    // Outside the selection's lock, which `check_select` takes after the
+    // stack's (`poll_events`).
+    let failure = (recorded & AFD_POLL_CONNECT_ERR != 0).then(|| connect_failure(state));
+    Ok((recorded, failure))
 }
 
 /// Reports a finished request: IO_STATUS_BLOCK, event, the endpoint's own
@@ -861,6 +886,10 @@ fn poll_once(
             out.resize(at + l.poll_entry(), 0);
             l.put_ptr(&mut out, at, *handle);
             out[at + l.poll_events()..][..4].copy_from_slice(&events.to_le_bytes());
+            if events & AFD_POLL_CONNECT_ERR != 0 {
+                let status = connect_failure(state).0;
+                out[at + l.poll_status()..][..4].copy_from_slice(&status.to_le_bytes());
+            }
             count += 1;
         }
     }
@@ -1542,6 +1571,8 @@ pub fn status_of(e: NetError) -> NtStatus {
         NetError::OverQuota => NtStatus::QUOTA_EXCEEDED,
         NetError::NoSocket => NtStatus::INVALID_HANDLE,
         NetError::TooLarge => NtStatus::INVALID_BUFFER_SIZE,
+        // WSAETIMEDOUT in ws2_32.
+        NetError::TimedOut => NtStatus::IO_TIMEOUT,
     }
 }
 

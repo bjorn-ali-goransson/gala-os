@@ -47,14 +47,19 @@ pub fn read_u32(at: Address, offset: u8) -> u32 {
     data.read()
 }
 
+/// Writes the 16-bit register at `offset` (even): the command register
+/// (decoding, bus mastering) and the halves of a BAR being sized
+/// (`arch::pci`). The data port's halfword is the register's within its
+/// dword (0xcfc or 0xcfe).
 pub fn write_u16(at: Address, offset: u8, value: u16) {
     let _guard = CONFIG.lock();
-    // SAFETY: only called for the command register (see `enable`), with
-    // bits that turn on decoding and bus mastering for a device whose
-    // driver owns it; nothing else is written.
-    let (mut address, mut data) =
-        unsafe { (Port::<u32>::new(CONFIG_ADDRESS), Port::<u16>::new(CONFIG_DATA + 2)) };
-    debug_assert_eq!(offset, COMMAND);
+    // SAFETY: `arch::pci` writes only the command register and the BARs
+    // of a device whose driver owns it, before it uses them; the lock
+    // keeps the address/data pair consistent.
+    let (mut address, mut data) = unsafe {
+        (Port::<u32>::new(CONFIG_ADDRESS), Port::<u16>::new(CONFIG_DATA + u16::from(offset & 2)))
+    };
+    debug_assert!(offset == COMMAND || (0x10..0x28).contains(&offset), "{offset:#x}");
     address.write(config_address(at, offset));
     data.write(value);
 }

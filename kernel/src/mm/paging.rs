@@ -15,6 +15,17 @@ pub const ENTRIES: usize = 512;
 pub const SIZE_2M: u64 = 2 * 1024 * 1024;
 pub const SIZE_1G: u64 = 1024 * 1024 * 1024;
 
+/// Whether this architecture's page tables record a write to a page (a
+/// dirty bit the processor sets), which the page file's page out relies
+/// on (`UserSpace::page_out`: a page written after its copy stays). On
+/// x86-64 the processor sets D. On aarch64 `vmsa::DIRTY` is a software
+/// bit that nothing sets on a write (FEAT_HAFDBS is not turned on, and
+/// clean pages are not mapped read-only to catch the first write), so a
+/// write between the page out's copy and its unmapping would be lost:
+/// there the system has no page file (`nt::pagefile::create`). A
+/// stopgap, ROADMAP "Known issues and stopgaps".
+pub const WRITES_TRACKED: bool = !cfg!(target_arch = "aarch64");
+
 /// Memory types, as indices into the PAT layout programmed by the arch layer
 /// (`arch::paging::PAT_VALUE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

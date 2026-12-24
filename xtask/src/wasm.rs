@@ -528,6 +528,7 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
     "sync_test",
     "sysinfo_test",
     "thread_test",
+    "threadchurn_test",
     "threadinfo_test",
     "threadinput_test",
     "threadpool_test",
@@ -550,12 +551,17 @@ pub(crate) const WASM_PROGRAMS: &[&str] = &[
 
 /// Lines a program of WASM_PROGRAMS has on the web beside its
 /// scenario's: revocation_test's CRL server is this machine's, which
-/// WinHTTP reaches over gala's sockets, not the page's fetch.
-const WEB_LINES: &[(&str, &str)] = &[(
-    "revocation_test",
-    "http: http://127.0.0.1:8460 is this machine (a loopback host): its requests go to gala's \
-     own sockets",
-)];
+/// WinHTTP reaches over gala's sockets, not the page's fetch;
+/// threadchurn_test's ended threads gave their host stacks back
+/// (threads.rs `reclaim`; the run's end says how many).
+const WEB_LINES: &[(&str, &str)] = &[
+    (
+        "revocation_test",
+        "http: http://127.0.0.1:8460 is this machine (a loopback host): its requests go to \
+         gala's own sockets",
+    ),
+    ("threadchurn_test", " freed after their threads ended, "),
+];
 
 /// Programs of WASM_PROGRAMS that also run with `x64wasm=diff`
 /// (`wasm_diff_<name>`; ARCHITECTURE "The translator to WebAssembly"):
@@ -606,6 +612,7 @@ pub(crate) const WASM_CPU1_TWINS: &[&str] =
 pub(crate) const WASM_THREAD_TWINS: &[&str] = &[
     "cpus_test",
     "thread_test",
+    "threadchurn_test",
     "apc_test",
     "wait_test",
     "smp_test",
@@ -898,6 +905,7 @@ pub(crate) fn wasm_scenarios() -> Result<Vec<Scenario>> {
         let mut more = vec![String::from("web: workers: one per thread (workers=thread)")];
         more.extend(workers_lines(program, 2, false));
         more.extend(compile_lines(program, false));
+        more.extend(WEB_LINES.iter().filter(|l| l.0 == program).map(|l| l.1.to_string()));
         all.push(program_scenario(program, "thread_", "workers=thread", &more)?);
     }
     for &base in WASM_LX_PROGRAMS {

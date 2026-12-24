@@ -72,13 +72,13 @@ pub fn read_u32(at: Address, offset: u8) -> u32 {
     }
 }
 
-/// Writes the 16-bit register at `offset` (the command register: `arch::pci`
-/// writes nothing else).
+/// Writes the 16-bit register at `offset` (even: the command register,
+/// or a half of a BAR being sized; `arch::pci` writes nothing else).
 pub fn write_u16(at: Address, offset: u8, value: u16) {
     if let Some(addr) = register(at, offset) {
         // SAFETY: as `read_u32`; the halfword at `offset` of the dword
-        // `register` found (the command register: decoding and bus
-        // mastering for a device whose driver owns it).
+        // `register` found (the command register or a BAR of a device
+        // whose driver owns it, written before it uses it).
         unsafe { ((addr + u64::from(offset & 2)) as *mut u16).write_volatile(value) }
     }
 }

@@ -161,6 +161,9 @@ pub enum ParseError {
     Truncated,
     /// Push or collections nested deeper than the parser keeps.
     TooDeep,
+    /// A report longer than `MAX_REPORT_BITS` (Report Size times Report
+    /// Count past what a field's bit offset can address).
+    TooLarge,
     /// No X and Y of the Generic Desktop page in any input report.
     NoPointer,
     /// No touch screen collection (Digitizers page, Touch Screen) with
@@ -225,6 +228,10 @@ const COLLECTIONS: usize = 8;
 pub const PAGE_DESKTOP: u16 = 0x01;
 pub const PAGE_BUTTON: u16 = 0x09;
 pub const PAGE_DIGITIZER: u16 = 0x0d;
+/// The longest report the parser lays out, in bits: a field's offset is
+/// a u16 (`Field::offset`), so 8 KiB. A descriptor declaring a longer
+/// one is refused (`ParseError::TooLarge`), and the interface with it.
+const MAX_REPORT_BITS: u64 = 1 << 16;
 const USAGE_X: u16 = 0x30;
 const USAGE_Y: u16 = 0x31;
 const USAGE_WHEEL: u16 = 0x38;
@@ -308,17 +315,23 @@ pub fn walk(desc: &[u8], mut f: impl FnMut(&Item)) -> Result<bool, ParseError> {
                 } else {
                     g.logical_max
                 };
-                for i in 0..g.count {
-                    let offset = offsets[slot].2;
-                    offsets[slot].2 += g.size;
-                    if constant || !variable || g.size == 0 || g.size > 32 {
-                        continue;
-                    }
+                // The item's bits, bounded before any is walked: Report
+                // Size and Count are 32-bit globals a device sets freely.
+                let start = offsets[slot].2;
+                let bits = u64::from(g.size) * u64::from(g.count);
+                if u64::from(start) + bits > MAX_REPORT_BITS {
+                    return Err(ParseError::TooLarge);
+                }
+                offsets[slot].2 = start + bits as u32;
+                let fields =
+                    if constant || !variable || g.size == 0 || g.size > 32 { 0 } else { g.count };
+                for i in 0..fields {
+                    let offset = start + i * g.size;
                     let usage = if n_usages > 0 {
                         Some(usages[(i as usize).min(n_usages - 1)])
                     } else {
                         usage_min
-                            .map(|min| min + i)
+                            .and_then(|min| min.checked_add(i))
                             .filter(|u| usage_max.is_none_or(|max| *u <= max))
                     };
                     let Some(usage) = usage else { continue };
@@ -739,6 +752,25 @@ mod tests {
         let report = [1, 0b10, 0xfb, 0xcf, 0x12, 1];
         assert_eq!(l.decode(&report), Some(Event::Pointer { dx: -5, dy: 300, buttons: 2, dz: 1 }));
         assert_eq!(l.decode(&[2, 0, 0, 0, 0, 0]), None);
+    }
+
+    /// Report Size and Report Count are 32-bit globals: a descriptor
+    /// that declares a report larger than a field offset can address (u16
+    /// bits) is refused rather than walked field by field.
+    #[test]
+    fn oversized_reports_are_refused() {
+        // Report Size 0xffffffff, Report Count 2, Input (Constant).
+        let desc = [0x77, 0xff, 0xff, 0xff, 0xff, 0x95, 0x02, 0x81, 0x01];
+        assert_eq!(parse_mouse(&desc), Err(ParseError::TooLarge));
+        // Report Size 1, Report Count 0xffffffff, Input (Data, Variable).
+        let desc = [0x75, 0x01, 0x97, 0xff, 0xff, 0xff, 0xff, 0x81, 0x02];
+        assert_eq!(parse_mouse(&desc), Err(ParseError::TooLarge));
+        // Report Size 0 and a huge count: no bits, no fields.
+        let desc = [0x75, 0x00, 0x97, 0xff, 0xff, 0xff, 0xff, 0x81, 0x02];
+        assert_eq!(parse_mouse(&desc), Err(ParseError::NoPointer));
+        // A usage range at the top of the 32-bit usage space.
+        let desc = [0x1b, 0xfe, 0xff, 0xff, 0xff, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02];
+        assert_eq!(parse_mouse(&desc), Err(ParseError::NoPointer));
     }
 
     #[test]

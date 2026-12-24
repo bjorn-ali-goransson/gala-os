@@ -29,7 +29,7 @@ use super::errno::{
 use super::file;
 use super::sigcalls;
 use super::socket;
-use super::state::{self, Fd, LxProcess, Object, PIPE_MAX, PIPE_PAGE, Stream};
+use super::state::{self, Fd, LxProcess, Object, PIPE_MAX, PIPE_PAGE, ReadStart, Stream};
 use super::syscalls::{self, nr};
 use super::time;
 use super::unix;
@@ -878,37 +878,35 @@ fn read(call: &Call<'_>, fd: u64, buf: u64, count: u64) -> Result {
             if count == 0 {
                 return Ok(0);
             }
-            // Copied out before it is taken: a read into a bad buffer
-            // leaves the bytes in the pipe (EFAULT; brk_test's probes).
-            let mut data = Vec::new();
+            // Copied out before it is taken, holding the pipe's read turn:
+            // a read into a bad buffer leaves the bytes in the pipe
+            // (EFAULT; brk_test's probes), and no other reader copies the
+            // same bytes meanwhile (jobserver_test).
             let me = platform::current();
-            {
+            let data = {
                 let mut st = pipe.state.lock();
-                let n = (st.data.len() as u64).min(count) as usize;
-                if data.try_reserve_exact(n).is_err() {
-                    return Err(ENOMEM);
-                }
-                data.extend(st.data.iter().take(n));
-                if data.is_empty() {
-                    if st.writers == 0 {
-                        return Ok(0);
+                match st.begin_read(count as usize).map_err(|_| ENOMEM)? {
+                    ReadStart::Bytes(data) => data,
+                    ReadStart::Empty if st.writers == 0 => return Ok(0),
+                    ReadStart::Empty if f.nonblock() => return Err(EAGAIN),
+                    // Woken by a write, the last writer's close or the
+                    // end of another reader's turn.
+                    ReadStart::Empty | ReadStart::Busy => {
+                        st.waiters.add(me)?;
+                        super::wait::prepare(call, None);
+                        drop(st);
+                        let r = super::wait::block(call);
+                        pipe.state.lock().waiters.remove(me);
+                        r?;
+                        continue;
                     }
-                    if f.nonblock() {
-                        return Err(EAGAIN);
-                    }
-                    // Woken by a write or the last writer's close.
-                    st.waiters.add(me)?;
-                    super::wait::prepare(call, None);
                 }
+            };
+            let copied = call.process.write(buf, &data).is_ok();
+            pipe.state.lock().end_read(data.len(), copied);
+            if !copied {
+                return Err(EFAULT);
             }
-            if data.is_empty() {
-                let r = super::wait::block(call);
-                pipe.state.lock().waiters.remove(me);
-                r?;
-                continue;
-            }
-            call.process.write(buf, &data).map_err(|_| EFAULT)?;
-            pipe.state.lock().consumed(data.len());
             return Ok(data.len() as u64);
         },
     }

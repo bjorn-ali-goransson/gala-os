@@ -299,6 +299,14 @@ pub fn log_stats() {
         polls,
         sockets,
     );
+    // Peers TCP gave up on (`tcp::Stack::give_up`): only when any.
+    let gave_up = tcp::GAVE_UP.each_ref().map(|n| n.load(Ordering::Relaxed));
+    if gave_up.iter().any(|&n| n > 0) {
+        info!(
+            "net: tcp gave up on {} connects, {} handshakes, {} connections with data unacknowledged, {} closing connections",
+            gave_up[0], gave_up[1], gave_up[2], gave_up[3]
+        );
+    }
     if CARD.load(Ordering::Relaxed) {
         crate::usb::log_net_stats();
     }

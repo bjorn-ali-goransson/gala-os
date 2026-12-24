@@ -480,7 +480,13 @@ fn collect_stopped(
             Err(None) => return Err(Refusal::NoMemory),
         }
         if let ObjectBody::Timer(t) = &object.body {
-            let state = t.state.lock().clone();
+            let mut state = t.state.lock().clone();
+            // A disarmed timer's routine is not carried: it only named
+            // where its last APC was queued (`nt::timer`), and queued
+            // APCs are carried without their timer.
+            if state.due.is_none() {
+                state.apc = None;
+            }
             p.timers.try_push((i as u32, state))?;
         }
         if let ObjectBody::Pipe(end) = &object.body
@@ -604,7 +610,9 @@ fn needs(object: &ObjectRef) -> Result<Vec<ObjectRef>, AllocError> {
             }
         }
         ObjectBody::Timer(t) => {
-            let apc = t.state.lock().apc.as_ref().map(|a| a.0.clone());
+            let state = t.state.lock();
+            let apc = state.apc.as_ref().filter(|_| state.due.is_some()).map(|a| a.0.clone());
+            drop(state);
             if let Some(thread) = apc {
                 out.try_push(thread)?;
             }
@@ -804,7 +812,9 @@ fn check_object(
             }
         }
         ObjectBody::Timer(t) => {
-            let apc = t.state.lock().apc.as_ref().map(|a| a.0.clone());
+            let state = t.state.lock();
+            let apc = state.apc.as_ref().filter(|_| state.due.is_some()).map(|a| a.0.clone());
+            drop(state);
             if let Some(thread) = apc
                 && !p.threads.iter().any(|t| KArc::ptr_eq(&t.object, &thread))
             {
@@ -1569,6 +1579,7 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
             dispatcher: Dispatcher::new(t.signal),
             synchronization: t.synchronization,
             state: IrqMutex::new(state),
+            serial: Timer::serial(),
         }))?;
         name(&o, t.head.name)?;
         if t.due.is_some() {

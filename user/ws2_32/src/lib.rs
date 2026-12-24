@@ -206,6 +206,7 @@ const WSAEADDRINUSE: u32 = 10048;
 const WSAEADDRNOTAVAIL: u32 = 10049;
 const WSAENETUNREACH: u32 = 10051;
 const WSAECONNRESET: u32 = 10054;
+const WSAETIMEDOUT: u32 = 10060;
 const WSAENOBUFS: u32 = 10055;
 const WSAENOTCONN: u32 = 10057;
 const WSAESHUTDOWN: u32 = 10058;
@@ -297,6 +298,9 @@ fn wsa_error(status: u32) -> u32 {
         0xc000_0120 => WSA_OPERATION_ABORTED,
         0xc000_00a3 => WSAEWOULDBLOCK,
         0xc000_0236 => WSAECONNREFUSED,
+        // STATUS_IO_TIMEOUT: the peer did not answer in time (a connect,
+        // or data never acknowledged).
+        0xc000_00b5 => WSAETIMEDOUT,
         0xc000_020d => WSAECONNRESET,
         0xc000_020a => WSAEADDRINUSE,
         0xc000_0207 => WSAEADDRNOTAVAIL,
@@ -1604,7 +1608,8 @@ pub extern "system" fn setsockopt(
 }
 
 /// SO_ERROR: a connect that failed (a non-blocking one, reported by
-/// select's except set) is WSAECONNREFUSED; otherwise 0. Asked of AFD
+/// select's except set) is why it failed (WSAECONNREFUSED, or
+/// WSAETIMEDOUT when nobody answered: the poll entry's status); otherwise 0. Asked of AFD
 /// with a poll that does not wait (AFD_POLL_CONNECT_FAIL). The error is
 /// kept while the socket stays failed (Windows clears it on read; a
 /// failed socket is only closed after, as Python and libuv do).
@@ -1620,7 +1625,10 @@ fn socket_error(s: Socket) -> i32 {
     }
     let ready = u32::from_le_bytes([output[8], output[9], output[10], output[11]]);
     if ready != 0 && afd::get_poll(&output, 0).1 & AFD_POLL_CONNECT_FAIL != 0 {
-        WSAECONNREFUSED as i32
+        match afd::get_poll_status(&output, 0) {
+            0 => WSAECONNREFUSED as i32,
+            status => wsa_error(status) as i32,
+        }
     } else {
         0
     }
@@ -3529,7 +3537,9 @@ pub extern "system" fn WSAEnumNetworkEvents(s: usize, event: usize, out: *mut u8
             result[0] |= fd;
         }
         if bit == 4 && flags & 0x100 != 0 {
-            result[1 + bit] = WSAECONNREFUSED as i32;
+            // AFD_POLL_CONNECT_ERR's status (bit 8): why it failed.
+            let status = u32::from_le_bytes([got[36], got[37], got[38], got[39]]);
+            result[1 + bit] = if status == 0 { WSAECONNREFUSED } else { wsa_error(status) } as i32;
         }
         if bit == 5 && flags & 0x10 != 0 {
             result[1 + bit] = WSAECONNRESET as i32;

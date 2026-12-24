@@ -166,6 +166,8 @@ fn errno_of(e: NetError) -> u16 {
         // Over the process's quota (socket(7)'s "no buffer space").
         NetError::OverQuota => ENOBUFS,
         NetError::TooLarge => super::errno::EMSGSIZE,
+        // tcp(7): the peer did not answer (a connect, or data unacknowledged).
+        NetError::TimedOut => super::errno::ETIMEDOUT,
     }
 }
 

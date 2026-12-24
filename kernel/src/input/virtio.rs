@@ -168,7 +168,9 @@ impl VirtioInput {
         }
         if d.kind == Kind::Touch {
             let (lo, hi) = d.abs_info(ABS_MT_SLOT);
-            d.slots = usize::try_from(hi - lo + 1).unwrap_or(1).max(1);
+            // The device's range: i64, as hi - lo + 1 overflows i32 for
+            // i32::MIN..=i32::MAX.
+            d.slots = slot_count(lo, hi);
         }
         d.dev.setup_queue(EVENTQ, SLOTS, EVENT, true)?;
         d.dev.start();
@@ -248,5 +250,24 @@ impl VirtioInput {
         if any {
             self.dev.notify(EVENTQ);
         }
+    }
+}
+
+/// A touch screen's slots from its ABS_MT_SLOT range `lo..=hi` (at least
+/// 1, a range the device gave backwards included).
+fn slot_count(lo: i32, hi: i32) -> usize {
+    usize::try_from(i64::from(hi) - i64::from(lo) + 1).unwrap_or(1).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slot_count;
+
+    #[test]
+    fn slot_ranges_never_overflow() {
+        assert_eq!(slot_count(0, 9), 10);
+        assert_eq!(slot_count(5, 2), 1);
+        assert_eq!(slot_count(i32::MIN, i32::MAX), 1 << 32);
+        assert_eq!(slot_count(i32::MAX, i32::MIN), 1);
     }
 }
