@@ -4134,8 +4134,10 @@ one flat structure, 120 bytes plus the extensions its flags name:
   it, is tried in turn as documented (`c:\program files\sub dir\program
   name` tries c:\program.exe, c:\program files\sub.exe, ...\sub
   dir\program.exe, then ...\program name.exe), the first that is a file
-  winning; when none is, the first candidate fails as before
-  (`process_test`). The kernel's `process <name> (pid N, ...): starting`
+  winning; when none is, the first candidate fails as before. When a
+  candidate past the first blank wins, the child's command line has
+  that part quoted, as Windows hands it (measured: `c:\a b\prog name
+  arg` reaches the child as `"c:\a b\prog name" arg`) (`process_test`). The kernel's `process <name> (pid N, ...): starting`
   line names the file that was taken.
 - **Run level** (kernel32): the image's manifest (RT_MANIFEST 1, else
   `<image>.manifest` beside it, read by the activation-context parser,
@@ -7494,9 +7496,12 @@ reads like a gap in the DLL and not a gap in the list.
   call) and kernel32's condition variables sleep there, so a word is
   woken whichever DLL changed it (OffReg.dll takes its SRW lock and
   one-time initialization from ntdll, programs from kernel32). A
-  forwarder's module part is everything before its last dot, with
-  `.dll` always added (`windows.storage.Func` is windows.storage.dll's
-  Func; `loader_test`'s `testdll.dot.gala_add`). A
+  forwarder's module part is everything before its last dot, named as
+  LoadLibrary names a module: `.dll` is added only when it has no
+  extension, so `testdll.dot.gala_add` is the gala_add of a file named
+  `testdll.dot`, and with only `testdll.dot.dll` beside it the forwarder
+  is STATUS_ENTRYPOINT_NOT_FOUND (both measured on Windows by
+  `loader_test`). A
   forwarder to a function gala lacks resolves to nothing: GetProcAddress
   is NULL and an import of it is a missing export in the ledger (under
   the API set's name), as an absent export would be; it works once the

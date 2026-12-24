@@ -810,10 +810,13 @@ const SPACED_WORD: &[u8; 13] = b" spaced-child";
 /// documented candidates are tried in order (`<temp>\gala.exe`,
 /// `<temp>\gala ps.exe`, `<temp>\gala ps ü\sub.exe`, `<temp>\gala ps
 /// ü\sub dir\prog.exe`, `<temp>\gala ps ü\sub dir\prog name.exe`), the
-/// last of which is a copy of this program; the child, given the whole
-/// line, checks GetModuleFileNameA's truncation of its path that is not
-/// ASCII ([`ansi_file_name`]) and exits with the line's length (or
-/// 0x10000 + the size that answered wrong).
+/// last of which is a copy of this program. The child's line has the
+/// part that named it quoted (measured on Windows: `"<temp>\gala ps
+/// ü\sub dir\prog name" spaced-child`, two units longer than the line
+/// sent); the child checks GetModuleFileNameA's truncation of its path
+/// that is not ASCII ([`ansi_file_name`]) and exits with its line's
+/// length, or 0x20000 + it if the line does not start with that quote,
+/// or 0x10000 + the size that answered wrong.
 fn spaced(c: &mut Checks, path: &[u16; 260], n: usize) -> Result<(), u32> {
     // SAFETY: documented calls with NUL-terminated paths of ours.
     unsafe {
@@ -880,7 +883,7 @@ fn spaced(c: &mut Checks, path: &[u16; 260], n: usize) -> Result<(), u32> {
         RemoveDirectoryW(sub.as_ptr());
         RemoveDirectoryW(top.as_ptr());
         c.ok(started, error.into())?;
-        c.eq(code.into(), end as u64)?;
+        c.eq(code.into(), end as u64 + 2)?;
     }
     Ok(())
 }
@@ -1006,7 +1009,12 @@ pub extern "C" fn mainCRTStartup() -> ! {
     };
     if line.ends_with(&SPACED_WORD.map(u16::from)) {
         info_line(b"spaced: the child's line", line);
-        let code = ansi_file_name().map_or_else(|bad| 0x1_0000 + bad, |()| line.len() as u32);
+        let quoted = line.first() == Some(&u16::from(b'"'));
+        let code = match ansi_file_name() {
+            Err(bad) => 0x1_0000 + bad,
+            Ok(()) if !quoted => 0x2_0000 + line.len() as u32,
+            Ok(()) => line.len() as u32,
+        };
         // SAFETY: ends the process.
         unsafe { ExitProcess(code) }
     }

@@ -117,8 +117,17 @@ fn locate(name: PathBuf) -> Result<PathBuf, u32> {
 /// files\sub.exe, c:\program files\sub dir\program.exe, then c:\program
 /// files\sub dir\program name.exe) -- each with `.exe` appended if it
 /// has no extension, the first that is a file winning. When none is, the
-/// first candidate stands, failing as it always did.
-fn find_program(application: *const u16, command_line: *const u16) -> Result<PathBuf, u32> {
+/// first candidate stands, failing as it always did. `quote` is set to
+/// the end of the line's part that named the program when a candidate
+/// after the first won (0 otherwise): Windows hands the child that part
+/// quoted (measured: `c:\a b\prog name arg` reaches the child as
+/// `"c:\a b\prog name" arg`).
+fn find_program(
+    application: *const u16,
+    command_line: *const u16,
+    quote: &mut usize,
+) -> Result<PathBuf, u32> {
+    *quote = 0;
     let mut name = PathBuf::new();
     if !application.is_null() {
         name.push(wide_slice(application))?;
@@ -156,6 +165,7 @@ fn find_program(application: *const u16, command_line: *const u16) -> Result<Pat
         if let Ok(p) = locate(candidate)
             && is_file(&p)
         {
+            *quote = end;
             return Ok(p);
         }
     }
@@ -165,6 +175,27 @@ fn find_program(application: *const u16, command_line: *const u16) -> Result<Pat
         return search(&name);
     }
     Ok(name)
+}
+
+/// `line` with its first `end` units in quotes, NUL-terminated, in
+/// pages of its own (VirtualFree's): None without the memory.
+fn quote_program(line: &[u16], end: usize) -> Option<*mut u16> {
+    let units = line.len() + 3;
+    let w = VirtualAlloc(core::ptr::null_mut(), units * 2, 0x3000, 4).cast::<u16>();
+    if w.is_null() {
+        return None;
+    }
+    let quote = u16::from(b'"');
+    // SAFETY: `units` zeroed units of ours: a quote, the program's part,
+    // a quote, the rest and the NUL.
+    unsafe {
+        let out = core::slice::from_raw_parts_mut(w, units);
+        out[0] = quote;
+        out[1..=end].copy_from_slice(&line[..end]);
+        out[end + 1] = quote;
+        out[end + 2..units - 1].copy_from_slice(&line[end..]);
+    }
+    Some(w)
 }
 
 /// Whether `path` names an existing file (not a directory).
@@ -495,7 +526,8 @@ fn create_process(
         unsupported(b"kernel32.dll!CreateProcessW(flags)", unknown.into());
     }
     // The image: as given (with a directory), or searched for.
-    let program = match find_program(application, command_line) {
+    let mut quote = 0;
+    let program = match find_program(application, command_line, &mut quote) {
         Ok(p) => p,
         Err(e) => return fail_with(e, FALSE),
     };
@@ -521,7 +553,7 @@ fn create_process(
         return fail_with(ERROR_ELEVATION_REQUIRED, FALSE);
     }
     // The command line (the application name if there is none).
-    let line: &[u16] =
+    let given: &[u16] =
         if command_line.is_null() { wide_slice(application) } else { wide_slice(command_line) };
     // The current directory, with a trailing backslash.
     let mut cwd = PathBuf::new();
@@ -577,6 +609,27 @@ fn create_process(
     // SAFETY: the caller's STARTUPINFOW.
     let own_std =
         !startup.is_null() && unsafe { startup_flags(startup) } & STARTF_USESTDHANDLES != 0;
+    // A program found past the first blank of an unquoted line: the
+    // child's line has that part quoted, as on Windows.
+    let quoted = if quote > 0 {
+        match quote_program(given, quote) {
+            Some(q) => q,
+            None => {
+                if own_env {
+                    FreeEnvironmentStringsW(env);
+                }
+                return fail_with(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+            }
+        }
+    } else {
+        core::ptr::null_mut()
+    };
+    let line: &[u16] = if quoted.is_null() {
+        given
+    } else {
+        // SAFETY: quote_program wrote given.len() + 2 units and a NUL.
+        unsafe { core::slice::from_raw_parts(quoted, given.len() + 2) }
+    };
     let mut p = [0u8; 184];
     let mut put = |at: usize, v: u64| p[at..at + 8].copy_from_slice(&v.to_le_bytes());
     put(0, image.chars.as_ptr() as u64);
@@ -670,6 +723,9 @@ fn create_process(
     let status = unsafe { GalaCreateProcess(p.as_mut_ptr()) };
     if own_env {
         FreeEnvironmentStringsW(env);
+    }
+    if !quoted.is_null() {
+        VirtualFree(quoted.cast(), 0, 0x8000);
     }
     if status != STATUS_SUCCESS {
         return fail(status, FALSE);

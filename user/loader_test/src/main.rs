@@ -1097,37 +1097,36 @@ fn run() -> Result<(), u32> {
     remove_path(&rel_dir, true);
 
     // A forwarder to a module whose name has a dot: testdll's
-    // gala_dotted_add is `testdll.dot.gala_add`, the gala_add of
-    // testdll.dot.dll (a copy beside the executable), not of a file named
-    // `testdll.dot`.
+    // gala_dotted_add is `testdll.dot.gala_add`, whose module part is
+    // named as LoadLibrary names one, ".dll" only added to a name
+    // without an extension (measured on Windows). With only a copy named
+    // testdll.dot.dll beside the executable the forwarder does not
+    // resolve, and nothing is loaded for it; with a copy named
+    // `testdll.dot` it is that file's gala_add.
     let dotted = Path::new().units(exe_dir()).s("\\testdll.dot.dll");
+    let bare = Path::new().units(exe_dir()).s("\\testdll.dot");
+    remove_path(&bare, false);
     c.eq(copy_file(&from, &dotted).into(), STATUS_SUCCESS.into())?;
     let (s, dll) = api.load(&wide!("testdll.dll"));
     c.eq(s.into(), STATUS_SUCCESS.into())?;
+    let (s, _) = api.proc(dll, b"gala_dotted_add");
+    c.eq(s.into(), STATUS_ENTRYPOINT_NOT_FOUND.into())?;
+    let (s, _) = api.handle(&wide!("testdll.dot.dll"));
+    c.eq(s.into(), STATUS_DLL_NOT_FOUND.into())?;
+    c.eq(copy_file(&from, &bare).into(), STATUS_SUCCESS.into())?;
     let (s, forwarded) = api.proc(dll, b"gala_dotted_add");
-    // What resolves the forwarder, for the record: whether its module
-    // was loaded under the name with ".dll", and, if the forwarder did
-    // not resolve, the same with a copy named `testdll.dot` beside it.
-    info("forwarder testdll.dot.gala_add, testdll.dot.dll beside", s.into());
-    info("testdll.dot.dll then loaded", api.handle(&wide!("testdll.dot.dll")).0.into());
-    if u64::from(s) != u64::from(STATUS_SUCCESS) {
-        let bare = Path::new().units(exe_dir()).s("\\testdll.dot");
-        info("copy as testdll.dot", copy_file(&from, &bare).into());
-        info("forwarder, testdll.dot beside too", api.proc(dll, b"gala_dotted_add").0.into());
-        info("testdll.dot then loaded", api.handle(&wide!("testdll.dot")).0.into());
-        remove_path(&bare, false);
-    }
     c.eq(s.into(), STATUS_SUCCESS.into())?;
-    let (s, dot) = api.handle(&wide!("testdll.dot.dll"));
+    let (s, dot) = api.handle(&wide!("testdll.dot"));
     c.eq(s.into(), STATUS_SUCCESS.into())?;
     c.ok(dot != dll, dot as u64)?;
     let (s, add) = api.proc(dot, b"gala_add");
     c.eq(s.into(), STATUS_SUCCESS.into())?;
     c.eq(forwarded as u64, add as u64)?;
     c.eq((api.unload)(dll).into(), STATUS_SUCCESS.into())?;
-    // The copy stays while the forwarder's module is loaded; replaced
+    // The copies stay while the forwarder's module is loaded; replaced
     // by the next run's.
     remove_path(&dotted, false);
+    remove_path(&bare, false);
 
     // No leftovers (an earlier round's moved later checks).
     for name in ["\\testdll.dll", "\\testdll2.dll"] {

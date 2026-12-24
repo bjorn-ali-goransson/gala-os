@@ -835,10 +835,8 @@ fn export_at_depth(base: usize, name: &[u8], ordinal: u32, depth: u32) -> Option
     let forward = c_str(base + target);
     let dot = forward.iter().rposition(|&b| b == b'.')?;
     let (dll, function) = (&forward[..dot], &forward[dot + 1..]);
-    // The module part never carries its ".dll", whatever dots it holds
-    // (`windows.storage.Func` is windows.storage.dll's).
     let mut module = [0u8; MAX_NAME];
-    let len = normalize_as(dll.iter().map(|&b| u16::from(b)), &mut module, true).ok()?;
+    let len = normalize(dll.iter().map(|&b| u16::from(b)), &mut module).ok()?;
     let slot = load_module(&module[..len], Search::Default).ok()?;
     let target_base = with_modules(|m| m[slot].base);
     match function.strip_prefix(b"#") {
@@ -1947,16 +1945,6 @@ fn refuse(what: &[u8], detail: usize) -> u32 {
 /// that is not UTF-16 (an unpaired surrogate) is refused, with a ledger
 /// row.
 fn normalize(path: impl Iterator<Item = u16>, out: &mut [u8; MAX_NAME]) -> Result<usize, u32> {
-    normalize_as(path, out, false)
-}
-
-/// [`normalize`], with ".dll" appended whatever the name holds when
-/// `forwarder` (a forwarder's module part, which never has it).
-fn normalize_as(
-    path: impl Iterator<Item = u16>,
-    out: &mut [u8; MAX_NAME],
-    forwarder: bool,
-) -> Result<usize, u32> {
     let mut part = [0u16; MAX_COMPONENT];
     let (mut n, mut over) = (0usize, 0usize);
     for c in path {
@@ -1991,7 +1979,7 @@ fn normalize_as(
         dot |= c == '.';
         len += c.encode_utf8(&mut out[len..]).len();
     }
-    if forwarder || !dot {
+    if !dot {
         out[len..len + 4].copy_from_slice(b".dll");
         len += 4;
     }
