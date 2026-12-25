@@ -62,6 +62,8 @@ pub mod lx;
 pub mod mm;
 pub mod net;
 pub mod nt;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod pcitest;
 pub mod personality;
 #[cfg(metal)]
 pub mod platform;
@@ -234,6 +236,17 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // PCI configuration space (aarch64: the MCFG's ECAM mapped), before
     // the drivers enumerate.
     arch::pci_config::init(&info);
+    // What the bus offers, before a driver takes any of it, and the PCI
+    // boot checks (`pcitest=`: ROADMAP AMD's prerequisites on QEMU's test
+    // devices).
+    arch::pci::log_inventory();
+    #[cfg(target_arch = "x86_64")]
+    log_iommu(&info);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(spec) = cmdline.value("pcitest") {
+        pcitest::run(spec);
+    }
+    phase(&cmdline, "pci");
     // The event stream by DMA when the machine has a virtio console (x86:
     // its port costs an exit a byte; aarch64 writes a file by semihosting).
     #[cfg(target_arch = "x86_64")]
@@ -1072,6 +1085,49 @@ fn spin_test() {
         time::TICK_HZ,
         clock / 1_000_000
     );
+}
+
+/// Says which AMD-Vi IOMMUs the firmware's IVRS lists (ROADMAP AMD: the
+/// start of DMA remapping for devices handed to programs); none is
+/// enabled yet, so every device's DMA reaches all of memory.
+#[cfg(target_arch = "x86_64")]
+fn log_iommu(info: &boot::BootInfo) {
+    let Some(ivrs) = info.ivrs else {
+        info!("iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of");
+        return;
+    };
+    for iommu in ivrs.iommus.iter().flatten() {
+        let at = arch::pci::Address {
+            bus: (iommu.device_id >> 8) as u8,
+            device: (iommu.device_id >> 3) as u8 & 0x1f,
+            function: iommu.device_id as u8 & 7,
+        };
+        info!(
+            "iommu: AMD-Vi at {:#x} (IVRS block type {:#x}, flags {:#x}): PCI function {at} of segment {}, its capability at {:#x}, {} device entries",
+            iommu.base,
+            iommu.block_type,
+            iommu.flags,
+            iommu.segment,
+            iommu.capability_offset,
+            iommu.device_entries
+        );
+    }
+    info!(
+        "iommu: IVRS: {} IOMMU block(s), {} memory block(s), {}-bit physical addresses, {}; not enabled (devices' DMA is not remapped)",
+        ivrs.ivhd_blocks,
+        ivrs.ivmd_blocks,
+        ivrs.physical_bits(),
+        VirtualBits(ivrs.virtual_bits())
+    );
+    struct VirtualBits(u8);
+    impl core::fmt::Display for VirtualBits {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self.0 {
+                0 => write!(f, "no virtual address size stated"),
+                n => write!(f, "{n}-bit virtual addresses"),
+            }
+        }
+    }
 }
 
 fn phase(cmdline: &Cmdline, name: &str) {

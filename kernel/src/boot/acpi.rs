@@ -513,6 +513,116 @@ pub fn read_mcfg(hhdm_offset: u64, rsdp_virt: u64) -> Option<Ecam> {
     read_table(hhdm_offset, rsdp_virt, b"MCFG").ok().flatten().and_then(parse_mcfg)
 }
 
+/// An AMD-Vi IOMMU as an IVRS hardware definition block (IVHD) describes
+/// it (AMD I/O Virtualization Technology specification, "IVRS"): the
+/// block's type (0x10, 0x11 or 0x40: the same IOMMU may be described once
+/// per type), its flags, the IOMMU's own PCI function (bus << 8 | device
+/// << 3 | function), the offset of its capability block in that
+/// function's configuration space, its registers' base, its segment, its
+/// info word (MSI number, unit id) and how many device entries follow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AmdIommu {
+    pub block_type: u8,
+    pub flags: u8,
+    pub device_id: u16,
+    pub capability_offset: u16,
+    pub base: u64,
+    pub segment: u16,
+    pub info: u16,
+    pub device_entries: u16,
+}
+
+/// The IVRS blocks kept (`Ivrs::iommus`).
+pub const MAX_IVHD: usize = 4;
+
+/// What the IVRS table says: its IVinfo word (bits 15:8 the physical,
+/// 22:16 the virtual address size the IOMMUs translate), the hardware
+/// definition blocks (the first `MAX_IVHD`; `ivhd_blocks` counts all)
+/// and how many memory definition blocks (IVMD: ranges a device must
+/// reach unremapped) follow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ivrs {
+    pub info: u32,
+    pub iommus: [Option<AmdIommu>; MAX_IVHD],
+    pub ivhd_blocks: u16,
+    pub ivmd_blocks: u16,
+}
+
+impl Ivrs {
+    /// The physical address bits the IOMMUs translate.
+    pub fn physical_bits(&self) -> u8 {
+        (self.info >> 8) as u8 & 0x7f
+    }
+
+    /// The virtual (I/O) address bits.
+    pub fn virtual_bits(&self) -> u8 {
+        (self.info >> 16) as u8 & 0x7f
+    }
+}
+
+/// The length of the IVHD device entry at the start of `e`: types below
+/// 0x40 are 4 bytes, 0x40-0x7f 8 bytes, the ACPI device entry (0xf0) 22
+/// bytes and its UID (whose length is its byte 21), others (0x80 and up)
+/// carry no length the specification fixes: None ends the walk.
+fn ivhd_entry_len(e: &[u8]) -> Option<usize> {
+    match *e.first()? {
+        0..=0x3f => Some(4),
+        0x40..=0x7f => Some(8),
+        0xf0 => Some(22 + usize::from(*e.get(21)?)),
+        _ => None,
+    }
+}
+
+/// The IVRS table: after the header, IVinfo (u32) and 8 reserved bytes,
+/// blocks of type (u8), flags (u8) and length (u16): IVHD types 0x10
+/// (device entries from 24), 0x11 and 0x40 (from 40); IVMD types 0x20 to
+/// 0x22.
+pub fn parse_ivrs(t: &[u8]) -> Option<Ivrs> {
+    if t.get(..4) != Some(b"IVRS") || !checksum_ok(t) {
+        return None;
+    }
+    let mut ivrs = Ivrs { info: u32_at(t, SDT_HEADER_LEN)?, ..Ivrs::default() };
+    let mut at = SDT_HEADER_LEN + 12;
+    while let Some(head) = t.get(at..at + 4) {
+        let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
+        let block = t.get(at..at + len).filter(|_| len >= 4)?;
+        match head[0] {
+            kind @ (0x10 | 0x11 | 0x40) => {
+                let entries_at = if kind == 0x10 { 24 } else { 40 };
+                let mut iommu = AmdIommu {
+                    block_type: kind,
+                    flags: head[1],
+                    device_id: u16::from_le_bytes([*block.get(4)?, *block.get(5)?]),
+                    capability_offset: u16::from_le_bytes([*block.get(6)?, *block.get(7)?]),
+                    base: u64_at(block, 8)?,
+                    segment: u16::from_le_bytes([*block.get(16)?, *block.get(17)?]),
+                    info: u16::from_le_bytes([*block.get(18)?, *block.get(19)?]),
+                    device_entries: 0,
+                };
+                let mut e = entries_at;
+                while let Some(n) = block.get(e..).and_then(ivhd_entry_len) {
+                    iommu.device_entries += 1;
+                    e += n;
+                }
+                if let Some(slot) = ivrs.iommus.get_mut(usize::from(ivrs.ivhd_blocks)) {
+                    *slot = Some(iommu);
+                }
+                ivrs.ivhd_blocks += 1;
+            }
+            0x20..=0x22 => ivrs.ivmd_blocks += 1,
+            _ => {}
+        }
+        at += len;
+    }
+    Some(ivrs)
+}
+
+/// The IVRS (AMD-Vi), from the RSDP at virtual `rsdp` (HHDM); none
+/// without the table: no AMD IOMMU the firmware tells of.
+pub fn read_ivrs(hhdm_offset: u64, rsdp_virt: u64) -> Option<Ivrs> {
+    read_table(hhdm_offset, rsdp_virt, b"IVRS").ok().flatten().and_then(parse_ivrs)
+}
+
 /// The header (its first SDT_HEADER_LEN bytes) of every table the root
 /// table lists, in its order, handed to `f`; then the root table's own
 /// signature (RSDT or XSDT) is returned. For the hardware report.
@@ -775,6 +885,73 @@ mod tests {
         assert_eq!(parse_fadt(&table(b"FACP", &long)), Some(PmTimer { port: 0x408, bits32: true }));
         // No timer.
         assert_eq!(parse_fadt(&table(b"FACP", &[0u8; 80])), None);
+    }
+
+    #[test]
+    fn ivrs_blocks() {
+        // IVinfo: 48 physical, 64 virtual bits; a type 0x10 IVHD for the
+        // IOMMU at 00:02.0 with two device entries (all, 4 bytes; an
+        // alias select, 8), a type 0x11 one with an ACPI device entry
+        // (22 bytes and a 3-byte UID), an IVMD.
+        let mut body = Vec::new();
+        body.extend_from_slice(&(48u32 << 8 | 64 << 16).to_le_bytes());
+        body.extend_from_slice(&[0; 8]);
+        let mut ivhd = vec![0x10, 0xb0, 0, 0];
+        ivhd.extend_from_slice(&0x0010u16.to_le_bytes()); // 00:02.0
+        ivhd.extend_from_slice(&0x40u16.to_le_bytes());
+        ivhd.extend_from_slice(&0xfeb0_0000u64.to_le_bytes());
+        ivhd.extend_from_slice(&0u16.to_le_bytes());
+        ivhd.extend_from_slice(&0x1300u16.to_le_bytes());
+        ivhd.extend_from_slice(&[0; 4]); // feature reporting
+        ivhd.extend_from_slice(&[1, 0, 0, 0]);
+        ivhd.extend_from_slice(&[0x42, 0, 0, 0, 0, 0x10, 0, 0]);
+        let n = ivhd.len() as u16;
+        ivhd[2..4].copy_from_slice(&n.to_le_bytes());
+        body.extend_from_slice(&ivhd);
+        let mut ivhd = vec![0x11, 0x30, 0, 0];
+        ivhd.extend_from_slice(&0x0010u16.to_le_bytes());
+        ivhd.extend_from_slice(&0x40u16.to_le_bytes());
+        ivhd.extend_from_slice(&0xfeb0_0000u64.to_le_bytes());
+        ivhd.extend_from_slice(&[0; 4 + 4 + 16]); // segment, info, attributes, EFR, reserved
+        let mut acpi = vec![0xf0];
+        acpi.extend_from_slice(&[0; 20]);
+        acpi.push(3);
+        acpi.extend_from_slice(b"UID");
+        ivhd.extend_from_slice(&acpi);
+        let n = ivhd.len() as u16;
+        ivhd[2..4].copy_from_slice(&n.to_le_bytes());
+        body.extend_from_slice(&ivhd);
+        body.extend_from_slice(&[0x21, 0, 32, 0]);
+        body.extend_from_slice(&[0; 28]);
+        let ivrs = parse_ivrs(&table(b"IVRS", &body)).unwrap();
+        assert_eq!((ivrs.physical_bits(), ivrs.virtual_bits()), (48, 64));
+        assert_eq!((ivrs.ivhd_blocks, ivrs.ivmd_blocks), (2, 1));
+        let first = ivrs.iommus[0].unwrap();
+        assert_eq!(
+            first,
+            AmdIommu {
+                block_type: 0x10,
+                flags: 0xb0,
+                device_id: 0x10,
+                capability_offset: 0x40,
+                base: 0xfeb0_0000,
+                segment: 0,
+                info: 0x1300,
+                device_entries: 2,
+            }
+        );
+        let second = ivrs.iommus[1].unwrap();
+        assert_eq!((second.block_type, second.device_entries), (0x11, 1));
+        assert_eq!(ivrs.iommus[2], None);
+        // A block longer than the table, a bad checksum: no table.
+        let mut cut = table(b"IVRS", &body);
+        let len = cut.len();
+        cut[SDT_HEADER_LEN + 14] = 0xff;
+        fix_checksum(&mut cut, 9, 0..len);
+        assert_eq!(parse_ivrs(&cut), None);
+        let mut bad = table(b"IVRS", &body);
+        bad[9] ^= 1;
+        assert_eq!(parse_ivrs(&bad), None);
     }
 
     #[test]

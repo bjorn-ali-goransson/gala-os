@@ -52,6 +52,18 @@ impl CacheMode {
     }
 }
 
+/// Where a device mapping of `size` bytes from physical `start` (both
+/// page aligned) goes in a bump-allocated window whose next free address
+/// is `next`: the first address at or after `next` that is congruent to
+/// `start` modulo the largest page (1 GiB, 2 MiB) the mapping can hold,
+/// so that `Mapper::map_range` uses large pages (a 32 GiB BAR in 32
+/// 1 GiB pages, not 8 M 4 KiB ones). None on overflow.
+pub fn device_placement(next: u64, start: u64, size: u64) -> Option<u64> {
+    let align = [SIZE_1G, SIZE_2M].into_iter().find(|&a| size >= a).unwrap_or(PAGE_SIZE);
+    let delta = (start % align + align - next % align) % align;
+    next.checked_add(delta)
+}
+
 /// What a fork made of one of the parent's pages in the child
 /// (`UserSpace::share_into`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1367,6 +1379,32 @@ mod tests {
         let t = m.translate(KVIRT + 0x1234).unwrap();
         assert_eq!(t.phys, 0x8000_1234);
         assert_eq!(t.flags.cache, CacheMode::WriteCombining);
+    }
+
+    #[test]
+    fn device_mappings_are_placed_for_large_pages() {
+        use super::device_placement;
+        let next = 0xffff_e000_0000_3000;
+        // Small: where the window is.
+        assert_eq!(device_placement(next, 0xfebf_1000, 0x1000), Some(next));
+        // 2 MiB and more: congruent modulo 2 MiB.
+        let v = device_placement(next, 0xfe00_0000 + 0x1000, 4 * SIZE_2M).unwrap();
+        assert!(v >= next && v % SIZE_2M == 0x1000);
+        // 1 GiB and more (a 32 GiB BAR above 4 GiB): modulo 1 GiB.
+        let v = device_placement(next, 0x80_0000_0000, 32 * SIZE_1G).unwrap();
+        assert!(v >= next && v.is_multiple_of(SIZE_1G) && v - next < SIZE_1G);
+        let v = device_placement(next, 0x80_4000_0000 + SIZE_2M, 2 * SIZE_1G).unwrap();
+        assert_eq!(v % SIZE_1G, SIZE_2M);
+        // Already in place: not moved.
+        assert_eq!(device_placement(SIZE_1G * 7, SIZE_1G * 3, SIZE_1G), Some(SIZE_1G * 7));
+        assert_eq!(device_placement(u64::MAX - 0x1000, 0, SIZE_1G), None);
+        // And mapped so, the BAR takes 1 GiB pages.
+        let (mut m, mut alloc) = setup();
+        let base = 0xffff_8000_0000_0000;
+        let v = device_placement(base + 0x5000, 0x80_0000_0000, 4 * SIZE_1G).unwrap();
+        let counts =
+            m.map_range(v, 0x80_0000_0000, 4 * SIZE_1G, PageFlags::MMIO, &mut alloc).unwrap();
+        assert_eq!(counts, [0, 0, 4]);
     }
 
     #[test]

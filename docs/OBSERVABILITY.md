@@ -433,6 +433,37 @@ Lines that tools and agents rely on:
   halt not cleared (...)`, `Bulk-Only reset not taken (...)`. A hub on
   a root port: `usb: port N: a hub (V:P); gala drives no hubs, so the
   devices behind it are not seen`.
+- PCI (ARCHITECTURE "Devices", "Device interrupts: MSI-X"): the
+  mechanism, `pci: configuration space through the MCFG's ECAM at
+  0xb0000000 (segment 0, buses 0-255; extended configuration space
+  reachable)` or `pci: configuration space through I/O ports
+  0xcf8/0xcfc (no MCFG: no extended configuration space)` (x86-64; a
+  window that could not be mapped, or that answers the host bridge's
+  ids otherwise than the ports, `pci: the MCFG's ECAM at ... answers
+  00:00.0's ids as ..., the ports as ...: not used`, is a warning that
+  says the ports serve); then a line per function, `pci: 01:00.0 1af4:1044 class
+  00.ff: BAR1 mem32 0xfe800000, BAR4 mem64 pref 0xf800000000; caps
+  MSI-X@0xdc ... PCIe@0x40; extended AER@0x100` (BARs as the firmware
+  set them, unsized; an unnamed extended capability by its id), `pci:
+  <addr> MSI-X: N vectors, table in BAR1 at 0x0, pending bits in BAR1
+  at 0x800`, `pci: <addr> resizable BAR0 256 MiB now, sizes 256 MiB-32
+  GiB`, and `pci: N functions, M with extended capabilities` (`...
+  (extended configuration space not reachable)` through the ports).
+  On x86-64 the IOMMUs: `iommu: AMD-Vi at 0xfed80000 (IVRS block type
+  0x10, flags ...): PCI function 00:02.0 of segment 0, ...` per block
+  and `iommu: IVRS: ... not enabled (devices' DMA is not remapped)`, or
+  `iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of`. MSI-X, for a
+  driver that takes it: `msix: <addr> <ids>: MSI-X enabled, N vectors
+  (table in BAR1 at 0x0), all masked`, each entry routed `msix:
+  <addr>: entry 0 -> vector 0x50 on APIC id 0 (address 0xfee00000,
+  data 0x50)`, and `msix: <addr>: MSI-X disabled, its vectors given
+  back` when it lets go; a failure is the driver's line with
+  `MsixError` (`NoCapability`, `OutsideBar { .. }`, `Vector(..)`).
+  `pcitest=`'s checks end in `pcitest: <check>: ok` or `pcitest:
+  <check>: FAILED: <why>` after their own lines (each BAR sized, `...
+  32 GiB, above 4 GiB`; the mapping, `pcitest: BAR2 mapped
+  write-combining at ...: 32 1 GiB, 0 2 MiB, 0 4 KiB pages`; the
+  interrupts counted, `... 0 stray`).
 - The hardware report (ARCHITECTURE "The hardware report"): `hwreport:
   looking for the USB stick with the report's volume <id>`; per stick
   `hwreport: the report's volume is on the stick on port N ..., partition

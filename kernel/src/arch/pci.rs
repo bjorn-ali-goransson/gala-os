@@ -1,7 +1,10 @@
 //! PCI functions: their configuration space (read and written through
-//! the architecture's `pci_config`: x86-64's legacy I/O mechanism,
-//! aarch64's ECAM window from the MCFG), BARs, capabilities, and a
-//! brute-force enumeration of bus 0-255.
+//! the architecture's `pci_config`: the MCFG's ECAM window where the
+//! firmware gave one, with PCI Express's extended space; x86-64's legacy
+//! I/O ports otherwise), BARs (32- and 64-bit, sized), capabilities and
+//! extended capabilities (resizable BAR read, MSI-X's layout: `msix`), a
+//! brute-force enumeration of bus 0-255 and the boot log's inventory of
+//! what it found.
 
 use super::pci_config::{read_u32, write_u16};
 
@@ -25,6 +28,8 @@ const COMMAND_BUS_MASTER: u16 = 1 << 2;
 /// The status register's "capabilities list" bit (in the dword at 0x04).
 const STATUS_CAPABILITIES: u32 = 1 << (16 + 4);
 const CAPABILITIES_POINTER: u8 = 0x34;
+/// The first extended capability's offset (PCI Express).
+const EXTENDED_START: u16 = 0x100;
 
 /// What enumeration found about one function.
 #[derive(Clone, Copy, Debug)]
@@ -40,19 +45,38 @@ pub struct Function {
 impl Function {
     /// Turns on memory decoding and bus mastering (DMA).
     pub fn enable_memory_and_dma(&self) {
-        let command = read_u32(self.address, COMMAND) as u16;
-        write_u16(self.address, COMMAND, command | COMMAND_MEMORY | COMMAND_BUS_MASTER);
+        let command = self.config_u32(COMMAND) as u16;
+        write_u16(self.address, u16::from(COMMAND), command | COMMAND_MEMORY | COMMAND_BUS_MASTER);
     }
 
     /// The dword of configuration space at `offset` (rounded down to 4).
     pub fn config_u32(&self, offset: u8) -> u32 {
-        read_u32(self.address, offset)
+        read_u32(self.address, u16::from(offset))
+    }
+
+    /// The dword at `offset` of the whole 4 KiB, PCI Express's extended
+    /// space (0x100-0xfff) included: all ones where the mechanism cannot
+    /// reach it (`extended_space`).
+    pub fn config_ext_u32(&self, offset: u16) -> u32 {
+        read_u32(self.address, offset & 0xffc)
+    }
+
+    /// Writes the 16-bit register at `offset` (even): only a capability's
+    /// control register of a function whose driver owns it (MSI-X).
+    pub(in crate::arch) fn write_config_u16(&self, offset: u16, value: u16) {
+        write_u16(self.address, offset, value)
     }
 
     /// The physical base of memory BAR `index` (32- or 64-bit), if the
     /// firmware assigned one.
     pub fn memory_bar(&self, index: u8) -> Option<u64> {
-        memory_bar(|o| read_u32(self.address, o), index)
+        memory_bar(|o| self.config_u32(o), index)
+    }
+
+    /// BAR `index` as the firmware set it (not sized), or None for one
+    /// that is not implemented or is a 64-bit BAR's high half.
+    pub fn bar(&self, index: u8) -> Option<Bar> {
+        decode_bar(|o| self.config_u32(o), index)
     }
 
     /// The length in bytes of memory BAR `index` (PCI Local Bus
@@ -62,17 +86,273 @@ impl Function {
     /// one. Only for a device whose driver owns it, before it uses the
     /// BAR.
     pub fn memory_bar_len(&self, index: u8) -> Option<u64> {
-        let command = read_u32(self.address, COMMAND) as u16;
-        write_u16(self.address, COMMAND, command & !COMMAND_MEMORY);
+        let command = self.config_u32(COMMAND) as u16;
+        write_u16(self.address, u16::from(COMMAND), command & !COMMAND_MEMORY);
         let len =
-            bar_len(|o| read_u32(self.address, o), |o, v| write_u16(self.address, o, v), index);
-        write_u16(self.address, COMMAND, command);
+            bar_len(|o| self.config_u32(o), |o, v| write_u16(self.address, u16::from(o), v), index);
+        write_u16(self.address, u16::from(COMMAND), command);
         len
     }
 
     /// The capability list: (offset, id) of each capability, in order.
     pub fn capabilities(&self, f: impl FnMut(u8, u8)) {
-        capabilities(|o| read_u32(self.address, o), f)
+        capabilities(|o| self.config_u32(o), f)
+    }
+
+    /// The offset of the first capability with `id`.
+    pub fn find_capability(&self, id: u8) -> Option<u8> {
+        let mut found = None;
+        self.capabilities(|at, cap| {
+            if cap == id && found.is_none() {
+                found = Some(at);
+            }
+        });
+        found
+    }
+
+    /// The extended capability list (PCI Express, from 0x100): (offset,
+    /// id, version) of each, in order; nothing where extended space is
+    /// not reachable or the function has none.
+    pub fn extended_capabilities(&self, f: impl FnMut(u16, u16, u8)) {
+        if super::pci_config::extended() {
+            extended_capabilities(|o| self.config_ext_u32(o), f)
+        }
+    }
+
+    /// The offset of the first extended capability with `id`.
+    pub fn find_extended_capability(&self, id: u16) -> Option<u16> {
+        let mut found = None;
+        self.extended_capabilities(|at, cap, _| {
+            if cap == id && found.is_none() {
+                found = Some(at);
+            }
+        });
+        found
+    }
+
+    /// The resizable BARs its Resizable BAR capability lists (read, never
+    /// changed: moving a BAR means re-assigning the bridges' windows,
+    /// which the firmware owns).
+    pub fn resizable_bars(&self, f: impl FnMut(ResizableBar)) {
+        if let Some(at) = self.find_extended_capability(EXT_RESIZABLE_BAR) {
+            resizable_bars(|o| self.config_ext_u32(o), at, f)
+        }
+    }
+
+    /// The header type (0 a device, 1 a PCI-to-PCI bridge, 2 CardBus).
+    pub fn header_type(&self) -> u8 {
+        (self.config_u32(0x0c) >> 16) as u8 & 0x7f
+    }
+
+    /// How many BARs its header has (6 for a device, 2 for a bridge).
+    pub fn bar_count(&self) -> u8 {
+        match self.header_type() {
+            0 => 6,
+            1 => 2,
+            _ => 0,
+        }
+    }
+}
+
+/// What a BAR decodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarKind {
+    Io,
+    Memory32,
+    /// A 64-bit memory BAR (it and the next BAR's register).
+    Memory64,
+}
+
+/// A BAR as the firmware set it (`Function::bar`; its length is
+/// `Function::memory_bar_len`'s).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar {
+    pub index: u8,
+    pub kind: BarKind,
+    pub prefetchable: bool,
+    /// Its assigned address (0: none assigned).
+    pub base: u64,
+}
+
+impl core::fmt::Display for Bar {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let kind = match self.kind {
+            BarKind::Io => "io",
+            BarKind::Memory32 => "mem32",
+            BarKind::Memory64 => "mem64",
+        };
+        let pref = if self.prefetchable { " pref" } else { "" };
+        write!(f, "BAR{} {kind}{pref} {:#x}", self.index, self.base)
+    }
+}
+
+/// BAR `index` from configuration dwords read by `read` (`Function::bar`).
+fn decode_bar(read: impl Fn(u8) -> u32, index: u8) -> Option<Bar> {
+    if index > 5 {
+        return None;
+    }
+    let low = read(0x10 + 4 * index);
+    if low & 1 != 0 {
+        let base = u64::from(low & !3);
+        return (base != 0).then_some(Bar { index, kind: BarKind::Io, prefetchable: false, base });
+    }
+    let prefetchable = low & 8 != 0;
+    let (kind, base) = match (low >> 1) & 3 {
+        2 if index < 5 => (
+            BarKind::Memory64,
+            u64::from(low & !0xf) | u64::from(read(0x10 + 4 * (index + 1))) << 32,
+        ),
+        0 => (BarKind::Memory32, u64::from(low & !0xf)),
+        _ => return None,
+    };
+    // A BAR the firmware left at 0 is either unimplemented or unassigned:
+    // either way nothing decodes there.
+    (base != 0 || low & 0xf != 0).then_some(Bar { index, kind, prefetchable, base })
+}
+
+/// A BAR the Resizable BAR extended capability lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResizableBar {
+    pub bar: u8,
+    /// Its size now, log2 of bytes (20: 1 MiB).
+    pub current_log2: u8,
+    /// The sizes it can take: bit k set for 2^k bytes (k from 20).
+    pub supported: u64,
+}
+
+/// The Resizable BAR extended capability's id.
+pub const EXT_RESIZABLE_BAR: u16 = 0x0015;
+
+/// The BARs of the Resizable BAR capability at `at` (PCI Express Base
+/// specification, "Resizable BAR Extended Capability": after the header,
+/// a capability and a control dword per BAR; the first control's bits
+/// 7:5 count them, each control's bits 2:0 name its BAR and bits 13:8 its
+/// size (0 = 1 MiB); the capability's bits 31:4 list the sizes from
+/// 1 MiB to 128 TiB, the control's bits 31:16 those from 256 TiB).
+fn resizable_bars(read: impl Fn(u16) -> u32, at: u16, mut f: impl FnMut(ResizableBar)) {
+    let count = (read(at + 8) >> 5) & 7;
+    for i in 0..count.min(6) as u16 {
+        let cap = read(at + 4 + 8 * i);
+        let control = read(at + 8 + 8 * i);
+        let mut supported = u64::from(cap >> 4) << 20;
+        supported |= u64::from(control >> 16) << 48;
+        f(ResizableBar {
+            bar: (control & 7) as u8,
+            current_log2: 20 + ((control >> 8) & 0x3f) as u8,
+            supported,
+        });
+    }
+}
+
+/// Walks the extended capability list in the dwords `read` returns
+/// (each header: id in bits 15:0, version 19:16, the next one's offset
+/// 31:20; 0 ends it), from 0x100.
+fn extended_capabilities(read: impl Fn(u16) -> u32, mut f: impl FnMut(u16, u16, u8)) {
+    let mut at = EXTENDED_START;
+    // At most (4096 - 256) / 4 headers fit: a bound against a loop.
+    for _ in 0..960 {
+        let head = read(at);
+        // 0: no extended capabilities (a conventional PCI function);
+        // all ones: nothing answers there.
+        if head == 0 || head == u32::MAX {
+            return;
+        }
+        f(at, head as u16, (head >> 16) as u8 & 0xf);
+        let next = (head >> 20) as u16 & 0xffc;
+        if next < EXTENDED_START {
+            return;
+        }
+        at = next;
+    }
+}
+
+/// A capability's name for the log.
+pub fn capability_name(id: u8) -> &'static str {
+    match id {
+        0x01 => "PM",
+        0x03 => "VPD",
+        0x05 => "MSI",
+        0x09 => "vendor",
+        0x0d => "bridge-subsystem",
+        0x10 => "PCIe",
+        0x11 => "MSI-X",
+        0x12 => "SATA",
+        0x13 => "AF",
+        _ => "?",
+    }
+}
+
+/// An extended capability's name for the log.
+pub fn extended_capability_name(id: u16) -> &'static str {
+    match id {
+        0x0001 => "AER",
+        0x0002 | 0x0009 => "VC",
+        0x0003 => "serial",
+        0x0004 => "power-budget",
+        0x000b => "VSEC",
+        0x000d => "ACS",
+        0x000e => "ARI",
+        0x000f => "ATS",
+        0x0010 => "SR-IOV",
+        0x0013 => "PRI",
+        0x0015 => "resizable-BAR",
+        0x0017 => "TPH",
+        0x0018 => "LTR",
+        0x0019 => "secondary-PCIe",
+        0x001b => "PASID",
+        0x001e => "L1-PM",
+        0x001f => "PTM",
+        0x0023 => "DVSEC",
+        0x0025 => "data-link",
+        0x0026 => "16GT",
+        0x0027 => "lane-margining",
+        0x002a => "32GT",
+        _ => "?",
+    }
+}
+
+/// A size in the largest binary unit that divides it ("32 GiB").
+pub struct Size(pub u64);
+
+impl core::fmt::Display for Size {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let n = self.0;
+        for (shift, unit) in [(40, "TiB"), (30, "GiB"), (20, "MiB"), (10, "KiB")] {
+            if n >= 1 << shift && n.is_multiple_of(1 << shift) {
+                return write!(f, "{} {unit}", n >> shift);
+            }
+        }
+        write!(f, "{n} bytes")
+    }
+}
+
+/// A resizable BAR's sizes for the log: "256 MiB now, 256 MiB-32 GiB".
+pub struct Sizes(pub ResizableBar);
+
+impl core::fmt::Display for Sizes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let r = self.0;
+        write!(f, "BAR{} {} now, sizes ", r.bar, Size(1 << r.current_log2))?;
+        if r.supported == 0 {
+            return write!(f, "none listed");
+        }
+        let low = r.supported.trailing_zeros();
+        let high = 63 - r.supported.leading_zeros();
+        let contiguous = r.supported >> low == (1u64 << (high - low + 1)).wrapping_sub(1);
+        if low == high {
+            write!(f, "{}", Size(1 << low))
+        } else if contiguous {
+            write!(f, "{}-{}", Size(1 << low), Size(1 << high))
+        } else {
+            let mut first = true;
+            for k in low..=high {
+                if r.supported >> k & 1 != 0 {
+                    write!(f, "{}{}", if first { "" } else { "," }, Size(1 << k))?;
+                    first = false;
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -169,7 +449,7 @@ fn probe(address: Address) -> Option<Function> {
 /// in ECAM window `ecam` (PCI Express's enhanced configuration access:
 /// 1 MiB per bus from `start_bus`, 32 KiB per device, 4 KiB per
 /// function), or None for a bus outside it.
-pub fn ecam_offset(ecam: crate::boot::acpi::Ecam, at: Address, offset: u8) -> Option<u64> {
+pub fn ecam_offset(ecam: crate::boot::acpi::Ecam, at: Address, offset: u16) -> Option<u64> {
     if at.bus < ecam.start_bus || at.bus > ecam.end_bus {
         return None;
     }
@@ -177,8 +457,160 @@ pub fn ecam_offset(ecam: crate::boot::acpi::Ecam, at: Address, offset: u8) -> Op
         u64::from(at.bus - ecam.start_bus) << 20
             | u64::from(at.device & 0x1f) << 15
             | u64::from(at.function & 7) << 12
-            | u64::from(offset & 0xfc),
+            | u64::from(offset & 0xffc),
     )
+}
+
+/// The MSI-X capability's id.
+pub const CAP_MSIX: u8 = 0x11;
+
+/// What a function's MSI-X capability says (PCI Local Bus specification,
+/// "MSI-X Capability and Table Structure"): the table of `table_size`
+/// 16-byte entries at `table_offset` in BAR `table_bar`, the pending bits
+/// at `pba_offset` in BAR `pba_bar`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsixCapability {
+    /// The capability's offset in configuration space.
+    pub offset: u8,
+    pub table_size: u16,
+    pub table_bar: u8,
+    pub table_offset: u32,
+    pub pba_bar: u8,
+    pub pba_offset: u32,
+    pub enabled: bool,
+    pub function_masked: bool,
+}
+
+impl MsixCapability {
+    /// The table's length in bytes.
+    pub fn table_len(&self) -> u64 {
+        u64::from(self.table_size) * 16
+    }
+
+    /// The pending bit array's length in bytes (a bit per entry, in
+    /// qwords).
+    pub fn pba_len(&self) -> u64 {
+        u64::from(self.table_size).div_ceil(64) * 8
+    }
+}
+
+/// The MSI-X capability at `at` from the dwords `read` returns: message
+/// control in the first dword's upper half (bits 10:0 the table size
+/// less one, bit 14 the function mask, bit 15 enable), then the table's
+/// and the pending bits' BAR indicator (bits 2:0) and offset (the rest).
+fn parse_msix(read: impl Fn(u8) -> u32, at: u8) -> MsixCapability {
+    let control = read(at) >> 16;
+    let table = read(at + 4);
+    let pba = read(at + 8);
+    MsixCapability {
+        offset: at,
+        table_size: (control & 0x7ff) as u16 + 1,
+        table_bar: (table & 7) as u8,
+        table_offset: table & !7,
+        pba_bar: (pba & 7) as u8,
+        pba_offset: pba & !7,
+        enabled: control & 1 << 15 != 0,
+        function_masked: control & 1 << 14 != 0,
+    }
+}
+
+impl Function {
+    /// Its MSI-X capability, if it has one.
+    pub fn msix(&self) -> Option<MsixCapability> {
+        let at = self.find_capability(CAP_MSIX)?;
+        Some(parse_msix(|o| self.config_u32(o), at))
+    }
+}
+
+/// One function for the boot log's inventory (`log_inventory`): its ids
+/// and class, its BARs as the firmware set them (not sized: sizing writes
+/// to a device whose driver may not be gala's), its capabilities and
+/// extended capabilities.
+struct Inventory<'a>(&'a Function);
+
+impl core::fmt::Display for Inventory<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let func = self.0;
+        write!(
+            f,
+            "{} {:04x}:{:04x} class {:02x}.{:02x}",
+            func.address, func.vendor, func.device, func.class, func.subclass
+        )?;
+        if func.header_type() == 1 {
+            write!(f, " (bridge)")?;
+        }
+        let mut sep = ":";
+        let mut index = 0;
+        while index < func.bar_count() {
+            match func.bar(index) {
+                Some(bar) => {
+                    write!(f, "{sep} {bar}")?;
+                    sep = ",";
+                    index += if bar.kind == BarKind::Memory64 { 2 } else { 1 };
+                }
+                None => index += 1,
+            }
+        }
+        let mut first = true;
+        let mut result = Ok(());
+        func.capabilities(|at, id| {
+            let lead = if first { "; caps" } else { "" };
+            first = false;
+            result = result.and_then(|()| write!(f, "{lead} {}@{at:#x}", capability_name(id)));
+        });
+        result?;
+        let mut first = true;
+        let mut result = Ok(());
+        func.extended_capabilities(|at, id, _| {
+            let lead = if first { "; extended" } else { "" };
+            first = false;
+            result = result.and_then(|()| match extended_capability_name(id) {
+                "?" => write!(f, "{lead} {id:#06x}@{at:#x}"),
+                name => write!(f, "{lead} {name}@{at:#x}"),
+            });
+        });
+        result
+    }
+}
+
+/// Logs every function (`pci: <bus:dev.fn> ...`), each resizable BAR
+/// (`pci: <addr> resizable BAR<n> ...`) and each MSI-X table (`pci:
+/// <addr> MSI-X: ...`), and the count: what the machine offers before a
+/// driver takes any of it.
+pub fn log_inventory() {
+    let mut n = 0;
+    let mut extended = 0;
+    for_each(|func| {
+        n += 1;
+        crate::info!("pci: {}", Inventory(func));
+        if let Some(m) = func.msix() {
+            crate::info!(
+                "pci: {} MSI-X: {} vector{}, table in BAR{} at {:#x}, pending bits in BAR{} at {:#x}{}",
+                func.address,
+                m.table_size,
+                if m.table_size == 1 { "" } else { "s" },
+                m.table_bar,
+                m.table_offset,
+                m.pba_bar,
+                m.pba_offset,
+                if m.enabled { " (enabled)" } else { "" }
+            );
+        }
+        let mut any = false;
+        func.extended_capabilities(|_, _, _| any = true);
+        if any {
+            extended += 1;
+        }
+        func.resizable_bars(|r| crate::info!("pci: {} resizable {}", func.address, Sizes(r)));
+    });
+    crate::info!(
+        "pci: {n} functions, {extended} with extended capabilities{}",
+        if super::pci_config::extended() {
+            ""
+        } else {
+            " (extended configuration space not reachable)"
+        }
+    );
 }
 
 /// The functions a driver took (`claim`): the hardware report's "driver"
@@ -223,7 +655,10 @@ pub fn for_each(mut f: impl FnMut(&Function)) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Address, bar_len, capabilities, ecam_offset, memory_bar};
+    use super::{
+        Address, Bar, BarKind, MsixCapability, ResizableBar, Size, Sizes, bar_len, capabilities,
+        decode_bar, ecam_offset, extended_capabilities, memory_bar, parse_msix, resizable_bars,
+    };
     use crate::boot::acpi::Ecam;
     use core::cell::RefCell;
 
@@ -237,6 +672,138 @@ mod tests {
         assert_eq!(ecam_offset(late, first, 4), Some(0x10_0004));
         assert_eq!(ecam_offset(late, at, 0), None);
         assert_eq!(ecam_offset(late, Address { bus: 8, device: 0, function: 0 }, 0), None);
+        // Extended space: the whole 4 KiB of the function.
+        assert_eq!(ecam_offset(ecam, at, 0x100), Some(0x11_3100));
+        assert_eq!(ecam_offset(ecam, at, 0xfff), Some(0x11_3ffc));
+    }
+
+    /// Extended configuration space as dwords.
+    fn ext_space(dwords: &[(u16, u32)]) -> impl Fn(u16) -> u32 + '_ {
+        move |o| dwords.iter().find(|d| d.0 == o).map_or(0, |d| d.1)
+    }
+
+    /// A header: id, version, next.
+    fn head(id: u16, version: u32, next: u32) -> u32 {
+        u32::from(id) | version << 16 | next << 20
+    }
+
+    #[test]
+    fn extended_capabilities_are_walked() {
+        // AER at 0x100, ACS at 0x148, resizable BAR at 0x200 (the last).
+        let cfg =
+            [(0x100, head(1, 2, 0x148)), (0x148, head(0xd, 1, 0x200)), (0x200, head(0x15, 1, 0))];
+        let mut seen = Vec::new();
+        extended_capabilities(ext_space(&cfg), |at, id, v| seen.push((at, id, v)));
+        assert_eq!(seen, [(0x100, 1, 2), (0x148, 0xd, 1), (0x200, 0x15, 1)]);
+        // None: a conventional function reads 0 there; no device all ones.
+        let mut n = 0;
+        extended_capabilities(ext_space(&[]), |_, _, _| n += 1);
+        extended_capabilities(|_| u32::MAX, |_, _, _| n += 1);
+        assert_eq!(n, 0);
+        // A next pointer back into the header space ends the list, and a
+        // loop is bounded.
+        extended_capabilities(ext_space(&[(0x100, head(1, 1, 0x40))]), |_, _, _| n += 1);
+        assert_eq!(n, 1);
+        extended_capabilities(ext_space(&[(0x100, head(1, 1, 0x100))]), |_, _, _| n += 1);
+        assert_eq!(n, 961);
+    }
+
+    #[test]
+    fn resizable_bar_capability() {
+        // Two BARs: BAR0 at 256 MiB of 256 MiB-32 GiB (as a Navi card
+        // without resizable BAR turned on), BAR2 at 2 MiB of 2 MiB only.
+        // Bits 12-19: 2^28 to 2^35 bytes.
+        let sizes_256m_to_32g: u32 = 0xff << 12;
+        let cfg = [
+            (0x200, head(0x15, 1, 0)),
+            (0x204, sizes_256m_to_32g),
+            (0x208, 2 << 5 | 8 << 8),
+            (0x20c, 1 << 5),
+            (0x210, 2 | 1 << 8),
+        ];
+        let mut seen = Vec::new();
+        resizable_bars(ext_space(&cfg), 0x200, |r| seen.push(r));
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].bar, 0);
+        assert_eq!(seen[0].current_log2, 28);
+        assert_eq!(seen[0].supported, (1u64 << 36) - (1 << 28));
+        assert_eq!(seen[1], ResizableBar { bar: 2, current_log2: 21, supported: 1 << 21 });
+        assert_eq!(format!("{}", Sizes(seen[0])), "BAR0 256 MiB now, sizes 256 MiB-32 GiB");
+        assert_eq!(format!("{}", Sizes(seen[1])), "BAR2 2 MiB now, sizes 2 MiB");
+        // The control's upper half: 256 TiB (bit 16).
+        let big = [(0x104, 1 << 4), (0x108, 1 << 5 | 1 << 16)];
+        let mut got = None;
+        resizable_bars(ext_space(&big), 0x100, |r| got = Some(r));
+        let r = got.unwrap();
+        assert_eq!(r.supported, 1 << 20 | 1 << 48);
+        assert_eq!(format!("{}", Sizes(r)), "BAR0 1 MiB now, sizes 1 MiB,256 TiB");
+    }
+
+    #[test]
+    fn bars_are_decoded() {
+        let cfg = [
+            (0x10, 0xc001),      // BAR 0: I/O at 0xc000
+            (0x14, 0xfebf_0000), // BAR 1: 32-bit memory
+            (0x18, 0x0000_000c), // BAR 2: 64-bit prefetchable above 4 GiB
+            (0x1c, 0x80),        // its high half: 0x80_0000_0000
+            (0x24, 0x4),         // BAR 5: 64-bit, but no next register
+        ];
+        let read = space(&cfg);
+        assert_eq!(
+            decode_bar(&read, 0),
+            Some(Bar { index: 0, kind: BarKind::Io, prefetchable: false, base: 0xc000 })
+        );
+        assert_eq!(
+            decode_bar(&read, 1),
+            Some(Bar { index: 1, kind: BarKind::Memory32, prefetchable: false, base: 0xfebf_0000 })
+        );
+        let wide = decode_bar(&read, 2).unwrap();
+        assert_eq!(
+            wide,
+            Bar { index: 2, kind: BarKind::Memory64, prefetchable: true, base: 0x80_0000_0000 }
+        );
+        assert_eq!(format!("{wide}"), "BAR2 mem64 pref 0x8000000000");
+        assert_eq!(decode_bar(&read, 4), None);
+        assert_eq!(decode_bar(&read, 5), None);
+        assert_eq!(decode_bar(&read, 6), None);
+    }
+
+    #[test]
+    fn msix_capability() {
+        // virtio-net's as QEMU builds it: 3 vectors, the table at 0 and the
+        // pending bits at 0x800 of BAR 1.
+        let cfg = [(0x98, 0x0002_8411), (0x9c, 0x0000_0001), (0xa0, 0x0000_0801)];
+        let m = parse_msix(space(&cfg), 0x98);
+        assert_eq!(
+            m,
+            MsixCapability {
+                offset: 0x98,
+                table_size: 3,
+                table_bar: 1,
+                table_offset: 0,
+                pba_bar: 1,
+                pba_offset: 0x800,
+                enabled: false,
+                function_masked: false,
+            }
+        );
+        assert_eq!(m.table_len(), 48);
+        assert_eq!(m.pba_len(), 8);
+        // 2048 vectors, enabled and masked, the table in BAR 4 at 0x2000.
+        let cfg = [(0x70, 0xc7ff_0011), (0x74, 0x2004), (0x78, 0x3004)];
+        let m = parse_msix(space(&cfg), 0x70);
+        assert_eq!((m.table_size, m.table_bar, m.table_offset), (2048, 4, 0x2000));
+        assert!(m.enabled && m.function_masked);
+        assert_eq!(m.pba_len(), 256);
+    }
+
+    #[test]
+    fn sizes_are_named() {
+        assert_eq!(format!("{}", Size(32 << 30)), "32 GiB");
+        assert_eq!(format!("{}", Size(16 << 10)), "16 KiB");
+        assert_eq!(format!("{}", Size(3 << 20)), "3 MiB");
+        assert_eq!(format!("{}", Size(100)), "100 bytes");
+        assert_eq!(format!("{}", Size(1 << 40)), "1 TiB");
     }
 
     /// A configuration space as dwords.
