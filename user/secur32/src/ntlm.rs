@@ -3,10 +3,12 @@
 //! with extended session security, key exchange and a MIC; signing
 //! (HMAC-MD5) and sealing (RC4) with separate keys for each direction.
 //!
-//! The accounts a server side accepts are gala's local ones: the single
-//! user `gala` (domain GALA, the computer name), whose password is empty.
-//! A client side uses the current user (that account) or the explicit
-//! credentials it is given.
+//! The accounts a server side accepts are gala's local ones (the boot user
+//! `gala`, whose password is empty, and those in the SAM key; domain GALA,
+//! the computer name): the kernel checks the client's NTLMv2 response
+//! against the account (GalaLogonNetwork, MSV1_0's role on Windows) and
+//! gives the session key, so the hashes stay in the kernel. A client side
+//! uses the current user (`gala`) or the explicit credentials it is given.
 
 use hmac::{Hmac, Mac};
 use md4::Md4;
@@ -147,12 +149,6 @@ impl Name {
         &self.units[..self.len]
     }
 
-    fn eq_ignore_case(&self, s: &str) -> bool {
-        let fold = |c: u16| if (0x61..=0x7a).contains(&c) { c - 32 } else { c };
-        self.len == s.len()
-            && self.as_units().iter().zip(s.bytes()).all(|(&a, b)| fold(a) == fold(b.into()))
-    }
-
     /// Its bytes (UTF-16LE), upper-cased first if `upper`.
     fn bytes(&self, upper: bool, out: &mut [u8; 128]) -> usize {
         for (i, &c) in self.as_units().iter().enumerate() {
@@ -172,9 +168,62 @@ pub fn nt_hash(password: &[u16]) -> [u8; 16] {
     h.finalize().into()
 }
 
-/// The account `user` of gala's local accounts: its NT hash.
-fn account(user: &Name) -> Option<[u8; 16]> {
-    user.eq_ignore_case(USER).then(|| nt_hash(&[]))
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum: u16,
+    buffer: *const u16,
+}
+
+/// The kernel's network logon (GalaLogonNetwork): `response` (the
+/// NtChallengeResponse) checked against account `user` for the server's
+/// `challenge`; the SessionBaseKey, or None for a logon failure.
+fn network_logon(
+    user: &Name,
+    domain: &Name,
+    challenge: &[u8; 8],
+    response: &[u8],
+) -> Option<[u8; 16]> {
+    #[cfg_attr(
+        target_arch = "x86",
+        link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+    )]
+    #[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+    unsafe extern "system" {
+        fn GalaLogonNetwork(
+            user: *const UnicodeString,
+            domain: *const UnicodeString,
+            request: *const u8,
+            length: u32,
+            key: *mut u8,
+            token: *mut usize,
+        ) -> u32;
+        fn NtClose(h: usize) -> u32;
+    }
+    let mut request = [0u8; 8 + 2048];
+    let n = 8 + response.len();
+    request.get_mut(8..n)?.copy_from_slice(response);
+    request[..8].copy_from_slice(challenge);
+    let string = |n: &Name| UnicodeString {
+        length: (2 * n.len) as u16,
+        maximum: (2 * n.len) as u16,
+        buffer: n.units.as_ptr(),
+    };
+    let (u, d) = (string(user), string(domain));
+    let mut key = [0u8; 16];
+    let mut token = 0usize;
+    // SAFETY: the strings and buffers are ours and live through the call.
+    let status = unsafe {
+        GalaLogonNetwork(&u, &d, request.as_ptr(), n as u32, key.as_mut_ptr(), &mut token)
+    };
+    if status != 0 {
+        return None;
+    }
+    // The network logon's token is not kept yet (no
+    // QuerySecurityContextToken / ImpersonateSecurityContext).
+    // SAFETY: the handle the kernel just gave.
+    unsafe { NtClose(token) };
+    Some(key)
 }
 
 /// Credentials: whose they are, and the NT hash a client proves.
@@ -562,14 +611,8 @@ impl Context {
         if response.len() < 16 + 28 {
             return Err(Failure::LogonDenied);
         }
-        let hash = account(&user).ok_or(Failure::LogonDenied)?;
-        let key = ntowf_v2(&hash, &user, &domain);
-        let (proof, temp) = response.split_at(16);
-        let expected = hmac_md5(&key, &[&self.server_challenge, temp]);
-        if expected != proof {
-            return Err(Failure::LogonDenied);
-        }
-        let session_base = hmac_md5(&key, &[proof]);
+        let session_base = network_logon(&user, &domain, &self.server_challenge, response)
+            .ok_or(Failure::LogonDenied)?;
         let mut exported = session_base;
         if flags & KEY_EXCH != 0 {
             let encrypted = field(input, 52).ok_or(Failure::InvalidToken)?;
@@ -594,7 +637,8 @@ impl Context {
             }
         }
         self.flags = flags;
-        self.peer = Credentials { user, domain, hash };
+        // The NT hash stays in the kernel.
+        self.peer = Credentials { user, domain, hash: [0; 16] };
         self.send = Some(Direction::new(&exported, false));
         self.receive = Some(Direction::new(&exported, true));
         self.stage = Stage::Established;

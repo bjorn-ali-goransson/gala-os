@@ -1,0 +1,10 @@
+; Remote Desktop on, as an administrator turns it on on Windows (System,
+; Remote Desktop: fDenyTSConnections 0), on RDP's port: rdpsrv.exe's
+; settings for the rdp_server and rdp_desktop scenarios (ARCHITECTURE
+; "The RDP server"). Format: see kernel/src/nt/registry.seed.
+
+[\Registry\Machine\SYSTEM\CurrentControlSet\Control\Terminal Server]
+"fDenyTSConnections"=dword:0
+
+[\Registry\Machine\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp]
+"PortNumber"=dword:3389

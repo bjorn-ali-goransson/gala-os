@@ -1112,6 +1112,30 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("session_test", "user32.dll", "Windows/System32"),
     ("session_test", "gdi32.dll", "Windows/System32"),
     ("session_test", "user/access_test/access_test.regseed", "registry"),
+    // gala's RDP server (rdpsrv.exe, ROADMAP RS step B3b): Winsock,
+    // Schannel with its CNG key, secur32's NTLM, the user's session and
+    // environment (MODULE_SETS: set `rdp` for both scenarios; rdp_server
+    // adds rdp_test as the sessions' program, rdp_desktop the shell's
+    // explorer).
+    ("rdp", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("rdp", "ntdll.dll", "Windows/System32"),
+    ("rdp", "kernel32.dll", "Windows/System32"),
+    ("rdp", "advapi32.dll", "Windows/System32"),
+    ("rdp", "bcryptprimitives.dll", "Windows/System32"),
+    ("rdp", "bcrypt.dll", "Windows/System32"),
+    ("rdp", "ncrypt.dll", "Windows/System32"),
+    ("rdp", "crypt32.dll", "Windows/System32"),
+    ("rdp", "secur32.dll", "Windows/System32"),
+    ("rdp", "schannel.dll", "Windows/System32"),
+    ("rdp", "ws2_32.dll", "Windows/System32"),
+    ("rdp", "mswsock.dll", "Windows/System32"),
+    ("rdp", "userenv.dll", "Windows/System32"),
+    ("rdp", "user32.dll", "Windows/System32"),
+    ("rdp", "gdi32.dll", "Windows/System32"),
+    ("rdp", "user/access_test/access_test.regseed", "registry"),
+    ("rdp", "user/rdpsrv/rdp.regseed", "registry"),
+    ("rdp_server", "user/rdp_test/rdp_test.regseed", "registry"),
+    ("rdp_server", "user/rdp_test/logs-placeholder.txt", "Users/Public/rdp_test"),
     ("presenter_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("presenter_test", "ntdll.dll", "Windows/System32"),
     ("presenter_test", "kernel32.dll", "Windows/System32"),
@@ -4335,6 +4359,8 @@ const USER_PROGRAMS: &[&str] = &[
     "fwenv_test",
     "session_test",
     "presenter_test",
+    "rdpsrv",
+    "rdp_test",
     "winsta_test",
     "clipboard_test",
     "lsa_test",
@@ -5315,6 +5341,15 @@ fn unit_tests() -> Result {
     run_cmd(cargo().args(["test", "--package", "gala_audio"]))?;
     // Schannel's TLS engine (both sides in memory; ROADMAP TLS).
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
+    // The RDP server's PDUs, then IronRDP's client against its connection
+    // state machine over a loopback socket (xtask/rdp_client, a workspace
+    // of its own; ROADMAP RS step B3b).
+    run_cmd(cargo().args(["test", "--package", "rdpsrv"]))?;
+    run_cmd(
+        cargo()
+            .args(["test", "--manifest-path", "xtask/rdp_client/Cargo.toml", "--target-dir"])
+            .arg(target_dir()),
+    )?;
     // The update feed's TUF metadata and the client's refusals (R8).
     run_cmd(cargo().args(["test", "--package", "tuf"]))?;
     // The WPA2 supplicant's core against 802.11's and the RFCs' test
@@ -7792,6 +7827,15 @@ enum NetClient {
     /// (false) or the watchdog (true), `gala kiosk off` refused to a
     /// standard user and done by an administrator over SSH.
     Kiosk(bool),
+    /// gala's RDP server (`rdp_client_check`, xtask/rdp_client's
+    /// `check`): NLA required, a wrong password refused, rdp_test's
+    /// window on the desktop received, a click and a key into it, a
+    /// reconnect to the same session; FreeRDP's /auth-only when the host
+    /// has it.
+    Rdp,
+    /// The same server with the session's shell (`rdp_client_check`,
+    /// `desktop`): the desktop arrives (`cargo xtask serve rdp`'s).
+    RdpDesktop,
 }
 
 /// Scenarios that get a virtio-net card on QEMU's user-mode network, with
@@ -7819,6 +7863,8 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("sshd_server", "Server listening on", NetClient::SshServer),
     ("kiosk", "Server listening on", NetClient::Kiosk(false)),
     ("kiosk_watchdog", "Server listening on", NetClient::Kiosk(true)),
+    ("rdp_server", "rdpsrv: listening on port 3389", NetClient::Rdp),
+    ("rdp_desktop", "rdpsrv: listening on port 3389", NetClient::RdpDesktop),
     ("sshd_shell", "Server listening on", NetClient::SshShell),
     ("sshd_sftp", "Server listening on", NetClient::Sftp),
     ("sshd_scp", "Server listening on", NetClient::Scp),
@@ -7886,10 +7932,21 @@ fn plain_text(text: &str) -> String {
 const STOPPED_LINE: &str = "xtask: stopped the VM after the client";
 
 /// The guest's port a net scenario's host port is forwarded to: sshd's
-/// own (22) for the sshd server scenarios, else 7.
+/// own (22) for the sshd server scenarios, RDP's (3389) for the RDP
+/// server's, else 7.
 fn guest_port(name: &str) -> u16 {
-    if SSH_PORT_22.contains(&twin_base(name).unwrap_or(name)) { 22 } else { 7 }
+    let name = twin_base(name).unwrap_or(name);
+    if SSH_PORT_22.contains(&name) {
+        22
+    } else if RDP_SCENARIOS.contains(&name) {
+        3389
+    } else {
+        7
+    }
 }
+
+/// Scenarios of gala's RDP server, which listens on RDP's port 3389.
+const RDP_SCENARIOS: &[&str] = &["rdp_server", "rdp_desktop"];
 
 /// The scenario an ISO was made for (`test-<name>.iso`, `serve-<name>.iso`,
 /// and an `XTASK_REPEAT` copy `test-<name>.r<i>.iso`). Without the repeat
@@ -10722,7 +10779,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "presenter_test: injected click reached the window",
             "desktop: session 2 is now shown by none (1280x800; was test)",
             "presenter_test: kept while not shown",
-            "input for session 2 refused: 0xc0000184 (only a desktop a Test presenter shows",
+            "input for session 2 refused: 0xc0000184 (only a desktop a Test or Remote presenter shows",
             "presenter_test: session 1 shows its window",
             "presenter_test: a click on the console reached session 1",
             "desktop: the console now shows session 2 (1280x800; was session 1, which keeps its 1 windows shown by none)",
@@ -15952,6 +16009,58 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // gala's RDP server (ROADMAP RS step B3b, ARCHITECTURE "The RDP
+        // server"): rdpsrv.exe as SYSTEM in session 0 on port 3389
+        // (forwarded from the host), restarted if it ends; desktops shown
+        // by nothing but what attaches (`presenter=none`: a headless
+        // machine). The host's client (xtask/rdp_client, IronRDP) is
+        // refused without NLA and with a wrong password, then logs on as
+        // galatest: session 2 starts rdp_test (the RDP-Tcp
+        // InitialProgram, user/rdp_test/rdp_test.regseed), whose window
+        // it sees and clicks and types into (rdp_test's log, `logtee=`,
+        // says what it got); it disconnects and connects again to the
+        // same session. FreeRDP's /auth-only logs on too when the host
+        // has it.
+        name: "rdp_server",
+        cmdline: "qemu_exit as=system presenter=none wallpaper=night logtee=C:/Users/Public/rdp_test restart=rdpsrv.exe events=net,logon,window run=rdpsrv.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "rdpsrv: certificate made: self-signed, CN=",
+            "rdpsrv: listening on port 3389 (network level authentication required; sessions start C:\\gala\\rdp_test.exe)",
+            "without network level authentication; answered HYBRID_REQUIRED_BY_SERVER",
+            "refused: no negotiation request (Standard RDP Security only); dropped",
+            "refused: NLA: NTLM refused the logon (user or password)",
+            "NLA ok: ",
+            "session 2 made for galatest: C:\\gala\\rdp_test.exe started",
+            "session 2 shown by a remote presenter at 800x600",
+            "first frame sent: (0, 0) 800x600",
+            "logtee: rdp_test.log: rdp_test: started in session 2",
+            "logtee: rdp_test.log: rdp_test: window shown, its client area at (100, 100), 400x300, teal",
+            "logtee: rdp_test.log: rdp_test: WM_LBUTTONDOWN at (200, 100)",
+            "logtee: rdp_test.log: rdp_test: WM_KEYDOWN vk 0x41",
+            "the client disconnected",
+            "session 2 disconnected (kept: its programs run on)",
+            "reconnected to galatest's session 2",
+            "xtask: net client: rdp ok",
+        ],
+    },
+    Scenario {
+        // `cargo xtask serve rdp`'s machine (WORKFLOW "Remote desktop"):
+        // rdp_server's server with the shell's own desktop in each
+        // session (explorer.exe, the InitialProgram's default). The
+        // client logs on as galatest and sees the desktop arrive.
+        name: "rdp_desktop",
+        cmdline: "qemu_exit as=system presenter=none wallpaper=night restart=rdpsrv.exe events=net,logon run=rdpsrv.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "rdpsrv: listening on port 3389 (network level authentication required; sessions start C:\\Windows\\explorer.exe)",
+            "session 2 made for galatest: C:\\Windows\\explorer.exe started",
+            "desktop: shown window 'This PC' by explorer.exe",
+            "first frame sent",
+            "xtask: net client: rdp ok",
+        ],
+    },
+    Scenario {
         // Kiosk mode (ROADMAP KI): the registry keeps kiosk_test as the
         // kiosk program (user/kiosk_test/kiosk.regseed, what `gala kiosk`
         // writes), so the boot user's desktop shows it alone, maximized
@@ -20231,6 +20340,10 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("rdp_server", "rdp"),
+    ("rdp_server", "rdp_server"),
+    ("rdp_desktop", "rdp"),
+    ("rdp_desktop", "explorer"),
     ("update_refused_expired", "update"),
     ("update_refused_keys", "update"),
     ("update_refused_tampered", "update"),
@@ -23560,6 +23673,8 @@ fn run_vm_once(
                     NetClient::HandoverNet => handover_net_client(port),
                     NetClient::Udp => udp_client(port),
                     NetClient::Kiosk(watchdog) => kiosk_client(port, &serial, &monitor, watchdog),
+                    NetClient::Rdp => rdp_client_check(port, "check"),
+                    NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
                 }
             }));
         }
@@ -23764,6 +23879,7 @@ fn run_vm_once(
                     NetClient::WebDriver => "webdriver",
                     NetClient::Wpt => "wpt",
                     NetClient::Kiosk(_) => "kiosk",
+                    NetClient::Rdp | NetClient::RdpDesktop => "rdp",
                     _ => "http",
                 }
             ),
@@ -32015,9 +32131,12 @@ fn serve(release: bool, args: &[String]) -> Result {
         Some(p) => p.parse().map_err(|_| usage)?,
         None => 8080,
     };
-    // `serve sshd`: sshd as a server (sshd_server) on host port 2222.
+    // `serve sshd`: sshd as a server (sshd_server) on host port 2222;
+    // `serve rdp`: gala's RDP server with the shell's desktop
+    // (rdp_desktop) on host port 3389.
     let (name, port) = match name.as_str() {
         "sshd" => ("sshd_server", if port == 8080 { 2222 } else { port }),
+        "rdp" => ("rdp_desktop", if port == 8080 { 3389 } else { port }),
         n => (n, port),
     };
     let s = scenarios()
@@ -33172,6 +33291,42 @@ fn ssh_server_client(port: u16) -> Result {
         t.join().unwrap_or_else(|_| Err("ssh thread panicked".into()))?;
     }
     Ok(())
+}
+
+/// The RDP scenarios' client: xtask/rdp_client (IronRDP's client),
+/// built for the host the first time a scenario needs it, run as
+/// `rdp_client <mode> <port>`; its step lines go to xtask's output, and
+/// into the failure when one fails.
+fn rdp_client_check(port: u16, mode: &str) -> Result {
+    // A workspace of its own (its Cargo.toml), built into the main
+    // target directory.
+    let mut build = cargo();
+    build.args([
+        "build",
+        "--quiet",
+        "--release",
+        "--manifest-path",
+        "xtask/rdp_client/Cargo.toml",
+        "--target-dir",
+    ]);
+    build.arg(target_dir());
+    run_cmd(&mut build).map_err(|e| format!("building xtask/rdp_client: {e}"))?;
+    let program = target_dir().join("release").join("rdp_client");
+    let out = Command::new("timeout")
+        .arg("1500")
+        .arg(&program)
+        .args([mode, &port.to_string()])
+        .output()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    for line in text.lines() {
+        eprintln!("xtask: {line}");
+    }
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!("rdp_client {mode} failed ({}):\n{text}", out.status))
 }
 
 /// The host's ssh as `user` (galatest: a standard user; galaadmin: an

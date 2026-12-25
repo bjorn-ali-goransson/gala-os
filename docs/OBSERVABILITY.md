@@ -252,11 +252,40 @@ Lines that tools and agents rely on:
   windows shown by none)` (a console switch; a warning `the console
   could not move ...; it stays` when it fails), `desktop: pid P's input
   for session S refused: 0x... (...)` (GalaSession input to a desktop no
-  Test frame shows; the first 8), `desktop: session S's start menu
+  Test or Remote frame shows; the first 8), `presenter: remote frame
+  for session S: WxH (... bytes, read through GalaSession)` (the RDP
+  server's), `desktop: session S's start menu
   asked for ...: not started` (ARCHITECTURE "Presenters (B3a)"). The
   state dump's sessions line says which session the console shows, and
   each session's line what shows its desktop (a bare one `presenter none;
   never shown: <why>`).
+- The RDP server (rdpsrv.exe, ARCHITECTURE "The RDP server"; its
+  standard output and `C:\ProgramData\gala\rdp\rdpsrv.log`): `rdpsrv:
+  certificate made|kept: ...`, `rdpsrv: listening on port P (network
+  level authentication required; sessions start <program>)` or why it
+  does not (`fDenyTSConnections is 1`, a bind failure with its WSA
+  error); per connection `rdp: connection N from <peer>: X.224
+  request, cookie <user>, protocols SSL|HYBRID|HYBRID_EX`, `selected
+  HYBRID_EX`, `TLS 1.3 up (+ms)`, `NLA ok: <identity> (CredSSP version
+  V, NTLM)`, the client's name, build, size, depth, keyboard layout and
+  static channels, `capabilities: ...`, `session S made for <user>:
+  <program> started` or `reconnected to <user>'s session S`, `session S
+  shown by a remote presenter at WxH (+ms)`, `first frame sent: (x, y)
+  WxH, B bytes of bitmap updates (+ms)` and `the first frame was on the
+  wire T ms after it was queued`, `first input to session S: <what>`,
+  once each the input the desktop does not take (`the Middle button is
+  not taken yet (ignored)`, Unicode keys, the horizontal wheel), `the
+  client suspends|wants updates`, `the client disconnected (reason R)`,
+  `session S disconnected (kept: its programs run on)`, and last
+  `connection N closed: <why> (seconds; frames, bytes of updates, input
+  events)`. Refusals say why and what the client was told:
+  `refused: the client offers SSL without network level authentication;
+  answered HYBRID_REQUIRED_BY_SERVER`, `refused: no negotiation request
+  (Standard RDP Security only); dropped`, `refused: NLA: <why> (0x<status>);
+  nothing was shown` (a wrong password: NTLM's 0xc000006d; a blank
+  password, a delegated user other than NTLM's, a public key proof that
+  does not match, SPNEGO), `refused: this machine shows no desktops`.
+  Keys are counted, never logged; passwords never.
 - Kiosk mode (`kernel/src/nt/kiosk.rs`, ARCHITECTURE "Kiosk mode"):
   `kiosk: kiosk mode at boot: <program> <args> (watchdog N s)`, `kiosk:
   entered by pid P (gala.exe, user U): ...; kept for every boot`,
@@ -774,7 +803,7 @@ fails the scenario that lost them and names how many.
 | `mock` | live mocking's changes (clock control, record/replay) |
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); peers TCP gave up on (ARCHITECTURE "TCP: `net::tcp`", give-up times): `tcp connect timed out` (a connection attempt nobody answered in 21 s), `tcp handshake given up` (a listener's half-open connection, 21 s), `tcp connection timed out` (sent data unacknowledged by a silent peer for 100 s), `tcp orphan reset` (a closed connection still finishing after 120 s; no `socket`: its owner closed it); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed`; the card's DHCP lease (`dhcp lease`: address, prefix, server, gateway, seconds), its renewal (`dhcp renewed`: address, prefix, server, seconds; no address change) and its loss (`dhcp lost`, with `why` `card gone` when its adapter was unplugged); a USB adapter unplugged (`card gone`: its usb `id`, `mac`, the interface `index`), one adopted (`card adopted`: `id`, `port`, `mac`, `index`) and one left without a card, every slot taken (`card refused`: `id`, `port`, `why`); the DHCP and link events carry the card's interface `index`; a lease carried across a kernel handover taken over (`dhcp carried`: address, prefix, server, seconds, `left` and `renewal` in seconds) or not (`dhcp not kept`: address, prefix, `why`); the card's link going down and coming back (`link down`, `link up`); wlanapi's sessions (`wlan`, its `what` `open` with the `interfaces`, `query` with the `opcode` and the `size` or failing `status`, `scan` with the `bsses`, the sessions `told` and those whose queue was `full`, `register` with the `sources` and `previous` ones, `notify` with the `source` and `code`, `close`; each with its `session` and `pid`) |
 | `usb` | USB devices plugged in and unplugged while gala runs (usb::service_thread; ARCHITECTURE "USB"): `usb attached` and `usb detached` (`port`, `id`: the device's number since boot, `kind`, `vendor` and `product` in hex, `slot`) and `usb failed` (`port`) for one that could not be set up. Devices present at boot are not events. Scenarios `nic_hotplug_test`, `usb_serial` |
-| `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); `impersonation` (a thread given a token at identification level because its process may not impersonate it: pid, token id, `how` SetThreadToken or ImpersonateNamedPipeClient, level; with the log line `security: pid P (x.exe) impersonates token T at identification level (...)`; ARCHITECTURE "Access tokens"); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
+| `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); NTLM network logons (secur32's server side, GalaLogonNetwork) with `how` `ntlm`; `impersonation` (a thread given a token at identification level because its process may not impersonate it: pid, token id, `how` SetThreadToken or ImpersonateNamedPipeClient, level; with the log line `security: pid P (x.exe) impersonates token T at identification level (...)`; ARCHITECTURE "Access tokens"); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
 | `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console denied` (a process refused hosting a console or starting a program in it by its id: id, pid, what; with the warning `security: pid P (x) may not host console N: ...`); `console ctrl`, `console ctrl taken`; `program start` (a console program started from the desktop, once its console host is input idle: id, host, target, pid, waited_ms, status; STATUS_PROCESS_IS_TERMINATING when the host ended first, with a `desktop: ... not started: its console host ... ended` warning; scenario `wasm_launch`); a process moved between consoles (ROADMAP CA, nt::conattach): `console attach` (id, pid, name, host, by: `gala` for `gala console attach` or `AttachConsole`, for: the process named, handles: standard handles swapped), `console detach` (id, pid, name, why: `gala console detach` or `its window closed`, handles put back), `console free` (FreeConsole: the session it left, 0 for the serial line), `console alloc` (AllocConsole: the new session, 0 without a screen). Without the category: `console:` lines for each (`... attached to console M ... K standard handle(s) swapped`, `... detached from console M ...`, `... frees its console`, `... allocates console M`, `console: session M closes: no process is in it any more`) and the state dump's `statedump: consoles:` (each session: origin, host, pending output, member processes) and `statedump: console attachments:` (each attached process's swapped handles and what each was) |
 | `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
 | `clock` | `clock_cal` (how the TSC was calibrated), the RTC check, `clock_recalibrated`; a wrong clock (`clock_wrong`) is written whatever the mask |

@@ -692,6 +692,50 @@ pub(super) fn gala_logon_user(call: &mut Call<'_>) -> NtStatus {
     call.return_handle(out, object, token::TOKEN_ALL_ACCESS, 0)
 }
 
+/// GalaLogonNetwork(*UserName, *Domain, Challenge, Length, *SessionKey,
+/// *TokenHandle): a network logon with NTLMv2 (secur32's NTLM server side,
+/// MSV1_0's network logon on Windows). Challenge points to Length bytes:
+/// the server's 8-byte challenge, then the client's NtChallengeResponse
+/// (at most 2048 bytes). On success the 16-byte SessionBaseKey goes to
+/// SessionKey and a NETWORK logon's primary token (TOKEN_ALL_ACCESS, in
+/// the caller's session) to TokenHandle; STATUS_LOGON_FAILURE for an
+/// unknown user, another domain or a wrong response. Any caller, as
+/// LogonUserW: what it proves is that the client knows the password.
+pub(super) fn gala_logon_network(call: &mut Call<'_>) -> NtStatus {
+    let (user, domain, request, length) =
+        (arg!(call, 0), arg!(call, 1), arg!(call, 2), arg!(call, 3));
+    let (key_out, out) = (arg!(call, 4), arg!(call, 5));
+    if !(8 + 16..=8 + 2048).contains(&length) {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let string = |p: u64| if p == 0 { Ok(Vec::new()) } else { call.unicode_string(p) };
+    let user = tri!(string(user));
+    let domain = tri!(string(domain));
+    let request = tri!(call.read_vec(request, length as usize));
+    let mut challenge = [0u8; 8];
+    challenge.copy_from_slice(&request[..8]);
+    let result = super::super::accounts::network_logon(&user, &domain, &challenge, &request[8..]);
+    crate::events::emit(
+        crate::events::Category::Logon,
+        "logon",
+        format_args!(
+            r#""pid":{},"user":{},"domain":{},"type":3,"how":"ntlm","status":{}"#,
+            call.process.id,
+            crate::events::Utf16(&user),
+            crate::events::Utf16(&domain),
+            result.as_ref().err().map_or(0, |s| s.0)
+        ),
+    );
+    let (mut data, key) = tri!(result);
+    data.session = call.process.session;
+    if call.process.write(key_out, &key).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let object = tri!(token::object(data));
+    tri!(super::security_calls::assign_token(call, &object));
+    call.return_handle(out, object, token::TOKEN_ALL_ACCESS, 0)
+}
+
 /// A caller's SID at `ptr`.
 fn read_sid(call: &Call<'_>, ptr: u64) -> Result<token::Sid, NtStatus> {
     if ptr == 0 {

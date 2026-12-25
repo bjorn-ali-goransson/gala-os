@@ -394,12 +394,13 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f1c, &[H, U, Oa, U, U, Oh]), // NtDuplicateToken
     (0x7f1e, &[H, U, U]),            // NtPrivilegeCheck
     // Self-relative descriptors hold offsets, alike in both layouts.
-    (0x7f1f, &[H, U, U, U, U]),     // NtQuerySecurityObject
-    (0x7f20, &[H, U, Sd]),          // NtSetSecurityObject
-    (0x7f21, &[Us, Us, Us, U, Oh]), // GalaLogonUser
-    (0x7f2f, &[U, U, U, U]),        // GalaAccountNames
-    (0x7f22, &[U]),                 // NtAllocateLocallyUniqueId
-    (0x7f24, &[Oh, U, Oa]),         // NtCreateDirectoryObject
+    (0x7f1f, &[H, U, U, U, U]),       // NtQuerySecurityObject
+    (0x7f20, &[H, U, Sd]),            // NtSetSecurityObject
+    (0x7f21, &[Us, Us, Us, U, Oh]),   // GalaLogonUser
+    (0x7f2f, &[U, U, U, U]),          // GalaAccountNames
+    (0x7fb1, &[Us, Us, U, U, U, Oh]), // GalaLogonNetwork
+    (0x7f22, &[U]),                   // NtAllocateLocallyUniqueId
+    (0x7f24, &[Oh, U, Oa]),           // NtCreateDirectoryObject
     // GENERIC_MAPPING is four ULONGs; the result is self-relative.
     // GalaSession: ULONG64s are two words each; its records and outputs
     // are fixed-width (a handle as a ULONG64).

@@ -109,6 +109,9 @@ pub const NT_SET_SECURITY_OBJECT: u32 = 0x7f20;
 pub const GALA_LOGON_USER: u32 = 0x7f21;
 /// gala's account lookups (LSA's role for LookupAccountName/Sid; docs/SECURITY.md S4).
 pub const GALA_ACCOUNT_NAMES: u32 = 0x7f2f;
+/// gala's network logon: an NTLMv2 response checked against an account
+/// (MSV1_0's role for secur32's NTLM server; docs/SECURITY.md S3).
+pub const GALA_LOGON_NETWORK: u32 = 0x7fb1;
 /// NtAllocateLocallyUniqueId: gala's number until verified.
 pub const NT_ALLOCATE_LOCALLY_UNIQUE_ID: u32 = 0x7f22;
 /// NtSetInformationToken: gala's number until verified.
@@ -655,6 +658,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_SET_SECURITY_OBJECT, "NtSetSecurityObject", 3, security_calls::nt_set_security_object),
     (GALA_LOGON_USER, "GalaLogonUser", 5, token_calls::gala_logon_user),
     (GALA_ACCOUNT_NAMES, "GalaAccountNames", 4, token_calls::gala_account_names),
+    (GALA_LOGON_NETWORK, "GalaLogonNetwork", 6, token_calls::gala_logon_network),
     (
         GALA_NEW_SECURITY_OBJECT,
         "GalaNewSecurityObject",

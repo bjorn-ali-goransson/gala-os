@@ -303,6 +303,11 @@ syscall_stubs! {
     );
     // gala's account lookups (LookupAccountName/Sid in LSA's role).
     GalaAccountNames = 0x7f2f, fn(which: u32, buffer: *mut u8, length: u32, needed: *mut u32);
+    // gala's network logon (NTLMv2 checked, for secur32's NTLM server).
+    GalaLogonNetwork = 0x7fb1, fn(
+        user: *const UnicodeString, domain: *const UnicodeString, request: *const u8,
+        length: u32, key: *mut u8, token: *mut usize
+    );
     NtAllocateLocallyUniqueId = 0x7f22, fn(luid: *mut u64);
     NtSetInformationToken = 0x7f23, fn(token: usize, class: u32, info: *const u8, length: u32);
     NtUnmapViewOfSection = 0x2a, fn(process: isize, base: usize);

@@ -4211,7 +4211,7 @@ fn local_presenter() -> Result<Presenter, NtStatus> {
     Ok(match present::local() {
         None | Some(Kind::Console) => Presenter::Console,
         Some(Kind::None) => Presenter::None,
-        Some(Kind::Test) => {
+        Some(Kind::Test | Kind::Remote) => {
             let (w, h) = present::local_size().unwrap_or(DEFAULT_SIZE);
             Presenter::Test(Frame::new(w, h).ok_or(NtStatus::NO_MEMORY)?)
         }
@@ -4222,6 +4222,13 @@ fn local_presenter() -> Result<Presenter, NtStatus> {
 /// QEMU's `memsave`) and tells the platform (the browser's page shows the
 /// console session's).
 fn note_frame(session: u32, presenter: &Presenter) {
+    if let Presenter::Remote(f) = presenter {
+        let (w, h) = f.size();
+        crate::info!(
+            "presenter: remote frame for session {session}: {w}x{h} ({} bytes, read through GalaSession)",
+            4 * w as usize * h as usize
+        );
+    }
     if let Presenter::Test(f) = presenter {
         let (w, h) = f.size();
         platform::frame_placed(session, f.address(), w, h, f.flush_counter());
@@ -4412,6 +4419,10 @@ pub fn attach(shell: &Shell, kind: Kind, size: Option<(u32, u32)>) -> Result<Kin
             let (w, h) = size.unwrap_or(current);
             Presenter::Test(Frame::new(w, h).ok_or(NtStatus::NO_MEMORY)?)
         }
+        Kind::Remote => {
+            let (w, h) = size.unwrap_or(current);
+            Presenter::Remote(Frame::new(w, h).ok_or(NtStatus::NO_MEMORY)?)
+        }
     };
     note_frame(shell.session, &presenter);
     let mut d = shell.d.lock();
@@ -4546,13 +4557,32 @@ pub fn query(shell: &Shell) -> (Kind, bool, (u32, u32), usize) {
     (d.presenter.kind(), d.s.live, (d.s.screen.0 as u32, d.s.screen.1 as u32), d.s.windows.len())
 }
 
-/// Copies area `r` of the Test frame that shows `shell`'s desktop into
-/// `out` (row after row; GalaSession): the frame's size and flush count.
-/// STATUS_INVALID_DEVICE_STATE when no Test presenter shows it,
+/// The area of the Remote frame showing `shell`'s desktop that changed
+/// since the last call (GalaSession's SESSION_DAMAGE; None: nothing), the
+/// frame's size and its flush count. STATUS_INVALID_DEVICE_STATE when no
+/// Remote presenter shows it.
+pub fn take_damage(shell: &Shell) -> Result<Damage, NtStatus> {
+    let mut d = shell.d.lock();
+    let Presenter::Remote(f) = &mut d.presenter else {
+        return Err(NtStatus::INVALID_DEVICE_STATE);
+    };
+    Ok(Damage { area: f.take_damage(), size: f.size(), flushes: f.flushes() })
+}
+
+/// What `take_damage` gives.
+pub struct Damage {
+    pub area: Option<Rect>,
+    pub size: (u32, u32),
+    pub flushes: u64,
+}
+
+/// Copies area `r` of the Test or Remote frame that shows `shell`'s
+/// desktop into `out` (row after row; GalaSession): the frame's size and
+/// flush count. STATUS_INVALID_DEVICE_STATE when no such frame shows it,
 /// STATUS_INVALID_PARAMETER when `r` is not inside the frame.
 pub fn read_frame(shell: &Shell, r: Rect, out: &mut [u32]) -> Result<((u32, u32), u64), NtStatus> {
     let d = shell.d.lock();
-    let Presenter::Test(f) = &d.presenter else { return Err(NtStatus::INVALID_DEVICE_STATE) };
+    let Some(f) = d.presenter.frame() else { return Err(NtStatus::INVALID_DEVICE_STATE) };
     if !f.read(r, out) {
         return Err(NtStatus::INVALID_PARAMETER);
     }
@@ -4761,19 +4791,21 @@ pub enum Injected {
 }
 
 /// Brings `input` to `shell`'s desktop as the keyboard and mouse would,
-/// when a Test presenter shows it: STATUS_INVALID_DEVICE_STATE otherwise
+/// when a Test or Remote presenter shows it: STATUS_INVALID_DEVICE_STATE otherwise
 /// (the console's desktop gets the PS/2 devices, one shown by nothing
 /// gets nothing), STATUS_ACCESS_DENIED while UAC's consent prompt is up.
 /// Returns the program its start menu asked to start.
 pub fn inject(shell: &Shell, input: Injected) -> Result<Option<Launch>, NtStatus> {
     {
         let d = shell.d.lock();
-        if !d.s.live || d.presenter.kind() != Kind::Test {
+        if !d.s.live || !d.presenter.kind().has_frame() {
             return Err(NtStatus::INVALID_DEVICE_STATE);
         }
         // Only the keyboard and mouse answer UAC's prompt: no program
         // may (Windows' secure desktop). STATUS_ACCESS_DENIED, logged.
-        if let Some(id) = d.consent_shown() {
+        // A Remote presenter's input is its client's keyboard and mouse
+        // (the RDP server brings them), which do.
+        if let Some(id) = d.consent_shown().filter(|_| d.presenter.kind() != Kind::Remote) {
             drop(d);
             crate::warn!(
                 "desktop: session {}: injected input refused: the elevation prompt (request {id}) is up",

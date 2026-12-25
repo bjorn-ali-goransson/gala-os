@@ -316,8 +316,8 @@ export const ar: Record<string, string> = {
     "conhost.exe وcmd.exe الخاصان بـ gala: نوافذ وحدة التحكم على سطح المكتب، وسطر الأوامر التفاعلي في موجه الأوامر (cd وdir وset وtype وتشغيل البرامج والأنابيب)، ووحدات تحكم زائفة لتسجيلات الدخول عبر SSH، ونافذة وحدة تحكم لبرنامج يعمل بالفعل (gala console attach).",
   "Services in session 0 and users in their own, as on Windows: each session with its own desktop, window stations and named objects, SSH logins, and the screen switched between sessions.":
     "الخدمات في الجلسة 0 والمستخدمون في جلساتهم الخاصة، كما في Windows: لكل جلسة سطح مكتبها ومحطات نوافذها وكائناتها المسمّاة، وتسجيلات الدخول عبر SSH، وتبديل الشاشة بين الجلسات.",
-  "A session's desktop over RDP, so Windows' own Remote Desktop clients connect to it, a session manager, and sessions carried across a handover.":
-    "سطح مكتب الجلسة عبر RDP، فتتصل به عملاء «سطح المكتب البعيد» من Windows نفسها، ومدير جلسات، وجلسات تنتقل عبر التسليم.",
+  "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop, the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today; mstsc and the Windows App come next, then a session manager and sessions carried across a handover.":
+    "خادم RDP الخاص بـ gala: لكل مستخدم جلسته الخاصة عبر «سطح المكتب البعيد»، مع المصادقة على مستوى الشبكة، وسطح المكتب ولوحة المفاتيح والفأرة، وإعادة الاتصال تجد الجلسة كما تُركت. يتصل FreeRDP اليوم؛ ويأتي mstsc وWindows App بعده، ثم مدير جلسات وجلسات تنتقل عبر التسليم.",
   "In progress now":
     "قيد العمل الآن",
   "The two large efforts under way. Filled dots are done, a ringed dot is being worked on, and hollow dots come later.":
@@ -492,8 +492,8 @@ export const ar: Record<string, string> = {
     "مُخطّط",
   "after Chromium, the stock Edge, and the WebView2 runtime that the new Outlook and many other apps embed":
     "بعد Chromium، متصفح Edge الأصلي، وبيئة تشغيل WebView2 التي يضمّنها Outlook الجديد وتطبيقات كثيرة أخرى",
-  "gala's desktop over RDP, reached with the Remote Desktop clients people already have (mstsc, the Windows App, FreeRDP), on the sessions that already separate users":
-    "سطح مكتب gala عبر RDP، بعملاء سطح المكتب البعيد المتوفرين لدى الناس (mstsc وWindows App وFreeRDP)، على الجلسات التي تفصل المستخدمين أصلًا",
+  "mstsc and the Windows App on Windows, macOS, iOS and Android (FreeRDP connects already), faster and resizable desktops, the clipboard, RemoteApp, sound and drives":
+    "mstsc وWindows App على Windows وmacOS وiOS وAndroid (يتصل FreeRDP بالفعل)، وأسطح مكتب أسرع وقابلة لتغيير الحجم، والحافظة، وRemoteApp، والصوت، ومحركات الأقراص",
   "Podman, Docker and Kubernetes in a Linux distribution on gala, used from Windows through Docker's own CLI and Podman for Windows, with no virtual machine":
     "Podman وDocker وKubernetes في توزيعة Linux على gala، تُستخدم من Windows عبر واجهة Docker السطرية نفسها وPodman for Windows، دون آلة افتراضية",
   "x64 code translated to ARM64 on the fly, then 32-bit x86 the same way":

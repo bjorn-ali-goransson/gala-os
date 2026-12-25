@@ -1,0 +1,7 @@
+; The rdp_server scenario's remote sessions start rdp_test.exe as their
+; initial program (the RDP-Tcp WinStation's InitialProgram, which a
+; Group Policy sets on Windows: "Start a program on connection").
+; Format: see kernel/src/nt/registry.seed.
+
+[\Registry\Machine\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp]
+"InitialProgram"=sz:C:\gala\rdp_test.exe

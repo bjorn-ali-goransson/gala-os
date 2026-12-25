@@ -19,6 +19,7 @@ pub const SESSION_PRESENT: u64 = 1;
 pub const SESSION_FRAME: u64 = 2;
 pub const SESSION_INPUT: u64 = 3;
 pub const SESSION_USER_TOKEN: u64 = 4;
+pub const SESSION_DAMAGE: u64 = 5;
 
 /// SESSION_INPUT's record kinds.
 const INPUT_POINTER: u32 = 0;
@@ -36,8 +37,8 @@ const MAX_PIXELS: u64 = 4096 * 4096;
 ///   the desktop (0 none, 1 console, 2 test), whether it is live, its
 ///   width and height (0 before it is live), its windows.
 /// - SESSION_PRESENT: attaches presenter Argument (0 none, 1 console, 2
-///   test); Buffer is a Test frame's size, width | height << 32 (0: the
-///   desktop's). Console on a machine with a screen only; on another
+///   test, 3 remote); Buffer is a Test or Remote frame's size, width |
+///   height << 32 (0: the desktop's; the desktop takes the frame's). Console on a machine with a screen only; on another
 ///   session than the one the console shows it is the console switch
 ///   (`desktop::switch_console`: that desktop goes to none, keeping its
 ///   windows; input and ActiveConsoleId follow); never session 0
@@ -46,16 +47,25 @@ const MAX_PIXELS: u64 = 4096 * 4096;
 ///   height (u32) of an area of the Test frame showing the desktop; out:
 ///   the frame's width and height (u32) and its flushes (u64). Buffer gets
 ///   the area's 0x00RRGGBB pixels row after row (Length bytes, at least 4
-///   x width x height). STATUS_INVALID_DEVICE_STATE when no Test presenter
-///   shows the desktop; STATUS_INVALID_PARAMETER for an area outside it.
+///   x width x height). STATUS_INVALID_DEVICE_STATE when no Test or Remote
+///   presenter shows the desktop; STATUS_INVALID_PARAMETER for an area
+///   outside it.
 /// - SESSION_INPUT: Argument points to a 16-byte record of four u32: a
 ///   kind and its values. 0: the pointer to (x, y) (i32, desktop
 ///   coordinates) with buttons held (bit 0 left, 1 right); 1: a key, its
-///   virtual key, scan code and flags (bit 0 E0-prefixed, bit 1 up); 2:
+///   virtual key (0: the scan code's, set 1, US layout), scan code and
+///   flags (bit 0 E0-prefixed, bit 1 up); 2:
 ///   the wheel, notches (i32, positive away from the user). The desktop
 ///   gets it as from the keyboard and mouse. STATUS_INVALID_DEVICE_STATE
-///   unless a Test presenter shows the desktop; STATUS_INVALID_PARAMETER
-///   for another kind.
+///   unless a Test or Remote presenter shows the desktop;
+///   STATUS_INVALID_PARAMETER for another kind.
+/// - SESSION_DAMAGE: Buffer gets 32 bytes (Length at least 32): the area
+///   of the Remote frame changed since the last call, x, y, width, height
+///   (u32; width 0: nothing changed), then the frame's width and height
+///   (u32) and its flushes (u64); the area is then forgotten. Attaching a
+///   Remote presenter draws the desktop whole, so the first call gives
+///   the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
+///   presenter shows the desktop.
 ///
 /// - SESSION_USER_TOKEN: a new primary token of the user logged on to the
 ///   session (TOKEN_ALL_ACCESS, its TokenSessionId the session) to the
@@ -107,7 +117,7 @@ pub(super) fn gala_session(call: &mut Call<'_>) -> NtStatus {
                 }
                 _ => return NtStatus::INVALID_PARAMETER,
             };
-            if size.is_some() && kind != Kind::Test {
+            if size.is_some() && !kind.has_frame() {
                 return NtStatus::INVALID_PARAMETER;
             }
             match desktop::attach(shell, kind, size) {
@@ -190,8 +200,11 @@ pub(super) fn gala_session(call: &mut Call<'_>) -> NtStatus {
                     y: i64::from(b as i32),
                     buttons: (c & 3) as u8,
                 },
+                // Virtual key 0: the scan code's (set 1, US layout, as the
+                // PS/2 keyboard's), for a presenter that has scan codes
+                // alone (an RDP client's keyboard).
                 INPUT_KEY if a <= 0xff && b <= 0xff => desktop::Injected::Key {
-                    vk: a as u8,
+                    vk: if a == 0 { crate::scancode::vk_of(b as u8, c & 1 != 0) } else { a as u8 },
                     scan: b as u8,
                     extended: c & 1 != 0,
                     down: c & 2 == 0,
@@ -211,6 +224,23 @@ pub(super) fn gala_session(call: &mut Call<'_>) -> NtStatus {
                     e
                 }
             }
+        }
+        SESSION_DAMAGE => {
+            if length < 32 {
+                return NtStatus::BUFFER_TOO_SMALL;
+            }
+            let desktop::Damage { area, size: (w, h), flushes } = tri!(desktop::take_damage(shell));
+            let r = area.unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 });
+            let mut out = [0u8; 32];
+            for (i, v) in [r.x as u32, r.y as u32, r.w as u32, r.h as u32, w, h].iter().enumerate()
+            {
+                out[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            out[24..].copy_from_slice(&flushes.to_le_bytes());
+            if call.process.write(buffer, &out).is_err() {
+                return NtStatus::ACCESS_VIOLATION;
+            }
+            NtStatus::SUCCESS
         }
         SESSION_USER_TOKEN => {
             if id != super::super::session::CONSOLE {
@@ -239,7 +269,7 @@ static INPUT_REFUSED: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 fn note_input_refused(pid: u64, session: u32, e: NtStatus) {
     if INPUT_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
         crate::info!(
-            "desktop: pid {pid}'s input for session {session} refused: {:#010x} (only a desktop a Test presenter shows takes injected input)",
+            "desktop: pid {pid}'s input for session {session} refused: {:#010x} (only a desktop a Test or Remote presenter shows takes injected input)",
             e.0
         );
     }

@@ -345,7 +345,7 @@ alone prints the usage.
 | `hotswap-diff <old> <old.map> <new> <new.map>` | what `--hot-swap-unsafe` would patch in a DLL or the kernel, or why it refuses ("Hot swapping DLLs and the kernel into a snapshot") |
 | `iso [--name N] [--scenario S] [--file PATH[=DIR]]... [cmdline...]` | a bootable image ("Bootable images and USB sticks") |
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
-| `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
+| `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala", "Remote desktop into a running gala") |
 | `um-test [filter]` | the program scenarios that `runs_in_um`, in gala-um; the filter reads as `boot-test`'s and matching nothing is an error |
 | `galavm-test <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no screen, disk or network yet: ARCHITECTURE "galavm"); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
 | (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
@@ -6146,6 +6146,52 @@ pseudo console; `sftp -P 2222 ...` works the same way. The serial log
 shows `logtee: sshd.log:` / `sshd-session.log:` lines for each
 connection; add `conpty=trace` to the scenario's command line to see
 every byte between the terminal and the console.
+
+### Remote desktop into a running gala
+
+`cargo xtask serve rdp [port]` boots the `rdp_desktop` scenario
+(rdpsrv.exe as SYSTEM in session 0, the night wallpaper, Explorer as
+each session's program) and forwards host port 3389 (or the one given)
+to the guest's 3389, on 127.0.0.1 only. Log on as `galatest`, password
+`Gala-Test-1` (`user/access_test/access_test.regseed`); the boot user
+`gala` has no password and is refused, as Windows refuses blank
+passwords over the network. Clients:
+
+```sh
+cargo build --release --manifest-path xtask/rdp_client/Cargo.toml --target-dir target
+target/release/rdp_client desktop 3389          # xtask's client (IronRDP)
+xfreerdp3 /v:127.0.0.1:3389 /u:galatest /cert:ignore   # FreeRDP, a window
+```
+
+- **mstsc and the Windows App** send SPNEGO-wrapped NTLM, which
+  secur32 does not answer yet (ROADMAP RS): the serial log says
+  `rdp: connection N refused: NLA: the client's token is SPNEGO, which
+  secur32's Negotiate does not answer yet`.
+  Until then use FreeRDP, Remmina (FreeRDP inside) or IronRDP's client.
+  They will ask once to accept the self-signed certificate (CN GALA).
+- **From another machine or country**: do not open 3389 to the
+  internet. Remote Desktop's port is scanned and guessed at constantly;
+  Microsoft's own advice is a VPN or a gateway in front of it. Here the
+  forward is on the host's 127.0.0.1, so reach it through an SSH tunnel
+  to the host (`ssh -L 3389:127.0.0.1:3389 you@host`, then connect the
+  client to 127.0.0.1:3389 on the far machine) or a VPN to the host's
+  network. Network level authentication stays on (rdpsrv offers nothing
+  else); give the account a strong password; one user's session per
+  account, so give each person their own account.
+- **What the log says** (OBSERVABILITY "The RDP server"): each
+  connection's `rdp: connection N` lines, from the X.224 request to its
+  close with totals; `logon` events for the NTLM check; `presenter`
+  events for the session shown and let go. A program that misbehaves in
+  the remote session is debugged as any: its window's picture comes
+  with the state dump (`test-<scenario>.window<n>.png`).
+- **Settings**: the registry's Terminal Server keys, as on Windows
+  (`user/rdpsrv/rdp.regseed`): `fDenyTSConnections` (1: rdpsrv does
+  not listen), `WinStations\RDP-Tcp` `PortNumber` and
+  `InitialProgram` (rdp_server's `user/rdp_test/rdp_test.regseed`
+  makes it rdp_test.exe). A machine whose desktops are bare (no screen
+  and no `presenter=`, the server profile) cannot show a session yet:
+  boot it with `presenter=none` (both scenarios do), else rdpsrv refuses
+  the connection after the logon with a log line saying so.
 
 ### Benchmarks
 
