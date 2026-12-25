@@ -528,12 +528,17 @@ fn failure(f: Failure) -> u32 {
 }
 
 /// The ISC_RET_/ASC_RET_ attributes granted: what was asked for of
-/// confidentiality, integrity, replay and sequence detection, connection.
+/// confidentiality, integrity, replay and sequence detection, and for a
+/// server connection.
 fn granted(asked: u32, attributes: *mut u32, server: bool) {
     // ISC: REPLAY 0x4, SEQUENCE 0x8, CONFIDENTIALITY 0x10, CONNECTION
     // 0x800, INTEGRITY 0x10000; ASC: the same, INTEGRITY at 0x20000.
+    // A client is not granted CONNECTION: Windows 11's Negotiate client
+    // asked for confidentiality, integrity and connection grants the
+    // first two only (0x10010, measured in sspi_test).
     let integrity = if server { 0x2_0000 } else { 0x1_0000 };
-    let mask = 0x4 | 0x8 | 0x10 | 0x800 | integrity | ALLOCATE_MEMORY;
+    let connection = if server { 0x800 } else { 0 };
+    let mask = 0x4 | 0x8 | 0x10 | connection | integrity | ALLOCATE_MEMORY;
     if !attributes.is_null() {
         // SAFETY: the caller's output.
         unsafe { attributes.write(asked & mask) };
