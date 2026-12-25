@@ -1870,6 +1870,11 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_gtk_pie", "user/lx/bin/gtk_test-pie", "lx"),
     ("gtk3", "target/prebuilt/gtk3/usr/", "usr"),
     ("gtk3", "target/prebuilt/gtk3/etc/", "etc"),
+    // Mesa's RADV with no GPU (ROADMAP GPU, stage A0 of the AMD compute
+    // driver): user/lx/radv_test and LINUX_ROOTS "radv" (RADV, Mesa's
+    // amdgpu drm-shim, the Khronos loader and their libraries) as a tree.
+    ("lx_radv", "user/lx/bin/radv_test", "lx"),
+    ("radv", "target/prebuilt/radv/usr/", "usr"),
     // X11 through Xwayland (LD step 5): Xwayland, xkbcomp, xterm and
     // their libraries (LINUX_ROOTS "x11", shipped with "gtk3"), dash as
     // /bin/sh (Xwayland runs xkbcomp through it, xterm the user's shell).
@@ -19818,6 +19823,27 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // user/lx/radv_test (ROADMAP GPU, stage A0 of the AMD compute
+        // driver): Mesa's RADV for an RDNA 4 GPU (gfx1201, Navi 48) with no
+        // GPU -- the Khronos loader finds it through its manifest, Mesa's
+        // amdgpu drm-shim (LD_PRELOAD) answers libdrm's calls in user space
+        // as a render node would, and ACO compiles a compute pipeline
+        // whose statistics the test prints; the dispatch is submitted and
+        // its fence waited for, and the shim executes nothing. LINUX_ROOTS
+        // "radv"; its transcript must be its expected.txt (real Linux's,
+        // the same packages: `lx_expect::check_boot`).
+        name: "lx_radv",
+        cmdline: "qemu_exit lxrun=/lx/radv_test lxargs=./radv_test lxenv=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so%20AMDGPU_GPU_ID=gfx1201%20MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "stdout: deviceName = AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "stdout: pipeline: compiled",
+            "run: end /lx/radv_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // user/lx/gtk_test (LD step 3), the first GTK program: GTK 3 and
         // its library closure from Ubuntu 24.04 (LINUX_ROOTS "gtk3") on
         // glibc, its window drawn on a headless desktop. The screen check
@@ -20630,6 +20656,10 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("lx_gtk_pie", "gtk3"),
     ("lx_gtk_pie", "wayland_client"),
     ("lx_gtk_pie", "glibc"),
+    ("lx_radv", "lx_radv"),
+    ("lx_radv", "radv"),
+    ("lx_radv", "wayland_client"),
+    ("lx_radv", "glibc"),
 ];
 
 /// Scenarios that also ship the whole 64-bit system a full image has

@@ -27638,14 +27638,15 @@ registers lavapipe.
   kind of reference). Values that differ by nature (addresses, clocks,
   timings) are compared by shape, as `vulkaninfo`'s are.
 
-**Before hardware** (A0): RADV built for gala and run with no card,
-being built as a separate piece of work. Mesa 26.2.5 has no null winsys
-any more (`src/amd/vulkan/winsys/` holds only amdgpu, and
-`AMD_FORCE_FAMILY` now tells the user to use the amdgpu drm-shim,
-`src/amd/drm-shim/`, which answers the kernel's requests with a fake
-device on Linux); A0 is gala's equivalent, RADV and ACO on a fake
-gfx1201 that answers the info queries and compiles shaders but runs
-nothing.
+**Before hardware** (A0, built: "RADV with no GPU (A0)" below):
+RADV run with no card. Mesa 26.x has no null winsys any more
+(`src/amd/vulkan/winsys/` holds only amdgpu, and `AMD_FORCE_FAMILY`
+now tells the user to use the amdgpu drm-shim, `src/amd/drm-shim/`,
+which answers the kernel's requests with a fake device on Linux), so
+A0 is RADV under the Linux personality with that shim preloaded: a
+fake gfx1201 that answers the info queries and compiles shaders but
+runs nothing. The later stages replace the shim's answers with gala's
+kernel.
 
 **Prerequisites in gala** for the stages: the ECAM on x86-64 (extended
 capabilities: resizable BAR, AER), write-combining mappings through the
@@ -27661,6 +27662,59 @@ room), MSI-X (A5), an AMD-Vi driver (bare metal).
 | A4 | the kernel interface and the gala winsys: device, contexts, objects, VA, submission, sync objects, info; hang recovery to `VK_ERROR_DEVICE_LOST` | `vk_compute_test` (a compute shader over a large buffer), Windows and Linux builds | its results match Linux's bit for bit; the info RADV reads matches Linux's |
 | A5 | llama.cpp's Vulkan build generating tokens on one card; MSI-X; SDMA if measured to matter | `amd_llama` (a pinned model, greedy decoding, a fixed prompt) and `llama-bench` | the same tokens as on Linux; tokens per second within 5% of Linux in the same VM shape |
 | A6 | both cards: the second passed through as well, or gala on the bare machine (AMD-Vi then); llama.cpp's layer split across two devices | `amd_llama_split` | the same tokens as Linux's two-card run, tokens per second compared |
+
+#### RADV with no GPU (A0)
+
+Stage A0 of the AMD compute driver (ROADMAP AMD): Mesa's RADV, the
+user-space half of the driver llama.cpp's Vulkan backend will run on,
+loaded and compiling for an RDNA 4 GPU (gfx1201, Navi 48) on a machine
+that has none, so that the stack above the kernel is in CI before any
+of the kernel is.
+
+- **What answers RADV**: Mesa's own amdgpu **drm-shim**
+  (`libamdgpu_noop_drm_shim.so`, Ubuntu's `mesa-drm-shim`), unmodified,
+  preloaded with `LD_PRELOAD`. It interposes libc's `open`, `ioctl`,
+  `mmap`, `stat`, `opendir`/`readdir`, `readlink` and friends, so that
+  `/dev/dri/renderD128` and its `/sys/dev/char` entries exist for
+  libdrm; the amdgpu ioctls RADV's winsys makes are answered in user
+  space: `DRM_AMDGPU_INFO` from Mesa's table of devices
+  (`src/amd/common/amdgpu_devices.c`, chosen by `AMDGPU_GPU_ID=gfx1201`:
+  the RX 9070 XT entry, device ID 0x7550, 16 GiB of VRAM -- the same chip
+  as the Radeon AI PRO R9700), buffer objects as memfd memory,
+  submission (`DRM_AMDGPU_CS`) and every wait a no-op that succeeds. So
+  the device, its memory, ACO's compile and a submission all work and
+  nothing executes. It is not a winsys of gala's and not RADV's old null
+  winsys: Mesa removed that winsys and `AMD_FORCE_FAMILY` in favour of
+  the shim, and in 26.x RADV has the amdgpu winsys only (on Windows not
+  even that: `radv_physical_device_try_create` answers
+  VK_ERROR_INCOMPATIBLE_DRIVER), which is why A0 runs under the Linux
+  personality and not as a Windows program.
+- **What gala provides**: nothing GPU-specific. RADV, the shim, the
+  Khronos loader and their libraries are Ubuntu 26.04's packages
+  (LINUX_ROOTS "radv": Mesa 26.0.3 from the release pocket, the
+  version the other roots' Mesa packages have) shipped as `/usr`;
+  the program, the loader's manifest search, `dlopen`, threads, memfd
+  and `mmap` are the Linux personality's ordinary paths. The one
+  ledger row on the path is glibc's `rseq` probe (syscall 334, missing;
+  glibc carries on without it), which every glibc program makes.
+- **The test**: `user/lx/radv_test` (C, glibc, `dlopen("libvulkan.so.1")`)
+  prints the device's properties, queue families, memory heaps and
+  types and the extensions llama.cpp asks for, creates a device on the
+  compute-only queue family, compiles a SPIR-V compute shader with ACO
+  and prints its VK_KHR_pipeline_executable_properties statistics
+  (registers, instructions, code size) and the names of its internal
+  representations, then submits a dispatch, waits for its fence and
+  reports the buffer as written by the host ("not executed": the shim).
+  Its expected.txt is real Linux's against the same files (`lx-expect`
+  runs it with the root's libraries first and the shim preloaded;
+  `MESA_SHADER_CACHE_DISABLE=true` in both, so every run compiles).
+- **Limits**: the device is the shim's, so properties that come from
+  the kernel (heap sizes, the PCI bus, firmware versions) are its table's,
+  not a real R9700's (32 GiB, device ID 0x7551); nothing runs on a GPU.
+  Ubuntu's RADV links libLLVM (138 MB, for its disassembler and LLVM
+  back end; ACO is RADV's own), so the root is large. The next stages
+  replace the shim's answers with gala's kernel driver and a RADV built
+  from source; their design is the AMD compute driver's.
 
 ## UI Automation
 

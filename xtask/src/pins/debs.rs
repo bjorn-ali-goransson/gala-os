@@ -1038,6 +1038,23 @@ pub const DEBS_ARM64: &[(&str, &str)] = &[
         "main/p/python3.14/python3.14_3.14.4-1_amd64.deb",
         "4b87d66f9d0cc8558f39d44d221569af6612a98112f43c352c44bca2c067291a",
     ),
+    // LINUX_ROOTS "radv"'s own packages.
+    (
+        "main/m/mesa/mesa-vulkan-drivers_26.0.3-1ubuntu1_amd64.deb",
+        "c7ad4e9583ec83821a1f650534cf300860d0ee9957a5acd40c53bebdb0c9b194",
+    ),
+    (
+        "universe/m/mesa/mesa-drm-shim_26.0.3-1ubuntu1_amd64.deb",
+        "9a4eec0f04e6b7a64c2ba2026077d1b65985d6debd01c252be3ba8bb9813e437",
+    ),
+    (
+        "main/v/vulkan-loader/libvulkan1_1.4.341.0-1_amd64.deb",
+        "8d9391a08e98feaf791911f0c1ef56f7b272e65a555a432514b7a34c2e63251a",
+    ),
+    (
+        "main/libd/libdisplay-info/libdisplay-info3_0.3.0-1_amd64.deb",
+        "d58a89b8184d7d0af44c6446a4b74c2fd6ee2ada15e45c032ab3362618e1f0cd",
+    ),
 ];
 
 pub const LINUX_ROOTS: &[LinuxRoot] = &[
@@ -7283,6 +7300,254 @@ pub const LINUX_ROOTS: &[LinuxRoot] = &[
                 pool: "main/t/tzdata/tzdata_2026a-3ubuntu1_all.deb",
                 sha256: "88bfe1faddda7b905746429af8ee26ac5ace881c8fb9a994de8b54572445e728",
                 files: &["etc/localtime=usr/share/zoneinfo/Etc/UTC", "usr/share/zoneinfo/Etc/UTC"],
+            },
+        ],
+    },
+    LinuxRoot {
+        // Mesa's RADV, the Vulkan driver for AMD GPUs, with no GPU (ROADMAP
+        // GPU, stage A0 of the AMD compute driver; `lx_radv`): Ubuntu 26.04's
+        // Mesa 26.0.3 (release pocket) -- RADV (`libvulkan_radeon.so`, which
+        // links LLVM 21 for its disassembler and LLVM back end; ACO, the
+        // compiler it uses by default, is in the driver itself), its
+        // manifest and driconf defaults, Mesa's amdgpu drm-shim
+        // (`libamdgpu_noop_drm_shim.so`, mesa-drm-shim: libdrm's view of an
+        // amdgpu render node, faked in user space) -- the Khronos loader
+        // 1.4.341 and RADV's library closure: what user/lx/radv_test opened
+        // under `strace -f` on Ubuntu 26.04 with only these installed, less
+        // glibc and libwayland-client with libffi (the "glibc" and
+        // "wayland_client" module sets). The other Vulkan drivers and
+        // Mesa's layers in the same packages are left out: the root is the
+        // AMD driver alone.
+        name: "radv",
+        debs: &[
+            Deb {
+                pool: "main/m/mesa/mesa-vulkan-drivers_26.0.3-1ubuntu1_amd64.deb",
+                sha256: "6936020d25aeb53769b36b60be69f5323dd2ed9f8288a743ab970ab052a74cc6",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libvulkan_radeon.so",
+                    "usr/share/drirc.d/00-radv-defaults.conf",
+                    "usr/share/vulkan/icd.d/radeon_icd.json",
+                ],
+            },
+            Deb {
+                pool: "universe/m/mesa/mesa-drm-shim_26.0.3-1ubuntu1_amd64.deb",
+                sha256: "29874be4959fbbf281104e86382f9f0ba78301caa87e966d063b3e7a9e2479d7",
+                files: &["usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so"],
+            },
+            Deb {
+                pool: "main/v/vulkan-loader/libvulkan1_1.4.341.0-1_amd64.deb",
+                sha256: "b4aca7a519d6318347f15a0e485c636603005e2553dae1a986272ac8c96176b0",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+                    "usr/lib/x86_64-linux-gnu/libvulkan.so.1.4.341",
+                ],
+            },
+            Deb {
+                pool: "main/libd/libdisplay-info/libdisplay-info3_0.3.0-1_amd64.deb",
+                sha256: "91ab4717cc8cf4c6c591970e1ad165aace9c91f6283c8b5a2652ceebf571ccea",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libdisplay-info.so.0.3.0",
+                    "usr/lib/x86_64-linux-gnu/libdisplay-info.so.3",
+                ],
+            },
+            Deb {
+                pool: "main/libd/libdrm/libdrm-common_2.4.131-1_all.deb",
+                sha256: "a32b8d623c04310d049cde28cdbbd339575cdc26c8dc741d7de708a954eff528",
+                files: &["usr/share/libdrm/amdgpu.ids"],
+            },
+            Deb {
+                pool: "main/l/llvm-toolchain-21/libllvm21_21.1.8-6ubuntu1_amd64.deb",
+                sha256: "9e758998dcb4aa27abbe64f2dee7bc490d9eb0721afa334a82a2b1bf6c7648f9",
+                files: &["usr/lib/x86_64-linux-gnu/libLLVM.so.21.1"],
+            },
+            Deb {
+                pool: "main/libd/libdrm/libdrm2_2.4.131-1_amd64.deb",
+                sha256: "b87e6f715d0795a88b53fbe268004a1acbd0d728da0cc0ab9108aff5ab4e1929",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libdrm.so.2",
+                    "usr/lib/x86_64-linux-gnu/libdrm.so.2.131.0",
+                ],
+            },
+            Deb {
+                pool: "main/libd/libdrm/libdrm-amdgpu1_2.4.131-1_amd64.deb",
+                sha256: "f992d3b87be69d160d433626e2144f6446946143cb83bdc71adef71766783de0",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libdrm_amdgpu.so.1",
+                    "usr/lib/x86_64-linux-gnu/libdrm_amdgpu.so.1.131.0",
+                ],
+            },
+            Deb {
+                pool: "main/e/elfutils/libelf1t64_0.194-4_amd64.deb",
+                sha256: "c2feae172b14d2a8317348023c5e0b6572314c097a9f7b8225c62b0988cc8d92",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libelf-0.194.so",
+                    "usr/lib/x86_64-linux-gnu/libelf.so.1",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxcb/libxcb-dri3-0_1.17.0-2ubuntu1_amd64.deb",
+                sha256: "2e0e3916c647a74e081621f385aa296dab3052b2582b0781d9fbea2f15696ef4",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libxcb-dri3.so.0",
+                    "usr/lib/x86_64-linux-gnu/libxcb-dri3.so.0.1.0",
+                ],
+            },
+            Deb {
+                pool: "main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1ubuntu3_amd64.deb",
+                sha256: "c45bbbf9c87457d90b8ba38720c5f01b9388c380d40f303c26f5c4953932da26",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libz.so.1",
+                    "usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
+                ],
+            },
+            Deb {
+                pool: "main/libz/libzstd/libzstd1_1.5.7+dfsg-3_amd64.deb",
+                sha256: "34365d611ccf1f717f90a92fbe52ed96ae1829ab9be363c68a83563322797f8f",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libzstd.so.1",
+                    "usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxcb/libxcb1_1.17.0-2ubuntu1_amd64.deb",
+                sha256: "069e64705e4a5721a223b4d22643bbaeaa63a6efbb56ebd3d7c4a31c4a26fa1c",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libxcb.so.1",
+                    "usr/lib/x86_64-linux-gnu/libxcb.so.1.1.0",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libx11/libx11-xcb1_1.8.13-1_amd64.deb",
+                sha256: "e20ab288f2f756800ae25e7a827ae70aee64272f692dd3cb8f706764b6767de9",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libX11-xcb.so.1",
+                    "usr/lib/x86_64-linux-gnu/libX11-xcb.so.1.0.0",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxcb/libxcb-present0_1.17.0-2ubuntu1_amd64.deb",
+                sha256: "64f23e7166461758d158220305e93a98fe75c570b68f96303a1c2395a58d5d7d",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libxcb-present.so.0",
+                    "usr/lib/x86_64-linux-gnu/libxcb-present.so.0.0.0",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxcb/libxcb-xfixes0_1.17.0-2ubuntu1_amd64.deb",
+                sha256: "00c1381b61e2e5b8a78e89b15818a214a8f44f1fae6a9ddd95e7c61de8ea33d2",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libxcb-xfixes.so.0",
+                    "usr/lib/x86_64-linux-gnu/libxcb-xfixes.so.0.0.0",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxcb/libxcb-sync1_1.17.0-2ubuntu1_amd64.deb",
+                sha256: "8883f5e6badab24cb7487390bf1a888bb714e406f6c799345c33e4b69a8f3112",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libxcb-sync.so.1",
+                    "usr/lib/x86_64-linux-gnu/libxcb-sync.so.1.0.0",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxcb/libxcb-randr0_1.17.0-2ubuntu1_amd64.deb",
+                sha256: "78977a067ec1d59bb4ded1b35835d0ba70e6538aac1ea7edefe413795aaa0d4f",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libxcb-randr.so.0",
+                    "usr/lib/x86_64-linux-gnu/libxcb-randr.so.0.1.0",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxcb/libxcb-shm0_1.17.0-2ubuntu1_amd64.deb",
+                sha256: "e70d52936aabd7a90e9cd8af0f54ca050cde244f8382ffc5524ba65117c199c4",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libxcb-shm.so.0",
+                    "usr/lib/x86_64-linux-gnu/libxcb-shm.so.0.0.0",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxshmfence/libxshmfence1_1.3.3-1build1_amd64.deb",
+                sha256: "85d6b6883a35e1a3b78af3dda6bb6b843c06cbead030a00d9de7d31a8077d562",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libxshmfence.so.1",
+                    "usr/lib/x86_64-linux-gnu/libxshmfence.so.1.0.0",
+                ],
+            },
+            Deb {
+                pool: "main/e/expat/libexpat1_2.7.4-1_amd64.deb",
+                sha256: "ef78089497946219cac03209d951bbfff93480104e791b770a7bf6429452e475",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libexpat.so.1",
+                    "usr/lib/x86_64-linux-gnu/libexpat.so.1.11.2",
+                ],
+            },
+            Deb {
+                pool: "main/g/gcc-16/libstdc++6_16-20260322-1ubuntu1_amd64.deb",
+                sha256: "a32b9ad585e39bdc7bd15d1eae6293461e6d466859a1dd2f7862d1e40f89b9d8",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libstdc++.so.6",
+                    "usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.35",
+                ],
+            },
+            Deb {
+                pool: "main/g/gcc-16/libgcc-s1_16-20260322-1ubuntu1_amd64.deb",
+                sha256: "2fb4d81c14fdf34251639ae82f5181f9f98480ea16125d535571ac1be9db3065",
+                files: &["usr/lib/x86_64-linux-gnu/libgcc_s.so.1"],
+            },
+            Deb {
+                pool: "main/libe/libedit/libedit2_3.1-20251016-1_amd64.deb",
+                sha256: "22338fcbcaae99f67ca7b2e20d1730bc29d3c02bcd2414e457f99be96442ee29",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libedit.so.2",
+                    "usr/lib/x86_64-linux-gnu/libedit.so.2.0.76",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxml2/libxml2-16_2.15.2+dfsg-0.1_amd64.deb",
+                sha256: "f0c87cee9a1fb871e66698dc05fe38e0a3e7232eb961b690a8e7dc26f9753813",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libxml2.so.16",
+                    "usr/lib/x86_64-linux-gnu/libxml2.so.16.1.2",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxau/libxau6_1.0.11-1build2_amd64.deb",
+                sha256: "6c0b2dd4654db30449754e6e1adf84a34d8a8d7dddeb75f8c9c463ad86645274",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libXau.so.6",
+                    "usr/lib/x86_64-linux-gnu/libXau.so.6.0.0",
+                ],
+            },
+            Deb {
+                pool: "main/libx/libxdmcp/libxdmcp6_1.1.5-2_amd64.deb",
+                sha256: "d5d51e67063ff11e81698d8ee90bab5af763dc0a793929f33712bb74e7633768",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libXdmcp.so.6",
+                    "usr/lib/x86_64-linux-gnu/libXdmcp.so.6.0.0",
+                ],
+            },
+            Deb {
+                pool: "main/n/ncurses/libtinfo6_6.6+20251231-1_amd64.deb",
+                sha256: "42705a701a98d84c203c6f96f08c6fd6a29a1ef978683e1ffbf0e27535b20ddb",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libtinfo.so.6",
+                    "usr/lib/x86_64-linux-gnu/libtinfo.so.6.6",
+                ],
+            },
+            Deb {
+                pool: "main/libb/libbsd/libbsd0_0.12.2-2build2_amd64.deb",
+                sha256: "62019928a6baeaba8d12d2d4cb7c1e4c9a9550a1eb4541b8de0cacfeae1d09e3",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libbsd.so.0",
+                    "usr/lib/x86_64-linux-gnu/libbsd.so.0.12.2",
+                ],
+            },
+            Deb {
+                pool: "main/libm/libmd/libmd0_1.1.0-2build4_amd64.deb",
+                sha256: "da684bb562e167721ae38366586aaee0b4cc580b9ee6d0220128b15ef9c5be75",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libmd.so.0",
+                    "usr/lib/x86_64-linux-gnu/libmd.so.0.1.0",
+                ],
             },
         ],
     },

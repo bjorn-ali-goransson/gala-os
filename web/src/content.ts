@@ -140,8 +140,9 @@ export const componentGroups: ComponentGroup[] = [
       },
       {
         name: "AMD GPUs for AI",
-        status: "planned",
-        what: "gala's own driver for AMD's RDNA 4 cards (the Radeon AI PRO R9700, 32 GB), for computing only: Mesa's RADV Vulkan driver on top, so llama.cpp generates an LLM's tokens on the card, for Windows and Linux programs alike. It is ported from the open parts of Linux's amdgpu driver and built on one card passed through to a gala virtual machine, its results compared with Linux's on the same card.",
+        path: "user/lx/radv_test",
+        status: "building",
+        what: "gala's own driver for AMD's RDNA 4 cards (the Radeon AI PRO R9700, 32 GB), for computing only: Mesa's RADV Vulkan driver on top, so llama.cpp generates an LLM's tokens on the card, for Windows and Linux programs alike. It is ported from the open parts of Linux's amdgpu driver and built on one card passed through to a gala virtual machine, its results compared with Linux's on the same card. First stage done, with no card: RADV runs under the Linux personality, finds an RDNA 4 (gfx1201) device through Mesa's drm-shim and compiles a compute shader with ACO, with the same output as on Linux.",
       },
       {
         name: "Serial ports",

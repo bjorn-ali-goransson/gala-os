@@ -1553,6 +1553,15 @@ is not visible (the firmware's framebuffer is no longer shown): read the
 serial log. The kernel flag `gputrace` logs every command; `events=display`
 the modes, resets and errors.
 
+The AMD compute driver's stage A0 needs no device either: `lx_radv`
+(`cargo xtask boot-test 'lx_radv$'`, about 25 s under TCG) runs
+`user/lx/radv_test` on Ubuntu's RADV with Mesa's amdgpu drm-shim
+(LINUX_ROOTS "radv", assembled into `target/prebuilt/radv/` on first
+use from `target/prebuilt/debs/`, which `cargo xtask fetch-debs` fills);
+`cargo xtask lx-expect` runs the same program on the host against the
+same files ("Linux test programs" below). There is no RADV build of
+gala's yet: the binaries are Ubuntu's.
+
 Software 3D (GPU G2) needs no device: its scenarios run Mesa (PREBUILT
 `mesa`) on the CPU and check a headless desktop's frame
 (`presenter=test`, BIOS). `gl_test` (user/gl_test, C, `build.sh`) is
@@ -4579,6 +4588,22 @@ source).
   before its parent's wait4 returns, so whatever the parent does next
   (sealing a memfd against writing: EBUSY while a writable mapping is
   left) must not see the child's mappings (`lx::process_ended`).
+- **A test against a Linux root** (`radv_test`, lx_expect.rs
+  `ROOTED_TESTS`): a program whose libraries are a root's pinned Ubuntu
+  packages rather than the host's runs in `lx-expect` with the root
+  assembled first (`target/prebuilt/<root>/`, fetched like a boot's)
+  and an environment pointing at it (`LD_LIBRARY_PATH`, and for RADV
+  `LD_PRELOAD` of Mesa's drm-shim, `VK_DRIVER_FILES` and no implicit
+  layers), so the transcript is those packages' whatever the host has
+  installed. It needs glibc 2.43 (Ubuntu 26.04; on an older host run
+  `lx-expect` in a 26.04 container). `radv_test`'s build clones
+  Vulkan-Headers at the pinned commit (`VULKAN_HEADERS=<checkout>`
+  uses one already there). Reading its failure: each step prints a
+  line, a failed check prints `check N (line L) failed: <call>
+  (VkResult R)`; `DRM_SHIM_DEBUG=true` in `lxenv` makes the shim log
+  what it fakes, and a `DRM_SHIM: unhandled ... ioctl` line on stderr
+  is RADV asking the shim something Mesa's shim does not answer, not a
+  gala gap. A gala gap is a `ledger:` row in the serial log.
 
 ### Linux roots from Ubuntu 26.04 (ROADMAP LD)
 

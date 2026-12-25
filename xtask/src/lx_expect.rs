@@ -83,6 +83,36 @@ const NOT_RECORDED: &[(&str, &str)] = &[
     ),
 ];
 
+/// The programs that run against a Linux root of pinned Ubuntu packages
+/// (LINUX_ROOTS) rather than the host's libraries, with the environment
+/// that points them at it: lx-expect assembles the root and runs the
+/// program with its libraries first in the search path, the same files
+/// the gala scenario ships, so the transcript is those packages' on real
+/// Linux whatever the host has installed. The root's own
+/// `/usr/share/vulkan` holds only RADV's manifest and no layer; the
+/// host's may hold more, hence VK_DRIVER_FILES and no implicit layers.
+/// The rest is the gala scenario's own `lxenv` (`lx_radv`).
+struct RootedTest {
+    test: &'static str,
+    /// The LINUX_ROOTS root, assembled into `target/prebuilt/<root>/`.
+    root: &'static str,
+    /// Added to [`ENV`]; `{root}` is that directory.
+    env: &'static [(&'static str, &'static str)],
+}
+
+const ROOTED_TESTS: &[RootedTest] = &[RootedTest {
+    test: "radv_test",
+    root: "radv",
+    env: &[
+        ("LD_LIBRARY_PATH", "{root}/usr/lib/x86_64-linux-gnu"),
+        ("LD_PRELOAD", "{root}/usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so"),
+        ("VK_DRIVER_FILES", "{root}/usr/share/vulkan/icd.d/radeon_icd.json"),
+        ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+        ("AMDGPU_GPU_ID", "gfx1201"),
+        ("MESA_SHADER_CACHE_DISABLE", "true"),
+    ],
+}];
+
 /// How long one program may run.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -309,6 +339,17 @@ fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
     command.current_dir(dir).args(ARGS).env_clear().envs(ENV.iter().copied());
     if let Some(w) = &compositor {
         command.env("XDG_RUNTIME_DIR", &w.runtime).env("WAYLAND_DISPLAY", WAYLAND_DISPLAY);
+    }
+    if let Some(RootedTest { root: linux_root, env, .. }) =
+        ROOTED_TESTS.iter().find(|r| r.test == name)
+    {
+        let tree = format!("target/prebuilt/{linux_root}/usr/");
+        crate::fetch_prebuilt(&tree)
+            .map_err(|e| format!("{name}: assembling the Linux root {linux_root:?}: {e}"))?;
+        let at = root().join("target/prebuilt").join(linux_root);
+        for (key, value) in env.iter() {
+            command.env(key, value.replace("{root}", &at.to_string_lossy()));
+        }
     }
     let mut child = command
         .stdin(Stdio::null())
