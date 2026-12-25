@@ -139,6 +139,11 @@ export const componentGroups: ComponentGroup[] = [
         what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.",
       },
       {
+        name: "AMD GPUs for AI",
+        status: "planned",
+        what: "gala's own driver for AMD's RDNA 4 cards (the Radeon AI PRO R9700, 32 GB), for computing only: Mesa's RADV Vulkan driver on top, so llama.cpp generates an LLM's tokens on the card, for Windows and Linux programs alike. It is ported from the open parts of Linux's amdgpu driver and built on one card passed through to a gala virtual machine, its results compared with Linux's on the same card.",
+      },
+      {
         name: "Serial ports",
         path: "kernel/src/nt/serial",
         status: "building",

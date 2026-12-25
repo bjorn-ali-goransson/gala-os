@@ -1048,6 +1048,12 @@ export const ar: Record<string, string> = {
     "مُشغّل xHCI الخاص بـ gala والأجهزة الموصولة به: لوحات المفاتيح والفئران والألواح وشاشات اللمس (HID)، ومحوّلات الإيثرنت (CDC-ECM وNCM)، والمحوّلات التسلسلية (CDC-ACM وFTDI)، وذواكر USB (التخزين الكبير بنقل Bulk-Only، ويكتب إليها تقرير العتاد)، تُوصَل وتُفصل أثناء عمل gala. وتأتي بعدها الموزّعات، وذواكر USB أقراصًا.",
   "Kiosk mode":
     "وضع الكشك",
+  "AMD GPUs for AI":
+    "معالجات رسوميات AMD للذكاء الاصطناعي",
+  "gala's own driver for AMD's RDNA 4 cards (the Radeon AI PRO R9700, 32 GB), for computing only: Mesa's RADV Vulkan driver on top, so llama.cpp generates an LLM's tokens on the card, for Windows and Linux programs alike. It is ported from the open parts of Linux's amdgpu driver and built on one card passed through to a gala virtual machine, its results compared with Linux's on the same card.":
+    "مُشغّل gala الخاص لبطاقات RDNA 4 من AMD ‏(Radeon AI PRO R9700 بذاكرة 32 GB)، للحوسبة فقط: وفوقه مُشغّل Vulkan من Mesa ‏(RADV)، فيولّد llama.cpp رموز نموذج لغوي كبير على البطاقة، لبرامج Windows وLinux على حدّ سواء. وهو منقول عن الأجزاء المفتوحة من مُشغّل amdgpu في Linux، ويُبنى على بطاقة واحدة تُمرَّر إلى آلة gala افتراضية، وتُقارن نتائجه بنتائج Linux على البطاقة نفسها.",
+  "An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards":
+    "مُشغّل حوسبة لبطاقات AMD: رموز النماذج اللغوية الكبيرة على بطاقات Radeon AI PRO R9700",
   "gala kiosk shows one program full screen with no taskbar, holds back the system's key combinations, restarts the program when it ends and ends it when it stops responding: for kiosks, signage and robots.":
     "يعرض gala kiosk برنامجًا واحدًا بملء الشاشة دون شريط مهام، ويحجب تركيبات مفاتيح النظام، ويعيد تشغيل البرنامج عند انتهائه وينهيه عندما يتوقف عن الاستجابة: للأكشاك واللافتات الرقمية والروبوتات.",
   "Over-the-air updates":

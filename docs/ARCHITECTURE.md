@@ -26406,11 +26406,15 @@ remote desktops (RS: RDP's graphics pipeline), then programs in general; it is o
 shortest path to a rendered web page and nothing needs a GPU to work
 (every VM, servers, CI). ROADMAP GPU tracks it: G0 and G1 (virtio-gpu 2D) are
 built, G2 (software 3D) is being built ("Software 3D (G2)"), G3 and G4
-are the planned design. Clean room: Microsoft's
+are the planned design. Beside them, for computing rather than drawing,
+gala has its own driver for AMD's RDNA 4 cards, planned in "AMD compute
+driver" below (ROADMAP AMD). Clean room: Microsoft's
 public documentation, the Khronos and virtio specifications and
 open-source projects (Mesa, DXVK, vkd3d-proton, ANGLE, SwiftShader,
-virglrenderer, QEMU) may be read; nothing is disassembled; everything
-shipped or borrowed is recorded in THIRD_PARTY.md with its licence.
+virglrenderer, QEMU, and the MIT-licensed parts of Linux's amdgpu
+driver: CLEAN_ROOM "AMD GPUs") may be read; nothing is disassembled;
+everything shipped or borrowed is recorded in THIRD_PARTY.md with its
+licence.
 
 ### What Windows programs need
 
@@ -26472,13 +26476,18 @@ shipped or borrowed is recorded in THIRD_PARTY.md with its licence.
   surfaces as resources, keeping its damage tracking so an idle desktop
   sends nothing.
 
-**Real hardware**: Intel, AMD and NVIDIA kernel drivers are out of
-scope (vendor WDDM drivers would need dxgkrnl's interface and GPU
-scheduling reimplemented to the letter, for closed binaries licensed for
-Windows). gala's model: the kernel moves command buffers, memory and
-fences for a paravirtual device; user-mode ICDs do the rest. A real GPU
-is reached through the host: under gala-um a Vulkan ICD calling the
-Linux host's Vulkan (as Wine's winevulkan does), in a VM through Venus.
+**Real hardware**: the vendors' own Windows drivers (WDDM) are out of
+scope: they are closed binaries licensed for Windows that would need
+dxgkrnl's interface and its GPU scheduling reimplemented to the letter.
+gala's model is its own: the kernel moves command buffers, memory and
+fences, user-mode drivers do the rest. For a paravirtual device that is
+virtio-gpu (G1, G3); for real hardware it is gala's own kernel driver
+under Mesa's open user-mode driver, and the one planned is AMD's RDNA 4
+for compute only, under RADV ("AMD compute driver" below), ported from
+the open amdgpu driver. Intel's and NVIDIA's cards have no driver and
+none is planned. A GPU gala has no driver for is reached through the
+host: under gala-um a Vulkan ICD calling the Linux host's Vulkan (as
+Wine's winevulkan does), in a VM through Venus.
 
 ### Stages
 
@@ -26490,6 +26499,7 @@ Linux host's Vulkan (as Wine's winevulkan does), in a VM through Venus.
 | G2 (software 3D everywhere) | `vulkan-1.dll`, lavapipe as ICD, DXVK (d3d9/10/11, dxgi), vkd3d-proton (d3d12), llvmpipe `opengl32.dll`; all PREBUILT (fetched and checked by xtask, never committed), registered in the registry as on Windows | `vk_test` (instance, device, a triangle read back), `d3d11_test` (device, swap chain on an HWND, a frame in a screen check), `gl_test` (WGL context, glClear, SwapBuffers), then DXVK's and vkd3d-proton's test programs | OpenGL, Vulkan and Direct3D 11 built (`gl_test`, `vk_test`, `d3d11_test`); d3d12 and shaders to come |
 | G3 (virtio-gpu 3D, Venus) | the `GalaGpu*` calls, blob resources, per-context fences; Mesa's venus ICD with a gala backend; Zink for GL | the G2 programs again with `virtio-gpu-gl-pci,venus=on` where the host has a GPU (skipped otherwise) | parked |
 | G4 (GPU presentation) | DXGI flip-model swap chains presented as resources (no readback through GDI), shasha composing resources, then BR stage 5 (Chromium `--use-angle=vulkan` on Venus) | planned |
+| AMD A0-A6 (compute, ROADMAP AMD) | gala's own driver for RDNA 4 cards (Radeon AI PRO R9700) under RADV, for llama.cpp's Vulkan backend; no display | the stage table in "AMD compute driver" (scenarios skipped without a card) | planned |
 
 How it serves the other items: BR stage 2 needs G0 only (plus
 DirectWrite and input, BR's own); BR stage 5 is G3 + G4. For RS, the
@@ -27032,6 +27042,385 @@ GPU or a screen (`presenter=test`).
   asked for.
 - **TODO** (ROADMAP GPU): vkd3d-proton; a drawn triangle (shaders) and
   `d3dcompiler_47`.
+
+### AMD compute driver (ROADMAP AMD)
+
+gala's own kernel driver for AMD's RDNA 4 cards, for **compute only**:
+generating LLM tokens with llama.cpp's Vulkan backend on Mesa's RADV.
+The target is the Radeon AI PRO R9700 (Navi 48, gfx1201: 64 compute
+units, 32 GB of GDDR6 on a 256-bit bus), two of them in a host with a
+64-core Threadripper 3990X and 128 GB. Nothing of the card's display
+side is driven: no display engine (DCN and its DMCUB microcontroller),
+no modesetting, no swap chains, no video (VCN, JPEG), no VPE; the
+card's HDMI/DP audio function stays unclaimed. The screen stays on the
+firmware framebuffer (in the development VM QEMU's own display) and the
+machine is used over SSH and RDP. The plan of this section is what
+ROADMAP AMD builds stage by stage; the code is to live in
+`kernel/src/gpu/amd/`, safe Rust over `arch::mmio` and `arch::dma`
+like every other driver (no new `unsafe` outside `arch`).
+
+**Sources** (CLEAN_ROOM "AMD GPUs"). Linux's amdgpu driver is the
+reference and is ported: the files under `drivers/gpu/drm/amd/` that
+carry AMD's MIT (X11) permission notice, which is nearly all of
+amdgpu (`amdgpu_discovery.c`, `amdgpu_psp.c`, `amdgpu_mes.c`,
+`amdgpu_gfx.c`, `soc24.c`, `gmc_v12_0.c`, `ih_v7_0.c`, `psp_v14_0.c`,
+`gfx_v12_0.c`, `imu_v12_0.c`, `mes_v12_0.c`, `sdma_v7_0.c`, swsmu's
+`smu14`), the register headers (`include/asic_reg`), the PM4, MES and
+PSP interface headers and the AtomBIOS interpreter; the UAPI header
+`include/uapi/drm/amdgpu_drm.h` is MIT too. Each ported file is recorded
+in THIRD_PARTY.md as it lands. Mesa (MIT: RADV, ACO, `src/amd/common`)
+and AMD's public documentation (the RDNA 4 instruction set reference
+guide, GPUOpen) are read as well. The firmware is linux-firmware's
+`amdgpu/` directory, under `LICENSE.amdgpu` ("Licence:
+Redistributable" in its WHENCE): copying and redistribution are
+permitted in binary form only, with AMD's copyright, the permission
+notice and the disclaimers reproduced in the documentation that goes
+with it; reverse engineering, decompilation and disassembly are
+forbidden (as they are by gala's clean room anyway), and it carries a
+US export-law notice. So the blobs are PREBUILT: xtask fetches them
+from a pinned linux-firmware commit, checks each SHA-256, never
+commits them, and puts them unmodified into the image as boot modules
+with `LICENSE.amdgpu` beside them.
+
+**Firmware for Navi 48** (amdgpu's `MODULE_FIRMWARE` lines for these IP
+versions, all present in linux-firmware): PSP (MP0 14.0.3)
+`psp_14_0_3_sos.bin` and `psp_14_0_3_ta.bin`; SMU (MP1 14.0.3)
+`smu_14_0_3.bin`; graphics and compute (GC 12.0.1) `gc_12_0_1_pfp.bin`,
+`_me.bin`, `_mec.bin`, `_rlc.bin`, `_imu.bin`, `_toc.bin` (the RLC
+autoload table of contents), `_mes.bin`, `_mes1.bin` and
+`_uni_mes.bin`; SDMA 7.0.1 `sdma_7_0_1.bin`. Several have a `_kicker`
+twin that amdgpu picks for some board revisions; the rule is read at
+A2. Not loaded: `dcn_4_0_1_dmcub.bin` (display), `vcn_5_0_0.bin`
+(video), the PSP's trusted applications other than what compute needs
+(HDCP, DTM and secure display are display features).
+
+**Bring-up**, in amdgpu's order of soc24's IP blocks (common, GMC, IH,
+PSP, SMU, [display], GFX, SDMA, [video], MES), with what gala takes:
+
+1. **PCI.** Vendor 0x1002, class display; a Navi card puts AMD's own
+   upstream and downstream switch ports in front of the GPU function
+   (function 0) and its audio function (function 1). BAR0 is the VRAM
+   aperture (64-bit prefetchable: 256 MiB without resizable BAR, all
+   32 GiB with it), BAR2 the doorbells, BAR5 the registers, the
+   expansion ROM the VBIOS. Registers and doorbells are mapped
+   uncached, VRAM write-combining (gala maps only uncached today:
+   write-combining needs the PAT). Resizable BAR is a PCIe extended
+   capability (offset 0x100 and up), which needs the ECAM on x86-64,
+   where gala uses ports 0xcf8/0xcfc today ("Devices"); amdgpu resizes
+   BAR0 itself when the firmware has not, gala does not (moving a BAR
+   means re-assigning the bridges' windows) and expects the firmware or
+   the development host to have done it (below); without it the driver
+   works through the 256 MiB window, stages uploads in GTT and says so
+   in its log.
+2. **Reset on init.** A non-zero sOS sign-of-life register (MP0's
+   `C2PMSG_81`) means a previous owner (the last VM, the host) left
+   the PSP running; soc24 then resets the chip before anything else
+   (`soc24_need_reset_on_init`), and so does gala, with MODE1, the
+   method soc24 picks for MP1 14.0.2 and 14.0.3 (a reset of the whole
+   chip through the SMU, the PCI configuration kept).
+3. **VBIOS.** Read from the expansion ROM (on bare metal also the ACPI
+   VFCT table); its ATOM firmware tables (firmware info, VRAM info, the
+   SMU's power-play table) parsed; for GC 11 and later amdgpu waits for
+   the PSP's bootloader and then runs the VBIOS's ASIC_Init through the
+   AtomBIOS interpreter (`amdgpu_device_asic_init`), which gala ports.
+4. **IP discovery.** A binary table at the top of VRAM less 64 KiB
+   (10 KiB long; elsewhere when the `DRIVER_SCRATCH` registers
+   say so), read through BAR0 or the MM_INDEX/MM_DATA window; signature and
+   checksums checked. It gives each IP's version, instances and
+   register base segments (the `asic_reg` offsets resolve against
+   them), the harvest information (disabled units) and the GC info
+   table (shader engines, CUs, waves, caches: what RADV's device
+   description needs). For gfx1201: GC 12.0.1, MP0 14.0.3, MP1 14.0.3,
+   SDMA 7.0.1, IH (OSSSYS) for `ih_v7_0`, and the rest, each logged.
+5. **GMC** (`gmc_v12_0`): VRAM size and the GPU's own address map;
+   two hubs (GFXHUB, MMHUB) with 16 VMIDs each; VMID 0 is the kernel's,
+   with a 512 MiB GART of system pages (rings, MQDs, fences, the IH
+   ring, the PSP's ring), VMIDs 1-15 run programs' work. A program's
+   GPU VM has a 48-bit address space in four levels of 9-bit blocks,
+   PTEs with a memory type (NC, UC) and fragment bits (a contiguous
+   VRAM run mapped as one large fragment, for the TLB: the VRAM
+   allocator hands out 2 MiB-contiguous runs where it can); 44-bit DMA
+   addresses. A VM fault comes through the IH with hub, VMID, PASID and
+   address, and the L2's protection-fault status register says what.
+6. **IH** (`ih_v7_0`): the interrupt ring in system memory; each entry
+   names client, source, ring, VMID, PASID and data. gala polls it at
+   first (it routes no MSI or MSI-X yet: "Device interrupts"); MSI-X
+   comes in A5.
+7. **PSP** (`psp_v14_0`, `amdgpu_psp.c`): if the sOS is not alive the
+   bootloader loads it (with the parts its image header lists: key
+   database, SPL, system driver); then the kernel-mode ring (in GART),
+   the TMR (trusted memory carved from VRAM's top) and the per-IP
+   firmware through LOAD_IP_FW commands: the SMU's PMFW first where
+   the PMFW manages the C-states, then RLC, IMU, the CP's PFP, ME and
+   MEC, MES, SDMA, and the RLC autoload is started from the TOC.
+8. **SMU** (swsmu, `smu_v14_0_2_ppt.c` serves 14.0.2 and 14.0.3):
+   messages through MP1's mailbox registers; the driver-interface
+   version checked; the PPTable and metrics tables; DPM features on
+   and clocks left to the PMFW. gala reads its metrics (clocks,
+   temperature, power, activity) for `gala gpu`; it sets no clocks or
+   limits of its own, and there is no BACO or runtime suspend.
+9. **GFX** (`gfx_v12_0`, `imu_v12_0`): the IMU brings the RLC up, the
+   golden registers, then the CP's compute micro engine (MEC): its
+   pipes and queues, a memory queue descriptor (MQD) for each queue. No
+   graphics ring is created: RADV runs on a device that reports
+   compute queues and no GFX ones (`radv_graphics_queue_enabled` is
+   false and the compute queue family is offered, as on AMD's
+   compute-only cards).
+10. **MES** (`mes_v12_0`). gfx12 has no path without it in amdgpu: for
+    GC 12.0.0 and 12.0.1 `amdgpu_discovery_set_mes_ip_blocks` sets
+    `enable_mes` and `enable_mes_kiq` unconditionally, and the unified
+    MES is the default (`amdgpu_uni_mes = 1`: `gc_12_0_1_uni_mes.bin` on
+    both MES pipes; without it `_mes.bin` schedules and `_mes1.bin` is
+    the KIQ). Even the kernel's own compute queues are mapped through
+    it: `mes_v12_0_sw_init` sets `enable_legacy_queue_map`, so
+    `amdgpu_gfx_enable_kcq` hands each kernel compute ring to MES as an
+    ADD_QUEUE with `map_legacy_kq = 1` on the scheduler pipe (with the
+    unified MES no KIQ SET_RESOURCES is sent at all). The KIQ's
+    MAP_QUEUES packets are still in `gfx_v12_0.c` but gfx12 does not
+    take that path. gala follows amdgpu: MES is required, and the
+    kernel's queues are "legacy" queues mapped through ADD_QUEUE; MES's
+    API (ADD_QUEUE, REMOVE_QUEUE, SUSPEND, RESUME,
+    QUERY_SCHEDULER_STATUS, MISC, queue reset) is used polled, and its
+    log buffer goes into hang reports.
+11. **Compute queues and doorbells.** Each kernel compute ring: a ring
+    buffer in GART, its MQD, read and write pointers in memory, a
+    doorbell in BAR2 (soc24's doorbell layout); a submission writes
+    packets, the write pointer, then the doorbell.
+12. **Fences.** A ring counts sequence numbers; each job ends in a
+    RELEASE_MEM end-of-pipe event that writes the caches back, then the
+    sequence number to the ring's fence memory, and raises an
+    interrupt. A fence is done when that memory has reached its number
+    (polled, then on the EOP interrupt from the IH). Waits inside a
+    program's own work are RADV's (WAIT_REG_MEM in its IBs).
+13. **SDMA** (`sdma_v7_0`): not needed for compute. amdgpu uses it for
+    clears, moves between VRAM and GTT and page-table updates; gala
+    writes page tables with the CPU through the full BAR and clears
+    with a kernel compute job, and takes SDMA up only if A5's
+    measurements ask (RADV's transfer queue is off by default).
+14. **Reset and recovery.** A job not signalled 2 s after it started on
+    the hardware (amdgpu's default `lockup_timeout`, every queue) is a
+    hang. The evidence is captured first (Observability below), then
+    the ladder amdgpu climbs: the queue reset through MES
+    (`amdgpu_gfx_reset_mes_kcq`), the guilty context marked so its
+    program sees `VK_ERROR_DEVICE_LOST` (the context's reset state, what
+    RADV asks with `ac_drm_cs_query_reset_state2`) and the innocent ones
+    resubmitted; if that fails, MODE1 and the bring-up again from the
+    PSP, every context lost. On shutdown and before a kernel handover
+    the driver stops its queues and MODE1-resets the card, so whoever
+    owns it next finds it clean (the handover carries no GPU state,
+    as "Kernel and user mode" says for virtio-gpu).
+
+Left out: display (DCN, DMCUB), video (VCN, JPEG), VPE, ISP, UMSCH, the
+audio function, RAS beyond reading what is reported, power management
+beyond what the PMFW does by itself, XGMI (these cards have none),
+SR-IOV. KFD is not built now; it would be one more thin interface over
+the same bring-up (`/dev/kfd`: user-mode queues added through MES's
+ADD_QUEUE, their doorbells mapped into the process, HSA signals), so
+ROCm can come later without touching steps 1-14.
+
+**The kernel interface** (RADV's gala winsys on top). Mesa's RADV
+talks to the kernel through its winsys seam (`radv_radeon_winsys.h`,
+whose one implementation in Mesa 26.2.5 is the amdgpu winsys), and that
+winsys through `src/amd/common/ac_linux_drm.h`, about sixty `ac_drm_*`
+calls that Mesa implements over libdrm_amdgpu and over virtio's
+native context, and turns into stubs on Windows. gala's winsys sits at
+that seam and its operations are the amdgpu UAPI's semantics
+(`amdgpu_drm.h`), so RADV's amdgpu winsys is the model line for line;
+whether the cut is the whole winsys or only `ac_linux_drm.h`'s calls
+under RADV's own amdgpu winsys is decided by A4's code size (ROADMAP
+AMD's open questions). The core keeps one object model, in the core
+and not in NT's object manager, with two thin front ends:
+
+- **Device**: `\Device\Gpu<n>` per card for Windows programs
+  (NtCreateFile gives the handle), `/dev/dri/renderD<128+n>` (226,
+  128+n) for Linux ones (an `open` gives the fd). Each open is one GPU
+  VM (its page tables, a PASID) and one table of the objects below,
+  named by small numbers in that open only, as DRM's handles are. Who
+  may open is the descriptor on the device (SECURITY: the existing
+  plan's contexts on `\Device\Gpu0`; Users read and write, an
+  AppContainer or low-integrity process refused); the Linux node's
+  owner, group `render` and mode 0660 are read through the same check.
+- **Context**: a priority and a reset state (innocent, guilty, lost);
+  submissions are numbered per context.
+- **Buffer object**: VRAM (CPU-visible or not) or GTT (system pages,
+  pinned, cached or write-combined), page-sized; always zeroed before a
+  program sees it; charged to the process (R6); mapped into the process
+  as a view (a section view on Windows, `mmap` of the fd at the
+  object's offset on Linux); exported to another process only as an NT
+  handle or a dma-buf-like fd.
+- **GPU VA**: map, unmap and replace a range of an object at an address
+  of the open's VM (readable, writable, executable, memory type), within
+  the range the device info announces; the kernel writes the page
+  tables and the program never sees them.
+- **Submission**: amdgpu CS's chunks: IBs (GPU address, size, IP type
+  compute, ring), the object list, dependencies, sync objects in and
+  out (binary and timeline), fence info. The kernel does not read the
+  IBs: it checks that each IB's range is mapped in the open's VM, then
+  wraps it on a kernel ring with the VM flush (VMID and page-directory
+  base), INDIRECT_BUFFER under that VMID and RELEASE_MEM.
+- **Sync objects**: binary and timeline, wait (all or any, timeout),
+  query, transfer, export and import; on Windows a sync object is a
+  waitable kernel object (WaitForSingleObject, DuplicateHandle across
+  processes), on Linux exported as a sync_file fd.
+- **Info**: what `ac_query_gpu_info` and the amdgpu winsys read:
+  `AMDGPU_INFO_DEV_INFO`, `HW_IP_COUNT` and `HW_IP_INFO` (compute
+  rings; no GFX), `FW_VERSION` (ME, PFP, MEC and the rest),
+  `MEMORY`/`VRAM_GTT` (heaps, the visible part of VRAM), `READ_MMR_REG`
+  (an allow-list of the registers RADV reads, nothing else),
+  `TIMESTAMP`, `SENSOR` (clocks, temperature), `VRAM_USAGE`,
+  `VIS_VRAM_USAGE`, `GTT_USAGE`, `GPUVM_FAULT` (the open's last fault),
+  `VIDEO_CAPS` and `UQ_FW_AREAS` (none: no video, no user queues). Any
+  other query fails (EINVAL; STATUS_NOT_SUPPORTED) with a ledger row.
+
+Windows programs reach it through `GalaGpu` (one service, operations as
+`GalaSound`'s, exported from ntdll; versioned records, invariant 3) on
+the device handle; Linux programs through ioctls on the fd carrying the
+same records. RADV for Windows: Mesa's build accepts
+`-Dvulkan-drivers=amd` on Windows (libdrm_amdgpu is then not required
+and `ac_linux_drm.h`'s calls become stubs), so the Windows build is
+RADV with gala's calls where the stubs are; it is registered as an ICD
+under `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` beside lavapipe, as G2
+registers lavapipe.
+
+**Observability** (OBSERVABILITY's rule):
+
+- **Boot log**, a line per bring-up step, `amdgpu:` first: the function,
+  its IDs and each BAR's size (and whether BAR0 covers VRAM); the sOS
+  found alive and the reset with its duration; the VBIOS's part number
+  and version; every IP from the discovery table with its version;
+  every firmware file with its version, feature level and SHA-256; the
+  PSP's sOS version and the TMR; the PMFW's version, its interface
+  version and the power limit; VRAM and GART sizes; MES's version and
+  mode; each kernel queue mapped with its doorbell; the bring-up's
+  total time. A step that fails stops the bring-up with the step's name
+  and the registers that decided (the PSP's C2PMSG values, MES's
+  status), leaves the card reset, and the device is not created.
+- **Events** (`events=gpu`): opens and closes, object create and free
+  (size, domain), VA map and unmap, each submission (context, ring, IBs
+  and sizes, sequence number), each fence (queued, started, ended: the
+  latency), a fence late by N s, a hang and each recovery step, a VM
+  fault (process, VMID, address, client, read or write), a reset.
+- **What a hang leaves** (in the crash report, the state dump and the
+  failed log's sections): the ring around its read and write pointers,
+  the MQD, the CP's status registers (GRBM and CP busy and status), the
+  IB being run (its address and, when mapped, its first dwords decoded
+  as PM4 headers), MES's log buffer, the IH entries since the job
+  started, the context's last 16 submissions, and a wave dump where
+  waves are stuck: the SQ's per-wave state through its indexed
+  registers (PC, EXEC, status, trap status, as `gfx_v12_0`'s
+  `read_wave_data` reads it), decoded with the RDNA 4 ISA guide.
+- **`gala gpu`** (and the state dump): each card with its IP and
+  firmware versions, clocks, temperature and power from the SMU's
+  metrics, VRAM and GTT in use per process, contexts, queues, fences
+  outstanding, the last faults, resets so far.
+- **The ledger**: an unknown info query, chunk type, flag or `GalaGpu`
+  operation is a `gpu:` row; a winsys call gala's RADV does not
+  implement records itself through `GalaRecordMissing`.
+- **`amdtrace=`** (off by default, like `gputrace`): every PSP, SMU and
+  MES command with its result, and the register writes of bring-up.
+
+**Security**:
+
+- The card reaches only what gala's page tables give it: the GART
+  (kernel structures) and each open's VM. A program names only its own
+  objects, at addresses of its own VM; VMIDs are lent to jobs at
+  submission (as amdgpu's VMID manager does) and the job's VM flush
+  loads its page directory, so the isolation is the page tables, not
+  the VMID. Freed memory leaves the VM and its TLB entries are
+  invalidated after the last fence that used it, before its frames
+  are reused; new objects are zeroed.
+- IBs run in a VMID other than 0, where the CP refuses privileged
+  registers and packets; a violation arrives through the IH and is
+  logged and charged to the context. The kernel's own packets (VM
+  flush, fences) are only ever on the kernel's part of the ring.
+- **IOMMU**. In the development VM the host's IOMMU confines the card
+  to the VM's memory (VFIO); inside the VM, with no virtual IOMMU, a
+  driver or firmware bug could reach any of the guest's memory, which
+  is accepted for development. On bare metal gala needs an AMD-Vi
+  driver (the IVRS table) before untrusted programs use the card: a
+  named step in ROADMAP AMD.
+- VRAM and GTT are charged to the process (R6) and every table is
+  bounded, so a program cannot exhaust the kernel through the device.
+  The firmware is checked against its pinned SHA-256 at load, and the
+  PSP checks AMD's signatures on it itself.
+
+**Development setup**:
+
+- **The host**: Linux on the Threadripper, the IOMMU on in its firmware
+  and the kernel (`amd_iommu=on iommu=pt`). The two cards have the same
+  IDs, so one is handed to VFIO by its address, not by its IDs:
+  `driverctl set-override <gpu> vfio-pci` for function 0 and its audio
+  function 1 (the IOMMU group must hold only those and the card's own
+  switch ports); the other card stays on the host's amdgpu, which is
+  where Linux's reference results come from. The BAR is resized before
+  binding (`resource0_resize` in sysfs: 15 for 32 GiB).
+- **QEMU, not galavm**: galavm's KVM backend has no PCI devices at all
+  (`galavm/src/devices.rs`: configuration reads answer all ones), no
+  VFIO, no MSI routing and no UEFI to run the card's option ROM
+  (`galavm/src/kvm.rs` is memory, processors and port I/O). VFIO could
+  be added to it later (the container, group and device fds, BARs as
+  memory slots, interrupts through irqfd); nothing needs it now. QEMU:
+  q35, OVMF, `-accel kvm -cpu host`, the card on its own PCIe root port
+  (`-device pcie-root-port,id=rp1 -device
+  vfio-pci,host=<gpu>,bus=rp1,multifunction=on -device
+  vfio-pci,host=<audio>,bus=rp1,addr=00.1`), OVMF given a 64-bit MMIO
+  window large enough for the 32 GiB BAR (`-fw_cfg
+  name=opt/ovmf/X-PciMmio64Mb,string=65536`), QEMU's own display or
+  none, the serial log as in every scenario. VFIO pins the whole of the
+  VM's memory on the host.
+- **Snapshots do not apply**: QEMU will not save or migrate a machine
+  with a vfio-pci device (a migration blocker; these cards have no VFIO
+  migration), so SN's snapshots and hot swap are not available with the
+  card attached. Iteration is by booting again (seconds), and
+  everything decodable is host-tested against fixtures: the discovery
+  table and the VBIOS's tables as the card gives them, PM4 and MES
+  packet builders, page-table layout, IH entry decoding.
+- **Reset across VM restarts**: earlier Navi cards did not come back
+  clean after a VM ended (no working function-level reset: Navi 10's
+  "reset bug", the out-of-tree vendor-reset module); for RDNA 4 on this
+  host it is measured at A1 and recorded here. gala does not depend on
+  it: it checks the sOS sign of life and resets the card itself, and
+  resets it again when it lets go of it (step 14).
+- **Scenarios**: `amd_*` scenarios add the card when xtask's host
+  names one (`GALA_AMDGPU=<gpu address>`) and report `skipped (no
+  card)` otherwise, so CI stays green, as G3's Venus scenarios are
+  skipped without a host GPU. A self-hosted GitHub Actions runner on
+  the Linux host (label `amdgpu`) runs them on pushes to main and by
+  manual dispatch only, never for pull requests (a self-hosted runner
+  runs the pull request's code), and runs the Linux reference beside
+  them.
+- **Tests**: each stage's test program in `user/<feature>_test/` (and
+  `user/lx/` for Linux programs) has as its expected results those of
+  the same program on Linux with stock amdgpu and RADV on the same
+  model of card: a Linux program runs unchanged on both, and a Windows
+  program's results are compared with its Linux twin's (on Windows it
+  would run on AMD's own driver, whose Vulkan results are the same
+  kind of reference). Values that differ by nature (addresses, clocks,
+  timings) are compared by shape, as `vulkaninfo`'s are.
+
+**Before hardware** (A0): RADV built for gala and run with no card,
+being built as a separate piece of work. Mesa 26.2.5 has no null winsys
+any more (`src/amd/vulkan/winsys/` holds only amdgpu, and
+`AMD_FORCE_FAMILY` now tells the user to use the amdgpu drm-shim,
+`src/amd/drm-shim/`, which answers the kernel's requests with a fake
+device on Linux); A0 is gala's equivalent, RADV and ACO on a fake
+gfx1201 that answers the info queries and compiles shaders but runs
+nothing.
+
+**Prerequisites in gala** for the stages: the ECAM on x86-64 (extended
+capabilities: resizable BAR, AER), write-combining mappings through the
+PAT, 64-bit BARs of tens of GiB mapped (the kernel's address space has
+room), MSI-X (A5), an AMD-Vi driver (bare metal).
+
+| Stage | Content | Tests | Done when |
+|---|---|---|---|
+| A0 | RADV and ACO built for gala (Linux, and Windows if Mesa's Windows build holds), on a fake gfx1201 | `vulkaninfo`'s device and its properties | the properties match `vulkaninfo` on Linux on the real card |
+| A1 | the card found in the VM: BARs, MMIO, reset on init, VBIOS, IP discovery, the firmware files and their versions logged; `gala gpu` lists the card | `amd_probe` (boot-log lines checked); host tests of the discovery and ATOM parsers | every IP version and firmware version matches what Linux's amdgpu logs for the same card |
+| A2 | PSP loads the sOS and the per-IP firmware, the SMU answers (versions, metrics, power limit) | `amd_firmware` | firmware versions match `amdgpu_firmware_info` in Linux's debugfs; a second boot after a VM restart comes up too |
+| A3 | GMC (GART, a program's VM), IH (polled), MES, one kernel compute queue; a WRITE_DATA and RELEASE_MEM job; a deliberate VM fault | `amd_queue` | the value and the fence are read back; the fault is decoded with its address; a job made to hang leaves its report and the queue is reset |
+| A4 | the kernel interface and the gala winsys: device, contexts, objects, VA, submission, sync objects, info; hang recovery to `VK_ERROR_DEVICE_LOST` | `vk_compute_test` (a compute shader over a large buffer), Windows and Linux builds | its results match Linux's bit for bit; the info RADV reads matches Linux's |
+| A5 | llama.cpp's Vulkan build generating tokens on one card; MSI-X; SDMA if measured to matter | `amd_llama` (a pinned model, greedy decoding, a fixed prompt) and `llama-bench` | the same tokens as on Linux; tokens per second within 5% of Linux in the same VM shape |
+| A6 | both cards: the second passed through as well, or gala on the bare machine (AMD-Vi then); llama.cpp's layer split across two devices | `amd_llama_split` | the same tokens as Linux's two-card run, tokens per second compared |
 
 ## UI Automation
 

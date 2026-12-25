@@ -23,7 +23,8 @@ the ELF specifications, black-box behaviour observed on real Linux
 target programs), and gVisor (Apache-2.0) as reference and borrowable
 code, recorded in `THIRD_PARTY.md` like any borrowed code. **Not** the
 Linux kernel source (GPL-2.0): copying from it would constrain how gala
-can be licensed, so it is not used as a source.
+can be licensed, so it is not used as a source (the MIT-licensed
+amdgpu files below are the one exception).
 
 ## WSL (for the WSL facade, ROADMAP CT)
 Allowed: Microsoft's published WSL source (github.com/microsoft/WSL,
@@ -32,6 +33,20 @@ any borrowed code; WSL's documentation on learn.microsoft.com; black-box
 behaviour of WSL on real Windows (`wsl.exe` transcripts, what Podman
 for Windows and Docker Desktop do through it). Parts of WSL that are not published
 stay black-box: the "Never" rules above apply to them.
+
+## AMD GPUs (for gala's AMD compute driver, ROADMAP AMD)
+Allowed: the files of Linux's amdgpu driver (`drivers/gpu/drm/amd/`,
+its register headers and `include/uapi/drm/amdgpu_drm.h`) that carry
+AMD's MIT (X11) permission notice, as reference and as code ported into
+gala, each recorded in `THIRD_PARTY.md`; this is the one exception to
+"not the Linux kernel source" above, and it covers those files only: a
+file of the Linux tree licensed GPL-2.0 only (the DRM core's, for one)
+is not read. Mesa (MIT: RADV, ACO, `src/amd`), AMD's public
+documentation (the RDNA instruction set guides, GPUOpen) and black-box
+behaviour of Linux with stock amdgpu and RADV on the same card. The
+firmware (linux-firmware's `amdgpu/`, `LICENSE.amdgpu`) is shipped
+unmodified and is never reverse engineered, decompiled or disassembled,
+which its licence forbids as well.
 
 ## How work flows
 1. **Spec**: describe the behavior (a doc, or better a test). Wine's
