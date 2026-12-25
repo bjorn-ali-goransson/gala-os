@@ -556,9 +556,10 @@ fn negotiate_both(
         let t = first_s.get();
         c.ok(t.starts_with(b"NTLMSSP\0") && t.get(8) == Some(&2), t[0].into())?;
 
-        // The client is granted confidentiality and integrity, not the
-        // connection it asked for too (measured on Windows 11: 0x10010).
-        c.eq(c_attrs.into(), 0x1_0010)?;
+        // The client is granted confidentiality and integrity, mutual
+        // authentication, replay and sequence detection unasked, and not
+        // the connection it asked for (measured on Windows 11: 0x1001e).
+        c.eq(c_attrs.into(), 0x1_001e)?;
         c.eq((s_attrs & ASC_FLAGS).into(), ASC_FLAGS.into())?;
         // The package Negotiate chose: NTLM, negotiation complete
         // (SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_PACKAGE_INFO).
