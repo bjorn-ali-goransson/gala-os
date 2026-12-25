@@ -614,7 +614,9 @@ Lines that tools and agents rely on:
   <text>` as they change, `desktop: wifi flyout open: N networks (a scan
   asked for)`, `desktop: wifi flyout closed`, `desktop: wifi flyout:
   <op> <SSID>` and `desktop: wifi flyout runs <gala> <args> (pid N)`,
-  `desktop: wifi: the flyout's password went to pid N` (or `pid N asked
+  `desktop: wifi flyout: the password box has the focus again (the
+  attempt failed)` (typing goes into it from then on), `desktop: wifi:
+  the flyout's password went to pid N` (or `pid N asked
   for a password the flyout holds not for it`, `pid N ended without
   taking the flyout's password: wiped`), `the wifi agent (pid N) ended:
   the network icon goes`; `window` events `wifi icon`, `wifi status`,

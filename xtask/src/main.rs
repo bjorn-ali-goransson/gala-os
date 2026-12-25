@@ -26981,7 +26981,10 @@ const WIFI_UI_SCREEN: ScreenCheck = ScreenCheck {
             pixels: &[],
         },
         ScreenStep {
-            after: "desktop: wifi status: Couldn't connect to gala-wpa3: wrong password",
+            // Not the status line: it can come in an earlier message of
+            // the agent's than the list that gives the password box the
+            // focus back, and keys before that go to the list.
+            after: "desktop: wifi flyout: the password box has the focus again",
             input: typed!(
                 "g", "a", "l", "a", "minus", "w", "p", "a", "3", "minus", "p", "a", "s", "s", "p",
                 "h", "r", "a", "s", "e"

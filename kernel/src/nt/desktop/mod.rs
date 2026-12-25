@@ -2942,16 +2942,20 @@ impl Desktop {
 
     /// What the agent says now: the icon, the tip and the open flyout
     /// follow it (no adapter: neither icon nor flyout).
-    fn set_wifi_state(&mut self, state: wifi::State) {
+    /// The agent's state shown; true when the flyout's password box took
+    /// the focus back after a failed attempt (`Flyout::follow`).
+    fn set_wifi_state(&mut self, state: wifi::State) -> bool {
         self.wifi.state = Some(state);
+        let mut refocused = false;
         if !state.present {
             self.close_wifi();
         } else if let Some(f) = &mut self.wifi.flyout {
-            f.follow(&state);
+            refocused = f.follow(&state);
         }
         self.taskbar_dirty = true;
         self.card_dirty = true;
         self.refresh();
+        refocused
     }
 
     /// The agent went: no icon until another says there is an adapter.
@@ -5815,11 +5819,19 @@ pub fn wifi_state(shell: &Shell, pid: u64, text: &[u16]) -> Result<(), NtStatus>
         return Err(NtStatus::ACCESS_DENIED);
     }
     let before = d.wifi.shown().copied();
-    d.set_wifi_state(state);
+    let refocused = d.set_wifi_state(state);
     redraw_damage(&mut d);
     let wakes = d.take_wakes();
     drop(d);
     signal(wakes);
+    if refocused {
+        // The flyout takes typing again only from here: the failed
+        // attempt's status can come in an earlier message than the list
+        // that says its network needs a password again.
+        crate::info!(
+            "desktop: wifi flyout: the password box has the focus again (the attempt failed)"
+        );
+    }
     let now = state.present.then_some(&state);
     let mut a = [0u8; 160];
     let mut b = [0u8; 160];
