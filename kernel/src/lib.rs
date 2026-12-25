@@ -31,6 +31,7 @@ pub mod events;
 pub mod failpoint;
 pub mod flight;
 pub mod fs;
+pub mod gpu;
 pub mod handover;
 /// gala-um's platform: the NT layer inside a Linux process (a Linux x86_64
 /// host's: its signal contexts are x86-64's).
