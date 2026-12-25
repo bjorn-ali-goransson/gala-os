@@ -472,6 +472,47 @@ another that never signals.
 When gala has a Direct3D of its own, the device and this section of the
 model go with it.
 
+## GPU objects
+
+The kernel's amdgpu interface (ARCHITECTURE "The kernel interface
+(A4)") holds a program's GPU memory, its GPU address space and its
+fences, so who may reach whose is the question, and the answer is
+Linux's for DRM render nodes:
+
+- **Per open, nothing shared by name.** Each open of
+  `/dev/dri/renderD128` has its own tables (buffer objects, contexts,
+  BO lists, sync objects) and its own GPU VM; a handle is a small
+  number that means something in that open only. A process that opens
+  the node itself names none of another's objects (`lx_drm`'s child:
+  ENOENT, EINVAL, EACCES for each). What is shared is shared as a file
+  is: fork and dup hand on the same open, as on Linux.
+- **Crossing is by descriptor.** An object reaches another open only
+  as a file descriptor its owner made and passed (a PRIME dma-buf, a
+  sync object's fd, a sync file), through fork, SCM_RIGHTS or a
+  descriptor inherited at exec, never by a global name: GEM_FLINK and
+  GEM_OPEN (DRM's global names) are EACCES, as on a Linux render node.
+  An mmap offset is device-wide, as DRM's are, but an offset names
+  nothing to an open that does not hold the object (EACCES).
+- **Resources are charged.** A buffer object's pages are charged to
+  the creating process's nonpaged-pool quota (R6) for the object's
+  life, wherever its handles or dma-bufs went; a handle table holds at
+  most 2^20 entries; an ioctl's argument copy is bounded (4 MiB). A
+  program cannot exhaust the kernel through the device beyond its
+  quota.
+- **Privilege**: a context above NORMAL priority needs root (Linux's
+  CAP_SYS_NICE); SCHED (another process's priority) is EACCES.
+- **Who may open**: today the node is 0666 and any Linux process may
+  open it: the sim backend runs nothing, so an open holds only what its
+  own quota pays for. That is a stopgap named in ROADMAP AMD: with a
+  card, the open is decided by the device's descriptor (Users read and
+  write; an AppContainer or low-integrity token refused), the Linux
+  node's mode and owner read through the same check, before the real
+  backend accepts a submission.
+
+Every refusal is a `gpu: pid N NAME -> errno E` line (the first eight
+of an open, then counted in its close line), so a program probing
+another's objects is visible in the log.
+
 ## Sessions
 
 A process's session is its primary token's TokenSessionId at creation,

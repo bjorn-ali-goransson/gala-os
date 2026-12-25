@@ -41,7 +41,10 @@ AMD's MIT (X11) permission notice, as reference and as code ported into
 gala, each recorded in `THIRD_PARTY.md`; this is the one exception to
 "not the Linux kernel source" above, and it covers those files only: a
 file of the Linux tree licensed GPL-2.0 only (the DRM core's, for one)
-is not read. Mesa (MIT: RADV, ACO, `src/amd`), AMD's public
+is not read. The DRM UAPI headers that carry an MIT notice
+(`include/uapi/drm/drm.h`, `drm_mode.h`: the ioctl numbers and structs
+every DRM driver's user space sees), libdrm (MIT), Mesa (MIT: RADV,
+ACO, `src/amd`, the drm-shim), AMD's public
 documentation (the RDNA instruction set guides, GPUOpen) and black-box
 behaviour of Linux with stock amdgpu and RADV on the same card. The
 firmware (linux-firmware's `amdgpu/`, `LICENSE.amdgpu`) is shipped

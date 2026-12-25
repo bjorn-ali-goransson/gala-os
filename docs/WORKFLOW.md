@@ -1575,6 +1575,31 @@ runs it on the host (about 20 s). Its tokens per second are the
 `xtask: lx_llama_vulkan: measured: ...` line (`lx-expect: llama_test:
 measured: ...` on the host).
 
+The kernel's own amdgpu interface needs no device either: `amdgpu=sim`
+on the command line makes the sim GPU (`/dev/dri/renderD128`, its
+sysfs). `lx_radv_kernel` is `lx_radv` with no shim, on that device (the
+same expected.txt: a line that differs is the kernel's answer, not
+RADV's); `lx_drm` runs `user/lx/drm_test` (C, musl, raw ioctls; built
+by `user/lx/build.sh` like the other musl tests), whose expected.txt is
+written from amdgpu's semantics, not recorded (lx_expect.rs
+NOT_RECORDED: no Linux machine without the card has the device);
+`gala_gpu` is `gala gpu`. The real backend's host tests
+(`gpu::amd::firmware`) read the pinned gfx1201 firmware: `cargo xtask
+test` fetches it into `target/prebuilt/amdgpu-firmware/` (pins::prebuilt
+AMDGPU_FIRMWARE, from git.kernel.org) and passes it as
+`GALA_AMDGPU_FIRMWARE`; a bare `cargo test -p kernel --lib` without the
+variable checks the synthetic headers only and prints `firmware: ...
+GALA_AMDGPU_FIRMWARE unset`. When one of these fails:
+
+- `gpu: pid N NAME -> errno E` lines say which ioctl was refused (the
+  first eight of an open); the ledger's `drm ioctl` / `amdgpu INFO`
+  rows name what gala does not implement. RADV probing INFO 0x22
+  (MAX_IBS) is one such row and not a failure (the shim refuses it too).
+- A wait that never returns: the state dump's `lx: pid P fd N:` line of
+  each sync object or sync file says whether it has signalled; every
+  submission's fence signals at once on the sim, so a pending one is a
+  wait for a sync object no submission signals.
+
 Software 3D (GPU G2) needs no device: its scenarios run Mesa (PREBUILT
 `mesa`) on the CPU and check a headless desktop's frame
 (`presenter=test`, BIOS). `gl_test` (user/gl_test, C, `build.sh`) is

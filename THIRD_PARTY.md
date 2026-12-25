@@ -178,10 +178,29 @@ versions are pinned in `web/package-lock.json` (CI installs with `npm ci`).
 | TypeScript | 5.9.3 | github.com/microsoft/TypeScript | Apache-2.0 | Typechecks `web/src` (`npm run typecheck`, run in CI). Build tool only; no TypeScript code is emitted by it. |
 | Ali Web Services Analytics | the hosted service (no pinned version) | analytics.ali-web-services.com | the service's own terms (a hosted service, no code is vendored) | Page counts for gala-os.com. `web/index.html` loads `a.js` from that host with a `defer` script tag carrying the site's public id; nothing of it is committed, and because the page is prerendered, a blocked or failed script costs the count and nothing else. The site is registered there as `gala-os.com` and `www.gala-os.com`. |
 
+## Ported into the kernel (layouts, constants and checks from MIT sources)
+
+The AMD GPU code (ROADMAP AMD, CLEAN_ROOM "AMD GPUs"): gala's own code,
+written to the layouts, constants and checks of these files, which carry
+AMD's (or the named holder's) MIT permission notice; no file of Linux
+licensed GPL-2.0 only (the DRM core's) was read.
+
+| Our code | Source (Linux v6.18 unless named) | Holder, licence | What was taken |
+|---|---|---|---|
+| `kernel/src/gpu/uapi.rs` | `include/uapi/drm/amdgpu_drm.h`; `include/uapi/drm/drm.h` and `drm_mode.h` (their MIT headers) | AMD and the DRM authors, MIT | ioctl numbers and encoding, every argument struct's layout and offsets, flags and query ids |
+| `kernel/src/gpu/open.rs`, `va.rs`, `sync.rs` | `drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c`, `amdgpu_cs.c`, `amdgpu_ctx.c`, `amdgpu_bo_list.c`, `amdgpu_kms.c`, `amdgpu_vm.c`, `amdgpu_object.c` and their headers | AMD, MIT | the checks and error codes of GEM_CREATE, GEM_MMAP, GEM_VA (reserved ranges, the hole, alignment, overlap, unmap), CTX, BO_LIST, CS (chunks, dependencies, sync objects, user fence), WAIT_CS, WAIT_FENCES, INFO; the timeout rule of `amdgpu_gem_timeout` |
+| `kernel/src/gpu/sim.rs` | Mesa 26.0.3's `src/amd/drm-shim/amdgpu_devices.c` (the gfx1201 entry) and `amdgpu_noop_drm_shim.c` | Google LLC (2023) and Mesa's authors, MIT | the device's INFO answers (DEV_INFO, HW_IP_INFO, FW_VERSION, READ_MMR_REG values, memory sizes), the version 3.49.0 |
+| `kernel/src/lx/drm.rs` (sysfs) | libdrm 2.4.131's `xf86drm.c` (MIT), read for the paths drmGetDevice2 walks | libdrm's authors, MIT | the sysfs layout libdrm reads |
+| `kernel/src/gpu/amd/discovery.rs` | `drivers/gpu/drm/amd/include/discovery.h`, `amdgpu/amdgpu_discovery.c` (its checks), `include/soc15_hw_ip.h` | AMD, MIT | the binary's and IP table's layouts, signatures, byte-sum checksums, the hardware ids |
+| `kernel/src/gpu/amd/firmware.rs` | `amdgpu/amdgpu_ucode.h`, `amdgpu_ucode.c`, `amdgpu_psp.c`, `gfx_v12_0.c` (where each piece's offset counts from) | AMD, MIT | the firmware headers' layouts and versions, `psp_fw_type`, `ta_fw_type` |
+| `kernel/src/gpu/amd/pm4.rs` | `amdgpu/nvd.h`, `gfx_v12_0.c` (`ring_emit_ib_*`, `ring_emit_fence`, `ring_emit_fence_kiq`, `ring_emit_wreg`), `include/soc24_enum.h` | AMD, MIT | PM4 opcodes and fields, the fence packet's bits, CACHE_FLUSH_AND_INV_TS_EVENT |
+| `kernel/src/gpu/amd/gmc.rs` | `amdgpu/amdgpu_vm.h`, `amdgpu_vm.c` (`amdgpu_vm_bo_update`), `amdgpu_ttm.c` (`amdgpu_ttm_tt_pde_flags`, `_pte_flags`; Jerome Glisse and AMD), `gmc_v12_0.c` (`get_vm_pte`), `include/soc24_enum.h` | AMD and Jerome Glisse, MIT | the PTE bits and gfx12's memory types |
+
 ## Host tools used by the build (not linked or shipped)
 
 | Tool | Version | License | Use |
 |---|---|---|---|
+| AMD GPU firmware for gfx1201 (linux-firmware's `amdgpu/gc_12_0_1_*.bin`, `psp_14_0_3_sos.bin`, `psp_14_0_3_ta.bin`, `sdma_7_0_1.bin`, `smu_14_0_3.bin` and `LICENSES/LICENSE.amdgpu`) | linux-firmware tag 20261224, commit `6569e83cfaab540272bc7ae4a28957a00e9f8d1a`, each file's SHA-256 pinned in xtask's `pins::prebuilt::AMDGPU_FIRMWARE` | AMD's `LICENSE.amdgpu`: redistribution of the binaries with its copyright notice and disclaimer, no reverse engineering, decompiling or disassembly, an export notice | Test data only: `cargo xtask test` fetches them from git.kernel.org into `target/prebuilt/amdgpu-firmware/` for the host tests of `gpu::amd::firmware`, which read the headers amdgpu's MIT sources describe; never in the repository or an image, never reverse engineered |
 | QEMU, with gala's patches | 11.1.3 (`qemu-11.1.3.tar.xz`, SHA-256 checked: xtask's `QEMU_SHA256`), patched by `xtask/qemu/aio-main-loop-wakeup.patch` and `xtask/qemu/usb-net-link-state.patch` and built as `11.1.3-gala2` | GPL-2.0-or-later (QEMU's `COPYING`; the patch files are derivatives of QEMU's `include/qemu/aio-wait.h`, `util/async.c` and `hw/usb/dev-network.c`, under the same licence) | `cargo xtask qemu` downloads, patches and builds it into `~/.cache/gala-qemu`; every boot scenario runs in it, as a separate program. The patches are gala's own code (the main loop's lost wakeup, ROADMAP AR; usb-net's link in its NETWORK_CONNECTION notification, ROADMAP WF) with QEMU's context lines; nothing of QEMU ends up in gala. |
 | msitools (`msiextract`) | Ubuntu 26.04 package `msitools` | LGPL-2.1+ / GPL-2.0+ | xtask unpacks prebuilt programs that only come as an MSI (SQL Server LocalDB's `SqlLocalDB.msi`) with it; run as a separate program, nothing of it ends up in gala. |
 | PortableGit (Git for Windows) | 2.47.1 (`PortableGit-2.47.1-64-bit.7z.exe`, SHA-256 `4f3f21f4...d765e1ac39c`, as the release notes give it) | github.com/git-for-windows/git releases | GPL-2.0 (Git); MSYS2's runtime (msys-2.0.dll, Cygwin's: LGPL-3.0 with a linking exception), bash (GPL-3.0) and the other bundled tools under their own licenses | Not in the repository: xtask fetches it on first use into `target/prebuilt/portablegit/` (`PREBUILT`, checksum checked, unpacked with 7-Zip without running it) and runs its programs unmodified as `C:\git` in the pending `gitbash` scenario. |

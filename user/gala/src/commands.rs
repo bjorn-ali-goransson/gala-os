@@ -185,6 +185,7 @@ pub enum Id {
     WifiAgent,
     Ps,
     Stats,
+    Gpu,
     Kill,
     ConsoleAttach,
     ConsoleDetach,
@@ -451,6 +452,11 @@ pub static COMMANDS: &[Command] = &[
             "print Task Manager's Copy text (Markdown tables) instead",
         )],
         ..cmd(Id::Stats, &["stats"], C::Processes, E::Reads)
+    },
+    Command {
+        summary: "the GPU: its backend and PCI identity, and each open of it with its buffers, mappings and submissions",
+        more: "What the kernel's amdgpu interface holds (ROADMAP AMD): the device made by the command line's amdgpu= (sim: a gfx1201 with no card), its buffer objects per heap, and per open of /dev/dri/renderD128 the process, its buffer objects and GPU mappings, contexts, sync objects, submissions and refused ioctls. \"no gpu\" without one.",
+        ..cmd(Id::Gpu, &["gpu"], C::Processes, E::Reads)
     },
     Command {
         summary: "end a process (every one of that name; Linux: SIGTERM, then SIGKILL)",

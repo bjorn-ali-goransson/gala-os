@@ -347,10 +347,11 @@ impl DrmFile {
         c.syncobjs.store(s.syncobjs.len() as u64, Ordering::Relaxed);
     }
 
-    /// An ioctl the core answers: `nr` (core number or DRM_COMMAND_BASE
-    /// + amdgpu's), `arg` its argument at the kernel's size, zero-extended
-    /// (written back by the caller, cut to the caller's size). The ones
-    /// that make or take file descriptors are the front end's.
+    /// An ioctl the core answers: `nr` (a core number, or amdgpu's plus
+    /// DRM_COMMAND_BASE), `arg` its argument at the kernel's size,
+    /// zero-extended (written back by the caller, cut to the caller's
+    /// size). The ones that make or take file descriptors are the front
+    /// end's.
     pub fn ioctl(&self, c: &Caller<'_>, nr: u32, arg: &mut [u8]) -> Answer {
         if let Some(n) = nr.checked_sub(DRM_COMMAND_BASE).filter(|_| nr < DRM_COMMAND_END) {
             return self.amdgpu(c, n, arg);
@@ -433,7 +434,7 @@ impl DrmFile {
                         _ => obj.add_point(*point, Fence::new(0, true)?)?,
                     }
                 }
-                self.device.waiters.wake_all();
+                self.device.changed();
                 Ok(Done::Ok)
             }
             DRM_SYNCOBJ_QUERY => {
@@ -463,7 +464,7 @@ impl DrmFile {
                 };
                 let fence = src.fence_at(t.src_point).ok_or(EINVAL)?;
                 dst.add_point(t.dst_point, fence)?;
-                self.device.waiters.wake_all();
+                self.device.changed();
                 Ok(Done::Ok)
             }
             _ => {
@@ -1239,7 +1240,7 @@ impl DrmFile {
                 if fence.signalled() { "signalled, not executed" } else { "queued" }
             );
         }
-        self.device.waiters.wake_all();
+        self.device.changed();
         arg.fill(0);
         put_u64(arg, 0, seq);
         Ok(Done::Ok)

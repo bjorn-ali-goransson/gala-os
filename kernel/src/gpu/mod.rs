@@ -35,7 +35,10 @@
 macro_rules! log {
     ($($arg:tt)*) => {
         #[cfg(not(test))]
-        log!($($arg)*);
+        crate::kprintln!($($arg)*);
+        // The arguments are still used (and checked) in a host test.
+        #[cfg(test)]
+        let _ = format_args!($($arg)*);
     };
 }
 
@@ -177,8 +180,11 @@ pub struct Device {
     /// Every open, for `gala gpu`.
     clients: IrqMutex<Vec<KArc<open::Client>>>,
     pub submissions: AtomicU64,
-    /// Threads waiting for a fence or a sync object to change.
+    /// Threads waiting for a fence or a sync object to change, and the
+    /// count of changes (a waiter that saw one count and finds another
+    /// after it joined does not sleep: `changed`).
     pub waiters: Waiters,
+    changes: AtomicU64,
 }
 
 impl Device {
@@ -193,7 +199,18 @@ impl Device {
             clients: IrqMutex::new(Vec::new()),
             submissions: AtomicU64::new(0),
             waiters: Waiters::new(),
+            changes: AtomicU64::new(0),
         }
+    }
+
+    /// A fence or a sync object changed: every waiter looks again.
+    pub fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
+        self.waiters.wake_all();
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
     }
 
     /// A new buffer object's id and mmap offset (`size` page-rounded).

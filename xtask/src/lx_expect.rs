@@ -83,6 +83,10 @@ const NOT_RECORDED: &[(&str, &str)] = &[
         "serial_test",
         "needs a serial port with xtask's peer at its far end (lx_serial, lx_usb_serial)",
     ),
+    (
+        "drm_test",
+        "needs an amdgpu render node: its expected.txt is amdgpu's semantics (lx_drm on the sim backend)",
+    ),
 ];
 
 /// The programs that run against Linux roots of pinned Ubuntu packages

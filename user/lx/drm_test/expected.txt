@@ -1,0 +1,130 @@
+-- the node
+open(/dev/dri) = ok
+  entry renderD128
+stat(/dev/dri/renderD128) = 0
+  a character device = yes
+  major = 226
+  minor = 128
+open(/dev/dri/renderD128, O_RDWR) = ok
+fstat = 0
+  the same device = yes
+-- sysfs, as libdrm reads it
+/sys/dev/char/226:128/device/subsystem -> ../../../bus/pci
+/sys/dev/char/226:128/uevent: MAJOR=226
+/sys/dev/char/226:128/uevent: MINOR=128
+/sys/dev/char/226:128/uevent: DEVNAME=dri/renderD128
+/sys/dev/char/226:128/uevent: DEVTYPE=drm_minor
+/sys/dev/char/226:128/device/vendor: 0x1002
+/sys/dev/char/226:128/device/device: 0x7550
+/sys/dev/char/226:128/device/revision: 0xc0
+/sys/dev/char/226:128/device/uevent: DRIVER=amdgpu
+/sys/dev/char/226:128/device/uevent: PCI_CLASS=30000
+/sys/dev/char/226:128/device/uevent: PCI_ID=1002:7550
+/sys/dev/char/226:128/device/uevent: PCI_SUBSYS_ID=1002:0000
+/sys/dev/char/226:128/device/uevent: PCI_SLOT_NAME=0000:03:00.0
+/sys/dev/char/226:128/device/uevent: MODALIAS=pci:v00001002d00007550sv00001002sd00000000bc03sc00i00
+stat(.../device/drm) = 0
+  a directory = yes
+-- version and capabilities
+VERSION (lengths) = 0
+  name_len = 6
+VERSION = 0
+  name amdgpu
+  major = 3
+GET_CAP(PRIME) = 0
+  value = 3
+GET_CAP(SYNCOBJ_TIMELINE) = 0
+  value = 1
+GEM_FLINK on a render node = -13 (EACCES)
+-- INFO
+INFO(DEV_INFO) = 0
+  device_id = 0x7550
+  family = 152
+INFO(DEV_INFO, 4 bytes) = 0
+  only 4 bytes written = yes
+INFO(HW_IP_INFO, compute) = 0
+  version = 12
+  available_rings = 0xf
+INFO with return_size 0 = -22 (EINVAL)
+INFO with no return_pointer = -22 (EINVAL)
+-- GEM objects
+GEM_CREATE(64 KiB, GTT) = 0
+  handle = 1
+GEM_CREATE(4 KiB, VRAM) = 0
+  handle = 2
+GEM_CREATE with an unknown flag = -22 (EINVAL)
+GEM_CREATE with an unknown domain = -22 (EINVAL)
+GEM_MMAP = 0
+GEM_MMAP of handle 9 = -2 (ENOENT)
+mmap(the object) = ok
+mmap(the object) again = ok
+  the first word, through the second mapping = 0x12345678
+mmap(past the object's end) = -22 (EINVAL)
+mmap(an offset of no object) = -22 (EINVAL)
+GEM_CLOSE(the VRAM object) = 0
+GEM_CLOSE(it again) = -22 (EINVAL)
+GEM_CREATE(4 KiB, VRAM) again = 0
+  handle (the lowest free) = 2
+-- GPU addresses
+GEM_VA MAP(64 KiB at 0x400000) = 0
+GEM_VA MAP(overlapping it) = -22 (EINVAL)
+GEM_VA MAP(at 0x1000, the reserved bottom) = -22 (EINVAL)
+GEM_VA MAP(not page aligned) = -22 (EINVAL)
+GEM_VA MAP(past the object) = -22 (EINVAL)
+GEM_VA MAP(in the hole) = -22 (EINVAL)
+GEM_VA MAP(handle 9) = -2 (ENOENT)
+GEM_VA UNMAP(not where it starts) = -2 (ENOENT)
+GEM_VA MAP(a second range) = 0
+GEM_VA UNMAP(it) = 0
+GEM_VA CLEAR(an empty range) = 0
+GEM_VA op 9 = -22 (EINVAL)
+-- a submission
+CTX ALLOC = 0
+  ctx_id = 1
+SYNCOBJ_CREATE = 0
+  handle = 1
+SYNCOBJ_WAIT(no fence yet) = -22 (EINVAL)
+SYNCOBJ_WAIT(no fence yet, WAIT_FOR_SUBMIT, timeout now) = -62 (ETIME)
+CS(one compute IB, a sync object out) = 0
+  sequence number = 1
+SYNCOBJ_WAIT(its fence) = 0
+WAIT_CS = 0
+  status (0: signalled) = 0
+WAIT_CS(a sequence number not submitted) = -22 (EINVAL)
+CS again = 0
+  sequence number = 2
+CS(context 9) = -22 (EINVAL)
+CS(an IB outside every mapping: gala's check) = -22 (EINVAL)
+CS(sync object 9 out) = -22 (EINVAL)
+CS(no chunks) = -22 (EINVAL)
+CTX FREE(9) = -22 (EINVAL)
+-- sync objects
+SYNCOBJ_CREATE(SIGNALED) = 0
+SYNCOBJ_WAIT(it, timeout now) = 0
+SYNCOBJ_TIMELINE_SIGNAL(point 5) = 0
+SYNCOBJ_QUERY = 0
+  point = 5
+SYNCOBJ_DESTROY(9) = -22 (EINVAL)
+SYNCOBJ_DESTROY(the signalled one) = 0
+SYNCOBJ_SIGNAL(9) = -2 (ENOENT)
+-- another process
+PRIME_HANDLE_TO_FD = 0
+SYNCOBJ_HANDLE_TO_FD = 0
+child: open(/dev/dri/renderD128) = ok
+child: GEM_MMAP(the parent's handle) on its own open = -2 (ENOENT)
+child: mmap(the parent's offset) on its own open = -13 (EACCES)
+child: GEM_CLOSE(the parent's handle) on its own open = -22 (EINVAL)
+child: GEM_VA MAP(the parent's handle) = -2 (ENOENT)
+child: SYNCOBJ_WAIT(the parent's handle) = -2 (ENOENT)
+child: GEM_MMAP on the inherited descriptor (the same open) = 0
+child: PRIME_FD_TO_HANDLE = 0
+  handle = 1
+child: GEM_MMAP(it) = 0
+child: mmap(it) = ok
+  the last word the parent wrote = 0x9abcdef0
+child: SYNCOBJ_FD_TO_HANDLE = 0
+child: SYNCOBJ_WAIT(it) = 0
+child: exited 0
+close = 0
+drm_test: done
+-- exit status 0

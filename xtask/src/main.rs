@@ -85,7 +85,10 @@ mod triage;
 mod trust;
 
 use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot};
-use pins::prebuilt::{OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt};
+use pins::prebuilt::{
+    AMDGPU_FIRMWARE, AMDGPU_FIRMWARE_COMMIT, AMDGPU_FIRMWARE_TAG, AMDGPU_FIRMWARE_URL,
+    OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
+};
 
 /// Pinned Limine release (prebuilt binary branch tag) and its expected commit.
 const LIMINE_TAG: &str = "v11.4.1-binary";
@@ -1882,6 +1885,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_llama", "user/lx/bin/llama_test", "lx"),
     ("lx_llama", "target/prebuilt/stories260k/stories260K.gguf", "lx"),
     ("llama", "target/prebuilt/llama/usr/", "usr"),
+    // The kernel's own amdgpu interface (ROADMAP AMD): user/lx/drm_test
+    // on the render node of `amdgpu=sim`.
+    ("lx_drm", "user/lx/bin/drm_test", "lx"),
+    ("lx_drm_pie", "user/lx/bin/drm_test-pie", "lx"),
     // X11 through Xwayland (LD step 5): Xwayland, xkbcomp, xterm and
     // their libraries (LINUX_ROOTS "x11", shipped with "gtk3"), dash as
     // /bin/sh (Xwayland runs xkbcomp through it, xterm the user's shell).
@@ -2362,6 +2369,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("mcp_test", "kernel32.dll", "Windows/System32"),
     ("gaps_test", "ntdll.dll", "Windows/System32"),
     ("gaps_test", "kernel32.dll", "Windows/System32"),
+    // gala_gpu runs `gala gpu` on the sim GPU (ROADMAP AMD).
+    ("gala_gpu", "ntdll.dll", "Windows/System32"),
+    ("gala_gpu", "kernel32.dll", "Windows/System32"),
     ("gala_cli_test", "advapi32.dll", "Windows/System32"),
     ("gala_cli_test", "bcryptprimitives.dll", "Windows/System32"),
     // pk_install_test: `gala install` writes the registry (advapi32) and
@@ -5308,7 +5318,13 @@ fn run_cmd(cmd: &mut Command) -> Result {
 
 fn unit_tests() -> Result {
     eprintln!("xtask: running kernel and xtask unit tests on the host");
-    run_cmd(cargo().args(["test", "--package", "kernel", "--lib"]))?;
+    // gpu::amd::firmware's tests read the pinned gfx1201 firmware.
+    let firmware = fetch_amdgpu_firmware()?;
+    run_cmd(
+        cargo()
+            .args(["test", "--package", "kernel", "--lib"])
+            .env("GALA_AMDGPU_FIRMWARE", &firmware),
+    )?;
     // The handover formats as the `handover_next` build has them (R9 (d)).
     run_cmd(
         cargo()
@@ -19898,6 +19914,74 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // user/lx/radv_test with no drm-shim (ROADMAP AMD): the same
+        // RADV, libdrm and loader on the kernel's own render node, the
+        // sim backend (`amdgpu=sim`: gala's gpu module answering
+        // amdgpu's ioctls as the shim's gfx1201 table does). Its
+        // transcript is lx_radv's but for what differs by nature
+        // (user/lx/radv_test/lx_radv_kernel.txt, ARCHITECTURE "AMD
+        // compute driver").
+        name: "lx_radv_kernel",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/radv_test lxargs=./radv_test lxenv=MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: renderD128 sim",
+            "gpu: open renderD128 by pid",
+            "stdout: deviceName = AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "stdout: pipeline: compiled",
+            "gpu: cs pid",
+            "stdout: dispatch: fence signalled",
+            "run: end /lx/radv_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // `gala gpu` (ROADMAP AMD): GalaTasks op 5's report of the sim
+        // GPU, the device and its heaps with no open of it.
+        name: "gala_gpu",
+        cmdline: "qemu_exit amdgpu=sim run=gala.exe args=gpu",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu renderD128 sim (gala sim gfx1201 (Radeon RX 9070 XT, no card)) pci 0000:03:00.0 1002:7550 rev 0xc0",
+            "  buffers: vram 0 KiB, visible 0 KiB, gtt 0 KiB; submissions 0",
+            "  no opens",
+            "process gala.exe (pid 4) exited with status 0x00000000",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/lx/drm_test (ROADMAP AMD): amdgpu's ioctls on the
+        // kernel's render node (`amdgpu=sim`) through raw system calls,
+        // their error cases and two processes' isolation; its transcript
+        // is its expected.txt (amdgpu's semantics: lx_expect.rs
+        // NOT_RECORDED).
+        name: "lx_drm",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/drm_test lxargs=./drm_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: open renderD128 by pid",
+            "gpu: cs pid",
+            "gpu: close pid",
+            "run: end /lx/drm_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // lx_drm as a static PIE.
+        name: "lx_drm_pie",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/drm_test-pie lxargs=./drm_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: open renderD128 by pid",
+            "gpu: close pid",
+            "run: end /lx/drm_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // user/lx/gtk_test (LD step 3), the first GTK program: GTK 3 and
         // its library closure from Ubuntu 24.04 (LINUX_ROOTS "gtk3") on
         // glibc, its window drawn on a headless desktop. The screen check
@@ -20831,6 +20915,10 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("lx_llama_vulkan", "radv"),
     ("lx_llama_vulkan", "wayland_client"),
     ("lx_llama_vulkan", "glibc"),
+    ("lx_radv_kernel", "lx_radv"),
+    ("lx_radv_kernel", "radv"),
+    ("lx_radv_kernel", "wayland_client"),
+    ("lx_radv_kernel", "glibc"),
 ];
 
 /// Scenarios that also ship the whole 64-bit system a full image has
@@ -32254,6 +32342,41 @@ fn office_source() -> Result<PathBuf> {
          WORKFLOW \"Office's fast path\")",
         dir.display()
     ))
+}
+
+/// Fetches AMDGPU_FIRMWARE into `target/prebuilt/amdgpu-firmware/` (a
+/// file already there with its pinned SHA-256 is kept) and returns the
+/// directory: the root of a linux-firmware tree holding those files.
+fn fetch_amdgpu_firmware() -> Result<PathBuf> {
+    let dir = root().join("target/prebuilt/amdgpu-firmware");
+    for (path, sum) in AMDGPU_FIRMWARE {
+        let file = dir.join(path);
+        let sha = |f: &Path| -> Result<String> {
+            let out =
+                Command::new("sha256sum").arg(f).output().map_err(|e| format!("sha256sum: {e}"))?;
+            Ok(String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string())
+        };
+        if file.exists() && sha(&file)? == *sum {
+            continue;
+        }
+        let parent = file.parent().ok_or("no parent")?;
+        fs::create_dir_all(parent).map_err(|e| format!("creating {parent:?}: {e}"))?;
+        let part = file.with_extension("part");
+        let url = format!("{AMDGPU_FIRMWARE_URL}/{path}?id={AMDGPU_FIRMWARE_COMMIT}");
+        eprintln!("xtask: fetching {url} (linux-firmware {AMDGPU_FIRMWARE_TAG})");
+        run_cmd(Command::new("curl").args(["-sSfL", "--retry", "5", "-o"]).arg(&part).arg(&url))?;
+        let got = sha(&part)?;
+        if got != *sum {
+            let _ = fs::remove_file(&part);
+            return Err(format!("{url}: SHA-256 {got}, pinned {sum}"));
+        }
+        fs::rename(&part, &file).map_err(|e| format!("moving {part:?}: {e}"))?;
+    }
+    Ok(dir)
 }
 
 /// `cargo xtask office-source [--pin]`: fetches OFFICE_SOURCE into the

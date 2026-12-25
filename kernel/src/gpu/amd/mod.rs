@@ -7,3 +7,8 @@
 //! Each piece is ported from an amdgpu file under AMD's MIT notice
 //! (Linux 6.18; THIRD_PARTY.md names each): layouts and constants are
 //! amdgpu's, the code is gala's.
+
+pub mod discovery;
+pub mod firmware;
+pub mod gmc;
+pub mod pm4;

@@ -663,3 +663,66 @@ pub const OFFICE_SOURCE: &[(&str, &str)] = &[
         "e9ec4b9e32b34f0e6debb4006ee99722ac6e765f1472ac27282c13572bd82f6a",
     ),
 ];
+
+/// AMD's firmware for a gfx1201 (Radeon RX 9070 XT) from linux-firmware,
+/// the files the kernel's host tests of `gpu::amd::firmware` read (they
+/// check gala's parsers of the files' headers against the real thing):
+/// fetched by `cargo xtask test` into `target/prebuilt/amdgpu-firmware/`
+/// at their paths in linux-firmware, checked against these SHA-256s, and
+/// never in the repository or an image. AMD's licence
+/// (`LICENSES/LICENSE.amdgpu`: redistribution of the binaries with the
+/// notice, no reverse engineering) comes along; gala only reads the
+/// headers amdgpu's MIT sources describe. A new pin is a deliberate
+/// change of these lines (THIRD_PARTY.md, "AMD GPU firmware").
+pub const AMDGPU_FIRMWARE_TAG: &str = "20261224";
+pub const AMDGPU_FIRMWARE_COMMIT: &str = "6569e83cfaab540272bc7ae4a28957a00e9f8d1a";
+/// git.kernel.org's raw files (`<path>?id=<commit>`); GitLab's mirror
+/// refuses scripted downloads with 429.
+pub const AMDGPU_FIRMWARE_URL: &str =
+    "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain";
+pub const AMDGPU_FIRMWARE: &[(&str, &str)] = &[
+    ("LICENSES/LICENSE.amdgpu", "572872598565dc3513470de971a32bf9db301f47afeef3636345eadae33b2eee"),
+    (
+        "amdgpu/gc_12_0_1_imu.bin",
+        "b3b301fb636efc77b63ce4d2ced0f90c851d03c19681852faa45598e6f5773fd",
+    ),
+    ("amdgpu/gc_12_0_1_me.bin", "fd5eb0f205a3bb7ec41f42e83a54bdc69151706b02bbee073fa775b8270e4bec"),
+    (
+        "amdgpu/gc_12_0_1_mec.bin",
+        "83fe5e7bffe639ec9771219cde5c9809689168f769b147c86dfd5a1ca991c1a2",
+    ),
+    (
+        "amdgpu/gc_12_0_1_mes.bin",
+        "306c99718564ff613813b0c15a8e0dd1797488fac01de60702fac0d079c1731d",
+    ),
+    (
+        "amdgpu/gc_12_0_1_mes1.bin",
+        "b873c0e354b94e6ae10831dd883013689a4fb04259c4cd46a9b9ddef4c29ddd5",
+    ),
+    (
+        "amdgpu/gc_12_0_1_pfp.bin",
+        "490bcd26a62e389b3f58acf5c087d324d2324b3188797ff6a36b7a6cdf1ca9ff",
+    ),
+    (
+        "amdgpu/gc_12_0_1_rlc.bin",
+        "6ba4459532246a5c415d3cb33c9b1248294e48f67b827e2accb292a8d1a5c0ec",
+    ),
+    (
+        "amdgpu/gc_12_0_1_toc.bin",
+        "edad661e1c7bd350a86285513fbdeeb33ca4e80c06f1ea7f37d344ba1e2761dd",
+    ),
+    (
+        "amdgpu/gc_12_0_1_uni_mes.bin",
+        "309d60ad4a0210f8a68e27cae88beddb22b5ae900d70848b1e8ca0eac9d1decd",
+    ),
+    (
+        "amdgpu/psp_14_0_3_sos.bin",
+        "28469a0857c813c54a0492423cdf0b0caf757428400036377e19c47e5af62478",
+    ),
+    (
+        "amdgpu/psp_14_0_3_ta.bin",
+        "fff8b0b56f21bf1d34c8d1fcf6cc903c2dbb5ef88eb06157c9f08baf95124883",
+    ),
+    ("amdgpu/sdma_7_0_1.bin", "73c29e1c1714ebc95d2221ba56e187910902891593010653bf9518937e414a59"),
+    ("amdgpu/smu_14_0_3.bin", "7624724231b0986b59f59705e7c854c482193f6b3b591ebdda58cb62af81c010"),
+];
