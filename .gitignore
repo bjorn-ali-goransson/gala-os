@@ -1,4 +1,5 @@
 /target
+/xtask/rdp_client/target
 /docker/extra-ca/*.crt
 
 # Agent worktrees (Claude Code)
