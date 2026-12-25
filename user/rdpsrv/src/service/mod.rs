@@ -8,7 +8,8 @@
 //!    offering only TLS gets RDP_NEG_FAILURE HYBRID_REQUIRED_BY_SERVER,
 //!    one with no negotiation request (Standard RDP Security) is dropped.
 //! 2. TLS through Schannel with the server's certificate (`store`).
-//! 3. CredSSP (`nla`): NTLM against gala's accounts, the client's
+//! 3. CredSSP (`nla`): NTLM (its own tokens, or inside SPNEGO through
+//!    Negotiate: mstsc) against gala's accounts, the client's
 //!    password delegated, then LogonUserW: the token the session runs
 //!    under. HYBRID_EX clients hear the result (Early User Authorization
 //!    Result PDU).
@@ -358,16 +359,7 @@ impl Server {
                     tls_version(c.tls.protocol),
                     now() - c.started
                 );
-                match nla::Nla::new(self.server_key.clone()) {
-                    Ok(n) => c.nla = Some(n),
-                    Err(e) => {
-                        log!(
-                            "rdp: connection {}: the NTLM package is not available (0x{e:08x})",
-                            c.id
-                        );
-                        return c.close("no NTLM", None);
-                    }
-                }
+                c.nla = Some(nla::Nla::new(self.server_key.clone()));
                 c.phase = Phase::Nla;
                 self.nla_step(i);
             }
@@ -418,7 +410,11 @@ impl Server {
                 }
             };
             let Some(nla) = c.nla.as_mut() else { return };
-            match nla.receive(req) {
+            let outcome = nla.receive(req);
+            if let Some(note) = nla.take_note() {
+                log!("rdp: connection {}: {note}", c.id);
+            }
+            match outcome {
                 nla::Outcome::Reply(bytes) => c.send_tls(&bytes),
                 nla::Outcome::Refused(why, status, reply) => {
                     log!(
@@ -444,6 +440,7 @@ impl Server {
     fn logon(&mut self, i: usize, identity: String, creds: credssp::PasswordCreds) {
         let c = &mut self.conns[i];
         let version = c.nla.as_ref().map_or(0, |n| n.version());
+        let package = c.nla.as_ref().map_or("NTLM", |n| n.package());
         c.nla = None;
         let user = String::from_utf16_lossy(&creds.user);
         let domain = String::from_utf16_lossy(&creds.domain);
@@ -500,7 +497,7 @@ impl Server {
             return refuse(c, "LogonUserW refused it", error);
         }
         log!(
-            "rdp: connection {}: NLA ok: {identity} (CredSSP version {version}, NTLM); logged on interactively \
+            "rdp: connection {}: NLA ok: {identity} (CredSSP version {version}, {package}); logged on interactively \
              (+{} ms)",
             c.id,
             now() - c.started

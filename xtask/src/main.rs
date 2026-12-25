@@ -16014,13 +16014,15 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // (forwarded from the host), restarted if it ends; desktops shown
         // by nothing but what attaches (`presenter=none`: a headless
         // machine). The host's client (xtask/rdp_client, IronRDP) is
-        // refused without NLA and with a wrong password, then logs on as
-        // galatest: session 2 starts rdp_test (the RDP-Tcp
+        // refused without NLA and with a wrong password (NTLM's own
+        // tokens and SPNEGO's), then logs on as galatest with SPNEGO
+        // (Negotiate, as mstsc): session 2 starts rdp_test (the RDP-Tcp
         // InitialProgram, user/rdp_test/rdp_test.regseed), whose window
         // it sees and clicks and types into (rdp_test's log, `logtee=`,
         // says what it got); it disconnects and connects again to the
-        // same session. FreeRDP's /auth-only logs on too when the host
-        // has it.
+        // same session with NTLM's own tokens. FreeRDP's /auth-only logs
+        // on too when the host has it (NTLM's own tokens: WinPR's
+        // Negotiate without a Kerberos ticket).
         name: "rdp_server",
         cmdline: "qemu_exit as=system presenter=none wallpaper=night logtee=C:/Users/Public/rdp_test restart=rdpsrv.exe events=net,logon,window run=rdpsrv.exe",
         exit_status: XTASK_STOPS,
@@ -16029,8 +16031,11 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "rdpsrv: listening on port 3389 (network level authentication required; sessions start C:\\gala\\rdp_test.exe)",
             "without network level authentication; answered HYBRID_REQUIRED_BY_SERVER",
             "refused: no negotiation request (Standard RDP Security only); dropped",
+            "rdp: connection 3: CredSSP with NTLM (its own tokens): NTLM NEGOTIATE",
             "refused: NLA: NTLM refused the logon (user or password)",
-            "NLA ok: ",
+            "CredSSP with Negotiate (SPNEGO): NegTokenInit: mechTypes NTLM; mechToken NTLM NEGOTIATE",
+            "refused: NLA: Negotiate (SPNEGO): NTLM refused the logon (user or password)",
+            "(CredSSP version 6, Negotiate (SPNEGO), NTLM chosen); logged on interactively",
             "session 2 made for galatest: C:\\gala\\rdp_test.exe started",
             "session 2 shown by a remote presenter at 800x600",
             "first frame sent: (0, 0) 800x600",
@@ -16040,6 +16045,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "logtee: rdp_test.log: rdp_test: WM_KEYDOWN vk 0x41",
             "the client disconnected",
             "session 2 disconnected (kept: its programs run on)",
+            "(CredSSP version 6, NTLM); logged on interactively",
             "reconnected to galatest's session 2",
             "xtask: net client: rdp ok",
         ],

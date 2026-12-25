@@ -28,5 +28,6 @@ pub mod credssp;
 pub mod input;
 pub mod mcs;
 pub mod share;
+pub mod spnego;
 pub mod wire;
 pub mod x224;

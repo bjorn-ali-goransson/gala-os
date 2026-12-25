@@ -391,6 +391,9 @@ pub enum Failure {
     InvalidToken,
     LogonDenied,
     BufferTooSmall,
+    /// A signature over the exchange (SPNEGO's mechListMIC) does not
+    /// match.
+    MessageAltered,
 }
 
 /// Fills `random` from the system's generator.
@@ -657,6 +660,31 @@ impl Context {
         let receive = self.receive.as_mut()?;
         let digest = receive.digest(data);
         Some(signature == receive.finish(digest))
+    }
+
+    /// SPNEGO's mechListMIC over `data` (the DER mechanism list), sent
+    /// ([MS-SPNG] 3.3.5.1): a signature with this side's signing key and
+    /// next sequence number, which it uses up; the sealing RC4 state is
+    /// left as it was, so the application's first sealed message starts
+    /// it afresh (what IronRDP's sspi and Samba do with Windows).
+    pub fn mic(&mut self, data: &[u8]) -> Option<[u8; 16]> {
+        let send = self.send.as_mut()?;
+        let saved = send.seal.clone();
+        let digest = send.digest(&[data]);
+        let signature = send.finish(digest);
+        send.seal = saved;
+        Some(signature)
+    }
+
+    /// Whether the peer's mechListMIC over `data` is right (the receiving
+    /// side of `mic`: a sequence number used up, the RC4 state kept).
+    pub fn verify_mic(&mut self, data: &[u8], signature: &[u8]) -> Option<bool> {
+        let receive = self.receive.as_mut()?;
+        let saved = receive.seal.clone();
+        let digest = receive.digest(&[data]);
+        let good = signature == receive.finish(digest);
+        receive.seal = saved;
+        Some(good)
     }
 
     /// Seals the data buffers (in place) and returns the signature of

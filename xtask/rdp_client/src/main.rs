@@ -8,14 +8,20 @@
 //! user/access_test/access_test.regseed):
 //! 1. A client offering TLS alone is refused (RDP_NEG_FAILURE: NLA
 //!    required), one with no negotiation request (Standard RDP Security)
-//!    dropped, a wrong password refused at NLA.
-//! 2. With the password: the desktop arrives, rdp_test's teal window at
-//!    (100, 100), 400 x 300; a click at (300, 200), client (200, 100),
-//!    comes back as rdp_test's magenta mark there; the key A goes too.
-//! 3. Disconnected and connected again: the same session, the window
-//!    with its mark (the program ran on).
+//!    dropped, a wrong password refused at NLA, with NTLM's own tokens
+//!    and with SPNEGO's.
+//! 2. With the password, CredSSP with Negotiate (NTLM inside SPNEGO, as
+//!    mstsc and the Windows App send it): the desktop arrives, rdp_test's
+//!    teal window at (100, 100), 400 x 300; a click at (300, 200), client
+//!    (200, 100), comes back as rdp_test's magenta mark there; the key A
+//!    goes too.
+//! 3. Disconnected and connected again with NTLM's own tokens: the same
+//!    session, the window with its mark (the program ran on).
 //! 4. FreeRDP, when the host has it (xfreerdp3 or xfreerdp): `/auth-only`
 //!    logs on through NLA with the password and is refused without it.
+//!    It sends NTLM's own tokens: WinPR's Negotiate without a Kerberos
+//!    ticket falls back to bare NTLM (so does `/auth-pkg-list:ntlm`, and
+//!    a realm whose KDC does not answer), so SPNEGO is IronRDP's here.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -27,7 +33,7 @@ use rdp_client::{Client, Options};
 const TEAL: u32 = 0x00_8080;
 const MAGENTA: u32 = 0xff_00ff;
 
-fn options(port: u16, password: &str) -> Options {
+fn options(port: u16, password: &str, spnego: bool) -> Options {
     Options {
         addr: format!("127.0.0.1:{port}"),
         user: "galatest".into(),
@@ -36,6 +42,7 @@ fn options(port: u16, password: &str) -> Options {
         width: 800,
         height: 600,
         credssp: true,
+        spnego,
         insecure_test: false,
     }
 }
@@ -114,7 +121,7 @@ fn freerdp_auth(program: &str, port: u16, password: &str) -> Result<bool, String
 
 fn check(port: u16) -> Result<(), String> {
     step("a client offering TLS without NLA");
-    let mut o = options(port, "Gala-Test-1");
+    let mut o = options(port, "Gala-Test-1", false);
     o.credssp = false;
     match Client::connect(&o) {
         Ok(_) => return Err("a client without NLA was let in".into()),
@@ -124,13 +131,15 @@ fn check(port: u16) -> Result<(), String> {
     step("a client with no negotiation request (Standard RDP Security)");
     no_negotiation(port)?;
     step("  dropped");
-    step("a wrong password");
-    match Client::connect(&options(port, "not the password")) {
-        Ok(_) => return Err("a wrong password was let in".into()),
-        Err(e) => step(&format!("  refused: {e}")),
+    for (spnego, how) in [(false, "NTLM's own tokens"), (true, "SPNEGO (Negotiate)")] {
+        step(&format!("a wrong password, {how}"));
+        match Client::connect(&options(port, "not the password", spnego)) {
+            Ok(_) => return Err(format!("a wrong password was let in ({how})")),
+            Err(e) => step(&format!("  refused: {e}")),
+        }
     }
-    step("galatest with its password");
-    let mut c = Client::connect(&options(port, "Gala-Test-1"))?;
+    step("galatest with its password, SPNEGO (Negotiate) as mstsc sends it");
+    let mut c = Client::connect(&options(port, "Gala-Test-1", true))?;
     step(&format!("  connected: the desktop is {}x{}", c.size().0, c.size().1));
     wait_pixel(&mut c, 150, 150, TEAL, "rdp_test's window")?;
     step("  rdp_test's teal window is at (100, 100)");
@@ -145,8 +154,8 @@ fn check(port: u16) -> Result<(), String> {
     // a moment for it to go before the disconnect.
     c.wait(Duration::from_secs(5), |_| false)?;
     c.disconnect()?;
-    step("disconnected; connecting again");
-    let mut c = Client::connect(&options(port, "Gala-Test-1"))?;
+    step("disconnected; connecting again with NTLM's own tokens");
+    let mut c = Client::connect(&options(port, "Gala-Test-1", false))?;
     wait_pixel(&mut c, 150, 150, TEAL, "rdp_test's window after the reconnect")?;
     wait_pixel(&mut c, 305, 205, MAGENTA, "the mark after the reconnect")?;
     step("  the same session: the window and its mark are there");
@@ -172,7 +181,7 @@ fn check(port: u16) -> Result<(), String> {
 /// The shell's desktop: something but one colour (the wallpaper and the
 /// taskbar) arrives.
 fn desktop(port: u16) -> Result<(), String> {
-    let mut c = Client::connect(&options(port, "Gala-Test-1"))?;
+    let mut c = Client::connect(&options(port, "Gala-Test-1", true))?;
     step(&format!("connected: the desktop is {}x{}", c.size().0, c.size().1));
     let varied = |c: &Client| {
         let p = c.pixels();

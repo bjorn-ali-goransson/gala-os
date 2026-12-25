@@ -85,6 +85,7 @@ fn ironrdp_connects_sees_the_desktop_and_sends_input() {
         width: 300,
         height: 200,
         credssp: false,
+        spnego: false,
         insecure_test: true,
     };
     let mut client = rdp_client::Client::connect(&options).unwrap();
@@ -169,6 +170,7 @@ fn a_client_without_credssp_is_refused() {
         width: 300,
         height: 200,
         credssp: false,
+        spnego: false,
         insecure_test: false,
     };
     let error = rdp_client::Client::connect(&options).err().unwrap();

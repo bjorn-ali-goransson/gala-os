@@ -9375,7 +9375,7 @@ through their public functions.
 
 ### secur32: SSPI
 
-`user/secur32/src/sspi.rs`, `ntlm.rs` (`sspi_test`): SSPI's dispatch table
+`user/secur32/src/sspi.rs`, `ntlm.rs`, `spnego.rs` (`sspi_test`): SSPI's dispatch table
 (InitSecurityInterfaceW, version 4) and these packages:
 
 - **NTLM**, written from [MS-NLMP]: NTLMv2 with extended session
@@ -9395,11 +9395,38 @@ through their public functions.
 - **Kerberos** as on a machine in a workgroup: the package and its
   credentials exist, a context never starts (SEC_E_NO_CREDENTIALS, what
   Windows off a domain gives).
-- **Negotiate**: NTLM underneath, with NTLM's own tokens (Windows'
-  Negotiate accepts those); SPNEGO-wrapped tokens are not understood yet
-  (recorded; mstsc's CredSSP sends them, ROADMAP RS). Its contexts report NTLM as the negotiated package
-  (QueryContextAttributesW SECPKG_ATTR_NEGOTIATION_INFO, complete;
-  SECPKG_ATTR_PACKAGE_INFO).
+- **Negotiate** (`spnego.rs`, RFC 4178 and [MS-SPNG]): NTLM inside
+  SPNEGO. A server takes a GSS-API InitialContextToken (0x60, OID
+  1.3.6.1.5.5.2) and chooses NTLM wherever the client's mechTypes list
+  it: with NTLM first, its NEGOTIATE in the NegTokenInit is answered
+  with NegTokenResp accept-incomplete, supportedMech NTLMSSP and the
+  CHALLENGE; with another first (Kerberos, NEGOEX: Windows' clients),
+  that mechanism's optimistic token is dropped (recorded,
+  `secur32.dll!Negotiate(<mechanism>)`) and the answer is
+  accept-incomplete with supportedMech NTLMSSP and no token, NTLM's
+  NEGOTIATE coming next. Mechanism lists without NTLM fail
+  (SEC_E_INVALID_TOKEN, recorded). The mechListMIC is NTLM's signature
+  over the DER mechTypes exactly as the client sent them ([MS-SPNG]
+  3.3.5.1): with the signing key and the next sequence number, which it
+  uses up, while the sealing RC4 state is left as it was (what IronRDP's
+  sspi and Samba do with Windows); required when NTLM was not the
+  client's first choice (RFC 4178 section 5), checked whenever sent
+  (SEC_E_MESSAGE_ALTERED when wrong) and answered with the server's in
+  the last NegTokenResp (accept-completed: AcceptSecurityContext returns
+  SEC_E_OK with that token). A server also takes NTLM's own tokens, as
+  Windows' Negotiate does; the NTLM package takes only its own. A client
+  offers NTLMSSP alone (NegTokenInit with NTLM's NEGOTIATE), sends its
+  AUTHENTICATE with a mechListMIC (SEC_I_CONTINUE_NEEDED) and completes
+  on the server's accept-completed, whose mechListMIC is checked when
+  there (optional: NTLM was both sides' first choice). Invariant: a
+  Negotiate context's state is NTLM's context (none while a server waits
+  for the NEGOTIATE) plus SPNEGO's phase and the client's mechTypes;
+  messages go through NTLM's. Not measured on Windows: whether its
+  client's InitializeSecurityContextW returns SEC_E_OK already with the
+  AUTHENTICATE, and the statuses for a wrong or missing mechListMIC.
+  Its contexts report NTLM as the negotiated package
+  (QueryContextAttributesW SECPKG_ATTR_NEGOTIATION_INFO, complete or in
+  progress; SECPKG_ATTR_PACKAGE_INFO).
 - **Schannel** (TLS), under UNISP_NAME and SCHANNEL_NAME: in
   schannel.dll ("Schannel (TLS)"); secur32 forwards its handles there.
 
@@ -11822,7 +11849,7 @@ bcrypt, against the same Nginx) and the host tests of `user/schannel_tls`
   functions besides AcquireCredentialsHandleA, InitializeSecurityContextA,
   QueryContextAttributesA and the package queries are recorded and give
   SEC_E_UNSUPPORTED_FUNCTION). secur32 also has NTLM, Kerberos as on a
-  workgroup machine and Negotiate over NTLM (`sspi_test`).
+  workgroup machine and Negotiate (SPNEGO around NTLM; `sspi_test`).
 - `user/schannel` (schannel.dll, x64 and x86; it also exports the SSPI
   functions, as Windows' does): credentials (`creds.rs`), the SecBuffer
   rules (`lib.rs`), QueryContextAttributes (`attrs.rs`). The caller's
@@ -23363,13 +23390,13 @@ alone in `winstate/tests.rs`.
 
 `user/rdpsrv` (rdpsrv.exe): the protocol is the library (`src/lib.rs`
 and its modules: `x224`, `mcs`, `share`, `credssp`, `bitmap`, `input`,
-`cert`, `connection`; no_std with alloc, host-tested with `cargo test
+`cert`, `connection`, `spnego` (what a negoToken is, for the log); no_std with alloc, host-tested with `cargo test
 -p rdpsrv`); the service is `src/service/` (Winsock, Schannel,
 secur32, GalaSession). Test program `user/rdp_test` (the sessions'
 program in scenario `rdp_server`); scenario `rdp_desktop` (the shell's
 desktop, `cargo xtask serve rdp`); the host client `xtask/rdp_client`
-(IronRDP's client crates over rustls, and FreeRDP's `/auth-only` when
-the host has it), a workspace of its own so that IronRDP's dependencies
+(IronRDP's client crates over rustls, CredSSP with NTLM's own tokens
+or with Negotiate, and FreeRDP's `/auth-only` when the host has it), a workspace of its own so that IronRDP's dependencies
 never move the versions gala's images link; its loopback test
 (`tests/loopback.rs`, run by `cargo xtask test`) connects IronRDP's
 client to the state machine over a socket.
@@ -23418,9 +23445,19 @@ client to the state machine over a socket.
      (NCryptImportKey). Clients ask their user to accept it once, as for
      any self-signed Windows host.
   3. **CredSSP** (`credssp.rs`, `service/nla.rs`, [MS-CSSP] 3.1.5): the
-     client's NTLM tokens go to secur32's NTLM package
-     (AcceptSecurityContext; the kernel checks the NTLMv2 response
-     against gala's accounts, GalaLogonNetwork, "Accounts and logon");
+     client's first negoToken chooses the package (`spnego.rs` reads it
+     for the log): NTLM's own NEGOTIATE (FreeRDP: WinPR's Negotiate
+     without a Kerberos ticket sends bare NTLM; IronRDP's NTLM mode) goes
+     to secur32's NTLM package, SPNEGO's InitialContextToken (mstsc and
+     the Windows App; IronRDP's Negotiate) to its Negotiate package
+     (AcceptSecurityContext; NTLM inside it either way, the kernel
+     checking the NTLMv2 response against gala's accounts,
+     GalaLogonNetwork, "Accounts and logon"). The tokens go back and
+     forth until the package is done; its last token (SPNEGO's
+     accept-completed with the server's mechListMIC) goes with the
+     server's pubKeyAuth when the client's pubKeyAuth came with its
+     AUTHENTICATE, or alone first when it did not (IronRDP's sspi waits
+     for the server's mechListMIC before its pubKeyAuth);
      the public key proofs bind the exchange to the TLS connection
      (version 5 and later: SHA-256 over the magic string, the client's
      nonce, which comes with pubKeyAuth, and the certificate's
@@ -23435,8 +23472,11 @@ client to the state machine over a socket.
      session's token. A refusal is an errorCode TSRequest
      (STATUS_LOGON_FAILURE; version 3 and later) or the Early User
      Authorization Result's ACCESS_DENIED, and nothing is shown.
-     SPNEGO-wrapped tokens (mstsc's Negotiate) are refused with a log
-     line until secur32's Negotiate answers them (ROADMAP RS).
+     Which clients log on: IronRDP's (both packages) and FreeRDP's
+     (`rdp_server`); mstsc and the Windows App send what IronRDP's
+     Negotiate sends, with Kerberos or NEGOEX listed first (secur32
+     chooses NTLM: `sspi_test` builds that NegTokenInit), but are not
+     yet seen against gala (ROADMAP RS: the reference check).
 - **The connection sequence** (`connection.rs`, [MS-RDPBCGR] 1.3.1.1):
   MCS Connect Response with the core, security (none: TLS protects it)
   and network blocks (the I/O channel 1003, the user channel 1007, the
@@ -23504,7 +23544,8 @@ client to the state machine over a socket.
   cursor into the frame); IPv4 only; one account's session per user
   (rdpsrv's table, lost when it restarts: B4's session manager keeps
   them); the session's token is an INTERACTIVE logon's (no REMOTE
-  INTERACTIVE group); SPNEGO (mstsc) not yet; desktops are bare where
+  INTERACTIVE group); NTLM only inside SPNEGO (no Kerberos: no domain;
+  no NEGOEX); desktops are bare where
   nothing can show them (the server profile, a machine with no screen
   and no `presenter=`): such a machine takes RDP once booted with
   `presenter=none`.
@@ -23567,7 +23608,8 @@ on Windows too), 1 for the local console, 2+ for remote logons.
      gains a Remote presenter and no protocol code.
    - **Security** (built): TLS through gala's Schannel (its server
      side) and network level authentication, required, through CredSSP
-     over gala's NTLM server side (secur32), the logon through LogonUserW
+     over gala's NTLM server side (secur32; inside SPNEGO through
+     Negotiate for mstsc), the logon through LogonUserW
      as any logon; RDP's own legacy RC4 security is never offered. A
      certificate made on first start, kept in `%ProgramData%`.
    - **Order of features**: first a whole desktop with bitmap updates
@@ -23580,8 +23622,9 @@ on Windows too), 1 for the local console, 2+ for remote logons.
      drives, several monitors.
    - **Testing**: an xtask client (IronRDP's client crates on the host)
      through a forwarded port (built: `rdp_server`, with FreeRDP's
-     `/auth-only` too); real Windows' mstsc as the reference client in
-     the Windows test lab, once secur32 answers SPNEGO.
+     `/auth-only` too; IronRDP with NTLM's own tokens and with SPNEGO);
+     real Windows' mstsc as the reference client in the Windows test
+     lab (WORKFLOW "Remote desktop into a running gala").
 4. **Remote shasha** (later, only for what RDP cannot carry): gala's
    own protocol, in which the server owns window state and the client
    owns presentation (composition, chrome, hover; only input inside

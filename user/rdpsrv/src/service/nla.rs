@@ -1,15 +1,19 @@
 //! Network level authentication, the server side of CredSSP ([MS-CSSP]
-//! 3.1.5): the client's NTLM messages go to secur32's NTLM package
-//! (AcceptSecurityContext, which has the kernel check the response
-//! against gala's accounts: GalaLogonNetwork), the public key proofs bind
-//! the exchange to this TLS connection, and the delegated password comes
-//! back sealed for the logon the session runs under.
+//! 3.1.5): the client's tokens go to secur32 (AcceptSecurityContext,
+//! which has the kernel check NTLM's response against gala's accounts:
+//! GalaLogonNetwork): NTLM's own messages (FreeRDP, IronRDP's NTLM mode)
+//! to the NTLM package, SPNEGO's (mstsc and the Windows App) to
+//! Negotiate, chosen by the client's first negoToken. The public key
+//! proofs bind the exchange to this TLS connection, and the delegated
+//! password comes back sealed for the logon the session runs under.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{null, null_mut};
 
 use rdpsrv::credssp::{self, PasswordCreds, TsRequest};
+use rdpsrv::spnego::{self, Package};
 
 use super::ffi::*;
 use super::wide;
@@ -17,10 +21,17 @@ use super::wide;
 /// STATUS_LOGON_FAILURE, the errorCode for a refused logon.
 pub const STATUS_LOGON_FAILURE: u32 = 0xc000_006d;
 
+const SEC_E_INVALID_TOKEN: u32 = 0x8009_0308;
+const SEC_E_LOGON_DENIED: u32 = 0x8009_030c;
+const SEC_E_MESSAGE_ALTERED: u32 = 0x8009_030f;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
-    Negotiate,
-    Authenticate,
+    /// The package's tokens are exchanged.
+    Tokens,
+    /// The package is done (its last token went back); the client's
+    /// pubKeyAuth is due (SPNEGO's four legs: IronRDP's sspi).
+    PubKey,
     Credentials,
     Done,
 }
@@ -34,17 +45,20 @@ pub enum Outcome {
     Authenticated(String, PasswordCreds),
     /// Refused: why (for the log), the status, and the TSRequest saying
     /// so if the client's version has errorCode (3 and later).
-    Refused(&'static str, u32, Option<Vec<u8>>),
+    Refused(String, u32, Option<Vec<u8>>),
 }
 
 pub struct Nla {
-    cred: SecHandle,
+    /// The package's credentials, once the first token chose it.
+    cred: Option<(Package, SecHandle)>,
     context: SecHandle,
     started: bool,
     state: State,
     version: u32,
     nonce: Option<[u8; 32]>,
     server_key: Vec<u8>,
+    /// A line for the connection's log (the package chosen and why).
+    note: Option<String>,
 }
 
 impl Drop for Nla {
@@ -54,21 +68,47 @@ impl Drop for Nla {
             if self.started {
                 DeleteSecurityContext(&mut self.context);
             }
-            FreeCredentialsHandle(&mut self.cred);
+            if let Some((_, cred)) = self.cred.as_mut() {
+                FreeCredentialsHandle(cred);
+            }
         }
     }
 }
 
 impl Nla {
     /// `server_key`: the SubjectPublicKey of the certificate TLS uses.
-    pub fn new(server_key: Vec<u8>) -> Result<Nla, u32> {
+    pub fn new(server_key: Vec<u8>) -> Nla {
+        Nla {
+            cred: None,
+            context: NO_HANDLE,
+            started: false,
+            state: State::Tokens,
+            version: credssp::VERSION,
+            nonce: None,
+            server_key,
+            note: None,
+        }
+    }
+
+    /// The package's inbound credentials for the client's first token.
+    fn choose(&mut self, token: &[u8]) -> Result<(), String> {
+        let Some(package) = spnego::package_of(token) else {
+            return Err(format!(
+                "the client's first negoToken is neither NTLM nor SPNEGO: {}",
+                spnego::describe(token)
+            ));
+        };
+        let name = match package {
+            Package::Ntlm => "NTLM",
+            Package::Negotiate => "Negotiate",
+        };
         let mut cred = NO_HANDLE;
         let mut expiry = 0;
         // SAFETY: SSPI with outputs of ours.
         let r = unsafe {
             AcquireCredentialsHandleW(
                 null(),
-                wide("NTLM").as_ptr(),
+                wide(name).as_ptr(),
                 SECPKG_CRED_INBOUND,
                 null_mut(),
                 null(),
@@ -79,17 +119,31 @@ impl Nla {
             )
         };
         if r != SEC_E_OK {
-            return Err(r);
+            return Err(format!("AcquireCredentialsHandleW({name}) failed: 0x{r:08x}"));
         }
-        Ok(Nla {
-            cred,
-            context: NO_HANDLE,
-            started: false,
-            state: State::Negotiate,
-            version: credssp::VERSION,
-            nonce: None,
-            server_key,
-        })
+        self.cred = Some((package, cred));
+        self.note = Some(match package {
+            Package::Ntlm => {
+                format!("CredSSP with NTLM (its own tokens): {}", spnego::describe(token))
+            }
+            Package::Negotiate => {
+                format!("CredSSP with Negotiate (SPNEGO): {}", spnego::describe(token))
+            }
+        });
+        Ok(())
+    }
+
+    /// A line for the log, once.
+    pub fn take_note(&mut self) -> Option<String> {
+        self.note.take()
+    }
+
+    /// The package that authenticated the client, for the log.
+    pub fn package(&self) -> &'static str {
+        match self.cred {
+            Some((Package::Negotiate, _)) => "Negotiate (SPNEGO), NTLM chosen",
+            _ => "NTLM",
+        }
     }
 
     /// The client's CredSSP version (after its first TSRequest).
@@ -97,7 +151,7 @@ impl Nla {
         self.version
     }
 
-    fn refuse(&self, why: &'static str, status: u32) -> Outcome {
+    fn refuse(&self, why: impl Into<String>, status: u32) -> Outcome {
         let reply = (self.version >= 3).then(|| {
             credssp::encode_request(&TsRequest {
                 version: self.version,
@@ -105,7 +159,7 @@ impl Nla {
                 ..TsRequest::default()
             })
         });
-        Outcome::Refused(why, status, reply)
+        Outcome::Refused(why.into(), status, reply)
     }
 
     fn reply(&self, req: TsRequest) -> Outcome {
@@ -124,9 +178,10 @@ impl Nla {
         let mut attributes = 0;
         // SAFETY: SSPI with our handles and buffers; the output token is
         // the package's, freed below.
+        let Some((_, cred)) = self.cred.as_mut() else { return (SEC_E_INVALID_TOKEN, Vec::new()) };
         let r = unsafe {
             AcceptSecurityContext(
-                &mut self.cred,
+                cred,
                 if self.started { &mut self.context } else { null_mut() },
                 &mut id,
                 ASC_NTLM,
@@ -205,94 +260,126 @@ impl Nla {
         }
     }
 
+    /// Why the package refused the client's token, for the log.
+    fn why(&self, status: u32, token: &[u8]) -> String {
+        let (package, prefix) = match self.cred {
+            Some((Package::Negotiate, _)) => ("Negotiate", "Negotiate (SPNEGO): "),
+            _ => ("NTLM", ""),
+        };
+        let what = spnego::describe(token);
+        match status {
+            SEC_E_LOGON_DENIED => format!("{prefix}NTLM refused the logon (user or password)"),
+            SEC_E_MESSAGE_ALTERED => format!(
+                "{prefix}the client's mechListMIC does not match its mechanism list \
+                 (changed on the way, or NTLM keys that differ): {what}"
+            ),
+            SEC_E_INVALID_TOKEN if prefix.is_empty() => {
+                format!("NTLM did not take the client's token ({what})")
+            }
+            SEC_E_INVALID_TOKEN => format!(
+                "{prefix}the client's token was not taken ({what}; a mechListMIC is required \
+                 when NTLM was not the client's first choice)"
+            ),
+            _ => format!("{package} failed (0x{status:08x}) on {what}"),
+        }
+    }
+
+    /// The client's pubKeyAuth checked, the server's sent back (with the
+    /// package's last token, if it has one).
+    fn public_key(&mut self, proof: &[u8], last: Option<Vec<u8>>) -> Outcome {
+        let want = credssp::client_binding(self.version, self.nonce.as_ref(), &self.server_key);
+        match self.unseal(proof) {
+            Some(got) if got == want => {}
+            Some(_) => {
+                return self.refuse(
+                    "the client's public key proof does not match this server's certificate \
+                     (a TLS proxy between them?)",
+                    STATUS_LOGON_FAILURE,
+                );
+            }
+            None => return self.refuse("pubKeyAuth does not unseal", STATUS_LOGON_FAILURE),
+        }
+        let proof = credssp::server_binding(self.version, self.nonce.as_ref(), &self.server_key);
+        let Some(sealed) = self.seal(&proof) else {
+            return self.refuse("sealing the server's proof failed", STATUS_LOGON_FAILURE);
+        };
+        self.state = State::Credentials;
+        self.reply(TsRequest {
+            version: self.version,
+            nego_token: last,
+            pub_key_auth: Some(sealed),
+            ..TsRequest::default()
+        })
+    }
+
     pub fn receive(&mut self, req: TsRequest) -> Outcome {
         if req.version == 0 {
             return self.refuse("TSRequest without a version", STATUS_LOGON_FAILURE);
         }
-        if self.state == State::Negotiate {
+        if !self.started {
             self.version = req.version.min(credssp::VERSION);
         }
         if let Some(e) = req.error_code {
-            let _ = e;
-            return Outcome::Refused("the client reported an error (its errorCode)", e, None);
+            return Outcome::Refused(
+                "the client reported an error (its errorCode)".into(),
+                e,
+                None,
+            );
+        }
+        // The nonce comes with pubKeyAuth ([MS-CSSP] 2.2.1: IronRDP's
+        // sspi); FreeRDP sends it from its first TSRequest on.
+        if req.client_nonce.is_some() {
+            self.nonce = req.client_nonce;
         }
         match self.state {
-            State::Negotiate | State::Authenticate => {
+            State::Tokens => {
                 let Some(mut token) = req.nego_token else {
                     return self.refuse("no negoToken where one was due", STATUS_LOGON_FAILURE);
                 };
-                if !token.starts_with(b"NTLMSSP\0") {
-                    // SPNEGO (an InitialContextToken, 0x60, or a
-                    // NegTokenResp, 0xa1): what mstsc's Negotiate sends.
-                    return self.refuse(
-                        "the client's token is SPNEGO, which secur32's Negotiate does not answer yet (only raw NTLM)",
-                        STATUS_LOGON_FAILURE,
-                    );
-                }
-                // The nonce comes with pubKeyAuth ([MS-CSSP] 2.2.1:
-                // IronRDP's sspi); FreeRDP sends it from its first
-                // TSRequest on.
-                if req.client_nonce.is_some() {
-                    self.nonce = req.client_nonce;
+                if self.cred.is_none()
+                    && let Err(why) = self.choose(&token)
+                {
+                    return self.refuse(why, STATUS_LOGON_FAILURE);
                 }
                 let (r, out) = self.accept(&mut token);
-                match (self.state, r) {
-                    (State::Negotiate, SEC_I_CONTINUE_NEEDED) => {
-                        self.state = State::Authenticate;
-                        self.reply(TsRequest {
-                            version: self.version,
-                            nego_token: Some(out),
-                            ..TsRequest::default()
-                        })
-                    }
-                    (State::Authenticate, SEC_E_OK) => {
-                        let Some(proof) = req.pub_key_auth else {
-                            return self.refuse(
-                                "no pubKeyAuth with the NTLM AUTHENTICATE",
+                match r {
+                    SEC_I_CONTINUE_NEEDED => self.reply(TsRequest {
+                        version: self.version,
+                        nego_token: Some(out),
+                        ..TsRequest::default()
+                    }),
+                    SEC_E_OK => {
+                        let last = (!out.is_empty()).then_some(out);
+                        match (req.pub_key_auth, last) {
+                            (Some(proof), last) => self.public_key(&proof, last),
+                            // SPNEGO's last token (accept-completed, the
+                            // server's mechListMIC) first; pubKeyAuth
+                            // follows.
+                            (None, Some(last)) => {
+                                self.state = State::PubKey;
+                                self.reply(TsRequest {
+                                    version: self.version,
+                                    nego_token: Some(last),
+                                    ..TsRequest::default()
+                                })
+                            }
+                            (None, None) => self.refuse(
+                                "no pubKeyAuth with the client's last token",
                                 STATUS_LOGON_FAILURE,
-                            );
-                        };
-                        let want = credssp::client_binding(
-                            self.version,
-                            self.nonce.as_ref(),
-                            &self.server_key,
-                        );
-                        match self.unseal(&proof) {
-                            Some(got) if got == want => {}
-                            Some(_) => {
-                                return self.refuse(
-                                    "the client's public key proof does not match this server's certificate \
-                                     (a TLS proxy between them?)",
-                                    STATUS_LOGON_FAILURE,
-                                );
-                            }
-                            None => {
-                                return self
-                                    .refuse("pubKeyAuth does not unseal", STATUS_LOGON_FAILURE);
-                            }
+                            ),
                         }
-                        let proof = credssp::server_binding(
-                            self.version,
-                            self.nonce.as_ref(),
-                            &self.server_key,
-                        );
-                        let Some(sealed) = self.seal(&proof) else {
-                            return self
-                                .refuse("sealing the server's proof failed", STATUS_LOGON_FAILURE);
-                        };
-                        self.state = State::Credentials;
-                        self.reply(TsRequest {
-                            version: self.version,
-                            pub_key_auth: Some(sealed),
-                            ..TsRequest::default()
-                        })
                     }
-                    (_, SEC_I_CONTINUE_NEEDED | SEC_E_OK) => {
-                        self.refuse("NTLM out of sequence", STATUS_LOGON_FAILURE)
+                    r => {
+                        let why = self.why(r, &token);
+                        self.refuse(why, STATUS_LOGON_FAILURE)
                     }
-                    _ => self
-                        .refuse("NTLM refused the logon (user or password)", STATUS_LOGON_FAILURE),
                 }
+            }
+            State::PubKey => {
+                let Some(proof) = req.pub_key_auth else {
+                    return self.refuse("no pubKeyAuth where it was due", STATUS_LOGON_FAILURE);
+                };
+                self.public_key(&proof, None)
             }
             State::Credentials => {
                 let Some(sealed) = req.auth_info else {

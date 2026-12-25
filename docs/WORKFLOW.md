@@ -6163,12 +6163,21 @@ target/release/rdp_client desktop 3389          # xtask's client (IronRDP)
 xfreerdp3 /v:127.0.0.1:3389 /u:galatest /cert:ignore   # FreeRDP, a window
 ```
 
-- **mstsc and the Windows App** send SPNEGO-wrapped NTLM, which
-  secur32 does not answer yet (ROADMAP RS): the serial log says
-  `rdp: connection N refused: NLA: the client's token is SPNEGO, which
-  secur32's Negotiate does not answer yet`.
-  Until then use FreeRDP, Remmina (FreeRDP inside) or IronRDP's client.
-  They will ask once to accept the self-signed certificate (CN GALA).
+- **mstsc and the Windows App** send NTLM inside SPNEGO (Negotiate),
+  which secur32 answers; IronRDP's Negotiate client proves it in
+  `rdp_server`, but a real mstsc has not been seen against gala yet, and
+  it is the reference check (ROADMAP RS). On a Windows machine, through
+  an SSH tunnel to the host serving gala (`ssh -L
+  3390:127.0.0.1:3389 you@host`), run `mstsc /v:127.0.0.1:3390`, log on
+  as `galatest` / `Gala-Test-1` (domain blank or `GALA`) and accept the
+  certificate (CN GALA). The serial log's `rdp: connection N: CredSSP
+  with Negotiate (SPNEGO): NegTokenInit: mechTypes ...` line says what
+  mstsc offered (NEGOEX or Kerberos first is expected: NTLM is chosen,
+  and the ledger records `secur32.dll!Negotiate(<mechanism>)`), then
+  `NLA ok: ... (CredSSP version V, Negotiate (SPNEGO), NTLM chosen)`; a
+  refusal names what the failing token carried. FreeRDP, Remmina and
+  IronRDP's client connect too. They will ask once to accept the
+  self-signed certificate (CN GALA).
 - **From another machine or country**: do not open 3389 to the
   internet. Remote Desktop's port is scanned and guessed at constantly;
   Microsoft's own advice is a VPN or a gateway in front of it. Here the

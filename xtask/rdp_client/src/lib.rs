@@ -1,6 +1,7 @@
 //! xtask's RDP client (ROADMAP RS step B3b): IronRDP's client connecting
 //! to gala's RDP server through a forwarded port, with network level
-//! authentication (CredSSP with NTLM, IronRDP's sspi), over rustls with
+//! authentication (CredSSP with NTLM's own tokens, or with Negotiate:
+//! NTLM inside SPNEGO as mstsc sends it; IronRDP's sspi), over rustls with
 //! the RustCrypto provider. It keeps the desktop it receives, so a check
 //! can look at pixels, and sends the mouse and keys as fast-path input.
 //! rdpsrv's host tests use it too (`Options::insecure_test`).
@@ -10,6 +11,8 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ironrdp_connector::credssp::{CredsspAuth, CredsspSequence};
+use ironrdp_connector::sspi::generator::GeneratorState;
 use ironrdp_connector::{
     ClientConnector, ClientConnectorState, Credentials, DesktopSize, ServerName,
 };
@@ -35,6 +38,9 @@ pub struct Options {
     /// Offer network level authentication (CredSSP); off asks for TLS
     /// alone, which gala's server refuses.
     pub credssp: bool,
+    /// CredSSP with Negotiate (SPNEGO around NTLM: mstsc's and the
+    /// Windows App's tokens) rather than NTLM's own tokens (FreeRDP's).
+    pub spnego: bool,
     /// rdpsrv's host tests: the server selected TLS, but neither side
     /// runs it (the protocol after the security exchange is what they
     /// test).
@@ -197,15 +203,6 @@ fn tls_upgrade(tcp: TcpStream) -> Result<(Stream, Vec<u8>)> {
     Ok((Stream::Tls(Box::new(tls)), key))
 }
 
-/// NTLM needs no network (no Kerberos KDC is asked).
-struct NoNetwork;
-
-impl sspi::network_client::NetworkClient for NoNetwork {
-    fn send(&self, _request: &sspi::generator::NetworkRequest) -> sspi::Result<Vec<u8>> {
-        Err(sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, "no network client"))
-    }
-}
-
 #[expect(deprecated, reason = "a `Config` literal must name every field, the deprecated one too")]
 fn config(o: &Options) -> ironrdp_connector::Config {
     ironrdp_connector::Config {
@@ -261,6 +258,77 @@ fn config(o: &Options) -> ironrdp_connector::Config {
     }
 }
 
+/// The connection after the security upgrade: CredSSP with `auth`, then
+/// the rest of the sequence. ironrdp_blocking's connect_finalize, but
+/// with the package chosen here: connect_finalize runs Negotiate only
+/// with a Kerberos configuration (Kerberos from the start, a KDC asked),
+/// while `CredsspAuth::Negotiate(None)` starts SPNEGO with NTLM, which
+/// is what a client without a domain (mstsc on a workgroup machine)
+/// sends.
+fn finalize<S: Read + Write>(
+    mut connector: ClientConnector,
+    framed: &mut ironrdp_blocking::Framed<S>,
+    key: Vec<u8>,
+    auth: CredsspAuth,
+) -> ironrdp_connector::ConnectorResult<ironrdp_connector::ConnectionOutcome> {
+    let mut buf = ironrdp_core::WriteBuf::new();
+    if connector.should_perform_credssp() {
+        let (mut sequence, mut request) =
+            CredsspSequence::init_for_connector(&connector, ServerName::new("gala"), key, auth)?;
+        loop {
+            let state = {
+                let mut generator = sequence.process_ts_request(request);
+                match generator.start() {
+                    GeneratorState::Completed(state) => state.map_err(|e| {
+                        ironrdp_connector::ConnectorError::new(
+                            "CredSSP",
+                            ironrdp_connector::ConnectorErrorKind::Credssp(e),
+                        )
+                    })?,
+                    // NTLM asks no network (no KDC).
+                    GeneratorState::Suspended(_) => {
+                        return Err(ironrdp_connector::general_err!(
+                            "CredSSP asked for a network request"
+                        ));
+                    }
+                }
+            };
+            buf.clear();
+            let written = sequence.handle_process_result(state, &mut buf)?;
+            if let Some(n) = written.size() {
+                framed
+                    .write_all(&buf[..n])
+                    .map_err(|e| ironrdp_connector::custom_err!("write all", e))?;
+            }
+            let Some(hint) = sequence.next_pdu_hint() else { break };
+            let pdu = framed
+                .read_by_hint(hint)
+                .map_err(|e| ironrdp_connector::custom_err!("read frame by hint", e))?;
+            match sequence.decode_server_message(&pdu)? {
+                Some(next) => request = next,
+                None => break,
+            }
+        }
+        connector.complete_credssp(sequence)?;
+    }
+    loop {
+        if connector.should_perform_multitransport() {
+            buf.clear();
+            let written = connector.skip_multitransport(&mut buf)?;
+            if written.size().is_some() {
+                framed
+                    .write_all(buf.filled())
+                    .map_err(|e| ironrdp_connector::custom_err!("write all", e))?;
+            }
+            continue;
+        }
+        ironrdp_blocking::single_sequence_step(framed, &mut connector, &mut buf)?;
+        if let Some(outcome) = connector.state.take_outcome() {
+            return Ok(outcome);
+        }
+    }
+}
+
 /// A connected client and the desktop it has received.
 pub struct Client {
     framed: ironrdp_blocking::Framed<Stream>,
@@ -289,19 +357,12 @@ impl Client {
         }
         let (stream, key) =
             if o.insecure_test { (Stream::Plain(tcp), Vec::new()) } else { tls_upgrade(tcp)? };
-        let upgraded = ironrdp_blocking::mark_as_upgraded(should, &mut connector);
+        let _upgraded = ironrdp_blocking::mark_as_upgraded(should, &mut connector);
         let mut framed = ironrdp_blocking::Framed::new(stream);
-        let result = ironrdp_blocking::connect_finalize(
-            upgraded,
-            connector,
-            &mut framed,
-            &mut NoNetwork,
-            ServerName::new("gala"),
-            key,
-            None,
-        )
-        .and_then(ironrdp_connector::ConnectionOutcome::into_connected)
-        .map_err(|e| format!("logon: {e:?}"))?;
+        let auth = if o.spnego { CredsspAuth::Negotiate(None) } else { CredsspAuth::Ntlm };
+        let result = finalize(connector, &mut framed, key, auth)
+            .and_then(ironrdp_connector::ConnectionOutcome::into_connected)
+            .map_err(|e| format!("logon: {e:?}"))?;
         let image = DecodedImage::new(
             ironrdp_graphics::image_processing::PixelFormat::RgbA32,
             result.desktop_size.width,

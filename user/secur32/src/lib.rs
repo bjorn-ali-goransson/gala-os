@@ -1,6 +1,6 @@
 //! gala's secur32.dll: SSPI (`sspi`: the Unicode functions and the
 //! dispatch table) with one security package of its own, NTLM (`ntlm`),
-//! and Schannel (TLS) in schannel.dll (`schannel`: loaded on first use,
+//! Negotiate's SPNEGO around it (`spnego`), and Schannel (TLS) in schannel.dll (`schannel`: loaded on first use,
 //! its credentials and contexts forwarded there). The ANSI functions
 //! serve Schannel; for other packages they find none (recorded).
 
@@ -14,6 +14,7 @@ use gala_heap as _;
 mod lsa;
 mod ntlm;
 mod schannel;
+mod spnego;
 mod sspi;
 mod unimplemented;
 

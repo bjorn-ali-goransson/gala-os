@@ -5,9 +5,9 @@
 //! process heap and a tag; buffers SSPI hands out (package information,
 //! names, tokens with ISC_REQ_ALLOCATE_MEMORY) are process-heap blocks
 //! FreeContextBuffer frees. Kerberos is there as on a machine in a
-//! workgroup (no domain controller); Negotiate authenticates with NTLM,
-//! exchanging NTLM's own tokens (Windows' Negotiate accepts those too;
-//! SPNEGO-wrapped ones are not understood yet); Schannel (TLS, under
+//! workgroup (no domain controller); Negotiate authenticates with NTLM
+//! inside SPNEGO (`super::spnego`; a server takes NTLM's own tokens too,
+//! as Windows' Negotiate does); Schannel (TLS, under
 //! UNISP_NAME and SCHANNEL_NAME) is schannel.dll's (`super::schannel`):
 //! its handles are forwarded there. Other packages (Digest, CredSSP) do
 //! not exist: looking one up records its name.
@@ -19,6 +19,7 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use super::ntlm::{self, Context, Credentials, Failure, Name, Stage};
+use super::spnego;
 use super::{SEC_E_INVALID_HANDLE, missing};
 
 const SEC_E_OK: u32 = 0;
@@ -183,8 +184,7 @@ fn wide<'a>(p: *const u16) -> &'a [u16] {
 pub enum Package {
     Ntlm,
     Kerberos,
-    /// NTLM underneath; tokens are NTLM's own (SPNEGO-wrapped tokens are
-    /// not understood yet: recorded).
+    /// NTLM underneath, in SPNEGO tokens (a server takes NTLM's own too).
     Negotiate,
     /// Schannel (TLS), in schannel.dll: UNISP_NAME.
     Schannel,
@@ -523,6 +523,7 @@ fn failure(f: Failure) -> u32 {
         Failure::InvalidToken => SEC_E_INVALID_TOKEN,
         Failure::LogonDenied => SEC_E_LOGON_DENIED,
         Failure::BufferTooSmall => SEC_E_BUFFER_TOO_SMALL,
+        Failure::MessageAltered => SEC_E_MESSAGE_ALTERED,
     }
 }
 
@@ -539,8 +540,25 @@ fn granted(asked: u32, attributes: *mut u32, server: bool) {
     }
 }
 
+/// A context handle's state: NTLM's context (none yet while a Negotiate
+/// server waits for the client to start NTLM), and SPNEGO's around it
+/// for a Negotiate context that exchanges SPNEGO tokens.
+pub struct SecContext {
+    ntlm: Option<Context>,
+    spnego: Option<spnego::Negotiation>,
+}
+
+/// The NTLM context behind a context handle, for messages.
+fn established<'a>(context: *mut SecHandle) -> Result<&'a mut Context, u32> {
+    let sc = state::<SecContext>(context, CONTEXT_TAG).ok_or(SEC_E_INVALID_HANDLE)?;
+    sc.ntlm.as_mut().ok_or(SEC_E_OUT_OF_SEQUENCE)
+}
+
+/// The largest token built (NTLM's, wrapped in SPNEGO).
+const TOKEN: usize = ntlm::MAX_MESSAGE + 128;
+
 /// Stores a new context and gives its handle.
-fn new_context(context: Context, out: *mut SecHandle) -> Result<(), u32> {
+fn new_context(context: SecContext, out: *mut SecHandle) -> Result<(), u32> {
     let p = boxed(context);
     if p.is_null() {
         return Err(SEC_E_INSUFFICIENT_MEMORY);
@@ -604,14 +622,14 @@ pub extern "system" fn InitializeSecurityContextW(
             expiry
         );
     }
-    let mut token = [0u8; ntlm::MAX_MESSAGE];
+    let mut token = [0u8; TOKEN];
     let allocate_memory = flags & ALLOCATE_MEMORY != 0;
     if !expiry.is_null() {
         // SAFETY: the caller's output.
         unsafe { expiry.write(i64::MAX) };
     }
     granted(flags, attributes, false);
-    match state::<Context>(context, CONTEXT_TAG) {
+    match state::<SecContext>(context, CONTEXT_TAG) {
         None => {
             let Some(credential) = state::<Credential>(credential, CREDENTIAL_TAG) else {
                 return SEC_E_INVALID_HANDLE;
@@ -622,7 +640,14 @@ pub extern "system" fn InitializeSecurityContextW(
                 // a domain gives; a domain member without a KDC may differ).
                 return SEC_E_NO_CREDENTIALS;
             }
-            let (ctx, n) = match Context::negotiate(credential.ntlm, &mut token) {
+            let made = if credential.package == Package::Negotiate {
+                spnego::initialize(credential.ntlm, &mut token)
+                    .map(|(neg, ctx, n)| (SecContext { ntlm: Some(ctx), spnego: Some(neg) }, n))
+            } else {
+                Context::negotiate(credential.ntlm, &mut token)
+                    .map(|(ctx, n)| (SecContext { ntlm: Some(ctx), spnego: None }, n))
+            };
+            let (ctx, n) = match made {
                 Ok(r) => r,
                 Err(f) => return failure(f),
             };
@@ -634,27 +659,50 @@ pub extern "system" fn InitializeSecurityContextW(
                 Err(e) => e,
             }
         }
-        Some(ctx) => {
-            if ctx.server || ctx.stage != Stage::Started {
+        Some(sc) => {
+            let Some(input) = input_token(input) else { return SEC_E_INVALID_TOKEN };
+            let Some(ctx) = sc.ntlm.as_mut() else { return SEC_E_OUT_OF_SEQUENCE };
+            if ctx.server {
                 return SEC_E_OUT_OF_SEQUENCE;
             }
-            let Some(challenge) = input_token(input) else { return SEC_E_INVALID_TOKEN };
-            let n = match ctx.authenticate(challenge, &mut token) {
-                Ok(n) => n,
+            let step = match sc.spnego.as_mut() {
+                Some(neg) => spnego::initialize_next(neg, ctx, input, &mut token),
+                None if ctx.stage == Stage::Started => {
+                    ctx.authenticate(input, &mut token).map(|n| (n, true))
+                }
+                None => return SEC_E_OUT_OF_SEQUENCE,
+            };
+            let (n, complete) = match step {
+                Ok(r) => r,
                 Err(f) => return failure(f),
             };
-            if let Err(e) = output_token(output, &token[..n], allocate_memory) {
+            if n == 0 {
+                no_output(output);
+            } else if let Err(e) = output_token(output, &token[..n], allocate_memory) {
                 return e;
             }
-            if !new_context_handle.is_null() && new_context_handle != context {
-                // SAFETY: the caller's handles; the same context.
-                unsafe {
-                    new_context_handle
-                        .write(SecHandle { lower: (*context).lower, upper: CONTEXT_TAG })
-                };
-            }
-            SEC_E_OK
+            same_context(context, new_context_handle);
+            if complete { SEC_E_OK } else { SEC_I_CONTINUE_NEEDED }
         }
+    }
+}
+
+/// No token to send back (an empty token buffer).
+fn no_output(output: *mut SecBufferDesc) {
+    if let Some(b) =
+        buffers(output).iter_mut().find(|b| b.kind & !SECBUFFER_ATTRMASK == SECBUFFER_TOKEN)
+    {
+        b.size = 0;
+    }
+}
+
+/// A later call's new-context handle is the same context.
+fn same_context(context: *mut SecHandle, new_context_handle: *mut SecHandle) {
+    if !new_context_handle.is_null() && new_context_handle != context {
+        // SAFETY: the caller's handles; the same context.
+        unsafe {
+            new_context_handle.write(SecHandle { lower: (*context).lower, upper: CONTEXT_TAG })
+        };
     }
 }
 
@@ -705,25 +753,31 @@ pub extern "system" fn AcceptSecurityContext(
         unsafe { expiry.write(i64::MAX) };
     }
     granted(flags, attributes, true);
-    match state::<Context>(context, CONTEXT_TAG) {
+    let allocate_memory = flags & ALLOCATE_MEMORY != 0;
+    let mut token = [0u8; TOKEN];
+    match state::<SecContext>(context, CONTEXT_TAG) {
         None => {
-            if token_in.first() == Some(&0x60) {
-                // An SPNEGO NegTokenInit (Negotiate's wrapping, RFC 4178).
-                let _ = missing(b"secur32.dll!AcceptSecurityContext(SPNEGO)");
-                return SEC_E_INVALID_TOKEN;
-            }
-            match state::<Credential>(credential, CREDENTIAL_TAG) {
+            let package = match state::<Credential>(credential, CREDENTIAL_TAG) {
                 None => return SEC_E_INVALID_HANDLE,
                 // No key to check a ticket with.
                 Some(c) if c.package == Package::Kerberos => return SEC_E_INVALID_TOKEN,
-                Some(_) => {}
-            }
-            let mut token = [0u8; ntlm::MAX_MESSAGE];
-            let (ctx, n) = match Context::challenge(token_in, &mut token) {
+                Some(c) => c.package,
+            };
+            // Negotiate takes SPNEGO (an InitialContextToken, 0x60) and
+            // NTLM's own NEGOTIATE (as Windows' Negotiate does); NTLM
+            // takes its own only.
+            let made = if package == Package::Negotiate && token_in.first() == Some(&0x60) {
+                spnego::accept_init(token_in, &mut token)
+                    .map(|(neg, ctx, n)| (SecContext { ntlm: ctx, spnego: Some(neg) }, n))
+            } else {
+                Context::challenge(token_in, &mut token)
+                    .map(|(ctx, n)| (SecContext { ntlm: Some(ctx), spnego: None }, n))
+            };
+            let (ctx, n) = match made {
                 Ok(r) => r,
                 Err(f) => return failure(f),
             };
-            if let Err(e) = output_token(output, &token[..n], flags & ALLOCATE_MEMORY != 0) {
+            if let Err(e) = output_token(output, &token[..n], allocate_memory) {
                 return e;
             }
             match new_context(ctx, new_context_handle) {
@@ -731,27 +785,30 @@ pub extern "system" fn AcceptSecurityContext(
                 Err(e) => e,
             }
         }
-        Some(ctx) => {
-            if !ctx.server || ctx.stage != Stage::Started {
-                return SEC_E_OUT_OF_SEQUENCE;
+        Some(sc) => {
+            let step = match sc.spnego.as_mut() {
+                Some(neg) if neg.server => {
+                    spnego::accept_next(neg, &mut sc.ntlm, token_in, &mut token)
+                }
+                Some(_) => return SEC_E_OUT_OF_SEQUENCE,
+                None => match sc.ntlm.as_mut() {
+                    Some(ctx) if ctx.server && ctx.stage == Stage::Started => {
+                        ctx.accept(token_in).map(|()| (0, true))
+                    }
+                    _ => return SEC_E_OUT_OF_SEQUENCE,
+                },
+            };
+            let (n, complete) = match step {
+                Ok(r) => r,
+                Err(f) => return failure(f),
+            };
+            if n == 0 {
+                no_output(output);
+            } else if let Err(e) = output_token(output, &token[..n], allocate_memory) {
+                return e;
             }
-            if let Err(f) = ctx.accept(token_in) {
-                return failure(f);
-            }
-            // No token to send back.
-            if let Some(b) =
-                buffers(output).iter_mut().find(|b| b.kind & !SECBUFFER_ATTRMASK == SECBUFFER_TOKEN)
-            {
-                b.size = 0;
-            }
-            if !new_context_handle.is_null() && new_context_handle != context {
-                // SAFETY: the caller's handles; the same context.
-                unsafe {
-                    new_context_handle
-                        .write(SecHandle { lower: (*context).lower, upper: CONTEXT_TAG })
-                };
-            }
-            SEC_E_OK
+            same_context(context, new_context_handle);
+            if complete { SEC_E_OK } else { SEC_I_CONTINUE_NEEDED }
         }
     }
 }
@@ -763,8 +820,8 @@ pub extern "system" fn DeleteSecurityContext(context: *mut SecHandle) -> u32 {
         type F = extern "system" fn(*mut SecHandle) -> u32;
         return crate::forward!(b"DeleteSecurityContext\0", F, context);
     }
-    let Some(c) = state::<Context>(context, CONTEXT_TAG) else { return SEC_E_INVALID_HANDLE };
-    free((c as *mut Context).cast());
+    let Some(c) = state::<SecContext>(context, CONTEXT_TAG) else { return SEC_E_INVALID_HANDLE };
+    free((c as *mut SecContext).cast());
     // SAFETY: the caller's handle, now cleared.
     unsafe { context.write(SecHandle { lower: 0, upper: 0 }) };
     SEC_E_OK
@@ -779,7 +836,11 @@ pub extern "system" fn CompleteAuthToken(
     if super::schannel::context(context) {
         return SEC_E_OK;
     }
-    if state::<Context>(context, CONTEXT_TAG).is_some() { SEC_E_OK } else { SEC_E_INVALID_HANDLE }
+    if state::<SecContext>(context, CONTEXT_TAG).is_some() {
+        SEC_E_OK
+    } else {
+        SEC_E_INVALID_HANDLE
+    }
 }
 
 /// QueryContextAttributesW: SECPKG_ATTR_SIZES (0) and SECPKG_ATTR_NAMES
@@ -795,10 +856,12 @@ pub extern "system" fn QueryContextAttributesW(
         type F = extern "system" fn(*mut SecHandle, u32, *mut u8) -> u32;
         return crate::forward!(b"QueryContextAttributesW\0", F, context, attribute, buffer);
     }
-    let Some(ctx) = state::<Context>(context, CONTEXT_TAG) else { return SEC_E_INVALID_HANDLE };
+    let Some(sc) = state::<SecContext>(context, CONTEXT_TAG) else { return SEC_E_INVALID_HANDLE };
     if buffer.is_null() {
         return SEC_E_INVALID_TOKEN;
     }
+    let complete = sc.ntlm.as_ref().is_some_and(|c| c.stage == Stage::Established)
+        && sc.spnego.as_ref().is_none_or(|n| n.phase == spnego::Phase::Done);
     match attribute {
         0 => {
             let sizes = [ntlm::MAX_TOKEN, 16, 0, 16];
@@ -807,6 +870,7 @@ pub extern "system" fn QueryContextAttributesW(
             SEC_E_OK
         }
         1 => {
+            let Some(ctx) = sc.ntlm.as_ref() else { return SEC_E_OUT_OF_SEQUENCE };
             let (domain, user) = (ctx.peer.domain, ctx.peer.user);
             let n = domain.len + 1 + user.len;
             let p = allocate(2 * (n + 1)).cast::<u16>();
@@ -839,8 +903,9 @@ pub extern "system" fn QueryContextAttributesW(
             unsafe {
                 buffer.cast::<*mut SecPkgInfo>().write_unaligned(p);
                 if attribute == 12 {
-                    // SECPKG_NEGOTIATION_COMPLETE.
-                    buffer.add(8).cast::<u32>().write_unaligned(0);
+                    // SECPKG_NEGOTIATION_COMPLETE, or _IN_PROGRESS (2).
+                    let state = if complete { 0 } else { 2 };
+                    buffer.add(size_of::<usize>()).cast::<u32>().write_unaligned(state);
                 }
             }
             SEC_E_OK
@@ -917,7 +982,10 @@ pub extern "system" fn MakeSignature(
     desc: *mut SecBufferDesc,
     _seq: u32,
 ) -> u32 {
-    let Some(ctx) = state::<Context>(context, CONTEXT_TAG) else { return SEC_E_INVALID_HANDLE };
+    let ctx = match established(context) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let (data, token) = message(desc, true);
     let Some(token) = token.filter(|t| t.len() >= 16) else { return SEC_E_BUFFER_TOO_SMALL };
     let views = data.views();
@@ -935,7 +1003,10 @@ pub extern "system" fn VerifySignature(
     _seq: u32,
     qop: *mut u32,
 ) -> u32 {
-    let Some(ctx) = state::<Context>(context, CONTEXT_TAG) else { return SEC_E_INVALID_HANDLE };
+    let ctx = match established(context) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let (data, token) = message(desc, true);
     let Some(token) = token.filter(|t| t.len() >= 16) else { return SEC_E_INVALID_TOKEN };
     let views = data.views();
@@ -963,7 +1034,10 @@ pub extern "system" fn EncryptMessage(
         type F = extern "system" fn(*mut SecHandle, u32, *mut SecBufferDesc, u32) -> u32;
         return crate::forward!(b"EncryptMessage\0", F, context, qop, desc, seq);
     }
-    let Some(ctx) = state::<Context>(context, CONTEXT_TAG) else { return SEC_E_INVALID_HANDLE };
+    let ctx = match established(context) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let (mut data, token) = message(desc, false);
     let Some(token) = token.filter(|t| t.len() >= 16) else { return SEC_E_BUFFER_TOO_SMALL };
     let Some(signature) = ctx.seal(data.as_mut()) else { return SEC_E_OUT_OF_SEQUENCE };
@@ -984,7 +1058,10 @@ pub extern "system" fn DecryptMessage(
         type F = extern "system" fn(*mut SecHandle, *mut SecBufferDesc, u32, *mut u32) -> u32;
         return crate::forward!(b"DecryptMessage\0", F, context, desc, seq, qop);
     }
-    let Some(ctx) = state::<Context>(context, CONTEXT_TAG) else { return SEC_E_INVALID_HANDLE };
+    let ctx = match established(context) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let (mut data, token) = message(desc, false);
     let Some(token) = token.filter(|t| t.len() >= 16) else { return SEC_E_INVALID_TOKEN };
     if !qop.is_null() {

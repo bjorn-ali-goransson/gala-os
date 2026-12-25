@@ -55,7 +55,9 @@ another's data (ARCHITECTURE "A disk-backed C:").
 - **The RDP server (rdpsrv.exe)**: network level authentication before
   anything is shown, as Windows' default: CredSSP over TLS, its public
   key proofs binding the NTLM exchange to the TLS connection (a proxy
-  between the two fails them), the delegated credentials' user the one
+  between the two fails them); inside SPNEGO (mstsc's Negotiate) the
+  mechListMICs protect the mechanism list from a downgrade, required
+  when NTLM was not the client's first choice; the delegated credentials' user the one
   NTLM authenticated, a blank password refused (Windows'
   LimitBlankPasswordUse: the boot user `gala` cannot log on over RDP),
   then LogonUserW for the session's token and a session of its own
@@ -281,7 +283,7 @@ With `persist` the registry log keeps them across reboots.
   accounts the caller's SeTcbPrivilege, and make a logon session and a
   primary token through the kernel, with the groups Windows gives that
   logon type.
-- NTLM's server side (secur32) asks the kernel to check a client's
+- NTLM's server side (secur32; inside SPNEGO for Negotiate) asks the kernel to check a client's
   NTLMv2 response (GalaLogonNetwork): the kernel computes the proof from
   the account's NT hash and gives back only the session key and a
   NETWORK logon's token, so the hashes never reach a program.

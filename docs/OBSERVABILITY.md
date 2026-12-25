@@ -266,8 +266,12 @@ Lines that tools and agents rely on:
   does not (`fDenyTSConnections is 1`, a bind failure with its WSA
   error); per connection `rdp: connection N from <peer>: X.224
   request, cookie <user>, protocols SSL|HYBRID|HYBRID_EX`, `selected
-  HYBRID_EX`, `TLS 1.3 up (+ms)`, `NLA ok: <identity> (CredSSP version
-  V, NTLM)`, the client's name, build, size, depth, keyboard layout and
+  HYBRID_EX`, `TLS 1.3 up (+ms)`, the package the client's first
+  negoToken chose and what it offered (`CredSSP with NTLM (its own
+  tokens): NTLM NEGOTIATE`, `CredSSP with Negotiate (SPNEGO):
+  NegTokenInit: mechTypes MS-KRB5, KRB5, NEGOEX, NTLM; mechToken N
+  bytes`), `NLA ok: <identity> (CredSSP version V, NTLM | Negotiate
+  (SPNEGO), NTLM chosen)`, the client's name, build, size, depth, keyboard layout and
   static channels, `capabilities: ...`, `session S made for <user>:
   <program> started` or `reconnected to <user>'s session S`, `session S
   shown by a remote presenter at WxH (+ms)`, `first frame sent: (x, y)
@@ -282,9 +286,16 @@ Lines that tools and agents rely on:
   `refused: the client offers SSL without network level authentication;
   answered HYBRID_REQUIRED_BY_SERVER`, `refused: no negotiation request
   (Standard RDP Security only); dropped`, `refused: NLA: <why> (0x<status>);
-  nothing was shown` (a wrong password: NTLM's 0xc000006d; a blank
-  password, a delegated user other than NTLM's, a public key proof that
-  does not match, SPNEGO), `refused: this machine shows no desktops`.
+  nothing was shown` (a wrong password: `[Negotiate (SPNEGO): ]NTLM
+  refused the logon (user or password)`; a mechListMIC that does not
+  match or a token not taken, with what the token carried, such as
+  `NegTokenResp: responseToken NTLM AUTHENTICATE, no mechListMIC`; a
+  blank password, a delegated user other than NTLM's, a public key proof
+  that does not match), `refused: this machine shows no desktops`.
+  secur32's Negotiate records in the ledger what it does not have: a
+  client's first choice it passed over for NTLM
+  (`secur32.dll!Negotiate(MS-KRB5)`, `(NEGOEX)`), a mechanism list
+  without NTLM.
   Keys are counted, never logged; passwords never.
 - Kiosk mode (`kernel/src/nt/kiosk.rs`, ARCHITECTURE "Kiosk mode"):
   `kiosk: kiosk mode at boot: <program> <args> (watchdog N s)`, `kiosk:
