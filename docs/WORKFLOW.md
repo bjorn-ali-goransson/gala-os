@@ -355,7 +355,7 @@ alone prints the usage.
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
 | `replay-test` | record programs' inputs in gala-um and replay them, live and simulated |
-| `lx-expect [--record] [--no-build] [--runs N]` | the Linux test programs on this host against their transcripts |
+| `lx-expect [--record] [--no-build] [--runs N] [<test>...]` | the Linux test programs (or the ones named) on this host against their transcripts |
 | `alloc-audit [kernel ELF] [--all]` | infallible allocations in the kernel's machine code |
 | `stub-audit` | the 32-bit ntdll's stubs agree with every DLL's declaration of them and with wow64.dll's table (argument sizes, words) |
 | `symbolize <log> [--release]` | resolve kernel backtraces in a serial log |
@@ -1561,6 +1561,18 @@ use from `target/prebuilt/debs/`, which `cargo xtask fetch-debs` fills);
 `cargo xtask lx-expect` runs the same program on the host against the
 same files ("Linux test programs" below). There is no RADV build of
 gala's yet: the binaries are Ubuntu's.
+
+llama.cpp's Vulkan backend generating tokens needs no device either:
+`lx_llama_vulkan` (`cargo xtask boot-test 'lx_llama_vulkan$'`, about
+9 minutes under TCG, most of it lavapipe compiling ggml's pipelines
+before the first token; with KVM about its native 20 s) runs
+`user/lx/llama_test` on Ubuntu's llama.cpp and Mesa's lavapipe
+(LINUX_ROOTS "llama" on top of "radv") with the model PREBUILT
+"stories260k" (fetched from huggingface.co, whose download redirects
+to its CDN, `us.aws.cdn.hf.co`); `cargo xtask lx-expect llama_test`
+runs it on the host (about 20 s). Its tokens per second are the
+`xtask: lx_llama_vulkan: measured: ...` line (`lx-expect: llama_test:
+measured: ...` on the host).
 
 Software 3D (GPU G2) needs no device: its scenarios run Mesa (PREBUILT
 `mesa`) on the CPU and check a headless desktop's frame
@@ -4588,17 +4600,32 @@ source).
   before its parent's wait4 returns, so whatever the parent does next
   (sealing a memfd against writing: EBUSY while a writable mapping is
   left) must not see the child's mappings (`lx::process_ended`).
-- **A test against a Linux root** (`radv_test`, lx_expect.rs
-  `ROOTED_TESTS`): a program whose libraries are a root's pinned Ubuntu
-  packages rather than the host's runs in `lx-expect` with the root
-  assembled first (`target/prebuilt/<root>/`, fetched like a boot's)
-  and an environment pointing at it (`LD_LIBRARY_PATH`, and for RADV
-  `LD_PRELOAD` of Mesa's drm-shim, `VK_DRIVER_FILES` and no implicit
-  layers), so the transcript is those packages' whatever the host has
-  installed. It needs glibc 2.43 (Ubuntu 26.04; on an older host run
-  `lx-expect` in a 26.04 container). `radv_test`'s build clones
-  Vulkan-Headers at the pinned commit (`VULKAN_HEADERS=<checkout>`
-  uses one already there). Reading its failure: each step prints a
+- **A test against a Linux root** (`radv_test`, `llama_test`,
+  lx_expect.rs `ROOTED_TESTS`): a program whose libraries are roots'
+  pinned Ubuntu packages rather than the host's runs in `lx-expect`
+  with the roots assembled and its other prebuilt files fetched first
+  (`target/prebuilt/<root>/`, fetched like a boot's) and an environment
+  pointing at them (`LD_LIBRARY_PATH`, `VK_DRIVER_FILES` and no
+  implicit layers, and for RADV `LD_PRELOAD` of Mesa's drm-shim), so
+  the transcript is those packages' whatever the host has installed.
+  It needs glibc 2.43 (Ubuntu 26.04; on an older host run `lx-expect`
+  in a 26.04 container, with a `CARGO_TARGET_DIR` of the container's
+  own: an xtask linked there needs glibc 2.43 and no longer starts on
+  the host). `lx-expect <test>...` runs only the tests named.
+  `radv_test`'s build clones Vulkan-Headers at the pinned commit
+  (`VULKAN_HEADERS=<checkout>` uses one already there); `llama_test`'s
+  fetches Ubuntu's libllama-dev and libggml-dev and checks their
+  SHA-256 (`LLAMA_HEADERS=<dir>` names a directory with their
+  `usr/include`). A transcript line that begins with `measured: ` (a
+  time, a rate) is printed and left out of the comparison, on the host
+  and in the scenario alike; expected.txt holds none. ggml's Vulkan
+  backend does not list a CPU device such as lavapipe unless
+  `GGML_VK_VISIBLE_DEVICES` names it: without it `llama_test` stops at
+  step 2 with `ggml_vulkan: No devices found.` in its log. libdrm reads
+  `/usr/share/libdrm/amdgpu.ids` at that absolute path, the host's and
+  not the root's: on a host without libdrm-common `radv_test`'s
+  stderr gains `/usr/share/libdrm/amdgpu.ids: No such file or
+  directory` (a bare 26.04 container; `apt install libdrm-common`). Reading its failure: each step prints a
   line, a failed check prints `check N (line L) failed: <call>
   (VkResult R)`; `DRM_SHIM_DEBUG=true` in `lxenv` makes the shim log
   what it fakes, and a `DRM_SHIM: unhandled ... ioctl` line on stderr

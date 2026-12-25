@@ -357,6 +357,7 @@ fn handle(call: &Call<'_>, number: u64) -> Result {
         nr::DUP2 => dup_to(call, a(0), a(1), None),
         nr::DUP3 => dup_to(call, a(0), a(1), Some(a(2))),
         nr::LSEEK => lseek(call, a(0), a(1), a(2)),
+        nr::FADVISE64 => fadvise64(call, a(0), a(2), a(3)),
         nr::READV => readv(call, a(0), a(1), a(2)),
         nr::PREAD64 => file::pread(call, a(0), a(1), a(2), a(3), false),
         nr::PWRITE64 => file::pread(call, a(0), a(1), a(2), a(3), true),
@@ -806,6 +807,25 @@ fn lseek(call: &Call<'_>, fd: u64, offset: u64, whence: u64) -> Result {
         // A device's position means nothing: always 0.
         Object::Device(_) => Ok(0),
     }
+}
+
+/// fadvise64 (posix_fadvise; x86-64's 221, aarch64's 223 with the same
+/// arguments: fd, offset, len, advice): how a file will be read, a hint
+/// that changes no result, so nothing is done with it. Linux's checks, in
+/// its order (`generic_fadvise`): EBADF, ESPIPE for a pipe, EINVAL for a
+/// negative length or an advice it does not know; any offset is taken.
+fn fadvise64(call: &Call<'_>, fd: u64, len: u64, advice: u64) -> Result {
+    /// POSIX_FADV_NORMAL through POSIX_FADV_NOREUSE.
+    const ADVICE_LAST: u64 = 5;
+    let f = call.lx.fd(fd).ok_or(EBADF)?;
+    if matches!(f.object, Object::PipeRead(_) | Object::PipeWrite(_)) {
+        return Err(ESPIPE);
+    }
+    // The advice is an int.
+    if (len as i64) < 0 || u64::from(advice as u32) > ADVICE_LAST {
+        return Err(EINVAL);
+    }
+    Ok(0)
 }
 
 fn pipe2(call: &Call<'_>, fds: u64, flags: u64) -> Result {

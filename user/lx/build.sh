@@ -13,7 +13,12 @@
 # gtk_test GTK 3's libraries (apt install libgtk-3-0t64), and for
 # radv_test git (Khronos' Vulkan-Headers, cloned at a pinned tag and
 # commit into a temporary directory: Apache-2.0 OR MIT, THIRD_PARTY.md;
-# VULKAN_HEADERS=<dir> names a checkout of that commit instead). The build is reproducible
+# VULKAN_HEADERS=<dir> names a checkout of that commit instead), and for
+# llama_test curl and dpkg-deb (the headers of Ubuntu 26.04's libllama-dev
+# and libggml-dev, fetched from Ubuntu's archive and checked against the
+# SHA-256 of the release's signed Packages index below: MIT,
+# THIRD_PARTY.md; LLAMA_HEADERS=<dir> names a directory that holds their
+# usr/include instead). The build is reproducible
 # (stripped, no build id, no file paths), so CI rebuilds and checks the
 # result against the checked-in binaries (`cargo xtask lx-expect`) -- with
 # the plain amd64 toolchain, which is what the check below is about.
@@ -27,7 +32,7 @@ out=$(cd "$out" && pwd)
 cc=${MUSL_GCC:-musl-gcc}
 gcc=${GLIBC_GCC:-gcc}
 # Linked against glibc, dynamically.
-GLIBC_TESTS="dyn_test gtk_test radv_test"
+GLIBC_TESTS="dyn_test gtk_test radv_test llama_test"
 # Linked against GTK 3 as well (the host's Ubuntu 26.04 libgtk-3-0t64, its
 # libraries by soname: no development package needed; the program
 # declares what it calls). The binary depends only on the sonames and
@@ -37,6 +42,13 @@ GTK_LIBS="-l:libgtk-3.so.0 -l:libgdk-3.so.0 -l:libgobject-2.0.so.0 -l:libglib-2.
 # Vulkan's (it dlopen()s the loader), so the headers are all it needs.
 VULKAN_HEADERS_TAG=v1.4.341
 VULKAN_HEADERS_COMMIT=b5c8f996196ba4aa6d8f97e52b5d3b6e70f7e4e2
+# llama_test compiles against llama.cpp's and ggml's headers and links
+# nothing of theirs (it dlopen()s libllama), so the headers are all it
+# needs: those of the versions LINUX_ROOTS "llama" ships.
+LLAMA_DEBS="
+universe/l/llama.cpp/libllama-dev_8681+dfsg-1_amd64.deb 70895f29ba9a5f6f3b1bd209be97ab23cff12d54d1d905c11fbbd7e7f40ebf61
+universe/g/ggml/libggml-dev_0.9.11-1_amd64.deb 68d92c54a94794b4867f992a182aa7f860b4a6196d3ef76c44b380b5b3973581
+"
 flags="-O2 -fno-stack-protector -fno-asynchronous-unwind-tables -fno-ident -Wall -Wextra -Werror -Wno-unused-function -Wl,--build-id=none -s"
 cd "$here"
 # Ubuntu 26.04 publishes two builds of each package under the same version:
@@ -76,10 +88,16 @@ for probe in "$gcc" "$cc"; do
 	plain_amd64_recipe
 	exit 1
 done
-vulkan_headers() {
-	if [ -z "${VULKAN_HEADERS:-}" ]; then
+tmp=
+scratch() {
+	if [ -z "$tmp" ]; then
 		tmp=$(mktemp -d)
 		trap 'rm -rf "$tmp"' EXIT
+	fi
+}
+vulkan_headers() {
+	if [ -z "${VULKAN_HEADERS:-}" ]; then
+		scratch
 		git clone -q --depth 1 --branch "$VULKAN_HEADERS_TAG" \
 			https://github.com/KhronosGroup/Vulkan-Headers "$tmp/headers" 2>/dev/null ||
 			{ echo "user/lx/build.sh: cannot clone Vulkan-Headers $VULKAN_HEADERS_TAG (radv_test)" >&2; exit 1; }
@@ -91,6 +109,25 @@ vulkan_headers() {
 		exit 1
 	fi
 }
+llama_headers() {
+	if [ -n "${LLAMA_HEADERS:-}" ]; then
+		return
+	fi
+	scratch
+	echo "$LLAMA_DEBS" | while read -r pool sha; do
+		[ -n "$pool" ] || continue
+		deb=$tmp/$(basename "$pool")
+		curl -sSfL -o "$deb" "https://archive.ubuntu.com/ubuntu/pool/$pool" ||
+			{ echo "user/lx/build.sh: cannot fetch $pool (llama_test)" >&2; exit 1; }
+		got=$(sha256sum "$deb" | cut -d' ' -f1)
+		if [ "$got" != "$sha" ]; then
+			echo "user/lx/build.sh: $pool has SHA-256 $got, not $sha" >&2
+			exit 1
+		fi
+		dpkg-deb -x "$deb" "$tmp/llama"
+	done
+	LLAMA_HEADERS=$tmp/llama
+}
 for dir in $GLIBC_TESTS; do
 	libs=
 	cflags=
@@ -98,6 +135,12 @@ for dir in $GLIBC_TESTS; do
 	if [ "$dir" = radv_test ]; then
 		vulkan_headers
 		cflags="-I$VULKAN_HEADERS/include"
+	fi
+	if [ "$dir" = llama_test ]; then
+		llama_headers
+		[ -f "$LLAMA_HEADERS/usr/include/llama/llama.h" ] ||
+			{ echo "user/lx/build.sh: no usr/include/llama/llama.h in $LLAMA_HEADERS" >&2; exit 1; }
+		cflags="-I$LLAMA_HEADERS/usr/include/llama -I$LLAMA_HEADERS/usr/include"
 	fi
 	for src in "$dir"/lib*.c; do
 		[ -f "$src" ] || continue

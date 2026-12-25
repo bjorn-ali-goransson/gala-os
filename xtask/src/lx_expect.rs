@@ -30,6 +30,8 @@
 //!   runner leaves descriptors above 100 open), because fork sizes the
 //!   child's table by the parent's highest open descriptor and Linux's
 //!   answers depend on that size (select ignores descriptors beyond it).
+//! - Tests named on the command line (`lx-expect llama_test`) are the
+//!   only ones run (the build is still all of user/lx).
 //! - `--runs N` runs each binary N times (default 1) and fails if the
 //!   transcripts differ between runs: a check that a test is
 //!   deterministic, made before recording (WORKFLOW "Linux test
@@ -83,35 +85,89 @@ const NOT_RECORDED: &[(&str, &str)] = &[
     ),
 ];
 
-/// The programs that run against a Linux root of pinned Ubuntu packages
+/// The programs that run against Linux roots of pinned Ubuntu packages
 /// (LINUX_ROOTS) rather than the host's libraries, with the environment
-/// that points them at it: lx-expect assembles the root and runs the
-/// program with its libraries first in the search path, the same files
-/// the gala scenario ships, so the transcript is those packages' on real
-/// Linux whatever the host has installed. The root's own
-/// `/usr/share/vulkan` holds only RADV's manifest and no layer; the
+/// that points them at them: lx-expect assembles the roots and fetches
+/// the other prebuilt files the program reads, then runs the program with
+/// the roots' libraries first in the search path -- the same files the
+/// gala scenario ships, so the transcript is those packages' on real
+/// Linux whatever the host has installed. The roots' own
+/// `/usr/share/vulkan` holds only Mesa's manifests and no layer; the
 /// host's may hold more, hence VK_DRIVER_FILES and no implicit layers.
-/// The rest is the gala scenario's own `lxenv` (`lx_radv`).
+/// The rest is the gala scenario's own `lxenv` (`lx_radv`,
+/// `lx_llama_vulkan`).
 struct RootedTest {
     test: &'static str,
-    /// The LINUX_ROOTS root, assembled into `target/prebuilt/<root>/`.
-    root: &'static str,
-    /// Added to [`ENV`]; `{root}` is that directory.
+    /// The LINUX_ROOTS roots, each assembled into `target/prebuilt/<root>/`.
+    roots: &'static [&'static str],
+    /// Other prebuilt files it reads (`target/prebuilt/<name>/<file>`).
+    files: &'static [&'static str],
+    /// Added to [`ENV`]; `{prebuilt}` is the `target/prebuilt` directory.
     env: &'static [(&'static str, &'static str)],
+    /// How long it may run, if not [`TIMEOUT`].
+    timeout: Option<Duration>,
 }
 
-const ROOTED_TESTS: &[RootedTest] = &[RootedTest {
-    test: "radv_test",
-    root: "radv",
-    env: &[
-        ("LD_LIBRARY_PATH", "{root}/usr/lib/x86_64-linux-gnu"),
-        ("LD_PRELOAD", "{root}/usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so"),
-        ("VK_DRIVER_FILES", "{root}/usr/share/vulkan/icd.d/radeon_icd.json"),
-        ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
-        ("AMDGPU_GPU_ID", "gfx1201"),
-        ("MESA_SHADER_CACHE_DISABLE", "true"),
-    ],
-}];
+const ROOTED_TESTS: &[RootedTest] = &[
+    RootedTest {
+        test: "radv_test",
+        roots: &["radv"],
+        files: &[],
+        env: &[
+            ("LD_LIBRARY_PATH", "{prebuilt}/radv/usr/lib/x86_64-linux-gnu"),
+            ("LD_PRELOAD", "{prebuilt}/radv/usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so"),
+            ("VK_DRIVER_FILES", "{prebuilt}/radv/usr/share/vulkan/icd.d/radeon_icd.json"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+            ("AMDGPU_GPU_ID", "gfx1201"),
+            ("MESA_SHADER_CACHE_DISABLE", "true"),
+        ],
+        timeout: None,
+    },
+    RootedTest {
+        test: "llama_test",
+        roots: &["radv", "llama"],
+        files: &["target/prebuilt/stories260k/stories260K.gguf"],
+        env: &[
+            (
+                "LD_LIBRARY_PATH",
+                "{prebuilt}/llama/usr/lib/x86_64-linux-gnu/llama:\
+                 {prebuilt}/llama/usr/lib/x86_64-linux-gnu/ggml/backends0:\
+                 {prebuilt}/llama/usr/lib/x86_64-linux-gnu:\
+                 {prebuilt}/radv/usr/lib/x86_64-linux-gnu",
+            ),
+            ("VK_DRIVER_FILES", "{prebuilt}/llama/usr/share/vulkan/icd.d/lvp_icd.json"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+            ("GGML_VK_VISIBLE_DEVICES", "0"),
+            ("LLAMA_MODEL", "{prebuilt}/stories260k/stories260K.gguf"),
+            ("LP_NUM_THREADS", "2"),
+            ("MESA_SHADER_CACHE_DISABLE", "true"),
+        ],
+        // lavapipe compiles ggml's pipelines with LLVM on one thread
+        // before the first token: 15-19 s of the 16-22 s a run took on a
+        // 4-CPU workstation (measured), so TIMEOUT is too short.
+        timeout: Some(Duration::from_secs(120)),
+    },
+];
+
+/// A line of a transcript that begins with this is a measurement (a
+/// time, a rate: llama_test's tokens per second), which differs from run
+/// to run and from machine to machine: lx-expect and the gala scenario
+/// print it and leave it out of the comparison, so expected.txt holds
+/// none ([`measured`]).
+pub const MEASURED_PREFIX: &str = "measured: ";
+
+/// `transcript` without its [`MEASURED_PREFIX`] lines, and those lines.
+pub fn measured(transcript: &str) -> (String, Vec<String>) {
+    let (mut kept, mut taken) = (String::new(), Vec::new());
+    for line in transcript.split_inclusive('\n') {
+        if line.starts_with(MEASURED_PREFIX) {
+            taken.push(line.trim_end().to_string());
+        } else {
+            kept.push_str(line);
+        }
+    }
+    (kept, taken)
+}
 
 /// How long one program may run.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -128,7 +184,17 @@ pub fn lx_expect(args: &[String]) -> Result {
     if !no_build {
         build(&lx)?;
     }
-    let tests = tests(&lx)?;
+    let mut tests = tests(&lx)?;
+    let named = named_tests(args);
+    if !named.is_empty() {
+        if let Some(unknown) = named.iter().find(|n| !tests.contains(n)) {
+            return Err(format!(
+                "no test {unknown:?} in {} (a <name>_test with a main.c)",
+                lx.display()
+            ));
+        }
+        tests.retain(|t| named.contains(t));
+    }
     if tests.is_empty() {
         return Err(format!("no tests in {}", lx.display()));
     }
@@ -223,6 +289,21 @@ fn host_kernel() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|e| format!("unknown ({e})"))
+}
+
+/// The tests named on the command line (`lx-expect radv_test llama_test`):
+/// the arguments that are not options or `--runs`' count. None: all.
+fn named_tests(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--runs" {
+            it.next();
+        } else if !a.starts_with("--") {
+            out.push(a.clone());
+        }
+    }
+    out
 }
 
 /// `--runs N` (or `--runs=N`): how many times each binary runs.
@@ -340,15 +421,22 @@ fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
     if let Some(w) = &compositor {
         command.env("XDG_RUNTIME_DIR", &w.runtime).env("WAYLAND_DISPLAY", WAYLAND_DISPLAY);
     }
-    if let Some(RootedTest { root: linux_root, env, .. }) =
+    let mut limit = TIMEOUT;
+    if let Some(RootedTest { roots, files, env, timeout, .. }) =
         ROOTED_TESTS.iter().find(|r| r.test == name)
     {
-        let tree = format!("target/prebuilt/{linux_root}/usr/");
-        crate::fetch_prebuilt(&tree)
-            .map_err(|e| format!("{name}: assembling the Linux root {linux_root:?}: {e}"))?;
-        let at = root().join("target/prebuilt").join(linux_root);
+        limit = timeout.unwrap_or(TIMEOUT);
+        for linux_root in roots.iter() {
+            let tree = format!("target/prebuilt/{linux_root}/usr/");
+            crate::fetch_prebuilt(&tree)
+                .map_err(|e| format!("{name}: assembling the Linux root {linux_root:?}: {e}"))?;
+        }
+        for file in files.iter() {
+            crate::fetch_prebuilt(file).map_err(|e| format!("{name}: fetching {file}: {e}"))?;
+        }
+        let at = root().join("target/prebuilt");
         for (key, value) in env.iter() {
-            command.env(key, value.replace("{root}", &at.to_string_lossy()));
+            command.env(key, value.replace("{prebuilt}", &at.to_string_lossy()));
         }
     }
     let mut child = command
@@ -363,10 +451,10 @@ fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
         if let Some(status) = child.try_wait().map_err(|e| format!("waiting for {name}: {e}"))? {
             break status;
         }
-        if start.elapsed() > TIMEOUT {
+        if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("{}: still running after {TIMEOUT:?}: killed", copy.display()));
+            return Err(format!("{}: still running after {limit:?}: killed", copy.display()));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -378,7 +466,11 @@ fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
     if let Some(mut err) = child.stderr.take() {
         err.read_to_string(&mut stderr).map_err(|e| format!("{name}'s stderr: {e}"))?;
     }
-    Ok(transcript(&stdout, &stderr, status.code(), status.signal()))
+    let (kept, taken) = measured(&transcript(&stdout, &stderr, status.code(), status.signal()));
+    for line in taken {
+        eprintln!("lx-expect: {name}: {line}");
+    }
+    Ok(kept)
 }
 
 /// weston serving one test, on its headless backend or, with a seat, on
@@ -676,11 +768,17 @@ pub fn check_boot(
     let Some(got) = transcript_from_log(serial) else {
         return Err(format!("{binary}: no `lx: pid N -- exit status` line in the log"));
     };
+    let (got, taken) = measured(&got);
+    for line in &taken {
+        eprintln!("xtask: {scenario}: {line}");
+    }
     if got == want {
         return Ok(());
     }
     let (skip, taken) = racy_lines(scenario, serial);
-    if !skip.is_empty() && transcript_skipping(serial, &skip).is_some_and(|t| t == want) {
+    if !skip.is_empty()
+        && transcript_skipping(serial, &skip).is_some_and(|t| measured(&t).0 == want)
+    {
         for line in &taken {
             eprintln!(
                 "xtask: {scenario}: accepted a line real Linux prints in some runs only \
@@ -816,6 +914,32 @@ mod tests {
         assert_eq!(transcript_skipping(log, &skip).unwrap(), want);
         assert_ne!(transcript_from_log(log).unwrap(), want);
         assert_eq!(racy_lines("lx_inkscape_batch", log), (vec![], vec![]));
+    }
+
+    #[test]
+    fn measured_lines_are_taken_out_of_the_comparison() {
+        let serial = "[info ] run: /lx/llama_test is pid 4\n\
+                      [info ] lx: pid 4 stdout: token 1: 432 \",\"\n\
+                      [info ] lx: pid 4 stdout: measured: prompt 5 tokens in 17.0 ms\n\
+                      [info ] lx: pid 4 stdout: done\n\
+                      [info ] lx: pid 4 -- exit status 0\n";
+        let got = transcript_from_log(serial).unwrap();
+        let (kept, taken) = measured(&got);
+        assert_eq!(kept, "token 1: 432 \",\"\ndone\n-- exit status 0\n");
+        assert_eq!(taken, ["measured: prompt 5 tokens in 17.0 ms"]);
+        // Only a line that begins with it.
+        assert!(measured("a measured: x\n").1.is_empty());
+    }
+
+    #[test]
+    fn named_tests_are_the_arguments_that_are_not_options() {
+        let args: Vec<String> =
+            ["--record", "llama_test", "--runs", "3", "radv_test", "--no-build"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        assert_eq!(named_tests(&args), ["llama_test", "radv_test"]);
+        assert!(named_tests(&["--runs=2".to_string()]).is_empty());
     }
 
     #[test]

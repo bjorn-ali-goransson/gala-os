@@ -1055,6 +1055,19 @@ pub const DEBS_ARM64: &[(&str, &str)] = &[
         "main/libd/libdisplay-info/libdisplay-info3_0.3.0-1_amd64.deb",
         "d58a89b8184d7d0af44c6446a4b74c2fd6ee2ada15e45c032ab3362618e1f0cd",
     ),
+    // LINUX_ROOTS "llama"'s own packages.
+    (
+        "universe/g/ggml/libggml0_0.9.11-1_amd64.deb",
+        "55dbd75060b34c8926f3e5e1d52351ad6ec295cab0a30f269748a664609b13e8",
+    ),
+    (
+        "universe/g/ggml/libggml0-backend-vulkan_0.9.11-1_amd64.deb",
+        "bd0d3eff309641950279642e0603c1854a5614381d976fc4333c86652b3f4aa8",
+    ),
+    (
+        "universe/l/llama.cpp/libllama0_8681+dfsg-1_amd64.deb",
+        "e84075b19f3092ca51003ae11a65ad55f600759823875ad381cfa5d4f334df08",
+    ),
 ];
 
 pub const LINUX_ROOTS: &[LinuxRoot] = &[
@@ -7547,6 +7560,66 @@ pub const LINUX_ROOTS: &[LinuxRoot] = &[
                 files: &[
                     "usr/lib/x86_64-linux-gnu/libmd.so.0",
                     "usr/lib/x86_64-linux-gnu/libmd.so.0.1.0",
+                ],
+            },
+        ],
+    },
+    LinuxRoot {
+        // llama.cpp's Vulkan backend on Mesa's lavapipe (ROADMAP AMD: the
+        // user-space proof of the AMD compute driver; `lx_llama_vulkan`),
+        // shipped on top of "radv", whose Khronos loader, libLLVM 21 and
+        // library closure lavapipe uses as they are: Ubuntu 26.04's
+        // llama.cpp b8681 (libllama0, built against the system ggml) and
+        // ggml 0.9.11 -- its registry and base (libggml0), the CPU
+        // backend's baseline x86-64 build alone of its fourteen
+        // (`libggml-cpu-x64.so`, the one user/lx/llama_test loads), the
+        // Vulkan backend (libggml0-backend-vulkan, its SPIR-V shaders
+        // built in: 57 MB) and the OpenMP runtime the CPU backend links
+        // -- and lavapipe, Mesa 26.0.3's Vulkan on the CPU, with its
+        // manifest, from the same mesa-vulkan-drivers as RADV. What
+        // llama_test opened under `strace -f` on Ubuntu 26.04 beyond
+        // "radv"'s files, glibc and libwayland-client with libffi (the
+        // "glibc" and "wayland_client" module sets).
+        name: "llama",
+        debs: &[
+            Deb {
+                pool: "universe/l/llama.cpp/libllama0_8681+dfsg-1_amd64.deb",
+                sha256: "409a6bfdd7de707ab77693125a0ed4ee789e540dcca97b7510e8670c2d98ac16",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/llama/libllama.so.0",
+                    "usr/lib/x86_64-linux-gnu/llama/libllama.so.0.0.8681",
+                ],
+            },
+            Deb {
+                pool: "universe/g/ggml/libggml0_0.9.11-1_amd64.deb",
+                sha256: "871c666330f0597aff3a23eb60e1f29cb8aa6ea70c35f0683f30c7405cf82c9f",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libggml.so.0",
+                    "usr/lib/x86_64-linux-gnu/libggml.so.0.9.11",
+                    "usr/lib/x86_64-linux-gnu/libggml-base.so.0",
+                    "usr/lib/x86_64-linux-gnu/libggml-base.so.0.9.11",
+                    "usr/lib/x86_64-linux-gnu/ggml/backends0/libggml-cpu-x64.so",
+                ],
+            },
+            Deb {
+                pool: "universe/g/ggml/libggml0-backend-vulkan_0.9.11-1_amd64.deb",
+                sha256: "124b5062cb9edb519aa0ae8617a5e74142edf4ffa5a4eca3eb11223d2d55e2a3",
+                files: &["usr/lib/x86_64-linux-gnu/ggml/backends0/libggml-vulkan.so"],
+            },
+            Deb {
+                pool: "main/g/gcc-16/libgomp1_16-20260322-1ubuntu1_amd64.deb",
+                sha256: "add19738c63794d2aa9ac529d3b8aebe2e88980faecb6c1c59f07aefd6c3c314",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libgomp.so.1",
+                    "usr/lib/x86_64-linux-gnu/libgomp.so.1.0.0",
+                ],
+            },
+            Deb {
+                pool: "main/m/mesa/mesa-vulkan-drivers_26.0.3-1ubuntu1_amd64.deb",
+                sha256: "6936020d25aeb53769b36b60be69f5323dd2ed9f8288a743ab970ab052a74cc6",
+                files: &[
+                    "usr/lib/x86_64-linux-gnu/libvulkan_lvp.so",
+                    "usr/share/vulkan/icd.d/lvp_icd.json",
                 ],
             },
         ],

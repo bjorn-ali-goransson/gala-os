@@ -273,7 +273,7 @@ has a section under "Open items".
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; mstsc on real Windows as the reference next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
-| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`) done, A1 next |
+| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof, A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`), Bulk-Only mass storage for the hardware report (`hwreport_uefi`, `hwreport_bios`); next device interrupts, hubs, sticks as disks |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
@@ -1905,6 +1905,13 @@ not execute, its transcript real Linux's (ARCHITECTURE "RADV with no
 GPU (A0)"). The shim is Mesa's, not gala's: RADV's null winsys is
 gone from Mesa, and RADV on Windows has no winsys at all.
 
+The user-space proof above the GPU driver is in place too:
+`lx_llama_vulkan` runs `user/lx/llama_test`, a client of Ubuntu's
+llama.cpp b8681 that generates 32 tokens greedily from a pinned model
+(stories260K) through ggml's Vulkan backend, the Khronos loader and
+Mesa's lavapipe (Vulkan on the CPU; LINUX_ROOTS "llama"), the tokens
+real Linux's bit for bit (ARCHITECTURE "llama.cpp on lavapipe").
+
 **Next** (each stage test first; the tests and "done when" of each are
 in ARCHITECTURE "AMD compute driver"):
 - A0's rest: RADV built from source (the pinned Mesa 26.2.5,
@@ -1929,7 +1936,8 @@ in ARCHITECTURE "AMD compute driver"):
   and `GalaGpu`; `/dev/dri/renderD128`), the gala winsys, hang recovery
   to VK_ERROR_DEVICE_LOST: a Vulkan compute shader's results match
   Linux's bit for bit.
-- A5. llama.cpp's Vulkan build generating tokens on one card: the same
+- A5. llama.cpp's Vulkan build generating tokens on one card
+  (`llama_test`, with RADV in lavapipe's place): the same
   tokens as Linux with greedy decoding, tokens per second within 5% of
   Linux in the same VM shape; MSI-X instead of polling; SDMA if the
   measurements ask for it.
