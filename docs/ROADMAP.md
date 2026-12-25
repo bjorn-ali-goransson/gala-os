@@ -82,6 +82,11 @@ itself.** In order:
    The machine also needs item HW's drivers (its disk, USB input, a
    network: a wired USB adapter first, Wi-Fi, item WF, after).
 
+**Also started (the owner): item AMD**, gala's own compute driver
+for AMD's Radeon AI PRO R9700 under RADV, for llama.cpp: A0 (RADV for
+gala without a card) and A1 (the card found in a VM it is passed
+through to) first.
+
 **Then (the owner): Microsoft Office, item OF, with everything it
 depends on.** It goes before the list below (work in flight finishes:
 LD's first GTK program). Its chain, in order:
@@ -263,7 +268,8 @@ has a section under "Open items".
 | CP | An interactive console prompt | planned | serial line, screen and keyboard, gala-um's terminal; no SSH needed |
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b, the RDP server, next |
-| GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
+| GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
+| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | planned | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card) first |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`), Bulk-Only mass storage for the hardware report (`hwreport_uefi`, `hwreport_bios`); next device interrupts, hubs, sticks as disks |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
@@ -1668,8 +1674,10 @@ each log on to their own session and shell.
 ### GPU. Graphics and GPU
 
 **Goal**: software rendering first, so everything works on every VM and
-server; paravirtual hardware next; vendor GPU drivers (WDDM) never in
-the kernel.
+server; paravirtual hardware next; the vendors' own Windows drivers
+(WDDM) never. Real hardware is reached through gala's own kernel
+drivers under Mesa's open user-mode drivers, the first for computing on
+AMD's RDNA 4 cards (item AMD).
 
 **Done so far**:
 - G0: `dxgi.dll`, `d3d10.dll`, `d3d10_1.dll`, `d3d11.dll`, `d3d12.dll`,
@@ -1821,8 +1829,14 @@ the kernel.
 3. G4, GPU presentation: DXGI flip-model swap chains as resources shasha
    composes; then BR stage 5.
 4. G3, virtio-gpu 3D through Venus: **parked** (deferred by the owner
-   until there is spare capacity; hardware partitioning and passthrough
-   are out of scope).
+   until there is spare capacity). Hardware partitioning of a host's GPU
+   between guests (SR-IOV, mediated devices) is out of scope; a whole
+   card passed through to a gala VM is how item AMD is developed.
+5. Compute on real hardware: item AMD, gala's own driver for AMD's RDNA
+   4 cards under RADV (llama.cpp's Vulkan backend). It shares the
+   kernel model of "Kernel and user mode" (contexts and resources as
+   kernel objects on `\Device\Gpu<n>`, per-context fences, `gala gpu`)
+   and none of the virtio code.
 
 **Done when** (each stage): its tests pass; per-context submit/fence
 events and GPU hangs (a fence late by N s) in crash reports; `gala gpu`.
@@ -1830,6 +1844,86 @@ events and GPU hangs (a fence late by N s) in crash reports; `gala gpu`.
 **Design**: ARCHITECTURE "Plan: graphics and GPU" (security: contexts
 as kernel objects on `\Device\Gpu0`; handover: devices reset, programs
 see device-lost).
+
+### AMD. An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards
+
+**Goal**: llama.cpp's Vulkan backend generates tokens on gala on AMD's
+Radeon AI PRO R9700 (RDNA 4, Navi 48, gfx1201, 32 GB), as fast as on
+Linux, for Linux programs and Windows programs alike; then on both of
+the target host's two cards (a 64-core Threadripper 3990X with 128 GB).
+gala's own kernel driver, **compute only** (no display engine, no
+modesetting, no swap chains, no video: the screen stays on the firmware
+framebuffer, access by SSH and RDP), ported from the MIT-licensed parts
+of Linux's amdgpu, its firmware from linux-firmware; Mesa's RADV on top
+with a gala winsys at RADV's winsys seam. KFD and ROCm are not built
+now; the bring-up underneath is shared, so KFD can come later as one
+more thin interface. AMD's own Windows driver (WDDM) stays out of
+scope (item GPU).
+
+**Today**: nothing built. RADV for gala without a card (A0) is being
+built as a separate piece of work.
+
+**Next** (each stage test first; the tests and "done when" of each are
+in ARCHITECTURE "AMD compute driver"):
+- A0. RADV and ACO built for gala (the Linux build; the Windows build if
+  Mesa's holds) on a fake gfx1201 that answers RADV's info queries and
+  compiles shaders: `vulkaninfo` matches Linux's on the real card.
+- A1. The card found in a VM it is passed through to: BARs (resizable
+  BAR as the host left it), registers mapped, the reset a previous owner
+  makes necessary, the VBIOS, the IP discovery table, the firmware files
+  and their versions in the boot log, the card in `gala gpu`. Needs the
+  ECAM on x86-64 (extended capabilities) and write-combining mappings.
+  Measures and records how the card comes back across VM restarts.
+- A2. The PSP loads its sOS and every IP's firmware; the SMU answers
+  (versions, metrics, power limit); a second boot after a VM restart
+  comes up too.
+- A3. GMC (GART, a program's GPU VM), the IH ring (polled), MES, one
+  kernel compute queue mapped through MES: a WRITE_DATA and fence job
+  read back, a deliberate VM fault decoded, a deliberate hang reported
+  and its queue reset.
+- A4. The kernel interface (devices, contexts, buffer objects, GPU VA,
+  submission, sync objects, info) for both personalities (`\Device\Gpu0`
+  and `GalaGpu`; `/dev/dri/renderD128`), the gala winsys, hang recovery
+  to VK_ERROR_DEVICE_LOST: a Vulkan compute shader's results match
+  Linux's bit for bit.
+- A5. llama.cpp's Vulkan build generating tokens on one card: the same
+  tokens as Linux with greedy decoding, tokens per second within 5% of
+  Linux in the same VM shape; MSI-X instead of polling; SDMA if the
+  measurements ask for it.
+- A6. Both cards (the second passed through as well, or gala on the bare
+  machine, which needs an AMD-Vi IOMMU driver first): llama.cpp's layer
+  split across two devices, compared with Linux's two-card run.
+- Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm; the
+  Windows build of RADV as the Vulkan ICD Windows programs find.
+
+**Development**: one card passed through (VFIO) to a gala VM under QEMU
+on the Linux host on the Threadripper (galavm has no PCI devices or
+VFIO), the other card left to the host's amdgpu, where Linux's
+reference results come from. The `amd_*` scenarios run where the host
+names a card and are skipped otherwise, so CI stays green; a
+self-hosted runner on that host runs them on main. QEMU cannot save a
+machine with a passed-through card, so SN's snapshots and hot swap do
+not apply to these runs. ARCHITECTURE "AMD compute driver",
+"Development setup".
+
+**Open questions** (the owner): whether the Linux fd should also speak
+amdgpu's own ioctl numbers, so a distribution's unmodified RADV and
+libdrm run on gala as they are (a superset of A4's interface, since
+gala's operations are amdgpu's semantics); whether the gala winsys
+replaces RADV's whole amdgpu winsys or only the `ac_linux_drm.h` calls
+under it (A4 decides by code size, unless the owner prefers one); on
+the bare machine, which card drives the screen (the 3990X has no
+integrated graphics, so the firmware framebuffer is on a GPU, and a
+card gala resets must not be the one showing the console).
+
+**Done when** (each stage): its tests pass against Linux's results on
+the same model of card; the boot log names every bring-up step and
+firmware version; submissions, fences, late fences, VM faults, hangs
+and resets are events; a hang leaves its ring, CP state, MES log and
+wave dump in the crash report; `gala gpu` shows the cards.
+
+**Design**: ARCHITECTURE "AMD compute driver"; CLEAN_ROOM "AMD GPUs"
+for what may be read; SECURITY's descriptors on the device.
 
 ### SND. Sound
 
@@ -10366,7 +10460,8 @@ x86-64 and EL2 on aarch64 (`virtualization=on`).
 
 **Out of scope**: VirtualBox's and VMware's own kernel drivers (gala
 loads no Windows kernel drivers), Hyper-V itself (its manager and
-services), device passthrough (GPU's G3 note).
+services), passing devices through to gala's own guests (item AMD
+passes a card through the other way, from a Linux host into gala).
 
 **Done when**: each step's scenario passes; a Linux guest boots under
 QEMU with `/dev/kvm` and with `whpx`.
@@ -11289,7 +11384,7 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   the class frameworks hardware needs: NDIS miniports, Storport
   miniports, HID minidrivers; (3) raw WDM drivers only for a needed
   device with no other route; (4) WDDM: not planned (item GPU covers
-  virtual machines). Each stage test first against a real driver binary
+  virtual machines, item AMD an AMD card with gala's own driver). Each stage test first against a real driver binary
   in QEMU, with the driver host's state in crash reports and the state
   dump. User-space Linux drivers (libusb, FUSE, CUPS, SANE) come with LX
   when it gets device interfaces.

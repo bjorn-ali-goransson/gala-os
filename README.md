@@ -203,7 +203,10 @@ window drawn and clicked (`lx_gtk`; ROADMAP items LX and LD).
   [Booting a PC from a USB stick](#booting-a-pc-from-a-usb-stick).
 - **No hardware graphics acceleration.** OpenGL and Vulkan render in
   software; Direct3D 11's shared textures are in progress and the
-  virtio-gpu 3D path is parked (ROADMAP GPU).
+  virtio-gpu 3D path is parked (ROADMAP GPU). No real GPU has a driver
+  yet: gala's own compute driver for AMD's RDNA 4 cards (Radeon AI PRO
+  R9700), for LLM inference through Mesa's RADV, is planned (ROADMAP
+  AMD).
 - IPv6 only on loopback and in dual-stack sockets: the network card has
   no IPv6 address yet (ROADMAP N3, parked); no registry hives in
   Windows' file format; `gala install` installs zip, portable, NSIS and
