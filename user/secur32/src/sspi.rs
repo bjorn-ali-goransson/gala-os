@@ -640,13 +640,13 @@ pub extern "system" fn InitializeSecurityContextW(
                 // a domain gives; a domain member without a KDC may differ).
                 return SEC_E_NO_CREDENTIALS;
             }
-            let made = if credential.package == Package::Negotiate {
-                spnego::initialize(credential.ntlm, &mut token)
-                    .map(|(neg, ctx, n)| (SecContext { ntlm: Some(ctx), spnego: Some(neg) }, n))
-            } else {
-                Context::negotiate(credential.ntlm, &mut token)
-                    .map(|(ctx, n)| (SecContext { ntlm: Some(ctx), spnego: None }, n))
-            };
+            // Negotiate's client sends NTLM's own tokens, not SPNEGO's:
+            // with no Kerberos to offer, Windows' Negotiate client does
+            // the same off a domain (measured: sspi_test's first token is
+            // NTLMSSP's NEGOTIATE on Windows 11). SPNEGO is answered on
+            // the server side (spnego::accept_init), where mstsc sends it.
+            let made = Context::negotiate(credential.ntlm, &mut token)
+                .map(|(ctx, n)| (SecContext { ntlm: Some(ctx), spnego: None }, n));
             let (ctx, n) = match made {
                 Ok(r) => r,
                 Err(f) => return failure(f),
@@ -665,12 +665,10 @@ pub extern "system" fn InitializeSecurityContextW(
             if ctx.server {
                 return SEC_E_OUT_OF_SEQUENCE;
             }
-            let step = match sc.spnego.as_mut() {
-                Some(neg) => spnego::initialize_next(neg, ctx, input, &mut token),
-                None if ctx.stage == Stage::Started => {
-                    ctx.authenticate(input, &mut token).map(|n| (n, true))
-                }
-                None => return SEC_E_OUT_OF_SEQUENCE,
+            let step = if ctx.stage == Stage::Started {
+                ctx.authenticate(input, &mut token).map(|n| (n, true))
+            } else {
+                return SEC_E_OUT_OF_SEQUENCE;
             };
             let (n, complete) = match step {
                 Ok(r) => r,

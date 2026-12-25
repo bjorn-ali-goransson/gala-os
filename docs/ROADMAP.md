@@ -1664,8 +1664,8 @@ already have (mstsc, the Windows App, FreeRDP).
    (the clipboard is the station's: LD step 3).
 2. B3b's rest (ARCHITECTURE "The RDP server", its limits), in this
    order: mstsc and the Windows App on real Windows, the reference
-   (their SPNEGO-wrapped NTLM is answered: secur32's Negotiate, both
-   sides, `sspi_test` and `rdp_server`; not yet seen from a real mstsc,
+   (their SPNEGO-wrapped NTLM is answered: secur32's Negotiate, the server
+   side, `sspi_test` and `rdp_server`; not yet seen from a real mstsc,
    whose mechanism list, NEGOEX among it, and legs are checked there:
    WORKFLOW "Remote desktop into a running gala"); compressed bitmaps (planar, interleaved RLE) and a damage wake-up
    from the compositor instead of polling; resizing (Deactivate-

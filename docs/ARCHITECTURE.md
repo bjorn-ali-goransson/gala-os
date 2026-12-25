@@ -9414,16 +9414,15 @@ through their public functions.
   (SEC_E_MESSAGE_ALTERED when wrong) and answered with the server's in
   the last NegTokenResp (accept-completed: AcceptSecurityContext returns
   SEC_E_OK with that token). A server also takes NTLM's own tokens, as
-  Windows' Negotiate does; the NTLM package takes only its own. A client
-  offers NTLMSSP alone (NegTokenInit with NTLM's NEGOTIATE), sends its
-  AUTHENTICATE with a mechListMIC (SEC_I_CONTINUE_NEEDED) and completes
-  on the server's accept-completed, whose mechListMIC is checked when
-  there (optional: NTLM was both sides' first choice). Invariant: a
-  Negotiate context's state is NTLM's context (none while a server waits
-  for the NEGOTIATE) plus SPNEGO's phase and the client's mechTypes;
-  messages go through NTLM's. Not measured on Windows: whether its
-  client's InitializeSecurityContextW returns SEC_E_OK already with the
-  AUTHENTICATE, and the statuses for a wrong or missing mechListMIC.
+  Windows' Negotiate does; the NTLM package takes only its own. A
+  client sends NTLM's own tokens, not SPNEGO's: with no Kerberos to
+  offer, Windows 11's Negotiate client does the same off a domain
+  (measured: the first token of `sspi_test`'s Negotiate client on
+  Windows is NTLMSSP's NEGOTIATE). Invariant: a Negotiate server
+  context's state is NTLM's context (none while it waits for the
+  NEGOTIATE) plus SPNEGO's phase and the client's mechTypes; messages
+  go through NTLM's. Not measured on Windows: the statuses for a wrong
+  or missing mechListMIC.
   Its contexts report NTLM as the negotiated package
   (QueryContextAttributesW SECPKG_ATTR_NEGOTIATION_INFO, complete or in
   progress; SECPKG_ATTR_PACKAGE_INFO).

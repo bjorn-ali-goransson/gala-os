@@ -23524,6 +23524,11 @@ fn run_vm_once(
         (Some(Snap::Save(s)), Some(d)) => Some(snapshot::after_layer(d, s.name)?),
         _ => None,
     };
+    // A host client built from source is built before the machine
+    // starts: built while the guest runs, its compile counts against the
+    // scenario's run time and can use all of it (rdp_server under CI's
+    // load).
+    build_client_program(&kind)?;
     let mut child = cmd.spawn().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
     let mut snap_note = String::new();
     if let (Some(Snap::Restore(r)), Some(socket)) = (snap, &snap_qmp) {
@@ -33299,11 +33304,13 @@ fn ssh_server_client(port: u16) -> Result {
     Ok(())
 }
 
-/// The RDP scenarios' client: xtask/rdp_client (IronRDP's client),
-/// built for the host the first time a scenario needs it, run as
-/// `rdp_client <mode> <port>`; its step lines go to xtask's output, and
-/// into the failure when one fails.
-fn rdp_client_check(port: u16, mode: &str) -> Result {
+/// Builds the host client a scenario's NetClient needs when it is one of
+/// xtask's own (xtask/rdp_client, IronRDP's client), before QEMU starts
+/// (run_vm_once).
+fn build_client_program(kind: &NetClient) -> Result {
+    if !matches!(kind, NetClient::Rdp | NetClient::RdpDesktop) {
+        return Ok(());
+    }
     // A workspace of its own (its Cargo.toml), built into the main
     // target directory.
     let mut build = cargo();
@@ -33317,6 +33324,14 @@ fn rdp_client_check(port: u16, mode: &str) -> Result {
     ]);
     build.arg(target_dir());
     run_cmd(&mut build).map_err(|e| format!("building xtask/rdp_client: {e}"))?;
+    Ok(())
+}
+
+/// The RDP scenarios' client: xtask/rdp_client (IronRDP's client),
+/// built for the host before the machine starts (build_client_program), run as
+/// `rdp_client <mode> <port>`; its step lines go to xtask's output, and
+/// into the failure when one fails.
+fn rdp_client_check(port: u16, mode: &str) -> Result {
     let program = target_dir().join("release").join("rdp_client");
     let out = Command::new("timeout")
         .arg("1500")

@@ -675,7 +675,12 @@ xtask that change how a scenario boots:
   not discount is waiting for host storage: a vCPU blocked in a disk
   read is running, not starved, so on slow storage a run-time limit
   behaves like a wall limit and the I/O-heavy scenarios are the ones
-  that feel it. Measured on a laptop whose guest disk is ext4 inside
+  that feel it. Nor does it discount what the host does while the guest
+  waits: an idle guest's halted vCPUs count as running, so anything the
+  host builds or prepares for a scenario is done before QEMU starts, not
+  in the client's thread (`build_client_program`: xtask/rdp_client's
+  first build on CI took 3 minutes and used up `rdp_server`'s 120 s
+  before its client connected). Measured on a laptop whose guest disk is ext4 inside
   WSL's VHDX behind a Docker bind mount, where three of them need
   several times the 120 s and pass when given it: volume_test 445 s in
   the kernel, pagefile_fail 298 s, pagefile_test 282 s. Raising

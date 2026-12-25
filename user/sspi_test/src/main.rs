@@ -472,9 +472,8 @@ impl Der {
 /// Negotiate on both sides of one process: InitializeSecurityContextW and
 /// AcceptSecurityContext in turn until both are done, each token handed
 /// to the other side (however many legs the package takes). Checks the
-/// tokens' shapes (SPNEGO: the client's InitialContextToken, the server's
-/// NegTokenResp choosing NTLM), what the contexts report, and messages
-/// both ways.
+/// tokens' shapes (NTLM's own, as Windows' Negotiate sends off a
+/// domain), what the contexts report, and messages both ways.
 fn negotiate_both(
     c: &mut Checks,
     client: &mut SecHandle,
@@ -548,21 +547,14 @@ fn negotiate_both(
         }
         c.ok(c_done && s_done, 0)?;
 
-        // The client's first token: a GSS-API InitialContextToken (0x60)
-        // of SPNEGO, its NegTokenInit [0] listing NTLMSSP among the
-        // mechanisms (Windows may list Kerberos and NEGOEX before it).
+        // The client's first token: NTLM's own NEGOTIATE, not SPNEGO's
+        // InitialContextToken: off a domain Windows' Negotiate client has
+        // no Kerberos to offer and sends NTLMSSP as it is (measured on
+        // Windows 11). The server answers in kind: NTLM's CHALLENGE.
         let t = first_c.get();
-        c.eq(t[0].into(), 0x60)?;
-        let at = if t[1] < 0x80 { 2 } else { 2 + usize::from(t[1] & 0x7f) };
-        c.ok(t[at..].starts_with(&SPNEGO_OID), at as u64)?;
-        c.eq(t[at + SPNEGO_OID.len()].into(), 0xa0)?;
-        c.ok(find(t, &NTLMSSP_OID).is_some(), 0)?;
-        // The server's first answer: a NegTokenResp [1], accept-incomplete,
-        // NTLM chosen (supportedMech).
+        c.ok(t.starts_with(b"NTLMSSP\0") && t.get(8) == Some(&1), t[0].into())?;
         let t = first_s.get();
-        c.eq(t[0].into(), 0xa1)?;
-        c.ok(find(t, &ACCEPT_INCOMPLETE).is_some(), 0)?;
-        c.ok(find(t, &NTLMSSP_OID).is_some(), 0)?;
+        c.ok(t.starts_with(b"NTLMSSP\0") && t.get(8) == Some(&2), t[0].into())?;
 
         // What was asked for was granted.
         c.eq((c_attrs & ISC_FLAGS).into(), ISC_FLAGS.into())?;
@@ -591,7 +583,7 @@ fn negotiate_both(
         c.ok(same_w(name, &own[..size as usize]), 0)?;
         FreeContextBuffer(name.cast());
 
-        // Signatures and sealing both ways after the mechListMICs.
+        // Signatures and sealing both ways.
         let mut qop = 0;
         for (from, to) in [(&raw mut ctx_c, &raw mut ctx_s), (&raw mut ctx_s, &raw mut ctx_c)] {
             let mut data = *b"hello, gala";

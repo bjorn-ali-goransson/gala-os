@@ -22,12 +22,11 @@
 //! in the NegTokenInit, and a mechListMIC is checked when sent and
 //! answered with one.
 //!
-//! The client (gala's own programs) offers NTLM alone, always sends a
-//! mechListMIC with its AUTHENTICATE, and completes on the server's last
-//! token (accept-completed, with the server's mechListMIC checked when
-//! there is one).
+//! This is the server side only. Negotiate's client sends NTLM's own
+//! tokens, as Windows' does when it has no Kerberos to offer (sspi.rs,
+//! InitializeSecurityContextW).
 
-use super::ntlm::{self, Context, Credentials, Failure};
+use super::ntlm::{self, Context, Failure};
 
 /// OID 1.3.6.1.5.5.2 (SPNEGO), its contents octets.
 const SPNEGO: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
@@ -68,12 +67,8 @@ pub enum Phase {
     /// Server: NTLM was chosen in place of the client's first choice;
     /// its NEGOTIATE is due.
     AwaitNegotiate,
-    /// NTLM's exchange is running (server: its AUTHENTICATE is due;
-    /// client: the server's CHALLENGE).
+    /// NTLM's exchange is running: its AUTHENTICATE is due.
     Ntlm,
-    /// Client: AUTHENTICATE and mechListMIC sent; the server's last token
-    /// is due.
-    AwaitCompletion,
     Done,
 }
 
@@ -278,24 +273,6 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// An InitialContextToken with a NegTokenInit: `mech_types` (a DER
-/// MechTypeList) and the first mechanism's token.
-pub fn encode_init(mech_types: &[u8], token: &[u8], out: &mut [u8]) -> Result<usize, Failure> {
-    let fields = size(mech_types.len()) + size(size(token.len()));
-    let choice = size(fields);
-    let body = size(SPNEGO.len()) + size(choice);
-    let mut w = Writer::new(out);
-    w.header(0x60, body);
-    w.header(0x06, SPNEGO.len());
-    w.bytes(SPNEGO);
-    w.header(0xa0, choice);
-    w.header(0x30, fields);
-    w.header(0xa0, mech_types.len());
-    w.bytes(mech_types);
-    w.octets(2, token);
-    w.done()
-}
-
 /// A NegTokenResp; `supported`: name NTLM as the chosen mechanism.
 pub fn encode_resp(
     state: Option<u8>,
@@ -428,66 +405,6 @@ pub fn accept_next(
             )?;
             Ok((len, true))
         }
-        Phase::AwaitCompletion | Phase::Done => Err(Failure::InvalidToken),
-    }
-}
-
-/// The MechTypeList gala's client offers: NTLM alone.
-const CLIENT_MECHS: [u8; 14] =
-    [0x30, 12, 0x06, 10, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a];
-
-/// Client: a new context and its NegTokenInit (NTLM's NEGOTIATE) in
-/// `out`.
-pub fn initialize(
-    credentials: Credentials,
-    out: &mut [u8],
-) -> Result<(Negotiation, Context, usize), Failure> {
-    let mut negotiate = [0u8; ntlm::MAX_MESSAGE];
-    let (ctx, n) = Context::negotiate(credentials, &mut negotiate)?;
-    let neg = Negotiation::new(false, &CLIENT_MECHS, false).ok_or(Failure::InvalidToken)?;
-    let len = encode_init(&CLIENT_MECHS, &negotiate[..n], out)?;
-    Ok((neg, ctx, len))
-}
-
-/// Client: the server's NegTokenResp, answered in `out` (nothing once
-/// complete); whether the context is now complete.
-pub fn initialize_next(
-    neg: &mut Negotiation,
-    ctx: &mut Context,
-    token: &[u8],
-    out: &mut [u8],
-) -> Result<(usize, bool), Failure> {
-    let resp = parse_resp(token).ok_or(Failure::InvalidToken)?;
-    if resp.state == Some(REJECT) {
-        return Err(Failure::LogonDenied);
-    }
-    if resp.supported.is_some_and(|m| m != NTLMSSP) {
-        return Err(Failure::InvalidToken);
-    }
-    match neg.phase {
-        Phase::Ntlm => {
-            let challenge = resp.token.ok_or(Failure::InvalidToken)?;
-            let mut authenticate = [0u8; ntlm::MAX_MESSAGE];
-            let n = ctx.authenticate(challenge, &mut authenticate)?;
-            let mic = ctx.mic(neg.mech_types()).ok_or(Failure::InvalidToken)?;
-            neg.phase = Phase::AwaitCompletion;
-            let len = encode_resp(None, false, Some(&authenticate[..n]), Some(&mic), out)?;
-            Ok((len, false))
-        }
-        Phase::AwaitCompletion => {
-            if resp.state != Some(ACCEPT_COMPLETED) {
-                return Err(Failure::InvalidToken);
-            }
-            // NTLM was the first choice of both: the server's MIC is
-            // optional (RFC 4178 section 5), checked when there.
-            if let Some(mic) = resp.mic
-                && ctx.verify_mic(neg.mech_types(), mic) != Some(true)
-            {
-                return Err(Failure::MessageAltered);
-            }
-            neg.phase = Phase::Done;
-            Ok((0, true))
-        }
-        Phase::AwaitNegotiate | Phase::Done => Err(Failure::InvalidToken),
+        Phase::Done => Err(Failure::InvalidToken),
     }
 }
