@@ -142,7 +142,7 @@ export const componentGroups: ComponentGroup[] = [
         name: "DMA protection (IOMMU)",
         path: "kernel/src/iommu",
         status: "building",
-        what: "AMD's IOMMU (AMD-Vi), found through the firmware's tables and turned on at boot. Each virtio device (disk, network, screen, the event console) gets an address space of its own that holds only the memory its driver gave it, so the device cannot read or write anything else; an access outside it is stopped and logged as a fault. AHCI, NVMe and USB controllers still reach all of memory, and Intel's VT-d is not supported yet.",
+        what: "AMD's IOMMU (AMD-Vi), found through the firmware's tables and turned on at boot. Each virtio device (disk, network, screen, the event console) and each AHCI, NVMe and USB controller gets an address space of its own that holds only the memory its driver gave it, so the device cannot read or write anything else; devices behind a PCI bridge are recognised by the id the bridge gives their requests. An access outside it is stopped, and the IOMMU's interrupt has it logged as a fault at once. Intel's VT-d is not supported yet.",
       },
       {
         name: "AMD GPUs for AI",

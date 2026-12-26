@@ -748,6 +748,8 @@ mod kernel {
     /// Sets AHCI HBA `f` (one of `find`'s) up with its first usable ATA
     /// disk; an HBA that has none says why in the log.
     pub fn probe(f: &Function) -> Option<Ahci<KernelPlatform>> {
+        // In a domain of its own before it can reach memory.
+        let iommu = KernelPlatform::attach(f);
         f.enable_memory_and_dma();
         let regs = match Mmio::bar(f, ABAR, REGS_LEN) {
             Ok(regs) => regs,
@@ -756,7 +758,7 @@ mod kernel {
                 return None;
             }
         };
-        match Ahci::start(KernelPlatform::new(regs)) {
+        match Ahci::start(KernelPlatform::new(regs, iommu)) {
             Ok(dev) => Some(dev),
             Err(Error::NoDisk) => {
                 info!("disk: AHCI at {}: no ATA disk", f.address);

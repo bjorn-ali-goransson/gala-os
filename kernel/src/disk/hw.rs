@@ -135,14 +135,33 @@ impl Mem for DmaRegion {
     }
 }
 
-/// The kernel's controller: a mapped register window and DMA regions.
+/// The kernel's controller: a mapped register window and DMA regions,
+/// mapped into the controller's IOMMU domain when it has one (`iommu`:
+/// the DMA-mapping API, ARCHITECTURE "DMA remapping (AMD-Vi)").
 pub struct KernelPlatform {
     regs: Mmio,
+    /// The controller's domain, given by `attach` before it is enabled;
+    /// let go with the platform (the domain itself stays until the last
+    /// region mapped into it is dropped).
+    iommu: Option<crate::iommu::Attachment>,
 }
 
 impl KernelPlatform {
-    pub fn new(regs: Mmio) -> Self {
-        Self { regs }
+    /// The platform of a controller whose domain (if any) `iommu` holds:
+    /// `attach(function)` before the function's DMA is enabled.
+    pub fn new(regs: Mmio, iommu: Option<crate::iommu::Attachment>) -> Self {
+        Self { regs, iommu }
+    }
+
+    /// Puts the controller in a domain of its own (logged either way);
+    /// the result goes to `new`.
+    pub fn attach(function: &crate::arch::pci::Function) -> Option<crate::iommu::Attachment> {
+        crate::iommu::attach(function)
+    }
+
+    /// The domain its memory is mapped into, if any.
+    pub fn domain(&self) -> Option<crate::iommu::DomainRef> {
+        self.iommu.as_ref().map(|a| a.domain())
     }
 
     /// The register window's physical address (for the log).
@@ -163,7 +182,7 @@ impl Platform for KernelPlatform {
         self.regs.write32(offset, value);
     }
     fn alloc(&mut self, bytes: usize) -> Option<DmaRegion> {
-        DmaRegion::new(bytes)
+        DmaRegion::for_device(bytes, self.domain())
     }
     fn now_ns(&self) -> u64 {
         crate::time::raw_monotonic_ns()

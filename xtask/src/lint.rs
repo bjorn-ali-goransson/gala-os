@@ -61,6 +61,9 @@ const WAIT_SITES: &[(&str, &str)] = &[
     // The timerfd thread: KICKED set by every arming before its wake,
     // tested after prepare_wait.
     ("lx/timerfd.rs", "worker"),
+    // The IOMMU's event thread: EVENT_PENDING set by the unit's
+    // interrupt before its wake, tested after prepare_wait.
+    ("iommu/mod.rs", "event_thread"),
     // The Wayland server's thread: it is on every socket's waiters (each
     // change wakes it) and looks at their readiness again after
     // prepare_wait.

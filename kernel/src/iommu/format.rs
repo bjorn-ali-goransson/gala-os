@@ -24,6 +24,9 @@ pub const MMIO_LEN: usize = 0x4000;
 /// Control register bits.
 pub const CONTROL_IOMMU_EN: u64 = 1 << 0;
 pub const CONTROL_EVENT_LOG_EN: u64 = 1 << 2;
+/// EventIntEn: an interrupt (the unit's MSI) when an entry is written
+/// to the event log (EventLogInt) or it overflows.
+pub const CONTROL_EVENT_INT_EN: u64 = 1 << 3;
 pub const CONTROL_COHERENT: u64 = 1 << 10;
 pub const CONTROL_CMD_BUF_EN: u64 = 1 << 12;
 

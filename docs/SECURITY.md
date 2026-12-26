@@ -543,16 +543,24 @@ device driven for a program (a GPU running its shaders, a network
 card) or a buggy device reaches whatever its addresses name. Where the
 machine has an AMD-Vi IOMMU (ARCHITECTURE "DMA remapping (AMD-Vi)")
 gala confines a device to what its driver gave it: each virtio device
-is in a domain of its own whose page tables map only its queues and
-buffers, a page leaves the domain (and the IOMMU's caches) before the
-allocator gets it back, and an access to anything else is refused by
-the IOMMU and logged (`iommu: fault: ...`). That is what makes a
-program's data unreachable to a device that was never given it.
+and the AHCI, NVMe and xHCI controllers are in a domain of their own
+whose page tables map only their queues and buffers (and the IVMD
+ranges the firmware says a device must reach), a page leaves the
+domain (and the IOMMU's caches) before the allocator gets it back, a
+device never leaves its domain while memory it was given is still
+mapped, and an access to anything else is refused by the IOMMU and
+logged (`iommu: fault: ...`). That is what makes a program's data
+unreachable to a device that was never given it. The domain is set on
+the id the IOMMU sees the device's requests with, from the IVRS (behind
+a PCI bridge, the bridge's alias): devices behind one conventional
+bridge cannot be told apart by any IOMMU, so they share one domain and
+each reaches what the others were given (the log says which).
 
-Not yet confined: AHCI, NVMe and xHCI controllers (passthrough: they
-reach all of memory, as with no IOMMU), a device behind a conventional
-PCI bridge, every device on a machine whose IVRS has IVMD ranges, and
-any machine without an AMD-Vi IOMMU (Intel's VT-d has no driver).
+Not yet confined: a device no gala driver takes (in passthrough, as
+with no IOMMU, like every device on a machine whose IVRS has more IVMD
+blocks than gala keeps), a device no IOMMU's IVRS entries name (or
+whose entries gala did not keep), and any
+machine without an AMD-Vi IOMMU (Intel's VT-d has no driver).
 Interrupts are not remapped, so a device can still send any MSI it
 likes. The AMD card's driver is to allocate through its own domain
 before untrusted programs submit work to the card (ROADMAP AMD A6).

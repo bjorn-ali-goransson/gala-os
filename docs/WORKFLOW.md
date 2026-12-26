@@ -651,7 +651,7 @@ xtask that change how a scenario boots:
 | `EXTRA_DISKS` | more disks after a `DISK_SCENARIOS` one, each on its controller with its own setup and check (`multi_disk_test`, `install_second_disk`, `persist_second_disk`; "Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
 | `PCI_SCENARIOS` | QEMU's PCI test devices for the kernel's `pcitest=` checks (ARCHITECTURE "Devices"): a `pcie-root-port` with a `virtio-rng-pci,aer=on` behind it (extended capabilities, MSI-X) and an `ivshmem-plain` on a 32 GiB `memory-backend-ram` with `reserve=off` (a 64-bit prefetchable BAR above 4 GiB; the host's pages are only those the guest touches). `PC_MACHINE_SCENARIOS` (`pci_ports`) boot QEMU's i440fx (`-machine pc`, no MCFG) instead of q35. Pitfall: pci-testdev's `membar` would be the natural BAR, but QEMU 11.1 asserts (`is_power_of_2(size)`) on one above 8 GiB and dies before the firmware runs |
-| `IOMMU_SCENARIOS` | QEMU's AMD-Vi IOMMU, `-device amd-iommu,dma-remap=on`, before every other device, and xtask's virtio devices made modern-only and sent through it (`-global <device>.iommu_platform=on`, `-global <device>.disable-legacy=on` for each of `IOMMU_VIRTIO_DEVICES`; a warning that a global was not used is QEMU's for a device the machine lacks): `amd_iommu`, `amd_iommu_fault` (also `PCI_SCENARIOS`), `amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu` (ARCHITECTURE "DMA remapping (AMD-Vi)"). Boots alone (`own_devices`). QEMU's limits, measured on 11.1.3: see "QEMU's AMD-Vi IOMMU" under "Things that are easy to get wrong" |
+| `IOMMU_SCENARIOS` | QEMU's AMD-Vi IOMMU, `-device amd-iommu,dma-remap=on`, before every other device, and xtask's virtio devices made modern-only and sent through it (`-global <device>.iommu_platform=on`, `-global <device>.disable-legacy=on` for each of `IOMMU_VIRTIO_DEVICES`; a warning that a global was not used is QEMU's for a device the machine lacks): `amd_iommu`, `amd_iommu_fault` (also `PCI_SCENARIOS`), `amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu`, `amd_iommu_ahci`, `amd_iommu_nvme` (also `DISK_CONTROLLERS`), `amd_iommu_usb` (also `USB_NET_SCENARIOS`), `amd_iommu_alias` (`IOMMU_BRIDGE_SCENARIOS`: virtio-rngs behind a pcie-pci-bridge and a pci-bridge, `add_bridged_rngs`) (ARCHITECTURE "DMA remapping (AMD-Vi)"). Boots alone (`own_devices`). QEMU's limits, measured on 11.1.3: see "QEMU's AMD-Vi IOMMU" under "Things that are easy to get wrong" |
 | `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case, except three that test XON/XOFF (`peer_answer`): `@xoff` is answered with an XOFF (0x13) before `@XOFF`, `@xon` with `@X`, an XON (0x11) and `ON` after an XOFF, and `@flow` with `@FLOW` and the XOFF and XON it was sent since the last `@flow` (`NONE` for none), those bytes never part of a line and each an `xtask: serial peer: XOFF|XON received` line; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`; `lx_serial`, the Linux side's `/dev/ttyS1`). Such a scenario boots alone (`own_devices`) |
 | `USB_SERIAL_SCENARIOS` | the same peer on QEMU's `usb-serial` (an FTDI FT232, `USB_SERIAL_DEVICE`, id `ser0`) on a `qemu-xhci`, instead of COM2: the guest's `\Device\USBSER000`, COM3 (`usb_serial`), and Linux's `/dev/ttyUSB0` (`lx_usb_serial`). The scenario's `LINK_STEPS` (`USB_SERIAL_STEPS`) unplug it (`device_del ser0`) and plug it back (`device_add`) through the monitor when the test says so; the chardev stays, so the peer's connection lives on. The peer must never drop that connection on a transient error (a signal's EINTR is retried): QEMU's usb-serial is attached only while its chardev is connected, so a peer that gives up leaves the guest with no adapter at all (`usb: 0 device(s) in use`). QEMU has no CDC-ACM device: that path is host-tested only. Boots alone (`own_devices`) |
 | `SOUND_SCENARIOS` | a virtio sound card (`virtio-sound-pci`) on QEMU's `wav` audiodev writing `<image>.wav`, which xtask reads after the run and compares with `sound_test`'s tone sample for sample (`xtask/src/sound.rs`), its verdict an `xtask: sound: wav ok|bad: ...` line the scenario expects. QEMU writes the file on its audio timer (10 ms), after the device completed the period, so a test that ends the moment its last period completes finds the file short of it: play silence after the sound (`sound_test`'s TAIL_FRAMES). The wav audiodev has no input, so capture is `SOUND_CAPTURE_SCENARIOS`'. Through WASAPI the clock reaches the last frame once the kernel's mixer took it, while the device still holds a buffer (80 ms) of what it took: `audio_test` plays two buffers of silence after its tone |
@@ -7372,6 +7372,14 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
 
 ### Kernel code
 
+- **The boot information stays small**: `boot::BootInfo` is built on
+  the bootloader's 64 KiB stack and moved by value on the way to
+  `kmain`, which a debug build does by copying it several times. A
+  parsed IVRS in it (3 KiB more) made a debug boot fault inside
+  `mm::take_back_boot_memory`, its own locals overwritten by the 0xb0
+  the reclaim poisons freed boot memory with; what a table says at
+  length is parsed later into the heap (the IVRS's bytes are carried,
+  `iommu::init` parses them).
 - **A kernel build takes no incremental cache**: with a codegen unit per
   module (the root Cargo.toml says why), an incremental rebuild has
   produced an rlib whose unit for one module refers to another module's
@@ -7600,14 +7608,17 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   that property on a legacy or transitional device ("VIRTIO_F_IOMMU_PLATFORM
   was supported by neither legacy nor transitional device"), so the
   device must be modern-only too (`disable-legacy=on`).
-- Its IO_PAGE_FAULT entries carry the event code and nothing the
-  specification puts beside it: the device id, the domain and the
-  address are zero, and the flags do not follow the specification's
-  layout (a device's write to an unmapped page is entry
-  `0x200a000000000000 0`, a read `0x2009000000000000 0`; bit 3 of the
-  flags is always set). So on QEMU the fault line reads `IO_PAGE_FAULT
-  from 00:00.0 in domain 0 (no domain) at 0x0`, and `pcitest=iommu_fault`
-  accepts that all-zero entry as the fault (any other mismatch fails).
+- Its IO_PAGE_FAULT entries carry the event code and little the
+  specification puts beside it: the domain and the address are zero, of
+  the device id only the device and function are there (the bus reads
+  zero: 01:00.0's fault names 00:00.0, 00:04.0's names 00:04.0), and the
+  flags do not follow the specification's layout (a device's write to
+  an unmapped page is entry `0x200a000000000000 0`, a read
+  `0x2009000000000000 0`; bit 3 of the flags is always set). So on QEMU
+  the fault line reads `IO_PAGE_FAULT from 00:00.0 in domain 0 (no
+  domain) at 0x0`, and `pcitest=iommu_fault` accepts that entry (domain
+  and address zero, the requester's device and function) as the fault
+  (any other mismatch fails).
   One access the device retries is many identical entries (17 for one
   virtio-rng request): logged as one line with the count.
 - A driver whose device is in a domain gives it only memory from
@@ -7616,6 +7627,25 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   (on QEMU only with `dma-remap=on`, which is why the scenarios set it).
 - Its EFR reads `0x29d3` (PreF, PPR, GT, IA, GA, HE, 6 host levels);
   a COMPLETION_WAIT is answered within about 100 us under TCG.
+- Emulated PCI devices go through it with nothing of their own to set:
+  QEMU's AHCI, NVMe and xHCI, given memory outside their domain
+  (`DmaRegion::new` while attached), fault and fail (AHCI's IDENTIFY
+  never finishes, NVMe reports a fatal status, xHCI's commands go
+  unanswered); `iommu_platform` is a virtio property only.
+- Its IVRS: a type 0x10 and a type 0x11 block for the one unit (the
+  same 12 entries for q35's devices), a select entry per function on
+  the root bus, a range per root port's bus, and an alias range per
+  bus behind a PCI bridge: behind a pcie-pci-bridge the secondary bus's
+  device 0 (02:00.0 for bus 2), behind a conventional pci-bridge the
+  bridge's own id. Its DMA uses that alias: with only the alias's entry
+  translated, devices behind either bridge fault through it. A special
+  entry names the I/O APIC (00:14.0). No IVMD blocks, so IVMD handling
+  is host-tested only. Its IVinfo states no virtual address size.
+- Its unit is PCI function 00:02.0 with two MSI capabilities listed
+  (0x60, the first in the list and the one that works, and 0x58) and
+  an HT one: routed through 0x60 and EventIntEn set, a burst of 17
+  identical faults came as one interrupt (the thread clears EventLogInt
+  before it reads the log, so a later entry interrupts again).
 
 ### gala's DLLs
 

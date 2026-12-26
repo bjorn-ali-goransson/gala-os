@@ -7998,6 +7998,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("amd_iommu_net", "net: echo listening on port 7", NetClient::Echo),
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
+    ("amd_iommu_usb", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
     ("afd_slow_serve", "winsock_test: listening on port 7", NetClient::Echo),
@@ -20829,11 +20830,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x10, flags 0x",
             "): PCI function 00:02.0 of segment 0, its capability at 0x40, ",
+            "12 device entries (another block of the unit's is read)",
+            "iommu: 0xfed80000 serves 00:1f.2 (select; DTE setting 0x00)",
+            "iommu: 0xfed80000 serves 01:00.0-01:1f.7 (range; DTE setting 0x00)",
             "iommu: IVRS: 2 IOMMU block(s), 0 memory block(s), 40-bit physical addresses, ",
             "iommu: 0xfed80000: enabled: EFR 0x",
             " (65536 entries, all passthrough), command buffer at 0x",
             "; COMPLETION_WAIT answered in ",
             " us; command buffer running, event log running",
+            "msi: 00:02.0 1022:1419: MSI (capability at 0x60, ",
+            "iommu: 0xfed80000: event log on its interrupt: MSI vector ",
             "iommu: translation on (1 unit(s)): every device in passthrough (domain 1) until its driver gives it a domain",
             "boot: stopping after boot phase pci (stop_after)",
         ],
@@ -20854,8 +20860,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: fault: IO_PAGE_FAULT from ",
             "pcitest: iommu_fault: the device's write to the unmapped buffers at 0x",
             " faulted: an IO_PAGE_FAULT naming ",
+            ", read on the unit's interrupt (flags ",
             "statedump: iommu: 0xfed80000: control 0x",
-            "statedump: iommu: domain 2: 01:00.0 (pcitest): ",
+            "event log running, on its interrupt); ",
+            "statedump: iommu: domain 2: 01:00.0 (pcitest; requests as 01:00.0): ",
             "statedump: iommu: ",
             " fault(s), 0 overflow(s)",
             "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed",
@@ -20911,6 +20919,86 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "gui_test: ok",
             "exited with status 0x00000000",
             "1 resets",
+        ],
+    },
+    Scenario {
+        // disk_test on an ATA disk behind an AHCI HBA in a domain of its
+        // own (IOMMU_SCENARIOS, DISK_CONTROLLERS): its command list, FIS
+        // area, tables and data buffer mapped, nothing else. QEMU's
+        // emulated HBA sends its DMA through the IOMMU with nothing of
+        // its own to set (dma-remap=on is enough; WORKFLOW pitfall).
+        name: "amd_iommu_ahci",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 8086:2922 (ahci): domain ",
+            ": translated (4-level tables at 0x",
+            "disk: AHCI at ",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_test on an NVMe namespace, the controller in a domain of
+        // its own: admin and I/O queues, identify and data buffers.
+        name: "amd_iommu_nvme",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1b36:0010 (nvme): domain ",
+            ": translated (4-level tables at 0x",
+            "disk: NVMe at ",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // usb_net with the xHCI controller in a domain of its own: its
+        // rings, contexts, scratchpad and every transfer's buffer mapped;
+        // 64 KiB echoed through a USB Ethernet adapter (USB_NET_SCENARIOS).
+        name: "amd_iommu_usb",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1b36:000d (xhci): domain ",
+            ": translated (4-level tables at 0x",
+            "usb: CDC-ECM on port",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // Devices behind PCI bridges (IOMMU_BRIDGE_SCENARIOS): a
+        // conventional pci-bridge and a PCIe-to-PCI bridge, each with
+        // virtio-rngs behind it. QEMU's IVRS gives each bus an alias
+        // range (the pci-bridge's own id; the PCIe-to-PCI bridge's
+        // secondary bus, device 0); each device's domain is set on its
+        // alias and the fault check (`pcitest=iommu_fault`) faults only
+        // through it; the two behind one bridge share a domain
+        // (`iommu_shared`).
+        name: "amd_iommu_alias",
+        cmdline: "qemu_exit pcitest=iommu_fault,iommu_shared stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "-02:1f.7 (alias range): their requests carry 02:00.0's id (behind a bridge)",
+            "-03:1f.7 (alias range): their requests carry 00:04.0's id (behind a bridge)",
+            "iommu: 0xfed80000: event log on its interrupt: MSI vector ",
+            "iommu: 02:03.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "IVRS alias range entry), its requests carrying 02:00.0's id",
+            "iommu: 03:04.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "IVRS alias range entry), its requests carrying 00:04.0's id",
+            "pcitest: iommu_fault: ok",
+            ": domain 2, shared with 02:03.0: served by 0xfed80000",
+            "pcitest: iommu_shared: 02:03.0 and 02:05.0 (both 02:00.0) answered through domain 2",
+            "iommu: 02:03.0: left domain 2, which 02:05.0 keep",
+            "pcitest: iommu_shared: 02:05.0 still answered through domain 2 after 02:03.0 let go",
+            "iommu: 02:05.0 (pcitest): back to passthrough, domain 2 freed",
+            "pcitest: iommu_shared: ok",
+            "boot: stopping after boot phase pci (stop_after)",
         ],
     },
     Scenario {
@@ -21070,6 +21158,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("virtio_gpu_reset", "gui_test"),
     ("amd_iommu_gpu", "gui_test"),
     ("amd_iommu_disk", "disk_test"),
+    ("amd_iommu_ahci", "disk_test"),
+    ("amd_iommu_nvme", "disk_test"),
     ("gala_cli", "gala_cli_test"),
     ("gala_mcp", "mcp_test"),
     ("net_reset", "go_http"),
@@ -22388,6 +22478,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("touch", "needs a screen and QEMU's virtio-multitouch-pci, touched through QMP"),
     ("usb_tablet", "needs a screen and xHCI with QEMU's usb-tablet, moved through QMP"),
     ("usb_net", "needs xHCI and a USB network adapter"),
+    ("amd_iommu_usb", "needs xHCI and a USB network adapter, and QEMU's AMD-Vi IOMMU"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
@@ -24154,6 +24245,9 @@ fn run_vm_once(
     }
     if PCI_SCENARIOS.contains(&iso_scenario(iso)) {
         add_pci_test_devices(&mut cmd, iso_scenario(iso));
+    }
+    if IOMMU_BRIDGE_SCENARIOS.contains(&iso_scenario(iso)) {
+        add_bridged_rngs(&mut cmd);
     }
     // The sound device's output, written by QEMU and checked after the
     // run (SOUND_SCENARIOS).
@@ -30028,7 +30122,8 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
 
 /// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
 /// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
-const USB_NET_SCENARIOS: &[&str] = &["usb_net", "usb_dhcp_link", "nic_hotplug_test"];
+const USB_NET_SCENARIOS: &[&str] =
+    &["usb_net", "usb_dhcp_link", "nic_hotplug_test", "amd_iommu_usb"];
 
 /// QEMU's usb-net on netdev `n0`, on its own xHCI controller: device
 /// `nic0`, with the MAC address QEMU gives its first card (one added
@@ -30642,8 +30737,34 @@ const PCI_SCENARIOS: &[&str] = &[
 
 /// Scenarios whose machine has QEMU's AMD-Vi IOMMU (`add_iommu`;
 /// ARCHITECTURE "DMA remapping (AMD-Vi)").
-const IOMMU_SCENARIOS: &[&str] =
-    &["amd_iommu", "amd_iommu_fault", "amd_iommu_net", "amd_iommu_disk", "amd_iommu_gpu"];
+const IOMMU_SCENARIOS: &[&str] = &[
+    "amd_iommu",
+    "amd_iommu_fault",
+    "amd_iommu_net",
+    "amd_iommu_disk",
+    "amd_iommu_gpu",
+    "amd_iommu_ahci",
+    "amd_iommu_nvme",
+    "amd_iommu_usb",
+    "amd_iommu_alias",
+];
+
+/// IOMMU scenarios with devices behind PCI bridges (`add_bridged_rngs`).
+const IOMMU_BRIDGE_SCENARIOS: &[&str] = &["amd_iommu_alias"];
+
+/// Virtio-rngs behind PCI bridges: two behind a PCIe-to-PCI bridge (on a
+/// root port; its bus's requests carry the secondary bus's device 0) and
+/// one behind a conventional pci-bridge on the root bus (its bus's carry
+/// the bridge's own id), each sent through the IOMMU (IOMMU_VIRTIO_DEVICES'
+/// globals) - QEMU's IVRS lists both buses as alias ranges.
+fn add_bridged_rngs(cmd: &mut Command) {
+    cmd.args(["-device", "pcie-root-port,id=gala_rp9,chassis=9"]);
+    cmd.args(["-device", "pcie-pci-bridge,id=gala_pb,bus=gala_rp9"]);
+    cmd.args(["-device", "virtio-rng-pci,bus=gala_pb,addr=3"]);
+    cmd.args(["-device", "virtio-rng-pci,bus=gala_pb,addr=5"]);
+    cmd.args(["-device", "pci-bridge,id=gala_cb,chassis_nr=5"]);
+    cmd.args(["-device", "virtio-rng-pci,bus=gala_cb,addr=4"]);
+}
 
 /// The virtio devices xtask gives a machine, each made to send its DMA
 /// through the IOMMU in IOMMU_SCENARIOS (`iommu_platform=on`: QEMU's
@@ -30731,7 +30852,9 @@ enum Controller {
 const DISK_CONTROLLERS: &[(&str, Controller)] = &[
     ("disk_test_ahci", Controller::Ahci),
     ("disk_reset_ahci", Controller::Ahci),
+    ("amd_iommu_ahci", Controller::Ahci),
     ("disk_test_nvme", Controller::Nvme),
+    ("amd_iommu_nvme", Controller::Nvme),
     ("disk_reset_nvme", Controller::Nvme),
     ("persist_nvme", Controller::Nvme),
     ("hwreport_uefi", Controller::UsbStorage),
@@ -30878,6 +31001,26 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
     DiskScenario {
         // disk_test with virtio-blk in an IOMMU domain (IOMMU_SCENARIOS).
         name: "amd_iommu_disk",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // disk_test on AHCI in an IOMMU domain (IOMMU_SCENARIOS).
+        name: "amd_iommu_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // disk_test on NVMe in an IOMMU domain (IOMMU_SCENARIOS).
+        name: "amd_iommu_nvme",
         size: 16 << 20,
         host_mib: None,
         setup: disk_test_setup,
