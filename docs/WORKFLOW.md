@@ -1931,7 +1931,9 @@ test program runs in gala-um by default; if it cannot (child processes,
 a network card, a disk), add it to `NOT_IN_UM` with the reason. A
 scenario with a kernel flag gala-um does not apply (anything not in
 `UM_FLAGS`: `start=`, `as=`, `events=`, ...) is left out by rule, and
-`um_command` refuses it; um-test's last lines list every program
+`um_command` refuses it. So is one that ships a LINUX_ROOTS tree (a
+module whose host path is a directory, `target/prebuilt/radv/usr/`):
+gala-um's `--module=` places single files. um-test's last lines list every program
 scenario it did not run and why (`um_gap`).
 
 - **gala-um's modules are the checked-in ones**: it ships

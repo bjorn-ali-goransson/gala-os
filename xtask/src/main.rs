@@ -21950,6 +21950,15 @@ fn um_gap(s: &Scenario) -> Option<String> {
                  programs: {base})"
             ));
         }
+        // A LINUX_ROOTS tree (a module whose host path is a directory,
+        // `target/prebuilt/radv/usr/`): gala-um's `--module=` places one
+        // file, so the tree's libraries would not be there and the run
+        // would fail with `reading ...: Is a directory`.
+        if let Some((tree, _)) = extra_modules(s.name).iter().find(|(f, _)| f.ends_with('/')) {
+            return Some(format!(
+                "a directory tree of files ({tree}): gala-um's --module= places single files"
+            ));
+        }
         if LX_FORKS.contains(&s.name) {
             return Some(
                 "a Linux program that forks (gala-um runs one process: its fork fails with \
