@@ -661,9 +661,11 @@ int main(void) {
         curl_checks();
         nginx_checks();
     }
+    /* Defined in the block tcc does not build (tcc_self compiles this
+     * file with tcc, whose headers declare neither function). */
+    mesa_checks();
 #endif
 
-    mesa_checks();
     printf("msvcrt_test: ok\n");
     return 0;
 }
