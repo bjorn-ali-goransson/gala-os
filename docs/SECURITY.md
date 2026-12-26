@@ -504,7 +504,10 @@ NT side"):
 - **Resources are charged.** A buffer object's pages are charged to
   the creating process's nonpaged-pool quota (R6) for the object's
   life, wherever its handles or dma-bufs went; a handle table holds at
-  most 2^20 entries; an ioctl's argument copy is bounded (4 MiB). A
+  most 2^20 entries; an ioctl's argument copy is bounded (4 MiB);
+  SYNCOBJ_EVENTFD registrations are at most 4096 a device and 256 a
+  process, and notify only a descriptor or event handle the caller
+  itself passed (an event handle needs EVENT_MODIFY_STATE). A
   program cannot exhaust the kernel through the device beyond its
   quota.
 - **Privilege**: a context above NORMAL priority needs root (Linux's
@@ -532,6 +535,27 @@ eight of an open, then counted in its close line), so a program probing
 another's objects is visible in the log; a refused open is a `gpu: open
 refused: pid P (name) NODE: why` warning naming the token's integrity,
 the DACL or the check's status.
+
+## Devices' memory access (DMA)
+
+A device writes and reads memory itself, below every check above: a
+device driven for a program (a GPU running its shaders, a network
+card) or a buggy device reaches whatever its addresses name. Where the
+machine has an AMD-Vi IOMMU (ARCHITECTURE "DMA remapping (AMD-Vi)")
+gala confines a device to what its driver gave it: each virtio device
+is in a domain of its own whose page tables map only its queues and
+buffers, a page leaves the domain (and the IOMMU's caches) before the
+allocator gets it back, and an access to anything else is refused by
+the IOMMU and logged (`iommu: fault: ...`). That is what makes a
+program's data unreachable to a device that was never given it.
+
+Not yet confined: AHCI, NVMe and xHCI controllers (passthrough: they
+reach all of memory, as with no IOMMU), a device behind a conventional
+PCI bridge, every device on a machine whose IVRS has IVMD ranges, and
+any machine without an AMD-Vi IOMMU (Intel's VT-d has no driver).
+Interrupts are not remapped, so a device can still send any MSI it
+likes. The AMD card's driver is to allocate through its own domain
+before untrusted programs submit work to the card (ROADMAP AMD A6).
 
 ## Sessions
 

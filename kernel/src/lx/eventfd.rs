@@ -10,7 +10,9 @@
 //!   0xffff_ffff_ffff_ffff (EINVAL); while the sum would pass `MAX`
 //!   (0xffff_ffff_ffff_fffe) it blocks (EAGAIN with O_NONBLOCK);
 //! - **poll**: readable while the counter is above 0, writable while 1
-//!   can still be added (`readiness`).
+//!   can still be added (`readiness`);
+//! - **the kernel's signal** (`EventFd::signal`, a GPU sync object's
+//!   SYNCOBJ_EVENTFD): adds 1 without blocking, saturating at `MAX`.
 //!
 //! Readers and writers wait on the eventfd's `Waiters` (the core's, as
 //! AF_UNIX sockets have; `poll::Watch` puts poll, select and epoll waits
@@ -64,6 +66,19 @@ impl EventFd {
 
     pub fn changes(&self) -> u64 {
         self.state.lock().changes
+    }
+
+    /// The kernel's own write of 1 (a GPU sync object's point signalled:
+    /// SYNCOBJ_EVENTFD, `gpu::Notify`): it never blocks, and a counter at
+    /// `MAX` stays there (the count saturates, as a kernel signal of an
+    /// eventfd does on Linux rather than wait for a reader).
+    pub fn signal(&self) {
+        {
+            let mut c = self.state.lock();
+            c.value = c.value.saturating_add(1).min(MAX);
+            c.changes = c.changes.wrapping_add(1);
+        }
+        self.waiters.wake_all();
     }
 }
 

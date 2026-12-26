@@ -22,7 +22,9 @@
 //!   opens (and processes) only as file descriptors: PRIME for buffers,
 //!   a sync object's fd or a sync file for fences (SECURITY "GPU
 //!   objects");
-//! - **fences and sync objects** (`sync`).
+//! - **fences and sync objects** (`sync`), and SYNCOBJ_EVENTFD's
+//!   registrations, which the device keeps and looks at after every
+//!   change (`Device::watch`, `Notify`).
 //!
 //! Enabled by the command line: `amdgpu=sim` makes the sim device; with
 //! no `amdgpu=` there is no GPU and no /dev/dri.
@@ -162,6 +164,31 @@ impl Backend for Sim {
     }
 }
 
+/// What a SYNCOBJ_EVENTFD registration notifies: an eventfd on the
+/// render node (its count goes up by one), an NT event on `\Device\Gpu0`
+/// (set, as NtSetEvent sets it: ARCHITECTURE "The NT side").
+pub enum Notify {
+    EventFd(KArc<crate::lx::eventfd::EventFd>),
+    Event(ObjectRef),
+}
+
+impl Notify {
+    fn notify(&self) {
+        match self {
+            Notify::EventFd(e) => e.signal(),
+            Notify::Event(o) => {
+                crate::nt::wait::set_signal(o, 1);
+            }
+        }
+    }
+}
+
+/// The most SYNCOBJ_EVENTFD registrations waiting on one device, and on
+/// it for one process (ENOMEM past either: what an allocation the
+/// kernel refuses gives; the list is bounded like every table).
+pub const MAX_WATCHES: usize = 4096;
+pub const MAX_WATCHES_PER_PROCESS: usize = 256;
+
 /// Where buffer objects' mmap offsets start (DRM's
 /// DRM_FILE_PAGE_OFFSET_START: above any 32-bit offset).
 pub const MMAP_OFFSET_START: u64 = 1 << 32;
@@ -182,6 +209,13 @@ pub struct Device {
     /// Every open, for `gala gpu`.
     clients: IrqMutex<Vec<KArc<open::Client>>>,
     pub submissions: AtomicU64,
+    /// Submissions whose IBs were on more than one ring (gangs).
+    pub gangs: AtomicU64,
+    /// SYNCOBJ_EVENTFD registrations waiting for their point, and how
+    /// many have fired and been dropped unfired (their object gone).
+    watches: IrqMutex<Vec<sync::Watch<Notify>>>,
+    pub watches_fired: AtomicU64,
+    pub watches_dropped: AtomicU64,
     /// Threads waiting for a fence or a sync object to change, and the
     /// count of changes (a waiter that saw one count and finds another
     /// after it joined does not sleep: `changed`).
@@ -203,20 +237,85 @@ impl Device {
             offsets: IrqMutex::new(Vec::new()),
             clients: IrqMutex::new(Vec::new()),
             submissions: AtomicU64::new(0),
+            gangs: AtomicU64::new(0),
+            watches: IrqMutex::new(Vec::new()),
+            watches_fired: AtomicU64::new(0),
+            watches_dropped: AtomicU64::new(0),
             waiters: Waiters::new(),
             wakers: IrqMutex::new(Vec::new()),
             changes: AtomicU64::new(0),
         }
     }
 
-    /// A fence or a sync object changed: every waiter looks again.
+    /// A fence or a sync object changed: every waiter looks again, and
+    /// every SYNCOBJ_EVENTFD registration (`sweep`).
     pub fn changed(&self) {
+        self.sweep();
         self.changes.fetch_add(1, Ordering::AcqRel);
         self.waiters.wake_all();
         let wakers = core::mem::take(&mut *self.wakers.lock());
         for w in wakers.iter() {
             crate::nt::wait::set_signal(w, 1);
         }
+    }
+
+    /// SYNCOBJ_EVENTFD: notifies `target` once `point` of `obj` is
+    /// signalled (`available`: has a fence), at once if it is now.
+    pub fn watch(
+        &self,
+        obj: KArc<sync::Syncobj>,
+        point: u64,
+        available: bool,
+        target: Notify,
+        pid: u64,
+    ) -> Result<(), u16> {
+        {
+            let mut list = self.watches.lock();
+            let mine = list.iter().filter(|w| w.pid == pid).count();
+            if list.len() >= MAX_WATCHES || mine >= MAX_WATCHES_PER_PROCESS {
+                log!(
+                    "gpu: pid {pid} SYNCOBJ_EVENTFD refused: {} registrations waiting ({mine} of its own; at most {MAX_WATCHES}, {MAX_WATCHES_PER_PROCESS} a process)",
+                    list.len()
+                );
+                return Err(ENOMEM);
+            }
+            list.try_push(sync::Watch { obj, point, available, target, pid })
+                .map_err(|_| ENOMEM)?;
+        }
+        self.sweep();
+        Ok(())
+    }
+
+    /// Notifies and ends the registrations whose point is reached, and
+    /// ends unnotified those whose object only they hold (a line each,
+    /// the first few: nothing can signal them any more).
+    fn sweep(&self) {
+        let mut list = self.watches.lock();
+        if list.is_empty() {
+            return;
+        }
+        sync::sweep(
+            &mut list,
+            |w| {
+                w.target.notify();
+                self.watches_fired.fetch_add(1, Ordering::Relaxed);
+            },
+            |w| {
+                let n = self.watches_dropped.fetch_add(1, Ordering::Relaxed);
+                if n < 8 {
+                    log!(
+                        "gpu: pid {} SYNCOBJ_EVENTFD at point {} dropped unsignalled: its sync object has no handle or fd left",
+                        w.pid,
+                        w.point
+                    );
+                }
+            },
+        );
+    }
+
+    /// Registrations waiting (`gala gpu`).
+    pub fn watching(&self) -> usize {
+        self.watches.lock().len()
     }
 
     /// Sets `event` at the next change (an NT waiter's).
@@ -296,6 +395,16 @@ impl Device {
             used[2] >> 10,
             self.submissions.load(Ordering::Relaxed)
         )?;
+        let gangs = self.gangs.load(Ordering::Relaxed);
+        let fired = self.watches_fired.load(Ordering::Relaxed);
+        let dropped = self.watches_dropped.load(Ordering::Relaxed);
+        let waiting = self.watching();
+        if gangs + fired + dropped + waiting as u64 > 0 {
+            writeln!(
+                out,
+                "  gangs {gangs}; eventfd registrations: {waiting} waiting, {fired} fired, {dropped} dropped"
+            )?;
+        }
         let clients = self.clients.lock();
         if clients.is_empty() {
             writeln!(out, "  no opens")?;

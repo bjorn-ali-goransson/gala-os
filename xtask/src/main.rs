@@ -58,6 +58,7 @@ mod galavm;
 mod gentrace;
 mod lint;
 mod lx_expect;
+mod mesa;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
@@ -84,7 +85,7 @@ mod sound;
 mod triage;
 mod trust;
 
-use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot};
+use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot, MESA_BUILD_DEBS};
 use pins::prebuilt::{
     AMDGPU_FIRMWARE, AMDGPU_FIRMWARE_COMMIT, AMDGPU_FIRMWARE_TAG, AMDGPU_FIRMWARE_URL,
     OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
@@ -134,6 +135,19 @@ fn fetch_debs() -> Result {
                 fetch_deb(&deb, arm64)?;
             }
         }
+    }
+    // What `cargo xtask mesa` builds Linux's RADV against (amd64 only).
+    for deb in MESA_BUILD_DEBS {
+        let name = deb.pool.rsplit('/').next().unwrap_or(deb.pool).to_string();
+        if !wanted.insert(name.clone()) {
+            continue;
+        }
+        if cache.join(&name).exists() {
+            have += 1;
+        } else {
+            fetched += 1;
+        }
+        fetch_deb(deb, false)?;
     }
     for p in PREBUILT {
         let Some(deb) = ubuntu_deb(p) else { continue };
@@ -1372,6 +1386,79 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("vk_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("vk_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("vk_test", "user/bin/vk_test.exe", "gala"),
+    // radv_win (ROADMAP AMD): user/lx/radv_test built for Windows,
+    // on RADV built for Windows with gala's winsys (`cargo xtask mesa
+    // windows`, target/prebuilt/radv-win) through the Khronos loader,
+    // registered as a driver installs it (user/mesa/radv.regseed).
+    ("radv_win", "ntdll.dll", "Windows/System32"),
+    ("radv_win", "kernel32.dll", "Windows/System32"),
+    ("radv_win", "msvcrt.dll", "Windows/System32"),
+    ("radv_win", "user32.dll", "Windows/System32"),
+    ("radv_win", "gdi32.dll", "Windows/System32"),
+    ("radv_win", "advapi32.dll", "Windows/System32"),
+    ("radv_win", "bcryptprimitives.dll", "Windows/System32"),
+    ("radv_win", "cfgmgr32.dll", "Windows/System32"),
+    ("radv_win", "dxgi.dll", "Windows/System32"),
+    ("radv_win", "shell32.dll", "Windows/System32"),
+    ("radv_win", "shlwapi.dll", "Windows/System32"),
+    ("radv_win", "ole32.dll", "Windows/System32"),
+    (
+        "radv_win",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("radv_win", "target/prebuilt/radv-win/bin/vulkan_radeon.dll", "Windows/System32"),
+    ("radv_win", "target/prebuilt/radv-win/bin/radeon_icd.x86_64.json", "Windows/System32"),
+    ("radv_win", "target/prebuilt/radv-win/bin/amdgpu.ids", "Windows/System32"),
+    ("radv_win", "user/mesa/radv.regseed", "registry"),
+    ("radv_win", "user/bin/radv_win_test.exe", "gala"),
+    // radv_wsi (ROADMAP AMD): the same RADV presenting to a window
+    // through the Win32 WSI's GDI path (user/radv_wsi_test); radv_wsi_lvp
+    // the same program on lavapipe, which executes what it is given.
+    ("radv_wsi", "ntdll.dll", "Windows/System32"),
+    ("radv_wsi", "kernel32.dll", "Windows/System32"),
+    ("radv_wsi", "msvcrt.dll", "Windows/System32"),
+    ("radv_wsi", "user32.dll", "Windows/System32"),
+    ("radv_wsi", "gdi32.dll", "Windows/System32"),
+    ("radv_wsi", "advapi32.dll", "Windows/System32"),
+    ("radv_wsi", "bcryptprimitives.dll", "Windows/System32"),
+    ("radv_wsi", "cfgmgr32.dll", "Windows/System32"),
+    ("radv_wsi", "dxgi.dll", "Windows/System32"),
+    ("radv_wsi", "shell32.dll", "Windows/System32"),
+    ("radv_wsi", "shlwapi.dll", "Windows/System32"),
+    ("radv_wsi", "ole32.dll", "Windows/System32"),
+    (
+        "radv_wsi",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("radv_wsi", "target/prebuilt/radv-win/bin/vulkan_radeon.dll", "Windows/System32"),
+    ("radv_wsi", "target/prebuilt/radv-win/bin/radeon_icd.x86_64.json", "Windows/System32"),
+    ("radv_wsi", "target/prebuilt/radv-win/bin/amdgpu.ids", "Windows/System32"),
+    ("radv_wsi", "user/mesa/radv.regseed", "registry"),
+    ("radv_wsi", "user/bin/radv_wsi_test.exe", "gala"),
+    ("radv_wsi_lvp", "ntdll.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "kernel32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "msvcrt.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "user32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "gdi32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "advapi32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "bcryptprimitives.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "cfgmgr32.dll", "Windows/System32"),
+    // The loader verifies registered drivers through a DXGI factory.
+    ("radv_wsi_lvp", "dxgi.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "shell32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "shlwapi.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "ole32.dll", "Windows/System32"),
+    (
+        "radv_wsi_lvp",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("radv_wsi_lvp", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("radv_wsi_lvp", "user/mesa/lavapipe.regseed", "registry"),
+    ("radv_wsi_lvp", "user/bin/radv_wsi_test.exe", "gala"),
     // vk_share_test (GPU G2): the same stack as vk_test, plus gala's
     // Vulkan layer, which gives the software driver the win32 external
     // memory DXVK needs for a shared texture, and the kernel's
@@ -1878,6 +1965,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // amdgpu drm-shim, the Khronos loader and their libraries) as a tree.
     ("lx_radv", "user/lx/bin/radv_test", "lx"),
     ("radv", "target/prebuilt/radv/usr/", "usr"),
+    // RADV built from Mesa's pinned source (`cargo xtask mesa linux`,
+    // xtask/src/mesa.rs): the driver and its manifest as a locally built
+    // Mesa installs them, under /usr/local beside Ubuntu's.
+    ("radv_src", "target/prebuilt/radv-src/usr/local/", "usr/local"),
     // llama.cpp's Vulkan backend on Mesa's lavapipe (ROADMAP AMD, the
     // user-space proof): user/lx/llama_test, the model it generates with
     // (PREBUILT "stories260k") and LINUX_ROOTS "llama" (llama.cpp, ggml,
@@ -4850,6 +4941,8 @@ commands:
                compare with Windows: bench [<bench-windows.txt from run-all.ps1>]
   lx-expect    run the Linux test programs (user/lx) on this Linux host and compare
                with their expected.txt: lx-expect [--record] [--no-build] [--runs N] [<test>...]
+  mesa         build Mesa's RADV from its pinned source release into
+               ~/.cache/gala-mesa (ROADMAP AMD): mesa [linux|windows] (default both)
   alloc-audit  find infallible allocations in the kernel's machine code (calls that
                abort on out-of-memory: Vec::clone, collect, ...; clippy cannot see
                them): alloc-audit [kernel ELF] [--all: also growth after try_reserve]
@@ -5030,6 +5123,7 @@ fn main() -> ExitCode {
         }
         Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
         Some("qemu") => build_qemu(),
+        Some("mesa") => mesa::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),
         Some("alloc-audit") => alloc_audit(
@@ -6517,6 +6611,15 @@ fn fetch_prebuilt(path: &str) -> Result {
     let _guard = FETCH.lock().unwrap_or_else(|e| e.into_inner());
     let full = root().join(path);
     let name = path.split('/').nth(2).ok_or(format!("bad prebuilt path {path}"))?;
+    // Mesa's RADV built from source (`cargo xtask mesa`), staged from its
+    // cache.
+    if let Some(b) = match name {
+        "radv-src" => Some(mesa::Build::Linux),
+        "radv-win" => Some(mesa::Build::Windows),
+        _ => None,
+    } {
+        return mesa::stage(b, &root().join("target/prebuilt").join(name));
+    }
     if let Some(r) = LINUX_ROOTS.iter().find(|r| r.name == name) {
         return fetch_linux_root(r, path, false);
     }
@@ -7776,6 +7879,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "usb_tablet",
     "virtio_gpu",
     "virtio_gpu_reset",
+    "amd_iommu_gpu",
     "filezilla",
     "console_window",
     "console_attach",
@@ -7799,7 +7903,7 @@ const UEFI_SCENARIOS: &[&str] = &[
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
 /// firmware's framebuffer is not shown once the kernel runs) instead of
 /// QEMU's standard VGA; ARCHITECTURE "Plan: graphics and GPU".
-const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset"];
+const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset", "amd_iommu_gpu"];
 
 /// Scenarios whose machine has a virtio sound device (QEMU's
 /// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
@@ -7892,6 +7996,7 @@ enum NetClient {
 /// xtask then runs.
 const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
+    ("amd_iommu_net", "net: echo listening on port 7", NetClient::Echo),
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
@@ -9238,6 +9343,9 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     };
     cmd.args(["-machine", machine, "-cpu", "max", "-m", &format!("{memory}M"), "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
+    if IOMMU_SCENARIOS.contains(&iso_scenario(iso)) {
+        add_iommu(&mut cmd);
+    }
     // A USB keyboard and mouse on QEMU's xHCI controller.
     if USB_INPUT_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-device", "qemu-xhci,id=xhci"]).args([
@@ -19948,6 +20056,113 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // user/lx/radv_test on the kernel's render node (`amdgpu=sim`) with
+        // RADV built from Mesa's pinned source (ROADMAP AMD, A0's
+        // source build; `cargo xtask mesa linux`: ACO without LLVM) in
+        // place of Ubuntu's: the loader is pointed at its manifest alone
+        // and the library is found first. Its transcript
+        // (user/lx/radv_test/lx_radv_src.txt, real Linux's: lx-expect
+        // runs the same build) is lx_radv's but for driverInfo, which
+        // carries Ubuntu's package version in Ubuntu's build.
+        name: "lx_radv_src",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/radv_test lxargs=./radv_test lxenv=LD_LIBRARY_PATH=/usr/local/lib/x86_64-linux-gnu%20VK_DRIVER_FILES=/usr/local/share/vulkan/icd.d/radeon_icd.json%20MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: renderD128 sim",
+            "gpu: open renderD128 by pid",
+            "stdout: driverInfo = Mesa 26.0.3",
+            "stdout: pipeline: compiled",
+            "gpu: cs pid",
+            "stdout: dispatch: fence signalled",
+            "run: end /lx/radv_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/lx/radv_test built for Windows (user/radv_win_test) on the
+        // kernel's sim device (`amdgpu=sim`, \\.\Gpu0) with RADV built
+        // for Windows (ROADMAP AMD; `cargo xtask mesa windows`, gala's
+        // winsys user/radv_gala over GalaGpu): the Khronos loader finds
+        // the ICD through the registry, RADV opens the device, compiles
+        // the compute shader with ACO and submits the dispatch. Its lines
+        // are Linux's (user/lx/radv_test/lx_radv_src.txt, the same build
+        // of Mesa's on Linux); the program's loader line keeps the Linux
+        // library's name (user/radv_win_test/dlfcn.h).
+        name: "radv_win",
+        cmdline: "qemu_exit amdgpu=sim run=radv_win_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu: renderD128 sim",
+            "loader: libvulkan.so.1 loaded",
+            "physical devices = 1",
+            "deviceName = AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "driverInfo = Mesa 26.0.3",
+            "device: created",
+            "buffer: 256 elements in memory type 2, mapped, written",
+            "pipeline: compiled",
+            "  statistic Instructions = 11",
+            "gpu: cs pid",
+            "dispatch: fence signalled",
+            "radv_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // RADV for Windows presenting to a window (ROADMAP AMD;
+        // user/radv_wsi_test): a VK_KHR_win32_surface swapchain of 200 x
+        // 120 in a 398 x 266 client on the sim device, two frames cleared,
+        // presented and read back from the window through GDI. RADV's
+        // Win32 WSI is a software device's (gala-winsys.patch): the
+        // swapchain image's CPU copy is copied into a DIB section and
+        // StretchBlt into the window. The sim executes nothing (the
+        // program measures it: "submissions executed: no"), so the copy
+        // holds what no command wrote, zeros: a black rectangle of the
+        // swapchain's extent at the client's origin, the class's
+        // background around it. radv_wsi_lvp is the same program on
+        // lavapipe, where the frames arrive in their colours.
+        name: "radv_wsi",
+        cmdline: "qemu_exit amdgpu=sim presenter=test run=radv_wsi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu: renderD128 sim",
+            "radv_wsi_test: device AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "radv_wsi_test: submissions executed: no (0x01020304)",
+            "radv_wsi_test: window background 0x804020",
+            "radv_wsi_test: client 398x266, surface 398x266",
+            // Each present is the WSI's copy of the image into its
+            // buffer, submitted on the presenting queue (gfx, ring 0)
+            // after the frame's clear, waiting for its semaphore.
+            "1 waits, 2 signals (sim: signalled, not executed)",
+            "radv_wsi_test: frame 1: window 0x000000 0x000000, outside 0x804020 0x804020 (want 0x000000)",
+            "radv_wsi_test: frame 2: window 0x000000 0x000000, outside 0x804020 0x804020 (want 0x000000)",
+            "radv_wsi_test: presented",
+            "xtask: screen ok",
+            "radv_wsi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // radv_wsi's program on lavapipe (vk_test's stack): the positive
+        // control of its checks, a device that executes the clears, so
+        // the window shows each frame's colour where radv_wsi's is black.
+        name: "radv_wsi_lvp",
+        cmdline: "qemu_exit presenter=test run=radv_wsi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "radv_wsi_test: device llvmpipe",
+            "radv_wsi_test: submissions executed: yes (0x5a5a5a5a)",
+            "radv_wsi_test: window background 0x804020",
+            "radv_wsi_test: client 398x266, surface 398x266",
+            "radv_wsi_test: frame 1: window 0x336699 0x336699, outside 0x804020 0x804020 (want 0x336699)",
+            "radv_wsi_test: frame 2: window 0xffcc00 0xffcc00, outside 0x804020 0x804020 (want 0xffcc00)",
+            "radv_wsi_test: presented",
+            "xtask: screen ok",
+            "radv_wsi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // `gala gpu` (ROADMAP AMD): GalaTasks op 5's report of the sim
         // GPU, the device and its heaps with no open of it.
         name: "gala_gpu",
@@ -19965,8 +20180,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // user/gpu_test (ROADMAP AMD): amdgpu's interface for Windows
         // programs, \Device\Gpu0 and GalaGpu's IOCTLs on the sim backend
         // (ARCHITECTURE "The NT side"), drm_test's coverage call for call:
-        // a Low-integrity token refused, `gala gpu` listing the open, a
-        // child seeing none of its objects but the two passed to it.
+        // a Low-integrity token refused, MAX_IBS, a submission to more
+        // than one ring, GEM_VA's sync objects, SYNCOBJ_EVENTFD with an
+        // event, `gala gpu` listing the open, a child seeing none of its
+        // objects but the two passed to it.
         name: "gpu_test",
         cmdline: "qemu_exit amdgpu=sim run=gpu_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -19974,9 +20191,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "gpu: open \\Device\\Gpu0 by pid 4 (gpu_test.exe)",
             "gpu: open refused: pid 4 (gpu_test.exe)",
             "gpu_test: \\Device\\Gpu0 opened; a Low-integrity token refused",
-            "gpu_test: INFO: gfx1201 (0x7550), compute rings 0xf, answers cut at return_size",
+            "gpu_test: INFO: gfx1201 (0x7550), compute rings 0xf, MAX_IBS, answers cut at return_size",
             "gpu: cs pid 4",
             "gpu_test: a submission signalled its sync object; the waits before it timed out",
+            "gpu_test: a submission to more than one ring: the last IB's ring leads, 4 rings and MAX_IBS at most",
+            "gpu_test: GEM_VA's sync objects: a timeline point and a fence out, inputs checked",
+            "gpu_test: SYNCOBJ_EVENTFD: an event set once when the point signals",
             "gpu_test: handles: a buffer as a section, a sync object, a sync file",
             "  pid 4 (gpu_test.exe) \\Device\\Gpu0: 2 buffers",
             "gpu_test child: ok",
@@ -20592,8 +20812,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // Step 5's start: QEMU's AMD-Vi IOMMU (amd-iommu on q35) found
-        // through the firmware's IVRS and logged, not enabled.
+        // Step 5: QEMU's AMD-Vi IOMMU (amd-iommu on q35) found through
+        // the firmware's IVRS and brought up: device table (every device
+        // passthrough), command buffer (a COMPLETION_WAIT answered),
+        // event log; translation on.
         name: "amd_iommu",
         cmdline: "qemu_exit stop_after=pci",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -20601,8 +20823,87 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x10, flags 0x",
             "): PCI function 00:02.0 of segment 0, its capability at 0x40, ",
             "iommu: IVRS: 2 IOMMU block(s), 0 memory block(s), 40-bit physical addresses, ",
-            "; not enabled (devices' DMA is not remapped)",
+            "iommu: 0xfed80000: enabled: EFR 0x",
+            " (65536 entries, all passthrough), command buffer at 0x",
+            "; COMPLETION_WAIT answered in ",
+            " us; command buffer running, event log running",
+            "iommu: translation on (1 unit(s)): every device in passthrough (domain 1) until its driver gives it a domain",
             "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 5: a deliberate fault. The virtio-rng (its DMA through the
+        // IOMMU: iommu_platform=on) in a domain of its own: a request
+        // answered through the domain's tables, then its buffers unmapped
+        // and a request posted: the device's write faults, and the event
+        // log's IO_PAGE_FAULT, decoded, names it.
+        name: "amd_iommu_fault",
+        cmdline: "qemu_exit pcitest=iommu_fault stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            "iommu: 01:00.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "pcitest: iommu_fault: a request answered through domain 2's tables (64 bytes at 0x",
+            "iommu: fault: IO_PAGE_FAULT from ",
+            "pcitest: iommu_fault: the device's write to the unmapped buffers at 0x",
+            " faulted: an IO_PAGE_FAULT naming ",
+            "statedump: iommu: 0xfed80000: control 0x",
+            "statedump: iommu: domain 2: 01:00.0 (pcitest): ",
+            "statedump: iommu: ",
+            " fault(s), 0 overflow(s)",
+            "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed",
+            "pcitest: iommu_fault: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 5 with gala's drivers: net_echo with the IOMMU translating
+        // (IOMMU_SCENARIOS): virtio-net and the event stream's virtio
+        // console each in a domain of their own, 64 KiB echoed through
+        // queues the domain maps and nothing else.
+        name: "amd_iommu_net",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1af4:1041 (virtio-net): domain ",
+            ": translated (4-level tables at 0x",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // disk_test on virtio-blk in a domain of its own (its requests'
+        // slots and rings mapped, nothing else).
+        name: "amd_iommu_disk",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1af4:1042 (virtio-blk): domain ",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // virtio_gpu_reset with virtio-gpu in a domain of its own: its
+        // queues and every resource's backing mapped as allocated; the
+        // reset frees the old queues (unmapped, the IOMMU's caches
+        // invalidated) and maps new ones; the screen check still passes.
+        name: "amd_iommu_gpu",
+        cmdline: "qemu_exit wallpaper=night display=virtio gpureset=30 run=gui_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1af4:1050 (virtio-gpu): domain ",
+            "display: virtio-gpu at",
+            "display: resetting virtio-gpu under the driver (gpureset=30)",
+            "gui_test: painted",
+            "xtask: screen ok",
+            "gui_test: ok",
+            "exited with status 0x00000000",
+            "1 resets",
         ],
     },
     Scenario {
@@ -20760,6 +21061,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("virtio_gpu", "gui_test"),
     ("gui_test_headless", "gui_test"),
     ("virtio_gpu_reset", "gui_test"),
+    ("amd_iommu_gpu", "gui_test"),
+    ("amd_iommu_disk", "disk_test"),
     ("gala_cli", "gala_cli_test"),
     ("gala_mcp", "mcp_test"),
     ("net_reset", "go_http"),
@@ -20973,6 +21276,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("lx_radv_kernel", "radv"),
     ("lx_radv_kernel", "wayland_client"),
     ("lx_radv_kernel", "glibc"),
+    ("lx_radv_src", "lx_radv"),
+    ("lx_radv_src", "radv"),
+    ("lx_radv_src", "radv_src"),
+    ("lx_radv_src", "wayland_client"),
+    ("lx_radv_src", "glibc"),
 ];
 
 /// Scenarios that also ship the whole 64-bit system a full image has
@@ -21317,6 +21625,7 @@ fn own_devices(name: &str) -> bool {
         SOUND_SCENARIOS,
         SOUND_CAPTURE_SCENARIOS,
         PCI_SCENARIOS,
+        IOMMU_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -27684,6 +27993,47 @@ const OFFICE_EXCEL_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// radv_wsi's window (user/radv_wsi_test), at vk_test's place: 400 x 300
+/// at (100, 100), client 398 x 266 from (101, 133). The swapchain's 200 x
+/// 120 rectangle at the client's origin is in the second frame's colour,
+/// the class's background (0x804020) right of it and below it; then a
+/// click there ends the program.
+macro_rules! radv_wsi_screen {
+    ($frame:expr) => {
+        ScreenCheck {
+            marker: "radv_wsi_test: presented",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &[],
+                    pixels: &[
+                        PixelCheck::At(101 + 4, 133 + 4, $frame),
+                        PixelCheck::At(101 + 199, 133 + 119, $frame),
+                        PixelCheck::At(101 + 200, 133 + 60, 0x804020),
+                        PixelCheck::At(101 + 100, 133 + 120, 0x804020),
+                        PixelCheck::At(101 + 390, 133 + 260, 0x804020),
+                    ],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &[
+                        "mouse_move -255 -94",
+                        "mouse_move -85 0",
+                        "mouse_button 1",
+                        "mouse_button 0",
+                    ],
+                    pixels: &[],
+                },
+            ],
+        }
+    };
+}
+/// On the sim device nothing executes: the frame is the zeros of the
+/// swapchain image's CPU copy, black.
+const RADV_WSI_SCREEN: ScreenCheck = radv_wsi_screen!(0x000000);
+/// On lavapipe the second frame's clear colour.
+const RADV_WSI_LVP_SCREEN: ScreenCheck = radv_wsi_screen!(0xffcc00);
+
 const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     (
         // Chromium's window at (0, 0), 800 x 600, its page (window.html)
@@ -28031,6 +28381,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     // RESOURCE_FLUSH; the second resets the device midway (gpureset=).
     ("virtio_gpu", GUI_TEST_SCREEN),
     ("virtio_gpu_reset", GUI_TEST_SCREEN),
+    ("amd_iommu_gpu", GUI_TEST_SCREEN),
     // The same on a headless desktop (`presenter=test`, a BIOS boot with
     // no screen): the pixels are the Test presenter's frame in the
     // guest's memory (`dump_frame`), not a screendump.
@@ -28067,6 +28418,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    ("radv_wsi", RADV_WSI_SCREEN),
+    ("radv_wsi_lvp", RADV_WSI_LVP_SCREEN),
     (
         // GPU G2: d3d11_test's frame (DXVK on lavapipe), presented through
         // a DXGI swap chain into its 400 x 300 window at (100, 100),
@@ -30277,7 +30630,47 @@ const PCI_SCENARIOS: &[&str] = &[
     "arm_pci_bar64",
     "arm_wc_map",
     "amd_iommu",
+    "amd_iommu_fault",
 ];
+
+/// Scenarios whose machine has QEMU's AMD-Vi IOMMU (`add_iommu`;
+/// ARCHITECTURE "DMA remapping (AMD-Vi)").
+const IOMMU_SCENARIOS: &[&str] =
+    &["amd_iommu", "amd_iommu_fault", "amd_iommu_net", "amd_iommu_disk", "amd_iommu_gpu"];
+
+/// The virtio devices xtask gives a machine, each made to send its DMA
+/// through the IOMMU in IOMMU_SCENARIOS (`iommu_platform=on`: QEMU's
+/// virtio devices otherwise reach guest memory directly, whatever the
+/// IOMMU's tables say, and offer VIRTIO_F_ACCESS_PLATFORM only with it),
+/// and modern-only (`disable-legacy=on`), which iommu_platform needs.
+const IOMMU_VIRTIO_DEVICES: &[&str] = &[
+    "virtio-net-pci",
+    "virtio-blk-pci",
+    "virtio-gpu-pci",
+    "virtio-serial-pci",
+    "virtio-rng-pci",
+    "virtio-sound-pci",
+    "virtio-keyboard-pci",
+    "virtio-mouse-pci",
+    "virtio-tablet-pci",
+    "virtio-multitouch-pci",
+];
+
+/// QEMU's AMD-Vi IOMMU (`amd-iommu` on q35: its own PCI function at
+/// 00:02.0 and an IVRS the firmware passes on), before the devices it
+/// translates for, and those devices' DMA through it.
+fn add_iommu(cmd: &mut Command) {
+    // dma-remap=on: without it (QEMU's default) a device's DMA is not
+    // walked through its domain's tables at all (WORKFLOW pitfall).
+    cmd.args(["-device", "amd-iommu,dma-remap=on"]);
+    for device in IOMMU_VIRTIO_DEVICES {
+        cmd.arg("-global").arg(format!("{device}.iommu_platform=on"));
+        // QEMU refuses iommu_platform on a legacy or transitional device
+        // ("VIRTIO_F_IOMMU_PLATFORM was supported by neither legacy nor
+        // transitional device"): modern-only, which is all gala drives.
+        cmd.arg("-global").arg(format!("{device}.disable-legacy=on"));
+    }
+}
 
 /// Scenarios on QEMU's i440fx machine (`pc`) instead of q35.
 const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports"];
@@ -30295,11 +30688,6 @@ const PCI_TEST_BAR: &str = "32G";
 /// `PCI_TEST_BAR` long, which the firmware places above 4 GiB. On i440fx
 /// (no PCI Express) the virtio-rng is on the root bus.
 fn add_pci_test_devices(cmd: &mut Command, scenario: &str) {
-    // QEMU's AMD-Vi IOMMU (amd_iommu), its own PCI function, before the
-    // devices it would translate for.
-    if scenario == "amd_iommu" {
-        cmd.args(["-device", "amd-iommu"]);
-    }
     if PC_MACHINE_SCENARIOS.contains(&scenario) {
         cmd.args(["-device", "virtio-rng-pci"]);
     } else {
@@ -30473,6 +30861,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
     },
     DiskScenario {
         name: "disk_test",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // disk_test with virtio-blk in an IOMMU domain (IOMMU_SCENARIOS).
+        name: "amd_iommu_disk",
         size: 16 << 20,
         host_mib: None,
         setup: disk_test_setup,
@@ -36737,9 +37135,15 @@ fn docker_test(args: &[String]) -> Result {
     let qemu_cache = host_home().join(".cache/gala-qemu-docker");
     fs::create_dir_all(&qemu_cache).map_err(|e| format!("{}: {e}", qemu_cache.display()))?;
     let qemu_mount = format!("{}:/root/.cache/gala-qemu", qemu_cache.display());
+    // Mesa's builds (`cargo xtask mesa`) likewise: built in the image,
+    // against its libraries, and kept between runs.
+    let mesa_cache = host_home().join(".cache/gala-mesa-docker");
+    fs::create_dir_all(&mesa_cache).map_err(|e| format!("{}: {e}", mesa_cache.display()))?;
+    let mesa_mount = format!("{}:/root/.cache/gala-mesa", mesa_cache.display());
     let container = |cmd: &mut Command| {
         cmd.args(["run", "--rm", "-v"]).arg(format!("{}:/work", root().display()));
         cmd.arg("-v").arg(&qemu_mount);
+        cmd.arg("-v").arg(&mesa_mount);
         if host_network {
             cmd.args(["--network", "host"]);
         }

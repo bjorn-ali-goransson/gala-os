@@ -144,6 +144,66 @@ impl Syncobj {
     }
 }
 
+/// One SYNCOBJ_EVENTFD registration: `target` (an eventfd, or an NT
+/// event on `\Device\Gpu0`) is notified once, when `point` of `obj` is
+/// signalled (or, `available`, has a fence), and the registration ends.
+/// It does not keep its object alive for its own sake: once nothing but
+/// the registration holds the object (its handles and fds closed), no
+/// signal can reach it any more and the registration is dropped
+/// (`Fate::Orphaned`). The device keeps the list and looks at it after
+/// every change (`Device::changed`).
+pub struct Watch<T> {
+    pub obj: KArc<Syncobj>,
+    pub point: u64,
+    pub available: bool,
+    pub target: T,
+    /// The registering process (`gala gpu`, the log).
+    pub pid: u64,
+}
+
+/// What becomes of a registration at a look.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// Its point is reached: notify the target, end the registration.
+    Due,
+    /// Only the registration holds its object: end it, unnotified.
+    Orphaned,
+    Waiting,
+}
+
+impl<T> Watch<T> {
+    pub fn fate(&self) -> Fate {
+        if self.obj.reached(self.point, self.available) == Some(true) {
+            Fate::Due
+        } else if KArc::strong_count(&self.obj) == 1 {
+            Fate::Orphaned
+        } else {
+            Fate::Waiting
+        }
+    }
+}
+
+/// Looks at every registration of `list`: the due ones are given to
+/// `fire` and removed, the orphaned ones to `drop_one` and removed, the
+/// rest kept in order.
+pub fn sweep<T>(
+    list: &mut Vec<Watch<T>>,
+    mut fire: impl FnMut(&Watch<T>),
+    mut drop_one: impl FnMut(&Watch<T>),
+) {
+    list.retain(|w| match w.fate() {
+        Fate::Due => {
+            fire(w);
+            false
+        }
+        Fate::Orphaned => {
+            drop_one(w);
+            false
+        }
+        Fate::Waiting => true,
+    });
+}
+
 /// One SYNCOBJ_WAIT or SYNCOBJ_TIMELINE_WAIT, its objects looked up.
 pub struct Wait<'a> {
     pub objects: &'a [(KArc<Syncobj>, u64)],
@@ -259,5 +319,54 @@ mod tests {
         let h = [1u32, 2];
         let found = find_all(&h, &[], |x| (x == 1).then(|| t.clone()));
         assert!(matches!(found, Err(ENOENT)));
+    }
+
+    #[test]
+    fn eventfd_watches_fire_once_and_go_with_their_object() {
+        let t = Syncobj::new(false).unwrap();
+        let b = Syncobj::new(false).unwrap();
+        let gone = Syncobj::new(false).unwrap();
+        let w = |obj: &KArc<Syncobj>, point, available, target| Watch {
+            obj: obj.clone(),
+            point,
+            available,
+            target,
+            pid: 1,
+        };
+        let mut list = Vec::new();
+        list.try_push(w(&t, 2, false, 1u32)).unwrap();
+        list.try_push(w(&t, 3, true, 2)).unwrap();
+        list.try_push(w(&b, 0, false, 3)).unwrap();
+        list.try_push(w(&gone, 0, false, 4)).unwrap();
+        // What a look fired and dropped, by target.
+        let look = |list: &mut Vec<Watch<u32>>| {
+            let (mut fired, mut dropped) = (Vec::new(), Vec::new());
+            sweep(
+                list,
+                |w| fired.try_push(w.target).unwrap(),
+                |w| dropped.try_push(w.target).unwrap(),
+            );
+            (fired, dropped)
+        };
+        // Nothing yet; the object no handle holds any more is dropped.
+        drop(gone);
+        let (fired, dropped) = look(&mut list);
+        assert_eq!((&fired[..], &dropped[..]), (&[][..], &[4][..]));
+        // Point 1 is not point 2; point 2 is.
+        t.add_point(1, Fence::new(0, true).unwrap()).unwrap();
+        assert!(look(&mut list).0.is_empty());
+        t.add_point(2, Fence::new(0, true).unwrap()).unwrap();
+        assert_eq!(&look(&mut list).0[..], &[1]);
+        // WAIT_AVAILABLE: a fence for point 3, signalled or not.
+        let f = Fence::new(0, false).unwrap();
+        t.add_point(3, f.clone()).unwrap();
+        assert_eq!(&look(&mut list).0[..], &[2]);
+        // A binary object: its fence put in unsignalled, then signalled.
+        b.replace(Some(f.clone()));
+        assert!(look(&mut list).0.is_empty());
+        f.signal();
+        assert_eq!(&look(&mut list).0[..], &[3]);
+        // Each fired once: nothing is left.
+        assert!(list.is_empty());
     }
 }

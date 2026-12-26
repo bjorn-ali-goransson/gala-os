@@ -171,7 +171,7 @@ impl Transport for VirtioGpuPci {
     }
 
     fn alloc(&mut self, bytes: usize) -> Option<DmaBuffer> {
-        DmaBuffer::new(bytes, MAX_CHUNK_PAGES, MAX_CHUNKS)
+        DmaBuffer::new(bytes, MAX_CHUNK_PAGES, MAX_CHUNKS, self.dev.dma_domain())
     }
 }
 

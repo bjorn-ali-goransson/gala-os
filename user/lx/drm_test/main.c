@@ -5,7 +5,14 @@
  * address mappings, a context and a command submission whose sync object
  * is signalled, sync objects (binary and timeline), and the error cases
  * of each: bad handles, overlapping or misplaced mappings, a submission
- * on a context or address that is not there. Then isolation: a child
+ * on a context or address that is not there. Then the newer parts of the
+ * interface: INFO's MAX_IBS (amdgpu_ring_max_ibs's limits per IP), a
+ * submission whose IBs are on more than one ring (a gang: its sequence
+ * number is the last IB's ring's, at most four rings and MAX_IBS IBs a
+ * ring), GEM_VA's sync objects (a timeline point or a binary fence out
+ * when the page tables are updated, input sync objects waited for first)
+ * and SYNCOBJ_EVENTFD (an eventfd counted up once when a point
+ * signals). Then isolation: a child
  * process's own open of the node, which names none of the parent's
  * objects, and the two ways an object does cross (a PRIME dma-buf fd, a
  * sync object fd).
@@ -118,6 +125,18 @@ struct amdgpu_wait_cs {
 	u64 handle, timeout;
 	u32 ip_type, ip_instance, ring, ctx_id;
 };
+struct drm_syncobj_timeline_wait {
+	u64 handles, points;
+	i64 timeout_nsec;
+	u32 count_handles, flags, first_signaled, pad;
+	u64 deadline_nsec;
+};
+struct drm_syncobj_eventfd {
+	u32 handle, flags;
+	u64 point;
+	int fd;
+	u32 pad;
+};
 
 #define DRM_IOWR_(nr, t) _IOWR('d', nr, t)
 #define DRM_IOW_(nr, t) _IOW('d', nr, t)
@@ -133,8 +152,10 @@ struct amdgpu_wait_cs {
 #define IOCTL_SYNCOBJ_FD_TO_HANDLE DRM_IOWR_(0xc2, struct drm_syncobj_handle)
 #define IOCTL_SYNCOBJ_WAIT DRM_IOWR_(0xc3, struct drm_syncobj_wait)
 #define IOCTL_SYNCOBJ_SIGNAL DRM_IOWR_(0xc5, struct drm_syncobj_array)
+#define IOCTL_SYNCOBJ_TIMELINE_WAIT DRM_IOWR_(0xca, struct drm_syncobj_timeline_wait)
 #define IOCTL_SYNCOBJ_QUERY DRM_IOWR_(0xcb, struct drm_syncobj_timeline_array)
 #define IOCTL_SYNCOBJ_TIMELINE_SIGNAL DRM_IOWR_(0xcd, struct drm_syncobj_timeline_array)
+#define IOCTL_SYNCOBJ_EVENTFD DRM_IOWR_(0xcf, struct drm_syncobj_eventfd)
 #define IOCTL_AMDGPU_GEM_CREATE DRM_IOWR_(0x40, struct amdgpu_gem_create)
 #define IOCTL_AMDGPU_GEM_MMAP DRM_IOWR_(0x41, struct amdgpu_gem_mmap)
 #define IOCTL_AMDGPU_CTX DRM_IOWR_(0x42, struct amdgpu_ctx)
@@ -151,19 +172,28 @@ struct amdgpu_wait_cs {
 #define VA_OP_MAP 1
 #define VA_OP_UNMAP 2
 #define VA_OP_CLEAR 3
+#define VM_DELAY_UPDATE 1
 #define PAGE_READABLE 2
 #define PAGE_WRITEABLE 4
 #define PAGE_EXECUTABLE 8
 #define INFO_DEV_INFO 0x16
 #define INFO_HW_IP_INFO 0x02
 #define INFO_MEMORY 0x19
+#define INFO_MAX_IBS 0x22
+#define HW_IP_GFX 0
 #define HW_IP_COMPUTE 1
+#define HW_IP_DMA 2
+#define HW_IP_VCN_JPEG 8
+#define HW_IP_VPE 9
+#define HW_IP_NUM 10
 #define CHUNK_IB 1
 #define CHUNK_SYNCOBJ_OUT 5
 #define CTX_ALLOC 1
 #define CTX_FREE 2
 #define WAIT_ALL 1
 #define WAIT_FOR_SUBMIT 2
+#define WAIT_AVAILABLE 4
+#define EFD_NONBLOCK 04000
 
 static int fd;
 
@@ -201,6 +231,24 @@ static i64 va(int f, u32 handle, u32 op, u64 addr, u64 size)
 	v.flags = PAGE_READABLE | PAGE_WRITEABLE | PAGE_EXECUTABLE;
 	v.va_address = addr;
 	v.map_size = size;
+	return io(f, IOCTL_AMDGPU_GEM_VA, &v);
+}
+
+/* GEM_VA of 4 KiB of `handle` at `addr` with GEM_VA's sync objects: the
+ * page table update's fence out to `out` at `point` (0: none), after the
+ * `nin` sync objects at `in` are signalled. */
+static i64 va_sync(int f, u32 handle, u32 op, u32 flags, u64 addr, u32 out, u64 point, u32 *in, u32 nin)
+{
+	struct amdgpu_gem_va v = { 0 };
+	v.handle = handle;
+	v.operation = op;
+	v.flags = PAGE_READABLE | PAGE_WRITEABLE | PAGE_EXECUTABLE | flags;
+	v.va_address = addr;
+	v.map_size = 4096;
+	v.vm_timeline_point = point;
+	v.vm_timeline_syncobj_out = out;
+	v.num_syncobj_handles = nin;
+	v.input_fence_syncobj_handles = (u64)in;
 	return io(f, IOCTL_AMDGPU_GEM_VA, &v);
 }
 
@@ -246,6 +294,32 @@ static i64 submit(int f, u32 ctx, u64 ib_va, u32 syncobj, u64 *seq)
 	};
 	u64 pointers[2] = { (u64)&chunks[0], (u64)&chunks[1] };
 	struct amdgpu_cs cs = { ctx, 0, 2, 0, (u64)pointers };
+	i64 r = io(f, IOCTL_AMDGPU_CS, &cs);
+	*seq = ((u64 *)&cs)[0];
+	return r;
+}
+
+/* `n` IBs of 16 bytes at `ib_va` on context `ctx`, the i-th on ring
+ * rings[i] of IP ips[i], signalling `syncobj`; the sequence number in
+ * *seq. */
+#define MAX_TEST_IBS 126
+static struct amdgpu_cs_chunk_ib gang_ibs[MAX_TEST_IBS];
+static struct amdgpu_cs_chunk gang_chunks[MAX_TEST_IBS + 1];
+static u64 gang_pointers[MAX_TEST_IBS + 1];
+
+static i64 submit_gang(int f, u32 ctx, u64 ib_va, const u32 *ips, const u32 *rings, u32 n, u32 syncobj, u64 *seq)
+{
+	for (u32 i = 0; i < n; i++) {
+		struct amdgpu_cs_chunk_ib ib = { 0, 0, ib_va, 16, ips[i], 0, rings[i] };
+		gang_ibs[i] = ib;
+		struct amdgpu_cs_chunk c = { CHUNK_IB, sizeof(ib) / 4, (u64)&gang_ibs[i] };
+		gang_chunks[i] = c;
+		gang_pointers[i] = (u64)&gang_chunks[i];
+	}
+	struct amdgpu_cs_chunk out = { CHUNK_SYNCOBJ_OUT, 1, (u64)&syncobj };
+	gang_chunks[n] = out;
+	gang_pointers[n] = (u64)&gang_chunks[n];
+	struct amdgpu_cs cs = { ctx, 0, n + 1, 0, (u64)gang_pointers };
 	i64 r = io(f, IOCTL_AMDGPU_CS, &cs);
 	*seq = ((u64 *)&cs)[0];
 	return r;
@@ -391,6 +465,24 @@ static void info(void)
 	say_ret("INFO(HW_IP_INFO, compute)", io(fd, IOCTL_AMDGPU_INFO, &h));
 	say("  version", ip[0]);
 	say_hex("  available_rings", ip[6]);
+	/* amdgpu_ring_max_ibs, one u32 per IP type (AMDGPU_HW_IP_NUM). */
+	u32 max_ibs[HW_IP_NUM + 1];
+	for (int i = 0; i <= HW_IP_NUM; i++)
+		max_ibs[i] = 0xdeadbeef;
+	struct amdgpu_info m = { (u64)max_ibs, HW_IP_NUM * 4, INFO_MAX_IBS, { 0 } };
+	say_ret("INFO(MAX_IBS)", io(fd, IOCTL_AMDGPU_INFO, &m));
+	say("  gfx", max_ibs[HW_IP_GFX]);
+	say("  compute", max_ibs[HW_IP_COMPUTE]);
+	say("  dma", max_ibs[HW_IP_DMA]);
+	say("  vcn_jpeg", max_ibs[HW_IP_VCN_JPEG]);
+	say("  vpe", max_ibs[HW_IP_VPE]);
+	say_bool("  nothing past the ten written", max_ibs[HW_IP_NUM] == 0xdeadbeef);
+	for (int i = 0; i <= HW_IP_NUM; i++)
+		max_ibs[i] = 0xdeadbeef;
+	m.return_size = 8;
+	say_ret("INFO(MAX_IBS, 8 bytes)", io(fd, IOCTL_AMDGPU_INFO, &m));
+	say_bool("  only gfx and compute written",
+		 max_ibs[0] == 192 && max_ibs[1] == 125 && max_ibs[2] == 0xdeadbeef);
 	q.return_size = 0;
 	say_errno("INFO with return_size 0", io(fd, IOCTL_AMDGPU_INFO, &q));
 	q.return_size = 8;
@@ -517,6 +609,140 @@ static void syncobjs(void)
 	say_errno("SYNCOBJ_SIGNAL(9)", io(fd, IOCTL_SYNCOBJ_SIGNAL, &sa));
 }
 
+static void gang(void)
+{
+	put("-- a submission to more than one ring");
+	end_line();
+	u32 s;
+	syncobj_create(fd, 0, &s);
+	u64 seq = 0;
+	u32 compute2[2] = { HW_IP_COMPUTE, HW_IP_COMPUTE }, rings01[2] = { 0, 1 };
+	say_ret("CS(compute rings 0 and 1)", submit_gang(fd, ctx, IB_VA, compute2, rings01, 2, s, &seq));
+	say("  sequence number (ring 1's: the last IB's ring leads)", (i64)seq);
+	say_ret("SYNCOBJ_WAIT(its sync object)", syncobj_wait(fd, s, 0, WAIT_ALL));
+	struct amdgpu_wait_cs w = { seq, (u64)(now_ns(1) + 1000000000L), HW_IP_COMPUTE, 0, 1, ctx };
+	say_ret("WAIT_CS(ring 1, it)", io(fd, IOCTL_AMDGPU_WAIT_CS, &w));
+	say("  status (0: signalled)", (i64)w.handle);
+	struct amdgpu_wait_cs w0 = { 3, 0, HW_IP_COMPUTE, 0, 0, ctx };
+	say_errno("WAIT_CS(ring 0, sequence number 3: the gang gave ring 0 none)", io(fd, IOCTL_AMDGPU_WAIT_CS, &w0));
+	u32 mixed[2] = { HW_IP_GFX, HW_IP_COMPUTE }, rings00[2] = { 0, 0 };
+	say_ret("CS(the graphics ring, then compute ring 0)", submit_gang(fd, ctx, IB_VA, mixed, rings00, 2, s, &seq));
+	say("  sequence number (compute ring 0's)", (i64)seq);
+	struct amdgpu_wait_cs wg = { 1, 0, HW_IP_GFX, 0, 0, ctx };
+	say_errno("WAIT_CS(the graphics ring, sequence number 1)", io(fd, IOCTL_AMDGPU_WAIT_CS, &wg));
+	u32 five_ips[5] = { HW_IP_GFX, HW_IP_COMPUTE, HW_IP_COMPUTE, HW_IP_COMPUTE, HW_IP_COMPUTE };
+	u32 five_rings[5] = { 0, 0, 1, 2, 3 };
+	say_errno("CS(five rings: a gang has four at most)", submit_gang(fd, ctx, IB_VA, five_ips, five_rings, 5, s, &seq));
+	static u32 ips[MAX_TEST_IBS], rings[MAX_TEST_IBS];
+	for (int i = 0; i < MAX_TEST_IBS; i++) {
+		ips[i] = HW_IP_COMPUTE;
+		rings[i] = 0;
+	}
+	say_ret("CS(125 IBs on compute ring 0: MAX_IBS)", submit_gang(fd, ctx, IB_VA, ips, rings, 125, s, &seq));
+	say("  sequence number", (i64)seq);
+	say_errno("CS(126 IBs on compute ring 0: past MAX_IBS)", submit_gang(fd, ctx, IB_VA, ips, rings, 126, s, &seq));
+	ips[125] = HW_IP_GFX;
+	say_ret("CS(125 IBs on compute ring 0, one on the graphics ring)", submit_gang(fd, ctx, IB_VA, ips, rings, 126, s, &seq));
+	say("  sequence number (the graphics ring's)", (i64)seq);
+}
+
+static i64 query_point(u32 t, u64 *point)
+{
+	struct drm_syncobj_timeline_array q = { (u64)&t, (u64)point, 1, 0 };
+	return io(fd, IOCTL_SYNCOBJ_QUERY, &q);
+}
+
+static void va_syncobjs(void)
+{
+	put("-- GEM_VA's sync objects");
+	end_line();
+	u32 t, b, d, empty;
+	say_ret("SYNCOBJ_CREATE(the mappings' timeline)", syncobj_create(fd, 0, &t));
+	syncobj_create(fd, 0, &b);
+	syncobj_create(fd, 0, &d);
+	syncobj_create(fd, 0, &empty);
+	u64 point = 0;
+	say_ret("GEM_VA MAP(out: the timeline at point 3)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa00000, t, 3, 0, 0));
+	say_ret("SYNCOBJ_QUERY", query_point(t, &point));
+	say("  point", (i64)point);
+	u64 p3 = 3;
+	struct drm_syncobj_timeline_wait tw = { (u64)&t, (u64)&p3, 0, 1, WAIT_ALL, 0, 0, 0 };
+	say_ret("SYNCOBJ_TIMELINE_WAIT(point 3, timeout now)", io(fd, IOCTL_SYNCOBJ_TIMELINE_WAIT, &tw));
+	say_errno("GEM_VA MAP(overlapping it, out: point 5)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa00000, t, 5, 0, 0));
+	say_ret("SYNCOBJ_QUERY", query_point(t, &point));
+	say("  point (a refused mapping signals nothing)", (i64)point);
+	say_ret("GEM_VA UNMAP(out: point 4)", va_sync(fd, bo, VA_OP_UNMAP, 0, 0xa00000, t, 4, 0, 0));
+	say_ret("SYNCOBJ_QUERY", query_point(t, &point));
+	say("  point", (i64)point);
+	say_ret("GEM_VA MAP(out: a binary sync object, point 0)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa10000, b, 0, 0, 0));
+	say_ret("SYNCOBJ_WAIT(it, timeout now)", syncobj_wait(fd, b, 0, WAIT_ALL));
+	say_ret("GEM_VA MAP(DELAY_UPDATE, out: a fresh sync object)", va_sync(fd, bo, VA_OP_MAP, VM_DELAY_UPDATE, 0xa20000, d, 0, 0, 0));
+	say_errno("SYNCOBJ_WAIT(it: no update, so no fence)", syncobj_wait(fd, d, 0, WAIT_ALL));
+	say_errno("GEM_VA MAP(out: sync object 9)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa30000, 9, 0, 0, 0));
+	say_ret("GEM_VA MAP(the same range: nothing was mapped)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa30000, 0, 0, 0, 0));
+	u32 in[2] = { out_sync, b };
+	say_ret("GEM_VA MAP(in: two signalled sync objects)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa40000, 0, 0, in, 2));
+	u32 zero = 0, nine = 9;
+	say_errno("GEM_VA MAP(in: handle 0)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa50000, 0, 0, &zero, 1));
+	say_errno("GEM_VA MAP(in: sync object 9)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa50000, 0, 0, &nine, 1));
+	say_errno("GEM_VA MAP(in: a sync object with no fence)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa50000, 0, 0, &empty, 1));
+	say_errno("GEM_VA MAP(in: an unreadable array)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa50000, 0, 0, (u32 *)8, 1));
+	say_ret("GEM_VA MAP(the same range: nothing was mapped)", va_sync(fd, bo, VA_OP_MAP, 0, 0xa50000, 0, 0, 0, 0));
+}
+
+static i64 eventfd_count(int e)
+{
+	u64 v = 0;
+	i64 r = sys3(SYS_read, e, &v, 8);
+	return r < 0 ? r : (i64)v;
+}
+
+static i64 watch(u32 handle, u32 flags, u64 point, int efd, u32 pad)
+{
+	struct drm_syncobj_eventfd a = { handle, flags, point, efd, pad };
+	return io(fd, IOCTL_SYNCOBJ_EVENTFD, &a);
+}
+
+static void eventfds(void)
+{
+	put("-- SYNCOBJ_EVENTFD");
+	end_line();
+	int e = (int)sys2(SYS_eventfd2, 0, EFD_NONBLOCK);
+	say_ok("eventfd2(0, EFD_NONBLOCK)", e);
+	u32 sig, t, b;
+	syncobj_create(fd, 1, &sig);
+	syncobj_create(fd, 0, &t);
+	syncobj_create(fd, 0, &b);
+	say_ret("SYNCOBJ_EVENTFD(a signalled sync object)", watch(sig, 0, 0, e, 0));
+	say_errno("  read: its count", eventfd_count(e));
+	say_ret("SYNCOBJ_EVENTFD(a timeline at point 2)", watch(t, 0, 2, e, 0));
+	say_errno("  read, before", eventfd_count(e));
+	u64 point = 1;
+	struct drm_syncobj_timeline_array ts = { (u64)&t, (u64)&point, 1, 0 };
+	say_ret("SYNCOBJ_TIMELINE_SIGNAL(point 1)", io(fd, IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &ts));
+	say_errno("  read, at point 1", eventfd_count(e));
+	point = 2;
+	say_ret("SYNCOBJ_TIMELINE_SIGNAL(point 2)", io(fd, IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &ts));
+	say_errno("  read, at point 2: its count", eventfd_count(e));
+	say_ret("SYNCOBJ_EVENTFD(WAIT_AVAILABLE, point 3)", watch(t, WAIT_AVAILABLE, 3, e, 0));
+	point = 3;
+	say_ret("SYNCOBJ_TIMELINE_SIGNAL(point 3)", io(fd, IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &ts));
+	say_errno("  read: its count", eventfd_count(e));
+	say_ret("SYNCOBJ_EVENTFD(an empty binary sync object), twice", watch(b, 0, 0, e, 0) | watch(b, 0, 0, e, 0));
+	say_errno("  read, before", eventfd_count(e));
+	u64 seq;
+	say_ret("CS(signalling it)", submit(fd, ctx, IB_VA, b, &seq));
+	say_errno("  read: its count (one for each)", eventfd_count(e));
+	say_ret("CS(signalling it again)", submit(fd, ctx, IB_VA, b, &seq));
+	say_errno("  read (each fires once)", eventfd_count(e));
+	say_errno("SYNCOBJ_EVENTFD(an unknown flag)", watch(b, 1, 0, e, 0));
+	say_errno("SYNCOBJ_EVENTFD(pad not zero)", watch(b, 0, 0, e, 1));
+	say_errno("SYNCOBJ_EVENTFD(sync object 99)", watch(99, 0, 0, e, 0));
+	say_errno("SYNCOBJ_EVENTFD(fd 999)", watch(b, 0, 0, 999, 0));
+	say_errno("SYNCOBJ_EVENTFD(the render node's fd: no eventfd)", watch(b, 0, 0, fd, 0));
+	sys1(SYS_close, e);
+}
+
 static void isolation(void)
 {
 	put("-- another process");
@@ -568,6 +794,9 @@ int main(void)
 	vm();
 	cs();
 	syncobjs();
+	gang();
+	va_syncobjs();
+	eventfds();
 	isolation();
 	say_ret("close", sys1(SYS_close, fd));
 	put("drm_test: done");

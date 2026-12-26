@@ -327,7 +327,27 @@ pub const AMDGPU_VA_PRT_FLAGS: u32 = AMDGPU_VM_DELAY_UPDATE | AMDGPU_VM_PAGE_PRT
 pub const AMDGPU_HW_IP_GFX: u32 = 0;
 pub const AMDGPU_HW_IP_COMPUTE: u32 = 1;
 pub const AMDGPU_HW_IP_DMA: u32 = 2;
+pub const AMDGPU_HW_IP_VCN_JPEG: u32 = 8;
 pub const AMDGPU_HW_IP_NUM: u32 = 10;
+
+/// The most IBs one submission may carry for one ring of IP type `ip`,
+/// what INFO's MAX_IBS answers for each type (amdgpu_ring_max_ibs in
+/// Linux 6.18's amdgpu_ring.c, MIT; THIRD_PARTY.md: the ring type is the
+/// IP type for these). The same for every device: it is the size amdgpu
+/// reserves on a ring for one job's IB packets, not the hardware's.
+pub const fn max_ibs(ip: u32) -> u32 {
+    match ip {
+        // "Need to keep at least 192 on GFX7+ for old radv."
+        AMDGPU_HW_IP_GFX => 192,
+        AMDGPU_HW_IP_COMPUTE => 125,
+        AMDGPU_HW_IP_VCN_JPEG => 16,
+        _ => 49,
+    }
+}
+
+/// The most rings one submission's IBs may name (AMDGPU_CS_GANG_SIZE,
+/// amdgpu_cs.h): each ring's IBs are one job of the gang.
+pub const AMDGPU_CS_GANG_SIZE: usize = 4;
 pub const AMDGPU_HW_IP_INSTANCE_MAX_COUNT: u32 = 1;
 
 pub const AMDGPU_CHUNK_ID_IB: u32 = 0x01;

@@ -8,17 +8,18 @@
 
 use super::super::gpu::{self as nt_gpu, Export, File, MMAP_NR, MMAP_SIZE, OPEN_ACCESS};
 use super::super::object::{
-    Event, EventType, HandleEntry, KObject, ObjectBody, ObjectRef, SECTION_MAP_READ,
-    SECTION_MAP_WRITE, SECTION_QUERY,
+    EVENT_MODIFY_STATE, Event, EventType, HandleEntry, KObject, ObjectBody, ObjectRef,
+    SECTION_MAP_READ, SECTION_MAP_WRITE, SECTION_QUERY,
 };
 use super::super::status::NtStatus;
 use super::super::wait::{self, Dispatcher, Timeout};
 use super::super::{ledger, platform, section, token};
 use super::{Call, Handle, security_calls};
+use crate::gpu::Notify;
 use crate::gpu::open::{Caller, Done, DrmFile, Front, Node, User};
 use crate::gpu::sync::Syncobj;
 use crate::gpu::uapi::{self, *};
-use crate::lx::errno::{EBADF, EFAULT, EINTR, EINVAL, EMFILE, ENOMEM, EOPNOTSUPP};
+use crate::lx::errno::{EACCES, EBADF, EFAULT, EINTR, EINVAL, EMFILE, ENOMEM};
 use crate::mm::heap::KArc;
 
 /// OBJ_INHERIT: a handle a child process created with inheritance gets.
@@ -219,8 +220,19 @@ fn answer(call: &Call<'_>, file: &KArc<DrmFile>, nr: u32, buf: &mut [u8]) -> Res
             return Ok(Done::Ok);
         }
         DRM_SYNCOBJ_EVENTFD => {
-            ledger::record("GalaGpu SYNCOBJ_EVENTFD", "gpu", 0);
-            return Err(EOPNOTSUPP);
+            // The fd field carries an event's handle, set (as NtSetEvent
+            // sets it) once the point signals: an eventfd's place on
+            // Windows. No handle is EBADF's INVALID_HANDLE, a handle of
+            // another type EINVAL's INVALID_PARAMETER, one without
+            // EVENT_MODIFY_STATE EACCES's ACCESS_DENIED.
+            let (obj, point, available) = file.eventfd_args(buf)?;
+            let entry = call.handle(Handle(u64::from(u32_at(buf, 16)))).map_err(|_| EBADF)?;
+            if !matches!(entry.object.body, ObjectBody::Event(_)) {
+                return Err(EINVAL);
+            }
+            let event = entry.require(EVENT_MODIFY_STATE).map_err(|_| EACCES)?.clone();
+            file.watch(obj, point, available, Notify::Event(event))?;
+            return Ok(Done::Ok);
         }
         _ => {}
     }

@@ -276,7 +276,7 @@ has a section under "Open items".
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; mstsc on real Windows as the reference next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
-| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU found, not enabled); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
+| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`; built from source: `lx_radv_src`; for Windows with gala's winsys: `radv_win`, presenting to a window: `radv_wsi`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU driver with virtio devices in translated domains and faults logged); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`), Bulk-Only mass storage for the hardware report (`hwreport_uefi`, `hwreport_bios`); next device interrupts, hubs, sticks as disks |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
@@ -1907,6 +1907,25 @@ card:
   device, creates a device on its compute queue, compiles a compute
   pipeline with ACO and submits a dispatch the shim does not execute,
   its transcript real Linux's (ARCHITECTURE "RADV with no GPU (A0)").
+- RADV built from source: Mesa 26.0.3 (the version of Ubuntu's),
+  RADV and ACO alone, no LLVM, built by `cargo xtask mesa` into
+  `~/.cache/gala-mesa` and cached by CI's `mesa` job; `lx_radv_src`
+  runs radv_test on the kernel's device with it in place of Ubuntu's,
+  the transcript `lx_radv`'s but for driverInfo's package version
+  (ARCHITECTURE "RADV built from source").
+- RADV for Windows: the same source cross-built with mingw-w64 as a
+  Vulkan ICD (`cargo xtask mesa windows`), gala's winsys
+  (`user/radv_gala`: libdrm's and libdrm_amdgpu's calls over GalaGpu)
+  in place of the stubs Mesa builds for Windows; `radv_win` runs
+  radv_test's source built for Windows through the Khronos loader on
+  the sim device, its lines `lx_radv_src`'s (ARCHITECTURE "RADV for
+  Windows (gala's winsys)"). It presents to a window through Mesa's
+  Win32 WSI (a software device's GDI path: the image copied into a
+  host-visible buffer, then a DIB section StretchBlt to the window):
+  `radv_wsi` runs `user/radv_wsi_test`, a 200 x 120 swapchain in a
+  window, two frames presented and read back from the window and the
+  screen, black on the sim (nothing executes, which the program
+  measures) and in their colours on lavapipe (`radv_wsi_lvp`).
 - The kernel interface (`kernel/src/gpu`): the kernel speaks amdgpu's
   own UAPI on `/dev/dri/renderD128`, with the sysfs entries libdrm
   reads to find the device, so Ubuntu's unmodified libdrm and RADV run
@@ -1914,9 +1933,11 @@ card:
   the drm-shim's gfx1201 answers, buffer objects in system memory
   charged to the process's quota, GPU VA bookkeeping with amdgpu's
   checks, contexts, submissions accepted and recorded but not
-  executed, their fences signalled, sync objects (binary and timeline)
-  with blocking waits, PRIME and sync-object fds the only way objects
-  cross between opens. `lx_radv_kernel` runs the same radv_test with no
+  executed (one ring's or a gang of up to four, INFO's MAX_IBS the
+  limit a ring), their fences signalled, sync objects (binary and
+  timeline) with blocking waits and SYNCOBJ_EVENTFD, GEM_VA's fences in
+  and out, PRIME and sync-object fds the only way objects cross between
+  opens. `lx_radv_kernel` runs the same radv_test with no
   shim, on the kernel's device: the same transcript as `lx_radv`, line
   for line. `lx_drm` (user/lx/drm_test) is the ioctl-level spec, error
   cases and two processes' isolation included; `gala gpu` shows the
@@ -1927,7 +1948,8 @@ card:
   code per DRM ioctl and amdgpu's argument structs as they are, handles
   where Linux has fds (a buffer exported as a Section handle mappable
   with NtMapViewOfSection, sync objects and sync files as handles),
-  GALA_GPU_MMAP for mmap, alertable NT waits, each errno one NTSTATUS
+  GALA_GPU_MMAP for mmap, alertable NT waits, an event where
+  SYNCOBJ_EVENTFD takes an eventfd, each errno one NTSTATUS
   (ARCHITECTURE "The NT side"). `gpu_test` is drm_test's coverage
   through it, a second process included; `gpu_statedump` the state
   dump's lines for its handles. The device's security descriptor
@@ -1964,24 +1986,21 @@ function, resizable BARs read (`pci_ecam`; the ports as i440fx's
 fallback, `pci_ports`); 64-bit BARs above 4 GiB sized and a 32 GiB one
 mapped whole in 1 GiB pages (`pci_bar64`); write-combining mappings
 through the PAT (`wc_map`); MSI-X routed to the local APIC, counted,
-masked and pending (`msix_test`); the AMD-Vi IOMMU found through the
-IVRS and logged, not enabled (`amd_iommu`). No driver of the card's
-yet.
+masked and pending (`msix_test`); the AMD-Vi IOMMU driver
+(ARCHITECTURE "DMA remapping (AMD-Vi)"): its units brought up from the
+IVRS with every device in passthrough, a COMPLETION_WAIT answered
+(`amd_iommu`), each virtio device in a translated domain of its own
+whose tables map only the queues and buffers its driver allocates
+(`DmaRegion::for_device`), unmapped and invalidated before they are
+freed (`amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu`: net_echo,
+disk_test and virtio_gpu_reset translated), and a deliberate
+IO_PAGE_FAULT read from the event log and logged (`amd_iommu_fault`).
+No driver of the card's yet.
 
 **Next** (each stage test first; the tests and "done when" of each are
 in ARCHITECTURE "AMD compute driver"):
-- The gala winsys (RADV's `ac_linux_drm.h` over GalaGpu, in Mesa,
-  built for Windows): written against the ABI above; RADV on Windows on
-  the sim device is its first test, the Windows twin of
-  `lx_radv_kernel`.
-- The sim backend's gaps, each a ledger row today: INFO's MAX_IBS
-  (0x22, which the drm-shim refuses too; RADV falls back),
-  SYNCOBJ_EVENTFD, GEM_VA's timeline and input sync objects, a
-  submission to more than one ring.
-- A0's rest: RADV built from source (the pinned Mesa 26.2.5,
-  `-Dllvm=disabled`, so no libLLVM in the root), which gala's own
-  winsys needs anyway; the Windows build waits for that winsys
-  (Mesa's RADV refuses every device on Windows).
+- RADV for Windows on the card (A5), where `radv_wsi`'s frames reach
+  the window in their colours.
 - A1. The card found in a VM it is passed through to: BARs (resizable
   BAR as the host left it), registers mapped, the reset a previous owner
   makes necessary, the VBIOS, the IP discovery table, the firmware files
@@ -2009,11 +2028,19 @@ in ARCHITECTURE "AMD compute driver"):
   Linux in the same VM shape; the IH's MSI-X (`arch::msix`, done)
   instead of polling; SDMA if the measurements ask for it.
 - A6. Both cards (the second passed through as well, or gala on the bare
-  machine, which needs an AMD-Vi IOMMU driver first: the IVRS is read
-  today, the IOMMU not enabled): llama.cpp's layer
-  split across two devices, compared with Linux's two-card run.
-- Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm; the
-  Windows build of RADV as the Vulkan ICD Windows programs find.
+  machine): llama.cpp's layer split across two devices, compared with
+  Linux's two-card run. On the bare machine the AMD-Vi driver is up
+  (ARCHITECTURE "DMA remapping (AMD-Vi)"); what is left of it first:
+  the card's driver allocating through `DmaRegion::for_device` in a
+  domain of its own; AHCI, NVMe and xHCI converted the same way (they
+  are in passthrough today); the IVHD's device entries read (aliases
+  behind PCI bridges; which unit serves which device, measured on the
+  Threadripper's four) and the IVMD ranges mapped into their devices'
+  domains (an IVRS with IVMD blocks puts no device in a domain today);
+  the event log on the unit's MSI instead of the 100 ms poll; and a run
+  on the Threadripper itself, whose events have the device ids and
+  addresses QEMU's leave zero.
+- Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm.
 
 **Development**: one card passed through (VFIO) to a gala VM under QEMU
 on the Linux host on the Threadripper (galavm has no PCI devices or

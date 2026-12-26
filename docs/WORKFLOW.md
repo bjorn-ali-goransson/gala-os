@@ -89,6 +89,8 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
     (checked-in binaries and transcripts must match their sources) and
     `cargo xtask gen-trace && git diff --exit-code user/d2d1
     user/d3d10_1 user/xmllite` ("Generated code").
+  - `mesa` (Ubuntu 26.04): `cargo xtask mesa`, cached by its key
+    ("RADV built from source"); `boot` waits for it.
   - `binaries` (Ubuntu 26.04): every build script `user/binaries.txt`
     names, run with Ubuntu's mingw-w64, clang, lld, Mono and glslang
     packages (`cargo xtask binaries --build`), then an unchanged tree
@@ -621,7 +623,8 @@ xtask that change how a scenario boots:
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `EXTRA_DISKS` | more disks after a `DISK_SCENARIOS` one, each on its controller with its own setup and check (`multi_disk_test`, `install_second_disk`, `persist_second_disk`; "Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
-| `PCI_SCENARIOS` | QEMU's PCI test devices for the kernel's `pcitest=` checks (ARCHITECTURE "Devices"): a `pcie-root-port` with a `virtio-rng-pci,aer=on` behind it (extended capabilities, MSI-X) and an `ivshmem-plain` on a 32 GiB `memory-backend-ram` with `reserve=off` (a 64-bit prefetchable BAR above 4 GiB; the host's pages are only those the guest touches); `amd_iommu` adds `-device amd-iommu`. `PC_MACHINE_SCENARIOS` (`pci_ports`) boot QEMU's i440fx (`-machine pc`, no MCFG) instead of q35. Pitfall: pci-testdev's `membar` would be the natural BAR, but QEMU 11.1 asserts (`is_power_of_2(size)`) on one above 8 GiB and dies before the firmware runs |
+| `PCI_SCENARIOS` | QEMU's PCI test devices for the kernel's `pcitest=` checks (ARCHITECTURE "Devices"): a `pcie-root-port` with a `virtio-rng-pci,aer=on` behind it (extended capabilities, MSI-X) and an `ivshmem-plain` on a 32 GiB `memory-backend-ram` with `reserve=off` (a 64-bit prefetchable BAR above 4 GiB; the host's pages are only those the guest touches). `PC_MACHINE_SCENARIOS` (`pci_ports`) boot QEMU's i440fx (`-machine pc`, no MCFG) instead of q35. Pitfall: pci-testdev's `membar` would be the natural BAR, but QEMU 11.1 asserts (`is_power_of_2(size)`) on one above 8 GiB and dies before the firmware runs |
+| `IOMMU_SCENARIOS` | QEMU's AMD-Vi IOMMU, `-device amd-iommu,dma-remap=on`, before every other device, and xtask's virtio devices made modern-only and sent through it (`-global <device>.iommu_platform=on`, `-global <device>.disable-legacy=on` for each of `IOMMU_VIRTIO_DEVICES`; a warning that a global was not used is QEMU's for a device the machine lacks): `amd_iommu`, `amd_iommu_fault` (also `PCI_SCENARIOS`), `amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu` (ARCHITECTURE "DMA remapping (AMD-Vi)"). Boots alone (`own_devices`). QEMU's limits, measured on 11.1.3: see "QEMU's AMD-Vi IOMMU" under "Things that are easy to get wrong" |
 | `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case, except three that test XON/XOFF (`peer_answer`): `@xoff` is answered with an XOFF (0x13) before `@XOFF`, `@xon` with `@X`, an XON (0x11) and `ON` after an XOFF, and `@flow` with `@FLOW` and the XOFF and XON it was sent since the last `@flow` (`NONE` for none), those bytes never part of a line and each an `xtask: serial peer: XOFF|XON received` line; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`; `lx_serial`, the Linux side's `/dev/ttyS1`). Such a scenario boots alone (`own_devices`) |
 | `USB_SERIAL_SCENARIOS` | the same peer on QEMU's `usb-serial` (an FTDI FT232, `USB_SERIAL_DEVICE`, id `ser0`) on a `qemu-xhci`, instead of COM2: the guest's `\Device\USBSER000`, COM3 (`usb_serial`), and Linux's `/dev/ttyUSB0` (`lx_usb_serial`). The scenario's `LINK_STEPS` (`USB_SERIAL_STEPS`) unplug it (`device_del ser0`) and plug it back (`device_add`) through the monitor when the test says so; the chardev stays, so the peer's connection lives on. The peer must never drop that connection on a transient error (a signal's EINTR is retried): QEMU's usb-serial is attached only while its chardev is connected, so a peer that gives up leaves the guest with no adapter at all (`usb: 0 device(s) in use`). QEMU has no CDC-ACM device: that path is host-tested only. Boots alone (`own_devices`) |
 | `SOUND_SCENARIOS` | a virtio sound card (`virtio-sound-pci`) on QEMU's `wav` audiodev writing `<image>.wav`, which xtask reads after the run and compares with `sound_test`'s tone sample for sample (`xtask/src/sound.rs`), its verdict an `xtask: sound: wav ok|bad: ...` line the scenario expects. QEMU writes the file on its audio timer (10 ms), after the device completed the period, so a test that ends the moment its last period completes finds the file short of it: play silence after the sound (`sound_test`'s TAIL_FRAMES). The wav audiodev has no input, so capture is `SOUND_CAPTURE_SCENARIOS`'. Through WASAPI the clock reaches the last frame once the kernel's mixer took it, while the device still holds a buffer (80 ms) of what it took: `audio_test` plays two buffers of silence after its tone |
@@ -1560,8 +1563,17 @@ The AMD compute driver's stage A0 needs no device either: `lx_radv`
 (LINUX_ROOTS "radv", assembled into `target/prebuilt/radv/` on first
 use from `target/prebuilt/debs/`, which `cargo xtask fetch-debs` fills);
 `cargo xtask lx-expect` runs the same program on the host against the
-same files ("Linux test programs" below). There is no RADV build of
-gala's yet: the binaries are Ubuntu's.
+same files ("Linux test programs" below). `lx_radv_src` runs the same
+program on gala's own build of RADV ("RADV built from source" below)
+on the kernel's sim device; its transcript is `lx_radv_src.txt` beside
+expected.txt, which lx-expect records and checks with the same build.
+`radv_win` runs it built for Windows (`user/radv_win_test`) on the
+same build of RADV for Windows, through the Khronos loader and gala's
+winsys, and expects the same lines. `radv_wsi` runs
+`user/radv_wsi_test` on that RADV with a window (presenting through the
+Win32 WSI's GDI path) and checks the window from the program and the
+screen; `radv_wsi_lvp` is the same program on lavapipe, the control
+whose frames arrive in colour.
 
 llama.cpp's Vulkan backend generating tokens needs no device either:
 `lx_llama_vulkan` (`cargo xtask boot-test 'lx_llama_vulkan$'`, about
@@ -1602,8 +1614,14 @@ GALA_AMDGPU_FIRMWARE unset`. When one of these fails:
   errno's NTSTATUS); the ledger's `drm ioctl` / `amdgpu INFO` (Windows:
   `GalaGpu ioctl`) rows name what gala does not implement. An open that
   fails with EACCES or ACCESS_DENIED has a `gpu: open refused` warning
-  saying why (the token's integrity, the DACL). RADV probing INFO 0x22
-  (MAX_IBS) is one such row and not a failure (the shim refuses it too).
+  saying why (the token's integrity, the DACL). Under the shim
+  (`lx_radv`) RADV's probe of INFO 0x22 (MAX_IBS) is refused by the
+  shim itself and RADV falls back; on the kernel's device it is
+  answered.
+- An eventfd (Windows: an event) SYNCOBJ_EVENTFD should have
+  signalled and did not: `gala gpu`'s `eventfd registrations` line
+  counts the waiting, fired and dropped ones; a `dropped unsignalled`
+  line means the sync object was closed first.
 - A wait that never returns: the state dump's `lx: pid P fd N:` line of
   each sync object or sync file (Windows: `statedump: gpu: pid P handle
   H:`) says whether it has signalled; every
@@ -1949,6 +1967,95 @@ with only the first is built again, and CI's cache key names both).
 - In manual QEMU runs use `-cpu max`: QEMU's default CPU model has no
   RDRAND, and Go programs then fail fast (0xc0000409, ledger:
   `ProcessPrng(no RDRAND)`).
+
+### RADV built from source (ROADMAP AMD)
+
+`cargo xtask mesa [linux|windows]` builds Mesa's RADV from the pinned
+source release (pins::prebuilt `MESA_VERSION`, 26.0.3, the version
+Ubuntu 26.04's RADV is; `MESA_SOURCE_SHA256`) into
+`~/.cache/gala-mesa/<key>` (ARCHITECTURE "RADV built from source"):
+fetched into `target/prebuilt/mesa-source/`, unpacked and patched in
+`target/mesa-build/<build>`, configured with xtask/src/mesa.rs's options,
+built and stripped; the tree is removed after a good build and kept
+after a failed one (its `build/meson-logs/meson-log.txt` is where a
+configure failure is explained). Scenarios that ship it (`lx_radv_src`)
+and `lx-expect` stage it into `target/prebuilt/radv-src`, building it
+first when the cache has none (about 2 minutes on 4 CPUs).
+
+- Tools (Ubuntu): `meson ninja-build glslang-tools python3-mako
+  python3-yaml python3-packaging` (meson 1.4 or newer: 24.04's 1.3 is
+  too old, so on 24.04 `python3 -m venv <dir> && <dir>/bin/pip install
+  meson mako pyyaml packaging` and that directory's `bin` first on
+  PATH), and dpkg-deb. The libraries it links come from
+  pins::debs `MESA_BUILD_DEBS` (Ubuntu 26.04's libdrm, zlib, libelf
+  and zstd development packages, fetched into `target/prebuilt/debs`
+  and unpacked into the build's sysroot), not from the host.
+- The key (`cargo xtask mesa --key`) hashes the source's checksum, the
+  options, `PATCHES` (the files in `xtask/mesa/`), gala's sources and
+  the build packages: any change is a new build under a new name, and
+  `cargo xtask mesa` removes the builds of other keys. There is no
+  version to bump by hand. CI's `mesa` job builds and caches
+  `~/.cache/gala-mesa` under `gala-mesa-<key>-ubuntu-26.04`; `boot` and
+  `linux` restore it and build what it lacks. `docker-test` mounts
+  `~/.cache/gala-mesa-docker` there.
+- Changing Mesa's source: unpack the tarball somewhere outside the
+  repository, `git init` it and commit it as it is, edit, and `git
+  diff` into `xtask/mesa/<name>.patch` under a header saying why;
+  `PATCHES` names it and the builds it applies to, and THIRD_PARTY.md's
+  Mesa row lists it.
+- A newer Mesa is a deliberate change of the pins: the transcripts
+  (`lx_radv_src.txt`, and `lx_radv`'s if Ubuntu's moves too) are
+  recorded again with `lx-expect --record`.
+- The Windows build (`cargo xtask mesa windows`, ARCHITECTURE "RADV for
+  Windows (gala's winsys)") also needs mingw-w64's win32 compilers
+  (`gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32`) and git:
+  it clones Mesa's DirectX-Headers (pins::prebuilt
+  `MESA_DIRECTX_HEADERS_*`, checked by commit) into the tree's
+  `subprojects/`, since the build fetches no wrap. Its output is
+  `bin/vulkan_radeon.dll`, `bin/radeon_icd.x86_64.json` and libdrm's
+  `bin/amdgpu.ids`, staged into `target/prebuilt/radv-win` for
+  `radv_win`. gala's winsys sources are `user/radv_gala` (copied into
+  `src/amd/gala`, part of the key); `gala-winsys.patch` is the diff
+  that builds them, made as above from a tree with the
+  `addrlib-gnuc-ctz` patch committed first.
+- Iterating on the winsys without the whole build: keep a configured
+  tree of your own (the tarball with both patches, `src/amd/gala` and
+  DirectX-Headers, `meson setup --cross-file` with mesa.rs's options),
+  copy `user/radv_gala` in, `ninja`, strip
+  `src/amd/vulkan/vulkan_radeon.dll` over
+  `target/prebuilt/radv-win/bin/vulkan_radeon.dll` and boot `radv_win`
+  (staging keeps it until the key changes). Run `cargo xtask mesa
+  windows` and the scenario again before committing. A failing GalaGpu
+  call is a `radv_gala:` line in the serial log beside the kernel's
+  `gpu:` line; a `VK_ERROR_INITIALIZATION_FAILED` with no such line is
+  RADV's own refusal (`vk_errorf` prints nothing in a release build:
+  a `fprintf` in `vk_log.c`'s `__vk_log_impl` of your tree names the
+  file and line).
+- `user/radv_win_test` is `user/lx/radv_test/main.c` built with
+  mingw-w64 (its `dlfcn.h` maps `dlopen` to `vulkan-1.dll`); like the
+  other checked-in test binaries it must be built with Ubuntu 26.04's
+  mingw-w64 (CI checks the bytes): on another host, build it in an
+  `ubuntu:26.04` container. So is `user/radv_wsi_test`. Without a
+  container, a chroot made with `debootstrap --variant=minbase
+  --components=main,universe --include=gcc-mingw-w64-x86-64-win32,binutils-mingw-w64-x86-64,mingw-w64-x86-64-dev,git,ca-certificates
+  resolute <dir>` gives the same bytes (it remakes the checked-in
+  radv_win_test.exe exactly): bind-mount the repository into it and
+  run the `build.sh` there, with the proxy's CA as `GIT_SSL_CAINFO`.
+- A Vulkan program that sees no VK_KHR_win32_surface from RADV
+  (vkCreateInstance's -7, radv_wsi_test's "skipped" line) is a RADV
+  whose `RADV_USE_WSI_PLATFORM` leaves Win32 out: Mesa's does, and
+  `gala-winsys.patch` puts it in. A `gpu: pid P GEM_CREATE refused
+  (errno 22): size 0x0` while a swapchain is made is a command stream
+  for a ring the device lacks (RADV's private SDMA blit queue, which
+  the patch makes only where the device has an SDMA ring).
+- CI's mingw-w64 headers are Ubuntu 26.04's (13), and a 24.04 host's
+  are 11: in 13, `time.h` defines winpthreads' clock functions inline
+  (`clock_gettime` calls `clock_gettime64`), so a C file that defines
+  one of them builds on the older headers and fails on CI's
+  ("redefinition of 'clock_gettime'"). Before pushing a change to
+  `user/radv_gala`, compile it with 26.04's mingw-w64 too: in an
+  `ubuntu:26.04` container, run the build tree's `compile_commands.json`
+  lines for `src/amd/gala/*.c` with `-fsyntax-only`.
 
 ### gala-um
 
@@ -7450,6 +7557,39 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   the first reaches `gala_syscall32_entry` and logs `syscall32:`. A
   local TCG run is the way to exercise that entry on an Intel machine.
 
+#### QEMU's AMD-Vi IOMMU
+
+What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
+"DMA remapping (AMD-Vi)"); a run on real AMD hardware is still owed
+(ROADMAP AMD A6):
+
+- Without `dma-remap=on` (its default is off) a device's DMA is not
+  checked against its domain: a virtio-rng in a domain whose tables no
+  longer map its buffers wrote them, and nothing was logged. With it,
+  the same write faults.
+- A virtio device's DMA reaches guest memory directly, whatever the
+  IOMMU's tables say, unless the device has `iommu_platform=on` (it then
+  offers VIRTIO_F_ACCESS_PLATFORM, which gala accepts); QEMU refuses
+  that property on a legacy or transitional device ("VIRTIO_F_IOMMU_PLATFORM
+  was supported by neither legacy nor transitional device"), so the
+  device must be modern-only too (`disable-legacy=on`).
+- Its IO_PAGE_FAULT entries carry the event code and nothing the
+  specification puts beside it: the device id, the domain and the
+  address are zero, and the flags do not follow the specification's
+  layout (a device's write to an unmapped page is entry
+  `0x200a000000000000 0`, a read `0x2009000000000000 0`; bit 3 of the
+  flags is always set). So on QEMU the fault line reads `IO_PAGE_FAULT
+  from 00:00.0 in domain 0 (no domain) at 0x0`, and `pcitest=iommu_fault`
+  accepts that all-zero entry as the fault (any other mismatch fails).
+  One access the device retries is many identical entries (17 for one
+  virtio-rng request): logged as one line with the count.
+- A driver whose device is in a domain gives it only memory from
+  `DmaRegion::for_device(bytes, dev.dma_domain())`: a `DmaRegion::new`
+  handed to it is outside the domain, and the device's access faults
+  (on QEMU only with `dma-remap=on`, which is why the scenarios set it).
+- Its EFR reads `0x29d3` (PreF, PPR, GT, IA, GA, HE, 6 host levels);
+  a COMPLETION_WAIT is answered within about 100 us under TCG.
+
 ### gala's DLLs
 
 - **Every event a wait needs exists before the look it guards**: a
@@ -7799,3 +7939,5 @@ Output under `target/`:
 | `target/lx-expect/<binary>/` | lx-expect's runs and `actual.txt` |
 | `target/next/` | the `handover_next` kernel |
 | `~/.cache/gala-qemu/<version>` | the pinned QEMU |
+| `~/.cache/gala-mesa/<key>` | Mesa's RADV built from source (`cargo xtask mesa`) |
+| `target/mesa-build/<build>` | a failed Mesa build's tree and meson logs |

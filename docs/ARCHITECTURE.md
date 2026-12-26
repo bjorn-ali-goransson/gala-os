@@ -49,6 +49,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/display/          virtio-gpu (`display=virtio`): protocol, driver (host-tested), PCI transport
   src/input.rs          PS/2 keyboard and mouse polling for the desktop
   src/usb/              xHCI host controller and HID keyboards and mice (host-tested)
+  src/iommu/            AMD-Vi IOMMUs: bring-up, device domains, the event log (formats host-tested)
   src/nt/               NT personality: PE loader, processes, objects, syscalls, registry, ...
   src/nt/platform.rs    the seam: traits for what nt needs from the machine
   src/nt/abi/           Windows' ABI on this architecture (x64/: CONTEXT, frames, ...)
@@ -3257,7 +3258,8 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenarios `dhcp_test`, `wow64_dhcp_test`) |
 | `dhcp_max_lease=<s>` | with `net=dhcp`, every lease is held for at most `s` seconds (smoltcp's `set_max_lease_duration`): the client renews at half of it and the interface records report the capped lifetime. For tests of a renewal, which QEMU's server (a day's lease) would put 12 hours away; logged `net: dhcp: leases capped at N s (dhcp_max_lease)`, a value that is no number of seconds above 0 (or the word without `net=dhcp`) warned of and ignored (scenarios `dhcp_renew`, `handover_dhcp_renew`) |
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
-| `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
+| `iommu=off`, `iommu=pt` | x86-64: the AMD-Vi IOMMUs found and left off (`off`), or brought up with every device in passthrough and none given a domain (`pt`); by default they are up and virtio devices translated ("DMA remapping (AMD-Vi)") |
+| `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X), `iommu_fault` (the virtio-rng in an IOMMU domain: a request through its tables, then a write to buffers unmapped from it faulting, "DMA remapping (AMD-Vi)"); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
@@ -3714,6 +3716,96 @@ yet (they all still poll); `pcitest=msix` does, on a virtio-rng (the
 scenarios `msix_test` on q35 and `pci_ports` on i440fx). The first
 driver to take its interrupts this way is to be the AMD driver's IH
 (ROADMAP AMD, A5).
+
+### DMA remapping (AMD-Vi)
+
+`kernel/src/iommu` (AMD I/O Virtualization Technology (IOMMU)
+Specification, document 48882, the formats checked against revision
+2.62): `format` encodes and decodes the device table entry, the I/O
+page table entries and their walk, the commands and the event log's
+entries (host-tested); `amd::Unit` is one IOMMU (registers through
+`arch::mmio`, rings in `arch::dma` regions, so no `unsafe`); `iommu`
+holds the state, the domains and the DMA-mapping API.
+
+Bring-up, x86-64, right after PCI's inventory and before any driver
+(`iommu::init`): each IOMMU the IVRS lists is taken once (the same unit
+is described by one block per IVHD type, so blocks are told apart by
+their register base), mapped, turned off if it was on (the firmware, or
+a kernel before a handover), given the one device table (65536 entries,
+2 MiB, every entry passthrough: V, TV, mode 0, IR and IW, domain 1), a
+command buffer and an event log of 256 entries each, and enabled
+(CmdBufEn, EventLogEn, Coherent, then IommuEn); what it cached before
+is invalidated (INVALIDATE_IOMMU_ALL where the EFR offers it, else every
+function on the bus and the passthrough domain's pages) and a
+COMPLETION_WAIT, answered into a word of the unit's own, confirms that
+the command buffer runs before the unit counts as up. A failure turns
+every unit off again before the device table is freed, and is a warning
+saying the devices' DMA is not remapped. `iommu=off` leaves the units
+off; `iommu=pt` brings them up and gives no device a domain.
+
+Domains and the DMA-mapping API. The API is `arch::dma`'s, so drivers
+outside `arch` need nothing new: a driver gets its device a domain with
+`iommu::attach(&function)` (an `Attachment`, which detaches on drop)
+and allocates the device's memory with `DmaRegion::for_device(bytes,
+domain)`, which maps it; dropping the region unmaps it. Decisions:
+
+- One domain per attached device (its own 4-level host page table,
+  48-bit I/O addresses, which every AMD-Vi unit supports), ids from 2,
+  at most 64; a domain handle carries its slot's generation, so a
+  handle to a freed domain finds nothing.
+- I/O addresses are the physical ones (an identity mapping of exactly
+  the pages given): the domain decides which pages the device reaches,
+  not where they appear to it, so a driver programs `phys()` with or
+  without an IOMMU and the same code runs on every machine.
+- Every change is invalidated and waited for before it counts.
+  Attaching writes the entry (the upper quadwords first, so a torn read
+  is the old mode with the new domain), then INVALIDATE_DEVTAB_ENTRY,
+  INVALIDATE_IOMMU_PAGES for the domain and a COMPLETION_WAIT on every
+  unit; a map invalidates the domain's pages too (a not-present entry
+  may be cached); an unmap clears the entries, invalidates and waits
+  before `DmaRegion` frees the frames. Invariant: a frame goes back to
+  the allocator only after every unit confirmed that no device can
+  reach it through a domain. A unit that does not confirm (a
+  COMPLETION_WAIT not answered in a second) is taken for stopped: a
+  warning with its head, tail and status, the frames involved kept
+  forever, and no further domain given.
+- Detaching (the driver let its device go) puts the device back in
+  passthrough and frees the domain's tables after the invalidation.
+- Interrupts are not remapped: IV stays clear, so a device's MSIs pass
+  as they are (the specification's Table 9), as without an IOMMU.
+
+Who is translated: every virtio device (`arch::virtio::ModernDevice`
+attaches its function: disk, network, screen, sound, input, the event
+stream's console). AHCI, NVMe and xHCI still allocate with
+`DmaRegion::new` and stay in passthrough (a step in ROADMAP AMD). A
+device behind a conventional PCI bridge, whose DMA carries the bridge's
+id, is in passthrough under that id whatever its own entry says (the
+IVHD's alias entries are not read). On a machine whose IVRS has memory
+definition blocks (IVMD: ranges devices must reach unremapped, which
+gala does not map) no device is given a domain, and the bring-up line
+says why.
+
+Events: each unit's event log is read every 100 ms by the `iommu`
+thread, and by `iommu::poll` (a test waiting for a fault, the state
+dump). An IO_PAGE_FAULT is logged decoded (device, domain and its
+driver, address, flags) with the raw entry, and is an `iommu_fault`
+event; a run of identical entries is one line with its count; an
+overflow is a warning, and the log is restarted as the specification
+says (EventLogRun clear, EventLogEn off, the flag cleared, an empty
+ring). The IOMMU's own interrupt (its MSI) is not used.
+
+A handover turns every unit off after resetting the virtio devices
+(`iommu::shutdown`), before the next kernel reuses the tables' memory.
+
+Tests: `amd_iommu` (bring-up); `amd_iommu_fault` (`pcitest=iommu_fault`:
+a virtio-rng in a domain answers a request through its tables, then,
+its buffers unmapped, its next write faults and the IO_PAGE_FAULT is
+read from the log); `amd_iommu_net`, `amd_iommu_disk` and
+`amd_iommu_gpu` (net_echo, disk_test and virtio_gpu_reset with their
+virtio devices translated). xtask's `IOMMU_SCENARIOS` add `-device
+amd-iommu,dma-remap=on` and make the virtio devices modern-only with
+`iommu_platform=on` (WORKFLOW pitfalls: what QEMU's emulation needs and
+lacks).
 
 ### Calibration
 
@@ -12675,19 +12767,17 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   back at its start, 4 GiB in, the middle and the end), `wc_map` (the
   same BAR write-combining: the mapping's type checked, a page at each
   end written, flushed, read back), `msix_test` ("Device interrupts:
-  MSI-X") and `amd_iommu` (below); the first three have aarch64 twins.
+  MSI-X"), `amd_iommu` and `amd_iommu_fault` ("DMA remapping
+  (AMD-Vi)"); the first three have aarch64 twins.
   pci-testdev's `membar` would serve for the BAR, but QEMU 11.1 refuses
   one above 8 GiB.
 - The AMD-Vi IOMMU: the firmware's IVRS (`boot::acpi::parse_ivrs`,
   host-tested: IVinfo's address sizes, each hardware definition block's
   type, flags, the IOMMU's PCI function, capability offset, register
   base, segment and device entries, the memory definition blocks
-  counted) is read at boot on x86-64 and logged (`iommu: AMD-Vi at
-  ...`); nothing is enabled, so every device's DMA still reaches all of
-  memory. Scenario `amd_iommu` (QEMU's `amd-iommu` on q35). Enabling
-  it (device tables, I/O page tables per device, interrupt remapping) is
-  what gala on the bare machine needs before untrusted programs use a
-  card (ROADMAP AMD).
+  counted) is read at boot on x86-64 and its IOMMUs brought up with
+  every device in passthrough; drivers put their devices in domains of
+  their own ("DMA remapping (AMD-Vi)").
 - `arch::virtio`: virtio's modern PCI interface only (`ModernDevice`:
   the common, notify and device-configuration structures in memory
   BARs, found through vendor capabilities), for every driver (disk,
@@ -12696,7 +12786,13 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   0x1001: the legacy registers are there, unused) or modern-only (0x1041,
   0x1042); the drivers take either. It is in `arch` because the device
   DMAs: `ModernDevice` owns its queues and resets the device in `drop`
-  before the queue memory is freed (fields drop after `drop`). A
+  before the queue memory is freed (fields drop after `drop`). It puts
+  its device in an IOMMU domain of its own (`iommu::attach`, when an
+  IOMMU translates) before the device is given any memory, allocates
+  the queues (and virtio-gpu's resource backing, `DmaBuffer`) mapped
+  into it, and lets the domain go after the queues; it always accepts
+  VIRTIO_F_ACCESS_PLATFORM, which a device behind an IOMMU offers ("DMA
+  remapping (AMD-Vi)"). A
   queue's ring is sized for the buffers the driver asks for (twice for
   chained requests), as far as the device allows. What the device says
   of its own layout is checked before it is mapped or written: each
@@ -27608,21 +27704,29 @@ NT's object manager, with two thin front ends:
   tables and the program never sees them.
 - **Submission**: amdgpu CS's chunks: IBs (GPU address, size, IP type
   compute, ring), the object list, dependencies, sync objects in and
-  out (binary and timeline), fence info. The kernel does not read the
+  out (binary and timeline), fence info. IBs on more than one ring make
+  a gang (amdgpu's gang submit: a job per ring, at most four, run
+  together; the last IB's ring leads and its sequence number is the
+  submission's), each ring's job at most INFO's MAX_IBS IBs. The kernel does not read the
   IBs: it checks that each IB's range is mapped in the open's VM, then
   wraps it on a kernel ring with the VM flush (VMID and page-directory
   base), INDIRECT_BUFFER under that VMID and RELEASE_MEM.
 - **Sync objects**: binary and timeline, wait (all or any, timeout),
-  query, transfer, export and import; on Windows a sync object or a
-  sync file is a handle (DuplicateHandle across processes, waited on
-  with SYNCOBJ_WAIT), on Linux an fd.
+  query, transfer, export and import, SYNCOBJ_EVENTFD (an eventfd, on
+  Windows an event, notified once when a point signals); GEM_VA puts
+  the page tables' update fence in one (a timeline point or the binary
+  fence) and waits for its input ones first; on Windows a sync object
+  or a sync file is a handle (DuplicateHandle across processes, waited
+  on with SYNCOBJ_WAIT), on Linux an fd.
 - **Info**: what `ac_query_gpu_info` and the amdgpu winsys read:
   `AMDGPU_INFO_DEV_INFO`, `HW_IP_COUNT` and `HW_IP_INFO` (compute
   rings; no GFX), `FW_VERSION` (ME, PFP, MEC and the rest),
   `MEMORY`/`VRAM_GTT` (heaps, the visible part of VRAM), `READ_MMR_REG`
   (an allow-list of the registers RADV reads, nothing else),
   `TIMESTAMP`, `SENSOR` (clocks, temperature), `VRAM_USAGE`,
-  `VIS_VRAM_USAGE`, `GTT_USAGE`, `GPUVM_FAULT` (the open's last fault),
+  `VIS_VRAM_USAGE`, `GTT_USAGE`, `MAX_IBS` (amdgpu_ring_max_ibs's
+  limits per IP type: 192 GFX, 125 compute, 16 JPEG, 49 the rest; the
+  driver's, not the card's), `GPUVM_FAULT` (the open's last fault),
   `VIDEO_CAPS` and `UQ_FW_AREAS` (none: no video, no user queues). Any
   other query fails (EINVAL; STATUS_NOT_SUPPORTED) with a ledger row.
 
@@ -27690,10 +27794,10 @@ registers lavapipe.
 - **IOMMU**. In the development VM the host's IOMMU confines the card
   to the VM's memory (VFIO); inside the VM, with no virtual IOMMU, a
   driver or firmware bug could reach any of the guest's memory, which
-  is accepted for development. On bare metal gala needs an AMD-Vi
-  driver before untrusted programs use the card: a named step in
-  ROADMAP AMD (the IVRS is read and logged today, nothing enabled:
-  "Devices").
+  is accepted for development. On bare metal the card's DMA is to be
+  confined by gala's AMD-Vi driver ("DMA remapping (AMD-Vi)": up, with
+  virtio devices in domains of their own); the card's driver allocating
+  through `DmaRegion::for_device` in a domain of its own is part of A6.
 - VRAM and GTT are charged to the process (R6) and every table is
   bounded, so a program cannot exhaust the kernel through the device.
   The firmware is checked against its pinned SHA-256 at load, and the
@@ -27770,9 +27874,10 @@ on x86-64 with extended capabilities walked and resizable BARs read
 (`pci_ecam`; the ports as the fallback, `pci_ports`), 64-bit BARs
 above 4 GiB sized and a 32 GiB one mapped whole in 1 GiB pages
 (`pci_bar64`), write-combining mappings through the PAT (`wc_map`),
-MSI-X routed to the local APIC (`msix_test`), all done; the AMD-Vi
-IOMMU is found through the IVRS and logged (`amd_iommu`), not enabled:
-the driver that enables it (bare metal, A6) is still to come. QEMU
+MSI-X routed to the local APIC (`msix_test`), and the AMD-Vi IOMMU
+brought up with virtio devices translated in domains of their own and a
+deliberate fault read from its event log (`amd_iommu`,
+`amd_iommu_fault`; "DMA remapping (AMD-Vi)"), all done. QEMU
 has no emulated device with a Resizable BAR capability (only VFIO's
 passthrough shows a real one), so that parser is host-tested and meets
 its first real capability on the card.
@@ -27836,9 +27941,167 @@ of the kernel is.
   the kernel (heap sizes, the PCI bus, firmware versions) are its table's,
   not a real R9700's (32 GiB, device ID 0x7551); nothing runs on a GPU.
   Ubuntu's RADV links libLLVM (138 MB, for its disassembler and LLVM
-  back end; ACO is RADV's own), so the root is large. The next stages
-  replace the shim's answers with gala's kernel driver and a RADV built
-  from source; their design is the AMD compute driver's.
+  back end; ACO is RADV's own), so the root is large; the build from
+  source below needs none of it. The kernel's render node replaces the
+  shim's answers ("The kernel interface (A4)").
+
+#### RADV built from source
+
+The same RADV built by gala from Mesa's source release, which gala's
+own winsys (Windows; "RADV for Windows" below) needs and which frees the Linux side from
+Ubuntu's libLLVM (`cargo xtask mesa`, `xtask/src/mesa.rs`).
+
+- **What is built**: Mesa 26.0.3, the version of Ubuntu 26.04's RADV
+  (pins::prebuilt MESA_VERSION; the tarball's SHA-256 is the one
+  Ubuntu's source package records for the same file), with RADV and
+  nothing else: `-Dvulkan-drivers=amd`, no Gallium driver, OpenGL,
+  layer, tool or video codec, ACO with `-Dllvm=disabled` (LLVM is only
+  RADV's alternative back end and the disassembler's: ACO disassembles
+  gfx12 itself, so "Final Assembly" is still there), drirc built in
+  (`-Dxmlconfig=disabled`: no expat), no subproject fetched
+  (`--wrap-mode=nodownload`), `--buildtype=release -Db_ndebug=true` as
+  Ubuntu's. Linux: no window system (`-Dplatforms=`: compute needs
+  none, and no X11 or Wayland library is linked), the shader cache with
+  zlib, the library and its manifest under `/usr/local` (a locally
+  built Mesa beside the distribution's), linked against libdrm,
+  libdrm_amdgpu, libelf, zlib and the C++ runtime only -- the "radv"
+  root's own libraries, whose Ubuntu development packages are the
+  build's sysroot (pins::debs MESA_BUILD_DEBS), so the host's versions do
+  not matter (24.04's libdrm is older than Mesa 26.0 accepts).
+- **Where it lives**: built, never checked in or published. Each build
+  is in `~/.cache/gala-mesa/<key>`, the key a hash of everything that
+  decides it (the source's checksum, the options, the patches, gala's
+  sources, the build packages); `cargo xtask mesa --key` prints it and
+  CI's `mesa` job builds once and caches by it, the other jobs restore
+  that cache and build for themselves when it is missing. The
+  scenarios' copy is staged from the cache into
+  `target/prebuilt/radv-src` (`fetch_prebuilt`), building first when
+  the cache has none. `build-info.txt` beside the files names the key,
+  options, patches and compilers; a failed build leaves its tree and
+  `meson-logs/` in `target/mesa-build/<build>`.
+- **The test**: `lx_radv_src` runs `user/lx/radv_test` on the kernel's
+  render node (`amdgpu=sim`) with this RADV in place of Ubuntu's
+  (`VK_DRIVER_FILES` names its manifest alone, `LD_LIBRARY_PATH` finds
+  its library first; the rest of the root is "radv"'s). Its transcript
+  (`user/lx/radv_test/lx_radv_src.txt`) is real Linux's (`lx-expect`
+  runs the same build over the drm-shim) and `lx_radv`'s line for line
+  but one, which differs by nature: `driverInfo = Mesa 26.0.3`, where
+  Ubuntu's build carries its package version (`26.0.3-1ubuntu1`, from
+  the `VERSION` file its rules write). Device, heaps, queues,
+  extensions and ACO's statistics, the code's hash among them, are the
+  same: the same compiler source compiled the same shader.
+- **Limits**: 19 MB (Ubuntu's is 18 MB without its 138 MB libLLVM);
+  RADV's LLVM back end (`RADV_DEBUG=llvm`) is not there. The build
+  takes about 2 minutes on 4 CPUs and under 1 GB of disk while it
+  runs (the tree is removed after).
+
+#### RADV for Windows (gala's winsys)
+
+The same Mesa 26.0.3 built for Windows (`cargo xtask mesa windows`):
+`vulkan_radeon.dll` and its manifest `radeon_icd.x86_64.json`, the
+Vulkan driver a Windows program reaches through the Khronos loader,
+running on the kernel's amdgpu device as a Windows program sees it
+(`\\.\Gpu0`, GalaGpu: "The NT side: `\Device\Gpu0` and GalaGpu").
+Mesa has no winsys for RADV on Windows (its Windows build stubs every
+DRM call and refuses every device); gala's is libdrm itself, the part
+of it RADV calls, written over GalaGpu, so the Linux code path above it
+runs as it is.
+
+- **What is built**: mingw-w64's win32 toolchain against msvcrt
+  (meson's cross file is xtask's `CROSS_FILE`), the options of
+  the Linux build less the shader cache (Mesa refuses it on Windows;
+  `-Dshader-cache=disabled`) and with `-Dplatforms=windows`, libgcc and libstdc++
+  linked in (Mesa's meson does so for mingw) so that the DLL imports only
+  gala's system DLLs (gdi32, kernel32, msvcrt, ntdll, user32 and the
+  synchronisation API set). Mesa's Windows build includes
+  DirectX-Headers (its WSI's DXGI path and `util/u_dl`): its wrap's
+  release, v1.618.1, pinned by commit (pins::prebuilt
+  MESA_DIRECTX_HEADERS_*), is cloned into `subprojects/`. libdrm-dev's
+  `amdgpu.h` (the libdrm_amdgpu interface RADV includes) and
+  libdrm-common's `amdgpu.ids` (the marketing names) come from the
+  same Ubuntu packages as the Linux build's (MESA_BUILD_DEBS).
+- **gala's winsys** (`user/radv_gala`, MIT, copied into
+  `src/amd/gala`; `xtask/mesa/gala-winsys.patch` builds it):
+  `gala_drm.c` is xf86drm's subset: the device opened with
+  `CreateFile("\\.\Gpu0")` and kept as a C runtime descriptor
+  (`_open_osfhandle`), so Mesa's `dup`/`close` work on it; `ioctl` is
+  `NtDeviceIoControlFile` with `IOCTL_GALA_GPU(nr)` and the request's
+  struct as both buffers; NTSTATUS back to errno by the ABI's one-to-one
+  table; `drmGetDevice2` from GET_UNIQUE (the PCI slot) and
+  AMDGPU_INFO_DEV_INFO; PRIME and sync files as descriptors wrapping
+  the kernel's handles; `mmap` is GALA_GPU_MMAP and `munmap`
+  NtUnmapViewOfSection. `gala_amdgpu.c` is libdrm_amdgpu's subset,
+  ported from libdrm 2.4.131 (MIT): the device (one per descriptor,
+  its own `dup` of it), the four VA managers with libdrm's hole
+  allocator, buffer objects (create, export as KMS handle or dma-buf
+  section, import with libdrm's per-handle dedup, user pointers, CPU
+  maps), the marketing name from `amdgpu.ids` beside the DLL. The patch
+  builds the amdgpu winsys, `ac_linux_drm.c` and the runtime's
+  `vk_drm_syncobj.c` on Windows when gala's libdrm is there
+  (`HAVE_LIBDRM`, defined for RADV's targets only), opens the device by
+  its path, enumerates gala's devices itself (the runtime's libdrm
+  enumeration is Linux-only), and initialises the Win32 WSI as a
+  software device's: without a D3D12 queue RADV's swapchains are CPU
+  images blitted with GDI at present, which need the software device's
+  wait for rendering before the copy and no DXGI factory. Mesa's RADV
+  offers no surface or swapchain extension on Windows (its
+  `RADV_USE_WSI_PLATFORM` counts X11, Wayland and KMS only); the patch
+  counts Win32 too and offers VK_KHR_win32_surface, with
+  KHR_present_wait and KHR_present_wait2 left off on Windows (the Win32
+  WSI's swapchains have no wait for a present). And RADV's private SDMA
+  queue for the WSI's blits is made only on a device with an SDMA ring:
+  the sim offers none, and a queue on a missing ring makes command
+  streams of size 0 (`gpu: pid P GEM_CREATE refused (errno 22): size
+  0x0 ...`).
+- **Presenting to a window** (the Win32 WSI's GDI path, Mesa's
+  `wsi_common_win32.cpp`): a swapchain image is a device-local image
+  and a host-visible linear buffer; at present the WSI records a copy of
+  the image into the buffer on the presenting queue's family, waits for
+  its fence, copies the buffer into a 32-bit top-down DIB section of a
+  memory DC and `StretchBlt`s that to the window's DC (`GetDC`), at the
+  client's origin and at the swapchain's extent. The DLL's imports for
+  it (gdi32's CreateCompatibleDC, CreateDIBSection, SelectObject,
+  GetObjectA, StretchBlt, DeleteDC, DeleteObject; user32's GetDC and
+  GetClientRect) are gala's, as lavapipe's same path needs them
+  (`vk_test`). On the sim the copy is submitted and its fence signalled
+  but nothing runs, so the window shows the buffer's zeros: black.
+- **Clocks**: the device's clock is interrupt time ×100 (the ABI), Mesa's
+  Windows clock is the performance counter's. `clock_gettime
+  (CLOCK_MONOTONIC)`, which `ac_linux_drm.c` turns into the kernel's
+  absolute timeouts, is the device's clock (KUSER_SHARED_DATA's
+  interrupt time); the absolute timeouts RADV passes to syncobj waits,
+  taken on Mesa's clock, are moved onto the device's
+  (`device_timeout`).
+- **Observability**: every failed GalaGpu call is a `radv_gala:` line on
+  standard error and the debugger's output (the request's name and
+  number, its size, the NTSTATUS and the errno), beside the kernel's
+  own `gpu:` line for it; so is each thing the winsys refuses (FLINK
+  names, fixed or anonymous maps, `poll`, a missing `amdgpu.ids`).
+- **The test**: `radv_win` runs `user/lx/radv_test`'s source built for
+  Windows (`user/radv_win_test`: its `dlfcn.h` loads `vulkan-1.dll`) on
+  `amdgpu=sim`, with the Khronos loader and the ICD registered as a
+  driver's installer does (`user/mesa/radv.regseed`). Its lines are
+  `lx_radv_src`'s, device, extensions and ACO's statistics included:
+  the same compiler source compiled the same shader, and the dispatch's
+  fence signals through the same kernel.
+  `radv_wsi` runs `user/radv_wsi_test` on the same stack with a window:
+  a 200 x 120 swapchain in a 398 x 266 client, two frames cleared with
+  vkCmdClearColorImage, acquired, presented and read back through GDI
+  (GetPixel on the window's DC) by the program and from the screen by
+  xtask. The program first measures whether the device executes what
+  it is given (vkCmdFillBuffer into a host-visible buffer) and expects
+  the frame's colour if it does, black if not: on the sim, a black
+  rectangle of the swapchain's extent at the client's origin, the
+  class's background around it. `radv_wsi_lvp` runs the same program on
+  lavapipe as the control, where the rectangle is each frame's colour.
+- **Limits**: 21 MB. The winsys has no sync-file merge or `poll` (RADV
+  uses neither for compute; they fail with ENOSYS, logged), no fixed or
+  anonymous `mmap`, no FLINK names; KHR_display and
+  EXT_physical_device_drm stay off on Windows (no primary node, no
+  `stat` of the nodes); no present wait (KHR_present_wait off). What a
+  frame holds on the sim is only what the CPU wrote (nothing of the
+  GPU's runs): the content of a present is first checked on the card
+  (A4).
 
 #### llama.cpp on lavapipe (the user-space proof)
 
@@ -27923,7 +28186,10 @@ loader as A0 run with no drm-shim, on gala's own render node.
   checked, recorded (`gpu: cs` line) and not executed, and its fence
   signals at once. It differs from the shim where the shim is not
   amdgpu: an unknown INFO query is EINVAL with a ledger row (the shim
-  writes nothing and succeeds for some), the heaps' usage is real, an
+  writes nothing and succeeds for some), MAX_IBS is answered (the shim
+  refuses it and RADV falls back to its own estimate, 124 for
+  compute; lx_radv's transcript does not show the limit, so it is the
+  same either way), the heaps' usage is real, an
   answer is cut at the caller's `return_size` (the shim writes its
   whole struct), objects, VA, contexts and sync objects are checked as
   amdgpu checks them (the shim accepts everything), and a wait blocks
@@ -27962,14 +28228,27 @@ loader as A0 run with no drm-shim, on gala's own render node.
   alignment, a range inside the object, no overlap, an unmap that names
   a mapping's start and object; CS's chunks (IBs, BO handles, fences,
   dependencies, sync objects in and out, timeline points), its context
-  (a guilty one is ECANCELED), its sequence numbers; CTX's priorities
+  (a guilty one is ECANCELED), its sequence numbers; its gang
+  (amdgpu_cs_job_idx, amdgpu_cs_p1_ib: an IB joins the job of its
+  ring, a fifth ring is EINVAL, an IB past `max_ibs(ip)` on one ring is
+  EINVAL, the last IB's ring leads: the submission's sequence number
+  is the leader ring's, the other rings' do not advance, a sync object
+  out gets the leader's fence and every listed buffer every job's,
+  `gpu: cs` names the rings); GEM_VA's sync objects
+  (amdgpu_gem_va_ioctl's order: the address, flags and operation, the
+  object, then each input handle: 0 EINVAL, not this open's ENOENT, no
+  fence EINVAL, an unreadable array EFAULT; then the out object,
+  ENOENT before anything is mapped; the operation; then, unless
+  DELAY_UPDATE, the update's fence at `vm_timeline_point`, or as the
+  binary fence at point 0; a refused operation installs nothing); CTX's priorities
   (above NORMAL needs privilege: root); BO_LIST; WAIT_CS and
   WAIT_FENCES with amdgpu's absolute timeouts; the sync object calls
   with DRM's (WAIT_FOR_SUBMIT, WAIT_AVAILABLE, timeline points that
   only rise). One check is gala's own: each IB must lie in a mapping of
   the open's VM (EINVAL; amdgpu leaves that to the GPU's page fault).
 - **Blocking**: a wait the open cannot answer yet (a sync object wait,
-  WAIT_CS, WAIT_FENCES) returns Pending with its deadline; the front
+  WAIT_CS, WAIT_FENCES, GEM_VA's input sync objects) returns Pending
+  with its deadline (GEM_VA's: none, and nothing done yet); the front
   end sleeps on the device's waiters with its deadline and asks again
   after every change (a submission, a signal, a sync object replaced).
   A change count read before the question closes the race with a
@@ -27978,10 +28257,23 @@ loader as A0 run with no drm-shim, on gala's own render node.
   from 0, maps the object's section shared (`lx::mm`'s
   `Source::Object`), whatever MAP_PRIVATE says, as DRM does; an object
   created NO_CPU_ACCESS is EPERM at GEM_MMAP.
-- **Limits** (each a ledger row): INFO's MAX_IBS (0x22, refused by the
-  shim too; RADV carries on), SYNCOBJ_EVENTFD, GEM_VA's timeline and
-  input sync objects, a submission to more than one ring, GET_CAP's
-  other capabilities. The INFO version is the shim's 3.49.0.
+- **SYNCOBJ_EVENTFD** (drm.h's `struct drm_syncobj_eventfd`): flags
+  0 or WAIT_AVAILABLE and pad 0 (EINVAL), the handle this open's
+  (ENOENT), then the fd an eventfd (EBADF for no descriptor, EINVAL for
+  another kind). The registration is the device's (`Device::watch`, a
+  `sync::Watch`): looked at when made and after every change
+  (`Device::changed`, which every submission, signal, transfer, import
+  and GEM_VA update calls), it adds 1 to the eventfd once its point is
+  signalled (WAIT_AVAILABLE: has a fence) and ends; a binary object's
+  point is 0, its fence whatever is put in later. It holds its sync
+  object, and ends unnotified once nothing else does (its handles and
+  fds all closed: no signal can come), with a `gpu:` line. At most
+  4096 wait on a device and 256 for one process (ENOMEM past either,
+  with a line): the list is bounded like every table.
+- **Limits**: GET_CAP's other capabilities are EINVAL with a ledger
+  row. GEM_VA's wait for its input sync objects can end with EINTR (the
+  front end's waits are interruptible; amdgpu's is not, and libdrm asks
+  again either way). The INFO version is the shim's 3.49.0.
 - **Tests**: `lx_radv_kernel` runs radv_test with no shim; its
   transcript is `lx_radv`'s, line for line (nothing in it differs by
   nature: the device, heaps, queues and compile are the same table's,
@@ -27990,6 +28282,10 @@ loader as A0 run with no drm-shim, on gala's own render node.
   processes' isolation; its expected.txt is amdgpu's documented
   semantics (Linux 6.18's amdgpu sources and drm.h, since no Linux
   machine without the card can record it: lx_expect.rs NOT_RECORDED).
+  drm_test also checks MAX_IBS, gangs (two compute rings, GFX with
+  compute, a fifth ring, 125 and 126 IBs on one ring), GEM_VA's sync
+  objects in and out and SYNCOBJ_EVENTFD (a point reached before and
+  after the call, WAIT_AVAILABLE, one-shot, the refusals).
   `gala_gpu` runs `gala gpu`. `gpu_test` (user/gpu_test) is drm_test's
   coverage through `\Device\Gpu0` ("The NT side" below): the open and
   a Low-integrity token's refusal, VERSION, INFO cut at `return_size`,
@@ -28061,7 +28357,14 @@ calls is the Linux call with the fd replaced by a handle:
   object, or with EXPORT_SYNC_FILE to its fence at the point (a sync
   file: type GpuSyncFile; the sync object's type is GpuSyncObject), and
   SYNCOBJ_FD_TO_HANDLE (0xc2) and AMDGPU_FENCE_TO_HANDLE (0x54,
-  GET_SYNCOBJ_FD and GET_SYNC_FILE_FD) as on Linux. These handles are
+  GET_SYNCOBJ_FD and GET_SYNC_FILE_FD) as on Linux. SYNCOBJ_EVENTFD
+  (0xcf) takes an **event**'s handle where Linux takes an eventfd (the
+  natural equivalent: what a Windows program waits on, as D3DKMT's
+  waits from the CPU set an event), and sets it, as NtSetEvent does,
+  once the point signals; an event has no count, so two registrations
+  that fire together set it once. Its handle needs EVENT_MODIFY_STATE
+  (ACCESS_DENIED, EACCES's place), and a handle of another type is
+  INVALID_PARAMETER. These handles are
   not inheritable (the Linux side makes them O_CLOEXEC); the winsys
   passes them with DuplicateHandle (NtDuplicateObject) or, a buffer, by
   inheritance. A value that is no handle is INVALID_HANDLE (EBADF's
@@ -28107,8 +28410,7 @@ calls is the Linux call with the fd replaced by a handle:
   one). Success is STATUS_SUCCESS, with the answer in the output
   buffer.
 - **Limits**: 32-bit (WOW64) callers are served as 64-bit ones (amdgpu's
-  structs are the same on both); SYNCOBJ_EVENTFD is NOT_SUPPORTED with a
-  ledger row (Linux's EOPNOTSUPP); no call is overlapped (none returns
+  structs are the same on both); no call is overlapped (none returns
   STATUS_PENDING); the sync objects are not waitable handles. A context
   above NORMAL priority (amdgpu's CAP_SYS_NICE) needs an elevated token
   or SYSTEM's, as it needs root on the node.
