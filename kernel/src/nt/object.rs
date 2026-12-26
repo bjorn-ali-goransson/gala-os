@@ -545,6 +545,14 @@ pub enum ObjectBody {
     /// A program's sound stream (GalaSound's OPEN; nt::sound): one of
     /// the sound device's streams, released with the last handle.
     SoundStream(super::sound::File),
+    /// `\Device\Gpu0` (`\\.\Gpu0`): the GPU for Windows programs
+    /// (nt::gpu), present with `amdgpu=`.
+    GpuDevice,
+    /// An open of it: one `gpu::open::DrmFile`, shared by its handles.
+    GpuFile(super::gpu::File),
+    /// A GPU object exported to a handle: a buffer object (a Section), a
+    /// sync object or a sync file (nt::gpu).
+    GpuExport(super::gpu::Export),
     /// `\Device\Mup` (`\??\UNC`): UNC paths; WSL's servers (nt::wslfs).
     MupDevice,
     /// An HTTP request the host carries (GalaHttpOpen's handle;
@@ -712,6 +720,11 @@ impl KObject {
             ObjectBody::SerialDevice(_) => "Device",
             ObjectBody::SerialFile(_) => "File",
             ObjectBody::SoundStream(_) => "File",
+            ObjectBody::GpuDevice => "Device",
+            ObjectBody::GpuFile(_) => "File",
+            ObjectBody::GpuExport(super::gpu::Export::Buffer(_)) => "Section",
+            ObjectBody::GpuExport(super::gpu::Export::Syncobj(_)) => "GpuSyncObject",
+            ObjectBody::GpuExport(super::gpu::Export::SyncFile(_)) => "GpuSyncFile",
             ObjectBody::MupDevice => "Device",
             ObjectBody::HostHttp(_) => "File",
             ObjectBody::Null(_) => "File",
@@ -761,6 +774,7 @@ impl KObject {
             ObjectBody::VolumeFile(d) => Some(d),
             ObjectBody::SharedGpuFile(f) => Some(&f.dispatcher),
             ObjectBody::WlanFile(f) => Some(&f.dispatcher),
+            ObjectBody::GpuFile(f) => Some(&f.dispatcher),
             ObjectBody::SerialFile(f) => Some(&*f.dispatcher),
             ObjectBody::ConsoleInput
             | ObjectBody::ConsoleOutput
@@ -775,6 +789,8 @@ impl KObject {
             | ObjectBody::WlanDevice
             | ObjectBody::SerialDevice(_)
             | ObjectBody::SoundStream(_)
+            | ObjectBody::GpuDevice
+            | ObjectBody::GpuExport(_)
             | ObjectBody::MupDevice
             | ObjectBody::HostHttp(_)
             | ObjectBody::DiskDevice(_)
@@ -799,7 +815,9 @@ impl KObject {
             ObjectBody::Timer(_) => TIMER_MAPPING,
             ObjectBody::Directory(_) => DIRECTORY_MAPPING,
             ObjectBody::Thread(_) => THREAD_MAPPING,
-            ObjectBody::Section(_) => SECTION_MAPPING,
+            ObjectBody::Section(_) | ObjectBody::GpuExport(super::gpu::Export::Buffer(_)) => {
+                SECTION_MAPPING
+            }
             ObjectBody::Volume
             | ObjectBody::File(_)
             | ObjectBody::AfdDevice
@@ -819,6 +837,9 @@ impl KObject {
             | ObjectBody::SerialDevice(_)
             | ObjectBody::SerialFile(_)
             | ObjectBody::SoundStream(_)
+            | ObjectBody::GpuDevice
+            | ObjectBody::GpuFile(_)
+            | ObjectBody::GpuExport(_)
             | ObjectBody::VolumeFile(_) => FILE_MAPPING,
             ObjectBody::Process(_) => PROCESS_MAPPING,
             ObjectBody::Key(_) => super::registry::KEY_MAPPING,

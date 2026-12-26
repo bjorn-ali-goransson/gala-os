@@ -218,6 +218,9 @@ enum Source {
     /// frames are the file's, shared), or MAP_SHARED anonymous memory's
     /// (its own pagefile-backed section), and the view's offset in it.
     File(Section, u64),
+    /// An existing section's pages, shared: a GPU buffer object's
+    /// (`lx::drm::source`), and the view's offset in it.
+    Object(crate::nt::object::ObjectRef, u64),
 }
 
 /// The file mapping `fd` and `offset` ask for: EBADF for no fd (or an
@@ -228,6 +231,7 @@ fn file_source(
     call: &Call<'_>,
     fd: i64,
     offset: u64,
+    len: u64,
     flags: u64,
     prot: u64,
 ) -> Result<Source, u16> {
@@ -237,6 +241,13 @@ fn file_source(
         Object::File(file) if !file.dir => file.clone(),
         Object::Device(d) if d.kind == super::file::DeviceKind::Zero => {
             return Ok(Source::Anonymous);
+        }
+        // A buffer object of the GPU, at its GEM_MMAP offset (or a
+        // dma-buf's from 0): shared memory, MAP_PRIVATE included (DRM
+        // maps a buffer object shared whatever the flags).
+        Object::Drm(d) => {
+            let (object, at) = super::drm::source(d, offset, len)?;
+            return Ok(Source::Object(object, at));
         }
         _ => {
             ledger::record("mmap", "linux option missing", fd as u64);
@@ -307,7 +318,7 @@ pub fn mmap(
         if offset.checked_add(len).is_none() {
             return Err(EOVERFLOW);
         }
-        file_source(call, fd, offset, flags, prot)?
+        file_source(call, fd, offset, len, flags, prot)?
     };
     if matches!(source, Source::Anonymous) && flags & MAP_TYPE != MAP_PRIVATE {
         // MAP_SHARED anonymous memory (or /dev/zero's): one memory for
@@ -324,6 +335,13 @@ pub fn mmap(
         Source::File(section, offset) => {
             let protect = view_protect(prot, &section);
             let object = KObject::new(ObjectBody::Section(section)).map_err(|_| ENOMEM)?;
+            (protect, vad::MEM_MAPPED, Some((object, offset)))
+        }
+        Source::Object(object, offset) => {
+            let protect = match &object.body {
+                ObjectBody::Section(section) => view_protect(prot, section),
+                _ => return Err(ENODEV),
+            };
             (protect, vad::MEM_MAPPED, Some((object, offset)))
         }
     };

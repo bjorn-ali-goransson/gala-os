@@ -31,6 +31,7 @@ pub mod events;
 pub mod failpoint;
 pub mod flight;
 pub mod fs;
+pub mod gpu;
 pub mod handover;
 /// gala-um's platform: the NT layer inside a Linux process (a Linux x86_64
 /// host's: its signal contexts are x86-64's).
@@ -259,6 +260,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         display::RESET_AT.store(n, Ordering::Relaxed);
     }
     display::init(display::Choice::parse(cmdline.value("display")), cmdline.flag("gputrace"));
+    // A GPU for amdgpu's interface (ROADMAP AMD): `amdgpu=sim` is the
+    // simulated gfx1201; nothing without it.
+    gpu::init(cmdline.value("amdgpu"));
     // The network driver's recovery test: reset after the n-th frame sent.
     if let Some(n) = cmdline.value("netreset").and_then(|v| v.parse().ok()) {
         net::virtio_net::RESET_AT.store(n, Ordering::Relaxed);

@@ -217,6 +217,9 @@ pub enum Object {
     Pty(super::pty::End),
     /// A serial port: `/dev/ttyS1`, `/dev/ttyUSB0` (`lx::serial`).
     Serial(KArc<super::serial::Tty>),
+    /// The GPU's render node, or a dma-buf, sync object or sync file
+    /// made from it (`lx::drm`).
+    Drm(super::drm::Drm),
 }
 
 impl Drop for Fd {
@@ -259,6 +262,7 @@ impl Drop for Fd {
             | Object::TimerFd(_)
             | Object::PidFd(_)
             | Object::Pty(_)
+            | Object::Drm(_)
             | Object::Nt(_) => {}
         }
     }
@@ -292,6 +296,7 @@ impl Fd {
             | Object::Inotify(_)
             | Object::Pty(_)
             | Object::Serial(_)
+            | Object::Drm(_)
             | Object::Nt(_) => {}
         }
         Fd { object, nonblock: AtomicBool::new(nonblock), watchers: IrqMutex::new(Vec::new()) }
@@ -1118,6 +1123,7 @@ pub fn dump() {
                 }
                 Object::Pty(end) => super::pty::describe(p.pid, i, end),
                 Object::Serial(t) => super::serial::describe(p.pid, i, t),
+                Object::Drm(d) => super::drm::describe(p.pid, i, d),
                 // Connected ones too (`unix::dump` lists only the named):
                 // an X or Wayland client's connection, its bytes queued
                 // each way and the threads on it.

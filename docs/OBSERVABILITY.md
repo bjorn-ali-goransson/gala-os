@@ -109,6 +109,37 @@ Lines that tools and agents rely on:
   (<k> KiB), <r> refused`. The `persist: free memory stays low` warning
   counts the volume's pages in memory apart (`the boot volume's`): they
   may leave as written ones do.
+- `gpu:` (the kernel's amdgpu interface, ARCHITECTURE "The kernel
+  interface (A4)"): `gpu: renderD128 sim (<what>), pci <slot>
+  <vendor>:<device>` once at boot when the command line makes a device
+  (`amdgpu=sim`); `gpu: open NODE by pid P (name)` and `gpu: close
+  pid P (name) NODE: N ioctls, R refused, S submissions; B buffers K
+  KiB, M mappings left` per open, NODE `renderD128` for a Linux open
+  and `\Device\Gpu0` for a Windows one (what an open left behind is in
+  its close line); `gpu: open refused: pid P (name) NODE: <why>`, a
+  warning, for every open the device descriptor refuses (the token's
+  integrity below Medium, the DACL, or the check's status: SECURITY
+  "GPU objects"); `gpu: cs pid P ctx C ip I ring R seq S: N IBs B
+  bytes, O BOs, W waits, G signals (sim: signalled, not executed)` per
+  submission; `gpu: pid P NAME (0xNR) -> errno E` for each refused
+  ioctl (NR the DRM number, so an unnamed `?` one is still known; a
+  Windows caller got that errno's NTSTATUS, ARCHITECTURE "The NT
+  side"), the first eight of an open (`gpu: pid P: further refusals are
+  counted only` after, the close line has the count). An ioctl or INFO
+  query gala does not implement is also a ledger row (`drm ioctl`,
+  `amdgpu INFO`, `drm SYNCOBJ_EVENTFD`, ...: "linux option missing";
+  for Windows callers `GalaGpu ioctl` with the number,
+  `NtDeviceIoControlFile` `gpu` with a code that is no GalaGpu one,
+  `GalaGpu SYNCOBJ_EVENTFD`). `gala gpu` (GalaTasks op 5,
+  `gpu::report`) prints the device (backend, PCI identity), the bytes
+  in each heap, the submissions, and each open with its process, node,
+  buffers, mappings, contexts, sync objects, submissions and refusals;
+  `no gpu` without one (scenarios `gala_gpu`, `gpu_test`). The state
+  dump has a `statedump: gpu: pid P handle H: ...` line for every
+  Windows handle to a GPU object: an open (its `gala gpu` line), a
+  buffer as a section (its handle in the open and size), a sync object
+  (its timeline points) or a sync file (signalled or not) (scenario
+  `gpu_statedump`); Linux descriptors are the `lx: pid P fd N:` lines.
 - `stats:` (heap in use and its peak, free and total frames and the
   fewest free since boot; then `stats: frames in use by heap N, page
   tables N, kernel stacks N, user pages N, section pages N, ...`, every
@@ -2123,7 +2154,11 @@ a new line, since QEMU's end can cut the guest's last one off):
    set`), each unix fd (`lx: pid P fd N: unix ...` as below: an X or
    Wayland client's connection, not only named sockets), each
    eventfd (`lx: pid P fd N: eventfd (count C[, semaphore]), W
-   waiting`) and every
+   waiting`), each GPU descriptor (`lx: pid P fd N: renderD128 pid P
+   (name): ...` with the open's counts as `gala gpu` prints them, a
+   dma-buf with its object's id and size, a sync object with its
+   timeline points, a sync file with its sequence number and whether it
+   has signalled; ARCHITECTURE "The kernel interface (A4)") and every
    futex waiter (`lx: futex waiter: pid P address A bitset B thread
    T`), every named AF_UNIX socket (`dump: unix: stream by pid P,
    node N|abstract NAME, listening (K of B waiting)|connected (side S:

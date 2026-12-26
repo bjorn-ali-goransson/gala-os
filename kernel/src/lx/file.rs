@@ -148,6 +148,9 @@ const RUN_NAME: [u16; 3] = [b'r' as u16, b'u' as u16, b'n' as u16];
 /// `/proc`'s name in the root, and `self` in it (`lx::procfs`).
 const PROC_NAME: [u16; 4] = [b'p' as u16, b'r' as u16, b'o' as u16, b'c' as u16];
 const SELF_NAME: [u16; 4] = [b's' as u16, b'e' as u16, b'l' as u16, b'f' as u16];
+/// `/sys` and `/dev`, mounted while a GPU exists (`lx::drm`).
+const SYS_NAME: [u16; 3] = [b's' as u16, b'y' as u16, b's' as u16];
+const DEV_NAME: [u16; 3] = [b'd' as u16, b'e' as u16, b'v' as u16];
 
 /// The user database's volume (`publish_identity`), `/etc`'s node and
 /// the two files bound over `/etc/passwd` and `/etc/group`; NO_VOLUME
@@ -173,6 +176,9 @@ struct Mounts {
     /// `/proc`'s volume root (`lx::procfs`), and the pid its `self` names.
     proc: NodeId,
     pid: u64,
+    /// `/sys` and `/dev`'s volumes (`lx::drm`): NO_VOLUME without a GPU.
+    sys: NodeId,
+    dev: NodeId,
     /// `/etc`, and the files bound over its `passwd` and `group`.
     etc: NodeId,
     passwd: NodeId,
@@ -186,6 +192,8 @@ impl Mounts {
         run: NO_VOLUME,
         proc: NO_VOLUME,
         pid: 0,
+        sys: NO_VOLUME,
+        dev: NO_VOLUME,
         etc: NO_VOLUME,
         passwd: NO_VOLUME,
         group: NO_VOLUME,
@@ -208,11 +216,17 @@ impl Mounts {
 
     /// What is mounted in directory `dir`, as getdents64 lists it: (name,
     /// node, d_type).
-    fn in_dir(&self, dir: NodeId) -> ([Mounted; 2], usize) {
-        let mut out = [(&b""[..], 0, 0); 2];
+    fn in_dir(&self, dir: NodeId) -> ([Mounted; 4], usize) {
+        let mut out = [(&b""[..], 0, 0); 4];
         let mut n = 0;
         if dir == ramfs::ROOT {
-            for (name, node) in [(&b"proc"[..], self.proc), (&b"run"[..], self.run)] {
+            let at = [
+                (&b"dev"[..], self.dev),
+                (&b"proc"[..], self.proc),
+                (&b"run"[..], self.run),
+                (&b"sys"[..], self.sys),
+            ];
+            for (name, node) in at {
                 if node != NO_VOLUME {
                     out[n] = (name, node, abi::DT_DIR);
                     n += 1;
@@ -242,6 +256,8 @@ fn mounts(fs: &mut ramfs::RamFs, root: NodeId, pid: u64) -> core::result::Result
         run: run_volume(fs)?,
         proc: super::procfs::volume(fs)?,
         pid,
+        sys: super::drm::sys_volume(fs)?,
+        dev: super::drm::dev_volume(fs)?,
         etc: ETC.load(Ordering::Relaxed),
         passwd: PASSWD.load(Ordering::Relaxed),
         group: GROUP.load(Ordering::Relaxed),
@@ -414,6 +430,9 @@ pub enum DeviceKind {
     /// A serial port by its device number (`lx::serial`: ttyS 4:64+n,
     /// ttyUSB 188:n, ttyACM 166:n): opened as `Object::Serial`.
     Serial(u32, u32),
+    /// The GPU's render node by its minor (226:128 renderD128,
+    /// `lx::drm`): opened as `Object::Drm`.
+    Drm(u32),
 }
 
 /// An open character device and the access it was opened with.
@@ -444,6 +463,9 @@ fn device_at(path: &[u8]) -> Option<DeviceKind> {
     if let Some((major, minor)) = super::serial::device_at(path) {
         return Some(DeviceKind::Serial(major, minor));
     }
+    if let Some(minor) = super::drm::node_at(path) {
+        return Some(DeviceKind::Drm(minor));
+    }
     DEVICES.iter().find(|(p, _)| *p == path).map(|&(_, k)| k)
 }
 
@@ -463,21 +485,27 @@ impl DeviceKind {
             DeviceKind::Ptmx => (5, 2),
             DeviceKind::Pts(n) => (136, u64::from(n)),
             DeviceKind::Serial(major, minor) => (u64::from(major), u64::from(minor)),
+            DeviceKind::Drm(minor) => (u64::from(super::drm::DRM_MAJOR), u64::from(minor)),
         };
         (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
     }
 
     fn stat(self) -> Stat {
-        // A serial port is group dialout's on Linux, 0660.
-        let perm = match self {
-            DeviceKind::Pts(_) => 0o620,
-            DeviceKind::Serial(..) => 0o660,
-            _ => 0o666,
+        // A serial port is group dialout's on Linux, 0660; the render
+        // node's owner, group and mode are the GPU device descriptor's
+        // (nt::gpu::linux_mode: root, users, 0660).
+        let (uid, gid, perm) = match self {
+            DeviceKind::Pts(_) => (0, 0, 0o620),
+            DeviceKind::Serial(..) => (0, 0, 0o660),
+            DeviceKind::Drm(_) => crate::nt::gpu::linux_mode(),
+            _ => (0, 0, 0o666),
         };
         Stat {
             dev: 5,
             ino: self.rdev(),
             nlink: 1,
+            uid,
+            gid,
             mode: abi::S_IFCHR | perm,
             rdev: self.rdev(),
             blksize: BLKSIZE,
@@ -870,6 +898,20 @@ fn walk(
             dir = m.proc;
             continue;
         }
+        let gpu_mount = if name[..] == SYS_NAME[..] {
+            m.sys
+        } else if name[..] == DEV_NAME[..] {
+            m.dev
+        } else {
+            NO_VOLUME
+        };
+        if dir == ramfs::ROOT && gpu_mount != NO_VOLUME {
+            if last {
+                return Ok(Found { dir, name: None, node: Some(gpu_mount), dots: None });
+            }
+            dir = gpu_mount;
+            continue;
+        }
         // `/proc/self`: the caller's pid (Linux's is a link to it).
         let name = if dir == m.proc && m.pid != 0 && name[..] == SELF_NAME[..] {
             super::procfs::self_name(m.pid).map_err(errno_of)?
@@ -1053,6 +1095,8 @@ fn stat_other(object: &Object, me: (u32, u32)) -> Stat {
             let (major, minor) = super::serial::rdev(t);
             return DeviceKind::Serial(major, minor).stat();
         }
+        Object::Drm(super::drm::Drm::Render(f)) => return DeviceKind::Drm(f.device.minor).stat(),
+        Object::Drm(_) => (0o600, 0),
         _ => (abi::S_IFCHR | 0o620, 136 << 8),
     };
     Stat {
@@ -1126,6 +1170,10 @@ pub fn fstatfs(call: &Call<'_>, fd: u64, buf: u64) -> Result {
         | Object::TimerFd(_)
         | Object::PidFd(_)
         | Object::Inotify(_) => ANON_INODE_FS_MAGIC,
+        // The render node is a device file; what is made from it is an
+        // anonymous inode (dma-bufs are in dmabuf's own fs on Linux).
+        Object::Drm(super::drm::Drm::Render(_)) => TMPFS_MAGIC,
+        Object::Drm(_) => ANON_INODE_FS_MAGIC,
     };
     put_statfs(call, buf, magic)
 }
@@ -1297,6 +1345,9 @@ pub fn openat(call: &Call<'_>, dirfd: u64, path: u64, flags: u64, mode: u64) -> 
         }
         Some(DeviceKind::Serial(..)) if !path_only => {
             return super::serial::open(call, &bytes, readable, writable, nonblock, cloexec);
+        }
+        Some(DeviceKind::Drm(_)) if !path_only => {
+            return super::drm::open(call, nonblock, cloexec);
         }
         _ => {}
     }
@@ -2118,6 +2169,18 @@ fn fd_link(call: &Call<'_>, pid: u64, n: u64) -> core::result::Result<Vec<u8>, u
         Object::TimerFd(_) => b"anon_inode:[timerfd]",
         Object::PidFd(_) => b"anon_inode:[pidfd]",
         Object::Inotify(_) => b"anon_inode:inotify",
+        Object::Drm(super::drm::Drm::Render(f)) => {
+            let mut v = Vec::new();
+            v.try_extend_from_slice(b"/dev/dri/renderD").map_err(|_| ENOMEM)?;
+            let n = f.device.minor;
+            for d in [n / 100, n / 10 % 10, n % 10] {
+                v.try_push(b'0' + d as u8).map_err(|_| ENOMEM)?;
+            }
+            return Ok(v);
+        }
+        Object::Drm(super::drm::Drm::DmaBuf(_)) => b"/dmabuf:",
+        Object::Drm(super::drm::Drm::Syncobj(_)) => b"anon_inode:syncobj_file",
+        Object::Drm(super::drm::Drm::SyncFile(_)) => b"anon_inode:sync_file",
         Object::Device(d) => match d.kind {
             DeviceKind::Ptmx => b"/dev/ptmx",
             DeviceKind::Tty => b"/dev/tty",

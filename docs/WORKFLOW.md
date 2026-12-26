@@ -1575,6 +1575,41 @@ runs it on the host (about 20 s). Its tokens per second are the
 `xtask: lx_llama_vulkan: measured: ...` line (`lx-expect: llama_test:
 measured: ...` on the host).
 
+The kernel's own amdgpu interface needs no device either: `amdgpu=sim`
+on the command line makes the sim GPU (`/dev/dri/renderD128`, its
+sysfs). `lx_radv_kernel` is `lx_radv` with no shim, on that device (the
+same expected.txt: a line that differs is the kernel's answer, not
+RADV's); `lx_drm` runs `user/lx/drm_test` (C, musl, raw ioctls; built
+by `user/lx/build.sh` like the other musl tests), whose expected.txt is
+written from amdgpu's semantics, not recorded (lx_expect.rs
+NOT_RECORDED: no Linux machine without the card has the device);
+`gala_gpu` is `gala gpu`. Windows programs reach the same device
+through `\Device\Gpu0` (ARCHITECTURE "The NT side"): `gpu_test`
+(user/gpu_test, Rust on ntrt) is drm_test's coverage through
+DeviceIoControl, a refused Low-integrity open and a second process
+included, its expected answers drm_test's (amdgpu's errno through the
+status table), and `gpu_statedump` (`args=hang`) the state dump's lines
+for its handles. The real backend's host tests
+(`gpu::amd::firmware`) read the pinned gfx1201 firmware: `cargo xtask
+test` fetches it into `target/prebuilt/amdgpu-firmware/` (pins::prebuilt
+AMDGPU_FIRMWARE, from git.kernel.org) and passes it as
+`GALA_AMDGPU_FIRMWARE`; a bare `cargo test -p kernel --lib` without the
+variable checks the synthetic headers only and prints `firmware: ...
+GALA_AMDGPU_FIRMWARE unset`. When one of these fails:
+
+- `gpu: pid N NAME (0xNR) -> errno E` lines say which ioctl was
+  refused (the first eight of an open; a Windows caller saw that
+  errno's NTSTATUS); the ledger's `drm ioctl` / `amdgpu INFO` (Windows:
+  `GalaGpu ioctl`) rows name what gala does not implement. An open that
+  fails with EACCES or ACCESS_DENIED has a `gpu: open refused` warning
+  saying why (the token's integrity, the DACL). RADV probing INFO 0x22
+  (MAX_IBS) is one such row and not a failure (the shim refuses it too).
+- A wait that never returns: the state dump's `lx: pid P fd N:` line of
+  each sync object or sync file (Windows: `statedump: gpu: pid P handle
+  H:`) says whether it has signalled; every
+  submission's fence signals at once on the sim, so a pending one is a
+  wait for a sync object no submission signals.
+
 Software 3D (GPU G2) needs no device: its scenarios run Mesa (PREBUILT
 `mesa`) on the CPU and check a headless desktop's frame
 (`presenter=test`, BIOS). `gl_test` (user/gl_test, C, `build.sh`) is
@@ -6026,7 +6061,13 @@ command line).
 - A step first sends QEMU monitor commands: `mouse_move dx dy`,
   `mouse_button 1` (bit 0 the left button, bit 1 the right:
   `mouse_button 2` is a right press), `sendkey`, each once the guest
-  has read everything the ones before it queued (below). Then it takes a
+  has read everything the ones before it queued (below). A `sendkey`
+  goes over QMP as one `input-send-event` batch (the presses, then the
+  releases in reverse), not through the monitor: the monitor's `sendkey`
+  holds the keys 100 ms on QEMU's clock before releasing them, and a
+  host stall inside that hold stretches it past a client's own key
+  repeat (a Wayland client repeats from 500 ms; arm_lx_gimp typed
+  "invvert" with no fault of the guest's). Then it takes a
   screendump (none when the step checks no pixels, e.g. the click that
   ends the program), kept as `target/debug/test-<scenario>.screen<step>.png`,
   and checks pixels (exact colours, or "some pixel near this colour in

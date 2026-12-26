@@ -24424,8 +24424,11 @@ The running parts (milestone 1; `lxrun=`):
   write time. An NT program's open that does not share delete access
   refuses an unlink or a replacing rename (EBUSY, ledgered), as does a
   name NT's delete keeps until its last close. Character devices by
-  exact path (no /dev directory yet): /dev/null, zero, full, random,
-  urandom; /dev/tty is ENXIO (no controlling terminal).
+  exact path (no /dev directory of them): /dev/null, zero, full, random,
+  urandom; /dev/tty is ENXIO (no controlling terminal). While a GPU
+  exists, `/dev` and `/sys` are volumes of their own holding only the
+  render node's directory and the sysfs libdrm reads ("The kernel
+  interface (A4)").
 - **vfork** (and clone(CLONE_VM|CLONE_VFORK), posix_spawn's): a fork
   whose parent then waits until the child execs or ends (`state::Vfork`,
   woken by `release_vfork`); the child's memory is a copy, not shared
@@ -27568,13 +27571,17 @@ talks to the kernel through its winsys seam (`radv_radeon_winsys.h`,
 whose one implementation in Mesa 26.2.5 is the amdgpu winsys), and that
 winsys through `src/amd/common/ac_linux_drm.h`, about sixty `ac_drm_*`
 calls that Mesa implements over libdrm_amdgpu and over virtio's
-native context, and turns into stubs on Windows. gala's winsys sits at
-that seam and its operations are the amdgpu UAPI's semantics
-(`amdgpu_drm.h`), so RADV's amdgpu winsys is the model line for line;
-whether the cut is the whole winsys or only `ac_linux_drm.h`'s calls
-under RADV's own amdgpu winsys is decided by A4's code size (ROADMAP
-AMD's open questions). The core keeps one object model, in the core
-and not in NT's object manager, with two thin front ends:
+native context, and turns into stubs on Windows. The kernel's
+operations are the amdgpu UAPI's semantics (`amdgpu_drm.h`), and on
+Linux they are that UAPI itself: the render node speaks amdgpu's own
+ioctl numbers and argument structs, and sysfs has the entries libdrm
+reads, so a distribution's unmodified libdrm and RADV run on gala as
+they are (built: "The kernel interface (A4)" below). On Windows the
+gala winsys is `ac_linux_drm.h`'s calls reimplemented over `GalaGpu`
+(the same operations and argument records), with RADV's own amdgpu
+winsys above them unchanged: the smaller cut, since nothing above the
+calls differs. The core keeps one object model, in the core and not in
+NT's object manager, with two thin front ends:
 
 - **Device**: `\Device\Gpu<n>` per card for Windows programs
   (NtCreateFile gives the handle), `/dev/dri/renderD<128+n>` (226,
@@ -27584,7 +27591,9 @@ and not in NT's object manager, with two thin front ends:
   may open is the descriptor on the device (SECURITY: the existing
   plan's contexts on `\Device\Gpu0`; Users read and write, an
   AppContainer or low-integrity process refused); the Linux node's
-  owner, group `render` and mode 0660 are read through the same check.
+  owner and mode are read from the same descriptor, and its open is the
+  same check against the Linux process's NT token (SECURITY "GPU
+  objects").
 - **Context**: a priority and a reset state (innocent, guilty, lost);
   submissions are numbered per context.
 - **Buffer object**: VRAM (CPU-visible or not) or GTT (system pages,
@@ -27604,9 +27613,9 @@ and not in NT's object manager, with two thin front ends:
   wraps it on a kernel ring with the VM flush (VMID and page-directory
   base), INDIRECT_BUFFER under that VMID and RELEASE_MEM.
 - **Sync objects**: binary and timeline, wait (all or any, timeout),
-  query, transfer, export and import; on Windows a sync object is a
-  waitable kernel object (WaitForSingleObject, DuplicateHandle across
-  processes), on Linux exported as a sync_file fd.
+  query, transfer, export and import; on Windows a sync object or a
+  sync file is a handle (DuplicateHandle across processes, waited on
+  with SYNCOBJ_WAIT), on Linux an fd.
 - **Info**: what `ac_query_gpu_info` and the amdgpu winsys read:
   `AMDGPU_INFO_DEV_INFO`, `HW_IP_COUNT` and `HW_IP_INFO` (compute
   rings; no GFX), `FW_VERSION` (ME, PFP, MEC and the rest),
@@ -27617,10 +27626,10 @@ and not in NT's object manager, with two thin front ends:
   `VIDEO_CAPS` and `UQ_FW_AREAS` (none: no video, no user queues). Any
   other query fails (EINVAL; STATUS_NOT_SUPPORTED) with a ledger row.
 
-Windows programs reach it through `GalaGpu` (one service, operations as
-`GalaSound`'s, exported from ntdll; versioned records, invariant 3) on
-the device handle; Linux programs through ioctls on the fd carrying the
-same records. RADV for Windows: Mesa's build accepts
+Windows programs reach it through GalaGpu, DeviceIoControl on the
+device's handle with amdgpu's own argument records ("The NT side"
+below); Linux programs through ioctls on the fd carrying the same
+records. RADV for Windows: Mesa's build accepts
 `-Dvulkan-drivers=amd` on Windows (libdrm_amdgpu is then not required
 and `ac_linux_drm.h`'s calls become stubs), so the Windows build is
 RADV with gala's calls where the stubs are; it is registered as an ICD
@@ -27751,8 +27760,9 @@ now tells the user to use the amdgpu drm-shim, `src/amd/drm-shim/`,
 which answers the kernel's requests with a fake device on Linux), so
 A0 is RADV under the Linux personality with that shim preloaded: a
 fake gfx1201 that answers the info queries and compiles shaders but
-runs nothing. The later stages replace the shim's answers with gala's
-kernel.
+runs nothing. The kernel's own render node with its sim backend
+answers the same RADV in the shim's place ("The kernel interface
+(A4)"); the later stages put the card behind it.
 
 **Prerequisites in gala** for the stages ("Devices", "Device
 interrupts: MSI-X"), each with its scenario on QEMU's devices: the ECAM
@@ -27886,6 +27896,256 @@ and its expected tokens stay.
   say the path works, not how fast a GPU is. RADV on the drm-shim would
   compile but generate nothing meaningful (the shim executes nothing),
   so the same test on RADV waits for the kernel driver (A4/A5).
+
+#### The kernel interface (A4)
+
+amdgpu's UAPI in the kernel (`kernel/src/gpu`), on a device backend
+that is today the `sim` backend, so that the same RADV, libdrm and
+loader as A0 run with no drm-shim, on gala's own render node.
+
+- **Layers**: `gpu::uapi` decodes and encodes the ioctls (DRM's
+  encoding: direction, size, type `'d'`, number; amdgpu's from
+  DRM_COMMAND_BASE 0x40) and every argument struct at its Linux 6.18
+  offsets; `gpu::open` is one open's objects and amdgpu's checks
+  (host-tested through a `User` trait for the caller's memory);
+  `gpu::va`, `gpu::sync` and `gpu::handles` are the GPU address space,
+  fences and sync objects, and the handle tables. `lx::drm` is the
+  Linux front end: the node, sysfs, descriptors, the copy in and out,
+  blocking, mmap. The `Backend` trait is what differs between the sim
+  and a card: its PCI identity, INFO's answers and registers, the heaps,
+  rings per IP, the VM size, an object's memory, a submission.
+- **The sim backend** (`amdgpu=sim` on the command line; no device
+  without it): the answers of Mesa's drm-shim for gfx1201 (its
+  `amdgpu_devices.c` table: DEV_INFO, HW_IP_INFO for GFX and compute,
+  FW_VERSION of ME, PFP and MEC, READ_MMR_REG's registers, the heaps),
+  PCI 0000:03:00.0 1002:7550 rev 0xc0, a 2^48-byte VM. Objects are
+  sections in system memory whatever their domain; a submission is
+  checked, recorded (`gpu: cs` line) and not executed, and its fence
+  signals at once. It differs from the shim where the shim is not
+  amdgpu: an unknown INFO query is EINVAL with a ledger row (the shim
+  writes nothing and succeeds for some), the heaps' usage is real, an
+  answer is cut at the caller's `return_size` (the shim writes its
+  whole struct), objects, VA, contexts and sync objects are checked as
+  amdgpu checks them (the shim accepts everything), and a wait blocks
+  until its fence or deadline.
+- **The node and sysfs**: `/dev/dri/renderD128`, a character device
+  226:128, owner root, group users (100), mode 0660, read from the GPU
+  device descriptor (`nt::gpu::linux_mode`: Administrators' rights the
+  owner's, Users' the group's, nothing for the rest), and an open the
+  same access check as `\Device\Gpu0`'s for the process's NT token
+  (EACCES, a `gpu: open refused` line). A render node needs no DRM
+  master (GET_MAGIC,
+  AUTH, SET_VERSION, FLINK, GEM_OPEN and SET_CLIENT_CAP are EACCES as
+  on Linux's render nodes); `/dev` and `/sys` are volumes mounted only
+  while a GPU exists (`/dev` lists only `dri/`: the path-found devices
+  are found by path as before). sysfs is what libdrm 2.4's
+  drmGetDevice2 walks: `/sys/dev/char/226:128` a link to
+  `devices/pci0000:00/0000:03:00.0/drm/renderD128` (its `dev`, `uevent`
+  with DEVNAME, `device` and `subsystem` links), the PCI function's
+  `vendor`, `device`, `subsystem_vendor`, `subsystem_device`,
+  `revision`, `class`, `uevent` (DRIVER, PCI_ID, PCI_SLOT_NAME, ...) and
+  a `subsystem` link ending in `bus/pci`; `class/drm/renderD128` too.
+- **Opens and isolation** (SECURITY "GPU objects"): each open is a
+  `DrmFile` with its own tables of buffer objects, contexts, BO lists
+  and sync objects, handles the lowest free from 1, and its own GPU VM;
+  fork and dup share the open, as Linux shares an open file. Nothing
+  names another open's objects: an object crosses only as a PRIME
+  dma-buf fd (PRIME_HANDLE_TO_FD, imported with PRIME_FD_TO_HANDLE: the
+  same handle if the open has it already) or a sync object's fd or a
+  sync file (SYNCOBJ_HANDLE_TO_FD and back, AMDGPU_FENCE_TO_HANDLE).
+  An mmap offset (GEM_MMAP's) is device-wide, as DRM's are, and an
+  mmap of another open's offset is EACCES. A buffer object's pages are
+  charged to the creating process's quota (R6's nonpaged pool) for its
+  life, and its domain's heap counts it (`gala gpu`, INFO's usage).
+- **amdgpu's checks, kept**: GEM_CREATE's settable flags and domains;
+  GEM_VA's reserved bottom (64 KiB) and top, the canonical hole,
+  alignment, a range inside the object, no overlap, an unmap that names
+  a mapping's start and object; CS's chunks (IBs, BO handles, fences,
+  dependencies, sync objects in and out, timeline points), its context
+  (a guilty one is ECANCELED), its sequence numbers; CTX's priorities
+  (above NORMAL needs privilege: root); BO_LIST; WAIT_CS and
+  WAIT_FENCES with amdgpu's absolute timeouts; the sync object calls
+  with DRM's (WAIT_FOR_SUBMIT, WAIT_AVAILABLE, timeline points that
+  only rise). One check is gala's own: each IB must lie in a mapping of
+  the open's VM (EINVAL; amdgpu leaves that to the GPU's page fault).
+- **Blocking**: a wait the open cannot answer yet (a sync object wait,
+  WAIT_CS, WAIT_FENCES) returns Pending with its deadline; the front
+  end sleeps on the device's waiters with its deadline and asks again
+  after every change (a submission, a signal, a sync object replaced).
+  A change count read before the question closes the race with a
+  change between the question and the sleep.
+- **mmap**: a render node's mmap at a GEM_MMAP offset, or a dma-buf's
+  from 0, maps the object's section shared (`lx::mm`'s
+  `Source::Object`), whatever MAP_PRIVATE says, as DRM does; an object
+  created NO_CPU_ACCESS is EPERM at GEM_MMAP.
+- **Limits** (each a ledger row): INFO's MAX_IBS (0x22, refused by the
+  shim too; RADV carries on), SYNCOBJ_EVENTFD, GEM_VA's timeline and
+  input sync objects, a submission to more than one ring, GET_CAP's
+  other capabilities. The INFO version is the shim's 3.49.0.
+- **Tests**: `lx_radv_kernel` runs radv_test with no shim; its
+  transcript is `lx_radv`'s, line for line (nothing in it differs by
+  nature: the device, heaps, queues and compile are the same table's,
+  and "not executed" holds for both). `lx_drm` runs `user/lx/drm_test`,
+  amdgpu's ioctls through raw system calls, their error cases and two
+  processes' isolation; its expected.txt is amdgpu's documented
+  semantics (Linux 6.18's amdgpu sources and drm.h, since no Linux
+  machine without the card can record it: lx_expect.rs NOT_RECORDED).
+  `gala_gpu` runs `gala gpu`. `gpu_test` (user/gpu_test) is drm_test's
+  coverage through `\Device\Gpu0` ("The NT side" below): the open and
+  a Low-integrity token's refusal, VERSION, INFO cut at `return_size`,
+  GEM objects and GALA_GPU_MMAP views, VA, a submission and the waits
+  before it (a deadline, a user APC), sync objects, a buffer exported
+  as a section and mapped, a sync object and a sync file as handles,
+  and a second process that sees none of the open's objects but the two
+  it was given (inherited and duplicated); its expected answers are
+  drm_test's, the statuses through the table below. `gpu_statedump`
+  holds GPU handles until the run times out and checks the state
+  dump's lines for them. Host tests: the argument structs at their
+  offsets, the VA checks, sync objects, handles, an open's isolation,
+  answers cut at the caller's size; the control codes, the status table
+  both ways, the descriptor's check and the node's mode read from it
+  (`nt::gpu`).
+
+**The NT side: `\Device\Gpu0` and GalaGpu** (`nt::gpu`; `user/gpu_test`
+is its spec). Windows programs reach the same `DrmFile`s, objects and
+checks as the render node, through a device and DeviceIoControl, the
+convention of gala's other devices opened by name (`\Device\GalaWlan`,
+`\Device\SharedGpuResource`). This is the ABI the gala winsys (RADV's
+`ac_linux_drm.h` reimplemented for Windows) codes against; each of its
+calls is the Linux call with the fd replaced by a handle:
+
+- **The device**: `\Device\Gpu0`, with the DOS name `\??\Gpu0`
+  (CreateFileW `\\.\Gpu0`), present only while the GPU is
+  (`amdgpu=sim`; otherwise OBJECT_NAME_NOT_FOUND, ERROR_FILE_NOT_FOUND).
+  NtCreateFile or NtOpenFile (FILE_OPEN; CreateFileW OPEN_EXISTING) with
+  FILE_READ_DATA and FILE_WRITE_DATA (GENERIC_READ | GENERIC_WRITE) is
+  one open, a `DrmFile` of its own: `open(/dev/dri/renderD128)`. A name
+  below the device is OBJECT_NAME_NOT_FOUND; the device's descriptor
+  decides the open (SECURITY "GPU objects"; ACCESS_DENIED, a `gpu: open
+  refused` line). Duplicated and inherited handles share the open, as
+  dup and fork share an fd; the open closes with its last handle.
+- **The calls**: NtDeviceIoControlFile on the open's handle, one
+  IOCTL per DRM ioctl, `IOCTL_GALA_GPU(nr)` = CTL_CODE(FILE_DEVICE_VIDEO
+  0x23, 0x900 + nr, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+  = `0x0023E400 + 4 * nr`, where `nr` is the DRM ioctl's number as
+  Linux's command carries it (`_IOC_NR`: the core's, e.g. 0x2d
+  PRIME_HANDLE_TO_FD, 0xc3 SYNCOBJ_WAIT; amdgpu's DRM_COMMAND_BASE 0x40
+  + DRM_AMDGPU_*, e.g. 0x45 INFO, 0x44 CS). So `drmCommandWriteRead(fd,
+  DRM_AMDGPU_INFO, &req, sizeof req)` is `NtDeviceIoControlFile(h, ...,
+  0x0023E400 + 4 * 0x45, &req, sizeof req, &req, sizeof req)`. The input
+  buffer is the argument struct exactly as amdgpu_drm.h and drm.h lay it
+  out (Linux 6.18; no repacking, no versioning beyond amdgpu's own), its
+  length the caller's struct size (Linux's `_IOC_SIZE`): read
+  zero-extended to the kernel's size or cut to it, as Linux does; an
+  ioctl Linux declares `_IOR` takes no input (length 0). The answer is
+  written to the output buffer, at most its length and the kernel's
+  size, and IO_STATUS_BLOCK.Information is the bytes written. The
+  pointers inside the structs (INFO's return_pointer, CS's chunk array,
+  BO lists, sync object arrays) are addresses in the calling process,
+  read and written as on Linux. Every call completes before it returns
+  (never STATUS_PENDING); an Event and an APC given to it are signalled
+  and queued as for any completed I/O. Codes of the device type that are
+  not GalaGpu's are INVALID_DEVICE_REQUEST; a GalaGpu `nr` gala does not
+  have is INVALID_PARAMETER with a ledger row, as on the render node. A
+  handle opened without both rights is ACCESS_DENIED at the call.
+- **Handles in place of fds**: every field that carries an fd on Linux
+  carries an NT handle's value in the calling process (the same 32-bit
+  field; zero-extended), and every call that makes an fd makes a handle:
+  PRIME_HANDLE_TO_FD (0x2d) gives a **section** handle to the buffer
+  object (type Section: SECTION_QUERY and SECTION_MAP_READ, and
+  SECTION_MAP_WRITE with DRM_RDWR; inheritable unless DRM_CLOEXEC, as
+  an fd survives exec unless O_CLOEXEC), which NtMapViewOfSection maps
+  shared (a dma-buf's mmap) and NtQuerySection sizes; PRIME_FD_TO_HANDLE
+  (0x2e) takes one back (the same GEM handle if the open has the object
+  already); SYNCOBJ_HANDLE_TO_FD (0xc1) gives a handle to the sync
+  object, or with EXPORT_SYNC_FILE to its fence at the point (a sync
+  file: type GpuSyncFile; the sync object's type is GpuSyncObject), and
+  SYNCOBJ_FD_TO_HANDLE (0xc2) and AMDGPU_FENCE_TO_HANDLE (0x54,
+  GET_SYNCOBJ_FD and GET_SYNC_FILE_FD) as on Linux. These handles are
+  not inheritable (the Linux side makes them O_CLOEXEC); the winsys
+  passes them with DuplicateHandle (NtDuplicateObject) or, a buffer, by
+  inheritance. A value that is no handle is INVALID_HANDLE (EBADF's
+  place), one of another type INVALID_PARAMETER (Linux's EINVAL). Closing
+  the handle is close(2).
+- **mmap**: `GALA_GPU_MMAP`, `nr` 0xf0 (above every number DRM uses):
+  input `{u64 offset; u64 length; u32 prot; u32 flags}` (24 bytes,
+  `flags` 0, anything else INVALID_PARAMETER), `{u64 address}` out at
+  offset 0 of the same buffer (so one 24-byte buffer is passed as
+  both), `offset` GEM_MMAP's answer, `prot`
+  PROT_READ 1 | PROT_WRITE 2 as mmap's: maps the object's section into
+  the calling process (PAGE_READWRITE, or PAGE_READONLY without
+  PROT_WRITE) and answers the view's address, as `mmap(NULL, length,
+  prot, MAP_SHARED, fd, offset)` does; another open's offset is
+  ACCESS_DENIED (EACCES), a NO_CPU_ACCESS object PRIVILEGE_NOT_HELD
+  (EPERM), as on the node. NtUnmapViewOfSection is munmap.
+- **Waits** are NT waits in the call: SYNCOBJ_WAIT and
+  TIMELINE_WAIT, AMDGPU_WAIT_CS and AMDGPU_WAIT_FENCES block the calling
+  thread, alertably, until their answer or amdgpu's absolute timeout,
+  which is on the kernel's monotonic clock in nanoseconds: the interrupt
+  time times 100 (QueryInterruptTime, KUSER_SHARED_DATA's InterruptTime;
+  INT64_MAX or more, as a signed value negative, is no timeout). The
+  answer past the timeout is amdgpu's (SYNCOBJ_WAIT's ETIME, WAIT_CS's
+  success with status 1). A user APC queued to the thread ends the wait
+  with STATUS_USER_APC (EINTR's place: libdrm's drmIoctl asks again, and
+  the winsys does). The sync object and sync file handles are not
+  dispatcher objects: NtWaitForSingleObject on them is refused, and a
+  wait goes through SYNCOBJ_WAIT on the imported handle.
+- **Statuses**: a refusal is the errno amdgpu or DRM gives on Linux,
+  as an NTSTATUS one to one (`nt::gpu::status`, host-tested both ways),
+  so the winsys turns it back into `-errno` for Mesa: EPERM
+  PRIVILEGE_NOT_HELD 0xC0000061, ENOENT NOT_FOUND 0xC0000225, EINTR
+  USER_APC 0x000000C0, EIO IO_DEVICE_ERROR 0xC0000185, EBADF
+  INVALID_HANDLE 0xC0000008, EAGAIN RETRY 0xC000022D, ENOMEM NO_MEMORY
+  0xC0000017, EACCES ACCESS_DENIED 0xC0000022, EFAULT ACCESS_VIOLATION
+  0xC0000005, EBUSY DEVICE_BUSY 0x80000011, ENODEV NO_SUCH_DEVICE
+  0xC000000E, EINVAL INVALID_PARAMETER 0xC000000D, ENOTTY
+  INVALID_DEVICE_REQUEST 0xC0000010, ENOSPC INSUFFICIENT_RESOURCES
+  0xC000009A, EDEADLK POSSIBLE_DEADLOCK 0xC0000194, ENOSYS
+  NOT_IMPLEMENTED 0xC0000002, ETIME IO_TIMEOUT 0xC00000B5, EOPNOTSUPP
+  NOT_SUPPORTED 0xC00000BB, ECANCELED CANCELLED 0xC0000120; any other
+  errno is `0xE0470000 | errno` (a customer status, never a Windows
+  one). Success is STATUS_SUCCESS, with the answer in the output
+  buffer.
+- **Limits**: 32-bit (WOW64) callers are served as 64-bit ones (amdgpu's
+  structs are the same on both); SYNCOBJ_EVENTFD is NOT_SUPPORTED with a
+  ledger row (Linux's EOPNOTSUPP); no call is overlapped (none returns
+  STATUS_PENDING); the sync objects are not waitable handles. A context
+  above NORMAL priority (amdgpu's CAP_SYS_NICE) needs an elevated token
+  or SYSTEM's, as it needs root on the node.
+- **What a failure leaves** (OBSERVABILITY "GPU"): the open, close,
+  refusal and submission lines are the node's, the open named
+  `\Device\Gpu0` (`gpu: open \Device\Gpu0 by pid P (name)`); an
+  unknown `nr` or control code is a ledger row as well; the state dump
+  lists every handle to a GPU object (`statedump: gpu: pid P handle H:`
+  an open with its counts, a buffer as a section with its size, a sync
+  object with its points, a sync file); `gala gpu` lists NT opens beside
+  Linux ones.
+
+**The real backend's pieces** (`kernel/src/gpu/amd`, host-tested, no
+device made from them yet), each ported from an amdgpu file under AMD's
+MIT notice (THIRD_PARTY.md):
+
+- `discovery`: the IP discovery binary (`discovery.h`): its signature
+  and byte-sum checksums, the IP table's versions 1 to 4 (32- or 64-bit
+  base addresses), each die's blocks with their versions and bases, the
+  GC table's first fields. Every offset is bounds-checked (amdgpu
+  trusts them).
+- `firmware`: the headers of linux-firmware's `amdgpu/` files: common,
+  GFX v2 (PFP, ME, MEC: instructions, data, start address), MES v1, IMU
+  v1, RLC v2.x (IRAM and DRAM), SDMA v3, SMU v2.0/v2.1 (the soft power
+  play tables), PSP and TA v2 (the pieces by type), the TOC (found and
+  versioned; its contents are the PSP's format, read by the PSP). The
+  header's `crc32` is not zlib's CRC-32 and amdgpu does not check it;
+  gala keeps it unchecked. Tested against the pinned gfx1201 files
+  (pins::prebuilt AMDGPU_FIRMWARE, fetched by `cargo xtask test` into
+  `target/prebuilt/amdgpu-firmware`, `GALA_AMDGPU_FIRMWARE`; never in
+  the repository or an image).
+- `pm4`: INDIRECT_BUFFER (GFX and compute: VALID, VMID, length),
+  RELEASE_MEM (gfx_v12_0's fence: GL2 write-back, the timestamp event,
+  32 or 64 bits, interrupt) and WRITE_DATA (memory or a register,
+  confirmed), with their alignment and length checks.
+- `gmc`: GMC v12's PTE (the placement's bits, the mapping's access,
+  gfx12's memory type, NOALLOC, DCC, PRT).
 
 ## UI Automation
 

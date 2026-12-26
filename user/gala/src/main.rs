@@ -981,6 +981,20 @@ fn all_threads() -> Result<alloc::vec::Vec<taskmgr::Thread>, u32> {
     }
 }
 
+/// `gala gpu`: the kernel's GPU report (GalaTasks op 5), as it is.
+fn gpu() -> u32 {
+    let mut buf = alloc::vec![0u8; 64 * 1024];
+    let mut needed = 0u32;
+    // SAFETY: a buffer of its stated size and an out pointer.
+    let status = unsafe { GalaTasks(5, 0, buf.as_mut_ptr(), buf.len() as u32, &mut needed) };
+    if status != STATUS_SUCCESS {
+        return status_error(status, "read");
+    }
+    buf.truncate(needed as usize);
+    out(&alloc::string::String::from_utf8_lossy(&buf));
+    0
+}
+
 /// The kernel's build, from the load answer's header (`nt::tasks`:
 /// PERF_BUILD); empty when the answer cannot be read.
 fn build_string() -> alloc::string::String {
@@ -1572,6 +1586,7 @@ fn run_args(a: &Args) -> u32 {
         | Id::WifiAgent => wlan::run(a, &p),
         Id::Ps => ps(p.has("copy")),
         Id::Stats => stats(p.has("copy")),
+        Id::Gpu => gpu(),
         Id::Kill => kill(a, &p),
         Id::Attach => attach(a, &p),
         Id::ConsoleAttach => console_move(a, &p, CONSOLE_ATTACH),

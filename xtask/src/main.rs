@@ -85,7 +85,10 @@ mod triage;
 mod trust;
 
 use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot};
-use pins::prebuilt::{OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt};
+use pins::prebuilt::{
+    AMDGPU_FIRMWARE, AMDGPU_FIRMWARE_COMMIT, AMDGPU_FIRMWARE_TAG, AMDGPU_FIRMWARE_URL,
+    OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
+};
 
 /// Pinned Limine release (prebuilt binary branch tag) and its expected commit.
 const LIMINE_TAG: &str = "v11.4.1-binary";
@@ -1882,6 +1885,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_llama", "user/lx/bin/llama_test", "lx"),
     ("lx_llama", "target/prebuilt/stories260k/stories260K.gguf", "lx"),
     ("llama", "target/prebuilt/llama/usr/", "usr"),
+    // The kernel's own amdgpu interface (ROADMAP AMD): user/lx/drm_test
+    // on the render node of `amdgpu=sim`.
+    ("lx_drm", "user/lx/bin/drm_test", "lx"),
+    ("lx_drm_pie", "user/lx/bin/drm_test-pie", "lx"),
     // X11 through Xwayland (LD step 5): Xwayland, xkbcomp, xterm and
     // their libraries (LINUX_ROOTS "x11", shipped with "gtk3"), dash as
     // /bin/sh (Xwayland runs xkbcomp through it, xterm the user's shell).
@@ -2362,6 +2369,19 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("mcp_test", "kernel32.dll", "Windows/System32"),
     ("gaps_test", "ntdll.dll", "Windows/System32"),
     ("gaps_test", "kernel32.dll", "Windows/System32"),
+    // gpu_test: \Device\Gpu0 (ROADMAP AMD); kernel32 for its child and
+    // `gala gpu`, advapi32 for the Low-integrity token it is refused with.
+    ("gpu_test", "ntdll.dll", "Windows/System32"),
+    ("gpu_test", "kernel32.dll", "Windows/System32"),
+    ("gpu_test", "advapi32.dll", "Windows/System32"),
+    ("gpu_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("gpu_statedump", "ntdll.dll", "Windows/System32"),
+    ("gpu_statedump", "kernel32.dll", "Windows/System32"),
+    ("gpu_statedump", "advapi32.dll", "Windows/System32"),
+    ("gpu_statedump", "bcryptprimitives.dll", "Windows/System32"),
+    // gala_gpu runs `gala gpu` on the sim GPU (ROADMAP AMD).
+    ("gala_gpu", "ntdll.dll", "Windows/System32"),
+    ("gala_gpu", "kernel32.dll", "Windows/System32"),
     ("gala_cli_test", "advapi32.dll", "Windows/System32"),
     ("gala_cli_test", "bcryptprimitives.dll", "Windows/System32"),
     // pk_install_test: `gala install` writes the registry (advapi32) and
@@ -4387,6 +4407,7 @@ const USER_PROGRAMS: &[&str] = &[
     "start_menu_test",
     "kiosk_test",
     "sound_test",
+    "gpu_test",
     "audio_test",
     "linux_menu_test",
     "pk_install_test",
@@ -5308,7 +5329,13 @@ fn run_cmd(cmd: &mut Command) -> Result {
 
 fn unit_tests() -> Result {
     eprintln!("xtask: running kernel and xtask unit tests on the host");
-    run_cmd(cargo().args(["test", "--package", "kernel", "--lib"]))?;
+    // gpu::amd::firmware's tests read the pinned gfx1201 firmware.
+    let firmware = fetch_amdgpu_firmware()?;
+    run_cmd(
+        cargo()
+            .args(["test", "--package", "kernel", "--lib"])
+            .env("GALA_AMDGPU_FIRMWARE", &firmware),
+    )?;
     // The handover formats as the `handover_next` build has them (R9 (d)).
     run_cmd(
         cargo()
@@ -19898,6 +19925,117 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // user/lx/radv_test with no drm-shim (ROADMAP AMD): the same
+        // RADV, libdrm and loader on the kernel's own render node, the
+        // sim backend (`amdgpu=sim`: gala's gpu module answering
+        // amdgpu's ioctls as the shim's gfx1201 table does). Its
+        // transcript is lx_radv's but for what differs by nature
+        // (user/lx/radv_test/lx_radv_kernel.txt, ARCHITECTURE "AMD
+        // compute driver").
+        name: "lx_radv_kernel",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/radv_test lxargs=./radv_test lxenv=MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: renderD128 sim",
+            "gpu: open renderD128 by pid",
+            "stdout: deviceName = AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "stdout: pipeline: compiled",
+            "gpu: cs pid",
+            "stdout: dispatch: fence signalled",
+            "run: end /lx/radv_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // `gala gpu` (ROADMAP AMD): GalaTasks op 5's report of the sim
+        // GPU, the device and its heaps with no open of it.
+        name: "gala_gpu",
+        cmdline: "qemu_exit amdgpu=sim run=gala.exe args=gpu",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu renderD128 sim (gala sim gfx1201 (Radeon RX 9070 XT, no card)) pci 0000:03:00.0 1002:7550 rev 0xc0",
+            "  buffers: vram 0 KiB, visible 0 KiB, gtt 0 KiB; submissions 0",
+            "  no opens",
+            "process gala.exe (pid 4) exited with status 0x00000000",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/gpu_test (ROADMAP AMD): amdgpu's interface for Windows
+        // programs, \Device\Gpu0 and GalaGpu's IOCTLs on the sim backend
+        // (ARCHITECTURE "The NT side"), drm_test's coverage call for call:
+        // a Low-integrity token refused, `gala gpu` listing the open, a
+        // child seeing none of its objects but the two passed to it.
+        name: "gpu_test",
+        cmdline: "qemu_exit amdgpu=sim run=gpu_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu: open \\Device\\Gpu0 by pid 4 (gpu_test.exe)",
+            "gpu: open refused: pid 4 (gpu_test.exe)",
+            "gpu_test: \\Device\\Gpu0 opened; a Low-integrity token refused",
+            "gpu_test: INFO: gfx1201 (0x7550), compute rings 0xf, answers cut at return_size",
+            "gpu: cs pid 4",
+            "gpu_test: a submission signalled its sync object; the waits before it timed out",
+            "gpu_test: handles: a buffer as a section, a sync object, a sync file",
+            "  pid 4 (gpu_test.exe) \\Device\\Gpu0: 2 buffers",
+            "gpu_test child: ok",
+            "gpu_test: another process saw none of this open's objects, and the two it was given",
+            "gpu: close pid 4 (gpu_test.exe)",
+            "gpu_test: ok",
+            "process gpu_test.exe (pid 4) exited with status 0x00000000",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // The state dump's lines for NT GPU handles (OBSERVABILITY "GPU"):
+        // gpu_test holds an open, a buffer exported as a section and a
+        // sync object exported, and waits until the run times out.
+        name: "gpu_statedump",
+        cmdline: "qemu_exit amdgpu=sim run=gpu_test.exe args=hang",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "gpu_test: waiting, with an open, a buffer and a sync object",
+            "statedump: begin (NMI",
+            "statedump: gpu: pid 4 handle 0x",
+            ": open pid 4 (gpu_test.exe) \\Device\\Gpu0: 1 buffers 64 KiB",
+            ": buffer 1 as a section (65536 bytes)",
+            ": sync object (0 timeline points)",
+            "statedump: end",
+        ],
+    },
+    Scenario {
+        // user/lx/drm_test (ROADMAP AMD): amdgpu's ioctls on the
+        // kernel's render node (`amdgpu=sim`) through raw system calls,
+        // their error cases and two processes' isolation; its transcript
+        // is its expected.txt (amdgpu's semantics: lx_expect.rs
+        // NOT_RECORDED).
+        name: "lx_drm",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/drm_test lxargs=./drm_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: open renderD128 by pid",
+            "gpu: cs pid",
+            "gpu: close pid",
+            "run: end /lx/drm_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // lx_drm as a static PIE.
+        name: "lx_drm_pie",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/drm_test-pie lxargs=./drm_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: open renderD128 by pid",
+            "gpu: close pid",
+            "run: end /lx/drm_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // user/lx/gtk_test (LD step 3), the first GTK program: GTK 3 and
         // its library closure from Ubuntu 24.04 (LINUX_ROOTS "gtk3") on
         // glibc, its window drawn on a headless desktop. The screen check
@@ -20831,6 +20969,10 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("lx_llama_vulkan", "radv"),
     ("lx_llama_vulkan", "wayland_client"),
     ("lx_llama_vulkan", "glibc"),
+    ("lx_radv_kernel", "lx_radv"),
+    ("lx_radv_kernel", "radv"),
+    ("lx_radv_kernel", "wayland_client"),
+    ("lx_radv_kernel", "glibc"),
 ];
 
 /// Scenarios that also ship the whole 64-bit system a full image has
@@ -23723,9 +23865,11 @@ fn run_vm_once(
         let _ = fs::remove_file(socket);
         cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
     }
-    // Touches and absolute positions for a screen check
-    // (QMP_INPUT_SCENARIOS), over a QMP connection of their own.
-    let input_qmp = QMP_INPUT_SCENARIOS.contains(&iso_scenario(iso)).then(telemetry::qmp_socket);
+    // A screen check's input goes over a QMP connection of its own: its
+    // keys (qmp_input's `sendkey`) and, for QMP_INPUT_SCENARIOS, touches
+    // and absolute positions.
+    let input_qmp = (screen.is_some() || QMP_INPUT_SCENARIOS.contains(&iso_scenario(iso)))
+        .then(telemetry::qmp_socket);
     if let Some(socket) = &input_qmp {
         let _ = fs::remove_file(socket);
         cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
@@ -28777,7 +28921,14 @@ const QMP_INPUT_SCREEN: (u32, u32) = (1280, 800);
 /// - `touch_move <slot> <x> <y>`: the slot's contact moves;
 /// - `touch_up <slot>`: it lifts (tracking ID -1);
 /// - `abs <x> <y>`: an absolute pointer (usb-tablet) moves there;
-/// - `abs_button <0|1>`: its left button goes up or down.
+/// - `abs_button <0|1>`: its left button goes up or down;
+/// - `sendkey <key>[-<key>...]`: the keys go down in order and up in the
+///   reverse order, all in one batch. The monitor's `sendkey` holds them
+///   for 100 ms on QEMU's clock before the release, and a host stall in
+///   that time stretches the hold the guest sees past a client's repeat
+///   delay (a Wayland client repeats keys itself, from 500 ms: GIMP's
+///   search field read "invvert"). In one batch the release reaches the
+///   device with the press, whatever the host does.
 fn qmp_input(command: &str) -> Result<Option<String>> {
     let words: Vec<&str> = command.split_whitespace().collect();
     let number = |i: usize| -> Result<i64> {
@@ -28802,6 +28953,23 @@ fn qmp_input(command: &str) -> Result<Option<String>> {
     };
     let (w, h) = QMP_INPUT_SCREEN;
     Ok(Some(match words.first().copied() {
+        Some("sendkey") => {
+            let [_, keys] = words[..] else {
+                return Err(format!("{command:?}: one key or key combination (no hold time)"));
+            };
+            let key = |name: &str, down: bool| {
+                format!(
+                    "{{\"type\":\"key\",\"data\":{{\"down\":{down},\"key\":{{\"type\":\"qcode\",\"data\":\"{name}\"}}}}}}"
+                )
+            };
+            let names: Vec<&str> = keys.split('-').collect();
+            if names.iter().any(|n| n.is_empty()) {
+                return Err(format!("unreadable input command {command:?}"));
+            }
+            let downs = names.iter().map(|n| key(n, true));
+            let ups = names.iter().rev().map(|n| key(n, false));
+            downs.chain(ups).collect::<Vec<_>>().join(",")
+        }
         Some(kind @ ("touch_down" | "touch_move")) => {
             let slot = number(1)?;
             let (x, y) = (axis(number(2)?, w)?, axis(number(3)?, h)?);
@@ -28835,7 +29003,8 @@ fn qmp_input(command: &str) -> Result<Option<String>> {
 /// a move is REL_X, REL_Y and SYN_REPORT whatever its size and with an
 /// axis 0, and a wheel notch three more; a change of the buttons is a
 /// key event per button changed and a SYN_REPORT; a key is pressed and
-/// released, each with its SYN_REPORT (E0 keys the same). A command this
+/// released, each with its SYN_REPORT (E0 keys the same) through the
+/// monitor, and `qmp_input`'s batch has one SYN_REPORT. A command this
 /// does not know is refused.
 fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -28857,7 +29026,9 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
             *buttons = b;
             Ok((0, if changed > 0 { changed + 1 } else { 0 }))
         }
-        Some("sendkey") if words.len() == 2 => Ok((4 * words[1].split('-').count() as u64, 0)),
+        // A key combination goes through `qmp_input` as one batch: each
+        // key's press and release, and one SYN_REPORT for the batch.
+        Some("sendkey") if words.len() == 2 => Ok((2 * words[1].split('-').count() as u64 + 1, 0)),
         // virtio-multitouch-pci (`qmp_input`): a contact's begin, update
         // or end is ABS_MT_SLOT and ABS_MT_TRACKING_ID, each position
         // one ABS_MT_POSITION event, the command a SYN_REPORT.
@@ -32254,6 +32425,41 @@ fn office_source() -> Result<PathBuf> {
          WORKFLOW \"Office's fast path\")",
         dir.display()
     ))
+}
+
+/// Fetches AMDGPU_FIRMWARE into `target/prebuilt/amdgpu-firmware/` (a
+/// file already there with its pinned SHA-256 is kept) and returns the
+/// directory: the root of a linux-firmware tree holding those files.
+fn fetch_amdgpu_firmware() -> Result<PathBuf> {
+    let dir = root().join("target/prebuilt/amdgpu-firmware");
+    for (path, sum) in AMDGPU_FIRMWARE {
+        let file = dir.join(path);
+        let sha = |f: &Path| -> Result<String> {
+            let out =
+                Command::new("sha256sum").arg(f).output().map_err(|e| format!("sha256sum: {e}"))?;
+            Ok(String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string())
+        };
+        if file.exists() && sha(&file)? == *sum {
+            continue;
+        }
+        let parent = file.parent().ok_or("no parent")?;
+        fs::create_dir_all(parent).map_err(|e| format!("creating {parent:?}: {e}"))?;
+        let part = file.with_extension("part");
+        let url = format!("{AMDGPU_FIRMWARE_URL}/{path}?id={AMDGPU_FIRMWARE_COMMIT}");
+        eprintln!("xtask: fetching {url} (linux-firmware {AMDGPU_FIRMWARE_TAG})");
+        run_cmd(Command::new("curl").args(["-sSfL", "--retry", "5", "-o"]).arg(&part).arg(&url))?;
+        let got = sha(&part)?;
+        if got != *sum {
+            let _ = fs::remove_file(&part);
+            return Err(format!("{url}: SHA-256 {got}, pinned {sum}"));
+        }
+        fs::rename(&part, &file).map_err(|e| format!("moving {part:?}: {e}"))?;
+    }
+    Ok(dir)
 }
 
 /// `cargo xtask office-source [--pin]`: fetches OFFICE_SOURCE into the
@@ -37389,9 +37595,9 @@ mod ps2_pace {
         assert_eq!(virtio_events("mouse_button 6", &mut b), Ok((0, 4)));
         assert_eq!(virtio_events("mouse_button 0", &mut b), Ok((0, 3)));
         assert_eq!(virtio_events("mouse_button 0", &mut b), Ok((0, 0)));
-        assert_eq!(virtio_events("sendkey a", &mut b), Ok((4, 0)));
-        assert_eq!(virtio_events("sendkey ctrl-alt-delete", &mut b), Ok((12, 0)));
-        assert_eq!(virtio_events("sendkey kp_enter", &mut b), Ok((4, 0)));
+        assert_eq!(virtio_events("sendkey a", &mut b), Ok((3, 0)));
+        assert_eq!(virtio_events("sendkey ctrl-alt-delete", &mut b), Ok((7, 0)));
+        assert_eq!(virtio_events("sendkey kp_enter", &mut b), Ok((3, 0)));
         assert!(virtio_events("screendump x", &mut b).is_err());
     }
 
@@ -37435,6 +37641,40 @@ mod ps2_pace {
 
     /// Every screen step's input is a command whose bytes are known and
     /// fit QEMU's queue.
+    /// A key combination is one batch: the presses in order, then the
+    /// releases in reverse, so no time passes between press and release
+    /// in the guest whatever the host does (a Wayland client repeats a
+    /// key held 500 ms).
+    #[test]
+    fn qmp_input_sends_a_key_s_press_and_release_together() {
+        let key = |name: &str, down: bool| {
+            format!(
+                r#"{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"{name}"}}}}}}"#
+            )
+        };
+        assert_eq!(
+            qmp_input("sendkey v"),
+            Ok(Some(format!("{},{}", key("v", true), key("v", false))))
+        );
+        assert_eq!(
+            qmp_input("sendkey ctrl-shift-q"),
+            Ok(Some(
+                [
+                    key("ctrl", true),
+                    key("shift", true),
+                    key("q", true),
+                    key("q", false),
+                    key("shift", false),
+                    key("ctrl", false),
+                ]
+                .join(",")
+            ))
+        );
+        assert!(qmp_input("sendkey v 100").is_err(), "a hold time is the monitor's");
+        assert!(qmp_input("sendkey ctrl--q").is_err());
+        assert_eq!(qmp_input("mouse_move 1 2"), Ok(None));
+    }
+
     #[test]
     fn qmp_input_puts_pixels_on_qemus_absolute_axis() {
         // The screen's corners are the axis' ends; (300, 250) lands back

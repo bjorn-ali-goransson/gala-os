@@ -58,6 +58,7 @@
 pub mod caps;
 pub mod dispatch;
 pub mod distro;
+pub mod drm;
 pub mod elf;
 pub mod epoll;
 pub mod errno;
