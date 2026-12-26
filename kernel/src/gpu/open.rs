@@ -84,8 +84,10 @@ pub struct Bo {
     device: &'static Device,
     _charge: Held,
     pub meta: IrqMutex<Metadata>,
-    /// The last submission that used it (GEM_WAIT_IDLE).
-    pub busy: IrqMutex<Option<KArc<Fence>>>,
+    /// The fences of the last submission that used it, one per ring of
+    /// its gang (GEM_WAIT_IDLE: idle once all are signalled, as amdgpu
+    /// adds every gang member's fence to the object).
+    pub busy: IrqMutex<Vec<KArc<Fence>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -124,11 +126,18 @@ struct RingState {
 
 const FENCES_KEPT: usize = 64;
 
-/// A submission as the backend gets it.
+/// A submission as the backend gets it: one ring's IBs. A submission
+/// whose IBs name several rings is a gang of jobs, one per ring, run
+/// together (amdgpu's gang submit); its leader is the ring of the last
+/// IB, whose context sequence number the submission answers.
 pub struct Job<'a> {
     pub ip: u32,
     pub ring: u32,
+    /// The submission's sequence number (the leader's ring's, for every
+    /// job of the gang: the other rings' numbers do not advance).
     pub seq: u64,
+    /// Whether this job is the gang's leader (always, for one ring).
+    pub leader: bool,
     /// The context's priority (AMDGPU_CTX_PRIORITY_*): the real backend's
     /// choice of queue.
     pub priority: i32,
@@ -308,6 +317,35 @@ fn deadline(timeout: u64) -> Option<u64> {
 struct ChunkData {
     id: u32,
     data: Vec<u8>,
+}
+
+/// The rings a submission's IBs name, in the order of their first IB,
+/// with each one's IB count (amdgpu_cs_job_idx and amdgpu_cs_p1_ib).
+#[derive(Default)]
+struct Gang {
+    rings: [(u32, u32, u32); AMDGPU_CS_GANG_SIZE],
+    len: usize,
+}
+
+impl Gang {
+    /// Counts an IB on ring `ring` of IP `ip`: its job's index, EINVAL for
+    /// a fifth ring or an IB past max_ibs(ip) on one.
+    fn add(&mut self, ip: u32, ring: u32) -> Result<usize, u16> {
+        let i = match self.rings[..self.len].iter().position(|r| (r.0, r.1) == (ip, ring)) {
+            Some(i) => i,
+            None if self.len == AMDGPU_CS_GANG_SIZE => return Err(EINVAL),
+            None => {
+                self.rings[self.len] = (ip, ring, 0);
+                self.len += 1;
+                self.len - 1
+            }
+        };
+        if self.rings[i].2 >= max_ibs(ip) {
+            return Err(EINVAL);
+        }
+        self.rings[i].2 += 1;
+        Ok(i)
+    }
 }
 
 impl DrmFile {
@@ -557,7 +595,7 @@ impl DrmFile {
             AMDGPU_GEM_WAIT_IDLE => {
                 let (handle, timeout) = (u32_at(arg, 0), u64_at(arg, 8));
                 let bo = self.state.lock().bos.get(handle).cloned().ok_or(ENOENT)?;
-                let busy = bo.busy.lock().as_ref().is_some_and(|f| !f.signalled());
+                let busy = bo.busy.lock().iter().any(|f| !f.signalled());
                 if busy && deadline(timeout).is_none_or(|d| c.now < d) {
                     return Ok(Done::Pending(deadline(timeout)));
                 }
@@ -566,7 +604,7 @@ impl DrmFile {
                 put_u32(arg, 4, bo.domains as u32);
                 Ok(Done::Ok)
             }
-            AMDGPU_GEM_VA => self.gem_va(arg),
+            AMDGPU_GEM_VA => self.gem_va(c, arg),
             AMDGPU_WAIT_CS => {
                 let w = WaitCs::decode(arg);
                 let fence = self.fence(&w.fence)?;
@@ -661,7 +699,7 @@ impl DrmFile {
             device: self.device,
             _charge: charge,
             meta: IrqMutex::new(Metadata { tiling: 0, flags: 0, size: 0, data: [0; 64] }),
-            busy: IrqMutex::new(None),
+            busy: IrqMutex::new(Vec::new()),
         })
         .map_err(|_| ENOMEM)?;
         let handle = {
@@ -709,6 +747,13 @@ impl DrmFile {
             | AMDGPU_INFO_NUM_EVICTIONS
             | AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS => 8,
             AMDGPU_INFO_VRAM_LOST_COUNTER => 4,
+            // amdgpu's limit per IP type, the same check CS makes.
+            AMDGPU_INFO_MAX_IBS => {
+                for ip in 0..AMDGPU_HW_IP_NUM {
+                    put_u32(&mut answer, 4 * ip as usize, max_ibs(ip));
+                }
+                4 * AMDGPU_HW_IP_NUM as usize
+            }
             AMDGPU_INFO_TIMESTAMP => {
                 // The GPU's counter runs at gpu_counter_freq (kHz).
                 let ticks = (u128::from(c.now) * 100_000 / 1_000_000) as u64;
@@ -915,30 +960,74 @@ impl DrmFile {
         }
     }
 
-    fn gem_va(&self, arg: &mut [u8]) -> Answer {
+    /// GEM_VA, in amdgpu_gem_va_ioctl's order: the address, flags and
+    /// operation; the object; the input sync objects, each waited for
+    /// (amdgpu waits in the call; here the call is Pending until they are
+    /// signalled); the out sync object; the operation; then, unless
+    /// DELAY_UPDATE, the page tables' update fence put in the out object,
+    /// at `vm_timeline_point` or (point 0) as its binary fence. The sim
+    /// updates nothing, so its fence is signalled already.
+    fn gem_va(&self, c: &Caller<'_>, arg: &mut [u8]) -> Answer {
         let v = GemVa::decode(arg);
-        if v.timeline_syncobj != 0 || v.num_syncobjs != 0 {
-            // Fences in and out of a mapping change: every mapping is
-            // done at once here, so none is waited for; the out object
-            // would be signalled at once.
-            crate::nt::ledger::record(
-                "amdgpu GEM_VA",
-                "linux option missing",
-                u64::from(v.num_syncobjs),
-            );
+        let needs_bo = v.operation != AMDGPU_VA_OP_CLEAR && v.flags & AMDGPU_VM_PAGE_PRT == 0;
+        {
+            let s = self.state.lock();
+            s.vm.check(&v)?;
+            if needs_bo {
+                s.bos.get(v.handle).ok_or(ENOENT)?;
+            }
+        }
+        // amdgpu_gem_add_input_fence: handle 0 is EINVAL, an object that
+        // is not this open's ENOENT, one with no fence EINVAL
+        // (drm_syncobj_find_fence without WAIT_FOR_SUBMIT).
+        if v.num_syncobjs != 0 {
+            let inputs = read_u32s(c.user, v.syncobjs, v.num_syncobjs)?;
+            for h in inputs.iter() {
+                if *h == 0 {
+                    return Err(EINVAL);
+                }
+                let obj = self.state.lock().syncobjs.get(*h).cloned().ok_or(ENOENT)?;
+                let fence = obj.fence_at(0).ok_or(EINVAL)?;
+                if !fence.signalled() {
+                    return Ok(Done::Pending(None));
+                }
+            }
         }
         let mut s = self.state.lock();
         let va = s.vm.check(&v)?;
-        let bo = if v.operation != AMDGPU_VA_OP_CLEAR && v.flags & AMDGPU_VM_PAGE_PRT == 0 {
+        let bo = if needs_bo {
             let bo = s.bos.get(v.handle).ok_or(ENOENT)?;
             Some((bo.id, bo.size))
         } else {
             None
         };
+        let out = match v.timeline_syncobj {
+            0 => None,
+            h => Some(s.syncobjs.get(h).cloned().ok_or(ENOENT)?),
+        };
         let r =
             va::Request { op: v.operation, flags: v.flags, va, offset: v.offset, size: v.size, bo };
         s.vm.apply(&r)?;
         self.sync_counts(&s);
+        drop(s);
+        let Some(out) = out else { return Ok(Done::Ok) };
+        if v.flags & AMDGPU_VM_DELAY_UPDATE != 0 {
+            // No update now, so no fence (amdgpu installs none either).
+            return Ok(Done::Ok);
+        }
+        if let Err(e) = out.add_point(v.timeline_point, Fence::new(0, true)?) {
+            // A point at or below the timeline's last (drm_syncobj_add_point
+            // takes it out of order; gala keeps timelines rising). The
+            // mapping is made all the same, as amdgpu's answer is the
+            // mapping's.
+            log!(
+                "gpu: pid {} GEM_VA: point {} not above its timeline's last, not added (errno {})",
+                self.client.pid,
+                v.timeline_point,
+                e
+            );
+        }
+        self.device.changed();
         Ok(Done::Ok)
     }
 
@@ -1066,6 +1155,8 @@ impl DrmFile {
             let _ = chunks.try_push(ChunkData { id: h.id, data });
         }
         let mut ibs: Vec<ChunkIb> = Vec::new();
+        let mut gang = Gang::default();
+        let mut leader = 0;
         let mut list_chunk = None;
         let mut user_fence = None;
         let mut deps: Vec<FenceRef> = Vec::new();
@@ -1080,18 +1171,11 @@ impl DrmFile {
                     }
                     let ib = ChunkIb::decode(&ch.data);
                     self.check_ring(ib.ip_type, ib.ip_instance, ib.ring)?;
-                    // One ring per submission here (no gangs yet).
-                    if ibs
-                        .first()
-                        .is_some_and(|f: &ChunkIb| (f.ip_type, f.ring) != (ib.ip_type, ib.ring))
-                    {
-                        crate::nt::ledger::record(
-                            "amdgpu CS",
-                            "linux option missing",
-                            u64::from(ib.ip_type),
-                        );
-                        return Err(EINVAL);
-                    }
+                    // amdgpu_cs_p1_ib: the IB joins its ring's job, a
+                    // new ring makes the gang one larger (at most
+                    // AMDGPU_CS_GANG_SIZE), a job holds at most
+                    // max_ibs(ip) IBs, and the last IB's ring leads.
+                    leader = gang.add(ib.ip_type, ib.ring)?;
                     if ib.flags & AMDGPU_IB_FLAG_CE != 0 {
                         return Err(EINVAL);
                     }
@@ -1162,7 +1246,10 @@ impl DrmFile {
                 }
             }
         }
-        let Some(first) = ibs.first().copied() else { return Err(EINVAL) };
+        if gang.len == 0 {
+            return Err(EINVAL);
+        }
+        let (lead_ip, lead_ring, _) = gang.rings[leader];
         let s = self.state.lock();
         // The BO list: a chunk's or a handle's, not both.
         let list = match (list_chunk, cs.bo_list) {
@@ -1220,22 +1307,25 @@ impl DrmFile {
                 post.try_push((obj.clone(), *point)).map_err(|_| ENOMEM)?;
             }
         }
-        // The submission: a sequence number on its ring, a fence.
-        let (seq, fence, priority) = {
+        // The submission: a sequence number on the leader's ring, a fence
+        // for each ring's job (amdgpu_ctx_add_fence takes the leader's
+        // alone: the other rings' sequence numbers do not advance).
+        let mut fences: Vec<KArc<Fence>> = Vec::new();
+        fences.try_reserve_exact(gang.len).map_err(|_| ENOMEM)?;
+        for _ in 0..gang.len {
+            let _ = fences.try_push(Fence::new(0, false)?);
+        }
+        let (seq, priority) = {
             let mut s = self.state.lock();
             let ctx = s.ctxs.get_mut(cs.ctx).ok_or(EINVAL)?;
             let priority = ctx.priority;
-            let i = match ctx
-                .rings
-                .iter()
-                .position(|r| r.ip == first.ip_type && r.ring == first.ring)
-            {
+            let i = match ctx.rings.iter().position(|r| r.ip == lead_ip && r.ring == lead_ring) {
                 Some(i) => i,
                 None => {
                     ctx.rings
                         .try_push(RingState {
-                            ip: first.ip_type,
-                            ring: first.ring,
+                            ip: lead_ip,
+                            ring: lead_ring,
                             next: 1,
                             fences: Vec::new(),
                         })
@@ -1245,19 +1335,41 @@ impl DrmFile {
             };
             let r = &mut ctx.rings[i];
             let seq = r.next;
-            let fence = Fence::new(seq, false)?;
+            fences[leader] = Fence::new(seq, false)?;
             if r.fences.len() >= FENCES_KEPT {
                 r.fences.remove(0);
             }
-            r.fences.try_push((seq, fence.clone())).map_err(|_| ENOMEM)?;
+            r.fences.try_push((seq, fences[leader].clone())).map_err(|_| ENOMEM)?;
             r.next += 1;
-            (seq, fence, priority)
+            (seq, priority)
         };
-        let job =
-            Job { ip: first.ip_type, ring: first.ring, seq, priority, ibs: &ibs, fence: &fence };
-        self.device.backend.submit(&job)?;
+        let fence = fences[leader].clone();
+        // Each ring's job, in the gang's order (amdgpu pushes them so).
+        let mut job_ibs: Vec<ChunkIb> = Vec::new();
+        job_ibs.try_reserve_exact(ibs.len()).map_err(|_| ENOMEM)?;
+        for (j, (ip, ring, _)) in gang.rings[..gang.len].iter().enumerate() {
+            job_ibs.clear();
+            for ib in ibs.iter().filter(|ib| (ib.ip_type, ib.ring) == (*ip, *ring)) {
+                let _ = job_ibs.try_push(*ib);
+            }
+            let job = Job {
+                ip: *ip,
+                ring: *ring,
+                seq,
+                leader: j == leader,
+                priority,
+                ibs: &job_ibs,
+                fence: &fences[j],
+            };
+            self.device.backend.submit(&job)?;
+        }
         for bo in list.iter() {
-            *bo.busy.lock() = Some(fence.clone());
+            let mut busy = Vec::new();
+            busy.try_reserve_exact(fences.len()).map_err(|_| ENOMEM)?;
+            for f in fences.iter() {
+                let _ = busy.try_push(f.clone());
+            }
+            *bo.busy.lock() = busy;
         }
         for (obj, point) in post.iter() {
             obj.add_point(*point, fence.clone())?;
@@ -1265,22 +1377,37 @@ impl DrmFile {
         drop(wait_objs);
         let n = self.client.submissions.fetch_add(1, Ordering::Relaxed);
         self.device.submissions.fetch_add(1, Ordering::Relaxed);
+        if gang.len > 1 {
+            self.device.gangs.fetch_add(1, Ordering::Relaxed);
+        }
         if n < LOGGED {
             let bytes: u64 = ibs.iter().map(|i| u64::from(i.bytes)).sum();
+            let mut rings = Text::default();
+            for (ip, ring, count) in gang.rings[..gang.len].iter() {
+                let sep = if rings.0.is_empty() { "" } else { ", " };
+                let _ = write!(rings, "{sep}ip {ip} ring {ring}: {count}");
+            }
             log!(
-                "gpu: cs pid {} ctx {} ip {} ring {} seq {}: {} IBs {} bytes, {} BOs, {} waits, {} signals ({}: {})",
+                "gpu: cs pid {} ctx {} ip {} ring {} seq {}: {} IBs {} bytes on {} ring{} ({}), {} BOs, {} waits, {} signals ({}: {})",
                 self.client.pid,
                 cs.ctx,
-                first.ip_type,
-                first.ring,
+                lead_ip,
+                lead_ring,
                 seq,
                 ibs.len(),
                 bytes,
+                gang.len,
+                if gang.len == 1 { "" } else { "s" },
+                core::str::from_utf8(&rings.0).unwrap_or("?"),
                 list.len(),
                 waits.len(),
                 post.len(),
                 self.device.backend.name(),
-                if fence.signalled() { "signalled, not executed" } else { "queued" }
+                if fences.iter().all(|f| f.signalled()) {
+                    "signalled, not executed"
+                } else {
+                    "queued"
+                }
             );
         }
         self.device.changed();
@@ -1310,6 +1437,32 @@ impl DrmFile {
 
     pub fn syncobj(&self, handle: u32) -> Result<KArc<Syncobj>, u16> {
         self.state.lock().syncobjs.get(handle).cloned().ok_or(ENOENT)
+    }
+
+    /// SYNCOBJ_EVENTFD's checks before its fd (drm.h's struct
+    /// drm_syncobj_eventfd: flags 0 or WAIT_AVAILABLE, pad 0, EINVAL
+    /// otherwise; a handle not this open's ENOENT): the object, the point
+    /// and whether only a fence's availability is asked.
+    pub fn eventfd_args(&self, arg: &[u8]) -> Result<(KArc<Syncobj>, u64, bool), u16> {
+        let (handle, flags, point, pad) =
+            (u32_at(arg, 0), u32_at(arg, 4), u64_at(arg, 8), u32_at(arg, 20));
+        if flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0 || pad != 0 {
+            return Err(EINVAL);
+        }
+        let obj = self.syncobj(handle)?;
+        Ok((obj, point, flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE != 0))
+    }
+
+    /// SYNCOBJ_EVENTFD's registration, the target resolved by the front
+    /// end (`Device::watch`).
+    pub fn watch(
+        &self,
+        obj: KArc<Syncobj>,
+        point: u64,
+        available: bool,
+        target: super::Notify,
+    ) -> Result<(), u16> {
+        self.device.watch(obj, point, available, target, self.client.pid)
     }
 
     pub fn add_syncobj(&self, obj: KArc<Syncobj>) -> Result<u32, u16> {
@@ -1561,5 +1714,177 @@ mod tests {
         put_u32(&mut cs, 0, 99);
         put_u32(&mut cs, 8, 2);
         assert_eq!(f.ioctl(&c, amd(AMDGPU_CS), &mut cs), Err(EINVAL));
+    }
+
+    /// A CS of one 16-byte IB at 0x100000 per (ip, ring) of `rings`, in
+    /// that order, signalling sync object `so`: (the answer, its sequence
+    /// number). User memory: the chunk pointers at 0x1000, the chunks at
+    /// 0x1400, the IBs at 0x1c00, the sync object's handle at 0x4f00.
+    fn gang_cs(
+        f: &DrmFile,
+        c: &Caller<'_>,
+        m: &Mem,
+        ctx: u32,
+        rings: &[(u32, u32)],
+        so: u32,
+    ) -> (Answer, u64) {
+        {
+            let mut mm = m.0.borrow_mut();
+            let at = |a: u64| (a - BASE) as usize;
+            let n = rings.len() as u64;
+            for (i, (ip, ring)) in rings.iter().enumerate() {
+                let i = i as u64;
+                put_u64(&mut mm, at(0x1000 + 8 * i), 0x1400 + 16 * i);
+                put_u32(&mut mm, at(0x1400 + 16 * i), AMDGPU_CHUNK_ID_IB);
+                put_u32(&mut mm, at(0x1404 + 16 * i), 8);
+                put_u64(&mut mm, at(0x1408 + 16 * i), 0x1c00 + 32 * i);
+                put_u64(&mut mm, at(0x1c08 + 32 * i), 0x100000);
+                put_u32(&mut mm, at(0x1c10 + 32 * i), 16);
+                put_u32(&mut mm, at(0x1c14 + 32 * i), *ip);
+                put_u32(&mut mm, at(0x1c1c + 32 * i), *ring);
+            }
+            put_u64(&mut mm, at(0x1000 + 8 * n), 0x1400 + 16 * n);
+            put_u32(&mut mm, at(0x1400 + 16 * n), AMDGPU_CHUNK_ID_SYNCOBJ_OUT);
+            put_u32(&mut mm, at(0x1404 + 16 * n), 1);
+            put_u64(&mut mm, at(0x1408 + 16 * n), 0x4f00);
+            put_u32(&mut mm, at(0x4f00), so);
+        }
+        let mut cs = [0u8; 24];
+        put_u32(&mut cs, 0, ctx);
+        put_u32(&mut cs, 8, rings.len() as u32 + 1);
+        put_u64(&mut cs, 16, 0x1000);
+        let r = f.ioctl(c, amd(AMDGPU_CS), &mut cs);
+        (r, u64_at(&cs, 0))
+    }
+
+    fn wait_cs(f: &DrmFile, c: &Caller<'_>, ctx: u32, ip: u32, ring: u32, seq: u64) -> Answer {
+        let mut wc = [0u8; 32];
+        put_u64(&mut wc, 0, seq);
+        put_u32(&mut wc, 16, ip);
+        put_u32(&mut wc, 24, ring);
+        put_u32(&mut wc, 28, ctx);
+        f.ioctl(c, amd(AMDGPU_WAIT_CS), &mut wc)
+    }
+
+    #[test]
+    fn max_ibs_and_gangs() {
+        let (m, q) = (mem(), quota());
+        let c = call(&m, &q);
+        let f = DrmFile::open(&DEV, 1, b"t").unwrap();
+        // INFO's MAX_IBS: amdgpu_ring_max_ibs for each of the ten types.
+        let mut a = [0u8; 32];
+        put_u64(&mut a, 0, BASE);
+        put_u32(&mut a, 8, 40);
+        put_u32(&mut a, 12, AMDGPU_INFO_MAX_IBS);
+        assert_eq!(f.ioctl(&c, amd(AMDGPU_INFO), &mut a), Ok(Done::Ok));
+        let got: [u32; 10] = core::array::from_fn(|i| u32_at(&m.0.borrow(), 4 * i));
+        assert_eq!(got, [192, 125, 49, 49, 49, 49, 49, 49, 16, 49]);
+        let bo = create(&f, &c, 4096, AMDGPU_GEM_DOMAIN_GTT);
+        assert_eq!(map(&f, &c, bo, 0x100000, 4096), Ok(Done::Ok));
+        let mut x = [0u8; 16];
+        put_u32(&mut x, 0, AMDGPU_CTX_OP_ALLOC_CTX);
+        assert_eq!(f.ioctl(&c, amd(AMDGPU_CTX), &mut x), Ok(Done::Ok));
+        let ctx = u32_at(&x, 0);
+        let mut so = [0u8; 8];
+        assert_eq!(f.ioctl(&c, DRM_SYNCOBJ_CREATE, &mut so), Ok(Done::Ok));
+        let so = u32_at(&so, 0);
+        const C: u32 = AMDGPU_HW_IP_COMPUTE;
+        const G: u32 = AMDGPU_HW_IP_GFX;
+        // Two compute rings: ring 1, the last IB's, leads; ring 0's
+        // sequence numbers do not move.
+        assert_eq!(gang_cs(&f, &c, &m, ctx, &[(C, 0), (C, 1)], so), (Ok(Done::Ok), 1));
+        assert_eq!(wait_cs(&f, &c, ctx, C, 1, 1), Ok(Done::Ok));
+        assert_eq!(wait_cs(&f, &c, ctx, C, 0, 1), Err(EINVAL));
+        assert_eq!(f.syncobj(so).unwrap().reached(0, false), Some(true));
+        // IBs on a ring already in the gang join its job.
+        assert_eq!(gang_cs(&f, &c, &m, ctx, &[(G, 0), (C, 0), (G, 0)], so), (Ok(Done::Ok), 1));
+        assert_eq!(wait_cs(&f, &c, ctx, G, 0, 1), Ok(Done::Ok));
+        assert_eq!(wait_cs(&f, &c, ctx, C, 0, 1), Err(EINVAL));
+        // A fifth ring; a ring that does not exist.
+        let five = [(G, 0), (C, 0), (C, 1), (C, 2), (C, 3)];
+        assert_eq!(gang_cs(&f, &c, &m, ctx, &five, so).0, Err(EINVAL));
+        assert_eq!(gang_cs(&f, &c, &m, ctx, &[(C, 0), (C, 4)], so).0, Err(EINVAL));
+        // max_ibs IBs on one ring, and one past it.
+        let ring0 = [(C, 0); 126];
+        assert_eq!(gang_cs(&f, &c, &m, ctx, &ring0[..125], so), (Ok(Done::Ok), 1));
+        assert_eq!(gang_cs(&f, &c, &m, ctx, &ring0, so).0, Err(EINVAL));
+        assert!(DEV.gangs.load(Ordering::Relaxed) >= 2);
+    }
+
+    /// GEM_VA of 4 KiB of `bo` at `va` with its sync object fields.
+    fn va_sync(
+        f: &DrmFile,
+        c: &Caller<'_>,
+        bo: u32,
+        va: u64,
+        flags: u32,
+        out: (u32, u64),
+        ins: u32,
+    ) -> Answer {
+        let mut a = [0u8; 64];
+        put_u32(&mut a, 0, bo);
+        put_u32(&mut a, 8, AMDGPU_VA_OP_MAP);
+        put_u32(&mut a, 12, AMDGPU_VM_PAGE_READABLE | flags);
+        put_u64(&mut a, 16, va);
+        put_u64(&mut a, 32, 4096);
+        put_u64(&mut a, 40, out.1);
+        put_u32(&mut a, 48, out.0);
+        put_u32(&mut a, 52, ins);
+        put_u64(&mut a, 56, 0x1000);
+        f.ioctl(c, amd(AMDGPU_GEM_VA), &mut a)
+    }
+
+    #[test]
+    fn gem_va_sync_objects() {
+        let (m, q) = (mem(), quota());
+        let c = call(&m, &q);
+        let f = DrmFile::open(&DEV, 1, b"t").unwrap();
+        let bo = create(&f, &c, 4096, AMDGPU_GEM_DOMAIN_GTT);
+        let obj = |f: &DrmFile| {
+            let mut so = [0u8; 8];
+            assert_eq!(f.ioctl(&c, DRM_SYNCOBJ_CREATE, &mut so), Ok(Done::Ok));
+            u32_at(&so, 0)
+        };
+        let (t, b, d, input) = (obj(&f), obj(&f), obj(&f), obj(&f));
+        // Out: a timeline point, a binary fence; none with DELAY_UPDATE.
+        assert_eq!(va_sync(&f, &c, bo, 0x100000, 0, (t, 3), 0), Ok(Done::Ok));
+        assert_eq!(f.syncobj(t).unwrap().payload(false), 3);
+        assert_eq!(va_sync(&f, &c, bo, 0x110000, 0, (b, 0), 0), Ok(Done::Ok));
+        assert_eq!(f.syncobj(b).unwrap().reached(0, false), Some(true));
+        let delay = AMDGPU_VM_DELAY_UPDATE;
+        assert_eq!(va_sync(&f, &c, bo, 0x120000, delay, (d, 0), 0), Ok(Done::Ok));
+        assert_eq!(f.syncobj(d).unwrap().reached(0, true), None);
+        // A refused mapping puts nothing in; an out object that is not
+        // there refuses the mapping.
+        assert_eq!(va_sync(&f, &c, bo, 0x100000, 0, (t, 5), 0), Err(EINVAL));
+        assert_eq!(f.syncobj(t).unwrap().payload(true), 3);
+        assert_eq!(va_sync(&f, &c, bo, 0x130000, 0, (9, 0), 0), Err(ENOENT));
+        assert_eq!(va_sync(&f, &c, bo, 0x130000, 0, (0, 0), 0), Ok(Done::Ok));
+        // In: handle 0, no object, no fence; an unsignalled fence waits
+        // and maps nothing until it is signalled.
+        put_u32(&mut m.0.borrow_mut(), 0, 0);
+        assert_eq!(va_sync(&f, &c, bo, 0x140000, 0, (0, 0), 1), Err(EINVAL));
+        put_u32(&mut m.0.borrow_mut(), 0, 9);
+        assert_eq!(va_sync(&f, &c, bo, 0x140000, 0, (0, 0), 1), Err(ENOENT));
+        put_u32(&mut m.0.borrow_mut(), 0, input);
+        assert_eq!(va_sync(&f, &c, bo, 0x140000, 0, (0, 0), 1), Err(EINVAL));
+        let fence = Fence::new(1, false).unwrap();
+        f.syncobj(input).unwrap().replace(Some(fence.clone()));
+        assert_eq!(va_sync(&f, &c, bo, 0x140000, 0, (b, 0), 1), Ok(Done::Pending(None)));
+        fence.signal();
+        assert_eq!(va_sync(&f, &c, bo, 0x140000, 0, (0, 0), 1), Ok(Done::Ok));
+        // SYNCOBJ_EVENTFD's own checks.
+        let mut e = [0u8; 24];
+        put_u32(&mut e, 0, t);
+        assert!(f.eventfd_args(&e).is_ok());
+        put_u32(&mut e, 4, 1);
+        assert!(matches!(f.eventfd_args(&e), Err(EINVAL)));
+        put_u32(&mut e, 4, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE);
+        assert!(matches!(f.eventfd_args(&e), Ok((_, 0, true))));
+        put_u32(&mut e, 20, 1);
+        assert!(matches!(f.eventfd_args(&e), Err(EINVAL)));
+        put_u32(&mut e, 20, 0);
+        put_u32(&mut e, 0, 9);
+        assert!(matches!(f.eventfd_args(&e), Err(ENOENT)));
     }
 }

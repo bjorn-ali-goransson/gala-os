@@ -27608,21 +27608,29 @@ NT's object manager, with two thin front ends:
   tables and the program never sees them.
 - **Submission**: amdgpu CS's chunks: IBs (GPU address, size, IP type
   compute, ring), the object list, dependencies, sync objects in and
-  out (binary and timeline), fence info. The kernel does not read the
+  out (binary and timeline), fence info. IBs on more than one ring make
+  a gang (amdgpu's gang submit: a job per ring, at most four, run
+  together; the last IB's ring leads and its sequence number is the
+  submission's), each ring's job at most INFO's MAX_IBS IBs. The kernel does not read the
   IBs: it checks that each IB's range is mapped in the open's VM, then
   wraps it on a kernel ring with the VM flush (VMID and page-directory
   base), INDIRECT_BUFFER under that VMID and RELEASE_MEM.
 - **Sync objects**: binary and timeline, wait (all or any, timeout),
-  query, transfer, export and import; on Windows a sync object or a
-  sync file is a handle (DuplicateHandle across processes, waited on
-  with SYNCOBJ_WAIT), on Linux an fd.
+  query, transfer, export and import, SYNCOBJ_EVENTFD (an eventfd, on
+  Windows an event, notified once when a point signals); GEM_VA puts
+  the page tables' update fence in one (a timeline point or the binary
+  fence) and waits for its input ones first; on Windows a sync object
+  or a sync file is a handle (DuplicateHandle across processes, waited
+  on with SYNCOBJ_WAIT), on Linux an fd.
 - **Info**: what `ac_query_gpu_info` and the amdgpu winsys read:
   `AMDGPU_INFO_DEV_INFO`, `HW_IP_COUNT` and `HW_IP_INFO` (compute
   rings; no GFX), `FW_VERSION` (ME, PFP, MEC and the rest),
   `MEMORY`/`VRAM_GTT` (heaps, the visible part of VRAM), `READ_MMR_REG`
   (an allow-list of the registers RADV reads, nothing else),
   `TIMESTAMP`, `SENSOR` (clocks, temperature), `VRAM_USAGE`,
-  `VIS_VRAM_USAGE`, `GTT_USAGE`, `GPUVM_FAULT` (the open's last fault),
+  `VIS_VRAM_USAGE`, `GTT_USAGE`, `MAX_IBS` (amdgpu_ring_max_ibs's
+  limits per IP type: 192 GFX, 125 compute, 16 JPEG, 49 the rest; the
+  driver's, not the card's), `GPUVM_FAULT` (the open's last fault),
   `VIDEO_CAPS` and `UQ_FW_AREAS` (none: no video, no user queues). Any
   other query fails (EINVAL; STATUS_NOT_SUPPORTED) with a ledger row.
 
@@ -28048,7 +28056,10 @@ loader as A0 run with no drm-shim, on gala's own render node.
   checked, recorded (`gpu: cs` line) and not executed, and its fence
   signals at once. It differs from the shim where the shim is not
   amdgpu: an unknown INFO query is EINVAL with a ledger row (the shim
-  writes nothing and succeeds for some), the heaps' usage is real, an
+  writes nothing and succeeds for some), MAX_IBS is answered (the shim
+  refuses it and RADV falls back to its own estimate, 124 for
+  compute; lx_radv's transcript does not show the limit, so it is the
+  same either way), the heaps' usage is real, an
   answer is cut at the caller's `return_size` (the shim writes its
   whole struct), objects, VA, contexts and sync objects are checked as
   amdgpu checks them (the shim accepts everything), and a wait blocks
@@ -28087,14 +28098,27 @@ loader as A0 run with no drm-shim, on gala's own render node.
   alignment, a range inside the object, no overlap, an unmap that names
   a mapping's start and object; CS's chunks (IBs, BO handles, fences,
   dependencies, sync objects in and out, timeline points), its context
-  (a guilty one is ECANCELED), its sequence numbers; CTX's priorities
+  (a guilty one is ECANCELED), its sequence numbers; its gang
+  (amdgpu_cs_job_idx, amdgpu_cs_p1_ib: an IB joins the job of its
+  ring, a fifth ring is EINVAL, an IB past `max_ibs(ip)` on one ring is
+  EINVAL, the last IB's ring leads: the submission's sequence number
+  is the leader ring's, the other rings' do not advance, a sync object
+  out gets the leader's fence and every listed buffer every job's,
+  `gpu: cs` names the rings); GEM_VA's sync objects
+  (amdgpu_gem_va_ioctl's order: the address, flags and operation, the
+  object, then each input handle: 0 EINVAL, not this open's ENOENT, no
+  fence EINVAL, an unreadable array EFAULT; then the out object,
+  ENOENT before anything is mapped; the operation; then, unless
+  DELAY_UPDATE, the update's fence at `vm_timeline_point`, or as the
+  binary fence at point 0; a refused operation installs nothing); CTX's priorities
   (above NORMAL needs privilege: root); BO_LIST; WAIT_CS and
   WAIT_FENCES with amdgpu's absolute timeouts; the sync object calls
   with DRM's (WAIT_FOR_SUBMIT, WAIT_AVAILABLE, timeline points that
   only rise). One check is gala's own: each IB must lie in a mapping of
   the open's VM (EINVAL; amdgpu leaves that to the GPU's page fault).
 - **Blocking**: a wait the open cannot answer yet (a sync object wait,
-  WAIT_CS, WAIT_FENCES) returns Pending with its deadline; the front
+  WAIT_CS, WAIT_FENCES, GEM_VA's input sync objects) returns Pending
+  with its deadline (GEM_VA's: none, and nothing done yet); the front
   end sleeps on the device's waiters with its deadline and asks again
   after every change (a submission, a signal, a sync object replaced).
   A change count read before the question closes the race with a
@@ -28103,10 +28127,23 @@ loader as A0 run with no drm-shim, on gala's own render node.
   from 0, maps the object's section shared (`lx::mm`'s
   `Source::Object`), whatever MAP_PRIVATE says, as DRM does; an object
   created NO_CPU_ACCESS is EPERM at GEM_MMAP.
-- **Limits** (each a ledger row): INFO's MAX_IBS (0x22, refused by the
-  shim too; RADV carries on), SYNCOBJ_EVENTFD, GEM_VA's timeline and
-  input sync objects, a submission to more than one ring, GET_CAP's
-  other capabilities. The INFO version is the shim's 3.49.0.
+- **SYNCOBJ_EVENTFD** (drm.h's `struct drm_syncobj_eventfd`): flags
+  0 or WAIT_AVAILABLE and pad 0 (EINVAL), the handle this open's
+  (ENOENT), then the fd an eventfd (EBADF for no descriptor, EINVAL for
+  another kind). The registration is the device's (`Device::watch`, a
+  `sync::Watch`): looked at when made and after every change
+  (`Device::changed`, which every submission, signal, transfer, import
+  and GEM_VA update calls), it adds 1 to the eventfd once its point is
+  signalled (WAIT_AVAILABLE: has a fence) and ends; a binary object's
+  point is 0, its fence whatever is put in later. It holds its sync
+  object, and ends unnotified once nothing else does (its handles and
+  fds all closed: no signal can come), with a `gpu:` line. At most
+  4096 wait on a device and 256 for one process (ENOMEM past either,
+  with a line): the list is bounded like every table.
+- **Limits**: GET_CAP's other capabilities are EINVAL with a ledger
+  row. GEM_VA's wait for its input sync objects can end with EINTR (the
+  front end's waits are interruptible; amdgpu's is not, and libdrm asks
+  again either way). The INFO version is the shim's 3.49.0.
 - **Tests**: `lx_radv_kernel` runs radv_test with no shim; its
   transcript is `lx_radv`'s, line for line (nothing in it differs by
   nature: the device, heaps, queues and compile are the same table's,
@@ -28115,6 +28152,10 @@ loader as A0 run with no drm-shim, on gala's own render node.
   processes' isolation; its expected.txt is amdgpu's documented
   semantics (Linux 6.18's amdgpu sources and drm.h, since no Linux
   machine without the card can record it: lx_expect.rs NOT_RECORDED).
+  drm_test also checks MAX_IBS, gangs (two compute rings, GFX with
+  compute, a fifth ring, 125 and 126 IBs on one ring), GEM_VA's sync
+  objects in and out and SYNCOBJ_EVENTFD (a point reached before and
+  after the call, WAIT_AVAILABLE, one-shot, the refusals).
   `gala_gpu` runs `gala gpu`. `gpu_test` (user/gpu_test) is drm_test's
   coverage through `\Device\Gpu0` ("The NT side" below): the open and
   a Low-integrity token's refusal, VERSION, INFO cut at `return_size`,
@@ -28186,7 +28227,14 @@ calls is the Linux call with the fd replaced by a handle:
   object, or with EXPORT_SYNC_FILE to its fence at the point (a sync
   file: type GpuSyncFile; the sync object's type is GpuSyncObject), and
   SYNCOBJ_FD_TO_HANDLE (0xc2) and AMDGPU_FENCE_TO_HANDLE (0x54,
-  GET_SYNCOBJ_FD and GET_SYNC_FILE_FD) as on Linux. These handles are
+  GET_SYNCOBJ_FD and GET_SYNC_FILE_FD) as on Linux. SYNCOBJ_EVENTFD
+  (0xcf) takes an **event**'s handle where Linux takes an eventfd (the
+  natural equivalent: what a Windows program waits on, as D3DKMT's
+  waits from the CPU set an event), and sets it, as NtSetEvent does,
+  once the point signals; an event has no count, so two registrations
+  that fire together set it once. Its handle needs EVENT_MODIFY_STATE
+  (ACCESS_DENIED, EACCES's place), and a handle of another type is
+  INVALID_PARAMETER. These handles are
   not inheritable (the Linux side makes them O_CLOEXEC); the winsys
   passes them with DuplicateHandle (NtDuplicateObject) or, a buffer, by
   inheritance. A value that is no handle is INVALID_HANDLE (EBADF's
@@ -28232,8 +28280,7 @@ calls is the Linux call with the fd replaced by a handle:
   one). Success is STATUS_SUCCESS, with the answer in the output
   buffer.
 - **Limits**: 32-bit (WOW64) callers are served as 64-bit ones (amdgpu's
-  structs are the same on both); SYNCOBJ_EVENTFD is NOT_SUPPORTED with a
-  ledger row (Linux's EOPNOTSUPP); no call is overlapped (none returns
+  structs are the same on both); no call is overlapped (none returns
   STATUS_PENDING); the sync objects are not waitable handles. A context
   above NORMAL priority (amdgpu's CAP_SYS_NICE) needs an elevated token
   or SYSTEM's, as it needs root on the node.

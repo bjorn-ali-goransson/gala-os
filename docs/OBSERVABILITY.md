@@ -120,19 +120,28 @@ Lines that tools and agents rely on:
   warning, for every open the device descriptor refuses (the token's
   integrity below Medium, the DACL, or the check's status: SECURITY
   "GPU objects"); `gpu: cs pid P ctx C ip I ring R seq S: N IBs B
-  bytes, O BOs, W waits, G signals (sim: signalled, not executed)` per
-  submission; `gpu: pid P NAME (0xNR) -> errno E` for each refused
+  bytes on K ring(s) (ip I ring R: n, ...), O BOs, W waits, G signals
+  (sim: signalled, not executed)` per submission, the first eight of
+  an open (ip and ring the leader's; a gang names each ring and its IB
+  count); `gpu: pid P GEM_VA: point N not above its timeline's last,
+  not added (errno E)` when a mapping's out point would not rise (the
+  mapping is made); `gpu: pid P SYNCOBJ_EVENTFD refused: N
+  registrations waiting (M of its own; ...)` at the device's or a
+  process's limit, and `gpu: pid P SYNCOBJ_EVENTFD at point N dropped
+  unsignalled: its sync object has no handle or fd left` (the first
+  eight) for one that can no longer fire; `gpu: pid P NAME (0xNR) -> errno E` for each refused
   ioctl (NR the DRM number, so an unnamed `?` one is still known; a
   Windows caller got that errno's NTSTATUS, ARCHITECTURE "The NT
   side"), the first eight of an open (`gpu: pid P: further refusals are
   counted only` after, the close line has the count). An ioctl or INFO
   query gala does not implement is also a ledger row (`drm ioctl`,
-  `amdgpu INFO`, `drm SYNCOBJ_EVENTFD`, ...: "linux option missing";
+  `amdgpu INFO`, `drm GET_CAP`, ...: "linux option missing";
   for Windows callers `GalaGpu ioctl` with the number,
-  `NtDeviceIoControlFile` `gpu` with a code that is no GalaGpu one,
-  `GalaGpu SYNCOBJ_EVENTFD`). `gala gpu` (GalaTasks op 5,
+  `NtDeviceIoControlFile` `gpu` with a code that is no GalaGpu one). `gala gpu` (GalaTasks op 5,
   `gpu::report`) prints the device (backend, PCI identity), the bytes
-  in each heap, the submissions, and each open with its process, node,
+  in each heap, the submissions (and, once there are any, `gangs N;
+  eventfd registrations: W waiting, F fired, D dropped`), and each
+  open with its process, node,
   buffers, mappings, contexts, sync objects, submissions and refusals;
   `no gpu` without one (scenarios `gala_gpu`, `gpu_test`). The state
   dump has a `statedump: gpu: pid P handle H: ...` line for every

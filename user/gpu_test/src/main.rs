@@ -32,6 +32,13 @@
 //!   WAIT_CS), its error cases;
 //! - sync objects: signalled, timeline, query, destroy and signal of no
 //!   object;
+//! - a submission to more than one ring (a gang: the last IB's ring's
+//!   sequence number, four rings and MAX_IBS IBs a ring at most);
+//! - GEM_VA's sync objects (a timeline point or a binary fence out,
+//!   input sync objects, DELAY_UPDATE, the error cases);
+//! - SYNCOBJ_EVENTFD with an event's handle in the fd field: set once
+//!   when the point signals; no handle, another type of object and an
+//!   event handle without EVENT_MODIFY_STATE refused;
 //! - handles: a buffer object exported as a section (NtQuerySection
 //!   sizes it, NtMapViewOfSection maps it, importing it back gives the
 //!   same handle), a sync object and a sync file exported, which are no
@@ -80,6 +87,8 @@ const SYNCOBJ_HANDLE_TO_FD: u32 = 0xc1;
 const SYNCOBJ_FD_TO_HANDLE: u32 = 0xc2;
 const SYNCOBJ_WAIT: u32 = 0xc3;
 const SYNCOBJ_SIGNAL: u32 = 0xc5;
+const SYNCOBJ_TIMELINE_WAIT: u32 = 0xca;
+const SYNCOBJ_EVENTFD: u32 = 0xcf;
 const SYNCOBJ_QUERY: u32 = 0xcb;
 const SYNCOBJ_TIMELINE_SIGNAL: u32 = 0xcd;
 const GEM_CREATE: u32 = 0x40;
@@ -99,9 +108,12 @@ const DOMAIN_VRAM: u64 = 0x4;
 const VA_OP_MAP: u32 = 1;
 const VA_OP_UNMAP: u32 = 2;
 const VA_OP_CLEAR: u32 = 3;
+const VM_DELAY_UPDATE: u32 = 1;
 const VA_RWX: u32 = 2 | 4 | 8;
 const INFO_DEV_INFO: u32 = 0x16;
 const INFO_HW_IP_INFO: u32 = 0x02;
+const INFO_MAX_IBS: u32 = 0x22;
+const HW_IP_GFX: u32 = 0;
 const HW_IP_COMPUTE: u32 = 1;
 const CHUNK_IB: u32 = 1;
 const CHUNK_SYNCOBJ_OUT: u32 = 5;
@@ -109,6 +121,7 @@ const CTX_ALLOC: u32 = 1;
 const CTX_FREE: u32 = 2;
 const WAIT_ALL: u32 = 1;
 const WAIT_FOR_SUBMIT: u32 = 2;
+const WAIT_AVAILABLE: u32 = 4;
 const DRM_RDWR: u32 = 0o2;
 const DRM_CLOEXEC: u32 = 0o2000000;
 const EXPORT_SYNC_FILE: u32 = 1;
@@ -120,6 +133,7 @@ const STATUS_NOT_FOUND: NtStatus = 0xc000_0225; // ENOENT
 const STATUS_ACCESS_DENIED: NtStatus = 0xc000_0022; // EACCES
 const STATUS_IO_TIMEOUT: NtStatus = 0xc000_00b5; // ETIME
 const STATUS_USER_APC: NtStatus = 0x0000_00c0; // EINTR
+const STATUS_ACCESS_VIOLATION: NtStatus = 0xc000_0005; // EFAULT
 const STATUS_INVALID_DEVICE_REQUEST: NtStatus = 0xc000_0010;
 const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xc000_0034;
 const STATUS_OBJECT_TYPE_MISMATCH: NtStatus = 0xc000_0024;
@@ -410,6 +424,96 @@ fn submit(h: usize, ctx: u32, ib_va: u64, syncobj: u32) -> (NtStatus, u64) {
     (st, cs.get64(0))
 }
 
+/// The most IBs a test submission carries (one past compute's MAX_IBS).
+const MAX_TEST_IBS: usize = 126;
+
+/// A submission of one 16-byte IB at `ib_va` per (ip, ring) of `rings`,
+/// in that order, signalling `syncobj`: (status, sequence number).
+fn submit_gang(
+    h: usize,
+    ctx: u32,
+    ib_va: u64,
+    rings: &[(u32, u32)],
+    syncobj: u32,
+) -> (NtStatus, u64) {
+    let mut ibs = [Arg::<32>::new(); MAX_TEST_IBS];
+    let mut chunks = [Arg::<16>::new(); MAX_TEST_IBS + 1];
+    let mut pointers = [0u64; MAX_TEST_IBS + 1];
+    let out = [syncobj];
+    let n = rings.len();
+    for (i, (ip, ring)) in rings.iter().enumerate() {
+        ibs[i] = Arg::<32>::new().u64(8, ib_va).u32(16, 16).u32(20, *ip).u32(28, *ring);
+    }
+    for i in 0..n {
+        chunks[i] = Arg::<16>::new().u32(0, CHUNK_IB).u32(4, 8).u64(8, ibs[i].0.as_ptr() as u64);
+    }
+    chunks[n] = Arg::<16>::new().u32(0, CHUNK_SYNCOBJ_OUT).u32(4, 1).u64(8, out.as_ptr() as u64);
+    for i in 0..=n {
+        pointers[i] = chunks[i].0.as_ptr() as u64;
+    }
+    let mut cs =
+        Arg::<24>::new().u32(0, ctx).u32(8, n as u32 + 1).u64(16, pointers.as_ptr() as u64);
+    let st = call(h, CS, &mut cs);
+    (st, cs.get64(0))
+}
+
+fn wait_cs(h: usize, ctx: u32, ip: u32, ring: u32, seq: u64) -> NtStatus {
+    let mut w = Arg::<32>::new().u64(0, seq).u32(16, ip).u32(24, ring).u32(28, ctx);
+    call(h, WAIT_CS, &mut w)
+}
+
+/// GEM_VA of 4 KiB of `handle` at `addr` with its sync objects: the
+/// update's fence out to (`out`, point), after the `ins` at `input`.
+fn va_sync(
+    h: usize,
+    handle: u32,
+    op: u32,
+    flags: u32,
+    addr: u64,
+    out: (u32, u64),
+    (input, ins): (u64, u32),
+) -> NtStatus {
+    let mut a = Arg::<64>::new()
+        .u32(0, handle)
+        .u32(8, op)
+        .u32(12, VA_RWX | flags)
+        .u64(16, addr)
+        .u64(32, 4096)
+        .u64(40, out.1)
+        .u32(48, out.0)
+        .u32(52, ins)
+        .u64(56, input);
+    call(h, GEM_VA, &mut a)
+}
+
+fn query_point(h: usize, t: u32) -> (NtStatus, u64) {
+    let (handles, mut points) = ([t], [0u64]);
+    let mut q = Arg::<24>::new()
+        .u64(0, handles.as_ptr() as u64)
+        .u64(8, points.as_mut_ptr() as u64)
+        .u32(16, 1);
+    let st = call(h, SYNCOBJ_QUERY, &mut q);
+    (st, points[0])
+}
+
+fn timeline_signal(h: usize, t: u32, point: u64) -> NtStatus {
+    let (handles, points) = ([t], [point]);
+    let mut ts =
+        Arg::<24>::new().u64(0, handles.as_ptr() as u64).u64(8, points.as_ptr() as u64).u32(16, 1);
+    call(h, SYNCOBJ_TIMELINE_SIGNAL, &mut ts)
+}
+
+/// SYNCOBJ_EVENTFD with `event` (a handle) in the fd field.
+fn watch(h: usize, handle: u32, flags: u32, point: u64, event: usize, pad: u32) -> NtStatus {
+    let mut a = Arg::<24>::new()
+        .u32(0, handle)
+        .u32(4, flags)
+        .u64(8, point)
+        .u32(16, event as u32)
+        .u32(20, pad);
+    call(h, SYNCOBJ_EVENTFD, &mut a)
+}
+
 /// The kernel's monotonic clock in ns, the one amdgpu's absolute
 /// timeouts are on: KUSER_SHARED_DATA's InterruptTime (+0x8, 100 ns
 /// units) times 100.
@@ -571,11 +675,22 @@ fn info(c: &Checks) -> Result<(), u32> {
     c.st("INFO(HW_IP_INFO, compute)", call(h, INFO, &mut q), STATUS_SUCCESS)?;
     c.eq("HW_IP_INFO's version", ip[0].into(), 12)?;
     c.eq("HW_IP_INFO's available_rings", ip[6].into(), 0xf)?;
+    // amdgpu_ring_max_ibs for each of the ten IP types, cut at 8 bytes.
+    let mut max = [0xdead_beef_u32; 11];
+    let mut q = Arg::<32>::new().u64(0, max.as_mut_ptr() as u64).u32(8, 40).u32(12, INFO_MAX_IBS);
+    c.st("INFO(MAX_IBS)", call(h, INFO, &mut q), STATUS_SUCCESS)?;
+    c.ok("MAX_IBS", max == [192, 125, 49, 49, 49, 49, 49, 49, 16, 49, 0xdead_beef], max[1].into())?;
+    let mut max = [0xdead_beef_u32; 3];
+    let mut q = Arg::<32>::new().u64(0, max.as_mut_ptr() as u64).u32(8, 8).u32(12, INFO_MAX_IBS);
+    c.st("INFO(MAX_IBS, 8 bytes)", call(h, INFO, &mut q), STATUS_SUCCESS)?;
+    c.ok("only gfx and compute written", max == [192, 125, 0xdead_beef], max[2].into())?;
     let mut q = Arg::<32>::new().u64(0, ip.as_mut_ptr() as u64).u32(8, 0).u32(12, INFO_DEV_INFO);
     c.st("INFO with return_size 0", call(h, INFO, &mut q), STATUS_INVALID_PARAMETER)?;
     let mut q = Arg::<32>::new().u32(8, 8).u32(12, INFO_DEV_INFO);
     c.st("INFO with no return_pointer", call(h, INFO, &mut q), STATUS_INVALID_PARAMETER)?;
-    say!("gpu_test: INFO: gfx1201 (0x7550), compute rings 0xf, answers cut at return_size");
+    say!(
+        "gpu_test: INFO: gfx1201 (0x7550), compute rings 0xf, MAX_IBS, answers cut at return_size"
+    );
     Ok(())
 }
 
@@ -749,6 +864,150 @@ fn syncobjs(c: &Checks) -> Result<(), u32> {
     let mut sa = Arg::<16>::new().u64(0, nine.as_ptr() as u64).u32(8, 1);
     c.st("SYNCOBJ_SIGNAL(9)", call(h, SYNCOBJ_SIGNAL, &mut sa), STATUS_NOT_FOUND)?;
     say!("gpu_test: sync objects: signalled, a timeline at 5, no object refused");
+    Ok(())
+}
+
+fn gang(c: &Checks) -> Result<(), u32> {
+    let h = gpu();
+    // SAFETY: one thread.
+    let (ctx, _) = unsafe { CTX_SYNC };
+    let (_, s) = syncobj_create(h, 0);
+    const C: u32 = HW_IP_COMPUTE;
+    const G: u32 = HW_IP_GFX;
+    let (st, seq) = submit_gang(h, ctx, IB_VA, &[(C, 0), (C, 1)], s);
+    c.st("CS(compute rings 0 and 1)", st, STATUS_SUCCESS)?;
+    c.eq("its sequence number (ring 1's: the last IB's ring leads)", seq, 1)?;
+    c.st("SYNCOBJ_WAIT(its sync object)", syncobj_wait(h, s, 0, WAIT_ALL), STATUS_SUCCESS)?;
+    c.st("WAIT_CS(ring 1, it)", wait_cs(h, ctx, C, 1, seq), STATUS_SUCCESS)?;
+    let e = STATUS_INVALID_PARAMETER;
+    c.st("WAIT_CS(ring 0, 3: the gang gave ring 0 none)", wait_cs(h, ctx, C, 0, 3), e)?;
+    let (st, seq) = submit_gang(h, ctx, IB_VA, &[(G, 0), (C, 0)], s);
+    c.st("CS(the graphics ring, then compute ring 0)", st, STATUS_SUCCESS)?;
+    c.eq("its sequence number (compute ring 0's)", seq, 3)?;
+    c.st("WAIT_CS(the graphics ring, 1)", wait_cs(h, ctx, G, 0, 1), e)?;
+    let five = [(G, 0), (C, 0), (C, 1), (C, 2), (C, 3)];
+    c.st("CS(five rings)", submit_gang(h, ctx, IB_VA, &five, s).0, e)?;
+    let mut rings = [(C, 0); MAX_TEST_IBS];
+    let (st, seq) = submit_gang(h, ctx, IB_VA, &rings[..125], s);
+    c.st("CS(125 IBs on compute ring 0: MAX_IBS)", st, STATUS_SUCCESS)?;
+    c.eq("its sequence number", seq, 4)?;
+    c.st("CS(126 IBs on compute ring 0)", submit_gang(h, ctx, IB_VA, &rings, s).0, e)?;
+    rings[125] = (G, 0);
+    let (st, seq) = submit_gang(h, ctx, IB_VA, &rings, s);
+    c.st("CS(125 IBs on compute ring 0, one on the graphics ring)", st, STATUS_SUCCESS)?;
+    c.eq("its sequence number (the graphics ring's)", seq, 1)?;
+    say!(
+        "gpu_test: a submission to more than one ring: the last IB's ring leads, 4 rings and MAX_IBS at most"
+    );
+    Ok(())
+}
+
+fn va_syncobjs(c: &Checks) -> Result<(), u32> {
+    let h = gpu();
+    // SAFETY: one thread.
+    let ((bo, _), (_, sync)) = unsafe { (BO, CTX_SYNC) };
+    let (st, t) = syncobj_create(h, 0);
+    c.st("SYNCOBJ_CREATE(the mappings' timeline)", st, STATUS_SUCCESS)?;
+    let (_, b) = syncobj_create(h, 0);
+    let (_, d) = syncobj_create(h, 0);
+    let (_, empty) = syncobj_create(h, 0);
+    let (map_, unmap_) = (VA_OP_MAP, VA_OP_UNMAP);
+    let st = va_sync(h, bo, map_, 0, 0xa0_0000, (t, 3), (0, 0));
+    c.st("GEM_VA MAP(out: the timeline at point 3)", st, STATUS_SUCCESS)?;
+    c.eq("its point", query_point(h, t).1, 3)?;
+    let (handles, points) = ([t], [3u64]);
+    let mut tw = Arg::<48>::new()
+        .u64(0, handles.as_ptr() as u64)
+        .u64(8, points.as_ptr() as u64)
+        .u32(24, 1)
+        .u32(28, WAIT_ALL);
+    let st = call(h, SYNCOBJ_TIMELINE_WAIT, &mut tw);
+    c.st("SYNCOBJ_TIMELINE_WAIT(point 3, now)", st, STATUS_SUCCESS)?;
+    let e = STATUS_INVALID_PARAMETER;
+    let st = va_sync(h, bo, map_, 0, 0xa0_0000, (t, 5), (0, 0));
+    c.st("GEM_VA MAP(overlapping it, out: point 5)", st, e)?;
+    c.eq("its point (a refused mapping signals nothing)", query_point(h, t).1, 3)?;
+    let st = va_sync(h, bo, unmap_, 0, 0xa0_0000, (t, 4), (0, 0));
+    c.st("GEM_VA UNMAP(out: point 4)", st, STATUS_SUCCESS)?;
+    c.eq("its point", query_point(h, t).1, 4)?;
+    let st = va_sync(h, bo, map_, 0, 0xa1_0000, (b, 0), (0, 0));
+    c.st("GEM_VA MAP(out: a binary sync object)", st, STATUS_SUCCESS)?;
+    c.st("SYNCOBJ_WAIT(it, now)", syncobj_wait(h, b, 0, WAIT_ALL), STATUS_SUCCESS)?;
+    let st = va_sync(h, bo, map_, VM_DELAY_UPDATE, 0xa2_0000, (d, 0), (0, 0));
+    c.st("GEM_VA MAP(DELAY_UPDATE, out: a fresh sync object)", st, STATUS_SUCCESS)?;
+    c.st("SYNCOBJ_WAIT(it: no update, no fence)", syncobj_wait(h, d, 0, WAIT_ALL), e)?;
+    let st = va_sync(h, bo, map_, 0, 0xa3_0000, (9, 0), (0, 0));
+    c.st("GEM_VA MAP(out: sync object 9)", st, STATUS_NOT_FOUND)?;
+    let st = va_sync(h, bo, map_, 0, 0xa3_0000, (0, 0), (0, 0));
+    c.st("GEM_VA MAP(the same range: nothing was mapped)", st, STATUS_SUCCESS)?;
+    let ins = [sync, b];
+    let st = va_sync(h, bo, map_, 0, 0xa4_0000, (0, 0), (ins.as_ptr() as u64, 2));
+    c.st("GEM_VA MAP(in: two signalled sync objects)", st, STATUS_SUCCESS)?;
+    for (what, handle, want) in [
+        ("GEM_VA MAP(in: handle 0)", 0, e),
+        ("GEM_VA MAP(in: sync object 9)", 9, STATUS_NOT_FOUND),
+        ("GEM_VA MAP(in: a sync object with no fence)", empty, e),
+    ] {
+        let ins = [handle];
+        c.st(what, va_sync(h, bo, map_, 0, 0xa5_0000, (0, 0), (ins.as_ptr() as u64, 1)), want)?;
+    }
+    let st = va_sync(h, bo, map_, 0, 0xa5_0000, (0, 0), (8, 1));
+    c.st("GEM_VA MAP(in: an unreadable array)", st, STATUS_ACCESS_VIOLATION)?;
+    let st = va_sync(h, bo, map_, 0, 0xa5_0000, (0, 0), (0, 0));
+    c.st("GEM_VA MAP(the same range: nothing was mapped)", st, STATUS_SUCCESS)?;
+    say!("gpu_test: GEM_VA's sync objects: a timeline point and a fence out, inputs checked");
+    Ok(())
+}
+
+fn eventfds(c: &Checks) -> Result<(), u32> {
+    let h = gpu();
+    // SAFETY: one thread.
+    let (ctx, _) = unsafe { CTX_SYNC };
+    // A synchronization event: a wait that finds it set resets it, as a
+    // read of an eventfd takes its count.
+    let (st, ev) = create_event(EVENT_ALL_ACCESS, 1, false);
+    c.st("NtCreateEvent", st, STATUS_SUCCESS)?;
+    let ev = ev.0;
+    let set = || wait(Handle(ev), Some(0));
+    let (_, sig) = syncobj_create(h, 1);
+    let (_, t) = syncobj_create(h, 0);
+    let (_, b) = syncobj_create(h, 0);
+    c.st("SYNCOBJ_EVENTFD(a signalled sync object)", watch(h, sig, 0, 0, ev, 0), STATUS_SUCCESS)?;
+    c.st("the event: set", set(), STATUS_SUCCESS)?;
+    c.st("SYNCOBJ_EVENTFD(a timeline at point 2)", watch(h, t, 0, 2, ev, 0), STATUS_SUCCESS)?;
+    c.st("the event, before", set(), STATUS_TIMEOUT)?;
+    c.st("SYNCOBJ_TIMELINE_SIGNAL(point 1)", timeline_signal(h, t, 1), STATUS_SUCCESS)?;
+    c.st("the event, at point 1", set(), STATUS_TIMEOUT)?;
+    c.st("SYNCOBJ_TIMELINE_SIGNAL(point 2)", timeline_signal(h, t, 2), STATUS_SUCCESS)?;
+    c.st("the event, at point 2: set", set(), STATUS_SUCCESS)?;
+    let st = watch(h, t, WAIT_AVAILABLE, 3, ev, 0);
+    c.st("SYNCOBJ_EVENTFD(WAIT_AVAILABLE, point 3)", st, STATUS_SUCCESS)?;
+    c.st("SYNCOBJ_TIMELINE_SIGNAL(point 3)", timeline_signal(h, t, 3), STATUS_SUCCESS)?;
+    c.st("the event: set", set(), STATUS_SUCCESS)?;
+    c.st("SYNCOBJ_EVENTFD(an empty binary sync object)", watch(h, b, 0, 0, ev, 0), STATUS_SUCCESS)?;
+    c.st("the event, before", set(), STATUS_TIMEOUT)?;
+    c.st("CS(signalling it)", submit(h, ctx, IB_VA, b).0, STATUS_SUCCESS)?;
+    c.st("the event: set", set(), STATUS_SUCCESS)?;
+    c.st("CS(signalling it again)", submit(h, ctx, IB_VA, b).0, STATUS_SUCCESS)?;
+    c.st("the event (each fires once)", set(), STATUS_TIMEOUT)?;
+    let e = STATUS_INVALID_PARAMETER;
+    c.st("SYNCOBJ_EVENTFD(an unknown flag)", watch(h, b, 1, 0, ev, 0), e)?;
+    c.st("SYNCOBJ_EVENTFD(pad not zero)", watch(h, b, 0, 0, ev, 1), e)?;
+    c.st("SYNCOBJ_EVENTFD(sync object 99)", watch(h, 99, 0, 0, ev, 0), STATUS_NOT_FOUND)?;
+    c.st("SYNCOBJ_EVENTFD(no handle)", watch(h, b, 0, 0, 0x7ff0, 0), STATUS_INVALID_HANDLE)?;
+    c.st("SYNCOBJ_EVENTFD(the device's handle: no event)", watch(h, b, 0, 0, h, 0), e)?;
+    let mut weak = 0usize;
+    // SAFETY: the current process's pseudo-handles; `weak` receives the
+    // new handle.
+    let ok = unsafe {
+        DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &mut weak, SYNCHRONIZE, 0, 0)
+    };
+    c.ok("DuplicateHandle(the event, SYNCHRONIZE only)", ok != 0, 0)?;
+    let st = watch(h, b, 0, 0, weak, 0);
+    c.st("SYNCOBJ_EVENTFD(an event handle without EVENT_MODIFY_STATE)", st, STATUS_ACCESS_DENIED)?;
+    c.st("NtClose(it)", close(Handle(weak)), STATUS_SUCCESS)?;
+    c.st("NtClose(the event)", close(Handle(ev)), STATUS_SUCCESS)?;
+    say!("gpu_test: SYNCOBJ_EVENTFD: an event set once when the point signals");
     Ok(())
 }
 
@@ -927,6 +1186,9 @@ fn parent() -> Result<(), u32> {
     vm(&c)?;
     cs(&c)?;
     syncobjs(&c)?;
+    gang(&c)?;
+    va_syncobjs(&c)?;
+    eventfds(&c)?;
     let e = handles(&c)?;
     gala_gpu(&c)?;
     another_process(&c, &e)?;

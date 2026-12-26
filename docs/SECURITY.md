@@ -504,7 +504,10 @@ NT side"):
 - **Resources are charged.** A buffer object's pages are charged to
   the creating process's nonpaged-pool quota (R6) for the object's
   life, wherever its handles or dma-bufs went; a handle table holds at
-  most 2^20 entries; an ioctl's argument copy is bounded (4 MiB). A
+  most 2^20 entries; an ioctl's argument copy is bounded (4 MiB);
+  SYNCOBJ_EVENTFD registrations are at most 4096 a device and 256 a
+  process, and notify only a descriptor or event handle the caller
+  itself passed (an event handle needs EVENT_MODIFY_STATE). A
   program cannot exhaust the kernel through the device beyond its
   quota.
 - **Privilege**: a context above NORMAL priority needs root (Linux's

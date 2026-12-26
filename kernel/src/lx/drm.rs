@@ -28,6 +28,8 @@
 //! - the descriptors objects cross between opens with: a PRIME dma-buf
 //!   (`Drm::DmaBuf`, mmap-able), a sync object's fd (`Drm::Syncobj`), a
 //!   sync file (`Drm::SyncFile`, one fence);
+//! - SYNCOBJ_EVENTFD: an eventfd (`lx::eventfd`) the device counts up
+//!   once when the sync object's point signals (`gpu::Device::watch`);
 //! - mmap of a buffer object at its GEM_MMAP offset (`source`): the
 //!   object's memory, shared.
 //!
@@ -36,9 +38,10 @@
 //! (`describe`).
 
 use super::dispatch::{Call, Result};
-use super::errno::{EBADF, EFAULT, EINVAL, ENOMEM, ENOTTY, EOPNOTSUPP};
+use super::errno::{EBADF, EFAULT, EINVAL, ENOMEM, ENOTTY};
 use super::state::{Fd, Object};
 use crate::fs::ramfs::{self, FsError, NodeId};
+use crate::gpu::Notify;
 use crate::gpu::open::{Bo, Caller, Done, DrmFile, User};
 use crate::gpu::sync::{Fence, Syncobj};
 use crate::gpu::uapi::{self, *};
@@ -222,8 +225,15 @@ fn answer(
             return Ok(Done::Ok);
         }
         DRM_SYNCOBJ_EVENTFD => {
-            ledger::record("drm SYNCOBJ_EVENTFD", "linux option missing", 0);
-            return Err(EOPNOTSUPP);
+            // An eventfd counted up once when the point signals: the
+            // fd's checks after the open's (EBADF for no descriptor,
+            // EINVAL for one that is not an eventfd).
+            let (obj, point, available) = file.eventfd_args(buf)?;
+            let fd = u32_at(buf, 16) as i32;
+            let f = u64::try_from(fd).ok().and_then(|fd| call.lx.fd(fd)).ok_or(EBADF)?;
+            let Object::EventFd(e) = &f.object else { return Err(EINVAL) };
+            file.watch(obj, point, available, Notify::EventFd(e.clone()))?;
+            return Ok(Done::Ok);
         }
         _ => {}
     }

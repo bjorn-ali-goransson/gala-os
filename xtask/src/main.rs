@@ -20074,8 +20074,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // user/gpu_test (ROADMAP AMD): amdgpu's interface for Windows
         // programs, \Device\Gpu0 and GalaGpu's IOCTLs on the sim backend
         // (ARCHITECTURE "The NT side"), drm_test's coverage call for call:
-        // a Low-integrity token refused, `gala gpu` listing the open, a
-        // child seeing none of its objects but the two passed to it.
+        // a Low-integrity token refused, MAX_IBS, a submission to more
+        // than one ring, GEM_VA's sync objects, SYNCOBJ_EVENTFD with an
+        // event, `gala gpu` listing the open, a child seeing none of its
+        // objects but the two passed to it.
         name: "gpu_test",
         cmdline: "qemu_exit amdgpu=sim run=gpu_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -20083,9 +20085,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "gpu: open \\Device\\Gpu0 by pid 4 (gpu_test.exe)",
             "gpu: open refused: pid 4 (gpu_test.exe)",
             "gpu_test: \\Device\\Gpu0 opened; a Low-integrity token refused",
-            "gpu_test: INFO: gfx1201 (0x7550), compute rings 0xf, answers cut at return_size",
+            "gpu_test: INFO: gfx1201 (0x7550), compute rings 0xf, MAX_IBS, answers cut at return_size",
             "gpu: cs pid 4",
             "gpu_test: a submission signalled its sync object; the waits before it timed out",
+            "gpu_test: a submission to more than one ring: the last IB's ring leads, 4 rings and MAX_IBS at most",
+            "gpu_test: GEM_VA's sync objects: a timeline point and a fence out, inputs checked",
+            "gpu_test: SYNCOBJ_EVENTFD: an event set once when the point signals",
             "gpu_test: handles: a buffer as a section, a sync object, a sync file",
             "  pid 4 (gpu_test.exe) \\Device\\Gpu0: 2 buffers",
             "gpu_test child: ok",

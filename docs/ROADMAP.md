@@ -1927,9 +1927,11 @@ card:
   the drm-shim's gfx1201 answers, buffer objects in system memory
   charged to the process's quota, GPU VA bookkeeping with amdgpu's
   checks, contexts, submissions accepted and recorded but not
-  executed, their fences signalled, sync objects (binary and timeline)
-  with blocking waits, PRIME and sync-object fds the only way objects
-  cross between opens. `lx_radv_kernel` runs the same radv_test with no
+  executed (one ring's or a gang of up to four, INFO's MAX_IBS the
+  limit a ring), their fences signalled, sync objects (binary and
+  timeline) with blocking waits and SYNCOBJ_EVENTFD, GEM_VA's fences in
+  and out, PRIME and sync-object fds the only way objects cross between
+  opens. `lx_radv_kernel` runs the same radv_test with no
   shim, on the kernel's device: the same transcript as `lx_radv`, line
   for line. `lx_drm` (user/lx/drm_test) is the ioctl-level spec, error
   cases and two processes' isolation included; `gala gpu` shows the
@@ -1940,7 +1942,8 @@ card:
   code per DRM ioctl and amdgpu's argument structs as they are, handles
   where Linux has fds (a buffer exported as a Section handle mappable
   with NtMapViewOfSection, sync objects and sync files as handles),
-  GALA_GPU_MMAP for mmap, alertable NT waits, each errno one NTSTATUS
+  GALA_GPU_MMAP for mmap, alertable NT waits, an event where
+  SYNCOBJ_EVENTFD takes an eventfd, each errno one NTSTATUS
   (ARCHITECTURE "The NT side"). `gpu_test` is drm_test's coverage
   through it, a second process included; `gpu_statedump` the state
   dump's lines for its handles. The device's security descriptor
@@ -1983,10 +1986,6 @@ yet.
 
 **Next** (each stage test first; the tests and "done when" of each are
 in ARCHITECTURE "AMD compute driver"):
-- The sim backend's gaps, each a ledger row today: INFO's MAX_IBS
-  (0x22, which the drm-shim refuses too; RADV falls back),
-  SYNCOBJ_EVENTFD, GEM_VA's timeline and input sync objects, a
-  submission to more than one ring.
 - RADV for Windows presenting to a window (the Win32 WSI's GDI path,
   untested) and on the card (A5).
 - A1. The card found in a VM it is passed through to: BARs (resizable

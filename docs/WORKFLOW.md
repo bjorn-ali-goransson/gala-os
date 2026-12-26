@@ -1609,8 +1609,14 @@ GALA_AMDGPU_FIRMWARE unset`. When one of these fails:
   errno's NTSTATUS); the ledger's `drm ioctl` / `amdgpu INFO` (Windows:
   `GalaGpu ioctl`) rows name what gala does not implement. An open that
   fails with EACCES or ACCESS_DENIED has a `gpu: open refused` warning
-  saying why (the token's integrity, the DACL). RADV probing INFO 0x22
-  (MAX_IBS) is one such row and not a failure (the shim refuses it too).
+  saying why (the token's integrity, the DACL). Under the shim
+  (`lx_radv`) RADV's probe of INFO 0x22 (MAX_IBS) is refused by the
+  shim itself and RADV falls back; on the kernel's device it is
+  answered.
+- An eventfd (Windows: an event) SYNCOBJ_EVENTFD should have
+  signalled and did not: `gala gpu`'s `eventfd registrations` line
+  counts the waiting, fired and dropped ones; a `dropped unsignalled`
+  line means the sync object was closed first.
 - A wait that never returns: the state dump's `lx: pid P fd N:` line of
   each sync object or sync file (Windows: `statedump: gpu: pid P handle
   H:`) says whether it has signalled; every
