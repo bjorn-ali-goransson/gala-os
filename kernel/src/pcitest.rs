@@ -18,6 +18,12 @@
 //!   queue pointed at it; each request the device answers raises an
 //!   interrupt, counted; one answered while the entry is masked waits as
 //!   its pending bit and arrives when it is unmasked.
+//! - `iommu_fault`: the same virtio-rng in an IOMMU domain of its own
+//!   (`iommu::attach`, through `ModernDevice`): a request answered
+//!   through the domain's tables, then the queue's buffers unmapped from
+//!   the domain (kept) and a request posted again: the device's write
+//!   faults, and the event log's IO_PAGE_FAULT names the device, its
+//!   domain and the buffer's address (`iommu: fault: ...`).
 
 use crate::arch::mmio::Mmio;
 use crate::arch::msix::Msix;
@@ -36,7 +42,10 @@ pub fn run(spec: &str) {
             "bar64" => report(check, bar64(CacheMode::Uncached)),
             "wc" => report(check, bar64(CacheMode::WriteCombining)),
             "msix" => report(check, msix()),
-            other => crate::warn!("pcitest: unknown check {other:?} (bar64, wc, msix)"),
+            "iommu_fault" => report(check, iommu_fault()),
+            other => {
+                crate::warn!("pcitest: unknown check {other:?} (bar64, wc, msix, iommu_fault)")
+            }
         }
     }
 }
@@ -212,6 +221,126 @@ fn msix() -> Result<(), Failed> {
     drop(dev);
     drop(msix);
     result
+}
+
+fn iommu_fault() -> Result<(), Failed> {
+    const CHECK: &str = "iommu_fault";
+    let Some(f) = find(&VIRTIO_RNG) else {
+        fail!(CHECK, "no virtio-rng (1af4:1005, 1af4:1044) on the bus")
+    };
+    pci::claim(f.address, "pcitest");
+    let mut dev = match ModernDevice::new(&f, 0) {
+        Ok(d) => d,
+        Err(e) => fail!(CHECK, "virtio-rng: {e:?}"),
+    };
+    let Some(domain) = dev.dma_domain() else {
+        fail!(CHECK, "virtio-rng at {}: in no IOMMU domain (passthrough)", f.address)
+    };
+    if dev.features() & crate::arch::virtio::F_ACCESS_PLATFORM == 0 {
+        fail!(
+            CHECK,
+            "virtio-rng: VIRTIO_F_ACCESS_PLATFORM not negotiated (features {:#x}): its DMA bypasses the IOMMU",
+            dev.features()
+        );
+    }
+    if let Err(e) = dev.setup_queue(0, 4, 64, true) {
+        fail!(CHECK, "virtio-rng's queue: {e:?}");
+    }
+    dev.start();
+    let Some(buffers) = dev.queue(0).map(|q| q.buffers_phys()) else {
+        fail!(CHECK, "virtio-rng: no queue 0")
+    };
+    if crate::iommu::translate(domain, buffers) != Some(buffers) {
+        fail!(CHECK, "the buffers at {buffers:#x} are not mapped in domain {}", domain.id());
+    }
+    // Through the tables: answered, with random bytes written.
+    let (faults_before, _) = crate::iommu::faults();
+    let answered = |dev: &mut ModernDevice| {
+        let until = time::monotonic_ns() + 2_000_000_000;
+        loop {
+            if let Some(used) = dev.queue(0).and_then(|q| q.pop_used()) {
+                return Some(used.1);
+            }
+            if time::monotonic_ns() > until || dev.failed() {
+                return None;
+            }
+            sched::sleep_ms(1);
+        }
+    };
+    if let Some(q) = dev.queue(0) {
+        q.post(0, 64);
+    }
+    dev.notify(0);
+    let Some(written) = answered(&mut dev) else {
+        fail!(CHECK, "the mapped request: the device answered nothing in 2 s")
+    };
+    crate::iommu::poll();
+    let (faults, _) = crate::iommu::faults();
+    if written == 0 || faults != faults_before {
+        fail!(
+            CHECK,
+            "the mapped request: {written} bytes written, {} fault(s)",
+            faults - faults_before
+        );
+    }
+    crate::info!(
+        "pcitest: iommu_fault: a request answered through domain {}'s tables ({written} bytes at {buffers:#x}), no fault",
+        domain.id()
+    );
+    // The buffers out of the domain: the device's write faults.
+    if !dev.queue(0).is_some_and(|q| q.revoke_buffers()) {
+        fail!(CHECK, "the buffers could not be unmapped");
+    }
+    if let Some(q) = dev.queue(0) {
+        q.post(0, 64);
+    }
+    dev.notify(0);
+    let until = time::monotonic_ns() + 2_000_000_000;
+    let fault = loop {
+        crate::iommu::poll();
+        if let (n, Some(last)) = crate::iommu::faults()
+            && n > faults_before
+        {
+            break last;
+        }
+        if time::monotonic_ns() > until {
+            fail!(CHECK, "no IO_PAGE_FAULT in 2 s after the device was given unmapped buffers");
+        }
+        sched::sleep_ms(1);
+    };
+    let device = crate::iommu::bdf(&f);
+    let named =
+        fault.device == device && fault.domain == domain.id() && fault.address & !0xfff == buffers;
+    // QEMU's amd-iommu writes IO_PAGE_FAULT entries with the device id,
+    // the domain and the address all zero (WORKFLOW pitfall): such an
+    // entry is the fault, unnamed; any other is a wrong one.
+    let unnamed = fault.device == 0 && fault.domain == 0 && fault.address == 0;
+    if !named && !unnamed {
+        fail!(
+            CHECK,
+            "the fault is {} in domain {} at {:#x} (want {} in domain {} at {buffers:#x})",
+            crate::iommu::format::Bdf(fault.device),
+            fault.domain,
+            fault.address,
+            crate::iommu::format::Bdf(device),
+            domain.id()
+        );
+    }
+    crate::info!(
+        "pcitest: iommu_fault: the device's write to the unmapped buffers at {buffers:#x} faulted: an IO_PAGE_FAULT {} (flags {}; the device {})",
+        if named {
+            "naming the device, its domain and the address"
+        } else {
+            "naming no device, domain or address (all zero: QEMU's amd-iommu)"
+        },
+        fault.flags,
+        if dev.failed() { "gave up, as it may" } else { "still running" }
+    );
+    // The state dump's lines for the domain, while it holds the rings.
+    crate::iommu::dump();
+    // Reset before its memory (and domain) is let go.
+    drop(dev);
+    Ok(())
 }
 
 /// Requests whose answers raise MSI-X interrupts, counted; one answered

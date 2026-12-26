@@ -7879,6 +7879,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "usb_tablet",
     "virtio_gpu",
     "virtio_gpu_reset",
+    "amd_iommu_gpu",
     "filezilla",
     "console_window",
     "console_attach",
@@ -7902,7 +7903,7 @@ const UEFI_SCENARIOS: &[&str] = &[
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
 /// firmware's framebuffer is not shown once the kernel runs) instead of
 /// QEMU's standard VGA; ARCHITECTURE "Plan: graphics and GPU".
-const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset"];
+const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset", "amd_iommu_gpu"];
 
 /// Scenarios whose machine has a virtio sound device (QEMU's
 /// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
@@ -7995,6 +7996,7 @@ enum NetClient {
 /// xtask then runs.
 const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
+    ("amd_iommu_net", "net: echo listening on port 7", NetClient::Echo),
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
@@ -9341,6 +9343,9 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     };
     cmd.args(["-machine", machine, "-cpu", "max", "-m", &format!("{memory}M"), "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
+    if IOMMU_SCENARIOS.contains(&iso_scenario(iso)) {
+        add_iommu(&mut cmd);
+    }
     // A USB keyboard and mouse on QEMU's xHCI controller.
     if USB_INPUT_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-device", "qemu-xhci,id=xhci"]).args([
@@ -20807,8 +20812,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
-        // Step 5's start: QEMU's AMD-Vi IOMMU (amd-iommu on q35) found
-        // through the firmware's IVRS and logged, not enabled.
+        // Step 5: QEMU's AMD-Vi IOMMU (amd-iommu on q35) found through
+        // the firmware's IVRS and brought up: device table (every device
+        // passthrough), command buffer (a COMPLETION_WAIT answered),
+        // event log; translation on.
         name: "amd_iommu",
         cmdline: "qemu_exit stop_after=pci",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -20816,8 +20823,87 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x10, flags 0x",
             "): PCI function 00:02.0 of segment 0, its capability at 0x40, ",
             "iommu: IVRS: 2 IOMMU block(s), 0 memory block(s), 40-bit physical addresses, ",
-            "; not enabled (devices' DMA is not remapped)",
+            "iommu: 0xfed80000: enabled: EFR 0x",
+            " (65536 entries, all passthrough), command buffer at 0x",
+            "; COMPLETION_WAIT answered in ",
+            " us; command buffer running, event log running",
+            "iommu: translation on (1 unit(s)): every device in passthrough (domain 1) until its driver gives it a domain",
             "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 5: a deliberate fault. The virtio-rng (its DMA through the
+        // IOMMU: iommu_platform=on) in a domain of its own: a request
+        // answered through the domain's tables, then its buffers unmapped
+        // and a request posted: the device's write faults, and the event
+        // log's IO_PAGE_FAULT, decoded, names it.
+        name: "amd_iommu_fault",
+        cmdline: "qemu_exit pcitest=iommu_fault stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            "iommu: 01:00.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "pcitest: iommu_fault: a request answered through domain 2's tables (64 bytes at 0x",
+            "iommu: fault: IO_PAGE_FAULT from ",
+            "pcitest: iommu_fault: the device's write to the unmapped buffers at 0x",
+            " faulted: an IO_PAGE_FAULT naming ",
+            "statedump: iommu: 0xfed80000: control 0x",
+            "statedump: iommu: domain 2: 01:00.0 (pcitest): ",
+            "statedump: iommu: ",
+            " fault(s), 0 overflow(s)",
+            "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed",
+            "pcitest: iommu_fault: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 5 with gala's drivers: net_echo with the IOMMU translating
+        // (IOMMU_SCENARIOS): virtio-net and the event stream's virtio
+        // console each in a domain of their own, 64 KiB echoed through
+        // queues the domain maps and nothing else.
+        name: "amd_iommu_net",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1af4:1041 (virtio-net): domain ",
+            ": translated (4-level tables at 0x",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // disk_test on virtio-blk in a domain of its own (its requests'
+        // slots and rings mapped, nothing else).
+        name: "amd_iommu_disk",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1af4:1042 (virtio-blk): domain ",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // virtio_gpu_reset with virtio-gpu in a domain of its own: its
+        // queues and every resource's backing mapped as allocated; the
+        // reset frees the old queues (unmapped, the IOMMU's caches
+        // invalidated) and maps new ones; the screen check still passes.
+        name: "amd_iommu_gpu",
+        cmdline: "qemu_exit wallpaper=night display=virtio gpureset=30 run=gui_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1af4:1050 (virtio-gpu): domain ",
+            "display: virtio-gpu at",
+            "display: resetting virtio-gpu under the driver (gpureset=30)",
+            "gui_test: painted",
+            "xtask: screen ok",
+            "gui_test: ok",
+            "exited with status 0x00000000",
+            "1 resets",
         ],
     },
     Scenario {
@@ -20975,6 +21061,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("virtio_gpu", "gui_test"),
     ("gui_test_headless", "gui_test"),
     ("virtio_gpu_reset", "gui_test"),
+    ("amd_iommu_gpu", "gui_test"),
+    ("amd_iommu_disk", "disk_test"),
     ("gala_cli", "gala_cli_test"),
     ("gala_mcp", "mcp_test"),
     ("net_reset", "go_http"),
@@ -21537,6 +21625,7 @@ fn own_devices(name: &str) -> bool {
         SOUND_SCENARIOS,
         SOUND_CAPTURE_SCENARIOS,
         PCI_SCENARIOS,
+        IOMMU_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -28292,6 +28381,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     // RESOURCE_FLUSH; the second resets the device midway (gpureset=).
     ("virtio_gpu", GUI_TEST_SCREEN),
     ("virtio_gpu_reset", GUI_TEST_SCREEN),
+    ("amd_iommu_gpu", GUI_TEST_SCREEN),
     // The same on a headless desktop (`presenter=test`, a BIOS boot with
     // no screen): the pixels are the Test presenter's frame in the
     // guest's memory (`dump_frame`), not a screendump.
@@ -30540,7 +30630,47 @@ const PCI_SCENARIOS: &[&str] = &[
     "arm_pci_bar64",
     "arm_wc_map",
     "amd_iommu",
+    "amd_iommu_fault",
 ];
+
+/// Scenarios whose machine has QEMU's AMD-Vi IOMMU (`add_iommu`;
+/// ARCHITECTURE "DMA remapping (AMD-Vi)").
+const IOMMU_SCENARIOS: &[&str] =
+    &["amd_iommu", "amd_iommu_fault", "amd_iommu_net", "amd_iommu_disk", "amd_iommu_gpu"];
+
+/// The virtio devices xtask gives a machine, each made to send its DMA
+/// through the IOMMU in IOMMU_SCENARIOS (`iommu_platform=on`: QEMU's
+/// virtio devices otherwise reach guest memory directly, whatever the
+/// IOMMU's tables say, and offer VIRTIO_F_ACCESS_PLATFORM only with it),
+/// and modern-only (`disable-legacy=on`), which iommu_platform needs.
+const IOMMU_VIRTIO_DEVICES: &[&str] = &[
+    "virtio-net-pci",
+    "virtio-blk-pci",
+    "virtio-gpu-pci",
+    "virtio-serial-pci",
+    "virtio-rng-pci",
+    "virtio-sound-pci",
+    "virtio-keyboard-pci",
+    "virtio-mouse-pci",
+    "virtio-tablet-pci",
+    "virtio-multitouch-pci",
+];
+
+/// QEMU's AMD-Vi IOMMU (`amd-iommu` on q35: its own PCI function at
+/// 00:02.0 and an IVRS the firmware passes on), before the devices it
+/// translates for, and those devices' DMA through it.
+fn add_iommu(cmd: &mut Command) {
+    // dma-remap=on: without it (QEMU's default) a device's DMA is not
+    // walked through its domain's tables at all (WORKFLOW pitfall).
+    cmd.args(["-device", "amd-iommu,dma-remap=on"]);
+    for device in IOMMU_VIRTIO_DEVICES {
+        cmd.arg("-global").arg(format!("{device}.iommu_platform=on"));
+        // QEMU refuses iommu_platform on a legacy or transitional device
+        // ("VIRTIO_F_IOMMU_PLATFORM was supported by neither legacy nor
+        // transitional device"): modern-only, which is all gala drives.
+        cmd.arg("-global").arg(format!("{device}.disable-legacy=on"));
+    }
+}
 
 /// Scenarios on QEMU's i440fx machine (`pc`) instead of q35.
 const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports"];
@@ -30558,11 +30688,6 @@ const PCI_TEST_BAR: &str = "32G";
 /// `PCI_TEST_BAR` long, which the firmware places above 4 GiB. On i440fx
 /// (no PCI Express) the virtio-rng is on the root bus.
 fn add_pci_test_devices(cmd: &mut Command, scenario: &str) {
-    // QEMU's AMD-Vi IOMMU (amd_iommu), its own PCI function, before the
-    // devices it would translate for.
-    if scenario == "amd_iommu" {
-        cmd.args(["-device", "amd-iommu"]);
-    }
     if PC_MACHINE_SCENARIOS.contains(&scenario) {
         cmd.args(["-device", "virtio-rng-pci"]);
     } else {
@@ -30736,6 +30861,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
     },
     DiskScenario {
         name: "disk_test",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // disk_test with virtio-blk in an IOMMU domain (IOMMU_SCENARIOS).
+        name: "amd_iommu_disk",
         size: 16 << 20,
         host_mib: None,
         setup: disk_test_setup,

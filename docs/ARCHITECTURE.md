@@ -49,6 +49,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/display/          virtio-gpu (`display=virtio`): protocol, driver (host-tested), PCI transport
   src/input.rs          PS/2 keyboard and mouse polling for the desktop
   src/usb/              xHCI host controller and HID keyboards and mice (host-tested)
+  src/iommu/            AMD-Vi IOMMUs: bring-up, device domains, the event log (formats host-tested)
   src/nt/               NT personality: PE loader, processes, objects, syscalls, registry, ...
   src/nt/platform.rs    the seam: traits for what nt needs from the machine
   src/nt/abi/           Windows' ABI on this architecture (x64/: CONTEXT, frames, ...)
@@ -3257,7 +3258,8 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenarios `dhcp_test`, `wow64_dhcp_test`) |
 | `dhcp_max_lease=<s>` | with `net=dhcp`, every lease is held for at most `s` seconds (smoltcp's `set_max_lease_duration`): the client renews at half of it and the interface records report the capped lifetime. For tests of a renewal, which QEMU's server (a day's lease) would put 12 hours away; logged `net: dhcp: leases capped at N s (dhcp_max_lease)`, a value that is no number of seconds above 0 (or the word without `net=dhcp`) warned of and ignored (scenarios `dhcp_renew`, `handover_dhcp_renew`) |
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
-| `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
+| `iommu=off`, `iommu=pt` | x86-64: the AMD-Vi IOMMUs found and left off (`off`), or brought up with every device in passthrough and none given a domain (`pt`); by default they are up and virtio devices translated ("DMA remapping (AMD-Vi)") |
+| `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X), `iommu_fault` (the virtio-rng in an IOMMU domain: a request through its tables, then a write to buffers unmapped from it faulting, "DMA remapping (AMD-Vi)"); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
@@ -3714,6 +3716,96 @@ yet (they all still poll); `pcitest=msix` does, on a virtio-rng (the
 scenarios `msix_test` on q35 and `pci_ports` on i440fx). The first
 driver to take its interrupts this way is to be the AMD driver's IH
 (ROADMAP AMD, A5).
+
+### DMA remapping (AMD-Vi)
+
+`kernel/src/iommu` (AMD I/O Virtualization Technology (IOMMU)
+Specification, document 48882, the formats checked against revision
+2.62): `format` encodes and decodes the device table entry, the I/O
+page table entries and their walk, the commands and the event log's
+entries (host-tested); `amd::Unit` is one IOMMU (registers through
+`arch::mmio`, rings in `arch::dma` regions, so no `unsafe`); `iommu`
+holds the state, the domains and the DMA-mapping API.
+
+Bring-up, x86-64, right after PCI's inventory and before any driver
+(`iommu::init`): each IOMMU the IVRS lists is taken once (the same unit
+is described by one block per IVHD type, so blocks are told apart by
+their register base), mapped, turned off if it was on (the firmware, or
+a kernel before a handover), given the one device table (65536 entries,
+2 MiB, every entry passthrough: V, TV, mode 0, IR and IW, domain 1), a
+command buffer and an event log of 256 entries each, and enabled
+(CmdBufEn, EventLogEn, Coherent, then IommuEn); what it cached before
+is invalidated (INVALIDATE_IOMMU_ALL where the EFR offers it, else every
+function on the bus and the passthrough domain's pages) and a
+COMPLETION_WAIT, answered into a word of the unit's own, confirms that
+the command buffer runs before the unit counts as up. A failure turns
+every unit off again before the device table is freed, and is a warning
+saying the devices' DMA is not remapped. `iommu=off` leaves the units
+off; `iommu=pt` brings them up and gives no device a domain.
+
+Domains and the DMA-mapping API. The API is `arch::dma`'s, so drivers
+outside `arch` need nothing new: a driver gets its device a domain with
+`iommu::attach(&function)` (an `Attachment`, which detaches on drop)
+and allocates the device's memory with `DmaRegion::for_device(bytes,
+domain)`, which maps it; dropping the region unmaps it. Decisions:
+
+- One domain per attached device (its own 4-level host page table,
+  48-bit I/O addresses, which every AMD-Vi unit supports), ids from 2,
+  at most 64; a domain handle carries its slot's generation, so a
+  handle to a freed domain finds nothing.
+- I/O addresses are the physical ones (an identity mapping of exactly
+  the pages given): the domain decides which pages the device reaches,
+  not where they appear to it, so a driver programs `phys()` with or
+  without an IOMMU and the same code runs on every machine.
+- Every change is invalidated and waited for before it counts.
+  Attaching writes the entry (the upper quadwords first, so a torn read
+  is the old mode with the new domain), then INVALIDATE_DEVTAB_ENTRY,
+  INVALIDATE_IOMMU_PAGES for the domain and a COMPLETION_WAIT on every
+  unit; a map invalidates the domain's pages too (a not-present entry
+  may be cached); an unmap clears the entries, invalidates and waits
+  before `DmaRegion` frees the frames. Invariant: a frame goes back to
+  the allocator only after every unit confirmed that no device can
+  reach it through a domain. A unit that does not confirm (a
+  COMPLETION_WAIT not answered in a second) is taken for stopped: a
+  warning with its head, tail and status, the frames involved kept
+  forever, and no further domain given.
+- Detaching (the driver let its device go) puts the device back in
+  passthrough and frees the domain's tables after the invalidation.
+- Interrupts are not remapped: IV stays clear, so a device's MSIs pass
+  as they are (the specification's Table 9), as without an IOMMU.
+
+Who is translated: every virtio device (`arch::virtio::ModernDevice`
+attaches its function: disk, network, screen, sound, input, the event
+stream's console). AHCI, NVMe and xHCI still allocate with
+`DmaRegion::new` and stay in passthrough (a step in ROADMAP AMD). A
+device behind a conventional PCI bridge, whose DMA carries the bridge's
+id, is in passthrough under that id whatever its own entry says (the
+IVHD's alias entries are not read). On a machine whose IVRS has memory
+definition blocks (IVMD: ranges devices must reach unremapped, which
+gala does not map) no device is given a domain, and the bring-up line
+says why.
+
+Events: each unit's event log is read every 100 ms by the `iommu`
+thread, and by `iommu::poll` (a test waiting for a fault, the state
+dump). An IO_PAGE_FAULT is logged decoded (device, domain and its
+driver, address, flags) with the raw entry, and is an `iommu_fault`
+event; a run of identical entries is one line with its count; an
+overflow is a warning, and the log is restarted as the specification
+says (EventLogRun clear, EventLogEn off, the flag cleared, an empty
+ring). The IOMMU's own interrupt (its MSI) is not used.
+
+A handover turns every unit off after resetting the virtio devices
+(`iommu::shutdown`), before the next kernel reuses the tables' memory.
+
+Tests: `amd_iommu` (bring-up); `amd_iommu_fault` (`pcitest=iommu_fault`:
+a virtio-rng in a domain answers a request through its tables, then,
+its buffers unmapped, its next write faults and the IO_PAGE_FAULT is
+read from the log); `amd_iommu_net`, `amd_iommu_disk` and
+`amd_iommu_gpu` (net_echo, disk_test and virtio_gpu_reset with their
+virtio devices translated). xtask's `IOMMU_SCENARIOS` add `-device
+amd-iommu,dma-remap=on` and make the virtio devices modern-only with
+`iommu_platform=on` (WORKFLOW pitfalls: what QEMU's emulation needs and
+lacks).
 
 ### Calibration
 
@@ -12675,19 +12767,17 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   back at its start, 4 GiB in, the middle and the end), `wc_map` (the
   same BAR write-combining: the mapping's type checked, a page at each
   end written, flushed, read back), `msix_test` ("Device interrupts:
-  MSI-X") and `amd_iommu` (below); the first three have aarch64 twins.
+  MSI-X"), `amd_iommu` and `amd_iommu_fault` ("DMA remapping
+  (AMD-Vi)"); the first three have aarch64 twins.
   pci-testdev's `membar` would serve for the BAR, but QEMU 11.1 refuses
   one above 8 GiB.
 - The AMD-Vi IOMMU: the firmware's IVRS (`boot::acpi::parse_ivrs`,
   host-tested: IVinfo's address sizes, each hardware definition block's
   type, flags, the IOMMU's PCI function, capability offset, register
   base, segment and device entries, the memory definition blocks
-  counted) is read at boot on x86-64 and logged (`iommu: AMD-Vi at
-  ...`); nothing is enabled, so every device's DMA still reaches all of
-  memory. Scenario `amd_iommu` (QEMU's `amd-iommu` on q35). Enabling
-  it (device tables, I/O page tables per device, interrupt remapping) is
-  what gala on the bare machine needs before untrusted programs use a
-  card (ROADMAP AMD).
+  counted) is read at boot on x86-64 and its IOMMUs brought up with
+  every device in passthrough; drivers put their devices in domains of
+  their own ("DMA remapping (AMD-Vi)").
 - `arch::virtio`: virtio's modern PCI interface only (`ModernDevice`:
   the common, notify and device-configuration structures in memory
   BARs, found through vendor capabilities), for every driver (disk,
@@ -12696,7 +12786,13 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   0x1001: the legacy registers are there, unused) or modern-only (0x1041,
   0x1042); the drivers take either. It is in `arch` because the device
   DMAs: `ModernDevice` owns its queues and resets the device in `drop`
-  before the queue memory is freed (fields drop after `drop`). A
+  before the queue memory is freed (fields drop after `drop`). It puts
+  its device in an IOMMU domain of its own (`iommu::attach`, when an
+  IOMMU translates) before the device is given any memory, allocates
+  the queues (and virtio-gpu's resource backing, `DmaBuffer`) mapped
+  into it, and lets the domain go after the queues; it always accepts
+  VIRTIO_F_ACCESS_PLATFORM, which a device behind an IOMMU offers ("DMA
+  remapping (AMD-Vi)"). A
   queue's ring is sized for the buffers the driver asks for (twice for
   chained requests), as far as the device allows. What the device says
   of its own layout is checked before it is mapped or written: each
@@ -27698,10 +27794,10 @@ registers lavapipe.
 - **IOMMU**. In the development VM the host's IOMMU confines the card
   to the VM's memory (VFIO); inside the VM, with no virtual IOMMU, a
   driver or firmware bug could reach any of the guest's memory, which
-  is accepted for development. On bare metal gala needs an AMD-Vi
-  driver before untrusted programs use the card: a named step in
-  ROADMAP AMD (the IVRS is read and logged today, nothing enabled:
-  "Devices").
+  is accepted for development. On bare metal the card's DMA is to be
+  confined by gala's AMD-Vi driver ("DMA remapping (AMD-Vi)": up, with
+  virtio devices in domains of their own); the card's driver allocating
+  through `DmaRegion::for_device` in a domain of its own is part of A6.
 - VRAM and GTT are charged to the process (R6) and every table is
   bounded, so a program cannot exhaust the kernel through the device.
   The firmware is checked against its pinned SHA-256 at load, and the
@@ -27778,9 +27874,10 @@ on x86-64 with extended capabilities walked and resizable BARs read
 (`pci_ecam`; the ports as the fallback, `pci_ports`), 64-bit BARs
 above 4 GiB sized and a 32 GiB one mapped whole in 1 GiB pages
 (`pci_bar64`), write-combining mappings through the PAT (`wc_map`),
-MSI-X routed to the local APIC (`msix_test`), all done; the AMD-Vi
-IOMMU is found through the IVRS and logged (`amd_iommu`), not enabled:
-the driver that enables it (bare metal, A6) is still to come. QEMU
+MSI-X routed to the local APIC (`msix_test`), and the AMD-Vi IOMMU
+brought up with virtio devices translated in domains of their own and a
+deliberate fault read from its event log (`amd_iommu`,
+`amd_iommu_fault`; "DMA remapping (AMD-Vi)"), all done. QEMU
 has no emulated device with a Resizable BAR capability (only VFIO's
 passthrough shows a real one), so that parser is host-tested and meets
 its first real capability on the card.

@@ -536,6 +536,27 @@ another's objects is visible in the log; a refused open is a `gpu: open
 refused: pid P (name) NODE: why` warning naming the token's integrity,
 the DACL or the check's status.
 
+## Devices' memory access (DMA)
+
+A device writes and reads memory itself, below every check above: a
+device driven for a program (a GPU running its shaders, a network
+card) or a buggy device reaches whatever its addresses name. Where the
+machine has an AMD-Vi IOMMU (ARCHITECTURE "DMA remapping (AMD-Vi)")
+gala confines a device to what its driver gave it: each virtio device
+is in a domain of its own whose page tables map only its queues and
+buffers, a page leaves the domain (and the IOMMU's caches) before the
+allocator gets it back, and an access to anything else is refused by
+the IOMMU and logged (`iommu: fault: ...`). That is what makes a
+program's data unreachable to a device that was never given it.
+
+Not yet confined: AHCI, NVMe and xHCI controllers (passthrough: they
+reach all of memory, as with no IOMMU), a device behind a conventional
+PCI bridge, every device on a machine whose IVRS has IVMD ranges, and
+any machine without an AMD-Vi IOMMU (Intel's VT-d has no driver).
+Interrupts are not remapped, so a device can still send any MSI it
+likes. The AMD card's driver is to allocate through its own domain
+before untrusted programs submit work to the card (ROADMAP AMD A6).
+
 ## Sessions
 
 A process's session is its primary token's TokenSessionId at creation,
