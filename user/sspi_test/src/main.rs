@@ -22,7 +22,8 @@
 //! signatures and sealing both ways. A Negotiate server takes NTLM's own
 //! tokens as well. A client preferring Kerberos (MS-KRB5 and KRB5 before
 //! NTLMSSP, with an optimistic Kerberos token, as Windows' clients on a
-//! domain send): accept-incomplete, supportedMech NTLM, no token; NTLM
+//! domain send): request-mic, supportedMech NTLM, no token (Windows 11's
+//! answer); NTLM
 //! (the NTLM package's tokens here) then runs inside NegTokenResps, and
 //! the mechListMIC (NTLM's MakeSignature over the DER mechTypes) is
 //! answered with the server's, which VerifySignature takes; an altered or
@@ -703,7 +704,7 @@ fn ntlm_step(
 
 /// A NegTokenInit as Windows' clients send one on a domain: Kerberos
 /// first (MS-KRB5, KRB5), then NTLM, with an optimistic Kerberos token.
-/// The server chooses NTLM: accept-incomplete, supportedMech NTLM and no
+/// The server chooses NTLM: request-mic, supportedMech NTLM and no
 /// token of its own; the client's NTLM (the NTLM package's tokens, put in
 /// NegTokenResps here) runs, its AUTHENTICATE with the mechListMIC
 /// (MakeSignature over the DER mechTypes: the NTLM signature [MS-SPNG]
@@ -748,14 +749,16 @@ fn kerberos_first(
     let a = &answer.bytes[..answer.buffer.size as usize];
     c.eq(a[0].into(), 0xa1)?;
     // The answer whole on standard output (what a mismatch on Windows is
-    // read from), then its negState: accept-incomplete.
+    // read from), then its negState: request-mic (3), as Windows 11
+    // answers (its whole answer: a1153013a0030a0103a10c06 0a2b0601040182
+    // 3702020a).
     out(b"sspi_test: kerberos-first answer:");
     for b in a {
         out(&hex(u32::from(*b))[6..]);
     }
     out(b"\r\n");
     let state = find(a, &ACCEPT_INCOMPLETE[..4]).and_then(|i| a.get(i + 4)).copied();
-    c.eq(state.map_or(0xff, u64::from), 1)?;
+    c.eq(state.map_or(0xff, u64::from), 3)?;
     c.ok(find(a, &NTLMSSP_OID).is_some(), 0)?;
     // No responseToken [2]: nothing of NTLM's yet.
     c.ok(find(a, b"NTLMSSP\0").is_none(), 0)?;

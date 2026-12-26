@@ -15,8 +15,8 @@
 //! The server takes NTLM wherever the client lists it. When the client's
 //! first choice is another mechanism (Kerberos, NEGOEX: what mstsc offers
 //! first), its optimistic token is dropped and the answer is negState
-//! accept-incomplete with supportedMech NTLM and no responseToken (as
-//! Windows off a domain answers); the client then sends NTLM's NEGOTIATE,
+//! request-mic with supportedMech NTLM and no responseToken (as Windows
+//! off a domain answers, measured in sspi_test); the client then sends NTLM's NEGOTIATE,
 //! and the mechListMIC is required (RFC 4178 section 5: the mechanism is
 //! not the client's first choice). With NTLM first, its NEGOTIATE comes
 //! in the NegTokenInit, and a mechListMIC is checked when sent and
@@ -57,6 +57,7 @@ pub fn mech_name(oid: &[u8]) -> &'static str {
 pub const ACCEPT_COMPLETED: u8 = 0;
 pub const ACCEPT_INCOMPLETE: u8 = 1;
 pub const REJECT: u8 = 2;
+pub const REQUEST_MIC: u8 = 3;
 
 /// The longest mechanism list kept (for the mechListMIC).
 const MAX_MECH_TYPES: usize = 256;
@@ -351,7 +352,12 @@ pub fn accept_init(
                 record(mech_name(first));
             }
             neg.phase = Phase::AwaitNegotiate;
-            let len = encode_resp(Some(ACCEPT_INCOMPLETE), true, None, None, out)?;
+            // request-mic where NTLM was not the client's first choice
+            // (Windows' answer: the mechListMIC is required, RFC 4178
+            // 4.2.2); accept-incomplete for NTLM first without its token
+            // (not measured).
+            let state = if preferred { ACCEPT_INCOMPLETE } else { REQUEST_MIC };
+            let len = encode_resp(Some(state), true, None, None, out)?;
             Ok((neg, None, len))
         }
     }

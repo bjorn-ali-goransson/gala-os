@@ -9403,7 +9403,8 @@ through their public functions.
   CHALLENGE; with another first (Kerberos, NEGOEX: Windows' clients),
   that mechanism's optimistic token is dropped (recorded,
   `secur32.dll!Negotiate(<mechanism>)`) and the answer is
-  accept-incomplete with supportedMech NTLMSSP and no token, NTLM's
+  request-mic (Windows' answer, measured) with supportedMech NTLMSSP and
+  no token, NTLM's
   NEGOTIATE coming next. Mechanism lists without NTLM fail
   (SEC_E_INVALID_TOKEN, recorded). The mechListMIC is NTLM's signature
   over the DER mechTypes exactly as the client sent them ([MS-SPNG]
