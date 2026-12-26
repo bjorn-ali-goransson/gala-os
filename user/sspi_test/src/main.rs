@@ -747,7 +747,15 @@ fn kerberos_first(
     c.eq(r as u32 as u64, SEC_I_CONTINUE_NEEDED)?;
     let a = &answer.bytes[..answer.buffer.size as usize];
     c.eq(a[0].into(), 0xa1)?;
-    c.ok(find(a, &ACCEPT_INCOMPLETE).is_some(), 0)?;
+    // The answer whole on standard output (what a mismatch on Windows is
+    // read from), then its negState: accept-incomplete.
+    out(b"sspi_test: kerberos-first answer:");
+    for b in a {
+        out(&hex(u32::from(*b))[6..]);
+    }
+    out(b"\r\n");
+    let state = find(a, &ACCEPT_INCOMPLETE[..4]).and_then(|i| a.get(i + 4)).copied();
+    c.eq(state.map_or(0xff, u64::from), 1)?;
     c.ok(find(a, &NTLMSSP_OID).is_some(), 0)?;
     // No responseToken [2]: nothing of NTLM's yet.
     c.ok(find(a, b"NTLMSSP\0").is_none(), 0)?;
