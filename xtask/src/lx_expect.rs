@@ -845,6 +845,94 @@ pub fn check_boot(
     ))
 }
 
+/// A Windows scenario that runs a Linux test's source built for Windows
+/// (user/llama_win_test: user/lx/llama_test/main.c with mingw-w64), and
+/// the lines of that test's expected.txt (real Linux's) its output must
+/// hold: from the first line that begins with `from` to the first after
+/// it that begins with `to`, in order, with no other line of the
+/// program's between them. What differs by nature is outside them (the
+/// Windows driver's build on the device line; cmd's exit, not lx's
+/// `-- exit status`).
+struct WindowsTwin {
+    scenario: &'static str,
+    test: &'static str,
+    from: &'static str,
+    to: &'static str,
+}
+
+/// `llama_win_vulkan`: llama.cpp for Windows generating the tokens
+/// `lx_llama_vulkan` generates -- the prompt's token IDs, each of the 32
+/// tokens greedy decoding chose, the text.
+const WINDOWS_TWINS: &[WindowsTwin] = &[WindowsTwin {
+    scenario: "llama_win_vulkan",
+    test: "llama_test",
+    from: "prompt: ",
+    to: "text: ",
+}];
+
+/// Whether `line` of the serial log is the kernel's or xtask's own (a
+/// log line, `[info ] ...`; a gap ledger row, `ledger: {...}`, written
+/// when the gap first happens, in the middle of a program's output;
+/// xtask's notes) rather than a Windows program's output, which reaches
+/// the log as the program wrote it.
+fn is_kernel_line(line: &str) -> bool {
+    ["[info ]", "[warn ]", "[error]", "[debug]", "[trace]", "ledger: ", "xtask: "]
+        .iter()
+        .any(|p| line.starts_with(p))
+}
+
+/// A [`WindowsTwin`]'s lines checked in `serial`; Ok for any other
+/// scenario. Its `measured:` line is printed, as `check_boot` prints a
+/// Linux program's.
+pub fn check_windows_twin(scenario: &str, serial: &str) -> std::result::Result<(), String> {
+    let Some(twin) = WINDOWS_TWINS.iter().find(|t| t.scenario == scenario) else {
+        return Ok(());
+    };
+    let path = root().join("user/lx").join(twin.test).join("expected.txt");
+    let expected =
+        fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    windows_twin_lines(twin, &expected, serial)
+        .map_err(|e| format!("{scenario}: {e} (the Linux lines are {})", path.display()))
+}
+
+fn windows_twin_lines(
+    twin: &WindowsTwin,
+    expected: &str,
+    serial: &str,
+) -> std::result::Result<(), String> {
+    let lines: Vec<&str> = expected.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.starts_with(twin.from))
+        .ok_or_else(|| format!("{} has no line beginning {:?}", twin.test, twin.from))?;
+    let end = lines[start..]
+        .iter()
+        .position(|l| l.starts_with(twin.to))
+        .map(|i| start + i)
+        .ok_or_else(|| format!("{} has no line beginning {:?}", twin.test, twin.to))?;
+    let want = &lines[start..=end];
+    let program: Vec<&str> =
+        serial.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !is_kernel_line(l)).collect();
+    for line in program.iter().filter(|l| l.starts_with(MEASURED_PREFIX)) {
+        eprintln!("xtask: {}: {line}", twin.scenario);
+    }
+    let Some(at) = program.iter().position(|l| *l == want[0]) else {
+        return Err(format!(
+            "the program printed no {:?} line (want {:?}, Linux's)",
+            twin.from.trim_end(),
+            want[0]
+        ));
+    };
+    let got: Vec<&str> = program[at..].iter().take(want.len()).copied().collect();
+    if got == want {
+        return Ok(());
+    }
+    Err(format!(
+        "its lines differ from Linux's (- Linux, + Windows):\n{}",
+        diff(&(want.join("\n") + "\n"), &(got.join("\n") + "\n"))
+    ))
+}
+
 /// A line diff (longest common subsequence): ` ` kept, `-` expected only,
 /// `+` actual only.
 fn diff(expected: &str, actual: &str) -> String {
@@ -879,6 +967,40 @@ fn diff(expected: &str, actual: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TWIN: WindowsTwin =
+        WindowsTwin { scenario: "s", test: "t", from: "prompt: ", to: "text: " };
+    const LINUX: &str =
+        "head\nprompt: \"a\", 1 tokens: 1\ntoken 1: 2 \"b\"\ntext: \"ab\"\nllama_test: done\n";
+
+    #[test]
+    fn windows_twin_takes_the_lines_from_prompt_to_text() {
+        let serial = "[info ] run: begin x.exe\r\nhead but other\nprompt: \"a\", 1 tokens: 1\n\
+                      [info ] process: something\r\nledger: {\"service\":\"x\"}\n\
+                      token 1: 2 \"b\"\r\ntext: \"ab\"\n\
+                      measured: 1 ms\nllama_test: done\n";
+        assert_eq!(windows_twin_lines(&TWIN, LINUX, serial), Ok(()));
+    }
+
+    #[test]
+    fn windows_twin_says_what_differs() {
+        let serial = "prompt: \"a\", 1 tokens: 1\ntoken 1: 3 \"c\"\ntext: \"ac\"\n";
+        let e = windows_twin_lines(&TWIN, LINUX, serial).unwrap_err();
+        assert!(e.contains("- token 1: 2 \"b\"") && e.contains("+ token 1: 3 \"c\""), "{e}");
+        let e = windows_twin_lines(&TWIN, LINUX, "nothing\n").unwrap_err();
+        assert!(e.contains("no \"prompt:\" line"), "{e}");
+    }
+
+    #[test]
+    fn windows_twins_name_scenarios_and_linux_tests() {
+        for t in WINDOWS_TWINS {
+            let expected = root().join("user/lx").join(t.test).join("expected.txt");
+            let text = fs::read_to_string(&expected).unwrap();
+            assert!(text.lines().any(|l| l.starts_with(t.from)), "{}", t.test);
+            assert!(text.lines().any(|l| l.starts_with(t.to)), "{}", t.test);
+            assert!(crate::scenarios().iter().any(|s| s.name == t.scenario), "{}", t.scenario);
+        }
+    }
 
     #[test]
     fn transcript_from_a_boot_log() {

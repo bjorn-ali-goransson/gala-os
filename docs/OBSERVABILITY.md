@@ -494,24 +494,48 @@ Lines that tools and agents rely on:
   GiB`, and `pci: N functions, M with extended capabilities` (`...
   (extended configuration space not reachable)` through the ports).
   On x86-64 the IOMMUs (ARCHITECTURE "DMA remapping (AMD-Vi)"):
-  `iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x10, flags ...): PCI
-  function 00:02.0 of segment 0, ...` per block and `iommu: IVRS: ...`,
-  or `iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of`; per unit
-  brought up `iommu: 0xfed80000: enabled: EFR 0x29d3: PreF PPR GT IA
-  GA HE; host page tables up to 6 levels; device table at ... (65536
-  entries, all passthrough), command buffer at ..., event log at ...
-  (256 entries each); COMPLETION_WAIT answered in N us; command buffer
-  running, event log running`, then `iommu: translation on (N unit(s)):
-  every device in passthrough (domain 1) until its driver gives it a
-  domain` (`; none will: <why>` with `iommu=pt` or an IVRS with IVMD
-  blocks), `iommu: not enabled (iommu=off)...`, or a warning `iommu:
-  not enabled: <why>; devices' DMA is not remapped`. Each device a
-  driver attaches: `iommu: 00:03.0 1af4:1041 (virtio-net): domain 3:
-  translated (4-level tables at ...): its DMA reaches only what its
-  driver maps`, or `...: passthrough (domain 1): <why>`, and when it
-  lets go `iommu: 00:03.0 (virtio-net): back to passthrough, domain 3
-  freed (P page(s) still mapped)`. A fault, from the event log (read
-  every 100 ms): `iommu: fault: IO_PAGE_FAULT from 01:00.0 in domain 2
+  `iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x11, flags ...): PCI
+  function 00:02.0 of segment 0, ..., <n> device entries (read)` per
+  block (`(another block of the unit's is read)` for the lower types of
+  the same unit), a line per device entry of the blocks read, `iommu:
+  0xfed80000 serves 00:1f.2 (select; DTE setting 0x00)`, `... serves
+  01:00.0-01:1f.7 (range; ...)`, `... serves 02:00.0-02:1f.7 (alias
+  range): their requests carry 02:00.0's id (behind a bridge)`, `...
+  serves 00:14.0 (special: I/O APIC 0; ...)`, a line per IVMD block
+  (`iommu: IVMD (type 0x21, flags 0x7: mapped one to one, read and
+  write) for 01:00.0: 0x..., 0x... bytes`), and `iommu: IVRS: ...`
+  (warnings for blocks, device entries or IVMD blocks not kept or that
+  make no sense), or `iommu: no IVRS: no AMD-Vi IOMMU the firmware
+  tells of`; per unit brought up `iommu: 0xfed80000: enabled: EFR
+  0x29d3: PreF PPR GT IA GA HE; host page tables up to 6 levels; device
+  table at ... (65536 entries, all passthrough), command buffer at ...,
+  event log at ... (256 entries each); COMPLETION_WAIT answered in N us;
+  command buffer running, event log running`, its interrupt (`msi:
+  00:02.0 1022:1419: MSI (capability at 0x60, control 0x0080) -> vector
+  0x50 ...` and `iommu: 0xfed80000: event log on its interrupt: MSI
+  vector 0x50 on APIC id 0 (PCI function 00:02.0, MSI capability at
+  0x60)`, or a warning `iommu: 0x...: event log polled every 100 ms: its
+  interrupt has no MSI capability` and the like), then `iommu:
+  translation on (N unit(s)): every device in passthrough (domain 1)
+  until its driver gives it a domain` (`; none will: <why>` with
+  `iommu=pt` or more IVMD blocks than gala keeps), `iommu: not enabled
+  (iommu=off)...`, or a warning `iommu: not enabled: <why>; devices' DMA
+  is not remapped`. Each device a driver attaches: `iommu: 00:03.0
+  1af4:1041 (virtio-net): domain 3: translated (4-level tables at ...),
+  served by 0xfed80000 (IVRS select entry): its DMA reaches only what
+  its driver maps` (`, its requests carrying 02:00.0's id` behind a
+  bridge; `; N IVMD range(s) mapped one to one (P pages)`), `...: domain
+  2, shared with 02:03.0: served by ...: its DMA reaches what their
+  drivers map too` for a second device behind the same bridge, or `...:
+  passthrough (domain 1): <why>` (`iommu=pt`, no IVRS entry names it,
+  ...); when it lets go `iommu: 00:03.0 (virtio-net): back to
+  passthrough, domain 3 freed (0 page(s) still mapped)`, `iommu:
+  02:03.0: left domain 2, which 02:05.0 keep`, or, its driver's memory
+  still mapped, `iommu: 00:1f.2 (ahci): let go with 17 page(s) still
+  mapped: in domain 4 until they are unmapped` and then `...: its last
+  page unmapped: back to passthrough, domain 4 freed`. A fault, from the
+  event log (read when the unit interrupts, or every 100 ms where it
+  cannot): `iommu: fault: IO_PAGE_FAULT from 01:00.0 in domain 2
   (pcitest) at 0x4ef000: flags 0x20 (write, page not present) (entry
   <the two raw quadwords>; N more the same after it)` (other events by
   their name and raw entry; `iommu: the event log overflowed: events
@@ -519,7 +543,11 @@ Lines that tools and agents rely on:
   `fault`: device, domain, address, flags). A unit that stops answering:
   `iommu: 0x...: stopped answering commands: Stalled { head, tail,
   status }`, and `dma: N page(s) at 0x... kept: the IOMMU did not
-  confirm they were unmapped` for memory that is then never freed. MSI-X, for a
+  confirm they were unmapped` for memory that is then never freed. MSI
+  (the plain capability, one message: an IOMMU's own): `msi: <addr>
+  <ids>: MSI (capability at C, control W) -> vector V on APIC id A
+  (address ..., data ...)`, and `msi: <addr>: MSI disabled, vector V
+  given back`. MSI-X, for a
   driver that takes it: `msix: <addr> <ids>: MSI-X enabled, N vectors
   (table in BAR1 at 0x0), all masked`, each entry routed `msix:
   <addr>: entry 0 -> vector 0x50 on APIC id 0 (address 0xfee00000,
@@ -2170,13 +2198,17 @@ a new line, since QEMU's end can cut the guest's last one off):
    up to K contacts, D down now; B frames cut short, S reports outside a
    frame, I contacts past the maximum ignored`), the IOMMUs once one is
    up (the event logs read first: `statedump: iommu: 0xfed80000: control
-   C, status S (command buffer running, event log running); N
-   COMPLETION_WAIT(s), the slowest U us`, a line per domain,
-   `statedump: iommu: domain D: 00:03.0 (virtio-net): P page(s) mapped
-   (M mapped, U unmapped in all), T table(s)`, and `statedump: iommu: E
-   event(s), F fault(s), O overflow(s)`: a device whose driver waits for
-   it while its domain maps none of what it was given, and a unit that
-   stopped answering, show here), wlanapi's sessions while one is open (`statedump: wlan: I
+   C, status S (command buffer running, event log running, on its
+   interrupt); N COMPLETION_WAIT(s), the slowest U us` (`polled` where
+   its interrupt is not set up), a line per domain, `statedump: iommu:
+   domain D: 00:03.0 (virtio-net; requests as 00:03.0): P page(s) mapped
+   (I of IVMD ranges; M mapped, U unmapped in all), T table(s)` (every
+   device of a shared domain listed), and `statedump: iommu: E event(s),
+   F fault(s), O overflow(s), N event-log interrupt(s) (V on the units'
+   vectors)`: a device whose driver waits for it while its domain maps
+   none of what it was given, a unit that stopped answering, and a unit
+   whose faults never interrupt (events counted, no interrupts), show
+   here), wlanapi's sessions while one is open (`statedump: wlan: I
    interfaces, S sessions; session N pid P sources 0x8 queued Q dropped
    D waiting`: a program stuck in WlanRegisterNotification(NONE) or
    WlanCloseHandle has a session whose notification thread is still

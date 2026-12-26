@@ -12,6 +12,10 @@
 //! is reset, or its own vector registers point elsewhere) before its
 //! `Msix` is dropped; `drop` masks every entry, disables MSI-X and gives
 //! the vectors back.
+//!
+//! The plain MSI capability too (`Msi`: one message, for a function that
+//! has no MSI-X, such as an AMD-Vi IOMMU's own): address, data and mask
+//! at the offsets its control word implies (`msi_layout`).
 
 use super::mmio::Mmio;
 use super::msi::{self, Message, MsiError};
@@ -195,9 +199,132 @@ impl Drop for Msix {
     }
 }
 
+/// The MSI capability's id (PCI Local Bus specification, "Message
+/// Signaled Interrupts").
+const CAP_MSI: u8 = 0x05;
+const MSI_ENABLE: u16 = 1 << 0;
+/// Multiple Message Enable (bits 6:4): 0, one message.
+const MSI_MULTIPLE_ENABLE: u16 = 0b111 << 4;
+const MSI_64BIT: u16 = 1 << 7;
+const MSI_PER_VECTOR_MASK: u16 = 1 << 8;
+
+/// Where an MSI capability's registers are, by its control word: the
+/// address (low at +4, high at +8 if 64-bit), the data (+8 or +0xc) and
+/// the mask bits (+0xc or +0x10, with per-vector masking), from the
+/// capability's offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsiLayout {
+    pub data: u8,
+    pub address_high: Option<u8>,
+    pub mask: Option<u8>,
+}
+
+pub fn msi_layout(control: u16) -> MsiLayout {
+    let wide = control & MSI_64BIT != 0;
+    let data = if wide { 0x0c } else { 0x08 };
+    MsiLayout {
+        data,
+        address_high: wide.then_some(0x08),
+        mask: (control & MSI_PER_VECTOR_MASK != 0).then_some(data + 4),
+    }
+}
+
+/// A function's MSI (the plain capability, one message), enabled and
+/// routed to a vector the architecture lends: for a function with no
+/// MSI-X (an IOMMU's own). Dropped, MSI is disabled and the vector given
+/// back; the owner first stops the function signalling.
+pub struct Msi {
+    function: Function,
+    offset: u8,
+    pub message: Message,
+}
+
+impl Msi {
+    /// Routes the first MSI capability of `function` to a vector
+    /// (`callback` runs in its interrupt) and enables it with one message.
+    pub fn new(function: &Function, callback: Option<fn()>) -> Result<Self, MsixError> {
+        let offset = function.find_capability(CAP_MSI).ok_or(MsixError::NoCapability)?;
+        let message = msi::allocate(callback).map_err(MsixError::Vector)?;
+        let control = (function.config_u32(offset) >> 16) as u16;
+        let layout = msi_layout(control);
+        let at = |o: u8| u16::from(offset) + u16::from(o);
+        let off = control & !(MSI_ENABLE | MSI_MULTIPLE_ENABLE);
+        function.write_config_u16(at(2), off);
+        let write32 = |o: u8, v: u32| {
+            function.write_config_u16(at(o), v as u16);
+            function.write_config_u16(at(o) + 2, (v >> 16) as u16);
+        };
+        write32(4, message.address as u32);
+        if let Some(high) = layout.address_high {
+            write32(high, (message.address >> 32) as u32);
+        }
+        function.write_config_u16(at(layout.data), message.data as u16);
+        if let Some(mask) = layout.mask {
+            write32(mask, 0);
+        }
+        // A message is a memory write the function makes: bus mastering on.
+        function.enable_memory_and_dma();
+        function.write_config_u16(at(2), off | MSI_ENABLE);
+        crate::info!(
+            "msi: {} {:04x}:{:04x}: MSI (capability at {offset:#x}, control {control:#06x}) -> vector {:#x} on APIC id {} (address {:#x}, data {:#x})",
+            function.address,
+            function.vendor,
+            function.device,
+            message.vector,
+            message.destination,
+            message.address,
+            message.data
+        );
+        Ok(Self { function: *function, offset, message })
+    }
+
+    /// The capability's offset in configuration space.
+    pub fn offset(&self) -> u8 {
+        self.offset
+    }
+
+    /// Whether the capability reads enabled (its control word's bit 0).
+    pub fn enabled(&self) -> bool {
+        (self.function.config_u32(self.offset) >> 16) as u16 & MSI_ENABLE != 0
+    }
+
+    /// The interrupts taken on its vector.
+    pub fn taken(&self) -> u64 {
+        msi::taken(self.message.vector)
+    }
+}
+
+impl Drop for Msi {
+    fn drop(&mut self) {
+        let at = u16::from(self.offset) + 2;
+        let control = (self.function.config_u32(self.offset) >> 16) as u16;
+        self.function.write_config_u16(at, control & !MSI_ENABLE);
+        msi::release(self.message.vector);
+        crate::info!(
+            "msi: {}: MSI disabled, vector {:#x} given back",
+            self.function.address,
+            self.message.vector
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{entry_offset, inside};
+    use super::{MsiLayout, entry_offset, inside, msi_layout};
+
+    #[test]
+    fn msi_registers_follow_the_control_word() {
+        // 32-bit, no masking: data right after the address.
+        assert_eq!(msi_layout(0), MsiLayout { data: 8, address_high: None, mask: None });
+        // 64-bit (bit 7): the high address at 8, the data at 0xc.
+        assert_eq!(msi_layout(0x80), MsiLayout { data: 0xc, address_high: Some(8), mask: None });
+        // 64-bit with per-vector masking (bit 8): the mask after the data.
+        assert_eq!(
+            msi_layout(0x180),
+            MsiLayout { data: 0xc, address_high: Some(8), mask: Some(0x10) }
+        );
+        assert_eq!(msi_layout(0x100), MsiLayout { data: 8, address_high: None, mask: Some(0xc) });
+    }
 
     #[test]
     fn table_layout() {

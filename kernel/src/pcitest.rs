@@ -23,7 +23,15 @@
 //!   through the domain's tables, then the queue's buffers unmapped from
 //!   the domain (kept) and a request posted again: the device's write
 //!   faults, and the event log's IO_PAGE_FAULT names the device, its
-//!   domain and the buffer's address (`iommu: fault: ...`).
+//!   domain and the buffer's address (`iommu: fault: ...`), read by the
+//!   `iommu` thread on the unit's interrupt (or by polling, where the
+//!   interrupt is not set up). Every virtio-rng on the bus in turn: one
+//!   behind a PCI bridge faults only if its domain is on the id its
+//!   requests carry (the IVRS's alias).
+//! - `iommu_shared`: two virtio-rngs behind one bridge, whose requests
+//!   carry the same alias: the second is given the first's domain; each
+//!   answers a request through it; the first let go (its queue unmapped),
+//!   the second still answers.
 
 use crate::arch::mmio::Mmio;
 use crate::arch::msix::Msix;
@@ -43,9 +51,10 @@ pub fn run(spec: &str) {
             "wc" => report(check, bar64(CacheMode::WriteCombining)),
             "msix" => report(check, msix()),
             "iommu_fault" => report(check, iommu_fault()),
-            other => {
-                crate::warn!("pcitest: unknown check {other:?} (bar64, wc, msix, iommu_fault)")
-            }
+            "iommu_shared" => report(check, iommu_shared()),
+            other => crate::warn!(
+                "pcitest: unknown check {other:?} (bar64, wc, msix, iommu_fault, iommu_shared)"
+            ),
         }
     }
 }
@@ -223,11 +232,132 @@ fn msix() -> Result<(), Failed> {
     result
 }
 
+/// Every virtio-rng on the bus (the first four).
+fn rngs() -> [Option<Function>; 4] {
+    let mut rngs: [Option<Function>; 4] = [None; 4];
+    let mut n = 0;
+    pci::for_each(|f| {
+        if VIRTIO_RNG.contains(&(f.vendor, f.device))
+            && let Some(slot) = rngs.get_mut(n)
+        {
+            *slot = Some(*f);
+            n += 1;
+        }
+    });
+    rngs
+}
+
+/// A virtio-rng set up with one queue of 4 buffers of 64 bytes.
+fn rng(f: &Function, check: &str) -> Result<ModernDevice, Failed> {
+    pci::claim(f.address, "pcitest");
+    let mut dev = match ModernDevice::new(f, 0) {
+        Ok(d) => d,
+        Err(e) => fail!(check, "virtio-rng at {}: {e:?}", f.address),
+    };
+    if let Err(e) = dev.setup_queue(0, 4, 64, true) {
+        fail!(check, "virtio-rng at {}: its queue: {e:?}", f.address);
+    }
+    dev.start();
+    Ok(dev)
+}
+
+/// Posts a request on `dev`'s queue and waits (2 s) for its answer: the
+/// bytes written.
+fn request(dev: &mut ModernDevice) -> Option<usize> {
+    if let Some(q) = dev.queue(0) {
+        q.post(0, 64);
+    }
+    dev.notify(0);
+    let until = time::monotonic_ns() + 2_000_000_000;
+    loop {
+        if let Some(used) = dev.queue(0).and_then(|q| q.pop_used()) {
+            return Some(used.1);
+        }
+        if time::monotonic_ns() > until || dev.failed() {
+            return None;
+        }
+        sched::sleep_ms(1);
+    }
+}
+
+fn iommu_shared() -> Result<(), Failed> {
+    const CHECK: &str = "iommu_shared";
+    let all = rngs();
+    let found = all.iter().flatten().enumerate().find_map(|(i, a)| {
+        let r = crate::iommu::requester(a)?;
+        let b = all.iter().flatten().skip(i + 1).find(|b| crate::iommu::requester(b) == Some(r))?;
+        Some((*a, *b, r))
+    });
+    let Some((fa, fb, requester)) = found else {
+        fail!(CHECK, "no two virtio-rngs whose requests carry the same id (behind one bridge)")
+    };
+    let mut a = rng(&fa, CHECK)?;
+    let mut b = rng(&fb, CHECK)?;
+    let (Some(da), Some(db)) = (a.dma_domain(), b.dma_domain()) else {
+        fail!(CHECK, "{} and {}: not both in a domain", fa.address, fb.address)
+    };
+    if da != db {
+        fail!(
+            CHECK,
+            "{} in domain {}, {} in domain {}: their requests both carry {}",
+            fa.address,
+            da.id(),
+            fb.address,
+            db.id(),
+            crate::iommu::format::Bdf(requester)
+        );
+    }
+    let (faults_before, _) = crate::iommu::faults();
+    for (dev, f) in [(&mut a, fa), (&mut b, fb)] {
+        if !request(dev).is_some_and(|n| n > 0) {
+            fail!(CHECK, "{}: no answer through domain {} in 2 s", f.address, da.id());
+        }
+    }
+    crate::info!(
+        "pcitest: iommu_shared: {} and {} (both {}) answered through domain {}",
+        fa.address,
+        fb.address,
+        crate::iommu::format::Bdf(requester),
+        da.id()
+    );
+    // The first let go (reset, its queue unmapped): the second still
+    // reaches its own.
+    drop(a);
+    if !request(&mut b).is_some_and(|n| n > 0) {
+        fail!(CHECK, "{}: no answer once {} let go of domain {}", fb.address, fa.address, da.id());
+    }
+    let (faults, _) = crate::iommu::faults();
+    if faults != faults_before {
+        fail!(CHECK, "{} fault(s) meanwhile", faults - faults_before);
+    }
+    crate::info!(
+        "pcitest: iommu_shared: {} still answered through domain {} after {} let go",
+        fb.address,
+        da.id(),
+        fa.address
+    );
+    drop(b);
+    Ok(())
+}
+
+/// The fault check on every virtio-rng on the bus (one behind a bridge
+/// reaches the IOMMU with its alias's id: its domain must be on that id
+/// for the fault to come).
 fn iommu_fault() -> Result<(), Failed> {
     const CHECK: &str = "iommu_fault";
-    let Some(f) = find(&VIRTIO_RNG) else {
+    let rngs = rngs();
+    let n = rngs.iter().flatten().count();
+    if n == 0 {
         fail!(CHECK, "no virtio-rng (1af4:1005, 1af4:1044) on the bus")
-    };
+    }
+    for f in rngs.iter().flatten() {
+        iommu_fault_on(*f)?;
+    }
+    Ok(())
+}
+
+fn iommu_fault_on(f: Function) -> Result<(), Failed> {
+    const CHECK: &str = "iommu_fault";
     pci::claim(f.address, "pcitest");
     let mut dev = match ModernDevice::new(&f, 0) {
         Ok(d) => d,
@@ -294,27 +424,44 @@ fn iommu_fault() -> Result<(), Failed> {
     if let Some(q) = dev.queue(0) {
         q.post(0, 64);
     }
+    // With the units' interrupts on, the fault is read by the `iommu`
+    // thread their MSI wakes, never by a poll of this check's.
+    let interrupts_before = crate::iommu::event_interrupts();
     dev.notify(0);
     let until = time::monotonic_ns() + 2_000_000_000;
     let fault = loop {
-        crate::iommu::poll();
+        if interrupts_before.is_none() {
+            crate::iommu::poll();
+        }
         if let (n, Some(last)) = crate::iommu::faults()
             && n > faults_before
         {
             break last;
         }
         if time::monotonic_ns() > until {
-            fail!(CHECK, "no IO_PAGE_FAULT in 2 s after the device was given unmapped buffers");
+            match interrupts_before {
+                Some(n) => fail!(
+                    CHECK,
+                    "no IO_PAGE_FAULT in 2 s after the device was given unmapped buffers (event log on the units' interrupt: {} interrupt(s) since)",
+                    crate::iommu::event_interrupts().unwrap_or(n) - n
+                ),
+                None => fail!(
+                    CHECK,
+                    "no IO_PAGE_FAULT in 2 s after the device was given unmapped buffers (event log polled)"
+                ),
+            }
         }
         sched::sleep_ms(1);
     };
-    let device = crate::iommu::bdf(&f);
+    // Behind a bridge the fault names the id the requests carry.
+    let device = crate::iommu::requester(&f).unwrap_or(crate::iommu::bdf(&f));
     let named =
         fault.device == device && fault.domain == domain.id() && fault.address & !0xfff == buffers;
-    // QEMU's amd-iommu writes IO_PAGE_FAULT entries with the device id,
-    // the domain and the address all zero (WORKFLOW pitfall): such an
-    // entry is the fault, unnamed; any other is a wrong one.
-    let unnamed = fault.device == 0 && fault.domain == 0 && fault.address == 0;
+    // QEMU's amd-iommu writes IO_PAGE_FAULT entries with the domain and
+    // the address zero and of the device id only its device and function
+    // (the bus zero) (WORKFLOW pitfall): such an entry is the fault,
+    // unnamed; any other is a wrong one.
+    let unnamed = fault.device == device & 0xff && fault.domain == 0 && fault.address == 0;
     if !named && !unnamed {
         fail!(
             CHECK,
@@ -326,12 +473,17 @@ fn iommu_fault() -> Result<(), Failed> {
             domain.id()
         );
     }
+    let delivered = match (interrupts_before, crate::iommu::event_interrupts()) {
+        (Some(before), Some(now)) if now > before => "read on the unit's interrupt",
+        (Some(_), _) => fail!(CHECK, "the fault was read with no interrupt from the unit"),
+        _ => "read by polling (no interrupt)",
+    };
     crate::info!(
-        "pcitest: iommu_fault: the device's write to the unmapped buffers at {buffers:#x} faulted: an IO_PAGE_FAULT {} (flags {}; the device {})",
+        "pcitest: iommu_fault: the device's write to the unmapped buffers at {buffers:#x} faulted: an IO_PAGE_FAULT {}, {delivered} (flags {}; the device {})",
         if named {
             "naming the device, its domain and the address"
         } else {
-            "naming no device, domain or address (all zero: QEMU's amd-iommu)"
+            "naming no domain or address and only the device's slot (QEMU's amd-iommu)"
         },
         fault.flags,
         if dev.failed() { "gave up, as it may" } else { "still running" }

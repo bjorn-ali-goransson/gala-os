@@ -519,7 +519,10 @@ pub fn read_mcfg(hhdm_offset: u64, rsdp_virt: u64) -> Option<Ecam> {
 /// per type), its flags, the IOMMU's own PCI function (bus << 8 | device
 /// << 3 | function), the offset of its capability block in that
 /// function's configuration space, its registers' base, its segment, its
-/// info word (MSI number, unit id) and how many device entries follow.
+/// info word (MSI number, unit id), how many device entries follow and
+/// whether they are the ones read for this IOMMU (`used`: the block of
+/// the highest type among those describing the same unit, as the
+/// specification asks of software that reads types 11h and 40h).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AmdIommu {
     pub block_type: u8,
@@ -530,22 +533,112 @@ pub struct AmdIommu {
     pub segment: u16,
     pub info: u16,
     pub device_entries: u16,
+    pub used: bool,
 }
 
-/// The IVRS blocks kept (`Ivrs::iommus`).
-pub const MAX_IVHD: usize = 4;
+/// The IVRS blocks kept (`Ivrs::iommus`): a unit is described by up to
+/// three (types 0x10, 0x11, 0x40), and a Threadripper has four units.
+pub const MAX_IVHD: usize = 16;
+/// The device entries kept (`Ivrs::devices`), of the blocks read.
+pub const MAX_IVHD_DEVICES: usize = 96;
+/// The memory definition blocks kept (`Ivrs::memory`).
+pub const MAX_IVMD: usize = 16;
 
-/// What the IVRS table says: its IVinfo word (bits 15:8 the physical,
-/// 22:16 the virtual address size the IOMMUs translate), the hardware
-/// definition blocks (the first `MAX_IVHD`; `ivhd_blocks` counts all)
-/// and how many memory definition blocks (IVMD: ranges a device must
-/// reach unremapped) follow.
+/// What an IVHD device entry is (the specification's Tables 95, 97, 100).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceEntryKind {
+    /// Type 1: every device id the IOMMU controls.
+    All,
+    /// Type 2: one device.
+    #[default]
+    Select,
+    /// Types 3 and 4: a range, inclusive.
+    Range,
+    /// Type 0x42: one device whose requests carry another id.
+    AliasSelect,
+    /// Types 0x43 and 4: a range whose requests all carry another id.
+    AliasRange,
+    /// Type 0x46: one device, with extended settings.
+    ExtendedSelect,
+    /// Types 0x47 and 4: a range, with extended settings.
+    ExtendedRange,
+    /// Type 0x48: an I/O APIC (variety 1) or HPET (2) by its handle, the
+    /// id its messages carry.
+    Special { variety: u8, handle: u8 },
+    /// Type 0xf0: a device named by its ACPI HID, the id it uses.
+    Acpi,
+}
+
+/// One IVHD device entry of a block that is read (`AmdIommu::used`):
+/// which device ids (`first` to `last`, inclusive) the IOMMU of block
+/// `block` (an index into `Ivrs::iommus`) serves, the id their requests
+/// carry if not their own (`alias`), the DTE setting byte (Table 96:
+/// INIT, ExtInt, NMI, SysMgt, LINT0, LINT1 passed) and the extended one
+/// (Table 98: bit 31 ATS disabled).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IvhdDevice {
+    pub block: u8,
+    pub kind: DeviceEntryKind,
+    pub first: u16,
+    pub last: u16,
+    pub alias: Option<u16>,
+    pub setting: u8,
+    pub extended: u32,
+}
+
+/// An IVMD block (Tables 101-103): the device ids it applies to (type
+/// 0x20 all of them, 0x21 one, 0x22 a range), its flags (bit 0 Unity,
+/// 1 IR, 2 IW, 3 ExclusionRange) and the physical range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ivmd {
+    pub block_type: u8,
+    pub flags: u8,
+    pub first: u16,
+    pub last: u16,
+    pub start: u64,
+    pub length: u64,
+}
+
+impl Ivmd {
+    pub const UNITY: u8 = 1 << 0;
+    pub const READ: u8 = 1 << 1;
+    pub const WRITE: u8 = 1 << 2;
+    pub const EXCLUSION: u8 = 1 << 3;
+}
+
+/// What the IVRS table says: its IVinfo word (bits 14:8 the physical,
+/// 21:15 the virtual address size the IOMMUs translate), the hardware
+/// definition blocks (the first `MAX_IVHD`; `ivhd_blocks` counts all),
+/// the device entries of the blocks read and the memory definition
+/// blocks (IVMD: ranges a device must reach unremapped), each the first
+/// so many with a count of those that did not fit, and the device
+/// entries that made no sense (a range's end without its start, an
+/// unknown type, which ends its block's walk).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ivrs {
     pub info: u32,
     pub iommus: [Option<AmdIommu>; MAX_IVHD],
     pub ivhd_blocks: u16,
     pub ivmd_blocks: u16,
+    pub devices: [Option<IvhdDevice>; MAX_IVHD_DEVICES],
+    pub devices_dropped: u16,
+    pub memory: [Option<Ivmd>; MAX_IVMD],
+    pub malformed: u16,
+}
+
+impl Default for Ivrs {
+    fn default() -> Self {
+        Self {
+            info: 0,
+            iommus: [None; MAX_IVHD],
+            ivhd_blocks: 0,
+            ivmd_blocks: 0,
+            devices: [None; MAX_IVHD_DEVICES],
+            devices_dropped: 0,
+            memory: [None; MAX_IVMD],
+            malformed: 0,
+        }
+    }
 }
 
 impl Ivrs {
@@ -556,7 +649,14 @@ impl Ivrs {
 
     /// The virtual (I/O) address bits.
     pub fn virtual_bits(&self) -> u8 {
-        (self.info >> 16) as u8 & 0x7f
+        (self.info >> 15) as u8 & 0x7f
+    }
+
+    fn push_device(&mut self, d: IvhdDevice) {
+        match self.devices.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => *slot = Some(d),
+            None => self.devices_dropped += 1,
+        }
     }
 }
 
@@ -573,54 +673,214 @@ fn ivhd_entry_len(e: &[u8]) -> Option<usize> {
     }
 }
 
-/// The IVRS table: after the header, IVinfo (u32) and 8 reserved bytes,
-/// blocks of type (u8), flags (u8) and length (u16): IVHD types 0x10
-/// (device entries from 24), 0x11 and 0x40 (from 40); IVMD types 0x20 to
-/// 0x22.
-pub fn parse_ivrs(t: &[u8]) -> Option<Ivrs> {
-    if t.get(..4) != Some(b"IVRS") || !checksum_ok(t) {
-        return None;
-    }
-    let mut ivrs = Ivrs { info: u32_at(t, SDT_HEADER_LEN)?, ..Ivrs::default() };
+/// Where a block of type `kind`'s device entries start.
+fn ivhd_entries_at(kind: u8) -> usize {
+    if kind == 0x10 { 24 } else { 40 }
+}
+
+/// Each block of the IVRS `t` (checked): (type, flags, the block's bytes).
+fn ivrs_blocks(t: &[u8], mut f: impl FnMut(u8, u8, &[u8])) -> Option<()> {
     let mut at = SDT_HEADER_LEN + 12;
     while let Some(head) = t.get(at..at + 4) {
         let len = usize::from(u16::from_le_bytes([head[2], head[3]]));
         let block = t.get(at..at + len).filter(|_| len >= 4)?;
-        match head[0] {
-            kind @ (0x10 | 0x11 | 0x40) => {
-                let entries_at = if kind == 0x10 { 24 } else { 40 };
-                let mut iommu = AmdIommu {
+        f(head[0], head[1], block);
+        at += len;
+    }
+    Some(())
+}
+
+/// The device entries of IVHD `block` (of type `kind`), read into `ivrs`
+/// as block number `index`. A range's start (types 3, 0x43, 0x47) waits
+/// for the type 4 entry that ends it.
+fn read_ivhd_devices(ivrs: &mut Ivrs, index: u8, kind: u8, block: &[u8]) {
+    let mut at = ivhd_entries_at(kind);
+    let mut open: Option<IvhdDevice> = None;
+    while let Some(n) = block.get(at..).and_then(ivhd_entry_len) {
+        let Some(e) = block.get(at..at + n) else {
+            ivrs.malformed += 1;
+            break;
+        };
+        let id = u16::from_le_bytes([e[1], e[2]]);
+        let setting = e[3];
+        let id_at = |o: usize| e.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        let one = |kind, alias, extended| IvhdDevice {
+            block: index,
+            kind,
+            first: id,
+            last: id,
+            alias,
+            setting,
+            extended,
+        };
+        let extended = e.get(4..8).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let entry = match e[0] {
+            0 => None,
+            1 => Some(IvhdDevice { first: 0, last: 0xffff, ..one(DeviceEntryKind::All, None, 0) }),
+            2 => Some(one(DeviceEntryKind::Select, None, 0)),
+            3 | 0x43 | 0x47 => {
+                if open.is_some() {
+                    ivrs.malformed += 1;
+                }
+                open = Some(match e[0] {
+                    3 => one(DeviceEntryKind::Range, None, 0),
+                    0x43 => one(DeviceEntryKind::AliasRange, id_at(5), 0),
+                    _ => one(DeviceEntryKind::ExtendedRange, None, extended),
+                });
+                None
+            }
+            4 => match open.take() {
+                Some(start) if id >= start.first => Some(IvhdDevice { last: id, ..start }),
+                _ => {
+                    ivrs.malformed += 1;
+                    None
+                }
+            },
+            0x42 => Some(one(DeviceEntryKind::AliasSelect, id_at(5), 0)),
+            0x46 => Some(one(DeviceEntryKind::ExtendedSelect, None, extended)),
+            0x48 => id_at(5).map(|source| IvhdDevice {
+                first: source,
+                last: source,
+                ..one(DeviceEntryKind::Special { variety: e[7], handle: e[4] }, None, 0)
+            }),
+            0xf0 => Some(one(DeviceEntryKind::Acpi, None, 0)),
+            _ => {
+                ivrs.malformed += 1;
+                None
+            }
+        };
+        if let Some(d) = entry {
+            ivrs.push_device(d);
+        }
+        at += n;
+    }
+    // A range never ended; entries the walk could not step over.
+    ivrs.malformed += u16::from(open.is_some()) + u16::from(at < block.len());
+}
+
+/// The IVRS table: after the header, IVinfo (u32) and 8 reserved bytes,
+/// blocks of type (u8), flags (u8) and length (u16): IVHD types 0x10
+/// (device entries from 24), 0x11 and 0x40 (from 40); IVMD types 0x20 to
+/// 0x22 (32 bytes: device id at 4, the range's last at 6, the start at
+/// 16, the length at 24). The device entries read are those of the block
+/// of the highest type for each unit (told apart by its registers'
+/// base).
+pub fn parse_ivrs(t: &[u8]) -> Option<Ivrs> {
+    let mut ivrs = Ivrs::default();
+    parse_ivrs_into(t, &mut ivrs)?;
+    Some(ivrs)
+}
+
+/// `parse_ivrs` into `ivrs` (a few KiB: the kernel's is on the heap, not
+/// the boot stack).
+pub fn parse_ivrs_into(t: &[u8], ivrs: &mut Ivrs) -> Option<()> {
+    if !is_ivrs(t) {
+        return None;
+    }
+    *ivrs = Ivrs { info: u32_at(t, SDT_HEADER_LEN)?, ..Ivrs::default() };
+    let mut failed = false;
+    ivrs_blocks(t, |kind, flags, block| match kind {
+        0x10 | 0x11 | 0x40 => {
+            let head = (|| {
+                Some(AmdIommu {
                     block_type: kind,
-                    flags: head[1],
+                    flags,
                     device_id: u16::from_le_bytes([*block.get(4)?, *block.get(5)?]),
                     capability_offset: u16::from_le_bytes([*block.get(6)?, *block.get(7)?]),
                     base: u64_at(block, 8)?,
                     segment: u16::from_le_bytes([*block.get(16)?, *block.get(17)?]),
                     info: u16::from_le_bytes([*block.get(18)?, *block.get(19)?]),
                     device_entries: 0,
-                };
-                let mut e = entries_at;
-                while let Some(n) = block.get(e..).and_then(ivhd_entry_len) {
-                    iommu.device_entries += 1;
-                    e += n;
-                }
-                if let Some(slot) = ivrs.iommus.get_mut(usize::from(ivrs.ivhd_blocks)) {
-                    *slot = Some(iommu);
-                }
-                ivrs.ivhd_blocks += 1;
+                    used: false,
+                })
+            })();
+            let Some(mut iommu) = head else {
+                failed = true;
+                return;
+            };
+            let mut e = ivhd_entries_at(kind);
+            while let Some(n) = block.get(e..).and_then(ivhd_entry_len) {
+                iommu.device_entries += 1;
+                e += n;
             }
-            0x20..=0x22 => ivrs.ivmd_blocks += 1,
-            _ => {}
+            if let Some(slot) = ivrs.iommus.get_mut(usize::from(ivrs.ivhd_blocks)) {
+                *slot = Some(iommu);
+            }
+            ivrs.ivhd_blocks += 1;
         }
-        at += len;
+        0x20..=0x22 => {
+            let range = (|| {
+                let id = u16::from_le_bytes([*block.get(4)?, *block.get(5)?]);
+                let aux = u16::from_le_bytes([*block.get(6)?, *block.get(7)?]);
+                let (first, last) = match kind {
+                    0x20 => (0, 0xffff),
+                    0x21 => (id, id),
+                    _ => (id, aux),
+                };
+                Some(Ivmd {
+                    block_type: kind,
+                    flags,
+                    first,
+                    last,
+                    start: u64_at(block, 16)?,
+                    length: u64_at(block, 24)?,
+                })
+            })();
+            match range {
+                Some(m) if m.first <= m.last => {
+                    if let Some(slot) = ivrs.memory.get_mut(usize::from(ivrs.ivmd_blocks)) {
+                        *slot = Some(m);
+                    }
+                }
+                _ => ivrs.malformed += 1,
+            }
+            ivrs.ivmd_blocks += 1;
+        }
+        _ => {}
+    })?;
+    if failed {
+        return None;
     }
-    Some(ivrs)
+    // Each unit's block of the highest type is the one read.
+    for i in 0..MAX_IVHD {
+        let Some(me) = ivrs.iommus[i] else { continue };
+        let best = ivrs
+            .iommus
+            .iter()
+            .flatten()
+            .all(|o| o.base != me.base || o.block_type <= me.block_type);
+        let first_of_type = ivrs.iommus[..i]
+            .iter()
+            .flatten()
+            .all(|o| o.base != me.base || o.block_type != me.block_type);
+        if let Some(Some(slot)) = ivrs.iommus.get_mut(i) {
+            slot.used = best && first_of_type;
+        }
+    }
+    let mut index = 0u8;
+    ivrs_blocks(t, |kind, _, block| {
+        if matches!(kind, 0x10 | 0x11 | 0x40) {
+            if ivrs.iommus.get(usize::from(index)).copied().flatten().is_some_and(|u| u.used) {
+                read_ivhd_devices(ivrs, index, kind, block);
+            }
+            index = index.saturating_add(1);
+        }
+    })?;
+    Some(())
 }
 
-/// The IVRS (AMD-Vi), from the RSDP at virtual `rsdp` (HHDM); none
-/// without the table: no AMD IOMMU the firmware tells of.
-pub fn read_ivrs(hhdm_offset: u64, rsdp_virt: u64) -> Option<Ivrs> {
-    read_table(hhdm_offset, rsdp_virt, b"IVRS").ok().flatten().and_then(parse_ivrs)
+/// Whether `t` is an IVRS table whose checksum holds.
+fn is_ivrs(t: &[u8]) -> bool {
+    t.get(..4) == Some(b"IVRS") && checksum_ok(t)
+}
+
+/// The IVRS (AMD-Vi) table's bytes, from the RSDP at virtual `rsdp`
+/// (HHDM: ACPI memory nothing writes), parsed later (`parse_ivrs_into`:
+/// what it says is a few KiB, more than the boot information should
+/// carry on the bootloader's stack); none without the table (no AMD
+/// IOMMU the firmware tells of) or with one whose checksum fails.
+pub fn read_ivrs(hhdm_offset: u64, rsdp_virt: u64) -> Option<&'static [u8]> {
+    read_table(hhdm_offset, rsdp_virt, b"IVRS").ok().flatten().filter(|t| is_ivrs(t))
 }
 
 /// The header (its first SDT_HEADER_LEN bytes) of every table the root
@@ -894,7 +1154,7 @@ mod tests {
         // alias select, 8), a type 0x11 one with an ACPI device entry
         // (22 bytes and a 3-byte UID), an IVMD.
         let mut body = Vec::new();
-        body.extend_from_slice(&(48u32 << 8 | 64 << 16).to_le_bytes());
+        body.extend_from_slice(&(48u32 << 8 | 64 << 15).to_le_bytes());
         body.extend_from_slice(&[0; 8]);
         let mut ivhd = vec![0x10, 0xb0, 0, 0];
         ivhd.extend_from_slice(&0x0010u16.to_le_bytes()); // 00:02.0
@@ -938,11 +1198,31 @@ mod tests {
                 segment: 0,
                 info: 0x1300,
                 device_entries: 2,
+                used: false,
             }
         );
+        // The same unit's type 0x11 block is the one read: its ACPI
+        // device entry alone.
         let second = ivrs.iommus[1].unwrap();
-        assert_eq!((second.block_type, second.device_entries), (0x11, 1));
+        assert_eq!((second.block_type, second.device_entries, second.used), (0x11, 1, true));
         assert_eq!(ivrs.iommus[2], None);
+        assert_eq!(
+            ivrs.devices[0],
+            Some(IvhdDevice {
+                block: 1,
+                kind: DeviceEntryKind::Acpi,
+                first: 0,
+                last: 0,
+                alias: None,
+                setting: 0,
+                extended: 0
+            })
+        );
+        assert_eq!((ivrs.devices[1], ivrs.malformed), (None, 0));
+        assert_eq!(
+            ivrs.memory[0],
+            Some(Ivmd { block_type: 0x21, flags: 0, first: 0, last: 0, start: 0, length: 0 })
+        );
         // A block longer than the table, a bad checksum: no table.
         let mut cut = table(b"IVRS", &body);
         let len = cut.len();
@@ -952,6 +1232,134 @@ mod tests {
         let mut bad = table(b"IVRS", &body);
         bad[9] ^= 1;
         assert_eq!(parse_ivrs(&bad), None);
+    }
+
+    /// An IVRS of two units, each with a type 0x10 and a type 0x40
+    /// block whose entries differ: the 0x40 ones are read.
+    fn ivhd(kind: u8, base: u64, entries: &[&[u8]]) -> Vec<u8> {
+        let mut b = vec![kind, 0, 0, 0];
+        b.extend_from_slice(&0x0010u16.to_le_bytes());
+        b.extend_from_slice(&0x40u16.to_le_bytes());
+        b.extend_from_slice(&base.to_le_bytes());
+        b.extend_from_slice(&[0; 4]); // segment, info
+        b.extend_from_slice(&[0; 4]); // feature reporting / attributes
+        if kind != 0x10 {
+            b.extend_from_slice(&[0; 16]); // EFR image, reserved
+        }
+        for e in entries {
+            b.extend_from_slice(e);
+        }
+        let n = b.len() as u16;
+        b[2..4].copy_from_slice(&n.to_le_bytes());
+        b
+    }
+
+    fn ivmd(kind: u8, flags: u8, id: u16, aux: u16, start: u64, len: u64) -> Vec<u8> {
+        let mut b = vec![kind, flags, 32, 0];
+        b.extend_from_slice(&id.to_le_bytes());
+        b.extend_from_slice(&aux.to_le_bytes());
+        b.extend_from_slice(&[0; 8]);
+        b.extend_from_slice(&start.to_le_bytes());
+        b.extend_from_slice(&len.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn ivrs_device_entries() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(40u32 << 8 | 48 << 15).to_le_bytes());
+        body.extend_from_slice(&[0; 8]);
+        // Unit A: the 0x10 block says "all", the 0x40 one is precise.
+        body.extend_from_slice(&ivhd(0x10, 0xfeb0_0000, &[&[1, 0, 0, 0]]));
+        body.extend_from_slice(&ivhd(
+            0x40,
+            0xfeb0_0000,
+            &[
+                &[2, 0x10, 0x00, 0x00],                   // select 00:02.0
+                &[3, 0x00, 0x01, 0xd7],                   // 01:00.0 ..
+                &[4, 0xff, 0x01, 0x00],                   //   .. 01:1f.7
+                &[0x42, 0x08, 0x03, 0, 0, 0x00, 0x02, 0], // 03:01.0 as 02:00.0
+                &[0x43, 0x00, 0x04, 0, 0, 0x00, 0x02, 0], // 04:00.0 ..
+                &[4, 0xff, 0x04, 0],                      //   .. 04:1f.7, as 02:00.0
+                &[0x46, 0x00, 0x05, 0, 0, 0, 0, 0x80],    // 05:00.0, ATS disabled
+                &[0x48, 0, 0, 0xd7, 0x21, 0xa0, 0x00, 1], // I/O APIC 0x21 as 00:14.0
+            ],
+        ));
+        body.extend_from_slice(&ivmd(0x21, 0x07, 0x0100, 0, 0x7f00_0000, 0x2000));
+        // Unit B: only a 0x10 block: read.
+        body.extend_from_slice(&ivhd(0x10, 0xfec0_0000, &[&[3, 0, 0x40, 0], &[4, 0xff, 0x7f, 0]]));
+        body.extend_from_slice(&ivmd(0x22, 0x06, 0x4000, 0x40ff, 0x8000_0000, 0x1001));
+        body.extend_from_slice(&ivmd(0x20, 0x08, 0, 0, 0x9000_0000, 0x1000));
+        let ivrs = parse_ivrs(&table(b"IVRS", &body)).unwrap();
+        assert_eq!((ivrs.physical_bits(), ivrs.virtual_bits()), (40, 48));
+        let used: Vec<_> = ivrs.iommus.iter().flatten().map(|u| (u.block_type, u.used)).collect();
+        assert_eq!(used, [(0x10, false), (0x40, true), (0x10, true)]);
+        let d: Vec<_> = ivrs.devices.iter().flatten().copied().collect();
+        let e = |block, kind, first, last, alias, setting, extended| IvhdDevice {
+            block,
+            kind,
+            first,
+            last,
+            alias,
+            setting,
+            extended,
+        };
+        use DeviceEntryKind::*;
+        assert_eq!(
+            d,
+            [
+                e(1, Select, 0x0010, 0x0010, None, 0, 0),
+                e(1, Range, 0x0100, 0x01ff, None, 0xd7, 0),
+                e(1, AliasSelect, 0x0308, 0x0308, Some(0x0200), 0, 0),
+                e(1, AliasRange, 0x0400, 0x04ff, Some(0x0200), 0, 0),
+                e(1, ExtendedSelect, 0x0500, 0x0500, None, 0, 0x8000_0000),
+                e(1, Special { variety: 1, handle: 0x21 }, 0x00a0, 0x00a0, None, 0xd7, 0),
+                e(2, Range, 0x4000, 0x7fff, None, 0, 0),
+            ]
+        );
+        assert_eq!((ivrs.devices_dropped, ivrs.malformed), (0, 0));
+        let m: Vec<_> = ivrs.memory.iter().flatten().copied().collect();
+        assert_eq!(
+            m,
+            [
+                Ivmd {
+                    block_type: 0x21,
+                    flags: 7,
+                    first: 0x100,
+                    last: 0x100,
+                    start: 0x7f00_0000,
+                    length: 0x2000
+                },
+                Ivmd {
+                    block_type: 0x22,
+                    flags: 6,
+                    first: 0x4000,
+                    last: 0x40ff,
+                    start: 0x8000_0000,
+                    length: 0x1001
+                },
+                Ivmd {
+                    block_type: 0x20,
+                    flags: 8,
+                    first: 0,
+                    last: 0xffff,
+                    start: 0x9000_0000,
+                    length: 0x1000
+                },
+            ]
+        );
+        // An end of range with no start, a start never ended, an
+        // unknown type: counted, the rest still read.
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0; 12]);
+        body.extend_from_slice(&ivhd(
+            0x11,
+            0xfeb0_0000,
+            &[&[4, 0, 1, 0], &[2, 8, 0, 0], &[3, 0, 2, 0], &[0x81, 0, 0, 0]],
+        ));
+        let ivrs = parse_ivrs(&table(b"IVRS", &body)).unwrap();
+        assert_eq!(ivrs.devices[0].map(|d| (d.kind, d.first)), Some((Select, 8)));
+        assert_eq!((ivrs.devices[1], ivrs.malformed), (None, 3));
     }
 
     #[test]

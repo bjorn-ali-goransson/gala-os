@@ -17,22 +17,35 @@
 //!   ones (an identity mapping): the domain decides which pages the
 //!   device reaches, not where they appear to it, so drivers program
 //!   the same addresses with or without an IOMMU.
+//! - Which unit serves a device and the id its requests carry come from
+//!   the IVRS's device entries (`ivrs`): a device behind a conventional
+//!   PCI bridge reaches the IOMMU with its alias's id, so its domain is
+//!   set on that id (and on its own), and devices sharing an alias share
+//!   a domain. A device no unit's entries name is left in passthrough.
+//!   The IVMD ranges that apply to a device are mapped one to one into
+//!   its domain when it is given one.
 //! - Events (IO_PAGE_FAULT and the rest) are read from each unit's log by
-//!   the `iommu` thread every `POLL_MS`, and by `poll` (a test waiting
-//!   for one, the state dump), and logged (`iommu: fault: ...`).
+//!   the `iommu` thread, woken by the unit's MSI (its PCI function's MSI
+//!   capability, EventIntEn), or every `POLL_MS` where a unit's interrupt
+//!   could not be set up; and by `poll` (a test waiting for one, the
+//!   state dump); and logged (`iommu: fault: ...`).
 //! - Interrupts are not remapped (each entry's IV is clear): a device's
 //!   MSIs pass as they are, as without an IOMMU.
 
 pub mod amd;
 pub mod format;
+pub mod ivrs;
 
 use crate::arch::dma::DmaRegion;
+use crate::arch::msix::Msi;
 use crate::arch::pci::Function;
 use crate::boot::acpi::Ivrs;
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use format::{Bdf, Command, Dte, Event, FaultFlags, TableMemory};
 
 /// The passthrough domain every device starts in.
@@ -41,8 +54,12 @@ const PASSTHROUGH_DOMAIN: u16 = 1;
 const FIRST_DOMAIN: u16 = 2;
 /// Translated domains at most (one per attached device).
 const MAX_DOMAINS: usize = 64;
-/// How often the `iommu` thread reads the event logs.
+/// How often the `iommu` thread reads the event logs when a unit's
+/// interrupt could not be set up.
 const POLL_MS: u64 = 100;
+/// Devices sharing one domain at most (those behind one bridge, whose
+/// requests carry the same alias).
+const MAX_MEMBERS: usize = 8;
 /// The events one `poll` logs; more wait for the next.
 const POLL_BATCH: usize = 32;
 
@@ -93,13 +110,22 @@ pub struct Fault {
 
 struct Domain {
     generation: u32,
-    device: u16,
-    /// The driver that attached it (`pci::claimed`), for the log.
+    /// The id its devices' requests carry (the device table entry that
+    /// names it; an alias's for devices behind a conventional bridge).
+    requester: u16,
+    /// The devices attached to it (their own ids).
+    members: [Option<u16>; MAX_MEMBERS],
+    /// The last device to leave it while its driver's memory was still
+    /// mapped: it stays in the domain until that is unmapped.
+    leaving: Option<u16>,
+    /// The driver that attached it first (`pci::claimed`), for the log.
     owner: &'static str,
     root: DmaRegion,
     tables: Vec<DmaRegion>,
-    /// Pages mapped now.
+    /// Pages its drivers mapped now.
     pages: u64,
+    /// Pages of IVMD ranges mapped one to one into it.
+    unity_pages: u64,
     /// Pages mapped and unmapped over its life.
     mapped_total: u64,
     unmapped_total: u64,
@@ -109,6 +135,11 @@ struct State {
     units: Vec<amd::Unit>,
     device_table: DmaRegion,
     mode: Mode,
+    /// What the firmware said: which unit serves which device, aliases,
+    /// IVMD ranges.
+    ivrs: Box<Ivrs>,
+    /// The units' MSIs routed (one per unit whose interrupt is set up).
+    msis: Vec<Msi>,
     /// Why no device is translated although `mode` asks (an IVRS gala
     /// does not read whole), if so.
     refuse: Option<&'static str>,
@@ -216,24 +247,38 @@ fn units_of(ivrs: &Ivrs) -> [Option<u64>; crate::boot::acpi::MAX_IVHD] {
 }
 
 /// Logs what the IVRS says and brings its IOMMUs up as `mode` asks
-/// (`iommu=`): every device in passthrough, translation on.
-pub fn init(ivrs: Option<Ivrs>, mode: Mode) {
-    let Some(ivrs) = ivrs else {
+/// (`iommu=`): every device in passthrough, translation on, each unit's
+/// event log on its interrupt (or polled).
+pub fn init(table: Option<&'static [u8]>, mode: Mode) {
+    let Some(table) = table else {
         crate::info!("iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of");
         return;
     };
+    let Ok(mut ivrs) = crate::mm::heap::try_box(Ivrs::default()) else {
+        crate::warn!("iommu: no memory to read the IVRS into: devices' DMA is not remapped");
+        return;
+    };
+    if crate::boot::acpi::parse_ivrs_into(table, &mut ivrs).is_none() {
+        crate::warn!(
+            "iommu: the IVRS ({} bytes) does not parse (a block past its end): devices' DMA is not remapped",
+            table.len()
+        );
+        return;
+    }
     for iommu in ivrs.iommus.iter().flatten() {
         crate::info!(
-            "iommu: AMD-Vi at {:#x} (IVRS block type {:#x}, flags {:#x}): PCI function {} of segment {}, its capability at {:#x}, {} device entries",
+            "iommu: AMD-Vi at {:#x} (IVRS block type {:#x}, flags {:#x}): PCI function {} of segment {}, its capability at {:#x}, {} device entries{}",
             iommu.base,
             iommu.block_type,
             iommu.flags,
             Bdf(iommu.device_id),
             iommu.segment,
             iommu.capability_offset,
-            iommu.device_entries
+            iommu.device_entries,
+            if iommu.used { " (read)" } else { " (another block of the unit's is read)" }
         );
     }
+    log_devices(&ivrs);
     crate::info!(
         "iommu: IVRS: {} IOMMU block(s), {} memory block(s), {}-bit physical addresses, {}",
         ivrs.ivhd_blocks,
@@ -241,13 +286,36 @@ pub fn init(ivrs: Option<Ivrs>, mode: Mode) {
         ivrs.physical_bits(),
         VirtualBits(ivrs.virtual_bits())
     );
+    if usize::from(ivrs.ivhd_blocks) > ivrs.iommus.len() {
+        crate::warn!(
+            "iommu: IVRS: {} IOMMU blocks, the first {} kept: the units of the others stay off",
+            ivrs.ivhd_blocks,
+            ivrs.iommus.len()
+        );
+    }
+    if ivrs.devices_dropped > 0 || ivrs.malformed > 0 {
+        crate::warn!(
+            "iommu: IVRS: {} device entries not kept (room for {}), {} that make no sense: the devices they name are left in passthrough",
+            ivrs.devices_dropped,
+            ivrs.devices.len(),
+            ivrs.malformed
+        );
+    }
+    if usize::from(ivrs.ivmd_blocks) > ivrs.memory.len() {
+        crate::warn!(
+            "iommu: IVRS: {} memory blocks, the first {} kept: no device is given a domain",
+            ivrs.ivmd_blocks,
+            ivrs.memory.len()
+        );
+    }
     if mode == Mode::Off {
         crate::info!("iommu: not enabled (iommu=off): devices' DMA is not remapped");
         return;
     }
-    match bring_up(&ivrs, mode) {
-        Ok(units) => {
-            let (sep, why) = match (mode, refusal(&ivrs)) {
+    let refused = refusal(&ivrs);
+    match bring_up(ivrs, mode) {
+        Ok((units, polled)) => {
+            let (sep, why) = match (mode, refused) {
                 (Mode::Passthrough, _) => ("; none will: ", "iommu=pt"),
                 (_, Some(why)) => ("; none will: ", why),
                 _ => ("", ""),
@@ -255,7 +323,7 @@ pub fn init(ivrs: Option<Ivrs>, mode: Mode) {
             crate::info!(
                 "iommu: translation on ({units} unit(s)): every device in passthrough (domain {PASSTHROUGH_DOMAIN}) until its driver gives it a domain{sep}{why}"
             );
-            if let Err(e) = crate::sched::spawn("iommu", poll_thread, 0) {
+            if let Err(e) = crate::sched::spawn("iommu", event_thread, usize::from(polled)) {
                 crate::warn!(
                     "iommu: no event thread ({e:?}): faults are read only when something polls"
                 );
@@ -267,12 +335,72 @@ pub fn init(ivrs: Option<Ivrs>, mode: Mode) {
     }
 }
 
-/// Why no device may be translated on this machine, if so: ranges the
-/// IVRS says devices must reach unremapped (IVMD blocks), which gala does
-/// not read, would be cut off in a domain of their device's.
+/// A line per device entry of the blocks read: which unit serves which
+/// device ids, and the aliases.
+fn log_devices(ivrs: &Ivrs) {
+    for d in ivrs.devices.iter().flatten() {
+        let unit = ivrs.iommus.get(usize::from(d.block)).copied().flatten().map_or(0, |u| u.base);
+        let ids = Ids(d.first, d.last);
+        let kind = ivrs::Kind(d.kind);
+        match d.alias {
+            Some(alias) => crate::info!(
+                "iommu: {unit:#x} serves {ids} ({kind}): their requests carry {}'s id (behind a bridge)",
+                Bdf(alias)
+            ),
+            None => crate::info!(
+                "iommu: {unit:#x} serves {ids} ({kind}; DTE setting {:#04x}{})",
+                d.setting,
+                if d.extended >> 31 != 0 { ", ATS disabled" } else { "" }
+            ),
+        }
+    }
+    for m in ivrs.memory.iter().flatten() {
+        crate::info!(
+            "iommu: IVMD (type {:#x}, flags {:#x}: {}) for {}: {:#x}, {:#x} bytes",
+            m.block_type,
+            m.flags,
+            Rule(ivrs::rule(m)),
+            Ids(m.first, m.last),
+            m.start,
+            m.length
+        );
+    }
+}
+
+/// Device ids `first` to `last` for the log.
+struct Ids(u16, u16);
+
+impl fmt::Display for Ids {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.0, self.1) {
+            (0, 0xffff) => f.write_str("every device"),
+            (a, b) if a == b => write!(f, "{}", Bdf(a)),
+            (a, b) => write!(f, "{}-{}", Bdf(a), Bdf(b)),
+        }
+    }
+}
+
+struct Rule(ivrs::MemoryRule);
+
+impl fmt::Display for Rule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ivrs::MemoryRule::Identity { write: true } => {
+                f.write_str("mapped one to one, read and write")
+            }
+            ivrs::MemoryRule::Identity { write: false } => f.write_str("mapped one to one, read"),
+            ivrs::MemoryRule::Never => f.write_str("never mapped"),
+            ivrs::MemoryRule::Invalid => f.write_str("Unity without IR or IW: ignored"),
+        }
+    }
+}
+
+/// Why no device may be translated on this machine, if so: more IVMD
+/// blocks than gala keeps (one of those it did not keep may be a range a
+/// device must reach).
 fn refusal(ivrs: &Ivrs) -> Option<&'static str> {
-    (ivrs.ivmd_blocks > 0)
-        .then_some("the IVRS has memory definition blocks (IVMD), whose ranges gala does not map")
+    (usize::from(ivrs.ivmd_blocks) > ivrs.memory.len())
+        .then_some("the IVRS has more memory definition blocks (IVMD) than gala keeps")
 }
 
 /// Why bring-up stopped.
@@ -292,7 +420,9 @@ impl fmt::Display for BringUpError {
     }
 }
 
-fn bring_up(ivrs: &Ivrs, mode: Mode) -> Result<usize, BringUpError> {
+/// Brings every unit up; how many, and whether a unit's event log is
+/// polled (its interrupt could not be set up).
+fn bring_up(ivrs: Box<Ivrs>, mode: Mode) -> Result<(usize, bool), BringUpError> {
     let mut device_table =
         DmaRegion::new(format::DEVICE_TABLE_BYTES).ok_or(BringUpError::NoMemory)?;
     let pt = Dte::Passthrough { domain: PASSTHROUGH_DOMAIN }.encode();
@@ -302,7 +432,7 @@ fn bring_up(ivrs: &Ivrs, mode: Mode) -> Result<usize, BringUpError> {
         }
     }
     let mut units = Vec::new();
-    for base in units_of(ivrs).into_iter().flatten() {
+    for base in units_of(&ivrs).into_iter().flatten() {
         let unit = amd::Unit::new(base).map_err(|e| BringUpError::Unit(base, e))?;
         units.try_push(unit).map_err(|_| BringUpError::NoMemory)?;
     }
@@ -348,11 +478,39 @@ fn bring_up(ivrs: &Ivrs, mode: Mode) -> Result<usize, BringUpError> {
         return Err(e);
     }
     let count = kept.len();
+    let mut msis = Vec::new();
+    let mut polled = false;
+    msis.try_reserve_exact(kept.len()).map_err(|_| BringUpError::NoMemory)?;
+    for unit in kept.iter_mut() {
+        match route_interrupt(&ivrs, unit) {
+            Ok(msi) => {
+                unit.set_event_interrupt(true);
+                crate::info!(
+                    "iommu: {:#x}: event log on its interrupt: MSI vector {:#x} on APIC id {} (PCI function {}, MSI capability at {:#x})",
+                    unit.base,
+                    msi.message.vector,
+                    msi.message.destination,
+                    msi_function(&ivrs, unit.base).map_or(Bdf(0), Bdf),
+                    msi.offset()
+                );
+                let _ = msis.try_push(msi);
+            }
+            Err(why) => {
+                polled = true;
+                crate::warn!(
+                    "iommu: {:#x}: event log polled every {POLL_MS} ms: its interrupt {why}",
+                    unit.base
+                );
+            }
+        }
+    }
     *STATE.lock() = Some(State {
         units: kept,
         device_table,
         mode,
-        refuse: refusal(ivrs),
+        refuse: refusal(&ivrs),
+        ivrs,
+        msis,
         domains,
         generation: 0,
         events: 0,
@@ -361,7 +519,58 @@ fn bring_up(ivrs: &Ivrs, mode: Mode) -> Result<usize, BringUpError> {
         last_fault: None,
         stalled: None,
     });
-    Ok(count)
+    Ok((count, polled))
+}
+
+/// The PCI function (its id) of the unit at `base`, from the block read
+/// for it.
+fn msi_function(ivrs: &Ivrs, base: u64) -> Option<u16> {
+    ivrs.iommus.iter().flatten().find(|u| u.base == base && u.used).map(|u| u.device_id)
+}
+
+/// The unit's MSI routed to a vector whose interrupt wakes the event
+/// thread; why not, if not.
+fn route_interrupt(ivrs: &Ivrs, unit: &amd::Unit) -> Result<Msi, &'static str> {
+    let id = msi_function(ivrs, unit.base).ok_or("has no PCI function the IVRS names")?;
+    let mut function = None;
+    crate::arch::pci::for_each(|f| {
+        if bdf(f) == id && function.is_none() {
+            function = Some(*f);
+        }
+    });
+    let function = function.ok_or("has no PCI function on the bus (the IVRS's is not there)")?;
+    crate::arch::pci::claim(function.address, "iommu");
+    Msi::new(&function, Some(on_event_interrupt)).map_err(|e| match e {
+        crate::arch::msix::MsixError::NoCapability => "has no MSI capability",
+        _ => "has no vector to signal (none lent)",
+    })
+}
+
+/// The event thread, once it runs (its id + 1; 0 before).
+static EVENT_THREAD: AtomicUsize = AtomicUsize::new(0);
+/// A unit interrupted since the event thread last looked.
+static EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+/// The units' event-log interrupts taken.
+static EVENT_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+/// A unit's MSI: an entry in its event log (or an overflow). Counted, and
+/// the event thread woken to read it (no lock taken here).
+fn on_event_interrupt() {
+    EVENT_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    EVENT_PENDING.store(true, Ordering::Release);
+    let thread = EVENT_THREAD.load(Ordering::Acquire);
+    if thread != 0 {
+        crate::sched::wake(crate::sched::ThreadId::from_raw(thread - 1));
+    }
+}
+
+/// The event-log interrupts taken, none when the logs are polled (a
+/// unit's interrupt could not be set up) or no unit is up.
+pub fn event_interrupts() -> Option<u64> {
+    let guard = STATE.lock();
+    let state = guard.as_ref()?;
+    let all = !state.units.is_empty() && state.units.iter().all(|u| u.event_interrupt());
+    all.then(|| EVENT_INTERRUPTS.load(Ordering::Relaxed))
 }
 
 /// Drops whatever a unit just enabled cached before (a kernel before a
@@ -391,6 +600,13 @@ pub fn bdf(f: &Function) -> u16 {
     u16::from(f.address.bus) << 8 | u16::from(f.address.device) << 3 | u16::from(f.address.function)
 }
 
+/// The id `function`'s requests reach its IOMMU with (its own, or its
+/// alias's behind a bridge), if a unit the IVRS lists serves it.
+pub fn requester(function: &Function) -> Option<u16> {
+    let guard = STATE.lock();
+    ivrs::serving(&guard.as_ref()?.ivrs, bdf(function)).map(|s| s.requester)
+}
+
 /// A device in a translated domain of its own, for as long as its driver
 /// keeps this: dropped, the device goes back to passthrough and the
 /// domain's tables are freed. The driver stops the device (reset) and
@@ -413,111 +629,319 @@ impl Drop for Attachment {
 }
 
 /// Puts `function` in a translated domain of its own in which nothing is
-/// mapped yet; none when no IOMMU translates (or `iommu=pt`, or the
-/// machine's IVRS refuses domains, or no memory), the device then left in
-/// passthrough. Each outcome is logged with the device's domain.
+/// mapped yet but the IVMD ranges that apply to it; none when no IOMMU
+/// translates (or `iommu=pt`, or no unit the IVRS lists serves the
+/// device, or no memory), the device then left in passthrough. A device
+/// whose requests carry another id (an alias: behind a conventional PCI
+/// bridge) gets the domain on that id, and joins the domain another
+/// device with the same alias was given. Each outcome is logged with the
+/// device's domain.
 pub fn attach(function: &Function) -> Option<Attachment> {
     let device = bdf(function);
     let owner = crate::arch::pci::claimed(function.address).unwrap_or("a driver");
+    let name = Named(device, function.vendor, function.device, owner);
     let mut guard = STATE.lock();
     let state = guard.as_mut()?;
-    let why = match (state.mode, state.refuse, state.stalled) {
+    let served = ivrs::serving(&state.ivrs, device);
+    let why = match (state.mode, state.refuse, state.stalled, served) {
         (Mode::Passthrough, ..) => Some("iommu=pt"),
-        (_, Some(why), _) => Some(why),
-        (.., Some(_)) => Some("a unit stopped answering commands"),
+        (_, Some(why), ..) => Some(why),
+        (_, _, Some(_), _) => Some("a unit stopped answering commands"),
+        (.., None) => Some(
+            "no IOMMU serves it (no IVRS device entry names it): its DMA is not remapped whatever its entry says",
+        ),
         _ => None,
     };
-    if let Some(why) = why {
+    let (Some(served), None) = (served, why) else {
         drop(guard);
         crate::info!(
-            "iommu: {} {:04x}:{:04x} ({owner}): passthrough (domain {PASSTHROUGH_DOMAIN}): {why}",
-            Bdf(device),
-            function.vendor,
-            function.device
+            "iommu: {name}: passthrough (domain {PASSTHROUGH_DOMAIN}): {}",
+            why.unwrap_or("")
+        );
+        return None;
+    };
+    let requester = served.requester;
+    if let Some(at) = state
+        .domains
+        .iter()
+        .position(|d| d.as_ref().is_some_and(|d| d.members.contains(&Some(device))))
+    {
+        drop(guard);
+        crate::warn!(
+            "iommu: {name}: attached already (domain {}): a second attachment is not given",
+            FIRST_DOMAIN as usize + at
         );
         return None;
     }
-    let Some(slot) = state.domains.iter().position(|d| d.is_none()) else {
+    let shared =
+        state.domains.iter().position(|d| d.as_ref().is_some_and(|d| d.requester == requester));
+    let slot = match shared {
+        Some(slot) => slot,
+        None => {
+            let Some(slot) = state.domains.iter().position(|d| d.is_none()) else {
+                drop(guard);
+                crate::warn!("iommu: {name}: passthrough: all {MAX_DOMAINS} domains in use");
+                return None;
+            };
+            let Some(root) = DmaRegion::new(4096) else {
+                drop(guard);
+                crate::warn!("iommu: {name}: passthrough: no memory for its page table");
+                return None;
+            };
+            state.generation = state.generation.wrapping_add(1);
+            state.domains[slot] = Some(Domain {
+                generation: state.generation,
+                requester,
+                members: [None; MAX_MEMBERS],
+                leaving: None,
+                owner,
+                root,
+                tables: Vec::new(),
+                pages: 0,
+                unity_pages: 0,
+                mapped_total: 0,
+                unmapped_total: 0,
+            });
+            slot
+        }
+    };
+    let id = FIRST_DOMAIN + slot as u16;
+    let ivrs: &Ivrs = &state.ivrs;
+    let d = state.domains[slot].as_mut()?;
+    let others = d.members;
+    let Some(member) = d.members.iter_mut().find(|m| m.is_none()) else {
         drop(guard);
         crate::warn!(
-            "iommu: {} ({owner}): passthrough: all {MAX_DOMAINS} domains in use",
-            Bdf(device)
+            "iommu: {name}: its requests carry {}'s id, whose domain {id} has {MAX_MEMBERS} devices already: it reaches what they were given",
+            Bdf(requester)
         );
         return None;
     };
-    let Some(root) = DmaRegion::new(4096) else {
+    *member = Some(device);
+    // A device that left with its memory still mapped kept the domain
+    // on its own id too: off it now that another holds the domain (the
+    // last to leave is the one `teardown` resets).
+    let stale = d.leaving.take().filter(|l| *l != device && *l != requester);
+    let domain = DomainRef { id, generation: d.generation };
+    let root_phys = d.root.phys();
+    let unity = map_memory_blocks(d, ivrs, device, requester);
+    if let Err(e) = unity.result
+        && shared.is_none()
+    {
+        // Never in the device table: freed at once.
+        state.domains[slot] = None;
         drop(guard);
-        crate::warn!("iommu: {} ({owner}): passthrough: no memory for its page table", Bdf(device));
+        crate::warn!("iommu: {name}: passthrough: its IVMD ranges could not be mapped ({e:?})");
         return None;
-    };
-    state.generation = state.generation.wrapping_add(1);
-    let id = FIRST_DOMAIN + slot as u16;
-    let root_phys = root.phys();
-    let domain = DomainRef { id, generation: state.generation };
-    state.domains[slot] = Some(Domain {
-        generation: state.generation,
-        device,
-        owner,
-        root,
-        tables: Vec::new(),
-        pages: 0,
-        mapped_total: 0,
-        unmapped_total: 0,
-    });
-    state
-        .write_dte(device, Dte::Translated { domain: id, root: root_phys, levels: format::LEVELS });
+    }
+    let dte = Dte::Translated { domain: id, root: root_phys, levels: format::LEVELS };
+    // The alias's entry is the one the IOMMU reads for the device's
+    // requests (measured on QEMU: WORKFLOW); its own is set too, so that
+    // a request a bridge forwards with the device's own id (PCI-X keeps
+    // it) is confined the same way.
+    state.write_dte(requester, dte);
+    state.write_dte(device, dte);
+    if let Some(l) = stale {
+        state.write_dte(l, Dte::Passthrough { domain: PASSTHROUGH_DOMAIN });
+    }
     let result = state.broadcast(&[
+        Command::InvalidateDeviceEntry { device: requester },
         Command::InvalidateDeviceEntry { device },
+        Command::InvalidateDeviceEntry { device: stale.unwrap_or(device) },
         Command::InvalidateDomainPages { domain: id },
     ]);
     drop(guard);
-    match result {
-        Ok(()) => {
-            crate::info!(
-                "iommu: {} {:04x}:{:04x} ({owner}): domain {id}: translated ({}-level tables at {root_phys:#x}): its DMA reaches only what its driver maps",
-                Bdf(device),
-                function.vendor,
-                function.device,
-                format::LEVELS
-            );
-            Some(Attachment { domain, device })
-        }
-        Err(e) => {
-            crate::warn!("iommu: {} ({owner}): domain {id} not confirmed: {e:?}", Bdf(device));
+    let route = Route(served, device);
+    let shared_with = Members(others);
+    match (result, shared) {
+        (Ok(()), None) => crate::info!(
+            "iommu: {name}: domain {id}: translated ({}-level tables at {root_phys:#x}), {route}{unity}: its DMA reaches only what its driver maps",
+            format::LEVELS
+        ),
+        (Ok(()), Some(_)) => crate::info!(
+            "iommu: {name}: domain {id}, shared with {shared_with}: {route}{unity}: its DMA reaches what their drivers map too"
+        ),
+        (Err(e), _) => {
             // Left as written: the frames of its tables are kept.
-            Some(Attachment { domain, device })
+            crate::warn!("iommu: {name}: domain {id} not confirmed: {e:?}");
         }
+    }
+    if let Err(e) = unity.result
+        && shared.is_some()
+    {
+        crate::warn!("iommu: {name}: its IVMD ranges not all mapped into domain {id} ({e:?})");
+    }
+    Some(Attachment { domain, device })
+}
+
+/// What the IVMD ranges for a device came to.
+struct Unity {
+    ranges: u32,
+    pages: u64,
+    ignored: u32,
+    result: Result<(), MapError>,
+}
+
+impl fmt::Display for Unity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.ranges > 0 {
+            write!(f, "; {} IVMD range(s) mapped one to one ({} pages)", self.ranges, self.pages)?;
+        }
+        if self.ignored > 0 {
+            write!(f, "; {} IVMD block(s) ignored (Unity without IR or IW)", self.ignored)?;
+        }
+        Ok(())
+    }
+}
+
+/// Maps the IVMD ranges for `device` (requests as `requester`) into `d`
+/// one to one; a page mapped already (the range of a device that shares
+/// the domain) is left as it is.
+fn map_memory_blocks(d: &mut Domain, ivrs: &Ivrs, device: u16, requester: u16) -> Unity {
+    let mut out = Unity { ranges: 0, pages: 0, ignored: 0, result: Ok(()) };
+    let root = d.root.phys();
+    let mut mem = TablesMut { root: &mut d.root, tables: &mut d.tables };
+    for (m, rule) in ivrs::memory_for(ivrs, device, requester) {
+        let write = match rule {
+            ivrs::MemoryRule::Identity { write } => write,
+            ivrs::MemoryRule::Never => continue,
+            ivrs::MemoryRule::Invalid => {
+                out.ignored += 1;
+                continue;
+            }
+        };
+        let Some((start, pages)) = ivrs::pages(&m) else {
+            out.ignored += 1;
+            continue;
+        };
+        out.ranges += 1;
+        for i in 0..pages {
+            let at = start + i * 4096;
+            match format::map_page(&mut mem, root, at, at, write) {
+                Ok(()) => {
+                    out.pages += 1;
+                    d.unity_pages += 1;
+                }
+                Err(format::MapError::NoMemory) => {
+                    out.result = Err(MapError::NoMemory);
+                    return out;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    out
+}
+
+/// A device for the log: id, vendor and device ids, its driver.
+struct Named(u16, u16, u16, &'static str);
+
+impl fmt::Display for Named {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {:04x}:{:04x} ({})", Bdf(self.0), self.1, self.2, self.3)
+    }
+}
+
+/// How a device reaches its unit, for the log.
+struct Route(ivrs::Served, u16);
+
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "served by {:#x} (IVRS {} entry)", self.0.unit, ivrs::Kind(self.0.entry.kind))?;
+        if self.0.requester != self.1 {
+            write!(f, ", its requests carrying {}'s id", Bdf(self.0.requester))?;
+        }
+        Ok(())
+    }
+}
+
+/// A domain's devices, for the log.
+struct Members([Option<u16>; MAX_MEMBERS]);
+
+impl fmt::Display for Members {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, m) in self.0.iter().flatten().enumerate() {
+            write!(f, "{}{}", if i > 0 { ", " } else { "" }, Bdf(*m))?;
+        }
+        Ok(())
     }
 }
 
 fn detach(domain: DomainRef, device: u16) {
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else { return };
-    if state.domain_mut(domain).is_none() {
+    let Some(d) = state.domain_mut(domain) else { return };
+    if let Some(m) = d.members.iter_mut().find(|m| **m == Some(device)) {
+        *m = None;
+    }
+    let requester = d.requester;
+    let left = d.members;
+    let owner = d.owner;
+    if left.iter().any(Option::is_some) {
+        // The others keep the domain (and the requester's entry).
+        let result = if device != requester {
+            state.write_dte(device, Dte::Passthrough { domain: PASSTHROUGH_DOMAIN });
+            state.broadcast(&[Command::InvalidateDeviceEntry { device }])
+        } else {
+            Ok(())
+        };
+        drop(guard);
+        crate::info!(
+            "iommu: {}: left domain {}, which {} keep{}",
+            Bdf(device),
+            domain.id,
+            Members(left),
+            if result.is_err() { "; not confirmed" } else { "" }
+        );
         return;
     }
+    if d.pages > 0 {
+        // Memory its driver gave it is still mapped (the driver lets its
+        // regions go after its platform): the device stays confined to
+        // it until the last of it is unmapped (`unmap`).
+        d.leaving = Some(device);
+        let pages = d.pages;
+        drop(guard);
+        crate::info!(
+            "iommu: {} ({owner}): let go with {pages} page(s) still mapped: in domain {} until they are unmapped",
+            Bdf(device),
+            domain.id
+        );
+        return;
+    }
+    let slot = usize::from(domain.id - FIRST_DOMAIN);
+    let confirmed = teardown(state, slot, device);
+    drop(guard);
+    crate::info!(
+        "iommu: {} ({owner}): back to passthrough, domain {} freed (0 page(s) still mapped){}",
+        Bdf(device),
+        domain.id,
+        if confirmed { "" } else { "; its tables kept: the invalidation was not confirmed" }
+    );
+}
+
+/// Puts the domain in `slot`'s requester and `device` (its last device)
+/// back in passthrough and frees its tables once every unit confirmed;
+/// whether they did (if not, the tables are kept forever).
+fn teardown(state: &mut State, slot: usize, device: u16) -> bool {
+    let Some(d) = state.domains.get(slot).and_then(Option::as_ref) else { return true };
+    let (requester, id) = (d.requester, FIRST_DOMAIN + slot as u16);
+    state.write_dte(requester, Dte::Passthrough { domain: PASSTHROUGH_DOMAIN });
     state.write_dte(device, Dte::Passthrough { domain: PASSTHROUGH_DOMAIN });
     let result = state.broadcast(&[
+        Command::InvalidateDeviceEntry { device: requester },
         Command::InvalidateDeviceEntry { device },
-        Command::InvalidateDomainPages { domain: domain.id },
+        Command::InvalidateDomainPages { domain: id },
     ]);
-    let slot = usize::from(domain.id - FIRST_DOMAIN);
-    let Some(gone) = state.domains[slot].take() else { return };
-    let pages = gone.pages;
-    let owner = gone.owner;
+    let Some(gone) = state.domains[slot].take() else { return true };
     if result.is_err() {
         // The unit may still walk these tables: never freed.
         core::mem::forget(gone);
+        false
     } else {
         drop(gone);
+        true
     }
-    drop(guard);
-    crate::info!(
-        "iommu: {} ({owner}): back to passthrough, domain {} freed ({pages} page(s) still mapped){}",
-        Bdf(device),
-        domain.id,
-        if result.is_err() { "; its tables kept: the invalidation was not confirmed" } else { "" }
-    );
 }
 
 /// Why a range could not be mapped.
@@ -583,6 +1007,23 @@ pub fn unmap(domain: DomainRef, phys: u64, len: usize) -> bool {
     }
     d.pages -= gone;
     d.unmapped_total += gone;
+    if d.pages == 0
+        && d.members.iter().all(Option::is_none)
+        && let Some(device) = d.leaving
+    {
+        // Its device was let go before this memory: its domain goes now.
+        let owner = d.owner;
+        let slot = usize::from(domain.id - FIRST_DOMAIN);
+        let confirmed = teardown(state, slot, device);
+        drop(guard);
+        crate::info!(
+            "iommu: {} ({owner}): its last page unmapped: back to passthrough, domain {} freed{}",
+            Bdf(device),
+            domain.id,
+            if confirmed { "" } else { "; its tables kept: the invalidation was not confirmed" }
+        );
+        return confirmed;
+    }
     state.broadcast(&[Command::InvalidateDomainPages { domain: domain.id }]).is_ok()
 }
 
@@ -712,9 +1153,23 @@ pub fn faults() -> (u64, Option<Fault>) {
     STATE.lock().as_ref().map_or((0, None), |s| (s.faults, s.last_fault))
 }
 
-fn poll_thread(_: usize) {
+/// The `iommu` thread: reads the event logs when a unit interrupts, or
+/// every `POLL_MS` when `polled` (a unit's interrupt could not be set up).
+fn event_thread(polled: usize) {
+    let me = crate::sched::current();
+    EVENT_THREAD.store(me.as_usize() + 1, Ordering::Release);
     loop {
-        crate::sched::sleep_ms(POLL_MS);
+        if polled != 0 {
+            crate::sched::sleep_ms(POLL_MS);
+        } else {
+            crate::sched::prepare_wait(None);
+            // An interrupt since the last look: read again at once.
+            if EVENT_PENDING.load(Ordering::Acquire) {
+                crate::sched::wake(me);
+            }
+            crate::sched::wait();
+            EVENT_PENDING.store(false, Ordering::Release);
+        }
         poll();
     }
 }
@@ -742,12 +1197,13 @@ pub fn dump() {
     for unit in &state.units {
         let (commands, events) = unit.running();
         crate::info!(
-            "statedump: iommu: {:#x}: control {:#x}, status {:#x} (command buffer {}, event log {}); {} COMPLETION_WAIT(s), the slowest {} us",
+            "statedump: iommu: {:#x}: control {:#x}, status {:#x} (command buffer {}, event log {}, {}); {} COMPLETION_WAIT(s), the slowest {} us",
             unit.base,
             unit.control(),
             unit.status(),
             if commands { "running" } else { "stopped" },
             if events { "running" } else { "stopped" },
+            if unit.event_interrupt() { "on its interrupt" } else { "polled" },
             unit.waits,
             unit.slowest_wait_ns / 1000
         );
@@ -755,22 +1211,27 @@ pub fn dump() {
     for (slot, d) in state.domains.iter().enumerate() {
         if let Some(d) = d {
             crate::info!(
-                "statedump: iommu: domain {}: {} ({}): {} page(s) mapped ({} mapped, {} unmapped in all), {} table(s)",
+                "statedump: iommu: domain {}: {} ({}; requests as {}): {} page(s) mapped ({} of IVMD ranges; {} mapped, {} unmapped in all), {} table(s)",
                 FIRST_DOMAIN + slot as u16,
-                Bdf(d.device),
+                Members(d.members),
                 d.owner,
+                Bdf(d.requester),
                 d.pages,
+                d.unity_pages,
                 d.mapped_total,
                 d.unmapped_total,
                 d.tables.len() + 1
             );
         }
     }
+    let msis: u64 = state.msis.iter().map(Msi::taken).sum();
     crate::info!(
-        "statedump: iommu: {} event(s), {} fault(s), {} overflow(s){}",
+        "statedump: iommu: {} event(s), {} fault(s), {} overflow(s), {} event-log interrupt(s) ({} on the units' vectors){}",
         state.events,
         state.faults,
         state.overflows,
+        EVENT_INTERRUPTS.load(Ordering::Relaxed),
+        msis,
         if state.stalled.is_some() { "; a unit stopped answering" } else { "" }
     );
 }

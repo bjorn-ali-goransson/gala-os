@@ -49,7 +49,7 @@ kernel/                 the kernel (crate `kernel`, target x86_64-unknown-none)
   src/display/          virtio-gpu (`display=virtio`): protocol, driver (host-tested), PCI transport
   src/input.rs          PS/2 keyboard and mouse polling for the desktop
   src/usb/              xHCI host controller and HID keyboards and mice (host-tested)
-  src/iommu/            AMD-Vi IOMMUs: bring-up, device domains, the event log (formats host-tested)
+  src/iommu/            AMD-Vi IOMMUs: bring-up, the IVRS's devices and aliases, device domains, the event log on its MSI (formats host-tested)
   src/nt/               NT personality: PE loader, processes, objects, syscalls, registry, ...
   src/nt/platform.rs    the seam: traits for what nt needs from the machine
   src/nt/abi/           Windows' ABI on this architecture (x64/: CONTEXT, frames, ...)
@@ -3258,8 +3258,8 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenarios `dhcp_test`, `wow64_dhcp_test`) |
 | `dhcp_max_lease=<s>` | with `net=dhcp`, every lease is held for at most `s` seconds (smoltcp's `set_max_lease_duration`): the client renews at half of it and the interface records report the capped lifetime. For tests of a renewal, which QEMU's server (a day's lease) would put 12 hours away; logged `net: dhcp: leases capped at N s (dhcp_max_lease)`, a value that is no number of seconds above 0 (or the word without `net=dhcp`) warned of and ignored (scenarios `dhcp_renew`, `handover_dhcp_renew`) |
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
-| `iommu=off`, `iommu=pt` | x86-64: the AMD-Vi IOMMUs found and left off (`off`), or brought up with every device in passthrough and none given a domain (`pt`); by default they are up and virtio devices translated ("DMA remapping (AMD-Vi)") |
-| `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X), `iommu_fault` (the virtio-rng in an IOMMU domain: a request through its tables, then a write to buffers unmapped from it faulting, "DMA remapping (AMD-Vi)"); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
+| `iommu=off`, `iommu=pt` | x86-64: the AMD-Vi IOMMUs found and left off (`off`), or brought up with every device in passthrough and none given a domain (`pt`); by default they are up and the virtio, AHCI, NVMe and xHCI devices translated ("DMA remapping (AMD-Vi)") |
+| `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X), `iommu_fault` (each virtio-rng in turn in an IOMMU domain: a request through its tables, then a write to buffers unmapped from it faulting, read on the unit's interrupt, "DMA remapping (AMD-Vi)"), `iommu_shared` (two virtio-rngs behind one bridge sharing a domain); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
@@ -3723,89 +3723,146 @@ driver to take its interrupts this way is to be the AMD driver's IH
 Specification, document 48882, the formats checked against revision
 2.62): `format` encodes and decodes the device table entry, the I/O
 page table entries and their walk, the commands and the event log's
-entries (host-tested); `amd::Unit` is one IOMMU (registers through
-`arch::mmio`, rings in `arch::dma` regions, so no `unsafe`); `iommu`
-holds the state, the domains and the DMA-mapping API.
+entries (host-tested); `ivrs` decides from the IVRS's device entries
+which unit serves a device and the id its requests carry, and what an
+IVMD block asks of a domain (host-tested); `amd::Unit` is one IOMMU
+(registers through `arch::mmio`, rings in `arch::dma` regions, so no
+`unsafe`); `iommu` holds the state, the domains and the DMA-mapping API.
+
+The IVRS. The boot information carries the table's bytes (ACPI memory
+nothing writes), and `iommu::init` parses them into the heap
+(`boot::acpi::parse_ivrs_into`): what they say is a few KiB, and the
+boot information lives on the bootloader's 64 KiB stack, which a debug
+build copies it across several times on the way to `kmain` (with the
+parsed IVRS in it, 3 KiB more, a debug boot faulted in the boot-memory
+reclaim on locals of its own that the reclaim had poisoned). Kept: up to 16
+IVHD blocks (a unit is described once per block type, 0x10, 0x11 and
+0x40, and a Threadripper has four units), the device entries of the
+block of the highest type for each unit (the specification asks
+software that reads 0x11 and 0x40 to use them; up to 96 entries: all,
+select, range, alias select and range, extended select and range,
+special, ACPI), and up to 16 IVMD blocks. Each entry is a boot line
+(which unit serves which ids, the aliases); a count of entries not kept
+or that make no sense (an end of range with no start, an unknown type)
+is a warning, and the devices they would name stay in passthrough.
 
 Bring-up, x86-64, right after PCI's inventory and before any driver
-(`iommu::init`): each IOMMU the IVRS lists is taken once (the same unit
-is described by one block per IVHD type, so blocks are told apart by
-their register base), mapped, turned off if it was on (the firmware, or
-a kernel before a handover), given the one device table (65536 entries,
-2 MiB, every entry passthrough: V, TV, mode 0, IR and IW, domain 1), a
-command buffer and an event log of 256 entries each, and enabled
-(CmdBufEn, EventLogEn, Coherent, then IommuEn); what it cached before
-is invalidated (INVALIDATE_IOMMU_ALL where the EFR offers it, else every
-function on the bus and the passthrough domain's pages) and a
-COMPLETION_WAIT, answered into a word of the unit's own, confirms that
-the command buffer runs before the unit counts as up. A failure turns
-every unit off again before the device table is freed, and is a warning
-saying the devices' DMA is not remapped. `iommu=off` leaves the units
-off; `iommu=pt` brings them up and gives no device a domain.
+(`iommu::init`): each IOMMU the IVRS lists is taken once (blocks are
+told apart by their register base), mapped, turned off if it was on
+(the firmware, or a kernel before a handover), given the one device
+table (65536 entries, 2 MiB, every entry passthrough: V, TV, mode 0, IR
+and IW, domain 1), a command buffer and an event log of 256 entries
+each, and enabled (CmdBufEn, EventLogEn, Coherent, then IommuEn); what
+it cached before is invalidated (INVALIDATE_IOMMU_ALL where the EFR
+offers it, else every function on the bus and the passthrough domain's
+pages) and a COMPLETION_WAIT, answered into a word of the unit's own,
+confirms that the command buffer runs before the unit counts as up. A
+failure turns every unit off again before the device table is freed,
+and is a warning saying the devices' DMA is not remapped. `iommu=off`
+leaves the units off; `iommu=pt` brings them up and gives no device a
+domain.
 
 Domains and the DMA-mapping API. The API is `arch::dma`'s, so drivers
 outside `arch` need nothing new: a driver gets its device a domain with
 `iommu::attach(&function)` (an `Attachment`, which detaches on drop)
-and allocates the device's memory with `DmaRegion::for_device(bytes,
-domain)`, which maps it; dropping the region unmaps it. Decisions:
+before it enables the device's DMA, and allocates the device's memory
+with `DmaRegion::for_device(bytes, domain)`, which maps it; dropping
+the region unmaps it. Decisions:
 
-- One domain per attached device (its own 4-level host page table,
-  48-bit I/O addresses, which every AMD-Vi unit supports), ids from 2,
-  at most 64; a domain handle carries its slot's generation, so a
-  handle to a freed domain finds nothing.
+- One domain per requester id (its own 4-level host page table, 48-bit
+  I/O addresses, which every AMD-Vi unit supports), ids from 2, at most
+  64; a domain handle carries its slot's generation, so a handle to a
+  freed domain finds nothing.
+- The id a device's requests carry is the IVRS's word: its own, or the
+  alias its unit's entries give it (behind a conventional PCI bridge,
+  the bridge's id; behind a PCIe-to-PCI bridge, its secondary bus's
+  device 0). The domain's entry is written on that id and on the
+  device's own (a bridge may forward some requests with the device's
+  own id: PCI-X keeps it), and devices whose requests carry the same
+  alias share the domain (up to 8: they cannot be told apart, so each
+  reaches what the others' drivers map; the log says so). A device no
+  unit's entries name is left in passthrough (no IOMMU sees its
+  requests: its entry would change nothing), and its line says why.
 - I/O addresses are the physical ones (an identity mapping of exactly
   the pages given): the domain decides which pages the device reaches,
   not where they appear to it, so a driver programs `phys()` with or
   without an IOMMU and the same code runs on every machine.
+- IVMD ranges (memory a device must still reach: a firmware's USB
+  legacy buffers, say) that name a device or its requester are mapped
+  one to one into its domain when it is given one (Unity, IR or IW
+  without Unity, and exclusion ranges; readable, writable with IW);
+  "never map" ranges need nothing (a domain maps only what drivers
+  allocate); Unity without IR or IW is ignored and said. Only an IVRS
+  with more IVMD blocks than gala keeps gives no device a domain.
 - Every change is invalidated and waited for before it counts.
-  Attaching writes the entry (the upper quadwords first, so a torn read
-  is the old mode with the new domain), then INVALIDATE_DEVTAB_ENTRY,
-  INVALIDATE_IOMMU_PAGES for the domain and a COMPLETION_WAIT on every
-  unit; a map invalidates the domain's pages too (a not-present entry
-  may be cached); an unmap clears the entries, invalidates and waits
-  before `DmaRegion` frees the frames. Invariant: a frame goes back to
-  the allocator only after every unit confirmed that no device can
-  reach it through a domain. A unit that does not confirm (a
-  COMPLETION_WAIT not answered in a second) is taken for stopped: a
-  warning with its head, tail and status, the frames involved kept
-  forever, and no further domain given.
+  Attaching writes the entries (the upper quadwords first, so a torn
+  read is the old mode with the new domain), then INVALIDATE_DEVTAB_ENTRY
+  for both ids, INVALIDATE_IOMMU_PAGES for the domain and a
+  COMPLETION_WAIT on every unit; a map invalidates the domain's pages
+  too (a not-present entry may be cached); an unmap clears the entries,
+  invalidates and waits before `DmaRegion` frees the frames. Invariant:
+  a frame goes back to the allocator only after every unit confirmed
+  that no device can reach it through a domain. A unit that does not
+  confirm (a COMPLETION_WAIT not answered in a second) is taken for
+  stopped: a warning with its head, tail and status, the frames
+  involved kept forever, and no further domain given.
 - Detaching (the driver let its device go) puts the device back in
-  passthrough and frees the domain's tables after the invalidation.
+  passthrough and frees the domain's tables after the invalidation, but
+  only once nothing its drivers mapped is left in it: a device let go
+  while some of its memory is still mapped (a driver whose platform,
+  holding the attachment, drops before its regions) stays confined to
+  the domain until the last of those pages is unmapped. Invariant: a
+  device never leaves its domain while memory it was given is mapped.
+  A device leaving a shared domain is taken off its own id; the
+  requester's entry stays for the others.
 - Interrupts are not remapped: IV stays clear, so a device's MSIs pass
   as they are (the specification's Table 9), as without an IOMMU.
 
 Who is translated: every virtio device (`arch::virtio::ModernDevice`
 attaches its function: disk, network, screen, sound, input, the event
-stream's console). AHCI, NVMe and xHCI still allocate with
-`DmaRegion::new` and stay in passthrough (a step in ROADMAP AMD). A
-device behind a conventional PCI bridge, whose DMA carries the bridge's
-id, is in passthrough under that id whatever its own entry says (the
-IVHD's alias entries are not read). On a machine whose IVRS has memory
-definition blocks (IVMD: ranges devices must reach unremapped, which
-gala does not map) no device is given a domain, and the bring-up line
-says why.
+stream's console), and the AHCI, NVMe and xHCI controllers
+(`disk::hw::KernelPlatform` holds the attachment, taken before the
+function's DMA is enabled, and allocates every ring, table and buffer
+with `for_device`). A device no driver takes, or whose driver allocates
+with `DmaRegion::new`, is in passthrough.
 
-Events: each unit's event log is read every 100 ms by the `iommu`
-thread, and by `iommu::poll` (a test waiting for a fault, the state
-dump). An IO_PAGE_FAULT is logged decoded (device, domain and its
-driver, address, flags) with the raw entry, and is an `iommu_fault`
-event; a run of identical entries is one line with its count; an
-overflow is a warning, and the log is restarted as the specification
-says (EventLogRun clear, EventLogEn off, the flag cleared, an empty
-ring). The IOMMU's own interrupt (its MSI) is not used.
+Events: each unit's event log is read by the `iommu` thread when the
+unit interrupts: its PCI function's MSI capability (`arch::msix::Msi`,
+one message, bus mastering on) routed to a lent vector, EventIntEn set;
+the interrupt counts and wakes the thread, which clears EventLogInt
+before it reads the tail (an entry written after that interrupts
+again). Where a unit's interrupt cannot be set up (no PCI function the
+IVRS names, no MSI capability, no vector) its line says so and the
+thread reads every log every 100 ms instead. `iommu::poll` reads them
+too (a test, the state dump). An IO_PAGE_FAULT is logged decoded
+(device, domain and its driver, address, flags) with the raw entry, and
+is an `iommu_fault` event; a run of identical entries is one line with
+its count; an overflow is a warning, and the log is restarted as the
+specification says (EventLogRun clear, EventLogEn off, the flag
+cleared, an empty ring).
 
 A handover turns every unit off after resetting the virtio devices
 (`iommu::shutdown`), before the next kernel reuses the tables' memory.
 
-Tests: `amd_iommu` (bring-up); `amd_iommu_fault` (`pcitest=iommu_fault`:
-a virtio-rng in a domain answers a request through its tables, then,
-its buffers unmapped, its next write faults and the IO_PAGE_FAULT is
-read from the log); `amd_iommu_net`, `amd_iommu_disk` and
-`amd_iommu_gpu` (net_echo, disk_test and virtio_gpu_reset with their
-virtio devices translated). xtask's `IOMMU_SCENARIOS` add `-device
-amd-iommu,dma-remap=on` and make the virtio devices modern-only with
-`iommu_platform=on` (WORKFLOW pitfalls: what QEMU's emulation needs and
-lacks).
+Tests: `amd_iommu` (bring-up, the IVRS's device entries, the event
+log's MSI); `amd_iommu_fault` (`pcitest=iommu_fault`: a virtio-rng in a
+domain answers a request through its tables, then, its buffers
+unmapped, its next write faults and the IO_PAGE_FAULT is read on the
+unit's interrupt); `amd_iommu_alias` (virtio-rngs behind a pci-bridge
+and a PCIe-to-PCI bridge: each faults only through the domain on its
+alias, and two behind one bridge share a domain, `iommu_shared`);
+`amd_iommu_net`, `amd_iommu_disk` and `amd_iommu_gpu` (net_echo,
+disk_test and virtio_gpu_reset with their virtio devices translated);
+`amd_iommu_ahci`, `amd_iommu_nvme` (disk_test on AHCI and NVMe) and
+`amd_iommu_usb` (net_echo over a USB adapter on xHCI) with the
+controller translated. Host tests: the IVRS's device entries and IVMD
+blocks (`boot::acpi`), the unit and requester a device gets and the
+IVMD rules (`iommu::ivrs`), the MSI capability's layout. xtask's
+`IOMMU_SCENARIOS` add `-device amd-iommu,dma-remap=on` and make the
+virtio devices modern-only with `iommu_platform=on` (WORKFLOW pitfalls:
+what QEMU's emulation needs and lacks). Not run anywhere yet: an IVRS
+with IVMD blocks (QEMU's has none) and a unit whose interrupt cannot be
+set up.
 
 ### Calibration
 
@@ -12767,17 +12824,17 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
   back at its start, 4 GiB in, the middle and the end), `wc_map` (the
   same BAR write-combining: the mapping's type checked, a page at each
   end written, flushed, read back), `msix_test` ("Device interrupts:
-  MSI-X"), `amd_iommu` and `amd_iommu_fault` ("DMA remapping
-  (AMD-Vi)"); the first three have aarch64 twins.
+  MSI-X"), `amd_iommu`, `amd_iommu_fault` and `amd_iommu_alias` ("DMA
+  remapping (AMD-Vi)"); the first three have aarch64 twins.
   pci-testdev's `membar` would serve for the BAR, but QEMU 11.1 refuses
   one above 8 GiB.
 - The AMD-Vi IOMMU: the firmware's IVRS (`boot::acpi::parse_ivrs`,
   host-tested: IVinfo's address sizes, each hardware definition block's
   type, flags, the IOMMU's PCI function, capability offset, register
-  base, segment and device entries, the memory definition blocks
-  counted) is read at boot on x86-64 and its IOMMUs brought up with
-  every device in passthrough; drivers put their devices in domains of
-  their own ("DMA remapping (AMD-Vi)").
+  base and segment, the device entries of the block read for each unit,
+  the memory definition blocks) is read at boot on x86-64 and its
+  IOMMUs brought up with every device in passthrough; drivers put their
+  devices in domains of their own ("DMA remapping (AMD-Vi)").
 - `arch::virtio`: virtio's modern PCI interface only (`ModernDevice`:
   the common, notify and device-configuration structures in memory
   BARs, found through vendor capabilities), for every driver (disk,
@@ -27796,7 +27853,7 @@ registers lavapipe.
   driver or firmware bug could reach any of the guest's memory, which
   is accepted for development. On bare metal the card's DMA is to be
   confined by gala's AMD-Vi driver ("DMA remapping (AMD-Vi)": up, with
-  virtio devices in domains of their own); the card's driver allocating
+  the virtio, AHCI, NVMe and xHCI devices in domains of their own); the card's driver allocating
   through `DmaRegion::for_device` in a domain of its own is part of A6.
 - VRAM and GTT are charged to the process (R6) and every table is
   bounded, so a program cannot exhaust the kernel through the device.
@@ -27875,9 +27932,11 @@ on x86-64 with extended capabilities walked and resizable BARs read
 above 4 GiB sized and a 32 GiB one mapped whole in 1 GiB pages
 (`pci_bar64`), write-combining mappings through the PAT (`wc_map`),
 MSI-X routed to the local APIC (`msix_test`), and the AMD-Vi IOMMU
-brought up with virtio devices translated in domains of their own and a
-deliberate fault read from its event log (`amd_iommu`,
-`amd_iommu_fault`; "DMA remapping (AMD-Vi)"), all done. QEMU
+brought up with the virtio, AHCI, NVMe and xHCI devices translated in
+domains of their own (aliases behind bridges from the IVRS, IVMD ranges
+mapped) and a deliberate fault read from its event log on the unit's
+MSI (`amd_iommu`, `amd_iommu_fault`, `amd_iommu_alias`; "DMA remapping
+(AMD-Vi)"), all done. QEMU
 has no emulated device with a Resizable BAR capability (only VFIO's
 passthrough shows a real one), so that parser is host-tested and meets
 its first real capability on the card.
@@ -27889,7 +27948,7 @@ its first real capability on the card.
 | A2 | PSP loads the sOS and the per-IP firmware, the SMU answers (versions, metrics, power limit) | `amd_firmware` | firmware versions match `amdgpu_firmware_info` in Linux's debugfs; a second boot after a VM restart comes up too |
 | A3 | GMC (GART, a program's VM), IH (polled), MES, one kernel compute queue; a WRITE_DATA and RELEASE_MEM job; a deliberate VM fault | `amd_queue` | the value and the fence are read back; the fault is decoded with its address; a job made to hang leaves its report and the queue is reset |
 | A4 | the kernel interface and the gala winsys: device, contexts, objects, VA, submission, sync objects, info; hang recovery to `VK_ERROR_DEVICE_LOST` | `vk_compute_test` (a compute shader over a large buffer), Windows and Linux builds | its results match Linux's bit for bit; the info RADV reads matches Linux's |
-| A5 | llama.cpp's Vulkan build generating tokens on one card; MSI-X; SDMA if measured to matter | `amd_llama` (`user/lx/llama_test`, which `lx_llama_vulkan` runs on lavapipe today: a pinned model, greedy decoding, a fixed prompt) and `llama-bench` | the same tokens as on Linux; tokens per second within 5% of Linux in the same VM shape |
+| A5 | llama.cpp's Vulkan build generating tokens on one card; MSI-X; SDMA if measured to matter | `amd_llama` (`user/lx/llama_test`, which `lx_llama_vulkan` runs on lavapipe today: a pinned model, greedy decoding, a fixed prompt; its Windows build `user/llama_win_test`, which `llama_win_vulkan` runs on lavapipe for Windows) and `llama-bench` | the same tokens as on Linux; tokens per second within 5% of Linux in the same VM shape |
 | A6 | both cards: the second passed through as well, or gala on the bare machine (AMD-Vi then); llama.cpp's layer split across two devices | `amd_llama_split` | the same tokens as Linux's two-card run, tokens per second compared |
 
 #### RADV with no GPU (A0)
@@ -28159,6 +28218,79 @@ and its expected tokens stay.
   say the path works, not how fast a GPU is. RADV on the drm-shim would
   compile but generate nothing meaningful (the shim executes nothing),
   so the same test on RADV waits for the kernel driver (A4/A5).
+
+#### llama.cpp for Windows (the Windows twin)
+
+The same proof for Windows programs, the other half of A5's "Linux
+programs and Windows programs alike": llama.cpp built for Windows,
+generating the tokens `lx_llama_vulkan` generates, through the Khronos
+loader for Windows and lavapipe for Windows. On the card RADV for
+Windows (gala's winsys) takes lavapipe's place; the program, its DLLs
+and its expected tokens stay.
+
+- **What is built** (`cargo xtask llama`, xtask/src/llama.rs): llama.cpp
+  b8681 from its source release (PREBUILT "llama-source", the version
+  of Ubuntu's libllama0; ggml 0.9.11 is in its tree, the version of
+  libggml0) cross-built with CMake and mingw-w64's GCC 13 win32
+  toolchain against msvcrt, with the options of Debian's ggml build
+  where they decide what runs: shared libraries, backends as modules
+  loaded at run time, the fourteen x86-64 CPU variants, the Vulkan
+  backend; no OpenMP (the win32 toolchain has none; one CPU thread
+  runs). ggml's shaders are compiled to SPIR-V on the host by glslc
+  (shaderc 2026.1, Ubuntu 26.04's, the compiler Debian's build used)
+  through ggml's own `vulkan-shaders-gen`, built with the host's gcc;
+  the backend compiles against Khronos' Vulkan-Headers v1.4.341 (its
+  C++ bindings included) and links the loader's own `vulkan-1.dll`
+  (PREBUILT "vulkan-runtime"; GNU ld links a DLL directly). Kept, in
+  `~/.cache/gala-llama/<key>/bin` (the key hashes the source's and the
+  loader's checksums, the options, the toolchain file and the headers'
+  commit): `libllama.dll`, `ggml.dll`, `ggml-base.dll`,
+  `ggml-cpu-x64.dll` (the baseline variant, Linux's
+  `libggml-cpu-x64.so`), `ggml-vulkan.dll` (57 MB, its SPIR-V inside)
+  and the mingw-w64 C++ runtime they import (`libstdc++-6.dll`,
+  `libgcc_s_seh-1.dll`), stripped: 64 MB. They import only kernel32,
+  msvcrt, advapi32 (the CPU backend) and the loader, all of whose
+  functions gala exports. Staged into `target/prebuilt/llama-win`;
+  CI's `llama` job builds it once and caches it (about 8 minutes on 4
+  CPUs, most of it the CPU variants, which ggml's build makes together).
+- **The test**: `user/llama_win_test` is `user/lx/llama_test/main.c`
+  built with mingw-w64 (checked in, `user/bin/llama_win_test.exe`,
+  against the same release's headers); its `dlfcn.h` is the port:
+  `dlopen` loads `libllama.dll`, `dlsym` is GetProcAddress in the DLL
+  that exports the name (GetProcAddress searches one module, where
+  Linux's dlsym searches the library's dependencies), and the
+  program's `ggml_backend_load("lib<name>.so")` is ggml's with
+  `<name>.dll`, the lines keeping the Linux names. `llama_win_vulkan`
+  runs it from gala's cmd, which sets what `lx_llama_vulkan`'s `lxenv`
+  sets (`GGML_VK_VISIBLE_DEVICES=0`, `LLAMA_MODEL`, `LP_NUM_THREADS=2`,
+  `MESA_SHADER_CACHE_DISABLE`) as a Windows user would, with the DLLs
+  and the model beside the program (`C:\gala`) and lavapipe registered
+  as a driver's installer does (`user/mesa/lavapipe.regseed`). Its lines
+  from `prompt:` to `text:` must be `user/lx/llama_test/expected.txt`'s,
+  real Linux's (`lx_expect::check_windows_twin`, which says the
+  difference as a diff against that file): the prompt's token IDs, each
+  of the 32 tokens and the text are Linux's. What differs by nature is
+  outside that range: the device line names lavapipe's own build (Mesa
+  26.2.5's, LLVM 23.1.4, against Ubuntu's 26.0.3 with LLVM 21.1.8), and
+  the run ends with cmd's exit status, not lx's.
+- **What gala provides**: the ordinary Windows paths (LoadLibrary of
+  the backends from the program's directory, the model read and mapped,
+  threads); no export was missing. Ledger rows the run leaves are
+  probes that fail on Windows too: LLVM's lookups of `__chkstk`,
+  `__register_frame` and `__deregister_frame` in every module (as in
+  `radv_wsi_lvp`), ggml's of the optional `ggml_backend_score` in
+  `ggml-vulkan.dll`, and the loader's absent Khronos registry keys; one
+  is a difference: winpthreads' (linked into the program for
+  `clock_gettime`) `GetModuleHandle("kernelbase.dll")` for
+  SetThreadDescription, NULL on gala, where every Windows process has
+  kernelbase.dll loaded (the thread goes unnamed).
+- **Limits**: as Linux's under TCG: the first decode waits about 410 s
+  for lavapipe's pipelines (LLVM on one thread), then 1.4 tokens/s;
+  `llama_win_vulkan` has `lx_llama_vulkan`'s 900 s limit. ggml's
+  shaders are SPIR-V compiled by the same glslc as Ubuntu's build, and
+  the model, prompt, threads and decoding are the same, so the tokens
+  are; the two lavapipes are different Mesa releases, and a change in
+  either that moved a logit across a tie would show here as a diff.
 
 #### The kernel interface (A4)
 

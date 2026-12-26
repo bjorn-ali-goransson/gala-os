@@ -57,6 +57,7 @@ mod fromwindows;
 mod galavm;
 mod gentrace;
 mod lint;
+mod llama;
 mod lx_expect;
 mod mesa;
 mod stub_audit;
@@ -1459,6 +1460,39 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("radv_wsi_lvp", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("radv_wsi_lvp", "user/mesa/lavapipe.regseed", "registry"),
     ("radv_wsi_lvp", "user/bin/radv_wsi_test.exe", "gala"),
+    // llama_win_vulkan (ROADMAP AMD): user/lx/llama_test built for
+    // Windows (user/llama_win_test) on llama.cpp built for Windows
+    // (`cargo xtask llama`, target/prebuilt/llama-win: its DLLs and
+    // mingw-w64's C++ runtime beside the program, as a Windows
+    // application ships them), lavapipe through the Khronos loader as
+    // radv_wsi_lvp has it, the model and gala's cmd, which sets the
+    // environment the Linux scenario's lxenv gives.
+    ("llama_win_vulkan", "ntdll.dll", "Windows/System32"),
+    ("llama_win_vulkan", "kernel32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "msvcrt.dll", "Windows/System32"),
+    ("llama_win_vulkan", "user32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "gdi32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "advapi32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "bcryptprimitives.dll", "Windows/System32"),
+    ("llama_win_vulkan", "cfgmgr32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "dxgi.dll", "Windows/System32"),
+    ("llama_win_vulkan", "shell32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "shlwapi.dll", "Windows/System32"),
+    ("llama_win_vulkan", "ole32.dll", "Windows/System32"),
+    ("llama_win_vulkan", llama::VULKAN_LOADER, "Windows/System32"),
+    ("llama_win_vulkan", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("llama_win_vulkan", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("llama_win_vulkan", "user/mesa/lavapipe.regseed", "registry"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/libllama.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml-base.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml-cpu-x64.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml-vulkan.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/libstdc++-6.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/libgcc_s_seh-1.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/stories260k/stories260K.gguf", "gala"),
+    ("llama_win_vulkan", "user/bin/cmd.exe", "gala"),
+    ("llama_win_vulkan", "user/bin/llama_win_test.exe", "gala"),
     // vk_share_test (GPU G2): the same stack as vk_test, plus gala's
     // Vulkan layer, which gives the software driver the win32 external
     // memory DXVK needs for a shared texture, and the kernel's
@@ -4786,7 +4820,9 @@ const OFFICE_APP_TIMEOUT: Duration = Duration::from_secs(900);
 /// decode needs with LLVM on one thread before the first token (15 s on
 /// this 4-CPU workstation natively; 504 s of the 535 s the run took in
 /// the kernel under TCG, measured; under KVM, as CI runs x86-64 guests,
-/// it takes about the native time).
+/// it takes about the native time). `llama_win_vulkan`, its Windows
+/// twin on lavapipe for Windows: 412 s of a 420 s run under TCG
+/// (measured).
 const LLAMA_VULKAN_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Scenarios run under an artificial host load (clockcheck::HostLoad:
@@ -4812,7 +4848,7 @@ fn scenario_timeout(name: &str) -> Duration {
         OFFICE_APP_TIMEOUT
     } else if name == "linux_menu" {
         LINUX_MENU_TIMEOUT
-    } else if name == "lx_llama_vulkan" {
+    } else if name == "lx_llama_vulkan" || name == "llama_win_vulkan" {
         LLAMA_VULKAN_TIMEOUT
     } else if name == "elasticsearch"
         || name == "java_stress"
@@ -5124,6 +5160,7 @@ fn main() -> ExitCode {
         Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
         Some("qemu") => build_qemu(),
         Some("mesa") => mesa::cli(&args[1..]),
+        Some("llama") => llama::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),
         Some("alloc-audit") => alloc_audit(
@@ -6620,6 +6657,11 @@ fn fetch_prebuilt(path: &str) -> Result {
     } {
         return mesa::stage(b, &root().join("target/prebuilt").join(name));
     }
+    // llama.cpp built for Windows (`cargo xtask llama`), staged from its
+    // cache.
+    if name == "llama-win" {
+        return llama::stage(&root().join("target/prebuilt").join(name));
+    }
     if let Some(r) = LINUX_ROOTS.iter().find(|r| r.name == name) {
         return fetch_linux_root(r, path, false);
     }
@@ -7998,6 +8040,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("amd_iommu_net", "net: echo listening on port 7", NetClient::Echo),
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
+    ("amd_iommu_usb", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
     ("afd_slow_serve", "winsock_test: listening on port 7", NetClient::Echo),
@@ -20170,6 +20213,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // llama.cpp's Vulkan backend for a Windows program (ROADMAP AMD,
+        // A5's Windows half without a card): user/lx/llama_test's source
+        // built for Windows (user/llama_win_test) on llama.cpp b8681
+        // built for Windows (`cargo xtask llama`: libllama, ggml and its
+        // CPU and Vulkan backends, the version of Ubuntu's that
+        // lx_llama_vulkan runs) through the Khronos loader on lavapipe
+        // for Windows (PREBUILT mesa, registered as radv_wsi_lvp has
+        // it): the same model, prompt and greedy decoding, 32 tokens.
+        // gala's cmd sets what lx_llama_vulkan's lxenv sets, as a
+        // Windows user would (`set`), then runs the program. Its lines
+        // from the prompt to the text are lx_llama_vulkan's expected.txt
+        // (`lx_expect::check_windows_twin`: the same tokens as Linux);
+        // the device line names lavapipe's own build.
+        name: "llama_win_vulkan",
+        cmdline: "qemu_exit run=cmd.exe args=/c%20set%20GGML_VK_VISIBLE_DEVICES=0%26set%20LLAMA_MODEL=C:/gala/stories260K.gguf%26set%20LP_NUM_THREADS=2%26set%20MESA_SHADER_CACHE_DISABLE=true%26llama_win_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "llama_test: llama.cpp's Vulkan backend",
+            "libllama: loaded",
+            "ggml: backend CPU from libggml-cpu-x64.so",
+            "ggml: backend Vulkan from libggml-vulkan.so",
+            "ggml: device 1: Vulkan0 (gpu): llvmpipe",
+            "ggml: chose Vulkan0",
+            "model: offloaded 6/6 layers to GPU",
+            "llama_test: done",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // `gala gpu` (ROADMAP AMD): GalaTasks op 5's report of the sim
         // GPU, the device and its heaps with no open of it.
         name: "gala_gpu",
@@ -20829,11 +20901,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x10, flags 0x",
             "): PCI function 00:02.0 of segment 0, its capability at 0x40, ",
+            // Not the count: QEMU's IVRS names the I/O APIC under TCG
+            // and not with KVM (WORKFLOW "QEMU's AMD-Vi IOMMU").
+            " device entries (another block of the unit's is read)",
+            "iommu: 0xfed80000 serves 00:1f.2 (select; DTE setting 0x00)",
+            "iommu: 0xfed80000 serves 01:00.0-01:1f.7 (range; DTE setting 0x00)",
             "iommu: IVRS: 2 IOMMU block(s), 0 memory block(s), 40-bit physical addresses, ",
             "iommu: 0xfed80000: enabled: EFR 0x",
             " (65536 entries, all passthrough), command buffer at 0x",
             "; COMPLETION_WAIT answered in ",
             " us; command buffer running, event log running",
+            "msi: 00:02.0 1022:1419: MSI (capability at 0x60, ",
+            "iommu: 0xfed80000: event log on its interrupt: MSI vector ",
             "iommu: translation on (1 unit(s)): every device in passthrough (domain 1) until its driver gives it a domain",
             "boot: stopping after boot phase pci (stop_after)",
         ],
@@ -20854,8 +20933,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: fault: IO_PAGE_FAULT from ",
             "pcitest: iommu_fault: the device's write to the unmapped buffers at 0x",
             " faulted: an IO_PAGE_FAULT naming ",
+            ", read on the unit's interrupt (flags ",
             "statedump: iommu: 0xfed80000: control 0x",
-            "statedump: iommu: domain 2: 01:00.0 (pcitest): ",
+            "event log running, on its interrupt); ",
+            "statedump: iommu: domain 2: 01:00.0 (pcitest; requests as 01:00.0): ",
             "statedump: iommu: ",
             " fault(s), 0 overflow(s)",
             "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed",
@@ -20911,6 +20992,86 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "gui_test: ok",
             "exited with status 0x00000000",
             "1 resets",
+        ],
+    },
+    Scenario {
+        // disk_test on an ATA disk behind an AHCI HBA in a domain of its
+        // own (IOMMU_SCENARIOS, DISK_CONTROLLERS): its command list, FIS
+        // area, tables and data buffer mapped, nothing else. QEMU's
+        // emulated HBA sends its DMA through the IOMMU with nothing of
+        // its own to set (dma-remap=on is enough; WORKFLOW pitfall).
+        name: "amd_iommu_ahci",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 8086:2922 (ahci): domain ",
+            ": translated (4-level tables at 0x",
+            "disk: AHCI at ",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_test on an NVMe namespace, the controller in a domain of
+        // its own: admin and I/O queues, identify and data buffers.
+        name: "amd_iommu_nvme",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1b36:0010 (nvme): domain ",
+            ": translated (4-level tables at 0x",
+            "disk: NVMe at ",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // usb_net with the xHCI controller in a domain of its own: its
+        // rings, contexts, scratchpad and every transfer's buffer mapped;
+        // 64 KiB echoed through a USB Ethernet adapter (USB_NET_SCENARIOS).
+        name: "amd_iommu_usb",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1b36:000d (xhci): domain ",
+            ": translated (4-level tables at 0x",
+            "usb: CDC-ECM on port",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // Devices behind PCI bridges (IOMMU_BRIDGE_SCENARIOS): a
+        // conventional pci-bridge and a PCIe-to-PCI bridge, each with
+        // virtio-rngs behind it. QEMU's IVRS gives each bus an alias
+        // range (the pci-bridge's own id; the PCIe-to-PCI bridge's
+        // secondary bus, device 0); each device's domain is set on its
+        // alias and the fault check (`pcitest=iommu_fault`) faults only
+        // through it; the two behind one bridge share a domain
+        // (`iommu_shared`).
+        name: "amd_iommu_alias",
+        cmdline: "qemu_exit pcitest=iommu_fault,iommu_shared stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "-02:1f.7 (alias range): their requests carry 02:00.0's id (behind a bridge)",
+            "-03:1f.7 (alias range): their requests carry 00:04.0's id (behind a bridge)",
+            "iommu: 0xfed80000: event log on its interrupt: MSI vector ",
+            "iommu: 02:03.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "IVRS alias range entry), its requests carrying 02:00.0's id",
+            "iommu: 03:04.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "IVRS alias range entry), its requests carrying 00:04.0's id",
+            "pcitest: iommu_fault: ok",
+            ": domain 2, shared with 02:03.0: served by 0xfed80000",
+            "pcitest: iommu_shared: 02:03.0 and 02:05.0 (both 02:00.0) answered through domain 2",
+            "iommu: 02:03.0: left domain 2, which 02:05.0 keep",
+            "pcitest: iommu_shared: 02:05.0 still answered through domain 2 after 02:03.0 let go",
+            "iommu: 02:05.0 (pcitest): back to passthrough, domain 2 freed",
+            "pcitest: iommu_shared: ok",
+            "boot: stopping after boot phase pci (stop_after)",
         ],
     },
     Scenario {
@@ -21070,6 +21231,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("virtio_gpu_reset", "gui_test"),
     ("amd_iommu_gpu", "gui_test"),
     ("amd_iommu_disk", "disk_test"),
+    ("amd_iommu_ahci", "disk_test"),
+    ("amd_iommu_nvme", "disk_test"),
     ("gala_cli", "gala_cli_test"),
     ("gala_mcp", "mcp_test"),
     ("net_reset", "go_http"),
@@ -22388,6 +22551,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("touch", "needs a screen and QEMU's virtio-multitouch-pci, touched through QMP"),
     ("usb_tablet", "needs a screen and xHCI with QEMU's usb-tablet, moved through QMP"),
     ("usb_net", "needs xHCI and a USB network adapter"),
+    ("amd_iommu_usb", "needs xHCI and a USB network adapter, and QEMU's AMD-Vi IOMMU"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
@@ -24154,6 +24318,9 @@ fn run_vm_once(
     }
     if PCI_SCENARIOS.contains(&iso_scenario(iso)) {
         add_pci_test_devices(&mut cmd, iso_scenario(iso));
+    }
+    if IOMMU_BRIDGE_SCENARIOS.contains(&iso_scenario(iso)) {
+        add_bridged_rngs(&mut cmd);
     }
     // The sound device's output, written by QEMU and checked after the
     // run (SOUND_SCENARIOS).
@@ -30028,7 +30195,8 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
 
 /// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
 /// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
-const USB_NET_SCENARIOS: &[&str] = &["usb_net", "usb_dhcp_link", "nic_hotplug_test"];
+const USB_NET_SCENARIOS: &[&str] =
+    &["usb_net", "usb_dhcp_link", "nic_hotplug_test", "amd_iommu_usb"];
 
 /// QEMU's usb-net on netdev `n0`, on its own xHCI controller: device
 /// `nic0`, with the MAC address QEMU gives its first card (one added
@@ -30642,8 +30810,34 @@ const PCI_SCENARIOS: &[&str] = &[
 
 /// Scenarios whose machine has QEMU's AMD-Vi IOMMU (`add_iommu`;
 /// ARCHITECTURE "DMA remapping (AMD-Vi)").
-const IOMMU_SCENARIOS: &[&str] =
-    &["amd_iommu", "amd_iommu_fault", "amd_iommu_net", "amd_iommu_disk", "amd_iommu_gpu"];
+const IOMMU_SCENARIOS: &[&str] = &[
+    "amd_iommu",
+    "amd_iommu_fault",
+    "amd_iommu_net",
+    "amd_iommu_disk",
+    "amd_iommu_gpu",
+    "amd_iommu_ahci",
+    "amd_iommu_nvme",
+    "amd_iommu_usb",
+    "amd_iommu_alias",
+];
+
+/// IOMMU scenarios with devices behind PCI bridges (`add_bridged_rngs`).
+const IOMMU_BRIDGE_SCENARIOS: &[&str] = &["amd_iommu_alias"];
+
+/// Virtio-rngs behind PCI bridges: two behind a PCIe-to-PCI bridge (on a
+/// root port; its bus's requests carry the secondary bus's device 0) and
+/// one behind a conventional pci-bridge on the root bus (its bus's carry
+/// the bridge's own id), each sent through the IOMMU (IOMMU_VIRTIO_DEVICES'
+/// globals) - QEMU's IVRS lists both buses as alias ranges.
+fn add_bridged_rngs(cmd: &mut Command) {
+    cmd.args(["-device", "pcie-root-port,id=gala_rp9,chassis=9"]);
+    cmd.args(["-device", "pcie-pci-bridge,id=gala_pb,bus=gala_rp9"]);
+    cmd.args(["-device", "virtio-rng-pci,bus=gala_pb,addr=3"]);
+    cmd.args(["-device", "virtio-rng-pci,bus=gala_pb,addr=5"]);
+    cmd.args(["-device", "pci-bridge,id=gala_cb,chassis_nr=5"]);
+    cmd.args(["-device", "virtio-rng-pci,bus=gala_cb,addr=4"]);
+}
 
 /// The virtio devices xtask gives a machine, each made to send its DMA
 /// through the IOMMU in IOMMU_SCENARIOS (`iommu_platform=on`: QEMU's
@@ -30731,7 +30925,9 @@ enum Controller {
 const DISK_CONTROLLERS: &[(&str, Controller)] = &[
     ("disk_test_ahci", Controller::Ahci),
     ("disk_reset_ahci", Controller::Ahci),
+    ("amd_iommu_ahci", Controller::Ahci),
     ("disk_test_nvme", Controller::Nvme),
+    ("amd_iommu_nvme", Controller::Nvme),
     ("disk_reset_nvme", Controller::Nvme),
     ("persist_nvme", Controller::Nvme),
     ("hwreport_uefi", Controller::UsbStorage),
@@ -30878,6 +31074,26 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
     DiskScenario {
         // disk_test with virtio-blk in an IOMMU domain (IOMMU_SCENARIOS).
         name: "amd_iommu_disk",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // disk_test on AHCI in an IOMMU domain (IOMMU_SCENARIOS).
+        name: "amd_iommu_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // disk_test on NVMe in an IOMMU domain (IOMMU_SCENARIOS).
+        name: "amd_iommu_nvme",
         size: 16 << 20,
         host_mib: None,
         setup: disk_test_setup,
@@ -35307,9 +35523,16 @@ fn judge_log_inner(
             Err("a process address space was not freed".into())
         }
         // A user/lx program: its output and exit status exactly as real
-        // Linux's (its expected.txt).
+        // Linux's (its expected.txt); a Linux test built for Windows: its
+        // lines that must be Linux's.
         _ => {
-            lx_expect::check_boot(scenario.name, twin_base(scenario.name), scenario.cmdline, serial)
+            lx_expect::check_boot(
+                scenario.name,
+                twin_base(scenario.name),
+                scenario.cmdline,
+                serial,
+            )?;
+            lx_expect::check_windows_twin(scenario.name, serial)
         }
     }
 }

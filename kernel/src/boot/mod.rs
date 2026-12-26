@@ -332,9 +332,9 @@ pub struct BootInfo {
     /// PCI segment 0's ECAM window, from the MCFG (Limine boots only):
     /// aarch64's way to PCI configuration space (`arch::pci_config`).
     pub pci_ecam: Option<acpi::Ecam>,
-    /// The AMD-Vi IOMMUs the firmware's IVRS lists (Limine boots, or a
-    /// handover's FIRMWARE section): logged, not enabled yet.
-    pub ivrs: Option<acpi::Ivrs>,
+    /// The firmware's IVRS table (Limine boots, or a handover's FIRMWARE
+    /// section): the AMD-Vi IOMMUs, read by `iommu::init`.
+    pub ivrs: Option<&'static [u8]>,
     /// How PSCI is called, from the FADT (Limine boots on aarch64):
     /// starting the CPUs the bootloader did not.
     pub psci: Option<acpi::Psci>,

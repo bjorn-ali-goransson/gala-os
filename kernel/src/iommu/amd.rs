@@ -47,6 +47,9 @@ pub struct Unit {
     /// The longest a COMPLETION_WAIT took, in ns (for the state dump).
     pub slowest_wait_ns: u64,
     pub waits: u64,
+    /// Whether an entry written to the event log interrupts
+    /// (EventIntEn: `set_event_interrupt`).
+    event_interrupt: bool,
 }
 
 impl Unit {
@@ -78,6 +81,7 @@ impl Unit {
             sequence: 0,
             slowest_wait_ns: 0,
             waits: 0,
+            event_interrupt: false,
         })
     }
 
@@ -109,9 +113,28 @@ impl Unit {
         self.regs.write64(format::REG_CONTROL, control | format::CONTROL_IOMMU_EN);
     }
 
+    /// Makes an entry written to the event log (or its overflow) signal
+    /// the unit's interrupt, or stop signalling it (EventIntEn); the MSI
+    /// it signals is its PCI function's, which the caller routes first.
+    pub fn set_event_interrupt(&mut self, on: bool) {
+        self.event_interrupt = on;
+        let control = self.control();
+        let control = if on {
+            control | format::CONTROL_EVENT_INT_EN
+        } else {
+            control & !format::CONTROL_EVENT_INT_EN
+        };
+        self.regs.write64(format::REG_CONTROL, control);
+    }
+
+    pub fn event_interrupt(&self) -> bool {
+        self.event_interrupt
+    }
+
     /// Turns translation, the command buffer and the event log off:
     /// every device's DMA reaches physical memory untranslated again.
     pub fn disable(&mut self) {
+        self.event_interrupt = false;
         self.regs.write64(format::REG_CONTROL, 0);
     }
 
@@ -187,6 +210,10 @@ impl Unit {
     /// meanwhile (events were lost: the flag is cleared and the log
     /// started again).
     pub fn take_events(&mut self, mut f: impl FnMut([u64; 2])) -> bool {
+        // EventLogInt cleared (RW1C) before the tail is read: an entry
+        // written after this sets it again and interrupts again, so none
+        // is left unread until the next one.
+        self.regs.write64(format::REG_STATUS, format::STATUS_EVENT_LOG_INT);
         let tail = self.regs.read64(format::REG_EVENT_TAIL) as usize & 0x7fff0;
         while self.event_head != tail && tail < format::RING_BYTES {
             let at = self.event_head;

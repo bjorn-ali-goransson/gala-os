@@ -276,7 +276,7 @@ has a section under "Open items".
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; mstsc on real Windows as the reference next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
-| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`; built from source: `lx_radv_src`; for Windows with gala's winsys: `radv_win`, presenting to a window: `radv_wsi`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU driver with virtio devices in translated domains and faults logged); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
+| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`; built from source: `lx_radv_src`; for Windows with gala's winsys: `radv_win`, presenting to a window: `radv_wsi`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU driver with the virtio, AHCI, NVMe and xHCI devices in translated domains, aliases behind bridges and IVMD ranges from the IVRS, and faults logged on the unit's MSI); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`), Bulk-Only mass storage for the hardware report (`hwreport_uefi`, `hwreport_bios`); next device interrupts, hubs, sticks as disks |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
@@ -1976,7 +1976,14 @@ The user-space proof above the GPU driver is in place too:
 llama.cpp b8681 that generates 32 tokens greedily from a pinned model
 (stories260K) through ggml's Vulkan backend, the Khronos loader and
 Mesa's lavapipe (Vulkan on the CPU; LINUX_ROOTS "llama"), the tokens
-real Linux's bit for bit (ARCHITECTURE "llama.cpp on lavapipe").
+real Linux's bit for bit (ARCHITECTURE "llama.cpp on lavapipe"). Its
+Windows twin is in place as well: `llama_win_vulkan` runs the same
+program built for Windows (`user/llama_win_test`) on llama.cpp b8681
+built for Windows from source (`cargo xtask llama`: mingw-w64, ggml's
+CPU and Vulkan backends, cached by CI's `llama` job) through the
+Khronos loader on lavapipe for Windows, and its prompt, tokens and text
+are the Linux run's line for line (ARCHITECTURE "llama.cpp for
+Windows").
 
 The generic kernel prerequisites that need no card are
 done, each with its scenario on QEMU's devices (ARCHITECTURE "Devices",
@@ -1988,14 +1995,21 @@ mapped whole in 1 GiB pages (`pci_bar64`); write-combining mappings
 through the PAT (`wc_map`); MSI-X routed to the local APIC, counted,
 masked and pending (`msix_test`); the AMD-Vi IOMMU driver
 (ARCHITECTURE "DMA remapping (AMD-Vi)"): its units brought up from the
-IVRS with every device in passthrough, a COMPLETION_WAIT answered
-(`amd_iommu`), each virtio device in a translated domain of its own
-whose tables map only the queues and buffers its driver allocates
+IVRS with every device in passthrough, a COMPLETION_WAIT answered, the
+IVHD's device entries read (which unit serves which ids, the aliases)
+and the event log on the unit's MSI (`amd_iommu`); each virtio device
+and the AHCI, NVMe and xHCI controllers in a translated domain of their
+own whose tables map only the queues and buffers their driver allocates
 (`DmaRegion::for_device`), unmapped and invalidated before they are
-freed (`amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu`: net_echo,
-disk_test and virtio_gpu_reset translated), and a deliberate
-IO_PAGE_FAULT read from the event log and logged (`amd_iommu_fault`).
-No driver of the card's yet.
+freed (`amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu`,
+`amd_iommu_ahci`, `amd_iommu_nvme`, `amd_iommu_usb`: net_echo,
+disk_test, virtio_gpu_reset and a USB adapter's echo translated); a
+device behind a PCI bridge given its domain on the id its requests
+carry, the devices behind one bridge sharing it (`amd_iommu_alias`);
+the IVMD ranges that name a device mapped one to one into its domain
+(host-tested: QEMU's IVRS has none); and a deliberate IO_PAGE_FAULT
+read from the event log on the unit's interrupt and logged
+(`amd_iommu_fault`). No driver of the card's yet.
 
 **Next** (each stage test first; the tests and "done when" of each are
 in ARCHITECTURE "AMD compute driver"):
@@ -2023,8 +2037,8 @@ in ARCHITECTURE "AMD compute driver"):
   hang recovery to VK_ERROR_DEVICE_LOST: a Vulkan compute shader's
   results match Linux's bit for bit.
 - A5. llama.cpp's Vulkan build generating tokens on one card
-  (`llama_test`, with RADV in lavapipe's place): the same
-  tokens as Linux with greedy decoding, tokens per second within 5% of
+  (`llama_test` and its Windows build, with RADV and RADV for Windows
+  in lavapipe's place): the same tokens as Linux with greedy decoding, tokens per second within 5% of
   Linux in the same VM shape; the IH's MSI-X (`arch::msix`, done)
   instead of polling; SDMA if the measurements ask for it.
 - A6. Both cards (the second passed through as well, or gala on the bare
@@ -2032,14 +2046,10 @@ in ARCHITECTURE "AMD compute driver"):
   Linux's two-card run. On the bare machine the AMD-Vi driver is up
   (ARCHITECTURE "DMA remapping (AMD-Vi)"); what is left of it first:
   the card's driver allocating through `DmaRegion::for_device` in a
-  domain of its own; AHCI, NVMe and xHCI converted the same way (they
-  are in passthrough today); the IVHD's device entries read (aliases
-  behind PCI bridges; which unit serves which device, measured on the
-  Threadripper's four) and the IVMD ranges mapped into their devices'
-  domains (an IVRS with IVMD blocks puts no device in a domain today);
-  the event log on the unit's MSI instead of the 100 ms poll; and a run
-  on the Threadripper itself, whose events have the device ids and
-  addresses QEMU's leave zero.
+  domain of its own; and a run on the Threadripper itself: its four
+  units' IVRS (which unit serves which device, its aliases and IVMD
+  ranges, the first IVMD blocks gala maps), each unit's MSI, and events
+  with the device ids, domains and addresses QEMU's leave out.
 - Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm.
 
 **Development**: one card passed through (VFIO) to a gala VM under QEMU
@@ -6412,16 +6422,17 @@ Next:
    killed at 60 s in one job with nothing printed, 14-18 ms in the
    others; its steps are printed now) -- the stacks say whether a writer
    waits on something the suspended thread holds, which decides whether
-   its expectation narrows. `msvcrt_test`, which died with 0xc0000005 at
-   ntdll.dll+0x10f61 (a read just past a 64 KiB boundary) in every job
-   since the binary that added qsort_s and _set_error_mode, about 250 ms
-   in and before its first line reached the pipe, passes since its
-   stdout is unbuffered and its `_getdrive` check follows the current
-   directory's drive (the runner works on D:). It is in ci-passing.txt,
-   so if the crash returns it fails the job, which then shows the
-   section it was in and every thread's stack. What made the buffered
-   binary crash is not known; its `_dup2` onto fd 1 while stdout still
-   buffered output is the first candidate.
+   its expectation narrows. `msvcrt_test` dies with 0xc0000005 at
+   ntdll.dll+0x10f61 (a read of a wild address) in most jobs since the
+   binary that added qsort_s and _set_error_mode, and exits 0 in some.
+   Its unbuffered sections place the fault in its first one (sscanf,
+   _vsnprintf, setjmp/longjmp), and the faulting thread's stack is the
+   exception dispatcher faulting inside itself (ntdll+0x1662fe <
+   +0x129a8 < +0x102d9 < +0x10f61, again and again), so the fault that
+   started it is at the stack's outer end, which fault.py now shows
+   (the innermost and outermost frames of a deep stack). Its
+   `_getdrive` check follows the current directory's drive (the runner
+   works on D:). It is not in ci-passing.txt until it passes every job.
 4. **KB**'s rest: kernel32's exports of ntrt's runtime symbols
    (`__C_specific_handler`, `_fltused`, `mainCRTStartup`), which
    Windows' has not; the 32-bit kernel32/kernelbase split, asserted as

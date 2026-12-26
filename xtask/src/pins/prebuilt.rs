@@ -562,6 +562,19 @@ pub const PREBUILT: &[Prebuilt] = &[
         ],
         excludes: &[],
     },
+    // llama.cpp's source release b8681 (MIT; ggml 0.9.11 in its tree),
+    // the version of Ubuntu 26.04's libllama0 and libggml0 that
+    // `lx_llama_vulkan` runs (LINUX_ROOTS "llama"): `cargo xtask llama`
+    // builds its Windows DLLs from it (xtask/src/llama.rs, LLAMA_VERSION)
+    // and user/llama_win_test/build.sh takes its headers. GitHub's
+    // archive of the tag, not unpacked; never in the repository.
+    Prebuilt {
+        name: "llama-source",
+        url: "https://github.com/ggml-org/llama.cpp/archive/refs/tags/b8681.tar.gz",
+        checksum: "aa2006c262a3fc43c5a7d214663224ea99a9e7470811f6a24c877d72fb69026a",
+        members: &["b8681.tar.gz"],
+        excludes: &[],
+    },
     // The language model user/lx/llama_test generates tokens with
     // (`lx_llama_vulkan`, ROADMAP AMD): Andrej Karpathy's stories260K
     // (llama2.c's TinyStories model of 260K parameters, 5 layers, its own
@@ -738,6 +751,21 @@ pub const MESA_VERSION: &str = "26.0.3";
 pub const MESA_SOURCE_URL: &str = "https://archive.mesa3d.org/mesa-26.0.3.tar.xz";
 pub const MESA_SOURCE_SHA256: &str =
     "ddb7443d328e89aa45b4b6b80f077bf937f099daeca8ba48cabe32aab769e134";
+
+/// llama.cpp's release that `cargo xtask llama` builds for Windows
+/// (xtask/src/llama.rs; ROADMAP AMD, ARCHITECTURE "llama.cpp for
+/// Windows"): PREBUILT "llama-source", the version Ubuntu's libllama0 is.
+pub const LLAMA_VERSION: &str = "b8681";
+pub const LLAMA_SOURCE: &str = "target/prebuilt/llama-source/b8681.tar.gz";
+
+/// Khronos' Vulkan-Headers (Apache-2.0 OR MIT) that the Windows build of
+/// llama.cpp compiles ggml's Vulkan backend against (its C++ bindings,
+/// vulkan.hpp, are in them): the release of the loader it links,
+/// PREBUILT "vulkan-runtime", and of the headers user/radv_win_test and
+/// user/lx/build.sh pin, cloned by tag and checked by commit.
+pub const VULKAN_HEADERS_URL: &str = "https://github.com/KhronosGroup/Vulkan-Headers";
+pub const VULKAN_HEADERS_TAG: &str = "v1.4.341";
+pub const VULKAN_HEADERS_COMMIT: &str = "b5c8f996196ba4aa6d8f97e52b5d3b6e70f7e4e2";
 
 /// Microsoft's DirectX-Headers (MIT), which Mesa's Windows builds compile
 /// against (its WSI's swapchain): the tag Mesa 26.0.3's
