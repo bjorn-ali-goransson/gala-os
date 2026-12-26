@@ -6405,7 +6405,23 @@ Next:
 3. run-all.ps1's `fault` field: it reads Windows Error Reporting's
    event 1000, which SEM_NOGPFAULTERRORBOX (set by the runner) prevents;
    `user/windows/fault.py`, which debugs the program, gives the same
-   facts. run-all uses that way instead.
+   facts. run-all uses that way instead, with every thread's stack at
+   the fault, and reads a timed-out program's threads' stacks before
+   killing it (`fault.py --stacks`, the report's `stacks` field). Open,
+   for the runs that carry that evidence: `etwlock_test`'s hang (#524:
+   killed at 60 s in one job with nothing printed, 14-18 ms in the
+   others; its steps are printed now) -- the stacks say whether a writer
+   waits on something the suspended thread holds, which decides whether
+   its expectation narrows. `msvcrt_test`, which died with 0xc0000005 at
+   ntdll.dll+0x10f61 (a read just past a 64 KiB boundary) in every job
+   since the binary that added qsort_s and _set_error_mode, about 250 ms
+   in and before its first line reached the pipe, passes since its
+   stdout is unbuffered and its `_getdrive` check follows the current
+   directory's drive (the runner works on D:). It is in ci-passing.txt,
+   so if the crash returns it fails the job, which then shows the
+   section it was in and every thread's stack. What made the buffered
+   binary crash is not known; its `_dup2` onto fd 1 while stdout still
+   buffered output is the first candidate.
 4. **KB**'s rest: kernel32's exports of ntrt's runtime symbols
    (`__C_specific_handler`, `_fltused`, `mainCRTStartup`), which
    Windows' has not; the 32-bit kernel32/kernelbase split, asserted as

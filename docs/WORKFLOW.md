@@ -176,12 +176,35 @@ page measures the same bytes.
     whose skip exits 0 anyway. Each program that ended with an
     exception status is run again under `user/windows/fault.py --report`
     (a debugger: exception code, module+offset, address, the first-chance
-    exceptions before it), into the summary and `faults.md` in the
-    artifact. A fault that does not happen on the first re-run is
+    exceptions before it, and every thread's stack at the fault, the
+    faulting thread first), into the summary and `faults.md` in the
+    artifact. The re-run gets `_NO_DEBUG_HEAP=1`: a process started
+    under a debugger otherwise gets the debug heap, whose different
+    layout hid msvcrt_test's crash in most re-runs. A fault that does
+    not happen on the first re-run is
     sampled a few more times, at most eight runs or 30 seconds, so that
     an intermittent one still leaves an address; the line says which
     attempt it took, and a program that never faults in those runs says
-    so with how many there were. An intermittent fault is a race in
+    so with how many there were and the exit statuses it gave instead.
+    A program still running at run-all's 60 s timeout has its threads'
+    stacks read before it is killed (`fault.py --stacks <pid>`: every
+    thread suspended, then each walked by dbghelp's StackWalk64, with
+    the suspend count of one the program had suspended): the report's
+    `stacks` field is the first thread's top frames, the whole capture
+    is `stacks/<program>.txt` in the artifact and follows what the
+    program printed in `windows-output.txt`, and the summary's "Where
+    the programs that timed out were" lists each with its last line.
+    A hang seen one run in many is only explained by that capture:
+    re-running would most likely not hang. Frames read
+    `module+offset (symbol+displacement)`, the symbol being the nearest
+    export when no PDB is found (no symbol server is used), so it can
+    name a neighbour of an unexported function; the offset is the fact.
+    It reads the program's own threads, not a child's. A test that can
+    hang prints a line per step as it goes, each written at once (an
+    unbuffered `WriteFile`; a C test sets `setvbuf(stdout, NULL,
+    _IONBF, 0)`, since msvcrt buffers a stdout that is a pipe and a
+    crash loses the buffer), so the last line says where it was
+    (`etwlock_test`, `msvcrt_test`). An intermittent fault is a race in
     the test or the system, not the runner's weather: compare the two
     reports program by program (`windows.json` in each artifact), then
     look for what the program reads that another thread may change.
@@ -402,7 +425,8 @@ xtask's 16 MiB scratch disk). CI's windows job is elevated, so its
 report lists them as skipped.
 
 A program that crashes gets a `fault` field
-(`<code> <name> at module+offset`) from `user/windows/fault.py`, which
+(`<code> <name> at module+offset`; its threads' stacks follow its
+output in windows-output.txt) from `user/windows/fault.py`, which
 the runner looks for at `..\windows\fault.py`: it re-runs the program as
 its debugger -- repeating, within a bounded number of runs, while the
 program does not fault, because the exit status already says it did
@@ -410,6 +434,9 @@ once -- because Windows Error Reporting's event 1000 is never
 written for these -- the runner sets `SEM_NOGPFAULTERRORBOX`, and a
 process with that error mode does not report its fault to WER at all.
 Map the offset to a function with the build's PDB of that module. A
+program that runs past the timeout gets a `stacks` field instead (its
+threads at that moment, `fault.py --stacks`; "Before committing", the `windows` job).
+A
 test program's exit 0xc0000409 with no `fault` is usually a Rust panic
 in the program itself (an index out of range, an `unwrap` on `None`):
 ntrt's handler prints `<program>: panic at <file>:<line>:<col>:

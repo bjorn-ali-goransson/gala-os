@@ -112,6 +112,7 @@ memstatus_test
 mlang_test
 msctf_test
 msi_test
+msvcrt_test
 msxml_test
 netapi32_test
 nginx
