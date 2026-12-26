@@ -8090,6 +8090,11 @@ const AARCH64_SCENARIOS: &[&str] = &[
 /// through virtio-input and, where the check takes screendumps, shown on
 /// a virtio-gpu (`aarch64_display`).
 const ARM64_TWINS: &[&str] = &[
+    // The PCI pieces under ROADMAP AMD (MSI-X has no target on aarch64
+    // yet: no msix_test twin).
+    "pci_ecam",
+    "pci_bar64",
+    "wc_map",
     "startup_test",
     "memstatus_test",
     "import_test",
@@ -8740,7 +8745,11 @@ fn x64_start_line(runs: &str) -> &'static str {
 /// Expected lines that are x86-64's machine alone, which a twin does not
 /// expect: the event stream through the virtio console (aarch64 writes
 /// it by semihosting, ARCHITECTURE "The event stream's transport").
-const TWIN_X64_ONLY: &[&str] = &["events: the stream goes through the virtio console at "];
+const TWIN_X64_ONLY: &[&str] = &[
+    "events: the stream goes through the virtio console at ",
+    // The IVRS is read on x86-64 alone.
+    "iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of",
+];
 
 /// Every scenario: BASE_SCENARIOS and, for each ARM64_TWINS entry, its
 /// twin `arm_<name>` (its expected lines through TWIN_MACHINE_FACTS).
@@ -9193,8 +9202,13 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     let cpus = telemetry::vm_cpus(iso).to_string();
     // A machine with no PS/2 controller at all (NO_I8042_SCENARIOS), as
     // laptops whose keyboard and mouse are USB alone are built.
-    let machine =
-        if NO_I8042_SCENARIOS.contains(&iso_scenario(iso)) { "q35,i8042=off" } else { "q35" };
+    let machine = if NO_I8042_SCENARIOS.contains(&iso_scenario(iso)) {
+        "q35,i8042=off"
+    } else if PC_MACHINE_SCENARIOS.contains(&iso_scenario(iso)) {
+        "pc"
+    } else {
+        "q35"
+    };
     cmd.args(["-machine", machine, "-cpu", "max", "-m", &format!("{memory}M"), "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
     // A USB keyboard and mouse on QEMU's xHCI controller.
@@ -9302,7 +9316,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "gic: CPU 1: GICv3",
             "smp: 2 CPUs online (2 reported by the bootloader, 2 in the MADT",
             "syscall: personality nt dispatches to nt::syscalls",
-            "pci: configuration space through the MCFG's ECAM at 0x4010000000 (segment 0, buses 0-255)",
+            "pci: configuration space through the MCFG's ECAM at 0x4010000000 (segment 0, buses 0-255; extended configuration space reachable)",
             "disk: virtio-blk at 00:",
             "net: virtio-net at 00:",
             "net: link up, ",
@@ -20360,6 +20374,118 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[BOOT_OK_MARKER, "selftest: "],
     },
     Scenario {
+        // ROADMAP AMD's prerequisites, step 1: configuration space through
+        // the MCFG's ECAM on x86-64 (q35), PCI Express's extended space
+        // reached and each function's extended capabilities walked and
+        // logged (PCI_SCENARIOS: a root port and a virtio-rng behind it,
+        // AER on both).
+        name: "pci_ecam",
+        cmdline: "qemu_exit stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "pci: configuration space through the MCFG's ECAM at ",
+            "(segment 0, buses 0-255; extended configuration space reachable)",
+            // The root port and the virtio-rng behind it, and their
+            // extended capabilities (AER; the root port's ACS).
+            " 1b36:000c class 06.04 (bridge): BAR0 mem32 0x",
+            "; extended AER@0x100 ACS@0x148",
+            " 1af4:1044 class 00.ff: BAR1 mem32 0x",
+            " PCIe@0x40; extended AER@0x100",
+            "MSI-X: 2 vectors, table in BAR1 at 0x0, pending bits in BAR1 at 0x800",
+            // ivshmem-plain's 64-bit BAR, as the firmware set it.
+            " 1af4:1110 class 05.00: BAR0 mem32 0x",
+            ", BAR2 mem64 pref 0x",
+            " functions, 2 with extended capabilities",
+            "iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // The fallback: i440fx has no MCFG (PC_MACHINE_SCENARIOS), so
+        // configuration space is reached through ports 0xcf8/0xcfc, no
+        // extended space; MSI-X works the same (its capability is in the
+        // first 256 bytes).
+        name: "pci_ports",
+        cmdline: "qemu_exit pcitest=msix stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "pci: configuration space through I/O ports 0xcf8/0xcfc (no MCFG: no extended configuration space)",
+            " 1af4:1005 class 00.ff: ",
+            " functions, 0 with extended capabilities (extended configuration space not reachable)",
+            "msix: 00:03.0 1af4:1005: MSI-X enabled, 2 vectors (table in BAR1 at 0x0), all masked",
+            "pcitest: msix: 8 requests answered, 8 interrupts on vector 0x50",
+            "pcitest: msix: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 2: a 64-bit prefetchable BAR of 32 GiB (ivshmem-plain's, the
+        // size of an R9700's VRAM with resizable BAR) placed above 4 GiB,
+        // sized, mapped whole uncached in 1 GiB pages, written and read
+        // back at both ends and 4 GiB in.
+        name: "pci_bar64",
+        cmdline: "qemu_exit pcitest=bar64 stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            ": 256 bytes",
+            " BAR2 mem64 pref 0x",
+            ": 32 GiB, above 4 GiB",
+            "pcitest: BAR2 mapped uncached at 0x",
+            ": 32 1 GiB, 0 2 MiB, 0 4 KiB pages",
+            "pcitest: bar64: 4 dwords written and read back (the last at offset 0x7fffffffc, physical 0x",
+            "pcitest: bar64: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 3: the same BAR mapped write-combining (the PAT's entry 5),
+        // the mapping's type checked, pages written, flushed, read back.
+        name: "wc_map",
+        cmdline: "qemu_exit pcitest=wc stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " BAR2 mem64 pref 0x",
+            ": 32 GiB, above 4 GiB",
+            "pcitest: BAR2 mapped write-combining at 0x",
+            ": 32 1 GiB, 0 2 MiB, 0 4 KiB pages",
+            "pcitest: wc: 2 pages written write-combining, flushed and read back",
+            "pcitest: wc: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 5's start: QEMU's AMD-Vi IOMMU (amd-iommu on q35) found
+        // through the firmware's IVRS and logged, not enabled.
+        name: "amd_iommu",
+        cmdline: "qemu_exit stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x10, flags 0x",
+            "): PCI function 00:02.0 of segment 0, its capability at 0x40, ",
+            "iommu: IVRS: 2 IOMMU block(s), 0 memory block(s), 40-bit physical addresses, ",
+            "; not enabled (devices' DMA is not remapped)",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 4: MSI-X on a virtio-rng: the table mapped, entry 0 routed
+        // to a vector on the boot CPU's local APIC, the request queue
+        // pointed at it; every answer an interrupt, counted; an answer
+        // while masked left pending and delivered on unmask.
+        name: "msix_test",
+        cmdline: "qemu_exit pcitest=msix stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "msix: 01:00.0 1af4:1044: MSI-X enabled, 2 vectors (table in BAR1 at 0x0), all masked",
+            "msix: 01:00.0: entry 0 -> vector 0x50 on APIC id 0 (address 0xfee00000, data 0x50)",
+            "pcitest: msix: 8 requests answered, 8 interrupts on vector 0x50",
+            "pcitest: msix: a request answered while masked: pending, no interrupt; delivered when unmasked (9 in all, 0 stray)",
+            "msix: 01:00.0: MSI-X disabled, its vectors given back",
+            "pcitest: msix: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
         name: "fault-ud",
         cmdline: "qemu_exit fault=ud",
         exit_status: QEMU_EXIT_FAILURE,
@@ -21048,6 +21174,7 @@ fn own_devices(name: &str) -> bool {
         USB_SERIAL_SCENARIOS,
         SOUND_SCENARIOS,
         SOUND_CAPTURE_SCENARIOS,
+        PCI_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -23566,6 +23693,9 @@ fn run_vm_once(
     }
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
+    }
+    if PCI_SCENARIOS.contains(&iso_scenario(iso)) {
+        add_pci_test_devices(&mut cmd, iso_scenario(iso));
     }
     // The sound device's output, written by QEMU and checked after the
     // run (SOUND_SCENARIOS).
@@ -29960,6 +30090,54 @@ fn serve_page() -> Result {
         HOST_PAGE.len()
     );
     out.write_all(response.as_bytes()).and_then(|()| out.flush()).map_err(|e| e.to_string())
+}
+
+/// Scenarios with QEMU's PCI test devices (`add_pci_test_devices`; the
+/// kernel's `pcitest=` checks, ROADMAP AMD's prerequisites), and of those
+/// the one on i440fx (`pc`: no MCFG, configuration space through ports
+/// 0xcf8/0xcfc alone; `PC_MACHINE_SCENARIOS`).
+const PCI_SCENARIOS: &[&str] = &[
+    "pci_ecam",
+    "pci_bar64",
+    "wc_map",
+    "msix_test",
+    "pci_ports",
+    "arm_pci_ecam",
+    "arm_pci_bar64",
+    "arm_wc_map",
+    "amd_iommu",
+];
+
+/// Scenarios on QEMU's i440fx machine (`pc`) instead of q35.
+const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports"];
+
+/// The size of ivshmem-plain's 64-bit BAR: a Radeon AI PRO R9700's VRAM
+/// with resizable BAR (ARCHITECTURE "AMD compute driver"), backed by RAM
+/// QEMU reserves nothing for (`reserve=off`: only the pages the guest
+/// touches are the host's). pci-testdev's `membar` would do, but QEMU
+/// 11.1 refuses one above 8 GiB.
+const PCI_TEST_BAR: &str = "32G";
+
+/// QEMU's PCI test devices: a PCI Express root port with a virtio-rng
+/// behind it (AER on: both have extended capabilities; the virtio-rng has
+/// MSI-X), and an ivshmem-plain whose BAR 2 is 64-bit, prefetchable and
+/// `PCI_TEST_BAR` long, which the firmware places above 4 GiB. On i440fx
+/// (no PCI Express) the virtio-rng is on the root bus.
+fn add_pci_test_devices(cmd: &mut Command, scenario: &str) {
+    // QEMU's AMD-Vi IOMMU (amd_iommu), its own PCI function, before the
+    // devices it would translate for.
+    if scenario == "amd_iommu" {
+        cmd.args(["-device", "amd-iommu"]);
+    }
+    if PC_MACHINE_SCENARIOS.contains(&scenario) {
+        cmd.args(["-device", "virtio-rng-pci"]);
+    } else {
+        cmd.args(["-device", "pcie-root-port,id=gala_rp1,chassis=1"]);
+        cmd.args(["-device", "virtio-rng-pci,bus=gala_rp1,aer=on"]);
+    }
+    cmd.arg("-object")
+        .arg(format!("memory-backend-ram,id=gala_bar,size={PCI_TEST_BAR},reserve=off"));
+    cmd.args(["-device", "ivshmem-plain,memdev=gala_bar"]);
 }
 
 /// A virtio-gpu (modern virtio-pci) as the only display, at 1280 x 800
@@ -37497,11 +37675,18 @@ mod health {
     fn a_twin_drops_the_x64_only_lines() {
         let twin = scenarios().iter().find(|s| s.name == "arm_import_cost").unwrap();
         let base = scenarios().iter().find(|s| s.name == "import_cost").unwrap();
+        // Each x64-only line its scenario has is gone from the twin, and
+        // nothing else is (a line the scenario lacks is not a twin's
+        // business: TWIN_X64_ONLY lists lines of several scenarios).
+        let mut dropped = 0;
         for line in TWIN_X64_ONLY {
-            assert!(base.expect.contains(line), "{line}");
+            if base.expect.contains(line) {
+                dropped += 1;
+            }
             assert!(!twin.expect.contains(line), "{line}");
         }
-        assert_eq!(twin.expect.len(), base.expect.len() - 1);
+        assert!(dropped > 0, "import_cost has none of TWIN_X64_ONLY's lines");
+        assert_eq!(twin.expect.len(), base.expect.len() - dropped);
     }
 
     #[test]

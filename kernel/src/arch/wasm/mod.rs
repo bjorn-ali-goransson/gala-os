@@ -19,6 +19,7 @@ pub mod debugcon;
 pub mod handover;
 pub mod hotpatch;
 pub mod interrupts;
+pub mod msi;
 pub mod paging;
 pub mod pci_config;
 pub mod percpu;

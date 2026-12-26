@@ -240,15 +240,44 @@ pub fn kernel_text() -> Range<u64> {
 /// Maps `len` bytes of device memory at physical `phys` (Device-nGnRnE)
 /// and returns the virtual address corresponding to `phys`.
 pub fn map_mmio(phys: u64, len: u64) -> Result<u64, PagingError> {
+    map_device(phys, len, crate::mm::paging::CacheMode::Uncached).map(|(virt, _)| virt)
+}
+
+/// Maps `len` bytes of device memory at physical `phys` with memory type
+/// `cache` (uncached for registers, write-combining for a frame buffer or
+/// VRAM aperture) and returns the virtual address corresponding to `phys`
+/// and the pages used (4 KiB, 2 MiB, 1 GiB): the virtual address is
+/// placed for large pages (`mm::paging::device_placement`).
+pub fn map_device(
+    phys: u64,
+    len: u64,
+    cache: crate::mm::paging::CacheMode,
+) -> Result<(u64, [u64; 3]), PagingError> {
     let start = phys / PAGE_SIZE * PAGE_SIZE;
-    let size = (phys + len).next_multiple_of(PAGE_SIZE) - start;
-    let virt = MMIO_NEXT.fetch_add(size, Ordering::Relaxed);
-    if virt + size > MMIO_WINDOW.end {
-        return Err(PagingError::MmioWindowFull);
-    }
-    with_space(|m| m.map_range(virt, start, size, PageFlags::MMIO, &mut alloc_table))
+    let size = phys
+        .checked_add(len)
+        .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE))
+        .ok_or(PagingError::MmioWindowFull)?
+        - start;
+    let mut next = MMIO_NEXT.load(Ordering::Relaxed);
+    let virt = loop {
+        let virt = crate::mm::paging::device_placement(next, start, size)
+            .filter(|v| v.checked_add(size).is_some_and(|end| end <= MMIO_WINDOW.end))
+            .ok_or(PagingError::MmioWindowFull)?;
+        match MMIO_NEXT.compare_exchange_weak(
+            next,
+            virt + size,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break virt,
+            Err(now) => next = now,
+        }
+    };
+    let flags = PageFlags { cache, ..PageFlags::MMIO };
+    let pages = with_space(|m| m.map_range(virt, start, size, flags, &mut alloc_table))
         .ok_or(PagingError::NotInitialized)??;
-    Ok(virt + (phys - start))
+    Ok((virt + (phys - start), pages))
 }
 
 /// Maps one 4 KiB kernel page. The page must not be mapped already.

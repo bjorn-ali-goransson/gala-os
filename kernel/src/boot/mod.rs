@@ -332,6 +332,9 @@ pub struct BootInfo {
     /// PCI segment 0's ECAM window, from the MCFG (Limine boots only):
     /// aarch64's way to PCI configuration space (`arch::pci_config`).
     pub pci_ecam: Option<acpi::Ecam>,
+    /// The AMD-Vi IOMMUs the firmware's IVRS lists (Limine boots, or a
+    /// handover's FIRMWARE section): logged, not enabled yet.
+    pub ivrs: Option<acpi::Ivrs>,
     /// How PSCI is called, from the FADT (Limine boots on aarch64):
     /// starting the CPUs the bootloader did not.
     pub psci: Option<acpi::Psci>,
@@ -580,6 +583,7 @@ fn collect_handover(entry: HandoverEntry) -> Result<BootInfo, BootError> {
             acpi::ClockTables::default()
         },
         pci_ecam: (rsdp != 0).then(|| acpi::read_mcfg(hhdm, rsdp)).flatten(),
+        ivrs: (rsdp != 0).then(|| acpi::read_ivrs(hhdm, rsdp)).flatten(),
         psci: (rsdp != 0).then(|| acpi::read_psci(hhdm, rsdp)).flatten(),
         // The SMBIOS entry point was the first boot's firmware memory,
         // which the record does not carry: a handed-over kernel has no
@@ -749,6 +753,7 @@ pub fn collect(handover: Option<HandoverEntry>) -> Result<BootInfo, BootError> {
             REQUESTS.rsdp.response().map_or(0, |r| r.address),
         ),
         pci_ecam: acpi::read_mcfg(hhdm_offset, REQUESTS.rsdp.response().map_or(0, |r| r.address)),
+        ivrs: acpi::read_ivrs(hhdm_offset, REQUESTS.rsdp.response().map_or(0, |r| r.address)),
         psci: acpi::read_psci(hhdm_offset, REQUESTS.rsdp.response().map_or(0, |r| r.address)),
         smbios: read_smbios(),
         rsdp: REQUESTS.rsdp.response().map_or(0, |r| r.address),

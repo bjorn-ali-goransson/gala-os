@@ -84,8 +84,9 @@ itself.** In order:
 
 **Also started (the owner): item AMD**, gala's own compute driver
 for AMD's Radeon AI PRO R9700 under RADV, for llama.cpp: A0 (RADV for
-gala without a card) done; A1 (the card found in a VM it is passed
-through to) next.
+gala without a card) done; A1's kernel prerequisites that need
+no card (ECAM, large BARs, write-combining, MSI-X) done; A1 (the card
+found in a VM it is passed through to) next.
 
 **Then (the owner): Microsoft Office, item OF, with everything it
 depends on.** It goes before the list below (work in flight finishes:
@@ -273,7 +274,7 @@ has a section under "Open items".
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
 | RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; mstsc on real Windows as the reference next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
-| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof, A1 next |
+| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU found, not enabled); A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`), Bulk-Only mass storage for the hardware report (`hwreport_uefi`, `hwreport_bios`); next device interrupts, hubs, sticks as disks |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
@@ -1912,6 +1913,18 @@ llama.cpp b8681 that generates 32 tokens greedily from a pinned model
 Mesa's lavapipe (Vulkan on the CPU; LINUX_ROOTS "llama"), the tokens
 real Linux's bit for bit (ARCHITECTURE "llama.cpp on lavapipe").
 
+The generic kernel prerequisites that need no card are
+done, each with its scenario on QEMU's devices (ARCHITECTURE "Devices",
+"Device interrupts: MSI-X"): PCI configuration space through the MCFG's
+ECAM on x86-64 too, extended capabilities walked and logged for every
+function, resizable BARs read (`pci_ecam`; the ports as i440fx's
+fallback, `pci_ports`); 64-bit BARs above 4 GiB sized and a 32 GiB one
+mapped whole in 1 GiB pages (`pci_bar64`); write-combining mappings
+through the PAT (`wc_map`); MSI-X routed to the local APIC, counted,
+masked and pending (`msix_test`); the AMD-Vi IOMMU found through the
+IVRS and logged, not enabled (`amd_iommu`). No driver of the card's
+yet.
+
 **Next** (each stage test first; the tests and "done when" of each are
 in ARCHITECTURE "AMD compute driver"):
 - A0's rest: RADV built from source (the pinned Mesa 26.2.5,
@@ -1921,9 +1934,12 @@ in ARCHITECTURE "AMD compute driver"):
 - A1. The card found in a VM it is passed through to: BARs (resizable
   BAR as the host left it), registers mapped, the reset a previous owner
   makes necessary, the VBIOS, the IP discovery table, the firmware files
-  and their versions in the boot log, the card in `gala gpu`. Needs the
-  ECAM on x86-64 (extended capabilities) and write-combining mappings.
-  Measures and records how the card comes back across VM restarts.
+  and their versions in the boot log, the card in `gala gpu`. Stands on
+  the prerequisites above (ECAM, large BARs, write-combining); what is
+  left is the card's own code (`kernel/src/gpu/amd/`), its first real
+  Resizable BAR capability (QEMU emulates none: the parser is only
+  host-tested) and `gala gpu`. Measures and records how the card comes
+  back across VM restarts.
 - A2. The PSP loads its sOS and every IP's firmware; the SMU answers
   (versions, metrics, power limit); a second boot after a VM restart
   comes up too.
@@ -1939,10 +1955,11 @@ in ARCHITECTURE "AMD compute driver"):
 - A5. llama.cpp's Vulkan build generating tokens on one card
   (`llama_test`, with RADV in lavapipe's place): the same
   tokens as Linux with greedy decoding, tokens per second within 5% of
-  Linux in the same VM shape; MSI-X instead of polling; SDMA if the
-  measurements ask for it.
+  Linux in the same VM shape; the IH's MSI-X (`arch::msix`, done)
+  instead of polling; SDMA if the measurements ask for it.
 - A6. Both cards (the second passed through as well, or gala on the bare
-  machine, which needs an AMD-Vi IOMMU driver first): llama.cpp's layer
+  machine, which needs an AMD-Vi IOMMU driver first: the IVRS is read
+  today, the IOMMU not enabled): llama.cpp's layer
   split across two devices, compared with Linux's two-card run.
 - Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm; the
   Windows build of RADV as the Vulkan ICD Windows programs find.

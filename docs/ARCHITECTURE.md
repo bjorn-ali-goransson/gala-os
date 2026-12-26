@@ -154,9 +154,13 @@ provides (the module names neutral code uses):
   the context switch), `backtrace` (`walk`, `walk_trap`), `cpu`
   (interrupt masking, halting, `hw_random`), the console and debug
   ports, `qemu::exit`, the kernel handover's machine part, PS/2.
-- **Devices**: `port` and `pci_config` (x86-64: I/O ports and the 0xcf8
-  mechanism; aarch64: no ports, the MCFG's ECAM window); `arch::pci` and
-  `arch::virtio` are shared by every architecture on top of them.
+- **Devices**: `port` and `pci_config` (x86-64: the MCFG's ECAM window
+  where there is one, else I/O ports and the 0xcf8 mechanism; aarch64:
+  no ports, the ECAM window alone; the window itself is the shared
+  `arch::ecam`), `msi` (x86-64: vectors lent to MSI-X and their local
+  APIC messages; aarch64: none yet); `arch::pci`, `arch::msix` and
+  `arch::virtio` are shared by every architecture on top of them, and
+  `paging::map_device` maps device memory uncached or write-combining.
 
 The personalities' ABIs are per architecture too, outside `arch` (they
 are Windows' and Linux's, not the machine's): `nt::abi` (x64: the
@@ -3253,6 +3257,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenarios `dhcp_test`, `wow64_dhcp_test`) |
 | `dhcp_max_lease=<s>` | with `net=dhcp`, every lease is held for at most `s` seconds (smoltcp's `set_max_lease_duration`): the client renews at half of it and the interface records report the capped lifetime. For tests of a renewal, which QEMU's server (a day's lease) would put 12 hours away; logged `net: dhcp: leases capped at N s (dhcp_max_lease)`, a value that is no number of seconds above 0 (or the word without `net=dhcp`) warned of and ignored (scenarios `dhcp_renew`, `handover_dhcp_renew`) |
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
+| `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
@@ -3648,8 +3653,8 @@ timer and its calibration below, in `arch/x86_64/timer.rs` and
 ### Device interrupts: the I/O APIC
 
 `arch::x86_64::ioapic` (x86-64 only) carries the ISA interrupts a
-driver asks for; nothing else is routed through it yet (PCI devices
-are polled or use MSI where they have it). The first time a driver
+driver asks for; nothing else is routed through it (PCI devices are
+polled, or interrupt through MSI-X: "Device interrupts: MSI-X" below). The first time a driver
 routes an interrupt (`ioapic::bring_up`, under the `ioapic` lock) it reads the MADT's I/O APIC entries (type 1:
 id, address, first GSI; at most 4) and its interrupt source overrides
 (type 2, bus 0: ISA IRQ to GSI with polarity and trigger; at most 16)
@@ -3670,6 +3675,45 @@ driver enables it)`); without a MADT I/O APIC nothing is routed and
 the driver that asked logs why (`IoApicError`) and what it loses. The first user is the
 serial driver's UART ("Serial ports"). aarch64's GIC routes no device
 interrupt yet.
+
+### Device interrupts: MSI-X
+
+A PCI function's MSI-X (PCI Local Bus specification, "MSI-X Capability
+and Table Structure") is taken by the driver that owns the function,
+through `arch::msix::Msix` (architecture-neutral): the capability
+parsed (`pci::MsixCapability`: the table's size, its BAR and offset, the
+pending bits' BAR and offset; host-tested), the table and the pending
+bits mapped uncached after checking that they lie inside their BARs
+(sized), MSI-X enabled with the function masked while every entry is
+masked, then the function mask cleared. `route(entry, callback)`
+programs one entry with a message the architecture lends
+(`arch::msi::allocate`) and unmasks it; `set_masked` masks and
+unmasks it (a masked entry's message waits as its pending bit, `pending`,
+and is sent on unmask); `taken(entry)` counts its interrupts. Dropping
+the `Msix` masks the routed entries, disables MSI-X and gives the
+vectors back; the device must have stopped signalling first (reset, or
+its own vector registers cleared), as for `dma`.
+
+x86-64's `msi` lends vectors 0x50-0xdf (above the ISA range, below the
+IPIs and the spurious vector), at most 8 entries per function
+(`msix::MAX_ROUTED`), all to the boot CPU: the message address is
+0xfee0_0000 with the APIC id in bits 19:12 (physical destination; an id
+above 255 cannot be named without interrupt remapping and is refused,
+`MsiError::Destination`), the data the vector (fixed, edge). One handler
+serves them all: it counts the vector, calls its owner's callback and
+ends it at the local APIC; an interrupt on a vector not lent counts as
+stray. aarch64 has no MSI target yet (the GIC takes MSIs through an ITS
+or a GICv2m frame, which gala has no driver for): `allocate` fails with
+`MsiError::Unsupported`, and drivers poll there.
+
+virtio queues ask for no interrupts by default; `ModernDevice::route_queue`
+points a queue at an MSI-X entry (queue_msix_vector, read back: a
+device that cannot use it answers NO_VECTOR, `InitError::VectorRefused`)
+and clears the queue's NO_INTERRUPT hint. No driver of gala's uses it
+yet (they all still poll); `pcitest=msix` does, on a virtio-rng (the
+scenarios `msix_test` on q35 and `pci_ports` on i440fx). The first
+driver to take its interrupts this way is to be the AMD driver's IH
+(ROADMAP AMD, A5).
 
 ### Calibration
 
@@ -12574,17 +12618,76 @@ only. ROADMAP N1 (TCP/IP and sockets) and N2 (Nginx) are the items.
 ### Devices
 
 - `arch::pci`: configuration space through the architecture's
-  `pci_config` (x86-64: ports 0xcf8/0xcfc; aarch64: segment 0's ECAM
-  window from the MCFG, mapped once before the drivers enumerate, every
-  read seeing no device without it), brute-force enumeration (bus 0-255,
-  functions 1-7 only for multifunction devices). x86-64 keeps the ports
-  although q35 has an MCFG: they need no table, and a kernel handed over
-  from one that wrote no FIRMWARE section has none. After a handover
-  aarch64 reads the MCFG again through the record's FIRMWARE section
-  (the RSDP). The boot log names the mechanism (`pci:
-  configuration space through ...`). The firmware (SeaBIOS, OVMF or
-  AAVMF) has assigned the BARs; the kernel only turns on memory decoding
-  and bus mastering.
+  `pci_config`: segment 0's ECAM window from the MCFG (`arch::ecam`,
+  shared by both architectures: each function's 4 KiB, PCI Express's
+  extended space 0x100-0xfff included), mapped once before the drivers
+  enumerate. x86-64 uses it where the firmware gave an MCFG (q35) and
+  falls back to ports 0xcf8/0xcfc otherwise: on i440fx (no MCFG), for a
+  kernel handed over from one that wrote no FIRMWARE section, and
+  before `pci_config::init`, and when the window does not answer the
+  host bridge's ids as the ports do (an MCFG that names no real window
+  would otherwise hide every device: the window is then not used, and
+  the warning says what each answered); the ports reach the first 256 bytes only,
+  so extended space reads as all ones and no extended capability is
+  seen. aarch64 has the window alone (every read sees no device without
+  it). After a handover both read the MCFG again through the record's
+  FIRMWARE section (the RSDP). Brute-force enumeration (bus 0-255,
+  functions 1-7 only for multifunction devices). The boot log names the
+  mechanism (`pci: configuration space through ...`), then lists every
+  function (`arch::pci::log_inventory`): ids and class, each BAR as the
+  firmware set it (kind, prefetchable, address; not sized, since sizing
+  writes to a device whose driver may not be gala's), its capabilities
+  and extended capabilities by name and offset, its MSI-X table, each
+  BAR its Resizable BAR capability lists (current size and the sizes it
+  can take: read, never changed, since moving a BAR means re-assigning
+  the bridges' windows, which the firmware owns), and the count. The
+  firmware (SeaBIOS, OVMF or AAVMF) has assigned the BARs; the kernel
+  only turns on memory decoding and bus mastering.
+- BARs: `Function::bar` decodes one (I/O, 32- or 64-bit memory,
+  prefetchable, its address; a 64-bit BAR above 4 GiB as well);
+  `memory_bar_len` sizes it (all ones written to both halves of a
+  64-bit BAR with memory decoding off, the size read back, the BAR
+  restored), only by the driver that owns the function. A BAR is mapped
+  whole through `arch::mmio` (`Mmio::bar` uncached, for registers;
+  `Mmio::bar_write_combining` write-combining, for a VRAM aperture);
+  `paging::map_device` places the virtual address congruent to the
+  physical one modulo the largest page the length allows
+  (`mm::paging::device_placement`, host-tested), so a 32 GiB BAR is 32
+  1 GiB pages. The MMIO window is 1 TiB of kernel address space,
+  bump-allocated and never freed: room for both of the target host's
+  32 GiB cards and every register BAR.
+- Write-combining: x86-64's PAT (programmed by `paging::init` and on
+  every AP: WB, WT, UC-, UC, WP, WC, UC-, UC, so `CacheMode`'s value is
+  the PAT index, host-tested with the PTE bits that select it) has WC at
+  entry 5; aarch64's MAIR_EL1 has Normal non-cacheable (0x44) at the
+  same index. Stores to a write-combining window are gathered and reach
+  the device late and in any order; `Mmio::flush_writes` (a full fence:
+  x86-64's `mfence` drains the buffers) orders them before a doorbell.
+  A physical range is mapped with one memory type only (a WC and a UC
+  alias of the same page are never made).
+- `pcitest=` (`kernel/src/pcitest.rs`): boot checks of these pieces on
+  QEMU's devices (xtask's `PCI_SCENARIOS`: a PCIe root port with a
+  virtio-rng behind it, AER on both; an ivshmem-plain whose BAR 2 is 64-bit,
+  prefetchable and 32 GiB, the R9700's VRAM, backed by RAM QEMU reserves
+  nothing for). Scenarios `pci_ecam` (the window, extended capabilities
+  walked), `pci_ports` (i440fx: the ports), `pci_bar64` (the 32 GiB BAR
+  above 4 GiB sized, mapped uncached in 1 GiB pages, written and read
+  back at its start, 4 GiB in, the middle and the end), `wc_map` (the
+  same BAR write-combining: the mapping's type checked, a page at each
+  end written, flushed, read back), `msix_test` ("Device interrupts:
+  MSI-X") and `amd_iommu` (below); the first three have aarch64 twins.
+  pci-testdev's `membar` would serve for the BAR, but QEMU 11.1 refuses
+  one above 8 GiB.
+- The AMD-Vi IOMMU: the firmware's IVRS (`boot::acpi::parse_ivrs`,
+  host-tested: IVinfo's address sizes, each hardware definition block's
+  type, flags, the IOMMU's PCI function, capability offset, register
+  base, segment and device entries, the memory definition blocks
+  counted) is read at boot on x86-64 and logged (`iommu: AMD-Vi at
+  ...`); nothing is enabled, so every device's DMA still reaches all of
+  memory. Scenario `amd_iommu` (QEMU's `amd-iommu` on q35). Enabling
+  it (device tables, I/O page tables per device, interrupt remapping) is
+  what gala on the bare machine needs before untrusted programs use a
+  card (ROADMAP AMD).
 - `arch::virtio`: virtio's modern PCI interface only (`ModernDevice`:
   the common, notify and device-configuration structures in memory
   BARs, found through vendor capabilities), for every driver (disk,
@@ -27345,10 +27448,10 @@ PSP, SMU, [display], GFX, SDMA, [video], MES), with what gala takes:
    aperture (64-bit prefetchable: 256 MiB without resizable BAR, all
    32 GiB with it), BAR2 the doorbells, BAR5 the registers, the
    expansion ROM the VBIOS. Registers and doorbells are mapped
-   uncached, VRAM write-combining (gala maps only uncached today:
-   write-combining needs the PAT). Resizable BAR is a PCIe extended
-   capability (offset 0x100 and up), which needs the ECAM on x86-64,
-   where gala uses ports 0xcf8/0xcfc today ("Devices"); amdgpu resizes
+   uncached, VRAM write-combining (`Mmio::bar_write_combining`,
+   "Devices"). Resizable BAR is a PCIe extended capability (offset
+   0x100 and up), read through the ECAM ("Devices": the boot log's
+   `pci: <addr> resizable BAR0 ...` line); amdgpu resizes
    BAR0 itself when the firmware has not, gala does not (moving a BAR
    means re-assigning the bridges' windows) and expects the firmware or
    the development host to have done it (below); without it the driver
@@ -27386,8 +27489,8 @@ PSP, SMU, [display], GFX, SDMA, [video], MES), with what gala takes:
    address, and the L2's protection-fault status register says what.
 6. **IH** (`ih_v7_0`): the interrupt ring in system memory; each entry
    names client, source, ring, VMID, PASID and data. gala polls it at
-   first (it routes no MSI or MSI-X yet: "Device interrupts"); MSI-X
-   comes in A5.
+   first; its MSI-X (`arch::msix`, "Device interrupts: MSI-X") is taken
+   in A5.
 7. **PSP** (`psp_v14_0`, `amdgpu_psp.c`): if the sOS is not alive the
    bootloader loads it (with the parts its image header lists: key
    database, SPL, system driver); then the kernel-mode ring (in GART),
@@ -27579,8 +27682,9 @@ registers lavapipe.
   to the VM's memory (VFIO); inside the VM, with no virtual IOMMU, a
   driver or firmware bug could reach any of the guest's memory, which
   is accepted for development. On bare metal gala needs an AMD-Vi
-  driver (the IVRS table) before untrusted programs use the card: a
-  named step in ROADMAP AMD.
+  driver before untrusted programs use the card: a named step in
+  ROADMAP AMD (the IVRS is read and logged today, nothing enabled:
+  "Devices").
 - VRAM and GTT are charged to the process (R6) and every table is
   bounded, so a program cannot exhaust the kernel through the device.
   The firmware is checked against its pinned SHA-256 at load, and the
@@ -27650,10 +27754,18 @@ fake gfx1201 that answers the info queries and compiles shaders but
 runs nothing. The later stages replace the shim's answers with gala's
 kernel.
 
-**Prerequisites in gala** for the stages: the ECAM on x86-64 (extended
-capabilities: resizable BAR, AER), write-combining mappings through the
-PAT, 64-bit BARs of tens of GiB mapped (the kernel's address space has
-room), MSI-X (A5), an AMD-Vi driver (bare metal).
+**Prerequisites in gala** for the stages ("Devices", "Device
+interrupts: MSI-X"), each with its scenario on QEMU's devices: the ECAM
+on x86-64 with extended capabilities walked and resizable BARs read
+(`pci_ecam`; the ports as the fallback, `pci_ports`), 64-bit BARs
+above 4 GiB sized and a 32 GiB one mapped whole in 1 GiB pages
+(`pci_bar64`), write-combining mappings through the PAT (`wc_map`),
+MSI-X routed to the local APIC (`msix_test`), all done; the AMD-Vi
+IOMMU is found through the IVRS and logged (`amd_iommu`), not enabled:
+the driver that enables it (bare metal, A6) is still to come. QEMU
+has no emulated device with a Resizable BAR capability (only VFIO's
+passthrough shows a real one), so that parser is host-tested and meets
+its first real capability on the card.
 
 | Stage | Content | Tests | Done when |
 |---|---|---|---|

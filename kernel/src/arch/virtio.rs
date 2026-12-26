@@ -10,7 +10,9 @@
 //! posted here, which is why this lives in `arch`: the queues own their
 //! memory, and the device is reset before that memory is freed. Drivers
 //! (`net::virtio_net`) use the safe API: post a slot, notify, pop used.
-//! No interrupts: drivers poll.
+//! Drivers poll (their queues ask for no interrupts); a queue can be
+//! given an MSI-X entry (`ModernDevice::route_queue`, over `arch::msix`),
+//! which also asks its device to interrupt.
 
 use super::dma::DmaRegion;
 use super::pci::Function;
@@ -93,6 +95,14 @@ impl Virtqueue {
 
     pub fn slot_size(&self) -> usize {
         self.slot_size
+    }
+
+    /// Asks the device to interrupt when it uses a buffer (`on`), or not
+    /// (the default: the available ring's NO_INTERRUPT flag, a hint the
+    /// device may ignore).
+    fn set_interrupts(&mut self, on: bool) {
+        let n = usize::from(self.size);
+        self.rings.write(16 * n, if on { 0 } else { AVAIL_F_NO_INTERRUPT });
     }
 
     /// Whether the device holds any slot (has not used it yet).
@@ -238,6 +248,12 @@ pub enum InitError {
         queue: u16,
         offset: u64,
     },
+    /// The device read back another MSI-X entry than the one written for
+    /// queue `queue` (it has fewer, or could not use it): `read`.
+    VectorRefused {
+        queue: u16,
+        read: u16,
+    },
 }
 
 /// Whether a queue's notify address, `queue_notify_off` times the
@@ -299,6 +315,7 @@ const C_NUM_QUEUES: usize = 0x12;
 const C_DEVICE_STATUS: usize = 0x14;
 const C_QUEUE_SELECT: usize = 0x16;
 const C_QUEUE_SIZE: usize = 0x18;
+const C_QUEUE_MSIX_VECTOR: usize = 0x1a;
 const C_QUEUE_ENABLE: usize = 0x1c;
 const C_QUEUE_NOTIFY_OFF: usize = 0x1e;
 const C_QUEUE_DESC: usize = 0x20;
@@ -591,6 +608,28 @@ impl ModernDevice {
         self.queue_notify[i] = notify_off;
         self.write(C_QUEUE_ENABLE, 1u16);
         self.queues[i] = Some(queue);
+        Ok(())
+    }
+
+    /// Has queue `index` (set up) signal MSI-X table entry `entry` when
+    /// the device uses a buffer, and asks it to (virtio 1.2, 4.1.4.3:
+    /// queue_msix_vector, read back: a device that cannot use the entry
+    /// answers NO_VECTOR). The function's MSI-X is the caller's
+    /// (`arch::msix::Msix`, enabled and the entry routed).
+    pub fn route_queue(&mut self, index: u16, entry: u16) -> Result<(), InitError> {
+        let i = usize::from(index);
+        if i >= MAX_QUEUES || self.queues[i].is_none() {
+            return Err(InitError::NoQueue(index));
+        }
+        self.write(C_QUEUE_SELECT, index);
+        self.write(C_QUEUE_MSIX_VECTOR, entry);
+        let read: u16 = self.read(C_QUEUE_MSIX_VECTOR);
+        if read != entry {
+            return Err(InitError::VectorRefused { queue: index, read });
+        }
+        if let Some(q) = self.queues[i].as_mut() {
+            q.set_interrupts(true);
+        }
         Ok(())
     }
 

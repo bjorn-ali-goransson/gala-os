@@ -56,6 +56,14 @@ pub fn map_mmio(_phys: u64, _len: u64) -> Result<u64, PagingError> {
     Err(PagingError::NotInitialized)
 }
 
+pub fn map_device(
+    _phys: u64,
+    _len: u64,
+    _cache: crate::mm::paging::CacheMode,
+) -> Result<(u64, [u64; 3]), PagingError> {
+    Err(PagingError::NotInitialized)
+}
+
 pub fn map_kernel_page(_virt: u64, _frame: Frame, _flags: PageFlags) -> Result<(), PagingError> {
     Err(PagingError::NotInitialized)
 }
