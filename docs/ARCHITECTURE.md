@@ -27836,9 +27836,59 @@ of the kernel is.
   the kernel (heap sizes, the PCI bus, firmware versions) are its table's,
   not a real R9700's (32 GiB, device ID 0x7551); nothing runs on a GPU.
   Ubuntu's RADV links libLLVM (138 MB, for its disassembler and LLVM
-  back end; ACO is RADV's own), so the root is large. The next stages
-  replace the shim's answers with gala's kernel driver and a RADV built
-  from source; their design is the AMD compute driver's.
+  back end; ACO is RADV's own), so the root is large; the build from
+  source below needs none of it. The kernel's render node replaces the
+  shim's answers ("The kernel interface (A4)").
+
+#### RADV built from source
+
+The same RADV built by gala from Mesa's source release, which gala's
+own winsys (Windows) needs and which frees the Linux side from
+Ubuntu's libLLVM (`cargo xtask mesa`, `xtask/src/mesa.rs`).
+
+- **What is built**: Mesa 26.0.3, the version of Ubuntu 26.04's RADV
+  (pins::prebuilt MESA_VERSION; the tarball's SHA-256 is the one
+  Ubuntu's source package records for the same file), with RADV and
+  nothing else: `-Dvulkan-drivers=amd`, no Gallium driver, OpenGL,
+  layer, tool or video codec, ACO with `-Dllvm=disabled` (LLVM is only
+  RADV's alternative back end and the disassembler's: ACO disassembles
+  gfx12 itself, so "Final Assembly" is still there), drirc built in
+  (`-Dxmlconfig=disabled`: no expat), no subproject fetched
+  (`--wrap-mode=nodownload`), `--buildtype=release -Db_ndebug=true` as
+  Ubuntu's. Linux: no window system (`-Dplatforms=`: compute needs
+  none, and no X11 or Wayland library is linked), the shader cache with
+  zlib, the library and its manifest under `/usr/local` (a locally
+  built Mesa beside the distribution's), linked against libdrm,
+  libdrm_amdgpu, libelf, zlib and the C++ runtime only -- the "radv"
+  root's own libraries, whose Ubuntu development packages are the
+  build's sysroot (pins::debs MESA_BUILD_DEBS), so the host's versions do
+  not matter (24.04's libdrm is older than Mesa 26.0 accepts).
+- **Where it lives**: built, never checked in or published. Each build
+  is in `~/.cache/gala-mesa/<key>`, the key a hash of everything that
+  decides it (the source's checksum, the options, the patches, gala's
+  sources, the build packages); `cargo xtask mesa --key` prints it and
+  CI's `mesa` job builds once and caches by it, the other jobs restore
+  that cache and build for themselves when it is missing. The
+  scenarios' copy is staged from the cache into
+  `target/prebuilt/radv-src` (`fetch_prebuilt`), building first when
+  the cache has none. `build-info.txt` beside the files names the key,
+  options, patches and compilers; a failed build leaves its tree and
+  `meson-logs/` in `target/mesa-build/<build>`.
+- **The test**: `lx_radv_src` runs `user/lx/radv_test` on the kernel's
+  render node (`amdgpu=sim`) with this RADV in place of Ubuntu's
+  (`VK_DRIVER_FILES` names its manifest alone, `LD_LIBRARY_PATH` finds
+  its library first; the rest of the root is "radv"'s). Its transcript
+  (`user/lx/radv_test/lx_radv_src.txt`) is real Linux's (`lx-expect`
+  runs the same build over the drm-shim) and `lx_radv`'s line for line
+  but one, which differs by nature: `driverInfo = Mesa 26.0.3`, where
+  Ubuntu's build carries its package version (`26.0.3-1ubuntu1`, from
+  the `VERSION` file its rules write). Device, heaps, queues,
+  extensions and ACO's statistics, the code's hash among them, are the
+  same: the same compiler source compiled the same shader.
+- **Limits**: 19 MB (Ubuntu's is 18 MB without its 138 MB libLLVM);
+  RADV's LLVM back end (`RADV_DEBUG=llvm`) is not there. The build
+  takes about 2 minutes on 4 CPUs and under 1 GB of disk while it
+  runs (the tree is removed after).
 
 #### llama.cpp on lavapipe (the user-space proof)
 

@@ -1070,6 +1070,62 @@ pub const DEBS_ARM64: &[(&str, &str)] = &[
     ),
 ];
 
+/// What `cargo xtask mesa` builds Linux's RADV against (xtask/src/mesa.rs):
+/// Ubuntu 26.04's development packages of the libraries RADV links, and
+/// those libraries, unpacked into the build's own sysroot, so that the
+/// driver is compiled against the headers of the very libraries
+/// LINUX_ROOTS "radv" ships it with, whatever the host has installed
+/// (24.04's libdrm is older than Mesa 26.0 accepts). `files` is unused:
+/// the whole package is unpacked.
+pub const MESA_BUILD_DEBS: &[Deb] = &[
+    Deb {
+        pool: "main/libd/libdrm/libdrm-dev_2.4.131-1_amd64.deb",
+        sha256: "cfec0a51730336538df6c2bbb4f5b473bdcac9281def27981edbdccec99a9be9",
+        files: &[],
+    },
+    Deb {
+        pool: "main/libd/libdrm/libdrm2_2.4.131-1_amd64.deb",
+        sha256: "b87e6f715d0795a88b53fbe268004a1acbd0d728da0cc0ab9108aff5ab4e1929",
+        files: &[],
+    },
+    Deb {
+        pool: "main/libd/libdrm/libdrm-amdgpu1_2.4.131-1_amd64.deb",
+        sha256: "f992d3b87be69d160d433626e2144f6446946143cb83bdc71adef71766783de0",
+        files: &[],
+    },
+    Deb {
+        pool: "main/z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1ubuntu3_amd64.deb",
+        sha256: "601b9f92a04ea9ff7de6f60f60c34f2e2743f9c478125ac9e413f29a1fa728d9",
+        files: &[],
+    },
+    Deb {
+        pool: "main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1ubuntu3_amd64.deb",
+        sha256: "c45bbbf9c87457d90b8ba38720c5f01b9388c380d40f303c26f5c4953932da26",
+        files: &[],
+    },
+    Deb {
+        pool: "main/e/elfutils/libelf-dev_0.194-4_amd64.deb",
+        sha256: "5a67bec4ff050ae031206f05e4d6ea79aa15b1d1dbd503bdac955966aa7a8699",
+        files: &[],
+    },
+    Deb {
+        pool: "main/e/elfutils/libelf1t64_0.194-4_amd64.deb",
+        sha256: "c2feae172b14d2a8317348023c5e0b6572314c097a9f7b8225c62b0988cc8d92",
+        files: &[],
+    },
+    // libelf.pc requires libzstd's (Requires.private).
+    Deb {
+        pool: "main/libz/libzstd/libzstd-dev_1.5.7+dfsg-3_amd64.deb",
+        sha256: "6d81369284ba3fd094f635fe6b9f8dfc71baaca36c1f758fe62244839e25ecf0",
+        files: &[],
+    },
+    Deb {
+        pool: "main/libz/libzstd/libzstd1_1.5.7+dfsg-3_amd64.deb",
+        sha256: "34365d611ccf1f717f90a92fbe52ed96ae1829ab9be363c68a83563322797f8f",
+        files: &[],
+    },
+];
+
 pub const LINUX_ROOTS: &[LinuxRoot] = &[
     LinuxRoot {
         // GTK 3 (3.24.52) and its whole library closure as Ubuntu 26.04 LTS

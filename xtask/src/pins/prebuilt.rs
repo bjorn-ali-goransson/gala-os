@@ -726,3 +726,15 @@ pub const AMDGPU_FIRMWARE: &[(&str, &str)] = &[
     ("amdgpu/sdma_7_0_1.bin", "73c29e1c1714ebc95d2221ba56e187910902891593010653bf9518937e414a59"),
     ("amdgpu/smu_14_0_3.bin", "7624724231b0986b59f59705e7c854c482193f6b3b591ebdda58cb62af81c010"),
 ];
+
+/// Mesa's source release that gala builds RADV from (`cargo xtask mesa`,
+/// xtask/src/mesa.rs; ROADMAP AMD): the version Ubuntu 26.04's RADV is
+/// (LINUX_ROOTS "radv"), so the source-built driver and Ubuntu's answer
+/// the same. The SHA-256 is the one Ubuntu's source package records for
+/// its `mesa_26.0.3.orig.tar.xz` (mesa_26.0.3-1ubuntu1.dsc), which is
+/// this file byte for byte; Mesa's release notes leave theirs "TBD".
+/// Fetched into `target/prebuilt/mesa-source/`, never in the repository.
+pub const MESA_VERSION: &str = "26.0.3";
+pub const MESA_SOURCE_URL: &str = "https://archive.mesa3d.org/mesa-26.0.3.tar.xz";
+pub const MESA_SOURCE_SHA256: &str =
+    "ddb7443d328e89aa45b4b6b80f077bf937f099daeca8ba48cabe32aab769e134";

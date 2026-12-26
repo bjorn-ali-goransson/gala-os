@@ -58,6 +58,7 @@ mod galavm;
 mod gentrace;
 mod lint;
 mod lx_expect;
+mod mesa;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
@@ -84,7 +85,7 @@ mod sound;
 mod triage;
 mod trust;
 
-use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot};
+use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot, MESA_BUILD_DEBS};
 use pins::prebuilt::{
     AMDGPU_FIRMWARE, AMDGPU_FIRMWARE_COMMIT, AMDGPU_FIRMWARE_TAG, AMDGPU_FIRMWARE_URL,
     OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
@@ -134,6 +135,19 @@ fn fetch_debs() -> Result {
                 fetch_deb(&deb, arm64)?;
             }
         }
+    }
+    // What `cargo xtask mesa` builds Linux's RADV against (amd64 only).
+    for deb in MESA_BUILD_DEBS {
+        let name = deb.pool.rsplit('/').next().unwrap_or(deb.pool).to_string();
+        if !wanted.insert(name.clone()) {
+            continue;
+        }
+        if cache.join(&name).exists() {
+            have += 1;
+        } else {
+            fetched += 1;
+        }
+        fetch_deb(deb, false)?;
     }
     for p in PREBUILT {
         let Some(deb) = ubuntu_deb(p) else { continue };
@@ -1878,6 +1892,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // amdgpu drm-shim, the Khronos loader and their libraries) as a tree.
     ("lx_radv", "user/lx/bin/radv_test", "lx"),
     ("radv", "target/prebuilt/radv/usr/", "usr"),
+    // RADV built from Mesa's pinned source (`cargo xtask mesa linux`,
+    // xtask/src/mesa.rs): the driver and its manifest as a locally built
+    // Mesa installs them, under /usr/local beside Ubuntu's.
+    ("radv_src", "target/prebuilt/radv-src/usr/local/", "usr/local"),
     // llama.cpp's Vulkan backend on Mesa's lavapipe (ROADMAP AMD, the
     // user-space proof): user/lx/llama_test, the model it generates with
     // (PREBUILT "stories260k") and LINUX_ROOTS "llama" (llama.cpp, ggml,
@@ -4850,6 +4868,8 @@ commands:
                compare with Windows: bench [<bench-windows.txt from run-all.ps1>]
   lx-expect    run the Linux test programs (user/lx) on this Linux host and compare
                with their expected.txt: lx-expect [--record] [--no-build] [--runs N] [<test>...]
+  mesa         build Mesa's RADV from its pinned source release into
+               ~/.cache/gala-mesa (ROADMAP AMD): mesa [linux|windows] (default both)
   alloc-audit  find infallible allocations in the kernel's machine code (calls that
                abort on out-of-memory: Vec::clone, collect, ...; clippy cannot see
                them): alloc-audit [kernel ELF] [--all: also growth after try_reserve]
@@ -5030,6 +5050,7 @@ fn main() -> ExitCode {
         }
         Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
         Some("qemu") => build_qemu(),
+        Some("mesa") => mesa::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),
         Some("alloc-audit") => alloc_audit(
@@ -6517,6 +6538,15 @@ fn fetch_prebuilt(path: &str) -> Result {
     let _guard = FETCH.lock().unwrap_or_else(|e| e.into_inner());
     let full = root().join(path);
     let name = path.split('/').nth(2).ok_or(format!("bad prebuilt path {path}"))?;
+    // Mesa's RADV built from source (`cargo xtask mesa`), staged from its
+    // cache.
+    if let Some(b) = match name {
+        "radv-src" => Some(mesa::Build::Linux),
+        "radv-win" => Some(mesa::Build::Windows),
+        _ => None,
+    } {
+        return mesa::stage(b, &root().join("target/prebuilt").join(name));
+    }
     if let Some(r) = LINUX_ROOTS.iter().find(|r| r.name == name) {
         return fetch_linux_root(r, path, false);
     }
@@ -19948,6 +19978,30 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // user/lx/radv_test on the kernel's render node (`amdgpu=sim`) with
+        // RADV built from Mesa's pinned source (ROADMAP AMD, A0's
+        // source build; `cargo xtask mesa linux`: ACO without LLVM) in
+        // place of Ubuntu's: the loader is pointed at its manifest alone
+        // and the library is found first. Its transcript
+        // (user/lx/radv_test/lx_radv_src.txt, real Linux's: lx-expect
+        // runs the same build) is lx_radv's but for driverInfo, which
+        // carries Ubuntu's package version in Ubuntu's build.
+        name: "lx_radv_src",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/radv_test lxargs=./radv_test lxenv=LD_LIBRARY_PATH=/usr/local/lib/x86_64-linux-gnu%20VK_DRIVER_FILES=/usr/local/share/vulkan/icd.d/radeon_icd.json%20MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: renderD128 sim",
+            "gpu: open renderD128 by pid",
+            "stdout: driverInfo = Mesa 26.0.3",
+            "stdout: pipeline: compiled",
+            "gpu: cs pid",
+            "stdout: dispatch: fence signalled",
+            "run: end /lx/radv_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // `gala gpu` (ROADMAP AMD): GalaTasks op 5's report of the sim
         // GPU, the device and its heaps with no open of it.
         name: "gala_gpu",
@@ -20973,6 +21027,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("lx_radv_kernel", "radv"),
     ("lx_radv_kernel", "wayland_client"),
     ("lx_radv_kernel", "glibc"),
+    ("lx_radv_src", "lx_radv"),
+    ("lx_radv_src", "radv"),
+    ("lx_radv_src", "radv_src"),
+    ("lx_radv_src", "wayland_client"),
+    ("lx_radv_src", "glibc"),
 ];
 
 /// Scenarios that also ship the whole 64-bit system a full image has
@@ -36737,9 +36796,15 @@ fn docker_test(args: &[String]) -> Result {
     let qemu_cache = host_home().join(".cache/gala-qemu-docker");
     fs::create_dir_all(&qemu_cache).map_err(|e| format!("{}: {e}", qemu_cache.display()))?;
     let qemu_mount = format!("{}:/root/.cache/gala-qemu", qemu_cache.display());
+    // Mesa's builds (`cargo xtask mesa`) likewise: built in the image,
+    // against its libraries, and kept between runs.
+    let mesa_cache = host_home().join(".cache/gala-mesa-docker");
+    fs::create_dir_all(&mesa_cache).map_err(|e| format!("{}: {e}", mesa_cache.display()))?;
+    let mesa_mount = format!("{}:/root/.cache/gala-mesa", mesa_cache.display());
     let container = |cmd: &mut Command| {
         cmd.args(["run", "--rm", "-v"]).arg(format!("{}:/work", root().display()));
         cmd.arg("-v").arg(&qemu_mount);
+        cmd.arg("-v").arg(&mesa_mount);
         if host_network {
             cmd.args(["--network", "host"]);
         }

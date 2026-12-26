@@ -89,6 +89,8 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
     (checked-in binaries and transcripts must match their sources) and
     `cargo xtask gen-trace && git diff --exit-code user/d2d1
     user/d3d10_1 user/xmllite` ("Generated code").
+  - `mesa` (Ubuntu 26.04): `cargo xtask mesa`, cached by its key
+    ("RADV built from source"); `boot` waits for it.
   - `binaries` (Ubuntu 26.04): every build script `user/binaries.txt`
     names, run with Ubuntu's mingw-w64, clang, lld, Mono and glslang
     packages (`cargo xtask binaries --build`), then an unchanged tree
@@ -1560,8 +1562,10 @@ The AMD compute driver's stage A0 needs no device either: `lx_radv`
 (LINUX_ROOTS "radv", assembled into `target/prebuilt/radv/` on first
 use from `target/prebuilt/debs/`, which `cargo xtask fetch-debs` fills);
 `cargo xtask lx-expect` runs the same program on the host against the
-same files ("Linux test programs" below). There is no RADV build of
-gala's yet: the binaries are Ubuntu's.
+same files ("Linux test programs" below). `lx_radv_src` runs the same
+program on gala's own build of RADV ("RADV built from source" below)
+on the kernel's sim device; its transcript is `lx_radv_src.txt` beside
+expected.txt, which lx-expect records and checks with the same build.
 
 llama.cpp's Vulkan backend generating tokens needs no device either:
 `lx_llama_vulkan` (`cargo xtask boot-test 'lx_llama_vulkan$'`, about
@@ -1949,6 +1953,45 @@ with only the first is built again, and CI's cache key names both).
 - In manual QEMU runs use `-cpu max`: QEMU's default CPU model has no
   RDRAND, and Go programs then fail fast (0xc0000409, ledger:
   `ProcessPrng(no RDRAND)`).
+
+### RADV built from source (ROADMAP AMD)
+
+`cargo xtask mesa [linux|windows]` builds Mesa's RADV from the pinned
+source release (pins::prebuilt `MESA_VERSION`, 26.0.3, the version
+Ubuntu 26.04's RADV is; `MESA_SOURCE_SHA256`) into
+`~/.cache/gala-mesa/<key>` (ARCHITECTURE "RADV built from source"):
+fetched into `target/prebuilt/mesa-source/`, unpacked and patched in
+`target/mesa-build/<build>`, configured with xtask/src/mesa.rs's options,
+built and stripped; the tree is removed after a good build and kept
+after a failed one (its `build/meson-logs/meson-log.txt` is where a
+configure failure is explained). Scenarios that ship it (`lx_radv_src`)
+and `lx-expect` stage it into `target/prebuilt/radv-src`, building it
+first when the cache has none (about 2 minutes on 4 CPUs).
+
+- Tools (Ubuntu): `meson ninja-build glslang-tools python3-mako
+  python3-yaml python3-packaging` (meson 1.4 or newer: 24.04's 1.3 is
+  too old, so on 24.04 `python3 -m venv <dir> && <dir>/bin/pip install
+  meson mako pyyaml packaging` and that directory's `bin` first on
+  PATH), and dpkg-deb. The libraries it links come from
+  pins::debs `MESA_BUILD_DEBS` (Ubuntu 26.04's libdrm, zlib, libelf
+  and zstd development packages, fetched into `target/prebuilt/debs`
+  and unpacked into the build's sysroot), not from the host.
+- The key (`cargo xtask mesa --key`) hashes the source's checksum, the
+  options, `PATCHES` (the files in `xtask/mesa/`), gala's sources and
+  the build packages: any change is a new build under a new name, and
+  `cargo xtask mesa` removes the builds of other keys. There is no
+  version to bump by hand. CI's `mesa` job builds and caches
+  `~/.cache/gala-mesa` under `gala-mesa-<key>-ubuntu-26.04`; `boot` and
+  `linux` restore it and build what it lacks. `docker-test` mounts
+  `~/.cache/gala-mesa-docker` there.
+- Changing Mesa's source: unpack the tarball somewhere outside the
+  repository, `git init` it and commit it as it is, edit, and `git
+  diff` into `xtask/mesa/<name>.patch` under a header saying why;
+  `PATCHES` names it and the builds it applies to, and THIRD_PARTY.md's
+  Mesa row lists it.
+- A newer Mesa is a deliberate change of the pins: the transcripts
+  (`lx_radv_src.txt`, and `lx_radv`'s if Ubuntu's moves too) are
+  recorded again with `lx-expect --record`.
 
 ### gala-um
 
@@ -7799,3 +7842,5 @@ Output under `target/`:
 | `target/lx-expect/<binary>/` | lx-expect's runs and `actual.txt` |
 | `target/next/` | the `handover_next` kernel |
 | `~/.cache/gala-qemu/<version>` | the pinned QEMU |
+| `~/.cache/gala-mesa/<key>` | Mesa's RADV built from source (`cargo xtask mesa`) |
+| `target/mesa-build/<build>` | a failed Mesa build's tree and meson logs |

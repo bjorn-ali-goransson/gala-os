@@ -102,6 +102,11 @@ const NOT_RECORDED: &[(&str, &str)] = &[
 /// `lx_llama_vulkan`).
 struct RootedTest {
     test: &'static str,
+    /// The transcript it is compared with: `<name>.txt` beside the
+    /// source, the one of the gala scenario that runs the same files; None:
+    /// expected.txt. A test may have several entries (radv_test: Ubuntu's
+    /// RADV and the one built from source), each run and compared.
+    transcript: Option<&'static str>,
     /// The LINUX_ROOTS roots, each assembled into `target/prebuilt/<root>/`.
     roots: &'static [&'static str],
     /// Other prebuilt files it reads (`target/prebuilt/<name>/<file>`).
@@ -115,6 +120,7 @@ struct RootedTest {
 const ROOTED_TESTS: &[RootedTest] = &[
     RootedTest {
         test: "radv_test",
+        transcript: None,
         roots: &["radv"],
         files: &[],
         env: &[
@@ -127,8 +133,31 @@ const ROOTED_TESTS: &[RootedTest] = &[
         ],
         timeout: None,
     },
+    // RADV built from Mesa's pinned source (`cargo xtask mesa linux`,
+    // staged into target/prebuilt/radv-src) in place of Ubuntu's, as
+    // `lx_radv_src` runs it on gala; the rest of the root is "radv"'s.
+    RootedTest {
+        test: "radv_test",
+        transcript: Some("lx_radv_src"),
+        roots: &["radv", "radv-src"],
+        files: &[],
+        env: &[
+            (
+                "LD_LIBRARY_PATH",
+                "{prebuilt}/radv-src/usr/local/lib/x86_64-linux-gnu:\
+                 {prebuilt}/radv/usr/lib/x86_64-linux-gnu",
+            ),
+            ("LD_PRELOAD", "{prebuilt}/radv/usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so"),
+            ("VK_DRIVER_FILES", "{prebuilt}/radv-src/usr/local/share/vulkan/icd.d/radeon_icd.json"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+            ("AMDGPU_GPU_ID", "gfx1201"),
+            ("MESA_SHADER_CACHE_DISABLE", "true"),
+        ],
+        timeout: None,
+    },
     RootedTest {
         test: "llama_test",
+        transcript: None,
         roots: &["radv", "llama"],
         files: &["target/prebuilt/stories260k/stories260K.gguf"],
         env: &[
@@ -206,79 +235,99 @@ pub fn lx_expect(args: &[String]) -> Result {
     eprintln!("lx-expect: host kernel {kernel}, {} programs", tests.len());
     let mut failed = Vec::new();
     let mut skipped = 0;
+    let mut compared = 0;
     for test in &tests {
         if let Some((_, why)) = NOT_RECORDED.iter().find(|(t, _)| t == test) {
             eprintln!("lx-expect: {test}: not run on Linux: {why}");
             skipped += 1;
             continue;
         }
-        let expected_path = lx.join(test).join("expected.txt");
-        let mut expected = fs::read_to_string(&expected_path).ok();
-        for binary in [test.clone(), format!("{test}-pie")] {
-            let exe = lx.join("bin").join(&binary);
-            if !exe.exists() {
-                failed.push(format!("{binary}: no binary {} (user/lx/build.sh)", exe.display()));
-                continue;
-            }
-            let dir = target_dir().join("lx-expect").join(&binary);
-            let actual = run(&exe, &dir, test)?;
-            let mut varied = false;
-            for i in 1..runs {
-                let again = run(&exe, &dir, test)?;
-                if again != actual {
-                    let path = dir.join("varied.txt");
-                    let _ = fs::write(&path, &again);
-                    eprintln!(
-                        "lx-expect: {binary}: run {} differs from run 1 (- run 1, + run {}; all of it in {}):",
-                        i + 1,
-                        i + 1,
-                        path.display()
-                    );
-                    eprint!("{}", diff(&actual, &again));
-                    varied = true;
-                    break;
+        // One run per transcript: a rooted test's entries, or expected.txt.
+        let mut variants: Vec<Option<&RootedTest>> =
+            ROOTED_TESTS.iter().filter(|r| r.test == test.as_str()).map(Some).collect();
+        if variants.is_empty() {
+            variants.push(None);
+        }
+        for variant in variants {
+            let transcript = variant.and_then(|v| v.transcript);
+            let expected_path = lx.join(test).join(
+                transcript.map_or_else(|| "expected.txt".to_string(), |t| format!("{t}.txt")),
+            );
+            let mut expected = fs::read_to_string(&expected_path).ok();
+            for binary in [test.clone(), format!("{test}-pie")] {
+                let exe = lx.join("bin").join(&binary);
+                if !exe.exists() {
+                    failed
+                        .push(format!("{binary}: no binary {} (user/lx/build.sh)", exe.display()));
+                    continue;
                 }
-            }
-            if varied {
-                failed.push(format!(
-                    "{binary}: not deterministic over {runs} runs (kernel {kernel})"
-                ));
-                continue;
-            }
-            if record && binary == *test {
-                fs::write(&expected_path, &actual)
-                    .map_err(|e| format!("writing {}: {e}", expected_path.display()))?;
-                eprintln!("lx-expect: {binary}: recorded {}", expected_path.display());
-                expected = Some(actual);
-                continue;
-            }
-            let Some(want) = expected.as_deref() else {
-                failed.push(format!(
-                    "{binary}: no {} (record it: --record)",
-                    expected_path.display()
-                ));
-                continue;
-            };
-            if want == actual {
-                eprintln!("lx-expect: {binary}: ok ({} lines)", actual.lines().count());
-            } else {
-                let actual_path = dir.join("actual.txt");
-                let _ = fs::write(&actual_path, &actual);
-                eprintln!(
-                    "lx-expect: {binary}: MISMATCH on kernel {kernel} with {} (- expected, + actual; all of it in {}):",
-                    expected_path.display(),
-                    actual_path.display()
-                );
-                eprint!("{}", diff(want, &actual));
-                failed.push(format!("{binary}: transcript differs (kernel {kernel})"));
+                let dir = target_dir()
+                    .join("lx-expect")
+                    .join(transcript.map_or_else(|| binary.clone(), |t| format!("{binary}.{t}")));
+                let actual = run(&exe, &dir, test, variant)?;
+                compared += 1;
+                let mut varied = false;
+                for i in 1..runs {
+                    let again = run(&exe, &dir, test, variant)?;
+                    if again != actual {
+                        let path = dir.join("varied.txt");
+                        let _ = fs::write(&path, &again);
+                        eprintln!(
+                            "lx-expect: {binary}: run {} differs from run 1 (- run 1, + run {}; all of it in {}):",
+                            i + 1,
+                            i + 1,
+                            path.display()
+                        );
+                        eprint!("{}", diff(&actual, &again));
+                        varied = true;
+                        break;
+                    }
+                }
+                if varied {
+                    failed.push(format!(
+                        "{binary}: not deterministic over {runs} runs (kernel {kernel})"
+                    ));
+                    continue;
+                }
+                if record && binary == *test {
+                    fs::write(&expected_path, &actual)
+                        .map_err(|e| format!("writing {}: {e}", expected_path.display()))?;
+                    eprintln!("lx-expect: {binary}: recorded {}", expected_path.display());
+                    expected = Some(actual);
+                    continue;
+                }
+                let Some(want) = expected.as_deref() else {
+                    failed.push(format!(
+                        "{binary}: no {} (record it: --record)",
+                        expected_path.display()
+                    ));
+                    continue;
+                };
+                if want == actual {
+                    eprintln!(
+                        "lx-expect: {binary}: ok with {} ({} lines)",
+                        expected_path.display(),
+                        actual.lines().count()
+                    );
+                } else {
+                    let actual_path = dir.join("actual.txt");
+                    let _ = fs::write(&actual_path, &actual);
+                    eprintln!(
+                        "lx-expect: {binary}: MISMATCH on kernel {kernel} with {} (- expected, + actual; all of it in {}):",
+                        expected_path.display(),
+                        actual_path.display()
+                    );
+                    eprint!("{}", diff(want, &actual));
+                    failed.push(format!("{binary}: transcript differs (kernel {kernel})"));
+                }
             }
         }
     }
     if failed.is_empty() {
         let run = tests.len() - skipped;
         eprintln!(
-            "lx-expect: {run} programs, {} binaries: all match ({skipped} not run on Linux)",
-            run * 2
+            "lx-expect: {run} programs, {compared} runs of their binaries: all match \
+             ({skipped} not run on Linux)"
         );
         Ok(())
     } else {
@@ -400,7 +449,7 @@ fn close_inherited() {
     }
 }
 
-fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
+fn run(exe: &Path, dir: &PathBuf, name: &str, rooted: Option<&RootedTest>) -> Result<String> {
     let _ = fs::remove_dir_all(dir);
     fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let copy = dir.join(name);
@@ -426,9 +475,7 @@ fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
         command.env("XDG_RUNTIME_DIR", &w.runtime).env("WAYLAND_DISPLAY", WAYLAND_DISPLAY);
     }
     let mut limit = TIMEOUT;
-    if let Some(RootedTest { roots, files, env, timeout, .. }) =
-        ROOTED_TESTS.iter().find(|r| r.test == name)
-    {
+    if let Some(RootedTest { roots, files, env, timeout, .. }) = rooted {
         limit = timeout.unwrap_or(TIMEOUT);
         for linux_root in roots.iter() {
             let tree = format!("target/prebuilt/{linux_root}/usr/");
