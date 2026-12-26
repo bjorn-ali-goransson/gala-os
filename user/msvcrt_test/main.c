@@ -34,7 +34,10 @@
  * RADV for Windows imports: qsort_s (the comparator's context) and
  * _set_error_mode. Built against msvcrt
  * (not mingw's own stdio) by build.sh.
- * Prints "msvcrt_test: ok" or exits with the number of the failing check. */
+ * Prints "msvcrt_test: at <section>, after check N" as it enters each
+ * section, with standard output unbuffered, so that a run which crashes
+ * leaves the section it crashed in as its last line; then
+ * "msvcrt_test: ok", or exits with the number of the failing check. */
 #define _CRT_RAND_S /* rand_s */
 #include <stdio.h>
 #include <stdarg.h>
@@ -82,6 +85,8 @@ static int __cdecl at_exit(void) { return 0; }
 #endif
 
 static int check;
+/* Where the run is, printed before the section's calls are made. */
+#define SECTION(name) printf("msvcrt_test: at %s, after check %d\n", name, check)
 #define CHECK(cond) do { check++; if (!(cond)) { printf("msvcrt_test: check %d (line %d) failed\n", check, __LINE__); fflush(stdout); exit(check); } } while (0)
 
 static int measure(const char *fmt, ...) {
@@ -113,6 +118,7 @@ static void __cdecl begin_thread(void *arg) { InterlockedExchange(&begun, (LONG)
 /* Git for Windows' curl: rand_s, and _sys_errlist/_sys_nerr for its
  * error texts (the same texts as strerror's). */
 static void curl_checks(void) {
+    SECTION("rand_s, _sys_errlist");
     unsigned int a = 0, b = 0;
     CHECK(rand_s(&a) == 0 && rand_s(&b) == 0);
     unsigned int c2 = 0;
@@ -131,6 +137,7 @@ static void curl_checks(void) {
  * _stat64i32 (mingw-w64's _mingw_stat64.h: 64-bit times, a 32-bit
  * size; the 64-bit msvcrt.dll's _stat) and writes nothing past it. */
 static void nginx_checks(void) {
+    SECTION("_stat");
     FILE *f = fopen("ng_stat.txt", "w");
     CHECK(f != NULL && fputs("abcdefg", f) >= 0);
     fclose(f);
@@ -159,6 +166,7 @@ static int __cdecl by_key_desc(void *ctx, const void *a, const void *b) {
 }
 
 static void mesa_checks(void) {
+    SECTION("qsort_s, _set_error_mode");
     int v[9] = {5, 1, 9, 3, 7, 2, 8, 6, 4}, calls = 0;
     qsort_s(v, 9, sizeof v[0], by_key_desc, &calls);
     for (int i = 0; i < 9; i++) CHECK(v[i] == 9 - i);
@@ -176,6 +184,7 @@ static void mesa_checks(void) {
 }
 
 static void filezilla_checks(void) {
+    SECTION("the isw* classes, wcstol and the C locale");
     CHECK(iswspace(L' ') && iswspace(L'\t') && iswspace(L'\n') && !iswspace(L'a'));
     CHECK(iswalpha(L'a') && iswalpha(L'Z') && iswalpha(0xe9) && !iswalpha(L'1'));
     CHECK(iswdigit(L'7') && !iswdigit(L'a'));
@@ -211,6 +220,7 @@ static void filezilla_checks(void) {
     for (unsigned c = 0; c < 256; c++)
         CHECK(_ismbblead(c) == 0);
 
+    SECTION("wcsftime, _wputenv, the wide file functions");
     struct tm tm = {0};
     tm.tm_year = 126; tm.tm_mon = 10; tm.tm_mday = 1;
     tm.tm_hour = 12; tm.tm_min = 34; tm.tm_sec = 56;
@@ -264,6 +274,7 @@ static void filezilla_checks(void) {
     size_t n = wcslen(cwd);
     CHECK(wcsncmp(full, cwd, n) == 0 && wcscmp(full + n, L"\\y.txt") == 0);
 
+    SECTION("_wfindfirst64, _findfirst64, _spawnv");
     CHECK(_wmkdir(L"fz_dir") == 0);
     fclose(fopen("fz_dir\\one.txt", "w"));
     fclose(fopen("fz_dir\\two.txt", "w"));
@@ -290,6 +301,7 @@ static void filezilla_checks(void) {
     remove("fz_dir\\two.txt");
     CHECK(_wrmdir(L"fz_dir") == 0);
 
+    SECTION("_setmaxstdio, _putws, _aligned_malloc");
     CHECK(_getmaxstdio() == 512);
     CHECK(_setmaxstdio(1024) == 1024 && _getmaxstdio() == 1024);
     CHECK(_setmaxstdio(10) == -1 && _getmaxstdio() == 1024);
@@ -299,16 +311,25 @@ static void filezilla_checks(void) {
     void *aligned = _aligned_malloc(100, 64);
     CHECK(aligned != NULL && ((uintptr_t)aligned & 63) == 0);
     _aligned_free(aligned);
+    SECTION("_beginthread, _getdrive, _chdrive");
     CHECK(_beginthread(begin_thread, 0, (void *)5) != (uintptr_t)-1);
     for (int i = 0; i < 1000 && begun == 0; i++)
         Sleep(10);
     CHECK(begun == 5);
-    CHECK(_getdrive() == 3 && _chdrive(3) == 0);
+    /* _getdrive: "the current (default) drive (1=A, 2=B, and so on)"
+     * (learn.microsoft.com, _getdrive) -- the current directory's, which
+     * is not always C: (CI's Windows runner checks out on D:, so this
+     * expected 3 and failed there); _chdrive: 0 when it succeeds. */
+    char drive_cwd[260];
+    CHECK(_getcwd(drive_cwd, sizeof drive_cwd) != NULL && drive_cwd[1] == ':');
+    int drive = (drive_cwd[0] | 0x20) - 'a' + 1;
+    CHECK(drive >= 1 && drive <= 26 && _getdrive() == drive && _chdrive(drive) == 0);
 
     /* What FileZilla Server's GUI (and its wxbase DLL) imports by name:
      * iswlower/iswupper (and the other classes), _wtol (long is 32 bits)
      * and difftime (x64 msvcrt's time_t is 64 bits). Looked up, since
      * mingw's headers make some of them macros or inline functions. */
+    SECTION("iswlower and the rest by name, _wtol, difftime");
     HMODULE crt = GetModuleHandleA("msvcrt.dll");
     typedef int (__cdecl *wclass)(wint_t);
     wclass w_lower = (wclass)GetProcAddress(crt, "iswlower");
@@ -331,6 +352,7 @@ static void filezilla_checks(void) {
 /* What MinGit's git.exe uses (wide strings and paths, startup, a few
  * more), as msvcrt.dll documents them. */
 static void wide_checks(void) {
+    SECTION("wide strings, msvcrt's swprintf");
     wchar_t w[64] = L"ab";
     CHECK(wcscat(w, L"cd") == w && wcscmp(w, L"abcd") == 0);
     CHECK(wcsncat(w, L"efgh", 2) == w && wcscmp(w, L"abcdef") == 0);
@@ -349,6 +371,7 @@ static void wide_checks(void) {
     CHECK(old_swprintf != NULL);
     CHECK(old_swprintf(w, L"%d:%ls", 42, L"ab") == 5 && wcscmp(w, L"42:ab") == 0);
 
+    SECTION("_wmkdir, _wchdir, _wopen, _wchmod, _wmktemp, _wfreopen");
     CHECK(_wmkdir(L"mtw_dir") == 0);
     CHECK(_waccess(L"mtw_dir", 0) == 0);
     CHECK(_wchdir(L"mtw_dir") == 0);
@@ -387,6 +410,7 @@ static void wide_checks(void) {
     remove("mtw_a.txt");
     remove("mtw_b.txt");
 
+    SECTION("__wgetmainargs, __winitenv, iswctype, fscanf, CommandLineToArgvW");
     int argc = 0;
     wchar_t **argv = NULL, **envp = NULL;
     startup_info si = {0};
@@ -426,6 +450,11 @@ static void wide_checks(void) {
 #endif
 
 int main(void) {
+    /* msvcrt buffers a standard output that is a pipe (run-all.ps1's, on
+     * Windows) and a crash loses what the buffer held: unbuffered, every
+     * line is written as it is printed. */
+    setvbuf(stdout, NULL, _IONBF, 0);
+    SECTION("sscanf, _vsnprintf, setjmp/longjmp");
     /* sscanf: conversions, %p round trip, scan sets. */
     int d = 0; unsigned x = 0; char word[16] = ""; double f = 0;
     CHECK(sscanf("12 0x1f abc 3.5", "%d %x %15s %lf", &d, &x, word, &f) == 4);
@@ -452,6 +481,7 @@ int main(void) {
     if (round == 1) { CHECK(got == 7); round = 2; jump_back(0); }
     CHECK(round == 2 && got == 1);
 
+    SECTION("_pipe, _dup2 onto fd 1, _open's lowest descriptor");
     /* _pipe: write, read, end of file once the write end is closed. */
     int fds[2];
     char buf[8];
@@ -483,6 +513,7 @@ int main(void) {
     CHECK(_dup2(saved_in, 0) == 0);
     _close(saved_in);
 
+    SECTION("strings, _controlfp, _snprintf, _snwprintf, a FILE's lock");
     /* Strings and numbers. */
     char list[] = "a,b,,c";
     char *t1 = strtok(list, ","), *t2 = strtok(NULL, ","), *t3 = strtok(NULL, ",");
@@ -553,6 +584,7 @@ int main(void) {
     CHECK(fclose(tmp) == 0);
     CHECK(remove("msvcrt_test.tmp") == 0 && remove("msvcrt_test.tmp") == -1);
 
+    SECTION("strtod, the math functions, printf's floats");
     /* msvcrt's own strtod (mingw's headers send strtod to libmingwex):
      * the end, overflow, no number, values. */
     typedef double (*strtod_fn)(const char *, char **);
@@ -625,6 +657,7 @@ int main(void) {
 
 #ifndef __TINYC__
     {
+        SECTION("wcschr, _ultoa, fwprintf to a narrow stream");
         const wchar_t *w = L"abc";
         CHECK(wcschr(w, L'b') == w + 1 && wcschr(w, L'z') == NULL && wcschr(w, 0) == w + 3);
         /* wcsrchr: the last one, the terminator for 0, NULL for absent. */
@@ -645,6 +678,7 @@ int main(void) {
         CHECK(wf != NULL && fread(back, 1, sizeof back - 1, wf) == 4 && strcmp(back, "5-xz") == 0);
         fclose(wf);
         remove("msvcrt_test_wide.txt");
+        SECTION("_beginthreadex, _endthreadex");
         unsigned code = 7, tid = 0;
         HANDLE t = (HANDLE)_beginthreadex(NULL, 0, thread_main, &code, 0, &tid);
         CHECK(t != NULL && tid != 0);
@@ -652,6 +686,7 @@ int main(void) {
         DWORD exit_code = 0;
         CHECK(GetExitCodeThread(t, &exit_code) && exit_code == 7);
         CloseHandle(t);
+        SECTION("__dllonexit");
         exit_fn *table = malloc(32 * sizeof *table), *begin = table, *end = table;
         CHECK(__dllonexit(at_exit, &begin, &end) == at_exit);
         CHECK(end - begin == 1 && (void *)begin[0] == (void *)at_exit);

@@ -32,8 +32,14 @@
 //! armed, where gala's own session is listening and each admitted
 //! write is handed to the kernel: the path Word was in.
 //!
-//! Prints what it counted and `etwlock_test: ok`, or
-//! `etwlock_test: check N got X (line L)` and exits with N.
+//! Prints a line as each step is done (`etwlock_test: session
+//! started`, ... `rounds 50 of 200 done`, ...), each its own
+//! `WriteFile` with nothing buffered, so a run that hangs and is killed
+//! still says which step it had finished; then what it counted and
+//! `etwlock_test: ok`, or `etwlock_test: check N got X (line L)` and
+//! exits with N. No line is printed while the loop thread is suspended:
+//! a round's writes are the only calls made then, as Windows was
+//! measured making them.
 
 #![no_std]
 #![no_main]
@@ -394,6 +400,16 @@ const PER_ROUND: u32 = 20;
 /// returns at all, so this bound is what a failure is reported from
 /// when the wait is merely long.
 const BUDGET_MS: u64 = 30_000;
+/// A progress line every this many rounds, printed after the round's
+/// resume (never while the loop thread is suspended).
+const STEP_ROUNDS: u32 = 50;
+
+/// `etwlock_test: <what>`: a step done, printed at once (one
+/// `WriteFile`, nothing buffered), so that the last such line of a run
+/// killed at a timeout names the step it had finished.
+fn step(what: &[u8]) {
+    Line::tag().s(what).s(CRLF).print();
+}
 
 fn run() -> Result<(), u32> {
     let c = &mut Checks { n: 0 };
@@ -409,6 +425,7 @@ fn run() -> Result<(), u32> {
     let r = unsafe { StartTraceW(&mut session, name, &mut block) };
     c.eq(i64::from(r), 0)?;
     c.ok(session != 0, session as i64)?;
+    step(b"session started");
 
     let mut registration = 0u64;
     // SAFETY: our GUID and a word for the handle; no callback, because
@@ -416,6 +433,7 @@ fn run() -> Result<(), u32> {
     let r = unsafe { EventRegister(&PROVIDER, 0, core::ptr::null_mut(), &mut registration) };
     c.eq(i64::from(r), 0)?;
     REGISTRATION.store(registration, Ordering::Release);
+    step(b"provider registered");
 
     // Level 5 and every keyword: the event above is in reach, so every
     // write below is assembled and handed on for real.
@@ -423,6 +441,7 @@ fn run() -> Result<(), u32> {
     let r =
         unsafe { EnableTraceEx2(session, &PROVIDER, ENABLE, 5, u64::MAX, 0, 0, core::ptr::null()) };
     c.eq(i64::from(r), 0)?;
+    step(b"provider enabled");
 
     // SAFETY: a thread of our own, with no parameter.
     let loop_thread = unsafe {
@@ -434,9 +453,10 @@ fn run() -> Result<(), u32> {
     // land inside a write.
     let started = ticks();
     let mut seen = wrote_again(c, 0, started)?;
+    step(b"the loop thread is writing");
 
     let mut writes = 0u64;
-    for _ in 0..ROUNDS {
+    for round in 1..=ROUNDS {
         // SAFETY: our thread's handle.
         let before = unsafe { SuspendThread(loop_thread) };
         c.ok(before != u32::MAX, i64::from(before))?;
@@ -452,6 +472,18 @@ fn run() -> Result<(), u32> {
         c.ok(ticks() - started < BUDGET_MS, (ticks() - started) as i64)?;
         // And it writes again before the next round stops it.
         seen = wrote_again(c, seen, started)?;
+        if round % STEP_ROUNDS == 0 {
+            Line::tag()
+                .s(b"rounds ")
+                .dec(i64::from(round))
+                .s(b" of ")
+                .dec(i64::from(ROUNDS))
+                .s(b" done, ")
+                .dec((ticks() - started) as i64)
+                .s(b" ms in")
+                .s(CRLF)
+                .print();
+        }
     }
     let spent = ticks() - started;
 
@@ -461,6 +493,7 @@ fn run() -> Result<(), u32> {
     c.eq(i64::from(waited), 0)?; // not WAIT_TIMEOUT
     // SAFETY: as above.
     unsafe { CloseHandle(loop_thread) };
+    step(b"the loop thread stopped");
 
     let looped = WRITES.load(Ordering::Relaxed);
     Line::tag()
@@ -489,6 +522,7 @@ fn run() -> Result<(), u32> {
     // SAFETY: our block, with room for the names ETW writes back.
     let r = unsafe { ControlTraceW(session, stop_name, &mut stop, STOP) };
     c.eq(i64::from(r), 0)?;
+    step(b"session stopped");
     // SAFETY: our registration.
     let r = unsafe { EventUnregister(registration) };
     c.eq(i64::from(r), 0)?;

@@ -13877,9 +13877,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "advapi32.dll!StartTraceW(gala-etwlock-test)",
+            // Its steps, each printed as it is done (what a run on
+            // Windows that hangs leaves of where it was).
+            "etwlock_test: session started",
+            "etwlock_test: the loop thread is writing",
+            "etwlock_test: rounds 200 of 200 done, ",
             "etwlock_test: wrote 4000 events while the other thread was suspended, in 200 \
              rounds taking ",
+            "etwlock_test: the loop thread stopped",
             "advapi32.dll!ControlTraceW(stopped)",
+            "etwlock_test: session stopped",
             "etwlock_test: ok",
             "exited with status 0x00000000",
         ],

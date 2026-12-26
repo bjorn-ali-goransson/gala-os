@@ -678,6 +678,10 @@ jobs:
           [Environment]::OSVersion.Version
       - name: Run every test program (user/bin/run-all.ps1)
         shell: pwsh
+        # A program that runs past the timeout has its threads' stacks read
+        # (user/windows/fault.py --stacks) before it is killed: the report's
+        # `stacks` field, target/windows/stacks/<program>.txt, and the
+        # Summary step's "Where the programs that timed out were".
         run: |
           New-Item -ItemType Directory -Force target/windows | Out-Null
           powershell -ExecutionPolicy Bypass -File user\bin\run-all.ps1 -Out target\windows\windows.json
@@ -687,8 +691,8 @@ jobs:
         # Each program the report shows ending with an exception status is
         # run again under user/windows/fault.py (a debugger: the runner's
         # SEM_NOGPFAULTERRORBOX keeps Windows Error Reporting from recording
-        # it): exception code, module+offset, address and the first-chance
-        # exceptions before it (#27).
+        # it): exception code, module+offset, address, the first-chance
+        # exceptions before it (#27) and every thread's stack at the fault.
         run: |
           if (Test-Path target/windows/windows.json) {
             python user/windows/fault.py --report target/windows/windows.json user/bin | Tee-Object -FilePath target/windows/faults.md
