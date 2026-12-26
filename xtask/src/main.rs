@@ -1386,6 +1386,32 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("vk_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("vk_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("vk_test", "user/bin/vk_test.exe", "gala"),
+    // radv_win (ROADMAP AMD): user/lx/radv_test built for Windows,
+    // on RADV built for Windows with gala's winsys (`cargo xtask mesa
+    // windows`, target/prebuilt/radv-win) through the Khronos loader,
+    // registered as a driver installs it (user/mesa/radv.regseed).
+    ("radv_win", "ntdll.dll", "Windows/System32"),
+    ("radv_win", "kernel32.dll", "Windows/System32"),
+    ("radv_win", "msvcrt.dll", "Windows/System32"),
+    ("radv_win", "user32.dll", "Windows/System32"),
+    ("radv_win", "gdi32.dll", "Windows/System32"),
+    ("radv_win", "advapi32.dll", "Windows/System32"),
+    ("radv_win", "bcryptprimitives.dll", "Windows/System32"),
+    ("radv_win", "cfgmgr32.dll", "Windows/System32"),
+    ("radv_win", "dxgi.dll", "Windows/System32"),
+    ("radv_win", "shell32.dll", "Windows/System32"),
+    ("radv_win", "shlwapi.dll", "Windows/System32"),
+    ("radv_win", "ole32.dll", "Windows/System32"),
+    (
+        "radv_win",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("radv_win", "target/prebuilt/radv-win/bin/vulkan_radeon.dll", "Windows/System32"),
+    ("radv_win", "target/prebuilt/radv-win/bin/radeon_icd.x86_64.json", "Windows/System32"),
+    ("radv_win", "target/prebuilt/radv-win/bin/amdgpu.ids", "Windows/System32"),
+    ("radv_win", "user/mesa/radv.regseed", "registry"),
+    ("radv_win", "user/bin/radv_win_test.exe", "gala"),
     // vk_share_test (GPU G2): the same stack as vk_test, plus gala's
     // Vulkan layer, which gives the software driver the win32 external
     // memory DXVK needs for a shared texture, and the kernel's
@@ -19999,6 +20025,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "stdout: dispatch: fence signalled",
             "run: end /lx/radv_test",
             BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/lx/radv_test built for Windows (user/radv_win_test) on the
+        // kernel's sim device (`amdgpu=sim`, \\.\Gpu0) with RADV built
+        // for Windows (ROADMAP AMD; `cargo xtask mesa windows`, gala's
+        // winsys user/radv_gala over GalaGpu): the Khronos loader finds
+        // the ICD through the registry, RADV opens the device, compiles
+        // the compute shader with ACO and submits the dispatch. Its lines
+        // are Linux's (user/lx/radv_test/lx_radv_src.txt, the same build
+        // of Mesa's on Linux); the program's loader line keeps the Linux
+        // library's name (user/radv_win_test/dlfcn.h).
+        name: "radv_win",
+        cmdline: "qemu_exit amdgpu=sim run=radv_win_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu: renderD128 sim",
+            "loader: libvulkan.so.1 loaded",
+            "physical devices = 1",
+            "deviceName = AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "driverInfo = Mesa 26.0.3",
+            "device: created",
+            "buffer: 256 elements in memory type 2, mapped, written",
+            "pipeline: compiled",
+            "  statistic Instructions = 11",
+            "gpu: cs pid",
+            "dispatch: fence signalled",
+            "radv_test: ok",
+            "exited with status 0x00000000",
         ],
     },
     Scenario {

@@ -1566,6 +1566,9 @@ same files ("Linux test programs" below). `lx_radv_src` runs the same
 program on gala's own build of RADV ("RADV built from source" below)
 on the kernel's sim device; its transcript is `lx_radv_src.txt` beside
 expected.txt, which lx-expect records and checks with the same build.
+`radv_win` runs it built for Windows (`user/radv_win_test`) on the
+same build of RADV for Windows, through the Khronos loader and gala's
+winsys, and expects the same lines.
 
 llama.cpp's Vulkan backend generating tokens needs no device either:
 `lx_llama_vulkan` (`cargo xtask boot-test 'lx_llama_vulkan$'`, about
@@ -1992,6 +1995,36 @@ first when the cache has none (about 2 minutes on 4 CPUs).
 - A newer Mesa is a deliberate change of the pins: the transcripts
   (`lx_radv_src.txt`, and `lx_radv`'s if Ubuntu's moves too) are
   recorded again with `lx-expect --record`.
+- The Windows build (`cargo xtask mesa windows`, ARCHITECTURE "RADV for
+  Windows (gala's winsys)") also needs mingw-w64's win32 compilers
+  (`gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32`) and git:
+  it clones Mesa's DirectX-Headers (pins::prebuilt
+  `MESA_DIRECTX_HEADERS_*`, checked by commit) into the tree's
+  `subprojects/`, since the build fetches no wrap. Its output is
+  `bin/vulkan_radeon.dll`, `bin/radeon_icd.x86_64.json` and libdrm's
+  `bin/amdgpu.ids`, staged into `target/prebuilt/radv-win` for
+  `radv_win`. gala's winsys sources are `user/radv_gala` (copied into
+  `src/amd/gala`, part of the key); `gala-winsys.patch` is the diff
+  that builds them, made as above from a tree with the
+  `addrlib-gnuc-ctz` patch committed first.
+- Iterating on the winsys without the whole build: keep a configured
+  tree of your own (the tarball with both patches, `src/amd/gala` and
+  DirectX-Headers, `meson setup --cross-file` with mesa.rs's options),
+  copy `user/radv_gala` in, `ninja`, strip
+  `src/amd/vulkan/vulkan_radeon.dll` over
+  `target/prebuilt/radv-win/bin/vulkan_radeon.dll` and boot `radv_win`
+  (staging keeps it until the key changes). Run `cargo xtask mesa
+  windows` and the scenario again before committing. A failing GalaGpu
+  call is a `radv_gala:` line in the serial log beside the kernel's
+  `gpu:` line; a `VK_ERROR_INITIALIZATION_FAILED` with no such line is
+  RADV's own refusal (`vk_errorf` prints nothing in a release build:
+  a `fprintf` in `vk_log.c`'s `__vk_log_impl` of your tree names the
+  file and line).
+- `user/radv_win_test` is `user/lx/radv_test/main.c` built with
+  mingw-w64 (its `dlfcn.h` maps `dlopen` to `vulkan-1.dll`); like the
+  other checked-in test binaries it must be built with Ubuntu 26.04's
+  mingw-w64 (CI checks the bytes): on another host, build it in an
+  `ubuntu:26.04` container.
 
 ### gala-um
 

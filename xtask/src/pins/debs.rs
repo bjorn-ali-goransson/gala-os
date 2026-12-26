@@ -1075,9 +1075,16 @@ pub const DEBS_ARM64: &[(&str, &str)] = &[
 /// those libraries, unpacked into the build's own sysroot, so that the
 /// driver is compiled against the headers of the very libraries
 /// LINUX_ROOTS "radv" ships it with, whatever the host has installed
-/// (24.04's libdrm is older than Mesa 26.0 accepts). `files` is unused:
-/// the whole package is unpacked.
+/// (24.04's libdrm is older than Mesa 26.0 accepts); the Windows build
+/// takes libdrm_amdgpu's amdgpu.h (what gala's winsys implements) and
+/// libdrm-common's amdgpu.ids from them. `files` is unused: the whole
+/// package is unpacked.
 pub const MESA_BUILD_DEBS: &[Deb] = &[
+    Deb {
+        pool: "main/libd/libdrm/libdrm-common_2.4.131-1_all.deb",
+        sha256: "a32b8d623c04310d049cde28cdbbd339575cdc26c8dc741d7de708a954eff528",
+        files: &[],
+    },
     Deb {
         pool: "main/libd/libdrm/libdrm-dev_2.4.131-1_amd64.deb",
         sha256: "cfec0a51730336538df6c2bbb4f5b473bdcac9281def27981edbdccec99a9be9",

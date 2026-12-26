@@ -738,3 +738,12 @@ pub const MESA_VERSION: &str = "26.0.3";
 pub const MESA_SOURCE_URL: &str = "https://archive.mesa3d.org/mesa-26.0.3.tar.xz";
 pub const MESA_SOURCE_SHA256: &str =
     "ddb7443d328e89aa45b4b6b80f077bf937f099daeca8ba48cabe32aab769e134";
+
+/// Microsoft's DirectX-Headers (MIT), which Mesa's Windows builds compile
+/// against (its WSI's swapchain): the tag Mesa 26.0.3's
+/// `subprojects/DirectX-Headers.wrap` names, at the commit it is, cloned
+/// by `cargo xtask mesa windows` into the source tree's subprojects (the
+/// build downloads nothing itself).
+pub const MESA_DIRECTX_HEADERS_URL: &str = "https://github.com/microsoft/DirectX-Headers.git";
+pub const MESA_DIRECTX_HEADERS_TAG: &str = "v1.618.1";
+pub const MESA_DIRECTX_HEADERS_COMMIT: &str = "64c650b0c6642ab0f3cdf674e38401e02ccd2460";

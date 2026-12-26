@@ -1,0 +1,10 @@
+; RADV, Mesa's Vulkan driver for AMD GPUs built for Windows with gala's
+; winsys (`cargo xtask mesa windows`; ARCHITECTURE "RADV for Windows"), as
+; the system's Vulkan driver: what a driver installer writes for the
+; Khronos loader, vulkan-1.dll, which reads each value's name as the path
+; of an ICD manifest (a DWORD 0: enabled). The manifest, vulkan_radeon.dll
+; and libdrm's amdgpu.ids beside it are in System32 (target/prebuilt/
+; radv-win). Loaded after registry.seed (module string `registry`).
+
+[\Registry\Machine\SOFTWARE\Khronos\Vulkan\Drivers]
+"C:\Windows\System32\radeon_icd.x86_64.json"=dword:0

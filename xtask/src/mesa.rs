@@ -31,7 +31,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::pins::debs::MESA_BUILD_DEBS;
-use crate::pins::prebuilt::{MESA_SOURCE_SHA256, MESA_SOURCE_URL, MESA_VERSION};
+use crate::pins::prebuilt::{
+    MESA_DIRECTX_HEADERS_COMMIT, MESA_DIRECTX_HEADERS_TAG, MESA_DIRECTX_HEADERS_URL,
+    MESA_SOURCE_SHA256, MESA_SOURCE_URL, MESA_VERSION,
+};
 use crate::{Result, fetch_deb, root, run_cmd, target_dir};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,12 +103,34 @@ const WINDOWS_OPTIONS: &[&str] = &[
 /// gala's patches to Mesa's source (`patch -p1`), with the builds each
 /// applies to, in order; each is small and says why it exists in its
 /// header, and THIRD_PARTY.md lists them.
-pub const PATCHES: &[(&str, &str, &[Build])] =
-    &[("addrlib-gnuc-ctz", include_str!("../mesa/addrlib-gnuc-ctz.patch"), &[Build::Windows])];
+pub const PATCHES: &[(&str, &str, &[Build])] = &[
+    ("addrlib-gnuc-ctz", include_str!("../mesa/addrlib-gnuc-ctz.patch"), &[Build::Windows]),
+    ("gala-winsys", include_str!("../mesa/gala-winsys.patch"), &[Build::Windows]),
+];
 
 /// gala's own sources a build adds to Mesa's tree: (file in the
-/// repository, path in Mesa's tree).
-const GALA_SOURCES: &[(&str, &str, Build)] = &[];
+/// repository, path in Mesa's tree). The Windows build's are the gala
+/// winsys (user/radv_gala, MIT), which the gala-winsys patch builds.
+const GALA_SOURCES: &[(&str, &str, Build)] = &[
+    ("user/radv_gala/gala_drm.c", "src/amd/gala/gala_drm.c", Build::Windows),
+    ("user/radv_gala/gala_amdgpu.c", "src/amd/gala/gala_amdgpu.c", Build::Windows),
+    ("user/radv_gala/gala_drm_internal.h", "src/amd/gala/gala_drm_internal.h", Build::Windows),
+    ("user/radv_gala/include/xf86drm.h", "src/amd/gala/include/xf86drm.h", Build::Windows),
+    ("user/radv_gala/include/libsync.h", "src/amd/gala/include/libsync.h", Build::Windows),
+    ("user/radv_gala/include/poll.h", "src/amd/gala/include/poll.h", Build::Windows),
+    ("user/radv_gala/include/sys/ioccom.h", "src/amd/gala/include/sys/ioccom.h", Build::Windows),
+    ("user/radv_gala/include/sys/ioctl.h", "src/amd/gala/include/sys/ioctl.h", Build::Windows),
+    ("user/radv_gala/include/sys/mman.h", "src/amd/gala/include/sys/mman.h", Build::Windows),
+];
+
+/// What the Windows build takes from the build packages (pins::debs
+/// MESA_BUILD_DEBS): libdrm_amdgpu's header, which gala's winsys
+/// implements (into Mesa's tree), and libdrm's table of marketing names,
+/// installed beside the DLL (gala_amdgpu.c reads it there).
+const WINDOWS_FROM_DEBS: &[(&str, &str)] = &[
+    ("usr/include/libdrm/amdgpu.h", "src/amd/gala/libdrm/amdgpu.h"),
+    ("usr/share/libdrm/amdgpu.ids", "bin/amdgpu.ids"),
+];
 
 impl Build {
     fn name(self) -> &'static str {
@@ -148,10 +173,11 @@ impl Build {
                 .map_err(|e| format!("reading {file}: {e}"))?;
             text += &format!("source {file} {to}\n{data}\n");
         }
-        if self == Build::Linux {
-            for d in MESA_BUILD_DEBS {
-                text += &format!("deb {} {}\n", d.pool, d.sha256);
-            }
+        for d in MESA_BUILD_DEBS {
+            text += &format!("deb {} {}\n", d.pool, d.sha256);
+        }
+        if self == Build::Windows {
+            text += &format!("directx-headers {MESA_DIRECTX_HEADERS_COMMIT}\n");
         }
         let mut child = Command::new("sha256sum")
             .stdin(Stdio::piped())
@@ -246,9 +272,12 @@ fn check_tools(b: Build) -> Result {
     let mut tools = vec!["meson", "ninja", "glslangValidator", "python3", "patch", "tar"];
     match b {
         Build::Linux => tools.extend(["cc", "c++", "dpkg-deb"]),
-        Build::Windows => {
-            tools.extend(["x86_64-w64-mingw32-gcc-win32", "x86_64-w64-mingw32-g++-win32"])
-        }
+        Build::Windows => tools.extend([
+            "x86_64-w64-mingw32-gcc-win32",
+            "x86_64-w64-mingw32-g++-win32",
+            "dpkg-deb",
+            "git",
+        ]),
     }
     for t in tools {
         let found = Command::new("sh")
@@ -375,18 +404,51 @@ fn build(b: Build, key: &str, out: &Path) -> Result {
         }
         fs::copy(root().join(file), &dest).map_err(|e| format!("copying {file}: {e}"))?;
     }
+    // The build packages, unpacked: the Linux build's sysroot, the
+    // Windows build's libdrm files.
+    let sysroot = work.join("sysroot");
+    fs::create_dir_all(&sysroot).map_err(|e| format!("creating {}: {e}", sysroot.display()))?;
+    for d in MESA_BUILD_DEBS {
+        let (deb, _) = fetch_deb(d, false)?;
+        run_cmd(Command::new("dpkg-deb").arg("-x").arg(&deb).arg(&sysroot))?;
+    }
+    if b == Build::Windows {
+        // The subproject Mesa's wrap would clone, at the pinned commit.
+        let dx = src.join("subprojects/DirectX-Headers-1.0");
+        eprintln!("xtask: mesa: cloning DirectX-Headers {MESA_DIRECTX_HEADERS_TAG}");
+        run_cmd(
+            Command::new("git")
+                .args(["clone", "-q", "--depth", "1", "--branch", MESA_DIRECTX_HEADERS_TAG])
+                .arg(MESA_DIRECTX_HEADERS_URL)
+                .arg(&dx),
+        )?;
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(&dx)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .map_err(|e| format!("git rev-parse: {e}"))?;
+        let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+        if head != MESA_DIRECTX_HEADERS_COMMIT {
+            return Err(format!(
+                "DirectX-Headers {MESA_DIRECTX_HEADERS_TAG} is at {head}, not the pinned \
+                 {MESA_DIRECTX_HEADERS_COMMIT}"
+            ));
+        }
+        for (from, to) in WINDOWS_FROM_DEBS.iter().filter(|f| f.1.starts_with("src/")) {
+            let dest = src.join(to);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+            }
+            fs::copy(sysroot.join(from), &dest).map_err(|e| format!("copying {from}: {e}"))?;
+        }
+    }
     let build_dir = work.join("build");
     let mut setup = Command::new("meson");
     setup.arg("setup").arg(&build_dir).arg(&src).args(COMMON_OPTIONS).args(b.options());
     match b {
         Build::Linux => {
-            let sysroot = work.join("sysroot");
-            fs::create_dir_all(&sysroot)
-                .map_err(|e| format!("creating {}: {e}", sysroot.display()))?;
-            for d in MESA_BUILD_DEBS {
-                let (deb, _) = fetch_deb(d, false)?;
-                run_cmd(Command::new("dpkg-deb").arg("-x").arg(&deb).arg(&sysroot))?;
-            }
             setup
                 .env("PKG_CONFIG_SYSROOT_DIR", &sysroot)
                 .env("PKG_CONFIG_LIBDIR", sysroot.join("usr/lib/x86_64-linux-gnu/pkgconfig"))
@@ -430,6 +492,10 @@ fn build(b: Build, key: &str, out: &Path) -> Result {
             for f in ["vulkan_radeon.dll", "radeon_icd.x86_64.json"] {
                 fs::copy(vk.join(f), bin.join(f))
                     .map_err(|e| failed(format!("copying {f}: {e}")))?;
+            }
+            for (from, to) in WINDOWS_FROM_DEBS.iter().filter(|f| f.1.starts_with("bin/")) {
+                fs::copy(sysroot.join(from), tmp.join(to))
+                    .map_err(|e| format!("copying {from}: {e}"))?;
             }
             run_cmd(
                 Command::new("x86_64-w64-mingw32-strip")

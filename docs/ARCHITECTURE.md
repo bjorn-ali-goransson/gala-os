@@ -27843,7 +27843,7 @@ of the kernel is.
 #### RADV built from source
 
 The same RADV built by gala from Mesa's source release, which gala's
-own winsys (Windows) needs and which frees the Linux side from
+own winsys (Windows; "RADV for Windows" below) needs and which frees the Linux side from
 Ubuntu's libLLVM (`cargo xtask mesa`, `xtask/src/mesa.rs`).
 
 - **What is built**: Mesa 26.0.3, the version of Ubuntu 26.04's RADV
@@ -27889,6 +27889,81 @@ Ubuntu's libLLVM (`cargo xtask mesa`, `xtask/src/mesa.rs`).
   RADV's LLVM back end (`RADV_DEBUG=llvm`) is not there. The build
   takes about 2 minutes on 4 CPUs and under 1 GB of disk while it
   runs (the tree is removed after).
+
+#### RADV for Windows (gala's winsys)
+
+The same Mesa 26.0.3 built for Windows (`cargo xtask mesa windows`):
+`vulkan_radeon.dll` and its manifest `radeon_icd.x86_64.json`, the
+Vulkan driver a Windows program reaches through the Khronos loader,
+running on the kernel's amdgpu device as a Windows program sees it
+(`\\.\Gpu0`, GalaGpu: "The NT side: `\Device\Gpu0` and GalaGpu").
+Mesa has no winsys for RADV on Windows (its Windows build stubs every
+DRM call and refuses every device); gala's is libdrm itself, the part
+of it RADV calls, written over GalaGpu, so the Linux code path above it
+runs as it is.
+
+- **What is built**: mingw-w64's win32 toolchain against msvcrt
+  (meson's cross file is xtask's `CROSS_FILE`), the options of
+  the Linux build less the shader cache (Mesa refuses it on Windows;
+  `-Dshader-cache=disabled`) and with `-Dplatforms=windows`, libgcc and libstdc++
+  linked in (Mesa's meson does so for mingw) so that the DLL imports only
+  gala's system DLLs (gdi32, kernel32, msvcrt, ntdll, user32 and the
+  synchronisation API set). Mesa's Windows build includes
+  DirectX-Headers (its WSI's DXGI path and `util/u_dl`): its wrap's
+  release, v1.618.1, pinned by commit (pins::prebuilt
+  MESA_DIRECTX_HEADERS_*), is cloned into `subprojects/`. libdrm-dev's
+  `amdgpu.h` (the libdrm_amdgpu interface RADV includes) and
+  libdrm-common's `amdgpu.ids` (the marketing names) come from the
+  same Ubuntu packages as the Linux build's (MESA_BUILD_DEBS).
+- **gala's winsys** (`user/radv_gala`, MIT, copied into
+  `src/amd/gala`; `xtask/mesa/gala-winsys.patch` builds it):
+  `gala_drm.c` is xf86drm's subset: the device opened with
+  `CreateFile("\\.\Gpu0")` and kept as a C runtime descriptor
+  (`_open_osfhandle`), so Mesa's `dup`/`close` work on it; `ioctl` is
+  `NtDeviceIoControlFile` with `IOCTL_GALA_GPU(nr)` and the request's
+  struct as both buffers; NTSTATUS back to errno by the ABI's one-to-one
+  table; `drmGetDevice2` from GET_UNIQUE (the PCI slot) and
+  AMDGPU_INFO_DEV_INFO; PRIME and sync files as descriptors wrapping
+  the kernel's handles; `mmap` is GALA_GPU_MMAP and `munmap`
+  NtUnmapViewOfSection. `gala_amdgpu.c` is libdrm_amdgpu's subset,
+  ported from libdrm 2.4.131 (MIT): the device (one per descriptor,
+  its own `dup` of it), the four VA managers with libdrm's hole
+  allocator, buffer objects (create, export as KMS handle or dma-buf
+  section, import with libdrm's per-handle dedup, user pointers, CPU
+  maps), the marketing name from `amdgpu.ids` beside the DLL. The patch
+  builds the amdgpu winsys, `ac_linux_drm.c` and the runtime's
+  `vk_drm_syncobj.c` on Windows when gala's libdrm is there
+  (`HAVE_LIBDRM`, defined for RADV's targets only), opens the device by
+  its path, enumerates gala's devices itself (the runtime's libdrm
+  enumeration is Linux-only), and initialises the Win32 WSI as a
+  software device's: without a D3D12 queue RADV's swapchains are CPU
+  images blitted with GDI at present, which need the software device's
+  wait for rendering before the copy and no DXGI factory.
+- **Clocks**: the device's clock is interrupt time ×100 (the ABI), Mesa's
+  Windows clock is the performance counter's. `clock_gettime
+  (CLOCK_MONOTONIC)`, which `ac_linux_drm.c` turns into the kernel's
+  absolute timeouts, is the device's clock (KUSER_SHARED_DATA's
+  interrupt time); the absolute timeouts RADV passes to syncobj waits,
+  taken on Mesa's clock, are moved onto the device's
+  (`device_timeout`).
+- **Observability**: every failed GalaGpu call is a `radv_gala:` line on
+  standard error and the debugger's output (the request's name and
+  number, its size, the NTSTATUS and the errno), beside the kernel's
+  own `gpu:` line for it; so is each thing the winsys refuses (FLINK
+  names, fixed or anonymous maps, `poll`, a missing `amdgpu.ids`).
+- **The test**: `radv_win` runs `user/lx/radv_test`'s source built for
+  Windows (`user/radv_win_test`: its `dlfcn.h` loads `vulkan-1.dll`) on
+  `amdgpu=sim`, with the Khronos loader and the ICD registered as a
+  driver's installer does (`user/mesa/radv.regseed`). Its lines are
+  `lx_radv_src`'s, device, extensions and ACO's statistics included:
+  the same compiler source compiled the same shader, and the dispatch's
+  fence signals through the same kernel.
+- **Limits**: 21 MB. The winsys has no sync-file merge or `poll` (RADV
+  uses neither for compute; they fail with ENOSYS, logged), no fixed or
+  anonymous `mmap`, no FLINK names; KHR_display and
+  EXT_physical_device_drm stay off on Windows (no primary node, no
+  `stat` of the nodes). Presenting to a window (the GDI path) is not
+  tested yet.
 
 #### llama.cpp on lavapipe (the user-space proof)
 
