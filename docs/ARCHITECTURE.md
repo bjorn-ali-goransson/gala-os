@@ -27946,7 +27946,28 @@ runs as it is.
   enumeration is Linux-only), and initialises the Win32 WSI as a
   software device's: without a D3D12 queue RADV's swapchains are CPU
   images blitted with GDI at present, which need the software device's
-  wait for rendering before the copy and no DXGI factory.
+  wait for rendering before the copy and no DXGI factory. Mesa's RADV
+  offers no surface or swapchain extension on Windows (its
+  `RADV_USE_WSI_PLATFORM` counts X11, Wayland and KMS only); the patch
+  counts Win32 too and offers VK_KHR_win32_surface, with
+  KHR_present_wait and KHR_present_wait2 left off on Windows (the Win32
+  WSI's swapchains have no wait for a present). And RADV's private SDMA
+  queue for the WSI's blits is made only on a device with an SDMA ring:
+  the sim offers none, and a queue on a missing ring makes command
+  streams of size 0 (`gpu: pid P GEM_CREATE refused (errno 22): size
+  0x0 ...`).
+- **Presenting to a window** (the Win32 WSI's GDI path, Mesa's
+  `wsi_common_win32.cpp`): a swapchain image is a device-local image
+  and a host-visible linear buffer; at present the WSI records a copy of
+  the image into the buffer on the presenting queue's family, waits for
+  its fence, copies the buffer into a 32-bit top-down DIB section of a
+  memory DC and `StretchBlt`s that to the window's DC (`GetDC`), at the
+  client's origin and at the swapchain's extent. The DLL's imports for
+  it (gdi32's CreateCompatibleDC, CreateDIBSection, SelectObject,
+  GetObjectA, StretchBlt, DeleteDC, DeleteObject; user32's GetDC and
+  GetClientRect) are gala's, as lavapipe's same path needs them
+  (`vk_test`). On the sim the copy is submitted and its fence signalled
+  but nothing runs, so the window shows the buffer's zeros: black.
 - **Clocks**: the device's clock is interrupt time ×100 (the ABI), Mesa's
   Windows clock is the performance counter's. `clock_gettime
   (CLOCK_MONOTONIC)`, which `ac_linux_drm.c` turns into the kernel's
@@ -27966,12 +27987,24 @@ runs as it is.
   `lx_radv_src`'s, device, extensions and ACO's statistics included:
   the same compiler source compiled the same shader, and the dispatch's
   fence signals through the same kernel.
+  `radv_wsi` runs `user/radv_wsi_test` on the same stack with a window:
+  a 200 x 120 swapchain in a 398 x 266 client, two frames cleared with
+  vkCmdClearColorImage, acquired, presented and read back through GDI
+  (GetPixel on the window's DC) by the program and from the screen by
+  xtask. The program first measures whether the device executes what
+  it is given (vkCmdFillBuffer into a host-visible buffer) and expects
+  the frame's colour if it does, black if not: on the sim, a black
+  rectangle of the swapchain's extent at the client's origin, the
+  class's background around it. `radv_wsi_lvp` runs the same program on
+  lavapipe as the control, where the rectangle is each frame's colour.
 - **Limits**: 21 MB. The winsys has no sync-file merge or `poll` (RADV
   uses neither for compute; they fail with ENOSYS, logged), no fixed or
   anonymous `mmap`, no FLINK names; KHR_display and
   EXT_physical_device_drm stay off on Windows (no primary node, no
-  `stat` of the nodes). Presenting to a window (the GDI path) is not
-  tested yet.
+  `stat` of the nodes); no present wait (KHR_present_wait off). What a
+  frame holds on the sim is only what the CPU wrote (nothing of the
+  GPU's runs): the content of a present is first checked on the card
+  (A4).
 
 #### llama.cpp on lavapipe (the user-space proof)
 

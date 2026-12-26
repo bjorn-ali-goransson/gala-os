@@ -1568,7 +1568,11 @@ on the kernel's sim device; its transcript is `lx_radv_src.txt` beside
 expected.txt, which lx-expect records and checks with the same build.
 `radv_win` runs it built for Windows (`user/radv_win_test`) on the
 same build of RADV for Windows, through the Khronos loader and gala's
-winsys, and expects the same lines.
+winsys, and expects the same lines. `radv_wsi` runs
+`user/radv_wsi_test` on that RADV with a window (presenting through the
+Win32 WSI's GDI path) and checks the window from the program and the
+screen; `radv_wsi_lvp` is the same program on lavapipe, the control
+whose frames arrive in colour.
 
 llama.cpp's Vulkan backend generating tokens needs no device either:
 `lx_llama_vulkan` (`cargo xtask boot-test 'lx_llama_vulkan$'`, about
@@ -2030,7 +2034,19 @@ first when the cache has none (about 2 minutes on 4 CPUs).
   mingw-w64 (its `dlfcn.h` maps `dlopen` to `vulkan-1.dll`); like the
   other checked-in test binaries it must be built with Ubuntu 26.04's
   mingw-w64 (CI checks the bytes): on another host, build it in an
-  `ubuntu:26.04` container.
+  `ubuntu:26.04` container. So is `user/radv_wsi_test`. Without a
+  container, a chroot made with `debootstrap --variant=minbase
+  --components=main,universe --include=gcc-mingw-w64-x86-64-win32,binutils-mingw-w64-x86-64,mingw-w64-x86-64-dev,git,ca-certificates
+  resolute <dir>` gives the same bytes (it remakes the checked-in
+  radv_win_test.exe exactly): bind-mount the repository into it and
+  run the `build.sh` there, with the proxy's CA as `GIT_SSL_CAINFO`.
+- A Vulkan program that sees no VK_KHR_win32_surface from RADV
+  (vkCreateInstance's -7, radv_wsi_test's "skipped" line) is a RADV
+  whose `RADV_USE_WSI_PLATFORM` leaves Win32 out: Mesa's does, and
+  `gala-winsys.patch` puts it in. A `gpu: pid P GEM_CREATE refused
+  (errno 22): size 0x0` while a swapchain is made is a command stream
+  for a ring the device lacks (RADV's private SDMA blit queue, which
+  the patch makes only where the device has an SDMA ring).
 - CI's mingw-w64 headers are Ubuntu 26.04's (13), and a 24.04 host's
   are 11: in 13, `time.h` defines winpthreads' clock functions inline
   (`clock_gettime` calls `clock_gettime64`), so a C file that defines

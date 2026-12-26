@@ -29,6 +29,18 @@ src/amd/gala/libdrm). This patch:
   blit at present), which need the software device's wait for the
   rendering before the copy, and not DXGI's factory and DirectComposition
   (which the Win32 WSI otherwise requires of every hardware device).
+- radv_wsi.h counts the Win32 platform as one of RADV's WSI platforms
+  (RADV_USE_WSI_PLATFORM) when gala's libdrm is there, and
+  radv_instance.c offers VK_KHR_win32_surface: Mesa's RADV offers no
+  surface or swapchain extension on Windows, so no program could create
+  the swapchains the WSI above makes. KHR_present_wait and
+  KHR_present_wait2 stay off on Windows: the Win32 WSI's swapchains have
+  no wait for a present (vkWaitForPresentKHR would call a null pointer).
+- radv_wsi.c makes its private SDMA queue for the WSI's blits only on a
+  device with an SDMA ring: gala's sim device offers none (nor will the
+  compute-only driver at first), and a queue on a missing ring has
+  command streams of size 0 (the ring's IB alignment is 0), which the
+  kernel refuses; without it the WSI blits on the presenting family.
 
 diff --git a/meson.build b/meson.build
 index cc901ec..d9df6be 100644
@@ -205,10 +217,20 @@ index 2323aba..ee5fe38 100644
  #include "drm-uapi/amdgpu_drm.h"
  #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
 diff --git a/src/amd/vulkan/radv_instance.c b/src/amd/vulkan/radv_instance.c
-index 60a2838..be46258 100644
+index 60a2838..1eee1f2 100644
 --- a/src/amd/vulkan/radv_instance.c
 +++ b/src/amd/vulkan/radv_instance.c
-@@ -446,6 +446,9 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
+@@ -341,6 +341,9 @@ static const struct vk_instance_extension_table radv_instance_extensions_support
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    .KHR_wayland_surface = true,
+ #endif
++#if defined(VK_USE_PLATFORM_WIN32_KHR) && defined(HAVE_LIBDRM)
++   .KHR_win32_surface = true,
++#endif
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+    .KHR_xcb_surface = true,
+ #endif
+@@ -446,6 +449,9 @@ radv_CreateInstance(const VkInstanceCreateInfo *pCreateInfo, const VkAllocationC
     }
  
     instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
@@ -219,7 +241,7 @@ index 60a2838..be46258 100644
  
     if (instance->debug_flags & RADV_DEBUG_STARTUP)
 diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
-index f154bd0..5a9ac9f 100644
+index f154bd0..d4a6ebb 100644
 --- a/src/amd/vulkan/radv_physical_device.c
 +++ b/src/amd/vulkan/radv_physical_device.c
 @@ -33,10 +33,13 @@
@@ -237,7 +259,28 @@ index f154bd0..5a9ac9f 100644
  #include "drm-uapi/amdgpu_drm.h"
  #include "util/os_drm.h"
  #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
-@@ -1936,7 +1939,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+@@ -666,8 +669,9 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+ #ifdef RADV_USE_WSI_PLATFORM
+       .KHR_present_id = true,
+       .KHR_present_id2 = true,
+-      .KHR_present_wait = pdev->info.has_timeline_syncobj,
+-      .KHR_present_wait2 = true,
++      /* The Win32 WSI's swapchains have no wait for a present. */
++      .KHR_present_wait = pdev->info.has_timeline_syncobj && !DETECT_OS_WINDOWS,
++      .KHR_present_wait2 = !DETECT_OS_WINDOWS,
+ #endif
+       .KHR_push_descriptor = true,
+       .KHR_ray_query = radv_enable_rt(pdev),
+@@ -1464,7 +1468,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+       .presentId2 = true,
+ 
+       /* VK_KHR_present_wait2 */
+-      .presentWait2 = true,
++      .presentWait2 = pdev->vk.supported_extensions.KHR_present_wait2,
+ #endif
+ 
+       /* VK_KHR_video_encode_intra_refresh */
+@@ -1936,7 +1940,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
            */
           pdev->info.family != CHIP_NAVI21 && pdev->info.family != CHIP_NAVI22 && pdev->info.family != CHIP_VANGOGH,
  
@@ -246,7 +289,7 @@ index f154bd0..5a9ac9f 100644
        /* VK_EXT_pci_bus_info */
        .pciDomain = pdev->bus_info.domain,
        .pciBus = pdev->bus_info.bus,
-@@ -2283,7 +2286,7 @@ static VkResult
+@@ -2283,7 +2287,7 @@ static VkResult
  radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm_device,
                                  struct radv_physical_device **pdev_out)
  {
@@ -255,7 +298,7 @@ index f154bd0..5a9ac9f 100644
     assert(drm_device == NULL);
     return VK_ERROR_INCOMPATIBLE_DRIVER;
  #else
-@@ -2296,7 +2299,12 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2296,7 +2300,12 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        const char *path = drm_device->nodes[DRM_NODE_RENDER];
        drmVersionPtr version;
  
@@ -268,7 +311,7 @@ index f154bd0..5a9ac9f 100644
        if (fd < 0) {
           return vk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER, "Could not open device %s: %m", path);
        }
-@@ -2363,6 +2371,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2363,6 +2372,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
        pdev->vk.supported_sync_types = pdev->ws->get_sync_types(pdev->ws);
        pdev->ws->query_info(pdev->ws, &pdev->info);
  
@@ -276,7 +319,7 @@ index f154bd0..5a9ac9f 100644
        if (instance->vk.enabled_extensions.KHR_display) {
           master_fd = open(drm_device->nodes[DRM_NODE_PRIMARY], O_RDWR | O_CLOEXEC);
           if (master_fd >= 0) {
-@@ -2378,6 +2387,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2378,6 +2388,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
              }
           }
        }
@@ -284,7 +327,7 @@ index f154bd0..5a9ac9f 100644
  
        /* Allow all devices on a virtual winsys, otherwise do a basic support check. */
        if (!radv_is_gpu_supported(&pdev->info)) {
-@@ -2504,11 +2514,14 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2504,11 +2515,14 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
     radv_physical_device_get_features(pdev, &pdev->vk.supported_features);
  
     if (drm_device) {
@@ -299,7 +342,7 @@ index f154bd0..5a9ac9f 100644
        if ((drm_device->available_nodes & (1 << DRM_NODE_PRIMARY)) &&
            stat(drm_device->nodes[DRM_NODE_PRIMARY], &primary_stat) != 0) {
           result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "failed to stat DRM primary node %s",
-@@ -2524,6 +2537,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+@@ -2524,6 +2538,7 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
           goto fail_perfcounters;
        }
        pdev->render_devid = render_stat.st_rdev;
@@ -307,7 +350,7 @@ index f154bd0..5a9ac9f 100644
     }
  
     radv_physical_device_init_cache_key(pdev);
-@@ -2625,7 +2639,7 @@ create_null_physical_device(struct vk_instance *vk_instance)
+@@ -2625,7 +2640,7 @@ create_null_physical_device(struct vk_instance *vk_instance)
  VkResult
  create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
  {
@@ -316,7 +359,7 @@ index f154bd0..5a9ac9f 100644
     bool supported_device = false;
  
     if (!(device->available_nodes & (1 << DRM_NODE_RENDER)))
-@@ -2648,6 +2662,29 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
+@@ -2648,6 +2663,29 @@ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *d
  #endif
  }
  
@@ -380,10 +423,25 @@ index eaff69b..b932167 100644
                                      struct vk_physical_device **out);
  
 diff --git a/src/amd/vulkan/radv_wsi.c b/src/amd/vulkan/radv_wsi.c
-index 835b17e..c7bd3b3 100644
+index 835b17e..0220b8f 100644
 --- a/src/amd/vulkan/radv_wsi.c
 +++ b/src/amd/vulkan/radv_wsi.c
-@@ -79,9 +79,15 @@ radv_init_wsi(struct radv_physical_device *pdev)
+@@ -48,7 +48,13 @@ radv_wsi_get_prime_blit_queue(VkDevice _device)
+       return &device->private_sdma_queue->vk;
+    }
+ 
+-   if (pdev->info.gfx_level >= GFX9 && !(instance->debug_flags & RADV_DEBUG_NO_DMA_BLIT)) {
++   /* gala: only on a device with an SDMA ring. gala's sim device (and its
++    * compute-only driver) offers none, and a queue on a ring the device
++    * lacks makes command streams of size 0 that the kernel refuses; the
++    * WSI then blits on the presenting queue's family instead.
++    */
++   if (pdev->info.gfx_level >= GFX9 && pdev->info.ip[AMD_IP_SDMA].num_queues &&
++       !(instance->debug_flags & RADV_DEBUG_NO_DMA_BLIT)) {
+ 
+       pdev->vk_queue_to_radv[pdev->num_queues++] = RADV_QUEUE_TRANSFER;
+       const VkDeviceQueueCreateInfo queue_create = {
+@@ -79,9 +85,15 @@ radv_init_wsi(struct radv_physical_device *pdev)
  {
     const struct radv_instance *instance = radv_physical_device_instance(pdev);
  
@@ -399,6 +457,22 @@ index 835b17e..c7bd3b3 100644
 +                      &(struct wsi_device_options){.sw_device = DETECT_OS_WINDOWS});
     if (result != VK_SUCCESS)
        return result;
+ 
+diff --git a/src/amd/vulkan/radv_wsi.h b/src/amd/vulkan/radv_wsi.h
+index 2ab3107..7a0028c 100644
+--- a/src/amd/vulkan/radv_wsi.h
++++ b/src/amd/vulkan/radv_wsi.h
+@@ -13,8 +13,10 @@
+ 
+ #include "radv_physical_device.h"
+ 
++/* gala: VK_USE_PLATFORM_WIN32_KHR too, so that RADV for Windows on gala's
++ * libdrm offers VK_KHR_surface, VK_KHR_win32_surface and VK_KHR_swapchain. */
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || defined(VK_USE_PLATFORM_XCB_KHR) || defined(VK_USE_PLATFORM_XLIB_KHR) ||   \
+-   defined(VK_USE_PLATFORM_DISPLAY_KHR)
++   defined(VK_USE_PLATFORM_DISPLAY_KHR) || (defined(VK_USE_PLATFORM_WIN32_KHR) && defined(HAVE_LIBDRM))
+ #define RADV_USE_WSI_PLATFORM
+ #endif
  
 diff --git a/src/util/os_drm.h b/src/util/os_drm.h
 index 0390ecd..a7ca2b5 100644

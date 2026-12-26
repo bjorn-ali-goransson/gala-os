@@ -1412,6 +1412,53 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("radv_win", "target/prebuilt/radv-win/bin/amdgpu.ids", "Windows/System32"),
     ("radv_win", "user/mesa/radv.regseed", "registry"),
     ("radv_win", "user/bin/radv_win_test.exe", "gala"),
+    // radv_wsi (ROADMAP AMD): the same RADV presenting to a window
+    // through the Win32 WSI's GDI path (user/radv_wsi_test); radv_wsi_lvp
+    // the same program on lavapipe, which executes what it is given.
+    ("radv_wsi", "ntdll.dll", "Windows/System32"),
+    ("radv_wsi", "kernel32.dll", "Windows/System32"),
+    ("radv_wsi", "msvcrt.dll", "Windows/System32"),
+    ("radv_wsi", "user32.dll", "Windows/System32"),
+    ("radv_wsi", "gdi32.dll", "Windows/System32"),
+    ("radv_wsi", "advapi32.dll", "Windows/System32"),
+    ("radv_wsi", "bcryptprimitives.dll", "Windows/System32"),
+    ("radv_wsi", "cfgmgr32.dll", "Windows/System32"),
+    ("radv_wsi", "dxgi.dll", "Windows/System32"),
+    ("radv_wsi", "shell32.dll", "Windows/System32"),
+    ("radv_wsi", "shlwapi.dll", "Windows/System32"),
+    ("radv_wsi", "ole32.dll", "Windows/System32"),
+    (
+        "radv_wsi",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("radv_wsi", "target/prebuilt/radv-win/bin/vulkan_radeon.dll", "Windows/System32"),
+    ("radv_wsi", "target/prebuilt/radv-win/bin/radeon_icd.x86_64.json", "Windows/System32"),
+    ("radv_wsi", "target/prebuilt/radv-win/bin/amdgpu.ids", "Windows/System32"),
+    ("radv_wsi", "user/mesa/radv.regseed", "registry"),
+    ("radv_wsi", "user/bin/radv_wsi_test.exe", "gala"),
+    ("radv_wsi_lvp", "ntdll.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "kernel32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "msvcrt.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "user32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "gdi32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "advapi32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "bcryptprimitives.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "cfgmgr32.dll", "Windows/System32"),
+    // The loader verifies registered drivers through a DXGI factory.
+    ("radv_wsi_lvp", "dxgi.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "shell32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "shlwapi.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "ole32.dll", "Windows/System32"),
+    (
+        "radv_wsi_lvp",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("radv_wsi_lvp", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("radv_wsi_lvp", "user/mesa/lavapipe.regseed", "registry"),
+    ("radv_wsi_lvp", "user/bin/radv_wsi_test.exe", "gala"),
     // vk_share_test (GPU G2): the same stack as vk_test, plus gala's
     // Vulkan layer, which gives the software driver the win32 external
     // memory DXVK needs for a shared texture, and the kernel's
@@ -20057,6 +20104,60 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // RADV for Windows presenting to a window (ROADMAP AMD;
+        // user/radv_wsi_test): a VK_KHR_win32_surface swapchain of 200 x
+        // 120 in a 398 x 266 client on the sim device, two frames cleared,
+        // presented and read back from the window through GDI. RADV's
+        // Win32 WSI is a software device's (gala-winsys.patch): the
+        // swapchain image's CPU copy is copied into a DIB section and
+        // StretchBlt into the window. The sim executes nothing (the
+        // program measures it: "submissions executed: no"), so the copy
+        // holds what no command wrote, zeros: a black rectangle of the
+        // swapchain's extent at the client's origin, the class's
+        // background around it. radv_wsi_lvp is the same program on
+        // lavapipe, where the frames arrive in their colours.
+        name: "radv_wsi",
+        cmdline: "qemu_exit amdgpu=sim presenter=test run=radv_wsi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu: renderD128 sim",
+            "radv_wsi_test: device AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "radv_wsi_test: submissions executed: no (0x01020304)",
+            "radv_wsi_test: window background 0x804020",
+            "radv_wsi_test: client 398x266, surface 398x266",
+            // Each present is the WSI's copy of the image into its
+            // buffer, submitted on the presenting queue (gfx, ring 0)
+            // after the frame's clear, waiting for its semaphore.
+            "1 waits, 2 signals (sim: signalled, not executed)",
+            "radv_wsi_test: frame 1: window 0x000000 0x000000, outside 0x804020 0x804020 (want 0x000000)",
+            "radv_wsi_test: frame 2: window 0x000000 0x000000, outside 0x804020 0x804020 (want 0x000000)",
+            "radv_wsi_test: presented",
+            "xtask: screen ok",
+            "radv_wsi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // radv_wsi's program on lavapipe (vk_test's stack): the positive
+        // control of its checks, a device that executes the clears, so
+        // the window shows each frame's colour where radv_wsi's is black.
+        name: "radv_wsi_lvp",
+        cmdline: "qemu_exit presenter=test run=radv_wsi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "radv_wsi_test: device llvmpipe",
+            "radv_wsi_test: submissions executed: yes (0x5a5a5a5a)",
+            "radv_wsi_test: window background 0x804020",
+            "radv_wsi_test: client 398x266, surface 398x266",
+            "radv_wsi_test: frame 1: window 0x336699 0x336699, outside 0x804020 0x804020 (want 0x336699)",
+            "radv_wsi_test: frame 2: window 0xffcc00 0xffcc00, outside 0x804020 0x804020 (want 0xffcc00)",
+            "radv_wsi_test: presented",
+            "xtask: screen ok",
+            "radv_wsi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // `gala gpu` (ROADMAP AMD): GalaTasks op 5's report of the sim
         // GPU, the device and its heaps with no open of it.
         name: "gala_gpu",
@@ -27803,6 +27904,47 @@ const OFFICE_EXCEL_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// radv_wsi's window (user/radv_wsi_test), at vk_test's place: 400 x 300
+/// at (100, 100), client 398 x 266 from (101, 133). The swapchain's 200 x
+/// 120 rectangle at the client's origin is in the second frame's colour,
+/// the class's background (0x804020) right of it and below it; then a
+/// click there ends the program.
+macro_rules! radv_wsi_screen {
+    ($frame:expr) => {
+        ScreenCheck {
+            marker: "radv_wsi_test: presented",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &[],
+                    pixels: &[
+                        PixelCheck::At(101 + 4, 133 + 4, $frame),
+                        PixelCheck::At(101 + 199, 133 + 119, $frame),
+                        PixelCheck::At(101 + 200, 133 + 60, 0x804020),
+                        PixelCheck::At(101 + 100, 133 + 120, 0x804020),
+                        PixelCheck::At(101 + 390, 133 + 260, 0x804020),
+                    ],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &[
+                        "mouse_move -255 -94",
+                        "mouse_move -85 0",
+                        "mouse_button 1",
+                        "mouse_button 0",
+                    ],
+                    pixels: &[],
+                },
+            ],
+        }
+    };
+}
+/// On the sim device nothing executes: the frame is the zeros of the
+/// swapchain image's CPU copy, black.
+const RADV_WSI_SCREEN: ScreenCheck = radv_wsi_screen!(0x000000);
+/// On lavapipe the second frame's clear colour.
+const RADV_WSI_LVP_SCREEN: ScreenCheck = radv_wsi_screen!(0xffcc00);
+
 const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     (
         // Chromium's window at (0, 0), 800 x 600, its page (window.html)
@@ -28186,6 +28328,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    ("radv_wsi", RADV_WSI_SCREEN),
+    ("radv_wsi_lvp", RADV_WSI_LVP_SCREEN),
     (
         // GPU G2: d3d11_test's frame (DXVK on lavapipe), presented through
         // a DXGI swap chain into its 400 x 300 window at (100, 100),

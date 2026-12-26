@@ -639,8 +639,27 @@ impl DrmFile {
         }
     }
 
+    /// GEM_CREATE; a refusal is logged with the request's size,
+    /// alignment, domains and flags (which of its checks refused is one
+    /// of those values), beside account()'s line for the errno.
     fn gem_create(&self, c: &Caller<'_>, arg: &mut [u8]) -> Answer {
         let g = GemCreate::decode(arg);
+        let r = self.gem_create_checked(c, &g, arg);
+        if let Err(e) = r {
+            log!(
+                "gpu: pid {} GEM_CREATE refused (errno {}): size {:#x} alignment {:#x} domains {:#x} flags {:#x}",
+                self.client.pid,
+                e,
+                g.size,
+                g.alignment,
+                g.domains,
+                g.flags
+            );
+        }
+        r
+    }
+
+    fn gem_create_checked(&self, c: &Caller<'_>, g: &GemCreate, arg: &mut [u8]) -> Answer {
         if g.flags & !AMDGPU_GEM_CREATE_SETTABLE_MASK != 0
             || g.domains & !AMDGPU_GEM_DOMAIN_MASK != 0
         {

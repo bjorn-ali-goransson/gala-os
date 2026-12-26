@@ -133,7 +133,10 @@ Lines that tools and agents rely on:
   ioctl (NR the DRM number, so an unnamed `?` one is still known; a
   Windows caller got that errno's NTSTATUS, ARCHITECTURE "The NT
   side"), the first eight of an open (`gpu: pid P: further refusals are
-  counted only` after, the close line has the count). An ioctl or INFO
+  counted only` after, the close line has the count); a refused
+  GEM_CREATE also logs what was asked (`gpu: pid P GEM_CREATE refused
+  (errno E): size S alignment A domains D flags F`, every one: a size
+  of 0 or a flag gala does not take is in it). An ioctl or INFO
   query gala does not implement is also a ledger row (`drm ioctl`,
   `amdgpu INFO`, `drm GET_CAP`, ...: "linux option missing";
   for Windows callers `GalaGpu ioctl` with the number,
