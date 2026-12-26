@@ -21585,14 +21585,11 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
     let mut modules: Vec<_> =
         EXTRA_MODULES.iter().filter(|m| sets.contains(&m.0)).map(|m| (m.1, m.2)).collect();
     // kernelbase is part of the system wherever kernel32 is, as on
-    // Windows: it hosts the core API sets (ARCHITECTURE "API sets").
-    for (kernel32, kernelbase, dir) in [
-        ("kernel32.dll", "kernelbase.dll", "Windows/System32"),
-        ("x86/kernel32.dll", "x86/kernelbase.dll", "Windows/SysWOW64"),
-    ] {
-        if modules.contains(&(kernel32, dir)) {
-            modules.push((kernelbase, dir));
-        }
+    // Windows, where kernel32 imports it (ARCHITECTURE "API sets"). The
+    // 64-bit one is in kernel32's import table, which closes the set
+    // below; the 32-bit set is listed, so it is added here.
+    if modules.contains(&("x86/kernel32.dll", "Windows/SysWOW64")) {
+        modules.push(("x86/kernelbase.dll", "Windows/SysWOW64"));
     }
     if FULL_SYSTEM_SCENARIOS.contains(&name) {
         modules.extend(system_modules());
@@ -21630,11 +21627,10 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
 }
 
 /// The system DLLs a program in user/bin loads by its import table,
-/// closed over theirs (`static_imports`), with ntdll and kernelbase
-/// beside kernel32 as `extra_modules` adds them: each as (its directory
-/// on C:, its name, the checked-in copy). What gala in WebAssembly's
-/// page bundle carries for a program no scenario lists the modules of
-/// (`wasm::page_files`). A DLL a program loads by name at run time is
+/// closed over theirs (`static_imports`; kernel32's brings kernelbase),
+/// with ntdll: each as (its directory on C:, its name, the checked-in
+/// copy). What gala in WebAssembly's page bundle carries for a program
+/// no scenario lists the modules of (`wasm::page_files`). A DLL a program loads by name at run time is
 /// not in its import table: name it beside the program.
 pub(crate) fn program_dlls(exe: &Path) -> Result<Vec<(String, String, PathBuf)>> {
     let image = fs::read(exe).map_err(|e| format!("{exe:?}: {e}"))?;
@@ -21647,11 +21643,7 @@ pub(crate) fn program_dlls(exe: &Path) -> Result<Vec<(String, String, PathBuf)>>
     while i < files.len() {
         let file = files[i];
         i += 1;
-        let mut deps = static_imports(file);
-        if file == "kernel32.dll" {
-            deps.push("kernelbase.dll");
-        }
-        for dep in deps {
+        for dep in static_imports(file) {
             if !files.contains(&dep) {
                 files.push(dep);
             }

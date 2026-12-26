@@ -3713,8 +3713,9 @@ kernel32 through `raw-dylib`), run under gala and under Windows
    API sets: kernelbase forwards every name of Windows' list
    (`user/kernelbase/exports.txt`) to the DLL that has it, so a new
    kernel32 function is reachable through its set with nothing more.
-   kernelbase ships wherever kernel32 does (xtask's `extra_modules`):
-   scenarios need not list it. `exports.txt` is regenerated with
+   kernelbase ships wherever kernel32 does (kernel32 imports it, and
+   xtask's `extra_modules` follows the import tables): scenarios need not
+   list it. `exports.txt` is regenerated with
    `python3 -I tools/kernelbase_exports.py <dir of Wine's .spec files>
    <commit>` (record the commit in THIRD_PARTY.md).
 7. A function written in assembly (`global_asm!`, not a `#[no_mangle]`

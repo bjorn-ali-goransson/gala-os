@@ -7555,6 +7555,20 @@ function, so each crate's `build.rs` pins the name on the link command
 line (`/INCLUDE:__imp_<function>`); the linker drops an import whose only
 reference is a static it also drops.
 
+kernel32 imports kernelbase, as Windows' does, so kernelbase is in every
+process that has kernel32 (on Windows every process but a native one:
+winpthreads names its threads with
+GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),
+"SetThreadDescription")): after kernel32 in load order and initialized
+before it, so a program that imports kernel32 sees itself, ntdll,
+kernel32 and kernelbase first in load order (`kernel32_test`). gala's
+kernel32 does call it: its QueryUnbiasedInterruptTime is kernelbase's
+QueryUnbiasedInterruptTimePrecise, the one reading of the interrupt time
+in user mode. Unlike Windows, a program that imports nothing (most of
+gala's ntrt test programs) gets ntdll alone: gala's loader maps what the
+import tables name and does not load kernel32 into every process (ROADMAP
+KB).
+
 gala has no 32-bit rpcrt4 yet, so the 32-bit (SysWOW64) builds go without
 it and a 32-bit program finds no rpcrt4 in the graph until that DLL is
 built (ROADMAP OF).
@@ -7733,11 +7747,11 @@ reads like a gap in the DLL and not a gap in the list.
   is NULL and an import of it is a missing export in the ledger (under
   the API set's name), as an absent export would be; it works once the
   target has the function. Built for x64 and x86. Invariant: kernelbase
-  is part of the system wherever kernel32 is: xtask ships it beside
-  every scenario's kernel32 (System32 and SysWOW64; `extra_modules`), so
-  a program importing a core set always finds its host. gala's kernel32
-  does not import kernelbase (Windows' does), so kernelbase is loaded
-  only once something imports a core set or loads it.
+  is part of the system wherever kernel32 is: kernel32 imports it, as
+  Windows' does ("The module graph"), so it is loaded in every process
+  that has kernel32 and xtask ships it beside every scenario's kernel32
+  (System32 by kernel32's import table, SysWOW64 by `extra_modules`), so
+  a program importing a core set always finds its host.
 - **PEB.Ldr** (+0x18): a PEB_LDR_DATA and one LDR_DATA_TABLE_ENTRY per
   module slot, in ntdll's own data (so in the process's memory, where
   another process reads them: Crashpad's handler walks a crashed
