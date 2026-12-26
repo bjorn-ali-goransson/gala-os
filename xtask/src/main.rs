@@ -37675,11 +37675,18 @@ mod health {
     fn a_twin_drops_the_x64_only_lines() {
         let twin = scenarios().iter().find(|s| s.name == "arm_import_cost").unwrap();
         let base = scenarios().iter().find(|s| s.name == "import_cost").unwrap();
+        // Each x64-only line its scenario has is gone from the twin, and
+        // nothing else is (a line the scenario lacks is not a twin's
+        // business: TWIN_X64_ONLY lists lines of several scenarios).
+        let mut dropped = 0;
         for line in TWIN_X64_ONLY {
-            assert!(base.expect.contains(line), "{line}");
+            if base.expect.contains(line) {
+                dropped += 1;
+            }
             assert!(!twin.expect.contains(line), "{line}");
         }
-        assert_eq!(twin.expect.len(), base.expect.len() - 1);
+        assert!(dropped > 0, "import_cost has none of TWIN_X64_ONLY's lines");
+        assert_eq!(twin.expect.len(), base.expect.len() - dropped);
     }
 
     #[test]
