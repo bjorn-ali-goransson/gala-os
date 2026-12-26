@@ -4,8 +4,9 @@
  * pread64/pwrite64, lseek, ftruncate, fstat/stat/lstat/newfstatat,
  * getdents64, mkdir/mkdirat, rmdir, unlink/unlinkat, rename/renameat,
  * access/faccessat, chdir/fchdir/getcwd, umask, utimensat (times set
- * and read back), readlink of a file that
- * is not a link, and the errors (ENOENT, EEXIST, ENOTDIR, EISDIR,
+ * and read back), fadvise64 (posix_fadvise's hints and its errors:
+ * EBADF, EINVAL, and ESPIPE on a pipe, the one non-file here), readlink
+ * of a file that is not a link, and the errors (ENOENT, EEXIST, ENOTDIR, EISDIR,
  * ENOTEMPTY, EBADF, EINVAL). fs_test is the fuller spec (symlinks, hard
  * links, unlink of an open file, statx, renameat2's flags).
  *
@@ -195,6 +196,27 @@ int main(void)
 	sys3(SYS_lseek, fd, 2, 0);
 	say_ret("lseek(dup, 0, SEEK_CUR) (the offset is shared)", sys3(SYS_lseek, dup, 0, 1));
 	sys1(SYS_close, dup);
+	/* posix_fadvise's system call: advice about how the file will be
+	 * read, which changes no result. */
+	say_ret("fadvise64(f, POSIX_FADV_SEQUENTIAL)", sys4(SYS_fadvise64, fd, 0, 0, 2));
+	say_ret("fadvise64(f, POSIX_FADV_WILLNEED, 1, 3)", sys4(SYS_fadvise64, fd, 1, 3, 3));
+	say_ret("fadvise64(f, POSIX_FADV_DONTNEED)", sys4(SYS_fadvise64, fd, 0, 0, 4));
+	say_ret("fadvise64(f, POSIX_FADV_NOREUSE)", sys4(SYS_fadvise64, fd, 0, 0, 5));
+	say_ret("fadvise64(f, advice 6)", sys4(SYS_fadvise64, fd, 0, 0, 6));
+	say_ret("fadvise64(f, length -1)", sys4(SYS_fadvise64, fd, 0, -1, 0));
+	say_ret("fadvise64(f, offset -1)", sys4(SYS_fadvise64, fd, -1, 0, 0));
+	say_ret("fadvise64(bad fd)", sys4(SYS_fadvise64, 999, 0, 0, 0));
+	{
+		int p[2];
+		sys2(SYS_pipe2, p, 0);
+		say_ret("fadvise64(a pipe)", sys4(SYS_fadvise64, p[0], 0, 0, 0));
+		say_ret("fadvise64(a pipe, advice 6)", sys4(SYS_fadvise64, p[0], 0, 0, 6));
+		sys1(SYS_close, p[0]);
+		sys1(SYS_close, p[1]);
+	}
+	i64 dfd_f = open_(".", O_RDONLY | O_DIRECTORY, 0);
+	say_ret("fadvise64(a directory)", sys4(SYS_fadvise64, dfd_f, 0, 0, 1));
+	sys1(SYS_close, dfd_f);
 	sys1(SYS_close, fd);
 	say_ret("close(f) again", sys1(SYS_close, fd));
 

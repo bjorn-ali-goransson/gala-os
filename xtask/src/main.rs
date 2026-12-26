@@ -1870,6 +1870,18 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_gtk_pie", "user/lx/bin/gtk_test-pie", "lx"),
     ("gtk3", "target/prebuilt/gtk3/usr/", "usr"),
     ("gtk3", "target/prebuilt/gtk3/etc/", "etc"),
+    // Mesa's RADV with no GPU (ROADMAP GPU, stage A0 of the AMD compute
+    // driver): user/lx/radv_test and LINUX_ROOTS "radv" (RADV, Mesa's
+    // amdgpu drm-shim, the Khronos loader and their libraries) as a tree.
+    ("lx_radv", "user/lx/bin/radv_test", "lx"),
+    ("radv", "target/prebuilt/radv/usr/", "usr"),
+    // llama.cpp's Vulkan backend on Mesa's lavapipe (ROADMAP AMD, the
+    // user-space proof): user/lx/llama_test, the model it generates with
+    // (PREBUILT "stories260k") and LINUX_ROOTS "llama" (llama.cpp, ggml,
+    // lavapipe), shipped on top of "radv".
+    ("lx_llama", "user/lx/bin/llama_test", "lx"),
+    ("lx_llama", "target/prebuilt/stories260k/stories260K.gguf", "lx"),
+    ("llama", "target/prebuilt/llama/usr/", "usr"),
     // X11 through Xwayland (LD step 5): Xwayland, xkbcomp, xterm and
     // their libraries (LINUX_ROOTS "x11", shipped with "gtk3"), dash as
     // /bin/sh (Xwayland runs xkbcomp through it, xterm the user's shell).
@@ -4658,6 +4670,13 @@ const OFFICE_INSTALL_TIMEOUT: Duration = Duration::from_secs(3600);
 /// measured time once an app draws.
 const OFFICE_APP_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// `lx_llama_vulkan`: lavapipe compiles every ggml pipeline the first
+/// decode needs with LLVM on one thread before the first token (15 s on
+/// this 4-CPU workstation natively; 504 s of the 535 s the run took in
+/// the kernel under TCG, measured; under KVM, as CI runs x86-64 guests,
+/// it takes about the native time).
+const LLAMA_VULKAN_TIMEOUT: Duration = Duration::from_secs(900);
+
 /// Scenarios run under an artificial host load (clockcheck::HostLoad:
 /// a busy thread on every host CPU) whose guest clock must agree with the
 /// host's (`xtask: clock:` line, clockcheck.rs).
@@ -4681,6 +4700,8 @@ fn scenario_timeout(name: &str) -> Duration {
         OFFICE_APP_TIMEOUT
     } else if name == "linux_menu" {
         LINUX_MENU_TIMEOUT
+    } else if name == "lx_llama_vulkan" {
+        LLAMA_VULKAN_TIMEOUT
     } else if name == "elasticsearch"
         || name == "java_stress"
         || name.starts_with("sqllocaldb")
@@ -4807,7 +4828,7 @@ commands:
   bench        run user/bench on gala; write target/report/bench.json and
                compare with Windows: bench [<bench-windows.txt from run-all.ps1>]
   lx-expect    run the Linux test programs (user/lx) on this Linux host and compare
-               with their expected.txt: lx-expect [--record] [--no-build] [--runs N]
+               with their expected.txt: lx-expect [--record] [--no-build] [--runs N] [<test>...]
   alloc-audit  find infallible allocations in the kernel's machine code (calls that
                abort on out-of-memory: Vec::clone, collect, ...; clippy cannot see
                them): alloc-audit [kernel ELF] [--all: also growth after try_reserve]
@@ -19818,6 +19839,51 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // user/lx/radv_test (ROADMAP GPU, stage A0 of the AMD compute
+        // driver): Mesa's RADV for an RDNA 4 GPU (gfx1201, Navi 48) with no
+        // GPU -- the Khronos loader finds it through its manifest, Mesa's
+        // amdgpu drm-shim (LD_PRELOAD) answers libdrm's calls in user space
+        // as a render node would, and ACO compiles a compute pipeline
+        // whose statistics the test prints; the dispatch is submitted and
+        // its fence waited for, and the shim executes nothing. LINUX_ROOTS
+        // "radv"; its transcript must be its expected.txt (real Linux's,
+        // the same packages: `lx_expect::check_boot`).
+        name: "lx_radv",
+        cmdline: "qemu_exit lxrun=/lx/radv_test lxargs=./radv_test lxenv=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so%20AMDGPU_GPU_ID=gfx1201%20MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "stdout: deviceName = AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "stdout: pipeline: compiled",
+            "run: end /lx/radv_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/lx/llama_test (ROADMAP AMD: the user-space proof of the AMD
+        // compute driver): llama.cpp's Vulkan backend generating 32 tokens
+        // greedily from stories260K on Mesa's lavapipe (Vulkan on the CPU),
+        // through the Khronos loader -- the path RADV on gala's kernel
+        // driver takes later, lavapipe in its place. Ubuntu 26.04's
+        // llama.cpp b8681 and ggml 0.9.11 (LINUX_ROOTS "llama", on top of
+        // "radv"); the manifest named alone (VK_DRIVER_FILES: RADV's is
+        // in the tree too, with no device behind it). Its transcript must
+        // be its expected.txt (real Linux's, the same files:
+        // `lx_expect::check_boot`) but for the `measured:` line of
+        // timings, which xtask prints.
+        name: "lx_llama_vulkan",
+        cmdline: "qemu_exit lxrun=/lx/llama_test lxargs=./llama_test lxenv=LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/llama:/usr/lib/x86_64-linux-gnu/ggml/backends0%20VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json%20GGML_VK_VISIBLE_DEVICES=0%20LLAMA_MODEL=/lx/stories260K.gguf%20LP_NUM_THREADS=2%20MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "stdout: ggml: chose Vulkan0",
+            "stdout: model: offloaded ",
+            "stdout: llama_test: done",
+            "run: end /lx/llama_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // user/lx/gtk_test (LD step 3), the first GTK program: GTK 3 and
         // its library closure from Ubuntu 24.04 (LINUX_ROOTS "gtk3") on
         // glibc, its window drawn on a headless desktop. The screen check
@@ -20630,6 +20696,15 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("lx_gtk_pie", "gtk3"),
     ("lx_gtk_pie", "wayland_client"),
     ("lx_gtk_pie", "glibc"),
+    ("lx_radv", "lx_radv"),
+    ("lx_radv", "radv"),
+    ("lx_radv", "wayland_client"),
+    ("lx_radv", "glibc"),
+    ("lx_llama_vulkan", "lx_llama"),
+    ("lx_llama_vulkan", "llama"),
+    ("lx_llama_vulkan", "radv"),
+    ("lx_llama_vulkan", "wayland_client"),
+    ("lx_llama_vulkan", "glibc"),
 ];
 
 /// Scenarios that also ship the whole 64-bit system a full image has
@@ -21873,6 +21948,15 @@ fn um_gap(s: &Scenario) -> Option<String> {
             return Some(format!(
                 "the aarch64 kernel's run of {base}'s program (gala-um runs x86-64 Linux \
                  programs: {base})"
+            ));
+        }
+        // A LINUX_ROOTS tree (a module whose host path is a directory,
+        // `target/prebuilt/radv/usr/`): gala-um's `--module=` places one
+        // file, so the tree's libraries would not be there and the run
+        // would fail with `reading ...: Is a directory`.
+        if let Some((tree, _)) = extra_modules(s.name).iter().find(|(f, _)| f.ends_with('/')) {
+            return Some(format!(
+                "a directory tree of files ({tree}): gala-um's --module= places single files"
             ));
         }
         if LX_FORKS.contains(&s.name) {

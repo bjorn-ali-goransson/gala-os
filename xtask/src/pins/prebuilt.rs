@@ -562,6 +562,21 @@ pub const PREBUILT: &[Prebuilt] = &[
         ],
         excludes: &[],
     },
+    // The language model user/lx/llama_test generates tokens with
+    // (`lx_llama_vulkan`, ROADMAP AMD): Andrej Karpathy's stories260K
+    // (llama2.c's TinyStories model of 260K parameters, 5 layers, its own
+    // tokenizer of 512 tokens; MIT, the karpathy/tinyllamas repository's
+    // licence) as ggml-org converted it to GGUF (f32); the URL names the
+    // repository's commit, the SHA-256 is Hugging Face's for the file
+    // (its LFS object id). One file, not an archive; never in the
+    // repository.
+    Prebuilt {
+        name: "stories260k",
+        url: "https://huggingface.co/ggml-org/models-moved/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf",
+        checksum: "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
+        members: &["stories260K.gguf"],
+        excludes: &[],
+    },
     // The Vulkan Runtime 1.4.341.0 for x64 (LunarG's components zip of
     // the Khronos loader, Apache-2.0 and MIT; the SHA-256 is the one we
     // measured: LunarG publishes none for it): `vulkan-1.dll`, which

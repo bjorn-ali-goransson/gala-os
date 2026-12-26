@@ -24201,7 +24201,9 @@ The running parts (milestone 1; `lxrun=`):
   ignored; a file's O_APPEND), F_GETPIPE_SZ/F_SETPIPE_SZ), dup, dup2,
   dup3 (O_CLOEXEC; the lowest free fd, a negative target EBADF),
   close_range (CLOSE_RANGE_CLOEXEC), lseek (ESPIPE on pipes, the console
-  and sockets), getuid/geteuid/getgid/getegid, setuid/setgid (to the ids
+  and sockets), fadvise64 (posix_fadvise: a hint, nothing done with it;
+  Linux's checks in its order: EBADF, ESPIPE on a pipe, EINVAL for a
+  negative length or unknown advice; fileio_test), getuid/geteuid/getgid/getegid, setuid/setgid (to the ids
   it has; else EPERM), getppid, uname (`Linux`, `gala`, release
   `6.18.0-gala`: the corpus's kernel, `x86_64`), the file calls, execve,
   vfork, kill, rt_sigsuspend, the clocks and timers, sockets and poll
@@ -27638,14 +27640,15 @@ registers lavapipe.
   kind of reference). Values that differ by nature (addresses, clocks,
   timings) are compared by shape, as `vulkaninfo`'s are.
 
-**Before hardware** (A0): RADV built for gala and run with no card,
-being built as a separate piece of work. Mesa 26.2.5 has no null winsys
-any more (`src/amd/vulkan/winsys/` holds only amdgpu, and
-`AMD_FORCE_FAMILY` now tells the user to use the amdgpu drm-shim,
-`src/amd/drm-shim/`, which answers the kernel's requests with a fake
-device on Linux); A0 is gala's equivalent, RADV and ACO on a fake
-gfx1201 that answers the info queries and compiles shaders but runs
-nothing.
+**Before hardware** (A0, built: "RADV with no GPU (A0)" below):
+RADV run with no card. Mesa 26.x has no null winsys any more
+(`src/amd/vulkan/winsys/` holds only amdgpu, and `AMD_FORCE_FAMILY`
+now tells the user to use the amdgpu drm-shim, `src/amd/drm-shim/`,
+which answers the kernel's requests with a fake device on Linux), so
+A0 is RADV under the Linux personality with that shim preloaded: a
+fake gfx1201 that answers the info queries and compiles shaders but
+runs nothing. The later stages replace the shim's answers with gala's
+kernel.
 
 **Prerequisites in gala** for the stages: the ECAM on x86-64 (extended
 capabilities: resizable BAR, AER), write-combining mappings through the
@@ -27659,8 +27662,118 @@ room), MSI-X (A5), an AMD-Vi driver (bare metal).
 | A2 | PSP loads the sOS and the per-IP firmware, the SMU answers (versions, metrics, power limit) | `amd_firmware` | firmware versions match `amdgpu_firmware_info` in Linux's debugfs; a second boot after a VM restart comes up too |
 | A3 | GMC (GART, a program's VM), IH (polled), MES, one kernel compute queue; a WRITE_DATA and RELEASE_MEM job; a deliberate VM fault | `amd_queue` | the value and the fence are read back; the fault is decoded with its address; a job made to hang leaves its report and the queue is reset |
 | A4 | the kernel interface and the gala winsys: device, contexts, objects, VA, submission, sync objects, info; hang recovery to `VK_ERROR_DEVICE_LOST` | `vk_compute_test` (a compute shader over a large buffer), Windows and Linux builds | its results match Linux's bit for bit; the info RADV reads matches Linux's |
-| A5 | llama.cpp's Vulkan build generating tokens on one card; MSI-X; SDMA if measured to matter | `amd_llama` (a pinned model, greedy decoding, a fixed prompt) and `llama-bench` | the same tokens as on Linux; tokens per second within 5% of Linux in the same VM shape |
+| A5 | llama.cpp's Vulkan build generating tokens on one card; MSI-X; SDMA if measured to matter | `amd_llama` (`user/lx/llama_test`, which `lx_llama_vulkan` runs on lavapipe today: a pinned model, greedy decoding, a fixed prompt) and `llama-bench` | the same tokens as on Linux; tokens per second within 5% of Linux in the same VM shape |
 | A6 | both cards: the second passed through as well, or gala on the bare machine (AMD-Vi then); llama.cpp's layer split across two devices | `amd_llama_split` | the same tokens as Linux's two-card run, tokens per second compared |
+
+#### RADV with no GPU (A0)
+
+Stage A0 of the AMD compute driver (ROADMAP AMD): Mesa's RADV, the
+user-space half of the driver llama.cpp's Vulkan backend will run on,
+loaded and compiling for an RDNA 4 GPU (gfx1201, Navi 48) on a machine
+that has none, so that the stack above the kernel is in CI before any
+of the kernel is.
+
+- **What answers RADV**: Mesa's own amdgpu **drm-shim**
+  (`libamdgpu_noop_drm_shim.so`, Ubuntu's `mesa-drm-shim`), unmodified,
+  preloaded with `LD_PRELOAD`. It interposes libc's `open`, `ioctl`,
+  `mmap`, `stat`, `opendir`/`readdir`, `readlink` and friends, so that
+  `/dev/dri/renderD128` and its `/sys/dev/char` entries exist for
+  libdrm; the amdgpu ioctls RADV's winsys makes are answered in user
+  space: `DRM_AMDGPU_INFO` from Mesa's table of devices
+  (`src/amd/common/amdgpu_devices.c`, chosen by `AMDGPU_GPU_ID=gfx1201`:
+  the RX 9070 XT entry, device ID 0x7550, 16 GiB of VRAM -- the same chip
+  as the Radeon AI PRO R9700), buffer objects as memfd memory,
+  submission (`DRM_AMDGPU_CS`) and every wait a no-op that succeeds. So
+  the device, its memory, ACO's compile and a submission all work and
+  nothing executes. It is not a winsys of gala's and not RADV's old null
+  winsys: Mesa removed that winsys and `AMD_FORCE_FAMILY` in favour of
+  the shim, and in 26.x RADV has the amdgpu winsys only (on Windows not
+  even that: `radv_physical_device_try_create` answers
+  VK_ERROR_INCOMPATIBLE_DRIVER), which is why A0 runs under the Linux
+  personality and not as a Windows program.
+- **What gala provides**: nothing GPU-specific. RADV, the shim, the
+  Khronos loader and their libraries are Ubuntu 26.04's packages
+  (LINUX_ROOTS "radv": Mesa 26.0.3 from the release pocket, the
+  version the other roots' Mesa packages have) shipped as `/usr`;
+  the program, the loader's manifest search, `dlopen`, threads, memfd
+  and `mmap` are the Linux personality's ordinary paths. The one
+  ledger row on the path is glibc's `rseq` probe (syscall 334, missing;
+  glibc carries on without it), which every glibc program makes.
+- **The test**: `user/lx/radv_test` (C, glibc, `dlopen("libvulkan.so.1")`)
+  prints the device's properties, queue families, memory heaps and
+  types and the extensions llama.cpp asks for, creates a device on the
+  compute-only queue family, compiles a SPIR-V compute shader with ACO
+  and prints its VK_KHR_pipeline_executable_properties statistics
+  (registers, instructions, code size) and the names of its internal
+  representations, then submits a dispatch, waits for its fence and
+  reports the buffer as written by the host ("not executed": the shim).
+  Its expected.txt is real Linux's against the same files (`lx-expect`
+  runs it with the root's libraries first and the shim preloaded;
+  `MESA_SHADER_CACHE_DISABLE=true` in both, so every run compiles).
+- **Limits**: the device is the shim's, so properties that come from
+  the kernel (heap sizes, the PCI bus, firmware versions) are its table's,
+  not a real R9700's (32 GiB, device ID 0x7551); nothing runs on a GPU.
+  Ubuntu's RADV links libLLVM (138 MB, for its disassembler and LLVM
+  back end; ACO is RADV's own), so the root is large. The next stages
+  replace the shim's answers with gala's kernel driver and a RADV built
+  from source; their design is the AMD compute driver's.
+
+#### llama.cpp on lavapipe (the user-space proof)
+
+The part of the AMD compute driver's path that is above the GPU driver,
+run today with Mesa's Vulkan on the CPU in the GPU driver's place: a
+llama.cpp program generating tokens through ggml's Vulkan backend, the
+Khronos loader and a Mesa Vulkan ICD, under the Linux personality.
+Stage A5 swaps lavapipe for RADV on gala's kernel driver; the program
+and its expected tokens stay.
+
+- **What runs**: Ubuntu 26.04's llama.cpp b8681 (libllama0, built by
+  Debian against the system ggml) and ggml 0.9.11 (libggml0: the
+  registry and base, and of its fourteen CPU backend builds the
+  baseline `libggml-cpu-x64.so` alone; libggml0-backend-vulkan:
+  `libggml-vulkan.so`, 57 MB, its SPIR-V shaders compiled in), and
+  lavapipe from the same Mesa 26.0.3 as RADV (LINUX_ROOTS "llama",
+  shipped on top of "radv", whose loader, libLLVM 21 and library
+  closure lavapipe uses). Ubuntu's build rather than one of gala's: the
+  same pinning as the other roots (each package by the SHA-256 of the
+  signed index), no 60 MB binary in the repository and no shader
+  toolchain in CI, and the build a Linux user of the card installs.
+- **The test**: `user/lx/llama_test` (C, glibc, `dlopen("libllama.so.0")`,
+  compiled against Ubuntu's libllama-dev and libggml-dev headers of the
+  same versions) loads the CPU and Vulkan backends by name
+  (`ggml_backend_load`), lists the devices, chooses `Vulkan0`, prints
+  the model's size and SHA-256 (PREBUILT "stories260k": Karpathy's
+  TinyStories model of 260K parameters, f32, MIT), loads it with every
+  layer on the Vulkan device (llama.cpp's `offloaded 6/6 layers to GPU`
+  printed from its log), makes a context of one CPU thread with flash
+  attention off, tokenizes "Once upon a time" and generates 32 tokens
+  greedily, each printed with its ID, then the text. Greedy decoding on
+  one CPU thread and lavapipe is deterministic: the tokens are real
+  Linux's (`lx-expect`, the same files) bit for bit, the expected.txt
+  of `lx_llama_vulkan`. Timings are a `measured:` line, which xtask
+  prints and leaves out of the comparison (lx_expect.rs
+  `MEASURED_PREFIX`). A failed step prints its number and llama.cpp's
+  log so far.
+- **The environment**: ggml's Vulkan backend skips CPU devices unless
+  asked (`GGML_VK_VISIBLE_DEVICES=0`); `VK_DRIVER_FILES` names
+  lavapipe's manifest alone (RADV's is in the tree, with no device
+  behind it); `LP_NUM_THREADS=2` (the VM's processors) on both sides;
+  `MESA_SHADER_CACHE_DISABLE=true`, so every run compiles.
+- **What gala provides**: the Linux personality's ordinary paths
+  (`dlopen`, threads and futexes, `mmap` of the model);
+  fadvise64, which llama.cpp's model loader calls, was missing and is
+  implemented (fileio_test). Ledger rows left: glibc's `rseq` probe and
+  glibc 2.43's `madvise(MADV_GUARD_INSTALL)` (advice 102) for a thread
+  stack's guard, EINVAL as on Linux before 6.13, after which glibc
+  falls back to `mprotect`; neither changes a result.
+- **Limits**: lavapipe compiles every pipeline the first decode needs
+  with LLVM on one thread before the first token: about 15 s natively,
+  500 s under TCG (`lx_llama_vulkan`'s limit is 900 s; CI's x86-64
+  guests run under KVM). Generation then runs at about 25-40 tokens/s
+  natively and 1.3 under TCG for this 260K-parameter model: the numbers
+  say the path works, not how fast a GPU is. RADV on the drm-shim would
+  compile but generate nothing meaningful (the shim executes nothing),
+  so the same test on RADV waits for the kernel driver (A4/A5).
 
 ## UI Automation
 

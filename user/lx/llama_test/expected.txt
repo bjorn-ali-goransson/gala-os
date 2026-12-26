@@ -1,0 +1,48 @@
+llama_test: llama.cpp's Vulkan backend
+libllama: loaded
+ggml: backend CPU from libggml-cpu-x64.so
+ggml: backend Vulkan from libggml-vulkan.so
+ggml: device 0: CPU (cpu)
+ggml: device 1: Vulkan0 (gpu): llvmpipe (LLVM 21.1.8, 256 bits)
+ggml: chose Vulkan0
+model: stories260K.gguf, 1185376 bytes, sha256 270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d
+model: loaded: llama ?B all F32 (guessed), 292800 parameters, 5 layers, 512 tokens in the vocabulary, trained context 2048
+model: offloaded 6/6 layers to GPU
+context: 256 tokens, 1 thread, flash attention off
+prompt: "Once upon a time", 5 tokens: 1 403 407 261 378
+generate: 32 tokens, greedy
+token 1: 432 ","
+token 2: 383 " there"
+token 3: 286 " was"
+token 4: 261 " a"
+token 5: 376 " little"
+token 6: 298 " g"
+token 7: 315 "ir"
+token 8: 421 "l"
+token 9: 395 " named"
+token 10: 317 " Lily"
+token 11: 426 "."
+token 12: 338 " She"
+token 13: 401 " lo"
+token 14: 396 "ved"
+token 15: 267 " to"
+token 16: 337 " play"
+token 17: 410 " "
+token 18: 408 "out"
+token 19: 419 "s"
+token 20: 292 "id"
+token 21: 411 "e"
+token 22: 322 " in"
+token 23: 265 " the"
+token 24: 282 " p"
+token 25: 295 "ar"
+token 26: 433 "k"
+token 27: 426 "."
+token 28: 385 " One"
+token 29: 328 " day"
+token 30: 432 ","
+token 31: 358 " she"
+token 32: 394 " saw"
+text: "Once upon a time, there was a little girl named Lily. She loved to play outside in the park. One day, she saw"
+llama_test: done
+-- exit status 0
