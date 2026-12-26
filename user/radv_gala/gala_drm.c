@@ -263,9 +263,21 @@ device_now_ns(void)
 
 /* POSIX's clock_gettime, which ac_linux_drm.c reads for the absolute
  * timeouts it gives the device (WAIT_CS, GEM_WAIT_IDLE): CLOCK_MONOTONIC
- * is the device's clock. */
+ * is the device's clock. mingw-w64 13's time.h defines clock_gettime
+ * itself, inline, as a call of winpthreads' clock_gettime64 (its sign:
+ * WINPTHREADS_TIME_BITS, 64 on x86-64), so there the definition is
+ * clock_gettime64's; older headers only declare clock_gettime. Either
+ * way the call resolves in this DLL, which imports no winpthreads. */
+#ifdef WINPTHREADS_TIME_BITS
+_Static_assert(WINPTHREADS_TIME_BITS == 64, "x86-64's time_t is 64-bit");
+#define GALA_CLOCK_GETTIME clock_gettime64
+#define GALA_TIMESPEC struct _timespec64
+#else
+#define GALA_CLOCK_GETTIME clock_gettime
+#define GALA_TIMESPEC struct timespec
+#endif
 int
-clock_gettime(clockid_t clock, struct timespec *tp)
+GALA_CLOCK_GETTIME(clockid_t clock, GALA_TIMESPEC *tp)
 {
    if (clock != CLOCK_MONOTONIC) {
       gala_log("clock_gettime of clock %d failed: only CLOCK_MONOTONIC is had (errno %d)",

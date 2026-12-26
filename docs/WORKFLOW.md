@@ -2025,6 +2025,14 @@ first when the cache has none (about 2 minutes on 4 CPUs).
   other checked-in test binaries it must be built with Ubuntu 26.04's
   mingw-w64 (CI checks the bytes): on another host, build it in an
   `ubuntu:26.04` container.
+- CI's mingw-w64 headers are Ubuntu 26.04's (13), and a 24.04 host's
+  are 11: in 13, `time.h` defines winpthreads' clock functions inline
+  (`clock_gettime` calls `clock_gettime64`), so a C file that defines
+  one of them builds on the older headers and fails on CI's
+  ("redefinition of 'clock_gettime'"). Before pushing a change to
+  `user/radv_gala`, compile it with 26.04's mingw-w64 too: in an
+  `ubuntu:26.04` container, run the build tree's `compile_commands.json`
+  lines for `src/amd/gala/*.c` with `-fsyntax-only`.
 
 ### gala-um
 
