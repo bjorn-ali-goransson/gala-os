@@ -91,6 +91,9 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
     user/d3d10_1 user/xmllite` ("Generated code").
   - `mesa` (Ubuntu 26.04): `cargo xtask mesa`, cached by its key
     ("RADV built from source"); `boot` waits for it.
+  - `llama` (Ubuntu 26.04): `cargo xtask llama`, llama.cpp built for
+    Windows, cached by its key ("llama.cpp for Windows"); `boot` waits
+    for it.
   - `binaries` (Ubuntu 26.04): every build script `user/binaries.txt`
     names, run with Ubuntu's mingw-w64, clang, lld, Mono and glslang
     packages (`cargo xtask binaries --build`), then an unchanged tree
@@ -1612,7 +1615,14 @@ before the first token; with KVM about its native 20 s) runs
 to its CDN, `us.aws.cdn.hf.co`); `cargo xtask lx-expect llama_test`
 runs it on the host (about 20 s). Its tokens per second are the
 `xtask: lx_llama_vulkan: measured: ...` line (`lx-expect: llama_test:
-measured: ...` on the host).
+measured: ...` on the host). Its Windows twin, `llama_win_vulkan`
+(about 8 minutes under TCG), runs the same program built for Windows
+(`user/llama_win_test`) on llama.cpp built for Windows ("llama.cpp for
+Windows" below) through the Khronos loader on lavapipe for Windows,
+started by gala's cmd, which `set`s the Linux scenario's environment;
+xtask checks its lines from `prompt:` to `text:` against
+`user/lx/llama_test/expected.txt` and prints a diff against that file
+when they differ (`llama_win_vulkan: its lines differ from Linux's`).
 
 The kernel's own amdgpu interface needs no device either: `amdgpu=sim`
 on the command line makes the sim GPU (`/dev/dri/renderD128`, its
@@ -2083,6 +2093,53 @@ first when the cache has none (about 2 minutes on 4 CPUs).
   `user/radv_gala`, compile it with 26.04's mingw-w64 too: in an
   `ubuntu:26.04` container, run the build tree's `compile_commands.json`
   lines for `src/amd/gala/*.c` with `-fsyntax-only`.
+
+### llama.cpp for Windows (ROADMAP AMD)
+
+`cargo xtask llama` builds llama.cpp's pinned release (pins::prebuilt
+`LLAMA_VERSION`, b8681, the version of Ubuntu's libllama0; PREBUILT
+"llama-source") for Windows with ggml's Vulkan backend into
+`~/.cache/gala-llama/<key>` (ARCHITECTURE "llama.cpp for Windows"):
+unpacked in `target/llama-build`, configured with CMake for mingw-w64
+(xtask/src/llama.rs's `TOOLCHAIN` and `OPTIONS`), built with Ninja,
+the DLLs it keeps stripped with mingw-w64's C++ runtime beside them;
+the tree is removed after a good build and kept after a failed one.
+`llama_win_vulkan` stages it into `target/prebuilt/llama-win`, building
+first when the cache has none (about 8 minutes on 4 CPUs).
+
+- Tools (Ubuntu 26.04): `cmake ninja-build glslc g++
+  gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 git`. glslc
+  (shaderc) compiles ggml's shaders; the host's gcc builds ggml's
+  `vulkan-shaders-gen`, which runs it. Which shader extensions the
+  build turns on depends on glslc's version (CMake's
+  `GL_..._supported by glslc` lines), and the DLLs on mingw-w64's
+  headers and runtime, so build with CI's: on another host, in an
+  `ubuntu:26.04` container: build xtask on the host, then run
+  `target/debug/xtask llama` in the container with the repository and
+  the target directory mounted at their own paths and
+  `~/.cache/gala-llama` mounted as the container's `/root/.cache/gala-llama`
+  (and `--network host` with the proxy's variables behind a proxy).
+- The key (`cargo xtask llama --key`) hashes the source's and the
+  loader's checksums, the options, the targets, the files kept, the
+  toolchain file and the Vulkan headers' commit; any change is a new
+  build, and `cargo xtask llama` removes the builds of other keys
+  (in `~/.cache/gala-llama` only: Mesa's cache is its own). CI's
+  `llama` job builds and caches `~/.cache/gala-llama` under
+  `gala-llama-<key>-ubuntu-26.04`; `boot` restores it and builds what
+  it lacks.
+- `user/llama_win_test` (`build.sh`, listed in `user/binaries.txt` with
+  the source tarball it takes the headers from) is
+  `user/lx/llama_test/main.c` built with mingw-w64; a change to that
+  source is a change to both binaries (`user/lx/build.sh` and this
+  script, both rebuilt in CI). The Windows program's `dlfcn.h` names the
+  DLL each function is looked up in: a function added to main.c's
+  FUNCTIONS list that ggml.dll exports (rather than ggml-base.dll or
+  libllama.dll) goes into its `in_ggml` table, or step 1 fails with
+  `GetProcAddress(ggml-base.dll, <name>): Win32 error 127`.
+- A newer llama.cpp is a deliberate change of the pins, made with
+  Ubuntu's: LINUX_ROOTS "llama" and the headers in `user/lx/build.sh`
+  move to the same version, `lx-expect --record` records the Linux
+  transcript, and `llama_win_vulkan` must give its tokens.
 
 ### gala-um
 

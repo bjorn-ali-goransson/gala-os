@@ -66,6 +66,7 @@ user/bin/vk_share_test.exe           build user/vk_share_test/build.sh
 user/bin/vk_test.exe                 build user/vk_test/build.sh
 user/bin/radv_win_test.exe           build user/radv_win_test/build.sh
 user/bin/radv_wsi_test.exe           build user/radv_wsi_test/build.sh
+user/bin/llama_win_test.exe          build user/llama_win_test/build.sh target/prebuilt/llama-source/b8681.tar.gz
 user/bin/waitidle_child.exe          build user/waitidle_test/build.sh
 user/bin/waitidle_test.exe           build user/waitidle_test/build.sh
 user/bin/wow64_waitidle_child.exe    build user/waitidle_test/build.sh

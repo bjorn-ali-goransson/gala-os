@@ -27948,7 +27948,7 @@ its first real capability on the card.
 | A2 | PSP loads the sOS and the per-IP firmware, the SMU answers (versions, metrics, power limit) | `amd_firmware` | firmware versions match `amdgpu_firmware_info` in Linux's debugfs; a second boot after a VM restart comes up too |
 | A3 | GMC (GART, a program's VM), IH (polled), MES, one kernel compute queue; a WRITE_DATA and RELEASE_MEM job; a deliberate VM fault | `amd_queue` | the value and the fence are read back; the fault is decoded with its address; a job made to hang leaves its report and the queue is reset |
 | A4 | the kernel interface and the gala winsys: device, contexts, objects, VA, submission, sync objects, info; hang recovery to `VK_ERROR_DEVICE_LOST` | `vk_compute_test` (a compute shader over a large buffer), Windows and Linux builds | its results match Linux's bit for bit; the info RADV reads matches Linux's |
-| A5 | llama.cpp's Vulkan build generating tokens on one card; MSI-X; SDMA if measured to matter | `amd_llama` (`user/lx/llama_test`, which `lx_llama_vulkan` runs on lavapipe today: a pinned model, greedy decoding, a fixed prompt) and `llama-bench` | the same tokens as on Linux; tokens per second within 5% of Linux in the same VM shape |
+| A5 | llama.cpp's Vulkan build generating tokens on one card; MSI-X; SDMA if measured to matter | `amd_llama` (`user/lx/llama_test`, which `lx_llama_vulkan` runs on lavapipe today: a pinned model, greedy decoding, a fixed prompt; its Windows build `user/llama_win_test`, which `llama_win_vulkan` runs on lavapipe for Windows) and `llama-bench` | the same tokens as on Linux; tokens per second within 5% of Linux in the same VM shape |
 | A6 | both cards: the second passed through as well, or gala on the bare machine (AMD-Vi then); llama.cpp's layer split across two devices | `amd_llama_split` | the same tokens as Linux's two-card run, tokens per second compared |
 
 #### RADV with no GPU (A0)
@@ -28218,6 +28218,79 @@ and its expected tokens stay.
   say the path works, not how fast a GPU is. RADV on the drm-shim would
   compile but generate nothing meaningful (the shim executes nothing),
   so the same test on RADV waits for the kernel driver (A4/A5).
+
+#### llama.cpp for Windows (the Windows twin)
+
+The same proof for Windows programs, the other half of A5's "Linux
+programs and Windows programs alike": llama.cpp built for Windows,
+generating the tokens `lx_llama_vulkan` generates, through the Khronos
+loader for Windows and lavapipe for Windows. On the card RADV for
+Windows (gala's winsys) takes lavapipe's place; the program, its DLLs
+and its expected tokens stay.
+
+- **What is built** (`cargo xtask llama`, xtask/src/llama.rs): llama.cpp
+  b8681 from its source release (PREBUILT "llama-source", the version
+  of Ubuntu's libllama0; ggml 0.9.11 is in its tree, the version of
+  libggml0) cross-built with CMake and mingw-w64's GCC 13 win32
+  toolchain against msvcrt, with the options of Debian's ggml build
+  where they decide what runs: shared libraries, backends as modules
+  loaded at run time, the fourteen x86-64 CPU variants, the Vulkan
+  backend; no OpenMP (the win32 toolchain has none; one CPU thread
+  runs). ggml's shaders are compiled to SPIR-V on the host by glslc
+  (shaderc 2026.1, Ubuntu 26.04's, the compiler Debian's build used)
+  through ggml's own `vulkan-shaders-gen`, built with the host's gcc;
+  the backend compiles against Khronos' Vulkan-Headers v1.4.341 (its
+  C++ bindings included) and links the loader's own `vulkan-1.dll`
+  (PREBUILT "vulkan-runtime"; GNU ld links a DLL directly). Kept, in
+  `~/.cache/gala-llama/<key>/bin` (the key hashes the source's and the
+  loader's checksums, the options, the toolchain file and the headers'
+  commit): `libllama.dll`, `ggml.dll`, `ggml-base.dll`,
+  `ggml-cpu-x64.dll` (the baseline variant, Linux's
+  `libggml-cpu-x64.so`), `ggml-vulkan.dll` (57 MB, its SPIR-V inside)
+  and the mingw-w64 C++ runtime they import (`libstdc++-6.dll`,
+  `libgcc_s_seh-1.dll`), stripped: 64 MB. They import only kernel32,
+  msvcrt, advapi32 (the CPU backend) and the loader, all of whose
+  functions gala exports. Staged into `target/prebuilt/llama-win`;
+  CI's `llama` job builds it once and caches it (about 8 minutes on 4
+  CPUs, most of it the CPU variants, which ggml's build makes together).
+- **The test**: `user/llama_win_test` is `user/lx/llama_test/main.c`
+  built with mingw-w64 (checked in, `user/bin/llama_win_test.exe`,
+  against the same release's headers); its `dlfcn.h` is the port:
+  `dlopen` loads `libllama.dll`, `dlsym` is GetProcAddress in the DLL
+  that exports the name (GetProcAddress searches one module, where
+  Linux's dlsym searches the library's dependencies), and the
+  program's `ggml_backend_load("lib<name>.so")` is ggml's with
+  `<name>.dll`, the lines keeping the Linux names. `llama_win_vulkan`
+  runs it from gala's cmd, which sets what `lx_llama_vulkan`'s `lxenv`
+  sets (`GGML_VK_VISIBLE_DEVICES=0`, `LLAMA_MODEL`, `LP_NUM_THREADS=2`,
+  `MESA_SHADER_CACHE_DISABLE`) as a Windows user would, with the DLLs
+  and the model beside the program (`C:\gala`) and lavapipe registered
+  as a driver's installer does (`user/mesa/lavapipe.regseed`). Its lines
+  from `prompt:` to `text:` must be `user/lx/llama_test/expected.txt`'s,
+  real Linux's (`lx_expect::check_windows_twin`, which says the
+  difference as a diff against that file): the prompt's token IDs, each
+  of the 32 tokens and the text are Linux's. What differs by nature is
+  outside that range: the device line names lavapipe's own build (Mesa
+  26.2.5's, LLVM 23.1.4, against Ubuntu's 26.0.3 with LLVM 21.1.8), and
+  the run ends with cmd's exit status, not lx's.
+- **What gala provides**: the ordinary Windows paths (LoadLibrary of
+  the backends from the program's directory, the model read and mapped,
+  threads); no export was missing. Ledger rows the run leaves are
+  probes that fail on Windows too: LLVM's lookups of `__chkstk`,
+  `__register_frame` and `__deregister_frame` in every module (as in
+  `radv_wsi_lvp`), ggml's of the optional `ggml_backend_score` in
+  `ggml-vulkan.dll`, and the loader's absent Khronos registry keys; one
+  is a difference: winpthreads' (linked into the program for
+  `clock_gettime`) `GetModuleHandle("kernelbase.dll")` for
+  SetThreadDescription, NULL on gala, where every Windows process has
+  kernelbase.dll loaded (the thread goes unnamed).
+- **Limits**: as Linux's under TCG: the first decode waits about 410 s
+  for lavapipe's pipelines (LLVM on one thread), then 1.4 tokens/s;
+  `llama_win_vulkan` has `lx_llama_vulkan`'s 900 s limit. ggml's
+  shaders are SPIR-V compiled by the same glslc as Ubuntu's build, and
+  the model, prompt, threads and decoding are the same, so the tokens
+  are; the two lavapipes are different Mesa releases, and a change in
+  either that moved a logit across a tie would show here as a diff.
 
 #### The kernel interface (A4)
 

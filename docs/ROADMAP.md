@@ -1976,7 +1976,14 @@ The user-space proof above the GPU driver is in place too:
 llama.cpp b8681 that generates 32 tokens greedily from a pinned model
 (stories260K) through ggml's Vulkan backend, the Khronos loader and
 Mesa's lavapipe (Vulkan on the CPU; LINUX_ROOTS "llama"), the tokens
-real Linux's bit for bit (ARCHITECTURE "llama.cpp on lavapipe").
+real Linux's bit for bit (ARCHITECTURE "llama.cpp on lavapipe"). Its
+Windows twin is in place as well: `llama_win_vulkan` runs the same
+program built for Windows (`user/llama_win_test`) on llama.cpp b8681
+built for Windows from source (`cargo xtask llama`: mingw-w64, ggml's
+CPU and Vulkan backends, cached by CI's `llama` job) through the
+Khronos loader on lavapipe for Windows, and its prompt, tokens and text
+are the Linux run's line for line (ARCHITECTURE "llama.cpp for
+Windows").
 
 The generic kernel prerequisites that need no card are
 done, each with its scenario on QEMU's devices (ARCHITECTURE "Devices",
@@ -2030,8 +2037,8 @@ in ARCHITECTURE "AMD compute driver"):
   hang recovery to VK_ERROR_DEVICE_LOST: a Vulkan compute shader's
   results match Linux's bit for bit.
 - A5. llama.cpp's Vulkan build generating tokens on one card
-  (`llama_test`, with RADV in lavapipe's place): the same
-  tokens as Linux with greedy decoding, tokens per second within 5% of
+  (`llama_test` and its Windows build, with RADV and RADV for Windows
+  in lavapipe's place): the same tokens as Linux with greedy decoding, tokens per second within 5% of
   Linux in the same VM shape; the IH's MSI-X (`arch::msix`, done)
   instead of polling; SDMA if the measurements ask for it.
 - A6. Both cards (the second passed through as well, or gala on the bare

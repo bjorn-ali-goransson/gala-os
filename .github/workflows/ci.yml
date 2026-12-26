@@ -440,12 +440,44 @@ jobs:
           XTASK_UBUNTU_MIRROR: http://azure.archive.ubuntu.com/ubuntu
         run: cargo xtask mesa
 
+  # llama.cpp built for Windows from its pinned source release, with
+  # ggml's Vulkan backend (`cargo xtask llama`, xtask/src/llama.rs;
+  # ROADMAP AMD), once for the boot shards, kept in a cache keyed by the
+  # build's own key (a hash of the source's and the loader's checksums,
+  # the options and the toolchain file: `cargo xtask llama --key`). The
+  # restore by prefix brings back the build that did not change; xtask
+  # removes the old one. The key names the image's release: the build
+  # ships the image's mingw-w64 C++ runtime.
+  llama:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install llama.cpp's build tools (CMake, Ninja, glslc, gcc, mingw-w64)
+        run: .github/apt-install.sh cmake ninja-build glslc g++ gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: The build's key
+        id: key
+        run: echo "key=$(cargo xtask llama --key)" >> "$GITHUB_OUTPUT"
+      - name: Cache the build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/gala-llama
+          key: gala-llama-${{ steps.key.outputs.key }}-ubuntu-26.04
+          restore-keys: gala-llama-
+      - name: Build what the cache lacks
+        run: cargo xtask llama
+
   # Every boot scenario, dealt out over parallel runners (xtask's
   # XTASK_SHARD=i/n deals the planned VMs round-robin; a batch stays whole).
   # Each shard builds what it boots and fetches the prebuilt programs; the
   # Linux roots' packages come from the `debs` job's cache.
   boot:
-    needs: [changes, debs, mesa]
+    needs: [changes, debs, mesa, llama]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-26.04
     strategy:
@@ -569,6 +601,19 @@ jobs:
           path: ~/.cache/gala-mesa
           key: gala-mesa-${{ steps.mesakey.outputs.key }}-ubuntu-26.04
           restore-keys: gala-mesa-
+      # llama.cpp built for Windows (the `llama` job's cache); built here
+      # when the cache does not hold it, hence the tools.
+      - name: Install llama.cpp's build tools (CMake, glslc, gcc)
+        run: .github/apt-install.sh cmake glslc g++
+      - name: llama.cpp's build's key
+        id: llamakey
+        run: echo "key=$(cargo xtask llama --key)" >> "$GITHUB_OUTPUT"
+      - name: Restore llama.cpp's build (the llama job's)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/gala-llama
+          key: gala-llama-${{ steps.llamakey.outputs.key }}-ubuntu-26.04
+          restore-keys: gala-llama-
       - name: Boot scenarios, shard ${{ matrix.shard }} of 6
         env:
           XTASK_SHARD: ${{ matrix.shard }}/6
@@ -753,7 +798,7 @@ jobs:
   # A new job goes in `needs` (WORKFLOW "Before committing").
   ci-ok:
     if: always()
-    needs: [changes, linux, binaries, debs, mesa, boot, wasm, windows]
+    needs: [changes, linux, binaries, debs, mesa, llama, boot, wasm, windows]
     runs-on: ubuntu-26.04
     steps:
       - name: Every job passed, or was skipped because the change is website-only

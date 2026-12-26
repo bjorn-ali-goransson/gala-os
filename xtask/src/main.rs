@@ -57,6 +57,7 @@ mod fromwindows;
 mod galavm;
 mod gentrace;
 mod lint;
+mod llama;
 mod lx_expect;
 mod mesa;
 mod stub_audit;
@@ -1459,6 +1460,39 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("radv_wsi_lvp", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
     ("radv_wsi_lvp", "user/mesa/lavapipe.regseed", "registry"),
     ("radv_wsi_lvp", "user/bin/radv_wsi_test.exe", "gala"),
+    // llama_win_vulkan (ROADMAP AMD): user/lx/llama_test built for
+    // Windows (user/llama_win_test) on llama.cpp built for Windows
+    // (`cargo xtask llama`, target/prebuilt/llama-win: its DLLs and
+    // mingw-w64's C++ runtime beside the program, as a Windows
+    // application ships them), lavapipe through the Khronos loader as
+    // radv_wsi_lvp has it, the model and gala's cmd, which sets the
+    // environment the Linux scenario's lxenv gives.
+    ("llama_win_vulkan", "ntdll.dll", "Windows/System32"),
+    ("llama_win_vulkan", "kernel32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "msvcrt.dll", "Windows/System32"),
+    ("llama_win_vulkan", "user32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "gdi32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "advapi32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "bcryptprimitives.dll", "Windows/System32"),
+    ("llama_win_vulkan", "cfgmgr32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "dxgi.dll", "Windows/System32"),
+    ("llama_win_vulkan", "shell32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "shlwapi.dll", "Windows/System32"),
+    ("llama_win_vulkan", "ole32.dll", "Windows/System32"),
+    ("llama_win_vulkan", llama::VULKAN_LOADER, "Windows/System32"),
+    ("llama_win_vulkan", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("llama_win_vulkan", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("llama_win_vulkan", "user/mesa/lavapipe.regseed", "registry"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/libllama.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml-base.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml-cpu-x64.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml-vulkan.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/libstdc++-6.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/libgcc_s_seh-1.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/stories260k/stories260K.gguf", "gala"),
+    ("llama_win_vulkan", "user/bin/cmd.exe", "gala"),
+    ("llama_win_vulkan", "user/bin/llama_win_test.exe", "gala"),
     // vk_share_test (GPU G2): the same stack as vk_test, plus gala's
     // Vulkan layer, which gives the software driver the win32 external
     // memory DXVK needs for a shared texture, and the kernel's
@@ -4786,7 +4820,9 @@ const OFFICE_APP_TIMEOUT: Duration = Duration::from_secs(900);
 /// decode needs with LLVM on one thread before the first token (15 s on
 /// this 4-CPU workstation natively; 504 s of the 535 s the run took in
 /// the kernel under TCG, measured; under KVM, as CI runs x86-64 guests,
-/// it takes about the native time).
+/// it takes about the native time). `llama_win_vulkan`, its Windows
+/// twin on lavapipe for Windows: 412 s of a 420 s run under TCG
+/// (measured).
 const LLAMA_VULKAN_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Scenarios run under an artificial host load (clockcheck::HostLoad:
@@ -4812,7 +4848,7 @@ fn scenario_timeout(name: &str) -> Duration {
         OFFICE_APP_TIMEOUT
     } else if name == "linux_menu" {
         LINUX_MENU_TIMEOUT
-    } else if name == "lx_llama_vulkan" {
+    } else if name == "lx_llama_vulkan" || name == "llama_win_vulkan" {
         LLAMA_VULKAN_TIMEOUT
     } else if name == "elasticsearch"
         || name == "java_stress"
@@ -5124,6 +5160,7 @@ fn main() -> ExitCode {
         Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
         Some("qemu") => build_qemu(),
         Some("mesa") => mesa::cli(&args[1..]),
+        Some("llama") => llama::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),
         Some("alloc-audit") => alloc_audit(
@@ -6619,6 +6656,11 @@ fn fetch_prebuilt(path: &str) -> Result {
         _ => None,
     } {
         return mesa::stage(b, &root().join("target/prebuilt").join(name));
+    }
+    // llama.cpp built for Windows (`cargo xtask llama`), staged from its
+    // cache.
+    if name == "llama-win" {
+        return llama::stage(&root().join("target/prebuilt").join(name));
     }
     if let Some(r) = LINUX_ROOTS.iter().find(|r| r.name == name) {
         return fetch_linux_root(r, path, false);
@@ -20167,6 +20209,35 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "radv_wsi_test: presented",
             "xtask: screen ok",
             "radv_wsi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // llama.cpp's Vulkan backend for a Windows program (ROADMAP AMD,
+        // A5's Windows half without a card): user/lx/llama_test's source
+        // built for Windows (user/llama_win_test) on llama.cpp b8681
+        // built for Windows (`cargo xtask llama`: libllama, ggml and its
+        // CPU and Vulkan backends, the version of Ubuntu's that
+        // lx_llama_vulkan runs) through the Khronos loader on lavapipe
+        // for Windows (PREBUILT mesa, registered as radv_wsi_lvp has
+        // it): the same model, prompt and greedy decoding, 32 tokens.
+        // gala's cmd sets what lx_llama_vulkan's lxenv sets, as a
+        // Windows user would (`set`), then runs the program. Its lines
+        // from the prompt to the text are lx_llama_vulkan's expected.txt
+        // (`lx_expect::check_windows_twin`: the same tokens as Linux);
+        // the device line names lavapipe's own build.
+        name: "llama_win_vulkan",
+        cmdline: "qemu_exit run=cmd.exe args=/c%20set%20GGML_VK_VISIBLE_DEVICES=0%26set%20LLAMA_MODEL=C:/gala/stories260K.gguf%26set%20LP_NUM_THREADS=2%26set%20MESA_SHADER_CACHE_DISABLE=true%26llama_win_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "llama_test: llama.cpp's Vulkan backend",
+            "libllama: loaded",
+            "ggml: backend CPU from libggml-cpu-x64.so",
+            "ggml: backend Vulkan from libggml-vulkan.so",
+            "ggml: device 1: Vulkan0 (gpu): llvmpipe",
+            "ggml: chose Vulkan0",
+            "model: offloaded 6/6 layers to GPU",
+            "llama_test: done",
             "exited with status 0x00000000",
         ],
     },
@@ -35450,9 +35521,16 @@ fn judge_log_inner(
             Err("a process address space was not freed".into())
         }
         // A user/lx program: its output and exit status exactly as real
-        // Linux's (its expected.txt).
+        // Linux's (its expected.txt); a Linux test built for Windows: its
+        // lines that must be Linux's.
         _ => {
-            lx_expect::check_boot(scenario.name, twin_base(scenario.name), scenario.cmdline, serial)
+            lx_expect::check_boot(
+                scenario.name,
+                twin_base(scenario.name),
+                scenario.cmdline,
+                serial,
+            )?;
+            lx_expect::check_windows_twin(scenario.name, serial)
         }
     }
 }
