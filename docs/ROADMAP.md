@@ -2060,9 +2060,7 @@ in ARCHITECTURE "AMD compute driver"):
   with the device ids, domains and addresses QEMU's leave out, and the
   IO_PAGE_FAULT a refused interrupt logs (QEMU's unit logs none, so
   `pcitest=intremap_fault` there sees only that no vector was raised);
-  the card's IH MSI-X through an IRTE (A5); and the AMD-Vi scenarios
-  under KVM, where QEMU's interrupt remapping needs `kernel-irqchip=split`
-  (set, not yet measured: the scenarios were measured under TCG).
+  and the card's IH MSI-X through an IRTE (A5).
 - Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm.
 
 **Development**: one card passed through (VFIO) to a gala VM under QEMU
