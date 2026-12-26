@@ -30,7 +30,9 @@
  * Git for Windows' curl imports: rand_s (two draws differ), _sys_nerr
  * (43) and _sys_errlist (strerror's texts); _snwprintf (what mingw's
  * inline swprintf calls) and wcsrchr, which waitidle_test needs; what
- * Nginx's OpenSSL imports: _stat (x64's 48-byte layout). Built against msvcrt
+ * Nginx's OpenSSL imports: _stat (x64's 48-byte layout); what Mesa's
+ * RADV for Windows imports: qsort_s (the comparator's context) and
+ * _set_error_mode. Built against msvcrt
  * (not mingw's own stdio) by build.sh.
  * Prints "msvcrt_test: ok" or exits with the number of the failing check. */
 #define _CRT_RAND_S /* rand_s */
@@ -147,6 +149,31 @@ static void nginx_checks(void) {
     CHECK(_stat("ng_stat.txt", &u.st) == -1 && errno == ENOENT);
 }
 #endif
+
+/* Mesa's util_qsort_r (RADV for Windows): qsort_s, whose comparator
+ * takes the caller's context first. */
+static int __cdecl by_key_desc(void *ctx, const void *a, const void *b) {
+    (*(int *)ctx)++;
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x < y) - (x > y);
+}
+
+static void mesa_checks(void) {
+    int v[9] = {5, 1, 9, 3, 7, 2, 8, 6, 4}, calls = 0;
+    qsort_s(v, 9, sizeof v[0], by_key_desc, &calls);
+    for (int i = 0; i < 9; i++) CHECK(v[i] == 9 - i);
+    CHECK(calls > 0);
+    int one = 42;
+    calls = 0;
+    qsort_s(&one, 1, sizeof one, by_key_desc, &calls);
+    CHECK(one == 42 && calls == 0);
+    /* _set_error_mode (mingw-w64's DLL startup): the mode before;
+     * _REPORT_ERRMODE (3) asks without changing it. */
+    CHECK(_set_error_mode(_REPORT_ERRMODE) == _OUT_TO_DEFAULT);
+    CHECK(_set_error_mode(_OUT_TO_STDERR) == _OUT_TO_DEFAULT);
+    CHECK(_set_error_mode(_REPORT_ERRMODE) == _OUT_TO_STDERR);
+    CHECK(_set_error_mode(_OUT_TO_DEFAULT) == _OUT_TO_STDERR);
+}
 
 static void filezilla_checks(void) {
     CHECK(iswspace(L' ') && iswspace(L'\t') && iswspace(L'\n') && !iswspace(L'a'));
@@ -636,6 +663,7 @@ int main(void) {
     }
 #endif
 
+    mesa_checks();
     printf("msvcrt_test: ok\n");
     return 0;
 }

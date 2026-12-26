@@ -441,18 +441,6 @@ pub extern "C" fn _callnewh(_size: usize) -> i32 {
     0
 }
 
-/// `_set_error_mode(mode)`: where runtime errors are reported; the
-/// previous mode (3: query).
-#[unsafe(no_mangle)]
-pub extern "C" fn _set_error_mode(mode: i32) -> i32 {
-    static ERROR_MODE: AtomicI32 = AtomicI32::new(0);
-    if mode == 3 {
-        ERROR_MODE.load(Ordering::Relaxed)
-    } else {
-        ERROR_MODE.swap(mode, Ordering::Relaxed)
-    }
-}
-
 // ---- The invalid-parameter handler and terminate --------------------------------------
 
 /// The program's invalid-parameter handler
