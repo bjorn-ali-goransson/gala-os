@@ -1477,7 +1477,7 @@ console later.
 2. The screen without a desktop: a text terminal drawn on the
    framebuffer (the boot log's screen console) and the PS/2 keyboard
    feeding it, when shasha is off or `profile=server`. Scenario: keys
-   sent through the QEMU monitor (`sendkey`), a screen check of the
+   sent by a screen check's `sendkey`, a screen check of the
    result.
 3. gala-um: `um --prompt` attaches the host terminal (raw mode, the
    window size from `TIOCGWINSZ` and SIGWINCH) as the terminal.

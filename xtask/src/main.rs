@@ -23865,9 +23865,11 @@ fn run_vm_once(
         let _ = fs::remove_file(socket);
         cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
     }
-    // Touches and absolute positions for a screen check
-    // (QMP_INPUT_SCENARIOS), over a QMP connection of their own.
-    let input_qmp = QMP_INPUT_SCENARIOS.contains(&iso_scenario(iso)).then(telemetry::qmp_socket);
+    // A screen check's input goes over a QMP connection of its own: its
+    // keys (qmp_input's `sendkey`) and, for QMP_INPUT_SCENARIOS, touches
+    // and absolute positions.
+    let input_qmp = (screen.is_some() || QMP_INPUT_SCENARIOS.contains(&iso_scenario(iso)))
+        .then(telemetry::qmp_socket);
     if let Some(socket) = &input_qmp {
         let _ = fs::remove_file(socket);
         cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
@@ -28919,7 +28921,14 @@ const QMP_INPUT_SCREEN: (u32, u32) = (1280, 800);
 /// - `touch_move <slot> <x> <y>`: the slot's contact moves;
 /// - `touch_up <slot>`: it lifts (tracking ID -1);
 /// - `abs <x> <y>`: an absolute pointer (usb-tablet) moves there;
-/// - `abs_button <0|1>`: its left button goes up or down.
+/// - `abs_button <0|1>`: its left button goes up or down;
+/// - `sendkey <key>[-<key>...]`: the keys go down in order and up in the
+///   reverse order, all in one batch. The monitor's `sendkey` holds them
+///   for 100 ms on QEMU's clock before the release, and a host stall in
+///   that time stretches the hold the guest sees past a client's repeat
+///   delay (a Wayland client repeats keys itself, from 500 ms: GIMP's
+///   search field read "invvert"). In one batch the release reaches the
+///   device with the press, whatever the host does.
 fn qmp_input(command: &str) -> Result<Option<String>> {
     let words: Vec<&str> = command.split_whitespace().collect();
     let number = |i: usize| -> Result<i64> {
@@ -28944,6 +28953,23 @@ fn qmp_input(command: &str) -> Result<Option<String>> {
     };
     let (w, h) = QMP_INPUT_SCREEN;
     Ok(Some(match words.first().copied() {
+        Some("sendkey") => {
+            let [_, keys] = words[..] else {
+                return Err(format!("{command:?}: one key or key combination (no hold time)"));
+            };
+            let key = |name: &str, down: bool| {
+                format!(
+                    "{{\"type\":\"key\",\"data\":{{\"down\":{down},\"key\":{{\"type\":\"qcode\",\"data\":\"{name}\"}}}}}}"
+                )
+            };
+            let names: Vec<&str> = keys.split('-').collect();
+            if names.iter().any(|n| n.is_empty()) {
+                return Err(format!("unreadable input command {command:?}"));
+            }
+            let downs = names.iter().map(|n| key(n, true));
+            let ups = names.iter().rev().map(|n| key(n, false));
+            downs.chain(ups).collect::<Vec<_>>().join(",")
+        }
         Some(kind @ ("touch_down" | "touch_move")) => {
             let slot = number(1)?;
             let (x, y) = (axis(number(2)?, w)?, axis(number(3)?, h)?);
@@ -28977,7 +29003,8 @@ fn qmp_input(command: &str) -> Result<Option<String>> {
 /// a move is REL_X, REL_Y and SYN_REPORT whatever its size and with an
 /// axis 0, and a wheel notch three more; a change of the buttons is a
 /// key event per button changed and a SYN_REPORT; a key is pressed and
-/// released, each with its SYN_REPORT (E0 keys the same). A command this
+/// released, each with its SYN_REPORT (E0 keys the same) through the
+/// monitor, and `qmp_input`'s batch has one SYN_REPORT. A command this
 /// does not know is refused.
 fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -28999,7 +29026,9 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
             *buttons = b;
             Ok((0, if changed > 0 { changed + 1 } else { 0 }))
         }
-        Some("sendkey") if words.len() == 2 => Ok((4 * words[1].split('-').count() as u64, 0)),
+        // A key combination goes through `qmp_input` as one batch: each
+        // key's press and release, and one SYN_REPORT for the batch.
+        Some("sendkey") if words.len() == 2 => Ok((2 * words[1].split('-').count() as u64 + 1, 0)),
         // virtio-multitouch-pci (`qmp_input`): a contact's begin, update
         // or end is ABS_MT_SLOT and ABS_MT_TRACKING_ID, each position
         // one ABS_MT_POSITION event, the command a SYN_REPORT.
@@ -37566,9 +37595,9 @@ mod ps2_pace {
         assert_eq!(virtio_events("mouse_button 6", &mut b), Ok((0, 4)));
         assert_eq!(virtio_events("mouse_button 0", &mut b), Ok((0, 3)));
         assert_eq!(virtio_events("mouse_button 0", &mut b), Ok((0, 0)));
-        assert_eq!(virtio_events("sendkey a", &mut b), Ok((4, 0)));
-        assert_eq!(virtio_events("sendkey ctrl-alt-delete", &mut b), Ok((12, 0)));
-        assert_eq!(virtio_events("sendkey kp_enter", &mut b), Ok((4, 0)));
+        assert_eq!(virtio_events("sendkey a", &mut b), Ok((3, 0)));
+        assert_eq!(virtio_events("sendkey ctrl-alt-delete", &mut b), Ok((7, 0)));
+        assert_eq!(virtio_events("sendkey kp_enter", &mut b), Ok((3, 0)));
         assert!(virtio_events("screendump x", &mut b).is_err());
     }
 
@@ -37612,6 +37641,40 @@ mod ps2_pace {
 
     /// Every screen step's input is a command whose bytes are known and
     /// fit QEMU's queue.
+    /// A key combination is one batch: the presses in order, then the
+    /// releases in reverse, so no time passes between press and release
+    /// in the guest whatever the host does (a Wayland client repeats a
+    /// key held 500 ms).
+    #[test]
+    fn qmp_input_sends_a_key_s_press_and_release_together() {
+        let key = |name: &str, down: bool| {
+            format!(
+                r#"{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"{name}"}}}}}}"#
+            )
+        };
+        assert_eq!(
+            qmp_input("sendkey v"),
+            Ok(Some(format!("{},{}", key("v", true), key("v", false))))
+        );
+        assert_eq!(
+            qmp_input("sendkey ctrl-shift-q"),
+            Ok(Some(
+                [
+                    key("ctrl", true),
+                    key("shift", true),
+                    key("q", true),
+                    key("q", false),
+                    key("shift", false),
+                    key("ctrl", false),
+                ]
+                .join(",")
+            ))
+        );
+        assert!(qmp_input("sendkey v 100").is_err(), "a hold time is the monitor's");
+        assert!(qmp_input("sendkey ctrl--q").is_err());
+        assert_eq!(qmp_input("mouse_move 1 2"), Ok(None));
+    }
+
     #[test]
     fn qmp_input_puts_pixels_on_qemus_absolute_axis() {
         // The screen's corners are the axis' ends; (300, 250) lands back

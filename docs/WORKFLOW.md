@@ -6061,7 +6061,13 @@ command line).
 - A step first sends QEMU monitor commands: `mouse_move dx dy`,
   `mouse_button 1` (bit 0 the left button, bit 1 the right:
   `mouse_button 2` is a right press), `sendkey`, each once the guest
-  has read everything the ones before it queued (below). Then it takes a
+  has read everything the ones before it queued (below). A `sendkey`
+  goes over QMP as one `input-send-event` batch (the presses, then the
+  releases in reverse), not through the monitor: the monitor's `sendkey`
+  holds the keys 100 ms on QEMU's clock before releasing them, and a
+  host stall inside that hold stretches it past a client's own key
+  repeat (a Wayland client repeats from 500 ms; arm_lx_gimp typed
+  "invvert" with no fault of the guest's). Then it takes a
   screendump (none when the step checks no pixels, e.g. the click that
   ends the program), kept as `target/debug/test-<scenario>.screen<step>.png`,
   and checks pixels (exact colours, or "some pixel near this colour in
