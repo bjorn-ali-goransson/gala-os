@@ -536,11 +536,11 @@ fn granted(asked: u32, attributes: *mut u32, server: bool) {
     // for confidentiality, integrity and connection it answers 0x1001e,
     // MUTUAL_AUTH, REPLAY_DETECT and SEQUENCE_DETECT unasked and no
     // CONNECTION (measured in sspi_test). A server asked for the same is
-    // granted confidentiality and integrity alone: 0x20010, no
-    // CONNECTION either (measured likewise).
+    // granted 0x2001c: replay and sequence detection unasked, no mutual
+    // authentication and no CONNECTION either (measured likewise).
     let integrity = if server { 0x2_0000 } else { 0x1_0000 };
     let (mask, always) = if server {
-        (0x4 | 0x8 | 0x10 | integrity | ALLOCATE_MEMORY, 0)
+        (0x10 | integrity | ALLOCATE_MEMORY, 0x4 | 0x8)
     } else {
         (0x10 | integrity | ALLOCATE_MEMORY, 0x2 | 0x4 | 0x8)
     };

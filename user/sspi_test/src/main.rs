@@ -560,9 +560,9 @@ fn negotiate_both(
         // authentication, replay and sequence detection unasked, and not
         // the connection it asked for (measured on Windows 11: 0x1001e).
         c.eq(c_attrs.into(), 0x1_001e)?;
-        // The server likewise: confidentiality and integrity, no
-        // connection (Windows 11: 0x20010).
-        c.eq(s_attrs.into(), 0x2_0010)?;
+        // The server likewise: confidentiality and integrity, replay and
+        // sequence detection unasked, no connection (Windows 11: 0x2001c).
+        c.eq(s_attrs.into(), 0x2_001c)?;
         // The package Negotiate chose: NTLM, negotiation complete
         // (SECPKG_ATTR_NEGOTIATION_INFO, SECPKG_ATTR_PACKAGE_INFO).
         let mut negotiation: [usize; 2] = [0, 0xff];
