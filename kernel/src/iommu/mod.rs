@@ -29,8 +29,18 @@
 //!   capability, EventIntEn), or every `POLL_MS` where a unit's interrupt
 //!   could not be set up; and by `poll` (a test waiting for one, the
 //!   state dump); and logged (`iommu: fault: ...`).
-//! - Interrupts are not remapped (each entry's IV is clear): a device's
-//!   MSIs pass as they are, as without an IOMMU.
+//! - Interrupts of a translated device are remapped: its domain has an
+//!   interrupt remapping table (64 entries, `format::IRT_ENTRIES`) that
+//!   its device table entries name (IV, IntCtl remapped), and each MSI or
+//!   MSI-X message the kernel routes for it (`arch::msix`) is an entry
+//!   there (`remap_interrupt`): the device is programmed with the entry's
+//!   index, not a vector, so it raises only the vectors it was given; a
+//!   message the table does not hold is refused and logged as an
+//!   IO_PAGE_FAULT with the interrupt flag. A device in passthrough, the
+//!   I/O APIC and the HPET (the IVRS's special entries), and the IOMMU's
+//!   own MSI (never remapped, as the specification says) pass as they are
+//!   (IV clear). `iommu=nointremap` leaves every entry's IV clear, as
+//!   does an IVRS that names no I/O APIC (`ivrs::names_ioapic`).
 
 pub mod amd;
 pub mod format;
@@ -63,7 +73,8 @@ const MAX_MEMBERS: usize = 8;
 /// The events one `poll` logs; more wait for the next.
 const POLL_BATCH: usize = 32;
 
-/// What `iommu=` asks for.
+/// What `iommu=` asks for of DMA (a comma list: `off`, `pt`, and
+/// `nointremap` for interrupts, `intremap`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// `iommu=off`: found, not enabled.
@@ -77,12 +88,23 @@ pub enum Mode {
 
 impl Mode {
     pub fn parse(value: Option<&str>) -> Self {
-        match value {
-            Some("off") => Mode::Off,
-            Some("pt") => Mode::Passthrough,
-            _ => Mode::Translate,
+        let words = value.unwrap_or("").split(',');
+        let mut mode = Mode::Translate;
+        for w in words {
+            match w {
+                "off" => mode = Mode::Off,
+                "pt" => mode = Mode::Passthrough,
+                _ => {}
+            }
         }
+        mode
     }
+}
+
+/// Whether `iommu=` leaves translated devices' interrupts remapped (the
+/// default) or not (`nointremap`).
+pub fn intremap_wanted(value: Option<&str>) -> bool {
+    !value.unwrap_or("").split(',').any(|w| w == "nointremap")
 }
 
 /// A translated domain, by id and the generation of its slot (a handle
@@ -110,6 +132,15 @@ pub struct Fault {
 
 struct Domain {
     generation: u32,
+    /// Its interrupt remapping table (`format::IRT_ENTRIES` entries; none
+    /// with `iommu=nointremap`), named by its devices' entries.
+    irt: Option<DmaRegion>,
+    /// The entries in use (bit `i`: IRTE `i`), and by which device for
+    /// the log.
+    irtes: u64,
+    irte_devices: [u16; format::IRT_ENTRIES],
+    /// Interrupts remapped through it over its life.
+    remapped_total: u64,
     /// The id its devices' requests carry (the device table entry that
     /// names it; an alias's for devices behind a conventional bridge).
     requester: u16,
@@ -135,6 +166,9 @@ struct State {
     units: Vec<amd::Unit>,
     device_table: DmaRegion,
     mode: Mode,
+    /// Why translated devices' interrupts are not remapped, if so
+    /// (`iommu=nointremap`, or an IVRS that names no I/O APIC).
+    intremap_off: Option<&'static str>,
     /// What the firmware said: which unit serves which device, aliases,
     /// IVMD ranges.
     ivrs: Box<Ivrs>,
@@ -147,6 +181,8 @@ struct State {
     generation: u32,
     events: u64,
     faults: u64,
+    /// Of `faults`, the interrupts a device's table refused.
+    interrupt_faults: u64,
     overflows: u64,
     last_fault: Option<Fault>,
     /// A unit stopped answering: nothing is mapped or freed through it
@@ -187,15 +223,24 @@ impl TableMemory for TablesMut<'_> {
 }
 
 impl State {
+    /// The translation half of `device`'s entry (its first two
+    /// quadwords); the interrupt half is `write_interrupts`'.
     fn write_dte(&mut self, device: u16, dte: Dte) {
         let q = dte.encode();
         let at = usize::from(device) * format::DTE_BYTES;
-        // The upper quadwords (the domain) before the first (valid, mode,
+        // The second quadword (the domain) before the first (valid, mode,
         // root): an entry read between the writes is the old mode with
         // the new domain, never a new root with an old domain.
-        for i in (0..4).rev() {
-            self.device_table.write(at + 8 * i, q[i]);
-        }
+        self.device_table.write(at + 8, q[1]);
+        self.device_table.write(at, q[0]);
+    }
+
+    /// The interrupt half of `device`'s entry: one 64-bit write of its
+    /// third quadword, which holds every interrupt field (2.2.2.2); the
+    /// caller invalidates the entry and its interrupt table.
+    fn write_interrupts(&mut self, device: u16, interrupts: format::Interrupts) {
+        let at = usize::from(device) * format::DTE_BYTES + 16;
+        self.device_table.write(at, interrupts.encode());
     }
 
     /// `commands` on every unit, then a COMPLETION_WAIT on each: when it
@@ -248,8 +293,10 @@ fn units_of(ivrs: &Ivrs) -> [Option<u64>; crate::boot::acpi::MAX_IVHD] {
 
 /// Logs what the IVRS says and brings its IOMMUs up as `mode` asks
 /// (`iommu=`): every device in passthrough, translation on, each unit's
-/// event log on its interrupt (or polled).
-pub fn init(table: Option<&'static [u8]>, mode: Mode) {
+/// event log on its interrupt (or polled); translated devices'
+/// interrupts remapped unless `intremap` is false (`iommu=nointremap`)
+/// or the IVRS names no I/O APIC.
+pub fn init(table: Option<&'static [u8]>, mode: Mode, intremap: bool) {
     let Some(table) = table else {
         crate::info!("iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of");
         return;
@@ -313,7 +360,18 @@ pub fn init(table: Option<&'static [u8]>, mode: Mode) {
         return;
     }
     let refused = refusal(&ivrs);
-    match bring_up(ivrs, mode) {
+    let specials = Specials(special_devices(&ivrs));
+    let intremap_off = match (intremap, ivrs::names_ioapic(&ivrs)) {
+        (false, _) => Some("iommu=nointremap"),
+        // The specification has the IVRS name every I/O APIC (a special
+        // entry: its interrupts reach the unit with that id); an IVRS
+        // that names none describes no interrupt remapping. Measured:
+        // QEMU's amd-iommu lists its I/O APIC only with intremap=on, and
+        // without it does not remap (WORKFLOW).
+        (true, false) => Some("the IVRS names no I/O APIC (special entry)"),
+        (true, true) => None,
+    };
+    match bring_up(ivrs, mode, intremap_off) {
         Ok((units, polled)) => {
             let (sep, why) = match (mode, refused) {
                 (Mode::Passthrough, _) => ("; none will: ", "iommu=pt"),
@@ -323,6 +381,18 @@ pub fn init(table: Option<&'static [u8]>, mode: Mode) {
             crate::info!(
                 "iommu: translation on ({units} unit(s)): every device in passthrough (domain {PASSTHROUGH_DOMAIN}) until its driver gives it a domain{sep}{why}"
             );
+            match (intremap_off, mode, refused) {
+                (None, Mode::Translate, None) => crate::info!(
+                    "iommu: interrupt remapping on: each translated device's MSIs through its domain's table ({} entries; IV set, IntCtl remapped, no pass bit), every other device's unmapped (IV clear){specials}",
+                    format::IRT_ENTRIES
+                ),
+                (Some(why), ..) => crate::info!(
+                    "iommu: interrupt remapping off ({why}): every device's MSIs pass as they are (IV clear){specials}"
+                ),
+                _ => crate::info!(
+                    "iommu: interrupt remapping off: no device is translated; every device's MSIs pass as they are (IV clear){specials}"
+                ),
+            }
             if let Err(e) = crate::sched::spawn("iommu", event_thread, usize::from(polled)) {
                 crate::warn!(
                     "iommu: no event thread ({e:?}): faults are read only when something polls"
@@ -364,6 +434,51 @@ fn log_devices(ivrs: &Ivrs) {
             m.start,
             m.length
         );
+    }
+}
+
+/// The IVRS's special devices (variety 1, an I/O APIC; 2, the HPET):
+/// (id, variety, handle), the first four.
+fn special_devices(ivrs: &Ivrs) -> [Option<(u16, u8, u8)>; 4] {
+    let mut out = [None; 4];
+    let specials = ivrs.devices.iter().flatten().filter_map(|d| match d.kind {
+        crate::boot::acpi::DeviceEntryKind::Special { variety, handle } => {
+            Some((d.first, variety, handle))
+        }
+        _ => None,
+    });
+    for (slot, s) in out.iter_mut().zip(specials) {
+        *slot = Some(s);
+    }
+    out
+}
+
+/// The special devices for the interrupt remapping line: their
+/// interrupts are the kernel's own (an I/O APIC's redirection entries,
+/// the HPET's), left unmapped.
+struct Specials([Option<(u16, u8, u8)>; 4]);
+
+impl fmt::Display for Specials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut any = false;
+        for (id, variety, handle) in self.0.iter().flatten() {
+            let what = match variety {
+                1 => "I/O APIC",
+                2 => "HPET",
+                _ => "special device",
+            };
+            write!(
+                f,
+                "{} {what} {handle} at {}",
+                if any { "," } else { "; unmapped too:" },
+                Bdf(*id)
+            )?;
+            any = true;
+        }
+        if !any {
+            f.write_str("; the IVRS names no I/O APIC or HPET")?;
+        }
+        Ok(())
     }
 }
 
@@ -422,9 +537,15 @@ impl fmt::Display for BringUpError {
 
 /// Brings every unit up; how many, and whether a unit's event log is
 /// polled (its interrupt could not be set up).
-fn bring_up(ivrs: Box<Ivrs>, mode: Mode) -> Result<(usize, bool), BringUpError> {
+fn bring_up(
+    ivrs: Box<Ivrs>,
+    mode: Mode,
+    intremap_off: Option<&'static str>,
+) -> Result<(usize, bool), BringUpError> {
     let mut device_table =
         DmaRegion::new(format::DEVICE_TABLE_BYTES).ok_or(BringUpError::NoMemory)?;
+    // Every entry passthrough with its interrupts unmapped (the third
+    // and fourth quadwords zero, as the region is).
     let pt = Dte::Passthrough { domain: PASSTHROUGH_DOMAIN }.encode();
     for device in 0..format::DEVICE_IDS {
         for (i, q) in pt.iter().enumerate() {
@@ -508,6 +629,7 @@ fn bring_up(ivrs: Box<Ivrs>, mode: Mode) -> Result<(usize, bool), BringUpError> 
         units: kept,
         device_table,
         mode,
+        intremap_off,
         refuse: refusal(&ivrs),
         ivrs,
         msis,
@@ -515,6 +637,7 @@ fn bring_up(ivrs: Box<Ivrs>, mode: Mode) -> Result<(usize, bool), BringUpError> 
         generation: 0,
         events: 0,
         faults: 0,
+        interrupt_faults: 0,
         overflows: 0,
         last_fault: None,
         stalled: None,
@@ -688,9 +811,25 @@ pub fn attach(function: &Function) -> Option<Attachment> {
                 crate::warn!("iommu: {name}: passthrough: no memory for its page table");
                 return None;
             };
+            let irt = if state.intremap_off.is_none() {
+                let Some(t) = DmaRegion::new(format::IRT_ENTRIES * format::IRTE_BYTES) else {
+                    drop(guard);
+                    crate::warn!(
+                        "iommu: {name}: passthrough: no memory for its interrupt remapping table"
+                    );
+                    return None;
+                };
+                Some(t)
+            } else {
+                None
+            };
             state.generation = state.generation.wrapping_add(1);
             state.domains[slot] = Some(Domain {
                 generation: state.generation,
+                irt,
+                irtes: 0,
+                irte_devices: [0; format::IRT_ENTRIES],
+                remapped_total: 0,
                 requester,
                 members: [None; MAX_MEMBERS],
                 leaving: None,
@@ -724,6 +863,7 @@ pub fn attach(function: &Function) -> Option<Attachment> {
     let stale = d.leaving.take().filter(|l| *l != device && *l != requester);
     let domain = DomainRef { id, generation: d.generation };
     let root_phys = d.root.phys();
+    let irt_phys = d.irt.as_ref().map(DmaRegion::phys);
     let unity = map_memory_blocks(d, ivrs, device, requester);
     if let Err(e) = unity.result
         && shared.is_none()
@@ -735,31 +875,46 @@ pub fn attach(function: &Function) -> Option<Attachment> {
         return None;
     }
     let dte = Dte::Translated { domain: id, root: root_phys, levels: format::LEVELS };
+    let interrupts = irt_phys.map_or(format::Interrupts::Unmapped, |table| {
+        format::Interrupts::Remapped { table, entries_log2: format::IRT_ENTRIES_LOG2 }
+    });
     // The alias's entry is the one the IOMMU reads for the device's
     // requests (measured on QEMU: WORKFLOW); its own is set too, so that
     // a request a bridge forwards with the device's own id (PCI-X keeps
-    // it) is confined the same way.
+    // it) is confined the same way. Its interrupts go through the
+    // domain's table on both ids too (the interrupt half of an entry is
+    // one quadword: one write, which turns IV on last, 2.2.2.2).
     state.write_dte(requester, dte);
     state.write_dte(device, dte);
+    state.write_interrupts(requester, interrupts);
+    state.write_interrupts(device, interrupts);
     if let Some(l) = stale {
         state.write_dte(l, Dte::Passthrough { domain: PASSTHROUGH_DOMAIN });
+        state.write_interrupts(l, format::Interrupts::Unmapped);
     }
+    let stale_or_device = stale.unwrap_or(device);
+    let state_off = state.intremap_off;
     let result = state.broadcast(&[
         Command::InvalidateDeviceEntry { device: requester },
         Command::InvalidateDeviceEntry { device },
-        Command::InvalidateDeviceEntry { device: stale.unwrap_or(device) },
+        Command::InvalidateDeviceEntry { device: stale_or_device },
         Command::InvalidateDomainPages { domain: id },
+        // What a unit cached of an earlier table on these ids.
+        Command::InvalidateInterruptTable { device: requester },
+        Command::InvalidateInterruptTable { device },
+        Command::InvalidateInterruptTable { device: stale_or_device },
     ]);
     drop(guard);
     let route = Route(served, device);
     let shared_with = Members(others);
+    let remap = InterruptLine(irt_phys, state_off);
     match (result, shared) {
         (Ok(()), None) => crate::info!(
-            "iommu: {name}: domain {id}: translated ({}-level tables at {root_phys:#x}), {route}{unity}: its DMA reaches only what its driver maps",
+            "iommu: {name}: domain {id}: translated ({}-level tables at {root_phys:#x}), {route}{unity}: its DMA reaches only what its driver maps{remap}",
             format::LEVELS
         ),
         (Ok(()), Some(_)) => crate::info!(
-            "iommu: {name}: domain {id}, shared with {shared_with}: {route}{unity}: its DMA reaches what their drivers map too"
+            "iommu: {name}: domain {id}, shared with {shared_with}: {route}{unity}: its DMA reaches what their drivers map too{remap}"
         ),
         (Err(e), _) => {
             // Left as written: the frames of its tables are kept.
@@ -772,6 +927,27 @@ pub fn attach(function: &Function) -> Option<Attachment> {
         crate::warn!("iommu: {name}: its IVMD ranges not all mapped into domain {id} ({e:?})");
     }
     Some(Attachment { domain, device })
+}
+
+/// A translated device's interrupts, for its attach line: its table, or
+/// why it has none.
+struct InterruptLine(Option<u64>, Option<&'static str>);
+
+impl fmt::Display for InterruptLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(table) => write!(
+                f,
+                "; its interrupts remapped through the table at {table:#x} ({} entries, none in use yet): it raises only the vectors routed for it",
+                format::IRT_ENTRIES
+            ),
+            None => write!(
+                f,
+                "; its interrupts not remapped ({})",
+                self.1.unwrap_or("its domain has no interrupt table")
+            ),
+        }
+    }
 }
 
 /// What the IVMD ranges for a device came to.
@@ -881,7 +1057,11 @@ fn detach(domain: DomainRef, device: u16) {
         // The others keep the domain (and the requester's entry).
         let result = if device != requester {
             state.write_dte(device, Dte::Passthrough { domain: PASSTHROUGH_DOMAIN });
-            state.broadcast(&[Command::InvalidateDeviceEntry { device }])
+            state.write_interrupts(device, format::Interrupts::Unmapped);
+            state.broadcast(&[
+                Command::InvalidateDeviceEntry { device },
+                Command::InvalidateInterruptTable { device },
+            ])
         } else {
             Ok(())
         };
@@ -910,14 +1090,32 @@ fn detach(domain: DomainRef, device: u16) {
         return;
     }
     let slot = usize::from(domain.id - FIRST_DOMAIN);
+    let routed = TableLeft(d.irt.is_some(), d.irtes.count_ones());
     let confirmed = teardown(state, slot, device);
     drop(guard);
     crate::info!(
-        "iommu: {} ({owner}): back to passthrough, domain {} freed (0 page(s) still mapped){}",
+        "iommu: {} ({owner}): back to passthrough, domain {} freed (0 page(s) still mapped){routed}{}",
         Bdf(device),
         domain.id,
         if confirmed { "" } else { "; its tables kept: the invalidation was not confirmed" }
     );
+}
+
+/// A domain's interrupt table as the domain goes, for its line: with it,
+/// the entries still routed (their device was reset first; the `Msix`
+/// that routed them finds nothing to give back).
+struct TableLeft(bool, u32);
+
+impl fmt::Display for TableLeft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            TableLeft(false, _) => Ok(()),
+            TableLeft(true, 0) => f.write_str(", its interrupt table with it"),
+            TableLeft(true, n) => {
+                write!(f, ", its interrupt table with it ({n} entry(ies) still routed)")
+            }
+        }
+    }
 }
 
 /// Puts the domain in `slot`'s requester and `device` (its last device)
@@ -928,10 +1126,16 @@ fn teardown(state: &mut State, slot: usize, device: u16) -> bool {
     let (requester, id) = (d.requester, FIRST_DOMAIN + slot as u16);
     state.write_dte(requester, Dte::Passthrough { domain: PASSTHROUGH_DOMAIN });
     state.write_dte(device, Dte::Passthrough { domain: PASSTHROUGH_DOMAIN });
+    state.write_interrupts(requester, format::Interrupts::Unmapped);
+    state.write_interrupts(device, format::Interrupts::Unmapped);
+    // The interrupt table is freed with the domain: no unit may still
+    // hold its entries.
     let result = state.broadcast(&[
         Command::InvalidateDeviceEntry { device: requester },
         Command::InvalidateDeviceEntry { device },
         Command::InvalidateDomainPages { domain: id },
+        Command::InvalidateInterruptTable { device: requester },
+        Command::InvalidateInterruptTable { device },
     ]);
     let Some(gone) = state.domains[slot].take() else { return true };
     if result.is_err() {
@@ -1013,11 +1217,12 @@ pub fn unmap(domain: DomainRef, phys: u64, len: usize) -> bool {
     {
         // Its device was let go before this memory: its domain goes now.
         let owner = d.owner;
+        let routed = TableLeft(d.irt.is_some(), d.irtes.count_ones());
         let slot = usize::from(domain.id - FIRST_DOMAIN);
         let confirmed = teardown(state, slot, device);
         drop(guard);
         crate::info!(
-            "iommu: {} ({owner}): its last page unmapped: back to passthrough, domain {} freed{}",
+            "iommu: {} ({owner}): its last page unmapped: back to passthrough, domain {} freed{routed}{}",
             Bdf(device),
             domain.id,
             if confirmed { "" } else { "; its tables kept: the invalidation was not confirmed" }
@@ -1036,6 +1241,139 @@ pub fn translate(domain: DomainRef, iova: u64) -> Option<u64> {
         .map(|(p, _)| p)
 }
 
+/// An interrupt a device raises through an entry of its domain's
+/// interrupt remapping table: the message it is programmed with
+/// (`address`, `data`: the entry's index) instead of the vector's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Remapped {
+    domain: DomainRef,
+    device: u16,
+    pub index: u16,
+    pub vector: u8,
+    pub address: u64,
+    pub data: u32,
+}
+
+/// Why an interrupt of a translated device could not be remapped (it is
+/// then not routed at all: its device's table would refuse the vector's
+/// own message).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemapError {
+    /// Every entry of its domain's table is in use.
+    TableFull,
+    /// The destination is past what a basic-format entry names (8 bits).
+    Destination(u32),
+    /// A unit did not confirm the invalidation.
+    Stalled,
+}
+
+/// The message `function` is to send for `vector` on the CPU whose local
+/// APIC id is `destination`: through a new entry of its domain's
+/// interrupt remapping table when its interrupts are remapped (written,
+/// invalidated and waited for before this returns), none when they are
+/// not (no IOMMU, the device in passthrough, `iommu=nointremap`): the
+/// caller then programs the vector's own message.
+pub fn remap_interrupt(
+    function: &Function,
+    vector: u8,
+    destination: u32,
+) -> Result<Option<Remapped>, RemapError> {
+    let device = bdf(function);
+    let mut guard = STATE.lock();
+    let Some(state) = guard.as_mut() else { return Ok(None) };
+    let Some(slot) = state
+        .domains
+        .iter()
+        .position(|d| d.as_ref().is_some_and(|d| d.members.contains(&Some(device))))
+    else {
+        return Ok(None);
+    };
+    let id = FIRST_DOMAIN + slot as u16;
+    let Some(d) = state.domains[slot].as_mut() else { return Ok(None) };
+    let owner = d.owner;
+    let requester = d.requester;
+    let generation = d.generation;
+    let Some(irt) = d.irt.as_mut() else { return Ok(None) };
+    let Ok(dest) = u8::try_from(destination) else {
+        return Err(RemapError::Destination(destination));
+    };
+    let Some(index) = (0..format::IRT_ENTRIES).find(|i| d.irtes & 1 << i == 0) else {
+        drop(guard);
+        crate::warn!(
+            "iommu: {} ({owner}): vector {vector:#x} not routed: all {} entries of domain {id}'s interrupt table in use",
+            Bdf(device),
+            format::IRT_ENTRIES
+        );
+        return Err(RemapError::TableFull);
+    };
+    irt.write(index * format::IRTE_BYTES, format::Irte { vector, destination: dest }.encode());
+    d.irtes |= 1 << index;
+    d.irte_devices[index] = device;
+    d.remapped_total += 1;
+    let table = irt.phys();
+    let index = index as u16;
+    // RemapEn set in one write; what a unit cached of the entry (blocked)
+    // dropped before the device is given its message (2.4.5).
+    let result = state.broadcast(&[
+        Command::InvalidateInterruptTable { device: requester },
+        Command::InvalidateInterruptTable { device },
+    ]);
+    drop(guard);
+    let Some((address, data)) = format::remapped_message(index) else {
+        return Err(RemapError::TableFull);
+    };
+    if result.is_err() {
+        crate::warn!(
+            "iommu: {} ({owner}): IRTE {index} of domain {id} written, not confirmed: vector {vector:#x} not routed",
+            Bdf(device)
+        );
+        return Err(RemapError::Stalled);
+    }
+    crate::info!(
+        "iommu: {} ({owner}): interrupt remapped: IRTE {index} of domain {id}'s table (at {table:#x}) -> vector {vector:#x} on APIC id {dest}; the device sends address {address:#x} data {data:#x}",
+        Bdf(device)
+    );
+    Ok(Some(Remapped {
+        domain: DomainRef { id, generation },
+        device,
+        index,
+        vector,
+        address,
+        data,
+    }))
+}
+
+/// Gives a remapped interrupt's entry back (RemapEn clear, invalidated):
+/// the device's message is refused from then on. The caller stopped the
+/// device using it first (its entry masked). Nothing if the domain is
+/// gone (its table went with it).
+pub fn release_interrupt(r: Remapped) {
+    let mut guard = STATE.lock();
+    let Some(state) = guard.as_mut() else { return };
+    let Some(d) = state.domain_mut(r.domain) else { return };
+    let index = usize::from(r.index);
+    if index >= format::IRT_ENTRIES || d.irtes & 1 << index == 0 {
+        return;
+    }
+    let requester = d.requester;
+    let Some(irt) = d.irt.as_mut() else { return };
+    irt.write(index * format::IRTE_BYTES, format::Irte::BLOCKED);
+    d.irtes &= !(1 << index);
+    let result = state.broadcast(&[
+        Command::InvalidateInterruptTable { device: requester },
+        Command::InvalidateInterruptTable { device: r.device },
+    ]);
+    drop(guard);
+    crate::info!(
+        "iommu: {}: IRTE {} of domain {} given back (vector {:#x}){}",
+        Bdf(r.device),
+        r.index,
+        r.domain.id,
+        r.vector,
+        if result.is_err() { "; not confirmed" } else { "" }
+    );
+}
+
 /// An event entry to log: its unit, its words, the owner of the domain it
 /// names, how many times the same entry followed it.
 type Logged = (u64, [u64; 2], &'static str, u64);
@@ -1049,6 +1387,7 @@ pub fn poll() -> u64 {
     let mut n: u64 = 0;
     let mut kept: usize = 0;
     let mut faults = 0;
+    let mut interrupt_faults = 0;
     let mut last = None;
     let mut lost = false;
     {
@@ -1060,6 +1399,7 @@ pub fn poll() -> u64 {
                 n += 1;
                 if let Event::PageFault { device, domain, address, flags } = Event::decode(words) {
                     faults += 1;
+                    interrupt_faults += u64::from(format::interrupt_fault(flags, address));
                     last = Some(Fault { device, domain, address, flags });
                 }
                 if let Some(Some(prev)) = kept.checked_sub(1).and_then(|i| batch.get_mut(i))
@@ -1080,6 +1420,7 @@ pub fn poll() -> u64 {
         }
         state.events += n;
         state.faults += faults;
+        state.interrupt_faults += interrupt_faults;
         if last.is_some() {
             state.last_fault = last;
         }
@@ -1106,6 +1447,27 @@ pub fn poll() -> u64 {
 fn log_event(base: u64, words: [u64; 2], owner: &str, repeats: u64) {
     let entry = Entry(words, repeats);
     match Event::decode(words) {
+        Event::PageFault { device, domain, address, flags }
+            if format::interrupt_fault(flags, address) =>
+        {
+            // An interrupt the device's table refused (an index past its
+            // end or an entry with RemapEn clear: Table 46), target
+            // aborted: the device sent a message the kernel did not give
+            // it.
+            crate::warn!(
+                "iommu: fault: IO_PAGE_FAULT from {} in domain {domain} ({owner}): an interrupt its interrupt remapping table refused (address {address:#x}): flags {flags} ({entry})",
+                Bdf(device)
+            );
+            crate::events::emit(
+                crate::events::Category::Fault,
+                "iommu_fault",
+                format_args!(
+                    "\"device\":\"{}\",\"domain\":{domain},\"address\":{address},\"flags\":{},\"interrupt\":true",
+                    Bdf(device),
+                    flags.0
+                ),
+            );
+        }
         Event::PageFault { device, domain, address, flags } => {
             crate::warn!(
                 "iommu: fault: IO_PAGE_FAULT from {} in domain {domain} ({owner}) at {address:#x}: flags {flags} ({entry})",
@@ -1115,7 +1477,7 @@ fn log_event(base: u64, words: [u64; 2], owner: &str, repeats: u64) {
                 crate::events::Category::Fault,
                 "iommu_fault",
                 format_args!(
-                    "\"device\":\"{}\",\"domain\":{domain},\"address\":{address},\"flags\":{}",
+                    "\"device\":\"{}\",\"domain\":{domain},\"address\":{address},\"flags\":{},\"interrupt\":false",
                     Bdf(device),
                     flags.0
                 ),
@@ -1151,6 +1513,11 @@ impl fmt::Display for Entry {
 /// Faults seen so far and the last one.
 pub fn faults() -> (u64, Option<Fault>) {
     STATE.lock().as_ref().map_or((0, None), |s| (s.faults, s.last_fault))
+}
+
+/// Of the faults seen so far, the interrupts a device's table refused.
+pub fn interrupt_faults() -> u64 {
+    STATE.lock().as_ref().map_or(0, |s| s.interrupt_faults)
 }
 
 /// The `iommu` thread: reads the event logs when a unit interrupts, or
@@ -1211,7 +1578,7 @@ pub fn dump() {
     for (slot, d) in state.domains.iter().enumerate() {
         if let Some(d) = d {
             crate::info!(
-                "statedump: iommu: domain {}: {} ({}; requests as {}): {} page(s) mapped ({} of IVMD ranges; {} mapped, {} unmapped in all), {} table(s)",
+                "statedump: iommu: domain {}: {} ({}; requests as {}): {} page(s) mapped ({} of IVMD ranges; {} mapped, {} unmapped in all), {} table(s); {}",
                 FIRST_DOMAIN + slot as u16,
                 Members(d.members),
                 d.owner,
@@ -1220,20 +1587,57 @@ pub fn dump() {
                 d.unity_pages,
                 d.mapped_total,
                 d.unmapped_total,
-                d.tables.len() + 1
+                d.tables.len() + 1,
+                IrtState(d)
             );
         }
     }
     let msis: u64 = state.msis.iter().map(Msi::taken).sum();
     crate::info!(
-        "statedump: iommu: {} event(s), {} fault(s), {} overflow(s), {} event-log interrupt(s) ({} on the units' vectors){}",
+        "statedump: iommu: {} event(s), {} fault(s) ({} of them interrupts refused), {} overflow(s), {} event-log interrupt(s) ({} on the units' vectors){}",
         state.events,
         state.faults,
+        state.interrupt_faults,
         state.overflows,
         EVENT_INTERRUPTS.load(Ordering::Relaxed),
         msis,
         if state.stalled.is_some() { "; a unit stopped answering" } else { "" }
     );
+}
+
+/// A domain's interrupt remapping table for the state dump: the entries
+/// in use, each with its device and vector as the table holds it.
+struct IrtState<'a>(&'a Domain);
+
+impl fmt::Display for IrtState<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let d = self.0;
+        let Some(irt) = d.irt.as_ref() else {
+            return f.write_str("interrupts not remapped");
+        };
+        write!(
+            f,
+            "interrupt table at {:#x}: {} of {} entries in use ({} remapped in all)",
+            irt.phys(),
+            d.irtes.count_ones(),
+            format::IRT_ENTRIES,
+            d.remapped_total
+        )?;
+        for i in (0..format::IRT_ENTRIES).filter(|i| d.irtes & 1 << i != 0) {
+            let entry = irt.read::<u32>(i * format::IRTE_BYTES);
+            match format::Irte::decode(entry) {
+                Some(e) => write!(
+                    f,
+                    ", {i}: {} -> vector {:#x} on APIC id {}",
+                    Bdf(d.irte_devices[i]),
+                    e.vector,
+                    e.destination
+                )?,
+                None => write!(f, ", {i}: {} -> entry {entry:#x}", Bdf(d.irte_devices[i]))?,
+            }
+        }
+        Ok(())
+    }
 }
 
 struct VirtualBits(u8);
@@ -1244,5 +1648,23 @@ impl fmt::Display for VirtualBits {
             0 => write!(f, "no virtual address size stated"),
             n => write!(f, "{n}-bit virtual addresses"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, intremap_wanted};
+
+    #[test]
+    fn the_boot_option_is_a_list() {
+        assert_eq!(Mode::parse(None), Mode::Translate);
+        assert_eq!(Mode::parse(Some("off")), Mode::Off);
+        assert_eq!(Mode::parse(Some("pt")), Mode::Passthrough);
+        assert_eq!(Mode::parse(Some("nointremap")), Mode::Translate);
+        assert_eq!(Mode::parse(Some("pt,nointremap")), Mode::Passthrough);
+        assert!(intremap_wanted(None));
+        assert!(intremap_wanted(Some("pt")));
+        assert!(!intremap_wanted(Some("nointremap")));
+        assert!(!intremap_wanted(Some("pt,nointremap")));
     }
 }

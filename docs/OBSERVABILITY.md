@@ -518,18 +518,28 @@ Lines that tools and agents rely on:
   interrupt has no MSI capability` and the like), then `iommu:
   translation on (N unit(s)): every device in passthrough (domain 1)
   until its driver gives it a domain` (`; none will: <why>` with
-  `iommu=pt` or more IVMD blocks than gala keeps), `iommu: not enabled
+  `iommu=pt` or more IVMD blocks than gala keeps) and `iommu: interrupt
+  remapping on: each translated device's MSIs through its domain's
+  table (64 entries; ...), every other device's unmapped (IV clear);
+  unmapped too: I/O APIC 0 at 00:14.0` (or `iommu: interrupt remapping
+  off (<why>): ...`, why being `iommu=nointremap` or `the IVRS names no
+  I/O APIC (special entry)`), `iommu: not enabled
   (iommu=off)...`, or a warning `iommu: not enabled: <why>; devices' DMA
   is not remapped`. Each device a driver attaches: `iommu: 00:03.0
   1af4:1041 (virtio-net): domain 3: translated (4-level tables at ...),
   served by 0xfed80000 (IVRS select entry): its DMA reaches only what
-  its driver maps` (`, its requests carrying 02:00.0's id` behind a
+  its driver maps; its interrupts remapped through the table at ... (64
+  entries, none in use yet): it raises only the vectors routed for it`
+  (`; its interrupts not remapped (<why>)` when remapping is off;
+  `, its requests carrying 02:00.0's id` behind a
   bridge; `; N IVMD range(s) mapped one to one (P pages)`), `...: domain
   2, shared with 02:03.0: served by ...: its DMA reaches what their
   drivers map too` for a second device behind the same bridge, or `...:
   passthrough (domain 1): <why>` (`iommu=pt`, no IVRS entry names it,
   ...); when it lets go `iommu: 00:03.0 (virtio-net): back to
-  passthrough, domain 3 freed (0 page(s) still mapped)`, `iommu:
+  passthrough, domain 3 freed (0 page(s) still mapped), its interrupt
+  table with it` (`(N entry(ies) still routed)` when its driver reset
+  the device before letting its MSI-X go), `iommu:
   02:03.0: left domain 2, which 02:05.0 keep`, or, its driver's memory
   still mapped, `iommu: 00:1f.2 (ahci): let go with 17 page(s) still
   mapped: in domain 4 until they are unmapped` and then `...: its last
@@ -540,7 +550,22 @@ Lines that tools and agents rely on:
   <the two raw quadwords>; N more the same after it)` (other events by
   their name and raw entry; `iommu: the event log overflowed: events
   were lost; restarted`), and an `iommu_fault` event (category
-  `fault`: device, domain, address, flags). A unit that stops answering:
+  `fault`: device, domain, address, flags, `interrupt`). An interrupt a
+  device's table refused (an index past its table, an entry not routed,
+  an NMI or other message with no pass bit): `iommu: fault:
+  IO_PAGE_FAULT from 01:00.0 in domain 2 (pcitest): an interrupt its
+  interrupt remapping table refused (address 0xfee00000): flags 0x8
+  (read, page not present, interrupt) (entry ...)` and the event with
+  `"interrupt":true` (an IO_PAGE_FAULT is taken as one only with the
+  interrupt flag and an address in the interrupt range: QEMU's DMA
+  faults set that flag's bit too; QEMU logs no such entry and says `failed to remap
+  interrupt from devid 0x100` on its standard error instead: WORKFLOW).
+  Each interrupt remapped: `iommu: 01:00.0 (pcitest): interrupt
+  remapped: IRTE 0 of domain 2's table (at ...) -> vector 0x51 on APIC
+  id 0; the device sends address 0xfee00000 data 0x0`, and `iommu:
+  01:00.0: IRTE 0 of domain 2 given back (vector 0x51)` when its `Msix`
+  or `Msi` goes; a table full is a warning (`... vector 0x51 not routed:
+  all 64 entries of domain 2's interrupt table in use`). A unit that stops answering:
   `iommu: 0x...: stopped answering commands: Stalled { head, tail,
   status }`, and `dma: N page(s) at 0x... kept: the IOMMU did not
   confirm they were unmapped` for memory that is then never freed. MSI
@@ -551,9 +576,13 @@ Lines that tools and agents rely on:
   driver that takes it: `msix: <addr> <ids>: MSI-X enabled, N vectors
   (table in BAR1 at 0x0), all masked`, each entry routed `msix:
   <addr>: entry 0 -> vector 0x50 on APIC id 0 (address 0xfee00000,
-  data 0x50)`, and `msix: <addr>: MSI-X disabled, its vectors given
+  data 0x50)` (`data 0x0: remapped, the data an IRTE's index)` for a
+  device whose interrupts are remapped), `msix: <addr>: entry 0
+  rewritten: address ..., data ... (a message not routed)` for a fault
+  test's, and `msix: <addr>: MSI-X disabled, its vectors given
   back` when it lets go; a failure is the driver's line with
-  `MsixError` (`NoCapability`, `OutsideBar { .. }`, `Vector(..)`).
+  `MsixError` (`NoCapability`, `OutsideBar { .. }`, `Vector(..)`,
+  `Remap(..)`).
   `pcitest=`'s checks end in `pcitest: <check>: ok` or `pcitest:
   <check>: FAILED: <why>` after their own lines (each BAR sized, `...
   32 GiB, above 4 GiB`; the mapping, `pcitest: BAR2 mapped
@@ -2202,13 +2231,17 @@ a new line, since QEMU's end can cut the guest's last one off):
    interrupt); N COMPLETION_WAIT(s), the slowest U us` (`polled` where
    its interrupt is not set up), a line per domain, `statedump: iommu:
    domain D: 00:03.0 (virtio-net; requests as 00:03.0): P page(s) mapped
-   (I of IVMD ranges; M mapped, U unmapped in all), T table(s)` (every
+   (I of IVMD ranges; M mapped, U unmapped in all), T table(s);
+   interrupt table at A: R of 64 entries in use (X remapped in all), 0:
+   01:00.0 -> vector 0x51 on APIC id 0, ...` (each entry in use as the
+   table holds it; `interrupts not remapped` without one) (every
    device of a shared domain listed), and `statedump: iommu: E event(s),
-   F fault(s), O overflow(s), N event-log interrupt(s) (V on the units'
-   vectors)`: a device whose driver waits for it while its domain maps
-   none of what it was given, a unit that stopped answering, and a unit
-   whose faults never interrupt (events counted, no interrupts), show
-   here), wlanapi's sessions while one is open (`statedump: wlan: I
+   F fault(s) (Q of them interrupts refused), O overflow(s), N event-log
+   interrupt(s) (V on the units' vectors)`: a device whose driver waits
+   for it while its domain maps none of what it was given, a device
+   whose interrupts never come while its entry names another vector, a
+   unit that stopped answering, and a unit whose faults never interrupt
+   (events counted, no interrupts), show here), wlanapi's sessions while one is open (`statedump: wlan: I
    interfaces, S sessions; session N pid P sources 0x8 queued Q dropped
    D waiting`: a program stuck in WlanRegisterNotification(NONE) or
    WlanCloseHandle has a session whose notification thread is still

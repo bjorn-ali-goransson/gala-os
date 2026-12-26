@@ -656,7 +656,7 @@ xtask that change how a scenario boots:
 | `EXTRA_DISKS` | more disks after a `DISK_SCENARIOS` one, each on its controller with its own setup and check (`multi_disk_test`, `install_second_disk`, `persist_second_disk`; "Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
 | `PCI_SCENARIOS` | QEMU's PCI test devices for the kernel's `pcitest=` checks (ARCHITECTURE "Devices"): a `pcie-root-port` with a `virtio-rng-pci,aer=on` behind it (extended capabilities, MSI-X) and an `ivshmem-plain` on a 32 GiB `memory-backend-ram` with `reserve=off` (a 64-bit prefetchable BAR above 4 GiB; the host's pages are only those the guest touches). `PC_MACHINE_SCENARIOS` (`pci_ports`) boot QEMU's i440fx (`-machine pc`, no MCFG) instead of q35. Pitfall: pci-testdev's `membar` would be the natural BAR, but QEMU 11.1 asserts (`is_power_of_2(size)`) on one above 8 GiB and dies before the firmware runs |
-| `IOMMU_SCENARIOS` | QEMU's AMD-Vi IOMMU, `-device amd-iommu,dma-remap=on`, before every other device, and xtask's virtio devices made modern-only and sent through it (`-global <device>.iommu_platform=on`, `-global <device>.disable-legacy=on` for each of `IOMMU_VIRTIO_DEVICES`; a warning that a global was not used is QEMU's for a device the machine lacks): `amd_iommu`, `amd_iommu_fault` (also `PCI_SCENARIOS`), `amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu`, `amd_iommu_ahci`, `amd_iommu_nvme` (also `DISK_CONTROLLERS`), `amd_iommu_usb` (also `USB_NET_SCENARIOS`), `amd_iommu_alias` (`IOMMU_BRIDGE_SCENARIOS`: virtio-rngs behind a pcie-pci-bridge and a pci-bridge, `add_bridged_rngs`) (ARCHITECTURE "DMA remapping (AMD-Vi)"). Boots alone (`own_devices`). QEMU's limits, measured on 11.1.3: see "QEMU's AMD-Vi IOMMU" under "Things that are easy to get wrong" |
+| `IOMMU_SCENARIOS` | QEMU's AMD-Vi IOMMU, `-device amd-iommu,dma-remap=on,intremap=on` with `-machine kernel-irqchip=split`, before every other device, and xtask's virtio devices made modern-only and sent through it (`-global <device>.iommu_platform=on`, `-global <device>.disable-legacy=on` for each of `IOMMU_VIRTIO_DEVICES`; a warning that a global was not used is QEMU's for a device the machine lacks): `amd_iommu`, `amd_iommu_fault` (also `PCI_SCENARIOS`), `amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu`, `amd_iommu_ahci`, `amd_iommu_nvme` (also `DISK_CONTROLLERS`), `amd_iommu_usb` (also `USB_NET_SCENARIOS`), `amd_iommu_alias` (`IOMMU_BRIDGE_SCENARIOS`: virtio-rngs behind a pcie-pci-bridge and a pci-bridge, `add_bridged_rngs`), `amd_iommu_intremap` (also `PCI_SCENARIOS`, `NET_SCENARIOS` and `USB_INPUT_SCENARIOS`), `amd_iommu_intremap_fault` and `amd_iommu_nointremap` (also `PCI_SCENARIOS`), `amd_iommu_intremap_absent` (also `PCI_SCENARIOS`; `IOMMU_WITHOUT_INTREMAP`: `intremap=off`), `amd_iommu_serial` (also `SERIAL_SCENARIOS`) (ARCHITECTURE "DMA remapping (AMD-Vi)"). Boots alone (`own_devices`). QEMU's limits, measured on 11.1.3: see "QEMU's AMD-Vi IOMMU" under "Things that are easy to get wrong" |
 | `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case, except three that test XON/XOFF (`peer_answer`): `@xoff` is answered with an XOFF (0x13) before `@XOFF`, `@xon` with `@X`, an XON (0x11) and `ON` after an XOFF, and `@flow` with `@FLOW` and the XOFF and XON it was sent since the last `@flow` (`NONE` for none), those bytes never part of a line and each an `xtask: serial peer: XOFF|XON received` line; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`; `lx_serial`, the Linux side's `/dev/ttyS1`). Such a scenario boots alone (`own_devices`) |
 | `USB_SERIAL_SCENARIOS` | the same peer on QEMU's `usb-serial` (an FTDI FT232, `USB_SERIAL_DEVICE`, id `ser0`) on a `qemu-xhci`, instead of COM2: the guest's `\Device\USBSER000`, COM3 (`usb_serial`), and Linux's `/dev/ttyUSB0` (`lx_usb_serial`). The scenario's `LINK_STEPS` (`USB_SERIAL_STEPS`) unplug it (`device_del ser0`) and plug it back (`device_add`) through the monitor when the test says so; the chardev stays, so the peer's connection lives on. The peer must never drop that connection on a transient error (a signal's EINTR is retried): QEMU's usb-serial is attached only while its chardev is connected, so a peer that gives up leaves the guest with no adapter at all (`usb: 0 device(s) in use`). QEMU has no CDC-ACM device: that path is host-tested only. Boots alone (`own_devices`) |
 | `SOUND_SCENARIOS` | a virtio sound card (`virtio-sound-pci`) on QEMU's `wav` audiodev writing `<image>.wav`, which xtask reads after the run and compares with `sound_test`'s tone sample for sample (`xtask/src/sound.rs`), its verdict an `xtask: sound: wav ok|bad: ...` line the scenario expects. QEMU writes the file on its audio timer (10 ms), after the device completed the period, so a test that ends the moment its last period completes finds the file short of it: play silence after the sound (`sound_test`'s TAIL_FRAMES). The wav audiodev has no input, so capture is `SOUND_CAPTURE_SCENARIOS`'. Through WASAPI the clock reaches the last frame once the kernel's mixer took it, while the device still holds a buffer (80 ms) of what it took: `audio_test` plays two buffers of silence after its tone |
@@ -3713,8 +3713,9 @@ kernel32 through `raw-dylib`), run under gala and under Windows
    API sets: kernelbase forwards every name of Windows' list
    (`user/kernelbase/exports.txt`) to the DLL that has it, so a new
    kernel32 function is reachable through its set with nothing more.
-   kernelbase ships wherever kernel32 does (xtask's `extra_modules`):
-   scenarios need not list it. `exports.txt` is regenerated with
+   kernelbase ships wherever kernel32 does (kernel32 imports it, and
+   xtask's `extra_modules` follows the import tables): scenarios need not
+   list it. `exports.txt` is regenerated with
    `python3 -I tools/kernelbase_exports.py <dir of Wine's .spec files>
    <commit>` (record the commit in THIRD_PARTY.md).
 7. A function written in assembly (`global_asm!`, not a `#[no_mangle]`
@@ -7702,6 +7703,51 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   runners) QEMU's IVRS has no I/O APIC entry, 11 entries where TCG has
   12, so a scenario never expects the count or that entry. No IVMD blocks, so IVMD handling
   is host-tested only. Its IVinfo states no virtual address size.
+- Interrupt remapping (`intremap=on`; its default, auto, read back on
+  under TCG): a translated device's MSI-X with address 0xfee0_0000 and
+  an IRTE's index as data arrives on the vector the IRTE names. A
+  message its table refuses (another vector's own message, so an index
+  past the 64-entry table; an index whose entry has RemapEn clear; an
+  NMI, its entry's NMIPass clear) is dropped, no vector and no NMI
+  raised, but **no event is logged**: QEMU says `failed to remap
+  interrupt from devid 0x100` on its standard error, once per run
+  however many it refuses, with the device id whole (its DMA faults'
+  lack the bus). So on QEMU `pcitest=intremap_fault` sees the refusal as
+  the interrupt not arriving, and `amd_iommu_intremap_fault` expects
+  QEMU's line (which xtask copies into the serial log); the
+  `iommu: fault:` line for an interrupt is host-tested only.
+  An entry past the table's end reads, on QEMU, whatever memory
+  follows it: gala's tables are a zeroed page each (RemapEn clear past
+  the 64 entries), so the refusal does not depend on QEMU checking
+  IntTabLen. The I/O APIC's interrupts (serial_test's UART) reach the
+  unit with the special entry's id, 00:14.0, and pass with IV clear
+  (`amd_iommu_serial`); with IV set on that id and an empty table they
+  are refused (`failed to remap interrupt from devid 0xa0`, the UART
+  silent).
+  With `intremap=off` (measured under TCG) its IVRS has 11 device
+  entries, not 12: the special entry naming the I/O APIC is the one
+  gone (the EFR is the same); CI's boots under KVM with the in-kernel
+  irqchip and `intremap` left at auto found the same 11 (so no scenario
+  expects the entry or the count), and a remapped device's message is not delivered (an index sent
+  as data reached no vector; QEMU's `failed to remap interrupt` line
+  again). Nothing in the registers says whether a unit remaps, so the
+  kernel takes an IVRS that names no I/O APIC as one that does not (the
+  specification has the IVRS name every I/O APIC) and leaves remapping
+  off: `amd_iommu_intremap_absent` (`IOMMU_WITHOUT_INTREMAP`).
+  Under KVM the I/O APIC is emulated in the host's kernel unless
+  `kernel-irqchip=split` puts it in QEMU, where its messages can reach
+  QEMU's IOMMU; xtask sets split, with `intremap=on`, for these
+  scenarios. TCG has no kernel irqchip and takes the option as it is.
+  Measured under TCG only (the machine these were measured on has no
+  /dev/kvm): whether KVM with split gives the I/O APIC's entry and
+  remaps is for CI's first run to show; where it does not, the kernel
+  says `interrupt remapping off (the IVRS names no I/O APIC (special
+  entry))` and the scenarios that expect remapping on fail on that line.
+- The fault records do not follow the specification's flags: QEMU's DMA
+  faults have bit 3 set, which is the I (interrupt) flag, so the kernel
+  takes an IO_PAGE_FAULT for a refused interrupt only with the I flag
+  and an address in the interrupt range (`format::interrupt_fault`);
+  QEMU's DMA faults carry address zero.
 - Its unit is PCI function 00:02.0 with two MSI capabilities listed
   (0x60, the first in the list and the one that works, and 0x58) and
   an HT one: routed through 0x60 and EventIntEn set, a burst of 17

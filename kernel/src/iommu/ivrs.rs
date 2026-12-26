@@ -58,6 +58,18 @@ pub fn serving(ivrs: &Ivrs, device: u16) -> Option<Served> {
     best
 }
 
+/// Whether the IVRS names an I/O APIC (a special entry of variety 1), as
+/// the specification has it do for every one ("IVHD Special Device
+/// Entry": the I/O APIC's interrupts reach the IOMMU with that id); one
+/// that names none describes no interrupt remapping, and gala leaves it
+/// off (QEMU's amd-iommu names its I/O APIC only with intremap=on).
+pub fn names_ioapic(ivrs: &Ivrs) -> bool {
+    ivrs.devices
+        .iter()
+        .flatten()
+        .any(|d| matches!(d.kind, DeviceEntryKind::Special { variety: 1, .. }))
+}
+
 /// What a memory definition block asks of a domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryRule {
@@ -198,6 +210,15 @@ mod tests {
         assert_eq!(serving(&other, 0x18), None);
         let lost = super::tests::ivrs(&[entry(9, All, 0, 0xffff)], &[]);
         assert_eq!(serving(&lost, 0x18), None);
+    }
+
+    #[test]
+    fn interrupt_remapping_needs_an_io_apic_named() {
+        use DeviceEntryKind::*;
+        let hpet = entry(0, Special { variety: 2, handle: 0 }, 0x00a8, 0x00a8);
+        let ioapic = entry(0, Special { variety: 1, handle: 0 }, 0x00a0, 0x00a0);
+        assert!(!names_ioapic(&ivrs(&[entry(0, All, 0, 0xffff), hpet], &[])));
+        assert!(names_ioapic(&ivrs(&[entry(0, All, 0, 0xffff), hpet, ioapic], &[])));
     }
 
     fn ivmd(flags: u8, first: u16, last: u16, start: u64, length: u64) -> Ivmd {

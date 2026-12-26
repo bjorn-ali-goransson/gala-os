@@ -180,6 +180,7 @@ static HANDLERS: [AtomicUsize; 256 - FIRST_EXTERNAL_VECTOR as usize] =
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 static USER_EXCEPTION_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static NMI_HANDLER: AtomicUsize = AtomicUsize::new(0);
+static NMIS: AtomicU64 = AtomicU64::new(0);
 
 /// Handler for non-maskable interrupts (a state dump on request: xtask
 /// injects one with QEMU's `nmi` when a boot test times out). It runs
@@ -192,6 +193,12 @@ pub use crate::arch::x64_frames::{IP_NAME, SP_NAME, exception_name};
 /// Routes NMIs to `handler` (without one they are ignored).
 pub fn set_nmi_handler(handler: NmiHandler) {
     NMI_HANDLER.store(handler as usize, Ordering::Release);
+}
+
+/// The NMIs taken so far (one a device sends must not reach a CPU:
+/// `pcitest=intremap_fault`).
+pub fn nmis() -> u64 {
+    NMIS.load(Ordering::Relaxed)
 }
 
 /// Handler for CPU exceptions raised in user mode: `(frame, cr2)`.
@@ -269,6 +276,7 @@ extern "C" fn dispatch(frame: &mut TrapFrame) {
 const IA32_GS_BASE: u32 = 0xc000_0101;
 
 fn nmi(frame: &TrapFrame) {
+    NMIS.fetch_add(1, Ordering::Relaxed);
     let raw = NMI_HANDLER.load(Ordering::Acquire);
     if raw == 0 {
         return;

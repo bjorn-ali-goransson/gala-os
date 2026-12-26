@@ -1,8 +1,10 @@
 //! AMD-Vi's in-memory formats (AMD I/O Virtualization Technology (IOMMU)
 //! Specification, document 48882, checked against revision 2.62): the registers' offsets and bits, the
-//! device table entry, the I/O page table's entries and walk, the
-//! commands and the event log's entries. Pure encoding and decoding,
-//! host-tested; the hardware is driven in `iommu::amd`.
+//! device table entry (its translation half and its interrupt half), the
+//! I/O page table's entries and walk, the interrupt remapping table's
+//! entries and the message a remapped device sends, the commands and the
+//! event log's entries. Pure encoding and decoding, host-tested; the
+//! hardware is driven in `iommu::amd`.
 
 use core::fmt;
 
@@ -148,18 +150,19 @@ const DTE_IR: u64 = 1 << 61;
 const DTE_IW: u64 = 1 << 62;
 
 impl Dte {
-    /// The entry's four quadwords. Interrupts are not remapped (IV clear:
-    /// a device's MSIs pass as they are).
-    pub fn encode(self) -> [u64; 4] {
+    /// The entry's first two quadwords (bits 127:0: the translation half;
+    /// the interrupt half is the third, `Interrupts::encode`, written on
+    /// its own as the specification allows, 2.2.2.2).
+    pub fn encode(self) -> [u64; 2] {
         let (mode, root, domain) = match self {
             Dte::Passthrough { domain } => (0, 0, domain),
             Dte::Translated { domain, root, levels } => (u64::from(levels & 7), root, domain),
         };
-        [DTE_V | DTE_TV | mode << 9 | (root & ADDR_MASK) | DTE_IR | DTE_IW, u64::from(domain), 0, 0]
+        [DTE_V | DTE_TV | mode << 9 | (root & ADDR_MASK) | DTE_IR | DTE_IW, u64::from(domain)]
     }
 
     /// The entry the quadwords hold, if it is one of gala's.
-    pub fn decode(q: [u64; 4]) -> Option<Self> {
+    pub fn decode(q: [u64; 2]) -> Option<Self> {
         if q[0] & (DTE_V | DTE_TV) != DTE_V | DTE_TV {
             return None;
         }
@@ -171,6 +174,128 @@ impl Dte {
             }
         }
     }
+}
+
+// ---- Interrupt remapping ---------------------------------------------------
+
+/// What a device table entry says of a device's interrupts: its third
+/// quadword (bits 191:128, Table 7), which holds every interrupt field
+/// and nothing else, so one 64-bit write changes it (2.2.2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interrupts {
+    /// IV clear: every interrupt the device sends is forwarded without
+    /// remapping (Table 9, Table 10): a device in passthrough, the I/O
+    /// APIC and the HPET (the IVRS's special entries).
+    Unmapped,
+    /// IV set, IntCtl 10b: fixed and arbitrated interrupts remapped
+    /// through the table at `table` (128-byte aligned) of
+    /// 2^`entries_log2` entries; IG clear, so one the table refuses is an
+    /// IO_PAGE_FAULT in the event log; every pass bit clear, so the
+    /// device's NMI, INIT, ExtInt, LINT0 and LINT1 messages are target
+    /// aborted (Table 10; SMI has no pass bit and passes, 1.3.8).
+    Remapped { table: u64, entries_log2: u8 },
+}
+
+const DTE_IV: u64 = 1 << 0;
+const DTE_INT_TAB_LEN_SHIFT: u32 = 1;
+const DTE_IG: u64 = 1 << 5;
+/// The interrupt table root pointer: address bits 51:6 in place.
+const DTE_INT_ROOT_MASK: u64 = 0x000f_ffff_ffff_ffc0;
+const DTE_INT_CTL_SHIFT: u32 = 60;
+const INT_CTL_REMAPPED: u64 = 0b10;
+/// InitPass, EIntPass, NMIPass (bits 186:184), Lint0Pass and Lint1Pass
+/// (191:190), in the third quadword.
+const DTE_PASS_BITS: u64 = 0b111 << 56 | 0b11 << 62;
+
+impl Interrupts {
+    pub fn encode(self) -> u64 {
+        match self {
+            Interrupts::Unmapped => 0,
+            Interrupts::Remapped { table, entries_log2 } => {
+                DTE_IV
+                    | u64::from(entries_log2 & 0xf) << DTE_INT_TAB_LEN_SHIFT
+                    | (table & DTE_INT_ROOT_MASK)
+                    | INT_CTL_REMAPPED << DTE_INT_CTL_SHIFT
+            }
+        }
+    }
+
+    /// The interrupt half the quadword holds, if it is one gala writes.
+    pub fn decode(q: u64) -> Option<Self> {
+        if q & DTE_IV == 0 {
+            return (q == 0).then_some(Interrupts::Unmapped);
+        }
+        let remapped =
+            (q >> DTE_INT_CTL_SHIFT) & 3 == INT_CTL_REMAPPED && q & (DTE_IG | DTE_PASS_BITS) == 0;
+        remapped.then_some(Interrupts::Remapped {
+            table: q & DTE_INT_ROOT_MASK,
+            entries_log2: ((q >> DTE_INT_TAB_LEN_SHIFT) & 0xf) as u8,
+        })
+    }
+}
+
+/// The entries of each interrupt remapping table gala gives a domain:
+/// 64 (IntTabLen 6), as many as the devices that may share it route at
+/// most (8 members, `arch::msix::MAX_ROUTED` each), and below 256, so an
+/// index's bits 10:8, which are also the message's delivery mode, read
+/// fixed (Table 19, Figure 14).
+pub const IRT_ENTRIES_LOG2: u8 = 6;
+pub const IRT_ENTRIES: usize = 1 << IRT_ENTRIES_LOG2;
+/// An entry in the basic format (Figure 15): 32 bits, the format the
+/// IOMMU uses while GAEn is clear (Table 21), which gala never sets.
+pub const IRTE_BYTES: usize = 4;
+
+/// An interrupt remapping table entry (basic format, Figure 15, Table
+/// 20): a fixed interrupt, physical destination mode, no EOI asked,
+/// RemapEn set. A zero entry (RemapEn clear) target aborts the interrupt
+/// and, SupIOPF clear, logs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Irte {
+    pub vector: u8,
+    /// The local APIC id (physical destination: 8 bits).
+    pub destination: u8,
+}
+
+const IRTE_REMAP_EN: u32 = 1 << 0;
+const IRTE_SUP_IOPF: u32 = 1 << 1;
+/// IntType (4:2), RqEoi (5), DM (6), GuestMode (7): all zero in gala's.
+const IRTE_CONTROL: u32 = 0xfc;
+
+impl Irte {
+    pub const BLOCKED: u32 = 0;
+
+    pub fn encode(self) -> u32 {
+        IRTE_REMAP_EN | u32::from(self.destination) << 8 | u32::from(self.vector) << 16
+    }
+
+    /// The entry, if it remaps (RemapEn) as gala's do; none for one that
+    /// blocks.
+    pub fn decode(v: u32) -> Option<Self> {
+        if v & IRTE_REMAP_EN == 0 || v & (IRTE_CONTROL | IRTE_SUP_IOPF) != 0 || v >> 24 != 0 {
+            return None;
+        }
+        Some(Irte { vector: (v >> 16) as u8, destination: (v >> 8) as u8 })
+    }
+}
+
+/// The base of the interrupt address range (MSI addresses 0xfee0_0000 to
+/// 0xfeef_ffff).
+pub const MSI_ADDRESS_BASE: u64 = 0xfee0_0000;
+
+/// The message (address, data) a device whose interrupts are remapped is
+/// programmed with to raise the interrupt IRTE `index` names (Figure
+/// 14): an address in the interrupt range naming no CPU (destination 0,
+/// physical mode: the IRTE says where it goes), and the index as data
+/// bits 10:0, whose bits 10:8 are the delivery mode, fixed for an index
+/// below 256 (Table 19). None for an index past gala's tables.
+pub fn remapped_message(index: u16) -> Option<(u64, u32)> {
+    (usize::from(index) < IRT_ENTRIES).then_some((MSI_ADDRESS_BASE, u32::from(index)))
+}
+
+/// The IRTE a message reaches, as the IOMMU reads it: data bits 10:0
+/// (Figure 14).
+pub fn irte_index(data: u32) -> u16 {
+    (data & 0x7ff) as u16
 }
 
 // ---- I/O page tables -------------------------------------------------------
@@ -310,6 +435,9 @@ pub enum Command {
     InvalidateDeviceEntry { device: u16 },
     /// Every page of `domain` the IOMMU caches, directories included.
     InvalidateDomainPages { domain: u16 },
+    /// Every interrupt remapping entry the IOMMU caches for device
+    /// `device` (2.4.5).
+    InvalidateInterruptTable { device: u16 },
     /// Everything the IOMMU caches (when `Features::invalidate_all`).
     InvalidateAll,
 }
@@ -320,6 +448,7 @@ impl Command {
             Command::CompletionWait { .. } => 0x1,
             Command::InvalidateDeviceEntry { .. } => 0x2,
             Command::InvalidateDomainPages { .. } => 0x3,
+            Command::InvalidateInterruptTable { .. } => 0x5,
             Command::InvalidateAll => 0x8,
         }
     }
@@ -332,6 +461,8 @@ impl Command {
                 [op | (store & 0x000f_ffff_ffff_fff8) | 1, data]
             }
             Command::InvalidateDeviceEntry { device } => [op | u64::from(device), 0],
+            // DeviceID in bits 15:0 (Figure 45).
+            Command::InvalidateInterruptTable { device } => [op | u64::from(device), 0],
             // DomainID in bits 47:32; S (a range: with every address bit
             // set below 63, all of it) and PDE (directories too).
             Command::InvalidateDomainPages { domain } => {
@@ -437,6 +568,18 @@ impl Event {
     }
 }
 
+/// Whether an IO_PAGE_FAULT is an interrupt the device's table refused:
+/// the I flag, and an address an interrupt is written to (the MSI range
+/// 0xfee0_0000-0xfeef_ffff, or the HyperTransport interrupt range
+/// 0xfd_f800_0000-0xfd_f8ff_ffff the IOMMU maps it to, Table 3). The
+/// address too because QEMU sets the I flag's bit on its DMA faults,
+/// whose address it leaves zero (WORKFLOW).
+pub fn interrupt_fault(flags: FaultFlags, address: u64) -> bool {
+    flags.interrupt()
+        && ((0xfee0_0000..=0xfeef_ffff).contains(&address)
+            || (0xfd_f800_0000..=0xfd_f8ff_ffff).contains(&address))
+}
+
 /// An event code's name in the specification.
 pub fn event_name(code: u8) -> &'static str {
     match code {
@@ -512,7 +655,7 @@ mod tests {
     fn device_entries() {
         let pt = Dte::Passthrough { domain: 0 }.encode();
         // V, TV, IR, IW; mode 0.
-        assert_eq!(pt, [0x6000_0000_0000_0003, 0, 0, 0]);
+        assert_eq!(pt, [0x6000_0000_0000_0003, 0]);
         let tr = Dte::Translated { domain: 7, root: 0xabc_d000, levels: 4 }.encode();
         assert_eq!(tr[0], 0x6000_0000_0abc_d803);
         assert_eq!(tr[1], 7);
@@ -521,7 +664,60 @@ mod tests {
             Some(Dte::Translated { domain: 7, root: 0xabc_d000, levels: 4 })
         );
         assert_eq!(Dte::decode(pt), Some(Dte::Passthrough { domain: 0 }));
-        assert_eq!(Dte::decode([0; 4]), None);
+        assert_eq!(Dte::decode([0; 2]), None);
+    }
+
+    #[test]
+    fn interrupt_half_of_the_device_entry() {
+        assert_eq!(Interrupts::Unmapped.encode(), 0);
+        // A 64-entry table at 0x1234_5680 (128-byte aligned): IV (bit
+        // 128), IntTabLen 6 (132:129), the root's bits 51:6 in place,
+        // IntCtl 10b (189:188); IG and every pass bit clear.
+        let q = Interrupts::Remapped { table: 0x1234_5680, entries_log2: 6 }.encode();
+        assert_eq!(q, 0x2000_0000_1234_568d);
+        assert_eq!(
+            Interrupts::decode(q),
+            Some(Interrupts::Remapped { table: 0x1234_5680, entries_log2: 6 })
+        );
+        assert_eq!(Interrupts::decode(0), Some(Interrupts::Unmapped));
+        // IntCtl 01b (forwarded unmapped), NMIPass or IG: not gala's.
+        assert_eq!(Interrupts::decode(0x1000_0000_0000_0001), None);
+        assert_eq!(Interrupts::decode(q | 1 << 58), None);
+        assert_eq!(Interrupts::decode(q | 1 << 5), None);
+        // A table's address outside bits 51:6 is not written.
+        let q = Interrupts::Remapped { table: 0xfff0_0000_0000_1000 | 0x3f, entries_log2: 0x16 }
+            .encode();
+        assert_eq!(q, 0x2000_0000_0000_100d);
+    }
+
+    #[test]
+    fn interrupt_remapping_entries() {
+        // Vector 0x51 to APIC id 2: RemapEn, destination in 15:8, the
+        // vector in 23:16; fixed, physical, no EOI, not guest mode.
+        let e = Irte { vector: 0x51, destination: 2 };
+        assert_eq!(e.encode(), 0x0051_0201);
+        assert_eq!(Irte::decode(0x0051_0201), Some(e));
+        assert_eq!(Irte::decode(Irte::BLOCKED), None);
+        // Arbitrated (IntType 001b), logical (DM), SupIOPF: not gala's.
+        assert_eq!(Irte::decode(0x0051_0205), None);
+        assert_eq!(Irte::decode(0x0051_0241), None);
+        assert_eq!(Irte::decode(0x0051_0203), None);
+        assert_eq!(IRT_ENTRIES * IRTE_BYTES, 256);
+    }
+
+    #[test]
+    fn remapped_messages_carry_the_index() {
+        // The address names no CPU; the data is the index (bits 10:0),
+        // its bits 10:8 (the delivery mode) fixed.
+        assert_eq!(remapped_message(0), Some((0xfee0_0000, 0)));
+        assert_eq!(remapped_message(63), Some((0xfee0_0000, 63)));
+        assert_eq!(remapped_message(64), None);
+        assert_eq!(irte_index(remapped_message(5).unwrap().1), 5);
+        // A message written as if there were no IOMMU (data: the vector)
+        // reaches the IRTE its vector names, past a 64-entry table for
+        // every vector gala lends (0x50-0xdf).
+        assert_eq!(irte_index(0x51), 0x51);
+        assert_eq!(irte_index(0xc051), 0x51);
     }
 
     #[test]
@@ -575,6 +771,10 @@ mod tests {
             [0x3000_0003_0000_0000, 0x7fff_ffff_ffff_f003]
         );
         assert_eq!(Command::InvalidateAll.encode(), [0x8000_0000_0000_0000, 0]);
+        assert_eq!(
+            Command::InvalidateInterruptTable { device: 0x0108 }.encode(),
+            [0x5000_0000_0000_0108, 0]
+        );
     }
 
     #[test]
@@ -600,6 +800,24 @@ mod tests {
             Event::IllegalCommand { address: 0x40 }
         );
         assert_eq!(event_name(0x2), "IO_PAGE_FAULT");
+        // An interrupt 01:00.0's table refused (Table 46: I set, PR clear
+        // for an entry with RemapEn clear), in domain 2, its message's
+        // address in the address field.
+        let words = [0x2008_0002_0000_0100, 0xfee0_0000];
+        let Event::PageFault { device, domain, address, flags } = Event::decode(words) else {
+            panic!("not a page fault: {:?}", Event::decode(words));
+        };
+        assert_eq!((device, domain, address), (0x100, 2, 0xfee0_0000));
+        assert!(flags.interrupt() && !flags.present() && !flags.write());
+        assert_eq!(flags.to_string(), "0x8 (read, page not present, interrupt)");
+        assert!(interrupt_fault(flags, address));
+        assert!(interrupt_fault(flags, 0xfd_f800_0510));
+        // QEMU's DMA write fault: bit 3 set, the address zero.
+        let Event::PageFault { flags, address, .. } = Event::decode([0x200a_0000_0000_0000, 0])
+        else {
+            panic!("not a page fault");
+        };
+        assert!(flags.interrupt() && !interrupt_fault(flags, address));
     }
 
     #[test]

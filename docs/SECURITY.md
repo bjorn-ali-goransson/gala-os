@@ -556,13 +556,26 @@ a PCI bridge, the bridge's alias): devices behind one conventional
 bridge cannot be told apart by any IOMMU, so they share one domain and
 each reaches what the others were given (the log says which).
 
+A device's interrupts are writes too: without remapping, a device that
+writes a message of its own choosing to the interrupt range raises any
+vector on any CPU, which is a way into the kernel's handlers and other
+drivers' completions. So the same devices' interrupts are remapped: a
+translated device's entry names an interrupt remapping table of its
+domain's, the kernel gives the device the index of an entry naming one
+vector it lent for that device, and any other message (another vector's
+own, an index it was not given, an NMI, INIT or ExtInt) is refused by
+the IOMMU and logged. Invariant: a translated device raises only the
+vectors the kernel routed for it. The I/O APIC and the HPET are left
+unmapped: they do no DMA and their messages are the kernel's own.
+
 Not yet confined: a device no gala driver takes (in passthrough, as
 with no IOMMU, like every device on a machine whose IVRS has more IVMD
 blocks than gala keeps), a device no IOMMU's IVRS entries name (or
 whose entries gala did not keep), and any
-machine without an AMD-Vi IOMMU (Intel's VT-d has no driver).
-Interrupts are not remapped, so a device can still send any MSI it
-likes. The AMD card's driver is to allocate through its own domain
+machine without an AMD-Vi IOMMU (Intel's VT-d has no driver). Their
+interrupts are not remapped either, nor anyone's with `iommu=nointremap`
+or where the IVRS names no I/O APIC (taken as an IOMMU that does not
+remap: QEMU's without `intremap=on`). The AMD card's driver is to allocate through its own domain
 before untrusted programs submit work to the card (ROADMAP AMD A6).
 
 ## Sessions

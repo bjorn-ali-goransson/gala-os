@@ -3258,8 +3258,8 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `net=dhcp` | the network card's address, default gateway and DNS servers from a DHCP server instead of the static 10.0.2.15/24 ("The stack"; scenarios `dhcp_test`, `wow64_dhcp_test`) |
 | `dhcp_max_lease=<s>` | with `net=dhcp`, every lease is held for at most `s` seconds (smoltcp's `set_max_lease_duration`): the client renews at half of it and the interface records report the capped lifetime. For tests of a renewal, which QEMU's server (a day's lease) would put 12 hours away; logged `net: dhcp: leases capped at N s (dhcp_max_lease)`, a value that is no number of seconds above 0 (or the word without `net=dhcp`) warned of and ignored (scenarios `dhcp_renew`, `handover_dhcp_renew`) |
 | `afd_slow_serve=<ms>` | a socket request holds its place that much longer once its server has looked at the socket and found nothing, which widens the window a readiness change arriving in is given up on unless the place records the sweep that came by ("Sockets"): the race is then a scenario (`afd_slow_serve`) rather than something CI meets once in several runs. It slows every request that waits, so a program with timeouts of its own may give up under it rather than hang (OpenSSH does, in `sshd_forward`) |
-| `iommu=off`, `iommu=pt` | x86-64: the AMD-Vi IOMMUs found and left off (`off`), or brought up with every device in passthrough and none given a domain (`pt`); by default they are up and the virtio, AHCI, NVMe and xHCI devices translated ("DMA remapping (AMD-Vi)") |
-| `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X), `iommu_fault` (each virtio-rng in turn in an IOMMU domain: a request through its tables, then a write to buffers unmapped from it faulting, read on the unit's interrupt, "DMA remapping (AMD-Vi)"), `iommu_shared` (two virtio-rngs behind one bridge sharing a domain); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
+| `iommu=off`, `iommu=pt`, `iommu=nointremap` | x86-64, a comma list: the AMD-Vi IOMMUs found and left off (`off`), or brought up with every device in passthrough and none given a domain (`pt`); by default they are up, the virtio, AHCI, NVMe and xHCI devices translated and their interrupts remapped, which `nointremap` leaves off (every entry's IV clear) ("DMA remapping (AMD-Vi)") |
+| `pcitest=<check>[,<check>]` | PCI boot checks on QEMU's test devices right after enumeration (`kernel/src/pcitest.rs`, "Devices" in "Networking"): `bar64` (ivshmem-plain's 64-bit BAR sized, mapped uncached, written and read back), `wc` (the same, write-combining), `msix` (a virtio-rng's queue interrupting through MSI-X), `iommu_fault` (each virtio-rng in turn in an IOMMU domain: a request through its tables, then a write to buffers unmapped from it faulting, read on the unit's interrupt, "DMA remapping (AMD-Vi)"), `iommu_shared` (two virtio-rngs behind one bridge sharing a domain), `intremap_fault` (a virtio-rng's MSI-X through an IRTE of its domain's table, then rewritten to messages it was not given, each refused); each ends in `pcitest: <check>: ok` or `... FAILED: <why>` |
 | `netreset=<n>` | the network card is reset under the driver after the n-th frame sent (driver recovery test) |
 | `diskreset=<n>` | the n-th disk request has the device reset under the driver just after it is posted (driver recovery test) |
 | `gputrace` | log every virtio-gpu command and its result (`gputrace: SET_SCANOUT -> Ok(())`) |
@@ -3700,8 +3700,12 @@ x86-64's `msi` lends vectors 0x50-0xdf (above the ISA range, below the
 IPIs and the spurious vector), at most 8 entries per function
 (`msix::MAX_ROUTED`), all to the boot CPU: the message address is
 0xfee0_0000 with the APIC id in bits 19:12 (physical destination; an id
-above 255 cannot be named without interrupt remapping and is refused,
-`MsiError::Destination`), the data the vector (fixed, edge). One handler
+above 255 needs x2APIC interrupt remapping, AMD-Vi's 128-bit IRTE, which
+gala does not use, and is refused, `MsiError::Destination`), the data the vector (fixed, edge); for a
+function whose interrupts an IOMMU remaps, the message of the entry
+`iommu::remap_interrupt` gives it instead (address 0xfee0_0000, data the
+entry's index), given back (`iommu::release_interrupt`) when the `Msix`
+or `Msi` goes ("DMA remapping (AMD-Vi)"). One handler
 serves them all: it counts the vector, calls its owner's callback and
 ends it at the local APIC; an interrupt on a vector not lent counts as
 stray. aarch64 has no MSI target yet (the GIC takes MSIs through an ITS
@@ -3721,11 +3725,14 @@ driver to take its interrupts this way is to be the AMD driver's IH
 
 `kernel/src/iommu` (AMD I/O Virtualization Technology (IOMMU)
 Specification, document 48882, the formats checked against revision
-2.62): `format` encodes and decodes the device table entry, the I/O
-page table entries and their walk, the commands and the event log's
-entries (host-tested); `ivrs` decides from the IVRS's device entries
+2.62): `format` encodes and decodes the device table entry (its
+translation half and its interrupt half), the I/O page table entries
+and their walk, the interrupt remapping table's entries and the message
+a remapped device sends, the commands and the event log's entries
+(host-tested); `ivrs` decides from the IVRS's device entries
 which unit serves a device and the id its requests carry, and what an
-IVMD block asks of a domain (host-tested); `amd::Unit` is one IOMMU
+IVMD block asks of a domain, and whether it names an I/O APIC
+(host-tested); `amd::Unit` is one IOMMU
 (registers through `arch::mmio`, rings in `arch::dma` regions, so no
 `unsafe`); `iommu` holds the state, the domains and the DMA-mapping API.
 
@@ -3815,8 +3822,70 @@ the region unmaps it. Decisions:
   device never leaves its domain while memory it was given is mapped.
   A device leaving a shared domain is taken off its own id; the
   requester's entry stays for the others.
-- Interrupts are not remapped: IV stays clear, so a device's MSIs pass
-  as they are (the specification's Table 9), as without an IOMMU.
+- Interrupts of a translated device are remapped (below); every other
+  device's entry has IV clear, so its MSIs pass as they are (Table 9).
+
+Interrupt remapping. Each translated domain has an interrupt remapping
+table of its own (64 entries of the basic 32-bit format, Figure 15: a
+page, zeroed, so every entry starts with RemapEn clear), and both of its
+device's entries (its own id and its requester's) name it in their
+interrupt half, the entry's third quadword, written in one 64-bit write
+as 2.2.2.2 allows: IV set, IntCtl 10b (fixed and arbitrated interrupts
+remapped), IntTabLen 6, IG clear (a refused interrupt is logged) and
+every pass bit clear, so a device's NMI, INIT, ExtInt, LINT0 and LINT1
+messages are target aborted (Table 10). The translation half (the first
+two quadwords) is written separately, so the two never clobber each
+other. `arch::msix` asks `iommu::remap_interrupt` for every message it
+routes (an MSI-X entry, a plain MSI); for a device in a domain with a
+table it takes a free entry, writes it (RemapEn, fixed, physical
+destination, the vector and the APIC id), sends INVALIDATE_INTERRUPT_TABLE
+for both ids and waits for the COMPLETION_WAIT, and the device is
+programmed with address 0xfee0_0000 and the entry's index as its data
+(Figure 14: the IOMMU indexes the table with data bits 10:0, whose bits
+10:8 are the delivery mode, fixed for an index below 256). Decisions:
+
+- 64 entries: the devices that may share a domain (8) each route
+  `msix::MAX_ROUTED` (8) at most; a full table refuses the route
+  (`MsixError::Remap`) rather than send a message the table would
+  refuse. Invariant: a translated device is programmed only with an
+  index its table holds; the vector it raises is the one the entry
+  names, so it can raise only the vectors the kernel lent it.
+- The 32-bit format: GAEn (interrupt virtualization) is never set, so
+  every unit reads that format whatever its GASup (Table 21).
+- An entry given back (the `Msix` or `Msi` dropped, after the device
+  stopped signalling) is cleared and invalidated; a domain torn down
+  clears its devices' interrupt halves and invalidates their interrupt
+  tables before the table's page is freed. Attaching invalidates both
+  ids' interrupt tables too (a unit may hold entries of an earlier
+  domain's table).
+- What is left unmapped (IV clear): devices in passthrough (their DMA
+  reaches all memory, interrupt range included, so remapping their
+  messages would confine nothing), the IVRS's special devices, the
+  I/O APIC and the HPET, whose messages the kernel programs itself (an
+  I/O APIC's redirection entries; gala uses the HPET's counter only)
+  and which do no DMA: remapping them would mean programming their
+  entries with IRTE indices for no gain, and Table 9 lets IV clear
+  forward them as they are; and the IOMMU's own MSI, which the
+  specification says it never remaps (its MSI capability). The boot
+  line names the special devices left so.
+- A refused interrupt (an index past the table, an entry with RemapEn
+  clear, a message type with no pass bit) is target aborted and logged
+  as an IO_PAGE_FAULT with the interrupt flag (Table 46; taken as one
+  only with an address in the interrupt range, since QEMU sets that
+  flag's bit on DMA faults too): `iommu: fault:
+  IO_PAGE_FAULT from ...: an interrupt its interrupt remapping table
+  refused`, an `iommu_fault` event with `"interrupt":true`, counted apart
+  in the state dump. QEMU logs no such entry (WORKFLOW pitfall).
+- `iommu=nointremap` gives domains no table: their entries' IV stays
+  clear and messages carry their vector, as before; so does an IVRS
+  that names no I/O APIC. Nothing in the registers says whether a unit
+  remaps interrupts (it is the specification's base support), but the
+  specification has the IVRS name every I/O APIC with a special entry
+  (its interrupts reach the IOMMU with that id), and an IVRS that names
+  none describes no interrupt remapping (`ivrs::names_ioapic`):
+  QEMU's amd-iommu without `intremap=on` lists no I/O APIC and remaps
+  nothing, a remapped device's index arriving as no vector (measured:
+  WORKFLOW). The boot line says which held.
 
 Who is translated: every virtio device (`arch::virtio::ModernDevice`
 attaches its function: disk, network, screen, sound, input, the event
@@ -3845,7 +3914,18 @@ A handover turns every unit off after resetting the virtio devices
 (`iommu::shutdown`), before the next kernel reuses the tables' memory.
 
 Tests: `amd_iommu` (bring-up, the IVRS's device entries, the event
-log's MSI); `amd_iommu_fault` (`pcitest=iommu_fault`: a virtio-rng in a
+log's MSI); `amd_iommu_intremap` (`pcitest=msix` with the virtio-rng's
+MSI-X through an IRTE, then net_echo over virtio-net with xHCI's
+keyboard and mouse beside it, each translated with its interrupts
+remapped); `amd_iommu_intremap_fault` (`pcitest=intremap_fault`: the
+virtio-rng's entry rewritten to another vector's own message, an index
+no interrupt was routed to and an NMI, each refused with neither vector
+raised and no NMI taken, then the routed message again);
+`amd_iommu_nointremap` (`iommu=nointremap`: the same MSI-X with its
+vector's own message); `amd_iommu_intremap_absent` (QEMU's
+`intremap=off`: an IVRS without the I/O APIC, remapping left off, the
+MSI-X interrupting with its vector's own message); `amd_iommu_serial` (serial_test's UART interrupts
+through the I/O APIC, the special device left unmapped); `amd_iommu_fault` (`pcitest=iommu_fault`: a virtio-rng in a
 domain answers a request through its tables, then, its buffers
 unmapped, its next write faults and the IO_PAGE_FAULT is read on the
 unit's interrupt); `amd_iommu_alias` (virtio-rngs behind a pci-bridge
@@ -3857,12 +3937,18 @@ disk_test and virtio_gpu_reset with their virtio devices translated);
 `amd_iommu_usb` (net_echo over a USB adapter on xHCI) with the
 controller translated. Host tests: the IVRS's device entries and IVMD
 blocks (`boot::acpi`), the unit and requester a device gets and the
-IVMD rules (`iommu::ivrs`), the MSI capability's layout. xtask's
-`IOMMU_SCENARIOS` add `-device amd-iommu,dma-remap=on` and make the
+IVMD rules (`iommu::ivrs`), the device table entry's interrupt half, the
+IRTE, the remapped message and INVALIDATE_INTERRUPT_TABLE, an interrupt
+IO_PAGE_FAULT's decoding (`iommu::format`), whether the IVRS names an
+I/O APIC (`iommu::ivrs`), `iommu=`'s list, the MSI
+capability's layout. xtask's
+`IOMMU_SCENARIOS` add `-device amd-iommu,dma-remap=on,intremap=on` (and
+`kernel-irqchip=split`) and make the
 virtio devices modern-only with `iommu_platform=on` (WORKFLOW pitfalls:
 what QEMU's emulation needs and lacks). Not run anywhere yet: an IVRS
-with IVMD blocks (QEMU's has none) and a unit whose interrupt cannot be
-set up.
+with IVMD blocks (QEMU's has none), a unit whose interrupt cannot be
+set up, and the event a refused interrupt logs (QEMU's unit logs none;
+its decoding is host-tested).
 
 ### Calibration
 
@@ -7555,6 +7641,20 @@ function, so each crate's `build.rs` pins the name on the link command
 line (`/INCLUDE:__imp_<function>`); the linker drops an import whose only
 reference is a static it also drops.
 
+kernel32 imports kernelbase, as Windows' does, so kernelbase is in every
+process that has kernel32 (on Windows every process but a native one:
+winpthreads names its threads with
+GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),
+"SetThreadDescription")): after kernel32 in load order and initialized
+before it, so a program that imports kernel32 sees itself, ntdll,
+kernel32 and kernelbase first in load order (`kernel32_test`). gala's
+kernel32 does call it: its QueryUnbiasedInterruptTime is kernelbase's
+QueryUnbiasedInterruptTimePrecise, the one reading of the interrupt time
+in user mode. Unlike Windows, a program that imports nothing (most of
+gala's ntrt test programs) gets ntdll alone: gala's loader maps what the
+import tables name and does not load kernel32 into every process (ROADMAP
+KB).
+
 gala has no 32-bit rpcrt4 yet, so the 32-bit (SysWOW64) builds go without
 it and a 32-bit program finds no rpcrt4 in the graph until that DLL is
 built (ROADMAP OF).
@@ -7733,11 +7833,11 @@ reads like a gap in the DLL and not a gap in the list.
   is NULL and an import of it is a missing export in the ledger (under
   the API set's name), as an absent export would be; it works once the
   target has the function. Built for x64 and x86. Invariant: kernelbase
-  is part of the system wherever kernel32 is: xtask ships it beside
-  every scenario's kernel32 (System32 and SysWOW64; `extra_modules`), so
-  a program importing a core set always finds its host. gala's kernel32
-  does not import kernelbase (Windows' does), so kernelbase is loaded
-  only once something imports a core set or loads it.
+  is part of the system wherever kernel32 is: kernel32 imports it, as
+  Windows' does ("The module graph"), so it is loaded in every process
+  that has kernel32 and xtask ships it beside every scenario's kernel32
+  (System32 by kernel32's import table, SysWOW64 by `extra_modules`), so
+  a program importing a core set always finds its host.
 - **PEB.Ldr** (+0x18): a PEB_LDR_DATA and one LDR_DATA_TABLE_ENTRY per
   module slot, in ntdll's own data (so in the process's memory, where
   another process reads them: Crashpad's handler walks a crashed
