@@ -81,6 +81,9 @@ pub fn full_dump() {
     if crate::nt::sharedgpu::any_open() {
         info!("statedump: shared gpu resources: {}", crate::nt::sharedgpu::Summary);
     }
+    // Every handle to a GPU object (\Device\Gpu0's opens and exports;
+    // the render node's descriptors are the Linux lines').
+    crate::nt::gpu::dump();
     // wlanapi's sessions: what each is registered for, what is queued,
     // and whether a notification thread is waiting (ROADMAP WF).
     if crate::nt::wlan::any_open() {

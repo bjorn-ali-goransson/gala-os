@@ -233,6 +233,8 @@ pub fn name(nr: u32) -> &'static str {
             AMDGPU_GEM_LIST_HANDLES => "AMDGPU_GEM_LIST_HANDLES",
             _ => "AMDGPU_?",
         },
+        // gala's mmap(2) for the NT front end (nt::gpu).
+        0xf0 => "GALA_GPU_MMAP",
         _ => "?",
     }
 }

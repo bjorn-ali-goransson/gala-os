@@ -6160,6 +6160,11 @@ fn nt_map_view_of_section(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::INVALID_PARAMETER;
     }
     let object = tri!(entry.require(tri!(view_access(protect))));
+    // A GPU buffer object exported as a section (nt::gpu): its memory.
+    let object = match &object.body {
+        ObjectBody::GpuExport(super::gpu::Export::Buffer(bo)) => &bo.memory,
+        _ => object,
+    };
     if !is_section(object) {
         return NtStatus::OBJECT_TYPE_MISMATCH;
     }
@@ -6205,6 +6210,10 @@ fn nt_query_section(call: &mut Call<'_>) -> NtStatus {
     // The class is a ULONG: only the low 32 bits are defined.
     let class = class as u32 as u64;
     let object = tri!(entry.require(SECTION_QUERY));
+    let object = match &object.body {
+        ObjectBody::GpuExport(super::gpu::Export::Buffer(bo)) => &bo.memory,
+        _ => object,
+    };
     let ObjectBody::Section(s) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     if class != 0 {
         return NtStatus::INVALID_INFO_CLASS;
@@ -6415,6 +6424,24 @@ impl Call<'_> {
         }))
     }
 
+    /// The GPU device OBJECT_ATTRIBUTES names (`\Device\Gpu0`,
+    /// `\??\Gpu0`; nt::gpu), if it names it. Nothing below it.
+    fn names_gpu(&self, attrs_ptr: u64) -> Result<Option<ObjectRef>, NtStatus> {
+        let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
+            return Ok(None);
+        };
+        let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
+        Ok(match namespace::lookup_parse(None, &name, ci) {
+            Ok((device, rest)) if matches!(device.body, ObjectBody::GpuDevice) => {
+                if !rest.is_empty() {
+                    return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+                }
+                Some(device)
+            }
+            _ => None,
+        })
+    }
+
     /// Whether OBJECT_ATTRIBUTES names `\Device\GalaWlan` (nt::wlan).
     fn names_wlan(&self, attrs_ptr: u64) -> Result<bool, NtStatus> {
         let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
@@ -6519,6 +6546,12 @@ impl Call<'_> {
             (tri!(super::sharedgpu::open()), file::FILE_OPENED)
         } else if tri!(self.names_wlan(attrs_ptr)) {
             (tri!(super::wlan::open(self.process.id)), file::FILE_OPENED)
+        } else if let Some(device) = tri!(self.names_gpu(attrs_ptr)) {
+            // The device's descriptor decides (nt::gpu); each open is one
+            // DrmFile.
+            let (object, rights) = tri!(gpu_calls::open(self, &device, access));
+            granted = rights;
+            (object, file::FILE_OPENED)
         } else if let Some(port) = tri!(self.names_serial(attrs_ptr)) {
             // One open at a time (STATUS_ACCESS_DENIED for a second).
             let synchronous = options
@@ -7400,6 +7433,23 @@ fn nt_device_io_control_file(call: &mut Call<'_>) -> NtStatus {
                 }
                 Err(e) => (e, 0),
             };
+        tri!(call.write_iosb(iosb, status, information));
+        finish_io(&entry.object, event.as_ref(), apc, status);
+        return status;
+    }
+    if let ObjectBody::GpuFile(gpu) = &entry.object.body {
+        // GalaGpu (nt::gpu): every call completes in it; a wait a user
+        // APC ended is EINTR's STATUS_USER_APC, the APC run on the way out.
+        let apc = tri!(io_apc(call, iosb));
+        let (status, information) =
+            gpu_calls::control(call, &entry, gpu, code, (input, input_len), (output, output_len));
+        if status == NtStatus::USER_APC {
+            return deliver_apc_after(call, status);
+        }
+        if status != NtStatus::SUCCESS {
+            return status;
+        }
+        let event = tri!(start_io(call, &entry.object, event));
         tri!(call.write_iosb(iosb, status, information));
         finish_io(&entry.object, event.as_ref(), apc, status);
         return status;
@@ -9878,6 +9928,9 @@ mod update_calls;
 
 #[path = "sound_calls.rs"]
 mod sound_calls;
+
+#[path = "gpu_calls.rs"]
+mod gpu_calls;
 
 #[path = "fwenv_calls.rs"]
 mod fwenv_calls;

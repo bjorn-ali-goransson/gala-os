@@ -14,10 +14,12 @@
  * amdgpu_cs.c, amdgpu_ctx.c, amdgpu_bo_list.c and amdgpu_kms.c, read for
  * their checks and error codes) and the DRM interface drm.h documents
  * (handles the lowest free from 1, per open; a render node refusing what
- * needs a DRM master with EACCES). Two places are gala's own and say so
+ * needs a DRM master with EACCES). Three places are gala's own and say so
  * in the transcript: an indirect buffer outside the open's mappings is
- * refused (EINVAL; amdgpu leaves it to the GPU's page fault), and the
- * device is gala's sim backend, a gfx1201 (device id 0x7550). Real Linux
+ * refused (EINVAL; amdgpu leaves it to the GPU's page fault), the
+ * device is gala's sim backend, a gfx1201 (device id 0x7550), and the
+ * node's owner, group and mode are those gala reads from the GPU's
+ * device descriptor (root, users, 0660). Real Linux
  * cannot record this without that GPU (lx_expect.rs NOT_RECORDED); the
  * scenario lx_drm checks it. No address or mmap offset is printed. */
 #define _GNU_SOURCE
@@ -321,6 +323,11 @@ static void node(void)
 	say_bool("  a character device", S_ISCHR(st.st_mode));
 	say("  major", (i64)((st.st_rdev >> 8) & 0xfff));
 	say("  minor", (i64)((st.st_rdev & 0xff) | ((st.st_rdev >> 12) & ~0xffUL)));
+	/* gala's: the GPU device descriptor's, read as a mode (root, users,
+	 * 0660; SECURITY "GPU objects"). */
+	say_oct("  permissions", st.st_mode & 07777);
+	say("  owner uid", st.st_uid);
+	say("  group gid", st.st_gid);
 	fd = (int)sys2(SYS_open, "/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
 	say_ok("open(/dev/dri/renderD128, O_RDWR)", fd);
 	if (fd < 0)

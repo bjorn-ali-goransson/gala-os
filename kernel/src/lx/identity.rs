@@ -41,9 +41,11 @@ use crate::nt::token::{self, SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY, Sid, 
 pub const NOBODY: u32 = 65534;
 /// The first local RID with a Linux uid (the boot user's; uid 1000).
 const FIRST_RID: u32 = 1001;
+/// BUILTIN\Users' gid, `users` (the render node's group: nt::gpu).
+pub const USERS_GID: u32 = 100;
 /// The groups with Linux names: (alias, gid, name).
 const NAMED_GROUPS: [(Sid, u32, &str); 2] =
-    [(Sid::new(5, &[32, 544]), 27, "sudo"), (Sid::new(5, &[32, 545]), 100, "users")];
+    [(Sid::new(5, &[32, 544]), 27, "sudo"), (Sid::new(5, &[32, 545]), USERS_GID, "users")];
 /// The most supplementary groups reported (the primary and the named).
 pub const MAX_GROUPS: usize = 1 + NAMED_GROUPS.len();
 

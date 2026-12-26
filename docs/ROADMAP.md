@@ -1898,8 +1898,9 @@ now; the bring-up underneath is shared, so KFD can come later as one
 more thin interface. AMD's own Windows driver (WDDM) stays out of
 scope (item GPU).
 
-**Today**: A0 done, and the software of A4's Linux half and of A1-A3's
-parsers and encoders, which need no card:
+**Today**: A0 done, and the software of A4's two kernel halves (Linux
+and NT, on the sim) and of A1-A3's parsers and encoders, which need no
+card:
 - A0: Ubuntu 26.04's Mesa 26.0.3 RADV, Mesa's amdgpu drm-shim and the
   Khronos loader (LINUX_ROOTS "radv") under the Linux personality;
   `lx_radv` runs `user/lx/radv_test`, which finds a gfx1201 (Navi 48)
@@ -1921,6 +1922,19 @@ parsers and encoders, which need no card:
   cases and two processes' isolation included; `gala gpu` shows the
   device and each open (`gala_gpu`). ARCHITECTURE "The kernel
   interface (A4)".
+- The NT side (`nt::gpu`): `\Device\Gpu0` (`\\.\Gpu0`) is the same
+  opens to Windows programs through GalaGpu, DeviceIoControl with one
+  code per DRM ioctl and amdgpu's argument structs as they are, handles
+  where Linux has fds (a buffer exported as a Section handle mappable
+  with NtMapViewOfSection, sync objects and sync files as handles),
+  GALA_GPU_MMAP for mmap, alertable NT waits, each errno one NTSTATUS
+  (ARCHITECTURE "The NT side"). `gpu_test` is drm_test's coverage
+  through it, a second process included; `gpu_statedump` the state
+  dump's lines for its handles. The device's security descriptor
+  decides who may open it, on both doors (Users read and write, a
+  Low-integrity or AppContainer token refused); the render node's
+  owner, group and mode (root, users, 0660) are read from it (SECURITY
+  "GPU objects").
 - The real backend's host-tested pieces (`kernel/src/gpu/amd`, ported
   from amdgpu's MIT files): the IP discovery table's parser, the
   firmware headers' (common, GFX v2, MES, IMU, RLC v2.x, SDMA v3, SMU
@@ -1956,9 +1970,10 @@ yet.
 
 **Next** (each stage test first; the tests and "done when" of each are
 in ARCHITECTURE "AMD compute driver"):
-- Who may open the render node: today 0666, any Linux process (a
-  stopgap: the sim runs nothing); before the real backend accepts a
-  submission, the device's descriptor decides (SECURITY "GPU objects").
+- The gala winsys (RADV's `ac_linux_drm.h` over GalaGpu, in Mesa,
+  built for Windows): written against the ABI above; RADV on Windows on
+  the sim device is its first test, the Windows twin of
+  `lx_radv_kernel`.
 - The sim backend's gaps, each a ledger row today: INFO's MAX_IBS
   (0x22, which the drm-shim refuses too; RADV falls back),
   SYNCOBJ_EVENTFD, GEM_VA's timeline and input sync objects, a

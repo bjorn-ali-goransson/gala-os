@@ -2369,6 +2369,16 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("mcp_test", "kernel32.dll", "Windows/System32"),
     ("gaps_test", "ntdll.dll", "Windows/System32"),
     ("gaps_test", "kernel32.dll", "Windows/System32"),
+    // gpu_test: \Device\Gpu0 (ROADMAP AMD); kernel32 for its child and
+    // `gala gpu`, advapi32 for the Low-integrity token it is refused with.
+    ("gpu_test", "ntdll.dll", "Windows/System32"),
+    ("gpu_test", "kernel32.dll", "Windows/System32"),
+    ("gpu_test", "advapi32.dll", "Windows/System32"),
+    ("gpu_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("gpu_statedump", "ntdll.dll", "Windows/System32"),
+    ("gpu_statedump", "kernel32.dll", "Windows/System32"),
+    ("gpu_statedump", "advapi32.dll", "Windows/System32"),
+    ("gpu_statedump", "bcryptprimitives.dll", "Windows/System32"),
     // gala_gpu runs `gala gpu` on the sim GPU (ROADMAP AMD).
     ("gala_gpu", "ntdll.dll", "Windows/System32"),
     ("gala_gpu", "kernel32.dll", "Windows/System32"),
@@ -4397,6 +4407,7 @@ const USER_PROGRAMS: &[&str] = &[
     "start_menu_test",
     "kiosk_test",
     "sound_test",
+    "gpu_test",
     "audio_test",
     "linux_menu_test",
     "pk_install_test",
@@ -19948,6 +19959,49 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "  no opens",
             "process gala.exe (pid 4) exited with status 0x00000000",
             BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/gpu_test (ROADMAP AMD): amdgpu's interface for Windows
+        // programs, \Device\Gpu0 and GalaGpu's IOCTLs on the sim backend
+        // (ARCHITECTURE "The NT side"), drm_test's coverage call for call:
+        // a Low-integrity token refused, `gala gpu` listing the open, a
+        // child seeing none of its objects but the two passed to it.
+        name: "gpu_test",
+        cmdline: "qemu_exit amdgpu=sim run=gpu_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu: open \\Device\\Gpu0 by pid 4 (gpu_test.exe)",
+            "gpu: open refused: pid 4 (gpu_test.exe)",
+            "gpu_test: \\Device\\Gpu0 opened; a Low-integrity token refused",
+            "gpu_test: INFO: gfx1201 (0x7550), compute rings 0xf, answers cut at return_size",
+            "gpu: cs pid 4",
+            "gpu_test: a submission signalled its sync object; the waits before it timed out",
+            "gpu_test: handles: a buffer as a section, a sync object, a sync file",
+            "  pid 4 (gpu_test.exe) \\Device\\Gpu0: 2 buffers",
+            "gpu_test child: ok",
+            "gpu_test: another process saw none of this open's objects, and the two it was given",
+            "gpu: close pid 4 (gpu_test.exe)",
+            "gpu_test: ok",
+            "process gpu_test.exe (pid 4) exited with status 0x00000000",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // The state dump's lines for NT GPU handles (OBSERVABILITY "GPU"):
+        // gpu_test holds an open, a buffer exported as a section and a
+        // sync object exported, and waits until the run times out.
+        name: "gpu_statedump",
+        cmdline: "qemu_exit amdgpu=sim run=gpu_test.exe args=hang",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "gpu_test: waiting, with an open, a buffer and a sync object",
+            "statedump: begin (NMI",
+            "statedump: gpu: pid 4 handle 0x",
+            ": open pid 4 (gpu_test.exe) \\Device\\Gpu0: 1 buffers 64 KiB",
+            ": buffer 1 as a section (65536 bytes)",
+            ": sync object (0 timeline points)",
+            "statedump: end",
         ],
     },
     Scenario {

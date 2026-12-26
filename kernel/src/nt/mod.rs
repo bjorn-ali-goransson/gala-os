@@ -16,6 +16,7 @@ pub mod etw;
 pub mod file;
 pub mod gapreport;
 pub mod gpt;
+pub mod gpu;
 pub mod hooks;
 pub mod hosthttp;
 pub mod hotswap_probe;
@@ -96,6 +97,11 @@ pub fn init() {
     // a shared texture fails, and it says so itself (nt::sharedgpu).
     if let Err(e) = sharedgpu::init() {
         warn!("gpu: cannot name the shared resource device: {e:?}");
+    }
+    // `\Device\Gpu0` when the command line made a GPU (nt::gpu); without
+    // it Windows programs see no GPU, Linux ones still have the node.
+    if let Err(e) = gpu::init() {
+        warn!("gpu: cannot name \\Device\\Gpu0: {e:?}");
     }
     // Without the wireless device wlanapi.dll answers that the WLAN
     // service is not running (nt::wlan).

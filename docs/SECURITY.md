@@ -477,19 +477,27 @@ model go with it.
 The kernel's amdgpu interface (ARCHITECTURE "The kernel interface
 (A4)") holds a program's GPU memory, its GPU address space and its
 fences, so who may reach whose is the question, and the answer is
-Linux's for DRM render nodes:
+Linux's for DRM render nodes, on both of its doors (the Linux node
+`/dev/dri/renderD128` and Windows' `\Device\Gpu0`, ARCHITECTURE "The
+NT side"):
 
 - **Per open, nothing shared by name.** Each open of
-  `/dev/dri/renderD128` has its own tables (buffer objects, contexts,
+  `/dev/dri/renderD128` or `\Device\Gpu0` has its own tables (buffer objects, contexts,
   BO lists, sync objects) and its own GPU VM; a handle is a small
   number that means something in that open only. A process that opens
   the node itself names none of another's objects (`lx_drm`'s child:
-  ENOENT, EINVAL, EACCES for each). What is shared is shared as a file
-  is: fork and dup hand on the same open, as on Linux.
+  ENOENT, EINVAL, EACCES for each; `gpu_test`'s child: NOT_FOUND,
+  INVALID_PARAMETER, ACCESS_DENIED). What is shared is shared as a file
+  is: fork and dup hand on the same open, as on Linux, and on Windows
+  an inherited or duplicated handle.
 - **Crossing is by descriptor.** An object reaches another open only
   as a file descriptor its owner made and passed (a PRIME dma-buf, a
   sync object's fd, a sync file), through fork, SCM_RIGHTS or a
-  descriptor inherited at exec, never by a global name: GEM_FLINK and
+  descriptor inherited at exec (on Windows a handle: a buffer as a
+  Section handle granting map-read, map-write only if exported with
+  DRM_RDWR, inheritable unless DRM_CLOEXEC; a sync object or sync file
+  as a handle that is never inherited and travels by DuplicateHandle),
+  never by a global name: GEM_FLINK and
   GEM_OPEN (DRM's global names) are EACCES, as on a Linux render node.
   An mmap offset is device-wide, as DRM's are, but an offset names
   nothing to an open that does not hold the object (EACCES).
@@ -500,18 +508,30 @@ Linux's for DRM render nodes:
   program cannot exhaust the kernel through the device beyond its
   quota.
 - **Privilege**: a context above NORMAL priority needs root (Linux's
-  CAP_SYS_NICE); SCHED (another process's priority) is EACCES.
-- **Who may open**: today the node is 0666 and any Linux process may
-  open it: the sim backend runs nothing, so an open holds only what its
-  own quota pays for. That is a stopgap named in ROADMAP AMD: with a
-  card, the open is decided by the device's descriptor (Users read and
-  write; an AppContainer or low-integrity token refused), the Linux
-  node's mode and owner read through the same check, before the real
-  backend accepts a submission.
+  CAP_SYS_NICE; on Windows an elevated token or SYSTEM's); SCHED
+  (another process's priority) is EACCES.
+- **Who may open**: one security descriptor on the device decides, for
+  both doors (`nt::gpu::descriptor`): owner Administrators, group
+  SYSTEM, DACL SYSTEM and Administrators FILE_ALL_ACCESS, BUILTIN\Users
+  FILE_GENERIC_READ | FILE_GENERIC_WRITE, no explicit label (so the
+  default Medium no-write-up applies). An open needs FILE_READ_DATA and
+  FILE_WRITE_DATA (every ioctl needs both), checked by the ordinary
+  access check against the caller's effective token: on Windows the
+  thread's impersonation token or the process's (ACCESS_DENIED), on
+  Linux the process's NT token whatever the open's O_ACCMODE (EACCES).
+  So a standard user's program opens it, and a Low-integrity or
+  AppContainer one, or a token holding none of the three groups, is
+  refused (`gpu_test` refuses a Low-integrity copy of its own token).
+  The Linux node's owner, group and mode are read from the same DACL
+  (`nt::gpu::linux_mode`: Administrators' rights become the owner's,
+  root; Users' the group's, users (100); nothing for others: 0660), so
+  `ls -l` says what the check does (`lx_drm` prints them).
 
-Every refusal is a `gpu: pid N NAME -> errno E` line (the first eight
-of an open, then counted in its close line), so a program probing
-another's objects is visible in the log.
+Every refusal is a `gpu: pid N NAME (0xNR) -> errno E` line (the first
+eight of an open, then counted in its close line), so a program probing
+another's objects is visible in the log; a refused open is a `gpu: open
+refused: pid P (name) NODE: why` warning naming the token's integrity,
+the DACL or the check's status.
 
 ## Sessions
 

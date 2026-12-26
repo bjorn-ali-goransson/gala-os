@@ -82,10 +82,24 @@ impl User for CallUser<'_, '_> {
     }
 }
 
-/// open(2) of the render node.
+/// open(2) of the render node: the device's descriptor decides, for the
+/// process's NT token (`nt::gpu::check`: read and write, whatever the
+/// open's O_ACCMODE, as every ioctl needs both), EACCES with a `gpu: open
+/// refused` line otherwise.
 pub fn open(call: &Call<'_>, nonblock: bool, cloexec: bool) -> Result {
     let device = crate::gpu::device().ok_or(super::errno::ENOENT)?;
     let comm = call.lx.comm(call.tid);
+    let token = call.process.token.lock().clone();
+    let checked = match &token.body {
+        crate::nt::object::ObjectBody::Token(t) => crate::nt::gpu::check(&t.data.lock()),
+        _ => Err(crate::nt::gpu::Refusal::Check(crate::nt::status::NtStatus::NO_TOKEN)),
+    };
+    if let Err(why) = checked {
+        let name = core::str::from_utf8(&comm.0).unwrap_or("?").trim_end_matches('\0');
+        let node = crate::gpu::open::Node(crate::gpu::open::Front::Linux, device.minor);
+        crate::nt::gpu::refused(call.lx.pid, name, &node, &why);
+        return Err(super::errno::EACCES);
+    }
     let file = DrmFile::open(device, call.lx.pid, &comm.0)?;
     install(call, Drm::Render(file), nonblock, cloexec)
 }
@@ -315,8 +329,9 @@ pub fn dev_volume(fs: &mut ramfs::RamFs) -> core::result::Result<NodeId, FsError
     let mut name = crate::gpu::Text::default();
     let _ = core::fmt::Write::write_fmt(&mut name, format_args!("renderD{}", d.minor));
     // A placeholder the listing shows: opening or stat'ing the path is
-    // the device (`node_at`), whatever the node is.
-    super::procfs::file_in(fs, dri, &name.0, b"", 0o666, now)?;
+    // the device (`node_at`), whatever the node is; its mode is the
+    // device descriptor's (`nt::gpu::linux_mode`).
+    super::procfs::file_in(fs, dri, &name.0, b"", crate::nt::gpu::linux_mode().2 as u16, now)?;
     DEV.store(v, Ordering::Relaxed);
     Ok(v)
 }

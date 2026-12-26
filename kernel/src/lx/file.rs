@@ -491,16 +491,21 @@ impl DeviceKind {
     }
 
     fn stat(self) -> Stat {
-        // A serial port is group dialout's on Linux, 0660.
-        let perm = match self {
-            DeviceKind::Pts(_) => 0o620,
-            DeviceKind::Serial(..) => 0o660,
-            _ => 0o666,
+        // A serial port is group dialout's on Linux, 0660; the render
+        // node's owner, group and mode are the GPU device descriptor's
+        // (nt::gpu::linux_mode: root, users, 0660).
+        let (uid, gid, perm) = match self {
+            DeviceKind::Pts(_) => (0, 0, 0o620),
+            DeviceKind::Serial(..) => (0, 0, 0o660),
+            DeviceKind::Drm(_) => crate::nt::gpu::linux_mode(),
+            _ => (0, 0, 0o666),
         };
         Stat {
             dev: 5,
             ino: self.rdev(),
             nlink: 1,
+            uid,
+            gid,
             mode: abi::S_IFCHR | perm,
             rdev: self.rdev(),
             blksize: BLKSIZE,

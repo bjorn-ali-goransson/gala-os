@@ -144,9 +144,33 @@ struct State {
     vm: Vm,
 }
 
+/// Which personality's front end made an open: the render node
+/// (`lx::drm`) or `\Device\Gpu0` (`nt::gpu`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Front {
+    Linux,
+    Nt,
+}
+
+/// An open's node in logs and `gala gpu`: `renderD128` or
+/// `\Device\Gpu0` (the device's minor less 128).
+pub struct Node(pub Front, pub u32);
+
+impl core::fmt::Display for Node {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Front::Linux => write!(f, "renderD{}", self.1),
+            Front::Nt => write!(f, "\\Device\\Gpu{}", self.1.saturating_sub(128)),
+        }
+    }
+}
+
 /// What `gala gpu` shows of an open, kept as counters the open updates.
 pub struct Client {
     pub pid: u64,
+    /// The front end and the device's minor (`Node`).
+    pub front: Front,
+    pub minor: u32,
     pub name: [u8; 16],
     pub bos: AtomicU64,
     pub bo_bytes: AtomicU64,
@@ -165,13 +189,18 @@ impl Client {
         core::str::from_utf8(&self.name[..n]).unwrap_or("?")
     }
 
+    pub fn node(&self) -> Node {
+        Node(self.front, self.minor)
+    }
+
     pub fn report(&self, out: &mut Text) -> core::fmt::Result {
         let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
         writeln!(
             out,
-            "  pid {} ({}): {} buffers {} KiB, {} mappings {} KiB, {} contexts, {} sync objects, {} submissions, {} ioctls ({} refused)",
+            "  pid {} ({}) {}: {} buffers {} KiB, {} mappings {} KiB, {} contexts, {} sync objects, {} submissions, {} ioctls ({} refused)",
             self.pid,
             self.name(),
+            self.node(),
             l(&self.bos),
             l(&self.bo_bytes) >> 10,
             l(&self.mappings),
@@ -200,9 +229,10 @@ impl Drop for DrmFile {
         let c = &self.client;
         let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
         log!(
-            "gpu: close pid {} ({}): {} ioctls, {} refused, {} submissions; {} buffers {} KiB, {} mappings left",
+            "gpu: close pid {} ({}) {}: {} ioctls, {} refused, {} submissions; {} buffers {} KiB, {} mappings left",
             c.pid,
             c.name(),
+            c.node(),
             l(&c.ioctls),
             l(&c.refused),
             l(&c.submissions),
@@ -281,13 +311,26 @@ struct ChunkData {
 }
 
 impl DrmFile {
-    /// A new open of `device` by process `pid` (`name` its comm).
+    /// A new open of the render node by process `pid` (`name` its comm).
     pub fn open(device: &'static Device, pid: u64, name: &[u8]) -> Result<KArc<DrmFile>, u16> {
+        Self::open_as(device, Front::Linux, pid, name)
+    }
+
+    /// A new open of `device` through `front` by process `pid` (`name`
+    /// its comm or image name, the first 15 bytes).
+    pub fn open_as(
+        device: &'static Device,
+        front: Front,
+        pid: u64,
+        name: &[u8],
+    ) -> Result<KArc<DrmFile>, u16> {
         let mut n = [0u8; 16];
         let len = name.len().min(15);
         n[..len].copy_from_slice(&name[..len]);
         let client = KArc::try_new(Client {
             pid,
+            front,
+            minor: device.minor,
             name: n,
             bos: AtomicU64::new(0),
             bo_bytes: AtomicU64::new(0),
@@ -312,7 +355,7 @@ impl DrmFile {
             KArc::try_new(DrmFile { device, client: client.clone(), state: IrqMutex::new(state) });
         match f {
             Ok(f) => {
-                log!("gpu: open renderD{} by pid {} ({})", device.minor, pid, f.client.name());
+                log!("gpu: open {} by pid {} ({})", f.client.node(), pid, f.client.name());
                 Ok(f)
             }
             Err(_) => {
@@ -330,7 +373,7 @@ impl DrmFile {
         if let Err(e) = r {
             let n = c.refused.fetch_add(1, Ordering::Relaxed);
             if n < LOGGED {
-                log!("gpu: pid {} {} -> errno {}", c.pid, name(nr), e);
+                log!("gpu: pid {} {} ({:#x}) -> errno {}", c.pid, name(nr), nr, e);
             } else if n == LOGGED {
                 log!("gpu: pid {}: further refusals are counted only", c.pid);
             }

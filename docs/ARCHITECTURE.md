@@ -27591,8 +27591,9 @@ NT's object manager, with two thin front ends:
   may open is the descriptor on the device (SECURITY: the existing
   plan's contexts on `\Device\Gpu0`; Users read and write, an
   AppContainer or low-integrity process refused); the Linux node's
-  owner and mode are read through the same check (today the sim's node
-  is 0666: SECURITY "GPU objects").
+  owner and mode are read from the same descriptor, and its open is the
+  same check against the Linux process's NT token (SECURITY "GPU
+  objects").
 - **Context**: a priority and a reset state (innocent, guilty, lost);
   submissions are numbered per context.
 - **Buffer object**: VRAM (CPU-visible or not) or GTT (system pages,
@@ -27928,7 +27929,12 @@ loader as A0 run with no drm-shim, on gala's own render node.
   amdgpu checks them (the shim accepts everything), and a wait blocks
   until its fence or deadline.
 - **The node and sysfs**: `/dev/dri/renderD128`, a character device
-  226:128, mode 0666 (a render node needs no DRM master; GET_MAGIC,
+  226:128, owner root, group users (100), mode 0660, read from the GPU
+  device descriptor (`nt::gpu::linux_mode`: Administrators' rights the
+  owner's, Users' the group's, nothing for the rest), and an open the
+  same access check as `\Device\Gpu0`'s for the process's NT token
+  (EACCES, a `gpu: open refused` line). A render node needs no DRM
+  master (GET_MAGIC,
   AUTH, SET_VERSION, FLINK, GEM_OPEN and SET_CLIENT_CAP are EACCES as
   on Linux's render nodes); `/dev` and `/sys` are volumes mounted only
   while a GPU exists (`/dev` lists only `dri/`: the path-found devices
@@ -27984,9 +27990,21 @@ loader as A0 run with no drm-shim, on gala's own render node.
   processes' isolation; its expected.txt is amdgpu's documented
   semantics (Linux 6.18's amdgpu sources and drm.h, since no Linux
   machine without the card can record it: lx_expect.rs NOT_RECORDED).
-  `gala_gpu` runs `gala gpu`. Host tests: the argument structs at their
+  `gala_gpu` runs `gala gpu`. `gpu_test` (user/gpu_test) is drm_test's
+  coverage through `\Device\Gpu0` ("The NT side" below): the open and
+  a Low-integrity token's refusal, VERSION, INFO cut at `return_size`,
+  GEM objects and GALA_GPU_MMAP views, VA, a submission and the waits
+  before it (a deadline, a user APC), sync objects, a buffer exported
+  as a section and mapped, a sync object and a sync file as handles,
+  and a second process that sees none of the open's objects but the two
+  it was given (inherited and duplicated); its expected answers are
+  drm_test's, the statuses through the table below. `gpu_statedump`
+  holds GPU handles until the run times out and checks the state
+  dump's lines for them. Host tests: the argument structs at their
   offsets, the VA checks, sync objects, handles, an open's isolation,
-  answers cut at the caller's size.
+  answers cut at the caller's size; the control codes, the status table
+  both ways, the descriptor's check and the node's mode read from it
+  (`nt::gpu`).
 
 **The NT side: `\Device\Gpu0` and GalaGpu** (`nt::gpu`; `user/gpu_test`
 is its spec). Windows programs reach the same `DrmFile`s, objects and
@@ -28050,9 +28068,10 @@ calls is the Linux call with the fd replaced by a handle:
   place), one of another type INVALID_PARAMETER (Linux's EINVAL). Closing
   the handle is close(2).
 - **mmap**: `GALA_GPU_MMAP`, `nr` 0xf0 (above every number DRM uses):
-  input `{u64 offset; u64 length; u32 prot; u32 pad}` (32 bytes with
-  `{u64 address}` out at offset 0 of the same buffer, so a 32-byte
-  buffer is passed as both), `offset` GEM_MMAP's answer, `prot`
+  input `{u64 offset; u64 length; u32 prot; u32 flags}` (24 bytes,
+  `flags` 0, anything else INVALID_PARAMETER), `{u64 address}` out at
+  offset 0 of the same buffer (so one 24-byte buffer is passed as
+  both), `offset` GEM_MMAP's answer, `prot`
   PROT_READ 1 | PROT_WRITE 2 as mmap's: maps the object's section into
   the calling process (PAGE_READWRITE, or PAGE_READONLY without
   PROT_WRITE) and answers the view's address, as `mmap(NULL, length,
@@ -28090,7 +28109,17 @@ calls is the Linux call with the fd replaced by a handle:
 - **Limits**: 32-bit (WOW64) callers are served as 64-bit ones (amdgpu's
   structs are the same on both); SYNCOBJ_EVENTFD is NOT_SUPPORTED with a
   ledger row (Linux's EOPNOTSUPP); no call is overlapped (none returns
-  STATUS_PENDING); the sync objects are not waitable handles.
+  STATUS_PENDING); the sync objects are not waitable handles. A context
+  above NORMAL priority (amdgpu's CAP_SYS_NICE) needs an elevated token
+  or SYSTEM's, as it needs root on the node.
+- **What a failure leaves** (OBSERVABILITY "GPU"): the open, close,
+  refusal and submission lines are the node's, the open named
+  `\Device\Gpu0` (`gpu: open \Device\Gpu0 by pid P (name)`); an
+  unknown `nr` or control code is a ledger row as well; the state dump
+  lists every handle to a GPU object (`statedump: gpu: pid P handle H:`
+  an open with its counts, a buffer as a section with its size, a sync
+  object with its points, a sync file); `gala gpu` lists NT opens beside
+  Linux ones.
 
 **The real backend's pieces** (`kernel/src/gpu/amd`, host-tested, no
 device made from them yet), each ported from an amdgpu file under AMD's

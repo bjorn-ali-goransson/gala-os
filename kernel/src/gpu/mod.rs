@@ -3,8 +3,10 @@
 //! gala's Linux personality speaks amdgpu's own UAPI (`uapi`) on a render
 //! node, `/dev/dri/renderD128`, with the sysfs entries libdrm reads to
 //! find it (`lx::drm`), so Ubuntu's unmodified libdrm and RADV run on it.
-//! Windows programs get a gala winsys over the same kernel objects later
-//! (ARCHITECTURE "AMD compute driver").
+//! Windows programs reach the same opens through `\Device\Gpu0`
+//! (GalaGpu, `nt::gpu`): DeviceIoControl with amdgpu's own argument
+//! records, handles where Linux has fds; a winsys in Mesa speaks it
+//! (ARCHITECTURE "The NT side: `\Device\Gpu0` and GalaGpu").
 //!
 //! The pieces:
 //! - a **device** (`Device`): one GPU, with a **backend** (`Backend`)
@@ -184,6 +186,9 @@ pub struct Device {
     /// count of changes (a waiter that saw one count and finds another
     /// after it joined does not sleep: `changed`).
     pub waiters: Waiters,
+    /// The NT front end's waiters: an event each, set (and the list
+    /// emptied) at the next change (`nt::gpu`'s waits).
+    wakers: IrqMutex<Vec<ObjectRef>>,
     changes: AtomicU64,
 }
 
@@ -199,6 +204,7 @@ impl Device {
             clients: IrqMutex::new(Vec::new()),
             submissions: AtomicU64::new(0),
             waiters: Waiters::new(),
+            wakers: IrqMutex::new(Vec::new()),
             changes: AtomicU64::new(0),
         }
     }
@@ -207,6 +213,20 @@ impl Device {
     pub fn changed(&self) {
         self.changes.fetch_add(1, Ordering::AcqRel);
         self.waiters.wake_all();
+        let wakers = core::mem::take(&mut *self.wakers.lock());
+        for w in wakers.iter() {
+            crate::nt::wait::set_signal(w, 1);
+        }
+    }
+
+    /// Sets `event` at the next change (an NT waiter's).
+    pub fn wake_at_change(&self, event: ObjectRef) -> Result<(), u16> {
+        self.wakers.lock().try_push(event).map_err(|_| ENOMEM)
+    }
+
+    /// Withdraws `event` (its waiter woke for another reason).
+    pub fn forget_waker(&self, event: &ObjectRef) {
+        self.wakers.lock().retain(|w| !KArc::ptr_eq(w, event));
     }
 
     pub fn generation(&self) -> u64 {

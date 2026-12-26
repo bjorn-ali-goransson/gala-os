@@ -1583,7 +1583,13 @@ RADV's); `lx_drm` runs `user/lx/drm_test` (C, musl, raw ioctls; built
 by `user/lx/build.sh` like the other musl tests), whose expected.txt is
 written from amdgpu's semantics, not recorded (lx_expect.rs
 NOT_RECORDED: no Linux machine without the card has the device);
-`gala_gpu` is `gala gpu`. The real backend's host tests
+`gala_gpu` is `gala gpu`. Windows programs reach the same device
+through `\Device\Gpu0` (ARCHITECTURE "The NT side"): `gpu_test`
+(user/gpu_test, Rust on ntrt) is drm_test's coverage through
+DeviceIoControl, a refused Low-integrity open and a second process
+included, its expected answers drm_test's (amdgpu's errno through the
+status table), and `gpu_statedump` (`args=hang`) the state dump's lines
+for its handles. The real backend's host tests
 (`gpu::amd::firmware`) read the pinned gfx1201 firmware: `cargo xtask
 test` fetches it into `target/prebuilt/amdgpu-firmware/` (pins::prebuilt
 AMDGPU_FIRMWARE, from git.kernel.org) and passes it as
@@ -1591,12 +1597,16 @@ AMDGPU_FIRMWARE, from git.kernel.org) and passes it as
 variable checks the synthetic headers only and prints `firmware: ...
 GALA_AMDGPU_FIRMWARE unset`. When one of these fails:
 
-- `gpu: pid N NAME -> errno E` lines say which ioctl was refused (the
-  first eight of an open); the ledger's `drm ioctl` / `amdgpu INFO`
-  rows name what gala does not implement. RADV probing INFO 0x22
+- `gpu: pid N NAME (0xNR) -> errno E` lines say which ioctl was
+  refused (the first eight of an open; a Windows caller saw that
+  errno's NTSTATUS); the ledger's `drm ioctl` / `amdgpu INFO` (Windows:
+  `GalaGpu ioctl`) rows name what gala does not implement. An open that
+  fails with EACCES or ACCESS_DENIED has a `gpu: open refused` warning
+  saying why (the token's integrity, the DACL). RADV probing INFO 0x22
   (MAX_IBS) is one such row and not a failure (the shim refuses it too).
 - A wait that never returns: the state dump's `lx: pid P fd N:` line of
-  each sync object or sync file says whether it has signalled; every
+  each sync object or sync file (Windows: `statedump: gpu: pid P handle
+  H:`) says whether it has signalled; every
   submission's fence signals at once on the sim, so a pending one is a
   wait for a sync object no submission signals.
 
