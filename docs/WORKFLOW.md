@@ -7738,11 +7738,12 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   `kernel-irqchip=split` puts it in QEMU, where its messages can reach
   QEMU's IOMMU; xtask sets split, with `intremap=on`, for these
   scenarios. TCG has no kernel irqchip and takes the option as it is.
-  Measured under TCG only (the machine these were measured on has no
-  /dev/kvm): whether KVM with split gives the I/O APIC's entry and
-  remaps is for CI's first run to show; where it does not, the kernel
-  says `interrupt remapping off (the IVRS names no I/O APIC (special
-  entry))` and the scenarios that expect remapping on fail on that line.
+  Measured both ways: under TCG here and under KVM on CI's runners, with
+  split the IVRS names the I/O APIC and remapped MSI-X is delivered
+  (`amd_iommu_intremap`, `amd_iommu_serial` pass on both). Without
+  split, KVM's IVRS has no I/O APIC entry, and the kernel says
+  `interrupt remapping off (the IVRS names no I/O APIC (special
+  entry))`.
 - The fault records do not follow the specification's flags: QEMU's DMA
   faults have bit 3 set, which is the I (interrupt) flag, so the kernel
   takes an IO_PAGE_FAULT for a refused interrupt only with the I flag
