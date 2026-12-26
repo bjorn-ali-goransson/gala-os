@@ -354,8 +354,16 @@ pub fn set_nmi_handler(handler: NmiHandler) {
     NMI_HANDLER.store(handler as usize, core::sync::atomic::Ordering::Release);
 }
 
+static NMIS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The pseudo-NMIs taken so far.
+pub fn nmis() -> u64 {
+    NMIS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The pseudo-NMI (`gic::NMI_SGI`), taken with PSTATE.I set.
 pub(super) fn nmi(frame: &TrapFrame) {
+    NMIS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let at = NMI_HANDLER.load(core::sync::atomic::Ordering::Acquire);
     if at != 0 {
         // SAFETY: only `set_nmi_handler` stores here, an `NmiHandler`'s

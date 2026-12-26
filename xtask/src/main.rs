@@ -8041,6 +8041,7 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("amd_iommu_net", "net: echo listening on port 7", NetClient::Echo),
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
     ("amd_iommu_usb", "net: echo listening on port 7", NetClient::Echo),
+    ("amd_iommu_intremap", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
     ("afd_slow_serve", "winsock_test: listening on port 7", NetClient::Echo),
@@ -9387,7 +9388,7 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     cmd.args(["-machine", machine, "-cpu", "max", "-m", &format!("{memory}M"), "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
     if IOMMU_SCENARIOS.contains(&iso_scenario(iso)) {
-        add_iommu(&mut cmd);
+        add_iommu(&mut cmd, iso_scenario(iso));
     }
     // A USB keyboard and mouse on QEMU's xHCI controller.
     if USB_INPUT_SCENARIOS.contains(&iso_scenario(iso)) {
@@ -20938,7 +20939,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "event log running, on its interrupt); ",
             "statedump: iommu: domain 2: 01:00.0 (pcitest; requests as 01:00.0): ",
             "statedump: iommu: ",
-            " fault(s), 0 overflow(s)",
+            " fault(s) (0 of them interrupts refused), 0 overflow(s)",
             "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed",
             "pcitest: iommu_fault: ok",
             "boot: stopping after boot phase pci (stop_after)",
@@ -20956,6 +20957,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: translation on (1 unit(s))",
             " 1af4:1041 (virtio-net): domain ",
             ": translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
             "net: link up, 10.0.2.15/24",
             "net_echo: echoed 65536 bytes",
             "xtask: net client: echo ok",
@@ -21007,6 +21009,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: translation on (1 unit(s))",
             " 8086:2922 (ahci): domain ",
             ": translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
             "disk: AHCI at ",
             "disk_test: ok",
             "exited with status 0x00000000",
@@ -21022,6 +21025,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: translation on (1 unit(s))",
             " 1b36:0010 (nvme): domain ",
             ": translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
             "disk: NVMe at ",
             "disk_test: ok",
             "exited with status 0x00000000",
@@ -21038,6 +21042,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: translation on (1 unit(s))",
             " 1b36:000d (xhci): domain ",
             ": translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
             "usb: CDC-ECM on port",
             "net: link up, 10.0.2.15/24",
             "net_echo: echoed 65536 bytes",
@@ -21072,6 +21077,123 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: 02:05.0 (pcitest): back to passthrough, domain 2 freed",
             "pcitest: iommu_shared: ok",
             "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Interrupt remapping with devices that use it and devices that
+        // do not: the virtio-rng's MSI-X entry routed through an IRTE of
+        // its domain's table (`pcitest=msix`: each answer's interrupt
+        // counted, one held while masked), then net_echo over virtio-net
+        // with xHCI's keyboard and mouse beside it (USB_INPUT_SCENARIOS),
+        // every one of them translated with its interrupts remapped (gala's
+        // drivers poll: their tables hold no entry, and nothing faults).
+        name: "amd_iommu_intremap",
+        cmdline: "qemu_exit pcitest=msix net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping on: each translated device's MSIs through its domain's table (64 entries; IV set, IntCtl remapped, no pass bit), every other device's unmapped (IV clear)",
+            "iommu: 01:00.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
+            "iommu: 01:00.0 (pcitest): interrupt remapped: IRTE 0 of domain 2's table (at 0x",
+            "; the device sends address 0xfee00000 data 0x0",
+            ": remapped, the data an IRTE's index)",
+            "pcitest: msix: entry 0 remapped by the IOMMU: IRTE 0 -> vector ",
+            "pcitest: msix: 8 requests answered, 8 interrupts on vector ",
+            "pcitest: msix: a request answered while masked: pending, no interrupt; delivered when unmasked (9 in all, 0 stray)",
+            "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed (0 page(s) still mapped), its interrupt table with it (1 entry(ies) still routed)",
+            "pcitest: msix: ok",
+            " 1b36:000d (xhci): domain ",
+            " 1af4:1041 (virtio-net): domain ",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // The interrupt remapping fault (`pcitest=intremap_fault`): the
+        // virtio-rng's MSI-X entry, routed through an IRTE and
+        // interrupting, rewritten to messages the kernel did not give it
+        // (another vector's own message; an entry of its table nothing
+        // was routed to; an NMI): each refused by the IOMMU, neither
+        // vector raised and no NMI taken (an event logged for one must
+        // carry the interrupt flag; QEMU logs none and says so on its
+        // standard error); the routed message written back interrupts
+        // again.
+        name: "amd_iommu_intremap_fault",
+        cmdline: "qemu_exit pcitest=intremap_fault stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping on: ",
+            "; its interrupts remapped through the table at 0x",
+            "pcitest: intremap_fault: the device's interrupt through IRTE 0 of domain 2 arrived on vector ",
+            "msix: 01:00.0: entry 0 rewritten: address 0xfee00000, data 0x",
+            "pcitest: intremap_fault: the vector's own message of another vector (address 0xfee00000, data 0x",
+            ") refused: neither vector ",
+            "pcitest: intremap_fault: an entry of its table no interrupt was routed to (address 0xfee00000, data 0x3f) refused: neither vector ",
+            "pcitest: intremap_fault: an NMI (address 0xfee00000, data 0x400) refused: neither vector ",
+            "pcitest: intremap_fault: the routed message written back: the interrupt arrived on vector ",
+            // QEMU 11.1.3 logs no event for a refused interrupt (WORKFLOW
+            // pitfall): its own line, once per refusal, is the witness.
+            "0 of the 3 refusals logged as events (QEMU's amd-iommu logs none)",
+            "statedump: iommu: domain 2: 01:00.0 (pcitest; requests as 01:00.0): ",
+            "; interrupt table at 0x",
+            ": 1 of 64 entries in use (1 remapped in all), 0: 01:00.0 -> vector ",
+            " fault(s) (0 of them interrupts refused), 0 overflow(s)",
+            "pcitest: intremap_fault: ok",
+            "qemu-system-x86_64: failed to remap interrupt from devid 0x100",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // `iommu=nointremap`: the devices translated, their interrupts
+        // not remapped (IV clear): the virtio-rng's MSI-X carries its
+        // vector's own message and interrupts as without an IOMMU.
+        name: "amd_iommu_nointremap",
+        cmdline: "qemu_exit iommu=nointremap pcitest=msix stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping off (iommu=nointremap): every device's MSIs pass as they are (IV clear)",
+            "iommu: 01:00.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "; its interrupts not remapped (iommu=nointremap)",
+            "pcitest: msix: entry 0 not remapped (the device in domain 2, its interrupts not remapped): it sends the vector's own message",
+            "pcitest: msix: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // QEMU's amd-iommu with intremap=off (IOMMU_WITHOUT_INTREMAP):
+        // its IVRS names no I/O APIC and it remaps no interrupt (an
+        // IRTE's index sent as data is taken for a vector), so the kernel
+        // leaves remapping off; the virtio-rng's MSI-X with its vector's
+        // own message interrupts.
+        name: "amd_iommu_intremap_absent",
+        cmdline: "qemu_exit pcitest=msix stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping off (the IVRS names no I/O APIC (special entry)): every device's MSIs pass as they are (IV clear)",
+            "; its interrupts not remapped (the IVRS names no I/O APIC (special entry))",
+            "pcitest: msix: entry 0 not remapped (the device in domain 2",
+            "pcitest: msix: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // serial_test with the IOMMU remapping interrupts: the UART's
+        // IRQ 3 comes through the I/O APIC, whose messages reach the
+        // IOMMU with the id of the IVRS's special entry (00:14.0), left
+        // unmapped (IV clear) as the kernel's own.
+        name: "amd_iommu_serial",
+        cmdline: "qemu_exit run=serial_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping on: ",
+            "; unmapped too: I/O APIC ",
+            "ioapic: ISA IRQ 3 -> GSI 3",
+            "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: info overlapped: ok",
+            "serial_test: ok",
+            "exited with status 0x00000000",
+            "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
         ],
     },
     Scenario {
@@ -21233,6 +21355,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("amd_iommu_disk", "disk_test"),
     ("amd_iommu_ahci", "disk_test"),
     ("amd_iommu_nvme", "disk_test"),
+    ("amd_iommu_serial", "serial_test"),
     ("gala_cli", "gala_cli_test"),
     ("gala_mcp", "mcp_test"),
     ("net_reset", "go_http"),
@@ -22544,6 +22667,11 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_tablet", "needs a screen and xHCI with QEMU's usb-tablet, moved through QMP"),
     ("usb_net", "needs xHCI and a USB network adapter"),
     ("amd_iommu_usb", "needs xHCI and a USB network adapter, and QEMU's AMD-Vi IOMMU"),
+    (
+        "amd_iommu_serial",
+        "a serial port (QEMU's second 16550 and xtask's peer on it) and QEMU's AMD-Vi IOMMU; gala-um has neither",
+    ),
+    ("amd_iommu_intremap", "needs QEMU's AMD-Vi IOMMU, its virtio-rng's MSI-X and xHCI"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
@@ -30218,7 +30346,7 @@ const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input", "usb_tablet"];
 /// Scenarios whose keyboard and mouse are QEMU's usb-kbd and usb-mouse on
 /// an xHCI controller (ROADMAP HW step 2): on the root hub's ports, no hub
 /// between (the kernel drives none).
-const USB_INPUT_SCENARIOS: &[&str] = &["usb_input"];
+const USB_INPUT_SCENARIOS: &[&str] = &["usb_input", "amd_iommu_intremap"];
 
 /// Scenarios whose pointer is QEMU's usb-tablet (an absolute pointer, a
 /// HID report descriptor with absolute X and Y) on an xHCI controller.
@@ -30318,7 +30446,7 @@ fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
 /// Scenarios whose machine has a second serial port (COM2: QEMU's
 /// second `-serial`, a 16550 at I/O 0x2f8, IRQ 3) on xtask's serial peer
 /// (`SerialPeer`).
-const SERIAL_SCENARIOS: &[&str] = &["serial_test", "lx_serial"];
+const SERIAL_SCENARIOS: &[&str] = &["serial_test", "lx_serial", "amd_iommu_serial"];
 
 /// Scenarios whose machine has a USB serial adapter, QEMU's usb-serial
 /// (an FTDI FT232: `USB_SERIAL_DEVICE`) on its own xHCI controller,
@@ -30798,6 +30926,10 @@ const PCI_SCENARIOS: &[&str] = &[
     "arm_wc_map",
     "amd_iommu",
     "amd_iommu_fault",
+    "amd_iommu_intremap",
+    "amd_iommu_intremap_fault",
+    "amd_iommu_nointremap",
+    "amd_iommu_intremap_absent",
 ];
 
 /// Scenarios whose machine has QEMU's AMD-Vi IOMMU (`add_iommu`;
@@ -30812,7 +30944,16 @@ const IOMMU_SCENARIOS: &[&str] = &[
     "amd_iommu_nvme",
     "amd_iommu_usb",
     "amd_iommu_alias",
+    "amd_iommu_intremap",
+    "amd_iommu_intremap_fault",
+    "amd_iommu_nointremap",
+    "amd_iommu_serial",
+    "amd_iommu_intremap_absent",
 ];
+
+/// IOMMU scenarios whose QEMU does not remap interrupts
+/// (`intremap=off`).
+const IOMMU_WITHOUT_INTREMAP: &[&str] = &["amd_iommu_intremap_absent"];
 
 /// IOMMU scenarios with devices behind PCI bridges (`add_bridged_rngs`).
 const IOMMU_BRIDGE_SCENARIOS: &[&str] = &["amd_iommu_alias"];
@@ -30852,10 +30993,20 @@ const IOMMU_VIRTIO_DEVICES: &[&str] = &[
 /// QEMU's AMD-Vi IOMMU (`amd-iommu` on q35: its own PCI function at
 /// 00:02.0 and an IVRS the firmware passes on), before the devices it
 /// translates for, and those devices' DMA through it.
-fn add_iommu(cmd: &mut Command) {
+fn add_iommu(cmd: &mut Command, scenario: &str) {
     // dma-remap=on: without it (QEMU's default) a device's DMA is not
     // walked through its domain's tables at all (WORKFLOW pitfall).
-    cmd.args(["-device", "amd-iommu,dma-remap=on"]);
+    // intremap=on: its interrupt remapping, which gala's MSIs for a
+    // translated device need (their data is an IRTE's index); its
+    // default, auto, is on under TCG but is not to be counted on.
+    // kernel-irqchip=split: under KVM, the I/O APIC in QEMU, where its
+    // messages can reach the IOMMU (TCG has no kernel irqchip and takes
+    // the option as it is; not measured under KVM: WORKFLOW).
+    // A scenario of IOMMU_WITHOUT_INTREMAP has it off: an IVRS that
+    // names no I/O APIC (WORKFLOW).
+    let intremap = if IOMMU_WITHOUT_INTREMAP.contains(&scenario) { "off" } else { "on" };
+    cmd.arg("-device").arg(format!("amd-iommu,dma-remap=on,intremap={intremap}"));
+    cmd.args(["-machine", "kernel-irqchip=split"]);
     for device in IOMMU_VIRTIO_DEVICES {
         cmd.arg("-global").arg(format!("{device}.iommu_platform=on"));
         // QEMU refuses iommu_platform on a legacy or transitional device

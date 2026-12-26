@@ -32,6 +32,18 @@
 //!   carry the same alias: the second is given the first's domain; each
 //!   answers a request through it; the first let go (its queue unmapped),
 //!   the second still answers.
+//! - `intremap_fault`: a virtio-rng in an IOMMU domain with its
+//!   interrupts remapped: its MSI-X entry routed through an IRTE of its
+//!   domain's table interrupts; then the entry rewritten to messages the
+//!   kernel did not give it, the vector's own message of another vector
+//!   lent here (data: the vector, an index past the table's end), an
+//!   index inside the table no entry was routed to (RemapEn clear) and an
+//!   NMI (no pass bit is set): each answer's interrupt is refused, neither
+//!   vector is raised and no NMI taken; an
+//!   IO_PAGE_FAULT the event log holds for it must carry the interrupt
+//!   flag (`iommu: fault: ...`; QEMU's amd-iommu logs none, and says so
+//!   on its standard error); the routed message written back, the
+//!   interrupt arrives again.
 
 use crate::arch::mmio::Mmio;
 use crate::arch::msix::Msix;
@@ -52,8 +64,9 @@ pub fn run(spec: &str) {
             "msix" => report(check, msix()),
             "iommu_fault" => report(check, iommu_fault()),
             "iommu_shared" => report(check, iommu_shared()),
+            "intremap_fault" => report(check, intremap_fault()),
             other => crate::warn!(
-                "pcitest: unknown check {other:?} (bar64, wc, msix, iommu_fault, iommu_shared)"
+                "pcitest: unknown check {other:?} (bar64, wc, msix, iommu_fault, iommu_shared, intremap_fault)"
             ),
         }
     }
@@ -495,6 +508,194 @@ fn iommu_fault_on(f: Function) -> Result<(), Failed> {
     Ok(())
 }
 
+/// The interrupt remapping fault check (`intremap_fault` in the module's
+/// list).
+fn intremap_fault() -> Result<(), Failed> {
+    const CHECK: &str = "intremap_fault";
+    let Some(f) = find(&VIRTIO_RNG) else {
+        fail!(CHECK, "no virtio-rng (1af4:1005, 1af4:1044) on the bus")
+    };
+    pci::claim(f.address, "pcitest");
+    let mut dev = match ModernDevice::new(&f, 0) {
+        Ok(d) => d,
+        Err(e) => fail!(CHECK, "virtio-rng: {e:?}"),
+    };
+    let Some(domain) = dev.dma_domain() else {
+        fail!(CHECK, "virtio-rng at {}: in no IOMMU domain (passthrough)", f.address)
+    };
+    if let Err(e) = dev.setup_queue(0, 4, 64, true) {
+        fail!(CHECK, "virtio-rng's queue: {e:?}");
+    }
+    let mut msix = match Msix::new(&f) {
+        Ok(m) => m,
+        Err(e) => fail!(CHECK, "MSI-X: {e:?}"),
+    };
+    // A vector of another's that the device is to try to raise.
+    let victim = match crate::arch::msi::allocate(None) {
+        Ok(m) => m,
+        Err(e) => fail!(CHECK, "no second vector lent: {e:?}"),
+    };
+    let result = forged_interrupts(&mut dev, &mut msix, domain.id(), victim);
+    // The device stops (reset) before its MSI-X and the vector go.
+    drop(dev);
+    drop(msix);
+    crate::arch::msi::release(victim.vector);
+    result
+}
+
+fn forged_interrupts(
+    dev: &mut ModernDevice,
+    msix: &mut Msix,
+    domain: u16,
+    victim: crate::arch::msi::Message,
+) -> Result<(), Failed> {
+    const CHECK: &str = "intremap_fault";
+    let routed = match msix.route(0, None) {
+        Ok(r) => r,
+        Err(e) => fail!(CHECK, "MSI-X entry 0: {e:?}"),
+    };
+    let Some(remap) = routed.remapped else {
+        fail!(
+            CHECK,
+            "MSI-X entry 0 not remapped (vector {:#x}, its own message): the device's interrupts are not remapped (iommu=nointremap?)",
+            routed.message.vector
+        )
+    };
+    if let Err(e) = dev.route_queue(0, 0) {
+        fail!(CHECK, "virtio-rng's queue 0 on entry 0: {e:?}");
+    }
+    dev.start();
+    let own = routed.message.vector;
+    // A request answered (polled) within 2 s.
+    let answered = |dev: &mut ModernDevice| {
+        if let Some(q) = dev.queue(0) {
+            q.post(0, 64);
+        }
+        dev.notify(0);
+        let until = time::monotonic_ns() + 2_000_000_000;
+        loop {
+            if dev.queue(0).and_then(|q| q.pop_used()).is_some() {
+                return true;
+            }
+            if time::monotonic_ns() > until {
+                return false;
+            }
+            sched::sleep_ms(1);
+        }
+    };
+    let taken = |vector: u8| crate::arch::msi::taken(vector);
+    // Through its IRTE: the answer's interrupt arrives on its vector.
+    if !answered(dev) {
+        fail!(CHECK, "the routed request: the device answered nothing in 2 s");
+    }
+    let until = time::monotonic_ns() + 2_000_000_000;
+    while taken(own) < 1 && time::monotonic_ns() < until {
+        sched::sleep_ms(1);
+    }
+    if taken(own) != 1 {
+        fail!(CHECK, "the routed request: {} interrupts on vector {own:#x} (want 1)", taken(own));
+    }
+    crate::info!(
+        "pcitest: intremap_fault: the device's interrupt through IRTE {} of domain {domain} arrived on vector {own:#x}",
+        remap.index
+    );
+    // Messages the kernel did not give it: the victim's own (as if there
+    // were no IOMMU: its data the vector, an IRTE index past the table's
+    // end), and the last entry of the table (RemapEn clear: the routed
+    // entries are the first).
+    let last = (crate::iommu::format::IRT_ENTRIES - 1) as u16;
+    let Some((last_address, last_data)) = crate::iommu::format::remapped_message(last) else {
+        fail!(CHECK, "no message for IRTE {last}")
+    };
+    let forged = [
+        ("the vector's own message of another vector", victim.address, victim.data),
+        ("an entry of its table no interrupt was routed to", last_address, last_data),
+        // Delivery mode 100b in data bits 10:8: an NMI, which its
+        // entry's NMIPass (clear) target aborts (Table 10).
+        ("an NMI", crate::iommu::format::MSI_ADDRESS_BASE, 0x400),
+    ];
+    let nmis_before = crate::arch::interrupts::nmis();
+    let mut logged = 0;
+    for (what, address, data) in forged {
+        let (faults_before, _) = crate::iommu::faults();
+        let refused_before = crate::iommu::interrupt_faults();
+        msix.write_message(0, address, data);
+        if !answered(dev) {
+            fail!(CHECK, "{what}: the device answered nothing in 2 s");
+        }
+        // The device sends its message after the answer it is about
+        // (PCI's ordering), and the IOMMU logs a refusal as it handles
+        // it: a fault is in the log by the time the message would have
+        // been taken. The `iommu` thread reads it on the unit's
+        // interrupt; this check reads the log as well.
+        sched::sleep_ms(20);
+        crate::iommu::poll();
+        let nmis = crate::arch::interrupts::nmis() - nmis_before;
+        if taken(victim.vector) != 0 || taken(own) != 1 || nmis != 0 {
+            fail!(
+                CHECK,
+                "{what} (address {address:#x}, data {data:#x}): {} interrupt(s) on vector {:#x}, {} on vector {own:#x}, {nmis} NMI(s) (want 0, 1 and 0): the IOMMU let it through",
+                taken(victim.vector),
+                victim.vector,
+                taken(own)
+            );
+        }
+        let (faults, last) = crate::iommu::faults();
+        let refused = crate::iommu::interrupt_faults() - refused_before;
+        match last.filter(|_| faults > faults_before) {
+            Some(fault) if refused > 0 => {
+                logged += 1;
+                crate::info!(
+                    "pcitest: intremap_fault: {what} (address {address:#x}, data {data:#x}) refused: neither vector {:#x} nor {own:#x} raised, no NMI; an IO_PAGE_FAULT from {} in domain {} at {:#x}, flags {}",
+                    victim.vector,
+                    crate::iommu::format::Bdf(fault.device),
+                    fault.domain,
+                    fault.address,
+                    fault.flags
+                );
+            }
+            Some(fault) => fail!(
+                CHECK,
+                "{what}: a fault without the interrupt flag: {} in domain {} at {:#x}, flags {}",
+                crate::iommu::format::Bdf(fault.device),
+                fault.domain,
+                fault.address,
+                fault.flags
+            ),
+            // QEMU's amd-iommu refuses such an interrupt without an
+            // event-log entry (WORKFLOW pitfall): its own standard error
+            // names the refusal instead.
+            None => crate::info!(
+                "pcitest: intremap_fault: {what} (address {address:#x}, data {data:#x}) refused: neither vector {:#x} nor {own:#x} raised, no NMI; no event logged",
+                victim.vector
+            ),
+        }
+    }
+    // The routed message back: the interrupt arrives again.
+    msix.write_message(0, remap.address, remap.data);
+    if !answered(dev) {
+        fail!(CHECK, "the routed message again: the device answered nothing in 2 s");
+    }
+    let until = time::monotonic_ns() + 2_000_000_000;
+    while taken(own) < 2 && time::monotonic_ns() < until {
+        sched::sleep_ms(1);
+    }
+    if taken(own) != 2 {
+        fail!(
+            CHECK,
+            "the routed message again: {} interrupts on vector {own:#x} (want 2)",
+            taken(own)
+        );
+    }
+    crate::info!(
+        "pcitest: intremap_fault: the routed message written back: the interrupt arrived on vector {own:#x} again; {logged} of the {} refusals logged as events{}",
+        forged.len(),
+        if logged == 0 { " (QEMU's amd-iommu logs none)" } else { "" }
+    );
+    crate::iommu::dump();
+    Ok(())
+}
+
 /// Requests whose answers raise MSI-X interrupts, counted; one answered
 /// while masked.
 fn interrupts(dev: &mut ModernDevice, msix: &mut Msix) -> Result<(), Failed> {
@@ -508,6 +709,19 @@ fn interrupts(dev: &mut ModernDevice, msix: &mut Msix) -> Result<(), Failed> {
         fail!(CHECK, "virtio-rng's queue 0 on entry 0: {e:?}");
     }
     dev.start();
+    match (routed.remapped, dev.dma_domain()) {
+        (Some(r), _) => crate::info!(
+            "pcitest: msix: entry 0 remapped by the IOMMU: IRTE {} -> vector {:#x} (the device sends data {:#x})",
+            r.index,
+            r.vector,
+            r.data
+        ),
+        (None, Some(d)) => crate::info!(
+            "pcitest: msix: entry 0 not remapped (the device in domain {}, its interrupts not remapped): it sends the vector's own message",
+            d.id()
+        ),
+        (None, None) => {}
+    }
     let request = |dev: &mut ModernDevice| {
         if let Some(q) = dev.queue(0) {
             q.post(0, 64);

@@ -16,6 +16,12 @@
 //! The plain MSI capability too (`Msi`: one message, for a function that
 //! has no MSI-X, such as an AMD-Vi IOMMU's own): address, data and mask
 //! at the offsets its control word implies (`msi_layout`).
+//!
+//! A function whose interrupts an IOMMU remaps (a translated device,
+//! `iommu::remap_interrupt`) is programmed with the message of an entry
+//! of its domain's interrupt remapping table instead of the vector's own
+//! (data: the entry's index), and the entry is given back when the
+//! message is no longer routed (`iommu::release_interrupt`).
 
 use super::mmio::Mmio;
 use super::msi::{self, Message, MsiError};
@@ -47,13 +53,36 @@ pub enum MsixError {
     TooMany,
     /// The architecture lent no vector.
     Vector(MsiError),
+    /// The function's interrupts are remapped and no entry of its
+    /// interrupt remapping table could be given.
+    Remap(crate::iommu::RemapError),
 }
 
-/// A routed entry: its index and the vector it raises.
+/// A routed entry: its index and the vector it raises, and the IRTE it
+/// raises it through when the function's interrupts are remapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Routed {
     pub entry: u16,
     pub message: Message,
+    pub remapped: Option<crate::iommu::Remapped>,
+}
+
+/// A vector's message for `function`: through its IOMMU's interrupt
+/// remapping table when its interrupts are remapped (the address and
+/// data the device is programmed with), else the vector's own; the
+/// vector is given back if no entry could be had.
+fn message_for(
+    function: &Function,
+    message: Message,
+) -> Result<(u64, u32, Option<crate::iommu::Remapped>), MsixError> {
+    match crate::iommu::remap_interrupt(function, message.vector, message.destination) {
+        Ok(Some(r)) => Ok((r.address, r.data, Some(r))),
+        Ok(None) => Ok((message.address, message.data, None)),
+        Err(e) => {
+            msi::release(message.vector);
+            Err(MsixError::Remap(e))
+        }
+    }
 }
 
 /// A function's MSI-X, enabled.
@@ -131,24 +160,46 @@ impl Msix {
         }
         let slot = self.routed.iter().position(Option::is_none).ok_or(MsixError::TooMany)?;
         let message = msi::allocate(callback).map_err(MsixError::Vector)?;
+        let (address, data, remapped) = message_for(&self.function, message)?;
         let control = entry_offset(entry, 3);
         let masked = self.table.read32(control) | VECTOR_MASKED;
         self.table.write32(control, masked);
-        self.table.write32(entry_offset(entry, 0), message.address as u32);
-        self.table.write32(entry_offset(entry, 1), (message.address >> 32) as u32);
-        self.table.write32(entry_offset(entry, 2), message.data);
+        self.write_entry(entry, address, data);
         self.table.write32(control, masked & !VECTOR_MASKED);
-        let routed = Routed { entry, message };
+        let routed = Routed { entry, message, remapped };
         self.routed[slot] = Some(routed);
         crate::info!(
-            "msix: {}: entry {entry} -> vector {:#x} on APIC id {} (address {:#x}, data {:#x})",
+            "msix: {}: entry {entry} -> vector {:#x} on APIC id {} (address {address:#x}, data {data:#x}{})",
             self.function.address,
             message.vector,
             message.destination,
-            message.address,
-            message.data
+            match remapped {
+                Some(_) => ": remapped, the data an IRTE's index",
+                None => "",
+            }
         );
         Ok(routed)
+    }
+
+    fn write_entry(&mut self, entry: u16, address: u64, data: u32) {
+        self.table.write32(entry_offset(entry, 0), address as u32);
+        self.table.write32(entry_offset(entry, 1), (address >> 32) as u32);
+        self.table.write32(entry_offset(entry, 2), data);
+    }
+
+    /// Rewrites table entry `entry`'s message as `address` and `data`,
+    /// whatever was routed: a fault test's device made to send a message
+    /// the kernel did not give it (`pcitest=intremap_fault`). The entry's
+    /// mask is left as it is; route it again (or drop the `Msix`) to put
+    /// it right.
+    pub fn write_message(&mut self, entry: u16, address: u64, data: u32) {
+        if entry < self.cap.table_size {
+            self.write_entry(entry, address, data);
+            crate::info!(
+                "msix: {}: entry {entry} rewritten: address {address:#x}, data {data:#x} (a message not routed)",
+                self.function.address
+            );
+        }
     }
 
     /// Masks (`masked`) or unmasks a routed entry: a masked entry's
@@ -193,6 +244,9 @@ impl Drop for Msix {
         let control = (self.function.config_u32(self.cap.offset) >> 16) as u16;
         self.function.write_config_u16(control_at, control & !CONTROL_ENABLE);
         for r in self.routed.iter().flatten() {
+            if let Some(remapped) = r.remapped {
+                crate::iommu::release_interrupt(remapped);
+            }
             msi::release(r.message.vector);
         }
         crate::info!("msix: {}: MSI-X disabled, its vectors given back", self.function.address);
@@ -237,6 +291,9 @@ pub struct Msi {
     function: Function,
     offset: u8,
     pub message: Message,
+    /// The IRTE it raises its vector through, when the function's
+    /// interrupts are remapped.
+    pub remapped: Option<crate::iommu::Remapped>,
 }
 
 impl Msi {
@@ -245,6 +302,7 @@ impl Msi {
     pub fn new(function: &Function, callback: Option<fn()>) -> Result<Self, MsixError> {
         let offset = function.find_capability(CAP_MSI).ok_or(MsixError::NoCapability)?;
         let message = msi::allocate(callback).map_err(MsixError::Vector)?;
+        let (address, data, remapped) = message_for(function, message)?;
         let control = (function.config_u32(offset) >> 16) as u16;
         let layout = msi_layout(control);
         let at = |o: u8| u16::from(offset) + u16::from(o);
@@ -254,11 +312,13 @@ impl Msi {
             function.write_config_u16(at(o), v as u16);
             function.write_config_u16(at(o) + 2, (v >> 16) as u16);
         };
-        write32(4, message.address as u32);
+        write32(4, address as u32);
         if let Some(high) = layout.address_high {
-            write32(high, (message.address >> 32) as u32);
+            write32(high, (address >> 32) as u32);
         }
-        function.write_config_u16(at(layout.data), message.data as u16);
+        // The data register is 16 bits: a vector, or an IRTE index below
+        // 64 (`iommu::format::IRT_ENTRIES`).
+        function.write_config_u16(at(layout.data), data as u16);
         if let Some(mask) = layout.mask {
             write32(mask, 0);
         }
@@ -266,16 +326,15 @@ impl Msi {
         function.enable_memory_and_dma();
         function.write_config_u16(at(2), off | MSI_ENABLE);
         crate::info!(
-            "msi: {} {:04x}:{:04x}: MSI (capability at {offset:#x}, control {control:#06x}) -> vector {:#x} on APIC id {} (address {:#x}, data {:#x})",
+            "msi: {} {:04x}:{:04x}: MSI (capability at {offset:#x}, control {control:#06x}) -> vector {:#x} on APIC id {} (address {address:#x}, data {data:#x}{})",
             function.address,
             function.vendor,
             function.device,
             message.vector,
             message.destination,
-            message.address,
-            message.data
+            if remapped.is_some() { ": remapped, the data an IRTE's index" } else { "" }
         );
-        Ok(Self { function: *function, offset, message })
+        Ok(Self { function: *function, offset, message, remapped })
     }
 
     /// The capability's offset in configuration space.
@@ -299,6 +358,9 @@ impl Drop for Msi {
         let at = u16::from(self.offset) + 2;
         let control = (self.function.config_u32(self.offset) >> 16) as u16;
         self.function.write_config_u16(at, control & !MSI_ENABLE);
+        if let Some(remapped) = self.remapped {
+            crate::iommu::release_interrupt(remapped);
+        }
         msi::release(self.message.vector);
         crate::info!(
             "msi: {}: MSI disabled, vector {:#x} given back",

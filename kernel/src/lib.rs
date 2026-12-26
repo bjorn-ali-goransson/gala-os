@@ -245,9 +245,14 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     arch::pci::log_inventory();
     // The AMD-Vi IOMMUs the IVRS lists, enabled with every device in
     // passthrough before a driver takes one (`iommu=off`: found, not
-    // enabled; `iommu=pt`: no device given a domain).
+    // enabled; `iommu=pt`: no device given a domain; `iommu=nointremap`:
+    // translated devices' interrupts not remapped).
     #[cfg(target_arch = "x86_64")]
-    iommu::init(info.ivrs, iommu::Mode::parse(cmdline.value("iommu")));
+    iommu::init(
+        info.ivrs,
+        iommu::Mode::parse(cmdline.value("iommu")),
+        iommu::intremap_wanted(cmdline.value("iommu")),
+    );
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if let Some(spec) = cmdline.value("pcitest") {
         pcitest::run(spec);
