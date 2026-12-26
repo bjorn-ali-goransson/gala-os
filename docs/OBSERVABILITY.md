@@ -495,7 +495,7 @@ Lines that tools and agents rely on:
   (extended configuration space not reachable)` through the ports).
   On x86-64 the IOMMUs (ARCHITECTURE "DMA remapping (AMD-Vi)"):
   `iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x11, flags ...): PCI
-  function 00:02.0 of segment 0, ..., 12 device entries (read)` per
+  function 00:02.0 of segment 0, ..., <n> device entries (read)` per
   block (`(another block of the unit's is read)` for the lower types of
   the same unit), a line per device entry of the blocks read, `iommu:
   0xfed80000 serves 00:1f.2 (select; DTE setting 0x00)`, `... serves

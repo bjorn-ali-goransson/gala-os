@@ -7692,13 +7692,15 @@ What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
   never finishes, NVMe reports a fatal status, xHCI's commands go
   unanswered); `iommu_platform` is a virtio property only.
 - Its IVRS: a type 0x10 and a type 0x11 block for the one unit (the
-  same 12 entries for q35's devices), a select entry per function on
+  same entries in both), a select entry per function on
   the root bus, a range per root port's bus, and an alias range per
   bus behind a PCI bridge: behind a pcie-pci-bridge the secondary bus's
   device 0 (02:00.0 for bus 2), behind a conventional pci-bridge the
   bridge's own id. Its DMA uses that alias: with only the alias's entry
   translated, devices behind either bridge fault through it. A special
-  entry names the I/O APIC (00:14.0). No IVMD blocks, so IVMD handling
+  entry names the I/O APIC (00:14.0) under TCG only: with KVM (CI's
+  runners) QEMU's IVRS has no I/O APIC entry, 11 entries where TCG has
+  12, so a scenario never expects the count or that entry. No IVMD blocks, so IVMD handling
   is host-tested only. Its IVinfo states no virtual address size.
 - Its unit is PCI function 00:02.0 with two MSI capabilities listed
   (0x60, the first in the list and the one that works, and 0x58) and

@@ -20901,7 +20901,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x10, flags 0x",
             "): PCI function 00:02.0 of segment 0, its capability at 0x40, ",
-            "12 device entries (another block of the unit's is read)",
+            // Not the count: QEMU's IVRS names the I/O APIC under TCG
+            // and not with KVM (WORKFLOW "QEMU's AMD-Vi IOMMU").
+            " device entries (another block of the unit's is read)",
             "iommu: 0xfed80000 serves 00:1f.2 (select; DTE setting 0x00)",
             "iommu: 0xfed80000 serves 01:00.0-01:1f.7 (range; DTE setting 0x00)",
             "iommu: IVRS: 2 IOMMU block(s), 0 memory block(s), 40-bit physical addresses, ",
