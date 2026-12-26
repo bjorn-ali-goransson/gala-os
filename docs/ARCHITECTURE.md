@@ -3986,6 +3986,7 @@ numbers and the version reported to programs depend on it.
 | 0x7f00 | GalaRecordMissing | "Gaps are never silent" |
 | 0x7f02 | GalaCreateProcess | "Processes started by programs" |
 | 0x7f21 | GalaLogonUser | "Accounts and logon" |
+| 0x7fb1 | GalaLogonNetwork | "Accounts and logon" (NTLM's server side) |
 | 0x7f3a-0x7f3c | GalaConsoleHost, GalaConsoleRead, GalaConsoleInput | "Console windows" |
 | 0x7f3d, 0x7f3f, 0x7f40 | GalaConsoleInputEvents, GalaConsoleMode, GalaConsoleCtrl | "Console windows" |
 | 0x7f80-0x7f83 | GalaConsoleCreate, GalaConsoleSize, GalaConsoleClose, GalaConsoleTrace | "Pseudo consoles (ConPTY)" |
@@ -6821,6 +6822,17 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   (STATUS_PRIVILEGE_NOT_HELD). With LogonType | 0x4000_0000 (advapi32's
   LogonUserExExW with LOGON32_PROVIDER_VIRTUAL) it is a virtual-account
   logon (`accounts::virtual_logon`, below).
+- **GalaLogonNetwork** (0x7fb1; secur32's NTLM server side, MSV1_0's
+  network logon on Windows): the user and domain as the client wrote
+  them, the server's challenge and the client's NTLMv2 response; the
+  kernel computes NTOWFv2 from the account's NT hash and checks the
+  NTProofStr ([MS-NLMP] 3.3.2; MD5 and HMAC-MD5 in `accounts.rs`, host
+  test against the specification's 4.2.4 vectors), then returns the
+  SessionBaseKey and a NETWORK logon's primary token, or
+  STATUS_LOGON_FAILURE for an unknown user, another domain or a wrong
+  response. The hashes never leave the kernel; any caller, as LogonUserW
+  (what it proves is that the client knows the password). Event
+  `logon` with `"how":"ntlm"`.
 - **LSA** (secur32 `lsa.rs`, over GalaLogonUser): LsaConnectUntrusted,
   LsaRegisterLogonProcess (SeTcbPrivilege; without it
   STATUS_PORT_CONNECTION_REFUSED), LsaLookupAuthenticationPackage
@@ -9363,25 +9375,63 @@ through their public functions.
 
 ### secur32: SSPI
 
-`user/secur32/src/sspi.rs`, `ntlm.rs` (`sspi_test`): SSPI's dispatch table
+`user/secur32/src/sspi.rs`, `ntlm.rs`, `spnego.rs` (`sspi_test`): SSPI's dispatch table
 (InitSecurityInterfaceW, version 4) and these packages:
 
 - **NTLM**, written from [MS-NLMP]: NTLMv2 with extended session
   security, key exchange and a MIC; signing (HMAC-MD5) and sealing (RC4),
   a key per direction, sequence numbers kept per context. A server side
-  accepts gala's accounts: the one user `gala` (domain GALA), whose
-  password is empty; a client uses that account or explicit
-  SEC_WINNT_AUTH_IDENTITY credentials. `sspi_test` runs the whole
-  exchange in one process; interoperability with Windows' NTLM is not
-  proven yet.
+  accepts gala's local accounts (the boot user `gala`, whose password is
+  empty, and the SAM key's; domain GALA): the kernel checks the client's
+  NTLMv2 response and gives the session key (GalaLogonNetwork, "Accounts
+  and logon"), so the hashes stay in the kernel; the network logon's
+  token is not kept yet (no QuerySecurityContextToken or
+  ImpersonateSecurityContext). A client uses the current user or
+  explicit SEC_WINNT_AUTH_IDENTITY credentials. `sspi_test` runs the
+  whole exchange in one process; the RDP server's CredSSP (`rdp_server`)
+  proves the server side against two other implementations, IronRDP's
+  `sspi` crate and FreeRDP's WinPR; interoperability with Windows' own
+  NTLM is not proven yet.
 - **Kerberos** as on a machine in a workgroup: the package and its
   credentials exist, a context never starts (SEC_E_NO_CREDENTIALS, what
   Windows off a domain gives).
-- **Negotiate**: NTLM underneath, with NTLM's own tokens (Windows'
-  Negotiate accepts those); SPNEGO-wrapped tokens are not understood yet
-  (recorded). Its contexts report NTLM as the negotiated package
-  (QueryContextAttributesW SECPKG_ATTR_NEGOTIATION_INFO, complete;
-  SECPKG_ATTR_PACKAGE_INFO).
+- **Negotiate** (`spnego.rs`, RFC 4178 and [MS-SPNG]): NTLM inside
+  SPNEGO. A server takes a GSS-API InitialContextToken (0x60, OID
+  1.3.6.1.5.5.2) and chooses NTLM wherever the client's mechTypes list
+  it: with NTLM first, its NEGOTIATE in the NegTokenInit is answered
+  with NegTokenResp accept-incomplete, supportedMech NTLMSSP and the
+  CHALLENGE; with another first (Kerberos, NEGOEX: Windows' clients),
+  that mechanism's optimistic token is dropped (recorded,
+  `secur32.dll!Negotiate(<mechanism>)`) and the answer is
+  request-mic (Windows' answer, measured) with supportedMech NTLMSSP and
+  no token, NTLM's
+  NEGOTIATE coming next. Mechanism lists without NTLM fail
+  (SEC_E_INVALID_TOKEN, recorded). The mechListMIC is NTLM's signature
+  over the DER mechTypes exactly as the client sent them ([MS-SPNG]
+  3.3.5.1): with the signing key and the next sequence number, which it
+  uses up, while the sealing RC4 state is left as it was (what IronRDP's
+  sspi and Samba do with Windows); required when NTLM was not the
+  client's first choice (RFC 4178 section 5), checked whenever sent
+  (SEC_E_MESSAGE_ALTERED when wrong) and answered with the server's in
+  the last NegTokenResp (accept-completed: AcceptSecurityContext returns
+  SEC_E_OK with that token). An AUTHENTICATE without the required
+  mechListMIC is not refused: the server answers accept-incomplete
+  with its own MIC (SEC_I_CONTINUE_NEEDED, as Windows 11 answers,
+  measured) and waits for the client's in a NegTokenResp of its own,
+  which completes the context. A server also takes NTLM's own tokens, as
+  Windows' Negotiate does; the NTLM package takes only its own. A
+  client sends NTLM's own tokens, not SPNEGO's: with no Kerberos to
+  offer, Windows 11's Negotiate client does the same off a domain
+  (measured: the first token of `sspi_test`'s Negotiate client on
+  Windows is NTLMSSP's NEGOTIATE). Invariant: a Negotiate server
+  context's state is NTLM's context (none while it waits for the
+  NEGOTIATE) plus SPNEGO's phase and the client's mechTypes; messages
+  go through NTLM's. Not measured on Windows: the status for a wrong
+  mechListMIC (any failure passes) and the token Windows answers a
+  missing one with (sspi_test writes it out).
+  Its contexts report NTLM as the negotiated package
+  (QueryContextAttributesW SECPKG_ATTR_NEGOTIATION_INFO, complete or in
+  progress; SECPKG_ATTR_PACKAGE_INFO).
 - **Schannel** (TLS), under UNISP_NAME and SCHANNEL_NAME: in
   schannel.dll ("Schannel (TLS)"); secur32 forwards its handles there.
 
@@ -11804,7 +11854,7 @@ bcrypt, against the same Nginx) and the host tests of `user/schannel_tls`
   functions besides AcquireCredentialsHandleA, InitializeSecurityContextA,
   QueryContextAttributesA and the package queries are recorded and give
   SEC_E_UNSUPPORTED_FUNCTION). secur32 also has NTLM, Kerberos as on a
-  workgroup machine and Negotiate over NTLM (`sspi_test`).
+  workgroup machine and Negotiate (SPNEGO around NTLM; `sspi_test`).
 - `user/schannel` (schannel.dll, x64 and x86; it also exports the SSPI
   functions, as Windows' does): credentials (`creds.rs`), the SecBuffer
   rules (`lib.rs`), QueryContextAttributes (`attrs.rs`). The caller's
@@ -17290,7 +17340,7 @@ registry ("Plan: windows across processes").
 | 0x7f70-0x7f73 | GalaWinEventHook/Unhook/Notify/Take | WinEvents ("Windows across processes: WinEvents") |
 | 0x7f74 | GalaTrayIcon(op, *request, length, *rect) | Shell_NotifyIcon's NIM_* on the notification area, or 0x10: an icon's screen rectangle ("The notification area") |
 | 0x7f75 | GalaPointerDevices(*info) | the touch screens attached and the most contacts one follows (four u32: count, contacts, 0, 0): SM_DIGITIZER, SM_MAXIMUMTOUCHES, GetPointerDevices ("Touch") |
-| 0x7fb0 | GalaSession(op, session, arg, buffer, length) | a session's presenter (the console switch), a Test frame's pixels and injected input ("Presenters (B3a)") |
+| 0x7fb0 | GalaSession(op, session, arg, buffer, length) | a session's presenter (the console switch, the RDP server's Remote frame), a Test or Remote frame's pixels and damage, injected input ("Presenters (B3a)") |
 
 #### Invariants and limits
 
@@ -23198,7 +23248,13 @@ alone in `winstate/tests.rs`.
   - **Test** (gala's addition): a headless frame in memory (`Frame`:
     0x00RRGGBB rows, made once at its size, never moved; a flush count).
     A program reads it with GalaSession; xtask's screen checks read it
-    with QEMU's `memsave` at the address the kernel logs.
+    with QEMU's `memsave` at the address the kernel logs;
+  - **Remote**: the RDP server's ("The RDP server"): a frame in memory
+    as Test's that also keeps the area flushed since it was last asked
+    (the union, clipped to the frame: `Frame::take_damage`), which
+    rdpsrv takes with SESSION_DAMAGE, then reads with SESSION_FRAME and
+    sends. Detaching it (None) is a disconnect: the desktop keeps its
+    windows.
 - **A desktop goes live** on its first GUI call (or GalaSession): laid
   out at its presenter's size, else DEFAULT_SIZE (1280 x 800: QEMU's
   default UEFI mode, which user32 also assumes without screen
@@ -23246,10 +23302,12 @@ alone in `winstate/tests.rs`.
   until B4: logged, ledger `start menu`).
 - **Injected input** (`desktop::inject`, GalaSession's SESSION_INPUT):
   the pointer to a point with buttons held, a key, the wheel, brought to
-  a desktop a Test frame shows exactly as the PS/2 devices bring theirs
-  (the same `Desktop::pointer`, `key`, `wheel`): screen checks inside
-  the guest, without the devices. A desktop shown by the console or by
-  nothing takes none (STATUS_INVALID_DEVICE_STATE).
+  a desktop a Test or Remote frame shows exactly as the PS/2 devices
+  bring theirs (the same `Desktop::pointer`, `key`, `wheel`): screen
+  checks inside the guest without the devices, and an RDP client's
+  input. A desktop shown by the console or by nothing takes none
+  (STATUS_INVALID_DEVICE_STATE). The UAC consent prompt is the console's
+  secure desktop: a Remote presenter's input does not answer it.
 - **The clock** (`tick`, from the desktop's clock thread every second:
   `desktop::start_clock`, started with the input thread by
   `platform::local_input`, counted in `desktop: clock: <n> ticks` at
@@ -23265,22 +23323,35 @@ alone in `winstate/tests.rs`.
   and desktop
   workloads", tested by presenter_test's `server` mode):
   - SESSION_QUERY (0): what shows the desktop (0 none, 1 console, 2
-    test), whether it is live, its size, its windows; nothing is made
-    live;
-  - SESSION_PRESENT (1): attaches presenter `arg`; a Test frame's size
-    in `buffer` (width | height << 32; 0: the desktop's); Console on a
-    session the console does not show is the console switch;
-    STATUS_NOT_SUPPORTED for Console without a screen or on session 0;
-  - SESSION_FRAME (2): an area of the Test frame (a 32-byte record: x,
-    y, w, h in; the frame's width, height and flushes out) into the
-    caller's buffer; STATUS_INVALID_DEVICE_STATE when no Test frame
-    shows the desktop, STATUS_INVALID_PARAMETER outside it;
+    test, 3 remote), whether it is live, its size, its windows; nothing
+    is made live;
+  - SESSION_PRESENT (1): attaches presenter `arg`; a Test or Remote
+    frame's size in `buffer` (width | height << 32; 0: the desktop's;
+    the desktop takes the frame's); Console on a session the console
+    does not show is the console switch; STATUS_NOT_SUPPORTED for
+    Console without a screen or on session 0, and for any presenter on
+    a bare desktop;
+  - SESSION_FRAME (2): an area of the Test or Remote frame (a 32-byte
+    record: x, y, w, h in; the frame's width, height and flushes out)
+    into the caller's buffer; STATUS_INVALID_DEVICE_STATE when no Test
+    or Remote frame shows the desktop, STATUS_INVALID_PARAMETER outside
+    it;
   - SESSION_INPUT (3): `arg` points to four u32: a kind and its values
     (0: the pointer to x, y (i32) with buttons, bit 0 left, bit 1 right;
-    1: a key's virtual key, scan code and flags, bit 0 E0-prefixed, bit
-    1 up; 2: the wheel's notches, i32, positive away from the user);
-    STATUS_INVALID_DEVICE_STATE unless a Test frame shows the desktop,
-    STATUS_INVALID_PARAMETER for another kind.
+    1: a key's virtual key (0: the scan code's, set 1 with the US
+    layout, `scancode::vk_of`, for a client that sends scan codes
+    alone), scan code and flags, bit 0 E0-prefixed, bit 1 up; 2: the
+    wheel's notches, i32, positive away from the user);
+    STATUS_INVALID_DEVICE_STATE unless a Test or Remote frame shows the
+    desktop, STATUS_INVALID_PARAMETER for another kind;
+  - SESSION_USER_TOKEN (4): WTSQueryUserToken's, a new primary token
+    of the console session's user;
+  - SESSION_DAMAGE (5): a 32-byte record out: the area of the Remote
+    frame changed since the last call (x, y, w, h; w 0: nothing), the
+    frame's width and height, its flushes (u64); the area is then
+    forgotten. Attaching draws the desktop whole, so the first call
+    gives the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
+    presenter shows the desktop.
 
   user/ntrt has `gala_session`, `session_query`, `session_frame` and
   `session_input`; ntdll (testntdll) exports GalaSession for gala.exe.
@@ -23311,7 +23382,7 @@ alone in `winstate/tests.rs`.
   which is how a run with no presenter at all -- a server boot, gala-um
   -- still says what its windows looked like (`nt::winshot`,
   OBSERVABILITY "Window pictures", scenario `winshot_test`).
-- **Limits**: no remote presenter (B3b, RDP); no console switch without a
+- **Limits**: no console switch without a
   screen (`presenter=test|none` keep session 1 on the console); no
   WM_WTSSESSION_CHANGE notifications (WTSRegisterSessionNotification)
   and no keys released by WM_KEYUP when the console leaves; `gala
@@ -23319,6 +23390,170 @@ alone in `winstate/tests.rs`.
   kernel handover puts the console back on session 1 (B5); gala-um takes
   no `presenter=` (its sessions' desktops are bare, shown by none);
   frames are read, not recorded over time.
+
+### The RDP server (B3b)
+
+`user/rdpsrv` (rdpsrv.exe): the protocol is the library (`src/lib.rs`
+and its modules: `x224`, `mcs`, `share`, `credssp`, `bitmap`, `input`,
+`cert`, `connection`, `spnego` (what a negoToken is, for the log); no_std with alloc, host-tested with `cargo test
+-p rdpsrv`); the service is `src/service/` (Winsock, Schannel,
+secur32, GalaSession). Test program `user/rdp_test` (the sessions'
+program in scenario `rdp_server`); scenario `rdp_desktop` (the shell's
+desktop, `cargo xtask serve rdp`); the host client `xtask/rdp_client`
+(IronRDP's client crates over rustls, CredSSP with NTLM's own tokens
+or with Negotiate, and FreeRDP's `/auth-only` when the host has it), a workspace of its own so that IronRDP's dependencies
+never move the versions gala's images link; its loopback test
+(`tests/loopback.rs`, run by `cargo xtask test`) connects IronRDP's
+client to the state machine over a socket.
+
+- **Written from the specifications**, not IronRDP's server crates:
+  `ironrdp-pdu` needs `std` (its `ironrdp-core`, `pkcs1` and
+  `x509-cert` with their `std` features) and `ironrdp-acceptor` /
+  `ironrdp-server` add `ironrdp-connector`, `sspi` and tokio, while
+  gala's programs have `core` and `alloc` alone. The PDUs a server
+  needs are few and fixed ([MS-RDPBCGR] 2.2.1 to 2.2.9, [MS-CSSP]
+  2.2.1), so they are written out with tests from the specification's
+  layouts and FreeRDP's captured bytes; IronRDP's client is the
+  interoperability check on the host (and xtask's client).
+- **A service in session 0**, one thread with non-blocking sockets
+  under WSAPoll (`MAX_CONNECTIONS` 16): started as SYSTEM (scenarios:
+  `run=rdpsrv.exe restart=rdpsrv.exe`; registering it with the SCM
+  is ROADMAP RS's next step). Its settings are Windows' own:
+  `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server`
+  `fDenyTSConnections` (1: it does not listen; absent: it does, since
+  starting it is the choice) and the `WinStations\RDP-Tcp` key's
+  `PortNumber` (default 3389) and `InitialProgram` (the program a new
+  session starts; default `C:\Windows\explorer.exe`, the shell). It
+  listens on IPv4 only.
+- **Security: network level authentication required**, as Windows'
+  default (the "Allow connections only from computers running Remote
+  Desktop with Network Level Authentication" setting, on since Windows
+  8 / Server 2012). The X.224 request's protocols decide
+  (`x224::decide`, [MS-RDPBCGR] 3.3.5.3.1): PROTOCOL_HYBRID_EX if
+  offered (the client then hears the logon's result, the Early User
+  Authorization Result PDU, 2.2.10.2), else PROTOCOL_HYBRID; a client
+  offering TLS alone gets RDP_NEG_FAILURE HYBRID_REQUIRED_BY_SERVER; a
+  request without rdpNegData (a client knowing only Standard RDP
+  Security) is dropped unanswered, since the specification forbids a
+  negotiation response to it and a server requiring enhanced security
+  then disconnects. RDP's own RC4 security is never offered, nor TLS
+  without NLA (which would show a logon screen gala does not have).
+  1. **TLS** through Schannel's server side (`service/tls.rs`): TLS 1.2
+     and 1.3, the certificate's key a named CNG key.
+  2. **The certificate** (`cert.rs`, `service/store.rs`): made on first
+     start, self-signed as Windows' Remote Desktop certificate is: an
+     ECDSA P-256 key from BCryptGenRandom, CN the computer name, server
+     authentication as its extended key usage, valid five years; kept
+     in `%ProgramData%\gala\rdp` (`server.cer`, the DER certificate;
+     `server.key`, an ECCPRIVATEBLOB), a directory for SYSTEM and
+     Administrators alone (its DACL protected), and imported each start
+     (NCryptImportKey). Clients ask their user to accept it once, as for
+     any self-signed Windows host.
+  3. **CredSSP** (`credssp.rs`, `service/nla.rs`, [MS-CSSP] 3.1.5): the
+     client's first negoToken chooses the package (`spnego.rs` reads it
+     for the log): NTLM's own NEGOTIATE (FreeRDP: WinPR's Negotiate
+     without a Kerberos ticket sends bare NTLM; IronRDP's NTLM mode) goes
+     to secur32's NTLM package, SPNEGO's InitialContextToken (mstsc and
+     the Windows App; IronRDP's Negotiate) to its Negotiate package
+     (AcceptSecurityContext; NTLM inside it either way, the kernel
+     checking the NTLMv2 response against gala's accounts,
+     GalaLogonNetwork, "Accounts and logon"). The tokens go back and
+     forth until the package is done; its last token (SPNEGO's
+     accept-completed with the server's mechListMIC) goes with the
+     server's pubKeyAuth when the client's pubKeyAuth came with its
+     AUTHENTICATE, or alone first when it did not (IronRDP's sspi waits
+     for the server's mechListMIC before its pubKeyAuth);
+     the public key proofs bind the exchange to the TLS connection
+     (version 5 and later: SHA-256 over the magic string, the client's
+     nonce, which comes with pubKeyAuth, and the certificate's
+     SubjectPublicKey; before: the key, the server answering with its
+     first byte plus one); a mismatch, which a TLS proxy between the two
+     would cause, refuses the logon. Then the client's sealed
+     TSCredentials: the delegated user must be the one NTLM
+     authenticated, a blank password is refused (Windows'
+     LimitBlankPasswordUse: blank-password accounts log on at the
+     console only, so the boot user `gala` cannot be reached over RDP
+     until it has a password), and LogonUserW (interactive) gives the
+     session's token. A refusal is an errorCode TSRequest
+     (STATUS_LOGON_FAILURE; version 3 and later) or the Early User
+     Authorization Result's ACCESS_DENIED, and nothing is shown.
+     Which clients log on: IronRDP's (both packages) and FreeRDP's
+     (`rdp_server`); mstsc and the Windows App send what IronRDP's
+     Negotiate sends, with Kerberos or NEGOEX listed first (secur32
+     chooses NTLM: `sspi_test` builds that NegTokenInit), but are not
+     yet seen against gala (ROADMAP RS: the reference check).
+- **The connection sequence** (`connection.rs`, [MS-RDPBCGR] 1.3.1.1):
+  MCS Connect Response with the core, security (none: TLS protects it)
+  and network blocks (the I/O channel 1003, the user channel 1007, the
+  client's static channels joined and not served), the license answer
+  "no license needed" (STATUS_VALID_CLIENT), Demand Active with nine
+  capability sets (General with FASTPATH_OUTPUT and LONG_CREDENTIALS,
+  Bitmap at the client's size and depth, an Order set with no orders,
+  Pointer, Input with scan codes, Unicode, mouse wheel and fast-path
+  input, VirtualChannel, Share, Font, Multifragment), the client's
+  Confirm Active read (fast-path output or not), finalization answered
+  (Synchronize, Cooperate, Granted Control, Font Map). The desktop's
+  depth is the client's (32 bpp when it supports it, else 24 or 16);
+  its size the client's, at most 4096 x 4096.
+- **The session** (`service/session.rs`): once active, the user's
+  session is found (a reconnect: rdpsrv keeps user -> session) or made:
+  the logon token's TokenSessionId set to the first free id from 2
+  (SeTcbPrivilege), InitialProgram started with it on
+  `winsta0\default` with the user's environment (CreateEnvironmentBlock),
+  the kernel making the session and its desktop. GalaSession's
+  SESSION_PRESENT attaches a **Remote presenter** at the client's size
+  (the desktop takes it, so a reconnect at another size lays the
+  desktop out again); another connection showing the same session
+  loses it (Set Error Info ERRINFO_DISCONNECTED_BY_OTHERCONNECTION, as
+  Windows does). The connection's end detaches it (None): the session
+  is kept, disconnected, its programs running, until its program ends
+  and the session is gone.
+- **Updates**: every frame period (33 ms) SESSION_DAMAGE gives the
+  area composed since the last call (the union, so a slow client gets
+  fewer, newer frames; none read while more than 2 MiB wait to be sent)
+  and SESSION_FRAME its pixels, sent as uncompressed bitmap updates
+  (`bitmap.rs`: 64 x 64 tiles, rows bottom-up and padded to four
+  pixels, 32-bit BGRX / 24-bit BGR / 16-bit RGB 5-6-5) as fast-path
+  updates, or slow-path Update PDUs for a client without fast-path
+  output. Refresh Rect sends the areas asked; Suppress Output stops
+  updates until the client wants them again (the whole desktop then).
+- **Input** (`input.rs`, fast-path and slow-path): keys by scan code
+  (SESSION_INPUT with virtual key 0: the kernel maps set 1 scan codes
+  with the US layout, `scancode::vk_of`), the pointer with the left and
+  right buttons, the wheel (WHEEL_DELTA units summed into notches); the
+  middle and X buttons, the horizontal wheel and Unicode key events are
+  logged once and dropped (the desktop does not take them yet); the
+  toggle keys' Synchronize is not applied.
+- **Observability**: `rdpsrv:` lines for the service (certificate made
+  or kept, listening, why it does not), `rdp: connection N` lines for
+  each phase: the X.224 request (peer, cookie, protocols), the protocol
+  selected or the refusal and why, TLS's version, NLA's result (the
+  NTLM identity, CredSSP's version) or its refusal (the reason and
+  status), the client's name, build, size, depth, keyboard layout and
+  static channels, the capabilities agreed, the session made or
+  reconnected, the presenter attached, the first frame (its area and
+  bytes), the first input, inputs the desktop does not take, the
+  disconnect and the connection's totals (seconds, frames, bytes,
+  input events); keys are counted, never logged. Standard output and
+  `%ProgramData%\gala\rdp\rdpsrv.log`. The kernel's side: the
+  `presenter` events (`attach` with presenter `remote`), `logon`
+  events (the NTLM check, `"how":"ntlm"`, and LogonUserW's), `net`'s
+  tcp accept and close.
+- **Limits**: uncompressed bitmaps only (no planar, interleaved,
+  RemoteFX or the graphics pipeline: a full 800 x 600 frame is about
+  1.9 MB); damage is polled each frame period (no wake-up from the
+  compositor); no desktop resize during a connection
+  (Deactivate-Reactivate, [MS-RDPEDISP]); no virtual channels
+  (clipboard, audio, drives, RemoteApp); the pointer's shape is the
+  client's default (no Pointer Update PDUs; gala's compositor draws no
+  cursor into the frame); IPv4 only; one account's session per user
+  (rdpsrv's table, lost when it restarts: B4's session manager keeps
+  them); the session's token is an INTERACTIVE logon's (no REMOTE
+  INTERACTIVE group); NTLM only inside SPNEGO (no Kerberos: no domain;
+  no NEGOEX); desktops are bare where
+  nothing can show them (the server profile, a machine with no screen
+  and no `presenter=`): such a machine takes RDP once booted with
+  `presenter=none`.
 
 ### Target design (B3-B5)
 
@@ -23342,11 +23577,13 @@ on Windows too), 1 for the local console, 2+ for remote logons.
    client without composing anything itself (RDP's RemoteApp sends
    windows, not a screen), and a desktop with no presenter keeps its
    windows alive (RDP-style disconnect and resume).
-2. **Presenters** (B3a; Console, None and Test and the console switch
-   are built, "Presenters (B3a)"), at most one per desktop at a time:
+2. **Presenters** (B3a; Console, None, Test, Remote and the console
+   switch are built, "Presenters (B3a)"), at most one per desktop at a
+   time:
    - **Console**: the framebuffer through `platform::Display`, PS/2
      input routed to the session the console shows;
-   - **Remote**: an RDP client over the network (B3b);
+   - **Remote**: an RDP client over the network (B3b, "The RDP
+     server");
    - **None**: disconnected;
    - **Test** (gala's addition): a headless in-kernel presenter that
      renders to memory for screen checks and records frames, replacing
@@ -23366,30 +23603,33 @@ on Windows too), 1 for the local console, 2+ for remote logons.
      (resizing), [MS-RDPERP] (RemoteApp), [MS-RDPECLIP] (clipboard),
      [MS-RDPEA] (audio), [MS-RDPEFS] (drives); Microsoft's Open
      Specifications Promise is checked per specification before it is
-     relied on. Implementation: IronRDP's crates (Rust, MIT/Apache-2.0;
-     its server crate) where they fit gala's rules (fallible
-     allocation), recorded in THIRD_PARTY.md, else written from the
-     specifications.
-   - **Where it runs**: a user-mode service in session 0 (the
-     termsrv role) listening on TCP 3389; it reads a session's desktop
-     through GalaSession (the Test presenter's frame and damage today)
-     and injects input through SESSION_INPUT, so the kernel gains a
-     Remote presenter and no protocol code.
-   - **Security**: TLS through gala's Schannel (its server side) and
-     network level authentication through CredSSP over gala's NTLM
-     server side (secur32), the logon through LSA as any logon; RDP's
-     own legacy RC4 security is never offered. A certificate made on
-     first start, kept in the machine's store.
-   - **Order of features**: first a whole desktop with planar and
-     bitmap updates, fast-path keyboard and mouse, disconnect and
-     reconnect to the same session, resizing; then the graphics
+     relied on. Implementation: written from the specifications
+     (IronRDP's server crates need `std`: "The RDP server"); IronRDP's
+     client crates are the host's test client.
+   - **Where it runs** (built, "The RDP server"): a user-mode service
+     in session 0 (the termsrv role) listening on TCP 3389; it reads a
+     session's desktop through GalaSession (the Remote presenter's frame
+     and damage) and injects input through SESSION_INPUT, so the kernel
+     gains a Remote presenter and no protocol code.
+   - **Security** (built): TLS through gala's Schannel (its server
+     side) and network level authentication, required, through CredSSP
+     over gala's NTLM server side (secur32; inside SPNEGO through
+     Negotiate for mstsc), the logon through LogonUserW
+     as any logon; RDP's own legacy RC4 security is never offered. A
+     certificate made on first start, kept in `%ProgramData%`.
+   - **Order of features**: first a whole desktop with bitmap updates
+     (uncompressed: built), fast-path keyboard and mouse, disconnect and
+     reconnect to the same session (built); planar updates, resizing;
+     then the graphics
      pipeline (EGFX, H.264 later: an encoder and its licence are their
      own decision), clipboard, RemoteApp (each window a window on the
      client: the server profile's GUI with no compositor), audio,
      drives, several monitors.
    - **Testing**: an xtask client (IronRDP's client crates on the host)
-     through a forwarded port; real Windows' mstsc as the reference
-     client in the Windows test lab.
+     through a forwarded port (built: `rdp_server`, with FreeRDP's
+     `/auth-only` too; IronRDP with NTLM's own tokens and with SPNEGO);
+     real Windows' mstsc as the reference client in the Windows test
+     lab (WORKFLOW "Remote desktop into a running gala").
 4. **Remote shasha** (later, only for what RDP cannot carry): gala's
    own protocol, in which the server owns window state and the client
    owns presentation (composition, chrome, hover; only input inside

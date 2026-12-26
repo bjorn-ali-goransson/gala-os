@@ -104,6 +104,229 @@ pub fn md4(data: &[u8]) -> [u8; 16] {
     out
 }
 
+/// MD5 (RFC 1321), for NTLMv2's HMAC-MD5 (`ntlmv2_proof`).
+struct Md5 {
+    h: [u32; 4],
+    block: [u8; 64],
+    used: usize,
+    bytes: u64,
+}
+
+impl Md5 {
+    fn new() -> Md5 {
+        Md5 {
+            h: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
+            block: [0; 64],
+            used: 0,
+            bytes: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 4], block: &[u8; 64]) {
+        const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            *w = u32::from_le_bytes([
+                block[4 * i],
+                block[4 * i + 1],
+                block[4 * i + 2],
+                block[4 * i + 3],
+            ]);
+        }
+        let [mut a, mut b, mut c, mut d] = *h;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            // K[i] = floor(abs(sin(i + 1)) * 2^32), RFC 1321's table.
+            let k = MD5_K[i];
+            let s = S[(i / 16) * 4 + i % 4];
+            let t = a.wrapping_add(f).wrapping_add(k).wrapping_add(m[g]).rotate_left(s);
+            (a, b, c, d) = (d, b.wrapping_add(t), b, c);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.bytes = self.bytes.wrapping_add(data.len() as u64);
+        while !data.is_empty() {
+            let n = (64 - self.used).min(data.len());
+            self.block[self.used..self.used + n].copy_from_slice(&data[..n]);
+            self.used += n;
+            data = &data[n..];
+            if self.used == 64 {
+                Md5::compress(&mut self.h, &self.block);
+                self.used = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> [u8; 16] {
+        let bits = self.bytes.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.used != 56 {
+            self.update(&[0]);
+        }
+        self.update(&bits.to_le_bytes());
+        let mut out = [0u8; 16];
+        for (i, w) in self.h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+const MD5_K: [u32; 64] = [
+    0xd76a_a478,
+    0xe8c7_b756,
+    0x2420_70db,
+    0xc1bd_ceee,
+    0xf57c_0faf,
+    0x4787_c62a,
+    0xa830_4613,
+    0xfd46_9501,
+    0x6980_98d8,
+    0x8b44_f7af,
+    0xffff_5bb1,
+    0x895c_d7be,
+    0x6b90_1122,
+    0xfd98_7193,
+    0xa679_438e,
+    0x49b4_0821,
+    0xf61e_2562,
+    0xc040_b340,
+    0x265e_5a51,
+    0xe9b6_c7aa,
+    0xd62f_105d,
+    0x0244_1453,
+    0xd8a1_e681,
+    0xe7d3_fbc8,
+    0x21e1_cde6,
+    0xc337_07d6,
+    0xf4d5_0d87,
+    0x455a_14ed,
+    0xa9e3_e905,
+    0xfcef_a3f8,
+    0x676f_02d9,
+    0x8d2a_4c8a,
+    0xfffa_3942,
+    0x8771_f681,
+    0x6d9d_6122,
+    0xfde5_380c,
+    0xa4be_ea44,
+    0x4bde_cfa9,
+    0xf6bb_4b60,
+    0xbebf_bc70,
+    0x289b_7ec6,
+    0xeaa1_27fa,
+    0xd4ef_3085,
+    0x0488_1d05,
+    0xd9d4_d039,
+    0xe6db_99e5,
+    0x1fa2_7cf8,
+    0xc4ac_5665,
+    0xf429_2244,
+    0x432a_ff97,
+    0xab94_23a7,
+    0xfc93_a039,
+    0x655b_59c3,
+    0x8f0c_cc92,
+    0xffef_f47d,
+    0x8584_5dd1,
+    0x6fa8_7e4f,
+    0xfe2c_e6e0,
+    0xa301_4314,
+    0x4e08_11a1,
+    0xf753_7e82,
+    0xbd3a_f235,
+    0x2ad7_d2bb,
+    0xeb86_d391,
+];
+
+/// HMAC-MD5 (RFC 2104) of the concatenated `parts`.
+fn hmac_md5(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
+    let mut pad = [0u8; 64];
+    pad[..16].copy_from_slice(key);
+    let mut inner = Md5::new();
+    inner.update(&pad.map(|b| b ^ 0x36));
+    for p in parts {
+        inner.update(p);
+    }
+    let digest = inner.finish();
+    let mut outer = Md5::new();
+    outer.update(&pad.map(|b| b ^ 0x5c));
+    outer.update(&digest);
+    outer.finish()
+}
+
+/// NTLMv2's check ([MS-NLMP] 3.3.2): the NTOWFv2 of `hash` (HMAC-MD5
+/// keyed by the NT hash over the upper-cased user name and the domain as
+/// the client wrote them, UTF-16LE), the NTProofStr over the server's
+/// challenge and the client's blob, which must be the response's first
+/// 16 bytes. The SessionBaseKey when it is; None otherwise.
+fn ntlmv2_check(
+    hash: &[u8; 16],
+    user: &[u16],
+    domain: &[u16],
+    challenge: &[u8; 8],
+    response: &[u8],
+) -> Option<[u8; 16]> {
+    // The blob: at least its fixed part (RespType, HiRespType, reserved,
+    // TimeStamp, ChallengeFromClient, reserved; [MS-NLMP] 2.2.2.7).
+    if response.len() < 16 + 28 {
+        return None;
+    }
+    let mut name = [0u8; 2 * 256];
+    let mut n = 0;
+    for &c in user.iter().take(256) {
+        let c = if (0x61..=0x7a).contains(&c) { c - 32 } else { c };
+        name[n..n + 2].copy_from_slice(&c.to_le_bytes());
+        n += 2;
+    }
+    let mut dom = [0u8; 2 * 256];
+    let mut m = 0;
+    for &c in domain.iter().take(256) {
+        dom[m..m + 2].copy_from_slice(&c.to_le_bytes());
+        m += 2;
+    }
+    let key = hmac_md5(hash, &[&name[..n], &dom[..m]]);
+    let (proof, blob) = response.split_at(16);
+    let expected = hmac_md5(&key, &[challenge, blob]);
+    // Compared in full whatever differs first.
+    let differ = expected.iter().zip(proof).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    (differ == 0).then(|| hmac_md5(&key, &[&expected]))
+}
+
+/// A network logon with an NTLMv2 response (GalaLogonNetwork: secur32's
+/// NTLM server, MSV1_0's role on Windows): the account `name` checked
+/// against the response the client computed over `challenge` (the
+/// server's), STATUS_LOGON_FAILURE for an unknown user, another domain or
+/// a wrong response. A NETWORK logon's primary token and the session's
+/// SessionBaseKey, from which the NTLM server derives its keys. The
+/// hashes never leave the kernel.
+pub fn network_logon(
+    name: &[u16],
+    domain: &[u16],
+    challenge: &[u8; 8],
+    response: &[u8],
+) -> Result<(TokenData, [u8; 16]), NtStatus> {
+    let local = domain.is_empty() || same_ascii(domain, ".") || same_ascii(domain, "GALA");
+    if !local {
+        return Err(LOGON_FAILURE);
+    }
+    let groups = logon_groups(NETWORK)?;
+    let (rid, hash, admin) = account(name)?;
+    let key = ntlmv2_check(&hash, name, domain, challenge, response).ok_or(LOGON_FAILURE)?;
+    let data = TokenData::standard_user(user_sid(rid), token::next_luid(), &groups)?;
+    Ok((if admin { data.administrator()? } else { data }, key))
+}
+
 /// The NT hash of a UTF-16 password.
 pub fn nt_hash(password: &[u16]) -> Result<[u8; 16], NtStatus> {
     let mut bytes = Vec::new();
@@ -520,6 +743,67 @@ mod tests {
             s.push(char::from(digits[usize::from(x & 15)]));
         }
         s
+    }
+
+    #[test]
+    fn md5_and_ntlmv2_vectors() {
+        // RFC 1321's test suite.
+        let md5 = |d: &[u8]| {
+            let mut h = Md5::new();
+            h.update(d);
+            h.finish()
+        };
+        assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex(&md5(
+                b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"
+            )),
+            "57edf4a22be3c955ac49da2e2107b67a"
+        );
+        // RFC 2202's HMAC-MD5 case 2 is keyed by 4 bytes; ours take 16:
+        // case 1 (key 0x0b x 16, "Hi There").
+        assert_eq!(hex(&hmac_md5(&[0x0b; 16], &[b"Hi There"])), "9294727a3638bb1c13f48ef8158bfc9d");
+        // [MS-NLMP] 4.2.4: user "User", domain "Domain", password
+        // "Password", server challenge 0123456789abcdef, client challenge
+        // aa x 8, time 0, the server's AV pairs (NetBIOS domain "Domain",
+        // computer "Server").
+        let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let hash = nt_hash(&units("Password")).unwrap();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 0]);
+        blob.extend_from_slice(&[0; 8]);
+        blob.extend_from_slice(&[0xaa; 8]);
+        blob.extend_from_slice(&[0; 4]);
+        for (id, value) in [(2u16, "Domain"), (1, "Server")] {
+            blob.extend_from_slice(&id.to_le_bytes());
+            blob.extend_from_slice(&12u16.to_le_bytes());
+            for c in value.encode_utf16() {
+                blob.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        blob.extend_from_slice(&[0; 4]);
+        blob.extend_from_slice(&[0; 4]);
+        let challenge = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        let mut response = Vec::new();
+        response.extend_from_slice(&[0; 16]);
+        response.extend_from_slice(&blob);
+        let (user, domain) = (units("User"), units("Domain"));
+        // A wrong proof is refused...
+        assert_eq!(ntlmv2_check(&hash, &user, &domain, &challenge, &response), None);
+        // ...and [MS-NLMP]'s NTProofStr gives its SessionBaseKey.
+        let proof = [
+            0x68, 0xcd, 0x0a, 0xb8, 0x51, 0xe5, 0x1c, 0x96, 0xaa, 0xbc, 0x92, 0x7b, 0xeb, 0xef,
+            0x6a, 0x1c,
+        ];
+        response[..16].copy_from_slice(&proof);
+        let key = ntlmv2_check(&hash, &user, &domain, &challenge, &response).unwrap();
+        assert_eq!(hex(&key), "8de40ccadbc14a82f15cb0ad0de95ca3");
+        // The user's name is upper-cased; the domain is not.
+        assert!(ntlmv2_check(&hash, &units("uSeR"), &domain, &challenge, &response).is_some());
+        assert!(ntlmv2_check(&hash, &user, &units("DOMAIN"), &challenge, &response).is_none());
+        // Too short to be an NTLMv2 response.
+        assert!(ntlmv2_check(&hash, &user, &domain, &challenge, &response[..40]).is_none());
     }
 
     #[test]

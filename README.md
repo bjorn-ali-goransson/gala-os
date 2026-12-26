@@ -277,6 +277,7 @@ cargo xtask triage target/failed/lua.log   # summary of a failed scenario's log
 cargo xtask screenshot --scenario tcc --at 16   # PNG of the screen
 cargo xtask serve nginx 8080        # Nginx on gala, browse http://localhost:8080
 cargo xtask serve sshd              # sshd on gala, ssh to host port 2222
+cargo xtask serve rdp               # gala's RDP server, FreeRDP to host port 3389
 cargo xtask export-tests            # refresh the checked-in test binaries in user/bin
 ```
 

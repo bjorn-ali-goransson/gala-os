@@ -52,6 +52,21 @@ another's data (ARCHITECTURE "A disk-backed C:").
   of the session process under it, impersonation while reading the
   user's files, per-user profile directories, and a virtual account for
   its privilege-separation child.
+- **The RDP server (rdpsrv.exe)**: network level authentication before
+  anything is shown, as Windows' default: CredSSP over TLS, its public
+  key proofs binding the NTLM exchange to the TLS connection (a proxy
+  between the two fails them); inside SPNEGO (mstsc's Negotiate) the
+  mechListMICs protect the mechanism list from a downgrade, required
+  when NTLM was not the client's first choice; the delegated credentials' user the one
+  NTLM authenticated, a blank password refused (Windows'
+  LimitBlankPasswordUse: the boot user `gala` cannot log on over RDP),
+  then LogonUserW for the session's token and a session of its own
+  (SeTcbPrivilege, as SYSTEM). TLS without NLA and RDP's own RC4
+  security are never offered. Its certificate's private key is in
+  `%ProgramData%\gala\rdp`, a directory for SYSTEM and Administrators
+  alone (protected DACL). Not yet: the Remote Desktop Users group (any
+  account with a password may log on), REMOTE INTERACTIVE logons, a
+  lockout after failed tries (ARCHITECTURE "The RDP server").
 - **PostgreSQL**: refuses to run with administrative rights and drops
   them with CreateRestrictedToken (pg_ctl's CreateRestrictedProcess);
   checks its data directory's permissions; needs a persistent disk.
@@ -268,6 +283,10 @@ With `persist` the registry log keeps them across reboots.
   accounts the caller's SeTcbPrivilege, and make a logon session and a
   primary token through the kernel, with the groups Windows gives that
   logon type.
+- NTLM's server side (secur32; inside SPNEGO for Negotiate) asks the kernel to check a client's
+  NTLMv2 response (GalaLogonNetwork): the kernel computes the proof from
+  the account's NT hash and gives back only the session key and a
+  NETWORK logon's token, so the hashes never reach a program.
 - There is no LSA process: secur32's and advapi32's LSA functions run in
   the caller, over GalaLogonUser and the registry keys above. The keys
   are SYSTEM's alone (HKLM\SAM, "Security descriptors on objects"), so

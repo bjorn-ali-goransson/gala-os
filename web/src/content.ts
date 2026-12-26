@@ -319,8 +319,9 @@ export const componentGroups: ComponentGroup[] = [
       },
       {
         name: "Remote desktop",
-        status: "planned",
-        what: "A session's desktop over RDP, so Windows' own Remote Desktop clients connect to it, a session manager, and sessions carried across a handover.",
+        path: "user/rdpsrv",
+        status: "building",
+        what: "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop, the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today, and the Negotiate (SPNEGO) logon that mstsc and the Windows App use is answered; trying them on real Windows is next, then a session manager and sessions carried across a handover.",
       },
     ],
   },
@@ -700,7 +701,7 @@ export const planned: Planned[] = [
   },
   {
     name: "A remote desktop",
-    what: "gala's desktop over RDP, reached with the Remote Desktop clients people already have (mstsc, the Windows App, FreeRDP), on the sessions that already separate users",
+    what: "mstsc and the Windows App on Windows, macOS, iOS and Android checked against real Windows (FreeRDP connects already, and their SPNEGO logon is answered), faster and resizable desktops, the clipboard, RemoteApp, sound and drives",
   },
   {
     name: "Docker and Podman",

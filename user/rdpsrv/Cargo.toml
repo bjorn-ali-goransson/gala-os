@@ -1,0 +1,26 @@
+[package]
+name = "rdpsrv"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# gala's RDP server (ROADMAP RS step B3b). The protocol is the library
+# (no_std with alloc), host-tested with `cargo test -p rdpsrv` (its PDUs)
+# and by xtask/rdp_client's loopback test (IronRDP's client against its
+# state machine); the service is `src/main.rs`.
+[lib]
+bench = false
+
+[[bin]]
+name = "rdpsrv"
+test = false
+bench = false
+
+[dependencies]
+gala_sha256 = { path = "../../kernel/sha256" }
+# The self-signed certificate's ECDSA P-256 key and signature (src/cert.rs).
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+
+[target.'cfg(windows)'.dependencies]
+gala_heap = { path = "../gala_heap" }

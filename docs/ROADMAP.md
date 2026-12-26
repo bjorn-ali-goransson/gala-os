@@ -117,8 +117,12 @@ In order, after it:
 2. **LX**: seams 1 and 5 as their areas are touched, seam 4's NT surface;
    milestone 2's rest (busybox runs; threads, futex, fs_test's links
    done) as filler.
-3. **RS**: step B3a's rest (`presenter=` in gala-um, xtask's headless
-   screen checks through SESSION_INPUT); then B3b, the RDP server.
+3. **RS**: B3b's next part, mstsc on real Windows as the reference
+   check (WORKFLOW "Remote desktop into a running gala"; SPNEGO in
+   secur32's Negotiate is done), then compressed bitmaps and resizing;
+   step B3a's rest
+   (`presenter=` in gala-um, xtask's headless screen checks through
+   SESSION_INPUT).
 4. **WOW** follow-ups (done otherwise): the x86 Inno runs' other ledger
    gaps; kernel32_test built for x86.
 5. **R**: R7's next part (network frames, disk reads and input in
@@ -267,7 +271,7 @@ has a section under "Open items".
 | SSH | SSH as a remote shell | in progress | steps 1-5 in their first form |
 | CP | An interactive console prompt | planned | serial line, screen and keyboard, gala-um's terminal; no SSH needed |
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
-| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b, the RDP server, next |
+| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; mstsc on real Windows as the reference next |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
 | AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | planned | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card) first |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
@@ -1616,6 +1620,33 @@ already have (mstsc, the Windows App, FreeRDP).
   query reports them, frames and Test/Console presenters refused;
   presenter_test's `server` mode in `noscreen_windows` and
   `server_profile_windows`; host tests in `winstate/tests.rs`).
+- B3b, the RDP server's first version (`user/rdpsrv`, ARCHITECTURE
+  "The RDP server"): rdpsrv.exe, a session-0 service on TCP 3389 (the
+  RDP-Tcp WinStation's PortNumber; fDenyTSConnections), its protocol
+  written from [MS-RDPBCGR] and [MS-CSSP]; network level
+  authentication required as Windows' default (TLS alone answered
+  HYBRID_REQUIRED_BY_SERVER, Standard RDP Security dropped), TLS 1.3/1.2
+  through Schannel's server side with a self-signed certificate made on
+  first start, CredSSP over secur32's NTLM server side, its own tokens
+  or inside SPNEGO through Negotiate as mstsc sends them (RFC 4178,
+  [MS-SPNG]: NTLM chosen whatever the client lists first, the
+  mechListMICs exchanged; the kernel checks the NTLMv2 response,
+  GalaLogonNetwork), blank passwords refused
+  (LimitBlankPasswordUse); the user's session made (InitialProgram) or
+  found again, shown by a Remote presenter (GalaSession's SESSION_DAMAGE
+  and SESSION_FRAME) as uncompressed bitmap updates, fast-path and
+  slow-path input to it (keys by scan code, the pointer, the wheel);
+  a disconnect keeps the session and its programs, a reconnect shows
+  it again. `rdp_server`: xtask's client (IronRDP's crates,
+  `xtask/rdp_client`) refused without NLA, without negotiation and with
+  a wrong password (NTLM's own tokens and SPNEGO's), then connects with
+  SPNEGO, finds rdp_test's window, clicks
+  (WM_LBUTTONDOWN at the right client point, its mark seen), types,
+  disconnects and reconnects to the same session with NTLM's own
+  tokens; `sspi_test` runs Negotiate both ways in one process and a
+  NegTokenInit preferring Kerberos as Windows' clients send it; FreeRDP's
+  `/auth-only` logs on and is refused a wrong password. `rdp_desktop`
+  (`cargo xtask serve rdp`): Explorer's desktop over RDP.
 
 **Next**:
 1. B3a: `presenter=` in gala-um
@@ -1631,18 +1662,22 @@ already have (mstsc, the Windows App, FreeRDP).
    stage 3 (Chromium's sandbox) needs them, with SwitchDesktop and
    desktops with windows of their own; UOI_USER_SID; atoms per station
    (the clipboard is the station's: LD step 3).
-2. B3b: the RDP server (ARCHITECTURE "Plan: sessions and remote
-   desktops"): a session-0 service on TCP 3389 presenting a session's
-   desktop through GalaSession, from Microsoft's Open Specifications
-   ([MS-RDPBCGR] first) with IronRDP's crates where they fit; TLS
-   through Schannel's server side and network level authentication
-   (CredSSP) through secur32's NTLM server side, whose interoperability
-   with Windows is proven here. First a whole desktop (planar and
-   bitmap updates, fast-path input, disconnect and reconnect,
-   resizing); then the graphics pipeline, clipboard, RemoteApp (the
+2. B3b's rest (ARCHITECTURE "The RDP server", its limits), in this
+   order: mstsc and the Windows App on real Windows, the reference
+   (their SPNEGO-wrapped NTLM is answered: secur32's Negotiate, the server
+   side, `sspi_test` and `rdp_server`; not yet seen from a real mstsc,
+   whose mechanism list, NEGOEX among it, and legs are checked there:
+   WORKFLOW "Remote desktop into a running gala"); compressed bitmaps (planar, interleaved RLE) and a damage wake-up
+   from the compositor instead of polling; resizing (Deactivate-
+   Reactivate, [MS-RDPEDISP]); the pointer's shape (Pointer Update
+   PDUs) with the compositor's cursor left out of remote frames; the
+   middle and X buttons, the horizontal wheel, Unicode keys and the
+   toggle keys' Synchronize in the desktop; registration with the SCM
+   (TermService) instead of `run=`, IPv6, the Remote Desktop Users
+   group and REMOTE INTERACTIVE logons; then the graphics pipeline
+   (RDPGFX, H.264: an encoder and its licence), clipboard, RemoteApp (the
    server profile's GUI programs as windows on the client), audio,
-   drives. Test first: an xtask client from the host through a
-   forwarded port; mstsc in the Windows test lab as the reference.
+   drives.
 3. B4: a session manager, `wtsapi32` (only WTSGetActiveConsoleSessionId
    exists), `gala sessions/logoff/disconnect` (`gala attach` exists, for
    SeTcbPrivilege holders: B4 decides who may attach where), a user per
@@ -1662,9 +1697,9 @@ already have (mstsc, the Windows App, FreeRDP).
    a handover with no visible reconnect). Interim, with no gala work:
    QEMU's `-vnc`.
 
-**Done when**: B3b: an RDP client (xtask's, then mstsc on real
-Windows) connects through a forwarded port with network level
-authentication, sees a test program's window, clicks, the program
+**Done when**: B3b: an RDP client (xtask's: done, `rdp_server`; then
+mstsc on real Windows) connects through a forwarded port with network
+level authentication, sees a test program's window, clicks, the program
 reports WM_LBUTTONDOWN at the right client coordinates, and a reconnect
 after a disconnect gets the same session back. B4: two remote clients
 each log on to their own session and shell.
@@ -11459,8 +11494,9 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   - DLLs: msvcrt printing inf/nan as `inf`/`nan` instead of `1.#INF00`;
     ncrypt's persistent named keys, ECDSA, key generation and export;
     crypt32's persistent certificate stores (system stores open empty);
-    secur32's SPNEGO-wrapped Negotiate tokens, NTLM proved against
-    Windows.
+    NTLM and SPNEGO (secur32's Negotiate) proved against Windows'
+    own; NEGOEX and Kerberos (no domain: a client's preference for them
+    is recorded and NTLM chosen).
   - Accounts: the SAM key readable by programs, NetUserAdd,
     KERB_S4U_LOGON, identification-level S4U tokens for untrusted
     callers, the default profile's contents and NTUSER.DAT (D3).
