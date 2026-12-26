@@ -180,7 +180,9 @@ page measures the same bytes.
     exception status is run again under `user/windows/fault.py --report`
     (a debugger: exception code, module+offset, address, the first-chance
     exceptions before it, and every thread's stack at the fault, the
-    faulting thread first), into the summary and `faults.md` in the
+    faulting thread first; a deep stack shows its innermost 32 and
+    outermost 24 frames, since a fault inside the exception dispatcher
+    recurses and leaves the fault that started it at the outer end), into the summary and `faults.md` in the
     artifact. The re-run gets `_NO_DEBUG_HEAP=1`: a process started
     under a debugger otherwise gets the debug heap, whose different
     layout hid msvcrt_test's crash in most re-runs. A fault that does

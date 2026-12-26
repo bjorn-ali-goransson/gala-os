@@ -6422,16 +6422,17 @@ Next:
    killed at 60 s in one job with nothing printed, 14-18 ms in the
    others; its steps are printed now) -- the stacks say whether a writer
    waits on something the suspended thread holds, which decides whether
-   its expectation narrows. `msvcrt_test`, which died with 0xc0000005 at
-   ntdll.dll+0x10f61 (a read just past a 64 KiB boundary) in every job
-   since the binary that added qsort_s and _set_error_mode, about 250 ms
-   in and before its first line reached the pipe, passes since its
-   stdout is unbuffered and its `_getdrive` check follows the current
-   directory's drive (the runner works on D:). It is in ci-passing.txt,
-   so if the crash returns it fails the job, which then shows the
-   section it was in and every thread's stack. What made the buffered
-   binary crash is not known; its `_dup2` onto fd 1 while stdout still
-   buffered output is the first candidate.
+   its expectation narrows. `msvcrt_test` dies with 0xc0000005 at
+   ntdll.dll+0x10f61 (a read of a wild address) in most jobs since the
+   binary that added qsort_s and _set_error_mode, and exits 0 in some.
+   Its unbuffered sections place the fault in its first one (sscanf,
+   _vsnprintf, setjmp/longjmp), and the faulting thread's stack is the
+   exception dispatcher faulting inside itself (ntdll+0x1662fe <
+   +0x129a8 < +0x102d9 < +0x10f61, again and again), so the fault that
+   started it is at the stack's outer end, which fault.py now shows
+   (the innermost and outermost frames of a deep stack). Its
+   `_getdrive` check follows the current directory's drive (the runner
+   works on D:). It is not in ci-passing.txt until it passes every job.
 4. **KB**'s rest: kernel32's exports of ntrt's runtime symbols
    (`__C_specific_handler`, `_fltused`, `mainCRTStartup`), which
    Windows' has not; the 32-bit kernel32/kernelbase split, asserted as

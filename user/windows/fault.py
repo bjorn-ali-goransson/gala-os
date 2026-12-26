@@ -216,7 +216,13 @@ SYMOPT_DEFERRED_LOADS = 0x4
 SYMOPT_FAIL_CRITICAL_ERRORS = 0x200
 SYMOPT_INCLUDE_32BIT_MODULES = 0x2000
 SYMOPT_NO_PROMPTS = 0x80000
-MAX_FRAMES = 48
+# A stack is walked to its end, or to WALK_LIMIT frames; the innermost
+# HEAD_FRAMES and the outermost TAIL_FRAMES are shown. Both ends matter:
+# a fault inside the exception dispatcher recurses until the stack runs
+# out, and the fault that started it is then only at the outer end.
+WALK_LIMIT = 8192
+HEAD_FRAMES = 32
+TAIL_FRAMES = 24
 
 
 class THREADENTRY32(C.Structure):
@@ -298,7 +304,8 @@ def where(h_process, addr):
 
 
 def walk(h_process, h_thread, wow64):
-    """The frames of a stopped thread, innermost first: `where` texts."""
+    """The frames of a stopped thread, innermost first: (number, `where`
+    text) pairs, with (None, note) where frames are left out."""
     raw = C.create_string_buffer(CONTEXT_SIZE_AMD64 + 16)
     ctx = (C.addressof(raw) + 15) & ~15  # CONTEXT is 16-byte aligned
     frame = STACKFRAME64()
@@ -306,7 +313,7 @@ def walk(h_process, h_thread, wow64):
         machine = IMAGE_FILE_MACHINE_I386
         C.c_uint32.from_address(ctx).value = WOW64_CONTEXT_FULL
         if not k32.Wow64GetThreadContext(h_thread, ctx):
-            return [f"(Wow64GetThreadContext failed, error {C.get_last_error()})"]
+            return [(None, f"(Wow64GetThreadContext failed, error {C.get_last_error()})")]
         pc = C.c_uint32.from_address(ctx + WOW64_EIP).value
         fp = C.c_uint32.from_address(ctx + WOW64_EBP).value
         sp = C.c_uint32.from_address(ctx + WOW64_ESP).value
@@ -314,7 +321,7 @@ def walk(h_process, h_thread, wow64):
         machine = IMAGE_FILE_MACHINE_AMD64
         C.c_uint32.from_address(ctx + AMD64_FLAGS).value = CONTEXT_FULL_AMD64
         if not k32.GetThreadContext(h_thread, ctx):
-            return [f"(GetThreadContext failed, error {C.get_last_error()})"]
+            return [(None, f"(GetThreadContext failed, error {C.get_last_error()})")]
         pc = C.c_uint64.from_address(ctx + AMD64_RIP).value
         fp = C.c_uint64.from_address(ctx + AMD64_RBP).value
         sp = C.c_uint64.from_address(ctx + AMD64_RSP).value
@@ -323,8 +330,8 @@ def walk(h_process, h_thread, wow64):
         getattr(frame, field).Mode = ADDR_MODE_FLAT
     table = C.cast(dbghelp.SymFunctionTableAccess64, C.c_void_p)
     module_base = C.cast(dbghelp.SymGetModuleBase64, C.c_void_p)
-    frames, seen = [], set()
-    while len(frames) < MAX_FRAMES:
+    pcs, seen = [], set()
+    while len(pcs) < WALK_LIMIT:
         if not dbghelp.StackWalk64(machine, h_process, h_thread, C.byref(frame), ctx,
                                    None, table, module_base, None):
             break
@@ -332,10 +339,27 @@ def walk(h_process, h_thread, wow64):
         if not pc or (pc, frame.AddrStack.Offset) in seen:
             break
         seen.add((pc, frame.AddrStack.Offset))
-        frames.append(where(h_process, pc))
-    if len(frames) == MAX_FRAMES:
-        frames.append(f"(more frames: the first {MAX_FRAMES} are shown)")
-    return frames or [f"(no frame: pc 0x{pc:x}, sp 0x{sp:x})"]
+        pcs.append(pc)
+    if not pcs:
+        return [(None, f"(no frame: pc 0x{pc:x}, sp 0x{sp:x})")]
+    return shown_frames(pcs, len(pcs) == WALK_LIMIT, lambda a: where(h_process, a))
+
+
+def shown_frames(pcs, cut, name):
+    """The (number, text) lines for a walked stack: all of it, or its
+    innermost HEAD_FRAMES and outermost TAIL_FRAMES with a note between;
+    `cut` says the walk stopped at WALK_LIMIT, not at the stack's end."""
+    keep = list(enumerate(pcs))
+    if len(pcs) > HEAD_FRAMES + TAIL_FRAMES:
+        hidden = len(pcs) - HEAD_FRAMES - TAIL_FRAMES
+        out = [(i, name(a)) for i, a in keep[:HEAD_FRAMES]]
+        out.append((None, f"({hidden} frames between are left out)"))
+        out.extend((i, name(a)) for i, a in keep[-TAIL_FRAMES:])
+    else:
+        out = [(i, name(a)) for i, a in keep]
+    if cut:
+        out.append((None, f"(the walk stopped at {WALK_LIMIT} frames: the stack goes on)"))
+    return out
 
 
 def stacks(h_process, pid, first=None, frozen=False):
@@ -380,9 +404,9 @@ def stacks(h_process, pid, first=None, frozen=False):
             label += f" (suspended before this capture: suspend count {before})"
         frames = walk(h_process, h, wow64)
         lines.append(label)
-        lines.extend(f"  #{i:<2} {f}" for i, f in enumerate(frames))
+        lines.extend(f"  #{i:<2} {f}" if i is not None else f"  {f}" for i, f in frames)
         if summary is None:
-            summary = f"thread {tid}: " + " < ".join(frames[:4])
+            summary = f"thread {tid}: " + " < ".join(f for _, f in frames[:4])
     for tid, h, before in held:
         if h is not None:
             if before != 0xFFFFFFFF:
