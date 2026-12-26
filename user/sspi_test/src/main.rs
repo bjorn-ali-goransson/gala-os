@@ -26,8 +26,9 @@
 //! answer); NTLM
 //! (the NTLM package's tokens here) then runs inside NegTokenResps, and
 //! the mechListMIC (NTLM's MakeSignature over the DER mechTypes) is
-//! answered with the server's, which VerifySignature takes; an altered or
-//! a missing mechListMIC fails (Windows' status for those not measured).
+//! answered with the server's, which VerifySignature takes; an altered
+//! mechListMIC fails (Windows' status not measured), a missing one is
+//! answered SEC_I_CONTINUE_NEEDED (Windows 11's answer).
 //! Schannel's package information
 //! (RPC id 14). The ANSI dispatch table (InitSecurityInterfaceA,
 //! version 1 on Windows 11 25H2, as programs built without UNICODE use it: curl for
@@ -710,8 +711,9 @@ fn ntlm_step(
 /// (MakeSignature over the DER mechTypes: the NTLM signature [MS-SPNG]
 /// 3.3.5.1 describes) as `mic` says. A right MIC is answered by
 /// accept-completed and the server's MIC, which VerifySignature takes; an
-/// altered or missing one fails the logon (Windows' status for those is
-/// not measured: any failure passes).
+/// altered one fails the logon (Windows' status not measured: any failure
+/// passes); a missing one is answered SEC_I_CONTINUE_NEEDED, as Windows
+/// 11 answers, its token written out.
 fn kerberos_first(
     c: &mut Checks,
     ntlm: &mut SecHandle,
@@ -828,6 +830,17 @@ fn kerberos_first(
         let mut qop = 0;
         // SAFETY: as above.
         c.eq(unsafe { VerifySignature(&mut ctx_n, &mut desc, 0, &mut qop) } as u64, SEC_E_OK)?;
+    } else if mic == Mic::Missing {
+        // A missing mechListMIC is not refused: Windows 11 answers
+        // SEC_I_CONTINUE_NEEDED (measured), its answer written out whole.
+        c.eq(r, SEC_I_CONTINUE_NEEDED)?;
+        let a = &answer.bytes[..answer.buffer.size as usize];
+        out(b"sspi_test: missing-MIC answer:");
+        for b in a {
+            out(&hex(u32::from(*b))[6..]);
+        }
+        out(b"\r\n");
+        c.eq(a[0].into(), 0xa1)?;
     } else {
         c.ok(r != SEC_E_OK && r != SEC_I_CONTINUE_NEEDED, r)?;
     }

@@ -9414,7 +9414,11 @@ through their public functions.
   client's first choice (RFC 4178 section 5), checked whenever sent
   (SEC_E_MESSAGE_ALTERED when wrong) and answered with the server's in
   the last NegTokenResp (accept-completed: AcceptSecurityContext returns
-  SEC_E_OK with that token). A server also takes NTLM's own tokens, as
+  SEC_E_OK with that token). An AUTHENTICATE without the required
+  mechListMIC is not refused: the server answers accept-incomplete
+  with its own MIC (SEC_I_CONTINUE_NEEDED, as Windows 11 answers,
+  measured) and waits for the client's in a NegTokenResp of its own,
+  which completes the context. A server also takes NTLM's own tokens, as
   Windows' Negotiate does; the NTLM package takes only its own. A
   client sends NTLM's own tokens, not SPNEGO's: with no Kerberos to
   offer, Windows 11's Negotiate client does the same off a domain
@@ -9422,8 +9426,9 @@ through their public functions.
   Windows is NTLMSSP's NEGOTIATE). Invariant: a Negotiate server
   context's state is NTLM's context (none while it waits for the
   NEGOTIATE) plus SPNEGO's phase and the client's mechTypes; messages
-  go through NTLM's. Not measured on Windows: the statuses for a wrong
-  or missing mechListMIC.
+  go through NTLM's. Not measured on Windows: the status for a wrong
+  mechListMIC (any failure passes) and the token Windows answers a
+  missing one with (sspi_test writes it out).
   Its contexts report NTLM as the negotiated package
   (QueryContextAttributesW SECPKG_ATTR_NEGOTIATION_INFO, complete or in
   progress; SECPKG_ATTR_PACKAGE_INFO).

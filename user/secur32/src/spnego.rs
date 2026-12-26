@@ -70,6 +70,10 @@ pub enum Phase {
     AwaitNegotiate,
     /// NTLM's exchange is running: its AUTHENTICATE is due.
     Ntlm,
+    /// Server: NTLM is done but the client's required mechListMIC did not
+    /// come with its AUTHENTICATE; the server sent its own and waits for
+    /// the client's (as Windows answers: SEC_I_CONTINUE_NEEDED).
+    AwaitMic,
     Done,
 }
 
@@ -375,6 +379,16 @@ pub fn accept_next(
     if resp.state == Some(REJECT) {
         return Err(Failure::LogonDenied);
     }
+    if neg.phase == Phase::AwaitMic {
+        let ctx = ntlm.as_mut().ok_or(Failure::InvalidToken)?;
+        let mic = resp.mic.ok_or(Failure::InvalidToken)?;
+        if ctx.verify_mic(neg.mech_types(), mic) != Some(true) {
+            return Err(Failure::MessageAltered);
+        }
+        neg.phase = Phase::Done;
+        let len = encode_resp(Some(ACCEPT_COMPLETED), false, None, None, out)?;
+        return Ok((len, true));
+    }
     let inner = resp.token.ok_or(Failure::InvalidToken)?;
     match neg.phase {
         Phase::AwaitNegotiate => {
@@ -397,8 +411,16 @@ pub fn accept_next(
                     }
                     Some(ctx.mic(types).ok_or(Failure::InvalidToken)?)
                 }
-                // Required when NTLM was not the client's first choice.
-                None if neg.mic_required => return Err(Failure::InvalidToken),
+                // Required when NTLM was not the client's first choice:
+                // the server's own goes first and the client's is waited
+                // for (Windows 11 answers a missing one with
+                // SEC_I_CONTINUE_NEEDED, measured in sspi_test).
+                None if neg.mic_required => {
+                    let mine = ctx.mic(types).ok_or(Failure::InvalidToken)?;
+                    neg.phase = Phase::AwaitMic;
+                    let len = encode_resp(Some(ACCEPT_INCOMPLETE), false, None, Some(&mine), out)?;
+                    return Ok((len, false));
+                }
                 None => None,
             };
             neg.phase = Phase::Done;
@@ -411,6 +433,6 @@ pub fn accept_next(
             )?;
             Ok((len, true))
         }
-        Phase::Done => Err(Failure::InvalidToken),
+        Phase::AwaitMic | Phase::Done => Err(Failure::InvalidToken),
     }
 }
