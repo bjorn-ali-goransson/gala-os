@@ -6412,12 +6412,16 @@ Next:
    killed at 60 s in one job with nothing printed, 14-18 ms in the
    others; its steps are printed now) -- the stacks say whether a writer
    waits on something the suspended thread holds, which decides whether
-   its expectation narrows; and `msvcrt_test`'s 0xc0000005 at
-   ntdll.dll+0x10f61 (a read just past a 64 KiB boundary, every job
+   its expectation narrows. `msvcrt_test`, which died with 0xc0000005 at
+   ntdll.dll+0x10f61 (a read just past a 64 KiB boundary) in every job
    since the binary that added qsort_s and _set_error_mode, about 250 ms
-   in and before its first line reached the pipe): its sections print
-   unbuffered now, and its `_getdrive` check, which expected C: where
-   the runner works on D:, follows the current directory's drive.
+   in and before its first line reached the pipe, passes since its
+   stdout is unbuffered and its `_getdrive` check follows the current
+   directory's drive (the runner works on D:). It is in ci-passing.txt,
+   so if the crash returns it fails the job, which then shows the
+   section it was in and every thread's stack. What made the buffered
+   binary crash is not known; its `_dup2` onto fd 1 while stdout still
+   buffered output is the first candidate.
 4. **KB**'s rest: kernel32's exports of ntrt's runtime symbols
    (`__C_specific_handler`, `_fltused`, `mainCRTStartup`), which
    Windows' has not; the 32-bit kernel32/kernelbase split, asserted as
