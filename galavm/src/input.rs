@@ -653,6 +653,7 @@ mod tests {
         ] {
             assert_eq!(key_named(name), Some(want), "{name}");
             // The kernel knows the key.
+            #[cfg(target_os = "linux")]
             if name != "meta_l" {
                 assert_ne!(kernel::scancode::vk_of(want.0, want.1), 0, "{name}");
             }

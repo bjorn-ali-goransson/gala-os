@@ -129,8 +129,9 @@ fn share_data(kind: u8, body: &[u8]) -> Vec<u8> {
     mcs_data(1003, &m)
 }
 
-fn begin(m: &Machine, protocols: u8) -> (TcpStream, Vec<u8>) {
-    let mut s = TcpStream::connect(m.at).unwrap();
+fn begin(at: SocketAddr, protocols: u8) -> (TcpStream, Vec<u8>) {
+    let mut s = TcpStream::connect(at).unwrap();
+    s.set_nodelay(true).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut ask = vec![0, 0xe0, 0, 0, 0, 0, 0];
     ask.extend(b"Cookie: mstshash=gala\r\n");
@@ -141,8 +142,8 @@ fn begin(m: &Machine, protocols: u8) -> (TcpStream, Vec<u8>) {
     (s, answer)
 }
 
-fn log_on(m: &Machine, password: &str, public: &[u8]) -> Result<Stream, Option<u32>> {
-    let (s, answer) = begin(m, 3);
+fn log_on(at: SocketAddr, password: &str, public: Option<&[u8]>) -> Result<Stream, Option<u32>> {
+    let (s, answer) = begin(at, 3);
     assert_eq!(answer, tpkt(&[14, 0xd0, 0, 0, 0x12, 0x34, 0, 2, 1, 8, 0, 2, 0, 0, 0]));
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
@@ -154,6 +155,12 @@ fn log_on(m: &Machine, password: &str, public: &[u8]) -> Result<Stream, Option<u
     let name = ServerName::try_from("galavm").unwrap();
     let conn = ClientConnection::new(Arc::new(config), name).unwrap();
     let mut s = StreamOwned::new(conn, s);
+    s.conn.complete_io(&mut s.sock).map_err(|_| None)?;
+    // A P-256 key is the 65 bytes before the certificate's extensions.
+    let seen = s.conn.peer_certificates().unwrap()[0].as_ref();
+    let bits = seen.windows(4).position(|w| w == [3, 66, 0, 4]).unwrap() + 3;
+    let public = public.unwrap_or(&seen[bits..bits + 65]).to_vec();
+    let public = &public[..];
     let hello = |token| Request { version: 6, token: Some(token), ..Request::default() };
     s.write_all(&hello(ntlm_client::negotiate()).write()).unwrap();
     let challenge = Request::receive(&mut s).unwrap().token.unwrap();
@@ -206,11 +213,12 @@ fn connect_initial() -> Vec<u8> {
 struct Client {
     s: Stream,
     picture: Vec<u32>,
+    width: usize,
 }
 
 impl Client {
-    fn new(m: &Machine) -> Client {
-        let mut s = log_on(m, "right", &m.public).ok().unwrap();
+    fn new(at: SocketAddr, password: &str) -> Client {
+        let mut s = log_on(at, password, None).ok().unwrap();
         s.write_all(&connect_initial()).unwrap();
         let answer = message(&mut s).unwrap();
         assert_eq!(answer[7..9], [0x7f, 0x66]);
@@ -254,7 +262,7 @@ impl Client {
                 size = Some((u16::from_le_bytes([b[8], b[9]]), u16::from_le_bytes([b[10], b[11]])));
             }
         }
-        assert_eq!(size, Some((200, 100)));
+        let (width, height) = size.map(|(w, h)| (usize::from(w), usize::from(h))).unwrap();
         assert_eq!(r.0.len(), 4);
 
         s.write_all(&mcs_data(1003, &[10, 0, 0x13, 0, 0xef, 3, 0, 0, 0, 0])).unwrap();
@@ -266,29 +274,35 @@ impl Client {
             assert_eq!(body(message(&mut s).unwrap())[14], kind);
         }
         assert_eq!(message(&mut s).unwrap(), [0, 0x80, 6, 5, 0, 0]);
-        Client { s, picture: vec![0xdead; 200 * 100] }
+        Client { s, picture: vec![0xdead; width * height], width }
     }
 
     /// Takes tiles until the picture is `want`; how many it took.
     fn see(&mut self, want: &[u32]) -> usize {
         let mut tiles = 0;
         while self.picture != want {
-            let m = message(&mut self.s).expect("the picture comes");
-            let mut r = Reader(&m);
-            r.take(3);
-            assert_eq!(r.u8(), Some(1));
-            assert_eq!(r.u16().map(usize::from), Some(r.0.len()));
-            let v: [usize; 11] = std::array::from_fn(|_| r.u16().unwrap().into());
-            let [1, 1, x, y, right, bottom, w, h, 32, 0x401, len] = v else { panic!("{v:x?}") };
-            assert_eq!((right, bottom, len), (x + w - 1, y + h - 1, r.0.len()));
-            assert_eq!(w % 4, 0);
-            let tile = planar::expand(w, h, r.0).unwrap();
-            for (j, row) in tile.chunks(w).enumerate() {
-                self.picture[(y + j) * 200 + x..][..w].copy_from_slice(row);
-            }
+            self.tile();
             tiles += 1;
         }
         tiles
+    }
+
+    /// Takes one tile; its bytes.
+    fn tile(&mut self) -> usize {
+        let m = message(&mut self.s).expect("the picture comes");
+        let mut r = Reader(&m);
+        r.take(3);
+        assert_eq!(r.u8(), Some(1));
+        assert_eq!(r.u16().map(usize::from), Some(r.0.len()));
+        let v: [usize; 11] = std::array::from_fn(|_| r.u16().unwrap().into());
+        let [1, 1, x, y, right, bottom, w, h, 32, 0x401, len] = v else { panic!("{v:x?}") };
+        assert_eq!((right, bottom, len), (x + w - 1, y + h - 1, r.0.len()));
+        assert_eq!(w % 4, 0);
+        let tile = planar::expand(w, h, r.0).unwrap();
+        for (j, row) in tile.chunks(w).enumerate() {
+            self.picture[(y + j) * self.width + x..][..w].copy_from_slice(row);
+        }
+        m.len()
     }
 }
 
@@ -307,7 +321,7 @@ fn a_client_sees_and_drives_the_machine() {
         want.clone()
     };
     let now = dot(3, 4, 0x00ff_8001);
-    let mut c = Client::new(&m);
+    let mut c = Client::new(m.at, "right");
     assert_eq!(c.see(&now), 8, "the whole screen: 4 x 2 tiles");
     // Then only what changes.
     let now = dot(199, 99, 0x0012_3456);
@@ -338,22 +352,22 @@ fn a_client_sees_and_drives_the_machine() {
     c.s.write_all(&tpkt(&[2, 0xf0, 0x80, 0x21, 0x80])).unwrap();
     assert_eq!(m.read(3), [8, 0, 0]);
     // And another may come.
-    Client::new(&m).see(&now);
+    Client::new(m.at, "right").see(&now);
 }
 
 #[test]
 fn nobody_gets_in_without_the_password() {
     let m = Machine::new("password");
     let began = Instant::now();
-    assert_eq!(log_on(&m, "wrong", &m.public).err(), Some(Some(0xc000_006d)));
-    assert_eq!(log_on(&m, "", &m.public).err(), Some(Some(0xc000_006d)));
+    assert_eq!(log_on(m.at, "wrong", None).err(), Some(Some(0xc000_006d)));
+    assert_eq!(log_on(m.at, "", None).err(), Some(Some(0xc000_006d)));
     // Another key seen: the connection just ends.
-    assert_eq!(log_on(&m, "right", &[4; 65]).err(), Some(None));
+    assert_eq!(log_on(m.at, "right", Some(&[4; 65])).err(), Some(None));
     assert!(began.elapsed() > Duration::from_millis(700), "guessing costs time");
-    assert!(log_on(&m, "right", &m.public).is_ok());
+    assert!(log_on(m.at, "right", Some(&m.public)).is_ok());
     // No network level authentication: told that it is needed.
     for protocols in [0, 1] {
-        let (_, answer) = begin(&m, protocols);
+        let (_, answer) = begin(m.at, protocols);
         assert_eq!(answer, tpkt(&[14, 0xd0, 0, 0, 0x12, 0x34, 0, 3, 0, 8, 0, 5, 0, 0, 0]));
     }
 }
@@ -378,4 +392,165 @@ fn nonsense_ends_the_connection() {
     }
     assert_eq!(pdu::connect_initial(&whole).unwrap().channels, ["rdpdr", "cliprdr"]);
     assert_eq!(make_password().unwrap().len(), 23);
+}
+
+/// Keeps the client's picture beside the measurements.
+fn save(c: &Client, name: &str) {
+    let path = std::env::temp_dir().join(format!("galavm-person-{name}.ppm"));
+    let mut ppm = format!("P6\n{} {}\n255\n", c.width, c.picture.len() / c.width).into_bytes();
+    c.picture.iter().for_each(|p| ppm.extend(&p.to_be_bytes()[1..]));
+    std::fs::write(&path, ppm).unwrap();
+    println!("the picture {name}: {}", path.display());
+}
+
+/// A person at a machine that runs already, timed: what they do, and how
+/// long until the client has the answer. `GALAVM_BENCH=<address>:<port>`,
+/// GALAVM_RDP_PASSWORD its password, a 1280x800 desktop with nothing open:
+/// `cargo test --release -p galavm a_person -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs a machine that runs"]
+fn a_person() {
+    let at = std::env::var("GALAVM_BENCH").unwrap().parse().unwrap();
+    let mut c = Client::new(at, &std::env::var("GALAVM_RDP_PASSWORD").unwrap());
+    // Tiles until none comes for `quiet`: the first's time, the last's,
+    // how many times something came, the tiles and their bytes.
+    let settle = |c: &mut Client, quiet: u64| {
+        let began = Instant::now();
+        let (mut first, mut last) = (None, Duration::ZERO);
+        let (mut tiles, mut bytes) = (0, 0);
+        loop {
+            let wait = Duration::from_millis(quiet);
+            c.s.sock.set_read_timeout(Some(wait)).unwrap();
+            let there = c.s.conn.process_new_packets().unwrap().plaintext_bytes_to_read() > 0
+                || c.s.sock.peek(&mut [0]).is_ok();
+            if !there {
+                return (first.unwrap_or_default(), last, tiles, bytes);
+            }
+            c.s.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            bytes += c.tile();
+            tiles += 1;
+            last = began.elapsed();
+            first.get_or_insert(last);
+        }
+    };
+    let put = |c: &mut Client, flags: u16, x: usize, y: usize| {
+        let [f, x, y] = [flags, x as u16, y as u16].map(u16::to_le_bytes);
+        c.s.write_all(&[1 << 2, 9, 1 << 5, f[0], f[1], x[0], x[1], y[0], y[1]]).unwrap();
+        c.s.flush().unwrap();
+    };
+    let say = |what: &str, mut r: Vec<(Duration, Duration, usize, usize)>| {
+        r.sort();
+        let (first, _, tiles, bytes) = r[r.len() / 2];
+        let mut ends: Vec<_> = r.iter().map(|r| r.1).collect();
+        ends.sort();
+        println!(
+            "{what:12} first {:>4} ms, done {:>4} ms (worst {:>4}), {tiles} tiles, {} KiB",
+            first.as_millis(),
+            ends[ends.len() / 2].as_millis(),
+            ends[ends.len() - 1].as_millis(),
+            bytes >> 10
+        );
+    };
+    say("whole screen", vec![settle(&mut c, 700)]);
+    put(&mut c, 0x800, 100, 100);
+    settle(&mut c, 300);
+    say(
+        "move",
+        (0..20)
+            .map(|n| {
+                put(&mut c, 0x800, 200 + 31 * n, 200 + 17 * n);
+                settle(&mut c, 80)
+            })
+            .collect(),
+    );
+    let click = |c: &mut Client, x, y| {
+        put(c, 0x800, x, y);
+        put(c, 0x9000, x, y);
+        put(c, 0x1000, x, y);
+    };
+    put(&mut c, 0x800, 640, 776);
+    settle(&mut c, 300);
+    let menu = (0..6)
+        .map(|_| {
+            click(&mut c, 640, 776);
+            settle(&mut c, 250)
+        })
+        .collect();
+    say("start menu", menu);
+    click(&mut c, 640, 776);
+    settle(&mut c, 400);
+    save(&c, "menu");
+    click(&mut c, 640, 776);
+    settle(&mut c, 400);
+    click(&mut c, 640, 776);
+    settle(&mut c, 400);
+    let keys = |c: &mut Client, scan: u8| {
+        c.s.write_all(&[2 << 2, 6, 0, scan, 1, scan]).unwrap();
+        settle(c, 150)
+    };
+    say("typing", [0x1e, 0x30, 0x2e, 0x20, 0x12].map(|k| keys(&mut c, k)).to_vec());
+    keys(&mut c, 1);
+    // The first pinned program, the Command Prompt, then dragged by its
+    // caption (GALAVM_CAPTION=<x>,<y>, read off the picture "opened").
+    click(&mut c, 640, 776);
+    settle(&mut c, 500);
+    click(&mut c, 414, 242);
+    say("open window", vec![settle(&mut c, 1500)]);
+    save(&c, "opened");
+    // Continuous movement, as a mouse of `hz` makes it: what is shown
+    // meanwhile, and how long the picture goes on after.
+    for (what, hz, drag) in
+        [("sweep", 60, false), ("sweep", 125, false), ("sweep", 1000, false), ("drag", 125, true)]
+    {
+        let (x0, y0) = std::env::var("GALAVM_CAPTION")
+            .ok()
+            .and_then(|p| p.split_once(',').map(|(x, y)| (x.parse().unwrap(), y.parse().unwrap())))
+            .unwrap_or((400, 120));
+        put(&mut c, 0x800, x0, y0);
+        settle(&mut c, 200);
+        if drag {
+            put(&mut c, 0x9000, x0, y0);
+        }
+        let at = c.s.sock.try_clone().unwrap();
+        at.set_read_timeout(Some(Duration::from_micros(1))).unwrap();
+        let (began, mut n) = (Instant::now(), 0);
+        let (mut shown, mut longest, mut bytes) = (0, Duration::ZERO, 0);
+        let mut before = began;
+        let seconds = Duration::from_secs(2);
+        while began.elapsed() < seconds {
+            let due = began.elapsed().as_micros() as usize * hz / 1_000_000;
+            if due >= n {
+                n = due + 1;
+                let step = n * 600 / hz % 1200;
+                let x = if step < 600 { step } else { 1200 - step };
+                put(&mut c, 0x800, x0 + x, y0 + x / 4);
+            }
+            let there = c.s.conn.process_new_packets().unwrap().plaintext_bytes_to_read() > 0
+                || at.peek(&mut [0]).is_ok();
+            if there {
+                c.s.sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                bytes += c.tile();
+                let now = Instant::now();
+                // Tiles that come together are one picture.
+                if now - before > Duration::from_millis(4) {
+                    shown += 1;
+                }
+                longest = longest.max(now - before);
+                before = now;
+                at.set_read_timeout(Some(Duration::from_micros(1))).unwrap();
+            }
+        }
+        let after = settle(&mut c, 250);
+        if drag {
+            put(&mut c, 0x1000, x0, y0);
+        }
+        println!(
+            "{what:5} {hz:>4} Hz {:>3} pictures/s, longest freeze {:>4} ms, {} KiB/s, goes on {} ms",
+            shown / 2,
+            longest.as_millis(),
+            bytes >> 11,
+            after.1.as_millis()
+        );
+    }
+    save(&c, "dragged");
 }

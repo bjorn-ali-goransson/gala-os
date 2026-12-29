@@ -237,9 +237,9 @@ fn check_screen(
     Ok(format!("xtask: the screen at rest: {last}, {quiet} times\n"))
 }
 
-pub fn galavm_test(filter: Option<&String>) -> Result {
+pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
     let Some(filter) = filter else {
-        return Err("usage: cargo xtask galavm-test <scenario>[,<scenario>...]".into());
+        return Err("usage: cargo xtask galavm-test [--release] <scenario>[,<scenario>...]".into());
     };
     let names: Vec<&str> = filter.split(',').collect();
     let mut selected: Vec<&Scenario> = Vec::new();
@@ -256,7 +256,7 @@ pub fn galavm_test(filter: Option<&String>) -> Result {
     if !Path::new("/dev/kvm").exists() {
         return Err("galavm-test needs KVM (/dev/kvm): galavm runs its machine on it".into());
     }
-    crate::build_kernel(false)?;
+    crate::build_kernel(release)?;
     crate::run_cmd(crate::cargo().args(["build", "--package", "galavm"]))?;
     let dir = crate::target_dir().join("galavm");
     fs::create_dir_all(&dir).map_err(|e| format!("creating {dir:?}: {e}"))?;
@@ -268,7 +268,7 @@ pub fn galavm_test(filter: Option<&String>) -> Result {
         // No framebuffer: as a BIOS boot's command line has it.
         let noscreen = if screen.is_some() { "" } else { " noscreen" };
         let tree = crate::make_iso_unchecked(
-            false,
+            release,
             &format!("galavm-{}", s.name),
             &format!("{}{noscreen}{}", s.cmdline, crate::events_flag()),
             &crate::extra_modules(s.name),
@@ -292,7 +292,7 @@ pub fn galavm_test(filter: Option<&String>) -> Result {
                     log.display(),
                     serial.trim_end()
                 );
-                eprint!("{}", crate::symbolize(false, &serial));
+                eprint!("{}", crate::symbolize(release, &serial));
                 let events = fs::read_to_string(&events).ok();
                 let facts = crate::triage::Facts {
                     scenario: s.name,

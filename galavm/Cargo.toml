@@ -22,5 +22,7 @@ kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Hypervisor", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
-[dev-dependencies]
+# The kernel's own parsers read what galavm writes (its hosted build is
+# Linux's; the other tests run on Windows too).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 kernel = { path = "../kernel", features = ["hosted"] }

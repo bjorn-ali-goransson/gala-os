@@ -633,6 +633,8 @@ mod tests {
         // The RSDP, HHDM-virtual, where the kernel's parser reads it.
         let rsdp = response(&mut ram, &r, at[5]);
         let rsdp = ram.read_u64(rsdp + 8).unwrap() - HHDM;
+        assert_eq!(ram.read(rsdp, 8).unwrap(), b"RSD PTR ");
+        #[cfg(target_os = "linux")]
         assert!(kernel::boot::acpi::parse_rsdp(&ram.read(rsdp, 36).unwrap()).is_ok());
 
         let ea = response(&mut ram, &r, at[6]);

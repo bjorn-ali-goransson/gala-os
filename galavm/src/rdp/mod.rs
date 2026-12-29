@@ -37,7 +37,7 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 
 use crate::input::{self, Input};
-use crate::screen::{Mode, Rect, Screen, Viewer};
+use crate::screen::{Mode, Pace, Rect, Screen, Viewer};
 use identity::Identity;
 use pdu::{Mcs, Said};
 use planar::TILE;
@@ -48,8 +48,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const STRANGERS: u32 = 8;
 /// Clients let in at once.
 const GUESTS: u32 = 8;
-/// How often the screen is looked at.
-const LOOK: Duration = Duration::from_millis(16);
+/// Tiles leave together, about this much at a time.
+const BATCH: usize = 16 << 10;
 
 pub struct Options {
     pub listen: SocketAddr,
@@ -285,14 +285,22 @@ impl Server {
                 let _ = tell.send(News::End(end));
             })
         };
-        let mut show = Show { tls, stream, mode: self.screen.mode(), sent: 0, pictures: 0 };
+        let mut show = Show {
+            tls,
+            stream,
+            mode: self.screen.mode(),
+            sent: 0,
+            pictures: 0,
+            slowest: Duration::ZERO,
+        };
         let end = show.run(&self.screen, &news);
         let _ = show.stream.shutdown(Shutdown::Both);
         let _ = reading.join();
         Ok(format!(
-            "{end}; {} s, {} pictures, {} KiB sent",
+            "{end}; {} s, {} pictures (the slowest {} ms to send), {} KiB sent",
             began.elapsed().as_secs(),
             show.pictures,
+            show.slowest.as_millis(),
             show.sent >> 10
         ))
     }
@@ -487,6 +495,8 @@ struct Show {
     mode: Mode,
     sent: u64,
     pictures: u64,
+    /// The longest a picture took to code and write: a slow line's sign.
+    slowest: Duration,
 }
 
 impl Show {
@@ -522,10 +532,11 @@ impl Show {
         news: &mpsc::Receiver<News>,
     ) -> String {
         let (mut ready, mut wanted, mut all) = (false, true, false);
+        let mut pace = Pace::default();
         loop {
-            let mut next = news.recv_timeout(LOOK);
+            pace.rest();
             loop {
-                match next {
+                match news.try_recv() {
                     Ok(News::Send(m)) => {
                         if let Err(e) = self.send(&m) {
                             return format!("the connection broke: {e}");
@@ -534,10 +545,9 @@ impl Show {
                     Ok(News::All) => (ready, all) = (true, true),
                     Ok(News::Wanted(yes)) => (wanted, all) = (yes, all | yes),
                     Ok(News::End(why)) => return why,
-                    Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return "ended".into(),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return "ended".into(),
                 }
-                next = news.recv_timeout(Duration::ZERO);
             }
             if !(ready && wanted) {
                 continue;
@@ -553,14 +563,18 @@ impl Show {
                 continue;
             }
             self.pictures += 1;
+            pace.show();
+            let began = Instant::now();
             if let Err(e) = self.picture(viewer, &rects) {
                 return format!("the connection broke: {e}");
             }
+            self.slowest = self.slowest.max(began.elapsed());
         }
     }
 
     fn picture(&mut self, viewer: &Viewer, rects: &[Rect]) -> io::Result<()> {
         let (tile, pitch) = (TILE as u32, self.mode.width as usize);
+        let mut batch = Vec::new();
         for r in rects {
             // Bitmaps are a multiple of 4 wide.
             let (left, right) =
@@ -572,10 +586,14 @@ impl Show {
                     let coded = planar::compress(width as usize, height as usize, |i, j| {
                         viewer.picture[(y as usize + j) * pitch + x as usize + i]
                     });
-                    self.send(&pdu::tile(x, y, width, height, &coded))?;
+                    batch.extend(pdu::tile(x, y, width, height, &coded));
+                    if batch.len() >= BATCH {
+                        self.send(&batch)?;
+                        batch.clear();
+                    }
                 }
             }
         }
-        Ok(())
+        if batch.is_empty() { Ok(()) } else { self.send(&batch) }
     }
 }

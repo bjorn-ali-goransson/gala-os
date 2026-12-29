@@ -14,6 +14,7 @@
 //! and kept per viewer: no viewer takes a change away from another.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::memory::LOW_END;
 
@@ -23,6 +24,43 @@ pub const BASE: u64 = LOW_END;
 const PAGE: usize = 4096;
 /// Sizes a screen may have (each side, in pixels).
 const SIDES: std::ops::RangeInclusive<u32> = 320..=3840;
+
+/// Between two looks at the screen: what a change after a quiet moment
+/// waits at most.
+const LOOK: Duration = Duration::from_millis(4);
+/// Between two pictures: 60 a second.
+const PICTURE: Duration = Duration::from_micros(16_667);
+
+/// When a viewer looks at the screen. Its waits are `thread::sleep`,
+/// which Windows ends to the millisecond; a wait with a timeout (a
+/// channel's, a condition variable's) or a window's timer ends on
+/// Windows' 15.6 ms clock tick, so 16 ms becomes 31.
+#[derive(Default)]
+pub struct Pace {
+    shown: Option<Instant>,
+}
+
+impl Pace {
+    /// How long the last picture still has.
+    fn left(&self) -> Duration {
+        self.shown.map_or(Duration::ZERO, |s| PICTURE.saturating_sub(s.elapsed()))
+    }
+
+    /// Waits until the screen is worth another look.
+    pub fn rest(&self) {
+        std::thread::sleep(LOOK.max(self.left()));
+    }
+
+    /// Whether another picture may be shown by now.
+    pub fn due(&self) -> bool {
+        self.left().is_zero()
+    }
+
+    /// A picture is being shown.
+    pub fn show(&mut self) {
+        self.shown = Some(Instant::now());
+    }
+}
 
 /// A screen's size in pixels; every pixel is 32 bits, 0x00RRGGBB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +305,30 @@ mod tests {
     use std::sync::Arc;
 
     const MODE: Mode = Mode { width: 1280, height: 800 };
+
+    /// The middle one of many waits, which a busy machine does not move:
+    /// a wait that ends on Windows' clock tick takes 15.6 ms or 31.
+    #[test]
+    fn looks_are_not_tied_to_the_clock_tick() {
+        let middle = |show: bool| {
+            let mut pace = Pace::default();
+            let mut took: Vec<_> = (0..41)
+                .map(|_| {
+                    let began = Instant::now();
+                    if show {
+                        pace.show();
+                    }
+                    pace.rest();
+                    began.elapsed()
+                })
+                .collect();
+            took.sort();
+            took[20]
+        };
+        let (quiet, moving) = (middle(false), middle(true));
+        assert!(quiet >= LOOK && quiet < Duration::from_millis(10), "{quiet:?}");
+        assert!(moving >= PICTURE && moving < Duration::from_millis(23), "{moving:?}");
+    }
 
     /// A screen whose "hypervisor" records the pages `put` writes.
     struct Fake {

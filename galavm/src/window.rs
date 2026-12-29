@@ -1,6 +1,9 @@
 //! The machine's screen in a window on Windows. A thread of its own looks
-//! at the screen 60 times a second; what changed (`screen::Viewer`) is all
-//! that is painted, so a static screen paints nothing. Closing the window
+//! at the screen every few milliseconds; what changed (`screen::Viewer`) is
+//! all that is painted, so a static screen paints nothing. A second thread
+//! says when to look, by a posted message: Windows' own timer messages, as
+//! its paint messages, come only once no input is left, so a moving mouse
+//! would hold the picture back. Closing the window
 //! ends the machine, as pulling a PC's plug does: nothing in it is saved
 //! (it has no disk yet).
 //!
@@ -13,7 +16,9 @@
 // the thread that made the window, with structures that outlive the call.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -29,20 +34,23 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::input::{self, Input};
-use crate::screen::{Screen, Viewer};
+use crate::screen::{Pace, Screen, Viewer};
 
-/// Milliseconds between two looks at the screen (60 a second).
-const LOOK_MS: u32 = 16;
+/// Posted to the window: look at the screen.
+const LOOK: u32 = WM_APP;
 const STYLE: WINDOW_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
 struct Shown {
     screen: Arc<Screen>,
     input: Arc<Input>,
     look: RefCell<Look>,
+    /// A `LOOK` is posted and not handled yet: there is never a second.
+    asked: Arc<AtomicBool>,
 }
 
 struct Look {
     viewer: Viewer,
+    pace: Pace,
     /// The host's pointer is over the picture.
     inside: bool,
     /// Parts of a wheel notch not sent yet (WHEEL_DELTA a notch).
@@ -57,8 +65,18 @@ pub fn open(screen: Arc<Screen>, input: Arc<Input>) -> Result<(), String> {
     let (tell, told) = mpsc::channel();
     let run = move || {
         let viewer = screen.viewer();
-        let look = Look { viewer, inside: false, wheel: 0, looks: 0, changed: 0, pixels: 0 };
-        let shown = Box::new(Shown { screen, input, look: RefCell::new(look) });
+        let look = Look {
+            viewer,
+            pace: Pace::default(),
+            inside: false,
+            wheel: 0,
+            looks: 0,
+            changed: 0,
+            pixels: 0,
+        };
+        let asked = Arc::new(AtomicBool::new(false));
+        let shown = Box::new(Shown { screen, input, look: RefCell::new(look), asked });
+        let began = Instant::now();
         let made = create(&shown);
         let ok = made.is_ok();
         let _ = tell.send(made);
@@ -75,7 +93,8 @@ pub fn open(screen: Arc<Screen>, input: Arc<Input>) -> Result<(), String> {
         }
         let l = shown.look.borrow();
         println!(
-            "galavm: window closed, the machine ends: {} looks at the screen, {} with changes, {} pixels painted; input: {}",
+            "galavm: window closed, the machine ends: {} s, {} looks at the screen, {} with changes, {} pixels painted; input: {}",
+            began.elapsed().as_secs(),
             l.looks,
             l.changed,
             l.pixels,
@@ -137,10 +156,19 @@ fn create(shown: &Shown) -> Result<(), String> {
         windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&raw mut r, STYLE, 0, 0, dpi);
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         SetWindowPos(hwnd, 0, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
-        if SetTimer(hwnd, 1, LOOK_MS, None) == 0 {
-            return Err(last_error("SetTimer"));
-        }
         ShowWindow(hwnd, SW_SHOW);
+        let asked = shown.asked.clone();
+        let ask = move || {
+            let pace = Pace::default();
+            // Until the window is gone.
+            while asked.swap(true, Ordering::AcqRel) || PostMessageW(hwnd, LOOK, 0, 0) != 0 {
+                pace.rest();
+            }
+        };
+        std::thread::Builder::new()
+            .name("window looks".into())
+            .spawn(ask)
+            .map_err(|e| format!("starting the thread that paces the window: {e}"))?;
     }
     println!("galavm: window: {}x{}", mode.width, mode.height);
     Ok(())
@@ -150,17 +178,23 @@ impl Shown {
     /// Brings the picture up to date and has what changed painted.
     fn look(&self, hwnd: HWND) {
         let mut l = self.look.borrow_mut();
+        if !l.pace.due() {
+            self.asked.store(false, Ordering::Release);
+            return;
+        }
         let update = match self.screen.update(&mut l.viewer) {
             Ok(u) => u,
             Err(e) => {
+                // `asked` stays set, so this is the last look.
                 println!("galavm: window: the screen is no longer followed: {e}");
-                // SAFETY: as the module says.
-                unsafe { KillTimer(hwnd, 1) };
                 return;
             }
         };
         l.looks += 1;
-        l.changed += u64::from(!update.rects.is_empty());
+        if !update.rects.is_empty() {
+            l.changed += 1;
+            l.pace.show();
+        }
         for r in &update.rects {
             l.pixels += u64::from(r.width) * u64::from(r.height);
             let (left, top) = (r.x as i32, r.y as i32);
@@ -169,6 +203,11 @@ impl Shown {
             // SAFETY: as the module says.
             unsafe { InvalidateRect(hwnd, &raw const area, 0) };
         }
+        drop(l);
+        // Now, not once the input is read. Nothing invalid, nothing done.
+        // SAFETY: as the module says.
+        unsafe { UpdateWindow(hwnd) };
+        self.asked.store(false, Ordering::Release);
     }
 
     /// Paints the picture; Windows clips it to what is invalid.
@@ -278,7 +317,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     // (a call here may send this window another message).
     let shown = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shown).as_ref() };
     match (msg, shown) {
-        (WM_TIMER, Some(s)) => s.look(hwnd),
+        (LOOK, Some(s)) => s.look(hwnd),
         (WM_PAINT, Some(s)) => s.paint(hwnd),
         (WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP, Some(s)) => s.key(wp as u16, lp),
         // The menu Alt and a letter would open.
