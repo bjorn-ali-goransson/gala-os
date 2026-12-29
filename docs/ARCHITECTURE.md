@@ -528,7 +528,8 @@ once:
   revision tag and each request by their magic numbers (8-byte aligned,
   as the protocol says) and answers bootloader info, firmware type
   (BIOS), command line, HHDM, memory map, executable address and file,
-  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer,
+  modules, date at boot, MP (the BSP alone), RSDP and, on a machine
+  with a screen, the framebuffer (without one it goes unanswered);
   SMBIOS and the EFI system table and memory map (it is no UEFI
   firmware) go unanswered (named in galavm's log). Every pointer in a
   response is an HHDM address.
@@ -579,11 +580,30 @@ once:
   request block when it has been built, the ports, BLAKE2B's vectors);
   `cargo xtask galavm-test <scenarios>` boots scenarios on KVM and
   judges them as boot-test does (CI's Linux job).
-- **Limits**: one processor; no framebuffer, disk, network or input; a
-  scenario that boots through UEFI under QEMU boots here with
-  `noscreen`; the kernel and modules must fit below 3 GiB; WHP has
-  not yet booted the kernel on a real machine (ROADMAP HV step 2's open
-  points).
+- **The screen** (`screen.rs`; `--screen <width>x<height>`): 32-bit
+  pixels in host memory of their own, mapped at 3 GiB, the start of the
+  device hole (framebuffer in the memory map; the direct map covers it),
+  which the guest writes with no exit. The hypervisor records the pages
+  written (KVM's dirty log, WHP's dirty bitmap). Whatever shows the
+  screen is a `Viewer` with a picture of its own: an update reads the
+  written pages alone, compares them with the picture and names the
+  rectangles that differ, so a static screen costs one query and a page
+  rewritten with what it held is no change. Invariants: reading the
+  record clears it, so `Screen::update` alone reads it and keeps it per
+  viewer; it is cleared before the pixels are read, so a write during
+  the read is in the next update; the record is detached before the
+  machine is deleted.
+- **The window** (`window.rs`, Windows, `--window`): a thread that looks
+  at the screen 60 times a second and has Windows paint the changed
+  rectangles; closing it ends the machine (status 0) and logs how many
+  looks found changes and the pixels painted.
+- **The monitor** (`monitor.rs`, `--monitor`): `screendump <file>` and
+  `changes` on standard input, a line back on standard error. Its
+  picture is a viewer's, kept as the window's is, so a screen check
+  tests the change tracking as well as the pixels.
+- **Limits**: one processor; no disk, network or input; a scenario
+  without a screen check that boots through UEFI under QEMU boots here
+  with `noscreen`; the kernel and modules must fit below 3 GiB.
 
 ## The web platform
 

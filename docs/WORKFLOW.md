@@ -347,8 +347,8 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test [filter]` | the program scenarios that `runs_in_um`, in gala-um; the filter reads as `boot-test`'s and matching nothing is an error |
-| `galavm-test <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no screen, disk or network yet: ARCHITECTURE "galavm"); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
-| (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
+| `galavm-test <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no input, disk or network yet: ARCHITECTURE "galavm"; a screen check runs up to its first step with input, the steps left out named); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
+| (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux, with `--window` its desktop in a window (a tree with a desktop: `target/galavm/desktop_at_boot-tree`, which `galavm-test desktop_at_boot` leaves) (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
 | `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser with its packages (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium, the Nginx package asked for and its page opened in a tab through the bridge), write the page bundle the website publishes, its packages beside it ("gala in WebAssembly", "The website") |
@@ -7459,6 +7459,10 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   linker, which rustc finds itself) and `RUSTFLAGS` set to anything
   (the variable, when set, replaces the target's `rustflags`; `-D
   warnings` is what CI's Windows job sets).
+- **With no network, `cargo` on Windows hangs without a word** when the
+  toolchain lacks a component `rust-toolchain.toml` lists: rustup's proxy
+  is downloading it. The toolchain's own `cargo`
+  (`~/.rustup/toolchains/<toolchain>/bin` first on PATH) does not ask.
 
 ### Windows behaviour gala must copy
 
