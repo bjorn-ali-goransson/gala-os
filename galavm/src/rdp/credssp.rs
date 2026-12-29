@@ -50,7 +50,12 @@ impl Request {
                 &token,
                 &octets(2, &self.credentials),
                 &octets(3, &self.key_proof),
-                &self.error.map_or(vec![], |e| element(context(4), &[&integer(e)])),
+                // An NTSTATUS, signed: Windows takes four bytes, and calls
+                // the five an unsigned one needs a bad message.
+                &self.error.map_or(vec![], |e| {
+                    let e = element(der::INTEGER, &[&e.to_be_bytes()]);
+                    element(context(4), &[&e])
+                }),
                 &octets(5, &self.nonce),
             ],
         )
@@ -217,6 +222,10 @@ mod tests {
         for n in 0..m.len() {
             assert!(Request::receive(&mut &m[..n]).is_err());
         }
+        // The answer to a wrong password, as Windows reads it.
+        let refusal = Request { version: 6, error: r.error, ..Request::default() }.write();
+        let want = [0x30, 13, 0xa0, 3, 2, 1, 6, 0xa4, 6, 2, 4, 0xc0, 0, 0, 0x6d];
+        assert_eq!(refusal, want);
         assert!(Request::receive(&mut &[0x30, 0x84, 0x7f, 0, 0, 0][..]).is_err());
     }
 }
