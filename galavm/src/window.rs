@@ -3,20 +3,32 @@
 //! that is painted, so a static screen paints nothing. Closing the window
 //! ends the machine, as pulling a PC's plug does: nothing in it is saved
 //! (it has no disk yet).
+//!
+//! While the window has the focus its keys are the guest's, Alt+F4 and
+//! F10 too; what Windows keeps for itself (Alt+Tab, Ctrl+Alt+Del) stays
+//! Windows'. The guest's pointer follows the host's, which is hidden over
+//! the picture: nothing is captured but while a button is held.
 
 // SAFETY (every block below): Win32 calls of Microsoft's documentation, on
 // the thread that made the window, with structures that outlive the call.
 
+use std::cell::RefCell;
 use std::sync::{Arc, mpsc};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_NUMLOCK, VK_PAUSE,
+    VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::input::{self, Input};
 use crate::screen::{Screen, Viewer};
 
 /// Milliseconds between two looks at the screen (60 a second).
@@ -25,19 +37,29 @@ const STYLE: WINDOW_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZ
 
 struct Shown {
     screen: Arc<Screen>,
+    input: Arc<Input>,
+    look: RefCell<Look>,
+}
+
+struct Look {
     viewer: Viewer,
+    /// The host's pointer is over the picture.
+    inside: bool,
+    /// Parts of a wheel notch not sent yet (WHEEL_DELTA a notch).
+    wheel: i32,
     looks: u64,
     changed: u64,
     pixels: u64,
 }
 
 /// Opens the window; returns once it is on the desktop, or why it is not.
-pub fn open(screen: Arc<Screen>) -> Result<(), String> {
+pub fn open(screen: Arc<Screen>, input: Arc<Input>) -> Result<(), String> {
     let (tell, told) = mpsc::channel();
     let run = move || {
         let viewer = screen.viewer();
-        let mut shown = Box::new(Shown { screen, viewer, looks: 0, changed: 0, pixels: 0 });
-        let made = create(&mut shown);
+        let look = Look { viewer, inside: false, wheel: 0, looks: 0, changed: 0, pixels: 0 };
+        let shown = Box::new(Shown { screen, input, look: RefCell::new(look) });
+        let made = create(&shown);
         let ok = made.is_ok();
         let _ = tell.send(made);
         if !ok {
@@ -51,9 +73,13 @@ pub fn open(screen: Arc<Screen>) -> Result<(), String> {
                 DispatchMessageW(&raw const m);
             }
         }
+        let l = shown.look.borrow();
         println!(
-            "galavm: window closed, the machine ends: {} looks at the screen, {} with changes, {} pixels painted",
-            shown.looks, shown.changed, shown.pixels
+            "galavm: window closed, the machine ends: {} looks at the screen, {} with changes, {} pixels painted; input: {}",
+            l.looks,
+            l.changed,
+            l.pixels,
+            shown.input.summary()
         );
         std::process::exit(0);
     };
@@ -68,7 +94,7 @@ fn last_error(what: &str) -> String {
     format!("{what}: {}", std::io::Error::last_os_error())
 }
 
-fn create(shown: &mut Shown) -> Result<(), String> {
+fn create(shown: &Shown) -> Result<(), String> {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (class, title) = (wide("galavm"), wide("gala"));
     let mode = shown.screen.mode();
@@ -104,7 +130,7 @@ fn create(shown: &mut Shown) -> Result<(), String> {
         if hwnd == 0 {
             return Err(last_error("CreateWindowExW"));
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw mut *shown) as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *shown) as isize);
         // The frame is made for the monitor's scale, known only now.
         let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
         let mut r = RECT { left: 0, top: 0, right: mode.width as i32, bottom: mode.height as i32 };
@@ -122,8 +148,9 @@ fn create(shown: &mut Shown) -> Result<(), String> {
 
 impl Shown {
     /// Brings the picture up to date and has what changed painted.
-    fn look(&mut self, hwnd: HWND) {
-        let update = match self.screen.update(&mut self.viewer) {
+    fn look(&self, hwnd: HWND) {
+        let mut l = self.look.borrow_mut();
+        let update = match self.screen.update(&mut l.viewer) {
             Ok(u) => u,
             Err(e) => {
                 println!("galavm: window: the screen is no longer followed: {e}");
@@ -132,10 +159,10 @@ impl Shown {
                 return;
             }
         };
-        self.looks += 1;
-        self.changed += u64::from(!update.rects.is_empty());
+        l.looks += 1;
+        l.changed += u64::from(!update.rects.is_empty());
         for r in &update.rects {
-            self.pixels += u64::from(r.width) * u64::from(r.height);
+            l.pixels += u64::from(r.width) * u64::from(r.height);
             let (left, top) = (r.x as i32, r.y as i32);
             let area =
                 RECT { left, top, right: left + r.width as i32, bottom: top + r.height as i32 };
@@ -147,6 +174,7 @@ impl Shown {
     /// Paints the picture; Windows clips it to what is invalid.
     fn paint(&self, hwnd: HWND) {
         let mode = self.screen.mode();
+        let l = self.look.borrow();
         // SAFETY: as the module says; the picture is `width * height`
         // pixels, which the header describes (top-down, 32 bits).
         unsafe {
@@ -169,23 +197,102 @@ impl Shown {
                 0,
                 0,
                 mode.height,
-                self.viewer.picture.as_ptr().cast(),
+                l.viewer.picture.as_ptr().cast(),
                 &raw const info,
                 DIB_RGB_COLORS,
             );
             EndPaint(hwnd, &raw const p);
         }
     }
+
+    /// A key message: its scan code is set 1's already.
+    fn key(&self, vk: u16, lp: LPARAM) {
+        let (scan, extended) = ((lp >> 16) as u8, lp & (1 << 24) != 0);
+        let down = lp & (1 << 31) == 0;
+        let (scan, extended) = match vk {
+            // The right Shift says it is extended, and is not; Num Lock
+            // says so too, to be told from Pause.
+            VK_SHIFT | VK_NUMLOCK => (scan, false),
+            // Pause is an E1 sequence gala does not read.
+            VK_PAUSE => return,
+            _ => (scan, extended),
+        };
+        // 0: made by a program (SendInput with no scan code).
+        if (1..0x80).contains(&scan) {
+            self.input.key(scan, extended, down);
+        }
+    }
+
+    fn mouse(&self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) {
+        let entered = !std::mem::replace(&mut self.look.borrow_mut().inside, true);
+        if entered {
+            self.input.lose_pointer();
+            // SAFETY: as the module says.
+            unsafe {
+                let mut t = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&raw mut t);
+            }
+        }
+        self.input.point_at(i32::from(lp as i16), i32::from((lp >> 16) as i16));
+        let (button, down) = match msg {
+            WM_LBUTTONDOWN => (input::LEFT, true),
+            WM_LBUTTONUP => (input::LEFT, false),
+            WM_RBUTTONDOWN => (input::RIGHT, true),
+            WM_RBUTTONUP => (input::RIGHT, false),
+            WM_MBUTTONDOWN => (input::MIDDLE, true),
+            WM_MBUTTONUP => (input::MIDDLE, false),
+            _ => return,
+        };
+        self.input.button(button, down);
+        // A drag goes on outside the window until every button is up
+        // (MK_LBUTTON, MK_RBUTTON, MK_MBUTTON).
+        // SAFETY: as the module says.
+        unsafe {
+            if down {
+                SetCapture(hwnd);
+            } else if wp & 0x13 == 0 {
+                ReleaseCapture();
+            }
+        }
+    }
+
+    fn wheel(&self, wp: WPARAM) {
+        let mut l = self.look.borrow_mut();
+        l.wheel += i32::from((wp >> 16) as i16);
+        let notches = l.wheel / WHEEL_DELTA as i32;
+        l.wheel -= notches * WHEEL_DELTA as i32;
+        if notches != 0 {
+            self.input.mouse(0, 0, notches);
+        }
+    }
 }
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: null, or the `Shown` `create` stored, which outlives the
-    // window; only this thread uses it, one message at a time (nothing
-    // called while it is borrowed sends this window a message).
-    let shown = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Shown).as_mut() };
+    // window; only this thread uses it, and only through shared references
+    // (a call here may send this window another message).
+    let shown = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shown).as_ref() };
     match (msg, shown) {
         (WM_TIMER, Some(s)) => s.look(hwnd),
         (WM_PAINT, Some(s)) => s.paint(hwnd),
+        (WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP, Some(s)) => s.key(wp as u16, lp),
+        // The menu Alt and a letter would open.
+        (WM_SYSCHAR, _) => {}
+        (WM_MOUSEMOVE..=WM_MBUTTONDBLCLK, Some(s)) => s.mouse(hwnd, msg, wp, lp),
+        (WM_MOUSEWHEEL, Some(s)) => s.wheel(wp),
+        (WM_MOUSELEAVE, Some(s)) => s.look.borrow_mut().inside = false,
+        (WM_KILLFOCUS, Some(s)) => s.input.release_all(),
+        // Over the picture the guest's pointer is the pointer.
+        (WM_SETCURSOR, Some(_)) if lp as u32 & 0xffff == HTCLIENT => {
+            // SAFETY: as the module says.
+            unsafe { SetCursor(0) };
+            return 1;
+        }
         // Every pixel is the picture's: nothing to erase.
         (WM_ERASEBKGND, _) => return 1,
         // SAFETY: as the module says.

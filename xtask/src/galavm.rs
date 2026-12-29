@@ -7,11 +7,10 @@
 //! galavm needs KVM (`/dev/kvm`); without it the command fails saying so.
 //! It runs the scenarios that need nothing galavm lacks so far: no
 //! disk, no network, x86-64, one processor's worth (galavm lists one
-//! processor). A scenario with a screen check gets a framebuffer and the
-//! check's steps through galavm's monitor, up to the first that sends
-//! input: galavm has no keyboard or mouse yet (ROADMAP HV step 3), and
-//! the steps left out are named in the result. Any other scenario boots
-//! as its BIOS boot would, with `noscreen`.
+//! processor). A scenario with a screen check gets a framebuffer, a
+//! keyboard and a mouse, and the check's steps through galavm's monitor,
+//! which answers an input once the guest has read it. Any other scenario
+//! boots as its BIOS boot would, with `noscreen`.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -20,13 +19,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::{Boot, PIXELS_WAIT, Result, RunFacts, Scenario, ScreenCheck, ScreenStep};
+use crate::{Boot, PIXELS_WAIT, Result, RunFacts, Scenario, ScreenCheck};
 
 /// Why galavm cannot run `name` yet, if it cannot.
 fn not_yet(name: &str) -> Option<&'static str> {
-    if crate::screen_check(name).is_some_and(|c| shown_steps(c).is_empty()) {
-        return Some("its screen check starts with input (galavm has no keyboard or mouse yet)");
-    }
     if crate::scenario_boot(name) == Boot::UefiAarch64 {
         return Some("an aarch64 scenario (galavm runs x86-64)");
     }
@@ -37,12 +33,6 @@ fn not_yet(name: &str) -> Option<&'static str> {
         return Some("needs a network (galavm has no virtio-net yet)");
     }
     None
-}
-
-/// The steps of `check` before the first that sends input.
-fn shown_steps(check: &'static ScreenCheck) -> &'static [ScreenStep] {
-    let n = check.steps.iter().take_while(|s| s.input.is_empty()).count();
-    &check.steps[..n]
 }
 
 fn galavm_binary() -> PathBuf {
@@ -160,7 +150,7 @@ impl Monitor {
     }
 }
 
-/// The steps of `check` that send no input, then that the screen comes to
+/// The steps of `check`, then that the screen comes to
 /// rest: galavm's window repaints what `changes` names, so a desktop
 /// nobody touches must have times with nothing written at all.
 fn check_screen(
@@ -180,9 +170,11 @@ fn check_screen(
         Ok(())
     };
     wait_for(check.marker)?;
-    let steps = shown_steps(check);
-    for (n, step) in steps.iter().enumerate() {
+    for (n, step) in check.steps.iter().enumerate() {
         wait_for(step.after)?;
+        for command in step.input {
+            monitor.ask(command).map_err(|e| format!("step {n}: {e}"))?;
+        }
         if step.pixels.is_empty() {
             continue;
         }
@@ -211,16 +203,7 @@ fn check_screen(
             return Err(format!("the screen never came to rest: last {last}"));
         }
     }
-    let left = check.steps.len() - steps.len();
-    let mut note = format!("xtask: the screen at rest: {last}, {quiet} times\n");
-    if left > 0 {
-        note += &format!("xtask: {left} steps with input NOT run (galavm has no input yet)\n");
-        eprintln!(
-            "xtask: galavm: {left} of {} screen steps need input: NOT run",
-            check.steps.len()
-        );
-    }
-    Ok(note)
+    Ok(format!("xtask: the screen at rest: {last}, {quiet} times\n"))
 }
 
 pub fn galavm_test(filter: Option<&String>) -> Result {

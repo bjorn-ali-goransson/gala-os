@@ -15,13 +15,17 @@
 //! - The ACPI PM timer (0x608): 3.579545 MHz from the host's monotonic
 //!   clock, 32 bits.
 //! - The CMOS clock (0x70, 0x71): the host's UTC time, BCD, 24-hour.
+//! - The PS/2 controller (0x60, 0x64), on a machine with a keyboard and
+//!   mouse (`input`); its reset line ends the machine.
 //! - PCI configuration mechanism #1 (0xcf8, 0xcfc): no devices (all ones).
 
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::acpi::PM_TIMER_PORT;
+use crate::input::{self, Input};
 
 const COM1: u16 = 0x3f8;
 const DEBUG_EXIT: u16 = 0xf4;
@@ -44,6 +48,7 @@ pub struct Ports {
     serial: Box<dyn Write + Send>,
     events: Option<Box<dyn Write + Send>>,
     phases: Option<Box<dyn Write + Send>>,
+    input: Option<Arc<Input>>,
     started: Instant,
     cmos_index: u8,
     scratch: u8,
@@ -60,6 +65,7 @@ impl Ports {
             serial,
             events,
             phases: None,
+            input: None,
             started: Instant::now(),
             cmos_index: 0,
             scratch: 0,
@@ -72,6 +78,12 @@ impl Ports {
     /// Writes the kernel's boot phases (port 0x403) to `phases`.
     pub fn with_phases(mut self, phases: Box<dyn Write + Send>) -> Ports {
         self.phases = Some(phases);
+        self
+    }
+
+    /// Gives the machine a keyboard and mouse.
+    pub fn with_input(mut self, input: Arc<Input>) -> Ports {
+        self.input = Some(input);
         self
     }
 
@@ -122,6 +134,18 @@ impl Ports {
                 self.pci_address = u32::from_le_bytes(data.try_into().unwrap_or([0; 4]));
             }
             0xcfc..=0xcff => {}
+            input::DATA | input::COMMAND if self.input.is_some() => {
+                let (Some(i), Some(&byte)) = (&self.input, data.first()) else {
+                    return Action::Continue;
+                };
+                if port == input::DATA {
+                    i.write(byte);
+                } else if i.command(byte) {
+                    self.notes.push("galavm: the guest restarts the machine: it ends here".into());
+                    return Action::Exit(0);
+                }
+                self.notes.extend(i.take_notes());
+            }
             // POST codes.
             0x80 => {}
             _ => self.note_unknown(port, true, data.len()),
@@ -142,6 +166,11 @@ impl Ports {
                 (ns * PM_TIMER_HZ / 1_000_000_000) as u64 & 0xffff_ffff
             }
             CMOS_DATA => u64::from(self.cmos()),
+            input::DATA | input::COMMAND if self.input.is_some() => {
+                self.input.as_ref().map_or(0xff, |i| {
+                    u64::from(if port == input::DATA { i.data() } else { i.status() })
+                })
+            }
             // No PCI device answers.
             0xcf8..=0xcff => u64::MAX,
             _ => {

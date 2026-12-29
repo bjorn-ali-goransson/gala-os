@@ -8,7 +8,8 @@
 //! KVM runs it on Linux (`kvm`), Windows Hypervisor Platform on Windows
 //! (`whp`, port I/O emulated by `portio`). The screen is a framebuffer
 //! (`screen`), shown in a window on Windows (`window`) and saved for
-//! tests through `monitor`.
+//! tests through `monitor`; the keyboard and mouse are a PS/2
+//! controller's (`input`), fed by the window and the monitor.
 
 pub mod acpi;
 pub mod blake2b;
@@ -16,6 +17,7 @@ pub mod boot;
 pub mod config;
 pub mod devices;
 pub mod elf;
+pub mod input;
 #[cfg(target_os = "linux")]
 pub mod kvm;
 pub mod memory;

@@ -7,7 +7,7 @@
 //! isa-debug-exit status (`(code << 1) | 1`, as QEMU's), or 2 when the
 //! machine fails (its reason on standard output and standard error).
 //!
-//! `--screen` gives the machine a framebuffer; `--window` (Windows) shows
+//! `--screen` gives the machine a framebuffer, a keyboard and a mouse; `--window` (Windows) shows
 //! it in a window (1280x800 unless `--screen` says otherwise), and closing
 //! the window ends the machine with status 0; `--monitor` takes commands
 //! on standard input (`monitor.rs`).
@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use galavm::input::Input;
 use galavm::screen::{Mode, Screen};
 
 const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--events <file>] \
@@ -139,12 +140,19 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     if let Some(p) = &o.phases {
         ports = ports.with_phases(create(p)?);
     }
+    let console = screen.clone().map(|s| {
+        let input = Arc::new(Input::new(s.mode()));
+        (s, input)
+    });
+    if let Some((_, input)) = &console {
+        ports = ports.with_input(input.clone());
+    }
     if o.monitor {
-        galavm::monitor::start(screen.clone())?;
+        galavm::monitor::start(console.clone())?;
     }
     #[cfg(windows)]
-    if let (true, Some(s)) = (o.window, &screen) {
-        galavm::window::open(s.clone())?;
+    if let (true, Some((s, input))) = (o.window, console) {
+        galavm::window::open(s, input)?;
     }
     backend::run(&mut ram, &report.entry, &mut ports, screen.as_deref(), &mut out)
 }
