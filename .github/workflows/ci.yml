@@ -270,7 +270,7 @@ jobs:
         run: cargo xtask test --no-boot --no-wasm
       - name: Scenarios on galavm, gala's own virtual machine program (KVM; ROADMAP HV)
         id: galavm
-        run: cargo xtask galavm-test hello,kernel32_test,thread_test,exception_test
+        run: cargo xtask galavm-test hello,kernel32_test,thread_test,exception_test,desktop_at_boot
       - name: Keep what explains a galavm failure (the serial logs, the events)
         if: failure() && steps.galavm.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

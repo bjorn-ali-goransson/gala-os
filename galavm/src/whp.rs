@@ -33,6 +33,7 @@ use crate::boot::Entry;
 use crate::devices::{Action, Ports};
 use crate::memory::Ram;
 use crate::portio;
+use crate::screen::{self, Screen};
 use crate::whpbits;
 
 /// Host memory for the guest's RAM: committed, zeroed by Windows, its
@@ -102,6 +103,7 @@ type MapGpaRange = unsafe extern "system" fn(
     u64,
     WHV_MAP_GPA_RANGE_FLAGS,
 ) -> HRESULT;
+type QueryDirtyBitmap = unsafe extern "system" fn(Partition, u64, u64, *mut u64, u32) -> HRESULT;
 type CreateVirtualProcessor = unsafe extern "system" fn(Partition, u32, u32) -> HRESULT;
 type DeleteVirtualProcessor = unsafe extern "system" fn(Partition, u32) -> HRESULT;
 type RunVirtualProcessor =
@@ -129,6 +131,7 @@ struct Api {
     delete_partition: DeletePartition,
     set_partition_property: SetPartitionProperty,
     map_gpa_range: MapGpaRange,
+    query_dirty_bitmap: QueryDirtyBitmap,
     create_virtual_processor: CreateVirtualProcessor,
     delete_virtual_processor: DeleteVirtualProcessor,
     run_virtual_processor: RunVirtualProcessor,
@@ -176,6 +179,7 @@ impl Api {
             delete_partition: function!("WHvDeletePartition", DeletePartition),
             set_partition_property: function!("WHvSetPartitionProperty", SetPartitionProperty),
             map_gpa_range: function!("WHvMapGpaRange", MapGpaRange),
+            query_dirty_bitmap: function!("WHvQueryGpaRangeDirtyBitmap", QueryDirtyBitmap),
             create_virtual_processor: function!(
                 "WHvCreateVirtualProcessor",
                 CreateVirtualProcessor
@@ -359,6 +363,7 @@ pub fn run(
     ram: &mut Ram,
     entry: &Entry,
     ports: &mut Ports,
+    screen: Option<&Screen>,
     log: &mut dyn Write,
 ) -> Result<i32, String> {
     let api = Api::load()?;
@@ -385,6 +390,25 @@ pub fn run(
             (api.map_gpa_range)(m.partition, host.add(off as usize).cast(), gpa, len, flags)
         };
         check(hr, &format!("WHvMapGpaRange of {gpa:#x}+{len:#x}"))?;
+    }
+    // Dropped before `m`, and so before the partition is deleted.
+    let mut _shown = None;
+    if let Some(s) = screen {
+        let len = s.mode().bytes();
+        let flags =
+            WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagTrackDirtyPages;
+        // SAFETY: the screen's own mapping, which outlives the partition.
+        let hr =
+            unsafe { (api.map_gpa_range)(m.partition, s.host().cast(), screen::BASE, len, flags) };
+        check(hr, "WHvMapGpaRange of the screen")?;
+        let (query, partition) = (api.query_dirty_bitmap, m.partition);
+        _shown = Some(s.attach(Box::new(move |pages| {
+            let size = size_of_val(pages) as u32;
+            // SAFETY: the bitmap and its size, a bit per page of the range;
+            // the partition lives as long as this is attached.
+            let hr = unsafe { query(partition, screen::BASE, len, pages.as_mut_ptr(), size) };
+            check(hr, "WHvQueryGpaRangeDirtyBitmap")
+        })));
     }
     // SAFETY: the partition, set up; processor 0 (APIC id 0).
     check(

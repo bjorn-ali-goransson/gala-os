@@ -5,13 +5,17 @@
 //! is ROADMAP HV step 2.
 
 use std::io::Write;
+use std::sync::Arc;
 
-use kvm_bindings::{KVM_MAX_CPUID_ENTRIES, kvm_segment, kvm_userspace_memory_region};
+use kvm_bindings::{
+    KVM_MAX_CPUID_ENTRIES, KVM_MEM_LOG_DIRTY_PAGES, kvm_segment, kvm_userspace_memory_region,
+};
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 
 use crate::boot::Entry;
 use crate::devices::{Action, Ports};
 use crate::memory::Ram;
+use crate::screen::{self, Screen};
 
 /// Anonymous host memory for the guest's RAM (zeroed by the host).
 pub struct Mapping {
@@ -119,6 +123,7 @@ pub fn run(
     ram: &mut Ram,
     entry: &Entry,
     ports: &mut Ports,
+    screen: Option<&Screen>,
     log: &mut dyn Write,
 ) -> Result<i32, String> {
     let kvm = Kvm::new().map_err(|e| format!("/dev/kvm: {e} (galavm needs KVM on Linux)"))?;
@@ -141,6 +146,31 @@ pub fn run(
         // the VM (dropped at the end of this function).
         unsafe { vm.set_user_memory_region(region) }
             .map_err(|e| format!("KVM_SET_USER_MEMORY_REGION: {e}"))?;
+    }
+    let vm = Arc::new(vm);
+    let mut _shown = None;
+    if let Some(s) = screen {
+        let (slot, len) = (ranges.len() as u32, s.mode().bytes());
+        let region = kvm_userspace_memory_region {
+            slot,
+            flags: KVM_MEM_LOG_DIRTY_PAGES,
+            guest_phys_addr: screen::BASE,
+            memory_size: len,
+            userspace_addr: s.host() as u64,
+        };
+        // SAFETY: the screen's own mapping, which outlives the VM: `screen`
+        // is borrowed for this whole function, and what is attached to it
+        // (the other owner of the VM) is dropped at its end.
+        unsafe { vm.set_user_memory_region(region) }
+            .map_err(|e| format!("KVM_SET_USER_MEMORY_REGION of the screen: {e}"))?;
+        let machine = vm.clone();
+        _shown = Some(s.attach(Box::new(move |pages| {
+            let log = machine
+                .get_dirty_log(slot, len as usize)
+                .map_err(|e| format!("KVM_GET_DIRTY_LOG: {e}"))?;
+            pages.iter_mut().zip(log).for_each(|(p, l)| *p = l);
+            Ok(())
+        })));
     }
     let mut vcpu = vm.create_vcpu(0).map_err(|e| format!("KVM_CREATE_VCPU: {e}"))?;
     let cpuid = kvm

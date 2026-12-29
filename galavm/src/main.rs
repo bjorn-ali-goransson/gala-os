@@ -1,23 +1,42 @@
-//! `galavm --tree <image tree> [--memory <MiB>] [--events <file>] [--phases <file>]`: boots
+//! `galavm --tree <image tree> [--memory <MiB>] [--events <file>] [--phases <file>]
+//! [--screen <width>x<height>] [--window] [--monitor]`: boots
 //! the tree's kernel (lib.rs), on KVM on Linux and on Windows Hypervisor
 //! Platform on Windows; `galavm --probe` (Windows) says whether the
 //! hypervisor can run it. The kernel's serial log and galavm's own
 //! `galavm:` lines go to standard output; the exit status is the guest's
 //! isa-debug-exit status (`(code << 1) | 1`, as QEMU's), or 2 when the
 //! machine fails (its reason on standard output and standard error).
+//!
+//! `--screen` gives the machine a framebuffer; `--window` (Windows) shows
+//! it in a window (1280x800 unless `--screen` says otherwise), and closing
+//! the window ends the machine with status 0; `--monitor` takes commands
+//! on standard input (`monitor.rs`).
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-const USAGE: &str =
-    "usage: galavm --tree <image tree> [--memory <MiB>] [--events <file>] [--phases <file>]";
+use galavm::screen::{Mode, Screen};
+
+const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--events <file>] \
+     [--phases <file>] [--screen <width>x<height>] [--window] [--monitor]";
+const DEFAULT_SCREEN: Mode = Mode { width: 1280, height: 800 };
+
+/// What the command line asks for besides the tree.
+#[derive(Default)]
+struct Options {
+    events: Option<PathBuf>,
+    phases: Option<PathBuf>,
+    screen: Option<Mode>,
+    window: bool,
+    monitor: bool,
+}
 
 fn main() -> ExitCode {
     let mut tree = None;
     let mut memory_mib: u64 = 2048;
-    let mut events = None;
-    let mut phases = None;
+    let mut o = Options::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -26,15 +45,26 @@ fn main() -> ExitCode {
                 Some(m) => memory_mib = m,
                 None => return usage(),
             },
-            "--events" => events = args.next().map(PathBuf::from),
-            "--phases" => phases = args.next().map(PathBuf::from),
+            "--events" => o.events = args.next().map(PathBuf::from),
+            "--phases" => o.phases = args.next().map(PathBuf::from),
+            "--screen" => match args.next().as_deref().map(Mode::parse) {
+                Some(Ok(mode)) => o.screen = Some(mode),
+                Some(Err(e)) => {
+                    eprintln!("galavm: {e}");
+                    return usage();
+                }
+                None => return usage(),
+            },
+            #[cfg(windows)]
+            "--window" => o.window = true,
+            "--monitor" => o.monitor = true,
             #[cfg(windows)]
             "--probe" => return probe(),
             _ => return usage(),
         }
     }
     let Some(tree) = tree else { return usage() };
-    match run(&tree, memory_mib, events, phases) {
+    match run(&tree, memory_mib, o) {
         Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(2)),
         Err(e) => {
             println!("galavm: error: {e}");
@@ -66,19 +96,22 @@ fn usage() -> ExitCode {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn run(
-    tree: &std::path::Path,
-    memory_mib: u64,
-    events: Option<PathBuf>,
-    phases: Option<PathBuf>,
-) -> Result<i32, String> {
+fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, String> {
     #[cfg(target_os = "linux")]
     use galavm::kvm as backend;
     #[cfg(windows)]
     use galavm::whp as backend;
     use galavm::{boot, devices::Ports, memory::Ram};
     let mut out = std::io::stdout();
-    let image = galavm::read_tree(tree)?;
+    let mut image = galavm::read_tree(tree)?;
+    image.screen = o.screen.or(o.window.then_some(DEFAULT_SCREEN));
+    let screen = match image.screen {
+        Some(mode) => {
+            let bytes = backend::Mapping::new(mode.bytes() as usize)?;
+            Some(Arc::new(Screen::new(mode, Box::new(bytes))?))
+        }
+        None => None,
+    };
     let size = memory_mib << 20;
     let mut ram = Ram::new(Box::new(backend::Mapping::new(size as usize)?), size);
     let report = boot::load(&mut ram, &image)?;
@@ -101,15 +134,22 @@ fn run(
     let create = |p: &PathBuf| -> Result<Box<dyn Write + Send>, String> {
         Ok(Box::new(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?))
     };
-    let events = events.as_ref().map(create).transpose()?;
+    let events = o.events.as_ref().map(create).transpose()?;
     let mut ports = Ports::new(Box::new(std::io::stdout()), events);
-    if let Some(p) = &phases {
+    if let Some(p) = &o.phases {
         ports = ports.with_phases(create(p)?);
     }
-    backend::run(&mut ram, &report.entry, &mut ports, &mut out)
+    if o.monitor {
+        galavm::monitor::start(screen.clone())?;
+    }
+    #[cfg(windows)]
+    if let (true, Some(s)) = (o.window, &screen) {
+        galavm::window::open(s.clone())?;
+    }
+    backend::run(&mut ram, &report.entry, &mut ports, screen.as_deref(), &mut out)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn run(_: &std::path::Path, _: u64, _: Option<PathBuf>, _: Option<PathBuf>) -> Result<i32, String> {
+fn run(_: &std::path::Path, _: u64, _: Options) -> Result<i32, String> {
     Err("galavm runs on Linux (KVM) and Windows (Windows Hypervisor Platform)".into())
 }

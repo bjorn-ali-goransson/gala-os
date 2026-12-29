@@ -6,7 +6,9 @@
 //! state the Limine protocol describes (`boot`), on a machine of RAM, local
 //! APICs and the few I/O ports the kernel touches (`devices`, `acpi`).
 //! KVM runs it on Linux (`kvm`), Windows Hypervisor Platform on Windows
-//! (`whp`, port I/O emulated by `portio`).
+//! (`whp`, port I/O emulated by `portio`). The screen is a framebuffer
+//! (`screen`), shown in a window on Windows (`window`) and saved for
+//! tests through `monitor`.
 
 pub mod acpi;
 pub mod blake2b;
@@ -17,10 +19,14 @@ pub mod elf;
 #[cfg(target_os = "linux")]
 pub mod kvm;
 pub mod memory;
+pub mod monitor;
 pub mod portio;
+pub mod screen;
 #[cfg(windows)]
 pub mod whp;
 pub mod whpbits;
+#[cfg(windows)]
+pub mod window;
 
 use std::path::Path;
 
@@ -50,6 +56,7 @@ pub fn read_tree(root: &Path) -> Result<boot::Image, String> {
         cmdline: entry.cmdline,
         modules,
         unix_time,
+        screen: None,
         cpus: 1,
     })
 }

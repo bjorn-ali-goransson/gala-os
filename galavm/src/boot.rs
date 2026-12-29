@@ -24,6 +24,7 @@
 use crate::acpi;
 use crate::elf::{self, Elf};
 use crate::memory::{self, Ram};
+use crate::screen::{self, Mode};
 
 pub const HHDM: u64 = 0xffff_8000_0000_0000;
 pub const BASE_REVISION: u64 = 6;
@@ -45,6 +46,7 @@ const DATE_AT_BOOT: [u64; 2] = [0x502746e184c088aa, 0xfbc5ec83e6327893];
 const MP: [u64; 2] = [0x95a67b819a1b857e, 0xa0b61b723b6a73e0];
 const EXECUTABLE_FILE: [u64; 2] = [0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69];
 const RSDP: [u64; 2] = [0xc5e77b6b397e7b43, 0x27637845accdcf3c];
+const FRAMEBUFFER: [u64; 2] = [0x9d5827dcd881dd75, 0xa3148604f6fab11b];
 
 /// LIMINE_MEMMAP_* types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +56,7 @@ pub enum Kind {
     AcpiReclaimable = 2,
     BootloaderReclaimable = 5,
     ExecutableAndModules = 6,
+    Framebuffer = 7,
 }
 
 /// A file Limine loads besides the kernel.
@@ -71,6 +74,8 @@ pub struct Image {
     pub modules: Vec<Module>,
     /// Seconds since 1970 (the date-at-boot response).
     pub unix_time: i64,
+    /// The screen at `screen::BASE`; None: no framebuffer.
+    pub screen: Option<Mode>,
     /// Processors in the MADT; the MP response lists the BSP alone, so
     /// the kernel starts the others itself (`arch::smp`).
     pub cpus: u32,
@@ -315,6 +320,9 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
     }
     memmap.push((kernel_phys, loaded_end - kernel_phys, Kind::ExecutableAndModules));
     memmap.push((loaded_end, low_end - loaded_end, Kind::Usable));
+    if let Some(mode) = image.screen {
+        memmap.push((screen::BASE, mode.bytes(), Kind::Framebuffer));
+    }
     if ram.size() > memory::LOW_END {
         memmap.push((memory::HIGH_START, ram.size() - memory::LOW_END, Kind::Usable));
     }
@@ -422,6 +430,27 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
                 ram,
                 &mut bump,
             )?),
+            FRAMEBUFFER => match image.screen {
+                Some(mode) => {
+                    // address, width, height, pitch; bpp 32 (u16), memory
+                    // model 1 (RGB), red, green and blue as (size, shift):
+                    // 0x00RRGGBB; no EDID.
+                    let fb = words(&[
+                        HHDM + screen::BASE,
+                        u64::from(mode.width),
+                        u64::from(mode.height),
+                        mode.pitch(),
+                        u64::from_le_bytes([32, 0, 1, 8, 16, 8, 8, 8]),
+                        0,
+                        0,
+                        0,
+                    ]);
+                    let fb = HHDM + put(ram, &mut bump, &fb, 8)?;
+                    let list = HHDM + put(ram, &mut bump, &words(&[fb]), 8)?;
+                    Some(response("framebuffer", words(&[0, 1, list]), ram, &mut bump)?)
+                }
+                None => None,
+            },
             _ => None,
         };
         match answer {
@@ -518,6 +547,7 @@ mod tests {
                 },
             ],
             unix_time: 1_797_157_230,
+            screen: None,
             cpus: 1,
         }
     }
@@ -643,6 +673,34 @@ mod tests {
         );
     }
 
+    /// The framebuffer as the kernel reads it (`kernel::boot::limine`),
+    /// its memory in the map and reached through the direct map.
+    #[test]
+    fn a_screen() {
+        let (elf, at) = kernel(&[FRAMEBUFFER, MEMMAP]);
+        let mut img = image(elf);
+        img.screen = Some(Mode { width: 1280, height: 800 });
+        let mut ram = Ram::zeroed(memory::LOW_END + (64 << 20));
+        let r = load(&mut ram, &img).unwrap();
+        assert!(r.unanswered.is_empty());
+        let n = r.memmap.len();
+        assert_eq!(r.memmap[n - 2], (screen::BASE, 4_096_000, Kind::Framebuffer));
+        assert_eq!(r.memmap[n - 1].0, memory::HIGH_START);
+        let f = response(&mut ram, &r, at[0]);
+        assert_eq!(ram.read_u64(f + 8), Some(1));
+        let list = ram.read_u64(f + 16).unwrap() - HHDM;
+        let fb = ram.read_u64(list).unwrap() - HHDM;
+        let field = |ram: &mut Ram, i: u64| ram.read_u64(fb + i * 8).unwrap();
+        assert_eq!(field(&mut ram, 0), HHDM + screen::BASE);
+        assert_eq!([1, 2, 3].map(|i| field(&mut ram, i)), [1280, 800, 5120]);
+        // bpp, memory model, then (size, shift) of red, green and blue.
+        assert_eq!(ram.read(fb + 32, 9).unwrap(), [32, 0, 1, 8, 16, 8, 8, 8, 0]);
+        assert_eq!(
+            translate(&mut ram, r.entry.cr3, HHDM + screen::BASE + 8),
+            Some((screen::BASE + 8, true, false))
+        );
+    }
+
     #[test]
     fn refuses_a_machine_too_small() {
         let (elf, _) = kernel(&[]);
@@ -670,10 +728,9 @@ mod tests {
         let mut ram = Ram::zeroed(512 << 20);
         let r = load(&mut ram, &image(elf)).unwrap();
         assert_eq!(r.answered.len(), 11, "{:?}", r.answered);
-        let framebuffer = [0x9d5827dcd881dd75, 0xa3148604f6fab11b];
         let smbios = [0x9e9046f11e095391, 0xaa4a520fefbde5ee];
         let efi_system_table = [0x5ceba5163eaaf6d6, 0x0a6981610cf65fcc];
         let efi_memmap = [0x7df62a431d6872d5, 0xa4fcdfb3e57306c8];
-        assert_eq!(r.unanswered, vec![framebuffer, smbios, efi_system_table, efi_memmap]);
+        assert_eq!(r.unanswered, vec![FRAMEBUFFER, smbios, efi_system_table, efi_memmap]);
     }
 }

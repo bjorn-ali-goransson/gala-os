@@ -6,22 +6,26 @@
 //!
 //! galavm needs KVM (`/dev/kvm`); without it the command fails saying so.
 //! It runs the scenarios that need nothing galavm lacks so far: no
-//! screen, no disk, no network, x86-64, one processor's worth (galavm
-//! lists one processor). A scenario that boots through UEFI under QEMU
-//! boots here as its BIOS boot would, with `noscreen`.
+//! disk, no network, x86-64, one processor's worth (galavm lists one
+//! processor). A scenario with a screen check gets a framebuffer and the
+//! check's steps through galavm's monitor, up to the first that sends
+//! input: galavm has no keyboard or mouse yet (ROADMAP HV step 3), and
+//! the steps left out are named in the result. Any other scenario boots
+//! as its BIOS boot would, with `noscreen`.
 
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
-use crate::{Boot, Result, RunFacts, Scenario};
+use crate::{Boot, PIXELS_WAIT, Result, RunFacts, Scenario, ScreenCheck, ScreenStep};
 
 /// Why galavm cannot run `name` yet, if it cannot.
 fn not_yet(name: &str) -> Option<&'static str> {
-    if crate::screen_check(name).is_some() {
-        return Some("needs a screen (galavm has no framebuffer yet)");
+    if crate::screen_check(name).is_some_and(|c| shown_steps(c).is_empty()) {
+        return Some("its screen check starts with input (galavm has no keyboard or mouse yet)");
     }
     if crate::scenario_boot(name) == Boot::UefiAarch64 {
         return Some("an aarch64 scenario (galavm runs x86-64)");
@@ -35,6 +39,12 @@ fn not_yet(name: &str) -> Option<&'static str> {
     None
 }
 
+/// The steps of `check` before the first that sends input.
+fn shown_steps(check: &'static ScreenCheck) -> &'static [ScreenStep] {
+    let n = check.steps.iter().take_while(|s| s.input.is_empty()).count();
+    &check.steps[..n]
+}
+
 fn galavm_binary() -> PathBuf {
     crate::target_dir().join("debug").join("galavm")
 }
@@ -44,13 +54,20 @@ fn galavm_binary() -> PathBuf {
 /// kernel's events (debugcon) go to `events`, its boot phases to `phases`.
 fn run(
     tree: &Path,
-    timeout: std::time::Duration,
+    timeout: Duration,
+    screen: Option<&'static ScreenCheck>,
+    stops: bool,
     log: &Path,
     events: &Path,
     phases: &Path,
 ) -> Result<(Option<i32>, String, f64)> {
     let t0 = Instant::now();
-    let mut child = Command::new(galavm_binary())
+    let mut command = Command::new(galavm_binary());
+    if screen.is_some() {
+        command.args(["--screen", "1280x800", "--monitor"]);
+        command.stdin(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let mut child = command
         .arg("--tree")
         .arg(tree)
         .arg("--events")
@@ -58,29 +75,152 @@ fn run(
         .arg("--phases")
         .arg(phases)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
         .spawn()
         .map_err(|e| format!("starting galavm: {e}"))?;
     let mut out = child.stdout.take().ok_or("galavm: no stdout")?;
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let heard = said.clone();
     let reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = out.read_to_end(&mut s);
-        s
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = out.read(&mut buf) {
+            heard.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
     });
+    let checked = screen.map(|c| {
+        let mut monitor = Monitor::new(&mut child)?;
+        check_screen(&mut monitor, c, &said, t0 + timeout, log)
+    });
+    // The check failed, or passed on a machine that does not end by
+    // itself (`stops`): it is stopped, as boot-test stops QEMU's.
+    let stop = match &checked {
+        Some(Ok(_)) => stops,
+        Some(Err(_)) => true,
+        None => false,
+    };
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("waiting for galavm: {e}"))? {
             break status.code();
         }
-        if t0.elapsed() > timeout {
+        if stop || t0.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
             break None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
     };
-    let serial = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    let _ = reader.join();
+    let mut serial = String::from_utf8_lossy(&said.lock().unwrap()).into_owned();
+    match checked {
+        Some(Ok(note)) => {
+            serial += &format!("\n{note}xtask: screen ok\n");
+            if stop {
+                serial += crate::STOPPED_LINE;
+            }
+        }
+        Some(Err(e)) => serial += &format!("\nxtask: screen: {e}\n"),
+        None => {}
+    }
     fs::write(log, &serial).map_err(|e| format!("writing {log:?}: {e}"))?;
     Ok((status, serial, t0.elapsed().as_secs_f64()))
+}
+
+/// galavm's `--monitor`: a command in, a line back.
+struct Monitor {
+    stdin: std::process::ChildStdin,
+    replies: mpsc::Receiver<String>,
+}
+
+impl Monitor {
+    fn new(child: &mut Child) -> Result<Monitor> {
+        let stdin = child.stdin.take().ok_or("galavm: no stdin")?;
+        let stderr = child.stderr.take().ok_or("galavm: no stderr")?;
+        let (send, replies) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(|l| l.ok()) {
+                // Anything else galavm says there is for whoever watches.
+                if !line.starts_with("ok ") && !line.starts_with("error: ") {
+                    eprintln!("{line}");
+                } else if send.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Monitor { stdin, replies })
+    }
+
+    fn ask(&mut self, command: &str) -> Result<String> {
+        writeln!(self.stdin, "{command}").map_err(|e| format!("galavm's monitor: {e}"))?;
+        let line = self
+            .replies
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|e| format!("galavm's monitor: {command}: no answer ({e})"))?;
+        line.strip_prefix("ok ")
+            .map(str::to_string)
+            .ok_or_else(|| format!("galavm's monitor: {command}: {line}"))
+    }
+}
+
+/// The steps of `check` that send no input, then that the screen comes to
+/// rest: galavm's window repaints what `changes` names, so a desktop
+/// nobody touches must have times with nothing written at all.
+fn check_screen(
+    monitor: &mut Monitor,
+    check: &'static ScreenCheck,
+    said: &Mutex<Vec<u8>>,
+    end: Instant,
+    log: &Path,
+) -> Result<String> {
+    let wait_for = |line: &str| -> Result {
+        while !String::from_utf8_lossy(&said.lock().unwrap()).contains(line) {
+            if Instant::now() > end {
+                return Err(format!("nothing printed {line:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    };
+    wait_for(check.marker)?;
+    let steps = shown_steps(check);
+    for (n, step) in steps.iter().enumerate() {
+        wait_for(step.after)?;
+        if step.pixels.is_empty() {
+            continue;
+        }
+        let ppm = log.with_extension(format!("screen{n}.ppm"));
+        let began = Instant::now();
+        loop {
+            monitor.ask(&format!("screendump {}", ppm.display()))?;
+            let (w, h, rgb) = crate::read_ppm(&ppm)?;
+            let r = crate::check_pixels(w, h, &rgb, step.pixels);
+            let _ = crate::ppm_to_png(&ppm, &ppm.with_extension("png"));
+            match r {
+                Ok(()) => break,
+                Err(e) if began.elapsed() > PIXELS_WAIT => return Err(format!("step {n}: {e}")),
+                Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            }
+        }
+    }
+    let began = Instant::now();
+    let mut quiet = 0;
+    let mut last = String::new();
+    while quiet < 5 {
+        std::thread::sleep(Duration::from_millis(100));
+        last = monitor.ask("changes")?;
+        quiet = if last == "pages 0 rects 0" { quiet + 1 } else { 0 };
+        if began.elapsed() > PIXELS_WAIT {
+            return Err(format!("the screen never came to rest: last {last}"));
+        }
+    }
+    let left = check.steps.len() - steps.len();
+    let mut note = format!("xtask: the screen at rest: {last}, {quiet} times\n");
+    if left > 0 {
+        note += &format!("xtask: {left} steps with input NOT run (galavm has no input yet)\n");
+        eprintln!(
+            "xtask: galavm: {left} of {} screen steps need input: NOT run",
+            check.steps.len()
+        );
+    }
+    Ok(note)
 }
 
 pub fn galavm_test(filter: Option<&String>) -> Result {
@@ -109,11 +249,14 @@ pub fn galavm_test(filter: Option<&String>) -> Result {
     let mut failed = Vec::new();
     for s in selected {
         let tree = dir.join(format!("{}-tree", s.name));
+        let screen = crate::screen_check(s.name);
+        let stops = s.exit_status == crate::XTASK_STOPS;
+        // No framebuffer: as a BIOS boot's command line has it.
+        let noscreen = if screen.is_some() { "" } else { " noscreen" };
         let tree = crate::make_iso_unchecked(
             false,
             &format!("galavm-{}", s.name),
-            // No framebuffer: as a BIOS boot's command line has it.
-            &format!("{} noscreen{}", s.cmdline, crate::events_flag()),
+            &format!("{}{noscreen}{}", s.cmdline, crate::events_flag()),
             &crate::extra_modules(s.name),
             &crate::trust::signing_for(s.name),
             crate::Output::ScenarioTree(&tree),
@@ -122,7 +265,7 @@ pub fn galavm_test(filter: Option<&String>) -> Result {
         let events = dir.join(format!("{}.events.jsonl", s.name));
         let phases = dir.join(format!("{}.phases.log", s.name));
         let (status, serial, secs) =
-            run(&tree, crate::scenario_timeout(s.name), &log, &events, &phases)?;
+            run(&tree, crate::scenario_timeout(s.name), screen, stops, &log, &events, &phases)?;
         let facts = RunFacts { iso: None, secs: Some(secs) };
         match crate::judge(s, status, status.is_none(), &serial, &facts) {
             Ok(()) => eprintln!("xtask: galavm test {:<20} ok  ({secs:.1}s)", s.name),
