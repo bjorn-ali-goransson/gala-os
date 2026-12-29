@@ -45,6 +45,33 @@ pub struct Regs {
     pub cr3: u64,
 }
 
+/// A register an I/O instruction writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    Rax,
+    Rcx,
+    Rsi,
+    Rdi,
+}
+
+/// The registers `access` writes, with their values in `regs`, and no
+/// other: any other is the guest's, and what an exit reports of it need
+/// not be its value (Windows says 0 for RCX, RSI and RDI at a plain `in`
+/// or `out`).
+pub fn written(access: Access, regs: &Regs) -> Vec<(Written, u64)> {
+    let mut out = Vec::new();
+    match (access.string, access.write) {
+        (false, true) => {}
+        (false, false) => out.push((Written::Rax, regs.rax)),
+        (true, true) => out.push((Written::Rsi, regs.rsi)),
+        (true, false) => out.push((Written::Rdi, regs.rdi)),
+    }
+    if access.string && access.rep {
+        out.push((Written::Rcx, regs.rcx));
+    }
+    out
+}
+
 /// RFLAGS.DF: string instructions step backwards.
 const DF: u64 = 1 << 10;
 
@@ -164,6 +191,17 @@ mod tests {
 
     fn access(port: u16, size: u8, write: bool, string: bool, rep: bool) -> Access {
         Access { port, size, write, string, rep }
+    }
+
+    #[test]
+    fn only_what_the_instruction_writes() {
+        use Written::*;
+        let regs = Regs { rax: 1, rcx: 2, rsi: 3, rdi: 4, ..Regs::default() };
+        let of = |write, string, rep| written(access(COM1, 1, write, string, rep), &regs);
+        assert_eq!(of(true, false, false), []);
+        assert_eq!(of(false, false, false), [(Rax, 1)]);
+        assert_eq!(of(true, true, false), [(Rsi, 3)]);
+        assert_eq!(of(false, true, true), [(Rdi, 4), (Rcx, 2)]);
     }
 
     #[test]

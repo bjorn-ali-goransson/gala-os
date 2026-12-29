@@ -486,37 +486,38 @@ pub fn run(
                 let access = whpbits::io_access(info, io.PortNumber)?;
                 let mut regs = portio::Regs {
                     rax: io.Rax,
-                    rcx: io.Rcx,
-                    rsi: io.Rsi,
-                    rdi: io.Rdi,
                     rflags: vp.Rflags,
                     ds_base: io.Ds.Base,
                     es_base: io.Es.Base,
-                    cr3: 0,
+                    ..portio::Regs::default()
                 };
+                // The exit's own RCX, RSI and RDI are zeros unless the
+                // instruction is a string one: they are read from the
+                // processor, and only then.
                 if access.string {
-                    regs.cr3 = m.get([WHvX64RegisterCr3])?[0];
+                    [regs.rcx, regs.rsi, regs.rdi, regs.cr3] = m.get([
+                        WHvX64RegisterRcx,
+                        WHvX64RegisterRsi,
+                        WHvX64RegisterRdi,
+                        WHvX64RegisterCr3,
+                    ])?;
                 }
                 let action = portio::emulate(access, &mut regs, ram, ports)
                     .map_err(|e| format!("{e}: {}", m.state()))?;
                 // The instruction is done: past it, with what it changed.
                 let rip = vp.Rip + whpbits::instruction_length(vp._bitfield);
-                m.set(
-                    &[
-                        WHvX64RegisterRip,
-                        WHvX64RegisterRax,
-                        WHvX64RegisterRcx,
-                        WHvX64RegisterRsi,
-                        WHvX64RegisterRdi,
-                    ],
-                    &[
-                        reg64(rip),
-                        reg64(regs.rax),
-                        reg64(regs.rcx),
-                        reg64(regs.rsi),
-                        reg64(regs.rdi),
-                    ],
-                )?;
+                let mut names = vec![WHvX64RegisterRip];
+                let mut values = vec![reg64(rip)];
+                for (register, value) in portio::written(access, &regs) {
+                    names.push(match register {
+                        portio::Written::Rax => WHvX64RegisterRax,
+                        portio::Written::Rcx => WHvX64RegisterRcx,
+                        portio::Written::Rsi => WHvX64RegisterRsi,
+                        portio::Written::Rdi => WHvX64RegisterRdi,
+                    });
+                    values.push(reg64(value));
+                }
+                m.set(&names, &values)?;
                 action
             }
             WHvRunVpExitReasonX64Halt => {

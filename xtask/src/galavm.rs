@@ -138,6 +138,17 @@ impl Monitor {
         Ok(Monitor { stdin, replies })
     }
 
+    /// Whether galavm has closed its end (it exited): its last lines read,
+    /// nothing more can come.
+    fn ended(&self) -> bool {
+        loop {
+            match self.replies.recv_timeout(Duration::from_secs(1)) {
+                Ok(_) => {}
+                Err(e) => return e == mpsc::RecvTimeoutError::Disconnected,
+            }
+        }
+    }
+
     fn ask(&mut self, command: &str) -> Result<String> {
         writeln!(self.stdin, "{command}").map_err(|e| format!("galavm's monitor: {e}"))?;
         let line = self
@@ -148,6 +159,11 @@ impl Monitor {
             .map(str::to_string)
             .ok_or_else(|| format!("galavm's monitor: {command}: {line}"))
     }
+}
+
+/// A step that may end the machine: input, and nothing to see after it.
+fn ends_it(step: &crate::ScreenStep) -> bool {
+    !step.input.is_empty() && step.pixels.is_empty()
 }
 
 /// The steps of `check`, then that the screen comes to
@@ -172,8 +188,16 @@ fn check_screen(
     wait_for(check.marker)?;
     for (n, step) in check.steps.iter().enumerate() {
         wait_for(step.after)?;
-        for command in step.input {
-            monitor.ask(command).map_err(|e| format!("step {n}: {e}"))?;
+        for (i, command) in step.input.iter().enumerate() {
+            let Err(e) = monitor.ask(command) else { continue };
+            // The last input often ends the program (Esc, Ctrl+Q), and
+            // with qemu_exit the machine, before it is answered: the exit
+            // status and the expected lines say whether it did its work.
+            let last = n + 1 == check.steps.len() && i + 1 == step.input.len();
+            if last && step.pixels.is_empty() && monitor.ended() {
+                return Ok(format!("xtask: step {n}: the last input ended the machine\n"));
+            }
+            return Err(format!("step {n}: {e}"));
         }
         if step.pixels.is_empty() {
             continue;
@@ -197,7 +221,14 @@ fn check_screen(
     let mut last = String::new();
     while quiet < 5 {
         std::thread::sleep(Duration::from_millis(100));
-        last = monitor.ask("changes")?;
+        last = match monitor.ask("changes") {
+            Ok(said) => said,
+            // As above, a moment later: the input was answered first.
+            Err(_) if check.steps.last().is_some_and(ends_it) && monitor.ended() => {
+                return Ok("xtask: the last input ended the machine\n".into());
+            }
+            Err(e) => return Err(e),
+        };
         quiet = if last == "pages 0 rects 0" { quiet + 1 } else { 0 };
         if began.elapsed() > PIXELS_WAIT {
             return Err(format!("the screen never came to rest: last {last}"));
