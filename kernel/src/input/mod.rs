@@ -659,7 +659,9 @@ fn deliver(dx: i64, dy: i64, buttons: u8) {
 /// delivered at once with its own move, after the moves before it. A
 /// later move is never folded into a press or release: a release taken
 /// late would otherwise land where the pointer went next (a drag ending
-/// there, a click missing its target).
+/// there, a click missing its target). Nor are moves that turn back on
+/// an axis: the pointer stops at the screen's edges, so what the first
+/// went past an edge must not be taken off the second.
 #[derive(Default)]
 struct Coalescer {
     /// The buttons as last delivered.
@@ -672,6 +674,11 @@ impl Coalescer {
     fn packet(&mut self, dx: i64, dy: i64, buttons: u8, out: &mut impl FnMut(i64, i64, u8)) {
         if buttons == self.held {
             let (x, y) = self.moves.unwrap_or((0, 0));
+            if x * dx < 0 || y * dy < 0 {
+                self.flush(out);
+                self.moves = Some((dx, dy));
+                return;
+            }
             self.moves = Some((x + dx, y + dy));
         } else {
             self.flush(out);
@@ -866,6 +873,21 @@ mod tests {
         // The drag's moves summed, the release at their end, the next moves
         // summed, the press where they end.
         assert_eq!(got, [(100, 100, 1), (0, 0, 0), (-300, 381, 0), (0, 0, 1)]);
+    }
+
+    #[test]
+    fn a_move_past_an_edge_and_back_is_two() {
+        // To the corner and out of it, read in one go: the pointer stops
+        // at the edges, so each way counts from where the last one ended.
+        let mut m = Coalescer::default();
+        let mut at = (640i64, 400i64);
+        let mut out =
+            |dx: i64, dy: i64, _| at = ((at.0 + dx).clamp(0, 1279), (at.1 + dy).clamp(0, 799));
+        for (dx, dy) in [(-255, -255), (-255, -255), (-255, -255), (300, 0), (0, 200), (5, -10)] {
+            m.packet(dx, dy, 0, &mut out);
+        }
+        m.flush(&mut out);
+        assert_eq!(at, (305, 190));
     }
 
     #[test]

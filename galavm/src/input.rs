@@ -304,9 +304,10 @@ impl State {
             Event::Mouse { dx: x, dy: y, dz: z, buttons: b },
         ) = (self.events.back_mut(), e)
             && *buttons == b
-            // Never into a move that goes to an edge: what is past the
-            // edge is lost there, and must not be taken off this one.
-            && (dx.abs() < 300 && dy.abs() < 300)
+            // Nor moves that turn back: the guest's pointer stops at the
+            // screen's edges, so past one, there and back is not nothing.
+            && *dx * x >= 0
+            && *dy * y >= 0
             && (*dx, *dy) != (0, 0)
         {
             (*dx, *dy, *dz) = (*dx + x, *dy + y, *dz + z);
@@ -570,8 +571,9 @@ mod tests {
         i.mouse(300, -300, 0);
         assert_eq!(packets(&i), [(255, -255, 0, 0), (45, -45, 0, 0)]);
         i.mouse(3, 4, 0);
+        i.mouse(5, 6, 0);
         i.mouse(5, -6, 0);
-        assert_eq!(packets(&i), [(8, -2, 0, 0)]);
+        assert_eq!(packets(&i), [(8, 10, 0, 0), (5, -6, 0, 0)]);
         i.mouse(0, 0, 1);
         i.mouse(0, 0, -9);
         assert_eq!(packets(&i), [(0, 0, 1, 0), (0, 0, -7, 0), (0, 0, -2, 0)]);

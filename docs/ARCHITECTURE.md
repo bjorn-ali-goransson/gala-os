@@ -551,7 +551,8 @@ once:
   OBSERVABILITY "Early boot", to a file with `--phases`), the PM timer (the host's
   monotonic clock at 3.579545 MHz), the CMOS clock (UTC, BCD), PCI
   configuration (no devices). Every other port reads all ones, as an
-  empty bus does (the i8042 then reads as absent), and its first access
+  empty bus does (on a machine without a screen the i8042 too, which
+  then reads as absent), and its first access
   is logged (`galavm: port 0x..: a read of N byte(s) to a port galavm
   does not model`), and so is any MMIO access outside RAM.
 - **The backends**: `kvm.rs` (rust-vmm's `kvm-ioctls`) makes the VM, its
@@ -571,7 +572,10 @@ once:
   `portio.rs` performs it (IN/OUT on RAX, INS/OUTS through the guest's
   page tables, REP on RCX, DF backwards, an exit port stopping a
   string where it is) and galavm moves RIP past it by the exit's
-  instruction length. A HLT exit with interrupts on runs the processor
+  instruction length. Invariant: only the registers the instruction
+  writes are written back (`portio::written`), and a string
+  instruction's RCX, RSI and RDI are read from the processor: the exit
+  reports them as 0 for a plain IN or OUT. A HLT exit with interrupts on runs the processor
   again (the hypervisor's APIC wakes it); with them off, or an access
   outside RAM (no MMIO emulation yet), a triple fault or an exit it
   does not handle, galavm ends with the registers.
@@ -600,8 +604,25 @@ once:
 - **The monitor** (`monitor.rs`, `--monitor`): `screendump <file>` and
   `changes` on standard input, a line back on standard error. Its
   picture is a viewer's, kept as the window's is, so a screen check
-  tests the change tracking as well as the pixels.
-- **Limits**: one processor; no disk, network or input; a scenario
+  tests the change tracking as well as the pixels. `sendkey`,
+  `mouse_move` and `mouse_button` are QEMU's commands of those names;
+  each is answered once the guest has read it, so nothing is paced by
+  time.
+- **Input** (`input.rs`; a machine with a screen has it): the i8042
+  gala polls, with a keyboard (scan code set 1) and a wheel mouse
+  behind it. The window and the monitor put events in one queue, in
+  order; they become bytes as the guest reads, so no 16-byte buffer
+  overflows. The window's mouse is not captured: a PS/2 mouse says only
+  how far it moved, so when the host's pointer comes over the picture
+  the guest's is pushed into the top left corner and followed from
+  there, one pixel for one. Moves are merged only when neither axis
+  turns back, here and in the kernel (`Coalescer`), because the pointer
+  stops at the edges. Losing the focus lets go of every key and button.
+  At its end the window logs the events sent and dropped; commands the
+  controller does not know are logged as they come.
+- **Limits**: one processor; no disk or network; no Pause key; Windows
+  keeps Alt+Tab, Ctrl+Alt+Del and opens its own Start menu on the
+  Windows key; a scenario
   without a screen check that boots through UEFI under QEMU boots here
   with `noscreen`; the kernel and modules must fit below 3 GiB.
 
@@ -16627,7 +16648,8 @@ session's is shown by nothing unless GalaSession attaches a presenter
   summed per poll (`Coalescer`); a packet that changes the buttons goes
   to the desktop at once with its own move, so a press or release taken
   late still lands where it happened (a later move is never folded into
-  it); set 1 codes (E0 for extended keys) map to virtual
+  it), and so does a move that turns back on an axis (the pointer stops
+  at the edges, so the sum of the two would end elsewhere); set 1 codes (E0 for extended keys) map to virtual
   keys. The input thread turns on an IntelliMouse-compatible wheel (the
   sample-rate knock 200, 100, 80, then device id 3: 4-byte packets, the
   fourth byte's low nibble the signed movement, positive towards the
