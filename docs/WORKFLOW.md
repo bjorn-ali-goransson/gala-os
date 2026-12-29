@@ -347,8 +347,8 @@ alone prints the usage.
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
 | `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
 | `um-test [filter]` | the program scenarios that `runs_in_um`, in gala-um; the filter reads as `boot-test`'s and matching nothing is an error |
-| `galavm-test <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no disk or network yet: ARCHITECTURE "galavm"; a screen check's steps run, input included); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
-| (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux, with `--window` its desktop in a window (a tree with a desktop: `target/galavm/desktop_at_boot-tree`, which `galavm-test desktop_at_boot` leaves); `--rdp 127.0.0.1:3390` serves it to Remote Desktop clients (on Linux too; user `gala`, the password printed, or GALAVM_RDP_PASSWORD's, or `--rdp-password-file`'s first line; `0.0.0.0:3390` for other computers) (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
+| `galavm-test [--release] <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no disk or network yet: ARCHITECTURE "galavm"; a screen check's steps run, input included); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
+| (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux, with `--window` its desktop in a window (a tree with a desktop and programs to start: `target/galavm/cmd_prompt-tree`, which `galavm-test --release cmd_prompt` leaves; `desktop_at_boot-tree` has the desktop alone, its tiles start nothing; without `--release` the kernel is a test build, whose drawing is slow); `--rdp 127.0.0.1:3390` serves it to Remote Desktop clients (on Linux too; user `gala`, the password printed, or GALAVM_RDP_PASSWORD's, or `--rdp-password-file`'s first line; `0.0.0.0:3390` for other computers) (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
 | `um-test --interp [filter]` | the same programs with their code interpreted (`um --interp`): the ratchet `INTERP_PROGRAMS`, or what the filter names |
 | `x64emu-decode-check [file...]` | the x86-64 interpreter's decoder against objdump on every instruction of gala's own x64 and x86 binaries in user/bin ("The x86-64 interpreter") |
 | `wasm`, `wasm-test [filter]`, `wasm-serve [--port N] [--run=<program>.exe] [--check]`, `wasm-page <dir>` | gala in WebAssembly: build the module, run its scenarios in Node, serve the page to a browser with its packages (`--run=`: with those programs' bundle; `--check`: in Playwright's Chromium, the Nginx package asked for and its page opened in a tab through the bridge), write the page bundle the website publishes, its packages beside it ("gala in WebAssembly", "The website") |
@@ -7459,6 +7459,18 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   linker, which rustc finds itself) and `RUSTFLAGS` set to anything
   (the variable, when set, replaces the target's `rustflags`; `-D
   warnings` is what CI's Windows job sets).
+- **How fast the desktop feels is measured, not guessed**: start a
+  machine with `--rdp 127.0.0.2:3391` and `GALAVM_RDP_PASSWORD` set, then
+  with `GALAVM_BENCH=127.0.0.2:3391` and the same password run `cargo
+  test --release -p galavm --lib a_person -- --ignored --nocapture`: a
+  scripted person's moves, clicks, typing, opened window and drag, each
+  with the time until the client had it, and the pictures it saw kept as
+  files. Look at them: a tile that started nothing gives numbers too.
+  `GALAVM_CAPTION=300,76` is where to take cmd.exe's window. galavm's
+  tests run on Windows but for those that read with the kernel's parsers.
+- **A running `galavm.exe` cannot be rebuilt over**: Windows keeps its
+  file, and cargo's "Access is denied" leaves the old program there; build
+  with another `--target-dir`.
 - **With no network, `cargo` on Windows hangs without a word** when the
   toolchain lacks a component `rust-toolchain.toml` lists: rustup's proxy
   is downloading it. The toolchain's own `cargo`

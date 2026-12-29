@@ -597,10 +597,15 @@ once:
   viewer; it is cleared before the pixels are read, so a write during
   the read is in the next update; the record is detached before the
   machine is deleted.
-- **The window** (`window.rs`, Windows, `--window`): a thread that looks
-  at the screen 60 times a second and has Windows paint the changed
-  rectangles; closing it ends the machine (status 0) and logs how many
-  looks found changes and the pixels painted.
+- **The window** (`window.rs`, Windows, `--window`): a thread that
+  paints the rectangles that changed, at most 60 times a second; closing
+  it ends the machine (status 0) and logs how many looks it took in how
+  many seconds, how many found changes, and the pixels painted.
+  Invariant (`screen::Pace`, the window's and RDP's): a wait between
+  looks is `thread::sleep`, 4 ms, or the rest of a picture's 1/60 s. A
+  wait with a timeout and a window's timer end on Windows' 15.6 ms clock
+  tick (31 pictures a second), and timer and paint messages come only
+  when no input is left, so the looks are posted and painted at once.
 - **The monitor** (`monitor.rs`, `--monitor`): `screendump <file>` and
   `changes` on standard input, a line back on standard error. Its
   picture is a viewer's, kept as the window's is, so a screen check
@@ -631,7 +636,8 @@ once:
   - **What a client gets**: changed rectangles as 64x64 lossless tiles,
     32 bits a pixel, in fast-path updates. The screen is looked at again
     only when the last tiles are written, so a slow line drops pictures,
-    never falls behind. The client's own pointer is off: the guest's is
+    never falls behind; tiles leave together, about 16 KiB at a time.
+    The client's own pointer is off: the guest's is
     in the picture.
   - **Security**: TLS 1.2 or 1.3 with network level authentication, and
     no way without; the password proves itself by NTLMv2 and is bound to
@@ -647,12 +653,18 @@ once:
     written to, so input arrives while a picture is on its way.
   - **Observability**: `galavm: rdp:` lines: every connection's address,
     how it logged on or why not, the client's name, version and wishes,
-    why it ended, its pictures and bytes.
+    why it ended, its pictures, the slowest one's time to send (a slow
+    line's sign) and bytes.
   - **Tests**: the specifications' own values for NTLM; a client in
     `rdp/tests.rs` over a real connection (the screen decoded and
     compared, input as the guest reads it, wrong passwords, another TLS
-    key, no NLA).
-  - **Limits**: the screen keeps its size (the client scales or
+    key, no NLA). `a_person` there (ignored: it needs a running
+    machine) moves, clicks, types, opens a window and drags it, and says
+    how long each took to show (WORKFLOW).
+  - **Limits**: tiles are lossless and nothing is said to have moved,
+    so dragging a large window over a photograph sends about 10 MB a
+    second, more than most lines to the internet carry (fewer pictures
+    then); the screen keeps its size (the client scales or
     scrolls); 32-bit colour only; no clipboard, sound, drives or
     printers; keys as scan codes (no Unicode input, so phones' on-screen
     keyboards may not type).
@@ -16764,7 +16776,10 @@ session's is shown by nothing unless GalaSession attaches a presenter
   and composes only the rest with `pixel`. Invariant: what it writes is
   `pixel`'s composition, point for point (host test
   `windows_pixels_nothing_covers_are_copied_and_the_rest_composed`);
-  past 32 layers, the windows below are composed. `desktop::composed()`
+  past 32 layers, the windows below are composed. The start menu is
+  rendered whole when anything in it changes, and the damage is the box
+  around the pixels that differ (`Canvas::changed`): the pointer going
+  from tile to tile redraws the tiles. `desktop::composed()`
   counts areas, pixels and those copied, since boot.
 - **Drawing** (`paint.rs`): integer-only blending and gradients, an ARGB
   `Canvas` (rounded rectangles, outlines, tinted alpha masks, text in
@@ -16779,7 +16794,9 @@ session's is shown by nothing unless GalaSession attaches a presenter
   from its specification; fallible) and scaled to cover the screen
   (centred, nearest pixel). Without one (or with `wallpaper=drawn`): a
   radial blue gradient and three translucent ribbons from sines
-  (Bhaskara's approximation). Either way the fortress over the wordmark
+  (Bhaskara's approximation), drawn once and kept, as a scaled picture
+  is (4 MiB at 1280 x 800; without the memory, a warning, and each point
+  is drawn at every redraw). Either way the fortress over the wordmark
   sits in faint white at the bottom right. GalaDesktopAction's Wallpaper
   changes it at run time. TODO: the choice is not kept across boots.
 - **Frame**: a 1-pixel outline and a 32-pixel caption (user32's metrics
@@ -17377,12 +17394,12 @@ registry ("Plan: windows across processes").
 - A point is composed from the topmost window that covers it whole
   (coverage 255), never from the layers under it (`Desktop::compose`):
   blending at 255 is that window's colour whatever lies below, so the
-  result is the same, and a commit pays for the layers that show. The
-  wallpaper's two square roots a point and each lower window's shape
-  and shadow were most of a whole window's composition (a 904 x 720
-  window: 105 ms in a host debug build, 20 ms composed from the window);
-  `composing_from_the_topmost_opaque_window_changes_no_point` holds the
-  two ways equal at every point.
+  result is the same, and a commit pays for the layers that show: the
+  lower windows' shapes and shadows are most of a whole window's
+  composition. The start menu, over every window, is such a layer where
+  it is opaque. `composing_from_the_topmost_opaque_window_changes_no_point`
+  and `composing_from_the_opaque_menu_changes_no_point` hold the two ways
+  equal at every point.
 - The desktop's keyboard focus is the active top-level window; focus
   among child windows is user32's.
 - Where nothing can show a desktop (no screen and no `presenter=`, or
