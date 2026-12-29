@@ -620,6 +620,42 @@ once:
   stops at the edges. Losing the focus lets go of every key and button.
   At its end the window logs the events sent and dropped; commands the
   controller does not know are logged as they come.
+- **RDP** (`rdp/`; `--rdp <address>:<port>`): a Remote Desktop server in
+  galavm, for the clients people have (mstsc, FreeRDP), written from
+  Microsoft's published specifications: [MS-RDPBCGR] (`pdu.rs`),
+  [MS-CSSP] (`credssp.rs`), [MS-NLMP] (`ntlm.rs`), [MS-RDPEGDI]'s RDP 6.0
+  bitmaps (`planar.rs`). It shows the machine's one screen, a
+  `Viewer` per client, and feeds the same `input.rs`: clients and the
+  window share the desktop. (Sessions of their own are the RDP server
+  inside gala: "Plan: sessions and remote desktops".)
+  - **What a client gets**: changed rectangles as 64x64 lossless tiles,
+    32 bits a pixel, in fast-path updates. The screen is looked at again
+    only when the last tiles are written, so a slow line drops pictures,
+    never falls behind. The client's own pointer is off: the guest's is
+    in the picture.
+  - **Security**: TLS 1.2 or 1.3 with network level authentication, and
+    no way without; the password proves itself by NTLMv2 and is bound to
+    the TLS key (CredSSP 5 or 6; older ones are refused), all before
+    anything of the machine is reachable. The certificate is self-signed,
+    made once and kept (`--rdp-identity`; in the user's profile by
+    default); its fingerprints are logged, for the person connecting to
+    compare. Logging on has 30 s, eight clients at once, and gets 250 ms
+    slower with each wrong password in a row, up to 5 s. With no password
+    given, a random one is made and printed.
+  - **Threads**: a client's own thread writes; a second reads its input.
+    The TLS state is behind a mutex that is not held while a line is
+    written to, so input arrives while a picture is on its way.
+  - **Observability**: `galavm: rdp:` lines: every connection's address,
+    how it logged on or why not, the client's name, version and wishes,
+    why it ended, its pictures and bytes.
+  - **Tests**: the specifications' own values for NTLM; a client in
+    `rdp/tests.rs` over a real connection (the screen decoded and
+    compared, input as the guest reads it, wrong passwords, another TLS
+    key, no NLA).
+  - **Limits**: the screen keeps its size (the client scales or
+    scrolls); 32-bit colour only; no clipboard, sound, drives or
+    printers; keys as scan codes (no Unicode input, so phones' on-screen
+    keyboards may not type).
 - **Limits**: one processor; no disk or network; no Pause key; Windows
   keeps Alt+Tab, Ctrl+Alt+Del and opens its own Start menu on the
   Windows key; a scenario

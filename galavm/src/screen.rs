@@ -162,8 +162,19 @@ impl Screen {
             *last = (1 << n) - 1;
         }
         let mut t = self.lock();
-        t.pending.push(all);
-        Viewer { id: t.pending.len() - 1, picture: vec![0; self.mode.pixels()] }
+        // A place someone left, or a new one.
+        let id = t.pending.iter().position(Vec::is_empty).unwrap_or(t.pending.len());
+        if id == t.pending.len() {
+            t.pending.push(all);
+        } else {
+            t.pending[id] = all;
+        }
+        Viewer { id, picture: vec![0; self.mode.pixels()] }
+    }
+
+    /// `viewer` looks no more: nothing is kept for it.
+    pub fn leave(&self, viewer: Viewer) {
+        self.lock().pending[viewer.id] = Vec::new();
     }
 
     /// Brings `viewer`'s picture up to date and says where it changed.
@@ -343,6 +354,22 @@ mod tests {
         assert_eq!(f.screen.update(&mut a).unwrap().rects, want);
         assert_eq!(f.screen.update(&mut b).unwrap().rects, want);
         assert_eq!(a.picture, b.picture);
+    }
+
+    #[test]
+    fn who_leaves_makes_room() {
+        let f = Fake::new();
+        let _runs = f.run();
+        let (a, mut b) = (f.screen.viewer(), f.screen.viewer());
+        let left = a.id;
+        f.screen.leave(a);
+        f.put(1, 1, 0x0000_00ff);
+        assert_eq!(f.screen.update(&mut b).unwrap().rects.len(), 1);
+        // Whoever takes the place starts anew.
+        let mut c = f.screen.viewer();
+        assert_eq!(c.id, left);
+        assert!(f.screen.update(&mut c).unwrap().pages > 1);
+        assert_eq!(c.picture, b.picture);
     }
 
     #[test]

@@ -7,6 +7,13 @@ publish.workspace = true
 
 [dependencies]
 libc = "=0.2.191"
+# The RDP server (src/rdp): TLS, its key and certificate, and the digests
+# NTLM's login is made of.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
+ring = "0.17.14"
+md4 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 kvm-ioctls = "0.24"

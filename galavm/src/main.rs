@@ -7,21 +7,34 @@
 //! isa-debug-exit status (`(code << 1) | 1`, as QEMU's), or 2 when the
 //! machine fails (its reason on standard output and standard error).
 //!
-//! `--screen` gives the machine a framebuffer, a keyboard and a mouse; `--window` (Windows) shows
-//! it in a window (1280x800 unless `--screen` says otherwise), and closing
-//! the window ends the machine with status 0; `--monitor` takes commands
-//! on standard input (`monitor.rs`).
+//! `--screen` gives the machine a framebuffer, a keyboard and a mouse
+//! (1280x800 with `--window` or `--rdp` unless it says otherwise);
+//! `--window` (Windows) shows it in a window, and closing the window ends
+//! the machine with status 0; `--monitor` takes commands on standard input
+//! (`monitor.rs`).
+//!
+//! `--rdp <address>:<port>` serves it to Remote Desktop clients (`rdp`):
+//! `127.0.0.1:3390` to this computer alone, `0.0.0.0:3390` to whoever can
+//! reach it. The user is `gala` unless `--rdp-user` says; the password is
+//! the first line of `--rdp-password-file`, else what the environment's
+//! GALAVM_RDP_PASSWORD holds, else a new one, printed. (It is no argument:
+//! others on the computer can read those.) `--rdp-identity <file>`: where
+//! the TLS key and certificate are kept.
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use galavm::input::Input;
+use galavm::rdp;
 use galavm::screen::{Mode, Screen};
 
 const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--events <file>] \
-     [--phases <file>] [--screen <width>x<height>] [--window] [--monitor]";
+     [--phases <file>] [--screen <width>x<height>] [--window] [--monitor] \
+     [--rdp <address>:<port> [--rdp-user <name>] [--rdp-password-file <file>] \
+     [--rdp-identity <file>]]";
 const DEFAULT_SCREEN: Mode = Mode { width: 1280, height: 800 };
 
 /// What the command line asks for besides the tree.
@@ -32,6 +45,31 @@ struct Options {
     screen: Option<Mode>,
     window: bool,
     monitor: bool,
+    rdp: Option<SocketAddr>,
+    rdp_user: Option<String>,
+    rdp_password: Option<PathBuf>,
+    rdp_identity: Option<PathBuf>,
+}
+
+/// The RDP server's settings, for the address `listen`.
+fn rdp_options(o: &Options, listen: SocketAddr) -> Result<rdp::Options, String> {
+    let password = if let Some(file) = &o.rdp_password {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        text.lines().next().unwrap_or("").to_string()
+    } else if let Ok(password) = std::env::var("GALAVM_RDP_PASSWORD") {
+        password
+    } else {
+        let password = rdp::make_password()?;
+        println!("galavm: rdp: the password, for this run: {password}");
+        password
+    };
+    let identity = o.rdp_identity.clone().or_else(rdp::identity::default_path);
+    Ok(rdp::Options {
+        listen,
+        user: o.rdp_user.clone().unwrap_or_else(|| "gala".into()),
+        password,
+        identity: identity.ok_or("rdp: nowhere to keep the identity: name a --rdp-identity")?,
+    })
 }
 
 fn main() -> ExitCode {
@@ -59,6 +97,13 @@ fn main() -> ExitCode {
             #[cfg(windows)]
             "--window" => o.window = true,
             "--monitor" => o.monitor = true,
+            "--rdp" => match args.next().map(|a| a.parse()) {
+                Some(Ok(at)) => o.rdp = Some(at),
+                _ => return usage(),
+            },
+            "--rdp-user" => o.rdp_user = args.next(),
+            "--rdp-password-file" => o.rdp_password = args.next().map(PathBuf::from),
+            "--rdp-identity" => o.rdp_identity = args.next().map(PathBuf::from),
             #[cfg(windows)]
             "--probe" => return probe(),
             _ => return usage(),
@@ -105,7 +150,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     use galavm::{boot, devices::Ports, memory::Ram};
     let mut out = std::io::stdout();
     let mut image = galavm::read_tree(tree)?;
-    image.screen = o.screen.or(o.window.then_some(DEFAULT_SCREEN));
+    image.screen = o.screen.or((o.window || o.rdp.is_some()).then_some(DEFAULT_SCREEN));
     let screen = match image.screen {
         Some(mode) => {
             let bytes = backend::Mapping::new(mode.bytes() as usize)?;
@@ -149,6 +194,9 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     }
     if o.monitor {
         galavm::monitor::start(console.clone())?;
+    }
+    if let (Some(at), Some((s, input))) = (o.rdp, &console) {
+        rdp::start(rdp_options(&o, at)?, s.clone(), input.clone())?;
     }
     #[cfg(windows)]
     if let (true, Some((s, input))) = (o.window, console) {

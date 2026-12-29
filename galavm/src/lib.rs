@@ -23,6 +23,7 @@ pub mod kvm;
 pub mod memory;
 pub mod monitor;
 pub mod portio;
+pub mod rdp;
 pub mod screen;
 #[cfg(windows)]
 pub mod whp;
