@@ -74,6 +74,8 @@ pub fn written(access: Access, regs: &Regs) -> Vec<(Written, u64)> {
 
 /// RFLAGS.DF: string instructions step backwards.
 const DF: u64 = 1 << 10;
+/// The guest's smallest page.
+const PAGE: u64 = 4096;
 
 /// Emulates the access on `ports`, updating `regs`. A write that ends the
 /// machine (isa-debug-exit) stops a string instruction there: the
@@ -104,8 +106,23 @@ pub fn emulate(
         };
         return Ok(Action::Continue);
     }
-    let count = if access.rep { regs.rcx } else { 1 };
+    let mut count = if access.rep { regs.rcx } else { 1 };
     let step = if regs.rflags & DF != 0 { (size as u64).wrapping_neg() } else { size as u64 };
+    // A log line or event for a port that takes a stream of bytes: a
+    // page's part of it at once.
+    if access.write && access.rep && size == 1 && step == 1 && Ports::takes_stream(access.port) {
+        while count != 0 {
+            let at = regs.ds_base.wrapping_add(regs.rsi);
+            let pa = physical(ram, regs.cr3, at, false)?;
+            let n = count.min(PAGE - at % PAGE);
+            let data = ram.slice_mut(pa, n).ok_or(format!("{pa:#x} is not RAM"))?;
+            ports.write(access.port, data);
+            regs.rsi = regs.rsi.wrapping_add(n);
+            count -= n;
+            regs.rcx = count;
+        }
+        return Ok(Action::Continue);
+    }
     for _ in 0..count {
         let mut data = [0u8; 4];
         let action = if access.write {
@@ -243,6 +260,27 @@ mod tests {
         emulate(access(COM1, 1, true, true, false), &mut regs, &mut ram, &mut ports).unwrap();
         assert_eq!((regs.rsi, regs.rcx), (0x40_0101, 7));
         assert_eq!(out.0.lock().unwrap().as_slice(), b"gala: boot\ng");
+    }
+
+    #[test]
+    fn a_long_string_crosses_pages_and_stops_at_a_hole() {
+        let (mut ram, mut ports, out) = machine();
+        // From 100 bytes before the end of 0x40_0000's 2 MiB page into
+        // 0x60_0000's, which can be read.
+        let text: Vec<u8> = (0..5000u32).map(|i| b'a' + (i % 26) as u8).collect();
+        ram.write(0x5f_ff9c, &text).unwrap();
+        let mut regs = Regs { rsi: 0x5f_ff9c, rcx: 5000, cr3: CR3, ..Regs::default() };
+        emulate(access(COM1, 1, true, true, true), &mut regs, &mut ram, &mut ports).unwrap();
+        assert_eq!(out.0.lock().unwrap().as_slice(), text);
+        assert_eq!((regs.rsi, regs.rcx), (0x5f_ff9c + 5000, 0));
+        // Nothing is mapped after it: what was before the hole is out, and
+        // the registers say how far it got.
+        out.0.lock().unwrap().clear();
+        let mut regs = Regs { rsi: 0x7f_fffe, rcx: 5, cr3: CR3, ..Regs::default() };
+        let e = emulate(access(COM1, 1, true, true, true), &mut regs, &mut ram, &mut ports);
+        assert!(e.unwrap_err().contains("unmapped 0x800000"));
+        assert_eq!(out.0.lock().unwrap().len(), 2);
+        assert_eq!((regs.rsi, regs.rcx), (0x80_0000, 3));
     }
 
     #[test]

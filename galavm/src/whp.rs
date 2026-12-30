@@ -18,6 +18,10 @@
 #![allow(non_upper_case_globals)]
 
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::Hypervisor::*;
@@ -80,6 +84,16 @@ impl Drop for Mapping {
 
 type Partition = WHV_PARTITION_HANDLE;
 
+/// On 16 bytes, as Microsoft's header aligns WHV_UINT128 and so whatever
+/// holds one. windows-sys's declarations leave that out, while
+/// WinHvPlatform.dll copies register values with aligned moves: an array
+/// that the compiler happened to place 8 bytes off crashes inside the DLL.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Aligned<T>(T);
+
+type Value = Aligned<WHV_REGISTER_VALUE>;
+
 /// The WinHvPlatform.dll functions galavm calls, looked up by name.
 type GetCapability = unsafe extern "system" fn(
     WHV_CAPABILITY_CODE,
@@ -108,19 +122,30 @@ type CreateVirtualProcessor = unsafe extern "system" fn(Partition, u32, u32) -> 
 type DeleteVirtualProcessor = unsafe extern "system" fn(Partition, u32) -> HRESULT;
 type RunVirtualProcessor =
     unsafe extern "system" fn(Partition, u32, *mut core::ffi::c_void, u32) -> HRESULT;
-type GetRegisters = unsafe extern "system" fn(
-    Partition,
-    u32,
-    *const WHV_REGISTER_NAME,
-    u32,
-    *mut WHV_REGISTER_VALUE,
-) -> HRESULT;
+type GetRegisters =
+    unsafe extern "system" fn(Partition, u32, *const WHV_REGISTER_NAME, u32, *mut Value) -> HRESULT;
 type SetRegisters = unsafe extern "system" fn(
     Partition,
     u32,
     *const WHV_REGISTER_NAME,
     u32,
-    *const WHV_REGISTER_VALUE,
+    *const Value,
+) -> HRESULT;
+type GetCounters = unsafe extern "system" fn(
+    Partition,
+    u32,
+    WHV_PROCESSOR_COUNTER_SET,
+    *mut core::ffi::c_void,
+    u32,
+    *mut u32,
+) -> HRESULT;
+type AdviseGpaRange = unsafe extern "system" fn(
+    Partition,
+    *const WHV_MEMORY_RANGE_ENTRY,
+    u32,
+    WHV_ADVISE_GPA_RANGE_CODE,
+    *const core::ffi::c_void,
+    u32,
 ) -> HRESULT;
 
 struct Api {
@@ -137,6 +162,8 @@ struct Api {
     run_virtual_processor: RunVirtualProcessor,
     get_registers: GetRegisters,
     set_registers: SetRegisters,
+    get_counters: GetCounters,
+    advise_gpa_range: AdviseGpaRange,
 }
 
 /// Where the Windows Hypervisor Platform is turned on, for the errors
@@ -191,6 +218,8 @@ impl Api {
             run_virtual_processor: function!("WHvRunVirtualProcessor", RunVirtualProcessor),
             get_registers: function!("WHvGetVirtualProcessorRegisters", GetRegisters),
             set_registers: function!("WHvSetVirtualProcessorRegisters", SetRegisters),
+            get_counters: function!("WHvGetVirtualProcessorCounters", GetCounters),
+            advise_gpa_range: function!("WHvAdviseGpaRange", AdviseGpaRange),
         })
     }
 
@@ -215,6 +244,96 @@ impl Drop for Api {
 
 fn check(hr: HRESULT, what: &str) -> Result<(), String> {
     if hr < 0 { Err(format!("{what} failed: HRESULT {:#010x}", hr as u32)) } else { Ok(()) }
+}
+
+/// Gives the partition the pages of its RAM ahead of the guest, from a
+/// thread of its own while the guest already runs. A page the guest is the
+/// first to touch costs a way out to Windows, which finds, clears and maps
+/// it: 10 us, eight times what the kernel's own part of a page fault
+/// takes, and a browser's start touches 140,000. Here they come 512 to
+/// 16,384 at a time for 0.4 us each. So the machine has all of
+/// `--memory` from its start on, as one with memory chips does.
+struct Filler {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Filled>>,
+}
+
+/// What the thread did: the bytes given, how long it took, and why it
+/// stopped short, if it did.
+struct Filled {
+    bytes: u64,
+    took: Duration,
+    error: Option<String>,
+}
+
+/// A step of the filling: what `stop` waits for at most (about 7 ms).
+const FILL_STEP: u64 = 64 << 20;
+
+impl Filler {
+    /// Fills `ranges` (guest-physical base and length), in their order.
+    fn start(api: &Api, partition: Partition, ranges: Vec<(u64, u64)>) -> Filler {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, advise) = (stop.clone(), api.advise_gpa_range);
+        let fill = move || {
+            let started = Instant::now();
+            let mut filled = Filled { bytes: 0, took: Duration::ZERO, error: None };
+            let steps = ranges.into_iter().flat_map(|(gpa, len)| {
+                (0..len).step_by(FILL_STEP as usize).map(move |at| WHV_MEMORY_RANGE_ENTRY {
+                    GuestAddress: gpa + at,
+                    SizeInBytes: FILL_STEP.min(len - at),
+                })
+            });
+            for step in steps {
+                if stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                let how = WHV_ADVISE_GPA_RANGE_POPULATE {
+                    Flags: WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS { AsUINT32: 0 },
+                    AccessType: WHvMemoryAccessWrite,
+                };
+                // SAFETY: one range of the partition's RAM and the advice's
+                // own structure; the partition is deleted only after this
+                // thread was joined (`drop`).
+                let hr = unsafe {
+                    advise(
+                        partition,
+                        &raw const step,
+                        1,
+                        WHvAdviseGpaRangeCodePopulate,
+                        (&raw const how).cast(),
+                        size_of_val(&how) as u32,
+                    )
+                };
+                if let Err(e) = check(hr, "WHvAdviseGpaRange") {
+                    filled.error = Some(format!("{e}, at {:#x}", step.GuestAddress));
+                    break;
+                }
+                filled.bytes += step.SizeInBytes;
+            }
+            filled.took = started.elapsed();
+            filled
+        };
+        let thread = std::thread::Builder::new().name("memory".into()).spawn(fill).ok();
+        Filler { stop, thread }
+    }
+
+    /// What was done, once it is over (None: not yet, or told already).
+    fn finished(&mut self) -> Option<String> {
+        let filled = self.thread.take_if(|t| t.is_finished())?.join().ok()?;
+        let why = filled.error.map_or(String::new(), |e| {
+            format!(" (the rest comes page by page, when the guest first touches it: {e})")
+        });
+        Some(format!("gave the guest {} MiB in {:?}{why}", filled.bytes >> 20, filled.took))
+    }
+}
+
+impl Drop for Filler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// A partition, deleted with its processor when dropped.
@@ -255,11 +374,7 @@ impl Machine<'_> {
         check(hr, what)
     }
 
-    fn set(
-        &self,
-        names: &[WHV_REGISTER_NAME],
-        values: &[WHV_REGISTER_VALUE],
-    ) -> Result<(), String> {
+    fn set(&self, names: &[WHV_REGISTER_NAME], values: &[Value]) -> Result<(), String> {
         // SAFETY: as many values as names.
         let hr = unsafe {
             (self.api.set_registers)(
@@ -275,7 +390,7 @@ impl Machine<'_> {
 
     fn get<const N: usize>(&self, names: [WHV_REGISTER_NAME; N]) -> Result<[u64; N], String> {
         // SAFETY: a zeroed register value is a valid union value.
-        let mut values: [WHV_REGISTER_VALUE; N] = unsafe { std::mem::zeroed() };
+        let mut values: [Value; N] = unsafe { std::mem::zeroed() };
         // SAFETY: as many values as names.
         let hr = unsafe {
             (self.api.get_registers)(
@@ -288,7 +403,69 @@ impl Machine<'_> {
         };
         check(hr, "WHvGetVirtualProcessorRegisters")?;
         // SAFETY: each of these registers is a 64-bit value.
-        Ok(values.map(|v| unsafe { v.Reg64 }))
+        Ok(values.map(|v| unsafe { v.0.Reg64 }))
+    }
+
+    /// What the hypervisor did for the processor, by kind (count and
+    /// time), and the processor's time: the guest's cost of being one.
+    fn counters(&self) -> String {
+        // SAFETY: plain integers, for which zeroes are valid.
+        let mut i: WHV_PROCESSOR_INTERCEPT_COUNTERS = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let mut r: WHV_PROCESSOR_RUNTIME_COUNTERS = unsafe { std::mem::zeroed() };
+        let mut written = 0;
+        // SAFETY: each set's own structure and its size.
+        let (a, b) = unsafe {
+            (
+                (self.api.get_counters)(
+                    self.partition,
+                    0,
+                    WHvProcessorCounterSetIntercepts,
+                    (&raw mut i).cast(),
+                    size_of_val(&i) as u32,
+                    &raw mut written,
+                ),
+                (self.api.get_counters)(
+                    self.partition,
+                    0,
+                    WHvProcessorCounterSetRuntime,
+                    (&raw mut r).cast(),
+                    size_of_val(&r) as u32,
+                    &raw mut written,
+                ),
+            )
+        };
+        if let Err(e) = check(a, "the intercept counters").and(check(b, "the run times")) {
+            return e;
+        }
+        let mut kinds = [
+            ("page invalidations", i.PageInvalidations),
+            ("control registers", i.ControlRegisterAccesses),
+            ("port I/O", i.IoInstructions),
+            ("halts", i.HaltInstructions),
+            ("CPUID", i.CpuidInstructions),
+            ("MSRs", i.MsrAccesses),
+            ("others", i.OtherIntercepts),
+            ("pending interrupts", i.PendingInterrupts),
+            ("emulated instructions", i.EmulatedInstructions),
+            ("debug registers", i.DebugRegisterAccesses),
+            ("page faults", i.PageFaultIntercepts),
+            ("nested page faults", i.NestedPageFaultIntercepts),
+            ("hypercalls", i.Hypercalls),
+            ("RDPMC", i.RdpmcInstructions),
+        ];
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.1.Time100ns));
+        let kinds: Vec<String> = kinds
+            .iter()
+            .filter(|k| k.1.Count != 0)
+            .map(|(name, c)| format!("{} {name} in {} us", c.Count, c.Time100ns / 10))
+            .collect();
+        format!(
+            "ran {} ms, {} ms of it the hypervisor's: {}",
+            r.TotalRuntime100ns / 10_000,
+            r.HypervisorRuntime100ns / 10_000,
+            kinds.join(", ")
+        )
     }
 
     /// Where the processor was, for a failure's message.
@@ -313,29 +490,29 @@ impl Machine<'_> {
     }
 }
 
-fn segment(selector: u16, attributes: u16, limit: u32) -> WHV_REGISTER_VALUE {
+fn segment(selector: u16, attributes: u16, limit: u32) -> Value {
     // SAFETY: a zeroed register value is a valid union value.
     let mut v: WHV_REGISTER_VALUE = unsafe { std::mem::zeroed() };
     v.Segment.Base = 0;
     v.Segment.Limit = limit;
     v.Segment.Selector = selector;
     v.Segment.Anonymous.Attributes = attributes;
-    v
+    Aligned(v)
 }
 
-fn reg64(value: u64) -> WHV_REGISTER_VALUE {
+fn reg64(value: u64) -> Value {
     // SAFETY: as above.
     let mut v: WHV_REGISTER_VALUE = unsafe { std::mem::zeroed() };
     v.Reg64 = value;
-    v
+    Aligned(v)
 }
 
-fn table(base: u64, limit: u16) -> WHV_REGISTER_VALUE {
+fn table(base: u64, limit: u16) -> Value {
     // SAFETY: as above.
     let mut v: WHV_REGISTER_VALUE = unsafe { std::mem::zeroed() };
     v.Table.Base = base;
     v.Table.Limit = limit;
-    v
+    Aligned(v)
 }
 
 /// Whether the Windows Hypervisor Platform can run galavm here, and if
@@ -378,6 +555,20 @@ pub fn run(
         WHvPartitionPropertyCodeLocalApicEmulationMode,
         &WHvX64LocalApicEmulationModeX2Apic,
         "x2APIC emulation",
+    )?;
+    // That there is a hypervisor, which, and the clocks' rates, which the
+    // kernel then need only check: Windows tells a guest none of it, so
+    // these CPUIDs come here.
+    let khz = |code| api.capability(code).map_or(0, |hz| (hz / 1000) as u32);
+    let clocks = whpbits::Clocks {
+        tsc_khz: khz(WHvCapabilityCodeProcessorClockFrequency),
+        apic_khz: khz(WHvCapabilityCodeInterruptClockFrequency),
+    };
+    m.property(WHvPartitionPropertyCodeExtendedVmExits, &whpbits::CPUID_EXITS, "exits for CPUID")?;
+    m.property(
+        WHvPartitionPropertyCodeCpuidExitList,
+        &whpbits::CPUID_LEAVES,
+        "the CPUID leaves that exit",
     )?;
     // SAFETY: the partition made above.
     check(unsafe { (api.setup_partition)(m.partition) }, "WHvSetupPartition")?;
@@ -462,20 +653,27 @@ pub fn run(
         ram.size() >> 20,
         entry.rip
     );
+    // Dropped before `m` too.
+    let mut filler =
+        Filler::start(&api, partition, ram.ranges().iter().map(|r| (r.0, r.2)).collect());
     let mut halts: u64 = 0;
+    // The exits that came here and the time they took.
+    let (mut exits, mut serving) = (0u64, Duration::ZERO);
     loop {
         // SAFETY: a zeroed exit context is a valid value of it.
-        let mut exit: WHV_RUN_VP_EXIT_CONTEXT = unsafe { std::mem::zeroed() };
+        let mut exit: Aligned<WHV_RUN_VP_EXIT_CONTEXT> = unsafe { std::mem::zeroed() };
         // SAFETY: the exit context and its size.
         let hr = unsafe {
             (api.run_virtual_processor)(
                 m.partition,
                 0,
-                (&raw mut exit).cast(),
+                (&raw mut exit.0).cast(),
                 size_of::<WHV_RUN_VP_EXIT_CONTEXT>() as u32,
             )
         };
+        let exit = exit.0;
         check(hr, "WHvRunVirtualProcessor").map_err(|e| format!("{e}: {}", m.state()))?;
+        let since = Instant::now();
         let vp = &exit.VpContext;
         let action = match exit.ExitReason {
             WHvRunVpExitReasonX64IoPortAccess => {
@@ -519,6 +717,36 @@ pub fn run(
                 }
                 m.set(&names, &values)?;
                 action
+            }
+            WHvRunVpExitReasonX64Cpuid => {
+                // SAFETY: the exit reason says which member is filled.
+                let c = unsafe { &exit.Anonymous.CpuidAccess };
+                let windows = [
+                    c.DefaultResultRax,
+                    c.DefaultResultRbx,
+                    c.DefaultResultRcx,
+                    c.DefaultResultRdx,
+                ]
+                .map(|r| r as u32);
+                let [eax, ebx, ecx, edx] = whpbits::cpuid(c.Rax as u32, windows, clocks);
+                let rip = vp.Rip + whpbits::instruction_length(vp._bitfield);
+                m.set(
+                    &[
+                        WHvX64RegisterRax,
+                        WHvX64RegisterRbx,
+                        WHvX64RegisterRcx,
+                        WHvX64RegisterRdx,
+                        WHvX64RegisterRip,
+                    ],
+                    &[
+                        reg64(eax.into()),
+                        reg64(ebx.into()),
+                        reg64(ecx.into()),
+                        reg64(edx.into()),
+                        reg64(rip),
+                    ],
+                )?;
+                Action::Continue
             }
             WHvRunVpExitReasonX64Halt => {
                 // RFLAGS.IF clear: nothing can wake it (a panic's halt).
@@ -569,10 +797,20 @@ pub fn run(
         for note in ports.take_notes() {
             let _ = writeln!(log, "{note}");
         }
+        (exits, serving) = (exits + 1, serving + since.elapsed());
         if let Action::Exit(status) = action {
             if halts > 0 {
                 let _ = writeln!(log, "galavm: WHP: {halts} HLT exits");
             }
+            if let Some(done) = filler.finished() {
+                let _ = writeln!(log, "galavm: WHP: {done}");
+            }
+            let _ = writeln!(
+                log,
+                "galavm: WHP: {}; {exits} exits served here in {} ms",
+                m.counters(),
+                serving.as_millis()
+            );
             return Ok(status);
         }
     }

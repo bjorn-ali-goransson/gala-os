@@ -72,7 +72,7 @@ struct Server {
 }
 
 fn say(what: std::fmt::Arguments) {
-    println!("galavm: rdp: {what}");
+    crate::output::say(format_args!("galavm: rdp: {what}"));
 }
 
 /// A password for whoever gave none: 100 random bits, readable aloud.

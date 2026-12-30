@@ -6,6 +6,8 @@
 //!
 //! - COM1 (0x3f8): the kernel's log, written to galavm's standard output;
 //!   the line status always says the transmitter is empty. No input yet.
+//!   It is a 16750: a FIFO of 64 bytes for a driver that asks for it, so
+//!   that a log line is two exits, not eight.
 //! - QEMU's isa-debug-exit (0xf4): a write ends the machine with status
 //!   `(value << 1) | 1`, as QEMU does, so scenarios judge it the same way.
 //! - QEMU's debug console (0xe9): the event stream, to a file if asked.
@@ -28,6 +30,16 @@ use crate::acpi::PM_TIMER_PORT;
 use crate::input::{self, Input};
 
 const COM1: u16 = 0x3f8;
+/// The UART's registers past its data (Texas Instruments' TL16C750 data
+/// sheet): FIFO control when written, interrupt identification when read.
+const FIFO: u16 = COM1 + 2;
+const FIFO_ON: u8 = 1 << 0;
+const FIFO_64: u8 = 1 << 5;
+/// Interrupt identification: none pending, and which FIFO is on.
+const NONE_PENDING: u8 = 1;
+const FIFOS_ENABLED: u8 = 0b11 << 6;
+const LINE_CONTROL: u16 = COM1 + 3;
+const DIVISOR_LATCH: u8 = 1 << 7;
 const DEBUG_EXIT: u16 = 0xf4;
 const DEBUGCON: u16 = 0xe9;
 const PHASES: u16 = 0x403;
@@ -51,7 +63,10 @@ pub struct Ports {
     input: Option<Arc<Input>>,
     started: Instant,
     cmos_index: u8,
+    /// The UART's scratch, line control and FIFO control registers.
     scratch: u8,
+    line_control: u8,
+    fifo: u8,
     pci_address: u32,
     unknown: BTreeSet<(u16, bool)>,
     /// Log lines galavm itself adds (unmodelled ports), written to the
@@ -69,6 +84,8 @@ impl Ports {
             started: Instant::now(),
             cmos_index: 0,
             scratch: 0,
+            line_control: 0,
+            fifo: 0,
             pci_address: 0,
             unknown: BTreeSet::new(),
             notes: Vec::new(),
@@ -102,6 +119,12 @@ impl Ports {
         }
     }
 
+    /// Whether `port` takes any number of bytes in a row, for which
+    /// `write` may then be called once.
+    pub fn takes_stream(port: u16) -> bool {
+        matches!(port, COM1 | DEBUGCON | PHASES)
+    }
+
     /// An `out` of `data` (a string instruction's bytes for `rep outs`).
     pub fn write(&mut self, port: u16, data: &[u8]) -> Action {
         match port {
@@ -109,9 +132,17 @@ impl Ports {
                 let _ = self.serial.write_all(data);
                 let _ = self.serial.flush();
             }
-            // The UART's other registers: the scratch register holds a
-            // byte; the rest (divisor, FIFO and line control) do nothing.
+            // The UART's other registers: some hold a byte; the rest (the
+            // divisor, the modem's) do nothing.
             p if p == COM1 + 7 => self.scratch = data.last().copied().unwrap_or(0),
+            LINE_CONTROL => self.line_control = data.last().copied().unwrap_or(0),
+            FIFO => {
+                // The long FIFO is turned on only with the divisor latch
+                // open, so that no driver of a 16550 does it by accident.
+                let value = data.last().copied().unwrap_or(0);
+                let long = if self.line_control & DIVISOR_LATCH != 0 { value } else { self.fifo };
+                self.fifo = value & !FIFO_64 | long & FIFO_64;
+            }
             p if (COM1 + 1..COM1 + 7).contains(&p) => {}
             DEBUG_EXIT => {
                 let value = i32::from(data.first().copied().unwrap_or(0));
@@ -160,6 +191,9 @@ impl Ports {
             // Line status: transmitter empty and idle (THRE, TEMT).
             p if p == COM1 + 5 => 0x60,
             p if p == COM1 + 7 => u64::from(self.scratch),
+            LINE_CONTROL => u64::from(self.line_control),
+            FIFO if self.fifo & FIFO_ON == 0 => u64::from(NONE_PENDING),
+            FIFO => u64::from(NONE_PENDING | FIFOS_ENABLED | self.fifo & FIFO_64),
             p if (COM1 + 1..COM1 + 7).contains(&p) => 0,
             p if p == PM_TIMER_PORT => {
                 let ns = self.started.elapsed().as_nanos();
@@ -251,6 +285,21 @@ mod tests {
         p.write(COM1 + 7, &[0x5a]);
         p.read(COM1 + 7, &mut lsr);
         assert_eq!(lsr[0], 0x5a);
+        // A 16550's driver gets a 16550; one that asks for the 64 bytes as
+        // the 16750's data sheet says is told that it has them.
+        let id = |p: &mut Ports| {
+            let mut b = [0u8];
+            p.read(FIFO, &mut b);
+            b[0]
+        };
+        assert_eq!(id(&mut p), 0x01);
+        p.write(FIFO, &[0xe7]);
+        assert_eq!(id(&mut p), 0xc1);
+        p.write(LINE_CONTROL, &[DIVISOR_LATCH]);
+        p.write(FIFO, &[0xe7]);
+        assert_eq!(id(&mut p), 0xe1);
+        p.write(LINE_CONTROL, &[0x03]);
+        assert_eq!(id(&mut p), 0xe1);
         // qemu_exit's success: QEMU's (code << 1) | 1.
         assert_eq!(p.write(DEBUG_EXIT, &[0x10]), Action::Exit(33));
         let mut b = [0u8; 2];

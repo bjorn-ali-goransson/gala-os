@@ -28,6 +28,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use galavm::input::Input;
+use galavm::output;
 use galavm::rdp;
 use galavm::screen::{Mode, Screen};
 
@@ -60,7 +61,7 @@ fn rdp_options(o: &Options, listen: SocketAddr) -> Result<rdp::Options, String> 
         password
     } else {
         let password = rdp::make_password()?;
-        println!("galavm: rdp: the password, for this run: {password}");
+        output::say(format_args!("galavm: rdp: the password, for this run: {password}"));
         password
     };
     let identity = o.rdp_identity.clone().or_else(rdp::identity::default_path);
@@ -110,7 +111,9 @@ fn main() -> ExitCode {
         }
     }
     let Some(tree) = tree else { return usage() };
-    match run(&tree, memory_mib, o) {
+    let ended = run(&tree, memory_mib, o);
+    output::flush();
+    match ended {
         Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(2)),
         Err(e) => {
             println!("galavm: error: {e}");
@@ -148,7 +151,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     #[cfg(windows)]
     use galavm::whp as backend;
     use galavm::{boot, devices::Ports, memory::Ram};
-    let mut out = std::io::stdout();
+    let mut out = output::Writer;
     let mut image = galavm::read_tree(tree)?;
     image.screen = o.screen.or((o.window || o.rdp.is_some()).then_some(DEFAULT_SCREEN));
     let screen = match image.screen {
@@ -181,7 +184,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
         Ok(Box::new(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?))
     };
     let events = o.events.as_ref().map(create).transpose()?;
-    let mut ports = Ports::new(Box::new(std::io::stdout()), events);
+    let mut ports = Ports::new(Box::new(output::Writer), events);
     if let Some(p) = &o.phases {
         ports = ports.with_phases(create(p)?);
     }

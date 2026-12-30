@@ -22,6 +22,7 @@ pub mod input;
 pub mod kvm;
 pub mod memory;
 pub mod monitor;
+pub mod output;
 pub mod portio;
 pub mod rdp;
 pub mod screen;

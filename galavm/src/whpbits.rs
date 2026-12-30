@@ -70,6 +70,39 @@ pub fn ldt_segment() -> u16 {
     segment_attributes(2, true, false, false, false)
 }
 
+/// `WHV_EXTENDED_VM_EXITS`: X64CpuidExit:1, ... (the CPUID leaves of the
+/// partition's exit list come to the program).
+pub const CPUID_EXITS: u64 = 1;
+
+/// The name a hypervisor gives itself in CPUID leaf 0x40000000 (EBX, ECX,
+/// EDX): the kernel writes its boot phases for one it knows.
+pub const NAME: &[u8; 12] = b"galavmgalavm";
+
+/// The CPUID leaves galavm answers itself on Windows (`cpuid`).
+pub const CPUID_LEAVES: [u32; 3] = [1, 0x4000_0000, 0x4000_0010];
+
+/// The rates of the machine's clocks, 0 for one not known.
+#[derive(Clone, Copy, Debug)]
+pub struct Clocks {
+    pub tsc_khz: u32,
+    /// What the APIC timer counts, before its divisor.
+    pub apic_khz: u32,
+}
+
+/// [EAX, EBX, ECX, EDX] of CPUID leaf `leaf`, one of `CPUID_LEAVES`, where
+/// Windows would answer `windows`: leaf 1 with ECX's bit 31, "there is a
+/// hypervisor"; 0x40000000, the last such leaf and the hypervisor's name;
+/// 0x40000010, the clocks' rates in kHz, as VMware and KVM give them.
+pub fn cpuid(leaf: u32, windows: [u32; 4], clocks: Clocks) -> [u32; 4] {
+    let word = |i: usize| u32::from_le_bytes([NAME[i], NAME[i + 1], NAME[i + 2], NAME[i + 3]]);
+    match leaf {
+        1 => [windows[0], windows[1], windows[2] | 1 << 31, windows[3]],
+        0x4000_0000 => [0x4000_0010, word(0), word(4), word(8)],
+        0x4000_0010 => [clocks.tsc_khz, clocks.apic_khz, 0, 0],
+        _ => windows,
+    }
+}
+
 /// `WHV_CAPABILITY_FEATURES`: PartialUnmap:1, LocalApicEmulation:1, ...
 pub fn local_apic_emulation(features: u64) -> bool {
     features & 2 != 0
@@ -89,6 +122,19 @@ mod tests {
         assert_eq!(a, Access { port: 0xcfc, size: 4, write: false, string: false, rep: false });
         assert!(io_access(3 << 1, 0x80).unwrap_err().contains("access size 3"));
         assert_eq!(instruction_length(0xa2), 2);
+    }
+
+    #[test]
+    fn the_hypervisor_names_itself_and_its_clocks() {
+        let clocks = Clocks { tsc_khz: 2_904_100, apic_khz: 200_000 };
+        let of = |leaf| cpuid(leaf, [1, 2, 3, 4], clocks);
+        assert_eq!(of(1), [1, 2, 0x8000_0003, 4]);
+        let [last, name @ ..] = of(0x4000_0000);
+        assert_eq!(last, 0x4000_0010);
+        let name: Vec<u8> = name.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(name, NAME);
+        assert_eq!(of(0x4000_0010), [2_904_100, 200_000, 0, 0]);
+        assert_eq!(of(7), [1, 2, 3, 4]);
     }
 
     /// The attributes are those of the descriptors the kernel's own GDT
