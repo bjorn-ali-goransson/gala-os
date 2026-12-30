@@ -14,6 +14,8 @@
 use crate::pe::Image;
 use x64emu::MemFault;
 
+pub mod linux;
+
 pub const PAGE: usize = 4096;
 pub type Page = [u8; PAGE];
 
@@ -49,6 +51,8 @@ use crate::kernel::status::*;
 enum Kind {
     Private,
     Image,
+    /// A Linux program's file (`linux`).
+    Elf,
 }
 
 /// Pages in a row with the same state.
@@ -109,7 +113,7 @@ pub struct Region {
 }
 
 pub struct Space<'a> {
-    frames: &'a mut [Page],
+    pub(crate) frames: &'a mut [Page],
     owner: [u32; MAX_FRAMES],
     used: usize,
     pub peak: usize,
@@ -118,6 +122,7 @@ pub struct Space<'a> {
     tlb: [Option<Mapping<'a>>; TLB],
     /// The program, then its ntdll.
     images: [Option<Image<'a>>; 2],
+    elf: Option<crate::elf::Image<'a>>,
     /// The time KUSER_SHARED_DATA shows (100 ns since the start).
     pub now: u64,
     pub out_of_memory: bool,
@@ -144,7 +149,7 @@ fn valid_protect(p: u32) -> Option<u16> {
 }
 
 impl<'a> Space<'a> {
-    pub fn new(frames: &'a mut [Page]) -> Self {
+    pub const fn new(frames: &'a mut [Page]) -> Self {
         const NONE: Seg =
             Seg { start: 0, pages: 0, alloc: 0, alloc_protect: 0, protect: 0, kind: Kind::Private };
         Space {
@@ -156,6 +161,7 @@ impl<'a> Space<'a> {
             count: 0,
             tlb: [None; TLB],
             images: [None; 2],
+            elf: None,
             now: 0,
             out_of_memory: false,
         }
@@ -570,14 +576,17 @@ impl<'a> Space<'a> {
         let seg = *self.seg(page).filter(|s| s.protect != 0)?;
         let source = if let Some(i) = self.owner.iter().position(|&o| o == page) {
             Source::Frame(i as u8)
-        } else if page == KUSER {
+        } else if page == KUSER && seg.alloc == KUSER {
             Source::Kuser
         } else {
             let base = u64::from(seg.alloc) << 12;
-            let image = self.images.iter().flatten().find(|i| i.base == base);
-            match image.filter(|_| seg.kind == Kind::Image) {
-                Some(image) => Source::File(image.page((page - seg.alloc) << 12)),
-                None => Source::File(&[]),
+            match seg.kind {
+                Kind::Image => match self.images.iter().flatten().find(|i| i.base == base) {
+                    Some(image) => Source::File(image.page((page - seg.alloc) << 12)),
+                    None => Source::File(&[]),
+                },
+                Kind::Elf => Source::File(self.elf.as_ref().map_or(&[], |i| i.page(page))),
+                _ => Source::File(&[]),
             }
         };
         let m = Mapping { vpn: page, protect: seg.protect, source };
