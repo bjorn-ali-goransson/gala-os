@@ -847,11 +847,11 @@ bootloader and the machine at once (its options are listed at the top of
   `mouse_move` and `mouse_button` are QEMU's commands of those names;
   each is answered once the guest has read it, so nothing is paced by
   time.
-- **Input** (`input.rs`; a machine with a screen has it): the i8042
-  gala polls, with a keyboard (scan code set 1) and a wheel mouse
-  behind it. The window, the monitor and RDP clients put events in one
-  queue, in order; they become bytes as the guest reads, so no 16-byte
-  buffer overflows. The window's mouse is not captured: a PS/2 mouse says only
+- **Input** (`input.rs`; a machine with a screen has it): the i8042 gala
+  polls, with a keyboard (scan code set 1) and a wheel mouse behind it.
+  The window, the monitor and RDP clients put events in one queue, in
+  order; they become bytes as the guest reads, so no 16-byte buffer
+  overflows. The window's mouse is not captured: a PS/2 mouse says only
   how far it moved, so when the host's pointer comes over the picture
   the guest's is pushed into the top left corner and followed from
   there, one pixel for one. Moves are merged only when neither axis
@@ -28780,11 +28780,11 @@ registers lavapipe.
   binding (`resource0_resize` in sysfs: 15 for 32 GiB).
 - **QEMU, not galavm**: galavm's PCI bus takes only galavm's own virtio
   devices (`galavm/src/pci.rs`), and it has no VFIO, no MSI routing and
-  no UEFI to run the card's option ROM. VFIO could
-  be added to it later (the container, group and device fds, BARs as
-  memory slots, interrupts through irqfd); nothing needs it now. QEMU:
-  q35, OVMF, `-accel kvm -cpu host`, the card on its own PCIe root port
-  (`-device pcie-root-port,id=rp1 -device
+  no UEFI to run the card's option ROM. VFIO could be added to it later
+  (the container, group and device fds, BARs as memory slots, interrupts
+  through irqfd); nothing needs it now. QEMU: q35, OVMF, `-accel kvm
+  -cpu host`, the card on its own PCIe root port (`-device
+  pcie-root-port,id=rp1 -device
   vfio-pci,host=<gpu>,bus=rp1,multifunction=on -device
   vfio-pci,host=<audio>,bus=rp1,addr=00.1`), OVMF given a 64-bit MMIO
   window large enough for the 32 GiB BAR (`-fw_cfg
