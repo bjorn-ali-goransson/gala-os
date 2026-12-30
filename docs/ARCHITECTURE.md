@@ -5643,7 +5643,8 @@ address-space teardown never free.
   line a second at most; an `image trim` event per layout); the end of
   a run and the state dump print `image pages: R of T in memory; built
   B (again after a drop A), dropped D` (`section::PageStats`), the low
-  memory warning too, with `held by threads' last faults H`. Host tests:
+  memory warning too, with `held by threads' last faults H` and what
+  views at alternative bases took. Host tests:
   `dropped_pages_are_built_again_the_same`,
   `image_holds_keep_a_file_s_contents`,
   `a_threads_last_faulted_pages_stay_until_it_moves_on`; boot tests
@@ -5655,6 +5656,16 @@ address-space teardown never free.
   gives each image one bias; below gala-um's HOST_START, where guest code
   must stay). Views there share frames relocated a page at a time
   (`pe::relocate_page`; an entry crossing pages is written in both).
+  Only the pages relocation writes cost a frame of their own: a page it
+  leaves alone holds the same bytes at both bases, so a view at either
+  maps the laid-out page (`ImageLayout::relocates`, a bit per page from
+  `pe::relocated_pages`: each entry's page, the page its bytes cross
+  into, and page 0, whose header names the base). **Invariant**: a page
+  relocation writes is never left out of that set (it would be shown
+  with the other base's addresses); one named too many costs a frame.
+  Windows shares the same pages (measured with `QueryWorkingSetEx`:
+  chrome.dll at a second base has the 6434 pages that hold a relocation
+  private and the other 76938 shared, 25 MiB instead of 327).
 - **Image views are demand-paged** at the preferred and the alternative
   base: mapping one only reserves and commits its ranges (one commit per
   run of equal protection); a page is mapped at its first touch
@@ -5677,7 +5688,7 @@ address-space teardown never free.
   with `pe::relocation_blocks`), so relocating a page reads two blocks,
   not the whole table. A relocated frame is made at the page's first
   touch, outside the layout's lock, from the layout's pages (built then
-  if need be).
+  if need be); most of its pages need none ("Image bases").
 - **Copy-on-write**: PAGE_WRITECOPY / PAGE_EXECUTE_WRITECOPY pages are
   mapped read-only (`vm::flags_for`). A write fault gives the page a
   private frame (a copy of the borrowed shared frame, or the frame it
