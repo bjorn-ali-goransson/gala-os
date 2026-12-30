@@ -2327,6 +2327,34 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("browser_setup_test", "advapi32.dll", "Windows/System32"),
     ("browser_setup_test", "bcryptprimitives.dll", "Windows/System32"),
     ("browser_setup_test", "user/bin/browser_setup_test.exe", "gala"),
+    ("label_test", "ntdll.dll", "Windows/System32"),
+    ("label_test", "kernel32.dll", "Windows/System32"),
+    ("label_test", "advapi32.dll", "Windows/System32"),
+    ("label_test", "msvcrt.dll", "Windows/System32"),
+    ("label_test", "user/bin/label_test.exe", "gala"),
+    ("wow64_label_test", "wow64.dll", "Windows/System32"),
+    ("wow64_label_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_label_test", "user/bin/wow64_label_test.exe", "gala"),
+    ("altdesk_test", "ntdll.dll", "Windows/System32"),
+    ("altdesk_test", "kernel32.dll", "Windows/System32"),
+    ("altdesk_test", "user32.dll", "Windows/System32"),
+    ("altdesk_test", "gdi32.dll", "Windows/System32"),
+    ("altdesk_test", "advapi32.dll", "Windows/System32"),
+    ("altdesk_test", "msvcrt.dll", "Windows/System32"),
+    ("altdesk_test", "user/bin/altdesk_test.exe", "gala"),
+    ("wow64_altdesk_test", "wow64.dll", "Windows/System32"),
+    ("wow64_altdesk_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_altdesk_test", "user/bin/wow64_altdesk_test.exe", "gala"),
     ("dllpath_test", "ntdll.dll", "Windows/System32"),
     ("dllpath_test", "kernel32.dll", "Windows/System32"),
     ("dllpath_test", "user32.dll", "Windows/System32"),
@@ -15174,6 +15202,38 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["browser_setup_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // Mandatory integrity labels: setting an object's, the one a new
+        // object gets, what a Low token may do (user/label_test, mingw).
+        name: "label_test",
+        cmdline: "qemu_exit run=label_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["label_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_label_test",
+        cmdline: "qemu_exit run=wow64_label_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_label_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // BR: window stations and desktops a program makes, as Chromium's
+        // sandbox does for its children: names, access, descriptors,
+        // lifetime, who sees which window, where children start
+        // (user/altdesk_test, mingw).
+        name: "altdesk_test",
+        cmdline: "qemu_exit run=altdesk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["altdesk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_altdesk_test",
+        cmdline: "qemu_exit run=wow64_altdesk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_altdesk_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // Where the loader looks for a library (SetDllDirectory's, the
         // current and PATH's directories), and that it knows a module by
         // its file, whatever the path (user/dllpath_test, mingw).
@@ -16683,6 +16743,19 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // its DOM printed after the script.
         name: "chromium_dump",
         cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-sandbox%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "<p id=\"static\">static text</p>",
+            "<p id=\"dynamic\">V8 ran: 42</p>",
+            "chrome.exe finished with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // BR stage 3: chromium_dump with Chromium's sandbox: the browser
+        // (the broker) starts its renderers with restricted tokens, in
+        // jobs, on a desktop of their own, patched before they run.
+        name: "chromium_sandbox",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--disable-gpu%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<p id=\"static\">static text</p>",
@@ -21634,6 +21707,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("python_mp", "python_mp"),
     ("chromium_version", "chromium"),
     ("chromium_dump", "chromium"),
+    ("chromium_sandbox", "chromium"),
     ("chromium_https", "chromium"),
     ("chromium_host", "chromium"),
     ("chromium_window", "chromium"),
@@ -22778,6 +22852,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_wininet_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_sxs_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_dllpath_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_altdesk_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_label_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_shlwapi_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("office_install", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("office_install_gui", "32-bit code (WOW64): its segments are the kernel's GDT"),

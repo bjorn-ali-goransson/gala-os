@@ -281,11 +281,14 @@ Lines that tools and agents rely on:
   `UNC path` is a UNC path to a server other than WSL's.
 - `session` lines for a session made after boot; `window: pid P
   (session S) ... not visible across sessions` (the first 32 times).
-- `winsta: pid P (x.exe, session S) is on WinSta0\Default (why)` at a
-  process's first window station or desktop call (a warning when the
-  name it asked for does not exist), `winsta: ... asked for window
-  station "x": 0xc0000034` for an open of an unknown name (the first
-  32), `winsta: made window station Service-0x...$` (ARCHITECTURE
+- `winsta: pid P (x.exe, session S) is on WinSta0\Default (why)` when a
+  process loads user32; a warning, `has no window station: "x\y" (why)
+  gives 0xc0000034 (user32 does not start in it)`, when the name it was
+  given does not exist or is closed to it (the process then ends with
+  0xc0000142); `winsta: ... asked for window station "x": 0xc0000034` for
+  an open of an unknown name and `winsta: ... is refused access 0x... to
+  desktop "x": 0xc0000022` for one its token does not get (the first 32
+  each); `winsta: made window station Service-0x...$` (ARCHITECTURE
   "Window stations and desktops (B3a)").
 - `desktop: session S is live (WxH), shown by none|console|test`, `desktop:
   session S is now shown by test (WxH; was none)`, `presenter: test frame

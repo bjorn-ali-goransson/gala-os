@@ -21,6 +21,7 @@ use super::object::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE, SYNCHRONIZE,
     THREAD_ALL_ACCESS, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_TERMINATE,
 };
+use super::object::{OBJ_OWN_CLOSE, OBJ_PROTECT_CLOSE};
 use super::object::{SECTION_MAP_EXECUTE, SECTION_MAP_READ, SECTION_MAP_WRITE, SECTION_QUERY};
 use super::platform::{SyscallFrame, UserRegs};
 use super::process::{self, Process};
@@ -172,6 +173,8 @@ pub const GALA_USER_OBJECT_SET: u32 = 0x7fa2;
 pub const GALA_USER_OBJECT_CLOSE: u32 = 0x7fa3;
 pub const GALA_USER_OBJECT_INFORMATION: u32 = 0x7fa4;
 pub const GALA_USER_OBJECT_ENUM: u32 = 0x7fa5;
+/// CreateWindowStation, CreateDesktop.
+pub const GALA_USER_OBJECT_CREATE: u32 = 0x7fa6;
 /// gala's session service (session_calls; ROADMAP RS): what shows a
 /// session's desktop (presenters) and a Test frame's pixels.
 pub const GALA_SESSION: u32 = 0x7fb0;
@@ -565,6 +568,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
         winsta_calls::gala_user_object_information,
     ),
     (GALA_USER_OBJECT_ENUM, "GalaUserObjectEnum", 4, winsta_calls::gala_user_object_enum),
+    (GALA_USER_OBJECT_CREATE, "GalaUserObjectCreate", 6, winsta_calls::gala_user_object_create),
     (GALA_SESSION, "GalaSession", 5, session_calls::gala_session),
     (GALA_SOUND, "GalaSound", 5, sound_calls::gala_sound),
     (GALA_CLIPBOARD_OPEN, "GalaClipboardOpen", 1, clipboard_calls::gala_clipboard_open),
@@ -1427,8 +1431,8 @@ fn nt_close(call: &mut Call<'_>) -> NtStatus {
     if call.process.ui.holds(handle.0) {
         return NtStatus::HANDLE_NOT_CLOSABLE;
     }
-    let closed = call.process.handles.lock().close(handle);
-    let Some(entry) = closed else { return NtStatus::INVALID_HANDLE };
+    let closed = call.process.handles.lock().close_unprotected(handle);
+    let entry = tri!(closed);
     let was_process = matches!(entry.object.body, ObjectBody::Process(_) | ObjectBody::Thread(_));
     drop(entry);
     if was_process {
@@ -2005,7 +2009,13 @@ fn nt_open_directory_object(call: &mut Call<'_>) -> NtStatus {
 /// a hidden top-level window of that outer size on the desktop (gala's own
 /// service; its frame is the desktop's; style 1: a frameless popup, all
 /// client area); kept whether or not anything shows the desktop.
+/// STATUS_NOT_SUPPORTED on a desktop that does not get the input (nt::winsta:
+/// a service's, a sandbox's own): the screen never shows it.
 fn gala_window_create(call: &mut Call<'_>) -> NtStatus {
+    let on = tri!(call.own_desktop());
+    if !super::winsta::desktop_of(&on).is_some_and(|d| d.receives_input()) {
+        return NtStatus::NOT_SUPPORTED;
+    }
     let (x, y) = (arg!(call, 0) as u32 as i32, arg!(call, 1) as u32 as i32);
     let (w, h) = (arg!(call, 2) as u32, arg!(call, 3) as u32);
     let (title_ptr, title_len, out) =
@@ -2657,7 +2667,8 @@ fn read_window_info(call: &Call<'_>, ptr: u64) -> Result<super::window::Info, Nt
 /// GalaWindowRegister(*Info, *Hwnd): registers one of the caller's
 /// windows (its record: the process id is the caller's); its HWND.
 fn gala_window_register(call: &mut Call<'_>) -> NtStatus {
-    let info = tri!(read_window_info(call, arg!(call, 0)));
+    let mut info = tri!(read_window_info(call, arg!(call, 0)));
+    info.on = tri!(call.own_desktop_id());
     let hwnd = tri!(call.process.desk.windows.register(call.process.id as u32, info));
     // A thread that makes a window has a message queue.
     tri!(note_queue(call));
@@ -2669,8 +2680,8 @@ fn gala_window_register(call: &mut Call<'_>) -> NtStatus {
         crate::events::Category::Window,
         "window",
         format_args!(
-            r#""op":"create","hwnd":{hwnd},"parent":{},"pid":{},"session":{}"#,
-            info.parent, call.process.id, call.process.session
+            r#""op":"create","hwnd":{hwnd},"parent":{},"pid":{},"session":{},"desktop":{}"#,
+            info.parent, call.process.id, call.process.session, info.on
         ),
     );
     NtStatus::SUCCESS
@@ -2853,9 +2864,9 @@ fn gala_window_resize(call: &mut Call<'_>) -> NtStatus {
 }
 
 /// GalaWindowChildren(Parent, *Hwnds, Max, *Count): the windows whose
-/// parent is Parent (0: the top-level windows of every process), the
-/// highest first; Count says how many there are (more than Max when the
-/// array is short).
+/// parent is Parent (0: every process's top-level windows on the calling
+/// thread's desktop), the highest first; Count says how many there are
+/// (more than Max when the array is short).
 fn gala_window_children(call: &mut Call<'_>) -> NtStatus {
     let (parent, ptr, max, count) =
         (arg!(call, 0), arg!(call, 1), (arg!(call, 2) as usize).min(1024), arg!(call, 3));
@@ -2864,7 +2875,8 @@ fn gala_window_children(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::NO_MEMORY;
     }
     hwnds.resize(max, 0u64);
-    let n = call.process.desk.windows.children(parent, &mut hwnds);
+    let on = if parent == 0 { tri!(call.own_desktop_id()) } else { 0 };
+    let n = call.process.desk.windows.children(parent, on, &mut hwnds);
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(8 * max).is_err() {
         return NtStatus::NO_MEMORY;
@@ -3545,7 +3557,6 @@ const OBJECT_TYPE_INFORMATION: u64 = 2;
 const OBJECT_TYPE_INFORMATION_SIZE: usize = 0x68;
 /// OBJECT_HANDLE_FLAG_INFORMATION { BOOLEAN Inherit; BOOLEAN ProtectFromClose; }
 const OBJECT_HANDLE_FLAG_INFORMATION: u64 = 4;
-const OBJ_PROTECT_CLOSE: u32 = 0x01;
 const OBJECT_BASIC_INFORMATION_SIZE: usize = 56;
 
 /// NtQueryObject(Handle, ObjectInformationClass, Buffer, Length, *ReturnLength)
@@ -3567,7 +3578,7 @@ fn nt_query_object(call: &mut Call<'_>) -> NtStatus {
             let put = |out: &mut Vec<u8>, off: usize, v: u32| {
                 out[off..off + 4].copy_from_slice(&v.to_le_bytes())
             };
-            put(&mut out, 0, entry.attributes);
+            put(&mut out, 0, entry.attributes & !OBJ_OWN_CLOSE);
             put(&mut out, 4, entry.access);
             put(&mut out, 8, entry.object.handle_count() as u32);
             put(&mut out, 12, KArc::strong_count(&entry.object) as u32);
@@ -3662,11 +3673,11 @@ fn nt_set_information_object(call: &mut Call<'_>) -> NtStatus {
     }
     let attributes = if flags[0] != 0 { HANDLE_ATTRIBUTES } else { 0 }
         | if flags[1] != 0 { OBJ_PROTECT_CLOSE } else { 0 };
-    if call.process.handles.lock().set_attributes(handle, attributes) {
-        NtStatus::SUCCESS
-    } else {
-        NtStatus::INVALID_HANDLE
-    }
+    let mut table = call.process.handles.lock();
+    let Some(entry) = table.get(handle) else { return NtStatus::INVALID_HANDLE };
+    table.set_attributes(handle, attributes | entry.attributes & OBJ_OWN_CLOSE);
+    drop(table);
+    NtStatus::SUCCESS
 }
 
 fn event_object(call: &Call<'_>, h: Handle, access: u32) -> Result<ObjectRef, NtStatus> {
@@ -4038,9 +4049,14 @@ fn nt_duplicate_object(call: &mut Call<'_>) -> NtStatus {
         arg!(call, 5) as u32,
         arg!(call, 6) as u32,
     );
+    // A source that NtClose would refuse stays open, and the call goes on
+    // as if it had closed (Windows 11: a desktop's handle).
     let close_source = |p: &KArc<Process>| {
-        let closed = p.handles.lock().close(source);
-        closed.is_some()
+        if p.ui.holds(source.0) {
+            return true;
+        }
+        let closed = p.handles.lock().close_unprotected(source);
+        !matches!(closed, Err(NtStatus::INVALID_HANDLE))
     };
     // DUPLICATE_CLOSE_SOURCE closes the source whatever else happens (the
     // DuplicateHandle docs); with no target process or no target handle it
@@ -4097,7 +4113,7 @@ fn nt_duplicate_object(call: &mut Call<'_>) -> NtStatus {
     let new = HandleEntry {
         access,
         attributes: if options & DUPLICATE_SAME_ATTRIBUTES != 0 {
-            entry.attributes
+            entry.attributes & !OBJ_OWN_CLOSE
         } else {
             attributes
         },
@@ -6210,20 +6226,20 @@ fn nt_open_section(call: &mut Call<'_>) -> NtStatus {
 
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 
-/// Section rights a view with `protect` needs.
+/// The rights a section's handle needs for a view with `protect`: to
+/// write to the section SECTION_MAP_WRITE alone, though the view can be
+/// read too; for PAGE_EXECUTE SECTION_MAP_EXECUTE alone; else
+/// SECTION_MAP_READ, PAGE_NOACCESS and copy-on-write included, and to
+/// execute SECTION_MAP_EXECUTE with it (Windows 11's whole table:
+/// section_test).
 fn view_access(protect: u32) -> Result<u32, NtStatus> {
-    let a = vad::access_of(protect)?;
-    let mut need = 0;
-    if a.read {
-        need |= SECTION_MAP_READ;
-    }
-    if a.write {
-        need |= SECTION_MAP_WRITE;
-    }
-    if a.execute {
-        need |= SECTION_MAP_EXECUTE;
-    }
-    Ok(need)
+    let a = vad::section_access(protect)?;
+    let execute = if a.execute { SECTION_MAP_EXECUTE } else { 0 };
+    Ok(match (a.write, a.read || execute == 0) {
+        (true, _) => execute | SECTION_MAP_WRITE,
+        (false, true) => execute | SECTION_MAP_READ,
+        (false, false) => execute,
+    })
 }
 
 /// NtMapViewOfSection(SectionHandle, ProcessHandle, *BaseAddress, ZeroBits,
@@ -7976,7 +7992,9 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
             let listed = flags & 4 == 0 || list.contains(&h.0);
             let wanted = (inherit && listed && entry.attributes & HANDLE_ATTRIBUTES != 0)
                 || std.contains(&h.0);
-            if wanted && table.insert_at(h, entry.clone()).is_err() {
+            let mut copy = entry.clone();
+            copy.attributes &= !OBJ_OWN_CLOSE;
+            if wanted && table.insert_at(h, copy).is_err() {
                 return NtStatus::NO_MEMORY;
             }
         }
@@ -8102,22 +8120,23 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
 /// The window station and desktop a new process is to connect to
 /// (nt::winsta; "Process Connection to a Window Station"): a window
 /// station handle it inherits (in `table`), else STARTUPINFO.lpDesktop
-/// (flag 256: its UTF-16 at 168, length at 176), else its creator's
-/// station and desktop (the names it connected to, or what it was asked
-/// for), else nothing (its logon session's default).
+/// (flag 256: its UTF-16 at 168, length at 176), else the station and
+/// desktop its creator started on (whatever station that has set since;
+/// or what it was asked for, if it is not connected), else nothing (its
+/// logon session's default).
 fn child_desktop(
     call: &Call<'_>,
     ptr: u64,
     flags: u64,
     table: &super::object::HandleTable,
-) -> Result<(super::winsta::Origin, Vec<u16>, Option<ObjectRef>), NtStatus> {
+) -> Result<super::winsta::Request, NtStatus> {
     use super::winsta::{self, Origin};
     let inherited = table
         .iter()
         .find(|(_, e)| {
             e.attributes & HANDLE_ATTRIBUTES != 0 && winsta::station_of(&e.object).is_some()
         })
-        .map(|(_, e)| e.object.clone());
+        .map(|(_, e)| (e.object.clone(), e.access));
     let named = if flags & 256 != 0 {
         let mut ext = [0u8; 12];
         call.process.read(ptr + 168, &mut ext).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
@@ -8137,7 +8156,7 @@ fn child_desktop(
         return Ok((Origin::StartupInfo, spec, None));
     }
     let parent = call.process.id;
-    match call.process.ui.resolved() {
+    match call.process.ui.startup() {
         Some(Ok((s, d))) => Ok((Origin::Parent(parent), winsta::spec_of(&s, &d)?, None)),
         _ => {
             let (_, spec, inherited) = call.process.ui.request_of()?;

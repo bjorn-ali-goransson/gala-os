@@ -3669,8 +3669,9 @@ kernel32 through `raw-dylib`), run under gala and under Windows
   `as=system` is on `Service-0x0-3e7$\Default` (not visible: OpenSSL
   calls that a service), the boot user's on `WinSta0\Default`; a child
   inherits its parent's unless STARTUPINFO.lpDesktop names one, and a
-  name its session lacks leaves it with none (`winsta:` warning; on
-  Windows user32 fails to start). On Windows such a test runs as SYSTEM
+  name its session lacks ends it with 0xc0000142 (`winsta:` warning).
+  Windows on any desktop but the session's `WinSta0\Default` are never
+  on the screen, a service's among them. On Windows such a test runs as SYSTEM
   through `psexec -s` (winsta_test's `service` argument).
 - **Window station and desktop handles block a kernel handover**: once a
   program asked user32 for its window station or thread desktop it

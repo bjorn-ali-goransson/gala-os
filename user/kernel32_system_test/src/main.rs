@@ -154,6 +154,7 @@ unsafe extern "system" {
     ) -> Handle;
     fn OpenFileMappingA(access: u32, inherit: Bool, name: *const u8) -> Handle;
     fn MapViewOfFile(h: Handle, access: u32, high: u32, low: u32, size: usize) -> *mut u8;
+    fn VirtualQuery(at: *const u8, info: *mut u32, size: usize) -> usize;
     fn UnmapViewOfFile(addr: *const u8) -> Bool;
     fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut usize, hash: *mut u32) -> u16;
     fn VerSetConditionMask(mask: u64, kind: u32, condition: u8) -> u64;
@@ -703,6 +704,43 @@ fn files(c: &mut Checks) -> Result<(), u32> {
         UnmapViewOfFile(view2);
         UnmapViewOfFile(view);
         CloseHandle(other);
+        CloseHandle(map);
+
+        // MapViewOfFile's flags (FILE_MAP_COPY 1, _WRITE 2, _READ 4,
+        // _EXECUTE 0x20) as the view's protection.
+        let map = CreateFileMappingA(
+            INVALID_HANDLE_VALUE,
+            core::ptr::null_mut(),
+            0x40, // PAGE_EXECUTE_READWRITE
+            0,
+            4096,
+            core::ptr::null(),
+        );
+        c.ok(!map.is_null(), GetLastError().into())?;
+        for (flags, protect) in [
+            (0, 0x01),
+            (1, 0x08),
+            (2, 0x04),
+            (3, 0x04),
+            (4, 0x02),
+            (5, 0x02),
+            (6, 0x04),
+            (0xf001f, 0x04), // FILE_MAP_ALL_ACCESS
+            (0x20, 0x01),
+            (0x21, 0x80),
+            (0x22, 0x40),
+            (0x24, 0x20),
+            (0x25, 0x20),
+            (0x26, 0x40),
+        ] {
+            let view = MapViewOfFile(map, flags, 0, 0, 0);
+            c.ok(!view.is_null(), GetLastError().into())?;
+            // MEMORY_BASIC_INFORMATION: AllocationProtect at 16.
+            let mut info = [0u32; 12];
+            c.eq(VirtualQuery(view, info.as_mut_ptr(), 48) as u64, 48)?;
+            c.eq(info[4].into(), protect)?;
+            UnmapViewOfFile(view);
+        }
         CloseHandle(map);
 
         c.ok(DeleteFileW(s_path.as_ptr()) != 0, GetLastError().into())?;

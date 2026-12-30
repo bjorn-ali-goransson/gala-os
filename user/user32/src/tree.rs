@@ -75,7 +75,10 @@ fn parent_index(s: &State, i: usize) -> Option<usize> {
     (p != 0).then(|| index_of(p)).flatten().filter(|&j| s.windows[j].used)
 }
 
-/// Whether the window and all its ancestors are visible.
+/// Whether the window and all its ancestors are visible, and the topmost
+/// has a window on the screen: one on a desktop that is not the user's
+/// (a service's, a sandbox's own) has none, and is not visible whatever
+/// its style says (Windows 11).
 pub fn shown(s: &State, i: usize) -> bool {
     let mut i = i;
     for _ in 0..64 {
@@ -84,10 +87,16 @@ pub fn shown(s: &State, i: usize) -> bool {
         }
         match parent_index(s, i) {
             Some(p) => i = p,
-            None => return true,
+            None => return s.windows[i].parent != 0 || s.windows[i].desktop != 0,
         }
     }
     false
+}
+
+/// Whether top-level window `hwnd` of ours is on a desktop the screen
+/// does not show.
+pub(crate) fn off_screen(hwnd: Hwnd) -> bool {
+    window(hwnd).is_some_and(|w| w.parent == 0 && w.desktop == 0)
 }
 
 pub fn ancestor_invalid(s: &State, i: usize) -> bool {
@@ -585,10 +594,17 @@ pub extern "system" fn GetParent(hwnd: Hwnd) -> Hwnd {
 }
 
 /// SetParent(child, new): the old parent (0 for none: top-level windows
-/// cannot become children here).
+/// cannot become children here; ERROR_INVALID_PARAMETER for a parent on
+/// another desktop).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetParent(hwnd: Hwnd, parent: Hwnd) -> Hwnd {
     let Some(i) = index_of(hwnd) else { return 0 };
+    if let (Some(child), Some(new)) = (window(hwnd), window(parent))
+        && !crate::winsta::same_desktop(child.thread, new.thread)
+    {
+        set_last_error(87);
+        return 0;
+    }
     if parent == 0 || window(parent).is_none() || window(hwnd).is_none_or(|w| w.parent == 0) {
         crate::window::unsupported(b"user32.dll!SetParent(top-level)", 0);
         return 0;
@@ -766,18 +782,18 @@ pub extern "system" fn EnumThreadWindows(thread: u32, proc_: Option<EnumProc>, d
     i32::from(n > 0 && all[..n].iter().all(|&h| p(h, data) != 0))
 }
 
-/// EnumWindows(proc, data): every top-level window; FALSE when the
-/// procedure stops it.
+/// EnumWindows(proc, data): every top-level window of the calling
+/// thread's desktop, whichever process's; FALSE when the procedure stops
+/// it, and on a desktop without a window, which the user's never is: its
+/// shell has windows on Windows (gala's draws its own and lists none).
 #[unsafe(no_mangle)]
 pub extern "system" fn EnumWindows(proc_: Option<EnumProc>, data: isize) -> i32 {
     let Some(p) = proc_ else { return 0 };
-    // Every process's top-level windows (the kernel's registry).
-    if let Some(r) = crate::foreign::enum_top_levels(p, data) {
-        return r;
-    }
     let mut all = [0; 256];
-    let n = top_levels(0, &mut all);
-    i32::from(all[..n].iter().all(|&h| p(h, data) != 0))
+    match crate::foreign::children(0, &mut all) {
+        0 => i32::from(crate::winsta::on_input_desktop()),
+        n => i32::from(all[..n].iter().all(|&h| p(h, data) != 0)),
+    }
 }
 
 #[unsafe(no_mangle)]

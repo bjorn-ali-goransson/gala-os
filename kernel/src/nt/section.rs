@@ -14,7 +14,7 @@ use super::platform::PAGE_SIZE;
 use super::platform::UserSpace;
 use super::process::Process;
 use super::status::NtStatus;
-use super::vad::{self, Access};
+use super::vad;
 use crate::mm::heap::{KArc, TryVec};
 use crate::sync::IrqMutex;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1671,18 +1671,7 @@ impl Section {
 
     /// Whether a view with protection `protect` fits this section's.
     pub fn allows(&self, protect: u32) -> Result<(), NtStatus> {
-        let want = vad::access_of(protect)?;
-        let have = vad::access_of(self.protect)?;
-        let subset = |w: bool, h: bool| !w || h;
-        let Access { read, write, execute } = want;
-        if subset(read, have.read || have.execute)
-            && subset(write, have.write)
-            && subset(execute, have.execute)
-        {
-            Ok(())
-        } else {
-            Err(NtStatus::SECTION_PROTECTION)
-        }
+        vad::within(self.protect, protect)
     }
 }
 

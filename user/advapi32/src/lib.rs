@@ -78,6 +78,7 @@ mod perf;
 mod policy;
 mod private;
 mod registry;
+mod sddl;
 mod security;
 mod service;
 mod service_run;

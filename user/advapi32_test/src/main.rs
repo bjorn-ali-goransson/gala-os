@@ -46,7 +46,11 @@
 //!   order, types, flags (OI, CI), rights (GA, FA, hex) and trustees (SY,
 //!   BA, WD, an S-1-... string); a self-relative descriptor of the size
 //!   returned; NO_ACCESS_CONTROL is a NULL DACL; a bad string or revision
-//!   fails.
+//!   fails. Both ways (TEXTS): the order of the parts, the choice between
+//!   names, letters and numbers, the label as a part of its own, and the
+//!   length ConvertSecurityDescriptorToStringSecurityDescriptorW gives
+//!   (one more for each ACE, and a number as if it had eight digits); the
+//!   error each bad text gives (NO_TEXTS).
 //! - Service SIDs ("NT SERVICE\\name": S-1-5-80 and the SHA-1 of the
 //!   upper-cased UTF-16 name as five sub-authorities, as documented):
 //!   LookupAccountNameW of a registered service (a key under
@@ -390,6 +394,20 @@ unsafe extern "system" {
     fn SaferCloseLevel(level: Handle) -> Bool;
     fn CreateWellKnownSid(kind: u32, domain: *const u8, sid: *mut u8, size: *mut u32) -> Bool;
     fn IsWellKnownSid(sid: *const u8, kind: u32) -> Bool;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        sd: *const u8,
+        revision: u32,
+        info: u32,
+        text: *mut *mut u16,
+        length: *mut u32,
+    ) -> Bool;
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorA(
+        sd: *const u8,
+        revision: u32,
+        info: u32,
+        text: *mut *mut u8,
+        length: *mut u32,
+    ) -> Bool;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl: *const u16,
         revision: u32,
@@ -1656,6 +1674,175 @@ fn ace_at(acl: *const u8, index: u32) -> (u8, u8, u32, *const u8) {
     }
 }
 
+/// Descriptors as text: what is read of a text, written back for the
+/// SECURITY_INFORMATION asked for, and the length that is given for it.
+const TEXTS: &[(&str, u32, &str, u32)] = &[
+    (
+        "O:BAG:SYD:PAI(A;OICIIO;GA;;;CO)(A;ID;FA;;;SY)S:PAI(AU;SAFA;FA;;;WD)",
+        15,
+        "O:BAG:SYD:PAI(A;OICIIO;GA;;;CO)(A;ID;FA;;;SY)S:PAI(AU;SAFA;FA;;;WD)",
+        70,
+    ),
+    // The parts and the lists' flags have one order.
+    (
+        "S:ARAIP(AU;SA;GA;;;WD) G:SYO:BA D:ARPAI(A;;GA;;;WD)",
+        15,
+        "O:BAG:SYD:PARAI(A;;GA;;;WD)S:PARAI(AU;SA;GA;;;WD)",
+        51,
+    ),
+    ("O:BAG:SYD:(A;;GA;;;WD)", 5, "O:BAD:(A;;GA;;;WD)", 19),
+    ("O:BAG:SYD:(A;;GA;;;WD)", 0, "", 0),
+    ("O:BA", 4, "", 0),
+    ("D:", 4, "D:", 2),
+    ("D:PNO_ACCESS_CONTROL", 4, "D:PNO_ACCESS_CONTROL", 21),
+    ("D:(A;OICINPIOIDCR;GA;;;WD)", 4, "D:(A;OICINPIOIDCR;GA;;;WD)", 27),
+    // Rights: a whole mask's name, else letters, else a number.
+    ("D:(A;;2032127;;;WD)", 4, "D:(A;;FA;;;WD)", 15),
+    ("D:(A;;0x20019;;;WD)", 4, "D:(A;;KR;;;WD)", 15),
+    ("D:(A;;0xf01ff;;;WD)", 4, "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)", 39),
+    ("D:(A;;GWRCCCGR;;;WD)", 4, "D:(A;;CCRCGWGR;;;WD)", 21),
+    ("D:(A;;0XF037F;;;WD)", 4, "D:(A;;0xf037f;;;WD)", 23),
+    ("D:(A;;010;;;WD)", 4, "D:(A;;SW;;;WD)", 15),
+    ("D:(A;;-1;;;WD)", 4, "D:(A;;0xffffffff;;;WD)", 23),
+    ("D:(A;;;;;WD)", 4, "D:(A;;;;;WD)", 13),
+    // SIDs: the abbreviation, if there is one.
+    ("D:(a;;ga;;;s-1-5-32-573)", 4, "D:(A;;GA;;;ER)", 15),
+    ("D:(A;;GA;;;S-1-0x5-32-544)", 4, "D:(A;;GA;;;BA)", 15),
+    ("D:(A;;GA;;;S-1-15-2-2)", 4, "D:(A;;GA;;;S-1-15-2-2)", 23),
+    ("O:LAG:LG", 3, "O:LAG:LG", 8),
+    // The label is a part of its own.
+    ("S:(ML;;NW;;;LW)(AU;SA;GR;;;WD)", 0x10, "S:(ML;;NW;;;LW)", 16),
+    ("S:(ML;;NW;;;LW)(AU;SA;GR;;;WD)", 8, "S:(AU;SA;GR;;;WD)", 18),
+    ("S:(ML;;NW;;;LW)(AU;SA;GR;;;WD)", 0x18, "S:(ML;;NW;;;LW)(AU;SA;GR;;;WD)", 32),
+    ("S:(AU;SA;GR;;;WD)", 0x10, "S:", 2),
+    ("S:(ML;;0x1;;;LW)", 0x10, "S:(ML;;NW;;;LW)", 16),
+    ("S:(ML;;0x2;;;LW)", 0x10, "S:(ML;;NR;;;LW)", 16),
+    ("S:(ML;;5;;;S-1-16-0)", 0x10, "S:(ML;;NWNX;;;S-1-16-0)", 24),
+];
+
+/// Texts that are no descriptor's, and the error.
+const NO_TEXTS: &[(&str, u32)] = &[
+    ("X:BA", 87),
+    ("o:BA", 87),
+    ("O:", 1332),
+    ("O:XX", 1337),
+    ("O:S-1-5-32-544x", 1337),
+    ("O:BAO:SY", 87),
+    ("D:XX", 87),
+    ("D:()", 87),
+    ("D:(A;;GA;;;WD", 1336),
+    ("D:(A;;GA;;WD)", 87),
+    ("D:(A;;GA;;;)", 1332),
+    ("D:(A;;GA;;;DA)", 1337),
+    ("D:(A;;GX|GR;;;WD)", 1336),
+    ("D:(A;;NW;;;WD)", 1336),
+    ("D:(A;;0xzz;;;WD)", 1336),
+    ("D:(A;XX;GA;;;WD)", 1004),
+    ("D:(A;SA;GA;;;WD)", 1004),
+    ("D:(ZZ;;GA;;;WD)", 1804),
+    ("D:(ML;;NW;;;LW)", 1804),
+    ("D:(AU;SA;GA;;;WD)", 1336),
+    ("S:(A;;GA;;;WD)", 1804),
+    ("S:(ML;;GA;;;LW)", 1336),
+    ("S:(ML;;8;;;LW)", 87),
+    ("S:(ML;;NW;;;WD)", 87),
+];
+
+fn sddl_texts(c: &mut Checks) -> Result<(), u32> {
+    let wide = |t: &str| {
+        let mut b = [0u16; 128];
+        for (d, ch) in b.iter_mut().zip(t.bytes()) {
+            *d = ch.into();
+        }
+        b
+    };
+    let same = |p: *const u16, t: &str| {
+        // SAFETY: a NUL-terminated string of advapi32's.
+        t.bytes().map(u16::from).chain([0]).enumerate().all(|(i, u)| unsafe { *p.add(i) } == u)
+    };
+    // SAFETY: advapi32 calls with texts and outputs of ours; what they
+    // allocate is LocalFree'd.
+    unsafe {
+        for (i, &(from, info, to, length)) in TEXTS.iter().enumerate() {
+            let (mut sd, mut size) = (core::ptr::null_mut(), 0);
+            let (mut text, mut n) = (core::ptr::null_mut(), 77);
+            c.ok(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide(from).as_ptr(),
+                    1,
+                    &mut sd,
+                    &mut size,
+                ) != 0,
+                i as u64,
+            )?;
+            c.eq(GetSecurityDescriptorLength(sd).into(), size.into())?;
+            c.ok(
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    sd, 1, info, &mut text, &mut n,
+                ) != 0,
+                i as u64,
+            )?;
+            c.ok(same(text, to), i as u64)?;
+            c.eq(n.into(), length.into())?;
+            LocalFree(text.cast());
+            LocalFree(sd.cast());
+        }
+        for &(text, error) in NO_TEXTS {
+            let (mut sd, mut size) = (core::ptr::without_provenance_mut(99), 77);
+            let r = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide(text).as_ptr(),
+                1,
+                &mut sd,
+                &mut size,
+            );
+            c.eq(GetLastError().into(), error.into())?;
+            c.ok(r == 0 && sd.addr() == 99 && size == 0, size.into())?;
+        }
+
+        // The other form, no descriptor, and calls that are wrong.
+        let mut sd = core::ptr::null_mut();
+        let from = wide("O:BAG:SYD:(A;;GA;;;WD)");
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            from.as_ptr(),
+            1,
+            &mut sd,
+            core::ptr::null_mut(),
+        );
+        let (mut narrow, mut n) = (core::ptr::null_mut::<u8>(), 77);
+        c.ok(
+            ConvertSecurityDescriptorToStringSecurityDescriptorA(sd, 1, 15, &mut narrow, &mut n)
+                != 0,
+            0,
+        )?;
+        c.ok(core::slice::from_raw_parts(narrow, 23) == b"O:BAG:SYD:(A;;GA;;;WD)\0", 0)?;
+        c.eq(n.into(), 24)?;
+        LocalFree(narrow.cast());
+        let mut text = core::ptr::null_mut();
+        let none = core::ptr::null_mut();
+        c.ok(
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(none, 1, 15, &mut text, &mut n)
+                != 0,
+            0,
+        )?;
+        c.ok(same(text, "") && n == 0, n.into())?;
+        LocalFree(text.cast());
+        let mut length = 77;
+        let r =
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 2, 15, &mut text, &mut length);
+        c.ok(r == 0 && GetLastError() == 1305 && length == 77, GetLastError().into())?;
+        let r = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            1,
+            15,
+            core::ptr::null_mut(),
+            &mut length,
+        );
+        c.ok(r == 0 && GetLastError() == 87 && length == 77, GetLastError().into())?;
+        LocalFree(sd.cast());
+    }
+    Ok(())
+}
+
 fn sddl(c: &mut Checks) -> Result<(), u32> {
     let wide = |t: &str| {
         let mut b = [0u16; 128];
@@ -1888,6 +2075,7 @@ fn run() -> Result<(), u32> {
     let mut c = Checks(0);
     well_known(&mut c)?;
     sddl(&mut c)?;
+    sddl_texts(&mut c)?;
     token_groups(&mut c)?;
     service_sids(&mut c)?;
     // InitializeSid, then the sub-authorities: S-1-5-32-544;

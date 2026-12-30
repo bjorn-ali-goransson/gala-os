@@ -4363,7 +4363,7 @@ numbers and the version reported to programs depend on it.
 | 0x7f5c | GalaUnhandledException | OBSERVABILITY "Crash reports (programs)" |
 | 0x7f5d | GalaHandledException | OBSERVABILITY "Handled exceptions" |
 | 0x7f5e | GalaUpdate | "The updater" |
-| 0x7fa0-0x7fa5 | GalaUserObjectOpen, GalaUserObjectConnection, GalaUserObjectSet, GalaUserObjectClose, GalaUserObjectInformation, GalaUserObjectEnum | "Window stations and desktops" |
+| 0x7fa0-0x7fa6 | GalaUserObjectOpen, GalaUserObjectConnection, GalaUserObjectSet, GalaUserObjectClose, GalaUserObjectInformation, GalaUserObjectEnum, GalaUserObjectCreate | "Window stations and desktops" |
 | 0x7fd0-0x7fd5 | GalaScmOpen, GalaServiceOpen, GalaServiceCreate, GalaServiceQuery, GalaServiceEnum, GalaServiceControl | "The service control manager" |
 | 0x7fe0-0x7fe2 | GalaLxNode, GalaLxSpawn, GalaLxDistro | "The WSL facade" (records: `kernel/src/nt/wsl_calls.rs`) |
 | 0x7fc0-0x7fc7 | GalaClipboardOpen, GalaClipboardClose, GalaClipboardEmpty, GalaClipboardSet, GalaClipboardGet, GalaClipboardInfo, GalaClipboardFormats, GalaClipboardListener | "The clipboard" |
@@ -5508,6 +5508,13 @@ address-space teardown never free.
   (the VAD allocation's AllocationProtect; an image's is
   PAGE_EXECUTE_WRITECOPY), itself within the section's and the
   handle's, checked at map time (`Section::allows`, `view_access`).
+  "Within" is one rule (`vad::within`): what a protection does to the
+  section's own pages. A copy-on-write one only reads them, so a section
+  or view for reading takes PAGE_WRITECOPY; PAGE_EXECUTE does not
+  include reading. The handle needs SECTION_MAP_WRITE alone for a view
+  that writes to the section, SECTION_MAP_EXECUTE alone for
+  PAGE_EXECUTE, SECTION_MAP_READ for any other. `section_test` holds
+  Windows' whole tables.
   NtProtectVirtualMemory and MEM_COMMIT on a view's pages go through
   `vad::view_protection`: access beyond the maximum is
   STATUS_SECTION_PROTECTION, write asked of an image's pages becomes
@@ -5529,9 +5536,9 @@ address-space teardown never free.
   that frame (a shared one) or the write is a private copy; the fault
   path and `sync_range` map a section's frame with the VAD's protection,
   so the VAD is where it is kept (`views_keep_within_their_mapped_protection`;
-  `section_test`, `cow_test`). Not measured on Windows: the statuses of
-  MEM_COMMIT in a view and of caching modifiers on one, and whether a
-  read-only view may take PAGE_WRITECOPY (refused here).
+  `section_test`, `cow_test`). A Linux mapping has its own rule on top
+  (`lx::mm::changed_protect`): a shared one of a file open for reading
+  only never takes PROT_WRITE, not as a copy either (EACCES).
 - **Rules**: view protections must be a subset of the section's
   (STATUS_SECTION_PROTECTION); offsets are 64 KiB aligned;
   NtFreeVirtualMemory on a view is STATUS_UNABLE_TO_DELETE_SECTION. For
@@ -7077,7 +7084,20 @@ SECURITY.md phase S2; rules in `kernel/src/nt/security.rs`, services in
     parent's DACL is auto-inherited, as on Windows 11 25H2; other types
     always mark them; generic rights mapped through the type's mapping and CREATOR
     OWNER/GROUP replaced, with an inherit-only copy when they also
-    propagate), else the token's default DACL (mapped);
+    propagate), else the token's default DACL (mapped). Every ACE that
+    applies to the object itself is stored with its generic rights
+    mapped, a given one too;
+  - a mandatory label (`unlabelled_sacl`, `given_sacl`; `label_test`):
+    the first one the given descriptor has, without its inheritance
+    flags unless the object is a container; else what the parent
+    directory's or key's label passes on; else, for a token below
+    Medium, one of the token's own level, without which it could not
+    open for writing again what it made; else none, which counts as
+    Medium. A given label above the maker's level is
+    STATUS_PRIVILEGE_NOT_HELD (SeRelabelPrivilege allows it), and so is
+    a SACL that holds anything but labels, is empty or protected, without
+    SeSecurityPrivilege. The SACL is SE_SACL_AUTO_INHERITED unless the
+    label is the maker's own;
   - named objects take the descriptor from OBJECT_ATTRIBUTES
     (create_object and NtCreateEvent), files from NtCreateFile's
     attributes when it creates the file, keys from NtCreateKey's when it
@@ -7119,9 +7139,13 @@ SECURITY.md phase S2; rules in `kernel/src/nt/security.rs`, services in
 - **Services** (0x7f1f-0x7f20): NtQuerySecurityObject (the parts asked
   for, self-relative; READ_CONTROL, ACCESS_SYSTEM_SECURITY for the SACL;
   STATUS_BUFFER_TOO_SMALL with the size) and NtSetSecurityObject
-  (WRITE_DAC for the DACL, WRITE_OWNER for owner and group; the DACL's
+  (WRITE_DAC for the DACL, WRITE_OWNER for owner, group and label). The
+  SACL has two parts that are read and set apart: LABEL its mandatory
+  labels, SACL its other ACEs; setting one keeps the other, and a list
+  without a label takes the object's away. A label above the setter's own
+  level is STATUS_INVALID_LABEL. (The DACL's
   control bits come from the descriptor given,
-  PROTECTED_/UNPROTECTED_DACL_SECURITY_INFORMATION override). Absolute and
+  PROTECTED_/UNPROTECTED_DACL_SECURITY_INFORMATION override.) Absolute and
   self-relative descriptors are captured from user memory.
 - **User mode**: advapi32 (`objsec.rs`): Get/SetFileSecurity(A/W),
   Get/SetKernelObjectSecurity, Get/SetSecurityInfo,
@@ -9105,11 +9129,21 @@ definition for both layouts, "Plan: WOW64").
   (LocalAlloc'd, the part pointers inside it). SetEntriesInAclW builds the
   new ACL as documented (GRANT, SET, DENY, REVOKE; SID trustees or
   names, CURRENT_USER; denied ACEs first).
-- **SDDL** (ConvertStringSecurityDescriptorToSecurityDescriptorW/A): O:,
-  G:, D:, S: with the documented SID and rights abbreviations, ACL flags
-  (P, AI, AR, NO_ACCESS_CONTROL) and simple ACEs (A, D, AU, AL, ML; object
-  and conditional ACEs recorded and refused), into a self-relative
-  descriptor.
+- **SDDL** (`sddl.rs`; ConvertStringSecurityDescriptorToSecurityDescriptorW/A
+  and ConvertSecurityDescriptorToStringSecurityDescriptorW/A,
+  ConvertStringSidToSidW): O:, G:, D:, S: with the documented SID and
+  rights abbreviations, ACL flags (P, AI, AR, NO_ACCESS_CONTROL) and
+  simple ACEs (A, D, AU, AL, ML), to and from a self-relative
+  descriptor. Both ways are Windows' own, text by text and error by
+  error (`advapi32_test`'s `TEXTS` and `NO_TEXTS`, checked on Windows):
+  a mask that is a whole right is written by its name (`FA`, `KR`), any
+  other as letters from its lowest bit up, or as a number when a bit has
+  no letter; a label's rights are `NW` 1, `NR` 2 and `NX` 4; LABEL
+  selects the SACL's label ACEs and SACL the others; the length returned
+  counts one more character per ACE and pads each number to eight
+  digits, as Windows' does. Object, callback, resource, policy and trust
+  ACEs are recorded and refused; blanks are taken between any two parts,
+  where Windows takes them in some places only.
 - **Service SIDs**: `NT SERVICE\<name>` is S-1-5-80 followed by the SHA-1
   of the upper-cased UTF-16 name (five DWORDs; bcrypt, loaded on first
   use); LookupAccountNameW/SidW resolve them for services registered
@@ -23624,22 +23658,48 @@ sessions' registries, posts and thread posts across them),
 host tests there), `syscalls/winsta_calls.rs` (gala's services),
 `user/user32/src/winsta.rs`. Test programs: `user/winsta_test`
 (scenarios `winsta_test`, the boot user's, and `winsta_service`, the
-same program as SYSTEM).
+same program as SYSTEM) and `user/altdesk_test` (stations and desktops a
+program makes; also through WOW64).
 
 - **Objects**: types `WindowStation` and `Desktop` (object type names
   as NtQueryObject reports them; access rights and generic mappings of
   winuser.h and "Window Station/Desktop Security and Access Rights").
-  A station is a permanent named object in its session's window
-  stations directory and holds its desktops, which are not in the
-  namespace (opened by name relative to the caller's station, as
-  Windows' station parses them). Every station has the desktop
-  `Default`.
+  A station is a named object in its session's window stations directory
+  and holds its desktops, which are not in the namespace (opened by name
+  relative to the caller's station, as Windows' station parses them).
+  Every station gala makes has the desktop `Default`; one a program
+  makes has none until the program makes one.
 - **Per session** (made with the session, `winsta::make_session`):
   `WinSta0`, interactive; session 0 also SYSTEM's `Service-0x0-3e7$`.
   A non-interactive logon session's station, `Service-0x<high>-<low>$`
   after its LUID, is made with its Default desktop the first time a
   process of that logon connects ("Process Connection to a Window
-  Station"). Stations are never removed.
+  Station"). These stay for good.
+- **Made by a program** (GalaUserObjectCreate; what Chromium's sandbox
+  does for the desktop its children start on, which shares no window
+  with the user's). They live as long as a handle or a process or thread
+  connected to them.
+  - CreateWindowStation without a name opens or makes the logon
+    session's own station, with a new handle each time (the last error 0
+    either way); any other name takes an administrator
+    (ERROR_ACCESS_DENIED), and CWF_CREATE_ONLY fails on one that exists.
+    The caller stays where it is.
+  - CreateDesktop makes the desktop in the process's window station, or
+    opens the one of that name (any case). A new one needs
+    DESKTOP_CREATEWINDOW in the access asked for (ERROR_NOT_ENOUGH_MEMORY
+    without). The maker's handle has the access it asked for whatever
+    the descriptor given says. A new desktop without a descriptor takes
+    the station's inheritable ACEs, no mandatory label.
+  - OpenDesktop and OpenInputDesktop grant DESKTOP_READOBJECTS and
+    DESKTOP_WRITEOBJECTS besides what is asked for; CreateDesktop does
+    not.
+- **Who may open them**: their security descriptors, checked against the
+  caller's token and never against its station handle's access. `WinSta0`
+  and its `Default` have Windows' DACLs with INTERACTIVE where Windows
+  names the logon session's SID, and the low mandatory label that lets a
+  Low program keep its windows on the user's desktop; a station made for
+  a logon is that logon's user's and SYSTEM's. So a program below Medium
+  opens no desktop a Medium one made until its maker labels it lower.
 - **USEROBJECTFLAGS.dwFlags**: WSF_VISIBLE for every user session's
   WinSta0; not for session 0's (never displayed, session 0 isolation;
   gala's choice, unverified) nor a logon session's station. OpenSSL
@@ -23654,17 +23714,33 @@ same program as SYSTEM).
   call resolves it (`winsta::choose`, in the process's session): the
   inherited station, the named one, or WinSta0 for an interactive
   logon (the token holds INTERACTIVE, S-1-5-4) and the logon session's
-  station otherwise; the desktop named, else Default. A name the
-  session lacks leaves the process without a station (the calls fail;
-  on Windows user32's start-up fails there) and says so in the log.
+  station otherwise; the desktop named, else Default. user32 connects as
+  it loads, so a process whose station or desktop does not exist, or is
+  closed to its token, ends with STATUS_DLL_INIT_FAILED (0xc0000142)
+  before its first instruction, as on Windows, and the log says which
+  name and why.
 - **Handles**: the process's station handle (GetProcessWindowStation)
   and the startup desktop's (GetThreadDesktop, the same for every
-  thread) are opened on first use with all access, not inheritable.
-  SetProcessWindowStation and SetThreadDesktop replace them with the
-  caller's handle. Handles in use cannot be closed: NtClose returns
-  STATUS_HANDLE_NOT_CLOSABLE (ERROR_INVALID_HANDLE), CloseDesktop
-  STATUS_DEVICE_BUSY (ERROR_BUSY), CloseWindowStation of the process's
-  station too. A thread's own desktop handle is freed when it ends.
+  thread) are opened on first use with the access the process's token
+  gets, not inheritable. SetProcessWindowStation and SetThreadDesktop
+  replace them with the caller's handle. Handles in use cannot be
+  closed: NtClose returns STATUS_HANDLE_NOT_CLOSABLE
+  (ERROR_INVALID_HANDLE), CloseDesktop STATUS_DEVICE_BUSY (ERROR_BUSY),
+  CloseWindowStation of the process's station too. A thread's own
+  desktop handle is freed when it ends. No desktop handle is closed by
+  CloseHandle, only by CloseDesktop (`OBJ_OWN_CLOSE` in the handle
+  table, which NtQueryObject does not report); a copy made by
+  DuplicateHandle closes as any handle.
+- **Windows on a made desktop**: a thread's windows are on its desktop
+  (`window::Info::on`). EnumWindows, FindWindow and EnumDesktopWindows
+  without a handle see the calling thread's desktop alone;
+  EnumDesktopWindows takes any the caller can open (256 windows at
+  most). Such a window is never visible (IsWindowVisible), has no
+  window on the screen, is never the foreground window and gets no
+  input; messages reach it from other desktops, SetParent across
+  desktops fails (ERROR_INVALID_PARAMETER), and SetThreadDesktop fails
+  with ERROR_BUSY for a thread that has windows. A program started on
+  one has the desktop as its GetThreadDesktop.
 - **Other calls**: OpenWindowStation (an unknown name is
   STATUS_OBJECT_NAME_NOT_FOUND, a backslash inside the name
   STATUS_OBJECT_PATH_NOT_FOUND, a leading one STATUS_OBJECT_PATH_SYNTAX_BAD;
@@ -23682,7 +23758,9 @@ same program as SYSTEM).
   UOI_IO, which is a desktop's alone -- a window station answers
   ERROR_INVALID_FUNCTION, as Windows does; the size with the NUL, also
   when short; the A form reports the UTF-16 size when short and the ANSI
-  bytes on success, as Windows does),
+  bytes on success, as Windows does; UOI_HEAPSIZE a desktop's alone;
+  UOI_USER_SID the logon SID of `WinSta0` and its Default, nothing, with
+  success, for one a program made),
   SetUserObjectInformationW/A, whose two routes the handle tells apart
   (measured on 26100): a window station or desktop handle takes
   UOI_FLAGS and nothing else, over a buffer that holds a whole
@@ -23699,25 +23777,27 @@ same program as SYSTEM).
   succeeds. Office's shared runtime delay-loads this function, which is
   why its absence ended Word's startup. EnumWindowStationsW (the
   caller's session's), EnumDesktopsW.
-- **Limits**: no DACLs on stations and desktops (any process of the
-  session may open them); CreateWindowStation and CreateDesktop are
-  unsupported (ledger; BR stage 3, Chromium's sandbox); SwitchDesktop
-  does not exist; every desktop of a session shares its `Desk`, so
-  SetThreadDesktop does not refuse a thread with windows (Windows:
-  ERROR_BUSY when the desktop differs); UOI_USER_SID and UOI_HEAPSIZE
-  are unsupported (ledger); a process holding a station or desktop
-  handle is refused by a kernel handover (B5), and a carried process
-  connects again from its logon session; no atom table per station yet
-  (each station has its clipboard: "The clipboard").
+- **Limits**: SwitchDesktop does not exist, so nothing on a made desktop
+  can be seen; names have at most 256 characters; SetThreadDesktop does
+  not count a thread's hooks; a console program on a made desktop has
+  its console's window on the user's; a process holding a station or
+  desktop handle, or on a desktop a program made, is refused by a kernel
+  handover (B5), and a carried process connects again from its logon
+  session; no atom table per station yet (each station has its
+  clipboard: "The clipboard").
 - **Observability**: the first call logs where the process is and why
   (`winsta: pid 4 (x.exe, session 1) is on WinSta0\Default (its logon
   session's)`, or `(STARTUPINFO.lpDesktop)`, `(its parent's, pid 4)`, `(an
-  inherited window station handle)`), or a warning when the name is not
-  found; an open of an unknown station or desktop name is logged (the
-  first 32); a logon session's station made says so. Events (category
-  `window`): `"ev":"winsta"` with `"op":"connect"` (pid, session,
-  station, desktop, `from`), `"connect failed"`, `"made"`. The state
-  dump's sessions part lists each session's stations.
+  inherited window station handle)`), or a warning when it has none
+  (`pid 40 (x.exe, session 1) has no window station: "none\Default"
+  (STARTUPINFO.lpDesktop) gives 0xc0000034 (user32 does not start in
+  it)`); an open of an unknown station or desktop name is logged, and a
+  refused one with the access asked for (the first 32 each); a logon
+  session's station made says so. Events (category `window`):
+  `"ev":"winsta"` with `"op":"connect"` (pid, session, station, desktop,
+  `from`), `"connect failed"`, `"made"`, `"closed"`, `"refused"`; a
+  window's `create` event names its `desktop` (0 the one with the
+  input). The state dump's sessions part lists each session's stations.
 
 ### The clipboard
 

@@ -2858,8 +2858,16 @@ fn nc_down(top: Hwnd, wparam: usize, lparam: isize) {
 /// old one), whose DefWindowProc gives it the focus. Programs keep their
 /// keyboard focus by these (Chromium's views take keys only once their
 /// window is activated).
+///
+/// One on a desktop that is not the user's (`tree::off_screen`) is
+/// activated for its thread alone: there is one foreground window, and it
+/// is on the user's.
 pub(crate) fn activate(hwnd: Hwnd, state: usize) {
-    let old = FOREGROUND.swap(hwnd, Ordering::Relaxed);
+    let old = if crate::tree::off_screen(hwnd) {
+        crate::input::active_of(window(hwnd).map_or(0, |w| w.thread))
+    } else {
+        FOREGROUND.swap(hwnd, Ordering::Relaxed)
+    };
     if old == hwnd {
         return;
     }
@@ -2972,11 +2980,15 @@ pub extern "system" fn GetCapture() -> Hwnd {
 }
 
 /// GetForegroundWindow: the window of ours last shown or clicked (gala's
-/// user32 sees only its own process's windows), else NULL.
+/// user32 sees only its own process's windows), else NULL; NULL also for
+/// a thread on another desktop than that window's.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetForegroundWindow() -> Hwnd {
     let h = FOREGROUND.load(Ordering::Relaxed);
-    if window(h).is_some() { h } else { 0 }
+    match window(h) {
+        Some(w) if crate::winsta::same_desktop(w.thread, me()) => h,
+        _ => 0,
+    }
 }
 
 /// GetCursorPos: where the last mouse message put the pointer (screen
@@ -2992,25 +3004,12 @@ pub extern "system" fn GetCursorPos(point: *mut [i32; 2]) -> i32 {
     1
 }
 
-/// FindWindowW: a top-level window of ours with that class (NULL: any)
-/// and title (NULL: any); gala's user32 sees only its own windows, so
-/// another program's (e.g. Pageant's) is not found: NULL.
+/// FindWindowW: a top-level window of the calling thread's desktop, any
+/// process's, with that class (NULL: any) and title (NULL: any), else
+/// NULL.
 #[unsafe(no_mangle)]
 pub extern "system" fn FindWindowW(class: *const u16, title: *const u16) -> Hwnd {
-    // Every process's top-level windows (the kernel's registry).
-    let mut probe = [0; 256];
-    if crate::foreign::children(0, &mut probe) > 0 {
-        return crate::foreign::find(0, 0, class, title);
-    }
-    let want_class = (!class.is_null() && class as usize > 0xffff).then(|| class_key(class));
-    let found = with(|s| {
-        s.windows.iter().position(|w| {
-            w.used
-                && want_class.is_none_or(|k| s.classes[w.class].name == k)
-                && (title.is_null() || title_is(w, title))
-        })
-    });
-    found.map_or(0, hwnd_of)
+    crate::foreign::find(0, 0, class, title)
 }
 
 /// FindWindowExW(parent, after, class, title): the next child of
@@ -3062,21 +3061,6 @@ pub extern "system" fn FindWindowA(class: *const u8, title: *const u8) -> Hwnd {
     let wc = if class.is_null() { core::ptr::null() } else { ansi_into(class, &mut c) };
     let wt = if title.is_null() { core::ptr::null() } else { ansi_into(title, &mut t) };
     FindWindowW(wc, wt)
-}
-
-/// Whether window `w`'s title is `title` (NUL-terminated).
-fn title_is(w: &Window, title: *const u16) -> bool {
-    for (i, &c) in w.title.iter().enumerate() {
-        // SAFETY: the caller's NUL-terminated string, read up to its NUL.
-        let t = unsafe { *title.add(i) };
-        if t != c {
-            return false;
-        }
-        if c == 0 {
-            return true;
-        }
-    }
-    false
 }
 
 /// An ANSI string (or NULL, or an id below 0x10000) as UTF-16 in `buf`.
@@ -4509,10 +4493,11 @@ pub extern "system" fn SetActiveWindow(hwnd: Hwnd) -> Hwnd {
 }
 
 /// SetForegroundWindow: the window becomes the foreground (and active)
-/// window, raised on the desktop.
+/// window, raised on the desktop; one on a desktop that is not the user's
+/// cannot.
 #[unsafe(no_mangle)]
 pub extern "system" fn SetForegroundWindow(hwnd: Hwnd) -> i32 {
-    if window(hwnd).is_none() {
+    if window(hwnd).is_none() || crate::tree::off_screen(crate::tree::GetAncestor(hwnd, 2)) {
         return 0;
     }
     set_foreground(hwnd);

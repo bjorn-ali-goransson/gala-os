@@ -196,14 +196,17 @@ pub extern "system" fn MapViewOfFileEx(
     bytes: usize,
     base: *mut c_void,
 ) -> *mut c_void {
-    let protect = if access & 1 != 0 && access & 2 == 0 {
-        0x08 // FILE_MAP_COPY: PAGE_WRITECOPY
-    } else if access & 2 != 0 {
-        0x04 // FILE_MAP_WRITE (and ALL_ACCESS): PAGE_READWRITE
-    } else {
-        0x02 // FILE_MAP_READ: PAGE_READONLY
+    // Writing wins over reading and reading over copying; without any of
+    // them, FILE_MAP_EXECUTE alone included, the view has no access
+    // (Windows 11: kernel32_system_test).
+    let protect = match access {
+        a if a & 2 != 0 => 0x04, // FILE_MAP_WRITE (and ALL_ACCESS): PAGE_READWRITE
+        a if a & 4 != 0 => 0x02, // FILE_MAP_READ: PAGE_READONLY
+        a if a & 1 != 0 => 0x08, // FILE_MAP_COPY: PAGE_WRITECOPY
+        _ => 0x01,               // PAGE_NOACCESS
     };
-    let protect = if access & 0x20 != 0 { protect << 4 } else { protect }; // FILE_MAP_EXECUTE
+    let execute = access & 0x20 != 0 && protect != 0x01; // FILE_MAP_EXECUTE
+    let protect = if execute { protect << 4 } else { protect };
     let offset = (i64::from(offset_high) << 32) | i64::from(offset_low);
     let (mut at, mut size) = (base, bytes);
     // SAFETY: valid in/out pointers.

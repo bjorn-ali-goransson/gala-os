@@ -448,6 +448,11 @@ fn collect_stopped(
         return Err(Refusal::Kernel("the network did not stop"));
     }
     let stopped_ns = crate::time::raw_monotonic_ns();
+    // A desktop a program made is not carried, nor who is on it (its next
+    // window station call would find them on the user's).
+    if let Some(p) = processes.iter().find(|p| p.ui.on_made_one()) {
+        return Err(Refusal::Process { pid: p.id, what: "on a desktop a program made" });
+    }
     // Live threads' objects first (handles to them name these ids).
     for t in &threads {
         if !processes.iter().any(|q| KArc::ptr_eq(q, &t.snap.process)) {
@@ -881,7 +886,8 @@ fn check_object(
         ObjectBody::Job(_) => return Err(refuse("a job object")),
         ObjectBody::Token(_) => {}
         // Window stations and desktops are carried by nobody yet (ROADMAP
-        // RS B5): a process that asked user32 for one holds a handle.
+        // RS B5): a process that asked user32 for one holds a handle (one
+        // that did not finds the system's own again: `on_made_one`).
         ObjectBody::WindowStation(_) | ObjectBody::Desktop(_) => {
             return Err(refuse("a window station or desktop handle"));
         }

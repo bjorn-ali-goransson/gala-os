@@ -26,7 +26,7 @@ are unrelated.)
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
 | **S3** Access checks at open, a second account | `access_test`, `procsec_test`, `procsec_lx`, `acl_test`, `acl_admin`, `acl_system` | done for files, keys, named objects, processes, threads and tokens; impersonation's rules; Linux signals between users (kill(2)'s permission); the system's files and keys with Windows' DACLs | pipes and other devices, traversal; object directories' own descriptors (only the sessions' BaseNamedObjects rules hold); UAC virtualization (a legacy program writing Program Files or HKLM\SOFTWARE is refused, ROADMAP UAC); gala's own programs (`gala.exe`, `installer.exe`) in the run directory `C:\gala`, which users write, rather than in a directory only administrators write (ROADMAP SEC) |
 | **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work; the account database (HKLM\SAM) is SYSTEM's, its names answered to anyone by the kernel | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; changes to account rights and SID mappings are made in the caller, so only SYSTEM makes them (an elevated administrator's are refused, where Windows' LSA makes them) |
-| **S5** Restricted tokens and integrity | `restricted_test` | done | labels on objects that low tokens create |
+| **S5** Restricted tokens and integrity | `restricted_test`, `label_test` | done | AppContainer tokens (ROADMAP BR stage 3) |
 | **S6** The desktop's windows (UIPI, sessions) | `uipi_test`, `gala_cli_test`, `session_test`, `procsec_test` | UIPI and per-session desktops done; a session's named objects and consoles are its own; SeCreateGlobalPrivilege for `Global\` file mappings | uiAccess; hooks across levels; window handle validation from lower levels |
 
 Persistence (the disk items): D1 virtio-blk (`disk_test`;
@@ -302,7 +302,9 @@ With `persist` the registry log keeps them across reboots.
 Every securable object keeps a self-relative descriptor in the kernel:
 named objects (events, mutants, semaphores, sections, timers,
 directories, symbolic links), files and directories (on the ramfs node,
-and on disk with `persist`), registry keys, processes, threads, tokens.
+and on disk with `persist`), registry keys, processes, threads, tokens,
+window stations and desktops (ARCHITECTURE "Window stations and desktops
+(B3a)").
 
 - Processes and threads get theirs at creation from the process's
   primary token, as CreateProcess, CreateProcessAsUser and CreateThread
@@ -401,6 +403,8 @@ documented algorithm:
    allows.
 2. The mandatory label first: a token below the object's integrity level
    may not write (no write up), nor read or execute when the label asks.
+   An object's label is the first in its SACL that is not only for what
+   inherits it; without one it is Medium with no write up.
 3. A NULL DACL grants all, an empty one nothing; ACEs in order,
    inherit-only ones skipped; a deny ACE wins for rights not yet granted;
    deny-only groups match deny ACEs only.
@@ -595,7 +599,11 @@ shasha").
 
 Integrity levels come from the token's mandatory label group (Medium
 without one); SetTokenInformation(TokenIntegrityLevel) lowers it
-(raising needs SeTcbPrivilege). User Interface Privilege Isolation (S6)
+(raising needs SeTcbPrivilege). What a token below Medium makes is
+labelled with its level unless its directory or key passes a label on,
+and nobody labels an object above its own level without
+SeRelabelPrivilege (ARCHITECTURE "Security descriptors"; `label_test`).
+User Interface Privilege Isolation (S6)
 follows Microsoft's documentation for PostMessage, PostThreadMessage,
 SendMessage and ChangeWindowMessageFilter(Ex):
 

@@ -463,7 +463,7 @@ pub(crate) fn query(hwnd: Hwnd) -> Option<Info> {
 }
 
 /// The windows whose parent is `parent` (0: every top-level window of
-/// the desktop), highest first, into `out`; how many.
+/// the calling thread's desktop), highest first, into `out`; how many.
 pub(crate) fn children(parent: Hwnd, out: &mut [Hwnd; 256]) -> usize {
     let mut raw = [0u64; 256];
     let mut count = 0u32;
@@ -504,8 +504,8 @@ pub(crate) fn remote(hwnd: Hwnd) -> Option<Info> {
     query(hwnd)
 }
 
-/// Whether another process's window and its ancestors are visible
-/// (IsWindowVisible).
+/// Whether another process's window and its ancestors are visible, on
+/// the user's desktop (IsWindowVisible; `tree::shown`).
 pub(crate) fn remote_shown(info: &Info) -> bool {
     let mut cur = *info;
     for _ in 0..64 {
@@ -513,7 +513,7 @@ pub(crate) fn remote_shown(info: &Info) -> bool {
             return false;
         }
         if cur.parent == 0 {
-            return true;
+            return cur.desktop != 0;
         }
         match query(cur.parent) {
             Some(p) => cur = p,
@@ -536,19 +536,6 @@ pub(crate) fn copy_out(text: &[u16], buf: *mut u16, n: i32) -> i32 {
         *buf.add(len) = 0;
     }
     len as i32
-}
-
-type EnumProc = extern "system" fn(Hwnd, isize) -> i32;
-
-/// EnumWindows over the desktop's top-level windows (every process's),
-/// highest first; None when the registry has none (an older kernel).
-pub(crate) fn enum_top_levels(p: EnumProc, data: isize) -> Option<i32> {
-    let mut all = [0; 256];
-    let n = children(0, &mut all);
-    if n == 0 {
-        return None;
-    }
-    Some(i32::from(all[..n].iter().all(|&h| p(h, data) != 0)))
 }
 
 /// The first window after `after` (0: from the first) among `parent`'s

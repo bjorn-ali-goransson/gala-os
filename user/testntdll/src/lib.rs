@@ -452,6 +452,10 @@ syscall_stubs! {
         handle: usize, index: u32, buffer: *mut u8, length: u32, needed: *mut u32
     );
     GalaUserObjectEnum = 0x7fa5, fn(handle: usize, buffer: *mut u8, length: u32, needed: *mut u32);
+    GalaUserObjectCreate = 0x7fa6, fn(
+        kind: u32, attributes: *const ObjectAttributes, access: u32, flags: u32, heap: u32,
+        handle: *mut usize
+    );
     // Sessions' presenters (gala's own; nt::session_calls), for `gala attach`.
     GalaSession = 0x7fb0, fn(op: u64, session: u32, arg: u64, buffer: u64, length: u64);
     // The sound service (gala's own; nt::sound_calls), for mmdevapi and
@@ -3360,6 +3364,7 @@ const STATUS_TO_ERROR: &[(u32, u32)] = &[
     (0xc000_005f, 1312), // NO_SUCH_LOGON_SESSION -> ERROR_NO_SUCH_LOGON_SESSION
     (0xc000_0060, 1313), // NO_SUCH_PRIVILEGE -> ERROR_NO_SUCH_PRIVILEGE
     (0xc000_0061, 1314), // PRIVILEGE_NOT_HELD -> ERROR_PRIVILEGE_NOT_HELD
+    (0xc000_0446, 1299), // INVALID_LABEL -> ERROR_INVALID_LABEL
     (0xc000_0100, 203),  // VARIABLE_NOT_FOUND -> ERROR_ENVVAR_NOT_FOUND
     (0xc000_00a2, 19),   // MEDIA_WRITE_PROTECTED -> ERROR_WRITE_PROTECT
     (0xc000_0078, 1337), // INVALID_SID -> ERROR_INVALID_SID

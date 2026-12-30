@@ -734,7 +734,7 @@ mod tests {
         assert!(a.windows.query(ha).is_some() && a.windows.query(hb).is_none());
         assert!(b.windows.query(hb).is_some() && b.windows.query(ha).is_none());
         let mut top = [0u64; 8];
-        let n = a.windows.children(0, &mut top);
+        let n = a.windows.children(0, 0, &mut top);
         assert!(top[..n.min(8)].contains(&ha) && !top[..n.min(8)].contains(&hb));
         let from = crate::nt::window::Sender { pid: 1101, level: 0x2000 };
         assert!(matches!(

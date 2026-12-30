@@ -650,6 +650,8 @@ impl KObject {
         let last = object.handle_count.fetch_sub(1, Ordering::AcqRel) == 1;
         if last && !object.permanent {
             super::namespace::unlink(object);
+            // A desktop's name is its station's (nt::winsta).
+            super::winsta::desktop_closed(object);
         }
         // Threads waiting in NtRemoveIoCompletion on a port whose last
         // handle closed end their wait (STATUS_ABANDONED_WAIT_0, as on
@@ -667,11 +669,14 @@ impl KObject {
 /// between: the opener was left with an unnamed object, and a creator's
 /// new object could lose its name before the creator's handle existed
 /// (smprace_test). Made by `namespace::lookup_pinned`/`create_pinned`
-/// only (under the namespace's lock); dropped outside it.
+/// (under the namespace's lock) and for desktops by their station, whose
+/// list is their namespace (nt::winsta, under that list's lock); dropped
+/// outside it.
 pub struct NamePin(ObjectRef);
 
 impl NamePin {
-    /// Pins `object`; the caller holds the namespace's lock.
+    /// Pins `object`; the caller holds the lock it was found under, or a
+    /// handle to it.
     pub(super) fn new(object: ObjectRef) -> NamePin {
         object.add_handle();
         NamePin(object)
@@ -870,6 +875,14 @@ impl Handle {
     /// `NtCurrentThread()`.
     pub const CURRENT_THREAD: Handle = Handle(u64::MAX - 1);
 }
+
+/// SetHandleInformation's HANDLE_FLAG_PROTECT_FROM_CLOSE: NtClose refuses
+/// the handle.
+pub const OBJ_PROTECT_CLOSE: u32 = 0x01;
+/// The same for a handle that only its own call closes (a desktop's:
+/// CloseDesktop). Set by the kernel and in no answer, and a duplicate or
+/// a child's copy of the handle does not get it, as on Windows 11.
+pub const OBJ_OWN_CLOSE: u32 = 0x8000_0000;
 
 #[derive(Clone)]
 pub struct HandleEntry {
@@ -1096,6 +1109,19 @@ impl HandleTable {
             }
         }
         out
+    }
+
+    /// NtClose: STATUS_HANDLE_NOT_CLOSABLE for a handle that is protected
+    /// from it.
+    pub fn close_unprotected(&mut self, handle: Handle) -> Result<HandleEntry, NtStatus> {
+        let entry = slot(handle).and_then(|i| self.entries.get(i)?.as_ref());
+        match entry {
+            None => Err(NtStatus::INVALID_HANDLE),
+            Some(e) if e.attributes & (OBJ_PROTECT_CLOSE | OBJ_OWN_CLOSE) != 0 => {
+                Err(NtStatus::HANDLE_NOT_CLOSABLE)
+            }
+            Some(_) => self.close(handle).ok_or(NtStatus::INVALID_HANDLE),
+        }
     }
 
     pub fn close(&mut self, handle: Handle) -> Option<HandleEntry> {

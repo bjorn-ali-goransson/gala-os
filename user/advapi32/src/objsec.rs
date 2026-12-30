@@ -366,7 +366,7 @@ fn set_parts(
             control |= SE_DACL_PROTECTED;
         }
     }
-    if info & SACL != 0 {
+    if info & (SACL | LABEL) != 0 {
         control |= SE_SACL_PRESENT;
         if info & PROTECTED_SACL != 0 {
             control |= SE_SACL_PROTECTED;

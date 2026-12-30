@@ -465,12 +465,13 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f75, &[U]),                      // GalaPointerDevices
     (0x7f78, &[U, U, U, U]),             // GalaKeyedMutex
     // Window stations and desktops: their handles are kernel handles.
-    (0x7fa0, &[U, U, U, U, U, Oh]), // GalaUserObjectOpen
-    (0x7fa1, &[U, U, Oh]),          // GalaUserObjectConnection
-    (0x7fa2, &[U, H]),              // GalaUserObjectSet
-    (0x7fa3, &[U, H]),              // GalaUserObjectClose
-    (0x7fa4, &[H, U, U, U, U]),     // GalaUserObjectInformation
-    (0x7fa5, &[H, U, U, U]),        // GalaUserObjectEnum
+    (0x7fa0, &[U, U, U, U, U, Oh]),  // GalaUserObjectOpen
+    (0x7fa1, &[U, U, Oh]),           // GalaUserObjectConnection
+    (0x7fa2, &[U, H]),               // GalaUserObjectSet
+    (0x7fa3, &[U, H]),               // GalaUserObjectClose
+    (0x7fa4, &[H, U, U, U, U]),      // GalaUserObjectInformation
+    (0x7fa5, &[H, U, U, U]),         // GalaUserObjectEnum
+    (0x7fa6, &[U, Oa, U, U, U, Oh]), // GalaUserObjectCreate
     // The clipboard: hwnds are 64-bit values.
     (0x7fc0, &[U, Hi]),            // GalaClipboardOpen
     (0x7fc1, &[U]),                // GalaClipboardClose

@@ -651,6 +651,25 @@ pub(super) fn assign_captured(
     Ok(())
 }
 
+/// The descriptor, self-relative, of a new object of `mapping`'s type
+/// that its maker holds before anything else can find it: `given`
+/// completed with the maker's owner and group, a list it does not give
+/// taken from `parent`'s inheritable ACEs (a window station's, for a
+/// desktop), else from the maker's token.
+pub(super) fn new_descriptor(
+    call: &Call<'_>,
+    parent: Option<&ObjectRef>,
+    given: Option<Descriptor>,
+    mapping: &GenericMapping,
+) -> Result<alloc::vec::Vec<u8>, NtStatus> {
+    let parent = parent.and_then(known_descriptor).transpose()?;
+    // Inherited ACEs come unmarked, and never beside a list that is given
+    // (Windows 11: a desktop in a station).
+    let inherit = given.as_ref().is_none_or(|g| g.control & security::SE_DACL_PRESENT == 0);
+    with_token(call, |t| security::assign(parent.as_ref(), given, false, t, mapping, inherit))?
+        .to_bytes(u32::MAX)
+}
+
 /// Assigns a file or directory just created its descriptor, inheriting
 /// from its parent directory (automatic inheritance).
 pub(super) fn assign_file(
@@ -724,7 +743,7 @@ pub(super) fn nt_set_security_object(call: &mut Call<'_>) -> NtStatus {
     let known = known_descriptor(&entry.object);
     let result = with_access_token(call, |t| -> Result<Descriptor, NtStatus> {
         let mut d = descriptor_of(known, t, &entry.object)?;
-        security::set(&mut d, info, new, t)?;
+        security::set(&mut d, info, new, t, &entry.object.mapping())?;
         Ok(d)
     });
     let d = tri!(result);

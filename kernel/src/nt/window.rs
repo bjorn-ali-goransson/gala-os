@@ -44,6 +44,9 @@ pub struct Info {
     /// version 1 record). GalaDesktopAction names windows by HWND and
     /// finds the screen's window through it.
     pub desktop: u32,
+    /// The desktop the window is on (`winsta::Desktop::id`), its creating
+    /// thread's. The kernel's own: in no record a program writes or reads.
+    pub on: u64,
 }
 
 pub const CLASS_CHARS: usize = 64;
@@ -94,6 +97,7 @@ impl Default for Info {
             text_len: 0,
             text: [0; TEXT_CHARS],
             desktop: 0,
+            on: 0,
         }
     }
 }
@@ -966,6 +970,7 @@ impl Windows {
             .find(|w| w.hwnd == info.hwnd && w.pid == pid)
             .ok_or(NtStatus::INVALID_HANDLE)?;
         info.pid = pid;
+        info.on = w.on;
         let described = w.class_len == 0 && info.class_len > 0;
         let before = w.flags;
         *w = info;
@@ -1004,13 +1009,19 @@ impl Windows {
             .map(|w| w.hwnd)
     }
 
-    /// The windows whose parent is `parent` (0: the top-level windows), the
-    /// highest first, into `out`; how many there are (more than `out` holds
-    /// when it is short).
-    pub fn children(&self, parent: u64, out: &mut [u64]) -> usize {
+    /// Whether thread `tid` of process `pid` has a window.
+    pub fn thread_has(&self, pid: u32, tid: u32) -> bool {
+        self.0.lock().windows.iter().any(|w| w.pid == pid && w.tid == tid)
+    }
+
+    /// The windows whose parent is `parent` (0: the top-level windows of
+    /// desktop `on`), the highest first, into `out`; how many there are
+    /// (more than `out` holds when it is short).
+    pub fn children(&self, parent: u64, on: u64, out: &mut [u64]) -> usize {
         let r = self.0.lock();
         let mut found: Vec<(i64, u64)> = Vec::new();
-        for w in r.windows.iter().filter(|w| w.parent == parent) {
+        let ours = |w: &&Info| w.parent == parent && (parent != 0 || w.on == on);
+        for w in r.windows.iter().filter(ours) {
             if found.try_push((w.z, w.hwnd)).is_err() {
                 break;
             }
@@ -1215,7 +1226,7 @@ mod tests {
         let q = reg.query(top).unwrap();
         assert_eq!((q.pid, q.tid, q.rect, q.text_len), (901, 77, [10, 20, 310, 220], 2));
         let mut kids = [0u64; 1];
-        assert_eq!(reg.children(top, &mut kids), 2);
+        assert_eq!(reg.children(top, 0, &mut kids), 2);
         assert_eq!(kids[0], a); // the higher (smaller z) first
         // Only the owner changes or removes them.
         let moved = Info { rect: [0, 0, 5, 5], ..q };
@@ -1224,7 +1235,17 @@ mod tests {
         assert_eq!(reg.query(top).unwrap().rect, [0, 0, 5, 5]);
         assert_eq!(reg.unregister(902, a), Err(NtStatus::INVALID_HANDLE));
         reg.unregister(901, a).unwrap();
-        assert_eq!(reg.children(top, &mut kids), 1);
+        assert_eq!(reg.children(top, 0, &mut kids), 1);
+        // A window stays on the desktop it was made on, whatever its
+        // owner's records say, and only that desktop lists it.
+        let there = reg.register(901, Info { on: 7, tid: 78, ..info }).unwrap();
+        assert_eq!((reg.children(0, 7, &mut kids), kids[0]), (1, there));
+        assert_eq!((reg.children(0, 0, &mut kids), kids[0]), (1, top));
+        reg.update(901, Info { on: 0, tid: 78, ..reg.query(there).unwrap() }).unwrap();
+        assert_eq!(reg.query(there).unwrap().on, 7);
+        assert!(reg.thread_has(901, 78) && !reg.thread_has(902, 78));
+        reg.unregister(901, there).unwrap();
+        assert!(!reg.thread_has(901, 78));
         // A message posted to its window waits for its owner.
         assert!(
             reg.post(Sender { pid: 902, level: 0x2000 }, 0x2000, b, 0x8001, 7, 9)

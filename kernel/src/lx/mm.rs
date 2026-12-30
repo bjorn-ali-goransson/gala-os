@@ -144,6 +144,18 @@ fn view_protect(prot: u64, section: &Section) -> u32 {
     }
 }
 
+/// `view_protect`, or EACCES for more than the mapping's file was opened
+/// for (mprotect(2)): PROT_WRITE on a shared mapping of a file open for
+/// reading only is neither a write to the file nor a copy.
+fn changed_protect(prot: u64, section: &Section) -> Result<u32, u16> {
+    let p = view_protect(prot, section);
+    if vm::is_write_copy(p) && !vm::is_write_copy(section.protect) {
+        return Err(EACCES);
+    }
+    section.allows(p).map_err(|_| EACCES)?;
+    Ok(p)
+}
+
 fn round_up(len: u64) -> Option<u64> {
     len.checked_next_multiple_of(PAGE)
 }
@@ -484,8 +496,7 @@ fn piece_protect(views: &[View], vad: &Vad, s: u64, e: u64, prot: u64) -> Result
     let mut protect = None;
     for v in views.iter().filter(|v| v.base < e && s < v.base + v.size) {
         let section = v.section();
-        let p = view_protect(prot, section);
-        section.allows(p).map_err(|_| EACCES)?;
+        let p = changed_protect(prot, section)?;
         if protect.is_some_and(|q| q != p) {
             // Views of differently shared sections in one piece: set
             // view by view.
@@ -525,7 +536,7 @@ pub fn mprotect(process: &Process, addr: u64, len: u64, prot: u64) -> Result<u64
             None => {
                 for v in views.iter().filter(|v| v.base < e && s < v.base + v.size) {
                     let (vs, ve) = (v.base.max(s), (v.base + v.size).min(e));
-                    let p = view_protect(prot, v.section());
+                    let p = changed_protect(prot, v.section())?;
                     plan.try_push((vs, ve, p)).map_err(|_| ENOMEM)?;
                 }
             }

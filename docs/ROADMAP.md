@@ -1597,7 +1597,9 @@ already have (mstsc, the Windows App, FreeRDP).
   Open/CloseWindowStation, SetProcessWindowStation, EnumWindowStationsW,
   GetThreadDesktop, SetThreadDesktop, OpenDesktop, OpenInputDesktop,
   CloseDesktop, EnumDesktopsW, GetUserObjectInformationW/A over gala
-  calls (`winsta_test`, `winsta_service`).
+  calls (`winsta_test`, `winsta_service`); CreateWindowStation and
+  CreateDesktop with descriptors, access checks and windows of the
+  desktop's own (`altdesk_test`, also through WOW64).
 - B3a, presenters (`desktop/present.rs`, GalaSession): every session's
   desktop keeps its windows and their pixels whether or not anything
   shows it (a session-2 window kept while not shown, `presenter_test`);
@@ -1660,11 +1662,8 @@ already have (mstsc, the Windows App, FreeRDP).
    a switch without a screen (`presenter=test`), held keys released with
    WM_KEYUP. The presenter seam is also where the compositor later
    leaves the kernel (SH step 4).
-   Window stations' open ends: DACLs on stations and desktops;
-   CreateWindowStationW and CreateDesktopW stay unsupported until BR
-   stage 3 (Chromium's sandbox) needs them, with SwitchDesktop and
-   desktops with windows of their own; UOI_USER_SID; atoms per station
-   (the clipboard is the station's: LD step 3).
+   Window stations' open ends: SwitchDesktop (a made desktop is never
+   shown); atoms per station (the clipboard is the station's: LD step 3).
 2. B3b's rest (ARCHITECTURE "The RDP server", its limits), in this
    order: mstsc and the Windows App on real Windows, the reference
    (their SPNEGO-wrapped NTLM is answered: secur32's Negotiate, the server
@@ -2729,10 +2728,24 @@ samples).
    the ledger lines behind them. Run by a sub-agent, widened as the
    speed allows; Acid3 and Speedometer/JetStream alongside (performance
    only with KVM or a release kernel).
-3. The sandbox: renderers in restricted, low-integrity and
-   AppContainer/LowBox tokens, job objects, process mitigation policies,
-   handle inheritance lists, desktop and window station checks (RS);
-   `--no-sandbox` dropped.
+3. The sandbox, `--no-sandbox` dropped (scenario `chromium_sandbox`).
+   Done: the hidden window station and desktop the children start on
+   (`altdesk_test`), mandatory labels set, passed on and given to what a
+   low program makes (`label_test`). Left, in the order the browser
+   needs them:
+   - services on the threads of another process (suspend, resume,
+     context, impersonation token): the broker's and Crashpad's;
+   - job objects: a completion port and its messages, kill on close, UI
+     restrictions, NtTerminateJobObject, limits changed later;
+   - the start-up attributes (job list, child process policy, component
+     filter, security capabilities, all-packages policy), mitigation
+     policies given to the child and enforced or recorded as not;
+   - ntdll's system call stubs in the byte layout the broker checks
+     before it patches them;
+   - AppContainer (LowBox) tokens, their profiles, named-object
+     directories and access checks: a Chromium without Google's branding
+     runs its network service in one, as its test configuration of field
+     trials turns `NetworkServiceSandbox` on.
 4. Stock Edge: the offline enterprise MSI (PK stage 5) or the standalone
    setup, installed as on Windows (updater and elevation service may stay
    off), the first-run experience, sign-in off; then WebView2 programs.
