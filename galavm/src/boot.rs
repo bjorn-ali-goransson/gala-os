@@ -300,8 +300,7 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
     let low_end = ram.size().min(memory::LOW_END);
 
     // The bootloader's area at 1 MiB: page tables, GDT, stack, responses.
-    let modules_len: u64 =
-        image.modules.iter().map(|m| m.data.len().next_multiple_of(PAGE)).sum();
+    let modules_len: u64 = image.modules.iter().map(|m| m.data.len().next_multiple_of(PAGE)).sum();
     let boot_len = ((4 << 20) + (image.modules.len() as u64) * 512 + (ram.top() >> 30) * PAGE * 2)
         .next_multiple_of(PAGE);
     let mut bump = Bump { next: 0x10_0000, end: 0x10_0000 + boot_len };
@@ -454,14 +453,7 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
             MODULES => {
                 let mut ptrs = Vec::new();
                 for (m, &phys) in image.modules.iter().zip(&placed) {
-                    ptrs.push(limine_file(
-                        ram,
-                        &mut bump,
-                        phys,
-                        m.data.len(),
-                        &m.path,
-                        &m.string,
-                    )?);
+                    ptrs.push(limine_file(ram, &mut bump, phys, m.data.len(), &m.path, &m.string)?);
                 }
                 let list = HHDM + put(ram, &mut bump, &words(&ptrs), 8)?;
                 Some(response("modules", words(&[0, ptrs.len() as u64, list]), ram, &mut bump)?)
