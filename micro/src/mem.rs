@@ -14,6 +14,8 @@
 use crate::pe::Image;
 use x64emu::MemFault;
 
+pub mod linux;
+
 pub const PAGE: usize = 4096;
 pub type Page = [u8; PAGE];
 
@@ -49,6 +51,8 @@ use crate::kernel::status::*;
 enum Kind {
     Private,
     Image,
+    /// A Linux program's file (`linux`).
+    Elf,
 }
 
 /// Pages in a row with the same state.
@@ -117,6 +121,7 @@ pub struct Space<'a> {
     count: usize,
     tlb: [Option<Mapping<'a>>; TLB],
     image: Option<Image<'a>>,
+    elf: Option<crate::elf::Image<'a>>,
     /// The time KUSER_SHARED_DATA shows (100 ns since the start).
     pub now: u64,
     pub out_of_memory: bool,
@@ -154,6 +159,7 @@ impl<'a> Space<'a> {
             count: 0,
             tlb: [None; TLB],
             image: None,
+            elf: None,
             now: 0,
             out_of_memory: false,
         }
@@ -496,13 +502,12 @@ impl<'a> Space<'a> {
         let seg = *self.seg(page).filter(|s| s.protect != 0)?;
         let source = if let Some(i) = self.owner.iter().position(|&o| o == page) {
             Source::Frame(i as u8)
-        } else if page == KUSER {
+        } else if page == KUSER && seg.alloc == KUSER {
             Source::Kuser
         } else {
-            match self.image {
-                Some(image) if seg.kind == Kind::Image => {
-                    Source::File(image.page((page - seg.alloc) << 12))
-                }
+            match (seg.kind, self.image, self.elf) {
+                (Kind::Image, Some(image), _) => Source::File(image.page((page - seg.alloc) << 12)),
+                (Kind::Elf, _, Some(image)) => Source::File(image.page(page)),
                 _ => Source::File(&[]),
             }
         };

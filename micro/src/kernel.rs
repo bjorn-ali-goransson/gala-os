@@ -63,7 +63,19 @@ pub trait Platform {
     /// The console.
     fn write(&mut self, bytes: &[u8]);
     /// Nothing to run until then (None: ever). It may return early.
+    ///
+    /// While a program waits for input (`awaited`) it must also return
+    /// when some has come.
     fn idle(&mut self, until: Option<u64>);
+    /// What was typed on the console since the last call, as much as fits:
+    /// how many bytes. It never waits.
+    fn read(&mut self, _buf: &mut [u8]) -> usize {
+        0
+    }
+    /// A program starts to wait for the console's input.
+    fn awaited(&mut self) {}
+    /// The program's pages of RAM in use now, of all there are.
+    fn memory(&mut self, _name: &str, _used: usize, _total: usize) {}
 }
 
 /// How a program ended.
@@ -160,9 +172,9 @@ struct Thread {
 }
 
 /// The interpreter's memory: the program's space and the clock.
-struct Memory<'k, 'a, P> {
-    space: &'k mut Space<'a>,
-    platform: &'k mut P,
+pub(crate) struct Memory<'k, 'a, P> {
+    pub space: &'k mut Space<'a>,
+    pub platform: &'k mut P,
 }
 
 impl<P: Platform> Bus for Memory<'_, '_, P> {
@@ -238,6 +250,7 @@ pub struct Kernel<'a, P> {
     /// Services already reported as gaps.
     reported: [u32; 8],
     limit: u64,
+    pub(crate) linux: crate::linux::Setup<'a>,
     /// The process's end, once decided.
     exit: Option<u32>,
 }
@@ -257,6 +270,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             gaps: 0,
             reported: [0; 8],
             limit: u64::MAX,
+            linux: Default::default(),
             exit: None,
         }
     }
@@ -269,6 +283,16 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// Runs the program in `file` to its end.
     pub fn run(mut self, name: &'a str, file: &'a [u8]) -> Outcome {
+        if file.starts_with(b"\x7fELF") {
+            return crate::linux::run(
+                self.space,
+                self.platform,
+                self.linux,
+                self.limit,
+                name,
+                file,
+            );
+        }
         self.name = name;
         let start = self.platform.now();
         let status = match self.start(file) {
