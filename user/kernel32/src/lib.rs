@@ -2301,11 +2301,45 @@ pub extern "system" fn GetFileInformationByHandleEx(
 
 // ---- FindFirstFileW / FindNextFileW ----
 
-/// What a find handle points at (allocated with VirtualAlloc).
+/// What a find handle points at (on the process heap).
 #[repr(C)]
 struct FindState {
     directory: Handle,
+    /// The entries FindNextFile has not given yet: `buffer` holds what one
+    /// call to the system listed (null until the second entry is asked
+    /// for: most searches are for one name), the next at `at` (`NONE` left:
+    /// the system is asked again).
+    buffer: *mut u8,
+    at: usize,
+    /// `buffer`'s size: FIND_LARGE's with FIND_FIRST_EX_LARGE_FETCH.
+    size: usize,
 }
+
+impl FindState {
+    /// A find handle, which FindClose takes, for the entries of `directory`
+    /// (null: there are none), `size` bytes of them at a time.
+    fn handle(directory: Handle, size: usize) -> Handle {
+        let state = heap::HeapAlloc(heap::GetProcessHeap(), 0, size_of::<Self>()).cast::<Self>();
+        if state.is_null() {
+            if !directory.is_null() {
+                CloseHandle(directory);
+            }
+            return fail_with(ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE_VALUE);
+        }
+        // SAFETY: a fresh allocation.
+        unsafe {
+            state.write(Self { directory, buffer: core::ptr::null_mut(), at: NONE, size });
+        }
+        state.cast()
+    }
+}
+
+/// `FindState::at` when every entry in the buffer has been given.
+const NONE: usize = usize::MAX;
+/// How much FindNextFile lists at a time, and with
+/// FIND_FIRST_EX_LARGE_FETCH.
+const FIND_BUFFER: usize = 4 << 10;
+const FIND_LARGE: usize = 64 << 10;
 
 /// Fills WIN32_FIND_DATAW from one FILE_FULL_DIR_INFORMATION entry.
 fn fill_find_data(entry: &[u8], data: *mut u16) {
@@ -2334,12 +2368,16 @@ fn fill_find_data(entry: &[u8], data: *mut u16) {
     }
 }
 
-/// One entry from the directory (FileFullDirectoryInformation), matching
-/// `mask` on the first call.
-fn next_entry(directory: Handle, mask: Option<&UnicodeString>, data: *mut u16) -> Result<(), u32> {
-    let mut entry = [0u8; 68 + 520];
+/// Lists what comes next in the directory (FileFullDirectoryInformation)
+/// into `buffer`: the first entry that matches `mask`, or, without one, as
+/// many as fit.
+fn list_entries(
+    directory: Handle,
+    mask: Option<&UnicodeString>,
+    buffer: &mut [u8],
+) -> Result<(), u32> {
     let mut iosb = [0usize; 2];
-    let restart = mask.is_some();
+    let one = u8::from(mask.is_some());
     let mask = mask.map_or(core::ptr::null(), |m| m as *const UnicodeString);
     // SAFETY: valid buffer and pointers.
     let status = unsafe {
@@ -2349,19 +2387,18 @@ fn next_entry(directory: Handle, mask: Option<&UnicodeString>, data: *mut u16) -
             0,
             0,
             &mut iosb,
-            entry.as_mut_ptr(),
-            entry.len() as u32,
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
             2,
-            1,
+            one,
             mask,
-            u8::from(restart),
+            one,
         )
     };
     if status != STATUS_SUCCESS {
         // SAFETY: plain call.
         return Err(unsafe { RtlNtStatusToDosError(status) });
     }
-    fill_find_data(&entry, data);
     Ok(())
 }
 
@@ -2388,6 +2425,11 @@ fn dos_wildcards(mask: &[u16], out: &mut [u16]) -> usize {
 /// entry matching its last component (`dos_wildcards`).
 #[unsafe(no_mangle)]
 pub extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut u16) -> Handle {
+    find_first(pattern, data, FIND_BUFFER)
+}
+
+/// The same; what follows is listed `size` bytes at a time.
+fn find_first(pattern: *const u16, data: *mut u16, size: usize) -> Handle {
     let full = match full_path(wide_slice(pattern)) {
         Ok(f) => f,
         Err(e) => return fail_with(e, INVALID_HANDLE_VALUE),
@@ -2416,39 +2458,58 @@ pub extern "system" fn FindFirstFileW(pattern: *const u16, data: *mut u16) -> Ha
         maximum_length: (n * 2) as u16,
         buffer: dos.as_ptr(),
     };
-    if let Err(e) = next_entry(directory, Some(&mask), data) {
+    let mut entry = [0u8; 68 + 520];
+    if let Err(e) = list_entries(directory, Some(&mask), &mut entry) {
         CloseHandle(directory);
         // No match: ERROR_FILE_NOT_FOUND (as FindFirstFile reports it).
         return fail_with(if e == 18 { 2 } else { e }, INVALID_HANDLE_VALUE);
     }
-    let state = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 4) as *mut FindState;
-    if state.is_null() {
-        CloseHandle(directory);
-        return INVALID_HANDLE_VALUE;
-    }
-    // SAFETY: a fresh allocation.
-    unsafe { state.write(FindState { directory }) };
-    state.cast()
+    fill_find_data(&entry, data);
+    FindState::handle(directory, size)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn FindNextFileW(find: Handle, data: *mut u16) -> Bool {
-    // SAFETY: `find` came from FindFirstFileW.
-    let directory = unsafe { (*find.cast::<FindState>()).directory };
-    match next_entry(directory, None, data) {
-        Ok(()) => TRUE,
-        Err(e) => fail_with(e, FALSE),
+    // SAFETY: `find` came from FindFirstFileW; one thread uses it at a time.
+    let state = unsafe { &mut *find.cast::<FindState>() };
+    if state.buffer.is_null() {
+        state.buffer = heap::HeapAlloc(heap::GetProcessHeap(), 0, state.size).cast();
+        if state.buffer.is_null() {
+            return fail_with(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+        }
     }
+    // SAFETY: an allocation of that size, this handle's own.
+    let buffer = unsafe { core::slice::from_raw_parts_mut(state.buffer, state.size) };
+    if state.at == NONE {
+        if let Err(e) = list_entries(state.directory, None, buffer) {
+            return fail_with(e, FALSE);
+        }
+        state.at = 0;
+    }
+    let entry = &buffer[state.at..];
+    fill_find_data(entry, data);
+    // NextEntryOffset: 0 in the last one.
+    state.at = match u32_at(entry, 0) {
+        0 => NONE,
+        next => state.at + next as usize,
+    };
+    TRUE
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn FindClose(find: Handle) -> Bool {
     // SAFETY: `find` came from FindFirstFileW.
-    let directory = unsafe { (*find.cast::<FindState>()).directory };
+    let (directory, buffer) = unsafe {
+        let state = find.cast::<FindState>();
+        ((*state).directory, (*state).buffer)
+    };
     if !directory.is_null() {
         CloseHandle(directory);
     }
-    VirtualFree(find, 0, 0x8000)
+    if !buffer.is_null() {
+        heap::HeapFree(heap::GetProcessHeap(), 0, buffer.cast());
+    }
+    heap::HeapFree(heap::GetProcessHeap(), 0, find)
 }
 
 /// FindFirstStreamW(name, FindStreamInfoStandard, *WIN32_FIND_STREAM_DATA,
@@ -2482,13 +2543,7 @@ pub extern "system" fn FindFirstStreamW(
         }
     }
     // A find handle FindClose takes (no directory behind it).
-    let state = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 4) as *mut FindState;
-    if state.is_null() {
-        return INVALID_HANDLE_VALUE;
-    }
-    // SAFETY: a fresh allocation.
-    unsafe { state.write(FindState { directory: core::ptr::null_mut() }) };
-    state.cast()
+    FindState::handle(core::ptr::null_mut(), FIND_BUFFER)
 }
 
 /// FindNextStreamW: the only stream was the first (ERROR_HANDLE_EOF).
@@ -2546,13 +2601,7 @@ pub extern "system" fn FindFirstFileNameW(
         *link.add(n) = 0;
     }
     // A find handle FindClose takes (no directory behind it).
-    let state = VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 4) as *mut FindState;
-    if state.is_null() {
-        return INVALID_HANDLE_VALUE;
-    }
-    // SAFETY: a fresh allocation.
-    unsafe { state.write(FindState { directory: core::ptr::null_mut() }) };
-    state.cast()
+    FindState::handle(core::ptr::null_mut(), FIND_BUFFER)
 }
 
 /// FindNextFileNameW: the only name was the first (ERROR_HANDLE_EOF).

@@ -15,6 +15,7 @@ mod mm {
 
         pub trait TryVec<T> {
             fn try_push(&mut self, value: T) -> Result<(), AllocError>;
+            fn try_insert(&mut self, index: usize, value: T) -> Result<(), AllocError>;
             fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocError>
             where
                 T: Clone;
@@ -23,6 +24,10 @@ mod mm {
         impl<T> TryVec<T> for Vec<T> {
             fn try_push(&mut self, value: T) -> Result<(), AllocError> {
                 self.push(value);
+                Ok(())
+            }
+            fn try_insert(&mut self, index: usize, value: T) -> Result<(), AllocError> {
+                self.insert(index, value);
                 Ok(())
             }
             fn try_extend_from_slice(&mut self, other: &[T]) -> Result<(), AllocError>
@@ -1830,6 +1835,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("hostnet", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
     ("chromium_host", "user/hostnet_test/hosts", "Windows/System32/drivers/etc"),
     ("winsock_test", "ntdll.dll", "Windows/System32"),
+    ("iobench", "ntdll.dll", "Windows/System32"),
+    ("iobench", "kernel32.dll", "Windows/System32"),
+    ("iobench", "ws2_32.dll", "Windows/System32"),
     ("tcptimeout_test", "ntdll.dll", "Windows/System32"),
     ("tcptimeout_test", "kernel32.dll", "Windows/System32"),
     ("tcptimeout_test", "ws2_32.dll", "Windows/System32"),
@@ -4562,6 +4570,7 @@ const USER_PROGRAMS: &[&str] = &[
     "replay_test",
     "kernel32_env_test",
     "winsock_test",
+    "iobench",
     "tcptimeout_test",
     "sshfwd_test",
     "hostnet_test",
@@ -10646,6 +10655,20 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=bench.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["bench: null_syscall ns_per_op", "bench: done", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same of files and the network, `serve-page` its peer
+        // (HOST_PAGE_SCENARIOS): what it moves arrives whole.
+        name: "iobench",
+        cmdline: "qemu_exit run=iobench.exe args=10.0.2.100:80",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "bench: tcp_receive_64k ns_per_op",
+            "bench: tcp_send_64k_of_8 ns_per_op",
+            "bench: directory_list_1000 ns_per_op",
+            "iobench: done",
+            "exited with status 0x00000000",
+        ],
     },
     Scenario {
         name: "kernel32_test",
@@ -30669,6 +30692,7 @@ fn add_dhcp_card(cmd: &mut Command, scenario: &str) {
 /// (`add_host_page_net`).
 const HOST_PAGE_SCENARIOS: &[&str] = &[
     "hostnet",
+    "iobench",
     "chromium_host",
     "chromium_wpt",
     "linux_menu",
@@ -30794,6 +30818,12 @@ fn serve_page() -> Result {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     let mut stdin = std::io::stdin().lock();
+    // No request begins with a small letter: user/iobench's commands do.
+    match stdin.read(&mut byte) {
+        Ok(1) if byte[0].is_ascii_lowercase() => return bench_peer(byte[0], &mut stdin),
+        Ok(n) => head.extend(&byte[..n]),
+        Err(_) => {}
+    }
     while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
         match stdin.read(&mut byte) {
             Ok(1) => head.push(byte[0]),
@@ -30874,6 +30904,37 @@ fn serve_page() -> Result {
         HOST_PAGE.len()
     );
     out.write_all(response.as_bytes()).and_then(|()| out.flush()).map_err(|e| e.to_string())
+}
+
+/// The peer of user/iobench on one connection (standard input and output),
+/// told `command` (its module's documentation).
+fn bench_peer(command: u8, from: &mut dyn std::io::Read) -> Result {
+    use std::io::{Read, Write};
+    let error = |e: std::io::Error| format!("iobench's peer: {e}");
+    let mut out = std::io::stdout().lock();
+    let mut buffer = vec![0x5a; 1 << 20];
+    match command {
+        b'e' => loop {
+            match from.read(&mut buffer).map_err(error)? {
+                0 => return Ok(()),
+                n => out.write_all(&buffer[..n]).and_then(|()| out.flush()).map_err(error)?,
+            }
+        },
+        b'd' => {
+            let mut mib = [0; 4];
+            from.read_exact(&mut mib).map_err(error)?;
+            for _ in 0..u32::from_le_bytes(mib) {
+                out.write_all(&buffer).map_err(error)?;
+            }
+            out.flush().map_err(error)
+        }
+        b'u' => {
+            let all =
+                std::io::copy(&mut from.take(u64::MAX), &mut std::io::sink()).map_err(error)?;
+            out.write_all(&all.to_le_bytes()).and_then(|()| out.flush()).map_err(error)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Scenarios with QEMU's PCI test devices (`add_pci_test_devices`; the

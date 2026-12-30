@@ -4,7 +4,8 @@
 //! FILE_FLAG_BACKUP_SEMANTICS), WriteFile/ReadFile/SetFilePointerEx,
 //! GetFileInformationByHandle, GetFileSizeEx, GetFileAttributes(Ex)W,
 //! FindFirstFileW/FindNextFileW (DOS wildcards: `*.*` lists names
-//! without a dot too), GetFileInformationByHandleEx's directory
+//! without a dot too; a large directory whole and in order, its files
+//! deleted as they are listed), GetFileInformationByHandleEx's directory
 //! classes, GetVolumeInformationByHandleW, GetFinalPathNameByHandleW,
 //! GetFileTime/SetFileTime (each time its own, the access time too),
 //! GetFullPathNameW (a drive-relative `C:x` on the current drive is
@@ -102,6 +103,14 @@ unsafe extern "system" {
     fn GetFileAttributesW(path: *const u16) -> u32;
     fn GetFileAttributesExW(path: *const u16, level: u32, info: *mut u32) -> Bool;
     fn FindFirstFileW(pattern: *const u16, data: *mut u16) -> Handle;
+    fn FindFirstFileExW(
+        pattern: *const u16,
+        level: u32,
+        data: *mut u16,
+        op: u32,
+        filter: *mut c_void,
+        flags: u32,
+    ) -> Handle;
     fn FindNextFileW(find: Handle, data: *mut u16) -> Bool;
     fn FindClose(find: Handle) -> Bool;
     fn GetFileInformationByHandleEx(h: Handle, class: u32, buf: *mut u8, len: u32) -> Bool;
@@ -764,6 +773,54 @@ fn run() -> Result<(), u32> {
         for name in [&b"gala_k32\\noext"[..], b"gala_k32\\a.b.c"] {
             c.ok(DeleteFileW(Path::new(temp, name).ptr()) != 0, GetLastError().into())?;
         }
+
+        // A directory of 300 files made in no order: each comes once, in
+        // order, though it is deleted as it comes, listed a little at a
+        // time or much (FIND_FIRST_EX_LARGE_FETCH).
+        let many = Path::new(temp, b"gala_k32\\many");
+        c.ok(CreateDirectoryW(many.ptr(), core::ptr::null_mut()) != 0, GetLastError().into())?;
+        let nth = |i: u32| {
+            let mut name = *b"gala_k32\\many\\f000.txt";
+            for (at, unit) in [(15, 100), (16, 10), (17, 1)] {
+                name[at] += (i / unit % 10) as u8;
+            }
+            name
+        };
+        for flags in [0, 2] {
+            for i in 0..300 {
+                let h = CreateFileW(
+                    Path::new(temp, &nth(i * 7 % 300)).ptr(),
+                    GENERIC_WRITE,
+                    SHARE_ALL,
+                    core::ptr::null_mut(),
+                    CREATE_NEW,
+                    0,
+                    core::ptr::null_mut(),
+                );
+                c.ok(h != INVALID_HANDLE_VALUE, GetLastError().into())?;
+                CloseHandle(h);
+            }
+            let search = |pattern: &[u8], find: &mut [u16; 296]| {
+                let (pattern, none) = (Path::new(temp, pattern), core::ptr::null_mut());
+                FindFirstFileExW(pattern.ptr(), 1, find.as_mut_ptr(), 0, none, flags)
+            };
+            // One name, in any case: it alone.
+            let f = search(b"gala_k32\\many\\F123.TXT", &mut find);
+            c.ok(f != INVALID_HANDLE_VALUE && names_eq(&find[22..30], b"f123.txt"), 0)?;
+            c.eq(FindNextFileW(f, find.as_mut_ptr()) as u64, 0)?;
+            c.eq(GetLastError().into(), ERROR_NO_MORE_FILES.into())?;
+            FindClose(f);
+            let f = search(b"gala_k32\\many\\f*", &mut find);
+            c.ok(f != INVALID_HANDLE_VALUE, GetLastError().into())?;
+            for i in 0..300 {
+                c.ok(names_eq(&find[22..30], &nth(i)[14..]), i.into())?;
+                c.ok(DeleteFileW(Path::new(temp, &nth(i)).ptr()) != 0, GetLastError().into())?;
+                c.eq((FindNextFileW(f, find.as_mut_ptr()) != 0).into(), (i < 299).into())?;
+            }
+            c.eq(GetLastError().into(), ERROR_NO_MORE_FILES.into())?;
+            c.ok(FindClose(f) != 0, 0)?;
+        }
+        c.ok(RemoveDirectoryW(many.ptr()) != 0, GetLastError().into())?;
 
         // The directory as a handle: volume flags and Go's listing classes.
         let d = CreateFileW(

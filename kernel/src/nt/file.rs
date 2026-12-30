@@ -1395,8 +1395,10 @@ pub fn list_directory(
     let first = scan.at_start();
     with_fs(|fs| {
         let this = fs.node(dir).ok_or(NtStatus::FILE_DELETED)?;
-        // Every name: first names and hard links.
-        let ids = fs.entries(dir).map_err(fs_status)?;
+        // Every name the mask can find: first names and hard links.
+        let names = fs
+            .entries_behind(dir, scan.after.as_deref(), fs.prefix_of(&scan.mask))
+            .map_err(fs_status)?;
         let mut data: Vec<u8> = Vec::new();
         let mut last_start: Option<usize> = None;
         let mut status = NtStatus::SUCCESS;
@@ -1408,13 +1410,11 @@ pub fn list_directory(
             .enumerate()
             .skip(usize::from(scan.dots))
             .map(|(i, &(name, id))| (Some(i), name, id))
-            .chain(ids.iter().map(|&(id, name)| (None, name, id)).filter(|(_, name, _)| {
-                scan.after.as_ref().is_none_or(|a| ramfs::order(name, a).is_gt())
-            }));
+            .chain(names.map(|(id, name)| (None, name, id)));
         let mut consumed_dots = scan.dots;
         let mut consumed_after: Option<&[u16]> = None;
         for (dot, name, id) in candidates {
-            if !ramfs::wildcard_match(&scan.mask, name) {
+            if !fs.entry_matches(id, name, &scan.mask) {
                 if let Some(i) = dot {
                     consumed_dots = i as u8 + 1;
                 } else {

@@ -428,9 +428,10 @@ foreach ($exe in Get-ChildItem -Path $here -Filter *.exe | Sort-Object Name) {
         Write-Host ("{0,-18} crashed: {1}" -f $name, $entry.fault)
     }
     $results += $entry
-    # The benchmarks' numbers, for `cargo xtask bench <this file>`.
-    if ($name -eq "bench") {
-        $text | Set-Content -Path (Join-Path $outDir "bench-windows.txt") -Encoding UTF8
+    # The benchmarks' numbers: bench-windows.txt for `cargo xtask bench <this
+    # file>`, iobench-windows.txt to read beside gala's.
+    if ($name -eq "bench" -or $name -eq "iobench") {
+        $text | Set-Content -Path (Join-Path $outDir "$name-windows.txt") -Encoding UTF8
     }
     Write-Host ("{0,-18} {1:x8} {2,7} ms  {3}" -f $name, $code, $entry.ms, $line)
 }
