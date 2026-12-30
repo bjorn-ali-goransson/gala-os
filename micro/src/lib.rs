@@ -9,11 +9,15 @@
 //! - `kernel`: threads, objects, waits and the system calls.
 //! - `linux`, `elf`: the same for an unmodified static Linux program.
 //! - `store`: the few files programs see.
-//! - `tty`: the console as a terminal; `script`: keys typed by the clock.
+//! - `tty`: the console as a terminal; `script`: keys typed by the clock;
+//!   `demo`: which ones.
+//! - `bar`: the terminal's last row, which always shows the free RAM.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod bar;
+pub mod demo;
 pub mod elf;
 pub mod kernel;
 pub mod linux;
@@ -24,9 +28,9 @@ pub mod store;
 pub mod tty;
 
 /// The pages of 4 KiB a board of 520 KB gives its program (the linker
-/// refuses a build where they do not fit).
-pub const BOARD_PAGES: usize = 112;
+/// refuses a build where they, or the stack that is left, do not fit).
+pub const BOARD_PAGES: usize = 123;
 
-/// The console a program sees.
-pub const COLUMNS: u16 = 80;
-pub const ROWS: u16 = 24;
+/// The terminal a program sees; the row below is the status bar's (`bar`).
+pub const COLUMNS: usize = 80;
+pub const ROWS: usize = 24;

@@ -16,10 +16,10 @@ use crate::elf::Image;
 use crate::kernel::status::{
     DEADLOCK, LIMIT, STATUS_COMMITMENT_LIMIT, STATUS_INVALID_IMAGE_FORMAT,
 };
-use crate::kernel::{Kernel, Memory, Outcome, Platform};
+use crate::kernel::{Memory, Outcome, Platform};
 use crate::mem::linux::{Full, linux_protect};
-use crate::mem::{PAGE, Space};
-use crate::store::{Files, Node, ROOT, Refused, Store};
+use crate::mem::{PAGE, Page, Space};
+use crate::store::{Files, Node, ROOT, Refused};
 use crate::tty::{Event, Input, Tty};
 use core::fmt::{self, Write};
 use lx_abi::layout::*;
@@ -28,7 +28,7 @@ use lx_abi::termios::*;
 use x64emu::cpu::{AC, BP, DB, DE, MF, RAX, RBP, RDI, RDX, RSI, RSP, UD, XM};
 use x64emu::{Cpu, Exit};
 
-const MAX_THREADS: usize = 4;
+const MAX_THREADS: usize = 5;
 const MAX_FDS: usize = 16;
 const MAX_PATH: usize = 256;
 const SLICE: u64 = 2000;
@@ -55,39 +55,40 @@ const O_NONBLOCK: u32 = 0o4000;
 const O_DIRECTORY: u32 = 0o200000;
 const O_CLOEXEC: u32 = 0o2000000;
 const AT_FDCWD: i32 = -100;
+/// Gaps of the terminal's, among the calls' numbers in `reported`.
+const FLOW: u32 = 1 << 16;
+const FULL: u32 = FLOW + 1;
 
-/// What the program is started with.
-pub struct Setup<'a> {
-    args: &'a [&'a str],
-    env: &'a [&'a str],
-    files: Option<&'a mut (dyn Files + 'a)>,
+/// A program and what it is started with.
+#[derive(Clone, Copy)]
+pub struct Program<'a> {
+    pub name: &'a str,
+    pub file: &'a [u8],
+    /// Its own name, which picks BusyBox's applet, is the first; none:
+    /// `name`.
+    pub args: &'a [&'a str],
+    pub env: &'a [&'a str],
+    /// Ends it after so many instructions.
+    pub limit: u64,
 }
 
-impl Default for Setup<'_> {
-    fn default() -> Self {
-        Setup { args: &[], env: &["TERM=vt100", "PATH=/bin", "HOME=/"], files: None }
+impl<'a> Program<'a> {
+    pub fn new(name: &'a str, file: &'a [u8]) -> Self {
+        let env = &["TERM=vt100", "PATH=/bin", "HOME=/"];
+        Program { name, file, args: &[], env, limit: u64::MAX }
     }
 }
 
-impl<'a, P: Platform> Kernel<'a, P> {
-    /// A Linux program's arguments, its own name (which picks BusyBox's
-    /// applet) the first.
-    pub fn args(mut self, args: &'a [&'a str]) -> Self {
-        self.linux.args = args;
-        self
-    }
-
-    /// A Linux program's environment.
-    pub fn env(mut self, env: &'a [&'a str]) -> Self {
-        self.linux.env = env;
-        self
-    }
-
-    /// The files a Linux program sees.
-    pub fn files(mut self, files: &'a mut (dyn Files + 'a)) -> Self {
-        self.linux.files = Some(files);
-        self
-    }
+/// Runs a program to its end with these pages of RAM. `Outcome::status`
+/// is its exit status, or 128 and the signal's number as a shell shows it.
+#[inline(never)]
+pub fn run<P: Platform>(
+    frames: &mut [Page],
+    platform: &mut P,
+    files: &mut dyn Files,
+    program: &Program<'_>,
+) -> Outcome {
+    run_in(&mut Space::new(frames), platform, files, program)
 }
 
 /// Why a call has no result yet, or none.
@@ -196,9 +197,9 @@ macro_rules! log {
 }
 
 struct Linux<'k, 'a, P> {
-    space: Space<'a>,
+    space: &'k mut Space<'a>,
     platform: &'k mut P,
-    files: &'k mut (dyn Files + 'a),
+    files: &'k mut dyn Files,
     name: &'a str,
     threads: [Option<Thread>; MAX_THREADS],
     next_tid: u32,
@@ -221,26 +222,18 @@ struct Linux<'k, 'a, P> {
     gaps: u32,
     /// Calls already reported as gaps.
     reported: [u32; 16],
-    shown: usize,
     exit: Option<u32>,
 }
 
-/// Runs a program to its end. `Outcome::status` is its exit status, or
-/// 128 and the signal's number as a shell shows it.
+/// `run` in an empty address space.
 #[inline(never)]
-pub(crate) fn run<'a, P: Platform>(
-    space: Space<'a>,
+pub(crate) fn run_in<'a, P: Platform>(
+    space: &mut Space<'a>,
     platform: &mut P,
-    setup: Setup<'a>,
-    limit: u64,
-    name: &'a str,
-    file: &'a [u8],
+    files: &mut dyn Files,
+    program: &Program<'a>,
 ) -> Outcome {
-    let mut none = Store::<0>::new();
-    let files: &mut dyn Files = match setup.files {
-        Some(files) => files,
-        None => &mut none,
-    };
+    let &Program { name, file, args, env, limit } = program;
     let start = platform.now();
     let tty = Open { refs: 3, what: What::Tty, flags: 2, at: 0 };
     let mut title = [0; 16];
@@ -269,12 +262,11 @@ pub(crate) fn run<'a, P: Platform>(
         syscalls: 0,
         gaps: 0,
         reported: [u32::MAX; 16],
-        shown: usize::MAX,
         exit: None,
     };
     k.open[0] = tty;
     k.fds[..3].fill(Some((0, false)));
-    let status = match k.start(file, setup.args, setup.env) {
+    let status = match k.start(file, args, env) {
         Ok(()) => k.schedule(limit),
         Err(why) => {
             log!(k, "{name}: not started: {why}");
@@ -333,15 +325,17 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
             at -= s.len() as u64 + 1; // the page above it is zero
             space.write(at, s.as_bytes()).map_err(|_| FULL).map(|()| at)
         };
-        let path = push(&mut self.space, args[0])?;
+        let path = push(self.space, args[0])?;
         for n in (0..args.len() + env.len()).rev() {
             let s = args.get(n).or_else(|| env.get(n - args.len())).unwrap_or(&"");
-            strings[n] = push(&mut self.space, s)?;
+            strings[n] = push(self.space, s)?;
         }
-        let platform = (at - 16) & !15;
-        self.random_bytes(platform - 16, 16).map_err(|_| FULL)?;
+        // Its end is a multiple of 16; the random bytes are right below.
+        let platform = (at & !15) - 7;
+        let random = platform - 16;
+        self.random_bytes(random, 16).map_err(|_| FULL)?;
         let aux = [
-            (16, 0x0783_fbff), // AT_HWCAP: CPUID 1's EDX, the x86-64 baseline
+            (16, x64emu::cpuid::query(1, 0).3.into()), // AT_HWCAP: EDX
             (6, PAGE as u64),
             (17, 100),
             (3, image.headers()),
@@ -355,31 +349,30 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
             (13, 0),
             (14, 0),
             (23, 0),
-            (25, platform - 16),
+            (25, random),
             (31, path),
-            (15, platform + 9),
+            (15, platform),
             (0, 0),
         ];
         let words = 1 + args.len() + 1 + env.len() + 1 + 2 * aux.len();
-        let sp = (platform - 16 - 8 * words as u64) & !15;
+        let sp = (random - 8 * words as u64) & !15;
         let mut to = sp;
         let mut put = |space: &mut Space<'_>, v: u64| {
             to += 8;
             space.write(to - 8, &v.to_le_bytes()).map_err(|_| FULL)
         };
-        self.space.write(platform + 9, b"x86_64").map_err(|_| FULL)?;
-        put(&mut self.space, args.len() as u64)?;
-        for n in 0..args.len() {
-            put(&mut self.space, strings[n])?;
+        self.space.write(platform, b"x86_64").map_err(|_| FULL)?;
+        put(self.space, args.len() as u64)?;
+        let (args, env) = strings[..args.len() + env.len()].split_at(args.len());
+        for list in [args, env] {
+            for &string in list {
+                put(self.space, string)?;
+            }
+            put(self.space, 0)?;
         }
-        put(&mut self.space, 0)?;
-        for n in 0..env.len() {
-            put(&mut self.space, strings[args.len() + n])?;
-        }
-        put(&mut self.space, 0)?;
         for (kind, value) in aux {
-            put(&mut self.space, kind)?;
-            put(&mut self.space, value)?;
+            put(self.space, kind)?;
+            put(self.space, value)?;
         }
         let mut cpu = Cpu { rip: image.entry, ..Cpu::default() };
         cpu.gpr[RSP] = sp;
@@ -411,10 +404,7 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
             if self.instructions >= limit {
                 return LIMIT;
             }
-            if self.space.in_use() != self.shown {
-                self.shown = self.space.in_use();
-                self.platform.memory(self.name, self.shown, self.space.frames());
-            }
+            self.platform.memory(self.name, self.space.in_use(), self.space.frames());
             self.pull();
             let (next_time, input) = self.expire();
             let ready = (1..=MAX_THREADS)
@@ -447,7 +437,8 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
             match self.tty.input(key, now, &mut |b| self.platform.write(b)) {
                 Event::None => {}
                 Event::Signal(signal) => self.signal(signal),
-                Event::Lost(what) => self.gap(what),
+                Event::FlowControl => self.unknown(FLOW, "the console's flow control (^S, ^Q)"),
+                Event::Full => self.unknown(FULL, "a key: the console's input is full"),
             }
         }
         for t in self.threads.iter_mut().flatten() {
@@ -487,7 +478,7 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
         let Some(t) = &mut self.threads[i] else { return };
         if t.since.is_none() {
             let before = t.cpu.stats.retired;
-            let mut memory = Memory { space: &mut self.space, platform: &mut *self.platform };
+            let mut memory = Memory { space: &mut *self.space, platform: &mut *self.platform };
             let exit = x64emu::run(&mut t.cpu, &mut memory, SLICE);
             self.instructions += t.cpu.stats.retired - before;
             match exit {
@@ -585,7 +576,7 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
             if let Some(slot) = self.reported.iter_mut().find(|r| **r == u32::MAX) {
                 *slot = number;
             }
-            log!(self, "gap: {what}, call {number}");
+            log!(self, "gap: {what} ({number})");
         }
     }
 
@@ -962,7 +953,7 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
                 return match self.tty.read(&mut chunk[..want], times.0, times.1) {
                     Input::Got(n) => self.put(buf, &chunk[..n]).map(|()| n as u64),
                     Input::Wait(_) if flags & O_NONBLOCK != 0 => Err(EAGAIN),
-                    Input::Wait(until) => Err(input_until(until)),
+                    Input::Wait(until) => Err(wait(until, true)),
                 };
             }
             What::File(node) if self.files.info(node).directory => return Err(EISDIR),
@@ -1163,6 +1154,10 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
         Ok(0)
     }
 
+    fn is_tty(&self, fd: u64) -> bool {
+        self.fd(fd).is_ok_and(|o| self.open[o].what == What::Tty)
+    }
+
     /// What poll says of a descriptor.
     fn state(&self, fd: u64) -> Option<i16> {
         let what = self.open[self.fd(fd).ok()?].what;
@@ -1174,7 +1169,7 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
         if count > MAX_FDS as u64 {
             return Err(EINVAL);
         }
-        let mut found = 0;
+        let (mut found, mut tty) = (0, false);
         for n in 0..count {
             let at = fds.wrapping_add(8 * n);
             let b: [u8; 8] = self.get(at)?;
@@ -1182,12 +1177,15 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
             let events = i16::from_le_bytes([b[4], b[5]]);
             let state = match u64::try_from(fd) {
                 Err(_) => 0,
-                Ok(fd) => self.state(fd).map_or(POLLNVAL, |s| s & events),
+                Ok(fd) => {
+                    tty |= self.is_tty(fd) && events & POLLIN != 0;
+                    self.state(fd).map_or(POLLNVAL, |s| s & events)
+                }
             };
             self.put(at.wrapping_add(6), &state.to_le_bytes())?;
             found += u64::from(state != 0);
         }
-        wait_or(found, now, until)
+        wait_or(found, now, until, tty)
     }
 
     /// select's three sets; `until` as for poll.
@@ -1199,20 +1197,21 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
         let sets = [(a[1], POLLIN), (a[2], POLLOUT), (a[3], 0)];
         let mut asked = [0u64; 3];
         let mut ready = [0u64; 3];
-        let mut found = 0;
+        let (mut found, mut tty) = (0, false);
         for (n, (at, event)) in sets.into_iter().enumerate() {
             if at == 0 || count == 0 {
                 continue;
             }
             asked[n] = self.get_u64(at)?;
             for fd in (0..count as u64).filter(|fd| asked[n] >> fd & 1 != 0) {
+                tty |= self.is_tty(fd) && event == POLLIN;
                 if self.state(fd).ok_or(EBADF)? & event != 0 {
                     ready[n] |= 1 << fd;
                     found += 1;
                 }
             }
         }
-        wait_or(found, now, until)?;
+        wait_or(found, now, until, tty)?;
         for (n, (at, _)) in sets.into_iter().enumerate() {
             if at != 0 && count > 0 {
                 self.put(at, &ready[n].to_le_bytes())?;
@@ -1555,7 +1554,7 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
                     _ => since.saturating_add(time),
                 };
                 if until > now {
-                    return Err(sleep(until));
+                    return Err(wait(Some(until), false));
                 }
                 0
             }
@@ -1804,16 +1803,13 @@ fn error(errno: u16) -> u64 {
     u64::from(errno).wrapping_neg()
 }
 
-fn input_until(until: Option<u64>) -> Stop {
-    Stop::Wait(Wait { until, input: true, futex: (0, 0), late: Then::Retry })
+/// The call is made again at `until`, or when there is `input`.
+fn wait(until: Option<u64>, input: bool) -> Stop {
+    Stop::Wait(Wait { until, input, futex: (0, 0), late: Then::Retry })
 }
 
-fn sleep(until: u64) -> Stop {
-    let late = Then::Return(0);
-    Stop::Wait(Wait { until: Some(until), input: false, futex: (0, 0), late })
-}
-
-/// What poll and select found, or a wait for more.
-fn wait_or(found: u64, now: u64, until: Option<u64>) -> Call {
-    if found > 0 || until.is_some_and(|t| t <= now) { Ok(found) } else { Err(input_until(until)) }
+/// What poll and select found, or a wait for more; `input`: the terminal's
+/// is among it.
+fn wait_or(found: u64, now: u64, until: Option<u64>, input: bool) -> Call {
+    if found > 0 || until.is_some_and(|t| t <= now) { Ok(found) } else { Err(wait(until, input)) }
 }

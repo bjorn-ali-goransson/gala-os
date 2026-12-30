@@ -26,8 +26,10 @@ pub enum Event {
     None,
     /// A signal for the foreground programs (its Linux number).
     Signal(u32),
-    /// Not done, and why.
-    Lost(&'static str),
+    /// ^S or ^Q, which nothing here obeys.
+    FlowControl,
+    /// No room: the byte is lost.
+    Full,
 }
 
 /// What a read finds.
@@ -48,7 +50,12 @@ impl Tty {
     pub fn new() -> Self {
         Tty {
             termios: Termios::fresh_pty(),
-            size: Winsize { row: crate::ROWS, col: crate::COLUMNS, xpixel: 0, ypixel: 0 },
+            size: Winsize {
+                row: crate::ROWS as u16,
+                col: crate::COLUMNS as u16,
+                xpixel: 0,
+                ypixel: 0,
+            },
             queue: [0; QUEUE],
             len: 0,
             last: 0,
@@ -83,9 +90,8 @@ impl Tty {
 
     /// How many more bytes `input` wants now.
     pub fn room(&self) -> usize {
-        // A line too long for the queue can still end.
-        let whole = self.has(ICANON) && self.line_end().is_none();
-        (QUEUE - 1).saturating_sub(self.len).max(whole.into())
+        // One even when it is full: a line can still end, and ^C be heard.
+        (QUEUE - 1).saturating_sub(self.len).max(1)
     }
 
     /// A byte was typed at `now`; `out` gets its echo.
@@ -106,7 +112,7 @@ impl Tty {
             _ => {}
         }
         if iflag & IXON != 0 && (self.is(VSTOP, byte) || self.is(VSTART, byte)) {
-            return Event::Lost("the console's flow control (^S, ^Q)");
+            return Event::FlowControl;
         }
         if self.has(ISIG) {
             let signals = [(VINTR, 2), (VQUIT, 3), (VSUSP, 20)];
@@ -141,7 +147,7 @@ impl Tty {
     fn queue_byte(&mut self, entry: u16, now: u64, out: &mut dyn FnMut(&[u8])) -> Event {
         // The last place is a line end's.
         if self.len >= if entry & END != 0 { QUEUE } else { QUEUE - 1 } {
-            return Event::Lost("a key: the console's input is full");
+            return Event::Full;
         }
         self.queue[self.len] = entry;
         self.len += 1;
