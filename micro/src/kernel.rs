@@ -246,6 +246,9 @@ pub struct Kernel<'a, P> {
 }
 
 impl<'a, P: Platform> Kernel<'a, P> {
+    /// Not inlined: the caller's frame then holds one kernel (11 KB), not
+    /// a second one in the making for as long as the program runs.
+    #[inline(never)]
     pub fn new(frames: &'a mut [Page], platform: &'a mut P) -> Self {
         Kernel {
             space: Space::new(frames),
@@ -270,8 +273,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self
     }
 
-    /// Runs the program in `file` to its end.
-    pub fn run(mut self, name: &'a str, file: &'a [u8]) -> Outcome {
+    /// Runs the program in `file` to its end, once: a kernel is one
+    /// program's. (By reference: it is too big to move about a board's
+    /// stack.)
+    pub fn run(&mut self, name: &'a str, file: &'a [u8]) -> Outcome {
         self.name = name;
         let start = self.platform.now();
         let status = match self.start(file) {
