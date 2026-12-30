@@ -5,6 +5,11 @@
 //! answers at once or leaves the thread waiting. The kernel therefore has
 //! one stack and no context switches of its own.
 //!
+//! - `names`: named objects, and what they tell about themselves.
+//! - `file`: the file system.
+//! - `section`: sections and their views.
+//! - `info`: the program's parameters and the information classes.
+//!
 //! Service numbers are the pinned build's (`kernel/src/nt/syscalls.rs`,
 //! `user/ntrt`). What is not implemented is said once per service
 //! (`gap:`) and counted in the program's last line.
@@ -15,38 +20,80 @@ use core::fmt::{self, Write};
 use x64emu::cpu::{BP, DB, DE, GP, PF, RAX, RCX, RDX, RSP, UD, XM};
 use x64emu::{Bus, Cpu, Exit, MemFault};
 
+#[cfg(debug_assertions)]
+mod audit;
+mod file;
+mod info;
+mod names;
+mod section;
+
 pub mod status {
     pub const STATUS_SUCCESS: u32 = 0;
     pub const STATUS_TIMEOUT: u32 = 0x102;
     pub const STATUS_PENDING: u32 = 0x103;
+    pub const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
+    pub const STATUS_IMAGE_NOT_AT_BASE: u32 = 0x4000_0003;
+    pub const STATUS_IMAGE_MACHINE_TYPE_MISMATCH: u32 = 0x4000_000e;
     pub const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
     pub const STATUS_BREAKPOINT: u32 = 0x8000_0003;
     pub const STATUS_SINGLE_STEP: u32 = 0x8000_0004;
+    pub const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+    pub const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
     pub const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
     pub const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
     pub const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
     pub const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
     pub const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+    pub const STATUS_NO_SUCH_FILE: u32 = 0xc000_000f;
     pub const STATUS_INVALID_DEVICE_REQUEST: u32 = 0xc000_0010;
+    pub const STATUS_END_OF_FILE: u32 = 0xc000_0011;
     pub const STATUS_NO_MEMORY: u32 = 0xc000_0017;
     pub const STATUS_CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
+    pub const STATUS_NOT_MAPPED_VIEW: u32 = 0xc000_0019;
     pub const STATUS_UNABLE_TO_FREE_VM: u32 = 0xc000_001a;
     pub const STATUS_UNABLE_TO_DELETE_SECTION: u32 = 0xc000_001b;
     pub const STATUS_INVALID_SYSTEM_SERVICE: u32 = 0xc000_001c;
     pub const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
+    pub const STATUS_INVALID_VIEW_SIZE: u32 = 0xc000_001f;
+    pub const STATUS_INVALID_FILE_FOR_SECTION: u32 = 0xc000_0020;
+    pub const STATUS_ALREADY_COMMITTED: u32 = 0xc000_0021;
     pub const STATUS_ACCESS_DENIED: u32 = 0xc000_0022;
     pub const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xc000_0024;
     pub const STATUS_NOT_COMMITTED: u32 = 0xc000_002d;
+    pub const STATUS_OBJECT_NAME_INVALID: u32 = 0xc000_0033;
+    pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+    pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xc000_0035;
+    pub const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xc000_003a;
+    pub const STATUS_OBJECT_PATH_SYNTAX_BAD: u32 = 0xc000_003b;
+    pub const STATUS_SECTION_TOO_BIG: u32 = 0xc000_0040;
+    pub const STATUS_SHARING_VIOLATION: u32 = 0xc000_0043;
     pub const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
+    pub const STATUS_SECTION_PROTECTION: u32 = 0xc000_004e;
+    pub const STATUS_EAS_NOT_SUPPORTED: u32 = 0xc000_004f;
+    pub const STATUS_DELETE_PENDING: u32 = 0xc000_0056;
+    pub const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xc000_0061;
+    pub const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
+    pub const STATUS_DISK_FULL: u32 = 0xc000_007f;
     pub const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xc000_0094;
+    pub const STATUS_FILE_INVALID: u32 = 0xc000_0098;
     pub const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
     pub const STATUS_FREE_VM_NOT_AT_BASE: u32 = 0xc000_009f;
     pub const STATUS_MEMORY_NOT_ALLOCATED: u32 = 0xc000_00a0;
+    pub const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xc000_00ba;
     pub const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
     pub const STATUS_INVALID_PARAMETER_1: u32 = 0xc000_00ef;
     pub const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
+    pub const STATUS_INVALID_PARAMETER_6: u32 = 0xc000_00f4;
+    pub const STATUS_DIRECTORY_NOT_EMPTY: u32 = 0xc000_0101;
+    pub const STATUS_NOT_A_DIRECTORY: u32 = 0xc000_0103;
+    pub const STATUS_NAME_TOO_LONG: u32 = 0xc000_0106;
+    pub const STATUS_MAPPED_FILE_SIZE_ZERO: u32 = 0xc000_011e;
+    pub const STATUS_CANNOT_DELETE: u32 = 0xc000_0121;
     pub const STATUS_COMMITMENT_LIMIT: u32 = 0xc000_012d;
-    pub const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
+    pub const STATUS_INVALID_IMAGE_NOT_MZ: u32 = 0xc000_012f;
+    pub const STATUS_INVALID_ADDRESS: u32 = 0xc000_0141;
+    pub const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_0220;
+    pub const STATUS_USER_MAPPED_FILE: u32 = 0xc000_0243;
     pub const STATUS_FLOAT_MULTIPLE_TRAPS: u32 = 0xc000_02b5;
     pub const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xc000_0409;
     /// gala micro's own ends (0xe: a customer's error code): every thread
@@ -119,7 +166,22 @@ enum Body {
     Thread {
         tid: u32,
         exit: Option<u32>,
+        life: Life,
     },
+    /// An open file of `file`'s table.
+    File(u8),
+    Section(section::Section),
+    /// A directory of the object namespace (`names`).
+    Directory(u8),
+}
+
+/// What a thread's object still tells after its end; times since the start.
+#[derive(Clone, Copy, Default)]
+struct Life {
+    start: u64,
+    created: u64,
+    ended: u64,
+    ran: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +218,9 @@ struct Thread {
     stack_limit: u64,
     stack_bottom: u64,
     suspended: u32,
+    /// Its priority, and its base's distance from the process's.
+    priority: u8,
+    increment: i8,
     wait: Option<Wait>,
 }
 
@@ -236,7 +301,11 @@ pub struct Kernel<'a, P> {
     syscalls: u64,
     gaps: u32,
     /// Services already reported as gaps.
-    reported: [u32; 8],
+    reported: [u32; 16],
+    names: names::Names,
+    files: file::Files,
+    disk: &'a [(&'a str, &'a [u8])],
+    args: &'a str,
     limit: u64,
     /// The process's end, once decided.
     exit: Option<u32>,
@@ -255,7 +324,11 @@ impl<'a, P: Platform> Kernel<'a, P> {
             instructions: 0,
             syscalls: 0,
             gaps: 0,
-            reported: [0; 8],
+            reported: [0; 16],
+            names: names::Names::NONE,
+            files: file::Files::EMPTY,
+            disk: &[],
+            args: "",
             limit: u64::MAX,
             exit: None,
         }
@@ -264,6 +337,19 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// Ends the program after so many instructions.
     pub fn limit(mut self, instructions: u64) -> Self {
         self.limit = instructions;
+        self
+    }
+
+    /// What follows the program's name on its command line.
+    pub fn args(mut self, args: &'a str) -> Self {
+        self.args = args;
+        self
+    }
+
+    /// Files on drive C: ("dir\\name" and contents). They stay where they
+    /// are (flash) and are read-only.
+    pub fn files(mut self, files: &'a [(&'a str, &'a [u8])]) -> Self {
+        self.disk = files;
         self
     }
 
@@ -278,6 +364,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 STATUS_INVALID_IMAGE_FORMAT
             }
         };
+        #[cfg(debug_assertions)]
+        self.audit();
         let ms = (self.platform.now() - start) / 10_000;
         let out = Outcome {
             status,
@@ -304,38 +392,12 @@ impl<'a, P: Platform> Kernel<'a, P> {
         const FULL: &str = "no memory for its process";
         let image = Image::parse(file)?;
         self.space.load(image)?;
-        self.space.allocate(PEB, PAGE as u64, MEM_RESERVE | MEM_COMMIT, 4).map_err(|_| FULL)?;
+        self.mount(file)?;
         let console = self.new_object(Body::Console).ok_or(FULL)?;
         let stdout = self.new_handle(console, 0x12_019f).ok_or(FULL)?;
-        let object = self.new_object(Body::Thread { tid: 0, exit: None }).ok_or(FULL)?;
-
-        // The PEB and its parameters (public x64 offsets).
-        let mut put = |at: u64, bytes: &[u8]| self.space.write(at, bytes).map_err(|_| FULL);
-        put(PEB + 0x10, &image.base.to_le_bytes())?;
-        put(PEB + 0x20, &PARAMS.to_le_bytes())?;
-        put(PEB + 0xb8, &1u32.to_le_bytes())?;
-        put(PEB + 0x118, &10u32.to_le_bytes())?;
-        put(PEB + 0x120, &BUILD.to_le_bytes())?;
-        put(PEB + 0x124, &2u32.to_le_bytes())?;
-        put(PARAMS, &0x400u32.to_le_bytes())?;
-        put(PARAMS + 4, &0x400u32.to_le_bytes())?;
-        put(PARAMS + 8, &1u32.to_le_bytes())?; // normalized
-        for at in [0x20, 0x28, 0x30] {
-            put(PARAMS + at, &stdout.to_le_bytes())?;
-        }
-        // ImagePathName and CommandLine: C:\<name>.
-        let text = PARAMS + 0x100;
-        let mut len = 0u16;
-        for c in "C:\\".chars().chain(self.name.chars()).take(100) {
-            let c = u16::try_from(u32::from(c)).unwrap_or(u16::from(b'?'));
-            put(text + u64::from(len), &c.to_le_bytes())?;
-            len += 2;
-        }
-        for at in [0x60, 0x70] {
-            put(PARAMS + at, &len.to_le_bytes())?;
-            put(PARAMS + at + 2, &(len + 2).to_le_bytes())?;
-            put(PARAMS + at + 8, &text.to_le_bytes())?;
-        }
+        let life = Life::default();
+        let object = self.new_object(Body::Thread { tid: 0, exit: None, life }).ok_or(FULL)?;
+        self.parameters(&image, stdout)?;
 
         // The first thread: a stack of the size the program asks for, two
         // pages of it committed above a guard page.
@@ -352,6 +414,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let mut cpu = Cpu { rip: image.base + u64::from(image.entry), ..Cpu::default() };
         cpu.gpr[RSP] = top - 0x28;
         cpu.gpr[RCX] = PEB;
+        cpu.gpr[RAX] = cpu.rip;
         self.new_thread(cpu, object, [top, limit, bottom], 0).map_err(|_| FULL)?;
         Ok(())
     }
@@ -375,6 +438,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             (0x40, PID),
             (0x48, u64::from(tid)),
             (0x60, PEB),
+            (0x1478, bottom), // DeallocationStack
         ];
         for (at, value) in fields {
             if self.space.write(teb + at, &value.to_le_bytes()).is_err() {
@@ -384,7 +448,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
         }
         self.next_tid += 4;
         cpu.gs_base = teb;
-        self.objects[usize::from(object)].body = Body::Thread { tid, exit: None };
+        // Its start address is in RAX (what NtCreateThread's callers give
+        // RtlUserThreadStart).
+        let life = Life { start: cpu.gpr[RAX], created: self.space.now, ..Life::default() };
+        self.objects[usize::from(object)].body = Body::Thread { tid, exit: None, life };
         self.threads[slot] = Some(Thread {
             cpu,
             object,
@@ -393,6 +460,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
             stack_limit: limit,
             stack_bottom: bottom,
             suspended,
+            priority: 8,
+            increment: 0,
             wait: None,
         });
         Ok(tid)
@@ -471,15 +540,19 @@ impl<'a, P: Platform> Kernel<'a, P> {
     /// Thread `i` runs until its slice, a system call or a fault ends it.
     fn turn(&mut self, i: usize) {
         let Some(thread) = &mut self.threads[i] else { return };
-        let before = thread.cpu.stats.retired;
+        let (before, object) = (thread.cpu.stats.retired, usize::from(thread.object));
+        let begun = self.space.now;
         let mut memory = Memory { space: &mut self.space, platform: &mut *self.platform };
         let exit = x64emu::run(&mut thread.cpu, &mut memory, SLICE);
         self.instructions += thread.cpu.stats.retired - before;
+        self.space.now = self.platform.now();
+        if let Body::Thread { life, .. } = &mut self.objects[object].body {
+            life.ran += self.space.now.saturating_sub(begun);
+        }
         match exit {
             Exit::Budget => {}
             Exit::Syscall => {
                 self.syscalls += 1;
-                self.space.now = self.platform.now();
                 if let Answer::Status(status) = self.system_call(i)
                     && let Some(t) = &mut self.threads[i]
                 {
@@ -572,7 +645,11 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let o = &mut self.objects[usize::from(object)];
         o.refs = o.refs.saturating_sub(1);
         if o.refs == 0 {
-            o.body = Body::Free;
+            match core::mem::replace(&mut o.body, Body::Free) {
+                Body::File(open) => self.close_file(open),
+                Body::Section(s) => self.space.let_go(s.store, s.hold()),
+                _ => {}
+            }
         }
     }
 
@@ -596,13 +673,6 @@ impl<'a, P: Platform> Kernel<'a, P> {
         Ok((h.object, self.objects[usize::from(h.object)].body))
     }
 
-    /// A new object and its handle, written to `out`.
-    fn create(&mut self, out: u64, access: u32, attributes: u64, body: Body) -> Call<()> {
-        self.unnamed(attributes)?;
-        let object = self.new_object(body).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        self.give(out, object, access)
-    }
-
     fn give(&mut self, out: u64, object: u8, access: u32) -> Call<()> {
         let Some(h) = self.new_handle(object, access) else {
             self.release(object);
@@ -615,18 +685,12 @@ impl<'a, P: Platform> Kernel<'a, P> {
         written
     }
 
-    /// There is no object namespace: a named object is a gap.
-    fn unnamed(&mut self, attributes: u64) -> Call<()> {
-        if attributes != 0 && self.get_u64(attributes + 0x10)? != 0 {
-            self.gap("a named object");
-            return Err(STATUS_NOT_SUPPORTED);
-        }
-        Ok(())
-    }
-
     fn close(&mut self, handle: u64) -> Call<()> {
         let h = self.handle(handle)?;
         self.handles[handle as usize / 4 - 1] = None;
+        if !self.handles.iter().flatten().any(|o| o.object == h.object) {
+            self.names.forget(h.object);
+        }
         self.release(h.object);
         Ok(())
     }
@@ -642,7 +706,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
         match self.objects[usize::from(object)].body {
             Body::Event { signaled, .. } | Body::Timer { signaled, .. } => signaled,
             Body::Thread { exit, .. } => exit.is_some(),
-            Body::Console | Body::Free => false,
+            Body::File(open) => self.files.is_signaled(open),
+            Body::Console | Body::Section(_) | Body::Directory(_) | Body::Free => false,
         }
     }
 
@@ -717,7 +782,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 self.threads[i].as_ref().map_or(0, |t| t.object)
             } else {
                 let (object, body) = self.body(h, SYNCHRONIZE)?;
-                if matches!(body, Body::Console) {
+                if matches!(body, Body::Console | Body::Section(_) | Body::Directory(_)) {
                     return Err(STATUS_OBJECT_TYPE_MISMATCH);
                 }
                 object
@@ -742,8 +807,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
     fn end_thread(&mut self, i: usize, status: u32) {
         self.end_wait(i, status);
         let Some(t) = self.threads[i].take() else { return };
-        if let Body::Thread { exit, .. } = &mut self.objects[usize::from(t.object)].body {
+        if let Body::Thread { exit, life, .. } = &mut self.objects[usize::from(t.object)].body {
             *exit = Some(status);
+            life.ended = self.space.now;
         }
         // It is ours and whole, so this does not fail.
         let _ = self.space.free(t.teb, 0, 0x8000);
@@ -776,10 +842,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
     }
 
     /// An information class's answer: its length to `returned`, itself to
-    /// `out` when `room` is enough.
+    /// `out` when `room` is what it takes.
     fn answer(&mut self, out: u64, room: u32, returned: u64, bytes: &[u8]) -> Call<()> {
         self.put_if(returned, &(bytes.len() as u32).to_le_bytes())?;
-        if (room as usize) < bytes.len() {
+        if room as usize != bytes.len() {
             return Err(STATUS_INFO_LENGTH_MISMATCH);
         }
         self.put(out, bytes)
@@ -795,11 +861,16 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self.dispatch(i, number, a, rsp).unwrap_or_else(Answer::Status)
     }
 
+    /// Argument `n` (4 and up).
+    fn arg(&mut self, rsp: u64, n: u64) -> Call<u64> {
+        self.get_u64(rsp.wrapping_add(0x28 + 8 * (n - 4)))
+    }
+
     fn dispatch(&mut self, i: usize, number: u32, a: [u64; 4], rsp: u64) -> Call<Answer> {
         let [a0, a1, a2, a3] = a;
         // The fifth argument and on, above the return address and the home
         // area.
-        let more = |k: &mut Self, n: u64| k.get_u64(rsp.wrapping_add(0x28 + 8 * (n - 4)));
+        let more = |k: &mut Self, n: u64| k.arg(rsp, n);
         Ok(match number {
             // NtWaitForSingleObject(handle, alertable, timeout)
             0x04 => self.wait(i, &[a0], false, a2)?,
@@ -816,7 +887,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 }
                 let mut handles = [0; MAX_WAIT];
                 for (n, h) in handles[..count].iter_mut().enumerate() {
-                    *h = self.get_u64(a1 + 8 * n as u64)?;
+                    *h = self.get_u64(a1.wrapping_add(8 * n as u64))?;
                 }
                 self.wait(i, &handles[..count], a2 as u32 == 0, timeout)?
             }
@@ -835,12 +906,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
             }
             0x46 => Answer::Status(STATUS_SUCCESS), // NtYieldExecution
             0xf8 => Answer::Status(0),              // NtGetCurrentProcessorNumber
-            0x08 => {
-                let x = more(self, 4)?;
-                let y = more(self, 5)?;
-                let z = more(self, 6)?;
-                self.write_file(a0, x, y, z).into()
-            }
+            0x06 => self.transfer(false, a, rsp)?,
+            0x08 => self.transfer(true, a, rsp)?,
             0x0f => self.close(a0).into(),
             // NtTerminateProcess(process, status)
             0x2c => {
@@ -850,7 +917,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 self.exit = Some(a1 as u32);
                 Answer::Nothing
             }
-            0x0d => self.unknown(number, "NtSetInformationThread"),
+            0x0d => self.set_thread(i, a0, a1 as u32, a2, a3 as u32).into(),
             0x0e => self.set_event(a0, a1, true).into(),
             0x3e => self.set_event(a0, 0, false).into(),
             // NtCreateEvent(out, access, attributes, type, initial)
@@ -913,8 +980,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
             // NtTerminateThread(thread, status)
             0x53 => {
                 let target = self.thread(i, a0)?.1;
+                let stack = self.threads[i].as_ref().map_or(0, |t| t.stack_bottom);
                 if let Some(target) = target {
                     self.end_thread(target, a1 as u32);
+                }
+                if target == Some(i) && self.exit.is_none() {
+                    // A thread that ends itself takes its stack along; one
+                    // that gave another base than an allocation's keeps it.
+                    let _ = self.space.free(stack, 0, 0x8000);
                 }
                 if target == Some(i) { Answer::Nothing } else { Answer::Status(STATUS_SUCCESS) }
             }
@@ -951,6 +1024,29 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 self.query_memory(a, x, y).into()
             }
             0x7f2e => Answer::Status(STATUS_SUCCESS), // NtFlushInstructionCache: nothing cached
+            0x10 => self.query_object(a, rsp).into(),
+            0x11 => self.query_file(a, rsp).into(),
+            0x27 => self.set_file(a, rsp).into(),
+            0x28 => self.map_view(a, rsp).into(),
+            // NtUnmapViewOfSection(process, address)
+            0x2a => {
+                self.own_process(a0)?;
+                self.space.unmap(a1).into()
+            }
+            0x33 => {
+                let (share, options) = (more(self, 4)? as u32, more(self, 5)? as u32);
+                self.open_file(a, file::How { share, options, ..file::How::OPEN }).into()
+            }
+            0x35 => self.query_directory(a, rsp).into(),
+            0x37 => self.open(a0, a1 as u32, a2, section::ANY).into(),
+            0x3d => self.query_attributes(a0, a1).into(),
+            0x40 => self.open(a0, a1 as u32, a2, names::ANY_EVENT).into(),
+            0x49 => self.query_volume(a, rsp).into(),
+            0x4a => self.create_section(a, rsp).into(),
+            0x4b => self.flush_file(a0, a1).into(),
+            0x51 => self.query_section(a, rsp).into(),
+            0x55 => self.create_file(a, rsp).into(),
+            0x58 => self.open(a0, a1 as u32, a2, names::ANY_DIRECTORY).into(),
             _ => self.unknown(number, "a system service"),
         })
     }
@@ -967,16 +1063,18 @@ impl<'a, P: Platform> Kernel<'a, P> {
         Answer::Status(STATUS_INVALID_SYSTEM_SERVICE)
     }
 
+    /// An information class of a service gala micro does not have.
+    fn no_class(&mut self, service: u32, class: u32, what: &str) -> Call<()> {
+        self.unknown(service << 16 | class & 0xffff, what);
+        Err(STATUS_INVALID_INFO_CLASS)
+    }
+
     fn own_process(&self, handle: u64) -> Call<()> {
         if handle == u64::MAX { Ok(()) } else { Err(STATUS_INVALID_HANDLE) }
     }
 
     /// NtWriteFile to the console.
-    fn write_file(&mut self, handle: u64, iosb: u64, buffer: u64, length: u64) -> Call<()> {
-        let (_, body) = self.body(handle, 2)?;
-        if !matches!(body, Body::Console) {
-            return Err(STATUS_OBJECT_TYPE_MISMATCH);
-        }
+    fn write_console(&mut self, iosb: u64, buffer: u64, length: u64) -> Call<()> {
         let length = u64::from(length as u32);
         let mut done = 0;
         while done < length {
@@ -1050,7 +1148,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     fn create_thread(&mut self, out: u64, access: u32, process: u64, rsp: u64) -> Call<()> {
         let mut args = [0; 4];
         for (n, arg) in (0..).zip(&mut args) {
-            *arg = self.get_u64(rsp + 0x28 + 8 * n)?;
+            *arg = self.arg(rsp, 4 + n)?;
         }
         let [client_id, context, initial_teb, suspended] = args;
         self.own_process(process)?;
@@ -1066,10 +1164,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
         debug_assert!(u16_at(&c, 0x38).is_some());
         let mut stack = [0; 3];
         for (n, v) in (2..).zip(&mut stack) {
-            *v = self.get_u64(initial_teb + 8 * n)?;
+            *v = self.get_u64(initial_teb.wrapping_add(8 * n))?;
         }
         let object = self
-            .new_object(Body::Thread { tid: 0, exit: None })
+            .new_object(Body::Thread { tid: 0, exit: None, life: Life::default() })
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         let tid = match self.new_thread(cpu, object, stack, u32::from(suspended as u8 != 0)) {
             Ok(tid) => tid,
@@ -1114,29 +1212,30 @@ impl<'a, P: Platform> Kernel<'a, P> {
     ) -> Call<()> {
         let (object, slot) = self.thread(i, handle)?;
         if class != 0 {
-            self.unknown(0x2500 + class, "a thread information class");
-            return Err(STATUS_INVALID_INFO_CLASS);
+            return self.thread_info(object, class, [out, room.into(), returned]);
         }
-        let Body::Thread { tid, exit } = self.objects[usize::from(object)].body else {
+        let Body::Thread { tid, exit, .. } = self.objects[usize::from(object)].body else {
             return Err(STATUS_INVALID_HANDLE);
         };
         // THREAD_BASIC_INFORMATION.
-        let teb = slot.and_then(|s| self.threads[s].as_ref()).map_or(0, |t| t.teb);
+        let (teb, priority, increment) = slot
+            .and_then(|s| self.threads[s].as_ref())
+            .map_or((0, 8, 0), |t| (t.teb, t.priority, t.increment));
         let mut b = [0u8; 48];
         b[..4].copy_from_slice(&exit.unwrap_or(STATUS_PENDING).to_le_bytes());
         b[8..16].copy_from_slice(&teb.to_le_bytes());
         b[16..24].copy_from_slice(&PID.to_le_bytes());
         b[24..32].copy_from_slice(&u64::from(tid).to_le_bytes());
         b[32] = 1; // the one processor
-        b[40] = 8;
+        b[40] = priority;
+        b[44..48].copy_from_slice(&i32::from(increment).to_le_bytes());
         self.answer(out, room, returned, &b)
     }
 
     fn query_process(&mut self, h: u64, class: u32, out: u64, room: u32, ret: u64) -> Call<()> {
         self.own_process(h)?;
         if class != 0 {
-            self.unknown(0x1900 + class, "a process information class");
-            return Err(STATUS_INVALID_INFO_CLASS);
+            return self.process_info(class, [out, room.into(), ret]);
         }
         // PROCESS_BASIC_INFORMATION.
         let mut b = [0u8; 48];
@@ -1164,8 +1263,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             return self.answer(out, room, ret, &b);
         }
         if class != 5 {
-            self.unknown(0x3600 + class, "a system information class");
-            return Err(STATUS_INVALID_INFO_CLASS);
+            return self.system_info(class, [out, room.into(), ret]);
         }
         // SYSTEM_PROCESS_INFORMATION (0x100 bytes), then a
         // SYSTEM_THREAD_INFORMATION (0x50) for each thread.
@@ -1210,9 +1308,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let [process, address, class, out] = a;
         self.own_process(process)?;
         if class as u32 != 0 {
-            // No file is mapped whose name could be asked for.
-            self.unknown(0x2300 + class as u32, "a memory information class");
-            return Err(STATUS_INVALID_INFO_CLASS);
+            return self.memory_info(address, class as u32, [out, length, returned]);
         }
         let r = self.space.query(address)?;
         if length < 48 {

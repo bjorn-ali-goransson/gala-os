@@ -18,9 +18,24 @@ pub struct Image<'a> {
 pub struct Section {
     pub rva: u32,
     pub size: u32,
-    raw: u32,
-    raw_size: u32,
+    pub raw: u32,
+    pub raw_size: u32,
     pub flags: u32,
+}
+
+impl Section {
+    /// A section header.
+    pub fn parse(b: &[u8; 40]) -> Self {
+        let field = |at| u32_at(b, at).unwrap_or(0);
+        let (virtual_size, raw_size) = (field(8), field(16));
+        Section {
+            rva: field(12),
+            size: if virtual_size == 0 { raw_size } else { virtual_size },
+            raw: field(20),
+            raw_size,
+            flags: field(36),
+        }
+    }
 }
 
 pub fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -81,21 +96,20 @@ impl<'a> Image<'a> {
         Ok(image)
     }
 
+    /// The subsystem and its version.
+    pub fn subsystem(&self) -> (u32, [u32; 2]) {
+        let at = u32_at(self.file, 0x3c).unwrap_or(0) as usize + 24;
+        let field = |n| u16_at(self.file, at + n).unwrap_or(0).into();
+        (field(68), [field(48), field(50)])
+    }
+
     pub fn sections(&self) -> impl Iterator<Item = Section> + '_ {
         (0..self.count).filter_map(|i| self.section(i))
     }
 
     fn section(&self, i: u16) -> Option<Section> {
         let at = self.sections + 40 * usize::from(i);
-        let virtual_size = u32_at(self.file, at + 8)?;
-        let raw_size = u32_at(self.file, at + 16)?;
-        Some(Section {
-            rva: u32_at(self.file, at + 12)?,
-            size: if virtual_size == 0 { raw_size } else { virtual_size },
-            raw: u32_at(self.file, at + 20)?,
-            raw_size,
-            flags: u32_at(self.file, at + 36)?,
-        })
+        Some(Section::parse(self.file.get(at..)?.first_chunk()?))
     }
 
     /// The file's bytes for the page at `rva`: fewer than a page where the
