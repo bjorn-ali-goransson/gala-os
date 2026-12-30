@@ -1,23 +1,81 @@
-//! `galavm --tree <image tree> [--memory <MiB>] [--events <file>] [--phases <file>]`: boots
+//! `galavm --tree <image tree> [--memory <MiB>] [--events <file>] [--phases <file>]
+//! [--screen <width>x<height>] [--window] [--monitor]`: boots
 //! the tree's kernel (lib.rs), on KVM on Linux and on Windows Hypervisor
 //! Platform on Windows; `galavm --probe` (Windows) says whether the
 //! hypervisor can run it. The kernel's serial log and galavm's own
 //! `galavm:` lines go to standard output; the exit status is the guest's
 //! isa-debug-exit status (`(code << 1) | 1`, as QEMU's), or 2 when the
 //! machine fails (its reason on standard output and standard error).
+//!
+//! `--screen` gives the machine a framebuffer, a keyboard and a mouse
+//! (1280x800 with `--window` or `--rdp` unless it says otherwise);
+//! `--window` (Windows) shows it in a window, and closing the window ends
+//! the machine with status 0; `--monitor` takes commands on standard input
+//! (`monitor.rs`).
+//!
+//! `--rdp <address>:<port>` serves it to Remote Desktop clients (`rdp`):
+//! `127.0.0.1:3390` to this computer alone, `0.0.0.0:3390` to whoever can
+//! reach it. The user is `gala` unless `--rdp-user` says; the password is
+//! the first line of `--rdp-password-file`, else what the environment's
+//! GALAVM_RDP_PASSWORD holds, else a new one, printed. (It is no argument:
+//! others on the computer can read those.) `--rdp-identity <file>`: where
+//! the TLS key and certificate are kept.
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-const USAGE: &str =
-    "usage: galavm --tree <image tree> [--memory <MiB>] [--events <file>] [--phases <file>]";
+use galavm::input::Input;
+use galavm::rdp;
+use galavm::screen::{Mode, Screen};
+
+const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--events <file>] \
+     [--phases <file>] [--screen <width>x<height>] [--window] [--monitor] \
+     [--rdp <address>:<port> [--rdp-user <name>] [--rdp-password-file <file>] \
+     [--rdp-identity <file>]]";
+const DEFAULT_SCREEN: Mode = Mode { width: 1280, height: 800 };
+
+/// What the command line asks for besides the tree.
+#[derive(Default)]
+struct Options {
+    events: Option<PathBuf>,
+    phases: Option<PathBuf>,
+    screen: Option<Mode>,
+    window: bool,
+    monitor: bool,
+    rdp: Option<SocketAddr>,
+    rdp_user: Option<String>,
+    rdp_password: Option<PathBuf>,
+    rdp_identity: Option<PathBuf>,
+}
+
+/// The RDP server's settings, for the address `listen`.
+fn rdp_options(o: &Options, listen: SocketAddr) -> Result<rdp::Options, String> {
+    let password = if let Some(file) = &o.rdp_password {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        text.lines().next().unwrap_or("").to_string()
+    } else if let Ok(password) = std::env::var("GALAVM_RDP_PASSWORD") {
+        password
+    } else {
+        let password = rdp::make_password()?;
+        println!("galavm: rdp: the password, for this run: {password}");
+        password
+    };
+    let identity = o.rdp_identity.clone().or_else(rdp::identity::default_path);
+    Ok(rdp::Options {
+        listen,
+        user: o.rdp_user.clone().unwrap_or_else(|| "gala".into()),
+        password,
+        identity: identity.ok_or("rdp: nowhere to keep the identity: name a --rdp-identity")?,
+    })
+}
 
 fn main() -> ExitCode {
     let mut tree = None;
     let mut memory_mib: u64 = 2048;
-    let mut events = None;
-    let mut phases = None;
+    let mut o = Options::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -26,15 +84,33 @@ fn main() -> ExitCode {
                 Some(m) => memory_mib = m,
                 None => return usage(),
             },
-            "--events" => events = args.next().map(PathBuf::from),
-            "--phases" => phases = args.next().map(PathBuf::from),
+            "--events" => o.events = args.next().map(PathBuf::from),
+            "--phases" => o.phases = args.next().map(PathBuf::from),
+            "--screen" => match args.next().as_deref().map(Mode::parse) {
+                Some(Ok(mode)) => o.screen = Some(mode),
+                Some(Err(e)) => {
+                    eprintln!("galavm: {e}");
+                    return usage();
+                }
+                None => return usage(),
+            },
+            #[cfg(windows)]
+            "--window" => o.window = true,
+            "--monitor" => o.monitor = true,
+            "--rdp" => match args.next().map(|a| a.parse()) {
+                Some(Ok(at)) => o.rdp = Some(at),
+                _ => return usage(),
+            },
+            "--rdp-user" => o.rdp_user = args.next(),
+            "--rdp-password-file" => o.rdp_password = args.next().map(PathBuf::from),
+            "--rdp-identity" => o.rdp_identity = args.next().map(PathBuf::from),
             #[cfg(windows)]
             "--probe" => return probe(),
             _ => return usage(),
         }
     }
     let Some(tree) = tree else { return usage() };
-    match run(&tree, memory_mib, events, phases) {
+    match run(&tree, memory_mib, o) {
         Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(2)),
         Err(e) => {
             println!("galavm: error: {e}");
@@ -66,19 +142,22 @@ fn usage() -> ExitCode {
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn run(
-    tree: &std::path::Path,
-    memory_mib: u64,
-    events: Option<PathBuf>,
-    phases: Option<PathBuf>,
-) -> Result<i32, String> {
+fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, String> {
     #[cfg(target_os = "linux")]
     use galavm::kvm as backend;
     #[cfg(windows)]
     use galavm::whp as backend;
     use galavm::{boot, devices::Ports, memory::Ram};
     let mut out = std::io::stdout();
-    let image = galavm::read_tree(tree)?;
+    let mut image = galavm::read_tree(tree)?;
+    image.screen = o.screen.or((o.window || o.rdp.is_some()).then_some(DEFAULT_SCREEN));
+    let screen = match image.screen {
+        Some(mode) => {
+            let bytes = backend::Mapping::new(mode.bytes() as usize)?;
+            Some(Arc::new(Screen::new(mode, Box::new(bytes))?))
+        }
+        None => None,
+    };
     let size = memory_mib << 20;
     let mut ram = Ram::new(Box::new(backend::Mapping::new(size as usize)?), size);
     let report = boot::load(&mut ram, &image)?;
@@ -101,15 +180,32 @@ fn run(
     let create = |p: &PathBuf| -> Result<Box<dyn Write + Send>, String> {
         Ok(Box::new(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?))
     };
-    let events = events.as_ref().map(create).transpose()?;
+    let events = o.events.as_ref().map(create).transpose()?;
     let mut ports = Ports::new(Box::new(std::io::stdout()), events);
-    if let Some(p) = &phases {
+    if let Some(p) = &o.phases {
         ports = ports.with_phases(create(p)?);
     }
-    backend::run(&mut ram, &report.entry, &mut ports, &mut out)
+    let console = screen.clone().map(|s| {
+        let input = Arc::new(Input::new(s.mode()));
+        (s, input)
+    });
+    if let Some((_, input)) = &console {
+        ports = ports.with_input(input.clone());
+    }
+    if o.monitor {
+        galavm::monitor::start(console.clone())?;
+    }
+    if let (Some(at), Some((s, input))) = (o.rdp, &console) {
+        rdp::start(rdp_options(&o, at)?, s.clone(), input.clone())?;
+    }
+    #[cfg(windows)]
+    if let (true, Some((s, input))) = (o.window, console) {
+        galavm::window::open(s, input)?;
+    }
+    backend::run(&mut ram, &report.entry, &mut ports, screen.as_deref(), &mut out)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn run(_: &std::path::Path, _: u64, _: Option<PathBuf>, _: Option<PathBuf>) -> Result<i32, String> {
+fn run(_: &std::path::Path, _: u64, _: Options) -> Result<i32, String> {
     Err("galavm runs on Linux (KVM) and Windows (Windows Hypervisor Platform)".into())
 }

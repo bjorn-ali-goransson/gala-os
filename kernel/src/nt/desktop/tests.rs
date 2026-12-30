@@ -2171,3 +2171,68 @@ fn device_extents_map_onto_the_screen() {
         assert_eq!(d.to_screen(n(dev(px, 1024)), n(dev(py, 768))), (px, py));
     }
 }
+
+/// The pointer going from one of the start menu's tiles to the next
+/// redraws those tiles, not the menu (1280 x 800: about a million points
+/// for each such move made the pointer jump over the open menu).
+#[test]
+fn hovering_a_tile_redraws_the_tiles() {
+    let mut d = Desktop::new();
+    d.set_screen(1280, 800).unwrap();
+    d.set_programs(&[Entry { program: 0, installed: true }, Entry { program: 1, installed: true }]);
+    d.open_menu();
+    let to = |d: &mut Desktop, r: Rect| {
+        let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+        d.pointer_at(x, y, 0)
+    };
+    let (a, b) = (d.menu_item_rect(0), d.menu_item_rect(1));
+    to(&mut d, a);
+    let area: i64 = to(&mut d, b).iter().map(|r| r.w * r.h).sum();
+    assert_eq!(d.hover, Hit::MenuItem(1));
+    assert!(area >= a.w * a.h, "the tiles are redrawn: {area}");
+    assert!(area < 6 * a.w * a.h, "the tiles alone are redrawn: {area}");
+}
+
+/// A point under the open start menu is the menu's colour whatever lies
+/// under it, as under a window that covers it.
+#[test]
+fn composing_from_the_opaque_menu_changes_no_point() {
+    let mut d = Desktop::new();
+    d.set_screen(1280, 800).unwrap();
+    let id = d.create(1, 200, 60, 500, 300, &title("w"), 0).unwrap();
+    d.show(id, 1, true).unwrap();
+    d.open_menu();
+    d.refresh();
+    let point = |(x, y): &(i64, i64)| d.compose(*x, *y, true) != d.compose(*x, *y, false);
+    let points = (0..800).flat_map(|y| (0..1280).map(move |x| (x, y)));
+    assert_eq!(points.filter(point).count(), 0);
+}
+
+/// An outline is every point the rounded rectangle has and the one a
+/// pixel inside it has not.
+#[test]
+fn an_outline_is_the_edge_alone() {
+    for (w, h, r) in [(60, 40, 8), (30, 30, 15), (20, 9, 0), (2, 5, 1), (1, 1, 0), (3, 3, 1)] {
+        let mut c = Canvas::new(w, h, 0).unwrap();
+        c.round_outline(0, 0, w, h, r, 0x00ff_ffff, 255);
+        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+            let outer = i64::from(paint::round_coverage(x, y, w, h, r));
+            let inner = paint::round_coverage(x - 1, y - 1, w - 2, h - 2, (r - 1).max(0));
+            let want = (outer - i64::from(inner)).max(0);
+            assert_eq!(i64::from(c.get(x, y) >> 24), want, "{x},{y} of {w}x{h} r {r}");
+        }
+    }
+}
+
+/// The drawn wallpaper is computed once, and each point is what the
+/// formula gives.
+#[test]
+fn the_drawn_wallpaper_is_kept() {
+    let w = Wallpaper::new(320, 200, None).unwrap();
+    assert!(w.kept());
+    for y in 0..200 {
+        for x in 0..320 {
+            assert_eq!(w.unmarked(x, y), w.drawn(x, y), "{x},{y}");
+        }
+    }
+}

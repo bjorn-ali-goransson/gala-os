@@ -533,7 +533,8 @@ once:
   revision tag and each request by their magic numbers (8-byte aligned,
   as the protocol says) and answers bootloader info, firmware type
   (BIOS), command line, HHDM, memory map, executable address and file,
-  modules, date at boot, MP (the BSP alone) and RSDP; the framebuffer,
+  modules, date at boot, MP (the BSP alone), RSDP and, on a machine
+  with a screen, the framebuffer (without one it goes unanswered);
   SMBIOS and the EFI system table and memory map (it is no UEFI
   firmware) go unanswered (named in galavm's log). Every pointer in a
   response is an HHDM address.
@@ -555,7 +556,8 @@ once:
   OBSERVABILITY "Early boot", to a file with `--phases`), the PM timer (the host's
   monotonic clock at 3.579545 MHz), the CMOS clock (UTC, BCD), PCI
   configuration (no devices). Every other port reads all ones, as an
-  empty bus does (the i8042 then reads as absent), and its first access
+  empty bus does (on a machine without a screen the i8042 too, which
+  then reads as absent), and its first access
   is logged (`galavm: port 0x..: a read of N byte(s) to a port galavm
   does not model`), and so is any MMIO access outside RAM.
 - **The backends**: `kvm.rs` (rust-vmm's `kvm-ioctls`) makes the VM, its
@@ -575,7 +577,10 @@ once:
   `portio.rs` performs it (IN/OUT on RAX, INS/OUTS through the guest's
   page tables, REP on RCX, DF backwards, an exit port stopping a
   string where it is) and galavm moves RIP past it by the exit's
-  instruction length. A HLT exit with interrupts on runs the processor
+  instruction length. Invariant: only the registers the instruction
+  writes are written back (`portio::written`), and a string
+  instruction's RCX, RSI and RDI are read from the processor: the exit
+  reports them as 0 for a plain IN or OUT. A HLT exit with interrupts on runs the processor
   again (the hypervisor's APIC wakes it); with them off, or an access
   outside RAM (no MMIO emulation yet), a triple fault or an exit it
   does not handle, galavm ends with the registers.
@@ -584,11 +589,95 @@ once:
   request block when it has been built, the ports, BLAKE2B's vectors);
   `cargo xtask galavm-test <scenarios>` boots scenarios on KVM and
   judges them as boot-test does (CI's Linux job).
-- **Limits**: one processor; no framebuffer, disk, network or input; a
-  scenario that boots through UEFI under QEMU boots here with
-  `noscreen`; the kernel and modules must fit below 3 GiB; WHP has
-  not yet booted the kernel on a real machine (ROADMAP HV step 2's open
-  points).
+- **The screen** (`screen.rs`; `--screen <width>x<height>`): 32-bit
+  pixels in host memory of their own, mapped at 3 GiB, the start of the
+  device hole (framebuffer in the memory map; the direct map covers it),
+  which the guest writes with no exit. The hypervisor records the pages
+  written (KVM's dirty log, WHP's dirty bitmap). Whatever shows the
+  screen is a `Viewer` with a picture of its own: an update reads the
+  written pages alone, compares them with the picture and names the
+  rectangles that differ, so a static screen costs one query and a page
+  rewritten with what it held is no change. Invariants: reading the
+  record clears it, so `Screen::update` alone reads it and keeps it per
+  viewer; it is cleared before the pixels are read, so a write during
+  the read is in the next update; the record is detached before the
+  machine is deleted.
+- **The window** (`window.rs`, Windows, `--window`): a thread that
+  paints the rectangles that changed, at most 60 times a second; closing
+  it ends the machine (status 0) and logs how many looks it took in how
+  many seconds, how many found changes, and the pixels painted.
+  Invariant (`screen::Pace`, the window's and RDP's): a wait between
+  looks is `thread::sleep`, 4 ms, or the rest of a picture's 1/60 s. A
+  wait with a timeout and a window's timer end on Windows' 15.6 ms clock
+  tick (31 pictures a second), and timer and paint messages come only
+  when no input is left, so the looks are posted and painted at once.
+- **The monitor** (`monitor.rs`, `--monitor`): `screendump <file>` and
+  `changes` on standard input, a line back on standard error. Its
+  picture is a viewer's, kept as the window's is, so a screen check
+  tests the change tracking as well as the pixels. `sendkey`,
+  `mouse_move` and `mouse_button` are QEMU's commands of those names;
+  each is answered once the guest has read it, so nothing is paced by
+  time.
+- **Input** (`input.rs`; a machine with a screen has it): the i8042
+  gala polls, with a keyboard (scan code set 1) and a wheel mouse
+  behind it. The window and the monitor put events in one queue, in
+  order; they become bytes as the guest reads, so no 16-byte buffer
+  overflows. The window's mouse is not captured: a PS/2 mouse says only
+  how far it moved, so when the host's pointer comes over the picture
+  the guest's is pushed into the top left corner and followed from
+  there, one pixel for one. Moves are merged only when neither axis
+  turns back, here and in the kernel (`Coalescer`), because the pointer
+  stops at the edges. Losing the focus lets go of every key and button.
+  At its end the window logs the events sent and dropped; commands the
+  controller does not know are logged as they come.
+- **RDP** (`rdp/`; `--rdp <address>:<port>`): a Remote Desktop server in
+  galavm, for the clients people have (mstsc, FreeRDP), written from
+  Microsoft's published specifications: [MS-RDPBCGR] (`pdu.rs`),
+  [MS-CSSP] (`credssp.rs`), [MS-NLMP] (`ntlm.rs`), [MS-RDPEGDI]'s RDP 6.0
+  bitmaps (`planar.rs`). It shows the machine's one screen, a
+  `Viewer` per client, and feeds the same `input.rs`: clients and the
+  window share the desktop. (Sessions of their own are the RDP server
+  inside gala: "Plan: sessions and remote desktops".)
+  - **What a client gets**: changed rectangles as 64x64 lossless tiles,
+    32 bits a pixel, in fast-path updates. The screen is looked at again
+    only when the last tiles are written, so a slow line drops pictures,
+    never falls behind; tiles leave together, about 16 KiB at a time.
+    The client's own pointer is off: the guest's is
+    in the picture.
+  - **Security**: TLS 1.2 or 1.3 with network level authentication, and
+    no way without; the password proves itself by NTLMv2 and is bound to
+    the TLS key (CredSSP 5 or 6; older ones are refused), all before
+    anything of the machine is reachable. The certificate is self-signed,
+    made once and kept (`--rdp-identity`; in the user's profile by
+    default); its fingerprints are logged, for the person connecting to
+    compare. Logging on has 30 s, eight clients at once, and gets 250 ms
+    slower with each wrong password in a row, up to 5 s. With no password
+    given, a random one is made and printed.
+  - **Threads**: a client's own thread writes; a second reads its input.
+    The TLS state is behind a mutex that is not held while a line is
+    written to, so input arrives while a picture is on its way.
+  - **Observability**: `galavm: rdp:` lines: every connection's address,
+    how it logged on or why not, the client's name, version and wishes,
+    why it ended, its pictures, the slowest one's time to send (a slow
+    line's sign) and bytes.
+  - **Tests**: the specifications' own values for NTLM; a client in
+    `rdp/tests.rs` over a real connection (the screen decoded and
+    compared, input as the guest reads it, wrong passwords, another TLS
+    key, no NLA). `a_person` there (ignored: it needs a running
+    machine) moves, clicks, types, opens a window and drags it, and says
+    how long each took to show (WORKFLOW).
+  - **Limits**: tiles are lossless and nothing is said to have moved,
+    so dragging a large window over a photograph sends about 10 MB a
+    second, more than most lines to the internet carry (fewer pictures
+    then); the screen keeps its size (the client scales or
+    scrolls); 32-bit colour only; no clipboard, sound, drives or
+    printers; keys as scan codes (no Unicode input, so phones' on-screen
+    keyboards may not type).
+- **Limits**: one processor; no disk or network; no Pause key; Windows
+  keeps Alt+Tab, Ctrl+Alt+Del and opens its own Start menu on the
+  Windows key; a scenario
+  without a screen check that boots through UEFI under QEMU boots here
+  with `noscreen`; the kernel and modules must fit below 3 GiB.
 
 ## The web platform
 
@@ -17014,7 +17103,8 @@ session's is shown by nothing unless GalaSession attaches a presenter
   summed per poll (`Coalescer`); a packet that changes the buttons goes
   to the desktop at once with its own move, so a press or release taken
   late still lands where it happened (a later move is never folded into
-  it); set 1 codes (E0 for extended keys) map to virtual
+  it), and so does a move that turns back on an axis (the pointer stops
+  at the edges, so the sum of the two would end elsewhere); set 1 codes (E0 for extended keys) map to virtual
   keys. The input thread turns on an IntelliMouse-compatible wheel (the
   sample-rate knock 200, 100, 80, then device id 3: 4-byte packets, the
   fourth byte's low nibble the signed movement, positive towards the
@@ -17093,7 +17183,10 @@ session's is shown by nothing unless GalaSession attaches a presenter
   and composes only the rest with `pixel`. Invariant: what it writes is
   `pixel`'s composition, point for point (host test
   `windows_pixels_nothing_covers_are_copied_and_the_rest_composed`);
-  past 32 layers, the windows below are composed. `desktop::composed()`
+  past 32 layers, the windows below are composed. The start menu is
+  rendered whole when anything in it changes, and the damage is the box
+  around the pixels that differ (`Canvas::changed`): the pointer going
+  from tile to tile redraws the tiles. `desktop::composed()`
   counts areas, pixels and those copied, since boot.
 - **Drawing** (`paint.rs`): integer-only blending and gradients, an ARGB
   `Canvas` (rounded rectangles, outlines, tinted alpha masks, text in
@@ -17108,7 +17201,9 @@ session's is shown by nothing unless GalaSession attaches a presenter
   from its specification; fallible) and scaled to cover the screen
   (centred, nearest pixel). Without one (or with `wallpaper=drawn`): a
   radial blue gradient and three translucent ribbons from sines
-  (Bhaskara's approximation). Either way the fortress over the wordmark
+  (Bhaskara's approximation), drawn once and kept, as a scaled picture
+  is (4 MiB at 1280 x 800; without the memory, a warning, and each point
+  is drawn at every redraw). Either way the fortress over the wordmark
   sits in faint white at the bottom right. GalaDesktopAction's Wallpaper
   changes it at run time. TODO: the choice is not kept across boots.
 - **Frame**: a 1-pixel outline and a 32-pixel caption (user32's metrics
@@ -17706,12 +17801,12 @@ registry ("Plan: windows across processes").
 - A point is composed from the topmost window that covers it whole
   (coverage 255), never from the layers under it (`Desktop::compose`):
   blending at 255 is that window's colour whatever lies below, so the
-  result is the same, and a commit pays for the layers that show. The
-  wallpaper's two square roots a point and each lower window's shape
-  and shadow were most of a whole window's composition (a 904 x 720
-  window: 105 ms in a host debug build, 20 ms composed from the window);
-  `composing_from_the_topmost_opaque_window_changes_no_point` holds the
-  two ways equal at every point.
+  result is the same, and a commit pays for the layers that show: the
+  lower windows' shapes and shadows are most of a whole window's
+  composition. The start menu, over every window, is such a layer where
+  it is opaque. `composing_from_the_topmost_opaque_window_changes_no_point`
+  and `composing_from_the_opaque_menu_changes_no_point` hold the two ways
+  equal at every point.
 - The desktop's keyboard focus is the active top-level window; focus
   among child windows is user32's.
 - Where nothing can show a desktop (no screen and no `presenter=`, or

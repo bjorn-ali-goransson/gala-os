@@ -5102,7 +5102,9 @@ fn main() -> ExitCode {
         Some("um-test") => {
             um_test(release, args[1..].iter().find(|a| !a.starts_with("--")).map(String::as_str))
         }
-        Some("galavm-test") => galavm::galavm_test(args.get(1)),
+        Some("galavm-test") => {
+            galavm::galavm_test(release, args[1..].iter().find(|a| *a != "--release"))
+        }
         Some("x64emu-decode-check") => x64emu_check::decode_check(
             &root(),
             &args[1..].iter().filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>(),

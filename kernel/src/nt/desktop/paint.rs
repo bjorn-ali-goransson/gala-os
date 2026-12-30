@@ -218,6 +218,29 @@ impl Canvas {
         Some(Canvas { w, h, px })
     }
 
+    /// Where this drawing differs from `before`, as (x, y, w, h): the box
+    /// around every pixel that does, all of it when the sizes differ;
+    /// None when nothing does.
+    pub fn changed(&self, before: &Canvas) -> Option<(i64, i64, i64, i64)> {
+        if (self.w, self.h) != (before.w, before.h) {
+            return Some((0, 0, self.w, self.h));
+        }
+        let (mut left, mut right, mut top, mut bottom) = (self.w, 0, self.h, 0);
+        let w = usize::try_from(self.w).ok().filter(|&w| w > 0)?;
+        for (y, (a, b)) in (0..).zip(self.px.chunks(w).zip(before.px.chunks(w))) {
+            // Most rows are the same: compared whole.
+            if a == b {
+                continue;
+            }
+            let differs = |(p, q): (&u32, &u32)| p != q;
+            let first = a.iter().zip(b).position(differs)? as i64;
+            let last = a.iter().zip(b).rposition(differs)? as i64;
+            (left, right) = (left.min(first), right.max(last + 1));
+            (top, bottom) = (top.min(y), y + 1);
+        }
+        (right > left).then_some((left, top, right - left, bottom - top))
+    }
+
     /// Paints `rgb` at alpha `a` over pixel (x, y).
     pub fn put(&mut self, x: i64, y: i64, rgb: u32, a: u32) {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
@@ -257,7 +280,9 @@ impl Canvas {
     #[allow(clippy::too_many_arguments)]
     pub fn round_outline(&mut self, x: i64, y: i64, w: i64, h: i64, r: i64, rgb: u32, a: u32) {
         for j in 0..h {
-            for i in 0..w {
+            // Between the corners' rows the outline is the two ends.
+            let sides = j >= r.max(1) && j < h - r.max(1) && w > 2;
+            for i in (0..w).step_by(if sides { w as usize - 1 } else { 1 }) {
                 let outer = i64::from(round_coverage(i, j, w, h, r));
                 let inner = i64::from(round_coverage(i - 1, j - 1, w - 2, h - 2, (r - 1).max(0)));
                 let edge = (outer - inner).max(0) as u32;
@@ -377,8 +402,10 @@ pub struct Wallpaper {
     ribbons: [Vec<i64>; 3],
     /// The watermark (Gala's fortress and name, faint white) and its place.
     mark: Option<(Canvas, i64, i64)>,
-    /// A picture scaled to the screen (w x h), when one was chosen; else
-    /// the drawn light and ribbons.
+    /// The screen's w x h points: a picture scaled to it, when one was
+    /// chosen, else the drawn light and ribbons (`drawn`), whose square
+    /// roots a redraw would otherwise pay for at every point. Empty
+    /// without the memory: then each point is drawn when it is needed.
     picture: Vec<u32>,
 }
 
@@ -520,11 +547,41 @@ impl Wallpaper {
             }
         }
         let mark = mark.map(|m| (m, w - mw - 28, h - 48 - mh - 24));
-        Some(Wallpaper { w, h, ribbons, mark, picture: scaled })
+        let mut made = Wallpaper { w, h, ribbons, mark, picture: scaled };
+        if made.picture.is_empty() {
+            made.keep();
+        }
+        Some(made)
+    }
+
+    /// Draws the wallpaper into `picture`, if there is memory for it.
+    fn keep(&mut self) {
+        let mut points = Vec::new();
+        let n = (self.w.max(0) * self.h.max(0)) as usize;
+        if points.try_reserve_exact(n).is_err() {
+            crate::warn!(
+                "desktop: no memory to keep the {} x {} wallpaper: drawn at every redraw, slowly",
+                self.w,
+                self.h
+            );
+            return;
+        }
+        points.extend(
+            (0..self.h)
+                .flat_map(|y| (0..self.w).map(move |x| (x, y)))
+                .map(|(x, y)| self.drawn(x, y)),
+        );
+        self.picture = points;
+    }
+
+    /// Whether every point is kept rather than drawn when needed.
+    #[cfg(test)]
+    pub fn kept(&self) -> bool {
+        self.picture.len() == (self.w * self.h) as usize
     }
 
     /// The drawn wallpaper: a radial blue light and three ribbons.
-    fn drawn(&self, x: i64, y: i64) -> u32 {
+    pub(super) fn drawn(&self, x: i64, y: i64) -> u32 {
         let (cx, cy) = (self.w / 2, self.h * 58 / 100);
         let reach = isqrt(cx * cx + cy * cy).max(1);
         let d = isqrt((x - cx) * (x - cx) + (y - cy) * (y - cy)) * 1024 / reach;
@@ -540,14 +597,19 @@ impl Wallpaper {
         c
     }
 
+    /// The point on the screen, without the watermark.
+    pub(super) fn unmarked(&self, x: i64, y: i64) -> u32 {
+        match self.picture.get((y * self.w + x) as usize) {
+            Some(&c) => c,
+            None => self.drawn(x, y),
+        }
+    }
+
     pub fn pixel(&self, x: i64, y: i64) -> u32 {
         if x < 0 || y < 0 || x >= self.w || y >= self.h {
             return 0;
         }
-        let mut c = match self.picture.get((y * self.w + x) as usize) {
-            Some(&c) => c,
-            None => self.drawn(x, y),
-        };
+        let mut c = self.unmarked(x, y);
         if let Some((m, mx, my)) = &self.mark {
             let v = m.get(x - mx, y - my);
             if v >> 24 != 0 {

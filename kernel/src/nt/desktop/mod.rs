@@ -2826,10 +2826,19 @@ impl Desktop {
             }
         }
         if self.menu.is_some() && self.menu_dirty {
+            let before = self.menu.take();
             self.menu = self.render_menu();
             self.menu_dirty = false;
+            // What changed in it: a tile lit under the pointer is not
+            // the whole menu.
             let r = self.menu_rect();
-            self.s.add_damage(r);
+            let part = match (&self.menu, &before) {
+                (Some(now), Some(before)) => now.changed(before),
+                _ => Some((0, 0, r.w, r.h)),
+            };
+            if let Some((x, y, w, h)) = part {
+                self.s.add_damage(Rect { x: r.x + x, y: r.y + y, w, h });
+            }
         }
         let flyout = self.wifi_rect();
         if let (Some(r), Some(state)) = (flyout, self.wifi.shown().copied())
@@ -3521,17 +3530,26 @@ impl Desktop {
         self.compose(x, y, true)
     }
 
+    /// Whether the open start menu covers point (x, y) whole.
+    fn menu_covers(&self, x: i64, y: i64) -> bool {
+        self.menu.as_ref().is_some_and(|menu| {
+            let m = self.menu_rect();
+            self.s.screen.0 != 0 && m.contains(x, y) && menu.get(x - m.x, y - m.y) >> 24 == 255
+        })
+    }
+
     /// Composes point (x, y) bottom up. With `from_opaque`, from the
     /// topmost window that covers the point whole (coverage 255): what
     /// lies under it cannot show, and `blend` at 255 is that window's
     /// own colour whatever was under it, so the result is the same and
     /// a window's commit pays for the layers that show (the wallpaper's
-    /// two square roots a point and every lower window's shape and
-    /// shadow were most of a whole window's composition). Without, every
-    /// layer (the tests' reference).
+    /// and every lower window's shape and shadow were most of a whole
+    /// window's composition). The open start menu is such a layer too,
+    /// over every window. Without, every layer (the tests' reference).
     fn compose(&self, x: i64, y: i64, from_opaque: bool) -> u32 {
         let windows = &self.s.windows;
-        let opaque = from_opaque
+        let under_menu = from_opaque && self.menu_covers(x, y);
+        let opaque = (from_opaque && !under_menu)
             .then(|| {
                 windows.iter().rposition(|w| {
                     w.shown()
@@ -3542,9 +3560,11 @@ impl Desktop {
             .flatten();
         let mut c = match opaque {
             Some(_) => 0,
+            None if under_menu => 0,
             None => self.wallpaper.as_ref().map_or(DESKTOP_COLOR, |w| w.pixel(x, y)),
         };
-        for w in windows[opaque.unwrap_or(0)..].iter().filter(|w| w.shown()) {
+        let from = if under_menu { windows.len() } else { opaque.unwrap_or(0) };
+        for w in windows[from..].iter().filter(|w| w.shown()) {
             if !w.bounds(SHADOW).contains(x, y) {
                 continue;
             }
