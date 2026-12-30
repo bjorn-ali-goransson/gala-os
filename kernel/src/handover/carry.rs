@@ -688,6 +688,10 @@ fn collect_process(p: &mut Programs, process: &KArc<Process>) -> Result<ProcessS
     if process.job.lock().is_some() {
         return Err(refuse("a job"));
     }
+    // The package's directory of named objects is not in the record yet.
+    if process.container().is_some() {
+        return Err(refuse("an app container"));
+    }
     // A service's process: the SCM's record of it (its status, its
     // dispatcher's request slot) is not carried yet.
     if crate::nt::scm_run::runs_service(pid) {
@@ -887,7 +891,11 @@ fn check_object(
         ObjectBody::NamedPipeDevice => return Err(refuse("a handle to the pipe device")),
         ObjectBody::Key(_) => return Err(refuse("an open registry key")),
         ObjectBody::Job(_) => return Err(refuse("a job object")),
-        ObjectBody::Token(_) => {}
+        ObjectBody::Token(t) => {
+            if t.data.lock().container.is_some() {
+                return Err(refuse("a handle to an app container's token"));
+            }
+        }
         // Window stations and desktops are carried by nobody yet (ROADMAP
         // RS B5): a process that asked user32 for one holds a handle (one
         // that did not finds the system's own again: `on_made_one`).
@@ -1375,7 +1383,7 @@ fn write_token(w: &mut Writer, id: u32, t: &crate::nt::token::Token) -> Result<(
 
 /// A token object from a TOKENS entry.
 fn read_token(e: &mut Reader<'_>) -> Result<(u32, ObjectRef), NtStatus> {
-    use crate::nt::token::{Group, Privilege, Sid, Token, TokenData, TokenType};
+    use crate::nt::token::{Group, Privilege, Sid, Token, TokenData, TokenType, process_unique};
     let (t, tables) = TokenRec::read(e);
     let sid = |b: &[u8]| Sid::parse(b).ok_or(NtStatus::INVALID_SID);
     let groups_of = |table: &record::Table<'_>| -> Result<Vec<Group>, NtStatus> {
@@ -1415,6 +1423,9 @@ fn read_token(e: &mut Reader<'_>) -> Result<(u32, ObjectRef), NtStatus> {
         // Not carried: after a handover a logon's token is impersonated
         // fully only by holders of SeImpersonatePrivilege or its user.
         logon_creator: 0,
+        unique: process_unique(),
+        // Refused before (`collect_object`).
+        container: None,
     };
     let token = Token::adopt(t.token_id, t.origin, data);
     Ok((t.id, new_object(ObjectBody::Token(token))?))

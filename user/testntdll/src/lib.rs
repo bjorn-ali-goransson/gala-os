@@ -286,6 +286,11 @@ syscall_stubs! {
         token: usize, flags: u32, disable: *const u8, delete: *const u8, restrict: *const u8,
         new: *mut usize
     );
+    NtCreateLowBoxToken = 0x7f57, fn(
+        new: *mut usize, token: usize, access: u32, attributes: *const ObjectAttributes,
+        package: *const u8, capability_count: u32, capabilities: *const u8, handle_count: u32,
+        handles: *const usize
+    );
     NtPrivilegeCheck = 0x7f1e, fn(token: usize, set: *mut u8, result: *mut u8);
     // Security descriptors (gala's numbers, unverified).
     NtQuerySecurityObject = 0x7f1f, fn(
@@ -3408,6 +3413,7 @@ const STATUS_TO_ERROR: &[(u32, u32)] = &[
     (0xc000_007c, 1008), // NO_TOKEN -> ERROR_NO_TOKEN
     (0xc000_00a5, 1346), // BAD_IMPERSONATION_LEVEL -> ERROR_BAD_IMPERSONATION_LEVEL
     (0xc000_00a8, 1349), // BAD_TOKEN_TYPE -> ERROR_BAD_TOKEN_TYPE
+    (0xc000_a202, 4253), // INVALID_PACKAGE_SID_LENGTH -> ERROR_INVALID_PACKAGE_SID_LENGTH
     (0xc000_0058, 1305), // UNKNOWN_REVISION -> ERROR_UNKNOWN_REVISION
     (0xc000_005a, 1307), // INVALID_OWNER -> ERROR_INVALID_OWNER
     (0xc000_005b, 1308), // INVALID_PRIMARY_GROUP -> ERROR_INVALID_PRIMARY_GROUP

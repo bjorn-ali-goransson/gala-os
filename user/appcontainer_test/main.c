@@ -344,19 +344,6 @@ static WCHAR *with_package(const WCHAR *list, PSID package, ACCESS_MASK mask) {
     return text;
 }
 
-/* `list` for another kind of object: each entry's rights replaced. */
-static WCHAR *for_rights(const WCHAR *list, ACCESS_MASK mask) {
-    static WCHAR text[4000];
-    WCHAR *o = text;
-    while (*list) {
-        const WCHAR *third = wcschr(wcschr(list, L';') + 1, L';') + 1, *fourth = wcschr(third, L';'), *end = wcschr(fourth, L')') + 1;
-        o += swprintf(o, 400, L"%.*ls%lx%.*ls", (int)(third - list), list, mask, (int)(end - fourth), fourth);
-        list = end;
-    }
-    *o = 0;
-    return text;
-}
-
 static void refused(const char *what, HANDLE token, PSID package, DWORD count, SID_AND_ATTRIBUTES *capabilities, DWORD want) {
     SECURITY_CAPABILITIES c = { package, capabilities, count, 0 };
     HANDLE t = (HANDLE)0x1234;
@@ -443,7 +430,7 @@ static void tokens(void) {
     is("SeChangeNotifyPrivilege", notify, 3);
     is("and no others but SeIncreaseWorkingSetPrivilege", others, 0);
     text_is("the token's own list", object_list(t, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION),
-            for_rights(with_package(default_list(own), package, 0), TOKEN_ALL_ACCESS));
+            with_package(object_list(own, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION), package, TOKEN_ALL_ACCESS));
 
     /* One number for each package. */
     DWORD number = number_of(t, NUMBER);
@@ -1087,6 +1074,10 @@ static void programs(void) {
     HANDLE lockdown = NULL, box = boxed(own, package, 2, given);
     SID_AND_ATTRIBUTES nobody[1] = { { sid(L"S-1-0-0"), 0 } }, mine[1] = { { user, 0 } };
     CALL("a locked down token", CreateRestrictedToken(own, DISABLE_MAX_PRIVILEGE, 1, mine, 0, NULL, 1, nobody, &lockdown), 0);
+    is("an ordinary program", start((struct Start){ .token = own, .flags = CREATE_SUSPENDED }, &p), 0);
+    const WCHAR *ordinary = object_list(p.hProcess, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION);
+    TerminateProcess(p.hProcess, 0);
+    wait_for(&p);
     error = start((struct Start){ .token = lockdown, .container = &in, .flags = CREATE_SUSPENDED }, &p);
     is("a locked down one", error, 0);
     if (!error) {
@@ -1097,7 +1088,7 @@ static void programs(void) {
         text_is("the token's label", object_list(t, SE_KERNEL_OBJECT, LABEL_SECURITY_INFORMATION), L"(11;0;1;S-1-16-4096)");
         text_is("the process's label", object_list(p.hProcess, SE_KERNEL_OBJECT, LABEL_SECURITY_INFORMATION), L"(11;0;3;S-1-16-4096)");
         text_is("the process's list", object_list(p.hProcess, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION),
-                for_rights(with_package(default_list(own), package, 0), PROCESS_ALL_ACCESS));
+                with_package(ordinary, package, PROCESS_ALL_ACCESS));
         TerminateProcess(p.hProcess, 0);
         wait_for(&p);
     }

@@ -8,6 +8,7 @@ pub mod charge;
 pub mod clipboard;
 pub mod conattach;
 pub mod conhost;
+pub mod container;
 pub mod crashreport;
 pub mod desktop;
 pub mod disk;

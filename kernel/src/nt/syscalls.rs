@@ -107,6 +107,7 @@ pub const NT_QUERY_INFORMATION_TOKEN: u32 = 0x7f1a;
 pub const NT_ADJUST_PRIVILEGES_TOKEN: u32 = 0x7f1b;
 pub const NT_DUPLICATE_TOKEN: u32 = 0x7f1c;
 pub const NT_FILTER_TOKEN: u32 = 0x7f1d;
+pub const NT_CREATE_LOW_BOX_TOKEN: u32 = 0x7f57;
 pub const NT_PRIVILEGE_CHECK: u32 = 0x7f1e;
 // Security descriptors (docs/SECURITY.md S2): gala's numbers until verified.
 pub const NT_QUERY_SECURITY_OBJECT: u32 = 0x7f1f;
@@ -660,6 +661,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     ),
     (NT_DUPLICATE_TOKEN, "NtDuplicateToken", 6, token_calls::nt_duplicate_token),
     (NT_FILTER_TOKEN, "NtFilterToken", 6, token_calls::nt_filter_token),
+    (NT_CREATE_LOW_BOX_TOKEN, "NtCreateLowBoxToken", 9, token_calls::nt_create_low_box_token),
     (NT_PRIVILEGE_CHECK, "NtPrivilegeCheck", 3, token_calls::nt_privilege_check),
     (
         NT_QUERY_SECURITY_OBJECT,
@@ -8463,6 +8465,11 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         parent_token
     };
     let token = tri!(super::token::for_new_process(Some(&source)));
+    // Flag 8192: PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY's
+    // opt out: a less privileged app container, if it is one.
+    if flags & 8192 != 0 {
+        super::token::opt_out_of_all_packages(&token);
+    }
     let (desktop_origin, desktop_spec, inherited_station) =
         tri!(child_desktop(call, ptr, flags, &table, super::token::session_of(&token)));
     let spawned = process::spawn(process::Spawn {

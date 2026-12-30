@@ -148,6 +148,7 @@ impl NtStatus {
     pub const INVALID_SID: NtStatus = NtStatus(0xc000_0078);
     pub const BAD_IMPERSONATION_LEVEL: NtStatus = NtStatus(0xc000_00a5);
     pub const BAD_TOKEN_TYPE: NtStatus = NtStatus(0xc000_00a8);
+    pub const INVALID_PACKAGE_SID_LENGTH: NtStatus = NtStatus(0xc000_a202);
     // Security descriptors.
     pub const UNKNOWN_REVISION: NtStatus = NtStatus(0xc000_0058);
     pub const PRIVILEGE_NOT_HELD: NtStatus = NtStatus(0xc000_0061);

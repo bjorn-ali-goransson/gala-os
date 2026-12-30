@@ -130,7 +130,7 @@ fn sd_in(at: u64, sd: &mut Sd64) -> Res<u64> {
 
 /// The x86 OBJECT_ATTRIBUTES at `at` converted into `slot` (its name and
 /// absolute security descriptor too); the 64-bit pointer.
-fn oa_in(at: u64, slot: &mut Slot) -> Res<u64> {
+pub fn oa_in(at: u64, slot: &mut Slot) -> Res<u64> {
     if at == 0 {
         return Ok(0);
     }

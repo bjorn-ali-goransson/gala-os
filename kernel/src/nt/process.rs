@@ -243,6 +243,19 @@ impl Process {
         }
     }
 
+    /// The package whose app container it is in (nt::container), and
+    /// whether that is a less privileged one; None: in none.
+    pub fn container(&self) -> Option<(super::token::Sid, bool)> {
+        let token = self.token.lock().clone();
+        match &token.body {
+            ObjectBody::Token(t) => {
+                let data = t.data.lock();
+                data.container.as_ref().map(|c| (*c.package.sid(), c.less_privileged))
+            }
+            _ => None,
+        }
+    }
+
     /// Its console session now, if any.
     pub fn console(&self) -> Option<KArc<super::conhost::Session>> {
         self.console.lock().clone()
@@ -1467,9 +1480,16 @@ pub fn announce_start(process: &Process, rip: u64, command_line: &str) {
     // An elevated primary token (an administrator's full token: SYSTEM's,
     // or what ShellExecute's "runas" starts) is named on the line.
     let elevated = process.elevated();
+    let container = process.container();
+    let package = super::container::Name(container.as_ref().map(|(package, _)| package));
+    let inside = match container {
+        None => "",
+        Some((_, false)) => ", in app container ",
+        Some((_, true)) => ", in less privileged app container ",
+    };
     info!(
         "process {} (pid {id}, session {session}): starting at {rip:#x}, personality \
-         {personality}{wow64}{runs}{}",
+         {personality}{wow64}{runs}{}{inside}{package}",
         process.name,
         if elevated { ", elevated token" } else { "" }
     );
@@ -1477,7 +1497,7 @@ pub fn announce_start(process: &Process, rip: u64, command_line: &str) {
         crate::events::Category::Process,
         "process start",
         format_args!(
-            r#""pid":{id},"session":{session},"name":{},"personality":"{personality}","machine":"{machine}","ppid":{ppid},"ptid":{ptid},"elevated":{elevated},"image_base":{},"entry":{rip},"cmdline":{}"#,
+            r#""pid":{id},"session":{session},"name":{},"personality":"{personality}","machine":"{machine}","ppid":{ppid},"ptid":{ptid},"elevated":{elevated},"package":"{package}","image_base":{},"entry":{rip},"cmdline":{}"#,
             crate::events::Str(process.name),
             process.image.0,
             crate::events::Str(command_line)

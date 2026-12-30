@@ -4,7 +4,7 @@
 //! STATUS_INVALID_INFO_CLASS and are recorded in the ledger
 //! (`wow64.dll!NtQueryInformationProcess(class)`).
 
-use crate::generic::{self, K, Us64};
+use crate::generic::{self, K, Slot, Us64};
 use crate::mem::{self, Res, Scratch, set32, u32_at, u64_at};
 use crate::{
     Args, NtStatus, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
@@ -31,6 +31,7 @@ pub const NT_SET_INFORMATION_JOB_OBJECT: u32 = 0x7f0c;
 pub const NT_QUERY_INFORMATION_JOB_OBJECT: u32 = 0x7f0d;
 pub const NT_QUERY_INFORMATION_TOKEN: u32 = 0x7f1a;
 pub const NT_FILTER_TOKEN: u32 = 0x7f1d;
+pub const NT_CREATE_LOW_BOX_TOKEN: u32 = 0x7f57;
 pub const NT_SET_INFORMATION_TOKEN: u32 = 0x7f23;
 
 /// The services this module converts, with their argument counts.
@@ -52,6 +53,7 @@ pub static SERVICES: &[(u32, usize)] = &[
     (NT_QUERY_INFORMATION_JOB_OBJECT, 5),
     (NT_QUERY_INFORMATION_TOKEN, 5),
     (NT_FILTER_TOKEN, 6),
+    (NT_CREATE_LOW_BOX_TOKEN, 9),
     (NT_SET_INFORMATION_TOKEN, 4),
 ];
 
@@ -73,6 +75,7 @@ pub fn call(number: u32, a: &Args) -> NtStatus {
         NT_QUERY_INFORMATION_TOKEN => query_token(a),
         NT_SET_INFORMATION_TOKEN => set_token(a),
         NT_FILTER_TOKEN => filter_token(a),
+        NT_CREATE_LOW_BOX_TOKEN => create_low_box_token(a),
         NT_SET_INFORMATION_JOB_OBJECT => set_job(a),
         NT_QUERY_INFORMATION_JOB_OBJECT => query_job(a),
         _ => Ok(STATUS_INVALID_INFO_CLASS),
@@ -937,6 +940,10 @@ enum Shape {
     SidAndAttributes,
     /// TOKEN_GROUPS: GroupCount, then SID_AND_ATTRIBUTES.
     Groups,
+    /// TOKEN_SECURITY_ATTRIBUTES_INFORMATION: Version, Reserved,
+    /// AttributeCount, a pointer to that many of {Name (a UNICODE_STRING),
+    /// ValueType, Reserved, Flags, ValueCount, a pointer to the values}.
+    Attributes,
 }
 
 fn convert_token(shape: Shape, d: &[u8], b64: u64, o: &mut [u8], b32: u64) -> usize {
@@ -958,18 +965,37 @@ fn convert_token(shape: Shape, d: &[u8], b64: u64, o: &mut [u8], b32: u64) -> us
                 }
             })
         }
+        Shape::Attributes => {
+            let n = u32_at(d, 4) as usize;
+            let (hdr64, hdr32) = (16 + 40 * n, 12 + 24 * n);
+            let moved = |p: u64| rebase(p, b64, hdr64, b32, hdr32);
+            shift(d, o, hdr64, hdr32, |h| {
+                h[..8].copy_from_slice(&d[..8]);
+                set32(h, 8, if n == 0 { 0 } else { (b32 + 12) as u32 });
+                for (e, h) in d[16..].chunks(40).zip(h[12..].chunks_mut(24)) {
+                    h[..4].copy_from_slice(&e[..4]);
+                    set32(h, 4, moved(u64_at(e, 8)));
+                    h[8..20].copy_from_slice(&e[16..28]);
+                    set32(h, 20, moved(u64_at(e, 32)));
+                }
+            })
+        }
     }
 }
 
 fn query_token(a: &Args) -> Res<NtStatus> {
     let (token, class, buffer, length, ret) = (a.h(0), a.u(1), a.p(2), a.u(3), a.p(4));
     let shape = match class {
-        4 | 5 | 6 | 31 => Shape::Pointer,
+        4 | 5 | 6 | 31 | 41 => Shape::Pointer,
         1 | 25 => Shape::SidAndAttributes,
         2 | 11 | 28 | 30 => Shape::Groups,
+        39 => Shape::Attributes,
+        // TokenIsRestricted: Windows' WOW64 has no answer to it.
+        40 => return Ok(STATUS_INVALID_INFO_CLASS),
         // Laid out alike: privileges, source, type, levels, statistics,
         // ULONGs.
-        3 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 20 | 21 | 23 | 24 | 26 | 27 | 29 | 32 => {
+        3 | 7 | 8 | 9 | 10 | 12 | 15 | 18 | 20 | 21 | 23 | 24 | 26 | 27 | 29 | 32 | 42 | 46
+        | 47 | 48 => {
             return pass(NT_QUERY_INFORMATION_TOKEN, a, &[K::H, K::U, K::U, K::U, K::U]);
         }
         // TOKEN_LINKED_TOKEN: a HANDLE (x64 8 bytes, x86 4).
@@ -1030,6 +1056,58 @@ fn set_token(a: &Args) -> Res<NtStatus> {
     }
 }
 
+/// `n` of the caller's SID_AND_ATTRIBUTES at `at`, as the 64-bit ones at `out`.
+fn sids_in(at: u64, n: usize, out: &mut [u8]) -> Res<()> {
+    for (g, o) in out.chunks_exact_mut(16).enumerate().take(n) {
+        let sid = u64::from(mem::get32(at + 8 * g as u64)?);
+        o[..8].copy_from_slice(&sid.to_le_bytes());
+        set32(o, 8, mem::get32(at + 4 + 8 * g as u64)?);
+    }
+    Ok(())
+}
+
+/// NtCreateLowBoxToken(*NewToken, Token, Access, ObjectAttributes,
+/// PackageSid, CapabilityCount, Capabilities, HandleCount, Handles): the
+/// capabilities and handles are converted (a missing array is the kernel's
+/// to refuse). NewToken is written whatever the result, as on Windows.
+fn create_low_box_token(a: &Args) -> Res<NtStatus> {
+    let (count, capabilities) = (a.u(5) as usize, a.p(6));
+    let (handle_count, handles) = (a.u(7) as usize, a.p(8));
+    let mut sids = None;
+    if count != 0 && capabilities != 0 {
+        if count > 0x1_0000 {
+            return Ok(crate::STATUS_INVALID_PARAMETER);
+        }
+        let mut s = Scratch::new(16 * count)?;
+        sids_in(capabilities, count, s.bytes())?;
+        sids = Some(s);
+    }
+    // More than it takes are as many too many.
+    let mut wide = [0u64; 11];
+    if handles != 0 {
+        for (i, h) in wide.iter_mut().enumerate().take(handle_count) {
+            *h = mem::get32(handles + 4 * i as u64)? as i32 as i64 as u64;
+        }
+    }
+    let mut slot = Slot::default();
+    let attributes = generic::oa_in(a.p(3), &mut slot)?;
+    let mut new = 0u64;
+    let args = [
+        &raw mut new as u64,
+        a.h(1),
+        a.p(2),
+        attributes,
+        a.p(4),
+        count as u64,
+        sids.as_ref().map_or(0, Scratch::addr),
+        handle_count.min(wide.len()) as u64,
+        if handles == 0 { 0 } else { wide.as_ptr() as u64 },
+    ];
+    let status = syscall(NT_CREATE_LOW_BOX_TOKEN, &args);
+    mem::put32(a.p(0), new as u32)?;
+    Ok(status)
+}
+
 /// NtFilterToken(Token, Flags, SidsToDisable, PrivilegesToDelete,
 /// RestrictedSids, *NewToken): the TOKEN_PRIVILEGES pass; the
 /// TOKEN_GROUPS are converted.
@@ -1047,12 +1125,7 @@ fn filter_token(a: &Args) -> Res<NtStatus> {
         let mut s = Scratch::new(8 + 16 * n)?;
         let b = s.bytes();
         set32(b, 0, n as u32);
-        for g in 0..n {
-            let sid = u64::from(mem::get32(at + 4 + 8 * g as u64)?);
-            let attributes = mem::get32(at + 8 + 8 * g as u64)?;
-            b[8 + 16 * g..16 + 16 * g].copy_from_slice(&sid.to_le_bytes());
-            set32(b, 16 + 16 * g, attributes);
-        }
+        sids_in(at + 4, n, &mut b[8..])?;
         groups[i] = s.addr();
         scratch[i] = Some(s);
     }

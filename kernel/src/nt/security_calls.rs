@@ -522,15 +522,28 @@ pub(super) fn token_default(data: &TokenData) -> Result<Descriptor, NtStatus> {
 /// Stores on token object `token`, made by the caller (NtDuplicateToken,
 /// NtFilterToken), the descriptor DuplicateTokenEx documents for one made
 /// without attributes: the creator's effective token's default DACL and
-/// owner, with a label of the new token's own level.
-pub(super) fn assign_token(call: &Call<'_>, token: &ObjectRef) -> Result<(), NtStatus> {
-    let ObjectBody::Token(t) = &token.body else { return Ok(()) };
-    let level = t.data.lock().integrity_level();
-    let d = with_token(call, |creator| {
+/// owner, with a label of the creator's level, whatever the new token's is.
+/// An app container's new token (NtCreateLowBoxToken) is also for its
+/// `package`.
+pub(super) fn assign_token(
+    call: &Call<'_>,
+    token: &ObjectRef,
+    package: Option<Sid>,
+) -> Result<(), NtStatus> {
+    let mut d = with_token(call, |creator| {
+        let level = creator.integrity_level();
         security::creator_default(creator, &TOKEN_MAPPING, level, security::LABEL_NO_WRITE_UP)
     })?;
+    if let (Some(package), Some(dacl)) = (package, &mut d.dacl) {
+        *dacl = super::super::token::acl_with(dacl, TOKEN_MAPPING.all, package)?;
+    }
     *token.security.lock() = Some(d.to_bytes(u32::MAX)?);
     Ok(())
+}
+
+/// The integrity level the caller acts at.
+pub(super) fn effective_level(call: &Call<'_>) -> u32 {
+    with_token(call, TokenData::integrity_level)
 }
 
 /// Before token `token`'s default DACL changes (TokenDefaultDacl): a
@@ -1007,10 +1020,12 @@ impl core::fmt::Display for Plain<'_> {
 }
 
 /// Who a token is, for a refusal's record: its user, its integrity
-/// level, and whether it is an administrator's filtered or elevated
-/// half or an impersonation.
+/// level, its app container's package (and whether that is a less
+/// privileged one), and whether it is an administrator's filtered or
+/// elevated half or an impersonation.
 struct Who {
     user: Sid,
+    package: Option<(Sid, bool)>,
     level: u32,
     elevation_type: u32,
     impersonating: bool,
@@ -1036,6 +1051,10 @@ impl core::fmt::Display for Who {
         if self.impersonating {
             f.write_str(", impersonating")?;
         }
+        if let Some((package, less)) = &self.package {
+            let kind = if *less { "less privileged app container" } else { "app container" };
+            write!(f, ", in {kind} {package}")?;
+        }
         Ok(())
     }
 }
@@ -1060,6 +1079,7 @@ fn denied_open(
 ) {
     let who = with_token(call, |t| Who {
         user: t.user.sid,
+        package: t.container.as_ref().map(|c| (*c.package.sid(), c.less_privileged)),
         level: t.integrity_level(),
         elevation_type: t.elevation_type,
         impersonating: t.level().is_some(),
@@ -1080,11 +1100,12 @@ fn denied_open(
         crate::events::Category::File,
         "access denied",
         format_args!(
-            r#""by":{},"type":"{kind}","what":"{what}","name":{},"desired":{access},"user":"{}","integrity":{},"elevation_type":{},"status":{}"#,
+            r#""by":{},"type":"{kind}","what":"{what}","name":{},"desired":{access},"user":"{}","integrity":{},"package":"{}","elevation_type":{},"status":{}"#,
             call.process.id,
             crate::events::Utf16(name),
             who.user,
             who.level,
+            super::super::container::Name(who.package.as_ref().map(|(p, _)| p)),
             who.elevation_type,
             status.0
         ),

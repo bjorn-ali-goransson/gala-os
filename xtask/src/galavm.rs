@@ -414,7 +414,7 @@ fn earlier_boots(name: &str, machine: &Machine) -> Result {
 pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
     let Some(filter) = filter else {
         return Err(
-            "usage: cargo xtask galavm-test [--release] <scenario>[,<scenario>...] | --list".into()
+            "usage: cargo xtask galavm-test [--release] <scenario>[,<scenario>...] | --list".into(),
         );
     };
     // Which it can run on standard output, one a line; why not the others.
