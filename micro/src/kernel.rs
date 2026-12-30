@@ -64,6 +64,9 @@ pub trait Platform {
     fn write(&mut self, bytes: &[u8]);
     /// Nothing to run until then (None: ever). It may return early.
     fn idle(&mut self, until: Option<u64>);
+    /// The program holds `used` of its `total` pages of RAM. Said often,
+    /// changed or not: it must be cheap.
+    fn memory(&mut self, _program: &str, _used: usize, _total: usize) {}
 }
 
 /// How a program ended.
@@ -419,6 +422,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 return LIMIT;
             }
             let next_time = self.expire();
+            self.platform.memory(self.name, self.space.used(), self.space.frames());
             let ready = (1..=MAX_THREADS).map(|n| (last + n) % MAX_THREADS).find(|&i| {
                 self.threads[i].as_ref().is_some_and(|t| t.suspended == 0 && t.wait.is_none())
             });
