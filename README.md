@@ -746,6 +746,7 @@ flowchart LR
 | `user/go_*`, `user/nginx`, `user/busybox`, `user/tcc`, `user/lua`, `user/sqlite`, `user/java`, `user/postgres`, `user/sshd`, ... | real programs: build scripts, test scripts, configuration, data |
 | `user/bin/` | the checked-in binaries (and `run-all.ps1` for Windows) |
 | `um/` | gala-um, the NT layer as a Linux process |
+| `galavm/` | galavm, gala's own virtual machine program (KVM on Linux, Windows Hypervisor Platform on Windows) |
 | `xtask/` | the build and test driver (`cargo xtask ...`) and the scenarios |
 | `docker/` | the Docker image for running the tests anywhere |
 | `fonts/`, `vendor/` | the fonts the screen uses; vendored, patched crates (`smoltcp`, `getrandom`) |
