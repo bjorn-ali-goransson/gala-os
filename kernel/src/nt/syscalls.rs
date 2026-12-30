@@ -6981,7 +6981,7 @@ fn pipe_attribute(
         return NtStatus::ACCESS_VIOLATION;
     }
     let Some(name) = name.strip_suffix(b"\0") else { return NtStatus::INVALID_PARAMETER };
-    let value = match (connection, &*name) {
+    let value = match (connection, name) {
         (false, b"ServerProcessId") => Some(end.server_process()),
         (true, b"ClientProcessId") => end.client_process(),
         // One session's programs reach each other's pipes.

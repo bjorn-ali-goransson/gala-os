@@ -713,7 +713,7 @@ fn is_cabinet(case: &str, want: Option<Info>, error: (i32, i32, i32)) {
         Info { size: -1, folders: 7, files: 7, set: 7, index: 7, reserve: 7, previous: 7, next: 7 };
     let mut erf = Erf { oper: 77, kind: 77, error: 77 };
     let fdi = create(&mut erf);
-    let h = open(b"C:\\cab\\a.cab\0".as_ptr(), OPEN_FLAGS, OPEN_MODE);
+    let h = open(c"C:\\cab\\a.cab".as_ptr().cast(), OPEN_FLAGS, OPEN_MODE);
     let mut info = UNTOUCHED;
     // SAFETY: our context, handle and buffer.
     let ok = unsafe { FDIIsCabinet(fdi, h, &mut info) };
