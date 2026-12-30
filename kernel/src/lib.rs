@@ -31,6 +31,7 @@ pub mod events;
 pub mod failpoint;
 pub mod flight;
 pub mod fs;
+pub mod gpu;
 pub mod handover;
 /// gala-um's platform: the NT layer inside a Linux process (a Linux x86_64
 /// host's: its signal contexts are x86-64's).
@@ -38,6 +39,8 @@ pub mod handover;
 #[allow(unsafe_code)]
 pub mod hosted;
 pub mod hwreport;
+/// DMA remapping: AMD-Vi IOMMUs and the domains drivers put devices in.
+pub mod iommu;
 /// The browser's platform: the NT layer and its desktop in a web page
 /// (wasm32-unknown-unknown; docs/GALA_WEB.md).
 #[cfg(feature = "web")]
@@ -62,6 +65,8 @@ pub mod lx;
 pub mod mm;
 pub mod net;
 pub mod nt;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod pcitest;
 pub mod personality;
 #[cfg(metal)]
 pub mod platform;
@@ -234,6 +239,25 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // PCI configuration space (aarch64: the MCFG's ECAM mapped), before
     // the drivers enumerate.
     arch::pci_config::init(&info);
+    // What the bus offers, before a driver takes any of it, and the PCI
+    // boot checks (`pcitest=`: ROADMAP AMD's prerequisites on QEMU's test
+    // devices).
+    arch::pci::log_inventory();
+    // The AMD-Vi IOMMUs the IVRS lists, enabled with every device in
+    // passthrough before a driver takes one (`iommu=off`: found, not
+    // enabled; `iommu=pt`: no device given a domain; `iommu=nointremap`:
+    // translated devices' interrupts not remapped).
+    #[cfg(target_arch = "x86_64")]
+    iommu::init(
+        info.ivrs,
+        iommu::Mode::parse(cmdline.value("iommu")),
+        iommu::intremap_wanted(cmdline.value("iommu")),
+    );
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if let Some(spec) = cmdline.value("pcitest") {
+        pcitest::run(spec);
+    }
+    phase(&cmdline, "pci");
     // The event stream by DMA when the machine has a virtio console (x86:
     // its port costs an exit a byte; aarch64 writes a file by semihosting).
     #[cfg(target_arch = "x86_64")]
@@ -246,6 +270,9 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
         display::RESET_AT.store(n, Ordering::Relaxed);
     }
     display::init(display::Choice::parse(cmdline.value("display")), cmdline.flag("gputrace"));
+    // A GPU for amdgpu's interface (ROADMAP AMD): `amdgpu=sim` is the
+    // simulated gfx1201; nothing without it.
+    gpu::init(cmdline.value("amdgpu"));
     // The network driver's recovery test: reset after the n-th frame sent.
     if let Some(n) = cmdline.value("netreset").and_then(|v| v.parse().ok()) {
         net::virtio_net::RESET_AT.store(n, Ordering::Relaxed);

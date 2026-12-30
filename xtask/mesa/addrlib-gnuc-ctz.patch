@@ -1,0 +1,22 @@
+addrlib-gnuc-ctz: BitMaskScanForward takes the GCC builtin wherever the
+compiler is GCC or Clang. On Windows addrlib calls _tzcnt_u32, an
+intrinsic mingw-w64's GCC compiles only with -mbmi (an always_inline
+"target specific option mismatch" otherwise); __builtin_ctz is the same
+answer for the non-zero masks it is given, on any x86-64. Windows builds
+only.
+
+diff --git a/src/amd/addrlib/src/core/addrcommon.h b/src/amd/addrlib/src/core/addrcommon.h
+index f07de1a..1e6ea1d 100644
+--- a/src/amd/addrlib/src/core/addrcommon.h
++++ b/src/amd/addrlib/src/core/addrcommon.h
+@@ -360,7 +360,9 @@ static inline UINT_32 BitMaskScanForward(
+ {
+     ADDR_ASSERT(mask > 0);
+     unsigned long out = 0;
+-#if (defined(_WIN64) && defined(_M_X64)) || (defined(_WIN32) && defined(_M_IX64))
++#if defined(__GNUC__)
++    out = __builtin_ctz(mask);
++#elif (defined(_WIN64) && defined(_M_X64)) || (defined(_WIN32) && defined(_M_IX64))
+     out = ::_tzcnt_u32(mask);
+ #elif (defined(_WIN32) || defined(_WIN64))
+     ::_BitScanForward(&out, mask);

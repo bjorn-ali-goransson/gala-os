@@ -346,8 +346,11 @@ impl Flyout {
 
     /// The agent's list changed: the selection follows its network (or
     /// stays where it was when that network is gone); a network that no
-    /// longer needs a password gives the focus back to the list.
-    pub fn follow(&mut self, state: &State) {
+    /// longer needs a password gives the focus back to the list. True when
+    /// an attempt with a typed password failed and the focus went back to
+    /// the password box (from then on typing goes into it again).
+    pub fn follow(&mut self, state: &State) -> bool {
+        let mut refocused = false;
         let at = state.nets().iter().position(|n| n.ssid == self.selected_ssid);
         match at {
             Some(i) => self.selected = i,
@@ -370,11 +373,13 @@ impl Flyout {
                 } else if n.needs_password() {
                     self.sent = None;
                     self.focus = Focus::Password;
+                    refocused = true;
                 }
             }
         }
         self.local = None;
         self.dirty = true;
+        refocused
     }
 
     pub fn net<'a>(&self, state: &'a State) -> Option<&'a Net> {

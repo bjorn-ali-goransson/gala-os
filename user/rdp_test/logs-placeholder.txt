@@ -1,0 +1,1 @@
+rdp_test writes its report here (rdp_server scenario's logtee=).

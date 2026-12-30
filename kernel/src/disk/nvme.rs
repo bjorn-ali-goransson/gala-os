@@ -755,6 +755,8 @@ mod kernel {
     /// Sets NVMe controller `f` (one of `find`'s) up; one that is not
     /// usable says why in the log.
     pub fn probe(f: &Function) -> Option<Nvme<KernelPlatform>> {
+        // In a domain of its own before it can reach memory.
+        let iommu = KernelPlatform::attach(f);
         f.enable_memory_and_dma();
         let regs = match Mmio::bar(f, 0, REGS_LEN) {
             Ok(regs) => regs,
@@ -763,7 +765,7 @@ mod kernel {
                 return None;
             }
         };
-        match Nvme::start(KernelPlatform::new(regs)) {
+        match Nvme::start(KernelPlatform::new(regs, iommu)) {
             Ok(dev) => Some(dev),
             Err(e) => {
                 warn!("disk: NVMe at {}: not usable: {e}", f.address);

@@ -57,7 +57,9 @@ mod fromwindows;
 mod galavm;
 mod gentrace;
 mod lint;
+mod llama;
 mod lx_expect;
+mod mesa;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
@@ -84,8 +86,11 @@ mod sound;
 mod triage;
 mod trust;
 
-use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot};
-use pins::prebuilt::{OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt};
+use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot, MESA_BUILD_DEBS};
+use pins::prebuilt::{
+    AMDGPU_FIRMWARE, AMDGPU_FIRMWARE_COMMIT, AMDGPU_FIRMWARE_TAG, AMDGPU_FIRMWARE_URL,
+    OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
+};
 
 /// Pinned Limine release (prebuilt binary branch tag) and its expected commit.
 const LIMINE_TAG: &str = "v11.4.1-binary";
@@ -131,6 +136,19 @@ fn fetch_debs() -> Result {
                 fetch_deb(&deb, arm64)?;
             }
         }
+    }
+    // What `cargo xtask mesa` builds Linux's RADV against (amd64 only).
+    for deb in MESA_BUILD_DEBS {
+        let name = deb.pool.rsplit('/').next().unwrap_or(deb.pool).to_string();
+        if !wanted.insert(name.clone()) {
+            continue;
+        }
+        if cache.join(&name).exists() {
+            have += 1;
+        } else {
+            fetched += 1;
+        }
+        fetch_deb(deb, false)?;
     }
     for p in PREBUILT {
         let Some(deb) = ubuntu_deb(p) else { continue };
@@ -1112,6 +1130,30 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("session_test", "user32.dll", "Windows/System32"),
     ("session_test", "gdi32.dll", "Windows/System32"),
     ("session_test", "user/access_test/access_test.regseed", "registry"),
+    // gala's RDP server (rdpsrv.exe, ROADMAP RS step B3b): Winsock,
+    // Schannel with its CNG key, secur32's NTLM, the user's session and
+    // environment (MODULE_SETS: set `rdp` for both scenarios; rdp_server
+    // adds rdp_test as the sessions' program, rdp_desktop the shell's
+    // explorer).
+    ("rdp", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("rdp", "ntdll.dll", "Windows/System32"),
+    ("rdp", "kernel32.dll", "Windows/System32"),
+    ("rdp", "advapi32.dll", "Windows/System32"),
+    ("rdp", "bcryptprimitives.dll", "Windows/System32"),
+    ("rdp", "bcrypt.dll", "Windows/System32"),
+    ("rdp", "ncrypt.dll", "Windows/System32"),
+    ("rdp", "crypt32.dll", "Windows/System32"),
+    ("rdp", "secur32.dll", "Windows/System32"),
+    ("rdp", "schannel.dll", "Windows/System32"),
+    ("rdp", "ws2_32.dll", "Windows/System32"),
+    ("rdp", "mswsock.dll", "Windows/System32"),
+    ("rdp", "userenv.dll", "Windows/System32"),
+    ("rdp", "user32.dll", "Windows/System32"),
+    ("rdp", "gdi32.dll", "Windows/System32"),
+    ("rdp", "user/access_test/access_test.regseed", "registry"),
+    ("rdp", "user/rdpsrv/rdp.regseed", "registry"),
+    ("rdp_server", "user/rdp_test/rdp_test.regseed", "registry"),
+    ("rdp_server", "user/rdp_test/logs-placeholder.txt", "Users/Public/rdp_test"),
     ("presenter_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("presenter_test", "ntdll.dll", "Windows/System32"),
     ("presenter_test", "kernel32.dll", "Windows/System32"),
@@ -1345,6 +1387,112 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("vk_test", "user/vk_layer_gala/vk_layer_gala.json", "Windows/System32"),
     ("vk_test", "user/vk_layer_gala/vk_layer_gala.regseed", "registry"),
     ("vk_test", "user/bin/vk_test.exe", "gala"),
+    // radv_win (ROADMAP AMD): user/lx/radv_test built for Windows,
+    // on RADV built for Windows with gala's winsys (`cargo xtask mesa
+    // windows`, target/prebuilt/radv-win) through the Khronos loader,
+    // registered as a driver installs it (user/mesa/radv.regseed).
+    ("radv_win", "ntdll.dll", "Windows/System32"),
+    ("radv_win", "kernel32.dll", "Windows/System32"),
+    ("radv_win", "msvcrt.dll", "Windows/System32"),
+    ("radv_win", "user32.dll", "Windows/System32"),
+    ("radv_win", "gdi32.dll", "Windows/System32"),
+    ("radv_win", "advapi32.dll", "Windows/System32"),
+    ("radv_win", "bcryptprimitives.dll", "Windows/System32"),
+    ("radv_win", "cfgmgr32.dll", "Windows/System32"),
+    ("radv_win", "dxgi.dll", "Windows/System32"),
+    ("radv_win", "shell32.dll", "Windows/System32"),
+    ("radv_win", "shlwapi.dll", "Windows/System32"),
+    ("radv_win", "ole32.dll", "Windows/System32"),
+    (
+        "radv_win",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("radv_win", "target/prebuilt/radv-win/bin/vulkan_radeon.dll", "Windows/System32"),
+    ("radv_win", "target/prebuilt/radv-win/bin/radeon_icd.x86_64.json", "Windows/System32"),
+    ("radv_win", "target/prebuilt/radv-win/bin/amdgpu.ids", "Windows/System32"),
+    ("radv_win", "user/mesa/radv.regseed", "registry"),
+    ("radv_win", "user/bin/radv_win_test.exe", "gala"),
+    // radv_wsi (ROADMAP AMD): the same RADV presenting to a window
+    // through the Win32 WSI's GDI path (user/radv_wsi_test); radv_wsi_lvp
+    // the same program on lavapipe, which executes what it is given.
+    ("radv_wsi", "ntdll.dll", "Windows/System32"),
+    ("radv_wsi", "kernel32.dll", "Windows/System32"),
+    ("radv_wsi", "msvcrt.dll", "Windows/System32"),
+    ("radv_wsi", "user32.dll", "Windows/System32"),
+    ("radv_wsi", "gdi32.dll", "Windows/System32"),
+    ("radv_wsi", "advapi32.dll", "Windows/System32"),
+    ("radv_wsi", "bcryptprimitives.dll", "Windows/System32"),
+    ("radv_wsi", "cfgmgr32.dll", "Windows/System32"),
+    ("radv_wsi", "dxgi.dll", "Windows/System32"),
+    ("radv_wsi", "shell32.dll", "Windows/System32"),
+    ("radv_wsi", "shlwapi.dll", "Windows/System32"),
+    ("radv_wsi", "ole32.dll", "Windows/System32"),
+    (
+        "radv_wsi",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("radv_wsi", "target/prebuilt/radv-win/bin/vulkan_radeon.dll", "Windows/System32"),
+    ("radv_wsi", "target/prebuilt/radv-win/bin/radeon_icd.x86_64.json", "Windows/System32"),
+    ("radv_wsi", "target/prebuilt/radv-win/bin/amdgpu.ids", "Windows/System32"),
+    ("radv_wsi", "user/mesa/radv.regseed", "registry"),
+    ("radv_wsi", "user/bin/radv_wsi_test.exe", "gala"),
+    ("radv_wsi_lvp", "ntdll.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "kernel32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "msvcrt.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "user32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "gdi32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "advapi32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "bcryptprimitives.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "cfgmgr32.dll", "Windows/System32"),
+    // The loader verifies registered drivers through a DXGI factory.
+    ("radv_wsi_lvp", "dxgi.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "shell32.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "shlwapi.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "ole32.dll", "Windows/System32"),
+    (
+        "radv_wsi_lvp",
+        "target/prebuilt/vulkan-runtime/VulkanRT-X64-1.4.341.0-Components/x64/vulkan-1.dll",
+        "Windows/System32",
+    ),
+    ("radv_wsi_lvp", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("radv_wsi_lvp", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("radv_wsi_lvp", "user/mesa/lavapipe.regseed", "registry"),
+    ("radv_wsi_lvp", "user/bin/radv_wsi_test.exe", "gala"),
+    // llama_win_vulkan (ROADMAP AMD): user/lx/llama_test built for
+    // Windows (user/llama_win_test) on llama.cpp built for Windows
+    // (`cargo xtask llama`, target/prebuilt/llama-win: its DLLs and
+    // mingw-w64's C++ runtime beside the program, as a Windows
+    // application ships them), lavapipe through the Khronos loader as
+    // radv_wsi_lvp has it, the model and gala's cmd, which sets the
+    // environment the Linux scenario's lxenv gives.
+    ("llama_win_vulkan", "ntdll.dll", "Windows/System32"),
+    ("llama_win_vulkan", "kernel32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "msvcrt.dll", "Windows/System32"),
+    ("llama_win_vulkan", "user32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "gdi32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "advapi32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "bcryptprimitives.dll", "Windows/System32"),
+    ("llama_win_vulkan", "cfgmgr32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "dxgi.dll", "Windows/System32"),
+    ("llama_win_vulkan", "shell32.dll", "Windows/System32"),
+    ("llama_win_vulkan", "shlwapi.dll", "Windows/System32"),
+    ("llama_win_vulkan", "ole32.dll", "Windows/System32"),
+    ("llama_win_vulkan", llama::VULKAN_LOADER, "Windows/System32"),
+    ("llama_win_vulkan", "target/prebuilt/mesa/x64/vulkan_lvp.dll", "Windows/System32"),
+    ("llama_win_vulkan", "target/prebuilt/mesa/x64/lvp_icd.x86_64.json", "Windows/System32"),
+    ("llama_win_vulkan", "user/mesa/lavapipe.regseed", "registry"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/libllama.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml-base.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml-cpu-x64.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/ggml-vulkan.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/libstdc++-6.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/llama-win/bin/libgcc_s_seh-1.dll", "gala"),
+    ("llama_win_vulkan", "target/prebuilt/stories260k/stories260K.gguf", "gala"),
+    ("llama_win_vulkan", "user/bin/cmd.exe", "gala"),
+    ("llama_win_vulkan", "user/bin/llama_win_test.exe", "gala"),
     // vk_share_test (GPU G2): the same stack as vk_test, plus gala's
     // Vulkan layer, which gives the software driver the win32 external
     // memory DXVK needs for a shared texture, and the kernel's
@@ -1846,6 +1994,26 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("lx_gtk_pie", "user/lx/bin/gtk_test-pie", "lx"),
     ("gtk3", "target/prebuilt/gtk3/usr/", "usr"),
     ("gtk3", "target/prebuilt/gtk3/etc/", "etc"),
+    // Mesa's RADV with no GPU (ROADMAP GPU, stage A0 of the AMD compute
+    // driver): user/lx/radv_test and LINUX_ROOTS "radv" (RADV, Mesa's
+    // amdgpu drm-shim, the Khronos loader and their libraries) as a tree.
+    ("lx_radv", "user/lx/bin/radv_test", "lx"),
+    ("radv", "target/prebuilt/radv/usr/", "usr"),
+    // RADV built from Mesa's pinned source (`cargo xtask mesa linux`,
+    // xtask/src/mesa.rs): the driver and its manifest as a locally built
+    // Mesa installs them, under /usr/local beside Ubuntu's.
+    ("radv_src", "target/prebuilt/radv-src/usr/local/", "usr/local"),
+    // llama.cpp's Vulkan backend on Mesa's lavapipe (ROADMAP AMD, the
+    // user-space proof): user/lx/llama_test, the model it generates with
+    // (PREBUILT "stories260k") and LINUX_ROOTS "llama" (llama.cpp, ggml,
+    // lavapipe), shipped on top of "radv".
+    ("lx_llama", "user/lx/bin/llama_test", "lx"),
+    ("lx_llama", "target/prebuilt/stories260k/stories260K.gguf", "lx"),
+    ("llama", "target/prebuilt/llama/usr/", "usr"),
+    // The kernel's own amdgpu interface (ROADMAP AMD): user/lx/drm_test
+    // on the render node of `amdgpu=sim`.
+    ("lx_drm", "user/lx/bin/drm_test", "lx"),
+    ("lx_drm_pie", "user/lx/bin/drm_test-pie", "lx"),
     // X11 through Xwayland (LD step 5): Xwayland, xkbcomp, xterm and
     // their libraries (LINUX_ROOTS "x11", shipped with "gtk3"), dash as
     // /bin/sh (Xwayland runs xkbcomp through it, xterm the user's shell).
@@ -1951,6 +2119,22 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("linux_menu", "user32.dll", "Windows/System32"),
     ("linux_menu", "gdi32.dll", "Windows/System32"),
     ("linux_menu", "msvcrt.dll", "Windows/System32"),
+    // The updater's scenarios (UPDATE_SCENARIOS): gala.exe fetches the
+    // feeds over winhttp (which it loads), the trusted root shipped.
+    ("update", "ntdll.dll", "Windows/System32"),
+    ("update", "kernel32.dll", "Windows/System32"),
+    ("update", "advapi32.dll", "Windows/System32"),
+    ("update", "bcryptprimitives.dll", "Windows/System32"),
+    ("update", "msvcrt.dll", "Windows/System32"),
+    ("update", "winhttp.dll", "Windows/System32"),
+    ("update", "ws2_32.dll", "Windows/System32"),
+    ("update", "mswsock.dll", "Windows/System32"),
+    ("update", "secur32.dll", "Windows/System32"),
+    ("update", "schannel.dll", "Windows/System32"),
+    ("update", "crypt32.dll", "Windows/System32"),
+    ("update", "bcrypt.dll", "Windows/System32"),
+    ("update", "ncrypt.dll", "Windows/System32"),
+    ("update", UPDATE_ROOT, "Windows/System32/gala"),
     ("linux_menu", "winhttp.dll", "Windows/System32"),
     ("linux_menu", "ws2_32.dll", "Windows/System32"),
     ("linux_menu", "mswsock.dll", "Windows/System32"),
@@ -2310,6 +2494,19 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("mcp_test", "kernel32.dll", "Windows/System32"),
     ("gaps_test", "ntdll.dll", "Windows/System32"),
     ("gaps_test", "kernel32.dll", "Windows/System32"),
+    // gpu_test: \Device\Gpu0 (ROADMAP AMD); kernel32 for its child and
+    // `gala gpu`, advapi32 for the Low-integrity token it is refused with.
+    ("gpu_test", "ntdll.dll", "Windows/System32"),
+    ("gpu_test", "kernel32.dll", "Windows/System32"),
+    ("gpu_test", "advapi32.dll", "Windows/System32"),
+    ("gpu_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("gpu_statedump", "ntdll.dll", "Windows/System32"),
+    ("gpu_statedump", "kernel32.dll", "Windows/System32"),
+    ("gpu_statedump", "advapi32.dll", "Windows/System32"),
+    ("gpu_statedump", "bcryptprimitives.dll", "Windows/System32"),
+    // gala_gpu runs `gala gpu` on the sim GPU (ROADMAP AMD).
+    ("gala_gpu", "ntdll.dll", "Windows/System32"),
+    ("gala_gpu", "kernel32.dll", "Windows/System32"),
     ("gala_cli_test", "advapi32.dll", "Windows/System32"),
     ("gala_cli_test", "bcryptprimitives.dll", "Windows/System32"),
     // pk_install_test: `gala install` writes the registry (advapi32) and
@@ -4319,6 +4516,8 @@ const USER_PROGRAMS: &[&str] = &[
     "fwenv_test",
     "session_test",
     "presenter_test",
+    "rdpsrv",
+    "rdp_test",
     "winsta_test",
     "clipboard_test",
     "lsa_test",
@@ -4327,11 +4526,13 @@ const USER_PROGRAMS: &[&str] = &[
     "cmd_test",
     "gala",
     "gala_cli_test",
+    "update_test",
     "mcp_test",
     "gaps_test",
     "start_menu_test",
     "kiosk_test",
     "sound_test",
+    "gpu_test",
     "audio_test",
     "linux_menu_test",
     "pk_install_test",
@@ -4615,6 +4816,15 @@ const OFFICE_INSTALL_TIMEOUT: Duration = Duration::from_secs(3600);
 /// measured time once an app draws.
 const OFFICE_APP_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// `lx_llama_vulkan`: lavapipe compiles every ggml pipeline the first
+/// decode needs with LLVM on one thread before the first token (15 s on
+/// this 4-CPU workstation natively; 504 s of the 535 s the run took in
+/// the kernel under TCG, measured; under KVM, as CI runs x86-64 guests,
+/// it takes about the native time). `llama_win_vulkan`, its Windows
+/// twin on lavapipe for Windows: 412 s of a 420 s run under TCG
+/// (measured).
+const LLAMA_VULKAN_TIMEOUT: Duration = Duration::from_secs(900);
+
 /// Scenarios run under an artificial host load (clockcheck::HostLoad:
 /// a busy thread on every host CPU) whose guest clock must agree with the
 /// host's (`xtask: clock:` line, clockcheck.rs).
@@ -4638,6 +4848,8 @@ fn scenario_timeout(name: &str) -> Duration {
         OFFICE_APP_TIMEOUT
     } else if name == "linux_menu" {
         LINUX_MENU_TIMEOUT
+    } else if name == "lx_llama_vulkan" || name == "llama_win_vulkan" {
+        LLAMA_VULKAN_TIMEOUT
     } else if name == "elasticsearch"
         || name == "java_stress"
         || name.starts_with("sqllocaldb")
@@ -4764,7 +4976,9 @@ commands:
   bench        run user/bench on gala; write target/report/bench.json and
                compare with Windows: bench [<bench-windows.txt from run-all.ps1>]
   lx-expect    run the Linux test programs (user/lx) on this Linux host and compare
-               with their expected.txt: lx-expect [--record] [--no-build] [--runs N]
+               with their expected.txt: lx-expect [--record] [--no-build] [--runs N] [<test>...]
+  mesa         build Mesa's RADV from its pinned source release into
+               ~/.cache/gala-mesa (ROADMAP AMD): mesa [linux|windows] (default both)
   alloc-audit  find infallible allocations in the kernel's machine code (calls that
                abort on out-of-memory: Vec::clone, collect, ...; clippy cannot see
                them): alloc-audit [kernel ELF] [--all: also growth after try_reserve]
@@ -4947,6 +5161,8 @@ fn main() -> ExitCode {
         }
         Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
         Some("qemu") => build_qemu(),
+        Some("mesa") => mesa::cli(&args[1..]),
+        Some("llama") => llama::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),
         Some("alloc-audit") => alloc_audit(
@@ -5246,7 +5462,13 @@ fn run_cmd(cmd: &mut Command) -> Result {
 
 fn unit_tests() -> Result {
     eprintln!("xtask: running kernel and xtask unit tests on the host");
-    run_cmd(cargo().args(["test", "--package", "kernel", "--lib"]))?;
+    // gpu::amd::firmware's tests read the pinned gfx1201 firmware.
+    let firmware = fetch_amdgpu_firmware()?;
+    run_cmd(
+        cargo()
+            .args(["test", "--package", "kernel", "--lib"])
+            .env("GALA_AMDGPU_FIRMWARE", &firmware),
+    )?;
     // The handover formats as the `handover_next` build has them (R9 (d)).
     run_cmd(
         cargo()
@@ -5300,6 +5522,15 @@ fn unit_tests() -> Result {
     run_cmd(cargo().args(["test", "--package", "gala_audio"]))?;
     // Schannel's TLS engine (both sides in memory; ROADMAP TLS).
     run_cmd(cargo().args(["test", "--package", "schannel_tls"]))?;
+    // The RDP server's PDUs, then IronRDP's client against its connection
+    // state machine over a loopback socket (xtask/rdp_client, a workspace
+    // of its own; ROADMAP RS step B3b).
+    run_cmd(cargo().args(["test", "--package", "rdpsrv"]))?;
+    run_cmd(
+        cargo()
+            .args(["test", "--manifest-path", "xtask/rdp_client/Cargo.toml", "--target-dir"])
+            .arg(target_dir()),
+    )?;
     // The update feed's TUF metadata and the client's refusals (R8).
     run_cmd(cargo().args(["test", "--package", "tuf"]))?;
     // The WPA2 supplicant's core against 802.11's and the RFCs' test
@@ -5787,6 +6018,11 @@ fn make_iso_unchecked(
         // The WSL scenarios' rootfs tarballs, made from busybox.
         if file.starts_with("target/wsl/") {
             make_wsl_rootfs()?;
+        }
+        // The update scenarios' feeds and the root the image ships
+        // (UPDATE_SCENARIOS), offering this image's kernel as release 4.
+        if *file == UPDATE_ROOT {
+            make_update_feeds(name, &boot.join("kernel"))?;
         }
         // The release an installer copies (IN step 4), of the image's
         // architecture.
@@ -6414,6 +6650,20 @@ fn fetch_prebuilt(path: &str) -> Result {
     let _guard = FETCH.lock().unwrap_or_else(|e| e.into_inner());
     let full = root().join(path);
     let name = path.split('/').nth(2).ok_or(format!("bad prebuilt path {path}"))?;
+    // Mesa's RADV built from source (`cargo xtask mesa`), staged from its
+    // cache.
+    if let Some(b) = match name {
+        "radv-src" => Some(mesa::Build::Linux),
+        "radv-win" => Some(mesa::Build::Windows),
+        _ => None,
+    } {
+        return mesa::stage(b, &root().join("target/prebuilt").join(name));
+    }
+    // llama.cpp built for Windows (`cargo xtask llama`), staged from its
+    // cache.
+    if name == "llama-win" {
+        return llama::stage(&root().join("target/prebuilt").join(name));
+    }
     if let Some(r) = LINUX_ROOTS.iter().find(|r| r.name == name) {
         return fetch_linux_root(r, path, false);
     }
@@ -7673,6 +7923,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "usb_tablet",
     "virtio_gpu",
     "virtio_gpu_reset",
+    "amd_iommu_gpu",
     "filezilla",
     "console_window",
     "console_attach",
@@ -7696,7 +7947,7 @@ const UEFI_SCENARIOS: &[&str] = &[
 /// Scenarios whose screen is a virtio-gpu (modern only, no VGA: the
 /// firmware's framebuffer is not shown once the kernel runs) instead of
 /// QEMU's standard VGA; ARCHITECTURE "Plan: graphics and GPU".
-const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset"];
+const GPU_SCENARIOS: &[&str] = &["virtio_gpu", "virtio_gpu_reset", "amd_iommu_gpu"];
 
 /// Scenarios whose machine has a virtio sound device (QEMU's
 /// virtio-sound-pci) on a `wav` audiodev writing `<image>.wav`, which
@@ -7772,6 +8023,15 @@ enum NetClient {
     /// (false) or the watchdog (true), `gala kiosk off` refused to a
     /// standard user and done by an administrator over SSH.
     Kiosk(bool),
+    /// gala's RDP server (`rdp_client_check`, xtask/rdp_client's
+    /// `check`): NLA required, a wrong password refused, rdp_test's
+    /// window on the desktop received, a click and a key into it, a
+    /// reconnect to the same session; FreeRDP's /auth-only when the host
+    /// has it.
+    Rdp,
+    /// The same server with the session's shell (`rdp_client_check`,
+    /// `desktop`): the desktop arrives (`cargo xtask serve rdp`'s).
+    RdpDesktop,
 }
 
 /// Scenarios that get a virtio-net card on QEMU's user-mode network, with
@@ -7780,7 +8040,10 @@ enum NetClient {
 /// xtask then runs.
 const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
+    ("amd_iommu_net", "net: echo listening on port 7", NetClient::Echo),
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
+    ("amd_iommu_usb", "net: echo listening on port 7", NetClient::Echo),
+    ("amd_iommu_intremap", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("winsock_test", "winsock_test: listening on port 7", NetClient::Echo),
     ("afd_slow_serve", "winsock_test: listening on port 7", NetClient::Echo),
@@ -7799,6 +8062,8 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("sshd_server", "Server listening on", NetClient::SshServer),
     ("kiosk", "Server listening on", NetClient::Kiosk(false)),
     ("kiosk_watchdog", "Server listening on", NetClient::Kiosk(true)),
+    ("rdp_server", "rdpsrv: listening on port 3389", NetClient::Rdp),
+    ("rdp_desktop", "rdpsrv: listening on port 3389", NetClient::RdpDesktop),
     ("sshd_shell", "Server listening on", NetClient::SshShell),
     ("sshd_sftp", "Server listening on", NetClient::Sftp),
     ("sshd_scp", "Server listening on", NetClient::Scp),
@@ -7866,10 +8131,21 @@ fn plain_text(text: &str) -> String {
 const STOPPED_LINE: &str = "xtask: stopped the VM after the client";
 
 /// The guest's port a net scenario's host port is forwarded to: sshd's
-/// own (22) for the sshd server scenarios, else 7.
+/// own (22) for the sshd server scenarios, RDP's (3389) for the RDP
+/// server's, else 7.
 fn guest_port(name: &str) -> u16 {
-    if SSH_PORT_22.contains(&twin_base(name).unwrap_or(name)) { 22 } else { 7 }
+    let name = twin_base(name).unwrap_or(name);
+    if SSH_PORT_22.contains(&name) {
+        22
+    } else if RDP_SCENARIOS.contains(&name) {
+        3389
+    } else {
+        7
+    }
 }
+
+/// Scenarios of gala's RDP server, which listens on RDP's port 3389.
+const RDP_SCENARIOS: &[&str] = &["rdp_server", "rdp_desktop"];
 
 /// The scenario an ISO was made for (`test-<name>.iso`, `serve-<name>.iso`,
 /// and an `XTASK_REPEAT` copy `test-<name>.r<i>.iso`). Without the repeat
@@ -7992,6 +8268,11 @@ const AARCH64_SCENARIOS: &[&str] = &[
 /// through virtio-input and, where the check takes screendumps, shown on
 /// a virtio-gpu (`aarch64_display`).
 const ARM64_TWINS: &[&str] = &[
+    // The PCI pieces under ROADMAP AMD (MSI-X has no target on aarch64
+    // yet: no msix_test twin).
+    "pci_ecam",
+    "pci_bar64",
+    "wc_map",
     "startup_test",
     "memstatus_test",
     "import_test",
@@ -8642,7 +8923,11 @@ fn x64_start_line(runs: &str) -> &'static str {
 /// Expected lines that are x86-64's machine alone, which a twin does not
 /// expect: the event stream through the virtio console (aarch64 writes
 /// it by semihosting, ARCHITECTURE "The event stream's transport").
-const TWIN_X64_ONLY: &[&str] = &["events: the stream goes through the virtio console at "];
+const TWIN_X64_ONLY: &[&str] = &[
+    "events: the stream goes through the virtio console at ",
+    // The IVRS is read on x86-64 alone.
+    "iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of",
+];
 
 /// Every scenario: BASE_SCENARIOS and, for each ARM64_TWINS entry, its
 /// twin `arm_<name>` (its expected lines through TWIN_MACHINE_FACTS).
@@ -9095,10 +9380,18 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     let cpus = telemetry::vm_cpus(iso).to_string();
     // A machine with no PS/2 controller at all (NO_I8042_SCENARIOS), as
     // laptops whose keyboard and mouse are USB alone are built.
-    let machine =
-        if NO_I8042_SCENARIOS.contains(&iso_scenario(iso)) { "q35,i8042=off" } else { "q35" };
+    let machine = if NO_I8042_SCENARIOS.contains(&iso_scenario(iso)) {
+        "q35,i8042=off"
+    } else if PC_MACHINE_SCENARIOS.contains(&iso_scenario(iso)) {
+        "pc"
+    } else {
+        "q35"
+    };
     cmd.args(["-machine", machine, "-cpu", "max", "-m", &format!("{memory}M"), "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
+    if IOMMU_SCENARIOS.contains(&iso_scenario(iso)) {
+        add_iommu(&mut cmd, iso_scenario(iso));
+    }
     // A USB keyboard and mouse on QEMU's xHCI controller.
     if USB_INPUT_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-device", "qemu-xhci,id=xhci"]).args([
@@ -9204,7 +9497,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "gic: CPU 1: GICv3",
             "smp: 2 CPUs online (2 reported by the bootloader, 2 in the MADT",
             "syscall: personality nt dispatches to nt::syscalls",
-            "pci: configuration space through the MCFG's ECAM at 0x4010000000 (segment 0, buses 0-255)",
+            "pci: configuration space through the MCFG's ECAM at 0x4010000000 (segment 0, buses 0-255; extended configuration space reachable)",
             "disk: virtio-blk at 00:",
             "net: virtio-net at 00:",
             "net: link up, ",
@@ -10702,7 +10995,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "presenter_test: injected click reached the window",
             "desktop: session 2 is now shown by none (1280x800; was test)",
             "presenter_test: kept while not shown",
-            "input for session 2 refused: 0xc0000184 (only a desktop a Test presenter shows",
+            "input for session 2 refused: 0xc0000184 (only a desktop a Test or Remote presenter shows",
             "presenter_test: session 1 shows its window",
             "presenter_test: a click on the console reached session 1",
             "desktop: the console now shows session 2 (1280x800; was session 1, which keeps its 1 windows shown by none)",
@@ -13630,9 +13923,16 @@ const BASE_SCENARIOS: &[Scenario] = &[
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "advapi32.dll!StartTraceW(gala-etwlock-test)",
+            // Its steps, each printed as it is done (what a run on
+            // Windows that hangs leaves of where it was).
+            "etwlock_test: session started",
+            "etwlock_test: the loop thread is writing",
+            "etwlock_test: rounds 200 of 200 done, ",
             "etwlock_test: wrote 4000 events while the other thread was suspended, in 200 \
              rounds taking ",
+            "etwlock_test: the loop thread stopped",
             "advapi32.dll!ControlTraceW(stopped)",
+            "etwlock_test: session stopped",
             "etwlock_test: ok",
             "exited with status 0x00000000",
         ],
@@ -15288,7 +15588,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             // R8: the next build is in the signed manifest.
             "manifest: the next kernel is /boot/kernel-next of release 1",
             "handover: gala hands over to gala-next (record framing 1-1, image layout 1, \
-             extended state 0xe7, 39 section kinds; with programs)",
+             extended state 0xe7, 40 section kinds; with programs)",
             "handover: carrying 1 process(es), 10 thread(s)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala-next; the record was written by an older kernel \
@@ -15339,14 +15639,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "handover_k32_test: ready",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 38 section kinds; with programs)",
+             extended state 0xe7, 39 section kinds; with programs)",
             "handover: refused: the next kernel (gala) reads PROCESSES up to version 3; this \
              kernel writes version 4, which needs a reader of version 4",
             "handover_k32_test: slept",
             "handover_k32_test: ok",
             "exited with status 0x00000000",
             "handover: gala-next hands over to gala (record framing 1-1, image layout 1, \
-             extended state 0xe7, 38 section kinds)",
+             extended state 0xe7, 39 section kinds)",
             "handover: generation 1 (from generation 0), record version 1",
             "handover: this kernel is gala; this build does not read the writer's name",
             "handover: skipped section 33 (unknown to this kernel)",
@@ -15426,6 +15726,131 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[
             "manifest: release 1 verified",
             "rollback: refused: release 1 is below the rollback floor 2",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // the feed's timestamp has expired (a frozen feed): refused before anything is fetched past it. Refused with the reason, nothing staged or changed.
+        name: "update_refused_expired",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=expired",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "timestamp: expired at",
+            "update_test: expired: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // the feed signed by keys its trusted root does not list. Refused with the reason, nothing staged or changed.
+        name: "update_refused_keys",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=keys",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "timestamp: 0 valid signatures of the 1 its keys must give",
+            "update_test: keys: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // the release's kernel changed after the feed signed it: not kept. Refused with the reason, nothing staged or changed.
+        name: "update_refused_tampered",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=tampered",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            ": refused: boot/kernel: SHA-256 ",
+            "update_test: tampered: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // a feed whose newer timestamp lists an older targets than the store trusts. Refused with the reason, nothing staged or changed.
+        name: "update_refused_rollback",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=rollback",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "targets 3 taken",
+            "targets: version 1 below the trusted 3: a rollback",
+            "update_test: rollback: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // a sound feed whose release manifest is signed by another key than the release key. Refused with the reason, nothing staged or changed.
+        name: "update_refused_otherkey",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=otherkey",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: the release pid ",
+            "is refused: ",
+            "nothing is staged",
+            "update_test: otherkey: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8, the updater (user/update_test, UPDATE_SCENARIOS):
+        // a sound feed calling release 4 a manifest of release 2, below the floor. Refused with the reason, nothing staged or changed.
+        name: "update_refused_floor",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=floor",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: the release pid ",
+            "is refused: ",
+            "below the rollback floor",
+            "nothing is staged",
+            "update_test: floor: refused, nothing staged or changed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // The updater end to end (ROADMAP R8 and R9): `gala system update
+        // apply` fetches and checks release 4, the kernel stages it, the
+        // handover runs its kernel with gala.exe carried across, the
+        // updater checks it against the feed again and commits it (the
+        // disk's highest release); update_test then sees release 4 run.
+        // The release's kernel is this image's own build (the feeds'),
+        // numbered release 4 by its manifest.
+        name: "update_handover",
+        cmdline: "qemu_exit persist handover=1 as=admin run=gala.exe,update_test.exe \
+                  args=system%20update%20apply%20--feed%20http://10.0.2.100/good/,after",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "asked for the handover to release 4",
+            "handover: generation 1 (from generation 0)",
+            "manifest: release 4 verified (handed over to by an update",
+            "handover: resumed process gala.exe",
+            "update: release 4 checked by pid ",
+            "highest release seen 4 (was ",
+            "update_test: after: release 4 runs and is committed",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // The updater takes the sound feed's release 4: fetched, checked,
+        // staged by the kernel (its manifest checked with the release
+        // key); with no `handover=` it stays staged.
+        name: "update_staged",
+        cmdline: "qemu_exit as=admin run=update_test.exe args=staged",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "boot/kernel: ",
+            "update: release 4 staged by pid ",
+            "update: release 4 stays staged: this boot takes no handover requests",
+            "update_test: staged: release 4 is staged and waits for a handover",
+            "update_test: ok",
         ],
     },
     Scenario {
@@ -15804,6 +16229,64 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "xtask: net client: ssh server ok",
             "logtee: sshd.log: ",
             "Accepted publickey for galatest",
+        ],
+    },
+    Scenario {
+        // gala's RDP server (ROADMAP RS step B3b, ARCHITECTURE "The RDP
+        // server"): rdpsrv.exe as SYSTEM in session 0 on port 3389
+        // (forwarded from the host), restarted if it ends; desktops shown
+        // by nothing but what attaches (`presenter=none`: a headless
+        // machine). The host's client (xtask/rdp_client, IronRDP) is
+        // refused without NLA and with a wrong password (NTLM's own
+        // tokens and SPNEGO's), then logs on as galatest with SPNEGO
+        // (Negotiate, as mstsc): session 2 starts rdp_test (the RDP-Tcp
+        // InitialProgram, user/rdp_test/rdp_test.regseed), whose window
+        // it sees and clicks and types into (rdp_test's log, `logtee=`,
+        // says what it got); it disconnects and connects again to the
+        // same session with NTLM's own tokens. FreeRDP's /auth-only logs
+        // on too when the host has it (NTLM's own tokens: WinPR's
+        // Negotiate without a Kerberos ticket).
+        name: "rdp_server",
+        cmdline: "qemu_exit as=system presenter=none wallpaper=night logtee=C:/Users/Public/rdp_test restart=rdpsrv.exe events=net,logon,window run=rdpsrv.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "rdpsrv: certificate made: self-signed, CN=",
+            "rdpsrv: listening on port 3389 (network level authentication required; sessions start C:\\gala\\rdp_test.exe)",
+            "without network level authentication; answered HYBRID_REQUIRED_BY_SERVER",
+            "refused: no negotiation request (Standard RDP Security only); dropped",
+            "rdp: connection 3: CredSSP with NTLM (its own tokens): NTLM NEGOTIATE",
+            "refused: NLA: NTLM refused the logon (user or password)",
+            "CredSSP with Negotiate (SPNEGO): NegTokenInit: mechTypes NTLM; mechToken NTLM NEGOTIATE",
+            "refused: NLA: Negotiate (SPNEGO): NTLM refused the logon (user or password)",
+            "(CredSSP version 6, Negotiate (SPNEGO), NTLM chosen); logged on interactively",
+            "session 2 made for galatest: C:\\gala\\rdp_test.exe started",
+            "session 2 shown by a remote presenter at 800x600",
+            "first frame sent: (0, 0) 800x600",
+            "logtee: rdp_test.log: rdp_test: started in session 2",
+            "logtee: rdp_test.log: rdp_test: window shown, its client area at (100, 100), 400x300, teal",
+            "logtee: rdp_test.log: rdp_test: WM_LBUTTONDOWN at (200, 100)",
+            "logtee: rdp_test.log: rdp_test: WM_KEYDOWN vk 0x41",
+            "the client disconnected",
+            "session 2 disconnected (kept: its programs run on)",
+            "(CredSSP version 6, NTLM); logged on interactively",
+            "reconnected to galatest's session 2",
+            "xtask: net client: rdp ok",
+        ],
+    },
+    Scenario {
+        // `cargo xtask serve rdp`'s machine (WORKFLOW "Remote desktop"):
+        // rdp_server's server with the shell's own desktop in each
+        // session (explorer.exe, the InitialProgram's default). The
+        // client logs on as galatest and sees the desktop arrive.
+        name: "rdp_desktop",
+        cmdline: "qemu_exit as=system presenter=none wallpaper=night restart=rdpsrv.exe events=net,logon run=rdpsrv.exe",
+        exit_status: XTASK_STOPS,
+        expect: &[
+            "rdpsrv: listening on port 3389 (network level authentication required; sessions start C:\\Windows\\explorer.exe)",
+            "session 2 made for galatest: C:\\Windows\\explorer.exe started",
+            "desktop: shown window 'This PC' by explorer.exe",
+            "first frame sent",
+            "xtask: net client: rdp ok",
         ],
     },
     Scenario {
@@ -19558,6 +20041,303 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // user/lx/radv_test (ROADMAP GPU, stage A0 of the AMD compute
+        // driver): Mesa's RADV for an RDNA 4 GPU (gfx1201, Navi 48) with no
+        // GPU -- the Khronos loader finds it through its manifest, Mesa's
+        // amdgpu drm-shim (LD_PRELOAD) answers libdrm's calls in user space
+        // as a render node would, and ACO compiles a compute pipeline
+        // whose statistics the test prints; the dispatch is submitted and
+        // its fence waited for, and the shim executes nothing. LINUX_ROOTS
+        // "radv"; its transcript must be its expected.txt (real Linux's,
+        // the same packages: `lx_expect::check_boot`).
+        name: "lx_radv",
+        cmdline: "qemu_exit lxrun=/lx/radv_test lxargs=./radv_test lxenv=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so%20AMDGPU_GPU_ID=gfx1201%20MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "stdout: deviceName = AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "stdout: pipeline: compiled",
+            "run: end /lx/radv_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/lx/llama_test (ROADMAP AMD: the user-space proof of the AMD
+        // compute driver): llama.cpp's Vulkan backend generating 32 tokens
+        // greedily from stories260K on Mesa's lavapipe (Vulkan on the CPU),
+        // through the Khronos loader -- the path RADV on gala's kernel
+        // driver takes later, lavapipe in its place. Ubuntu 26.04's
+        // llama.cpp b8681 and ggml 0.9.11 (LINUX_ROOTS "llama", on top of
+        // "radv"); the manifest named alone (VK_DRIVER_FILES: RADV's is
+        // in the tree too, with no device behind it). Its transcript must
+        // be its expected.txt (real Linux's, the same files:
+        // `lx_expect::check_boot`) but for the `measured:` line of
+        // timings, which xtask prints.
+        name: "lx_llama_vulkan",
+        cmdline: "qemu_exit lxrun=/lx/llama_test lxargs=./llama_test lxenv=LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/llama:/usr/lib/x86_64-linux-gnu/ggml/backends0%20VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json%20GGML_VK_VISIBLE_DEVICES=0%20LLAMA_MODEL=/lx/stories260K.gguf%20LP_NUM_THREADS=2%20MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "stdout: ggml: chose Vulkan0",
+            "stdout: model: offloaded ",
+            "stdout: llama_test: done",
+            "run: end /lx/llama_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/lx/radv_test with no drm-shim (ROADMAP AMD): the same
+        // RADV, libdrm and loader on the kernel's own render node, the
+        // sim backend (`amdgpu=sim`: gala's gpu module answering
+        // amdgpu's ioctls as the shim's gfx1201 table does). Its
+        // transcript is lx_radv's but for what differs by nature
+        // (user/lx/radv_test/lx_radv_kernel.txt, ARCHITECTURE "AMD
+        // compute driver").
+        name: "lx_radv_kernel",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/radv_test lxargs=./radv_test lxenv=MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: renderD128 sim",
+            "gpu: open renderD128 by pid",
+            "stdout: deviceName = AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "stdout: pipeline: compiled",
+            "gpu: cs pid",
+            "stdout: dispatch: fence signalled",
+            "run: end /lx/radv_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/lx/radv_test on the kernel's render node (`amdgpu=sim`) with
+        // RADV built from Mesa's pinned source (ROADMAP AMD, A0's
+        // source build; `cargo xtask mesa linux`: ACO without LLVM) in
+        // place of Ubuntu's: the loader is pointed at its manifest alone
+        // and the library is found first. Its transcript
+        // (user/lx/radv_test/lx_radv_src.txt, real Linux's: lx-expect
+        // runs the same build) is lx_radv's but for driverInfo, which
+        // carries Ubuntu's package version in Ubuntu's build.
+        name: "lx_radv_src",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/radv_test lxargs=./radv_test lxenv=LD_LIBRARY_PATH=/usr/local/lib/x86_64-linux-gnu%20VK_DRIVER_FILES=/usr/local/share/vulkan/icd.d/radeon_icd.json%20MESA_SHADER_CACHE_DISABLE=true",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: renderD128 sim",
+            "gpu: open renderD128 by pid",
+            "stdout: driverInfo = Mesa 26.0.3",
+            "stdout: pipeline: compiled",
+            "gpu: cs pid",
+            "stdout: dispatch: fence signalled",
+            "run: end /lx/radv_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/lx/radv_test built for Windows (user/radv_win_test) on the
+        // kernel's sim device (`amdgpu=sim`, \\.\Gpu0) with RADV built
+        // for Windows (ROADMAP AMD; `cargo xtask mesa windows`, gala's
+        // winsys user/radv_gala over GalaGpu): the Khronos loader finds
+        // the ICD through the registry, RADV opens the device, compiles
+        // the compute shader with ACO and submits the dispatch. Its lines
+        // are Linux's (user/lx/radv_test/lx_radv_src.txt, the same build
+        // of Mesa's on Linux); the program's loader line keeps the Linux
+        // library's name (user/radv_win_test/dlfcn.h).
+        name: "radv_win",
+        cmdline: "qemu_exit amdgpu=sim run=radv_win_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu: renderD128 sim",
+            "loader: libvulkan.so.1 loaded",
+            "physical devices = 1",
+            "deviceName = AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "driverInfo = Mesa 26.0.3",
+            "device: created",
+            "buffer: 256 elements in memory type 2, mapped, written",
+            "pipeline: compiled",
+            "  statistic Instructions = 11",
+            "gpu: cs pid",
+            "dispatch: fence signalled",
+            "radv_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // RADV for Windows presenting to a window (ROADMAP AMD;
+        // user/radv_wsi_test): a VK_KHR_win32_surface swapchain of 200 x
+        // 120 in a 398 x 266 client on the sim device, two frames cleared,
+        // presented and read back from the window through GDI. RADV's
+        // Win32 WSI is a software device's (gala-winsys.patch): the
+        // swapchain image's CPU copy is copied into a DIB section and
+        // StretchBlt into the window. The sim executes nothing (the
+        // program measures it: "submissions executed: no"), so the copy
+        // holds what no command wrote, zeros: a black rectangle of the
+        // swapchain's extent at the client's origin, the class's
+        // background around it. radv_wsi_lvp is the same program on
+        // lavapipe, where the frames arrive in their colours.
+        name: "radv_wsi",
+        cmdline: "qemu_exit amdgpu=sim presenter=test run=radv_wsi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu: renderD128 sim",
+            "radv_wsi_test: device AMD Radeon RX 9070 XT (RADV GFX1201)",
+            "radv_wsi_test: submissions executed: no (0x01020304)",
+            "radv_wsi_test: window background 0x804020",
+            "radv_wsi_test: client 398x266, surface 398x266",
+            // Each present is the WSI's copy of the image into its
+            // buffer, submitted on the presenting queue (gfx, ring 0)
+            // after the frame's clear, waiting for its semaphore.
+            "1 waits, 2 signals (sim: signalled, not executed)",
+            "radv_wsi_test: frame 1: window 0x000000 0x000000, outside 0x804020 0x804020 (want 0x000000)",
+            "radv_wsi_test: frame 2: window 0x000000 0x000000, outside 0x804020 0x804020 (want 0x000000)",
+            "radv_wsi_test: presented",
+            "xtask: screen ok",
+            "radv_wsi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // radv_wsi's program on lavapipe (vk_test's stack): the positive
+        // control of its checks, a device that executes the clears, so
+        // the window shows each frame's colour where radv_wsi's is black.
+        name: "radv_wsi_lvp",
+        cmdline: "qemu_exit presenter=test run=radv_wsi_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "radv_wsi_test: device llvmpipe",
+            "radv_wsi_test: submissions executed: yes (0x5a5a5a5a)",
+            "radv_wsi_test: window background 0x804020",
+            "radv_wsi_test: client 398x266, surface 398x266",
+            "radv_wsi_test: frame 1: window 0x336699 0x336699, outside 0x804020 0x804020 (want 0x336699)",
+            "radv_wsi_test: frame 2: window 0xffcc00 0xffcc00, outside 0x804020 0x804020 (want 0xffcc00)",
+            "radv_wsi_test: presented",
+            "xtask: screen ok",
+            "radv_wsi_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // llama.cpp's Vulkan backend for a Windows program (ROADMAP AMD,
+        // A5's Windows half without a card): user/lx/llama_test's source
+        // built for Windows (user/llama_win_test) on llama.cpp b8681
+        // built for Windows (`cargo xtask llama`: libllama, ggml and its
+        // CPU and Vulkan backends, the version of Ubuntu's that
+        // lx_llama_vulkan runs) through the Khronos loader on lavapipe
+        // for Windows (PREBUILT mesa, registered as radv_wsi_lvp has
+        // it): the same model, prompt and greedy decoding, 32 tokens.
+        // gala's cmd sets what lx_llama_vulkan's lxenv sets, as a
+        // Windows user would (`set`), then runs the program. Its lines
+        // from the prompt to the text are lx_llama_vulkan's expected.txt
+        // (`lx_expect::check_windows_twin`: the same tokens as Linux);
+        // the device line names lavapipe's own build.
+        name: "llama_win_vulkan",
+        cmdline: "qemu_exit run=cmd.exe args=/c%20set%20GGML_VK_VISIBLE_DEVICES=0%26set%20LLAMA_MODEL=C:/gala/stories260K.gguf%26set%20LP_NUM_THREADS=2%26set%20MESA_SHADER_CACHE_DISABLE=true%26llama_win_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "llama_test: llama.cpp's Vulkan backend",
+            "libllama: loaded",
+            "ggml: backend CPU from libggml-cpu-x64.so",
+            "ggml: backend Vulkan from libggml-vulkan.so",
+            "ggml: device 1: Vulkan0 (gpu): llvmpipe",
+            "ggml: chose Vulkan0",
+            "model: offloaded 6/6 layers to GPU",
+            "llama_test: done",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // `gala gpu` (ROADMAP AMD): GalaTasks op 5's report of the sim
+        // GPU, the device and its heaps with no open of it.
+        name: "gala_gpu",
+        cmdline: "qemu_exit amdgpu=sim run=gala.exe args=gpu",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu renderD128 sim (gala sim gfx1201 (Radeon RX 9070 XT, no card)) pci 0000:03:00.0 1002:7550 rev 0xc0",
+            "  buffers: vram 0 KiB, visible 0 KiB, gtt 0 KiB; submissions 0",
+            "  no opens",
+            "process gala.exe (pid 4) exited with status 0x00000000",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // user/gpu_test (ROADMAP AMD): amdgpu's interface for Windows
+        // programs, \Device\Gpu0 and GalaGpu's IOCTLs on the sim backend
+        // (ARCHITECTURE "The NT side"), drm_test's coverage call for call:
+        // a Low-integrity token refused, MAX_IBS, a submission to more
+        // than one ring, GEM_VA's sync objects, SYNCOBJ_EVENTFD with an
+        // event, `gala gpu` listing the open, a child seeing none of its
+        // objects but the two passed to it.
+        name: "gpu_test",
+        cmdline: "qemu_exit amdgpu=sim run=gpu_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "gpu: open \\Device\\Gpu0 by pid 4 (gpu_test.exe)",
+            "gpu: open refused: pid 4 (gpu_test.exe)",
+            "gpu_test: \\Device\\Gpu0 opened; a Low-integrity token refused",
+            "gpu_test: INFO: gfx1201 (0x7550), compute rings 0xf, MAX_IBS, answers cut at return_size",
+            "gpu: cs pid 4",
+            "gpu_test: a submission signalled its sync object; the waits before it timed out",
+            "gpu_test: a submission to more than one ring: the last IB's ring leads, 4 rings and MAX_IBS at most",
+            "gpu_test: GEM_VA's sync objects: a timeline point and a fence out, inputs checked",
+            "gpu_test: SYNCOBJ_EVENTFD: an event set once when the point signals",
+            "gpu_test: handles: a buffer as a section, a sync object, a sync file",
+            "  pid 4 (gpu_test.exe) \\Device\\Gpu0: 2 buffers",
+            "gpu_test child: ok",
+            "gpu_test: another process saw none of this open's objects, and the two it was given",
+            "gpu: close pid 4 (gpu_test.exe)",
+            "gpu_test: ok",
+            "process gpu_test.exe (pid 4) exited with status 0x00000000",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // The state dump's lines for NT GPU handles (OBSERVABILITY "GPU"):
+        // gpu_test holds an open, a buffer exported as a section and a
+        // sync object exported, and waits until the run times out.
+        name: "gpu_statedump",
+        cmdline: "qemu_exit amdgpu=sim run=gpu_test.exe args=hang",
+        exit_status: XTASK_DUMPS,
+        expect: &[
+            "gpu_test: waiting, with an open, a buffer and a sync object",
+            "statedump: begin (NMI",
+            "statedump: gpu: pid 4 handle 0x",
+            ": open pid 4 (gpu_test.exe) \\Device\\Gpu0: 1 buffers 64 KiB",
+            ": buffer 1 as a section (65536 bytes)",
+            ": sync object (0 timeline points)",
+            "statedump: end",
+        ],
+    },
+    Scenario {
+        // user/lx/drm_test (ROADMAP AMD): amdgpu's ioctls on the
+        // kernel's render node (`amdgpu=sim`) through raw system calls,
+        // their error cases and two processes' isolation; its transcript
+        // is its expected.txt (amdgpu's semantics: lx_expect.rs
+        // NOT_RECORDED).
+        name: "lx_drm",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/drm_test lxargs=./drm_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: open renderD128 by pid",
+            "gpu: cs pid",
+            "gpu: close pid",
+            "run: end /lx/drm_test",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // lx_drm as a static PIE.
+        name: "lx_drm_pie",
+        cmdline: "qemu_exit amdgpu=sim lxrun=/lx/drm_test-pie lxargs=./drm_test",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "personality linux",
+            "gpu: open renderD128 by pid",
+            "gpu: close pid",
+            "run: end /lx/drm_test-pie",
+            BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
         // user/lx/gtk_test (LD step 3), the first GTK program: GTK 3 and
         // its library closure from Ubuntu 24.04 (LINUX_ROOTS "gtk3") on
         // glibc, its window drawn on a headless desktop. The screen check
@@ -20034,6 +20814,409 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &[BOOT_OK_MARKER, "selftest: "],
     },
     Scenario {
+        // ROADMAP AMD's prerequisites, step 1: configuration space through
+        // the MCFG's ECAM on x86-64 (q35), PCI Express's extended space
+        // reached and each function's extended capabilities walked and
+        // logged (PCI_SCENARIOS: a root port and a virtio-rng behind it,
+        // AER on both).
+        name: "pci_ecam",
+        cmdline: "qemu_exit stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "pci: configuration space through the MCFG's ECAM at ",
+            "(segment 0, buses 0-255; extended configuration space reachable)",
+            // The root port and the virtio-rng behind it, and their
+            // extended capabilities (AER; the root port's ACS).
+            " 1b36:000c class 06.04 (bridge): BAR0 mem32 0x",
+            "; extended AER@0x100 ACS@0x148",
+            " 1af4:1044 class 00.ff: BAR1 mem32 0x",
+            " PCIe@0x40; extended AER@0x100",
+            "MSI-X: 2 vectors, table in BAR1 at 0x0, pending bits in BAR1 at 0x800",
+            // ivshmem-plain's 64-bit BAR, as the firmware set it.
+            " 1af4:1110 class 05.00: BAR0 mem32 0x",
+            ", BAR2 mem64 pref 0x",
+            " functions, 2 with extended capabilities",
+            "iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // The fallback: i440fx has no MCFG (PC_MACHINE_SCENARIOS), so
+        // configuration space is reached through ports 0xcf8/0xcfc, no
+        // extended space; MSI-X works the same (its capability is in the
+        // first 256 bytes).
+        name: "pci_ports",
+        cmdline: "qemu_exit pcitest=msix stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "pci: configuration space through I/O ports 0xcf8/0xcfc (no MCFG: no extended configuration space)",
+            " 1af4:1005 class 00.ff: ",
+            " functions, 0 with extended capabilities (extended configuration space not reachable)",
+            "msix: 00:03.0 1af4:1005: MSI-X enabled, 2 vectors (table in BAR1 at 0x0), all masked",
+            "pcitest: msix: 8 requests answered, 8 interrupts on vector 0x50",
+            "pcitest: msix: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 2: a 64-bit prefetchable BAR of 32 GiB (ivshmem-plain's, the
+        // size of an R9700's VRAM with resizable BAR) placed above 4 GiB,
+        // sized, mapped whole uncached in 1 GiB pages, written and read
+        // back at both ends and 4 GiB in.
+        name: "pci_bar64",
+        cmdline: "qemu_exit pcitest=bar64 stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            ": 256 bytes",
+            " BAR2 mem64 pref 0x",
+            ": 32 GiB, above 4 GiB",
+            "pcitest: BAR2 mapped uncached at 0x",
+            ": 32 1 GiB, 0 2 MiB, 0 4 KiB pages",
+            "pcitest: bar64: 4 dwords written and read back (the last at offset 0x7fffffffc, physical 0x",
+            "pcitest: bar64: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 3: the same BAR mapped write-combining (the PAT's entry 5),
+        // the mapping's type checked, pages written, flushed, read back.
+        name: "wc_map",
+        cmdline: "qemu_exit pcitest=wc stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " BAR2 mem64 pref 0x",
+            ": 32 GiB, above 4 GiB",
+            "pcitest: BAR2 mapped write-combining at 0x",
+            ": 32 1 GiB, 0 2 MiB, 0 4 KiB pages",
+            "pcitest: wc: 2 pages written write-combining, flushed and read back",
+            "pcitest: wc: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 5: QEMU's AMD-Vi IOMMU (amd-iommu on q35) found through
+        // the firmware's IVRS and brought up: device table (every device
+        // passthrough), command buffer (a COMPLETION_WAIT answered),
+        // event log; translation on.
+        name: "amd_iommu",
+        cmdline: "qemu_exit stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x10, flags 0x",
+            "): PCI function 00:02.0 of segment 0, its capability at 0x40, ",
+            // Not the count: QEMU's IVRS names the I/O APIC under TCG
+            // and not with KVM (WORKFLOW "QEMU's AMD-Vi IOMMU").
+            " device entries (another block of the unit's is read)",
+            "iommu: 0xfed80000 serves 00:1f.2 (select; DTE setting 0x00)",
+            "iommu: 0xfed80000 serves 01:00.0-01:1f.7 (range; DTE setting 0x00)",
+            "iommu: IVRS: 2 IOMMU block(s), 0 memory block(s), 40-bit physical addresses, ",
+            "iommu: 0xfed80000: enabled: EFR 0x",
+            " (65536 entries, all passthrough), command buffer at 0x",
+            "; COMPLETION_WAIT answered in ",
+            " us; command buffer running, event log running",
+            "msi: 00:02.0 1022:1419: MSI (capability at 0x60, ",
+            "iommu: 0xfed80000: event log on its interrupt: MSI vector ",
+            "iommu: translation on (1 unit(s)): every device in passthrough (domain 1) until its driver gives it a domain",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 5: a deliberate fault. The virtio-rng (its DMA through the
+        // IOMMU: iommu_platform=on) in a domain of its own: a request
+        // answered through the domain's tables, then its buffers unmapped
+        // and a request posted: the device's write faults, and the event
+        // log's IO_PAGE_FAULT, decoded, names it.
+        name: "amd_iommu_fault",
+        cmdline: "qemu_exit pcitest=iommu_fault stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            "iommu: 01:00.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "pcitest: iommu_fault: a request answered through domain 2's tables (64 bytes at 0x",
+            "iommu: fault: IO_PAGE_FAULT from ",
+            "pcitest: iommu_fault: the device's write to the unmapped buffers at 0x",
+            " faulted: an IO_PAGE_FAULT naming ",
+            ", read on the unit's interrupt (flags ",
+            "statedump: iommu: 0xfed80000: control 0x",
+            "event log running, on its interrupt); ",
+            "statedump: iommu: domain 2: 01:00.0 (pcitest; requests as 01:00.0): ",
+            "statedump: iommu: ",
+            " fault(s) (0 of them interrupts refused), 0 overflow(s)",
+            "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed",
+            "pcitest: iommu_fault: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Step 5 with gala's drivers: net_echo with the IOMMU translating
+        // (IOMMU_SCENARIOS): virtio-net and the event stream's virtio
+        // console each in a domain of their own, 64 KiB echoed through
+        // queues the domain maps and nothing else.
+        name: "amd_iommu_net",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1af4:1041 (virtio-net): domain ",
+            ": translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // disk_test on virtio-blk in a domain of its own (its requests'
+        // slots and rings mapped, nothing else).
+        name: "amd_iommu_disk",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1af4:1042 (virtio-blk): domain ",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // virtio_gpu_reset with virtio-gpu in a domain of its own: its
+        // queues and every resource's backing mapped as allocated; the
+        // reset frees the old queues (unmapped, the IOMMU's caches
+        // invalidated) and maps new ones; the screen check still passes.
+        name: "amd_iommu_gpu",
+        cmdline: "qemu_exit wallpaper=night display=virtio gpureset=30 run=gui_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1af4:1050 (virtio-gpu): domain ",
+            "display: virtio-gpu at",
+            "display: resetting virtio-gpu under the driver (gpureset=30)",
+            "gui_test: painted",
+            "xtask: screen ok",
+            "gui_test: ok",
+            "exited with status 0x00000000",
+            "1 resets",
+        ],
+    },
+    Scenario {
+        // disk_test on an ATA disk behind an AHCI HBA in a domain of its
+        // own (IOMMU_SCENARIOS, DISK_CONTROLLERS): its command list, FIS
+        // area, tables and data buffer mapped, nothing else. QEMU's
+        // emulated HBA sends its DMA through the IOMMU with nothing of
+        // its own to set (dma-remap=on is enough; WORKFLOW pitfall).
+        name: "amd_iommu_ahci",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 8086:2922 (ahci): domain ",
+            ": translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
+            "disk: AHCI at ",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_test on an NVMe namespace, the controller in a domain of
+        // its own: admin and I/O queues, identify and data buffers.
+        name: "amd_iommu_nvme",
+        cmdline: "qemu_exit as=system run=disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1b36:0010 (nvme): domain ",
+            ": translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
+            "disk: NVMe at ",
+            "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // usb_net with the xHCI controller in a domain of its own: its
+        // rings, contexts, scratchpad and every transfer's buffer mapped;
+        // 64 KiB echoed through a USB Ethernet adapter (USB_NET_SCENARIOS).
+        name: "amd_iommu_usb",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: translation on (1 unit(s))",
+            " 1b36:000d (xhci): domain ",
+            ": translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
+            "usb: CDC-ECM on port",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // Devices behind PCI bridges (IOMMU_BRIDGE_SCENARIOS): a
+        // conventional pci-bridge and a PCIe-to-PCI bridge, each with
+        // virtio-rngs behind it. QEMU's IVRS gives each bus an alias
+        // range (the pci-bridge's own id; the PCIe-to-PCI bridge's
+        // secondary bus, device 0); each device's domain is set on its
+        // alias and the fault check (`pcitest=iommu_fault`) faults only
+        // through it; the two behind one bridge share a domain
+        // (`iommu_shared`).
+        name: "amd_iommu_alias",
+        cmdline: "qemu_exit pcitest=iommu_fault,iommu_shared stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "-02:1f.7 (alias range): their requests carry 02:00.0's id (behind a bridge)",
+            "-03:1f.7 (alias range): their requests carry 00:04.0's id (behind a bridge)",
+            "iommu: 0xfed80000: event log on its interrupt: MSI vector ",
+            "iommu: 02:03.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "IVRS alias range entry), its requests carrying 02:00.0's id",
+            "iommu: 03:04.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "IVRS alias range entry), its requests carrying 00:04.0's id",
+            "pcitest: iommu_fault: ok",
+            ": domain 2, shared with 02:03.0: served by 0xfed80000",
+            "pcitest: iommu_shared: 02:03.0 and 02:05.0 (both 02:00.0) answered through domain 2",
+            "iommu: 02:03.0: left domain 2, which 02:05.0 keep",
+            "pcitest: iommu_shared: 02:05.0 still answered through domain 2 after 02:03.0 let go",
+            "iommu: 02:05.0 (pcitest): back to passthrough, domain 2 freed",
+            "pcitest: iommu_shared: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // Interrupt remapping with devices that use it and devices that
+        // do not: the virtio-rng's MSI-X entry routed through an IRTE of
+        // its domain's table (`pcitest=msix`: each answer's interrupt
+        // counted, one held while masked), then net_echo over virtio-net
+        // with xHCI's keyboard and mouse beside it (USB_INPUT_SCENARIOS),
+        // every one of them translated with its interrupts remapped (gala's
+        // drivers poll: their tables hold no entry, and nothing faults).
+        name: "amd_iommu_intremap",
+        cmdline: "qemu_exit pcitest=msix net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping on: each translated device's MSIs through its domain's table (64 entries; IV set, IntCtl remapped, no pass bit), every other device's unmapped (IV clear)",
+            "iommu: 01:00.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "; its interrupts remapped through the table at 0x",
+            "iommu: 01:00.0 (pcitest): interrupt remapped: IRTE 0 of domain 2's table (at 0x",
+            "; the device sends address 0xfee00000 data 0x0",
+            ": remapped, the data an IRTE's index)",
+            "pcitest: msix: entry 0 remapped by the IOMMU: IRTE 0 -> vector ",
+            "pcitest: msix: 8 requests answered, 8 interrupts on vector ",
+            "pcitest: msix: a request answered while masked: pending, no interrupt; delivered when unmasked (9 in all, 0 stray)",
+            "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed (0 page(s) still mapped), its interrupt table with it (1 entry(ies) still routed)",
+            "pcitest: msix: ok",
+            " 1b36:000d (xhci): domain ",
+            " 1af4:1041 (virtio-net): domain ",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // The interrupt remapping fault (`pcitest=intremap_fault`): the
+        // virtio-rng's MSI-X entry, routed through an IRTE and
+        // interrupting, rewritten to messages the kernel did not give it
+        // (another vector's own message; an entry of its table nothing
+        // was routed to; an NMI): each refused by the IOMMU, neither
+        // vector raised and no NMI taken (an event logged for one must
+        // carry the interrupt flag; QEMU logs none and says so on its
+        // standard error); the routed message written back interrupts
+        // again.
+        name: "amd_iommu_intremap_fault",
+        cmdline: "qemu_exit pcitest=intremap_fault stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping on: ",
+            "; its interrupts remapped through the table at 0x",
+            "pcitest: intremap_fault: the device's interrupt through IRTE 0 of domain 2 arrived on vector ",
+            "msix: 01:00.0: entry 0 rewritten: address 0xfee00000, data 0x",
+            "pcitest: intremap_fault: the vector's own message of another vector (address 0xfee00000, data 0x",
+            ") refused: neither vector ",
+            "pcitest: intremap_fault: an entry of its table no interrupt was routed to (address 0xfee00000, data 0x3f) refused: neither vector ",
+            "pcitest: intremap_fault: an NMI (address 0xfee00000, data 0x400) refused: neither vector ",
+            "pcitest: intremap_fault: the routed message written back: the interrupt arrived on vector ",
+            // QEMU 11.1.3 logs no event for a refused interrupt (WORKFLOW
+            // pitfall): its own line, once per refusal, is the witness.
+            "0 of the 3 refusals logged as events (QEMU's amd-iommu logs none)",
+            "statedump: iommu: domain 2: 01:00.0 (pcitest; requests as 01:00.0): ",
+            "; interrupt table at 0x",
+            ": 1 of 64 entries in use (1 remapped in all), 0: 01:00.0 -> vector ",
+            " fault(s) (0 of them interrupts refused), 0 overflow(s)",
+            "pcitest: intremap_fault: ok",
+            "qemu-system-x86_64: failed to remap interrupt from devid 0x100",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // `iommu=nointremap`: the devices translated, their interrupts
+        // not remapped (IV clear): the virtio-rng's MSI-X carries its
+        // vector's own message and interrupts as without an IOMMU.
+        name: "amd_iommu_nointremap",
+        cmdline: "qemu_exit iommu=nointremap pcitest=msix stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping off (iommu=nointremap): every device's MSIs pass as they are (IV clear)",
+            "iommu: 01:00.0 1af4:1044 (pcitest): domain 2: translated (4-level tables at 0x",
+            "; its interrupts not remapped (iommu=nointremap)",
+            "pcitest: msix: entry 0 not remapped (the device in domain 2, its interrupts not remapped): it sends the vector's own message",
+            "pcitest: msix: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // QEMU's amd-iommu with intremap=off (IOMMU_WITHOUT_INTREMAP):
+        // its IVRS names no I/O APIC and it remaps no interrupt (an
+        // IRTE's index sent as data is taken for a vector), so the kernel
+        // leaves remapping off; the virtio-rng's MSI-X with its vector's
+        // own message interrupts.
+        name: "amd_iommu_intremap_absent",
+        cmdline: "qemu_exit pcitest=msix stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping off (the IVRS names no I/O APIC (special entry)): every device's MSIs pass as they are (IV clear)",
+            "; its interrupts not remapped (the IVRS names no I/O APIC (special entry))",
+            "pcitest: msix: entry 0 not remapped (the device in domain 2",
+            "pcitest: msix: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
+        // serial_test with the IOMMU remapping interrupts: the UART's
+        // IRQ 3 comes through the I/O APIC, whose messages reach the
+        // IOMMU with the id of the IVRS's special entry (00:14.0), left
+        // unmapped (IV clear) as the kernel's own.
+        name: "amd_iommu_serial",
+        cmdline: "qemu_exit run=serial_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "iommu: interrupt remapping on: ",
+            "; unmapped too: I/O APIC ",
+            "ioapic: ISA IRQ 3 -> GSI 3",
+            "serial_test: info answer GALA SERIAL PING\\x0a",
+            "serial_test: info overlapped: ok",
+            "serial_test: ok",
+            "exited with status 0x00000000",
+            "xtask: serial peer: received \"gala serial ping\\n\", answered \"GALA SERIAL PING\\n\"",
+        ],
+    },
+    Scenario {
+        // Step 4: MSI-X on a virtio-rng: the table mapped, entry 0 routed
+        // to a vector on the boot CPU's local APIC, the request queue
+        // pointed at it; every answer an interrupt, counted; an answer
+        // while masked left pending and delivered on unmask.
+        name: "msix_test",
+        cmdline: "qemu_exit pcitest=msix stop_after=pci",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "msix: 01:00.0 1af4:1044: MSI-X enabled, 2 vectors (table in BAR1 at 0x0), all masked",
+            "msix: 01:00.0: entry 0 -> vector 0x50 on APIC id 0 (address 0xfee00000, data 0x50)",
+            "pcitest: msix: 8 requests answered, 8 interrupts on vector 0x50",
+            "pcitest: msix: a request answered while masked: pending, no interrupt; delivered when unmasked (9 in all, 0 stray)",
+            "msix: 01:00.0: MSI-X disabled, its vectors given back",
+            "pcitest: msix: ok",
+            "boot: stopping after boot phase pci (stop_after)",
+        ],
+    },
+    Scenario {
         name: "fault-ud",
         cmdline: "qemu_exit fault=ud",
         exit_status: QEMU_EXIT_FAILURE,
@@ -20086,6 +21269,18 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("rdp_server", "rdp"),
+    ("rdp_server", "rdp_server"),
+    ("rdp_desktop", "rdp"),
+    ("rdp_desktop", "explorer"),
+    ("update_refused_expired", "update"),
+    ("update_refused_keys", "update"),
+    ("update_refused_tampered", "update"),
+    ("update_refused_rollback", "update"),
+    ("update_refused_otherkey", "update"),
+    ("update_refused_floor", "update"),
+    ("update_staged", "update"),
+    ("update_handover", "update"),
     ("procsec_lx", "procsec_test"),
     ("procsec_lx", "procsec_lx"),
     ("imagetrim_always", "imagetrim_test"),
@@ -20158,6 +21353,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("virtio_gpu", "gui_test"),
     ("gui_test_headless", "gui_test"),
     ("virtio_gpu_reset", "gui_test"),
+    ("amd_iommu_gpu", "gui_test"),
+    ("amd_iommu_disk", "disk_test"),
+    ("amd_iommu_ahci", "disk_test"),
+    ("amd_iommu_nvme", "disk_test"),
+    ("amd_iommu_serial", "serial_test"),
     ("gala_cli", "gala_cli_test"),
     ("gala_mcp", "mcp_test"),
     ("net_reset", "go_http"),
@@ -20358,6 +21558,24 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("lx_gtk_pie", "gtk3"),
     ("lx_gtk_pie", "wayland_client"),
     ("lx_gtk_pie", "glibc"),
+    ("lx_radv", "lx_radv"),
+    ("lx_radv", "radv"),
+    ("lx_radv", "wayland_client"),
+    ("lx_radv", "glibc"),
+    ("lx_llama_vulkan", "lx_llama"),
+    ("lx_llama_vulkan", "llama"),
+    ("lx_llama_vulkan", "radv"),
+    ("lx_llama_vulkan", "wayland_client"),
+    ("lx_llama_vulkan", "glibc"),
+    ("lx_radv_kernel", "lx_radv"),
+    ("lx_radv_kernel", "radv"),
+    ("lx_radv_kernel", "wayland_client"),
+    ("lx_radv_kernel", "glibc"),
+    ("lx_radv_src", "lx_radv"),
+    ("lx_radv_src", "radv"),
+    ("lx_radv_src", "radv_src"),
+    ("lx_radv_src", "wayland_client"),
+    ("lx_radv_src", "glibc"),
 ];
 
 /// Scenarios that also ship the whole 64-bit system a full image has
@@ -20492,14 +21710,11 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
     let mut modules: Vec<_> =
         EXTRA_MODULES.iter().filter(|m| sets.contains(&m.0)).map(|m| (m.1, m.2)).collect();
     // kernelbase is part of the system wherever kernel32 is, as on
-    // Windows: it hosts the core API sets (ARCHITECTURE "API sets").
-    for (kernel32, kernelbase, dir) in [
-        ("kernel32.dll", "kernelbase.dll", "Windows/System32"),
-        ("x86/kernel32.dll", "x86/kernelbase.dll", "Windows/SysWOW64"),
-    ] {
-        if modules.contains(&(kernel32, dir)) {
-            modules.push((kernelbase, dir));
-        }
+    // Windows, where kernel32 imports it (ARCHITECTURE "API sets"). The
+    // 64-bit one is in kernel32's import table, which closes the set
+    // below; the 32-bit set is listed, so it is added here.
+    if modules.contains(&("x86/kernel32.dll", "Windows/SysWOW64")) {
+        modules.push(("x86/kernelbase.dll", "Windows/SysWOW64"));
     }
     if FULL_SYSTEM_SCENARIOS.contains(&name) {
         modules.extend(system_modules());
@@ -20537,11 +21752,10 @@ fn extra_modules(name: &str) -> Vec<(&'static str, &'static str)> {
 }
 
 /// The system DLLs a program in user/bin loads by its import table,
-/// closed over theirs (`static_imports`), with ntdll and kernelbase
-/// beside kernel32 as `extra_modules` adds them: each as (its directory
-/// on C:, its name, the checked-in copy). What gala in WebAssembly's
-/// page bundle carries for a program no scenario lists the modules of
-/// (`wasm::page_files`). A DLL a program loads by name at run time is
+/// closed over theirs (`static_imports`; kernel32's brings kernelbase),
+/// with ntdll: each as (its directory on C:, its name, the checked-in
+/// copy). What gala in WebAssembly's page bundle carries for a program
+/// no scenario lists the modules of (`wasm::page_files`). A DLL a program loads by name at run time is
 /// not in its import table: name it beside the program.
 pub(crate) fn program_dlls(exe: &Path) -> Result<Vec<(String, String, PathBuf)>> {
     let image = fs::read(exe).map_err(|e| format!("{exe:?}: {e}"))?;
@@ -20554,11 +21768,7 @@ pub(crate) fn program_dlls(exe: &Path) -> Result<Vec<(String, String, PathBuf)>>
     while i < files.len() {
         let file = files[i];
         i += 1;
-        let mut deps = static_imports(file);
-        if file == "kernel32.dll" {
-            deps.push("kernelbase.dll");
-        }
-        for dep in deps {
+        for dep in static_imports(file) {
             if !files.contains(&dep) {
                 files.push(dep);
             }
@@ -20701,6 +21911,8 @@ fn own_devices(name: &str) -> bool {
         USB_SERIAL_SCENARIOS,
         SOUND_SCENARIOS,
         SOUND_CAPTURE_SCENARIOS,
+        PCI_SCENARIOS,
+        IOMMU_SCENARIOS,
     ]
     .iter()
     .any(|list| list.contains(&name))
@@ -21456,6 +22668,12 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("touch", "needs a screen and QEMU's virtio-multitouch-pci, touched through QMP"),
     ("usb_tablet", "needs a screen and xHCI with QEMU's usb-tablet, moved through QMP"),
     ("usb_net", "needs xHCI and a USB network adapter"),
+    ("amd_iommu_usb", "needs xHCI and a USB network adapter, and QEMU's AMD-Vi IOMMU"),
+    (
+        "amd_iommu_serial",
+        "a serial port (QEMU's second 16550 and xtask's peer on it) and QEMU's AMD-Vi IOMMU; gala-um has neither",
+    ),
+    ("amd_iommu_intremap", "needs QEMU's AMD-Vi IOMMU, its virtio-rng's MSI-X and xHCI"),
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
@@ -21601,6 +22819,15 @@ fn um_gap(s: &Scenario) -> Option<String> {
             return Some(format!(
                 "the aarch64 kernel's run of {base}'s program (gala-um runs x86-64 Linux \
                  programs: {base})"
+            ));
+        }
+        // A LINUX_ROOTS tree (a module whose host path is a directory,
+        // `target/prebuilt/radv/usr/`): gala-um's `--module=` places one
+        // file, so the tree's libraries would not be there and the run
+        // would fail with `reading ...: Is a directory`.
+        if let Some((tree, _)) = extra_modules(s.name).iter().find(|(f, _)| f.ends_with('/')) {
+            return Some(format!(
+                "a directory tree of files ({tree}): gala-um's --module= places single files"
             ));
         }
         if LX_FORKS.contains(&s.name) {
@@ -23211,6 +24438,12 @@ fn run_vm_once(
     if GPU_SCENARIOS.contains(&iso_scenario(iso)) {
         add_gpu(&mut cmd);
     }
+    if PCI_SCENARIOS.contains(&iso_scenario(iso)) {
+        add_pci_test_devices(&mut cmd, iso_scenario(iso));
+    }
+    if IOMMU_BRIDGE_SCENARIOS.contains(&iso_scenario(iso)) {
+        add_bridged_rngs(&mut cmd);
+    }
     // The sound device's output, written by QEMU and checked after the
     // run (SOUND_SCENARIOS).
     let sound_wav = SOUND_SCENARIOS.contains(&iso_scenario(iso)).then(|| iso.with_extension("wav"));
@@ -23237,9 +24470,11 @@ fn run_vm_once(
         let _ = fs::remove_file(socket);
         cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
     }
-    // Touches and absolute positions for a screen check
-    // (QMP_INPUT_SCENARIOS), over a QMP connection of their own.
-    let input_qmp = QMP_INPUT_SCENARIOS.contains(&iso_scenario(iso)).then(telemetry::qmp_socket);
+    // A screen check's input goes over a QMP connection of its own: its
+    // keys (qmp_input's `sendkey`) and, for QMP_INPUT_SCENARIOS, touches
+    // and absolute positions.
+    let input_qmp = (screen.is_some() || QMP_INPUT_SCENARIOS.contains(&iso_scenario(iso)))
+        .then(telemetry::qmp_socket);
     if let Some(socket) = &input_qmp {
         let _ = fs::remove_file(socket);
         cmd.arg("-qmp").arg(format!("unix:{},server=on,wait=off", socket.display()));
@@ -23252,6 +24487,11 @@ fn run_vm_once(
         (Some(Snap::Save(s)), Some(d)) => Some(snapshot::after_layer(d, s.name)?),
         _ => None,
     };
+    // A host client built from source is built before the machine
+    // starts: built while the guest runs, its compile counts against the
+    // scenario's run time and can use all of it (rdp_server under CI's
+    // load).
+    build_client_program(&kind)?;
     let mut child = cmd.spawn().map_err(|e| format!("failed to spawn QEMU: {e}"))?;
     let mut snap_note = String::new();
     if let (Some(Snap::Restore(r)), Some(socket)) = (snap, &snap_qmp) {
@@ -23407,6 +24647,8 @@ fn run_vm_once(
                     NetClient::HandoverNet => handover_net_client(port),
                     NetClient::Udp => udp_client(port),
                     NetClient::Kiosk(watchdog) => kiosk_client(port, &serial, &monitor, watchdog),
+                    NetClient::Rdp => rdp_client_check(port, "check"),
+                    NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
                 }
             }));
         }
@@ -23611,6 +24853,7 @@ fn run_vm_once(
                     NetClient::WebDriver => "webdriver",
                     NetClient::Wpt => "wpt",
                     NetClient::Kiosk(_) => "kiosk",
+                    NetClient::Rdp | NetClient::RdpDesktop => "rdp",
                     _ => "http",
                 }
             ),
@@ -26701,7 +27944,10 @@ const WIFI_UI_SCREEN: ScreenCheck = ScreenCheck {
             pixels: &[],
         },
         ScreenStep {
-            after: "desktop: wifi status: Couldn't connect to gala-wpa3: wrong password",
+            // Not the status line: it can come in an earlier message of
+            // the agent's than the list that gives the password box the
+            // focus back, and keys before that go to the list.
+            after: "desktop: wifi flyout: the password box has the focus again",
             input: typed!(
                 "g", "a", "l", "a", "minus", "w", "p", "a", "3", "minus", "p", "a", "s", "s", "p",
                 "h", "r", "a", "s", "e"
@@ -27042,6 +28288,47 @@ const OFFICE_EXCEL_SCREEN: ScreenCheck = ScreenCheck {
         ScreenStep { after: "", input: &["sendkey alt-f4"], pixels: &[] },
     ],
 };
+
+/// radv_wsi's window (user/radv_wsi_test), at vk_test's place: 400 x 300
+/// at (100, 100), client 398 x 266 from (101, 133). The swapchain's 200 x
+/// 120 rectangle at the client's origin is in the second frame's colour,
+/// the class's background (0x804020) right of it and below it; then a
+/// click there ends the program.
+macro_rules! radv_wsi_screen {
+    ($frame:expr) => {
+        ScreenCheck {
+            marker: "radv_wsi_test: presented",
+            steps: &[
+                ScreenStep {
+                    after: "",
+                    input: &[],
+                    pixels: &[
+                        PixelCheck::At(101 + 4, 133 + 4, $frame),
+                        PixelCheck::At(101 + 199, 133 + 119, $frame),
+                        PixelCheck::At(101 + 200, 133 + 60, 0x804020),
+                        PixelCheck::At(101 + 100, 133 + 120, 0x804020),
+                        PixelCheck::At(101 + 390, 133 + 260, 0x804020),
+                    ],
+                },
+                ScreenStep {
+                    after: "",
+                    input: &[
+                        "mouse_move -255 -94",
+                        "mouse_move -85 0",
+                        "mouse_button 1",
+                        "mouse_button 0",
+                    ],
+                    pixels: &[],
+                },
+            ],
+        }
+    };
+}
+/// On the sim device nothing executes: the frame is the zeros of the
+/// swapchain image's CPU copy, black.
+const RADV_WSI_SCREEN: ScreenCheck = radv_wsi_screen!(0x000000);
+/// On lavapipe the second frame's clear colour.
+const RADV_WSI_LVP_SCREEN: ScreenCheck = radv_wsi_screen!(0xffcc00);
 
 const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     (
@@ -27390,6 +28677,7 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     // RESOURCE_FLUSH; the second resets the device midway (gpureset=).
     ("virtio_gpu", GUI_TEST_SCREEN),
     ("virtio_gpu_reset", GUI_TEST_SCREEN),
+    ("amd_iommu_gpu", GUI_TEST_SCREEN),
     // The same on a headless desktop (`presenter=test`, a BIOS boot with
     // no screen): the pixels are the Test presenter's frame in the
     // guest's memory (`dump_frame`), not a screendump.
@@ -27426,6 +28714,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
             ],
         },
     ),
+    ("radv_wsi", RADV_WSI_SCREEN),
+    ("radv_wsi_lvp", RADV_WSI_LVP_SCREEN),
     (
         // GPU G2: d3d11_test's frame (DXVK on lavapipe), presented through
         // a DXGI swap chain into its 400 x 300 window at (100, 100),
@@ -28280,7 +29570,14 @@ const QMP_INPUT_SCREEN: (u32, u32) = (1280, 800);
 /// - `touch_move <slot> <x> <y>`: the slot's contact moves;
 /// - `touch_up <slot>`: it lifts (tracking ID -1);
 /// - `abs <x> <y>`: an absolute pointer (usb-tablet) moves there;
-/// - `abs_button <0|1>`: its left button goes up or down.
+/// - `abs_button <0|1>`: its left button goes up or down;
+/// - `sendkey <key>[-<key>...]`: the keys go down in order and up in the
+///   reverse order, all in one batch. The monitor's `sendkey` holds them
+///   for 100 ms on QEMU's clock before the release, and a host stall in
+///   that time stretches the hold the guest sees past a client's repeat
+///   delay (a Wayland client repeats keys itself, from 500 ms: GIMP's
+///   search field read "invvert"). In one batch the release reaches the
+///   device with the press, whatever the host does.
 fn qmp_input(command: &str) -> Result<Option<String>> {
     let words: Vec<&str> = command.split_whitespace().collect();
     let number = |i: usize| -> Result<i64> {
@@ -28305,6 +29602,23 @@ fn qmp_input(command: &str) -> Result<Option<String>> {
     };
     let (w, h) = QMP_INPUT_SCREEN;
     Ok(Some(match words.first().copied() {
+        Some("sendkey") => {
+            let [_, keys] = words[..] else {
+                return Err(format!("{command:?}: one key or key combination (no hold time)"));
+            };
+            let key = |name: &str, down: bool| {
+                format!(
+                    "{{\"type\":\"key\",\"data\":{{\"down\":{down},\"key\":{{\"type\":\"qcode\",\"data\":\"{name}\"}}}}}}"
+                )
+            };
+            let names: Vec<&str> = keys.split('-').collect();
+            if names.iter().any(|n| n.is_empty()) {
+                return Err(format!("unreadable input command {command:?}"));
+            }
+            let downs = names.iter().map(|n| key(n, true));
+            let ups = names.iter().rev().map(|n| key(n, false));
+            downs.chain(ups).collect::<Vec<_>>().join(",")
+        }
         Some(kind @ ("touch_down" | "touch_move")) => {
             let slot = number(1)?;
             let (x, y) = (axis(number(2)?, w)?, axis(number(3)?, h)?);
@@ -28338,7 +29652,8 @@ fn qmp_input(command: &str) -> Result<Option<String>> {
 /// a move is REL_X, REL_Y and SYN_REPORT whatever its size and with an
 /// axis 0, and a wheel notch three more; a change of the buttons is a
 /// key event per button changed and a SYN_REPORT; a key is pressed and
-/// released, each with its SYN_REPORT (E0 keys the same). A command this
+/// released, each with its SYN_REPORT (E0 keys the same) through the
+/// monitor, and `qmp_input`'s batch has one SYN_REPORT. A command this
 /// does not know is refused.
 fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -28360,7 +29675,9 @@ fn virtio_events(command: &str, buttons: &mut u8) -> Result<(u64, u64)> {
             *buttons = b;
             Ok((0, if changed > 0 { changed + 1 } else { 0 }))
         }
-        Some("sendkey") if words.len() == 2 => Ok((4 * words[1].split('-').count() as u64, 0)),
+        // A key combination goes through `qmp_input` as one batch: each
+        // key's press and release, and one SYN_REPORT for the batch.
+        Some("sendkey") if words.len() == 2 => Ok((2 * words[1].split('-').count() as u64 + 1, 0)),
         // virtio-multitouch-pci (`qmp_input`): a contact's begin, update
         // or end is ABS_MT_SLOT and ABS_MT_TRACKING_ID, each position
         // one ABS_MT_POSITION event, the command a SYN_REPORT.
@@ -29000,7 +30317,8 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
 
 /// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
 /// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
-const USB_NET_SCENARIOS: &[&str] = &["usb_net", "usb_dhcp_link", "nic_hotplug_test"];
+const USB_NET_SCENARIOS: &[&str] =
+    &["usb_net", "usb_dhcp_link", "nic_hotplug_test", "amd_iommu_usb"];
 
 /// QEMU's usb-net on netdev `n0`, on its own xHCI controller: device
 /// `nic0`, with the MAC address QEMU gives its first card (one added
@@ -29030,7 +30348,7 @@ const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input", "usb_tablet"];
 /// Scenarios whose keyboard and mouse are QEMU's usb-kbd and usb-mouse on
 /// an xHCI controller (ROADMAP HW step 2): on the root hub's ports, no hub
 /// between (the kernel drives none).
-const USB_INPUT_SCENARIOS: &[&str] = &["usb_input"];
+const USB_INPUT_SCENARIOS: &[&str] = &["usb_input", "amd_iommu_intremap"];
 
 /// Scenarios whose pointer is QEMU's usb-tablet (an absolute pointer, a
 /// HID report descriptor with absolute X and Y) on an xHCI controller.
@@ -29130,7 +30448,7 @@ fn add_two_nets(cmd: &mut Command, port: u16) -> Result {
 /// Scenarios whose machine has a second serial port (COM2: QEMU's
 /// second `-serial`, a 16550 at I/O 0x2f8, IRQ 3) on xtask's serial peer
 /// (`SerialPeer`).
-const SERIAL_SCENARIOS: &[&str] = &["serial_test", "lx_serial"];
+const SERIAL_SCENARIOS: &[&str] = &["serial_test", "lx_serial", "amd_iommu_serial"];
 
 /// Scenarios whose machine has a USB serial adapter, QEMU's usb-serial
 /// (an FTDI FT232: `USB_SERIAL_DEVICE`) on its own xHCI controller,
@@ -29393,7 +30711,62 @@ fn add_dhcp_card(cmd: &mut Command, scenario: &str) {
 
 /// Scenarios whose guest fetches `http://10.0.2.100/` from the host
 /// (`add_host_page_net`).
-const HOST_PAGE_SCENARIOS: &[&str] = &["hostnet", "chromium_host", "chromium_wpt", "linux_menu"];
+const HOST_PAGE_SCENARIOS: &[&str] = &[
+    "hostnet",
+    "chromium_host",
+    "chromium_wpt",
+    "linux_menu",
+    "update_refused_expired",
+    "update_refused_keys",
+    "update_refused_tampered",
+    "update_refused_rollback",
+    "update_refused_otherkey",
+    "update_refused_floor",
+    "update_staged",
+    "update_handover",
+];
+
+/// The scenarios of gala's updater (user/update_test, ROADMAP R8): their
+/// image ships UPDATE_ROOT as the updater's trusted root, and serve-page
+/// serves their feeds (`feed::update_feeds`, made with the image) at
+/// `http://10.0.2.100/<feed>/`.
+const UPDATE_SCENARIOS: &[&str] = &[
+    "update_refused_expired",
+    "update_refused_keys",
+    "update_refused_tampered",
+    "update_refused_rollback",
+    "update_refused_otherkey",
+    "update_refused_floor",
+    "update_staged",
+    "update_handover",
+];
+
+/// The root the update scenarios' images ship (their feeds' first root;
+/// every scenario's feeds have the same keys).
+const UPDATE_ROOT: &str = "target/update/update-root.json";
+
+/// Where scenario `name`'s update feeds are.
+fn update_feed_dir(name: &str) -> PathBuf {
+    root().join("target/update").join(name)
+}
+
+/// Makes scenario `name`'s update feeds (`feed::update_feeds`) around
+/// `kernel`, now (their timestamps last a day), and the root its image
+/// ships, written whole before it replaces the last one (another
+/// scenario's image may be reading it; its keys are the same).
+fn make_update_feeds(name: &str, kernel: &Path) -> Result {
+    let scenario = name.strip_prefix("test-").unwrap_or(name);
+    let out = update_feed_dir(scenario);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    feed::update_feeds(&out, kernel, now)?;
+    let shipped = root().join(UPDATE_ROOT);
+    let tmp = shipped.with_extension(format!("{}.{scenario}.tmp", std::process::id()));
+    fs::copy(out.join("update-root.json"), &tmp).map_err(|e| format!("{tmp:?}: {e}"))?;
+    fs::rename(&tmp, &shipped).map_err(|e| format!("{shipped:?}: {e}"))
+}
 
 /// The page `serve-page` serves (user/hostnet_test checks it byte for
 /// byte).
@@ -29431,6 +30804,13 @@ fn host_page_fwd(cmd: &mut Command, log: &Path) -> Result<String> {
     // linux_menu: the suggested distributions' stand-ins, by file name,
     // held part-way until the screen check has seen the progress
     // (HELD_DOWNLOADS).
+    // The update scenarios: their feeds, by path.
+    let log_name = log.to_string_lossy();
+    if let Some(name) =
+        UPDATE_SCENARIOS.iter().filter(|n| log_name.contains(*n)).max_by_key(|n| n.len())
+    {
+        cmd.env("XTASK_SERVE_FEED", update_feed_dir(name).join("feeds"));
+    }
     if log.to_string_lossy().contains("linux_menu") {
         cmd.env("XTASK_SERVE_DIR", linux_menu_rootfs()?);
         let release = log.with_extension("release");
@@ -29463,6 +30843,34 @@ fn serve_page() -> Result {
         && let Ok(mut log) = fs::OpenOptions::new().append(true).create(true).open(path)
     {
         let _ = writeln!(log, "xtask: serve-page: {first:?}");
+    }
+    // XTASK_SERVE_FEED: the update scenarios' feeds, a file by its path
+    // under the directory (`/<feed>/<path>`), 404 for one not there.
+    if let Some(dir) = env::var_os("XTASK_SERVE_FEED") {
+        let target = first.split(' ').nth(1).unwrap_or("");
+        let path = target.split('?').next().unwrap_or("").trim_start_matches('/');
+        let ok = !path.is_empty()
+            && path.split('/').all(|c| !c.is_empty() && !c.starts_with('.') && !c.contains('\\'));
+        let file = ok.then(|| Path::new(&dir).join(path)).filter(|p| p.is_file());
+        let mut out = std::io::stdout().lock();
+        let (status, data) = match &file {
+            Some(p) => ("200 OK", fs::read(p).map_err(|e| format!("reading {p:?}: {e}"))?),
+            None => ("404 Not Found", Vec::new()),
+        };
+        if let Ok(path) = env::var("XTASK_SERVE_PAGE_LOG")
+            && let Ok(mut log) = fs::OpenOptions::new().append(true).create(true).open(path)
+        {
+            let _ = writeln!(log, "xtask: serve-page: {status}, {} bytes", data.len());
+        }
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        );
+        return out
+            .write_all(head.as_bytes())
+            .and_then(|()| out.write_all(&data))
+            .and_then(|()| out.flush())
+            .map_err(|e| e.to_string());
     }
     // A file of XTASK_SERVE_DIR named by the request's last component
     // (linux_menu's rootfs tarballs), else the page.
@@ -29505,6 +30913,138 @@ fn serve_page() -> Result {
     out.write_all(response.as_bytes()).and_then(|()| out.flush()).map_err(|e| e.to_string())
 }
 
+/// Scenarios with QEMU's PCI test devices (`add_pci_test_devices`; the
+/// kernel's `pcitest=` checks, ROADMAP AMD's prerequisites), and of those
+/// the one on i440fx (`pc`: no MCFG, configuration space through ports
+/// 0xcf8/0xcfc alone; `PC_MACHINE_SCENARIOS`).
+const PCI_SCENARIOS: &[&str] = &[
+    "pci_ecam",
+    "pci_bar64",
+    "wc_map",
+    "msix_test",
+    "pci_ports",
+    "arm_pci_ecam",
+    "arm_pci_bar64",
+    "arm_wc_map",
+    "amd_iommu",
+    "amd_iommu_fault",
+    "amd_iommu_intremap",
+    "amd_iommu_intremap_fault",
+    "amd_iommu_nointremap",
+    "amd_iommu_intremap_absent",
+];
+
+/// Scenarios whose machine has QEMU's AMD-Vi IOMMU (`add_iommu`;
+/// ARCHITECTURE "DMA remapping (AMD-Vi)").
+const IOMMU_SCENARIOS: &[&str] = &[
+    "amd_iommu",
+    "amd_iommu_fault",
+    "amd_iommu_net",
+    "amd_iommu_disk",
+    "amd_iommu_gpu",
+    "amd_iommu_ahci",
+    "amd_iommu_nvme",
+    "amd_iommu_usb",
+    "amd_iommu_alias",
+    "amd_iommu_intremap",
+    "amd_iommu_intremap_fault",
+    "amd_iommu_nointremap",
+    "amd_iommu_serial",
+    "amd_iommu_intremap_absent",
+];
+
+/// IOMMU scenarios whose QEMU does not remap interrupts
+/// (`intremap=off`).
+const IOMMU_WITHOUT_INTREMAP: &[&str] = &["amd_iommu_intremap_absent"];
+
+/// IOMMU scenarios with devices behind PCI bridges (`add_bridged_rngs`).
+const IOMMU_BRIDGE_SCENARIOS: &[&str] = &["amd_iommu_alias"];
+
+/// Virtio-rngs behind PCI bridges: two behind a PCIe-to-PCI bridge (on a
+/// root port; its bus's requests carry the secondary bus's device 0) and
+/// one behind a conventional pci-bridge on the root bus (its bus's carry
+/// the bridge's own id), each sent through the IOMMU (IOMMU_VIRTIO_DEVICES'
+/// globals) - QEMU's IVRS lists both buses as alias ranges.
+fn add_bridged_rngs(cmd: &mut Command) {
+    cmd.args(["-device", "pcie-root-port,id=gala_rp9,chassis=9"]);
+    cmd.args(["-device", "pcie-pci-bridge,id=gala_pb,bus=gala_rp9"]);
+    cmd.args(["-device", "virtio-rng-pci,bus=gala_pb,addr=3"]);
+    cmd.args(["-device", "virtio-rng-pci,bus=gala_pb,addr=5"]);
+    cmd.args(["-device", "pci-bridge,id=gala_cb,chassis_nr=5"]);
+    cmd.args(["-device", "virtio-rng-pci,bus=gala_cb,addr=4"]);
+}
+
+/// The virtio devices xtask gives a machine, each made to send its DMA
+/// through the IOMMU in IOMMU_SCENARIOS (`iommu_platform=on`: QEMU's
+/// virtio devices otherwise reach guest memory directly, whatever the
+/// IOMMU's tables say, and offer VIRTIO_F_ACCESS_PLATFORM only with it),
+/// and modern-only (`disable-legacy=on`), which iommu_platform needs.
+const IOMMU_VIRTIO_DEVICES: &[&str] = &[
+    "virtio-net-pci",
+    "virtio-blk-pci",
+    "virtio-gpu-pci",
+    "virtio-serial-pci",
+    "virtio-rng-pci",
+    "virtio-sound-pci",
+    "virtio-keyboard-pci",
+    "virtio-mouse-pci",
+    "virtio-tablet-pci",
+    "virtio-multitouch-pci",
+];
+
+/// QEMU's AMD-Vi IOMMU (`amd-iommu` on q35: its own PCI function at
+/// 00:02.0 and an IVRS the firmware passes on), before the devices it
+/// translates for, and those devices' DMA through it.
+fn add_iommu(cmd: &mut Command, scenario: &str) {
+    // dma-remap=on: without it (QEMU's default) a device's DMA is not
+    // walked through its domain's tables at all (WORKFLOW pitfall).
+    // intremap=on: its interrupt remapping, which gala's MSIs for a
+    // translated device need (their data is an IRTE's index); its
+    // default, auto, is on under TCG but is not to be counted on.
+    // kernel-irqchip=split: under KVM, the I/O APIC in QEMU, where its
+    // messages can reach the IOMMU (TCG has no kernel irqchip and takes
+    // the option as it is; not measured under KVM: WORKFLOW).
+    // A scenario of IOMMU_WITHOUT_INTREMAP has it off: an IVRS that
+    // names no I/O APIC (WORKFLOW).
+    let intremap = if IOMMU_WITHOUT_INTREMAP.contains(&scenario) { "off" } else { "on" };
+    cmd.arg("-device").arg(format!("amd-iommu,dma-remap=on,intremap={intremap}"));
+    cmd.args(["-machine", "kernel-irqchip=split"]);
+    for device in IOMMU_VIRTIO_DEVICES {
+        cmd.arg("-global").arg(format!("{device}.iommu_platform=on"));
+        // QEMU refuses iommu_platform on a legacy or transitional device
+        // ("VIRTIO_F_IOMMU_PLATFORM was supported by neither legacy nor
+        // transitional device"): modern-only, which is all gala drives.
+        cmd.arg("-global").arg(format!("{device}.disable-legacy=on"));
+    }
+}
+
+/// Scenarios on QEMU's i440fx machine (`pc`) instead of q35.
+const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports"];
+
+/// The size of ivshmem-plain's 64-bit BAR: a Radeon AI PRO R9700's VRAM
+/// with resizable BAR (ARCHITECTURE "AMD compute driver"), backed by RAM
+/// QEMU reserves nothing for (`reserve=off`: only the pages the guest
+/// touches are the host's). pci-testdev's `membar` would do, but QEMU
+/// 11.1 refuses one above 8 GiB.
+const PCI_TEST_BAR: &str = "32G";
+
+/// QEMU's PCI test devices: a PCI Express root port with a virtio-rng
+/// behind it (AER on: both have extended capabilities; the virtio-rng has
+/// MSI-X), and an ivshmem-plain whose BAR 2 is 64-bit, prefetchable and
+/// `PCI_TEST_BAR` long, which the firmware places above 4 GiB. On i440fx
+/// (no PCI Express) the virtio-rng is on the root bus.
+fn add_pci_test_devices(cmd: &mut Command, scenario: &str) {
+    if PC_MACHINE_SCENARIOS.contains(&scenario) {
+        cmd.args(["-device", "virtio-rng-pci"]);
+    } else {
+        cmd.args(["-device", "pcie-root-port,id=gala_rp1,chassis=1"]);
+        cmd.args(["-device", "virtio-rng-pci,bus=gala_rp1,aer=on"]);
+    }
+    cmd.arg("-object")
+        .arg(format!("memory-backend-ram,id=gala_bar,size={PCI_TEST_BAR},reserve=off"));
+    cmd.args(["-device", "ivshmem-plain,memdev=gala_bar"]);
+}
+
 /// A virtio-gpu (modern virtio-pci) as the only display, at 1280 x 800
 /// (its preferred mode, which GET_DISPLAY_INFO and the EDID report).
 fn add_gpu(cmd: &mut Command) {
@@ -29530,7 +31070,9 @@ enum Controller {
 const DISK_CONTROLLERS: &[(&str, Controller)] = &[
     ("disk_test_ahci", Controller::Ahci),
     ("disk_reset_ahci", Controller::Ahci),
+    ("amd_iommu_ahci", Controller::Ahci),
     ("disk_test_nvme", Controller::Nvme),
+    ("amd_iommu_nvme", Controller::Nvme),
     ("disk_reset_nvme", Controller::Nvme),
     ("persist_nvme", Controller::Nvme),
     ("hwreport_uefi", Controller::UsbStorage),
@@ -29675,6 +31217,36 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         earlier_fail: false,
     },
     DiskScenario {
+        // disk_test with virtio-blk in an IOMMU domain (IOMMU_SCENARIOS).
+        name: "amd_iommu_disk",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // disk_test on AHCI in an IOMMU domain (IOMMU_SCENARIOS).
+        name: "amd_iommu_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // disk_test on NVMe in an IOMMU domain (IOMMU_SCENARIOS).
+        name: "amd_iommu_nvme",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_test_setup,
+        check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
         // R1 invariant 4: the device is reset under the driver mid-test.
         name: "disk_reset",
         size: 16 << 20,
@@ -29764,6 +31336,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
     DiskScenario {
         // R9 (a): the volume handed over between kernels.
         name: "handover_disk",
+        size: 32 << 20,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // The updater's handover and commit (user/update_test).
+        name: "update_handover",
         size: 32 << 20,
         host_mib: None,
         setup: |_| {},
@@ -31611,6 +33193,41 @@ fn office_source() -> Result<PathBuf> {
     ))
 }
 
+/// Fetches AMDGPU_FIRMWARE into `target/prebuilt/amdgpu-firmware/` (a
+/// file already there with its pinned SHA-256 is kept) and returns the
+/// directory: the root of a linux-firmware tree holding those files.
+fn fetch_amdgpu_firmware() -> Result<PathBuf> {
+    let dir = root().join("target/prebuilt/amdgpu-firmware");
+    for (path, sum) in AMDGPU_FIRMWARE {
+        let file = dir.join(path);
+        let sha = |f: &Path| -> Result<String> {
+            let out =
+                Command::new("sha256sum").arg(f).output().map_err(|e| format!("sha256sum: {e}"))?;
+            Ok(String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string())
+        };
+        if file.exists() && sha(&file)? == *sum {
+            continue;
+        }
+        let parent = file.parent().ok_or("no parent")?;
+        fs::create_dir_all(parent).map_err(|e| format!("creating {parent:?}: {e}"))?;
+        let part = file.with_extension("part");
+        let url = format!("{AMDGPU_FIRMWARE_URL}/{path}?id={AMDGPU_FIRMWARE_COMMIT}");
+        eprintln!("xtask: fetching {url} (linux-firmware {AMDGPU_FIRMWARE_TAG})");
+        run_cmd(Command::new("curl").args(["-sSfL", "--retry", "5", "-o"]).arg(&part).arg(&url))?;
+        let got = sha(&part)?;
+        if got != *sum {
+            let _ = fs::remove_file(&part);
+            return Err(format!("{url}: SHA-256 {got}, pinned {sum}"));
+        }
+        fs::rename(&part, &file).map_err(|e| format!("moving {part:?}: {e}"))?;
+    }
+    Ok(dir)
+}
+
 /// `cargo xtask office-source [--pin]`: fetches OFFICE_SOURCE into the
 /// cache (about 2.4 GB; a file already there is kept), checking each
 /// file's SHA-256; `--pin` prints the table with the checksums of what it
@@ -31762,9 +33379,12 @@ fn serve(release: bool, args: &[String]) -> Result {
         Some(p) => p.parse().map_err(|_| usage)?,
         None => 8080,
     };
-    // `serve sshd`: sshd as a server (sshd_server) on host port 2222.
+    // `serve sshd`: sshd as a server (sshd_server) on host port 2222;
+    // `serve rdp`: gala's RDP server with the shell's desktop
+    // (rdp_desktop) on host port 3389.
     let (name, port) = match name.as_str() {
         "sshd" => ("sshd_server", if port == 8080 { 2222 } else { port }),
+        "rdp" => ("rdp_desktop", if port == 8080 { 3389 } else { port }),
         n => (n, port),
     };
     let s = scenarios()
@@ -32921,6 +34541,52 @@ fn ssh_server_client(port: u16) -> Result {
     Ok(())
 }
 
+/// Builds the host client a scenario's NetClient needs when it is one of
+/// xtask's own (xtask/rdp_client, IronRDP's client), before QEMU starts
+/// (run_vm_once).
+fn build_client_program(kind: &NetClient) -> Result {
+    if !matches!(kind, NetClient::Rdp | NetClient::RdpDesktop) {
+        return Ok(());
+    }
+    // A workspace of its own (its Cargo.toml), built into the main
+    // target directory.
+    let mut build = cargo();
+    build.args([
+        "build",
+        "--quiet",
+        "--release",
+        "--manifest-path",
+        "xtask/rdp_client/Cargo.toml",
+        "--target-dir",
+    ]);
+    build.arg(target_dir());
+    run_cmd(&mut build).map_err(|e| format!("building xtask/rdp_client: {e}"))?;
+    Ok(())
+}
+
+/// The RDP scenarios' client: xtask/rdp_client (IronRDP's client),
+/// built for the host before the machine starts (build_client_program), run as
+/// `rdp_client <mode> <port>`; its step lines go to xtask's output, and
+/// into the failure when one fails.
+fn rdp_client_check(port: u16, mode: &str) -> Result {
+    let program = target_dir().join("release").join("rdp_client");
+    let out = Command::new("timeout")
+        .arg("1500")
+        .arg(&program)
+        .args([mode, &port.to_string()])
+        .output()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    let text =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    for line in text.lines() {
+        eprintln!("xtask: {line}");
+    }
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(format!("rdp_client {mode} failed ({}):\n{text}", out.status))
+}
+
 /// The host's ssh as `user` (galatest: a standard user; galaadmin: an
 /// administrator, user/kiosk_test/galaadmin.regseed) with the test key,
 /// running `command`: its exit code, standard output and error.
@@ -34002,9 +35668,16 @@ fn judge_log_inner(
             Err("a process address space was not freed".into())
         }
         // A user/lx program: its output and exit status exactly as real
-        // Linux's (its expected.txt).
+        // Linux's (its expected.txt); a Linux test built for Windows: its
+        // lines that must be Linux's.
         _ => {
-            lx_expect::check_boot(scenario.name, twin_base(scenario.name), scenario.cmdline, serial)
+            lx_expect::check_boot(
+                scenario.name,
+                twin_base(scenario.name),
+                scenario.cmdline,
+                serial,
+            )?;
+            lx_expect::check_windows_twin(scenario.name, serial)
         }
     }
 }
@@ -35128,9 +36801,11 @@ fn system_modules() -> Vec<(&'static str, &'static str)> {
 
 /// `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]`.
 fn release_tree_cli(release: bool, args: &[String]) -> Result {
-    let usage = "usage: cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]";
+    let usage = "usage: cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release] \
+                 [--feed <feed dir> --feed-url <URL>]";
     let mut dir = None;
     let mut aarch64 = false;
+    let (mut feed, mut url) = (None, None);
     let mut it = args.iter().filter(|a| *a != "--release");
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -35139,22 +36814,49 @@ fn release_tree_cli(release: bool, args: &[String]) -> Result {
                 Some("aarch64") => aarch64 = true,
                 other => return Err(format!("--arch: x86_64 or aarch64, not {other:?}")),
             },
+            "--feed" => feed = Some(Path::new(it.next().ok_or(usage)?)),
+            "--feed-url" => url = Some(it.next().ok_or(usage)?.as_str()),
             a if a.starts_with("--") || dir.is_some() => return Err(usage.into()),
             a => dir = Some(a),
         }
     }
-    release_tree(release, aarch64, Path::new(dir.ok_or(usage)?))
+    let feed = match (feed, url) {
+        (Some(f), Some(u)) => Some((f, u)),
+        (None, None) => None,
+        _ => return Err(format!("--feed and --feed-url go together ({usage})")),
+    };
+    release_tree(release, aarch64, Path::new(dir.ok_or(usage)?), feed)
 }
 
-/// `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]`:
+/// What a release tree ships for the updater (`gala system update`,
+/// ARCHITECTURE "The updater"), written by `release_tree --feed`: the
+/// feed's latest root (the updater's first trust) and the feed's URL.
+const RELEASE_UPDATE_ROOT: &str = "target/update-release/update-root.json";
+const RELEASE_UPDATE_FEED: &str = "target/update-release/update-feed.txt";
+
+/// The release a tree made against `feed` is (its latest release + 1, or
+/// 1 for an empty feed) and its rollback floor: the release itself, so a
+/// machine that has run it refuses every older one.
+fn next_release(feed: &Path) -> Result<trust::Signing> {
+    let latest = feed::latest_release(feed)?;
+    let number = latest.map_or(1, |r| r.number + 1);
+    Ok(trust::Signing { release: number, floor: number, ..trust::DEFAULT })
+}
+
+/// `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]
+/// [--feed <feed dir> --feed-url <URL>]`:
 /// the files of a release (what the update feed publishes, ARCHITECTURE
 /// "The update feed"): the image tree `make_iso` stages, with the kernel,
 /// system_modules, Limine, the sealed config and the signed manifest, and
 /// no test programs, test DLLs or scenario modules. The kernel command
 /// line is `release_cmdline`'s (the address from DHCP). aarch64's has the
 /// aarch64 kernel, the DLLs' ARM64 builds and `EFI/BOOT/BOOTAA64.EFI`.
-/// `dir` must not exist or be empty.
-fn release_tree(release: bool, aarch64: bool, dir: &Path) -> Result {
+/// `dir` must not exist or be empty. With `--feed` (the feed's metadata,
+/// pulled) the release is the feed's next (`next_release`), its manifest
+/// signed with the release key (`trust::release_key`), and it ships the
+/// feed's latest root and `--feed-url` for the updater; without, it is
+/// release 1 and ships no updater configuration.
+fn release_tree(release: bool, aarch64: bool, dir: &Path, feed: Option<(&Path, &str)>) -> Result {
     if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{}: not empty (release-tree writes a new tree)", dir.display()));
     }
@@ -35179,13 +36881,35 @@ fn release_tree(release: bool, aarch64: bool, dir: &Path) -> Result {
         }
         run_cmd(&mut cmd)?;
     }
-    let modules = system_modules();
+    let mut modules = system_modules();
+    let mut signing = trust::DEFAULT;
+    if let Some((feed, url)) = feed {
+        signing = next_release(feed)?;
+        let root_file = feed::latest_root(feed)?
+            .ok_or_else(|| format!("{}: an empty feed has no root to ship", feed.display()))?;
+        let out = root().join(RELEASE_UPDATE_ROOT);
+        if let Some(d) = out.parent() {
+            fs::create_dir_all(d).map_err(|e| format!("creating {d:?}: {e}"))?;
+        }
+        fs::write(&out, &root_file).map_err(|e| format!("writing {out:?}: {e}"))?;
+        let url_file = root().join(RELEASE_UPDATE_FEED);
+        fs::write(&url_file, format!("{url}\n")).map_err(|e| format!("{url_file:?}: {e}"))?;
+        modules.push((RELEASE_UPDATE_ROOT, "Windows/System32/gala"));
+        modules.push((RELEASE_UPDATE_FEED, "Windows/System32/gala"));
+        eprintln!(
+            "xtask: release tree: release {} (floor {}), the next of {}; it ships the feed's \
+             latest root and {url} for the updater",
+            signing.release,
+            signing.floor,
+            feed.display()
+        );
+    }
     make_iso_unchecked(
         release,
         release_image_name(aarch64),
         release_cmdline(aarch64),
         &modules,
-        &trust::DEFAULT,
+        &signing,
         Output::ReleaseTree(dir),
     )?;
     let files = tree_size(dir);
@@ -35786,9 +37510,15 @@ fn docker_test(args: &[String]) -> Result {
     let qemu_cache = host_home().join(".cache/gala-qemu-docker");
     fs::create_dir_all(&qemu_cache).map_err(|e| format!("{}: {e}", qemu_cache.display()))?;
     let qemu_mount = format!("{}:/root/.cache/gala-qemu", qemu_cache.display());
+    // Mesa's builds (`cargo xtask mesa`) likewise: built in the image,
+    // against its libraries, and kept between runs.
+    let mesa_cache = host_home().join(".cache/gala-mesa-docker");
+    fs::create_dir_all(&mesa_cache).map_err(|e| format!("{}: {e}", mesa_cache.display()))?;
+    let mesa_mount = format!("{}:/root/.cache/gala-mesa", mesa_cache.display());
     let container = |cmd: &mut Command| {
         cmd.args(["run", "--rm", "-v"]).arg(format!("{}:/work", root().display()));
         cmd.arg("-v").arg(&qemu_mount);
+        cmd.arg("-v").arg(&mesa_mount);
         if host_network {
             cmd.args(["--network", "host"]);
         }
@@ -36644,9 +38374,9 @@ mod ps2_pace {
         assert_eq!(virtio_events("mouse_button 6", &mut b), Ok((0, 4)));
         assert_eq!(virtio_events("mouse_button 0", &mut b), Ok((0, 3)));
         assert_eq!(virtio_events("mouse_button 0", &mut b), Ok((0, 0)));
-        assert_eq!(virtio_events("sendkey a", &mut b), Ok((4, 0)));
-        assert_eq!(virtio_events("sendkey ctrl-alt-delete", &mut b), Ok((12, 0)));
-        assert_eq!(virtio_events("sendkey kp_enter", &mut b), Ok((4, 0)));
+        assert_eq!(virtio_events("sendkey a", &mut b), Ok((3, 0)));
+        assert_eq!(virtio_events("sendkey ctrl-alt-delete", &mut b), Ok((7, 0)));
+        assert_eq!(virtio_events("sendkey kp_enter", &mut b), Ok((3, 0)));
         assert!(virtio_events("screendump x", &mut b).is_err());
     }
 
@@ -36690,6 +38420,40 @@ mod ps2_pace {
 
     /// Every screen step's input is a command whose bytes are known and
     /// fit QEMU's queue.
+    /// A key combination is one batch: the presses in order, then the
+    /// releases in reverse, so no time passes between press and release
+    /// in the guest whatever the host does (a Wayland client repeats a
+    /// key held 500 ms).
+    #[test]
+    fn qmp_input_sends_a_key_s_press_and_release_together() {
+        let key = |name: &str, down: bool| {
+            format!(
+                r#"{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"{name}"}}}}}}"#
+            )
+        };
+        assert_eq!(
+            qmp_input("sendkey v"),
+            Ok(Some(format!("{},{}", key("v", true), key("v", false))))
+        );
+        assert_eq!(
+            qmp_input("sendkey ctrl-shift-q"),
+            Ok(Some(
+                [
+                    key("ctrl", true),
+                    key("shift", true),
+                    key("q", true),
+                    key("q", false),
+                    key("shift", false),
+                    key("ctrl", false),
+                ]
+                .join(",")
+            ))
+        );
+        assert!(qmp_input("sendkey v 100").is_err(), "a hold time is the monitor's");
+        assert!(qmp_input("sendkey ctrl--q").is_err());
+        assert_eq!(qmp_input("mouse_move 1 2"), Ok(None));
+    }
+
     #[test]
     fn qmp_input_puts_pixels_on_qemus_absolute_axis() {
         // The screen's corners are the axis' ends; (300, 250) lands back
@@ -36930,11 +38694,18 @@ mod health {
     fn a_twin_drops_the_x64_only_lines() {
         let twin = scenarios().iter().find(|s| s.name == "arm_import_cost").unwrap();
         let base = scenarios().iter().find(|s| s.name == "import_cost").unwrap();
+        // Each x64-only line its scenario has is gone from the twin, and
+        // nothing else is (a line the scenario lacks is not a twin's
+        // business: TWIN_X64_ONLY lists lines of several scenarios).
+        let mut dropped = 0;
         for line in TWIN_X64_ONLY {
-            assert!(base.expect.contains(line), "{line}");
+            if base.expect.contains(line) {
+                dropped += 1;
+            }
             assert!(!twin.expect.contains(line), "{line}");
         }
-        assert_eq!(twin.expect.len(), base.expect.len() - 1);
+        assert!(dropped > 0, "import_cost has none of TWIN_X64_ONLY's lines");
+        assert_eq!(twin.expect.len(), base.expect.len() - dropped);
     }
 
     #[test]

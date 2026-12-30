@@ -348,6 +348,21 @@ impl OwnedPages {
         })
     }
 
+    /// The first `len` bytes of the pages, read-only for as long as the
+    /// kernel runs: the pages are never freed or written again (a staged
+    /// release's manifest and kernel, trust::stage; one the previous
+    /// kernel kept for this one). None if `len` is beyond them.
+    pub fn leak(self, len: u64) -> Option<&'static [u8]> {
+        if len > self.len {
+            return None;
+        }
+        // SAFETY: owned RAM (see the type), HHDM-mapped. `self` is
+        // consumed, so nothing can free or write the frames through it;
+        // the caller keeps them for the rest of this kernel's run (and
+        // the handover carves them out of the next kernel's free memory).
+        Some(unsafe { phys_mut(self.phys, len) })
+    }
+
     /// Reads into `buf` from `offset` (false if out of range).
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
         self.with_bytes(|bytes| {
@@ -514,6 +529,8 @@ pub fn quiesce_and_jump(p: &Prepared, record_phys: u64, others: &[(u32, u32)]) -
     }
     // No other CPU runs kernel code now; stop the devices' DMA.
     crate::arch::virtio::reset_all();
+    // The IOMMUs off: the next kernel reuses their tables' memory.
+    crate::iommu::shutdown();
     let kernel_root = paging::kernel_root();
     // SAFETY: interrupts are off, every other CPU is parked, and the
     // devices are reset: nothing uses this kernel's memory any more. The

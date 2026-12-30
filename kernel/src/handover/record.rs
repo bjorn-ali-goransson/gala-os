@@ -145,6 +145,12 @@ pub mod tag {
     /// boot table from it as the first did (ARCHITECTURE "The boot
     /// volume"). Optional: a reader that skips it serves none.
     pub const BOOT_VOLUME: u32 = 39;
+    /// The release the next kernel is part of when an update staged it
+    /// (ARCHITECTURE "The updater"): one range (physical address, length
+    /// in bytes) of its signed manifest, kept for good like the kernel
+    /// file. The next kernel verifies it and runs as that release.
+    /// Optional: a reader that skips it runs as the boot's release.
+    pub const RELEASE: u32 = 40;
 }
 
 /// What a kept physical range is (KEPT section).

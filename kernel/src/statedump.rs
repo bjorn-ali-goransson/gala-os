@@ -62,6 +62,9 @@ pub fn full_dump() {
     // and the USB controller's ports and devices.
     crate::net::tcp::dump();
     crate::usb::dump();
+    // The IOMMUs: each unit's state, each domain's device and pages, the
+    // faults (the event logs read first).
+    crate::iommu::dump();
     // The sound device and each open stream: its process, state and
     // position, underruns (ROADMAP SND).
     crate::sound::dump();
@@ -81,6 +84,9 @@ pub fn full_dump() {
     if crate::nt::sharedgpu::any_open() {
         info!("statedump: shared gpu resources: {}", crate::nt::sharedgpu::Summary);
     }
+    // Every handle to a GPU object (\Device\Gpu0's opens and exports;
+    // the render node's descriptors are the Linux lines').
+    crate::nt::gpu::dump();
     // wlanapi's sessions: what each is registered for, what is queued,
     // and whether a notification thread is waiting (ROADMAP WF).
     if crate::nt::wlan::any_open() {

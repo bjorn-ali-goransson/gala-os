@@ -82,17 +82,17 @@ export const componentGroups: ComponentGroup[] = [
         name: "Signed system images",
         path: "kernel/src/trust",
         status: "works",
-        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The images offered for download are each signed with a key made for that build and numbered release 1, so the floor does not yet refuse an older one; a release signing key comes with the updater.",
+        what: "Every boot file is checked against its hash, an Ed25519-signed manifest is checked by the kernel and before every handover, and a rollback floor refuses older images. The releases on the update feed are signed with one release key, which their kernels trust, and numbered in order. The images offered for download are still each signed with a key made for that build and numbered release 1, so their floor does not yet refuse an older one.",
       },
       {
         name: "Over-the-air updates",
         status: "building",
-        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. The updater inside gala, which takes each release, checks it and hands it to the kernel handover so that a machine updates with no reboot and no visit, is being built.",
+        what: "Every release is published to a signed update feed (TUF metadata, Ed25519 keys) at updates.gala-os.com. gala system update fetches a newer release and checks it against the feed's signatures, then the kernel checks it against the release key and the rollback floor, takes its new kernel by a handover with the programs running, and keeps the new floor only once the new release has checked itself. Today it swaps the kernel alone and runs only where the boot allows a handover: the desktop is not carried across one yet, and nothing runs it by itself on a schedule.",
       },
       {
         name: "Secure Boot",
         status: "planned",
-        what: "The chain of trust started from the firmware's own keys, and a release signing key.",
+        what: "The chain of trust started from the firmware's own keys.",
       },
       {
         name: "In a web browser",
@@ -137,6 +137,18 @@ export const componentGroups: ComponentGroup[] = [
         path: "kernel/src/display",
         status: "works",
         what: "The bootloader's framebuffer or a virtio-gpu, a PS/2 or USB keyboard and mouse, a tablet, and a touch screen whose contacts programs get as Windows' pointer and touch messages.",
+      },
+      {
+        name: "DMA protection (IOMMU)",
+        path: "kernel/src/iommu",
+        status: "building",
+        what: "AMD's IOMMU (AMD-Vi), found through the firmware's tables and turned on at boot. Each virtio device (disk, network, screen, the event console) and each AHCI, NVMe and USB controller gets an address space of its own that holds only the memory its driver gave it, so the device cannot read or write anything else; devices behind a PCI bridge are recognised by the id the bridge gives their requests. An access outside it is stopped, and the IOMMU's interrupt has it logged as a fault at once. The same devices' interrupts go through a table of their own too, so a device can raise only the interrupts the kernel gave it, and any other message it sends is refused. Intel's VT-d is not supported yet.",
+      },
+      {
+        name: "AMD GPUs for AI",
+        path: "kernel/src/gpu",
+        status: "building",
+        what: "gala's own driver for AMD's RDNA 4 cards (the Radeon AI PRO R9700, 32 GB), for computing only: Mesa's RADV Vulkan driver on top, so llama.cpp generates an LLM's tokens on the card, for Windows and Linux programs alike. It is ported from the open parts of Linux's amdgpu driver and built on one card passed through to a gala virtual machine, its results compared with Linux's on the same card. Done with no card: RADV runs under the Linux personality and compiles a compute shader with ACO, first on Mesa's drm-shim and now on gala's own kernel: the kernel speaks amdgpu's interface on /dev/dri/renderD128, so Ubuntu's unmodified libdrm and RADV find a simulated RDNA 4 (gfx1201) device there, with GPU memory, address spaces, submissions (to one ring or to several at once) and sync objects (an eventfd told when one signals) checked as Linux checks them and the same output as on Linux. gala also builds RADV itself from Mesa's source, without LLVM, and its build gives the same output. Windows programs reach the same device as \\\\.\\Gpu0, amdgpu's calls with handles in place of Linux's file descriptors, for the Mesa driver gala builds for Windows; one security descriptor decides who may open the device from either side (a standard user may, a low-integrity program may not). That driver, RADV built for Windows with gala's own winsys, finds the device, creates it, compiles a compute shader and submits a dispatch there, with the same output as on Linux, and presents to a window: a Vulkan program's swapchain reaches its window through GDI, checked on the screen (black on the simulated device, which runs nothing, and in colour with lavapipe in RADV's place). The parsers of the card's discovery table and of AMD's firmware files, and the encoders of its command packets and page tables, are written and tested against the real firmware files. And the software above the driver already generates tokens: llama.cpp's Vulkan backend, with Mesa's lavapipe (Vulkan on the CPU) in the card's place, writes a small model's story word for word as on Linux, from a Linux program and from a Windows one (llama.cpp built for Windows by gala, on lavapipe for Windows): the same words; on the card RADV takes lavapipe's place and the tests stay. The kernel pieces it stands on are in place and tested without a card: PCI Express's extended configuration space, a card's 32 GB of memory mapped whole, write-combining mappings, MSI-X interrupts and AMD's IOMMU.",
       },
       {
         name: "Serial ports",
@@ -314,8 +326,9 @@ export const componentGroups: ComponentGroup[] = [
       },
       {
         name: "Remote desktop",
-        status: "planned",
-        what: "A session's desktop over RDP, so Windows' own Remote Desktop clients connect to it, a session manager, and sessions carried across a handover.",
+        path: "user/rdpsrv",
+        status: "building",
+        what: "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop, the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today, and the Negotiate (SPNEGO) logon that mstsc and the Windows App use is answered; trying them on real Windows is next, then a session manager and sessions carried across a handover.",
       },
     ],
   },
@@ -695,7 +708,7 @@ export const planned: Planned[] = [
   },
   {
     name: "A remote desktop",
-    what: "gala's desktop over RDP, reached with the Remote Desktop clients people already have (mstsc, the Windows App, FreeRDP), on the sessions that already separate users",
+    what: "mstsc and the Windows App on Windows, macOS, iOS and Android checked against real Windows (FreeRDP connects already, and their SPNEGO logon is answered), faster and resizable desktops, the clipboard, RemoteApp, sound and drives",
   },
   {
     name: "Docker and Podman",

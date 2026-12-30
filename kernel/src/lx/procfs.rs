@@ -85,7 +85,12 @@ fn decimal(mut v: u64) -> ([u8; 20], usize) {
 }
 
 /// `name` in `dir`, made as a directory if missing.
-fn dir_in(fs: &mut ramfs::RamFs, dir: NodeId, name: &[u8], now: u64) -> Result<NodeId, FsError> {
+pub(super) fn dir_in(
+    fs: &mut ramfs::RamFs,
+    dir: NodeId,
+    name: &[u8],
+    now: u64,
+) -> Result<NodeId, FsError> {
     let w = wide(name)?;
     match fs.find(dir, &w)? {
         Some(n) => Ok(n),
@@ -94,7 +99,7 @@ fn dir_in(fs: &mut ramfs::RamFs, dir: NodeId, name: &[u8], now: u64) -> Result<N
 }
 
 /// File `name` in `dir` holding `text` (made again if there).
-fn file_in(
+pub(super) fn file_in(
     fs: &mut ramfs::RamFs,
     dir: NodeId,
     name: &[u8],
@@ -112,7 +117,7 @@ fn file_in(
 }
 
 /// Link `name` in `dir` to `target` (made again if there).
-fn link_in(
+pub(super) fn link_in(
     fs: &mut ramfs::RamFs,
     dir: NodeId,
     name: &[u8],

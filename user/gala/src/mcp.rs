@@ -636,7 +636,7 @@ mod tests {
         let names: Vec<&str> =
             tools.iter().filter_map(|t| t.get("name").and_then(Json::as_str)).collect();
         assert_eq!(names[0], TOOLS_TOOL);
-        for n in ["gala_ps", "gala_windows", "gala_gaps_show", "gala_stats"] {
+        for n in ["gala_ps", "gala_windows", "gala_gaps_show", "gala_stats", "gala_gpu"] {
             assert!(names.contains(&n), "{n}: {names:?}");
         }
         for n in ["gala_kill", "gala_close", "gala_start", "gala_help", "gala_mcp", "gala_setup"] {

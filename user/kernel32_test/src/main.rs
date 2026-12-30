@@ -1,5 +1,8 @@
 //! kernel32.dll basics, as a normal Windows program uses them (imported,
-//! bound by the loader): console output, last-error, process and thread
+//! bound by the loader): kernelbase.dll loaded with kernel32 (PEB.Ldr's
+//! load order the program, ntdll, kernel32, kernelbase; kernelbase
+//! initialized before kernel32; GetModuleHandle and GetProcAddress find
+//! it and its SetThreadDescription/GetThreadDescription), console output, last-error, process and thread
 //! ids, virtual memory, events and waits, sleeping and tick counts, the
 //! performance counter, LoadLibrary/GetProcAddress/FreeLibrary,
 //! GetModuleHandleW/A/ExW (a loaded module's base, and NULL with
@@ -59,7 +62,21 @@ unsafe extern "system" {
     fn GetFileAttributesW(path: *const u16) -> u32;
     fn RemoveDirectoryW(path: *const u16) -> Bool;
     fn ExitProcess(code: u32) -> !;
+    fn LocalFree(mem: *mut c_void) -> *mut c_void;
 }
+
+// The loader lock, held while PEB.Ldr's lists are read (Windows' loader
+// has threads of its own that change them under it).
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn LdrLockLoaderLock(flags: u32, disposition: *mut u32, cookie: *mut usize) -> u32;
+    fn LdrUnlockLoaderLock(flags: u32, cookie: usize) -> u32;
+}
+
+/// SetThreadDescription(hThread, lpThreadDescription) -> HRESULT.
+type SetDescription = unsafe extern "system" fn(Handle, *const u16) -> i32;
+/// GetThreadDescription(hThread, ppszThreadDescription) -> HRESULT.
+type GetDescription = unsafe extern "system" fn(Handle, *mut *mut u16) -> i32;
 
 // What the compiler's code calls (path buffers are copied and zeroed):
 // ntdll's exports, as other tests take them.
@@ -162,6 +179,53 @@ fn run() -> Result<(), u32> {
             1,
         )?;
         c.eq(written.into(), text.len() as u64)?;
+
+        // kernelbase.dll is in every process, as on Windows, where
+        // kernel32 imports it: before anything loads it, a program that
+        // imports kernel32 and ntdll has, in load order, itself, ntdll,
+        // kernel32 and kernelbase, and in initialization order ntdll
+        // first and kernelbase before kernel32. GetModuleHandle finds it
+        // and GetProcAddress its exports: winpthreads (mingw) names its
+        // threads with GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),
+        // "SetThreadDescription").
+        let image = GetModuleHandleW(core::ptr::null()) as usize;
+        let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr()) as usize;
+        let k32 = GetModuleHandleW(wide("kernel32.dll").as_ptr()) as usize;
+        SetLastError(0);
+        let kb = GetModuleHandleW(wide("kernelbase.dll").as_ptr()) as usize;
+        c.ok(kb != 0, GetLastError().into())?;
+        c.eq(GetModuleHandleA(c"KERNELBASE".as_ptr().cast()) as usize as u64, kb as u64)?;
+        let (mut load, mut init) = ([0usize; 64], [0usize; 64]);
+        let (mut disposition, mut cookie) = (0, 0);
+        c.eq(LdrLockLoaderLock(0, &mut disposition, &mut cookie).into(), 0)?;
+        let loads = ldr_bases(0x10, 0, &mut load);
+        let inits = ldr_bases(0x30, 0x20, &mut init);
+        c.eq(LdrUnlockLoaderLock(0, cookie).into(), 0)?;
+        c.ok(loads >= 4, loads as u64)?;
+        c.eq(load[0] as u64, image as u64)?;
+        c.eq(load[1] as u64, ntdll as u64)?;
+        c.eq(load[2] as u64, k32 as u64)?;
+        c.eq(load[3] as u64, kb as u64)?;
+        let at = |base: usize| init[..inits].iter().position(|&b| b == base);
+        c.eq(init[0] as u64, ntdll as u64)?;
+        c.ok(matches!((at(kb), at(k32)), (Some(b), Some(k)) if b < k), inits as u64)?;
+        let set = GetProcAddress(kb as Handle, c"SetThreadDescription".as_ptr().cast());
+        let get = GetProcAddress(kb as Handle, c"GetThreadDescription".as_ptr().cast());
+        c.ok(!set.is_null() && !get.is_null(), 0)?;
+        let set: SetDescription = core::mem::transmute(set);
+        let get: GetDescription = core::mem::transmute(get);
+        let this_thread = -2isize as Handle; // GetCurrentThread()
+        // SUCCEEDED (Windows 11 25H2 answers HRESULT_FROM_NT(STATUS_SUCCESS),
+        // 0x10000000, for both).
+        let hr = set(this_thread, wide("k32 main").as_ptr());
+        c.ok(hr >= 0, hr as u64)?;
+        let mut name = core::ptr::null_mut();
+        let hr = get(this_thread, &mut name);
+        c.ok(hr >= 0, hr as u64)?;
+        c.ok(!name.is_null(), 0)?;
+        let want = wide("k32 main");
+        c.ok((0..9).all(|i| *name.add(i) == want[i]), u64::from(*name))?;
+        LocalFree(name.cast());
 
         // Last error lives in the TEB.
         SetLastError(1234);
@@ -340,6 +404,28 @@ fn run() -> Result<(), u32> {
         c.ok(RemoveDirectoryW(lib.as_ptr()) != 0, GetLastError().into())?;
     }
     Ok(())
+}
+
+/// The DllBase of each entry of one of PEB.Ldr's lists, in order (the
+/// layouts winternl.h documents): the list whose head is `head` bytes
+/// into PEB_LDR_DATA and whose links sit `links` bytes into an
+/// LDR_DATA_TABLE_ENTRY (0x10 and 0 for load order, 0x30 and 0x20 for
+/// initialization order); how many there are. Called holding the loader
+/// lock.
+fn ldr_bases(head: usize, links: usize, out: &mut [usize; 64]) -> usize {
+    let at = |addr: usize| {
+        // SAFETY: the loader's data in this process, read under its lock.
+        unsafe { (addr as *const usize).read_unaligned() }
+    };
+    // TEB+0x60 is the PEB, PEB+0x18 its Ldr.
+    let head = at(teb_field(0x60) + 0x18) + head;
+    let (mut n, mut cur) = (0, at(head));
+    while cur != head && cur != 0 && n < out.len() {
+        out[n] = at(cur - links + 0x30); // DllBase
+        n += 1;
+        cur = at(cur);
+    }
+    n
 }
 
 /// Whether the image at `base` imports `dll` (given in lowercase): a

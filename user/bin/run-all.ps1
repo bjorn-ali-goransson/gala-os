@@ -95,19 +95,37 @@ function Stop-Descendants([int]$parent, [datetime]$since) {
 # being the debugger instead (CreateProcess with DEBUG_ONLY_THIS_PROCESS, the
 # second-chance EXCEPTION_DEBUG_EVENT, VirtualQueryEx and
 # GetModuleFileNameExW for the module): it runs the program a second time.
-function Get-Fault([string]$exePath) {
+# Its first line is the `fault` field; the lines after it (every thread's
+# stack at the fault) go to windows-output.txt with the program's output.
+function Invoke-FaultPy([string[]]$arguments) {
     $script = Join-Path $here "..\windows\fault.py"
-    if (-not (Test-Path $script)) { return "no ..\windows\fault.py beside user/bin" }
+    if (-not (Test-Path $script)) { return @("no ..\windows\fault.py beside user/bin") }
     $python = Get-Command python -ErrorAction SilentlyContinue
-    if ($null -eq $python) { return "no python on PATH to run fault.py" }
+    if ($null -eq $python) { return @("no python on PATH to run fault.py") }
     $before = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $out = & $python.Source -I $script $exePath 2>&1 | Out-String
+    $out = & $python.Source -I $script @arguments 2>&1 | Out-String
     $ErrorActionPreference = $before
-    $line = @($out -split "`r?`n" | Where-Object { $_.Trim() -ne "" }) | Select-Object -First 1
-    if ($null -eq $line) { return "fault.py printed nothing" }
+    $lines = @($out.TrimEnd() -split "`r?`n" | Where-Object { $_.Trim() -ne "" })
+    if ($lines.Count -eq 0) { return @("fault.py printed nothing") }
+    return $lines
+}
+function Get-Fault([string]$exePath) {
+    $lines = @(Invoke-FaultPy @($exePath))
     # "<name>.exe   0xc0000005 STATUS_ACCESS_VIOLATION at ntdll.dll+0x1fb5c ..."
-    return ($line -replace '^\S+\s+', '').Trim()
+    $lines[0] = ($lines[0] -replace '^\S+\s+', '').Trim()
+    return $lines
+}
+# Where a program that hangs is, read just before it is killed at the
+# timeout: fault.py --stacks suspends all of its threads, then
+# walks each one's stack (dbghelp's StackWalk64), so the report says what every
+# thread was waiting in, not only that the program ran out of time. A
+# hang that happens one run in many is only seen here: running it again
+# would most likely not hang. The first line is the summary (the
+# `stacks` field), the rest go to stacks\<program>.txt and
+# windows-output.txt.
+function Get-Stacks([int]$processId) {
+    return @(Invoke-FaultPy @("--stacks", "$processId"))
 }
 
 # Command lines that scenarios pass (gala: `args=` in xtask/src/main.rs).
@@ -313,6 +331,7 @@ foreach ($exe in Get-ChildItem -Path $here -Filter *.exe | Sort-Object Name) {
     $stdout = $process.StandardOutput.ReadToEndAsync()
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         $sw.Stop()
+        $stacks = @(Get-Stacks $process.Id)
         # TerminateProcess is refused (access denied) for a process that
         # is already on its way out at the timeout: that is not the run's
         # end, and the program is reported with what the kill said.
@@ -326,12 +345,29 @@ foreach ($exe in Get-ChildItem -Path $here -Filter *.exe | Sort-Object Name) {
             $killed += "; still running 10 s after"
         }
         Stop-Descendants $process.Id $runStart
-        $results += [ordered]@{
-            program = $name; exit = $null; line = ""
+        # What it printed before it stopped (the pipe ends with the kill,
+        # and with the children Stop-Descendants ended): a program that
+        # prints its steps says here which one it had reached.
+        [void]$stdout.Wait(5000)
+        $text = if ($stdout.Status -eq [Threading.Tasks.TaskStatus]::RanToCompletion) { $stdout.Result } else { "" }
+        $line = @($text -split "`r?`n") | Where-Object { $_ -like "${name}: *" } | Select-Object -Last 1
+        if ($null -eq $line) { $line = "" }
+        $entry = [ordered]@{
+            program = $name; exit = $null; line = $line
             ms = [int]$sw.Elapsed.TotalMilliseconds
             skipped = "timed out after $TimeoutSeconds s$killed"
+            stacks = $stacks[0]
         }
-        Write-Host ("{0,-18} timed out{1}" -f $name, $killed)
+        $stacksDir = Join-Path $outDir "stacks"
+        New-Item -ItemType Directory -Force -Path $stacksDir | Out-Null
+        $stacks | Set-Content -Path (Join-Path $stacksDir "$name.txt") -Encoding UTF8
+        ("== {0}  timed out after {1} s{2}  {3} ms" -f $name, $TimeoutSeconds, $killed, $entry.ms) |
+            Add-Content -Path $outAll -Encoding UTF8
+        if ($text) { $text.TrimEnd() | Add-Content -Path $outAll -Encoding UTF8 }
+        "-- its threads at the timeout (fault.py --stacks): " + $stacks[0] | Add-Content -Path $outAll -Encoding UTF8
+        if ($stacks.Count -gt 1) { $stacks[1..($stacks.Count - 1)] | Add-Content -Path $outAll -Encoding UTF8 }
+        $results += $entry
+        Write-Host ("{0,-18} timed out{1}: {2}" -f $name, $killed, $stacks[0])
         continue
     }
     $sw.Stop()
@@ -385,7 +421,10 @@ foreach ($exe in Get-ChildItem -Path $here -Filter *.exe | Sort-Object Name) {
     # literal that large as a negative Int32, so `-ge 0xC0000000` was true
     # for every program and the field used to be filled in for passing ones.
     if ($code -ge 3221225472 -and $code -ne $want) {
-        $entry.fault = Get-Fault $exe.FullName
+        $fault = @(Get-Fault $exe.FullName)
+        $entry.fault = $fault[0]
+        "-- again under the debugger (fault.py): " + $fault[0] | Add-Content -Path $outAll -Encoding UTF8
+        if ($fault.Count -gt 1) { $fault[1..($fault.Count - 1)] | Add-Content -Path $outAll -Encoding UTF8 }
         Write-Host ("{0,-18} crashed: {1}" -f $name, $entry.fault)
     }
     $results += $entry

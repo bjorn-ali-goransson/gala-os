@@ -10,7 +10,9 @@
 //! posted here, which is why this lives in `arch`: the queues own their
 //! memory, and the device is reset before that memory is freed. Drivers
 //! (`net::virtio_net`) use the safe API: post a slot, notify, pop used.
-//! No interrupts: drivers poll.
+//! Drivers poll (their queues ask for no interrupts); a queue can be
+//! given an MSI-X entry (`ModernDevice::route_queue`, over `arch::msix`),
+//! which also asks its device to interrupt.
 
 use super::dma::DmaRegion;
 use super::pci::Function;
@@ -63,12 +65,13 @@ impl Virtqueue {
         slot_size: usize,
         device_writes: bool,
         chained: bool,
+        domain: Option<crate::iommu::DomainRef>,
     ) -> Option<Self> {
         let n = usize::from(size);
         let (used_offset, total) = layout(size);
-        let rings = DmaRegion::new(total)?;
+        let rings = DmaRegion::for_device(total, domain)?;
         let slots = slots.min(if chained { size / 2 } else { size }).min(64);
-        let buffers = DmaRegion::new(usize::from(slots) * slot_size)?;
+        let buffers = DmaRegion::for_device(usize::from(slots) * slot_size, domain)?;
         let mut queue = Self {
             rings,
             buffers,
@@ -95,6 +98,14 @@ impl Virtqueue {
         self.slot_size
     }
 
+    /// Asks the device to interrupt when it uses a buffer (`on`), or not
+    /// (the default: the available ring's NO_INTERRUPT flag, a hint the
+    /// device may ignore).
+    fn set_interrupts(&mut self, on: bool) {
+        let n = usize::from(self.size);
+        self.rings.write(16 * n, if on { 0 } else { AVAIL_F_NO_INTERRUPT });
+    }
+
     /// Whether the device holds any slot (has not used it yet).
     pub fn busy(&self) -> bool {
         self.in_flight != 0
@@ -102,6 +113,19 @@ impl Virtqueue {
 
     fn posted(&self, slot: u16) -> bool {
         self.in_flight & 1 << slot != 0
+    }
+
+    /// Where the buffer slots are (the device's address of slot 0).
+    pub fn buffers_phys(&self) -> u64 {
+        self.buffers.phys()
+    }
+
+    /// Takes the buffer slots out of the device's IOMMU domain, keeping
+    /// them: the device's next access to one faults (the IO_PAGE_FAULT
+    /// check, `pcitest=iommu_fault`). False if they were in no domain or
+    /// the IOMMU did not confirm.
+    pub fn revoke_buffers(&mut self) -> bool {
+        self.buffers.domain().is_some() && self.buffers.revoke()
     }
 
     /// A slot the device does not own, if any.
@@ -238,6 +262,12 @@ pub enum InitError {
         queue: u16,
         offset: u64,
     },
+    /// The device read back another MSI-X entry than the one written for
+    /// queue `queue` (it has fewer, or could not use it): `read`.
+    VectorRefused {
+        queue: u16,
+        read: u16,
+    },
 }
 
 /// Whether a queue's notify address, `queue_notify_off` times the
@@ -281,6 +311,12 @@ pub fn reset_all() -> u32 {
 
 /// `VIRTIO_F_VERSION_1`: a modern device refuses a driver without it.
 pub const F_VERSION_1: u64 = 1 << 32;
+/// `VIRTIO_F_ACCESS_PLATFORM`: the device's DMA goes through the
+/// platform's translation (an IOMMU) rather than reaching physical memory
+/// directly; a device that offers it may refuse a driver without it. Always
+/// accepted: without an IOMMU, or in passthrough, the translation is the
+/// identity, and in a domain it is what the driver mapped.
+pub const F_ACCESS_PLATFORM: u64 = 1 << 33;
 const STATUS_FEATURES_OK: u8 = 8;
 const STATUS_NEEDS_RESET: u8 = 0x40;
 
@@ -299,6 +335,7 @@ const C_NUM_QUEUES: usize = 0x12;
 const C_DEVICE_STATUS: usize = 0x14;
 const C_QUEUE_SELECT: usize = 0x16;
 const C_QUEUE_SIZE: usize = 0x18;
+const C_QUEUE_MSIX_VECTOR: usize = 0x1a;
 const C_QUEUE_ENABLE: usize = 0x1c;
 const C_QUEUE_NOTIFY_OFF: usize = 0x1e;
 const C_QUEUE_DESC: usize = 0x20;
@@ -383,6 +420,9 @@ pub struct ModernDevice {
     queue_notify: [u16; MAX_QUEUES],
     // Dropped after `drop` has reset the device (fields drop last).
     queues: [Option<Virtqueue>; MAX_QUEUES],
+    /// The device's IOMMU domain, which the queues are mapped into: let
+    /// go after them (the device back in passthrough).
+    iommu: Option<crate::iommu::Attachment>,
 }
 
 impl ModernDevice {
@@ -424,6 +464,8 @@ impl ModernDevice {
             Some(r) => (map(r, 4)?, r.length),
             None => (0, 0),
         };
+        // In a domain of its own before it is given any memory.
+        let iommu = crate::iommu::attach(function);
         function.enable_memory_and_dma();
         let mut dev = Self {
             common,
@@ -432,11 +474,12 @@ impl ModernDevice {
             notify_len: layout.notify.length.max(2),
             device,
             device_len,
-            wanted: wanted | F_VERSION_1,
+            wanted: wanted | F_VERSION_1 | F_ACCESS_PLATFORM,
             features: 0,
             registered: None,
             queue_notify: [0; MAX_QUEUES],
             queues: [const { None }; MAX_QUEUES],
+            iommu,
         };
         dev.registered = MODERN_STATUS.iter().position(|s| {
             s.compare_exchange(
@@ -515,6 +558,12 @@ impl ModernDevice {
         Ok(())
     }
 
+    /// The device's IOMMU domain, for memory it is given besides its
+    /// queues (`DmaBuffer::new`); none in passthrough.
+    pub fn dma_domain(&self) -> Option<crate::iommu::DomainRef> {
+        self.iommu.as_ref().map(|a| a.domain())
+    }
+
     /// The negotiated features.
     pub fn features(&self) -> u64 {
         self.features
@@ -578,8 +627,9 @@ impl ModernDevice {
         let needed = if chained { slots.saturating_mul(2) } else { slots };
         let most = max.min(needed.max(1).checked_next_power_of_two().unwrap_or(1 << 15));
         let size = 1u16 << (15 - most.leading_zeros());
-        let queue = Virtqueue::new(size, slots, slot_size, device_writes, chained)
-            .ok_or(InitError::OutOfMemory)?;
+        let queue =
+            Virtqueue::new(size, slots, slot_size, device_writes, chained, self.dma_domain())
+                .ok_or(InitError::OutOfMemory)?;
         let (desc, driver, device, size) = queue.addresses();
         self.write(C_QUEUE_SIZE, size);
         for (offset, addr) in
@@ -591,6 +641,28 @@ impl ModernDevice {
         self.queue_notify[i] = notify_off;
         self.write(C_QUEUE_ENABLE, 1u16);
         self.queues[i] = Some(queue);
+        Ok(())
+    }
+
+    /// Has queue `index` (set up) signal MSI-X table entry `entry` when
+    /// the device uses a buffer, and asks it to (virtio 1.2, 4.1.4.3:
+    /// queue_msix_vector, read back: a device that cannot use the entry
+    /// answers NO_VECTOR). The function's MSI-X is the caller's
+    /// (`arch::msix::Msix`, enabled and the entry routed).
+    pub fn route_queue(&mut self, index: u16, entry: u16) -> Result<(), InitError> {
+        let i = usize::from(index);
+        if i >= MAX_QUEUES || self.queues[i].is_none() {
+            return Err(InitError::NoQueue(index));
+        }
+        self.write(C_QUEUE_SELECT, index);
+        self.write(C_QUEUE_MSIX_VECTOR, entry);
+        let read: u16 = self.read(C_QUEUE_MSIX_VECTOR);
+        if read != entry {
+            return Err(InitError::VectorRefused { queue: index, read });
+        }
+        if let Some(q) = self.queues[i].as_mut() {
+            q.set_interrupts(true);
+        }
         Ok(())
     }
 
@@ -724,7 +796,13 @@ pub struct DmaBuffer {
 impl DmaBuffer {
     /// `bytes` in chunks of at most `max_chunk_pages` pages (fewer when
     /// that much contiguous memory is not free; at most `max_chunks`).
-    pub fn new(bytes: usize, max_chunk_pages: usize, max_chunks: usize) -> Option<Self> {
+    /// Mapped into `domain` (the device's, `ModernDevice::dma_domain`).
+    pub fn new(
+        bytes: usize,
+        max_chunk_pages: usize,
+        max_chunks: usize,
+        domain: Option<crate::iommu::DomainRef>,
+    ) -> Option<Self> {
         use crate::mm::heap::TryVec;
         let mut regions = alloc::vec::Vec::new();
         regions.try_reserve_exact(max_chunks.min(bytes.div_ceil(PAGE))).ok()?;
@@ -735,7 +813,7 @@ impl DmaBuffer {
                 return None;
             }
             let pages = chunk.min(left);
-            match DmaRegion::new(pages * PAGE) {
+            match DmaRegion::for_device(pages * PAGE, domain) {
                 Some(r) => {
                     regions.try_push(r).ok()?;
                     left -= pages;

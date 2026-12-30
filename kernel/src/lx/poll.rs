@@ -70,6 +70,7 @@ pub fn readiness(object: &Object) -> u16 {
         Object::Socket(s) => socket::readiness(s),
         Object::Pty(end) => super::pty::readiness(end),
         Object::Serial(t) => super::serial::readiness(t),
+        Object::Drm(d) => super::drm::readiness(d),
         Object::Unix(u) => super::unix::readiness(u),
         Object::Epoll(e) => {
             if e.has_ready() {
@@ -133,6 +134,7 @@ pub fn events_count(object: &Object) -> u64 {
         Object::Inotify(i) => i.changes(),
         Object::Pty(end) => super::pty::changes(end),
         Object::Serial(t) => super::serial::changes(t),
+        Object::Drm(d) => u64::from(super::drm::readiness(d)),
         Object::Console(_) | Object::File(_) | Object::Device(_) | Object::Nt(_) => 0,
     }
 }
@@ -183,7 +185,8 @@ impl Watch {
             Object::Inotify(i) => self.add_queue(&i.waiters),
             Object::Pty(end) => self.add_queue(&end.pty.waiters),
             Object::Serial(t) => self.add_queue(&t.waiters),
-            Object::Socket(_) | Object::Epoll(_) => self.polled = true,
+            // A sync file's fence: looked at again each poll interval.
+            Object::Socket(_) | Object::Epoll(_) | Object::Drm(_) => self.polled = true,
             // Always ready: nothing to wait for.
             Object::Console(_) | Object::File(_) | Object::Device(_) | Object::Nt(_) => {}
         }

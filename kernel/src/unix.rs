@@ -156,6 +156,11 @@ impl fmt::Debug for Waiters {
 }
 
 impl Waiters {
+    /// An empty list, for a static (`gpu::Device`).
+    pub const fn new() -> Waiters {
+        Waiters(IrqMutex::new(Vec::new()))
+    }
+
     /// Adds `t` (once).
     pub fn add(&self, t: ThreadId) -> Result<(), AllocError> {
         let mut w = self.0.lock();

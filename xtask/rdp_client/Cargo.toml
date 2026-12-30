@@ -1,0 +1,41 @@
+[package]
+name = "rdp_client"
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-Proprietary"
+publish = false
+
+# A workspace of its own, with its own Cargo.lock: IronRDP's ~250 crates
+# (sspi's optional rustls among them, which Cargo locks even unused) stay
+# out of the main lock, so they never move the versions gala's images
+# link (schannel.dll's rustls). xtask builds it with --manifest-path
+# into the main target directory.
+[workspace]
+
+# xtask's RDP client (ROADMAP RS step B3b's test client): IronRDP's client
+# crates on the host, through a TLS stream of rustls with the RustCrypto
+# provider (pure Rust). A library, which rdpsrv's host tests use too, and
+# the program `xtask` runs against a guest's forwarded port (it is built
+# only then, so xtask's own build does not carry IronRDP).
+[lib]
+bench = false
+
+[[bin]]
+name = "rdp_client"
+test = false
+bench = false
+
+[dependencies]
+ironrdp-connector = "=0.14.0"
+ironrdp-session = "=0.15.0"
+ironrdp-blocking = "=0.14.0"
+ironrdp-pdu = "=0.12.0"
+ironrdp-graphics = "=0.12.0"
+ironrdp-core = "=0.3.1"
+sspi = { version = "=0.24.0", default-features = false }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["std", "tls12"] }
+
+[dev-dependencies]
+# The loopback test (tests/loopback.rs): rdpsrv's protocol library.
+rdpsrv = { path = "../../user/rdpsrv" }

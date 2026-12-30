@@ -285,6 +285,10 @@ fn handle(call: &Call<'_>, number: u64) -> Result {
                 let Object::Pty(end) = &f.object else { return Err(ENOTTY) };
                 super::pty::ioctl(call, &f, end, a(1) as u32, a(2))
             }
+            Some(f) if matches!(&f.object, Object::Drm(_)) => {
+                let Object::Drm(d) = &f.object else { return Err(ENOTTY) };
+                super::drm::ioctl(call, d, a(1) as u32, a(2))
+            }
             Some(f) if matches!(&f.object, Object::Serial(_)) => {
                 let Object::Serial(t) = &f.object else { return Err(ENOTTY) };
                 super::serial::ioctl(call, t, a(1) as u32, a(2))
@@ -357,6 +361,7 @@ fn handle(call: &Call<'_>, number: u64) -> Result {
         nr::DUP2 => dup_to(call, a(0), a(1), None),
         nr::DUP3 => dup_to(call, a(0), a(1), Some(a(2))),
         nr::LSEEK => lseek(call, a(0), a(1), a(2)),
+        nr::FADVISE64 => fadvise64(call, a(0), a(2), a(3)),
         nr::READV => readv(call, a(0), a(1), a(2)),
         nr::PREAD64 => file::pread(call, a(0), a(1), a(2), a(3), false),
         nr::PWRITE64 => file::pread(call, a(0), a(1), a(2), a(3), true),
@@ -627,6 +632,7 @@ fn fcntl(call: &Call<'_>, fd: u64, cmd: u64, arg: u64) -> Result {
         | Object::Inotify(_)
         | Object::Pty(_)
         | Object::Serial(_)
+        | Object::Drm(_)
         | Object::Nt(_) => None,
     };
     match cmd {
@@ -653,6 +659,7 @@ fn fcntl(call: &Call<'_>, fd: u64, cmd: u64, arg: u64) -> Result {
                 | Object::Epoll(_)
                 | Object::EventFd(_)
                 | Object::PidFd(_)
+                | Object::Drm(_)
                 | Object::Pty(_) => file::O_RDWR,
                 // O_RDONLY.
                 Object::TimerFd(_) | Object::Inotify(_) => 0,
@@ -801,11 +808,31 @@ fn lseek(call: &Call<'_>, fd: u64, offset: u64, whence: u64) -> Result {
         | Object::Epoll(_)
         | Object::Pty(_)
         | Object::Serial(_)
+        | Object::Drm(_)
         | Object::Nt(_) => Err(ESPIPE),
         Object::File(file) => file::lseek(file, offset, whence),
         // A device's position means nothing: always 0.
         Object::Device(_) => Ok(0),
     }
+}
+
+/// fadvise64 (posix_fadvise; x86-64's 221, aarch64's 223 with the same
+/// arguments: fd, offset, len, advice): how a file will be read, a hint
+/// that changes no result, so nothing is done with it. Linux's checks, in
+/// its order (`generic_fadvise`): EBADF, ESPIPE for a pipe, EINVAL for a
+/// negative length or an advice it does not know; any offset is taken.
+fn fadvise64(call: &Call<'_>, fd: u64, len: u64, advice: u64) -> Result {
+    /// POSIX_FADV_NORMAL through POSIX_FADV_NOREUSE.
+    const ADVICE_LAST: u64 = 5;
+    let f = call.lx.fd(fd).ok_or(EBADF)?;
+    if matches!(f.object, Object::PipeRead(_) | Object::PipeWrite(_)) {
+        return Err(ESPIPE);
+    }
+    // The advice is an int.
+    if (len as i64) < 0 || u64::from(advice as u32) > ADVICE_LAST {
+        return Err(EINVAL);
+    }
+    Ok(0)
 }
 
 fn pipe2(call: &Call<'_>, fds: u64, flags: u64) -> Result {
@@ -864,6 +891,9 @@ fn read(call: &Call<'_>, fd: u64, buf: u64, count: u64) -> Result {
         Object::EventFd(e) => super::eventfd::read(call, &f, e, buf, count),
         Object::TimerFd(t) => super::timerfd::read(call, &f, t, buf, count),
         Object::PidFd(_) => Err(EINVAL),
+        // A render node, dma-buf or sync object has no read (DRM's read
+        // is KMS events, which a render node has none of).
+        Object::Drm(_) => Err(EINVAL),
         Object::Inotify(i) => super::inotify::read(call, &f, i, buf, count),
         Object::Nt(n) => {
             let mut data = Vec::new();
@@ -928,7 +958,7 @@ fn write(call: &Call<'_>, fd: u64, buf: u64, count: u64) -> Result {
         Object::Unix(u) => unix::send(call, &f, u, buf, count, 0, 0),
         Object::EventFd(e) => super::eventfd::write(call, &f, e, buf, count),
         // A timerfd has no write.
-        Object::TimerFd(_) | Object::PidFd(_) | Object::Inotify(_) => Err(EINVAL),
+        Object::TimerFd(_) | Object::PidFd(_) | Object::Inotify(_) | Object::Drm(_) => Err(EINVAL),
         Object::Nt(n) => {
             // A piece at a time, as the console's below.
             let mut done = 0u64;
@@ -1212,7 +1242,7 @@ fn write_bytes(call: &Call<'_>, fd: u64, data: &[u8]) -> Result {
         }),
         Object::Unix(u) => unix::send_bytes(call, &f, u, data),
         Object::EventFd(e) => super::eventfd::write_bytes(call, &f, e, data),
-        Object::TimerFd(_) | Object::PidFd(_) | Object::Inotify(_) => Err(EINVAL),
+        Object::TimerFd(_) | Object::PidFd(_) | Object::Inotify(_) | Object::Drm(_) => Err(EINVAL),
         Object::Nt(n) => match n.write(call.process.id, data) {
             Ok(w) => Ok(w as u64),
             Err(EPIPE) => {

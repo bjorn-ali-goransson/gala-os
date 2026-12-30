@@ -89,6 +89,11 @@ cargo xtask gen-trace       # refresh gala's DLLs' traced slots (CI compares)
     (checked-in binaries and transcripts must match their sources) and
     `cargo xtask gen-trace && git diff --exit-code user/d2d1
     user/d3d10_1 user/xmllite` ("Generated code").
+  - `mesa` (Ubuntu 26.04): `cargo xtask mesa`, cached by its key
+    ("RADV built from source"); `boot` waits for it.
+  - `llama` (Ubuntu 26.04): `cargo xtask llama`, llama.cpp built for
+    Windows, cached by its key ("llama.cpp for Windows"); `boot` waits
+    for it.
   - `binaries` (Ubuntu 26.04): every build script `user/binaries.txt`
     names, run with Ubuntu's mingw-w64, clang, lld, Mono and glslang
     packages (`cargo xtask binaries --build`), then an unchanged tree
@@ -174,12 +179,37 @@ page measures the same bytes.
     whose skip exits 0 anyway. Each program that ended with an
     exception status is run again under `user/windows/fault.py --report`
     (a debugger: exception code, module+offset, address, the first-chance
-    exceptions before it), into the summary and `faults.md` in the
-    artifact. A fault that does not happen on the first re-run is
+    exceptions before it, and every thread's stack at the fault, the
+    faulting thread first; a deep stack shows its innermost 32 and
+    outermost 24 frames, since a fault inside the exception dispatcher
+    recurses and leaves the fault that started it at the outer end), into the summary and `faults.md` in the
+    artifact. The re-run gets `_NO_DEBUG_HEAP=1`: a process started
+    under a debugger otherwise gets the debug heap, whose different
+    layout hid msvcrt_test's crash in most re-runs. A fault that does
+    not happen on the first re-run is
     sampled a few more times, at most eight runs or 30 seconds, so that
     an intermittent one still leaves an address; the line says which
     attempt it took, and a program that never faults in those runs says
-    so with how many there were. An intermittent fault is a race in
+    so with how many there were and the exit statuses it gave instead.
+    A program still running at run-all's 60 s timeout has its threads'
+    stacks read before it is killed (`fault.py --stacks <pid>`: every
+    thread suspended, then each walked by dbghelp's StackWalk64, with
+    the suspend count of one the program had suspended): the report's
+    `stacks` field is the first thread's top frames, the whole capture
+    is `stacks/<program>.txt` in the artifact and follows what the
+    program printed in `windows-output.txt`, and the summary's "Where
+    the programs that timed out were" lists each with its last line.
+    A hang seen one run in many is only explained by that capture:
+    re-running would most likely not hang. Frames read
+    `module+offset (symbol+displacement)`, the symbol being the nearest
+    export when no PDB is found (no symbol server is used), so it can
+    name a neighbour of an unexported function; the offset is the fact.
+    It reads the program's own threads, not a child's. A test that can
+    hang prints a line per step as it goes, each written at once (an
+    unbuffered `WriteFile`; a C test sets `setvbuf(stdout, NULL,
+    _IONBF, 0)`, since msvcrt buffers a stdout that is a pipe and a
+    crash loses the buffer), so the last line says where it was
+    (`etwlock_test`, `msvcrt_test`). An intermittent fault is a race in
     the test or the system, not the runner's weather: compare the two
     reports program by program (`windows.json` in each artifact), then
     look for what the program reads that another thread may change.
@@ -345,7 +375,7 @@ alone prints the usage.
 | `hotswap-diff <old> <old.map> <new> <new.map>` | what `--hot-swap-unsafe` would patch in a DLL or the kernel, or why it refuses ("Hot swapping DLLs and the kernel into a snapshot") |
 | `iso [--name N] [--scenario S] [--file PATH[=DIR]]... [cmdline...]` | a bootable image ("Bootable images and USB sticks") |
 | `screenshot [--uefi] [--at 1,3,5] [--name N] [--scenario S] [cmdline...]` | PNGs of the screen ("Screenshots") |
-| `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala") |
+| `serve <scenario> [port]` | boot a network scenario and keep it running ("Serving to a browser", "SSH into a running gala", "Remote desktop into a running gala") |
 | `um-test [filter]` | the program scenarios that `runs_in_um`, in gala-um; the filter reads as `boot-test`'s and matching nothing is an error |
 | `galavm-test [--release] <a,b,c>` | the named scenarios on galavm, gala's own virtual machine program, instead of QEMU (KVM only; no disk or network yet: ARCHITECTURE "galavm"; a screen check's steps run, input included); a failure prints the serial log, its addresses named and the triage, and leaves `target/galavm/<name>.log`, `.events.jsonl` and `.phases.log` (the last phases are shown when the machine ended other than by the kernel's exit) |
 | (Windows, PowerShell) `$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER='link.exe'; $env:RUSTFLAGS='-D warnings'; cargo build --release -p galavm` | `galavm.exe` (the two variables: "Building galavm.exe" under "Things that are easy to get wrong"), the Windows Hypervisor Platform backend; `galavm.exe --probe` says whether WHP can run it here (or what to turn on), `galavm.exe --tree <tree>` boots a tree as on Linux, with `--window` its desktop in a window (a tree with a desktop and programs to start: `target/galavm/cmd_prompt-tree`, which `galavm-test --release cmd_prompt` leaves; `desktop_at_boot-tree` has the desktop alone, its tiles start nothing; without `--release` the kernel is a test build, whose drawing is slow); `--rdp 127.0.0.1:3390` serves it to Remote Desktop clients (on Linux too; user `gala`, the password printed, or GALAVM_RDP_PASSWORD's, or `--rdp-password-file`'s first line; `0.0.0.0:3390` for other computers) (CI keeps `galavm-hello-tree` and `galavm-windows` as artifacts) |
@@ -355,7 +385,7 @@ alone prints the usage.
 | `fault-test [filter] [--sweep[=frame\|net_tx]]` | gala-um under injected failures ("Fault injection") |
 | `sim-test [filter] [--seeds N] [--seed S] [--all]` | gala-um's deterministic simulation ("Deterministic simulation") |
 | `replay-test` | record programs' inputs in gala-um and replay them, live and simulated |
-| `lx-expect [--record] [--no-build] [--runs N]` | the Linux test programs on this host against their transcripts |
+| `lx-expect [--record] [--no-build] [--runs N] [<test>...]` | the Linux test programs (or the ones named) on this host against their transcripts |
 | `alloc-audit [kernel ELF] [--all]` | infallible allocations in the kernel's machine code |
 | `stub-audit` | the 32-bit ntdll's stubs agree with every DLL's declaration of them and with wow64.dll's table (argument sizes, words) |
 | `symbolize <log> [--release]` | resolve kernel backtraces in a serial log |
@@ -400,7 +430,8 @@ xtask's 16 MiB scratch disk). CI's windows job is elevated, so its
 report lists them as skipped.
 
 A program that crashes gets a `fault` field
-(`<code> <name> at module+offset`) from `user/windows/fault.py`, which
+(`<code> <name> at module+offset`; its threads' stacks follow its
+output in windows-output.txt) from `user/windows/fault.py`, which
 the runner looks for at `..\windows\fault.py`: it re-runs the program as
 its debugger -- repeating, within a bounded number of runs, while the
 program does not fault, because the exit status already says it did
@@ -408,6 +439,9 @@ once -- because Windows Error Reporting's event 1000 is never
 written for these -- the runner sets `SEM_NOGPFAULTERRORBOX`, and a
 process with that error mode does not report its fault to WER at all.
 Map the offset to a function with the build's PDB of that module. A
+program that runs past the timeout gets a `stacks` field instead (its
+threads at that moment, `fault.py --stacks`; "Before committing", the `windows` job).
+A
 test program's exit 0xc0000409 with no `fault` is usually a Rust panic
 in the program itself (an index out of range, an `unwrap` on `None`):
 ntrt's handler prints `<program>: panic at <file>:<line>:<col>:
@@ -621,6 +655,8 @@ xtask that change how a scenario boots:
 | `DISK_SCENARIOS` | a disk, sparse, with the most it may take on the host; on virtio-blk unless `DISK_CONTROLLERS` names AHCI or NVMe ("Disk tests") |
 | `EXTRA_DISKS` | more disks after a `DISK_SCENARIOS` one, each on its controller with its own setup and check (`multi_disk_test`, `install_second_disk`, `persist_second_disk`; "Disk tests") |
 | `GPU_SCENARIOS` | a virtio-gpu screen ("GPU tests") |
+| `PCI_SCENARIOS` | QEMU's PCI test devices for the kernel's `pcitest=` checks (ARCHITECTURE "Devices"): a `pcie-root-port` with a `virtio-rng-pci,aer=on` behind it (extended capabilities, MSI-X) and an `ivshmem-plain` on a 32 GiB `memory-backend-ram` with `reserve=off` (a 64-bit prefetchable BAR above 4 GiB; the host's pages are only those the guest touches). `PC_MACHINE_SCENARIOS` (`pci_ports`) boot QEMU's i440fx (`-machine pc`, no MCFG) instead of q35. Pitfall: pci-testdev's `membar` would be the natural BAR, but QEMU 11.1 asserts (`is_power_of_2(size)`) on one above 8 GiB and dies before the firmware runs |
+| `IOMMU_SCENARIOS` | QEMU's AMD-Vi IOMMU, `-device amd-iommu,dma-remap=on,intremap=on` with `-machine kernel-irqchip=split`, before every other device, and xtask's virtio devices made modern-only and sent through it (`-global <device>.iommu_platform=on`, `-global <device>.disable-legacy=on` for each of `IOMMU_VIRTIO_DEVICES`; a warning that a global was not used is QEMU's for a device the machine lacks): `amd_iommu`, `amd_iommu_fault` (also `PCI_SCENARIOS`), `amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu`, `amd_iommu_ahci`, `amd_iommu_nvme` (also `DISK_CONTROLLERS`), `amd_iommu_usb` (also `USB_NET_SCENARIOS`), `amd_iommu_alias` (`IOMMU_BRIDGE_SCENARIOS`: virtio-rngs behind a pcie-pci-bridge and a pci-bridge, `add_bridged_rngs`), `amd_iommu_intremap` (also `PCI_SCENARIOS`, `NET_SCENARIOS` and `USB_INPUT_SCENARIOS`), `amd_iommu_intremap_fault` and `amd_iommu_nointremap` (also `PCI_SCENARIOS`), `amd_iommu_intremap_absent` (also `PCI_SCENARIOS`; `IOMMU_WITHOUT_INTREMAP`: `intremap=off`), `amd_iommu_serial` (also `SERIAL_SCENARIOS`) (ARCHITECTURE "DMA remapping (AMD-Vi)"). Boots alone (`own_devices`). QEMU's limits, measured on 11.1.3: see "QEMU's AMD-Vi IOMMU" under "Things that are easy to get wrong" |
 | `SERIAL_SCENARIOS` | QEMU's second serial port (COM2, the guest's `\Device\Serial1`) on a socket to xtask's serial peer, which answers each line it receives (up to `\n`) with the same line in upper case, except three that test XON/XOFF (`peer_answer`): `@xoff` is answered with an XOFF (0x13) before `@XOFF`, `@xon` with `@X`, an XON (0x11) and `ON` after an XOFF, and `@flow` with `@FLOW` and the XOFF and XON it was sent since the last `@flow` (`NONE` for none), those bytes never part of a line and each an `xtask: serial peer: XOFF|XON received` line; after the run its `xtask: serial peer:` lines (each line received and its answer, an unfinished line, and the totals with how the connection ended) are appended to the serial log, so a scenario can expect them (`serial_test`; `lx_serial`, the Linux side's `/dev/ttyS1`). Such a scenario boots alone (`own_devices`) |
 | `USB_SERIAL_SCENARIOS` | the same peer on QEMU's `usb-serial` (an FTDI FT232, `USB_SERIAL_DEVICE`, id `ser0`) on a `qemu-xhci`, instead of COM2: the guest's `\Device\USBSER000`, COM3 (`usb_serial`), and Linux's `/dev/ttyUSB0` (`lx_usb_serial`). The scenario's `LINK_STEPS` (`USB_SERIAL_STEPS`) unplug it (`device_del ser0`) and plug it back (`device_add`) through the monitor when the test says so; the chardev stays, so the peer's connection lives on. The peer must never drop that connection on a transient error (a signal's EINTR is retried): QEMU's usb-serial is attached only while its chardev is connected, so a peer that gives up leaves the guest with no adapter at all (`usb: 0 device(s) in use`). QEMU has no CDC-ACM device: that path is host-tested only. Boots alone (`own_devices`) |
 | `SOUND_SCENARIOS` | a virtio sound card (`virtio-sound-pci`) on QEMU's `wav` audiodev writing `<image>.wav`, which xtask reads after the run and compares with `sound_test`'s tone sample for sample (`xtask/src/sound.rs`), its verdict an `xtask: sound: wav ok|bad: ...` line the scenario expects. QEMU writes the file on its audio timer (10 ms), after the device completed the period, so a test that ends the moment its last period completes finds the file short of it: play silence after the sound (`sound_test`'s TAIL_FRAMES). The wav audiodev has no input, so capture is `SOUND_CAPTURE_SCENARIOS`'. Through WASAPI the clock reaches the last frame once the kernel's mixer took it, while the device still holds a buffer (80 ms) of what it took: `audio_test` plays two buffers of silence after its tone |
@@ -675,7 +711,12 @@ xtask that change how a scenario boots:
   not discount is waiting for host storage: a vCPU blocked in a disk
   read is running, not starved, so on slow storage a run-time limit
   behaves like a wall limit and the I/O-heavy scenarios are the ones
-  that feel it. Measured on a laptop whose guest disk is ext4 inside
+  that feel it. Nor does it discount what the host does while the guest
+  waits: an idle guest's halted vCPUs count as running, so anything the
+  host builds or prepares for a scenario is done before QEMU starts, not
+  in the client's thread (`build_client_program`: xtask/rdp_client's
+  first build on CI took 3 minutes and used up `rdp_server`'s 120 s
+  before its client connected). Measured on a laptop whose guest disk is ext4 inside
   WSL's VHDX behind a Docker bind mount, where three of them need
   several times the 120 s and pass when given it: volume_test 445 s in
   the kernel, pagefile_fail 298 s, pagefile_test 282 s. Raising
@@ -1001,6 +1042,14 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   which answers with `HOST_PAGE`. Nothing is leased; its requests show
   as `xtask: serve-page: "GET / ..."` in the log. To serve something
   else, change `HOST_PAGE` (user/hostnet_test checks it byte for byte).
+  The updater's scenarios (`UPDATE_SCENARIOS`) are served a directory
+  instead (`XTASK_SERVE_FEED`, a file by its path, 404 for one not
+  there, each answer's status logged): their update feeds, which xtask
+  makes with the image (`feed::update_feeds` into
+  `target/update/<scenario>/feeds`, with the image's kernel as release
+  4; `target/update/update-root.json` is the root the image ships). A
+  feed for a new case goes in `update_feeds`, whose host test checks
+  that each refuses as it says.
 
 - A net scenario gets a virtio-net card on QEMU's user network with a
   host port forwarded to guest port 7 (TCP and UDP, the same port number
@@ -1540,6 +1589,84 @@ is not visible (the firmware's framebuffer is no longer shown): read the
 serial log. The kernel flag `gputrace` logs every command; `events=display`
 the modes, resets and errors.
 
+The AMD compute driver's stage A0 needs no device either: `lx_radv`
+(`cargo xtask boot-test 'lx_radv$'`, about 25 s under TCG) runs
+`user/lx/radv_test` on Ubuntu's RADV with Mesa's amdgpu drm-shim
+(LINUX_ROOTS "radv", assembled into `target/prebuilt/radv/` on first
+use from `target/prebuilt/debs/`, which `cargo xtask fetch-debs` fills);
+`cargo xtask lx-expect` runs the same program on the host against the
+same files ("Linux test programs" below). `lx_radv_src` runs the same
+program on gala's own build of RADV ("RADV built from source" below)
+on the kernel's sim device; its transcript is `lx_radv_src.txt` beside
+expected.txt, which lx-expect records and checks with the same build.
+`radv_win` runs it built for Windows (`user/radv_win_test`) on the
+same build of RADV for Windows, through the Khronos loader and gala's
+winsys, and expects the same lines. `radv_wsi` runs
+`user/radv_wsi_test` on that RADV with a window (presenting through the
+Win32 WSI's GDI path) and checks the window from the program and the
+screen; `radv_wsi_lvp` is the same program on lavapipe, the control
+whose frames arrive in colour.
+
+llama.cpp's Vulkan backend generating tokens needs no device either:
+`lx_llama_vulkan` (`cargo xtask boot-test 'lx_llama_vulkan$'`, about
+9 minutes under TCG, most of it lavapipe compiling ggml's pipelines
+before the first token; with KVM about its native 20 s) runs
+`user/lx/llama_test` on Ubuntu's llama.cpp and Mesa's lavapipe
+(LINUX_ROOTS "llama" on top of "radv") with the model PREBUILT
+"stories260k" (fetched from huggingface.co, whose download redirects
+to its CDN, `us.aws.cdn.hf.co`); `cargo xtask lx-expect llama_test`
+runs it on the host (about 20 s). Its tokens per second are the
+`xtask: lx_llama_vulkan: measured: ...` line (`lx-expect: llama_test:
+measured: ...` on the host). Its Windows twin, `llama_win_vulkan`
+(about 8 minutes under TCG), runs the same program built for Windows
+(`user/llama_win_test`) on llama.cpp built for Windows ("llama.cpp for
+Windows" below) through the Khronos loader on lavapipe for Windows,
+started by gala's cmd, which `set`s the Linux scenario's environment;
+xtask checks its lines from `prompt:` to `text:` against
+`user/lx/llama_test/expected.txt` and prints a diff against that file
+when they differ (`llama_win_vulkan: its lines differ from Linux's`).
+
+The kernel's own amdgpu interface needs no device either: `amdgpu=sim`
+on the command line makes the sim GPU (`/dev/dri/renderD128`, its
+sysfs). `lx_radv_kernel` is `lx_radv` with no shim, on that device (the
+same expected.txt: a line that differs is the kernel's answer, not
+RADV's); `lx_drm` runs `user/lx/drm_test` (C, musl, raw ioctls; built
+by `user/lx/build.sh` like the other musl tests), whose expected.txt is
+written from amdgpu's semantics, not recorded (lx_expect.rs
+NOT_RECORDED: no Linux machine without the card has the device);
+`gala_gpu` is `gala gpu`. Windows programs reach the same device
+through `\Device\Gpu0` (ARCHITECTURE "The NT side"): `gpu_test`
+(user/gpu_test, Rust on ntrt) is drm_test's coverage through
+DeviceIoControl, a refused Low-integrity open and a second process
+included, its expected answers drm_test's (amdgpu's errno through the
+status table), and `gpu_statedump` (`args=hang`) the state dump's lines
+for its handles. The real backend's host tests
+(`gpu::amd::firmware`) read the pinned gfx1201 firmware: `cargo xtask
+test` fetches it into `target/prebuilt/amdgpu-firmware/` (pins::prebuilt
+AMDGPU_FIRMWARE, from git.kernel.org) and passes it as
+`GALA_AMDGPU_FIRMWARE`; a bare `cargo test -p kernel --lib` without the
+variable checks the synthetic headers only and prints `firmware: ...
+GALA_AMDGPU_FIRMWARE unset`. When one of these fails:
+
+- `gpu: pid N NAME (0xNR) -> errno E` lines say which ioctl was
+  refused (the first eight of an open; a Windows caller saw that
+  errno's NTSTATUS); the ledger's `drm ioctl` / `amdgpu INFO` (Windows:
+  `GalaGpu ioctl`) rows name what gala does not implement. An open that
+  fails with EACCES or ACCESS_DENIED has a `gpu: open refused` warning
+  saying why (the token's integrity, the DACL). Under the shim
+  (`lx_radv`) RADV's probe of INFO 0x22 (MAX_IBS) is refused by the
+  shim itself and RADV falls back; on the kernel's device it is
+  answered.
+- An eventfd (Windows: an event) SYNCOBJ_EVENTFD should have
+  signalled and did not: `gala gpu`'s `eventfd registrations` line
+  counts the waiting, fired and dropped ones; a `dropped unsignalled`
+  line means the sync object was closed first.
+- A wait that never returns: the state dump's `lx: pid P fd N:` line of
+  each sync object or sync file (Windows: `statedump: gpu: pid P handle
+  H:`) says whether it has signalled; every
+  submission's fence signals at once on the sim, so a pending one is a
+  wait for a sync object no submission signals.
+
 Software 3D (GPU G2) needs no device: its scenarios run Mesa (PREBUILT
 `mesa`) on the CPU and check a headless desktop's frame
 (`presenter=test`, BIOS). `gl_test` (user/gl_test, C, `build.sh`) is
@@ -1880,6 +2007,142 @@ with only the first is built again, and CI's cache key names both).
   RDRAND, and Go programs then fail fast (0xc0000409, ledger:
   `ProcessPrng(no RDRAND)`).
 
+### RADV built from source (ROADMAP AMD)
+
+`cargo xtask mesa [linux|windows]` builds Mesa's RADV from the pinned
+source release (pins::prebuilt `MESA_VERSION`, 26.0.3, the version
+Ubuntu 26.04's RADV is; `MESA_SOURCE_SHA256`) into
+`~/.cache/gala-mesa/<key>` (ARCHITECTURE "RADV built from source"):
+fetched into `target/prebuilt/mesa-source/`, unpacked and patched in
+`target/mesa-build/<build>`, configured with xtask/src/mesa.rs's options,
+built and stripped; the tree is removed after a good build and kept
+after a failed one (its `build/meson-logs/meson-log.txt` is where a
+configure failure is explained). Scenarios that ship it (`lx_radv_src`)
+and `lx-expect` stage it into `target/prebuilt/radv-src`, building it
+first when the cache has none (about 2 minutes on 4 CPUs).
+
+- Tools (Ubuntu): `meson ninja-build glslang-tools python3-mako
+  python3-yaml python3-packaging` (meson 1.4 or newer: 24.04's 1.3 is
+  too old, so on 24.04 `python3 -m venv <dir> && <dir>/bin/pip install
+  meson mako pyyaml packaging` and that directory's `bin` first on
+  PATH), and dpkg-deb. The libraries it links come from
+  pins::debs `MESA_BUILD_DEBS` (Ubuntu 26.04's libdrm, zlib, libelf
+  and zstd development packages, fetched into `target/prebuilt/debs`
+  and unpacked into the build's sysroot), not from the host.
+- The key (`cargo xtask mesa --key`) hashes the source's checksum, the
+  options, `PATCHES` (the files in `xtask/mesa/`), gala's sources and
+  the build packages: any change is a new build under a new name, and
+  `cargo xtask mesa` removes the builds of other keys. There is no
+  version to bump by hand. CI's `mesa` job builds and caches
+  `~/.cache/gala-mesa` under `gala-mesa-<key>-ubuntu-26.04`; `boot` and
+  `linux` restore it and build what it lacks. `docker-test` mounts
+  `~/.cache/gala-mesa-docker` there.
+- Changing Mesa's source: unpack the tarball somewhere outside the
+  repository, `git init` it and commit it as it is, edit, and `git
+  diff` into `xtask/mesa/<name>.patch` under a header saying why;
+  `PATCHES` names it and the builds it applies to, and THIRD_PARTY.md's
+  Mesa row lists it.
+- A newer Mesa is a deliberate change of the pins: the transcripts
+  (`lx_radv_src.txt`, and `lx_radv`'s if Ubuntu's moves too) are
+  recorded again with `lx-expect --record`.
+- The Windows build (`cargo xtask mesa windows`, ARCHITECTURE "RADV for
+  Windows (gala's winsys)") also needs mingw-w64's win32 compilers
+  (`gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32`) and git:
+  it clones Mesa's DirectX-Headers (pins::prebuilt
+  `MESA_DIRECTX_HEADERS_*`, checked by commit) into the tree's
+  `subprojects/`, since the build fetches no wrap. Its output is
+  `bin/vulkan_radeon.dll`, `bin/radeon_icd.x86_64.json` and libdrm's
+  `bin/amdgpu.ids`, staged into `target/prebuilt/radv-win` for
+  `radv_win`. gala's winsys sources are `user/radv_gala` (copied into
+  `src/amd/gala`, part of the key); `gala-winsys.patch` is the diff
+  that builds them, made as above from a tree with the
+  `addrlib-gnuc-ctz` patch committed first.
+- Iterating on the winsys without the whole build: keep a configured
+  tree of your own (the tarball with both patches, `src/amd/gala` and
+  DirectX-Headers, `meson setup --cross-file` with mesa.rs's options),
+  copy `user/radv_gala` in, `ninja`, strip
+  `src/amd/vulkan/vulkan_radeon.dll` over
+  `target/prebuilt/radv-win/bin/vulkan_radeon.dll` and boot `radv_win`
+  (staging keeps it until the key changes). Run `cargo xtask mesa
+  windows` and the scenario again before committing. A failing GalaGpu
+  call is a `radv_gala:` line in the serial log beside the kernel's
+  `gpu:` line; a `VK_ERROR_INITIALIZATION_FAILED` with no such line is
+  RADV's own refusal (`vk_errorf` prints nothing in a release build:
+  a `fprintf` in `vk_log.c`'s `__vk_log_impl` of your tree names the
+  file and line).
+- `user/radv_win_test` is `user/lx/radv_test/main.c` built with
+  mingw-w64 (its `dlfcn.h` maps `dlopen` to `vulkan-1.dll`); like the
+  other checked-in test binaries it must be built with Ubuntu 26.04's
+  mingw-w64 (CI checks the bytes): on another host, build it in an
+  `ubuntu:26.04` container. So is `user/radv_wsi_test`. Without a
+  container, a chroot made with `debootstrap --variant=minbase
+  --components=main,universe --include=gcc-mingw-w64-x86-64-win32,binutils-mingw-w64-x86-64,mingw-w64-x86-64-dev,git,ca-certificates
+  resolute <dir>` gives the same bytes (it remakes the checked-in
+  radv_win_test.exe exactly): bind-mount the repository into it and
+  run the `build.sh` there, with the proxy's CA as `GIT_SSL_CAINFO`.
+- A Vulkan program that sees no VK_KHR_win32_surface from RADV
+  (vkCreateInstance's -7, radv_wsi_test's "skipped" line) is a RADV
+  whose `RADV_USE_WSI_PLATFORM` leaves Win32 out: Mesa's does, and
+  `gala-winsys.patch` puts it in. A `gpu: pid P GEM_CREATE refused
+  (errno 22): size 0x0` while a swapchain is made is a command stream
+  for a ring the device lacks (RADV's private SDMA blit queue, which
+  the patch makes only where the device has an SDMA ring).
+- CI's mingw-w64 headers are Ubuntu 26.04's (13), and a 24.04 host's
+  are 11: in 13, `time.h` defines winpthreads' clock functions inline
+  (`clock_gettime` calls `clock_gettime64`), so a C file that defines
+  one of them builds on the older headers and fails on CI's
+  ("redefinition of 'clock_gettime'"). Before pushing a change to
+  `user/radv_gala`, compile it with 26.04's mingw-w64 too: in an
+  `ubuntu:26.04` container, run the build tree's `compile_commands.json`
+  lines for `src/amd/gala/*.c` with `-fsyntax-only`.
+
+### llama.cpp for Windows (ROADMAP AMD)
+
+`cargo xtask llama` builds llama.cpp's pinned release (pins::prebuilt
+`LLAMA_VERSION`, b8681, the version of Ubuntu's libllama0; PREBUILT
+"llama-source") for Windows with ggml's Vulkan backend into
+`~/.cache/gala-llama/<key>` (ARCHITECTURE "llama.cpp for Windows"):
+unpacked in `target/llama-build`, configured with CMake for mingw-w64
+(xtask/src/llama.rs's `TOOLCHAIN` and `OPTIONS`), built with Ninja,
+the DLLs it keeps stripped with mingw-w64's C++ runtime beside them;
+the tree is removed after a good build and kept after a failed one.
+`llama_win_vulkan` stages it into `target/prebuilt/llama-win`, building
+first when the cache has none (about 8 minutes on 4 CPUs).
+
+- Tools (Ubuntu 26.04): `cmake ninja-build glslc g++
+  gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 git`. glslc
+  (shaderc) compiles ggml's shaders; the host's gcc builds ggml's
+  `vulkan-shaders-gen`, which runs it. Which shader extensions the
+  build turns on depends on glslc's version (CMake's
+  `GL_..._supported by glslc` lines), and the DLLs on mingw-w64's
+  headers and runtime, so build with CI's: on another host, in an
+  `ubuntu:26.04` container: build xtask on the host, then run
+  `target/debug/xtask llama` in the container with the repository and
+  the target directory mounted at their own paths and
+  `~/.cache/gala-llama` mounted as the container's `/root/.cache/gala-llama`
+  (and `--network host` with the proxy's variables behind a proxy).
+- The key (`cargo xtask llama --key`) hashes the source's and the
+  loader's checksums, the options, the targets, the files kept, the
+  toolchain file and the Vulkan headers' commit; any change is a new
+  build, and `cargo xtask llama` removes the builds of other keys
+  (in `~/.cache/gala-llama` only: Mesa's cache is its own). CI's
+  `llama` job builds and caches `~/.cache/gala-llama` under
+  `gala-llama-<key>-ubuntu-26.04`; `boot` restores it and builds what
+  it lacks.
+- `user/llama_win_test` (`build.sh`, listed in `user/binaries.txt` with
+  the source tarball it takes the headers from) is
+  `user/lx/llama_test/main.c` built with mingw-w64; a change to that
+  source is a change to both binaries (`user/lx/build.sh` and this
+  script, both rebuilt in CI). The Windows program's `dlfcn.h` names the
+  DLL each function is looked up in: a function added to main.c's
+  FUNCTIONS list that ggml.dll exports (rather than ggml-base.dll or
+  libllama.dll) goes into its `in_ggml` table, or step 1 fails with
+  `GetProcAddress(ggml-base.dll, <name>): Win32 error 127`.
+- A newer llama.cpp is a deliberate change of the pins, made with
+  Ubuntu's: LINUX_ROOTS "llama" and the headers in `user/lx/build.sh`
+  move to the same version, `lx-expect --record` records the Linux
+  transcript, and `llama_win_vulkan` must give its tokens.
+
 ### gala-um
 
 gala-um runs the real NT layer (the kernel crate with `--features
@@ -1897,7 +2160,9 @@ test program runs in gala-um by default; if it cannot (child processes,
 a network card, a disk), add it to `NOT_IN_UM` with the reason. A
 scenario with a kernel flag gala-um does not apply (anything not in
 `UM_FLAGS`: `start=`, `as=`, `events=`, ...) is left out by rule, and
-`um_command` refuses it; um-test's last lines list every program
+`um_command` refuses it. So is one that ships a LINUX_ROOTS tree (a
+module whose host path is a directory, `target/prebuilt/radv/usr/`):
+gala-um's `--module=` places single files. um-test's last lines list every program
 scenario it did not run and why (`um_gap`).
 
 - **gala-um's modules are the checked-in ones**: it ships
@@ -2534,6 +2799,14 @@ code `xtask/src/trust.rs`).
   needs another release or a file left out goes in
   `trust::SCENARIO_SIGNING` (or `EARLIER_SIGNING` for the earlier boots
   of a disk scenario).
+- **The release key**: with `GALA_RELEASE_KEY` set (64 hex digits, or
+  `release <seed>` as `cargo xtask feed release-keygen` prints it), every
+  kernel xtask builds trusts it and every manifest is signed with it in
+  place of the test key (the Release workflow sets it from the key
+  bucket; locally, `export GALA_RELEASE_KEY="$(cargo xtask feed
+  release-keygen)"` tries a release build). Unset, the test key: what
+  local and test builds use. Set but empty or malformed is an error,
+  whose message never shows the value.
 - **limine.conf** has `#<BLAKE2B>` after every path and its own hash
   enrolled in the Limine executables: editing it on a USB stick (the
   command line) makes Limine refuse to boot (`CHECKSUM MISMATCH FOR
@@ -2692,10 +2965,19 @@ website's build reads it ("The website").
 
 - `cargo xtask feed publish <files dir> <feed dir> [--release N]
   [--floor F]`: a release of every file under `<files dir>` (paths
-  relative to it). The first publish writes `1.root.json`; the release
-  number defaults to the last one plus 1, the floor to the last floor;
-  a release or floor below the last is refused. Blobs already in the
-  feed are kept (and must hash to their name).
+  relative to it). The first publish writes `1.root.json`. A tree with
+  a `boot/gala.manifest` is the release its manifest says: the manifest
+  must verify with the release key (`GALA_RELEASE_KEY`, else the test
+  key) and be signed by the same key as the previous release (targets'
+  `custom.release_key`), and `--release`/`--floor` must agree with it.
+  A tree without one: the release number defaults to the last one plus
+  1, the floor to the last floor. A release or floor below the last is
+  refused. Blobs already in the feed are kept (and must hash to their
+  name).
+- `cargo xtask feed release-keygen`: a new release key (the seed on
+  standard output, its id on standard error); `cargo xtask feed
+  release-key <feed dir>`: the release key id the feed's latest release
+  records, or `none`.
 - `cargo xtask feed refresh <feed dir>`: new snapshot and timestamp
   over the same targets (what a scheduled CI job runs, more often than
   the timestamp's 1-day expiry), and targets signed again (same
@@ -2715,12 +2997,16 @@ website's build reads it ("The website").
   what changed since, blobs first and `timestamp.json` last, refusing to
   overwrite a published version. `s3://` runs the `aws` CLI with its
   usual environment (`AWS_ENDPOINT_URL`, credentials).
-- `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]`:
+- `cargo xtask release-tree <dir> [--arch x86_64|aarch64] [--release]
+  [--feed <feed dir> --feed-url <URL>]`:
   the files of a release (kernel, system DLLs, Limine, sealed config,
   manifest; no test programs), what CI publishes (x86_64's). aarch64's
   holds the aarch64 kernel, the DLLs' ARM64 builds and
   `EFI/BOOT/BOOTAA64.EFI`; it is what an aarch64 image's
-  `C:\gala\release.tar` holds.
+  `C:\gala\release.tar` holds. With `--feed` (a pulled feed) it is the
+  feed's next release with that number as its floor, and ships the
+  feed's latest root and the URL for the updater
+  (`Windows/System32/gala/update-root.json`, `update-feed.txt`).
 - Keys: `GALA_FEED_KEYS` (one `<role> <64 hex>` line each for `root-1`,
   `root-2`, `root-3`, `targets`, `snapshot`, `timestamp`) when set;
   otherwise test keys made on first use in `target/trust/feed-root-{1,2,3}`,
@@ -2735,6 +3021,14 @@ website's build reads it ("The website").
   public URL. The job summary lists the release, files, new blobs and
   each role's expiry. A manual run: Actions, "Release", "Run workflow",
   choose publish (from main), refresh or renew-root.
+- **The release key in CI**: `feed-keys.sh publish` (after the pull)
+  also reads the object `release-key` from the key bucket into
+  `GALA_RELEASE_KEY` (masked); the first publish whose feed records no
+  release key makes it (`feed release-keygen`, the same conditional
+  put); a feed that records one and a missing object fails the job (the
+  key is lost: put back the copy). Keep a copy of `release-key` offline
+  with `feed-keys`. Whoever controls the Release workflow controls this
+  key too.
 - **Keys in CI** (`.github/feed-keys.sh`, a step before each job signs):
   they live in a second, private R2 bucket (`gala-os-signing-keys`, `KEYS_BUCKET` in release.yml) as the
   object `feed-keys`, a `GALA_FEED_KEYS` value; the step reads it, masks
@@ -3419,8 +3713,9 @@ kernel32 through `raw-dylib`), run under gala and under Windows
    API sets: kernelbase forwards every name of Windows' list
    (`user/kernelbase/exports.txt`) to the DLL that has it, so a new
    kernel32 function is reachable through its set with nothing more.
-   kernelbase ships wherever kernel32 does (xtask's `extra_modules`):
-   scenarios need not list it. `exports.txt` is regenerated with
+   kernelbase ships wherever kernel32 does (kernel32 imports it, and
+   xtask's `extra_modules` follows the import tables): scenarios need not
+   list it. `exports.txt` is regenerated with
    `python3 -I tools/kernelbase_exports.py <dir of Wine's .spec files>
    <commit>` (record the commit in THIRD_PARTY.md).
 7. A function written in assembly (`global_asm!`, not a `#[no_mangle]`
@@ -4537,6 +4832,37 @@ source).
   before its parent's wait4 returns, so whatever the parent does next
   (sealing a memfd against writing: EBUSY while a writable mapping is
   left) must not see the child's mappings (`lx::process_ended`).
+- **A test against a Linux root** (`radv_test`, `llama_test`,
+  lx_expect.rs `ROOTED_TESTS`): a program whose libraries are roots'
+  pinned Ubuntu packages rather than the host's runs in `lx-expect`
+  with the roots assembled and its other prebuilt files fetched first
+  (`target/prebuilt/<root>/`, fetched like a boot's) and an environment
+  pointing at them (`LD_LIBRARY_PATH`, `VK_DRIVER_FILES` and no
+  implicit layers, and for RADV `LD_PRELOAD` of Mesa's drm-shim), so
+  the transcript is those packages' whatever the host has installed.
+  It needs glibc 2.43 (Ubuntu 26.04; on an older host run `lx-expect`
+  in a 26.04 container, with a `CARGO_TARGET_DIR` of the container's
+  own: an xtask linked there needs glibc 2.43 and no longer starts on
+  the host). `lx-expect <test>...` runs only the tests named.
+  `radv_test`'s build clones Vulkan-Headers at the pinned commit
+  (`VULKAN_HEADERS=<checkout>` uses one already there); `llama_test`'s
+  fetches Ubuntu's libllama-dev and libggml-dev and checks their
+  SHA-256 (`LLAMA_HEADERS=<dir>` names a directory with their
+  `usr/include`). A transcript line that begins with `measured: ` (a
+  time, a rate) is printed and left out of the comparison, on the host
+  and in the scenario alike; expected.txt holds none. ggml's Vulkan
+  backend does not list a CPU device such as lavapipe unless
+  `GGML_VK_VISIBLE_DEVICES` names it: without it `llama_test` stops at
+  step 2 with `ggml_vulkan: No devices found.` in its log. libdrm reads
+  `/usr/share/libdrm/amdgpu.ids` at that absolute path, the host's and
+  not the root's: on a host without libdrm-common `radv_test`'s
+  stderr gains `/usr/share/libdrm/amdgpu.ids: No such file or
+  directory` (a bare 26.04 container; `apt install libdrm-common`). Reading its failure: each step prints a
+  line, a failed check prints `check N (line L) failed: <call>
+  (VkResult R)`; `DRM_SHIM_DEBUG=true` in `lxenv` makes the shim log
+  what it fakes, and a `DRM_SHIM: unhandled ... ioctl` line on stderr
+  is RADV asking the shim something Mesa's shim does not answer, not a
+  gala gap. A gala gap is a `ledger:` row in the serial log.
 
 ### Linux roots from Ubuntu 26.04 (ROADMAP LD)
 
@@ -5929,7 +6255,13 @@ command line).
 - A step first sends QEMU monitor commands: `mouse_move dx dy`,
   `mouse_button 1` (bit 0 the left button, bit 1 the right:
   `mouse_button 2` is a right press), `sendkey`, each once the guest
-  has read everything the ones before it queued (below). Then it takes a
+  has read everything the ones before it queued (below). A `sendkey`
+  goes over QMP as one `input-send-event` batch (the presses, then the
+  releases in reverse), not through the monitor: the monitor's `sendkey`
+  holds the keys 100 ms on QEMU's clock before releasing them, and a
+  host stall inside that hold stretches it past a client's own key
+  repeat (a Wayland client repeats from 500 ms; arm_lx_gimp typed
+  "invvert" with no fault of the guest's). Then it takes a
   screendump (none when the step checks no pixels, e.g. the click that
   ends the program), kept as `target/debug/test-<scenario>.screen<step>.png`,
   and checks pixels (exact colours, or "some pixel near this colour in
@@ -6109,6 +6441,61 @@ pseudo console; `sftp -P 2222 ...` works the same way. The serial log
 shows `logtee: sshd.log:` / `sshd-session.log:` lines for each
 connection; add `conpty=trace` to the scenario's command line to see
 every byte between the terminal and the console.
+
+### Remote desktop into a running gala
+
+`cargo xtask serve rdp [port]` boots the `rdp_desktop` scenario
+(rdpsrv.exe as SYSTEM in session 0, the night wallpaper, Explorer as
+each session's program) and forwards host port 3389 (or the one given)
+to the guest's 3389, on 127.0.0.1 only. Log on as `galatest`, password
+`Gala-Test-1` (`user/access_test/access_test.regseed`); the boot user
+`gala` has no password and is refused, as Windows refuses blank
+passwords over the network. Clients:
+
+```sh
+cargo build --release --manifest-path xtask/rdp_client/Cargo.toml --target-dir target
+target/release/rdp_client desktop 3389          # xtask's client (IronRDP)
+xfreerdp3 /v:127.0.0.1:3389 /u:galatest /cert:ignore   # FreeRDP, a window
+```
+
+- **mstsc and the Windows App** send NTLM inside SPNEGO (Negotiate),
+  which secur32 answers; IronRDP's Negotiate client proves it in
+  `rdp_server`, but a real mstsc has not been seen against gala yet, and
+  it is the reference check (ROADMAP RS). On a Windows machine, through
+  an SSH tunnel to the host serving gala (`ssh -L
+  3390:127.0.0.1:3389 you@host`), run `mstsc /v:127.0.0.1:3390`, log on
+  as `galatest` / `Gala-Test-1` (domain blank or `GALA`) and accept the
+  certificate (CN GALA). The serial log's `rdp: connection N: CredSSP
+  with Negotiate (SPNEGO): NegTokenInit: mechTypes ...` line says what
+  mstsc offered (NEGOEX or Kerberos first is expected: NTLM is chosen,
+  and the ledger records `secur32.dll!Negotiate(<mechanism>)`), then
+  `NLA ok: ... (CredSSP version V, Negotiate (SPNEGO), NTLM chosen)`; a
+  refusal names what the failing token carried. FreeRDP, Remmina and
+  IronRDP's client connect too. They will ask once to accept the
+  self-signed certificate (CN GALA).
+- **From another machine or country**: do not open 3389 to the
+  internet. Remote Desktop's port is scanned and guessed at constantly;
+  Microsoft's own advice is a VPN or a gateway in front of it. Here the
+  forward is on the host's 127.0.0.1, so reach it through an SSH tunnel
+  to the host (`ssh -L 3389:127.0.0.1:3389 you@host`, then connect the
+  client to 127.0.0.1:3389 on the far machine) or a VPN to the host's
+  network. Network level authentication stays on (rdpsrv offers nothing
+  else); give the account a strong password; one user's session per
+  account, so give each person their own account.
+- **What the log says** (OBSERVABILITY "The RDP server"): each
+  connection's `rdp: connection N` lines, from the X.224 request to its
+  close with totals; `logon` events for the NTLM check; `presenter`
+  events for the session shown and let go. A program that misbehaves in
+  the remote session is debugged as any: its window's picture comes
+  with the state dump (`test-<scenario>.window<n>.png`).
+- **Settings**: the registry's Terminal Server keys, as on Windows
+  (`user/rdpsrv/rdp.regseed`): `fDenyTSConnections` (1: rdpsrv does
+  not listen), `WinStations\RDP-Tcp` `PortNumber` and
+  `InitialProgram` (rdp_server's `user/rdp_test/rdp_test.regseed`
+  makes it rdp_test.exe). A machine whose desktops are bare (no screen
+  and no `presenter=`, the server profile) cannot show a session yet:
+  boot it with `presenter=none` (both scenarios do), else rdpsrv refuses
+  the connection after the logon with a log line saying so.
 
 ### Benchmarks
 
@@ -7045,6 +7432,14 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
 
 ### Kernel code
 
+- **The boot information stays small**: `boot::BootInfo` is built on
+  the bootloader's 64 KiB stack and moved by value on the way to
+  `kmain`, which a debug build does by copying it several times. A
+  parsed IVRS in it (3 KiB more) made a debug boot fault inside
+  `mm::take_back_boot_memory`, its own locals overwritten by the 0xb0
+  the reclaim poisons freed boot memory with; what a table says at
+  length is parsed later into the heap (the IVRS's bytes are carried,
+  `iommu::init` parses them).
 - **A kernel build takes no incremental cache**: with a codegen unit per
   module (the root Cargo.toml says why), an incremental rebuild has
   produced an rlib whose unit for one module refers to another module's
@@ -7256,6 +7651,109 @@ programs", harness ones under "Scenarios", FlaUI's under "FlaUI".
   #UD in the processor: `wow64_syscall_test` passes both ways, but only
   the first reaches `gala_syscall32_entry` and logs `syscall32:`. A
   local TCG run is the way to exercise that entry on an Intel machine.
+
+#### QEMU's AMD-Vi IOMMU
+
+What QEMU 11.1.3's `amd-iommu` does, measured black-box (ARCHITECTURE
+"DMA remapping (AMD-Vi)"); a run on real AMD hardware is still owed
+(ROADMAP AMD A6):
+
+- Without `dma-remap=on` (its default is off) a device's DMA is not
+  checked against its domain: a virtio-rng in a domain whose tables no
+  longer map its buffers wrote them, and nothing was logged. With it,
+  the same write faults.
+- A virtio device's DMA reaches guest memory directly, whatever the
+  IOMMU's tables say, unless the device has `iommu_platform=on` (it then
+  offers VIRTIO_F_ACCESS_PLATFORM, which gala accepts); QEMU refuses
+  that property on a legacy or transitional device ("VIRTIO_F_IOMMU_PLATFORM
+  was supported by neither legacy nor transitional device"), so the
+  device must be modern-only too (`disable-legacy=on`).
+- Its IO_PAGE_FAULT entries carry the event code and little the
+  specification puts beside it: the domain and the address are zero, of
+  the device id only the device and function are there (the bus reads
+  zero: 01:00.0's fault names 00:00.0, 00:04.0's names 00:04.0), and the
+  flags do not follow the specification's layout (a device's write to
+  an unmapped page is entry `0x200a000000000000 0`, a read
+  `0x2009000000000000 0`; bit 3 of the flags is always set). So on QEMU
+  the fault line reads `IO_PAGE_FAULT from 00:00.0 in domain 0 (no
+  domain) at 0x0`, and `pcitest=iommu_fault` accepts that entry (domain
+  and address zero, the requester's device and function) as the fault
+  (any other mismatch fails).
+  One access the device retries is many identical entries (17 for one
+  virtio-rng request): logged as one line with the count.
+- A driver whose device is in a domain gives it only memory from
+  `DmaRegion::for_device(bytes, dev.dma_domain())`: a `DmaRegion::new`
+  handed to it is outside the domain, and the device's access faults
+  (on QEMU only with `dma-remap=on`, which is why the scenarios set it).
+- Its EFR reads `0x29d3` (PreF, PPR, GT, IA, GA, HE, 6 host levels);
+  a COMPLETION_WAIT is answered within about 100 us under TCG.
+- Emulated PCI devices go through it with nothing of their own to set:
+  QEMU's AHCI, NVMe and xHCI, given memory outside their domain
+  (`DmaRegion::new` while attached), fault and fail (AHCI's IDENTIFY
+  never finishes, NVMe reports a fatal status, xHCI's commands go
+  unanswered); `iommu_platform` is a virtio property only.
+- Its IVRS: a type 0x10 and a type 0x11 block for the one unit (the
+  same entries in both), a select entry per function on
+  the root bus, a range per root port's bus, and an alias range per
+  bus behind a PCI bridge: behind a pcie-pci-bridge the secondary bus's
+  device 0 (02:00.0 for bus 2), behind a conventional pci-bridge the
+  bridge's own id. Its DMA uses that alias: with only the alias's entry
+  translated, devices behind either bridge fault through it. A special
+  entry names the I/O APIC (00:14.0) under TCG only: with KVM (CI's
+  runners) QEMU's IVRS has no I/O APIC entry, 11 entries where TCG has
+  12, so a scenario never expects the count or that entry. No IVMD blocks, so IVMD handling
+  is host-tested only. Its IVinfo states no virtual address size.
+- Interrupt remapping (`intremap=on`; its default, auto, read back on
+  under TCG): a translated device's MSI-X with address 0xfee0_0000 and
+  an IRTE's index as data arrives on the vector the IRTE names. A
+  message its table refuses (another vector's own message, so an index
+  past the 64-entry table; an index whose entry has RemapEn clear; an
+  NMI, its entry's NMIPass clear) is dropped, no vector and no NMI
+  raised, but **no event is logged**: QEMU says `failed to remap
+  interrupt from devid 0x100` on its standard error, once per run
+  however many it refuses, with the device id whole (its DMA faults'
+  lack the bus). So on QEMU `pcitest=intremap_fault` sees the refusal as
+  the interrupt not arriving, and `amd_iommu_intremap_fault` expects
+  QEMU's line (which xtask copies into the serial log); the
+  `iommu: fault:` line for an interrupt is host-tested only.
+  An entry past the table's end reads, on QEMU, whatever memory
+  follows it: gala's tables are a zeroed page each (RemapEn clear past
+  the 64 entries), so the refusal does not depend on QEMU checking
+  IntTabLen. The I/O APIC's interrupts (serial_test's UART) reach the
+  unit with the special entry's id, 00:14.0, and pass with IV clear
+  (`amd_iommu_serial`); with IV set on that id and an empty table they
+  are refused (`failed to remap interrupt from devid 0xa0`, the UART
+  silent).
+  With `intremap=off` (measured under TCG) its IVRS has 11 device
+  entries, not 12: the special entry naming the I/O APIC is the one
+  gone (the EFR is the same); CI's boots under KVM with the in-kernel
+  irqchip and `intremap` left at auto found the same 11 (so no scenario
+  expects the entry or the count), and a remapped device's message is not delivered (an index sent
+  as data reached no vector; QEMU's `failed to remap interrupt` line
+  again). Nothing in the registers says whether a unit remaps, so the
+  kernel takes an IVRS that names no I/O APIC as one that does not (the
+  specification has the IVRS name every I/O APIC) and leaves remapping
+  off: `amd_iommu_intremap_absent` (`IOMMU_WITHOUT_INTREMAP`).
+  Under KVM the I/O APIC is emulated in the host's kernel unless
+  `kernel-irqchip=split` puts it in QEMU, where its messages can reach
+  QEMU's IOMMU; xtask sets split, with `intremap=on`, for these
+  scenarios. TCG has no kernel irqchip and takes the option as it is.
+  Measured both ways: under TCG here and under KVM on CI's runners, with
+  split the IVRS names the I/O APIC and remapped MSI-X is delivered
+  (`amd_iommu_intremap`, `amd_iommu_serial` pass on both). Without
+  split, KVM's IVRS has no I/O APIC entry, and the kernel says
+  `interrupt remapping off (the IVRS names no I/O APIC (special
+  entry))`.
+- The fault records do not follow the specification's flags: QEMU's DMA
+  faults have bit 3 set, which is the I (interrupt) flag, so the kernel
+  takes an IO_PAGE_FAULT for a refused interrupt only with the I flag
+  and an address in the interrupt range (`format::interrupt_fault`);
+  QEMU's DMA faults carry address zero.
+- Its unit is PCI function 00:02.0 with two MSI capabilities listed
+  (0x60, the first in the list and the one that works, and 0x58) and
+  an HT one: routed through 0x60 and EventIntEn set, a burst of 17
+  identical faults came as one interrupt (the thread clears EventLogInt
+  before it reads the log, so a later entry interrupts again).
 
 ### gala's DLLs
 
@@ -7622,3 +8120,5 @@ Output under `target/`:
 | `target/lx-expect/<binary>/` | lx-expect's runs and `actual.txt` |
 | `target/next/` | the `handover_next` kernel |
 | `~/.cache/gala-qemu/<version>` | the pinned QEMU |
+| `~/.cache/gala-mesa/<key>` | Mesa's RADV built from source (`cargo xtask mesa`) |
+| `target/mesa-build/<build>` | a failed Mesa build's tree and meson logs |

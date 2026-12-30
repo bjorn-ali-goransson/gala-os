@@ -291,9 +291,13 @@ pub fn wanted(cmdline: &Cmdline) -> bool {
     cmdline.value("handover").and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| generation() < n)
 }
 
-/// The kernel image a handover goes to: the boot module
-/// `handover_image=`, else this kernel's own file.
+/// The kernel image a handover goes to: a staged release's kernel (the
+/// updater's, `trust::stage`), else the boot module `handover_image=`,
+/// else this kernel's own file.
 pub fn next_image(info: &BootInfo, cmdline: &Cmdline) -> Option<&'static [u8]> {
+    if let Some(kernel) = crate::trust::staged_kernel() {
+        return Some(kernel);
+    }
     match cmdline.value("handover_image") {
         Some(name) => info.modules.find(name).map(|m| m.data),
         None => info.kernel_file,
@@ -479,6 +483,13 @@ fn prepare_and_go(
         memmap::carve(&mut map, s, e - s, RegionKind::Usable)?;
     }
     memmap::carve(&mut map, marker.phys(), marker.len(), RegionKind::ExecutableAndModules)?;
+    // A staged release's manifest and kernel, and the manifest of the
+    // release this kernel runs by an update: kept for good, as the
+    // bootloader's modules are.
+    for (base, len) in crate::trust::kept_ranges().into_iter().flatten() {
+        let len = len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        memmap::carve(&mut map, base, len, RegionKind::ExecutableAndModules)?;
+    }
     // Room for the next kernel's frame bitmap, from free frames (usable
     // memory holds the programs' pages, where `boot::take_frame_bitmap`
     // would otherwise put it).
@@ -681,6 +692,15 @@ impl State<'_> {
         if info.rsdp != 0 {
             w.section(tag::FIRMWARE, version::writes(tag::FIRMWARE), 0)?;
             w.u64(info.rsdp.wrapping_sub(info.hhdm_offset))?;
+        }
+        // The release the next kernel is part of, when an update staged
+        // it (or this kernel runs one).
+        if let Some((base, len)) = crate::trust::release_range() {
+            record::write_ranges(
+                &mut w,
+                tag::RELEASE,
+                core::iter::once(Range { base, len, what: 0 }),
+            )?;
         }
         if version::known(tag::WRITER) {
             w.section(tag::WRITER, version::writes(tag::WRITER), 0)?;

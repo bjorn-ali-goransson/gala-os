@@ -80,7 +80,9 @@ including those for the Linux personality, are in `CLEAN_ROOM.md`.
   for disk, network and display, and the AHCI, NVMe and USB devices a PC
   has (ROADMAP HW).
 - Display: the bootloader's framebuffer (UEFI GOP) or a virtio-gpu (2D
-  scan-out; OpenGL and Vulkan render in software, ROADMAP GPU).
+  scan-out; OpenGL and Vulkan render in software, ROADMAP GPU). Compute
+  on AMD's RDNA 4 cards through gala's own driver is planned (ROADMAP
+  AMD).
 - C-layout Windows structures generated from mingw-w64 headers with
   `bindgen`, as `#[repr(C)]`.
 - `unsafe` confined to a thin, reviewed layer (the list is in
@@ -99,8 +101,12 @@ Windows, are a primary specification; real programs (Go, Nginx, the JDK,
 
 ## Out of scope
 
-- **GPU vendor drivers** (Intel, AMD, NVIDIA; WDDM). Graphics go software
-  first, then paravirtual (virtio-gpu, Venus), as ROADMAP GPU plans.
+- **GPU vendors' own drivers** (WDDM; Intel's, AMD's and NVIDIA's
+  Windows drivers). Graphics go software first, then paravirtual
+  (virtio-gpu, Venus), as ROADMAP GPU plans. The one real GPU driver
+  planned is gala's own, for AMD's RDNA 4 cards and compute only (LLM
+  inference through Mesa's RADV), ported from the MIT-licensed parts of
+  Linux's amdgpu (ROADMAP AMD).
 - **Anti-cheat and EDR compatibility.**
 - **Legacy subsystems**: 16-bit programs and NTVDM, the old POSIX and
   OS/2 subsystems, old compatibility shims. (The Linux personality is a

@@ -735,7 +735,7 @@ pub(super) fn nt_set_security_object(call: &mut Call<'_>) -> NtStatus {
 /// Runs `f` on the token opens are checked against: the thread's
 /// impersonation token (STATUS_BAD_IMPERSONATION_LEVEL below impersonation
 /// level), else the process's.
-fn with_access_token<R>(
+pub(super) fn with_access_token<R>(
     call: &Call<'_>,
     f: impl FnOnce(&TokenData) -> Result<R, NtStatus>,
 ) -> Result<R, NtStatus> {

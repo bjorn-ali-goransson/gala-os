@@ -6,7 +6,16 @@
 //! The owner's invariant: the device is stopped (reset, its queue or
 //! port disabled) before a region it was given is dropped, because the
 //! frames go back to the allocator then.
+//!
+//! The DMA-mapping API: a driver whose device is in an IOMMU domain
+//! (`iommu::attach`) allocates its device's memory with `for_device`,
+//! which maps the region into the domain (at its physical address: the
+//! device is programmed with `phys` either way); dropping it unmaps it
+//! and waits for the IOMMUs to forget it before the frames are freed,
+//! and a region whose unmapping was not confirmed keeps its frames
+//! forever rather than give the device memory someone else will own.
 
+use crate::iommu::DomainRef;
 use crate::mm::frame::Frame;
 
 const PAGE: usize = 4096;
@@ -15,16 +24,61 @@ const PAGE: usize = 4096;
 pub struct DmaRegion {
     start: Frame,
     pages: u64,
+    /// The IOMMU domain it is mapped into, if any.
+    domain: Option<DomainRef>,
 }
 
 impl DmaRegion {
+    /// Memory for a device in no IOMMU domain (passthrough, or no IOMMU),
+    /// or for an IOMMU's own tables.
     pub fn new(bytes: usize) -> Option<Self> {
         let pages = bytes.div_ceil(PAGE) as u64;
         let start = crate::mm::allocate_frames(pages, 1, crate::mm::Use::Device)?;
-        let region = Self { start, pages };
+        let region = Self { start, pages, domain: None };
         // SAFETY: freshly allocated frames, HHDM-mapped, owned by `region`.
         unsafe { region.ptr(0).write_bytes(0, region.len()) };
         Some(region)
+    }
+
+    /// Memory for the device in `domain` (none: as `new`), mapped into
+    /// the domain, readable and writable by the device; none if there is
+    /// no memory for it or its page tables.
+    pub fn for_device(bytes: usize, domain: Option<DomainRef>) -> Option<Self> {
+        let mut region = Self::new(bytes)?;
+        if let Some(d) = domain {
+            if let Err(e) = crate::iommu::map(d, region.phys(), region.len()) {
+                crate::warn!(
+                    "dma: {} bytes at {:#x} not mapped into domain {}: {e:?}",
+                    region.len(),
+                    region.phys(),
+                    d.id()
+                );
+                // Unmapping what may be half mapped: `drop` below.
+                region.domain = Some(d);
+                return None;
+            }
+            region.domain = Some(d);
+        }
+        Some(region)
+    }
+
+    /// The domain it is mapped into.
+    pub fn domain(&self) -> Option<DomainRef> {
+        self.domain
+    }
+
+    /// Unmaps it from its domain now, keeping the memory: the device's
+    /// next access to it faults (`pcitest=iommu_fault`). False if the
+    /// IOMMU did not confirm, the region then kept mapped.
+    pub fn revoke(&mut self) -> bool {
+        match self.domain {
+            Some(d) if crate::iommu::unmap(d, self.phys(), self.len()) => {
+                self.domain = None;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
     }
 
     pub fn phys(&self) -> u64 {
@@ -75,6 +129,14 @@ impl DmaRegion {
 
 impl Drop for DmaRegion {
     fn drop(&mut self) {
+        if !self.revoke() {
+            crate::warn!(
+                "dma: {} page(s) at {:#x} kept: the IOMMU did not confirm they were unmapped",
+                self.pages,
+                self.phys()
+            );
+            return;
+        }
         for i in 0..self.pages {
             let _ = crate::mm::free_frame(Frame::from_number(self.start.number() + i));
         }

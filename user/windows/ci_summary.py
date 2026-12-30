@@ -8,10 +8,20 @@ exit status, its last line and how long it ran. With --baseline (one program
 name per line, `#` comments), every listed program must pass: a listed one
 that fails is a regression of a test's expectation against Windows, printed
 first, and the exit status is 1.
+
+Then, for each program that timed out, where it was when run-all.ps1 killed
+it: the last line it printed and its threads' stacks (fault.py --stacks,
+in `stacks/<program>.txt` beside the report), collapsed.
 """
 
 import json
+import os
 import sys
+
+# The most lines of one program's stacks the summary shows (the file has
+# them all): a hung program with many threads would otherwise crowd out
+# the rest of the step summary.
+STACK_LINES = 120
 
 
 def main(argv):
@@ -64,6 +74,32 @@ def main(argv):
                 line = f"skipped: {r['skipped']}"
             line = str(line).replace("|", "\\|")
             print(f"| `{r['program']}` | {fmt_exit(r.get('exit'))} | {r.get('ms', '')} | {line} |")
+
+    hung = [r for r in results if str(r.get("skipped", "")).startswith("timed out")]
+    if hung:
+        print()
+        print("### Where the programs that timed out were")
+        print()
+        stacks_dir = os.path.join(os.path.dirname(os.path.abspath(argv[1])), "stacks")
+        for r in hung:
+            last = f"last line `{r['line']}`" if r.get("line") else "printed nothing"
+            where = r.get("stacks") or "no stacks in the report (a run-all.ps1 without fault.py --stacks)"
+            print(f"- `{r['program']}`: {last}; {where}")
+            path = os.path.join(stacks_dir, r["program"] + ".txt")
+            if not os.path.exists(path):
+                continue
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
+                lines = f.read().splitlines()[1:]  # the first is the summary above
+            if len(lines) > STACK_LINES:
+                lines = lines[:STACK_LINES] + [f"... {len(lines) - STACK_LINES} more lines in stacks/{r['program']}.txt"]
+            print("  <details><summary>every thread's stack at the timeout</summary>")
+            print()
+            print("  ```")
+            for line in lines:
+                print("  " + line)
+            print("  ```")
+            print()
+            print("  </details>")
     return 1 if regressions else 0
 
 

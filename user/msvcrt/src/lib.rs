@@ -857,6 +857,30 @@ pub extern "C" fn qsort(
     size: usize,
     compare: extern "C" fn(*const u8, *const u8) -> i32,
 ) {
+    heapsort(base, count, size, |a, b| compare(a, b));
+}
+
+/// qsort_s(base, count, size, compare, context): qsort with the caller's
+/// context passed first to every comparison (Mesa's util_qsort_r).
+#[unsafe(no_mangle)]
+pub extern "C" fn qsort_s(
+    base: *mut u8,
+    count: usize,
+    size: usize,
+    compare: extern "C" fn(*mut c_void, *const u8, *const u8) -> i32,
+    context: *mut c_void,
+) {
+    heapsort(base, count, size, |a, b| compare(context, a, b));
+}
+
+/// Sorts `count` elements of `size` bytes at `base` by `compare`, in
+/// place (heapsort: no allocation, not stable, as msvcrt's is not).
+fn heapsort(
+    base: *mut u8,
+    count: usize,
+    size: usize,
+    compare: impl Fn(*const u8, *const u8) -> i32,
+) {
     if count < 2 || size == 0 {
         return;
     }
@@ -888,6 +912,18 @@ pub extern "C" fn qsort(
     for end in (1..count).rev() {
         swap(0, end);
         sift_down(0, end);
+    }
+}
+
+/// `_set_error_mode(mode)`: where runtime errors are reported (msvcrt's
+/// and the UCRT's); the previous mode (3, _REPORT_ERRMODE: a query).
+#[unsafe(no_mangle)]
+pub extern "C" fn _set_error_mode(mode: i32) -> i32 {
+    static ERROR_MODE: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+    if mode == 3 {
+        ERROR_MODE.load(Ordering::Relaxed)
+    } else {
+        ERROR_MODE.swap(mode, Ordering::Relaxed)
     }
 }
 

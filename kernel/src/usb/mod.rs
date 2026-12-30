@@ -163,6 +163,8 @@ mod kernel {
             warn!("usb: xhci at {}: no calibrated clock; not used", f.address);
             return;
         }
+        // In a domain of its own before it can reach memory.
+        let iommu = KernelPlatform::attach(&f);
         f.enable_memory_and_dma();
         // The capability registers say how far the window reaches.
         let (caplen, ports, dboff, rtsoff) = match Mmio::bar(&f, 0, 0x20) {
@@ -193,7 +195,7 @@ mod kernel {
         };
         let phys = regs.phys();
         info!("usb: xhci at {}, registers at {phys:#x} ({len:#x} bytes)", f.address);
-        match Xhci::start(KernelPlatform::new(regs), len) {
+        match Xhci::start(KernelPlatform::new(regs, iommu), len) {
             Ok(dev) => {
                 let mut n = 0;
                 for (port, name) in dev.devices() {

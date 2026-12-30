@@ -82,6 +82,14 @@ itself.** In order:
    The machine also needs item HW's drivers (its disk, USB input, a
    network: a wired USB adapter first, Wi-Fi, item WF, after).
 
+**Also started (the owner): item AMD**, gala's own compute driver
+for AMD's Radeon AI PRO R9700 under RADV, for llama.cpp: A0 (RADV for
+gala without a card) done; A1's kernel prerequisites that need
+no card (ECAM, large BARs, write-combining, MSI-X) done; A4's kernel
+interface on the sim backend and the host-tested pieces of the real
+driver done; A1 (the card found in a VM it is passed through to)
+next.
+
 **Then (the owner): Microsoft Office, item OF, with everything it
 depends on.** It goes before the list below (work in flight finishes:
 LD's first GTK program). Its chain, in order:
@@ -112,8 +120,12 @@ In order, after it:
 2. **LX**: seams 1 and 5 as their areas are touched, seam 4's NT surface;
    milestone 2's rest (busybox runs; threads, futex, fs_test's links
    done) as filler.
-3. **RS**: step B3a's rest (`presenter=` in gala-um, xtask's headless
-   screen checks through SESSION_INPUT); then B3b, the RDP server.
+3. **RS**: B3b's next part, mstsc on real Windows as the reference
+   check (WORKFLOW "Remote desktop into a running gala"; SPNEGO in
+   secur32's Negotiate is done), then compressed bitmaps and resizing;
+   step B3a's rest
+   (`presenter=` in gala-um, xtask's headless screen checks through
+   SESSION_INPUT).
 4. **WOW** follow-ups (done otherwise): the x86 Inno runs' other ledger
    gaps; kernel32_test built for x86.
 5. **R**: R7's next part (network frames, disk reads and input in
@@ -262,8 +274,9 @@ has a section under "Open items".
 | SSH | SSH as a remote shell | in progress | steps 1-5 in their first form |
 | CP | An interactive console prompt | planned | serial line, screen and keyboard, gala-um's terminal; no SSH needed |
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
-| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b, the RDP server, next |
-| GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked |
+| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; mstsc on real Windows as the reference next |
+| GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
+| AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`; built from source: `lx_radv_src`; for Windows with gala's winsys: `radv_win`, presenting to a window: `radv_wsi`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU driver with the virtio, AHCI, NVMe and xHCI devices in translated domains, aliases behind bridges and IVMD ranges from the IVRS, faults logged on the unit's MSI, and their interrupts remapped); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
 | USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`), Bulk-Only mass storage for the hardware report (`hwreport_uefi`, `hwreport_bios`); next device interrupts, hubs, sticks as disks |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
@@ -288,7 +301,7 @@ has a section under "Open items".
 | R5 | Deterministic simulation in gala-um | done | `cargo xtask sim-test`; one refinement open |
 | R6 | Charging resources to an owner | in progress | commit charge, pool and handle quotas, sockets' buffers, completion packets, ProcessQuotaLimits done |
 | R7 | Live mocking: clock control, record/replay, device faults | in progress | clock control, record/replay of time and randomness, disk latency done |
-| R8 | Chain of trust for updates | in progress | steps 2-6 built; Secure Boot next |
+| R8 | Chain of trust for updates | in progress | steps 2-6 built; the feed live with a release key; gala's updater fetches, checks, stages and hands over (scenarios `update_*`); a periodic run and Secure Boot next |
 | R9 | Live update, kernel included | in progress | handover milestones (a)-(e) done |
 | OT | OpenTelemetry as the telemetry model | in progress | OT1 done; OT2: threads on every event, the process tree; the kernel's own hooks take a screendump of each window as it goes up (`hook=window=shot`); next OT6's one query path for every session (`xtask observe`, `xtask query`) |
 | GR | Gap reports from real runs, straight to GitHub | in progress | step 1 and redaction done: a program that hits a gap or does not end well leaves one redacted report in `C:\gala\reports` (`nt::gapreport`, `nt::redact`, `gaps_test`), and `gala gaps` lists, shows and removes them; nothing is sent anywhere yet -- consent, the `--github` path and the intake beside the update feed are next |
@@ -1464,7 +1477,7 @@ console later.
 2. The screen without a desktop: a text terminal drawn on the
    framebuffer (the boot log's screen console) and the PS/2 keyboard
    feeding it, when shasha is off or `profile=server`. Scenario: keys
-   sent through the QEMU monitor (`sendkey`), a screen check of the
+   sent by a screen check's `sendkey`, a screen check of the
    result.
 3. gala-um: `um --prompt` attaches the host terminal (raw mode, the
    window size from `TIOCGWINSZ` and SIGWINCH) as the terminal.
@@ -1610,6 +1623,33 @@ already have (mstsc, the Windows App, FreeRDP).
   query reports them, frames and Test/Console presenters refused;
   presenter_test's `server` mode in `noscreen_windows` and
   `server_profile_windows`; host tests in `winstate/tests.rs`).
+- B3b, the RDP server's first version (`user/rdpsrv`, ARCHITECTURE
+  "The RDP server"): rdpsrv.exe, a session-0 service on TCP 3389 (the
+  RDP-Tcp WinStation's PortNumber; fDenyTSConnections), its protocol
+  written from [MS-RDPBCGR] and [MS-CSSP]; network level
+  authentication required as Windows' default (TLS alone answered
+  HYBRID_REQUIRED_BY_SERVER, Standard RDP Security dropped), TLS 1.3/1.2
+  through Schannel's server side with a self-signed certificate made on
+  first start, CredSSP over secur32's NTLM server side, its own tokens
+  or inside SPNEGO through Negotiate as mstsc sends them (RFC 4178,
+  [MS-SPNG]: NTLM chosen whatever the client lists first, the
+  mechListMICs exchanged; the kernel checks the NTLMv2 response,
+  GalaLogonNetwork), blank passwords refused
+  (LimitBlankPasswordUse); the user's session made (InitialProgram) or
+  found again, shown by a Remote presenter (GalaSession's SESSION_DAMAGE
+  and SESSION_FRAME) as uncompressed bitmap updates, fast-path and
+  slow-path input to it (keys by scan code, the pointer, the wheel);
+  a disconnect keeps the session and its programs, a reconnect shows
+  it again. `rdp_server`: xtask's client (IronRDP's crates,
+  `xtask/rdp_client`) refused without NLA, without negotiation and with
+  a wrong password (NTLM's own tokens and SPNEGO's), then connects with
+  SPNEGO, finds rdp_test's window, clicks
+  (WM_LBUTTONDOWN at the right client point, its mark seen), types,
+  disconnects and reconnects to the same session with NTLM's own
+  tokens; `sspi_test` runs Negotiate both ways in one process and a
+  NegTokenInit preferring Kerberos as Windows' clients send it; FreeRDP's
+  `/auth-only` logs on and is refused a wrong password. `rdp_desktop`
+  (`cargo xtask serve rdp`): Explorer's desktop over RDP.
 
 **Next**:
 1. B3a: `presenter=` in gala-um
@@ -1625,18 +1665,22 @@ already have (mstsc, the Windows App, FreeRDP).
    stage 3 (Chromium's sandbox) needs them, with SwitchDesktop and
    desktops with windows of their own; UOI_USER_SID; atoms per station
    (the clipboard is the station's: LD step 3).
-2. B3b: the RDP server (ARCHITECTURE "Plan: sessions and remote
-   desktops"): a session-0 service on TCP 3389 presenting a session's
-   desktop through GalaSession, from Microsoft's Open Specifications
-   ([MS-RDPBCGR] first) with IronRDP's crates where they fit; TLS
-   through Schannel's server side and network level authentication
-   (CredSSP) through secur32's NTLM server side, whose interoperability
-   with Windows is proven here. First a whole desktop (planar and
-   bitmap updates, fast-path input, disconnect and reconnect,
-   resizing); then the graphics pipeline, clipboard, RemoteApp (the
+2. B3b's rest (ARCHITECTURE "The RDP server", its limits), in this
+   order: mstsc and the Windows App on real Windows, the reference
+   (their SPNEGO-wrapped NTLM is answered: secur32's Negotiate, the server
+   side, `sspi_test` and `rdp_server`; not yet seen from a real mstsc,
+   whose mechanism list, NEGOEX among it, and legs are checked there:
+   WORKFLOW "Remote desktop into a running gala"); compressed bitmaps (planar, interleaved RLE) and a damage wake-up
+   from the compositor instead of polling; resizing (Deactivate-
+   Reactivate, [MS-RDPEDISP]); the pointer's shape (Pointer Update
+   PDUs) with the compositor's cursor left out of remote frames; the
+   middle and X buttons, the horizontal wheel, Unicode keys and the
+   toggle keys' Synchronize in the desktop; registration with the SCM
+   (TermService) instead of `run=`, IPv6, the Remote Desktop Users
+   group and REMOTE INTERACTIVE logons; then the graphics pipeline
+   (RDPGFX, H.264: an encoder and its licence), clipboard, RemoteApp (the
    server profile's GUI programs as windows on the client), audio,
-   drives. Test first: an xtask client from the host through a
-   forwarded port; mstsc in the Windows test lab as the reference.
+   drives.
 3. B4: a session manager, `wtsapi32` (only WTSGetActiveConsoleSessionId
    exists), `gala sessions/logoff/disconnect` (`gala attach` exists, for
    SeTcbPrivilege holders: B4 decides who may attach where), a user per
@@ -1656,9 +1700,9 @@ already have (mstsc, the Windows App, FreeRDP).
    a handover with no visible reconnect). Interim, with no gala work:
    QEMU's `-vnc`.
 
-**Done when**: B3b: an RDP client (xtask's, then mstsc on real
-Windows) connects through a forwarded port with network level
-authentication, sees a test program's window, clicks, the program
+**Done when**: B3b: an RDP client (xtask's: done, `rdp_server`; then
+mstsc on real Windows) connects through a forwarded port with network
+level authentication, sees a test program's window, clicks, the program
 reports WM_LBUTTONDOWN at the right client coordinates, and a reconnect
 after a disconnect gets the same session back. B4: two remote clients
 each log on to their own session and shell.
@@ -1668,8 +1712,10 @@ each log on to their own session and shell.
 ### GPU. Graphics and GPU
 
 **Goal**: software rendering first, so everything works on every VM and
-server; paravirtual hardware next; vendor GPU drivers (WDDM) never in
-the kernel.
+server; paravirtual hardware next; the vendors' own Windows drivers
+(WDDM) never. Real hardware is reached through gala's own kernel
+drivers under Mesa's open user-mode drivers, the first for computing on
+AMD's RDNA 4 cards (item AMD).
 
 **Done so far**:
 - G0: `dxgi.dll`, `d3d10.dll`, `d3d10_1.dll`, `d3d11.dll`, `d3d12.dll`,
@@ -1821,8 +1867,14 @@ the kernel.
 3. G4, GPU presentation: DXGI flip-model swap chains as resources shasha
    composes; then BR stage 5.
 4. G3, virtio-gpu 3D through Venus: **parked** (deferred by the owner
-   until there is spare capacity; hardware partitioning and passthrough
-   are out of scope).
+   until there is spare capacity). Hardware partitioning of a host's GPU
+   between guests (SR-IOV, mediated devices) is out of scope; a whole
+   card passed through to a gala VM is how item AMD is developed.
+5. Compute on real hardware: item AMD, gala's own driver for AMD's RDNA
+   4 cards under RADV (llama.cpp's Vulkan backend). It shares the
+   kernel model of "Kernel and user mode" (contexts and resources as
+   kernel objects on `\Device\Gpu<n>`, per-context fences, `gala gpu`)
+   and none of the virtio code.
 
 **Done when** (each stage): its tests pass; per-context submit/fence
 events and GPU hangs (a fence late by N s) in crash reports; `gala gpu`.
@@ -1830,6 +1882,210 @@ events and GPU hangs (a fence late by N s) in crash reports; `gala gpu`.
 **Design**: ARCHITECTURE "Plan: graphics and GPU" (security: contexts
 as kernel objects on `\Device\Gpu0`; handover: devices reset, programs
 see device-lost).
+
+### AMD. An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards
+
+**Goal**: llama.cpp's Vulkan backend generates tokens on gala on AMD's
+Radeon AI PRO R9700 (RDNA 4, Navi 48, gfx1201, 32 GB), as fast as on
+Linux, for Linux programs and Windows programs alike; then on both of
+the target host's two cards (a 64-core Threadripper 3990X with 128 GB).
+gala's own kernel driver, **compute only** (no display engine, no
+modesetting, no swap chains, no video: the screen stays on the firmware
+framebuffer, access by SSH and RDP), ported from the MIT-licensed parts
+of Linux's amdgpu, its firmware from linux-firmware; Mesa's RADV on top
+with a gala winsys at RADV's winsys seam. KFD and ROCm are not built
+now; the bring-up underneath is shared, so KFD can come later as one
+more thin interface. AMD's own Windows driver (WDDM) stays out of
+scope (item GPU).
+
+**Today**: A0 done, and the software of A4's two kernel halves (Linux
+and NT, on the sim) and of A1-A3's parsers and encoders, which need no
+card:
+- A0: Ubuntu 26.04's Mesa 26.0.3 RADV, Mesa's amdgpu drm-shim and the
+  Khronos loader (LINUX_ROOTS "radv") under the Linux personality;
+  `lx_radv` runs `user/lx/radv_test`, which finds a gfx1201 (Navi 48)
+  device, creates a device on its compute queue, compiles a compute
+  pipeline with ACO and submits a dispatch the shim does not execute,
+  its transcript real Linux's (ARCHITECTURE "RADV with no GPU (A0)").
+- RADV built from source: Mesa 26.0.3 (the version of Ubuntu's),
+  RADV and ACO alone, no LLVM, built by `cargo xtask mesa` into
+  `~/.cache/gala-mesa` and cached by CI's `mesa` job; `lx_radv_src`
+  runs radv_test on the kernel's device with it in place of Ubuntu's,
+  the transcript `lx_radv`'s but for driverInfo's package version
+  (ARCHITECTURE "RADV built from source").
+- RADV for Windows: the same source cross-built with mingw-w64 as a
+  Vulkan ICD (`cargo xtask mesa windows`), gala's winsys
+  (`user/radv_gala`: libdrm's and libdrm_amdgpu's calls over GalaGpu)
+  in place of the stubs Mesa builds for Windows; `radv_win` runs
+  radv_test's source built for Windows through the Khronos loader on
+  the sim device, its lines `lx_radv_src`'s (ARCHITECTURE "RADV for
+  Windows (gala's winsys)"). It presents to a window through Mesa's
+  Win32 WSI (a software device's GDI path: the image copied into a
+  host-visible buffer, then a DIB section StretchBlt to the window):
+  `radv_wsi` runs `user/radv_wsi_test`, a 200 x 120 swapchain in a
+  window, two frames presented and read back from the window and the
+  screen, black on the sim (nothing executes, which the program
+  measures) and in their colours on lavapipe (`radv_wsi_lvp`).
+- The kernel interface (`kernel/src/gpu`): the kernel speaks amdgpu's
+  own UAPI on `/dev/dri/renderD128`, with the sysfs entries libdrm
+  reads to find the device, so Ubuntu's unmodified libdrm and RADV run
+  on it. A device backend trait, and its `sim` backend (`amdgpu=sim`):
+  the drm-shim's gfx1201 answers, buffer objects in system memory
+  charged to the process's quota, GPU VA bookkeeping with amdgpu's
+  checks, contexts, submissions accepted and recorded but not
+  executed (one ring's or a gang of up to four, INFO's MAX_IBS the
+  limit a ring), their fences signalled, sync objects (binary and
+  timeline) with blocking waits and SYNCOBJ_EVENTFD, GEM_VA's fences in
+  and out, PRIME and sync-object fds the only way objects cross between
+  opens. `lx_radv_kernel` runs the same radv_test with no
+  shim, on the kernel's device: the same transcript as `lx_radv`, line
+  for line. `lx_drm` (user/lx/drm_test) is the ioctl-level spec, error
+  cases and two processes' isolation included; `gala gpu` shows the
+  device and each open (`gala_gpu`). ARCHITECTURE "The kernel
+  interface (A4)".
+- The NT side (`nt::gpu`): `\Device\Gpu0` (`\\.\Gpu0`) is the same
+  opens to Windows programs through GalaGpu, DeviceIoControl with one
+  code per DRM ioctl and amdgpu's argument structs as they are, handles
+  where Linux has fds (a buffer exported as a Section handle mappable
+  with NtMapViewOfSection, sync objects and sync files as handles),
+  GALA_GPU_MMAP for mmap, alertable NT waits, an event where
+  SYNCOBJ_EVENTFD takes an eventfd, each errno one NTSTATUS
+  (ARCHITECTURE "The NT side"). `gpu_test` is drm_test's coverage
+  through it, a second process included; `gpu_statedump` the state
+  dump's lines for its handles. The device's security descriptor
+  decides who may open it, on both doors (Users read and write, a
+  Low-integrity or AppContainer token refused); the render node's
+  owner, group and mode (root, users, 0660) are read from it (SECURITY
+  "GPU objects").
+- The real backend's host-tested pieces (`kernel/src/gpu/amd`, ported
+  from amdgpu's MIT files): the IP discovery table's parser, the
+  firmware headers' (common, GFX v2, MES, IMU, RLC v2.x, SDMA v3, SMU
+  v2, PSP and TA v2, the TOC), PM4's INDIRECT_BUFFER, RELEASE_MEM and
+  WRITE_DATA, GMC v12's PTE encoding; tested against the pinned
+  linux-firmware files of a gfx1201 (`cargo xtask test` fetches them).
+  No device is made from them yet.
+
+The open questions of the interface are decided (ARCHITECTURE "The
+kernel interface (A4)"): the Linux fd speaks amdgpu's ioctls as they
+are; on Windows, the gala winsys is RADV's `ac_linux_drm.h` layer
+reimplemented over the same kernel objects, Mesa's amdgpu winsys
+above it unchanged.
+
+The user-space proof above the GPU driver is in place too:
+`lx_llama_vulkan` runs `user/lx/llama_test`, a client of Ubuntu's
+llama.cpp b8681 that generates 32 tokens greedily from a pinned model
+(stories260K) through ggml's Vulkan backend, the Khronos loader and
+Mesa's lavapipe (Vulkan on the CPU; LINUX_ROOTS "llama"), the tokens
+real Linux's bit for bit (ARCHITECTURE "llama.cpp on lavapipe"). Its
+Windows twin is in place as well: `llama_win_vulkan` runs the same
+program built for Windows (`user/llama_win_test`) on llama.cpp b8681
+built for Windows from source (`cargo xtask llama`: mingw-w64, ggml's
+CPU and Vulkan backends, cached by CI's `llama` job) through the
+Khronos loader on lavapipe for Windows, and its prompt, tokens and text
+are the Linux run's line for line (ARCHITECTURE "llama.cpp for
+Windows").
+
+The generic kernel prerequisites that need no card are
+done, each with its scenario on QEMU's devices (ARCHITECTURE "Devices",
+"Device interrupts: MSI-X"): PCI configuration space through the MCFG's
+ECAM on x86-64 too, extended capabilities walked and logged for every
+function, resizable BARs read (`pci_ecam`; the ports as i440fx's
+fallback, `pci_ports`); 64-bit BARs above 4 GiB sized and a 32 GiB one
+mapped whole in 1 GiB pages (`pci_bar64`); write-combining mappings
+through the PAT (`wc_map`); MSI-X routed to the local APIC, counted,
+masked and pending (`msix_test`); the AMD-Vi IOMMU driver
+(ARCHITECTURE "DMA remapping (AMD-Vi)"): its units brought up from the
+IVRS with every device in passthrough, a COMPLETION_WAIT answered, the
+IVHD's device entries read (which unit serves which ids, the aliases)
+and the event log on the unit's MSI (`amd_iommu`); each virtio device
+and the AHCI, NVMe and xHCI controllers in a translated domain of their
+own whose tables map only the queues and buffers their driver allocates
+(`DmaRegion::for_device`), unmapped and invalidated before they are
+freed (`amd_iommu_net`, `amd_iommu_disk`, `amd_iommu_gpu`,
+`amd_iommu_ahci`, `amd_iommu_nvme`, `amd_iommu_usb`: net_echo,
+disk_test, virtio_gpu_reset and a USB adapter's echo translated); a
+device behind a PCI bridge given its domain on the id its requests
+carry, the devices behind one bridge sharing it (`amd_iommu_alias`);
+the IVMD ranges that name a device mapped one to one into its domain
+(host-tested: QEMU's IVRS has none); and a deliberate IO_PAGE_FAULT
+read from the event log on the unit's interrupt and logged
+(`amd_iommu_fault`); the translated devices' interrupts remapped, each
+domain with an interrupt remapping table and each MSI or MSI-X message
+the kernel routes for its device an entry of it, so a device raises only
+the vectors it was given (`amd_iommu_intremap`: a virtio-rng's MSI-X
+through its entry, net and USB beside it), a message the table does not
+hold refused with no vector or NMI raised (`amd_iommu_intremap_fault`),
+the I/O APIC left unmapped (`amd_iommu_serial`), and remapping left off
+with `iommu=nointremap` (`amd_iommu_nointremap`) or where the IVRS names
+no I/O APIC (`amd_iommu_intremap_absent`). No driver of the card's yet.
+
+**Next** (each stage test first; the tests and "done when" of each are
+in ARCHITECTURE "AMD compute driver"):
+- RADV for Windows on the card (A5), where `radv_wsi`'s frames reach
+  the window in their colours.
+- A1. The card found in a VM it is passed through to: BARs (resizable
+  BAR as the host left it), registers mapped, the reset a previous owner
+  makes necessary, the VBIOS, the IP discovery table, the firmware files
+  and their versions in the boot log, the card in `gala gpu`. Stands on
+  the prerequisites above (ECAM, large BARs, write-combining); what is
+  left is the card's own code (`kernel/src/gpu/amd/`), its first real
+  Resizable BAR capability (QEMU emulates none: the parser is only
+  host-tested) and `gala gpu`. Measures and records how the card comes
+  back across VM restarts.
+- A2. The PSP loads its sOS and every IP's firmware; the SMU answers
+  (versions, metrics, power limit); a second boot after a VM restart
+  comes up too.
+- A3. GMC (GART, a program's GPU VM), the IH ring (polled), MES, one
+  kernel compute queue mapped through MES: a WRITE_DATA and fence job
+  read back, a deliberate VM fault decoded, a deliberate hang reported
+  and its queue reset.
+- A4. The kernel interface on the real backend: submissions executed
+  (the sim's interface and checks kept), the NT personality's half
+  (`\Device\Gpu0` and `GalaGpu`, the same objects), the gala winsys,
+  hang recovery to VK_ERROR_DEVICE_LOST: a Vulkan compute shader's
+  results match Linux's bit for bit.
+- A5. llama.cpp's Vulkan build generating tokens on one card
+  (`llama_test` and its Windows build, with RADV and RADV for Windows
+  in lavapipe's place): the same tokens as Linux with greedy decoding, tokens per second within 5% of
+  Linux in the same VM shape; the IH's MSI-X (`arch::msix`, done)
+  instead of polling; SDMA if the measurements ask for it.
+- A6. Both cards (the second passed through as well, or gala on the bare
+  machine): llama.cpp's layer split across two devices, compared with
+  Linux's two-card run. On the bare machine the AMD-Vi driver is up
+  (ARCHITECTURE "DMA remapping (AMD-Vi)"); what is left of it first:
+  the card's driver allocating through `DmaRegion::for_device` in a
+  domain of its own; and a run on the Threadripper itself: its four
+  units' IVRS (which unit serves which device, its aliases and IVMD
+  ranges, the first IVMD blocks gala maps), each unit's MSI, events
+  with the device ids, domains and addresses QEMU's leave out, and the
+  IO_PAGE_FAULT a refused interrupt logs (QEMU's unit logs none, so
+  `pcitest=intremap_fault` there sees only that no vector was raised);
+  and the card's IH MSI-X through an IRTE (A5).
+- Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm.
+
+**Development**: one card passed through (VFIO) to a gala VM under QEMU
+on the Linux host on the Threadripper (galavm has no PCI devices or
+VFIO), the other card left to the host's amdgpu, where Linux's
+reference results come from. The `amd_*` scenarios run where the host
+names a card and are skipped otherwise, so CI stays green; a
+self-hosted runner on that host runs them on main. QEMU cannot save a
+machine with a passed-through card, so SN's snapshots and hot swap do
+not apply to these runs. ARCHITECTURE "AMD compute driver",
+"Development setup".
+
+**Open question** (the owner): on the bare machine, which card drives
+the screen (the 3990X has no
+integrated graphics, so the firmware framebuffer is on a GPU, and a
+card gala resets must not be the one showing the console).
+
+**Done when** (each stage): its tests pass against Linux's results on
+the same model of card; the boot log names every bring-up step and
+firmware version; submissions, fences, late fences, VM faults, hangs
+and resets are events; a hang leaves its ring, CP state, MES log and
+wave dump in the crash report; `gala gpu` shows the cards.
+
+**Design**: ARCHITECTURE "AMD compute driver"; CLEAN_ROOM "AMD GPUs"
+for what may be read; SECURITY's descriptors on the device.
 
 ### SND. Sound
 
@@ -6170,15 +6426,39 @@ Next:
 3. run-all.ps1's `fault` field: it reads Windows Error Reporting's
    event 1000, which SEM_NOGPFAULTERRORBOX (set by the runner) prevents;
    `user/windows/fault.py`, which debugs the program, gives the same
-   facts. run-all uses that way instead.
+   facts. run-all uses that way instead, with every thread's stack at
+   the fault, and reads a timed-out program's threads' stacks before
+   killing it (`fault.py --stacks`, the report's `stacks` field). Open,
+   for the runs that carry that evidence: `etwlock_test`'s hang (#524:
+   killed at 60 s in one job with nothing printed, 14-18 ms in the
+   others; its steps are printed now) -- the stacks say whether a writer
+   waits on something the suspended thread holds, which decides whether
+   its expectation narrows. `msvcrt_test` dies with 0xc0000005 at
+   ntdll.dll+0x10f61 (a read of a wild address) in most jobs since the
+   binary that added qsort_s and _set_error_mode, and exits 0 in some.
+   Its unbuffered sections place the fault in its first one (sscanf,
+   _vsnprintf, setjmp/longjmp), and the faulting thread's stack is the
+   exception dispatcher faulting inside itself (ntdll+0x1662fe <
+   +0x129a8 < +0x102d9 < +0x10f61, again and again), so the fault that
+   started it is at the stack's outer end, which fault.py now shows
+   (the innermost and outermost frames of a deep stack). Its
+   `_getdrive` check follows the current directory's drive (the runner
+   works on D:). It is not in ci-passing.txt until it passes every job.
 4. **KB**'s rest: kernel32's exports of ntrt's runtime symbols
    (`__C_specific_handler`, `_fltused`, `mainCRTStartup`), which
    Windows' has not; the 32-bit kernel32/kernelbase split, asserted as
    the 64-bit one measured (wow64_k32_test), to confirm on a 32-bit run;
    the four PathCch stubs (PathCchAppend, PathCchCombine,
    PathCchRemoveBackslash, PathCchRemoveExtension) to implement from
-   pathcch.h's contracts, test first. gala's kernel32 does not import
-   kernelbase (Windows' does, so there kernelbase is in every process).
+   pathcch.h's contracts, test first. kernel32 imports kernelbase as
+   Windows' does, so kernelbase is loaded with kernel32 in Windows' order
+   (`kernel32_test`: load order the program, ntdll, kernel32, kernelbase;
+   kernelbase initialized first; its SetThreadDescription found by
+   GetModuleHandle, as winpthreads looks it up); what is left is that a
+   program importing nothing gets ntdll alone, where Windows loads
+   kernel32 and kernelbase into every process but a native one (gala's
+   ntrt test programs import nothing; a real program reaches kernel32
+   through its imports).
 5. **The default IME window**: on Windows a thread's first window brings
    the thread's IME window (class "IME", title "Default IME"; a CBT hook
    sees its HCBT_CREATEWND too). gala makes none (user32_test counts
@@ -8686,12 +8966,15 @@ Done (steps 2-6; scenarios `boot_tampered`, `boot_config_edited`,
 `handover_unsigned_refused`, `rollback_refused`): Limine's per-file
 BLAKE2B hashes and enrolled config hash, an Ed25519-signed manifest
 (GALAMANI version 1) checked by the kernel and by a handover, a rollback
-floor in the superblock's sector. Next:
+floor in the superblock's sector. Done too: the release key
+(`GALA_RELEASE_KEY`, kept with the feed keys and made by the first
+publish whose feed records none; ARCHITECTURE "Chain of trust" step 7),
+and an update's floor raised only after the updater's self-check
+(ARCHITECTURE "The updater"). Next:
 1. Step 1: Secure Boot with OVMF test keys (ARCHITECTURE "Chain of
    trust" lists what it needs).
 2. Images from the system tree checked against the manifest.
-3. A release key separate from the test key; the rollback floor kept in
-   a TPM NV counter, and raised only after the new release's self-check.
+3. The rollback floor kept in a TPM NV counter.
 4. The update feed (the owner): releases published to object storage as
    static files in TUF's format, so any bucket, CDN or mirror serves
    them untrusted; one rolling channel, no LTS (the owner: none unless
@@ -8720,26 +9003,39 @@ floor in the superblock's sector. Next:
    price that whoever controls CI controls the trust chain; root's
    validity is short (90 days, re-signed monthly; targets 30 days,
    snapshot 7, timestamp 1), so a later move of root offline is one
-   rotation that every client takes within weeks. Next:
-   - The first real run: the owner's one-time setup (WORKFLOW "The
-     update feed"), then a publish that proves what the local tests
-     cannot (R2's 404 for an absent file at the public URL, `aws`
-     against R2's endpoint, the head-object guard, the job summary).
-   - The updater in gala (test first; the owner: next after item IN,
-     so that item HW's laptop takes every release by itself): a
-     scenario where xtask serves a
-     feed from a local directory (a fake bucket) and gala's updater
-     (`tuf::update` over winhttp and C:, the trusted root in the image)
-     takes a release, and hands the staged release to R9's live update;
-     raises the rollback floor after the self-check. Refusal scenarios
-     for an expired timestamp, a rolled-back targets version, a
-     tampered blob and a key not in root. Every step and refusal as
-     events.
-   - The release tree's GALAMANI manifest signed with a release key
-     and numbered as the feed's release (today the runner's throwaway
-     test key and release 1, so the kernels of two releases do not
-     trust each other's manifests; item 3), or derived from targets /
-     replaced by it: one signed list of a release's files, not two.
+   rotation that every client takes within weeks. The feed is live:
+   `cargo xtask feed check https://updates.gala-os.com` passes (root 2,
+   release 120, 116 files). Done, the release key: each release tree is
+   the feed's next release (`release-tree --feed`), its manifest signed
+   with the release key, which its kernel trusts, and `feed publish`
+   numbers the release by that manifest and records the key's id in
+   targets (ARCHITECTURE "Chain of trust" step 7 for why a key of its
+   own). Done, the updater (`gala system update check|apply|status`,
+   ARCHITECTURE "The updater"): TUF over winhttp into a store on C:,
+   from the root the release tree ships; the kernel checks the
+   release's manifest with the release key and the rollback floor
+   before it stages the kernel; the handover runs it with the updater
+   carried across; the floor is committed after the self-check.
+   Scenarios `update_refused_expired`, `_keys`, `_tampered`, `_rollback`
+   (TUF's refusals), `_otherkey`, `_floor` (the kernel's), each refused
+   with nothing staged or changed; `update_staged` (no handover on that
+   boot: it stays staged); `update_handover` (taken, carried, checked,
+   committed). Next:
+   - Run it by itself: a service that runs `gala system update apply`
+     as SYSTEM every 6 hours (and at boot), once R9 carries a running
+     desktop across a handover (R9 "Next" 2) and real machines take
+     handover requests (today only `handover=` boots do).
+   - The rest of a release: an update swaps the kernel alone today; the
+     system DLLs, programs and the boot files on the disk come with R9's
+     user-mode half (R9 "Next" 7), and until then a cold boot runs the
+     installed release again (which is why a commit keeps the floor at
+     or below the boot files' release).
+   - The downloadable images and the installer's `release.tar`
+     (`images.yml`, `make_release_tar`) are still signed with the
+     building runner's test key as release 1 and ship no updater
+     configuration: they must be the feed's latest release (its tree,
+     its root and URL) for item HW's laptop to take every release by
+     itself.
    - Root keys offline and a key rotation (`feed` can only renew root
      with the same keys today).
    - A staged rollout field in targets (a share of machines by
@@ -8796,7 +9092,10 @@ handover refuse cleanly with the reason.
    Nginx's logs need `persist`), a shorter window without network (stop it
    after the image is prepared).
 5. Free the first kernel's image and Limine's reclaimable memory.
-6. R8's rest (Secure Boot, a release key).
+6. R8's rest (Secure Boot). The updater's handover (`gala system
+   update apply`, scenario `update_handover`) is R9's first user: it
+   is offered only where the boot takes handover requests, which a
+   machine with a desktop cannot until item 2 carries the desktop.
 7. The user-mode half: versioned system images behind an atomic
    pointer, processes restarted one at a time. On an installed disk the
    running kernel serves the boot files from the EFI system partition
@@ -10347,7 +10646,8 @@ x86-64 and EL2 on aarch64 (`virtualization=on`).
 
 **Out of scope**: VirtualBox's and VMware's own kernel drivers (gala
 loads no Windows kernel drivers), Hyper-V itself (its manager and
-services), device passthrough (GPU's G3 note).
+services), passing devices through to gala's own guests (item AMD
+passes a card through the other way, from a Linux host into gala).
 
 **Done when**: each step's scenario passes; a Linux guest boots under
 QEMU with `/dev/kvm` and with `whpx`.
@@ -11282,7 +11582,7 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   the class frameworks hardware needs: NDIS miniports, Storport
   miniports, HID minidrivers; (3) raw WDM drivers only for a needed
   device with no other route; (4) WDDM: not planned (item GPU covers
-  virtual machines). Each stage test first against a real driver binary
+  virtual machines, item AMD an AMD card with gala's own driver). Each stage test first against a real driver binary
   in QEMU, with the driver host's state in crash reports and the state
   dump. User-space Linux drivers (libusb, FUSE, CUPS, SANE) come with LX
   when it gets device interfaces.
@@ -11357,8 +11657,9 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   - DLLs: msvcrt printing inf/nan as `inf`/`nan` instead of `1.#INF00`;
     ncrypt's persistent named keys, ECDSA, key generation and export;
     crypt32's persistent certificate stores (system stores open empty);
-    secur32's SPNEGO-wrapped Negotiate tokens, NTLM proved against
-    Windows.
+    NTLM and SPNEGO (secur32's Negotiate) proved against Windows'
+    own; NEGOEX and Kerberos (no domain: a client's preference for them
+    is recorded and NTLM chosen).
   - Accounts: the SAM key readable by programs, NetUserAdd,
     KERB_S4U_LOGON, identification-level S4U tokens for untrusted
     callers, the default profile's contents and NTUSER.DAT (D3).

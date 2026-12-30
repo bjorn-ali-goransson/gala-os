@@ -1,0 +1,501 @@
+//! gala's updater, `gala system update` (ROADMAP R8, ARCHITECTURE "The
+//! updater"), against update feeds xtask serves from the host
+//! (`feed::update_feeds`: made with the `feed publish` machinery, the
+//! test feed keys and the release key; the image ships the feeds' root as
+//! its trusted root). gala's own command and kernel service, so there is
+//! no Windows run to compare with: what is checked is TUF's rules (the
+//! specification's client workflow) and the kernel's (the release key,
+//! the rollback floor).
+//!
+//! The image runs release 3 with floor 3 (trust::SCENARIO_SIGNING); the
+//! feeds offer release 4. Modes (the argument), each its own scenario
+//! (`update_refused_<mode>`), each with its own store
+//! (`C:\update\<mode>`):
+//!
+//! - `expired`: the feed's timestamp expired (a frozen feed).
+//! - `keys`: the feed's metadata signed by keys the trusted root does not
+//!   list.
+//! - `tampered`: the release's kernel changed after it was signed.
+//! - `rollback`: the store has taken a feed at targets 3; a feed whose
+//!   newer timestamp and snapshot list targets 1 is refused.
+//! - `otherkey`: the feed is sound, but the release's manifest is signed
+//!   with another key than the release key the kernel trusts: the kernel
+//!   refuses it.
+//! - `floor`: the feed calls it release 4, but its manifest (signed with
+//!   the release key) is release 2: below the rollback floor, refused by
+//!   the kernel.
+//!
+//! Each is refused: `gala` exits 4 with the reason, and nothing is staged
+//! or changed (the kernel's status: nothing staged, the same release,
+//! floor and disk floor; the store holds only the release's files that
+//! checked out: none for refused metadata, not the changed kernel).
+//!
+//! - `after` (scenario update_handover, run after `gala system update
+//!   apply` handed the machine over to release 4 and committed it):
+//!   release 4 runs, by the update, in kernel generation 1; the disk's
+//!   highest release is 4, its floor 3 (the boot files are release 3's);
+//!   `status` says so, and `apply` again finds nothing newer.
+//! - `staged`: the sound feed: release 4 is fetched, checked and staged
+//!   by the kernel; this boot takes no handover (no `handover=`), so it
+//!   stays staged (`gala` exits 3) and nothing else changes.
+//!
+//! Prints `update_test: ok` or exits with the number of the failing
+//! check.
+
+#![no_std]
+#![no_main]
+
+use core::ffi::c_void;
+
+type Bool = i32;
+type Handle = *mut c_void;
+
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit: Bool,
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetStdHandle(which: u32) -> Handle;
+    fn WriteFile(h: Handle, buf: *const u8, len: u32, written: *mut u32, ov: *mut c_void) -> Bool;
+    fn ReadFile(h: Handle, buf: *mut u8, len: u32, read: *mut u32, ov: *mut c_void) -> Bool;
+    fn ExitProcess(code: u32) -> !;
+    fn CloseHandle(h: Handle) -> Bool;
+    fn GetCommandLineW() -> *const u16;
+    fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn GetExitCodeProcess(h: Handle, code: *mut u32) -> Bool;
+    fn GetLastError() -> u32;
+    fn CreatePipe(
+        read: *mut Handle,
+        write: *mut Handle,
+        sa: *const SecurityAttributes,
+        size: u32,
+    ) -> Bool;
+    fn SetHandleInformation(h: Handle, mask: u32, flags: u32) -> Bool;
+    #[allow(clippy::too_many_arguments)]
+    fn CreateProcessW(
+        application: *const u16,
+        command_line: *mut u16,
+        process_attributes: *mut c_void,
+        thread_attributes: *mut c_void,
+        inherit: Bool,
+        flags: u32,
+        environment: *mut c_void,
+        directory: *const u16,
+        startup: *const u8,
+        info: *mut [usize; 3],
+    ) -> Bool;
+    fn FindFirstFileW(name: *const u16, data: *mut u32) -> Handle;
+    fn FindNextFileW(h: Handle, data: *mut u32) -> Bool;
+    fn FindClose(h: Handle) -> Bool;
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GalaUpdate(op: u64, a: u64, b: u64, c: u64, d: u64) -> u32;
+}
+
+#[allow(dead_code)]
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8;
+    fn __chkstk();
+    fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8;
+    fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32;
+}
+
+#[unsafe(no_mangle)]
+pub static _fltused: i32 = 0;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __CxxFrameHandler3() -> ! {
+    // SAFETY: ends the process.
+    unsafe { ExitProcess(0xdeac) }
+}
+
+const STARTF_USESTDHANDLES: u32 = 0x100;
+const INVALID_HANDLE: Handle = -1isize as Handle;
+/// The feeds' host (xtask serve-page, forwarded by QEMU).
+const FEEDS: &str = "http://10.0.2.100/";
+const ROOT: &str = "C:\\Windows\\System32\\gala\\update-root.json";
+
+fn out(text: &[u8]) {
+    let mut written = 0;
+    // SAFETY: valid buffer and output pointer.
+    unsafe {
+        WriteFile(
+            GetStdHandle(-11i32 as u32),
+            text.as_ptr(),
+            text.len() as u32,
+            &mut written,
+            core::ptr::null_mut(),
+        )
+    };
+}
+
+fn dec(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
+fn say(parts: &[&[u8]]) {
+    out(b"update_test: ");
+    for p in parts {
+        out(p);
+    }
+    out(b"\r\n");
+}
+
+/// A UTF-16 string being built (ASCII in).
+struct W {
+    b: [u16; 512],
+    n: usize,
+}
+
+impl W {
+    fn new(text: &[u8]) -> W {
+        let mut w = W { b: [0; 512], n: 0 };
+        w.add(text);
+        w
+    }
+
+    fn add(&mut self, text: &[u8]) -> &mut W {
+        for &c in text {
+            if self.n < self.b.len() - 1 {
+                self.b[self.n] = u16::from(c);
+                self.n += 1;
+            }
+        }
+        self
+    }
+
+    fn ptr(&mut self) -> *mut u16 {
+        self.b[self.n] = 0;
+        self.b.as_mut_ptr()
+    }
+}
+
+/// `gala`'s output (stdout and stderr together).
+struct Output {
+    b: [u8; 16384],
+    n: usize,
+}
+
+impl Output {
+    fn has(&self, what: &[u8]) -> bool {
+        self.b[..self.n].windows(what.len()).any(|w| w == what)
+    }
+}
+
+/// Runs `gala.exe system update <words>`: its exit code and output, the
+/// output printed as it is (each line prefixed).
+fn gala(words: &[&[u8]]) -> (u32, Output) {
+    let mut o = Output { b: [0; 16384], n: 0 };
+    let null = core::ptr::null_mut();
+    let sa = SecurityAttributes { length: 24, descriptor: null, inherit: 1 };
+    let (mut r, mut w) = (null, null);
+    let mut line = W::new(b"gala.exe system update");
+    out(b"update_test: running gala system update");
+    for word in words {
+        line.add(b" ").add(word);
+        out(b" ");
+        out(word);
+    }
+    out(b"\r\n");
+    let mut exe = W::new(b"C:\\gala\\gala.exe");
+    // SAFETY: plain calls with our buffers and handles.
+    unsafe {
+        if CreatePipe(&mut r, &mut w, &sa, 0) == 0 {
+            return (0xffff_0000 | GetLastError(), o);
+        }
+        SetHandleInformation(r, 1, 0);
+        let mut startup = [0u8; 104];
+        startup[0] = 104;
+        startup[60..64].copy_from_slice(&STARTF_USESTDHANDLES.to_le_bytes());
+        startup[80..88].copy_from_slice(&(GetStdHandle(-10i32 as u32) as u64).to_le_bytes());
+        startup[88..96].copy_from_slice(&(w as u64).to_le_bytes());
+        startup[96..104].copy_from_slice(&(w as u64).to_le_bytes());
+        let mut info = [0usize; 3];
+        let ok = CreateProcessW(
+            exe.ptr(),
+            line.ptr(),
+            null,
+            null,
+            1,
+            0,
+            null,
+            core::ptr::null(),
+            startup.as_ptr(),
+            &mut info,
+        );
+        CloseHandle(w);
+        if ok == 0 {
+            CloseHandle(r);
+            return (0xfffe_0000 | GetLastError(), o);
+        }
+        let mut got = 0;
+        while o.n < o.b.len()
+            && ReadFile(r, o.b.as_mut_ptr().add(o.n), (o.b.len() - o.n) as u32, &mut got, null) != 0
+            && got > 0
+        {
+            o.n += got as usize;
+        }
+        CloseHandle(r);
+        WaitForSingleObject(info[0] as Handle, 120_000);
+        let mut code = 0xdead_0000;
+        GetExitCodeProcess(info[0] as Handle, &mut code);
+        CloseHandle(info[0] as Handle);
+        CloseHandle(info[1] as Handle);
+        for l in o.b[..o.n].split(|&c| c == b'\n') {
+            let l = l.strip_suffix(b"\r").unwrap_or(l);
+            if !l.is_empty() {
+                say(&[b"| ", l]);
+            }
+        }
+        let mut d = [0u8; 20];
+        say(&[b"gala exited with ", dec(u64::from(code), &mut d)]);
+        (code, o)
+    }
+}
+
+/// The kernel's UPDATE_STATUS: running release, floor, key id, boot
+/// release, staged release, staged floor, disk floor, disk highest,
+/// generation, flags, staged kernel size.
+fn status() -> [u64; 11] {
+    let mut b = [0u8; 88];
+    // SAFETY: our buffer with its length.
+    let s = unsafe { GalaUpdate(0, b.as_mut_ptr() as u64, 88, 0, 0) };
+    let mut w = [0u64; 11];
+    if s != 0 {
+        w[0] = u64::MAX;
+        return w;
+    }
+    for (i, v) in w.iter_mut().enumerate() {
+        let mut x = [0u8; 8];
+        x.copy_from_slice(&b[8 * i..8 * i + 8]);
+        *v = u64::from_le_bytes(x);
+    }
+    w
+}
+
+/// How many files `dir` holds.
+fn files_in(dir: &[u8]) -> u32 {
+    let mut p = W::new(dir);
+    p.add(b"\\*");
+    let mut data = [0u32; 148];
+    let mut n = 0;
+    // SAFETY: our buffers; the handle is closed.
+    unsafe {
+        let h = FindFirstFileW(p.ptr(), data.as_mut_ptr());
+        if h == INVALID_HANDLE {
+            return 0;
+        }
+        loop {
+            // Not a directory ("." and "..").
+            if data[0] & 0x10 == 0 {
+                n += 1;
+            }
+            if FindNextFileW(h, data.as_mut_ptr()) == 0 {
+                break;
+            }
+        }
+        FindClose(h);
+    }
+    n
+}
+
+struct Checks(u32);
+
+impl Checks {
+    fn ok(&mut self, cond: bool, what: &[u8]) -> Result<(), u32> {
+        self.0 += 1;
+        if cond {
+            return Ok(());
+        }
+        let mut d = [0u8; 20];
+        say(&[b"check ", dec(u64::from(self.0), &mut d), b" failed: ", what]);
+        Err(self.0)
+    }
+}
+
+/// The argument: the last word of the command line.
+fn mode() -> [u8; 16] {
+    let mut m = [0u8; 16];
+    // SAFETY: the process's NUL-terminated command line.
+    unsafe {
+        let p = GetCommandLineW();
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        let line = core::slice::from_raw_parts(p, n);
+        let end = line.iter().rposition(|&c| c != 32).map_or(0, |e| e + 1);
+        let start = line[..end].iter().rposition(|&c| c == 32 || c == 34).map_or(0, |s| s + 1);
+        for (d, &s) in m.iter_mut().zip(&line[start..end]) {
+            *d = s as u8;
+        }
+    }
+    m
+}
+
+fn concat<'a>(buf: &'a mut [u8; 128], parts: &[&[u8]]) -> &'a [u8] {
+    let mut n = 0;
+    for p in parts {
+        let k = p.len().min(buf.len() - n);
+        buf[n..n + k].copy_from_slice(&p[..k]);
+        n += k;
+    }
+    &buf[..n]
+}
+
+/// `apply` from feed `feed` into store `C:\update\<case>`.
+fn apply(case: &[u8], feed: &[u8]) -> (u32, Output) {
+    let (mut a, mut b) = ([0u8; 128], [0u8; 128]);
+    let url = concat(&mut a, &[FEEDS.as_bytes(), feed, b"/"]);
+    let store = concat(&mut b, &[b"C:\\update\\", case]);
+    gala(&[b"apply", b"--feed", url, b"--store", store, b"--root", ROOT.as_bytes()])
+}
+
+fn run(case: &[u8]) -> Result<(), u32> {
+    let mut c = Checks(0);
+    let before = status();
+    let mut d = [0u8; 20];
+    say(&[b"release ", dec(before[0], &mut d), b" runs"]);
+    if case != b"after" {
+        c.ok(before[0] == 3 && before[1] == 3, b"release 3 with floor 3 runs")?;
+        c.ok(before[4] == 0, b"nothing is staged at the start")?;
+    }
+    let mut sb = [0u8; 128];
+    let blobs = concat(&mut sb, &[b"C:\\update\\", case, b"\\blobs"]);
+    // The text each refusal is printed with, and how many of the
+    // release's files the store may hold: none where the metadata was
+    // refused, the manifest alone where the kernel was changed (it is
+    // fetched first, and checked out), both where the kernel refused them
+    // (the feed was sound).
+    let (feed, refusal, files_kept): (&[u8], &[u8], u32) = match case {
+        b"expired" => (b"expired", b"timestamp: expired at", 0),
+        b"keys" => (b"keys", b"timestamp: 0 valid signatures of the 1 its keys must give", 0),
+        b"tampered" => (b"tampered", b": refused: boot/kernel: SHA-256 ", 1),
+        b"rollback" => {
+            let (mut a, mut b) = ([0u8; 128], [0u8; 128]);
+            let url = concat(&mut a, &[FEEDS.as_bytes(), b"ahead/"]);
+            let store = concat(&mut b, &[b"C:\\update\\", case]);
+            let (code, o) =
+                gala(&[b"check", b"--feed", url, b"--store", store, b"--root", ROOT.as_bytes()]);
+            c.ok(code == 0, b"the feed at targets 3 is taken")?;
+            c.ok(o.has(b"targets 3 taken"), b"targets 3 is trusted")?;
+            (b"behind", b"targets: version 1 below the trusted 3: a rollback", 2)
+        }
+        b"otherkey" => (
+            b"otherkey",
+            b"release 4: the kernel refused its manifest: not signed by the release key it trusts",
+            2,
+        ),
+        b"floor" => (
+            b"floor",
+            b"release 4: the kernel refused it: below the rollback floor or not newer",
+            2,
+        ),
+        b"after" => {
+            // Run after `gala system update apply` took release 4 by a
+            // handover and committed it (scenario update_handover).
+            let mut d = [0u8; 20];
+            say(&[b"generation ", dec(before[8], &mut d)]);
+            return after(&mut c);
+        }
+        b"staged" => {
+            let (code, o) = apply(case, b"good");
+            c.ok(code == 3, b"gala exits 3: staged, no handover here")?;
+            c.ok(o.has(b"release 4 staged: the kernel checked"), b"release 4 is staged")?;
+            c.ok(o.has(b"stays staged"), b"it stays staged")?;
+            let after = status();
+            c.ok(after[4] == 4 && after[5] == 3, b"the kernel holds release 4 (floor 3)")?;
+            c.ok(after[0] == 3 && after[6] == before[6], b"release 3 still runs, the floor kept")?;
+            // A second apply finds it staged already.
+            let (code, o) = apply(case, b"good");
+            c.ok(code == 3 && o.has(b"release 4 is staged already"), b"staged once")?;
+            say(&[b"staged: release 4 is staged and waits for a handover"]);
+            return Ok(());
+        }
+        _ => {
+            say(&[b"no such mode"]);
+            return Err(99);
+        }
+    };
+    let (code, o) = apply(case, feed);
+    c.ok(code == 4, b"gala exits 4: refused")?;
+    c.ok(o.has(b"gala: update refused: "), b"it says it refused")?;
+    c.ok(o.has(refusal), refusal)?;
+    c.ok(o.has(b"nothing is staged"), b"it says nothing is staged")?;
+    let after = status();
+    c.ok(after[4] == 0, b"nothing is staged")?;
+    c.ok(after[0] == before[0] && after[1] == before[1], b"the same release runs")?;
+    c.ok(after[6] == before[6] && after[7] == before[7], b"the disk's floor is unchanged")?;
+    let kept = files_in(blobs);
+    let mut d = [0u8; 20];
+    say(&[b"the store keeps ", dec(u64::from(kept), &mut d), b" files of the release"]);
+    c.ok(kept == files_kept, b"only the files that checked out are kept")?;
+    say(&[case, b": refused, nothing staged or changed"]);
+    Ok(())
+}
+
+/// After the update: release 4 runs, by the update, in the next kernel
+/// generation; the boot files are still release 3's; the disk's highest
+/// release seen is 4 and its floor stays 3 (the boot volume is release 3,
+/// which a cold boot runs); nothing is staged; the updater finds nothing
+/// newer and commits nothing again.
+fn after(c: &mut Checks) -> Result<(), u32> {
+    let s = status();
+    let mut d = [0u8; 20];
+    say(&[b"release ", dec(s[0], &mut d), b" runs"]);
+    c.ok(s[0] == 4 && s[1] == 3, b"release 4 (floor 3) runs")?;
+    c.ok(s[3] == 3, b"the boot files are release 3's")?;
+    c.ok(s[9] & 2 != 0, b"it came by an update")?;
+    c.ok(s[8] == 1, b"in kernel generation 1")?;
+    c.ok(s[4] == 0, b"nothing is staged")?;
+    c.ok(s[7] == 4 && s[6] == 3, b"the disk: highest release 4, floor 3")?;
+    let (code, o) = gala(&[b"status"]);
+    c.ok(code == 0, b"gala system update status")?;
+    c.ok(o.has(b"running: release 4 (floor 3, key "), b"status: release 4 runs")?;
+    c.ok(o.has(b", come by an update; boot files: release 3"), b"status: by an update")?;
+    c.ok(o.has(b"store: release 4 (floor 3) trusted"), b"status: the store's release")?;
+    let mut a = [0u8; 128];
+    let url = concat(&mut a, &[FEEDS.as_bytes(), b"good/"]);
+    let (code, o) = gala(&[b"apply", b"--feed", url]);
+    c.ok(code == 0, b"apply again: nothing to do")?;
+    c.ok(o.has(b"nothing newer"), b"apply again: nothing newer")?;
+    c.ok(!o.has(b"committed"), b"apply again: nothing committed again")?;
+    say(&[b"after: release 4 runs and is committed"]);
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mainCRTStartup() -> ! {
+    let m = mode();
+    let len = m.iter().position(|&b| b == 0).unwrap_or(m.len());
+    let code = match run(&m[..len]) {
+        Ok(()) => {
+            out(b"update_test: ok\r\n");
+            0
+        }
+        Err(n) => n,
+    };
+    // SAFETY: ends the process.
+    unsafe { ExitProcess(code) }
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    // SAFETY: ends the process.
+    unsafe { ExitProcess(0xdead) }
+}

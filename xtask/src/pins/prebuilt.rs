@@ -562,6 +562,34 @@ pub const PREBUILT: &[Prebuilt] = &[
         ],
         excludes: &[],
     },
+    // llama.cpp's source release b8681 (MIT; ggml 0.9.11 in its tree),
+    // the version of Ubuntu 26.04's libllama0 and libggml0 that
+    // `lx_llama_vulkan` runs (LINUX_ROOTS "llama"): `cargo xtask llama`
+    // builds its Windows DLLs from it (xtask/src/llama.rs, LLAMA_VERSION)
+    // and user/llama_win_test/build.sh takes its headers. GitHub's
+    // archive of the tag, not unpacked; never in the repository.
+    Prebuilt {
+        name: "llama-source",
+        url: "https://github.com/ggml-org/llama.cpp/archive/refs/tags/b8681.tar.gz",
+        checksum: "aa2006c262a3fc43c5a7d214663224ea99a9e7470811f6a24c877d72fb69026a",
+        members: &["b8681.tar.gz"],
+        excludes: &[],
+    },
+    // The language model user/lx/llama_test generates tokens with
+    // (`lx_llama_vulkan`, ROADMAP AMD): Andrej Karpathy's stories260K
+    // (llama2.c's TinyStories model of 260K parameters, 5 layers, its own
+    // tokenizer of 512 tokens; MIT, the karpathy/tinyllamas repository's
+    // licence) as ggml-org converted it to GGUF (f32); the URL names the
+    // repository's commit, the SHA-256 is Hugging Face's for the file
+    // (its LFS object id). One file, not an archive; never in the
+    // repository.
+    Prebuilt {
+        name: "stories260k",
+        url: "https://huggingface.co/ggml-org/models-moved/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf",
+        checksum: "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d",
+        members: &["stories260K.gguf"],
+        excludes: &[],
+    },
     // The Vulkan Runtime 1.4.341.0 for x64 (LunarG's components zip of
     // the Khronos loader, Apache-2.0 and MIT; the SHA-256 is the one we
     // measured: LunarG publishes none for it): `vulkan-1.dll`, which
@@ -648,3 +676,102 @@ pub const OFFICE_SOURCE: &[(&str, &str)] = &[
         "e9ec4b9e32b34f0e6debb4006ee99722ac6e765f1472ac27282c13572bd82f6a",
     ),
 ];
+
+/// AMD's firmware for a gfx1201 (Radeon RX 9070 XT) from linux-firmware,
+/// the files the kernel's host tests of `gpu::amd::firmware` read (they
+/// check gala's parsers of the files' headers against the real thing):
+/// fetched by `cargo xtask test` into `target/prebuilt/amdgpu-firmware/`
+/// at their paths in linux-firmware, checked against these SHA-256s, and
+/// never in the repository or an image. AMD's licence
+/// (`LICENSES/LICENSE.amdgpu`: redistribution of the binaries with the
+/// notice, no reverse engineering) comes along; gala only reads the
+/// headers amdgpu's MIT sources describe. A new pin is a deliberate
+/// change of these lines (THIRD_PARTY.md, "AMD GPU firmware").
+pub const AMDGPU_FIRMWARE_TAG: &str = "20261224";
+pub const AMDGPU_FIRMWARE_COMMIT: &str = "6569e83cfaab540272bc7ae4a28957a00e9f8d1a";
+/// git.kernel.org's raw files (`<path>?id=<commit>`); GitLab's mirror
+/// refuses scripted downloads with 429.
+pub const AMDGPU_FIRMWARE_URL: &str =
+    "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain";
+pub const AMDGPU_FIRMWARE: &[(&str, &str)] = &[
+    ("LICENSES/LICENSE.amdgpu", "572872598565dc3513470de971a32bf9db301f47afeef3636345eadae33b2eee"),
+    (
+        "amdgpu/gc_12_0_1_imu.bin",
+        "b3b301fb636efc77b63ce4d2ced0f90c851d03c19681852faa45598e6f5773fd",
+    ),
+    ("amdgpu/gc_12_0_1_me.bin", "fd5eb0f205a3bb7ec41f42e83a54bdc69151706b02bbee073fa775b8270e4bec"),
+    (
+        "amdgpu/gc_12_0_1_mec.bin",
+        "83fe5e7bffe639ec9771219cde5c9809689168f769b147c86dfd5a1ca991c1a2",
+    ),
+    (
+        "amdgpu/gc_12_0_1_mes.bin",
+        "306c99718564ff613813b0c15a8e0dd1797488fac01de60702fac0d079c1731d",
+    ),
+    (
+        "amdgpu/gc_12_0_1_mes1.bin",
+        "b873c0e354b94e6ae10831dd883013689a4fb04259c4cd46a9b9ddef4c29ddd5",
+    ),
+    (
+        "amdgpu/gc_12_0_1_pfp.bin",
+        "490bcd26a62e389b3f58acf5c087d324d2324b3188797ff6a36b7a6cdf1ca9ff",
+    ),
+    (
+        "amdgpu/gc_12_0_1_rlc.bin",
+        "6ba4459532246a5c415d3cb33c9b1248294e48f67b827e2accb292a8d1a5c0ec",
+    ),
+    (
+        "amdgpu/gc_12_0_1_toc.bin",
+        "edad661e1c7bd350a86285513fbdeeb33ca4e80c06f1ea7f37d344ba1e2761dd",
+    ),
+    (
+        "amdgpu/gc_12_0_1_uni_mes.bin",
+        "309d60ad4a0210f8a68e27cae88beddb22b5ae900d70848b1e8ca0eac9d1decd",
+    ),
+    (
+        "amdgpu/psp_14_0_3_sos.bin",
+        "28469a0857c813c54a0492423cdf0b0caf757428400036377e19c47e5af62478",
+    ),
+    (
+        "amdgpu/psp_14_0_3_ta.bin",
+        "fff8b0b56f21bf1d34c8d1fcf6cc903c2dbb5ef88eb06157c9f08baf95124883",
+    ),
+    ("amdgpu/sdma_7_0_1.bin", "73c29e1c1714ebc95d2221ba56e187910902891593010653bf9518937e414a59"),
+    ("amdgpu/smu_14_0_3.bin", "7624724231b0986b59f59705e7c854c482193f6b3b591ebdda58cb62af81c010"),
+];
+
+/// Mesa's source release that gala builds RADV from (`cargo xtask mesa`,
+/// xtask/src/mesa.rs; ROADMAP AMD): the version Ubuntu 26.04's RADV is
+/// (LINUX_ROOTS "radv"), so the source-built driver and Ubuntu's answer
+/// the same. The SHA-256 is the one Ubuntu's source package records for
+/// its `mesa_26.0.3.orig.tar.xz` (mesa_26.0.3-1ubuntu1.dsc), which is
+/// this file byte for byte; Mesa's release notes leave theirs "TBD".
+/// Fetched into `target/prebuilt/mesa-source/`, never in the repository.
+pub const MESA_VERSION: &str = "26.0.3";
+pub const MESA_SOURCE_URL: &str = "https://archive.mesa3d.org/mesa-26.0.3.tar.xz";
+pub const MESA_SOURCE_SHA256: &str =
+    "ddb7443d328e89aa45b4b6b80f077bf937f099daeca8ba48cabe32aab769e134";
+
+/// llama.cpp's release that `cargo xtask llama` builds for Windows
+/// (xtask/src/llama.rs; ROADMAP AMD, ARCHITECTURE "llama.cpp for
+/// Windows"): PREBUILT "llama-source", the version Ubuntu's libllama0 is.
+pub const LLAMA_VERSION: &str = "b8681";
+pub const LLAMA_SOURCE: &str = "target/prebuilt/llama-source/b8681.tar.gz";
+
+/// Khronos' Vulkan-Headers (Apache-2.0 OR MIT) that the Windows build of
+/// llama.cpp compiles ggml's Vulkan backend against (its C++ bindings,
+/// vulkan.hpp, are in them): the release of the loader it links,
+/// PREBUILT "vulkan-runtime", and of the headers user/radv_win_test and
+/// user/lx/build.sh pin, cloned by tag and checked by commit.
+pub const VULKAN_HEADERS_URL: &str = "https://github.com/KhronosGroup/Vulkan-Headers";
+pub const VULKAN_HEADERS_TAG: &str = "v1.4.341";
+pub const VULKAN_HEADERS_COMMIT: &str = "b5c8f996196ba4aa6d8f97e52b5d3b6e70f7e4e2";
+
+/// Microsoft's DirectX-Headers (MIT), which Mesa's Windows builds compile
+/// against (its WSI's swapchain): the tag Mesa 26.0.3's
+/// `subprojects/DirectX-Headers.wrap` names, at the commit it is, cloned
+/// by `cargo xtask mesa windows` into the source tree's subprojects (the
+/// build downloads nothing itself).
+pub const MESA_DIRECTX_HEADERS_URL: &str = "https://github.com/microsoft/DirectX-Headers.git";
+pub const MESA_DIRECTX_HEADERS_TAG: &str = "v1.618.1";
+pub const MESA_DIRECTX_HEADERS_COMMIT: &str = "64c650b0c6642ab0f3cdf674e38401e02ccd2460";

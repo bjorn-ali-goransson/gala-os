@@ -25,7 +25,11 @@ ARG http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY
 # musl-gcc, weston and Xvfb for the Linux-binary ones, shared-mime-info
 # and libglib2.0-bin (glib-compile-schemas) for the desktop ones. They are what CI's runner installs
 # (`.github/workflows/ci.yml`); without one the scenario that needs it
-# fails -- after a full boot where it is a client.
+# fails -- after a full boot where it is a client. Its last two lines
+# build Mesa's RADV from source (`cargo xtask mesa`, for lx_radv_src and
+# the Windows RADV scenario; WORKFLOW "RADV built from source"): meson,
+# the Python modules of Mesa's generators, glslang for RADV's shaders,
+# mingw-w64 for the Windows ICD.
 #
 # The base image takes the plain amd64 archive (it sets no
 # APT::Architecture-Variants), so its gcc is the one user/lx/bin is built
@@ -39,6 +43,8 @@ RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y \
         7zip unzip openssh-client postgresql-client msitools musl-tools \
         weston xvfb libgtk-3-0t64 shared-mime-info libglib2.0-bin \
+        meson glslang-tools python3-mako python3-yaml python3-packaging \
+        gcc-mingw-w64-x86-64-win32 g++-mingw-w64-x86-64-win32 \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 

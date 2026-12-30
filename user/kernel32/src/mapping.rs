@@ -278,28 +278,29 @@ pub extern "system" fn VirtualProtectEx(
     if status != STATUS_SUCCESS { fail(status, FALSE) } else { TRUE }
 }
 
+// kernelbase's, which kernel32 imports as Windows' does: so kernelbase
+// is loaded wherever kernel32 is, after it in load order and initialized
+// before it (ARCHITECTURE "API sets").
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "kernelbase", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "kernelbase", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn QueryUnbiasedInterruptTimePrecise(time: *mut u64);
+}
+
 /// QueryUnbiasedInterruptTime: KUSER_SHARED_DATA's InterruptTime (100 ns
-/// since boot; gala does not sleep, so biased and unbiased agree).
+/// since boot; gala does not sleep, so biased and unbiased agree), as
+/// kernelbase's QueryUnbiasedInterruptTimePrecise reads it (gala's clock
+/// is not coarser than the precise one).
 #[unsafe(no_mangle)]
 pub extern "system" fn QueryUnbiasedInterruptTime(time: *mut u64) -> Bool {
-    const KUSER: usize = 0x7ffe_0000;
-    // SAFETY: KUSER_SHARED_DATA is mapped read-only in every process; a
-    // KSYSTEM_TIME (Low, High1, High2) read until the highs agree.
-    let t = unsafe {
-        loop {
-            let high1 = core::ptr::read_volatile((KUSER + 0x0c) as *const u32);
-            let low = core::ptr::read_volatile((KUSER + 0x08) as *const u32);
-            let high2 = core::ptr::read_volatile((KUSER + 0x10) as *const u32);
-            if high1 == high2 {
-                break u64::from(high1) << 32 | u64::from(low);
-            }
-        }
-    };
     if time.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
-    // SAFETY: the caller's output.
-    unsafe { *time = t };
+    // SAFETY: the caller's output, checked present.
+    unsafe { QueryUnbiasedInterruptTimePrecise(time) };
     TRUE
 }
 

@@ -147,6 +147,17 @@ fn aces(acl: &[u8]) -> impl Iterator<Item = (u8, u8, &[u8])> {
     })
 }
 
+/// The ACCESS_ALLOWED ACEs of an ACL: (mask, SID) each (what a device's
+/// descriptor grants, read back: nt::gpu's render node mode).
+pub fn allowed(acl: &[u8]) -> impl Iterator<Item = (u32, Sid)> + '_ {
+    aces(acl).filter_map(|(kind, _, ace)| {
+        if kind != 0 || ace.len() < 8 {
+            return None;
+        }
+        Some((u32_at(ace, 4)?, Sid::parse(&ace[8..])?))
+    })
+}
+
 /// An ACL from ACE bytes.
 fn build_acl(revision: u8, ace_bytes: &[u8], count: usize) -> Result<Vec<u8>, NtStatus> {
     let size = 8 + ace_bytes.len();

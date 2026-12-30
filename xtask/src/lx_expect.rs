@@ -30,6 +30,8 @@
 //!   runner leaves descriptors above 100 open), because fork sizes the
 //!   child's table by the parent's highest open descriptor and Linux's
 //!   answers depend on that size (select ignores descriptors beyond it).
+//! - Tests named on the command line (`lx-expect llama_test`) are the
+//!   only ones run (the build is still all of user/lx).
 //! - `--runs N` runs each binary N times (default 1) and fails if the
 //!   transcripts differ between runs: a check that a test is
 //!   deterministic, made before recording (WORKFLOW "Linux test
@@ -81,7 +83,124 @@ const NOT_RECORDED: &[(&str, &str)] = &[
         "serial_test",
         "needs a serial port with xtask's peer at its far end (lx_serial, lx_usb_serial)",
     ),
+    (
+        "drm_test",
+        "needs an amdgpu render node: its expected.txt is amdgpu's semantics (lx_drm on the sim backend)",
+    ),
 ];
+
+/// The programs that run against Linux roots of pinned Ubuntu packages
+/// (LINUX_ROOTS) rather than the host's libraries, with the environment
+/// that points them at them: lx-expect assembles the roots and fetches
+/// the other prebuilt files the program reads, then runs the program with
+/// the roots' libraries first in the search path -- the same files the
+/// gala scenario ships, so the transcript is those packages' on real
+/// Linux whatever the host has installed. The roots' own
+/// `/usr/share/vulkan` holds only Mesa's manifests and no layer; the
+/// host's may hold more, hence VK_DRIVER_FILES and no implicit layers.
+/// The rest is the gala scenario's own `lxenv` (`lx_radv`,
+/// `lx_llama_vulkan`).
+struct RootedTest {
+    test: &'static str,
+    /// The transcript it is compared with: `<name>.txt` beside the
+    /// source, the one of the gala scenario that runs the same files; None:
+    /// expected.txt. A test may have several entries (radv_test: Ubuntu's
+    /// RADV and the one built from source), each run and compared.
+    transcript: Option<&'static str>,
+    /// The LINUX_ROOTS roots, each assembled into `target/prebuilt/<root>/`.
+    roots: &'static [&'static str],
+    /// Other prebuilt files it reads (`target/prebuilt/<name>/<file>`).
+    files: &'static [&'static str],
+    /// Added to [`ENV`]; `{prebuilt}` is the `target/prebuilt` directory.
+    env: &'static [(&'static str, &'static str)],
+    /// How long it may run, if not [`TIMEOUT`].
+    timeout: Option<Duration>,
+}
+
+const ROOTED_TESTS: &[RootedTest] = &[
+    RootedTest {
+        test: "radv_test",
+        transcript: None,
+        roots: &["radv"],
+        files: &[],
+        env: &[
+            ("LD_LIBRARY_PATH", "{prebuilt}/radv/usr/lib/x86_64-linux-gnu"),
+            ("LD_PRELOAD", "{prebuilt}/radv/usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so"),
+            ("VK_DRIVER_FILES", "{prebuilt}/radv/usr/share/vulkan/icd.d/radeon_icd.json"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+            ("AMDGPU_GPU_ID", "gfx1201"),
+            ("MESA_SHADER_CACHE_DISABLE", "true"),
+        ],
+        timeout: None,
+    },
+    // RADV built from Mesa's pinned source (`cargo xtask mesa linux`,
+    // staged into target/prebuilt/radv-src) in place of Ubuntu's, as
+    // `lx_radv_src` runs it on gala; the rest of the root is "radv"'s.
+    RootedTest {
+        test: "radv_test",
+        transcript: Some("lx_radv_src"),
+        roots: &["radv", "radv-src"],
+        files: &[],
+        env: &[
+            (
+                "LD_LIBRARY_PATH",
+                "{prebuilt}/radv-src/usr/local/lib/x86_64-linux-gnu:\
+                 {prebuilt}/radv/usr/lib/x86_64-linux-gnu",
+            ),
+            ("LD_PRELOAD", "{prebuilt}/radv/usr/lib/x86_64-linux-gnu/libamdgpu_noop_drm_shim.so"),
+            ("VK_DRIVER_FILES", "{prebuilt}/radv-src/usr/local/share/vulkan/icd.d/radeon_icd.json"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+            ("AMDGPU_GPU_ID", "gfx1201"),
+            ("MESA_SHADER_CACHE_DISABLE", "true"),
+        ],
+        timeout: None,
+    },
+    RootedTest {
+        test: "llama_test",
+        transcript: None,
+        roots: &["radv", "llama"],
+        files: &["target/prebuilt/stories260k/stories260K.gguf"],
+        env: &[
+            (
+                "LD_LIBRARY_PATH",
+                "{prebuilt}/llama/usr/lib/x86_64-linux-gnu/llama:\
+                 {prebuilt}/llama/usr/lib/x86_64-linux-gnu/ggml/backends0:\
+                 {prebuilt}/llama/usr/lib/x86_64-linux-gnu:\
+                 {prebuilt}/radv/usr/lib/x86_64-linux-gnu",
+            ),
+            ("VK_DRIVER_FILES", "{prebuilt}/llama/usr/share/vulkan/icd.d/lvp_icd.json"),
+            ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+            ("GGML_VK_VISIBLE_DEVICES", "0"),
+            ("LLAMA_MODEL", "{prebuilt}/stories260k/stories260K.gguf"),
+            ("LP_NUM_THREADS", "2"),
+            ("MESA_SHADER_CACHE_DISABLE", "true"),
+        ],
+        // lavapipe compiles ggml's pipelines with LLVM on one thread
+        // before the first token: 15-19 s of the 16-22 s a run took on a
+        // 4-CPU workstation (measured), so TIMEOUT is too short.
+        timeout: Some(Duration::from_secs(120)),
+    },
+];
+
+/// A line of a transcript that begins with this is a measurement (a
+/// time, a rate: llama_test's tokens per second), which differs from run
+/// to run and from machine to machine: lx-expect and the gala scenario
+/// print it and leave it out of the comparison, so expected.txt holds
+/// none ([`measured`]).
+pub const MEASURED_PREFIX: &str = "measured: ";
+
+/// `transcript` without its [`MEASURED_PREFIX`] lines, and those lines.
+pub fn measured(transcript: &str) -> (String, Vec<String>) {
+    let (mut kept, mut taken) = (String::new(), Vec::new());
+    for line in transcript.split_inclusive('\n') {
+        if line.starts_with(MEASURED_PREFIX) {
+            taken.push(line.trim_end().to_string());
+        } else {
+            kept.push_str(line);
+        }
+    }
+    (kept, taken)
+}
 
 /// How long one program may run.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -98,7 +217,17 @@ pub fn lx_expect(args: &[String]) -> Result {
     if !no_build {
         build(&lx)?;
     }
-    let tests = tests(&lx)?;
+    let mut tests = tests(&lx)?;
+    let named = named_tests(args);
+    if !named.is_empty() {
+        if let Some(unknown) = named.iter().find(|n| !tests.contains(n)) {
+            return Err(format!(
+                "no test {unknown:?} in {} (a <name>_test with a main.c)",
+                lx.display()
+            ));
+        }
+        tests.retain(|t| named.contains(t));
+    }
     if tests.is_empty() {
         return Err(format!("no tests in {}", lx.display()));
     }
@@ -106,79 +235,99 @@ pub fn lx_expect(args: &[String]) -> Result {
     eprintln!("lx-expect: host kernel {kernel}, {} programs", tests.len());
     let mut failed = Vec::new();
     let mut skipped = 0;
+    let mut compared = 0;
     for test in &tests {
         if let Some((_, why)) = NOT_RECORDED.iter().find(|(t, _)| t == test) {
             eprintln!("lx-expect: {test}: not run on Linux: {why}");
             skipped += 1;
             continue;
         }
-        let expected_path = lx.join(test).join("expected.txt");
-        let mut expected = fs::read_to_string(&expected_path).ok();
-        for binary in [test.clone(), format!("{test}-pie")] {
-            let exe = lx.join("bin").join(&binary);
-            if !exe.exists() {
-                failed.push(format!("{binary}: no binary {} (user/lx/build.sh)", exe.display()));
-                continue;
-            }
-            let dir = target_dir().join("lx-expect").join(&binary);
-            let actual = run(&exe, &dir, test)?;
-            let mut varied = false;
-            for i in 1..runs {
-                let again = run(&exe, &dir, test)?;
-                if again != actual {
-                    let path = dir.join("varied.txt");
-                    let _ = fs::write(&path, &again);
-                    eprintln!(
-                        "lx-expect: {binary}: run {} differs from run 1 (- run 1, + run {}; all of it in {}):",
-                        i + 1,
-                        i + 1,
-                        path.display()
-                    );
-                    eprint!("{}", diff(&actual, &again));
-                    varied = true;
-                    break;
+        // One run per transcript: a rooted test's entries, or expected.txt.
+        let mut variants: Vec<Option<&RootedTest>> =
+            ROOTED_TESTS.iter().filter(|r| r.test == test.as_str()).map(Some).collect();
+        if variants.is_empty() {
+            variants.push(None);
+        }
+        for variant in variants {
+            let transcript = variant.and_then(|v| v.transcript);
+            let expected_path = lx.join(test).join(
+                transcript.map_or_else(|| "expected.txt".to_string(), |t| format!("{t}.txt")),
+            );
+            let mut expected = fs::read_to_string(&expected_path).ok();
+            for binary in [test.clone(), format!("{test}-pie")] {
+                let exe = lx.join("bin").join(&binary);
+                if !exe.exists() {
+                    failed
+                        .push(format!("{binary}: no binary {} (user/lx/build.sh)", exe.display()));
+                    continue;
                 }
-            }
-            if varied {
-                failed.push(format!(
-                    "{binary}: not deterministic over {runs} runs (kernel {kernel})"
-                ));
-                continue;
-            }
-            if record && binary == *test {
-                fs::write(&expected_path, &actual)
-                    .map_err(|e| format!("writing {}: {e}", expected_path.display()))?;
-                eprintln!("lx-expect: {binary}: recorded {}", expected_path.display());
-                expected = Some(actual);
-                continue;
-            }
-            let Some(want) = expected.as_deref() else {
-                failed.push(format!(
-                    "{binary}: no {} (record it: --record)",
-                    expected_path.display()
-                ));
-                continue;
-            };
-            if want == actual {
-                eprintln!("lx-expect: {binary}: ok ({} lines)", actual.lines().count());
-            } else {
-                let actual_path = dir.join("actual.txt");
-                let _ = fs::write(&actual_path, &actual);
-                eprintln!(
-                    "lx-expect: {binary}: MISMATCH on kernel {kernel} with {} (- expected, + actual; all of it in {}):",
-                    expected_path.display(),
-                    actual_path.display()
-                );
-                eprint!("{}", diff(want, &actual));
-                failed.push(format!("{binary}: transcript differs (kernel {kernel})"));
+                let dir = target_dir()
+                    .join("lx-expect")
+                    .join(transcript.map_or_else(|| binary.clone(), |t| format!("{binary}.{t}")));
+                let actual = run(&exe, &dir, test, variant)?;
+                compared += 1;
+                let mut varied = false;
+                for i in 1..runs {
+                    let again = run(&exe, &dir, test, variant)?;
+                    if again != actual {
+                        let path = dir.join("varied.txt");
+                        let _ = fs::write(&path, &again);
+                        eprintln!(
+                            "lx-expect: {binary}: run {} differs from run 1 (- run 1, + run {}; all of it in {}):",
+                            i + 1,
+                            i + 1,
+                            path.display()
+                        );
+                        eprint!("{}", diff(&actual, &again));
+                        varied = true;
+                        break;
+                    }
+                }
+                if varied {
+                    failed.push(format!(
+                        "{binary}: not deterministic over {runs} runs (kernel {kernel})"
+                    ));
+                    continue;
+                }
+                if record && binary == *test {
+                    fs::write(&expected_path, &actual)
+                        .map_err(|e| format!("writing {}: {e}", expected_path.display()))?;
+                    eprintln!("lx-expect: {binary}: recorded {}", expected_path.display());
+                    expected = Some(actual);
+                    continue;
+                }
+                let Some(want) = expected.as_deref() else {
+                    failed.push(format!(
+                        "{binary}: no {} (record it: --record)",
+                        expected_path.display()
+                    ));
+                    continue;
+                };
+                if want == actual {
+                    eprintln!(
+                        "lx-expect: {binary}: ok with {} ({} lines)",
+                        expected_path.display(),
+                        actual.lines().count()
+                    );
+                } else {
+                    let actual_path = dir.join("actual.txt");
+                    let _ = fs::write(&actual_path, &actual);
+                    eprintln!(
+                        "lx-expect: {binary}: MISMATCH on kernel {kernel} with {} (- expected, + actual; all of it in {}):",
+                        expected_path.display(),
+                        actual_path.display()
+                    );
+                    eprint!("{}", diff(want, &actual));
+                    failed.push(format!("{binary}: transcript differs (kernel {kernel})"));
+                }
             }
         }
     }
     if failed.is_empty() {
         let run = tests.len() - skipped;
         eprintln!(
-            "lx-expect: {run} programs, {} binaries: all match ({skipped} not run on Linux)",
-            run * 2
+            "lx-expect: {run} programs, {compared} runs of their binaries: all match \
+             ({skipped} not run on Linux)"
         );
         Ok(())
     } else {
@@ -193,6 +342,21 @@ fn host_kernel() -> String {
     fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|e| format!("unknown ({e})"))
+}
+
+/// The tests named on the command line (`lx-expect radv_test llama_test`):
+/// the arguments that are not options or `--runs`' count. None: all.
+fn named_tests(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--runs" {
+            it.next();
+        } else if !a.starts_with("--") {
+            out.push(a.clone());
+        }
+    }
+    out
 }
 
 /// `--runs N` (or `--runs=N`): how many times each binary runs.
@@ -285,7 +449,7 @@ fn close_inherited() {
     }
 }
 
-fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
+fn run(exe: &Path, dir: &PathBuf, name: &str, rooted: Option<&RootedTest>) -> Result<String> {
     let _ = fs::remove_dir_all(dir);
     fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let copy = dir.join(name);
@@ -310,6 +474,22 @@ fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
     if let Some(w) = &compositor {
         command.env("XDG_RUNTIME_DIR", &w.runtime).env("WAYLAND_DISPLAY", WAYLAND_DISPLAY);
     }
+    let mut limit = TIMEOUT;
+    if let Some(RootedTest { roots, files, env, timeout, .. }) = rooted {
+        limit = timeout.unwrap_or(TIMEOUT);
+        for linux_root in roots.iter() {
+            let tree = format!("target/prebuilt/{linux_root}/usr/");
+            crate::fetch_prebuilt(&tree)
+                .map_err(|e| format!("{name}: assembling the Linux root {linux_root:?}: {e}"))?;
+        }
+        for file in files.iter() {
+            crate::fetch_prebuilt(file).map_err(|e| format!("{name}: fetching {file}: {e}"))?;
+        }
+        let at = root().join("target/prebuilt");
+        for (key, value) in env.iter() {
+            command.env(key, value.replace("{prebuilt}", &at.to_string_lossy()));
+        }
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -322,10 +502,10 @@ fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
         if let Some(status) = child.try_wait().map_err(|e| format!("waiting for {name}: {e}"))? {
             break status;
         }
-        if start.elapsed() > TIMEOUT {
+        if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("{}: still running after {TIMEOUT:?}: killed", copy.display()));
+            return Err(format!("{}: still running after {limit:?}: killed", copy.display()));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -337,7 +517,11 @@ fn run(exe: &Path, dir: &PathBuf, name: &str) -> Result<String> {
     if let Some(mut err) = child.stderr.take() {
         err.read_to_string(&mut stderr).map_err(|e| format!("{name}'s stderr: {e}"))?;
     }
-    Ok(transcript(&stdout, &stderr, status.code(), status.signal()))
+    let (kept, taken) = measured(&transcript(&stdout, &stderr, status.code(), status.signal()));
+    for line in taken {
+        eprintln!("lx-expect: {name}: {line}");
+    }
+    Ok(kept)
 }
 
 /// weston serving one test, on its headless backend or, with a seat, on
@@ -635,11 +819,17 @@ pub fn check_boot(
     let Some(got) = transcript_from_log(serial) else {
         return Err(format!("{binary}: no `lx: pid N -- exit status` line in the log"));
     };
+    let (got, taken) = measured(&got);
+    for line in &taken {
+        eprintln!("xtask: {scenario}: {line}");
+    }
     if got == want {
         return Ok(());
     }
     let (skip, taken) = racy_lines(scenario, serial);
-    if !skip.is_empty() && transcript_skipping(serial, &skip).is_some_and(|t| t == want) {
+    if !skip.is_empty()
+        && transcript_skipping(serial, &skip).is_some_and(|t| measured(&t).0 == want)
+    {
         for line in &taken {
             eprintln!(
                 "xtask: {scenario}: accepted a line real Linux prints in some runs only \
@@ -652,6 +842,94 @@ pub fn check_boot(
         "{binary}'s transcript differs from {} (- expected, + actual):\n{}",
         expected_path.display(),
         diff(&want, &got)
+    ))
+}
+
+/// A Windows scenario that runs a Linux test's source built for Windows
+/// (user/llama_win_test: user/lx/llama_test/main.c with mingw-w64), and
+/// the lines of that test's expected.txt (real Linux's) its output must
+/// hold: from the first line that begins with `from` to the first after
+/// it that begins with `to`, in order, with no other line of the
+/// program's between them. What differs by nature is outside them (the
+/// Windows driver's build on the device line; cmd's exit, not lx's
+/// `-- exit status`).
+struct WindowsTwin {
+    scenario: &'static str,
+    test: &'static str,
+    from: &'static str,
+    to: &'static str,
+}
+
+/// `llama_win_vulkan`: llama.cpp for Windows generating the tokens
+/// `lx_llama_vulkan` generates -- the prompt's token IDs, each of the 32
+/// tokens greedy decoding chose, the text.
+const WINDOWS_TWINS: &[WindowsTwin] = &[WindowsTwin {
+    scenario: "llama_win_vulkan",
+    test: "llama_test",
+    from: "prompt: ",
+    to: "text: ",
+}];
+
+/// Whether `line` of the serial log is the kernel's or xtask's own (a
+/// log line, `[info ] ...`; a gap ledger row, `ledger: {...}`, written
+/// when the gap first happens, in the middle of a program's output;
+/// xtask's notes) rather than a Windows program's output, which reaches
+/// the log as the program wrote it.
+fn is_kernel_line(line: &str) -> bool {
+    ["[info ]", "[warn ]", "[error]", "[debug]", "[trace]", "ledger: ", "xtask: "]
+        .iter()
+        .any(|p| line.starts_with(p))
+}
+
+/// A [`WindowsTwin`]'s lines checked in `serial`; Ok for any other
+/// scenario. Its `measured:` line is printed, as `check_boot` prints a
+/// Linux program's.
+pub fn check_windows_twin(scenario: &str, serial: &str) -> std::result::Result<(), String> {
+    let Some(twin) = WINDOWS_TWINS.iter().find(|t| t.scenario == scenario) else {
+        return Ok(());
+    };
+    let path = root().join("user/lx").join(twin.test).join("expected.txt");
+    let expected =
+        fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    windows_twin_lines(twin, &expected, serial)
+        .map_err(|e| format!("{scenario}: {e} (the Linux lines are {})", path.display()))
+}
+
+fn windows_twin_lines(
+    twin: &WindowsTwin,
+    expected: &str,
+    serial: &str,
+) -> std::result::Result<(), String> {
+    let lines: Vec<&str> = expected.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.starts_with(twin.from))
+        .ok_or_else(|| format!("{} has no line beginning {:?}", twin.test, twin.from))?;
+    let end = lines[start..]
+        .iter()
+        .position(|l| l.starts_with(twin.to))
+        .map(|i| start + i)
+        .ok_or_else(|| format!("{} has no line beginning {:?}", twin.test, twin.to))?;
+    let want = &lines[start..=end];
+    let program: Vec<&str> =
+        serial.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !is_kernel_line(l)).collect();
+    for line in program.iter().filter(|l| l.starts_with(MEASURED_PREFIX)) {
+        eprintln!("xtask: {}: {line}", twin.scenario);
+    }
+    let Some(at) = program.iter().position(|l| *l == want[0]) else {
+        return Err(format!(
+            "the program printed no {:?} line (want {:?}, Linux's)",
+            twin.from.trim_end(),
+            want[0]
+        ));
+    };
+    let got: Vec<&str> = program[at..].iter().take(want.len()).copied().collect();
+    if got == want {
+        return Ok(());
+    }
+    Err(format!(
+        "its lines differ from Linux's (- Linux, + Windows):\n{}",
+        diff(&(want.join("\n") + "\n"), &(got.join("\n") + "\n"))
     ))
 }
 
@@ -689,6 +967,40 @@ fn diff(expected: &str, actual: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TWIN: WindowsTwin =
+        WindowsTwin { scenario: "s", test: "t", from: "prompt: ", to: "text: " };
+    const LINUX: &str =
+        "head\nprompt: \"a\", 1 tokens: 1\ntoken 1: 2 \"b\"\ntext: \"ab\"\nllama_test: done\n";
+
+    #[test]
+    fn windows_twin_takes_the_lines_from_prompt_to_text() {
+        let serial = "[info ] run: begin x.exe\r\nhead but other\nprompt: \"a\", 1 tokens: 1\n\
+                      [info ] process: something\r\nledger: {\"service\":\"x\"}\n\
+                      token 1: 2 \"b\"\r\ntext: \"ab\"\n\
+                      measured: 1 ms\nllama_test: done\n";
+        assert_eq!(windows_twin_lines(&TWIN, LINUX, serial), Ok(()));
+    }
+
+    #[test]
+    fn windows_twin_says_what_differs() {
+        let serial = "prompt: \"a\", 1 tokens: 1\ntoken 1: 3 \"c\"\ntext: \"ac\"\n";
+        let e = windows_twin_lines(&TWIN, LINUX, serial).unwrap_err();
+        assert!(e.contains("- token 1: 2 \"b\"") && e.contains("+ token 1: 3 \"c\""), "{e}");
+        let e = windows_twin_lines(&TWIN, LINUX, "nothing\n").unwrap_err();
+        assert!(e.contains("no \"prompt:\" line"), "{e}");
+    }
+
+    #[test]
+    fn windows_twins_name_scenarios_and_linux_tests() {
+        for t in WINDOWS_TWINS {
+            let expected = root().join("user/lx").join(t.test).join("expected.txt");
+            let text = fs::read_to_string(&expected).unwrap();
+            assert!(text.lines().any(|l| l.starts_with(t.from)), "{}", t.test);
+            assert!(text.lines().any(|l| l.starts_with(t.to)), "{}", t.test);
+            assert!(crate::scenarios().iter().any(|s| s.name == t.scenario), "{}", t.scenario);
+        }
+    }
 
     #[test]
     fn transcript_from_a_boot_log() {
@@ -775,6 +1087,32 @@ mod tests {
         assert_eq!(transcript_skipping(log, &skip).unwrap(), want);
         assert_ne!(transcript_from_log(log).unwrap(), want);
         assert_eq!(racy_lines("lx_inkscape_batch", log), (vec![], vec![]));
+    }
+
+    #[test]
+    fn measured_lines_are_taken_out_of_the_comparison() {
+        let serial = "[info ] run: /lx/llama_test is pid 4\n\
+                      [info ] lx: pid 4 stdout: token 1: 432 \",\"\n\
+                      [info ] lx: pid 4 stdout: measured: prompt 5 tokens in 17.0 ms\n\
+                      [info ] lx: pid 4 stdout: done\n\
+                      [info ] lx: pid 4 -- exit status 0\n";
+        let got = transcript_from_log(serial).unwrap();
+        let (kept, taken) = measured(&got);
+        assert_eq!(kept, "token 1: 432 \",\"\ndone\n-- exit status 0\n");
+        assert_eq!(taken, ["measured: prompt 5 tokens in 17.0 ms"]);
+        // Only a line that begins with it.
+        assert!(measured("a measured: x\n").1.is_empty());
+    }
+
+    #[test]
+    fn named_tests_are_the_arguments_that_are_not_options() {
+        let args: Vec<String> =
+            ["--record", "llama_test", "--runs", "3", "radv_test", "--no-build"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        assert_eq!(named_tests(&args), ["llama_test", "radv_test"]);
+        assert!(named_tests(&["--runs=2".to_string()]).is_empty());
     }
 
     #[test]

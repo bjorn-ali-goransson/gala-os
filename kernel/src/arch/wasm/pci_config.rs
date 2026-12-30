@@ -3,11 +3,16 @@
 
 use crate::arch::pci::Address;
 
-pub fn read_u32(_at: Address, _offset: u8) -> u32 {
+pub fn read_u32(_at: Address, _offset: u16) -> u32 {
     u32::MAX
 }
 
-pub fn write_u16(_at: Address, _offset: u8, _value: u16) {}
+pub fn write_u16(_at: Address, _offset: u16, _value: u16) {}
+
+/// No extended configuration space.
+pub fn extended() -> bool {
+    false
+}
 
 pub fn init(_info: &crate::boot::BootInfo) {
     super::unported("pci_config::init")

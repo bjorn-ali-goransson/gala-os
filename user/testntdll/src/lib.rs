@@ -303,6 +303,11 @@ syscall_stubs! {
     );
     // gala's account lookups (LookupAccountName/Sid in LSA's role).
     GalaAccountNames = 0x7f2f, fn(which: u32, buffer: *mut u8, length: u32, needed: *mut u32);
+    // gala's network logon (NTLMv2 checked, for secur32's NTLM server).
+    GalaLogonNetwork = 0x7fb1, fn(
+        user: *const UnicodeString, domain: *const UnicodeString, request: *const u8,
+        length: u32, key: *mut u8, token: *mut usize
+    );
     NtAllocateLocallyUniqueId = 0x7f22, fn(luid: *mut u64);
     NtSetInformationToken = 0x7f23, fn(token: usize, class: u32, info: *const u8, length: u32);
     NtUnmapViewOfSection = 0x2a, fn(process: isize, base: usize);
@@ -523,6 +528,8 @@ syscall_stubs! {
     GalaRandom = 0x7f4d, fn(buffer: *mut u8, length: usize);
     // The shell's named actions (nt::action; 0x7f4c-0x7f57 are taken).
     GalaDesktopAction = 0x7f58, fn(request: *const u8, len: u32, out: *mut u8, out_len: u32, returned: *mut u32);
+    // gala's updater (kernel nt::update_calls; `gala update`).
+    GalaUpdate = 0x7f5e, fn(op: u64, a: u64, b: u64, c: u64, d: u64);
     // gala's number, UNVERIFIED.
     NtCreateDirectoryObject = 0x7f24, fn(handle: *mut usize, access: u32, attributes: *const ObjectAttributes);
     NtClearEvent = 0x3e, fn(h: usize);

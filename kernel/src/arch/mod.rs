@@ -17,11 +17,16 @@
 #[cfg(any(test, all(guest_x64, host_std), emulates_x64))]
 pub mod code_fetch;
 pub mod dma;
+/// PCI Express's ECAM window, the architectures' `pci_config` over it.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ecam;
 /// UEFI's runtime services (the firmware's variables), on the
 /// architectures booted by UEFI.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod efi;
 pub mod mmio;
+/// MSI-X tables of the PCI functions a driver owns.
+pub mod msix;
 pub mod pci;
 /// User address spaces in software (gala-um, the browser).
 #[cfg(any(test, host_std))]

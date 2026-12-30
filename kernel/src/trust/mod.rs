@@ -8,9 +8,16 @@
 //! digits, the Ed25519 public key) when the kernel is compiled; xtask sets
 //! it to its test key (`target/trust/`). A kernel built without it is an
 //! *unsigned build*: it checks nothing and never raises the floor.
+//!
+//! A release the updater staged (`stage`, GalaUpdate; `update` has its
+//! checks) is held here for the handover to its kernel, and the kernel
+//! handed over to runs it (`RUNNING`, from the record's RELEASE section):
+//! the boot's manifest still describes the boot files, the running one
+//! the release this kernel is part of.
 
 pub mod manifest;
 pub mod pages;
+pub mod update;
 /// SHA-256, gala's own (its own crate: optimized in test builds too).
 pub use gala_sha256 as sha256;
 
@@ -125,6 +132,220 @@ pub fn boot(info: &BootInfo) {
         },
     };
     *STATE.lock() = state;
+    if let State::Verified(boot) = state {
+        take_handed_over_release(info, &boot);
+    }
+}
+
+/// A release that came by a handover (the RELEASE section): its manifest,
+/// where it lies (kept for good), and the release the boot files are.
+#[derive(Clone, Copy)]
+struct Carried {
+    manifest: Manifest<'static>,
+    phys: u64,
+    len: u64,
+}
+
+/// The release this kernel runs when it is not the boot's: handed over
+/// to by an update (its manifest checked again here).
+static RUNNING: IrqMutex<Option<Carried>> = IrqMutex::new(None);
+
+/// A release the updater staged: its manifest and kernel, in pages of
+/// their own that are never freed (a handover hands them on).
+#[derive(Clone, Copy)]
+struct Staged {
+    manifest: Carried,
+    kernel: &'static [u8],
+}
+
+static STAGED: IrqMutex<Option<Staged>> = IrqMutex::new(None);
+
+/// After the boot's manifest is verified: a RELEASE section in the record
+/// names the release the previous kernel handed over to this one for (a
+/// staged update's). Its manifest must verify with this kernel's key, be
+/// newer than the boot's, and list this kernel's own file; else this
+/// kernel runs as the boot's release (an error says why).
+fn take_handed_over_release(info: &BootInfo, boot: &Manifest<'static>) {
+    let (Some(key), Some(record)) = (KEY, info.handover.as_ref()) else { return };
+    let Some(section) = record.record.section(crate::handover::record::tag::RELEASE) else {
+        return;
+    };
+    let Some(range) = crate::handover::record::read_ranges(&section).next() else { return };
+    let pages = crate::arch::handover::OwnedPages::kept(range.base, range.len);
+    let Some(bytes) = pages.leak(range.len) else { return };
+    let m = match manifest::verify(bytes, &key) {
+        Ok(m) => m,
+        Err(e) => {
+            error!(
+                "manifest: the release handed over with is refused: {e}; this kernel runs as \
+                 release {}",
+                boot.release
+            );
+            return;
+        }
+    };
+    let own = info.kernel_file.map(|f| (f.len() as u64, digest_of(f)));
+    let listed = own.and_then(|(size, hash)| m.find(size, &hash));
+    let Some(entry) = listed else {
+        error!(
+            "manifest: release {} was handed over with, but this kernel's file is not in it; \
+             this kernel runs as release {}",
+            m.release, boot.release
+        );
+        return;
+    };
+    info!(
+        "manifest: release {} verified (handed over to by an update; rollback floor {}, {} \
+         files, key {:016x}): this kernel is its {}; the boot files are release {}'s",
+        m.release,
+        m.floor,
+        m.len(),
+        m.key_id,
+        entry.path,
+        boot.release
+    );
+    *RUNNING.lock() = Some(Carried { manifest: m, phys: range.base, len: range.len });
+}
+
+/// The release that runs: the one handed over to by an update, else the
+/// boot's (None: an unsigned build, or no verified manifest).
+pub fn running() -> Option<Manifest<'static>> {
+    RUNNING.lock().map(|c| c.manifest).or_else(verified)
+}
+
+/// What a staged release is, for GalaUpdate's status.
+#[derive(Clone, Copy, Debug)]
+pub struct StagedInfo {
+    pub release: u64,
+    pub floor: u64,
+    pub key_id: u64,
+    pub kernel_len: u64,
+}
+
+/// The staged release, if any.
+pub fn staged() -> Option<StagedInfo> {
+    STAGED.lock().map(|s| StagedInfo {
+        release: s.manifest.manifest.release,
+        floor: s.manifest.manifest.floor,
+        key_id: s.manifest.manifest.key_id,
+        kernel_len: s.kernel.len() as u64,
+    })
+}
+
+/// The staged release's kernel (the next handover's image).
+pub fn staged_kernel() -> Option<&'static [u8]> {
+    STAGED.lock().map(|s| s.kernel)
+}
+
+/// Why `stage` refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageRefusal {
+    /// An unsigned build has no key to check a release with.
+    Unsigned,
+    /// This boot has no verified manifest: nothing says what runs.
+    NoRelease,
+    /// Another release is staged already (it cannot be replaced: the
+    /// handover may be under way).
+    AlreadyStaged(u64),
+    Check(update::StageError),
+    OutOfMemory,
+}
+
+impl core::fmt::Display for StageRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            StageRefusal::Unsigned => f.write_str("this kernel is an unsigned build"),
+            StageRefusal::NoRelease => f.write_str("this boot has no verified manifest"),
+            StageRefusal::AlreadyStaged(r) => write!(f, "release {r} is staged already"),
+            StageRefusal::Check(e) => write!(f, "{e}"),
+            StageRefusal::OutOfMemory => f.write_str("out of memory for it"),
+        }
+    }
+}
+
+/// Copies `bytes` into pages of their own that are kept for good.
+fn keep(bytes: &[u8]) -> Result<(&'static [u8], u64), StageRefusal> {
+    let pages = (bytes.len() as u64).div_ceil(crate::mm::PAGE_SIZE).max(1);
+    let mut owned =
+        crate::arch::handover::OwnedPages::allocate(pages).ok_or(StageRefusal::OutOfMemory)?;
+    let phys = owned.phys();
+    if !owned.write(0, bytes) {
+        owned.free();
+        return Err(StageRefusal::OutOfMemory);
+    }
+    owned.leak(bytes.len() as u64).map(|b| (b, phys)).ok_or(StageRefusal::OutOfMemory)
+}
+
+/// R8 for a release the updater fetched: checks its manifest (`update`'s
+/// checks, against the running release and the rollback floor: the
+/// disk's `disk_floor` and the running manifest's) and that `kernel` is
+/// its kernel, then holds both for the next handover. Logged either way
+/// (`update:` lines) by the caller.
+pub fn stage(
+    manifest_bytes: &[u8],
+    kernel: &[u8],
+    disk_floor: u64,
+) -> Result<StagedInfo, StageRefusal> {
+    let Some(key) = KEY else { return Err(StageRefusal::Unsigned) };
+    let Some(run) = running() else { return Err(StageRefusal::NoRelease) };
+    if let Some(s) = staged() {
+        return Err(StageRefusal::AlreadyStaged(s.release));
+    }
+    let running = update::Running { release: run.release, floor: run.floor.max(disk_floor) };
+    let hash = sha256::digest(kernel);
+    update::check(manifest_bytes, &key, running, kernel.len() as u64, &hash)
+        .map_err(StageRefusal::Check)?;
+    let (m_bytes, m_phys) = keep(manifest_bytes)?;
+    let (k_bytes, _) = keep(kernel)?;
+    // Checked again where it is kept (the caller's copy could have
+    // changed under the first check: it was in user memory).
+    let (m, _) =
+        update::check(m_bytes, &key, running, k_bytes.len() as u64, &sha256::digest(k_bytes))
+            .map_err(StageRefusal::Check)?;
+    let staged = Staged {
+        manifest: Carried { manifest: m, phys: m_phys, len: m_bytes.len() as u64 },
+        kernel: k_bytes,
+    };
+    *HASHED.lock() = Some((k_bytes.as_ptr() as usize, k_bytes.len(), hash));
+    *STAGED.lock() = Some(staged);
+    Ok(StagedInfo {
+        release: m.release,
+        floor: m.floor,
+        key_id: m.key_id,
+        kernel_len: kernel.len() as u64,
+    })
+}
+
+/// The ranges a handover must keep for the next kernel beyond what the
+/// bootloader loaded (carved out of its free memory): the staged release's
+/// manifest and kernel, the running release's manifest.
+pub fn kept_ranges() -> [Option<(u64, u64)>; 3] {
+    let hhdm = crate::mm::hhdm_offset();
+    let staged = *STAGED.lock();
+    let running = *RUNNING.lock();
+    [
+        staged.map(|s| (s.manifest.phys, s.manifest.len)),
+        staged.map(|s| ((s.kernel.as_ptr() as u64).wrapping_sub(hhdm), s.kernel.len() as u64)),
+        running.map(|c| (c.phys, c.len)),
+    ]
+}
+
+/// The RELEASE section's range: the release the next kernel is part of
+/// (the staged one's manifest, else the one this kernel runs by a
+/// handover; None: the boot's, which the next kernel finds itself).
+pub fn release_range() -> Option<(u64, u64)> {
+    let staged = STAGED.lock().map(|s| (s.manifest.phys, s.manifest.len));
+    staged.or_else(|| RUNNING.lock().map(|c| (c.phys, c.len)))
+}
+
+/// What the updater's self-check commits: the disk's floor and highest
+/// release seen for the release that runs (`update::committed_floor`),
+/// None with no verified release.
+pub fn committed_floor() -> Option<crate::fs::volume::Floor> {
+    let run = running()?;
+    let boot = verified()?;
+    let (floor, highest) = update::committed_floor(&run, boot.release);
+    Some(crate::fs::volume::Floor { floor, highest })
 }
 
 /// R8 step 4 for a kernel handover: `file` must be listed, size and
@@ -138,17 +359,22 @@ pub fn trusted(file: &[u8]) -> Result<(), Untrusted> {
         State::Verified(m) => m,
     };
     let hash = digest_of(file);
-    match m.find(file.len() as u64, &hash) {
-        Some(e) => {
-            info!("manifest: the next kernel is {} of release {}", e.path, m.release);
-            Ok(())
-        }
-        None => {
-            let mut start = [0u8; 8];
-            start.copy_from_slice(&hash[..8]);
-            Err(Untrusted::NotListed { release: m.release, size: file.len() as u64, sha256: start })
+    // A staged release's manifest first, then the one this kernel runs
+    // by a handover, then the boot's.
+    let staged = STAGED.lock().map(|s| s.manifest.manifest);
+    let carried = RUNNING.lock().map(|c| c.manifest);
+    let lists = [(staged, " (staged by the updater)"), (carried, ""), (Some(m), "")];
+    for (list, how) in lists {
+        let Some(list) = list else { continue };
+        if let Some(e) = list.find(file.len() as u64, &hash) {
+            info!("manifest: the next kernel is {} of release {}{how}", e.path, list.release);
+            return Ok(());
         }
     }
+    let mut start = [0u8; 8];
+    start.copy_from_slice(&hash[..8]);
+    let release = running().map_or(m.release, |r| r.release);
+    Err(Untrusted::NotListed { release, size: file.len() as u64, sha256: start })
 }
 
 /// The boot's verified manifest (None: an unsigned build, or none, or

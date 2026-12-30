@@ -14,7 +14,10 @@
 //! - `push <feed> <dest>`: what changed since the pull, to `s3://<bucket>`
 //!   (the `aws` CLI) or a directory, in an order no client can be caught
 //!   by: blobs, roots, targets, snapshot, timestamp last;
-//! - `keygen`: a fresh `GALA_FEED_KEYS` value.
+//! - `keygen`: a fresh `GALA_FEED_KEYS` value;
+//! - `release-keygen`: a fresh `GALA_RELEASE_KEY` value (the key release
+//!   trees' manifests are signed with and kernels trust); `release-key
+//!   <feed>`: the release key id the feed's latest release records.
 //!
 //! The keys come from `GALA_FEED_KEYS` (CI's secret: every role's Ed25519
 //! seed, root included, ROADMAP R8), else test keys made on first use in
@@ -70,6 +73,8 @@ pub fn cli(args: &[String]) -> Result {
                  \x20      cargo xtask feed pull <source> <empty dir>\n\
                  \x20      cargo xtask feed push <feed dir> <s3://bucket[/prefix] | dir>\n\
                  \x20      cargo xtask feed keygen > <file>   (or | gh secret set GALA_FEED_KEYS)\n\
+                 \x20      cargo xtask feed release-keygen > <file>   (GALA_RELEASE_KEY)\n\
+                 \x20      cargo xtask feed release-key <feed dir>   (the id the latest release records)\n\
                  (a source is a directory or an http(s) URL)";
     let pos: Vec<&str> = positional(args);
     let flag = |name: &str| -> Result<Option<u64>> {
@@ -91,6 +96,7 @@ pub fn cli(args: &[String]) -> Result {
             flag("--release")?,
             flag("--floor")?,
             now(),
+            Manifest::Checked,
         ),
         ["refresh", feed] => refresh(&keys()?, Path::new(feed), now()),
         ["renew-root", feed] => renew_root(&keys()?, Path::new(feed), now()),
@@ -103,6 +109,29 @@ pub fn cli(args: &[String]) -> Result {
         }
         ["pull", source, dir] => pull(&Source::new(source), Path::new(dir)),
         ["push", feed, dest] => push(Path::new(feed), &Dest::new(dest)),
+        ["release-keygen"] => {
+            let seed = urandom()?;
+            let pair = KeyPair::try_from_seed(Seed::new(seed)).map_err(|e| e.to_string())?;
+            let value = format!("release {}\n", tuf::hex(&seed));
+            trust::parse_release_key(&value)?;
+            eprintln!(
+                "xtask: feed: release key id {:016x}; its seed is on standard output (nowhere \
+                 else): {} (docs/WORKFLOW.md, \"The update feed\")",
+                crate::manifest::key_id(&pair.pk),
+                trust::RELEASE_KEY_VAR
+            );
+            print!("{value}");
+            Ok(())
+        }
+        ["release-key", feed] => {
+            // The release key id the feed's latest release records, or
+            // `none` (an empty feed, or releases from before the key).
+            match latest_release(Path::new(feed))?.and_then(|r| r.key) {
+                Some(id) => println!("{id:016x}"),
+                None => println!("none"),
+            }
+            Ok(())
+        }
         ["keygen"] => {
             let (value, ids) = keygen(&mut urandom)?;
             eprint!("{ids}");
@@ -503,6 +532,18 @@ fn sign_snapshot_and_timestamp(
 
 // ---- the commands ----
 
+/// Whether `publish` checks the tree's signed manifest (`signed_release`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Manifest {
+    /// `feed publish`: a tree's manifest must verify with the release key
+    /// and follow the previous release; its numbers are the release's.
+    Checked,
+    /// A test feed that serves what a feed holder could serve: a manifest
+    /// signed by another key or numbered otherwise (`update_feeds`), or
+    /// no real manifest at all (this module's tests).
+    Unchecked,
+}
+
 fn publish(
     k: &Keys,
     files_dir: &Path,
@@ -510,6 +551,7 @@ fn publish(
     release: Option<u64>,
     floor: Option<u64>,
     now: i64,
+    manifest: Manifest,
 ) -> Result {
     fs::create_dir_all(feed.join("blobs/sha256"))
         .map_err(|e| format!("creating {}: {e}", feed.display()))?;
@@ -527,8 +569,29 @@ fn publish(
         }
     }
     let prev = old.as_ref().and_then(|c| c.targets.as_ref());
-    let number = release.unwrap_or(prev.map_or(1, |t| t.release.number + 1));
-    let floor = floor.unwrap_or(prev.map_or(1, |t| t.release.floor));
+    // A release tree's signed manifest says which release it is: the feed
+    // takes its number, floor and key rather than counting on its own, so
+    // the targets and the manifest the kernels check never disagree.
+    let signed = match manifest {
+        Manifest::Checked => signed_release(files_dir, prev.map(|t| t.release))?,
+        Manifest::Unchecked => None,
+    };
+    if let Some(s) = &signed {
+        for (flag, given, signed) in [("--release", release, s.number), ("--floor", floor, s.floor)]
+        {
+            if let Some(given) = given
+                && given != signed
+            {
+                return Err(format!(
+                    "{flag} {given}, but the tree's manifest says {signed}: rebuild the tree as \
+                     release {given} (cargo xtask release-tree --feed)"
+                ));
+            }
+        }
+    }
+    let number =
+        signed.map(|s| s.number).or(release).unwrap_or(prev.map_or(1, |t| t.release.number + 1));
+    let floor = signed.map(|s| s.floor).or(floor).unwrap_or(prev.map_or(1, |t| t.release.floor));
     if let Some(p) = prev
         && (number <= p.release.number || floor < p.release.floor)
     {
@@ -566,7 +629,7 @@ fn publish(
     }
     let refs: Vec<(&str, Target)> = list.iter().map(|(n, t)| (n.as_str(), t.clone())).collect();
     let targets_v = prev.map_or(0, |t| t.version) + 1;
-    let release = Release { number, floor };
+    let release = Release { number, floor, key: signed.and_then(|s| s.key) };
     let targets = tuf::sign(
         &tuf::targets(targets_v, now + TARGETS_DAYS * DAY, release, &refs),
         &[&k.targets],
@@ -580,6 +643,130 @@ fn publish(
     ));
     sign_snapshot_and_timestamp(feed, k, old.as_ref(), MetaFile::of(targets_v, &targets), now)?;
     status(feed, now)
+}
+
+/// Where a release tree keeps its signed manifest.
+const MANIFEST: &str = "boot/gala.manifest";
+
+/// The release `files_dir`'s signed manifest says it is (None: the tree
+/// has none, as the feed tests' trees). The manifest must verify with the
+/// release key (`trust::release_key`: CI's `GALA_RELEASE_KEY`, else the
+/// test key), and be signed by the same key as the previous release
+/// (`prev`, when its targets recorded one): the kernels of every release
+/// out there trust that key, and a release signed with another is one
+/// they would all refuse.
+fn signed_release(files_dir: &Path, prev: Option<Release>) -> Result<Option<Release>> {
+    let path = files_dir.join(MANIFEST);
+    let Ok(bytes) = fs::read(&path) else { return Ok(None) };
+    let (key, source) = trust::release_key()?;
+    let m = crate::manifest::verify(&bytes, &key.pk).map_err(|e| {
+        format!(
+            "{}: refused with the release key from {source}: {e} (the tree was signed with \
+             another key)",
+            path.display()
+        )
+    })?;
+    if let Some(Some(was)) = prev.map(|p| p.key)
+        && was != m.key_id
+    {
+        return Err(format!(
+            "{}: signed by key {:016x}, but release {} was signed by {was:016x}: every kernel \
+             released so far trusts that key and would refuse this release (a lost release \
+             key, or the wrong one: put the old one back)",
+            path.display(),
+            m.key_id,
+            prev.map_or(0, |p| p.number)
+        ));
+    }
+    report(&format!(
+        "{MANIFEST}: release {} (floor {}) signed by key {:016x} ({source})",
+        m.release, m.floor, m.key_id
+    ));
+    Ok(Some(Release { number: m.release, floor: m.floor, key: Some(m.key_id) }))
+}
+
+/// The release a feed's latest targets describe (None: an empty feed),
+/// for `release-tree --feed` (the next release's number) and
+/// `release-key` (the key id it records).
+pub fn latest_release(feed: &Path) -> Result<Option<Release>> {
+    Ok(current(feed)?.and_then(|c| c.targets.map(|t| t.release)))
+}
+
+/// The feed's latest root (`<N>.root.json`'s bytes; None: an empty
+/// feed): what a release tree ships as the updater's trusted root.
+pub fn latest_root(feed: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(c) = current(feed)? else { return Ok(None) };
+    read(&feed.join(format!("{}.root.json", c.root.version))).map(Some)
+}
+
+/// The update scenarios' feeds (`update_refused_*`, user/update_test),
+/// under `out`, each a directory xtask serve-page serves at
+/// `http://10.0.2.100/<name>/`, all made at `now` with the test feed keys
+/// (but `keys`) and the release key (`trust::release_key`), offering
+/// release 4 (floor 3) to an image of release 3 (floor 3). `kernel` is the
+/// release's kernel. `out/update-root.json` is the root the image ships
+/// (their first root: the same keys for all but `keys`).
+///
+/// - `good`: the sound release.
+/// - `expired`: published three days ago: its timestamp has expired.
+/// - `keys`: signed with other feed keys, which the shipped root does
+///   not list.
+/// - `tampered`: `good` with a byte of its kernel's blob changed.
+/// - `ahead`: releases 2, 3 and 4: targets 3. `behind`: release 4 alone,
+///   then refreshed three times: targets 1 under timestamp and snapshot
+///   4, which a store that has taken `ahead` refuses as a rollback of
+///   targets.
+/// - `otherkey`: release 4 whose manifest is signed with another key.
+/// - `floor`: targets release 4 over a manifest of release 2 (floor 2),
+///   signed with the release key: below the running release's floor.
+pub fn update_feeds(out: &Path, kernel: &Path, now: i64) -> Result {
+    let _ = fs::remove_dir_all(out);
+    let k = keys_from(None)?;
+    let tree = |name: &str, release: u64, floor: u64, key: &KeyPair| -> Result<PathBuf> {
+        let dir = out.join("trees").join(name);
+        fs::create_dir_all(dir.join("boot")).map_err(|e| format!("{}: {e}", dir.display()))?;
+        fs::copy(kernel, dir.join("boot/kernel"))
+            .map_err(|e| format!("copying {}: {e}", kernel.display()))?;
+        trust::release_manifest(&dir, release, floor, key)?;
+        Ok(dir)
+    };
+    let (release_key, _) = trust::release_key()?;
+    let good = tree("good", 4, 3, &release_key)?;
+    let feed = |name: &str| out.join("feeds").join(name);
+    let unchecked = Manifest::Unchecked;
+    publish(&k, &good, &feed("good"), Some(4), Some(3), now, Manifest::Checked)?;
+    publish(&k, &good, &feed("expired"), Some(4), Some(3), now - 3 * DAY, unchecked)?;
+    let other = Keys {
+        root: (1..=ROOT_KEYS)
+            .map(|n| trust::named_key(&format!("feed-other-root-{n}")))
+            .collect::<Result<_>>()?,
+        targets: trust::named_key("feed-other-targets")?,
+        snapshot: trust::named_key("feed-other-snapshot")?,
+        timestamp: trust::named_key("feed-other-timestamp")?,
+        source: "other test keys (update_feeds)",
+    };
+    publish(&other, &good, &feed("keys"), Some(4), Some(3), now, unchecked)?;
+    publish(&k, &good, &feed("tampered"), Some(4), Some(3), now, unchecked)?;
+    let blob = feed("tampered").join(Target::of(&read(&good.join("boot/kernel"))?).blob_path());
+    let mut bytes = read(&blob)?;
+    let at = bytes.len() / 2;
+    bytes[at] ^= 1;
+    write(&blob, &bytes)?;
+    for (n, f) in [(2, 2), (3, 3), (4, 3)] {
+        publish(&k, &good, &feed("ahead"), Some(n), Some(f), now, unchecked)?;
+    }
+    publish(&k, &good, &feed("behind"), Some(4), Some(3), now, unchecked)?;
+    for _ in 0..3 {
+        refresh(&k, &feed("behind"), now)?;
+    }
+    let otherkey = tree("otherkey", 4, 3, &trust::named_key("other-signing")?)?;
+    publish(&k, &otherkey, &feed("otherkey"), Some(4), Some(3), now, unchecked)?;
+    let old = tree("floor", 2, 2, &release_key)?;
+    publish(&k, &old, &feed("floor"), Some(4), Some(3), now, unchecked)?;
+    fs::copy(feed("good").join("1.root.json"), out.join("update-root.json"))
+        .map_err(|e| format!("the shipped root: {e}"))?;
+    report(&format!("update scenario feeds in {}", out.display()));
+    Ok(())
 }
 
 fn refresh(k: &Keys, feed: &Path, now: i64) -> Result {
@@ -1127,6 +1314,105 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_is_numbered_by_its_signed_manifest() {
+        let k = test_keys(1);
+        let d = scratch("signed");
+        let (files, feed) = (d.join("files"), d.join("feed"));
+        fs::write(files.join("boot/kernel"), b"kernel 7").unwrap();
+        let (key, _) = trust::release_key().unwrap();
+        trust::release_manifest(&files, 7, 5, &key).unwrap();
+        publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap();
+        let r = latest_release(&feed).unwrap().unwrap();
+        assert_eq!((r.number, r.floor), (7, 5));
+        assert_eq!(r.key, Some(crate::manifest::key_id(&key.pk)));
+        // Flags that disagree with the manifest are refused.
+        fs::write(files.join("boot/kernel"), b"kernel 8").unwrap();
+        trust::release_manifest(&files, 8, 5, &key).unwrap();
+        let e = publish(&k, &files, &feed, Some(9), None, NOW, Manifest::Checked).unwrap_err();
+        assert!(e.contains("--release 9, but the tree's manifest says 8"), "{e}");
+        // A manifest signed with another key: refused, whatever it says.
+        let other = trust::named_key("feed-test-other-signing").unwrap();
+        trust::release_manifest(&files, 8, 5, &other).unwrap();
+        let e = publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap_err();
+        assert!(e.contains("refused with the release key"), "{e}");
+        // A release that does not follow is refused.
+        trust::release_manifest(&files, 7, 5, &key).unwrap();
+        let e = publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap_err();
+        assert!(e.contains("does not follow release 7"), "{e}");
+        trust::release_manifest(&files, 8, 5, &key).unwrap();
+        publish(&k, &files, &feed, None, None, NOW, Manifest::Checked).unwrap();
+        assert_eq!(latest_release(&feed).unwrap().unwrap().number, 8);
+    }
+
+    #[test]
+    fn a_release_signed_by_another_key_than_its_predecessor_is_refused() {
+        let prev = Release { number: 3, floor: 3, key: Some(0x1234) };
+        let d = scratch("key-change");
+        let files = d.join("files");
+        fs::write(files.join("boot/kernel"), b"kernel").unwrap();
+        let (key, _) = trust::release_key().unwrap();
+        trust::release_manifest(&files, 4, 3, &key).unwrap();
+        let e = signed_release(&files, Some(prev)).unwrap_err();
+        assert!(e.contains("but release 3 was signed by 0000000000001234"), "{e}");
+        // A feed from before the release key records none: taken.
+        let r = signed_release(&files, Some(Release { key: None, ..prev })).unwrap().unwrap();
+        assert_eq!(r.number, 4);
+    }
+
+    #[test]
+    fn the_update_scenarios_feeds_are_refused_as_they_say() {
+        let d = scratch("update-feeds");
+        let kernel = d.join("kernel");
+        fs::write(&kernel, b"a kernel for the update scenarios").unwrap();
+        let now = NOW;
+        update_feeds(&d.join("out"), &kernel, now).unwrap();
+        let root = read(&d.join("out/update-root.json")).unwrap();
+        let mut store = MemStore::default();
+        let take = |store: &mut MemStore, name: &str| {
+            let sources = [Source::Dir(d.join("out/feeds").join(name))];
+            let mut remote = Layered { sources: &sources, errors: Vec::new() };
+            tuf::update::update(&mut remote, store, &root, now, &mut |_| {})
+                .map(|o| (o.release, o.versions))
+                .map_err(|e| e.to_string())
+        };
+        let (good, versions) = take(&mut MemStore::default(), "good").unwrap();
+        assert_eq!((good.number, good.floor, versions), (4, 3, [1, 1, 1, 1]));
+        assert!(good.key.is_some());
+        let e = take(&mut MemStore::default(), "expired").unwrap_err();
+        assert!(e.contains("timestamp: expired at"), "{e}");
+        let e = take(&mut MemStore::default(), "keys").unwrap_err();
+        assert!(e.contains("timestamp: 0 valid signatures of the 1"), "{e}");
+        let e = take(&mut MemStore::default(), "tampered").unwrap_err();
+        assert!(e.contains(": refused: boot/kernel: SHA-256 "), "{e}");
+        assert_eq!(take(&mut store, "ahead").unwrap().1, [1, 3, 3, 3]);
+        let e = take(&mut store, "behind").unwrap_err();
+        assert!(e.contains("targets: version 1 below the trusted 3: a rollback"), "{e}");
+        // The kernel's refusals: sound feeds.
+        for name in ["otherkey", "floor"] {
+            assert_eq!(take(&mut MemStore::default(), name).unwrap().0.number, 4);
+        }
+        let m = |name: &str| read(&d.join("out/trees").join(name).join("boot/gala.manifest"));
+        let (key, _) = trust::release_key().unwrap();
+        assert!(crate::manifest::verify(&m("otherkey").unwrap(), &key.pk).is_err());
+        let floor = m("floor").unwrap();
+        let floor = crate::manifest::verify(&floor, &key.pk).unwrap();
+        assert_eq!((floor.release, floor.floor), (2, 2));
+    }
+
+    #[test]
+    fn release_key_values() {
+        let seed = "11".repeat(32);
+        assert!(trust::parse_release_key(&format!("release {seed}\n")).is_ok());
+        assert!(trust::parse_release_key(&format!("# the key\n{seed}\n")).is_ok());
+        let e = trust::parse_release_key("  \n").unwrap_err();
+        assert!(e.contains("set but empty"), "{e}");
+        let e = trust::parse_release_key("release 1234").unwrap_err();
+        assert!(e.contains("not 64 hex digits") && !e.contains("1234"), "{e}");
+        let e = trust::parse_release_key(&format!("{seed} {seed}")).unwrap_err();
+        assert!(!e.contains(&seed), "{e}");
+    }
+
+    #[test]
     fn publish_refresh_check() {
         let k = test_keys(1);
         let d = scratch("publish");
@@ -1134,7 +1420,7 @@ mod tests {
         let at = |s: &Path| vec![Source::Dir(s.to_path_buf())];
         fs::write(files.join("boot/kernel"), b"kernel 1").unwrap();
         fs::write(files.join("boot/gala.manifest"), b"manifest 1").unwrap();
-        publish(&k, &files, &feed, None, None, NOW).unwrap();
+        publish(&k, &files, &feed, None, None, NOW, Manifest::Unchecked).unwrap();
         let r = check(&at(&feed), None, NOW).unwrap();
         assert!(
             r.contains("root 1, timestamp 1, snapshot 1, targets 1: release 1 (floor 1), 2 files"),
@@ -1152,12 +1438,12 @@ mod tests {
 
         // Release 2 shares the unchanged blob.
         fs::write(files.join("boot/kernel"), b"kernel 2").unwrap();
-        publish(&k, &files, &feed, None, Some(2), later).unwrap();
+        publish(&k, &files, &feed, None, Some(2), later, Manifest::Unchecked).unwrap();
         let r = check(&at(&feed), None, later).unwrap();
         assert!(r.contains("targets 2: release 2 (floor 2)"), "{r}");
         assert_eq!(fs::read_dir(feed.join("blobs/sha256")).unwrap().count(), 3);
         // Releases only move forward.
-        let e = publish(&k, &files, &feed, Some(2), None, later).unwrap_err();
+        let e = publish(&k, &files, &feed, Some(2), None, later, Manifest::Unchecked).unwrap_err();
         assert!(e.contains("does not follow release 2"), "{e}");
 
         // Targets near their expiry are signed again by refresh (a quiet
@@ -1252,12 +1538,12 @@ mod tests {
         let d = scratch("other-keys");
         let (files, feed) = (d.join("files"), d.join("feed"));
         fs::write(files.join("boot/kernel"), b"kernel 1").unwrap();
-        publish(&test_keys(1), &files, &feed, None, None, NOW).unwrap();
+        publish(&test_keys(1), &files, &feed, None, None, NOW, Manifest::Unchecked).unwrap();
         let other = test_keys(2);
         for e in [
             refresh(&other, &feed, NOW).unwrap_err(),
             renew_root(&other, &feed, NOW).unwrap_err(),
-            publish(&other, &files, &feed, None, None, NOW).unwrap_err(),
+            publish(&other, &files, &feed, None, None, NOW, Manifest::Unchecked).unwrap_err(),
         ] {
             assert!(e.contains("lists other root keys") && e.contains("nothing signed"), "{e}");
         }
@@ -1278,7 +1564,7 @@ mod tests {
         let (files, feed) = (d.join("files"), d.join("feed"));
         let at = vec![Source::Dir(feed.clone())];
         fs::write(files.join("boot/kernel"), b"kernel 1").unwrap();
-        publish(&k, &files, &feed, None, None, NOW).unwrap();
+        publish(&k, &files, &feed, None, None, NOW, Manifest::Unchecked).unwrap();
         let root1 = feed.join("1.root.json");
         renew_root(&k, &feed, NOW + 30 * DAY).unwrap();
         refresh(&k, &feed, NOW + 30 * DAY).unwrap();
@@ -1292,7 +1578,7 @@ mod tests {
         assert!(r.contains("root 2, timestamp 3"), "{r}");
         // Publish keeps going on root 2.
         fs::write(files.join("boot/kernel"), b"kernel 2").unwrap();
-        publish(&k, &files, &feed, None, None, late).unwrap();
+        publish(&k, &files, &feed, None, None, late, Manifest::Unchecked).unwrap();
         let r = check(&at, Some(&root1), late).unwrap();
         assert!(r.contains("root 2, timestamp 4, snapshot 4") && r.contains("release 2"), "{r}");
         // Past root 2's expiry (90 days after its renewal) a client stops.
@@ -1354,7 +1640,7 @@ mod tests {
         fs::write(files.join("boot/kernel"), b"kernel 1").unwrap();
         fs::write(files.join("boot/ntdll.dll"), b"ntdll 1").unwrap();
         // publish: an empty bucket gets root 1 and release 1.
-        let r = step(NOW, &|w| publish(&k, &files, w, None, None, NOW));
+        let r = step(NOW, &|w| publish(&k, &files, w, None, None, NOW, Manifest::Unchecked));
         assert!(r.contains("root 1, timestamp 1, snapshot 1, targets 1: release 1"), "{r}");
         // refresh, a day later.
         let t = NOW + 2 * DAY;
@@ -1368,7 +1654,7 @@ mod tests {
         // new blob.
         let t = NOW + 95 * DAY;
         fs::write(files.join("boot/kernel"), b"kernel 2").unwrap();
-        let r = step(t, &|w| publish(&k, &files, w, None, None, t));
+        let r = step(t, &|w| publish(&k, &files, w, None, None, t, Manifest::Unchecked));
         assert!(r.contains("root 2, timestamp 4, snapshot 4, targets 3: release 2"), "{r}");
         assert_eq!(fs::read_dir(bucket.join("blobs/sha256")).unwrap().count(), 3);
         // Every version is kept in the bucket; only timestamp.json is one.
@@ -1381,7 +1667,7 @@ mod tests {
         let elsewhere = d.join("elsewhere");
         let stray = d.join("stray");
         pull(&Source::Dir(elsewhere), &stray).unwrap();
-        publish(&k, &files, &stray, None, None, t).unwrap();
+        publish(&k, &files, &stray, None, None, t, Manifest::Unchecked).unwrap();
         let e = push(&stray, &Dest::Dir(bucket.clone())).unwrap_err();
         assert!(e.contains("1.root.json: there already"), "{e}");
         // Pull refuses a directory with something in it.
@@ -1401,7 +1687,7 @@ mod tests {
         let d = scratch("http");
         let (files, feed) = (d.join("files"), d.join("feed"));
         fs::write(files.join("boot/kernel"), b"kernel 1").unwrap();
-        publish(&k, &files, &feed, None, None, NOW).unwrap();
+        publish(&k, &files, &feed, None, None, NOW, Manifest::Unchecked).unwrap();
         let url = serve(feed.clone());
         let src = Source::new(&url);
         let work = d.join("work");

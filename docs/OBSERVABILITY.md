@@ -45,6 +45,7 @@ rather than free text.
 | Watchpoints the kernel arms | `kernel/src/nt/watch.rs` | `watch:` lines |
 | Handled exceptions (what a program's own handlers took) | `user/testntdll/src/handled.rs`, `kernel/src/nt/crashreport.rs` | `handled exception:` lines; `handled` ledger rows |
 | Suspensions (who stopped a thread) | `kernel/src/nt/thread.rs` | `suspend:` lines; `thread:   suspended by ...` and `parked at rip ...` in every thread dump; `thread suspend`, `thread resume` and `thread suspend refused` events (`events=thread`) |
+| Real Windows: where a test program crashed or hung (CI's windows job) | `user/windows/fault.py`, `user/bin/run-all.ps1`, `user/windows/ci_summary.py` | a crash: the report's `fault` field and `faults.md` (code, module+offset, address, every thread's stack at the fault, re-run under the debugger with `_NO_DEBUG_HEAP=1`); a program killed at the 60 s timeout: the `stacks` field, `stacks/<program>.txt` (every thread's stack just before the kill, `fault.py --stacks <pid>`) and the summary's "Where the programs that timed out were"; both after the program's own output in `windows-output.txt` (WORKFLOW "Before committing", the `windows` job) |
 | Stack captures (who called) | `kernel/src/nt/stack_at.rs` | `stack_at=<service>[:<n>]`, `stack_from=<module>`, `stack_match=<text>`, `stack_words=<n>`; `stack:` lines |
 | Call tracing (into gala's DLLs) | `kernel/src/nt/tracecall.rs`, `user/trace_common.rs` | `trace_from=<dll>!<Interface>::<Method>[:<n>]` with `events=call`; `call` events, `trace:` lines |
 | Import tracing (into any DLL) | `kernel/src/nt/traceimports.rs`, `arm_imports` in `user/testntdll/src/lib.rs` | `imports=<program>[!<dll>][:<n>]` (with `imports_repeat=<n>` for every call through a slot, not only the first, `imports_answers=<n>` for what each call answered, `imports_strings=<n>` for what reads as text at a call and at a trapped return, `imports_bytes=<n>` for the bytes at the places that read as none, `imports_except=<text>[,<text>...]` for the imports to leave unarmed, `imports_in=<image>` for the one image whose slots are armed) with `events=call`; `import` and `ret` events, each with `from`, the image whose import slot the call went through; `imports:` lines |
@@ -109,6 +110,49 @@ Lines that tools and agents rely on:
   (<k> KiB), <r> refused`. The `persist: free memory stays low` warning
   counts the volume's pages in memory apart (`the boot volume's`): they
   may leave as written ones do.
+- `gpu:` (the kernel's amdgpu interface, ARCHITECTURE "The kernel
+  interface (A4)"): `gpu: renderD128 sim (<what>), pci <slot>
+  <vendor>:<device>` once at boot when the command line makes a device
+  (`amdgpu=sim`); `gpu: open NODE by pid P (name)` and `gpu: close
+  pid P (name) NODE: N ioctls, R refused, S submissions; B buffers K
+  KiB, M mappings left` per open, NODE `renderD128` for a Linux open
+  and `\Device\Gpu0` for a Windows one (what an open left behind is in
+  its close line); `gpu: open refused: pid P (name) NODE: <why>`, a
+  warning, for every open the device descriptor refuses (the token's
+  integrity below Medium, the DACL, or the check's status: SECURITY
+  "GPU objects"); `gpu: cs pid P ctx C ip I ring R seq S: N IBs B
+  bytes on K ring(s) (ip I ring R: n, ...), O BOs, W waits, G signals
+  (sim: signalled, not executed)` per submission, the first eight of
+  an open (ip and ring the leader's; a gang names each ring and its IB
+  count); `gpu: pid P GEM_VA: point N not above its timeline's last,
+  not added (errno E)` when a mapping's out point would not rise (the
+  mapping is made); `gpu: pid P SYNCOBJ_EVENTFD refused: N
+  registrations waiting (M of its own; ...)` at the device's or a
+  process's limit, and `gpu: pid P SYNCOBJ_EVENTFD at point N dropped
+  unsignalled: its sync object has no handle or fd left` (the first
+  eight) for one that can no longer fire; `gpu: pid P NAME (0xNR) -> errno E` for each refused
+  ioctl (NR the DRM number, so an unnamed `?` one is still known; a
+  Windows caller got that errno's NTSTATUS, ARCHITECTURE "The NT
+  side"), the first eight of an open (`gpu: pid P: further refusals are
+  counted only` after, the close line has the count); a refused
+  GEM_CREATE also logs what was asked (`gpu: pid P GEM_CREATE refused
+  (errno E): size S alignment A domains D flags F`, every one: a size
+  of 0 or a flag gala does not take is in it). An ioctl or INFO
+  query gala does not implement is also a ledger row (`drm ioctl`,
+  `amdgpu INFO`, `drm GET_CAP`, ...: "linux option missing";
+  for Windows callers `GalaGpu ioctl` with the number,
+  `NtDeviceIoControlFile` `gpu` with a code that is no GalaGpu one). `gala gpu` (GalaTasks op 5,
+  `gpu::report`) prints the device (backend, PCI identity), the bytes
+  in each heap, the submissions (and, once there are any, `gangs N;
+  eventfd registrations: W waiting, F fired, D dropped`), and each
+  open with its process, node,
+  buffers, mappings, contexts, sync objects, submissions and refusals;
+  `no gpu` without one (scenarios `gala_gpu`, `gpu_test`). The state
+  dump has a `statedump: gpu: pid P handle H: ...` line for every
+  Windows handle to a GPU object: an open (its `gala gpu` line), a
+  buffer as a section (its handle in the open and size), a sync object
+  (its timeline points) or a sync file (signalled or not) (scenario
+  `gpu_statedump`); Linux descriptors are the `lx: pid P fd N:` lines.
 - `stats:` (heap in use and its peak, free and total frames and the
   fewest free since boot; then `stats: frames in use by heap N, page
   tables N, kernel stacks N, user pages N, section pages N, ...`, every
@@ -252,11 +296,51 @@ Lines that tools and agents rely on:
   windows shown by none)` (a console switch; a warning `the console
   could not move ...; it stays` when it fails), `desktop: pid P's input
   for session S refused: 0x... (...)` (GalaSession input to a desktop no
-  Test frame shows; the first 8), `desktop: session S's start menu
+  Test or Remote frame shows; the first 8), `presenter: remote frame
+  for session S: WxH (... bytes, read through GalaSession)` (the RDP
+  server's), `desktop: session S's start menu
   asked for ...: not started` (ARCHITECTURE "Presenters (B3a)"). The
   state dump's sessions line says which session the console shows, and
   each session's line what shows its desktop (a bare one `presenter none;
   never shown: <why>`).
+- The RDP server (rdpsrv.exe, ARCHITECTURE "The RDP server"; its
+  standard output and `C:\ProgramData\gala\rdp\rdpsrv.log`): `rdpsrv:
+  certificate made|kept: ...`, `rdpsrv: listening on port P (network
+  level authentication required; sessions start <program>)` or why it
+  does not (`fDenyTSConnections is 1`, a bind failure with its WSA
+  error); per connection `rdp: connection N from <peer>: X.224
+  request, cookie <user>, protocols SSL|HYBRID|HYBRID_EX`, `selected
+  HYBRID_EX`, `TLS 1.3 up (+ms)`, the package the client's first
+  negoToken chose and what it offered (`CredSSP with NTLM (its own
+  tokens): NTLM NEGOTIATE`, `CredSSP with Negotiate (SPNEGO):
+  NegTokenInit: mechTypes MS-KRB5, KRB5, NEGOEX, NTLM; mechToken N
+  bytes`), `NLA ok: <identity> (CredSSP version V, NTLM | Negotiate
+  (SPNEGO), NTLM chosen)`, the client's name, build, size, depth, keyboard layout and
+  static channels, `capabilities: ...`, `session S made for <user>:
+  <program> started` or `reconnected to <user>'s session S`, `session S
+  shown by a remote presenter at WxH (+ms)`, `first frame sent: (x, y)
+  WxH, B bytes of bitmap updates (+ms)` and `the first frame was on the
+  wire T ms after it was queued`, `first input to session S: <what>`,
+  once each the input the desktop does not take (`the Middle button is
+  not taken yet (ignored)`, Unicode keys, the horizontal wheel), `the
+  client suspends|wants updates`, `the client disconnected (reason R)`,
+  `session S disconnected (kept: its programs run on)`, and last
+  `connection N closed: <why> (seconds; frames, bytes of updates, input
+  events)`. Refusals say why and what the client was told:
+  `refused: the client offers SSL without network level authentication;
+  answered HYBRID_REQUIRED_BY_SERVER`, `refused: no negotiation request
+  (Standard RDP Security only); dropped`, `refused: NLA: <why> (0x<status>);
+  nothing was shown` (a wrong password: `[Negotiate (SPNEGO): ]NTLM
+  refused the logon (user or password)`; a mechListMIC that does not
+  match or a token not taken, with what the token carried, such as
+  `NegTokenResp: responseToken NTLM AUTHENTICATE, no mechListMIC`; a
+  blank password, a delegated user other than NTLM's, a public key proof
+  that does not match), `refused: this machine shows no desktops`.
+  secur32's Negotiate records in the ledger what it does not have: a
+  client's first choice it passed over for NTLM
+  (`secur32.dll!Negotiate(MS-KRB5)`, `(NEGOEX)`), a mechanism list
+  without NTLM.
+  Keys are counted, never logged; passwords never.
 - Kiosk mode (`kernel/src/nt/kiosk.rs`, ARCHITECTURE "Kiosk mode"):
   `kiosk: kiosk mode at boot: <program> <args> (watchdog N s)`, `kiosk:
   entered by pid P (gala.exe, user U): ...; kept for every boot`,
@@ -393,6 +477,117 @@ Lines that tools and agents rely on:
   halt not cleared (...)`, `Bulk-Only reset not taken (...)`. A hub on
   a root port: `usb: port N: a hub (V:P); gala drives no hubs, so the
   devices behind it are not seen`.
+- PCI (ARCHITECTURE "Devices", "Device interrupts: MSI-X"): the
+  mechanism, `pci: configuration space through the MCFG's ECAM at
+  0xb0000000 (segment 0, buses 0-255; extended configuration space
+  reachable)` or `pci: configuration space through I/O ports
+  0xcf8/0xcfc (no MCFG: no extended configuration space)` (x86-64; a
+  window that could not be mapped, or that answers the host bridge's
+  ids otherwise than the ports, `pci: the MCFG's ECAM at ... answers
+  00:00.0's ids as ..., the ports as ...: not used`, is a warning that
+  says the ports serve); then a line per function, `pci: 01:00.0 1af4:1044 class
+  00.ff: BAR1 mem32 0xfe800000, BAR4 mem64 pref 0xf800000000; caps
+  MSI-X@0xdc ... PCIe@0x40; extended AER@0x100` (BARs as the firmware
+  set them, unsized; an unnamed extended capability by its id), `pci:
+  <addr> MSI-X: N vectors, table in BAR1 at 0x0, pending bits in BAR1
+  at 0x800`, `pci: <addr> resizable BAR0 256 MiB now, sizes 256 MiB-32
+  GiB`, and `pci: N functions, M with extended capabilities` (`...
+  (extended configuration space not reachable)` through the ports).
+  On x86-64 the IOMMUs (ARCHITECTURE "DMA remapping (AMD-Vi)"):
+  `iommu: AMD-Vi at 0xfed80000 (IVRS block type 0x11, flags ...): PCI
+  function 00:02.0 of segment 0, ..., <n> device entries (read)` per
+  block (`(another block of the unit's is read)` for the lower types of
+  the same unit), a line per device entry of the blocks read, `iommu:
+  0xfed80000 serves 00:1f.2 (select; DTE setting 0x00)`, `... serves
+  01:00.0-01:1f.7 (range; ...)`, `... serves 02:00.0-02:1f.7 (alias
+  range): their requests carry 02:00.0's id (behind a bridge)`, `...
+  serves 00:14.0 (special: I/O APIC 0; ...)`, a line per IVMD block
+  (`iommu: IVMD (type 0x21, flags 0x7: mapped one to one, read and
+  write) for 01:00.0: 0x..., 0x... bytes`), and `iommu: IVRS: ...`
+  (warnings for blocks, device entries or IVMD blocks not kept or that
+  make no sense), or `iommu: no IVRS: no AMD-Vi IOMMU the firmware
+  tells of`; per unit brought up `iommu: 0xfed80000: enabled: EFR
+  0x29d3: PreF PPR GT IA GA HE; host page tables up to 6 levels; device
+  table at ... (65536 entries, all passthrough), command buffer at ...,
+  event log at ... (256 entries each); COMPLETION_WAIT answered in N us;
+  command buffer running, event log running`, its interrupt (`msi:
+  00:02.0 1022:1419: MSI (capability at 0x60, control 0x0080) -> vector
+  0x50 ...` and `iommu: 0xfed80000: event log on its interrupt: MSI
+  vector 0x50 on APIC id 0 (PCI function 00:02.0, MSI capability at
+  0x60)`, or a warning `iommu: 0x...: event log polled every 100 ms: its
+  interrupt has no MSI capability` and the like), then `iommu:
+  translation on (N unit(s)): every device in passthrough (domain 1)
+  until its driver gives it a domain` (`; none will: <why>` with
+  `iommu=pt` or more IVMD blocks than gala keeps) and `iommu: interrupt
+  remapping on: each translated device's MSIs through its domain's
+  table (64 entries; ...), every other device's unmapped (IV clear);
+  unmapped too: I/O APIC 0 at 00:14.0` (or `iommu: interrupt remapping
+  off (<why>): ...`, why being `iommu=nointremap` or `the IVRS names no
+  I/O APIC (special entry)`), `iommu: not enabled
+  (iommu=off)...`, or a warning `iommu: not enabled: <why>; devices' DMA
+  is not remapped`. Each device a driver attaches: `iommu: 00:03.0
+  1af4:1041 (virtio-net): domain 3: translated (4-level tables at ...),
+  served by 0xfed80000 (IVRS select entry): its DMA reaches only what
+  its driver maps; its interrupts remapped through the table at ... (64
+  entries, none in use yet): it raises only the vectors routed for it`
+  (`; its interrupts not remapped (<why>)` when remapping is off;
+  `, its requests carrying 02:00.0's id` behind a
+  bridge; `; N IVMD range(s) mapped one to one (P pages)`), `...: domain
+  2, shared with 02:03.0: served by ...: its DMA reaches what their
+  drivers map too` for a second device behind the same bridge, or `...:
+  passthrough (domain 1): <why>` (`iommu=pt`, no IVRS entry names it,
+  ...); when it lets go `iommu: 00:03.0 (virtio-net): back to
+  passthrough, domain 3 freed (0 page(s) still mapped), its interrupt
+  table with it` (`(N entry(ies) still routed)` when its driver reset
+  the device before letting its MSI-X go), `iommu:
+  02:03.0: left domain 2, which 02:05.0 keep`, or, its driver's memory
+  still mapped, `iommu: 00:1f.2 (ahci): let go with 17 page(s) still
+  mapped: in domain 4 until they are unmapped` and then `...: its last
+  page unmapped: back to passthrough, domain 4 freed`. A fault, from the
+  event log (read when the unit interrupts, or every 100 ms where it
+  cannot): `iommu: fault: IO_PAGE_FAULT from 01:00.0 in domain 2
+  (pcitest) at 0x4ef000: flags 0x20 (write, page not present) (entry
+  <the two raw quadwords>; N more the same after it)` (other events by
+  their name and raw entry; `iommu: the event log overflowed: events
+  were lost; restarted`), and an `iommu_fault` event (category
+  `fault`: device, domain, address, flags, `interrupt`). An interrupt a
+  device's table refused (an index past its table, an entry not routed,
+  an NMI or other message with no pass bit): `iommu: fault:
+  IO_PAGE_FAULT from 01:00.0 in domain 2 (pcitest): an interrupt its
+  interrupt remapping table refused (address 0xfee00000): flags 0x8
+  (read, page not present, interrupt) (entry ...)` and the event with
+  `"interrupt":true` (an IO_PAGE_FAULT is taken as one only with the
+  interrupt flag and an address in the interrupt range: QEMU's DMA
+  faults set that flag's bit too; QEMU logs no such entry and says `failed to remap
+  interrupt from devid 0x100` on its standard error instead: WORKFLOW).
+  Each interrupt remapped: `iommu: 01:00.0 (pcitest): interrupt
+  remapped: IRTE 0 of domain 2's table (at ...) -> vector 0x51 on APIC
+  id 0; the device sends address 0xfee00000 data 0x0`, and `iommu:
+  01:00.0: IRTE 0 of domain 2 given back (vector 0x51)` when its `Msix`
+  or `Msi` goes; a table full is a warning (`... vector 0x51 not routed:
+  all 64 entries of domain 2's interrupt table in use`). A unit that stops answering:
+  `iommu: 0x...: stopped answering commands: Stalled { head, tail,
+  status }`, and `dma: N page(s) at 0x... kept: the IOMMU did not
+  confirm they were unmapped` for memory that is then never freed. MSI
+  (the plain capability, one message: an IOMMU's own): `msi: <addr>
+  <ids>: MSI (capability at C, control W) -> vector V on APIC id A
+  (address ..., data ...)`, and `msi: <addr>: MSI disabled, vector V
+  given back`. MSI-X, for a
+  driver that takes it: `msix: <addr> <ids>: MSI-X enabled, N vectors
+  (table in BAR1 at 0x0), all masked`, each entry routed `msix:
+  <addr>: entry 0 -> vector 0x50 on APIC id 0 (address 0xfee00000,
+  data 0x50)` (`data 0x0: remapped, the data an IRTE's index)` for a
+  device whose interrupts are remapped), `msix: <addr>: entry 0
+  rewritten: address ..., data ... (a message not routed)` for a fault
+  test's, and `msix: <addr>: MSI-X disabled, its vectors given
+  back` when it lets go; a failure is the driver's line with
+  `MsixError` (`NoCapability`, `OutsideBar { .. }`, `Vector(..)`,
+  `Remap(..)`).
+  `pcitest=`'s checks end in `pcitest: <check>: ok` or `pcitest:
+  <check>: FAILED: <why>` after their own lines (each BAR sized, `...
+  32 GiB, above 4 GiB`; the mapping, `pcitest: BAR2 mapped
+  write-combining at ...: 32 1 GiB, 0 2 MiB, 0 4 KiB pages`; the
+  interrupts counted, `... 0 stray`).
 - The hardware report (ARCHITECTURE "The hardware report"): `hwreport:
   looking for the USB stick with the report's volume <id>`; per stick
   `hwreport: the report's volume is on the stick on port N ..., partition
@@ -574,7 +769,9 @@ Lines that tools and agents rely on:
   <text>` as they change, `desktop: wifi flyout open: N networks (a scan
   asked for)`, `desktop: wifi flyout closed`, `desktop: wifi flyout:
   <op> <SSID>` and `desktop: wifi flyout runs <gala> <args> (pid N)`,
-  `desktop: wifi: the flyout's password went to pid N` (or `pid N asked
+  `desktop: wifi flyout: the password box has the focus again (the
+  attempt failed)` (typing goes into it from then on), `desktop: wifi:
+  the flyout's password went to pid N` (or `pid N asked
   for a password the flyout holds not for it`, `pid N ended without
   taking the flyout's password: wiped`), `the wifi agent (pid N) ended:
   the network icon goes`; `window` events `wifi icon`, `wifi status`,
@@ -768,13 +965,13 @@ fails the scenario that lost them and names how many.
 | `image` | the exe and every image view (pid, NT path, base, size) |
 | `thread` | create (start address: the Win32 start routine, TEB, `teb32`: a WOW64 thread's 32-bit TEB, else 0), name (`thread name`: SetThreadDescription's, as NtSetInformationThread ThreadNameInformation sets it), exit (status) |
 | `process` | start (command line, `"session"`, `"personality":"nt"`, `"machine"`: `"x86"` for a 32-bit process running through WOW64, `"x64"` otherwise, `"ppid"` and `"ptid"`: the parent process and the thread that created it, 0 for processes the kernel starts; `"elevated"`: its primary token is elevated (TokenElevation; the log line ends in `, elevated token`); scenario `events_process`), exit (with the process's pool and handle peaks: `paged_peak`, `nonpaged_peak` in bytes, `handles_peak`); `session` (a session made after boot: id, its BaseNamedObjects); `quota exceeded` (pid, `kind`: `paged pool`, `nonpaged pool` or `handle limit`, `usage`, `want`, `limit`, `count`: the process's refusals so far; every refusal, unlike the log line); `process terminate` (TerminateProcess of another process: `by`, pid, status; with the log line `process: pid B (x.exe) terminates pid P (y.exe) with status S`, so who ended a process is in the log); `signal denied` (a Linux kill, tgkill, tkill or pidfd_send_signal refused by kill(2)'s permission rule: `by`, `pid`, `signal`, `service`; with the warning `security: pid B (x) may not signal linux process P (kill, signal S): another user's (EPERM; N refusals so far)`); `access denied` (an open of a process, thread or token refused by its descriptor, or by an identification-level token: `by`, `type` process, thread or token, `id`, `desired`, `status`; the first 64 refusals of a boot and every hundredth after are also warnings, `security: pid B (x.exe) denied process access 0x... to process P (y.exe): 0xc0000022 (N refusals so far)`, so a task manager polling what it may not open does not fill the log; ARCHITECTURE "Access checks"); the task manager's (`nt::tasks`, ARCHITECTURE "The task manager"): `tasks query` (each GalaTasks list: `by`, `nt`, `linux` and `hung` counts; the first query of each caller also a `tasks: pid P (x.exe) lists the processes: ...` line, every 10th a `tasks: pid P (x.exe) listed the processes C times: the last G every X ms on average (longest L ms); its threads ran Y ms per listing meanwhile (CPU time), a listing itself took Z ms` line (a refresh that overruns its timer against a slow query; scenario `wasm_taskmgr`), and each process's first "Not responding" a `tasks: pid P (x.exe) is not responding: ...` line), `tasks threads` (each GalaTasks op 4 list of the threads with their scheduling statistics, which the Statistics view and `gala stats` read: `by`, `threads`, `waiting` (blocked right now), `late` (threads made while the list was being read, left out of it and logged: `tasks: pid P (x.exe) lists the threads: left out N made while listing`); the first query of each caller also a `tasks: pid P (x.exe) lists the threads: N threads, K waiting, 47 buckets` line, and with it the ledger rows for the statistics the kernel does not count yet (`tasks`/`system call latency percentiles`, `page faults per second`, `growing working set, commit and handles (leak suspects)`, `kernel lock contention and wait`, `the objects a wait names`); scenario `taskstats`), `tasks end` (End task of a Linux process or distribution: `by`, `what`, pid, `detail` (the signal, or the distribution and how many processes ended), status; always a `tasks: pid P (x.exe) ends ...` line), and `lx signal` for the signal itself; scenario `taskmgr`), `restart` (a process restarts the machine through GalaDesktopAction's ACTION_RESTART: its `pid`; an unattended install's `reboot = yes`, ARCHITECTURE "Installing gala onto a disk"; always a `power: pid P restarts the machine (C: written back)` line after C: is written back, and a `power:` warning for a caller that is not elevated or a platform that cannot restart; scenario `install_unattended`) |
-| `fault` | every user-mode CPU exception, before it is resolved or delivered (`fault`: pid, vector, rip, cr2, error), and the ones handed to the program's own dispatcher once the frame is on its stack (`exception`: pid, tid, `status`, `name` as the crash report names it, `ip`, `address` for an access violation). The second is the only record of an exception a program catches itself, which is what a program that gives up over one of its own leaves behind (scenario `seh_test`). Every demand-paged page fault is one of these, so from boot the category spends a run's budget before the program in question starts: arm it at the second the question is about (`events=fault events_match=WINWORD events_from=46`, which showed that Word takes no exception at all before its box, the budget untouched) |
+| `fault` | every user-mode CPU exception, before it is resolved or delivered (`fault`: pid, vector, rip, cr2, error), and the ones handed to the program's own dispatcher once the frame is on its stack (`exception`: pid, tid, `status`, `name` as the crash report names it, `ip`, `address` for an access violation). The second is the only record of an exception a program catches itself, which is what a program that gives up over one of its own leaves behind (scenario `seh_test`). Every demand-paged page fault is one of these, so from boot the category spends a run's budget before the program in question starts: arm it at the second the question is about (`events=fault events_match=WINWORD events_from=46`, which showed that Word takes no exception at all before its box, the budget untouched); and each IO_PAGE_FAULT an IOMMU logs (`iommu_fault`: device, domain, address, flags) |
 | `sample` | the sampling profiler: every `sample_hz=` (default 100) each busy CPU is sampled: in the kernel by an NMI that the next CPU's timer tick sends it (round robin), so samples land inside code that runs with interrupts off (every `IrqMutex` section) too, and in user mode by its own tick (exact there, as user mode runs with interrupts on; an NMI landing in user mode records nothing, so user samples never depend on the neighbor's vCPU getting host time, and both kinds come at the same rate); the NMI records the interrupted thread (`by`), `mode` (`user`/`kernel`) and `rip` (in an x64 process's translated code the x64 rip of the block, not the code cache's address, so the sample finds its module) into a per-CPU ring of 8 that the CPU's own tick writes out (the `events:` line at exit counts the samples asked of another CPU, those not asked because that CPU had not yet taken the last NMI sent to it (at most one is in flight per CPU: ARCHITECTURE "Profiler NMIs"), written in user mode and in the kernel, lost to a full ring, interrupts off for over 8 sample periods, and those that landed while the tick was writing samples, which are not kept, and the last sample before a loss carries `lost` with their number: `cargo xtask profile` lists those stretches by call path; scenario `events_sample` with `sampleprobe` checks that samples land inside a half second with interrupts off); a kernel sample also its `stack` (the return addresses of the interrupted code's frames, innermost first, at most 24: frame pointers, the chain ending at the first user-mode frame pointer). `cargo xtask profile <events.jsonl \| scenario> [--pid N] [--tid N] [--from S --to S] [--top N] [--symbols DIR] [--release]` attributes them to processes (Chromium's `--type` and utility sub-type shown), threads (each with where it starts, `starts at module+offset`, from its `thread create` event's Win32 start address), modules (the `image` events; record `image,thread,process` with it) and functions: kernel addresses from the kernel ELF of the architecture the scenario ran on (the aarch64 kernel's for an `arm_` twin or an aarch64 scenario, named from the stream's file; the report's first line says which ELF), a module's from `DIR/<module>` and its symbols (llvm-symbolizer at its preferred base; `target/prebuilt/chromium-syms` for Chromium), else 256-byte blocks; from the kernel stacks, each kernel function's share including what it calls and the heaviest call paths (`leaf <- caller <- ...`), which name who calls a hot function. With one CPU the tick samples itself, and a tick held back while interrupts are off is taken where they come back on: there a lock guard's drop (`IrqGuard`, `SpaceGuard`) as a leaf stands for the whole section the lock was held. Scenario `events_sample` |
 | `ipc` | pipes: `pipe create` (pipe number, name, message type, instance), `pipe connect`, `pipe write` (`end`, `to`, `off`: the offset of its first byte in the stream to that end, `bytes`, `queued`), `pipe read` (`end`, `off`, `bytes`, `left`; `by` may be the writer completing a waiting read), `pipe disconnect` (`unread`: bytes discarded), `pipe close`; I/O completion ports: `iocp post` (port number, key, ctx, status, bytes, depth) and `iocp dequeue` (the same with `queued_t` and `queued_by`: when and by which thread the packet was queued); Linux memfds: `lx memfd` (pid, fd, name, flags, node) and `lx memfd seal` (pid, fd, seals asked for, errno or 0). Linux AF_UNIX sockets: `lx unix` (pid, fd, op: socketpair, bind, listen, connect, accept with `new_fd` and `peer_pid`, close of a named socket; the name, a path or `@` and an abstract name; errno or 0: a refused bind, listen or connect is here) and `lx unix rights` (pid, fd, what: sent, received, dropped; count). The window station's clipboard: `clipboard` (pid, tid, session, station; op `open`, `open denied` with the holder, `empty` with the previous owner, `set` and `get` with format, kind and size, `get`'s `source` for a synthesized format and `from_pid`, `close` with `changed` and the listeners told, `listener`; ARCHITECTURE "The clipboard"; scenario `clipboard_test`). Scenario `events_ipc` |
 | `mock` | live mocking's changes (clock control, record/replay) |
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); peers TCP gave up on (ARCHITECTURE "TCP: `net::tcp`", give-up times): `tcp connect timed out` (a connection attempt nobody answered in 21 s), `tcp handshake given up` (a listener's half-open connection, 21 s), `tcp connection timed out` (sent data unacknowledged by a silent peer for 100 s), `tcp orphan reset` (a closed connection still finishing after 120 s; no `socket`: its owner closed it); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed`; the card's DHCP lease (`dhcp lease`: address, prefix, server, gateway, seconds), its renewal (`dhcp renewed`: address, prefix, server, seconds; no address change) and its loss (`dhcp lost`, with `why` `card gone` when its adapter was unplugged); a USB adapter unplugged (`card gone`: its usb `id`, `mac`, the interface `index`), one adopted (`card adopted`: `id`, `port`, `mac`, `index`) and one left without a card, every slot taken (`card refused`: `id`, `port`, `why`); the DHCP and link events carry the card's interface `index`; a lease carried across a kernel handover taken over (`dhcp carried`: address, prefix, server, seconds, `left` and `renewal` in seconds) or not (`dhcp not kept`: address, prefix, `why`); the card's link going down and coming back (`link down`, `link up`); wlanapi's sessions (`wlan`, its `what` `open` with the `interfaces`, `query` with the `opcode` and the `size` or failing `status`, `scan` with the `bsses`, the sessions `told` and those whose queue was `full`, `register` with the `sources` and `previous` ones, `notify` with the `source` and `code`, `close`; each with its `session` and `pid`) |
 | `usb` | USB devices plugged in and unplugged while gala runs (usb::service_thread; ARCHITECTURE "USB"): `usb attached` and `usb detached` (`port`, `id`: the device's number since boot, `kind`, `vendor` and `product` in hex, `slot`) and `usb failed` (`port`) for one that could not be set up. Devices present at boot are not events. Scenarios `nic_hotplug_test`, `usb_serial` |
-| `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); `impersonation` (a thread given a token at identification level because its process may not impersonate it: pid, token id, `how` SetThreadToken or ImpersonateNamedPipeClient, level; with the log line `security: pid P (x.exe) impersonates token T at identification level (...)`; ARCHITECTURE "Access tokens"); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
+| `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); NTLM network logons (secur32's server side, GalaLogonNetwork) with `how` `ntlm`; `impersonation` (a thread given a token at identification level because its process may not impersonate it: pid, token id, `how` SetThreadToken or ImpersonateNamedPipeClient, level; with the log line `security: pid P (x.exe) impersonates token T at identification level (...)`; ARCHITECTURE "Access tokens"); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
 | `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console denied` (a process refused hosting a console or starting a program in it by its id: id, pid, what; with the warning `security: pid P (x) may not host console N: ...`); `console ctrl`, `console ctrl taken`; `program start` (a console program started from the desktop, once its console host is input idle: id, host, target, pid, waited_ms, status; STATUS_PROCESS_IS_TERMINATING when the host ended first, with a `desktop: ... not started: its console host ... ended` warning; scenario `wasm_launch`); a process moved between consoles (ROADMAP CA, nt::conattach): `console attach` (id, pid, name, host, by: `gala` for `gala console attach` or `AttachConsole`, for: the process named, handles: standard handles swapped), `console detach` (id, pid, name, why: `gala console detach` or `its window closed`, handles put back), `console free` (FreeConsole: the session it left, 0 for the serial line), `console alloc` (AllocConsole: the new session, 0 without a screen). Without the category: `console:` lines for each (`... attached to console M ... K standard handle(s) swapped`, `... detached from console M ...`, `... frees its console`, `... allocates console M`, `console: session M closes: no process is in it any more`) and the state dump's `statedump: consoles:` (each session: origin, host, pending output, member processes) and `statedump: console attachments:` (each attached process's swapped handles and what each was) |
 | `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
 | `clock` | `clock_cal` (how the TSC was calibrated), the RTC check, `clock_recalibrated`; a wrong clock (`clock_wrong`) is written whatever the mask |
@@ -796,6 +993,7 @@ the `pid`, the path `asked` for and the path `served` (scenario
 | `firmware` | the firmware's variables (ARCHITECTURE "UEFI runtime services"): an `efivar` event for every NtQuerySystemEnvironmentValueEx and NtSetSystemEnvironmentValueEx that reaches the firmware or is refused (`pid`, `op`: get or set, `name`, `guid` in registry form, `attributes`, `bytes`, `efi`: the EFI_STATUS's name, `status`: the NT status answered). Without the category, a write or delete is an `efi: pid P sets "Boot0004" {8BE4DF61-...} (110 bytes, attributes 0x7)` line and a call that fails other than by an answer (not found, buffer too small) a warning. At boot, `efi: runtime services at ...` (or `efi: no runtime services (<why>)`, or `... not callable: <why>`) and `efi: booted through Boot#### "<description>"` say whether the variables are there and which boot option booted the machine; between them one `efi: region <start>..<end> type <n> attributes <a>: <how mapped>` line per runtime region the identity map holds and `efi: GetVariable at ..., SetVariable at ...; bounce buffer at ...`, what a fault inside the firmware is read against. Scenarios `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`, `install_free_space_esp`, `arm_install_free_space_esp` |
 | `serial` | the serial ports (nt::serial, ARCHITECTURE "Serial ports"): `serial` events with `what` and the `port` (`COM2`) and `pid`: `attached` (a USB adapter named after boot: `device`, `kind`, `usb_port`, `id`; those at boot are in the log only), `gone` (its adapter unplugged: `device`, and the `pid` that has it open, 0 for none), `open` (`lines`: the modem status bits, `kind`: the transport, `mode`: synchronous or overlapped), `refused` (`owner`: who has it open), `close` (`received`, `sent`, `unread`, the `overrun`, `parity`, `framing`, `breaks` and `queue_overrun` counts, the requests `pended` and `cancelled`, and the UART's `interrupts` with `irq_received`, `irq_transmit`, `irq_line`, `irq_modem`, `irq_none`), `pending` (`op`: read, write, WaitCommEvent: an overlapped request that did not finish in its call), `completed` (`op`, `status` in hex, `bytes`: every request that went through the notification, at once or later), `cancel` (`count`: requests ended by CancelIo/CancelIoEx), `linux` (a Linux descriptor's request that changed something: `request` such as TCSETSF, TIOCMSET, TCFLSH, TIOCSBRK, and the `device`, `/dev/ttyS1`); `attached` and `open` carry the port's Linux name (`linux`), `settings` (`baud`, `line` as `8N1`, the handflow's `control` and `replace`), `timeouts` (the five COMMTIMEOUTS values), `purge` (`flags`), `error` (`kind`: overrun, parity, framing, break with the `count` of that kind, or queue full with `lost`), `lines` (the modem status bits after a change), `flow` (XON/XOFF since the last: `xoff_received`, `xon_received`, `xoff_sent`, `xon_sent`, `set_xoff`, `set_xon`, and `paused`, `held_off`, `paused_ms` when a pause ended, `queued`; the `close` event carries the four counts too). Without the category: `serial:` lines for the port found, each open with its settings and lines, a refused open, the settings when they change, the first line error of each kind per open and a full queue (warnings), line changes, cancelled pending requests and each close with its counts; the state dump's `statedump: serial:` line has each port's state and transport. In `serial_test`'s and `usb_serial`'s scenarios xtask's peer adds `xtask: serial peer:` lines after the run (WORKFLOW `SERIAL_SCENARIOS`, `USB_SERIAL_SCENARIOS`) |
 | `kiosk` | kiosk mode (nt::kiosk, ARCHITECTURE "Kiosk mode"): `kiosk enter` (`program`, `by`: `boot` or the user, `pid`, `watchdog`), `kiosk start` (`program`, `pid`, `run`), `kiosk exit` (`program`, `pid`, `status`, `ran_ms`, `watchdog`: whether the watchdog ended it), `kiosk restart` (`program`, `delay_ms`, `restart`), `kiosk watchdog` (`program`, `pid`, `waited_ms`, `limit_s`), `kiosk not started` (`program`, `status`), `kiosk key held back` (`keys`, `vk`), `kiosk refused` (`what`, `by`, `pid`, `image`: a standard user's `gala kiosk off` or `gala kiosk <program>`), `kiosk leave` (`program`, `by`, `pid`, `image`, `running`: the program's pid, which keeps running). The same as `kiosk:` log lines, which come whatever the mask. Scenarios `kiosk`, `kiosk_watchdog` |
+| `update` | gala's updater (ARCHITECTURE "The updater"): `update` events with `pid`, `step`, `outcome` and `release`: the updater's own steps (`step` `check`, `outcome` the line: `timestamp 3 taken`, `boot/kernel: 3 MiB fetched and checked`) and refusals (`step` `refused`, `outcome` the reason: an expired timestamp, keys root does not list, a changed blob, a rollback), the kernel's `stage` (`staged`, or its refusal: `refused`), `apply` (`handover asked`, `no handover here`, `nothing staged`), `commit` (`committed`, `no disk`, `no release`, `disk error`), and a non-administrator's `not elevated`. The same as `update:` log lines, which come whatever the mask: `update: pid N: <step>`, `update: pid N: refused: <why>` (warnings), `update: release 4 staged by pid N (manifest verified with key ..., rollback floor 3; its kernel ... bytes, <build>); release 3 runs`, `update: the release pid N gave is refused: <why>; nothing is staged`, `update: release 4 stays staged: this boot takes no handover requests`, `update: pid N asked for the handover to release 4`, `update: release 4 checked by pid N: the disk's floor is release 3 (was 3), highest release seen 4 (was 3); ...`; after the handover, `manifest: release 4 verified (handed over to by an update; ...)`. `gala system update status` prints what runs, what is staged, the disk's floor and the store's release. Scenarios `update_refused_*`, `update_staged`, `update_handover` |
 | `sound` | the sound device's streams (kernel/src/sound, ARCHITECTURE "Sound"), a stream's with its `stream` (the device's id) and, but for `sound xrun`, the owner's `pid`: `sound open` (`input`, `rate`, `channels`, `bits`, `float`, `period_frames`, `periods`), `sound start` (`position`), `sound stop` (`position`, `program_frames`, `latency_bytes`: the device's last answer), `sound close` (the same counts), `sound underrun` (the device starved: `position`, `queued`; one per episode), `sound overrun` (a capture ring left full: `position`, `dropped` frames), `sound xrun` (the device's own report), `sound jack` (`jack`, `connected`), `sound error` (`request`, `error`: a request that failed, the device's status among the errors), `sound reset` (`resets`: the device was set up again, the streams with it); the mixer's (WASAPI's shared mode): `sound mix open` (`stream`, `input`, the device format, `period_frames`, `periods`), `sound mix close` (`frames`; `drained`, `ok` when a playback mix played its buffer out first), `sound client open` (`client`, `stream`, `input`, `pid`, the program's `rate`, `channels`, `bits`, `float`, `event_driven`, `converted`, `buffer_frames`, `period_frames`, `clients`, `running`), `sound client start` (`position`, `clients`, `running`), `sound client stop` (`position`, `program_frames`, `clients`, `running`), `sound client close` (`program_frames`, `position`, `underruns`, `overrun_frames`, `clients`, `running`), `sound client underrun` (`client`, `pid`, `position`: a running client with nothing for a period, once per episode), `sound client overrun` (`client`, `pid`, `position`, `dropped`) |
 
 A `record` boot's recording also goes to this port (`"ev":"rec"`,
@@ -2027,7 +2225,23 @@ a new line, since QEMU's end can cut the guest's last one off):
    for each device: `statedump: usb: device I on port P, slot S: <kind>
    V:P`; for each touch screen `statedump: usb: touch screen on port P:
    up to K contacts, D down now; B frames cut short, S reports outside a
-   frame, I contacts past the maximum ignored`), wlanapi's sessions while one is open (`statedump: wlan: I
+   frame, I contacts past the maximum ignored`), the IOMMUs once one is
+   up (the event logs read first: `statedump: iommu: 0xfed80000: control
+   C, status S (command buffer running, event log running, on its
+   interrupt); N COMPLETION_WAIT(s), the slowest U us` (`polled` where
+   its interrupt is not set up), a line per domain, `statedump: iommu:
+   domain D: 00:03.0 (virtio-net; requests as 00:03.0): P page(s) mapped
+   (I of IVMD ranges; M mapped, U unmapped in all), T table(s);
+   interrupt table at A: R of 64 entries in use (X remapped in all), 0:
+   01:00.0 -> vector 0x51 on APIC id 0, ...` (each entry in use as the
+   table holds it; `interrupts not remapped` without one) (every
+   device of a shared domain listed), and `statedump: iommu: E event(s),
+   F fault(s) (Q of them interrupts refused), O overflow(s), N event-log
+   interrupt(s) (V on the units' vectors)`: a device whose driver waits
+   for it while its domain maps none of what it was given, a device
+   whose interrupts never come while its entry names another vector, a
+   unit that stopped answering, and a unit whose faults never interrupt
+   (events counted, no interrupts), show here), wlanapi's sessions while one is open (`statedump: wlan: I
    interfaces, S sessions; session N pid P sources 0x8 queued Q dropped
    D waiting`: a program stuck in WlanRegisterNotification(NONE) or
    WlanCloseHandle has a session whose notification thread is still
@@ -2049,7 +2263,11 @@ a new line, since QEMU's end can cut the guest's last one off):
    set`), each unix fd (`lx: pid P fd N: unix ...` as below: an X or
    Wayland client's connection, not only named sockets), each
    eventfd (`lx: pid P fd N: eventfd (count C[, semaphore]), W
-   waiting`) and every
+   waiting`), each GPU descriptor (`lx: pid P fd N: renderD128 pid P
+   (name): ...` with the open's counts as `gala gpu` prints them, a
+   dma-buf with its object's id and size, a sync object with its
+   timeline points, a sync file with its sequence number and whether it
+   has signalled; ARCHITECTURE "The kernel interface (A4)") and every
    futex waiter (`lx: futex waiter: pid P address A bitset B thread
    T`), every named AF_UNIX socket (`dump: unix: stream by pid P,
    node N|abstract NAME, listening (K of B waiting)|connected (side S:

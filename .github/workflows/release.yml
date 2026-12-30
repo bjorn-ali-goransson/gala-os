@@ -7,7 +7,10 @@ name: Release
 # the bucket's public URL, signs with the keys from the private bucket
 # gala-os-signing-keys (.github/feed-keys.sh; the first publish makes them), checks
 # the result as gala's client does, uploads (blobs, roots, targets,
-# snapshot, timestamp last) and checks the public feed again.
+# snapshot, timestamp last) and checks the public feed again. A publish
+# builds the release tree after the pull: it is the feed's next release,
+# its manifest signed with the release key (GALA_RELEASE_KEY, the same
+# bucket) that its kernel trusts, and it ships the feed's latest root.
 
 on:
   workflow_run:
@@ -87,21 +90,21 @@ jobs:
       - name: Install toolchain
         if: steps.head.outputs.current == 'true'
         run: rustup show active-toolchain || rustup toolchain install
-      - name: Build the release tree
-        if: steps.head.outputs.current == 'true'
-        run: |
-          echo "### Release of $SHA" >> "$GITHUB_STEP_SUMMARY"
-          cargo xtask release-tree target/release-tree --release
       - name: Pull the feed's metadata
         if: steps.head.outputs.current == 'true'
         run: cargo xtask feed pull "$FEED_URL" target/feed
-      - name: Feed keys (from the private bucket, made for an empty feed)
+      - name: Feed keys and the release key (from the private bucket, made for an empty feed)
         if: steps.head.outputs.current == 'true'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: .github/feed-keys.sh publish
-      - name: Publish (numbered from the last release) and check
+      - name: Build the release tree (the feed's next release, signed with the release key)
+        if: steps.head.outputs.current == 'true'
+        run: |
+          echo "### Release of $SHA" >> "$GITHUB_STEP_SUMMARY"
+          cargo xtask release-tree target/release-tree --release --feed target/feed --feed-url "$FEED_URL"
+      - name: Publish (numbered by the tree's signed manifest) and check
         if: steps.head.outputs.current == 'true'
         run: |
           cargo xtask feed publish target/release-tree target/feed

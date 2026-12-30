@@ -133,6 +133,7 @@ fn sealable(f: &Fd, adding: bool) -> core::result::Result<ramfs::NodeId, u16> {
         | Object::PidFd(_)
         | Object::Inotify(_)
         | Object::Pty(_)
+        | Object::Drm(_)
         | Object::Nt(_) => (None, true),
         Object::Serial(t) => (None, t.writable),
     };

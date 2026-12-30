@@ -84,6 +84,11 @@ impl OwnedPages {
     pub fn read(&self, _offset: u64, _buf: &mut [u8]) -> bool {
         false
     }
+
+    /// No pages to read in the browser (nothing is ever allocated).
+    pub fn leak(self, _len: u64) -> Option<&'static [u8]> {
+        None
+    }
 }
 
 pub fn init() {}

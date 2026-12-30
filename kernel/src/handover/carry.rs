@@ -906,7 +906,11 @@ fn check_object(
         // A stream's position and the frames at the device are this
         // device's; the next kernel resets it (ARCHITECTURE "Sound").
         ObjectBody::SoundStream(_) => return Err(refuse("an open sound stream")),
+        // A GPU open's objects and address space are the device's.
+        ObjectBody::GpuFile(_) => return Err(refuse("an open of the GPU")),
+        ObjectBody::GpuExport(_) => return Err(refuse("an exported GPU object")),
         ObjectBody::Volume
+        | ObjectBody::GpuDevice
         | ObjectBody::VolumeFile(_)
         | ObjectBody::DiskDevice(_)
         | ObjectBody::Disk(_)

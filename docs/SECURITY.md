@@ -52,6 +52,21 @@ another's data (ARCHITECTURE "A disk-backed C:").
   of the session process under it, impersonation while reading the
   user's files, per-user profile directories, and a virtual account for
   its privilege-separation child.
+- **The RDP server (rdpsrv.exe)**: network level authentication before
+  anything is shown, as Windows' default: CredSSP over TLS, its public
+  key proofs binding the NTLM exchange to the TLS connection (a proxy
+  between the two fails them); inside SPNEGO (mstsc's Negotiate) the
+  mechListMICs protect the mechanism list from a downgrade, required
+  when NTLM was not the client's first choice; the delegated credentials' user the one
+  NTLM authenticated, a blank password refused (Windows'
+  LimitBlankPasswordUse: the boot user `gala` cannot log on over RDP),
+  then LogonUserW for the session's token and a session of its own
+  (SeTcbPrivilege, as SYSTEM). TLS without NLA and RDP's own RC4
+  security are never offered. Its certificate's private key is in
+  `%ProgramData%\gala\rdp`, a directory for SYSTEM and Administrators
+  alone (protected DACL). Not yet: the Remote Desktop Users group (any
+  account with a password may log on), REMOTE INTERACTIVE logons, a
+  lockout after failed tries (ARCHITECTURE "The RDP server").
 - **PostgreSQL**: refuses to run with administrative rights and drops
   them with CreateRestrictedToken (pg_ctl's CreateRestrictedProcess);
   checks its data directory's permissions; needs a persistent disk.
@@ -268,6 +283,10 @@ With `persist` the registry log keeps them across reboots.
   accounts the caller's SeTcbPrivilege, and make a logon session and a
   primary token through the kernel, with the groups Windows gives that
   logon type.
+- NTLM's server side (secur32; inside SPNEGO for Negotiate) asks the kernel to check a client's
+  NTLMv2 response (GalaLogonNetwork): the kernel computes the proof from
+  the account's NT hash and gives back only the session key and a
+  NETWORK logon's token, so the hashes never reach a program.
 - There is no LSA process: secur32's and advapi32's LSA functions run in
   the caller, over GalaLogonUser and the registry keys above. The keys
   are SYSTEM's alone (HKLM\SAM, "Security descriptors on objects"), so
@@ -452,6 +471,112 @@ caller's own timeout, so a program cannot be held in the kernel by
 another that never signals.
 When gala has a Direct3D of its own, the device and this section of the
 model go with it.
+
+## GPU objects
+
+The kernel's amdgpu interface (ARCHITECTURE "The kernel interface
+(A4)") holds a program's GPU memory, its GPU address space and its
+fences, so who may reach whose is the question, and the answer is
+Linux's for DRM render nodes, on both of its doors (the Linux node
+`/dev/dri/renderD128` and Windows' `\Device\Gpu0`, ARCHITECTURE "The
+NT side"):
+
+- **Per open, nothing shared by name.** Each open of
+  `/dev/dri/renderD128` or `\Device\Gpu0` has its own tables (buffer objects, contexts,
+  BO lists, sync objects) and its own GPU VM; a handle is a small
+  number that means something in that open only. A process that opens
+  the node itself names none of another's objects (`lx_drm`'s child:
+  ENOENT, EINVAL, EACCES for each; `gpu_test`'s child: NOT_FOUND,
+  INVALID_PARAMETER, ACCESS_DENIED). What is shared is shared as a file
+  is: fork and dup hand on the same open, as on Linux, and on Windows
+  an inherited or duplicated handle.
+- **Crossing is by descriptor.** An object reaches another open only
+  as a file descriptor its owner made and passed (a PRIME dma-buf, a
+  sync object's fd, a sync file), through fork, SCM_RIGHTS or a
+  descriptor inherited at exec (on Windows a handle: a buffer as a
+  Section handle granting map-read, map-write only if exported with
+  DRM_RDWR, inheritable unless DRM_CLOEXEC; a sync object or sync file
+  as a handle that is never inherited and travels by DuplicateHandle),
+  never by a global name: GEM_FLINK and
+  GEM_OPEN (DRM's global names) are EACCES, as on a Linux render node.
+  An mmap offset is device-wide, as DRM's are, but an offset names
+  nothing to an open that does not hold the object (EACCES).
+- **Resources are charged.** A buffer object's pages are charged to
+  the creating process's nonpaged-pool quota (R6) for the object's
+  life, wherever its handles or dma-bufs went; a handle table holds at
+  most 2^20 entries; an ioctl's argument copy is bounded (4 MiB);
+  SYNCOBJ_EVENTFD registrations are at most 4096 a device and 256 a
+  process, and notify only a descriptor or event handle the caller
+  itself passed (an event handle needs EVENT_MODIFY_STATE). A
+  program cannot exhaust the kernel through the device beyond its
+  quota.
+- **Privilege**: a context above NORMAL priority needs root (Linux's
+  CAP_SYS_NICE; on Windows an elevated token or SYSTEM's); SCHED
+  (another process's priority) is EACCES.
+- **Who may open**: one security descriptor on the device decides, for
+  both doors (`nt::gpu::descriptor`): owner Administrators, group
+  SYSTEM, DACL SYSTEM and Administrators FILE_ALL_ACCESS, BUILTIN\Users
+  FILE_GENERIC_READ | FILE_GENERIC_WRITE, no explicit label (so the
+  default Medium no-write-up applies). An open needs FILE_READ_DATA and
+  FILE_WRITE_DATA (every ioctl needs both), checked by the ordinary
+  access check against the caller's effective token: on Windows the
+  thread's impersonation token or the process's (ACCESS_DENIED), on
+  Linux the process's NT token whatever the open's O_ACCMODE (EACCES).
+  So a standard user's program opens it, and a Low-integrity or
+  AppContainer one, or a token holding none of the three groups, is
+  refused (`gpu_test` refuses a Low-integrity copy of its own token).
+  The Linux node's owner, group and mode are read from the same DACL
+  (`nt::gpu::linux_mode`: Administrators' rights become the owner's,
+  root; Users' the group's, users (100); nothing for others: 0660), so
+  `ls -l` says what the check does (`lx_drm` prints them).
+
+Every refusal is a `gpu: pid N NAME (0xNR) -> errno E` line (the first
+eight of an open, then counted in its close line), so a program probing
+another's objects is visible in the log; a refused open is a `gpu: open
+refused: pid P (name) NODE: why` warning naming the token's integrity,
+the DACL or the check's status.
+
+## Devices' memory access (DMA)
+
+A device writes and reads memory itself, below every check above: a
+device driven for a program (a GPU running its shaders, a network
+card) or a buggy device reaches whatever its addresses name. Where the
+machine has an AMD-Vi IOMMU (ARCHITECTURE "DMA remapping (AMD-Vi)")
+gala confines a device to what its driver gave it: each virtio device
+and the AHCI, NVMe and xHCI controllers are in a domain of their own
+whose page tables map only their queues and buffers (and the IVMD
+ranges the firmware says a device must reach), a page leaves the
+domain (and the IOMMU's caches) before the allocator gets it back, a
+device never leaves its domain while memory it was given is still
+mapped, and an access to anything else is refused by the IOMMU and
+logged (`iommu: fault: ...`). That is what makes a program's data
+unreachable to a device that was never given it. The domain is set on
+the id the IOMMU sees the device's requests with, from the IVRS (behind
+a PCI bridge, the bridge's alias): devices behind one conventional
+bridge cannot be told apart by any IOMMU, so they share one domain and
+each reaches what the others were given (the log says which).
+
+A device's interrupts are writes too: without remapping, a device that
+writes a message of its own choosing to the interrupt range raises any
+vector on any CPU, which is a way into the kernel's handlers and other
+drivers' completions. So the same devices' interrupts are remapped: a
+translated device's entry names an interrupt remapping table of its
+domain's, the kernel gives the device the index of an entry naming one
+vector it lent for that device, and any other message (another vector's
+own, an index it was not given, an NMI, INIT or ExtInt) is refused by
+the IOMMU and logged. Invariant: a translated device raises only the
+vectors the kernel routed for it. The I/O APIC and the HPET are left
+unmapped: they do no DMA and their messages are the kernel's own.
+
+Not yet confined: a device no gala driver takes (in passthrough, as
+with no IOMMU, like every device on a machine whose IVRS has more IVMD
+blocks than gala keeps), a device no IOMMU's IVRS entries name (or
+whose entries gala did not keep), and any
+machine without an AMD-Vi IOMMU (Intel's VT-d has no driver). Their
+interrupts are not remapped either, nor anyone's with `iommu=nointremap`
+or where the IVRS names no I/O APIC (taken as an IOMMU that does not
+remap: QEMU's without `intremap=on`). The AMD card's driver is to allocate through its own domain
+before untrusted programs submit work to the card (ROADMAP AMD A6).
 
 ## Sessions
 
