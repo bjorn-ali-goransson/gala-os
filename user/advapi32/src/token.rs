@@ -778,6 +778,87 @@ pub extern "system" fn CreateProcessAsUserW(
     )
 }
 
+/// Whether the process's token holds `privilege` (enabled or not).
+fn holds_privilege(privilege: u32) -> bool {
+    const TOKEN_PRIVILEGES: u32 = 3;
+    /// PrivilegeCount, then LUID_AND_ATTRIBUTES of 12 bytes each.
+    const ENTRY: usize = 12;
+    let mut token = 0;
+    if OpenProcessToken(usize::MAX, TOKEN_QUERY, &mut token) == 0 {
+        return false;
+    }
+    let mut held = [0u8; 4 + 64 * ENTRY];
+    let mut n = 0;
+    // SAFETY: our buffer; the token just opened, closed after.
+    let status = unsafe {
+        let status = NtQueryInformationToken(
+            token,
+            TOKEN_PRIVILEGES,
+            held.as_mut_ptr().cast(),
+            held.len() as u32,
+            &mut n,
+        );
+        NtClose(token);
+        status
+    };
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    status == 0
+        && held[4..]
+            .chunks_exact(ENTRY)
+            .take(word(&held) as usize)
+            .any(|e| word(e) == privilege && word(&e[4..]) == 0)
+}
+
+/// CreateProcessWithTokenW(token, flags, ...): a process under another
+/// user's token, for a caller that holds SeImpersonatePrivilege
+/// (ERROR_PRIVILEGE_NOT_HELD without it). Windows' Secondary Logon service
+/// starts it for the caller; here the caller does itself, as with
+/// CreateProcessAsUserW, which asks for SeAssignPrimaryTokenPrivilege: a
+/// caller that may impersonate but not that fails there. The token's profile
+/// is not loaded (LOGON_WITH_PROFILE: recorded).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn CreateProcessWithTokenW(
+    token: usize,
+    logon_flags: u32,
+    application: *const u16,
+    command_line: *mut u16,
+    flags: u32,
+    environment: *mut c_void,
+    directory: *const u16,
+    startup: *const u8,
+    info: *mut usize,
+) -> i32 {
+    const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    const ERROR_LOGON_FAILURE: u32 = 1326;
+    const SE_IMPERSONATE_PRIVILEGE: u32 = 29;
+    if token == 0 {
+        return fail(ERROR_LOGON_FAILURE, 0);
+    }
+    if !holds_privilege(SE_IMPERSONATE_PRIVILEGE) {
+        return fail(ERROR_PRIVILEGE_NOT_HELD, 0);
+    }
+    if logon_flags != 0 {
+        super::missing_detail(
+            b"advapi32.dll!CreateProcessWithTokenW(logon flags)",
+            u64::from(logon_flags),
+        );
+    }
+    CreateProcessAsUserW(
+        token,
+        application,
+        command_line,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        0,
+        flags,
+        environment,
+        directory,
+        startup,
+        info,
+    )
+}
+
 /// CreateProcessAsUserA: kernel32's (see CreateProcessAsUserW), looked up
 /// process creation service), looked up at run time: an import of the
 /// same name would bind to this function itself.

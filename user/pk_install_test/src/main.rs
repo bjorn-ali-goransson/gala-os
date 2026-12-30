@@ -37,7 +37,9 @@
 //! administrator, is refused one (exit 6).
 //!
 //! With the argument `inno` (scenario pk_install_inno) it installs,
-//! runs and uninstalls a real Inno Setup installer (`inno_test`).
+//! runs and uninstalls a real Inno Setup installer (`inno_test`); with
+//! `chromium` (scenario pk_install_chromium) it installs Chromium and has
+//! it print a page (`chromium_test`).
 //!
 //! With the argument `nsis` (scenario pk_install_nsis) it checks an NSIS
 //! installer instead (`nsis_test`); the zip run also checks an Inno Setup
@@ -1224,6 +1226,59 @@ fn inno_test(i: &Inno) -> Result<(), u32> {
     Ok(())
 }
 
+// ---- Chromium (scenario pk_install_chromium) --------------------------
+
+const CHROMIUM_VERSION: &str = "159.0.8154.113";
+const CHROMIUM_ARP: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Chromium";
+const CHROMIUM_EXE: &str = "\\Chromium\\Application\\chrome.exe";
+
+/// `gala install` of Chromium, the package behind the Start menu's tile
+/// (winget-pkgs' Hibbiki.Chromium): Chromium's own installer, run with the
+/// manifest's switches. What it leaves is what Chromium's installer leaves
+/// for one user (chrome/installer/setup, its documentation): the browser
+/// in %LOCALAPPDATA%\Chromium\Application, its files in a directory named
+/// after the version, setup.exe and its archive in `Installer` below that,
+/// the uninstall entry `Chromium` under HKCU and the Start menu's
+/// shortcut. Then the installed browser prints a page's document.
+fn chromium_test() -> Result<(), u32> {
+    let mut c = Checks(0);
+    let src = "--source C:\\pk_source";
+    let mut a = [0u8; 300];
+    let mut p = [0u8; 300];
+    let args = join(&mut a, &["install Hibbiki.Chromium --exact --silent ", src]);
+    c.gala(args, 0, &[b"Successfully installed"])?;
+    c.ok(exists(local(CHROMIUM_EXE)), 0, "chrome.exe")?;
+    for file in ["chrome.dll", "icudtl.dat", "Installer\\setup.exe"] {
+        let path = ["\\Chromium\\Application\\", CHROMIUM_VERSION, "\\", file];
+        c.ok(exists(local(join(&mut p, &path))), 0, file)?;
+    }
+    let value = |v: &str| hkcu(CHROMIUM_ARP, v, false);
+    let version = value("DisplayVersion");
+    c.ok(
+        version.is_some_and(|(s, n)| &s[..n] == CHROMIUM_VERSION.as_bytes()),
+        0,
+        "DisplayVersion",
+    )?;
+    c.ok(value("UninstallString").is_some(), 0, "UninstallString")?;
+    let link = "\\Microsoft\\Windows\\Start Menu\\Programs\\Chromium.lnk";
+    c.ok(exists(roaming(link)), 0, "the Start menu's shortcut")?;
+    let mut e = [0u8; 300];
+    let exe = local_text(&mut e, CHROMIUM_EXE);
+    let line = "chrome.exe --headless --no-sandbox --disable-gpu --no-first-run \
+                --user-data-dir=C:\\tmp\\chr --dump-dom about:blank";
+    let (got, o) = run(Some(exe), line);
+    let page = o.has(b"<html><head></head><body></body></html>");
+    if !page {
+        out(b"pk_install_test: ");
+        out(line.as_bytes());
+        out(b":\r\n");
+        out(o.text());
+    }
+    c.ok(page && got == 0, got, "the installed browser prints a page")?;
+    c.gala("list", 0, &[b"Hibbiki.Chromium", CHROMIUM_VERSION.as_bytes()])?;
+    Ok(())
+}
+
 // ---- Downloads over HTTPS (scenario pk_install_https) -----------------
 
 /// Whether crypt32's "ROOT" system store has a certificate whose subject
@@ -1420,6 +1475,8 @@ pub extern "C" fn mainCRTStartup() -> ! {
         https_test()
     } else if has_arg("machine") {
         machine_test()
+    } else if has_arg("chromium") {
+        chromium_test()
     } else if has_arg("inno32") {
         inno_test(&INNO6)
     } else if has_arg("inno") {

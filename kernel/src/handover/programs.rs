@@ -869,11 +869,17 @@ pub struct PipeRec<'a> {
     pub generation: u64,
     /// Bytes waiting for the server end (0) and the client end (1).
     pub inbox: [&'a [u8]; 2],
+    /// Since version 2 (0 without): the quotas its creator asked for, how
+    /// long a client waits for an instance by default (never 0 where it is
+    /// written) and the processes at its two ends.
+    pub asked: [u32; 2],
+    pub default_wait: i64,
+    pub processes: [u32; 2],
 }
 
 impl<'a> PipeRec<'a> {
-    /// The entry, then each direction's message lengths (two tables of
-    /// u64).
+    /// The entry: the fields of version 1, each direction's message lengths
+    /// (two tables of u64), the fields of version 2.
     pub fn write(
         &self,
         w: &mut Writer,
@@ -898,6 +904,13 @@ impl<'a> PipeRec<'a> {
                 w.u64(len)?;
             }
         }
+        for v in self.asked {
+            w.u32(v)?;
+        }
+        w.u64(self.default_wait as u64)?;
+        for v in self.processes {
+            w.u32(v)?;
+        }
         w.end_entry(e)
     }
 
@@ -909,6 +922,10 @@ impl<'a> PipeRec<'a> {
         let quota = [r.u64(), r.u64()];
         let (conn, server_open, generation) = (r.u32(), r.u32() != 0, r.u64());
         let inbox = [r.blob(), r.blob()];
+        let messages = [r.table(), r.table()];
+        let asked = [r.u32(), r.u32()];
+        let default_wait = r.u64() as i64;
+        let processes = [r.u32(), r.u32()];
         let rec = PipeRec {
             index,
             name,
@@ -919,8 +936,11 @@ impl<'a> PipeRec<'a> {
             server_open,
             generation,
             inbox,
+            asked,
+            default_wait,
+            processes,
         };
-        (rec, [r.table(), r.table()])
+        (rec, messages)
     }
 }
 
@@ -1331,6 +1351,9 @@ mod tests {
             server_open: true,
             generation: 3,
             inbox: [b"abc", b""],
+            asked: [512, 0],
+            default_wait: -500_000,
+            processes: [8, 12],
         }
         .write(&mut w, &wide("\\GALA\\PIPE"), [&[1, 2], &[]])
         .unwrap();
@@ -1485,6 +1508,7 @@ mod tests {
         assert_eq!((pipe.index, pipe.conn, pipe.generation, pipe.quota), (1, 1, 3, [4096, 8192]));
         assert!(pipe.message_type && pipe.server_open);
         assert_eq!(pipe.inbox, [&b"abc"[..], &b""[..]]);
+        assert_eq!((pipe.asked, pipe.default_wait, pipe.processes), ([512, 0], -500_000, [8, 12]));
         assert_eq!(pipe.name.to_vec().unwrap(), wide("\\GALA\\PIPE"));
         let lengths: Vec<_> = messages[0].iter().map(|mut m| m.u64()).collect();
         assert_eq!((lengths, messages[1].len()), (vec![1, 2], 0));

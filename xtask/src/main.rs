@@ -408,6 +408,12 @@ const USER_DLLS: &[Dll] = &[
     // NetworkListManager (netprofm_test; Word asks for its class object
     // while it starts up and dies of an unregistered class).
     Dll { package: "netprofm", file: "netprofm.dll", exported_as: "testnetprofm.dll" },
+    // propsys.dll: the property system's PROPVARIANT helpers and its store
+    // in memory (browser_setup_test; Chromium's setup.exe imports it).
+    Dll { package: "propsys", file: "propsys.dll", exported_as: "testpropsys.dll" },
+    // cabinet.dll: the File Decompression Interface (cabinet_test;
+    // Chromium's mini_installer.exe unpacks its setup.exe with it).
+    Dll { package: "cabinet", file: "cabinet.dll", exported_as: "testcabinet.dll" },
     // mmdevapi.dll and audioses.dll: WASAPI's endpoints (the class
     // MMDeviceEnumerator) and its shared-mode audio client on the
     // kernel's mixer (audio_test; ARCHITECTURE "Sound").
@@ -542,6 +548,11 @@ const USER_DLLS_X86: &[Dll] = &[
     Dll { package: "iphlpapi", file: "iphlpapi.dll", exported_as: "testiphlpapi32.dll" },
     // wldp (ODT's setup.exe loads it to check for S mode).
     Dll { package: "wldp", file: "wldp.dll", exported_as: "testwldp32.dll" },
+    // propsys (32-bit installers import it as 64-bit ones do).
+    Dll { package: "propsys", file: "propsys.dll", exported_as: "testpropsys32.dll" },
+    // cabinet (32-bit installers unpack themselves with it;
+    // wow64_cabinet_test).
+    Dll { package: "cabinet", file: "cabinet.dll", exported_as: "testcabinet32.dll" },
     // msi (ODT's setup.exe delay-loads it by ordinal; wow64_msi_test).
     Dll { package: "msi", file: "msi.dll", exported_as: "testmsi32.dll" },
     // webservices (ODT's setup.exe delay-loads it to read the
@@ -2308,6 +2319,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     // imported: it is here because the registry points at it.
     ("mlang_test", "mlang.dll", "Windows/System32"),
     ("mlang_test", "user/bin/mlang_test.exe", "gala"),
+    ("browser_setup_test", "ntdll.dll", "Windows/System32"),
+    ("browser_setup_test", "kernel32.dll", "Windows/System32"),
+    ("browser_setup_test", "msvcrt.dll", "Windows/System32"),
+    ("browser_setup_test", "ole32.dll", "Windows/System32"),
+    ("browser_setup_test", "propsys.dll", "Windows/System32"),
+    ("browser_setup_test", "advapi32.dll", "Windows/System32"),
+    ("browser_setup_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("browser_setup_test", "user/bin/browser_setup_test.exe", "gala"),
     ("netprofm_test", "ntdll.dll", "Windows/System32"),
     ("netprofm_test", "kernel32.dll", "Windows/System32"),
     ("netprofm_test", "msvcrt.dll", "Windows/System32"),
@@ -2565,6 +2584,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pk_install_inno", "msctf.dll", "Windows/System32"),
     // The UCRT: gala's ucrtbase.dll, in System32 as on Windows.
     ("pk_install_inno", "ucrtbase.dll", "Windows/System32"),
+    // pk_install_chromium: Chromium's installer in the snapshot's mirror.
+    // It, its setup.exe and the browser load what they will of the system
+    // (FULL_SYSTEM_SCENARIOS).
+    (
+        "pk_install_chromium",
+        "target/prebuilt/chromium-installer/mini_installer.exe",
+        "pk_source/installers",
+    ),
     // pk_install_https: `gala install` downloads over winhttp from
     // schannel_test's Nginx (MODULE_SETS), which serves the package; the
     // machine root store holds the public CA bundle beside the test CA.
@@ -4022,6 +4049,13 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_wintrust_test", "user/roots/microsoft-roots.pem", "Windows/System32/gala/roots"),
     ("wow64_wintrust_test", "target/prebuilt/odt/setup.exe", "gala"),
     // SetupIterateCabinetW (user/setupcab_test), x64 and x86.
+    ("cabinet_test", "ntdll.dll", "Windows/System32"),
+    ("cabinet_test", "kernel32.dll", "Windows/System32"),
+    ("cabinet_test", "cabinet.dll", "Windows/System32"),
+    ("wow64_cabinet_test", "wow64.dll", "Windows/System32"),
+    ("wow64_cabinet_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_cabinet_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_cabinet_test", "x86/cabinet.dll", "Windows/SysWOW64"),
     ("setupcab_test", "ntdll.dll", "Windows/System32"),
     ("setupcab_test", "kernel32.dll", "Windows/System32"),
     ("setupcab_test", "setupapi.dll", "Windows/System32"),
@@ -4625,6 +4659,7 @@ const USER_PROGRAMS: &[&str] = &[
     "wintrust_test",
     "cab_probe",
     "setupcab_test",
+    "cabinet_test",
     "svc_test",
     "svcrun_test",
     "msxml_test",
@@ -4678,6 +4713,7 @@ const USER_PROGRAMS_X86: &[&str] = &[
     "wow64_threadpool_test",
     "wow64_wintrust_test",
     "wow64_setupcab_test",
+    "wow64_cabinet_test",
     "wow64_svc_test",
     "wow64_svcrun_test",
     "wow64_msxml_test",
@@ -8432,6 +8468,7 @@ const ARM64_TWINS: &[&str] = &[
     "uac_manifest_test",
     "uac_manifest_user",
     "setupcab_test",
+    "cabinet_test",
     "msi_test",
     "webservices_test",
     "rstrtmgr_test",
@@ -12437,6 +12474,24 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // `gala install` of Chromium as the Start menu's tile installs it
+        // (winget-pkgs' manifest Hibbiki.Chromium; its installer from the
+        // snapshot's mirror): mini_installer.exe unpacks setup.exe and the
+        // browser's archive, setup.exe installs per user under
+        // %LOCALAPPDATA% and registers it; then the installed browser
+        // prints a page.
+        name: "pk_install_chromium",
+        cmdline: "qemu_exit logtee=C:/Users/gala/AppData/Local/gala/logs run=pk_install_test.exe args=chromium \
+                  dump=C:/Users/gala/AppData/Local/Temp/chromium_installer.log",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "mini_installer.exe\" /silent /install",
+            "installed id=Hibbiki.Chromium version=159.0.8154.113",
+            "pk_install_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // WOW64 stage 4 under ROADMAP PK: `gala install` of an x86 Inno
         // Setup installer (Inno Setup 6.5.4's own; winget-pkgs' manifest
         // JRSoftware.InnoSetup, whose installers are all x86, chosen on
@@ -13535,6 +13590,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=wintrust_test.exe args=require",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["wintrust_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // cabinet.dll's FDI functions (user/cabinet_test) with Windows'
+        // answers: what the program is told and when, MSZIP and LZX,
+        // files skipped, every way it can go wrong.
+        name: "cabinet_test",
+        cmdline: "qemu_exit run=cabinet_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["cabinet_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same through WOW64 (user/cabinet_test built for x86).
+        name: "wow64_cabinet_test",
+        cmdline: "qemu_exit run=wow64_cabinet_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_cabinet_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // SetupIterateCabinetW (user/setupcab_test): Wine's setupcab.c
@@ -15066,6 +15137,17 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=mlang_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["mlang_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // BR: what Chromium's installer calls that gala lacked, with
+        // Windows' answers: listing a module's resources, propsys'
+        // PROPVARIANT helpers and store in memory, a process under another
+        // token, waiting for a pipe's instance and the pipes' own facts
+        // (user/browser_setup_test/main.c, mingw).
+        name: "browser_setup_test",
+        cmdline: "qemu_exit run=browser_setup_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["browser_setup_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // OF: the Network List Manager (netprofm.dll) as Windows serves
@@ -21363,6 +21445,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("pk_install_machine", "pk_install_test"),
     ("pk_install_inno", "pk_install_test"),
     ("pk_install_inno", "pk_install_inno"),
+    ("pk_install_chromium", "pk_install_test"),
+    ("pk_install_chromium", "pk_install_chromium"),
     ("pk_install_inno32", "pk_install_test"),
     ("pk_install_inno32", "wow64_inno"),
     ("pk_install_inno32", "pk_install_inno32"),
@@ -21623,6 +21707,7 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "install_second_disk",
     "install_free_space",
     "install_free_space_esp",
+    "pk_install_chromium",
     "office_install",
     "office_install_gui",
     "office_install_local",
@@ -22627,6 +22712,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_threadpool_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_wintrust_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_setupcab_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_cabinet_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_combase_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_svc_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_msxml_test", "32-bit code (WOW64): its segments are the kernel's GDT"),

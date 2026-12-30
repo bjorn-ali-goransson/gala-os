@@ -607,14 +607,6 @@ pub extern "system" fn GetPackagePathByFullName(
     ERROR_NOT_FOUND
 }
 
-/// GetNamedPipeServerProcessId: gala's pipes do not record their server
-/// process yet (reported; ERROR_NOT_SUPPORTED).
-#[unsafe(no_mangle)]
-pub extern "system" fn GetNamedPipeServerProcessId(_pipe: Handle, _id: *mut u32) -> Bool {
-    unsupported(b"kernel32.dll!GetNamedPipeServerProcessId", 0);
-    fail_with(ERROR_NOT_SUPPORTED, FALSE)
-}
-
 /// Wow64GetThreadContext: not yet (a 64-bit debugger's view of a 32-bit
 /// thread: ThreadWow64Context, ROADMAP WOW); fails as for a native thread.
 #[unsafe(no_mangle)]

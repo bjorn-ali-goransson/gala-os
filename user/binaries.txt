@@ -15,6 +15,7 @@
 # checked-in executable (but user/lx/bin's, lx-expect's) is here.
 
 # user/bin: gala's C, C++ and C# tests and the third-party programs.
+user/bin/browser_setup_test.exe      build user/browser_setup_test/build.sh
 user/bin/busybox.exe                 build user/busybox/build.sh
 user/bin/cfgmgr32_test.exe           build user/cfgmgr32_test/build.sh
 user/bin/comctl32_test.exe           build user/comctl32_test/build.sh

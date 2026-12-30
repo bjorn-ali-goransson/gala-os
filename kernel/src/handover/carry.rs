@@ -1099,6 +1099,9 @@ impl Programs {
                 server_open: c.server_open,
                 generation: c.generation,
                 inbox: [&c.inbox[0], &c.inbox[1]],
+                asked: c.asked,
+                default_wait: c.default_wait,
+                processes: [c.server_process, c.client_process],
             }
             .write(w, &c.name, [&c.messages[0], &c.messages[1]])?;
         }
@@ -1674,6 +1677,10 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
             generation: p.generation,
             inbox: [copy(p.inbox[0])?, copy(p.inbox[1])?],
             messages: [lengths(&messages[0])?, lengths(&messages[1])?],
+            asked: p.asked,
+            default_wait: p.default_wait,
+            server_process: p.processes[0],
+            client_process: p.processes[1],
         };
         pipes.try_push((p.index, pipe::adopt(carried)?)).map_err(no_memory)
     })?;

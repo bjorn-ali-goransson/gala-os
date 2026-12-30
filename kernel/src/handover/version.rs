@@ -119,6 +119,9 @@ const fn present(tag: u32, name: &'static str, writes: u16, must_read: u16) -> K
 ///   the APCs (empty while gala uses FXSAVE; a writer that fills it marks
 ///   the section must_read 3, `programs::threads_must_read`).
 /// - TIMERS 2: the timer's APC (must_read 2: losing it loses a call).
+/// - PIPES 2: the quotas as asked for, the time WaitNamedPipe waits by
+///   default, the processes at the two ends (a version-1 reader reports the
+///   larger quotas and no processes).
 /// - NET 1, SOCKETS 1 (milestone (e)): the TCP stack and the programs'
 ///   sockets, written only when a program holds a socket. SOCKETS 2: UDP
 ///   sockets and datagram requests (must_read 2 only when the record holds
@@ -162,7 +165,7 @@ pub const KINDS: [Kind; 40] = [
     kind(tag::HANDLES, "HANDLES", 1, 0, true),
     kind(tag::IMAGE_SECTIONS, "IMAGE_SECTIONS", 1, 0, true),
     kind(tag::FILE_SECTIONS, "FILE_SECTIONS", 1, 0, true),
-    kind(tag::PIPES, "PIPES", 1, 0, true),
+    kind(tag::PIPES, "PIPES", 2, 0, true),
     kind(tag::PIPE_ENDS, "PIPE_ENDS", 1, 0, true),
     kind(tag::KEYED_EVENTS, "KEYED_EVENTS", 1, 0, true),
     kind(tag::SECURITY, "SECURITY", 1, 0, true),

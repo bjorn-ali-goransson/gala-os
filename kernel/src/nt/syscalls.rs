@@ -6648,11 +6648,20 @@ impl Call<'_> {
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
                 != 0;
-            let client = tri!(token_calls::client_token(self, attrs_ptr));
-            let end = tri!(super::pipe::open_client(&name, synchronous, Some(client)));
-            let Ok(object) = KObject::new(ObjectBody::Pipe(end)) else {
-                return NtStatus::NO_MEMORY;
+            let body = if matches!(name[..], [] | [namespace::BACKSLASH]) {
+                // The pipes' file system itself, for FSCTL_PIPE_WAIT.
+                ObjectBody::NamedPipeDevice
+            } else {
+                let client = tri!(token_calls::client_token(self, attrs_ptr));
+                let id = self.process.id as u32;
+                ObjectBody::Pipe(tri!(super::pipe::open_client(
+                    &name,
+                    synchronous,
+                    Some(client),
+                    id
+                )))
             };
+            let Ok(object) = KObject::new(body) else { return NtStatus::NO_MEMORY };
             (object, file::FILE_OPENED)
         } else {
             // Links on the way are followed, and at the end unless the
@@ -6705,8 +6714,7 @@ struct OpenRequest {
 ///   NamedPipeType, ReadMode, CompletionMode, MaximumInstances,
 ///   InboundQuota, OutboundQuota, *DefaultTimeout): an instance below
 ///   `\Device\NamedPipe` (see nt/pipe.rs). CompletionMode
-///   (FILE_PIPE_COMPLETE_OPERATION) and the timeout are accepted and not
-///   used.
+///   (FILE_PIPE_COMPLETE_OPERATION) is accepted and not used.
 fn nt_create_named_pipe_file(call: &mut Call<'_>) -> NtStatus {
     let (out, access, attrs_ptr, iosb) =
         (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2), arg!(call, 3));
@@ -6718,7 +6726,16 @@ fn nt_create_named_pipe_file(call: &mut Call<'_>) -> NtStatus {
     {
         return NtStatus::INVALID_PARAMETER;
     }
+    let default_wait = match arg!(call, 13) {
+        0 => 0,
+        p => match call.read_u64(p) {
+            Ok(v) => v as i64,
+            Err(_) => return NtStatus::ACCESS_VIOLATION,
+        },
+    };
     let options = super::pipe::ServerOptions {
+        default_wait: if default_wait == 0 { super::pipe::DEFAULT_WAIT } else { default_wait },
+        process: call.process.id as u32,
         inbound,
         outbound,
         max_instances,
@@ -6732,7 +6749,7 @@ fn nt_create_named_pipe_file(call: &mut Call<'_>) -> NtStatus {
     let Some(name) = tri!(call.pipe_name(attrs_ptr)) else {
         return NtStatus::OBJECT_NAME_INVALID;
     };
-    if name.is_empty() {
+    if matches!(name[..], [] | [namespace::BACKSLASH]) {
         return NtStatus::OBJECT_NAME_INVALID;
     }
     let end = tri!(super::pipe::create_server(&name, &options));
@@ -6766,6 +6783,12 @@ const FSCTL_PIPE_IMPERSONATE: u32 = 0x0011_001c;
 /// FSCTL_PIPE_TRANSCEIVE (TransactNamedPipe): the input buffer written as
 /// one message, one message read into the output buffer.
 const FSCTL_PIPE_TRANSCEIVE: u32 = 0x0011_c017;
+/// FSCTL_PIPE_WAIT (WaitNamedPipe), on `\Device\NamedPipe\` itself.
+const FSCTL_PIPE_WAIT: u32 = 0x0011_0018;
+/// FSCTL_PIPE_GET_PIPE_ATTRIBUTE and FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE:
+/// the value of the attribute the input names.
+const FSCTL_PIPE_GET_PIPE_ATTRIBUTE: u32 = 0x0011_0028;
+const FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: u32 = 0x0011_0030;
 
 /// FSCTL_SET_REPARSE_POINT, FSCTL_GET_REPARSE_POINT and
 /// FSCTL_DELETE_REPARSE_POINT: a file's or directory's reparse point
@@ -6898,6 +6921,88 @@ fn reparse_fsctl(
     }
 }
 
+/// FSCTL_PIPE_WAIT: FILE_PIPE_WAIT_FOR_BUFFER { LARGE_INTEGER Timeout;
+/// ULONG NameLength; BOOLEAN TimeoutSpecified; WCHAR Name[]; }, the name
+/// relative to the pipes' directory. It waits in the call, whatever the
+/// handle was opened for.
+fn pipe_wait(call: &Call<'_>, iosb: u64) -> NtStatus {
+    const NAME: usize = 14;
+    let (input, length) = (arg!(call, 6), arg!(call, 7) as u32 as usize);
+    let mut head = [0u8; NAME];
+    if length < NAME {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    if call.process.read(input, &mut head).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let timeout = i64::from_le_bytes([
+        head[0], head[1], head[2], head[3], head[4], head[5], head[6], head[7],
+    ]);
+    let bytes = u32::from_le_bytes([head[8], head[9], head[10], head[11]]) as usize;
+    if bytes == 0 || bytes % 2 == 1 || bytes > length - NAME || bytes > usize::from(u16::MAX) {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let mut raw = Vec::new();
+    let mut name = Vec::new();
+    if raw.try_reserve_exact(bytes).is_err() || name.try_reserve_exact(bytes / 2 + 1).is_err() {
+        return NtStatus::NO_MEMORY;
+    }
+    raw.resize(bytes, 0);
+    if call.process.read(input + NAME as u64, &mut raw).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    // An instance's name has the `\\` that follows the device's.
+    if raw[..2] != namespace::BACKSLASH.to_le_bytes() {
+        tri!(name.try_push(namespace::BACKSLASH).map_err(|_| NtStatus::NO_MEMORY));
+    }
+    name.extend(raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+    let timeout = (head[12] != 0).then(|| super::wait::Timeout::from_nt(Some(timeout)));
+    let status = super::pipe::wait_for_instance(&name, timeout);
+    if status == NtStatus::SUCCESS {
+        tri!(call.write_iosb(iosb, status, 0));
+    }
+    status
+}
+
+/// FSCTL_PIPE_GET_PIPE_ATTRIBUTE (`connection` false: ServerProcessId) and
+/// FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE (ClientProcessId): a ULONG, named by
+/// a NUL-terminated string.
+fn pipe_attribute(
+    call: &Call<'_>,
+    end: &super::pipe::PipeEnd,
+    connection: bool,
+    iosb: u64,
+) -> NtStatus {
+    let (input, length) = (arg!(call, 6), arg!(call, 7) as u32 as usize);
+    let (out, out_len) = (arg!(call, 8), arg!(call, 9) as u32 as usize);
+    let mut name = [0u8; 32];
+    let Some(name) = name.get_mut(..length) else { return NtStatus::NOT_FOUND };
+    if call.process.read(input, name).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let Some(name) = name.strip_suffix(b"\0") else { return NtStatus::INVALID_PARAMETER };
+    let value = match (connection, &*name) {
+        (false, b"ServerProcessId") => Some(end.server_process()),
+        (true, b"ClientProcessId") => end.client_process(),
+        // One session's programs reach each other's pipes.
+        (false, b"ServerSessionId") => Some(call.process.session),
+        (true, b"ClientSessionId") => end.client_process().map(|_| call.process.session),
+        _ => {
+            super::ledger::record("NtFsControlFile", "pipe attribute", length as u64);
+            None
+        }
+    };
+    let Some(value) = value else { return NtStatus::NOT_FOUND };
+    if out_len < 4 {
+        return NtStatus::BUFFER_TOO_SMALL;
+    }
+    if call.process.write(out, &value.to_le_bytes()).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    tri!(call.write_iosb(iosb, NtStatus::SUCCESS, 4));
+    NtStatus::SUCCESS
+}
+
 /// A copy of `b`.
 fn owned(b: &[u8]) -> Result<Vec<u8>, NtStatus> {
     crate::mm::heap::try_to_vec(b).map_err(|_| NtStatus::NO_MEMORY)
@@ -6906,7 +7011,8 @@ fn owned(b: &[u8]) -> Result<Vec<u8>, NtStatus> {
 /// NtFsControlFile(FileHandle, Event, ApcRoutine, ApcContext,
 ///   *IoStatusBlock, FsControlCode, InputBuffer, InputBufferLength,
 ///   OutputBuffer, OutputBufferLength): FSCTL_PIPE_PEEK, _LISTEN,
-///   _DISCONNECT, _IMPERSONATE and _TRANSCEIVE on pipes.
+///   _DISCONNECT, _IMPERSONATE, _TRANSCEIVE and the attributes on pipes,
+///   _WAIT on their device.
 fn nt_fs_control_file(call: &mut Call<'_>) -> NtStatus {
     let entry = tri!(call.handle(Handle(arg!(call, 0))));
     let (iosb, code, out, out_len) =
@@ -6923,6 +7029,9 @@ fn nt_fs_control_file(call: &mut Call<'_>) -> NtStatus {
     if matches!(entry.object.body, ObjectBody::VolumeFile(_)) && code == FSCTL_GET_REPARSE_POINT {
         // A volume cannot be a reparse point.
         return NtStatus::NOT_A_REPARSE_POINT;
+    }
+    if matches!(entry.object.body, ObjectBody::NamedPipeDevice) && code == FSCTL_PIPE_WAIT {
+        return pipe_wait(call, iosb);
     }
     let ObjectBody::Pipe(end) = &entry.object.body else {
         super::ledger::record("NtFsControlFile", "file system control", u64::from(code));
@@ -6991,6 +7100,12 @@ fn nt_fs_control_file(call: &mut Call<'_>) -> NtStatus {
             return status;
         }
         FSCTL_PIPE_PEEK => {}
+        FSCTL_PIPE_GET_PIPE_ATTRIBUTE | FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE => {
+            let connection = code == FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE;
+            return pipe_attribute(call, end, connection, iosb);
+        }
+        // Not an instance's: the device's.
+        FSCTL_PIPE_WAIT => return NtStatus::ILLEGAL_FUNCTION,
         _ => {
             super::ledger::record("NtFsControlFile", "pipe control", u64::from(code));
             return NtStatus::INVALID_DEVICE_REQUEST;

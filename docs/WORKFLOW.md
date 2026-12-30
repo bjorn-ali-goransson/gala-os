@@ -5932,8 +5932,8 @@ about a minute under TCG. Read, in order:
 - **The test packages** are made by `python3 -I
   user/pk_install_test/make_source.py` (zips of `user/bin/hello.exe`,
   SHA-256s written into the manifests; `export-tests` reruns it).
-  `manifests/b` and `manifests/j` are real winget-pkgs manifests (leave
-  them; THIRD_PARTY.md).
+  `manifests/b`, `manifests/h` and `manifests/j` are real winget-pkgs
+  manifests (leave them; THIRD_PARTY.md).
 - **Installer packages (Inno, NSIS, exe; `install::exe`)**: the NSIS
   test installers are built from `user/pk_install_test/nsis/pknsis.nsi`
   by make_source.py with `makensis` (`apt install nsis`; Debian's package

@@ -6550,8 +6550,28 @@ Pipes report FILE_DEVICE_NAMED_PIPE (GetFileType: FILE_TYPE_PIPE).
   be missed; message read mode only (STATUS_INVALID_PIPE_STATE), unread
   data in the pipe is STATUS_PIPE_BUSY; asynchronous handles complete it
   later like a read (`pipe_test`).
-- Not done: WaitNamedPipe (FSCTL_PIPE_WAIT), PIPE_NOWAIT (recorded), pipe
-  security (pipes are not access-checked).
+- **FSCTL_PIPE_WAIT** (WaitNamedPipe; `browser_setup_test`) goes to the
+  device itself, `\Device\NamedPipe\`, which opens as an object of its
+  own: it returns once an instance of the name listens, at once if one
+  does (another client may still take it first), with STATUS_IO_TIMEOUT
+  when none did in time (the DefaultTimeout the name's oldest instance
+  was created with if the caller names none; 50 ms if that names none)
+  and with STATUS_OBJECT_NAME_NOT_FOUND without an instance, also when
+  the last one goes meanwhile. A waiter is an event on one list, put
+  there before it looks: every creation, listen and close of an instance
+  sets them all, and each looks for its name again. It waits in the call
+  whatever the handle was opened for, and a handover's programs make the
+  call again.
+- **What a pipe says of itself**: FilePipeLocalInformation reports the
+  quotas as the creator asked for them, 0 included (GetNamedPipeInfo;
+  the queues hold 4 KiB at least), and the attributes ServerProcessId
+  and ClientProcessId (FSCTL_PIPE_GET_PIPE_ATTRIBUTE and
+  _CONNECTION_ATTRIBUTE: GetNamedPipeServerProcessId and
+  GetNamedPipeClientProcessId) the processes that made its two ends: the
+  client's stays after the client closed and goes with the disconnect
+  (STATUS_NOT_FOUND). Another attribute is a row in the ledger.
+- Not done: PIPE_NOWAIT (recorded), pipe security (pipes are not
+  access-checked).
 
 ### Time and KUSER_SHARED_DATA
 
@@ -6989,6 +7009,11 @@ SECURITY.md phase S1 holds the model; the kernel side is
   either the caller's own lineage (a restricted or duplicated version of
   its token) or an enabled SeAssignPrimaryTokenPrivilege
   (STATUS_PRIVILEGE_NOT_HELD), as CreateProcessAsUser documents.
+  CreateProcessWithTokenW asks for SeImpersonatePrivilege
+  (ERROR_PRIVILEGE_NOT_HELD) and is then CreateProcessAsUserW: Windows'
+  Secondary Logon service starts the program for a caller that may only
+  impersonate, gala's caller does itself and needs the right to assign a
+  primary token too (LOGON_WITH_PROFILE is recorded, no profile loaded).
   kernel32's CreateProcessAsUserW enables SeAssignPrimaryTokenPrivilege
   for the call and restores it (a service holds it disabled).
 - **Services** (0x7f16-0x7f1e, 0x7f23):
@@ -7717,8 +7742,8 @@ ships each under its own name).
 | crypto | bcrypt, bcryptprimitives, ncrypt, crypt32 |
 | networking | ws2_32 ("ws2_32.dll"), mswsock (forwarders to ws2_32), wsock32 (Winsock 1.1: forwarders to ws2_32 with the standard ordinals), iphlpapi, winhttp, wininet, urlmon, dhcpcsvc, netapi32, mpr, wldap32 |
 | UI | user32, gdi32, comctl32, comdlg32, uxtheme, msimg32, riched20, msftedit, oleacc, uiautomationcore ("Windows on the screen", "UI Automation"), msctf (input scopes, "Other DLLs"), gdiplus (GDI+'s flat API: bitmaps, PNG, solid fills, "Other DLLs"), windows.ui (Windows.UI.ViewManagement.UISettings, "Other DLLs") |
-| COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, mlang (Multi Language Support's code-page, script and font-link tables, "mlang"), appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages), windows.storage (Windows.Security.EnterpriseData.ProtectionPolicyManager's factory) |
-| other | winmm, mmdevapi and audioses (WASAPI's endpoints and shared-mode audio client over the kernel's mixer, "Sound"), powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force) |
+| COM, shell | ole32, combase (forwarders to ole32), oleaut32, rpcrt4, shell32, shlwapi, xmllite, msxml6, mlang (Multi Language Support's code-page, script and font-link tables, "mlang"), appxdeploymentclient (Windows.Management.Deployment.PackageManager with no packages), windows.storage (Windows.Security.EnterpriseData.ProtectionPolicyManager's factory), propsys (PROPVARIANT helpers and the property store in memory, "propsys") |
+| other | winmm, mmdevapi and audioses (WASAPI's endpoints and shared-mode audio client over the kernel's mixer, "Sound"), powrprof, version, dbghelp, pdh, setupapi, odbc32, xolehlp, webservices (Windows Web Services' XML reader, "Other DLLs"), wintrust, clusapi, resutils, msi (Windows Installer: nothing installed, and reading a database, "Other DLLs"), rstrtmgr (the Restart Manager, "Other DLLs"), wofutil (the Windows Overlay Filter's API: no filter, "Other DLLs"), sppc (the Software Protection Platform's client over gala's license store, "Other DLLs"), slc (the Software Licensing Client, sppc's API under its older name, "Other DLLs"), wldp (Windows Lockdown Policy: unlocked, no policy in force), cabinet (the File Decompression Interface, "cabinet") |
 
 Programs in System32 beside the DLLs: `user/conhost` (conhost.exe,
 "Consoles") and `user/cmd` (cmd.exe, "Other DLLs and programs").
@@ -8498,9 +8523,15 @@ ntdll imports.
   resource directory (type, name, language; ids, case-insensitive names,
   "#n"); an HRSRC is the data entry's address, LoadResource and
   LockResource give the data inside the mapped image. The manifest read
-  for the reported version uses the same walk, and so does
-  EnumResourceLanguagesW (a resource's languages in directory order;
-  ERROR_RESOURCE_TYPE/NAME_NOT_FOUND). Writing resources
+  for the reported version uses the same walk, and so do the listings
+  EnumResourceTypesW, EnumResourceNamesW and EnumResourceLanguagesW with
+  their Ex forms (`browser_setup_test`): in directory order, which is
+  names before ids, both ascending, a name as the resource compiler
+  wrote it (upper case), an id as MAKEINTRESOURCE, the type passed on as
+  the caller gave it. The callback's FALSE ends one: FALSE with
+  ERROR_RESOURCE_ENUM_USER_STOP; what is not there is
+  ERROR_RESOURCE_DATA/TYPE/NAME_NOT_FOUND. gala's modules have no .mui
+  files, so the Ex forms' flags choose nothing. Writing resources
   (BeginUpdateResourceW, UpdateResourceW, EndUpdateResourceW: rewriting
   a PE's resource section) is not there: they are stubs, which Inno
   Setup's compiler imports and calls when it makes a Setup.
@@ -11526,7 +11557,7 @@ of their own, clients of it) is the yardstick.
   process registered already, measured on 26200, issue #63) and its
   listener thread. Invariant: a listening instance always exists, since the
   listener creates the next instance before it waits on the current one
-  (gala has no WaitNamedPipe, so a client finding none would fail). Each
+  (so a client never has to wait for one, or miss the endpoint). Each
   connection has a thread reading its PDUs; a bind accepts an interface
   that is registered (or the management interface) over NDR. Requests
   are dispatched through the interface's dispatch table under
@@ -11615,6 +11646,53 @@ of their own, clients of it) is the yardstick.
   user_marshal, interface pointers, unions, conformant structures,
   structures by value on the server, transmit_as/represent_as,
   expression callbacks, comm/fault status parameters, the x86 build.
+
+### cabinet (the File Decompression Interface)
+
+`user/cabinet` is gala's cabinet.dll: FDICreate, FDIIsCabinet, FDICopy
+and FDIDestroy (fdi.h), with which installers unpack the cabinets they
+carry (Chromium's mini_installer.exe takes its setup.exe out of one).
+The program does all input and output through the callbacks it hands
+over, so everything it can observe is part of the interface: which
+notification comes when and with which fields, that the cabinet is
+opened twice (once for its directory, once for its data), the numbers in
+the error block. `cabinet_test` holds that to Windows' answers in about
+35 cases, damaged cabinets included, on x64 and x86.
+
+- **The format** is galapkg's (`cab.rs`, "Installing software"), whose
+  reader is made of pieces two readers share: `Header`, `Reserve`,
+  `Folder`, `Entry` and `Block` parse what is on disk, `Unpacker` turns
+  a folder's blocks into its data one by one (MSZIP, LZX, stored).
+  `Cabinet` puts them over a cabinet in memory, cabinet.dll over the
+  program's read callback.
+- **Memory**: a block at a time. Of what a folder became, five windows of
+  32 KiB are kept (`KEPT`): a block may reach back one, and the rest saves
+  moving it at every block. Files follow one another in a folder, so the
+  stream goes on from file to file; for one that lies behind what is
+  kept, the folder is unpacked from its start again.
+- **Errors** say at which stage it was: 1 the cabinet does not open, 2 no
+  cabinet's header, 3 another version than 1.3 (the type is the version),
+  4 a file entry, a folder or a block that is not whole or fails its
+  checksum, 5 no memory, 6 a compression there is not, 7 a block that
+  does not unpack, 8 the target does not take the data, 11 a callback
+  answered -1. Each kind of damage is a row in the ledger with the place
+  in the cabinet, which the error block does not say.
+- Not here, each a row in the ledger when a program asks: files that go
+  on in another cabinet (refused as damaged), Quantum compression,
+  FDITruncateCabinet, making cabinets (FCI) and the compression functions
+  of Windows 8 (CreateCompressor, Decompress...).
+
+### propsys (the property system)
+
+`user/propsys` is gala's propsys.dll, as far as programs import it:
+PROPVARIANTs made of a class id (InitPropVariantFromCLSID) and of strings
+(InitPropVariantFromStringVector), whose copies are the task allocator's
+as PropVariantClear frees them, and the property store in memory
+(PSCreateMemoryPropertyStore: IPropertyStore, IAgileObject), which keeps
+a copy of each value; a property set to VT_EMPTY stays, empty.
+`browser_setup_test` has Windows' answers. Not here: the property schema
+(PSGetPropertyKeyFromName and what builds on it), conversions between
+variants, the store's other interfaces: rows in the ledger.
 
 ### Other DLLs and programs
 
@@ -20897,7 +20975,8 @@ host-tested, not yet called by gala.exe.
     ([MS-OLEPS]: code page, title, subject, author, template, revision =
     package code, page count = installer version, word count = source
     flags, security).
-- `cab`: cabinets ([MS-CAB]): header with reserved areas and the
+- `cab`: cabinets ([MS-CAB]; the pieces are shared with cabinet.dll,
+  "cabinet"): header with reserved areas and the
   previous/next names skipped, folders, files, data blocks with their
   checksum checked when not 0; compression none, MSZIP ([MS-MCI]: `CK`
   + a deflate stream per block, the window carried over: miniz_oxide's
@@ -30752,7 +30831,7 @@ older entries).
 | 25 | HANDLES | per process: (handle value, object id, granted access, attributes) |
 | 26 | IMAGE_SECTIONS | per image section (an executable or DLL): id, name, the digest of its layout (`ImageLayout::digest`, FNV-1a over the laid-out bytes and the base), size, the image's alternative base (0: none), the file's volume path. The next kernel lays the file out again (the image cache; the system ntdll's own section when it is that file), refuses a different digest (STATUS_INVALID_IMAGE_HASH) and takes the alternative base again (`adopt_dynamic`: later ones are handed out below it) |
 | 27 | FILE_SECTIONS | per data section on a file: id, name, size, protection, the file object's id (FILES): mapped again from the file. Only read-only or copy-on-write sections (a writable view's writes are in the file's pages, which the next kernel reads again from the disk or the boot module) |
-| 28, 29 | PIPES, PIPE_ENDS | per pipe: its number, the instance's name if clients can still open it, max instances, type, quotas, connection state and generation, both directions' queued bytes and message lengths; per end object: the pipe, server or client, its connection, synchronous, read mode, notification modes. Waiting threads make their calls again |
+| 28, 29 | PIPES, PIPE_ENDS | per pipe: its number, the instance's name if clients can still open it, max instances, type, quotas, connection state and generation, both directions' queued bytes and message lengths; v2: the quotas as asked for, the time WaitNamedPipe waits by default, the processes at the two ends (an older writer's: the queues' quotas, 50 ms, none); per end object: the pipe, server or client, its connection, synchronous, read mode, notification modes. Waiting threads make their calls again |
 | 30 | KEYED_EVENTS | keyed event objects (id, name); their unpaired waiters make their calls again |
 | 31 | SECURITY | objects' assigned security descriptors (id, self-relative bytes) |
 | 32 | TOKENS | access tokens as data: id, primary or impersonation (level), token id and lineage, user, groups, privileges, restricting SIDs, primary group, owner, default DACL, logon id, modified id, session, elevation type, source, sandbox-inert. Processes' primary tokens (privilege changes kept), threads' impersonation tokens, token handles |

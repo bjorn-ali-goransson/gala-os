@@ -11641,8 +11641,7 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
     re-check; an atomic SignalObjectAndWait; the thread pool's
     persistent callbacks (TP_CALLBACK_ENVIRON's Persistent, recorded)
     and ntdll's Tp* exports (gala's pool is kernel32's).
-  - Pipes: WaitNamedPipe, TransactNamedPipe, PIPE_NOWAIT, pipe
-    security, asynchronous writes that pend.
+  - Pipes: PIPE_NOWAIT, pipe security.
   - Access checks for processes, threads, pipes, devices and traversal;
     labels on objects a low-integrity token creates; SetSecurityInfo's
     inheritance propagation; auditing.

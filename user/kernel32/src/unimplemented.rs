@@ -17,7 +17,6 @@ gala_stubs::unimplemented_exports!("kernel32.dll":
     CreateFileMappingNumaW
     EnumResourceLanguagesA
     GetNamedPipeHandleStateA
-    GetNamedPipeInfo
     GetNumaNodeProcessorMaskEx
     GetSystemTimeAdjustment
     GetTapeParameters
@@ -38,8 +37,6 @@ gala_stubs::unimplemented_exports!("kernel32.dll":
     SetTapePosition
     TerminateJobObject
     VerLanguageNameW
-    WaitNamedPipeA
-    WaitNamedPipeW
     WriteConsoleOutputA
     WriteTapemark
     CopyFileA
@@ -49,7 +46,6 @@ gala_stubs::unimplemented_exports!("kernel32.dll":
     GetBinaryTypeW
     GetConsoleProcessList
     GetCurrentConsoleFontEx
-    GetNamedPipeClientProcessId
     GetNumberOfConsoleMouseButtons
     IdnToUnicode
     ReadConsoleOutputW
@@ -57,7 +53,6 @@ gala_stubs::unimplemented_exports!("kernel32.dll":
     SetComputerNameExW
     WriteConsoleInputW
     WriteConsoleOutputW
-    EnumResourceNamesW
     ReadConsoleOutputCharacterA
     // Inno Setup's Setup (Delphi's VCL) imports these.
 );
