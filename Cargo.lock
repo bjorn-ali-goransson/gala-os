@@ -1768,6 +1768,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "micro_kernel32"
+version = "0.1.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
