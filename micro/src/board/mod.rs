@@ -31,6 +31,7 @@ use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use gala_micro::BOARD_PAGES;
+use gala_micro::bar::Bar;
 use gala_micro::kernel::{Kernel, Platform};
 use gala_micro::mem::{PAGE, Page};
 
@@ -285,9 +286,11 @@ extern "C" fn main() -> ! {
     // SAFETY: the one reference to it; `main` runs once.
     let pool = unsafe { &mut *POOL.0.get() };
     let mut failed = 0;
+    let mut board = Board;
+    let mut bar = Bar::new(&mut board, 520);
     for (n, program) in PROGRAMS.iter().enumerate() {
         RUNNING.store(n as u32 + 1, Relaxed);
-        let outcome = Kernel::new(pool, &mut Board).run(program.name, program.file);
+        let outcome = Kernel::new(pool, &mut bar).run(program.name, program.file);
         failed += u32::from(outcome.status != 0);
         let (used, size) = stack_use();
         log!("{}: stack: {used} of {size} bytes used at most so far", program.name);
@@ -300,7 +303,8 @@ extern "C" fn main() -> ! {
 /// A build with GALA_MICRO_FAULT=<panic|stack|fault> breaks on purpose:
 /// `cargo xtask micro-test` reads the reports.
 fn trip() {
-    match option_env!("GALA_MICRO_FAULT") {
+    // Opaque, so that the rest of such a build is the ordinary one.
+    match core::hint::black_box(option_env!("GALA_MICRO_FAULT")) {
         Some("panic") => panic!("on purpose"),
         Some("stack") => {
             #[allow(unconditional_recursion)]

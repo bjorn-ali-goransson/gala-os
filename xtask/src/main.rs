@@ -60,6 +60,7 @@ mod lint;
 mod llama;
 mod lx_expect;
 mod mesa;
+mod micro;
 mod micro_rp2350;
 mod stub_audit;
 mod telemetry;
@@ -4945,6 +4946,12 @@ commands:
                files given) must decode to objdump's length
   x64jit-check the x64 JIT's A64 encoder (kernel/x64jit) against llvm-objdump:
                every golden word must disassemble to its text
+  micro-test   build gala micro (micro/) for a Cortex-M33 within the RP2350's RAM and
+               flash and run the programs of micro/programs.txt on it in QEMU:
+               micro-test [program...] [--opt-level=<s|z|1|2|3>]; for the
+               Raspberry Pi Pico 2 W: micro-test --rp2350 [program...] [--no-run]
+               writes its UF2 file (target/micro) and runs it in an emulator of
+               the chip (all the programs take it a quarter of an hour)
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
@@ -4959,9 +4966,6 @@ commands:
                their bundle; the URL it prints runs them] [--check: load it in
                Playwright's Chromium, check the desktop is drawn and
                run=hello.exe (or --run=) ends with status 0, then stop]
-  micro-test   gala micro (micro/) on a microcontroller: micro-test --rp2350
-               [<program>,...] [--no-run]: the Raspberry Pi Pico 2 W's image as
-               a UF2 file (target/micro), run in an emulator of the chip
   wasm-page    the page bundle the website publishes (module, the start menu's
                programs, loader, manifest.json): wasm-page <dir>
   fault-test   run programs in gala-um with failures injected (failpoint=);
@@ -5122,9 +5126,6 @@ fn main() -> ExitCode {
             args.iter().find_map(|a| a.strip_prefix("--x64wasm=")),
             args.iter().find_map(|a| a.strip_prefix("--workers=")),
         ),
-        Some("micro-test") if args.iter().any(|a| a == "--rp2350") => {
-            micro_rp2350::micro_test(&args[1..])
-        }
         Some("replay-test") => replay_test(release),
         Some("fault-test") => fault_test(
             release,
@@ -5169,6 +5170,7 @@ fn main() -> ExitCode {
         Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
         Some("qemu") => build_qemu(),
         Some("mesa") => mesa::cli(&args[1..]),
+        Some("micro-test") => micro::cli(&args[1..]),
         Some("llama") => llama::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),

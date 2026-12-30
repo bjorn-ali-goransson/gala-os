@@ -1,5 +1,6 @@
 //! The board's link: its linker script, and the programs its flash holds.
 //! A build for the host needs neither.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use std::path::Path;
 use std::{env, fs};
@@ -11,12 +12,14 @@ fn main() {
         return;
     }
     let here = env::var("CARGO_MANIFEST_DIR").expect("cargo sets it");
-    let script =
-        if env::var_os("CARGO_FEATURE_RP2350").is_some() { "rp2350.ld" } else { "an505.ld" };
+    let board = if env::var_os("CARGO_FEATURE_RP2350").is_some() { "rp2350" } else { "an505" };
+    let script = format!("{board}.ld");
     println!("cargo:rustc-link-arg-bins=-L{here}");
+    println!("cargo:rustc-link-arg-bins=-L{here}/{board}");
     println!("cargo:rustc-link-arg-bins=-T{script}");
     println!("cargo:rerun-if-changed={script}");
     println!("cargo:rerun-if-changed=sections.ld");
+    println!("cargo:rerun-if-changed={board}/hot.ld");
 
     // The programs of `programs.txt`, or those GALA_MICRO_PROGRAMS names
     // (separated by commas): `user/bin/<name>.exe`.

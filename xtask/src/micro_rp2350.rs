@@ -1,5 +1,5 @@
-//! `cargo xtask micro-test --rp2350 [<program>,...] [--no-run]`: gala micro
-//! for the Raspberry Pi Pico 2 and Pico 2 W (micro/src/board/rp2350.rs).
+//! `cargo xtask micro-test --rp2350 [program...] [--no-run]`: gala micro for
+//! the Raspberry Pi Pico 2 and Pico 2 W (micro/src/board/rp2350.rs).
 //!
 //! It builds the image, checks what the chip's boot ROM will ask of it,
 //! writes it as a UF2 file (target/micro/gala-micro-rp2350.uf2: hold the
@@ -18,10 +18,11 @@
 //! start (they are ready at once), voltages, and exact cycle counts.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::micro::{self, TARGET};
 use crate::{Result, cargo, target_dir};
 
 const EMULATOR: &str = "github.com/akhenakh/rp2350sim/cmd/rp2350sim";
@@ -43,15 +44,23 @@ const FLASH_MISS: u32 = (8 + 6 + 2 + 4 + 16) * 3;
 const WELL: &str = "micro: board: stopped, all well";
 const STOPPED: &str = "micro: board: stopped, ";
 
-pub fn micro_test(args: &[String]) -> Result {
-    let list = match args.iter().find(|a| !a.starts_with("--")) {
-        Some(names) => names.clone(),
-        None => fs::read_to_string("micro/programs.txt").map_err(|e| e.to_string())?,
-    };
-    let programs: Vec<&str> =
-        list.split([',', '\n']).map(str::trim).filter(|n| !n.is_empty()).collect();
+pub fn cli(args: &[String]) -> Result {
+    let mut programs = Vec::new();
+    let mut boot = true;
+    for arg in args.iter().filter(|a| *a != "--rp2350") {
+        if arg == "--no-run" {
+            boot = false;
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "micro-test: {arg}? usage: micro-test --rp2350 [program...] [--no-run]"
+            ));
+        } else {
+            programs.push(arg.trim_end_matches(".exe").to_string());
+        }
+    }
+    let programs = micro::programs(programs)?;
     let dir = target_dir().join("micro");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
 
     let elf = build(&programs)?;
     let parts = segments(&elf)?;
@@ -59,43 +68,46 @@ pub fn micro_test(args: &[String]) -> Result {
     let image = flash_image(&parts)?;
     check_image(&image)?;
     let file = dir.join("gala-micro-rp2350.uf2");
-    fs::write(&file, uf2(&image)).map_err(|e| format!("{}: {e}", file.display()))?;
-    // Beside it for a debugger, or for addresses in a fault's report.
-    let _ = fs::write(file.with_extension("elf"), &elf);
-    eprintln!(
-        "xtask: {}: {} programs, {} of {FLASH_SIZE} bytes of flash",
+    fs::write(&file, uf2(&image)).map_err(|e| format!("writing {file:?}: {e}"))?;
+    // Beside it for a debugger, and for the addresses in a fault's report.
+    let elf_file = file.with_extension("elf");
+    fs::write(&elf_file, &elf).map_err(|e| format!("writing {elf_file:?}: {e}"))?;
+    println!(
+        "micro-test: {}: {} programs, {} of {FLASH_SIZE} bytes of flash",
         file.display(),
         programs.len(),
         image.len()
     );
-    if args.iter().any(|a| a == "--no-run") {
+    if !boot {
         return Ok(());
     }
-    let log = run(&emulator()?, &file, &dir)?;
-    verdict(&programs, &log)?;
-    eprintln!("xtask: micro-test --rp2350: {} programs passed", programs.len());
-    if let Some((name, speed)) = speed(&log) {
-        eprintln!(
-            "xtask: {speed} x86 instructions a second in {name} (the emulator's cycles at 150 MHz: an estimate)"
-        );
+
+    let run = run(&emulator()?, &file, &dir)?;
+    if let Err(why) = verdict(&run, &programs) {
+        for line in micro::symbolize(&run.log, &micro::Sizes::read(&elf_file)?.symbols) {
+            eprintln!("{line}");
+        }
+        return Err(format!("{why}; the boot's log: {}{}", run.path.display(), run.report));
     }
+    report(&run.log, &programs);
+    println!("micro-test: ok: {} programs passed on the RP2350's emulator", programs.len());
     Ok(())
 }
 
-fn build(programs: &[&str]) -> Result<Vec<u8>> {
-    const TARGET: &str = "thumbv8m.main-none-eabi";
+fn build(programs: &[String]) -> Result<Vec<u8>> {
     let status = cargo()
-        .args(["build", "--package=gala_micro", "--bin=gala-micro", "--profile=micro"])
+        .args(["build", "--quiet", "--package=gala_micro", "--bin=gala-micro", "--profile=micro"])
         .args(["--features=rp2350", "--target", TARGET, "--target-dir"])
         .arg(target_dir())
         .env("GALA_MICRO_PROGRAMS", programs.join(","))
+        .env_remove("GALA_MICRO_FAULT")
         .status()
         .map_err(|e| format!("cargo: {e}"))?;
     if !status.success() {
-        return Err("gala micro does not build for the RP2350".into());
+        return Err("gala micro did not build for the RP2350 (above)".into());
     }
     let elf = target_dir().join(TARGET).join("micro/gala-micro");
-    fs::read(&elf).map_err(|e| format!("{}: {e}", elf.display()))
+    fs::read(&elf).map_err(|e| format!("reading {elf:?}: {e}"))
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -283,12 +295,21 @@ fn emulator() -> Result<PathBuf> {
     Ok(program)
 }
 
-/// Runs the UF2 file to the board's last line; shows and returns the
-/// console. The log and the emulator's own report stay in `dir`.
-fn run(emulator: &Path, file: &Path, dir: &Path) -> Result<String> {
-    let log = dir.join("rp2350.log");
+struct Run {
+    path: PathBuf,
+    /// The console, without the status bar.
+    log: String,
+    ended: bool,
+    /// The emulator's own words, if it did not end as asked.
+    report: String,
+}
+
+/// Runs the UF2 file to the board's last line and shows the console, which
+/// stays in `dir` with the emulator's own report.
+fn run(emulator: &Path, file: &Path, dir: &Path) -> Result<Run> {
+    let path = dir.join("rp2350.log");
     let report = dir.join("rp2350-emulator.log");
-    let errors = fs::File::create(&report).map_err(|e| e.to_string())?;
+    let create = |path: &Path| fs::File::create(path).map_err(|e| format!("writing {path:?}: {e}"));
     let mut child = Command::new(emulator)
         .arg("-fw")
         .arg(file)
@@ -297,69 +318,57 @@ fn run(emulator: &Path, file: &Path, dir: &Path) -> Result<String> {
         // Of the board's time and of the host's: far more than it takes.
         .args(["-seconds", "600", "-wall-timeout", "3600s"])
         .stdout(Stdio::piped())
-        .stderr(errors)
+        .stderr(create(&report)?)
         .spawn()
-        .map_err(|e| format!("{}: {e}", emulator.display()))?;
-    let mut text = String::new();
-    let mut out = fs::File::create(&log).map_err(|e| e.to_string())?;
-    let mut console = BufReader::new(child.stdout.take().expect("piped"));
-    let mut line = Vec::new();
-    while console.read_until(b'\n', &mut line).map_err(|e| e.to_string())? != 0 {
-        out.write_all(&line).map_err(|e| e.to_string())?;
-        let part = String::from_utf8_lossy(&line);
-        print!("{part}");
-        text += &part;
-        line.clear();
+        .map_err(|e| format!("{emulator:?}: {e}"))?;
+    let mut text = Vec::new();
+    let mut log = create(&path)?;
+    let mut console = child.stdout.take().ok_or("the emulator has no console")?;
+    let mut buffer = [0; 4096];
+    loop {
+        let n = console.read(&mut buffer).map_err(|e| format!("the emulator's console: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        log.write_all(&buffer[..n]).map_err(|e| format!("writing {path:?}: {e}"))?;
+        text.extend_from_slice(&buffer[..n]);
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        let report = fs::read_to_string(&report).unwrap_or_default();
-        return Err(format!(
-            "the emulator ended with {status} before the board stopped (console: {}); it says:\n{report}",
-            log.display()
-        ));
-    }
-    Ok(text)
+    let status = child.wait().map_err(|e| format!("the emulator: {e}"))?;
+    let ended = status.success();
+    let report = if ended {
+        String::new()
+    } else {
+        let words = fs::read_to_string(&report).unwrap_or_default();
+        format!("\nthe emulator ended with {status}:\n{words}")
+    };
+    Ok(Run { path, log: micro::plain(&String::from_utf8_lossy(&text)), ended, report })
 }
 
-/// Every program printed its line and ended with 0, and the board stopped.
-fn verdict(programs: &[&str], log: &str) -> Result {
-    let mut wrong = Vec::new();
+fn verdict(run: &Run, programs: &[String]) -> Result {
+    micro::check(&run.log, Some(if run.ended { 0 } else { 1 }), programs)?;
+    if !run.log.lines().any(|l| l == WELL) {
+        return Err(format!("the board's last line is not `{WELL}`"));
+    }
+    Ok(())
+}
+
+fn report(log: &str, programs: &[String]) {
+    println!(
+        "{:<16}{:>13}{:>9}{:>10}{:>7}{:>14}",
+        "program", "instructions", "calls", "ms", "pages", "a second"
+    );
     for name in programs {
-        // hello has no more to say than this.
-        let ok = match *name {
-            "hello" => "Hello from user mode!".to_string(),
-            name => format!("{name}: ok"),
-        };
-        if !log.lines().any(|l| l.trim_end() == ok) {
-            wrong.push(format!("{name}: no line \"{ok}\""));
-        }
-        let exit = format!("micro: {name}.exe: exit ");
-        match log.lines().find_map(|l| l.strip_prefix(&exit)) {
-            Some(end) if end.starts_with("0x0;") => {}
-            Some(end) => wrong.push(format!("{name}: exit {end}")),
-            None => wrong.push(format!("{name}: it did not end")),
+        if let Some(micro::End { numbers: [instructions, calls, ms, pages], .. }) =
+            micro::end(log, name)
+        {
+            let speed = (instructions * 1000).checked_div(ms).unwrap_or(0);
+            println!("{name:<16}{instructions:>13}{calls:>9}{ms:>10}{pages:>7}{speed:>14}");
         }
     }
-    if !log.lines().any(|l| l.trim_end() == WELL) {
-        wrong.push("the board did not stop well".into());
+    println!("(times by the emulator's count of cycles at 150 MHz: an estimate of the chip's)");
+    if let Some((used, size)) = micro::stack(log) {
+        println!("the kernel's stack: {used} of {size} bytes were used");
     }
-    if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\n")) }
-}
-
-/// The program that ran the most instructions, and how many a second.
-fn speed(log: &str) -> Option<(&str, u64)> {
-    log.lines()
-        .filter_map(|line| {
-            let (name, end) = line.strip_prefix("micro: ")?.split_once(": exit ")?;
-            let field = |unit: &str| -> Option<u64> {
-                end.split([',', ';']).find_map(|f| f.trim().strip_suffix(unit)?.parse().ok())
-            };
-            let (instructions, ms) = (field(" instructions")?, field(" ms")?);
-            Some((instructions, name, (instructions * 1000).checked_div(ms)?))
-        })
-        .max()
-        .map(|(_, name, speed)| (name, speed))
 }
 
 #[cfg(test)]
@@ -455,14 +464,18 @@ mod tests {
 
     #[test]
     fn a_run_passes_only_whole() {
-        let log = "Hello from user mode!\r\nmicro: hello.exe: exit 0x0; 36 instructions, 2 system calls, 1 ms, 3 of 110 pages, 0 gaps\r\n\
-                   vm_test: ok\r\nmicro: vm_test.exe: exit 0x0; 43475 instructions, 33 system calls, 250 ms, 19 of 110 pages, 0 gaps\r\n\
-                   micro: board: stopped, all well\r\n";
-        assert_eq!(verdict(&["hello", "vm_test"], log), Ok(()));
-        assert_eq!(speed(log), Some(("vm_test.exe", 173_900)));
-        assert!(verdict(&["hello", "vm_test", "abi_test"], log).is_err());
-        assert!(verdict(&["hello"], &log.replace("all well", "FAILED")).is_err());
-        assert!(verdict(&["vm_test"], &log.replace("vm_test: ok", "vm_test: failed")).is_err());
-        assert!(verdict(&["vm_test"], &log.replace("exit 0x0", "exit 0x1")).is_err());
+        let log = "Hello from user mode!\r\n\
+             micro: hello.exe: exit 0x0; 36 instructions, 2 system calls, 1 ms, 3 of 110 pages, 0 gaps\r\n\
+             micro: hello.exe: stack: 100 of 9000 bytes used at most so far\r\n\
+             micro: board: stopped, all well\r\n";
+        let programs = ["hello".to_string()];
+        let of = |log: &str, ended| {
+            let run = Run { path: PathBuf::new(), log: log.into(), ended, report: String::new() };
+            verdict(&run, &programs)
+        };
+        assert_eq!(of(log, true), Ok(()));
+        assert!(of(log, false).is_err());
+        assert!(of(&log.replace("all well", "FAILED"), true).is_err());
+        assert!(of(&log.replace("exit 0x0", "exit 0x1"), true).is_err());
     }
 }
