@@ -1,0 +1,29 @@
+[package]
+name = "gala_micro"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# gala micro (docs/GALA_MICRO.md): an experiment, a kernel for
+# microcontrollers of the RP2350's size (520 KB of RAM, 4 MB of flash, no
+# MMU) that runs unmodified x64 Windows programs without DLLs through the
+# x86-64 interpreter. The library is the kernel (safe, no allocation,
+# host-tested); the binary is the board's part, or on a host a runner.
+# `cargo xtask micro-test` builds it for the chip and boots it in QEMU.
+[features]
+# The RP2350's own boot block, UART and timer instead of QEMU's
+# mps2-an505.
+rp2350 = []
+
+[dependencies]
+x64emu = { path = "../kernel/x64emu" }
+
+[lib]
+bench = false
+
+[[bin]]
+name = "gala-micro"
+path = "src/main.rs"
+test = false
+bench = false
