@@ -24,7 +24,7 @@ fn from_resolv_conf(text: &str) -> Vec<SocketAddr> {
 /// Windows itself prefers (the lowest metric) first.
 #[cfg(windows)]
 pub fn servers() -> Vec<SocketAddr> {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
         GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
@@ -76,22 +76,26 @@ pub fn servers() -> Vec<SocketAddr> {
                 continue;
             }
             // SAFETY: a socket address, whose family says which it is.
-            let ip = unsafe {
+            let server: SocketAddr = unsafe {
                 match (*at).sa_family {
                     AF_INET => {
                         let v4 = &*at.cast::<SOCKADDR_IN>();
-                        IpAddr::V4(Ipv4Addr::from(v4.sin_addr.S_un.S_addr.to_ne_bytes()))
+                        let ip = Ipv4Addr::from(v4.sin_addr.S_un.S_addr.to_ne_bytes());
+                        (ip, PORT).into()
                     }
                     AF_INET6 => {
                         let v6 = &*at.cast::<SOCKADDR_IN6>();
-                        IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.u.Byte))
+                        let ip = Ipv6Addr::from(v6.sin6_addr.u.Byte);
+                        // A link's own address (fe80:...) is one only with
+                        // the link it is on.
+                        SocketAddrV6::new(ip, PORT, 0, v6.Anonymous.sin6_scope_id).into()
                     }
                     _ => continue,
                 }
             };
             // Not what Windows puts where nobody named one (fec0:...).
-            if !matches!(ip, IpAddr::V6(v6) if v6.segments()[0] == 0xfec0) {
-                found.push((adapter.Ipv4Metric, SocketAddr::new(ip, PORT)));
+            if !matches!(server, SocketAddr::V6(v6) if v6.ip().segments()[0] == 0xfec0) {
+                found.push((adapter.Ipv4Metric, server));
             }
         }
     }

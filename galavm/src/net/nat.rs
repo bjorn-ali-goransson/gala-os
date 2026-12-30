@@ -81,6 +81,8 @@ const REST: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_secs(2);
 /// How long the host's DNS servers are taken to stay the same.
 const SERVERS: Duration = Duration::from_secs(5);
+/// How many DNS queries are remembered, to know one that comes again.
+const QUERIES: usize = 64;
 /// The most others a port has to do with at a time.
 const KNOWN: usize = 4096;
 /// Frames that wait for the guest before more datagrams are dropped.
@@ -212,7 +214,10 @@ impl Gate {
 /// A connection's side at the host: a thread that writes and one that
 /// reads.
 struct Host {
-    stream: TcpStream,
+    /// Both threads' as well: one handle, for a duplicate of a stream that
+    /// `connect_timeout` made sometimes fails to end its side on Windows
+    /// ("not connected").
+    stream: Arc<TcpStream>,
     /// What to write; an empty piece: nothing after it.
     pieces: Sender<Vec<u8>>,
     writing: Arc<Gate>,
@@ -225,30 +230,29 @@ impl Host {
     fn new(stream: TcpStream, tell: &Tell) -> io::Result<Host> {
         // The guest has its own say on what goes together.
         stream.set_nodelay(true)?;
+        let stream = Arc::new(stream);
         let (pieces, to_write) = channel::<Vec<u8>>();
         let (writing, reading) = (Gate::new(), Gate::new());
-        let (mut out, gate, told) = (stream.try_clone()?, writing.clone(), tell.clone());
+        let (out, gate, told) = (stream.clone(), writing.clone(), tell.clone());
         std::thread::Builder::new().name("net write".into()).spawn(move || {
             for piece in to_write {
-                if piece.is_empty() {
-                    let _ = out.shutdown(Shutdown::Write);
-                    return;
-                }
-                if out.write_all(&piece).is_err() {
+                let last = piece.is_empty();
+                let done =
+                    if last { out.shutdown(Shutdown::Write) } else { (&*out).write_all(&piece) };
+                if done.is_err() {
                     told.tell(Event::Broken);
-                    return;
                 }
                 gate.change(|n| Some(n - piece.len()));
-                if !told.tell(Event::Sent) {
+                if last || done.is_err() || !told.tell(Event::Sent) {
                     return;
                 }
             }
         })?;
-        let (mut from, gate, told) = (stream.try_clone()?, reading.clone(), tell.clone());
+        let (from, gate, told) = (stream.clone(), reading.clone(), tell.clone());
         std::thread::Builder::new().name("net read".into()).spawn(move || {
             let mut buffer = vec![0; PIECE];
             while gate.wait(TO_GUEST) {
-                let event = match from.read(&mut buffer) {
+                let event = match (&*from).read(&mut buffer) {
                     Ok(0) => Event::End,
                     Ok(n) => {
                         gate.change(|all| Some(all + n));
@@ -306,8 +310,9 @@ struct Open {
 enum Kind {
     /// What the guest sends from a port, wherever to.
     Out,
-    /// To the DNS address: queries, for the host's servers.
-    Dns,
+    /// To the DNS address: queries, for those of the host's servers that
+    /// have an IPv6 address, or for the others.
+    Dns { v6: bool },
     /// What comes to an address of the host's, and the answers to it.
     In,
 }
@@ -322,9 +327,6 @@ struct Port {
     known: HashMap<SocketAddr, Instant>,
     used: Instant,
     open: Arc<AtomicBool>,
-    /// The last query, and how often it came: the guest repeats one that
-    /// is not answered, which then goes to the next server.
-    query: (Vec<u8>, usize),
 }
 
 impl Port {
@@ -342,7 +344,7 @@ impl Port {
     fn over(&self) -> bool {
         match self.kind {
             Kind::Out => self.used.elapsed() > IDLE,
-            Kind::Dns => self.used.elapsed() > DNS_IDLE,
+            Kind::Dns { .. } => self.used.elapsed() > DNS_IDLE,
             Kind::In => false,
         }
     }
@@ -377,12 +379,18 @@ pub struct Nat {
     tellers: Sender<Told>,
     events: Receiver<Told>,
     wake: Wake,
+    /// Where connections and datagrams from outside come in.
+    pub listening: Vec<SocketAddr>,
     connections: HashMap<u64, Connection>,
     by_ends: HashMap<(SocketAddrV4, SocketAddrV4), u64>,
     ports: HashMap<u64, Port>,
     by_port: HashMap<(u16, Kind), u64>,
     last_id: u64,
     servers: (Option<Instant>, Vec<SocketAddr>),
+    /// The last DNS queries, by the guest's port, and how often each came:
+    /// the guest repeats one that is not answered, which then goes to the
+    /// next server.
+    queries: VecDeque<(u16, Vec<u8>, usize)>,
     counts: Counts,
 }
 
@@ -476,12 +484,14 @@ impl Nat {
             tellers,
             events,
             wake,
+            listening: Vec::new(),
             connections: HashMap::new(),
             by_ends: HashMap::new(),
             ports: HashMap::new(),
             by_port: HashMap::new(),
             last_id: 0,
             servers: (None, Vec::new()),
+            queries: VecDeque::new(),
             counts: Counts::default(),
         };
         for (at, port) in nat.options.forwards.clone() {
@@ -495,9 +505,11 @@ impl Nat {
     /// Takes the connections and the datagrams to `at`, for the guest's
     /// `port`.
     fn listen(&mut self, at: SocketAddr, port: u16) -> io::Result<()> {
-        let listener = TcpListener::bind(at)?;
-        self.port(port, Kind::In, UdpSocket::bind(at)?)?;
-        say(format_args!("galavm: net: {} is the machine's port {port}", listener.local_addr()?));
+        let (listener, datagrams) = both_at(at)?;
+        let at = listener.local_addr()?;
+        self.port(port, Kind::In, datagrams)?;
+        say(format_args!("galavm: net: {at} is the machine's port {port}"));
+        self.listening.push(at);
         let tell = self.tell(0);
         std::thread::Builder::new().name("net listen".into()).spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -766,7 +778,10 @@ impl Nat {
         let Some(mut at) = self.reach(to) else {
             return self.note(format_args!("the guest may not send to {to}"));
         };
-        let kind = if dns { Kind::Dns } else { Kind::Out };
+        if dns {
+            at = self.server_for(port, &data).unwrap_or(at);
+        }
+        let kind = if dns { Kind::Dns { v6: at.is_ipv6() } } else { Kind::Out };
         let any: SocketAddr = if at.is_ipv6() {
             (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
         } else {
@@ -778,19 +793,26 @@ impl Nat {
             Ok(id) => id,
             Err(e) => return self.note(format_args!("no socket for datagrams to {to}: {e}")),
         };
-        let servers = if dns { self.servers().to_vec() } else { Vec::new() };
         let Some(p) = self.ports.get_mut(&id) else { return };
-        if dns {
-            // Repeated, for want of an answer: the next server.
-            let times = if p.query.0 == data { p.query.1 + 1 } else { 0 };
-            p.query = (data.clone(), times);
-            let same: Vec<_> = servers.iter().filter(|s| s.is_ipv6() == at.is_ipv6()).collect();
-            at = same.get(times % same.len().max(1)).map_or(at, |s| **s);
-        }
         p.with(at);
         self.counts.bytes_out += data.len() as u64;
         // Lost, as datagrams are, if the host cannot send it.
         let _ = p.socket.send_to(&data, at);
+    }
+
+    /// Which of the host's DNS servers the query `data` from the guest's
+    /// `port` goes to.
+    fn server_for(&mut self, port: u16, data: &[u8]) -> Option<SocketAddr> {
+        let before = self.queries.iter().position(|(p, d, _)| *p == port && d == data);
+        let (_, query, times) = before
+            .and_then(|i| self.queries.remove(i))
+            .map_or((port, data.to_vec(), 0), |(p, d, n)| (p, d, n + 1));
+        self.queries.push_back((port, query, times));
+        if self.queries.len() > QUERIES {
+            self.queries.pop_front();
+        }
+        let servers = self.servers();
+        servers.get(times % servers.len().max(1)).copied()
     }
 
     /// `socket` for the guest's port `guest`.
@@ -811,8 +833,8 @@ impl Nat {
                 }
             }
         })?;
-        let (used, query) = (Instant::now(), (Vec::new(), 0));
-        let port = Port { guest, kind, socket, known: HashMap::new(), used, open, query };
+        let used = Instant::now();
+        let port = Port { guest, kind, socket, known: HashMap::new(), used, open };
         self.counts.ports += 1;
         self.ports.insert(id, port);
         self.by_port.insert((guest, kind), id);
@@ -829,7 +851,7 @@ impl Nat {
         // Who that is for the guest.
         let map = self.options.maps.iter().find(|m| m.1 == who);
         let from = match (p.kind, map, who.ip()) {
-            (Kind::Dns, ..) => SocketAddrV4::new(self.here.dns, DNS_PORT),
+            (Kind::Dns { .. }, ..) => SocketAddrV4::new(self.here.dns, DNS_PORT),
             (Kind::In, ..) => SocketAddrV4::new(self.here.router, who.port()),
             (_, Some(map), _) => map.0,
             (.., IpAddr::V4(ip)) if ip.is_loopback() => {
@@ -1028,6 +1050,21 @@ impl Nat {
     }
 }
 
+/// Listeners for connections and for datagrams at `at`; with port 0, at one
+/// that is free for both. (Windows keeps hundreds in a row for others, not the
+/// same ones for each: `netsh interface ipv4 show excludedportrange`.)
+fn both_at(at: SocketAddr) -> io::Result<(TcpListener, UdpSocket)> {
+    let mut tries = if at.port() == 0 { 1000 } else { 1 };
+    loop {
+        let listener = TcpListener::bind(at)?;
+        match UdpSocket::bind(listener.local_addr()?) {
+            Ok(datagrams) => return Ok((listener, datagrams)),
+            Err(e) if tries == 1 => return Err(e),
+            Err(_) => tries -= 1,
+        }
+    }
+}
+
 /// The frame of a datagram.
 fn udp(from: SocketAddrV4, to: SocketAddrV4, mac: [u8; 6], data: &[u8]) -> Vec<u8> {
     let checksums = ChecksumCapabilities::default();
@@ -1128,12 +1165,44 @@ mod tests {
         }
 
         fn until(&mut self, what: &str, mut so: impl FnMut(&mut Guest) -> bool) {
-            let end = Instant::now() + Duration::from_secs(60);
+            let end = Instant::now() + Duration::from_secs(20);
             while !so(self) {
-                assert!(Instant::now() < end, "{what}: not within a minute");
+                assert!(Instant::now() < end, "{what}: not in time: {}", self.state());
                 self.turn();
                 std::thread::yield_now();
             }
+        }
+
+        /// What both ends of each connection are at, for a failure.
+        fn state(&self) -> String {
+            use smoltcp::socket::Socket;
+            let ends = |s: &SocketSet| -> Vec<String> {
+                let one = |s: &Socket| match s {
+                    Socket::Tcp(t) => {
+                        format!("{} send {} receive {}", t.state(), t.send_queue(), t.recv_queue())
+                    }
+                };
+                s.iter().map(|(_, s)| one(s)).collect()
+            };
+            let host = |c: &Connection| match &c.side {
+                Side::Connecting(_) => "connecting".to_string(),
+                Side::Open(o) => format!(
+                    "{} pieces wait, {} bytes to write, {} read; ended: host {}, guest {}",
+                    o.waiting.len(),
+                    o.host.writing.now(),
+                    o.host.reading.now(),
+                    o.host_ended,
+                    o.guest_ended
+                ),
+            };
+            let hosts: Vec<String> = self.nat.connections.values().map(host).collect();
+            let (guest, router) = (ends(&self.sockets), ends(&self.nat.sockets));
+            format!(
+                "guest {guest:?}, router {router:?}, host {hosts:?}, lost every {:?} of {} frames; {}",
+                self.lose,
+                self.frames,
+                self.nat.report()
+            )
         }
 
         fn connect(&mut self, to: SocketAddrV4, port: u16) -> SocketHandle {
@@ -1217,10 +1286,10 @@ mod tests {
 
     #[test]
     fn a_refusal_is_a_refusal() {
-        let (listener, port) = listener();
-        drop(listener);
+        // Port 1: no program is ever given it, so nobody listens there. (One
+        // that was free a moment ago may be another test's now.)
         let mut guest = Guest::new(options(Reach::Lan));
-        let socket = guest.connect(SocketAddrV4::new(ROUTER, port), 50_000);
+        let socket = guest.connect(SocketAddrV4::new(ROUTER, 1), 50_000);
         guest.until("the refusal", |g| g.socket(socket).state() == tcp::State::Closed);
         assert_eq!((guest.nat.counts.failed, guest.nat.connections.len()), (1, 0));
     }
@@ -1234,8 +1303,8 @@ mod tests {
         guest.socket(socket).send_slice(b"never read").unwrap();
         let server = listener.accept().unwrap().0;
         guest.until("the data", |g| g.nat.counts.bytes_out == 10);
-        std::thread::sleep(Duration::from_millis(50));
-        // Closed with something unread: the host resets it.
+        // Closed with something unread, once it is there: the host resets it.
+        assert_eq!(server.peek(&mut [0]).unwrap(), 1);
         drop(server);
         guest.until("the reset", |g| g.socket(socket).state() == tcp::State::Closed);
         guest.until("the end", |g| g.nat.connections.is_empty());
@@ -1302,12 +1371,10 @@ mod tests {
 
     #[test]
     fn connections_from_outside_reach_the_guest() {
-        // A port that was free a moment ago.
-        let (listener, port) = listener();
-        drop(listener);
-        let at: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
+        let any: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
         let mut guest =
-            Guest::new(Options { forwards: vec![(at, 80)], ..options(Reach::Internet) });
+            Guest::new(Options { forwards: vec![(any, 80)], ..options(Reach::Internet) });
+        let at = guest.nat.listening[0];
         for round in 0..2 {
             let mut socket = Nat::socket();
             socket.listen(80).unwrap();
@@ -1374,13 +1441,10 @@ mod tests {
 
     #[test]
     fn datagrams_from_outside_reach_the_guest_and_are_answered() {
-        let (listener, port) = listener();
-        drop(listener);
-        let at: SocketAddr = (Ipv4Addr::LOCALHOST, port).into();
-        let mut nat = Nat::new(
-            Options { forwards: vec![(at, 7)], ..options(Reach::Internet) },
-            Arc::new(|| {}),
-        );
+        let any: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+        let forwards = vec![(any, 7)];
+        let mut nat = Nat::new(Options { forwards, ..options(Reach::Internet) }, Arc::new(|| {}));
+        let at = nat.listening[0];
         let clients = [(); 2].map(|()| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
         for client in &clients {
             client.send_to(b"ping", at).unwrap();
@@ -1399,7 +1463,10 @@ mod tests {
 
     #[test]
     fn a_query_without_an_answer_goes_to_the_next_server() {
-        let deaf = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // The one that does not answer has an IPv6 address, if there are any.
+        let deaf = UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))
+            .or_else(|_| UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
         let good = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let servers = vec![deaf.local_addr().unwrap(), good.local_addr().unwrap()];
         let options =
