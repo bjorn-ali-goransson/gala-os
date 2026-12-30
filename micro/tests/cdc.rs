@@ -1,5 +1,6 @@
 //! The USB console against a host made here, which checks every packet's
 //! DATA0/DATA1 as the bus does.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use gala_micro::cdc::{Cdc, Controller, PACKET, TEXT};
 
