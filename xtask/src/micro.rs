@@ -195,7 +195,7 @@ impl Run {
             thread::sleep(Duration::from_millis(20));
         };
         let log = fs::read(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
-        Ok(Run { elf, path, log: String::from_utf8_lossy(&log).into_owned(), status })
+        Ok(Run { elf, path, log: plain(&String::from_utf8_lossy(&log)), status })
     }
 }
 
@@ -204,6 +204,37 @@ struct End<'a> {
     status: &'a str,
     /// Instructions, system calls, milliseconds, pages.
     numbers: [u64; 4],
+}
+
+/// The log without the status bar (`gala_micro::bar`: from DECSC to DECRC)
+/// and the terminal's control sequences: what the programs and the kernel
+/// said. The file keeps them.
+fn plain(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    let mut parts = log.split('\x1b');
+    out.push_str(parts.next().unwrap_or(""));
+    let mut bar = false;
+    for part in parts {
+        let text = match part.as_bytes().first() {
+            Some(b'7') => {
+                bar = true;
+                ""
+            }
+            Some(b'8') => {
+                bar = false;
+                &part[1..]
+            }
+            Some(b'[') => part[1..]
+                .find(|c| matches!(c, '@'..='~'))
+                .and_then(|at| part.get(at + 2..))
+                .unwrap_or(""),
+            _ => part,
+        };
+        if !bar {
+            out.push_str(text);
+        }
+    }
+    out
 }
 
 fn end<'a>(log: &'a str, name: &str) -> Option<End<'a>> {
@@ -398,6 +429,15 @@ micro: 2 programs ran, 0 failed\r
         fails(&PASS[..PASS.find("vm_test: ok").unwrap()], None, "vm_test.exe did not end");
         fails(&PASS.replace(" 200 of 9000", " 200 of 2000"), Some(0), "too nearly full");
         fails("", Some(-1), "ended in hello.exe");
+    }
+
+    #[test]
+    fn the_status_bar_is_not_the_programs_output() {
+        let bar = "\x1b7\x1b[25;1H\x1b[0;7m FREE RAM 8 KB of 520 KB \x1b[0m\x1b8";
+        let log =
+            format!("\x1b[0m\x1b[2J\x1b[1;24r{}", PASS.replace("Hello", &format!("{bar}Hello")));
+        assert_eq!(plain(&log), PASS);
+        assert_eq!(plain("a\x1b[2"), "a");
     }
 
     #[test]
