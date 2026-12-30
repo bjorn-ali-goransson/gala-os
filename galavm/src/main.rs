@@ -1,6 +1,6 @@
 //! `galavm --tree <image tree> [--memory <MiB>] [--cpus <n>] [--events <file>
-//! [--samples <n>]] [--phases <file>] [--screen <width>x<height>] [--window]
-//! [--monitor]`: boots
+//! [--samples <n>]] [--phases <file>] [--disk <file> [--disk-size <GiB>]]
+//! [--append <options>] [--screen <width>x<height>] [--window] [--monitor]`: boots
 //! the tree's kernel (lib.rs), on KVM on Linux and on Windows Hypervisor
 //! Platform on Windows; `galavm --probe` (Windows) says whether the
 //! hypervisor can run it. The kernel's serial log and galavm's own
@@ -10,6 +10,12 @@
 //!
 //! `--cpus` is how many processors the machine has (half of the computer's,
 //! 8 at most, unless it says).
+//!
+//! `--disk` gives it a disk, kept in that file: a raw image, which is made if
+//! it is not there (of 64 GiB unless `--disk-size` says; it takes only the
+//! room that is written). Given several times, it has several. `--append`
+//! adds options to the kernel's command line: with a disk, `persist` keeps
+//! C: on it.
 //!
 //! `--events` keeps the kernel's event stream (its command line's `events=`
 //! says of what); `--samples` stops the processors that many times a second
@@ -42,6 +48,7 @@ use galavm::rdp;
 use galavm::screen::{Mode, Screen};
 
 const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--cpus <n>] \
+     [--disk <file> [--disk-size <GiB>]]... [--append <kernel options>] \
      [--events <file> [--samples <per second>]] [--phases <file>] \
      [--screen <width>x<height>] [--window] [--monitor] \
      [--rdp <address>:<port> [--rdp-user <name>] [--rdp-password-file <file>] \
@@ -52,6 +59,9 @@ const DEFAULT_SCREEN: Mode = Mode { width: 1280, height: 800 };
 #[derive(Default)]
 struct Options {
     cpus: Option<u32>,
+    disks: Vec<PathBuf>,
+    disk_size: Option<u64>,
+    append: Option<String>,
     events: Option<PathBuf>,
     samples: Option<u32>,
     phases: Option<PathBuf>,
@@ -101,6 +111,15 @@ fn main() -> ExitCode {
                 Some(n) if (1..=processors::MOST).contains(&n) => o.cpus = Some(n),
                 _ => return usage(),
             },
+            "--disk" => match args.next() {
+                Some(file) => o.disks.push(file.into()),
+                None => return usage(),
+            },
+            "--disk-size" => match args.next().and_then(|n| n.parse().ok()) {
+                Some(n @ 1..=65536) => o.disk_size = Some(n << 30),
+                _ => return usage(),
+            },
+            "--append" => o.append = args.next(),
             "--events" => o.events = args.next().map(PathBuf::from),
             "--samples" => match args.next().and_then(|n| n.parse().ok()) {
                 Some(n) if n > 0 => o.samples = Some(n),
@@ -172,12 +191,17 @@ fn usage() -> ExitCode {
 fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, String> {
     #[cfg(target_os = "linux")]
     use galavm::kvm as backend;
+    use galavm::pci::{Device, Pci};
+    use galavm::virtio::{Backend, Virtio};
     #[cfg(windows)]
     use galavm::whp as backend;
-    use galavm::{boot, devices::Ports, memory::Ram};
+    use galavm::{boot, devices::Ports, disk, memory::Ram};
     let started = std::time::Instant::now();
     let mut image = galavm::read_tree(tree)?;
     image.cpus = o.cpus.unwrap_or_else(processors::usual);
+    if let Some(more) = &o.append {
+        image.cmdline = format!("{} {more}", image.cmdline);
+    }
     image.screen = o.screen.or((o.window || o.rdp.is_some()).then_some(DEFAULT_SCREEN));
     let screen = match image.screen {
         Some(mode) => {
@@ -219,6 +243,21 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     if let Some((_, input)) = &console {
         ports = ports.with_input(input.clone());
     }
+    let ram = Arc::new(ram);
+    let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
+    for path in &o.disks {
+        backends.push(Arc::new(disk::Disk::open(path, o.disk_size.unwrap_or(disk::USUAL))?));
+    }
+    let mut devices: Vec<Arc<dyn Device>> = Vec::new();
+    for backend in backends {
+        let len = Virtio::registers_len();
+        let registers = Ram::new(Box::new(backend::Mapping::new(len as usize)?), len);
+        devices.push(Arc::new(Virtio::new(ram.clone(), backend, registers)));
+    }
+    let pci = (!devices.is_empty()).then(|| Arc::new(Pci::new(devices)));
+    if let Some(pci) = &pci {
+        ports = ports.with_pci(pci.clone());
+    }
     if o.monitor {
         galavm::monitor::start(console.clone())?;
     }
@@ -229,7 +268,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     if let (true, Some((s, input))) = (o.window, console) {
         galavm::window::open(s, input)?;
     }
-    backend::run(&ram, &report, &mut ports, screen.as_deref(), o.samples)
+    backend::run(&ram, &report, &mut ports, pci.as_deref(), screen.as_deref(), o.samples)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

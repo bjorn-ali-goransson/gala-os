@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use kvm_bindings::{
     CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, KVM_MAX_CPUID_ENTRIES, KVM_MEM_LOG_DIRTY_PAGES,
-    KVM_MP_STATE_RUNNABLE, Msrs, kvm_cpuid_entry2, kvm_mp_state, kvm_msr_entry, kvm_segment,
-    kvm_userspace_memory_region,
+    KVM_MEM_READONLY, KVM_MP_STATE_RUNNABLE, Msrs, kvm_cpuid_entry2, kvm_mp_state, kvm_msr_entry,
+    kvm_segment, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 
@@ -18,6 +18,7 @@ use crate::boot::{Entry, Report};
 use crate::devices::{Action, Ports};
 use crate::memory::Ram;
 use crate::output::say;
+use crate::pci::Pci;
 use crate::processors::Shared;
 use crate::samples::{self, Stopped, Ticker};
 use crate::screen::{self, Screen};
@@ -230,6 +231,7 @@ pub fn run(
     ram: &Ram,
     loaded: &Report,
     ports: &mut Ports,
+    pci: Option<&Pci>,
     screen: Option<&Screen>,
     samples: Option<u32>,
 ) -> Result<i32, String> {
@@ -252,6 +254,23 @@ pub fn run(
         // the VM (dropped at the end of this function).
         unsafe { vm.set_user_memory_region(region) }
             .map_err(|e| format!("KVM_SET_USER_MEMORY_REGION: {e}"))?;
+    }
+    // The devices' registers: the guest reads them by itself, its writes
+    // come here.
+    for (slot, (gpa, registers)) in
+        (ranges.len() as u32 + 1..).zip(pci.iter().flat_map(|p| p.registers()))
+    {
+        let region = kvm_userspace_memory_region {
+            slot,
+            flags: KVM_MEM_READONLY,
+            guest_phys_addr: gpa,
+            memory_size: registers.size(),
+            userspace_addr: registers.host() as u64,
+        };
+        // SAFETY: the registers' own mapping, which outlives the VM: `pci`
+        // is borrowed for this whole function.
+        unsafe { vm.set_user_memory_region(region) }
+            .map_err(|e| format!("KVM_SET_USER_MEMORY_REGION of a device: {e}"))?;
     }
     let vm = Arc::new(vm);
     let mut _shown = None;
@@ -278,7 +297,7 @@ pub fn run(
             Ok(())
         })));
     }
-    let shared = Shared::new(ram, loaded, ports);
+    let shared = Shared::new(ram, loaded, ports, pci);
     let count = shared.count();
     let supported = kvm
         .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
@@ -336,10 +355,14 @@ fn processor(vcpu: &mut VcpuFd, index: u32, shared: &Shared) -> Result<(), Strin
                 ));
                 data.fill(0xff);
             }
-            Ok(VcpuExit::MmioWrite(addr, data)) => say(format_args!(
-                "galavm: MMIO write of {} byte(s) at {addr:#x}: nothing there (ignored)",
-                data.len()
-            )),
+            Ok(VcpuExit::MmioWrite(addr, data)) => {
+                if !shared.device_write(addr, data) {
+                    say(format_args!(
+                        "galavm: MMIO write of {} byte(s) at {addr:#x}: nothing there (ignored)",
+                        data.len()
+                    ));
+                }
+            }
             Ok(VcpuExit::Shutdown) => {
                 return Err(format!("shut down (a triple fault): {}", state(vcpu)));
             }

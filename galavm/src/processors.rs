@@ -12,6 +12,7 @@ use crate::boot::{Entry, Report};
 use crate::devices::Ports;
 use crate::memory::Ram;
 use crate::output;
+use crate::pci::Pci;
 
 /// The most `--cpus` can ask for: what the kernel runs (`MAX_CPUS`).
 pub const MOST: u32 = 64;
@@ -34,6 +35,7 @@ pub struct Shared<'a> {
     /// How the processors enter the kernel.
     loaded: &'a Report,
     ports: Mutex<&'a mut Ports>,
+    pci: Option<&'a Pci>,
     /// How the machine ended: the first word on it.
     over: Mutex<Option<Result<i32, String>>>,
     ended: Condvar,
@@ -50,11 +52,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<'a> Shared<'a> {
-    pub fn new(ram: &'a Ram, loaded: &'a Report, ports: &'a mut Ports) -> Shared<'a> {
+    pub fn new(
+        ram: &'a Ram,
+        loaded: &'a Report,
+        ports: &'a mut Ports,
+        pci: Option<&'a Pci>,
+    ) -> Shared<'a> {
         Shared {
             ram,
             loaded,
             ports: Mutex::new(ports),
+            pci,
             over: Mutex::new(None),
             ended: Condvar::new(),
             is_over: AtomicBool::new(false),
@@ -77,6 +85,12 @@ impl<'a> Shared<'a> {
             output::say(format_args!("{note}"));
         }
         done
+    }
+
+    /// The guest wrote `data` at `gpa`, which is not its memory: whether a
+    /// device is there.
+    pub fn device_write(&self, gpa: u64, data: &[u8]) -> bool {
+        self.pci.is_some_and(|pci| pci.write(gpa, data))
     }
 
     /// Ends the machine: `how`, unless it had ended already.
@@ -224,7 +238,7 @@ mod tests {
     #[test]
     fn the_first_end_counts_and_the_others_are_stopped() {
         let (ram, report, mut ports) = (Ram::zeroed(1 << 20), loaded(4), ports());
-        let shared = Shared::new(&ram, &report, &mut ports);
+        let shared = Shared::new(&ram, &report, &mut ports, None);
         let kicked: [AtomicBool; 4] = Default::default();
         let ran = shared.run(
             |index| {
@@ -259,7 +273,7 @@ mod tests {
     fn a_failure_names_its_processor_and_the_parked_need_not_have_started() {
         for (cpus, said) in [(1, "no way on"), (3, "processor 0: no way on")] {
             let (ram, report, mut ports) = (Ram::zeroed(1 << 20), loaded(cpus), ports());
-            let shared = Shared::new(&ram, &report, &mut ports);
+            let shared = Shared::new(&ram, &report, &mut ports, None);
             let ran = shared.run(
                 |index| match shared.entry(index) {
                     Some(_) => Err("no way on".into()),
@@ -274,7 +288,7 @@ mod tests {
     #[test]
     fn dead_only_when_every_started_processor_is() {
         let (ram, report, mut ports) = (Ram::zeroed(1 << 20), loaded(3), ports());
-        let shared = Shared::new(&ram, &report, &mut ports);
+        let shared = Shared::new(&ram, &report, &mut ports, None);
         assert!(shared.entry(0).is_some());
         // Alone: the others wait to be started.
         assert!(shared.halted_for_good());

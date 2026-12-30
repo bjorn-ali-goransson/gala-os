@@ -33,10 +33,12 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::core::HRESULT;
 
-use crate::boot::{Entry, Report};
+use crate::boot::{self, Entry, Report};
 use crate::devices::{Action, Ports};
 use crate::memory::Ram;
+use crate::mmio;
 use crate::output::say;
+use crate::pci::Pci;
 use crate::portio;
 use crate::processors::Shared;
 use crate::samples::{self, Stopped, Ticker};
@@ -556,12 +558,13 @@ pub fn run(
     ram: &Ram,
     loaded: &Report,
     ports: &mut Ports,
+    pci: Option<&Pci>,
     screen: Option<&Screen>,
     samples: Option<u32>,
 ) -> Result<i32, String> {
     let api = Api::load()?;
     say(format_args!("galavm: WHP: {}", probe()?));
-    let shared = Shared::new(ram, loaded, ports);
+    let shared = Shared::new(ram, loaded, ports, pci);
     let mut partition: Partition = 0;
     // SAFETY: an out pointer to a handle.
     check(unsafe { (api.create_partition)(&raw mut partition) }, "WHvCreatePartition")?;
@@ -597,6 +600,15 @@ pub fn run(
             (api.map_gpa_range)(m.partition, ram.host().add(off as usize).cast(), gpa, len, flags)
         };
         check(hr, &format!("WHvMapGpaRange of {gpa:#x}+{len:#x}"))?;
+    }
+    // The devices' registers: the guest reads them by itself, its writes
+    // come here.
+    for (gpa, registers) in pci.iter().flat_map(|p| p.registers()) {
+        let (host, len) = (registers.host().cast(), registers.size());
+        // SAFETY: the registers' own mapping, which outlives the partition.
+        let hr =
+            unsafe { (api.map_gpa_range)(m.partition, host, gpa, len, WHvMapGpaRangeFlagRead) };
+        check(hr, &format!("WHvMapGpaRange of a device at {gpa:#x}"))?;
     }
     // Dropped before `m`, and so before the partition is deleted.
     let mut _shown = None;
@@ -711,6 +723,38 @@ impl Processor<'_> {
         Ok(())
     }
 
+    /// Does the guest's write to a device, and moves it past the
+    /// instruction. False: there is no device, or the instruction is none
+    /// that `mmio` knows.
+    fn store(
+        &self,
+        vp: &WHV_VP_EXIT_CONTEXT,
+        exit: &WHV_MEMORY_ACCESS_CONTEXT,
+        shared: &Shared,
+    ) -> Result<bool, String> {
+        let mut code = exit.InstructionBytes;
+        let mut given = usize::from(exit.InstructionByteCount).min(code.len());
+        if given == 0 {
+            let [cr3] = self.get([WHvX64RegisterCr3])?;
+            let at = vp.Cs.Base.wrapping_add(vp.Rip);
+            given = boot::read_virtual(shared.ram, cr3, at, &mut code[..mmio::LONGEST]);
+        }
+        let Some(store) = mmio::store(&code[..given]) else { return Ok(false) };
+        // The hypervisor numbers the general registers as the instructions
+        // do.
+        let register = |n: u8| self.get([WHvX64RegisterRax + i32::from(n)]).map(|[value]| value);
+        let value = match store.value {
+            mmio::Value::Register(n) => register(n)?,
+            mmio::Value::High(n) => register(n)? >> 8,
+            mmio::Value::Immediate(value) => value,
+        };
+        if !shared.device_write(exit.Gpa, &value.to_le_bytes()[..usize::from(store.size)]) {
+            return Ok(false);
+        }
+        self.set(&[WHvX64RegisterRip], &[reg64(vp.Rip + u64::from(store.length))])?;
+        Ok(true)
+    }
+
     /// Does what the guest left for at `since`.
     fn serve(
         &self,
@@ -807,6 +851,9 @@ impl Processor<'_> {
                 let mem = unsafe { &exit.Anonymous.MemoryAccess };
                 // SAFETY: the union's integer view.
                 let info = unsafe { mem.AccessInfo.AsUINT32 };
+                if info & 3 == WHvMemoryAccessWrite as u32 && self.store(vp, mem, shared)? {
+                    return Ok(());
+                }
                 let kind = ["a read", "a write", "an execute"].get((info & 3) as usize);
                 return Err(format!(
                     "{} at {:#x} (guest virtual {:#x}), where there is no RAM and galavm \

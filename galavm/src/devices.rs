@@ -19,7 +19,8 @@
 //! - The CMOS clock (0x70, 0x71): the host's UTC time, BCD, 24-hour.
 //! - The PS/2 controller (0x60, 0x64), on a machine with a keyboard and
 //!   mouse (`input`); its reset line ends the machine.
-//! - PCI configuration mechanism #1 (0xcf8, 0xcfc): no devices (all ones).
+//! - PCI configuration mechanism #1 (0xcf8, 0xcfc): the bus's (`pci`), on a
+//!   machine that has one; else no devices (all ones).
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -29,6 +30,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::acpi::PM_TIMER_PORT;
 use crate::events::Events;
 use crate::input::{self, Input};
+use crate::pci::Pci;
 
 const COM1: u16 = 0x3f8;
 /// The UART's registers past its data (Texas Instruments' TL16C750 data
@@ -47,6 +49,7 @@ const PHASES: u16 = 0x403;
 const CMOS_INDEX: u16 = 0x70;
 const CMOS_DATA: u16 = 0x71;
 const PCI_ADDRESS: u16 = 0xcf8;
+const PCI_DATA: u16 = 0xcfc;
 const PM_TIMER_HZ: u128 = 3_579_545;
 
 /// What a port access asks the machine to do next.
@@ -62,6 +65,7 @@ pub struct Ports {
     events: Option<Events>,
     phases: Option<Box<dyn Write + Send>>,
     input: Option<Arc<Input>>,
+    pci: Option<Arc<Pci>>,
     started: Instant,
     cmos_index: u8,
     /// The UART's scratch, line control and FIFO control registers.
@@ -82,6 +86,7 @@ impl Ports {
             events: events.map(Events::new),
             phases: None,
             input: None,
+            pci: None,
             started: Instant::now(),
             cmos_index: 0,
             scratch: 0,
@@ -102,6 +107,12 @@ impl Ports {
     /// Gives the machine a keyboard and mouse.
     pub fn with_input(mut self, input: Arc<Input>) -> Ports {
         self.input = Some(input);
+        self
+    }
+
+    /// Gives the machine a PCI bus.
+    pub fn with_pci(mut self, pci: Arc<Pci>) -> Ports {
+        self.pci = Some(pci);
         self
     }
 
@@ -173,7 +184,11 @@ impl Ports {
             PCI_ADDRESS if data.len() == 4 => {
                 self.pci_address = u32::from_le_bytes(data.try_into().unwrap_or([0; 4]));
             }
-            0xcfc..=0xcff => {}
+            PCI_DATA..=0xcff => {
+                if let Some(pci) = &self.pci {
+                    pci.config_write(self.pci_address, usize::from(port - PCI_DATA), data);
+                }
+            }
             input::DATA | input::COMMAND if self.input.is_some() => {
                 let (Some(i), Some(&byte)) = (&self.input, data.first()) else {
                     return Action::Continue;
@@ -195,6 +210,9 @@ impl Ports {
 
     /// An `in` filling `data`.
     pub fn read(&mut self, port: u16, data: &mut [u8]) {
+        if let (Some(pci), PCI_DATA..=0xcff) = (&self.pci, port) {
+            return pci.config_read(self.pci_address, usize::from(port - PCI_DATA), data);
+        }
         let value: u64 = match port {
             COM1 => 0,
             // Line status: transmitter empty and idle (THRE, TEMT).
@@ -214,6 +232,7 @@ impl Ports {
                     u64::from(if port == input::DATA { i.data() } else { i.status() })
                 })
             }
+            PCI_ADDRESS if self.pci.is_some() => u64::from(self.pci_address),
             // No PCI device answers.
             0xcf8..=0xcff => u64::MAX,
             _ => {

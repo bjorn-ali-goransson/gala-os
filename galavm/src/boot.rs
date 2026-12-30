@@ -291,6 +291,23 @@ pub fn translate(ram: &Ram, cr3: u64, va: u64) -> Option<(u64, bool, bool)> {
     Some((table | (va & (PAGE - 1)), w, x))
 }
 
+/// Reads the bytes at guest virtual `va` into `out`, as far as they are
+/// mapped RAM: how many.
+pub fn read_virtual(ram: &Ram, cr3: u64, va: u64, out: &mut [u8]) -> usize {
+    let mut done = 0;
+    while done < out.len() {
+        let at = va.wrapping_add(done as u64);
+        let n = (out.len() - done).min((PAGE - at % PAGE) as usize);
+        let read = translate(ram, cr3, at)
+            .and_then(|(pa, ..)| ram.read_into(pa, &mut out[done..done + n]));
+        if read.is_none() {
+            break;
+        }
+        done += n;
+    }
+    done
+}
+
 fn put(ram: &Ram, bump: &mut Bump, bytes: &[u8], align: u64) -> Result<u64, String> {
     let at = bump.take(bytes.len().max(1) as u64, align)?;
     ram.write(at, bytes)?;

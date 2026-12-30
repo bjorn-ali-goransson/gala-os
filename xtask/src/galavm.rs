@@ -5,9 +5,11 @@
 //! the same limine.conf, files and digests Limine would.
 //!
 //! galavm needs KVM (`/dev/kvm`); without it the command fails saying so.
-//! It runs the scenarios that need nothing galavm lacks so far (no disk, no
+//! It runs the scenarios that need nothing galavm lacks so far (no
 //! network, x86-64), with as many processors and as much memory as QEMU
-//! has for them. A scenario with a screen check gets a framebuffer, a
+//! has for them. A disk scenario gets the disks QEMU would have, on
+//! virtio-blk, its earlier boots before the judged one, and its disks
+//! looked at after it. A scenario with a screen check gets a framebuffer, a
 //! keyboard and a mouse, and the check's steps through galavm's monitor,
 //! which answers an input once the guest has read it. Any other scenario
 //! boots as its BIOS boot would, with `noscreen`.
@@ -19,15 +21,24 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::{Boot, PIXELS_WAIT, Result, RunFacts, Scenario, ScreenCheck};
+use crate::{Boot, Controller, PIXELS_WAIT, Result, RunFacts, Scenario, ScreenCheck};
 
 /// Why galavm cannot run `name` yet, if it cannot.
 fn not_yet(name: &str) -> Option<&'static str> {
     if crate::scenario_boot(name) == Boot::UefiAarch64 {
         return Some("an aarch64 scenario (galavm runs x86-64)");
     }
-    if crate::disk_scenario(name).is_some() {
-        return Some("needs a disk (galavm has no virtio-blk yet)");
+    let other = |c: Controller| c != Controller::VirtioBlk;
+    if other(crate::disk_controller(name))
+        || crate::extra_disks(name).iter().any(|d| other(d.controller))
+    {
+        return Some("needs a disk controller other than virtio-blk");
+    }
+    if crate::boots_from_disk(name) {
+        return Some("boots from its disk (galavm has no firmware)");
+    }
+    if crate::trust::EARLIER_SIGNING.iter().any(|(n, _)| *n == name) {
+        return Some("boots another release first");
     }
     if crate::net_marker(name).is_some() {
         return Some("needs a network (galavm has no virtio-net yet)");
@@ -39,33 +50,44 @@ fn galavm_binary() -> PathBuf {
     crate::target_dir().join("debug").join("galavm")
 }
 
-/// Runs galavm on `tree` until it exits or `timeout` passes: (its exit
-/// code, None when killed; its standard output, the serial log). The
-/// kernel's events (debugcon) go to `events`, its boot phases to `phases`.
-fn run(
-    tree: &Path,
-    (cpus, memory_mib): (u32, u64),
-    timeout: Duration,
+/// What to boot, and where what it says goes.
+struct Machine<'a> {
+    tree: &'a Path,
+    cpus: u32,
+    memory_mib: u64,
+    disks: &'a [PathBuf],
     screen: Option<&'static ScreenCheck>,
+    /// It does not end by itself: it is stopped after the screen check.
     stops: bool,
-    log: &Path,
-    events: &Path,
-    phases: &Path,
-) -> Result<(Option<i32>, String, f64)> {
+    timeout: Duration,
+    /// The serial log, the kernel's events and its boot phases.
+    log: &'a Path,
+    events: &'a Path,
+    phases: &'a Path,
+}
+
+/// Runs galavm until it exits or its time has passed: its exit code (None
+/// when killed), its standard output (the serial log) and the seconds it
+/// took.
+fn run(m: &Machine) -> Result<(Option<i32>, String, f64)> {
+    let (screen, timeout, log) = (m.screen, m.timeout, m.log);
     let t0 = Instant::now();
     let mut command = Command::new(galavm_binary());
+    for disk in m.disks {
+        command.arg("--disk").arg(disk);
+    }
     if screen.is_some() {
         command.args(["--screen", "1280x800", "--monitor"]);
         command.stdin(Stdio::piped()).stderr(Stdio::piped());
     }
     let mut child = command
         .arg("--tree")
-        .arg(tree)
-        .args(["--cpus", &cpus.to_string(), "--memory", &memory_mib.to_string()])
+        .arg(m.tree)
+        .args(["--cpus", &m.cpus.to_string(), "--memory", &m.memory_mib.to_string()])
         .arg("--events")
-        .arg(events)
+        .arg(m.events)
         .arg("--phases")
-        .arg(phases)
+        .arg(m.phases)
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("starting galavm: {e}"))?;
@@ -85,7 +107,7 @@ fn run(
     // The check failed, or passed on a machine that does not end by
     // itself (`stops`): it is stopped, as boot-test stops QEMU's.
     let stop = match &checked {
-        Some(Ok(_)) => stops,
+        Some(Ok(_)) => m.stops,
         Some(Err(_)) => true,
         None => false,
     };
@@ -239,6 +261,25 @@ fn check_screen(
     Ok(format!("xtask: the screen at rest: {last}, {quiet} times\n"))
 }
 
+/// The boots a disk scenario has before the judged one, on the same disks.
+fn earlier_boots(name: &str, machine: &Machine) -> Result {
+    let Some(d) = crate::disk_scenario(name) else { return Ok(()) };
+    for (n, expect) in (1..).zip(d.earlier_boots) {
+        let log = machine.log.with_extension(format!("boot{n}.log"));
+        let (status, serial, _) = run(&Machine { log: &log, screen: None, ..*machine })?;
+        let missing: Vec<&&str> = expect.iter().filter(|e| !serial.contains(**e)).collect();
+        let want = if d.earlier_fail { crate::QEMU_EXIT_FAILURE } else { crate::QEMU_EXIT_SUCCESS };
+        if status != Some(want) || !missing.is_empty() {
+            return Err(format!(
+                "earlier boot {n}: exit status {status:?} (wanted {want}), missing {missing:?} \
+                 (serial log: {})",
+                log.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
     let Some(filter) = filter else {
         return Err("usage: cargo xtask galavm-test [--release] <scenario>[,<scenario>...]".into());
@@ -281,12 +322,36 @@ pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
         let events = dir.join(format!("{}.events.jsonl", s.name));
         let phases = dir.join(format!("{}.phases.log", s.name));
         let cpus = crate::telemetry::vm_cpus(Path::new(&format!("test-{}.iso", s.name)));
-        let size = (cpus, crate::memory_mib(s.name, crate::tree_size(&tree) >> 20));
-        let timeout = crate::scenario_timeout(s.name);
-        let (status, serial, secs) =
-            run(&tree, size, timeout, screen, stops, &log, &events, &phases)?;
+        // Its disks, beside where its ISO would be.
+        let disk = crate::new_disk(s.name, &dir.join(format!("{}.iso", s.name)))?;
+        let mut disks: Vec<PathBuf> = disk.iter().cloned().collect();
+        if let Some(first) = &disk {
+            let more = 1..=crate::extra_disks(s.name).len();
+            disks.extend(more.map(|n| crate::extra_disk_beside(first, n)));
+        }
+        let machine = Machine {
+            tree: &tree,
+            cpus,
+            memory_mib: crate::memory_mib(s.name, crate::tree_size(&tree) >> 20),
+            disks: &disks,
+            screen,
+            stops,
+            timeout: crate::scenario_timeout(s.name),
+            log: &log,
+            events: &events,
+            phases: &phases,
+        };
+        let earlier = earlier_boots(s.name, &machine);
+        let (status, serial, secs) = match &earlier {
+            Ok(()) => run(&machine)?,
+            // Nothing to judge but that.
+            Err(_) => (None, String::new(), 0.0),
+        };
         let facts = RunFacts { iso: None, secs: Some(secs) };
-        match crate::judge(s, status, status.is_none(), &serial, &facts) {
+        let judged = earlier
+            .and_then(|()| crate::judge(s, status, status.is_none(), &serial, &facts))
+            .and_then(|()| disk.as_deref().map_or(Ok(()), |d| crate::check_disk(s.name, d)));
+        match judged {
             Ok(()) => eprintln!("xtask: galavm test {:<20} ok  ({secs:.1}s)", s.name),
             Err(e) => {
                 // What explains it, as boot-test shows a failed boot's: the
