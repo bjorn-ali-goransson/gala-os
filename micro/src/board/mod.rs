@@ -295,6 +295,7 @@ extern "C" fn main() -> ! {
             kernel.ntdll(file);
         }
         let outcome = kernel.run(program.name, program.file);
+        bar.settle();
         failed += u32::from(outcome.status != 0);
         let (used, size) = stack_use();
         log!("{}: stack: {used} of {size} bytes used at most so far", program.name);
@@ -335,6 +336,8 @@ fn first_report() {
         log!("a failure while reporting a failure");
         chip::exit(false);
     }
+    // A program may have left the terminal inside a string or a line.
+    let _ = Console.write_str("\x1b[!p\x1b[0m\r\n");
 }
 
 fn say_context() {
@@ -395,6 +398,7 @@ unsafe extern "C" fn fault(frame: *const [u32; 8], saved: &[u32; 8]) -> ! {
         (cfsr >> 10 & 1, "an access the bus refused, some instructions before pc"),
         (cfsr >> 16 & 1, "an undefined instruction"),
         (cfsr >> 17 & 1, "a jump to an address without the Thumb bit"),
+        (cfsr >> 18 & 1, "an exception return that is not valid"),
         (cfsr >> 19 & 1, "a coprocessor or FPU instruction with none enabled"),
         (cfsr >> 20 & 1, "STACK OVERFLOW: the stack reached its limit"),
         (cfsr >> 24 & 1, "an unaligned access"),
@@ -413,7 +417,9 @@ unsafe extern "C" fn fault(frame: *const [u32; 8], saved: &[u32; 8]) -> ! {
     if on_stack && !(overflow && frame as usize - bottom < 8) {
         // SAFETY: 32 bytes of the kernel's stack, checked above.
         let [r0, r1, r2, r3, r12, lr, pc, xpsr] = unsafe { frame.read() };
-        log!("  pc={pc:#010x} lr={lr:#010x} xpsr={xpsr:#010x} sp={:#010x}", frame as usize + 32);
+        // xPSR's bit 9: the processor left out a word to align the frame.
+        let sp = frame as usize + 32 + 4 * (xpsr >> 9 & 1) as usize;
+        log!("  pc={pc:#010x} lr={lr:#010x} xpsr={xpsr:#010x} sp={sp:#010x}");
         log!("  r0={r0:#010x} r1={r1:#010x} r2={r2:#010x} r3={r3:#010x} r12={r12:#010x}");
     } else {
         log!("  its registers are lost: no frame on the stack at {frame:?}");

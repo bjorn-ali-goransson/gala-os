@@ -6,7 +6,10 @@ use gala_micro::kernel::{Kernel, Outcome, Platform};
 use gala_micro::mem::PAGE;
 
 /// A clock that moves with the interpreter's work, and jumps over idle
-/// time: a run is the same every time.
+/// time: a run is the same every time. A turn (up to 2000 instructions,
+/// which take the board some 10 ms) asks for the time a few times, so each
+/// is 100 us: at 1 us, chain_test's wait beside a thread that spins ran so
+/// many turns of it that these tests took 35 s, not 4.
 struct Host {
     now: u64,
     out: Vec<u8>,
@@ -14,7 +17,7 @@ struct Host {
 
 impl Platform for Host {
     fn now(&mut self) -> u64 {
-        self.now += 10;
+        self.now += 1000;
         self.now
     }
     fn write(&mut self, bytes: &[u8]) {

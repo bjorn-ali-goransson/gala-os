@@ -7,8 +7,8 @@
 
 mod common;
 use common::{
-    BASE, CONTEXTS, Call, DATA, ME, NAMES, PROCESS, Rng, SCRIPTS, TABLE, TEBS, call, program,
-    run_with, shorten, testntdll,
+    BASE, CONTEXTS, Call, DATA, ME, NAMES, PROCESS, R, RW, RX, Rng, SCRIPTS, TABLE, TEBS, call, pe,
+    program, run, run_with, shorten, testntdll,
 };
 use std::collections::BTreeSet;
 
@@ -238,4 +238,85 @@ fn campaign(seeds: std::ops::Range<u64>, ntdll: Option<&[u8]>) {
     assert!(found.is_empty(), "{found:#?}");
     println!("{made} calls made of {asked}");
     assert!(made * 5 > asked, "most programs end too early: {made} calls of {asked}");
+}
+
+fn damage(r: &mut Rng, exe: &mut [u8]) {
+    let pe = u32::from_le_bytes(exe[0x3c..0x40].try_into().unwrap()) as usize;
+    let most = r.pick(&[1, 3, 30]);
+    for _ in 0..=r.below(most) {
+        let at = match r.below(4) {
+            0 => pe + r.below(0x110) as usize,
+            1 => pe + 0x108 + r.below(0xa0) as usize, // the section table
+            _ => 0x400 + r.below(exe.len() as u64 - 0x400) as usize,
+        };
+        let edge = r.next();
+        let edge = r.pick(&[0, 1, 0xfff, 0x1000, 0x7fff_ffff, 0x8000_0000, 0xffff_f000, edge]);
+        if at < 0x400 && r.one_in(2) {
+            exe[at & !3..][..4].copy_from_slice(&(edge as u32).to_le_bytes());
+        } else {
+            exe[at] = if r.one_in(2) { exe[at] ^ 1 << r.below(8) } else { edge as u8 };
+        }
+    }
+}
+
+/// Damaged copies of whole programs: their headers and their code.
+#[test]
+fn damaged_files() {
+    let programs = ["hello", "abi_test", "vm_test", "wait_test", "isa_test", "thread_test"];
+    let programs = programs.map(|n| {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        std::fs::read(format!("{dir}/../user/bin/{n}.exe")).unwrap()
+    });
+    let mut found = BTreeSet::new();
+    let mut started = 0;
+    let all = seeds(0..300);
+    let count = all.end - all.start;
+    for seed in all {
+        let mut r = Rng::new(seed);
+        let mut exe = programs[r.below(programs.len() as u64) as usize].clone();
+        damage(&mut r, &mut exe);
+        match run(&exe, 40, 30_000) {
+            Ok((o, _)) => started += u64::from(o.is_none_or(|o| o.instructions > 0)),
+            Err(why) => {
+                if found.insert(why.clone()) {
+                    println!("seed {seed}: {why}");
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+    assert!(started * 2 > count, "most were refused: {started} of {count} started");
+}
+
+/// Programs of random bytes, with registers that point at memory.
+#[test]
+fn random_code() {
+    let mut found = BTreeSet::new();
+    for seed in seeds(0..3000) {
+        let mut r = Rng::new(seed);
+        let mut code = Vec::new();
+        for reg in [0u8, 1, 2, 3, 5, 6, 7] {
+            code.extend([0x48, 0xb8 + reg]); // mov reg, a value
+            let v = if r.one_in(3) { wild(&mut r) } else { argument(&mut r, b'a') };
+            code.extend(v.to_le_bytes());
+        }
+        while code.len() < 0xe00 {
+            // Longer ones than single bytes give: prefixes, two-byte maps.
+            let b = r.next();
+            match r.below(6) {
+                0 => code.push(0x0f),
+                1 => code.push(0x48 | (b & 7) as u8),
+                2 => code.extend([0x0f, 0x38 | (b & 2) as u8]),
+                3 => code.push(r.pick(&[0x66, 0xf2, 0xf3, 0xf0, 0xd8 | (b & 7) as u8])),
+                _ => code.push(b as u8),
+            }
+        }
+        let exe = pe(&[(&code, 1, RX), (&[], 32, R), (&code, 6, RW)]);
+        if let Err(why) = run(&exe, 40, 5_000)
+            && found.insert(why.clone())
+        {
+            println!("seed {seed}: {why}");
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
 }
