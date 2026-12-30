@@ -122,7 +122,8 @@ enum Source {
 struct Slot {
     /// The page laid out (unrelocated), if built and not dropped since.
     page: Option<alloc::boxed::Box<Page>>,
-    /// The page relocated for the alternative base, if made.
+    /// The page relocated for the alternative base, if made (only for a
+    /// page relocation writes: `ImageLayout::relocates`).
     relocated: Option<Frame>,
     /// Built or faulted in since the trimmer last passed: a second chance.
     recent: bool,
@@ -178,6 +179,13 @@ pub struct ImageLayout {
     /// (`pe::NO_BLOCK` for none): relocating a page reads two blocks, not
     /// the whole table.
     reloc_index: Vec<u32>,
+    /// A bit per page: whether relocating the image writes into it
+    /// (`pe::relocated_pages`, and page 0, whose header names the base).
+    /// A page without its bit holds the same bytes at both bases, so both
+    /// map the laid-out page. Windows does the same (measured with
+    /// QueryWorkingSetEx: chrome.dll at a second base has the 6434 of its
+    /// pages that hold a relocation private and the other 76938 shared).
+    relocates: Vec<u64>,
     relocatable: bool,
     /// The image's system-wide alternative base (as Windows' ASLR gives
     /// each image one), taken on first need when its preferred base is in
@@ -224,6 +232,11 @@ pub struct ImageInfo {
 static BUILT: AtomicU64 = AtomicU64::new(0);
 static REBUILT: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// What views at an alternative base took: frames made for pages
+/// relocation writes, and faults given the page laid out for the
+/// preferred base, which relocation leaves alone (the same line).
+static RELOCATED: AtomicU64 = AtomicU64::new(0);
+static SHARED_AT_DYNAMIC: AtomicU64 = AtomicU64::new(0);
 /// BUILT when a trim last found nothing to drop: trims return at once
 /// until FUTILE_AFTER more pages were built (their work in proportion to
 /// what can go, as the file cache's eviction).
@@ -332,8 +345,11 @@ impl core::fmt::Display for PageStats {
         write!(
             f,
             "; built {built} (again after a drop {again}), dropped {dropped}; held by \
-             threads' last faults {}",
-            held_pages()
+             threads' last faults {}; at alternative bases {} relocated, {} faults given the \
+             preferred base's page",
+            held_pages(),
+            RELOCATED.load(Ordering::Relaxed),
+            SHARED_AT_DYNAMIC.load(Ordering::Relaxed)
         )
     }
 }
@@ -543,6 +559,9 @@ impl ImageLayout {
         let mut reloc_index = Vec::new();
         reloc_index.try_reserve_exact(count).map_err(|_| NtStatus::NO_MEMORY)?;
         reloc_index.resize(count, super::pe::NO_BLOCK);
+        let mut relocates = Vec::new();
+        relocates.try_reserve_exact(count.div_ceil(64)).map_err(|_| NtStatus::NO_MEMORY)?;
+        relocates.resize(count.div_ceil(64), 0u64);
         if image.relocatable && directory.size != 0 {
             let (rva, len) = (directory.rva as usize, directory.size as usize);
             if rva.checked_add(len).is_none_or(|end| end > count * PAGE) {
@@ -566,6 +585,14 @@ impl ImageLayout {
                 }
             })
             .map_err(|_| NtStatus::INVALID_IMAGE_FORMAT)?;
+            let mut writes = |page: usize| {
+                if let Some(word) = relocates.get_mut(page / 64) {
+                    *word |= 1 << (page % 64);
+                }
+            };
+            writes(0);
+            super::pe::relocated_pages(&relocs, table, writes)
+                .map_err(|_| NtStatus::INVALID_IMAGE_FORMAT)?;
         }
         let info = ImageInfo {
             size_of_image: image.size_of_image,
@@ -590,6 +617,7 @@ impl ImageLayout {
             page_protect,
             relocs,
             reloc_index,
+            relocates,
             relocatable: image.relocatable,
             dynamic: IrqMutex::new(None),
             name,
@@ -762,6 +790,11 @@ impl ImageLayout {
         *dynamic
     }
 
+    /// Whether relocating the image writes into page `index`.
+    fn relocates(&self, index: usize) -> bool {
+        self.relocates.get(index / 64).is_some_and(|word| word >> (index % 64) & 1 != 0)
+    }
+
     /// The shared frame of page `index` relocated for the alternative base
     /// `base` (made on first use).
     fn relocated_frame(&self, index: usize, base: u64) -> Option<Frame> {
@@ -789,6 +822,7 @@ impl ImageLayout {
             }
             None => {
                 slot.relocated = Some(frame);
+                RELOCATED.fetch_add(1, Ordering::Relaxed);
                 Some(frame)
             }
         }
@@ -841,7 +875,8 @@ impl ImageLayout {
 
     /// The shared frame a view at `view_base` maps for page `index` (at the
     /// preferred base the unrelocated one, at the alternative base the
-    /// relocated one), made now if `make`; None for a view elsewhere
+    /// relocated one where relocation writes into the page, else the
+    /// unrelocated one too), made now if `make`; None for a view elsewhere
     /// (its pages are private).
     pub fn view_frame(&self, index: usize, view_base: u64, make: bool) -> Option<Frame> {
         if view_base == self.base {
@@ -849,6 +884,10 @@ impl ImageLayout {
         }
         if self.dynamic() != Some(view_base) {
             return None;
+        }
+        if !self.relocates(index) {
+            SHARED_AT_DYNAMIC.fetch_add(u64::from(make), Ordering::Relaxed);
+            return self.frame(index, make);
         }
         if make {
             return self.relocated_frame(index, view_base);
@@ -1005,6 +1044,7 @@ pub fn try_image_heap() -> Option<(usize, usize)> {
         bytes += pages.slots.iter().filter(|s| s.page.is_some()).count() * PAGE
             + pages.slots.capacity() * core::mem::size_of::<Slot>()
             + l.relocs.capacity()
+            + 8 * l.relocates.capacity()
             + 4 * (l.page_protect.capacity() + l.reloc_index.capacity());
     }
     Some((bytes, cache.len()))
@@ -1333,7 +1373,8 @@ impl core::fmt::Display for Named<'_> {
 /// Unmaps the pages in `batch` (taken out of `layout`) from every process
 /// that shows them: views at the preferred base (and the executable)
 /// map the laid-out pages, views at the alternative base the relocated
-/// frames. Invariant: a fault maps a layout's frame only after checking,
+/// frames, or the laid-out pages where relocation writes nothing
+/// (`view_frame`). Invariant: a fault maps a layout's frame only after checking,
 /// under its process's views lock, that the layout still has it
 /// (`SectionPage::current`); this takes each process's views lock after
 /// the pages left the layout, so no view keeps one once it returns.
@@ -1361,9 +1402,10 @@ fn unmap_everywhere(layout: &KArc<ImageLayout>, batch: &[Taken]) {
                     space.unmap_page(va);
                 }
             }
-            if let (Some(d), Some(frame)) = (dynamic.filter(|_| at_dynamic), relocated) {
+            let shown = relocated.or(page.as_deref().map(frame_of));
+            if let (Some(d), Some(frame)) = (dynamic.filter(|_| at_dynamic), shown) {
                 let va = d + offset;
-                if space.mapping(va) == Some((*frame, true)) {
+                if space.mapping(va) == Some((frame, true)) {
                     space.unmap_page(va);
                 }
             }
@@ -2142,6 +2184,37 @@ mod layout_tests {
             layout.relocated_page(i, 0x10000, &mut got).unwrap();
             assert!(want == got, "page {i}");
         }
+    }
+
+    /// A view at the alternative base maps the laid-out page wherever
+    /// relocation changes nothing, and only there: two bases cost one set
+    /// of frames and the relocated pages, not two sets.
+    #[test]
+    fn two_bases_share_the_pages_relocation_leaves_alone() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../user/bin/testkernel32.dll");
+        let data = std::fs::read(path).unwrap();
+        let layout = ImageLayout::new(&data).unwrap();
+        let base = layout.dynamic_base().unwrap();
+        let delta = base.wrapping_sub(layout.base);
+        let count = layout.page_protect.len();
+        let mut shared = 0;
+        for i in 0..count {
+            let mut moved = [0u8; 4096];
+            layout.relocated_page(i, delta, &mut moved).unwrap();
+            let same = moved == page_bytes(&layout, i);
+            assert_eq!(layout.relocates(i), !same, "page {i}");
+            if same {
+                let frame = layout.view_frame(i, layout.base, true);
+                assert!(frame.is_some());
+                assert_eq!(layout.view_frame(i, base, true), frame, "page {i}");
+                assert_eq!(layout.view_frame(i, base, false), frame, "page {i}, only looked up");
+                shared += 1;
+            }
+        }
+        assert!(layout.relocates(0), "the header names the base");
+        assert!(shared > count / 2, "{shared} of {count} pages shared");
+        // Elsewhere the pages are private.
+        assert_eq!(layout.view_frame(1, base - 0x1_0000, true), None);
     }
 
     /// Memory is short below a quarter of the machine's, at least 64 MiB,

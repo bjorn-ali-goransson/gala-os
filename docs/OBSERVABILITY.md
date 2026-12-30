@@ -169,13 +169,15 @@ Lines that tools and agents rely on:
   state dump prints it as `statedump: heap by owner:`, and `persist`'s
   low-memory warning as `persist: heap by owner:`; image layouts count
   the pages in memory), `stats: image pages: R of T in memory; built B
-  (again after a drop A), dropped D; held by threads' last faults H`
-  (`section::PageStats`: the cache's layouts' pages and, since boot,
+  (again after a drop A), dropped D; held by threads' last faults H; at
+  alternative bases R relocated, S faults given the preferred base's
+  page` (`section::PageStats`: the cache's layouts' pages and, since boot,
   pages built at a first touch or again, and dropped under memory
   pressure; H the pages the trimmer must pass by now, at most eight a
   thread: `section::FaultHolds`; A close to B while D grows is the
-  trimmer dropping what faults build; also `statedump: image pages:` and
-  `persist: image pages:`) and `nt:` (`nt::stats`: system calls, waits,
+  trimmer dropping what faults build; R the frames a second base of an
+  image cost, S what it did not, ARCHITECTURE "Sections"; also
+  `statedump: image pages:` and `persist: image pages:`) and `nt:` (`nt::stats`: system calls, waits,
   user faults resolved, processes created, with their time; always on;
   docs/PERF.md) at the end of a run.
 - `pagefile:` lines (ARCHITECTURE "The page file"): `pagefile: created
