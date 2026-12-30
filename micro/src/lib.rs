@@ -6,7 +6,10 @@
 //!
 //! - `mem`: the program's address space.
 //! - `pe`: the program's file.
-//! - `kernel`: threads, objects, waits and the system calls.
+//! - `kernel`: threads, objects, waits and the system calls. Its parts:
+//!   `ntdll` (the second image, where a program that has one starts),
+//!   `exception`, `apc`, `context` and `sync` (mutants, semaphores, timers
+//!   and names).
 
 #![no_std]
 #![forbid(unsafe_code)]

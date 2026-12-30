@@ -77,7 +77,7 @@ impl Seg {
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Frame(u8),
-    /// The program's file; past these bytes, zeros.
+    /// An image's file; past these bytes, zeros.
     File(&'a [u8]),
     /// KUSER_SHARED_DATA: computed when read.
     Kuser,
@@ -116,14 +116,16 @@ pub struct Space<'a> {
     segs: [Seg; MAX_SEGS],
     count: usize,
     tlb: [Option<Mapping<'a>>; TLB],
-    image: Option<Image<'a>>,
+    /// The program, then its ntdll.
+    images: [Option<Image<'a>>; 2],
     /// The time KUSER_SHARED_DATA shows (100 ns since the start).
     pub now: u64,
     pub out_of_memory: bool,
 }
 
 fn slot(vpn: u32) -> usize {
-    ((vpn ^ (vpn >> 4) ^ (vpn >> 9)) as usize) % TLB
+    // The last term: a program's pages and ntdll's differ from bit 18 on.
+    ((vpn ^ (vpn >> 4) ^ (vpn >> 9) ^ (vpn >> 18)) as usize) % TLB
 }
 
 fn vpn(addr: u64) -> Option<u32> {
@@ -153,7 +155,7 @@ impl<'a> Space<'a> {
             segs: [NONE; MAX_SEGS],
             count: 0,
             tlb: [None; TLB],
-            image: None,
+            images: [None; 2],
             now: 0,
             out_of_memory: false,
         }
@@ -446,16 +448,21 @@ impl<'a> Space<'a> {
 
     // --- What the kernel maps --------------------------------------------
 
-    /// An empty space with the program's image and KUSER_SHARED_DATA.
+    /// Maps an image where it asks to be: the program's (and
+    /// KUSER_SHARED_DATA), then its ntdll's.
     pub fn load(&mut self, image: Image<'a>) -> Result<(), &'static str> {
         const BAD: &str = "its image does not fit the address space";
         let start = vpn(image.base).ok_or(BAD)?;
         let pages = image.size.div_ceil(PAGE as u32);
         let end = start.checked_add(pages).ok_or(BAD)?;
-        self.map(KUSER, 1, KUSER, READONLY, READONLY, Kind::Private);
+        let slot = self.images.iter().position(Option::is_none).ok_or("one image too many")?;
+        if slot == 0 {
+            self.map(KUSER, 1, KUSER, READONLY, READONLY, Kind::Private);
+        }
         if !self.is_free(start, end) {
             return Err(BAD);
         }
+        self.room().map_err(|_| BAD)?;
         self.map(start, pages, start, EXECUTE_WRITECOPY, READONLY, Kind::Image);
         for s in image.sections() {
             self.room().map_err(|_| "it has too many sections")?;
@@ -468,8 +475,14 @@ impl<'a> Space<'a> {
             let from = start + (s.rva >> 12);
             self.set(from, from + s.size.div_ceil(PAGE as u32), protect);
         }
-        self.image = Some(image);
+        self.images[slot] = Some(image);
         Ok(())
+    }
+
+    /// The base of the image `addr` is in.
+    pub fn image_at(&self, addr: u64) -> Option<u64> {
+        let seg = self.seg(vpn(addr)?).filter(|s| s.kind == Kind::Image)?;
+        Some(u64::from(seg.alloc) << 12)
     }
 
     /// The page at `addr` was a guard page: it is an ordinary one from now
@@ -499,11 +512,11 @@ impl<'a> Space<'a> {
         } else if page == KUSER {
             Source::Kuser
         } else {
-            match self.image {
-                Some(image) if seg.kind == Kind::Image => {
-                    Source::File(image.page((page - seg.alloc) << 12))
-                }
-                _ => Source::File(&[]),
+            let base = u64::from(seg.alloc) << 12;
+            let image = self.images.iter().flatten().find(|i| i.base == base);
+            match image.filter(|_| seg.kind == Kind::Image) {
+                Some(image) => Source::File(image.page((page - seg.alloc) << 12)),
+                None => Source::File(&[]),
             }
         };
         let m = Mapping { vpn: page, protect: seg.protect, source };

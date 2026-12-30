@@ -2,6 +2,8 @@
 //! Format"). It is read in place and never trusted: every field goes
 //! through `get`.
 
+use core::cmp::Ordering;
+
 #[derive(Clone, Copy)]
 pub struct Image<'a> {
     file: &'a [u8],
@@ -113,5 +115,46 @@ impl<'a> Image<'a> {
         let start = start as usize;
         let end = (start + len.min(0x1000) as usize).min(self.file.len());
         self.file.get(start..end).unwrap_or(&[])
+    }
+
+    /// The export `name`'s address in the image. Names are sorted, as the
+    /// format has it; a table that lies finds nothing.
+    pub fn export(&self, name: &[u8]) -> Option<u32> {
+        let pe = u32_at(self.file, 0x3c)? as usize;
+        let table = u32_at(self.file, pe + 24 + 112)?;
+        let field = |at: u32| self.at(table.checked_add(at)?).map(u32::from_le_bytes);
+        let (functions, names, ordinals) = (field(28)?, field(32)?, field(36)?);
+        let (mut low, mut high) = (0, field(24)?);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let text = self.at(names.checked_add(middle.checked_mul(4)?)?)?;
+            let text = u32::from_le_bytes(text);
+            let byte = |n: u32| self.at::<1>(text.checked_add(n)?).map(|[b]| b);
+            // With the NUL that ends it.
+            let wanted = name.iter().copied().chain([0]);
+            let mut order = Ordering::Equal;
+            for (n, want) in (0..).zip(wanted) {
+                order = byte(n)?.cmp(&want);
+                if order.is_ne() {
+                    break;
+                }
+            }
+            match order {
+                Ordering::Less => low = middle + 1,
+                Ordering::Greater => high = middle,
+                Ordering::Equal => {
+                    let n = self.at(ordinals.checked_add(middle.checked_mul(2)?)?)?;
+                    let n = u32::from(u16::from_le_bytes(n));
+                    return self.at(functions.checked_add(4 * n)?).map(u32::from_le_bytes);
+                }
+            }
+        }
+        None
+    }
+
+    /// `N` bytes of the file's at `rva`, on one page.
+    fn at<const N: usize>(&self, rva: u32) -> Option<[u8; N]> {
+        let offset = rva as usize % 0x1000;
+        self.page(rva & !0xfff).get(offset..offset + N)?.try_into().ok()
     }
 }
