@@ -7910,6 +7910,19 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         }
     }
 
+    // Flag 512: SetDllDirectory's directory of the caller at 184, its
+    // length at 192.
+    let mut dll_path: Vec<u8> = Vec::new();
+    if flags & 512 != 0 {
+        let mut ext = [0u8; 16];
+        if call.process.read(ptr + 184, &mut ext).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        let at = u64::from_le_bytes(ext[0..8].try_into().unwrap_or([0; 8]));
+        let len = u32::from_le_bytes(ext[8..12].try_into().unwrap_or([0; 4]));
+        dll_path = tri!(utf8_of(&tri!(call.read_wide(at, u64::from(len)))));
+    }
+
     // Open and read the image (missing: STATUS_OBJECT_NAME_NOT_FOUND).
     let copy = tri!(crate::mm::heap::try_to_vec(&image).map_err(|_| NtStatus::NO_MEMORY));
     let path = tri!(call.resolve_file_name(0, copy, OBJ_CASE_INSENSITIVE));
@@ -8021,6 +8034,7 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         // Started once the caller has its handles (below).
         suspended: true,
         runtime_data: &runtime_data,
+        dll_path: core::str::from_utf8(&dll_path).unwrap_or(""),
         parent_id: call.process.id,
         token: Some(token),
         console,

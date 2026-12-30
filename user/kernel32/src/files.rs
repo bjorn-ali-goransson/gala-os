@@ -744,11 +744,39 @@ fn try_candidate(
     Some(GetFullPathNameW(c.as_ptr(), size, buf, file_part))
 }
 
+/// Where the activation contexts say `name` + `ext` is, returned as
+/// SearchPathW returns it; None if they name no such file.
+#[inline(never)] // its own frame: SearchPathW's stays under 4 KiB
+fn redirected_candidate(
+    name: &[u16],
+    ext: &[u16],
+    size: u32,
+    buf: *mut u16,
+    file_part: *mut *mut u16,
+) -> Option<u32> {
+    let mut whole = super::buf::Buf::<u16>::new();
+    let place = if whole.push_all(name) && whole.push_all(ext) {
+        super::actctx::redirected(whole.as_slice())
+    } else {
+        Err(ERROR_NOT_ENOUGH_MEMORY)
+    };
+    let mut place = match place {
+        Ok(place) => place?,
+        Err(e) => return Some(fail_with(e, 0)),
+    };
+    if !place.push(0) {
+        return Some(fail_with(ERROR_NOT_ENOUGH_MEMORY, 0));
+    }
+    Some(GetFullPathNameW(place.as_slice().as_ptr(), size, buf, file_part))
+}
+
 /// SearchPathW(path, file, extension, size, buf, file_part): the full path
 /// of `file` (with `extension` if it has none) in the `;`-separated `path`,
 /// or by default in the program's directory, System32, the Windows
-/// directory, the current directory and PATH. The length without the
-/// NUL, the size needed if `buf` is too small, or 0 (ERROR_FILE_NOT_FOUND_).
+/// directory, the current directory and PATH; before those, where the
+/// activation contexts say a DLL is, be it there or not (`sxs_test`). The
+/// length without the NUL, the size needed if `buf` is too small, or 0
+/// (ERROR_FILE_NOT_FOUND_).
 #[unsafe(no_mangle)]
 pub extern "system" fn SearchPathW(
     path: *const u16,
@@ -772,6 +800,11 @@ pub extern "system" fn SearchPathW(
     if base > 0 {
         return try_candidate(&[], name, ext, size, buf, file_part)
             .unwrap_or_else(|| fail_with(ERROR_FILE_NOT_FOUND_, 0));
+    }
+    if path.is_null()
+        && let Some(r) = redirected_candidate(name, ext, size, buf, file_part)
+    {
+        return r;
     }
     let mut list = [0u16; 1536];
     let dirs: &[u16] = if !path.is_null() {

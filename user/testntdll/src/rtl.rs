@@ -1338,6 +1338,34 @@ fn thread_id() -> usize {
     crate::thread_id()
 }
 
+/// The lock of what the PEB leads to that changes while the process runs:
+/// the environment (kernel32's SetEnvironmentVariable replaces the block).
+/// The loader reads PATH with it, under its own lock. PEB.FastPebLock is
+/// its address.
+pub struct PebLock(core::cell::UnsafeCell<CriticalSection>);
+
+// SAFETY: a critical section.
+unsafe impl Sync for PebLock {}
+
+pub static PEB_LOCK: PebLock = PebLock(core::cell::UnsafeCell::new(CriticalSection {
+    debug_info: 0,
+    lock_count: AtomicI32::new(-1),
+    recursion: 0,
+    owner: AtomicUsize::new(0),
+    semaphore: 0,
+    spin_count: 0,
+}));
+
+#[unsafe(no_mangle)]
+pub extern "system" fn RtlAcquirePebLock() {
+    RtlEnterCriticalSection(PEB_LOCK.0.get());
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn RtlReleasePebLock() {
+    RtlLeaveCriticalSection(PEB_LOCK.0.get());
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn RtlInitializeCriticalSection(cs: *mut CriticalSection) -> u32 {
     // SAFETY: the caller's section.

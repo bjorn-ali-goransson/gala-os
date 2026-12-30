@@ -34,6 +34,7 @@ mod arch;
 mod address_wait;
 mod avl;
 mod bitmap;
+mod contexts;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod dispatch;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -857,14 +858,10 @@ fn export_at_depth(base: usize, name: &[u8], ordinal: u32, depth: u32) -> Option
     }
 }
 
-/// Opens `dll` (an ASCII file name) from the directory of the executable
-/// (`ImagePathName`), else from `<SystemRoot>\System32` (KUSER_SHARED_DATA's
-/// NtSystemRoot), and maps it; returns its base.
 /// Where a DLL is looked for.
 #[derive(Clone, Copy)]
 enum Search<'a> {
-    /// As the load's LOAD_LIBRARY_SEARCH_* flags say (`LOAD_FLAGS`; none:
-    /// next to the executable, SetDllDirectory's directory, System32).
+    /// In the directories the load's flags say (`search_directories`).
     Default,
     /// This directory only (a path with a directory was given; ends with
     /// a backslash).
@@ -876,87 +873,201 @@ enum Search<'a> {
     Under(&'a [u16]),
 }
 
+/// Room for a directory's path.
+const MAX_DIRECTORY: usize = 280;
+
+/// `<NtSystemRoot>` + `under` in `out`: its length.
+fn windows_directory(out: &mut [u16; MAX_DIRECTORY], under: &[u8]) -> usize {
+    let mut n = 0;
+    // SAFETY: KUSER_SHARED_DATA is mapped read-only at 0x7ffe0000 in every
+    // process; NtSystemRoot (at +0x30) is a NUL-terminated WCHAR[260].
+    unsafe {
+        while n < 260 && *((0x7ffe_0030 + 2 * n) as *const u16) != 0 {
+            out[n] = *((0x7ffe_0030 + 2 * n) as *const u16);
+            n += 1;
+        }
+    }
+    for &b in under {
+        out[n] = u16::from(b);
+        n += 1;
+    }
+    n
+}
+
+/// The current directory (with its last backslash).
+fn current_directory() -> &'static [u16] {
+    unicode_at(rdp(peb() + PEB_PROCESS_PARAMETERS) + PARAMS_CURRENT_DIRECTORY)
+}
+
+/// PATH's entry at `at` (a place in its value), which moves on behind it,
+/// as a directory in `out`, ending with a backslash: its length (0: an
+/// entry that is empty or names no directory). None: there is no more. The
+/// environment is only read here, a copy at a time: files are opened
+/// without its lock.
+fn path_entry(at: &mut usize, out: &mut [u16; MAX_DIRECTORY]) -> Option<usize> {
+    rtl::RtlAcquirePebLock();
+    let entry = path_variable().and_then(|path| {
+        let rest = path.get(*at..)?;
+        let entry = rest.split(|&c| c == u16::from(b';')).next().unwrap_or(rest);
+        *at += entry.len() + 1;
+        Some(absolute_directory(entry, out))
+    });
+    rtl::RtlReleasePebLock();
+    entry
+}
+
+/// The environment's PATH (with the PEB lock held).
+fn path_variable() -> Option<&'static [u16]> {
+    let mut at = rdp(rdp(peb() + PEB_PROCESS_PARAMETERS) + PARAMS_ENVIRONMENT);
+    let name = b"PATH=";
+    loop {
+        // SAFETY: the block is NUL-terminated strings, the last one empty,
+        // and stays while the lock is held.
+        let entry = unsafe {
+            let mut n = 0;
+            while *(at as *const u16).add(n) != 0 {
+                n += 1;
+            }
+            core::slice::from_raw_parts(at as *const u16, n)
+        };
+        if entry.is_empty() {
+            return None;
+        }
+        let upper = |&c: &u16| u8::try_from(c).unwrap_or(0).to_ascii_uppercase();
+        if entry.len() >= name.len() && entry.iter().zip(name).all(|(c, &b)| upper(c) == b) {
+            return Some(&entry[name.len()..]);
+        }
+        at += 2 * (entry.len() + 1);
+    }
+}
+
+/// The directory `text` of PATH in `out`, with a backslash at its end: a
+/// relative one is below the current directory, one without a drive on its
+/// drive. Its length (0: it is empty, or relative to another drive).
+fn absolute_directory(text: &[u16], out: &mut [u16; MAX_DIRECTORY]) -> usize {
+    let slash = |c: u16| c == u16::from(b'\\') || c == u16::from(b'/');
+    let current = current_directory();
+    let before: &[u16] = match text {
+        [] => return 0,
+        [a, b, ..] if slash(*a) && slash(*b) => &[],
+        [_, colon, c, ..] if *colon == u16::from(b':') && slash(*c) => &[],
+        [_, colon, ..] if *colon == u16::from(b':') => return 0,
+        [a, ..] if slash(*a) => &current[..2.min(current.len())],
+        _ => current,
+    };
+    let len = before.len() + text.len();
+    if len >= out.len() {
+        refuse(b"ntdll.dll!LdrLoadDll(PATH names a directory too long)", text.len());
+        return 0;
+    }
+    out[..before.len()].copy_from_slice(before);
+    out[before.len()..len].copy_from_slice(text);
+    if slash(out[len - 1]) {
+        return len;
+    }
+    out[len] = u16::from(b'\\');
+    len + 1
+}
+
+/// Calls `f` with each directory (ending with a backslash) a DLL is
+/// searched in, in order, until it has an answer. `flags` are the load's
+/// LOAD_LIBRARY_SEARCH_*; without any it is Windows' standard order
+/// (`dllpath_test`): the program's directory; SetDllDirectory's; the system
+/// directory, the 16-bit one, the Windows directory; the current directory,
+/// unless SetDllDirectory was called; PATH's.
+fn search_directories<R>(flags: usize, mut f: impl FnMut(&[u16]) -> Option<R>) -> Option<R> {
+    let mut dir = [0u16; MAX_DIRECTORY];
+    let image_path = image_path();
+    let program = image_path.iter().rposition(|&c| c == u16::from(b'\\')).map_or(0, |i| i + 1);
+    let program = &image_path[..program];
+    let where_flags =
+        SEARCH_APPLICATION_DIR | SEARCH_USER_DIRS | SEARCH_SYSTEM32 | SEARCH_DEFAULT_DIRS;
+    if flags & where_flags != 0 {
+        // Each when it is asked for (DEFAULT_DIRS: all three).
+        let asked = |flag: usize| flags & (flag | SEARCH_DEFAULT_DIRS) != 0;
+        if asked(SEARCH_APPLICATION_DIR)
+            && let Some(r) = f(program)
+        {
+            return Some(r);
+        }
+        if asked(SEARCH_USER_DIRS) {
+            for slot in 0..USER_DIRS {
+                // SAFETY: under the loader lock.
+                let len = unsafe {
+                    let (user, len) = &(&*USER_DIR_LIST.0.get())[slot];
+                    dir[..*len].copy_from_slice(&user[..*len]);
+                    *len
+                };
+                if len != 0
+                    && let Some(r) = f(&dir[..len])
+                {
+                    return Some(r);
+                }
+            }
+        }
+        if !asked(SEARCH_SYSTEM32) {
+            return None;
+        }
+        let n = windows_directory(&mut dir, SYSTEM_DIR);
+        return f(&dir[..n]);
+    }
+    if let Some(r) = f(program) {
+        return Some(r);
+    }
+    // SAFETY: under the loader lock.
+    let (own, current) = unsafe {
+        let own = &*DLL_DIRECTORY.0.get();
+        dir[..own.len].copy_from_slice(&own.path[..own.len]);
+        (own.len, !own.set)
+    };
+    if own != 0
+        && let Some(r) = f(&dir[..own])
+    {
+        return Some(r);
+    }
+    for under in [SYSTEM_DIR, b"\\System\\", b"\\"] {
+        let n = windows_directory(&mut dir, under);
+        if let Some(r) = f(&dir[..n]) {
+            return Some(r);
+        }
+    }
+    if current && let Some(r) = f(current_directory()) {
+        return Some(r);
+    }
+    let mut at = 0;
+    while let Some(n) = path_entry(&mut at, &mut dir) {
+        if n != 0
+            && let Some(r) = f(&dir[..n])
+        {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Maps `dll` (a file name) from the first place `search` finds it in;
+/// returns its base.
 fn map_dll(dll: &[u8], search: Search) -> Result<usize, u32> {
     let sub = match search {
         Search::Dir(dir) => return open_dll(dir, &[], dll),
         Search::Under(sub) => sub,
         Search::Default => &[],
     };
-    let open_dll = |dir: &[u16], dll: &[u8]| open_dll(dir, sub, dll);
-    // Tries `dir`; Ok(None) when the DLL is not there.
-    let try_dir = |dir: &[u16]| match open_dll(dir, dll) {
-        Err(STATUS_DLL_NOT_FOUND) => Ok(None),
-        Err(e) => Err(e),
-        Ok(base) => Ok(Some(base)),
+    // None when the DLL is not there.
+    let try_dir = |dir: &[u16]| match open_dll(dir, sub, dll) {
+        Err(STATUS_DLL_NOT_FOUND) => None,
+        found => Some(found),
     };
-    // SAFETY: under the loader lock (as `map_dll` is).
-    let (load_dir, load_len) = unsafe { *LOAD_DIR.0.get() };
-    // SAFETY: as above.
-    let flags = unsafe { *LOAD_FLAGS.0.get() };
     // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: the directory of the DLL being
     // loaded, first, for every dependency of this load.
-    if load_len != 0
-        && let Some(base) = try_dir(&load_dir[..load_len])?
+    // SAFETY: under the loader lock (as `map_dll` is).
+    let (load, flags) = unsafe { (*LOAD_DIR.0.get(), *LOAD_FLAGS.0.get()) };
+    if load.len != 0
+        && let Some(found) = try_dir(&load.path[..load.len])
     {
-        return Ok(base);
+        return found;
     }
-    let image_path = image_path();
-    let dir_len = image_path.iter().rposition(|&c| c == u16::from(b'\\')).map_or(0, |i| i + 1);
-    let mut system32 = [0u16; 280];
-    let mut n = 0;
-    // SAFETY: KUSER_SHARED_DATA is mapped read-only at 0x7ffe0000 in every
-    // process; NtSystemRoot (at +0x30) is a NUL-terminated WCHAR[260].
-    unsafe {
-        while n < 260 && *((0x7ffe_0030 + 2 * n) as *const u16) != 0 {
-            system32[n] = *((0x7ffe_0030 + 2 * n) as *const u16);
-            n += 1;
-        }
-    }
-    for &b in SYSTEM_DIR {
-        system32[n] = u16::from(b);
-        n += 1;
-    }
-    let where_flags =
-        SEARCH_APPLICATION_DIR | SEARCH_USER_DIRS | SEARCH_SYSTEM32 | SEARCH_DEFAULT_DIRS;
-    if flags & where_flags == 0 {
-        // The standard order: the executable's directory, then
-        // SetDllDirectory's (as documented), then System32.
-        if let Some(base) = try_dir(&image_path[..dir_len])? {
-            return Ok(base);
-        }
-        // SAFETY: under the loader lock (as `map_dll` is).
-        let (dir, len) = unsafe { *DLL_DIRECTORY.0.get() };
-        if len != 0
-            && let Some(base) = try_dir(&dir[..len])?
-        {
-            return Ok(base);
-        }
-        return open_dll(&system32[..n], dll);
-    }
-    // LOAD_LIBRARY_SEARCH_*: the application's directory, the
-    // AddDllDirectory directories, System32, each when asked for
-    // (DEFAULT_DIRS: all three, in that order).
-    let default = flags & SEARCH_DEFAULT_DIRS != 0;
-    if (default || flags & SEARCH_APPLICATION_DIR != 0)
-        && let Some(base) = try_dir(&image_path[..dir_len])?
-    {
-        return Ok(base);
-    }
-    if default || flags & SEARCH_USER_DIRS != 0 {
-        for slot in 0..USER_DIRS {
-            // SAFETY: under the loader lock.
-            let (dir, len) = unsafe { (*USER_DIR_LIST.0.get())[slot] };
-            if len != 0
-                && let Some(base) = try_dir(&dir[..len])?
-            {
-                return Ok(base);
-            }
-        }
-    }
-    if default || flags & SEARCH_SYSTEM32 != 0 {
-        return open_dll(&system32[..n], dll);
-    }
-    Err(STATUS_DLL_NOT_FOUND)
+    search_directories(flags, try_dir).unwrap_or(Err(STATUS_DLL_NOT_FOUND))
 }
 
 /// LoadLibraryExW's LOAD_LIBRARY_SEARCH_* flags (passed in LdrLoadDll's
@@ -992,32 +1103,168 @@ static USER_DIR_LIST: UserDirs =
 /// front of the search for the dependencies of the DLL it loads (ends
 /// with a backslash; empty: none), set for that call, under the loader
 /// lock.
-static LOAD_DIR: DllDirectory = DllDirectory(core::cell::UnsafeCell::new(([0; MAX_PATH], 0)));
+static LOAD_DIR: DllDirectory = DllDirectory(core::cell::UnsafeCell::new(NO_DIRECTORY));
 
-/// SetDllDirectory's directory (ends with a backslash; empty: none), used
-/// under the loader lock.
-struct DllDirectory(core::cell::UnsafeCell<([u16; MAX_PATH], usize)>);
+/// SetDllDirectory's directory; `set`: it was called, if with an empty one
+/// (the current directory is not searched then).
+static DLL_DIRECTORY: DllDirectory = DllDirectory(core::cell::UnsafeCell::new(NO_DIRECTORY));
+
+/// A directory DLLs are searched in: `len` units of `path`, ending with a
+/// backslash (0: none), of which its setter gave `given`.
+#[derive(Clone, Copy)]
+struct Directory {
+    path: [u16; MAX_PATH],
+    len: usize,
+    given: usize,
+    set: bool,
+}
+
+const NO_DIRECTORY: Directory = Directory { path: [0; MAX_PATH], len: 0, given: 0, set: false };
+
+impl Directory {
+    /// Sets it to `text`, which has room for a backslash behind it.
+    fn set(&mut self, text: &[u16]) {
+        self.path[..text.len()].copy_from_slice(text);
+        (self.given, self.len, self.set) = (text.len(), text.len(), true);
+        if self.len != 0 && self.path[self.len - 1] != u16::from(b'\\') {
+            self.path[self.len] = u16::from(b'\\');
+            self.len += 1;
+        }
+    }
+}
+
+struct DllDirectory(core::cell::UnsafeCell<Directory>);
 
 // SAFETY: used under the loader lock.
 unsafe impl Sync for DllDirectory {}
 
-static DLL_DIRECTORY: DllDirectory = DllDirectory(core::cell::UnsafeCell::new(([0; MAX_PATH], 0)));
+/// Which file: FILE_ID_INFORMATION, the volume's serial number and the
+/// file's 128-bit id on it.
+type FileId = [u64; 3];
 
-/// The Win32 path of the DLL `open_dll` opened last (used under the
-/// loader lock, right after it returns).
-struct LastPath(core::cell::UnsafeCell<([u16; MAX_PATH], usize)>);
+/// No file, or one that is not known.
+const NO_FILE: FileId = [0; 3];
+
+/// Which file the handle `h` has open.
+fn file_id(h: usize) -> FileId {
+    const FILE_ID_INFORMATION: u32 = 59;
+    let (mut id, mut iosb) = (NO_FILE, [0usize; 2]);
+    let len = core::mem::size_of::<FileId>() as u32;
+    match NtQueryInformationFile(h, &mut iosb, id.as_mut_ptr().cast(), len, FILE_ID_INFORMATION) {
+        STATUS_SUCCESS => id,
+        _ => NO_FILE,
+    }
+}
+
+/// Which file is at `dir` + `sub` + `name` (`NO_FILE`: none).
+fn file_at(dir: &[u16], sub: &[u16], name: &[u16]) -> FileId {
+    let mut path = NtPath::new();
+    if path.set(dir, sub, name).is_err() {
+        return NO_FILE;
+    }
+    let (mut file, mut iosb) = (0usize, [0usize; 2]);
+    // FILE_READ_ATTRIBUTES | SYNCHRONIZE; shared with everything;
+    // FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE.
+    let opened = path.with_attributes(|a| NtOpenFile(&mut file, 0x10_0080, a, &mut iosb, 7, 0x60));
+    if opened != STATUS_SUCCESS {
+        return NO_FILE;
+    }
+    let id = file_id(file);
+    NtClose(file);
+    id
+}
+
+/// An NT path of a file, made from Win32 parts.
+struct NtPath {
+    units: [u16; 300],
+    len: usize,
+}
+
+impl NtPath {
+    fn new() -> NtPath {
+        NtPath { units: [0; 300], len: 0 }
+    }
+
+    /// The path of `dir` + `sub` + `name` (`dir` and a non-empty `sub` end
+    /// with a separator), as RtlDosPathNameToNtPathName makes it: `/` is
+    /// `\\`, `.` and `..` are resolved, `\\\\?\\` stands for what
+    /// follows it. An error if it is longer than any path gala keeps
+    /// (MAX_PATH, with room for a `.` and `..` to come out).
+    fn set(&mut self, dir: &[u16], sub: &[u16], name: &[u16]) -> Result<(), u32> {
+        let (slash, at) = (u16::from(b'\\'), 4);
+        let verbatim = matches!(dir, [a, b, c, d, ..]
+            if *a == slash && *b == slash && *c == u16::from(b'?') && *d == slash);
+        let dir = if verbatim { &dir[4..] } else { dir };
+        let dirs = dir.len() + sub.len();
+        if at + dirs + name.len() > self.units.len() {
+            return Err(refuse(b"ntdll.dll!LdrLoadDll(path too long)", dirs + name.len()));
+        }
+        for (slot, &b) in self.units.iter_mut().zip(b"\\??\\") {
+            *slot = u16::from(b);
+        }
+        for (slot, &c) in self.units[at..at + dirs].iter_mut().zip(dir.iter().chain(sub)) {
+            *slot = if c == u16::from(b'/') { slash } else { c };
+        }
+        // A whole path in `dir` (its name with it) ends in no separator,
+        // and has nothing to resolve.
+        let whole = name.is_empty();
+        let n = if whole { dirs } else { resolve_dots(&mut self.units[at..at + dirs]) };
+        self.units[at + n..at + n + name.len()].copy_from_slice(name);
+        self.len = at + n + name.len();
+        Ok(())
+    }
+
+    /// The path as Win32 has it.
+    fn win32(&self) -> &[u16] {
+        &self.units[4..self.len]
+    }
+
+    /// `f` on OBJECT_ATTRIBUTES that name it.
+    fn with_attributes<R>(&self, f: impl FnOnce(&ObjectAttributes) -> R) -> R {
+        let bytes = (self.len * 2) as u16;
+        let name =
+            UnicodeString { length: bytes, maximum_length: bytes, buffer: self.units.as_ptr() };
+        f(&ObjectAttributes {
+            length: core::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: 0,
+            object_name: &name,
+            attributes: 0x40, // OBJ_CASE_INSENSITIVE
+            security_descriptor: 0,
+            security_quality_of_service: 0,
+        })
+    }
+}
+
+/// The DLL `open_dll` opened last: its Win32 path and which file it is
+/// (used under the loader lock, right after it returns).
+struct LastFile {
+    path: [u16; MAX_PATH],
+    len: usize,
+    file: FileId,
+}
+
+struct LastPath(core::cell::UnsafeCell<LastFile>);
 
 // SAFETY: used under the loader lock.
 unsafe impl Sync for LastPath {}
 
-static LAST_PATH: LastPath = LastPath(core::cell::UnsafeCell::new(([0; MAX_PATH], 0)));
+static LAST_PATH: LastPath =
+    LastPath(core::cell::UnsafeCell::new(LastFile { path: [0; MAX_PATH], len: 0, file: NO_FILE }));
 
-/// Records `path` as the module's file (truncated to MAX_PATH).
-fn set_module_path(slot: usize, path: &[u16]) {
+/// Which file `open_dll` opened last.
+fn last_file() -> FileId {
+    // SAFETY: under the loader lock (see `LastPath`).
+    unsafe { (*LAST_PATH.0.get()).file }
+}
+
+/// Records `path` as the module's file (truncated to MAX_PATH), and which
+/// file it is.
+fn set_module_path(slot: usize, path: &[u16], file: FileId) {
     let n = path.len().min(MAX_PATH);
     with_modules(|m| {
         m[slot].path[..n].copy_from_slice(&path[..n]);
         m[slot].path_len = n;
+        m[slot].file = file;
     });
     // The module is complete: into PEB.Ldr's lists.
     ldr_link(slot);
@@ -1070,55 +1317,26 @@ fn resolve_dots(dir: &mut [u16]) -> usize {
 /// Opens `dir` + `sub` + `dll` (`dir` and a non-empty `sub` end with a
 /// backslash) and maps it.
 fn open_dll(dir: &[u16], sub: &[u16], dll: &[u8]) -> Result<usize, u32> {
-    let mut path = [0u16; 300];
-    let prefix = *b"\\??\\";
     let mut units = [0u16; MAX_COMPONENT + 4];
     let units_len = name_units(dll, &mut units);
-    let file = &units[..units_len];
-    let dirs = dir.len() + sub.len();
-    if prefix.len() + dirs + file.len() > path.len() {
-        // Longer than any path gala keeps (MAX_PATH, with room for a
-        // directory's `.` and `..` to come out).
-        return Err(refuse(b"ntdll.dll!LdrLoadDll(path too long)", dirs + file.len()));
-    }
-    for (i, &b) in prefix.iter().enumerate() {
-        path[i] = u16::from(b);
-    }
-    // A DOS path's forward slashes are backslashes in an NT path, and its
-    // `.` and `..` components are resolved (as RtlDosPathNameToNtPathName
-    // makes them).
-    let both = dir.iter().chain(sub);
-    for (slot, &c) in path[prefix.len()..prefix.len() + dirs].iter_mut().zip(both) {
-        *slot = if c == u16::from(b'/') { u16::from(b'\\') } else { c };
-    }
-    let dir_len = resolve_dots(&mut path[prefix.len()..prefix.len() + dirs]);
-    let total = prefix.len() + dir_len + file.len();
-    path[prefix.len() + dir_len..total].copy_from_slice(file);
-    let name = UnicodeString {
-        length: (total * 2) as u16,
-        maximum_length: (total * 2) as u16,
-        buffer: path.as_ptr(),
-    };
-    let attrs = ObjectAttributes {
-        length: core::mem::size_of::<ObjectAttributes>() as u32,
-        root_directory: 0,
-        object_name: &name,
-        attributes: 0x40, // OBJ_CASE_INSENSITIVE
-        security_descriptor: 0,
-        security_quality_of_service: 0,
-    };
+    let mut path = NtPath::new();
+    path.set(dir, sub, &units[..units_len])?;
     let (mut file, mut section, mut iosb) = (0usize, 0usize, [0usize; 2]);
     // GENERIC_READ | GENERIC_EXECUTE | SYNCHRONIZE; share read+delete;
     // FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE.
+    let opened =
+        path.with_attributes(|a| NtOpenFile(&mut file, 0xa010_0000, a, &mut iosb, 5, 0x60));
+    if opened != STATUS_SUCCESS {
+        return Err(STATUS_DLL_NOT_FOUND);
+    }
+    let win32 = path.win32();
+    let n = win32.len().min(MAX_PATH);
     // SAFETY: under the loader lock (see `LastPath`).
     unsafe {
         let last = &mut *LAST_PATH.0.get();
-        let n = (total - prefix.len()).min(MAX_PATH);
-        last.0[..n].copy_from_slice(&path[prefix.len()..prefix.len() + n]);
-        last.1 = n;
-    }
-    if NtOpenFile(&mut file, 0xa010_0000, &attrs, &mut iosb, 5, 0x60) != STATUS_SUCCESS {
-        return Err(STATUS_DLL_NOT_FOUND);
+        last.path[..n].copy_from_slice(&win32[..n]);
+        last.len = n;
+        last.file = file_id(file);
     }
     // SECTION_ALL_ACCESS, PAGE_EXECUTE, SEC_IMAGE.
     let st = NtCreateSection(
@@ -1207,9 +1425,14 @@ struct Module {
     attached: bool,
     /// DisableThreadLibraryCalls: no DLL_THREAD_* to its DllMain.
     no_thread_calls: bool,
-    /// The file it was loaded from (a Win32 path, `C:\...`).
+    /// A context led to its file: the name it was asked for by is known in
+    /// that context only, and its file's own name to nobody.
+    redirected: bool,
+    /// The file it was loaded from (a Win32 path, `C:\...`), and which file
+    /// that is (`NO_FILE`: not asked yet).
     path: [u16; MAX_PATH],
     path_len: usize,
+    file: FileId,
     dependencies: [usize; MAX_DEPENDENCIES],
     dependency_count: usize,
 }
@@ -1221,8 +1444,10 @@ const FREE: Module = Module {
     name_len: 0,
     attached: false,
     no_thread_calls: false,
+    redirected: false,
     path: [0; MAX_PATH],
     path_len: 0,
+    file: NO_FILE,
     dependencies: [0; MAX_DEPENDENCIES],
     dependency_count: 0,
 };
@@ -1887,9 +2112,41 @@ pub unsafe extern "system" fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> 
     found
 }
 
-/// The slot of the module named `name` (already normalized).
+/// The slot of the module known by the bare name `name` (normalized): one
+/// a context led to is not.
 fn find_module(name: &[u8]) -> Option<usize> {
-    with_modules(|m| m.iter().position(|m| m.base != 0 && &m.name[..m.name_len] == name))
+    with_modules(|m| {
+        m.iter().position(|m| m.base != 0 && !m.redirected && &m.name[..m.name_len] == name)
+    })
+}
+
+/// The module mapped from the file `id`, whatever the path that led to it:
+/// Windows knows a module by its file, so a short name, another hard link
+/// or a 32-bit program's `System32` are the module they lead to
+/// (`loader_test`). Which files the program and ntdll are is asked when it
+/// first matters, the kernel having mapped them: with `name` given, only
+/// of one that has it (a load would ask for both in every process).
+fn find_module_of(id: &FileId, name: Option<&[u8]>) -> Option<usize> {
+    if *id == NO_FILE {
+        return None;
+    }
+    let own_path = |slot: usize| {
+        let (path, n) = with_modules(|m| (m[slot].path, m[slot].path_len));
+        file_at(&path[..n], &[], &[])
+    };
+    (0..MAX_MODULES).find(|&slot| {
+        let unknown = with_modules(|m| {
+            let m = &m[slot];
+            m.base != 0 && m.file == NO_FILE && name.is_none_or(|n| n == &m.name[..m.name_len])
+        });
+        if unknown {
+            let file = own_path(slot);
+            with_modules(|m| m[slot].file = file);
+        }
+        // A deleted file's number is given to another one: the module's own
+        // path must still lead to it.
+        with_modules(|m| m[slot].base != 0 && m[slot].file == *id) && own_path(slot) == *id
+    })
 }
 
 /// The loaded module mapped from `dir` (a path-qualified load's
@@ -1971,7 +2228,12 @@ fn normalize(path: impl Iterator<Item = u16>, out: &mut [u8; MAX_NAME]) -> Resul
         return Err(refuse(b"ntdll.dll!LdrLoadDll(file name over 255 characters)", n + over));
     }
     let mut len = 0;
-    let mut dot = false;
+    // A dot at the end says that the name has no extension, and is not part
+    // of it (LoadLibrary's documentation).
+    let mut dot = n > 1 && part[n - 1] == u16::from(b'.');
+    if dot {
+        n -= 1;
+    }
     for c in char::decode_utf16(part[..n].iter().copied()) {
         let Ok(c) = c else {
             return Err(refuse(b"ntdll.dll!LdrLoadDll(file name not UTF-16)", n));
@@ -2154,51 +2416,95 @@ fn entry_point(base: usize) -> Option<extern "system" fn(usize, u32, usize) -> i
     })
 }
 
-/// Loads the DLL `name` (normalized) or takes another reference on it:
-/// maps it from the executable's directory, binds its imports (loading
-/// those DLLs first) and calls its DllMain with DLL_PROCESS_ATTACH once.
+/// Loads the DLL `name` (normalized) or takes another reference on it. A
+/// bare name is first what the active contexts say it is.
 fn load_module(name: &[u8], search: Search) -> Result<usize, u32> {
+    if let Search::Default = search {
+        let mut path = [0u16; MAX_PATH];
+        let n = contexts::redirect(name, &mut path)?;
+        if n != 0 {
+            return load_redirected(name, &path[..n]);
+        }
+    }
+    load_from(name, search, None)
+}
+
+/// Loads the file at `path`, which a context names for the bare name
+/// `asked`: that file or none. The directories a name is searched in do
+/// not count, whatever they hold.
+#[inline(never)] // its buffer is off the stack of every other load
+fn load_redirected(asked: &[u8], path: &[u16]) -> Result<usize, u32> {
+    let mut file = [0u8; MAX_NAME];
+    let (dir, n) = split_path(path, &mut file)?;
+    load_from(&file[..n], Search::Dir(dir), Some(asked))
+}
+
+/// A path's directory (with its last separator), and its file's name
+/// normalized in `file`: that one's length.
+fn split_path<'a>(path: &'a [u16], file: &mut [u8; MAX_NAME]) -> Result<(&'a [u16], usize), u32> {
+    let dir = path.iter().rposition(|&c| c == u16::from(b'\\')).map_or(0, |i| i + 1);
+    Ok((&path[..dir], normalize(path[dir..].iter().copied(), file)?))
+}
+
+/// Another reference on the module in `slot`.
+fn take(slot: usize) -> usize {
+    with_modules(|m| {
+        if m[slot].refs != PINNED {
+            m[slot].refs += 1;
+        }
+    });
+    slot
+}
+
+/// Records that the DLL `name` did not load. Gaps are never silent: the
+/// ledger names the DLL, and tells one that is nowhere from one that is
+/// there and unusable (an empty file, an image of the wrong kind). One a
+/// context led to is named with the file looked for: `redirected` is the
+/// name asked for and where it led.
+fn record_not_loaded(name: &[u8], redirected: Option<(&[u8], Search)>, status: u32) {
+    let (what, detail) =
+        if status == STATUS_DLL_NOT_FOUND { (4, 0) } else { (7, u64::from(status)) };
+    let Some((asked, Search::Dir(dir))) = redirected else {
+        GalaRecordMissing(name.as_ptr(), name.len(), what, detail);
+        return;
+    };
+    let mut row = [0u8; 160]; // as much as the ledger keeps
+    let mut n = 0;
+    let dir = dir.iter().map(|&c| u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(b'?'));
+    let text = asked.iter().chain(b"(a context says ").copied().chain(dir);
+    for (slot, b) in row.iter_mut().zip(text.chain(name.iter().chain(b")").copied())) {
+        *slot = b;
+        n += 1;
+    }
+    GalaRecordMissing(row.as_ptr(), n, what, detail);
+}
+
+/// Loads the DLL `name` (normalized), or takes another reference on it:
+/// maps it from where `search` finds it, binds its imports (loading those
+/// DLLs first) and calls its DllMain with DLL_PROCESS_ATTACH once. `asked`
+/// is the bare name a context led here from.
+fn load_from(name: &[u8], search: Search, asked: Option<&[u8]>) -> Result<usize, u32> {
     let loaded = match search {
         Search::Dir(dir) => find_module_at(dir, name),
         Search::Default => find_module(name),
         // Which file it is is known once it is found (below).
         Search::Under(_) => None,
     };
-    if let Some(i) = loaded {
-        return Ok(with_modules(|m| {
-            if m[i].refs != PINNED {
-                m[i].refs += 1;
-            }
-            i
-        }));
+    if let Some(slot) = loaded {
+        return Ok(take(slot));
     }
     let base = match map_dll(name, search) {
         Ok(base) => base,
         Err(status) => {
-            // Gaps are never silent: the ledger names the DLL, and tells
-            // one that is nowhere from one that is there and unusable (an
-            // empty file, an image of the wrong kind).
-            let (what, detail) =
-                if status == STATUS_DLL_NOT_FOUND { (4, 0) } else { (7, u64::from(status)) };
-            GalaRecordMissing(name.as_ptr(), name.len(), what, detail);
+            record_not_loaded(name, asked.map(|a| (a, search)), status);
             return Err(status);
         }
     };
-    // A relative path found a file: the module mapped from it, if one is
-    // loaded already, is that one.
-    if let Search::Under(_) = search {
-        // SAFETY: under the loader lock; map_dll's last open_dll succeeded.
-        let (path, n) = unsafe { *LAST_PATH.0.get() };
-        let dir = path[..n].iter().rposition(|&c| c == u16::from(b'\\')).map_or(0, |i| i + 1);
-        if let Some(i) = find_module_at(&path[..dir], name) {
-            NtUnmapViewOfSection(-1, base);
-            return Ok(with_modules(|m| {
-                if m[i].refs != PINNED {
-                    m[i].refs += 1;
-                }
-                i
-            }));
-        }
+    // Loaded already, by another path or another name: a module is its file.
+    let file = last_file();
+    if let Some(slot) = find_module_of(&file, Some(name)) {
+        NtUnmapViewOfSection(-1, base);
+        return Ok(take(slot));
     }
     // The executable's static imports (loaded at startup) stay for the
     // process's lifetime, as on Windows: FreeLibrary does not unload them.
@@ -2211,12 +2517,10 @@ fn load_module(name: &[u8], search: Search) -> Result<usize, u32> {
         }
     };
     // SAFETY: under the loader lock; map_dll's last open_dll succeeded.
-    let (path, n) = unsafe { *LAST_PATH.0.get() };
-    set_module_path(slot, &path[..n]);
-    let attach = || {
-        if is_foreign(base) {
-            return Ok(()); // an IL-only assembly: mapped, nothing to run
-        }
+    let (path, n) = unsafe { ((*LAST_PATH.0.get()).path, (*LAST_PATH.0.get()).len) };
+    set_module_path(slot, &path[..n], file);
+    with_modules(|m| m[slot].redirected = asked.is_some());
+    let initialize = || {
         bind_imports(base, Some(slot))?;
         // Its TLS, then its TLS callbacks and DllMain (DLL_PROCESS_ATTACH).
         if tls::register(base)? {
@@ -2235,6 +2539,17 @@ fn load_module(name: &[u8], search: Search) -> Result<usize, u32> {
             Some(entry) if entry(base, 1, reserved) == 0 => Err(STATUS_DLL_INIT_FAILED),
             _ => Ok(()),
         }
+    };
+    let attach = || {
+        if is_foreign(base) {
+            return Ok(()); // an IL-only assembly: mapped, nothing to run
+        }
+        // Its imports and its DllMain are in its own context, if its
+        // manifest makes one.
+        let cookie = contexts::enter(base)?;
+        let initialized = initialize();
+        contexts::leave(cookie);
+        initialized
     };
     if let Err(status) = attach() {
         // Found and still not loaded: an import of its own that did not
@@ -2273,6 +2588,7 @@ fn unload_module(slot: usize) {
         }
         tls::callbacks(module.base, tls::DLL_PROCESS_DETACH);
     }
+    contexts::forget(module.base);
     with_modules(|m| m[slot] = FREE);
     ldr_unlink(slot);
     tls::unregister(module.base);
@@ -2740,9 +3056,7 @@ unsafe extern "system" fn ldr_load_dll(
     if let Some(d) = dir.filter(|d| flags & SEARCH_DLL_LOAD_DIR != 0 && d.len() <= MAX_PATH) {
         // SAFETY: as above.
         unsafe {
-            let slot = &mut *LOAD_DIR.0.get();
-            slot.0[..d.len()].copy_from_slice(d);
-            slot.1 = d.len();
+            (*LOAD_DIR.0.get()).set(d);
         }
     }
     let mut buf = [0u8; MAX_NAME];
@@ -2794,6 +3108,44 @@ fn explicit_dir(name: *const UnicodeString) -> Option<(&'static [u16], bool)> {
     Some((&units[..=end], absolute))
 }
 
+/// The loaded module the name of a LdrGetDllHandle means, `name` being
+/// its normalized file name and `dir` its directory, if it has one
+/// (`explicit_dir`).
+fn loaded_module(name: &[u8], dir: Option<(&[u16], bool)>) -> Result<usize, u32> {
+    let mut units = [0u16; MAX_COMPONENT + 4];
+    let found = match dir {
+        // A bare name: what the active contexts say it is, else the module
+        // that has it.
+        None => {
+            let mut path = [0u16; MAX_PATH];
+            let n = contexts::redirect(name, &mut path)?;
+            if n != 0 {
+                let mut file = [0u8; MAX_NAME];
+                let (dir, n) = split_path(&path[..n], &mut file)?;
+                find_module_at(dir, &file[..n])
+            } else {
+                find_module(name)
+            }
+        }
+        // A path: the module of the file it leads to.
+        Some((dir, true)) => find_module_at(dir, name).or_else(|| {
+            let n = name_units(name, &mut units);
+            find_module_of(&file_at(dir, &[], &units[..n]), None)
+        }),
+        // One relative to the directories a DLL is searched in: the first
+        // that has the file decides, loaded or not.
+        Some((sub, false)) => {
+            let n = name_units(name, &mut units);
+            search_directories(0, |dir| match file_at(dir, sub, &units[..n]) {
+                NO_FILE => None,
+                id => Some(find_module_of(&id, None)),
+            })
+            .flatten()
+        }
+    };
+    found.ok_or(STATUS_DLL_NOT_FOUND)
+}
+
 /// LdrGetDllHandle(DllPath, DllCharacteristics, DllName, DllHandle): the
 /// base of a loaded module.
 ///
@@ -2806,8 +3158,8 @@ unsafe extern "system" fn ldr_get_dll_handle(
     handle: *mut usize,
 ) -> u32 {
     let mut buf = [0u8; MAX_NAME];
-    let found = unicode_name(name, &mut buf)
-        .and_then(|n| find_module(&buf[..n]).ok_or(STATUS_DLL_NOT_FOUND));
+    let found =
+        unicode_name(name, &mut buf).and_then(|n| loaded_module(&buf[..n], explicit_dir(name)));
     match found {
         Ok(slot) => {
             // SAFETY: the caller passes a writable handle.
@@ -2929,25 +3281,18 @@ fn register_startup_modules(ntdll: usize, image: usize) -> Result<(), u32> {
     // An executable whose name is not a plain ASCII one is just not listed.
     if let Ok(n) = normalize(image_path.iter().copied(), &mut name) {
         let slot = add_module(&name[..n], image, PINNED)?;
-        set_module_path(slot, image_path);
+        set_module_path(slot, image_path, NO_FILE);
     }
     let ntdll_slot = add_module(b"ntdll.dll", ntdll, PINNED)?;
     // ntdll's file: <NtSystemRoot>\System32\ntdll.dll (SysWOW64 for the
     // 32-bit one).
-    let mut path = [0u16; MAX_PATH];
-    let mut n = 0;
-    // SAFETY: KUSER_SHARED_DATA.NtSystemRoot (+0x30), NUL-terminated.
-    unsafe {
-        while n < 200 && *((0x7ffe_0030 + 2 * n) as *const u16) != 0 {
-            path[n] = *((0x7ffe_0030 + 2 * n) as *const u16);
-            n += 1;
-        }
-    }
-    for &b in SYSTEM_DIR.iter().chain(b"ntdll.dll") {
+    let mut path = [0u16; MAX_DIRECTORY];
+    let mut n = windows_directory(&mut path, SYSTEM_DIR);
+    for &b in b"ntdll.dll" {
         path[n] = u16::from(b);
         n += 1;
     }
-    set_module_path(ntdll_slot, &path[..n]);
+    set_module_path(ntdll_slot, &path[..n], NO_FILE);
     // ntdll is initialized first; the executable is never in that list.
     ldr_initialized(ntdll_slot);
     ldr().0.initialized = 1;
@@ -3060,6 +3405,8 @@ const STATUS_TO_ERROR: &[(u32, u32)] = &[
     (0xc000_0181, 1021), // CHILD_MUST_BE_VOLATILE -> ERROR_CHILD_MUST_BE_VOLATILE
     (0xc000_0120, 995),  // CANCELLED -> ERROR_OPERATION_ABORTED
     (0xc000_0135, 126),  // DLL_NOT_FOUND -> ERROR_MOD_NOT_FOUND
+    // SXS_CANT_GEN_ACTCTX -> ERROR_SXS_CANT_GEN_ACTCTX
+    (0xc015_0002, 14001),
     (0xc000_012f, 193),  // INVALID_IMAGE_NOT_MZ -> ERROR_BAD_EXE_FORMAT
     (0xc000_0138, 182),  // ORDINAL_NOT_FOUND -> ERROR_INVALID_ORDINAL
     (0xc000_0139, 127),  // ENTRYPOINT_NOT_FOUND -> ERROR_PROC_NOT_FOUND
@@ -3245,9 +3592,13 @@ pub unsafe extern "system" fn LdrInitializeThunk(context: *const u8, ntdll_base:
         state.write_volatile([MAGIC, ntdll_base as u64, pc as u64, calls + 1]);
     }
     let image = image_base();
-    // PEB.LoaderLock: where programs find the loader lock's owner.
+    // PEB.LoaderLock: where programs find the loader lock's owner; the
+    // PEB's own lock.
     // SAFETY: the PEB, writable by the process.
-    unsafe { ((peb() + PEB_LOADER_LOCK) as *mut usize).write(&raw const LOADER_LOCK as usize) };
+    unsafe {
+        ((peb() + PEB_LOADER_LOCK) as *mut usize).write(&raw const LOADER_LOCK as usize);
+        ((peb() + PEB_FAST_PEB_LOCK) as *mut usize).write(&raw const rtl::PEB_LOCK as usize);
+    }
     // The process heap, before any DLL's code runs.
     heap::create_process_heap();
     INITIAL_CONTEXT.store(context as usize, core::sync::atomic::Ordering::Relaxed);
@@ -3256,8 +3607,14 @@ pub unsafe extern "system" fn LdrInitializeThunk(context: *const u8, ntdll_base:
         // The executable's TLS (and this thread's blocks) before its
         // imports load; its TLS callbacks after their DllMains.
         tls::process_init(image);
+        // SetDllDirectory's directory of the program that started this one.
+        let inherited = unicode_at(rdp(peb() + PEB_PROCESS_PARAMETERS) + PARAMS_DLL_PATH);
+        if !inherited.is_empty() && inherited.len() < MAX_PATH {
+            // SAFETY: under the loader lock.
+            unsafe { (*DLL_DIRECTORY.0.get()).set(inherited) };
+        }
         STARTUP.store(true, core::sync::atomic::Ordering::Relaxed);
-        let bound = bind_imports(image, None);
+        let bound = contexts::start(image).and_then(|()| bind_imports(image, None));
         STARTUP.store(false, core::sync::atomic::Ordering::Relaxed);
         bound?;
         tls::callbacks(image, tls::DLL_PROCESS_ATTACH);
@@ -3691,52 +4048,34 @@ pub extern "system" fn LdrRemoveDllDirectory(cookie: usize) -> u32 {
 }
 
 /// LdrSetDllDirectory(*Directory): the directory searched for DLLs after
-/// the executable's (kernel32's SetDllDirectoryW); null or empty: none.
+/// the executable's, and by the programs started from here on (kernel32's
+/// SetDllDirectoryW); empty: none, and like any other it takes the current
+/// directory out of the search; without a buffer: the standard search.
 ///
 /// # Safety
 /// `dir` must be null or point at a valid UNICODE_STRING.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn LdrSetDllDirectory(dir: *const UnicodeString) -> u32 {
-    let text: &[u16] = if dir.is_null() {
-        &[]
-    } else {
-        // SAFETY: the caller's UNICODE_STRING.
-        unsafe {
-            let us = &*dir;
-            if us.buffer.is_null() {
-                &[]
-            } else {
-                core::slice::from_raw_parts(us.buffer, usize::from(us.length) / 2)
-            }
-        }
+    // SAFETY: the caller's UNICODE_STRING.
+    let text: Option<&[u16]> = unsafe {
+        dir.as_ref()
+            .filter(|us| !us.buffer.is_null())
+            .map(|us| core::slice::from_raw_parts(us.buffer, usize::from(us.length) / 2))
     };
     // Room for a backslash after it.
-    if text.len() + 1 > MAX_PATH {
+    if text.is_some_and(|t| t.len() + 1 > MAX_PATH) {
         return 0xc000_0106; // STATUS_NAME_TOO_LONG
     }
     with_loader_lock(|| {
         // SAFETY: under the loader lock.
-        let ((buf, len), given) =
-            unsafe { (&mut *DLL_DIRECTORY.0.get(), &mut *GIVEN_LENGTH.0.get()) };
-        buf[..text.len()].copy_from_slice(text);
-        *given = text.len();
-        *len = text.len();
-        // The search joins it with names: end it with a backslash.
-        if *len != 0 && buf[*len - 1] != u16::from(b'\\') {
-            buf[*len] = u16::from(b'\\');
-            *len += 1;
+        let own = unsafe { &mut *DLL_DIRECTORY.0.get() };
+        match text {
+            Some(text) => own.set(text),
+            None => *own = NO_DIRECTORY,
         }
     });
     STATUS_SUCCESS
 }
-
-/// The length of the directory as LdrSetDllDirectory was given it.
-struct GivenLength(core::cell::UnsafeCell<usize>);
-
-// SAFETY: used under the loader lock.
-unsafe impl Sync for GivenLength {}
-
-static GIVEN_LENGTH: GivenLength = GivenLength(core::cell::UnsafeCell::new(0));
 
 /// LdrGetDllDirectory(*Directory): the directory LdrSetDllDirectory set
 /// (empty if none) into the caller's buffer, NUL-terminated if room;
@@ -3749,7 +4088,8 @@ static GIVEN_LENGTH: GivenLength = GivenLength(core::cell::UnsafeCell::new(0));
 pub unsafe extern "system" fn LdrGetDllDirectory(dir: *mut UnicodeString) -> u32 {
     with_loader_lock(|| {
         // SAFETY: under the loader lock.
-        let (buf, n) = unsafe { (&(*DLL_DIRECTORY.0.get()).0, *GIVEN_LENGTH.0.get()) };
+        let own = unsafe { &*DLL_DIRECTORY.0.get() };
+        let (buf, n) = (&own.path, own.given);
         // SAFETY: the caller's UNICODE_STRING and buffer.
         unsafe {
             let us = &mut *dir;

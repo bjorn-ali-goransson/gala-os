@@ -4506,6 +4506,7 @@ one flat structure, 120 bytes plus the extensions its flags name:
 | 152 | with flag 16: the primary token (CreateProcessAsUserW; "Access tokens") |
 | 160 | with flag 32: the console session (PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: the HPCON's first field); flag 64 with it: the child gets new console handles as its standard handles (no STARTF_USESTDHANDLES), without 64 a NULL one at 64..88 is a new console handle; flag 128: DETACHED_PROCESS, no console session |
 | 168, 176 | with flag 256: STARTUPINFO.lpDesktop (UTF-16, `station\desktop` or `desktop`), length in characters ("Window stations and desktops") |
+| 184, 192 | with flag 512: SetDllDirectory's directory in the caller, length in characters: the child's parameters' DllPath, which its loader searches too (`dllpath_test`) |
 
 - **Search** (kernel32): a program named without a directory is searched
   for as CreateProcess documents: the caller's executable's directory,
@@ -4531,10 +4532,13 @@ one flat structure, 120 bytes plus the extensions its flags name:
   fails with ERROR_ELEVATION_REQUIRED (740) before the kernel is asked,
   with a ledger row `kernel32.dll!CreateProcessW: elevation required
   (<file>)` (`other`, the level as detail). ShellExecute turns that
-  error into UAC's prompt (SECURITY.md "Elevation"). A manifest that
-  does not parse asks for nothing here (Windows refuses the start with
-  ERROR_SXS_CANT_GEN_ACTCTX; the program's own default context records
-  the refusal when it reads it). Programs the kernel starts itself (the
+  error into UAC's prompt (SECURITY.md "Elevation"). A program whose
+  activation context cannot be made -- its manifest does not parse, or
+  names an assembly that is not there -- is not started either:
+  ERROR_SXS_CANT_GEN_ACTCTX (14001), as on Windows (`sxs_test`), the
+  reason in the ledger (`kernel32.dll!CreateActCtxW: <reason>`) beside
+  `CreateProcessW: manifest refused <file>`. The manifest's `*`
+  architecture is the program's there, not its starter's. Programs the kernel starts itself (the
   start menu's tiles, `run=`) are not checked: they run with the
   session's token, the menu's "Install gala" asking UAC itself.
 - **Image**: the kernel opens it like NtOpenFile (a missing file is
@@ -7778,7 +7782,9 @@ QueryUnbiasedInterruptTimePrecise, the one reading of the interrupt time
 in user mode. Unlike Windows, a program that imports nothing (most of
 gala's ntrt test programs) gets ntdll alone: gala's loader maps what the
 import tables name and does not load kernel32 into every process (ROADMAP
-KB).
+KB) -- unless the program's manifest names assemblies or files: whoever
+reads manifests is kernel32, so it is loaded first then ("The loader
+follows a manifest").
 
 gala has no 32-bit rpcrt4 yet, so the 32-bit (SysWOW64) builds go without
 it and a 32-bit program finds no rpcrt4 in the graph until that DLL is
@@ -7838,8 +7844,14 @@ reads like a gap in the DLL and not a gap in the list.
   `LdrGetDllHandle`/`LdrUnloadDll`, 256 modules with up to 64
   dependencies each, with reference counts; a DLL not found, a full table
   and a full dependency list are in the ledger. Each module keeps the
-  path it was loaded from (LdrGetDllFullName, for GetModuleFileName). A
-  module's name is its file name (the path's last component, which
+  path it was loaded from (LdrGetDllFullName, for GetModuleFileName) and
+  which file that is (FILE_ID_INFORMATION). A module is its file,
+  whatever the path that leads to it (`dllpath_test`): an 8.3 name, a
+  hard link of any name, `\\?\`, forward slashes, a relative path, a
+  32-bit program's `System32` find the same one, for LoadLibrary and for
+  GetModuleHandle, while a copy is another module. A file's number on its
+  volume is given to another file once it is deleted, so a module found by
+  its number is one only if its own path still leads there. A module's name is its file name (the path's last component, which
   Windows limits to 255 units), lowercased, with `.dll` added when it has
   no extension; names and paths are UTF-16 throughout, the directories
   before the name of any characters and length (`Jürgen
@@ -7874,21 +7886,30 @@ reads like a gap in the DLL and not a gap in the list.
   (`missing_import_test`); a DLL's comes from the table (`loader_test`,
   where testdll's ordinal 2 is both, from the program and from
   testdll_gap.dll).
-- **Search** (`map_dll`): the executable's directory, SetDllDirectoryW's
-  directory (LdrSetDllDirectory, kept under the loader lock), then
-  `<NtSystemRoot>\System32` (from KUSER_SHARED_DATA). A bare name is
-  the loaded module of that name if there is one. A name with an
+- **Search** (`search_directories`; `dllpath_test`): the executable's
+  directory; SetDllDirectoryW's (LdrSetDllDirectory, kept under the
+  loader lock, and passed on to the programs this one starts);
+  `<NtSystemRoot>\System32` (from KUSER_SHARED_DATA), `System`, the
+  Windows directory; the current directory, unless SetDllDirectory was
+  called, if only with an empty string; PATH's directories, a relative
+  one below the current directory, an empty one none. PATH is read
+  entry by entry under the PEB's lock (RtlAcquirePebLock,
+  PEB.FastPebLock), which kernel32 holds while it replaces the
+  environment. A bare name is first what an activation context says it is
+  ("The loader follows a manifest"), then the loaded module of that name
+  if there is one, then searched for. A name with an
   absolute directory (`C:\jdk\bin\server\jvm.dll`; `.` and `..`
   resolved as RtlDosPathNameToNtPathName does) is loaded from that
-  directory only, and is the loaded module only if that one came from
+  directory only, and is the loaded module only if that one is
   the same file: a DLL of the same name from another directory is a
   second module (DXVK's `dxgi.dll` beside a program, and the Vulkan
   loader's `System32\dxgi.dll`; `loader_test`). A name with a relative
   directory (`plugins\x.dll`, `..\lib\x.dll`) is searched for as a bare
   name is, with all of it after each directory searched ("the entire
   relative path is appended to every token in the DLL search path",
-  LoadLibraryEx), and is the loaded module only if that one came from the
-  file found (`loader_test`'s `gala_rel\testdll.dll`). A path relative to
+  LoadLibraryEx), and is the loaded module only if that one is the
+  file found (`loader_test`'s `gala_rel\testdll.dll`); GetModuleHandle
+  too goes by the first file found, loaded or not. A path relative to
   a drive (`\x\y.dll`, `C:x\y.dll`) is not resolved: its file name is
   searched for, with a ledger row (`ntdll.dll!LdrLoadDll(path relative to
   a drive)`). A DLL's imports are searched as usual, or, with
@@ -7906,6 +7927,45 @@ reads like a gap in the DLL and not a gap in the list.
   DEFAULT_DIRS is all three; SetDllDirectory's directory is not used
   then (numpy finds the OpenBLAS in `numpy.libs` through
   os.add_dll_directory so).
+- **The loader follows a manifest** (`contexts.rs`; `sxs_test`,
+  `wow64_sxs_test`): a bare name, imported or loaded or asked a handle of,
+  is first looked up in the thread's active activation context, then in
+  the process's default one. Chromium's `chrome.exe` finds its
+  `chrome_elf.dll` only so: its manifest depends on the assembly
+  `159.0.8154.113`, whose manifest, in the directory of that name, says
+  `<file name="chrome_elf.dll"/>`. The rules, all measured:
+  - What a context names is that file or nothing (error 126): no
+    directory is searched instead, whatever LOAD_LIBRARY_SEARCH_* flags
+    say, and a DLL of the name beside the program is another module, to
+    be had by its path only.
+  - A module a context led to is known by the name asked for, in that
+    context, not by its file's name.
+  - A file is beside its assembly's manifest, or where its `loadFrom`
+    says: a directory if that ends in a backslash, else the file itself,
+    with environment variables expanded.
+  - A DLL with a manifest of its own (RT_MANIFEST 2) has its imports bound
+    and its DllMain run in its own context, whose assemblies are looked
+    for in the DLL's directory; if one is not there the DLL does not load
+    (14001).
+  - A program whose context cannot be made does not start: CreateProcess
+    fails (14001), and one that gets as far as its loader ends with
+    STATUS_SXS_CANT_GEN_ACTCTX.
+  - A thread starts in the context its maker had active.
+  - SearchPath without a path gives the same answer, not looking whether
+    the file is there, and LoadLibraryEx as a data file loads it.
+
+  Manifests are kernel32's to read, so its DllMain hands ntdll the
+  routines that answer (`GalaSetContextRoutines`): make the default
+  context, name a redirected file, enter and leave a DLL's own context,
+  forget one that is unloaded. A program pays for this only if its
+  manifest says `dependentAssembly` or `<file`: the loader looks for those
+  words before the program's imports are bound and, finding them, loads
+  kernel32 first; a DLL's manifest 2 is looked at the same way. The files
+  of Microsoft's assemblies that gala has itself (Common-Controls'
+  comctl32.dll, GdiPlus) are the ones in System32, so a context does not
+  redirect those. Not there: window classes are not redirected (user32
+  asks no context), and thread-pool work runs outside the context of
+  whoever queued it.
 - **API sets** (`api-ms-win-*`) are resolved in name normalization, as
   the schema does on Windows whatever files exist: the `core-` sets to
   kernelbase, as on Windows, except those the schema gives another host
@@ -8541,7 +8601,8 @@ ntdll imports.
   into a model and the sections built from it once, at CreateActCtxW;
   a handle is the context's address (a magic tells it from anything
   else), reference-counted; ActivateActCtx/DeactivateActCtx keep a
-  per-thread stack (16 deep, 64 threads) with unique cookies.
+  list per thread, from TEB.ActivationContextStackPointer, with unique
+  cookies. The loader follows contexts ("The loader follows a manifest").
   - Sources: RT_MANIFEST `lpResourceName` (default 1) of hModule or of
     the PE file lpSource (mapped as an image), else
     `<file>[.<id>].manifest` beside it; or the manifest file lpSource
@@ -8569,8 +8630,9 @@ ntdll imports.
     the context, else a private assembly (`<dir>\<name>.dll` with
     manifest resource 1, `<dir>\<name>.manifest`, then the same in
     `<dir>\<name>\`, for the application directory, then the root
-    manifest's), its version exactly the one asked; else, with
-    Microsoft's public key token (6595b64144ccf1df: Common-Controls,
+    manifest's), its version exactly the one asked; else (or before, for
+    one whose files gala has: Windows looks in its side-by-side store
+    first), with Microsoft's public key token (6595b64144ccf1df: Common-Controls,
     GdiPlus, ...), a system assembly with that identity, the
     manifest path Windows would have for it
     (`%SystemRoot%\WinSxS\Manifests\<directory>.manifest`, a file gala
@@ -8612,9 +8674,10 @@ ntdll imports.
     activatableClass are read but build no section yet (recorded at
     creation, and when such a section is searched).
   - The process default context is the executable's RT_MANIFEST 1, else
-    `<exe>.manifest`, made on first use and never freed; a refused one
-    is recorded (`process default activation context refused`) and the
-    process has none (Windows would not have started it). It is not on
+    `<exe>.manifest`, never freed: made by the loader before the program's
+    imports if it names assemblies or files, else on first use; a refused
+    one is recorded (`process default activation context refused`) and
+    the process has none. It is not on
     the stack: GetCurrentActCtx is NULL without an activation.
     FindActCtxSectionStringW/A (DLL redirection 2, window classes 3,
     ProgIDs 7; other documented sections 1-13 ERROR_SXS_KEY_NOT_FOUND,
@@ -8640,9 +8703,9 @@ ntdll imports.
     Windows), the run level, the compatibility list of 32-byte
     elements); a buffer too small is ERROR_INSUFFICIENT_BUFFER with the
     size in `written`. A context without a manifest answers zeros.
-  - Not there: redirection itself (gala's loader and user32 do not
-    consult contexts: programs that ask see what Windows would tell
-    them), ACTCTX_FLAG_SET_PROCESS_DEFAULT (recorded),
+  - Not there: window class redirection (user32 does not consult
+    contexts: programs that ask see what Windows would tell them),
+    ACTCTX_FLAG_SET_PROCESS_DEFAULT (recorded),
     QueryActCtxSettingsW, ZombifyActCtx, publisher policy.
 - **What Office imports** (`office_api_test`, `wow64_office_api_test`):
   CreateFile2 (CreateFileW with the parameters' attributes, flags and

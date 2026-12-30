@@ -2327,6 +2327,30 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("browser_setup_test", "advapi32.dll", "Windows/System32"),
     ("browser_setup_test", "bcryptprimitives.dll", "Windows/System32"),
     ("browser_setup_test", "user/bin/browser_setup_test.exe", "gala"),
+    ("dllpath_test", "ntdll.dll", "Windows/System32"),
+    ("dllpath_test", "kernel32.dll", "Windows/System32"),
+    ("dllpath_test", "user32.dll", "Windows/System32"),
+    ("dllpath_test", "gdi32.dll", "Windows/System32"),
+    ("dllpath_test", "msvcrt.dll", "Windows/System32"),
+    ("dllpath_test", "version.dll", "Windows/System32"),
+    ("dllpath_test", "user/bin/dllpath_test.exe", "gala"),
+    ("wow64_dllpath_test", "wow64.dll", "Windows/System32"),
+    ("wow64_dllpath_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "x86/version.dll", "Windows/SysWOW64"),
+    ("wow64_dllpath_test", "user/bin/wow64_dllpath_test.exe", "gala"),
+    ("sxs_test", "ntdll.dll", "Windows/System32"),
+    ("sxs_test", "kernel32.dll", "Windows/System32"),
+    ("sxs_test", "msvcrt.dll", "Windows/System32"),
+    ("sxs_test", "user/bin/sxs_test.exe", "gala"),
+    ("wow64_sxs_test", "wow64.dll", "Windows/System32"),
+    ("wow64_sxs_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_sxs_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_sxs_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_sxs_test", "user/bin/wow64_sxs_test.exe", "gala"),
     ("netprofm_test", "ntdll.dll", "Windows/System32"),
     ("netprofm_test", "kernel32.dll", "Windows/System32"),
     ("netprofm_test", "msvcrt.dll", "Windows/System32"),
@@ -15150,6 +15174,38 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["browser_setup_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // Where the loader looks for a library (SetDllDirectory's, the
+        // current and PATH's directories), and that it knows a module by
+        // its file, whatever the path (user/dllpath_test, mingw).
+        name: "dllpath_test",
+        cmdline: "qemu_exit run=dllpath_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["dllpath_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_dllpath_test",
+        cmdline: "qemu_exit run=wow64_dllpath_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_dllpath_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // BR: a program whose libraries are found through its manifest, in
+        // a private side-by-side assembly, as Chromium's chrome.exe finds
+        // chrome_elf.dll (user/sxs_test, mingw).
+        name: "sxs_test",
+        cmdline: "qemu_exit run=sxs_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["sxs_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_sxs_test",
+        cmdline: "qemu_exit run=wow64_sxs_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_sxs_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
         // OF: the Network List Manager (netprofm.dll) as Windows serves
         // it -- the class object and factory, the interfaces its object
         // answers, the three questions about this machine's network and
@@ -22720,6 +22776,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wow64_winhttp_cb_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_schannel_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_wininet_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_sxs_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("wow64_dllpath_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("wow64_shlwapi_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("office_install", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("office_install_gui", "32-bit code (WOW64): its segments are the kernel's GDT"),

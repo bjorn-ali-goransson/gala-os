@@ -1017,6 +1017,7 @@ pub fn spawn_from_pe(
         handles: None,
         suspended,
         runtime_data: &[],
+        dll_path: "",
         parent_id: 0,
         token: None,
         console,
@@ -1043,6 +1044,9 @@ pub struct Spawn<'a> {
     pub suspended: bool,
     /// STARTUPINFO's lpReserved2 bytes for the parameters' RuntimeData.
     pub runtime_data: &'a [u8],
+    /// SetDllDirectory's directory in its creator (empty: none), for the
+    /// parameters' DllPath: its loader searches it too.
+    pub dll_path: &'a str,
     /// The creating process's id (0: the kernel).
     pub parent_id: u64,
     /// The primary token; None: the boot user's (nt::token).
@@ -1071,6 +1075,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         handles,
         suspended,
         runtime_data,
+        dll_path,
         parent_id,
         token,
         console,
@@ -1204,7 +1209,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             command_line,
             current_directory,
             current_directory_handle: cwd_handle,
-            dll_path: "",
+            dll_path,
             std_handles,
             environment: &environment,
             runtime_data,
@@ -1258,7 +1263,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             command_line,
             current_directory,
             current_directory_handle: cwd_handle,
-            dll_path: "",
+            dll_path,
             std_handles,
             environment: &environment,
             runtime_data,
@@ -2340,6 +2345,7 @@ fn spawn_program(
         handles: None,
         suspended,
         runtime_data: &[],
+        dll_path: "",
         parent_id: 0,
         token,
         console,
@@ -2394,6 +2400,7 @@ pub fn launch_service(
         handles: Some((HandleTable::default(), [0; 3])),
         suspended: true,
         runtime_data: &[],
+        dll_path: "",
         parent_id: 0,
         token: Some(token),
         console: None,

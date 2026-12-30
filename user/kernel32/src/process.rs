@@ -541,8 +541,20 @@ fn create_process(
     };
     // The run level its manifest asks for, against the token it would
     // run with: CreateProcess cannot elevate (ShellExecute can, through
-    // UAC's prompt), so a program that needs more is not started.
-    let level = super::actctx::requested_run_level(program_z.as_slice());
+    // UAC's prompt), so a program that needs more is not started. Nor is
+    // one whose activation context cannot be made.
+    let level = match super::actctx::requested_run_level(program_z.as_slice()) {
+        Ok(level) => level,
+        Err(e) => {
+            super::record_named(
+                b"kernel32.dll!CreateProcessW: manifest refused ",
+                program_z.chars.as_ptr(),
+                5,
+                e.into(),
+            );
+            return fail_with(e, FALSE);
+        }
+    };
     if needs_elevation(token, level) {
         super::record_named(
             b"kernel32.dll!CreateProcessW: elevation required ",
@@ -630,7 +642,7 @@ fn create_process(
         // SAFETY: quote_program wrote given.len() + 2 units and a NUL.
         unsafe { core::slice::from_raw_parts(quoted, given.len() + 2) }
     };
-    let mut p = [0u8; 184];
+    let mut p = [0u8; 200];
     let mut put = |at: usize, v: u64| p[at..at + 8].copy_from_slice(&v.to_le_bytes());
     put(0, image.chars.as_ptr() as u64);
     put(16, line.as_ptr() as u64);
@@ -717,8 +729,17 @@ fn create_process(
         p[168..176].copy_from_slice(&(name.as_ptr() as u64).to_le_bytes());
         p[176..180].copy_from_slice(&(name.len() as u32).to_le_bytes());
     }
+    // Flag 512: SetDllDirectory's directory, which the child's loader
+    // searches too, from its first import on.
+    let mut own = [0u16; 261];
+    let own_len = GetDllDirectoryW(own.len() as u32, own.as_mut_ptr());
+    if own_len != 0 {
+        bits |= 512;
+        p[184..192].copy_from_slice(&(own.as_ptr() as u64).to_le_bytes());
+        p[192..196].copy_from_slice(&own_len.to_le_bytes());
+    }
     p[12..16].copy_from_slice(&bits.to_le_bytes());
-    // SAFETY: the 184-byte parameter block; its pointers live through
+    // SAFETY: the 200-byte parameter block; its pointers live through
     // the call.
     let status = unsafe { GalaCreateProcess(p.as_mut_ptr()) };
     if own_env {
@@ -931,8 +952,9 @@ unsafe extern "system" {
     fn LdrGetDllDirectory(dir: *mut UnicodeString) -> u32;
 }
 
-/// SetDllDirectoryW: a directory searched for DLLs after the executable's
-/// (null or empty: the default search again).
+/// SetDllDirectoryW: a directory searched for DLLs after the executable's,
+/// in place of the current one (empty: just without the current one; null:
+/// the default search again).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetDllDirectoryW(dir: *const u16) -> Bool {
     let mut n = 0;

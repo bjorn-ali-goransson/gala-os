@@ -16,6 +16,7 @@ pub const TEB_CLIENT_PROCESS: usize = 0x20;
 pub const TEB_CLIENT_THREAD: usize = 0x24;
 pub const TEB_PEB: usize = 0x30;
 pub const TEB_LAST_ERROR: usize = 0x34;
+pub const TEB_ACTIVATION_CONTEXT_STACK: usize = 0x1a8;
 pub const TEB_DEALLOCATION_STACK: usize = 0xe0c;
 pub const TEB_TLS_SLOTS: usize = 0xe10;
 pub const TEB_HARD_ERROR_MODE: usize = 0xf28;
@@ -145,13 +146,13 @@ pub struct Context {
     extended_registers: [u8; 512],
 }
 
-/// The CONTEXT a new thread starts with: at `entry(args[0], args[1])`
-/// (stdcall) with its stack ending at `top`: the arguments and a null
-/// return address on it, written here (the stack's top is committed).
-pub fn thread_context(entry: usize, args: [usize; 2], top: usize) -> Context {
+/// The CONTEXT a new thread starts with: at `entry(args[0], args[1],
+/// args[2])` (stdcall) with its stack ending at `top`: the arguments and a
+/// null return address on it, written here (the stack's top is committed).
+pub fn thread_context(entry: usize, args: [usize; 3], top: usize) -> Context {
     let esp = top - 16;
     // SAFETY: the new thread's committed stack, not yet in use.
-    unsafe { (esp as *mut [usize; 3]).write([0, args[0], args[1]]) };
+    unsafe { (esp as *mut [usize; 4]).write([0, args[0], args[1], args[2]]) };
     // SAFETY: an all-zero CONTEXT is a valid bit pattern.
     let mut context: Context = unsafe { core::mem::zeroed() };
     context.context_flags = 0x1_0007; // CONTEXT_FULL (i386)

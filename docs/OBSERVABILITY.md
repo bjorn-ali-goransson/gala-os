@@ -1760,7 +1760,12 @@ took.
   character offset as detail; `kernel32.dll!CreateActCtxW: no assembly
   <name>` for a dependency found nowhere; `kernel32.dll!process default
   activation context refused` and `a DLL's activation context refused`
-  (the error as detail). "unsupported": `CreateActCtxW(manifest sections
+  (the error as detail). `kernel32.dll!CreateProcessW: manifest refused
+  <file>` is a program that was not started for one of those reasons
+  (error 14001), whose row is beside it. A DLL a context names that does
+  not load is recorded with where the context led: `b.dll(a context says
+  C:\app\1.2.3.4\b.dll)`, "missing dll" or "load failed".
+  "unsupported": `CreateActCtxW(manifest sections
   not built)` (detail: which: 1 typelib, 2 proxy/stub, 4 CLR, 8
   WinRT) and `FindActCtxSection(section not built)` (the section) when
   a lookup could have found such content;

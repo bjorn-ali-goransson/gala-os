@@ -101,9 +101,9 @@ pub struct Context {
     rest: [u8; 0x4d0 - 0x100],
 }
 
-/// The CONTEXT a new thread starts with: at `entry(args[0], args[1])`
-/// with its stack ending at `top`, as if called.
-pub fn thread_context(entry: usize, args: [usize; 2], top: usize) -> Context {
+/// The CONTEXT a new thread starts with: at `entry(args[0], args[1],
+/// args[2])` with its stack ending at `top`, as if called.
+pub fn thread_context(entry: usize, args: [usize; 3], top: usize) -> Context {
     // SAFETY: an all-zero CONTEXT is a valid bit pattern.
     let mut context: Context = unsafe { core::mem::zeroed() };
     context.context_flags = 0x10_000b; // CONTEXT_FULL
@@ -117,6 +117,7 @@ pub fn thread_context(entry: usize, args: [usize; 2], top: usize) -> Context {
     context.gpr[1] = args[0] as u64; // rcx
     context.gpr[2] = args[1] as u64; // rdx
     context.gpr[4] = (top - 0x28) as u64; // rsp, as if called
+    context.gpr[8] = args[2] as u64; // r8
     context
 }
 

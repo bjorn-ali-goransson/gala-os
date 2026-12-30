@@ -816,6 +816,12 @@ pub extern "system" fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32
     }
     let flags = flags & !REQUIRE_SIGNED;
     if flags & DATA_FLAGS != 0 {
+        // A bare name is the file the activation contexts name, here too.
+        let place = match redirected_dll(name) {
+            Ok(place) => place,
+            Err(e) => return fail_with(e, core::ptr::null_mut()),
+        };
+        let name = place.as_ref().map_or(name, |p| p.as_slice().as_ptr());
         return match mapping::map_image_file(name) {
             Ok(base) => (base | if flags & 0x20 != 0 { 2 } else { 1 }) as Handle,
             Err(e) => fail_with(e, core::ptr::null_mut()),
@@ -836,6 +842,26 @@ pub extern "system" fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32
     // is passed on as LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR.
     let search = (flags & SEARCH_FLAGS) | if altered { DLL_LOAD_DIR } else { 0 };
     load_library(name, wide_len(name), search)
+}
+
+/// The file the activation contexts name for the DLL `name` as LoadLibrary
+/// is given it (`.dll` is added to one without an extension), with a NUL;
+/// None if they name none, or `name` has a directory.
+fn redirected_dll(name: *const u16) -> Result<Option<buf::Buf<u16>>, u32> {
+    let name = wide_slice(name);
+    if name.iter().any(|&c| matches!(c, 0x2f | 0x3a | BACKSLASH)) {
+        return Ok(None);
+    }
+    let mut whole = buf::Buf::<u16>::new();
+    let ext: &[u16] = if name.contains(&0x2e) { &[] } else { &[0x2e, 0x64, 0x6c, 0x6c] };
+    if !(whole.push_all(name) && whole.push_all(ext)) {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    let mut place = actctx::redirected(whole.as_slice())?;
+    if place.as_mut().is_some_and(|p| !p.push(0)) {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    Ok(place)
 }
 
 /// SetDefaultDllDirectories' flags (0: none set).
@@ -2949,27 +2975,33 @@ pub extern "system" fn GetProcessAffinityMask(
 
 // ---- Environment variables (the block in the process parameters) ----
 
-/// Serializes changes to the environment block (and readers against them).
-static ENV_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+unsafe extern "system" {
+    safe fn RtlAcquirePebLock();
+    safe fn RtlReleasePebLock();
+}
+
 /// The block this DLL allocated last (freed when replaced), or 0.
 static ENV_OWNED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// `f` with the environment block kept as it is: the PEB's lock, which the
+/// loader reads PATH with too.
 fn with_env<R>(f: impl FnOnce() -> R) -> R {
-    use core::sync::atomic::Ordering;
-    while ENV_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err()
-    {
-        core::hint::spin_loop();
-    }
+    RtlAcquirePebLock();
     let r = f();
-    ENV_LOCK.store(false, Ordering::Release);
+    RtlReleasePebLock();
     r
 }
 
 /// The environment block's strings (without the final empty one).
 fn env_entries() -> impl Iterator<Item = &'static [u16]> {
     // SAFETY: ProcessParameters->Environment: NUL-terminated
-    // strings ending with an empty one, alive until replaced (callers hold
-    // ENV_LOCK).
+    // strings ending with an empty one, alive until replaced (callers are
+    // in `with_env`).
     let block = unsafe { *((process_parameters() + PARAMS_ENVIRONMENT) as *const *const u16) };
     let mut i = 0;
     core::iter::from_fn(move || {
@@ -3198,7 +3230,7 @@ pub extern "system" fn SetEnvironmentVariableW(name: *const u16, value: *const u
         put(&[0]);
         let params = process_parameters();
         // SAFETY: Environment and EnvironmentSize of this
-        // process's parameters, writable; readers hold ENV_LOCK.
+        // process's parameters, writable; readers are in `with_env`.
         unsafe {
             *((params + PARAMS_ENVIRONMENT) as *mut *mut u16) = block;
             *((params + PARAMS_ENVIRONMENT_SIZE) as *mut usize) = chars * 2;
@@ -3600,10 +3632,12 @@ pub extern "system" fn RaiseFailFastException(
 
 type StartRoutine = extern "system" fn(*mut c_void) -> u32;
 
-/// Every thread CreateThread makes starts here (with the start routine
-/// and its parameter as arguments: `thread_context`), like Windows' thread
-/// start thunk: run the routine, exit with its result.
-extern "system" fn thread_start(start: StartRoutine, param: *mut c_void) -> ! {
+/// Every thread CreateThread makes starts here (with the start routine,
+/// its parameter and the activation context it inherits as arguments:
+/// `thread_context`), like Windows' thread start thunk: run the routine,
+/// exit with its result.
+extern "system" fn thread_start(start: StartRoutine, param: *mut c_void, context: usize) -> ! {
+    actctx::thread_starts(context);
     // The thread's TLS blocks and DLL_THREAD_ATTACH (Windows does this in
     // ntdll before the thread's start routine).
     // SAFETY: a plain call.
@@ -3699,8 +3733,10 @@ pub extern "system" fn CreateThread(
         VirtualFree(stack as *mut c_void, 0, 0x8000);
         return core::ptr::null_mut();
     }
-    let context =
-        thread_context(thread_start as *const () as usize, [start as usize, param as usize], top);
+    // It starts in the activation context its maker is in.
+    let inherited = actctx::inherited();
+    let args = [start as usize, param as usize, inherited];
+    let context = thread_context(thread_start as *const () as usize, args, top);
     // INITIAL_TEB: OldStackBase, OldStackLimit, StackBase, StackLimit,
     // StackAllocationBase.
     let initial_teb = [0, 0, top, limit, stack];
@@ -3724,6 +3760,7 @@ pub extern "system" fn CreateThread(
     })
     .unwrap_or(0xc000_000d); // STATUS_INVALID_PARAMETER
     if status != STATUS_SUCCESS {
+        actctx::not_inherited(inherited);
         VirtualFree(stack as *mut c_void, 0, 0x8000);
         return fail(status, core::ptr::null_mut());
     }
@@ -3752,6 +3789,7 @@ pub extern "system" fn ExitThread(code: u32) -> ! {
     // DLL_THREAD_DETACH, then the thread's TLS is freed.
     // SAFETY: a plain call.
     unsafe { LdrShutdownThread() };
+    actctx::thread_ends();
     // SAFETY: ends the current thread (-2 = the current thread).
     unsafe { NtTerminateThread(-2, code) };
     loop {
@@ -4331,6 +4369,8 @@ pub extern "system" fn mainCRTStartup(_instance: usize, reason: u32, _reserved: 
         unsafe {
             RtlSetUnhandledExceptionFilter(sysmem::UnhandledExceptionFilter as *const () as usize)
         };
+        // The loader asks the activation contexts from here on.
+        actctx::register();
         // A process in a console window gets its control events (Ctrl+C)
         // on a thread of its own, as on Windows.
         console::start_ctrl_thread();

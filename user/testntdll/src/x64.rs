@@ -13,11 +13,14 @@ pub const PEB_IMAGE_BASE: usize = 0x10;
 pub const PEB_LDR: usize = 0x18;
 pub const PEB_PROCESS_PARAMETERS: usize = 0x20;
 pub const PEB_PROCESS_HEAP: usize = 0x30;
+pub const PEB_FAST_PEB_LOCK: usize = 0x38;
 pub const PEB_LOADER_LOCK: usize = 0x110;
 /// RTL_USER_PROCESS_PARAMETERS: CurrentDirectory (its DosPath; the handle
-/// follows the string) and ImagePathName.
+/// follows the string), ImagePathName, DllPath and Environment.
 pub const PARAMS_CURRENT_DIRECTORY: usize = 0x38;
 pub const PARAMS_IMAGE_PATH: usize = 0x60;
+pub const PARAMS_DLL_PATH: usize = 0x50;
+pub const PARAMS_ENVIRONMENT: usize = 0x80;
 /// The optional header's data directories (PE32+).
 pub const DATA_DIRECTORIES: usize = 112;
 /// The optional header's magic of this build's images (PE32+).
