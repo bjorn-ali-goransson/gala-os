@@ -163,6 +163,11 @@ impl<'a> Space<'a> {
         self.frames.len().min(MAX_FRAMES)
     }
 
+    /// Page frames in use now.
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
     // --- Segments ------------------------------------------------------
 
     fn segs(&self) -> &[Seg] {

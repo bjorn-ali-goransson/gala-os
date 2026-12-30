@@ -7,14 +7,20 @@
 //! - `mem`: the program's address space.
 //! - `pe`: the program's file.
 //! - `kernel`: threads, objects, waits and the system calls.
+//! - `bar`: the terminal's last row, which always shows the free RAM.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod bar;
 pub mod kernel;
 pub mod mem;
 pub mod pe;
 
 /// The pages of 4 KiB a board of 520 KB gives its program (the linker
-/// refuses a build where they do not fit).
-pub const BOARD_PAGES: usize = 112;
+/// refuses a build where they, or the stack that is left, do not fit).
+pub const BOARD_PAGES: usize = 123;
+
+/// The terminal a program sees; the row below is the status bar's (`bar`).
+pub const COLUMNS: usize = 80;
+pub const ROWS: usize = 24;
