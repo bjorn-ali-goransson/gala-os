@@ -6,9 +6,11 @@
  * stacks end at a stack limit register's address (board/mod.rs). */
 ENTRY(reset)
 
-/* The fault handlers' stack; the least the kernel's may be. */
+/* The fault handlers' stack; the least the kernel's may be: `cargo xtask
+ * micro-test` measures under 23 KB in use (a `Kernel` is 11 KB of it, made
+ * from a 9 KB temporary) and fails when less than 2 KB are left over. */
 HANDLER_STACK = 2K;
-MIN_STACK = 20K;
+MIN_STACK = 25K;
 
 SECTIONS
 {

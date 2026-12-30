@@ -300,7 +300,8 @@ extern "C" fn main() -> ! {
 /// A build with GALA_MICRO_FAULT=<panic|stack|fault> breaks on purpose:
 /// `cargo xtask micro-test` reads the reports.
 fn trip() {
-    match option_env!("GALA_MICRO_FAULT") {
+    // Opaque, so that the rest of such a build is the ordinary one.
+    match core::hint::black_box(option_env!("GALA_MICRO_FAULT")) {
         Some("panic") => panic!("on purpose"),
         Some("stack") => {
             #[allow(unconditional_recursion)]

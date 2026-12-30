@@ -1,5 +1,6 @@
 //! The board's link: its linker script, and the programs its flash holds.
 //! A build for the host needs neither.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use std::path::Path;
 use std::{env, fs};

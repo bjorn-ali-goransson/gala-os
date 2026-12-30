@@ -16,5 +16,5 @@ pub mod mem;
 pub mod pe;
 
 /// The pages of 4 KiB a board of 520 KB gives its program (the linker
-/// refuses a build where they do not fit).
-pub const BOARD_PAGES: usize = 112;
+/// refuses a build where they, or the stack that is left, do not fit).
+pub const BOARD_PAGES: usize = 123;
