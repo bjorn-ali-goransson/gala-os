@@ -654,6 +654,49 @@ pub fn relocation_blocks(
     Ok(())
 }
 
+/// Calls `f(page)` with the index of every page that relocating by a
+/// non-zero delta writes into: each entry's own page, and the page after
+/// it when the entry's bytes cross into it. (An ABSOLUTE entry is padding
+/// and writes nothing.) A page never named holds the same bytes at every
+/// base, but for page 0, whose header names the base (`rebase_header`).
+///
+/// The callers share the pages it does not name, so a page left out that
+/// relocation does write would be shown with the wrong bytes; one named
+/// too many costs a frame.
+pub fn relocated_pages(
+    image: &[u8],
+    reloc: DataDirectory,
+    mut f: impl FnMut(usize),
+) -> Result<(), PeError> {
+    let start = reloc.rva as usize;
+    let end = start.checked_add(reloc.size as usize).ok_or(PeError::BadRelocation)?;
+    let mut block = start;
+    while block + 8 <= end {
+        let page = u32_at(image, block).map_err(|_| PeError::BadRelocation)? as usize;
+        let size = u32_at(image, block + 4).map_err(|_| PeError::BadRelocation)? as usize;
+        if size < 8 || block + size > end {
+            return Err(PeError::BadRelocation);
+        }
+        for entry in (block + 8..block + size).step_by(2) {
+            let e = u16_at(image, entry).map_err(|_| PeError::BadRelocation)?;
+            let (kind, offset) = (e >> 12, usize::from(e & 0xfff));
+            let width = match kind {
+                IMAGE_REL_BASED_ABSOLUTE => continue,
+                IMAGE_REL_BASED_HIGHLOW => 4,
+                IMAGE_REL_BASED_DIR64 => 8,
+                _ => return Err(PeError::BadRelocation),
+            };
+            let (first, last) = ((page + offset) / 4096, (page + offset + width - 1) / 4096);
+            f(first);
+            if last != first {
+                f(last);
+            }
+        }
+        block += size;
+    }
+    Ok(())
+}
+
 /// Applies the block at `block` to `out` (page `page_rva`) if it is this
 /// page's or the one before (entries crossing in); returns the next
 /// block's offset.
@@ -909,6 +952,47 @@ mod tests {
             relocate_page(&image, reloc, delta, page * 0x1000, &mut fast, Some(&index)).unwrap();
             assert_eq!(fast, out, "page {page} (indexed)");
         }
+    }
+
+    /// `relocated_pages` names exactly the pages relocation changes: an
+    /// image's two bases share every other page, so one missing would be
+    /// shown with the wrong bytes. The expected set is not written down
+    /// but found, by relocating each page and comparing.
+    #[test]
+    fn relocated_pages_are_the_pages_that_change() {
+        let mut image = vec![0u8; 0x4000];
+        for (i, b) in image.iter_mut().enumerate().take(0x3000) {
+            *b = (i * 7 + i / 256) as u8;
+        }
+        let mut table = Vec::new();
+        let mut block = |page: u32, entries: &[u16]| {
+            let size = 8 + 2 * entries.len() as u32;
+            table.extend_from_slice(&page.to_le_bytes());
+            table.extend_from_slice(&size.to_le_bytes());
+            for e in entries {
+                table.extend_from_slice(&e.to_le_bytes());
+            }
+        };
+        // Page 0: a DIR64 at 0x010, and one at 0xffc whose last four bytes
+        // are page 1's only relocated ones (beside padding there). Page 2:
+        // a DIR64 ending on its last byte. Page 3: nothing.
+        block(0x0000, &[0xa010, 0xaffc]);
+        block(0x1000, &[0x0000, 0x0000]);
+        block(0x2000, &[0xa7f8, 0xaff8]);
+        image[0x3000..0x3000 + table.len()].copy_from_slice(&table);
+        let reloc = DataDirectory { rva: 0x3000, size: table.len() as u32 };
+        let mut named = [false; 4];
+        relocated_pages(&image, reloc, |p| named[p] = true).unwrap();
+        let mut changed = [false; 4];
+        for (page, changed) in changed.iter_mut().enumerate() {
+            let mut out = [0u8; 4096];
+            relocate_page(&image, reloc, 0x1234_5678_9abc, page * 0x1000, &mut out, None).unwrap();
+            *changed = out[..] != image[page * 0x1000..(page + 1) * 0x1000];
+        }
+        assert_eq!(named, changed);
+        assert_eq!(named, [true, true, true, false]);
+        // No table: no page.
+        relocated_pages(&image, DataDirectory { rva: 0, size: 0 }, |p| panic!("page {p}")).unwrap();
     }
 
     const TEXT: u32 = IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
