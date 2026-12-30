@@ -40,6 +40,23 @@ fn main() {
         count += 1;
     }
     assert!(count > 0, "gala micro has no program to run");
-    let out = format!("static PROGRAMS: [Program; {count}] = [{table}];\n");
+    let mut out = format!("static PROGRAMS: [Program; {count}] = [{table}];\n");
+    // GALA_MICRO_NTDLL=user/bin/testntdll.dll: the ntdll they run next to.
+    println!("cargo:rerun-if-env-changed=GALA_MICRO_NTDLL");
+    out += &match env::var("GALA_MICRO_NTDLL") {
+        Ok(name) => {
+            let file = format!("{here}/../{name}");
+            assert!(Path::new(&file).is_file(), "gala micro's ntdll: there is no {file}");
+            println!("cargo:rerun-if-changed={file}");
+            format!(
+                "const NTDLL: Option<&[u8]> = {{
+                    #[unsafe(link_section = \".programs\")]
+                    static FILE: [u8; include_bytes!({file:?}).len()] = *include_bytes!({file:?});
+                    Some(&FILE)
+                }};\n"
+            )
+        }
+        Err(_) => "const NTDLL: Option<&[u8]> = None;\n".to_string(),
+    };
     fs::write(Path::new(&var("OUT_DIR")).join("programs.rs"), out).expect("writing programs.rs");
 }

@@ -17,7 +17,7 @@ use x64emu::MemFault;
 
 mod store;
 use store::{MAX_STORES, Store};
-pub use store::{Mapped, Use, View, view_allowed};
+pub use store::{Use, View, view_allowed};
 
 pub const PAGE: usize = 4096;
 pub type Page = [u8; PAGE];
@@ -54,15 +54,13 @@ use crate::kernel::status::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Private,
-    /// The program's own image.
-    Image,
     /// A data view: `first` is its offset in 64 KiB.
     Data {
         store: u8,
         first: u16,
     },
-    /// A view of the image in a file.
-    ImageView {
+    /// The image in a file: the program's, its ntdll's or a view of one.
+    Image {
         store: u8,
     },
 }
@@ -93,7 +91,7 @@ impl Seg {
 #[derive(Clone, Copy)]
 enum Source<'a> {
     Frame(u8),
-    /// The program's file; past these bytes, zeros.
+    /// An image's file; past these bytes, zeros.
     File(&'a [u8]),
     /// KUSER_SHARED_DATA: computed when read.
     Kuser,
@@ -137,14 +135,14 @@ pub struct Space<'a> {
     segs: [Seg; MAX_SEGS],
     count: usize,
     tlb: [Option<Mapping<'a>>; TLB],
-    image: Option<Image<'a>>,
     /// The time KUSER_SHARED_DATA shows (100 ns since the start).
     pub now: u64,
     pub out_of_memory: bool,
 }
 
 fn slot(vpn: u32) -> usize {
-    ((vpn ^ (vpn >> 4) ^ (vpn >> 9)) as usize) % TLB
+    // The last term: a program's pages and ntdll's differ from bit 18 on.
+    ((vpn ^ (vpn >> 4) ^ (vpn >> 9) ^ (vpn >> 18)) as usize) % TLB
 }
 
 fn vpn(addr: u64) -> Option<u32> {
@@ -186,7 +184,6 @@ impl<'a> Space<'a> {
             segs: [NONE; MAX_SEGS],
             count: 0,
             tlb: [None; TLB],
-            image: None,
             now: 0,
             out_of_memory: false,
         }
@@ -542,31 +539,17 @@ impl<'a> Space<'a> {
             kind: match s.kind {
                 Kind::Private => 0x2_0000,
                 Kind::Data { .. } => 0x4_0000,
-                Kind::Image | Kind::ImageView { .. } => 0x100_0000,
+                Kind::Image { .. } => 0x100_0000,
             },
         })
     }
 
     // --- What the kernel maps --------------------------------------------
 
-    /// An empty space with the program's image and KUSER_SHARED_DATA.
-    pub fn load(&mut self, image: Image<'a>) -> Result<(), &'static str> {
-        const BAD: &str = "its image does not fit the address space";
-        let start = vpn(image.base).ok_or(BAD)?;
-        let pages = image.size.div_ceil(PAGE as u32);
-        let end = start.checked_add(pages).filter(|&e| u64::from(e) <= MAX_VPN).ok_or(BAD)?;
+    /// KUSER_SHARED_DATA, and the program's image next to it.
+    pub fn load(&mut self, program: u8) -> Result<View, u32> {
         self.map(KUSER, 1, KUSER, READONLY, READONLY, Kind::Private);
-        if !self.is_free(start, end) {
-            return Err(BAD);
-        }
-        self.map(start, pages, start, EXECUTE_WRITECOPY, READONLY, Kind::Image);
-        for s in image.sections() {
-            self.room_for(2).map_err(|_| "it has too many sections")?;
-            let from = start + (s.rva >> 12);
-            self.set(from, from + s.size.div_ceil(PAGE as u32), section_protect(s.flags));
-        }
-        self.image = Some(image);
-        Ok(())
+        self.map_image(program, 0)
     }
 
     /// The page at `addr` was a guard page: it is an ordinary one from now
@@ -596,11 +579,8 @@ impl<'a> Space<'a> {
         } else if page == KUSER {
             (Source::Kuser, false)
         } else {
-            match (seg.kind, self.image) {
-                (Kind::Private, _) | (Kind::Image, None) => (Source::File(&[]), false),
-                (Kind::Image, Some(image)) => {
-                    (Source::File(image.page((page - seg.alloc) << 12)), false)
-                }
+            match seg.kind {
+                Kind::Private => (Source::File(&[]), false),
                 _ => self.view_source(&seg, page)?,
             }
         };

@@ -20,8 +20,10 @@ const SCANS: usize = 3;
 const NAME: usize = 39;
 
 const ROOT: u8 = 0;
-/// The store of the program's own file: `mount` makes it first.
+/// The stores of the program's own file and its ntdll's: `mount` makes them
+/// first.
 pub(super) const PROGRAM: u8 = 0;
+pub(super) const NTDLL: u8 = 1;
 const NONE: u8 = u8::MAX;
 pub(super) const VOLUME: &[u8] = b"\\Device\\HarddiskVolume1";
 
@@ -431,7 +433,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
             Node { parent: ROOT, attributes: DIRECTORY, ..Node::FREE };
         self.put_file("Users\\Public", None).ok_or(FULL)?;
         self.put_file(self.name, Some(program)).ok_or(FULL)?;
-        self.space.hold(PROGRAM, Use::Image); // it runs: nobody writes to it
+        if let Some(ntdll) = &self.ntdll {
+            self.put_file("Windows\\System32\\ntdll.dll", Some(ntdll.file)).ok_or(FULL)?;
+        }
         for (path, bytes) in self.disk {
             self.put_file(path, Some(bytes)).ok_or(FULL)?;
         }

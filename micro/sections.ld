@@ -7,7 +7,7 @@
 ENTRY(reset)
 
 /* The fault handlers' stack; the least the kernel's may be: `cargo xtask
- * micro-test` measures under 24 KB in use (a `Kernel` is 16 KB of it) and
+ * micro-test` measures under 22 KB in use (a `Kernel` is 16 KB of it) and
  * fails when less than 2 KB are left over. */
 HANDLER_STACK = 2K;
 MIN_STACK = 25K;

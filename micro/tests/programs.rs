@@ -6,7 +6,10 @@ use gala_micro::kernel::{Kernel, Outcome, Platform};
 use gala_micro::mem::PAGE;
 
 /// A clock that moves with the interpreter's work, and jumps over idle
-/// time: a run is the same every time.
+/// time: a run is the same every time. A turn (up to 2000 instructions,
+/// which take the board some 10 ms) asks for the time a few times, so each
+/// is 100 us: at 1 us, chain_test's wait beside a thread that spins ran so
+/// many turns of it that these tests took 35 s, not 4.
 struct Host {
     now: u64,
     out: Vec<u8>,
@@ -14,7 +17,7 @@ struct Host {
 
 impl Platform for Host {
     fn now(&mut self) -> u64 {
-        self.now += 10;
+        self.now += 1000;
         self.now
     }
     fn write(&mut self, bytes: &[u8]) {
@@ -25,20 +28,32 @@ impl Platform for Host {
     }
 }
 
+fn binary(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/../user/bin/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
 fn run_with(name: &str, pages: usize) -> (Outcome, String) {
-    let path = format!("{}/../user/bin/{name}", env!("CARGO_MANIFEST_DIR"));
-    let exe = std::fs::read(path).unwrap();
+    run(name, pages, None)
+}
+
+fn run(name: &str, pages: usize, ntdll: Option<&[u8]>) -> (Outcome, String) {
+    let exe = binary(name);
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host { now: 0, out: Vec::new() };
     // What xtask's scenario gives it.
     let args = if name == "args_test.exe" { "alpha \"beta gamma\"" } else { "" };
-    let outcome = Kernel::new(&mut pool, &mut host).args(args).run(name, &exe);
+    let mut kernel = Kernel::new(&mut pool, &mut host);
+    kernel.args(args);
+    if let Some(file) = ntdll {
+        kernel.ntdll(file);
+    }
+    let outcome = kernel.run(name, &exe);
     (outcome, String::from_utf8_lossy(&host.out).into_owned())
 }
 
 /// What the board has (`BOARD_PAGES`), and what each program needs of it.
-fn passes(name: &str) {
-    let (outcome, out) = run_with(name, gala_micro::BOARD_PAGES);
+fn passes(name: &str, ntdll: Option<&[u8]>) {
+    let (outcome, out) = run(name, gala_micro::BOARD_PAGES, ntdll);
     println!("{out}");
     assert_eq!(outcome.status, 0, "{name}: {out}");
     let ok = format!("{}: ok", name.trim_end_matches(".exe"));
@@ -46,7 +61,9 @@ fn passes(name: &str) {
 }
 
 macro_rules! programs {
-    ($($name:ident)*) => { $(#[test] fn $name() { passes(concat!(stringify!($name), ".exe")); })* };
+    ($($name:ident)*) => {
+        $(#[test] fn $name() { passes(concat!(stringify!($name), ".exe"), None); })*
+    };
 }
 
 programs! {
@@ -54,6 +71,88 @@ programs! {
     cas16_test cpus_test smp_test wake_test shootdown_test clockcal_test
     sysinfo_test threadinfo_test threadchurn_test peb_test args_test object_test section_test
     file_test async_test filemap_test dir_test cow_test image_test xmodify_test
+}
+
+/// Programs that need an ntdll: gala's own (user/testntdll).
+macro_rules! ntdll_programs {
+    ($($name:ident)*) => { $(#[test] fn $name() {
+        passes(concat!(stringify!($name), ".exe"), Some(&binary("testntdll.dll")));
+    })* };
+}
+
+ntdll_programs! {
+    startup_test sync_test exception_test seh_test context_test apc_test timer_test xm_test
+    fpu_test cpu_entry_test
+}
+
+/// What needs no ntdll runs as well next to one.
+#[test]
+fn an_ntdll_changes_nothing_for_the_others() {
+    let ntdll = binary("testntdll.dll");
+    for name in ["hello", "thread_test", "vm_test", "wait_test", "wake_test", "smp_test"] {
+        passes(&format!("{name}.exe"), Some(&ntdll));
+    }
+}
+
+/// hello.exe with `code` at its entry point.
+fn program(code: &[u8]) -> Vec<u8> {
+    let mut exe = binary("hello.exe");
+    let word = |at: usize| u32::from_le_bytes(exe[at..at + 4].try_into().unwrap()) as usize;
+    let pe = word(0x3c);
+    let (sections, entry) = (pe + 24 + (word(pe + 20) & 0xffff), word(pe + 40));
+    let (size, rva, raw) = (word(sections + 16), word(sections + 12), word(sections + 20));
+    let at = entry - rva + raw;
+    assert!(at + code.len() <= raw + size, "{} bytes of code", raw + size - at);
+    exe[at..at + code.len()].copy_from_slice(code);
+    // A stack of 64 KB, less than the memory there is.
+    exe[pe + 24 + 72..pe + 24 + 80].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    exe
+}
+
+fn run_code(code: &[u8], ntdll: Option<&[u8]>, pages: usize) -> (Outcome, String) {
+    let exe = program(code);
+    let mut pool = vec![[0u8; PAGE]; pages];
+    let mut host = Host { now: 0, out: Vec::new() };
+    let mut kernel = Kernel::new(&mut pool, &mut host).limit(300_000);
+    if let Some(file) = ntdll {
+        kernel.ntdll(file);
+    }
+    let outcome = kernel.run("code.exe", &exe);
+    (outcome, String::from_utf8_lossy(&host.out).into_owned())
+}
+
+/// A stack that runs out is STATUS_STACK_OVERFLOW, given to the ntdll on
+/// the stack's last page. Unhandled, that page is too small for
+/// testntdll's search (as in gala's own kernel without
+/// SetThreadStackGuarantee): the second fault, in the ntdll, is the end.
+#[test]
+fn a_stack_overflow_says_so() {
+    let forever = [0x50, 0xeb, 0xfd]; // push rax; jmp to it
+    let ntdll = binary("testntdll.dll");
+    for (file, status) in [(None, 0xc000_00fd), (Some(&ntdll[..]), 0xc000_0005)] {
+        let (outcome, out) = run_code(&forever, file, 64);
+        assert_eq!(outcome.status, status, "{out}");
+        assert!(out.contains("stack overflow at"), "{out}");
+    }
+}
+
+/// An exception with rsp anywhere ends the program, not the kernel.
+#[test]
+fn no_stack_for_an_exception() {
+    let ntdll = binary("testntdll.dll");
+    for rsp in [0, 8, 0x5c0, 0x7ffd_0100, 0x1_4000_0100, 1 << 47, 1 << 63, u64::MAX] {
+        let code = [&[0x48, 0xbc][..], &rsp.to_le_bytes(), &[0x0f, 0x0b]].concat();
+        let (outcome, out) = run_code(&code, Some(&ntdll), 64);
+        assert!(outcome.status >= 0xc000_0000, "{rsp:#x}: {:#x} {out}", outcome.status);
+    }
+}
+
+/// The board has some 520 KB, and most of it is for the program's pages.
+#[test]
+fn the_kernel_is_small() {
+    let size = size_of::<Kernel<Host>>();
+    println!("Kernel: {size} bytes");
+    assert!(size <= 18 * 1024, "{size}");
 }
 
 #[test]
@@ -82,6 +181,15 @@ fn damaged_programs_do_not_panic() {
             let mut host = Host { now: 0, out: Vec::new() };
             Kernel::new(&mut pool, &mut host).limit(200_000).run("bad.exe", &bad);
         }
+    }
+    // The same for an ntdll, its headers and its export directory.
+    let ntdll = binary("testntdll.dll");
+    let exports = ntdll.windows(18).position(|w| w == b"LdrInitializeThunk").unwrap();
+    for at in (0..1024).chain(exports.saturating_sub(64)..exports + 64) {
+        let mut bad = ntdll.clone();
+        bad[at] ^= 0xff;
+        let mut host = Host { now: 0, out: Vec::new() };
+        Kernel::new(&mut pool, &mut host).limit(50_000).ntdll(&bad).run("hello.exe", &exe);
     }
     for len in 0..exe.len() {
         let mut host = Host { now: 0, out: Vec::new() };

@@ -14,10 +14,7 @@ impl<P: Platform> Kernel<'_, P> {
                 _ => false,
             })
         };
-        self.space.holds_consistent(|store| {
-            let running = usize::from(store == file::PROGRAM);
-            [sections(store, false), sections(store, true) + running]
-        })?;
+        self.space.holds_consistent(|store| [sections(store, false), sections(store, true)])?;
         self.files.consistent(|open| count(&|b| matches!(b, Body::File(f) if *f == open)))
     }
 }

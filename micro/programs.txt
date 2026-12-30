@@ -19,6 +19,7 @@ object_test
 peb_test
 sysinfo_test
 threadinfo_test
+threadchurn_test
 dir_test
 filemap_test
 async_test

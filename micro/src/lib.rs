@@ -6,7 +6,10 @@
 //!
 //! - `mem`: the program's address space.
 //! - `pe`: the program's file.
-//! - `kernel`: threads, objects, waits and the system calls.
+//! - `kernel`: threads, objects, waits and the system calls. Its parts:
+//!   `file` (drive C:), `section`, `names` (named objects), `info` (the
+//!   information classes), `sync` (mutants, semaphores, timers), `ntdll`
+//!   (where a program that has one starts), `exception`, `apc` and `context`.
 //! - `bar`: the terminal's last row, which always shows the free RAM.
 
 #![no_std]

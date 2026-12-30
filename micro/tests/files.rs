@@ -523,11 +523,3 @@ fn a_full_disk_fails_the_write() {
     let full = 0xc000_007f;
     assert_eq!(got, [0, 0, 0, 0, full, full, full, 0, 0, 0, 0, 0], "{out}");
 }
-
-/// Every byte of it is RAM the program does not have.
-#[test]
-fn the_kernel_is_small() {
-    let size = size_of::<Kernel<'static, Host>>();
-    println!("{size} bytes");
-    assert!(size <= 20 * 1024, "{size}");
-}

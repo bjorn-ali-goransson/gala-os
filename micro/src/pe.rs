@@ -2,6 +2,8 @@
 //! Format"). It is read in place and never trusted: every field goes
 //! through `get`.
 
+use core::cmp::Ordering;
+
 #[derive(Clone, Copy)]
 pub struct Image<'a> {
     file: &'a [u8],
@@ -10,6 +12,7 @@ pub struct Image<'a> {
     pub entry: u32,
     pub stack_reserve: u64,
     headers: u32,
+    optional: usize,
     sections: usize,
     count: u16,
 }
@@ -51,6 +54,17 @@ pub fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 impl<'a> Image<'a> {
     /// The program, or why it cannot run here.
     pub fn parse(file: &'a [u8]) -> Result<Self, &'static str> {
+        let image = Self::headers(file)?;
+        // Data directory 1: imports. No DLLs here.
+        let directory = |at| u32_at(file, image.optional + at).unwrap_or(0);
+        if directory(108) > 1 && directory(112 + 8) != 0 {
+            return Err("it imports DLLs, which gala micro does not have");
+        }
+        Ok(image)
+    }
+
+    /// An x64 image, or why the file is none.
+    pub fn headers(file: &'a [u8]) -> Result<Self, &'static str> {
         const SHORT: &str = "the file is cut short";
         if file.get(..2) != Some(b"MZ") {
             return Err("not an executable");
@@ -71,6 +85,7 @@ impl<'a> Image<'a> {
             entry: u32_at(h, 24 + 16).ok_or(SHORT)?,
             stack_reserve: u64_at(h, 24 + 72).ok_or(SHORT)?,
             headers: u32_at(h, 24 + 60).ok_or(SHORT)?,
+            optional: pe + 24,
             sections: pe + 24 + optional,
             count: u16_at(h, 6).ok_or(SHORT)?,
         };
@@ -79,10 +94,6 @@ impl<'a> Image<'a> {
         }
         if !image.base.is_multiple_of(0x10000) || image.base == 0 || image.size == 0 {
             return Err("its image base or size is not valid");
-        }
-        // Data directory 1: imports. No DLLs here.
-        if u32_at(h, 24 + 108).ok_or(SHORT)? > 1 && u32_at(h, 24 + 112 + 8).ok_or(SHORT)? != 0 {
-            return Err("it imports DLLs, which gala micro does not have");
         }
         for i in 0..image.count {
             let s = image.section(i).ok_or(SHORT)?;
@@ -127,5 +138,46 @@ impl<'a> Image<'a> {
         let start = start as usize;
         let end = (start + len.min(0x1000) as usize).min(self.file.len());
         self.file.get(start..end).unwrap_or(&[])
+    }
+
+    /// The export `name`'s address in the image. Names are sorted, as the
+    /// format has it; a table that lies finds nothing.
+    pub fn export(&self, name: &[u8]) -> Option<u32> {
+        let pe = u32_at(self.file, 0x3c)? as usize;
+        let table = u32_at(self.file, pe + 24 + 112)?;
+        let field = |at: u32| self.at(table.checked_add(at)?).map(u32::from_le_bytes);
+        let (functions, names, ordinals) = (field(28)?, field(32)?, field(36)?);
+        let (mut low, mut high) = (0, field(24)?);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let text = self.at(names.checked_add(middle.checked_mul(4)?)?)?;
+            let text = u32::from_le_bytes(text);
+            let byte = |n: u32| self.at::<1>(text.checked_add(n)?).map(|[b]| b);
+            // With the NUL that ends it.
+            let wanted = name.iter().copied().chain([0]);
+            let mut order = Ordering::Equal;
+            for (n, want) in (0..).zip(wanted) {
+                order = byte(n)?.cmp(&want);
+                if order.is_ne() {
+                    break;
+                }
+            }
+            match order {
+                Ordering::Less => low = middle + 1,
+                Ordering::Greater => high = middle,
+                Ordering::Equal => {
+                    let n = self.at(ordinals.checked_add(middle.checked_mul(2)?)?)?;
+                    let n = u32::from(u16::from_le_bytes(n));
+                    return self.at(functions.checked_add(4 * n)?).map(u32::from_le_bytes);
+                }
+            }
+        }
+        None
+    }
+
+    /// `N` bytes of the file's at `rva`, on one page.
+    fn at<const N: usize>(&self, rva: u32) -> Option<[u8; N]> {
+        let offset = rva as usize % 0x1000;
+        self.page(rva & !0xfff).get(offset..offset + N)?.try_into().ok()
     }
 }

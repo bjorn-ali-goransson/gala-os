@@ -68,13 +68,6 @@ pub struct View {
     pub status: u32,
 }
 
-/// What is mapped at an address.
-pub enum Mapped {
-    /// The program's own image.
-    Program,
-    Store(u8),
-}
-
 /// What is needed of the headers of an image in a store. They are read
 /// again for each page: they take no RAM, and a file that changed under its
 /// image cannot do harm.
@@ -155,8 +148,8 @@ impl<'a> Space<'a> {
             let views = |image: bool| {
                 let is = move |s: &&Seg| match s.kind {
                     Kind::Data { store, .. } => !image && store == n,
-                    Kind::ImageView { store } => image && store == n,
-                    Kind::Private | Kind::Image => false,
+                    Kind::Image { store } => image && store == n,
+                    Kind::Private => false,
                 };
                 self.segs().iter().filter(is).filter(|s| s.start == s.alloc).count()
             };
@@ -483,7 +476,7 @@ impl<'a> Space<'a> {
             Err(_) if base == 0 && head.movable => self.place(0, pages)?,
             place => place?,
         };
-        let kind = Kind::ImageView { store };
+        let kind = Kind::Image { store };
         self.map(start, pages, start, EXECUTE_WRITECOPY, READONLY, kind);
         self.hold(store, Use::Image);
         for i in 0..head.count {
@@ -508,7 +501,7 @@ impl<'a> Space<'a> {
         Ok(View { base: at, size: u64::from(pages) << 12, status })
     }
 
-    /// NtUnmapViewOfSection: the view (or the program's image) at `addr`.
+    /// NtUnmapViewOfSection: the view at `addr`.
     pub fn unmap(&mut self, addr: u64) -> Result<(), u32> {
         let seg = vpn(addr).and_then(|page| self.seg(page)).copied();
         let seg = seg.filter(|s| s.kind != Kind::Private).ok_or(STATUS_NOT_MAPPED_VIEW)?;
@@ -520,17 +513,17 @@ impl<'a> Space<'a> {
         self.tlb = [None; TLB];
         match seg.kind {
             Kind::Data { store, .. } => self.let_go(store, Use::Data(0)),
-            Kind::ImageView { store } => self.let_go(store, Use::Image),
-            Kind::Private | Kind::Image => {}
+            Kind::Image { store } => self.let_go(store, Use::Image),
+            Kind::Private => {}
         }
         Ok(())
     }
 
-    pub fn mapped(&self, addr: u64) -> Option<Mapped> {
+    /// The store that is mapped at `addr`.
+    pub fn mapped(&self, addr: u64) -> Option<u8> {
         match self.seg(vpn(addr)?)?.kind {
             Kind::Private => None,
-            Kind::Image => Some(Mapped::Program),
-            Kind::Data { store, .. } | Kind::ImageView { store } => Some(Mapped::Store(store)),
+            Kind::Data { store, .. } | Kind::Image { store } => Some(store),
         }
     }
 
@@ -545,8 +538,8 @@ impl<'a> Space<'a> {
                     None => (Source::File(self.store_flash(store, at)), false),
                 })
             }
-            Kind::ImageView { store } => self.image_source(store, seg.alloc, page),
-            Kind::Private | Kind::Image => None,
+            Kind::Image { store } => self.image_source(store, seg.alloc, page),
+            Kind::Private => None,
         }
     }
 
@@ -679,8 +672,18 @@ impl<'a> Space<'a> {
     }
 
     fn image_source(&mut self, store: u8, start: u32, page: u32) -> Option<(Source<'a>, bool)> {
-        let head = self.head(store).ok()?;
         let rva = (page - start) << 12;
+        // Nearly every image: x64, at its base, and in flash as it was.
+        let s = &self.stores[usize::from(store)];
+        let (first, last) = (key(store, 0), key(store + 1, 0));
+        if s.size as usize == s.base.len()
+            && !self.owner.iter().any(|o| (first..last).contains(o))
+            && let Ok(image) = Image::headers(s.base)
+            && image.base == u64::from(start) << 12
+        {
+            return Some((Source::File(image.page(rva)), false));
+        }
+        let head = self.head(store).ok()?;
         let delta = (u64::from(start) << 12).wrapping_sub(head.base);
         let moved = delta != 0 && self.relocate(store, &head, rva, delta, None);
         let (raw, len) = self.raw_page(store, &head, rva);

@@ -2,7 +2,9 @@
 //! it. The kernel is built for the RP2350's processor and linked within its
 //! RAM and flash (micro/sections.ld), booted on QEMU's `mps2-an505` (a
 //! Cortex-M33 too), and every program in its flash must print its ok line
-//! and exit 0. Then builds that fail on purpose show that a failure is one,
+//! and exit 0: those of micro/programs.txt alone, those of
+//! micro/ntdll_programs.txt next to an ntdll, in a boot of its own at the
+//! same time. Then builds that fail on purpose show that a failure is one,
 //! and that it leaves a report behind.
 //!
 //! QEMU counts instructions instead of time (`-icount`): one takes 8 ns, as
@@ -17,6 +19,8 @@ use std::{fs, io, thread};
 
 const TARGET: &str = "thumbv8m.main-none-eabi";
 const QEMU: &str = "qemu-system-arm";
+/// The ntdll of the programs that need one.
+const NTDLL: &str = "user/bin/testntdll.dll";
 /// A boot that hangs ends here. All the programs take 20 s on a free host.
 const LIMIT: Duration = Duration::from_secs(300);
 /// What must be left of the kernel's stack.
@@ -46,9 +50,8 @@ pub fn cli(args: &[String]) -> Result {
     }
     let all = programs.is_empty();
     if all {
-        let list = root().join("micro/programs.txt");
-        let list = fs::read_to_string(&list).map_err(|e| format!("reading {list:?}: {e}"))?;
-        programs.extend(list.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+        programs = listed("programs.txt")?;
+        programs.extend(listed("ntdll_programs.txt")?);
     }
     for name in &programs {
         let file = root().join(format!("user/bin/{name}.exe"));
@@ -58,17 +61,22 @@ pub fn cli(args: &[String]) -> Result {
     }
     needs()?;
 
-    let run = Run::new("micro-test", &programs, None, level)?;
-    let sizes = Sizes::read(&run.elf)?;
-    let verdict = check(&run.log, run.status, &programs);
-    if let Err(why) = verdict {
-        eprint!("{}", run.log);
-        for line in symbolize(&run.log, &sizes.symbols) {
-            eprintln!("{line}");
-        }
-        return Err(format!("{why}; the boot's log: {}", run.path.display()));
-    }
-    report(&run.log, &sizes, &programs);
+    let with_ntdll = listed("ntdll_programs.txt")?;
+    let (second, first): (Vec<_>, Vec<_>) =
+        programs.iter().cloned().partition(|p| with_ntdll.contains(p));
+    let (first_run, second_run) = thread::scope(|s| {
+        let second = s.spawn(|| {
+            let run = || Run::new("micro-test-ntdll", &second, None, level);
+            (!second.is_empty()).then(run).transpose()
+        });
+        let run = || Run::new("micro-test", &first, None, level);
+        let first_run = (!first.is_empty()).then(run).transpose();
+        (first_run, second.join().unwrap_or_else(|_| Err("the second boot panicked".into())))
+    });
+    // Both, before the first's failure ends this.
+    let first = first_run.and_then(|r| r.map_or(Ok(()), |r| passed(&r, &first)));
+    let second = second_run.and_then(|r| r.map_or(Ok(()), |r| passed(&r, &second)));
+    first.and(second)?;
 
     if all {
         fail_on_purpose(level)?;
@@ -76,6 +84,27 @@ pub fn cli(args: &[String]) -> Result {
     } else {
         println!("micro-test: ok: {} passed", programs.join(", "));
     }
+    Ok(())
+}
+
+/// The programs a list in micro/ names.
+fn listed(list: &str) -> Result<Vec<String>> {
+    let list = root().join("micro").join(list);
+    let list = fs::read_to_string(&list).map_err(|e| format!("reading {list:?}: {e}"))?;
+    Ok(list.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+}
+
+/// Whether the boot is a pass; what it said, if not, else its report.
+fn passed(run: &Run, programs: &[String]) -> Result {
+    let sizes = Sizes::read(&run.elf)?;
+    if let Err(why) = check(&run.log, run.status, programs) {
+        eprint!("{}", run.log);
+        for line in symbolize(&run.log, &sizes.symbols) {
+            eprintln!("{line}");
+        }
+        return Err(format!("{why}; the boot's log: {}", run.path.display()));
+    }
+    report(&run.log, &sizes, programs);
     Ok(())
 }
 
@@ -151,7 +180,15 @@ impl Run {
             .args(["build", "--quiet", "--package", "gala_micro", "--profile", "micro"])
             .args(["--target", TARGET])
             .env("GALA_MICRO_PROGRAMS", programs.join(","))
-            .env_remove("GALA_MICRO_FAULT");
+            .env_remove("GALA_MICRO_FAULT")
+            .env_remove("GALA_MICRO_NTDLL");
+        // The boot with an ntdll is built beside the other: in a directory
+        // of its own, or each would wait for the other's build.
+        let mut target = target_dir();
+        if name == "micro-test-ntdll" {
+            target = dir.join("ntdll");
+            build.env("GALA_MICRO_NTDLL", NTDLL).env("CARGO_TARGET_DIR", &target);
+        }
         if let Some(fault) = fault {
             build.env("GALA_MICRO_FAULT", fault);
         }
@@ -162,7 +199,7 @@ impl Run {
             return Err("gala micro did not build for the board (above; a region that \"overflowed\" is the chip's real RAM or flash, micro/an505.ld)".into());
         }
         let elf = dir.join(format!("{name}.elf"));
-        let built = target_dir().join(TARGET).join("micro/gala-micro");
+        let built = target.join(TARGET).join("micro/gala-micro");
         fs::copy(&built, &elf).map_err(|e| format!("copying {built:?} to {elf:?}: {e}"))?;
 
         let path = dir.join(format!("{name}.log"));
@@ -270,8 +307,12 @@ fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
             return Err(format!("{name}.exe: exit {}", end.status));
         }
         let ok = if name == "hello" { "Hello from user mode!" } else { &format!("{name}: ok") };
-        // shootdown_test's goes on with a number.
-        if !rest[..at].lines().any(|l| l == ok || l.starts_with(&format!("{ok} "))) {
+        // shootdown_test's goes on with a number, threadchurn_test's with a
+        // comma and one.
+        let says_ok = |l: &str| {
+            l.strip_prefix(ok).is_some_and(|l| matches!(l.get(..1), None | Some(" " | ",")))
+        };
+        if !rest[..at].lines().any(says_ok) {
             return Err(format!("{name}.exe exited 0 but did not print `{ok}`"));
         }
         rest = &rest[at..];
@@ -422,6 +463,8 @@ micro: 2 programs ran, 0 failed\r
 
         fails(PASS, Some(1), "status 1");
         fails(PASS, None, "did not end");
+        assert_eq!(check(&PASS.replace("_test: ok", "_test: ok, 7"), Some(0), &programs), Ok(()));
+        fails(&PASS.replace("_test: ok", "_test: okay"), Some(0), "did not print");
         fails(&PASS.replace("vm_test: ok", "vm_test: FAILED"), Some(0), "did not print");
         fails(&PASS.replace("Hello from", ""), Some(0), "hello.exe exited 0 but");
         fails(&PASS.replace("vm_test.exe: exit 0x0", "vm_test.exe: exit 0x7"), Some(1), "exit 0x7");

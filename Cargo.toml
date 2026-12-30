@@ -100,3 +100,11 @@ smoltcp = { path = "vendor/smoltcp" }
 # through ProcessPrng bound by raw-dylib, so that freestanding DLLs (no
 # import libraries) can link the RustCrypto crates schannel.dll uses.
 getrandom = { path = "vendor/getrandom" }
+
+# The interpreter's and gala micro's tests execute millions of
+# instructions: optimised, with the overflow checks and debug assertions
+# of any test build.
+[profile.test.package.x64emu]
+opt-level = 2
+[profile.test.package.gala_micro]
+opt-level = 2

@@ -7,8 +7,7 @@
 mod common;
 use common::{BASE, R, RW, RX, Rng, pe, quietly, shorten, text};
 use gala_micro::kernel::status::*;
-use gala_micro::mem::{PAGE, Space, USER_TOP};
-use gala_micro::pe::Image;
+use gala_micro::mem::{PAGE, Space, USER_TOP, Use};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -150,7 +149,9 @@ fn check(ops: &[Op]) -> Result<(), String> {
 fn replay(ops: &[Op]) -> Result<(), String> {
     let mut pool = vec![[0xa5u8; PAGE]; FRAMES];
     let mut s = Space::new(&mut pool);
-    s.load(Image::parse(image())?)?;
+    let file = s.new_store(image(), image().len() as u32, Use::File).unwrap();
+    let base = s.load(file).map_err(|e| format!("{e:#x}"))?.base;
+    expect(base == BASE, "the image's base", base)?;
     let mut m = Model::default();
     let first = BASE >> 12;
     for n in 0..10u64 {
