@@ -575,6 +575,8 @@ const USER_DLLS_X86: &[Dll] = &[
     Dll { package: "rstrtmgr", file: "rstrtmgr.dll", exported_as: "testrstrtmgr32.dll" },
     // wintrust (ODT's setup.exe delay-loads it; wow64_wintrust_test).
     Dll { package: "wintrust", file: "wintrust.dll", exported_as: "testwintrust32.dll" },
+    // userenv (app containers' names and profiles; wow64_appcontainer_test).
+    Dll { package: "userenv", file: "userenv.dll", exported_as: "testuserenv32.dll" },
     // setupapi (ODT's setup.exe unpacks its cabinets with
     // SetupIterateCabinetW; wow64_setupcab_test).
     Dll { package: "setupapi", file: "setupapi.dll", exported_as: "testsetupapi32.dll" },
@@ -2417,6 +2419,29 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_cputime_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_cputime_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
     ("wow64_cputime_test", "user/bin/wow64_cputime_test.exe", "gala"),
+    ("appcontainer_test", "ntdll.dll", "Windows/System32"),
+    ("appcontainer_test", "kernel32.dll", "Windows/System32"),
+    ("appcontainer_test", "kernelbase.dll", "Windows/System32"),
+    ("appcontainer_test", "advapi32.dll", "Windows/System32"),
+    ("appcontainer_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("appcontainer_test", "msvcrt.dll", "Windows/System32"),
+    ("appcontainer_test", "ole32.dll", "Windows/System32"),
+    ("appcontainer_test", "userenv.dll", "Windows/System32"),
+    ("appcontainer_test", "user32.dll", "Windows/System32"),
+    ("appcontainer_test", "gdi32.dll", "Windows/System32"),
+    ("appcontainer_test", "user/bin/appcontainer_test.exe", "gala"),
+    ("wow64_appcontainer_test", "wow64.dll", "Windows/System32"),
+    ("wow64_appcontainer_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/kernelbase.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/ole32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/userenv.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/user32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "x86/gdi32.dll", "Windows/SysWOW64"),
+    ("wow64_appcontainer_test", "user/bin/wow64_appcontainer_test.exe", "gala"),
     ("mitigation_test", "ntdll.dll", "Windows/System32"),
     ("mitigation_test", "kernel32.dll", "Windows/System32"),
     ("mitigation_test", "advapi32.dll", "Windows/System32"),
@@ -15394,6 +15419,21 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=wow64_cputime_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["wow64_cputime_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // App containers: their names, tokens and access rules, and what a
+        // program started in one finds (user/appcontainer_test, mingw).
+        name: "appcontainer_test",
+        cmdline: "qemu_exit run=appcontainer_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["appcontainer_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_appcontainer_test",
+        cmdline: "qemu_exit run=wow64_appcontainer_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_appcontainer_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // What a program gives up for good, by itself or by how it was

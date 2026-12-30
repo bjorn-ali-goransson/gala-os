@@ -28,6 +28,8 @@ user/bin/badwindow_test.exe          build user/badwindow_test/build.sh
 user/bin/wow64_badwindow_test.exe    build user/badwindow_test/build.sh
 user/bin/cputime_test.exe            build user/cputime_test/build.sh
 user/bin/wow64_cputime_test.exe      build user/cputime_test/build.sh
+user/bin/appcontainer_test.exe       build user/appcontainer_test/build.sh
+user/bin/wow64_appcontainer_test.exe build user/appcontainer_test/build.sh
 user/bin/mitigation_test.exe         build user/mitigation_test/build.sh
 user/bin/wow64_mitigation_test.exe   build user/mitigation_test/build.sh
 user/bin/startattr_test.exe          build user/startattr_test/build.sh

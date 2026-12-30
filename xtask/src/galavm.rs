@@ -413,8 +413,20 @@ fn earlier_boots(name: &str, machine: &Machine) -> Result {
 
 pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
     let Some(filter) = filter else {
-        return Err("usage: cargo xtask galavm-test [--release] <scenario>[,<scenario>...]".into());
+        return Err(
+            "usage: cargo xtask galavm-test [--release] <scenario>[,<scenario>...] | --list".into()
+        );
     };
+    // Which it can run on standard output, one a line; why not the others.
+    if filter == "--list" {
+        for s in crate::scenarios() {
+            match not_yet(s.name) {
+                None => println!("{}", s.name),
+                Some(why) => eprintln!("xtask: {}: not on galavm yet: {why}", s.name),
+            }
+        }
+        return Ok(());
+    }
     let names: Vec<&str> = filter.split(',').collect();
     let mut selected: Vec<&Scenario> = Vec::new();
     for n in &names {
