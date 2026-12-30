@@ -17,7 +17,7 @@ pub struct SerialPort;
 impl SerialPort {
     pub fn init(&mut self) {}
 
-    pub fn write_byte(&mut self, _byte: u8) {}
+    pub fn write_bytes(&mut self, _bytes: &[u8]) {}
 }
 
 impl fmt::Write for SerialPort {

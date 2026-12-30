@@ -86,7 +86,12 @@ impl SerialPort {
         }
     }
 
-    pub fn write_byte(&mut self, byte: u8) {
+    /// Writes `bytes` as they are.
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_byte(b));
+    }
+
+    fn write_byte(&mut self, byte: u8) {
         let base = BASE.load(Ordering::Relaxed);
         if base == 0 {
             return;

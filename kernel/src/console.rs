@@ -361,21 +361,66 @@ impl Held {
     fn release(&mut self, port: &mut serial::SerialPort) {
         use core::sync::atomic::Ordering;
         if LINE_OPEN_SINCE.swap(0, Ordering::Relaxed) != 0 {
-            port.write_byte(b'\r');
-            port.write_byte(b'\n');
+            port.write_bytes(b"\r\n");
         }
-        for &b in self.bytes.get(..self.len).unwrap_or(&[]) {
-            port.write_byte(b);
-        }
+        port.write_bytes(self.bytes.get(..self.len).unwrap_or(&[]));
         self.len = 0;
     }
 }
 
-/// A kernel print under the line discipline.
+/// Text on its way to the port, gathered: a log line is formatted in a
+/// dozen pieces, and each would leave a virtual machine for its
+/// hypervisor on its own.
+#[cfg(metal)]
+struct Gathered {
+    bytes: [u8; GATHER],
+    len: usize,
+}
+
+#[cfg(metal)]
+const GATHER: usize = 256;
+
+#[cfg(metal)]
+impl Gathered {
+    fn new() -> Gathered {
+        Gathered { bytes: [0; GATHER], len: 0 }
+    }
+
+    /// Adds `s`, with a carriage return before each newline.
+    fn add(&mut self, port: &mut serial::SerialPort, s: &str) {
+        for &b in s.as_bytes() {
+            if self.len + 2 > GATHER {
+                self.write(port);
+            }
+            if b == b'\n' {
+                self.bytes[self.len] = b'\r';
+                self.len += 1;
+            }
+            self.bytes[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    /// Writes what is gathered.
+    fn write(&mut self, port: &mut serial::SerialPort) {
+        port.write_bytes(self.bytes.get(..self.len).unwrap_or(&[]));
+        self.len = 0;
+    }
+}
+
+/// A kernel print under the line discipline (`finish` ends it).
 #[cfg(metal)]
 struct KernelOut<'a> {
     port: &'a mut serial::SerialPort,
     held: &'a mut Held,
+    text: Gathered,
+}
+
+#[cfg(metal)]
+impl KernelOut<'_> {
+    fn finish(mut self) {
+        self.text.write(self.port);
+    }
 }
 
 #[cfg(metal)]
@@ -391,7 +436,8 @@ impl fmt::Write for KernelOut<'_> {
                     // Full: the program's line is broken after all.
                     self.held.len = start;
                     self.held.release(self.port);
-                    return self.port.write_str(s);
+                    self.text.add(self.port, s);
+                    return Ok(());
                 }
                 if extra == 1 {
                     self.held.bytes[end] = b'\r';
@@ -402,7 +448,8 @@ impl fmt::Write for KernelOut<'_> {
             self.held.len = end;
             return Ok(());
         }
-        self.port.write_str(s)
+        self.text.add(self.port, s);
+        Ok(())
     }
 }
 
@@ -460,7 +507,9 @@ pub fn print(args: fmt::Arguments) {
         if line_overdue() {
             held.release(&mut port);
         }
-        let _ = KernelOut { port: &mut port, held: &mut held }.write_fmt(args);
+        let mut out = KernelOut { port: &mut port, held: &mut held, text: Gathered::new() };
+        let _ = out.write_fmt(args);
+        out.finish();
     }
     crate::hwreport::capture_fmt(args);
     if let Some(screen) = SCREEN.lock().as_mut() {
@@ -474,9 +523,7 @@ pub fn write_bytes(pid: u64, bytes: &[u8]) {
     use core::sync::atomic::Ordering;
     {
         let mut port = serial::COM1.lock();
-        for &b in bytes {
-            port.write_byte(b);
-        }
+        port.write_bytes(bytes);
         if let Some(&last) = bytes.last() {
             if last == b'\n' {
                 LINE_OPEN_SINCE.store(0, Ordering::Relaxed);

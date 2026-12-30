@@ -11,6 +11,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::callcosts::{Part, Path};
 use crate::mm::paging::USER_END;
 use crate::personality::{NO_DISPATCHER_RESULT, NoDispatcher, Personality};
 
@@ -234,13 +235,24 @@ pub(super) fn from_svc(frame: &mut super::interrupts::TrapFrame) {
     let mut call = SyscallFrame { regs, number };
     super::cpu::enable_interrupts();
     dispatch(personality, &mut call);
-    let mut regs = crate::sched::take_pending_continue().unwrap_or(call.regs);
-    run_user_return_hook(&mut regs);
+    let mut regs =
+        if crate::callcosts::armed() { go_back::<true>(&call) } else { go_back::<false>(&call) };
     if !regs.is_valid() {
         regs = super::interrupts::refuse_return(&regs);
     }
     super::cpu::disable_interrupts();
     frame.set_user_regs(for_user(regs));
+}
+
+/// The registers a system call returns with: NtContinue's or the call's,
+/// as the user-return hook leaves them. Compiled with and without
+/// `callcosts`' mark, as the NT layer's dispatcher is.
+fn go_back<const COSTS: bool>(call: &SyscallFrame) -> UserRegs {
+    let mut path = Path::<COSTS>::start();
+    let mut regs = crate::sched::take_pending_continue().unwrap_or(call.regs);
+    run_user_return_hook(&mut regs);
+    path.mark(Part::Return);
+    regs
 }
 
 pub(super) fn dispatch(personality: Personality, call: &mut SyscallFrame) {

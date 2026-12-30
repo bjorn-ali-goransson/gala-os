@@ -42,6 +42,12 @@ pub fn mapped() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
+/// The buses the window covers, first and last (None: no window).
+pub fn buses() -> Option<(u8, u8)> {
+    let buses = BUSES.load(Ordering::Relaxed);
+    mapped().then_some((buses as u8, (buses >> 8) as u8))
+}
+
 /// The mapped dword's virtual address, or None (no window, or a bus
 /// outside it).
 fn register(at: Address, offset: u16) -> Option<u64> {

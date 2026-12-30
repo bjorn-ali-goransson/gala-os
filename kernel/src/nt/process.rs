@@ -1051,7 +1051,7 @@ pub struct Spawn<'a> {
 pub fn spawn(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError> {
     let started = platform::monotonic_ns();
     let spawned = spawn_inner(spec);
-    super::stats::PROCESSES.add_since(started);
+    super::stats::spawned(super::stats::since(started));
     spawned
 }
 
@@ -1960,10 +1960,7 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
         if frame.trace_imports(&process, addr, kind == AccessKind::Execute) {
             return;
         }
-        let started = platform::monotonic_ns();
-        let resolved = vm::resolve_fault(&process, addr, kind);
-        super::stats::FAULTS.add_since(started);
-        match resolved {
+        match vm::resolve_fault(&process, addr, kind) {
             vm::Fault::Resolved => return, // retry the instruction
             vm::Fault::Raise(status) => {
                 if !frame.deliver(&process, status, cr2) {

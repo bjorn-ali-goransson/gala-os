@@ -30,6 +30,7 @@ use super::thread;
 use super::vad;
 use super::vm;
 use super::wait::{self, Dispatcher, Timeout};
+use crate::callcosts::{Part, Path};
 use crate::console;
 use crate::mm::heap::KArc;
 use crate::mm::heap::TryVec;
@@ -711,6 +712,15 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_WRITE_FILE_GATHER, "NtWriteFileGather", 9, nt_write_file_gather),
 ];
 
+/// How many services there are.
+pub const SERVICES: usize = TABLE.len();
+
+/// The name of the service at `index` in the table (`nt::stats` counts by
+/// it); None past its end.
+pub fn service_at(index: usize) -> Option<&'static str> {
+    TABLE.get(index).map(|&(_, name, ..)| name)
+}
+
 /// The name of service `number` (for diagnostics).
 pub fn service_name(number: u32) -> &'static str {
     TABLE.iter().find(|(n, ..)| *n == number).map_or("an unknown service", |&(_, name, ..)| name)
@@ -817,13 +827,22 @@ macro_rules! arg {
 }
 
 fn dispatch(frame: &mut SyscallFrame) {
+    // Compiled twice, so that the path nobody measures has no marks in it.
+    if crate::callcosts::armed() { serve::<true>(frame) } else { serve::<false>(frame) }
+}
+
+fn serve<const COSTS: bool>(frame: &mut SyscallFrame) {
+    let mut path = Path::<COSTS>::start();
     let number = frame.number() as u32;
     let Some(me) = thread::current() else {
         panic!("syscall {number:#x} from a thread without a process");
     };
     let ObjectBody::Thread(t) = &me.body else { unreachable!("thread objects are threads") };
     let process = t.process.clone();
-    let service = TABLE.iter().find(|(n, ..)| *n == number);
+    path.mark(Part::Caller);
+    let index = TABLE.iter().position(|(n, ..)| *n == number);
+    let service = index.and_then(|i| TABLE.get(i));
+    path.mark(Part::Lookup);
     let started = platform::monotonic_ns();
     crate::flight::record(
         crate::flight::Kind::Syscall,
@@ -861,6 +880,7 @@ fn dispatch(frame: &mut SyscallFrame) {
     {
         crate::events::note_call(name);
     }
+    path.mark(Part::Before);
     let status = match service {
         Some((.., handler)) => handler(&mut call),
         None => {
@@ -873,6 +893,8 @@ fn dispatch(frame: &mut SyscallFrame) {
             NtStatus::INVALID_SYSTEM_SERVICE
         }
     };
+    let name = service.map_or("?", |&(_, name, ..)| name);
+    path.mark(if COSTS && super::stats::is_wait(name) { Part::Wait } else { Part::Service });
     thread::set_in_syscall(&me, None);
     // A special user APC runs on the way back to user mode, whatever the
     // call was (QueueUserAPC2). A wait that ended with STATUS_USER_APC has
@@ -888,10 +910,8 @@ fn dispatch(frame: &mut SyscallFrame) {
     // C:'s changes are written back lazily; a writer past the dirty limit
     // writes back here (throttling).
     super::persist::after_call();
-    let name = service.map_or("?", |&(_, name, ..)| name);
-    let counter =
-        if super::stats::is_wait(name) { &super::stats::WAITS } else { &super::stats::SYSCALLS };
-    counter.add_since(started);
+    path.mark(Part::After);
+    super::stats::called(index, super::stats::since(started));
     // Unsupported requests go to the missing-features ledger.
     if let Some(&(_, name, ..)) = service {
         match status {
@@ -923,6 +943,7 @@ fn dispatch(frame: &mut SyscallFrame) {
         trace(&call, number, service.map(|&(_, name, argc, _)| (name, argc)), status);
     }
     frame.set_result(u64::from(status.0));
+    path.mark(Part::Count);
 }
 
 /// Set by the `trace` kernel command-line flag: log every system call.

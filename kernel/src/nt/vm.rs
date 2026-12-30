@@ -5,6 +5,7 @@ use super::platform;
 use super::platform::PAGE_SIZE;
 use super::platform::{CacheMode, PageFlags};
 use super::process::Process;
+use super::stats::FaultKind;
 use super::status::NtStatus;
 use super::vad::{self, PageState};
 
@@ -121,20 +122,36 @@ const OOM_RETRIES: u32 = 100;
 /// raised an access violation that exception_test's handler continued
 /// from for ever.
 pub fn resolve_fault(process: &Process, addr: u64, kind: AccessKind) -> Fault {
+    let started = platform::monotonic_ns();
+    let mut came_to = FaultKind::Refused;
+    let fault = resolve(process, addr, kind, &mut came_to);
+    super::stats::faulted(came_to, super::stats::since(started));
+    fault
+}
+
+/// `resolve_fault`, saying in `came_to` what the fault was.
+fn resolve(process: &Process, addr: u64, kind: AccessKind, came_to: &mut FaultKind) -> Fault {
     // Short of memory, image pages go first (they are built again from
     // their files when touched): the file cache's pages, then images'.
     super::persist::relieve();
     let mut tries = 0;
+    let mut paged_in = false;
     while tries < OOM_RETRIES {
-        let fault = match resolve_once(process, addr, kind) {
+        let fault = match resolve_once(process, addr, kind, came_to) {
             // Read back with no lock held, then the fault again (a write to
             // a copy-on-write page, a guard page: as for any mapped page).
             Fault::PagedOut => match super::pagefile::page_in(process, addr) {
-                Fault::Resolved => continue,
+                Fault::Resolved => {
+                    paged_in = true;
+                    continue;
+                }
                 other => other,
             },
             other => other,
         };
+        if paged_in {
+            *came_to = FaultKind::PagedIn;
+        }
         match fault {
             Fault::OutOfMemory => {
                 // Whatever image pages can go (none if none can), then
@@ -151,7 +168,7 @@ pub fn resolve_fault(process: &Process, addr: u64, kind: AccessKind) -> Fault {
     Fault::Denied
 }
 
-fn resolve_once(process: &Process, addr: u64, kind: AccessKind) -> Fault {
+fn resolve_once(process: &Process, addr: u64, kind: AccessKind, came_to: &mut FaultKind) -> Fault {
     // The VAD and the page tables change together: the locks (in their
     // order: views, VAD, space) are held from reading the page's state to
     // mapping it, as in every service that changes either. A second
@@ -200,6 +217,7 @@ fn resolve_once(process: &Process, addr: u64, kind: AccessKind) -> Fault {
         return Fault::PagedOut;
     }
     if protect & vad::PAGE_GUARD != 0 {
+        *came_to = FaultKind::Guard;
         return guard_hit(process, &mut vad, addr, protect & !vad::PAGE_GUARD);
     }
     let section_frame = if mapped && !space_of.lock().is_mapped(addr) {
@@ -229,10 +247,17 @@ fn resolve_once(process: &Process, addr: u64, kind: AccessKind) -> Fault {
     // with the VAD lock still held; lockdep then saw that lock held across
     // a preemption).
     if kind == AccessKind::Write && is_write_copy(protect) {
+        *came_to = FaultKind::Copy;
         return copy_on_write(process, &mut vad, addr, protect, section_frame);
     }
     let mut space = space_of.lock();
-    let done = if space.is_mapped(addr) {
+    let there = space.is_mapped(addr);
+    *came_to = match section_frame {
+        _ if there => FaultKind::There,
+        Some(_) => FaultKind::Section,
+        None => FaultKind::Zero,
+    };
+    let done = if there {
         // Present and allowed by the VAD: a write to a page whose frame
         // a fork shares (copy-on-write: copied now, or made writable if
         // the other owners are gone), or a stale PTE (another processor's

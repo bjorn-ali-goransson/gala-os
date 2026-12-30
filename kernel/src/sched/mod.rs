@@ -1184,25 +1184,22 @@ pub fn wake(id: ThreadId) {
 
 /// Called from the boot CPU's timer interrupt (after EOI): wakes sleepers
 /// (by `raw`, the real tick count) and timed-out waiters (by `now`, the
-/// programs' clock: virtual under clock control), then does this CPU's
-/// preemption.
-pub(crate) fn on_tick(now: u64, raw: u64) {
-    {
-        let mut guard = SCHED.lock();
-        let Some(s) = guard.as_mut() else { return };
-        for i in 0..s.threads.slots() {
-            let Some(id) = s.threads.id_at(i) else { continue };
-            match s.thread(id).state {
-                State::Sleeping { until_tick } if until_tick <= raw => s.make_ready(id),
-                State::Waiting { until_tick: Some(t) } if t <= now => {
-                    s.thread(id).wake_reason = WakeReason::TimedOut;
-                    s.make_ready(id);
-                }
-                _ => {}
+/// programs' clock: virtual under clock control). This CPU's preemption
+/// (`on_tick_here`) comes after it.
+pub(crate) fn wake_due(now: u64, raw: u64) {
+    let mut guard = SCHED.lock();
+    let Some(s) = guard.as_mut() else { return };
+    for i in 0..s.threads.slots() {
+        let Some(id) = s.threads.id_at(i) else { continue };
+        match s.thread(id).state {
+            State::Sleeping { until_tick } if until_tick <= raw => s.make_ready(id),
+            State::Waiting { until_tick: Some(t) } if t <= now => {
+                s.thread(id).wake_reason = WakeReason::TimedOut;
+                s.make_ready(id);
             }
+            _ => {}
         }
     }
-    on_tick_here();
 }
 
 /// Called from every CPU's timer interrupt: preempts the current thread
@@ -1241,8 +1238,21 @@ pub(crate) fn on_tick_here() {
     }
 }
 
+/// The idle threads' passes and the cycles they took before halting or
+/// giving their CPU to a thread (`idle_costs`).
+static IDLE_COSTS: crate::counters::Counters<1> = crate::counters::Counters::new();
+
+/// How often a processor went idle and the nanoseconds of work that was
+/// (the reaping, the look for a thread to run): what a wake that finds an
+/// idle processor waits for, if it comes meanwhile.
+pub fn idle_costs() -> (u64, u64) {
+    let (passes, cycles) = IDLE_COSTS.get(0);
+    (passes, time::cycles_to_ns(cycles))
+}
+
 fn idle_loop(_: usize) {
     loop {
+        let from = cpu::cycles();
         // Not preempted while reaping: an idle thread switched away from
         // runs again only when its CPU has nothing else to do, and the
         // dead threads' stacks and address spaces it has taken would stay
@@ -1259,6 +1269,7 @@ fn idle_loop(_: usize) {
             cpu::disable_interrupts();
             with(|s| s.has_work(me()))
         };
+        IDLE_COSTS.add(0, cpu::cycles().wrapping_sub(from));
         if has_work {
             cpu::enable_interrupts();
             schedule();

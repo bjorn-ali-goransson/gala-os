@@ -518,7 +518,19 @@ fn user_ip(frame: &TrapFrame) -> Option<u64> {
     None
 }
 
+/// What the ticks of all processors cost, in cycles, up to the look at
+/// whether to preempt (`tick_costs`).
+static TICK_COSTS: crate::counters::Counters<1> = crate::counters::Counters::new();
+
+/// The timer interrupts of all processors and the nanoseconds they took,
+/// preemption (another thread's turn) left out.
+pub fn tick_costs() -> (u64, u64) {
+    let (ticks, cycles) = TICK_COSTS.get(0);
+    (ticks, cycles_to_ns(cycles))
+}
+
 fn on_tick(frame: &mut TrapFrame) {
+    let from = cpu::cycles();
     crate::flight::on_tick(TICK_HZ);
     crate::console::release_overdue();
     let user = user_ip(frame);
@@ -595,6 +607,7 @@ fn on_tick(frame: &mut TrapFrame) {
             start_tick_here();
         }
         timer::eoi();
+        TICK_COSTS.add(0, cpu::cycles().wrapping_sub(from));
         crate::sched::on_tick_here();
         return;
     }
@@ -605,7 +618,9 @@ fn on_tick(frame: &mut TrapFrame) {
     if let Some(callback) = callback {
         callback(now);
     }
-    crate::sched::on_tick(now, raw);
+    crate::sched::wake_due(now, raw);
+    TICK_COSTS.add(0, cpu::cycles().wrapping_sub(from));
+    crate::sched::on_tick_here();
 }
 
 /// The TSC rate a bounded wait counts with at least: a clock calibrated
@@ -753,6 +768,16 @@ pub fn raw_monotonic_ns() -> u64 {
     }
     let delta = cpu::cycles().wrapping_sub(zero);
     (u128::from(delta) * 1_000_000_000 / u128::from(hz)) as u64
+}
+
+/// A span of `cpu::cycles` in nanoseconds (0 before calibration): for
+/// counters that add cycles, a clock read's division being too dear where
+/// they count, and are turned into time when read.
+pub fn cycles_to_ns(cycles: u64) -> u64 {
+    match rate().0 {
+        0 => 0,
+        hz => (u128::from(cycles) * 1_000_000_000 / u128::from(hz)) as u64,
+    }
 }
 
 /// Bumped around every change of the TSC's rate and zero (a seqlock:

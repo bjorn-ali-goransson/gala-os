@@ -8,6 +8,7 @@ use super::gdt::{KERNEL_CS, USER_CS, USER_SS, USER32_CS};
 use super::percpu::{self, KERNEL_RSP_OFFSET, USER_RSP_OFFSET};
 pub use crate::arch::x64_frames::{Gpr, SyscallFrame, UserRegs};
 use crate::arch::x64_frames::{USER_RFLAGS, USER_SETTABLE_FLAGS, syscall_regs};
+use crate::callcosts::{Part, Path};
 use crate::mm::paging::USER_END;
 use crate::personality::{Dispatchers, NO_DISPATCHER_RESULT, NoDispatcher, Personality};
 
@@ -191,6 +192,14 @@ extern "C" fn dispatch(frame: &mut SyscallFrame) {
         );
         frame.rax = NO_DISPATCHER_RESULT;
     }
+    if crate::callcosts::armed() { go_back::<true>(frame) } else { go_back::<false>(frame) }
+}
+
+/// The way back to user mode after a system call: through SYSRET, by
+/// returning from here, or through IRETQ. Compiled with and without
+/// `callcosts`' mark, as the NT layer's dispatcher is.
+fn go_back<const COSTS: bool>(frame: &mut SyscallFrame) {
+    let mut path = Path::<COSTS>::start();
     // NtContinue: return with every register, through IRETQ. Only this
     // thread's request counts (another may have been preempted after
     // making one).
@@ -199,6 +208,7 @@ extern "C" fn dispatch(frame: &mut SyscallFrame) {
     let mut regs = pending.unwrap_or_else(|| syscall_regs(frame));
     // A system call always returns to 64-bit code.
     let changed = run_user_return_hook(&mut regs, false);
+    path.mark(Part::Return);
     // SYSRET to a non-canonical rip would fault in ring 0 with the user's
     // stack (Intel's SYSRET checks rcx after the switch): such a return
     // goes through IRETQ, whose own check of the registers is
