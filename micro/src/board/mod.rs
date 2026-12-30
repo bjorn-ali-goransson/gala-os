@@ -275,7 +275,7 @@ extern "C" fn main() -> ! {
     let data = at(&raw const __bss_end) - at(&raw const __data_start);
     let programs: usize = PROGRAMS.iter().map(|p| p.file.len()).sum();
     log!(
-        "gala micro: {} programs ({programs} bytes) in {flash} bytes of flash; {BOARD_PAGES} pages for the program, {} bytes of other data, {} of stack",
+        "gala micro: {} programs ({programs} bytes) in {flash} bytes of flash; {BOARD_PAGES} pages for the program, {} bytes of other data and of code in RAM, {} of stack",
         PROGRAMS.len(),
         data - BOARD_PAGES * PAGE,
         stack_use().1

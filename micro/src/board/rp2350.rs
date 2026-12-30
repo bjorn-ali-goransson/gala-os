@@ -1,4 +1,247 @@
-//! The RP2350 (Raspberry Pi Pico 2 W): not written yet. It supplies what
-//! `board` lists.
+//! The RP2350 as it is on a Raspberry Pi Pico 2 or Pico 2 W: 520 KB of
+//! SRAM, 4 MB of flash read in place, a 12 MHz crystal.
+//!
+//! The console is UART0 at 115200 8N1 on GP0 (transmit, the board's pin
+//! 1): it takes a USB-to-serial adapter of 3.3 V, with GP0 on its receive
+//! pin and the grounds joined. The board's own USB port carries no output.
+//!
+//! Addresses, fields and the order of the steps are the RP2350 datasheet's
+//! and the pico-sdk's (THIRD_PARTY.md).
 
-compile_error!("gala micro has no RP2350 port yet: build without the feature `rp2350`");
+use super::{Masked, read, wait_for_interrupt, write};
+
+/// What the boot ROM looks for in the first 4 KB of the flash (datasheet
+/// 5.9, "Metadata Block Details"): a block that says this is a secure Arm
+/// program for the RP2350. It names no entry point and no vector table, so
+/// the ROM takes the table at the start of the flash: it sets VTOR to it,
+/// the stack pointer from its first word, and starts at its second.
+#[used]
+#[unsafe(link_section = ".boot_block")]
+static IMAGE_DEF: [u32; 5] = [
+    0xffff_ded3, // PICOBIN_BLOCK_MARKER_START
+    // Item IMAGE_TYPE (0x42) of one word; flags: executable (1), secure
+    // (2 << 4), Arm (0 << 8), RP2350 (1 << 12).
+    0x1021_0142,
+    // Item LAST (0xff): one word of items came before it.
+    0x0000_01ff,
+    0,           // the next block of the loop, relative to this one: itself
+    0xab12_3579, // PICOBIN_BLOCK_MARKER_END
+];
+
+const CLOCKS: usize = 0x4001_0000;
+const RESETS: usize = 0x4002_0000;
+const IO_BANK0: usize = 0x4002_8000;
+const PADS_BANK0: usize = 0x4003_8000;
+const XOSC: usize = 0x4004_8000;
+const PLL_SYS: usize = 0x4005_0000;
+const UART0: usize = 0x4007_0000;
+const TIMER0: usize = 0x400b_0000;
+const TICKS: usize = 0x4010_8000;
+
+/// Writes at these offsets from an APB register set or clear its bits.
+const SET: usize = 0x2000;
+const CLEAR: usize = 0x3000;
+
+const CLK_REF_CTRL: usize = CLOCKS + 0x30;
+const CLK_REF_DIV: usize = CLOCKS + 0x34;
+const CLK_REF_SELECTED: usize = CLOCKS + 0x38;
+const CLK_SYS_CTRL: usize = CLOCKS + 0x3c;
+const CLK_SYS_DIV: usize = CLOCKS + 0x40;
+const CLK_SYS_SELECTED: usize = CLOCKS + 0x44;
+const CLK_PERI_CTRL: usize = CLOCKS + 0x48;
+const CLK_PERI_DIV: usize = CLOCKS + 0x4c;
+const CLK_SYS_RESUS_CTRL: usize = CLOCKS + 0x84;
+
+const RESET_IO_BANK0: u32 = 1 << 6;
+const RESET_PADS_BANK0: u32 = 1 << 9;
+const RESET_PLL_SYS: u32 = 1 << 14;
+const RESET_TIMER0: u32 = 1 << 23;
+const RESET_UART0: u32 = 1 << 26;
+
+const UART_DR: usize = UART0;
+const UART_FR: usize = UART0 + 0x18;
+const FR_BUSY: u32 = 1 << 3;
+const FR_TXFF: u32 = 1 << 5;
+
+const TIMER_ALARM0: usize = TIMER0 + 0x10;
+const TIMER_ARMED: usize = TIMER0 + 0x20;
+const TIMER_RAWH: usize = TIMER0 + 0x24;
+const TIMER_RAWL: usize = TIMER0 + 0x28;
+const TIMER_INTR: usize = TIMER0 + 0x3c;
+const TIMER_INTE: usize = TIMER0 + 0x40;
+/// Interrupt 0 of the chip is TIMER0's alarm 0.
+const NVIC_ISER0: usize = 0xe000_e100;
+const NVIC_ICPR0: usize = 0xe000_e280;
+
+/// How often a wait looks before it gives up: over 20 ms on the fastest
+/// clock (at least three cycles a turn), where the slowest wait, the
+/// crystal's start, is programmed to 6 ms.
+const PATIENCE: u32 = 1_000_000;
+
+/// Waits for bits of a register to be so: whether they came to be.
+#[must_use]
+fn wait(register: usize, mask: u32, value: u32) -> bool {
+    (0..PATIENCE).any(|_| read(register) & mask == value)
+}
+
+/// Out of reset, starting from reset.
+#[must_use]
+fn restart(blocks: u32) -> bool {
+    write(RESETS + SET, blocks);
+    write(RESETS + CLEAR, blocks);
+    wait(RESETS + 0x08, blocks, blocks)
+}
+
+pub fn init() {
+    let clock = clocks();
+    // Every microsecond a tick for TIMER0, from the 12 MHz of clk_ref.
+    write(TICKS + 0x1c, 12);
+    write(TICKS + 0x18, 1);
+    let out = restart(RESET_IO_BANK0 | RESET_PADS_BANK0 | RESET_TIMER0 | RESET_UART0);
+    uart(if clock.is_ok() { 150_000_000 } else { 12_000_000 });
+    // Alarm 0 may interrupt; `idle` alone sets it, with interrupts masked.
+    write(TIMER_INTE, 1);
+    write(NVIC_ISER0, 1);
+    if let Err(why) = clock {
+        say("micro: board: ");
+        say(why);
+        say("; going on at the crystal's 12 MHz\r\n");
+    }
+    if !out {
+        say("micro: board: a peripheral stayed in reset\r\n");
+    }
+}
+
+/// clk_ref at 12 MHz from the crystal; clk_sys and clk_peri at 150 MHz from
+/// PLL_SYS, or at clk_ref's if that fails.
+fn clocks() -> Result<(), &'static str> {
+    write(CLK_SYS_RESUS_CTRL, 0);
+    // The crystal: 1 to 15 MHz, and 6 ms (in 256 cycles) to become stable.
+    write(XOSC, 0xaa0);
+    write(XOSC + 0x0c, 12_000 * 6 / 256 + 1);
+    write(XOSC + SET, 0xfab << 12);
+    let crystal = wait(XOSC + 0x04, 1 << 31, 1 << 31);
+
+    // Off the PLLs before they are touched: clk_sys on clk_ref, clk_ref on
+    // the ring oscillator.
+    write(CLK_SYS_CTRL + CLEAR, 1);
+    let mut moved = wait(CLK_SYS_SELECTED, 0b11, 0b01);
+    write(CLK_REF_CTRL + CLEAR, 0b11);
+    moved &= wait(CLK_REF_SELECTED, 0b1111, 0b0001);
+    // clk_peri from clk_sys, whatever that is; its divider may change
+    // only while it is stopped, which takes it a few of its cycles.
+    write(CLK_PERI_CTRL, 0);
+    for _ in 0..100 {
+        read(CLK_PERI_CTRL);
+    }
+    write(CLK_PERI_DIV, 1 << 16);
+    write(CLK_PERI_CTRL, 1 << 11);
+    if !crystal {
+        return Err("the crystal does not oscillate (the time and the baud rate are rough)");
+    }
+    write(CLK_REF_DIV, 1 << 16);
+    write(CLK_REF_CTRL, 2);
+    moved &= wait(CLK_REF_SELECTED, 0b1111, 0b0100);
+    write(CLK_SYS_DIV, 1 << 16);
+    write(CLK_SYS_CTRL, 0); // auxiliary source: PLL_SYS, not selected yet
+    if !moved {
+        return Err("a clock did not change its source");
+    }
+
+    // 12 MHz * 125 = 1500 MHz, / 5 / 2 = 150 MHz.
+    if !restart(RESET_PLL_SYS) {
+        return Err("PLL_SYS stayed in reset");
+    }
+    write(PLL_SYS, 1);
+    write(PLL_SYS + 0x08, 125);
+    write(PLL_SYS + 0x04 + CLEAR, 1 << 5 | 1); // VCO and PLL on
+    if !wait(PLL_SYS, 1 << 31, 1 << 31) {
+        return Err("PLL_SYS does not lock");
+    }
+    write(PLL_SYS + 0x0c, 5 << 16 | 2 << 12);
+    write(PLL_SYS + 0x04 + CLEAR, 1 << 3); // the dividers after it on
+    write(CLK_SYS_CTRL + SET, 1);
+    if !wait(CLK_SYS_SELECTED, 0b11, 0b10) {
+        write(CLK_SYS_CTRL + CLEAR, 1);
+        return Err("clk_sys did not change to PLL_SYS");
+    }
+    Ok(())
+}
+
+/// UART0 at 115200 8N1 on GP0 and GP1 (nothing is received yet).
+fn uart(clk_peri: u32) {
+    // The divider in 64ths: 16 samples a bit, rounded.
+    let divider = (clk_peri * 4 + 115_200 / 2) / 115_200;
+    write(UART0 + 0x24, divider >> 6);
+    write(UART0 + 0x28, divider & 63);
+    write(UART0 + 0x2c, 0b11 << 5 | 1 << 4); // 8 bits, FIFOs; takes the divider
+    write(UART0 + 0x30, 1 << 9 | 1 << 8 | 1); // receive, transmit, on
+    for pin in [0, 1] {
+        let pad = PADS_BANK0 + 4 + 4 * pin;
+        write(pad + SET, 1 << 6); // input enabled
+        write(pad + CLEAR, 1 << 7); // output not disabled
+        write(IO_BANK0 + 8 * pin + 4, 2); // function 2: UART0
+        write(pad + CLEAR, 1 << 8); // no longer isolated
+    }
+}
+
+fn say(text: &str) {
+    text.bytes().for_each(write_byte);
+}
+
+/// A byte is 87 us on the line: a full FIFO has room soon, or the UART is
+/// not running and the byte is lost.
+pub fn write_byte(byte: u8) {
+    let _ = wait(UART_FR, FR_TXFF, 0);
+    write(UART_DR, byte.into());
+}
+
+fn microseconds() -> u64 {
+    // The two halves are two reads: again if the upper one moved between.
+    let mut high = read(TIMER_RAWH);
+    loop {
+        let low = read(TIMER_RAWL);
+        let again = read(TIMER_RAWH);
+        if again == high {
+            return u64::from(high) << 32 | u64::from(low);
+        }
+        high = again;
+    }
+}
+
+pub fn now() -> u64 {
+    microseconds() * 10
+}
+
+/// Sleeps until then. The alarm compares the time's lower 32 bits for
+/// equality: one set for a moment already past would come 71 minutes late,
+/// hence the look at the clock after it is set. For a time further away
+/// than that it comes early, which `Platform::idle` allows.
+pub fn idle(until: Option<u64>) {
+    // A masked interrupt ends the sleep all the same, and is taken back
+    // here: nothing handles it.
+    let _masked = Masked::new();
+    let Some(until) = until else { return wait_for_interrupt() };
+    let until = until.div_ceil(10);
+    write(TIMER_ALARM0, until as u32);
+    if microseconds() < until {
+        wait_for_interrupt();
+    }
+    write(TIMER_ARMED, 1);
+    write(TIMER_INTR, 1);
+    write(NVIC_ICPR0, 1);
+}
+
+/// The last line, once it has left the UART; then nothing more until the
+/// board is reset. `cargo xtask micro-test --rp2350` looks for it.
+pub fn exit(ok: bool) -> ! {
+    say(if ok {
+        "micro: board: stopped, all well\r\n"
+    } else {
+        "micro: board: stopped, FAILED\r\n"
+    });
+    let _ = wait(UART_FR, FR_BUSY, 0);
+    loop {
+        wait_for_interrupt();
+    }
+}
