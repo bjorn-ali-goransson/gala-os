@@ -1,12 +1,19 @@
 //! The RP2350 as it is on a Raspberry Pi Pico 2 or Pico 2 W: 520 KB of
 //! SRAM, 4 MB of flash read in place, a 12 MHz crystal.
 //!
-//! The console is UART0 at 115200 8N1 on GP0 (transmit, the board's pin
-//! 1): it takes a USB-to-serial adapter of 3.3 V, with GP0 on its receive
-//! pin and the grounds joined. The board's own USB port carries no output.
+//! The console is a serial port on the board's USB cable (`usb`) while a
+//! terminal has it open, and otherwise UART0 at 115200 8N1: GP0 transmits
+//! (the board's pin 1) and GP1 receives (pin 2), for a serial adapter of
+//! 3.3 V. A terminal that opens the USB port late gets the last 2 KB.
+//!
+//! GP12 to GP19 are not touched: they are the screen's (a DVI connector).
 //!
 //! Addresses, fields and the order of the steps are the RP2350 datasheet's
 //! and the pico-sdk's (THIRD_PARTY.md).
+
+mod usb;
+
+pub use usb::INTERRUPT;
 
 use super::{Masked, read, wait_for_interrupt, write};
 
@@ -34,6 +41,7 @@ const IO_BANK0: usize = 0x4002_8000;
 const PADS_BANK0: usize = 0x4003_8000;
 const XOSC: usize = 0x4004_8000;
 const PLL_SYS: usize = 0x4005_0000;
+const PLL_USB: usize = 0x4005_8000;
 const UART0: usize = 0x4007_0000;
 const TIMER0: usize = 0x400b_0000;
 const TICKS: usize = 0x4010_8000;
@@ -55,12 +63,15 @@ const CLK_SYS_RESUS_CTRL: usize = CLOCKS + 0x84;
 const RESET_IO_BANK0: u32 = 1 << 6;
 const RESET_PADS_BANK0: u32 = 1 << 9;
 const RESET_PLL_SYS: u32 = 1 << 14;
+const RESET_PLL_USB: u32 = 1 << 15;
 const RESET_TIMER0: u32 = 1 << 23;
 const RESET_UART0: u32 = 1 << 26;
+const RESET_USBCTRL: u32 = 1 << 28;
 
 const UART_DR: usize = UART0;
 const UART_FR: usize = UART0 + 0x18;
 const FR_BUSY: u32 = 1 << 3;
+const FR_RXFE: u32 = 1 << 4;
 const FR_TXFF: u32 = 1 << 5;
 
 const TIMER_ALARM0: usize = TIMER0 + 0x10;
@@ -110,6 +121,14 @@ pub fn init() {
     if !out {
         say("micro: board: a peripheral stayed in reset\r\n");
     }
+    let port = clock.and_then(|()| usb::clock()).and_then(|()| {
+        restart(RESET_USBCTRL).then(usb::start).ok_or("the USB controller stayed in reset")
+    });
+    if let Err(why) = port {
+        say("micro: board: no console on USB: ");
+        say(why);
+        say("\r\n");
+    }
 }
 
 /// clk_ref at 12 MHz from the crystal; clk_sys and clk_peri at 150 MHz from
@@ -148,18 +167,7 @@ fn clocks() -> Result<(), &'static str> {
         return Err("a clock did not change its source");
     }
 
-    // 12 MHz * 125 = 1500 MHz, / 5 / 2 = 150 MHz.
-    if !restart(RESET_PLL_SYS) {
-        return Err("PLL_SYS stayed in reset");
-    }
-    write(PLL_SYS, 1);
-    write(PLL_SYS + 0x08, 125);
-    write(PLL_SYS + 0x04 + CLEAR, 1 << 5 | 1); // VCO and PLL on
-    if !wait(PLL_SYS, 1 << 31, 1 << 31) {
-        return Err("PLL_SYS does not lock");
-    }
-    write(PLL_SYS + 0x0c, 5 << 16 | 2 << 12);
-    write(PLL_SYS + 0x04 + CLEAR, 1 << 3); // the dividers after it on
+    pll(PLL_SYS, RESET_PLL_SYS, 125, 5, 2)?;
     write(CLK_SYS_CTRL + SET, 1);
     if !wait(CLK_SYS_SELECTED, 0b11, 0b10) {
         write(CLK_SYS_CTRL + CLEAR, 1);
@@ -168,7 +176,23 @@ fn clocks() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// UART0 at 115200 8N1 on GP0 and GP1 (nothing is received yet).
+/// A PLL at 12 MHz * `times` / `by` / `then`.
+fn pll(pll: usize, reset: u32, times: u32, by: u32, then: u32) -> Result<(), &'static str> {
+    if !restart(reset) {
+        return Err("a PLL stayed in reset");
+    }
+    write(pll, 1);
+    write(pll + 0x08, times);
+    write(pll + 0x04 + CLEAR, 1 << 5 | 1); // VCO and PLL on
+    if !wait(pll, 1 << 31, 1 << 31) {
+        return Err("a PLL does not lock");
+    }
+    write(pll + 0x0c, by << 16 | then << 12);
+    write(pll + 0x04 + CLEAR, 1 << 3); // the dividers after it on
+    Ok(())
+}
+
+/// UART0 at 115200 8N1 on GP0 and GP1.
 fn uart(clk_peri: u32) {
     // The divider in 64ths: 16 samples a bit, rounded.
     let divider = (clk_peri * 4 + 115_200 / 2) / 115_200;
@@ -189,11 +213,40 @@ fn say(text: &str) {
     text.bytes().for_each(write_byte);
 }
 
-/// A byte is 87 us on the line: a full FIFO has room soon, or the UART is
-/// not running and the byte is lost.
 pub fn write_byte(byte: u8) {
+    if usb::write_byte(byte) {
+        return;
+    }
+    // A byte is 87 us on the line: a full FIFO has room soon, or the UART
+    // is not running and the byte is lost.
     let _ = wait(UART_FR, FR_TXFF, 0);
     write(UART_DR, byte.into());
+}
+
+/// What was typed at the console, if anything was.
+pub fn read_byte() -> Option<u8> {
+    usb::read_byte().unwrap_or_else(|| (read(UART_FR) & FR_RXFE == 0).then(|| read(UART_DR) as u8))
+}
+
+/// GALA_MICRO_FAULT=echo: gives a typed line back before the programs run.
+/// The programs do not read the console yet; this shows that it can be.
+pub fn echo() {
+    say("micro: board: type a line\r\n");
+    let mut line = [0; 80];
+    let mut len = 0;
+    while len < line.len() {
+        match read_byte() {
+            Some(b'\r' | b'\n') => break,
+            Some(byte) => {
+                line[len] = byte;
+                len += 1;
+            }
+            None => idle(Some(now() + 10_000)),
+        }
+    }
+    say("micro: board: it was \"");
+    line[..len].iter().for_each(|&byte| write_byte(byte));
+    say("\"\r\n");
 }
 
 fn microseconds() -> u64 {
@@ -232,16 +285,19 @@ pub fn idle(until: Option<u64>) {
     write(NVIC_ICPR0, 1);
 }
 
-/// The last line, once it has left the UART; then nothing more until the
-/// board is reset. `cargo xtask micro-test --rp2350` looks for it.
+/// The last line, once it has left the board; then only the USB port
+/// lives, until the board is reset. `cargo xtask micro-test --rp2350` looks for it.
 pub fn exit(ok: bool) -> ! {
     say(if ok {
         "micro: board: stopped, all well\r\n"
     } else {
         "micro: board: stopped, FAILED\r\n"
     });
+    usb::flush();
     let _ = wait(UART_FR, FR_BUSY, 0);
+    // A fault's handler ends here too, which the USB port's interrupt does
+    // not reach: so it is asked, for a terminal that comes now.
     loop {
-        wait_for_interrupt();
+        usb::poll();
     }
 }

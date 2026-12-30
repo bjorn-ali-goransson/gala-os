@@ -238,18 +238,23 @@ licensed GPL-2.0 only (the DRM core's) was read.
 
 ## Written from third-party specifications (no code copied)
 
-- gala micro's RP2350 board (`micro/src/board/rp2350.rs`,
-  `micro/rp2350.ld`) and its image check and UF2 writer
+- gala micro's RP2350 board (`micro/src/board/rp2350.rs` and
+  `rp2350/`, `micro/rp2350.ld`) and its image check and UF2 writer
   (`xtask/src/micro_rp2350.rs`): Raspberry Pi's pico-sdk (BSD-3-Clause;
   register addresses, fields and reset numbers from its
   `hardware_regs` headers, which are generated from the RP2350's own
   descriptions, the order of the steps from `runtime_init_clocks`,
   `xosc_init`, `pll_init`, `tick_start`, `uart_init` and
-  `gpio_set_function`, the formats from `boot/picobin.h` and
+  `gpio_set_function`, and for the USB controller from pico-examples'
+  `dev_lowlevel`, BSD-3-Clause too; the formats from `boot/picobin.h` and
   `boot/uf2.h`) and the published source of the RP2350's boot ROM
   (github.com/raspberrypi/pico-bootrom-rp2350, BSD-3-Clause; what it
   checks of a boot block and a UF2 block, the state it leaves). The
-  sequence and the values are theirs; no code copied.
+  sequence and the values are theirs; no code copied. The USB console
+  (`micro/src/cdc.rs`) is written from USB 2.0 (chapter 9) and the USB
+  Class Definitions for Communications Devices 1.2 with its PSTN
+  subclass; its USB vendor and product number, 1209:0001, is the one
+  pid.codes sets aside for tests, not for boards that are sold.
 
 - gala's RDP server (`user/rdpsrv`, ARCHITECTURE "The RDP server") and
   the kernel's NTLMv2 check (`kernel/src/nt/accounts.rs`,

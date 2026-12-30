@@ -6,7 +6,8 @@
 //! board's BOOTSEL button while plugging it in, and copy the file to the
 //! drive that appears) and runs that file in rp2350sim, an emulator of the
 //! chip. The run passes if every program in it says it is well and ends
-//! with 0, and the board stops by itself.
+//! with 0, the board stops by itself, and all of the console came over the
+//! USB cable, which also gives a typed line back.
 //!
 //! The emulator is a Go program: `go install` builds the pinned commit
 //! into target/prebuilt (the checksum database of Go's modules vouches for
@@ -62,29 +63,23 @@ pub fn cli(args: &[String]) -> Result {
     let dir = target_dir().join("micro");
     fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
 
-    let elf = build(&programs)?;
-    let parts = segments(&elf)?;
-    check_hot_code(&parts)?;
-    let image = flash_image(&parts)?;
-    check_image(&image)?;
     let file = dir.join("gala-micro-rp2350.uf2");
-    fs::write(&file, uf2(&image)).map_err(|e| format!("writing {file:?}: {e}"))?;
-    // Beside it for a debugger, and for the addresses in a fault's report.
-    let elf_file = file.with_extension("elf");
-    fs::write(&elf_file, &elf).map_err(|e| format!("writing {elf_file:?}: {e}"))?;
+    let size = make(&programs, None, &file)?;
     println!(
-        "micro-test: {}: {} programs, {} of {FLASH_SIZE} bytes of flash",
+        "micro-test: {}: {} programs, {size} of {FLASH_SIZE} bytes of flash",
         file.display(),
-        programs.len(),
-        image.len()
+        programs.len()
     );
     if !boot {
         return Ok(());
     }
 
-    let run = run(&emulator()?, &file, &dir)?;
+    let emulator = emulator()?;
+    type_a_line(&emulator, &dir)?;
+    let run = run(&emulator, &file, &[])?;
     if let Err(why) = verdict(&run, &programs) {
-        for line in micro::symbolize(&run.log, &micro::Sizes::read(&elf_file)?.symbols) {
+        let symbols = micro::Sizes::read(&file.with_extension("elf"))?.symbols;
+        for line in micro::symbolize(&run.log, &symbols) {
             eprintln!("{line}");
         }
         return Err(format!("{why}; the boot's log: {}{}", run.path.display(), run.report));
@@ -94,16 +89,46 @@ pub fn cli(args: &[String]) -> Result {
     Ok(())
 }
 
-fn build(programs: &[String]) -> Result<Vec<u8>> {
-    let status = cargo()
+/// The console takes input: a line typed at it comes back.
+fn type_a_line(emulator: &Path, dir: &Path) -> Result {
+    let programs = ["hello".to_string()];
+    let file = dir.join("gala-micro-rp2350-echo.uf2");
+    make(&programs, Some("echo"), &file)?;
+    let run = run(emulator, &file, &["-input", "typed on the USB cable\r", "-input-at", "300ms"])?;
+    verdict(&run, &programs)
+        .and_then(|()| match run.log.contains("it was \"typed on the USB cable\"") {
+            true => Ok(()),
+            false => Err("a line typed at the USB console did not come back".into()),
+        })
+        .map_err(|why| format!("{why}; the boot's log: {}{}", run.path.display(), run.report))
+}
+
+/// Builds the image and writes it as a UF2 file: its size.
+fn make(programs: &[String], fault: Option<&str>, file: &Path) -> Result<usize> {
+    let elf = build(programs, fault)?;
+    let parts = segments(&elf)?;
+    check_hot_code(&parts)?;
+    let image = flash_image(&parts)?;
+    check_image(&image)?;
+    fs::write(file, uf2(&image)).map_err(|e| format!("writing {file:?}: {e}"))?;
+    // Beside it for a debugger, and for the addresses in a fault's report.
+    let elf_file = file.with_extension("elf");
+    fs::write(&elf_file, &elf).map_err(|e| format!("writing {elf_file:?}: {e}"))?;
+    Ok(image.len())
+}
+
+fn build(programs: &[String], fault: Option<&str>) -> Result<Vec<u8>> {
+    let mut cargo = cargo();
+    cargo
         .args(["build", "--quiet", "--package=gala_micro", "--bin=gala-micro", "--profile=micro"])
         .args(["--features=rp2350", "--target", TARGET, "--target-dir"])
         .arg(target_dir())
         .env("GALA_MICRO_PROGRAMS", programs.join(","))
-        .env_remove("GALA_MICRO_FAULT")
-        .status()
-        .map_err(|e| format!("cargo: {e}"))?;
-    if !status.success() {
+        .env_remove("GALA_MICRO_FAULT");
+    if let Some(fault) = fault {
+        cargo.env("GALA_MICRO_FAULT", fault);
+    }
+    if !cargo.status().map_err(|e| format!("cargo: {e}"))?.success() {
         return Err("gala micro did not build for the RP2350 (above)".into());
     }
     let elf = target_dir().join(TARGET).join("micro/gala-micro");
@@ -300,15 +325,17 @@ struct Run {
     /// The console, without the status bar.
     log: String,
     ended: bool,
+    /// The bytes of the console, and those that came over the USB cable.
+    bytes: [usize; 2],
     /// The emulator's own words, if it did not end as asked.
     report: String,
 }
 
-/// Runs the UF2 file to the board's last line and shows the console, which
-/// stays in `dir` with the emulator's own report.
-fn run(emulator: &Path, file: &Path, dir: &Path) -> Result<Run> {
-    let path = dir.join("rp2350.log");
-    let report = dir.join("rp2350-emulator.log");
+/// Runs the UF2 file to the board's last line. The console stays beside it
+/// (.log), and the emulator's own report with every USB packet (.emulator).
+fn run(emulator: &Path, file: &Path, more: &[&str]) -> Result<Run> {
+    let path = file.with_extension("log");
+    let report = file.with_extension("emulator");
     let create = |path: &Path| fs::File::create(path).map_err(|e| format!("writing {path:?}: {e}"));
     let mut child = Command::new(emulator)
         .arg("-fw")
@@ -317,6 +344,8 @@ fn run(emulator: &Path, file: &Path, dir: &Path) -> Result<Run> {
         .args(["-xip-latency", &FLASH_MISS.to_string()])
         // Of the board's time and of the host's: far more than it takes.
         .args(["-seconds", "600", "-wall-timeout", "3600s"])
+        .args(more)
+        .env("RP2350SIM_USB_LOG", "1")
         .stdout(Stdio::piped())
         .stderr(create(&report)?)
         .spawn()
@@ -335,19 +364,41 @@ fn run(emulator: &Path, file: &Path, dir: &Path) -> Result<Run> {
     }
     let status = child.wait().map_err(|e| format!("the emulator: {e}"))?;
     let ended = status.success();
+    let words = fs::read_to_string(&report).map_err(|e| format!("reading {report:?}: {e}"))?;
+    let bytes = [text.len(), usb_bytes(&words)];
     let report = if ended {
         String::new()
     } else {
-        let words = fs::read_to_string(&report).unwrap_or_default();
-        format!("\nthe emulator ended with {status}:\n{words}")
+        let words: Vec<_> = words.lines().filter(|l| !l.contains(PACKET_TAKEN)).collect();
+        format!("\nthe emulator ended with {status}:\n{}", words.join("\n"))
     };
-    Ok(Run { path, log: micro::plain(&String::from_utf8_lossy(&text)), ended, report })
+    Ok(Run { path, log: micro::plain(&String::from_utf8_lossy(&text)), ended, bytes, report })
+}
+
+/// The emulated host's word on a packet it took from the board.
+const PACKET_TAKEN: &str = r#""msg":"usb in packet""#;
+
+/// The bytes of the packets from the console's endpoint, 2.
+fn usb_bytes(report: &str) -> usize {
+    report
+        .lines()
+        .filter(|l| l.contains(PACKET_TAKEN))
+        .filter_map(|l| {
+            l.split_once(r#""ep":2,"bytes":"#)?.1.trim_end_matches('}').parse::<usize>().ok()
+        })
+        .sum()
 }
 
 fn verdict(run: &Run, programs: &[String]) -> Result {
     micro::check(&run.log, Some(if run.ended { 0 } else { 1 }), programs)?;
     if !run.log.lines().any(|l| l == WELL) {
         return Err(format!("the board's last line is not `{WELL}`"));
+    }
+    // UART0 has the console until the host has opened the port, which the
+    // emulator's does within a millisecond.
+    let [all, usb] = run.bytes;
+    if usb != all {
+        return Err(format!("only {usb} of the console's {all} bytes came over the USB cable"));
     }
     Ok(())
 }
@@ -462,6 +513,13 @@ mod tests {
         assert!(image(b"MZ").is_err());
     }
 
+    /// The console of `a_run_passes_only_whole` in two packets.
+    const PACKETS: &str = r#"
+{"level":"DEBUG","msg":"usb in packet","ep":0,"bytes":18}
+{"level":"DEBUG","msg":"usb in packet","ep":2,"bytes":200}
+{"level":"DEBUG","msg":"usb in packet","ep":2,"bytes":11}
+"#;
+
     #[test]
     fn a_run_passes_only_whole() {
         let log = "Hello from user mode!\r\n\
@@ -470,8 +528,9 @@ mod tests {
              micro: board: stopped, all well\r\n";
         let programs = ["hello".to_string()];
         let of = |log: &str, ended| {
-            let run = Run { path: PathBuf::new(), log: log.into(), ended, report: String::new() };
-            verdict(&run, &programs)
+            let (path, report) = Default::default();
+            let bytes = [log.len(), usb_bytes(PACKETS)];
+            verdict(&Run { path, log: log.into(), ended, bytes, report }, &programs)
         };
         assert_eq!(of(log, true), Ok(()));
         assert!(of(log, false).is_err());

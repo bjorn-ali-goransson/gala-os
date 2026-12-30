@@ -8,11 +8,13 @@
 //! - `pe`: the program's file.
 //! - `kernel`: threads, objects, waits and the system calls.
 //! - `bar`: the terminal's last row, which always shows the free RAM.
+//! - `cdc`: the console as a serial port on a USB cable.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod bar;
+pub mod cdc;
 pub mod kernel;
 pub mod mem;
 pub mod pe;

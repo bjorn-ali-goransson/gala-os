@@ -119,8 +119,8 @@ unsafe impl Sync for Vectors {}
 
 const FAULT: Vector = Vector { code: fault_entry };
 
-/// The vector table (Armv8-M ARM, B3.30). No board enables an interrupt of
-/// its own; one that comes all the same is reported as a fault.
+/// The vector table (Armv8-M ARM, B3.30). The one interrupt a board has
+/// is the RP2350's USB port's; any other is reported as a fault.
 #[unsafe(link_section = ".vectors")]
 #[used]
 static VECTORS: Vectors = Vectors {
@@ -142,7 +142,15 @@ static VECTORS: Vectors = Vectors {
         FAULT, // PendSV
         Vector { code: systick::handler },
     ],
-    interrupts: [FAULT; 64],
+    interrupts: {
+        #[allow(unused_mut)]
+        let mut interrupts = [FAULT; 64];
+        #[cfg(feature = "rp2350")]
+        {
+            interrupts[chip::INTERRUPT.0] = Vector { code: chip::INTERRUPT.1 };
+        }
+        interrupts
+    },
 };
 
 /// The first code to run: memory as Rust expects it, the stack painted,
@@ -305,6 +313,8 @@ extern "C" fn main() -> ! {
 fn trip() {
     // Opaque, so that the rest of such a build is the ordinary one.
     match core::hint::black_box(option_env!("GALA_MICRO_FAULT")) {
+        #[cfg(feature = "rp2350")]
+        Some("echo") => chip::echo(),
         Some("panic") => panic!("on purpose"),
         Some("stack") => {
             #[allow(unconditional_recursion)]
