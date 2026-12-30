@@ -76,6 +76,182 @@ pub fn pe(sections: &[(&[u8], u32, u32)]) -> Vec<u8> {
     f
 }
 
+pub const TABLE: u64 = BASE + 0x2000;
+pub const DATA: u64 = BASE + 0x2_2000;
+pub const DATA_PAGES: u64 = 6;
+pub const SCRIPTS: usize = 4;
+/// Bytes of the table a script has: 256 calls.
+pub const SCRIPT: u64 = 0x8000;
+pub const CONTEXTS: u64 = DATA + 0x1000;
+pub const TEBS: u64 = DATA + 0x2800;
+pub const ME: u64 = u64::MAX - 1;
+pub const PROCESS: u64 = u64::MAX;
+
+/// One system call: rax, its arguments, its stack (None: where the fifth
+/// argument and on are) and where rax goes afterwards (0: nowhere).
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub script: usize,
+    pub number: u64,
+    pub args: [u64; 11],
+    pub rsp: Option<u64>,
+    pub store: u64,
+}
+
+pub fn call(number: u64, args: &[u64]) -> Call {
+    let mut a = [0; 11];
+    a[..args.len()].copy_from_slice(args);
+    Call { script: 0, number, args: a, rsp: None, store: 0 }
+}
+
+/// Makes each script's calls in order, then ends its thread. Script n > 0
+/// is a thread's whose CONTEXT is `CONTEXTS + 0x500 * (n - 1)`.
+pub fn program(calls: &[Call]) -> Vec<u8> {
+    let mut code = vec![0x48, 0xbe]; // mov rsi, the table
+    code.extend(TABLE.to_le_bytes());
+    code.extend([0x48, 0xbf]); // mov rdi, how many
+    let of = |s: usize| calls.iter().filter(move |c| c.script == s);
+    code.extend((of(0).count() as u64).to_le_bytes());
+    code.extend([0xeb, 0x3c]); // to the loop's test
+    let next = code.len();
+    let body: &[&[u8]] = &[
+        &[0x48, 0x8b, 0x06],                // mov rax, [rsi]
+        &[0x4c, 0x8b, 0x56, 0x08],          // mov r10, [rsi+8]
+        &[0x48, 0x8b, 0x56, 0x10],          // mov rdx, [rsi+16]
+        &[0x4c, 0x8b, 0x46, 0x18],          // mov r8, [rsi+24]
+        &[0x4c, 0x8b, 0x4e, 0x20],          // mov r9, [rsi+32]
+        &[0x48, 0x8b, 0x66, 0x28],          // mov rsp, [rsi+40]
+        &[0x0f, 0x05],                      // syscall
+        &[0x48, 0x8b, 0x4e, 0x68],          // mov rcx, [rsi+104]
+        &[0xe3, 0x03],                      // jrcxz over
+        &[0x48, 0x89, 0x01],                // mov [rcx], rax
+        &[0x48, 0x81, 0xc6, 0x80, 0, 0, 0], // over: add rsi, 128
+        &[0x48, 0xff, 0xcf],                // dec rdi
+    ];
+    body.iter().for_each(|b| code.extend_from_slice(b));
+    code[next - 1] = (code.len() - next) as u8;
+    let test = code.len();
+    code.extend([0x48, 0x85, 0xff, 0x75, 0]); // test rdi, rdi; jnz next
+    let end = code.len();
+    code[end - 1] = (next as i64 - end as i64) as u8;
+    code.extend([0xb8, 0x53, 0, 0, 0, 0x49, 0xc7, 0xc2, 0xfe, 0xff, 0xff, 0xff]);
+    code.extend([0x31, 0xd2, 0x0f, 0x05, 0x0f, 0x0b]); // NtTerminateThread(-2, 0); ud2
+
+    let mut table = vec![0u8; SCRIPT as usize * SCRIPTS];
+    let mut data = vec![0u8; 0x3000];
+    let put = |b: &mut Vec<u8>, at: u64, v: u64| {
+        b[at as usize..at as usize + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    for s in 0..SCRIPTS {
+        for (n, c) in of(s).enumerate() {
+            let at = s as u64 * SCRIPT + 128 * n as u64;
+            put(&mut table, at, c.number);
+            for (i, &a) in c.args.iter().enumerate() {
+                put(&mut table, at + if i < 4 { 8 } else { 16 } + 8 * i as u64, a);
+            }
+            // The fifth argument is at rsp + 0x28.
+            put(&mut table, at + 40, c.rsp.unwrap_or(TABLE + at + 48 - 0x28));
+            put(&mut table, at + 104, c.store);
+        }
+        if s > 0 {
+            let at = CONTEXTS - DATA + 0x500 * (s as u64 - 1);
+            put(&mut data, at + 0x30, 0x1f80_0010_000b); // ContextFlags, MxCsr
+            put(&mut data, at + 0x38, 0x33);
+            put(&mut data, at + 0x40, 0x202 << 32); // EFlags
+            put(&mut data, at + 0x98, DATA + 0x5000);
+            put(&mut data, at + 0xa8, TABLE + s as u64 * SCRIPT);
+            put(&mut data, at + 0xb0, of(s).count() as u64);
+            put(&mut data, at + 0xf8, BASE + 0x1000 + test as u64);
+        }
+        for (n, v) in [0, 0, DATA + 0x5000, DATA + 0x4000, DATA + 0x3000].iter().enumerate() {
+            put(&mut data, TEBS - DATA + 0x40 * s as u64 + 8 * n as u64, *v);
+        }
+    }
+    // What pointers to a size, a base, a time or handles find.
+    for (n, v) in VALUES.iter().cycle().take(0x200).enumerate() {
+        put(&mut data, 8 * n as u64, *v);
+    }
+    pe(&[
+        (&code, 1, RX),
+        (&table, (SCRIPT * SCRIPTS as u64 / 0x1000) as u32, R),
+        (&data, DATA_PAGES as u32, RW),
+    ])
+}
+
+/// `DATA`'s first page, over and over: 16 bases, 16 sizes, 16 times and 16
+/// handles.
+pub const VALUES: [u64; 64] = [
+    0,
+    0,
+    0,
+    0,
+    0x5_0000,
+    0x5_1000,
+    0x5_2000,
+    0x5_3000,
+    0x6_0000,
+    0x1_c000,
+    0x30_0000,
+    BASE,
+    DATA + 0x3000,
+    0x7ffe_0000,
+    0x7ffd_0000,
+    u64::MAX - 0xfff,
+    // Sizes.
+    0,
+    0x1000,
+    0x1000,
+    0x2000,
+    0x2000,
+    0x3000,
+    0x4000,
+    0x1_0000,
+    0x2_0000,
+    1,
+    0x1800,
+    0x10_0000,
+    1 << 32,
+    (1 << 44) - 0x1000,
+    0x7fff_fffe_ffff,
+    u64::MAX,
+    // Times.
+    0,
+    0,
+    0,
+    (-1i64) as u64,
+    (-10i64) as u64,
+    (-1000i64) as u64,
+    (-10_000i64) as u64,
+    (-1_000_000i64) as u64,
+    EPOCH,
+    EPOCH + 1000,
+    EPOCH + 100_000,
+    1,
+    i64::MIN as u64,
+    i64::MAX as u64,
+    (-20_000i64) as u64,
+    (-3i64) as u64,
+    // Handles.
+    8,
+    12,
+    16,
+    20,
+    24,
+    28,
+    8,
+    12,
+    ME,
+    16,
+    20,
+    24,
+    28,
+    32,
+    4,
+    0,
+];
+/// When the board starts (2026-01-01).
+pub const EPOCH: u64 = 134_116_992_000_000_000;
+
 /// The end of a program that only sleeps.
 struct Asleep;
 
@@ -119,7 +295,7 @@ impl Platform for Host {
 }
 
 /// How a run ended: None, a program that only sleeps; Err, a panic.
-pub fn run(exe: &[u8], pages: usize, limit: u64) -> Result<(Option<Outcome>, String), String> {
+pub fn run(exe: &[u8], pages: usize, limit: u64) -> Result<(Option<Outcome>, Vec<u8>), String> {
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host::new();
     let run = || Kernel::new(&mut pool, &mut host).limit(limit).run("hostile.exe", exe);
@@ -128,7 +304,7 @@ pub fn run(exe: &[u8], pages: usize, limit: u64) -> Result<(Option<Outcome>, Str
         Err(e) if e.is::<Asleep>() => None,
         Err(e) => return Err(text(&*e)),
     };
-    Ok((outcome, String::from_utf8_lossy(&host.out).into_owned()))
+    Ok((outcome, host.out))
 }
 
 thread_local! {

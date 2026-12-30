@@ -342,7 +342,8 @@ impl<'a> Space<'a> {
             || wanted & !(MEM_COMMIT | MEM_RESERVE | MEM_RESET) != 0
             || (wanted & MEM_RESET != 0 && wanted != MEM_RESET)
         {
-            return Err(STATUS_INVALID_PARAMETER);
+            let reset = wanted & MEM_RESET != 0; // it goes alone
+            return Err(if reset { STATUS_INVALID_PARAMETER } else { STATUS_INVALID_PARAMETER_5 });
         }
         let end = base.checked_add(size).ok_or(STATUS_INVALID_PARAMETER_4)?;
         if size == 0 || end > USER_TOP {
@@ -378,6 +379,8 @@ impl<'a> Space<'a> {
         match self.in_one_allocation(start, end) {
             // KUSER_SHARED_DATA stays the kernel's.
             Some(s) if s.kind == Kind::Private && s.alloc != KUSER => {}
+            // An image is committed whole.
+            Some(s) if s.kind == Kind::Image => return Err(STATUS_ALREADY_COMMITTED),
             _ => return Err(STATUS_CONFLICTING_ADDRESSES),
         }
         self.room(start, end)?;
