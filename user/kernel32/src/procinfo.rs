@@ -1,48 +1,72 @@
 //! Process and thread information Chromium's start-up reads and sets
 //! (ROADMAP BR): mitigation policies, Get/SetProcessInformation,
-//! SetThreadInformation, heap information, power requests, the working-set
-//! query, session ids, processor counts and a few small queries.
+//! Get/SetThreadInformation, heap information, power requests, the
+//! working-set query, session ids, processor counts and a few small
+//! queries.
 //!
-//! Mitigation policies are kept per process (this DLL's statics) as the
-//! flags programs set; gala does not enforce them yet (BR stage 3, the
-//! sandbox). Settings that only steer Windows' memory manager or scheduler
-//! (memory and power priorities, shutdown order) are kept and read back
-//! but change nothing in gala.
+//! The kernel keeps mitigation policies and holds the program to them
+//! (nt::mitigation), and memory priorities and power throttling, which
+//! only steer Windows' memory manager and scheduler (nt::hints). The
+//! shutdown order is kept here and changes nothing in gala.
 
 use super::*;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_BAD_LENGTH: u32 = 24;
+
+#[cfg_attr(
+    target_arch = "x86",
+    link(name = "ntdll", kind = "raw-dylib", import_name_type = "undecorated")
+)]
+#[cfg_attr(not(target_arch = "x86"), link(name = "ntdll", kind = "raw-dylib"))]
+unsafe extern "system" {
+    fn NtSetInformationProcess(process: Handle, class: u32, buf: *const u8, len: u32) -> u32;
+}
+
+/// NtQueryInformationProcess(`class`) into `out`, which may say what is
+/// asked for.
+fn query_process<T>(process: Handle, class: u32, out: &mut T) -> Result<(), u32> {
+    // SAFETY: a buffer of ours, of its size.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process as isize,
+            class,
+            (&raw mut *out).cast(),
+            size_of::<T>() as u32,
+            core::ptr::null_mut(),
+        )
+    };
+    if status == STATUS_SUCCESS { Ok(()) } else { Err(status) }
+}
 
 // ---- Mitigation policies ----------------------------------------------
 
-/// PROCESS_MITIGATION_POLICY values up to ProcessActivationContextTrustPolicy.
-const POLICIES: usize = 20;
+/// PROCESS_MITIGATION_POLICY values with rules of their own here.
 const PROCESS_DEP_POLICY: u32 = 0;
 const PROCESS_MITIGATION_OPTIONS_MASK: u32 = 5;
+const PROCESS_SEHOP_POLICY: u32 = 18;
+/// Those SetProcessMitigationPolicy does not take: what a program is
+/// started with or never has.
+const NOT_TO_SET: [u32; 5] = [PROCESS_MITIGATION_OPTIONS_MASK, 11, 12, 17, PROCESS_SEHOP_POLICY];
+/// ProcessMitigationPolicy: { ULONG Policy; ULONG Flags }.
+const MITIGATION_POLICY_CLASS: u32 = 52;
+/// ProcessExecuteFlags: MEM_EXECUTE_OPTION_*.
+const EXECUTE_FLAGS_CLASS: u32 = 34;
 
-/// The flags this process set, per policy.
-static POLICY_FLAGS: [AtomicU32; POLICIES] = [const { AtomicU32::new(0) }; POLICIES];
-
-/// The size of policy `policy`'s structure.
-fn policy_size(policy: u32) -> usize {
-    match policy {
-        // PROCESS_MITIGATION_DEP_POLICY { DWORD Flags; BOOLEAN Permanent }.
-        PROCESS_DEP_POLICY => 8,
-        // ULONG64[2] (the second is optional: 8 is accepted too).
-        PROCESS_MITIGATION_OPTIONS_MASK => 16,
-        _ => 4,
-    }
-}
-
-fn is_current_process(process: Handle) -> bool {
-    process == GetCurrentProcess() || super::process::GetProcessId(process) == GetCurrentProcessId()
+/// PROCESS_MITIGATION_DEP_POLICY's flags (Enable 1,
+/// DisableAtlThunkEmulation 2) and whether they are there for good.
+pub(crate) fn dep_flags(process: Handle) -> Result<(u32, bool), u32> {
+    let mut v = 0u32;
+    query_process(process, EXECUTE_FLAGS_CLASS, &mut v)?;
+    Ok((v & 1 | (v & 4) >> 1, v & 8 != 0))
 }
 
 /// GetProcessMitigationPolicy(hProcess, MitigationPolicy, lpBuffer,
-/// dwLength): this process's flags as set; DEP is always on and permanent
-/// (x64). Another process's policies are not tracked (reported; zeros).
+/// dwLength): a DWORD of flags, but for DEP { DWORD Flags; BOOLEAN
+/// Permanent } and for the mask of the options there are a ULONG64 or
+/// more.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetProcessMitigationPolicy(
     process: Handle,
@@ -50,58 +74,73 @@ pub extern "system" fn GetProcessMitigationPolicy(
     buffer: *mut c_void,
     length: usize,
 ) -> Bool {
-    if policy as usize >= POLICIES || buffer.is_null() {
-        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let size = policy_size(policy);
-    let ok_size = length == size || (policy == PROCESS_MITIGATION_OPTIONS_MASK && length == 8);
-    if !ok_size {
-        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let flags = if is_current_process(process) {
-        POLICY_FLAGS[policy as usize].load(Ordering::Relaxed)
-    } else {
-        unsupported(b"kernel32.dll!GetProcessMitigationPolicy(other process)", policy.into());
-        0
+    let right = match policy {
+        PROCESS_DEP_POLICY => length == 8,
+        PROCESS_MITIGATION_OPTIONS_MASK => length >= 8,
+        _ => length == 4 && policy <= PROCESS_SEHOP_POLICY,
     };
-    // SAFETY: the caller's buffer of `length` bytes.
-    unsafe {
-        core::ptr::write_bytes(buffer.cast::<u8>(), 0, length);
-        if policy == PROCESS_DEP_POLICY {
-            // Enable, and Permanent: 64-bit processes always run with DEP.
-            buffer.cast::<u32>().write_unaligned(1);
-            buffer.cast::<u8>().add(4).write(1);
-        } else if policy != PROCESS_MITIGATION_OPTIONS_MASK {
-            buffer.cast::<u32>().write_unaligned(flags);
+    if !right || buffer.is_null() {
+        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    let out = buffer.cast::<u32>();
+    // SAFETY (each write): the caller's buffer of `length` bytes.
+    match policy {
+        PROCESS_DEP_POLICY => match dep_flags(process) {
+            Ok((flags, permanent)) => unsafe {
+                out.write_unaligned(flags);
+                buffer.cast::<u8>().add(4).write(u8::from(permanent));
+            },
+            Err(status) => return fail(status, FALSE),
+        },
+        // PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY's two words.
+        PROCESS_MITIGATION_OPTIONS_MASK => unsafe {
+            let mask = [0x3333_3333_3333_3303u64, 0x0333_3333_3333_3330];
+            let n = length.min(size_of_val(&mask));
+            core::ptr::copy_nonoverlapping(mask.as_ptr().cast::<u8>(), buffer.cast(), n);
+            core::ptr::write_bytes(buffer.cast::<u8>().add(n), 0, length - n);
+        },
+        // EnableSehop.
+        PROCESS_SEHOP_POLICY => unsafe { out.write_unaligned(1) },
+        _ => {
+            let mut info = [policy, 0];
+            if let Err(status) = query_process(process, MITIGATION_POLICY_CLASS, &mut info) {
+                return fail(status, FALSE);
+            }
+            unsafe { out.write_unaligned(info[1]) };
         }
     }
     TRUE
 }
 
-/// SetProcessMitigationPolicy(MitigationPolicy, lpBuffer, dwLength): turns
-/// policies on for this process (flags accumulate: a policy once on stays
-/// on, as on Windows). DEP cannot be changed in a 64-bit process
-/// (ERROR_NOT_SUPPORTED); the options mask is read-only.
+/// SetProcessMitigationPolicy(MitigationPolicy, lpBuffer, dwLength): what
+/// the program gives up from now on, by the kernel's rules.
 #[unsafe(no_mangle)]
 pub extern "system" fn SetProcessMitigationPolicy(
     policy: u32,
     buffer: *const c_void,
     length: usize,
 ) -> Bool {
-    if policy as usize >= POLICIES
-        || policy == PROCESS_MITIGATION_OPTIONS_MASK
-        || buffer.is_null()
-        || length != policy_size(policy)
-    {
+    if buffer.is_null() || policy > PROCESS_SEHOP_POLICY || NOT_TO_SET.contains(&policy) {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
     if policy == PROCESS_DEP_POLICY {
-        return fail_with(ERROR_NOT_SUPPORTED, FALSE);
+        // Always on, for good (SetProcessDEPPolicy).
+        return super::process::SetProcessDEPPolicy(1);
     }
-    // SAFETY: the caller's 4-byte structure.
-    let flags = unsafe { buffer.cast::<u32>().read_unaligned() };
-    POLICY_FLAGS[policy as usize].fetch_or(flags, Ordering::Relaxed);
-    TRUE
+    if length != 4 {
+        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    // SAFETY: the caller's four bytes; a buffer of ours.
+    let status = unsafe {
+        let info = [policy, buffer.cast::<u32>().read_unaligned()];
+        NtSetInformationProcess(
+            GetCurrentProcess(),
+            MITIGATION_POLICY_CLASS,
+            info.as_ptr().cast(),
+            size_of_val(&info) as u32,
+        )
+    };
+    if status == STATUS_SUCCESS { TRUE } else { fail(status, FALSE) }
 }
 
 // ---- Process and thread information -----------------------------------
@@ -110,18 +149,21 @@ const PROCESS_MEMORY_PRIORITY: u32 = 0;
 const PROCESS_POWER_THROTTLING: u32 = 4;
 const PROCESS_PROTECTION_LEVEL_INFO: u32 = 7;
 const PROCESS_MACHINE_TYPE_INFO: u32 = 9;
-const MEMORY_PRIORITY_NORMAL: u32 = 5;
-const POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
 
-static MEMORY_PRIORITY: AtomicU32 = AtomicU32::new(MEMORY_PRIORITY_NORMAL);
-/// PROCESS_POWER_THROTTLING_STATE's ControlMask and StateMask.
-static POWER_CONTROL: AtomicU32 = AtomicU32::new(0);
-static POWER_STATE: AtomicU32 = AtomicU32::new(0);
+/// The service's class for a PROCESS_INFORMATION_CLASS, and its length:
+/// ProcessPagePriority and ProcessPowerThrottlingState.
+fn process_class(class: u32) -> Option<(u32, u32)> {
+    match class {
+        PROCESS_MEMORY_PRIORITY => Some((39, 4)),
+        PROCESS_POWER_THROTTLING => Some((77, 12)),
+        _ => None,
+    }
+}
 
 /// SetProcessInformation(hProcess, ProcessInformationClass,
-/// ProcessInformation, ProcessInformationSize): the memory priority (1-5)
-/// and the power throttling state of this process are kept; other classes
-/// and other processes are reported and fail.
+/// ProcessInformation, ProcessInformationSize): the memory priority (1 to
+/// 5) and what may be throttled to save power; other classes are reported
+/// and fail.
 #[unsafe(no_mangle)]
 pub extern "system" fn SetProcessInformation(
     process: Handle,
@@ -132,50 +174,29 @@ pub extern "system" fn SetProcessInformation(
     if info.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
-    if !is_current_process(process) {
-        unsupported(b"kernel32.dll!SetProcessInformation(other process)", class.into());
-        return fail_with(ERROR_NOT_SUPPORTED, FALSE);
-    }
-    let p = info.cast::<u32>();
-    match class {
-        PROCESS_MEMORY_PRIORITY if size == 4 => {
-            // SAFETY: the caller's 4-byte MEMORY_PRIORITY_INFORMATION.
-            let priority = unsafe { p.read_unaligned() };
-            if !(1..=5).contains(&priority) {
-                return fail_with(ERROR_INVALID_PARAMETER, FALSE);
-            }
-            MEMORY_PRIORITY.store(priority, Ordering::Relaxed);
-            TRUE
-        }
-        PROCESS_POWER_THROTTLING if size == 12 => {
-            // SAFETY: the caller's 12-byte PROCESS_POWER_THROTTLING_STATE.
-            let (version, control, state) = unsafe {
-                (p.read_unaligned(), p.add(1).read_unaligned(), p.add(2).read_unaligned())
-            };
-            // Known bits: EXECUTION_SPEED (1), IGNORE_TIMER_RESOLUTION (4).
-            if version != POWER_THROTTLING_CURRENT_VERSION
-                || control & !5 != 0
-                || state & !control != 0
-            {
-                return fail_with(ERROR_INVALID_PARAMETER, FALSE);
-            }
-            POWER_CONTROL.store(control, Ordering::Relaxed);
-            POWER_STATE.store(state, Ordering::Relaxed);
-            TRUE
-        }
-        PROCESS_MEMORY_PRIORITY | PROCESS_POWER_THROTTLING => {
-            fail_with(ERROR_INVALID_PARAMETER, FALSE)
-        }
-        _ => {
-            unsupported(b"kernel32.dll!SetProcessInformation(class)", class.into());
-            fail_with(ERROR_INVALID_PARAMETER, FALSE)
-        }
-    }
+    let Some((class, _)) = process_class(class) else {
+        unsupported(b"kernel32.dll!SetProcessInformation(class)", class.into());
+        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    };
+    // SAFETY: the caller's buffer of `size` bytes.
+    let status = unsafe { NtSetInformationProcess(process, class, info.cast(), size) };
+    if status == STATUS_SUCCESS { TRUE } else { fail(status, FALSE) }
 }
 
-/// GetProcessInformation: the memory priority and power throttling state
+/// PROCESS_MACHINE_INFORMATION { USHORT ProcessMachine; USHORT Res0;
+/// MACHINE_ATTRIBUTES } of `process`: a 64-bit program's machine runs in
+/// user and kernel mode, a 32-bit one's in user mode, under WOW64.
+fn machine_of(process: Handle) -> Result<[u32; 2], u32> {
+    const NATIVE: u32 = if cfg!(target_arch = "aarch64") { 0xaa64 } else { 0x8664 };
+    // ProcessWow64Information.
+    let mut peb32 = 0usize;
+    query_process(process, 26, &mut peb32)?;
+    Ok(if peb32 != 0 { [0x14c, 1 | 4] } else { [NATIVE, 1 | 2] })
+}
+
+/// GetProcessInformation: the memory priority and what may be throttled
 /// (as set), the protection level (none: gala has no protected processes)
-/// and the machine type (x64, user and kernel mode).
+/// and the machine type.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetProcessInformation(
     process: Handle,
@@ -183,100 +204,99 @@ pub extern "system" fn GetProcessInformation(
     info: *mut c_void,
     size: u32,
 ) -> Bool {
+    const PROTECTION_LEVEL_NONE: u32 = 0xffff_fffe;
     if info.is_null() {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
-    let p = info.cast::<u32>();
-    let current = is_current_process(process);
-    // SAFETY (each write): the caller's buffer of `size` bytes, checked.
-    match class {
-        PROCESS_MEMORY_PRIORITY if size == 4 => unsafe {
-            let v = if current {
-                MEMORY_PRIORITY.load(Ordering::Relaxed)
-            } else {
-                MEMORY_PRIORITY_NORMAL
-            };
-            p.write_unaligned(v);
-        },
-        PROCESS_POWER_THROTTLING if size == 12 => unsafe {
-            p.write_unaligned(POWER_THROTTLING_CURRENT_VERSION);
-            let (c, s) = if current {
-                (POWER_CONTROL.load(Ordering::Relaxed), POWER_STATE.load(Ordering::Relaxed))
-            } else {
-                (0, 0)
-            };
-            p.add(1).write_unaligned(c);
-            p.add(2).write_unaligned(s);
-        },
-        PROCESS_PROTECTION_LEVEL_INFO if size == 4 => unsafe {
-            p.write_unaligned(0xffff_fffe); // PROTECTION_LEVEL_NONE
-        },
-        PROCESS_MACHINE_TYPE_INFO if size == 8 => unsafe {
-            // PROCESS_MACHINE_INFORMATION { USHORT ProcessMachine; USHORT
-            // Res0; MACHINE_ATTRIBUTES (UserEnabled | KernelEnabled) }.
-            info.cast::<u16>().write_unaligned(0x8664);
-            info.cast::<u16>().add(1).write_unaligned(0);
-            p.add(1).write_unaligned(3);
-        },
-        PROCESS_MEMORY_PRIORITY
-        | PROCESS_POWER_THROTTLING
-        | PROCESS_PROTECTION_LEVEL_INFO
-        | PROCESS_MACHINE_TYPE_INFO => return fail_with(ERROR_INVALID_PARAMETER, FALSE),
+    if let Some((class, _)) = process_class(class) {
+        // SAFETY: the caller's buffer of `size` bytes.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process as isize,
+                class,
+                info.cast(),
+                size,
+                core::ptr::null_mut(),
+            )
+        };
+        return if status == STATUS_SUCCESS { TRUE } else { fail(status, FALSE) };
+    }
+    let needed = match class {
+        PROCESS_PROTECTION_LEVEL_INFO => 4,
+        PROCESS_MACHINE_TYPE_INFO => 8,
         _ => {
             unsupported(b"kernel32.dll!GetProcessInformation(class)", class.into());
             return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+        }
+    };
+    if size != needed {
+        return fail_with(ERROR_BAD_LENGTH, FALSE);
+    }
+    let machine = match machine_of(process) {
+        Ok(machine) => machine,
+        Err(status) => return fail(status, FALSE),
+    };
+    // SAFETY: the caller's buffer of `size` bytes.
+    unsafe {
+        if class == PROCESS_MACHINE_TYPE_INFO {
+            info.cast::<[u32; 2]>().write_unaligned(machine);
+        } else {
+            info.cast::<u32>().write_unaligned(PROTECTION_LEVEL_NONE);
         }
     }
     TRUE
 }
 
-/// SetThreadInformation(hThread, ThreadInformationClass, ...): the memory
-/// priority (1-5), absolute CPU priority, dynamic code policy and power
-/// throttling state are accepted (they only steer Windows' memory manager
-/// and scheduler); other classes are reported.
+/// The service's classes for THREAD_INFORMATION_CLASS's four: the memory
+/// priority, the absolute CPU priority (ThreadActualBasePriority), the
+/// dynamic code policy and power throttling.
+const THREAD_CLASSES: [u32; 4] = [24, 25, 42, THREAD_THROTTLING_CLASS];
+const THREAD_THROTTLING_CLASS: u32 = 49;
+
+/// SetThreadInformation(hThread, ThreadInformationClass,
+/// ThreadInformation, ThreadInformationSize).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetThreadInformation(
-    _thread: Handle,
+    thread: Handle,
     class: u32,
     info: *const c_void,
     size: u32,
 ) -> Bool {
-    if info.is_null() {
+    let Some(&class) = THREAD_CLASSES.get(class as usize).filter(|_| !info.is_null()) else {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    };
+    // More than the throttling state's twelve bytes do too.
+    let size = match (class, size) {
+        (THREAD_THROTTLING_CLASS, ..12) => return fail_with(ERROR_INVALID_PARAMETER, FALSE),
+        (THREAD_THROTTLING_CLASS, _) => 12,
+        _ => size,
+    };
+    // SAFETY: the caller's buffer of `size` bytes.
+    let status = unsafe { NtSetInformationThread(thread, class, info.cast(), size) };
+    if status == STATUS_SUCCESS { TRUE } else { fail(status, FALSE) }
+}
+
+/// GetThreadInformation: what SetThreadInformation sets. A 32-bit
+/// program's kernel does not tell it the throttling (WOW64 has no such
+/// class to ask for), only that its size is wrong.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetThreadInformation(
+    thread: Handle,
+    class: u32,
+    info: *mut c_void,
+    size: u32,
+) -> Bool {
+    let Some(&class) = THREAD_CLASSES.get(class as usize).filter(|_| !info.is_null()) else {
+        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    };
+    if class == THREAD_THROTTLING_CLASS && size != 12 {
+        return fail_with(ERROR_BAD_LENGTH, FALSE);
     }
-    let p = info.cast::<u32>();
-    match (class, size) {
-        // ThreadMemoryPriority: MEMORY_PRIORITY_INFORMATION.
-        (0, 4) => {
-            // SAFETY: the caller's 4 bytes.
-            let v = unsafe { p.read_unaligned() };
-            if !(1..=5).contains(&v) {
-                return fail_with(ERROR_INVALID_PARAMETER, FALSE);
-            }
-            TRUE
-        }
-        // ThreadAbsoluteCpuPriority, ThreadDynamicCodePolicy (a DWORD).
-        (1 | 2, 4) => TRUE,
-        // ThreadPowerThrottling: THREAD_POWER_THROTTLING_STATE.
-        (3, 12) => {
-            // SAFETY: the caller's 12 bytes.
-            let (version, control, state) = unsafe {
-                (p.read_unaligned(), p.add(1).read_unaligned(), p.add(2).read_unaligned())
-            };
-            if version != POWER_THROTTLING_CURRENT_VERSION
-                || control & !1 != 0
-                || state & !control != 0
-            {
-                return fail_with(ERROR_INVALID_PARAMETER, FALSE);
-            }
-            TRUE
-        }
-        (0..=3, _) => fail_with(ERROR_INVALID_PARAMETER, FALSE),
-        _ => {
-            unsupported(b"kernel32.dll!SetThreadInformation(class)", class.into());
-            fail_with(ERROR_INVALID_PARAMETER, FALSE)
-        }
-    }
+    // SAFETY: the caller's buffer of `size` bytes.
+    let status = unsafe {
+        NtQueryInformationThread(thread, class, info.cast(), size, core::ptr::null_mut())
+    };
+    if status == STATUS_SUCCESS { TRUE } else { fail(status, FALSE) }
 }
 
 static SHUTDOWN_LEVEL: AtomicU32 = AtomicU32::new(0x280);
@@ -529,7 +549,6 @@ pub extern "system" fn K32QueryWorkingSetEx(process: Handle, pv: *mut usize, cb:
     TRUE
 }
 
-const ERROR_BAD_LENGTH: u32 = 24;
 const ERROR_INVALID_HANDLE: u32 = 6;
 
 /// DiscardVirtualMemory(VirtualAddress, Size): the contents may be thrown

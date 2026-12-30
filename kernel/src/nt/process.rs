@@ -131,6 +131,9 @@ pub struct Process {
     /// It was ended with its job, whose completion port is not told of
     /// each such process.
     pub ended_by_job: core::sync::atomic::AtomicBool,
+    /// What it gave up for good (nt::mitigation).
+    pub mitigation: super::mitigation::Policies,
+    pub hints: super::hints::Hints,
     /// The priority class (PROCESS_PRIORITY_CLASS_*: 2 is NORMAL), as set
     /// through ProcessPriorityClass. Recorded only: every thread runs at
     /// the normal base priority (thread.rs).
@@ -346,6 +349,17 @@ impl Process {
         for t in self.threads.lock().iter() {
             f(t);
         }
+    }
+
+    /// Its memory priority (nt::hints), which its threads get with it.
+    pub fn set_memory_priority(&self, priority: u32) -> Result<(), NtStatus> {
+        self.hints.set_memory_priority(priority)?;
+        self.for_each_thread(|o| {
+            if let ObjectBody::Thread(t) = &o.body {
+                let _ = t.hints.set_memory_priority(priority);
+            }
+        });
+        Ok(())
     }
 
     /// Its address space, while it has one (`space`): None once it has
@@ -624,6 +638,9 @@ pub fn dump() {
         );
         if p.job.lock().is_some() {
             info!("process: pid {} is in {}", p.id, super::job::Described(p));
+        }
+        if p.mitigation.any() {
+            info!("process: pid {} gave up: {}", p.id, super::mitigation::Described(&p.mitigation));
         }
     }
 }
@@ -1035,6 +1052,7 @@ pub fn spawn_from_pe(
         parent_id: 0,
         token: None,
         console,
+        mitigation: super::mitigation::NONE,
     })
 }
 
@@ -1067,6 +1085,8 @@ pub struct Spawn<'a> {
     pub token: Option<ObjectRef>,
     /// The console session (nt::conhost), if any.
     pub console: Option<KArc<super::conhost::Session>>,
+    /// The mitigation policies it starts with (`mitigation::for_child`).
+    pub mitigation: super::mitigation::Words,
 }
 
 /// Creates a process from a PE executable and starts (or prepares) its
@@ -1093,6 +1113,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         parent_id,
         token,
         console,
+        mitigation,
     } = spec;
     let info = image.info;
     if info.is_dll {
@@ -1336,6 +1357,8 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         apc_dispatcher: core::sync::atomic::AtomicU64::new(0),
         job: IrqMutex::new(None),
         ended_by_job: core::sync::atomic::AtomicBool::new(false),
+        mitigation: super::mitigation::Policies::new(mitigation),
+        hints: super::hints::Hints::new(super::hints::MEMORY_PRIORITY_NORMAL),
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
         console: IrqMutex::new(console),
         console_freed: core::sync::atomic::AtomicBool::new(false),
@@ -1655,6 +1678,8 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
         apc_dispatcher: core::sync::atomic::AtomicU64::new(0),
         job: IrqMutex::new(None),
         ended_by_job: core::sync::atomic::AtomicBool::new(false),
+        mitigation: super::mitigation::Policies::new(super::mitigation::NONE),
+        hints: super::hints::Hints::new(super::hints::MEMORY_PRIORITY_NORMAL),
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
         console: IrqMutex::new(bare.console),
         console_freed: core::sync::atomic::AtomicBool::new(false),
@@ -2210,6 +2235,9 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         apc_dispatcher: AtomicU64::new(a.apc_dispatcher),
         job: IrqMutex::new(None),
         ended_by_job: core::sync::atomic::AtomicBool::new(false),
+        // The record's POLICIES, when there are any, are read after it.
+        mitigation: super::mitigation::Policies::new(super::mitigation::NONE),
+        hints: super::hints::Hints::new(super::hints::MEMORY_PRIORITY_NORMAL),
         priority_class: AtomicU8::new(a.priority_class),
         console: IrqMutex::new(None),
         console_freed: core::sync::atomic::AtomicBool::new(false),
@@ -2377,6 +2405,7 @@ fn spawn_program(
         parent_id: 0,
         token,
         console,
+        mitigation: super::mitigation::NONE,
     })
     .map_err(|e| {
         // The status folds most causes into NO_MEMORY: the log keeps which.
@@ -2432,6 +2461,7 @@ pub fn launch_service(
         parent_id: 0,
         token: Some(token),
         console: None,
+        mitigation: super::mitigation::NONE,
     })
     .map_err(|e| match e {
         LoadError::Pe(_) | LoadError::NoWow64 => NtStatus::INVALID_IMAGE_FORMAT,

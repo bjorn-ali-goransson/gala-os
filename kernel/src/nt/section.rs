@@ -22,6 +22,18 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub const SEC_RESERVE: u32 = 0x400_0000;
 pub const SEC_COMMIT: u32 = 0x800_0000;
 pub const SEC_IMAGE: u32 = 0x100_0000;
+/// With SEC_IMAGE: SEC_IMAGE_NO_EXECUTE.
+pub const SEC_NOCACHE: u32 = 0x1000_0000;
+
+/// What the views of an image section are for.
+#[derive(Clone, Copy, Default)]
+pub struct ImageUse {
+    /// SEC_IMAGE_NO_EXECUTE: they are read, never run.
+    pub no_execute: bool,
+    /// The flags of the image load policy (nt::mitigation) that keep a
+    /// program from running it, by its file when the section was made.
+    pub barred_by: u32,
+}
 
 pub struct Section {
     pub size: u64,
@@ -32,6 +44,7 @@ pub struct Section {
     /// Set for SEC_IMAGE sections (shared with the image cache and other
     /// sections of the same file).
     pub image: Option<KArc<ImageLayout>>,
+    pub image_use: ImageUse,
     /// NT path of the backing file (MemoryMappedFilenameInformation).
     pub file_name: Option<Vec<u16>>,
     /// For a data section on a file: the file's pages back the section.
@@ -1476,6 +1489,7 @@ impl Section {
             attributes,
             pages: IrqMutex::new(pages),
             image: None,
+            image_use: ImageUse::default(),
             file_name: None,
             file: None,
         })
@@ -1499,6 +1513,7 @@ impl Section {
             attributes: SEC_COMMIT | SEC_FILE,
             pages: IrqMutex::new(Vec::new()),
             image: None,
+            image_use: ImageUse::default(),
             file_name: super::file::nt_path(node).ok(),
             file: Some(FileMapping { holder: FileHolder::Object(object), node, writable }),
         })
@@ -1535,6 +1550,7 @@ impl Section {
             attributes: SEC_COMMIT | SEC_FILE,
             pages: IrqMutex::new(Vec::new()),
             image: None,
+            image_use: ImageUse::default(),
             file_name: super::file::nt_path(node).ok(),
             file: Some(FileMapping { holder: FileHolder::Linux(file), node, writable: shared }),
         })
@@ -1561,12 +1577,31 @@ impl Section {
         Section {
             size: layout.size(),
             protect: vad::PAGE_EXECUTE_WRITECOPY,
-            attributes: SEC_IMAGE,
+            attributes: SEC_IMAGE | SEC_FILE,
             pages: IrqMutex::new(Vec::new()),
             image: Some(layout),
+            image_use: ImageUse::default(),
             file_name: None,
             file: None,
         }
+    }
+
+    /// The image section for file `node`, with the name views of it tell.
+    pub fn of_image(node: crate::fs::ramfs::NodeId, no_execute: bool) -> Result<Self, NtStatus> {
+        Self::of_layout(image_layout(node)?, node, no_execute)
+    }
+
+    /// `of_image`, laid out already.
+    pub fn of_layout(
+        layout: KArc<ImageLayout>,
+        node: crate::fs::ramfs::NodeId,
+        no_execute: bool,
+    ) -> Result<Self, NtStatus> {
+        let mut section = Self::with_layout(layout);
+        section.image_use =
+            ImageUse { no_execute, barred_by: super::mitigation::bars_image(node)? };
+        section.file_name = Some(super::file::nt_path(node)?);
+        Ok(section)
     }
 
     /// The frame backing page `index`: the file's page for a mapped file,
@@ -1759,6 +1794,11 @@ pub fn map_view(
 ) -> Result<Mapped, NtStatus> {
     let section = section_of(object);
     if let Some(image) = &section.image {
+        // An image's pages have protections of their own, whatever is
+        // asked for; what is never to run must be asked for that way.
+        if section.image_use.no_execute && protect != vad::PAGE_READONLY {
+            return Err(NtStatus::INVALID_PAGE_PROTECTION);
+        }
         let mapped = map_image_view(process, object, image, base, offset)?;
         // Where a watch named by module and offset finds its address
         // (`watch=<module>+<offset>`, nt::watch): the one place that
@@ -1848,6 +1888,11 @@ fn map_image_view_at(
     // Measured on Windows 11 25H2: a PE32 (IL-only) DLL mapped in a 64-bit
     // process. A 64-bit image in a WOW64 process is not measured.
     let foreign = image.info.x86 && process.wow64.is_none();
+    // Not to be run: every page is read-only (copied where it is written,
+    // once the program asks for that).
+    let read_only = section_of(object).image_use.no_execute;
+    let whole = if read_only { vad::PAGE_READONLY } else { vad::PAGE_EXECUTE_WRITECOPY };
+    let page_protect = |i: usize| if read_only { whole } else { image.page_protect[i] };
     let size = image.size();
     let wanted = if base != 0 { base } else { image.base };
     let mut views = process.views.lock();
@@ -1855,9 +1900,8 @@ fn map_image_view_at(
     let mut vad = process.vad.lock();
     // The preferred base; else the image's alternative base (shared,
     // relocated frames); else anywhere (private relocated pages).
-    let reserve = |vad: &mut vad::Vad, at: Option<u64>| {
-        vad.reserve(at, size, vad::PAGE_EXECUTE_WRITECOPY, vad::MEM_IMAGE, false)
-    };
+    let reserve =
+        |vad: &mut vad::Vad, at: Option<u64>| vad.reserve(at, size, whole, vad::MEM_IMAGE, false);
     // Without a given address, an image goes below the process's limit
     // (a WOW64 process's 2 or 4 GiB: its 32-bit code must reach it), so a
     // preferred or alternative base above it counts as taken.
@@ -1894,12 +1938,13 @@ fn map_image_view_at(
     // of which a process touches a fraction; their frames are made then,
     // with no lock held).
     if delta == 0 || at_dynamic {
-        let protect = image.page_protect();
+        let count = image.page_protect.len();
         let mut i = 0;
-        while i < protect.len() {
-            let run = protect[i..].iter().take_while(|&&p| p == protect[i]).count();
+        while i < count {
+            let protect = page_protect(i);
+            let run = (i..count).take_while(|&j| page_protect(j) == protect).count();
             let va = view_base + i as u64 * PAGE_SIZE;
-            if vad.commit(va, run as u64 * PAGE_SIZE, protect[i]).is_err() {
+            if vad.commit(va, run as u64 * PAGE_SIZE, protect).is_err() {
                 let _ = vad.release(view_base, 0);
                 return Err(NtStatus::NO_MEMORY);
             }
@@ -1917,7 +1962,8 @@ fn map_image_view_at(
     let space_of = process.live_space()?;
     let mut space = space_of.lock();
     let mut page_buf = [0u8; PAGE_SIZE as usize];
-    for (i, &protect) in image.page_protect.iter().enumerate() {
+    for i in 0..image.page_protect.len() {
+        let protect = page_protect(i);
         let va = view_base + i as u64 * PAGE_SIZE;
         let fail = |vad: &mut vad::Vad, space: &mut UserSpace, status: NtStatus| {
             for j in 0..i as u64 {

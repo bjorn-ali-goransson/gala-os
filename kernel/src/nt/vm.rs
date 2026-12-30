@@ -702,14 +702,21 @@ pub fn free(
 }
 
 /// NtProtectVirtualMemory core: returns (old protection, base, size).
+/// Without `new_code` it makes no code (`Vad::makes_code`:
+/// STATUS_DYNAMIC_CODE_BLOCKED), asked under the lock the change is made
+/// under, so that no other thread changes the pages in between.
 pub fn protect(
     process: &Process,
     base: u64,
     size: u64,
     new: u32,
+    new_code: bool,
 ) -> Result<(u32, u64, u64), NtStatus> {
     process.live_space()?;
     let mut vad = process.vad.lock();
+    if !new_code && vad.makes_code(base, size, new) {
+        return Err(NtStatus::DYNAMIC_CODE_BLOCKED);
+    }
     // A view's pages stay within its protection (`vad::view_protection`),
     // checked under the same hold as the change (a range is inside one
     // allocation, or `Vad::protect` refuses it).

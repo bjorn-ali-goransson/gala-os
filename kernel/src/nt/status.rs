@@ -179,6 +179,9 @@ impl NtStatus {
     pub const IMAGE_MACHINE_TYPE_MISMATCH: NtStatus = NtStatus(0x4000_000e);
     // Network (AFD) statuses.
     pub const NOT_SUPPORTED: NtStatus = NtStatus(0xc000_00bb);
+    // What a process gave up (nt::mitigation).
+    pub const DYNAMIC_CODE_BLOCKED: NtStatus = NtStatus(0xc000_0604);
+    pub const CHILD_PROCESS_BLOCKED: NtStatus = NtStatus(0xc000_049d);
     pub const INVALID_BUFFER_SIZE: NtStatus = NtStatus(0xc000_0206);
     pub const CANCELLED: NtStatus = NtStatus(0xc000_0120);
     pub const DEVICE_NOT_READY: NtStatus = NtStatus(0xc000_00a3);

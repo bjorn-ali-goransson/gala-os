@@ -151,6 +151,10 @@ pub mod tag {
     /// file. The next kernel verifies it and runs as that release.
     /// Optional: a reader that skips it runs as the boot's release.
     pub const RELEASE: u32 = 40;
+    /// The mitigation policies of the processes that have any
+    /// (nt::mitigation). REQUIRED, written only when one has: a reader
+    /// that skipped it would let a program do what it gave up.
+    pub const POLICIES: u32 = 41;
 }
 
 /// What a kept physical range is (KEPT section).

@@ -27,6 +27,14 @@ pub const DATA_DIRECTORIES: usize = 112;
 pub const NATIVE_MAGIC: u32 = 0x20b;
 /// Where the system DLLs are (under the Windows directory).
 pub const SYSTEM_DIR: &[u8] = b"\\System32\\";
+
+/// (A 32-bit program's file system redirection: x86.rs.)
+pub fn redirected<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// (The name a 32-bit program knows a system DLL by: x86.rs.)
+pub fn known_as(_path: &mut [u16]) {}
 /// TEB.LastStatusValue.
 const TEB_LAST_STATUS: usize = 0x1250;
 

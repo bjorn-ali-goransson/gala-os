@@ -28,6 +28,12 @@ user/bin/badwindow_test.exe          build user/badwindow_test/build.sh
 user/bin/wow64_badwindow_test.exe    build user/badwindow_test/build.sh
 user/bin/cputime_test.exe            build user/cputime_test/build.sh
 user/bin/wow64_cputime_test.exe      build user/cputime_test/build.sh
+user/bin/mitigation_test.exe         build user/mitigation_test/build.sh
+user/bin/wow64_mitigation_test.exe   build user/mitigation_test/build.sh
+user/bin/startattr_test.exe          build user/startattr_test/build.sh
+user/bin/wow64_startattr_test.exe    build user/startattr_test/build.sh
+user/bin/procinfo_test.exe           build user/procinfo_test/build.sh
+user/bin/wow64_procinfo_test.exe     build user/procinfo_test/build.sh
 user/bin/dllpath_test.exe         build user/dllpath_test/build.sh
 user/bin/wow64_dllpath_test.exe   build user/dllpath_test/build.sh
 user/bin/sxs_test.exe                build user/sxs_test/build.sh

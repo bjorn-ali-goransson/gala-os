@@ -50,7 +50,6 @@ const HANDLE_FLAG_INHERIT: u32 = 1;
 const STARTF_USESTDHANDLES: u32 = 0x100;
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x2_0002;
 
 /// HRESULT_FROM_WIN32 of the thread's last error.
 fn last_hresult() -> i32 {
@@ -156,24 +155,8 @@ pub extern "system" fn CreatePseudoConsole(
     // Only the signal pipe is inherited (besides the standard handles):
     // the caller's other inheritable handles stay out of the host.
     let inherited = [signal_read];
-    let mut list = core::mem::MaybeUninit::<super::process::AttributeList>::uninit();
-    let mut list_size = core::mem::size_of::<super::process::AttributeList>();
-    let list = list.as_mut_ptr();
-    if super::process::InitializeProcThreadAttributeList(list, 1, 0, &mut list_size) == FALSE
-        || super::process::UpdateProcThreadAttribute(
-            list,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherited.as_ptr() as usize,
-            size_of_val(&inherited),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-        ) == FALSE
-    {
-        CloseHandle(signal_read);
-        CloseHandle(signal_write);
-        return closed(E_INVALIDARG);
-    }
+    let mut room = super::attributes::Room::<1>::new();
+    let list = room.with_handles(&inherited);
     // STARTUPINFOEXW: the standard handles and the attribute list.
     // SAFETY: an all-zero STARTUPINFOEXW is a valid bit pattern.
     let mut startup: super::process::StartupInfoEx = unsafe { core::mem::zeroed() };

@@ -586,6 +586,7 @@ GetThreadGroupAffinity kernel32 all
 GetThreadIOPendingFlag kernel32 all
 GetThreadId kernel32 all
 GetThreadIdealProcessorEx kernel32 all
+GetThreadInformation kernel32 all
 GetThreadLocale kernel32 all
 GetThreadPreferredUILanguages kernel32 all
 GetThreadPriority kernel32 all

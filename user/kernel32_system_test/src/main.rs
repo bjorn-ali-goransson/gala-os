@@ -70,6 +70,7 @@ unsafe extern "system" {
     fn GetNumaHighestNodeNumber(node: *mut u32) -> Bool;
     fn GetNumaNodeProcessorMask(node: u8, mask: *mut u64) -> Bool;
     fn GetProcessAffinityMask(h: Handle, process: *mut usize, system: *mut usize) -> Bool;
+    fn VirtualAlloc(at: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
     fn VirtualAllocExNuma(
         h: Handle,
         addr: *mut c_void,
@@ -741,6 +742,71 @@ fn files(c: &mut Checks) -> Result<(), u32> {
             c.eq(info[4].into(), protect)?;
             UnmapViewOfFile(view);
         }
+        CloseHandle(map);
+
+        // The handle allows what the pages' protection does: a view that
+        // asks for more fails with ERROR_ACCESS_DENIED, by the handle.
+        for (protect, writes, runs) in [
+            (0x02, false, false),
+            (0x04, true, false),
+            (0x08, false, false),
+            (0x20, false, true),
+            (0x40, true, true),
+            (0x80, false, true),
+        ] {
+            let map = CreateFileMappingA(
+                INVALID_HANDLE_VALUE,
+                core::ptr::null_mut(),
+                protect,
+                0,
+                4096,
+                core::ptr::null(),
+            );
+            c.ok(!map.is_null(), GetLastError().into())?;
+            for (flags, allowed) in [
+                (4, true),
+                (1, true),
+                (0x20, true),
+                (2, writes),
+                (0xf001f, writes),
+                (0x24, runs),
+                (0x21, runs),
+                (0x22, writes && runs),
+            ] {
+                SetLastError(0);
+                let view = MapViewOfFile(map, flags, 0, 0, 0);
+                let error = GetLastError();
+                c.eq(u64::from(!view.is_null()), allowed.into())?;
+                c.eq(error.into(), if allowed { 0 } else { 5 })?;
+                if allowed {
+                    UnmapViewOfFile(view);
+                }
+            }
+            CloseHandle(map);
+        }
+
+        // SEC_RESERVE: a view's pages are there once they are committed.
+        let map = CreateFileMappingA(
+            INVALID_HANDLE_VALUE,
+            core::ptr::null_mut(),
+            PAGE_READWRITE | 0x400_0000,
+            0,
+            0x4000,
+            core::ptr::null(),
+        );
+        c.ok(!map.is_null(), GetLastError().into())?;
+        let view = MapViewOfFile(map, 2, 0, 0, 0);
+        c.ok(!view.is_null(), GetLastError().into())?;
+        // MEMORY_BASIC_INFORMATION: State at 32.
+        let mut info = [0u32; 12];
+        c.eq(VirtualQuery(view, info.as_mut_ptr(), 48) as u64, 48)?;
+        c.eq(info[8].into(), 0x2000)?; // MEM_RESERVE
+        c.ok(!VirtualAlloc(view, 4096, 0x1000, 4).is_null(), GetLastError().into())?;
+        *view = 7;
+        c.eq(VirtualQuery(view, info.as_mut_ptr(), 48) as u64, 48)?;
+        c.eq(info[8].into(), 0x1000)?; // MEM_COMMIT
+        c.eq(info[6].into(), 4096)?; // RegionSize
+        UnmapViewOfFile(view);
         CloseHandle(map);
 
         c.ok(DeleteFileW(s_path.as_ptr()) != 0, GetLastError().into())?;

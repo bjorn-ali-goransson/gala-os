@@ -274,8 +274,9 @@ fn query_process(a: &Args) -> Res<NtStatus> {
             },
             convert_name,
         ),
-        // Laid out alike: IO_COUNTERS, KERNEL_USER_TIMES, ULONGs.
-        2 | 4 | 12 | 18 | 20 | 24 | 29 | 31 | 34 | 36 => {
+        // Laid out alike: IO_COUNTERS, KERNEL_USER_TIMES, ULONGs,
+        // PROCESS_MITIGATION_POLICY_INFORMATION, the throttling state.
+        2 | 4 | 12 | 18 | 20 | 24 | 29 | 31 | 34 | 36 | 39 | 52 | 77 => {
             pass(NT_QUERY_INFORMATION_PROCESS, a, &[K::H, K::U, K::U, K::U, K::U])
         }
         _ => no_class(b"wow64.dll!NtQueryInformationProcess(class)", class),
@@ -284,8 +285,11 @@ fn query_process(a: &Args) -> Res<NtStatus> {
 
 fn set_process(a: &Args) -> Res<NtStatus> {
     match a.u(1) {
-        // PROCESS_PRIORITY_CLASS, ULONGs.
-        12 | 18 | 29 | 34 => pass(NT_SET_INFORMATION_PROCESS, a, &[K::H, K::U, K::U, K::U]),
+        // PROCESS_PRIORITY_CLASS, ULONGs,
+        // PROCESS_MITIGATION_POLICY_INFORMATION, the throttling state.
+        12 | 18 | 29 | 34 | 39 | 52 | 77 => {
+            pass(NT_SET_INFORMATION_PROCESS, a, &[K::H, K::U, K::U, K::U])
+        }
         class => no_class(b"wow64.dll!NtSetInformationProcess(class)", class),
     }
 }
@@ -495,10 +499,14 @@ fn query_thread(a: &Args) -> Res<NtStatus> {
             Ok(STATUS_SUCCESS)
         }
         // KERNEL_USER_TIMES, ULONGs (ThreadAmILastThread, ThreadIsIoPending,
-        // ThreadIsTerminated), PROCESSOR_NUMBER (ThreadIdealProcessorEx).
-        1 | 12 | 16 | 20 | 33 => {
+        // ThreadIsTerminated, ThreadPagePriority, ThreadActualBasePriority,
+        // ThreadDynamicCodePolicy), PROCESSOR_NUMBER
+        // (ThreadIdealProcessorEx).
+        1 | 12 | 16 | 20 | 24 | 25 | 33 | 42 => {
             pass(NT_QUERY_INFORMATION_THREAD, a, &[K::H, K::U, K::U, K::U, K::U])
         }
+        // ThreadPowerThrottlingState: Windows' WOW64 only sets it.
+        49 => Ok(STATUS_INVALID_INFO_CLASS),
         _ => no_class(b"wow64.dll!NtQueryInformationThread(class)", class),
     }
 }
@@ -529,8 +537,11 @@ fn set_thread(a: &Args) -> Res<NtStatus> {
         }
         // KPRIORITY, ULONGs (ThreadIdealProcessor: the previous one is the
         // status, passed back as it is), PROCESSOR_NUMBER
-        // (ThreadIdealProcessorEx) and ThreadHideFromDebugger (no data).
-        2 | 3 | 13 | 17 | 33 => pass(NT_SET_INFORMATION_THREAD, a, &[K::H, K::U, K::U, K::U]),
+        // (ThreadIdealProcessorEx), ThreadHideFromDebugger (no data) and
+        // the throttling state.
+        2 | 3 | 13 | 17 | 24 | 25 | 33 | 42 | 49 => {
+            pass(NT_SET_INFORMATION_THREAD, a, &[K::H, K::U, K::U, K::U])
+        }
         _ => no_class(b"wow64.dll!NtSetInformationThread(class)", class),
     }
 }

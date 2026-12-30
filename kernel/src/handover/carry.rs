@@ -1154,6 +1154,24 @@ impl Programs {
                 s.write(w)?;
             }
         }
+        // Only when a program gave something up.
+        let mut restricted = self.processes.iter().filter(|s| s.process.mitigation.any());
+        if let Some(first) = restricted.next() {
+            programs::section(w, tag::POLICIES)?;
+            for s in core::iter::once(first).chain(restricted) {
+                let mut threads = Vec::new();
+                for t in &self.threads {
+                    if let ObjectBody::Thread(nt) = &t.object.body
+                        && nt.process.id == s.process.id
+                        && nt.makes_code()
+                    {
+                        threads.try_push(nt.id)?;
+                    }
+                }
+                let words = s.process.mitigation.words();
+                programs::write_policies(w, s.process.id, &words, &threads)?;
+            }
+        }
         Ok(())
     }
 
@@ -1222,6 +1240,7 @@ impl Programs {
                     size: layout.size(),
                     dynamic: layout.dynamic().unwrap_or(0),
                     path: Wide(&[]),
+                    no_execute: s.image_use.no_execute,
                 }
                 .write(w, &name_of(object)?, &path)?;
             }
@@ -1621,14 +1640,13 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         let s = ImageSectionRec::read(&mut e);
         let path = s.path.to_vec().map_err(no_memory)?;
         let o = match system_ntdll(&path, s.digest) {
-            Some(o) => o,
-            None => {
+            Some(o) if !s.no_execute => o,
+            _ => {
                 let layout = image_layout_at(&path, s.digest)?;
-                let mut section = section::Section::with_layout(layout);
                 let parts = file::components(&path, false)?;
                 let node = file::with_fs(|fs| fs.resolve(crate::fs::ramfs::ROOT, &parts))
                     .map_err(file::fs_status)?;
-                section.file_name = Some(file::nt_path(node)?);
+                let section = section::Section::of_layout(layout, node, s.no_execute)?;
                 new_object(ObjectBody::Section(section))?
             }
         };
@@ -1836,6 +1854,23 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         }
         live.try_push((t.tid, o.clone())).map_err(no_memory)?;
         objects.set(t.object, o)
+    })?;
+    each(rec, tag::POLICIES, |mut e| {
+        let (pid, words, threads) = programs::read_policies(&mut e);
+        let mut all = crate::nt::mitigation::NONE;
+        // One this kernel does not know could not be held to.
+        for (i, mut flags) in words.iter().enumerate() {
+            *all.get_mut(i).ok_or(NtStatus::NOT_SUPPORTED)? = flags.u64() as u32;
+        }
+        find(pid).ok_or(NtStatus::INVALID_CID)?.mitigation.adopt(&all);
+        for mut tid in threads.iter() {
+            let tid = tid.u64();
+            let (_, o) = live.iter().find(|(id, _)| *id == tid).ok_or(NtStatus::INVALID_CID)?;
+            if let ObjectBody::Thread(t) = &o.body {
+                t.set_makes_code(true);
+            }
+        }
+        Ok(())
     })?;
     each(rec, tag::EXITED_THREADS, |mut e| {
         let x = ExitedThreadRec::read(&mut e);

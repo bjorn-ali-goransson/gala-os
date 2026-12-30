@@ -266,6 +266,30 @@ int main(void) {
     HMODULE k = GetModuleHandleW(L"kernel32.dll");
     is("kernel32.dll in System32", GetModuleHandleW(system) == k, 1);
     is("in SysWOW64", GetModuleHandleW(wow) == (sizeof(void *) == 4 ? k : NULL), 1);
+    /* A 32-bit program knows its system's libraries by System32, which is
+     * SysWOW64 for it: whichever way they were loaded, and also while it
+     * has the redirection switched off. */
+    if (sizeof(void *) == 4) {
+        static const WCHAR *const from[] = {L"version.dll", L"C:\\Windows\\System32\\version.dll",
+                                            L"C:\\Windows\\SysWOW64\\version.dll",
+                                            L"c:\\windows\\syswow64\\VERSION.DLL"};
+        PVOID on = NULL;
+        for (int off = 0; off < 2; off++) {
+            if (off) is("redirection off", Wow64DisableWow64FsRedirection(&on), 1);
+            for (int i = 0; i < 4; i++) {
+                WCHAR name[MAX_PATH] = L"";
+                HMODULE v = LoadLibraryW(from[i]);
+                is("a system library", v != NULL, 1);
+                GetModuleFileNameW(v, name, MAX_PATH);
+                is("its name", _wcsicmp(name, L"C:\\Windows\\System32\\version.dll"), 0);
+                is("once", LoadLibraryW(from[(i + 1) % 4]) == v, 1);
+                FreeLibrary(v);
+                is("goes", FreeLibrary(v), 1);
+                unknown("gone", L"version.dll");
+            }
+        }
+        is("and on again", Wow64RevertWow64FsRedirection(on), 1);
+    }
     WCHAR own[MAX_PATH];
     GetModuleFileNameW(NULL, own, MAX_PATH);
     is("this program", GetModuleHandleW(own) == GetModuleHandleW(NULL), 1);

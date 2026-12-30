@@ -985,7 +985,8 @@ fn absolute_directory(text: &[u16], out: &mut [u16; MAX_DIRECTORY]) -> usize {
 /// LOAD_LIBRARY_SEARCH_*; without any it is Windows' standard order
 /// (`dllpath_test`): the program's directory; SetDllDirectory's; the system
 /// directory, the 16-bit one, the Windows directory; the current directory,
-/// unless SetDllDirectory was called; PATH's.
+/// unless SetDllDirectory was called; PATH's. A program started with
+/// `SYSTEM_FIRST` has the system directory before all of them.
 fn search_directories<R>(flags: usize, mut f: impl FnMut(&[u16]) -> Option<R>) -> Option<R> {
     let mut dir = [0u16; MAX_DIRECTORY];
     let image_path = image_path();
@@ -993,6 +994,13 @@ fn search_directories<R>(flags: usize, mut f: impl FnMut(&[u16]) -> Option<R>) -
     let program = &image_path[..program];
     let where_flags =
         SEARCH_APPLICATION_DIR | SEARCH_USER_DIRS | SEARCH_SYSTEM32 | SEARCH_DEFAULT_DIRS;
+    let system = flags & where_flags == 0 || flags & (SEARCH_SYSTEM32 | SEARCH_DEFAULT_DIRS) != 0;
+    if system && SYSTEM_FIRST.load(core::sync::atomic::Ordering::Relaxed) {
+        let n = windows_directory(&mut dir, SYSTEM_DIR);
+        if let Some(r) = f(&dir[..n]) {
+            return Some(r);
+        }
+    }
     if flags & where_flags != 0 {
         // Each when it is asked for (DEFAULT_DIRS: all three).
         let asked = |flag: usize| flags & (flag | SEARCH_DEFAULT_DIRS) != 0;
@@ -1230,19 +1238,21 @@ impl NtPath {
         &self.units[4..self.len]
     }
 
-    /// `f` on OBJECT_ATTRIBUTES that name it.
+    /// `f` on OBJECT_ATTRIBUTES that name it, with a 32-bit program's
+    /// System32 what it is for the loader (`arch::redirected`).
     fn with_attributes<R>(&self, f: impl FnOnce(&ObjectAttributes) -> R) -> R {
         let bytes = (self.len * 2) as u16;
         let name =
             UnicodeString { length: bytes, maximum_length: bytes, buffer: self.units.as_ptr() };
-        f(&ObjectAttributes {
+        let attributes = ObjectAttributes {
             length: core::mem::size_of::<ObjectAttributes>() as u32,
             root_directory: 0,
             object_name: &name,
             attributes: 0x40, // OBJ_CASE_INSENSITIVE
             security_descriptor: 0,
             security_quality_of_service: 0,
-        })
+        };
+        redirected(|| f(&attributes))
     }
 }
 
@@ -1346,6 +1356,7 @@ fn open_dll(dir: &[u16], sub: &[u16], dll: &[u8]) -> Result<usize, u32> {
     unsafe {
         let last = &mut *LAST_PATH.0.get();
         last.path[..n].copy_from_slice(&win32[..n]);
+        known_as(&mut last.path[..n]);
         last.len = n;
         last.file = file_id(file);
     }
@@ -1491,6 +1502,24 @@ static LOADER_LOCK: LoaderLock = LoaderLock {
 };
 static LOADER_OWNER: &core::sync::atomic::AtomicUsize = &LOADER_LOCK.owner;
 static LOADER_DEPTH: &core::sync::atomic::AtomicU32 = &LOADER_LOCK.depth;
+
+/// The program was started with the mitigation policy that has it take
+/// the system's DLLs before others of their names (`system_first`).
+static SYSTEM_FIRST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the image load policy says PreferSystem32Images. It counts as
+/// the program was started: one that sets it itself changes nothing
+/// (`mitigation_test`).
+fn system_first() -> bool {
+    const PROCESS_MITIGATION_POLICY: u32 = 52;
+    const IMAGE_LOAD_POLICY: u32 = 10;
+    const PREFER_SYSTEM32_IMAGES: u32 = 4;
+    let mut info = [IMAGE_LOAD_POLICY, 0];
+    let (to, len) = (info.as_mut_ptr().cast(), core::mem::size_of_val(&info) as u32);
+    let got =
+        NtQueryInformationProcess(-1, PROCESS_MITIGATION_POLICY, to, len, core::ptr::null_mut());
+    got == STATUS_SUCCESS && info[1] & PREFER_SYSTEM32_IMAGES != 0
+}
 
 /// Set while the executable's imports are bound at startup.
 static STARTUP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -3295,8 +3324,7 @@ fn register_startup_modules(ntdll: usize, image: usize) -> Result<(), u32> {
         set_module_path(slot, image_path, NO_FILE);
     }
     let ntdll_slot = add_module(b"ntdll.dll", ntdll, PINNED)?;
-    // ntdll's file: <NtSystemRoot>\System32\ntdll.dll (SysWOW64 for the
-    // 32-bit one).
+    // ntdll's file: <NtSystemRoot>\System32\ntdll.dll.
     let mut path = [0u16; MAX_DIRECTORY];
     let mut n = windows_directory(&mut path, SYSTEM_DIR);
     for &b in b"ntdll.dll" {
@@ -3372,6 +3400,8 @@ const STATUS_TO_ERROR: &[(u32, u32)] = &[
     (0xc000_0060, 1313), // NO_SUCH_PRIVILEGE -> ERROR_NO_SUCH_PRIVILEGE
     (0xc000_0061, 1314), // PRIVILEGE_NOT_HELD -> ERROR_PRIVILEGE_NOT_HELD
     (0xc000_0446, 1299), // INVALID_LABEL -> ERROR_INVALID_LABEL
+    (0xc000_049d, 367),  // CHILD_PROCESS_BLOCKED -> ERROR_CHILD_PROCESS_BLOCKED
+    (0xc000_0604, 1655), // DYNAMIC_CODE_BLOCKED -> ERROR_DYNAMIC_CODE_BLOCKED
     (0xc000_0100, 203),  // VARIABLE_NOT_FOUND -> ERROR_ENVVAR_NOT_FOUND
     (0xc000_00a2, 19),   // MEDIA_WRITE_PROTECTED -> ERROR_WRITE_PROTECT
     (0xc000_0078, 1337), // INVALID_SID -> ERROR_INVALID_SID
@@ -3396,6 +3426,7 @@ const STATUS_TO_ERROR: &[(u32, u32)] = &[
     (0xc000_0041, 5),    // PORT_CONNECTION_REFUSED -> ERROR_ACCESS_DENIED
     (0xc000_0043, 32),   // SHARING_VIOLATION
     (0xc000_0045, 87),   // INVALID_PAGE_PROTECTION -> ERROR_INVALID_PARAMETER
+    (0xc000_004e, 87),   // SECTION_PROTECTION -> ERROR_INVALID_PARAMETER
     (0xc000_0046, 288),  // MUTANT_NOT_OWNED -> ERROR_NOT_OWNER
     (0xc000_0047, 298),  // SEMAPHORE_LIMIT_EXCEEDED -> ERROR_TOO_MANY_POSTS
     (0xc000_004b, 5),    // THREAD_IS_TERMINATING -> ERROR_ACCESS_DENIED
@@ -3625,6 +3656,7 @@ pub unsafe extern "system" fn LdrInitializeThunk(context: *const u8, ntdll_base:
             // SAFETY: under the loader lock.
             unsafe { (*DLL_DIRECTORY.0.get()).set(inherited) };
         }
+        SYSTEM_FIRST.store(system_first(), core::sync::atomic::Ordering::Relaxed);
         STARTUP.store(true, core::sync::atomic::Ordering::Relaxed);
         let bound = contexts::start(image).and_then(|()| bind_imports(image, None));
         STARTUP.store(false, core::sync::atomic::Ordering::Relaxed);

@@ -5110,28 +5110,61 @@ pub fn distro_roots() -> Vec<(linux::Name, crate::fs::ramfs::NodeId)> {
 /// its tree's node (`\\wsl.localhost\<distro>`: nt::wslfs).
 pub fn distro_roots_in(hive: &str) -> Vec<(linux::Name, crate::fs::ramfs::NodeId)> {
     use super::registry::{self, ROOT};
-    let mut found: Vec<(linux::Name, linux::Text<260>)> = Vec::new();
+    let mut found = Vec::new();
     let _ = registry::with(|r| {
-        let path = reg_path(&[hive, LXSS]).ok_or(NtStatus::NO_MEMORY)?;
-        let lxss = r.lookup(ROOT, &path)?;
+        let path = reg_path(&[hive]).ok_or(NtStatus::NO_MEMORY)?;
+        registered_distros(r, r.lookup(ROOT, &path)?, &mut found)
+    });
+    trees_of(found)
+}
+
+/// Every user's (`distro_roots_in`).
+pub fn every_distro_root() -> Vec<(linux::Name, crate::fs::ramfs::NodeId)> {
+    use super::registry::{self, ROOT};
+    let mut found = Vec::new();
+    let _ = registry::with(|r| {
+        let path = reg_path(&["USER"]).ok_or(NtStatus::NO_MEMORY)?;
+        let users = r.lookup(ROOT, &path)?;
         let mut i = 0;
-        while let Ok(sub) = r.subkey(lxss, i) {
+        while let Ok(user) = r.subkey(users, i) {
             i += 1;
-            let value = |name: &str| {
-                let (w, n) = wide_name::<32>(name);
-                r.value(sub, &w[..n]).ok()
-            };
-            let state = value("State").and_then(|v| v.data.first().copied());
-            let name = value("DistributionName").and_then(reg_text::<{ linux::NAME }>);
-            let base = value("BasePath").and_then(reg_text::<260>);
-            if let (Some(1), Some(name), Some(base)) = (state, name, base)
-                && found.try_push((name, base)).is_err()
-            {
-                break;
-            }
+            let _ = registered_distros(r, user, &mut found);
         }
         Ok(())
     });
+    trees_of(found)
+}
+
+/// Adds the names and base paths of the distributions registered in
+/// `user`, a user's hive, to `found`.
+fn registered_distros(
+    r: &super::registry::Registry,
+    user: super::registry::KeyId,
+    found: &mut Vec<(linux::Name, linux::Text<260>)>,
+) -> Result<(), NtStatus> {
+    let path = reg_path(&[LXSS]).ok_or(NtStatus::NO_MEMORY)?;
+    let lxss = r.lookup(user, &path)?;
+    let mut i = 0;
+    while let Ok(sub) = r.subkey(lxss, i) {
+        i += 1;
+        let value = |name: &str| {
+            let (w, n) = wide_name::<32>(name);
+            r.value(sub, &w[..n]).ok()
+        };
+        let state = value("State").and_then(|v| v.data.first().copied());
+        let name = value("DistributionName").and_then(reg_text::<{ linux::NAME }>);
+        let base = value("BasePath").and_then(reg_text::<260>);
+        if let (Some(1), Some(name), Some(base)) = (state, name, base) {
+            found.try_push((name, base)).map_err(|_| NtStatus::NO_MEMORY)?;
+        }
+    }
+    Ok(())
+}
+
+/// The trees of the distributions `found`, by their names.
+fn trees_of(
+    found: Vec<(linux::Name, linux::Text<260>)>,
+) -> Vec<(linux::Name, crate::fs::ramfs::NodeId)> {
     let mut out = Vec::new();
     for (name, base) in found {
         if let Some(root) = distro_root(base.as_bytes())

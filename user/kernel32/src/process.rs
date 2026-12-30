@@ -95,19 +95,6 @@ unsafe fn startup_flags(startup: *const u8) -> u32 {
     unsafe { (*startup.cast::<StartupInfoEx>()).flags }
 }
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
-const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x2_0002;
-const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x2_0007;
-/// An array of jobs, which the child joins one after the other.
-const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x2_000d;
-/// An HPCON (CreatePseudoConsole): the child is attached to it.
-const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x2_0016;
-/// GROUP_AFFINITY (16 bytes), for threads.
-const PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY: usize = 0x3_0003;
-/// PROCESSOR_NUMBER (4 bytes), for threads.
-const PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR: usize = 0x3_0005;
-/// Attributes a list holds at most (enough for every documented one).
-const MAX_ATTRIBUTES: u32 = 16;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 /// `token` as a program name: `.exe` appended if its file name has no
@@ -552,6 +539,31 @@ fn create_process(
     if unknown != 0 {
         unsupported(b"kernel32.dll!CreateProcessW(flags)", unknown.into());
     }
+    // STARTUPINFOEXW: the attribute list after the STARTUPINFOW, which
+    // says how long the whole is.
+    let asked = if flags & EXTENDED_STARTUPINFO_PRESENT != 0 && !startup.is_null() {
+        let startup = startup.cast::<StartupInfoEx>();
+        // SAFETY: the caller's STARTUPINFOEXW.
+        let (cb, list) = unsafe { ((*startup).cb, (*startup).attribute_list) };
+        if cb as usize != size_of::<StartupInfoEx>() {
+            Err(ERROR_INVALID_PARAMETER)
+        } else {
+            super::attributes::for_process(list as *const _, inherit != 0)
+        }
+    } else {
+        Ok(Default::default())
+    };
+    let asked = match asked {
+        Ok(asked) => asked,
+        Err(e) => return fail_with(e, FALSE),
+    };
+    // The handles and the jobs it names.
+    let (mut wide, mut wide_jobs) = ([0u64; MAX_HANDLE_LIST], [0u64; MAX_HANDLE_LIST]);
+    let handle_list = asked.handles.map(|given| handle_array(given, &mut wide));
+    let job_list = asked.jobs.map(|given| handle_array(given, &mut wide_jobs));
+    if handle_list == Some(None) || job_list == Some(None) {
+        return fail_with(ERROR_NOT_SUPPORTED, FALSE);
+    }
     // The image: as given (with a directory), or searched for.
     let mut quote = 0;
     let program = match find_program(application, command_line, &mut quote) {
@@ -633,34 +645,6 @@ fn create_process(
             ]
         }
     };
-    // STARTUPINFOEXW: lpAttributeList after the STARTUPINFOW.
-    let list = if flags & EXTENDED_STARTUPINFO_PRESENT != 0 && !startup.is_null() {
-        // SAFETY: the caller's STARTUPINFOEXW.
-        unsafe { (*startup.cast::<StartupInfoEx>()).attribute_list as *const AttributeList }
-    } else {
-        core::ptr::null()
-    };
-    // The handles and the jobs it names.
-    let (mut wide, mut wide_jobs) = ([0u64; MAX_HANDLE_LIST], [0u64; MAX_HANDLE_LIST]);
-    let mut handle_list = None;
-    let mut job_list = None;
-    for (which, wide, out) in [
-        (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &mut wide, &mut handle_list),
-        (PROC_THREAD_ATTRIBUTE_JOB_LIST, &mut wide_jobs, &mut job_list),
-    ] {
-        let Some(given) = attribute(list, which) else { continue };
-        *out = handle_array(given, wide);
-        if out.is_none() {
-            if own_env {
-                FreeEnvironmentStringsW(env);
-            }
-            return fail_with(ERROR_NOT_SUPPORTED, FALSE);
-        }
-    }
-    // The pseudo console's session (the HPCON's first field).
-    let pseudo_console = attribute(list, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE)
-        // SAFETY: an HPCON from CreatePseudoConsole (a PseudoConsole).
-        .map(|(value, _)| unsafe { *(value as *const u32) });
     // SAFETY: the caller's STARTUPINFOW.
     let own_std =
         !startup.is_null() && unsafe { startup_flags(startup) } & STARTF_USESTDHANDLES != 0;
@@ -685,7 +669,7 @@ fn create_process(
         // SAFETY: quote_program wrote given.len() + 2 units and a NUL.
         unsafe { core::slice::from_raw_parts(quoted, given.len() + 2) }
     };
-    let mut p = [0u8; 216];
+    let mut p = [0u8; 240];
     let mut put = |at: usize, v: u64| p[at..at + 8].copy_from_slice(&v.to_le_bytes());
     put(0, image.chars.as_ptr() as u64);
     put(16, line.as_ptr() as u64);
@@ -723,7 +707,7 @@ fn create_process(
     // Flag 4: only these handles are inherited; flag 1024: jobs the child
     // joins.
     for (list, bit, at) in [(handle_list, 4, 120), (job_list, 1024, 200)] {
-        if let Some((handles, count)) = list {
+        if let Some((handles, count)) = list.flatten() {
             bits |= bit;
             p[at..at + 8].copy_from_slice(&handles.to_le_bytes());
             p[at + 8..at + 12].copy_from_slice(&count.to_le_bytes());
@@ -739,7 +723,7 @@ fn create_process(
     }
     // Flag 32: attached to a pseudo console; 64: with its own standard
     // handles (the documented default without STARTF_USESTDHANDLES).
-    if let Some(session) = pseudo_console {
+    if let Some(session) = asked.console {
         bits |= 32;
         if !own_std {
             bits |= 64;
@@ -772,8 +756,15 @@ fn create_process(
         p[184..192].copy_from_slice(&(own.as_ptr() as u64).to_le_bytes());
         p[192..196].copy_from_slice(&own_len.to_le_bytes());
     }
+    // Flag 4096: the mitigation policies the child is given.
+    if let Some((options, children)) = asked.policies {
+        bits |= 4096;
+        p[216..224].copy_from_slice(&options[0].to_le_bytes());
+        p[224..232].copy_from_slice(&options[1].to_le_bytes());
+        p[232..236].copy_from_slice(&children.to_le_bytes());
+    }
     p[12..16].copy_from_slice(&bits.to_le_bytes());
-    // SAFETY: the 216-byte parameter block; its pointers live through
+    // SAFETY: the 240-byte parameter block; its pointers live through
     // the call.
     let status = unsafe { GalaCreateProcess(p.as_mut_ptr()) };
     if own_env {
@@ -1069,115 +1060,6 @@ pub(crate) fn module_path(module: Handle) -> Result<([u16; 520], usize), u32> {
     Ok((out, usize::from(us.length) / 2))
 }
 
-/// gala's PROC_THREAD_ATTRIBUTE_LIST (opaque to programs, which only get
-/// its size): a count and the attributes as (attribute, value, size).
-#[repr(C)]
-pub struct AttributeList {
-    capacity: u32,
-    count: u32,
-    entries: [(usize, usize, usize); MAX_ATTRIBUTES as usize],
-}
-
-/// The (value, size) of `attribute` in `list`, if it is there.
-fn attribute(list: *const AttributeList, attribute: usize) -> Option<(usize, usize)> {
-    if list.is_null() {
-        return None;
-    }
-    // SAFETY: a list initialised by InitializeProcThreadAttributeList.
-    let list = unsafe { &*list };
-    list.entries[..list.count.min(list.capacity) as usize]
-        .iter()
-        .find(|e| e.0 == attribute)
-        .map(|e| (e.1, e.2))
-}
-
-/// InitializeProcThreadAttributeList(lpAttributeList, dwAttributeCount,
-/// dwFlags, *lpSize): with a null list, the size it needs
-/// (ERROR_INSUFFICIENT_BUFFER).
-#[unsafe(no_mangle)]
-pub extern "system" fn InitializeProcThreadAttributeList(
-    list: *mut AttributeList,
-    count: u32,
-    flags: u32,
-    size: *mut usize,
-) -> Bool {
-    if flags != 0 || count > MAX_ATTRIBUTES || size.is_null() {
-        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    let needed = core::mem::size_of::<AttributeList>();
-    // SAFETY: the caller's size and list (of *size bytes).
-    unsafe {
-        if list.is_null() || *size < needed {
-            *size = needed;
-            return fail_with(ERROR_INSUFFICIENT_BUFFER, FALSE);
-        }
-        list.write(AttributeList { capacity: count, count: 0, entries: [(0, 0, 0); 16] });
-    }
-    TRUE
-}
-
-/// UpdateProcThreadAttribute(lpAttributeList, dwFlags, Attribute, lpValue,
-/// cbSize, lpPreviousValue, lpReturnSize): the value is kept by pointer,
-/// as on Windows (it must live until CreateProcess).
-#[unsafe(no_mangle)]
-pub extern "system" fn UpdateProcThreadAttribute(
-    list: *mut AttributeList,
-    flags: u32,
-    attribute: usize,
-    value: usize,
-    size: usize,
-    _previous: *mut c_void,
-    _return_size: *mut usize,
-) -> Bool {
-    if list.is_null() || flags != 0 {
-        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
-    }
-    if attribute == PROC_THREAD_ATTRIBUTE_HANDLE_LIST || attribute == PROC_THREAD_ATTRIBUTE_JOB_LIST
-    {
-        if size == 0 || !size.is_multiple_of(size_of::<Handle>()) {
-            return fail_with(24, FALSE); // ERROR_BAD_LENGTH
-        }
-    } else if attribute == PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE {
-        // The value is the HPCON itself.
-        if size != size_of::<Handle>() {
-            return fail_with(24, FALSE); // ERROR_BAD_LENGTH
-        }
-        if value == 0 {
-            return fail_with(ERROR_INVALID_PARAMETER, FALSE);
-        }
-    } else if attribute == PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY {
-        // A DWORD64, or two (the second word: the newer policies). Kept
-        // in the list; the child is not given them (mitigation policies
-        // are kept, not enforced, on gala: ROADMAP BR stage 3), recorded.
-        if size != 8 && size != 16 {
-            return fail_with(24, FALSE); // ERROR_BAD_LENGTH
-        }
-        unsupported(b"kernel32.dll!UpdateProcThreadAttribute(mitigation policy, not applied)", 0);
-    } else if attribute == PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR
-        || attribute == PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY
-    {
-        let want = if attribute == PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR { 4 } else { 16 };
-        if size != want {
-            return fail_with(24, FALSE); // ERROR_BAD_LENGTH
-        }
-    } else {
-        // Recorded so the ledger shows which attributes programs use.
-        unsupported(b"kernel32.dll!UpdateProcThreadAttribute(attribute)", attribute as u64);
-        return fail_with(ERROR_NOT_SUPPORTED, FALSE);
-    }
-    // SAFETY: a list initialised by InitializeProcThreadAttributeList.
-    let list = unsafe { &mut *list };
-    if list.count >= list.capacity {
-        return fail_with(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    }
-    list.entries[list.count as usize] = (attribute, value, size);
-    list.count += 1;
-    TRUE
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn DeleteProcThreadAttributeList(_list: *mut AttributeList) {}
-
 /// CreateRemoteThreadEx: a thread in this process (as CreateThread), with
 /// the attribute list's ideal processor (a hint) and group affinity
 /// applied before it runs. Threads in other processes are not supported
@@ -1191,7 +1073,7 @@ pub extern "system" fn CreateRemoteThreadEx(
     start: extern "system" fn(*mut c_void) -> u32,
     param: *mut c_void,
     flags: u32,
-    list: *const AttributeList,
+    list: *const super::attributes::AttributeList,
     thread_id: *mut u32,
 ) -> Handle {
     const CREATE_SUSPENDED: u32 = 0x4;
@@ -1202,17 +1084,10 @@ pub extern "system" fn CreateRemoteThreadEx(
         unsupported(b"kernel32.dll!CreateRemoteThreadEx(another process)", 0);
         return fail_with(ERROR_NOT_SUPPORTED, core::ptr::null_mut());
     }
-    if !list.is_null() {
-        // SAFETY: a list initialised by InitializeProcThreadAttributeList.
-        let l = unsafe { &*list };
-        let known = [PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR, PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY];
-        if let Some(&(other, ..)) =
-            l.entries[..l.count.min(l.capacity) as usize].iter().find(|e| !known.contains(&e.0))
-        {
-            unsupported(b"kernel32.dll!CreateRemoteThreadEx(attribute)", other as u64);
-            return fail_with(ERROR_NOT_SUPPORTED, core::ptr::null_mut());
-        }
-    }
+    let asked = match super::attributes::for_thread(list) {
+        Ok(asked) => asked,
+        Err(e) => return fail_with(e, core::ptr::null_mut()),
+    };
     // Suspended until the attributes are applied.
     let thread = super::CreateThread(
         security,
@@ -1225,27 +1100,16 @@ pub extern "system" fn CreateRemoteThreadEx(
     if thread.is_null() {
         return thread;
     }
-    if let Some((value, _)) = attribute(list, PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY) {
-        let affinity = value as *const super::processor::GroupAffinity;
-        if super::processor::SetThreadGroupAffinity(thread, affinity, core::ptr::null_mut())
-            == FALSE
-        {
-            // SAFETY: the thread just created (suspended).
-            unsafe { super::NtTerminateThread(thread as isize, 0) };
-            CloseHandle(thread);
-            return core::ptr::null_mut();
-        }
-    }
-    if let Some((value, _)) = attribute(list, PROC_THREAD_ATTRIBUTE_IDEAL_PROCESSOR) {
-        let ideal = value as *const super::processor::ProcessorNumber;
-        if super::processor::SetThreadIdealProcessorEx(thread, ideal, core::ptr::null_mut())
-            == FALSE
-        {
-            // SAFETY: the thread just created (suspended).
-            unsafe { super::NtTerminateThread(thread as isize, 0) };
-            CloseHandle(thread);
-            return core::ptr::null_mut();
-        }
+    let applied = asked.affinity.is_none_or(|affinity| {
+        super::processor::SetThreadGroupAffinity(thread, affinity, core::ptr::null_mut()) != FALSE
+    }) && asked.ideal.is_none_or(|ideal| {
+        super::processor::SetThreadIdealProcessorEx(thread, ideal, core::ptr::null_mut()) != FALSE
+    });
+    if !applied {
+        // SAFETY: the thread just created (suspended).
+        unsafe { super::NtTerminateThread(thread as isize, 0) };
+        CloseHandle(thread);
+        return core::ptr::null_mut();
     }
     if flags & CREATE_SUSPENDED == 0 {
         super::ResumeThread(thread);
@@ -1717,12 +1581,35 @@ pub extern "system" fn OpenThread(access: u32, inherit: Bool, id: u32) -> Handle
     h as Handle
 }
 
-/// SetProcessDEPPolicy: for 32-bit processes only; a 64-bit process (all
-/// of gala's: DEP is always on for them) gets ERROR_NOT_SUPPORTED, as
-/// documented.
+/// SetProcessDEPPolicy: DEP is always on in gala, for good, which a 32-bit
+/// program is told by ERROR_ACCESS_DENIED; a 64-bit one never has the
+/// choice (ERROR_NOT_SUPPORTED).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetProcessDEPPolicy(_flags: u32) -> Bool {
-    fail_with(ERROR_NOT_SUPPORTED, FALSE)
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    let error = if size_of::<usize>() == 8 { ERROR_NOT_SUPPORTED } else { ERROR_ACCESS_DENIED };
+    fail_with(error, FALSE)
+}
+
+/// GetProcessDEPPolicy(hProcess, *lpFlags, *lpPermanent): on, thunk
+/// emulation off, for good.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetProcessDEPPolicy(
+    process: Handle,
+    flags: *mut u32,
+    permanent: *mut Bool,
+) -> Bool {
+    match super::procinfo::dep_flags(process) {
+        Ok((on, for_good)) => {
+            // SAFETY: the caller's outputs.
+            unsafe {
+                flags.write(on);
+                permanent.write(Bool::from(for_good));
+            }
+            TRUE
+        }
+        Err(status) => fail(status, FALSE),
+    }
 }
 
 /// GetThreadIOPendingFlag(thread, &pending): whether the thread has I/O

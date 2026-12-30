@@ -420,6 +420,21 @@ fn chosen_aces(acl: &[u8], keep: impl Fn(u8) -> bool) -> Result<(Vec<u8>, usize)
     Ok((out, count))
 }
 
+/// An object's integrity level and its label's policy: its SACL's label,
+/// one that is not only for what inherits it, else Medium with
+/// no-write-up.
+pub fn label(d: &Descriptor) -> (u32, u32) {
+    let label = d.sacl.as_deref().and_then(|sacl| {
+        aces(sacl).find_map(|(kind, flags, ace)| {
+            if kind != MANDATORY_LABEL_ACE || flags & INHERIT_ONLY_ACE != 0 {
+                return None;
+            }
+            Some((ace_level(ace)?, u32_at(ace, 4).unwrap_or(NO_WRITE_UP)))
+        })
+    });
+    label.unwrap_or((super::token::MEDIUM_LEVEL, NO_WRITE_UP))
+}
+
 /// The integrity level a SYSTEM_MANDATORY_LABEL_ACE names.
 fn ace_level(ace: &[u8]) -> Option<u32> {
     super::token::label_level(&Sid::parse(ace.get(8..)?)?)
@@ -1267,21 +1282,11 @@ const NO_READ_UP: u32 = 2;
 const NO_EXECUTE_UP: u32 = 4;
 
 /// The rights the mandatory label bars `token` from: none at or above the
-/// object's level (its SACL's label, one that is not only for what
-/// inherits it, else Medium with no-write-up);
-/// below it, writing (the mapping's write rights, DELETE, WRITE_DAC,
+/// object's level (`label`); below it, writing (the mapping's write rights, DELETE, WRITE_DAC,
 /// WRITE_OWNER; not READ_CONTROL or SYNCHRONIZE) and what the label's
 /// policy adds (reading, executing).
 fn mandatory_barred(d: &Descriptor, token: &TokenData, mapping: &GenericMapping) -> u32 {
-    let label = d.sacl.as_deref().and_then(|sacl| {
-        aces(sacl).find_map(|(kind, flags, ace)| {
-            if kind != MANDATORY_LABEL_ACE || flags & INHERIT_ONLY_ACE != 0 {
-                return None;
-            }
-            Some((ace_level(ace)?, u32_at(ace, 4).unwrap_or(NO_WRITE_UP)))
-        })
-    });
-    let (level, policy) = label.unwrap_or((super::token::MEDIUM_LEVEL, NO_WRITE_UP));
+    let (level, policy) = label(d);
     if token.integrity_level() >= level {
         return 0;
     }

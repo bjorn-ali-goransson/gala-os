@@ -786,6 +786,35 @@ pub fn read_console(r: &mut Reader<'_>) -> (u32, bool) {
     (r.u32(), r.u32() != 0)
 }
 
+/// A POLICIES entry: the mitigation policies of process `pid`, each one's
+/// flags by its number, and the ids of its threads that make code though
+/// it gave that up.
+pub fn write_policies(
+    w: &mut Writer,
+    pid: u64,
+    words: &[u32],
+    threads: &[u64],
+) -> Result<(), AllocError> {
+    let e = w.begin_entry()?;
+    w.u64(pid)?;
+    w.table(words.len() as u32, 8)?;
+    for flags in words {
+        w.u64(u64::from(*flags))?;
+    }
+    w.table(threads.len() as u32, 8)?;
+    for tid in threads {
+        w.u64(*tid)?;
+    }
+    w.end_entry(e)
+}
+
+/// The process, its policies and the threads.
+pub fn read_policies<'a>(
+    r: &mut Reader<'a>,
+) -> (u64, super::record::Table<'a>, super::record::Table<'a>) {
+    (r.u64(), r.table(), r.table())
+}
+
 /// An IMAGE_SECTIONS entry: an image section (an executable or DLL),
 /// laid out again by the next kernel from its file and checked against
 /// `digest`.
@@ -800,6 +829,8 @@ pub struct ImageSectionRec<'a> {
     pub dynamic: u64,
     /// The file, from the volume root.
     pub path: Wide<'a>,
+    /// Its views never run (SEC_IMAGE_NO_EXECUTE; version 2).
+    pub no_execute: bool,
 }
 
 impl<'a> ImageSectionRec<'a> {
@@ -810,6 +841,7 @@ impl<'a> ImageSectionRec<'a> {
         w.u64(self.size)?;
         w.u64(self.dynamic)?;
         w.wide(path)?;
+        w.u32(u32::from(self.no_execute))?;
         w.end_entry(e)
     }
 
@@ -820,6 +852,7 @@ impl<'a> ImageSectionRec<'a> {
             size: r.u64(),
             dynamic: r.u64(),
             path: r.wide(),
+            no_execute: r.u32() != 0,
         }
     }
 }
@@ -1333,9 +1366,12 @@ mod tests {
             size: 0x9_0000,
             dynamic: 0x3ff7_fff0_0000,
             path: Wide(&[]),
+            no_execute: true,
         }
         .write(&mut w, &[], &wide("\\Windows\\System32\\kernel32.dll"))
         .unwrap();
+        section(&mut w, tag::POLICIES).unwrap();
+        write_policies(&mut w, 8, &[0, 2, 3], &[12]).unwrap();
         section(&mut w, tag::FILE_SECTIONS).unwrap();
         FileSectionRec { head: head(17), size: 0x1234, protect: 2, file: 9 }
             .write(&mut w, &[])
@@ -1490,14 +1526,18 @@ mod tests {
         let po =
             read_process_object(&mut rec.section(tag::PROCESS_OBJECTS).unwrap().entry().unwrap());
         assert_eq!(po, (13, 8));
+        let (pid, words, threads) =
+            read_policies(&mut rec.section(tag::POLICIES).unwrap().entry().unwrap());
+        let all = |t: record::Table<'_>| t.iter().map(|mut e| e.u64()).collect::<Vec<_>>();
+        assert_eq!((pid, all(words), all(threads)), (8, vec![0, 2, 3], vec![12]));
         let mut consoles = rec.section(tag::CONSOLES).unwrap();
         assert_eq!(read_console(&mut consoles.entry().unwrap()), (14, true));
         assert_eq!(read_console(&mut consoles.entry().unwrap()), (15, false));
         let i =
             ImageSectionRec::read(&mut rec.section(tag::IMAGE_SECTIONS).unwrap().entry().unwrap());
         assert_eq!(
-            (i.head.id, i.digest, i.size, i.dynamic),
-            (16, 0xfeed_beef, 0x9_0000, 0x3ff7_fff0_0000)
+            (i.head.id, i.digest, i.size, i.dynamic, i.no_execute),
+            (16, 0xfeed_beef, 0x9_0000, 0x3ff7_fff0_0000, true)
         );
         assert_eq!(i.path.to_vec().unwrap(), wide("\\Windows\\System32\\kernel32.dll"));
         let f =

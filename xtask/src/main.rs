@@ -2417,6 +2417,38 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_cputime_test", "x86/kernel32.dll", "Windows/SysWOW64"),
     ("wow64_cputime_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
     ("wow64_cputime_test", "user/bin/wow64_cputime_test.exe", "gala"),
+    ("mitigation_test", "ntdll.dll", "Windows/System32"),
+    ("mitigation_test", "kernel32.dll", "Windows/System32"),
+    ("mitigation_test", "advapi32.dll", "Windows/System32"),
+    ("mitigation_test", "msvcrt.dll", "Windows/System32"),
+    ("mitigation_test", "version.dll", "Windows/System32"),
+    ("mitigation_test", "user/bin/mitigation_test.exe", "gala"),
+    ("wow64_mitigation_test", "wow64.dll", "Windows/System32"),
+    ("wow64_mitigation_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/advapi32.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "x86/version.dll", "Windows/SysWOW64"),
+    ("wow64_mitigation_test", "user/bin/wow64_mitigation_test.exe", "gala"),
+    ("startattr_test", "ntdll.dll", "Windows/System32"),
+    ("startattr_test", "kernel32.dll", "Windows/System32"),
+    ("startattr_test", "msvcrt.dll", "Windows/System32"),
+    ("startattr_test", "user/bin/startattr_test.exe", "gala"),
+    ("wow64_startattr_test", "wow64.dll", "Windows/System32"),
+    ("wow64_startattr_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_startattr_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_startattr_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_startattr_test", "user/bin/wow64_startattr_test.exe", "gala"),
+    ("procinfo_test", "ntdll.dll", "Windows/System32"),
+    ("procinfo_test", "kernel32.dll", "Windows/System32"),
+    ("procinfo_test", "msvcrt.dll", "Windows/System32"),
+    ("procinfo_test", "user/bin/procinfo_test.exe", "gala"),
+    ("wow64_procinfo_test", "wow64.dll", "Windows/System32"),
+    ("wow64_procinfo_test", "x86/ntdll.dll", "Windows/SysWOW64"),
+    ("wow64_procinfo_test", "x86/kernel32.dll", "Windows/SysWOW64"),
+    ("wow64_procinfo_test", "x86/msvcrt.dll", "Windows/SysWOW64"),
+    ("wow64_procinfo_test", "user/bin/wow64_procinfo_test.exe", "gala"),
     ("dllpath_test", "ntdll.dll", "Windows/System32"),
     ("dllpath_test", "kernel32.dll", "Windows/System32"),
     ("dllpath_test", "user32.dll", "Windows/System32"),
@@ -15362,6 +15394,51 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=wow64_cputime_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["wow64_cputime_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // What a program gives up for good, by itself or by how it was
+        // started, and what that blocks (user/mitigation_test, mingw).
+        name: "mitigation_test",
+        cmdline: "qemu_exit run=mitigation_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["mitigation_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_mitigation_test",
+        cmdline: "qemu_exit run=wow64_mitigation_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_mitigation_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Start-up attributes: their sizes and errors, and which handles
+        // a child gets (user/startattr_test, mingw).
+        name: "startattr_test",
+        cmdline: "qemu_exit run=startattr_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["startattr_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_startattr_test",
+        cmdline: "qemu_exit run=wow64_startattr_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_startattr_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // Memory priorities, absolute priorities and power throttling of
+        // processes and threads (user/procinfo_test, mingw).
+        name: "procinfo_test",
+        cmdline: "qemu_exit run=procinfo_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["procinfo_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same built for x86, through WOW64.
+        name: "wow64_procinfo_test",
+        cmdline: "qemu_exit run=wow64_procinfo_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["wow64_procinfo_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // Where the loader looks for a library (SetDllDirectory's, the

@@ -41,6 +41,7 @@ mod actctx;
 mod ansi;
 mod appmodel;
 mod atom;
+mod attributes;
 mod buf;
 mod calendar;
 // The code page tables the converters and GetStringTypeW work from.

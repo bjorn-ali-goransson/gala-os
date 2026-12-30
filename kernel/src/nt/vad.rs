@@ -642,6 +642,29 @@ impl Vad {
         Ok((old, start, end - start))
     }
 
+    /// Whether the protection `protect` on `[base, base + size)` would make
+    /// code of what is none: it lets something run that can be written
+    /// too, or that cannot run now. (A range `protect` refuses makes none.)
+    pub fn makes_code(&self, base: u64, size: u64, protect: u32) -> bool {
+        let Ok(new) = access_of(protect) else { return false };
+        if !new.execute || new.write {
+            return new.execute;
+        }
+        let Ok((mut at, end)) = page_round(base, size.max(1)) else { return false };
+        while at < end {
+            match self.at(at) {
+                Some(p) if p.state.committed => {
+                    if !access_of(p.state.protect).is_ok_and(|now| now.execute) {
+                        return true;
+                    }
+                    at = p.run.end;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The page containing `addr`, if it is in a reservation, and the pages
     /// around it in the same state: all a page fault asks, in one search.
     pub fn at(&self, addr: u64) -> Option<At> {

@@ -16,7 +16,7 @@ use super::super::security::{
 };
 use super::super::status::NtStatus;
 use super::super::thread;
-use super::super::token::{LOCAL_SYSTEM, Sid, TOKEN_MAPPING, TokenData};
+use super::super::token::{LOCAL_SYSTEM, MEDIUM_LEVEL, Sid, TOKEN_MAPPING, TokenData};
 use super::Call;
 use crate::fs::ramfs::NodeId;
 
@@ -277,6 +277,18 @@ struct Step {
     directory: bool,
     program: bool,
     anchor: Option<&'static Anchor>,
+}
+
+/// The integrity level of file `node` (`security::label`).
+pub fn file_level(node: NodeId) -> Result<u32, NtStatus> {
+    // Most images are the boot's, which have no label.
+    let plain = file::with_fs(|fs| {
+        fs.node(node).is_some_and(|n| n.security.is_none() && n.is_program_file())
+    });
+    if plain {
+        return Ok(MEDIUM_LEVEL);
+    }
+    Ok(security::label(&node_descriptor(node)?).0)
 }
 
 /// The descriptor of file system node `node`: its own, else (a boot

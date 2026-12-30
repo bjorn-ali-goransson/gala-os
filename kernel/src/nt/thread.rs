@@ -146,6 +146,13 @@ pub struct NtThread {
     /// at the process's next processor in turn (`default_ideal`); not
     /// carried across a kernel handover (it starts there again).
     ideal: AtomicU32,
+    /// ThreadDynamicCodePolicy: it makes code though its process gave
+    /// that up but for such threads (nt::mitigation).
+    makes_code: core::sync::atomic::AtomicBool,
+    /// Its base priority was set as such (ThreadActualBasePriority), not
+    /// by an increment: 1 and 15 are then not the saturated ones.
+    pub base_as_such: core::sync::atomic::AtomicBool,
+    pub hints: super::hints::Hints,
     /// NtContinue's account: how many contexts it has resumed, the last
     /// address it resumed at, and how many resumes in a row went there.
     /// `notes` above sees only the exceptions the kernel delivered. An
@@ -551,12 +558,12 @@ pub fn base_priority(increment: i32) -> Option<i32> {
 
 /// The ThreadBasePriority increment a base priority was set from (its
 /// inverse): what THREAD_BASIC_INFORMATION.BasePriority reports. The
-/// saturated bases (15, 1) give the increments that set them (15, -15);
-/// what Windows reports for those is not measured.
-pub fn base_increment(base: i32) -> i32 {
+/// saturated bases (15, 1) give the increments that set them (15, -15),
+/// but where the base was set `as_such` (`procinfo_test`).
+pub fn base_increment(base: i32, as_such: bool) -> i32 {
     match base {
-        15 => 15,
-        1 => -15,
+        15 if !as_such => 15,
+        1 if !as_such => -15,
         base => base - PROCESS_BASE_PRIORITY,
     }
 }
@@ -675,6 +682,16 @@ impl NtThread {
     /// ThreadIdealProcessor.
     pub fn ideal_processor(&self) -> u32 {
         self.ideal.load(Ordering::Relaxed)
+    }
+
+    /// ThreadDynamicCodePolicy.
+    pub fn makes_code(&self) -> bool {
+        self.makes_code.load(Ordering::Relaxed)
+    }
+
+    /// Sets ThreadDynamicCodePolicy (allowed by the caller).
+    pub fn set_makes_code(&self, on: bool) {
+        self.makes_code.store(on, Ordering::Relaxed);
     }
 
     /// Sets ThreadIdealProcessor (validated by the caller); the previous one.
@@ -1003,6 +1020,9 @@ fn create_inner(
         entered: core::sync::atomic::AtomicBool::new(false),
         io_pending: AtomicU32::new(0),
         ideal: AtomicU32::new(default_ideal(ordinal)),
+        makes_code: core::sync::atomic::AtomicBool::new(false),
+        base_as_such: core::sync::atomic::AtomicBool::new(false),
+        hints: super::hints::Hints::new(process.hints.memory_priority()),
         continues: AtomicU64::new(0),
         continued_at: AtomicU64::new(0),
         same_continues: AtomicU64::new(0),
@@ -1917,6 +1937,9 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         entered: core::sync::atomic::AtomicBool::new(false),
         io_pending: AtomicU32::new(0),
         ideal: AtomicU32::new(default_ideal(a.ordinal)),
+        makes_code: core::sync::atomic::AtomicBool::new(false),
+        base_as_such: core::sync::atomic::AtomicBool::new(false),
+        hints: super::hints::Hints::new(super::hints::MEMORY_PRIORITY_NORMAL),
         continues: AtomicU64::new(0),
         continued_at: AtomicU64::new(0),
         same_continues: AtomicU64::new(0),
@@ -2729,7 +2752,8 @@ mod tests {
         assert_eq!(base_priority(-15), Some(1));
         assert_eq!(base_priority(3), None);
         for increment in [-15, -2, -1, 0, 1, 2, 15] {
-            assert_eq!(base_priority(increment).map(base_increment), Some(increment));
+            let base = base_priority(increment).unwrap();
+            assert_eq!(base_increment(base, false), increment);
         }
     }
 

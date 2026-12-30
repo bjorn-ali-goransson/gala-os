@@ -4546,6 +4546,7 @@ one flat structure, 120 bytes plus the extensions its flags name:
 | 168, 176 | with flag 256: STARTUPINFO.lpDesktop (UTF-16, `station\desktop` or `desktop`), length in characters ("Window stations and desktops") |
 | 184, 192 | with flag 512: SetDllDirectory's directory in the caller, length in characters: the child's parameters' DllPath, which its loader searches too (`dllpath_test`) |
 | 200, 208 | with flag 1024: PROC_THREAD_ATTRIBUTE_JOB_LIST, count: jobs the child joins ("Job objects"); flag 2048: CREATE_BREAKAWAY_FROM_JOB |
+| 216, 224, 232 | with flag 4096: the 128 bits of PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, the 32 of PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY ("Mitigation policies") |
 
 - **Search** (kernel32): a program named without a directory is searched
   for as CreateProcess documents: the caller's executable's directory,
@@ -4588,14 +4589,27 @@ one flat structure, 120 bytes plus the extensions its flags name:
   handles (OBJ_INHERIT, i.e. bInheritHandle in the SECURITY_ATTRIBUTES)
   at the same values, and the three standard handles at their values
   whatever the inherit flag (console handles are shared, as with
-  Windows' console). With flag 4 only the listed inheritable handles are
-  inherited (kernel32 reads STARTUPINFOEXW's attribute list with
-  EXTENDED_STARTUPINFO_PRESENT; Go's os/exec relies on it, since a child
-  holding another pipe's write end keeps that pipe from reaching end of
-  file). UpdateProcThreadAttribute accepts the handle list, job list,
-  group affinity, ideal processor and pseudo console; other attributes fail
-  (ledger). The attribute list's layout is gala's own (programs only see
-  its size).
+  Windows' console). With flag 4 only the listed handles are inherited
+  (Go's os/exec relies on it, since a child holding another pipe's write
+  end keeps that pipe from reaching end of file): each may be there once,
+  must be one of the parent's and inheritable, and bInheritHandles must
+  be TRUE, else ERROR_INVALID_PARAMETER; with NULL among them the child
+  inherits nothing.
+- **Start-up attributes** (kernel32's `attributes.rs`; `startattr_test`,
+  `wow64_startattr_test`): a PROC_THREAD_ATTRIBUTE_LIST is as long as
+  Windows' (24 and 24 for each attribute, x86 20 and 12), and its errors
+  come in Windows' order: arguments (87), a full list (31), no such
+  attribute (50), one there already (698), a wrong size (24). It keeps
+  the address of a value, which is read when the list is used.
+  EXTENDED_STARTUPINFO_PRESENT wants STARTUPINFOEX's size in `cb`,
+  exactly. `ATTRIBUTES` says which attributes there are and which gala
+  does: the handle and job lists, both policies, the pseudo console, a
+  thread's affinity and processor, and those that ask for what gala does
+  anyway (the preferred node, the component filter, the policies about
+  packages). The others are refused with ERROR_NOT_SUPPORTED and a row in
+  the ledger (`kernel32.dll!UpdateProcThreadAttribute(attribute)`): the
+  parent process, security capabilities, the protection level, the
+  machine type, win32k filters, the audit policy.
 - **C runtime descriptors** (flag 8): stored as the child's
   RTL_USER_PROCESS_PARAMETERS.RuntimeData (0xe0); GetStartupInfo returns
   them ("msvcrt").
@@ -4609,6 +4623,66 @@ one flat structure, 120 bytes plus the extensions its flags name:
   (unless flag 16 gives one). Its window station and desktop: an
   inherited window station handle's, else lpDesktop's (flag 256), else
   the caller's ("Window stations and desktops").
+
+### Mitigation policies
+
+What a program gives up for good, so that whoever takes it over has less
+to work with: `nt::mitigation`, a word of flags per policy
+(PROCESS_MITIGATION_POLICY's number) in `Process::mitigation`. The rules
+are Windows 11's as measured (`mitigation_test`, `wow64_mitigation_test`).
+
+- **By itself** (SetProcessMitigationPolicy; class 52,
+  ProcessMitigationPolicy, { policy, flags }; a program changes its own
+  only): a flag that restricts stays once it is on, one that loosens a
+  restriction does not come later, a policy's audit flag goes when the
+  policy itself comes. DEP is always on, for good (class 34,
+  ProcessExecuteFlags).
+- **At the start** (`given`): the two attributes' options, of which
+  CreateProcess refuses impossible values, on top of what the creator
+  passes on (`inherited`): no window and drawing calls, no file system
+  controls, the three about images, no following of others' links. Child
+  processes are not passed on: a program with that policy has none.
+- **What the kernel holds a program to**, by the policies of the process
+  that calls, whatever process it calls for:
+  - *new code* (2): NtAllocateVirtualMemory and NtProtectVirtualMemory to
+    an executable protection and views of data to run from are
+    STATUS_DYNAMIC_CODE_BLOCKED (ERROR_DYNAMIC_CODE_BLOCKED, 1655). An
+    image's code stays code until it is made something else, and is never
+    made writable (`Vad::makes_code`). Where the policy lets threads opt
+    out, one does so for itself (thread class 42);
+  - *file system controls* (4, bit 4): STATUS_ACCESS_DENIED for files,
+    not for pipes;
+  - *images* (10): no view of an image with a label below medium, nor of
+    one that is another machine's, STATUS_ACCESS_DENIED, unless its pages
+    never run. For gala the files of a Linux distribution are another
+    machine's, by whichever path they were opened (`wslfs::holds`).
+    PreferSystem32Images is ntdll's: it asks once, at the program's start
+    ("ntdll: the loader");
+  - *child processes* (13): NtCreateUserProcess's counterpart is
+    STATUS_CHILD_PROCESS_BLOCKED (ERROR_CHILD_PROCESS_BLOCKED, 367), once
+    the program to start was found.
+- **What is only kept and shown**, each with a ledger row `mitigation
+  policy` when a program asks for it (`NOT_HELD`): addresses moved about,
+  exceptions for invalid handles, no window calls, control flow guard,
+  signed images only, processor side channels, redirections, and audits.
+  A program that turns randomisation on is not told that it is
+  (`ASLR`'s first and third bits are off). There is nothing to hold it to
+  for extension points and for fonts from outside the system, for gala
+  has neither.
+- **A kernel handover** carries them (section POLICIES, with the threads
+  that opted out), and refuses a next kernel that does not know them.
+- **In the logs**: `mitigation: pid N (x.exe) starts with ...`, each
+  refusal with what was refused, the events `mitigation`, and the
+  policies in the state dump's process lines (OBSERVABILITY).
+
+A memory priority, an absolute thread priority and what may be throttled
+to save power (Set- and GetProcessInformation, Set- and
+GetThreadInformation; the services' process classes 39 and 77, thread
+classes 24, 25 and 49; `nt::hints`) are kept by the kernel, for other
+processes too, checked by Windows' rules and told back
+(`procinfo_test`, `wow64_procinfo_test`). A process passes its memory
+priority on to its threads and children. gala's memory manager and
+scheduler act on none of them, and a kernel handover starts them afresh.
 
 ### Process lifetime, OpenProcess and process lists
 
@@ -5625,7 +5699,11 @@ address-space teardown never free.
   keep an `ImageLayout`: the file laid out at its RVAs, with a
   Windows-style protection per page (writable sections are WRITECOPY).
   Non-PE files fail with STATUS_INVALID_IMAGE_NOT_MZ. PE32 images are
-  accepted (ntdll loads only IL-only ones: "ntdll: the loader").
+  accepted (ntdll loads only IL-only ones: "ntdll: the loader"). One made
+  with SEC_IMAGE_NO_EXECUTE is there to be looked at (LoadLibraryEx's
+  AS_DATAFILE and AS_IMAGE_RESOURCE): it and its views take PAGE_READONLY
+  alone (STATUS_INVALID_PAGE_PROTECTION), every page of a view can only
+  be read, and nothing in it becomes executable (`mitigation_test`).
 - **Image cache**: `section::image_layout(node)` returns the laid-out
   image of a file, cached by node and content version: every layout in
   use (held by a section or process) and up to 16 unused ones, the least
@@ -8067,7 +8145,10 @@ reads like a gap in the DLL and not a gap in the list.
   kernel32's AddDllDirectory, up to 16, kept by the loader), SYSTEM32;
   DEFAULT_DIRS is all three; SetDllDirectory's directory is not used
   then (numpy finds the OpenBLAS in `numpy.libs` through
-  os.add_dll_directory so).
+  os.add_dll_directory so). A program started with the image policy
+  PreferSystem32Images has System32 before all other directories, where
+  it is among those searched at all; one that sets the policy itself has
+  not (`SYSTEM_FIRST`, asked for once at the start; `mitigation_test`).
 - **The loader follows a manifest** (`contexts.rs`; `sxs_test`,
   `wow64_sxs_test`): a bare name, imported or loaded or asked a handle of,
   is first looked up in the thread's active activation context, then in
@@ -8960,9 +9041,15 @@ ntdll imports.
   file alone and fails with ERROR_ACCESS_DENIED, as for a standard user
   (no boot-time renames; recorded). CreateFileW adds DELETE access for
   FILE_FLAG_DELETE_ON_CLOSE (NtCreateFile refuses the option without it).
-- **Security attributes**: CreateFileMappingW passes the
-  SECURITY_ATTRIBUTES' descriptor on to NtCreateSection, named or not
-  (the kernel keeps a given descriptor on unnamed objects too).
+- **CreateFileMappingW** passes the SECURITY_ATTRIBUTES' descriptor on
+  to NtCreateSection, named or not (the kernel keeps a given descriptor
+  on unnamed objects too), and the SEC_ flags in the protection's upper
+  bits as the section's kind (none is SEC_COMMIT; images too, of either
+  sort). Its handle has the rights the protection stands for, no more:
+  to read always, to write for the two READWRITE ones, to execute for
+  the four EXECUTE ones. A view that asks for more fails by the handle
+  (ERROR_ACCESS_DENIED), before the protection is looked at
+  (`kernel32_system_test`).
 - **Version resource**: kernel32.dll carries a VS_VERSION_INFO with the
   pinned build, 10.0.26100.<UBR of the registry seed> (`build.rs` writes
   the .res); programs read the system's version from it.
@@ -8982,10 +9069,9 @@ ntdll imports.
   class only (64-bit; the other capture flags are recorded and not
   taken).
 - **Process and system queries** (what Chromium's start-up asks):
-  mitigation policies kept per process and read back (not enforced),
-  Get/SetProcessInformation (memory priority, power throttling,
-  protection level none, machine x64), SetThreadInformation,
-  HeapSetInformation/GetProcessHeaps/HeapLock, K32QueryWorkingSetEx
+  mitigation policies, memory priorities and power throttling
+  ("Mitigation policies"), GetProcessInformation's protection level
+  (none) and machine, HeapSetInformation/GetProcessHeaps/HeapLock, K32QueryWorkingSetEx
   (committed pages are valid), power requests, ProcessIdToSessionId,
   GetActive/MaximumProcessorCount, GetTempFileName, WaitOnAddress and
   WakeByAddress* (over ntdll's `address_wait.rs`: waiters on a list,
@@ -23293,7 +23379,7 @@ fields, handles sign-extended). The compiler's runtime symbols (`memcpy`, `__aul
 raw-dylib import does not define the symbol the compiler calls on x86.
 Its x86 answers: GetSystemInfo PROCESSOR_ARCHITECTURE_INTEL with the
 process's range (wow64.dll's SystemBasicInformation), GetNativeSystemInfo
-AMD64, GetSystemDirectory SysWOW64. Done too: the 32-bit msvcrt
+AMD64, GetSystemDirectory System32. Done too: the 32-bit msvcrt
 (`user/msvcrt` built for i686, "msvcrt": the `va_list` slots, the cdecl
 variadic entry points, the x86 jump buffer and SEH unwinding of
 longjmp, the x87 control word, FILE/lconv/STARTUPINFO with 4-byte
@@ -23478,6 +23564,16 @@ under their own names: `testdll32.dll`).
   names Sysnative (kernel32's pseudo console host, conhost.exe). Not
   redirected yet: names relative to a RootDirectory handle (wow64.dll
   would need the handle's full name).
+- **Names of modules**: a 32-bit program knows the system's DLLs by
+  `<Windows>\System32\...`: in the loader's list, GetModuleFileName and
+  toolhelp, and also when it loads one by its SysWOW64 path (`known_as`;
+  a `\\?\` path keeps what it says). So the 32-bit ntdll searches
+  System32 like the 64-bit one and lets the redirector find the file. The
+  loader's own opens are redirected whatever the thread has asked for
+  (`redirected`), so that LoadLibrary works in a thread that switched the
+  redirector off; its LOAD_LIBRARY_AS_DATAFILE is an ordinary open and
+  reads the 64-bit file then. The name of the file behind a view
+  (GetMappedFileName) is SysWOW64's (`wow64_dllpath_test`).
 - **Registry**: the 32-bit view (`HKLM\Software\Wow6432Node` and the
   other redirected keys of "Registry Keys Affected by WOW64", shared keys
   left alone) in the kernel's registry, chosen per open by the caller (a
@@ -30893,6 +30989,7 @@ skipped (the rest). Full rules: "Versions and negotiation".
 | 38 | LEASE | the card's DHCP lease and its client's renew, rebind and expiry deadlines (optional, written whenever the client holds a lease, programs or not): the next kernel's client goes on with it ("The stack", DHCP) |
 | 39 | BOOT_VOLUME | the partition the boot files came from (`boot::BootVolume`: GPT disk and partition GUIDs and index, or MBR, CD, network; optional, written whenever the kernel knows it): the next kernel serves an installed disk's boot table from it ("The boot volume") |
 | 40 | RELEASE | (physical address, length) of the signed manifest of the release the next kernel is (optional; kept pages, `KEPT`-style carved out of the map): written when the updater staged a release, or when this kernel itself came by an update; the next kernel verifies it with its own key, checks that its own image is listed, and runs as that release ("The updater") |
+| 41 | POLICIES | REQUIRED, written only when a program gave something up: per process its mitigation policies (a word each, by their number) and the ids of the threads that may make code all the same ("Mitigation policies"). A policy more is a new version that must be read |
 
 #### Memory
 
@@ -31127,7 +31224,7 @@ older entries).
 | 15-23 | EVENTS, SEMAPHORES, MUTANTS, TIMERS, SECTIONS, FILES, IO_COMPLETIONS, EXITED_THREADS, PROCESS_OBJECTS | per object: id, name (re-linked in the namespace when its directory is a permanent one), state: signal, count and maximum, owner thread and count, due tick and period, size/protection/attributes and frames (pagefile-backed), volume path, rights, share access, options and position (opened again), queued packets, exit status and times, the process |
 | 24 | CONSOLES | console input/output objects (no state) |
 | 25 | HANDLES | per process: (handle value, object id, granted access, attributes) |
-| 26 | IMAGE_SECTIONS | per image section (an executable or DLL): id, name, the digest of its layout (`ImageLayout::digest`, FNV-1a over the laid-out bytes and the base), size, the image's alternative base (0: none), the file's volume path. The next kernel lays the file out again (the image cache; the system ntdll's own section when it is that file), refuses a different digest (STATUS_INVALID_IMAGE_HASH) and takes the alternative base again (`adopt_dynamic`: later ones are handed out below it) |
+| 26 | IMAGE_SECTIONS | per image section (an executable or DLL): id, name, the digest of its layout (`ImageLayout::digest`, FNV-1a over the laid-out bytes and the base), size, the image's alternative base (0: none), the file's volume path. The next kernel lays the file out again (the image cache; the system ntdll's own section when it is that file), refuses a different digest (STATUS_INVALID_IMAGE_HASH) and takes the alternative base again (`adopt_dynamic`: later ones are handed out below it); v2: whether its views never run (SEC_IMAGE_NO_EXECUTE) |
 | 27 | FILE_SECTIONS | per data section on a file: id, name, size, protection, the file object's id (FILES): mapped again from the file. Only read-only or copy-on-write sections (a writable view's writes are in the file's pages, which the next kernel reads again from the disk or the boot module) |
 | 28, 29 | PIPES, PIPE_ENDS | per pipe: its number, the instance's name if clients can still open it, max instances, type, quotas, connection state and generation, both directions' queued bytes and message lengths; v2: the quotas as asked for, the time WaitNamedPipe waits by default, the processes at the two ends (an older writer's: the queues' quotas, 50 ms, none); per end object: the pipe, server or client, its connection, synchronous, read mode, notification modes. Waiting threads make their calls again |
 | 30 | KEYED_EVENTS | keyed event objects (id, name); their unpaired waiters make their calls again |
@@ -31365,7 +31462,7 @@ format differs; every format change follows these rules. Code
   next kernel's file passes R8's check (`version::trusted`, "Chain of
   trust"), parses as a kernel ELF, and its note is read and logged
   (`handover: gala hands over to gala-next (record framing 1-1, image
-  layout 1, extended state 0xe7, 40 section kinds; with programs)`).
+  layout 1, extended state 0xe7, 41 section kinds; with programs)`).
   Then, before any thread is stopped, `version::agree`: the framing this
   kernel writes is in the target's range; with programs, the same image
   layout version; every REQUIRED section this kernel would write is

@@ -14,12 +14,14 @@ use super::abi::{
     nt_get_context_thread, nt_set_context_thread,
 };
 use super::file;
+use super::mitigation;
 use super::namespace;
 use super::object::{
     DIRECTORY_CREATE_OBJECT, DIRECTORY_TRAVERSE, EVENT_MODIFY_STATE, EVENT_QUERY_STATE, Event,
     EventType, Handle, HandleEntry, KObject, NamePin, ObjectBody, ObjectRef, PROCESS_ALL_ACCESS,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE, SYNCHRONIZE,
-    THREAD_ALL_ACCESS, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_TERMINATE,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    PROCESS_TERMINATE, SYNCHRONIZE, THREAD_ALL_ACCESS, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SUSPEND_RESUME, THREAD_TERMINATE,
 };
 use super::object::{OBJ_OWN_CLOSE, OBJ_PROTECT_CLOSE};
 use super::object::{SECTION_MAP_EXECUTE, SECTION_MAP_READ, SECTION_MAP_WRITE, SECTION_QUERY};
@@ -813,6 +815,12 @@ impl Call<'_> {
 
     fn write_u64(&self, addr: u64, value: u64) -> Result<(), NtStatus> {
         self.process.write_u64(addr, value).map_err(|_| NtStatus::ACCESS_VIOLATION)
+    }
+
+    fn read_u32(&self, addr: u64) -> Result<u32, NtStatus> {
+        let mut v = [0u8; 4];
+        self.process.read(addr, &mut v).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
+        Ok(u32::from_le_bytes(v))
     }
 
     fn write_u32(&self, addr: u64, value: u32) -> Result<(), NtStatus> {
@@ -1654,11 +1662,22 @@ fn nt_allocate_virtual_memory(call: &mut Call<'_>) -> NtStatus {
     if zero_bits > 53 {
         return NtStatus::INVALID_PARAMETER_3;
     }
+    if vad::access_of(protect).is_ok_and(|a| a.execute) && !mitigation::may_make_code(&call.process)
+    {
+        return no_new_code(call, format_args!("allocating {size:#x} bytes to run from"));
+    }
     // TODO: honour ZeroBits (address limit) when non-zero.
     let (base, size) = tri!(vm::allocate(&target, base, size, kind, protect));
     tri!(call.write_u64(base_ptr, base));
     tri!(call.write_u64(size_ptr, size));
     NtStatus::SUCCESS
+}
+
+/// The caller's process gave up making code (nt::mitigation): it is kept
+/// from `what`.
+fn no_new_code(call: &Call<'_>, what: core::fmt::Arguments<'_>) -> NtStatus {
+    mitigation::refused(&call.process, mitigation::DYNAMIC_CODE, what);
+    NtStatus::DYNAMIC_CODE_BLOCKED
 }
 
 /// NtFreeVirtualMemory(ProcessHandle, *BaseAddress, *RegionSize, FreeType)
@@ -1685,7 +1704,13 @@ fn nt_protect_virtual_memory(call: &mut Call<'_>) -> NtStatus {
     let (new, old_ptr) = (arg!(call, 3) as u32, arg!(call, 4));
     let base = tri!(call.read_u64(base_ptr));
     let size = tri!(call.read_u64(size_ptr));
-    let (old, base, size) = tri!(vm::protect(&target, base, size, new));
+    let new_code = mitigation::may_make_code(&call.process);
+    let (old, base, size) = match vm::protect(&target, base, size, new, new_code) {
+        Err(NtStatus::DYNAMIC_CODE_BLOCKED) => {
+            return no_new_code(call, format_args!("protection {new:#x} at {base:#x}"));
+        }
+        r => tri!(r),
+    };
     tri!(call.write_u64(base_ptr, base));
     tri!(call.write_u64(size_ptr, size));
     tri!(call.write_u32(old_ptr, old));
@@ -4342,6 +4367,21 @@ fn nt_query_information_thread(call: &mut Call<'_>) -> NtStatus {
     let ObjectBody::Thread(t) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     match class {
         0 => {}
+        THREAD_DYNAMIC_CODE_POLICY | THREAD_PAGE_PRIORITY | THREAD_ACTUAL_BASE_PRIORITY => {
+            if length != 4 {
+                return NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            let v = match class {
+                THREAD_DYNAMIC_CODE_POLICY => u32::from(t.makes_code()),
+                THREAD_PAGE_PRIORITY => t.hints.memory_priority(),
+                _ => t.priority.lock().1 as u32,
+            };
+            return call.return_info(&v.to_le_bytes(), buffer, length, ret_ptr);
+        }
+        THREAD_POWER_THROTTLING => {
+            tri!(entry.require(THREAD_QUERY_INFORMATION));
+            return throttling_of(call, &t.hints, buffer, length, ret_ptr);
+        }
         THREAD_TIMES => {
             let times = kernel_user_times(t.create_time, *t.exit_time.lock(), t.cpu_times());
             return call.return_info(&times, buffer, length, ret_ptr);
@@ -4421,9 +4461,54 @@ fn nt_query_information_thread(call: &mut Call<'_>) -> NtStatus {
     b[40..44].copy_from_slice(&priority.to_le_bytes());
     // BasePriority is the increment over the process's base (Windows 11
     // 25H2: 1 after ThreadBasePriority 1), the saturated ones as set.
-    let increment = super::thread::base_increment(base);
+    let as_such = t.base_as_such.load(core::sync::atomic::Ordering::Relaxed);
+    let increment = super::thread::base_increment(base, as_such);
     b[44..48].copy_from_slice(&increment.to_le_bytes());
     call.return_info(&b, buffer, length, ret_ptr)
+}
+
+/// PROCESS_POWER_THROTTLING_STATE and THREAD_POWER_THROTTLING_STATE
+/// { Version, ControlMask, StateMask }: the caller says which version it
+/// knows, 1.
+fn throttling_of(
+    call: &Call<'_>,
+    hints: &super::hints::Hints,
+    buffer: u64,
+    length: u64,
+    ret_ptr: u64,
+) -> NtStatus {
+    if length != 12 {
+        return NtStatus::INFO_LENGTH_MISMATCH;
+    }
+    if tri!(call.read_u32(buffer)) != 1 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let mut out = [0u8; 12];
+    for (to, v) in out.chunks_exact_mut(4).zip(hints.throttling()) {
+        to.copy_from_slice(&v.to_le_bytes());
+    }
+    call.return_info(&out, buffer, length, ret_ptr)
+}
+
+/// Sets it: `known` are the bits there are. A thread's may leave the
+/// version at 0.
+fn set_throttling(
+    call: &Call<'_>,
+    hints: &super::hints::Hints,
+    (buffer, length): (u64, u32),
+    known: u32,
+    version_0: bool,
+) -> NtStatus {
+    if length != 12 {
+        return NtStatus::INFO_LENGTH_MISMATCH;
+    }
+    let version = tri!(call.read_u32(buffer));
+    if version != 1 && !(version_0 && version == 0) {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let (control, state) = (tri!(call.read_u32(buffer + 4)), tri!(call.read_u32(buffer + 8)));
+    tri!(hints.set_throttling(control, state, known));
+    NtStatus::SUCCESS
 }
 
 /// KERNEL_USER_TIMES { CreateTime, ExitTime, KernelTime, UserTime }, the
@@ -4453,7 +4538,12 @@ const THREAD_IS_IO_PENDING: u64 = 16;
 const THREAD_HIDE_FROM_DEBUGGER: u64 = 17;
 const THREAD_IS_TERMINATED: u64 = 20;
 const THREAD_WOW64_CONTEXT: u64 = 29;
+const THREAD_PAGE_PRIORITY: u64 = 24;
+const THREAD_ACTUAL_BASE_PRIORITY: u64 = 25;
 const THREAD_NAME_INFORMATION: u64 = 38;
+const THREAD_DYNAMIC_CODE_POLICY: u64 = 42;
+const THREAD_POWER_THROTTLING: u64 = 49;
+const THREAD_QUERY_INFORMATION: u32 = 0x0040;
 const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
 /// The longest thread name kept, in characters.
 const MAX_THREAD_NAME: usize = 256;
@@ -4496,12 +4586,25 @@ fn nt_set_information_thread(call: &mut Call<'_>) -> NtStatus {
         *t.name.lock() = name;
         return NtStatus::SUCCESS;
     }
-    let object = tri!(entry.require(THREAD_SET_INFORMATION));
+    // The base priority itself takes less.
+    let need = if class == THREAD_ACTUAL_BASE_PRIORITY
+        && entry.access & THREAD_SET_LIMITED_INFORMATION != 0
+    {
+        THREAD_SET_LIMITED_INFORMATION
+    } else {
+        THREAD_SET_INFORMATION
+    };
+    let object = tri!(entry.require(need));
     let ObjectBody::Thread(t) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
+    if class == THREAD_POWER_THROTTLING {
+        // THREAD_POWER_THROTTLING_EXECUTION_SPEED.
+        return set_throttling(call, &t.hints, (buffer, length), 1, true);
+    }
     let need = match class {
         THREAD_HIDE_FROM_DEBUGGER => 0,
         THREAD_PRIORITY | THREAD_BASE_PRIORITY | THREAD_IDEAL_PROCESSOR => 4,
-        THREAD_IDEAL_PROCESSOR_EX => 4,
+        THREAD_IDEAL_PROCESSOR_EX | THREAD_DYNAMIC_CODE_POLICY => 4,
+        THREAD_PAGE_PRIORITY | THREAD_ACTUAL_BASE_PRIORITY => 4,
         THREAD_AFFINITY_MASK => 8,
         _ => return NtStatus::INVALID_INFO_CLASS,
     };
@@ -4532,10 +4635,28 @@ fn nt_set_information_thread(call: &mut Call<'_>) -> NtStatus {
         return NtStatus::ACCESS_VIOLATION;
     }
     let value = i32::from_le_bytes(v);
+    if class == THREAD_DYNAMIC_CODE_POLICY {
+        // A thread's own choice, by its pseudo handle: whether to make
+        // code though its process gave that up (nt::mitigation), where it
+        // left its threads the choice.
+        const CURRENT_THREAD: u64 = -2i64 as u64;
+        if arg!(call, 0) != CURRENT_THREAD || !matches!(value, 0 | 1) {
+            return NtStatus::INVALID_PARAMETER;
+        }
+        if value == 1 && !call.process.mitigation.threads_may_opt_out() {
+            return NtStatus::ACCESS_DENIED;
+        }
+        t.set_makes_code(value == 1);
+        return NtStatus::SUCCESS;
+    }
+    if class == THREAD_PAGE_PRIORITY {
+        tri!(t.hints.set_memory_priority(value as u32));
+        return NtStatus::SUCCESS;
+    }
     // A real-time priority (16 and above, LOW_REALTIME_PRIORITY) takes
     // SeIncreaseBasePriorityPrivilege, as the REALTIME class does.
     const LOW_REALTIME_PRIORITY: i32 = 16;
-    if class == THREAD_PRIORITY
+    if matches!(class, THREAD_PRIORITY | THREAD_ACTUAL_BASE_PRIORITY)
         && (LOW_REALTIME_PRIORITY..=MAXIMUM_PRIORITY).contains(&value)
         && !security_calls::holds_privilege(call, 14)
     {
@@ -4556,12 +4677,20 @@ fn nt_set_information_thread(call: &mut Call<'_>) -> NtStatus {
             }
             p.0 = value;
         }
+        THREAD_ACTUAL_BASE_PRIORITY => {
+            if !(1..=MAXIMUM_PRIORITY).contains(&value) {
+                return NtStatus::INVALID_PARAMETER;
+            }
+            *p = (value, value);
+            t.base_as_such.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         _ => {
             let Some(base) = thread::base_priority(value) else {
                 return NtStatus::INVALID_PARAMETER;
             };
             p.1 = base;
             p.0 = p.0.max(base);
+            t.base_as_such.store(false, core::sync::atomic::Ordering::Relaxed);
         }
     }
     NtStatus::SUCCESS
@@ -5368,6 +5497,35 @@ fn nt_query_information_process(call: &mut Call<'_>) -> NtStatus {
             // No debugger.
             return call.return_info(&0u64.to_le_bytes(), buffer, length, ret_ptr);
         }
+        PROCESS_EXECUTE_FLAGS => {
+            // MEM_EXECUTE_OPTION_DISABLE, _DISABLE_THUNK_EMULATION and
+            // _PERMANENT: what has no right to run never runs.
+            tri!(entry.require(PROCESS_QUERY_INFORMATION));
+            if length != 4 {
+                return NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            return call.return_info(&0xdu32.to_le_bytes(), buffer, length, ret_ptr);
+        }
+        PROCESS_PAGE_PRIORITY => {
+            if length != 4 {
+                return NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            let priority = p.hints.memory_priority();
+            return call.return_info(&priority.to_le_bytes(), buffer, length, ret_ptr);
+        }
+        PROCESS_POWER_THROTTLING => {
+            return throttling_of(call, &p.hints, buffer, length, ret_ptr);
+        }
+        PROCESS_MITIGATION_POLICY => {
+            // { ULONG Policy; ULONG Flags }: the policy asked for.
+            if length != 8 {
+                return NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            let policy = tri!(call.read_u32(buffer));
+            let flags = tri!(p.mitigation.get(policy as usize));
+            let info = u64::from(policy) | u64::from(flags) << 32;
+            return call.return_info(&info.to_le_bytes(), buffer, length, ret_ptr);
+        }
         PROCESS_WOW64_INFORMATION => {
             // A ULONG_PTR: a WOW64 process's PEB32, 0 for a 64-bit one.
             let peb32 = p.wow64.as_ref().map_or(0, |w| w.peb32);
@@ -5489,6 +5647,11 @@ const PROCESS_HANDLE_COUNT: u64 = 20;
 const PROCESS_SESSION_INFORMATION: u64 = 24;
 const PROCESS_WOW64_INFORMATION: u64 = 26;
 const PROCESS_IMAGE_FILE_NAME: u64 = 27;
+const PROCESS_EXECUTE_FLAGS: u64 = 34;
+const PROCESS_PAGE_PRIORITY: u64 = 39;
+const PROCESS_MITIGATION_POLICY: u64 = 52;
+const PROCESS_POWER_THROTTLING: u64 = 77;
+const PROCESS_SET_LIMITED_INFORMATION: u32 = 0x2000;
 const PROCESS_IMAGE_FILE_NAME_WIN32: u64 = 43;
 
 /// SystemProcessInformation for a buffer at user address `buffer`: the
@@ -5810,7 +5973,9 @@ fn nt_set_system_information(call: &mut Call<'_>) -> NtStatus {
     NtStatus::NOT_IMPLEMENTED
 }
 
-/// NtSetInformationProcess(ProcessHandle, Class, Buffer, Length): only
+/// NtSetInformationProcess(ProcessHandle, Class, Buffer, Length):
+/// ProcessQuotaLimits, ProcessMitigationPolicy (nt::mitigation),
+/// ProcessPagePriority and ProcessPowerThrottlingState (nt::hints), and
 /// ProcessPriorityClass (PROCESS_PRIORITY_CLASS, classes 1-6, recorded:
 /// gala's scheduler gives every process the normal base priority); other
 /// classes are STATUS_INVALID_INFO_CLASS (and go to the ledger).
@@ -5819,6 +5984,38 @@ fn nt_set_information_process(call: &mut Call<'_>) -> NtStatus {
     let (class, buffer, length) = (arg!(call, 1) as u32 as u64, arg!(call, 2), arg!(call, 3));
     if class == PROCESS_QUOTA_LIMITS {
         return set_quota_limits(call, &entry, buffer, length);
+    }
+    if class == PROCESS_MITIGATION_POLICY {
+        // Its own only.
+        if length as u32 != 8 {
+            return NtStatus::INFO_LENGTH_MISMATCH;
+        }
+        let object = tri!(entry.require(PROCESS_SET_INFORMATION));
+        if !matches!(&object.body, ObjectBody::Process(p) if p.id == call.process.id) {
+            return NtStatus::INVALID_PARAMETER;
+        }
+        let (policy, flags) = (tri!(call.read_u32(buffer)), tri!(call.read_u32(buffer + 4)));
+        let policies = &call.process.mitigation;
+        tri!(policies.set(&call.process, policy as usize, flags));
+        return NtStatus::SUCCESS;
+    }
+    if class == PROCESS_POWER_THROTTLING {
+        let limited = entry.access & PROCESS_SET_LIMITED_INFORMATION != 0;
+        let need = if limited { PROCESS_SET_LIMITED_INFORMATION } else { PROCESS_SET_INFORMATION };
+        let object = tri!(entry.require(need));
+        let ObjectBody::Process(p) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
+        // PROCESS_POWER_THROTTLING_EXECUTION_SPEED, one there is no name
+        // for, and _IGNORE_TIMER_RESOLUTION.
+        return set_throttling(call, &p.hints, (buffer, length as u32), 7, false);
+    }
+    if class == PROCESS_PAGE_PRIORITY {
+        let object = tri!(entry.require(PROCESS_SET_INFORMATION));
+        let ObjectBody::Process(p) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
+        if length as u32 != 4 {
+            return NtStatus::INFO_LENGTH_MISMATCH;
+        }
+        tri!(p.set_memory_priority(tri!(call.read_u32(buffer))));
+        return NtStatus::SUCCESS;
     }
     if class != PROCESS_PRIORITY_CLASS {
         return NtStatus::INVALID_INFO_CLASS;
@@ -6227,7 +6424,8 @@ fn nt_create_section(call: &mut Call<'_>) -> NtStatus {
         (arg!(call, 0), arg!(call, 1) as u32, arg!(call, 2), arg!(call, 3));
     let (protect, attributes, file) = (arg!(call, 4) as u32, arg!(call, 5) as u32, arg!(call, 6));
     if attributes & section::SEC_IMAGE != 0 {
-        let body = tri!(image_section(call, file));
+        let no_execute = attributes & section::SEC_NOCACHE != 0;
+        let body = tri!(image_section(call, file, protect, no_execute));
         return finish_create_section(call, out, access, attrs_ptr, body);
     }
     if file != 0 {
@@ -6262,15 +6460,7 @@ fn file_section(
     if f.directory {
         return Err(NtStatus::INVALID_FILE_FOR_SECTION);
     }
-    let a = vad::access_of(protect)?;
-    let writable = protect & (vad::PAGE_READWRITE | vad::PAGE_EXECUTE_READWRITE) != 0;
-    let mut need = file::FILE_READ_DATA;
-    if writable {
-        need |= file::FILE_WRITE_DATA;
-    }
-    if a.execute {
-        need |= FILE_EXECUTE;
-    }
+    let need = file_rights(protect)?;
     if entry.access & need != need {
         return Err(NtStatus::ACCESS_DENIED);
     }
@@ -6291,8 +6481,26 @@ fn file_section(
 
 const FILE_EXECUTE: u32 = 0x0020;
 
-/// Builds a SEC_IMAGE section from the whole contents of an open file.
-fn image_section(call: &Call<'_>, file: u64) -> Result<section::Section, NtStatus> {
+/// The rights to a file that a section on it with `protect` takes.
+fn file_rights(protect: u32) -> Result<u32, NtStatus> {
+    let a = vad::section_access(protect)?;
+    let write = if a.write { file::FILE_WRITE_DATA } else { 0 };
+    let execute = if a.execute { FILE_EXECUTE } else { 0 };
+    Ok(file::FILE_READ_DATA | write | execute)
+}
+
+/// Builds a SEC_IMAGE section from the whole contents of an open file; one
+/// whose views never run (SEC_IMAGE_NO_EXECUTE) can only be asked for
+/// read-only.
+fn image_section(
+    call: &Call<'_>,
+    file: u64,
+    protect: u32,
+    no_execute: bool,
+) -> Result<section::Section, NtStatus> {
+    if no_execute && protect != vad::PAGE_READONLY {
+        return Err(NtStatus::INVALID_PAGE_PROTECTION);
+    }
     if file == 0 {
         return Err(NtStatus::INVALID_FILE_FOR_SECTION);
     }
@@ -6303,12 +6511,11 @@ fn image_section(call: &Call<'_>, file: u64) -> Result<section::Section, NtStatu
     if f.directory {
         return Err(NtStatus::INVALID_FILE_FOR_SECTION);
     }
-    if entry.access & file::FILE_READ_DATA == 0 {
+    let need = file_rights(protect)?;
+    if entry.access & need != need {
         return Err(NtStatus::ACCESS_DENIED);
     }
-    let mut section = section::Section::with_layout(section::image_layout(f.node)?);
-    section.file_name = Some(file::nt_path(f.node)?);
-    Ok(section)
+    section::Section::of_image(f.node, no_execute)
 }
 
 fn finish_create_section(
@@ -6376,6 +6583,9 @@ fn nt_map_view_of_section(call: &mut Call<'_>) -> NtStatus {
     if !is_section(object) {
         return NtStatus::OBJECT_TYPE_MISMATCH;
     }
+    if let ObjectBody::Section(s) = &object.body {
+        tri!(policies_let_map(call, s, protect));
+    }
     let base = tri!(call.read_u64(base_ptr));
     let offset = if offset_ptr == 0 { 0 } else { tri!(call.read_u64(offset_ptr)) };
     let size = tri!(call.read_u64(size_ptr));
@@ -6394,6 +6604,36 @@ fn nt_map_view_of_section(call: &mut Call<'_>) -> NtStatus {
     } else {
         NtStatus::SUCCESS
     }
+}
+
+/// Whether the caller's policies (nt::mitigation) let it map `section`
+/// with `protect`: data to run from is new code; an image to run may be
+/// one it does without.
+fn policies_let_map(
+    call: &Call<'_>,
+    section: &section::Section,
+    protect: u32,
+) -> Result<(), NtStatus> {
+    let name = || crate::events::Utf16(section.file_name.as_deref().unwrap_or(&[]));
+    if section.image.is_none() {
+        let runs = vad::access_of(protect).is_ok_and(|a| a.execute);
+        if runs && !mitigation::may_make_code(&call.process) {
+            return Err(no_new_code(call, format_args!("mapping data to run from {}", name())));
+        }
+        return Ok(());
+    }
+    let section::ImageUse { no_execute, barred_by } = section.image_use;
+    if no_execute || !call.process.mitigation.holds(mitigation::IMAGE_LOAD, barred_by) {
+        return Ok(());
+    }
+    let why = if barred_by & mitigation::NO_LOW_IMAGES != 0 {
+        "its label is low"
+    } else {
+        "it is another machine's"
+    };
+    let what = format_args!("loading {}: {why}", name());
+    mitigation::refused(&call.process, mitigation::IMAGE_LOAD, what);
+    Err(NtStatus::ACCESS_DENIED)
 }
 
 /// NtUnmapViewOfSection(ProcessHandle, BaseAddress)
@@ -6926,6 +7166,7 @@ const FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE: u32 = 0x0011_0030;
 /// FSCTL_DELETE_REPARSE_POINT: a file's or directory's reparse point
 /// (REPARSE_DATA_BUFFER; REPARSE_GUID_DATA_BUFFER for a tag not
 /// Microsoft's).
+const FSCTL_GET_COMPRESSION: u32 = 0x0009_003c;
 const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
 const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00ac;
@@ -7149,6 +7390,28 @@ fn nt_fs_control_file(call: &mut Call<'_>) -> NtStatus {
     let entry = tri!(call.handle(Handle(arg!(call, 0))));
     let (iosb, code, out, out_len) =
         (arg!(call, 4), arg!(call, 5) as u32, arg!(call, 8), arg!(call, 9) as u32 as usize);
+    // The policy leaves pipes theirs.
+    if !matches!(entry.object.body, ObjectBody::Pipe(_) | ObjectBody::NamedPipeDevice)
+        && call.process.mitigation.holds(mitigation::SYSTEM_CALLS, mitigation::NO_FILE_CONTROLS)
+    {
+        let what = format_args!("file system control {code:#x}");
+        mitigation::refused(&call.process, mitigation::SYSTEM_CALLS, what);
+        return NtStatus::ACCESS_DENIED;
+    }
+    if matches!(entry.object.body, ObjectBody::File(_)) && code == FSCTL_GET_COMPRESSION {
+        // COMPRESSION_FORMAT_NONE: no file is compressed.
+        return match out_len {
+            0 => NtStatus::INVALID_USER_BUFFER,
+            1 => NtStatus::INVALID_PARAMETER,
+            _ if call.process.write(out, &0u16.to_le_bytes()).is_err() => {
+                NtStatus::ACCESS_VIOLATION
+            }
+            _ => {
+                tri!(call.write_iosb(iosb, NtStatus::SUCCESS, 2));
+                NtStatus::SUCCESS
+            }
+        };
+    }
     if let ObjectBody::File(f) = &entry.object.body
         && matches!(
             code,
@@ -8000,7 +8263,8 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         std = [0; 3];
     }
     // Flag 4: only the handles listed at 120 (count at 128) are inherited
-    // (PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
+    // (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), and nothing where NULL is among
+    // them. Each is there once, and one to inherit.
     let mut list: Vec<u64> = Vec::new();
     if flags & 4 != 0 {
         let mut ext = [0u8; 16];
@@ -8014,9 +8278,15 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         }
         for i in 0..u64::from(count) {
             let h = tri!(call.read_u64(at + 8 * i));
+            if list.contains(&h) {
+                return NtStatus::INVALID_PARAMETER;
+            }
             if list.try_push(h).is_err() {
                 return NtStatus::NO_MEMORY;
             }
+        }
+        if !inherit {
+            return NtStatus::INVALID_PARAMETER;
         }
     }
 
@@ -8091,6 +8361,23 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         Err(_) => return NtStatus::INVALID_IMAGE_FORMAT,
     };
 
+    if call.process.mitigation.holds(mitigation::CHILD_PROCESS, mitigation::NO_CHILDREN) {
+        let what = format_args!("starting {}", crate::events::Utf16(&image));
+        mitigation::refused(&call.process, mitigation::CHILD_PROCESS, what);
+        return NtStatus::CHILD_PROCESS_BLOCKED;
+    }
+    // Flag 4096: the policies the child is given, the two words of
+    // PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY at 216 and 224 and
+    // PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY's at 232. It has some of
+    // the caller's without them.
+    let mut ext = [0u8; 20];
+    if flags & 4096 != 0 && call.process.read(ptr + 216, &mut ext).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let options = [0, 8].map(|i| u64::from_le_bytes(ext[i..i + 8].try_into().unwrap_or([0; 8])));
+    let children = u32::from_le_bytes(ext[16..20].try_into().unwrap_or([0; 4]));
+    let policies = tri!(mitigation::for_child(&call.process.mitigation, options, children));
+
     // Names: the Win32 path (without `\??\`) and the file name.
     let win32 = tri!(utf8_of(image.strip_prefix(&[0x5c, 0x3f, 0x3f, 0x5c][..]).unwrap_or(&image)));
     let win32 = core::str::from_utf8(&win32).unwrap_or("?");
@@ -8102,11 +8389,15 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
     // The child's handles: inheritable ones and the standard handles, at
     // the parent's values.
     let mut table = super::object::HandleTable::default();
+    let none = list.contains(&0);
+    let mut missing = list.iter().filter(|h| **h != 0).count();
     {
         let parent = call.process.handles.lock();
         for (h, entry) in parent.iter() {
-            let listed = flags & 4 == 0 || list.contains(&h.0);
-            let wanted = (inherit && listed && entry.attributes & HANDLE_ATTRIBUTES != 0)
+            let inheritable = entry.attributes & HANDLE_ATTRIBUTES != 0;
+            let listed = list.contains(&h.0);
+            missing -= usize::from(listed && (inheritable || none));
+            let wanted = (inherit && inheritable && !none && (flags & 4 == 0 || listed))
                 || std.contains(&h.0);
             let mut copy = entry.clone();
             copy.attributes &= !OBJ_OWN_CLOSE;
@@ -8114,6 +8405,9 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
                 return NtStatus::NO_MEMORY;
             }
         }
+    }
+    if missing != 0 {
+        return NtStatus::INVALID_PARAMETER;
     }
     // A pseudo console's own standard handles (CONIN$, CONOUT$ twice):
     // all three without STARTF_USESTDHANDLES (flag 64, zeroed above), and
@@ -8186,6 +8480,7 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         parent_id: call.process.id,
         token: Some(token),
         console,
+        mitigation: policies,
     });
     let (child, thread_object) = match spawned {
         Ok(p) => p,
@@ -8200,6 +8495,9 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         return e;
     }
     child.ui.request(desktop_origin, desktop_spec, inherited_station);
+    mitigation::started(&child);
+    // The creator's, which it can only have set right.
+    let _ = child.set_memory_priority(call.process.hints.memory_priority());
     let thread_id = match &thread_object.body {
         ObjectBody::Thread(t) => t.id,
         _ => 0,
@@ -10280,6 +10578,7 @@ mod token_calls;
 
 #[path = "security_calls.rs"]
 mod security_calls;
+pub use security_calls::file_level;
 
 #[path = "winsta_calls.rs"]
 mod winsta_calls;

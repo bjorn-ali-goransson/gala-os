@@ -49,13 +49,16 @@ unsafe extern "system" {
     ) -> u32;
 }
 
-const SECTION_ALL_ACCESS: u32 = 0xf_001f;
 const SEC_COMMIT: u32 = 0x800_0000;
 const VIEW_SHARE: u32 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 /// CreateFileMappingW: a section backed by the file, or by the page file
-/// for INVALID_HANDLE_VALUE; optionally named.
+/// for INVALID_HANDLE_VALUE; optionally named. flProtect has the pages'
+/// protection and what kind of section it is (SEC_IMAGE and the like;
+/// none: SEC_COMMIT). The handle allows what the protection does, and no
+/// more: a view that asks for more is refused by it, with
+/// ERROR_ACCESS_DENIED (kernel32_system_test).
 #[unsafe(no_mangle)]
 pub extern "system" fn CreateFileMappingW(
     file: Handle,
@@ -104,10 +107,12 @@ pub extern "system" fn CreateFileMappingW(
         (true, true) => &unnamed as *const ObjectAttributes,
         (true, false) => core::ptr::null(),
     };
+    const SEC_FLAGS: u32 = 0xff00_0000;
+    let kind = if protect & SEC_FLAGS == 0 { SEC_COMMIT } else { protect & SEC_FLAGS };
+    let protect = protect & !SEC_FLAGS;
+    let access = section_rights(protect);
     // SAFETY: valid pointers for the call.
-    let status = unsafe {
-        NtCreateSection(&mut h, SECTION_ALL_ACCESS, oa_ptr, size_ptr, protect, SEC_COMMIT, file)
-    };
+    let status = unsafe { NtCreateSection(&mut h, access, oa_ptr, size_ptr, protect, kind, file) };
     match status {
         STATUS_SUCCESS => {
             SetLastError(0);
@@ -116,6 +121,16 @@ pub extern "system" fn CreateFileMappingW(
         STATUS_OBJECT_NAME_EXISTS => fail_with(ERROR_ALREADY_EXISTS, h),
         _ => fail(status, core::ptr::null_mut()),
     }
+}
+
+/// The access CreateFileMapping's handle has to a section whose pages are
+/// `protect`: STANDARD_RIGHTS_REQUIRED, SECTION_QUERY and SECTION_MAP_READ,
+/// with SECTION_MAP_WRITE where they may be written to and
+/// SECTION_MAP_EXECUTE where they may run.
+fn section_rights(protect: u32) -> u32 {
+    let write = if matches!(protect & 0xff, 0x04 | 0x40) { 0x2 } else { 0 };
+    let execute = if protect & 0xf0 != 0 { 0x8 } else { 0 };
+    0xf_0005 | write | execute
 }
 
 /// The session path of an object name in `path`; Some(0) for no name.
@@ -1118,10 +1133,10 @@ pub extern "system" fn GetFileTime(
 }
 
 /// Maps the PE file `path` as an image without loading it (no imports,
-/// no DllMain, not a module): what LoadLibraryEx's AS_DATAFILE and
-/// AS_IMAGE_RESOURCE give. Windows maps a plain data file flat; gala
-/// maps both kinds in image layout (resources are found by RVA either
-/// way). The base, or the error.
+/// no DllMain, not a module, nothing in it runs): what LoadLibraryEx's
+/// AS_DATAFILE and AS_IMAGE_RESOURCE give. Windows maps a plain data file
+/// flat; gala maps both kinds in image layout (resources are found by RVA
+/// either way). The base, or the error.
 pub(crate) fn map_image_file(path: *const u16) -> Result<usize, u32> {
     // GENERIC_READ, share read/delete, OPEN_EXISTING.
     let file = CreateFileW(
@@ -1137,15 +1152,15 @@ pub(crate) fn map_image_file(path: *const u16) -> Result<usize, u32> {
         return Err(GetLastError());
     }
     let mut section = core::ptr::null_mut();
-    // SAFETY: valid pointers; SEC_IMAGE (0x1000000), PAGE_READONLY.
+    // SAFETY: valid pointers; SEC_IMAGE_NO_EXECUTE, PAGE_READONLY.
     let status = unsafe {
         NtCreateSection(
             &mut section,
-            SECTION_ALL_ACCESS,
+            section_rights(0x02),
             core::ptr::null(),
             core::ptr::null(),
             0x02,
-            0x100_0000,
+            0x1100_0000,
             file,
         )
     };

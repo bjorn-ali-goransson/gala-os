@@ -2738,18 +2738,21 @@ samples).
    (`altdesk_test`), mandatory labels set, passed on and given to what a
    low program makes (`label_test`), what the broker and Crashpad's
    handler do to another process's threads: suspend, resume, context,
-   impersonation token (`otherthread_test`), and the jobs the children
-   run in, with their messages, limits and nesting (`job_test`). Left, in
-   the order the browser needs them:
-   - the start-up attributes (child process policy, component
-     filter, security capabilities, all-packages policy), mitigation
-     policies given to the child and enforced or recorded as not;
+   impersonation token (`otherthread_test`), the jobs the children
+   run in, with their messages, limits and nesting (`job_test`), the
+   attributes they are started with (`startattr_test`) and the abilities
+   they give up for good (`mitigation_test`). Left, in the order the
+   browser needs them:
    - ntdll's system call stubs in the byte layout the broker checks
      before it patches them;
    - AppContainer (LowBox) tokens, their profiles, named-object
      directories and access checks: a Chromium without Google's branding
      runs its network service in one, as its test configuration of field
-     trials turns `NetworkServiceSandbox` on.
+     trials turns `NetworkServiceSandbox` on (the attribute
+     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES with it);
+   - the renderer's life without window and drawing calls: the policy is
+     kept, the kernel does not hold a program to it yet, and user32 and
+     gdi32 do not load then on Windows.
 4. Stock Edge: the offline enterprise MSI (PK stage 5) or the standalone
    setup, installed as on Windows (updater and elevation service may stay
    off), the first-run experience, sign-in off; then WebView2 programs.
@@ -11204,8 +11207,8 @@ Each entry: what, why it matters, the structural fix, the owning item.
   normally run in a sandbox (restricted, low-integrity and
   AppContainer/LowBox tokens, job objects, process mitigation
   policies, handle inheritance lists, an alternate desktop); gala lacks
-  parts of it (LowBox tokens, mitigation policies), so
-  sandbox set-up would fail and no renderer would start. The switch,
+  a part of it (LowBox tokens), so the browser ends when it sets its
+  network service up. The switch,
   Chromium's own, runs every Chromium process on the user's ordinary
   token (the browser shows its "unsupported command-line flag" bar).
   Structural fix: BR stage 3, the sandbox's pieces; then the switch
@@ -11256,6 +11259,36 @@ Each entry: what, why it matters, the structural fix, the owning item.
   choice and the fallback goes. Item PK.
 
 ### Defects known, not yet fixed
+- **Windows programs are always at the same addresses** (open): images
+  go to their preferred base where it is free, and stacks, heaps and
+  views are placed by the address space's own order, the same at each
+  start. gala says so (GetProcessMitigationPolicy's ASLR shows
+  randomisation as off, even to a program that asked for it), but an
+  attacker who knows a build knows where everything is. Fix: a random
+  start for the allocator per process, images moved per boot as Windows
+  does (relocated pages are shared by base already: `ImageLayout`), and
+  the policy's bits then held to. Costs to look at first: pages of moved
+  images are built twice, and a kernel handover must keep the places.
+- **A program that asks for strict handles is not stopped by a bad one**
+  (open): with the policy StrictHandleCheckPolicy on, Windows raises
+  STATUS_INVALID_HANDLE as an exception in many services when a value is
+  not in the table (not for NULL, pseudo handles, a handle of the wrong
+  type, CloseHandle or DuplicateHandle's source); gala keeps the flag,
+  writes a ledger row and answers with the error as before. Fix: raise it
+  where a service looks the handle up, one rule per service as measured.
+- **No sparse files** (open): FSCTL_SET_SPARSE is refused and the volume
+  says it has none (`VOLUME_ATTRIBUTES`); a program that writes far
+  beyond a file's end takes the memory or disk for all of it.
+- **A child's standard handles are the parent's, at its values, always**
+  (open). On Windows: with STARTF_USESTDHANDLES and handles inherited the
+  values are passed as they are (and are valid only if really inherited),
+  without inheriting they become NULL. Without the flag a console program
+  on the same console gets duplicates (new values, the same inherit flag)
+  when nothing is inherited or a handle list is given, and the bare
+  values when all are; a program with windows gets the bare values only
+  when all are inherited; a detached one gets NULL, one with a new hidden
+  console that console's where its own would be NULL. Fix: the rule in
+  `gala_create_process`, with the flags kernel32 already has.
 - **A zero NtDelayExecution never says it did not yield** (open): on
   Windows a zero delay (or NtYieldExecution) with no other thread ready
   returns STATUS_NO_YIELD_PERFORMED (measured: `timer_test` on the
