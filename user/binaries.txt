@@ -95,3 +95,6 @@ user/wintrust_test/data/selfsigned64.exe                vendored
 # make_cab.py makes a new signing key on every run, so no two runs give
 # the same bytes: the checked-in cabinet is the one of record.
 user/wintrust_test/data/selfsigned.cab pinned 0d8182b7ca091f5be085bbdcd71445fa168b2276b197c8b4efd03add5d045ab1 user/wintrust_test/data/make_cab.py
+
+# gala micro (micro/): the DLL its programs import from.
+micro/dlls/kernel32.dll              build user/micro_kernel32/build.sh

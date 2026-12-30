@@ -1,0 +1,108 @@
+//! Programs that import from the DLL (`micro/dlls/kernel32.dll`, built from
+//! `user/micro_kernel32`): bound as on Windows, refused as on Windows, and
+//! never a panic whatever the two files hold.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
+mod common;
+#[path = "common/term.rs"]
+mod term;
+
+use common::Rng;
+use gala_micro::kernel::{Dll, Kernel, Outcome};
+use gala_micro::mem::PAGE;
+use term::Term;
+
+const KERNEL32: &[u8] = include_bytes!("../dlls/kernel32.dll");
+/// Writes with NtWriteFile and with kernel32's WriteFile.
+const WRITES: &[u8] = include_bytes!("../../user/bin/stack_at_test.exe");
+const MISSING: &[u8] = include_bytes!("../../user/bin/missing_import_test.exe");
+const TWO_DLLS: &[u8] = include_bytes!("../../user/bin/trace_from_test.exe");
+
+fn run(exe: &[u8], dll: Option<&[u8]>, pages: usize) -> (Outcome, Term) {
+    let mut pool = vec![[0u8; PAGE]; pages];
+    let mut term = Term::new();
+    let mut kernel = Kernel::new(&mut pool, &mut term).limit(200_000);
+    if let Some(file) = dll {
+        kernel = kernel.dll(Dll { names: &["kernel32.dll"], file });
+    }
+    let outcome = kernel.run("test.exe", exe);
+    (outcome, term)
+}
+
+#[test]
+fn imports_are_bound() {
+    let (outcome, term) = run(WRITES, Some(KERNEL32), 32);
+    assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", term.log);
+    assert!(term.screen().contains("stack_at_test: ok"), "{}", term.screen());
+}
+
+#[test]
+fn what_is_missing_is_said() {
+    let (outcome, term) = run(MISSING, Some(KERNEL32), 32);
+    assert_eq!((outcome.status, outcome.instructions), (0xc000_0139, 0));
+    for name in ["GalaNoSuchFunctionOne", "GalaNoSuchFunctionTwo"] {
+        assert!(term.log.contains(&format!("gap: no kernel32.dll!{name}")), "{}", term.log);
+    }
+    let (outcome, term) = run(TWO_DLLS, Some(KERNEL32), 32);
+    assert_eq!((outcome.status, outcome.instructions), (0xc000_0135, 0));
+    assert!(term.log.contains("gap: no d2d1.dll"), "{}", term.log);
+    let (outcome, _) = run(WRITES, None, 32);
+    assert_eq!((outcome.status, outcome.instructions), (0xc000_0135, 0));
+}
+
+#[test]
+fn little_memory() {
+    for pages in 1..12 {
+        let (outcome, _) = run(WRITES, Some(KERNEL32), pages);
+        assert!(outcome.pages <= pages);
+    }
+}
+
+/// Bytes changed at random in the headers, the tables and anywhere, of the
+/// program or of the DLL. `SEEDS=<from>..<to>` runs a longer campaign.
+#[test]
+fn damaged_files() {
+    let seeds = std::env::var("SEEDS").ok().and_then(|s| {
+        let (from, to) = s.split_once("..")?;
+        Some(from.parse().ok()?..to.parse().ok()?)
+    });
+    let mut started = 0;
+    for seed in seeds.unwrap_or(0..3000) {
+        let mut rng = Rng::new(seed);
+        let (mut exe, mut dll) = (WRITES.to_vec(), KERNEL32.to_vec());
+        // The program's .rdata (its imports) and the DLL's exports.
+        let (file, tables) = if rng.below(2) == 0 {
+            (&mut exe, table(WRITES, 1))
+        } else {
+            (&mut dll, table(KERNEL32, 0))
+        };
+        for _ in 0..=rng.below(4) {
+            let at = match rng.below(4) {
+                0 => rng.below(0x400) as usize,
+                1 => rng.below(file.len() as u64) as usize,
+                _ => tables + rng.below(0x100) as usize,
+            };
+            let last = file.len() - 1;
+            file[at.min(last)] = match rng.below(3) {
+                0 => 0xff,
+                1 => 0,
+                _ => rng.next() as u8,
+            };
+        }
+        let (outcome, _) = run(&exe, Some(&dll), 32);
+        started += u32::from(outcome.instructions > 0);
+    }
+    assert!(started > 100 || std::env::var_os("SEEDS").is_some(), "only {started} started");
+}
+
+/// Where data directory `n` is in the file.
+fn table(file: &[u8], n: usize) -> usize {
+    let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    let pe = word(0x3c);
+    let rva = word(pe + 24 + 112 + 8 * n);
+    let sections = pe + 24 + (word(pe + 20) & 0xffff);
+    let count = word(pe + 6) & 0xffff;
+    let mut all = (0..count).map(|i| sections + 40 * i);
+    let s = all.find(|&s| (word(s + 12)..word(s + 12) + word(s + 16)).contains(&rva)).unwrap();
+    rva - word(s + 12) + word(s + 20)
+}

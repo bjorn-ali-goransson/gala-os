@@ -7,6 +7,7 @@
 //! - `mem`: the program's address space.
 //! - `pe`: the program's file.
 //! - `kernel`: threads, objects, waits and the system calls.
+//! - `script`: keys typed by the clock.
 //! - `bar`: the terminal's last row, which always shows the free RAM.
 
 #![no_std]
@@ -16,6 +17,7 @@ pub mod bar;
 pub mod kernel;
 pub mod mem;
 pub mod pe;
+pub mod script;
 
 /// The pages of 4 KiB a board of 520 KB gives its program (the linker
 /// refuses a build where they, or the stack that is left, do not fit).

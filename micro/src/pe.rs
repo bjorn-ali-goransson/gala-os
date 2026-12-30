@@ -2,6 +2,8 @@
 //! Format"). It is read in place and never trusted: every field goes
 //! through `get`.
 
+use core::cmp::Ordering;
+
 #[derive(Clone, Copy)]
 pub struct Image<'a> {
     file: &'a [u8],
@@ -18,9 +20,24 @@ pub struct Image<'a> {
 pub struct Section {
     pub rva: u32,
     pub size: u32,
-    raw: u32,
-    raw_size: u32,
+    pub raw: u32,
+    pub raw_size: u32,
     pub flags: u32,
+}
+
+impl Section {
+    /// A section header.
+    pub fn parse(b: &[u8; 40]) -> Self {
+        let field = |at| u32_at(b, at).unwrap_or(0);
+        let (virtual_size, raw_size) = (field(8), field(16));
+        Section {
+            rva: field(12),
+            size: if virtual_size == 0 { raw_size } else { virtual_size },
+            raw: field(20),
+            raw_size,
+            flags: field(36),
+        }
+    }
 }
 
 pub fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -65,10 +82,6 @@ impl<'a> Image<'a> {
         if !image.base.is_multiple_of(0x10000) || image.base == 0 || image.size == 0 {
             return Err("its image base or size is not valid");
         }
-        // Data directory 1: imports. No DLLs here.
-        if u32_at(h, 24 + 108).ok_or(SHORT)? > 1 && u32_at(h, 24 + 112 + 8).ok_or(SHORT)? != 0 {
-            return Err("it imports DLLs, which gala micro does not have");
-        }
         for i in 0..image.count {
             let s = image.section(i).ok_or(SHORT)?;
             if s.rva % 0x1000 != 0
@@ -81,21 +94,20 @@ impl<'a> Image<'a> {
         Ok(image)
     }
 
+    /// The subsystem and its version.
+    pub fn subsystem(&self) -> (u32, [u32; 2]) {
+        let at = u32_at(self.file, 0x3c).unwrap_or(0) as usize + 24;
+        let field = |n| u16_at(self.file, at + n).unwrap_or(0).into();
+        (field(68), [field(48), field(50)])
+    }
+
     pub fn sections(&self) -> impl Iterator<Item = Section> + '_ {
         (0..self.count).filter_map(|i| self.section(i))
     }
 
     fn section(&self, i: u16) -> Option<Section> {
         let at = self.sections + 40 * usize::from(i);
-        let virtual_size = u32_at(self.file, at + 8)?;
-        let raw_size = u32_at(self.file, at + 16)?;
-        Some(Section {
-            rva: u32_at(self.file, at + 12)?,
-            size: if virtual_size == 0 { raw_size } else { virtual_size },
-            raw: u32_at(self.file, at + 20)?,
-            raw_size,
-            flags: u32_at(self.file, at + 36)?,
-        })
+        Some(Section::parse(self.file.get(at..)?.first_chunk()?))
     }
 
     /// The file's bytes for the page at `rva`: fewer than a page where the
@@ -113,5 +125,53 @@ impl<'a> Image<'a> {
         let start = start as usize;
         let end = (start + len.min(0x1000) as usize).min(self.file.len());
         self.file.get(start..end).unwrap_or(&[])
+    }
+
+    /// Data directory `n`'s address in the image, if there is one.
+    pub fn directory(&self, n: usize) -> Option<u32> {
+        let at = u32_at(self.file, 0x3c)? as usize + 24;
+        let count = u32_at(self.file, at + 108)? as usize;
+        let rva = u32_at(self.file, at + 112 + 8 * n).filter(|_| n < count)?;
+        (rva != 0).then_some(rva)
+    }
+
+    /// The export `name`'s address in the image. Names are sorted, as the
+    /// format has it; a table that lies finds nothing.
+    pub fn export(&self, name: &[u8]) -> Option<u32> {
+        let table = self.directory(0)?;
+        let field = |at: u32| self.at(table.checked_add(at)?).map(u32::from_le_bytes);
+        let (functions, names, ordinals) = (field(28)?, field(32)?, field(36)?);
+        let (mut low, mut high) = (0, field(24)?);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let text = self.at(names.checked_add(middle.checked_mul(4)?)?)?;
+            let text = u32::from_le_bytes(text);
+            let byte = |n: u32| self.at::<1>(text.checked_add(n)?).map(|[b]| b);
+            // With the NUL that ends it.
+            let wanted = name.iter().copied().chain([0]);
+            let mut order = Ordering::Equal;
+            for (n, want) in (0..).zip(wanted) {
+                order = byte(n)?.cmp(&want);
+                if order.is_ne() {
+                    break;
+                }
+            }
+            match order {
+                Ordering::Less => low = middle + 1,
+                Ordering::Greater => high = middle,
+                Ordering::Equal => {
+                    let n = self.at(ordinals.checked_add(middle.checked_mul(2)?)?)?;
+                    let n = u32::from(u16::from_le_bytes(n));
+                    return self.at(functions.checked_add(4 * n)?).map(u32::from_le_bytes);
+                }
+            }
+        }
+        None
+    }
+
+    /// `N` bytes of the file's at `rva`, on one page.
+    fn at<const N: usize>(&self, rva: u32) -> Option<[u8; N]> {
+        let offset = rva as usize % 0x1000;
+        self.page(rva & !0xfff).get(offset..offset + N)?.try_into().ok()
     }
 }

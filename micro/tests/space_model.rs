@@ -47,6 +47,25 @@ struct Model {
     pages: HashMap<u64, Page>,
 }
 
+impl Page {
+    /// Its bytes, in RAM from now on.
+    fn written(&mut self) -> &mut Vec<u8> {
+        self.bytes.get_or_insert_with(|| {
+            let mut b = self.file.to_vec();
+            b.resize(PAGE, 0);
+            b
+        })
+    }
+    /// What Windows shows: a copy-on-write page that was written is an
+    /// ordinary writable one.
+    fn shown(&self) -> u32 {
+        match self.protect & 0xff {
+            8 | 0x80 if self.bytes.is_some() => self.protect & !0xff | (self.protect & 0xff) >> 1,
+            _ => self.protect,
+        }
+    }
+}
+
 /// The protections Windows takes for private memory.
 fn valid(p: u32) -> bool {
     let modifier = p & !0xff;
@@ -269,10 +288,17 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
         }
         Op::Protect { base, size, protect } => {
             let got = s.protect(base, size, protect);
+            // An image's pages can be made copy-on-write (again).
+            let plain = match protect & 0xff {
+                p @ (8 | 0x80) => protect & !0xff | p >> 1,
+                _ => protect,
+            };
             let range = round(base, size).filter(|&(a, b)| {
-                valid(protect)
-                    && m.one_allocation(a, b)
+                m.one_allocation(a, b)
+                    && valid(if m.pages[&a].image { plain } else { protect })
                     && m.pages[&a].alloc != KUSER
+                    // Caching is for private memory.
+                    && !(m.pages[&a].image && protect & 0x600 != 0)
                     && (a..b).all(|p| m.pages[&p].protect != 0)
             });
             let Some((start, end)) = range else {
@@ -282,7 +308,7 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
                 let fits = m.runs() + m.cuts(start, end) <= MAX_SEGS;
                 return expect(!fits, "room for it", got).map(|()| false);
             }
-            let old = m.pages[&start].protect;
+            let old = m.pages[&start].shown();
             expect(got == Ok((start << 12, (end - start) << 12, old)), "protect", got)?;
             for p in start..end {
                 let p = m.pages.get_mut(&p).unwrap();
@@ -304,11 +330,14 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
                     expect((r.state, r.alloc, r.protect) == (0x1_0000, 0, 1), "free", r.state)?;
                 }
                 Some(p) => {
-                    let next = (start..).find(|&q| !m.same(start, q)).unwrap();
+                    let same = |q: &u64| {
+                        m.pages.get(q).is_some_and(|q| (q.alloc, q.shown()) == (p.alloc, p.shown()))
+                    };
+                    let next = (start..).find(|q| !same(q)).unwrap();
                     expect(end == next, "a range's end", end)?;
                     expect(r.alloc == p.alloc << 12, "its allocation", r.alloc)?;
                     expect(r.alloc_protect == p.alloc_protect, "allocated as", r.alloc_protect)?;
-                    expect(r.protect == p.protect, "its protection", r.protect)?;
+                    expect(r.protect == p.shown(), "its protection", r.protect)?;
                     let state = if p.protect == 0 { RESERVE } else { COMMIT };
                     let kind = if p.image { 0x100_0000 } else { 0x2_0000 };
                     expect((r.state, r.kind) == (state, kind), "its state", r.state)?;
@@ -331,8 +360,12 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
             let got = s.write(at, &vec![value; len]);
             if let Some(refusal) = m.refusal(at, len, 0xcc) {
                 let got = got.err().map(|f| (f.addr, f.present));
-                return expect(got == Some(refusal), "not as the model", (got, refusal))
-                    .map(|()| false);
+                expect(got == Some(refusal), "not as the model", (got, refusal))?;
+                // The pages before it were taken already, with what they had.
+                for p in at >> 12..refusal.0 >> 12 {
+                    m.pages.get_mut(&p).unwrap().written();
+                }
+                return Ok(false);
             }
             let new = |p: u64| m.pages.get(&p).is_some_and(|p| p.bytes.is_none());
             let more = (at >> 12..=(at + len as u64 - 1) >> 12).filter(|&p| new(p)).count();
@@ -344,11 +377,7 @@ fn step(s: &mut Space, m: &mut Model, op: Op) -> Result<bool, String> {
             expect(got.is_ok(), "refused", got)?;
             for n in 0..len as u64 {
                 let p = m.pages.get_mut(&((at + n) >> 12)).unwrap();
-                let bytes = p.bytes.get_or_insert_with(|| {
-                    let mut b = p.file.to_vec();
-                    b.resize(PAGE, 0);
-                    b
-                });
+                let bytes = p.written();
                 bytes[(at + n) as usize % PAGE] = value;
             }
         }

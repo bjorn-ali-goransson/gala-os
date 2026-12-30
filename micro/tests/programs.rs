@@ -30,7 +30,9 @@ fn run_with(name: &str, pages: usize) -> (Outcome, String) {
     let exe = std::fs::read(path).unwrap();
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host { now: 0, out: Vec::new() };
-    let outcome = Kernel::new(&mut pool, &mut host).run(name, &exe);
+    // What xtask's scenario gives it.
+    let args = if name == "args_test.exe" { "alpha \"beta gamma\"" } else { "" };
+    let outcome = Kernel::new(&mut pool, &mut host).args(args).run(name, &exe);
     (outcome, String::from_utf8_lossy(&host.out).into_owned())
 }
 
@@ -50,6 +52,8 @@ macro_rules! programs {
 programs! {
     hello abi_test vm_test thread_test wait_test kuser_test chain_test isa_test straddle_test
     cas16_test cpus_test smp_test wake_test shootdown_test clockcal_test
+    sysinfo_test threadinfo_test threadchurn_test peb_test args_test object_test section_test
+    file_test async_test filemap_test dir_test cow_test image_test xmodify_test
 }
 
 #[test]
