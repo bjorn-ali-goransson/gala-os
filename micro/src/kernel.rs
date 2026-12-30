@@ -375,7 +375,7 @@ pub struct Kernel<'a, P> {
 }
 
 impl<'a, P: Platform> Kernel<'a, P> {
-    /// Not inlined: the caller's frame then holds one kernel (17 KB), not
+    /// Not inlined: the caller's frame then holds one kernel (17 KB on a host), not
     /// a second one in the making for as long as the program runs.
     #[inline(never)]
     pub fn new(frames: &'a mut [Page], platform: &'a mut P) -> Self {
