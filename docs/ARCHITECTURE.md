@@ -8774,7 +8774,11 @@ runtime of mingw-w64 programs.
   entry points are naked functions pushing the `va_list`'s address).
   printf's `%I`, `%z`, `%t` and `%p` (all the pointer's digits) and
   scanf's `%z` and `%p` are pointer-sized. setjmp/longjmp: x64's
-  256-byte `_JUMP_BUFFER` (no unwinding); x86's 64-byte one (ebp, ebx,
+  256-byte `_JUMP_BUFFER` (no unwinding: Windows' longjmp of a buffer
+  whose Frame is set, as mingw's setjmp sets it, unwinds to that frame
+  with RtlUnwindEx, running termination handlers and reading every
+  frame's unwind data in between; gala's restores the buffer as
+  Windows' does with a null Frame, a known difference); x86's 64-byte one (ebp, ebx,
   edi, esi, esp, eip, the SEH registration, try level, the "VC20" cookie
   and unwind function of `_setjmp3(buf, count, ...)`, mingw's and MSVC's
   `setjmp`), whose longjmp first unwinds the SEH frames registered since
