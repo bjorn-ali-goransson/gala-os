@@ -152,6 +152,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     use galavm::whp as backend;
     use galavm::{boot, devices::Ports, memory::Ram};
     let mut out = output::Writer;
+    let started = std::time::Instant::now();
     let mut image = galavm::read_tree(tree)?;
     image.screen = o.screen.or((o.window || o.rdp.is_some()).then_some(DEFAULT_SCREEN));
     let screen = match image.screen {
@@ -166,11 +167,12 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     let report = boot::load(&mut ram, &image)?;
     let _ = writeln!(
         out,
-        "galavm: {}: kernel at {:#x} (physical {:#x}), {} modules; answered {}",
+        "galavm: {}: kernel at {:#x} (physical {:#x}), {} modules; loaded in {} ms; answered {}",
         tree.display(),
         report.kernel_virt,
         report.kernel_phys,
         image.modules.len(),
+        started.elapsed().as_millis(),
         report.answered.join(", ")
     );
     for id in &report.unanswered {

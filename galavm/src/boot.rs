@@ -21,7 +21,10 @@
 //! from a page there), the legacy area reserved, then the bootloader's
 //! pages, the ACPI tables, the kernel and modules, the rest usable.
 
+use std::sync::{Mutex, PoisonError};
+
 use crate::acpi;
+use crate::config;
 use crate::elf::{self, Elf};
 use crate::memory::{self, Ram};
 use crate::screen::{self, Mode};
@@ -64,7 +67,66 @@ pub struct Module {
     /// The path the kernel sees (`/boot/...`).
     pub path: String,
     pub string: String,
-    pub data: Vec<u8>,
+    pub data: Data,
+}
+
+/// A module's bytes, or the file they are read from.
+pub enum Data {
+    Bytes(Vec<u8>),
+    File(config::Source),
+}
+
+impl Data {
+    fn len(&self) -> u64 {
+        match self {
+            Data::Bytes(b) => b.len() as u64,
+            Data::File(f) => f.len(),
+        }
+    }
+
+    /// Writes the bytes into `out`, `len` bytes long.
+    fn read(&self, out: &mut [u8]) -> Result<(), String> {
+        match self {
+            Data::Bytes(b) => {
+                out.copy_from_slice(b);
+                Ok(())
+            }
+            Data::File(f) => f.read(out),
+        }
+    }
+}
+
+/// Reads the modules into `space`, page after page in their order. Several
+/// at a time, the largest first: what takes the time is checking them.
+fn read_modules(modules: &[Module], mut space: &mut [u8]) -> Result<(), String> {
+    let mut work = Vec::new();
+    for m in modules {
+        let len = m.data.len();
+        let (place, rest) = std::mem::take(&mut space)
+            .split_at_mut_checked(len.next_multiple_of(PAGE) as usize)
+            .ok_or_else(|| format!("{}: no room", m.path))?;
+        space = rest;
+        work.push((m, &mut place[..len as usize]));
+    }
+    work.sort_by_key(|(m, _)| m.data.len());
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(work.len());
+    let work = Mutex::new(work);
+    let read = || {
+        loop {
+            // A statement of its own, so that the lock is not held for
+            // the reading.
+            let next = work.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            let Some((m, place)) = next else { return Ok(()) };
+            m.data.read(place)?;
+        }
+    };
+    std::thread::scope(|s| {
+        let readers: Vec<_> = (1..threads).map(|_| s.spawn(read)).collect();
+        let mine = read();
+        readers.into_iter().fold(mine, |all, r| {
+            all.and(r.join().unwrap_or_else(|_| Err("reading the modules failed".into())))
+        })
+    })
 }
 
 pub struct Image {
@@ -238,7 +300,8 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
     let low_end = ram.size().min(memory::LOW_END);
 
     // The bootloader's area at 1 MiB: page tables, GDT, stack, responses.
-    let modules_len: u64 = image.modules.iter().map(|m| m.data.len() as u64 + PAGE).sum();
+    let modules_len: u64 =
+        image.modules.iter().map(|m| m.data.len().next_multiple_of(PAGE)).sum();
     let boot_len = ((4 << 20) + (image.modules.len() as u64) * 512 + (ram.top() >> 30) * PAGE * 2)
         .next_multiple_of(PAGE);
     let mut bump = Bump { next: 0x10_0000, end: 0x10_0000 + boot_len };
@@ -267,10 +330,11 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
     let mut placed = Vec::new();
     let mut next = modules_at;
     for m in &image.modules {
-        ram.write(next, &m.data)?;
         placed.push(next);
-        next = (next + m.data.len() as u64).next_multiple_of(PAGE);
+        next = (next + m.data.len()).next_multiple_of(PAGE);
     }
+    let space = ram.slice_mut(modules_at, modules_len).ok_or("the modules' place is not RAM")?;
+    read_modules(&image.modules, space)?;
 
     // Page tables.
     let pml4 = bump.take(PAGE, PAGE)?;
@@ -394,7 +458,7 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
                         ram,
                         &mut bump,
                         phys,
-                        m.data.len() as u64,
+                        m.data.len(),
                         &m.path,
                         &m.string,
                     )?);
@@ -538,12 +602,12 @@ mod tests {
                 Module {
                     path: "/boot/hello.exe".into(),
                     string: String::new(),
-                    data: b"MZhello".to_vec(),
+                    data: Data::Bytes(b"MZhello".to_vec()),
                 },
                 Module {
                     path: "/boot/gala.manifest".into(),
                     string: "manifest".into(),
-                    data: vec![7; 5000],
+                    data: Data::Bytes(vec![7; 5000]),
                 },
             ],
             unix_time: 1_797_157_230,
@@ -662,6 +726,38 @@ mod tests {
         assert_eq!(r.entry.rip, BASE);
     }
 
+    /// Each module in its own pages, whatever order they are read in, and a
+    /// file that is not the one the config names refused.
+    #[test]
+    fn modules_are_read_into_their_places() {
+        let dir = std::env::temp_dir().join(format!("galavm-modules-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("boot")).unwrap();
+        let sizes = [5000, 0, 1, 4096, 700_000, 12];
+        let module = |i: usize, hash: Option<String>| {
+            let bytes = vec![i as u8 + 1; sizes[i]];
+            let path = format!("/boot/{i}");
+            std::fs::write(dir.join(&path[1..]), &bytes).unwrap();
+            let hash = Some(hash.unwrap_or(crate::blake2b::hex(&bytes)));
+            let file = config::FileRef { path: path.clone(), hash };
+            let data = Data::File(config::Source::new(&dir, &file, true).unwrap());
+            Module { path, string: String::new(), data }
+        };
+        let mut modules: Vec<Module> = (0..sizes.len()).map(|i| module(i, None)).collect();
+        let mut space = vec![0; 180 * PAGE as usize];
+        read_modules(&modules, &mut space).unwrap();
+        let mut at = 0;
+        for (i, &len) in sizes.iter().enumerate() {
+            let next = at + len.next_multiple_of(PAGE as usize);
+            assert!(space[at..at + len].iter().all(|&b| b == i as u8 + 1), "module {i}");
+            assert!(space[at + len..next].iter().all(|&b| b == 0), "after module {i}");
+            at = next;
+        }
+        modules.push(module(2, Some("00".repeat(64))));
+        assert!(read_modules(&modules, &mut space).unwrap_err().contains("/boot/2"));
+        assert!(read_modules(&modules, &mut space[..4096]).unwrap_err().contains("no room"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn ram_above_the_hole() {
         let (elf, _) = kernel(&[MEMMAP]);
@@ -710,7 +806,7 @@ mod tests {
         img.modules.push(Module {
             path: "/boot/big".into(),
             string: String::new(),
-            data: vec![0; 60 << 20],
+            data: Data::Bytes(vec![0; 60 << 20]),
         });
         let mut ram = Ram::zeroed(64 << 20);
         assert!(load(&mut ram, &img).unwrap_err().contains("need"));

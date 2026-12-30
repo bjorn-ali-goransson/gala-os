@@ -35,20 +35,21 @@ pub mod window;
 use std::path::Path;
 
 /// The image tree at `root` as a bootable image (kernel, command line,
-/// modules), its files checked against limine.conf's digests.
+/// modules). `boot::load` reads the modules, each into its place in the
+/// guest's memory, and checks them against limine.conf's digests.
 pub fn read_tree(root: &Path) -> Result<boot::Image, String> {
     let conf = root.join("boot/limine/limine.conf");
     let text = std::fs::read_to_string(&conf).map_err(|e| format!("{}: {e}", conf.display()))?;
     let entry = config::parse(&text)?;
     let check = entry.hash_mismatch_panic;
     let kernel_ref = entry.kernel.as_ref().ok_or("no kernel")?;
-    let kernel = config::read(root, kernel_ref, check)?;
+    let kernel = config::Source::new(root, kernel_ref, check)?.bytes()?;
     let mut modules = Vec::new();
     for (file, string) in &entry.modules {
         modules.push(boot::Module {
             path: file.path.clone(),
             string: string.clone(),
-            data: config::read(root, file, check)?,
+            data: boot::Data::File(config::Source::new(root, file, check)?),
         });
     }
     let unix_time = std::time::SystemTime::now()
