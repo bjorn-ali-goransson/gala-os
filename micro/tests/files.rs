@@ -103,8 +103,8 @@ fn program(calls: &[Call], data: &[u8]) -> Vec<u8> {
 fn run(exe: &[u8], pages: usize, files: &[(&str, &[u8])]) -> (Outcome, String) {
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host(0, Vec::new());
-    let mut kernel = Kernel::new(&mut pool, &mut host).limit(3_000_000).files(files);
-    let outcome = kernel.run("hostile.exe", exe);
+    let mut kernel = Kernel::new(&mut pool, &mut host);
+    let outcome = kernel.limit(3_000_000).files(files).run("hostile.exe", exe);
     (outcome, String::from_utf8_lossy(&host.1).into_owned())
 }
 
@@ -435,8 +435,8 @@ fn statuses(calls: &[Call], pages: usize, files: &[(&str, &[u8])]) -> (Vec<u32>,
     calls.push([0x08, 4, 0, 0, 0, DATA + 0x7ff0, STATUSES, len, 0, 0, 0, 0]);
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host(0, Vec::new());
-    let mut kernel = Kernel::new(&mut pool, &mut host).files(files);
-    let outcome = kernel.run("hostile.exe", &program(&calls, &d));
+    let mut kernel = Kernel::new(&mut pool, &mut host);
+    let outcome = kernel.files(files).run("hostile.exe", &program(&calls, &d));
     let out = String::from_utf8_lossy(&host.1).into_owned();
     assert_eq!(outcome.status, 0, "{out}");
     let end = host.1.windows(7).rposition(|w| w == b"micro: ").unwrap();

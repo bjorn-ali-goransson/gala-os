@@ -375,7 +375,7 @@ pub struct Kernel<'a, P> {
 }
 
 impl<'a, P: Platform> Kernel<'a, P> {
-    /// Not inlined: the caller's frame then holds one kernel (11 KB), not
+    /// Not inlined: the caller's frame then holds one kernel (17 KB), not
     /// a second one in the making for as long as the program runs.
     #[inline(never)]
     pub fn new(frames: &'a mut [Page], platform: &'a mut P) -> Self {
@@ -404,20 +404,20 @@ impl<'a, P: Platform> Kernel<'a, P> {
     }
 
     /// Ends the program after so many instructions.
-    pub fn limit(mut self, instructions: u64) -> Self {
+    pub fn limit(&mut self, instructions: u64) -> &mut Self {
         self.limit = instructions;
         self
     }
 
     /// What follows the program's name on its command line.
-    pub fn args(mut self, args: &'a str) -> Self {
+    pub fn args(&mut self, args: &'a str) -> &mut Self {
         self.args = args;
         self
     }
 
     /// Files on drive C: ("dir\\name" and contents). They stay where they
     /// are (flash) and are read-only.
-    pub fn files(mut self, files: &'a [(&'a str, &'a [u8])]) -> Self {
+    pub fn files(&mut self, files: &'a [(&'a str, &'a [u8])]) -> &mut Self {
         self.disk = files;
         self
     }

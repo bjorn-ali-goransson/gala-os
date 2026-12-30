@@ -21,11 +21,11 @@ const TWO_DLLS: &[u8] = include_bytes!("../../user/bin/trace_from_test.exe");
 fn run(exe: &[u8], dll: Option<&[u8]>, pages: usize) -> (Outcome, Term) {
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut term = Term::new();
-    let mut kernel = Kernel::new(&mut pool, &mut term).limit(200_000);
+    let mut kernel = Kernel::new(&mut pool, &mut term);
     if let Some(file) = dll {
-        kernel = kernel.dll(Dll { names: &["kernel32.dll"], file });
+        kernel.dll(Dll { names: &["kernel32.dll"], file });
     }
-    let outcome = kernel.run("test.exe", exe);
+    let outcome = kernel.limit(200_000).run("test.exe", exe);
     (outcome, term)
 }
 

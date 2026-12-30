@@ -4,7 +4,7 @@ use crate::misc::RtlNtStatusToDosError;
 use crate::nt::{self, Attributes, Iosb, UnicodeString, wide};
 use crate::path::Path;
 use crate::*;
-use core::ptr::{copy_nonoverlapping, null, null_mut, write_bytes};
+use core::ptr::{copy_nonoverlapping, null, write_bytes};
 
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const SYNCHRONIZE: u32 = 0x10_0000;
@@ -385,7 +385,7 @@ pub unsafe extern "system" fn GetFinalPathNameByHandleW(
     let drive = parameter_drive();
     let mut text = [0u16; 290];
     let mut n = 0;
-    for c in [b'\\', b'\\', b'?', b'\\'].map(u16::from).into_iter().chain([drive, b':'.into()]) {
+    for c in b"\\\\?\\".map(u16::from).into_iter().chain([drive, b':'.into()]) {
         text[n] = c;
         n += 1;
     }
@@ -537,7 +537,7 @@ pub unsafe extern "system" fn SetFilePointerEx(
     // SAFETY: FILE_POSITION_INFORMATION is ours; the caller's output.
     unsafe {
         let status = nt::set_file(h, &mut iosb, (&raw const to).cast(), 8, 14);
-        if status >> 31 == 0 && new != null_mut() {
+        if status >> 31 == 0 && !new.is_null() {
             new.write(to);
         }
         check(status)

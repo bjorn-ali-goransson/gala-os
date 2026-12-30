@@ -39,7 +39,7 @@ impl Name {
 
 impl<'a, P: Platform> Kernel<'a, P> {
     /// Gives the program a DLL to import from.
-    pub fn dll(mut self, dll: Dll<'a>) -> Self {
+    pub fn dll(&mut self, dll: Dll<'a>) -> &mut Self {
         self.dll = Some(dll);
         self
     }
