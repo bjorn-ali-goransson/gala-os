@@ -33,12 +33,13 @@ impl Ram {
 
     /// The guest-physical ranges, low first: (guest base, host offset, length).
     pub fn ranges(&self) -> Vec<(u64, u64, u64)> {
+        self.both().into_iter().filter(|r| r.2 != 0).collect()
+    }
+
+    /// As `ranges`, the high one empty when there is none.
+    fn both(&self) -> [(u64, u64, u64); 2] {
         let low = self.size.min(LOW_END);
-        let mut r = vec![(0, 0, low)];
-        if self.size > LOW_END {
-            r.push((HIGH_START, LOW_END, self.size - LOW_END));
-        }
-        r
+        [(0, 0, low), (HIGH_START, LOW_END, self.size - low)]
     }
 
     /// The highest guest-physical address of RAM, exclusive.
@@ -49,7 +50,7 @@ impl Ram {
     /// The host bytes behind guest range [gpa, gpa + len), if it is RAM.
     pub fn slice_mut(&mut self, gpa: u64, len: u64) -> Option<&mut [u8]> {
         let (base, off, _) = self
-            .ranges()
+            .both()
             .into_iter()
             .find(|&(b, _, l)| gpa >= b && gpa.checked_add(len).is_some_and(|e| e <= b + l))?;
         let start = (off + gpa - base) as usize;
@@ -72,7 +73,7 @@ impl Ram {
     }
 
     pub fn read_u64(&mut self, gpa: u64) -> Option<u64> {
-        Some(u64::from_le_bytes(self.read(gpa, 8)?.try_into().ok()?))
+        Some(u64::from_le_bytes(self.slice_mut(gpa, 8)?.try_into().ok()?))
     }
 
     /// The whole allocation (for mapping it into the hypervisor).

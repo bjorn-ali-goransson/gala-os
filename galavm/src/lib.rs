@@ -9,7 +9,9 @@
 //! (`whp`, port I/O emulated by `portio`). The screen is a framebuffer
 //! (`screen`), shown in a window on Windows (`window`) and saved for
 //! tests through `monitor`; the keyboard and mouse are a PS/2
-//! controller's (`input`), fed by the window and the monitor.
+//! controller's (`input`), fed by the window and the monitor. The kernel's
+//! event stream goes to a file (`events`), with a profiler's samples among
+//! its events if asked (`samples`).
 
 pub mod acpi;
 pub mod blake2b;
@@ -17,6 +19,7 @@ pub mod boot;
 pub mod config;
 pub mod devices;
 pub mod elf;
+pub mod events;
 pub mod input;
 #[cfg(target_os = "linux")]
 pub mod kvm;
@@ -25,6 +28,7 @@ pub mod monitor;
 pub mod output;
 pub mod portio;
 pub mod rdp;
+pub mod samples;
 pub mod screen;
 #[cfg(windows)]
 pub mod whp;

@@ -34,7 +34,8 @@ pub struct PerCpu {
     user_fs_base: u64,
     /// The client id of the thread running here (an NT thread id, a Linux
     /// tid; 0 for kernel threads): what the event stream names as the
-    /// thread doing the work (`"by"`).
+    /// thread doing the work (`"by"`). galavm's profiler reads it from
+    /// outside (`galavm/src/samples.rs`), at `CLIENT_OFFSET`.
     client: u64,
     /// The DR7 of the debug registers loaded here, kept so a switch
     /// between threads that watch nothing (nearly every switch) costs no
@@ -69,6 +70,7 @@ pub const USER_RSP_OFFSET: usize = offset_of!(PerCpu, user_rsp);
 const INDEX_OFFSET: usize = offset_of!(PerCpu, index);
 const PERSONALITY_OFFSET: usize = offset_of!(PerCpu, personality);
 const CLIENT_OFFSET: usize = offset_of!(PerCpu, client);
+const _: () = assert!(CLIENT_OFFSET == 56, "galavm/src/samples.rs's CLIENT says so too");
 
 /// The boot CPU's block; other CPUs' are allocated by `smp`. Each block is
 /// written only by its own CPU, with interrupts disabled.

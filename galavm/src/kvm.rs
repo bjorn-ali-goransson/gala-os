@@ -6,16 +6,21 @@
 
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Instant;
 
 use kvm_bindings::{
-    KVM_MAX_CPUID_ENTRIES, KVM_MEM_LOG_DIRTY_PAGES, kvm_segment, kvm_userspace_memory_region,
+    KVM_MAX_CPUID_ENTRIES, KVM_MEM_LOG_DIRTY_PAGES, Msrs, kvm_msr_entry, kvm_segment,
+    kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd};
 
 use crate::boot::Entry;
 use crate::devices::{Action, Ports};
 use crate::memory::Ram;
+use crate::samples::{self, Stopped, Ticker};
 use crate::screen::{self, Screen};
+
+const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
 /// Anonymous host memory for the guest's RAM (zeroed by the host).
 pub struct Mapping {
@@ -117,6 +122,38 @@ fn state(vcpu: &VcpuFd) -> String {
     }
 }
 
+/// Stops this thread's KVM_RUN `hz` times a second, with a signal that
+/// does nothing else.
+fn sampler(hz: u32) -> Ticker {
+    extern "C" fn nothing(_: libc::c_int) {}
+    let handler: extern "C" fn(libc::c_int) = nothing;
+    // SAFETY: an all-zero sigaction is a valid one (no flags, so not
+    // SA_RESTART: the call it interrupts returns), its handler of the type
+    // a handler without SA_SIGINFO has.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handler as libc::sighandler_t;
+    // SAFETY: a complete action, and nothing that the old one is wanted in.
+    unsafe { libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()) };
+    // SAFETY: always this thread's own id.
+    let thread = unsafe { libc::pthread_self() };
+    // SAFETY: the thread runs the machine, and joins this ticker's thread
+    // before it goes on to anything else.
+    Ticker::start(hz, move || _ = unsafe { libc::pthread_kill(thread, libc::SIGUSR1) })
+}
+
+/// Where the processor was stopped.
+fn stopped(vcpu: &VcpuFd) -> Result<Stopped, String> {
+    let r = vcpu.get_regs().map_err(|e| format!("KVM_GET_REGS: {e}"))?;
+    let s = vcpu.get_sregs().map_err(|e| format!("KVM_GET_SREGS: {e}"))?;
+    let mut kernel_gs =
+        Msrs::from_entries(&[kvm_msr_entry { index: IA32_KERNEL_GS_BASE, ..Default::default() }])
+            .map_err(|e| format!("a list of one MSR: {e:?}"))?;
+    vcpu.get_msrs(&mut kernel_gs).map_err(|e| format!("KVM_GET_MSRS: {e}"))?;
+    let kernel_gs = kernel_gs.as_slice().first().map_or(0, |m| m.data);
+    let user = s.cs.dpl == 3;
+    Ok(Stopped { user, rip: r.rip, rbp: r.rbp, cr3: s.cr3, gs: [s.gs.base, kernel_gs] })
+}
+
 /// Runs the machine until the guest exits through isa-debug-exit (its
 /// status) or the machine fails (the reason, with the processor's state).
 pub fn run(
@@ -124,6 +161,7 @@ pub fn run(
     entry: &Entry,
     ports: &mut Ports,
     screen: Option<&Screen>,
+    samples: Option<u32>,
     log: &mut dyn Write,
 ) -> Result<i32, String> {
     let kvm = Kvm::new().map_err(|e| format!("/dev/kvm: {e} (galavm needs KVM on Linux)"))?;
@@ -184,6 +222,7 @@ pub fn run(
         ram.size() >> 20,
         entry.rip
     );
+    let _ticker = samples.map(sampler);
     loop {
         let exit = match vcpu.run() {
             Ok(VcpuExit::IoOut(port, data)) => ports.write(port, data),
@@ -234,6 +273,12 @@ pub fn run(
             Ok(other) => {
                 let what = format!("{other:?}");
                 return Err(format!("an exit galavm does not handle ({what}): {}", state(&vcpu)));
+            }
+            // Only the sampler's signal comes to this thread.
+            Err(e) if e.errno() == libc::EINTR && samples.is_some() => {
+                let at = Instant::now();
+                ports.event(at, samples::event(ram, 0, &stopped(&vcpu)?));
+                Action::Continue
             }
             Err(e) if e.errno() == libc::EINTR || e.errno() == libc::EAGAIN => Action::Continue,
             Err(e) => return Err(format!("KVM_RUN: {e}: {}", state(&vcpu))),

@@ -1,11 +1,15 @@
-//! `galavm --tree <image tree> [--memory <MiB>] [--events <file>] [--phases <file>]
-//! [--screen <width>x<height>] [--window] [--monitor]`: boots
+//! `galavm --tree <image tree> [--memory <MiB>] [--events <file> [--samples <n>]]
+//! [--phases <file>] [--screen <width>x<height>] [--window] [--monitor]`: boots
 //! the tree's kernel (lib.rs), on KVM on Linux and on Windows Hypervisor
 //! Platform on Windows; `galavm --probe` (Windows) says whether the
 //! hypervisor can run it. The kernel's serial log and galavm's own
 //! `galavm:` lines go to standard output; the exit status is the guest's
 //! isa-debug-exit status (`(code << 1) | 1`, as QEMU's), or 2 when the
 //! machine fails (its reason on standard output and standard error).
+//!
+//! `--events` keeps the kernel's event stream (its command line's `events=`
+//! says of what); `--samples` stops the processor that many times a second
+//! and adds where it was, for `cargo xtask profile` (`samples`).
 //!
 //! `--screen` gives the machine a framebuffer, a keyboard and a mouse
 //! (1280x800 with `--window` or `--rdp` unless it says otherwise);
@@ -32,8 +36,9 @@ use galavm::output;
 use galavm::rdp;
 use galavm::screen::{Mode, Screen};
 
-const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--events <file>] \
-     [--phases <file>] [--screen <width>x<height>] [--window] [--monitor] \
+const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] \
+     [--events <file> [--samples <per second>]] [--phases <file>] \
+     [--screen <width>x<height>] [--window] [--monitor] \
      [--rdp <address>:<port> [--rdp-user <name>] [--rdp-password-file <file>] \
      [--rdp-identity <file>]]";
 const DEFAULT_SCREEN: Mode = Mode { width: 1280, height: 800 };
@@ -42,6 +47,7 @@ const DEFAULT_SCREEN: Mode = Mode { width: 1280, height: 800 };
 #[derive(Default)]
 struct Options {
     events: Option<PathBuf>,
+    samples: Option<u32>,
     phases: Option<PathBuf>,
     screen: Option<Mode>,
     window: bool,
@@ -86,6 +92,10 @@ fn main() -> ExitCode {
                 None => return usage(),
             },
             "--events" => o.events = args.next().map(PathBuf::from),
+            "--samples" => match args.next().and_then(|n| n.parse().ok()) {
+                Some(n) if n > 0 => o.samples = Some(n),
+                _ => return usage(),
+            },
             "--phases" => o.phases = args.next().map(PathBuf::from),
             "--screen" => match args.next().as_deref().map(Mode::parse) {
                 Some(Ok(mode)) => o.screen = Some(mode),
@@ -111,6 +121,10 @@ fn main() -> ExitCode {
         }
     }
     let Some(tree) = tree else { return usage() };
+    if o.samples.is_some() && o.events.is_none() {
+        eprintln!("galavm: --samples writes into the event stream: name a file with --events");
+        return usage();
+    }
     let ended = run(&tree, memory_mib, o);
     output::flush();
     match ended {
@@ -207,7 +221,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     if let (true, Some((s, input))) = (o.window, console) {
         galavm::window::open(s, input)?;
     }
-    backend::run(&mut ram, &report.entry, &mut ports, screen.as_deref(), &mut out)
+    backend::run(&mut ram, &report.entry, &mut ports, screen.as_deref(), o.samples, &mut out)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

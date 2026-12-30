@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::acpi::PM_TIMER_PORT;
+use crate::events::Events;
 use crate::input::{self, Input};
 
 const COM1: u16 = 0x3f8;
@@ -58,7 +59,7 @@ pub enum Action {
 
 pub struct Ports {
     serial: Box<dyn Write + Send>,
-    events: Option<Box<dyn Write + Send>>,
+    events: Option<Events>,
     phases: Option<Box<dyn Write + Send>>,
     input: Option<Arc<Input>>,
     started: Instant,
@@ -78,7 +79,7 @@ impl Ports {
     pub fn new(serial: Box<dyn Write + Send>, events: Option<Box<dyn Write + Send>>) -> Ports {
         Ports {
             serial,
-            events,
+            events: events.map(Events::new),
             phases: None,
             input: None,
             started: Instant::now(),
@@ -102,6 +103,14 @@ impl Ports {
     pub fn with_input(mut self, input: Arc<Input>) -> Ports {
         self.input = Some(input);
         self
+    }
+
+    /// An event of galavm's own, that happened `at`: `fields` is the JSON
+    /// object's inside but for its time.
+    pub fn event(&mut self, at: Instant, fields: String) {
+        if let Some(e) = self.events.as_mut() {
+            e.add(at, fields);
+        }
     }
 
     /// galavm's own lines so far (and clears them).
@@ -150,7 +159,7 @@ impl Ports {
             }
             DEBUGCON => {
                 if let Some(e) = self.events.as_mut() {
-                    let _ = e.write_all(data);
+                    e.guest(data);
                 }
             }
             PHASES => {

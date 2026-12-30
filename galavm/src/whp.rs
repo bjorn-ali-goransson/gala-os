@@ -37,6 +37,7 @@ use crate::boot::Entry;
 use crate::devices::{Action, Ports};
 use crate::memory::Ram;
 use crate::portio;
+use crate::samples::{self, Stopped, Ticker};
 use crate::screen::{self, Screen};
 use crate::whpbits;
 
@@ -122,6 +123,7 @@ type CreateVirtualProcessor = unsafe extern "system" fn(Partition, u32, u32) -> 
 type DeleteVirtualProcessor = unsafe extern "system" fn(Partition, u32) -> HRESULT;
 type RunVirtualProcessor =
     unsafe extern "system" fn(Partition, u32, *mut core::ffi::c_void, u32) -> HRESULT;
+type CancelRun = unsafe extern "system" fn(Partition, u32, u32) -> HRESULT;
 type GetRegisters =
     unsafe extern "system" fn(Partition, u32, *const WHV_REGISTER_NAME, u32, *mut Value) -> HRESULT;
 type SetRegisters = unsafe extern "system" fn(
@@ -160,6 +162,7 @@ struct Api {
     create_virtual_processor: CreateVirtualProcessor,
     delete_virtual_processor: DeleteVirtualProcessor,
     run_virtual_processor: RunVirtualProcessor,
+    cancel_run: CancelRun,
     get_registers: GetRegisters,
     set_registers: SetRegisters,
     get_counters: GetCounters,
@@ -216,6 +219,7 @@ impl Api {
                 DeleteVirtualProcessor
             ),
             run_virtual_processor: function!("WHvRunVirtualProcessor", RunVirtualProcessor),
+            cancel_run: function!("WHvCancelRunVirtualProcessor", CancelRun),
             get_registers: function!("WHvGetVirtualProcessorRegisters", GetRegisters),
             set_registers: function!("WHvSetVirtualProcessorRegisters", SetRegisters),
             get_counters: function!("WHvGetVirtualProcessorCounters", GetCounters),
@@ -541,6 +545,7 @@ pub fn run(
     entry: &Entry,
     ports: &mut Ports,
     screen: Option<&Screen>,
+    samples: Option<u32>,
     log: &mut dyn Write,
 ) -> Result<i32, String> {
     let api = Api::load()?;
@@ -656,6 +661,13 @@ pub fn run(
     // Dropped before `m` too.
     let mut filler =
         Filler::start(&api, partition, ram.ranges().iter().map(|r| (r.0, r.2)).collect());
+    // And this: it stops a processor of the partition.
+    let _ticker = samples.map(|hz| {
+        let cancel = api.cancel_run;
+        // SAFETY: the partition is there until this ticker was dropped, its
+        // thread joined.
+        Ticker::start(hz, move || _ = unsafe { cancel(partition, 0, 0) })
+    });
     let mut halts: u64 = 0;
     // The exits that came here and the time they took.
     let (mut exits, mut serving) = (0u64, Duration::ZERO);
@@ -777,7 +789,20 @@ pub fn run(
                     m.state()
                 ));
             }
-            WHvRunVpExitReasonCanceled => Action::Continue,
+            // Only the ticker cancels: a sample.
+            WHvRunVpExitReasonCanceled => {
+                let [rbp, cr3, gs, other_gs] = m.get([
+                    WHvX64RegisterRbp,
+                    WHvX64RegisterCr3,
+                    // A segment register, whose base comes first.
+                    WHvX64RegisterGs,
+                    WHvX64RegisterKernelGsBase,
+                ])?;
+                let user = vp.Cs.Selector & 3 == 3;
+                let stopped = Stopped { user, rip: vp.Rip, rbp, cr3, gs: [gs, other_gs] };
+                ports.event(since, samples::event(ram, 0, &stopped));
+                Action::Continue
+            }
             WHvRunVpExitReasonUnrecoverableException => {
                 return Err(format!("the processor shut down (a triple fault): {}", m.state()));
             }

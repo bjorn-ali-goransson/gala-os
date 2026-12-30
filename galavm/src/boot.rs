@@ -250,8 +250,10 @@ pub fn translate(ram: &mut Ram, cr3: u64, va: u64) -> Option<(u64, bool, bool)> 
         }
         w &= e & W != 0;
         x &= e & NX == 0;
-        if level == 2 && e & PS != 0 {
-            return Some(((e & ADDR & !(HUGE - 1)) | (va & (HUGE - 1)), w, x));
+        // A page of 2 MiB or 1 GiB.
+        if (level == 2 || level == 3) && e & PS != 0 {
+            let inside = (1 << shift) - 1;
+            return Some(((e & ADDR & !inside) | (va & inside), w, x));
         }
         table = e & ADDR;
     }
