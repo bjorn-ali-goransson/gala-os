@@ -327,6 +327,12 @@ impl Queue {
         self.half(self.available + 2) != self.taken
     }
 
+    /// How many of those there are.
+    pub fn count(&self) -> usize {
+        let count = self.half(self.available + 2).wrapping_sub(self.taken);
+        usize::from(count.min(self.size))
+    }
+
     /// The next chain.
     pub fn take(&mut self) -> Option<Chain> {
         if !self.waiting() {

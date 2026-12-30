@@ -1,6 +1,7 @@
 //! `galavm --tree <image tree> [--memory <MiB>] [--cpus <n>] [--events <file>
 //! [--samples <n>]] [--phases <file>] [--disk <file> [--disk-size <GiB>]]
-//! [--append <options>] [--screen <width>x<height>] [--window] [--monitor]`: boots
+//! [--net <reach>] [--append <options>] [--screen <width>x<height>] [--window]
+//! [--monitor]`: boots
 //! the tree's kernel (lib.rs), on KVM on Linux and on Windows Hypervisor
 //! Platform on Windows; `galavm --probe` (Windows) says whether the
 //! hypervisor can run it. The kernel's serial log and galavm's own
@@ -16,6 +17,14 @@
 //! room that is written). Given several times, it has several. `--append`
 //! adds options to the kernel's command line: with a disk, `persist` keeps
 //! C: on it.
+//!
+//! `--net internet` gives it a network card and the way to the internet;
+//! `--net lan` also to the networks this computer is on, and to its own
+//! services, at 10.0.2.2. (`--net-network 10.0.3.0` for another network than
+//! 10.0.2.0/24.) `--net-map <address:port>=<address:port>` has an address of
+//! the machine's network be one of this computer's choosing; `--net-forward
+//! <address:port>=<port>` has connections and datagrams to an address of this
+//! computer's go to a port of the machine's.
 //!
 //! `--events` keeps the kernel's event stream (its command line's `events=`
 //! says of what); `--samples` stops the processors that many times a second
@@ -36,12 +45,13 @@
 //! the TLS key and certificate are kept.
 
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use galavm::input::Input;
+use galavm::net::nat::{self, Reach};
 use galavm::output;
 use galavm::processors;
 use galavm::rdp;
@@ -49,6 +59,9 @@ use galavm::screen::{Mode, Screen};
 
 const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--cpus <n>] \
      [--disk <file> [--disk-size <GiB>]]... [--append <kernel options>] \
+     [--net internet|lan [--net-network <a.b.c.0>] \
+     [--net-map <address>:<port>=<address>:<port>]... \
+     [--net-forward <address>:<port>=<port>]...] \
      [--events <file> [--samples <per second>]] [--phases <file>] \
      [--screen <width>x<height>] [--window] [--monitor] \
      [--rdp <address>:<port> [--rdp-user <name>] [--rdp-password-file <file>] \
@@ -62,6 +75,10 @@ struct Options {
     disks: Vec<PathBuf>,
     disk_size: Option<u64>,
     append: Option<String>,
+    net: Option<Reach>,
+    net_network: Option<Ipv4Addr>,
+    net_maps: Vec<(SocketAddrV4, SocketAddr)>,
+    net_forwards: Vec<(SocketAddr, u16)>,
     events: Option<PathBuf>,
     samples: Option<u32>,
     phases: Option<PathBuf>,
@@ -95,6 +112,12 @@ fn rdp_options(o: &Options, listen: SocketAddr) -> Result<rdp::Options, String> 
     })
 }
 
+/// `a=b`.
+fn pair<A: std::str::FromStr, B: std::str::FromStr>(text: &str) -> Option<(A, B)> {
+    let (a, b) = text.split_once('=')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
 fn main() -> ExitCode {
     let mut tree = None;
     let mut memory_mib: u64 = 2048;
@@ -120,6 +143,23 @@ fn main() -> ExitCode {
                 _ => return usage(),
             },
             "--append" => o.append = args.next(),
+            "--net" => match args.next().as_deref() {
+                Some("internet") => o.net = Some(Reach::Internet),
+                Some("lan") => o.net = Some(Reach::Lan),
+                _ => return usage(),
+            },
+            "--net-network" => match args.next().and_then(|a| a.parse::<Ipv4Addr>().ok()) {
+                Some(ip) if ip.octets()[3] == 0 => o.net_network = Some(ip),
+                _ => return usage(),
+            },
+            "--net-map" => match args.next().as_deref().and_then(pair) {
+                Some(map) => o.net_maps.push(map),
+                None => return usage(),
+            },
+            "--net-forward" => match args.next().as_deref().and_then(pair) {
+                Some(forward) => o.net_forwards.push(forward),
+                None => return usage(),
+            },
             "--events" => o.events = args.next().map(PathBuf::from),
             "--samples" => match args.next().and_then(|n| n.parse().ok()) {
                 Some(n) if n > 0 => o.samples = Some(n),
@@ -195,7 +235,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     use galavm::virtio::{Backend, Virtio};
     #[cfg(windows)]
     use galavm::whp as backend;
-    use galavm::{boot, devices::Ports, disk, memory::Ram};
+    use galavm::{boot, devices::Ports, disk, memory::Ram, net};
     let started = std::time::Instant::now();
     let mut image = galavm::read_tree(tree)?;
     image.cpus = o.cpus.unwrap_or_else(processors::usual);
@@ -247,6 +287,15 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
     for path in &o.disks {
         backends.push(Arc::new(disk::Disk::open(path, o.disk_size.unwrap_or(disk::USUAL))?));
+    }
+    if let Some(reach) = o.net {
+        backends.push(Arc::new(net::Card::new(nat::Options {
+            network: o.net_network.unwrap_or(nat::NETWORK),
+            reach,
+            maps: o.net_maps.clone(),
+            forwards: o.net_forwards.clone(),
+            servers: Box::new(net::servers),
+        })));
     }
     let mut devices: Vec<Arc<dyn Device>> = Vec::new();
     for backend in backends {

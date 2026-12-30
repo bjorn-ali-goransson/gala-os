@@ -1109,6 +1109,7 @@ dependencies = [
  "md4",
  "ring",
  "rustls",
+ "smoltcp",
  "windows-sys",
 ]
 

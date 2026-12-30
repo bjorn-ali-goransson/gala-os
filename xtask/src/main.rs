@@ -24631,32 +24631,7 @@ fn run_vm_once(
             let monitor = socket.clone();
             let serial = log.clone();
             client = Some(thread::spawn(move || {
-                missing_client_program(&kind)?;
-                match kind {
-                    NetClient::Echo => net_client(port),
-                    NetClient::Http(page) => http_client(port, page),
-                    NetClient::Nginx => nginx_client(port),
-                    NetClient::Tls => tls_client(port),
-                    NetClient::Contains(parts) => contains_client(port, parts),
-                    NetClient::Outbound => Ok(()),
-                    NetClient::Ssh => ssh_client(port, false),
-                    NetClient::SshPassword => ssh_client(port, true),
-                    NetClient::SshServer => ssh_server_client(port),
-                    NetClient::SshShell => ssh_shell_client(port),
-                    NetClient::Sftp => sftp_client(port),
-                    NetClient::Scp => scp_client(port),
-                    NetClient::SshForward => ssh_forward_client(port),
-                    NetClient::SshInner => ssh_inner_client(port),
-                    NetClient::Psql => psql_client(port),
-                    NetClient::Ftp => ftp_client(port),
-                    NetClient::WebDriver => webdriver_client(port),
-                    NetClient::Wpt => wpt::client(port, &serve_log, &monitor),
-                    NetClient::HandoverNet => handover_net_client(port),
-                    NetClient::Udp => udp_client(port),
-                    NetClient::Kiosk(watchdog) => kiosk_client(port, &serial, &monitor, watchdog),
-                    NetClient::Rdp => rdp_client_check(port, "check"),
-                    NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
-                }
+                run_net_client(kind, port, &serve_log, &serial, &monitor)
             }));
         }
         // A scenario that ends in the bootloader (R8: Limine refusing a
@@ -24839,33 +24814,7 @@ fn run_vm_once(
         );
     }
     if let Some(client) = client {
-        let verdict = client.join().unwrap_or_else(|_| Err("client panicked".into()));
-        serial += &match verdict {
-            Ok(()) => format!(
-                "xtask: net client: {} ok\n",
-                match kind {
-                    NetClient::Echo => "echo",
-                    NetClient::Tls => "tls",
-                    NetClient::Ssh | NetClient::SshPassword => "ssh",
-                    NetClient::SshServer => "ssh server",
-                    NetClient::SshShell => "ssh shell",
-                    NetClient::Sftp => "sftp",
-                    NetClient::Scp => "scp",
-                    NetClient::SshForward => "ssh forward",
-                    NetClient::SshInner => "ssh client",
-                    NetClient::Psql => "psql",
-                    NetClient::Ftp => "ftp",
-                    NetClient::HandoverNet => "handover",
-                    NetClient::Udp => "udp",
-                    NetClient::WebDriver => "webdriver",
-                    NetClient::Wpt => "wpt",
-                    NetClient::Kiosk(_) => "kiosk",
-                    NetClient::Rdp | NetClient::RdpDesktop => "rdp",
-                    _ => "http",
-                }
-            ),
-            Err(e) => format!("xtask: net client: {e}\n"),
-        };
+        serial += &net_client_verdict(&kind, client.join());
     }
     // The log on disk is where a run's story is read from afterwards
     // (`cargo xtask triage`, CI's artifacts, the next session): write
@@ -30802,12 +30751,19 @@ fn host_page_fwd(cmd: &mut Command, log: &Path) -> Result<String> {
     if exe.contains(',') || exe.contains(' ') {
         return Err(format!("xtask's path {exe:?} cannot go in a -netdev option"));
     }
-    // serve-page's standard error is the connection too: it logs each
-    // request to `log`, which the run adds to the serial log.
-    cmd.env("XTASK_SERVE_PAGE_LOG", log);
+    host_page_env(cmd, log)?;
     if log.to_string_lossy().contains("chromium_wpt") {
         return wpt::guestfwd();
     }
+    Ok(format!(",guestfwd=tcp:10.0.2.100:80-cmd:{exe} serve-page"))
+}
+
+/// What `serve-page` is told in its environment (`cmd`'s: its own, or that
+/// of who runs it), in the run whose requests go to `log`.
+fn host_page_env(cmd: &mut Command, log: &Path) -> Result {
+    // serve-page's standard error is the connection too: it logs each
+    // request to `log`, which the run adds to the serial log.
+    cmd.env("XTASK_SERVE_PAGE_LOG", log);
     // linux_menu: the suggested distributions' stand-ins, by file name,
     // held part-way until the screen check has seen the progress
     // (HELD_DOWNLOADS).
@@ -30824,7 +30780,7 @@ fn host_page_fwd(cmd: &mut Command, log: &Path) -> Result<String> {
         let _ = fs::remove_file(&release);
         cmd.env("XTASK_SERVE_HOLD", release);
     }
-    Ok(format!(",guestfwd=tcp:10.0.2.100:80-cmd:{exe} serve-page"))
+    Ok(())
 }
 
 /// `cargo xtask serve-page` (QEMU runs it for each connection to
@@ -33707,6 +33663,72 @@ fn client_program(kind: &NetClient) -> Option<&'static str> {
 /// as its own exit 127 ("failed to execute process"), and that reads in
 /// the log as a client that failed rather than as a host without the
 /// tool -- after a boot where the guest did its part.
+/// Runs a net scenario's client against host `port` (the guest's listener
+/// is there): `serve_log`, `serial` and `monitor` are the run's, for the
+/// clients that look at them.
+fn run_net_client(
+    kind: NetClient,
+    port: u16,
+    serve_log: &Path,
+    serial: &Path,
+    monitor: &Path,
+) -> Result {
+    missing_client_program(&kind)?;
+    match kind {
+        NetClient::Echo => net_client(port),
+        NetClient::Http(page) => http_client(port, page),
+        NetClient::Nginx => nginx_client(port),
+        NetClient::Tls => tls_client(port),
+        NetClient::Contains(parts) => contains_client(port, parts),
+        NetClient::Outbound => Ok(()),
+        NetClient::Ssh => ssh_client(port, false),
+        NetClient::SshPassword => ssh_client(port, true),
+        NetClient::SshServer => ssh_server_client(port),
+        NetClient::SshShell => ssh_shell_client(port),
+        NetClient::Sftp => sftp_client(port),
+        NetClient::Scp => scp_client(port),
+        NetClient::SshForward => ssh_forward_client(port),
+        NetClient::SshInner => ssh_inner_client(port),
+        NetClient::Psql => psql_client(port),
+        NetClient::Ftp => ftp_client(port),
+        NetClient::WebDriver => webdriver_client(port),
+        NetClient::Wpt => wpt::client(port, serve_log, monitor),
+        NetClient::HandoverNet => handover_net_client(port),
+        NetClient::Udp => udp_client(port),
+        NetClient::Kiosk(watchdog) => kiosk_client(port, serial, monitor, watchdog),
+        NetClient::Rdp => rdp_client_check(port, "check"),
+        NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
+    }
+}
+
+/// What the serial log says of a client's end.
+fn net_client_verdict(kind: &NetClient, ended: thread::Result<Result>) -> String {
+    let name = match kind {
+        NetClient::Echo => "echo",
+        NetClient::Tls => "tls",
+        NetClient::Ssh | NetClient::SshPassword => "ssh",
+        NetClient::SshServer => "ssh server",
+        NetClient::SshShell => "ssh shell",
+        NetClient::Sftp => "sftp",
+        NetClient::Scp => "scp",
+        NetClient::SshForward => "ssh forward",
+        NetClient::SshInner => "ssh client",
+        NetClient::Psql => "psql",
+        NetClient::Ftp => "ftp",
+        NetClient::HandoverNet => "handover",
+        NetClient::Udp => "udp",
+        NetClient::WebDriver => "webdriver",
+        NetClient::Wpt => "wpt",
+        NetClient::Kiosk(_) => "kiosk",
+        NetClient::Rdp | NetClient::RdpDesktop => "rdp",
+        _ => "http",
+    };
+    match ended.unwrap_or_else(|_| Err("client panicked".into())) {
+        Ok(()) => format!("xtask: net client: {name} ok\n"),
+        Err(e) => format!("xtask: net client: {e}\n"),
+    }
+}
+
 fn missing_client_program(kind: &NetClient) -> Result {
     let Some(program) = client_program(kind) else { return Ok(()) };
     if on_path(program) {
