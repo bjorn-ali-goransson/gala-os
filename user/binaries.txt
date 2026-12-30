@@ -18,6 +18,8 @@
 user/bin/browser_setup_test.exe      build user/browser_setup_test/build.sh
 user/bin/label_test.exe              build user/label_test/build.sh
 user/bin/wow64_label_test.exe        build user/label_test/build.sh
+user/bin/otherthread_test.exe        build user/otherthread_test/build.sh
+user/bin/wow64_otherthread_test.exe  build user/otherthread_test/build.sh
 user/bin/altdesk_test.exe            build user/altdesk_test/build.sh
 user/bin/wow64_altdesk_test.exe      build user/altdesk_test/build.sh
 user/bin/dllpath_test.exe         build user/dllpath_test/build.sh

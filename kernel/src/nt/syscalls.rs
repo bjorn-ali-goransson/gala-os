@@ -3920,21 +3920,34 @@ fn nt_query_timer(call: &mut Call<'_>) -> NtStatus {
     call.return_info(&b, arg!(call, 2), arg!(call, 3) as u32 as u64, arg!(call, 4))
 }
 
+pub(in crate::nt) const THREAD_GET_CONTEXT: u32 = 0x0008;
 pub(in crate::nt) const THREAD_SET_CONTEXT: u32 = 0x0010;
 
-/// A thread handle with `access`, for the thread services.
-pub(in crate::nt) fn thread_object(
+/// A thread, of any process, from a handle with `access`.
+fn thread_object(call: &Call<'_>, h: u64, access: u32) -> Result<ObjectRef, NtStatus> {
+    let entry = call.handle(Handle(h))?;
+    let object = entry.require(access)?.clone();
+    match &object.body {
+        ObjectBody::Thread(_) => Ok(object),
+        _ => Err(NtStatus::OBJECT_TYPE_MISMATCH),
+    }
+}
+
+/// The thread whose CONTEXT NtGetContextThread or NtSetContextThread is
+/// for: one whose program has the caller's kind of registers (an x64
+/// program's thread and an ARM64 program's exchange no CONTEXT).
+pub(in crate::nt) fn context_object(
     call: &Call<'_>,
     h: u64,
     access: u32,
 ) -> Result<ObjectRef, NtStatus> {
-    let entry = call.handle(Handle(h))?;
-    let object = entry.require(access)?.clone();
+    let object = thread_object(call, h, access)?;
     match &object.body {
-        ObjectBody::Thread(t) if KArc::ptr_eq(&t.process, &call.process) => Ok(object),
-        // TODO: threads of other processes.
-        ObjectBody::Thread(_) => Err(NtStatus::ACCESS_DENIED),
-        _ => Err(NtStatus::OBJECT_TYPE_MISMATCH),
+        ObjectBody::Thread(t) if t.process.guest != call.process.guest => {
+            super::ledger::record("NtGetContextThread", "a thread of another machine", h);
+            Err(NtStatus::NOT_SUPPORTED)
+        }
+        _ => Ok(object),
     }
 }
 
@@ -3992,12 +4005,10 @@ fn nt_queue_apc_thread_ex2(call: &mut Call<'_>) -> NtStatus {
     // STATUS_OBJECT_TYPE_MISMATCH whatever it grants (an event's
     // EVENT_ALL_ACCESS does not grant THREAD_SET_CONTEXT, so the other
     // order would answer STATUS_ACCESS_DENIED).
-    let ObjectBody::Thread(t) = &entry.object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
-    let object = tri!(entry.require(THREAD_SET_CONTEXT));
-    if !KArc::ptr_eq(&t.process, &call.process) {
-        // TODO: APCs to other processes.
-        return NtStatus::ACCESS_DENIED;
+    if !matches!(entry.object.body, ObjectBody::Thread(_)) {
+        return NtStatus::OBJECT_TYPE_MISMATCH;
     }
+    let object = tri!(entry.require(THREAD_SET_CONTEXT));
     let apc = thread::UserApc::new(
         arg!(call, 3),
         [arg!(call, 4), arg!(call, 5), arg!(call, 6)],
@@ -4018,12 +4029,10 @@ fn nt_queue_apc_thread(call: &mut Call<'_>) -> NtStatus {
     // STATUS_OBJECT_TYPE_MISMATCH whatever it grants (an event's
     // EVENT_ALL_ACCESS does not grant THREAD_SET_CONTEXT, so the other
     // order would answer STATUS_ACCESS_DENIED).
-    let ObjectBody::Thread(t) = &entry.object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
-    let object = tri!(entry.require(THREAD_SET_CONTEXT));
-    if !KArc::ptr_eq(&t.process, &call.process) {
-        // TODO: APCs to other processes.
-        return NtStatus::ACCESS_DENIED;
+    if !matches!(entry.object.body, ObjectBody::Thread(_)) {
+        return NtStatus::OBJECT_TYPE_MISMATCH;
     }
+    let object = tri!(entry.require(THREAD_SET_CONTEXT));
     let apc =
         thread::UserApc::new(arg!(call, 1), [arg!(call, 2), arg!(call, 3), arg!(call, 4)], false);
     match thread::queue_user_apc(object, apc) {
@@ -4285,6 +4294,10 @@ fn nt_query_information_thread(call: &mut Call<'_>) -> NtStatus {
         (arg!(call, 1), arg!(call, 2), arg!(call, 3) as u32 as u64, arg!(call, 4));
     // The class is a ULONG: only the low 32 bits are defined.
     let class = class as u32 as u64;
+    if class == THREAD_WOW64_CONTEXT {
+        let object = tri!(entry.require(THREAD_GET_CONTEXT));
+        return super::abi::wow64_context(call, object, (buffer, length, ret_ptr), false);
+    }
     let object = tri!(entry.require(THREAD_QUERY_LIMITED_INFORMATION));
     let ObjectBody::Thread(t) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     match class {
@@ -4391,6 +4404,7 @@ const MAXIMUM_PROCESSORS: u32 = 64;
 const THREAD_IS_IO_PENDING: u64 = 16;
 const THREAD_HIDE_FROM_DEBUGGER: u64 = 17;
 const THREAD_IS_TERMINATED: u64 = 20;
+const THREAD_WOW64_CONTEXT: u64 = 29;
 const THREAD_NAME_INFORMATION: u64 = 38;
 const THREAD_SET_LIMITED_INFORMATION: u32 = 0x0400;
 /// The longest thread name kept, in characters.
@@ -4406,6 +4420,10 @@ fn nt_set_information_thread(call: &mut Call<'_>) -> NtStatus {
         (arg!(call, 1) as u32 as u64, arg!(call, 2), arg!(call, 3) as u32);
     if class == THREAD_IMPERSONATION_TOKEN {
         return token_calls::set_thread_token(call, &entry, buffer, length);
+    }
+    if class == THREAD_WOW64_CONTEXT {
+        let object = tri!(entry.require(THREAD_SET_CONTEXT));
+        return super::abi::wow64_context(call, object, (buffer, length.into(), 0), true);
     }
     if class == THREAD_NAME_INFORMATION {
         // THREAD_NAME_INFORMATION { UNICODE_STRING ThreadName }
@@ -8040,7 +8058,7 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
     };
     let token = tri!(super::token::for_new_process(Some(&source)));
     let (desktop_origin, desktop_spec, inherited_station) =
-        tri!(child_desktop(call, ptr, flags, &table));
+        tri!(child_desktop(call, ptr, flags, &table, super::token::session_of(&token)));
     let spawned = process::spawn(process::Spawn {
         name,
         path: path_static,
@@ -8123,12 +8141,15 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
 /// (flag 256: its UTF-16 at 168, length at 176), else the station and
 /// desktop its creator started on (whatever station that has set since;
 /// or what it was asked for, if it is not connected), else nothing (its
-/// logon session's default).
+/// logon session's default). A creator in another session than the
+/// child's `session` has no station the child could be on: the names are
+/// looked up in the child's session.
 fn child_desktop(
     call: &Call<'_>,
     ptr: u64,
     flags: u64,
     table: &super::object::HandleTable,
+    session: u32,
 ) -> Result<super::winsta::Request, NtStatus> {
     use super::winsta::{self, Origin};
     let inherited = table
@@ -8156,6 +8177,9 @@ fn child_desktop(
         return Ok((Origin::StartupInfo, spec, None));
     }
     let parent = call.process.id;
+    if session != call.process.session {
+        return Ok((Origin::OtherSession(parent), Vec::new(), None));
+    }
     match call.process.ui.startup() {
         Some(Ok((s, d))) => Ok((Origin::Parent(parent), winsta::spec_of(&s, &d)?, None)),
         _ => {

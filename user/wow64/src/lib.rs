@@ -73,6 +73,14 @@ global_asm!(
     // Enters 32-bit code with the context in the CPU area at rcx. DS, ES
     // and FS (the TEB32) are the kernel's to set (sched::set_teb32); GS
     // stays: its base is the 64-bit TEB, which the transition reads.
+    //
+    // From here to GalaWow64Entered, and from GalaWow64Leaving to
+    // GalaWow64Left, the thread's 32-bit registers are partly in the area
+    // and partly in the processor: the kernel lets a thread that is to
+    // stop there go on (`nt::wow64`, `between`), so that whoever reads or
+    // sets them finds them in one place.
+    ".globl GalaWow64Entering",
+    "GalaWow64Entering:",
     ".globl gala_wow64_enter32",
     "gala_wow64_enter32:",
     "mov eax, [rcx + {ss}]",
@@ -95,6 +103,8 @@ global_asm!(
     "mov eax, [rcx + {eax}]",
     "mov ecx, [rcx + {ecx}]",
     "iretq",
+    ".globl GalaWow64Entered",
+    "GalaWow64Entered:",
     // GalaWow64Transition: 32-bit code. eax = the service number; [esp] =
     // the return into the stub, [esp + 4] the stub's caller's, the
     // arguments above. A far return to CS 0x33 at label 2, position
@@ -113,6 +123,8 @@ global_asm!(
     "retf",
     ".code64",
     "2:",
+    ".globl GalaWow64Leaving",
+    "GalaWow64Leaving:",
     // The upper halves of the registers are undefined after compatibility
     // mode: the 32-bit values, zero-extended.
     "mov esp, esp",
@@ -133,6 +145,8 @@ global_asm!(
     "pushfq",
     "pop r10",
     "mov [r11 + {eflags}], r10d",
+    ".globl GalaWow64Left",
+    "GalaWow64Left:",
     "lea edx, [rsp + 8]",
     "mov ecx, eax",
     "mov r8, r11",

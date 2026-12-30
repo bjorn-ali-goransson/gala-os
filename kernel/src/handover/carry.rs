@@ -346,6 +346,9 @@ fn check_threads() -> Result<Vec<ThreadState>, Option<Refusal>> {
             return Err(refuse("is terminating", None));
         }
         let (state, fx) = sched::user_wait(sched_id);
+        if snap.parked.as_ref().is_some_and(|p| p.early) {
+            return Err(refuse("has a context set for when its system call returns", None));
+        }
         let resume = if let Some(h) = &snap.held {
             // On its way back to user mode: every register.
             Resume::User { regs: h.regs, fx: h.fx.clone() }

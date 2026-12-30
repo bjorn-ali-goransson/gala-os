@@ -15,7 +15,9 @@ use crate::nt::platform::{Gpr, SharedPage, SyscallFrame, TrapFrame, UserRegs};
 use crate::nt::process::Process;
 use crate::nt::registry::Processor;
 use crate::nt::status::NtStatus;
-use crate::nt::syscalls::{Call, THREAD_SET_CONTEXT, caller_regs, thread_object};
+use crate::nt::syscalls::{
+    Call, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, caller_regs, context_object,
+};
 
 pub mod context;
 
@@ -322,9 +324,6 @@ pub fn processor() -> Processor {
     Processor { name: [0; 48], vendor: [0; 12], family: 0, model: 0, stepping: 0, mhz: 0 }
 }
 
-/// NtGetContextThread's access right.
-const THREAD_GET_CONTEXT: u32 = 0x0008;
-
 /// Whether `object` is the calling thread.
 fn is_current_thread(object: &ObjectRef) -> bool {
     crate::nt::thread::current().is_some_and(|me| crate::mm::heap::KArc::ptr_eq(&me, object))
@@ -342,7 +341,7 @@ pub(in crate::nt) fn nt_get_context_thread(call: &mut Call<'_>) -> NtStatus {
         Ok(v) => v,
         Err(status) => return status,
     };
-    let object = match thread_object(call, handle, THREAD_GET_CONTEXT) {
+    let object = match context_object(call, handle, THREAD_GET_CONTEXT) {
         Ok(o) => o,
         Err(status) => return status,
     };
@@ -381,7 +380,7 @@ pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
         Ok(v) => v,
         Err(status) => return status,
     };
-    let object = match thread_object(call, handle, THREAD_SET_CONTEXT) {
+    let object = match context_object(call, handle, THREAD_SET_CONTEXT) {
         Ok(o) => o,
         Err(status) => return status,
     };
@@ -404,6 +403,8 @@ pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
         platform::continue_with(regs);
         return NtStatus::SUCCESS;
     }
+    // Still from the reading of its registers to the writing.
+    let _stopped = crate::nt::thread::stop(&object);
     let parked = match crate::nt::thread::parked_state(&object) {
         Ok(p) => p,
         Err(status) => return status,
@@ -616,6 +617,16 @@ pub(in crate::nt) fn deliver_apc(
     next.set_ip(dispatcher);
     platform::continue_with(next);
     true
+}
+
+/// No WOW64 on aarch64.
+pub(in crate::nt) fn wow64_context(
+    _call: &Call<'_>,
+    _object: &ObjectRef,
+    _at: (u64, u64, u64),
+    _set: bool,
+) -> NtStatus {
+    NtStatus::NOT_SUPPORTED
 }
 
 /// No WOW64 on aarch64.

@@ -40,7 +40,7 @@ pub struct NtThread {
     /// Signaled when the thread has exited.
     pub dispatcher: Dispatcher,
     exit_status: IrqMutex<Option<NtStatus>>,
-    suspend_count: IrqMutex<u32>,
+    suspend_count: IrqMutex<Suspend>,
     /// Its last suspension or resume: who asked, where from and when
     /// (`SuspendMark`). A suspended thread is in no wait and runs
     /// nothing, so the count alone says nothing about the cause; every
@@ -212,17 +212,46 @@ pub enum Resume {
 /// returns to user mode waits on the way (`hold_for_handover`).
 static HOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The user state of a thread parked by suspension.
+/// Why a thread stays out of user mode.
+#[derive(Clone, Copy, Default)]
+struct Suspend {
+    /// NtSuspendThread's count, what NtResumeThread lowers.
+    count: u32,
+    /// Callers that keep it still just while they read or set its registers
+    /// (`Stopped`): no suspension, so no program sees it in a count.
+    held: u32,
+    /// One of them, waiting for it to park (`NtThread::await_parked`).
+    watcher: Option<ThreadId>,
+}
+
+impl Suspend {
+    fn stops(self) -> bool {
+        self.count > 0 || self.held > 0
+    }
+}
+
+/// The user state of a thread that stands: parked on its way to user mode,
+/// or in a system call with a context set for when it returns.
 #[derive(Clone)]
 pub struct Parked {
     pub regs: UserRegs,
     pub fx: platform::XState,
     /// Set by NtSetContextThread: resume with `regs`/`fx`.
     pub changed: bool,
+    /// Of a thread in a system call, which takes it when the call returns:
+    /// `fx` is not the thread's own state (`fx_set`: one set for it).
+    pub early: bool,
+    pub fx_set: bool,
     /// Stopped in 32-bit code (a WOW64 thread interrupted in compatibility
     /// mode): `regs` are its 32-bit registers, zero-extended, and it goes on
     /// at CS 0x23. Otherwise in 64-bit code (a WOW64 thread's is wow64.dll's).
     pub compat: bool,
+}
+
+impl Parked {
+    fn new(regs: UserRegs, fx: platform::XState, compat: bool) -> Self {
+        Self { regs, fx, changed: false, early: false, fx_set: false, compat }
+    }
 }
 
 /// The most a thread can be suspended (MAXIMUM_SUSPEND_COUNT).
@@ -585,6 +614,28 @@ impl NtThread {
         tid.is_some_and(|tid| platform::set_user_debug_regs(tid, debug))
     }
 
+    /// Waits for the thread, which was asked to stop, to park, until
+    /// `deadline` (ns) at the latest: it may block in a system call or end
+    /// instead, which the caller looks for again. The thread wakes one
+    /// waiter (`stand`); a second one sleeps its time out.
+    fn await_parked(&self, deadline: u64) {
+        let me = platform::current();
+        {
+            let mut suspend = self.suspend_count.lock();
+            suspend.watcher.get_or_insert(me);
+            platform::prepare_wait(Some(deadline));
+        }
+        // It parked before it could know of this waiter.
+        if self.parked.lock().is_some() {
+            platform::wake(me);
+        }
+        platform::wait();
+        let mut suspend = self.suspend_count.lock();
+        if suspend.watcher == Some(me) {
+            suspend.watcher = None;
+        }
+    }
+
     /// SYSTEM_THREAD_INFORMATION's ThreadState (KTHREAD_STATE: 2
     /// Running, 1 Ready, 5 Waiting, 4 Terminated), from the scheduler;
     /// Waiting for a thread whose scheduler record is gone, which is
@@ -911,7 +962,10 @@ fn create_inner(
         affinity: core::sync::atomic::AtomicU64::new(platform::online_mask()),
         dispatcher: Dispatcher::new(0),
         exit_status: IrqMutex::new(None),
-        suspend_count: IrqMutex::named("thread.suspend_count", u32::from(suspended)),
+        suspend_count: IrqMutex::named(
+            "thread.suspend_count",
+            Suspend { count: u32::from(suspended), ..Suspend::default() },
+        ),
         suspend_mark: IrqMutex::named("thread.suspend_mark", None),
         notes: IrqMutex::named("thread.notes", None),
         suspends: AtomicU32::new(0),
@@ -1080,27 +1134,15 @@ fn thread_entry(id: usize) {
             // Stopped in user mode by a handover: parked as a suspended
             // thread is (NtGetContextThread sees it while it stays
             // suspended), then on with every register.
-            *t.parked.lock() = Some(Parked { regs, fx, changed: false, compat: false });
+            *t.parked.lock() = Some(Parked::new(regs, fx, false));
         }
         Some(Resume::Start { regs: start }) => regs = start,
         None => {}
     }
-    // Stay here while suspended; `resume` wakes us.
-    loop {
-        let count = t.suspend_count.lock();
-        if *count == 0 || t.terminate_request.lock().is_some() {
-            break;
-        }
-        platform::prepare_wait(None);
-        if t.terminate_request.lock().is_some() {
-            platform::wake(platform::current()); // see `wake_if_terminating`
-        }
-        drop(count);
-        platform::wait();
-    }
+    // Stay here while suspended; `resume` wakes us. (Who looks at it
+    // meanwhile parks its start itself: `parked_state`.)
+    let parked = stand(t, || None);
     let pending = *t.terminate_request.lock();
-    let parked = t.parked.lock().take();
-    t.entered.store(true, Ordering::SeqCst);
     drop(object);
     if let Some(status) = pending {
         exit_current(status);
@@ -1132,18 +1174,18 @@ fn enter_user(guest: super::abi::Guest, regs: &platform::UserRegs) -> ! {
 /// NtResumeThread: returns the previous suspend count.
 pub fn resume(object: &ObjectRef) -> u32 {
     let ObjectBody::Thread(t) = &object.body else { return 0 };
-    let mut count = t.suspend_count.lock();
-    let previous = *count;
-    if *count > 0 {
-        *count -= 1;
-        if *count == 0
+    let mut suspend = t.suspend_count.lock();
+    let previous = suspend.count;
+    if previous > 0 {
+        suspend.count -= 1;
+        if !suspend.stops()
             && let Some(tid) = *t.sched_id.lock()
         {
             platform::wake(tid);
         }
     }
-    let now = *count;
-    drop(count);
+    let now = suspend.count;
+    drop(suspend);
     note(t, if previous == 0 { Why::Stray } else { Why::Resumed }, now);
     previous
 }
@@ -1500,25 +1542,16 @@ fn on_user_return(regs: &mut UserRegs, compat: bool) -> bool {
             exit_current(status);
         }
     }
-    if *t.suspend_count.lock() == 0 {
+    // A 32-bit program's thread between its registers and the place
+    // wow64.dll keeps them at goes on, and stops at its next interrupt.
+    let between = |w: &super::wow64::Wow64Process| !compat && w.between(regs.ip());
+    if t.process.wow64.as_ref().is_some_and(between) {
+        platform::ask(platform::current());
         return false;
     }
     // Suspended: wait here, with the user state where other threads can
     // read and change it, until resumed (or terminated).
-    *t.parked.lock() = Some(Parked { regs: *regs, fx: platform::xsave(), changed: false, compat });
-    loop {
-        let count = t.suspend_count.lock();
-        if *count == 0 || t.terminate_request.lock().is_some() {
-            break;
-        }
-        platform::prepare_wait(None);
-        if t.terminate_request.lock().is_some() {
-            platform::wake(platform::current()); // see `wake_if_terminating`
-        }
-        drop(count);
-        platform::wait();
-    }
-    let parked = t.parked.lock().take();
+    let parked = stand(t, || Some(Parked::new(*regs, platform::xsave(), compat)));
     let terminate = *t.terminate_request.lock();
     if let Some(status) = terminate {
         drop(object);
@@ -1527,10 +1560,52 @@ fn on_user_return(regs: &mut UserRegs, compat: bool) -> bool {
     match parked {
         Some(p) if p.changed => {
             *regs = p.regs;
-            platform::xrstor(&p.fx);
+            if !p.early || p.fx_set {
+                platform::xrstor(&p.fx);
+            }
             true
         }
         _ => false,
+    }
+}
+
+/// Keeps the calling thread here, on its way to user mode, while it is
+/// suspended or somebody looks at its registers (`Stopped`), and until it
+/// is to end. What `park` gives is what they see meanwhile, unless a state
+/// was set already (while it was in its system call, or before it first
+/// ran). Returns the state it is left with, taken under the lock that
+/// decides that it goes on: whoever stops it after that finds none, and
+/// waits for the one it parks with next.
+fn stand(t: &NtThread, park: impl Fn() -> Option<Parked>) -> Option<Parked> {
+    let mut parked = false;
+    loop {
+        let suspend = t.suspend_count.lock();
+        if !suspend.stops() || t.terminate_request.lock().is_some() {
+            t.entered.store(true, Ordering::SeqCst);
+            return t.parked.lock().take();
+        }
+        if !parked {
+            drop(suspend);
+            parked = true;
+            let state = park();
+            {
+                let mut kept = t.parked.lock();
+                if kept.is_none() {
+                    *kept = state;
+                }
+            }
+            let watcher = t.suspend_count.lock().watcher.take();
+            if let Some(watcher) = watcher {
+                platform::wake(watcher);
+            }
+            continue;
+        }
+        platform::prepare_wait(None);
+        if t.terminate_request.lock().is_some() {
+            platform::wake(platform::current()); // see `wake_if_terminating`
+        }
+        drop(suspend);
+        platform::wait();
     }
 }
 
@@ -1539,7 +1614,7 @@ fn on_user_return(regs: &mut UserRegs, compat: bool) -> bool {
 /// (`snapshot`). Nothing is held here: the system call or interrupt is
 /// over, so the thread is at a safe point.
 fn hold(t: &NtThread, regs: &UserRegs, compat: bool) {
-    *t.held.lock() = Some(Parked { regs: *regs, fx: platform::xsave(), changed: false, compat });
+    *t.held.lock() = Some(Parked::new(*regs, platform::xsave(), compat));
     loop {
         if !HOLD.load(Ordering::SeqCst) || t.terminate_request.lock().is_some() {
             break;
@@ -1589,10 +1664,10 @@ pub fn suspend(object: &ObjectRef) -> Result<u32, NtStatus> {
     let ObjectBody::Thread(t) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
     // Checked under the suspend count, which the thread's exit marks it
     // under (`exit_current`): no suspension is counted once it began.
-    let mut count = t.suspend_count.lock();
+    let mut suspend = t.suspend_count.lock();
     let refusal = if t.has_exited() || t.terminate_request.lock().is_some() {
         Some(NtStatus::THREAD_IS_TERMINATING)
-    } else if *count >= MAXIMUM_SUSPEND_COUNT {
+    } else if suspend.count >= MAXIMUM_SUSPEND_COUNT {
         Some(NtStatus::SUSPEND_COUNT_EXCEEDED)
     } else {
         None
@@ -1600,20 +1675,56 @@ pub fn suspend(object: &ObjectRef) -> Result<u32, NtStatus> {
     // The count's guard ends before the record: it names the process,
     // whose lock is not taken under this one anywhere else.
     if let Some(status) = refusal {
-        drop(count);
+        drop(suspend);
         refused("suspension", Some(object), 0, status);
         return Err(status);
     }
-    let previous = *count;
-    *count += 1;
-    drop(count);
-    // A thread running user code stops at its next pass through the hook.
+    let previous = suspend.count;
+    suspend.count += 1;
+    drop(suspend);
+    stop_soon(t);
+    note(t, Why::Suspended, previous + 1);
+    Ok(previous)
+}
+
+/// A thread running user code stops at its next pass through the hook, one
+/// in a system call when that returns.
+fn stop_soon(t: &NtThread) {
     if let Some(tid) = *t.sched_id.lock() {
         platform::ask(tid);
         platform::interrupt(tid);
     }
-    note(t, Why::Suspended, previous + 1);
-    Ok(previous)
+}
+
+/// A thread kept out of user mode while its registers are read or set,
+/// whether it is suspended or not (NtGetContextThread and
+/// NtSetContextThread, for which Windows interrupts a running thread). It
+/// goes on when this is dropped.
+pub struct Stopped<'a>(&'a NtThread);
+
+/// Keeps thread `object` still (`Stopped`). None: not a thread.
+pub fn stop(object: &ObjectRef) -> Option<Stopped<'_>> {
+    let ObjectBody::Thread(t) = &object.body else { return None };
+    let mut suspend = t.suspend_count.lock();
+    let stood = suspend.stops();
+    suspend.held += 1;
+    drop(suspend);
+    if !stood {
+        stop_soon(t);
+    }
+    Some(Stopped(t))
+}
+
+impl Drop for Stopped<'_> {
+    fn drop(&mut self) {
+        let mut suspend = self.0.suspend_count.lock();
+        suspend.held -= 1;
+        if !suspend.stops()
+            && let Some(tid) = *self.0.sched_id.lock()
+        {
+            platform::wake(tid);
+        }
+    }
 }
 
 /// The deadline a reissued system call keeps (a kernel handover): taken by
@@ -1662,7 +1773,7 @@ pub fn snapshot(object: &ObjectRef) -> Option<Snapshot> {
     // One lock at a time (see `dump`).
     let sched = *t.sched_id.lock();
     let in_syscall = t.in_syscall.get();
-    let suspended = *t.suspend_count.lock();
+    let suspended = t.suspend_count.lock().count;
     let terminating = t.terminate_request.lock().is_some();
     let apcs = t.apcs.lock().len();
     let impersonating = t.impersonation.lock().is_some();
@@ -1762,7 +1873,10 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         affinity: core::sync::atomic::AtomicU64::new(affinity),
         dispatcher: Dispatcher::new(i32::from(!live)),
         exit_status: IrqMutex::new(a.exited.map(|e| e.0)),
-        suspend_count: IrqMutex::named("thread.suspend_count", a.suspend),
+        suspend_count: IrqMutex::named(
+            "thread.suspend_count",
+            Suspend { count: a.suspend, ..Suspend::default() },
+        ),
         // A handover carries the count, not who asked: a thread suspended
         // across it says so (`dump`).
         suspend_mark: IrqMutex::named("thread.suspend_mark", None),
@@ -1934,54 +2048,60 @@ pub fn set_in_linux_call(object: &ObjectRef, call: Option<LxCall>) {
     *as_thread(object).lx_call.lock() = call;
 }
 
-/// The user state of a suspended thread: parked on its way to user mode,
-/// its start registers if it was created suspended and has not run yet,
-/// or, while it is inside a system call (blocked in a wait, say), its
-/// registers at the `syscall` with the default floating-point state.
-/// Waits for one of the two, as Windows does (up to 30 s: a thread just
+/// The user state of a thread, of any process, which is stopped for it if
+/// it runs (`stop`): parked on its way to user mode, its start registers if
+/// it has not run yet, or, while it is inside a system call (blocked in a
+/// wait, say), its registers at the `syscall` with the default
+/// floating-point state, or the context set since (`set_parked_state`).
+/// Waits for one of them, as Windows does (up to 30 s: a thread just
 /// created or held back by a loaded host may take long to get there; a
 /// one-second limit failed context_test's GetThreadContext under load
-/// with STATUS_UNSUCCESSFUL).
+/// with STATUS_UNSUCCESSFUL). STATUS_UNSUCCESSFUL for one that has ended.
 pub fn parked_state(object: &ObjectRef) -> Result<Parked, NtStatus> {
     let ObjectBody::Thread(t) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
+    let _stopped = stop(object);
     let give_up = platform::monotonic_ns().saturating_add(30_000_000_000);
-    while platform::monotonic_ns() < give_up {
+    loop {
+        // Looked at first: a thread that is not on a processor now, with
+        // the stop asked for, does not get to its program without parking,
+        // so what the rest finds stays true. One that is may be leaving its
+        // system call this moment, and its registers there with it.
+        let runs = {
+            let sched = *t.sched_id.lock();
+            sched.is_some_and(|id| platform::thread_state(id) == THREAD_STATE_RUNNING)
+        };
         if let Some(p) = t.parked.lock().clone() {
             return Ok(p);
         }
-        // Created suspended and not run yet: its start (as Windows reports
-        // a new thread's context), parked where NtSetContextThread changes
-        // it and the thread's first entry finds it.
-        if !t.entered.load(Ordering::SeqCst) && *t.suspend_count.lock() > 0 {
-            let mut parked = t.parked.lock();
-            let p = parked.get_or_insert_with(|| Parked {
-                regs: t.start,
-                fx: default_fx(t.process.guest),
-                changed: false,
-                compat: false,
-            });
-            return Ok(p.clone());
-        }
-        if *t.suspend_count.lock() == 0 || t.has_exited() {
+        if t.has_exited() {
             break;
         }
-        if let Some((_, mut regs)) = t.in_syscall.get() {
+        // Not run yet: its start (as Windows reports a new thread's
+        // context), parked where NtSetContextThread changes it and the
+        // thread's first entry finds it.
+        if !t.entered.load(Ordering::SeqCst) {
+            let mut parked = t.parked.lock();
+            let start = || Parked::new(t.start, default_fx(t.process.guest), false);
+            return Ok(parked.get_or_insert_with(start).clone());
+        }
+        if !runs && let Some((_, mut regs)) = t.in_syscall.get() {
             // In a system call: the 64-bit code that made it, as it will
             // return (the result register 0, as `syscalls::caller_regs`).
             regs.set_syscall_result(0);
-            return Ok(Parked {
-                regs,
-                fx: default_fx(t.process.guest),
-                changed: false,
-                compat: false,
-            });
+            let state = Parked::new(regs, default_fx(t.process.guest), false);
+            return Ok(Parked { early: true, ..state });
         }
-        platform::sleep_ms(1);
+        let now = platform::monotonic_ns();
+        if now >= give_up {
+            break;
+        }
+        t.await_parked(now + 1_000_000);
     }
-    // TODO: the context of a thread that is not suspended (Windows
-    // interrupts it with a kernel APC).
     Err(NtStatus::UNSUCCESSFUL)
 }
+
+/// KTHREAD_STATE's Running (`platform::thread_state`).
+const THREAD_STATE_RUNNING: u32 = 2;
 
 /// ` name "..."` for a named thread (SetThreadDescription), else nothing.
 struct NameField<'a>(&'a [u16]);
@@ -2059,7 +2179,7 @@ pub fn dump() {
         // end of the statement: sched_id held while taking suspend_count,
         // the inverse of `resume`'s order).
         let sched = *t.sched_id.lock();
-        let suspended = *t.suspend_count.lock();
+        let suspended = t.suspend_count.lock().count;
         {
             // The name's guard ends with the line it prints: what follows
             // copies user memory, which waits for a page that is not
@@ -2390,22 +2510,30 @@ fn default_fx(guest: super::abi::Guest) -> platform::XState {
     }
 }
 
-/// Replaces the parked user state of a suspended thread (applied when it
-/// resumes).
+/// Replaces the user state of a thread: applied when it resumes, or for one
+/// in a system call when that returns. (Who reads the state, changes it and
+/// sets it here keeps the thread still over all of it: `stop`.)
 pub fn set_parked_state(
     object: &ObjectRef,
     regs: UserRegs,
     fx: Option<platform::XState>,
 ) -> Result<(), NtStatus> {
     let ObjectBody::Thread(t) = &object.body else { return Err(NtStatus::OBJECT_TYPE_MISMATCH) };
-    parked_state(object)?;
+    let _stopped = stop(object);
+    let state = parked_state(object)?;
     let mut parked = t.parked.lock();
-    let p = parked.as_mut().ok_or(NtStatus::UNSUCCESSFUL)?;
+    let p = parked.get_or_insert(state);
     p.regs = regs;
     if let Some(fx) = fx {
         p.fx = fx;
+        p.fx_set = true;
     }
     p.changed = true;
+    drop(parked);
+    // One in a system call looks for it on its way back.
+    if let Some(tid) = *t.sched_id.lock() {
+        platform::ask(tid);
+    }
     Ok(())
 }
 

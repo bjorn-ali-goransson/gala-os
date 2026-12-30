@@ -607,11 +607,46 @@ pub extern "system" fn GetPackagePathByFullName(
     ERROR_NOT_FOUND
 }
 
-/// Wow64GetThreadContext: not yet (a 64-bit debugger's view of a 32-bit
-/// thread: ThreadWow64Context, ROADMAP WOW); fails as for a native thread.
+/// ThreadWow64Context, and the size of its WOW64_CONTEXT.
+const THREAD_WOW64_CONTEXT: u32 = 29;
+const WOW64_CONTEXT_SIZE: u32 = 0x2cc;
+
+/// Wow64GetThreadContext: the x86 registers of a 32-bit program's thread,
+/// for a 64-bit caller (ERROR_INVALID_PARAMETER for any other thread).
 #[unsafe(no_mangle)]
-pub extern "system" fn Wow64GetThreadContext(_thread: Handle, _context: *mut c_void) -> Bool {
-    fail_with(ERROR_INVALID_PARAMETER, FALSE)
+pub extern "system" fn Wow64GetThreadContext(thread: Handle, context: *mut c_void) -> Bool {
+    // SAFETY: the caller's WOW64_CONTEXT, which the kernel checks.
+    let status = unsafe {
+        super::NtQueryInformationThread(
+            thread,
+            THREAD_WOW64_CONTEXT,
+            context.cast(),
+            WOW64_CONTEXT_SIZE,
+            core::ptr::null_mut(),
+        )
+    };
+    if status != STATUS_SUCCESS { fail(status, FALSE) } else { TRUE }
+}
+
+/// Wow64SetThreadContext: the other way.
+#[unsafe(no_mangle)]
+pub extern "system" fn Wow64SetThreadContext(thread: Handle, context: *const c_void) -> Bool {
+    // SAFETY: the caller's WOW64_CONTEXT, which the kernel checks.
+    let status = unsafe {
+        super::NtSetInformationThread(
+            thread,
+            THREAD_WOW64_CONTEXT,
+            context.cast(),
+            WOW64_CONTEXT_SIZE,
+        )
+    };
+    if status != STATUS_SUCCESS { fail(status, FALSE) } else { TRUE }
+}
+
+/// Wow64SuspendThread: SuspendThread (of any thread, as on Windows).
+#[unsafe(no_mangle)]
+pub extern "system" fn Wow64SuspendThread(thread: Handle) -> u32 {
+    super::SuspendThread(thread)
 }
 
 // ---- Temporary file names -----------------------------------------------

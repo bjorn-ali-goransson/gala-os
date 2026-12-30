@@ -216,7 +216,7 @@ has a section under "Open items".
 | Virtual memory: VAD, demand-zero paging, allocate/free/protect/query, guard pages and stack growth, copy-on-write | `vm_test`, `guard_test`, `cow_test`, `vmcycle_test`, `commit_test` |
 | Objects, handles, names, symbolic links; pool and handle quotas | `object_test`, `symlink_test`, `quota_test` |
 | Waits, events, mutants, semaphores, keyed events, timers | `wait_test`, `sync_test`, `keyed_event_test`, `timer_test`, `smpsem_test`, `smprace_test` |
-| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadchurn_test` (a thread that ends itself takes the stack it was created with, as on Windows), `threadinfo_test`, `context_test`, `kuser_test`, `peb_test`, `startup_test` |
+| Threads, suspension, context, TEB/PEB/KUSER_SHARED_DATA, process startup | `thread_test`, `threadchurn_test` (a thread that ends itself takes the stack it was created with, as on Windows), `threadinfo_test`, `context_test`, `otherthread_test` (those of another process, also of a 32-bit one), `kuser_test`, `peb_test`, `startup_test` |
 | Sections, image sections, memory-mapped files | `section_test`, `image_test`, `filemap_test` |
 | Files, directories, async I/O, APCs, IOCP, file locks, change notification, reparse points and NT symbolic links | `file_test`, `dir_test`, `async_test`, `apc_test`, `ioapc_test`, `iocp_test`, `lock_test`, `dirchange_test`, `reparse_test` |
 | User-mode exceptions, SEH and unwinding, C++ exceptions, x87/SSE | `exception_test`, `seh_test`, `cxx_eh_test`, `cxx_throw`, `fpu_test`, `safepoint_test`; watchpoints in the debug registers, a program's own and the kernel's (`watch=`) `watch_test` |
@@ -2731,10 +2731,10 @@ samples).
 3. The sandbox, `--no-sandbox` dropped (scenario `chromium_sandbox`).
    Done: the hidden window station and desktop the children start on
    (`altdesk_test`), mandatory labels set, passed on and given to what a
-   low program makes (`label_test`). Left, in the order the browser
-   needs them:
-   - services on the threads of another process (suspend, resume,
-     context, impersonation token): the broker's and Crashpad's;
+   low program makes (`label_test`), and what the broker and Crashpad's
+   handler do to another process's threads: suspend, resume, context,
+   impersonation token (`otherthread_test`). Left, in the order the
+   browser needs them:
    - job objects: a completion port and its messages, kill on close, UI
      restrictions, NtTerminateJobObject, limits changed later;
    - the start-up attributes (job list, child process policy, component
@@ -8697,9 +8697,9 @@ wow64.dll converts 32-bit system calls in user mode).
    the System32 programs a 32-bit program may start by their System32
    path (cmd.exe and the rest: redirected to SysWOW64, where gala has
    none yet); nested exceptions and collided unwinds in the x86
-   dispatcher; ThreadWow64Context for 64-bit debuggers. Stage 2's
-   leftovers, each in the ledger: the job information classes,
-   CONTEXT_FLOATING_POINT on NtSetContextThread.
+   dispatcher. Stage 2's leftovers, each in the ledger: the job
+   information classes, CONTEXT_FLOATING_POINT on a thread's own
+   NtSetContextThread.
    The 32-bit advapi32's own gaps: its service SIDs load bcrypt, which
    has no 32-bit build yet (LoadLibrary fails: NT SERVICE names do not
    resolve in a 32-bit process); its exports include ntrt's runtime
@@ -8719,7 +8719,12 @@ wow64.dll converts 32-bit system calls in user mode).
    NtCreateThread. So: NtCreateThreadEx in the kernel (the kernel
    allocates the stack and TEB, and the thread starts at ntdll's
    RtlUserThreadStart), kernel32 moved onto it (64-bit too, as Windows
-   does), then NtCreateThread refused for WOW64 and `wow64_thread_test`
+   does) with CreateRemoteThread (a thread in another process, one that
+   has not run yet included), a new program's first thread shown as
+   Windows shows it (ip at RtlUserThreadStart, rcx or eax the entry
+   point, rdx or ebx the PEB), the stack's guard region as large as
+   Windows' (three pages for x64, two for x86, where gala has one: a
+   program may skip a page), then NtCreateThread refused for WOW64 and `wow64_thread_test`
    creating its thread with NtCreateThreadEx (checking CS, TEB, TID and
    stack bounds from inside the thread). **testdll32's static TLS** is
    never set up on Windows: no TLS callback, `_tls_index` never written,

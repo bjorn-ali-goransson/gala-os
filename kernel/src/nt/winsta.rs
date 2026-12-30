@@ -641,6 +641,9 @@ pub enum Origin {
     /// Its logon session's default (a process the kernel started, or one
     /// whose creator named nothing and has no station itself).
     Logon,
+    /// The same, for its creator (pid), whose station it would start on,
+    /// is in another session.
+    OtherSession(u64),
     /// STARTUPINFO.lpDesktop.
     StartupInfo,
     /// Its parent's (pid), as CreateProcess passes it on.
@@ -655,6 +658,9 @@ impl core::fmt::Display for Origin {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Origin::Logon => f.write_str("its logon session's"),
+            Origin::OtherSession(pid) => {
+                write!(f, "its logon session's: its parent, pid {pid}, is in another session")
+            }
             Origin::StartupInfo => f.write_str("STARTUPINFO.lpDesktop"),
             Origin::Parent(pid) => write!(f, "its parent's, pid {pid}"),
             Origin::Handle => f.write_str("an inherited window station handle"),
@@ -667,7 +673,7 @@ impl Origin {
     /// Its name in the event stream.
     pub fn tag(&self) -> &'static str {
         match self {
-            Origin::Logon => "logon",
+            Origin::Logon | Origin::OtherSession(_) => "logon",
             Origin::StartupInfo => "startupinfo",
             Origin::Parent(_) => "parent",
             Origin::Handle => "handle",

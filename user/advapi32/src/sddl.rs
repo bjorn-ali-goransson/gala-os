@@ -601,10 +601,12 @@ fn write_sid_text(text: &mut Bytes, sid: *const u8) -> Outcome<()> {
     if let Some((name, ..)) = SIDS.iter().find(|s| u64::from(s.1) == authority && s.2 == subs) {
         return text.push(*name);
     }
-    if authority == 5 && subs.len() == 5 && subs[..4] == USER_SUBS[..4] {
-        if let Some((name, _)) = MACHINE_SIDS.iter().find(|s| s.1 == subs[4]) {
-            return text.push(*name);
-        }
+    if authority == 5
+        && subs.len() == 5
+        && subs[..4] == USER_SUBS[..4]
+        && let Some((name, _)) = MACHINE_SIDS.iter().find(|s| s.1 == subs[4])
+    {
+        return text.push(*name);
     }
     let mut wide = [0u16; 200];
     let n = sid_text(sid, &mut wide).ok_or(ERROR_INVALID_SID)?;

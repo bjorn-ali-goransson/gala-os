@@ -25,7 +25,7 @@ use crate::nt::process::Process;
 #[cfg(guest_x64)]
 use crate::nt::registry::Processor;
 use crate::nt::status::NtStatus;
-use crate::nt::syscalls::{Call, THREAD_SET_CONTEXT, thread_object};
+use crate::nt::syscalls::{Call, THREAD_GET_CONTEXT, THREAD_SET_CONTEXT, context_object};
 use crate::nt::thread;
 // The platform's registers and state in x86-64's terms (`host`: the
 // platform's own, or converted from the aarch64 kernel's carrier).
@@ -33,8 +33,6 @@ use host::Gpr;
 #[cfg(guest_x64)]
 use host::SyscallFrame;
 use host::{self as platform, Gpr::*, TrapFrame, UserRegs, caller_regs};
-
-const THREAD_GET_CONTEXT: u32 = 0x0008;
 
 fn is_current_thread(object: &ObjectRef) -> bool {
     thread::current().is_some_and(|me| KArc::ptr_eq(&me, object))
@@ -330,13 +328,14 @@ pub(in crate::nt) fn resume_state(
 }
 
 /// NtGetContextThread(ThreadHandle, *Context): the parts of the user
-/// registers that ContextFlags names, of the caller or of a suspended
-/// thread once it has stopped; with CONTEXT_XSTATE, the features the
-/// XSTATE area's Mask asks for (the Mask then says which of them hold
-/// values, the rest being in their initial state).
+/// registers that ContextFlags names, of the caller or of any other
+/// thread, which is stopped for it (`thread::parked_state`); with
+/// CONTEXT_XSTATE, the features the XSTATE area's Mask asks for (the Mask
+/// then says which of them hold values, the rest being in their initial
+/// state).
 pub(in crate::nt) fn nt_get_context_thread(call: &mut Call<'_>) -> NtStatus {
     use self::context as c;
-    let object = tri!(thread_object(call, arg!(call, 0), THREAD_GET_CONTEXT));
+    let object = tri!(context_object(call, arg!(call, 0), THREAD_GET_CONTEXT));
     let ptr = arg!(call, 1);
     let mut ctx = [0u8; c::SIZE];
     if call.process.read(ptr, &mut ctx).is_err() {
@@ -377,11 +376,12 @@ pub(in crate::nt) fn nt_get_context_thread(call: &mut Call<'_>) -> NtStatus {
 
 /// NtSetContextThread(ThreadHandle, *Context): the parts ContextFlags
 /// names; for the caller it takes effect on return (as NtContinue), for
-/// a suspended thread on resume. CONTEXT_XSTATE: the features in the
-/// XSTATE area's Mask take its values, the others their initial state.
+/// a suspended thread on resume, for one in a system call when that
+/// returns. CONTEXT_XSTATE: the features in the XSTATE area's Mask take
+/// its values, the others their initial state.
 pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
     use self::context as c;
-    let object = tri!(thread_object(call, arg!(call, 0), THREAD_SET_CONTEXT));
+    let object = tri!(context_object(call, arg!(call, 0), THREAD_SET_CONTEXT));
     let ptr = arg!(call, 1);
     let mut ctx = [0u8; c::SIZE];
     if call.process.read(ptr, &mut ctx).is_err() {
@@ -404,6 +404,8 @@ pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
         platform::continue_with(regs);
         return NtStatus::SUCCESS;
     }
+    // Still from the reading of its registers to the writing.
+    let _stopped = thread::stop(&object);
     let parked = tri!(host::parked_state(&object));
     let mut regs = parked.regs;
     c::apply(&mut regs, &ctx, flags);
@@ -415,6 +417,82 @@ pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
         Ok(()) => NtStatus::SUCCESS,
         Err(e) => e,
     }
+}
+
+/// ThreadWow64Context (`abi::wow64_context`, whose caller has checked that
+/// the thread is a WOW64 program's): a WOW64_CONTEXT, of the parts its
+/// ContextFlags name. A thread the kernel stopped in 32-bit code has its
+/// registers there; one in wow64.dll's code (a system call, or not run
+/// yet) those in its CPU area, which it goes back to 32-bit code with.
+pub(in crate::nt) fn wow64_context(
+    call: &Call<'_>,
+    object: &ObjectRef,
+    (buffer, length, ret): (u64, u64, u64),
+    set: bool,
+) -> NtStatus {
+    use crate::nt::layout::wow64::{TEB64_CPU_SLOT, context32 as c32, cpu};
+    use crate::nt::wow64::x86;
+    let ObjectBody::Thread(t) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
+    if length != c32::SIZE {
+        return NtStatus::INFO_LENGTH_MISMATCH;
+    }
+    let mut given = [0u8; c32::SIZE as usize];
+    if call.process.read(buffer, &mut given).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    // The caller itself is in wow64.dll's code, with its own x87/SSE state.
+    let own = is_current_thread(object);
+    let _stopped = if own { None } else { thread::stop(object) };
+    let parked = if own {
+        host::Parked { regs: caller_regs(call), fx: platform::xsave(), compat: false }
+    } else {
+        tri!(host::parked_state(object))
+    };
+    let mut regs = [0u8; c32::SIZE as usize];
+    let mut area = 0;
+    if parked.compat {
+        x86::from_registers(&mut regs, parked.regs.gprs(), parked.regs.ip(), parked.regs.flags());
+    } else {
+        area = match t.process.read_u64(t.teb + TEB64_CPU_SLOT) {
+            Ok(area) => area + cpu::CONTEXT,
+            Err(_) => return NtStatus::UNSUCCESSFUL,
+        };
+        if t.process.read(area, &mut regs).is_err() {
+            return NtStatus::UNSUCCESSFUL;
+        }
+    }
+    if !set {
+        x86::fill(&mut given, &regs, parked.fx.legacy());
+        if call.process.write(buffer, &given).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        if ret != 0 && call.process.write(ret, &(c32::SIZE as u32).to_le_bytes()).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        return NtStatus::SUCCESS;
+    }
+    x86::apply(&mut regs, &given);
+    let fx = x86::float_state(&given, parked.fx.legacy()).map(|legacy| {
+        let mut state = parked.fx;
+        state.set_legacy(&legacy);
+        state
+    });
+    if parked.compat {
+        let (gprs, ip, flags) = x86::to_registers(&regs);
+        return match host::set_parked_state(object, UserRegs::new(gprs, ip, flags), fx) {
+            Ok(()) => NtStatus::SUCCESS,
+            Err(e) => e,
+        };
+    }
+    if t.process.write(area, &regs).is_err() {
+        return NtStatus::UNSUCCESSFUL;
+    }
+    match fx {
+        Some(fx) if own => platform::xrstor(&fx),
+        Some(fx) => tri!(host::set_parked_state(object, parked.regs, Some(fx))),
+        None => {}
+    }
+    NtStatus::SUCCESS
 }
 
 /// After an alertable wait ended with STATUS_USER_APC, makes the system
@@ -782,11 +860,11 @@ pub(in crate::nt) fn deliver_to_user(
         return false;
     }
     let x86 = is_compat(frame);
+    let teb = thread::current().and_then(|t| match &t.body {
+        ObjectBody::Thread(t) => Some(t.teb),
+        _ => None,
+    });
     let stack = if x86 {
-        let teb = thread::current().and_then(|t| match &t.body {
-            ObjectBody::Thread(t) => Some(t.teb),
-            _ => None,
-        });
         match teb.and_then(|teb| crate::nt::wow64::exception_stack(process, teb)) {
             Some(top) => top,
             None => return false,
@@ -882,8 +960,12 @@ pub(in crate::nt) fn deliver_to_user(
     frame.set_ip(dispatcher);
     frame.set_sp(new_rsp);
     if x86 {
-        // wow64.dll's dispatcher is 64-bit code.
+        // wow64.dll's dispatcher is 64-bit code; the registers of the
+        // 32-bit code are where a system call's caller's are.
         frame.set_segments(self::context::USER_CS.into(), self::context::USER_DS.into());
+        if let Some(teb) = teb {
+            crate::nt::wow64::keep_registers(process, teb, regs.gprs(), rip, regs.flags());
+        }
     }
     true
 }

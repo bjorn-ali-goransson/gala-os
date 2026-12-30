@@ -12,6 +12,7 @@
 //! converted into the 64-bit calls the kernel serves. The kernel's
 //! system call layer stays 64-bit only.
 
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::layout::wow64::{self as w, context32 as ctx, cpu, peb32, teb32};
@@ -52,6 +53,11 @@ pub struct Dll {
     /// GalaWow64Apc: where user APCs run (as ntdll's KiUserApcDispatcher),
     /// handed on to the 32-bit ntdll's.
     pub apc_rva: u32,
+    /// Its instructions that load a thread's 32-bit registers from its CPU
+    /// area (GalaWow64Entering to GalaWow64Entered) and that save them there
+    /// (GalaWow64Leaving to GalaWow64Left): `Wow64Process::between`.
+    pub entering: Range<u32>,
+    pub leaving: Range<u32>,
 }
 
 /// Loaded on first use; `Some(None)` once we know there is none.
@@ -87,25 +93,41 @@ fn load() -> Option<Dll> {
     };
     section.file_name = super::file::nt_path(node).ok();
     let image = section.image.as_ref()?;
-    let (Some(start_rva), Some(transition_rva), Some(exception_rva), Some(apc_rva)) = (
-        image.export(b"GalaWow64Start"),
-        image.export(b"GalaWow64Transition"),
-        image.export(b"GalaWow64Exception"),
-        image.export(b"GalaWow64Apc"),
-    ) else {
-        warn!(
-            "wow64: {PATH} lacks GalaWow64Start, GalaWow64Transition, GalaWow64Exception or \
-             GalaWow64Apc"
-        );
-        return None;
-    };
+    const EXPORTS: [&str; 8] = [
+        "GalaWow64Start",
+        "GalaWow64Transition",
+        "GalaWow64Exception",
+        "GalaWow64Apc",
+        "GalaWow64Entering",
+        "GalaWow64Entered",
+        "GalaWow64Leaving",
+        "GalaWow64Left",
+    ];
+    let mut rvas = [0; EXPORTS.len()];
+    for (rva, name) in rvas.iter_mut().zip(EXPORTS) {
+        let Some(found) = image.export(name.as_bytes()) else {
+            warn!("wow64: {PATH} lacks {name}");
+            return None;
+        };
+        *rva = found;
+    }
+    let [start_rva, transition_rva, exception_rva, apc_rva, entering, entered, leaving, left] =
+        rvas;
     let section = KObject::new(ObjectBody::Section(section)).ok()?;
     info!(
         "wow64: using {PATH}, GalaWow64Start at rva {start_rva:#x}, GalaWow64Transition at rva \
          {transition_rva:#x}, GalaWow64Exception at rva {exception_rva:#x}, GalaWow64Apc at rva \
          {apc_rva:#x}"
     );
-    Some(Dll { section, start_rva, transition_rva, exception_rva, apc_rva })
+    Some(Dll {
+        section,
+        start_rva,
+        transition_rva,
+        exception_rva,
+        apc_rva,
+        entering: entering..entered,
+        leaving: leaving..left,
+    })
 }
 
 /// A WOW64 process's 32-bit side.
@@ -116,6 +138,8 @@ pub struct Wow64Process {
     /// until it is mapped).
     pub start: AtomicU64,
     pub transition: AtomicU64,
+    /// `Dll::entering` and `Dll::leaving` there: (first, length).
+    passages: [(AtomicU64, AtomicU64); 2],
     /// The 32-bit ntdll's KiUserExceptionDispatcher and
     /// KiUserApcDispatcher (0 until it is mapped, or without one): every
     /// thread's CPU area names them for wow64.dll.
@@ -129,9 +153,19 @@ impl Wow64Process {
             peb32,
             start: AtomicU64::new(0),
             transition: AtomicU64::new(0),
+            passages: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 2],
             dispatcher32: AtomicU64::new(0),
             apc_dispatcher32: AtomicU64::new(0),
         }
+    }
+
+    /// Whether a thread at `ip` (64-bit code) is between its 32-bit
+    /// registers in the processor and those in its CPU area, with some in
+    /// each: no place to stop it at.
+    pub fn between(&self, ip: u64) -> bool {
+        self.passages.iter().any(|(first, length)| {
+            ip.wrapping_sub(first.load(Ordering::Relaxed)) < length.load(Ordering::Relaxed)
+        })
     }
 }
 
@@ -193,6 +227,10 @@ pub fn map_dll(process: &Process) -> Result<(), NtStatus> {
     }
     state.start.store(view.base + u64::from(dll.start_rva), Ordering::Relaxed);
     state.transition.store(transition, Ordering::Relaxed);
+    for ((first, length), at) in state.passages.iter().zip([&dll.entering, &dll.leaving]) {
+        first.store(view.base + u64::from(at.start), Ordering::Relaxed);
+        length.store(at.len() as u64, Ordering::Relaxed);
+    }
     // Exceptions go to its dispatcher: those in its own 64-bit code, and
     // those in 32-bit code, which it hands to the 32-bit ntdll's
     // (`process::deliver_to_user`); user APCs to its APC dispatcher.
@@ -253,6 +291,251 @@ pub fn context32(start: &Start32) -> [u8; ctx::SIZE as usize] {
         put(off, &v.to_le_bytes());
     }
     a
+}
+
+/// The x86 CONTEXT of a WOW64 thread as a caller exchanges it
+/// (ThreadWow64Context): plain records, no thread and no memory of one.
+pub mod x86 {
+    use super::w::{CS32, DS32, FS32, context32 as ctx};
+
+    pub type Context = [u8; ctx::SIZE as usize];
+    /// x87/SSE state in FXSAVE's form.
+    pub type Legacy = [u8; 512];
+
+    const CONTROL: u32 = 0x1_0001;
+    const INTEGER: u32 = 0x1_0002;
+    const SEGMENTS: u32 = 0x1_0004;
+    const FLOATING_POINT: u32 = 0x1_0008;
+    const EXTENDED_REGISTERS: u32 = 0x1_0020;
+    /// FLOATING_SAVE_AREA (FSAVE's form, then Cr0NpxState).
+    const FLOAT_SAVE: usize = 0x1c;
+    const FLOAT_SAVE_SIZE: usize = 112;
+    /// ExtendedRegisters: FXSAVE's form.
+    const EXTENDED: usize = 0xcc;
+    /// The integer registers in x64 CONTEXT order (Rax, Rcx, Rdx, Rbx, Rsp,
+    /// Rbp, Rsi, Rdi).
+    const GPR: [u64; 8] =
+        [ctx::EAX, ctx::ECX, ctx::EDX, ctx::EBX, ctx::ESP, ctx::EBP, ctx::ESI, ctx::EDI];
+    const CONTROL_PARTS: [u64; 4] = [ctx::EBP, ctx::EIP, ctx::EFLAGS, ctx::ESP];
+    const INTEGER_PARTS: [u64; 6] = [ctx::EDI, ctx::ESI, ctx::EBX, ctx::EDX, ctx::ECX, ctx::EAX];
+
+    fn at(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    }
+
+    fn put(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn word(b: &[u8], off: usize) -> u32 {
+        u16::from_le_bytes([b[off], b[off + 1]]).into()
+    }
+
+    fn has(flags: u32, part: u32) -> bool {
+        flags & part == part
+    }
+
+    /// Puts the registers of a thread stopped in 32-bit code into `c`.
+    pub fn from_registers(c: &mut Context, gprs: &[u64; 16], ip: u64, flags: u64) {
+        for (&off, &v) in GPR.iter().zip(gprs) {
+            put(c, off as usize, v as u32);
+        }
+        put(c, ctx::EIP as usize, ip as u32);
+        put(c, ctx::EFLAGS as usize, flags as u32);
+    }
+
+    /// The other way: (the 64-bit registers, zero-extended, rip, rflags).
+    pub fn to_registers(c: &Context) -> ([u64; 16], u64, u64) {
+        let mut gprs = [0u64; 16];
+        for (v, &off) in gprs.iter_mut().zip(&GPR) {
+            *v = at(c, off as usize).into();
+        }
+        (gprs, at(c, ctx::EIP as usize).into(), at(c, ctx::EFLAGS as usize).into())
+    }
+
+    /// Fills the parts of `out` its ContextFlags name, from the registers
+    /// in `regs` and the x87/SSE state `fx`; the selectors are Windows'.
+    pub fn fill(out: &mut Context, regs: &Context, fx: &Legacy) {
+        let flags = at(out, 0);
+        let mut copy = |parts: &[u64]| {
+            for &off in parts {
+                put(out, off as usize, at(regs, off as usize));
+            }
+        };
+        if has(flags, CONTROL) {
+            copy(&CONTROL_PARTS);
+        }
+        if has(flags, INTEGER) {
+            copy(&INTEGER_PARTS);
+        }
+        if has(flags, CONTROL) {
+            put(out, ctx::SEG_CS as usize, CS32);
+            put(out, ctx::SEG_SS as usize, DS32);
+        }
+        if has(flags, SEGMENTS) {
+            put(out, ctx::SEG_FS as usize, FS32);
+            for off in [ctx::SEG_GS, ctx::SEG_ES, ctx::SEG_DS] {
+                put(out, off as usize, DS32);
+            }
+        }
+        if has(flags, FLOATING_POINT) {
+            out[FLOAT_SAVE..FLOAT_SAVE + FLOAT_SAVE_SIZE].copy_from_slice(&float_save(fx));
+        }
+        if has(flags, EXTENDED_REGISTERS) {
+            out[EXTENDED..EXTENDED + fx.len()].copy_from_slice(fx);
+        }
+    }
+
+    /// Takes the registers `new`'s ContextFlags name into `regs`; the
+    /// selectors stay Windows'.
+    pub fn apply(regs: &mut Context, new: &Context) {
+        let flags = at(new, 0);
+        let mut copy = |parts: &[u64]| {
+            for &off in parts {
+                put(regs, off as usize, at(new, off as usize));
+            }
+        };
+        if has(flags, CONTROL) {
+            copy(&CONTROL_PARTS);
+        }
+        if has(flags, INTEGER) {
+            copy(&INTEGER_PARTS);
+        }
+        put(regs, ctx::SEG_CS as usize, CS32);
+        put(regs, ctx::SEG_SS as usize, DS32);
+    }
+
+    /// The x87/SSE state `new` asks for, over the thread's `old`: its
+    /// ExtendedRegisters, else FLOATING_SAVE_AREA's x87 part. None: it asks
+    /// for none.
+    pub fn float_state(new: &Context, old: &Legacy) -> Option<Legacy> {
+        let flags = at(new, 0);
+        if has(flags, EXTENDED_REGISTERS) {
+            let mut fx = *old;
+            fx.copy_from_slice(&new[EXTENDED..EXTENDED + old.len()]);
+            // Reserved MXCSR bits fault when they are loaded.
+            let mxcsr = at(&fx, 24) & 0xffbf;
+            put(&mut fx, 24, mxcsr);
+            return Some(fx);
+        }
+        has(flags, FLOATING_POINT).then(|| {
+            let mut fx = *old;
+            float_restore(&mut fx, &new[FLOAT_SAVE..FLOAT_SAVE + FLOAT_SAVE_SIZE]);
+            fx
+        })
+    }
+
+    /// The x87 state in FSAVE's form (FLOATING_SAVE_AREA) from FXSAVE's.
+    fn float_save(fx: &Legacy) -> [u8; FLOAT_SAVE_SIZE] {
+        let mut f = [0u8; FLOAT_SAVE_SIZE];
+        // ControlWord and StatusWord (as 32-bit words), TagWord (two bits a
+        // register: valid 0, or empty 3 from the abridged one).
+        f[0..2].copy_from_slice(&fx[0..2]);
+        f[4..6].copy_from_slice(&fx[2..4]);
+        let empty = (0..8).filter(|i| fx[4] & (1 << i) == 0);
+        let tag = empty.fold(0u32, |tag, i| tag | 3 << (2 * i));
+        put(&mut f, 8, tag | 0xffff_0000);
+        // ErrorOffset, ErrorSelector (with the opcode above it), DataOffset,
+        // DataSelector.
+        put(&mut f, 12, at(fx, 8));
+        put(&mut f, 16, word(fx, 12) | (word(fx, 6) & 0x7ff) << 16);
+        put(&mut f, 20, at(fx, 16));
+        put(&mut f, 24, word(fx, 20));
+        // The eight registers, 10 bytes each.
+        for i in 0..8 {
+            f[28 + 10 * i..38 + 10 * i].copy_from_slice(&fx[32 + 16 * i..42 + 16 * i]);
+        }
+        f
+    }
+
+    /// Puts the x87 state `f` (FLOATING_SAVE_AREA) into `fx`, whose SSE
+    /// part stays.
+    fn float_restore(fx: &mut Legacy, f: &[u8]) {
+        fx[0..2].copy_from_slice(&f[0..2]);
+        fx[2..4].copy_from_slice(&f[4..6]);
+        let tag = at(f, 8);
+        fx[4] = (0..8).filter(|i| tag >> (2 * i) & 3 != 3).fold(0, |a, i| a | 1 << i);
+        fx[5] = 0;
+        fx[6..8].copy_from_slice(&((at(f, 16) >> 16) as u16 & 0x7ff).to_le_bytes());
+        put(fx, 8, at(f, 12));
+        put(fx, 12, word(f, 16));
+        put(fx, 16, at(f, 20));
+        put(fx, 20, word(f, 24));
+        for i in 0..8 {
+            fx[32 + 16 * i..42 + 16 * i].copy_from_slice(&f[28 + 10 * i..38 + 10 * i]);
+            fx[42 + 16 * i..48 + 16 * i].fill(0);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn numbered() -> Context {
+            core::array::from_fn(|i| (i * 7) as u8)
+        }
+
+        #[test]
+        fn only_the_parts_named_are_filled_and_taken() {
+            let fx: Legacy = core::array::from_fn(|i| (i * 3) as u8);
+            let regs = numbered();
+            for (flags, parts) in [(CONTROL, &CONTROL_PARTS[..]), (INTEGER, &INTEGER_PARTS[..])] {
+                let mut out = [0xaa; ctx::SIZE as usize];
+                put(&mut out, 0, flags);
+                fill(&mut out, &regs, &fx);
+                let mut taken = [0x55; ctx::SIZE as usize];
+                apply(&mut taken, &out);
+                for off in CONTROL_PARTS.iter().chain(&INTEGER_PARTS) {
+                    let named = parts.contains(off);
+                    let off = *off as usize;
+                    let want = if named { at(&regs, off) } else { 0xaaaa_aaaa };
+                    assert_eq!(at(&out, off), want, "{flags:#x} {off:#x}");
+                    let want = if named { at(&regs, off) } else { 0x5555_5555 };
+                    assert_eq!(at(&taken, off), want, "{flags:#x} {off:#x}");
+                }
+                assert!(float_state(&out, &fx).is_none());
+            }
+        }
+
+        #[test]
+        fn registers_there_and_back() {
+            let mut gprs = [0u64; 16];
+            for (i, r) in gprs.iter_mut().enumerate().take(8) {
+                *r = 0x1000 + i as u64;
+            }
+            let mut c = [0u8; ctx::SIZE as usize];
+            from_registers(&mut c, &gprs, 0x40_1000, 0x246);
+            assert_eq!(at(&c, ctx::EAX as usize), 0x1000);
+            assert_eq!(at(&c, ctx::ESP as usize), 0x1004);
+            assert_eq!(at(&c, ctx::EDI as usize), 0x1007);
+            assert_eq!(to_registers(&c), (gprs, 0x40_1000, 0x246));
+        }
+
+        #[test]
+        fn x87_state_in_both_forms() {
+            let mut fx: Legacy = core::array::from_fn(|i| (i * 5) as u8);
+            fx[5] = 0;
+            // The opcode has eleven bits; the reserved bytes are zero.
+            fx[7] &= 7;
+            fx[14..16].fill(0);
+            fx[22..24].fill(0);
+            for i in 0..8 {
+                fx[42 + 16 * i..48 + 16 * i].fill(0);
+            }
+            let mut c = [0u8; ctx::SIZE as usize];
+            put(&mut c, 0, FLOATING_POINT);
+            fill(&mut c, &[0; ctx::SIZE as usize], &fx);
+            let mut old = [0u8; 512];
+            old[160..].copy_from_slice(&fx[160..]);
+            old[24..32].copy_from_slice(&fx[24..32]);
+            assert_eq!(float_state(&c, &old), Some(fx));
+            put(&mut c, 0, EXTENDED_REGISTERS);
+            fill(&mut c, &[0; ctx::SIZE as usize], &fx);
+            let mxcsr = at(&fx, 24) & 0xffbf;
+            put(&mut fx, 24, mxcsr);
+            assert_eq!(float_state(&c, &[0; 512]), Some(fx));
+        }
+    }
 }
 
 /// With a 32-bit ntdll (`ntdll::get32`), the main thread of a WOW64
@@ -361,6 +644,19 @@ pub fn exception_stack(process: &Process, teb: u64) -> Option<u64> {
         return None;
     }
     process.read_u64(area + cpu::STACK64).ok().filter(|&s| s != 0)
+}
+
+/// Puts the registers a WOW64 thread's 32-bit code was interrupted with
+/// into its CPU area, where they are looked for while wow64.dll's code
+/// runs (`abi::wow64_context`): the x86-64 registers, zero-extended.
+pub fn keep_registers(process: &Process, teb: u64, gprs: &[u64; 16], ip: u64, flags: u64) {
+    let Ok(area) = process.read_u64(teb + w::TEB64_CPU_SLOT) else { return };
+    let mut context = [0u8; ctx::SIZE as usize];
+    if process.read(area + cpu::CONTEXT, &mut context).is_ok() {
+        x86::from_registers(&mut context, gprs, ip, flags);
+        // It could be read just now.
+        let _ = process.write(area + cpu::CONTEXT, &context);
+    }
 }
 
 /// The 32-bit registers a WOW64 thread's CPU area holds (the caller of

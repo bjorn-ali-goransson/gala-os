@@ -4744,15 +4744,30 @@ current process, -2 = current thread.
   starts from the initial state, or from what `platform::xrstor`/
   `set_mxcsr` set just before it (gala-um: GALA_UM "FPU state"). kernel32's CreateThread
   builds the stack and start CONTEXT itself ("kernel32").
-- **Suspension and context**: a thread with a suspend count parks in the
-  user-return hook, publishing its registers and XSAVE state;
-  NtGetContextThread/NtSetContextThread on it read and replace them (the
-  change applies when it resumes). A thread spinning in user mode parks
-  at the next timer tick; one blocked in a wait keeps waiting and parks
-  when the wait ends. NtGetContextThread of a thread suspended inside a
-  system call returns the registers the dispatcher recorded at entry,
-  with the default floating-point state, as Windows does. The caller's
-  own context comes from its system call frame. Every raise and every
+- **Suspension and context**: a thread that is to stand still parks in
+  the user-return hook, publishing its registers and XSAVE state
+  (`thread::stand`), for as long as its suspend count says so or a caller
+  looks at its registers (`thread::Suspend`). NtSuspendThread,
+  NtGetContextThread, NtSetContextThread, NtSetInformationThread's
+  impersonation token and NtQueueApcThread take a thread of any process,
+  by the handle's access rights alone (a sandbox's broker and a crash
+  handler do these to another process's; `otherthread_test`); a CONTEXT is
+  exchanged between programs of the same machine type only (an ARM64
+  caller and an x64 thread: STATUS_NOT_SUPPORTED, in the ledger).
+  NtGetContextThread and NtSetContextThread need no suspension: a thread
+  that runs is stopped for them and goes on after (`thread::stop`, which
+  no suspend count shows; NtSetContextThread holds it over its reading,
+  changing and writing). A thread running its program is interrupted; one
+  blocked in a wait keeps waiting and parks when the wait ends. Until
+  then its context is the registers the dispatcher recorded at the call's
+  entry, with the default floating-point state, as Windows does, and one
+  set for it is what it shows from then on and goes on with when the call
+  returns (`Parked::early`; a kernel handover refuses while a thread has
+  one). Invariant: a thread takes its parked state back under the lock
+  that decides that it goes on, so whoever has stopped it never reads a
+  state it has left; for the same reason a thread found on a processor is
+  waited for until it parks, never taken as being in a system call. The
+  caller's own context comes from its system call frame. Every raise and every
   drop of the count, and every one gala refuses, leaves a mark on the
   thread -- who asked, the return address above that thread's
   system-call stub, the count left behind, the uptime -- because a
@@ -23092,12 +23107,10 @@ Conversions:
   fails with STATUS_INVALID_INFO_CLASS. Variable results go through
   scratch memory (wow64.dll has no heap: `mem::Scratch`).
 - **Threads and contexts** (`thread`): NtCreateThread (above);
-  NtGetContextThread gives the x86 CONTEXT from the CPU area (the
-  caller's own, or a thread in wow64.dll's code: a system call) or from
-  the registers of a thread the kernel stopped in 32-bit code (its
-  64-bit CONTEXT says CS 0x23); NtSetContextThread writes the same
-  places; the x87/SSE state from FXSAVE (EXTENDED_REGISTERS, and
-  FLOATING_SAVE_AREA derived from it).
+  NtGetContextThread and NtSetContextThread with the x86 CONTEXT: the
+  caller's own from and to its CPU area, any other thread's through the
+  kernel's ThreadWow64Context ("Contexts" below); the x87/SSE state from
+  FXSAVE (EXTENDED_REGISTERS, and FLOATING_SAVE_AREA derived from it).
 
 A service or class without a conversion fails with
 STATUS_NOT_IMPLEMENTED (STATUS_INVALID_INFO_CLASS for a class) and is
@@ -23425,10 +23438,26 @@ under their own names: `testdll32.dll`).
   the routine (stdcall) and NtContinues with TestAlert: the next APC,
   or the caller resumes. NtContinue's TestAlert in wow64.dll is an
   alertable zero wait after taking the new context.
-- **Contexts**: ThreadWow64Context (Wow64Get/SetThreadContext, for
-  64-bit debuggers) would read and write what wow64.dll's
-  NtGet/SetContextThread do: the CPU area, or the 32-bit registers of a
-  thread stopped in 32-bit code.
+- **Contexts**: ThreadWow64Context (NtQueryInformationThread's and
+  NtSetInformationThread's class 29: the 64-bit kernel32's
+  Wow64GetThreadContext and Wow64SetThreadContext, for debuggers and
+  crash handlers, and wow64.dll for its own program) exchanges the
+  WOW64_CONTEXT of any 32-bit program's thread (`abi::wow64_context`;
+  STATUS_INVALID_PARAMETER for any other thread): the registers of a
+  thread the kernel stopped in 32-bit code, else those in its CPU area.
+  There the transition puts a system call's caller's, and the kernel
+  those 32-bit code raised an exception with (`wow64::keep_registers`),
+  and from there 32-bit code is entered. A thread is never stopped among
+  the instructions that move the registers from one to the other
+  (`Wow64Process::between`, by wow64.dll's exports GalaWow64Entering,
+  GalaWow64Entered, GalaWow64Leaving and GalaWow64Left): it goes on to
+  its next interrupt, so what a caller reads is of one moment, and what
+  it sets is not lost. Windows gives the registers of the system call
+  before, or some of each, now and then, for which programs ask with
+  CONTEXT_EXCEPTION_REQUEST (`otherthread_test`: up to a fifth of the
+  stops of a thread that calls the system all the time there, none in
+  gala). Limit: a context set while wow64.dll builds an exception's or
+  an APC's 32-bit frame is not what the program goes on with.
 
 ### Observability
 
@@ -23438,6 +23467,7 @@ under their own names: `testdll32.dll`).
   `process start`; `thread create` carries `"teb32"`.
 - `wow64: using ...wow64.dll, GalaWow64Start at rva ..., GalaWow64Transition
   at rva ..., GalaWow64Exception at rva ..., GalaWow64Apc at rva ...`
+  (or `wow64: ... lacks <export>`)
   once, `ntdll: using \Windows\SysWOW64\ntdll.dll, LdrInitializeThunk at
   rva ...` (or why it is not usable: not a PE32 image, no
   LdrInitializeThunk); `wow64: <name> (pid N): cannot free an exited
@@ -23710,9 +23740,12 @@ program makes; also through WOW64).
   (GalaCreateProcess): an inherited window station handle's station,
   else STARTUPINFO.lpDesktop (`station\desktop` or a desktop alone),
   else the creator's own station and desktop names (resolved, or what
-  it was asked for), else nothing. The first window station or desktop
-  call resolves it (`winsta::choose`, in the process's session): the
-  inherited station, the named one, or WinSta0 for an interactive
+  it was asked for), else nothing; nothing too when the creator is in
+  another session, whose stations the process's session does not have
+  (from the documentation, not measured: a service that starts a program
+  in a user's session names `winsta0\default`). The first window station
+  or desktop call resolves it (`winsta::choose`, in the process's
+  session): the inherited station, the named one, or WinSta0 for an interactive
   logon (the token holds INTERACTIVE, S-1-5-4) and the logon session's
   station otherwise; the desktop named, else Default. user32 connects as
   it loads, so a process whose station or desktop does not exist, or is

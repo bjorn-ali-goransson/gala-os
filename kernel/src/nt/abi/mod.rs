@@ -254,6 +254,28 @@ pub(in crate::nt) fn nt_set_context_thread(call: &mut Call<'_>) -> NtStatus {
     )
 }
 
+/// ThreadWow64Context: the x86 CONTEXT of a WOW64 program's thread, for
+/// any caller (Wow64GetThreadContext, and wow64.dll for its own program).
+/// `at` is the caller's buffer, its length and where the length written
+/// goes (0: nowhere). STATUS_INVALID_PARAMETER for any other thread.
+pub(in crate::nt) fn wow64_context(
+    call: &Call<'_>,
+    object: &crate::nt::object::ObjectRef,
+    at: (u64, u64, u64),
+    set: bool,
+) -> NtStatus {
+    use crate::nt::object::ObjectBody;
+    let ObjectBody::Thread(t) = &object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
+    if t.process.wow64.is_none() {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    by_guest!(
+        t.process.guest,
+        native::wow64_context(call, object, at, set),
+        x64::wow64_context(call, object, at, set)
+    )
+}
+
 pub(in crate::nt) fn nt_continue(call: &mut Call<'_>) -> NtStatus {
     by_guest!(call.process.guest, native::nt_continue(call), x64::nt_continue(call))
 }
