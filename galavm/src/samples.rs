@@ -43,13 +43,13 @@ pub struct Stopped {
 }
 
 /// The 8 bytes at a virtual address.
-fn peek(ram: &mut Ram, cr3: u64, va: u64) -> Option<u64> {
+fn peek(ram: &Ram, cr3: u64, va: u64) -> Option<u64> {
     let (at, _, _) = translate(ram, cr3, va)?;
     ram.read_u64(at)
 }
 
 /// The `sample` event of processor `cpu`, all but its time.
-pub fn event(ram: &mut Ram, cpu: u32, s: &Stopped) -> String {
+pub fn event(ram: &Ram, cpu: u32, s: &Stopped) -> String {
     let block = s.gs.into_iter().find(|&gs| gs >= KERNEL_HALF);
     let by = block.and_then(|b| peek(ram, s.cr3, b + CLIENT)).unwrap_or(0);
     let mode = if s.user { "user" } else { "kernel" };
@@ -138,7 +138,7 @@ mod tests {
     /// Tables that map the first 2 MiB of the kernel's half onto the first
     /// of memory.
     fn machine() -> (Ram, u64) {
-        let mut ram = Ram::zeroed(4 << 20);
+        let ram = Ram::zeroed(4 << 20);
         for (at, entry) in [(0x1000 + 256 * 8, 0x2003), (0x2000, 0x3003), (0x3000, 0x83)] {
             ram.write_u64(at, entry).unwrap();
         }
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn a_sample_in_the_kernel_names_its_thread_and_callers() {
-        let (mut ram, cr3) = machine();
+        let (ram, cr3) = machine();
         let at = |physical: u64| KERNEL_HALF + physical;
         ram.write_u64(0x8000 + CLIENT, 1234).unwrap();
         // Two frames, then the user's rbp.
@@ -167,7 +167,7 @@ mod tests {
             gs: [at(0x8000), 0x7ffe_0000],
         };
         assert_eq!(
-            event(&mut ram, 0, &s),
+            event(&ram, 0, &s),
             "\"cpu\":0,\"by\":1234,\"ev\":\"sample\",\"mode\":\"kernel\",\"rip\":18446744071562068259,\
              \"stack\":[18446744071562072337,18446744071562076706]"
         );
@@ -175,25 +175,25 @@ mod tests {
         // is still the user's.
         s.gs.swap(0, 1);
         s.rbp = 0x7ff0_0000;
-        assert!(event(&mut ram, 3, &s).starts_with("\"cpu\":3,\"by\":1234,"));
-        assert!(event(&mut ram, 3, &s).ends_with(",\"stack\":[]"));
+        assert!(event(&ram, 3, &s).starts_with("\"cpu\":3,\"by\":1234,"));
+        assert!(event(&ram, 3, &s).ends_with(",\"stack\":[]"));
         // A chain that goes nowhere, and one that leaves what is mapped.
         s.rbp = at(0x9200);
         ram.write_u64(0x9200, at(0x9200)).unwrap();
         ram.write_u64(0x9208, 0xffff_ffff_8000_3333).unwrap();
-        assert!(event(&mut ram, 0, &s).ends_with(",\"stack\":[18446744071562081075]"));
+        assert!(event(&ram, 0, &s).ends_with(",\"stack\":[18446744071562081075]"));
         s.rbp = at(8 << 20);
-        assert!(event(&mut ram, 0, &s).ends_with(",\"stack\":[]"));
+        assert!(event(&ram, 0, &s).ends_with(",\"stack\":[]"));
     }
 
     #[test]
     fn a_sample_in_a_program() {
-        let (mut ram, cr3) = machine();
+        let (ram, cr3) = machine();
         ram.write_u64(0x8000 + CLIENT, 8).unwrap();
         let gs = [0x7ffe_0000, KERNEL_HALF + 0x8000];
         let s = Stopped { user: true, rip: 0x7ff6_0000_1000, rbp: 1, cr3, gs };
         assert_eq!(
-            event(&mut ram, 1, &s),
+            event(&ram, 1, &s),
             "\"cpu\":1,\"by\":8,\"ev\":\"sample\",\"mode\":\"user\",\"rip\":140694538686464"
         );
     }

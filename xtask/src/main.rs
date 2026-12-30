@@ -7199,7 +7199,7 @@ fn qemu_aarch64(iso: &Path, store: Option<&Path>) -> Result<Command> {
     let extra = std::env::var("XTASK_QEMU_ARGS").unwrap_or_default();
     let mut cmd = Command::new(qemu_binary_aarch64());
     let cpus = telemetry::vm_cpus(iso).to_string();
-    let memory = format!("{}M", base_memory_mib(iso));
+    let memory = format!("{}M", base_memory_mib(image_mib(iso)));
     cmd.args(["-machine", "virt,gic-version=3", "-cpu", "max", "-m", &memory, "-smp", &cpus]);
     cmd.args(["-name", &vmtime::qemu_name(iso_scenario(iso))]);
     if !extra.split_whitespace().any(|a| a == "-accel") {
@@ -9284,9 +9284,52 @@ fn build_qemu() -> Result {
 /// boot modules stay in memory, and programs like a JVM map them; a
 /// GTK root did not fit beside them in 512 MiB: Limine's "High memory
 /// allocation failed").
-fn base_memory_mib(iso: &Path) -> u64 {
-    let image_mib = fs::metadata(iso).map_or(0, |m| m.len() >> 20);
+fn base_memory_mib(image_mib: u64) -> u64 {
     if image_mib > 64 { 512 + 2 * image_mib } else { 512 }
+}
+
+fn image_mib(iso: &Path) -> u64 {
+    fs::metadata(iso).map_or(0, |m| m.len() >> 20)
+}
+
+/// The memory of the machine for scenario `name` (or its image's file
+/// name), whose image is `image_mib` large, in MiB.
+fn memory_mib(name: &str, image_mib: u64) -> u64 {
+    let mut memory = base_memory_mib(image_mib);
+    // Elasticsearch: a 256 MiB heap pre-touched, its launcher's JVM, and
+    // the files it writes on C: (in memory) need more than that; with
+    // ~1.5 GiB it ran out of frames (Elastic asks for several GiB).
+    // SQL Server LocalDB asks for about 1 GB, and its 280 MB of files are
+    // in memory too. PostgreSQL: its default shared memory (128 MB of
+    // buffers), a process per backend and helper, and its cluster on C:
+    // ran the 750 MB machine out of frames.
+    if ["elasticsearch", "sqllocaldb", "postgres", "chromium"].iter().any(|s| name.contains(s)) {
+        memory = memory.max(ELASTICSEARCH_MEMORY_MIB);
+    }
+    // memload_test: a machine smaller than the default, so that what it
+    // downloads is more than the machine's memory within the slow
+    // scenarios' time (TCG's loopback HTTP moved about 1.4 MB/s).
+    if name.contains("memload") {
+        memory = MEMLOAD_MEMORY_MIB;
+    }
+    // The page file's scenarios: more private memory than the machine
+    // has, written and read back, within the scenario's time.
+    if name.contains("pagefile") {
+        memory = PAGEFILE_MEMORY_MIB;
+    }
+    if name.contains("memstatus") {
+        memory = MEMSTATUS_MEMORY_MIB;
+    }
+    if name.contains("memory_floor") {
+        memory = std::env::var("XTASK_MEMORY_FLOOR_MIB")
+            .ok()
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(MEMORY_FLOOR_MIB);
+    }
+    if name.contains("linux_menu") {
+        memory = memory.max(LINUX_MENU_MEMORY_MIB);
+    }
+    memory
 }
 
 fn qemu(iso: &Path, boot: Boot) -> Result<Command> {
@@ -9336,44 +9379,8 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if boot == Boot::UefiAarch64 {
         return qemu_aarch64(iso, store);
     }
-    let mut memory = base_memory_mib(iso);
-    // Elasticsearch: a 256 MiB heap pre-touched, its launcher's JVM, and
-    // the files it writes on C: (in memory) need more than that; with
-    // ~1.5 GiB it ran out of frames (Elastic asks for several GiB).
-    // SQL Server LocalDB asks for about 1 GB, and its 280 MB of files are
-    // in memory too. PostgreSQL: its default shared memory (128 MB of
-    // buffers), a process per backend and helper, and its cluster on C:
-    // ran the 750 MB machine out of frames.
-    if iso.file_name().is_some_and(|n| {
-        ["elasticsearch", "sqllocaldb", "postgres", "chromium"]
-            .iter()
-            .any(|s| n.to_string_lossy().contains(s))
-    }) {
-        memory = memory.max(ELASTICSEARCH_MEMORY_MIB);
-    }
-    // memload_test: a machine smaller than the default, so that what it
-    // downloads is more than the machine's memory within the slow
-    // scenarios' time (TCG's loopback HTTP moved about 1.4 MB/s).
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memload")) {
-        memory = MEMLOAD_MEMORY_MIB;
-    }
-    // The page file's scenarios: more private memory than the machine
-    // has, written and read back, within the scenario's time.
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("pagefile")) {
-        memory = PAGEFILE_MEMORY_MIB;
-    }
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memstatus")) {
-        memory = MEMSTATUS_MEMORY_MIB;
-    }
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("memory_floor")) {
-        memory = std::env::var("XTASK_MEMORY_FLOOR_MIB")
-            .ok()
-            .and_then(|m| m.parse().ok())
-            .unwrap_or(MEMORY_FLOOR_MIB);
-    }
-    if iso.file_name().is_some_and(|n| n.to_string_lossy().contains("linux_menu")) {
-        memory = memory.max(LINUX_MENU_MEMORY_MIB);
-    }
+    let name = iso.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let memory = memory_mib(&name, image_mib(iso));
     let extra = std::env::var("XTASK_QEMU_ARGS").unwrap_or_default();
     let mut cmd = Command::new(qemu_binary());
     // Two processors (one for `onecpu_*` scenarios: telemetry::vm_cpus).

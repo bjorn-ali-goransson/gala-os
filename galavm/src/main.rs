@@ -1,5 +1,6 @@
-//! `galavm --tree <image tree> [--memory <MiB>] [--events <file> [--samples <n>]]
-//! [--phases <file>] [--screen <width>x<height>] [--window] [--monitor]`: boots
+//! `galavm --tree <image tree> [--memory <MiB>] [--cpus <n>] [--events <file>
+//! [--samples <n>]] [--phases <file>] [--screen <width>x<height>] [--window]
+//! [--monitor]`: boots
 //! the tree's kernel (lib.rs), on KVM on Linux and on Windows Hypervisor
 //! Platform on Windows; `galavm --probe` (Windows) says whether the
 //! hypervisor can run it. The kernel's serial log and galavm's own
@@ -7,9 +8,12 @@
 //! isa-debug-exit status (`(code << 1) | 1`, as QEMU's), or 2 when the
 //! machine fails (its reason on standard output and standard error).
 //!
+//! `--cpus` is how many processors the machine has (half of the computer's,
+//! 8 at most, unless it says).
+//!
 //! `--events` keeps the kernel's event stream (its command line's `events=`
-//! says of what); `--samples` stops the processor that many times a second
-//! and adds where it was, for `cargo xtask profile` (`samples`).
+//! says of what); `--samples` stops the processors that many times a second
+//! and adds where they were, for `cargo xtask profile` (`samples`).
 //!
 //! `--screen` gives the machine a framebuffer, a keyboard and a mouse
 //! (1280x800 with `--window` or `--rdp` unless it says otherwise);
@@ -33,10 +37,11 @@ use std::sync::Arc;
 
 use galavm::input::Input;
 use galavm::output;
+use galavm::processors;
 use galavm::rdp;
 use galavm::screen::{Mode, Screen};
 
-const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] \
+const USAGE: &str = "usage: galavm --tree <image tree> [--memory <MiB>] [--cpus <n>] \
      [--events <file> [--samples <per second>]] [--phases <file>] \
      [--screen <width>x<height>] [--window] [--monitor] \
      [--rdp <address>:<port> [--rdp-user <name>] [--rdp-password-file <file>] \
@@ -46,6 +51,7 @@ const DEFAULT_SCREEN: Mode = Mode { width: 1280, height: 800 };
 /// What the command line asks for besides the tree.
 #[derive(Default)]
 struct Options {
+    cpus: Option<u32>,
     events: Option<PathBuf>,
     samples: Option<u32>,
     phases: Option<PathBuf>,
@@ -90,6 +96,10 @@ fn main() -> ExitCode {
             "--memory" => match args.next().and_then(|m| m.parse().ok()) {
                 Some(m) => memory_mib = m,
                 None => return usage(),
+            },
+            "--cpus" => match args.next().and_then(|n| n.parse().ok()) {
+                Some(n) if (1..=processors::MOST).contains(&n) => o.cpus = Some(n),
+                _ => return usage(),
             },
             "--events" => o.events = args.next().map(PathBuf::from),
             "--samples" => match args.next().and_then(|n| n.parse().ok()) {
@@ -165,9 +175,9 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     #[cfg(windows)]
     use galavm::whp as backend;
     use galavm::{boot, devices::Ports, memory::Ram};
-    let mut out = output::Writer;
     let started = std::time::Instant::now();
     let mut image = galavm::read_tree(tree)?;
+    image.cpus = o.cpus.unwrap_or_else(processors::usual);
     image.screen = o.screen.or((o.window || o.rdp.is_some()).then_some(DEFAULT_SCREEN));
     let screen = match image.screen {
         Some(mode) => {
@@ -179,8 +189,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     let size = memory_mib << 20;
     let mut ram = Ram::new(Box::new(backend::Mapping::new(size as usize)?), size);
     let report = boot::load(&mut ram, &image)?;
-    let _ = writeln!(
-        out,
+    output::say(format_args!(
         "galavm: {}: kernel at {:#x} (physical {:#x}), {} modules; loaded in {} ms; answered {}",
         tree.display(),
         report.kernel_virt,
@@ -188,13 +197,12 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
         image.modules.len(),
         started.elapsed().as_millis(),
         report.answered.join(", ")
-    );
+    ));
     for id in &report.unanswered {
-        let _ = writeln!(
-            out,
+        output::say(format_args!(
             "galavm: a request galavm does not answer: {:#018x} {:#018x}",
             id[0], id[1]
-        );
+        ));
     }
     let create = |p: &PathBuf| -> Result<Box<dyn Write + Send>, String> {
         Ok(Box::new(std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?))
@@ -221,7 +229,7 @@ fn run(tree: &std::path::Path, memory_mib: u64, o: Options) -> Result<i32, Strin
     if let (true, Some((s, input))) = (o.window, console) {
         galavm::window::open(s, input)?;
     }
-    backend::run(&mut ram, &report.entry, &mut ports, screen.as_deref(), o.samples, &mut out)
+    backend::run(&ram, &report, &mut ports, screen.as_deref(), o.samples)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

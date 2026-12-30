@@ -11,7 +11,9 @@
 //!   up to the top of RAM (at least 4 GiB, so the hole's devices are in
 //!   it), 2 MiB pages, not executable.
 //! - Limine's GDT (64-bit code 0x28, data 0x30), a 64 KiB stack with a
-//!   return address of 0, interrupts off.
+//!   return address of 0, interrupts off. The other processors as the
+//!   first, each with a stack of its own, parked until the kernel writes
+//!   where they go on (the MP feature).
 //! - Each request the kernel's image carries (found by its id, 8-byte
 //!   aligned, as the protocol says) answered with a response in
 //!   bootloader-reclaimable memory; every pointer in one is an HHDM
@@ -33,6 +35,8 @@ pub const HHDM: u64 = 0xffff_8000_0000_0000;
 pub const BASE_REVISION: u64 = 6;
 const PAGE: u64 = 4096;
 const HUGE: u64 = 2 << 20;
+/// A processor's first stack.
+const STACK: u64 = 64 << 10;
 
 const COMMON_MAGIC: [u64; 2] = [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b];
 const BASE_REVISION_MAGIC: [u64; 2] = [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc];
@@ -138,16 +142,17 @@ pub struct Image {
     pub unix_time: i64,
     /// The screen at `screen::BASE`; None: no framebuffer.
     pub screen: Option<Mode>,
-    /// Processors in the MADT; the MP response lists the BSP alone, so
-    /// the kernel starts the others itself (`arch::smp`).
+    /// The machine's processors: those the MADT and the MP response list.
     pub cpus: u32,
 }
 
-/// The BSP's registers at the kernel's entry.
+/// A processor's registers when it enters the kernel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     pub rip: u64,
     pub rsp: u64,
+    /// The first argument: a parked processor's MP structure.
+    pub rdi: u64,
     pub cr0: u64,
     pub cr3: u64,
     pub cr4: u64,
@@ -158,10 +163,36 @@ pub struct Entry {
     pub data_selector: u16,
 }
 
-/// What the loader did, for the log and tests.
+/// A processor other than the first: it waits until the kernel writes where
+/// it goes on into its MP structure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Parked {
+    /// Its registers from there on, all but RIP.
+    entry: Entry,
+    /// The guest-physical address of that word (`goto_address`).
+    goes_to: u64,
+}
+
+impl Parked {
+    /// One that enters with `entry` where the word at `goes_to` says.
+    pub fn at(entry: Entry, goes_to: u64) -> Parked {
+        Parked { entry, goes_to }
+    }
+
+    /// Its registers, once the kernel has written where to go.
+    pub fn sent(&self, ram: &Ram) -> Option<Entry> {
+        let rip = ram.read_u64(self.goes_to).filter(|&to| to != 0)?;
+        Some(Entry { rip, ..self.entry })
+    }
+}
+
+/// What the loader did.
 #[derive(Debug, Default)]
 pub struct Report {
+    /// How the first processor enters the kernel.
     pub entry: Entry,
+    /// The others, from processor 1 on.
+    pub parked: Vec<Parked>,
     pub memmap: Vec<(u64, u64, Kind)>,
     pub kernel_phys: u64,
     pub kernel_virt: u64,
@@ -190,7 +221,7 @@ impl Bump {
 
 /// Page tables built in RAM from a bump area.
 struct Tables<'a> {
-    ram: &'a mut Ram,
+    ram: &'a Ram,
     bump: &'a mut Bump,
     pml4: u64,
 }
@@ -239,7 +270,7 @@ impl Tables<'_> {
 
 /// Software page walk (for tests and the loader's own checks): the
 /// physical address and whether it is writable and executable.
-pub fn translate(ram: &mut Ram, cr3: u64, va: u64) -> Option<(u64, bool, bool)> {
+pub fn translate(ram: &Ram, cr3: u64, va: u64) -> Option<(u64, bool, bool)> {
     let mut table = cr3 & ADDR;
     let (mut w, mut x) = (true, true);
     for level in (1..=4u32).rev() {
@@ -260,13 +291,13 @@ pub fn translate(ram: &mut Ram, cr3: u64, va: u64) -> Option<(u64, bool, bool)> 
     Some((table | (va & (PAGE - 1)), w, x))
 }
 
-fn put(ram: &mut Ram, bump: &mut Bump, bytes: &[u8], align: u64) -> Result<u64, String> {
+fn put(ram: &Ram, bump: &mut Bump, bytes: &[u8], align: u64) -> Result<u64, String> {
     let at = bump.take(bytes.len().max(1) as u64, align)?;
     ram.write(at, bytes)?;
     Ok(at)
 }
 
-fn c_string(ram: &mut Ram, bump: &mut Bump, s: &str) -> Result<u64, String> {
+fn c_string(ram: &Ram, bump: &mut Bump, s: &str) -> Result<u64, String> {
     let mut b = s.as_bytes().to_vec();
     b.push(0);
     Ok(HHDM + put(ram, bump, &b, 1)?)
@@ -279,7 +310,7 @@ fn words(w: &[u64]) -> Vec<u8> {
 /// A `struct limine_file` (112 bytes): revision 0, the address and size,
 /// path and string; the media fields zero.
 fn limine_file(
-    ram: &mut Ram,
+    ram: &Ram,
     bump: &mut Bump,
     phys: u64,
     size: u64,
@@ -303,7 +334,11 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
 
     // The bootloader's area at 1 MiB: page tables, GDT, stack, responses.
     let modules_len: u64 = image.modules.iter().map(|m| m.data.len().next_multiple_of(PAGE)).sum();
-    let boot_len = ((4 << 20) + (image.modules.len() as u64) * 512 + (ram.top() >> 30) * PAGE * 2)
+    let cpus = u64::from(image.cpus.max(1));
+    let boot_len = ((4 << 20)
+        + (image.modules.len() as u64) * 512
+        + (ram.top() >> 30) * PAGE * 2
+        + cpus * (STACK + 64))
         .next_multiple_of(PAGE);
     let mut bump = Bump { next: 0x10_0000, end: 0x10_0000 + boot_len };
     let acpi_at = (bump.end).next_multiple_of(PAGE);
@@ -339,7 +374,7 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
 
     // Page tables.
     let pml4 = bump.take(PAGE, PAGE)?;
-    let mut t = Tables { ram: &mut *ram, bump: &mut bump, pml4 };
+    let mut t = Tables { ram, bump: &mut bump, pml4 };
     let direct_top = t.ram.top().max(memory::HIGH_START).next_multiple_of(1 << 30);
     let mut pa = 0;
     while pa < direct_top {
@@ -369,9 +404,9 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
         0x00cf_9300_0000_ffff,
     ]);
     let gdt_at = put(ram, &mut bump, &gdt, 16)?;
-    let stack = bump.take(64 << 10, 16)?;
-    let stack_top = stack + (64 << 10);
-    ram.write_u64(stack_top - 8, 0)?;
+    // RSP on a new stack, at a return address of 0.
+    let stack = |bump: &mut Bump| Ok::<_, String>(HHDM + bump.take(STACK, 16)? + STACK - 8);
+    let rsp = stack(&mut bump)?;
 
     // The memory map.
     let mut memmap: Vec<(u64, u64, Kind)> = vec![
@@ -395,6 +430,22 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
     // The requests: scan the loaded image, 8-byte aligned.
     let mut report =
         Report { kernel_phys, kernel_virt: vmin, memmap: memmap.clone(), ..Default::default() };
+    report.entry = Entry {
+        rip: elf.entry,
+        rsp,
+        rdi: 0,
+        // PE, MP, ET, NE, WP, PG.
+        cr0: 0x8001_0033,
+        cr3: pml4,
+        // PAE.
+        cr4: 0x20,
+        // LME, LMA, NXE.
+        efer: 0xd00,
+        gdt_base: HHDM + gdt_at,
+        gdt_limit: (gdt.len() - 1) as u16,
+        code_selector: 0x28,
+        data_selector: 0x30,
+    };
     let image_bytes = ram.read(kernel_phys, kernel_len).ok_or("kernel outside RAM")?;
     let word = |at: usize| u64::from_le_bytes(image_bytes[at..at + 8].try_into().unwrap_or([0; 8]));
     let mut at = 0;
@@ -419,7 +470,7 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
         let response_at = phys + 40;
         let response = |name: &'static str,
                         body: Vec<u8>,
-                        ram: &mut Ram,
+                        ram: &Ram,
                         bump: &mut Bump|
          -> Result<(u64, &'static str), String> {
             Ok((HHDM + put(ram, bump, &body, 8)?, name))
@@ -464,12 +515,21 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
                 Some(response("date at boot", words(&[0, image.unix_time as u64]), ram, &mut bump)?)
             }
             MP => {
-                // processor_id 0, lapic_id 0, reserved, goto_address,
-                // extra_argument: the BSP.
-                let bsp = HHDM + put(ram, &mut bump, &words(&[0, 0, 0, 0]), 8)?;
-                let list = HHDM + put(ram, &mut bump, &words(&[bsp]), 8)?;
+                let mut list = Vec::new();
+                for id in 0..cpus {
+                    // processor_id and lapic_id (u32 each), reserved,
+                    // goto_address, extra_argument.
+                    let info = put(ram, &mut bump, &words(&[id | id << 32, 0, 0, 0]), 8)?;
+                    list.push(HHDM + info);
+                    if id != 0 {
+                        let (rsp, rdi) = (stack(&mut bump)?, HHDM + info);
+                        let entry = Entry { rip: 0, rsp, rdi, ..report.entry };
+                        report.parked.push(Parked::at(entry, info + 16));
+                    }
+                }
+                let list = HHDM + put(ram, &mut bump, &words(&list), 8)?;
                 // revision, flags (u32) and bsp_lapic_id (u32), cpu_count, cpus.
-                Some(response("MP", words(&[0, 0, 1, list]), ram, &mut bump)?)
+                Some(response("MP", words(&[0, 0, cpus, list]), ram, &mut bump)?)
             }
             EXECUTABLE_FILE => {
                 let f = limine_file(
@@ -520,22 +580,6 @@ pub fn load(ram: &mut Ram, image: &Image) -> Result<Report, String> {
         }
         at += 48;
     }
-
-    report.entry = Entry {
-        rip: elf.entry,
-        rsp: HHDM + stack_top - 8,
-        // PE, MP, ET, NE, WP, PG.
-        cr0: 0x8001_0033,
-        cr3: pml4,
-        // PAE.
-        cr4: 0x20,
-        // LME, LMA, NXE.
-        efer: 0xd00,
-        gdt_base: HHDM + gdt_at,
-        gdt_limit: (gdt.len() - 1) as u16,
-        code_selector: 0x28,
-        data_selector: 0x30,
-    };
     Ok(report)
 }
 
@@ -611,13 +655,13 @@ mod tests {
     }
 
     /// The response the request at `va` points to, as guest-physical.
-    fn response(ram: &mut Ram, r: &Report, va: u64) -> u64 {
+    fn response(ram: &Ram, r: &Report, va: u64) -> u64 {
         let ptr = ram.read_u64(r.kernel_phys + (va - BASE) + 40).unwrap();
         assert!(ptr >= HHDM, "request at {va:#x} unanswered");
         ptr - HHDM
     }
 
-    fn c_str(ram: &mut Ram, virt: u64) -> String {
+    fn c_str(ram: &Ram, virt: u64) -> String {
         let b = ram.read(virt - HHDM, 256).unwrap();
         String::from_utf8(b[..b.iter().position(|&c| c == 0).unwrap()].to_vec()).unwrap()
     }
@@ -634,12 +678,12 @@ mod tests {
         assert_eq!(ram.read_u64(tag + 8), Some(BASE_REVISION));
         assert_eq!(ram.read_u64(tag + 16), Some(0));
 
-        let h = response(&mut ram, &r, at[0]);
+        let h = response(&ram, &r, at[0]);
         assert_eq!(ram.read_u64(h + 8), Some(HHDM));
 
         // The memory map: sorted, disjoint, page-aligned, the kernel's
         // region and the bootloader's as their kinds.
-        let m = response(&mut ram, &r, at[1]);
+        let m = response(&ram, &r, at[1]);
         let count = ram.read_u64(m + 8).unwrap();
         let list = ram.read_u64(m + 16).unwrap() - HHDM;
         let mut last_end = 0;
@@ -669,33 +713,34 @@ mod tests {
         }
 
         // The modules: their bytes, paths and strings.
-        let mods = response(&mut ram, &r, at[2]);
+        let mods = response(&ram, &r, at[2]);
         assert_eq!(ram.read_u64(mods + 8), Some(2));
         let list = ram.read_u64(mods + 16).unwrap() - HHDM;
         let f = ram.read_u64(list + 8).unwrap() - HHDM;
         let (addr, size) = (ram.read_u64(f + 8).unwrap(), ram.read_u64(f + 16).unwrap());
         assert_eq!(ram.read(addr - HHDM, size).unwrap(), vec![7; 5000]);
         let (path, string) = (ram.read_u64(f + 24).unwrap(), ram.read_u64(f + 32).unwrap());
-        assert_eq!(c_str(&mut ram, path), "/boot/gala.manifest");
-        assert_eq!(c_str(&mut ram, string), "manifest");
+        assert_eq!(c_str(&ram, path), "/boot/gala.manifest");
+        assert_eq!(c_str(&ram, string), "manifest");
 
-        let c = response(&mut ram, &r, at[3]);
+        let c = response(&ram, &r, at[3]);
         let cmd = ram.read_u64(c + 8).unwrap();
-        assert_eq!(c_str(&mut ram, cmd), "qemu_exit run=hello.exe noscreen");
+        assert_eq!(c_str(&ram, cmd), "qemu_exit run=hello.exe noscreen");
 
         // MP: one processor, the BSP (APIC id 0).
-        let mp = response(&mut ram, &r, at[4]);
+        let mp = response(&ram, &r, at[4]);
         assert_eq!(ram.read_u64(mp + 8), Some(0)); // flags, bsp_lapic_id
         assert_eq!(ram.read_u64(mp + 16), Some(1));
+        assert_eq!(r.parked, []);
 
         // The RSDP, HHDM-virtual, where the kernel's parser reads it.
-        let rsdp = response(&mut ram, &r, at[5]);
+        let rsdp = response(&ram, &r, at[5]);
         let rsdp = ram.read_u64(rsdp + 8).unwrap() - HHDM;
         assert_eq!(ram.read(rsdp, 8).unwrap(), b"RSD PTR ");
         #[cfg(target_os = "linux")]
         assert!(kernel::boot::acpi::parse_rsdp(&ram.read(rsdp, 36).unwrap()).is_ok());
 
-        let ea = response(&mut ram, &r, at[6]);
+        let ea = response(&ram, &r, at[6]);
         assert_eq!(ram.read_u64(ea + 8), Some(r.kernel_phys));
         assert_eq!(ram.read_u64(ea + 16), Some(BASE));
 
@@ -703,21 +748,53 @@ mod tests {
         // its data writable and not executable, its bss mapped; the
         // direct map over RAM and the APIC's page; the stack and GDT.
         let cr3 = r.entry.cr3;
-        assert_eq!(translate(&mut ram, cr3, BASE + 5), Some((r.kernel_phys + 5, false, true)));
+        assert_eq!(translate(&ram, cr3, BASE + 5), Some((r.kernel_phys + 5, false, true)));
         assert_eq!(
-            translate(&mut ram, cr3, BASE + 0x1008),
+            translate(&ram, cr3, BASE + 0x1008),
             Some((r.kernel_phys + 0x1008, true, false))
         );
-        assert!(translate(&mut ram, cr3, BASE + 0x3fff).is_some());
-        assert!(translate(&mut ram, cr3, BASE + 0x4000).is_none());
-        assert_eq!(translate(&mut ram, cr3, HHDM + 0x1234_5678), Some((0x1234_5678, true, false)));
-        assert_eq!(translate(&mut ram, cr3, HHDM + 0xfee0_0000), Some((0xfee0_0000, true, false)));
-        let stack = translate(&mut ram, cr3, r.entry.rsp).unwrap().0;
+        assert!(translate(&ram, cr3, BASE + 0x3fff).is_some());
+        assert!(translate(&ram, cr3, BASE + 0x4000).is_none());
+        assert_eq!(translate(&ram, cr3, HHDM + 0x1234_5678), Some((0x1234_5678, true, false)));
+        assert_eq!(translate(&ram, cr3, HHDM + 0xfee0_0000), Some((0xfee0_0000, true, false)));
+        let stack = translate(&ram, cr3, r.entry.rsp).unwrap().0;
         assert_eq!(ram.read_u64(stack), Some(0));
         assert_eq!(r.entry.rsp % 16, 8);
-        let gdt = translate(&mut ram, cr3, r.entry.gdt_base).unwrap().0;
+        let gdt = translate(&ram, cr3, r.entry.gdt_base).unwrap().0;
         assert_eq!(ram.read_u64(gdt + 0x28), Some(0x00af_9b00_0000_ffff));
         assert_eq!(r.entry.rip, BASE);
+    }
+
+    /// Each further processor waits for its own word, then goes where the
+    /// kernel wrote, with its structure as its argument, on its own stack.
+    #[test]
+    fn processors_are_parked() {
+        let (elf, at) = kernel(&[MP]);
+        let mut ram = Ram::zeroed(64 << 20);
+        let r = load(&mut ram, &Image { cpus: 4, ..image(elf) }).unwrap();
+        let mp = response(&ram, &r, at[0]);
+        assert_eq!(ram.read_u64(mp + 16), Some(4));
+        let list = ram.read_u64(mp + 24).unwrap() - HHDM;
+        let infos: Vec<u64> = (0..4).map(|i| ram.read_u64(list + i * 8).unwrap()).collect();
+        for (id, info) in (0..).zip(&infos) {
+            let fields: Vec<_> = (0..4).map(|w| ram.read_u64(info - HHDM + w * 8)).collect();
+            assert_eq!(fields, [id | id << 32, 0, 0, 0].map(Some), "processor {id}");
+        }
+        assert_eq!(r.parked.len(), 3);
+        assert!(r.parked.iter().all(|p| p.sent(&ram).is_none()));
+        ram.write_u64(infos[2] - HHDM + 16, BASE + 0x40).unwrap();
+        assert!(r.parked[0].sent(&ram).is_none() && r.parked[2].sent(&ram).is_none());
+        let e = r.parked[1].sent(&ram).unwrap();
+        assert_eq!((e.rip, e.rdi), (BASE + 0x40, infos[2]));
+        assert_eq!(Entry { rip: BASE, rsp: r.entry.rsp, rdi: 0, ..e }, r.entry);
+        // 64 KiB of stack each, no two the same, a return address of 0.
+        let mut stacks: Vec<u64> = r.parked.iter().map(|p| p.entry.rsp).collect();
+        stacks.push(r.entry.rsp);
+        stacks.sort();
+        assert!(stacks.windows(2).all(|s| s[1] - s[0] >= STACK), "{stacks:x?}");
+        for rsp in stacks {
+            assert_eq!((rsp % 16, ram.read_u64(rsp - HHDM)), (8, Some(0)));
+        }
     }
 
     /// Each module in its own pages, whatever order they are read in, and a
@@ -760,7 +837,7 @@ mod tests {
         let last = *r.memmap.last().unwrap();
         assert_eq!(last, (memory::HIGH_START, 64 << 20, Kind::Usable));
         assert_eq!(
-            translate(&mut ram, r.entry.cr3, HHDM + memory::HIGH_START + 8),
+            translate(&ram, r.entry.cr3, HHDM + memory::HIGH_START + 8),
             Some((memory::HIGH_START + 8, true, false))
         );
     }
@@ -778,17 +855,17 @@ mod tests {
         let n = r.memmap.len();
         assert_eq!(r.memmap[n - 2], (screen::BASE, 4_096_000, Kind::Framebuffer));
         assert_eq!(r.memmap[n - 1].0, memory::HIGH_START);
-        let f = response(&mut ram, &r, at[0]);
+        let f = response(&ram, &r, at[0]);
         assert_eq!(ram.read_u64(f + 8), Some(1));
         let list = ram.read_u64(f + 16).unwrap() - HHDM;
         let fb = ram.read_u64(list).unwrap() - HHDM;
-        let field = |ram: &mut Ram, i: u64| ram.read_u64(fb + i * 8).unwrap();
-        assert_eq!(field(&mut ram, 0), HHDM + screen::BASE);
-        assert_eq!([1, 2, 3].map(|i| field(&mut ram, i)), [1280, 800, 5120]);
+        let field = |ram: &Ram, i: u64| ram.read_u64(fb + i * 8).unwrap();
+        assert_eq!(field(&ram, 0), HHDM + screen::BASE);
+        assert_eq!([1, 2, 3].map(|i| field(&ram, i)), [1280, 800, 5120]);
         // bpp, memory model, then (size, shift) of red, green and blue.
         assert_eq!(ram.read(fb + 32, 9).unwrap(), [32, 0, 1, 8, 16, 8, 8, 8, 0]);
         assert_eq!(
-            translate(&mut ram, r.entry.cr3, HHDM + screen::BASE + 8),
+            translate(&ram, r.entry.cr3, HHDM + screen::BASE + 8),
             Some((screen::BASE + 8, true, false))
         );
     }

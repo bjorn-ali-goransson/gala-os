@@ -6,7 +6,8 @@
 //! state the Limine protocol describes (`boot`), on a machine of RAM, local
 //! APICs and the few I/O ports the kernel touches (`devices`, `acpi`).
 //! KVM runs it on Linux (`kvm`), Windows Hypervisor Platform on Windows
-//! (`whp`, port I/O emulated by `portio`). The screen is a framebuffer
+//! (`whp`, port I/O emulated by `portio`), each processor on a thread of
+//! its own (`processors`). The screen is a framebuffer
 //! (`screen`), shown in a window on Windows (`window`) and saved for
 //! tests through `monitor`; the keyboard and mouse are a PS/2
 //! controller's (`input`), fed by the window and the monitor. The kernel's
@@ -27,6 +28,7 @@ pub mod memory;
 pub mod monitor;
 pub mod output;
 pub mod portio;
+pub mod processors;
 pub mod rdp;
 pub mod samples;
 pub mod screen;

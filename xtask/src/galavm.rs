@@ -5,9 +5,9 @@
 //! the same limine.conf, files and digests Limine would.
 //!
 //! galavm needs KVM (`/dev/kvm`); without it the command fails saying so.
-//! It runs the scenarios that need nothing galavm lacks so far: no
-//! disk, no network, x86-64, one processor's worth (galavm lists one
-//! processor). A scenario with a screen check gets a framebuffer, a
+//! It runs the scenarios that need nothing galavm lacks so far (no disk, no
+//! network, x86-64), with as many processors and as much memory as QEMU
+//! has for them. A scenario with a screen check gets a framebuffer, a
 //! keyboard and a mouse, and the check's steps through galavm's monitor,
 //! which answers an input once the guest has read it. Any other scenario
 //! boots as its BIOS boot would, with `noscreen`.
@@ -44,6 +44,7 @@ fn galavm_binary() -> PathBuf {
 /// kernel's events (debugcon) go to `events`, its boot phases to `phases`.
 fn run(
     tree: &Path,
+    (cpus, memory_mib): (u32, u64),
     timeout: Duration,
     screen: Option<&'static ScreenCheck>,
     stops: bool,
@@ -60,6 +61,7 @@ fn run(
     let mut child = command
         .arg("--tree")
         .arg(tree)
+        .args(["--cpus", &cpus.to_string(), "--memory", &memory_mib.to_string()])
         .arg("--events")
         .arg(events)
         .arg("--phases")
@@ -278,8 +280,11 @@ pub fn galavm_test(release: bool, filter: Option<&String>) -> Result {
         let log = dir.join(format!("{}.log", s.name));
         let events = dir.join(format!("{}.events.jsonl", s.name));
         let phases = dir.join(format!("{}.phases.log", s.name));
+        let cpus = crate::telemetry::vm_cpus(Path::new(&format!("test-{}.iso", s.name)));
+        let size = (cpus, crate::memory_mib(s.name, crate::tree_size(&tree) >> 20));
+        let timeout = crate::scenario_timeout(s.name);
         let (status, serial, secs) =
-            run(&tree, crate::scenario_timeout(s.name), screen, stops, &log, &events, &phases)?;
+            run(&tree, size, timeout, screen, stops, &log, &events, &phases)?;
         let facts = RunFacts { iso: None, secs: Some(secs) };
         match crate::judge(s, status, status.is_none(), &serial, &facts) {
             Ok(()) => eprintln!("xtask: galavm test {:<20} ok  ({secs:.1}s)", s.name),
