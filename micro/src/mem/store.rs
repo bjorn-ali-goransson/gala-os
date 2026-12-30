@@ -94,6 +94,11 @@ fn key(store: u8, page: u32) -> u32 {
     STORE | u32::from(store) << 20 | page
 }
 
+/// Whether an `owner` is a store's page.
+pub(super) fn is_page(owner: u32) -> bool {
+    owner & STORE != 0
+}
+
 fn page_of(at: u32) -> u32 {
     at / PAGE as u32
 }
@@ -129,11 +134,23 @@ pub(super) fn view_protection(seg: &Seg, new: u16) -> Result<u16, u32> {
 }
 
 impl<'a> Space<'a> {
-    /// `sections`: how many hold a store for its data and for an image.
-    #[cfg(debug_assertions)]
-    pub fn audit(&self, sections: impl Fn(u8) -> [usize; 2]) {
-        assert_eq!(self.used, self.owner.iter().filter(|&&o| o != 0).count(), "frames in use");
-        assert!(self.segs().windows(2).all(|s| s[0].end() <= s[1].start), "overlapping segments");
+    /// The frame that shows at `page`: its own, or its view's store's.
+    pub(super) fn frame_of(&self, page: u32) -> Option<usize> {
+        let own = self.owner.iter().position(|&o| o == page);
+        own.or_else(|| match self.seg(page)?.kind {
+            Kind::Data { store, first } => {
+                self.store_frame(store, u32::from(first) * 16 + (page - self.seg(page)?.alloc))
+            }
+            _ => None,
+        })
+    }
+
+    /// Whether every hold on a store is a section's or a view's; `sections`
+    /// says how many hold it for its data and for an image.
+    pub fn holds_consistent(
+        &self,
+        sections: impl Fn(u8) -> [usize; 2],
+    ) -> Result<(), &'static str> {
         for (n, s) in (0..).zip(&self.stores) {
             let views = |image: bool| {
                 let is = move |s: &&Seg| match s.kind {
@@ -144,11 +161,17 @@ impl<'a> Space<'a> {
                 self.segs().iter().filter(is).filter(|s| s.start == s.alloc).count()
             };
             let [data, image] = sections(n);
-            assert_eq!(usize::from(s.maps), data + views(false), "data holds of store {n}");
-            assert_eq!(usize::from(s.images), image + views(true), "image holds of store {n}");
-            let frames = self.owner.iter().filter(|&&o| o >= key(n, 0) && o < key(n + 1, 0));
-            assert!(!s.is_free() || frames.count() == 0, "frames of store {n}, which is free");
+            if usize::from(s.maps) != data + views(false) {
+                return Err("a store's data sections and views are miscounted");
+            }
+            if usize::from(s.images) != image + views(true) {
+                return Err("a store's image sections and views are miscounted");
+            }
+            if s.is_free() && self.owner.iter().any(|&o| o >= key(n, 0) && o < key(n + 1, 0)) {
+                return Err("a frame of a store that is gone");
+            }
         }
+        Ok(())
     }
 
     // --- Contents --------------------------------------------------------
@@ -442,7 +465,7 @@ impl<'a> Space<'a> {
             return Err(STATUS_INVALID_PAGE_PROTECTION); // caching is for private memory
         }
         let pages = size.div_ceil(PAGE as u32);
-        self.room()?;
+        self.room_for(1)?;
         let start = self.place(base, pages)?;
         let kind = Kind::Data { store, first: (offset >> 16) as u16 };
         self.map(start, pages, start, protect, protect, kind);
@@ -455,7 +478,7 @@ impl<'a> Space<'a> {
     pub fn map_image(&mut self, store: u8, base: u64) -> Result<View, u32> {
         let head = self.head(store)?;
         let pages = head.size.div_ceil(PAGE as u32);
-        self.room()?;
+        self.room_for(1)?;
         let start = match self.place(if base == 0 { head.base } else { base }, pages) {
             Err(_) if base == 0 && head.movable => self.place(0, pages)?,
             place => place?,
@@ -470,7 +493,7 @@ impl<'a> Space<'a> {
             if from >= end {
                 continue;
             }
-            if let Err(e) = self.room() {
+            if let Err(e) = self.room_for(2) {
                 self.unmap(u64::from(start) << 12)?;
                 return Err(e);
             }

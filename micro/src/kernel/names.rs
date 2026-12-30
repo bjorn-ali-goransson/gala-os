@@ -25,6 +25,8 @@ pub(super) const ANY_DIRECTORY: Body = Body::Directory(0);
 
 /// What the generic rights mean (read, write, execute, all).
 const EVENT_RIGHTS: [u32; 4] = [0x2_0001, 0x2_0002, 0x12_0000, 0x1f_0003];
+pub(super) const THREAD_RIGHTS: [u32; 4] = [0x2_0048, 0x2_0433, 0x12_0800, 0x1f_ffff];
+pub(super) const FILE_RIGHTS: [u32; 4] = [0x12_0089, 0x12_0116, 0x12_00a0, 0x1f_01ff];
 const DIRECTORY_RIGHTS: [u32; 4] = [0x2_0003, 0x2_000c, 0x2_0003, 0xf_000f];
 const SECTION_RIGHTS: [u32; 4] = [0x2_0005, 0x2_0002, 0x2_0008, 0xf_001f];
 
@@ -210,10 +212,12 @@ impl<P: Platform> Kernel<'_, P> {
         }
     }
 
-    fn rights(body: &Body) -> [u32; 4] {
+    pub(super) fn rights(body: &Body) -> [u32; 4] {
         match body {
             Body::Directory(_) => DIRECTORY_RIGHTS,
             Body::Section(_) => SECTION_RIGHTS,
+            Body::Thread { .. } => THREAD_RIGHTS,
+            Body::File(_) | Body::Console => FILE_RIGHTS,
             _ => EVENT_RIGHTS, // a timer's are the same bits
         }
     }

@@ -60,6 +60,7 @@ mod lint;
 mod llama;
 mod lx_expect;
 mod mesa;
+mod micro;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
@@ -4944,6 +4945,9 @@ commands:
                files given) must decode to objdump's length
   x64jit-check the x64 JIT's A64 encoder (kernel/x64jit) against llvm-objdump:
                every golden word must disassemble to its text
+  micro-test   build gala micro (micro/) for a Cortex-M33 within the RP2350's RAM and
+               flash and run the programs of micro/programs.txt on it in QEMU:
+               micro-test [program...] [--opt-level=<s|z|1|2|3>]
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
@@ -5162,6 +5166,7 @@ fn main() -> ExitCode {
         Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
         Some("qemu") => build_qemu(),
         Some("mesa") => mesa::cli(&args[1..]),
+        Some("micro-test") => micro::cli(&args[1..]),
         Some("llama") => llama::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),

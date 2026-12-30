@@ -1,5 +1,6 @@
-//! Programs that pass the kernel whatever they like, and images that are
-//! not what they say: each run ends, none ends the kernel.
+//! Files and sections for programs that pass the kernel whatever they like,
+//! and images that are not what they say: each run ends, none ends the
+//! kernel, and a debug build checks its books after every turn.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use gala_micro::kernel::{Kernel, Outcome, Platform};
@@ -103,8 +104,8 @@ fn program(calls: &[Call], data: &[u8]) -> Vec<u8> {
 fn run(exe: &[u8], pages: usize, files: &[(&str, &[u8])]) -> (Outcome, String) {
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host(0, Vec::new());
-    let kernel = Kernel::new(&mut pool, &mut host).limit(3_000_000).files(files);
-    let outcome = kernel.run("hostile.exe", exe);
+    let mut kernel = Kernel::new(&mut pool, &mut host).limit(3_000_000);
+    let outcome = kernel.files(files).run("hostile.exe", exe);
     (outcome, String::from_utf8_lossy(&host.1).into_owned())
 }
 
@@ -168,7 +169,7 @@ fn data(r: &mut Random) -> Vec<u8> {
 
 fn number(r: &mut Random) -> u64 {
     let big = r.next() << 8 | r.next();
-    let v = r.of(&[
+    r.of(&[
         0,
         1,
         2,
@@ -199,8 +200,7 @@ fn number(r: &mut Random) -> u64 {
         big,
         big % 64,
         big % 0x1_0000,
-    ]);
-    v
+    ])
 }
 
 fn argument(r: &mut Random) -> u64 {
@@ -346,8 +346,8 @@ fn beginning() -> Vec<Call> {
         file(3, 0x60, 1),
         [event, out, 0x1f_0003, DATA + 0xc00, 0, 1, 0, 0, 0, 0, 0, 0],
         section(size, 4, 0x800_0000, 0),
-        section(size, 4, 0x800_0000, 12),
-        section(0, 2, 0x100_0000, 28),
+        section(size, 4, 0x800_0000, 8),
+        section(0, 2, 0x100_0000, 24),
     ]
 }
 
@@ -356,10 +356,10 @@ fn map_library() -> [Call; 5] {
     let cells = DATA + 0x7000;
     [
         [0x33, cells, 0xa000_0000, DATA + 0x300, cells + 16, 7, 0x60, 0, 0, 0, 0, 0],
-        [0x4a, cells + 8, 0xf_001f, 0, 0, 2, 0x100_0000, 12, 0, 0, 0, 0],
-        [0x28, 16, u64::MAX, cells + 32, 0, 0, 0, cells + 40, 2, 0, 2, 0],
+        [0x4a, cells + 8, 0xf_001f, 0, 0, 2, 0x100_0000, 8, 0, 0, 0, 0],
+        [0x28, 12, u64::MAX, cells + 32, 0, 0, 0, cells + 40, 2, 0, 2, 0],
         [0x08, 4, 0, 0, 0, cells + 16, 0x1000_0000, 0x1_0000, 0, 0, 0, 0],
-        [0x28, 16, u64::MAX, cells + 48, 0, 0, 0, cells + 40, 2, 0, 2, 0],
+        [0x28, 12, u64::MAX, cells + 48, 0, 0, 0, cells + 40, 2, 0, 2, 0],
     ]
 }
 
@@ -425,24 +425,32 @@ fn a_damaged_library_is_refused_or_mapped() {
     }
 }
 
-/// Runs `calls` and gives what each answered.
-fn statuses(calls: &[Call], pages: usize, files: &[(&str, &[u8])]) -> (Vec<u32>, String) {
+/// `calls`, and one more that writes what each answered.
+fn checked(calls: &[Call]) -> Vec<u8> {
     let mut d = data(&mut Random(1));
     for name in 0..16 {
         d[0x100 * name + 8..0x100 * name + 16].fill(0); // no root
     }
-    let mut calls = calls.to_vec();
     let len = 4 * calls.len() as u64;
-    calls.push([0x08, 4, 0, 0, 0, DATA + 0x7ff0, STATUSES, len, 0, 0, 0, 0]);
+    let last = [0x08, 4, 0, 0, 0, DATA + 0x7ff0, STATUSES, len, 0, 0, 0, 0];
+    program(&[calls, &[last]].concat(), &d)
+}
+
+fn answers(out: &[u8], count: usize) -> (Vec<u32>, String) {
+    let end = out.windows(7).rposition(|w| w == b"micro: ").unwrap();
+    let words = out[end - 4 * count..end].chunks(4);
+    let words = words.map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    (words, String::from_utf8_lossy(out).into_owned())
+}
+
+/// Runs `calls` and gives what each answered.
+fn statuses(calls: &[Call], pages: usize) -> (Vec<u32>, String) {
     let mut pool = vec![[0u8; PAGE]; pages];
     let mut host = Host(0, Vec::new());
-    let kernel = Kernel::new(&mut pool, &mut host).files(files);
-    let outcome = kernel.run("hostile.exe", &program(&calls, &d));
-    let out = String::from_utf8_lossy(&host.1).into_owned();
+    let outcome = Kernel::new(&mut pool, &mut host).run("hostile.exe", &checked(calls));
+    let (got, out) = answers(&host.1, calls.len());
     assert_eq!(outcome.status, 0, "{out}");
-    let end = host.1.windows(7).rposition(|w| w == b"micro: ").unwrap();
-    let words = host.1[end - 4 * (calls.len() - 1)..end].chunks(4);
-    (words.map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect(), out)
+    (got, out)
 }
 
 const OUT: u64 = DATA + 0x2000;
@@ -453,27 +461,49 @@ fn create(name: u64, access: u64, disposition: u64, options: u64) -> Call {
     [0x55, OUT, access, DATA + 0x100 * name, IOSB, 0, 0, 7, disposition, options, 0, 0]
 }
 
-/// The board's files: read where they are, and not written.
+/// Without a host's log: the program's RAM at its most.
+fn most_pages(out: &str) -> usize {
+    out.split("ms, ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()
+}
+
+/// The board's files are read where they are, and only what is written
+/// takes RAM; what the program leaves can be kept.
 #[test]
-fn files_in_flash_are_read_only() {
+fn files_in_flash_take_ram_when_written() {
     let text = b"from flash\r\n".repeat(2000);
     let calls = [
-        create(0, 0x8000_0000, 1, 0x60),
-        [0x06, 12, 0, 0, 0, IOSB, BUFFER, 12, 0, 0, 0, 0],
+        create(0, 0xc000_0000, 1, 0x60),
+        [0x06, 8, 0, 0, 0, IOSB, BUFFER, 12, 0, 0, 0, 0],
         [0x08, 4, 0, 0, 0, IOSB, BUFFER, 12, 0, 0, 0, 0],
-        create(0, 0x4000_0000, 1, 0x60),
-        create(0, 0x4000_0000, 5, 0x60),
-        create(0, 0x1_0000, 1, 0x1060),
+        [0x08, 8, 0, 0, 0, IOSB, BUFFER, 5, 0, 0, 0, 0], // at 12
+        [0x11, 8, IOSB, BUFFER, 24, 59, 0, 0, 0, 0, 0, 0], // its number
+        // The program's own file is not written to, nor deleted.
         create(5, 0x4000_0000, 1, 0x60),
+        create(5, 0x4000_0000, 5, 0x60),
+        create(5, 0x1_0000, 1, 0x60),
+        [0x27, 12, IOSB, DATA, 1, 13, 0, 0, 0, 0, 0, 0],
         create(3, 0x8000_0000, 1, 0x60),
     ];
     let files: [(&str, &[u8]); 1] = [("Users\\Public\\a.dat", &text)];
-    let (got, out) = statuses(&calls, 60, &files);
-    let denied = 0xc000_0022;
-    assert_eq!(got, [0, 0, 0, denied, denied, 0xc000_0121, denied, 0xc000_0034], "{out}");
+    let mut pool = vec![[0u8; PAGE]; 60];
+    let mut host = Host(0, Vec::new());
+    let mut kernel = Kernel::new(&mut pool, &mut host);
+    let exe = checked(&calls);
+    kernel.files(&files).run("hostile.exe", &exe);
+    let mut kept = Vec::new();
+    kernel.written(|path, size, read| {
+        let mut contents = vec![0; size as usize];
+        read(0, &mut contents);
+        kept.push((path.to_owned(), contents));
+    });
+    let (got, out) = answers(&host.1, calls.len());
+    let shared = 0xc000_0043;
+    assert_eq!(got, [0, 0, 0, 0, 0, shared, shared, 0, 0xc000_0121, 0xc000_0034], "{out}");
     assert!(out.contains("from flash"), "{out}");
-    let used: usize = out.split("ms, ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
-    assert!(used < 12, "the file took RAM: {out}");
+    assert!(most_pages(&out) < 12, "the file took RAM: {out}");
+    let mut want = text.clone();
+    want.copy_within(0..5, 12);
+    assert!(kept == [("Users\\Public\\a.dat".to_owned(), want)]);
 }
 
 /// Files share the program's pages: a full disk fails the write, whole, and
@@ -481,15 +511,15 @@ fn files_in_flash_are_read_only() {
 #[test]
 fn a_full_disk_fails_the_write() {
     let mut calls = vec![create(0, 0xc001_0000, 2, 0x60)];
-    calls.extend([[0x08, 12, 0, 0, 0, IOSB, DATA, 0x8000, 0, 0, 0, 0]; 6]);
-    calls.push([0x11, 12, IOSB, BUFFER, 24, 5, 0, 0, 0, 0, 0, 0]);
+    calls.extend([[0x08, 8, 0, 0, 0, IOSB, DATA, 0x8000, 0, 0, 0, 0]; 6]);
+    calls.push([0x11, 8, IOSB, BUFFER, 24, 5, 0, 0, 0, 0, 0, 0]);
     // Deleting it gives the pages back.
     let delete = DATA; // its first byte is not zero
-    calls.push([0x27, 12, IOSB, delete, 1, 13, 0, 0, 0, 0, 0, 0]);
-    calls.push([0x0f, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    calls.push([0x27, 8, IOSB, delete, 1, 13, 0, 0, 0, 0, 0, 0]);
+    calls.push([0x0f, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     calls.push(create(0, 0xc001_0000, 2, 0x60));
-    calls.push([0x08, 12, 0, 0, 0, IOSB, DATA, 0x8000, 0, 0, 0, 0]);
-    let (got, out) = statuses(&calls, 40, &[]);
+    calls.push([0x08, 8, 0, 0, 0, IOSB, DATA, 0x8000, 0, 0, 0, 0]);
+    let (got, out) = statuses(&calls, 40);
     let full = 0xc000_007f;
     assert_eq!(got, [0, 0, 0, 0, full, full, full, 0, 0, 0, 0, 0], "{out}");
 }

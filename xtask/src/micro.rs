@@ -1,0 +1,452 @@
+//! `cargo xtask micro-test`: gala micro (micro/) as a microcontroller runs
+//! it. The kernel is built for the RP2350's processor and linked within its
+//! RAM and flash (micro/sections.ld), booted on QEMU's `mps2-an505` (a
+//! Cortex-M33 too), and every program in its flash must print its ok line
+//! and exit 0. Then builds that fail on purpose show that a failure is one,
+//! and that it leaves a report behind.
+//!
+//! QEMU counts instructions instead of time (`-icount`): one takes 8 ns, as
+//! on a processor of 125 MHz that never waits for its flash. The times in
+//! the report are such times, the same in every run on any host.
+
+use crate::{Result, cargo, objcopy, root, target_dir};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use std::{fs, io, thread};
+
+const TARGET: &str = "thumbv8m.main-none-eabi";
+const QEMU: &str = "qemu-system-arm";
+/// A boot that hangs ends here. All the programs take 20 s on a free host.
+const LIMIT: Duration = Duration::from_secs(300);
+/// What must be left of the kernel's stack.
+const STACK_SPARE: u64 = 2048;
+
+/// What `GALA_MICRO_FAULT` (micro/src/board/mod.rs) breaks, and what the
+/// kernel must say of it.
+const FAULTS: [(&str, &str); 3] = [
+    ("panic", "kernel panic at micro/src/board/mod.rs:"),
+    ("stack", "STACK OVERFLOW"),
+    ("fault", "bfar=0xf0000000"),
+];
+
+pub fn cli(args: &[String]) -> Result {
+    let mut level = None;
+    let mut programs = Vec::new();
+    for arg in args {
+        if let Some(l) = arg.strip_prefix("--opt-level=") {
+            level = Some(l);
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "micro-test: {arg}? usage: micro-test [program...] [--opt-level=<s|z|1|2|3>]"
+            ));
+        } else {
+            programs.push(arg.trim_end_matches(".exe").to_string());
+        }
+    }
+    let all = programs.is_empty();
+    if all {
+        let list = root().join("micro/programs.txt");
+        let list = fs::read_to_string(&list).map_err(|e| format!("reading {list:?}: {e}"))?;
+        programs.extend(list.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+    }
+    for name in &programs {
+        let file = root().join(format!("user/bin/{name}.exe"));
+        if !file.is_file() {
+            return Err(format!("micro-test: there is no {file:?}"));
+        }
+    }
+    needs()?;
+
+    let run = Run::new("micro-test", &programs, None, level)?;
+    let sizes = Sizes::read(&run.elf)?;
+    let verdict = check(&run.log, run.status, &programs);
+    if let Err(why) = verdict {
+        eprint!("{}", run.log);
+        for line in symbolize(&run.log, &sizes.symbols) {
+            eprintln!("{line}");
+        }
+        return Err(format!("{why}; the boot's log: {}", run.path.display()));
+    }
+    report(&run.log, &sizes, &programs);
+
+    if all {
+        fail_on_purpose(level)?;
+        println!("micro-test: ok: {} programs passed", programs.len());
+    } else {
+        println!("micro-test: ok: {} passed", programs.join(", "));
+    }
+    Ok(())
+}
+
+/// Failures the command must notice, and the kernel explain.
+fn fail_on_purpose(level: Option<&str>) -> Result {
+    let programs = ["hello".to_string(), "crash".to_string()];
+    let run = Run::new("micro-test-crash", &programs, None, level)?;
+    match check(&run.log, run.status, &programs) {
+        Err(why) if why.starts_with("crash.exe: exit 0xc0000005") => {}
+        other => {
+            return Err(format!(
+                "a program that crashes must fail the run, which gave {other:?}; the boot's log: {}",
+                run.path.display()
+            ));
+        }
+    }
+    for (what, says) in FAULTS {
+        let run = Run::new(&format!("micro-test-{what}"), &programs, Some(what), level)?;
+        if run.status != Some(1) || !run.log.contains(says) {
+            return Err(format!(
+                "a kernel broken on purpose ({what}) must end with status 1 and say `{says}`; its status: {:?}, the boot's log: {}",
+                run.status,
+                run.path.display()
+            ));
+        }
+    }
+    println!(
+        "micro-test: failures on purpose were caught and explained: a program's crash, the kernel's panic, stack overflow and bus fault"
+    );
+    Ok(())
+}
+
+/// The tools, or what to install.
+fn needs() -> Result {
+    if Command::new(QEMU).arg("--version").stdout(Stdio::null()).status().is_err() {
+        return Err(format!(
+            "micro-test boots gala micro in {QEMU}, which does not run here: install it (Debian and Ubuntu: apt install qemu-system-arm)"
+        ));
+    }
+    let libs = Command::new("rustc")
+        .current_dir(root())
+        .args(["--print", "target-libdir", "--target", TARGET])
+        .output()
+        .map_err(|e| format!("rustc: {e}"))?;
+    if !Path::new(String::from_utf8_lossy(&libs.stdout).trim()).is_dir() {
+        return Err(format!(
+            "micro-test builds for {TARGET}, which this Rust toolchain lacks: rustup target add {TARGET}"
+        ));
+    }
+    Ok(())
+}
+
+/// A build and its boot.
+struct Run {
+    elf: PathBuf,
+    path: PathBuf,
+    log: String,
+    /// QEMU's exit status, which is the kernel's; None: it hung.
+    status: Option<i32>,
+}
+
+impl Run {
+    fn new(
+        name: &str,
+        programs: &[String],
+        fault: Option<&str>,
+        level: Option<&str>,
+    ) -> Result<Run> {
+        let dir = target_dir().join("micro");
+        fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
+        let mut build = cargo();
+        build
+            .args(["build", "--quiet", "--package", "gala_micro", "--profile", "micro"])
+            .args(["--target", TARGET])
+            .env("GALA_MICRO_PROGRAMS", programs.join(","))
+            .env_remove("GALA_MICRO_FAULT");
+        if let Some(fault) = fault {
+            build.env("GALA_MICRO_FAULT", fault);
+        }
+        if let Some(level) = level {
+            build.env("CARGO_PROFILE_MICRO_OPT_LEVEL", level);
+        }
+        if !build.status().map_err(|e| format!("cargo: {e}"))?.success() {
+            return Err("gala micro did not build for the board (above; a region that \"overflowed\" is the chip's real RAM or flash, micro/an505.ld)".into());
+        }
+        let elf = dir.join(format!("{name}.elf"));
+        let built = target_dir().join(TARGET).join("micro/gala-micro");
+        fs::copy(&built, &elf).map_err(|e| format!("copying {built:?} to {elf:?}: {e}"))?;
+
+        let path = dir.join(format!("{name}.log"));
+        let file = || fs::File::create(&path).map_err(|e| format!("writing {path:?}: {e}"));
+        let log = file()?;
+        let errors = log.try_clone().map_err(|e| format!("{path:?}: {e}"))?;
+        let mut qemu = Command::new(QEMU)
+            .args(["-M", "mps2-an505", "-display", "none", "-monitor", "none", "-serial", "stdio"])
+            .args(["-semihosting-config", "enable=on,target=native"])
+            .args(["-icount", "shift=3,sleep=off"])
+            .arg("-kernel")
+            .arg(&elf)
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(errors)
+            .spawn()
+            .map_err(|e| format!("{QEMU}: {e}"))?;
+        let start = Instant::now();
+        let waited = |e: io::Error| format!("waiting for {QEMU}: {e}");
+        let status = loop {
+            if let Some(status) = qemu.try_wait().map_err(waited)? {
+                // -1: a signal ended it.
+                break Some(status.code().unwrap_or(-1));
+            }
+            if start.elapsed() > LIMIT {
+                let _ = qemu.kill();
+                qemu.wait().map_err(waited)?;
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let log = fs::read(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
+        Ok(Run { elf, path, log: plain(&String::from_utf8_lossy(&log)), status })
+    }
+}
+
+/// The kernel's last line on a program.
+struct End<'a> {
+    status: &'a str,
+    /// Instructions, system calls, milliseconds, pages.
+    numbers: [u64; 4],
+}
+
+/// The log without the status bar (`gala_micro::bar`: from DECSC to DECRC)
+/// and the terminal's control sequences: what the programs and the kernel
+/// said. The file keeps them.
+fn plain(log: &str) -> String {
+    let mut out = String::with_capacity(log.len());
+    let mut parts = log.split('\x1b');
+    out.push_str(parts.next().unwrap_or(""));
+    let mut bar = false;
+    for part in parts {
+        let text = match part.as_bytes().first() {
+            Some(b'7') => {
+                bar = true;
+                ""
+            }
+            Some(b'8') => {
+                bar = false;
+                &part[1..]
+            }
+            Some(b'[') => part[1..]
+                .find(|c| matches!(c, '@'..='~'))
+                .and_then(|at| part.get(at + 2..))
+                .unwrap_or(""),
+            _ => part,
+        };
+        if !bar {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+fn end<'a>(log: &'a str, name: &str) -> Option<End<'a>> {
+    let start = format!("micro: {name}.exe: exit ");
+    let (status, rest) = log.lines().find_map(|l| l.strip_prefix(&start))?.split_once("; ")?;
+    let mut parts = rest.split(", ").map(|p| p.split(' ').next().and_then(|n| n.parse().ok()));
+    let mut next = || parts.next().flatten();
+    Some(End { status, numbers: [next()?, next()?, next()?, next()?] })
+}
+
+/// The most the kernel's stack held, and its size.
+fn stack(log: &str) -> Option<(u64, u64)> {
+    let line = log.lines().rfind(|l| l.contains(".exe: stack: "))?;
+    let mut words = line.split(": stack: ").nth(1)?.split(' ');
+    Some((words.next()?.parse().ok()?, words.nth(1)?.parse().ok()?))
+}
+
+/// Whether every program printed its ok line and exited 0, or what did not.
+fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
+    let mut rest = log;
+    for name in programs {
+        // What the log says of this program: up to the kernel's last line
+        // on it.
+        let Some(at) = rest.find(&format!("micro: {name}.exe: exit ")) else {
+            return Err(match status {
+                None => format!("{name}.exe did not end: stopped after {} s", LIMIT.as_secs()),
+                Some(s) => format!("the kernel ended in {name}.exe (QEMU's status {s})"),
+            });
+        };
+        let end =
+            end(&rest[at..], name).ok_or(format!("{name}.exe: its last line is cut short"))?;
+        if end.status != "0x0" {
+            return Err(format!("{name}.exe: exit {}", end.status));
+        }
+        let ok = if name == "hello" { "Hello from user mode!" } else { &format!("{name}: ok") };
+        // shootdown_test's goes on with a number.
+        if !rest[..at].lines().any(|l| l == ok || l.starts_with(&format!("{ok} "))) {
+            return Err(format!("{name}.exe exited 0 but did not print `{ok}`"));
+        }
+        rest = &rest[at..];
+    }
+    let (used, size) = stack(log).ok_or("the kernel did not say what its stack took")?;
+    if used + STACK_SPARE > size {
+        return Err(format!(
+            "the kernel's stack is too nearly full: {used} of {size} bytes (micro/sections.ld, BOARD_PAGES in micro/src/lib.rs)"
+        ));
+    }
+    match status {
+        Some(0) => Ok(()),
+        None => Err(format!("QEMU did not end: stopped after {} s", LIMIT.as_secs())),
+        Some(s) => Err(format!("every program passed, but QEMU ended with status {s}")),
+    }
+}
+
+/// What the image takes, by its symbols.
+#[derive(Default)]
+struct Sizes {
+    /// (address, size, name).
+    symbols: Vec<(u64, u64, String)>,
+    kernel: u64,
+    interpreter: u64,
+    library: u64,
+    constants: u64,
+    programs: u64,
+    ram: u64,
+}
+
+impl Sizes {
+    fn read(elf: &Path) -> Result<Sizes> {
+        let tool = |name: &str, args: &[&str]| {
+            let path = objcopy().with_file_name(name);
+            let out = Command::new(&path).args(args).arg(elf).output();
+            let out = out.map_err(|e| format!("{path:?} (the llvm-tools component): {e}"))?;
+            Ok::<_, String>(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let mut s = Sizes::default();
+        for line in tool("llvm-nm", &["--print-size", "--numeric-sort", "--demangle"])?.lines() {
+            // <address> <size> <type> <name>; without a size: a label.
+            let mut parts = line.splitn(4, ' ');
+            let number = |p: Option<&str>| p.and_then(|p| u64::from_str_radix(p, 16).ok());
+            let (Some(at), Some(size), Some(kind), Some(name)) =
+                (number(parts.next()), number(parts.next()), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if kind.eq_ignore_ascii_case("t") {
+                let owner = name.trim_start_matches(['<', '&', '[']);
+                *(if owner.starts_with("x64emu::") {
+                    &mut s.interpreter
+                } else if owner.starts_with("gala_micro::") {
+                    &mut s.kernel
+                } else {
+                    &mut s.library
+                }) += size;
+                s.symbols.push((at & !1, size, name.to_string()));
+            }
+        }
+        for line in tool("llvm-size", &["-A"])?.lines() {
+            let mut words = line.split_whitespace();
+            let (Some(name), Some(Ok(size))) = (words.next(), words.next().map(str::parse::<u64>))
+            else {
+                continue;
+            };
+            match name {
+                ".programs" => s.programs = size,
+                ".rodata" | ".vectors" => s.constants += size,
+                ".handler_stack" | ".data" | ".bss" => s.ram += size,
+                _ => {}
+            }
+        }
+        Ok(s)
+    }
+}
+
+/// The function of each code address in a fault's report.
+fn symbolize(log: &str, symbols: &[(u64, u64, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in
+        log.lines().filter(|l| l.starts_with("micro:   pc=")).flat_map(str::split_whitespace)
+    {
+        let Some((register, value)) = word.split_once("=0x") else { continue };
+        let Ok(at) = u64::from_str_radix(value, 16) else { continue };
+        let at = at & !1;
+        if let Some((start, _, name)) = symbols.iter().find(|s| (s.0..s.0 + s.1).contains(&at)) {
+            out.push(format!("  {register} is in {name}+{:#x}", at - start));
+        }
+    }
+    out
+}
+
+fn report(log: &str, s: &Sizes, programs: &[String]) {
+    println!("{:<16}{:>13}{:>9}{:>10}{:>7}", "program", "instructions", "calls", "ms", "pages");
+    for name in programs {
+        if let Some(End { numbers: [instructions, calls, ms, pages], .. }) = end(log, name) {
+            println!("{name:<16}{instructions:>13}{calls:>9}{ms:>10}{pages:>7}");
+        }
+    }
+    println!("(times at 8 ns an instruction of the chip's: not a measurement of a chip)");
+    let code = s.kernel + s.interpreter + s.library;
+    println!(
+        "flash: {} bytes of 4 MB: code {code} (kernel {}, with what is inlined into it; interpreter {}; Rust's libraries {}), constants {}, programs {}",
+        code + s.constants + s.programs,
+        s.kernel,
+        s.interpreter,
+        s.library,
+        s.constants,
+        s.programs
+    );
+    if let Some((used, size)) = stack(log) {
+        println!(
+            "RAM: {} bytes of 520 KB: static {} (the page pool in it), stack {size}, of which {used} were used",
+            s.ram + size,
+            s.ram
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PASS: &str = "\
+micro: gala micro: 2 programs\r
+Hello from user mode!\r
+micro: hello.exe: exit 0x0; 36 instructions, 2 system calls, 0 ms, 3 of 123 pages, 0 gaps\r
+micro: hello.exe: stack: 100 of 9000 bytes used at most so far\r
+vm_test: ok\r
+micro: vm_test.exe: exit 0x0; 43475 instructions, 33 system calls, 333 ms, 19 of 123 pages, 0 gaps\r
+micro: vm_test.exe: stack: 200 of 9000 bytes used at most so far\r
+micro: 2 programs ran, 0 failed\r
+";
+
+    fn fails(log: &str, status: Option<i32>, why: &str) {
+        let programs = ["hello".to_string(), "vm_test".to_string()];
+        let got = check(log, status, &programs).unwrap_err();
+        assert!(got.contains(why), "{got}");
+    }
+
+    #[test]
+    fn a_pass_needs_every_line_and_status() {
+        let programs = ["hello".to_string(), "vm_test".to_string()];
+        assert_eq!(check(PASS, Some(0), &programs), Ok(()));
+        assert_eq!(end(PASS, "vm_test").unwrap().numbers, [43475, 33, 333, 19]);
+        assert_eq!(stack(PASS), Some((200, 9000)));
+
+        fails(PASS, Some(1), "status 1");
+        fails(PASS, None, "did not end");
+        fails(&PASS.replace("vm_test: ok", "vm_test: FAILED"), Some(0), "did not print");
+        fails(&PASS.replace("Hello from", ""), Some(0), "hello.exe exited 0 but");
+        fails(&PASS.replace("vm_test.exe: exit 0x0", "vm_test.exe: exit 0x7"), Some(1), "exit 0x7");
+        fails(&PASS[..PASS.find("vm_test: ok").unwrap()], Some(1), "ended in vm_test.exe");
+        fails(&PASS[..PASS.find("vm_test: ok").unwrap()], None, "vm_test.exe did not end");
+        fails(&PASS.replace(" 200 of 9000", " 200 of 2000"), Some(0), "too nearly full");
+        fails("", Some(-1), "ended in hello.exe");
+    }
+
+    #[test]
+    fn the_status_bar_is_not_the_programs_output() {
+        let bar = "\x1b7\x1b[25;1H\x1b[0;7m FREE RAM 8 KB of 520 KB \x1b[0m\x1b8";
+        let log =
+            format!("\x1b[0m\x1b[2J\x1b[1;24r{}", PASS.replace("Hello", &format!("{bar}Hello")));
+        assert_eq!(plain(&log), PASS);
+        assert_eq!(plain("a\x1b[2"), "a");
+    }
+
+    #[test]
+    fn a_fault_names_its_functions() {
+        let symbols = [(0x1000_0200, 0x40, "gala_micro::board::main".to_string())];
+        let log = "micro:   pc=0x10000210 lr=0x10000235 xpsr=0x61000000 sp=0x3807ce38\r\n";
+        assert_eq!(
+            symbolize(log, &symbols),
+            ["  pc is in gala_micro::board::main+0x10", "  lr is in gala_micro::board::main+0x34"]
+        );
+    }
+}

@@ -2,15 +2,17 @@
 //!
 //! One table holds the names of the files and directories, another the open
 //! files; what a file holds is a store of `mem`'s. Files the board brings
-//! stay in flash and are read-only; what a program writes takes pages of its
-//! own pool and is gone with it. Names are ASCII, 39 characters at most: a
+//! stay in flash; the pages a program writes take frames of its own pool and
+//! are gone with it, unless the board asks for them (`Kernel::written`). Names are ASCII, 39 characters at most: a
 //! longer one is a gap when a file is to have it, and else one that does not
 //! exist.
 
-use super::names::{self, Text, granted, upper};
+use super::names::{self, FILE_RIGHTS, Text, granted, upper};
 use super::*;
 use crate::mem::Use;
 
+/// The volume's serial number: "gala".
+const SERIAL: u32 = 0x6761_6c61;
 const NODES: usize = 28;
 const OPENS: usize = 12;
 /// Directories being listed at the same time.
@@ -18,6 +20,8 @@ const SCANS: usize = 3;
 const NAME: usize = 39;
 
 const ROOT: u8 = 0;
+/// The store of the program's own file: `mount` makes it first.
+pub(super) const PROGRAM: u8 = 0;
 const NONE: u8 = u8::MAX;
 pub(super) const VOLUME: &[u8] = b"\\Device\\HarddiskVolume1";
 
@@ -28,7 +32,6 @@ pub(super) const EXECUTE: u32 = 0x20;
 const READ_ATTRIBUTES: u32 = 0x80;
 const WRITE_ATTRIBUTES: u32 = 0x100;
 const DELETE: u32 = 0x1_0000;
-const FILE_RIGHTS: [u32; 4] = [0x12_0089, 0x12_0116, 0x12_00a0, 0x1f_01ff];
 
 const READONLY: u8 = 0x01;
 const DIRECTORY: u8 = 0x10;
@@ -80,6 +83,8 @@ struct Node {
     attributes: u8,
     /// It goes when its last open file does.
     deleted: bool,
+    /// Not as the board brought it.
+    changed: bool,
     created: u64,
     written: u64,
 }
@@ -91,6 +96,7 @@ impl Node {
         store: NONE,
         attributes: 0,
         deleted: false,
+        changed: false,
         created: 0,
         written: 0,
     };
@@ -247,16 +253,24 @@ impl Files {
         scans: [Scan { open: NONE, stage: 0, last: Name::EMPTY, mask: Name::EMPTY }; SCANS],
     };
 
-    #[cfg(debug_assertions)]
-    pub fn audit(&self, is_object: impl Fn(u8) -> bool) {
+    /// Whether every open file is one object's and on a file, and every file
+    /// in a directory.
+    pub fn consistent(&self, objects: impl Fn(u8) -> usize) -> Result<(), &'static str> {
         for (n, o) in (0..).zip(&self.opens) {
-            assert_eq!(o.node != NONE, is_object(n), "open file {n}");
-            assert!(o.node == NONE || self.node(n).parent != NONE, "open file {n} on no file");
+            if objects(n) != usize::from(o.node != NONE) {
+                return Err("an open file without its object");
+            }
+            if o.node != NONE && self.node(n).parent == NONE {
+                return Err("an open file on a file that is gone");
+            }
         }
         for n in self.nodes.iter().filter(|n| n.parent != NONE) {
             let parent = &self.nodes[usize::from(n.parent)];
-            assert!(parent.parent != NONE && parent.store == NONE, "a file in no directory");
+            if parent.parent == NONE || parent.store != NONE {
+                return Err("a file in no directory");
+            }
         }
+        Ok(())
     }
 
     fn node(&self, open: u8) -> &Node {
@@ -416,16 +430,15 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self.files.nodes[usize::from(ROOT)] =
             Node { parent: ROOT, attributes: DIRECTORY, ..Node::FREE };
         self.put_file("Users\\Public", None).ok_or(FULL)?;
-        let program = self.put_file(self.name, Some(program)).ok_or(FULL)?;
-        // It runs: nobody writes to it.
-        self.space.hold(self.files.nodes[usize::from(program)].store, Use::Image);
+        self.put_file(self.name, Some(program)).ok_or(FULL)?;
+        self.space.hold(PROGRAM, Use::Image); // it runs: nobody writes to it
         for (path, bytes) in self.disk {
             self.put_file(path, Some(bytes)).ok_or(FULL)?;
         }
         Ok(())
     }
 
-    /// A read-only file (None: a directory) in flash and its directories.
+    /// A file in flash (None: a directory) and its directories.
     fn put_file(&mut self, path: &str, bytes: Option<&'a [u8]>) -> Option<u8> {
         let mut at = ROOT;
         let mut parts = path.split('\\').peekable();
@@ -443,8 +456,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 Some(_) => return None,
                 None => {
                     let name = Name::new(units)?;
-                    let attributes =
-                        if contents.is_some() { READONLY | ARCHIVE } else { DIRECTORY };
+                    let attributes = if contents.is_some() { ARCHIVE } else { DIRECTORY };
                     let node = self.files.add(at, name, attributes, 0).ok()?;
                     if let Some(bytes) = contents {
                         let size = u32::try_from(bytes.len()).ok()?;
@@ -458,10 +470,13 @@ impl<'a, P: Platform> Kernel<'a, P> {
         Some(at)
     }
 
-    /// The handle in the process parameters: C:\, open for listing.
+    /// The handle in the process parameters: C:\, open for listing. It is
+    /// the last one there can be: a program's own begin at the lowest.
     pub(super) fn current_directory(&mut self) -> Call<u64> {
-        let object = self.opened(ROOT, 0x10_0021, READ | WRITE, 0x20)?;
-        self.new_handle(object, 0x10_0021).ok_or(STATUS_INSUFFICIENT_RESOURCES)
+        const ACCESS: u32 = 0x10_0021;
+        let object = self.opened(ROOT, ACCESS, READ | WRITE, 0x20)?;
+        self.handles[MAX_HANDLES - 1] = Some(Handle { object, access: ACCESS });
+        Ok(4 * MAX_HANDLES as u64)
     }
 
     /// An open file on `node`: its object.
@@ -637,7 +652,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
                         self.remove(node);
                         return Err(STATUS_DISK_FULL);
                     };
-                    self.files.nodes[usize::from(node)].store = store;
+                    let new = &mut self.files.nodes[usize::from(node)];
+                    (new.store, new.changed) = (store, true);
                 }
                 (node, granted(access, FILE_RIGHTS))
             }
@@ -689,8 +705,36 @@ impl<'a, P: Platform> Kernel<'a, P> {
             return Err(STATUS_USER_MAPPED_FILE);
         }
         self.space.set_store_size(store, size)?;
-        self.files.node_mut(open).written = self.space.now;
+        self.touch(open);
         Ok(())
+    }
+
+    fn touch(&mut self, open: u8) {
+        let node = self.files.node_mut(open);
+        (node.written, node.changed) = (self.space.now, true);
+    }
+
+    /// The files the program made or changed, once it has ended, for a store
+    /// that outlives it: `each` gets the path below C:\\, the size and what
+    /// reads the contents from an offset on. (A file changed through a view
+    /// alone is not among them.)
+    pub fn written(&self, mut each: impl FnMut(&str, u32, &dyn Fn(u32, &mut [u8]))) {
+        for (i, n) in (0..).zip(&self.files.nodes) {
+            if n.parent == NONE || n.store == NONE || !n.changed {
+                continue;
+            }
+            let mut text = Text::EMPTY;
+            let mut path = [0u8; 200];
+            if self.files.path(i, false, &mut text).is_err() {
+                continue;
+            }
+            for (to, &c) in path.iter_mut().zip(text.units()) {
+                *to = c as u8; // names are ASCII
+            }
+            let path = path.get(1..text.units().len()).unwrap_or(&[]);
+            let read = |at: u32, out: &mut [u8]| self.space.store_read(n.store, at, out);
+            each(core::str::from_utf8(path).unwrap_or(""), self.space.store_size(n.store), &read);
+        }
     }
 
     // --- Reading and writing ----------------------------------------------------
@@ -742,7 +786,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self.files.opens[usize::from(open)].signaled = false;
         let (status, moved) = if write {
             self.write_store(store, offset, buffer, length)?;
-            self.files.node_mut(open).written = self.space.now;
+            self.touch(open);
             (STATUS_SUCCESS, length)
         } else if length != 0 && offset >= size {
             (STATUS_END_OF_FILE, 0)
@@ -791,8 +835,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         while done < length {
             let n = (length - done).min(chunk.len() as u32);
             let chunk = &mut chunk[..n as usize];
-            let read = self.space.read(buffer.wrapping_add(done.into()), chunk);
-            read.map_err(|_| STATUS_ACCESS_VIOLATION)?;
+            self.get_into(buffer.wrapping_add(done.into()), chunk)?;
             self.space.store_write(store, offset + done, chunk)?;
             done += n;
         }
@@ -884,6 +927,12 @@ impl<'a, P: Platform> Kernel<'a, P> {
             35 => {
                 b[0] = shown(node.attributes);
                 8
+            }
+            // FILE_ID_INFORMATION: the volume's serial number and the file's.
+            59 => {
+                b[..4].copy_from_slice(&SERIAL.to_le_bytes());
+                b[8] = i + 1;
+                24
             }
             _ => {
                 return self.no_class(0x11, class, "a file information class");
@@ -991,7 +1040,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let b: [u8; 20] = self.get(at)?;
         let root = u64_at(&b, 8).unwrap_or(0);
         let length = u32_at(&b, 16).unwrap_or(0);
-        if length == 0 || length % 2 != 0 || length > len - 20 {
+        if length == 0 || !length.is_multiple_of(2) || length > len - 20 {
             return Err(STATUS_INVALID_PARAMETER);
         }
         let mut path = Text::EMPTY;
@@ -1224,7 +1273,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let (len, least) = match class {
             // FILE_FS_VOLUME_INFORMATION: no label, a serial number.
             1 => {
-                put(8, 0x6761_6c61);
+                put(8, SERIAL);
                 (18, 24)
             }
             // FILE_FS_SIZE_INFORMATION: clusters of a page, of the pool.

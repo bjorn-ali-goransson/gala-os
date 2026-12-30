@@ -127,7 +127,7 @@ pub struct Region {
 }
 
 pub struct Space<'a> {
-    frames: &'a mut [Page],
+    pub frames: &'a mut [Page],
     owner: [u32; MAX_FRAMES],
     /// Frames of image pages no write has reached: a bit each (`store`).
     clean: u128,
@@ -173,7 +173,7 @@ fn valid_protect(p: u32) -> Option<u16> {
 }
 
 impl<'a> Space<'a> {
-    pub fn new(frames: &'a mut [Page]) -> Self {
+    pub const fn new(frames: &'a mut [Page]) -> Self {
         const NONE: Seg =
             Seg { start: 0, pages: 0, alloc: 0, alloc_protect: 0, protect: 0, kind: Kind::Private };
         Space {
@@ -194,6 +194,11 @@ impl<'a> Space<'a> {
 
     pub fn frames(&self) -> usize {
         self.frames.len().min(MAX_FRAMES)
+    }
+
+    /// Page frames in use now.
+    pub fn used(&self) -> usize {
+        self.used
     }
 
     // --- Segments ------------------------------------------------------
@@ -222,10 +227,17 @@ impl<'a> Space<'a> {
         self.count -= 1;
     }
 
-    /// Room for the segments one operation can add: it is checked before
-    /// anything changes, so an operation happens whole or not at all.
-    fn room(&self) -> Result<(), u32> {
-        if self.count + 2 <= MAX_SEGS { Ok(()) } else { Err(STATUS_INSUFFICIENT_RESOURCES) }
+    /// Room for the segments a change of [start, end) adds, one at each
+    /// end that is not a boundary already: it is checked before anything
+    /// changes, so an operation happens whole or not at all, and freeing a
+    /// whole allocation always finds room.
+    fn room(&self, start: u32, end: u32) -> Result<(), u32> {
+        let cut = |at| usize::from(self.seg(at).is_some_and(|s| s.start < at));
+        self.room_for(cut(start) + cut(end))
+    }
+
+    fn room_for(&self, more: usize) -> Result<(), u32> {
+        if self.count + more <= MAX_SEGS { Ok(()) } else { Err(STATUS_INSUFFICIENT_RESOURCES) }
     }
 
     /// A segment boundary at `vpn`.
@@ -309,6 +321,50 @@ impl<'a> Space<'a> {
         (u64::from(end) <= MAX_VPN).then_some(at)
     }
 
+    /// What is always true of a space (tests and debug builds; it changes
+    /// nothing).
+    pub fn consistent(&self) -> Result<(), &'static str> {
+        for (i, s) in self.segs().iter().enumerate() {
+            let before = i.checked_sub(1).map(|i| &self.segs[i]);
+            if s.pages == 0 || s.start == 0 || s.start.checked_add(s.pages).is_none() {
+                return Err("a segment of no pages or outside the space");
+            }
+            if before.is_some_and(|b| b.end() > s.start) {
+                return Err("segments out of order");
+            }
+            if before.is_some_and(|b| b.end() == s.start && b.same_state(s)) {
+                return Err("equal neighbours not joined");
+            }
+            let joined = before.is_some_and(|b| b.end() == s.start && b.alloc == s.alloc);
+            if s.start != s.alloc && !joined {
+                return Err("a segment without its allocation");
+            }
+        }
+        let held = |o: &&u32| **o != 0;
+        if self.used != self.owner.iter().filter(held).count() {
+            return Err("the count of frames in use is wrong");
+        }
+        for (i, o) in self.owner.iter().enumerate().filter(|(_, o)| held(o)) {
+            if self.owner[..i].contains(o) {
+                return Err("a page with two frames");
+            }
+            if !store::is_page(*o) && self.seg(*o).is_none_or(|s| s.protect == 0) {
+                return Err("a frame of a page that is not committed");
+            }
+        }
+        for m in self.tlb.iter().flatten() {
+            let frame = self.frame_of(m.vpn);
+            let same = match m.source {
+                Source::Frame(i) => frame == Some(i.into()),
+                _ => frame.is_none(),
+            };
+            if !same || self.seg(m.vpn).is_none_or(|s| s.protect != m.protect) {
+                return Err("a stale translation");
+            }
+        }
+        Ok(())
+    }
+
     // --- The memory system calls ----------------------------------------
 
     /// NtAllocateVirtualMemory: (base, size) as it rounds them.
@@ -325,7 +381,8 @@ impl<'a> Space<'a> {
             || wanted & !(MEM_COMMIT | MEM_RESERVE | MEM_RESET) != 0
             || (wanted & MEM_RESET != 0 && wanted != MEM_RESET)
         {
-            return Err(STATUS_INVALID_PARAMETER);
+            let reset = wanted & MEM_RESET != 0; // it goes alone
+            return Err(if reset { STATUS_INVALID_PARAMETER } else { STATUS_INVALID_PARAMETER_5 });
         }
         let end = base.checked_add(size).ok_or(STATUS_INVALID_PARAMETER_4)?;
         if size == 0 || end > USER_TOP {
@@ -340,7 +397,6 @@ impl<'a> Space<'a> {
             }
             return Ok((base, u64::from(end - start) << 12));
         }
-        self.room()?;
         if wanted & MEM_RESERVE != 0 || base == 0 {
             let (start, end) = if base == 0 {
                 let start = self.find_free(end).ok_or(STATUS_NO_MEMORY)?;
@@ -354,15 +410,18 @@ impl<'a> Space<'a> {
             if !self.is_free(start, end) {
                 return Err(STATUS_CONFLICTING_ADDRESSES);
             }
+            self.room_for(1)?;
             self.map(start, end - start, start, protect, committed, Kind::Private);
             return Ok((u64::from(start) << 12, u64::from(end - start) << 12));
         }
         let start = (base >> 12) as u32;
         match self.in_one_allocation(start, end) {
-            Some(s) if s.kind == Kind::Private => {}
-            Some(s) => return Err(self.commit_in_view(&s, protect)),
-            None => return Err(STATUS_CONFLICTING_ADDRESSES),
+            // KUSER_SHARED_DATA stays the kernel's.
+            Some(s) if s.kind == Kind::Private && s.alloc != KUSER => {}
+            Some(s) if s.kind != Kind::Private => return Err(self.commit_in_view(&s, protect)),
+            _ => return Err(STATUS_CONFLICTING_ADDRESSES),
         }
+        self.room(start, end)?;
         self.set(start, end, committed);
         Ok((u64::from(start) << 12, u64::from(end - start) << 12))
     }
@@ -401,7 +460,7 @@ impl<'a> Space<'a> {
             end.and_then(vpn).ok_or(STATUS_INVALID_PARAMETER)?
         };
         self.in_one_allocation(start, end).ok_or(STATUS_UNABLE_TO_FREE_VM)?;
-        self.room()?;
+        self.room(start, end)?;
         self.set(start, end, 0);
         if kind == MEM_RELEASE {
             self.split(start);
@@ -446,7 +505,7 @@ impl<'a> Space<'a> {
             new = store::view_protection(&first, new)?;
         }
         let old = self.shown_protect(&first, start);
-        self.room()?;
+        self.room(start, end)?;
         self.set(start, end, new);
         Ok((u64::from(start) << 12, u64::from(end - start) << 12, old.into()))
     }
@@ -502,7 +561,7 @@ impl<'a> Space<'a> {
         }
         self.map(start, pages, start, EXECUTE_WRITECOPY, READONLY, Kind::Image);
         for s in image.sections() {
-            self.room().map_err(|_| "it has too many sections")?;
+            self.room_for(2).map_err(|_| "it has too many sections")?;
             let from = start + (s.rva >> 12);
             self.set(from, from + s.size.div_ceil(PAGE as u32), section_protect(s.flags));
         }
@@ -515,7 +574,7 @@ impl<'a> Space<'a> {
     pub fn take_guard(&mut self, addr: u64) -> bool {
         let Some(page) = vpn(addr) else { return false };
         match self.seg(page).copied() {
-            Some(s) if s.protect & GUARD != 0 && self.room().is_ok() => {
+            Some(s) if s.protect & GUARD != 0 && self.room(page, page + 1).is_ok() => {
                 self.set(page, page + 1, s.protect & !GUARD);
                 true
             }
@@ -624,6 +683,8 @@ impl<'a> Space<'a> {
     pub fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
         let offset = addr as usize % PAGE;
         if offset + data.len() > PAGE {
+            // The first page that refuses is the fault's.
+            self.frame_for_write(addr)?;
             let mut at = PAGE - offset;
             while at < data.len() {
                 self.frame_for_write(addr.wrapping_add(at as u64))?;
