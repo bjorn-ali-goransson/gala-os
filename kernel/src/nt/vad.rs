@@ -128,6 +128,17 @@ pub fn view_protection(max: u32, new: u32, image: bool) -> Result<u32, NtStatus>
     Ok((new & !0xff) | base)
 }
 
+/// A page as `Vad::at` finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct At {
+    pub state: PageState,
+    /// Its reservation's kind (`MEM_PRIVATE`, `MEM_MAPPED`, `MEM_IMAGE`).
+    pub kind: u32,
+    /// The addresses of the pages around it in the same state, its own
+    /// among them.
+    pub run: core::ops::Range<u64>,
+}
+
 /// State of a run of pages inside an allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageState {
@@ -616,6 +627,15 @@ impl Vad {
         a.set(first, count, PageState { committed: true, protect })
             .map_err(|_| NtStatus::NO_MEMORY)?;
         Ok((old, start, end - start))
+    }
+
+    /// The page containing `addr`, if it is in a reservation, and the pages
+    /// around it in the same state: all a page fault asks, in one search.
+    pub fn at(&self, addr: u64) -> Option<At> {
+        let a = &self.allocs[self.index_of(addr)?];
+        let r = a.run_at((addr - a.base) / PAGE);
+        let start = a.base + r.start * PAGE;
+        Some(At { state: r.state, kind: a.kind, run: start..start + r.pages * PAGE })
     }
 
     /// State of the page containing `addr`, if it is in a reservation.

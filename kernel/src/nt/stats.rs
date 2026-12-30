@@ -63,6 +63,14 @@ pub fn faulted(kind: FaultKind, ns: u64) {
     FAULTS.add(kind as usize, ns);
 }
 
+/// Pages mapped with a section's page a fault was at (`section::resident`).
+static AROUND: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Counts `pages` mapped around a faulted one.
+pub fn mapped_around(pages: u64) {
+    AROUND.fetch_add(pages, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether service `name` mostly sleeps (its time is waiting, not work).
 pub const fn is_wait(name: &str) -> bool {
     // By hand, to run at build time (`syscalls`' WAITS).
@@ -147,6 +155,8 @@ impl core::fmt::Display for Breakdown {
             let comma = if i == 0 { "" } else { "," };
             write!(out, "{comma} {count} {name} in {}.{} ms", ns / 1_000_000, ns / 100_000 % 10)?;
         }
+        let around = AROUND.load(core::sync::atomic::Ordering::Relaxed);
+        write!(out, "; {around} pages mapped with a section's before a fault of their own")?;
         Ok(())
     }
 }

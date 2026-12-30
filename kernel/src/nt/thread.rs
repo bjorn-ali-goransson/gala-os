@@ -672,10 +672,10 @@ pub(in crate::nt) fn arm_debug_regs(
     (armed, refused)
 }
 
-/// A fault of the running thread made `page` (or found it): an image page
-/// stays among its last ones (`section::FaultHolds`). Nothing for a
-/// kernel thread. Called with no lock held but the fault's own.
-pub fn hold_fault_page(page: &super::section::SectionPage) {
+/// A fault of the running thread brought an image page in: it stays while
+/// it is among the thread's last ones (`section::FaultHolds`). Nothing for
+/// a kernel thread. Called with no lock held.
+pub fn hold_fault_page(page: super::section::Hold) {
     if let Some(me) = current() {
         let let_go = page.hold_in(&mut as_thread(&me).image_holds.lock());
         drop(let_go);
@@ -2557,27 +2557,28 @@ mod tests {
         call.leave();
         assert!(call.get().is_none());
         // Read while it is written: every word is of the call whose number
-        // it comes with.
-        let stop = std::sync::atomic::AtomicBool::new(false);
+        // it comes with. The writer goes on until the reader has met a
+        // thousand calls, however the two are scheduled (or gives up after
+        // very many: then `get` finds none).
+        let met = AtomicU32::new(0);
         std::thread::scope(|s| {
-            s.spawn(|| {
-                for n in (1..2000u32).cycle() {
+            let writer = s.spawn(|| {
+                for n in (1..2000u32).cycle().take(200_000_000) {
                     call.enter(n, &regs(u64::from(n)));
                     call.leave();
-                    if stop.load(Ordering::Relaxed) {
-                        break;
+                    if met.load(Ordering::Relaxed) == 1000 {
+                        return true;
                     }
                 }
+                false
             });
-            let mut seen = 0;
-            for _ in 0..200_000 {
+            while met.load(Ordering::Relaxed) < 1000 && !writer.is_finished() {
                 if let Some((number, read)) = call.get() {
                     assert_eq!(read.to_words(), regs(u64::from(number)).to_words());
-                    seen += 1;
+                    met.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            stop.store(true, Ordering::Relaxed);
-            assert!(seen > 0, "never read a call in progress");
+            assert!(writer.join().unwrap(), "calls in progress are not found");
         });
     }
 

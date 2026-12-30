@@ -601,13 +601,23 @@ pub fn page_address(node: NodeId, index: usize) -> Option<usize> {
     with_pages(|fs| fs.page_address(node, index)).ok()
 }
 
-/// The address of mapped file `node`'s page `index` if it is in memory
-/// now; nothing is made or read in. Only the file system's lock is taken
-/// and nothing is delivered (`with_fs` delivers change notifications,
-/// which write user memory), so it may be called under a process's views
-/// lock (`section::Section::frame_is`).
-pub fn resident_page_address(node: NodeId, index: usize) -> Option<usize> {
-    FS.lock().as_ref()?.resident_page_address(node, index)
+/// Calls `f` with the index and address of each page of mapped file `node`
+/// among `pages` that is in memory now; nothing is made or read in. Only
+/// the file system's lock is taken and nothing is delivered (`with_fs`
+/// delivers change notifications, which write user memory), so it may be
+/// called under a process's views lock (`section::resident`).
+pub fn resident_pages(
+    node: NodeId,
+    pages: core::ops::Range<usize>,
+    mut f: impl FnMut(usize, usize),
+) {
+    let fs = FS.lock();
+    let Some(fs) = fs.as_ref() else { return };
+    for index in pages {
+        if let Some(addr) = fs.resident_page_address(node, index) {
+            f(index, addr);
+        }
+    }
 }
 
 pub fn fs_status(e: FsError) -> NtStatus {

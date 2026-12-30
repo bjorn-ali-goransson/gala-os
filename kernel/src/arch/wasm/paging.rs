@@ -148,8 +148,24 @@ impl UserSpace {
         unported("UserSpace::map_zero_page")
     }
 
+    pub fn look(&mut self, _virt: u64) -> crate::mm::paging::Leaf {
+        crate::mm::paging::Leaf::Absent
+    }
+
     pub fn is_mapped(&mut self, _virt: u64) -> bool {
         false
+    }
+
+    pub const FAULT_AROUND: usize = 1;
+
+    pub fn map_around(
+        &mut self,
+        _virt: u64,
+        _frames: &[Option<Frame>],
+        _touched: usize,
+        _flags: PageFlags,
+    ) -> Result<u64, PagingError> {
+        unported("UserSpace::map_around")
     }
 
     pub fn next_mapped(&mut self, _virt: u64, _end: u64) -> Option<u64> {

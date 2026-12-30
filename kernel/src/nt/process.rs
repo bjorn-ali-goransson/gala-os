@@ -4,6 +4,7 @@
 use super::platform;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::AtomicUsize;
 
 use super::layout::{self, peb};
 use super::object::{HandleTable, KObject, ObjectBody, ObjectRef};
@@ -59,6 +60,10 @@ pub struct Core {
     /// Mapped section views (lock order: `views`, then `vad`, then the
     /// space's own lock).
     pub views: IrqMutex<Vec<super::section::View>>,
+    /// The place in `views` of the view the last fault was in, looked at
+    /// first by the next (`section::resident`); whatever it says, the view
+    /// there is checked.
+    pub(super) last_view: AtomicUsize,
     /// Thread objects of the live threads.
     threads: IrqMutex<Vec<ObjectRef>>,
     /// Threads created so far (each thread's `ordinal`).
@@ -1286,6 +1291,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             space: IrqMutex::named("process.space", Some(space)),
             vad: IrqMutex::new(vad),
             views: IrqMutex::new(Vec::new()),
+            last_view: AtomicUsize::new(0),
             threads: IrqMutex::new(Vec::new()),
             threads_created: core::sync::atomic::AtomicU32::new(0),
             exit_status: IrqMutex::new(None),
@@ -1602,6 +1608,7 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
             space: IrqMutex::named("process.space", Some(space)),
             vad: IrqMutex::new(bare.vad),
             views: IrqMutex::new(Vec::new()),
+            last_view: AtomicUsize::new(0),
             threads: IrqMutex::new(Vec::new()),
             threads_created: core::sync::atomic::AtomicU32::new(0),
             exit_status: IrqMutex::new(None),
@@ -1923,27 +1930,29 @@ fn simd_status(mxcsr: u32, compat: bool) -> NtStatus {
 /// interpreter (`abi::UserTrap`).
 fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
     let vector = frame.vector();
-    crate::events::emit(
-        crate::events::Category::Fault,
-        "fault",
-        format_args!(
-            r#""pid":{},"vector":{vector},"rip":{},"cr2":{},"error":{}"#,
-            current().map_or(0, |p| p.id),
-            frame.ip(),
-            cr2.unwrap_or(0),
-            frame.error_code()
-        ),
-    );
+    let process = current();
+    let pid = process.as_ref().map_or(0, |p| p.id);
+    if crate::events::enabled(crate::events::Category::Fault) {
+        crate::events::emit(
+            crate::events::Category::Fault,
+            "fault",
+            format_args!(
+                r#""pid":{pid},"vector":{vector},"rip":{},"cr2":{},"error":{}"#,
+                frame.ip(),
+                cr2.unwrap_or(0),
+                frame.error_code()
+            ),
+        );
+    }
     if super::syscalls::tracing() {
         info!(
-            "trace: pid {} fault: vector {vector} at rip {:#x} (cr2 {:#x}, error {:#x})",
-            current().map_or(0, |p| p.id),
+            "trace: pid {pid} fault: vector {vector} at rip {:#x} (cr2 {:#x}, error {:#x})",
             frame.ip(),
             cr2.unwrap_or(0),
             frame.error_code()
         );
     }
-    if let (Some(access), Some(addr), Some(process)) = (frame.page_fault_access(), cr2, current()) {
+    if let (Some(access), Some(addr), Some(process)) = (frame.page_fault_access(), cr2, &process) {
         let kind = match access {
             platform::FaultAccess::Execute => AccessKind::Execute,
             platform::FaultAccess::Write => AccessKind::Write,
@@ -1957,14 +1966,14 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
         // repairing the register (nt::traceimports). Before the fault is
         // resolved, because the trap page is reserved on purpose:
         // resolving it could only deny it.
-        if frame.trace_imports(&process, addr, kind == AccessKind::Execute) {
+        if frame.trace_imports(process, addr, kind == AccessKind::Execute) {
             return;
         }
-        match vm::resolve_fault(&process, addr, kind) {
+        match vm::resolve_fault(process, addr, kind) {
             vm::Fault::Resolved => return, // retry the instruction
             vm::Fault::Raise(status) => {
-                if !frame.deliver(&process, status, cr2) {
-                    frame.keep_note(&process, status, cr2);
+                if !frame.deliver(process, status, cr2) {
+                    frame.keep_note(process, status, cr2);
                     warn!(
                         "user exception: {:#x} at {} {:#x} (cr2 {addr:#x})",
                         status.0,
@@ -1990,8 +1999,8 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
             // who wrote the address and the thread resumes at the
             // instruction after the write, so a program that never asked
             // to be watched is never told that it was (`nt::watch`).
-            if let Some(process) = current()
-                && super::watch::took(&process, frame)
+            if let Some(process) = &process
+                && super::watch::took(process, frame)
             {
                 return;
             }
@@ -2005,8 +2014,8 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
             // with STATUS_STACK_BUFFER_OVERRUN, its crash report naming
             // where and the log the code.
             let status = NtStatus::STACK_BUFFER_OVERRUN;
-            if let Some(process) = current() {
-                frame.keep_note(&process, status, None);
+            if let Some(process) = &process {
+                frame.keep_note(process, status, None);
             }
             warn!(
                 "user exception: fast fail (code {}) at {} {:#x}: the process ends, no handler runs",
@@ -2031,13 +2040,11 @@ fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
         }
         TrapKind::PageFault | TrapKind::Other => NtStatus::ACCESS_VIOLATION,
     };
-    if let Some(process) = current()
-        && frame.deliver(&process, status, cr2)
-    {
-        return;
-    }
-    if let Some(process) = current() {
-        frame.keep_note(&process, status, cr2);
+    if let Some(process) = &process {
+        if frame.deliver(process, status, cr2) {
+            return;
+        }
+        frame.keep_note(process, status, cr2);
     }
     warn!(
         "user exception: {} at {} {:#x} (cr2 {:#x}, error {:#x})",
@@ -2145,6 +2152,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
             space: IrqMutex::named("process.space", Some(space)),
             vad: IrqMutex::new(a.vad),
             views: IrqMutex::new(a.views),
+            last_view: AtomicUsize::new(0),
             threads: IrqMutex::new(Vec::new()),
             threads_created: AtomicU32::new(a.threads_created),
             exit_status: IrqMutex::new(None),

@@ -22,6 +22,11 @@ use memmap::RegionKind;
 pub const PAGE_SIZE: u64 = 4096;
 
 static FRAMES: IrqMutex<Option<FrameAllocator<'static>>> = IrqMutex::new(None);
+/// The allocator's free and managed frames as the last holder of its lock
+/// left them: every fault asks whether memory is short (`frame_stats`), and
+/// the lock is the allocations'.
+static FREE: AtomicU64 = AtomicU64::new(0);
+static MANAGED: AtomicU64 = AtomicU64::new(0);
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 /// Virtual address at which all RAM is direct-mapped.
@@ -61,8 +66,20 @@ pub fn init(info: &BootInfo) -> Result<(), InitError> {
             alloc.claim(range.base / PAGE_SIZE, (range.base + range.len).div_ceil(PAGE_SIZE));
         }
     }
-    *FRAMES.lock() = Some(alloc);
+    set_frames(alloc);
     Ok(())
+}
+
+/// The machine's frames, from now on.
+fn set_frames(alloc: FrameAllocator<'static>) {
+    let mut frames = FRAMES.lock();
+    publish(&alloc);
+    *frames = Some(alloc);
+}
+
+fn publish(alloc: &FrameAllocator<'static>) {
+    FREE.store(alloc.free_frames(), Ordering::Relaxed);
+    MANAGED.store(alloc.total_frames(), Ordering::Relaxed);
 }
 
 /// The ranges of the bootloader's memory the kernel took back
@@ -163,7 +180,7 @@ pub fn init_hosted(hhdm_offset: u64, size: u64, bitmap: &'static mut [u64]) {
     HHDM_OFFSET.store(hhdm_offset, Ordering::Relaxed);
     let usable =
         memmap::MemoryRegion { base: PAGE_SIZE, len: size - PAGE_SIZE, kind: RegionKind::Usable };
-    *FRAMES.lock() = Some(FrameAllocator::from_memory_map(bitmap, [usable], &[]));
+    set_frames(FrameAllocator::from_memory_map(bitmap, [usable], &[]));
 }
 
 /// Host unit tests (`arch::soft_space`): the frames are the test
@@ -174,11 +191,15 @@ pub fn init_hosted(hhdm_offset: u64, size: u64, bitmap: &'static mut [u64]) {
 pub fn init_identity_for_tests(base: u64, len: u64, bitmap: &'static mut [u64]) {
     HHDM_OFFSET.store(0, Ordering::Relaxed);
     let usable = memmap::MemoryRegion { base, len, kind: RegionKind::Usable };
-    *FRAMES.lock() = Some(FrameAllocator::from_memory_map(bitmap, [usable], &[]));
+    set_frames(FrameAllocator::from_memory_map(bitmap, [usable], &[]));
 }
 
 fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator<'static>) -> R) -> Option<R> {
-    FRAMES.lock().as_mut().map(f)
+    let mut frames = FRAMES.lock();
+    let alloc = frames.as_mut()?;
+    let result = f(alloc);
+    publish(alloc);
+    Some(result)
 }
 
 /// Allocates one physical frame for `use_` (counted per use: `frame_uses`),
@@ -362,9 +383,9 @@ pub fn double_frees() -> u64 {
 /// `(free, managed)` frames: the second is the machine's memory, not the
 /// span the bitmap covers (ARCHITECTURE "Physical memory"). The commit
 /// limit, both pool quotas and KUSER_SHARED_DATA's NumberOfPhysicalPages
-/// are this figure.
+/// are this figure. Two loads, no lock.
 pub fn frame_stats() -> (u64, u64) {
-    with_frames(|a| (a.free_frames(), a.total_frames())).unwrap_or((0, 0))
+    (FREE.load(Ordering::Relaxed), MANAGED.load(Ordering::Relaxed))
 }
 
 /// Frames the bitmap spans: one past the highest physical page, holes

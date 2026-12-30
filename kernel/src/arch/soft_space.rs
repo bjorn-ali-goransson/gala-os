@@ -228,6 +228,13 @@ impl<M: Mirror> SoftSpace<M> {
         self.map_zeroed(virt / PAGE_SIZE * PAGE_SIZE, 1, flags)
     }
 
+    pub fn look(&mut self, virt: u64) -> crate::mm::paging::Leaf {
+        match self.is_mapped(virt) {
+            true => crate::mm::paging::Leaf::Mapped,
+            false => crate::mm::paging::Leaf::Absent,
+        }
+    }
+
     pub fn is_mapped(&mut self, virt: u64) -> bool {
         self.pages.contains_key(&(virt / PAGE_SIZE * PAGE_SIZE))
     }
@@ -316,6 +323,31 @@ impl<M: Mirror> SoftSpace<M> {
         flags.borrowed = true;
         let page = check_user(virt)?;
         self.insert(page, Page { frame, flags, borrowed: true })
+    }
+
+    /// A fault maps its own page alone: gala-um's every page is an mmap of
+    /// its own, which costs what the fault it might save does and counts
+    /// towards the host's limit of mappings.
+    pub const FAULT_AROUND: usize = 1;
+
+    /// Maps `frames`, a section's from the page at `virt` on, where nothing
+    /// is (the kernel's `map_around`); returns how many.
+    pub fn map_around(
+        &mut self,
+        virt: u64,
+        frames: &[Option<Frame>],
+        _touched: usize,
+        flags: PageFlags,
+    ) -> Result<u64, PagingError> {
+        let mut count = 0;
+        for (i, frame) in frames.iter().enumerate() {
+            let page = virt + i as u64 * PAGE_SIZE;
+            if let (Some(frame), false) = (*frame, self.is_mapped(page)) {
+                self.map_borrowed(page, frame, flags)?;
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     /// Kernel API compatibility (a kernel handover's page list; no host
