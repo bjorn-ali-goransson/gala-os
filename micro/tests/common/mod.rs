@@ -5,7 +5,9 @@
 use gala_micro::kernel::{Kernel, Outcome, Platform};
 use gala_micro::mem::PAGE;
 use std::any::Any;
+use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+use std::sync::Once;
 
 /// xorshift64*.
 pub struct Rng(u64);
@@ -129,13 +131,41 @@ pub fn run(exe: &[u8], pages: usize, limit: u64) -> Result<(Option<Outcome>, Str
     Ok((outcome, String::from_utf8_lossy(&host.out).into_owned()))
 }
 
+thread_local! {
+    /// While `quietly` runs: where it panicked.
+    static PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// `f`, its panic kept for `text` instead of printed.
 pub fn quietly<T>(f: impl FnOnce() -> T) -> Result<T, Box<dyn Any + Send>> {
-    catch_unwind(AssertUnwindSafe(f))
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let usual = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let quiet = PANIC.with_borrow_mut(|p| {
+                let place = info.location().map(|l| format!("{}:{}", l.file(), l.line()));
+                p.as_mut().map(|p| *p = place.unwrap_or_default()).is_some()
+            });
+            if !quiet {
+                usual(info);
+            }
+        }));
+    });
+    PANIC.set(Some(String::new()));
+    let r = catch_unwind(AssertUnwindSafe(f));
+    let place = PANIC.take().unwrap_or_default();
+    r.map_err(|e| {
+        if e.is::<Asleep>() {
+            return e;
+        }
+        let s = e.downcast_ref::<&str>().map(|s| (*s).to_owned());
+        let s = s.or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_default();
+        Box::new(format!("{s} at {place}"))
+    })
 }
 
 pub fn text(e: &(dyn Any + Send)) -> String {
-    let s = e.downcast_ref::<&str>().map(|s| (*s).to_owned());
-    s.or_else(|| e.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic".into())
+    e.downcast_ref::<String>().cloned().unwrap_or_default()
 }
 
 /// The shortest list still failing that leaving out operations finds.

@@ -425,6 +425,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             if let Some(i) = ready {
                 last = i;
                 self.turn(i);
+                debug_assert_eq!(self.consistent(), Ok(()));
             } else if next_time.is_some() {
                 self.platform.idle(next_time);
             } else {
@@ -560,6 +561,45 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self.exit = Some(status);
     }
 
+    /// What is always true between two turns (debug builds): every
+    /// reference counted, none kept by nobody, and no thread waiting for
+    /// what has happened already.
+    fn consistent(&self) -> Result<(), &'static str> {
+        self.space.consistent()?;
+        let threads = || self.threads.iter().flatten();
+        for (n, o) in self.objects.iter().enumerate() {
+            let here = |&&i: &&u8| usize::from(i) == n;
+            let waits = threads().filter_map(|t| t.wait.as_ref());
+            let refs = self.handles.iter().flatten().map(|h| &h.object).filter(here).count()
+                + threads().map(|t| &t.object).filter(here).count()
+                + waits.flat_map(|w| &w.objects[..w.count]).filter(here).count();
+            if usize::from(o.refs) != refs {
+                return Err("an object's references are miscounted");
+            }
+            if (refs == 0) != matches!(o.body, Body::Free) {
+                return Err("an object without a body or a free one with one");
+            }
+            let running = threads().any(|t| usize::from(t.object) == n);
+            if let Body::Thread { exit, .. } = o.body
+                && exit.is_none() != running
+            {
+                return Err("a thread's object does not say whether it runs");
+            }
+        }
+        for w in threads().filter_map(|t| t.wait.as_ref()).filter(|w| w.count > 0) {
+            let mut objects = w.objects[..w.count].iter();
+            let over = if w.all {
+                objects.all(|&o| self.is_signaled(o))
+            } else {
+                objects.any(|&o| self.is_signaled(o))
+            };
+            if over {
+                return Err("a thread waits for what has happened");
+            }
+        }
+        Ok(())
+    }
+
     // --- Objects and handles -------------------------------------------------
 
     fn new_object(&mut self, body: Body) -> Option<u8> {
@@ -617,7 +657,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// There is no object namespace: a named object is a gap.
     fn unnamed(&mut self, attributes: u64) -> Call<()> {
-        if attributes != 0 && self.get_u64(attributes + 0x10)? != 0 {
+        if attributes != 0 && self.get_u64(attributes.wrapping_add(0x10))? != 0 {
             self.gap("a named object");
             return Err(STATUS_NOT_SUPPORTED);
         }
@@ -1050,7 +1090,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     fn create_thread(&mut self, out: u64, access: u32, process: u64, rsp: u64) -> Call<()> {
         let mut args = [0; 4];
         for (n, arg) in (0..).zip(&mut args) {
-            *arg = self.get_u64(rsp + 0x28 + 8 * n)?;
+            *arg = self.get_u64(rsp.wrapping_add(0x28 + 8 * n))?;
         }
         let [client_id, context, initial_teb, suspended] = args;
         self.own_process(process)?;
@@ -1066,7 +1106,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         debug_assert!(u16_at(&c, 0x38).is_some());
         let mut stack = [0; 3];
         for (n, v) in (2..).zip(&mut stack) {
-            *v = self.get_u64(initial_teb + 8 * n)?;
+            *v = self.get_u64(initial_teb.wrapping_add(8 * n))?;
         }
         let object = self
             .new_object(Body::Thread { tid: 0, exit: None })
@@ -1114,7 +1154,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     ) -> Call<()> {
         let (object, slot) = self.thread(i, handle)?;
         if class != 0 {
-            self.unknown(0x2500 + class, "a thread information class");
+            self.unknown(0x2500u32.wrapping_add(class), "a thread information class");
             return Err(STATUS_INVALID_INFO_CLASS);
         }
         let Body::Thread { tid, exit } = self.objects[usize::from(object)].body else {
@@ -1135,7 +1175,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
     fn query_process(&mut self, h: u64, class: u32, out: u64, room: u32, ret: u64) -> Call<()> {
         self.own_process(h)?;
         if class != 0 {
-            self.unknown(0x1900 + class, "a process information class");
+            self.unknown(0x1900u32.wrapping_add(class), "a process information class");
             return Err(STATUS_INVALID_INFO_CLASS);
         }
         // PROCESS_BASIC_INFORMATION.
@@ -1164,7 +1204,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             return self.answer(out, room, ret, &b);
         }
         if class != 5 {
-            self.unknown(0x3600 + class, "a system information class");
+            self.unknown(0x3600u32.wrapping_add(class), "a system information class");
             return Err(STATUS_INVALID_INFO_CLASS);
         }
         // SYSTEM_PROCESS_INFORMATION (0x100 bytes), then a
@@ -1211,7 +1251,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self.own_process(process)?;
         if class as u32 != 0 {
             // No file is mapped whose name could be asked for.
-            self.unknown(0x2300 + class as u32, "a memory information class");
+            self.unknown(0x2300u32.wrapping_add(class as u32), "a memory information class");
             return Err(STATUS_INVALID_INFO_CLASS);
         }
         let r = self.space.query(address)?;
