@@ -1099,6 +1099,7 @@ fn udp(from: SocketAddrV4, to: SocketAddrV4, mac: [u8; 6], data: &[u8]) -> Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smoltcp::socket::AnySocket;
 
     const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
     const ROUTER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
@@ -1175,14 +1176,11 @@ mod tests {
 
         /// What both ends of each connection are at, for a failure.
         fn state(&self) -> String {
-            use smoltcp::socket::Socket;
+            let one = |t: &tcp::Socket| {
+                format!("{} send {} receive {}", t.state(), t.send_queue(), t.recv_queue())
+            };
             let ends = |s: &SocketSet| -> Vec<String> {
-                let one = |s: &Socket| match s {
-                    Socket::Tcp(t) => {
-                        format!("{} send {} receive {}", t.state(), t.send_queue(), t.recv_queue())
-                    }
-                };
-                s.iter().map(|(_, s)| one(s)).collect()
+                s.iter().filter_map(|(_, s)| tcp::Socket::downcast(s)).map(one).collect()
             };
             let host = |c: &Connection| match &c.side {
                 Side::Connecting(_) => "connecting".to_string(),
