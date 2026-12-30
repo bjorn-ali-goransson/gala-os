@@ -29,7 +29,7 @@ mod host {
             let _ = std::io::stdout().write_all(bytes);
         }
         fn idle(&mut self, until: Option<u64>) {
-            let wait = until.unwrap_or(0).saturating_sub(self.now());
+            let wait = until.unwrap_or(u64::MAX).saturating_sub(self.now());
             std::thread::sleep(Duration::from_nanos(wait.min(10_000_000) * 100));
         }
     }

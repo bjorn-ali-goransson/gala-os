@@ -272,7 +272,9 @@ fn plain(log: &str) -> String {
 
 fn end<'a>(log: &'a str, name: &str) -> Option<End<'a>> {
     let start = format!("micro: {name}: exit ");
-    let (status, rest) = log.lines().find_map(|l| l.strip_prefix(&start))?.split_once("; ")?;
+    // Not always a line of its own: vi leaves the cursor where it was.
+    let line = log.get(log.find(&start)? + start.len()..)?.lines().next()?;
+    let (status, rest) = line.split_once("; ")?;
     let mut parts = rest.split(", ").map(|p| p.split(' ').next().and_then(|n| n.parse().ok()));
     let mut next = || parts.next().flatten();
     Some(End { status, numbers: [next()?, next()?, next()?, next()?] })

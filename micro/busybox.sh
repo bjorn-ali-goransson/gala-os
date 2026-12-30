@@ -36,13 +36,19 @@ fi
 export SOURCE_DATE_EPOCH=1700000000 KBUILD_BUILD_TIMESTAMP='@1700000000'
 cd "$tmp/busybox-1.36.1"
 make -s allnoconfig >/dev/null
-for name in STATIC LFS BUSYBOX SHOW_USAGE ECHO CAT LS UNAME VI \
-	FEATURE_LS_FILETYPES FEATURE_LS_SORTFILES FEATURE_VI_COLON \
-	FEATURE_VI_COLON_EXPAND FEATURE_VI_YANKMARK FEATURE_VI_SEARCH \
-	FEATURE_VI_DOT_CMD FEATURE_VI_READONLY FEATURE_VI_SETOPTS \
-	FEATURE_VI_SET FEATURE_VI_WIN_RESIZE FEATURE_VI_UNDO; do
-	sed -i "s/^# CONFIG_$name is not set\$/CONFIG_$name=y/" .config
+options="STATIC LFS BUSYBOX SHOW_USAGE ECHO CAT LS UNAME VI
+	FEATURE_LS_FILETYPES FEATURE_LS_SORTFILES FEATURE_VI_COLON
+	FEATURE_VI_COLON_EXPAND FEATURE_VI_YANKMARK FEATURE_VI_SEARCH
+	FEATURE_VI_DOT_CMD FEATURE_VI_READONLY FEATURE_VI_SETOPTS
+	FEATURE_VI_SET FEATURE_VI_WIN_RESIZE FEATURE_VI_UNDO"
+# An option appears once what it depends on is set: three times suffice.
+for pass in 1 2 3; do
+	for name in $options; do
+		sed -i "s/^# CONFIG_$name is not set\$/CONFIG_$name=y/" .config
+	done
 	yes '' | make -s oldconfig >/dev/null
+done
+for name in $options; do
 	grep -qx "CONFIG_$name=y" .config || { echo "no option $name" >&2; exit 1; }
 done
 make -s -j2 CC="$cc" HOSTCC=gcc EXTRA_CFLAGS=-g0 EXTRA_LDFLAGS=-Wl,--build-id=none busybox >"$tmp/log" 2>&1 ||
