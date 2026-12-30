@@ -189,10 +189,17 @@ impl<'a> Space<'a> {
         self.count -= 1;
     }
 
-    /// Room for the segments one operation can add: it is checked before
-    /// anything changes, so an operation happens whole or not at all.
-    fn room(&self) -> Result<(), u32> {
-        if self.count + 2 <= MAX_SEGS { Ok(()) } else { Err(STATUS_INSUFFICIENT_RESOURCES) }
+    /// Room for the segments a change of [start, end) adds, one at each
+    /// end that is not a boundary already: it is checked before anything
+    /// changes, so an operation happens whole or not at all, and freeing a
+    /// whole allocation always finds room.
+    fn room(&self, start: u32, end: u32) -> Result<(), u32> {
+        let cut = |at| usize::from(self.seg(at).is_some_and(|s| s.start < at));
+        self.room_for(cut(start) + cut(end))
+    }
+
+    fn room_for(&self, more: usize) -> Result<(), u32> {
+        if self.count + more <= MAX_SEGS { Ok(()) } else { Err(STATUS_INSUFFICIENT_RESOURCES) }
     }
 
     /// A segment boundary at `vpn`.
@@ -275,6 +282,50 @@ impl<'a> Space<'a> {
         Some(at)
     }
 
+    /// What is always true of a space (tests and debug builds; it changes
+    /// nothing).
+    pub fn consistent(&self) -> Result<(), &'static str> {
+        for (i, s) in self.segs().iter().enumerate() {
+            let before = i.checked_sub(1).map(|i| &self.segs[i]);
+            if s.pages == 0 || s.start == 0 || s.start.checked_add(s.pages).is_none() {
+                return Err("a segment of no pages or outside the space");
+            }
+            if before.is_some_and(|b| b.end() > s.start) {
+                return Err("segments out of order");
+            }
+            if before.is_some_and(|b| b.end() == s.start && b.same_state(s)) {
+                return Err("equal neighbours not joined");
+            }
+            let joined = before.is_some_and(|b| b.end() == s.start && b.alloc == s.alloc);
+            if s.start != s.alloc && !joined {
+                return Err("a segment without its allocation");
+            }
+        }
+        let held = |o: &&u32| **o != 0;
+        if self.used != self.owner.iter().filter(held).count() {
+            return Err("the count of frames in use is wrong");
+        }
+        for (i, o) in self.owner.iter().enumerate().filter(|(_, o)| held(o)) {
+            if self.owner[..i].contains(o) {
+                return Err("a page with two frames");
+            }
+            if self.seg(*o).is_none_or(|s| s.protect == 0) {
+                return Err("a frame of a page that is not committed");
+            }
+        }
+        for m in self.tlb.iter().flatten() {
+            let frame = self.owner.iter().position(|&o| o == m.vpn);
+            let same = match m.source {
+                Source::Frame(i) => frame == Some(i.into()),
+                _ => frame.is_none(),
+            };
+            if !same || self.seg(m.vpn).is_none_or(|s| s.protect != m.protect) {
+                return Err("a stale translation");
+            }
+        }
+        Ok(())
+    }
+
     // --- The memory system calls ----------------------------------------
 
     /// NtAllocateVirtualMemory: (base, size) as it rounds them.
@@ -306,7 +357,6 @@ impl<'a> Space<'a> {
             }
             return Ok((base, u64::from(end - start) << 12));
         }
-        self.room()?;
         if wanted & MEM_RESERVE != 0 || base == 0 {
             let (start, end) = if base == 0 {
                 let start = self.find_free(end).ok_or(STATUS_NO_MEMORY)?;
@@ -320,14 +370,17 @@ impl<'a> Space<'a> {
             if !self.is_free(start, end) {
                 return Err(STATUS_CONFLICTING_ADDRESSES);
             }
+            self.room_for(1)?;
             self.map(start, end - start, start, protect, committed, Kind::Private);
             return Ok((u64::from(start) << 12, u64::from(end - start) << 12));
         }
         let start = (base >> 12) as u32;
         match self.in_one_allocation(start, end) {
-            Some(s) if s.kind == Kind::Private => {}
+            // KUSER_SHARED_DATA stays the kernel's.
+            Some(s) if s.kind == Kind::Private && s.alloc != KUSER => {}
             _ => return Err(STATUS_CONFLICTING_ADDRESSES),
         }
+        self.room(start, end)?;
         self.set(start, end, committed);
         Ok((u64::from(start) << 12, u64::from(end - start) << 12))
     }
@@ -366,7 +419,7 @@ impl<'a> Space<'a> {
             end.and_then(vpn).ok_or(STATUS_INVALID_PARAMETER)?
         };
         self.in_one_allocation(start, end).ok_or(STATUS_UNABLE_TO_FREE_VM)?;
-        self.room()?;
+        self.room(start, end)?;
         self.set(start, end, 0);
         if kind == MEM_RELEASE {
             self.split(start);
@@ -407,7 +460,7 @@ impl<'a> Space<'a> {
         if first.kind == Kind::Image && matches!(new & 0xff, 0x04 | 0x40) {
             new = new & !0xff | (new & 0xff) << 1; // an image's writable pages are its own copies
         }
-        self.room()?;
+        self.room(start, end)?;
         self.set(start, end, new);
         Ok((u64::from(start) << 12, u64::from(end - start) << 12, first.protect.into()))
     }
@@ -458,7 +511,7 @@ impl<'a> Space<'a> {
         }
         self.map(start, pages, start, EXECUTE_WRITECOPY, READONLY, Kind::Image);
         for s in image.sections() {
-            self.room().map_err(|_| "it has too many sections")?;
+            self.room_for(2).map_err(|_| "it has too many sections")?;
             let protect = match (s.flags >> 29 & 1 != 0, s.flags >> 31 != 0) {
                 (false, false) => READONLY,
                 (false, true) => WRITECOPY,
@@ -477,7 +530,7 @@ impl<'a> Space<'a> {
     pub fn take_guard(&mut self, addr: u64) -> bool {
         let Some(page) = vpn(addr) else { return false };
         match self.seg(page).copied() {
-            Some(s) if s.protect & GUARD != 0 && self.room().is_ok() => {
+            Some(s) if s.protect & GUARD != 0 && self.room(page, page + 1).is_ok() => {
                 self.set(page, page + 1, s.protect & !GUARD);
                 true
             }
@@ -599,6 +652,8 @@ impl<'a> Space<'a> {
     pub fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
         let offset = addr as usize % PAGE;
         if offset + data.len() > PAGE {
+            // The first page that refuses is the fault's.
+            self.frame_for_write(addr)?;
             let mut at = PAGE - offset;
             while at < data.len() {
                 self.frame_for_write(addr.wrapping_add(at as u64))?;
