@@ -72,6 +72,7 @@ user/                   freestanding Windows programs and DLLs (x86_64-pc-window
   <dll>/                gala's system DLLs ("gala's system DLLs" below)
   bin/                  the built test binaries, checked in (`cargo xtask export-tests`)
 um/                     gala-um: Windows programs in a Linux process (docs/GALA_UM.md)
+galavm/                 gala's own virtual machine program (KVM, Windows Hypervisor Platform)
 kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
 kernel/x64jit/          x86-64 to ARM64 translation ("The x64 JIT on ARM64")
 wasm/                   gala in WebAssembly: the module's exports, wasm/js its loader and page (docs/GALA_WEB.md) [unsafe allowed]
@@ -632,8 +633,8 @@ bootloader and the machine at once (its options are listed at the top of
     that there is one; 0x40000000, with the name `galavmgalavm`, by
     which the kernel knows that the boot phase port is there
     (`arch::bootphase`); and 0x40000010, with the rates of the TSC and
-    the APIC timer in kHz, as KVM and VMware give them, which the kernel
-    then need only check (`clockcal::confirms`).
+    the APIC timer in kHz, as VMware and QEMU on KVM give them, which
+    the kernel then need only check (`clockcal::confirms`).
   - **Memory ahead of the guest on WHP** (`Filler`): a page that the
     guest is the first to touch costs an exit to Windows, which finds,
     clears and maps it. So a thread gives the partition all of its RAM
@@ -705,9 +706,9 @@ bootloader and the machine at once (its options are listed at the top of
   write (the file is opened unshared on Windows, locked on Linux); where
   galavm may not write the file, the disk is read-only. A write is
   answered once the host's file system has it, a flush once it is on the
-  host's disk (`File::sync_data`): the end of the guest or of galavm
-  loses nothing that was answered, a crash of the host what was not
-  flushed. The file's failures are I/O errors to the guest, and the
+  host's disk (`File::sync_data`): what was answered survives the end of
+  the guest and of galavm, and what was flushed also a crash of the
+  host. The file's failures are I/O errors to the guest, and the
   first 8 are logged. `--append persist` keeps C: on it ("Disk").
 - **The network** (`net/`; `--net internet|lan`): a virtio-net card on a
   network of its own, and the router that joins that to the host's
@@ -726,12 +727,13 @@ bootloader and the machine at once (its options are listed at the top of
   - **What the guest reaches**: with `internet` public addresses alone
     (`public`, after RFC 6890's list of special-purpose ones), because
     whoever uses the guest's desktop need not be who the host belongs
-    to. With `lan` also the networks around the host, and the host's own
+    to. A host that has a public address itself is reachable at it.
+    With `lan` also the networks around the host, and the host's own
     services (its 127.0.0.1) at the router's address. Loopback,
     multicast and broadcast addresses and the rest of the guest's own
     network lead nowhere. `--net-map <address>:<port>=<address>:<port>`
-    has an address and port of the guest's network lead to one of the
-    host's choosing, whatever the reach.
+    makes an address and port of the guest's network (the first) stand
+    for one that the host can reach (the second), whatever the reach.
   - **TCP**: the guest's connection ends at galavm, where `smoltcp`
     answers for every address, and goes on as one of the host's, which
     is made first: the guest's SYN waits (`Side::Connecting`) until the
@@ -744,15 +746,16 @@ bootloader and the machine at once (its options are listed at the top of
     acknowledges nothing for 120 s is taken to be gone.
   - **UDP**: a port of the guest's has one socket of the host's, whoever
     it writes to, and only those it wrote to can answer. The socket goes
-    when nothing came or went for 120 s. Datagrams to broadcast and
-    multicast addresses go nowhere. An answer is dropped if it is over
-    1472 bytes, more than a frame holds, or if over 1024 frames wait for
-    the guest.
+    when nothing came or went for 120 s. Datagrams to multicast
+    addresses and to any that ends in .255 (taken for a broadcast) go
+    nowhere, without a line in the log. An answer is dropped if it is
+    over 1472 bytes, more than a frame holds, or if over 1024 frames
+    wait for the guest.
   - **DNS**: queries to .3 go to the host's own servers with either
     reach: resolv.conf's on Linux, on Windows those of the adapters that
     are up, the lowest metric first (`net/servers.rs`), looked up again
     when 5 s old. A query that comes again from the same port goes to
-    the next server.
+    the next server. An answer is waited for 10 s (`DNS_IDLE`).
   - **From outside**: `--net-forward <address>:<port>=<port>` sends the
     connections and datagrams that come to an address of the host's to a
     port of the guest's, which sees them come from the router. Port 0
@@ -764,8 +767,9 @@ bootloader and the machine at once (its options are listed at the top of
   - **Limits**: no IPv6 for the guest; of IP only TCP, UDP and pings of
     the router and DNS; fragments are not put together.
 - **Events and samples**: `--events <file>` keeps the kernel's event
-  stream (port 0xe9), unbuffered, so the file has the guest's last word
-  when galavm is killed. `--samples <n>` adds a profiler's samples to it
+  stream (port 0xe9; the kernel's `events=` option says of what),
+  unbuffered, so the file has the guest's last word when galavm is
+  killed. With it, `--samples <n>` adds a profiler's samples
   (`samples.rs`): n times a second every processor is made to leave the
   guest, and where it was becomes a `sample` event as the kernel's own
   are (OBSERVABILITY "Event stream"), with up to 16 return addresses in
@@ -809,7 +813,7 @@ bootloader and the machine at once (its options are listed at the top of
   QEMU: a disk scenario its earlier boots and the look at its disks
   afterwards, a network scenario the client that connects to it and the
   pages that the host serves. `galavm-test --list` names the scenarios
-  it can run, and why not the others (`not_yet`). `whp.rs` has no
+  it takes, and why not the others (`not_yet`). `whp.rs` has no
   automated test: CI's Windows job builds and lints it, but its runner
   has no hypervisor.
 - **The screen** (`screen.rs`; `--screen <width>x<height>`): 32-bit
@@ -845,9 +849,9 @@ bootloader and the machine at once (its options are listed at the top of
   time.
 - **Input** (`input.rs`; a machine with a screen has it): the i8042
   gala polls, with a keyboard (scan code set 1) and a wheel mouse
-  behind it. The window and the monitor put events in one queue, in
-  order; they become bytes as the guest reads, so no 16-byte buffer
-  overflows. The window's mouse is not captured: a PS/2 mouse says only
+  behind it. The window, the monitor and RDP clients put events in one
+  queue, in order; they become bytes as the guest reads, so no 16-byte
+  buffer overflows. The window's mouse is not captured: a PS/2 mouse says only
   how far it moved, so when the host's pointer comes over the picture
   the guest's is pushed into the top left corner and followed from
   there, one pixel for one. Moves are merged only when neither axis
@@ -28774,10 +28778,9 @@ registers lavapipe.
   switch ports); the other card stays on the host's amdgpu, which is
   where Linux's reference results come from. The BAR is resized before
   binding (`resource0_resize` in sysfs: 15 for 32 GiB).
-- **QEMU, not galavm**: galavm's KVM backend has no PCI devices at all
-  (`galavm/src/devices.rs`: configuration reads answer all ones), no
-  VFIO, no MSI routing and no UEFI to run the card's option ROM
-  (`galavm/src/kvm.rs` is memory, processors and port I/O). VFIO could
+- **QEMU, not galavm**: galavm's PCI bus takes only galavm's own virtio
+  devices (`galavm/src/pci.rs`), and it has no VFIO, no MSI routing and
+  no UEFI to run the card's option ROM. VFIO could
   be added to it later (the container, group and device fds, BARs as
   memory slots, interrupts through irqfd); nothing needs it now. QEMU:
   q35, OVMF, `-accel kvm -cpu host`, the card on its own PCIe root port
