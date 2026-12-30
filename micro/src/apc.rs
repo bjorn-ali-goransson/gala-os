@@ -55,6 +55,26 @@ impl Queue {
         self.0.iter().flatten().any(|a| a.is_for(i, special))
     }
 
+    /// What is always true between two turns: an APC's thread runs, its
+    /// timer is one, and the queue has no holes.
+    pub fn consistent(
+        &self,
+        runs: impl Fn(usize) -> bool,
+        is_timer: impl Fn(u8) -> bool,
+    ) -> Result<(), &'static str> {
+        if self.0.is_sorted_by_key(Option::is_none)
+            && self
+                .0
+                .iter()
+                .flatten()
+                .all(|a| runs(a.thread.into()) && a.timer.is_none_or(&is_timer))
+        {
+            Ok(())
+        } else {
+            Err("an APC of a thread or a timer that is gone")
+        }
+    }
+
     /// The timer is set again, cancelled or gone.
     pub fn forget_timer(&mut self, object: u8) {
         while self.take(|a| a.timer == Some(object)).is_some() {}

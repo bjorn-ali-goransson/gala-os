@@ -1,0 +1,428 @@
+//! gala micro on a board: what every Cortex-M33 board shares. Start-up,
+//! faults and panics, the kernel's stack, and the run of the programs in
+//! flash. A board's module supplies
+//!
+//! - `init()`: its clocks, its console and its timer;
+//! - `write_byte(u8)`: the console;
+//! - `now() -> u64`: 100 ns since the start, never going back;
+//! - `idle(until: Option<u64>)`: sleep until then, or less;
+//! - `exit(ok: bool) -> !`: the run's end.
+//!
+//! The processor starts on the vector table's stack, which stays the fault
+//! handlers' own (MSP); the kernel runs on the process stack (PSP). Each
+//! has its limit register, so a stack that overflows faults before it
+//! writes anything, and the handler can still say so.
+
+#[cfg(not(feature = "rp2350"))]
+mod an505;
+#[cfg(feature = "rp2350")]
+mod rp2350;
+#[cfg_attr(feature = "rp2350", allow(dead_code))]
+mod systick;
+
+#[cfg(not(feature = "rp2350"))]
+use an505 as chip;
+#[cfg(feature = "rp2350")]
+use rp2350 as chip;
+
+use core::arch::{asm, naked_asm};
+use core::cell::UnsafeCell;
+use core::fmt::Write;
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use gala_micro::BOARD_PAGES;
+use gala_micro::bar::Bar;
+use gala_micro::kernel::{Kernel, Platform};
+use gala_micro::mem::{PAGE, Page};
+
+/// A Windows program in flash.
+struct Program {
+    name: &'static str,
+    file: &'static [u8],
+}
+
+// `PROGRAMS` and `NTDLL`, made by build.rs.
+include!(concat!(env!("OUT_DIR"), "/programs.rs"));
+
+/// What the stack holds where nothing has used it.
+const PAINT: u32 = 0x6761_6c61;
+
+// --- The processor ------------------------------------------------------
+
+/// Reads a register of the chip.
+fn read(register: usize) -> u32 {
+    // SAFETY: callers pass the address of a memory-mapped register, never
+    // of memory Rust knows, and none of the registers read here is harmed
+    // by a read.
+    unsafe { (register as *const u32).read_volatile() }
+}
+
+/// Writes a register of the chip.
+fn write(register: usize, value: u32) {
+    // SAFETY: as `read`; no register written here moves memory or the
+    // stack.
+    unsafe { (register as *mut u32).write_volatile(value) }
+}
+
+/// Interrupts masked (PRIMASK) while it lives.
+struct Masked(u32);
+
+impl Masked {
+    fn new() -> Self {
+        let before: u32;
+        // SAFETY: masking interrupts touches no memory; not `nomem`, so
+        // that no access moves out of the masked part.
+        unsafe { asm!("mrs {}, primask", "cpsid i", out(reg) before) };
+        Masked(before)
+    }
+}
+
+impl Drop for Masked {
+    fn drop(&mut self) {
+        // SAFETY: puts PRIMASK back as `new` found it.
+        unsafe { asm!("msr primask, {}", in(reg) self.0) };
+    }
+}
+
+fn wait_for_interrupt() {
+    // SAFETY: a hint; it returns at the next interrupt.
+    unsafe { asm!("dsb", "wfi") };
+}
+
+type Handler = unsafe extern "C" fn();
+
+union Vector {
+    code: Handler,
+    word: u32,
+}
+
+unsafe extern "C" {
+    // Addresses the linker script gives (sections.ld).
+    static __handler_stack_top: u32;
+    static __stack_bottom: u32;
+    static __stack_top: u32;
+    static __data_start: u32;
+    static __bss_end: u32;
+    static __flash_start: u32;
+    static __flash_end: u32;
+}
+
+#[repr(C, align(512))]
+struct Vectors {
+    stack: *const u32,
+    exceptions: [Vector; 15],
+    interrupts: [Vector; 64],
+}
+
+// SAFETY: a constant table in flash that only the processor reads.
+unsafe impl Sync for Vectors {}
+
+const FAULT: Vector = Vector { code: fault_entry };
+
+/// The vector table (Armv8-M ARM, B3.30). No board enables an interrupt of
+/// its own; one that comes all the same is reported as a fault.
+#[unsafe(link_section = ".vectors")]
+#[used]
+static VECTORS: Vectors = Vectors {
+    stack: &raw const __handler_stack_top,
+    exceptions: [
+        Vector { code: reset },
+        FAULT, // NMI
+        FAULT, // HardFault
+        FAULT, // MemManage
+        FAULT, // BusFault
+        FAULT, // UsageFault
+        FAULT, // SecureFault
+        Vector { word: 0 },
+        Vector { word: 0 },
+        Vector { word: 0 },
+        FAULT, // SVCall
+        FAULT, // DebugMonitor
+        Vector { word: 0 },
+        FAULT, // PendSV
+        Vector { code: systick::handler },
+    ],
+    interrupts: [FAULT; 64],
+};
+
+/// The first code to run: memory as Rust expects it, the stack painted,
+/// the two stacks and their limits; then `main`. In assembly because Rust
+/// has no memory to stand on yet.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn reset() {
+    naked_asm!(
+        // The handlers' stack. A boot ROM may have left another limit.
+        "movs r0, #0",
+        "msr msplim, r0",
+        "ldr r0, =__handler_stack_top",
+        "msr msp, r0",
+        "ldr r0, =__handler_stack_bottom",
+        "msr msplim, r0",
+        // VTOR.
+        "ldr r0, ={vtor}",
+        "ldr r1, ={vectors}",
+        "str r1, [r0]",
+        // .data out of flash.
+        "ldr r0, =__data_start",
+        "ldr r1, =__data_end",
+        "ldr r2, =__data_load",
+        "2: cmp r0, r1",
+        "bhs 3f",
+        "ldr r3, [r2], #4",
+        "str r3, [r0], #4",
+        "b 2b",
+        // .bss.
+        "3: ldr r0, =__bss_start",
+        "ldr r1, =__bss_end",
+        "movs r3, #0",
+        "4: cmp r0, r1",
+        "bhs 5f",
+        "str r3, [r0], #4",
+        "b 4b",
+        // The kernel's stack, which starts where .bss ends.
+        "5: ldr r1, =__stack_top",
+        "ldr r3, ={paint}",
+        "6: cmp r0, r1",
+        "bhs 7f",
+        "str r3, [r0], #4",
+        "b 6b",
+        "7: movs r0, #0",
+        "msr psplim, r0",
+        "msr psp, r1",
+        "ldr r0, =__stack_bottom",
+        "msr psplim, r0",
+        "movs r0, #2", // CONTROL.SPSEL: this code runs on PSP
+        "msr control, r0",
+        "isb",
+        "bl {main}",
+        "udf #0",
+        ".ltorg",
+        vtor = const 0xe000_ed08u32,
+        vectors = sym VECTORS,
+        paint = const PAINT,
+        main = sym main,
+    )
+}
+
+// --- The run --------------------------------------------------------------
+
+/// The page pool: the program's memory.
+struct Pool(UnsafeCell<[Page; BOARD_PAGES]>);
+
+// SAFETY: `main` alone takes it, once.
+unsafe impl Sync for Pool {}
+
+static POOL: Pool = Pool(UnsafeCell::new([[0; PAGE]; BOARD_PAGES]));
+
+struct Board;
+
+impl Platform for Board {
+    fn now(&mut self) -> u64 {
+        chip::now()
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| chip::write_byte(b));
+    }
+    fn idle(&mut self, until: Option<u64>) {
+        chip::idle(until);
+    }
+}
+
+/// The console, for the kernel's own lines.
+struct Console;
+
+impl Write for Console {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        s.bytes().for_each(chip::write_byte);
+        Ok(())
+    }
+}
+
+macro_rules! log {
+    ($($arg:tt)*) => {
+        // The console's writes do not fail.
+        let _ = write!(Console, "micro: {}\r\n", format_args!($($arg)*));
+    };
+}
+
+/// The program that runs, from 1 (0: none), for the report of a fault.
+static RUNNING: AtomicU32 = AtomicU32::new(0);
+
+fn running() -> &'static str {
+    let n = RUNNING.load(Relaxed) as usize;
+    n.checked_sub(1).and_then(|n| PROGRAMS.get(n)).map_or("no program", |p| p.name)
+}
+
+/// The kernel's stack: the most bytes ever used, and its size.
+fn stack_use() -> (usize, usize) {
+    let (bottom, top) = (&raw const __stack_bottom, &raw const __stack_top);
+    let words = (top as usize - bottom as usize) / 4;
+    // SAFETY: the stack's own words, all of them initialized by `reset`;
+    // volatile, as the part in use changes behind the compiler's back.
+    let unused = (0..words).take_while(|&n| unsafe { bottom.add(n).read_volatile() } == PAINT);
+    (words * 4 - unused.count() * 4, words * 4)
+}
+
+extern "C" fn main() -> ! {
+    // Each fault to its own handler, not all to HardFault (SHCSR).
+    const SHCSR: usize = 0xe000_ed24;
+    write(SHCSR, read(SHCSR) | 0b1111 << 16);
+    chip::init();
+
+    // The addresses alone.
+    let at = |symbol: *const u32| symbol as usize;
+    let flash = at(&raw const __flash_end) - at(&raw const __flash_start);
+    let data = at(&raw const __bss_end) - at(&raw const __data_start);
+    let programs: usize = PROGRAMS.iter().map(|p| p.file.len()).sum();
+    log!(
+        "gala micro: {} programs ({programs} bytes) in {flash} bytes of flash; {BOARD_PAGES} pages for the program, {} bytes of other data, {} of stack",
+        PROGRAMS.len(),
+        data - BOARD_PAGES * PAGE,
+        stack_use().1
+    );
+    trip();
+
+    // SAFETY: the one reference to it; `main` runs once.
+    let pool = unsafe { &mut *POOL.0.get() };
+    let mut failed = 0;
+    let mut board = Board;
+    let mut bar = Bar::new(&mut board, 520);
+    for (n, program) in PROGRAMS.iter().enumerate() {
+        RUNNING.store(n as u32 + 1, Relaxed);
+        let mut kernel = Kernel::new(pool, &mut bar);
+        if let Some(file) = NTDLL {
+            kernel.ntdll(file);
+        }
+        let outcome = kernel.run(program.name, program.file);
+        failed += u32::from(outcome.status != 0);
+        let (used, size) = stack_use();
+        log!("{}: stack: {used} of {size} bytes used at most so far", program.name);
+    }
+    RUNNING.store(0, Relaxed);
+    log!("{} programs ran, {failed} failed", PROGRAMS.len());
+    chip::exit(failed == 0)
+}
+
+/// A build with GALA_MICRO_FAULT=<panic|stack|fault> breaks on purpose:
+/// `cargo xtask micro-test` reads the reports.
+fn trip() {
+    // Opaque, so that the rest of such a build is the ordinary one.
+    match core::hint::black_box(option_env!("GALA_MICRO_FAULT")) {
+        Some("panic") => panic!("on purpose"),
+        Some("stack") => {
+            #[allow(unconditional_recursion)]
+            fn deeper(n: u32) -> u32 {
+                core::hint::black_box([n; 64])[n as usize % 64] + deeper(n + 1)
+            }
+            deeper(0);
+        }
+        // Nothing is there on either board.
+        Some("fault") => {
+            read(0xf000_0000);
+        }
+        _ => {}
+    }
+}
+
+// --- What a failure leaves behind -------------------------------------------
+
+/// Set by the first report: a failure inside a report ends the run.
+static REPORTING: AtomicU32 = AtomicU32::new(0);
+
+fn first_report() {
+    if REPORTING.swap(1, Relaxed) != 0 {
+        log!("a failure while reporting a failure");
+        chip::exit(false);
+    }
+}
+
+fn say_context() {
+    let (used, size) = stack_use();
+    log!("  while running {}; stack: {used} of {size} bytes used at most", running());
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    first_report();
+    let (file, line) = info.location().map_or(("?", 0), |l| (l.file(), l.line()));
+    log!("kernel panic at {file}:{line}: {}", info.message());
+    say_context();
+    chip::exit(false)
+}
+
+/// Every fault and unexpected exception: the registers it interrupted, for
+/// `fault`.
+#[unsafe(naked)]
+unsafe extern "C" fn fault_entry() {
+    naked_asm!(
+        "tst lr, #4", // EXC_RETURN.SPSEL: the stack its frame is on
+        "ite eq",
+        "mrseq r0, msp",
+        "mrsne r0, psp",
+        "push {{r4-r11}}",
+        "mov r1, sp",
+        "bl {fault}",
+        "udf #0",
+        fault = sym fault,
+    )
+}
+
+/// Reports the exception that is active: `frame` is what the processor
+/// stacked, `saved` r4 to r11.
+unsafe extern "C" fn fault(frame: *const [u32; 8], saved: &[u32; 8]) -> ! {
+    first_report();
+    let exception: u32;
+    // SAFETY: reads a register.
+    unsafe { asm!("mrs {}, ipsr", out(reg) exception, options(nomem, nostack)) };
+    // Armv8-M ARM, D1.2: the fault status and address registers.
+    let [cfsr, hfsr, mmfar, bfar, sfsr, sfar] =
+        [0x28, 0x2c, 0x34, 0x38, 0xe4, 0xe8].map(|r| read(0xe000_ed00 + r));
+    let name = match exception {
+        2 => "NMI",
+        3 => "HardFault",
+        4 => "MemManage fault",
+        5 => "BusFault",
+        6 => "UsageFault",
+        7 => "SecureFault",
+        _ => "unexpected exception",
+    };
+    log!("kernel {name} (exception {exception})");
+    for (bits, what) in [
+        (cfsr & 0xff, "a memory protection violation"),
+        (cfsr >> 8 & 1, "an instruction fetch the bus refused"),
+        (cfsr >> 9 & 1, "an access the bus refused, precise"),
+        (cfsr >> 10 & 1, "an access the bus refused, some instructions before pc"),
+        (cfsr >> 16 & 1, "an undefined instruction"),
+        (cfsr >> 17 & 1, "a jump to an address without the Thumb bit"),
+        (cfsr >> 19 & 1, "a coprocessor or FPU instruction with none enabled"),
+        (cfsr >> 20 & 1, "STACK OVERFLOW: the stack reached its limit"),
+        (cfsr >> 24 & 1, "an unaligned access"),
+        (cfsr >> 25 & 1, "a division by zero"),
+        (hfsr >> 30 & 1, "a fault while no fault handler could run"),
+        (sfsr & 0x7f, "a violation of the secure state's rules"),
+    ] {
+        if bits != 0 {
+            log!("  {what}");
+        }
+    }
+    // The registers' frame was not written if the stack had no room.
+    let (bottom, top) = (&raw const __stack_bottom as usize, &raw const __stack_top as usize);
+    let on_stack = frame as usize >= bottom && frame as usize + 32 <= top;
+    let overflow = cfsr >> 20 & 1 != 0;
+    if on_stack && !(overflow && frame as usize - bottom < 8) {
+        // SAFETY: 32 bytes of the kernel's stack, checked above.
+        let [r0, r1, r2, r3, r12, lr, pc, xpsr] = unsafe { frame.read() };
+        log!("  pc={pc:#010x} lr={lr:#010x} xpsr={xpsr:#010x} sp={:#010x}", frame as usize + 32);
+        log!("  r0={r0:#010x} r1={r1:#010x} r2={r2:#010x} r3={r3:#010x} r12={r12:#010x}");
+    } else {
+        log!("  its registers are lost: no frame on the stack at {frame:?}");
+    }
+    let [r4, r5, r6, r7, r8, r9, r10, r11] = saved;
+    log!("  r4={r4:#010x} r5={r5:#010x} r6={r6:#010x} r7={r7:#010x}");
+    log!("  r8={r8:#010x} r9={r9:#010x} r10={r10:#010x} r11={r11:#010x}");
+    log!("  cfsr={cfsr:#010x} hfsr={hfsr:#010x} mmfar={mmfar:#010x} bfar={bfar:#010x}");
+    log!("  sfsr={sfsr:#010x} sfar={sfar:#010x}");
+    say_context();
+    chip::exit(false)
+}

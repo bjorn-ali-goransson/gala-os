@@ -24,7 +24,7 @@ pub(super) struct Ntdll<'a> {
 impl<'a, P: Platform> Kernel<'a, P> {
     /// Gives the program the ntdll.dll in `file`. Without one a program has
     /// no handlers (an exception ends it) and no APCs.
-    pub fn ntdll(mut self, file: &'a [u8]) -> Self {
+    pub fn ntdll(&mut self, file: &'a [u8]) -> &mut Self {
         self.ntdll = Some(Ntdll { file, base: 0, start: 0, exceptions: 0, apcs: 0 });
         self
     }

@@ -153,7 +153,7 @@ impl<P: Platform> Kernel<'_, P> {
     pub(super) fn record_missing(&mut self, a: [u64; 4]) -> Call<()> {
         let mut name = [0u8; 64];
         let name = &mut name[..(a[1] as usize).min(64)];
-        self.space.read(a[0], name).map_err(|_| STATUS_ACCESS_VIOLATION)?;
+        self.get_into(a[0], name)?;
         for b in name.iter_mut().filter(|b| !matches!(b, b' '..=b'~')) {
             *b = b'?';
         }

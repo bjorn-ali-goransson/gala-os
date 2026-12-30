@@ -22,6 +22,10 @@ pub(super) type Names = [Option<Name>; MAX_NAMES];
 pub(super) const NO_NAMES: Names = [None; MAX_NAMES];
 
 impl Name {
+    pub fn object(&self) -> u8 {
+        self.object
+    }
+
     fn is(&self, o: &Name, any_case: bool) -> bool {
         let text = |n: &Name| (n.len, n.text);
         if any_case {
@@ -150,9 +154,17 @@ impl<P: Platform> Kernel<'_, P> {
         self.give(out, object, access)
     }
 
+    pub(super) fn has_handle(&self, object: u8) -> bool {
+        self.handles.iter().flatten().any(|h| h.object == object)
+    }
+
+    pub(super) fn is_timer(&self, object: u8) -> bool {
+        matches!(self.objects[usize::from(object)].body, Body::Timer { .. })
+    }
+
     /// A handle to `object` was closed: with the last one its name goes.
     pub(super) fn unname(&mut self, object: u8) {
-        if !self.handles.iter().flatten().any(|h| h.object == object) {
+        if !self.has_handle(object) {
             for name in self.names.iter_mut().filter(|n| n.is_some_and(|n| n.object == object)) {
                 *name = None;
             }
@@ -227,6 +239,9 @@ impl<P: Platform> Kernel<'_, P> {
         let (object, Body::Timer { auto, signaled, .. }) = self.body(handle, EVENT_MODIFY)? else {
             return Err(STATUS_OBJECT_TYPE_MISMATCH);
         };
+        if due == 0 {
+            return Err(STATUS_INVALID_PARAMETER_2);
+        }
         let period = u64::try_from(period).map_err(|_| STATUS_INVALID_PARAMETER_6)?;
         let due = self.get_u64(due)? as i64;
         let due = Some(self.time_of(due));
