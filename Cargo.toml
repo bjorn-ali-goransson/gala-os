@@ -58,6 +58,15 @@ inherits = "release"
 debug = false
 strip = "none"
 
+# gala micro on a microcontroller (`cargo xtask micro-test`,
+# target/thumbv8m.main-none-eabi/micro). The DWARF stays in the ELF file; it takes no
+# flash.
+[profile.micro]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+
 [profile.hotswap-v2]
 inherits = "release"
 

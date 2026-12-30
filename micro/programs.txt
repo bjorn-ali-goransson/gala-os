@@ -1,0 +1,15 @@
+hello
+abi_test
+vm_test
+thread_test
+wait_test
+kuser_test
+chain_test
+isa_test
+straddle_test
+cas16_test
+cpus_test
+smp_test
+wake_test
+shootdown_test
+clockcal_test
