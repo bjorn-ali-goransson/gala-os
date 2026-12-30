@@ -64,9 +64,23 @@ pub fn faulted(kind: FaultKind, ns: u64) {
 }
 
 /// Whether service `name` mostly sleeps (its time is waiting, not work).
-pub fn is_wait(name: &str) -> bool {
-    name.starts_with("NtWait")
-        || matches!(name, "NtDelayExecution" | "NtRemoveIoCompletion" | "NtRemoveIoCompletionEx")
+pub const fn is_wait(name: &str) -> bool {
+    // By hand, to run at build time (`syscalls`' WAITS).
+    const fn starts(name: &str, with: &str) -> bool {
+        let (name, with) = (name.as_bytes(), with.as_bytes());
+        let mut i = 0;
+        while i < with.len() {
+            if i == name.len() || name[i] != with[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    // NtRemoveIoCompletion and NtRemoveIoCompletionEx.
+    starts(name, "NtWait")
+        || starts(name, "NtDelayExecution")
+        || starts(name, "NtRemoveIoCompletion")
 }
 
 /// (events, milliseconds) of `counts` summed.

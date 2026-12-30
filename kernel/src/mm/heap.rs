@@ -757,6 +757,49 @@ impl<T> Drop for KArc<T> {
     }
 }
 
+/// A place for a `KArc` that is read without a lock (`sched::switch`'s
+/// `Own`: a thread's object, which the thread itself asks for on every
+/// system call). It holds the reference it is given.
+pub struct KArcCell<T> {
+    inner: core::sync::atomic::AtomicPtr<KArcInner<T>>,
+}
+
+impl<T> KArcCell<T> {
+    pub const fn empty() -> Self {
+        Self { inner: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }
+    }
+
+    /// Puts `value` in and hands back what was there.
+    pub fn replace(&self, value: Option<KArc<T>>) -> Option<KArc<T>> {
+        let new = value.map_or(core::ptr::null_mut(), |v| {
+            // The reference goes into the cell: not dropped here.
+            core::mem::ManuallyDrop::new(v).inner.as_ptr()
+        });
+        let old = self.inner.swap(new, core::sync::atomic::Ordering::AcqRel);
+        // The cell's own reference comes out with the pointer.
+        NonNull::new(old).map(|inner| KArc { inner })
+    }
+
+    /// Another reference to what is there.
+    ///
+    /// # Safety
+    /// No `replace` may run meanwhile: the reference this takes is counted
+    /// after the pointer is read, and one put out and dropped in between
+    /// would have freed what it points to.
+    pub unsafe fn get(&self) -> Option<KArc<T>> {
+        let inner = NonNull::new(self.inner.load(core::sync::atomic::Ordering::Acquire))?;
+        // The cell's own reference, looked at and not taken out.
+        let held = core::mem::ManuallyDrop::new(KArc { inner });
+        Some(KArc::clone(&held))
+    }
+}
+
+impl<T> Drop for KArcCell<T> {
+    fn drop(&mut self) {
+        drop(self.replace(None));
+    }
+}
+
 impl<T: core::fmt::Debug> core::fmt::Debug for KArc<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Debug::fmt(&**self, f)
@@ -765,7 +808,7 @@ impl<T: core::fmt::Debug> core::fmt::Debug for KArc<T> {
 
 #[cfg(test)]
 mod karc_tests {
-    use super::KArc;
+    use super::{KArc, KArcCell};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -802,6 +845,32 @@ mod karc_tests {
         }
         assert_eq!(a.load(Ordering::SeqCst), 4);
         assert_eq!(KArc::strong_count(&a), 1);
+    }
+
+    #[test]
+    fn a_cell_holds_the_reference_it_is_given() {
+        let a = KArc::try_new(7u32).unwrap();
+        let cell = KArcCell::empty();
+        // SAFETY: this thread alone has the cell.
+        assert!(unsafe { cell.get() }.is_none());
+        assert!(cell.replace(Some(a.clone())).is_none());
+        assert_eq!(KArc::strong_count(&a), 2);
+        // Each reference it gives is counted and dropped as any other.
+        for _ in 0..3 {
+            // SAFETY: as above.
+            let b = unsafe { cell.get() }.unwrap();
+            assert!(KArc::ptr_eq(&a, &b));
+            assert_eq!(KArc::strong_count(&a), 3);
+        }
+        assert_eq!(KArc::strong_count(&a), 2);
+        // What was there comes out with the cell's reference.
+        let b = KArc::try_new(8u32).unwrap();
+        let out = cell.replace(Some(b.clone())).unwrap();
+        assert!(KArc::ptr_eq(&a, &out));
+        drop(out);
+        assert_eq!((KArc::strong_count(&a), KArc::strong_count(&b)), (1, 2));
+        drop(cell);
+        assert_eq!(KArc::strong_count(&b), 1);
     }
 }
 

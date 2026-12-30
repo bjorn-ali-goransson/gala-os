@@ -41,6 +41,9 @@ pub struct PerCpu {
     /// between threads that watch nothing (nearly every switch) costs no
     /// register write at all, as `user_fs_base` saves its MSR write.
     debug_control: u64,
+    /// The own block of the thread running here (`sched::switch`'s `Own`);
+    /// null before the scheduler has one.
+    own: *const (),
 }
 
 impl PerCpu {
@@ -55,6 +58,7 @@ impl PerCpu {
             user_fs_base: 0,
             client: 0,
             debug_control: 0,
+            own: core::ptr::null(),
         }
     }
 }
@@ -70,6 +74,7 @@ pub const USER_RSP_OFFSET: usize = offset_of!(PerCpu, user_rsp);
 const INDEX_OFFSET: usize = offset_of!(PerCpu, index);
 const PERSONALITY_OFFSET: usize = offset_of!(PerCpu, personality);
 const CLIENT_OFFSET: usize = offset_of!(PerCpu, client);
+const OWN_OFFSET: usize = offset_of!(PerCpu, own);
 const _: () = assert!(CLIENT_OFFSET == 56, "galavm/src/samples.rs's CLIENT says so too");
 
 /// The boot CPU's block; other CPUs' are allocated by `smp`. Each block is
@@ -163,6 +168,33 @@ pub fn client() -> u64 {
         )
     };
     raw
+}
+
+/// Sets the own block of the thread this CPU runs (`sched::switch`).
+pub fn set_own(own: *const ()) {
+    let block = current();
+    // SAFETY: only called with interrupts disabled, during a context
+    // switch or before this CPU schedules; the block is this CPU's.
+    unsafe { (*block).own = own };
+}
+
+/// The own block of the thread running here (null before the scheduler
+/// has one).
+#[inline]
+pub fn own() -> *const () {
+    let own: *const ();
+    // SAFETY: as in `cpu_index`: a single GS-relative load, so a migration
+    // cannot tear it: whichever CPU the load runs on is running the
+    // calling thread, whose block the switch to it stored there.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[{off}]",
+            out(reg) own,
+            off = const OWN_OFFSET,
+            options(nostack, readonly, preserves_flags)
+        )
+    };
+    own
 }
 
 /// Sets the personality of the thread this CPU runs (its system calls'

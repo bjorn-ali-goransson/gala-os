@@ -130,6 +130,25 @@ pub trait Threads {
         client: u64,
     ) -> Result<ThreadId, SpawnError>;
     fn current() -> ThreadId;
+    /// Sets (or, with None, takes away) what the running thread is to the
+    /// NT layer: its thread object. The platform keeps the reference.
+    fn set_object(object: Option<super::object::ObjectRef>);
+    /// What `set_object` left for the running thread. Asked on every
+    /// system call, so found without a lock or a search.
+    fn object() -> Option<super::object::ObjectRef>;
+    /// The object of another thread, for a platform that schedules (the
+    /// task manager's rows are the scheduler's: `thread_stats`).
+    fn object_of(_thread: ThreadId) -> Option<super::object::ObjectRef> {
+        None
+    }
+    /// Asks `thread` to pass through the user-return hook before it goes
+    /// back to its program: where the hook runs only when asked, what it
+    /// is to find (a termination, a suspension) is stored first and asked
+    /// for after. A platform that runs the hook at every return has
+    /// nothing to do.
+    fn ask(_thread: ThreadId) {}
+    /// Asks every thread, for as long as `on`; from an NMI too.
+    fn ask_all(_on: bool) {}
     fn exit() -> !;
     fn yield_now();
     fn sleep_ms(ms: u64);
@@ -211,7 +230,8 @@ pub trait UserEntry {
         name: &'static str,
         handler: fn(&mut SyscallFrame),
     );
-    /// `hook` runs before each return to user mode (told whether that is
+    /// `hook` runs before a return to user mode of a thread that has been
+    /// asked (`Threads::ask`), or before each (told whether that is
     /// to 32-bit code, a WOW64 thread interrupted in compatibility mode);
     /// it may change the registers (APCs, suspension) and returns whether
     /// it did.
@@ -581,6 +601,26 @@ pub fn spawn_user(
 #[inline]
 pub fn current() -> ThreadId {
     <P as Threads>::current()
+}
+#[inline]
+pub fn set_object(object: Option<super::object::ObjectRef>) {
+    <P as Threads>::set_object(object)
+}
+#[inline]
+pub fn object() -> Option<super::object::ObjectRef> {
+    <P as Threads>::object()
+}
+#[inline]
+pub fn object_of(thread: ThreadId) -> Option<super::object::ObjectRef> {
+    <P as Threads>::object_of(thread)
+}
+#[inline]
+pub fn ask(thread: ThreadId) {
+    <P as Threads>::ask(thread)
+}
+#[inline]
+pub fn ask_all(on: bool) {
+    <P as Threads>::ask_all(on)
 }
 #[inline]
 pub fn exit() -> ! {

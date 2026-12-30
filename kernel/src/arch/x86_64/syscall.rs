@@ -200,6 +200,16 @@ extern "C" fn dispatch(frame: &mut SyscallFrame) {
 /// `callcosts`' mark, as the NT layer's dispatcher is.
 fn go_back<const COSTS: bool>(frame: &mut SyscallFrame) {
     let mut path = Path::<COSTS>::start();
+    // Nearly every return: nothing is asked of the thread, and SYSRET may
+    // take it there.
+    if !crate::sched::asked()
+        && frame.rip < USER_END - 0x1000
+        && !crate::sched::CHECK_USER_RETURN.load(Ordering::Relaxed)
+    {
+        path.mark(Part::Return);
+        frame.rflags &= !NEVER_USER_FLAGS;
+        return;
+    }
     // NtContinue: return with every register, through IRETQ. Only this
     // thread's request counts (another may have been preempted after
     // making one).
@@ -337,9 +347,10 @@ static USER_RETURN_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// CS 0x23: a WOW64 thread); it returns true if it changed them.
 pub type UserReturnHook = fn(&mut UserRegs, bool) -> bool;
 
-/// Registers a function run on every return to user mode from a system
-/// call or interrupt, in kernel context (e.g. to act on a pending thread
-/// termination or suspension). It may not return.
+/// Registers a function run on the way back to user mode from a system
+/// call or interrupt, in kernel context, when something is asked of the
+/// thread (`sched::ask`: a pending termination or suspension). It may not
+/// return.
 pub fn set_user_return_hook(hook: UserReturnHook) {
     USER_RETURN_HOOK.store(hook as usize, Ordering::Release);
 }
@@ -349,10 +360,12 @@ pub(super) fn run_user_return_hook(regs: &mut UserRegs, compat: bool) -> bool {
     if raw == 0 {
         return false;
     }
-    // SAFETY: only `set_user_return_hook` stores non-zero values, and it
-    // stores `UserReturnHook`s.
-    let hook = unsafe { core::mem::transmute::<usize, UserReturnHook>(raw) };
-    let changed = hook(regs, compat);
+    let changed = crate::sched::asked() && crate::sched::take_asked() && {
+        // SAFETY: only `set_user_return_hook` stores non-zero values, and
+        // it stores `UserReturnHook`s.
+        let hook = unsafe { core::mem::transmute::<usize, UserReturnHook>(raw) };
+        hook(regs, compat)
+    };
     if crate::sched::CHECK_USER_RETURN.load(Ordering::Relaxed) {
         crate::sched::check_user_return();
     }

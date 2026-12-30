@@ -23,6 +23,27 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 /// The cycle counter's rate and its value at monotonic zero.
 static COUNTER_HZ: AtomicU64 = AtomicU64::new(0);
 static COUNTER_AT_BOOT: AtomicU64 = AtomicU64::new(0);
+/// `COUNTER_HZ` as `cycles_ns` takes it: every clock read turns cycles
+/// into nanoseconds, and a multiplication costs a tenth of a division by
+/// the rate.
+static NS_PER_CYCLE: AtomicU64 = AtomicU64::new(0);
+
+/// The bits of a `ns_per_cycle` below the point: enough that a year of
+/// cycles is off by less than a millisecond at any rate.
+const NS_FRACTION_BITS: u32 = 40;
+
+/// Nanoseconds a cycle at `hz`, in units of 2^-NS_FRACTION_BITS; 0 for no
+/// rate.
+fn ns_per_cycle(hz: u64) -> u64 {
+    let whole = 1_000_000_000u128 << NS_FRACTION_BITS;
+    whole.checked_div(u128::from(hz)).map_or(0, |ns| u64::try_from(ns).unwrap_or(u64::MAX))
+}
+
+/// `cycles` in nanoseconds, rounded down.
+#[inline]
+fn cycles_ns(cycles: u64, ns_per_cycle: u64) -> u64 {
+    ((u128::from(cycles) * u128::from(ns_per_cycle)) >> NS_FRACTION_BITS) as u64
+}
 /// NT system time (100 ns units since 1601-01-01 UTC) at `init`.
 static SYSTEM_TIME_AT_INIT: AtomicU64 = AtomicU64::new(0);
 
@@ -724,7 +745,7 @@ pub fn arm_clock_control() {
 /// The clock's state for a kernel handover (the next kernel goes on from
 /// it: `resume`).
 pub fn snapshot() -> crate::handover::record::Clock {
-    let (hz, zero) = rate();
+    let (hz, zero, _) = rate();
     crate::handover::record::Clock::new(
         hz,
         zero,
@@ -762,22 +783,17 @@ pub fn resume(clock: &crate::handover::record::Clock) {
 /// Nanoseconds since `init`, from the TSC (0 before calibration); real
 /// time, whatever clock control does.
 pub fn raw_monotonic_ns() -> u64 {
-    let (hz, zero) = rate();
-    if hz == 0 {
+    let (_, zero, ns_per_cycle) = rate();
+    if ns_per_cycle == 0 {
         return 0;
     }
-    let delta = cpu::cycles().wrapping_sub(zero);
-    (u128::from(delta) * 1_000_000_000 / u128::from(hz)) as u64
+    cycles_ns(cpu::cycles().wrapping_sub(zero), ns_per_cycle)
 }
 
 /// A span of `cpu::cycles` in nanoseconds (0 before calibration): for
-/// counters that add cycles, a clock read's division being too dear where
-/// they count, and are turned into time when read.
+/// counters that add cycles and are turned into time when read.
 pub fn cycles_to_ns(cycles: u64) -> u64 {
-    match rate().0 {
-        0 => 0,
-        hz => (u128::from(cycles) * 1_000_000_000 / u128::from(hz)) as u64,
-    }
+    cycles_ns(cycles, rate().2)
 }
 
 /// Bumped around every change of the TSC's rate and zero (a seqlock:
@@ -795,24 +811,34 @@ fn set_rate(hz: u64, counter_at_zero: u64) {
     fence(Ordering::Release);
     COUNTER_HZ.store(hz, Ordering::Relaxed);
     COUNTER_AT_BOOT.store(counter_at_zero, Ordering::Relaxed);
+    NS_PER_CYCLE.store(ns_per_cycle(hz), Ordering::Relaxed);
     RATE_SEQ.fetch_add(1, Ordering::Release);
 }
 
-/// The TSC's rate and its value at monotonic zero, a matching pair
-/// (bounded retries: an NMI that interrupted the writer on this CPU
-/// takes the latest values).
-fn rate() -> (u64, u64) {
+/// The TSC's rate, its value at monotonic zero and the rate as
+/// `cycles_ns` takes it, all of one `set_rate` (bounded retries: an NMI
+/// that interrupted the writer on this CPU takes the latest values).
+#[inline]
+fn rate() -> (u64, u64, u64) {
     for _ in 0..1000 {
         let s = RATE_SEQ.load(Ordering::Acquire);
-        let hz = COUNTER_HZ.load(Ordering::Relaxed);
-        let zero = COUNTER_AT_BOOT.load(Ordering::Relaxed);
+        let rate = latest_rate();
         fence(Ordering::Acquire);
         if s & 1 == 0 && RATE_SEQ.load(Ordering::Relaxed) == s {
-            return (hz, zero);
+            return rate;
         }
         core::hint::spin_loop();
     }
-    (COUNTER_HZ.load(Ordering::Relaxed), COUNTER_AT_BOOT.load(Ordering::Relaxed))
+    latest_rate()
+}
+
+#[inline]
+fn latest_rate() -> (u64, u64, u64) {
+    (
+        COUNTER_HZ.load(Ordering::Relaxed),
+        COUNTER_AT_BOOT.load(Ordering::Relaxed),
+        NS_PER_CYCLE.load(Ordering::Relaxed),
+    )
 }
 
 /// Parts per million as a signed percentage.
@@ -1051,4 +1077,30 @@ fn recalibrate(rtc_hz: u64) {
         old.counter_hz(),
         old.timer_hz()
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycles_are_nanoseconds_at_every_rate() {
+        const YEAR: u64 = 366 * 24 * 3600;
+        // ARM's and an emulator's counters, and processors' TSCs.
+        for hz in [24_000_000, 62_500_000, 1_000_000_000, 2_399_998_000, 5_700_000_000u64] {
+            let rate = ns_per_cycle(hz);
+            let mut last = 0;
+            for cycles in [0, 1, 1000, hz / 1000, hz, hz * 3600, hz * YEAR] {
+                let exact = (u128::from(cycles) * 1_000_000_000 / u128::from(hz)) as u64;
+                let ns = cycles_ns(cycles, rate);
+                assert!(ns <= exact && ns >= last, "{cycles} cycles at {hz} Hz: {ns}, {exact}");
+                assert!(exact - ns <= 1 + exact / 100_000_000_000, "{cycles} at {hz} Hz: {ns}");
+                last = ns;
+            }
+        }
+        // No rate yet: no time.
+        assert_eq!((ns_per_cycle(0), cycles_ns(12345, ns_per_cycle(0))), (0, 0));
+        // A rate no counter has does not overflow.
+        assert_eq!(ns_per_cycle(1), u64::MAX);
+    }
 }

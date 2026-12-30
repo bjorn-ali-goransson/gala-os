@@ -721,9 +721,59 @@ pub fn service_at(index: usize) -> Option<&'static str> {
     TABLE.get(index).map(|&(_, name, ..)| name)
 }
 
+/// Where each service is in `TABLE`, by its number: Windows' numbers are
+/// small, gala's own are the 256 from `OWN_FIRST` on. Made at build time;
+/// a number in neither range, or one two services have, does not build.
+struct Index {
+    windows: [u16; 512],
+    own: [u16; 256],
+}
+
+const OWN_FIRST: u32 = 0x7f00;
+const NO_SERVICE: u16 = u16::MAX;
+
+static INDEX: Index = {
+    let mut index = Index { windows: [NO_SERVICE; 512], own: [NO_SERVICE; 256] };
+    let mut i = 0;
+    while i < TABLE.len() {
+        let number = TABLE[i].0;
+        let slot = if number >= OWN_FIRST {
+            &mut index.own[(number - OWN_FIRST) as usize]
+        } else {
+            &mut index.windows[number as usize]
+        };
+        assert!(*slot == NO_SERVICE, "two services have this number");
+        *slot = i as u16;
+        i += 1;
+    }
+    index
+};
+
+/// Where service `number` is in `TABLE`.
+#[inline]
+fn index_of(number: u32) -> Option<usize> {
+    let slot = match number.checked_sub(OWN_FIRST) {
+        Some(own) => INDEX.own.get(own as usize),
+        None => INDEX.windows.get(number as usize),
+    };
+    slot.copied().filter(|&i| i != NO_SERVICE).map(usize::from)
+}
+
+/// Which services mostly sleep (`stats::is_wait`), by their place in
+/// `TABLE`: asked on every call, so not by comparing names.
+static WAITS: [bool; SERVICES] = {
+    let mut waits = [false; SERVICES];
+    let mut i = 0;
+    while i < SERVICES {
+        waits[i] = super::stats::is_wait(TABLE[i].1);
+        i += 1;
+    }
+    waits
+};
+
 /// The name of service `number` (for diagnostics).
 pub fn service_name(number: u32) -> &'static str {
-    TABLE.iter().find(|(n, ..)| *n == number).map_or("an unknown service", |&(_, name, ..)| name)
+    index_of(number).and_then(service_at).unwrap_or("an unknown service")
 }
 
 /// One system call in progress.
@@ -840,11 +890,15 @@ fn serve<const COSTS: bool>(frame: &mut SyscallFrame) {
     let ObjectBody::Thread(t) = &me.body else { unreachable!("thread objects are threads") };
     let process = t.process.clone();
     path.mark(Part::Caller);
-    let index = TABLE.iter().position(|(n, ..)| *n == number);
+    let index = index_of(number);
     let service = index.and_then(|i| TABLE.get(i));
+    let waits = index.is_some_and(|i| WAITS[i]);
     path.mark(Part::Lookup);
-    let started = platform::monotonic_ns();
-    crate::flight::record(
+    // The clock is read once here and once when the service is done: for
+    // the flight recorder's two records and the call's time.
+    let started = crate::flight::now_ns();
+    crate::flight::record_at(
+        started,
         crate::flight::Kind::Syscall,
         u64::from(number) | (process.id << 32),
         t.id,
@@ -853,11 +907,11 @@ fn serve<const COSTS: bool>(frame: &mut SyscallFrame) {
     // The registers as the call was made: its arguments where the ABI
     // put them (ARM64's first is x0, which `caller_regs` sets to the
     // result), for the thread dump and a restart.
-    thread::set_in_syscall(&me, Some((number, call.frame.return_regs())));
+    thread::entered_syscall(t, number, &call.frame.return_regs());
     // A wait may never return: its event is written when it starts too
     // ("wait", status 0), so a thread blocked for good shows in the log.
-    if let Some(&(_, name, argc, _)) = service
-        && super::stats::is_wait(name)
+    if waits
+        && let Some(&(_, name, argc, _)) = service
         && crate::events::enabled(crate::events::Category::Syscall)
         && crate::events::syscall_pid_wanted(call.process.id)
     {
@@ -893,25 +947,28 @@ fn serve<const COSTS: bool>(frame: &mut SyscallFrame) {
             NtStatus::INVALID_SYSTEM_SERVICE
         }
     };
-    let name = service.map_or("?", |&(_, name, ..)| name);
-    path.mark(if COSTS && super::stats::is_wait(name) { Part::Wait } else { Part::Service });
-    thread::set_in_syscall(&me, None);
+    path.mark(if waits { Part::Wait } else { Part::Service });
+    thread::left_syscall(t);
     // A special user APC runs on the way back to user mode, whatever the
     // call was (QueueUserAPC2). A wait that ended with STATUS_USER_APC has
     // delivered one already, in `deliver_apc_after`.
-    if status != NtStatus::USER_APC && thread::has_special_user_apc() {
+    if status != NtStatus::USER_APC && thread::has_special_user_apc(t) {
         super::abi::deliver_special_apc(&call, status);
     }
-    crate::flight::record(
+    let mut ended = crate::flight::now_ns();
+    crate::flight::record_at(
+        ended,
         crate::flight::Kind::SyscallDone,
         u64::from(number) | (t.id << 32),
         u64::from(status.0),
     );
     // C:'s changes are written back lazily; a writer past the dirty limit
-    // writes back here (throttling).
-    super::persist::after_call();
+    // writes back here (throttling), which is time of its call.
+    if super::persist::after_call() {
+        ended = crate::flight::now_ns();
+    }
     path.mark(Part::After);
-    super::stats::called(index, super::stats::since(started));
+    super::stats::called(index, ended.saturating_sub(started));
     // Unsupported requests go to the missing-features ledger.
     if let Some(&(_, name, ..)) = service {
         match status {
@@ -1096,7 +1153,7 @@ fn syscall_event(
             Acted(on),
             Args(args, argc),
             status.0,
-            platform::monotonic_ns().saturating_sub(started)
+            crate::flight::now_ns().saturating_sub(started)
         ),
     );
 }

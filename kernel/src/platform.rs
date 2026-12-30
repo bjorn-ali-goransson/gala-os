@@ -59,6 +59,21 @@ impl Threads for Kernel {
     fn current() -> ThreadId {
         sched::current()
     }
+    fn set_object(object: Option<crate::nt::object::ObjectRef>) {
+        sched::set_object(object)
+    }
+    fn object() -> Option<crate::nt::object::ObjectRef> {
+        sched::object()
+    }
+    fn object_of(thread: ThreadId) -> Option<crate::nt::object::ObjectRef> {
+        sched::object_of(thread)
+    }
+    fn ask(thread: ThreadId) {
+        sched::ask(thread)
+    }
+    fn ask_all(on: bool) {
+        sched::ask_all(on)
+    }
     fn exit() -> ! {
         sched::exit()
     }

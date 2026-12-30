@@ -14,6 +14,11 @@ pub fn extended() -> bool {
     false
 }
 
+/// No window on any bus.
+pub fn buses() -> Option<(u8, u8)> {
+    None
+}
+
 pub fn init(_info: &crate::boot::BootInfo) {
     super::unported("pci_config::init")
 }

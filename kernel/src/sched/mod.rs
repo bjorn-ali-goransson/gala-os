@@ -35,12 +35,17 @@ use crate::arch::syscall::UserRegs;
 use crate::arch::x64_frames::DebugRegs;
 use crate::arch::xstate::XState;
 use crate::arch::{cpu, percpu, smp};
-use crate::mm::heap::{AllocError, TryVec, try_box};
+use crate::mm::heap::{AllocError, KArc, TryVec, try_box};
 use crate::personality::Personality;
 use crate::sync::IrqMutex;
 use crate::time;
 
 pub use stats::{Hist, ThreadStats, WaitClass};
+
+/// What a thread is to the layer above (`set_object`): its NT thread
+/// object. The scheduler keeps a reference to it for the thread and knows
+/// nothing else of it.
+pub type Object = crate::nt::object::KObject;
 
 /// Timer ticks a thread may run before it is preempted (also the web
 /// platform's processors' quantum, `cpus`).
@@ -121,6 +126,8 @@ enum State {
 
 struct Thread {
     name: &'static str,
+    /// What it finds about itself without this table's lock.
+    own: KArc<switch::Own>,
     state: State,
     /// Its saved registers and x87/SSE/AVX area; `None` once a dead
     /// thread is reaped (the area is a heap block per thread, and dead
@@ -371,6 +378,7 @@ impl Scheduler {
             return Err(thread);
         }
         let id = self.threads.insert(thread)?;
+        self.thread(id).own.set_id(id);
         MADE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Ok(id)
     }
@@ -380,6 +388,7 @@ impl Scheduler {
 fn adopted(name: &'static str, is_idle: bool, affinity: u64) -> Result<Thread, SpawnError> {
     Ok(Thread {
         name,
+        own: KArc::try_new(switch::Own::new())?,
         state: State::Running,
         context: Some(Context::current().map_err(|_| SpawnError::OutOfMemory)?),
         stack: None,
@@ -412,6 +421,7 @@ pub fn init() -> Result<(), SpawnError> {
     };
     let boot = sched.add(adopted("boot", false, ALL_CPUS)?)?;
     sched.cpus[0] = Cpu { online: true, current: boot, ..OFFLINE };
+    switch::install_own(&sched.thread(boot).own);
     crate::sync::lockdep::running(0, lockdep_holder(boot));
     *SCHED.lock() = Some(sched);
     let idle = spawn("idle", idle_loop, 0)?;
@@ -441,6 +451,7 @@ pub fn run_ap(index: u32) -> ! {
             since: time::raw_monotonic_ns(),
             ..OFFLINE
         };
+        switch::install_own(&s.thread(id).own);
         crate::sync::lockdep::running(cpu, lockdep_holder(id));
         Ok::<_, SpawnError>(())
     });
@@ -509,6 +520,7 @@ fn spawn_inner(
     let context = Context::new_thread(&stack, thread_start).map_err(|_| SpawnError::OutOfMemory)?;
     let thread = Thread {
         name,
+        own: KArc::try_new(switch::Own::new())?,
         state: State::Ready,
         context: Some(context),
         stack: Some(stack),
@@ -572,8 +584,71 @@ pub fn exit() -> ! {
     unreachable!("dead thread was scheduled again");
 }
 
+/// The running thread: from its own block, without the lock.
+#[inline]
 pub fn current() -> ThreadId {
-    with(|s| s.current())
+    switch::own_id()
+}
+
+/// Every thread is asked to look around on its way back to its program
+/// (`ask_all`).
+static ALL_ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Asks thread `id` to look around before it goes back to its program:
+/// the return hook runs then, and only then, so whoever leaves something
+/// for the hook to find (a termination, a suspension) stores it and asks
+/// after. A thread that runs its program meets the hook at its next tick.
+/// No effect on a thread that is gone.
+pub fn ask(id: ThreadId) {
+    with(|s| {
+        if let Some(t) = s.threads.get(id) {
+            t.own.ask();
+        }
+    });
+}
+
+/// Asks every thread, for as long as `on` (a kernel handover's hold; one
+/// store, so an NMI may ask).
+pub fn ask_all(on: bool) {
+    ALL_ASKED.store(on, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the running thread has been asked (`ask`, `ask_all`, or
+/// registers of its own to go back with, `set_pending_continue`): all a
+/// return to a program looks at when nothing is up.
+#[inline]
+pub fn asked() -> bool {
+    switch::own_asked() || ALL_ASKED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `asked`, and the thread is not asked any more: the hook looks next.
+pub fn take_asked() -> bool {
+    // Both: a thread asked twice is asked once.
+    let own = switch::own_asked() && switch::take_own_asked();
+    own || ALL_ASKED.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// Sets (or, with None, takes away) what the running thread is to the
+/// layer above.
+pub fn set_object(object: Option<KArc<Object>>) {
+    // Dropped after the lock: the last reference to an object frees more
+    // than the scheduler's lock should wait for.
+    let _before = with(|s| {
+        let id = s.current();
+        s.thread(id).own.replace_object(object)
+    });
+}
+
+/// What the running thread is to the layer above; None for the kernel's
+/// own threads. No lock: every system call asks.
+#[inline]
+pub fn object() -> Option<KArc<Object>> {
+    switch::own_object()
+}
+
+/// What thread `id` is to the layer above.
+pub fn object_of(id: ThreadId) -> Option<KArc<Object>> {
+    with(|s| s.threads.get(id)?.own.object_under_lock())
 }
 
 /// The current thread's user (FS, GS) bases; (0, 0) for a kernel thread.
@@ -715,12 +790,18 @@ pub fn current_name() -> &'static str {
 pub fn set_pending_continue(regs: UserRegs) {
     with(|s| {
         let id = s.current();
-        s.thread(id).pending_continue = Some(regs);
+        let t = s.thread(id);
+        t.pending_continue = Some(regs);
+        t.own.ask();
     });
 }
 
-/// Takes the registers set by `set_pending_continue`, if any.
+/// Takes the registers set by `set_pending_continue`, if any. Called
+/// before the return hook, which clears what the thread is asked.
 pub fn take_pending_continue() -> Option<UserRegs> {
+    if !switch::own_asked() {
+        return None;
+    }
     with(|s| {
         let id = s.current();
         s.thread(id).pending_continue.take()
@@ -756,6 +837,7 @@ pub fn check_user_return() {
             (paging::active_root(), percpu::kernel_stack(), percpu::user_gs_base());
         let cpu_personality = percpu::personality();
         if others != 0
+            || current() != id
             || !t.on_cpu
             || t.state != State::Running
             || kstack != stack_top
@@ -764,11 +846,14 @@ pub fn check_user_return() {
             || cpu_personality != personality
         {
             panic!(
-                "sched: thread {id} ({}) returns to user mode on CPU {here} with others {others:#x}, \
-                 on_cpu {}, state {:?}, kernel stack {kstack:#x} (its own {stack_top:#x}), \
+                "sched: thread {id} ({}) returns to user mode on CPU {here} as {}, with others \
+                 {others:#x}, on_cpu {}, state {:?}, kernel stack {kstack:#x} (its own {stack_top:#x}), \
                  cr3 {cr3:#x} (its {root:#x}), user GS {ugs:#x} (its {gs:#x}), \
                  personality {cpu_personality} (its {personality})",
-                t.name, t.on_cpu, t.state
+                t.name,
+                current(),
+                t.on_cpu,
+                t.state
             );
         }
     });
@@ -943,6 +1028,7 @@ fn switch_away(preempt: bool) {
             n.switches = n.switches.wrapping_add(1);
             let target = switch::Target {
                 context: n.context.as_ref()?,
+                own: core::ptr::from_ref::<switch::Own>(&n.own),
                 kernel_stack_top: n.stack.as_ref().map(KernelStack::top),
                 root: n.user.as_ref().map_or_else(paging::kernel_root, |u| u.root),
                 user_gs_base: n.user.as_ref().map_or(0, |u| u.gs_base),

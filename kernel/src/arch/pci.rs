@@ -654,12 +654,12 @@ pub fn for_each(mut f: impl FnMut(&Function)) {
     };
     let found = FOUND.call_once(|| {
         let (mut found, mut fits) = (Vec::new(), true);
-        walk(super::ecam::buses(), read_u32, |at| fits &= found.try_push(at).is_ok());
+        walk(super::pci_config::buses(), read_u32, |at| fits &= found.try_push(at).is_ok());
         fits.then_some(found)
     });
     match found {
         Some(found) => found.iter().copied().for_each(visit),
-        None => walk(super::ecam::buses(), read_u32, &mut visit),
+        None => walk(super::pci_config::buses(), read_u32, &mut visit),
     }
 }
 
