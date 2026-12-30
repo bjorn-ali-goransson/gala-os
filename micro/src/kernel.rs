@@ -696,11 +696,11 @@ impl<'a, P: Platform> Kernel<'a, P> {
             return Ok(None);
         }
         let t = self.get_u64(at)?;
-        Ok(Some(self.from_nt(t as i64)))
+        Ok(Some(self.time_of(t as i64)))
     }
 
     /// Negative: from now; else a date.
-    fn from_nt(&self, t: i64) -> u64 {
+    fn time_of(&self, t: i64) -> u64 {
         if t <= 0 {
             self.space.now.saturating_add(t.unsigned_abs())
         } else {
@@ -1014,7 +1014,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             self.gap("a timer's APC");
             return Err(STATUS_NOT_SUPPORTED);
         }
-        let due = Some(self.get_u64(due)? as i64).map(|t| self.from_nt(t));
+        let due = Some(self.get_u64(due)? as i64).map(|t| self.time_of(t));
         self.put_if(previous, &[u8::from(signaled)])?;
         self.objects[usize::from(object)].body =
             Body::Timer { auto, signaled: false, due, period: period * 10_000 };

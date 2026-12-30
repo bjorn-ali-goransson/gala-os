@@ -301,7 +301,7 @@ impl<'a> Space<'a> {
         let committed = if wanted & MEM_COMMIT != 0 { protect } else { 0 };
         if wanted == MEM_RESET {
             let start = (base >> 12) as u32;
-            if base % PAGE as u64 != 0 || self.in_one_allocation(start, end).is_none() {
+            if !base.is_multiple_of(PAGE as u64) || self.in_one_allocation(start, end).is_none() {
                 return Err(STATUS_CONFLICTING_ADDRESSES);
             }
             return Ok((base, u64::from(end - start) << 12));

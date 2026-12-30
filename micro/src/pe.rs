@@ -62,7 +62,7 @@ impl<'a> Image<'a> {
         if u32_at(h, 24 + 32) != Some(0x1000) {
             return Err("its sections are not page aligned");
         }
-        if image.base % 0x10000 != 0 || image.base == 0 || image.size == 0 {
+        if !image.base.is_multiple_of(0x10000) || image.base == 0 || image.size == 0 {
             return Err("its image base or size is not valid");
         }
         // Data directory 1: imports. No DLLs here.
