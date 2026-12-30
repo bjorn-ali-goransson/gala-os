@@ -70,6 +70,9 @@ pub struct NtThread {
     /// NT times (ThreadTimes); exit time 0 while running.
     pub create_time: u64,
     pub exit_time: IrqMutex<u64>,
+    /// How long it ran, once it has ended: its scheduler's record, which
+    /// has it until then, goes away.
+    ran: IrqMutex<Option<platform::CpuTimes>>,
     /// (Priority, BasePriority) as reported; stored, not yet used by the
     /// scheduler.
     pub priority: IrqMutex<(i32, i32)>,
@@ -645,11 +648,14 @@ impl NtThread {
         tid.map_or(5, platform::thread_state)
     }
 
-    /// Nanoseconds it has run on a processor (0 once its scheduler
-    /// record is gone, or kept from before a handover).
-    pub fn cpu_time_ns(&self) -> u64 {
+    /// How long it has run on a processor, in the kernel and in its
+    /// program (since the last kernel handover, if there was one).
+    pub fn cpu_times(&self) -> platform::CpuTimes {
+        if let Some(ran) = *self.ran.lock() {
+            return ran;
+        }
         let tid = *self.sched_id.lock();
-        tid.map_or(0, platform::cpu_time_ns)
+        tid.and_then(platform::cpu_times).unwrap_or_default()
     }
 
     /// ExitStatus as reported by NtQueryInformationThread.
@@ -977,6 +983,7 @@ fn create_inner(
         name: IrqMutex::named("thread.name", Vec::new()),
         create_time: platform::system_time(),
         exit_time: IrqMutex::named("thread.exit_time", 0),
+        ran: IrqMutex::named("thread.ran", None),
         priority: IrqMutex::new((PROCESS_BASE_PRIORITY, PROCESS_BASE_PRIORITY)),
         apcs: IrqMutex::new(crate::mm::heap::ReservedVec::new()),
         special_apcs: AtomicU32::new(0),
@@ -1890,6 +1897,7 @@ pub fn adopt(a: Adopted) -> Result<ObjectRef, NtStatus> {
         name: IrqMutex::named("thread.name", Vec::new()),
         create_time: a.create_time,
         exit_time: IrqMutex::named("thread.exit_time", a.exited.map_or(0, |e| e.1)),
+        ran: IrqMutex::named("thread.ran", None),
         priority: IrqMutex::new(a.priority),
         special_apcs: AtomicU32::new(a.apcs.iter().filter(|a| a.special).count() as u32),
         apcs: IrqMutex::new(crate::mm::heap::ReservedVec::from_vec(a.apcs)),
@@ -2600,8 +2608,10 @@ pub fn exit_current(status: NtStatus) -> ! {
         // A desktop handle it was set to (SetThreadDesktop) may be closed.
         t.process.ui.thread_ended(t.id);
         THREADS.lock().retain(|o| !KArc::ptr_eq(o, &object));
-        // Its CPU time stays with the process (the task manager's).
-        t.process.cpu_ended_ns.fetch_add(t.cpu_time_ns(), core::sync::atomic::Ordering::Relaxed);
+        // Its CPU time stays with it, and with the process, which adds it
+        // to its own when it takes the thread out (`remove_thread`).
+        let ran = t.cpu_times();
+        *t.ran.lock() = Some(ran);
         // From here the thread is one of the kernel's own (`current`).
         platform::set_object(None);
         let process = t.process.clone();

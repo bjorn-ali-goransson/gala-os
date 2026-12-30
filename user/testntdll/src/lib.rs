@@ -235,6 +235,10 @@ syscall_stubs! {
         job: usize, class: u32, buf: *mut u8, len: u32, ret: *mut u32
     );
     NtIsProcessInJob = 0x7f0e, fn(process: isize, job: usize);
+    NtOpenJobObject = 0x7f64, fn(
+        handle: *mut usize, access: u32, attributes: *const ObjectAttributes
+    );
+    NtTerminateJobObject = 0x7f65, fn(job: usize, status: u32);
     // Keyed events (gala's numbers, unverified).
     NtCreateKeyedEvent = 0x7f0f, fn(
         handle: *mut usize, access: u32, attributes: *const ObjectAttributes, flags: u32
@@ -505,6 +509,9 @@ syscall_stubs! {
     GalaWindowSurfaceOpen = 0x7f53, fn(hwnd: u64, section: *mut usize, info: *mut u8);
     GalaWindowDrag = 0x7f54, fn(id: u32);
     GalaWindowResize = 0x7f55, fn(id: u32, edges: u32);
+    GalaWindowFind = 0x7f56, fn(
+        parent: u64, after: u64, class: *const UnicodeString, title: *const UnicodeString, hwnd: *mut u64
+    );
     // UIPI's message filters (ChangeWindowMessageFilter(Ex)).
     GalaWindowFilter = 0x7f6a, fn(hwnd: u64, message: u32, action: u32, ext_status: *mut u32);
     // Input idleness (WaitForInputIdle): reported by a message wait,
@@ -531,7 +538,7 @@ syscall_stubs! {
     // gala's test-only clock control and its mocked random source (R7).
     GalaClockControl = 0x7f4c, fn(operation: u32, a: i64, b: i64, state: *mut u8);
     GalaRandom = 0x7f4d, fn(buffer: *mut u8, length: usize);
-    // The shell's named actions (nt::action; 0x7f4c-0x7f57 are taken).
+    // The shell's named actions (nt::action; 0x7f4c-0x7f56 are taken).
     GalaDesktopAction = 0x7f58, fn(request: *const u8, len: u32, out: *mut u8, out_len: u32, returned: *mut u32);
     // gala's updater (kernel nt::update_calls; `gala update`).
     GalaUpdate = 0x7f5e, fn(op: u64, a: u64, b: u64, c: u64, d: u64);

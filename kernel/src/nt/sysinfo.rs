@@ -2,6 +2,7 @@
 //! results (public x64 layouts: winternl.h / mingw-w64), kept pure so they
 //! can be host-tested.
 
+use super::platform::{CpuLoad, CpuTimes};
 use crate::mm::heap::TryVec;
 use alloc::vec::Vec;
 
@@ -9,6 +10,7 @@ pub const SYSTEM_BASIC_INFORMATION: u32 = 0;
 pub const SYSTEM_PERFORMANCE_INFORMATION: u32 = 2;
 pub const SYSTEM_TIME_OF_DAY_INFORMATION: u32 = 3;
 pub const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+pub const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
 pub const SYSTEM_PAGEFILE_INFORMATION: u32 = 18;
 /// The system file cache's working-set limits, which
 /// SetSystemFileCacheSize sets; the Ex form carries the flags.
@@ -308,11 +310,33 @@ pub fn pagefile_information(
     Some(out)
 }
 
+/// Processor time counted in cycles is time by a nominal 3 GHz clock, here
+/// as in kernel32's QueryThreadCycleTime (Windows counts the processor's
+/// own; the documentation says not to turn them into time).
+const CYCLES_PER_NS: u64 = 3;
+
+/// SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION's size.
+pub const PROCESSOR_PERFORMANCE_ENTRY: usize = 48;
+
+/// SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION of a processor: IdleTime,
+/// KernelTime (idle time is part of it), UserTime, DpcTime, InterruptTime,
+/// InterruptCount. gala has no DPCs, and an interrupt's time is the
+/// thread's it interrupts, so the last three are 0.
+pub fn processor_performance(load: CpuLoad) -> [u8; PROCESSOR_PERFORMANCE_ENTRY] {
+    let mut out = [0u8; PROCESSOR_PERFORMANCE_ENTRY];
+    for (to, ns) in out.chunks_exact_mut(8).zip([load.idle, load.idle + load.kernel, load.user]) {
+        to.copy_from_slice(&(ns / 100).to_le_bytes());
+    }
+    out
+}
+
 /// A process for SystemProcessInformation.
 pub struct ProcessRecord<'a> {
     pub id: u64,
     pub parent_id: u64,
     pub create_time: u64,
+    /// How long its threads have run.
+    pub ran: CpuTimes,
     pub handle_count: u32,
     /// The image file name (empty for the idle process).
     pub name: &'a str,
@@ -323,6 +347,7 @@ pub struct ThreadRecord {
     pub id: u64,
     pub start: u64,
     pub create_time: u64,
+    pub ran: CpuTimes,
     /// ContextSwitches: times a processor switched to it.
     pub context_switches: u32,
     /// WaitReason (KWAIT_REASON) of the dispatcher wait or delay it is
@@ -383,7 +408,10 @@ pub fn push_process(
     let e = &mut out[start..];
     let put = |e: &mut [u8], at: usize, v: &[u8]| e[at..at + v.len()].copy_from_slice(v);
     put(e, 0x04, &(threads.len() as u32).to_le_bytes()); // NumberOfThreads
+    put(e, 0x18, &(p.ran.total() * CYCLES_PER_NS).to_le_bytes()); // CycleTime
     put(e, 0x20, &p.create_time.to_le_bytes()); // CreateTime
+    put(e, 0x28, &(p.ran.user / 100).to_le_bytes()); // UserTime
+    put(e, 0x30, &(p.ran.kernel / 100).to_le_bytes()); // KernelTime
     if !p.name.is_empty() {
         // ImageName: UNICODE_STRING {Length, MaximumLength, Buffer}.
         put(e, 0x38, &(name_bytes as u16).to_le_bytes());
@@ -400,6 +428,8 @@ pub fn push_process(
     put(e, 0x60, &p.handle_count.to_le_bytes()); // HandleCount
     for (i, t) in threads.iter().enumerate() {
         let at = PROCESS_ENTRY + THREAD_ENTRY * i;
+        put(e, at, &(t.ran.kernel / 100).to_le_bytes()); // KernelTime
+        put(e, at + 0x08, &(t.ran.user / 100).to_le_bytes()); // UserTime
         put(e, at + 0x10, &t.create_time.to_le_bytes()); // CreateTime
         put(e, at + 0x20, &t.start.to_le_bytes()); // StartAddress
         put(e, at + 0x28, &p.id.to_le_bytes()); // ClientId.UniqueProcess
@@ -481,14 +511,28 @@ mod tests {
     fn process_information_layout() {
         let base = 0x10_0000;
         let mut out = Vec::new();
-        let idle = ProcessRecord { id: 0, parent_id: 0, create_time: 0, handle_count: 0, name: "" };
+        let idle = ProcessRecord {
+            id: 0,
+            parent_id: 0,
+            create_time: 0,
+            ran: CpuTimes { kernel: 5000, user: 0 },
+            handle_count: 0,
+            name: "",
+        };
         push_process(&mut out, &idle, &[], base).unwrap();
-        let p =
-            ProcessRecord { id: 8, parent_id: 4, create_time: 77, handle_count: 3, name: "a.exe" };
+        let p = ProcessRecord {
+            id: 8,
+            parent_id: 4,
+            create_time: 77,
+            ran: CpuTimes { kernel: 1300, user: 2500 },
+            handle_count: 3,
+            name: "a.exe",
+        };
         let thread = |id, state, wait_reason| ThreadRecord {
             id,
             start: 0x1400,
             create_time: 78,
+            ran: CpuTimes { kernel: 1100, user: 2200 },
             context_switches: 9,
             wait_reason,
             state,
@@ -504,11 +548,16 @@ mod tests {
         assert_eq!(u32_at(e), 0);
         assert_eq!(u32_at(e + 4), 2);
         assert_eq!(u64_at(e + 0x20), 77);
+        // The cycles, and the user and the kernel time in 100 ns units (the
+        // idle process's is the kernel's).
+        assert_eq!((u64_at(e + 0x18), u64_at(e + 0x28), u64_at(e + 0x30)), (11400, 25, 13));
+        assert_eq!((u64_at(0x18), u64_at(0x28), u64_at(0x30)), (15000, 0, 50));
         assert_eq!(u64_at(e + 0x50), 8);
         assert_eq!(u64_at(e + 0x58), 4);
         assert_eq!(u32_at(e + 0x60), 3);
         // The thread entry, then the name the UNICODE_STRING points at.
         let t = e + PROCESS_ENTRY;
+        assert_eq!((u64_at(t), u64_at(t + 8)), (11, 22));
         assert_eq!(u64_at(t + 0x28), 8);
         assert_eq!(u64_at(t + 0x30), 12);
         assert_eq!(u64_at(t + 0x20), 0x1400);

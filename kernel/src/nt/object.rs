@@ -640,6 +640,7 @@ impl KObject {
     /// parked handle), as closing it would.
     pub fn release_parked(entry: HandleEntry) {
         Self::drop_handle(&entry.object);
+        Self::after_close(&entry.object);
     }
 
     /// Uncounts a handle (or a `NamePin`); removes the object's name when
@@ -658,6 +659,16 @@ impl KObject {
         // Windows): woken here, they find no handle (`wait::is_signaled`).
         if last && matches!(object.body, ObjectBody::IoCompletion(_)) {
             super::wait::set_signal(object, 1);
+        }
+    }
+
+    /// What the end of an object's last handle does to others, and so not
+    /// under the lock of the table it was in (`ClosedHandle`): a job ends
+    /// its processes. The count is looked at again: a job opened by name
+    /// meanwhile goes on.
+    fn after_close(object: &ObjectRef) {
+        if matches!(object.body, ObjectBody::Job(_)) && object.handle_count() == 0 {
+            super::job::closed(object);
         }
     }
 }
@@ -694,6 +705,7 @@ impl core::ops::Deref for NamePin {
 impl Drop for NamePin {
     fn drop(&mut self) {
         KObject::drop_handle(&self.0);
+        KObject::after_close(&self.0);
     }
 }
 
@@ -771,6 +783,7 @@ impl KObject {
             ObjectBody::Timer(t) => Some(&t.dispatcher),
             ObjectBody::Thread(t) => Some(&t.dispatcher),
             ObjectBody::Process(p) => Some(&p.dispatcher),
+            ObjectBody::Job(j) => Some(&j.dispatcher),
             ObjectBody::File(f) => Some(&*f.dispatcher),
             ObjectBody::Socket(e) => Some(&e.state.dispatcher),
             ObjectBody::Pipe(p) => Some(&*p.dispatcher),
@@ -800,7 +813,6 @@ impl KObject {
             | ObjectBody::HostHttp(_)
             | ObjectBody::DiskDevice(_)
             | ObjectBody::Key(_)
-            | ObjectBody::Job(_)
             | ObjectBody::KeyedEvent(_)
             | ObjectBody::Token(_)
             | ObjectBody::WindowStation(_)
@@ -904,6 +916,39 @@ impl HandleEntry {
             Ok(&self.object)
         } else {
             Err(NtStatus::ACCESS_DENIED)
+        }
+    }
+}
+
+/// A handle taken out of its table (`HandleTable::close`), to be dropped
+/// with the table's lock let go: what closing it does to others happens
+/// then (`KObject::after_close`).
+#[must_use]
+pub struct ClosedHandle(HandleEntry);
+
+impl core::ops::Deref for ClosedHandle {
+    type Target = HandleEntry;
+
+    fn deref(&self) -> &HandleEntry {
+        &self.0
+    }
+}
+
+impl Drop for ClosedHandle {
+    fn drop(&mut self) {
+        KObject::after_close(&self.0.object);
+    }
+}
+
+/// All the handles of a table (`HandleTable::close_all`), to be dropped as
+/// a `ClosedHandle` is.
+#[must_use]
+pub struct ClosedHandles(Vec<Option<HandleEntry>>);
+
+impl Drop for ClosedHandles {
+    fn drop(&mut self) {
+        for entry in self.0.iter().flatten() {
+            KObject::after_close(&entry.object);
         }
     }
 }
@@ -1099,21 +1144,17 @@ impl HandleTable {
 
     /// Closes every handle (process teardown). The entries are returned so
     /// the caller can drop them outside the handle table lock.
-    pub fn close_all(&mut self) -> Vec<HandleEntry> {
-        let mut out = Vec::new();
-        let _ = out.try_reserve(self.entries.len());
-        for i in 0..self.entries.len() {
-            if let Some(entry) = self.close(Handle((i as u64 + 1) * 4)) {
-                // Capacity was reserved; if that failed, drop in place.
-                let _ = out.try_push(entry);
-            }
+    pub fn close_all(&mut self) -> ClosedHandles {
+        let entries = core::mem::take(&mut self.entries);
+        for entry in entries.iter().flatten() {
+            self.uncount(entry);
         }
-        out
+        ClosedHandles(entries)
     }
 
     /// NtClose: STATUS_HANDLE_NOT_CLOSABLE for a handle that is protected
     /// from it.
-    pub fn close_unprotected(&mut self, handle: Handle) -> Result<HandleEntry, NtStatus> {
+    pub fn close_unprotected(&mut self, handle: Handle) -> Result<ClosedHandle, NtStatus> {
         let entry = slot(handle).and_then(|i| self.entries.get(i)?.as_ref());
         match entry {
             None => Err(NtStatus::INVALID_HANDLE),
@@ -1124,13 +1165,19 @@ impl HandleTable {
         }
     }
 
-    pub fn close(&mut self, handle: Handle) -> Option<HandleEntry> {
+    pub fn close(&mut self, handle: Handle) -> Option<ClosedHandle> {
         let entry = self.entries.get_mut(slot(handle)?)?.take()?;
+        self.uncount(&entry);
+        Some(ClosedHandle(entry))
+    }
+
+    /// Takes a handle that leaves the table off the quota and off its
+    /// object's count.
+    fn uncount(&self, entry: &HandleEntry) {
         if let Some(q) = &self.quota {
             uncharge_entry(q);
         }
         KObject::drop_handle(&entry.object);
-        Some(entry)
     }
 }
 

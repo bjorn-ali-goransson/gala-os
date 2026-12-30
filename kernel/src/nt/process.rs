@@ -82,9 +82,9 @@ pub struct Core {
     /// The most it was charged (PeakPagefileUsage).
     pub commit_peak: core::sync::atomic::AtomicU64,
     pub commit_ended: core::sync::atomic::AtomicBool,
-    /// Nanoseconds its ended threads ran (each adds its own at its exit;
-    /// the live ones' are the scheduler's: `cpu_time_ns`).
-    pub cpu_ended_ns: core::sync::atomic::AtomicU64,
+    /// How long its ended threads ran; changed with `threads` locked, so
+    /// that each counts here or as a live one, never both (`cpu_times`).
+    threads_ran: IrqMutex<platform::CpuTimes>,
     /// What it is called now and the command line that goes with it,
     /// under the one lock (`Naming`).
     pub naming: IrqMutex<Naming>,
@@ -125,8 +125,12 @@ pub struct Process {
     pub(super) exception_dispatcher: core::sync::atomic::AtomicU64,
     /// ntdll!KiUserApcDispatcher in this process, or 0 (no user APCs run).
     pub apc_dispatcher: core::sync::atomic::AtomicU64,
-    /// The job object the process is in (nt::job).
+    /// The innermost job the process is in (nt::job, `jobs_of`); it
+    /// keeps it when it has ended, though the job knows it no more.
     pub job: IrqMutex<Option<ObjectRef>>,
+    /// It was ended with its job, whose completion port is not told of
+    /// each such process.
+    pub ended_by_job: core::sync::atomic::AtomicBool,
     /// The priority class (PROCESS_PRIORITY_CLASS_*: 2 is NORMAL), as set
     /// through ProcessPriorityClass. Recorded only: every thread runs at
     /// the normal base priority (thread.rs).
@@ -310,7 +314,14 @@ impl Process {
         let mut threads = self.threads.lock();
         let before = threads.len();
         threads.retain(|t| !KArc::ptr_eq(t, thread));
-        before != threads.len() && threads.is_empty()
+        if before == threads.len() {
+            return false;
+        }
+        if let ObjectBody::Thread(t) = &thread.body {
+            let mut ran = self.threads_ran.lock();
+            *ran = ran.plus(t.cpu_times());
+        }
+        threads.is_empty()
     }
 
     pub fn thread_count(&self) -> usize {
@@ -611,6 +622,9 @@ pub fn dump() {
             p.commit.load(core::sync::atomic::Ordering::Relaxed) * 4,
             *p.quota
         );
+        if p.job.lock().is_some() {
+            info!("process: pid {} is in {}", p.id, super::job::Described(p));
+        }
     }
 }
 
@@ -1307,7 +1321,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
             commit: core::sync::atomic::AtomicU64::new(0),
             commit_peak: core::sync::atomic::AtomicU64::new(0),
             commit_ended: core::sync::atomic::AtomicBool::new(false),
-            cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
+            threads_ran: IrqMutex::named("process.threads_ran", platform::CpuTimes::default()),
             naming: IrqMutex::new(Naming::EMPTY),
             security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
@@ -1321,6 +1335,7 @@ fn spawn_inner(spec: Spawn<'_>) -> Result<(KArc<Process>, ObjectRef), LoadError>
         exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
         apc_dispatcher: core::sync::atomic::AtomicU64::new(0),
         job: IrqMutex::new(None),
+        ended_by_job: core::sync::atomic::AtomicBool::new(false),
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
         console: IrqMutex::new(console),
         console_freed: core::sync::atomic::AtomicBool::new(false),
@@ -1552,15 +1567,16 @@ pub fn set_naming(process: &Process, current: CurrentName, command_line: &str) {
 }
 
 impl Core {
-    /// Nanoseconds its threads have run, ended and live.
-    pub fn cpu_time_ns(&self) -> u64 {
-        let mut ns = self.cpu_ended_ns.load(core::sync::atomic::Ordering::Relaxed);
-        for t in self.threads.lock().iter() {
+    /// How long its threads have run, ended and live.
+    pub fn cpu_times(&self) -> platform::CpuTimes {
+        let threads = self.threads.lock();
+        let mut ran = *self.threads_ran.lock();
+        for t in threads.iter() {
             if let ObjectBody::Thread(t) = &t.body {
-                ns += t.cpu_time_ns();
+                ran = ran.plus(t.cpu_times());
             }
         }
-        ns
+        ran
     }
 
     /// How many live threads it has.
@@ -1624,7 +1640,7 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
             commit: core::sync::atomic::AtomicU64::new(0),
             commit_peak: core::sync::atomic::AtomicU64::new(0),
             commit_ended: core::sync::atomic::AtomicBool::new(false),
-            cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
+            threads_ran: IrqMutex::named("process.threads_ran", platform::CpuTimes::default()),
             naming: IrqMutex::new(Naming::EMPTY),
             security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
@@ -1638,6 +1654,7 @@ pub fn create_bare(bare: Bare) -> Result<KArc<Process>, LoadError> {
         exception_dispatcher: core::sync::atomic::AtomicU64::new(0),
         apc_dispatcher: core::sync::atomic::AtomicU64::new(0),
         job: IrqMutex::new(None),
+        ended_by_job: core::sync::atomic::AtomicBool::new(false),
         priority_class: core::sync::atomic::AtomicU8::new(PRIORITY_CLASS_NORMAL),
         console: IrqMutex::new(bare.console),
         console_freed: core::sync::atomic::AtomicBool::new(false),
@@ -1816,6 +1833,8 @@ pub fn finish(process: &KArc<Process>, last_status: NtStatus) {
     // The address space goes before the object is signaled, so that a
     // waiter that wakes finds the process without one (as on Windows).
     release_space(process);
+    // Its jobs' completion ports hear of it.
+    super::job::left(process, status);
     // Signaled last, as on Windows: a waiter that wakes finds the
     // process's handles closed (its named objects gone, its files and pipe
     // ends closed). Signaled first, a parent on another CPU could open a
@@ -1936,6 +1955,12 @@ fn simd_status(mxcsr: u32, compat: bool) -> NtStatus {
 /// platform's, and on the aarch64 kernel an x64 thread's from the
 /// interpreter (`abi::UserTrap`).
 fn on_user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
+    platform::enter_kernel();
+    user_exception(frame, cr2);
+    platform::leave_kernel();
+}
+
+fn user_exception<T: super::abi::UserTrap>(frame: &mut T, cr2: Option<u64>) {
     let vector = frame.vector();
     let process = current();
     let pid = process.as_ref().map_or(0, |p| p.id);
@@ -2170,7 +2195,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
             commit: AtomicU64::new(0),
             commit_peak: AtomicU64::new(0),
             commit_ended: AtomicBool::new(false),
-            cpu_ended_ns: core::sync::atomic::AtomicU64::new(0),
+            threads_ran: IrqMutex::named("process.threads_ran", platform::CpuTimes::default()),
             naming: IrqMutex::new(Naming::EMPTY),
             security: IrqMutex::new(initial_security(&token)),
             token: IrqMutex::new(token),
@@ -2184,6 +2209,7 @@ pub fn adopt(a: Adopted) -> Result<KArc<Process>, NtStatus> {
         exception_dispatcher: AtomicU64::new(a.exception_dispatcher),
         apc_dispatcher: AtomicU64::new(a.apc_dispatcher),
         job: IrqMutex::new(None),
+        ended_by_job: core::sync::atomic::AtomicBool::new(false),
         priority_class: AtomicU8::new(a.priority_class),
         console: IrqMutex::new(None),
         console_freed: core::sync::atomic::AtomicBool::new(false),

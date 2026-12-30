@@ -24,6 +24,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// mode instead of the caller's (gala's processes always do: the error
 /// mode is not inherited yet). NSIS uninstallers pass it.
 const CREATE_DEFAULT_ERROR_MODE: u32 = 0x0400_0000;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 /// NORMAL_PRIORITY_CLASS: the class a new process gets anyway (ODT's
 /// setup.exe passes it when it starts its copy).
 const NORMAL_PRIORITY_CLASS: u32 = 0x20;
@@ -59,8 +60,31 @@ pub(crate) struct StartupInfoEx {
 const STARTUPINFO_SIZE: usize = core::mem::offset_of!(StartupInfoEx, attribute_list);
 
 /// The most handles a 32-bit caller's PROC_THREAD_ATTRIBUTE_HANDLE_LIST
-/// may name (widened for GalaCreateProcess on the stack).
+/// or _JOB_LIST may name (widened for GalaCreateProcess on the stack).
 const MAX_HANDLE_LIST: usize = 64;
+
+/// A start-up attribute's array of handles for GalaCreateProcess's block,
+/// which holds 64-bit ones: its address and count. A 32-bit caller's are
+/// sign-extended into `wide`; None: more than there is room for.
+fn handle_array(
+    (handles, size): (usize, usize),
+    wide: &mut [u64; MAX_HANDLE_LIST],
+) -> Option<(u64, u32)> {
+    let count = size / size_of::<usize>();
+    if size_of::<usize>() == 8 {
+        return Some((handles as u64, count as u32));
+    }
+    if count > MAX_HANDLE_LIST {
+        unsupported(b"kernel32.dll!CreateProcess(handle list)", count as u64);
+        return None;
+    }
+    // SAFETY: the attribute's array of `count` handles.
+    let list = unsafe { core::slice::from_raw_parts(handles as *const usize, count) };
+    for (w, &h) in wide.iter_mut().zip(list) {
+        *w = h as isize as u64;
+    }
+    Some((wide.as_ptr() as u64, count as u32))
+}
 
 /// STARTUPINFO.dwFlags.
 ///
@@ -73,6 +97,8 @@ unsafe fn startup_flags(startup: *const u8) -> u32 {
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x2_0002;
 const PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY: usize = 0x2_0007;
+/// An array of jobs, which the child joins one after the other.
+const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x2_000d;
 /// An HPCON (CreatePseudoConsole): the child is attached to it.
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x2_0016;
 /// GROUP_AFFINITY (16 bytes), for threads.
@@ -521,6 +547,7 @@ fn create_process(
         & !(CREATE_SUSPENDED
             | CREATE_UNICODE_ENVIRONMENT
             | EXTENDED_STARTUPINFO_PRESENT
+            | CREATE_BREAKAWAY_FROM_JOB
             | IGNORED_FLAGS);
     if unknown != 0 {
         unsupported(b"kernel32.dll!CreateProcessW(flags)", unknown.into());
@@ -613,7 +640,23 @@ fn create_process(
     } else {
         core::ptr::null()
     };
-    let handle_list = attribute(list, PROC_THREAD_ATTRIBUTE_HANDLE_LIST);
+    // The handles and the jobs it names.
+    let (mut wide, mut wide_jobs) = ([0u64; MAX_HANDLE_LIST], [0u64; MAX_HANDLE_LIST]);
+    let mut handle_list = None;
+    let mut job_list = None;
+    for (which, wide, out) in [
+        (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &mut wide, &mut handle_list),
+        (PROC_THREAD_ATTRIBUTE_JOB_LIST, &mut wide_jobs, &mut job_list),
+    ] {
+        let Some(given) = attribute(list, which) else { continue };
+        *out = handle_array(given, wide);
+        if out.is_none() {
+            if own_env {
+                FreeEnvironmentStringsW(env);
+            }
+            return fail_with(ERROR_NOT_SUPPORTED, FALSE);
+        }
+    }
     // The pseudo console's session (the HPCON's first field).
     let pseudo_console = attribute(list, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE)
         // SAFETY: an HPCON from CreatePseudoConsole (a PseudoConsole).
@@ -642,7 +685,7 @@ fn create_process(
         // SAFETY: quote_program wrote given.len() + 2 units and a NUL.
         unsafe { core::slice::from_raw_parts(quoted, given.len() + 2) }
     };
-    let mut p = [0u8; 200];
+    let mut p = [0u8; 216];
     let mut put = |at: usize, v: u64| p[at..at + 8].copy_from_slice(&v.to_le_bytes());
     put(0, image.chars.as_ptr() as u64);
     put(16, line.as_ptr() as u64);
@@ -677,27 +720,18 @@ fn create_process(
         p[136..144].copy_from_slice(&reserved.to_le_bytes());
         p[144..148].copy_from_slice(&u32::from(reserved_len).to_le_bytes());
     }
-    // The block's handle list holds 64-bit handles: a 32-bit caller's are
-    // widened (sign-extended) into `wide`.
-    let mut wide = [0u64; MAX_HANDLE_LIST];
-    if let Some((handles, size)) = handle_list {
-        let count = size / size_of::<usize>();
-        let handles = if size_of::<usize>() == 8 {
-            handles as u64
-        } else if count <= MAX_HANDLE_LIST {
-            // SAFETY: the attribute's array of `count` handles.
-            let list = unsafe { core::slice::from_raw_parts(handles as *const usize, count) };
-            for (w, &h) in wide.iter_mut().zip(list) {
-                *w = h as isize as u64;
-            }
-            wide.as_ptr() as u64
-        } else {
-            unsupported(b"kernel32.dll!CreateProcess(handle list)", count as u64);
-            return fail_with(ERROR_NOT_SUPPORTED, FALSE);
-        };
-        bits |= 4;
-        p[120..128].copy_from_slice(&handles.to_le_bytes());
-        p[128..132].copy_from_slice(&(count as u32).to_le_bytes());
+    // Flag 4: only these handles are inherited; flag 1024: jobs the child
+    // joins.
+    for (list, bit, at) in [(handle_list, 4, 120), (job_list, 1024, 200)] {
+        if let Some((handles, count)) = list {
+            bits |= bit;
+            p[at..at + 8].copy_from_slice(&handles.to_le_bytes());
+            p[at + 8..at + 12].copy_from_slice(&count.to_le_bytes());
+        }
+    }
+    // Flag 2048: outside of the caller's jobs, if they let it.
+    if flags & CREATE_BREAKAWAY_FROM_JOB != 0 {
+        bits |= 2048;
     }
     if token != 0 {
         bits |= 16;
@@ -739,7 +773,7 @@ fn create_process(
         p[192..196].copy_from_slice(&own_len.to_le_bytes());
     }
     p[12..16].copy_from_slice(&bits.to_le_bytes());
-    // SAFETY: the 200-byte parameter block; its pointers live through
+    // SAFETY: the 216-byte parameter block; its pointers live through
     // the call.
     let status = unsafe { GalaCreateProcess(p.as_mut_ptr()) };
     if own_env {
@@ -1098,13 +1132,17 @@ pub extern "system" fn UpdateProcThreadAttribute(
     if list.is_null() || flags != 0 {
         return fail_with(ERROR_INVALID_PARAMETER, FALSE);
     }
-    if attribute == PROC_THREAD_ATTRIBUTE_HANDLE_LIST {
-        if size == 0 || !size.is_multiple_of(8) {
-            return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    if attribute == PROC_THREAD_ATTRIBUTE_HANDLE_LIST || attribute == PROC_THREAD_ATTRIBUTE_JOB_LIST
+    {
+        if size == 0 || !size.is_multiple_of(size_of::<Handle>()) {
+            return fail_with(24, FALSE); // ERROR_BAD_LENGTH
         }
     } else if attribute == PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE {
         // The value is the HPCON itself.
-        if size != 8 || value == 0 {
+        if size != size_of::<Handle>() {
+            return fail_with(24, FALSE); // ERROR_BAD_LENGTH
+        }
+        if value == 0 {
             return fail_with(ERROR_INVALID_PARAMETER, FALSE);
         }
     } else if attribute == PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY {

@@ -475,11 +475,11 @@ pub extern "system" fn GetClipboardData(format: u32) -> usize {
     }
     let (size, serial, source, kind) = match data_info(format) {
         Ok(r) => r,
-        Err(STATUS_INVALID_LOCK_SEQUENCE) => {
-            set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+        Err(STATUS_NOT_FOUND) => return 0,
+        Err(status) => {
+            fail(status);
             return 0;
         }
-        Err(_) => return 0,
     };
     if kind == KIND_HANDLE {
         let mut value = [0u8; 8];

@@ -18,6 +18,7 @@
 /// platform's; host-tested).
 #[cfg(any(test, feature = "web"))]
 pub mod cpus;
+pub mod cputime;
 pub mod stats;
 #[allow(unsafe_code)]
 mod switch;
@@ -40,6 +41,7 @@ use crate::personality::Personality;
 use crate::sync::IrqMutex;
 use crate::time;
 
+pub use cputime::{Load, Times};
 pub use stats::{Hist, ThreadStats, WaitClass};
 
 /// What a thread is to the layer above (`set_object`): its NT thread
@@ -172,13 +174,28 @@ struct Thread {
     /// Times a CPU switched to this thread (SYSTEM_THREAD_INFORMATION's
     /// ContextSwitches; wraps).
     switches: u32,
-    /// Nanoseconds it ran on a CPU before its current turn (the task
-    /// manager's CPU time: `cpu_time_ns`).
+    /// Nanoseconds it ran on a CPU before its current turn
+    /// (`cpu_times`).
     run_ns: u64,
+    /// What has been said of its time: what is said next is no less.
+    said: Times,
+    /// How much of its time in the kernel is in its processors'
+    /// (`Cpu::kernel_ns`).
+    charged_ns: u64,
     /// Its scheduling distributions (`sched::stats`, the task manager's
     /// Statistics view): written in place, never allocated after the
     /// thread is made.
     stats: stats::Counters,
+}
+
+impl Thread {
+    /// How the `ran` it has run divides, a kernel thread's being all the
+    /// kernel's.
+    fn divide(&mut self, ran: u64) -> Times {
+        let kernel = if self.user.is_some() { self.own.split.kernel(ran) } else { ran };
+        self.said = self.said.next(ran, kernel);
+        self.said
+    }
 }
 
 /// Why a `prepare_wait`/`wait` ended.
@@ -236,6 +253,8 @@ struct Cpu {
     since: u64,
     idle_ns: u64,
     busy_ns: u64,
+    /// How much of `busy_ns` threads were in the kernel (`cputime`).
+    kernel_ns: u64,
 }
 
 const OFFLINE: Cpu = Cpu {
@@ -249,6 +268,7 @@ const OFFLINE: Cpu = Cpu {
     since: 0,
     idle_ns: 0,
     busy_ns: 0,
+    kernel_ns: 0,
 };
 
 struct Scheduler {
@@ -314,8 +334,22 @@ impl Scheduler {
         }
         if let Some(t) = self.threads.get_mut(cur) {
             t.run_ns += span;
+            let kernel = t.divide(t.run_ns).kernel;
+            let new = kernel.saturating_sub(t.charged_ns);
+            t.charged_ns = kernel;
+            if !idle {
+                c.kernel_ns += new;
+            }
         }
         span
+    }
+
+    /// Thread `id`'s time so far, the turn it is in included, at `now`.
+    fn times(&mut self, id: ThreadId, now: u64) -> Option<Times> {
+        let running = self.cpus.iter().find(|c| c.online && c.current == id);
+        let turn = running.map_or(0, |c| now.saturating_sub(c.since));
+        let t = self.threads.get_mut(id)?;
+        Some(t.divide(t.run_ns + turn))
     }
 
     /// The thread running on this CPU.
@@ -406,6 +440,8 @@ fn adopted(name: &'static str, is_idle: bool, affinity: u64) -> Result<Thread, S
         pending_continue: None,
         switches: 0,
         run_ns: 0,
+        said: Times::default(),
+        charged_ns: 0,
         stats: stats::Counters::new(),
     })
 }
@@ -538,6 +574,8 @@ fn spawn_inner(
         pending_continue: None,
         switches: 0,
         run_ns: 0,
+        said: Times::default(),
+        charged_ns: 0,
         stats: stats::Counters::new(),
     };
     let thread = try_box(thread)?;
@@ -864,31 +902,49 @@ pub fn context_switches(id: ThreadId) -> u32 {
     with(|s| s.threads.get(id).map_or(0, |t| t.switches))
 }
 
-/// Nanoseconds thread `id` has run on a CPU, its current turn included
-/// (0 for an unknown id). Counted at every `schedule` of a CPU: the
-/// span since that CPU's last one goes to the thread it ran.
-pub fn cpu_time_ns(id: ThreadId) -> u64 {
+/// How long thread `id` has run on a CPU, its current turn included, in
+/// the kernel and in its program (None for an unknown id). Counted at
+/// every `schedule` of a CPU: the span since that CPU's last one goes to
+/// the thread it ran. Neither ever goes back.
+pub fn cpu_times(id: ThreadId) -> Option<Times> {
     let now = time::raw_monotonic_ns();
-    with(|s| {
-        let Some(t) = s.threads.get(id) else { return 0 };
-        let running = s.cpus.iter().find(|c| c.online && c.current == id);
-        t.run_ns + running.map_or(0, |c| now.saturating_sub(c.since))
-    })
+    with(|s| s.times(id, now))
 }
 
-/// CPU `cpu`'s time so far: (busy, idle) nanoseconds, its current turn
-/// included; None for a CPU that does not schedule.
-pub fn cpu_load(cpu: usize) -> Option<(u64, u64)> {
+/// CPU `cpu`'s time so far, its current turn included; None for a CPU
+/// that does not schedule.
+pub fn cpu_load(cpu: usize) -> Option<Load> {
     let now = time::raw_monotonic_ns();
     with(|s| {
         let c = s.cpus.get(cpu).filter(|c| c.online)?;
         let turn = now.saturating_sub(c.since);
-        if c.idle == Some(c.current) {
-            Some((c.busy_ns, c.idle_ns + turn))
+        let (current, idle) = (c.current, c.idle == Some(c.current));
+        let mut load = Load { idle: c.idle_ns, kernel: c.kernel_ns, user: 0 };
+        let mut busy = c.busy_ns;
+        if idle {
+            load.idle += turn;
         } else {
-            Some((c.busy_ns + turn, c.idle_ns))
+            busy += turn;
+            let kernel = s.times(current, now).map_or(0, |t| t.kernel);
+            load.kernel += kernel.saturating_sub(s.thread(current).charged_ns);
         }
+        load.user = busy.saturating_sub(load.kernel);
+        Some(load)
     })
+}
+
+/// The running thread goes from its program into the kernel, for a system
+/// call or a page fault: what it runs until `leave_kernel` is the
+/// kernel's time. The clock's time (`time::raw_monotonic_ns`).
+#[inline]
+pub fn enter_kernel() -> u64 {
+    switch::own_time(|split, ran| split.enter(ran))
+}
+
+/// It goes back to its program. The clock's time.
+#[inline]
+pub fn leave_kernel() -> u64 {
+    switch::own_time(|split, ran| split.leave(ran))
 }
 
 /// The CPU the caller runs on (it may move right after).
@@ -992,6 +1048,8 @@ fn switch_away(preempt: bool) {
             s.thread(cur).stats.slice.add(slice);
         }
         s.thread(next).stats.took_cpu(now);
+        let t = s.thread(next);
+        t.own.took_cpu(t.run_ns, now);
         s.thread(next).state = State::Running;
         s.thread(next).in_wait = false;
         if NO_MIGRATE.load(core::sync::atomic::Ordering::Relaxed) {

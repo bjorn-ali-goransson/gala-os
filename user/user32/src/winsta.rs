@@ -79,10 +79,10 @@ unsafe extern "system" {
 
 /// UNICODE_STRING, OBJECT_ATTRIBUTES and SECURITY_ATTRIBUTES.
 #[repr(C)]
-struct UnicodeString {
-    length: u16,
-    maximum: u16,
-    buffer: *const u16,
+pub(crate) struct UnicodeString {
+    pub(crate) length: u16,
+    pub(crate) maximum: u16,
+    pub(crate) buffer: *const u16,
 }
 
 #[repr(C)]

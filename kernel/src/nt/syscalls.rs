@@ -84,6 +84,8 @@ pub const NT_ASSIGN_PROCESS_TO_JOB_OBJECT: u32 = 0x7f0b;
 pub const NT_SET_INFORMATION_JOB_OBJECT: u32 = 0x7f0c;
 pub const NT_QUERY_INFORMATION_JOB_OBJECT: u32 = 0x7f0d;
 pub const NT_IS_PROCESS_IN_JOB: u32 = 0x7f0e;
+pub const NT_OPEN_JOB_OBJECT: u32 = 0x7f64;
+pub const NT_TERMINATE_JOB_OBJECT: u32 = 0x7f65;
 // Keyed events: gala's numbers until verified (reached through ntdll).
 pub const NT_CREATE_KEYED_EVENT: u32 = 0x7f0f;
 pub const NT_OPEN_KEYED_EVENT: u32 = 0x7f10;
@@ -240,6 +242,8 @@ pub const GALA_WINDOW_SURFACE_OPEN: u32 = 0x7f53;
 pub const GALA_WINDOW_DRAG: u32 = 0x7f54;
 /// ... or resize it by its own border.
 pub const GALA_WINDOW_RESIZE: u32 = 0x7f55;
+/// The search behind FindWindow and FindWindowEx.
+pub const GALA_WINDOW_FIND: u32 = 0x7f56;
 /// UIPI's message filters (ChangeWindowMessageFilter(Ex)).
 pub const GALA_WINDOW_FILTER: u32 = 0x7f6a;
 /// The caller is input idle (user32's message wait), and waiting for
@@ -271,7 +275,7 @@ pub const GALA_CLOCK_CONTROL: u32 = 0x7f4c;
 /// gala's random numbers when the random source is mocked (record/replay,
 /// the simulation; ARCHITECTURE "Record/replay"), for gala's ProcessPrng.
 pub const GALA_RANDOM: u32 = 0x7f4d;
-/// The shell's named actions (nt::action; 0x7f4c-0x7f57 are another
+/// The shell's named actions (nt::action; 0x7f4c-0x7f56 are another
 /// agent's).
 pub const GALA_DESKTOP_ACTION: u32 = 0x7f58;
 /// gala's test-only request for a kernel handover (ROADMAP R9 (b); allowed
@@ -533,6 +537,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WINDOW_SURFACE_OPEN, "GalaWindowSurfaceOpen", 3, gala_window_surface_open),
     (GALA_WINDOW_DRAG, "GalaWindowDrag", 1, gala_window_drag),
     (GALA_WINDOW_RESIZE, "GalaWindowResize", 2, gala_window_resize),
+    (GALA_WINDOW_FIND, "GalaWindowFind", 5, gala_window_find),
     (GALA_WINDOW_FILTER, "GalaWindowFilter", 4, gala_window_filter),
     (GALA_WINDOW_IDLE, "GalaWindowIdle", 0, gala_window_idle),
     (GALA_WINDOW_WAIT_IDLE, "GalaWindowWaitIdle", 2, gala_window_wait_idle),
@@ -702,6 +707,8 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
         job_calls::nt_query_information_job_object,
     ),
     (NT_IS_PROCESS_IN_JOB, "NtIsProcessInJob", 2, job_calls::nt_is_process_in_job),
+    (NT_OPEN_JOB_OBJECT, "NtOpenJobObject", 3, job_calls::nt_open_job_object),
+    (NT_TERMINATE_JOB_OBJECT, "NtTerminateJobObject", 2, job_calls::nt_terminate_job_object),
     (NT_CREATE_KEYED_EVENT, "NtCreateKeyedEvent", 4, nt_create_keyed_event),
     (NT_OPEN_KEYED_EVENT, "NtOpenKeyedEvent", 3, nt_open_keyed_event),
     (NT_WAIT_FOR_KEYED_EVENT, "NtWaitForKeyedEvent", 4, nt_wait_for_keyed_event),
@@ -899,8 +906,9 @@ fn serve<const COSTS: bool>(frame: &mut SyscallFrame) {
     let waits = index.is_some_and(|i| WAITS[i]);
     path.mark(Part::Lookup);
     // The clock is read once here and once when the service is done: for
-    // the flight recorder's two records and the call's time.
-    let started = crate::flight::now_ns();
+    // the flight recorder's two records, the call's time and the thread's
+    // time in the kernel.
+    let started = platform::enter_kernel();
     crate::flight::record_at(
         started,
         crate::flight::Kind::Syscall,
@@ -959,7 +967,7 @@ fn serve<const COSTS: bool>(frame: &mut SyscallFrame) {
     if status != NtStatus::USER_APC && thread::has_special_user_apc(t) {
         super::abi::deliver_special_apc(&call, status);
     }
-    let mut ended = crate::flight::now_ns();
+    let mut ended = platform::leave_kernel();
     crate::flight::record_at(
         ended,
         crate::flight::Kind::SyscallDone,
@@ -968,8 +976,10 @@ fn serve<const COSTS: bool>(frame: &mut SyscallFrame) {
     );
     // C:'s changes are written back lazily; a writer past the dirty limit
     // writes back here (throttling), which is time of its call.
-    if super::persist::after_call() {
-        ended = crate::flight::now_ns();
+    if super::persist::to_do_after_call() {
+        platform::enter_kernel();
+        super::persist::after_call();
+        ended = platform::leave_kernel();
     }
     path.mark(Part::After);
     super::stats::called(index, ended.saturating_sub(started));
@@ -1900,7 +1910,8 @@ impl Call<'_> {
             Err(e) => return e,
         };
         if self.write_u64(out, handle.0).is_err() {
-            self.process.handles.lock().close(handle);
+            let closed = self.process.handles.lock().close(handle);
+            drop(closed);
             return NtStatus::ACCESS_VIOLATION;
         }
         NtStatus::SUCCESS
@@ -2749,14 +2760,22 @@ fn no_window(call: &Call<'_>, hwnd: u64, what: &str) -> NtStatus {
     NtStatus::INVALID_HANDLE
 }
 
+/// The process of window `hwnd` of the caller's session, if there is such
+/// a window for the caller: a job's interface limits may keep it from
+/// other programs' (nt::job).
+fn window_owner(call: &Call<'_>, hwnd: u64) -> Option<u32> {
+    let owner = call.process.desk.windows.owner_pid(hwnd)?;
+    super::job::may_use_windows_of(&call.process, owner.into()).then_some(owner)
+}
+
 /// GalaWindowQuery(Hwnd, *Info): any process's window's record;
 /// STATUS_INVALID_HANDLE when there is none. The caller names the format
 /// it reads in the buffer's version field (bytes 84..88): 2 gets a
 /// version 2 record, anything else (a zeroed buffer) version 1.
 fn gala_window_query(call: &mut Call<'_>) -> NtStatus {
-    let Some(info) = call.process.desk.windows.query(arg!(call, 0)) else {
-        return no_window(call, arg!(call, 0), "asked about");
-    };
+    let hwnd = arg!(call, 0);
+    let known = window_owner(call, hwnd).and_then(|_| call.process.desk.windows.query(hwnd));
+    let Some(info) = known else { return no_window(call, hwnd, "asked about") };
     let mut asked = [0u8; 4];
     if call.process.read(arg!(call, 1) + 84, &mut asked).is_err() {
         return NtStatus::ACCESS_VIOLATION;
@@ -2803,9 +2822,8 @@ fn gala_window_surface(call: &mut Call<'_>) -> NtStatus {
 /// for a window without one (a child, another session's).
 fn gala_window_surface_open(call: &mut Call<'_>) -> NtStatus {
     let hwnd = arg!(call, 0);
-    let Some((section, offset, width, height, desktop, generation)) =
-        call.process.desk.windows.surface(hwnd)
-    else {
+    let surface = window_owner(call, hwnd).and_then(|_| call.process.desk.windows.surface(hwnd));
+    let Some((section, offset, width, height, desktop, generation)) = surface else {
         return no_window(call, hwnd, "asked for the surface of");
     };
     let mut info = [0u8; 24];
@@ -2891,6 +2909,24 @@ fn gala_window_children(call: &mut Call<'_>) -> NtStatus {
     NtStatus::SUCCESS
 }
 
+/// GalaWindowFind(Parent, After, *Class, *Title, *Hwnd): the highest window
+/// below After (0: from the top) whose parent is Parent (0: every process's
+/// top-level windows on the calling thread's desktop) and whose class and
+/// title are those of the UNICODE_STRINGs (NULL: any); 0 when there is none,
+/// STATUS_INVALID_HANDLE when After is no window. A job's limits on window
+/// handles do not apply to a search, as on Windows.
+fn gala_window_find(call: &mut Call<'_>) -> NtStatus {
+    let name = |ptr: u64| (ptr != 0).then(|| call.unicode_string(ptr)).transpose();
+    let (class, title) = (tri!(name(arg!(call, 2))), tri!(name(arg!(call, 3))));
+    let on = if arg!(call, 0) == 0 { tri!(call.own_desktop_id()) } else { 0 };
+    let from = (arg!(call, 0), arg!(call, 1), on);
+    let found = call.process.desk.windows.find(from, class.as_deref(), title.as_deref());
+    if call.process.write(arg!(call, 4), &tri!(found).to_le_bytes()).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    NtStatus::SUCCESS
+}
+
 /// The caller as UIPI sees it: its process and its primary token's
 /// integrity level.
 fn uipi_sender(call: &Call<'_>) -> super::window::Sender {
@@ -2910,7 +2946,8 @@ fn uipi_level(pid: Option<u32>) -> u32 {
 /// the window's process, a message no filter lets through).
 fn gala_window_post(call: &mut Call<'_>) -> NtStatus {
     let (hwnd, message) = (arg!(call, 0), arg!(call, 1) as u32);
-    let to_level = uipi_level(call.process.desk.windows.owner_pid(hwnd));
+    let Some(owner) = window_owner(call, hwnd) else { return no_window(call, hwnd, "posted to") };
+    let to_level = uipi_level(Some(owner));
     let from = uipi_sender(call);
     let posted =
         call.process.desk.windows.post(from, to_level, hwnd, message, arg!(call, 2), arg!(call, 3));
@@ -3083,7 +3120,10 @@ fn gala_window_send(call: &mut Call<'_>) -> NtStatus {
     let u64_at = |at: usize| u64::from_le_bytes(req[at..at + 8].try_into().unwrap_or([0; 8]));
     let u32_at = |at: usize| u32::from_le_bytes(req[at..at + 4].try_into().unwrap_or([0; 4]));
     let data = tri!(read_vec(call, u64_at(32), u32_at(40) as usize));
-    let to_level = uipi_level(call.process.desk.windows.owner_pid(u64_at(0)));
+    let Some(owner) = window_owner(call, u64_at(0)) else {
+        return no_window(call, u64_at(0), "sent to");
+    };
+    let to_level = uipi_level(Some(owner));
     let sent = call.process.desk.windows.send(super::window::Request {
         from_pid: call.process.id as u32,
         from_level: call.process.integrity_level(),
@@ -4303,12 +4343,8 @@ fn nt_query_information_thread(call: &mut Call<'_>) -> NtStatus {
     match class {
         0 => {}
         THREAD_TIMES => {
-            // KERNEL_USER_TIMES { CreateTime, ExitTime, KernelTime, UserTime }
-            // TODO: account kernel and user time.
-            let mut b = [0u8; 32];
-            b[0..8].copy_from_slice(&t.create_time.to_le_bytes());
-            b[8..16].copy_from_slice(&t.exit_time.lock().to_le_bytes());
-            return call.return_info(&b, buffer, length, ret_ptr);
+            let times = kernel_user_times(t.create_time, *t.exit_time.lock(), t.cpu_times());
+            return call.return_info(&times, buffer, length, ret_ptr);
         }
         THREAD_WIN32_START_ADDRESS => {
             return call.return_info(&t.win32_start.to_le_bytes(), buffer, length, ret_ptr);
@@ -4388,6 +4424,18 @@ fn nt_query_information_thread(call: &mut Call<'_>) -> NtStatus {
     let increment = super::thread::base_increment(base);
     b[44..48].copy_from_slice(&increment.to_le_bytes());
     call.return_info(&b, buffer, length, ret_ptr)
+}
+
+/// KERNEL_USER_TIMES { CreateTime, ExitTime, KernelTime, UserTime }, the
+/// last two in 100 ns units.
+fn kernel_user_times(created: u64, ended: u64, ran: platform::CpuTimes) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (to, time) in
+        out.chunks_exact_mut(8).zip([created, ended, ran.kernel / 100, ran.user / 100])
+    {
+        to.copy_from_slice(&time.to_le_bytes());
+    }
+    out
 }
 
 const THREAD_TIMES: u64 = 1;
@@ -5326,12 +5374,8 @@ fn nt_query_information_process(call: &mut Call<'_>) -> NtStatus {
             return call.return_info(&peb32.to_le_bytes(), buffer, length, ret_ptr);
         }
         PROCESS_TIMES => {
-            // KERNEL_USER_TIMES { CreateTime, ExitTime, KernelTime,
-            // UserTime }; CPU times are not accounted yet (0).
-            let mut t = [0u8; 32];
-            t[0..8].copy_from_slice(&p.create_time.to_le_bytes());
-            t[8..16].copy_from_slice(&p.exit_time.lock().to_le_bytes());
-            return call.return_info(&t, buffer, length, ret_ptr);
+            let times = kernel_user_times(p.create_time, *p.exit_time.lock(), p.cpu_times());
+            return call.return_info(&times, buffer, length, ret_ptr);
         }
         PROCESS_PRIORITY_CLASS => {
             // PROCESS_PRIORITY_CLASS { BOOLEAN Foreground; UCHAR PriorityClass }.
@@ -5456,7 +5500,16 @@ fn process_information(buffer: u64) -> Result<Vec<u8>, NtStatus> {
     use super::sysinfo::{ProcessRecord, ThreadRecord, push_process};
     let no_memory = |_| NtStatus::NO_MEMORY;
     let mut out = Vec::new();
-    let idle = ProcessRecord { id: 0, parent_id: 0, create_time: 0, handle_count: 0, name: "" };
+    // The idle process has run for as long as the processors idled.
+    let idled = processor_loads().map(|load| load.idle).sum();
+    let idle = ProcessRecord {
+        id: 0,
+        parent_id: 0,
+        create_time: 0,
+        ran: platform::CpuTimes { kernel: idled, user: 0 },
+        handle_count: 0,
+        name: "",
+    };
     push_process(&mut out, &idle, &[], buffer).map_err(no_memory)?;
     for p in process::running().map_err(no_memory)? {
         if p.personality != platform::Personality::Nt {
@@ -5469,6 +5522,7 @@ fn process_information(buffer: u64) -> Result<Vec<u8>, NtStatus> {
                     id: t.id,
                     start: t.win32_start,
                     create_time: t.create_time,
+                    ran: t.cpu_times(),
                     context_switches: t.context_switches(),
                     wait_reason: t.wait_reason(),
                     state: t.nt_state(),
@@ -5480,6 +5534,7 @@ fn process_information(buffer: u64) -> Result<Vec<u8>, NtStatus> {
             id: p.id,
             parent_id: p.parent_id,
             create_time: p.create_time,
+            ran: p.cpu_times(),
             handle_count: p.handles.lock().iter().count() as u32,
             name: p.name,
         };
@@ -5544,6 +5599,16 @@ fn gala_tasks(call: &mut Call<'_>) -> NtStatus {
         Ok(()) => NtStatus::SUCCESS,
         Err(_) => NtStatus::ACCESS_VIOLATION,
     }
+}
+
+/// The time of each processor so far. Where it is not counted (gala-um:
+/// the host schedules) each has idled since the start.
+fn processor_loads() -> impl Iterator<Item = platform::CpuLoad> {
+    let online = platform::online_mask();
+    (0..64usize).filter(move |cpu| online & (1 << cpu) != 0).map(|cpu| {
+        let idle = || platform::CpuLoad { idle: platform::monotonic_ns(), kernel: 0, user: 0 };
+        platform::cpu_load(cpu).unwrap_or_else(idle)
+    })
 }
 
 /// NtQuerySystemInformation(Class, Buffer, Length, *ReturnLength)
@@ -5611,6 +5676,25 @@ fn nt_query_system_information(call: &mut Call<'_>) -> NtStatus {
             let info = sysinfo::query_performance_counter_information();
             let length = if length >= info.len() as u64 { info.len() as u64 } else { length };
             call.return_info(&info, buffer, length, ret_ptr)
+        }
+        sysinfo::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION => {
+            // As many of the processors as there is room for, one at least.
+            let entry = sysinfo::PROCESSOR_PERFORMANCE_ENTRY;
+            let mut size = 0;
+            for load in processor_loads().take(length as usize / entry) {
+                let info = sysinfo::processor_performance(load);
+                if call.process.write(buffer + size as u64, &info).is_err() {
+                    return NtStatus::ACCESS_VIOLATION;
+                }
+                size += entry;
+            }
+            if size == 0 {
+                return NtStatus::INFO_LENGTH_MISMATCH;
+            }
+            if ret_ptr != 0 {
+                tri!(call.write_u32(ret_ptr, size as u32));
+            }
+            NtStatus::SUCCESS
         }
         sysinfo::SYSTEM_PROCESS_INFORMATION => {
             let info = tri!(process_information(buffer));
@@ -5872,8 +5956,20 @@ fn create_object(
     object: ObjectRef,
     same: fn(&KObject) -> bool,
 ) -> NtStatus {
-    let attrs = tri!(call.object_attributes(attrs_ptr, DIRECTORY_CREATE_OBJECT));
     tri!(security_calls::assign_object(call, &object, attrs_ptr));
+    create_secured(call, out, access, attrs_ptr, object, same)
+}
+
+/// `create_object` for an object that has its descriptor.
+fn create_secured(
+    call: &mut Call<'_>,
+    out: u64,
+    access: u32,
+    attrs_ptr: u64,
+    object: ObjectRef,
+    same: fn(&KObject) -> bool,
+) -> NtStatus {
+    let attrs = tri!(call.object_attributes(attrs_ptr, DIRECTORY_CREATE_OBJECT));
     let (object, existed, handle_attributes, _pin) =
         tri!(link_new_object(call, attrs, object, same));
     let status = if existed {
@@ -6720,7 +6816,8 @@ impl Call<'_> {
             Err(e) => return e,
         };
         if self.write_u64(out, handle.0).is_err() {
-            self.process.handles.lock().close(handle);
+            let closed = self.process.handles.lock().close(handle);
+            drop(closed);
             return NtStatus::ACCESS_VIOLATION;
         }
         tri!(self.write_iosb(iosb, NtStatus::SUCCESS, information));
@@ -6797,7 +6894,8 @@ fn nt_create_named_pipe_file(call: &mut Call<'_>) -> NtStatus {
         Err(e) => return e,
     };
     if call.write_u64(out, handle.0).is_err() {
-        call.process.handles.lock().close(handle);
+        let closed = call.process.handles.lock().close(handle);
+        drop(closed);
         return NtStatus::ACCESS_VIOLATION;
     }
     tri!(call.write_iosb(iosb, NtStatus::SUCCESS, file::FILE_CREATED));
@@ -8044,8 +8142,22 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
     }
     let command_line = core::str::from_utf8(&command_line).unwrap_or("");
     let directory = core::str::from_utf8(&directory).unwrap_or("C:\\");
-    // The caller's job: its limit, and the job the child joins.
-    let job = tri!(job_calls::job_for_child(&call.process));
+    // The caller's jobs: whether the child may leave them (flag 2048,
+    // CREATE_BREAKAWAY_FROM_JOB) or has a place in them, and the one it
+    // starts in. Then flag 1024, those it joins after it
+    // (PROC_THREAD_ATTRIBUTE_JOB_LIST): their handles at 200, their number
+    // at 208.
+    let job = tri!(super::job::for_child(&call.process, flags & 2048 != 0));
+    let mut job_list = Vec::new();
+    if flags & 1024 != 0 {
+        let mut ext = [0u8; 12];
+        if call.process.read(ptr + 200, &mut ext).is_err() {
+            return NtStatus::ACCESS_VIOLATION;
+        }
+        let at = u64::from_le_bytes(ext[0..8].try_into().unwrap_or([0; 8]));
+        let count = u32::from_le_bytes(ext[8..12].try_into().unwrap_or([0; 4]));
+        job_list = tri!(job_calls::job_list(call, at, count));
+    }
     let parent_token = call.process.token.lock().clone();
     // Flag 16: the primary token at 152 (CreateProcessAsUserW): TOKEN_QUERY,
     // TOKEN_DUPLICATE and TOKEN_ASSIGN_PRIMARY on the handle, a primary
@@ -8083,7 +8195,10 @@ fn gala_create_process(call: &mut Call<'_>) -> NtStatus {
         }
         Err(_) => return NtStatus::NO_MEMORY,
     };
-    job_calls::join(&child, job);
+    if let Err(e) = super::job::start(&call.process, &child, job.as_ref(), &job_list) {
+        process::terminate(&child, e, false);
+        return e;
+    }
     child.ui.request(desktop_origin, desktop_spec, inherited_station);
     let thread_id = match &thread_object.body {
         ObjectBody::Thread(t) => t.id,
@@ -8720,7 +8835,8 @@ fn post_completion(call: &Call<'_>, file: &file::FileObject, iosb: u64, status: 
     post_packet(&port, packet);
 }
 
-fn post_packet(port: &ObjectRef, packet: super::object::CompletionPacket) -> NtStatus {
+/// Queues `packet` on completion port `port` and wakes who waits there.
+pub(super) fn post_packet(port: &ObjectRef, packet: super::object::CompletionPacket) -> NtStatus {
     let ObjectBody::IoCompletion(c) = &port.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
     if c.queue.lock().push(packet).is_err() {
         return NtStatus::NO_MEMORY;

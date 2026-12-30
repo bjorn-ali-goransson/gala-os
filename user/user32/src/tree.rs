@@ -14,9 +14,10 @@
 //! (WM_SETTEXT/WM_GETTEXT), enabling, focus and SetWindowPos/MoveWindow
 //! with WM_WINDOWPOSCHANGED and DefWindowProc's WM_MOVE/WM_SIZE.
 
+use crate::foreign::Info;
 use crate::window::{
-    Handle, Hwnd, MAX_WINDOWS, NO_WINDOW, SendMessageW, State, Window, WndProc, find_class,
-    finish_create, hwnd_of, index_of, me, set_last_error, window, with,
+    Handle, Hwnd, MAX_WINDOWS, NO_WINDOW, SendMessageW, State, Window, WndProc, exists, find_class,
+    finish_create, hwnd_of, index_of, me, no_window, ours, set_last_error, window, with,
 };
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -54,6 +55,7 @@ const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_TLW_WITH_WSCHILD: u32 = 1406;
+const ERROR_CONTROL_ID_NOT_FOUND: u32 = 1421;
 
 /// Z order: top-level windows go on top (ever smaller), children at the
 /// bottom (ever larger).
@@ -124,13 +126,28 @@ fn children(s: &State, parent: Hwnd, out: &mut [usize; 64]) -> usize {
     n
 }
 
-/// The children of `hwnd` (handles; 0 after the last), top first.
+/// What `mine` says of our window `hwnd`, or `theirs` of another
+/// program's; None for no window (nothing is said yet: `no_window`).
+fn about<T>(
+    hwnd: Hwnd,
+    mine: impl FnOnce(&Window) -> T,
+    theirs: impl FnOnce(&Info) -> T,
+) -> Option<T> {
+    match window(hwnd) {
+        Some(w) => Some(mine(&w)),
+        None => crate::foreign::remote(hwnd).map(|i| theirs(&i)),
+    }
+}
+
+/// The children of `hwnd` (handles; 0 after the last), top first. The
+/// desktop's (0 too) are the top-level windows, every program's.
 pub fn children_of(hwnd: Hwnd) -> [Hwnd; 64] {
     let mut out = [0; 64];
+    let desktop = matches!(hwnd, 0 | DESKTOP);
     // Another process's window: its children from the registry.
-    if hwnd != 0 && index_of(hwnd).is_none() && crate::foreign::remote(hwnd).is_some() {
+    if desktop || (index_of(hwnd).is_none() && crate::foreign::remote(hwnd).is_some()) {
         let mut all = [0; 256];
-        let n = crate::foreign::children(hwnd, &mut all).min(64);
+        let n = crate::foreign::children(if desktop { 0 } else { hwnd }, &mut all).min(64);
         out[..n].copy_from_slice(&all[..n]);
         return out;
     }
@@ -337,7 +354,7 @@ pub fn show_child(hwnd: Hwnd, show: bool) -> i32 {
     });
     crate::foreign::sync(hwnd);
     if was != show {
-        crate::window::InvalidateRect(if show { hwnd } else { parent }, core::ptr::null(), 1);
+        crate::window::invalidate(if show { hwnd } else { parent }, true);
         use crate::winevent::{
             CHILDID_SELF, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, OBJID_WINDOW, raise,
         };
@@ -544,9 +561,10 @@ pub extern "system" fn GetFocus() -> Hwnd {
 // ---- Queries ----
 
 /// The desktop window's handle: below the window table, so no window of
-/// it. The desktop is only a name so far (GetDesktopWindow, IsWindow,
-/// GetWindowRect: the screen); top-level windows have parent 0, and a
-/// window made with it as parent is not treated as top-level yet.
+/// it. The functions that are asked about it answer by themselves (it is
+/// visible, enabled, as large as the screen, its children are the top-level
+/// windows); those have parent 0, and a window made with it as parent is
+/// not treated as top-level yet.
 pub const DESKTOP: Hwnd = 0xfff0;
 
 #[unsafe(no_mangle)]
@@ -587,10 +605,10 @@ pub extern "system" fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u3
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetParent(hwnd: Hwnd) -> Hwnd {
-    match window(hwnd) {
-        Some(w) => w.parent,
-        None => crate::foreign::remote(hwnd).map_or(0, |i| i.parent),
+    if hwnd == DESKTOP {
+        return 0;
     }
+    about(hwnd, |w| w.parent, |i| i.parent).unwrap_or_else(|| no_window(0))
 }
 
 /// SetParent(child, new): the old parent (0 for none: top-level windows
@@ -598,7 +616,7 @@ pub extern "system" fn GetParent(hwnd: Hwnd) -> Hwnd {
 /// another desktop).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetParent(hwnd: Hwnd, parent: Hwnd) -> Hwnd {
-    let Some(i) = index_of(hwnd) else { return 0 };
+    let (Some(i), Some(_)) = (index_of(hwnd), ours(hwnd, b"SetParent")) else { return 0 };
     if let (Some(child), Some(new)) = (window(hwnd), window(parent))
         && !crate::winsta::same_desktop(child.thread, new.thread)
     {
@@ -615,13 +633,16 @@ pub extern "system" fn SetParent(hwnd: Hwnd, parent: Hwnd) -> Hwnd {
         core::mem::replace(&mut w.parent, parent)
     });
     crate::foreign::sync_tree(hwnd);
-    crate::window::InvalidateRect(old, core::ptr::null(), 1);
-    crate::window::InvalidateRect(hwnd, core::ptr::null(), 1);
+    crate::window::invalidate(old, true);
+    crate::window::invalidate(hwnd, true);
     old
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn IsChild(parent: Hwnd, hwnd: Hwnd) -> i32 {
+    if !exists(parent) || !exists(hwnd) {
+        return 0;
+    }
     let mut h = hwnd;
     for _ in 0..64 {
         let p = GetParent(h);
@@ -639,9 +660,12 @@ pub extern "system" fn IsChild(parent: Hwnd, hwnd: Hwnd) -> i32 {
 /// GetAncestor(hwnd, GA_PARENT 1 / GA_ROOT 2 / GA_ROOTOWNER 3).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd {
+    if hwnd == DESKTOP {
+        return 0;
+    }
     let Some(i) = index_of(hwnd) else {
         // Another process's window: up its parents in the registry.
-        let Some(info) = crate::foreign::remote(hwnd) else { return 0 };
+        let Some(info) = crate::foreign::remote(hwnd) else { return no_window(0) };
         return match flags {
             1 => info.parent,
             2 | 3 => {
@@ -711,15 +735,15 @@ fn siblings(hwnd: Hwnd) -> Option<([Hwnd; 64], usize, usize)> {
 #[unsafe(no_mangle)]
 pub extern "system" fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd {
     if cmd == 5 {
-        return children_of(hwnd)[0];
+        return if exists(hwnd) { GetTopWindow(hwnd) } else { 0 };
+    }
+    if hwnd == DESKTOP {
+        return 0;
     }
     if cmd == 4 {
-        return match window(hwnd) {
-            Some(w) => w.owner,
-            None => crate::foreign::remote(hwnd).map_or(0, |i| i.owner),
-        };
+        return about(hwnd, |w| w.owner, |i| i.owner).unwrap_or_else(|| no_window(0));
     }
-    let Some((list, n, at)) = siblings(hwnd) else { return 0 };
+    let Some((list, n, at)) = siblings(hwnd) else { return no_window(0) };
     match cmd {
         0 => list[0],
         1 => list[n - 1],
@@ -731,16 +755,27 @@ pub extern "system" fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetTopWindow(hwnd: Hwnd) -> Hwnd {
+    if hwnd != 0 && !exists(hwnd) {
+        return 0;
+    }
     children_of(hwnd)[0]
 }
 
 type EnumProc = extern "system" fn(Hwnd, isize) -> i32;
 
 /// EnumChildWindows: every descendant (depth first), until the procedure
-/// returns FALSE.
+/// returns FALSE; EnumWindows for NULL. FALSE for a window without
+/// children, whatever the procedure would say.
 #[unsafe(no_mangle)]
 pub extern "system" fn EnumChildWindows(parent: Hwnd, proc_: Option<EnumProc>, data: isize) -> i32 {
+    if parent == 0 {
+        return EnumWindows(proc_, data);
+    }
+    if !exists(parent) {
+        return 0;
+    }
     let Some(p) = proc_ else { return 0 };
+    let any = children_of(parent)[0] != 0;
     fn walk(h: Hwnd, p: EnumProc, data: isize) -> bool {
         for &c in children_of(h).iter().take_while(|&&c| c != 0) {
             if p(c, data) == 0 || !walk(c, p, data) {
@@ -750,7 +785,7 @@ pub extern "system" fn EnumChildWindows(parent: Hwnd, proc_: Option<EnumProc>, d
         true
     }
     walk(parent, p, data);
-    1
+    i32::from(any)
 }
 
 /// The top-level windows (of thread `thread`, or all with 0), highest
@@ -796,14 +831,26 @@ pub extern "system" fn EnumWindows(proc_: Option<EnumProc>, data: isize) -> i32 
     }
 }
 
+/// GetDlgItem: the window's child with the id; NULL when there is none
+/// (ERROR_CONTROL_ID_NOT_FOUND, which the functions below that take a
+/// dialog and an id fail with as well) or no such window.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetDlgItem(parent: Hwnd, id: i32) -> Hwnd {
-    children_of(parent)
+    if !exists(parent) {
+        return 0;
+    }
+    match children_of(parent)
         .iter()
         .copied()
         .take_while(|&c| c != 0)
         .find(|&c| GetDlgCtrlID(c) == id)
-        .unwrap_or(0)
+    {
+        Some(item) => item,
+        None => {
+            set_last_error(ERROR_CONTROL_ID_NOT_FOUND);
+            0
+        }
+    }
 }
 
 /// SendDlgItemMessageW: SendMessageW to the dialog's control `id` (0
@@ -822,15 +869,12 @@ pub extern "system" fn SendDlgItemMessageW(
     }
 }
 
-/// SetDlgItemTextW: SetWindowTextW of the dialog's control `id` (FALSE,
-/// ERROR_CONTROL_ID_NOT_FOUND, when there is none).
+/// SetDlgItemTextW: SetWindowTextW of the dialog's control `id` (FALSE
+/// when there is none).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetDlgItemTextW(dialog: Hwnd, id: i32, text: *const u16) -> i32 {
     match GetDlgItem(dialog, id) {
-        0 => {
-            crate::set_last_error(1421);
-            0
-        }
+        0 => 0,
         c => SetWindowTextW(c, text),
     }
 }
@@ -845,7 +889,6 @@ pub extern "system" fn GetDlgItemTextW(dialog: Hwnd, id: i32, buf: *mut u16, n: 
                 // SAFETY: the caller's buffer of n characters.
                 unsafe { *buf = 0 };
             }
-            crate::set_last_error(1421);
             0
         }
         c => GetWindowTextW(c, buf, n).max(0) as u32,
@@ -857,10 +900,7 @@ pub extern "system" fn GetDlgItemTextW(dialog: Hwnd, id: i32, buf: *mut u16, n: 
 pub extern "system" fn CheckDlgButton(dialog: Hwnd, id: i32, check: u32) -> i32 {
     const BM_SETCHECK: u32 = 0x00f1;
     match GetDlgItem(dialog, id) {
-        0 => {
-            crate::set_last_error(1421);
-            0
-        }
+        0 => 0,
         c => {
             crate::window::SendMessageW(c, BM_SETCHECK, check as usize, 0);
             1
@@ -870,17 +910,20 @@ pub extern "system" fn CheckDlgButton(dialog: Hwnd, id: i32, check: u32) -> i32 
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetDlgCtrlID(hwnd: Hwnd) -> i32 {
-    match window(hwnd) {
-        Some(w) => w.id as i32,
-        None => crate::foreign::remote(hwnd).map_or(0, |i| i.id as i32),
+    if hwnd == DESKTOP {
+        return 0;
     }
+    about(hwnd, |w| w.id as i32, |i| i.id as i32).unwrap_or_else(|| no_window(0))
 }
 
 // ---- Coordinates ----
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetClientRect(hwnd: Hwnd, rect: *mut [i32; 4]) -> i32 {
-    let Some(w) = window(hwnd) else { return 0 };
+    if hwnd == DESKTOP {
+        return GetWindowRect(hwnd, rect);
+    }
+    let Some(w) = ours(hwnd, b"GetClientRect") else { return 0 };
     // SAFETY: the caller's RECT.
     unsafe { *rect = [0, 0, w.cw, w.ch] };
     1
@@ -894,7 +937,7 @@ pub extern "system" fn GetWindowRect(hwnd: Hwnd, rect: *mut [i32; 4]) -> i32 {
         return 1;
     }
     let Some(i) = index_of(hwnd) else {
-        let Some(info) = crate::foreign::remote(hwnd) else { return 0 };
+        let Some(info) = crate::foreign::remote(hwnd) else { return no_window(0) };
         // SAFETY: the caller's RECT.
         unsafe { *rect = info.rect };
         return 1;
@@ -910,20 +953,28 @@ pub extern "system" fn GetWindowRect(hwnd: Hwnd, rect: *mut [i32; 4]) -> i32 {
         let (x, y) = screen_origin(s, i);
         Some([x, y, x + w.w, y + w.h])
     });
-    let Some(r) = r else { return 0 };
+    let Some(r) = r else { return no_window(0) };
     // SAFETY: the caller's RECT.
     unsafe { *rect = r };
     1
 }
 
-fn origin(hwnd: Hwnd) -> Option<(i32, i32)> {
-    let i = index_of(hwnd)?;
-    with(|s| s.windows[i].used.then(|| screen_origin(s, i)))
+/// Where the client area of `hwnd` (0: the screen) begins on the screen,
+/// for `call`.
+fn origin(hwnd: Hwnd, call: &[u8]) -> Option<(i32, i32)> {
+    if matches!(hwnd, 0 | DESKTOP) {
+        return Some((0, 0));
+    }
+    ours(hwnd, call)?;
+    with(|s| index_of(hwnd).map(|i| screen_origin(s, i)))
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ClientToScreen(hwnd: Hwnd, p: *mut [i32; 2]) -> i32 {
-    let Some((x, y)) = origin(hwnd) else { return 0 };
+    if hwnd == 0 {
+        return no_window(0);
+    }
+    let Some((x, y)) = origin(hwnd, b"ClientToScreen") else { return 0 };
     // SAFETY: the caller's POINT.
     unsafe { *p = [(*p)[0] + x, (*p)[1] + y] };
     1
@@ -931,7 +982,10 @@ pub extern "system" fn ClientToScreen(hwnd: Hwnd, p: *mut [i32; 2]) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ScreenToClient(hwnd: Hwnd, p: *mut [i32; 2]) -> i32 {
-    let Some((x, y)) = origin(hwnd) else { return 0 };
+    if hwnd == 0 {
+        return no_window(0);
+    }
+    let Some((x, y)) = origin(hwnd, b"ScreenToClient") else { return 0 };
     // SAFETY: the caller's POINT.
     unsafe { *p = [(*p)[0] - x, (*p)[1] - y] };
     1
@@ -941,9 +995,8 @@ pub extern "system" fn ScreenToClient(hwnd: Hwnd, p: *mut [i32; 2]) -> i32 {
 /// screen) to another; the offset (x in the low word, y in the high).
 #[unsafe(no_mangle)]
 pub extern "system" fn MapWindowPoints(from: Hwnd, to: Hwnd, points: *mut [i32; 2], n: u32) -> i32 {
-    let a = if from == 0 { Some((0, 0)) } else { origin(from) };
-    let b = if to == 0 { Some((0, 0)) } else { origin(to) };
-    let (Some(a), Some(b)) = (a, b) else { return 0 };
+    let Some(a) = origin(from, b"MapWindowPoints") else { return 0 };
+    let Some(b) = origin(to, b"MapWindowPoints") else { return 0 };
     let (dx, dy) = (a.0 - b.0, a.1 - b.1);
     for k in 0..n as usize {
         // SAFETY: the caller's `n` POINTs.
@@ -1006,7 +1059,7 @@ const ERROR_INVALID_INDEX: u32 = 1413;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize {
-    let Some(i) = index_of(hwnd) else { return 0 };
+    let (Some(i), Some(_)) = (index_of(hwnd), ours(hwnd, b"SetWindowLongPtrW")) else { return 0 };
     let r = with(|s| {
         let w = &mut s.windows[i];
         if !w.used {
@@ -1100,8 +1153,10 @@ pub extern "system" fn SetWindowLongA(hwnd: Hwnd, index: i32, value: i32) -> i32
 
 #[unsafe(no_mangle)]
 pub extern "system" fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32 {
-    if window(hwnd).is_none() {
-        set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    if !exists(hwnd) {
+        return 1; // TRUE all the same, on Windows
+    }
+    if ours(hwnd, b"SetWindowTextW").is_none() {
         return 0;
     }
     i32::from(SendMessageW(hwnd, WM_SETTEXT, 0, text as isize) != 0)
@@ -1115,11 +1170,16 @@ pub extern "system" fn SetWindowTextA(hwnd: Hwnd, text: *const u8) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, n: i32) -> i32 {
+    if hwnd == DESKTOP {
+        return crate::foreign::copy_out(&[], buf, n);
+    }
     if window(hwnd).is_none() {
         // Another process's window: its text as last mirrored. TODO:
         // WM_GETTEXT sent across processes (controls keep their own).
-        return crate::foreign::remote(hwnd)
-            .map_or(0, |i| crate::foreign::copy_out(i.text(), buf, n));
+        return match crate::foreign::remote(hwnd) {
+            Some(i) => crate::foreign::copy_out(i.text(), buf, n),
+            None => no_window(0),
+        };
     }
     if buf.is_null() || n <= 0 {
         return 0;
@@ -1146,8 +1206,11 @@ pub extern "system" fn GetWindowTextA(hwnd: Hwnd, buf: *mut u8, n: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetWindowTextLengthW(hwnd: Hwnd) -> i32 {
+    if hwnd == DESKTOP {
+        return 0;
+    }
     if window(hwnd).is_none() {
-        return crate::foreign::remote(hwnd).map_or(0, |i| i.text_len as i32);
+        return crate::foreign::remote(hwnd).map_or_else(|| no_window(0), |i| i.text_len as i32);
     }
     SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0) as i32
 }
@@ -1163,12 +1226,8 @@ pub extern "system" fn GetWindowTextLengthA(hwnd: Hwnd) -> i32 {
 /// changes.
 #[unsafe(no_mangle)]
 pub extern "system" fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32 {
-    let Some(i) = index_of(hwnd) else { return 0 };
-    let Some(was) = with(|s| {
-        s.windows[i].used.then(|| !core::mem::replace(&mut s.windows[i].disabled, enable == 0))
-    }) else {
-        return 0;
-    };
+    let (Some(i), Some(_)) = (index_of(hwnd), ours(hwnd, b"EnableWindow")) else { return 0 };
+    let was = with(|s| !core::mem::replace(&mut s.windows[i].disabled, enable == 0));
     if was != (enable != 0) {
         crate::foreign::sync(hwnd);
         SendMessageW(hwnd, WM_ENABLE, usize::from(enable != 0), 0);
@@ -1178,10 +1237,11 @@ pub extern "system" fn EnableWindow(hwnd: Hwnd, enable: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn IsWindowEnabled(hwnd: Hwnd) -> i32 {
-    if let Some(info) = crate::foreign::remote(hwnd) {
-        return i32::from(info.enabled);
+    if hwnd == DESKTOP {
+        return 1;
     }
-    i32::from(window(hwnd).is_some_and(|w| !w.disabled))
+    let enabled = about(hwnd, |w| !w.disabled, |i| i.enabled);
+    enabled.map_or_else(|| no_window(0), i32::from)
 }
 
 // ---- Position and size ----
@@ -1348,11 +1408,7 @@ pub extern "system" fn SetWindowPos(
     if hwnd != 0 && index_of(hwnd).is_none() && crate::foreign::remote(hwnd).is_some() {
         return set_window_pos_remote(hwnd, after, x, y, cx, cy, flags);
     }
-    let Some(i) = index_of(hwnd) else { return 0 };
-    let Some(w) = window(hwnd) else {
-        set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return 0;
-    };
+    let (Some(i), Some(w)) = (index_of(hwnd), window(hwnd)) else { return no_window(0) };
     let (nx, ny) = if flags & SWP_NOMOVE != 0 { (w.x, w.y) } else { (x, y) };
     let (nw, nh) = if flags & SWP_NOSIZE != 0 { (w.w, w.h) } else { (cx.max(0), cy.max(0)) };
     // As on Windows, an unchanged size or position counts as not asked
@@ -1516,7 +1572,7 @@ pub extern "system" fn ScrollWindow(
     rect: *const [i32; 4],
     _clip: *const [i32; 4],
 ) -> i32 {
-    if window(hwnd).is_none() {
+    if ours(hwnd, b"ScrollWindow").is_none() {
         return 0;
     }
     if rect.is_null() {
@@ -1541,7 +1597,7 @@ pub extern "system" fn ScrollWindowEx(
     update: *mut [i32; 4],
     flags: u32,
 ) -> i32 {
-    let Some(w) = window(hwnd) else { return 0 };
+    let Some(w) = ours(hwnd, b"ScrollWindowEx") else { return 0 };
     if flags & 1 != 0 {
         offset_children(hwnd, dx, dy);
     }
@@ -1561,19 +1617,19 @@ pub extern "system" fn ScrollWindowEx(
 /// record says so for another's).
 #[unsafe(no_mangle)]
 pub extern "system" fn IsZoomed(hwnd: Hwnd) -> i32 {
-    if let Some(info) = crate::foreign::remote(hwnd) {
-        return i32::from(info.zoomed);
+    if hwnd == DESKTOP {
+        return 0;
     }
-    i32::from(window(hwnd).is_some_and(|w| w.zoomed))
+    about(hwnd, |w| w.zoomed, |i| i.zoomed).map_or_else(|| no_window(0), i32::from)
 }
 
 /// IsIconic: the window is minimized (any process's, as IsZoomed).
 #[unsafe(no_mangle)]
 pub extern "system" fn IsIconic(hwnd: Hwnd) -> i32 {
-    if let Some(info) = crate::foreign::remote(hwnd) {
-        return i32::from(info.iconic);
+    if hwnd == DESKTOP {
+        return 0;
     }
-    i32::from(window(hwnd).is_some_and(|w| w.iconic))
+    about(hwnd, |w| w.iconic, |i| i.iconic).map_or_else(|| no_window(0), i32::from)
 }
 
 /// Snap (the desktop's GALA_WM_PLACE): the top-level window moves to the
@@ -2076,6 +2132,9 @@ fn tab_stops(dlg: Hwnd) -> ([Hwnd; 128], usize) {
 /// NULL.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetNextDlgTabItem(dlg: Hwnd, control: Hwnd, previous: i32) -> Hwnd {
+    if !exists(dlg) {
+        return 0;
+    }
     let (stops, n) = tab_stops(dlg);
     if n == 0 {
         return control;
@@ -2111,10 +2170,7 @@ pub extern "system" fn CheckRadioButton(dialog: Hwnd, first: i32, last: i32, che
 pub extern "system" fn IsDlgButtonChecked(dialog: Hwnd, id: i32) -> u32 {
     const BM_GETCHECK: u32 = 0x00f0;
     match GetDlgItem(dialog, id) {
-        0 => {
-            set_last_error(1421); // ERROR_CONTROL_ID_NOT_FOUND
-            0
-        }
+        0 => 0,
         c => SendMessageW(c, BM_GETCHECK, 0, 0) as u32,
     }
 }
@@ -2209,10 +2265,7 @@ pub extern "system" fn SendDlgItemMessageA(
     lparam: isize,
 ) -> isize {
     match GetDlgItem(dialog, id) {
-        0 => {
-            set_last_error(1421); // ERROR_CONTROL_ID_NOT_FOUND
-            0
-        }
+        0 => 0,
         c => crate::window::SendMessageA(c, msg, wparam, lparam),
     }
 }
@@ -2247,6 +2300,9 @@ fn group(dlg: Hwnd, control: Hwnd) -> ([Hwnd; 128], usize, usize, Option<usize>)
 pub extern "system" fn GetNextDlgGroupItem(dlg: Hwnd, control: Hwnd, previous: i32) -> Hwnd {
     const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_DISABLED: u32 = 0x0800_0000;
+    if !exists(dlg) {
+        return 0;
+    }
     let (all, start, end, at) = group(dlg, control);
     let Some(at) = at else {
         if end == 0 {
@@ -2282,7 +2338,11 @@ pub extern "system" fn IsDialogMessageW(dlg: Hwnd, msg: *mut crate::window::Msg)
     }
     // SAFETY: the caller's MSG.
     let m = unsafe { *msg };
-    if m.hwnd != dlg && IsChild(dlg, m.hwnd) == 0 {
+    // Nothing is said of a dialog that is gone or of a thread's message.
+    if crate::window::IsWindow(dlg) == 0
+        || m.hwnd == 0
+        || (m.hwnd != dlg && IsChild(dlg, m.hwnd) == 0)
+    {
         return 0;
     }
     const WM_KEYDOWN: u32 = 0x0100;
@@ -2395,7 +2455,7 @@ pub extern "system" fn WindowFromPoint(point: Point) -> Hwnd {
 #[unsafe(no_mangle)]
 pub extern "system" fn RealChildWindowFromPoint(parent: Hwnd, point: Point) -> Hwnd {
     let Point { x, y } = point;
-    let Some(p) = window(parent) else { return 0 };
+    let Some(p) = ours(parent, b"RealChildWindowFromPoint") else { return 0 };
     if x < 0 || y < 0 || x >= p.cw || y >= p.ch {
         return 0;
     }

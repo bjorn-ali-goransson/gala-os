@@ -534,7 +534,7 @@ mod live {
     /// took (the query's own share of it).
     fn note_listing(caller: &Process, start_ns: u64) {
         let end = platform::monotonic_ns();
-        let cpu = caller.cpu_time_ns();
+        let cpu = caller.cpu_times().total();
         let pid = caller.id;
         let done = {
             let mut all = LISTINGS.lock();
@@ -616,7 +616,7 @@ mod live {
                 pid: p.id,
                 parent: p.parent_id,
                 create_time: p.create_time,
-                cpu_ns: p.cpu_time_ns(),
+                cpu_ns: p.cpu_times().total(),
                 commit: p.commit.load(Ordering::Relaxed) * platform::PAGE_SIZE,
                 threads: p.thread_count() as u32,
                 session: p.session,
@@ -847,8 +847,8 @@ mod live {
             if online & (1 << cpu) == 0 {
                 continue;
             }
-            let load = platform::cpu_load(cpu).unwrap_or((0, 0));
-            p.cpus.try_push(load).map_err(no_memory)?;
+            let load = platform::cpu_load(cpu).unwrap_or_default();
+            p.cpus.try_push((load.busy(), load.idle)).map_err(no_memory)?;
         }
         encode_perf(&p).map_err(no_memory)
     }

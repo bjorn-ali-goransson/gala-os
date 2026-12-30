@@ -616,6 +616,28 @@ pub(super) fn assign_object(
     assign_captured(call, object, captured)
 }
 
+/// `assign_object` for a type whose objects always have a descriptor of
+/// their own, unnamed ones too, and in it a mandatory label: their maker's
+/// level, if none is given (jobs).
+pub(super) fn assign_labelled(
+    call: &Call<'_>,
+    object: &KObject,
+    attrs_ptr: u64,
+) -> Result<(), NtStatus> {
+    let given = call.attributes_descriptor(attrs_ptr)?;
+    let mapping = object.mapping();
+    let d = with_token(call, |t| {
+        let mut d = security::assign(None, given, false, t, &mapping, false)?;
+        if d.sacl.is_none() {
+            d.sacl = Some(security::label_acl(t.integrity_level(), security::NO_WRITE_UP)?);
+            d.control |= security::SE_SACL_PRESENT;
+        }
+        Ok::<_, NtStatus>(d)
+    })?;
+    *object.security.lock() = Some(d.to_bytes(u32::MAX)?);
+    Ok(())
+}
+
 /// What `assign_object` reads of OBJECT_ATTRIBUTES: the descriptor given
 /// and whether the object is named. Taken by a service before it makes
 /// anything (NtCreateThread), so a bad pointer fails it with nothing

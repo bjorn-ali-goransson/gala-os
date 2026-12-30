@@ -38,7 +38,6 @@ unimplemented_exports!(
     NtCommitTransaction
     NtCreateTransaction
     NtLockVirtualMemory
-    NtOpenJobObject
     NtQueryEaFile
     NtQueryQuotaInformationFile
     NtRollbackTransaction

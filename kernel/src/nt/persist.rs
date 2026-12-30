@@ -946,20 +946,20 @@ pub fn flush(cause: Cause) {
     sync(cause);
 }
 
+/// Whether `after_call` has anything to look at (every system call asks).
+#[inline]
+pub fn to_do_after_call() -> bool {
+    PENDING.load(Ordering::Acquire)
+}
+
 /// At the end of every system call: a writer that finds more than the
 /// dirty limit queued writes back before its call returns (throttling);
 /// on a volume without a data area (layout 1 or 2, whose records carry
 /// the data in memory) every call's changes are written as before.
-/// Whether it wrote.
-#[inline]
-pub fn after_call() -> bool {
-    PENDING.load(Ordering::Acquire) && write_after_call()
-}
-
-fn write_after_call() -> bool {
+pub fn after_call() {
     if DATA_START.load(Ordering::Relaxed) == 0 {
         sync(Cause::OldLayout);
-        return true;
+        return;
     }
     let dirty = DIRTY.load(Ordering::Relaxed);
     if dirty > dirty_limit() {
@@ -970,9 +970,7 @@ fn write_after_call() -> bool {
             format_args!(r#""dirty":{dirty},"limit":{}"#, dirty_limit()),
         );
         sync(Cause::Throttle);
-        return true;
     }
-    false
 }
 
 /// Calls that wrote back for want of room under the dirty limit.

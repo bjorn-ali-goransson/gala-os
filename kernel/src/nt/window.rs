@@ -1034,6 +1034,37 @@ impl Windows {
         found.len()
     }
 
+    /// The highest of `parent`'s children (0: the top-level windows of
+    /// desktop `on`) below `after` (0: from the top) whose class and title
+    /// are `class` and `title` (None: any), 0 when there is none;
+    /// INVALID_HANDLE when `after` is no window. Every process's windows are
+    /// found, those a job's limits keep from the caller too (Windows 11).
+    pub fn find(
+        &self,
+        (parent, after, on): (u64, u64, u64),
+        class: Option<&[u16]>,
+        title: Option<&[u16]>,
+    ) -> Result<u64, NtStatus> {
+        let r = self.0.lock();
+        let ours = |w: &&Info| w.parent == parent && (parent != 0 || w.on == on);
+        let mut above = None;
+        if after != 0 {
+            let w = r.windows.iter().find(|w| w.hwnd == after).ok_or(NtStatus::INVALID_HANDLE)?;
+            if !ours(&w) {
+                return Ok(0);
+            }
+            above = Some((w.z, w.hwnd));
+        }
+        // A title longer than a record's compares as far as the record goes.
+        let title = title.map(|t| &t[..t.len().min(TEXT_CHARS)]);
+        let named = |w: &&Info| {
+            class.is_none_or(|c| same_name(&w.class[..w.class_len as usize], c))
+                && title.is_none_or(|t| same_name(&w.text[..w.text_len as usize], t))
+        };
+        let below = r.windows.iter().filter(ours).filter(|w| above < Some((w.z, w.hwnd)));
+        Ok(below.filter(named).map(|w| (w.z, w.hwnd)).min().map_or(0, |(_, hwnd)| hwnd))
+    }
+
     /// The sends `to` matches fail and their waiting senders wake; notify
     /// messages and those nobody waits for go. A thread's or a process's end:
     /// nothing is allocated (a sender left waiting would wait for ever), so the
@@ -1173,9 +1204,63 @@ fn abandon_sends(r: &mut Registry, from: impl Fn(&Sent) -> bool) {
     });
 }
 
+/// Whether a search for `b` finds a window named `a`: the ASCII letters in
+/// either case, every other character exactly (Windows 11, for classes and
+/// titles alike).
+fn same_name(a: &[u16], b: &[u16]) -> bool {
+    let fold = |c: u16| if (0x61..=0x7a).contains(&c) { c - 32 } else { c };
+    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| fold(a) == fold(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_goes_down_from_a_window_and_folds_ascii_only() {
+        fn named<const N: usize>(s: &str) -> ([u16; N], u32) {
+            let mut out = [0; N];
+            let mut n = 0;
+            for (o, c) in out.iter_mut().zip(s.encode_utf16()) {
+                *o = c;
+                n += 1;
+            }
+            (out, n)
+        }
+        let reg = Windows::new();
+        let window = |parent, z, on, class: &str, title: &str| {
+            let ((class, class_len), (text, text_len)) = (named(class), named(title));
+            Info { parent, z, on, class, class_len, text, text_len, ..Info::default() }
+        };
+        let top = reg.register(1, window(0, 2, 7, "Edit\u{c4}", "One \u{c4}")).unwrap();
+        let higher = reg.register(2, window(0, 1, 7, "Edit\u{c4}", "one \u{e4}")).unwrap();
+        let elsewhere = reg.register(2, window(0, 0, 8, "Edit\u{c4}", "one")).unwrap();
+        let child = reg.register(1, window(top, 0, 0, "Button", "ok")).unwrap();
+        let find = |parent, after, class: Option<&str>, title: Option<&str>| {
+            let wide = |s: &str| s.encode_utf16().collect::<alloc::vec::Vec<u16>>();
+            let (class, title) = (class.map(wide), title.map(wide));
+            reg.find((parent, after, 7), class.as_deref(), title.as_deref())
+        };
+        assert_eq!(find(0, 0, None, None), Ok(higher));
+        assert_eq!(find(0, higher, None, None), Ok(top));
+        assert_eq!(find(0, top, None, None), Ok(0));
+        assert_eq!(find(0, 0, Some("eDIT\u{c4}"), None), Ok(higher));
+        assert_eq!(find(0, 0, Some("edit\u{e4}"), None), Ok(0));
+        assert_eq!(find(0, 0, None, Some("ONE \u{c4}")), Ok(top));
+        assert_eq!(find(0, 0, None, Some("One \u{e4}")), Ok(higher));
+        assert_eq!(find(0, 0, None, Some("one")), Ok(0));
+        assert_eq!(find(top, 0, Some("button"), Some("OK")), Ok(child));
+        // Below a window of another parent there is nothing; below one that
+        // is none the search fails.
+        assert_eq!(find(0, child, None, None), Ok(0));
+        assert_eq!(find(0, elsewhere, None, None), Ok(0));
+        assert_eq!(find(0, 0x7654_3210, None, None), Err(NtStatus::INVALID_HANDLE));
+        // A title longer than the record's is found by its beginning.
+        let long: alloc::string::String = core::iter::repeat_n('x', TEXT_CHARS + 9).collect();
+        let far = reg.register(1, window(0, 5, 7, "Long", &long)).unwrap();
+        assert_eq!(find(0, 0, None, Some(&long)), Ok(far));
+        assert_eq!(find(0, 0, None, Some(&long[1..99])), Ok(0));
+    }
 
     #[test]
     fn records_round_trip_and_windows_are_found_by_anyone() {

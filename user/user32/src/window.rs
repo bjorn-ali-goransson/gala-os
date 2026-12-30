@@ -460,7 +460,7 @@ pub(crate) fn invalidate_moved(hwnd: Hwnd) {
     if window(hwnd).is_some_and(|w| !system_paints(&w)) {
         return;
     }
-    InvalidateRect(hwnd, core::ptr::null(), 1);
+    invalidate(hwnd, true);
 }
 
 pub(crate) fn buffer_base(w: &Window) -> *mut u32 {
@@ -928,6 +928,40 @@ pub(crate) fn window(hwnd: Hwnd) -> Option<Window> {
     with(|s| s.windows[i].used.then_some(s.windows[i]))
 }
 
+/// Says that there is no such window (ERROR_INVALID_WINDOW_HANDLE) and
+/// gives back `answer`, what the function that was asked about it returns
+/// then. Every function that takes a window says so (badwindow_test has
+/// them all): most answer 0, which without the error would read as
+/// something about a window there is.
+pub(crate) fn no_window<T>(answer: T) -> T {
+    set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    answer
+}
+
+/// Whether `hwnd` is a window, whoever's; if not, that is said.
+pub(crate) fn exists(hwnd: Hwnd) -> bool {
+    IsWindow(hwnd) != 0 || no_window(false)
+}
+
+/// The state of our window `hwnd`, for `call`, which does nothing yet with
+/// another program's: a window there is but not ours goes to the ledger
+/// (`user32.dll!<call>(another program's window)`), a handle that is no
+/// window is said.
+pub(crate) fn ours(hwnd: Hwnd, call: &[u8]) -> Option<Window> {
+    let ours = window(hwnd);
+    if ours.is_none() && exists(hwnd) {
+        let mut row = [0u8; 96];
+        let mut n = 0;
+        for part in [b"user32.dll!".as_slice(), call, b"(another program's window)"] {
+            let part = &part[..part.len().min(row.len() - n)];
+            row[n..n + part.len()].copy_from_slice(part);
+            n += part.len();
+        }
+        unsupported(&row[..n], 0);
+    }
+    ours
+}
+
 pub(crate) fn unsupported(what: &[u8], detail: u64) {
     // SAFETY: our string.
     unsafe { GalaRecordMissing(what.as_ptr(), what.len(), 2, detail) };
@@ -1185,6 +1219,10 @@ fn spelled(name: *const u16) -> [u16; 64] {
 /// window that is not one.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, n: i32) -> i32 {
+    if hwnd == crate::tree::DESKTOP {
+        // The desktop's window has a class of the system's.
+        return crate::foreign::copy_out(&b"#32769".map(u16::from), buf, n);
+    }
     let Some(w) = window(hwnd) else {
         if let Some(info) = crate::foreign::remote(hwnd) {
             return crate::foreign::copy_out(info.class(), buf, n);
@@ -1795,7 +1833,7 @@ pub extern "system" fn DestroyWindow(hwnd: Hwnd) -> i32 {
     free_slot(i);
     // Its area of the parent shows the parent again.
     if parent != 0 && was_shown {
-        InvalidateRect(parent, core::ptr::null(), 1);
+        invalidate(parent, true);
     }
     1
 }
@@ -1805,6 +1843,7 @@ pub extern "system" fn DestroyWindow(hwnd: Hwnd) -> i32 {
 fn free_slot(i: usize) {
     let hwnd = hwnd_of(i);
     crate::tree::forget(hwnd);
+    crate::session::forget_props(hwnd);
     crate::timer::window_destroyed(hwnd);
     crate::menu::window_destroyed(hwnd);
     crate::foreign::release(i);
@@ -1871,12 +1910,20 @@ pub extern "system" fn IsWindow(hwnd: Hwnd) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn IsWindowVisible(hwnd: Hwnd) -> i32 {
-    if let Some(info) = crate::foreign::remote(hwnd) {
-        return i32::from(crate::foreign::remote_shown(&info));
+    if hwnd == crate::tree::DESKTOP {
+        return 1;
     }
-    i32::from(with(|s| {
-        index_of(hwnd).is_some_and(|i| s.windows[i].used && crate::tree::shown(s, i))
-    }))
+    let ours = with(|s| {
+        let i = index_of(hwnd)?;
+        s.windows[i].used.then(|| crate::tree::shown(s, i))
+    });
+    match ours {
+        Some(shown) => i32::from(shown),
+        None => match crate::foreign::remote(hwnd) {
+            Some(info) => i32::from(crate::foreign::remote_shown(&info)),
+            None => no_window(0),
+        },
+    }
 }
 
 /// ShowWindow: whether it was visible before.
@@ -1886,7 +1933,7 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
         // Another process's window: it shows it (GALA_SHOWWINDOW).
         return SendMessageW(hwnd, crate::tree::GALA_SHOWWINDOW, cmd as u32 as usize, 0) as i32;
     }
-    let Some(i) = index_of(hwnd) else { return 0 };
+    let Some(i) = index_of(hwnd) else { return no_window(0) };
     let show = cmd != 0; // SW_HIDE
     // A change of visibility is announced first, while the window is
     // still as it was: WM_SHOWWINDOW(shown, 0 for ShowWindow). Showing a
@@ -1969,7 +2016,7 @@ pub extern "system" fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32 {
 /// UpdateWindow: sends WM_PAINT now if the window needs painting.
 #[unsafe(no_mangle)]
 pub extern "system" fn UpdateWindow(hwnd: Hwnd) -> i32 {
-    if window(hwnd).is_none() {
+    if ours(hwnd, b"UpdateWindow").is_none() {
         return 0;
     }
     // The window, then its children that need painting.
@@ -1987,8 +2034,25 @@ pub extern "system" fn UpdateWindow(hwnd: Hwnd) -> i32 {
 /// painting (the rectangle is not tracked yet).
 #[unsafe(no_mangle)]
 pub extern "system" fn InvalidateRect(hwnd: Hwnd, _rect: *const [i32; 4], erase: i32) -> i32 {
+    if hwnd == 0 {
+        // Every window there is; ours, here.
+        for i in 0..MAX_WINDOWS {
+            if with(|s| s.windows[i].used && s.windows[i].parent == 0) {
+                invalidate(hwnd_of(i), erase != 0);
+            }
+        }
+    } else if ours(hwnd, b"InvalidateRect").is_some() {
+        invalidate(hwnd, erase != 0);
+    }
+    // TRUE without such a window too, as on Windows, which says why.
+    1
+}
+
+/// Our window `hwnd` is to be painted again, and erased before with
+/// `erase`; nothing if it is gone.
+pub(crate) fn invalidate(hwnd: Hwnd, erase: bool) {
     if window(hwnd).is_none() {
-        return 0;
+        return;
     }
     // Children paint over their parent's area: they are invalid with it.
     let mut all = [0usize; 64];
@@ -1998,17 +2062,20 @@ pub extern "system" fn InvalidateRect(hwnd: Hwnd, _rect: *const [i32; 4], erase:
             if let Some(i) = index_of(h) {
                 let w = &mut s.windows[i];
                 w.invalid |= w.used;
-                w.erase |= w.used && (erase != 0 || h != hwnd) && system_paints(w);
+                w.erase |= w.used && (erase || h != hwnd) && system_paints(w);
             }
         }
     });
     wake();
-    1
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ValidateRect(hwnd: Hwnd, _rect: *const [i32; 4]) -> i32 {
-    let Some(i) = index_of(hwnd) else { return 0 };
+    if hwnd == 0 {
+        // Windows takes it for "every window" and invalidates them all.
+        return InvalidateRect(0, core::ptr::null(), 1);
+    }
+    let (Some(i), Some(_)) = (index_of(hwnd), ours(hwnd, b"ValidateRect")) else { return 0 };
     with(|s| {
         s.windows[i].invalid = false;
         i32::from(s.windows[i].used)
@@ -2021,6 +2088,9 @@ pub extern "system" fn ValidateRect(hwnd: Hwnd, _rect: *const [i32; 4]) -> i32 {
 /// GetUpdateRgn answer with.
 #[unsafe(no_mangle)]
 pub extern "system" fn InvalidateRgn(hwnd: Hwnd, _region: usize, erase: i32) -> i32 {
+    if hwnd != 0 && !exists(hwnd) {
+        return 0;
+    }
     InvalidateRect(hwnd, core::ptr::null(), erase)
 }
 
@@ -2059,21 +2129,22 @@ pub extern "system" fn LockWindowUpdate(hwnd: Hwnd) -> i32 {
 /// the dialog manager keep it for F1, which WM_HELP then names).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetWindowContextHelpId(hwnd: Hwnd, id: u32) -> i32 {
-    let Some(i) = index_of(hwnd) else { return 0 };
+    if ours(hwnd, b"SetWindowContextHelpId").is_none() {
+        return 0;
+    }
     with(|s| {
-        if !s.windows[i].used {
-            return 0;
+        if let Some(i) = index_of(hwnd) {
+            s.windows[i].help_id = id;
         }
-        s.windows[i].help_id = id;
-        1
-    })
+    });
+    1
 }
 
 /// GetWindowContextHelpId: the id SetWindowContextHelpId gave the
 /// window (0: none).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetWindowContextHelpId(hwnd: Hwnd) -> u32 {
-    window(hwnd).map_or(0, |w| w.help_id)
+    ours(hwnd, b"GetWindowContextHelpId").map_or(0, |w| w.help_id)
 }
 
 /// WinHelpW: gala has no help viewer, as Windows 11 has none for .hlp
@@ -2109,7 +2180,7 @@ pub extern "system" fn RedrawWindow(
     if hwnd == 0 {
         return 1;
     }
-    if window(hwnd).is_none() {
+    if ours(hwnd, b"RedrawWindow").is_none() {
         return 0;
     }
     if flags & 3 != 0 {
@@ -2513,8 +2584,9 @@ pub(crate) fn flush() {
 /// valid again.
 #[unsafe(no_mangle)]
 pub extern "system" fn BeginPaint(hwnd: Hwnd, ps: *mut PaintStruct) -> Handle {
-    let Some(i) = index_of(hwnd) else { return core::ptr::null_mut() };
-    let Some(w) = window(hwnd) else { return core::ptr::null_mut() };
+    let (Some(i), Some(w)) = (index_of(hwnd), ours(hwnd, b"BeginPaint")) else {
+        return core::ptr::null_mut();
+    };
     let hdc = client_dc(hwnd);
     if hdc.is_null() {
         return hdc;
@@ -2541,7 +2613,7 @@ pub extern "system" fn BeginPaint(hwnd: Hwnd, ps: *mut PaintStruct) -> Handle {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> i32 {
-    if window(hwnd).is_none() {
+    if ours(hwnd, b"EndPaint").is_none() {
         return 0;
     }
     present(hwnd);
@@ -2556,7 +2628,7 @@ pub extern "system" fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetDC(hwnd: Hwnd) -> Handle {
-    if hwnd == 0 {
+    if matches!(hwnd, 0 | crate::tree::DESKTOP) {
         return crate::icon::screen_dc();
     }
     match window(hwnd) {
@@ -2569,7 +2641,7 @@ pub extern "system" fn GetDC(hwnd: Hwnd) -> Handle {
 /// ReleaseDC: what was drawn shows.
 #[unsafe(no_mangle)]
 pub extern "system" fn ReleaseDC(hwnd: Hwnd, hdc: Handle) -> i32 {
-    if hwnd == 0 {
+    if matches!(hwnd, 0 | crate::tree::DESKTOP) {
         return gdi().map_or(0, |g| (g.delete_dc)(hdc));
     }
     if window(hwnd).is_none() {
@@ -2659,6 +2731,9 @@ pub(crate) fn show_icon(hwnd: Hwnd) {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if index_of(hwnd).is_none() && !exists(hwnd) {
+        return 0;
+    }
     if let Some(r) = crate::pointer::def_window_proc(hwnd, msg, wparam, lparam) {
         return r;
     }
@@ -2960,6 +3035,9 @@ pub extern "system" fn GetMessagePos() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn SetCapture(hwnd: Hwnd) -> Hwnd {
+    if hwnd != 0 && !exists(hwnd) {
+        return 0;
+    }
     CAPTURE.swap(hwnd, Ordering::Relaxed)
 }
 
@@ -3027,6 +3105,9 @@ pub extern "system" fn FindWindowExW(
         return 0;
     }
     let parent = if parent == crate::tree::DESKTOP { 0 } else { parent };
+    if parent != 0 && !exists(parent) {
+        return 0;
+    }
     crate::foreign::find(parent, after, class, title)
 }
 
@@ -3048,10 +3129,9 @@ pub extern "system" fn FindWindowExA(
     FindWindowExW(parent, after, wc, wt)
 }
 
-/// The class atom of our window `hwnd`.
-pub(crate) fn class_atom_of(hwnd: Hwnd) -> Option<u16> {
-    let w = window(hwnd)?;
-    Some(with(|s| s.classes[w.class].atom))
+/// The name of our class with atom `atom`.
+pub(crate) fn class_name(atom: u16) -> Option<[u16; 64]> {
+    with(|s| s.classes.iter().find(|c| c.used && c.atom == atom).map(|c| c.spelled))
 }
 
 #[unsafe(no_mangle)]
@@ -4169,7 +4249,7 @@ pub extern "system" fn GetCursor() -> Handle {
 /// that is not a window.
 #[unsafe(no_mangle)]
 pub extern "system" fn IsWindowUnicode(hwnd: Hwnd) -> i32 {
-    IsWindow(hwnd)
+    i32::from(exists(hwnd))
 }
 
 /// GetDoubleClickTime: Windows' default, 500 ms (gala has no setting to
@@ -4414,7 +4494,7 @@ pub extern "system" fn CallWindowProcA(
 /// NULLREGION.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetUpdateRgn(hwnd: Hwnd, rgn: Handle, _erase: i32) -> i32 {
-    let Some(w) = window(hwnd) else { return 0 };
+    let Some(w) = ours(hwnd, b"GetUpdateRgn") else { return 0 };
     static SET_RECT_RGN: AtomicUsize = AtomicUsize::new(0);
     let f = crate::icon::gdi_proc(&SET_RECT_RGN, b"SetRectRgn\0");
     if f == 0 {
@@ -4423,7 +4503,7 @@ pub extern "system" fn GetUpdateRgn(hwnd: Hwnd, rgn: Handle, _erase: i32) -> i32
     type SetRectRgn = extern "system" fn(Handle, i32, i32, i32, i32) -> i32;
     // SAFETY: gdi32's SetRectRgn.
     let set: SetRectRgn = unsafe { core::mem::transmute::<usize, SetRectRgn>(f) };
-    if w.invalid {
+    if to_paint(hwnd, &w) {
         set(rgn, 0, 0, w.cw, w.ch);
         2 // SIMPLEREGION
     } else {
@@ -4432,16 +4512,23 @@ pub extern "system" fn GetUpdateRgn(hwnd: Hwnd, rgn: Handle, _erase: i32) -> i32
     }
 }
 
+/// Whether window `w` waits to be painted: one that is not shown does not,
+/// whatever was invalidated (it is invalidated as a whole when it shows).
+fn to_paint(hwnd: Hwnd, w: &Window) -> bool {
+    w.invalid && index_of(hwnd).is_some_and(|i| with(|s| crate::tree::shown(s, i)))
+}
+
 /// GetUpdateRect(hwnd, rect, erase): whether the window needs painting,
 /// and the client area as the rectangle (or an empty one).
 #[unsafe(no_mangle)]
 pub extern "system" fn GetUpdateRect(hwnd: Hwnd, rect: *mut [i32; 4], _erase: i32) -> i32 {
-    let Some(w) = window(hwnd) else { return 0 };
+    let Some(w) = ours(hwnd, b"GetUpdateRect") else { return 0 };
+    let waits = to_paint(hwnd, &w);
     if !rect.is_null() {
         // SAFETY: the caller's RECT.
-        unsafe { *rect = if w.invalid { [0, 0, w.cw, w.ch] } else { [0; 4] } };
+        unsafe { *rect = if waits { [0, 0, w.cw, w.ch] } else { [0; 4] } };
     }
-    i32::from(w.invalid)
+    i32::from(waits)
 }
 
 /// GetDialogBaseUnits: the system font's average character width (low
@@ -4472,13 +4559,17 @@ pub extern "system" fn FlashWindowEx(info: *const [usize; 2]) -> i32 {
     }
     // SAFETY: the caller's FLASHWINFO: cbSize (padded to a pointer), hwnd.
     let hwnd = unsafe { info.read_unaligned()[1] };
-    i32::from(hwnd != 0 && GetActiveWindow() == hwnd)
+    FlashWindow(hwnd, 1)
 }
 
 /// FlashWindow(hwnd, invert): as FlashWindowEx.
 #[unsafe(no_mangle)]
 pub extern "system" fn FlashWindow(hwnd: Hwnd, _invert: i32) -> i32 {
-    i32::from(hwnd != 0 && GetActiveWindow() == hwnd)
+    if IsWindow(hwnd) == 0 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER, here
+        return 0;
+    }
+    i32::from(GetActiveWindow() == hwnd)
 }
 
 /// SetActiveWindow: activates a top-level window of the calling thread;
@@ -4486,7 +4577,10 @@ pub extern "system" fn FlashWindow(hwnd: Hwnd, _invert: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn SetActiveWindow(hwnd: Hwnd) -> Hwnd {
     let previous = GetActiveWindow();
-    if window(hwnd).is_some() {
+    if hwnd != 0 {
+        if ours(hwnd, b"SetActiveWindow").is_none() {
+            return 0;
+        }
         SetForegroundWindow(hwnd);
     }
     previous
@@ -4497,7 +4591,9 @@ pub extern "system" fn SetActiveWindow(hwnd: Hwnd) -> Hwnd {
 /// cannot.
 #[unsafe(no_mangle)]
 pub extern "system" fn SetForegroundWindow(hwnd: Hwnd) -> i32 {
-    if window(hwnd).is_none() || crate::tree::off_screen(crate::tree::GetAncestor(hwnd, 2)) {
+    if ours(hwnd, b"SetForegroundWindow").is_none()
+        || crate::tree::off_screen(crate::tree::GetAncestor(hwnd, 2))
+    {
         return 0;
     }
     set_foreground(hwnd);

@@ -67,6 +67,8 @@ pub use crate::mm::paging::{Age, CacheMode, Leaf, PageFlags, USER_END, WRITES_TR
 /// persist's low-memory line.
 pub use crate::mm::{FrameUses, frame_uses};
 pub use crate::personality::Personality;
+/// Threads' and processors' time, divided between the kernel and programs.
+pub use crate::sched::cputime::{Load as CpuLoad, Times as CpuTimes};
 pub use crate::sched::stats::{BUCKETS as WAIT_BUCKETS, CLASSES as WAIT_CLASSES};
 pub use crate::sched::stats::{Hist, ThreadStats, WaitClass, WaitNote, note_for};
 pub use crate::sched::thread_counts;
@@ -204,15 +206,28 @@ pub trait Threads {
     /// DR6 into its record, so the CONTEXT its handler gets says which
     /// watchpoint matched. Nothing to do where no debug trap can happen.
     fn note_debug_status() {}
-    /// Nanoseconds `id` has run on a processor (the task manager's CPU
-    /// time); 0 where the host schedules (gala-um).
-    fn cpu_time_ns(_id: ThreadId) -> u64 {
-        0
-    }
-    /// Processor `cpu`'s (busy, idle) nanoseconds so far; None where they
-    /// are not counted (gala-um) or the processor does not schedule.
-    fn cpu_load(_cpu: usize) -> Option<(u64, u64)> {
+    /// How long `id` has run on a processor, in the kernel and in its
+    /// program; None once its record is gone, and where the host schedules
+    /// (gala-um).
+    fn cpu_times(_id: ThreadId) -> Option<CpuTimes> {
         None
+    }
+    /// Processor `cpu`'s time so far; None where it is not counted
+    /// (gala-um) or the processor does not schedule.
+    fn cpu_load(_cpu: usize) -> Option<CpuLoad> {
+        None
+    }
+    /// The running thread goes from its program into the kernel, for a
+    /// system call or a page fault, until `leave_kernel`: that is the
+    /// kernel's part of `cpu_times`. Both say what the clock says
+    /// (`flight::now_ns`), which a dispatcher needs there anyway.
+    #[inline]
+    fn enter_kernel() -> u64 {
+        crate::flight::now_ns()
+    }
+    #[inline]
+    fn leave_kernel() -> u64 {
+        crate::flight::now_ns()
     }
     fn current_cpu() -> u32;
     fn online_count() -> u32;
@@ -690,12 +705,20 @@ pub fn note_debug_status() {
     <P as Threads>::note_debug_status()
 }
 #[inline]
-pub fn cpu_time_ns(id: ThreadId) -> u64 {
-    <P as Threads>::cpu_time_ns(id)
+pub fn cpu_times(id: ThreadId) -> Option<CpuTimes> {
+    <P as Threads>::cpu_times(id)
 }
 #[inline]
-pub fn cpu_load(cpu: usize) -> Option<(u64, u64)> {
+pub fn cpu_load(cpu: usize) -> Option<CpuLoad> {
     <P as Threads>::cpu_load(cpu)
+}
+#[inline]
+pub fn enter_kernel() -> u64 {
+    <P as Threads>::enter_kernel()
+}
+#[inline]
+pub fn leave_kernel() -> u64 {
+    <P as Threads>::leave_kernel()
 }
 #[inline]
 pub fn current_cpu() -> u32 {

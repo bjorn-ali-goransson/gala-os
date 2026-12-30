@@ -1262,7 +1262,7 @@ fn evaluate(
 
 /// SYSTEM_MANDATORY_LABEL_ACE_TYPE and its policy bits.
 const MANDATORY_LABEL_ACE: u8 = 0x11;
-const NO_WRITE_UP: u32 = 1;
+pub const NO_WRITE_UP: u32 = 1;
 const NO_READ_UP: u32 = 2;
 const NO_EXECUTE_UP: u32 = 4;
 

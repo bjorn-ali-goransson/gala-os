@@ -7,6 +7,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use super::super::job;
 use super::super::object::{
     Handle, HandleEntry, MAXIMUM_ALLOWED, NamePin, OBJ_OWN_CLOSE, ObjectBody, ObjectRef,
 };
@@ -301,6 +302,9 @@ fn create_desktop(
         return NtStatus::INVALID_PARAMETER;
     }
     tri!(desktop_name(name));
+    if job::forbids(&call.process, job::UI_DESKTOP, "making a desktop") {
+        return NtStatus::ACCESS_DENIED;
+    }
     let (station, _) = tri!(call.connection());
     let Some(s) = station_of(&station) else { return NtStatus::OBJECT_TYPE_MISMATCH };
     let attributes = attributes | OBJ_OWN_CLOSE;

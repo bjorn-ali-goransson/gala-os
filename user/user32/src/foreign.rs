@@ -7,6 +7,7 @@
 //! across processes".
 
 use crate::window::{Hwnd, MAX_WINDOWS, window, with};
+use crate::winsta::UnicodeString;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Whether this process has told the kernel it is input idle. Reported
@@ -113,6 +114,13 @@ unsafe extern "system" {
     fn GalaWindowUnregister(hwnd: u64) -> u32;
     fn GalaWindowQuery(hwnd: u64, info: *mut u8) -> u32;
     fn GalaWindowChildren(parent: u64, hwnds: *mut u64, max: u32, count: *mut u32) -> u32;
+    fn GalaWindowFind(
+        parent: u64,
+        after: u64,
+        class: *const UnicodeString,
+        title: *const UnicodeString,
+        hwnd: *mut u64,
+    ) -> u32;
     fn GalaWindowPost(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u32;
     fn GalaWindowPosted(records: *mut u8, max: u32, count: *mut u32) -> u32;
     fn GalaWindowSend(request: *const u8, id: *mut u64) -> u32;
@@ -208,8 +216,9 @@ const TEXT_CHARS: usize = 256;
 /// The record's size (nt::window::INFO_SIZE): version 1's, then the
 /// window's id on the screen (version 2) and 4 reserved bytes.
 const INFO_SIZE: usize = 88 + 2 * CLASS_CHARS + 2 * TEXT_CHARS + 8;
-/// The record's format version (nt::window::INFO_VERSION). Records read
-/// back (GalaWindowQuery, zeroed buffer) come as version 1.
+/// The record's format version (nt::window::INFO_VERSION), of the records
+/// written and of those asked for: a version 1 record, which a zeroed
+/// buffer gets, does not say whether the window is on the screen.
 const INFO_VERSION: u32 = 2;
 const FLAG_VISIBLE: u32 = 1;
 const FLAG_ENABLED: u32 = 2;
@@ -324,7 +333,7 @@ impl Info {
             text_len: (u32_at(80) as usize).min(TEXT_CHARS),
             class: [0; CLASS_CHARS],
             text: [0; TEXT_CHARS],
-            desktop: 0,
+            desktop: u32_at(INFO_SIZE - 8),
         };
         for (k, c) in info.class.iter_mut().enumerate() {
             *c = u16::from_le_bytes([b[88 + 2 * k], b[89 + 2 * k]]);
@@ -457,6 +466,7 @@ pub(crate) fn query(hwnd: Hwnd) -> Option<Info> {
         return None;
     }
     let mut b = [0u8; INFO_SIZE];
+    b[84..88].copy_from_slice(&INFO_VERSION.to_le_bytes());
     // SAFETY: our buffer of INFO_SIZE bytes.
     let status = unsafe { GalaWindowQuery(hwnd as u64, b.as_mut_ptr()) };
     (status == 0).then(|| Info::from_bytes(&b))
@@ -477,23 +487,6 @@ pub(crate) fn children(parent: Hwnd, out: &mut [Hwnd; 256]) -> usize {
         *o = r as Hwnd;
     }
     n
-}
-
-/// Whether `a` (UTF-16, any case for ASCII letters) is `b` (a
-/// NUL-terminated string).
-pub(crate) fn same_name(a: &[u16], b: *const u16, ignore_case: bool) -> bool {
-    let fold = |c: u16| {
-        if ignore_case && (u16::from(b'a')..=u16::from(b'z')).contains(&c) { c - 32 } else { c }
-    };
-    for (k, &c) in a.iter().enumerate() {
-        // SAFETY: the caller's NUL-terminated string, read up to its NUL.
-        let t = unsafe { *b.add(k) };
-        if t == 0 || fold(t) != fold(c) {
-            return false;
-        }
-    }
-    // SAFETY: as above: the character after the match.
-    unsafe { *b.add(a.len()) == 0 }
 }
 
 /// Another process's window `hwnd` (None for ours and for none).
@@ -538,37 +531,50 @@ pub(crate) fn copy_out(text: &[u16], buf: *mut u16, n: i32) -> i32 {
     len as i32
 }
 
-/// The first window after `after` (0: from the first) among `parent`'s
+/// The first window after `after` (0: from the highest) among `parent`'s
 /// children (0: the top-level windows of every process) whose class
-/// (any case; NULL: any) and text (NULL: any) match.
+/// (NULL: any; a name, or the atom of a class of ours) and text (NULL: any)
+/// match: the kernel's search (GalaWindowFind). ERROR_INVALID_NAME for an
+/// empty class name, ERROR_INVALID_WINDOW_HANDLE for an `after` that is no
+/// window; finding nothing is no error.
 pub(crate) fn find(parent: Hwnd, after: Hwnd, class: *const u16, title: *const u16) -> Hwnd {
-    let mut all = [0; 256];
-    let n = children(parent, &mut all);
-    let start = if after == 0 {
-        0
-    } else {
-        match all[..n].iter().position(|&h| h == after) {
-            Some(k) => k + 1,
-            None => return 0,
+    const ERROR_INVALID_NAME: u32 = 123;
+    let atom = class as usize as u16;
+    let of_atom;
+    let class = match class as usize {
+        0..=0xffff if atom == 0 => None,
+        0..=0xffff => {
+            // Another program's class of that name has the same atom on
+            // Windows, whose atoms are the session's: it is found by name.
+            let Some(name) = crate::window::class_name(atom) else { return 0 };
+            of_atom = name;
+            Some(string(of_atom.as_ptr(), CLASS_CHARS - 1))
         }
+        // Registered names are as long at most (window::spelled).
+        _ => Some(string(class, CLASS_CHARS - 1)),
     };
-    let atom = !class.is_null() && (class as usize) <= 0xffff;
-    for &h in &all[start..n] {
-        let Some(info) = query(h) else { continue };
-        if atom {
-            // A class atom: only our classes have atoms we know.
-            if crate::window::class_atom_of(h) != Some(class as usize as u16) {
-                continue;
-            }
-        } else if !class.is_null() && !same_name(info.class(), class, true) {
-            continue;
-        }
-        if !title.is_null() && !same_name(info.text(), title, false) {
-            continue;
-        }
-        return h;
+    if class.as_ref().is_some_and(|c| c.length == 0) {
+        crate::set_last_error(ERROR_INVALID_NAME);
+        return 0;
     }
-    0
+    let title = (!title.is_null()).then(|| string(title, 0x7fff));
+    let pointer =
+        |s: &Option<UnicodeString>| s.as_ref().map_or(core::ptr::null(), |s| s as *const _);
+    let mut found = 0u64;
+    // SAFETY: the caller's strings (or a class name of ours) and our output.
+    let status = unsafe {
+        GalaWindowFind(parent as u64, after as u64, pointer(&class), pointer(&title), &mut found)
+    };
+    if status != 0 { crate::window::no_window(0) } else { found as Hwnd }
+}
+
+/// The NUL-terminated string `s` as a UNICODE_STRING, `most` characters of
+/// it at most.
+fn string(s: *const u16, most: usize) -> UnicodeString {
+    // SAFETY: the caller's NUL-terminated string, read up to its NUL.
+    let n = (0..most).find(|&n| unsafe { s.add(n).read_unaligned() } == 0).unwrap_or(most);
+    let bytes = 2 * n as u16;
+    UnicodeString { length: bytes, maximum: bytes, buffer: s }
 }
 
 /// The system messages below WM_USER whose parameters carry pointers:

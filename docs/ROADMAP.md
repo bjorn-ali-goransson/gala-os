@@ -1346,6 +1346,11 @@ patterns and read their state, so one test runs on Windows and on gala
    LegacyIAccessible, RangeValue and Text patterns; HWND_BROADCAST,
    SMTO_ERRORONEXIT, IsHungAppWindow, owned windows destroyed and
    hidden with their owner, minimized windows moved to -32000,-32000.
+6. The client area of another program's window (GetClientRect,
+   ClientToScreen, ScreenToClient, MapWindowPoints, which fail with a
+   ledger row): the window record's 4 reserved bytes have room for the
+   frame's insets, the sides' and the top's as two 16-bit numbers.
+   Chromium's graphics process asks for it once it draws with a GPU.
 
 **Design**: ARCHITECTURE "UI Automation", "Plan: windows across
 processes"; WORKFLOW "FlaUI".
@@ -2731,13 +2736,12 @@ samples).
 3. The sandbox, `--no-sandbox` dropped (scenario `chromium_sandbox`).
    Done: the hidden window station and desktop the children start on
    (`altdesk_test`), mandatory labels set, passed on and given to what a
-   low program makes (`label_test`), and what the broker and Crashpad's
+   low program makes (`label_test`), what the broker and Crashpad's
    handler do to another process's threads: suspend, resume, context,
-   impersonation token (`otherthread_test`). Left, in the order the
-   browser needs them:
-   - job objects: a completion port and its messages, kill on close, UI
-     restrictions, NtTerminateJobObject, limits changed later;
-   - the start-up attributes (job list, child process policy, component
+   impersonation token (`otherthread_test`), and the jobs the children
+   run in, with their messages, limits and nesting (`job_test`). Left, in
+   the order the browser needs them:
+   - the start-up attributes (child process policy, component
      filter, security capabilities, all-packages policy), mitigation
      policies given to the child and enforced or recorded as not;
    - ntdll's system call stubs in the byte layout the broker checks
@@ -9890,15 +9894,14 @@ among the slowest hand-offs.
    commands on `events_ipc`, each standard query against known
    answers. Its follow-ups, which make the data worth querying: a
    metrics registry in the kernel (counters and histograms kept at the
-   source, OBSERVABILITY "Volume", instead of derived from events) and
-   kernel time accounting (TM's statistics; ThreadTimes returns zeros
-   today); a failure becoming span status wherever it happens, as
+   source, OBSERVABILITY "Volume", instead of derived from events); a
+   failure becoming span status wherever it happens, as
    system calls' NTSTATUS does. After that a live view (`cargo xtask
    observe --stack`: streaming OTLP into a collector and Grafana's stack with
    provisioned dashboards: overview, system (Task Manager's Performance
    tab: per-CPU user, kernel and interrupt time, per-process CPU and
-   memory, from kernel time accounting that ThreadTimes and
-   NtQuerySystemInformation also return), hot paths, impact table,
+   memory, from the times ThreadTimes and NtQuerySystemInformation
+   return too), hot paths, impact table,
    service map; volume bounded per signal: metrics aggregated, traces
    sampled per transaction at the root and at its end by sampling rules
    (matching name, type, process, status, duration; OBSERVABILITY
@@ -10343,8 +10346,9 @@ tests in `nt::tasks`, `nt::desktop` and `cargo test -p taskmgr`):
    stacks (the state dump's walker), its open handles or fds, and
    "Create dump file" through the crash report's writer.
 2. Images: `taskmgr.exe` in System32 of every desktop image (it ships
-   per scenario now, as `wsl.exe`), and ProcessTimes/GetSystemTimes
-   from the same CPU accounting.
+   per scenario now, as `wsl.exe`); its CPU figures divided into kernel
+   and user time, which the kernel counts (ARCHITECTURE "Processor
+   time").
 3. The statistics the kernel does not count yet, in the same view and
    the same histograms (step 5 built the primitive and the view; these
    are rows it cannot fill, each ledgered under `tasks`):
@@ -11200,7 +11204,7 @@ Each entry: what, why it matters, the structural fix, the owning item.
   normally run in a sandbox (restricted, low-integrity and
   AppContainer/LowBox tokens, job objects, process mitigation
   policies, handle inheritance lists, an alternate desktop); gala lacks
-  parts of it (CreateDesktopW, LowBox tokens, mitigation policies), so
+  parts of it (LowBox tokens, mitigation policies), so
   sandbox set-up would fail and no renderer would start. The switch,
   Chromium's own, runs every Chromium process on the user's ordinary
   token (the browser shows its "unsupported command-line flag" bar).
@@ -11648,9 +11652,10 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
   devices over them.
 - **Smaller gaps with no item yet** (each stated as a limit in its
   ARCHITECTURE section; cross-cutting ones in its "Known limits"):
-  - Scheduler: processor time accounting (thread times are 0,
-    GetSystemTimes reports all idle); thread priorities are not
-    scheduled on.
+  - Scheduler: thread priorities are not scheduled on; a process has no
+    affinity of its own (SetProcessAffinityMask); Linux programs' clocks
+    of processor time (clock_gettime's 2 and 3, getrusage) are refused
+    although the times are counted.
   - Loader and threads: relocating an executable whose preferred base
     is taken (`process::map_image`); LOAD_WITH_ALTERED_SEARCH_PATH's
     dependency search; NtCreateThread applying FltSave beyond MxCsr and
@@ -11667,9 +11672,9 @@ Wanted, not scheduled. Each becomes an item with a section when it is.
     process groups, READCONSOLE_CONTROL wake-up keys, the scroll bar,
     rewrap on resize; ConPTY rendering of cell-based console APIs into
     VT, OSC 0 titles, mouse, bracketed paste, VT input.
-  - Resources: job limit messages,
-    charging copy-on-write section views, limits on kernel commits;
-    nested jobs, job time accounting and the other job limits.
+  - Resources: charging copy-on-write section views, limits on kernel
+    commits; the job limits that are kept and not enforced (working sets,
+    processor time and rate, affinity, priority).
   - Files: directory notification filters for attributes and times.
   - DLLs: msvcrt printing inf/nan as `inf`/`nan` instead of `1.#INF00`;
     ncrypt's persistent named keys, ECDSA, key generation and export;

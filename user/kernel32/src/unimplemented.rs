@@ -25,7 +25,6 @@ gala_stubs::unimplemented_exports!("kernel32.dll":
     GlobalMemoryStatus
     MapUserPhysicalPagesScatter
     MapViewOfFileExNuma
-    OpenJobObjectW
     PrepareTape
     ReadConsoleOutputA
     ScrollConsoleScreenBufferA
@@ -35,7 +34,6 @@ gala_stubs::unimplemented_exports!("kernel32.dll":
     SetProcessAffinityUpdateMode
     SetTapeParameters
     SetTapePosition
-    TerminateJobObject
     VerLanguageNameW
     WriteConsoleOutputA
     WriteTapemark

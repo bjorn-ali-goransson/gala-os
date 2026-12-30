@@ -2,8 +2,9 @@
 //! and what a thread finds about itself without the scheduler's lock
 //! (`Own`).
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
+use super::cputime::Split;
 use super::{Object, ThreadId};
 use crate::arch::context::{self, Context};
 use crate::arch::{paging, percpu};
@@ -26,11 +27,28 @@ pub(super) struct Own {
     /// with the scheduler's lock held: the thread reads it without the
     /// lock, everyone else under it.
     object: KArcCell<Object>,
+    /// How long it has run less what the clock says (wrapping), while it
+    /// runs: set when it is given a processor. With the clock's time, how
+    /// long it has run by now.
+    turn: AtomicU64,
+    /// How that time divides between its program and the kernel.
+    pub(super) split: Split,
 }
 
 impl Own {
     pub(super) const fn new() -> Self {
-        Self { id: AtomicUsize::new(0), asked: AtomicBool::new(false), object: KArcCell::empty() }
+        Self {
+            id: AtomicUsize::new(0),
+            asked: AtomicBool::new(false),
+            object: KArcCell::empty(),
+            turn: AtomicU64::new(0),
+            split: Split::new(),
+        }
+    }
+
+    /// The thread, which has run for `ran`, is given a processor at `now`.
+    pub(super) fn took_cpu(&self, ran: u64, now: u64) {
+        self.turn.store(ran.wrapping_sub(now), Ordering::Relaxed);
     }
 
     pub(super) fn set_id(&self, id: ThreadId) {
@@ -94,6 +112,26 @@ pub(super) fn own_asked() -> bool {
 pub(super) fn take_own_asked() -> bool {
     // Acquire: what was asked for is seen by the look that follows.
     own(|o| o.asked.swap(false, Ordering::AcqRel)).unwrap_or(false)
+}
+
+/// Tells `f` how long the running thread has run, for its own block's
+/// `split`; the clock's time at that moment.
+#[inline]
+pub(super) fn own_time(f: impl Fn(&Split, u64)) -> u64 {
+    own(|o| {
+        loop {
+            let turn = o.turn.load(Ordering::Relaxed);
+            compiler_fence(Ordering::SeqCst);
+            let now = crate::time::raw_monotonic_ns();
+            compiler_fence(Ordering::SeqCst);
+            // Another turn since: it was off its processor between the two.
+            if o.turn.load(Ordering::Relaxed) == turn {
+                f(&o.split, now.wrapping_add(turn));
+                return now;
+            }
+        }
+    })
+    .unwrap_or_else(crate::time::raw_monotonic_ns)
 }
 
 /// The running thread's object.

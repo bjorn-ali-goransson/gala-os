@@ -73,11 +73,9 @@ pub fn call(number: u32, a: &Args) -> NtStatus {
         NT_QUERY_INFORMATION_TOKEN => query_token(a),
         NT_SET_INFORMATION_TOKEN => set_token(a),
         NT_FILTER_TOKEN => filter_token(a),
-        _ => {
-            // The job classes hold SIZE_Ts, ULONG_PTRs and handles.
-            crate::unsupported_service(number, b"job information");
-            Ok(STATUS_INVALID_INFO_CLASS)
-        }
+        NT_SET_INFORMATION_JOB_OBJECT => set_job(a),
+        NT_QUERY_INFORMATION_JOB_OBJECT => query_job(a),
+        _ => Ok(STATUS_INVALID_INFO_CLASS),
     };
     result.unwrap_or_else(|e| e)
 }
@@ -290,6 +288,117 @@ fn set_process(a: &Args) -> Res<NtStatus> {
         12 | 18 | 29 | 34 => pass(NT_SET_INFORMATION_PROCESS, a, &[K::H, K::U, K::U, K::U]),
         class => no_class(b"wow64.dll!NtSetInformationProcess(class)", class),
     }
+}
+
+/// The fields of JOBOBJECT_EXTENDED_LIMIT_INFORMATION that differ:
+/// (offset in x86's, in x64's, 4 bytes in both). The two times before them
+/// are alike and at 0; the I/O counters between the halves are not used.
+/// The basic class is the first half.
+const JOB_LIMITS: [(usize, usize, bool); 11] = [
+    (16, 16, true),    // LimitFlags
+    (20, 24, false),   // MinimumWorkingSetSize
+    (24, 32, false),   // MaximumWorkingSetSize
+    (28, 40, true),    // ActiveProcessLimit
+    (32, 48, false),   // Affinity
+    (36, 56, true),    // PriorityClass
+    (40, 60, true),    // SchedulingClass
+    (96, 112, false),  // ProcessMemoryLimit
+    (100, 120, false), // JobMemoryLimit
+    (104, 128, false), // PeakProcessMemoryUsed
+    (108, 136, false), // PeakJobMemoryUsed
+];
+
+/// The two classes of limits: their sizes in x86 and x64.
+fn job_limits(class: u32) -> Option<(usize, usize)> {
+    match class {
+        2 => Some((48, 64)),
+        9 => Some((112, 144)),
+        _ => None,
+    }
+}
+
+fn set_job(a: &Args) -> Res<NtStatus> {
+    let (job, class, buffer, length) = (a.h(0), a.u(1), a.p(2), a.u(3));
+    let set = |info: &[u8]| {
+        let args = [job, class.into(), info.as_ptr() as u64, info.len() as u64];
+        syscall(NT_SET_INFORMATION_JOB_OBJECT, &args)
+    };
+    if let Some((size32, size64)) = job_limits(class) {
+        if length as usize != size32 {
+            return Ok(STATUS_INFO_LENGTH_MISMATCH);
+        }
+        let (mut from, mut to) = ([0u8; 112], [0u8; 144]);
+        mem::read(buffer, &mut from[..size32])?;
+        to[..16].copy_from_slice(&from[..16]);
+        for (at32, at64, _) in JOB_LIMITS.into_iter().filter(|l| l.0 < size32) {
+            set32(&mut to, at64, u32_at(&from, at32));
+        }
+        return Ok(set(&to[..size64]));
+    }
+    match class {
+        // JOBOBJECT_ASSOCIATE_COMPLETION_PORT: a pointer and a handle.
+        7 => {
+            if length != 8 {
+                return Ok(STATUS_INFO_LENGTH_MISMATCH);
+            }
+            let (key, port) = (mem::get32(buffer)?, mem::get32(buffer + 4)? as i32);
+            let mut to = [0u8; 16];
+            to[..8].copy_from_slice(&u64::from(key).to_le_bytes());
+            to[8..].copy_from_slice(&i64::from(port).to_le_bytes());
+            Ok(set(&to))
+        }
+        // ULONGs and times (those that are none are refused there).
+        _ => pass(NT_SET_INFORMATION_JOB_OBJECT, a, &[K::H, K::U, K::U, K::U]),
+    }
+}
+
+fn query_job(a: &Args) -> Res<NtStatus> {
+    let (job, class, buffer, length, ret) = (a.h(0), a.u(1), a.p(2), a.u(3), a.p(4));
+    if let Some((size32, size64)) = job_limits(class) {
+        if length as usize != size32 {
+            return Ok(STATUS_INFO_LENGTH_MISMATCH);
+        }
+        let (mut from, mut to) = ([0u8; 144], [0u8; 112]);
+        let args = [job, class.into(), from.as_mut_ptr() as u64, size64 as u64, 0];
+        let status = syscall(NT_QUERY_INFORMATION_JOB_OBJECT, &args);
+        if status != STATUS_SUCCESS {
+            return Ok(status);
+        }
+        to[..16].copy_from_slice(&from[..16]);
+        for (at32, at64, word) in JOB_LIMITS.into_iter().filter(|l| l.0 < size32) {
+            let value = if word { u32_at(&from, at64).into() } else { u64_at(&from, at64) };
+            set32(&mut to, at32, value.min(u32::MAX.into()) as u32);
+        }
+        return reply(buffer, length, ret, &to[..size32]);
+    }
+    if class != 3 {
+        // ULONGs and times.
+        return pass(NT_QUERY_INFORMATION_JOB_OBJECT, a, &[K::H, K::U, K::U, K::U, K::U]);
+    }
+    // JOBOBJECT_BASIC_PROCESS_ID_LIST: two ULONGs and ULONG_PTRs. With room
+    // for some ids only, the error and nothing else, as on Windows.
+    if length < 12 {
+        return Ok(STATUS_INFO_LENGTH_MISMATCH);
+    }
+    let fit = (length as usize - 8) / 4;
+    let mut s = Scratch::new(8 + 8 * fit)?;
+    let args = [job, class.into(), s.addr(), s.len() as u64, 0];
+    let status = syscall(NT_QUERY_INFORMATION_JOB_OBJECT, &args);
+    if status != STATUS_SUCCESS {
+        return Ok(status);
+    }
+    let from = s.bytes();
+    let count = u32_at(from, 4) as usize;
+    // Each id moves down: the list is converted in place.
+    for i in 0..count {
+        let id = u32_at(from, 8 + 8 * i);
+        set32(from, 8 + 4 * i, id);
+    }
+    mem::write(buffer, &from[..8 + 4 * count])?;
+    if ret != 0 {
+        mem::put32(ret, 8 + 4 * count as u32)?;
+    }
+    Ok(STATUS_SUCCESS)
 }
 
 /// The 64-bit TEB of this thread.
@@ -528,12 +637,13 @@ fn query_system(a: &Args) -> Res<NtStatus> {
             |b, l, r| syscall(NT_QUERY_SYSTEM_INFORMATION, &[5, b, l.into(), r]),
             convert_processes,
         ),
-        // Laid out alike: performance, time of day, the performance
-        // counter's flags, gala's network interfaces and sessions, and
+        // Laid out alike: performance, time of day, the processors' times,
+        // the performance counter's flags, gala's network interfaces and
+        // sessions, and
         // SYSTEM_FIRMWARE_TABLE_INFORMATION (76, kernel32's
         // GetSystemFirmwareTable), four ULONGs and the table after them in
         // both worlds, read and written in place.
-        2 | 3 | 76 | 124 | 0x6761_0001 | 0x6761_0002 => {
+        2 | 3 | 8 | 76 | 124 | 0x6761_0001 | 0x6761_0002 => {
             pass(NT_QUERY_SYSTEM_INFORMATION, a, &[K::U, K::U, K::U, K::U])
         }
         _ => no_class(b"wow64.dll!NtQuerySystemInformation(class)", class),

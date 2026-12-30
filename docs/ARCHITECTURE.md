@@ -969,9 +969,9 @@ once as it had, and could not pin one (the processor number was always
   (`deliver`).
 - **What programs see**: RDTSCP's TSC_AUX and NtGetCurrentProcessorNumber
   are the thread's processor; ContextSwitches (SystemProcessInformation)
-  counts the times it was given one; a thread's CPU time (its
-  KernelTime, what Task Manager shows) is the time it held a processor
-  (`cpus::held_ns`), and a processor's busy and idle times
+  counts the times it was given one; a thread's CPU time is the time it
+  held a processor (`cpus::held_ns`), all of it reported as its
+  program's (UserTime), and a processor's busy and idle times
   (SystemProcessorPerformanceInformation) are its holders' added up
   against the time since boot (`cpus::load`).
 
@@ -4285,6 +4285,44 @@ Invariants:
   out; a ready thread preempted there reads `(preempted in its wait at
   <site>: queued to run on to it)`.
 
+### Processor time
+
+What a thread has run, and how it divides between its program and the
+kernel (`sched::cputime`; `cputime_test`, `wow64_cputime_test`).
+
+- **Counted at the switch.** At every `schedule` a CPU's time since its
+  last one goes to the thread it ran (`Thread::run_ns`) and to the CPU's
+  own busy or idle time (`Scheduler::account`); `cpu_times` and
+  `cpu_load` add the turn in progress.
+- **Divided by the thread itself.** Its system calls (both
+  personalities') and its page faults say when they begin and end
+  (`sched::enter_kernel`, `leave_kernel`): one store each, into one word
+  of the thread's own block (`cputime::Split`), without a lock. In the
+  kernel the word holds the program's time, which stands still then;
+  outside it, the kernel's. The other of the two is the rest of what the
+  thread has run, so a reader needs the word and that time only,
+  whatever the thread is doing. What a kernel thread runs is all the
+  kernel's.
+- **Neither time goes back** (`Times::next`, which remembers what was
+  said of the thread): one taken off its CPU as it crosses is found on
+  either side of the line, some nanoseconds apart, and two CPUs' clocks
+  may differ by as little.
+- **A process's time** is its live threads' and that of those that have
+  ended: each keeps its own (`NtThread::ran`) and adds it as it leaves
+  the process's list, under that list's lock, so none is missed or
+  counted twice.
+- **An interrupt's time** is the thread's that it interrupted: gala
+  reports no time of interrupts or DPCs of their own.
+- **Who reports it**: ThreadTimes and ProcessTimes,
+  SystemProcessInformation (whose CycleTime is the time by a nominal
+  3 GHz clock, and whose process 0 has the CPUs' idle time),
+  SystemProcessorPerformanceInformation, which kernel32's GetSystemTimes
+  adds up, a job's accounting, and GalaTasks (Task Manager, `gala ps`).
+- **Limits.** gala-um reports none (the host schedules) and processors
+  idle since they started. After a kernel handover times start from
+  nothing. Linux programs' clocks of processor time (clock_gettime's 2
+  and 3, getrusage) are not served from it.
+
 ## NT personality
 
 `kernel/src/nt/`: the Windows user-mode ABI on top of the kernel core:
@@ -4373,7 +4411,7 @@ numbers and the version reported to programs depend on it.
   NtCancelIoFileEx, 0x7f03 NtCreateNamedPipeFile, 0x7f04 NtFsControlFile,
   0x7f05 NtSetInformationObject, 0x7f06-0x7f09 NtOpenKeyEx, NtDeleteKey,
   NtDeleteValueKey, NtFlushKey, 0x7fd6 NtSetInformationKey,
-  0x7f0a-0x7f0e the job services,
+  0x7f0a-0x7f0e, 0x7f64 and 0x7f65 the job services ("Job objects"),
   0x7f0f-0x7f12 the keyed-event services, 0x7f13
   NtNotifyChangeDirectoryFile, 0x7f14/0x7f15 NtReadFileScatter/
   NtWriteFileGather, 0x7f16-0x7f1e the token services, 0x7f1f/0x7f20
@@ -4507,6 +4545,7 @@ one flat structure, 120 bytes plus the extensions its flags name:
 | 160 | with flag 32: the console session (PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: the HPCON's first field); flag 64 with it: the child gets new console handles as its standard handles (no STARTF_USESTDHANDLES), without 64 a NULL one at 64..88 is a new console handle; flag 128: DETACHED_PROCESS, no console session |
 | 168, 176 | with flag 256: STARTUPINFO.lpDesktop (UTF-16, `station\desktop` or `desktop`), length in characters ("Window stations and desktops") |
 | 184, 192 | with flag 512: SetDllDirectory's directory in the caller, length in characters: the child's parameters' DllPath, which its loader searches too (`dllpath_test`) |
+| 200, 208 | with flag 1024: PROC_THREAD_ATTRIBUTE_JOB_LIST, count: jobs the child joins ("Job objects"); flag 2048: CREATE_BREAKAWAY_FROM_JOB |
 
 - **Search** (kernel32): a program named without a directory is searched
   for as CreateProcess documents: the caller's executable's directory,
@@ -4553,8 +4592,8 @@ one flat structure, 120 bytes plus the extensions its flags name:
   inherited (kernel32 reads STARTUPINFOEXW's attribute list with
   EXTENDED_STARTUPINFO_PRESENT; Go's os/exec relies on it, since a child
   holding another pipe's write end keeps that pipe from reaching end of
-  file). UpdateProcThreadAttribute accepts the handle list, group
-  affinity, ideal processor and pseudo console; other attributes fail
+  file). UpdateProcThreadAttribute accepts the handle list, job list,
+  group affinity, ideal processor and pseudo console; other attributes fail
   (ledger). The attribute list's layout is gala's own (programs only see
   its size).
 - **C runtime descriptors** (flag 8): stored as the child's
@@ -4566,7 +4605,7 @@ one flat structure, 120 bytes plus the extensions its flags name:
   exist: without memory for them the child, which has not run, is
   terminated and the call fails with STATUS_NO_MEMORY.
 - The child inherits the caller's console session (unless flags 32/128
-  say otherwise), job ("Job objects") and a copy of its primary token
+  say otherwise), jobs ("Job objects") and a copy of its primary token
   (unless flag 16 gives one). Its window station and desktop: an
   inherited window station handle's, else lpDesktop's (flag 256), else
   the caller's ("Window stations and desktops").
@@ -4697,9 +4736,8 @@ current process, -2 = current thread.
   absolute one stays in SYSTEM_THREAD_INFORMATION. A ThreadPriority in
   the real-time range (16-31) takes SeIncreaseBasePriorityPrivilege
   (STATUS_PRIVILEGE_NOT_HELD otherwise), as the REALTIME class does.
-  No processor time is accounted (TODO, in the scheduler): thread times
-  are zero and kernel32's GetSystemTimes reports every processor idle
-  since boot. ThreadBasicInformation's TebBaseAddress is NULL once the
+  Its KernelTime and UserTime are the scheduler's ("Processor time",
+  Scheduling). ThreadBasicInformation's TebBaseAddress is NULL once the
   thread has ended. The ideal processor (ThreadIdealProcessor, a ULONG
   whose previous value is the returned status, 64 only asking;
   ThreadIdealProcessorEx, a PROCESSOR_NUMBER, the previous one written
@@ -5180,7 +5218,7 @@ fault) and used only if the view is still there.
 ### Commit charge
 
 `nt::charge` (ROADMAP R6; `commit_test` checks the Windows behaviour):
-committed private memory is charged to its process, the process's job
+committed private memory is charged to its process, the process's jobs
 and the system, and a commit over a limit fails with
 STATUS_COMMITMENT_LIMIT (ERROR_COMMITMENT_LIMIT, 1455) at
 NtAllocateVirtualMemory, so the program using too much is the one that
@@ -5196,15 +5234,19 @@ fails, not whichever one faults next on an empty frame pool.
   to the VAD's count, which also gives back a failed commit, a decommit,
   a release, and charges (without a limit) what the kernel commits itself
   (stacks, TEBs, stack growth). `charge::ended` returns a finished
-  process's charge; `charge::joined` adds a process's charge to the job
-  it joins.
+  process's charge. A process that joins a job brings its charge along
+  (`job::join`, under the VAD lock).
 - Limits: the system commit limit is physical memory plus the page file
   ("The page file"; without one, memory alone): `GlobalMemoryStatusEx`'s
   page-file figures are the limit and what is left of it; a commit that
   would pass it first grows the page file (`vm::allocate`, with no lock
-  held) and is tried again; a job's JOB_OBJECT_LIMIT_PROCESS_MEMORY and
-  JOB_OBJECT_LIMIT_JOB_MEMORY (JobObjectExtendedLimitInformation, which
-  reports PeakProcessMemoryUsed and PeakJobMemoryUsed).
+  held) and is tried again; each of the process's jobs'
+  JOB_OBJECT_LIMIT_PROCESS_MEMORY and JOB_OBJECT_LIMIT_JOB_MEMORY
+  (JobObjectExtendedLimitInformation, which reports PeakProcessMemoryUsed
+  and PeakJobMemoryUsed). A commit a job refuses is taken back from the
+  jobs within that one, which had it already, and told to that job's
+  completion port and in the log (`job N: pid P (x.exe) may not commit
+  ...`).
 - `NtQuerySystemInformation(SystemBasicInformation)` (class 0, 64
   bytes) reports the page size, the allocation granularity, the
   user-mode address range, the processor count and its affinity mask,
@@ -5221,14 +5263,13 @@ fails, not whichever one faults next on an empty frame pool.
   0x158 bytes, size to be checked) fills only the memory counts:
   AvailablePages (free frames), CommittedPages, CommitLimit,
   PeakCommitment.
-- Lock order: a process's VAD, then its job pointer, then the job's
-  state. The system count is one atomic step against the limit, so
+- Lock order: a process's VAD, then its job pointer, then one job's
+  state at a time. The system count is one atomic step against the limit, so
   commits in different processes cannot both slip under it.
 - `NtQueryInformationProcess(ProcessVmCounters)` reports the charge as
   PagefileUsage and PrivateUsage, and its peak as PeakPagefileUsage
   (`Process::commit_peak`).
-- Not done: the job's completion-port message when a limit is hit,
-  charging copy-on-write views of sections, and limits on what the
+- Not done: charging copy-on-write views of sections, and limits on what the
   kernel commits itself (a thread's stack is charged but never refused).
 
 ### The page file
@@ -6008,25 +6049,86 @@ Invariants:
 
 ### Job objects
 
-`nt::job` and `nt/job_calls.rs` (`process_test`): NtCreateJobObject (named
-through the namespace like events), NtAssignProcessToJobObject,
-NtSet/NtQueryInformationJobObject (basic accounting, basic and extended
-limits) and NtIsProcessInJob (0x7f0a-0x7f0e).
+`nt::job` (the objects and their rules) and `nt/job_calls.rs` (the
+services: NtCreateJobObject, NtOpenJobObject, NtAssignProcessToJobObject,
+NtTerminateJobObject, NtSet/NtQueryInformationJobObject,
+NtIsProcessInJob). Where the documentation leaves something open, or says
+otherwise, gala does what Windows 11 does: `job_test` and
+`wow64_job_test` hold it.
 
-- A new job has no limits in effect (LimitFlags 0) but reports
-  PriorityClass NORMAL_PRIORITY_CLASS (32) and SchedulingClass 5 in its
-  basic limits, as Windows 11 does; what NtSetInformationJobObject sets
-  is reported back as given.
-- A process is in at most one job (`Process::job`); a process created by
-  one in a job joins it. Nested jobs (Windows 8+) are not done: assigning
-  a process that is in another job is STATUS_ACCESS_DENIED.
-- Enforced: JOB_OBJECT_LIMIT_ACTIVE_PROCESS (GalaCreateProcess fails with
-  STATUS_QUOTA_EXCEEDED, ERROR_NOT_ENOUGH_QUOTA, when the caller's job
-  already has that many running processes, counted over the process
-  list; Elasticsearch forbids itself child processes this way) and the
-  memory limits ("Commit charge").
-- Other limits are kept and reported back, not applied; accounting has
-  process counts but no times.
+- **Jobs within jobs.** A process is in its innermost job
+  (`Process::job`) and in every job that one is within (`jobs_of`). A job
+  gets its place with its first process: within the innermost job of that
+  process, or in none; and keeps it for good, also when it is empty
+  again. A process can be assigned to a job below the one it is in,
+  however far, and joins those between; to one it is in already, which
+  changes nothing; to any other it is STATUS_ACCESS_DENIED. A job's
+  members, counts and limits are of the processes of the jobs within it
+  too.
+- **A child** starts in its creator's jobs (`job::for_child`). From the
+  innermost outwards it leaves those that let it:
+  JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, or _BREAKAWAY_OK for a creator
+  that asks (CREATE_BREAKAWAY_FROM_JOB; where already the innermost does
+  not allow it, STATUS_ACCESS_DENIED). Then it joins the jobs of
+  PROC_THREAD_ATTRIBUTE_JOB_LIST, one after the other. All this is before
+  its first thread runs; a child that cannot join ends and the creation
+  fails.
+- **Limits enforced**: the number of active processes
+  (STATUS_QUOTA_EXCEEDED for an assignment and for a member's
+  CreateProcess), the two of memory ("Commit charge"),
+  KILL_ON_JOB_CLOSE, breaking away, and of the interface limits
+  _HANDLES (to its processes the windows of programs outside the job are
+  no windows, in GalaWindowQuery, -SurfaceOpen, -Post and -Send;
+  FindWindow finds them all the same), _READCLIPBOARD, _WRITECLIPBOARD
+  and _DESKTOP (CreateDesktop). Only one job of a chain may ever be given
+  interface limits (STATUS_NOT_SUPPORTED).
+- **Limits kept and reported only** (a ledger row
+  `NtSetInformationJobObject` `limits, not enforced`, the flags as
+  detail): working sets, processor time and rate, affinity, priority and
+  scheduling class. The remaining interface limits are on what gala does
+  not do yet: changing system parameters and display settings,
+  ExitWindows; global atoms are each process's own.
+- **What a job keeps of its limits** (`Limits::set`): a value only with
+  its flag, else a new job's (priority class NORMAL, scheduling class 5,
+  the rest 0). The basic class sets its own flags and leaves the extended
+  ones. Working sets, high priorities and scheduling classes above 5 take
+  SeIncreaseBasePriorityPrivilege, enabled (STATUS_PRIVILEGE_NOT_HELD).
+- **Messages.** A completion port associated with a job
+  (JobObjectAssociateCompletionPortInformation) gets a packet for each
+  process there is and then as things happen: the association's key, the
+  process's id where the OVERLAPPED would be, and as the number of bytes
+  the message: a process joined (6), ended (7), ended abnormally (8: the
+  exceptions a processor raises, and Ctrl+C, whoever gave the status; not
+  a fast fail or a C++ exception), the job is empty (4), a limit of
+  processes (3), of a process's memory (9) or of the job's (10) refused
+  something. Inner jobs hear first. Everything that changes who is in
+  which job happens with `MEMBERSHIP` held, and so do its messages: a
+  port has them in the order of the changes.
+- **The end of a job.** NtTerminateJobObject ends its processes; the port
+  hears only that the job is empty, and the job is signaled from then on
+  (nothing else signals one). When the last handle to a job closes, its
+  name goes, the port hears no more, and with KILL_ON_JOB_CLOSE its
+  processes end with status 0; without, they go on in it. That happens
+  after the handle table's lock is let go (`object::ClosedHandle`, which
+  every closing returns): ending processes takes their locks.
+- **Accounting**: how many ever joined and how many are there, and the
+  processor time of all of them ("Processor time"). TotalPageFaultCount
+  and the I/O counters are 0.
+- **A job always has a mandatory label**, its maker's level with
+  no-write-up, also when it has no name (`security_calls::assign_labelled`).
+- **What shows it**: log lines `job N: ...` for a process refused (the
+  job full, a commit over a limit, a program that may not start outside
+  it), for processes ended with their job, and once a job for each
+  interface limit that kept a program from something; an event
+  `"ev":"job"` (category `process`: `job`, `message`, `pid`) for every
+  message, whether a port hears it or not; the state dump's `process: pid
+  P is in job N (M processes, limits 0x..., ui 0x...) within job ...`.
+- Lock order: `MEMBERSHIP`, a process's VAD, its job pointer, one job's
+  state at a time, a port's queue. A chain that can be reached from a
+  process does not change, only the process's end of it, and that with
+  its VAD locked, so the commit charge walks it with that lock alone.
+- Not done: UserHandleGrantAccess; a kernel handover refuses while a
+  process is in a job or a handle to one is open.
 
 ### Files
 
@@ -8315,8 +8417,9 @@ ntdll imports.
   user APCs, the stack guarantee and error mode in the TEB, cycle times
   scaled from thread times, remembered VirtualLock ranges, memory
   resource notifications that never report low memory, WER registration
-  as a no-op, GetSystemTimes (every processor idle), the process
-  settings Go sets at startup.
+  as a no-op, GetSystemTimes (the processors' times added up:
+  SystemProcessorPerformanceInformation), the process settings Go sets
+  at startup.
 - **Thread pool** (`threadpool.rs`; `threadpool_test`,
   `wow64_threadpool_test`, `kernel32_pool_test`): Windows' whole
   family as kernel32 exports it (Windows has it in ntdll's Tp*, with
@@ -11953,7 +12056,7 @@ variants, the store's other interfaces: rows in the ledger.
   PdhGetFormattedCounterValue, PdhRemoveCounter, PdhCloseQuery) of
   `\Processor(_Total)` and `\Processor Information(_Total)`'s `% Processor
   Time` and `% Idle Time`, rates over GetSystemTimes between the last two
-  collections (so 0% busy until the kernel keeps processor times); other
+  collections; other
   objects and counters are recorded and fail as on a machine without
   them; handles carry a generation (`pdh_test`; Chromium's CPU probe).
   **setupapi**: device information sets over the Plug and Play device
@@ -18365,6 +18468,26 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
   control type (Delphi's VCL) compare the procedure with their own
   before registering again. Classes are process-wide (32), keyed by name
   without the instance.
+- **A handle that is no window** (`badwindow_test`, `wow64_badwindow_test`:
+  some 270 calls as Windows 11 answers them): every function that takes a
+  window fails with ERROR_INVALID_WINDOW_HANDLE for one that has been
+  destroyed or that a job's limits keep from the program, and says it
+  through one place (`window::no_window`, `window::exists`); without the
+  error most answers, 0, would read as something about a window there is.
+  The exceptions are Windows' (GetDpiForWindow and FlashWindow say
+  ERROR_INVALID_PARAMETER, SetWindowText and InvalidateRect return TRUE
+  all the same). A function that does nothing yet with another program's
+  window takes `window::ours`, which leaves a ledger row
+  `user32.dll!<function>(another program's window)`. The desktop's window
+  is visible, enabled, as large as the screen, its children are the
+  top-level windows and its DC is the screen's.
+- **Searches** (FindWindow, FindWindowEx) are one call into the kernel's
+  registry (GalaWindowFind): the ASCII letters of a class or a title match
+  in either case, every other character exactly; a class atom stands for
+  the class's name; finding nothing leaves no error.
+- **Properties** (SetProp, `session.rs`) are kept by the process that sets
+  them, not with the window: another program does not see them. They go
+  with their window.
 - **The style bits the system decides** (`window::settled_styles`,
   `window::effective_style`; measured over the system user32 by
   `user32_test` `style_bits`): a window's style is not the one its
@@ -23502,9 +23625,8 @@ under their own names: `testdll32.dll`).
   kernel32 or others do not start yet (the ledger names the DLL).
 - Without a 32-bit ntdll an exception in 32-bit code ends the process
   (with its crash report) and 32-bit APCs are dropped (in the ledger).
-- Not converted yet (the ledger names them): the job information
-  classes, the pseudo console's services, CONTEXT_FLOATING_POINT on
-  NtSetContextThread. gala has no
+- Not converted yet (the ledger names them): the pseudo console's
+  services, CONTEXT_FLOATING_POINT on NtSetContextThread. gala has no
   NtCreateThreadEx (kernel32 uses NtCreateThread).
 - A kernel handover refuses a WOW64 process ("32-bit code (WOW64)").
 - gala-um cannot run 32-bit code (the segments are the host kernel's).
@@ -26796,13 +26918,8 @@ scheduling statistics). Tests: `taskmgr_test`, scenario `taskmgr`
   processes only; a Linux process is no Windows process. `/proc` inside
   LX is unchanged. Only gala's own tools (`taskmgr.exe`, `gala ps`)
   read GalaTasks.
-- **CPU time** is the scheduler's (`sched`): at every `schedule` a CPU's
-  span since its last one goes to the thread it ran and to the CPU's
-  busy or idle time (`Cpu::account`); `cpu_time_ns` and `cpu_load` add
-  the turn in progress. A process's time is its ended threads'
-  (`Core::cpu_ended_ns`, each adds its own at its exit) plus its live
-  ones'. gala-um reports 0 (the host schedules: the `Threads` trait's
-  defaults). ProcessTimes and GetSystemTimes do not use it yet (TODO).
+- **CPU time** is the scheduler's ("Processor time", Scheduling), the
+  same that ProcessTimes and GetSystemTimes report.
 - **The name and the command line are one fact**: a process keeps
   both under the one lock (`process::Naming`), set when it starts
   (`set_command_line` from `announce_start`) and replaced together by
@@ -29675,6 +29792,7 @@ The private calls (gala's numbers, `kernel/src/nt/syscalls.rs` and
 | GalaWindowSurfaceOpen(hwnd, \*section, \*info) | 0x7f53 | a handle to any window's surface section on the caller's desktop |
 | GalaWindowDrag(id) | 0x7f54 | the caller's window follows the pointer while the left button is down (its own caption) |
 | GalaWindowResize(id, edges) | 0x7f55 | the caller's window is resized from those edges by the pointer, placed when the button goes up (its own border) |
+| GalaWindowFind(parent, after, \*class, \*title, \*hwnd) | 0x7f56 | FindWindow's and FindWindowEx's search: the highest matching window below `after` |
 | GalaWindowIdle() | 0x7f6b | the calling process is input idle (latched for its life) |
 | GalaWindowWaitIdle(process, ms) | 0x7f6c | waits for that process's latch (WaitForInputIdle) |
 
@@ -29712,7 +29830,11 @@ The private calls (gala's numbers, `kernel/src/nt/syscalls.rs` and
   GetDlgItem, GetWindowLongPtr (style, ex style, id, parent), GetWindow
   (GW_CHILD, GW_OWNER, the sibling walk), EnumChildWindows. EnumWindows,
   FindWindow and FindWindowEx search every process's windows of the
-  caller's session.
+  caller's session. Its client area is not in the record: GetClientRect,
+  ClientToScreen and MapWindowPoints fail for it (ledger). To a program
+  whose job limits window handles (JOB_OBJECT_UILIMIT_HANDLES, "Job
+  objects") the windows of programs outside its job are no windows; only
+  the searches still find them.
 - The kernel drops a process's windows when it ends.
 
 **Posted messages** (step 2):
