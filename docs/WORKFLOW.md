@@ -6863,7 +6863,8 @@ Prometheus or Grafana.
   and the last lines. `cargo xtask triage <log> [events.jsonl]` prints it
   for any log (a kept serial log, a CI artifact); the event stream next
   to the log is found by name.
-- **A timeout comes with a state dump**: before killing a timed-out VM,
+- **A timeout comes with a state dump**, and so does a failed screen check
+  (it ends the run at once: it cannot pass any more): before killing the VM,
   xtask injects an NMI and the kernel prints `statedump:` lines: per CPU
   the rip (user or kernel) and a kernel backtrace (symbolized below the
   log as `statedump: cpu N backtrace (symbolized)`), the thread each CPU

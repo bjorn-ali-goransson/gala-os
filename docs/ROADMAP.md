@@ -1025,7 +1025,15 @@ Office Deployment Tool: item OF), FileZilla (`TimKosse.FileZilla.Client`),
 (`Hibbiki.Chromium`), Git (`Git.Git`), 7-Zip (`7zip.7zip`). Chromium's
 tile installs it from the internet on galavm and starts it (a click, 135 MB
 at the line's speed, 9 s of installing). Its graphics process then starts
-six times in 0.4 s before it settles for drawing without a GPU: open.
+six times in 0.4 s, once for each way Chromium knows to draw (Direct3D 11,
+its software device, none), before it draws without a GPU: gala lists no
+display adapter and its software Direct3D 11 is feature level 9_1
+(ARCHITECTURE "DirectComposition"), and ANGLE, inside chrome.dll, starts on
+neither ("Initialization of all (1) EGL display types failed"). Open: a
+Direct3D 11 device ANGLE takes, or its Vulkan backend on lavapipe. To see
+the graphics process's own log, which its sandbox keeps from a console:
+`--enable-logging --log-file=C:\tmp\gpu.log --no-sandbox` and `dump=` of
+the file, in a run that ends by itself (`--headless --dump-dom`).
 
 **Done**: steps 1 and 2, and the Command Prompt's prompt. The start menu lists gala's Command Prompt
 (System32's cmd.exe, else C:\gala's) and the catalog: each entry a name,
@@ -2084,8 +2092,8 @@ in ARCHITECTURE "AMD compute driver"):
 - Later: KFD (`/dev/kfd`, user-mode queues through MES) for ROCm.
 
 **Development**: one card passed through (VFIO) to a gala VM under QEMU
-on the Linux host on the Threadripper (galavm has no PCI devices or
-VFIO), the other card left to the host's amdgpu, where Linux's
+on the Linux host on the Threadripper (galavm passes no host device
+through), the other card left to the host's amdgpu, where Linux's
 reference results come from. The `amd_*` scenarios run where the host
 names a card and are skipped otherwise, so CI stays green; a
 self-hosted runner on that host runs them on main. QEMU cannot save a

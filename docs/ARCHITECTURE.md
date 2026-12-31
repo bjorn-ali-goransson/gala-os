@@ -13187,8 +13187,9 @@ variants, the store's other interfaces: rows in the ledger.
   printer (winspool has none: PDERR_NODEFAULTPRN, as on a Windows
   without printers); a call that would show a dialog fails with
   CDERR_DIALOGFAILURE and is recorded; the file and font dialogs are
-  stubs. Mostly stubs: userenv (GetUserProfileDirectoryW,
-  LoadUserProfileW, UnloadUserProfile: "Accounts and logon"), mpr
+  stubs. userenv has the profiles ("Accounts and logon"), a user's
+  environment block, group policy and AppContainer profiles. Mostly
+  stubs: mpr
   (WNetGetConnectionW: no network drives), rpcrt4, netapi32, wldap32
   ("Other DLLs and programs").
 - **Delay-loaded imports** are resolved by the program's own helper
