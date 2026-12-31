@@ -6,7 +6,7 @@
 //!   which a browser never sends to any server): gala's public address
 //!   and UDP port, the SHA-256 fingerprint of gala's DTLS certificate,
 //!   and the session secret, a fresh 128-bit value per offer. Encoded
-//!   compactly (base64url of 55 or 67 bytes) so that the QR code stays
+//!   compactly (base64url of 56 or 68 bytes) so that the QR code stays
 //!   small.
 //! - The ICE credentials both ends derive from the secret
 //!   ([`Link::ice_ufrag`], [`Link::ice_password`]): gala's connectivity
@@ -33,8 +33,9 @@ use alloc::vec::Vec;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
-/// The page the link opens.
-pub const PAGE: &str = "https://gala-os.com/connect";
+/// The page the link opens (its directory URL, which GitHub Pages serves
+/// without a redirect).
+pub const PAGE: &str = "https://gala-os.com/connect/";
 /// The link format's version (the fragment's first byte).
 pub const VERSION: u8 = 1;
 

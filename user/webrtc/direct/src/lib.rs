@@ -28,8 +28,9 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub use webrtc_dtls::alert::name as dtls_alert_name;
 pub use webrtc_dtls::{Closed as DtlsClosed, Identity};
-pub use webrtc_sctp::End as SctpEnd;
+pub use webrtc_sctp::{End as SctpEnd, Stats as SctpStats};
 pub use webrtc_stun::Addr;
 
 /// The datagram size sent: within any path's MTU (WebRTC stacks use

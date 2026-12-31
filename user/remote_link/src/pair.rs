@@ -206,7 +206,20 @@ impl Server {
         client_fp: [u8; 32],
         server_fp: [u8; 32],
     ) -> Server {
-        Server { code, secret, client_fp, server_fp, left: ATTEMPTS, exchange: None, paired: false }
+        Server::with_attempts(code, secret, client_fp, server_fp, ATTEMPTS)
+    }
+
+    /// A pairing with `left` attempts: what an offer has left after the
+    /// wrong codes of earlier browsers (the attempts are the offer's, so
+    /// reconnecting buys no new ones).
+    pub fn with_attempts(
+        code: [u8; DIGITS],
+        secret: [u8; 16],
+        client_fp: [u8; 32],
+        server_fp: [u8; 32],
+        left: u8,
+    ) -> Server {
+        Server { code, secret, client_fp, server_fp, left, exchange: None, paired: false }
     }
 
     pub fn attempts_left(&self) -> u8 {

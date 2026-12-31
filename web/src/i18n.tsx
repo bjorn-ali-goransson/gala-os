@@ -21,6 +21,8 @@ export const tryPath: Record<Lang, string> = { en: "/try/", ar: "/ar/try/" };
 
 /** Where each language's page of gala micro is served (Micro.tsx). */
 export const microPath: Record<Lang, string> = { en: "/micro/", ar: "/ar/micro/" };
+/** Where each language's remote session page is served (Connect.tsx). */
+export const connectPath: Record<Lang, string> = { en: "/connect/", ar: "/ar/connect/" };
 
 const LangContext = createContext<Lang>("en");
 

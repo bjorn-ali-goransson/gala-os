@@ -18,7 +18,7 @@ fn a_link_round_trips_and_stays_short() {
     assert!(f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
     assert_eq!(Link::decode(&f).unwrap(), l);
     assert_eq!(Link::decode(&format!("#{f}")).unwrap(), l);
-    assert!(l.url().starts_with("https://gala-os.com/connect#"));
+    assert!(l.url().starts_with("https://gala-os.com/connect/#"));
     let v6 = Link {
         address: Address::V6([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
         ..l

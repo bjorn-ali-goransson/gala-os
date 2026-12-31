@@ -336,6 +336,12 @@ export const componentGroups: ComponentGroup[] = [
         status: "building",
         what: "gala's RDP server: each user gets their own session over Remote Desktop, with network level authentication, the desktop, the keyboard and the mouse, and a reconnect finds the session as it was left. FreeRDP connects today, and the Negotiate (SPNEGO) logon that mstsc and the Windows App use is answered; trying them on real Windows is next, then a session manager and sessions carried across a handover.",
       },
+      {
+        name: "Remote sessions from a browser",
+        path: "user/galaremote, user/webrtc, web/connect",
+        status: "building",
+        what: "gala remote allow (or the start menu's \"Allow a remote session\") shows a QR code; the other person opens it in any browser, on gala-os.com/connect, which reaches gala directly over WebRTC with no server in between, types the six-digit code gala shows, and once you press Y logs on over RDP in the page. One port is opened on the router (PCP or NAT-PMP) and closed again at the end. Behind a router that maps no ports, or the provider's carrier-grade NAT, gala says so: a relay for those networks is next.",
+      },
     ],
   },
 ];
@@ -715,6 +721,10 @@ export const planned: Planned[] = [
   {
     name: "A remote desktop",
     what: "mstsc and the Windows App on Windows, macOS, iOS and Android checked against real Windows (FreeRDP connects already, and their SPNEGO logon is answered), faster and resizable desktops, the clipboard, RemoteApp, sound and drives",
+  },
+  {
+    name: "A relay for remote sessions",
+    what: "remote sessions from a browser on networks that accept no incoming connections (carrier-grade NAT, routers that map no ports), through a TURN relay; and UPnP for the routers that map ports only that way",
   },
   {
     name: "Docker and Podman",
@@ -1343,6 +1353,55 @@ export const browser = {
     notIsolated:
       "the page was reloaded under its service worker but is still not cross-origin isolated, which this browser has not done for it.",
     missing: "it lacks {what}.",
+  },
+};
+
+// ---------------------------------------------------------------------------
+// The remote session page (/connect/, Connect.tsx and connect.ts): what a
+// QR code from `gala remote allow` opens. Its words, in the page's
+// language; the page's script fills the {placeholders}.
+export const connect = {
+  title: "A remote session to gala",
+  description:
+    "Connect to a gala computer from this browser: its owner shows a QR code, you type the code it shows, and once they allow it you log on to its desktop. The browser reaches gala directly; no server sees the session.",
+  lede: "This page connects your browser straight to a gala computer whose owner offered a remote session. Nothing of the session passes through gala-os.com: the link's details stay in this browser (the part after # is never sent to any server), and the connection is encrypted end to end.",
+  /** No link: how to get one. */
+  noLink:
+    "Open this page from the QR code or link that gala shows. On the gala computer, its owner starts \"Allow a remote session\" from the start menu, or runs gala remote allow in a console.",
+  needs: "A current Chrome, Edge, Firefox or Safari, on a computer or a phone.",
+  about: "What is gala?",
+  messages: {
+    badLink: "This link is damaged ({why}). Scan the QR code again, or ask for a new link.",
+    loading: "Loading…",
+    connecting: "Connecting to gala at {address}…",
+    noAnswer:
+      "gala did not answer at {address}. The offer may have expired or been withdrawn (ask its owner for a new one), or a network between you blocks it.",
+    wrongComputer:
+      "The computer at {address} is not the one the link names: its certificate is another one. Ask the owner for a new link.",
+    failed: "The connection failed: {why}",
+    hello: "Connected to {name}. Its owner sees a six-digit code on gala's screen: ask them for it and type it here.",
+    left: "{left} attempts left.",
+    wrong: "That is not the code gala shows. {left} attempts left.",
+    checking: "Checking the code…",
+    paired: "The code is right. Waiting for the owner to let you in on gala's screen…",
+    approved: "The owner let you in. Log on with an account of {name}:",
+    denied: "gala ended the session: {why}.",
+    loggingOn: "Logging on…",
+    ended: "The session ended: {why}",
+    closed: "The session ended.",
+  },
+  code: "Code",
+  join: "Connect",
+  user: "User name",
+  password: "Password",
+  logOn: "Log on",
+  disconnect: "Disconnect",
+  /** The reasons gala gives (remote_link::pair::Denied). */
+  denied: {
+    owner: "the owner did not allow the session",
+    attempts: "too many wrong codes",
+    timedOut: "nobody answered in time",
+    withdrawn: "the owner withdrew the offer",
   },
 };
 

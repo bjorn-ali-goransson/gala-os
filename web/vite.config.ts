@@ -30,12 +30,15 @@ function roadmap(): Plugin {
 export default defineConfig({
   plugins: [react(), roadmap()],
   base: "/",
-  // The home page, "gala in your browser" (try/index.html, whose script is
-  // src/try.ts) and gala micro's (micro/index.html, src/micro.ts);
-  // prerender.mjs fills them.
+  // Four pages: the home page, "gala in your browser" (try/index.html,
+  // whose script is src/try.ts), gala micro's (micro/index.html,
+  // src/micro.ts) and the remote session page (connect/index.html,
+  // src/connect.ts); prerender.mjs fills them.
   build: {
     outDir: "dist",
     emptyOutDir: true,
-    rollupOptions: { input: { main: "index.html", try: "try/index.html", micro: "micro/index.html" } },
+    rollupOptions: {
+      input: { main: "index.html", try: "try/index.html", micro: "micro/index.html", connect: "connect/index.html" },
+    },
   },
 });

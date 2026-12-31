@@ -2175,3 +2175,105 @@ button.btn:disabled {
     margin: 0.3rem 0;
   }
 }
+/* The remote session page (Connect.tsx). */
+.connect {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.5rem;
+  padding: var(--gutter);
+  background: var(--bg);
+}
+.connect-head {
+  width: min(40rem, 100%);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.connect-head a {
+  color: var(--ink-soft);
+}
+.connect-head .brand {
+  font-size: 1.25rem;
+  color: var(--ink);
+}
+.connect-panel {
+  width: min(40rem, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding: 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.connect-panel h1 {
+  margin: 0;
+  font-size: 1.5rem;
+}
+.connect-lede,
+.connect-needs {
+  margin: 0;
+  color: var(--ink-soft);
+}
+.connect-needs,
+.connect-links {
+  font-size: 0.875rem;
+}
+.connect-status {
+  margin: 0;
+  padding: 0.75rem 1rem;
+  border-inline-start: 4px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 6px;
+}
+.connect[data-state="failed"] .connect-status,
+.connect[data-state="ended"] .connect-status,
+.connect[data-state="wrong"] .connect-status {
+  border-inline-start-color: var(--building);
+  background: var(--building-soft);
+}
+.connect-form {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.5rem 0.75rem;
+  align-items: center;
+}
+.connect-form input {
+  font: inherit;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+}
+#code {
+  font-size: 1.5rem;
+  letter-spacing: 0.2em;
+  width: 9ch;
+}
+.connect-form .btn {
+  grid-column: 2;
+  justify-self: start;
+}
+.connect-links {
+  margin: 0;
+}
+.connect-screen {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: 100%;
+}
+.connect-screen canvas {
+  max-width: 100%;
+  height: auto;
+  background: #000;
+  outline: none;
+  cursor: default;
+}
+.connect[data-state="desktop"] .connect-panel {
+  display: none;
+}

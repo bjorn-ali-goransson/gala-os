@@ -21,6 +21,10 @@ tuf = { path = "../user/tuf" }
 webrtc_direct = { path = "../user/webrtc/direct" }
 remote_link = { path = "../user/remote_link" }
 rdpsrv = { path = "../user/rdpsrv" }
+galaremote = { path = "../user/galaremote" }
+# The QR code galaremote draws in its console, read off the screen
+# (the remote_session scenario follows the link the code carries).
+rqrr = { version = "0.10.1", default-features = false }
 # LN: the analyzers of `cargo xtask lint` parse the source (xtask/src/lint.rs);
 # span-locations for findings' line numbers.
 syn = { version = "=2.0.119", default-features = false, features = ["full", "parsing", "visit", "printing"] }
