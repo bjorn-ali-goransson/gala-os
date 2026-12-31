@@ -15,6 +15,7 @@
 //! - `tty`: the console as a terminal; `script`: keys typed by the clock;
 //!   `demo`: which ones.
 //! - `bar`: the terminal's last row, which always shows the free RAM.
+//! - `ble`: a Bluetooth keyboard, from the radio's packets to typed bytes.
 //! - `cdc`: the console as a serial port on a USB cable.
 //! - `vt`, `dvi`, `font`: the console on a monitor of the board's own: the
 //!   terminal, the picture's lines and its characters.
@@ -23,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bar;
+pub mod ble;
 pub mod cdc;
 pub mod demo;
 pub mod dvi;
