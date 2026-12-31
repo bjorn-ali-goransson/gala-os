@@ -1118,6 +1118,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("procsec_test", "user/access_test/access_test.regseed", "registry"),
     // kill(2)'s permission: busybox's sleep and kill (`procsec_lx`).
     ("procsec_lx", "target/prebuilt/busybox-linux/busybox", "lx"),
+    ("shutdown_test", "ntdll.dll", "Windows/System32"),
+    ("shutdown_test", "kernel32.dll", "Windows/System32"),
+    ("shutdown_test", "advapi32.dll", "Windows/System32"),
+    ("shutdown_test", "secur32.dll", "Windows/System32"),
+    ("shutdown_test", "bcryptprimitives.dll", "Windows/System32"),
+    ("shutdown_test", "bcrypt.dll", "Windows/System32"),
+    ("shutdown_test", "user32.dll", "Windows/System32"),
+    ("shutdown_test", "gdi32.dll", "Windows/System32"),
     ("fwenv_test", "ntdll.dll", "Windows/System32"),
     ("fwenv_test", "kernel32.dll", "Windows/System32"),
     ("fwenv_test", "advapi32.dll", "Windows/System32"),
@@ -4519,6 +4527,7 @@ const USER_PROGRAMS: &[&str] = &[
     "system_test",
     "procsec_test",
     "fwenv_test",
+    "shutdown_test",
     "session_test",
     "presenter_test",
     "rdpsrv",
@@ -4720,6 +4729,9 @@ const BOOT_OK_MARKER: &str = "gala: boot ok";
 /// QEMU exit statuses for `QemuExitCode::{Success, Failure}` (`(code << 1) | 1`).
 const QEMU_EXIT_SUCCESS: i32 = 33;
 const QEMU_EXIT_FAILURE: i32 = 35;
+/// QEMU's status when the machine turned itself off (ACPI S5, PSCI
+/// SYSTEM_OFF) or restarted under `-no-reboot`.
+const QEMU_POWERED_OFF: i32 = 0;
 /// Logged by the kernel when a finished process's memory is still referenced.
 const LEAK_MARKER: &str = "address space still referenced";
 
@@ -8319,6 +8331,11 @@ const AARCH64_SCENARIOS: &[&str] = &[
 /// through virtio-input and, where the check takes screendumps, shown on
 /// a virtio-gpu (`aarch64_display`).
 const ARM64_TWINS: &[&str] = &[
+    // ExitWindowsEx refused, the machine turned off and restarted (PSCI's
+    // SYSTEM_OFF and SYSTEM_RESET after ACPI's \_TTS and \_PTS).
+    "shutdown_test",
+    "shutdown_poweroff",
+    "shutdown_reboot",
     // The PCI pieces under ROADMAP AMD (MSI-X has no target on aarch64
     // yet: no msix_test twin).
     "pci_ecam",
@@ -8941,8 +8958,22 @@ fn image_scenario(name: &str) -> &str {
 /// AVX and AVX-512's; aarch64's FP/SIMD), and the firmware's name for the
 /// machine's default loader (UEFI 3.5.1.1), which an install's boot entry
 /// names in `EFI/gala/`.
-const TWIN_MACHINE_FACTS: &[(&str, &str)] =
-    &[("extended state 0xe7", "extended state 0x1"), ("BOOTX64.EFI", "BOOTAA64.EFI")];
+const TWIN_MACHINE_FACTS: &[(&str, &str)] = &[
+    ("extended state 0xe7", "extended state 0x1"),
+    ("BOOTX64.EFI", "BOOTAA64.EFI"),
+    // S5 and the reset (`shutdown_poweroff`, `shutdown_reboot`): a PC's
+    // PM1 control register and reset register; virt is hardware-reduced
+    // with neither a sleep control register nor a reset register.
+    (
+        "acpi: entering S5 (soft off): \\_S5 SLP_TYPa ",
+        "acpi: entering S5 (soft off) by the architecture's way",
+    ),
+    ("acpi: S5: PM1a_CNT port 0x604 <- ", "power: PSCI SYSTEM_OFF"),
+    (
+        "power: the FADT's reset register: port 0xcf9 <- 0xf",
+        "power: the FADT names no reset register (RESET_REG_SUP clear)",
+    ),
+];
 
 /// An x64 scenario's expected line as its ARM64 twin expects it
 /// (TWIN_MACHINE_FACTS).
@@ -8980,6 +9011,8 @@ const TWIN_X64_ONLY: &[&str] = &[
     "events: the stream goes through the virtio console at ",
     // The IVRS is read on x86-64 alone.
     "iommu: no IVRS: no AMD-Vi IOMMU the firmware tells of",
+    // A hardware-reduced machine has no ACPI mode to enter.
+    "acpi: ACPI mode ",
 ];
 
 /// Every scenario: BASE_SCENARIOS and, for each ARM64_TWINS entry, its
@@ -11070,6 +11103,55 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "fwenv_test: info firmware type 0x0000000000000001",
             "fwenv_test: ok",
             "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // ExitWindowsEx without SeShutdownPrivilege enabled
+        // (user/shutdown_test): ERROR_PRIVILEGE_NOT_HELD for a shutdown and
+        // a restart, logged; the machine stays on.
+        name: "shutdown_test",
+        cmdline: "qemu_exit as=system run=shutdown_test.exe args=refused",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            " asked to turn off the machine without SeShutdownPrivilege enabled: refused",
+            " asked to restart the machine without SeShutdownPrivilege enabled: refused",
+            "shutdown_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // The privilege enabled, ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF)
+        // turns the machine off by ACPI (ARCHITECTURE "ACPI in the
+        // kernel"): C: written back, \_TTS(5) and \_PTS(5) where the
+        // firmware has them, SLP_TYPa from \_S5 with SLP_EN into
+        // PM1a_CNT; QEMU ends with status 0 (a machine that turned itself
+        // off), not isa-debug-exit's. Its twin (aarch64, hardware-reduced
+        // with no sleep control register): PSCI SYSTEM_OFF.
+        name: "shutdown_poweroff",
+        cmdline: "as=system run=shutdown_test.exe args=poweroff",
+        exit_status: QEMU_POWERED_OFF,
+        expect: &[
+            "acpi: ACPI mode ",
+            "shutdown_test: turning the machine off",
+            " asks to turn off the machine (C: written back)",
+            "acpi: entering S5 (soft off): \\_S5 SLP_TYPa ",
+            // QEMU's DSDT has neither (acpi_battery's SSDT has both).
+            "acpi: no \\_TTS",
+            "acpi: no \\_PTS",
+            "acpi: S5: PM1a_CNT port 0x604 <- ",
+        ],
+    },
+    Scenario {
+        // EWX_REBOOT: the FADT's reset register (q35: port 0xcf9, value
+        // 0xf); QEMU's -no-reboot ends the run with status 0. Its twin:
+        // no reset register in virt's FADT, PSCI SYSTEM_RESET.
+        name: "shutdown_reboot",
+        cmdline: "as=system run=shutdown_test.exe args=reboot",
+        exit_status: QEMU_POWERED_OFF,
+        expect: &[
+            "shutdown_test: restarting the machine",
+            " asks to restart the machine (C: written back)",
+            "power: the FADT's reset register: port 0xcf9 <- 0xf",
         ],
     },
     Scenario {
@@ -21786,6 +21868,8 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("wifi_ui", "wifi_ui"),
     ("runas_declined", "runas_test"),
     ("fwenv_bios", "fwenv_test"),
+    ("shutdown_poweroff", "shutdown_test"),
+    ("shutdown_reboot", "shutdown_test"),
     ("uac_system", "uac_test"),
     ("acl_admin", "acl_test"),
     ("kernel32_misc_admin", "kernel32_misc_test"),

@@ -557,6 +557,8 @@ syscall_stubs! {
     NtSetSystemEnvironmentValueEx = 0x7f63, fn(
         name: *const u8, guid: *const u8, value: *const u8, length: u32, attributes: u32
     );
+    // Power: gala's number, UNVERIFIED (ExitWindowsEx's).
+    NtShutdownSystem = 0x7f79, fn(action: u32);
     NtDuplicateObject = 0x3c, fn(
         source_process: isize, source: usize, target_process: isize, target: *mut usize,
         access: u32, attributes: u32, options: u32

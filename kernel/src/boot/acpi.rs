@@ -514,6 +514,10 @@ pub struct Fadt {
     pub gpe0_len: u8,
     /// RESET_REG and RESET_VALUE, when RESET_REG_SUP says they work.
     pub reset: Option<(Register, u8)>,
+    /// SLEEP_CONTROL_REG (offset 244, FADT revision 5 and later): where a
+    /// hardware-reduced machine is put to sleep (SLP_TYP at bits 2-4,
+    /// SLP_EN bit 5: 4.8.3.7).
+    pub sleep_control: Option<Register>,
     /// The fixed feature flags (offset 112).
     pub flags: u32,
 }
@@ -585,6 +589,7 @@ pub fn parse_fadt_power(t: &[u8]) -> Option<Fadt> {
         gpe0: block(t, 220, 80, gpe0_len),
         gpe0_len,
         reset,
+        sleep_control: gas(t, 244),
         flags,
     })
 }
@@ -1174,7 +1179,19 @@ mod tests {
         assert_eq!(f.pm1a_cnt, Some(Register { space: 1, address: 0x704, bits: 16 }));
         assert_eq!(f.gpe0, Some(Register { space: 1, address: 0x620, bits: 128 }));
         assert_eq!(f.reset, Some((Register { space: 1, address: 0xcf9, bits: 8 }, 0x0f)));
+        assert_eq!(f.sleep_control, None);
         assert!(!f.hardware_reduced());
+        // A hardware-reduced machine's sleep control register.
+        let mut t3 = t.clone();
+        t3[244] = 1;
+        t3[245] = 8;
+        t3[248..256].copy_from_slice(&0x0e00u64.to_le_bytes());
+        let n = t3.len();
+        fix_checksum(&mut t3, 9, 0..n);
+        assert_eq!(
+            parse_fadt_power(&t3).unwrap().sleep_control,
+            Some(Register { space: 1, address: 0xe00, bits: 8 })
+        );
         // Without RESET_REG_SUP the register is not trusted.
         let mut t2 = t.clone();
         t2[112] &= !(Fadt::RESET_REG_SUP as u8);

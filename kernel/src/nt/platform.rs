@@ -381,6 +381,14 @@ pub trait Firmware {
     }
     /// Restarts the machine: it does not return where `restart_offered`.
     fn restart() {}
+    /// Whether `power_off` can turn the machine off (none by default).
+    fn power_off_offered() -> bool {
+        false
+    }
+    /// Turns the machine off; returns only when it did not, with why.
+    fn power_off() -> &'static str {
+        "this platform has no machine of its own to turn off"
+    }
     /// Whether the firmware's variables (UEFI's runtime services) can be
     /// read and written. None by default: a BIOS machine, gala-um and the
     /// browser have none, which the NT layer answers as Windows does on a
@@ -860,6 +868,14 @@ pub fn restart_offered() -> bool {
 #[inline]
 pub fn restart() {
     <P as Firmware>::restart()
+}
+#[inline]
+pub fn power_off_offered() -> bool {
+    <P as Firmware>::power_off_offered()
+}
+#[inline]
+pub fn power_off() -> &'static str {
+    <P as Firmware>::power_off()
 }
 #[inline]
 pub fn firmware_variables() -> bool {

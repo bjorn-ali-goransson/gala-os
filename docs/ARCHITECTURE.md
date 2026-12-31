@@ -3321,6 +3321,39 @@ routing (`acpi` boot phase).
   warning once per address space and reason.
 - **Who uses the routes**: the AHCI driver's INTx (Disk, "Interrupts
   and completions"), on x86-64 through `arch::ioapic::route_line`.
+- **ACPI mode** (`acpi/power.rs`, ACPI 6.5 chapter 4's
+  Legacy/ACPI select): at boot, before the AML is loaded, a machine
+  whose PM1a_CNT has SCI_EN clear is handed over by ACPI_ENABLE written
+  to SMI_CMD, SCI_EN polled for up to a second (`acpi: ACPI mode on:
+  SMI_CMD 0xb2 <- 0x2, SCI_EN set after N us`, or `already on`);
+  hardware-reduced machines have no such mode.
+- **Turning off** (`acpi::power_off`, `Request::PowerOff` on the acpi
+  thread; chapter 16's Working to Soft Off): `\_S5`'s SLP_TYPa and
+  SLP_TYPb read, `\_TTS(5)` then `\_PTS(5)` called where the firmware
+  has them, WAK_STS cleared, then PM1a_CNT and PM1b_CNT written with
+  their SLP_TYP and SLP_EN (the rest of the register kept: SCI_EN); a
+  hardware-reduced machine writes its sleep control register (FADT
+  offset 244: SLP_TYP at bits 2-4, SLP_EN bit 5), or, without one, is
+  left to the architecture after `\_TTS` and `\_PTS`: aarch64's PSCI
+  SYSTEM_OFF (`arch::power::power_off`; a PC has no way but S5). Each
+  step is logged before it is taken. The platform's
+  `Firmware::power_off` tries ACPI then the architecture and returns
+  only with why it did not.
+- **Restarting**: `acpi::reset` writes RESET_VALUE to RESET_REG (the
+  FADT's, only when RESET_REG_SUP is set) before `arch::power::restart`'s
+  own ways (q35: port 0xcf9, value 0xf; i440fx and virt have none).
+- **NtShutdownSystem** (`nt/power_calls.rs`, gala's number 0x7f79 until
+  verified; user32's ExitWindowsEx calls it, EWX_REBOOT as
+  ShutdownReboot, EWX_POWEROFF as ShutdownPowerOff, EWX_SHUTDOWN alone
+  as ShutdownNoReboot, which turns the machine off too; a logoff alone is
+  a ledger row and ERROR_CALL_NOT_IMPLEMENTED): the caller's
+  SeShutdownPrivilege must be enabled (STATUS_PRIVILEGE_NOT_HELD,
+  ERROR_PRIVILEGE_NOT_HELD to ExitWindowsEx, logged); then C: is written
+  back (`persist::flush`), a `shutdown` or `restart` event emitted, and
+  the platform restarts or turns off. On success it does not return;
+  gala-um and the browser answer STATUS_NOT_SUPPORTED. No program is
+  asked whether it may end (WM_QUERYENDSESSION) and none is ended first:
+  what is not written to C: by then is lost, as at a power cut.
 - **Limits**: one interpreter, loaded once (no Load/LoadTable, no
   tables added later); devices behind PCI-to-PCI bridges are not routed
   (only the root bridges' `_PRT`; neither a bridge's own `_PRT` nor the
@@ -16890,10 +16923,12 @@ as `\\.\PhysicalDrive<n>` needs.
   (`nt::action`), for an elevated caller only (an administrator's full
   token, SYSTEM; else STATUS_PRIVILEGE_NOT_HELD), writes C: back
   (`persist::flush`), logs `power: pid P restarts the machine`, emits
-  a `restart` event and calls the platform's `Firmware::restart`: on
-  x86-64 the Reset Control Register (port 0xCF9, a hard reset), then
-  the keyboard controller's reset pulse (`arch::power`); on aarch64
-  PSCI's SYSTEM_RESET. gala-um and the browser offer none
+  a `restart` event and calls the platform's `Firmware::restart`: the
+  FADT's reset register when RESET_REG_SUP says it works
+  (`acpi::reset`, "ACPI in the kernel"), then on x86-64 the Reset
+  Control Register (port 0xCF9, a hard reset) and the keyboard
+  controller's reset pulse (`arch::power`); on aarch64 PSCI's
+  SYSTEM_RESET. gala-um and the browser offer none
   (STATUS_NOT_SUPPORTED, the install's `reboot failed` says to restart
   by hand). Under xtask's QEMU (`-no-reboot`) the reset ends the run
   with status 0 (`EARLIER_RESTART`).

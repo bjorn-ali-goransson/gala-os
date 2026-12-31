@@ -14,6 +14,7 @@
 //! the error count and the last errors, the accesses refused.
 
 mod platform;
+mod power;
 
 use crate::boot::acpi::Fadt;
 use crate::mm::heap::TryVec;
@@ -113,12 +114,18 @@ static STATS: IrqMutex<Option<Stats>> = IrqMutex::named("acpi.stats", None);
 pub enum Request {
     /// Load the tables (`BOOT`'s), initialize, read the routing.
     Boot,
+    /// Enter S5 (soft off): `\_TTS`, `\_PTS`, `\_S5`'s sleep types.
+    PowerOff,
 }
+
+/// What a request came to: Err(why) for one that failed.
+pub type Answer = Result<(), &'static str>;
 
 struct Slot {
     request: Request,
     waiter: ThreadId,
     done: bool,
+    answer: Answer,
 }
 
 const SLOTS: usize = 8;
@@ -134,25 +141,24 @@ static QUEUE: IrqMutex<Queue> =
 /// The definition blocks copied at boot, for the thread to load.
 static BOOT: IrqMutex<Option<Vec<Vec<u8>>>> = IrqMutex::named("acpi.boot", None);
 
-/// Hands `request` to the acpi thread and waits until it is done; false
-/// when there is no thread or no room.
-pub fn call(request: Request) -> bool {
+/// Hands `request` to the acpi thread and waits until it is done: its
+/// answer; None when there is no thread or no room.
+pub fn call(request: Request) -> Option<Answer> {
     let me = sched::current();
     let slot = {
         let mut q = QUEUE.lock();
-        let Some(thread) = q.thread else { return false };
-        let Some(i) = q.slots.iter().position(Option::is_none) else { return false };
-        q.slots[i] = Some(Slot { request, waiter: me, done: false });
+        let thread = q.thread?;
+        let i = q.slots.iter().position(Option::is_none)?;
+        q.slots[i] = Some(Slot { request, waiter: me, done: false, answer: Ok(()) });
         drop(q);
         sched::wake(thread);
         i
     };
     loop {
-        let q = QUEUE.lock();
+        let mut q = QUEUE.lock();
         if q.slots[slot].as_ref().is_none_or(|s| s.done) {
-            drop(q);
-            QUEUE.lock().slots[slot] = None;
-            return true;
+            let answer = q.slots[slot].take().map_or(Err("the acpi thread ended"), |s| s.answer);
+            return Some(answer);
         }
         sched::prepare_wait(None);
         drop(q);
@@ -178,6 +184,11 @@ pub fn init(info: &crate::boot::BootInfo, off: bool) {
     *FADT.lock() = fadt;
     if !crate::arch::firmware_io::init(&info.memory_map, hhdm) {
         warn!("acpi: no memory for the memory map's ranges: AML's SystemMemory accesses refused");
+    }
+    // An ACPI OS takes the machine into ACPI mode before it runs the
+    // firmware's AML (the SCI and the sleep registers are then its).
+    if let Some(f) = &fadt {
+        power::enable_acpi_mode(f);
     }
     if off {
         info!("acpi: acpi=off: the DSDT and SSDTs are not loaded");
@@ -223,7 +234,7 @@ pub fn init(info: &crate::boot::BootInfo, off: bool) {
             return;
         }
     }
-    call(Request::Boot);
+    let _ = call(Request::Boot);
 }
 
 fn thread_main(_: usize) {
@@ -250,11 +261,12 @@ fn thread_main(_: usize) {
                 sched::wait();
             }
             Some((i, Some(request))) => {
-                serve(&mut it, request);
+                let answer = serve(&mut it, request);
                 note_stats(&mut it);
                 let mut q = QUEUE.lock();
                 if let Some(s) = q.slots[i].as_mut() {
                     s.done = true;
+                    s.answer = answer;
                     let w = s.waiter;
                     drop(q);
                     sched::wake(w);
@@ -272,6 +284,7 @@ fn finish_all() {
     for (w, s) in waiters.iter_mut().zip(q.slots.iter_mut()) {
         if let Some(s) = s.as_mut() {
             s.done = true;
+            s.answer = Err("the interpreter cannot start");
             *w = Some(s.waiter);
         }
     }
@@ -281,10 +294,31 @@ fn finish_all() {
     }
 }
 
-fn serve(it: &mut Aml, request: Request) {
+fn serve(it: &mut Aml, request: Request) -> Answer {
     match request {
-        Request::Boot => boot(it),
+        Request::Boot => {
+            boot(it);
+            Ok(())
+        }
+        Request::PowerOff => Err(power::enter_s5(it, fadt())),
     }
+}
+
+/// Turns the machine off by ACPI (S5, on the acpi thread: `\_TTS`,
+/// `\_PTS`, the sleep registers); returns only when it did not, with
+/// why (no AML, no `\_S5`, the registers did not do it).
+pub fn power_off() -> &'static str {
+    match call(Request::PowerOff) {
+        Some(Err(why)) => why,
+        Some(Ok(())) => "the machine is still on",
+        None => "no AML interpreter running",
+    }
+}
+
+/// The FADT's reset register, written (logged); returns when there is
+/// none or it did not restart the machine.
+pub fn reset() {
+    power::reset(fadt());
 }
 
 /// Loads, initializes, routes.
@@ -313,7 +347,7 @@ fn boot(it: &mut Aml) {
         log_errors(it, before);
     }
     // The interrupt model before anything reads _PRT (ACPI 6.5, 5.8.1
-    // _PIC): 1, the APIC (x86-64's I/O APIC); 2 the GIC (aarch64).
+    // _PIC): 1, the APIC (x86-64's I/O APIC); 3, the GIC (aarch64).
     let model = if cfg!(target_arch = "x86_64") { 1 } else { 3 };
     let before = it.error_count;
     match it.evaluate("\\_PIC", &mut [Value::Integer(model)]) {

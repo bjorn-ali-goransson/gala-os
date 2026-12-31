@@ -10558,8 +10558,9 @@ volume instead).
    found by the kernel among the image's boot modules, which runs it as
    SYSTEM; a rule matching no disk or more than one, or a disk holding
    gala's C: or data, is refused with the reason and nothing written;
-   `reboot = yes` restarts the machine (ACTION_RESTART: 0xCF9 and the
-   keyboard controller on x86-64, PSCI on aarch64).
+   `reboot = yes` restarts the machine (ACTION_RESTART: the FADT's
+   reset register, then 0xCF9 and the keyboard controller on x86-64,
+   PSCI on aarch64).
    `install_unattended`: the first boot finds the answer file, installs
    onto the empty disk with no input and restarts, the second boots from
    the disk; `install_unattended_refused`. Installing into free space
@@ -10829,8 +10830,12 @@ owner's laptop):
    (ARCHITECTURE "ACPI in the kernel"; `acpi_q35`, `acpi_pc`,
    `arm_acpi`, each with no AML error on QEMU's tables); (b) done: PCI
    INTx through the I/O APIC from the `_PRT` (step 1's AHCI without
-   MSI; `disk_stress_ahci_intx`, `disk_test_ahci_intx_pc`). Next, in
-   this order: (c) `_S5` power-off and the FADT's reset register; (d)
+   MSI; `disk_stress_ahci_intx`, `disk_test_ahci_intx_pc`); (c) done:
+   ACPI mode taken at boot, `\_TTS`/`\_PTS`/`\_S5` power-off and the
+   FADT's reset register, under user32's ExitWindowsEx and
+   NtShutdownSystem (SeShutdownPrivilege; `shutdown_test`,
+   `shutdown_poweroff`, `shutdown_reboot` and their aarch64 twins, PSCI
+   after `\_PTS`). Next, in this order: (d)
    the power button (SCI, PM1 fixed events), the lid and the battery
    into GetSystemPowerStatus; (e) the backlight (`_BCL`/`_BCM`/`_BQC`)
    and S3.

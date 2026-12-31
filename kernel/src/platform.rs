@@ -317,7 +317,26 @@ impl Firmware for Kernel {
         true
     }
     fn restart() {
+        // The FADT's reset register first (ACPI's way), then the
+        // architecture's own.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        crate::acpi::reset();
         crate::arch::power::restart()
+    }
+    fn power_off_offered() -> bool {
+        true
+    }
+    fn power_off() -> &'static str {
+        // ACPI's S5 first (`\_PTS`, the sleep registers), then the
+        // architecture's own way (aarch64: PSCI SYSTEM_OFF).
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let why = crate::acpi::power_off();
+            crate::info!(
+                "power: ACPI did not turn the machine off ({why}): the architecture's way"
+            );
+        }
+        crate::arch::power::power_off()
     }
     fn firmware_variables() -> bool {
         crate::arch::efi::available()

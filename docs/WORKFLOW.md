@@ -4215,6 +4215,17 @@ runs `the_limits_fit_a_kernel_stack` on another stack size, to measure
 what the deepest evaluation takes after a change to the interpreter's
 recursion.
 
+A scenario that ends with the machine turned off or restarted
+(`shutdown_poweroff`, `shutdown_reboot`) has no `qemu_exit` and expects
+`QEMU_POWERED_OFF` (status 0: QEMU's own end at ACPI S5, PSCI
+SYSTEM_OFF, or a reset under `-no-reboot`), and its last expected line
+is the last one the kernel writes before the register (`acpi: S5:
+PM1a_CNT ...`): a line expected after it is never there. Status 0 also
+ends a run whose guest triple-faulted, so the expected lines are what
+tells the two apart. Its aarch64 twin's machine facts (the PC's PM1
+register and reset register against PSCI) are TWIN_MACHINE_FACTS
+entries.
+
 ### Reproducible user binaries
 
 `cargo xtask export-tests` output must be the same on every machine (CI
