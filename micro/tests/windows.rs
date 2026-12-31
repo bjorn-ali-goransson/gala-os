@@ -276,9 +276,12 @@ fn the_demonstrations_game() {
         let n = of.filter(|&&c| c == colour).count();
         assert!(n > 20, "{what}: {n} pixels of {colour:03x}");
     }
-    // The icon: red, green and blue on the bar.
+    // The icon: red, green and blue in the bar's first 16 columns, and
+    // nothing of the bar on its left, above or below.
+    let bar = last[640 * 8 + 18];
+    assert!((0..16).all(|n| last[640 * n] != bar && last[n] != bar && last[640 * 15 + n] != bar));
     for colour in [0xf00, 0x0f0, 0x00f] {
-        assert!((0..16).any(|y| last[640 * y..][..24].contains(&colour)), "{colour:03x}");
+        assert!((0..16).any(|y| last[640 * y..][..16].contains(&colour)), "{colour:03x}");
     }
 }
 
