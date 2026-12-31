@@ -12,15 +12,25 @@
 //! - apply (an administrator only): check, then the newer release's
 //!   manifest and kernel given to the kernel (UPDATE_STAGE: it checks the
 //!   manifest with the release key built into it, the rollback floor, and
-//!   the kernel against the manifest), then the handover asked for
-//!   (UPDATE_APPLY). This process is carried across it: it waits for the
-//!   kernel generation to change, then checks the release that runs (the
-//!   kernel's word that it is the staged release, come by the update, and
-//!   the feed checked again from the new kernel) and commits it
-//!   (UPDATE_COMMIT: the disk's rollback floor). Run again after a
-//!   handover whose commit did not happen, it commits.
-//! - status: what runs, what is staged, the disk's floor, the store's
-//!   release.
+//!   the kernel against the manifest). On an installed disk whose boot
+//!   files are in release directories, every file of the release then
+//!   goes to the kernel (UPDATE_INSTALL, the list of other files first),
+//!   which checks each against the release's lists and writes it beside
+//!   the release that runs; a file refused drops the release. Then the
+//!   handover is asked for (UPDATE_APPLY); a boot that cannot take a live
+//!   handover (no `handover=`, or a desktop runs, which a handover cannot
+//!   carry yet: R9 "Next" 2) leaves the release waiting, staged, nothing
+//!   switched: a cold boot runs the installed release. This process is
+//!   carried across the handover: it waits for the kernel generation to
+//!   change, then checks the release that runs (the kernel's word that it
+//!   is the staged release, come by the update, and the feed checked
+//!   again from the new kernel) and commits it (UPDATE_COMMIT: the new
+//!   kernel switches the loader to the release's files and raises the
+//!   disk's rollback floor). Run again after a handover whose commit did
+//!   not happen, it commits.
+//! - status: what runs, what is installed (a cold boot runs it), what is
+//!   staged (in memory and on the disk) and what waits for, the disk's
+//!   floor, the store's release.
 //!
 //! Every step is printed and said to the kernel (UPDATE_REPORT: an
 //! `update:` line and an `update` event); a refusal is printed with its
@@ -55,6 +65,7 @@ const UPDATE_STAGE: u64 = 1;
 const UPDATE_APPLY: u64 = 2;
 const UPDATE_COMMIT: u64 = 3;
 const UPDATE_REPORT: u64 = 4;
+const UPDATE_INSTALL: u64 = 5;
 const REPORT_STEP: u64 = 0;
 const REPORT_REFUSED: u64 = 1;
 const BY_UPDATE: u64 = 2;
@@ -67,6 +78,13 @@ const STATUS_INVALID_SIGNATURE: u32 = 0xc000_a000;
 const STATUS_REVISION_MISMATCH: u32 = 0xc000_0059;
 const STATUS_INVALID_IMAGE_HASH: u32 = 0xc000_0428;
 const STATUS_INVALID_DEVICE_STATE: u32 = 0xc000_0184;
+const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+/// Where a release's list of its other files is in its tree (the kernel's
+/// `manifest::OTHERS_PATH`): given first.
+const OTHERS: &str = "boot/limine/disk/gala.others";
+/// Why this boot cannot take a live handover (the kernel's WAIT_*).
+const WAIT_NO_HANDOVER: u64 = 1;
+const WAIT_DESKTOP: u64 = 2;
 
 /// How long the handover may take to come, from the request (every
 /// thread at a safe point, the next kernel loaded and started): a
@@ -88,12 +106,24 @@ struct Status {
     generation: u64,
     flags: u64,
     staged_kernel: u64,
+    /// The release the boot volume's loader boots (0: not known, or the
+    /// boot files are not in release directories).
+    installed: u64,
+    /// The newest release directory beyond it (0: none).
+    on_disk: u64,
+    /// The release a cold boot runs.
+    boots_next: u64,
+    /// Why this boot cannot take a live handover (0: it can).
+    wait: u64,
+    /// The staged release's files written and to be written.
+    written: u64,
+    total: u64,
 }
 
 fn status() -> Option<Status> {
-    let mut b = [0u8; 88];
+    let mut b = [0u8; 128];
     // SAFETY: our buffer with its length.
-    let s = unsafe { GalaUpdate(UPDATE_STATUS, b.as_mut_ptr() as u64, 88, 0, 0) };
+    let s = unsafe { GalaUpdate(UPDATE_STATUS, b.as_mut_ptr() as u64, 128, 0, 0) };
     if s != STATUS_SUCCESS {
         return None;
     }
@@ -114,7 +144,24 @@ fn status() -> Option<Status> {
         generation: w(8),
         flags: w(9),
         staged_kernel: w(10),
+        installed: w(11),
+        on_disk: w(12),
+        boots_next: w(13),
+        wait: w(14),
+        written: w(15) >> 32,
+        total: w(15) & 0xffff_ffff,
     })
+}
+
+/// Why this boot cannot take a live handover, in words.
+fn wait_text(why: u64) -> &'static str {
+    match why {
+        WAIT_NO_HANDOVER => "this boot takes no handover requests (ROADMAP R9: `handover=`)",
+        WAIT_DESKTOP => {
+            "the desktop cannot be carried across a handover yet (ROADMAP R9 \"Next\" 2)"
+        }
+        _ => "none",
+    }
 }
 
 /// A step: printed, and said to the kernel.
@@ -392,20 +439,42 @@ fn apply(run: &mut Run, outcome: &up::tuf::update::Outcome, before: &Status) -> 
             kernel.len()
         ));
     }
+    // An installed disk whose boot files are in release directories: the
+    // whole release goes beside the one that runs.
+    if before.installed != 0
+        && let Err(code) = install(&store, outcome, n)
+    {
+        return code;
+    }
+    let staged = status().unwrap_or(*before);
     // The kernel decides whether this boot hands over (and logs why not).
     // SAFETY: a plain call.
     let s = unsafe { GalaUpdate(UPDATE_APPLY, 0, 0, 0, 0) };
     if s == STATUS_NOT_SUPPORTED {
-        let handover = if before.flags & HANDOVER_OFFERED == 0 { "no" } else { "this" };
-        write_to(
-            -12i32 as u32,
+        let why = wait_text(staged.wait);
+        let text = if staged.installed != 0 {
             format!(
-                "gala: update: release {n} stays staged: this boot takes {handover} handover \
-                 (ROADMAP R9); a later boot runs the release that is installed\r\n"
+                "release {n} is staged on the disk ({} files written and checked) and waits for \
+                 a live handover: {why}; nothing is switched: a cold boot runs release {}, the \
+                 installed one",
+                staged.total, staged.boots_next
             )
-            .as_bytes(),
-        );
+        } else {
+            let handover = if before.flags & HANDOVER_OFFERED == 0 { "no" } else { "this" };
+            format!(
+                "release {n} stays staged and waits for a live handover: {why} (this boot takes \
+                 {handover} handover); a later boot runs the release that is installed"
+            )
+        };
+        write_to(-12i32 as u32, format!("gala: update: {text}\r\n").as_bytes());
+        step(&text);
         return EXIT_NOT_SUPPORTED;
+    }
+    if s == STATUS_INVALID_DEVICE_STATE {
+        return failed(&format!(
+            "release {n}: {} of its {} files are on the disk: not applied (run apply again)",
+            staged.written, staged.total
+        ));
     }
     if s != STATUS_SUCCESS {
         return failed(&format!("the handover to release {n} was not started (status {s:#010x})"));
@@ -451,6 +520,63 @@ fn apply(run: &mut Run, outcome: &up::tuf::update::Outcome, before: &Status) -> 
     commit(&after, n)
 }
 
+/// Gives every file of release `n` to the kernel to write beside the
+/// release that runs (its list of other files first); those the kernel
+/// keeps in no list are not an installed disk's.
+fn install(
+    store: &up::DiskStore<'_>,
+    outcome: &up::tuf::update::Outcome,
+    n: u64,
+) -> Result<(), u32> {
+    let mut paths: Vec<&str> = outcome.targets.keys().map(String::as_str).collect();
+    paths.sort_by_key(|p| *p != OTHERS);
+    if !paths.contains(&OTHERS) {
+        return Err(refused(&format!(
+            "release {n} has no {OTHERS} (the list of its files beyond the manifest): it cannot be \
+             installed on this disk; nothing is staged"
+        )));
+    }
+    let (mut written, mut skipped, mut bytes) = (0usize, 0usize, 0u64);
+    for path in paths {
+        let data = store.release_file(outcome, path).map_err(|e| refused(&e))?;
+        // SAFETY: our buffers with their lengths.
+        let s = unsafe {
+            GalaUpdate(
+                UPDATE_INSTALL,
+                path.as_ptr() as u64,
+                path.len() as u64,
+                data.as_ptr() as u64,
+                data.len() as u64,
+            )
+        };
+        match s {
+            STATUS_SUCCESS => {
+                written += 1;
+                bytes += data.len() as u64;
+            }
+            STATUS_OBJECT_NAME_NOT_FOUND => skipped += 1,
+            STATUS_INVALID_IMAGE_HASH | STATUS_INVALID_SIGNATURE => {
+                return Err(refused(&format!(
+                    "release {n}: the kernel refused {path}: not the file the release's signed \
+                     lists give (status {s:#010x}); the release is dropped, nothing is switched"
+                )));
+            }
+            _ => {
+                return Err(failed(&format!(
+                    "release {n}: {path} was not written to the disk (status {s:#010x}); nothing \
+                     is switched"
+                )));
+            }
+        }
+    }
+    step(&format!(
+        "release {n}: {written} files ({} KiB) written beside the release that runs and checked by \
+         the kernel; {skipped} of the release's files are not an installed disk's",
+        bytes / 1024
+    ));
+    Ok(())
+}
+
 fn commit(s: &Status, feed: u64) -> u32 {
     // SAFETY: a plain call.
     let st = unsafe { GalaUpdate(UPDATE_COMMIT, 0, 0, 0, 0) };
@@ -462,8 +588,15 @@ fn commit(s: &Status, feed: u64) -> u32 {
     }
     let after = status().unwrap_or(*s);
     step(&format!(
-        "release {} checked and committed (the feed's is {feed}): the disk's rollback floor is {}, highest release {}",
-        after.running, after.disk_floor, after.disk_highest
+        "release {} checked and committed (the feed's is {feed}): the disk's rollback floor is {}, highest release {}{}",
+        after.running,
+        after.disk_floor,
+        after.disk_highest,
+        if after.installed == after.running {
+            format!("; the loader is switched to it: a cold boot runs release {}", after.boots_next)
+        } else {
+            format!("; a cold boot runs release {}", after.boots_next)
+        }
     ));
     0
 }
@@ -494,6 +627,30 @@ fn show(k: &Status, disk: &mut Disk, store: &str) -> u32 {
         Ok(a) => out(&format!("machine: {a} (its files of a release are under {a}/)\r\n")),
         Err(e) => out(&format!("machine: {e}\r\n")),
     }
+    if k.installed != 0 {
+        out(&format!(
+            "installed: release {} (the loader boots it from /gala/{})\r\n",
+            k.installed, k.installed
+        ));
+    } else {
+        out(&format!(
+            "installed: release {} (the boot files; not in release directories)\r\n",
+            k.boots_next
+        ));
+    }
+    if k.on_disk != 0 {
+        let waits = if k.staged == k.on_disk && k.wait != 0 {
+            format!(", waits for a live handover: {}", wait_text(k.wait))
+        } else if k.staged == k.on_disk && k.total != 0 {
+            format!(", {} of its {} files written", k.written, k.total)
+        } else {
+            String::new()
+        };
+        out(&format!("staged on the disk: release {} (/gala/{}){waits}\r\n", k.on_disk, k.on_disk));
+    } else {
+        out("staged on the disk: nothing\r\n");
+    }
+    out(&format!("boots next: release {}\r\n", k.boots_next));
     let handover = if k.flags & HANDOVER_OFFERED != 0 { "taken" } else { "not taken (R9)" };
     out(&format!("kernel generation {}; handover requests {handover}\r\n", k.generation));
     let t = disk.read(&format!("{}\\targets.json", store.trim_end_matches('\\')));

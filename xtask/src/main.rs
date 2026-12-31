@@ -2148,6 +2148,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("update", "bcrypt.dll", "Windows/System32"),
     ("update", "ncrypt.dll", "Windows/System32"),
     ("update", UPDATE_ROOT, "Windows/System32/gala"),
+    // update_waits_desktop's windc_test, whose windows make a desktop live.
+    ("update", "user32.dll", "Windows/System32"),
+    ("update", "gdi32.dll", "Windows/System32"),
     // The image as a feed's release (update_release_image): the release
     // of the scenario's own local feed, which brings the whole system,
     // the updater's root and the feed's URL (ReleaseImage).
@@ -8050,6 +8053,19 @@ const UEFI_SCENARIOS: &[&str] = &[
     "install_unattended",
     "install_free_space",
     "install_free_space_esp",
+    // Updates on an installed disk (INSTALLED_UPDATE_SCENARIOS).
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
     // A framebuffer to show the installer's windows (XTASK_SHOTS).
     "office_install_gui",
     // A framebuffer for Word's and Excel's windows (XTASK_SHOTS).
@@ -16596,7 +16612,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "manifest: release 3 verified",
             "boot/kernel: ",
             "update: release 4 staged by pid ",
-            "update: release 4 stays staged: this boot takes no handover requests",
+            "update: release 4 stays staged (its kernel): it waits for a live handover: this boot \
+             takes no handover requests",
             "update_test: staged: release 4 is staged and waits for a handover",
             "update_test: ok",
         ],
@@ -16624,7 +16641,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "has no files for ",
             "update_test: image: a release lacking this machine is refused, nothing staged",
             "update: release 3 staged by pid ",
-            "update: release 3 stays staged: this boot takes no handover requests",
+            "update: release 3 stays staged (its kernel): it waits for a live handover: this boot \
+             takes no handover requests",
             "update_test: image: the next release, 3, is found and staged",
             "update_test: ok",
         ],
@@ -16651,6 +16669,206 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "update: release 3 checked by pid ",
             "highest release seen 3 (was ",
             "update_test: image_after: release 3 runs and is committed over the image's release 2",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: an update on an installed disk (DiskScenario
+        // update_installed: its first boot applies release 4 and commits
+        // it). This boot is cold: the loader boots release 4, whose own
+        // command line runs update_test's `release4`; release 3's
+        // directory goes now that no boot reads it.
+        name: "update_installed",
+        cmdline: "qemu_exit persist handover=1 as=admin run=gala.exe,update_test.exe \
+                  args=system%20update%20apply%20--feed%20http://10.0.2.100/full/,installed",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "releases: removed 1 older release directories and 0 old loader directories; \
+             release 4 is installed",
+            "boot table: ",
+            " KiB) on C: read from the boot volume when used, every page checked against its \
+             list when read",
+            "update_test: release4: release 4 runs whole from /gala/4",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8 and R9: on an installed disk a boot that cannot take
+        // a live handover (here no `handover=`) stages the whole release
+        // on the disk and leaves it waiting; nothing is switched.
+        name: "update_waits",
+        cmdline: "qemu_exit persist as=admin run=update_test.exe args=waits",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "update: release 4 is staged on the boot volume (/gala/4, its ",
+            "files written and checked) and waits for a live handover: this boot takes no \
+             handover requests (ROADMAP R9: `handover=`); nothing is switched: a cold boot runs \
+             release 3, the installed one",
+            "update_test: waits: release 4 is on the disk and waits for a live handover",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8 and R9 "Next" 2: on an installed disk whose boot takes
+        // handover requests, a desktop made live (windc_test's windows)
+        // keeps the release waiting: a handover cannot carry a desktop
+        // yet. The whole release is staged on the disk; nothing switched.
+        name: "update_waits_desktop",
+        cmdline: "qemu_exit persist handover=1 as=admin run=windc_test.exe,update_test.exe \
+                  args=,waits_desktop",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "windc_test: ok",
+            "update: release 4 staged by pid ",
+            "update: release 4 is staged on the boot volume (/gala/4, its ",
+            "files written and checked) and waits for a live handover: a desktop runs, and a \
+             handover cannot carry the desktop across yet (ROADMAP R9 \"Next\" 2); nothing is \
+             switched: a cold boot runs release 3, the installed one",
+            "update_test: waits_desktop: release 4 is on the disk and waits for a live handover",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: a release one of whose DLLs is not its manifest's
+        // (changed after signing; the feed signed the changed file): the
+        // kernel refuses it as it is written, drops the release and
+        // removes its directory; nothing is switched.
+        name: "update_badfile",
+        cmdline: "qemu_exit persist as=admin run=update_test.exe args=badfile",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "update: release 4's /boot/kernel32.dll is refused: not the size and SHA-256 its \
+             list gives; the release is dropped (no longer staged), its directory on the boot \
+             volume removed; nothing is switched: the loader boots release 3",
+            "update_test: badfile: refused, nothing switched",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 1 (DiskScenario update_cut_1); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_1",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:1 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 2 (DiskScenario update_cut_2); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_2",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:2 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 3 (DiskScenario update_cut_3); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_3",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:3 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 4 (DiskScenario update_cut_4); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_4",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:4 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 5 (DiskScenario update_cut_5); this boot, cold, boots
+        // release 3 whole.
+        name: "update_cut_5",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:5 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 3 verified",
+            "its boot files in /gala/3:",
+            "update_test: cut: after the power cut release 3 runs whole",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 6 (DiskScenario update_cut_6); this boot, cold, boots
+        // release 4 whole.
+        name: "update_cut_6",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:6 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "/boot/limine switched to release 4 (a switch a power cut left half done)",
+            "update_test: release4: release 4 runs whole from /gala/4",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 7 (DiskScenario update_cut_7); this boot, cold, boots
+        // release 4 whole.
+        name: "update_cut_7",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:7 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "update_test: release4: release 4 runs whole from /gala/4",
+            "update_test: ok",
+        ],
+    },
+    Scenario {
+        // ROADMAP R8: update_installed's update cut short by a power cut
+        // at step 8 (DiskScenario update_cut_8); this boot, cold, boots
+        // release 4 whole.
+        name: "update_cut_8",
+        cmdline: "qemu_exit persist handover=1 as=admin failpoint=power_cut:nth:8 \
+                  run=update_test.exe args=cut",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "manifest: release 4 verified",
+            "its boot files in /gala/4:",
+            "update_test: release4: release 4 runs whole from /gala/4",
             "update_test: ok",
         ],
     },
@@ -22165,6 +22383,18 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("update_handover", "update"),
     ("update_release_image", "update_release_image"),
     ("update_release_image_handover", "update_release_image"),
+    ("update_installed", "update"),
+    ("update_waits", "update"),
+    ("update_waits_desktop", "update"),
+    ("update_badfile", "update"),
+    ("update_cut_1", "update"),
+    ("update_cut_2", "update"),
+    ("update_cut_3", "update"),
+    ("update_cut_4", "update"),
+    ("update_cut_5", "update"),
+    ("update_cut_6", "update"),
+    ("update_cut_7", "update"),
+    ("update_cut_8", "update"),
     ("procsec_lx", "procsec_test"),
     ("procsec_lx", "procsec_lx"),
     ("imagetrim_always", "imagetrim_test"),
@@ -31879,6 +32109,18 @@ const HOST_PAGE_SCENARIOS: &[&str] = &[
     "update_handover",
     "update_release_image",
     "update_release_image_handover",
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
 ];
 
 /// The scenarios of gala's updater (user/update_test, ROADMAP R8):
@@ -31898,15 +32140,80 @@ const UPDATE_SCENARIOS: &[&str] = &[
     "update_handover",
     "update_release_image",
     "update_release_image_handover",
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
 ];
 
 /// The root the update scenarios' images ship (their feeds' first root;
 /// every scenario's feeds have the same keys).
 const UPDATE_ROOT: &str = "target/update/update-root.json";
 
-/// Where scenario `name`'s update feeds are.
+/// Where scenario `name`'s update feeds are (those on an installed disk
+/// share theirs: a whole release is large).
 fn update_feed_dir(name: &str) -> PathBuf {
+    if INSTALLED_UPDATE_SCENARIOS.contains(&name) {
+        return root().join("target/update/installed");
+    }
     root().join("target/update").join(name)
+}
+
+/// Release 4's own file on C: (`C:\gala\release4.txt`), which release 3's
+/// image has not: update_test tells the releases' files apart by it.
+const RELEASE4_FILE: &str = "target/update/release4.txt";
+
+/// The whole release 4 the installed-disk feeds offer, made once a run:
+/// a release's tree (no test programs: a release's size, not an image's)
+/// with the update scenarios' DLLs and programs, signed release 4 (floor 4), its
+/// own command line (`run=update_test.exe args=release4`, what its cold
+/// boot runs) and file (RELEASE4_FILE).
+fn make_installed_feeds() -> Result {
+    static MADE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut made = MADE.lock().map_err(|_| "the installed feeds' lock")?;
+    if *made {
+        return Ok(());
+    }
+    let out = update_feed_dir("update_installed");
+    // A release directory of x86_64's tree alone (the scenarios are
+    // x86_64's): the feed lists its files under `x86_64/` (tuf::arch).
+    let release_dir = root().join("target/update/release4");
+    remove_extracted(&release_dir)?;
+    let tree = release_dir.join("x86_64");
+    fs::create_dir_all(&tree).map_err(|e| format!("creating {tree:?}: {e}"))?;
+    let marker = root().join(RELEASE4_FILE);
+    fs::write(&marker, "release 4\n").map_err(|e| format!("{marker:?}: {e}"))?;
+    let mut extra: Vec<(&str, &str)> =
+        extra_modules("update_installed").into_iter().filter(|(f, _)| *f != UPDATE_ROOT).collect();
+    extra.push((RELEASE4_FILE, "gala"));
+    // A release's tree carries no test programs: those the scenarios run.
+    extra.push(("user/bin/gala.exe", "gala"));
+    extra.push(("user/bin/update_test.exe", "gala"));
+    let signing = trust::Signing { release: 4, floor: 4, ..trust::DEFAULT };
+    let release = RELEASE.load(std::sync::atomic::Ordering::Relaxed);
+    make_iso_unchecked(
+        release,
+        "test-update_release4",
+        "qemu_exit persist as=admin run=update_test.exe args=release4",
+        &extra,
+        &signing,
+        Output::ReleaseTree(&tree),
+    )?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    feed::installed_feeds(&out, &release_dir, now)?;
+    *made = true;
+    Ok(())
 }
 
 /// Makes scenario `name`'s update feeds (`feed::update_feeds`) around
@@ -31919,26 +32226,28 @@ fn update_feed_dir(name: &str) -> PathBuf {
 fn make_update_feeds(name: &str, kernel: &Path, aarch64: bool, release: bool) -> Result {
     let scenario = name.strip_prefix("test-").unwrap_or(name);
     let out = update_feed_dir(scenario);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs() as i64;
-    let profile = if release { "release" } else { "debug" };
-    let (own, other, other_target) = if aarch64 {
-        ("aarch64", "x86_64", KERNEL_TARGET)
+    if INSTALLED_UPDATE_SCENARIOS.contains(&scenario) {
+        make_installed_feeds()?;
     } else {
-        ("x86_64", "aarch64", KERNEL_TARGET_AARCH64)
-    };
-    // Beside the feeds (`update_feeds` starts by clearing `out`).
-    // `target/update` may not exist yet: on a fresh checkout this is the
-    // first file written there.
-    let other_kernel = out.with_file_name(format!("{scenario}.kernel-{other}"));
-    if let Some(dir) = other_kernel.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("{dir:?}: {e}"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs() as i64;
+        let profile = if release { "release" } else { "debug" };
+        let (own, other, other_target) = if aarch64 {
+            ("aarch64", "x86_64", KERNEL_TARGET)
+        } else {
+            ("x86_64", "aarch64", KERNEL_TARGET_AARCH64)
+        };
+        // Beside the feeds (`update_feeds` starts by clearing `out`).
+        let other_kernel = out.with_file_name(format!("{scenario}.kernel-{other}"));
+        if let Some(dir) = other_kernel.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        }
+        copy_kernel(&target_dir().join(other_target).join(profile).join("kernel"), &other_kernel)
+            .map_err(|e| format!("{scenario}: {other}'s kernel for its feeds' releases: {e}"))?;
+        feed::update_feeds(&out, &[(own, kernel), (other, &other_kernel)], now)?;
     }
-    copy_kernel(&target_dir().join(other_target).join(profile).join("kernel"), &other_kernel)
-        .map_err(|e| format!("{scenario}: {other}'s kernel for its feeds' releases: {e}"))?;
-    feed::update_feeds(&out, &[(own, kernel), (other, &other_kernel)], now)?;
     let shipped = root().join(UPDATE_ROOT);
     let tmp = shipped.with_extension(format!("{}.{scenario}.tmp", std::process::id()));
     fs::copy(out.join("update-root.json"), &tmp).map_err(|e| format!("{tmp:?}: {e}"))?;
@@ -32635,6 +32944,193 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         check: |_| Ok(()),
         earlier_boots: &[],
         earlier_fail: false,
+    },
+    DiskScenario {
+        // An update on an installed disk (`boot_disk`, release 3): the first
+        // boot, from the disk, takes the whole release 4 beside release 3,
+        // hands over to its kernel, which checks its files, switches the
+        // loader to them and raises the floor; the last boot, cold, boots
+        // release 4 whole.
+        name: "update_installed",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "releases: at boot: the loader boots release 3 from /EFI/BOOT, release 3 from \
+             /boot/limine; release directories: /gala/3; release 3 booted",
+            "update: release 4 staged by pid ",
+            "update: release 4: /boot/limine/disk/gala.others written in /gala/4 (1 of ",
+            "asked for the handover to release 4",
+            "manifest: release 4 verified (handed over to by an update",
+            "update: release 4's directory /gala/4 read back: its ",
+            "update: the loader is switched to release 4 (2 loader directories, one write \
+             each): a cold boot runs release 4 whole (was 3)",
+            "the disk's floor is release 4 (was ",
+            "a cold boot runs release 4, the installed one",
+            "old loader directories; release 4 is installed (release 3's directory is kept \
+             while this boot reads its files: the next cold boot removes it)",
+            "update_test: installed: release 4 runs and the loader boots it",
+            "update_test: ok",
+        ]],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk without `handover=`: the release waits.
+        name: "update_waits",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk whose boot takes handovers, with a desktop
+        // live: the release waits.
+        name: "update_waits_desktop",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // An installed disk offered a release with a file not its own.
+        name: "update_badfile",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 1
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_1",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "power cut: step 1 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 2
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_2",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "power cut: step 2 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 3
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_3",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "power cut: step 3 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 4
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_4",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 4 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 5
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_5",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 5 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 6
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_6",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 6 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 7
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_7",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 7 (",
+        ]],
+        earlier_fail: true,
+    },
+    DiskScenario {
+        // update_installed's update, the power cut at step 8
+        // (`fs::release::Step`): the first boot stops there.
+        name: "update_cut_8",
+        size: UPDATE_DISK_SIZE,
+        host_mib: None,
+        setup: |_| {},
+        check: |_| Ok(()),
+        earlier_boots: &[&[
+            "manifest: release 3 verified",
+            "update: release 4 staged by pid ",
+            "handover: generation 1 (from generation 0)",
+            "power cut: step 8 (",
+        ]],
+        earlier_fail: true,
     },
     DiskScenario {
         // R8 step 6: the earlier boot is release 2 (trust::EARLIER_SIGNING).
@@ -33608,6 +34104,18 @@ const DISK_BOOT_SCENARIOS: &[&str] = &[
     "install_unattended",
     "install_free_space",
     "install_free_space_esp",
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
 ];
 
 /// {21686148-6449-6E6F-744E-656564454649}, "Hah!IdontNeedEFI": a BIOS
@@ -34000,10 +34508,46 @@ fn copy_tree(from: &Path, to: &Path) -> Result {
 /// start from an empty disk.
 const MADE_BOOT_DISKS: &[&str] =
     &["boot_from_disk", "boot_pages_tampered", "boot_from_disk_handover", "memory_floor"];
-/// An installed disk's size in those scenarios, and its EFI system
-/// partition's (FAT32: at least 32 MiB) from 1 MiB.
+/// An installed disk's size in those scenarios; its EFI system partition
+/// (FAT32: at least 32 MiB) from 1 MiB takes half of it.
 const BOOT_DISK_SIZE: usize = 256 << 20;
-const BOOT_DISK_ESP_SECTORS: u64 = 128 << 11;
+/// The update scenarios' on an installed disk (INSTALLED_UPDATE_SCENARIOS):
+/// room for the image's tree (release 3, about 60 MiB with the test
+/// programs) and a whole release 4 side by side.
+const UPDATE_DISK_SIZE: usize = 512 << 20;
+
+/// The update scenarios on an installed disk (`boot_disk` lays it out from
+/// the image, release 3; the feeds offer a whole release 4,
+/// `feed::installed_feeds`).
+const INSTALLED_UPDATE_SCENARIOS: &[&str] = &[
+    "update_installed",
+    "update_waits",
+    "update_waits_desktop",
+    "update_badfile",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
+];
+
+/// Of INSTALLED_UPDATE_SCENARIOS, those whose earlier boots are from the
+/// scenario's own disk too (no CD): the update applied on the disk the
+/// last boot boots cold.
+const EARLIER_FROM_DISK: &[&str] = &[
+    "update_installed",
+    "update_cut_1",
+    "update_cut_2",
+    "update_cut_3",
+    "update_cut_4",
+    "update_cut_5",
+    "update_cut_6",
+    "update_cut_7",
+    "update_cut_8",
+];
 
 /// Removes `dir` and everything under it, the owner's write permission
 /// given back first on every directory in it. `xorriso -extract` restores
@@ -34051,7 +34595,7 @@ fn make_writable(path: &Path) {
 /// `mcopy`) and gala's C:
 /// partition after it, to the end. Limine's `boot():` is the partition it
 /// was loaded from, so the tree works as it is on the CD.
-fn boot_disk(iso: &Path, disk: &Path) -> Result {
+fn boot_disk(iso: &Path, disk: &Path, size: usize) -> Result {
     let work = iso.with_extension("boot-disk");
     remove_extracted(&work)?;
     let tree = work.join("tree");
@@ -34071,7 +34615,7 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
     // `gala setup` installs it.
     trust::as_installed(&tree)?;
     let esp = work.join("esp.img");
-    let esp_sectors = BOOT_DISK_ESP_SECTORS;
+    let esp_sectors = (size / 2 / 512) as u64;
     run_quiet(
         Command::new("mformat")
             .args(["-C", "-F", "-T", &esp_sectors.to_string(), "-h", "64", "-s", "32", "-i"])
@@ -34085,8 +34629,8 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
         .collect();
     run_quiet(Command::new("mcopy").args(["-s", "-i"]).arg(&esp).args(&entries).arg("::/"))
         .map_err(|e| format!("{e} (mcopy is in mtools)"))?;
-    let mut image = vec![0u8; BOOT_DISK_SIZE];
-    let sectors = (BOOT_DISK_SIZE / 512) as u64;
+    let mut image = vec![0u8; size];
+    let sectors = (size / 512) as u64;
     let (first, last) = (2048, 2048 + esp_sectors - 1);
     write_gpt(
         &mut image,
@@ -34098,7 +34642,19 @@ fn boot_disk(iso: &Path, disk: &Path) -> Result {
     );
     let fat = fs::read(&esp).map_err(|e| format!("reading {esp:?}: {e}"))?;
     image[first as usize * 512..first as usize * 512 + fat.len()].copy_from_slice(&fat);
-    fs::write(disk, &image).map_err(|e| format!("writing {disk:?}: {e}"))?;
+    // Sparse: only the sectors that hold something take room.
+    let made = fs::File::create(disk).and_then(|mut f| {
+        use std::io::{Seek, SeekFrom, Write};
+        f.set_len(size as u64)?;
+        for (n, chunk) in image.chunks(1 << 16).enumerate() {
+            if chunk.iter().any(|&b| b != 0) {
+                f.seek(SeekFrom::Start((n << 16) as u64))?;
+                f.write_all(chunk)?;
+            }
+        }
+        Ok(())
+    });
+    made.map_err(|e| format!("writing {disk:?}: {e}"))?;
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
@@ -34778,8 +35334,8 @@ fn new_disk(name: &str, iso: &Path) -> Result<Option<PathBuf>> {
         });
         made.map_err(|e| format!("cannot write {}: {e}", at.display()))?;
     }
-    if MADE_BOOT_DISKS.contains(&name) {
-        boot_disk(iso, &path)?;
+    if MADE_BOOT_DISKS.contains(&name) || INSTALLED_UPDATE_SCENARIOS.contains(&name) {
+        boot_disk(iso, &path, d.size)?;
     }
     if let Some(((_, lay_out, _), aarch64)) = file_disk(name) {
         lay_out(&path, aarch64)?;
@@ -34941,6 +35497,8 @@ fn earlier_boots(name: &str, iso: &Path, boot: Boot, timeout: Duration, disk: &P
     let Some(d) = disk_scenario(name) else { return Ok(()) };
     // R8: earlier boots of another release (its own image, signed so).
     let earlier = match trust::EARLIER_SIGNING.iter().find(|(n, _)| *n == name) {
+        // Those of an update on an installed disk run from the disk too.
+        None if EARLIER_FROM_DISK.contains(&name) => None,
         // A disk-boot scenario's earlier boots run from a CD: an image of
         // their own name (`earlier-<name>`), which gets one.
         None if boots_from_disk(name) => {

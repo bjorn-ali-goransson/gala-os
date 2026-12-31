@@ -499,6 +499,10 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn firmware(o: &mut Text) {
+    // Read before FACTS is locked (other locks).
+    let installed = crate::fs::bootvol::installed();
+    let on_disk = crate::fs::bootvol::staged_on_disk();
+    let running = crate::trust::running().map_or(0, |m| m.release);
     let f = FACTS.lock();
     let _ = writeln!(o, "[firmware]");
     let kind = match f.firmware {
@@ -521,6 +525,31 @@ fn firmware(o: &mut Text) {
         Some(BootVolume::Network) => writeln!(o, "  boot volume: network"),
         None => writeln!(o, "  boot volume: not said"),
     };
+    // gala's releases on the boot volume (fs::release): the one the
+    // loader boots, one written beside it, the one that runs.
+    if installed != 0 {
+        let _ = match on_disk {
+            0 => writeln!(
+                o,
+                "  release: {running} runs; installed {installed}, nothing staged; boots next: \
+                 {installed}"
+            ),
+            n => match crate::nt::syscalls::update_waiting() {
+                Some(why) => writeln!(
+                    o,
+                    "  release: {running} runs; installed {installed}, release {n} staged on \
+                     the boot volume, waiting for a live handover: {why}; boots next: \
+                     {installed}"
+                ),
+                None => writeln!(
+                    o,
+                    "  release: {running} runs; installed {installed}, release {n} staged on \
+                     the boot volume; boots next: {installed} until `gala system update apply` \
+                     hands over to it"
+                ),
+            },
+        };
+    }
     match f.smbios {
         Some((a, b, c)) => {
             let _ = writeln!(o, "  SMBIOS {a}.{b}.{c}");

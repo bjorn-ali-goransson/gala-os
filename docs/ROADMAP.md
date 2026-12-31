@@ -9140,25 +9140,52 @@ and an update's floor raised only after the updater's self-check
    it), `update_release_image_handover` and
    `arm_update_release_image_handover` (hands over to that whole release
    tree of its machine and commits it); the `update_*` scenarios' feeds
-   carry both machines' trees too. Next:
+   carry both machines' trees too. Done, the rest of a release on an
+   installed disk (ARCHITECTURE "The updater", "The boot volume"), the
+   same on both machines (their release trees share the layout): each
+   release's boot files in `/gala/<release>/` on the EFI system
+   partition; apply writes the new release's files there beside the old
+   ones, each checked by the kernel against the signed manifest and the
+   signed list of the other files (staging: nothing the loader reads
+   changes); the switch is made only by a live handover (the owner: a
+   machine that cannot take one waits rather than takes the release at
+   its next cold boot), at the commit after the new kernel's self-check:
+   the release's directory read back and checked, each loader directory
+   exchanged for its new copy in one sector write, the floor raised to
+   the installed release, the old loaders and releases removed (the one
+   this boot reads stays until the next cold boot). Where no handover
+   can be taken (no `handover=`, or a live desktop: R9 "Next" 2) apply
+   stages and says the release waits for a live handover, why, and that
+   nothing is switched (`gala system update status`, the hardware
+   report's `release:` line, the log). Scenarios `update_installed`
+   (applied, cold boot runs release 4 whole: kernel, DLLs, programs),
+   `update_waits` (staged, waits, cold boot runs release 3),
+   `update_waits_desktop` (a boot that takes handovers with a live
+   desktop: staged, waits), `update_badfile` (a file not the manifest's:
+   refused, nothing switched), `update_cut_1` to `_8` (a power cut at
+   each step, then a cold boot: release 3 or release 4, whole). Next:
    - Run it by itself: a service that runs `gala system update apply`
      as SYSTEM every 6 hours (and at boot), once R9 carries a running
      desktop across a handover (R9 "Next" 2) and real machines take
      handover requests (today only `handover=` boots do).
-   - The rest of a release: an update swaps the kernel alone today; the
-     system DLLs, programs and the boot files on the disk come with R9's
-     user-mode half (R9 "Next" 7), and until then a cold boot runs the
-     installed release again (which is why a commit keeps the floor at
-     or below the boot files' release).
+   - C:'s files in the running boot: after the commit, programs started
+     before the next cold boot still map the old release's DLLs (C:'s
+     boot files are the boot's); the Windows way (new processes get the
+     new files, running ones keep theirs, the old freed once unused) is
+     R9 "Next" 7, which needs the handover's image digests to follow a
+     swapped file.
+   - A disk installed before release directories (its files at the
+     volume's root) takes the kernel alone: reinstalling moves it to
+     release directories.
    - The x86_64 files listed a second time at their own paths (beside
      `x86_64/`) are for the updaters from before per-architecture
      releases, which take `boot/kernel` and fetch every file listed
      (aarch64's too: about 26 MB the first time, its changed files at
-     each release after). An update swaps the
-     kernel alone, so those machines keep that gala.exe until the
-     user-mode half (R9 "Next" 7) brings them a new one; once it has,
-     a release can stop listing them (a change of `tuf::arch::listing`
-     and `check`).
+     each release after). Those updaters take the kernel alone (they
+     came before whole-release installs, and their disks before release
+     directories), so those machines keep that gala.exe until they are
+     installed again; once none is left, a release can stop listing
+     them (a change of `tuf::arch::listing` and `check`).
    - The running release counted as held: a machine installed from
      the image downloads its own release's files (about 26 MB) into the
      store on its first `check`, because the client fetches every file
@@ -9226,11 +9253,17 @@ handover refuse cleanly with the reason.
    is offered only where the boot takes handover requests, which a
    machine with a desktop cannot until item 2 carries the desktop.
 7. The user-mode half: versioned system images behind an atomic
-   pointer, processes restarted one at a time. On an installed disk the
-   running kernel serves the boot files from the EFI system partition
-   (MEM step 2c): a new release's files go beside the old ones and the
-   config switches to them; a served file is never rewritten in place
-   (ARCHITECTURE "The boot volume", Invariant).
+   pointer, processes restarted one at a time. Done: on an installed
+   disk a release's boot files go into a release directory beside the
+   old ones, and the commit after a handover switches the loader to it
+   in one sector write per loader directory (R8, ARCHITECTURE "The boot
+   volume"), so the next cold boot runs the new release whole. Left: in
+   the running boot, C:'s system DLLs and programs swapped the Windows
+   way (new processes map the new release's files, running ones keep
+   what they mapped, the old freed once unused), which needs the
+   handover's image digests (IMAGE_SECTIONS) to name the file a mapping
+   came from; until then a process started after the commit maps the
+   boot's files.
 
 **Done when**: a running gala serving sshd and Nginx updates its
 system image and its kernel and every connection and session goes on.

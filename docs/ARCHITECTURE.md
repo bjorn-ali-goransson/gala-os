@@ -3775,7 +3775,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `schedtest` | the scheduler's check, just after it starts: two kernel threads yield to each other 100 rounds each, spin until each other arrives and leaves (only the tick's preemption moves them on, also on the thread a tick switched to), sleep 10 ms and are joined; `schedtest: ok: ...` if they took turns and ended, else `schedtest: failed: ...` (scenarios `arm_sched`, `sched_selftest`) |
 | `early_fault=<ud\|pagefault\|stackoverflow>` | provoke that fault right after the exception vectors are installed, before anything else is up (`fault=` is the same later, on a scheduler thread); scenarios `arm_fault_ud`, `arm_fault_pagefault` |
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
-| `failpoint=<point>:<mode>:<n>[,...]` | fault injection while the `start=`/`run=` programs run (debug builds; "Fault injection"). Points `heap`, `frame`, `disk_io`, `net_tx`, `pageout`; modes `every:<n>` (the n-th, 2n-th, ... occurrence fails), `nth:<n>` (only the n-th), `random:<per-mille>` (from `failseed=`). Example: `failpoint=heap:every:97,net_tx:random:50` |
+| `failpoint=<point>:<mode>:<n>[,...]` | fault injection while the `start=`/`run=` programs run (debug builds; "Fault injection"). Points `heap`, `frame`, `disk_io`, `net_tx`, `pageout`, `power_cut` (`nth:<step>`, "The updater"); modes `every:<n>` (the n-th, 2n-th, ... occurrence fails), `nth:<n>` (only the n-th), `random:<per-mille>` (from `failseed=`). Example: `failpoint=heap:every:97,net_tx:random:50` |
 | `failpoint=disk_io:delay:<ms>` | added latency: each disk request waits that long first, nothing fails (debug builds; R7) |
 | `failpoint=serial_gone:delay:<ms>` | a widened window: each serial port whose adapter went waits that long between being claimed and its names' removal, nothing fails (debug builds; `usb_serial_slow_gone`) |
 | `failpoint=unix_wait:spin:<ms>` | a widened window: each AF_UNIX wait that would block spins that long (1-1000) before its `prepare` and again after it, interrupts on, nothing fails (debug builds; `onecpu_lx_unix_wait`) |
@@ -4044,11 +4044,49 @@ a test image's, 12 MB of a release's, not loaded):
   backing's end); a snapshot of a changed file reads its other pages in
   first (`with_pages(snapshot)`, and a read stopping short at such a
   page is a page-in, not zeros).
+- **Release directories**: an installed disk keeps each release's boot
+  files in `/gala/<release>/` (its kernel, modules, `gala.pages`, a
+  copy of its loaders and `boot/limine/disk/gala.others`, the signed
+  list of the files beside the manifest's); the loader directories
+  (`/EFI/BOOT`, `/EFI/gala` where there is one, `/boot/limine`) hold
+  the EFI application or `limine-bios.sys` and a `limine.conf` whose
+  paths are `boot():/gala/<release>/...` (`xtask::trust::seal`, the
+  installer's `install::installed`). The kernel takes its directory
+  from the manifest module's path (`/gala/3/boot/gala.manifest`: the
+  prefix `/gala/3`, which a handover carries with the modules) and
+  reads the boot table's paths under it (`boot volume: ..., its boot
+  files in /gala/3`). A disk of the older layout (files at the root)
+  boots as before and takes the kernel alone from an update.
+- **The switch** (`fs::release`, over `fs::fatwrite`, host-tested on
+  the installer's FAT32 images cut after every write): a loader
+  directory's new copy is made as `<NAME>.NXT` in the same directory
+  sector as the directory itself, its files written and flushed; then
+  the two entries' first cluster and size are exchanged in one sector
+  write between flushes (`FatWriter::swap`). A sector write is whole
+  or not at all, so after a power cut at any moment each loader
+  directory boots the old release or the new one, whole: the config,
+  its enrolled hash and the paths it names change together. A loader
+  directory whose entry sector has no room for a neighbour refuses
+  (nothing switched). Each loader directory is exchanged in turn, the
+  UEFI one first.
+- **At boot** (`releases_at_boot`, not after a handover): `releases: at
+  boot: the loader boots release 4 from /EFI/BOOT, release 3 from
+  /boot/limine; release directories: /gala/3 /gala/4; release 4
+  booted`. A loader directory left behind by a power cut whose `.NXT`
+  boots the release that booted is exchanged (`releases: /boot/limine
+  switched to release 4 (a switch a power cut left half done)`); once
+  every loader directory boots it, the release directories below it and
+  the `.NXT` copies are removed (`releases: removed 1 older release
+  directories and 0 old loader directories; release 4 is installed`).
+  Directories above it (a release staged on the disk, waiting for a
+  live handover) are kept.
 - **Invariant**: the served files do not change on the volume while a
   kernel serves them (a page read after a change fails its check, it is
   not taken). An update writes a release's files beside the old ones
-  and switches configs at the next boot; it does not rewrite a served
-  file in place (ROADMAP OTA).
+  in its own directory and switches the loader at its commit, after a
+  live handover; it never rewrites a served file in place, and the
+  directory a boot reads is removed only by a later cold boot (ROADMAP
+  OTA).
 - **Locks**: anything reading a boot file may now wait for the disk;
   a cache filled from one loads with its lock released and keeps the
   first result (`nt::ntdll::cached`, `nt::wow64::dll`), since lockdep
@@ -15661,8 +15699,9 @@ first boots on hardware report back without a serial cable.
   header the root table lists, read before the boot's memory is taken
   back).
 - **The report** (`hwreport::machine::build`), plain text in sections:
-  `[firmware]` (UEFI or BIOS, the bootloader, the boot volume, SMBIOS
-  types 0-4 and 17: the BIOS's vendor, version and date, the system's
+  `[firmware]` (UEFI or BIOS, the bootloader, the boot volume, gala's
+  releases on an installed disk ("The updater"), SMBIOS types 0-4 and
+  17: the BIOS's vendor, version and date, the system's
   and board's manufacturer, product and version, the chassis, the
   processor's socket and name, the memory devices; serial numbers, the
   UUID and asset tags are not read), `[cpu]` (CPUID's vendor, brand,
@@ -30407,6 +30446,7 @@ the caller then fails as it would for real.
 | `pageout` | each write of a batch of pages to the page file (`nt::pagefile`) | the write fails as the disk's would: the batch stays in memory, its slots free again (`pagefile_fail`) |
 | `unix_wait` | each AF_UNIX wait that would block (`lx::unix::wait_on`) | nothing fails: `spin` mode only, `failpoint::spin_ms` |
 | `serial_gone` | each serial port let go (`nt::serial::let_go`), between its claim and its names' removal | nothing fails: `delay` mode only (`usb_serial_slow_gone`) |
+| `power_cut` | each step of an update's install and switch (`fs::bootvol::power_cut`, `fs::release::Step`); the occurrence is the step's number, the same in both kernels of a handover (`failpoint::hit_at`) | the machine stops as if its power went (QEMU's exit, nothing pending written): `update_cut_<n>`, "The updater" |
 
 - **Syntax**: kernel command line `failpoint=<point>:<mode>:<n>[,...]`,
   `failseed=<n>`, `failtrace`; gala-um takes `um --failpoint=...
@@ -31847,10 +31887,15 @@ tests in `kernel/src/trust/` and `fs::volume`. Steps 2-3 are xtask's
      lower floor allows going back to it.
    - A release that came by an update ("The updater") is committed by
      the updater after its self-check: the highest release seen goes to
-     its number, the floor to the lower of its floor and the boot
-     files' release (`trust::update::committed_floor`): the boot volume
-     still holds the release the machine booted, which the next cold
-     boot runs, and a floor above it would refuse that boot.
+     its number, the floor to the lower of its floor and the installed
+     release (`trust::update::committed_floor`): the release the loader
+     boots, which the next cold boot runs (the new one where the commit
+     switched the loader to it, "The updater"), and a floor above it
+     would refuse that boot.
+   - `persist::floor` answers from the floor the volume was mounted with
+     or last raised to, not from the volume itself, which a sync takes
+     out while it writes: read then, the disk would seem never to have
+     committed, and an updater would commit its release again.
    - Limits: a disk wiped or rewritten offline loses the floor (no TPM
      NV index yet; a TPM index the kernel can only increase is the
      design); a kernel from before R8 rewrites the superblock without
@@ -32147,12 +32192,16 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 `_otherkey`, `_floor`, `update_staged` and `update_handover`
 (user/update_test, against feeds xtask makes with the `feed publish`
 machinery and serves from the host: `feed::update_feeds`,
-`XTASK_SERVE_FEED`), and `update_release_image` and
+`feed::installed_feeds`, `XTASK_SERVE_FEED`), on an installed disk
+`update_installed`, `update_waits`, `update_waits_desktop`,
+`update_badfile` and `update_cut_1` to `_8`, and `update_release_image` and
 `update_release_image_handover`, with their aarch64 twins
 `arm_update_release_image` and `arm_update_release_image_handover` (the
 image a local feed's release, as the downloadable image is, with nothing
 given to the updater but what the image ships: "The update feed").
-Every scenario feed's release carries both machines' trees.
+Every scenario feed's release carries both machines' trees but the
+installed-disk ones', which carry x86_64's alone (the scenarios are
+x86_64's).
 
 - **What it trusts**: the root the image ships
   (`C:\Windows\System32\gala\update-root.json`, the feed's latest root
@@ -32197,24 +32246,68 @@ Every scenario feed's release carries both machines' trees.
   this kernel is its /boot/kernel; the boot files are release 3's`);
   one that does not verify is logged and the kernel runs as the boot
   files' release.
+- **The whole release, on an installed disk** (the boot files in
+  release directories, "The boot volume"): after the stage, every file
+  of this machine's tree (its `<arch>/` targets, given by their paths
+  in the tree) goes to the kernel (UPDATE_INSTALL), its list of other
+  files (`boot/limine/disk/gala.others`) first. The
+  kernel checks each before it writes it into `/gala/<new>/` beside the
+  release that runs: `gala.manifest` the staged manifest's bytes,
+  `gala.pages` the manifest's lists, a manifest file its entry's size
+  and SHA-256, the list of other files verified with the release key
+  (flag OTHERS: it is no manifest) and of the same release, each file
+  it lists its entry's; a path in neither list
+  (STATUS_OBJECT_NAME_NOT_FOUND: the CD's own files) is not an
+  installed disk's and is skipped. A file that is not its list's drops
+  the release (`trust::unstage`, its pages given back), removes its
+  directory and refuses (STATUS_INVALID_IMAGE_HASH: `update: release 4's
+  /boot/kernel32.dll is refused: ...; nothing is switched`, exit 4).
+  One already there with its bytes is kept, so an install a power cut
+  stopped goes on where it was. Nothing the loader reads changes:
+  writing is staging. UPDATE_APPLY then refuses
+  (STATUS_INVALID_DEVICE_STATE) until every file is there. On a CD
+  boot, or a disk whose boot files are not in release directories,
+  UPDATE_INSTALL is STATUS_NOT_SUPPORTED and only the kernel is taken.
+- **Waiting for a live handover**: the switch to a new release is made
+  only by a live handover, never at a cold boot. A boot that cannot
+  take one (`wait_reason`: no `handover=`, or a desktop is live, which
+  a handover cannot carry yet, R9 "Next" 2: once a program's window
+  has made one live, `nt::desktop::any_live`, for the rest of the
+  boot, `update_waits_desktop`) leaves the
+  release staged and its files on the disk, and nothing is switched: a
+  cold boot runs the installed release, which a later `apply` with a
+  handover replaces (the files already written are kept). Said in
+  `apply`'s output and the log (`update: release 4 is staged on the
+  boot volume (/gala/4, its 26 files written and checked) and waits for
+  a live handover: <why>; nothing is switched: a cold boot runs release
+  3, the installed one`, exit 3), and in `status`.
 - **Self-check and commit**: the updater checks that the kernel that
   runs is the staged release, come by the update, and that the feed
   still checks out and names it (fetched again from the new kernel,
-  its network carried); then UPDATE_COMMIT raises the disk's highest
-  release seen to it and the floor to `committed_floor` (Chain of
-  trust, step 6). Nothing is committed before the self-check; a run of
-  `apply` that finds a release that came by an update and was never
-  committed commits it.
-- **What is swapped and what is not**: the kernel, and the release
-  number the machine runs as. Not swapped: the system DLLs, programs and
-  every other file of the release (the boot files on C: stay the boot
-  release's: R9 "Next" 7, the user-mode half), and the boot volume:
-  the next cold boot runs the installed release again (its floor is
-  why the committed floor stays at or below the boot release). Where
-  the boot takes no handover requests (no `handover=`; R9 "Next" 2:
-  the desktop is not carried yet), apply stops after staging (`update:
-  release 4 stays staged: this boot takes no handover requests`, exit
-  3), and nothing else changes.
+  its network carried); then UPDATE_COMMIT. On an installed disk the
+  new kernel reads its release's directory back and checks every file
+  against its lists again (`release::check_release`; one that does not
+  check out refuses the commit with nothing switched and the floor
+  kept), switches the loader to it (`bootvol::switch_to`: the loader
+  directories' new copies written beside them, then each exchanged in
+  one sector's write), raises the disk's floor (`committed_floor`:
+  the running manifest's, never above the installed release, which is
+  now this one) and highest release seen, and removes what no boot
+  needs: the old loaders and every release directory but the new one
+  and the one this boot's files are still read from (the next cold
+  boot removes that one: one previous release is kept for as long as a
+  running boot reads it, and no longer, as the floor forbids booting
+  it). Elsewhere (a CD, a disk of the old layout) it raises the floor
+  alone, never above the boot release. Nothing is committed before the
+  self-check; a run of `apply` that finds a release that came by an
+  update and was never committed commits it.
+- **What is swapped and what is not**: the kernel and the release
+  number the machine runs as at once; on an installed disk the boot
+  volume's loader at commit, so the next cold boot runs the new
+  release whole (its kernel, DLLs and programs from `/gala/<new>/`).
+  Not swapped in the running boot: C:'s boot files (DLLs, programs)
+  stay those the boot started with until the next cold boot (R9 "Next"
+  7: a live swap of C:'s files is not built).
 - **Refusals**: each is printed with its reason (`gala: update
   refused: timestamp.json: refused: timestamp: expired at ... : nothing
   is staged`), said to the kernel (UPDATE_REPORT: an `update: pid N:
@@ -32230,21 +32323,50 @@ Every scenario feed's release carries both machines' trees.
   refused: <why>; nothing is staged` with STATUS_INVALID_SIGNATURE
   (another key, damage), STATUS_REVISION_MISMATCH (below the floor, not
   newer), STATUS_INVALID_IMAGE_HASH (a kernel not the manifest's).
-- **Exit codes**: 0 done or nothing newer, 1 usage, 3 staged but this
-  boot takes no handover, 4 refused or failed, 6 needs an
+- **status**: what runs (and whether by an update), the boot files'
+  release, what is staged in memory, `installed:` (the release the
+  loader boots), `staged on the disk:` (a release directory beyond it,
+  with what it waits for or how many files are written), `boots next:`,
+  the disk's floor, the handover's state, the store's release. The
+  hardware report's `[firmware]` section has a `release:` line on an
+  installed disk (what runs, what is installed, what is staged on the
+  boot volume and what it waits for, what boots next), and the
+  log a `releases:` line at boot and after a commit.
+- **Exit codes**: 0 done or nothing newer, 1 usage, 3 staged and
+  waiting for a live handover, 4 refused or failed, 6 needs an
   administrator.
 - **GalaUpdate(op, a, b, c, d)**: UPDATE_STATUS (eleven u64: running
   release, floor, key id, boot release, staged release and floor, disk
   floor and highest, kernel generation, flags SIGNED, BY_UPDATE,
-  HANDOVER_OFFERED, staged kernel size), UPDATE_STAGE (manifest and
-  kernel buffers, at most 1 and 64 MiB), UPDATE_APPLY, UPDATE_COMMIT,
+  HANDOVER_OFFERED, staged kernel size; five more given 128 bytes: the
+  installed release, the release staged on the disk, the one a cold
+  boot runs next, the wait reason (1 no handover, 2 a desktop), the
+  files written and to be written), UPDATE_STAGE (manifest and kernel
+  buffers, at most 1 and 64 MiB), UPDATE_APPLY, UPDATE_COMMIT,
   UPDATE_REPORT (a line of the updater's for the log, at most 512
-  bytes).
+  bytes), UPDATE_INSTALL (a tree path, at most 256 bytes, and the
+  file, at most 64 MiB).
+- **Power cuts**: `failpoint=power_cut:nth:<step>` stops the machine
+  at a step of the install and switch (`fs::release::Step`, numbered
+  the same in both kernels: 1 before the first file, 2 half the files
+  written, 3 all written before the handover, 4 the release checked
+  after it, 5 the new loaders written, 6 the first loader directory
+  switched, 7 the floor raised, 8 half the old removed), as a power
+  failure would, nothing pending written. `update_cut_<n>` boots the
+  disk cold after each: steps 1 to 5 boot release 3 whole, 6 to 8
+  release 4 whole; a boot that finds a loader directory behind whose
+  new copy beside it boots the release it booted finishes the switch
+  (`releases: /boot/limine switched to release 4 (a switch a power cut
+  left half done)`), and only once every loader directory boots it
+  removes the older releases.
 - **Limits**: nothing runs it periodically yet (the plan: a service
   running `gala system update apply` as SYSTEM every 6 hours, once the
-  handover carries a running desktop); only the kernel is swapped; one
-  release staged per boot; the staged kernel and manifest stay in
-  memory until the handover.
+  handover carries a running desktop); a machine with a desktop waits
+  until a handover carries the desktop (R9 "Next" 2); C:'s boot files
+  of the running boot are not swapped live (the next cold boot takes
+  the new release's); one release staged per boot; the staged kernel
+  and manifest stay in memory until the handover; a disk installed
+  before release directories takes the kernel alone.
 
 ## Known limits
 

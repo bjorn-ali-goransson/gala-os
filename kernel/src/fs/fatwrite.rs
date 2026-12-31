@@ -6,10 +6,17 @@
 //! a writer needs: the FAT held whole, directories read with where each
 //! entry sits, clusters handed out, and entries written.
 //!
-//! What it does is narrow: a directory in the root made if it is not
-//! there (`directory`), and a file in such a directory written whole
-//! (`put`): made if it is not there, else its bytes replaced. Nothing
-//! else on the volume is changed or moved.
+//! Also the boot volume's releases (`fs::release`, ARCHITECTURE "The
+//! boot volume"): a release's files written into directories of their
+//! own beside the running one's, and the loader's directory switched to
+//! the new release's in one sector's write.
+//!
+//! What it does: directories made where they are not there (`directory`,
+//! `directory_in`, `directories`); a file in one written whole (`put`):
+//! made if it is not there, else its bytes replaced; a file or a
+//! directory tree removed (`remove`); a directory made with its entry
+//! beside another's (`directory_beside`) and the two exchanged in one
+//! write (`swap`). Nothing else on the volume is changed or moved.
 //!
 //! The writes come in an order that keeps the volume readable at every
 //! point, so a machine that stops in the middle (the reason the report
@@ -22,7 +29,16 @@
 //! - a file replaced (copy-on-write): the new clusters, the FAT linking
 //!   them, the one sector holding the file's short entry (its first
 //!   cluster and size: a single sector, so it switches whole), then the
-//!   FAT with the old chain freed.
+//!   FAT with the old chain freed;
+//! - a removal: the entry marked deleted (its short entry's sector
+//!   first), then its clusters freed;
+//! - a swap: one sector holding both short entries.
+//!
+//! Where a later write must not reach the medium before an earlier one
+//! (an entry naming new clusters, a switch, freed clusters), the writer
+//! asks for a `barrier` (the disk's cache flush): QEMU's disk and a disk
+//! without a volatile cache keep writes in order anyway, a real disk's
+//! cache does not.
 //!
 //! Cut short, a write leaves at worst clusters marked used that no entry
 //! names (what a volume check reclaims). FSInfo's free count and hint
@@ -55,6 +71,14 @@ pub trait Io {
     type Error;
     fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), Self::Error>;
     fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), Self::Error>;
+    /// Every write before it reaches the medium before any write after
+    /// it (a disk's cache flush). The writer calls it where its order
+    /// matters: before the write that makes earlier ones reachable (an
+    /// entry naming new clusters, a switch). A medium with no write
+    /// cache of its own needs nothing.
+    fn barrier(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +87,10 @@ pub enum Error<E> {
     Write(E),
     /// Not a FAT32 volume, or one whose structures do not check out.
     Volume(&'static str),
+    /// The two entries `swap` exchanges are not in one sector, or the
+    /// sector `directory_beside` must put an entry in has no free slot:
+    /// the change could not be one write.
+    NotOneSector,
     /// Too few free clusters: those free and those needed.
     Full {
         free: u32,
@@ -85,6 +113,9 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
                 write!(f, "the volume is full ({free} clusters free, {need} needed)")
             }
             Error::Name => f.write_str("a name FAT cannot hold, or a file where a directory is"),
+            Error::NotOneSector => {
+                f.write_str("the entries are not in one sector of their directory (no free slot)")
+            }
             Error::NoMemory => f.write_str("out of memory"),
         }
     }
@@ -128,6 +159,16 @@ struct Found {
     short: [u8; 11],
     attr: u8,
     first: u32,
+    size: u32,
+}
+
+/// A file or directory as `lookup` finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    /// Its first cluster (0: an empty file).
+    pub first: u32,
+    pub dir: bool,
+    pub size: u32,
 }
 
 /// A directory read whole: its chain and bytes.
@@ -281,6 +322,7 @@ fn scan(bytes: &[u8], mut f: impl FnMut(&Found, Option<&[u16]>) -> bool) -> usiz
                 short,
                 attr,
                 first: u32::from(u16_at(e, 20)) << 16 | u32::from(u16_at(e, 26)),
+                size: u32_at(e, 28),
             };
             if f(&found, name) {
                 return bytes.len() / SLOT;
@@ -546,6 +588,11 @@ impl Writer {
         Ok(())
     }
 
+    /// The root directory's first cluster.
+    pub fn root(&self) -> u32 {
+        self.g.root
+    }
+
     /// The directory `name` in the root: its first cluster; made (empty)
     /// if it is not there.
     pub fn directory<I: Io>(
@@ -554,29 +601,339 @@ impl Writer {
         name: &str,
         stamp: Stamp,
     ) -> Result<u32, Error<I::Error>> {
+        self.directory_in(io, self.g.root, name, stamp)
+    }
+
+    /// The directory `name` in directory `parent` (a first cluster): its
+    /// first cluster; made (empty) if it is not there. Its cluster and
+    /// the FAT reach the medium before the entry naming it (`barrier`).
+    pub fn directory_in<I: Io>(
+        &mut self,
+        io: &mut I,
+        parent: u32,
+        name: &str,
+        stamp: Stamp,
+    ) -> Result<u32, Error<I::Error>> {
         if !valid(name) {
             return Err(Error::Name);
         }
-        let (dir, hit) = self.find(io, self.g.root, name)?;
+        let (dir, hit) = self.find(io, parent, name)?;
         if let Some(f) = hit {
             if f.attr & ATTR_DIR == 0 || !self.valid_cluster(f.first) {
                 return Err(Error::Name);
             }
             return Ok(f.first);
         }
-        // Its cluster: "." and "..", the rest free.
+        let me = self.new_dir_cluster(io, parent, stamp)?;
+        self.add_entry(io, dir, name, ATTR_DIR, me, 0, stamp)?;
+        Ok(me)
+    }
+
+    /// A cluster for a new directory in `parent`: "." and "..", the rest
+    /// free; written and linked, the FAT on the medium (`barrier`), so an
+    /// entry may name it next.
+    fn new_dir_cluster<I: Io>(
+        &mut self,
+        io: &mut I,
+        parent: u32,
+        stamp: Stamp,
+    ) -> Result<u32, Error<I::Error>> {
         let me = self.take(1)?;
         let mut bytes: Vec<u8> = Vec::new();
         bytes.try_reserve_exact(self.cluster_bytes()).map_err(|_| Error::NoMemory)?;
         bytes.resize(self.cluster_bytes(), 0);
         short_entry(&mut bytes[..SLOT], b".          ", ATTR_DIR, me[0], 0, stamp);
         // ".." of a directory in the root names cluster 0.
-        short_entry(&mut bytes[SLOT..2 * SLOT], b"..         ", ATTR_DIR, 0, 0, stamp);
+        let up = if parent == self.g.root { 0 } else { parent };
+        short_entry(&mut bytes[SLOT..2 * SLOT], b"..         ", ATTR_DIR, up, 0, stamp);
         self.write_chain(io, &me, &bytes)?;
         self.link(&me)?;
         self.write_fat(io)?;
-        self.add_entry(io, dir, name, ATTR_DIR, me[0], 0, stamp)?;
+        io.barrier().map_err(Error::Write)?;
         Ok(me[0])
+    }
+
+    /// The directory at `path` (`/`-separated, from the root), each part
+    /// made where it is not there: its first cluster.
+    pub fn directories<I: Io>(
+        &mut self,
+        io: &mut I,
+        path: &str,
+        stamp: Stamp,
+    ) -> Result<u32, Error<I::Error>> {
+        let mut at = self.g.root;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            at = self.directory_in(io, at, part, stamp)?;
+        }
+        Ok(at)
+    }
+
+    /// The entry `name` in directory `dir` (None: not there).
+    pub fn lookup<I: Io>(
+        &self,
+        io: &mut I,
+        dir: u32,
+        name: &str,
+    ) -> Result<Option<Node>, Error<I::Error>> {
+        let (_, hit) = self.find(io, dir, name)?;
+        Ok(hit.map(|f| Node { first: f.first, dir: f.attr & ATTR_DIR != 0, size: f.size }))
+    }
+
+    /// The file or directory at `path` (`/`-separated, from the root;
+    /// None: a part is not there or is a file before the last).
+    pub fn resolve<I: Io>(&self, io: &mut I, path: &str) -> Result<Option<Node>, Error<I::Error>> {
+        let mut at = Node { first: self.g.root, dir: true, size: 0 };
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            if !at.dir {
+                return Ok(None);
+            }
+            match self.lookup(io, at.first, part)? {
+                Some(n) => at = n,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(at))
+    }
+
+    /// The bytes of file `node` (as `lookup` or `resolve` found it): its
+    /// chain read whole, cut to its size.
+    pub fn read_file<I: Io>(&self, io: &mut I, node: Node) -> Result<Vec<u8>, Error<I::Error>> {
+        if node.dir {
+            return Err(Error::Name);
+        }
+        let chain = self.chain(node.first)?;
+        let cb = self.cluster_bytes();
+        let size = node.size as usize;
+        if chain.len() * cb < size {
+            return Err(Error::Volume("a file's chain is shorter than its size"));
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.try_reserve_exact(chain.len() * cb).map_err(|_| Error::NoMemory)?;
+        bytes.resize(chain.len() * cb, 0);
+        let mut i = 0;
+        let per_read = (CHUNK / cb).max(1);
+        while i < chain.len() {
+            let mut j = i + 1;
+            while j < chain.len() && chain[j] == chain[j - 1] + 1 && j - i < per_read {
+                j += 1;
+            }
+            io.read(self.sector_of(chain[i]), &mut bytes[i * cb..j * cb]).map_err(Error::Read)?;
+            i = j;
+        }
+        bytes.truncate(size);
+        Ok(bytes)
+    }
+
+    /// The names of the directories in directory `first` ("." and ".."
+    /// left out), each handed to `f` as UTF-16 units.
+    pub fn dir_names<I: Io>(
+        &self,
+        io: &mut I,
+        first: u32,
+        mut f: impl FnMut(&[u16]),
+    ) -> Result<(), Error<I::Error>> {
+        let dir = self.read_dir(io, first)?;
+        scan(&dir.bytes, |e, long| {
+            if e.attr & ATTR_DIR != 0 {
+                match long {
+                    Some(l) => f(l),
+                    None => {
+                        let mut units = [0u16; 12];
+                        let mut n = 0;
+                        for u in short_units(&e.short) {
+                            units[n] = u;
+                            n += 1;
+                        }
+                        f(&units[..n]);
+                    }
+                }
+            }
+            false
+        });
+        Ok(())
+    }
+
+    /// Removes `name` from directory `dir`: a file, or a directory with
+    /// everything in it. The entry goes first (the sector of its short
+    /// entry, then its long-name entries'), on the medium before any of
+    /// its clusters is freed (`barrier`): cut short, a removal leaves the
+    /// entry whole, or clusters marked used that no entry names. False:
+    /// it was not there.
+    pub fn remove<I: Io>(
+        &mut self,
+        io: &mut I,
+        dir: u32,
+        name: &str,
+    ) -> Result<bool, Error<I::Error>> {
+        let (d, hit) = self.find(io, dir, name)?;
+        let Some(f) = hit else { return Ok(false) };
+        // Every chain under it, gathered before anything is written.
+        let mut chains: Vec<u32> = Vec::new();
+        self.gather(io, f.first, f.attr & ATTR_DIR != 0, &mut chains, 0)?;
+        // The long-name entries before it that belong to it.
+        let mut first_slot = f.slot;
+        while first_slot > 0 {
+            let e = &d.bytes[(first_slot - 1) * SLOT..first_slot * SLOT];
+            if e[0] != 0xe5 && e[0] != 0 && e[11] & 0x3f == ATTR_LONG {
+                first_slot -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut bytes = d.bytes.clone_try()?;
+        for i in first_slot..=f.slot {
+            bytes[i * SLOT] = 0xe5;
+        }
+        let short_sector = f.slot * SLOT / SECTOR;
+        let mut order: Vec<usize> = Vec::new();
+        order.try_push(short_sector).map_err(|_| Error::NoMemory)?;
+        for k in (first_slot * SLOT / SECTOR)..short_sector {
+            order.try_push(k).map_err(|_| Error::NoMemory)?;
+        }
+        for k in order {
+            let lba = self.dir_sector(&d, k)?;
+            io.write(lba, &bytes[k * SECTOR..(k + 1) * SECTOR]).map_err(Error::Write)?;
+        }
+        io.barrier().map_err(Error::Write)?;
+        for c in chains {
+            self.set(c, 0)?;
+        }
+        self.write_fat(io)?;
+        Ok(true)
+    }
+
+    /// The clusters of the file or directory at `first` and, for a
+    /// directory, of everything in it, into `out`.
+    fn gather<I: Io>(
+        &self,
+        io: &mut I,
+        first: u32,
+        is_dir: bool,
+        out: &mut Vec<u32>,
+        depth: usize,
+    ) -> Result<(), Error<I::Error>> {
+        // Deeper than any path FAT can name (255 units, two a level).
+        if depth > 128 {
+            return Err(Error::Volume("directories nested deeper than a path can be"));
+        }
+        if is_dir {
+            let dir = self.read_dir(io, first)?;
+            let mut inner: Vec<(u32, bool)> = Vec::new();
+            let mut failed = false;
+            scan(&dir.bytes, |e, _| {
+                if e.first != 0 {
+                    failed |= inner.try_push((e.first, e.attr & ATTR_DIR != 0)).is_err();
+                }
+                failed
+            });
+            if failed {
+                return Err(Error::NoMemory);
+            }
+            for (c, d) in inner {
+                self.gather(io, c, d, out, depth + 1)?;
+            }
+            out.try_extend_from_slice(&dir.chain).map_err(|_| Error::NoMemory)?;
+        } else {
+            let chain = self.chain(first)?;
+            out.try_extend_from_slice(&chain).map_err(|_| Error::NoMemory)?;
+        }
+        Ok(())
+    }
+
+    /// A new, empty directory `name` (an upper-case 8.3 name: one slot)
+    /// in directory `dir`, its entry in the sector that holds the short
+    /// entry of `beside`, so that `swap` can exchange the two in one
+    /// write. Error::NotOneSector when that sector has no free slot;
+    /// Error::Name when `name` is there already or not such a name.
+    pub fn directory_beside<I: Io>(
+        &mut self,
+        io: &mut I,
+        dir: u32,
+        name: &str,
+        beside: &str,
+        stamp: Stamp,
+    ) -> Result<u32, Error<I::Error>> {
+        let short = short_of(name).ok_or(Error::Name)?;
+        let (d, hit) = self.find(io, dir, name)?;
+        if hit.is_some() {
+            return Err(Error::Name);
+        }
+        let mut target = None;
+        scan(&d.bytes, |f, long| {
+            if names_match(long, &f.short, beside) {
+                target = Some(f.slot);
+                return true;
+            }
+            false
+        });
+        let at = target.ok_or(Error::Name)?;
+        let per = SECTOR / SLOT;
+        let sector = at / per;
+        let end = scan(&d.bytes, |_, _| false);
+        let have = d.bytes.len() / SLOT;
+        let slot = (sector * per..(sector + 1) * per)
+            .find(|&i| i < have && (i >= end || d.bytes[i * SLOT] == 0xe5))
+            .ok_or(Error::NotOneSector)?;
+        let me = self.new_dir_cluster(io, dir, stamp)?;
+        let mut bytes = d.bytes.clone_try()?;
+        // Past the old end marker, the slot after it ends the directory
+        // (on the medium first when it is in the next sector: a reader
+        // past the marker sees nothing new until the entry is there).
+        if slot >= end && slot + 1 < have && bytes[(slot + 1) * SLOT] != 0 {
+            bytes[(slot + 1) * SLOT] = 0;
+            let next = (slot + 1) / per;
+            if next != sector {
+                let lba = self.dir_sector(&d, next)?;
+                io.write(lba, &bytes[next * SECTOR..(next + 1) * SECTOR]).map_err(Error::Write)?;
+            }
+        }
+        short_entry(&mut bytes[slot * SLOT..(slot + 1) * SLOT], &short, ATTR_DIR, me, 0, stamp);
+        let lba = self.dir_sector(&d, sector)?;
+        io.write(lba, &bytes[sector * SECTOR..(sector + 1) * SECTOR]).map_err(Error::Write)?;
+        Ok(me)
+    }
+
+    /// Exchanges what the entries `a` and `b` of directory `dir` name
+    /// (their first clusters and sizes): one write of the sector both
+    /// short entries are in, so cut short at any point the volume has
+    /// both as they were or both exchanged. Error::NotOneSector when
+    /// they are in different sectors; Error::Name when one is not there.
+    /// Barriers before and after: what they name is on the medium first,
+    /// and the exchange before anything the caller writes next.
+    pub fn swap<I: Io>(
+        &mut self,
+        io: &mut I,
+        dir: u32,
+        a: &str,
+        b: &str,
+    ) -> Result<(), Error<I::Error>> {
+        let d = self.read_dir(io, dir)?;
+        let (mut fa, mut fb) = (None, None);
+        scan(&d.bytes, |f, long| {
+            if fa.is_none() && names_match(long, &f.short, a) {
+                fa = Some(f.slot);
+            } else if fb.is_none() && names_match(long, &f.short, b) {
+                fb = Some(f.slot);
+            }
+            fa.is_some() && fb.is_some()
+        });
+        let (Some(sa), Some(sb)) = (fa, fb) else { return Err(Error::Name) };
+        let sector = sa * SLOT / SECTOR;
+        if sb * SLOT / SECTOR != sector {
+            return Err(Error::NotOneSector);
+        }
+        let mut s = [0u8; SECTOR];
+        s.copy_from_slice(&d.bytes[sector * SECTOR..(sector + 1) * SECTOR]);
+        let (oa, ob) = (sa * SLOT % SECTOR, sb * SLOT % SECTOR);
+        for (from, len) in [(20usize, 2usize), (26, 2), (28, 4)] {
+            for i in 0..len {
+                s.swap(oa + from + i, ob + from + i);
+            }
+        }
+        io.barrier().map_err(Error::Write)?;
+        let lba = self.dir_sector(&d, sector)?;
+        io.write(lba, &s).map_err(Error::Write)?;
+        io.barrier().map_err(Error::Write)
     }
 
     /// Writes file `name` in directory `dir` (a first cluster that
@@ -624,6 +981,9 @@ impl Writer {
         }
         self.link(&chain)?;
         self.write_fat(io)?;
+        // The bytes and their chain on the medium before an entry names
+        // them.
+        io.barrier().map_err(Error::Write)?;
         let first = chain.first().copied().unwrap_or(0);
         match hit {
             None => self.add_entry(io, d, name, ATTR_ARCHIVE, first, size, stamp),
@@ -642,6 +1002,9 @@ impl Writer {
                 put16(e, 24, stamp.date);
                 let lba = self.dir_sector(&d, sector)?;
                 io.write(lba, &s).map_err(Error::Write)?;
+                // The switch on the medium before its old clusters can be
+                // handed out again.
+                io.barrier().map_err(Error::Write)?;
                 // The old chain freed.
                 for &c in &old {
                     self.set(c, 0)?;
@@ -725,6 +1088,7 @@ impl Writer {
             self.set(tail, extra[0])?;
             self.link(&extra)?;
             self.write_fat(io)?;
+            io.barrier().map_err(Error::Write)?;
             d.chain.try_extend_from_slice(&extra).map_err(|_| Error::NoMemory)?;
         }
         let before = d.bytes.clone_try()?;
@@ -793,4 +1157,4 @@ fn short_entry(e: &mut [u8], name: &[u8; 11], attr: u8, cluster: u32, size: u32,
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

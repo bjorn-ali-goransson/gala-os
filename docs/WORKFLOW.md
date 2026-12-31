@@ -1054,7 +1054,18 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   feed for a new case goes in `update_feeds`, whose host test checks
   that each refuses as it says. They take room (about 200 MB a
   scenario, 400 MB each release image one); `rm -rf target/update`
-  between runs is safe, each image makes its own again. Pitfall: a
+  between runs is safe, each image makes its own again. The
+  installed-disk scenarios (`INSTALLED_UPDATE_SCENARIOS`:
+  `update_installed`, `update_waits`, `update_waits_desktop`,
+  `update_badfile`, `update_cut_<n>`) boot an installed disk (the image `as_installed`,
+  release 3 in `/gala/3/`) and share one feed directory,
+  `target/update/installed` (`feed::installed_feeds`: `full/`, a whole
+  release 4 made once a run as x86_64's release tree alone, in
+  `target/update/release4/x86_64`, with gala.exe and update_test.exe,
+  and `badfile/`, the same with a byte of `boot/kernel32.dll` changed).
+  Those with a cold boot after the update boot the same disk again
+  (`EARLIER_FROM_DISK`): the second boot is the one whose expectations
+  the scenario lists, the first's are its `DiskScenario`'s. Pitfall: a
   cargo command that rebuilds xtask while those scenarios boot (`cargo
   xtask lint`, `cargo clippy -p xtask`) replaces the binary QEMU runs
   as `serve-page`: the run fails with `xtask's path ".../xtask
@@ -7277,7 +7288,9 @@ page file's first write fails) and `onecpu_lx_unix_wait` (and its twin:
 `unix_wait:spin:30` widens every AF_UNIX wait on one CPU),
 `usb_serial_slow_gone` (`serial_gone:delay:300` holds a serial port's
 letting go, so a program that sees its adapter gone too early finds it
-still in SERIALCOMM every time), or `failpoint=heap:every:97 failseed=7` on
+still in SERIALCOMM every time), `update_cut_<n>` (`power_cut:nth:<n>`
+stops the machine at step n of an update's install and switch, then a
+cold boot of the same disk must run one release whole), or `failpoint=heap:every:97 failseed=7` on
 any command line (debug builds). Add a program to `FAULT_PROGRAMS` once
 its sweep passes.
 

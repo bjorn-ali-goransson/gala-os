@@ -364,7 +364,21 @@ pub fn bios_free_space_refusal(disk: u32) -> String {
 /// the BIOS boot partition, and the stage it loads ([`BIOS_LOADER`])
 /// there too. Err: why the release cannot boot a BIOS machine.
 pub fn bios_code<'t>(entries: &[crate::tar::Entry<'t>]) -> Result<&'t [u8], String> {
-    let find = |path: &str| entries.iter().find(|e| e.path.as_str() == path).map(|e| e.data);
+    // At its path in the tree, or in its release directory (`installed`).
+    let find = |path: &str| {
+        entries
+            .iter()
+            .find(|e| {
+                e.path.as_str() == path
+                    || e.path
+                        .strip_prefix(RELEASES_DIR)
+                        .and_then(|r| r.split_once('/'))
+                        .is_some_and(|(n, rest)| {
+                            n.bytes().all(|b| b.is_ascii_digit()) && rest == path
+                        })
+            })
+            .map(|e| e.data)
+    };
     let room = (BIOS_BOOT_LAST - BIOS_BOOT_FIRST + 1) * 512;
     match (find(BIOS_CODE), find(BIOS_LOADER)) {
         (None, _) => Err(format!(
@@ -731,10 +745,56 @@ impl<P: Platform> crate::fatadd::Sectors for PartitionSectors<'_, P> {
 /// ARCHITECTURE "The boot volume"), and the BIOS stage enrolled with it.
 pub const DISK_DIR: &str = "boot/limine/disk/";
 
-/// The release's files as an installed disk has them: those in
+/// Where an installed disk keeps each release (`/gala/<release>/`).
+pub const RELEASES_DIR: &str = "gala/";
+
+/// The release a disk config (an installed disk's `limine.conf`) names
+/// files of: the `<n>` of its first `boot():/gala/<n>/`.
+pub fn release_named(config: &[u8]) -> Option<u64> {
+    let text = core::str::from_utf8(config).ok()?;
+    let (_, rest) = text.split_once("boot():/gala/")?;
+    let (n, _) = rest.split_once('/')?;
+    n.parse().ok()
+}
+
+/// The release's files as an installed disk has them. A release whose
+/// disk config ([`DISK_DIR`]`limine.conf`) names a release directory:
+/// every file of its tree in `gala/<release>/` (where its config finds
+/// them, and where a later release goes beside it: the kernel's
+/// `fs::release`), and the loader's directories holding copies of the
+/// loader and the config sealed with it (`EFI/BOOT/` the UEFI loader
+/// with the config beside it, which Limine reads first; `boot/limine/`
+/// the BIOS stage and the config). Else (an unsigned build): those in
 /// [`DISK_DIR`] in place of their namesakes in `boot/limine/` (the CD's
 /// config and BIOS stage), and not in their own directory.
 pub fn installed(entries: Vec<crate::tar::Entry<'_>>) -> Vec<crate::tar::Entry<'_>> {
+    let conf = format!("{DISK_DIR}limine.conf");
+    let release = entries.iter().find(|e| e.path == conf).and_then(|e| release_named(e.data));
+    if let Some(n) = release {
+        let find = |p: &str| entries.iter().find(|e| e.path == p).map(|e| e.data);
+        let mut copies = Vec::new();
+        for efi in ["EFI/BOOT/BOOTX64.EFI", "EFI/BOOT/BOOTAA64.EFI"] {
+            if let Some(d) = find(efi) {
+                copies.push((String::from(efi), d));
+            }
+        }
+        if let Some(c) = find(&conf) {
+            copies.push((String::from("EFI/BOOT/limine.conf"), c));
+            if let Some(b) = find(&format!("{DISK_DIR}limine-bios.sys")) {
+                copies.push((String::from(BIOS_LOADER), b));
+            }
+            copies.push((String::from("boot/limine/limine.conf"), c));
+        }
+        let mut out: Vec<crate::tar::Entry<'_>> = entries
+            .iter()
+            .map(|e| crate::tar::Entry {
+                path: format!("{RELEASES_DIR}{n}/{}", e.path),
+                data: e.data,
+            })
+            .collect();
+        out.extend(copies.into_iter().map(|(path, data)| crate::tar::Entry { path, data }));
+        return out;
+    }
     let disk: Vec<String> = entries
         .iter()
         .filter_map(|e| e.path.strip_prefix(DISK_DIR))
@@ -1486,6 +1546,50 @@ pub(crate) mod tests {
                 ("boot/kernel", b"k"),
             ]
         );
+    }
+
+    #[test]
+    fn a_release_naming_its_directory_goes_there_whole_with_its_loaders_beside() {
+        let e = |path: &str, data: &'static [u8]| crate::tar::Entry { path: path.into(), data };
+        let conf: &'static [u8] = b"/gala-os\n    path: boot():/gala/7/boot/kernel#00\n";
+        let release = vec![
+            e("EFI/BOOT/BOOTX64.EFI", b"efi"),
+            e("boot/limine/limine.conf", b"cd"),
+            e("boot/limine/limine-bios.sys", b"cd bios"),
+            e("boot/limine/limine-bios-hdd.bin", b"code"),
+            e("boot/limine/disk/limine.conf", conf),
+            e("boot/limine/disk/limine-bios.sys", b"disk bios"),
+            e("boot/limine/disk/gala.others", b"others"),
+            e("boot/kernel", b"k"),
+        ];
+        assert_eq!(release_named(conf), Some(7));
+        let got = installed(release);
+        let got: Vec<(&str, &[u8])> = got.iter().map(|e| (e.path.as_str(), e.data)).collect();
+        assert_eq!(
+            got,
+            [
+                ("gala/7/EFI/BOOT/BOOTX64.EFI", &b"efi"[..]),
+                ("gala/7/boot/limine/limine.conf", b"cd"),
+                ("gala/7/boot/limine/limine-bios.sys", b"cd bios"),
+                ("gala/7/boot/limine/limine-bios-hdd.bin", b"code"),
+                ("gala/7/boot/limine/disk/limine.conf", conf),
+                ("gala/7/boot/limine/disk/limine-bios.sys", b"disk bios"),
+                ("gala/7/boot/limine/disk/gala.others", b"others"),
+                ("gala/7/boot/kernel", b"k"),
+                ("EFI/BOOT/BOOTX64.EFI", b"efi"),
+                ("EFI/BOOT/limine.conf", conf),
+                ("boot/limine/limine-bios.sys", b"disk bios"),
+                ("boot/limine/limine.conf", conf),
+            ]
+        );
+        // The BIOS boot code is found in the release's directory.
+        let entries = installed(vec![
+            e("boot/limine/disk/limine.conf", conf),
+            e("boot/limine/disk/limine-bios.sys", b"disk bios"),
+            e(BIOS_CODE, b"short"),
+        ]);
+        let refused = bios_code(&entries).unwrap_err();
+        assert!(refused.contains("is not Limine's BIOS boot code"), "{refused}");
     }
 
     /// A machine in memory: disks by number (their size, their sectors as

@@ -915,6 +915,43 @@ pub fn publish_test_release(files: &Path, feed: &Path, now: i64, every_machine: 
     publish(&keys_from(None)?, files, feed, None, None, now, manifest)
 }
 
+/// The feeds of the update scenarios on an installed disk (`update_installed`,
+/// `update_waits`, `update_badfile`, `update_cut_<n>`), under `out`, made
+/// at `now` with the test feed keys: `release` is a release directory
+/// holding x86_64's tree alone (`x86_64/`: the scenarios are x86_64's), a
+/// whole release 4 (floor 4) sealed for an installed disk (its manifest,
+/// page lists, list of other files, loaders), as an image of release 3
+/// takes it. Published as a release lacking aarch64's tree, so the
+/// updater takes its files under `x86_64/` (tuf::arch).
+///
+/// - `full`: that release.
+/// - `badfile`: that release with a byte of one of its DLLs changed
+///   after it was sealed: the feed signs the changed file, so only the
+///   release's own manifest tells it is not the release's.
+pub fn installed_feeds(out: &Path, release: &Path, now: i64) -> Result {
+    let _ = fs::remove_dir_all(out);
+    let k = keys_from(None)?;
+    let feed = |name: &str| out.join("feeds").join(name);
+    publish(&k, release, &feed("full"), Some(4), Some(4), now, Manifest::CheckedLacking)?;
+    let bad = out.join("trees/badfile");
+    fs::create_dir_all(out.join("trees")).map_err(|e| format!("{}: {e}", out.display()))?;
+    let copied = Command::new("cp").arg("-a").arg(release).arg(&bad).status();
+    if !copied.is_ok_and(|s| s.success()) {
+        return Err(format!("copying {} to {}", release.display(), bad.display()));
+    }
+    let dll = bad.join("x86_64/boot/kernel32.dll");
+    let mut bytes = read(&dll)?;
+    let at = bytes.len() / 2;
+    bytes[at] ^= 1;
+    write(&dll, &bytes)?;
+    publish(&k, &bad, &feed("badfile"), Some(4), Some(4), now, Manifest::Unchecked)?;
+    let _ = fs::remove_dir_all(&bad);
+    fs::copy(feed("full").join("1.root.json"), out.join("update-root.json"))
+        .map_err(|e| format!("the shipped root: {e}"))?;
+    report(&format!("installed-disk update feeds in {}", out.display()));
+    Ok(())
+}
+
 fn refresh(k: &Keys, feed: &Path, now: i64) -> Result {
     let Some(c) = current(feed)? else {
         return Err(format!("{}: no feed (no 1.root.json)", feed.display()));
