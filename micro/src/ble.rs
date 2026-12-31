@@ -397,9 +397,7 @@ impl Ble {
         if late(self.smp.until) && self.curving {
             // It is the controller that owes an answer.
             self.restart(self.step(), Code::Silence);
-        } else if late(self.smp.until) || late(self.gatt.until) {
-            self.fail(self.step(), Code::Silence);
-        } else if now >= link.until {
+        } else if late(self.smp.until) || late(self.gatt.until) || now >= link.until {
             self.fail(self.step(), Code::Silence);
         } else if late(self.relax) {
             // It did not ask: a latency that lets it sleep between keys.

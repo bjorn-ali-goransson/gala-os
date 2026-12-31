@@ -67,8 +67,10 @@ impl Layout {
         } else if let (Some(level), true) = (&self.alt_gr, modifiers & ALT_GR != 0) {
             *level.get(n)?
         } else {
-            // Caps Lock is for letters alone.
-            let caps = modifiers & CAPS != 0 && self.plain.get(n)?.is_alphabetic();
+            // Caps Lock is for letters alone: Latin-1's, as Unicode's tables
+            // are larger than all the rest here.
+            let letter = matches!(self.plain.get(n)?, 'a'..='z' | 'à'..='ö' | 'ø'..='þ');
+            let caps = modifiers & CAPS != 0 && letter;
             *(if shift != caps { &self.shifted } else { &self.plain }).get(n)?
         };
         (c != '\0').then_some(c)

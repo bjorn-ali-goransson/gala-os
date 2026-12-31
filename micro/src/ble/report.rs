@@ -113,6 +113,12 @@ fn bits(data: &[u8], at: usize, size: usize) -> u32 {
     (0..size).fold(0, |v, n| v | bit(at + n) << n)
 }
 
+impl Default for Map {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Map {
     pub const fn new() -> Self {
         const FIELD: Field =

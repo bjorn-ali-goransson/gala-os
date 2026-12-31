@@ -67,6 +67,12 @@ fn double(block: Block) -> Block {
     ((n << 1) ^ if n >> 127 == 1 { 0x87 } else { 0 }).to_be_bytes()
 }
 
+impl Default for Calc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Calc {
     pub const fn new() -> Self {
         Calc {

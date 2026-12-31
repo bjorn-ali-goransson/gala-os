@@ -4,6 +4,8 @@
 
 #[path = "common/keyboard.rs"]
 mod keyboard;
+#[path = "common/term.rs"]
+mod term;
 
 use gala_micro::ble::crypto::{self, Calc, Goal, on_curve};
 use gala_micro::ble::hci::Hci;
@@ -11,6 +13,10 @@ use gala_micro::ble::keys::US;
 use gala_micro::ble::report::{Down, Light, Map};
 use gala_micro::ble::say::{Code, Event, Show, Step};
 use gala_micro::ble::{Ble, Bond};
+use gala_micro::kernel::{KERNEL32, Kernel, Platform};
+use gala_micro::linux::{self, Program};
+use gala_micro::mem::{CodeCache, PAGE};
+use gala_micro::store::{Files, ROOT, Store};
 use keyboard::{
     Block, Fault, KEYS, Keyboard, LIGHT, MAP, MAP_AT, Radio, Rng, attributes, point, shared,
 };
@@ -1050,6 +1056,142 @@ fn a_short_read() {
     }
     assert_eq!(w.read(), b"abcdefghijklmnop");
     assert!(w.log.iter().any(|e| matches!(e, Event::Gap("keys nobody has read in time", _))));
+}
+
+// --- Into programs --------------------------------------------------------------------------------------
+
+/// A terminal whose keys come over the radio: each one is pressed when the
+/// program waits and has read the one before, half a second ago.
+struct Typist<'a> {
+    term: &'a mut term::Term,
+    world: World,
+    keys: &'a [(u8, u8)],
+    read: bool,
+    due: u64,
+}
+
+impl Platform for Typist<'_> {
+    fn now(&mut self) -> u64 {
+        self.term.now()
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.term.write(bytes);
+    }
+    fn idle(&mut self, until: Option<u64>) {
+        let Some((&(modifiers, key), rest)) = self.keys.split_first() else {
+            return self.term.idle(until);
+        };
+        self.term.now = until.map_or(self.due, |u| u.min(self.due)).max(self.term.now);
+        self.world.wait(200 * MS);
+        if self.read && self.term.now >= self.due {
+            self.world.press(modifiers, key);
+            (self.keys, self.read) = (rest, false);
+        }
+    }
+    fn read(&mut self, buf: &mut [u8]) -> usize {
+        let answers = self.term.read(buf);
+        if answers > 0 {
+            return answers;
+        }
+        let n = self.world.ble.read(self.world.now, buf);
+        if n > 0 {
+            (self.read, self.due) = (true, self.term.now + 500 * MS);
+        }
+        n
+    }
+    fn answers(&mut self) -> bool {
+        true
+    }
+    fn memory(&mut self, name: &str, used: usize, total: usize) {
+        self.term.memory(name, used, total);
+    }
+}
+
+/// A program that is not in the repository, or None and why.
+fn program(name: &str, variable: &str) -> Option<Vec<u8>> {
+    let here = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/micro/");
+    let path = std::env::var_os(variable).unwrap_or_else(|| format!("{here}{name}").into());
+    let file = std::fs::read(&path).ok();
+    if file.is_none() {
+        eprintln!("skipped: there is no {path:?} ({variable})");
+    }
+    file
+}
+
+/// Typed on the keyboard, a line reaches Microsoft Edit; its menu opens
+/// with Alt+F, Ctrl+S saves, Ctrl+Q leaves.
+#[test]
+fn it_types_into_edit() {
+    let Some(exe) = program("edit.exe", "GALA_EDIT_EXE") else { return };
+    let keys = [
+        (SHIFT, 0x0b), // H
+        (0, 0x0c),     // i
+        (0, 0x28),     // Enter
+        (0, 0x1b),     // x
+        (0, 0x52),     // Up
+        (0, 0x4d),     // End
+        (SHIFT, 0x1e), // !
+        (ALT, 0x09),   // the File menu
+        (0, 0x29),     // Escape
+        (0, 0x29),
+        (CTRL, 0x16), // Ctrl+S
+        (CTRL, 0x14), // Ctrl+Q
+    ];
+    let mut term = term::Term::new();
+    let mut run = |keys: &[(u8, u8)]| {
+        term = term::Term::new();
+        let mut typist = Typist { term: &mut term, world: typing(), keys, read: true, due: 0 };
+        let mut pool = vec![[0u8; PAGE]; 105];
+        let mut kernel = Kernel::new(&mut pool, &mut typist).limit(400_000_000);
+        kernel.dll(KERNEL32).args("notes.txt");
+        let run = std::panic::AssertUnwindSafe(|| kernel.run("edit.exe", &exe));
+        let outcome = match std::panic::catch_unwind(run) {
+            Ok(outcome) => Some(outcome),
+            Err(e) if e.is::<term::Waiting>() => None,
+            Err(e) => std::panic::resume_unwind(e),
+        };
+        (outcome, term.screen())
+    };
+    let (_, screen) = run(&keys[..8]);
+    assert!(screen.contains("Save        Ctrl+S"), "{screen}");
+    let (_, screen) = run(&keys[..11]);
+    assert!(screen.contains("1 │ Hi! ") && screen.contains("2 │ x "), "{screen}");
+    assert!(!screen.contains('*'), "not saved: {screen}");
+    let (outcome, screen) = run(&keys);
+    assert_eq!(outcome.expect("it does not end").status, 0, "{screen}");
+}
+
+/// The same for BusyBox's vi: insert, Escape, arrows, `:wq`.
+#[test]
+fn it_types_into_vi() {
+    let Some(file) = program("busybox", "GALA_MICRO_BUSYBOX") else { return };
+    let keys = [
+        (0, 0x12),     // o
+        (SHIFT, 0x19), // V
+        (0, 0x0c),     // i
+        (0, 0x29),     // Escape
+        (0, 0x52),     // Up
+        (0, 0x1b),     // x
+        (SHIFT, 0x33), // :
+        (0, 0x1a),     // w
+        (0, 0x14),     // q
+        (0, 0x28),     // Enter
+    ];
+    let mut term = term::Term::new();
+    let mut typist = Typist { term: &mut term, world: typing(), keys: &keys, read: true, due: 0 };
+    let mut drive: Store<'static, 4096> = Store::new();
+    drive.add("/hello.txt", b"one\n").unwrap();
+    let mut pool = vec![[0u8; PAGE]; 100];
+    let program =
+        Program { args: &["vi", "hello.txt"], limit: 200_000_000, ..Program::new("vi", &file) };
+    let cache = Some(&mut CodeCache::new());
+    let outcome = linux::run(&mut pool, cache, &mut typist, &mut drive, &program);
+    assert_eq!(outcome.status, 0);
+    let mut saved = [0; 32];
+    let file = drive.child(ROOT, b"hello.txt", false).unwrap();
+    let n = drive.read(file, 0, &mut saved);
+    // Up from the end of "Vi" is the second letter of "one".
+    assert_eq!(saved[..n].escape_ascii().to_string(), "oe\\nVi\\n");
 }
 
 // --- Hostile ------------------------------------------------------------------------------------------
