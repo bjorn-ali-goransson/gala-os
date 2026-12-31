@@ -368,7 +368,7 @@ alone prints the usage.
 | `build` | kernel, DLLs, programs, `target/<profile>/gala-os.iso` |
 | `run [--headless]` | build, then boot in QEMU (UEFI) with the serial log on stdio |
 | `test` | `stub-audit`, host unit tests, `x64emu-decode-check`, `alloc-audit`, `um-test`, `um-test --interp`, `replay-test`, `wasm-test` (not with `--no-wasm`), then every boot scenario not in `PENDING` or `MANUAL` |
-| `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those |
+| `boot-test [filter]` | boot scenarios only; a filter matches names containing it, `name$` exactly that one, `a,b,c` exactly those (bare names: `a$,b$` matches nothing) |
 | `export-tests` | copy the built test programs and DLLs to `user/bin/`, then remake derived test data |
 | `binaries [--build]` | check `user/binaries.txt` (what makes each checked-in binary export-tests does not) against the tree; `--build` runs every build script it names ("Checked-in binaries") |
 | `gen-trace` | generate the wrapper of every vtable slot of gala's DLLs ("Generated code") |
@@ -1106,16 +1106,24 @@ image, what the image must hold afterwards).
   `nvme,serial=gala0`); such scenarios boot alone and not in gala-um.
   A driver change runs the scenarios of each controller
   (`disk_test,disk_test_ahci,disk_test_nvme`, their `disk_reset*`,
-  `persist_test,persist_nvme`, and `multi_disk_test`, which has all
-  three at once).
+  `persist_test,persist_nvme`, `disk_stress*` (eight threads at once,
+  by interrupt and with `diskpoll`), and `multi_disk_test` and
+  `multi_disk_controllers`, which have every controller and several
+  disks per controller at once). The `disk_stress*` scenarios print
+  their reads' microseconds and KiB/s, and the end-of-run `disk 0:`
+  line the most requests the disk had at once: read them, nothing
+  asserts them.
 - More than one disk: `EXTRA_DISKS` gives a disk scenario disks after
   its own (controller, size, setup, check; `<iso>.disk<n>.img`, sparse,
   deleted after a pass and kept after a failure as the first is). QEMU
   gets them in that order, each with drive `d<n>` (an AHCI one on a
-  controller `ahci<n>` of its own, an NVMe one with serial `gala<n>`),
-  and the kernel numbers virtio-blk first, then NVMe, then AHCI, each
-  in PCI order, so the scenario's expected lines can name each disk's
-  number. A machine snapshot keeps one disk: xtask refuses to take one
+  controller `ahci<n>` of its own, an NVMe one on `nvme<n>` with serial
+  `gala<n>`; `Controller::AhciPort(m, p)` puts one on port p of disk
+  m's AHCI controller, `Controller::NvmeNamespace(m, id)` makes it
+  namespace id of disk m's NVMe controller, `nvme-ns`), and the kernel
+  numbers virtio-blk first, then NVMe (each controller's namespaces by
+  id), then AHCI (each HBA's ports by number), controllers in PCI
+  order, so the scenario's expected lines can name each disk's number. A machine snapshot keeps one disk: xtask refuses to take one
   of such a scenario.
 - `setup` and `check` see an image of up to 64 MiB whole, of a larger
   one only its first MiB. A larger disk with a layout of its own (a GPT

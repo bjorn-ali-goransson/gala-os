@@ -963,6 +963,8 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("mbr_partition_test", "ntdll.dll", "Windows/System32"),
     ("mbr_partition_test", "kernel32.dll", "Windows/System32"),
     ("multi_disk_test", "ntdll.dll", "Windows/System32"),
+    ("disk_stress", "ntdll.dll", "Windows/System32"),
+    ("disk_stress", "kernel32.dll", "Windows/System32"),
     ("multi_disk_test", "kernel32.dll", "Windows/System32"),
     ("persist_test", "ntdll.dll", "Windows/System32"),
     ("persist_test", "kernel32.dll", "Windows/System32"),
@@ -4481,6 +4483,7 @@ const USER_PROGRAMS: &[&str] = &[
     "partition_test",
     "mbr_partition_test",
     "multi_disk_test",
+    "disk_stress_test",
     "rtl_test",
     "gui_test",
     "paint_thread_test",
@@ -12543,6 +12546,32 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // HW step 1, every disk: multi_disk_test's four marked disks
+        // where a machine has several per controller (EXTRA_DISKS): A and
+        // B namespaces 1 and 2 of one NVMe controller, C and D ports 0
+        // and 1 of one AHCI controller, beside two unmarked disks (a
+        // second NVMe controller, port 3 of the AHCI one). The kernel
+        // numbers NVMe controllers first, each one's namespaces by id,
+        // then AHCI controllers, each one's ports by number, controllers
+        // in PCI order. As SYSTEM.
+        name: "multi_disk_controllers",
+        cmdline: "qemu_exit as=system run=multi_disk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "2 namespaces driven, completions by MSI-X",
+            "namespace 2, 49152 sectors (24 MiB), queue depth 8, MSI-X entry 2: disk 1",
+            "3 ports driven, completions by MSI",
+            "port 3 (AHCI 1.0), QEMU HARDDISK",
+            "disk: 6 disks: 0 NVMe (16 MiB), 1 NVMe (24 MiB), 2 NVMe (8 MiB), 3 AHCI (32 MiB), 4 AHCI (40 MiB), 5 AHCI (8 MiB)",
+            "multi_disk_test: disk A is PhysicalDrive0",
+            "multi_disk_test: disk B is PhysicalDrive1",
+            "multi_disk_test: disk C is PhysicalDrive3",
+            "multi_disk_test: disk D is PhysicalDrive4",
+            "multi_disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // R1 invariant 4: disk_test with the device reset under the
         // driver at the third request; the driver sets it up again and
         // posts the request again (DISK_SCENARIOS checks the sectors).
@@ -12593,6 +12622,77 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "disk: NVMe at ",
             "disk: the device was reset or gave up; setting it up again",
             "disk_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // HW step 1: disk_stress_test, eight threads reading and writing
+        // the disk at once, on virtio-blk (queue depth 1, polled): the
+        // baseline the other controllers' numbers are read against.
+        name: "disk_stress",
+        cmdline: "qemu_exit as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "(16 MiB), polled, queue depth 1: disk 0",
+            "disk_stress_test: 1 thread: 512 reads of 4 KiB",
+            "disk_stress_test: 8 threads: 4096 reads of 4 KiB",
+            "disk_stress_test: ok",
+            "disk 0: completions polled, queue depth 1",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_stress on AHCI: completions by MSI, NCQ (READ/WRITE FPDMA
+        // QUEUED) eight deep.
+        name: "disk_stress_ahci",
+        cmdline: "qemu_exit as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "port driven, completions by MSI",
+            "queue depth 8 (NCQ): disk 0",
+            "disk_stress_test: 8 threads: 4096 reads of 4 KiB",
+            "disk_stress_test: ok",
+            "disk 0: completions MSI, queue depth 8",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_stress_ahci with completions polled (`diskpoll`): the
+        // numbers to compare with the interrupt's.
+        name: "disk_stress_ahci_poll",
+        cmdline: "qemu_exit diskpoll as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "completions polled (diskpoll)",
+            "disk_stress_test: ok",
+            "disk 0: completions polled, queue depth 8",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_stress on NVMe: completions by MSI-X (an entry per
+        // namespace's completion queue), eight commands outstanding.
+        name: "disk_stress_nvme",
+        cmdline: "qemu_exit as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "namespace driven, completions by MSI-X",
+            "queue depth 8, MSI-X entry 1: disk 0",
+            "disk_stress_test: 8 threads: 4096 reads of 4 KiB",
+            "disk_stress_test: ok",
+            "disk 0: completions MSI-X, queue depth 8",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // disk_stress_nvme with completions polled (`diskpoll`).
+        name: "disk_stress_nvme_poll",
+        cmdline: "qemu_exit diskpoll as=system run=disk_stress_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "completions polled (diskpoll)",
+            "disk_stress_test: ok",
+            "disk 0: completions polled, queue depth 8",
             "exited with status 0x00000000",
         ],
     },
@@ -21396,6 +21496,11 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("disk_test_nvme", "disk_test"),
     ("disk_reset_nvme", "disk_test"),
     ("persist_nvme", "persist_test"),
+    ("multi_disk_controllers", "multi_disk_test"),
+    ("disk_stress_ahci", "disk_stress"),
+    ("disk_stress_ahci_poll", "disk_stress"),
+    ("disk_stress_nvme", "disk_stress"),
+    ("disk_stress_nvme_poll", "disk_stress"),
     ("wlan_persist", "wlan_connect_test"),
     ("wifi_none", "wifi_cli"),
     ("wifi_trial", "wifi_cli"),
@@ -31107,6 +31212,11 @@ enum Controller {
     /// has the CD).
     Ahci,
     Nvme,
+    /// An ATA disk on port `.1` of the AHCI controller disk `.0` added
+    /// (an extra disk's: EXTRA_DISKS).
+    AhciPort(usize, u8),
+    /// Namespace `.1` (`nvme-ns`) of the NVMe controller disk `.0` added.
+    NvmeNamespace(usize, u32),
     /// A USB stick (`usb-storage`) on its own xHCI controller: the
     /// hardware report's stick (HWREPORT_SCENARIOS).
     UsbStorage,
@@ -31122,6 +31232,11 @@ const DISK_CONTROLLERS: &[(&str, Controller)] = &[
     ("amd_iommu_nvme", Controller::Nvme),
     ("disk_reset_nvme", Controller::Nvme),
     ("persist_nvme", Controller::Nvme),
+    ("multi_disk_controllers", Controller::Nvme),
+    ("disk_stress_ahci", Controller::Ahci),
+    ("disk_stress_ahci_poll", Controller::Ahci),
+    ("disk_stress_nvme", Controller::Nvme),
+    ("disk_stress_nvme_poll", Controller::Nvme),
     ("hwreport_uefi", Controller::UsbStorage),
     ("hwreport_bios", Controller::UsbStorage),
 ];
@@ -31161,7 +31276,13 @@ fn add_disk(cmd: &mut Command, path: &Path, controller: Controller, boots: bool,
             .arg("-device")
             .arg(format!("ide-hd,drive=d{n},bus=ahci{n}.0{index}")),
         Controller::Nvme => {
-            cmd.arg("-device").arg(format!("nvme,serial=gala{n},drive=d{n}{index}"))
+            cmd.arg("-device").arg(format!("nvme,id=nvme{n},serial=gala{n},drive=d{n}{index}"))
+        }
+        Controller::AhciPort(of, port) => {
+            cmd.arg("-device").arg(format!("ide-hd,drive=d{n},bus=ahci{of}.{port}{index}"))
+        }
+        Controller::NvmeNamespace(of, nsid) => {
+            cmd.arg("-device").arg(format!("nvme-ns,drive=d{n},bus=nvme{of},nsid={nsid}"))
         }
         // A stick on a USB 3 port, as one plugged into a laptop's.
         Controller::UsbStorage => cmd
@@ -31232,6 +31353,16 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: |_| {},
         check: partition_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        // Disk A of multi_disk_controllers' six (the others: EXTRA_DISKS).
+        name: "multi_disk_controllers",
+        size: 16 << 20,
+        host_mib: None,
+        setup: |i| multi_disk_mark(i, b'A'),
+        check: multi_disk_unpartitioned,
         earlier_boots: &[],
         earlier_fail: false,
     },
@@ -31336,6 +31467,51 @@ const DISK_SCENARIOS: &[DiskScenario] = &[
         host_mib: None,
         setup: disk_test_setup,
         check: disk_test_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_ahci",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_ahci_poll",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_nvme",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
+        earlier_boots: &[],
+        earlier_fail: false,
+    },
+    DiskScenario {
+        name: "disk_stress_nvme_poll",
+        size: 16 << 20,
+        host_mib: None,
+        setup: disk_stress_setup,
+        check: disk_stress_check,
         earlier_boots: &[],
         earlier_fail: false,
     },
@@ -31993,7 +32169,69 @@ const EXTRA_DISKS: &[(&str, &[ExtraDisk])] = &[
             },
         ],
     ),
+    (
+        // Disk 0 (A) is namespace 1 of NVMe controller nvme0
+        // (DISK_CONTROLLERS).
+        "multi_disk_controllers",
+        &[
+            // B: namespace 2 of the same controller.
+            ExtraDisk {
+                controller: Controller::NvmeNamespace(0, 2),
+                size: 24 << 20,
+                setup: |i| multi_disk_mark(i, b'B'),
+                check: |i| {
+                    multi_disk_partitioned(
+                        i,
+                        1 << 20,
+                        b"written by multi_disk_test to disk B's partition 1",
+                    )
+                },
+            },
+            // C: port 0 of AHCI controller ahci2.
+            ExtraDisk {
+                controller: Controller::Ahci,
+                size: 32 << 20,
+                setup: |i| multi_disk_mark(i, b'C'),
+                check: |i| {
+                    multi_disk_partitioned(
+                        i,
+                        2 << 20,
+                        b"written by multi_disk_test to disk C's partition 1",
+                    )
+                },
+            },
+            // D: port 1 of ahci2.
+            ExtraDisk {
+                controller: Controller::AhciPort(2, 1),
+                size: 40 << 20,
+                setup: |i| multi_disk_mark(i, b'D'),
+                check: multi_disk_unpartitioned,
+            },
+            // Unmarked (the program leaves them alone): a second NVMe
+            // controller, and port 3 of ahci2 (port 2 empty).
+            ExtraDisk {
+                controller: Controller::Nvme,
+                size: 8 << 20,
+                setup: |_| {},
+                check: untouched,
+            },
+            ExtraDisk {
+                controller: Controller::AhciPort(2, 3),
+                size: 8 << 20,
+                setup: |_| {},
+                check: untouched,
+            },
+        ],
+    ),
 ];
+
+/// A disk nothing may write: still zeros.
+fn untouched(image: &[u8]) -> Result {
+    match image.iter().position(|&b| b != 0) {
+        None => Ok(()),
+        Some(at) => Err(format!("a disk no program writes was written (byte {at})")),
+    }
+}
 
 /// A disk `gala setup` erased and installed onto (its first MiB): a
 /// protective MBR, a GPT whose entry 1 is an EFI system partition and
@@ -32092,6 +32330,35 @@ fn multi_disk_partitioned(image: &[u8], at: usize, text: &[u8]) -> Result {
 fn disk_test_setup(image: &mut [u8]) {
     let text = b"gala disk_test sector 1";
     image[512..512 + text.len()].copy_from_slice(text);
+}
+
+/// disk_stress_test's disk: its mark at the start of sector 0.
+fn disk_stress_setup(image: &mut [u8]) {
+    let text = b"gala disk_stress_test disk";
+    image[..text.len()].copy_from_slice(text);
+}
+
+/// What disk_stress_test leaves: its mark, generation 2 of its pattern in
+/// every 4 KiB block from 1 MiB to 9 MiB, and zeros elsewhere.
+fn disk_stress_check(image: &[u8]) -> Result {
+    let text = b"gala disk_stress_test disk";
+    if !image.starts_with(text) || image[text.len()..1 << 20].iter().any(|&b| b != 0) {
+        return Err("disk_stress_test's disk changed outside its region".into());
+    }
+    for (block, data) in image[1 << 20..9 << 20].chunks_exact(4096).enumerate() {
+        for (i, w) in data.chunks_exact(4).enumerate() {
+            let want = (block as u32) << 16 ^ 2 << 12 ^ (i as u32).wrapping_mul(0x9e37_79b9);
+            if u32::from_le_bytes([w[0], w[1], w[2], w[3]]) != want {
+                return Err(format!(
+                    "block {block} of disk_stress_test's region does not hold its second pattern"
+                ));
+            }
+        }
+    }
+    if image[9 << 20..].iter().any(|&b| b != 0) {
+        return Err("disk_stress_test's disk was written past its region".into());
+    }
+    Ok(())
 }
 
 /// A sector with `entries` (boot indicator, type, first LBA, sectors) in

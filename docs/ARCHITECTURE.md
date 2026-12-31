@@ -3804,8 +3804,10 @@ or a GICv2m frame, which gala has no driver for): `allocate` fails with
 virtio queues ask for no interrupts by default; `ModernDevice::route_queue`
 points a queue at an MSI-X entry (queue_msix_vector, read back: a
 device that cannot use it answers NO_VECTOR, `InitError::VectorRefused`)
-and clears the queue's NO_INTERRUPT hint. No driver of gala's uses it
-yet (they all still poll); `pcitest=msix` does, on a virtio-rng (the
+and clears the queue's NO_INTERRUPT hint. No virtio driver of gala's
+uses it yet (they poll); the NVMe driver routes its completion queues'
+entries through `Msix` and the AHCI driver its MSI through `Msi`
+("Disk"); `pcitest=msix` does, on a virtio-rng (the
 scenarios `msix_test` on q35 and `pci_ports` on i440fx). The first
 driver to take its interrupts this way is to be the AMD driver's IH
 (ROADMAP AMD, A5).
@@ -15995,24 +15997,30 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   of data. A request is the 16-byte header (type IN/OUT/FLUSH, sector),
   the data and a status byte.
 - **The disks and their numbers** (`disk::Backend`, `disk::init`):
-  every virtio-blk function, then every NVMe controller's namespace 1,
-  then every AHCI HBA's first ATA disk, each kind in PCI order (each
+  every virtio-blk function, then every NVMe controller's active
+  namespaces (by namespace id), then every AHCI HBA's ports with an ATA
+  disk (by port number), each kind's controllers in PCI order (each
   driver's `find`, then its `start` or `probe` per device), numbered
   from 0 in that order, at most `disk::MAX_DISKS` (16: the
   `\\.\PhysicalDrive0` to 15 installers look at; one more is logged and
-  left alone). The order is stable for a machine whose devices do not
-  move, as Windows' disk numbers are, and it is gala's own (Windows
-  documents no order). Each disk found is logged with its number
-  (`disk: <kind> at <PCI address> ...: disk N`: model, serial,
-  firmware, sectors, MiB; NVMe also its version, write cache and bytes
-  per command), then the whole list once (`disk: 4 disks: 0 virtio-blk
-  (16 MiB), 1 virtio-blk (24 MiB), 2 NVMe (32 MiB), 3 AHCI (40 MiB)`, or
-  `disk: no disk`). A device that is found but not usable says why
-  (`disk: NVMe at ...: not usable: ...`, `disk: AHCI at ...: no ATA
-  disk`) and gets no number. NVMe's queues have 8 entries, fewer only
-  where CAP.MQES allows fewer (0xffff, 65536 entries, included);
-  MQES 0, which the specification calls invalid, refuses the controller
-  (`CAP.MQES 0 is invalid`). The AHCI and NVMe drivers need the
+  left alone) on at most 16 controllers. The order is stable for a
+  machine whose devices do not move, as Windows' disk numbers are, and
+  it is gala's own (Windows documents no order; `multi_disk_test` and
+  `multi_disk_controllers` find their disks by marks, never by number,
+  and their scenarios expect gala's order). Each controller and each
+  disk found is logged (`disk: NVMe at <PCI address> (NVMe 1.4), <model>
+  serial ... firmware ..., N KiB per command, 2 namespaces driven,
+  completions by MSI-X`, then `disk: NVMe at ... namespace 2, 49152
+  sectors (24 MiB), queue depth 8, MSI-X entry 2: disk 1`; `disk: AHCI
+  at ... (AHCI 1.0), 3 ports driven, completions by MSI`, then `disk:
+  AHCI at ... port 1 (AHCI 1.0), <model> serial ... firmware ..., S
+  sectors (M MiB), queue depth 8 (NCQ): disk 4`; virtio-blk's line ends
+  `polled, queue depth 1: disk N`), then the whole list once (`disk: 4
+  disks: 0 virtio-blk (16 MiB), 1 virtio-blk (24 MiB), 2 NVMe (32 MiB),
+  3 AHCI (40 MiB)`, or `disk: no disk`). A device or namespace that is
+  found but not usable says why (`disk: NVMe at ...: not usable: ...`,
+  `namespace N not driven: ...`, `disk: AHCI at ...: no ATA disk`) and
+  gets no number. The AHCI and NVMe drivers need the
   calibrated clock for the specifications' timeouts (without it they are
   not looked for, logged). Both are generic over `disk::hw::Platform`
   (32-bit register access, DMA memory, a clock; the kernel's is
@@ -16020,36 +16028,104 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   which fences before every register write so a doorbell follows the
   memory it announces), and their host unit tests run them against
   models of the controllers that assert the specifications' order of
-  operations.
+  operations (out-of-order completions included: the models hold
+  commands and end them in the order a test says).
+- **Completions by interrupt** (`disk::Controller`): an NVMe
+  controller's MSI-X (`arch::msix::Msix`) has entry *i* for namespace
+  *i*'s completion queue (Create I/O Completion Queue with IEN and that
+  vector; entries 1 to 8, `msix::MAX_ROUTED`; the admin queue's entry 0
+  is left masked: admin commands are polled at setup and reset), an
+  AHCI HBA's MSI (`arch::msix::Msi`, one message: GHC.IE and each
+  driven port's PxIE for D2H, SDB, DMA setup, PIO setup and the error
+  bits). Both go through interrupt remapping when the IOMMU's is on
+  ("DMA remapping (AMD-Vi)"). The interrupt's callback (one per
+  controller, `on_interrupt_of::<C>`) counts it and wakes every thread
+  waiting on that controller; the woken threads look at the device
+  themselves, under its lock. Where no interrupt can be set up the
+  controller's completions are polled and the line says why (`no MSI
+  capability (its INTx line's routing is in the ACPI _PRT, which gala
+  does not read)`, `no MSI-X`, `its MSI could not be set up`, aarch64's
+  `allocate` failing); `diskpoll` on the command line polls every
+  controller (`completions polled (diskpoll)`), the comparison the
+  `disk_stress_*_poll` scenarios print. virtio-blk is polled (one
+  request at a time).
+- **Requests in flight** (`disk::request`): each disk has up to
+  `disk::DEPTH` (8) slots, its queue depth: NVMe's is the smaller of 8
+  and its queue's entries less one (CAP.MQES; queues of 16 entries),
+  AHCI's with NCQ (CAP.SNCQ and IDENTIFY word 76 bit 8) the smallest of
+  8, CAP.NCS + 1 and IDENTIFY word 75 + 1 (READ/WRITE FPDMA QUEUED, the
+  tag the slot), without NCQ 1. A request takes a free slot (an atomic
+  bitmap; with none free the caller yields), notes its thread as the
+  slot's waiter, posts its command under the controller's `IrqMutex`,
+  and waits: asleep (`sched::prepare_wait`, then a look at the slot
+  under the lock, then `wait`) until the interrupt wakes it, or polling
+  and yielding between looks on a polled controller. Every look services
+  the whole controller: a reset when the device needs one, then each
+  disk's completions (NVMe's by phase tag, cid = slot | sequence << 4;
+  AHCI's from PxCI and PxSACT after PxIS and IS are cleared), waking
+  each finished slot's waiter. A waiter asleep looks by itself after
+  `WATCHDOG_MS` (1 s): how a reset under the driver, a timeout or a lost
+  interrupt is found; a completion found so is counted and warned
+  (`disk N: a completion found after 1000 ms without its interrupt`).
+  An AHCI non-queued command (FLUSH CACHE EXT, and every command
+  without NCQ) waits for no queued one outstanding and the reverse (the
+  disk answers Busy and the caller tries again after a yield).
+- **Errors and resets**: an error status fails that request only; a
+  queued AHCI command's error aborts every queued one outstanding
+  (ATA's NCQ error recovery): they are marked lost, the port is reset
+  (COMRESET, section 6.2.2.1), and as many commands as were outstanding
+  then run non-queued, so the failing one fails by itself. A device
+  reset under the driver (NVMe CC.EN or CSTS.CFS, an AHCI HBA reset or
+  a port's fatal error) or a command past its timeout sets the device up
+  again (`disk: the device was reset or gave up; setting it up again
+  (disk N)`, with the registers and the commands outstanding), and
+  every slot it had outstanding is lost: its owner posts it again
+  (invariant 4), up to 3 times.
+- **The handover** (`disk::quiesce`, called beside
+  `arch::virtio::reset_all`): each controller stopped before the next
+  kernel's image runs (NVMe CC.EN = 0, AHCI ports' ST and FRE off and
+  GHC.IE clear) and its interrupt dropped, so no DMA of the old kernel's
+  is in flight when the next one takes the memory; a controller whose
+  lock is held then is left running, logged.
 - `disk::nvme` (NVM Express Base and NVM Command Set specifications):
-  class 01/08 prog-if 02, BAR0 (0x2000 bytes: the registers and two
-  queue pairs' doorbells; a CAP.DSTRD that puts them further is
-  refused). Setup: CC.EN = 0 and CSTS.RDY = 0 within CAP.TO (whatever a
-  firmware or a previous kernel left running stops here), an admin
-  queue pair of up to 8 entries, enable, Identify Controller and
-  Identify Namespace 1, Set Features (one I/O queue pair), Create I/O
-  Completion Queue (contiguous, no interrupts) and Submission Queue. Only
-  4 KiB pages (CAP.MPSMIN 0), 512-byte blocks without metadata (another
-  LBA format is refused with what it is), namespace 1. I/O: Read, Write
-  and Flush (only with a volatile write cache, VWC) on namespace 1, the
-  data in one 64 KiB buffer described by PRP1, PRP2 or a PRP list
+  class 01/08 prog-if 02, BAR0 (0x2000 bytes: the registers and the
+  doorbells; a CAP.DSTRD that leaves no room for two queue pairs' is
+  refused, and namespaces whose pair's doorbells fall outside are not
+  driven, logged). Setup: CC.EN = 0 and CSTS.RDY = 0 within CAP.TO
+  (whatever a firmware or a previous kernel left running stops here),
+  an admin queue pair of up to 16 entries, enable, Identify Controller,
+  the active namespace list (CNS 02h; a controller that refuses it is
+  looked at by id, 1 to NN, logged), Identify Namespace for each (up
+  to 8), Set Features Number of Queues (one I/O queue pair per
+  namespace; fewer given drive fewer namespaces, logged), then per
+  namespace Create I/O Completion Queue (contiguous, its MSI-X entry
+  when there is one) and Submission Queue, qid = its index + 1. Queues
+  have 16 entries, fewer only where CAP.MQES allows fewer (0xffff, 65536
+  entries, included); MQES 0, which the specification calls invalid,
+  refuses the controller (`CAP.MQES 0 is invalid`). Only 4 KiB pages
+  (CAP.MPSMIN 0), 512-byte blocks without metadata (a namespace of
+  another LBA format is not driven, with what it is). I/O: Read, Write
+  and Flush (only with a volatile write cache, VWC), each slot's data in
+  its own 64 KiB buffer described by PRP1, PRP2 or its PRP list
   (`nvme::prps`); the transfer is the smaller of 64 KiB and MDTS. A
-  completion is found by its phase tag; an error status is logged with
-  its type, code and the specification's name for it, and fails that
-  request only.
+  completion is found by its phase tag, matched to its slot by its
+  command id (a completion for no outstanding command is logged and
+  dropped); an error status is logged with its type, code and the
+  specification's name for it, and fails that request only.
 - `disk::ahci` (Serial ATA AHCI 1.3.1, ATA/ATAPI Command Set): class
   01/06 prog-if 01, ABAR (BAR5). Setup: GHC.AE, the BIOS/OS handoff when
-  the HBA offers it (CAP2.BOH), then the first implemented port with a
-  device present (PxSSTS.DET 3) and an ATA signature (or none yet) whose
-  IDENTIFY DEVICE answers: its engine stopped (ST then CR, FRE then FR,
+  the HBA offers it (CAP2.BOH), then every implemented port (up to 8)
+  with a device present (PxSSTS.DET 3) and an ATA signature (or none
+  yet) whose IDENTIFY DEVICE answers, each a disk: its engine stopped (ST then CR, FRE then FR,
   500 ms each; an HBA reset if it will not stop), the command list and
   received-FIS area given, FIS receive on, a COMRESET if the device does
   not come ready (FIS receive is on before it, or the device's first
   register FIS that clears BSY is never received), then ST. Ports with
   an ATAPI or other signature (the CD) are left alone, and the HBA is
   not reset at setup. LBA48 is required; only 512-byte logical sectors.
-  I/O: READ/WRITE DMA EXT and FLUSH CACHE EXT in command slot 0, one
-  PRDT entry for a 64 KiB buffer; memory above 4 GiB is refused without
+  I/O: READ/WRITE FPDMA QUEUED with NCQ, else READ/WRITE DMA EXT, and
+  FLUSH CACHE EXT, command slot *i* for the disk's slot *i*, one PRDT
+  entry for its 64 KiB buffer; memory above 4 GiB is refused without
   CAP.S64A. A failed command (PxIS.TFES) is logged with the task file's
   status and error and the port recovered as section 6.2.2.1 says (stop,
   clear, COMRESET if still busy, start).
@@ -16059,12 +16135,16 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   with no disk is `OutOfRange`. The platform's `Storage` trait carries
   the same calls with the disk's number (gala-um and the browser have
   no disk).
-  One request is on each device at a time: a caller takes that disk's
-  turn (an atomic flag; others yield), posts under the device's
-  `IrqMutex`, then polls for completion with the lock dropped between
-  polls and yields, so interrupts stay enabled while the device works;
-  the disks work at once. No device interrupts yet (as for the network
-  card).
+  Requests from several threads are on the device at once, up to its
+  queue depth (above); the lock is held only to post and to look, so
+  interrupts stay enabled while the device works, and the disks work at
+  once. `disk::log_stats` ends a run with a line per disk (`disk 0:
+  completions MSI-X, queue depth 8 (at most 8 at once), R requests (X
+  us each on the device on average), W waits for the disk, I interrupts
+  on its controller (V counted on its vectors), B completions found by
+  the watchdog; ...`); the state dump has each disk's free slots, its
+  requests on the device and the threads waiting on them
+  (OBSERVABILITY).
 - `nt::disk`: disk N is `\Device\HarddiskN\DRN`, linked from
   `\Device\HarddiskN\Partition0` and `\??\PhysicalDriveN` (Win32
   `\\.\PhysicalDriveN`), each named at boot in number order and logged
@@ -16127,8 +16207,17 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   image must hold after the run, checked on the host), and the same on
   AHCI and NVMe (`disk_test_ahci`, `disk_test_nvme`; xtask's
   `DISK_CONTROLLERS` puts a scenario's disk on another controller);
-  `persist_nvme` keeps C: on an NVMe disk across a reboot; host unit
-  tests for the IOCTL outputs, sector checks and both drivers.
+  `persist_nvme` keeps C: on an NVMe disk across a reboot;
+  `disk_stress_test` (eight threads, each with its own handle, writing,
+  reading what another wrote, and writing and reading back at once;
+  then measured reads by one thread and by eight, printed, not
+  asserted) on virtio-blk, AHCI and NVMe (`disk_stress`,
+  `disk_stress_ahci`, `disk_stress_nvme`, and polled with `diskpoll`:
+  `disk_stress_ahci_poll`, `disk_stress_nvme_poll`);
+  `multi_disk_controllers` (multi_disk_test's disks as two namespaces
+  of one NVMe controller and two ports of one AHCI HBA, beside a second
+  NVMe controller and a third port); host unit tests for the IOCTL
+  outputs, sector checks and both drivers.
 - **Partition tables** (`nt::gpt`, pure and host-tested; ROADMAP IN
   step 1): the UEFI specification's GPT (protective MBR, primary header
   and 128-entry array at LBA 1-33, backup array and header at the end,
@@ -16229,18 +16318,16 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partitions are `\Device\HarddiskVolume<N>` with these names as links,
   and an open handle keeps the range it was opened with across a new
   table.
-- Limits: no device interrupts and one request in flight per disk (one
-  command slot, one I/O queue entry in use); one disk per controller
-  (an AHCI HBA's first port with an ATA disk, an NVMe controller's
-  namespace 1: another port or namespace is not driven); numbers are
-  given at boot (no hot plug); 512-byte
-  sectors only (a 4Kn disk is refused, logged); no ATAPI, port
-  multipliers or hot plug; a handover does not quiesce the controller
-  (the next kernel stops it before reprogramming it, which a DMA still
-  in flight into the old kernel's memory would precede).
-- TODO: device interrupts, more than one request in flight, every
-  port of an AHCI HBA and every namespace of an NVMe controller, USB
-  mass storage (a USB stick as a disk).
+- Limits: no INTx (an AHCI HBA without MSI is polled: its line's
+  routing is in the ACPI _PRT, which gala does not read); interrupts on
+  aarch64 (no MSI target: polled); virtio-blk polled with one request
+  at a time; at most 8 requests per disk, 8 namespaces per NVMe
+  controller and 8 ports per HBA; all interrupts to the boot CPU;
+  numbers are given at boot (no hot plug); 512-byte sectors only (a 4Kn
+  disk or namespace is refused, logged); no ATAPI or port multipliers.
+- TODO: INTx through the _PRT, 4Kn disks (through the file systems and
+  the geometry IOCTLs' BytesPerSector), USB mass storage (a USB stick
+  as a disk), the owner's laptop's disk.
 
 ### Installing gala onto a disk
 

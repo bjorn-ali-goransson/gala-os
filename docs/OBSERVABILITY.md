@@ -4541,6 +4541,29 @@ always on and cheap:
   kept on (`persist: C:'s disk is disk 1 of 2, ...`). A program that
   finds no `\\.\PhysicalDriveN` it expected reads here whether the
   device was there, was refused, or was numbered otherwise.
+- **Disk completions and queues**: each NVMe and AHCI controller's
+  line says how its completions are noticed (`completions by MSI-X`,
+  `by MSI`, or `polled` with why: `no MSI capability (its INTx line's
+  routing is in the ACPI _PRT, which gala does not read)`, `no MSI-X`,
+  `(diskpoll)`), each disk's line its queue depth (`queue depth 8
+  (NCQ)`, `queue depth 8, MSI-X entry 2`). A completion only the
+  1-second watchdog found warns `disk N: a completion found after 1000
+  ms without its interrupt (K so far; the controller took I
+  interrupts)` (a lost or unrouted interrupt). A reset or timeout names
+  the registers and each command outstanding (`disk: NVMe: <why> (CSTS
+  ..., CC ...; 2 outstanding: slot 0 read LBA ..., ...)`, the same for
+  AHCI with PxCMD/PxIS/PxTFD/PxSERR/PxSACT/PxCI), a failed command its
+  status (`... in slot 3 failed (queued): status 0x51, error 0x04 ...`).
+  The end of a run has a line per disk (`disk 0: completions MSI-X,
+  queue depth 8 (at most 8 at once), R requests (X us each on the
+  device on average), W waits for the disk, I interrupts on its
+  controller (V counted on its vectors), B completions found by the
+  watchdog; N device resets, M requests posted again (all disks)`), the
+  state dump one per disk (`statedump: disk 0: NVMe (completions MSI-X),
+  5 of 8 slots free, 3 on the device; waiting: slot 0: thread 41 ...`):
+  a program stuck on a disk read says there whether its request is on
+  the device and whose it is. `diskpoll` polls every controller, to tell
+  an interrupt's fault from the driver's.
 - **SMP detail** in the boot log: Limine's MP response (count, BSP, each
   APIC id), the MADT's enabled CPUs and which of them the bootloader did
   not start, how long start-up took, CPUs the kernel started itself.

@@ -72,6 +72,11 @@ const WAIT_SITES: &[(&str, &str)] = &[
     // (`tcp::Owner::thread`: the net thread wakes it on each change), and
     // the readiness is looked at again after prepare_wait.
     ("web/bridge.rs", "until"),
+    // A disk request's wait: its slot's waiter is set before the request
+    // is posted, the slot's state looked at under the controller's lock
+    // after prepare_wait (the interrupt wakes every waiter of the
+    // controller), a deadline of WATCHDOG_MS.
+    ("disk/mod.rs", "wait_for_slot"),
     // The selftest of preemption between prepare_wait and wait: its
     // waiter waits for nothing (it takes the wait back itself).
     ("selftest.rs", "waiter"),

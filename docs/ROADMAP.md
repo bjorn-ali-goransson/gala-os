@@ -10765,7 +10765,8 @@ built nightly by `images.yml` beside the other images (WORKFLOW
 downloadable system images carry no report partition and never write
 to their stick. Not yet run on a physical machine. The disk is virtio-blk, NVMe or AHCI (step 1's drivers,
 tested in QEMU: `disk_test_ahci`, `disk_test_nvme`, their resets,
-`persist_nvme`; not yet on a real machine). USB keyboards and mice
+`persist_nvme`, `disk_stress_*`, `multi_disk_controllers`; not yet on
+a real machine). USB keyboards and mice
 work through gala's xHCI driver (item USB, `usb_input`; polled, root
 ports at boot), and a USB Ethernet adapter is the network card where
 there is no virtio-net one (`usb_net`); with neither PS/2 nor USB
@@ -10782,11 +10783,18 @@ owner's laptop):
    report image.
 1. Disks: AHCI (`-device ahci`) and NVMe (`-device nvme`) drivers from
    their published specifications, as disks under gala's file systems
-   and `\\.\PhysicalDrive<n>`. Done in QEMU (ARCHITECTURE "Disk":
-   polled, one request in flight, the first disk found, 512-byte
-   sectors); left: the owner's laptop's disk (its controller's log line
-   is the first check), and what a real disk brings (4Kn formats,
-   interrupts, a second disk).
+   and `\\.\PhysicalDrive<n>`. Done in QEMU (ARCHITECTURE "Disk"):
+   completions by NVMe's MSI-X (an entry per completion queue) and
+   AHCI's MSI, polled where neither can be set up (logged) or with
+   `diskpoll`; up to 8 requests in flight per disk (NVMe queue depth,
+   AHCI NCQ), from several threads at once (`disk_stress_test`); every
+   NVMe namespace and every AHCI port with an ATA disk, on every
+   controller (`multi_disk_controllers`); the controllers quiesced at a
+   handover. Left: the owner's laptop's disk (its controller's line is
+   the first check: `completions by MSI-X`, `queue depth 8`), INTx for
+   an AHCI HBA without MSI (gala reads no ACPI _PRT), 4Kn formats
+   (refused today) through the file systems and the geometry IOCTLs,
+   interrupts on aarch64 (no MSI target).
 2. Input: item USB's xHCI and HID keyboards and mice, done in QEMU;
    left: its device interrupts, hubs (hot plug on the root ports is
    done), and the owner's
