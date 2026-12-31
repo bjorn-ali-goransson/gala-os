@@ -1032,25 +1032,26 @@ export const micro: {
     },
     {
       title: "The free RAM is always on screen",
-      body: "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor connected, programs can have 424 KB.",
+      body: "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 420 KB.",
     },
   ],
   steps: [
     { label: "Windows and Linux programs", status: "works", detail: "in an emulator of the chip" },
     { label: "A monitor", status: "works", detail: "80 by 25 characters over HDMI, in the emulator" },
-    { label: "A Bluetooth keyboard", status: "building", detail: "until then, a script types the demonstration" },
+    { label: "A Bluetooth keyboard", status: "works", detail: "pairs and types into Edit and vi, in the emulator" },
     { label: "A real Pico 2 W", status: "planned" },
     { label: "In your browser", status: "planned", detail: "the same demonstration, typed by you" },
   ],
   needs: [
     "A Raspberry Pi Pico 2 W, powered over USB.",
     "For a monitor, a DVI adapter (such as Adafruit's DVI Sock for the Pico), soldered on, and an HDMI cable.",
-    "For the keyboard to come, one that speaks Bluetooth Low Energy.",
+    "A Bluetooth Low Energy keyboard with a US layout. Without one, a script types the demonstration.",
   ],
   limits: [
     "No real board has run it yet.",
     "It runs one program at a time, in text; there is no desktop.",
     "Edit takes more than a second to draw a typed key.",
+    "The keyboard has to be paired again after the power was off.",
     "There is no image to download yet.",
   ],
 };

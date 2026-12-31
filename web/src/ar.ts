@@ -1056,8 +1056,8 @@ export const ar: Record<string, string> = {
     "تُقرأ صفحات البرنامج من مكانها في الفلاش. ولا تشغل الذاكرةَ إلا الصفحة التي يكتب فيها البرنامج، 4 كيلوبايت في كل مرة.",
   "The free RAM is always on screen":
     "الذاكرة الحرة ظاهرة دائمًا على الشاشة",
-  "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor connected, programs can have 424 KB.":
-    "يعرض السطر الأخير من الشاشة كم بقي حرًا من الـ520 كيلوبايت وكم يستخدم البرنامج أثناء عمله. ومع توصيل شاشة، يتاح للبرامج 424 كيلوبايت.",
+  "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 420 KB.":
+    "يعرض السطر الأخير من الشاشة كم بقي حرًا من الـ520 كيلوبايت وكم يستخدم البرنامج أثناء عمله. ومع شاشة ولوحة مفاتيح، يتاح للبرامج 420 كيلوبايت.",
   "Windows and Linux programs":
     "برامج Windows وLinux",
   "in an emulator of the chip":
@@ -1068,8 +1068,8 @@ export const ar: Record<string, string> = {
     "80 حرفًا في 25 سطرًا عبر HDMI، في المحاكي",
   "A Bluetooth keyboard":
     "لوحة مفاتيح Bluetooth",
-  "until then, a script types the demonstration":
-    "وحتى ذلك الحين، يكتب نصٌّ برمجي العرض التوضيحي",
+  "pairs and types into Edit and vi, in the emulator":
+    "تقترن وتكتب في Edit وvi، في المحاكي",
   "A real Pico 2 W":
     "لوحة Pico 2 W حقيقية",
   "In your browser":
@@ -1084,14 +1084,16 @@ export const ar: Record<string, string> = {
     "لوحة Raspberry Pi Pico 2 W، تتغذى عبر USB.",
   "For a monitor, a DVI adapter (such as Adafruit's DVI Sock for the Pico), soldered on, and an HDMI cable.":
     "وللشاشة، محوّل DVI (مثل DVI Sock من Adafruit للوحة Pico) يُلحم باللوحة، وكابل HDMI.",
-  "For the keyboard to come, one that speaks Bluetooth Low Energy.":
-    "وللوحة المفاتيح القادمة، لوحة تدعم Bluetooth Low Energy.",
+  "A Bluetooth Low Energy keyboard with a US layout. Without one, a script types the demonstration.":
+    "لوحة مفاتيح Bluetooth Low Energy بتخطيط أمريكي. ومن دونها يكتب نصٌّ برمجي العرض التوضيحي.",
   "No real board has run it yet.":
     "لم يعمل بعد على لوحة حقيقية.",
   "It runs one program at a time, in text; there is no desktop.":
     "يشغّل برنامجًا واحدًا في كل مرة، بالنص؛ ولا سطح مكتب فيه.",
   "Edit takes more than a second to draw a typed key.":
     "يحتاج Edit إلى أكثر من ثانية ليرسم حرفًا مكتوبًا.",
+  "The keyboard has to be paired again after the power was off.":
+    "يجب إقران لوحة المفاتيح من جديد بعد انقطاع الطاقة.",
   "There is no image to download yet.":
     "لا توجد صورة للتنزيل بعد.",
   "gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W":
