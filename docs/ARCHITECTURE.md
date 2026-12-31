@@ -3715,7 +3715,12 @@ the allocator (`mm::take_back_boot_memory`, `FrameAllocator::adopt`):
   and bootloader strings, the memory map's entries, the modules'
   `limine_file`s, paths, strings and contents, the processors' records)
   and the boot thread's stack (64 KiB and a page on either side of
-  `arch::hotpatch::boot_stack_top`). Invariant: every pointer `BootInfo`
+  `arch::hotpatch::boot_stack_top`, which `kmain` notes before it calls
+  `kernel_main`: noted there, it would leave out the part of
+  `kernel_main`'s frame above the page it rounds to, and a debug build's
+  frame, which holds `BootInfo` and every temporary, is larger than a
+  page; `BootInfo` outside the range is refused, `the boot information
+  lies outside the boot stack noted`, and nothing is taken back). Invariant: every pointer `BootInfo`
   holds into Limine's memory is listed there, so the list is as
   complete as `BootInfo`; nothing else reads Limine's responses after
   `collect` (which copies what `early_addresses` and `early_rsdp`

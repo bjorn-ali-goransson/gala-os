@@ -1035,7 +1035,15 @@ pub fn bootloader_memory_in_use(
     }
     // A page more than the stack Limine promises on either side: the top
     // `note_boot_stack` recorded is rounded up to a page.
-    note(BootKeep::Stack, top - stack::SIZE - 4096, stack::SIZE + 2 * 4096)?;
+    let (low, high) = (top - stack::SIZE - 4096, top + 4096);
+    // `info` lives in `kernel_main`'s frame on that stack: outside what is
+    // kept, the boot's own facts would be freed (and, in a debug build,
+    // poisoned) under it.
+    let at = info as *const BootInfo as u64;
+    if at < low || at + core::mem::size_of::<BootInfo>() as u64 > high {
+        return Err("the boot information lies outside the boot stack noted (note_boot_stack)");
+    }
+    note(BootKeep::Stack, low, high - low)?;
     Ok(())
 }
 
