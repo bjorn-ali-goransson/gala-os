@@ -24,7 +24,7 @@ pub const SCREEN: Rect = Rect::new(0, 0, 640, 464);
 pub type Proc = Option<unsafe extern "system" fn(Handle, u32, usize, isize) -> isize>;
 
 pub const WM_CREATE: u32 = 1;
-const WM_DESTROY: u32 = 2;
+pub const WM_DESTROY: u32 = 2;
 const WM_MOVE: u32 = 3;
 pub const WM_SIZE: u32 = 5;
 pub const WM_ACTIVATE: u32 = 6;
@@ -43,7 +43,7 @@ const WM_NCCREATE: u32 = 0x81;
 const WM_NCDESTROY: u32 = 0x82;
 const WM_NCLBUTTONDOWN: u32 = 0xa1;
 pub const WM_KEYDOWN: u32 = 0x100;
-const WM_KEYUP: u32 = 0x101;
+pub const WM_KEYUP: u32 = 0x101;
 pub const WM_CHAR: u32 = 0x102;
 const WM_SYSKEYDOWN: u32 = 0x104;
 const WM_SYSKEYUP: u32 = 0x105;
@@ -52,6 +52,8 @@ pub const WM_COMMAND: u32 = 0x111;
 const WM_SYSCOMMAND: u32 = 0x112;
 const SC_MINIMIZE: usize = 0xf020;
 const SC_CLOSE: usize = 0xf060;
+const SC_MOUSEMENU: usize = 0xf090;
+const SC_KEYMENU: usize = 0xf100;
 const WM_TIMER: u32 = 0x113;
 const WM_MOUSEMOVE: u32 = 0x200;
 
@@ -65,6 +67,7 @@ const WS_THICKFRAME: u32 = 0x4_0000;
 pub const WS_DISABLED: u32 = 0x800_0000;
 
 const HTMENU: usize = 5;
+const HTBORDER: usize = 18;
 
 const CLASSES: usize = 6;
 const EXTRA: usize = 8;
@@ -120,6 +123,7 @@ struct Message {
 
 /// MSG.
 #[repr(C)]
+#[derive(Default)]
 pub struct Msg {
     pub window: Handle,
     pub message: u32,
@@ -161,6 +165,8 @@ pub struct Gui {
     /// The last key's character, for TranslateMessage.
     char: u32,
     closed: bool,
+    /// The button that ended a message box.
+    pub answer: i32,
     /// Within `grow`.
     growing: bool,
 }
@@ -249,6 +255,10 @@ fn system_class(name: &[u8]) -> Option<Class> {
     let (proc, background): (Proc, Handle) = match name {
         n if n.eq_ignore_ascii_case(b"msctls_statusbar32") => (Some(status_bar), 16),
         n if n.eq_ignore_ascii_case(b"static") => (Some(static_text), 16),
+        n if n.eq_ignore_ascii_case(b"button") => (Some(button), 16),
+        n if n.eq_ignore_ascii_case(b"edit") => (Some(edit), 6),
+        n if n.eq_ignore_ascii_case(b"combobox") => (Some(combo_box), 16),
+        b"#32770" => (Some(DefDlgProcA), 16),
         _ => return None,
     };
     Some(Class { name: [0; 40], proc, background, icon: 0 })
@@ -280,7 +290,8 @@ fn surround(h: Handle) {
     let Some(w) = object::<Window>(h) else { return };
     if w.style & WS_POPUP != 0 {
         if w.style & WS_CAPTION == WS_CAPTION {
-            menu::frame(w.rect, w.text.get());
+            title::draw(w);
+            menu::frame(w.rect);
         }
         return;
     }
@@ -379,7 +390,7 @@ pub unsafe extern "system" fn CreateWindowExA(
     // SAFETY: the caller's strings.
     let (class_name, text) = unsafe { (bytes(class), bytes(name)) };
     let Some(class_of) = find_class(class_name).or_else(|| system_class(class_name)) else {
-        let known = [&b"BUTTON"[..], b"EDIT", b"COMBOBOX", b"LISTBOX", b"SCROLLBAR"];
+        let known = [&b"LISTBOX"[..], b"SCROLLBAR"];
         if known.iter().any(|k| k.eq_ignore_ascii_case(class_name)) {
             missing("user32.dll!CreateWindowExA: this control");
         }
@@ -509,9 +520,11 @@ fn grow(h: Handle) {
 /// What was over this part of the screen is gone: the windows paint it.
 pub fn uncovered(r: Rect) {
     for h in tops() {
-        surround(h);
-        DrawMenuBar(h);
         let at = client(h);
+        if !r.and(&at).eq(&r) {
+            surround(h);
+            DrawMenuBar(h);
+        }
         invalidate(h, r.moved((-at.left, -at.top)), true);
     }
 }
@@ -576,7 +589,17 @@ pub extern "system" fn SetFocus(h: Handle) -> Handle {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn SetForegroundWindow(h: Handle) -> Bool {
-    object::<Window>(h).is_some().into()
+    if object::<Window>(h).is_none() {
+        return FALSE;
+    }
+    // A dialog gives the focus to its first control, once it has some.
+    let focus = g().focus;
+    if focus == h {
+        SendMessageA(h, WM_SETFOCUS, 0, 0);
+    } else if top_of(focus) != h {
+        SetFocus(h);
+    }
+    TRUE
 }
 
 /// A child goes where it is told; a top-level window has its place from its
@@ -974,6 +997,11 @@ pub fn wait_event() -> Event {
     }
 }
 
+/// The console has gone (`wait_event`).
+pub fn left() -> bool {
+    g().closed
+}
+
 /// Reads what the console has within `wait` (100 ns; negative: ever).
 /// Without a console any more the windows are closed.
 fn type_more(wait: i64) -> bool {
@@ -1010,10 +1038,14 @@ fn type_more(wait: i64) -> bool {
 fn at(p: (i32, i32)) -> (Handle, usize) {
     let Some(mut h) = tops().last() else { return (0, 0) };
     if !client(h).has(p) {
-        let title =
-            object::<Window>(h).is_some_and(|w| w.style & (WS_POPUP | WS_CAPTION) == WS_CAPTION);
-        let hit = if title && p.1 < title::HEIGHT { title::hit(p) } else { HTMENU };
-        return (h, hit);
+        let title = object::<Window>(h)
+            .filter(|w| w.style & WS_CAPTION == WS_CAPTION)
+            .map(|w| title::bar(w));
+        return match title.filter(|bar| bar.has(p)) {
+            Some(bar) => (h, title::hit(&bar, p)),
+            None if object::<Window>(h).is_some_and(|w| w.menu != 0) => (h, HTMENU),
+            None => (h, HTBORDER),
+        };
     }
     while let Some(c) = children(h).filter(|&c| is_visible(c) && client(c).has(p)).last() {
         // HTTRANSPARENT: what only shows something lets the pointer through.
@@ -1042,7 +1074,7 @@ fn happened(event: Event) {
         Event::Nothing => {}
         Event::Key { code, char, extended, shift, alt, control } => {
             g.with = [shift, control, alt];
-            let system = alt && !control;
+            let system = alt && !control || code == 0x79; // F10
             let (down, up) =
                 if system { (WM_SYSKEYDOWN, WM_SYSKEYUP) } else { (WM_KEYDOWN, WM_KEYUP) };
             let l = 1 | isize::from(extended) << 24 | isize::from(alt) << 29;
@@ -1169,12 +1201,24 @@ pub extern "system" fn DefWindowProcA(h: Handle, message: u32, w: usize, l: isiz
             DestroyWindow(h);
             0
         }
+        // Alt+F4 and F10; Alt and a letter.
         WM_SYSKEYDOWN if w == 0x73 => {
-            post(h, WM_SYSCOMMAND, SC_CLOSE, 0, 0); // Alt+F4
+            post(h, WM_SYSCOMMAND, SC_CLOSE, 0, 0);
             0
         }
+        WM_SYSKEYDOWN if w == 0x79 => {
+            post(top_of(h), WM_SYSCOMMAND, SC_KEYMENU, 0, 0);
+            0
+        }
+        WM_SYSCHAR => {
+            post(top_of(h), WM_SYSCOMMAND, SC_KEYMENU, w as isize, 0);
+            0
+        }
+        WM_NCLBUTTONDOWN if w == HTMENU && window.menu != 0 => {
+            SendMessageA(h, WM_SYSCOMMAND, SC_MOUSEMENU | HTMENU, l)
+        }
         WM_NCLBUTTONDOWN if w == title::HTCLOSE => {
-            if closes() {
+            if closes(title::bar(window)) {
                 SendMessageA(h, WM_SYSCOMMAND, SC_CLOSE, l);
             }
             0
@@ -1183,12 +1227,13 @@ pub extern "system" fn DefWindowProcA(h: Handle, message: u32, w: usize, l: isiz
             match w & 0xfff0 {
                 SC_CLOSE => _ = SendMessageA(h, WM_CLOSE, 0, 0),
                 SC_MINIMIZE => minimized(),
+                SC_KEYMENU if l == 0 => menu::choose(h, menu::Start::Bar),
+                SC_KEYMENU => menu::choose(h, menu::Start::Letter(l as u16)),
+                SC_MOUSEMENU => {
+                    menu::choose(h, menu::Start::At((l as i16 as i32, (l >> 16) as i16 as i32)));
+                }
                 _ => {}
             }
-            0
-        }
-        WM_SYSCHAR | WM_NCLBUTTONDOWN if window.menu != 0 => {
-            missing("user32.dll: opening a menu");
             0
         }
         WM_SETFONT => {
@@ -1209,14 +1254,14 @@ fn minimized() {
 }
 
 /// The title's button is held down: whether it is let go there.
-fn closes() -> bool {
+fn closes(bar: Rect) -> bool {
     loop {
-        title::button(at(g().pointer).1 == title::HTCLOSE);
+        title::button(&bar, at(g().pointer).1 == title::HTCLOSE);
         if let Event::Pointer { buttons, x, y, pressed } = wait_event() {
             let on = at(point((x, y))).1 == title::HTCLOSE;
             if buttons & 0x63 == 0 && !pressed {
                 g().buttons &= !1;
-                title::button(false);
+                title::button(&bar, false);
                 return on;
             }
         } else if g().closed {
@@ -1391,6 +1436,14 @@ unsafe extern "system" fn status_bar(h: Handle, message: u32, w: usize, l: isize
             0
         }
         SB_SETTEXTA => shows(h, WM_SETTEXT, 0, l),
+        WM_PAINT => {
+            window.invalid = Rect::default();
+            let r = client(h);
+            let (dc, face) = (screen((r.left, r.top), visible(h)), GetSysColor(15) as i32);
+            dc.fill(area(h), face);
+            dc.text((0, 0), window.text.get(), 0, face);
+            0
+        }
         SB_SIMPLE => 1,
         _ => shows(h, message, w, l),
     }

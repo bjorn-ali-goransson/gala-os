@@ -9,7 +9,7 @@ use core::ptr::{null, null_mut};
 const MAX_PATH: usize = 260;
 
 /// The UTF-16 units of narrow text.
-pub fn units(text: &[u8]) -> impl Iterator<Item = u16> + '_ {
+pub fn units(text: &[u8]) -> impl Iterator<Item = u16> + Clone + '_ {
     text.utf8_chunks()
         .flat_map(|c| c.valid().encode_utf16().chain(c.invalid().iter().map(|&b| u16::from(b))))
 }

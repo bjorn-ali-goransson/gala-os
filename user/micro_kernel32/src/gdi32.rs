@@ -323,9 +323,14 @@ pub extern "system" fn CreateHatchBrush(_: i32, colour: u32) -> Handle {
     CreateSolidBrush(colour)
 }
 
-/// The largest face that is no higher than what is asked for.
+/// The largest face that is no higher than what is asked for; dialogs' own
+/// is the monitor's, so that a program makes them for its characters.
+///
+/// # Safety
+///
+/// `name` is a string or null.
 #[unsafe(no_mangle)]
-pub extern "system" fn CreateFontA(
+pub unsafe extern "system" fn CreateFontA(
     height: i32,
     _width: i32,
     _escapement: i32,
@@ -339,9 +344,11 @@ pub extern "system" fn CreateFontA(
     _clip: u32,
     _quality: u32,
     _family: u32,
-    _face: *const u8,
+    name: *const u8,
 ) -> Handle {
-    let height = if height == 0 { 16 } else { height.saturating_abs() };
+    // SAFETY: the caller's string.
+    let dialog = unsafe { string::bytes(name) }.starts_with(b"MS Shell Dlg");
+    let height = if height == 0 || dialog { 16 } else { height.saturating_abs() };
     let face = FACES.iter().rposition(|f| f.1 <= height).unwrap_or(0);
     insert(Font { face, bold: weight > 500 })
 }
@@ -349,8 +356,12 @@ pub extern "system" fn CreateFontA(
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateFontIndirectA(font: *const [i32; 5]) -> Handle {
     // SAFETY: the caller's LOGFONTA.
-    let [height, _, _, _, weight] = unsafe { font.read_unaligned() };
-    CreateFontA(height, 0, 0, 0, weight, 0, 0, 0, 0, 0, 0, 0, 0, null_mut())
+    unsafe {
+        let [height, _, _, _, weight] = font.read_unaligned();
+        // LOGFONTA.lfFaceName.
+        let name = font.cast::<u8>().add(28);
+        CreateFontA(height, 0, 0, 0, weight, 0, 0, 0, 0, 0, 0, 0, 0, name)
+    }
 }
 
 #[unsafe(no_mangle)]

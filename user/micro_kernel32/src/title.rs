@@ -3,44 +3,56 @@
 //! so that there is nothing to minimize to.)
 
 use crate::gdi32::{GetSysColor, Rect, screen};
-use crate::user32::{SCREEN, Window};
+use crate::user32::{SCREEN, WS_POPUP, Window};
 use crate::*;
 
 /// SM_CYCAPTION: a row of the monitor's font.
 pub const HEIGHT: i32 = 16;
-/// The button: within two tiles.
-const CLOSE: Rect = Rect::new(SCREEN.right - 16, 1, SCREEN.right - 1, 15);
 const LETTER: i32 = 8;
 
 const HTCAPTION: usize = 2;
 pub const HTCLOSE: usize = 20;
 
+/// Where a window's title bar is: the monitor's first row, or a pop-up
+/// window's own.
+pub fn bar(w: &Window) -> Rect {
+    if w.style & WS_POPUP == 0 {
+        return Rect::new(0, 0, SCREEN.right, HEIGHT);
+    }
+    Rect::new(w.rect.left, w.rect.top, w.rect.right, w.rect.top + HEIGHT)
+}
+
+/// The button in a bar: within two tiles.
+fn close(bar: &Rect) -> Rect {
+    Rect::new(bar.right - 16, bar.top + 1, bar.right - 1, bar.bottom - 1)
+}
+
 /// What is at a place of the bar.
-pub fn hit(p: (i32, i32)) -> usize {
-    if CLOSE.has(p) { HTCLOSE } else { HTCAPTION }
+pub fn hit(bar: &Rect, p: (i32, i32)) -> usize {
+    if close(bar).has(p) { HTCLOSE } else { HTCAPTION }
 }
 
 /// The bar.
 pub fn draw(w: &Window) {
     let dc = screen((0, 0), SCREEN);
     let (back, ink) = (GetSysColor(2) as i32, GetSysColor(9));
-    dc.fill(Rect::new(0, 0, CLOSE.left, HEIGHT), back);
-    dc.fill(Rect::new(CLOSE.left, 0, SCREEN.right, HEIGHT), back);
-    let icon = Icon::at(w.icon);
+    let bar = bar(w);
+    dc.fill(bar, back);
+    let icon = Icon::at(w.icon).filter(|_| w.style & WS_POPUP == 0);
     if let Some(icon) = &icon {
         icon.draw(&dc, (4, 0));
     }
-    let x = if icon.is_some() { 3 * LETTER } else { LETTER };
-    let room = (CLOSE.left - x) / LETTER;
+    let x = bar.left + if icon.is_some() { 3 * LETTER } else { LETTER };
+    let room = (bar.right - 16 - x) / LETTER;
     let title = w.text.get();
-    dc.text((x, 0), &title[..title.len().min(room as usize)], ink, back);
-    button(false);
+    dc.text((x, bar.top), &title[..title.len().min(room.max(0) as usize)], ink, back);
+    button(&bar, false);
 }
 
 /// The button with its X, raised or held down.
-pub fn button(down: bool) {
+pub fn button(bar: &Rect, down: bool) {
     let dc = screen((0, 0), SCREEN);
-    let r = CLOSE;
+    let r = close(bar);
     let (light, dark) = (GetSysColor(20) as i32, GetSysColor(6) as i32);
     let (above, below) = if down { (dark, light) } else { (light, dark) };
     dc.fill(r, below);

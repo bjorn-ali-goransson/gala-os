@@ -91,7 +91,11 @@ impl Text {
     pub const NONE: Self = Text(core::ptr::null_mut());
 
     pub fn new(bytes: &[u8]) -> Self {
-        let count = ansi::units(bytes).count().min(0xffff);
+        Self::of(ansi::units(bytes))
+    }
+
+    pub fn of(units: impl Iterator<Item = u16> + Clone) -> Self {
+        let count = units.clone().count().min(0xffff);
         if count == 0 {
             return Self::NONE;
         }
@@ -100,10 +104,7 @@ impl Text {
             // SAFETY: a block of that size.
             unsafe {
                 at.write(count as u16);
-                ansi::units(bytes)
-                    .take(count)
-                    .enumerate()
-                    .for_each(|(n, u)| at.add(n + 1).write(u));
+                units.take(count).enumerate().for_each(|(n, u)| at.add(n + 1).write(u));
             }
         }
         Text(at)
