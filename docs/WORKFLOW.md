@@ -647,7 +647,8 @@ xtask that change how a scenario boots:
 | `UEFI_SCENARIOS` | boot by UEFI (the rest by BIOS) |
 | `NET_SCENARIOS` | a network card and a host-side client ("Network tests") |
 | `HOST_PAGE_SCENARIOS` | a network card whose 10.0.2.100:80 is a page served from the host (`xtask serve-page`; "Network tests") |
-| `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`) |
+| `USB_NET_SCENARIOS` | the scenario's user network (a net scenario's, or `DHCP_SCENARIOS`' at 10.0.3.0/24) behind QEMU's `usb-net` (a CDC-ECM function, device `nic0` with the MAC address 52:54:00:12:34:56) on a `qemu-xhci`, no virtio-net card (`usb_net`, `usb_dhcp_link`, `nic_hotplug_test`); `usb_net_device` gives the layouts that differ: `usb_msi` (`msi=on,msix=off`), `usb_poll` (`msi=off,msix=off`), `usb_hub_net` (behind two `usb-hub`s, `port=1.2.3`), `usb_hub_hotplug` (behind one, `port=1.3`, and `USB_HUB_HOTPLUG_STEPS` plug it in there again) |
+| `USB_HUB_LAYOUTS` | USB devices behind QEMU's `usb-hub`: `usb_hub_input` (usb-kbd at `port=1.1`, usb-mouse at `port=1.2.1` behind a second hub) and, for the report scenarios, `HWREPORT_HUBS` (the same on a second `qemu-xhci`, `xhcih`, beside the stick's) |
 | `CARD_SCENARIOS` | a virtio-net card (netdev `n0`) on QEMU's user network at 10.0.2.0/24, the kernel's static address's, and nothing connecting to it (the driver's set-up alone: `arm_boot`; its link taken down by `LINK_STEPS`: `static_link_test`) |
 | `DHCP_SCENARIOS` | a network card on QEMU's user network at 10.0.3.0/24, whose address the guest asks for by DHCP (`net=dhcp`; `dhcp_test`, `wow64_dhcp_test`, `handover_dhcp`, `dhcp_renew`, `handover_dhcp_renew`; on QEMU's `usb-net` for those also in `USB_NET_SCENARIOS`) |
 | `TWO_NIC_SCENARIOS` | two user networks: `n0` at 10.0.3.0/24 behind a virtio-net card, and `n1` at 10.0.4.0/24 with no device until the scenario's `LINK_STEPS` plug a `usb-net` into its `qemu-xhci` (`device_add usb-net,id=nic1,netdev=n1,bus=xhci.0,...`); each has `xtask serve-page` at .100:80, and `n1` forwards 10.0.4.100:7 through `xtask relay` to a host port that comes back in to the guest's port 7 on `n1`, so the guest can connect to its own second card from outside (`multi_nic_test`) |
@@ -1065,6 +1066,16 @@ VMs have no network card unless the scenario is in `NET_SCENARIOS`,
   the next default MAC address, so a NIC added again needs `mac=` to be
   the same adapter (and to get the same DHCP address from the user
   network's server); the netdev stays and the new device takes it.
+  Behind a hub, `device_add ...,port=1.3` puts it back on that hub port
+  (`usb_hub_hotplug`).
+- QEMU's USB, measured on 11.1.3 (black box: `-device <dev>,help` and
+  what the guest reads): `qemu-xhci` has 4 USB 3 ports then 4 USB 2
+  ones, so QEMU's `port=1` is the controller's port 5 and a path in the
+  log reads `5.2.3` for QEMU's `port=1.2.3`; `usb-hub` is a full-speed
+  hub of 8 ports without power switching (power good after 2 ms), so
+  QEMU boots no high-speed or SuperSpeed hub and no transaction
+  translator (those are host-tested); `qemu-xhci,msix=off` alone offers
+  no MSI either (`msi=on` must be said), so `usb_msi` sets both.
 - Each VM leases its own host port (`PortLease`: free for both
   protocols, below the host's ephemeral range so no outgoing connection
   takes it before QEMU binds it, never given to another VM of the same
@@ -1134,7 +1145,8 @@ image, what the image must hold afterwards).
   and `mtype` (dosfstools, mtools) on an EFI system partition; and the
   hardware report's `hwreport_uefi` and `hwreport_bios`, whose disk is
   a 2 GiB USB stick (`Controller::UsbStorage`: `usb-storage` on a
-  `qemu-xhci` of its own, the machine's only USB controller) with the
+  `qemu-xhci` of its own, beside `HWREPORT_HUBS`' second one with a
+  keyboard and a mouse behind two hubs, which the report must list) with the
   scenario's report image written to its start (`hwreport_lay_out`,
   as `dd` writes one), booted with no CD, and whose check reads the
   report partition back (`fsck.fat -n`, `mtype`) and looks for the

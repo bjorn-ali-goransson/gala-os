@@ -6353,6 +6353,8 @@ const REPORT_CMDLINE: &str = "hwreport bootlog run=hello.exe";
 /// The hardware report scenarios' (HWREPORT_SCENARIOS).
 const HWREPORT_SCENARIO_CMDLINE: &str = "qemu_exit hwreport run=hello.exe";
 const HWREPORT_EXPECT: &[&str] = &[
+    // The stick's controller and HWREPORT_HUBS'.
+    "usb: 2 xHCI controllers in use",
     "usb: mass storage on port ",
     "hwreport: the report's volume is on the stick on port ",
     "hwreport: GALA-REPORT/report-1.txt written (",
@@ -6444,6 +6446,13 @@ fn hwreport_check_text(report: &str) -> Result {
         ("the xHCI driver's claim", ", driver: xhci"),
         ("the USB section", "[usb]"),
         ("the stick", " interfaces 08.06.50: mass storage"),
+        // HWREPORT_HUBS' controller (the first in PCI order) with its
+        // hubs and what is behind them, and the stick on the second.
+        ("the hub", "  port 5 full (12 Mb/s) 0409:55aa class 09 interfaces 09.00.00: hub"),
+        ("the keyboard behind it", "  port 5.1 full (12 Mb/s) "),
+        ("the nested hub", "  port 5.2 full (12 Mb/s) 0409:55aa class 09 interfaces 09.00.00: hub"),
+        ("the mouse behind both", "  port 5.2.1 full (12 Mb/s) "),
+        ("the stick on the second controller", "  port 1-1 super (5 Gb/s) "),
         ("the storage section", "[storage]"),
         ("the display section", "[display]"),
         ("the input section", "[input]"),
@@ -7924,6 +7933,7 @@ const UEFI_SCENARIOS: &[&str] = &[
     "hook_match_test",
     "paint_thread_test",
     "usb_input",
+    "usb_hub_input",
     "touch",
     "usb_tablet",
     "virtio_gpu",
@@ -8039,6 +8049,35 @@ enum NetClient {
     RdpDesktop,
 }
 
+/// usb_input's keys and clicks: a key, Shift+key, a click at screen
+/// (300, 250) and a wheel notch, each after the program has taken the one
+/// before. Relative moves stay within one USB report each (QEMU splits a
+/// move beyond +-127 into several): from the middle of the screen (640,
+/// 400) to (300, 250).
+const USB_INPUT_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "usbinput_test: ready",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
+        },
+        ScreenStep { after: "usbinput_test: typed a", input: &["sendkey shift-a"], pixels: &[] },
+        ScreenStep {
+            after: "usbinput_test: typed A",
+            input: &[
+                "mouse_move -120 -75",
+                "mouse_move -120 -75",
+                "mouse_move -100 0",
+                "mouse_button 1",
+                "mouse_button 0",
+            ],
+            pixels: &[],
+        },
+        ScreenStep { after: "usbinput_test: clicked", input: &["mouse_move 0 0 1"], pixels: &[] },
+    ],
+};
+
 /// Scenarios that get a virtio-net card on QEMU's user-mode network, with
 /// host port `<free port>` forwarded to the guest's TCP port 7, the serial
 /// line after which the guest accepts connections there, and the client
@@ -8047,6 +8086,9 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("net_echo", "net: echo listening on port 7", NetClient::Echo),
     ("amd_iommu_net", "net: echo listening on port 7", NetClient::Echo),
     ("usb_net", "net: echo listening on port 7", NetClient::Echo),
+    ("usb_hub_net", "net: echo listening on port 7", NetClient::Echo),
+    ("usb_msi", "net: echo listening on port 7", NetClient::Echo),
+    ("usb_poll", "net: echo listening on port 7", NetClient::Echo),
     ("amd_iommu_usb", "net: echo listening on port 7", NetClient::Echo),
     ("amd_iommu_intremap", "net: echo listening on port 7", NetClient::Echo),
     ("arm_net_echo", "net: echo listening on port 7", NetClient::Echo),
@@ -9411,6 +9453,9 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     if USB_TABLET_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-device", "qemu-xhci,id=xhci", "-device", "usb-tablet,bus=xhci.0"]);
     }
+    if let Some((_, devices)) = USB_HUB_LAYOUTS.iter().find(|l| l.0 == iso_scenario(iso)) {
+        cmd.args(*devices);
+    }
     if TOUCH_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.args(["-device", "virtio-multitouch-pci"]);
     }
@@ -10454,6 +10499,58 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // usb_net with the adapter behind two of QEMU's usb-hubs, the
+        // second on the first's port 2 (`usb_net_device`): each hub's
+        // ports powered and read from its status change endpoint, the
+        // adapter reset through its hub's port and addressed with its
+        // route string (ARCHITECTURE "USB", hubs).
+        name: "usb_hub_net",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            ": its events are serviced from its MSI-X interrupt",
+            "usb: port 5: a USB full-speed hub ",
+            "usb: hub 5: its ports are powered; their status read",
+            "usb: port 5.2: a USB full-speed hub ",
+            "usb: hub 5.2: port 3: connected, enabled, powered; changed: enable, reset",
+            "usb: port 5.2.3: device 0525:a4a2 on slot 3, route 0x00032, root port 5",
+            "usb: CDC-ECM on port 5.2.3",
+            "usb: the devices behind hubs settled in ",
+            "net: usb CDC-ECM",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // usb_net on a controller without MSI-X (`msix=off`): its events
+        // come on its MSI.
+        name: "usb_msi",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            ": its events are serviced from its MSI interrupt",
+            "usb: CDC-ECM on port",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
+        // usb_net on a controller with neither MSI-X nor MSI: its events
+        // polled, which the log says with the reason.
+        name: "usb_poll",
+        cmdline: "qemu_exit net_echo",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            ": no interrupt (the controller has neither MSI-X nor MSI); its events are polled every 10 ms",
+            "usb: CDC-ECM on port",
+            "net: link up, 10.0.2.15/24",
+            "net_echo: echoed 65536 bytes",
+            "xtask: net client: echo ok",
+        ],
+    },
+    Scenario {
         // N1b: Winsock over gala's ws2_32 and AFD: loopback checks, then
         // (`serve`) an echo server on port 7 for xtask's client.
         // The far ends of `sshd_forward` without ssh: both ends of a
@@ -11452,6 +11549,31 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // nic_hotplug_test with the adapter behind a hub, on its port 3
+        // (`usb_net_device`, USB_HUB_HOTPLUG_STEPS): the hub's status
+        // change endpoint says it went and came back; the device behind
+        // it torn down (its slot disabled) and set up again.
+        name: "usb_hub_hotplug",
+        cmdline: "qemu_exit net=dhcp events=usb,net run=nic_hotplug_test.exe args=hotplug",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: CDC-ECM on port 5.3",
+            "nic_hotplug_test: lease 10.0.3.15/24 on interface 2",
+            "nic_hotplug_test: lease 10.0.3.15/24; unplugging the adapter",
+            "usb: hub 5: port 3: not connected, powered; changed: connection, enable",
+            "usb: port 5.3: device unplugged",
+            "net: the card is gone",
+            "nic_hotplug_test: adapter gone; plugging it back",
+            "usb: hub 5: port 3: connected, powered; changed: connection",
+            "usb: port 5.3: device plugged in",
+            "usb: CDC-ECM on port 5.3",
+            "net: usb CDC-ECM adapter adopted",
+            "nic_hotplug_test: back with 10.0.3.15/24 on interface 2",
+            "nic_hotplug_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
         // WF layer 1, two adapters at once (`TWO_NIC_SCENARIOS`): a
         // virtio-net card on QEMU's user network at 10.0.3.0/24, and
         // usb-net on a second one at 10.0.4.0/24 plugged in through the
@@ -12089,6 +12211,28 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "usb: xhci at ",
             "read as a keyboard",
             "read as a mouse",
+            "input: usb reports read at ",
+            "usbinput_test: ready",
+            "usbinput_test: typed a",
+            "usbinput_test: typed A",
+            "usbinput_test: clicked",
+            "usbinput_test: wheel",
+            "usbinput_test: ok",
+            "exited with status 0x00000000",
+        ],
+    },
+    Scenario {
+        // usb_input with the keyboard behind one of QEMU's usb-hubs and
+        // the mouse behind a second on its port 2 (USB_HUB_LAYOUTS): the
+        // same keys and clicks, read through both hubs.
+        name: "usb_hub_input",
+        cmdline: "qemu_exit wallpaper=night run=usbinput_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: port 5: a USB full-speed hub ",
+            "usb: port 5.2: a USB full-speed hub ",
+            "usb: port 5.1: read as a keyboard",
+            "usb: port 5.2.1: read as a mouse",
             "input: usb reports read at ",
             "usbinput_test: ready",
             "usbinput_test: typed a",
@@ -21174,6 +21318,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
             " 1b36:000d (xhci): domain ",
             ": translated (4-level tables at 0x",
             "; its interrupts remapped through the table at 0x",
+            " (xhci): interrupt remapped: IRTE 0 of domain ",
+            ": its events are serviced from its MSI-X interrupt",
             "usb: CDC-ECM on port",
             "net: link up, 10.0.2.15/24",
             "net_echo: echoed 65536 bytes",
@@ -21216,8 +21362,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // its domain's table (`pcitest=msix`: each answer's interrupt
         // counted, one held while masked), then net_echo over virtio-net
         // with xHCI's keyboard and mouse beside it (USB_INPUT_SCENARIOS),
-        // every one of them translated with its interrupts remapped (gala's
-        // drivers poll: their tables hold no entry, and nothing faults).
+        // every one of them translated with its interrupts remapped: the
+        // xHCI controller's MSI-X entry through an IRTE of its domain's
+        // table, virtio-net's table holding none (its driver polls).
         name: "amd_iommu_intremap",
         cmdline: "qemu_exit pcitest=msix net_echo",
         exit_status: QEMU_EXIT_SUCCESS,
@@ -21234,6 +21381,9 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "iommu: 01:00.0 (pcitest): back to passthrough, domain 2 freed (0 page(s) still mapped), its interrupt table with it (1 entry(ies) still routed)",
             "pcitest: msix: ok",
             " 1b36:000d (xhci): domain ",
+            " (xhci): interrupt remapped: IRTE 0 of domain ",
+            ": its events are serviced from its MSI-X interrupt",
+            "read as a keyboard",
             " 1af4:1041 (virtio-net): domain ",
             "net: link up, 10.0.2.15/24",
             "net_echo: echoed 65536 bytes",
@@ -21398,6 +21548,7 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("usb_hub_input", "usb_input"),
     ("rdp_server", "rdp"),
     ("rdp_server", "rdp_server"),
     ("rdp_desktop", "rdp"),
@@ -21418,6 +21569,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("audio_mix", "audio_test"),
     ("audio_none", "audio_test"),
     ("usb_dhcp_link", "dhcp_link_test"),
+    ("usb_hub_hotplug", "nic_hotplug_test"),
     ("usb_serial", "serial_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
@@ -22820,6 +22972,14 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("touch", "needs a screen and QEMU's virtio-multitouch-pci, touched through QMP"),
     ("usb_tablet", "needs a screen and xHCI with QEMU's usb-tablet, moved through QMP"),
     ("usb_net", "needs xHCI and a USB network adapter"),
+    ("usb_hub_net", "needs xHCI, QEMU's usb-hub and a USB network adapter"),
+    ("usb_msi", "needs xHCI and a USB network adapter"),
+    ("usb_poll", "needs xHCI and a USB network adapter"),
+    ("usb_hub_input", "needs a screen (QEMU's sendkey and mouse_move), xHCI and QEMU's usb-hub"),
+    (
+        "usb_hub_hotplug",
+        "needs xHCI, QEMU's usb-hub and a USB network adapter, unplugged through QEMU's monitor",
+    ),
     ("amd_iommu_usb", "needs xHCI and a USB network adapter, and QEMU's AMD-Vi IOMMU"),
     (
         "amd_iommu_serial",
@@ -24562,7 +24722,7 @@ fn run_vm_once(
             let guestfwd = host_page_fwd(&mut cmd, &iso.with_extension("serve.log"))?;
             add_net_with(&mut cmd, port, guest_port(iso_scenario(iso)), &guestfwd);
         } else if USB_NET_SCENARIOS.contains(&iso_scenario(iso)) {
-            add_usb_net(&mut cmd, port, guest_port(iso_scenario(iso)));
+            add_usb_net(&mut cmd, iso_scenario(iso), port, guest_port(iso_scenario(iso)));
         } else {
             add_net_to(&mut cmd, port, guest_port(iso_scenario(iso)));
         }
@@ -28571,43 +28731,12 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     (
         // A key, Shift+key, a click at screen (300, 250) and a wheel notch,
         // each after the program has taken the one before, from QEMU's
-        // usb-kbd and usb-mouse (user/usbinput_test). Relative moves stay
-        // within one USB report each (QEMU splits a move beyond +-127
-        // into several): from the middle of the screen (640, 400) to
-        // (300, 250).
+        // usb-kbd and usb-mouse (user/usbinput_test, USB_INPUT_SCREEN).
         "usb_input",
-        ScreenCheck {
-            marker: "usbinput_test: ready",
-            steps: &[
-                ScreenStep {
-                    after: "",
-                    input: &["sendkey a"],
-                    pixels: &[PixelCheck::At(101 + 200, 133 + 100, 0x336699)],
-                },
-                ScreenStep {
-                    after: "usbinput_test: typed a",
-                    input: &["sendkey shift-a"],
-                    pixels: &[],
-                },
-                ScreenStep {
-                    after: "usbinput_test: typed A",
-                    input: &[
-                        "mouse_move -120 -75",
-                        "mouse_move -120 -75",
-                        "mouse_move -100 0",
-                        "mouse_button 1",
-                        "mouse_button 0",
-                    ],
-                    pixels: &[],
-                },
-                ScreenStep {
-                    after: "usbinput_test: clicked",
-                    input: &["mouse_move 0 0 1"],
-                    pixels: &[],
-                },
-            ],
-        },
+        USB_INPUT_SCREEN,
     ),
+    // The same behind hubs (USB_HUB_LAYOUTS).
+    ("usb_hub_input", USB_INPUT_SCREEN),
     (
         // Taps and two fingers on QEMU's virtio-multitouch-pci, each step
         // once the program has taken the one before (user/touch_test),
@@ -30469,8 +30598,102 @@ fn add_net_with(cmd: &mut Command, port: u16, guest: u16, extra: &str) {
 
 /// Scenarios whose network card is QEMU's usb-net (a CDC-ECM function)
 /// on an xHCI controller instead of virtio-net (ROADMAP HW step 3).
-const USB_NET_SCENARIOS: &[&str] =
-    &["usb_net", "usb_dhcp_link", "nic_hotplug_test", "amd_iommu_usb"];
+const USB_NET_SCENARIOS: &[&str] = &[
+    "usb_net",
+    "usb_dhcp_link",
+    "nic_hotplug_test",
+    "amd_iommu_usb",
+    "usb_hub_net",
+    "usb_hub_hotplug",
+    "usb_msi",
+    "usb_poll",
+];
+
+/// The USB adapter of a `USB_NET_SCENARIOS` scenario and the controller
+/// it is on: `USB_NET_DEVICE`, or the layouts that try the controller's
+/// interrupt (MSI instead of MSI-X, neither) and the hubs.
+fn usb_net_device(scenario: &str) -> &'static [&'static str] {
+    match scenario {
+        // MSI-X off, MSI on (with `msix=off` alone QEMU's qemu-xhci
+        // offers neither: measured on 11.1.3).
+        "usb_msi" => &[
+            "-device",
+            "qemu-xhci,id=xhci,msi=on,msix=off",
+            "-device",
+            "usb-net,id=nic0,netdev=n0,bus=xhci.0,mac=52:54:00:12:34:56",
+        ],
+        // Neither: the events polled, which the log says.
+        "usb_poll" => &[
+            "-device",
+            "qemu-xhci,id=xhci,msi=off,msix=off",
+            "-device",
+            "usb-net,id=nic0,netdev=n0,bus=xhci.0,mac=52:54:00:12:34:56",
+        ],
+        // Behind two hubs, the second on the first's port 2.
+        "usb_hub_net" => &[
+            "-device",
+            "qemu-xhci,id=xhci",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1.2",
+            "-device",
+            "usb-net,id=nic0,netdev=n0,bus=xhci.0,port=1.2.3,mac=52:54:00:12:34:56",
+        ],
+        // Behind a hub, on its port 3 (USB_HUB_HOTPLUG_STEPS plug it in
+        // there again).
+        "usb_hub_hotplug" => &[
+            "-device",
+            "qemu-xhci,id=xhci",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1",
+            "-device",
+            "usb-net,id=nic0,netdev=n0,bus=xhci.0,port=1.3,mac=52:54:00:12:34:56",
+        ],
+        _ => &USB_NET_DEVICE,
+    }
+}
+
+/// Scenarios whose USB devices sit behind QEMU's usb-hub (a full-speed
+/// hub of 8 ports, `port=` naming the hub ports on the way; QEMU's port 1
+/// of a qemu-xhci is the controller's port 5, its first USB 2 port, the
+/// four USB 3 ones coming first): the
+/// keyboard behind one hub and the mouse behind two; for the hardware
+/// report a second controller beside the stick's, with the same.
+const USB_HUB_LAYOUTS: &[(&str, &[&str])] = &[
+    (
+        "usb_hub_input",
+        &[
+            "-device",
+            "qemu-xhci,id=xhci",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1",
+            "-device",
+            "usb-kbd,bus=xhci.0,port=1.1",
+            "-device",
+            "usb-hub,bus=xhci.0,port=1.2",
+            "-device",
+            "usb-mouse,bus=xhci.0,port=1.2.1",
+        ],
+    ),
+    ("hwreport_uefi", HWREPORT_HUBS),
+    ("hwreport_bios", HWREPORT_HUBS),
+];
+
+/// The report scenarios' second xHCI controller: a keyboard behind a hub,
+/// a mouse behind a second hub on its port 2.
+const HWREPORT_HUBS: &[&str] = &[
+    "-device",
+    "qemu-xhci,id=xhcih",
+    "-device",
+    "usb-hub,bus=xhcih.0,port=1",
+    "-device",
+    "usb-kbd,bus=xhcih.0,port=1.1",
+    "-device",
+    "usb-hub,bus=xhcih.0,port=1.2",
+    "-device",
+    "usb-mouse,bus=xhcih.0,port=1.2.1",
+];
 
 /// QEMU's usb-net on netdev `n0`, on its own xHCI controller: device
 /// `nic0`, with the MAC address QEMU gives its first card (one added
@@ -30484,22 +30707,22 @@ const USB_NET_DEVICE: [&str; 4] = [
 
 /// add_net_to with the user network behind a USB Ethernet adapter on
 /// its own xHCI controller.
-fn add_usb_net(cmd: &mut Command, port: u16, guest: u16) {
+fn add_usb_net(cmd: &mut Command, scenario: &str, port: u16, guest: u16) {
     cmd.arg("-netdev")
         .arg(format!(
             "user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:{guest},hostfwd=udp:127.0.0.1:{port}-:{guest}"
         ))
-        .args(USB_NET_DEVICE);
+        .args(usb_net_device(scenario));
 }
 
 /// Scenarios booted on a machine with no i8042 (`-machine
 /// q35,i8042=off`): every read of port 0x64 is 0xff, as on a machine
 /// whose keyboard and mouse are USB alone.
-const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input", "usb_tablet"];
+const NO_I8042_SCENARIOS: &[&str] = &["no_i8042", "usb_input", "usb_hub_input", "usb_tablet"];
 
 /// Scenarios whose keyboard and mouse are QEMU's usb-kbd and usb-mouse on
-/// an xHCI controller (ROADMAP HW step 2): on the root hub's ports, no hub
-/// between (the kernel drives none).
+/// an xHCI controller (ROADMAP HW step 2), on its root ports
+/// (USB_HUB_LAYOUTS has them behind hubs).
 const USB_INPUT_SCENARIOS: &[&str] = &["usb_input", "amd_iommu_intremap"];
 
 /// Scenarios whose pointer is QEMU's usb-tablet (an absolute pointer, a
@@ -30539,6 +30762,7 @@ const DHCP_SCENARIOS: &[&str] = &[
     "dhcp_link_test",
     "usb_dhcp_link",
     "nic_hotplug_test",
+    "usb_hub_hotplug",
     "netprofm_dhcp",
     "handover_dhcp",
     "dhcp_renew",
@@ -30555,6 +30779,7 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("usb_dhcp_link", DHCP_LINK_STEPS),
     ("static_link_test", STATIC_LINK_STEPS),
     ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
+    ("usb_hub_hotplug", USB_HUB_HOTPLUG_STEPS),
     ("usb_serial", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
 ];
@@ -30821,6 +31046,17 @@ const NIC_HOTPLUG_STEPS: &[(&str, &str)] = &[
     ),
 ];
 
+/// nic_hotplug_test's steps with the adapter behind a hub
+/// (`usb_net_device`): unplugged from the hub's port 3, plugged in there
+/// again.
+const USB_HUB_HOTPLUG_STEPS: &[(&str, &str)] = &[
+    ("nic_hotplug_test: lease 10.0.3.15/24; unplugging the adapter", "device_del nic0"),
+    (
+        "nic_hotplug_test: adapter gone; plugging it back",
+        "device_add usb-net,id=nic0,netdev=n0,bus=xhci.0,port=1.3,mac=52:54:00:12:34:56",
+    ),
+];
+
 /// user/dhcp_link_test's steps: the link down under a lease, then back.
 const DHCP_LINK_STEPS: &[(&str, &str)] = &[
     ("dhcp_link_test: lease 10.0.3.15/24; waiting for the link to go down", "set_link n0 off"),
@@ -30855,7 +31091,7 @@ fn monitor_command(socket: &Path, command: &str) -> Result<String> {
 fn add_dhcp_card(cmd: &mut Command, scenario: &str) {
     cmd.args(["-netdev", "user,id=n0,net=10.0.3.0/24"]);
     if USB_NET_SCENARIOS.contains(&scenario) {
-        cmd.args(USB_NET_DEVICE);
+        cmd.args(usb_net_device(scenario));
     } else {
         cmd.args(["-device", "virtio-net-pci,netdev=n0"]);
     }

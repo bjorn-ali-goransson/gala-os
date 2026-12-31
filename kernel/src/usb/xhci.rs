@@ -27,7 +27,7 @@
 //! The driver is generic over `hw::Platform` so that its logic runs on
 //! the host against a model of a controller (`tests`).
 
-use super::{cdc, hid, serial, storage, touch};
+use super::{cdc, hid, hub, serial, storage, touch};
 use crate::disk::hw::{self, MS, Mem, Platform, SECOND};
 
 // Capability registers.
@@ -49,7 +49,11 @@ const PORTSC: usize = 0x400;
 
 const CMD_RS: u32 = 1 << 0;
 const CMD_HCRST: u32 = 1 << 1;
+/// Interrupter Enable: the interrupters' interrupts reach the system.
+const CMD_INTE: u32 = 1 << 2;
 const STS_HCH: u32 = 1 << 0;
+/// Event Interrupt (write 1 to clear): an interrupter's IP was set.
+const STS_EINT: u32 = 1 << 3;
 const STS_CNR: u32 = 1 << 11;
 
 const PORT_CCS: u32 = 1 << 0;
@@ -66,8 +70,16 @@ const PORT_CHANGES: u32 = 0x7f << 17;
 /// would disable the port) or act when written.
 const PORT_PRESERVE: u32 = PORT_PP | 3 << 14 | 7 << 25;
 
-// Interrupter 0 (runtime registers + 0x20).
+// Interrupter 0 (runtime registers + 0x20; xHCI 1.2, 5.5.2).
 const IR0: usize = 0x20;
+const IMAN: usize = 0x00;
+const IMOD: usize = 0x04;
+/// IMAN's Interrupt Pending (write 1 to clear) and Interrupt Enable.
+const IMAN_IP: u32 = 1 << 0;
+const IMAN_IE: u32 = 1 << 1;
+/// The moderation interval, in 250 ns units: at most an interrupt a
+/// millisecond (the specification's reset value, 4000).
+pub const MODERATION: u32 = 4000;
 const ERSTSZ: usize = 0x08;
 const ERSTBA: usize = 0x10;
 const ERDP: usize = 0x18;
@@ -105,8 +117,8 @@ const TRB_STOP_ENDPOINT: u32 = 15;
 const PAGE: usize = 4096;
 /// TRBs in a ring (a page), the last a Link TRB.
 const RING_TRBS: usize = PAGE / 16;
-/// Devices this driver keeps (the slots it enables).
-pub const MAX_DEVICES: usize = 8;
+/// Devices this driver keeps (the slots it enables), hubs among them.
+pub const MAX_DEVICES: usize = 16;
 /// The most scratchpad buffers accepted (each a page).
 const MAX_SCRATCHPADS: u32 = 256;
 
@@ -155,6 +167,7 @@ const RELEASES: usize = 16;
 const SPEED_FULL: u32 = 1;
 const SPEED_LOW: u32 = 2;
 const SPEED_HIGH: u32 = 3;
+const SPEED_SUPER: u32 = 4;
 
 /// Why the controller, or one device on it, is not used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +190,9 @@ pub enum Error {
     /// No interface this driver reads.
     NoInterface,
     NoSlot,
+    /// A hub below five others: its devices' route strings would need a
+    /// sixth tier (xHCI 1.2, 8.9; USB 2.0 4.1.1).
+    TooDeep,
 }
 
 impl core::fmt::Display for Error {
@@ -195,6 +211,7 @@ impl core::fmt::Display for Error {
                 "no HID keyboard or mouse interface, nor a CDC Ethernet, USB serial or Bulk-Only mass storage function",
             ),
             Error::NoSlot => f.write_str("no device slot left"),
+            Error::TooDeep => f.write_str("a hub below five hubs (no route string reaches past it)"),
         }
     }
 }
@@ -268,6 +285,66 @@ fn param(trb: &[u32; 4]) -> u64 {
     u64::from(trb[0]) | u64::from(trb[1]) << 32
 }
 
+/// Where a device is: its controller (from 0, in the order PCI lists
+/// them), the root port it is behind and its route string (xHCI 1.2,
+/// 8.9: a port per hub between, four bits a tier, 0 on the root port).
+/// Written as USB's own paths are: `2` for root port 2, `2.3.1` behind
+/// two hubs, with `1-` before them for the second controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Path {
+    pub controller: u8,
+    pub port: u8,
+    pub route: u32,
+}
+
+impl Path {
+    /// Root port `port` of the first controller.
+    pub const fn root(port: u8) -> Self {
+        Self { controller: 0, port, route: 0 }
+    }
+
+    /// Port `port` of the hub at this path, None past the fifth tier.
+    pub fn below(self, port: u8) -> Option<Self> {
+        Some(Self { route: hub::route(self.route, port)?, ..self })
+    }
+
+    /// How many hubs are between the device and its root port.
+    pub fn tier(&self) -> u8 {
+        hub::tier(self.route)
+    }
+}
+
+impl core::fmt::Display for Path {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.controller != 0 {
+            write!(f, "{}-", self.controller)?;
+        }
+        write!(f, "{}", self.port)?;
+        for t in 0..self.tier() {
+            write!(f, ".{}", self.route >> (4 * t) & 0xf)?;
+        }
+        Ok(())
+    }
+}
+
+/// A hub's state: its descriptor and each port's.
+pub struct HubState {
+    pub interface: hub::Interface,
+    pub desc: hub::Descriptor,
+    /// Each port's state (port N at N - 1), as the root ports' are kept.
+    pub ports: [Port; hub::MAX_HUB_PORTS],
+    /// The ports whose status changed and was not read yet (bit N port
+    /// N, bit 0 the hub itself), from its status change endpoint.
+    pub changed: u16,
+    /// When the ports' power is good (ns): their status is read once
+    /// then, the ports with a device found as they were plugged in.
+    pub ready_at: Option<u64>,
+    /// Its status change endpoint's reports read, and the port status
+    /// changes read since it was set up.
+    pub reports: u64,
+    pub port_changes: u64,
+}
+
 /// What a device is read as.
 pub enum Kind {
     Keyboard(hid::Keyboard),
@@ -281,6 +358,9 @@ pub enum Kind {
     Serial(serial::Model),
     /// A USB stick (Bulk-Only mass storage; `Xhci::storage_start`).
     Storage,
+    /// A hub (USB 2.0 chapter 11, USB 3.2 chapter 10): the devices on
+    /// its ports are this driver's too (`Xhci::service`).
+    Hub(alloc::boxed::Box<HubState>),
 }
 
 impl Kind {
@@ -293,6 +373,7 @@ impl Kind {
             Kind::Net(model) => model.name(),
             Kind::Serial(model) => model.name(),
             Kind::Storage => "mass storage",
+            Kind::Hub(_) => "hub",
         }
     }
 }
@@ -309,8 +390,18 @@ pub struct TouchScreen {
 /// A device set up on a slot.
 struct Device<M> {
     slot: u8,
-    port: u8,
+    path: Path,
     speed: u32,
+    /// The hub it is behind (its index in `Xhci::devices`) and that hub's
+    /// port, None on a root port.
+    parent: Option<(u8, u8)>,
+    /// The transaction translator serving it (its hub's slot and port;
+    /// (0, 0) for none: `hub::transaction_translator`).
+    tt: (u8, u8),
+    /// A hub's slot context fields: its ports and TT think time (written
+    /// by the Configure Endpoint that follows its descriptor).
+    hub_ports: u8,
+    ttt: u8,
     ep0: Ring<M>,
     /// The device context the controller writes (its DCBAA entry).
     _output: M,
@@ -369,7 +460,7 @@ struct Msc<M> {
 /// hardware report lists (ARCHITECTURE "The hardware report").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seen {
-    pub port: u8,
+    pub port: Path,
     pub speed: u32,
     /// Zero when the device did not get as far as its descriptor.
     pub vendor: u16,
@@ -424,7 +515,7 @@ struct Net<M> {
 impl<M> Net<M> {
     /// Takes a packet from the notification endpoint; whether it was
     /// one (a malformed one is logged and counted by the caller).
-    fn notified(&mut self, port: u8, packet: &[u8]) -> bool {
+    fn notified(&mut self, port: Path, packet: &[u8]) -> bool {
         let Some(n) = self.notifications.feed(packet) else { return true };
         // A device may repeat a notification on every poll (QEMU's
         // usb-net sends NETWORK_CONNECTION each time): each is logged
@@ -508,7 +599,7 @@ struct Ser<M> {
 impl<M> Ser<M> {
     /// Takes a packet from an ACM function's notification endpoint;
     /// whether it was one.
-    fn notified(&mut self, port: u8, packet: &[u8]) -> bool {
+    fn notified(&mut self, port: Path, packet: &[u8]) -> bool {
         match self.notifications.feed(packet) {
             None => true,
             Some(cdc::Notification::SerialState(bits)) => {
@@ -705,6 +796,8 @@ struct Hc<P: Platform> {
     /// report's), and those past SEEN not kept.
     seen: [Option<Seen>; SEEN],
     seen_lost: u32,
+    /// Which controller this is (from 0): its devices' paths and ids.
+    controller: u8,
 }
 
 impl<P: Platform> Hc<P> {
@@ -953,10 +1046,21 @@ impl<P: Platform> Hc<P> {
         (1 + i) * self.csz
     }
 
+    /// The slot context (xHCI 1.2, 6.2.2): the route string, speed, the
+    /// Hub flag and context entries; the root port and a hub's ports; the
+    /// TT's hub slot and port and a hub's TT think time. MTT stays 0: a
+    /// multi-TT hub is used in its single-TT setting.
     fn write_slot_context(&self, dev: &mut Device<P::Mem>, entries: u32) {
         let s = self.ctx(0);
-        dev.input.write32(s, dev.speed << 20 | entries << 27);
-        dev.input.write32(s + 4, u32::from(dev.port) << 16);
+        let hub = u32::from(dev.hub_ports != 0);
+        let route = dev.path.route & 0xf_ffff;
+        dev.input.write32(s, route | dev.speed << 20 | hub << 26 | entries << 27);
+        dev.input.write32(s + 4, u32::from(dev.path.port) << 16 | u32::from(dev.hub_ports) << 24);
+        let (tt_slot, tt_port) = dev.tt;
+        dev.input.write32(
+            s + 8,
+            u32::from(tt_slot) | u32::from(tt_port) << 8 | u32::from(dev.ttt) << 16,
+        );
     }
 
     fn write_ep0_context(&self, dev: &mut Device<P::Mem>) {
@@ -969,9 +1073,9 @@ impl<P: Platform> Hc<P> {
         dev.input.write32(e + 16, 8);
     }
 
-    /// A slot for the device on `port`, addressed, with its endpoint 0
+    /// A slot for the device at `place`, addressed, with its endpoint 0
     /// working. On a failure the slot is disabled again.
-    fn address(&mut self, port: u8, speed: u32) -> Result<Device<P::Mem>, Error> {
+    fn address(&mut self, place: Place) -> Result<Device<P::Mem>, Error> {
         let ev = self.command([0, 0, 0, TRB_ENABLE_SLOT << 10])?;
         let slot = (ev[3] >> 24) as u8;
         if slot == 0 || slot > self.slots {
@@ -982,7 +1086,7 @@ impl<P: Platform> Hc<P> {
         }
         // `slots` is at most MAX_DEVICES: the slot's bit is in `gone`.
         self.gone &= !(1 << slot);
-        let mut dev = match self.new_device(slot, port, speed) {
+        let mut dev = match self.new_device(slot, place) {
             Ok(dev) => dev,
             Err(e) => {
                 self.disable_slot(slot);
@@ -1030,7 +1134,7 @@ impl<P: Platform> Hc<P> {
             log!(
                 warn,
                 "usb: port {}: slot {}'s memory is kept (the controller may still use it)",
-                dev.port,
+                dev.path,
                 dev.slot
             );
             core::mem::forget(dev);
@@ -1040,7 +1144,8 @@ impl<P: Platform> Hc<P> {
 
     /// The memory of a device on `slot`: its contexts, endpoint 0's
     /// ring and its buffer.
-    fn new_device(&mut self, slot: u8, port: u8, speed: u32) -> Result<Device<P::Mem>, Error> {
+    fn new_device(&mut self, slot: u8, place: Place) -> Result<Device<P::Mem>, Error> {
+        let speed = place.speed;
         let output = self.alloc(PAGE)?;
         let input = self.alloc(PAGE)?;
         let ring = self.alloc(PAGE)?;
@@ -1052,8 +1157,12 @@ impl<P: Platform> Hc<P> {
         };
         Ok(Device {
             slot,
-            port,
+            path: place.path,
             speed,
+            parent: place.parent,
+            tt: place.tt,
+            hub_ports: 0,
+            ttt: 0,
             ep0: Ring::new(ring),
             _output: output,
             input,
@@ -1146,6 +1255,9 @@ impl<P: Platform> Hc<P> {
             if index == 0 {
                 note_interfaces(dev, desc);
             }
+            if let Some(iface) = hub::find(desc) {
+                return self.configure_hub(dev, iface);
+            }
             if let Some(hid) = find_hid(desc) {
                 return self.configure_hid(dev, hid);
             }
@@ -1179,35 +1291,7 @@ impl<P: Platform> Hc<P> {
             // A keyboard's reports are read in the boot protocol only.
             return Err(Error::NoInterface);
         }
-        let mps = usize::from(hid.max_packet);
-        if mps == 0 {
-            return Err(Error::Descriptor("interrupt endpoint packet size 0"));
-        }
-        // The interrupt endpoint's context.
-        let dci = (hid.endpoint & 0xf) * 2 + 1;
-        let ring = Ring::new(self.alloc(PAGE)?);
-        dev.input.zero(0, PAGE);
-        dev.input.write32(4, 1 | 1 << dci);
-        self.write_slot_context(dev, u32::from(dci));
-        let e = self.ctx(usize::from(dci));
-        let mps32 = u32::from(hid.max_packet);
-        dev.input.write32(e, interval(dev.speed, hid.interval) << 16);
-        // Error count 3, type interrupt IN.
-        dev.input.write32(e + 4, 3 << 1 | 7 << 3 | mps32 << 16);
-        let start = ring.start();
-        dev.input.write32(e + 8, start as u32);
-        dev.input.write32(e + 12, (start >> 32) as u32);
-        dev.input.write32(e + 16, mps32 | mps32 << 16);
-        let at = dev.input.phys();
-        self.command([
-            at as u32,
-            (at >> 32) as u32,
-            0,
-            TRB_CONFIGURE_ENDPOINT << 10 | u32::from(dev.slot) << 24,
-        ])?;
-        dev.dci = dci;
-        dev.intr = Some(ring);
-        dev.intr_mps = mps.min(SLICE);
+        self.configure_interrupt_in(dev, hid.endpoint, hid.max_packet, hid.interval)?;
         // SET_CONFIGURATION.
         self.control(dev, 0x00, 9, u16::from(hid.configuration), 0, 0)?;
         let iface = u16::from(hid.number);
@@ -1233,16 +1317,160 @@ impl<P: Platform> Hc<P> {
                 log!(
                     info,
                     "usb: port {}: report descriptor not understood ({e:?}); the boot protocol instead",
-                    dev.port
+                    dev.path
                 );
                 self.control(dev, 0x21, 0x0b, 0, iface, 0)?;
                 Ok(Kind::Mouse(hid::MouseLayout::boot()))
             }
             Err(e) => {
-                log!(info, "usb: port {}: report descriptor not understood ({e:?})", dev.port);
+                log!(info, "usb: port {}: report descriptor not understood ({e:?})", dev.path);
                 Err(Error::NoInterface)
             }
         }
+    }
+
+    /// Configure Endpoint for the interrupt IN endpoint `endpoint` (a HID
+    /// interface's reports, a hub's status changes): its context and a
+    /// ring, read one packet a transfer into the device buffer's slices.
+    fn configure_interrupt_in(
+        &mut self,
+        dev: &mut Device<P::Mem>,
+        endpoint: u8,
+        max_packet: u16,
+        b_interval: u8,
+    ) -> Result<(), Error> {
+        let mps = usize::from(max_packet);
+        if mps == 0 {
+            return Err(Error::Descriptor("interrupt endpoint packet size 0"));
+        }
+        // The interrupt endpoint's context.
+        let dci = (endpoint & 0xf) * 2 + 1;
+        let ring = Ring::new(self.alloc(PAGE)?);
+        dev.input.zero(0, PAGE);
+        dev.input.write32(4, 1 | 1 << dci);
+        self.write_slot_context(dev, u32::from(dci));
+        let e = self.ctx(usize::from(dci));
+        let mps32 = u32::from(max_packet);
+        dev.input.write32(e, interval(dev.speed, b_interval) << 16);
+        // Error count 3, type interrupt IN.
+        dev.input.write32(e + 4, 3 << 1 | 7 << 3 | mps32 << 16);
+        let start = ring.start();
+        dev.input.write32(e + 8, start as u32);
+        dev.input.write32(e + 12, (start >> 32) as u32);
+        dev.input.write32(e + 16, mps32 | mps32 << 16);
+        let at = dev.input.phys();
+        self.command([
+            at as u32,
+            (at >> 32) as u32,
+            0,
+            TRB_CONFIGURE_ENDPOINT << 10 | u32::from(dev.slot) << 24,
+        ])?;
+        dev.dci = dci;
+        dev.intr = Some(ring);
+        dev.intr_mps = mps.min(SLICE);
+        Ok(())
+    }
+
+    /// Configures a hub (USB 2.0 11.23, USB 3.2 10.15): its status change
+    /// endpoint, the configuration, a SuperSpeed hub's depth
+    /// (SET_HUB_DEPTH), its descriptor, the slot made a hub's (Hub, its
+    /// ports, TT think time: a second Configure Endpoint, of the slot
+    /// context alone, xHCI 1.2 4.6.6) and every port it has powered
+    /// (SetPortFeature PORT_POWER). Its ports are read once their power
+    /// is good (`service`), the change endpoint's reports from then on.
+    fn configure_hub(
+        &mut self,
+        dev: &mut Device<P::Mem>,
+        iface: hub::Interface,
+    ) -> Result<Kind, Error> {
+        if dev.path.tier() >= hub::MAX_TIERS {
+            log!(
+                warn,
+                "usb: port {}: a hub ({:04x}:{:04x}) below five hubs; the devices behind it are not seen",
+                dev.path,
+                dev.vendor,
+                dev.product
+            );
+            return Err(Error::TooDeep);
+        }
+        self.configure_interrupt_in(dev, iface.endpoint, iface.max_packet, iface.interval)?;
+        // SET_CONFIGURATION.
+        self.control(dev, 0x00, 9, u16::from(iface.configuration), 0, 0)?;
+        let usb3 = dev.speed >= SPEED_SUPER;
+        if usb3 {
+            // SET_HUB_DEPTH (USB 3.2 10.16.2.9): which nibble of a route
+            // string is the hub's to read.
+            let depth = u16::from(dev.path.tier());
+            self.control_out(dev, hub::TO_HUB, hub::SET_HUB_DEPTH, depth, 0, &[])?;
+        }
+        let ty = if usb3 { hub::DESC_SS_HUB } else { hub::DESC_HUB };
+        self.control(dev, hub::FROM_HUB, hub::GET_DESCRIPTOR, u16::from(ty) << 8, 0, 32)?;
+        let mut raw = [0u8; 32];
+        dev.buf.copy_out(DATA_AT, &mut raw);
+        let desc = hub::Descriptor::parse(&raw, usb3).ok_or(Error::Descriptor("hub descriptor"))?;
+        if desc.ports == 0 {
+            return Err(Error::Descriptor("a hub with no ports"));
+        }
+        // The slot made a hub's.
+        dev.hub_ports = desc.ports;
+        dev.ttt = if dev.speed == SPEED_HIGH { desc.think_time() } else { 0 };
+        dev.input.zero(0, PAGE);
+        dev.input.write32(4, 1);
+        let dci = u32::from(dev.dci);
+        self.write_slot_context(dev, dci);
+        let at = dev.input.phys();
+        self.command([
+            at as u32,
+            (at >> 32) as u32,
+            0,
+            TRB_CONFIGURE_ENDPOINT << 10 | u32::from(dev.slot) << 24,
+        ])?;
+        for port in 1..=desc.followed() {
+            self.control_out(
+                dev,
+                hub::TO_PORT,
+                hub::SET_FEATURE,
+                hub::PORT_POWER,
+                port.into(),
+                &[],
+            )?;
+        }
+        let kind = match (usb3, dev.speed) {
+            (true, _) => "USB 3 SuperSpeed",
+            (false, SPEED_HIGH) => "USB 2.0 high-speed",
+            _ => "USB full-speed",
+        };
+        let tt = match (dev.speed, iface.protocol) {
+            (SPEED_HIGH, 2) => " multi-TT hub used as single-TT,",
+            (SPEED_HIGH, _) => " single TT,",
+            _ => "",
+        };
+        log!(
+            info,
+            "usb: port {}: a {kind} hub ({:04x}:{:04x}) on slot {}, route {:#07x}: {} ports ({} followed),{tt} {}{}, power good {} ms after it is switched on; status changes on endpoint {:#x}/{}",
+            dev.path,
+            dev.vendor,
+            dev.product,
+            dev.slot,
+            dev.path.route,
+            desc.ports,
+            desc.followed(),
+            desc.power_switching(),
+            if desc.compound() { ", part of a compound device" } else { "" },
+            desc.power_good_ms,
+            iface.endpoint,
+            iface.max_packet
+        );
+        let state = HubState {
+            interface: iface,
+            desc,
+            ports: [Port::Empty; hub::MAX_HUB_PORTS],
+            changed: 0,
+            ready_at: Some(self.p.now_ns() + u64::from(desc.power_good_ms) * MS),
+            reports: 0,
+            port_changes: 0,
+        };
+        Ok(Kind::Hub(crate::mm::heap::try_box(state).map_err(|_| Error::NoMemory)?))
     }
 
     /// A touch screen's set-up (Microsoft's touch screen requirements):
@@ -1270,7 +1498,7 @@ impl<P: Platform> Hc<P> {
                     log!(
                         info,
                         "usb: port {}: touch screen: Contact Count Maximum not read ({e}); its descriptor's {} taken",
-                        dev.port,
+                        dev.path,
                         layout.max_logical
                     );
                     self.recover_ep0(dev)?;
@@ -1288,7 +1516,7 @@ impl<P: Platform> Hc<P> {
                         log!(
                             info,
                             "usb: port {}: touch screen: Device Mode not set ({e}); its own mode stays",
-                            dev.port
+                            dev.path
                         );
                         self.recover_ep0(dev)?;
                         "Device Mode not set"
@@ -1302,7 +1530,7 @@ impl<P: Platform> Hc<P> {
         log!(
             info,
             "usb: port {}: touch screen: up to {contacts} contacts ({} asked, {} declared), {fingers} per report{}, X {}..{} Y {}..{} (physical {}..{} by {}..{}, unit {unit:#x} exponent {exp}), {set}",
-            dev.port,
+            dev.path,
             answered.map_or(-1, |n| n),
             layout.max_logical,
             if layout.count.is_some() { "" } else { " (no Contact Count: a frame per report)" },
@@ -1371,7 +1599,7 @@ impl<P: Platform> Hc<P> {
                 log!(
                     warn,
                     "usb: port {}: NCM asks datagrams out at {remainder} mod {divisor}; gala's sit at 12",
-                    dev.port
+                    dev.path
                 );
             }
             // SET_NTB_INPUT_SIZE (6.2.7): blocks in no larger than a slot.
@@ -1387,7 +1615,7 @@ impl<P: Platform> Hc<P> {
             log!(
                 info,
                 "usb: port {}: packet filter not set ({e}); the device's default stays",
-                dev.port
+                dev.path
             );
             self.recover_ep0(dev)?;
         }
@@ -1396,7 +1624,7 @@ impl<P: Platform> Hc<P> {
             info,
             "usb: {} on port {}, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, bulk in {:#x}/{} out {:#x}/{}, {notes}",
             function.model.name(),
-            dev.port,
+            dev.path,
             mac[0],
             mac[1],
             mac[2],
@@ -1539,7 +1767,7 @@ impl<P: Platform> Hc<P> {
                     log!(
                         info,
                         "usb: serial: port {}: SET_CONTROL_LINE_STATE refused ({e}); the function has no DTR and RTS",
-                        dev.port
+                        dev.path
                     );
                     self.recover_ep0(dev)?;
                 }
@@ -1564,7 +1792,7 @@ impl<P: Platform> Hc<P> {
             info,
             "usb: serial: {} on port {} ({:04x}:{:04x}), bulk in {:#x}/{} out {:#x}/{}, {}",
             function.model.name(),
-            dev.port,
+            dev.path,
             dev.vendor,
             dev.product,
             bin.address,
@@ -1637,7 +1865,7 @@ impl<P: Platform> Hc<P> {
         log!(
             info,
             "usb: mass storage on port {} ({:04x}:{:04x}), interface {} setting {}, bulk in {:#x}/{} out {:#x}/{}, {} LUN(s) (LUN 0 read)",
-            dev.port,
+            dev.path,
             dev.vendor,
             dev.product,
             function.interface,
@@ -1736,7 +1964,24 @@ pub struct Stats {
     pub failed: u64,
 }
 
-/// What a root port holds, as the driver follows it (`Xhci::service`).
+/// Where a device to be set up is: its path, speed, the hub and port it
+/// is on (None: a root port) and the TT that serves it.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    path: Path,
+    speed: u32,
+    parent: Option<(u8, u8)>,
+    tt: (u8, u8),
+}
+
+impl Place {
+    fn root(controller: u8, port: u8, speed: u32) -> Self {
+        Self { path: Path { controller, port, route: 0 }, speed, parent: None, tt: (0, 0) }
+    }
+}
+
+/// What a root port or a hub's port holds, as the driver follows it
+/// (`Xhci::service`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Port {
     /// Nothing connected.
@@ -1752,13 +1997,100 @@ pub enum Port {
     Failed,
 }
 
+/// What a look at a port saw (a root port's PORTSC, a hub port's
+/// GetPortStatus).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Observed {
+    pub connected: bool,
+    /// The connection changed since the last look.
+    pub changed: bool,
+    pub enabled: bool,
+    /// The device's speed ID, once the port is enabled.
+    pub speed: u32,
+}
+
+/// What a port's look asks of the driver (`step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Nothing,
+    /// A device came: its debounce starts.
+    Plugged,
+    /// Its debounce is over and the port is not enabled: reset it.
+    Reset,
+    /// The port is enabled (reset and recovered, or a USB 3 port that
+    /// enabled itself): set its device up.
+    Attach,
+    /// The reset did not complete in time: the device is not used.
+    ResetTimeout,
+}
+
+/// One look at a port in `state` that showed `seen` at `now`: the port's
+/// state after it, the state it was in if its device went (unplugged,
+/// or unplugged and plugged in again between two looks: a connection
+/// change under a device), and what to do. A debounced connection is
+/// reset only if `may_reset` (no other device behind a hub is being
+/// reset). The same machine runs a root port and a hub's port.
+pub fn step(state: Port, seen: Observed, now: u64, may_reset: bool) -> (Port, Option<Port>, Step) {
+    let mut state = state;
+    let mut gone = None;
+    if state != Port::Empty && (!seen.connected || seen.changed) {
+        gone = Some(state);
+        state = Port::Empty;
+    }
+    if !seen.connected {
+        return (state, gone, Step::Nothing);
+    }
+    let (state, action) = match state {
+        Port::Empty => (Port::Debounce { since: now }, Step::Plugged),
+        Port::Debounce { since } if now.saturating_sub(since) >= DEBOUNCE => {
+            if seen.enabled {
+                (state, Step::Attach)
+            } else if may_reset {
+                (Port::Resetting { since: now }, Step::Reset)
+            } else {
+                (state, Step::Nothing)
+            }
+        }
+        Port::Resetting { since } => {
+            let waited = now.saturating_sub(since);
+            if seen.enabled && waited >= RESET_RECOVERY {
+                (state, Step::Attach)
+            } else if waited > RESET_TIMEOUT {
+                (Port::Failed, Step::ResetTimeout)
+            } else {
+                (state, Step::Nothing)
+            }
+        }
+        _ => (state, Step::Nothing),
+    };
+    (state, gone, action)
+}
+
+/// When a port in `state` next needs a look whatever changes: its
+/// debounce's end, its reset's recovery (then every 10 ms until it
+/// completes or times out).
+fn due(state: Port, now: u64) -> Option<u64> {
+    match state {
+        Port::Debounce { since } => Some(since + DEBOUNCE),
+        Port::Resetting { since } => Some((since + RESET_RECOVERY).max(now + 10 * MS)),
+        _ => None,
+    }
+}
+
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// A device that came or went (`Xhci::service`), for the caller's
 /// events and for the class drivers above (the network stack follows an
 /// adapter's `id`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
     Attached {
-        port: u8,
+        path: Path,
         id: u32,
         kind: &'static str,
         vendor: u16,
@@ -1766,7 +2098,7 @@ pub enum Change {
         slot: u8,
     },
     Detached {
-        port: u8,
+        path: Path,
         id: u32,
         kind: &'static str,
         vendor: u16,
@@ -1775,7 +2107,7 @@ pub enum Change {
     },
     /// A device plugged in and not set up (the log says why).
     Failed {
-        port: u8,
+        path: Path,
     },
 }
 
@@ -1834,12 +2166,35 @@ pub struct Xhci<P: Platform> {
     /// The releases an unplugged keyboard or mouse leaves (`poll` hands
     /// them on first): no key stays down for a device that is gone.
     releases: [Option<hid::Event>; RELEASES],
+    /// What the events read since `take_activity` were (`ACTIVITY_*`).
+    activity: u32,
+    /// Whether interrupter 0 signals its events (`enable_interrupts`).
+    interrupts: bool,
 }
+
+/// What the events `drain` read were about (`Xhci::take_activity`): a
+/// HID report, an adapter's frame, a serial adapter's bytes, a stick's
+/// transfer, a port's or a hub's change.
+pub const ACTIVITY_HID: u32 = 1 << 0;
+pub const ACTIVITY_NET: u32 = 1 << 1;
+pub const ACTIVITY_SERIAL: u32 = 1 << 2;
+pub const ACTIVITY_STICK: u32 = 1 << 3;
+pub const ACTIVITY_PORT: u32 = 1 << 4;
+pub const ACTIVITY_HUB: u32 = 1 << 5;
 
 impl<P: Platform> Xhci<P> {
     /// Resets and starts the controller whose registers `p` reaches
-    /// (`regs_len` bytes of them) and sets up the devices on its ports.
-    pub fn start(mut p: P, regs_len: usize) -> Result<Self, Error> {
+    /// (`regs_len` bytes of them) and sets up the devices on its root
+    /// ports: the first controller (`start_as`).
+    pub fn start(p: P, regs_len: usize) -> Result<Self, Error> {
+        Self::start_as(p, regs_len, 0)
+    }
+
+    /// `start` for controller `controller` (from 0): its devices' paths
+    /// say it from the second on, and their ids carry it in bits 16 and
+    /// up, so ids differ across controllers. The devices behind hubs
+    /// found here are set up by the `service` calls that follow.
+    pub fn start_as(mut p: P, regs_len: usize, controller: u8) -> Result<Self, Error> {
         let caplength = (p.read32(CAPLENGTH) & 0xff) as usize;
         let version = (p.read32(CAPLENGTH) >> 16) as u16;
         let hcs1 = p.read32(HCSPARAMS1);
@@ -1945,6 +2300,7 @@ impl<P: Platform> Xhci<P> {
             stale: 0,
             seen: [None; SEEN],
             seen_lost: 0,
+            controller,
         };
         log!(
             info,
@@ -1970,15 +2326,19 @@ impl<P: Platform> Xhci<P> {
                 log!(warn, "usb: port {port}: more than {MAX_DEVICES} devices; not set up");
                 continue;
             }
-            match setup(&mut hc, port, speed) {
+            match setup(&mut hc, Place::root(controller, port, speed)) {
                 Ok(mut dev) => {
                     ids += 1;
-                    dev.id = ids;
+                    dev.id = u32::from(controller) << 16 | ids;
                     devices[used] = Some(dev);
                     *state = Port::Device(used as u8);
                     used += 1;
                 }
-                Err(e) => log!(warn, "usb: port {port}: device not used: {e}"),
+                Err(e) => log!(
+                    warn,
+                    "usb: port {}: device not used: {e}",
+                    Path { controller, port, route: 0 }
+                ),
             }
         }
         // A device on a port that could not be enabled is not set up
@@ -2000,6 +2360,8 @@ impl<P: Platform> Xhci<P> {
             ports,
             ids,
             releases: [None; RELEASES],
+            activity: 0,
+            interrupts: false,
         };
         // The interrupt and bulk IN transfers, queued once every device
         // is set up (their events would otherwise come among the
@@ -2010,16 +2372,21 @@ impl<P: Platform> Xhci<P> {
         Ok(xhci)
     }
 
-    /// Looks at the root ports: a device unplugged is let go of (its
-    /// slot disabled, its memory freed, a keyboard's keys released); one
-    /// plugged in is debounced, its port reset and the device set up as
-    /// at boot. Each step is taken when its time has come, so this is
-    /// called again and again (every few milliseconds) rather than
+    /// Looks at the root ports and the hubs' ports: a device unplugged is
+    /// let go of (its slot disabled, its memory freed, a keyboard's keys
+    /// released; a hub's devices first); one plugged in is debounced, its
+    /// port reset and the device set up as at boot. Each step is taken
+    /// when its time has come, so this is called again and again (on the
+    /// controller's interrupt, and at the time it returns) rather than
     /// waiting: only setting a device up waits, for its commands and
-    /// control transfers. `f` is told of each device that came, went or
-    /// could not be set up. The controller's events are read first.
-    pub fn service(&mut self, mut f: impl FnMut(Change)) {
+    /// control transfers, and a hub's port is read with a control
+    /// transfer. `f` is told of each device that came, went or could not
+    /// be set up. The controller's events are read first. When the next
+    /// look is due (ns) if a port is waiting on a time: a debounce, a
+    /// reset, a hub's power; None if only a change can move one.
+    pub fn service(&mut self, mut f: impl FnMut(Change)) -> Option<u64> {
         self.drain(RING_TRBS);
+        let mut next: Option<u64> = None;
         for port in 1..=self.hc.ports.min(MAX_PORTS as u8) {
             let i = usize::from(port - 1);
             let r = self.hc.portsc(port);
@@ -2027,82 +2394,270 @@ impl<P: Platform> Xhci<P> {
             if v & PORT_CHANGES != 0 {
                 self.hc.p.write32(r, v & PORT_PRESERVE | v & PORT_CHANGES);
             }
-            let connected = v & PORT_CCS != 0;
-            // Gone, or gone and back between two looks (the connection
-            // changed under a device in use): the device is let go of.
-            let replaced = v & PORT_CSC != 0 && self.ports[i] != Port::Empty;
-            if !connected || replaced {
-                match self.ports[i] {
-                    Port::Empty => {}
-                    Port::Device(d) => {
-                        log!(info, "usb: port {port}: device unplugged");
-                        self.detach(usize::from(d), &mut f);
-                    }
-                    Port::Failed => log!(info, "usb: port {port}: device unplugged"),
-                    Port::Debounce { .. } | Port::Resetting { .. } => {
-                        log!(info, "usb: port {port}: device unplugged before it was set up")
-                    }
-                }
-                self.ports[i] = Port::Empty;
+            let seen = Observed {
+                connected: v & PORT_CCS != 0,
+                changed: v & PORT_CSC != 0,
+                enabled: v & PORT_PED != 0,
+                speed: v >> 10 & 0xf,
+            };
+            let place = Place::root(self.hc.controller, port, seen.speed);
+            let now = self.hc.p.now_ns();
+            let (state, gone, action) = step(self.ports[i], seen, now, true);
+            self.ports[i] = state;
+            if let Some(gone) = gone {
+                self.unplugged(place.path, gone, &mut f);
             }
-            if !connected {
+            match action {
+                Step::Nothing => {}
+                Step::Plugged => log!(info, "usb: port {}: device plugged in", place.path),
+                Step::Reset => self.hc.p.write32(r, v & PORT_PRESERVE | PORT_PR),
+                Step::Attach => self.ports[i] = self.attach(place, &mut f),
+                Step::ResetTimeout => {
+                    log!(
+                        warn,
+                        "usb: port {}: reset did not complete; the device is not used",
+                        place.path
+                    );
+                    self.stats.failed += 1;
+                    f(Change::Failed { path: place.path });
+                }
+            }
+            next = earliest(next, due(self.ports[i], now));
+        }
+        for h in 0..MAX_DEVICES {
+            let hub = self.devices[h]
+                .as_ref()
+                .is_some_and(|d| !d.dead && matches!(d.kind, Some(Kind::Hub(_))));
+            if hub {
+                next = earliest(next, self.service_hub(h, &mut f));
+            }
+        }
+        next
+    }
+
+    /// Looks at hub `devices[h]`'s ports, as `service` does the root
+    /// ports': those its status change endpoint named, every one once
+    /// their power is good, and those waiting on a time that has come,
+    /// each read with GetPortStatus and its changes cleared. A hub that
+    /// does not answer is no longer used (its own port says when it is
+    /// gone). When its next look is due.
+    fn service_hub(&mut self, h: usize, f: &mut impl FnMut(Change)) -> Option<u64> {
+        let now = self.hc.p.now_ns();
+        let mut next = None;
+        // Only one device behind a hub is reset (and so at address 0) at
+        // a time on the controller (USB 2.0 9.1.2): a reset waits while
+        // another is under way.
+        let mut resetting = self.devices.iter().flatten().any(|d| match d.kind.as_ref() {
+            Some(Kind::Hub(s)) => s.ports.iter().any(|p| matches!(p, Port::Resetting { .. })),
+            _ => false,
+        });
+        let (path, slot, speed, tt, look, followed, usb3) = {
+            let dev = self.devices[h].as_mut()?;
+            let Some(Kind::Hub(s)) = dev.kind.as_mut() else { return None };
+            let followed = s.desc.followed();
+            let all = ((1u32 << (followed + 1)) - 2) as u16;
+            // Its ports are read once their power is good (USB 2.0
+            // 11.23.2.1, bPwrOn2PwrGood); the changes said before wait.
+            let mut look = 0;
+            match s.ready_at {
+                Some(at) if now >= at => {
+                    s.ready_at = None;
+                    look |= all;
+                    log!(info, "usb: hub {}: its ports are powered; their status read", dev.path);
+                }
+                Some(at) => return Some(at),
+                None => {}
+            }
+            look |= core::mem::take(&mut s.changed);
+            for p in 1..=followed {
+                let state = s.ports[usize::from(p - 1)];
+                match due(state, now) {
+                    Some(at) if at <= now => look |= 1 << p,
+                    at => next = earliest(next, at),
+                }
+                if matches!(state, Port::Resetting { .. }) {
+                    look |= 1 << p;
+                }
+            }
+            let up = hub::Upstream { slot: dev.slot, speed: dev.speed, tt: dev.tt };
+            (dev.path, up.slot, up.speed, up.tt, look, followed, s.desc.usb3)
+        };
+        if look & 1 != 0 {
+            self.hub_status(h);
+        }
+        for p in 1..=followed {
+            if look & 1 << p == 0 {
                 continue;
             }
-            let now = self.hc.p.now_ns();
-            match self.ports[i] {
-                Port::Empty => {
-                    log!(info, "usb: port {port}: device plugged in");
-                    self.ports[i] = Port::Debounce { since: now };
-                }
-                Port::Debounce { since } if now.saturating_sub(since) >= DEBOUNCE => {
-                    if v & PORT_PED != 0 {
-                        // A USB 3 port enables itself when its link trains.
-                        self.attach(port, v >> 10 & 0xf, &mut f);
-                    } else {
-                        self.hc.p.write32(r, v & PORT_PRESERVE | PORT_PR);
-                        self.ports[i] = Port::Resetting { since: now };
+            let st = self.hub_port_status(h, p, usb3)?;
+            let Some(child) = path.below(p) else { continue };
+            let i = usize::from(p - 1);
+            let state = match self.devices[h].as_ref().and_then(|d| d.kind.as_ref()) {
+                Some(Kind::Hub(s)) => s.ports[i],
+                _ => return None,
+            };
+            let seen = Observed {
+                connected: st.connected(),
+                changed: st.connect_changed(),
+                enabled: st.enabled(),
+                speed: st.speed(),
+            };
+            let (mut state, gone, action) = step(state, seen, now, !resetting);
+            if let Some(gone) = gone {
+                self.unplugged(child, gone, f);
+            }
+            match action {
+                Step::Nothing => {}
+                Step::Plugged => log!(info, "usb: port {child}: device plugged in"),
+                Step::Reset => {
+                    log!(info, "usb: hub {path}: port {p}: reset");
+                    resetting = true;
+                    if !self.hub_request(h, hub::SET_FEATURE, hub::PORT_RESET, p) {
+                        return None;
                     }
                 }
-                Port::Resetting { since } => {
-                    let waited = now.saturating_sub(since);
-                    if v & PORT_PED != 0 && waited >= RESET_RECOVERY {
-                        self.attach(port, v >> 10 & 0xf, &mut f);
-                    } else if waited > RESET_TIMEOUT {
-                        log!(
-                            warn,
-                            "usb: port {port}: reset did not complete; the device is not used"
-                        );
-                        self.stats.failed += 1;
-                        self.ports[i] = Port::Failed;
-                        f(Change::Failed { port });
-                    }
+                Step::Attach => {
+                    let up = hub::Upstream { slot, speed, tt };
+                    let place = Place {
+                        path: child,
+                        speed: seen.speed,
+                        parent: Some((h as u8, p)),
+                        tt: hub::transaction_translator(up, p, seen.speed),
+                    };
+                    state = self.attach(place, f);
                 }
-                _ => {}
+                Step::ResetTimeout => {
+                    log!(
+                        warn,
+                        "usb: port {child}: the hub's reset of its port did not complete; the device is not used"
+                    );
+                    self.stats.failed += 1;
+                    f(Change::Failed { path: child });
+                }
+            }
+            if let Some(Some(Kind::Hub(s))) = self.devices[h].as_mut().map(|d| d.kind.as_mut()) {
+                s.ports[i] = state;
+            }
+            next = earliest(next, due(state, now));
+        }
+        next
+    }
+
+    /// The hub's own status (GetHubStatus, USB 2.0 11.24.2.6): a change
+    /// of its local power or an over-current, logged and cleared.
+    fn hub_status(&mut self, h: usize) {
+        let Some(dev) = self.devices[h].as_mut() else { return };
+        if let Err(e) = self.hc.control(dev, hub::FROM_HUB, hub::GET_STATUS, 0, 0, 4) {
+            log!(warn, "usb: hub {}: its status not read ({e})", dev.path);
+            return;
+        }
+        let v = dev.buf.read32(DATA_AT);
+        let (status, change) = (v as u16, (v >> 16) as u16);
+        log!(
+            info,
+            "usb: hub {}: hub status {status:#06x} (local power {}, over current {}), changes {change:#06x}",
+            dev.path,
+            if status & 1 != 0 { "lost" } else { "good" },
+            if status & 2 != 0 { "yes" } else { "no" }
+        );
+        for (bit, feature) in [(0, hub::C_HUB_LOCAL_POWER), (1, hub::C_HUB_OVER_CURRENT)] {
+            if change & 1 << bit != 0 {
+                let _ = self.hc.control_out(dev, hub::TO_HUB, hub::CLEAR_FEATURE, feature, 0, &[]);
             }
         }
     }
 
-    /// Sets up the device on `port` (enabled, at `speed`) and starts its
-    /// transfers.
-    fn attach(&mut self, port: u8, speed: u32, f: &mut impl FnMut(Change)) {
-        let i = usize::from(port - 1);
-        log!(info, "usb: port {port}: device connected, speed {}", speed_name(speed));
-        let Some(index) = self.devices.iter().position(Option::is_none) else {
-            log!(warn, "usb: port {port}: more than {MAX_DEVICES} devices; not set up");
-            self.stats.failed += 1;
-            self.ports[i] = Port::Failed;
-            f(Change::Failed { port });
-            return;
+    /// A class request with no data to port `port` of hub `devices[h]`
+    /// (SetPortFeature, ClearPortFeature); whether it was taken. A hub
+    /// that refuses one is no longer used (logged).
+    fn hub_request(&mut self, h: usize, request: u8, feature: u16, port: u8) -> bool {
+        let Some(dev) = self.devices[h].as_mut() else { return false };
+        match self.hc.control_out(dev, hub::TO_PORT, request, feature, u16::from(port), &[]) {
+            Ok(()) => true,
+            Err(e) => {
+                log!(
+                    warn,
+                    "usb: hub {}: port {port}: request {request} feature {feature} refused ({e}); the hub is no longer used",
+                    dev.path
+                );
+                dev.dead = true;
+                self.stats.errors += 1;
+                false
+            }
+        }
+    }
+
+    /// Port `port` of hub `devices[h]`: its status read and its changes
+    /// cleared, the change logged; None if the hub does not answer (it
+    /// is then no longer used).
+    fn hub_port_status(&mut self, h: usize, port: u8, usb3: bool) -> Option<hub::PortStatus> {
+        let dev = self.devices[h].as_mut()?;
+        let read = self.hc.control(dev, hub::FROM_PORT, hub::GET_STATUS, 0, u16::from(port), 4);
+        let mut raw = [0u8; 4];
+        dev.buf.copy_out(DATA_AT, &mut raw);
+        let st = match read.ok().and_then(|()| hub::PortStatus::parse(&raw, usb3)) {
+            Some(st) => st,
+            None => {
+                log!(
+                    warn,
+                    "usb: hub {}: port {port}: its status not read; the hub is no longer used",
+                    dev.path
+                );
+                dev.dead = true;
+                self.stats.errors += 1;
+                return None;
+            }
         };
-        match setup(&mut self.hc, port, speed) {
+        if st.change != 0 {
+            log!(info, "usb: hub {}: port {port}: {st}", dev.path);
+            if let Some(Kind::Hub(s)) = dev.kind.as_mut() {
+                s.port_changes += 1;
+            }
+        }
+        for feature in st.clears() {
+            if !self.hub_request(h, hub::CLEAR_FEATURE, feature, port) {
+                return None;
+            }
+        }
+        Some(st)
+    }
+
+    /// The device a port showed is gone (`state`, the port's state till
+    /// then): let go of if it was set up.
+    fn unplugged(&mut self, path: Path, state: Port, f: &mut impl FnMut(Change)) {
+        match state {
+            Port::Empty => {}
+            Port::Device(d) => {
+                log!(info, "usb: port {path}: device unplugged");
+                self.detach(usize::from(d), f);
+            }
+            Port::Failed => log!(info, "usb: port {path}: device unplugged"),
+            Port::Debounce { .. } | Port::Resetting { .. } => {
+                log!(info, "usb: port {path}: device unplugged before it was set up")
+            }
+        }
+    }
+
+    /// Sets up the device at `place` (its port enabled) and starts its
+    /// transfers; the port's state from now on.
+    fn attach(&mut self, place: Place, f: &mut impl FnMut(Change)) -> Port {
+        let path = place.path;
+        log!(info, "usb: port {path}: device connected, speed {}", speed_name(place.speed));
+        let Some(index) = self.devices.iter().position(Option::is_none) else {
+            log!(warn, "usb: port {path}: more than {MAX_DEVICES} devices; not set up");
+            self.stats.failed += 1;
+            f(Change::Failed { path });
+            return Port::Failed;
+        };
+        match setup(&mut self.hc, place) {
             Ok(mut dev) => {
                 self.ids += 1;
-                dev.id = self.ids;
+                dev.id = u32::from(self.hc.controller) << 16 | self.ids;
                 self.hc.start_transfers(&mut dev);
                 self.stats.attached += 1;
                 let kind = dev.kind.as_ref().map_or("?", Kind::name);
                 f(Change::Attached {
-                    port,
+                    path,
                     id: dev.id,
                     kind,
                     vendor: dev.vendor,
@@ -2110,21 +2665,35 @@ impl<P: Platform> Xhci<P> {
                     slot: dev.slot,
                 });
                 self.devices[index] = Some(dev);
-                self.ports[i] = Port::Device(index as u8);
+                Port::Device(index as u8)
             }
             Err(e) => {
-                log!(warn, "usb: port {port}: device not used: {e}");
+                log!(warn, "usb: port {path}: device not used: {e}");
                 self.stats.failed += 1;
-                self.ports[i] = Port::Failed;
-                f(Change::Failed { port });
+                f(Change::Failed { path });
+                Port::Failed
             }
         }
     }
 
-    /// Lets go of `devices[index]`, which was unplugged: its reports not
-    /// yet read dropped, a keyboard's keys and a mouse's buttons
-    /// released, its slot disabled and its memory freed.
+    /// Lets go of `devices[index]`, which was unplugged (or whose hub
+    /// was): a hub's devices first, then its reports not yet read
+    /// dropped, a keyboard's keys and a mouse's buttons released, its
+    /// slot disabled and its memory freed.
     fn detach(&mut self, index: usize, f: &mut impl FnMut(Change)) {
+        // Behind a hub that goes: its devices go first, the deepest
+        // first, so no slot is disabled under one still enabled below it.
+        for child in 0..MAX_DEVICES {
+            let below = self.devices[child]
+                .as_ref()
+                .is_some_and(|d| d.parent.is_some_and(|(p, _)| usize::from(p) == index));
+            if below {
+                if let Some(d) = self.devices[child].as_ref() {
+                    log!(info, "usb: port {}: gone with its hub", d.path);
+                }
+                self.detach(child, f);
+            }
+        }
         let Some(mut dev) = self.devices.get_mut(index).and_then(Option::take) else { return };
         // Its reports put aside and not read.
         let mut kept = 0;
@@ -2151,7 +2720,15 @@ impl<P: Platform> Xhci<P> {
         }
         let kind = dev.kind.as_ref().map_or("?", Kind::name);
         let (port, id, vendor, product, slot) =
-            (dev.port, dev.id, dev.vendor, dev.product, dev.slot);
+            (dev.path, dev.id, dev.vendor, dev.product, dev.slot);
+        if let Some(Kind::Hub(h)) = dev.kind.as_ref() {
+            log!(
+                info,
+                "usb: hub {port}: gone ({} status change reports, {} port changes read)",
+                h.reports,
+                h.port_changes
+            );
+        }
         if let Some(ser) = dev.ser.as_ref() {
             log!(
                 info,
@@ -2182,7 +2759,27 @@ impl<P: Platform> Xhci<P> {
             if freed { "the slot disabled" } else { "the slot not disabled, its memory kept" }
         );
         self.stats.detached += 1;
-        f(Change::Detached { port, id, kind, vendor, product, slot });
+        f(Change::Detached { path: port, id, kind, vendor, product, slot });
+    }
+
+    /// Whether a port still waits on a time (a debounce, a reset) or a
+    /// hub's ports on their power: the devices at boot not all set up.
+    pub fn settling(&self) -> bool {
+        let busy = |p: &Port| matches!(p, Port::Debounce { .. } | Port::Resetting { .. });
+        self.ports.iter().any(busy)
+            || self.devices.iter().flatten().filter(|d| !d.dead).any(|d| match d.kind.as_ref() {
+                Some(Kind::Hub(h)) => h.ready_at.is_some() || h.ports.iter().any(busy),
+                _ => false,
+            })
+    }
+
+    /// Each hub in use with its path, for the state dump.
+    pub fn hub_list(&self, mut f: impl FnMut(Path, &HubState)) {
+        for d in self.devices.iter().flatten() {
+            if let Some(Kind::Hub(h)) = d.kind.as_ref() {
+                f(d.path, h);
+            }
+        }
     }
 
     /// Each root port's state, for the state dump.
@@ -2195,10 +2792,10 @@ impl<P: Platform> Xhci<P> {
     /// is read as, vendor and product, and whether it is still read.
     pub fn device_list(
         &self,
-    ) -> impl Iterator<Item = (u8, u32, u8, &'static str, u16, u16, bool)> + '_ {
+    ) -> impl Iterator<Item = (Path, u32, u8, &'static str, u16, u16, bool)> + '_ {
         self.devices.iter().flatten().map(|d| {
             (
-                d.port,
+                d.path,
                 d.id,
                 d.slot,
                 d.kind.as_ref().map_or("?", Kind::name),
@@ -2229,10 +2826,10 @@ impl<P: Platform> Xhci<P> {
 
     /// Each touch screen's port, contacts down and frames lost, for the
     /// state dump.
-    pub fn touch_list(&self) -> impl Iterator<Item = (u8, usize, usize, u64, u64, u64)> + '_ {
+    pub fn touch_list(&self) -> impl Iterator<Item = (Path, usize, usize, u64, u64, u64)> + '_ {
         self.devices.iter().flatten().filter_map(|d| match d.kind.as_ref() {
             Some(Kind::Touch(t)) => Some((
-                d.port,
+                d.path,
                 t.contacts,
                 t.tracker.active(),
                 t.frames.broken,
@@ -2243,8 +2840,8 @@ impl<P: Platform> Xhci<P> {
         })
     }
 
-    pub fn devices(&self) -> impl Iterator<Item = (u8, &'static str)> + '_ {
-        self.devices.iter().flatten().map(|d| (d.port, d.kind.as_ref().map_or("?", Kind::name)))
+    pub fn devices(&self) -> impl Iterator<Item = (Path, &'static str)> + '_ {
+        self.devices.iter().flatten().map(|d| (d.path, d.kind.as_ref().map_or("?", Kind::name)))
     }
 
     /// Takes at most `limit` events of the controller's (at least one,
@@ -2260,6 +2857,7 @@ impl<P: Platform> Xhci<P> {
             if trb_type(&ev) == TRB_PORT_STATUS_CHANGE {
                 // `service` reads the ports themselves.
                 self.hc.port_events += 1;
+                self.activity |= ACTIVITY_PORT;
                 continue;
             }
             if trb_type(&ev) != TRB_TRANSFER_EVENT {
@@ -2296,6 +2894,7 @@ impl<P: Platform> Xhci<P> {
                 match msc.busy {
                     Some((d, at, _)) if d == dci && param(&ev) == at => {
                         msc.done = Some((cc, (ev[2] & 0xff_ffff) as usize));
+                        self.activity |= ACTIVITY_STICK;
                     }
                     _ => self.hc.stray(&ev),
                 }
@@ -2307,7 +2906,7 @@ impl<P: Platform> Xhci<P> {
                 log!(
                     warn,
                     "usb: port {}: {} transfer on endpoint {dci} failed (completion code {cc}); the device is no longer used",
-                    dev.port,
+                    dev.path,
                     dev.kind.as_ref().map_or("?", Kind::name)
                 );
                 continue;
@@ -2330,7 +2929,7 @@ impl<P: Platform> Xhci<P> {
                 let len = asked.saturating_sub(residual).min(SLICE);
                 let mut packet = [0u8; SLICE];
                 dev.buf.copy_out(k * SLICE, &mut packet[..len]);
-                let port = dev.port;
+                let port = dev.path;
                 if let Some(net) = dev.net.as_mut()
                     && !net.notified(port, &packet[..len])
                 {
@@ -2358,6 +2957,7 @@ impl<P: Platform> Xhci<P> {
                         continue;
                     };
                     *len = Some(NET_SLOT.saturating_sub(residual) as u16);
+                    self.activity |= ACTIVITY_NET;
                 } else if dci == net.out_dci {
                     net.tx_busy = net.tx_busy.saturating_sub(1);
                 } else {
@@ -2393,6 +2993,7 @@ impl<P: Platform> Xhci<P> {
                     }
                     ser.bytes_in += len as u64;
                     ser.rx_len[k] = Some(len as u16);
+                    self.activity |= ACTIVITY_SERIAL;
                 } else if dci == ser.out_dci {
                     ser.tx_busy = ser.tx_busy.saturating_sub(1);
                 } else {
@@ -2409,6 +3010,26 @@ impl<P: Platform> Xhci<P> {
                 continue;
             };
             let k = (param(&trb).wrapping_sub(dev.buf.phys()) as usize) / SLICE;
+            if let Some(Kind::Hub(h)) = dev.kind.as_mut() {
+                // The status change bitmap (USB 2.0 11.12.4): bit 0 the
+                // hub, bit N port N; `service` reads those ports. Its
+                // transfer is queued again at once.
+                if k >= INTERRUPT_TRBS {
+                    self.hc.stray(&ev);
+                    continue;
+                }
+                let asked = (trb[2] & 0x1ffff) as usize;
+                let len = asked.saturating_sub(residual).min(2);
+                let mut bits = [0u8; 2];
+                dev.buf.copy_out(k * SLICE, &mut bits[..len]);
+                h.changed |= u16::from_le_bytes(bits);
+                h.reports += 1;
+                self.activity |= ACTIVITY_HUB;
+                self.hc.queue_interrupt(dev, k);
+                let (slot, dci) = (dev.slot, dev.dci);
+                self.hc.ring(slot, u32::from(dci));
+                continue;
+            }
             if k >= INTERRUPT_TRBS || self.pending_len == PENDING {
                 self.hc.stray(&ev);
                 continue;
@@ -2418,6 +3039,7 @@ impl<P: Platform> Xhci<P> {
             self.pending[(self.pending_at + self.pending_len) % PENDING] =
                 Report { dev: index as u8, k: k as u8, len: len as u8 };
             self.pending_len += 1;
+            self.activity |= ACTIVITY_HID;
         }
         taken
     }
@@ -2484,7 +3106,7 @@ impl<P: Platform> Xhci<P> {
         self.devices.iter().flatten().find_map(|d| {
             d.net.as_ref().map(|n| Adapter {
                 id: d.id,
-                port: d.port,
+                port: d.path.port,
                 mac: n.mac,
                 model: n.function.model,
                 link: n.link && !d.dead,
@@ -2514,7 +3136,7 @@ impl<P: Platform> Xhci<P> {
             let Some(slot) = out.get_mut(n) else { break };
             *slot = Adapter {
                 id: d.id,
-                port: d.port,
+                port: d.path.port,
                 mac: net.mac,
                 model: net.function.model,
                 link: net.link && !d.dead,
@@ -2541,13 +3163,13 @@ impl<P: Platform> Xhci<P> {
     /// The `nth` adapter's link (from 0, in `net_states`' order) as the
     /// end-of-run line gives it: its port, the NETWORK_CONNECTIONs read,
     /// the link, whether it has a notification endpoint and is still used.
-    pub fn net_link_summary(&self, nth: usize) -> Option<(u8, u64, bool, bool, bool)> {
+    pub fn net_link_summary(&self, nth: usize) -> Option<(Path, u64, bool, bool, bool)> {
         self.devices
             .iter()
             .flatten()
             .filter_map(|d| {
                 let n = d.net.as_ref()?;
-                Some((d.port, n.connections, n.link, d.intr.is_some(), !d.dead))
+                Some((d.path, n.connections, n.link, d.intr.is_some(), !d.dead))
             })
             .nth(nth)
     }
@@ -2629,7 +3251,7 @@ impl<P: Platform> Xhci<P> {
         let mut errors = 0;
         let found = {
             let dev = self.net_device(id)?;
-            let (slot, port) = (dev.slot, dev.port);
+            let (slot, port) = (dev.slot, dev.path);
             let net = dev.net.as_mut()?;
             let mut found = None;
             let mut requeued = false;
@@ -2705,7 +3327,7 @@ impl<P: Platform> Xhci<P> {
             let Some(slot) = out.get_mut(n) else { break };
             *slot = serial::Info {
                 id: d.id,
-                port: d.port,
+                port: d.path.port,
                 model: ser.function.model,
                 vendor: d.vendor,
                 product: d.product,
@@ -2824,7 +3446,7 @@ impl<P: Platform> Xhci<P> {
                 log!(
                     info,
                     "usb: serial: port {}: request {request:#04x} (value {value:#x}) refused: {e}",
-                    dev.port
+                    dev.path
                 );
                 if matches!(e, Error::Transfer(_)) && hc.recover_ep0(dev).is_ok() {
                     Err(serial::Failure::Refused)
@@ -2983,9 +3605,9 @@ impl<P: Platform> Xhci<P> {
     }
 
     /// Stick `id`'s port, vendor and product, and its LUNs.
-    pub fn storage_device(&self, id: u32) -> Option<(u8, u16, u16, u8)> {
+    pub fn storage_device(&self, id: u32) -> Option<(Path, u16, u16, u8)> {
         let d = self.devices.iter().flatten().find(|d| d.id == id && !d.dead)?;
-        Some((d.port, d.vendor, d.product, d.msc.as_ref()?.max_lun + 1))
+        Some((d.path, d.vendor, d.product, d.msc.as_ref()?.max_lun + 1))
     }
 
     fn msc_dev(&mut self, id: u32) -> Result<&mut Device<P::Mem>, storage::Fail> {
@@ -3135,6 +3757,53 @@ impl<P: Platform> Xhci<P> {
         self.stats.errors += 1;
     }
 
+    /// Turns interrupter 0's interrupt on (xHCI 1.2, 4.17): its
+    /// moderation (`MODERATION`), IMAN's Interrupt Enable, USBCMD's
+    /// Interrupter Enable. The interrupt is then the controller's MSI-X
+    /// entry 0 or its MSI, which the caller routed first; each event
+    /// written raises it (no more often than the moderation lets), and
+    /// `acknowledge` lets the next one come.
+    pub fn enable_interrupts(&mut self) {
+        let (op, ir) = (self.hc.op, self.hc.rt + IR0);
+        self.hc.p.write32(ir + IMOD, MODERATION);
+        self.hc.p.write32(ir + IMAN, IMAN_IE | IMAN_IP);
+        let cmd = self.hc.p.read32(op + USBCMD);
+        self.hc.p.write32(op + USBCMD, cmd | CMD_INTE);
+        self.interrupts = true;
+    }
+
+    /// Whether interrupter 0 signals the events (`enable_interrupts`).
+    pub fn interrupts(&self) -> bool {
+        self.interrupts
+    }
+
+    /// After an interrupt, before the ring is read: USBSTS's Event
+    /// Interrupt and IMAN's Interrupt Pending cleared (both write 1 to
+    /// clear; xHCI 1.2, 5.4.2 and 5.5.2.1), so an event written from now
+    /// on is another interrupt. The Event Handler Busy flag is cleared as
+    /// the dequeue pointer moves (`next_event`).
+    pub fn acknowledge(&mut self) {
+        let (op, ir) = (self.hc.op, self.hc.rt + IR0);
+        self.hc.p.write32(op + USBSTS, STS_EINT);
+        let iman = self.hc.p.read32(ir + IMAN);
+        self.hc.p.write32(ir + IMAN, iman & IMAN_IE | IMAN_IP);
+    }
+
+    /// Whether an event is waiting on the ring, unread (for a look that
+    /// came on its time rather than on an interrupt: an event found then
+    /// had no interrupt yet).
+    pub fn events_waiting(&self) -> bool {
+        self.hc.deferred_len != 0
+            || self.hc.events.read32(self.hc.deq * 16 + 12) & TRB_CYCLE == self.hc.ccs
+    }
+
+    /// What the events read since the last call were about
+    /// (`ACTIVITY_*`), for the thread that took the interrupt: whom to
+    /// wake.
+    pub fn take_activity(&mut self) -> u32 {
+        core::mem::take(&mut self.activity)
+    }
+
     /// Events no one asked for, since the start.
     pub fn strays(&self) -> u64 {
         self.hc.strays
@@ -3207,13 +3876,14 @@ fn connected_ports<P: Platform>(hc: &mut Hc<P>) -> [Option<(u8, u32)>; 32] {
         if v & PORT_CCS == 0 {
             continue;
         }
+        let path = Path { controller: hc.controller, port, route: 0 };
         if v & PORT_PED == 0 {
             // A USB 2 port: reset it to enable it (a USB 3 port enables
             // itself when its link trains).
             hc.p.write32(r, v & PORT_PRESERVE | PORT_PR);
             if !hw::wait_for(&hc.p, 500 * MS, |p| p.read32(r) & PORT_PRC != 0) {
-                log!(warn, "usb: port {port}: reset did not complete");
-                hc.note(port_failure(port, "the port's reset"));
+                log!(warn, "usb: port {path}: reset did not complete");
+                hc.note(port_failure(path, "the port's reset"));
                 continue;
             }
             // The reset recovery time (USB 2.0, 7.1.7.5).
@@ -3222,12 +3892,12 @@ fn connected_ports<P: Platform>(hc: &mut Hc<P>) -> [Option<(u8, u32)>; 32] {
         let v = hc.p.read32(r);
         hc.p.write32(r, v & PORT_PRESERVE | PORT_CHANGES);
         if v & PORT_PED == 0 {
-            log!(warn, "usb: port {port}: device present but the port is not enabled");
-            hc.note(port_failure(port, "the port to be enabled"));
+            log!(warn, "usb: port {path}: device present but the port is not enabled");
+            hc.note(port_failure(path, "the port to be enabled"));
             continue;
         }
         let speed = v >> 10 & 0xf;
-        log!(info, "usb: port {port}: device connected, speed {}", speed_name(speed));
+        log!(info, "usb: port {path}: device connected, speed {}", speed_name(speed));
         if n < out.len() {
             out[n] = Some((port, speed));
             n += 1;
@@ -3237,7 +3907,7 @@ fn connected_ports<P: Platform>(hc: &mut Hc<P>) -> [Option<(u8, u32)>; 32] {
 }
 
 /// A device on `port` that never got as far as a slot.
-fn port_failure(port: u8, what: &'static str) -> Seen {
+fn port_failure(port: Path, what: &'static str) -> Seen {
     Seen {
         port,
         speed: 0,
@@ -3262,10 +3932,31 @@ fn speed_name(speed: u32) -> &'static str {
     }
 }
 
+/// Where a device behind a hub is, for its set-up line: its root port
+/// and its TT.
+struct Behind {
+    root: u8,
+    hub: bool,
+    tt: (u8, u8),
+}
+
+impl core::fmt::Display for Behind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if !self.hub {
+            return Ok(());
+        }
+        write!(f, ", root port {}", self.root)?;
+        match self.tt {
+            (0, _) => Ok(()),
+            (slot, port) => write!(f, ", TT of slot {slot} port {port}"),
+        }
+    }
+}
+
 /// What the hardware report keeps of `dev`.
 fn seen_of<M>(dev: &Device<M>, kind: Option<&'static str>, error: Option<Error>) -> Seen {
     Seen {
-        port: dev.port,
+        port: dev.path,
         speed: dev.speed,
         vendor: dev.vendor,
         product: dev.product,
@@ -3300,13 +3991,14 @@ fn note_interfaces<M>(dev: &mut Device<M>, desc: &[u8]) {
     }
 }
 
-fn setup<P: Platform>(hc: &mut Hc<P>, port: u8, speed: u32) -> Result<Device<P::Mem>, Error> {
-    let mut dev = match hc.address(port, speed) {
+fn setup<P: Platform>(hc: &mut Hc<P>, place: Place) -> Result<Device<P::Mem>, Error> {
+    let port = place.path;
+    let mut dev = match hc.address(place) {
         Ok(dev) => dev,
         Err(e) => {
             hc.note(Seen {
                 port,
-                speed,
+                speed: place.speed,
                 vendor: 0,
                 product: 0,
                 class: 0,
@@ -3318,25 +4010,19 @@ fn setup<P: Platform>(hc: &mut Hc<P>, port: u8, speed: u32) -> Result<Device<P::
             return Err(e);
         }
     };
+    let behind = Behind { root: port.port, hub: dev.parent.is_some(), tt: dev.tt };
     log!(
         info,
-        "usb: port {port}: device {:04x}:{:04x} on slot {}",
+        "usb: port {port}: device {:04x}:{:04x} on slot {}, route {:#07x}{behind}",
         dev.vendor,
         dev.product,
-        dev.slot
+        dev.slot,
+        port.route
     );
     let kind = match hc.configure(&mut dev) {
         Ok(kind) => kind,
         Err(e) => {
             hc.note(seen_of(&dev, None, Some(e)));
-            if dev.class == 9 {
-                log!(
-                    warn,
-                    "usb: port {port}: a hub ({:04x}:{:04x}); gala drives no hubs, so the devices behind it are not seen",
-                    dev.vendor,
-                    dev.product
-                );
-            }
             hc.release(dev);
             return Err(e);
         }

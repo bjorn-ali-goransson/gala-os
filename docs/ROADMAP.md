@@ -278,7 +278,7 @@ has a section under "Open items".
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
 | AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`; built from source: `lx_radv_src`; for Windows with gala's winsys: `radv_win`, presenting to a window: `radv_wsi`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU driver with the virtio, AHCI, NVMe and xHCI devices in translated domains, aliases behind bridges and IVMD ranges from the IVRS, faults logged on the unit's MSI, and their interrupts remapped); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
-| USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (polled, root ports: `usb_input`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on the root ports (`nic_hotplug_test`), Bulk-Only mass storage for the hardware report (`hwreport_uefi`, `hwreport_bios`); next device interrupts, hubs, sticks as disks |
+| USB | USB: xHCI, keyboards, mice and storage | in progress | xHCI and HID keyboards and mice done (every controller, serviced from its MSI-X or MSI: `usb_input`, `usb_msi`, `usb_poll`; behind USB 2.0 hubs, nested: `usb_hub_input`, `usb_hub_net`, `usb_hub_hotplug`), the tablet (`usb_tablet`) and HID touch screens (host-tested: QEMU has no USB one; the touch path booted through `virtio-multitouch-pci`: `touch`), a CDC-ECM/NCM Ethernet adapter (`usb_net`), devices plugged in and unplugged on root ports and behind hubs (`nic_hotplug_test`, `usb_hub_hotplug`), Bulk-Only mass storage for the hardware report (`hwreport_uefi`, `hwreport_bios`); next set-up off the controller's lock, sticks as disks, a real machine |
 | IN | The installer: gala onto a machine's disk | in progress (steps 1-4: `gala setup` and the graphical `installer.exe` install, the disk boots, on x86-64 and aarch64: `install_to_disk`, `arm_install_to_disk`, `install_gui`; unattended from an answer file: `install_unattended`; into a GPT disk's free space, its partitions kept, beside its own EFI system partition or with a new one: `install_free_space`, `install_free_space_esp` and `arm_install_free_space_esp`, the firmware's boot entry made where the removable-media path is another system's; on BIOS machines, Limine's BIOS boot code written too: `install_bios`; UEFI variables on both architectures: `fwenv_test`, `arm_fwenv_test`, `fwenv_bios`) | a native gala program on the USB image's desktop: GPT partitions, an EFI system partition with Limine and the kernel, C: in a partition; erase-the-disk and free-space installs first, beside Windows later; a two-boot scenario (install unattended, then boot from the disk alone) |
 | HW | A real laptop: gala on hardware, waiting for updates | in progress | the target of IN and R8/R9 (the owner): the hardware report image, which writes what gala found back onto its boot stick (step 0, done in QEMU: `hwreport_uefi`, `hwreport_bios`), AHCI and NVMe disks (drivers done in QEMU, step 1), USB keyboards and mice (done in QEMU, item USB), a network (a wired USB adapter, then item WF), the firmware's framebuffer, power; the owner's laptop is the first machine |
 | RB | A robot on gala: the hotel ombudsman | in progress | the owner's application: a robot in each hotel of Madinah's central area that takes guests' complaints; done: SER's COM ports, SND's playback and capture with WASAPI, USB's touch screens, KI; next: WF's real card (DR's driver host), FL's fleet over `gala mcp`, then trying it all on the robot's hardware |
@@ -2171,9 +2171,15 @@ use. Wanted next (the owner), its HID part first: it is what stands
 between gala and a machine of the owner's own, where the desktop comes
 up and cannot be touched.
 
-**Today**: USB keyboards and mice work, through gala's own polled
-xHCI driver and HID (ARCHITECTURE "USB"): the devices on the root
-ports at boot are enumerated, a keyboard is read in the boot protocol,
+**Today**: USB keyboards and mice work, through gala's own xHCI
+driver and HID (ARCHITECTURE "USB"): every xHCI controller (up to
+four) is driven, its events serviced from its MSI-X interrupt (its MSI
+without MSI-X, `usb_msi`; polled every 10 ms with neither, said so,
+`usb_poll`); the devices on the root ports and behind hubs (USB 2.0
+and USB 3: ports powered, connections read from the status change
+endpoint, devices reset through their hub's port and addressed with
+their route string and, below a high-speed hub, its transaction
+translator; at most five tiers) are enumerated at boot, a keyboard is read in the boot protocol,
 a mouse through its report descriptor, and both go into the desktop's
 input as the PS/2 driver's events do. Scenario `usb_input`
 (`usbinput_test` on q35 with `qemu-xhci`, `usb-kbd`, `usb-mouse` and
@@ -2190,8 +2196,12 @@ and a model controller, and the path past it is booted with QEMU's
 QMP's `input-send-event`). A USB
 Ethernet adapter (CDC-ECM or NCM) is the network card where there is
 no virtio-net card (scenario `usb_net`: QEMU's `usb-net`, an echo
-over TCP). Devices on the root ports may be plugged in and unplugged
-while gala runs: the "usb" thread services the ports every 10 ms
+over TCP). Behind QEMU's `usb-hub` the same work: `usb_hub_input`
+(the keyboard behind a hub, the mouse behind two), `usb_hub_net` (the
+adapter behind two), `usb_hub_hotplug` (unplugged from a hub's port
+and plugged in again); USB 3 hubs and TTs are host-tested only (QEMU's
+hub is a full-speed one). Devices may be plugged in and unplugged
+while gala runs: each controller's thread, woken by its interrupt, services the ports
 (debounce, reset, set-up; a device unplugged gives its slot back, a
 keyboard lets go of its keys) and writes `usb attached`/`usb detached`
 events (`events=usb`); an adapter unplugged and plugged in again is
@@ -2204,20 +2214,25 @@ PS/2 controller (ports 0x60 and 0x64) never answered`, scenario
 not through gala. A USB stick is driven too (Bulk-Only transport, SCSI
 commands: ARCHITECTURE "USB", "Mass storage"), for the hardware report
 only (scenarios `hwreport_uefi`, `hwreport_bios`: `usb-storage` on
-`qemu-xhci`); a hub on a root port is seen and said to be unsupported.
+`qemu-xhci`); the report lists every controller's devices, those behind
+hubs by path (the report scenarios add a second controller with two
+hubs).
 
 **Next** (each step test first):
-1. Device interrupts: MSI/MSI-X for PCI devices, the virtio devices
-   moved off polling first (their scenarios unchanged), then xHCI's
-   event ring (the driver polls it today, from the input thread).
+1. Device interrupts (xHCI done: MSI-X, else MSI, else polled and
+   said so; `usb_msi`, `usb_poll`, `amd_iommu_intremap` with its entry
+   remapped): the virtio devices moved off polling (their scenarios
+   unchanged).
 2. The rest of the xHCI driver (steps done: rings, slots, enumeration
    of root ports, control and interrupt transfers, a stalled or failed
    transfer, the USB Legacy Support handoff, devices plugged in and
-   unplugged on the root ports with the `events=usb` category,
-   `nic_hotplug_test`): hubs, more than one controller, set-up taken
-   out from under the controller's lock (it holds interrupts off for
-   the few milliseconds a device takes; with step 1's interrupts it
-   becomes a wait on the event ring), a keyboard or mouse plugged in
+   unplugged with the `events=usb` category, `nic_hotplug_test`; hubs,
+   nested and hot-plugged, `usb_hub_*`; every controller): set-up and a
+   hub's port reads taken out from under the controller's lock (they
+   hold interrupts off for the few milliseconds a device takes, spinning
+   on the event ring: a wait on step 1's interrupt instead), a hub's
+   over-current and power changes acted on, multi-TT hubs used as such,
+   a USB 3 hub booted (QEMU has none: a real one), a keyboard or mouse plugged in
    through the monitor in a scenario (host tests only today), the
    device tree in `gala devices`.
 3. HID (done: the boot keyboard, the report-descriptor mouse, the
@@ -10767,8 +10782,8 @@ to their stick. Not yet run on a physical machine. The disk is virtio-blk, NVMe 
 tested in QEMU: `disk_test_ahci`, `disk_test_nvme`, their resets,
 `persist_nvme`, `disk_stress_*`, `multi_disk_controllers`; not yet on
 a real machine). USB keyboards and mice
-work through gala's xHCI driver (item USB, `usb_input`; polled, root
-ports at boot), and a USB Ethernet adapter is the network card where
+work through gala's xHCI driver (item USB, `usb_input`; every
+controller, interrupt-driven, behind hubs: `usb_hub_input`), and a USB Ethernet adapter is the network card where
 there is no virtio-net one (`usb_net`); with neither PS/2 nor USB
 input devices the input thread says so and stops.
 
@@ -10777,8 +10792,8 @@ owner's laptop):
 0. The first report from the owner's laptop (an Intel one; the report
    image above, nothing in it specific to a model): what it says
    decides the order of the steps below. Left in the report itself:
-   sticks behind a hub or on a second xHCI controller (a dock, some
-   laptops' USB-C ports) are not seen, PS/2 is probed only when the
+   a fifth xHCI controller and EHCI-routed ports are not seen (sticks
+   behind hubs and on up to four controllers are), PS/2 is probed only when the
    desktop starts (its lines come in a later write), and aarch64 has no
    report image.
 1. Disks: AHCI (`-device ahci`) and NVMe (`-device nvme`) drivers from
@@ -10796,8 +10811,7 @@ owner's laptop):
    (refused today) through the file systems and the geometry IOCTLs,
    interrupts on aarch64 (no MSI target).
 2. Input: item USB's xHCI and HID keyboards and mice, done in QEMU;
-   left: its device interrupts, hubs (hot plug on the root ports is
-   done), and the owner's
+   left: the owner's
    laptop's keyboard and touchpad.
 3. A network: a wired USB Ethernet adapter (CDC-ECM/NCM), done in
    QEMU (`usb_net`); left: WF layer 1's DHCP (the address is still
@@ -10968,11 +10982,10 @@ What steps 1 to 4 leave, in this item's order:
 - Control transfers for a setting (the rate, the lines, a break) run
   with the ports' lock and the controller's lock held, interrupts off
   on that CPU for the transfer (milliseconds in QEMU, at least a frame
-  on a real device), as the USB set-up does until the controller has
-  its interrupter (item USB step 1).
+  on a real device), as the USB set-up does (item USB step 2: a wait on
+  the controller's interrupt instead).
 - A USB adapter's port is polled every millisecond while open (Known
-  issues "USB serial adapters are polled"), until the xHCI driver has
-  its interrupter (item USB step 1).
+  issues "USB serial adapters are polled").
 - Measured on Windows, not yet: a cancelled read's Information
   (IRP_MJ_READ (Serial)'s page lists it for every status, which gala
   follows); whether XON and XOFF are taken out of what a program reads
@@ -11130,15 +11143,17 @@ Each entry: what, why it matters, the structural fix, the owning item.
   Item AR.
 
 - **USB serial adapters are polled** (nt::serial, `Usb` transport):
-  the xHCI driver has no interrupter, so the `serial` kernel thread
-  takes an open adapter's completed bulk transfers off the
-  controller's event ring every millisecond (only while one of its
-  ports is open; the 16550 is interrupt driven). The adapter holds what
-  comes meanwhile in its 8 queued transfers and its own buffer, so
-  nothing is lost, but each open adapter costs a wakeup a millisecond
-  and a byte waits up to a millisecond more. Structural fix: the
-  xHCI's interrupter (item USB step 1), whose transfer events then
-  wake the port as the UART's interrupt does. Item SER.
+  the `serial` kernel thread takes an open adapter's completed bulk
+  transfers off the controller's event ring every millisecond (only
+  while one of its ports is open; the 16550 is interrupt driven). The
+  adapter holds what comes meanwhile in its 8 queued transfers and its
+  own buffer, so nothing is lost, but each open adapter costs a wakeup
+  a millisecond and a byte waits up to a millisecond more. Structural
+  fix: the xHCI driver is interrupt-driven now and its thread already
+  kicks `nt::serial` when a serial adapter's transfer completes
+  (`ACTIVITY_SERIAL`); left is the port marked dirty by that kick and
+  the `Usb` transport made `interrupt_driven`, as the UART's is. Item
+  SER.
 
 - **The wasm build uses `RUSTC_BOOTSTRAP=1`** (xtask `wasm::build`
   only): Web Workers sharing one memory need the standard library

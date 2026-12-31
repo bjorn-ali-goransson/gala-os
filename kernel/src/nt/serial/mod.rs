@@ -2136,7 +2136,7 @@ fn on_interrupt(hw: usize) {
 
 /// The `serial` thread: names the USB adapters that come and lets go of
 /// those that leave; polls each open USB adapter's port every
-/// millisecond (until the xHCI has its interrupter: ROADMAP "Known
+/// millisecond (until its transfers wake the port: ROADMAP "Known
 /// issues"); logs what the UARTs' interrupts saw; completes the pending
 /// requests that ended, waking at the next one's timeout. Asleep on
 /// KICK otherwise: an open, an adapter coming or going, an interrupt

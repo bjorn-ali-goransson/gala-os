@@ -194,10 +194,10 @@ window drawn and clicked (`lx_gtk`; ROADMAP items LX and LD).
 - **Tested in virtual machines, not yet on a physical PC** (ROADMAP HW).
   The drivers are for what QEMU offers: storage on virtio-blk, AHCI or
   NVMe; the network on virtio-net or a USB Ethernet adapter (CDC-ECM or
-  NCM); a PS/2 or USB keyboard and mouse (xHCI, on the root ports: no
-  USB hubs yet); the screen on the firmware's framebuffer or a
-  virtio-gpu. Most devices are polled (device interrupts are next,
-  ROADMAP USB). A PC's built-in network card, Wi-Fi card and sound chip
+  NCM); a PS/2 or USB keyboard and mouse (xHCI, on the root ports or
+  behind USB hubs); the screen on the firmware's framebuffer or a
+  virtio-gpu. Most devices are polled (xHCI is interrupt-driven; the
+  virtio devices are next, ROADMAP USB). A PC's built-in network card, Wi-Fi card and sound chip
   have no driver yet; gala's Wi-Fi and sound are tested in virtual
   machines only. What a stick or an installed disk needs is under
   [Booting a PC from a USB stick](#booting-a-pc-from-a-usb-stick).
@@ -460,8 +460,9 @@ so the result can be read on any other computer and sent back.
    build.
 2. Write it to a USB stick of at least 256 MB, as in step 2 above (`dd`,
    or Rufus in "DD image mode", or balenaEtcher). **This erases the
-   stick.** Put it in a USB port of the machine itself, not in a hub or
-   a dock (gala drives no hubs yet); a blue USB 3 port is fine.
+   stick.** Put it in a USB port of the machine itself if you can (gala
+   drives hubs, but so far only in virtual machines); a blue USB 3 port
+   is fine.
 3. In the firmware's setup turn **Secure Boot off**, then boot from the
    stick (the boot menu key is often F12, F11, F10 or Esc). UEFI or the
    legacy BIOS mode both work.

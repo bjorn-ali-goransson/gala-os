@@ -488,9 +488,39 @@ Lines that tools and agents rely on:
   transfer that never completes: `usb: mass storage: a transfer of the
   stick (id I) did not complete in 10000 ms; the stick is no longer
   used`; a halt or reset the stick does not take: `usb: mass storage:
-  halt not cleared (...)`, `Bulk-Only reset not taken (...)`. A hub on
-  a root port: `usb: port N: a hub (V:P); gala drives no hubs, so the
-  devices behind it are not seen`.
+  halt not cleared (...)`, `Bulk-Only reset not taken (...)`.
+- The xHCI controllers' interrupts (ARCHITECTURE "USB", "Interrupts"):
+  `usb: xhci at B:D.F: its events are serviced from its MSI-X|MSI
+  interrupt (interrupter 0, at most one every 1000 us)`, or `usb: xhci
+  at B:D.F: no interrupt (<why>); its events are polled every 10 ms`
+  (with `MSI-X entry 0 not routed (...)`, `MSI-X not set up (...)` or
+  `no vector for its MSI (...)` warnings before it when one was tried
+  and failed); with an IOMMU, `iommu: B:D.F (xhci): interrupt remapped:
+  IRTE ...`. `usb: N xHCI controllers in use` when there is more than
+  one; each one's lines after the first say `(controller C)`. A
+  program that waits on USB data that never comes is read against the
+  state dump's interrupt line: interrupts taken but the thread not
+  woken, or timed looks that keep finding events, point at the
+  interrupt path, not the device.
+- USB hubs (ARCHITECTURE "USB", "Hubs"): a device's path in every
+  `usb:` line (`5.2.3`: hub port 3 of the hub on port 2 of the hub on
+  root port 5; `1-5.2` on the second controller) and its route string
+  at set-up (`usb: port P: device V:P on slot S, route 0x00032, root
+  port 5`, with `, TT of slot S port P` below a high-speed hub); `usb:
+  port P: a <kind> hub (V:P) on slot S, route R: n ports (m followed),
+  <TT>, <power switching>, power good T ms after it is switched on;
+  status changes on endpoint E/M`; `usb: hub P: its ports are powered;
+  their status read`; each port change read `usb: hub P: port n:
+  <status>; changed: <changes>` and each reset `usb: hub P: port n:
+  reset`; `usb: hub P: hub status ...` for the hub's own power and
+  over-current; a hub too deep (`below five hubs; the devices behind it
+  are not seen`), a request it refuses (`request R feature F refused
+  (...); the hub is no longer used`), a port whose reset never ends
+  (`the hub's reset of its port did not complete`); a hub unplugged
+  `usb: port P: <kind> ... gone with its hub` for each device behind it,
+  the deepest first; at boot `usb: the devices behind hubs settled in T
+  ms (L looks)` or that they did not in 5000 ms. The hardware report's
+  `[usb]` lists them by path.
 - PCI (ARCHITECTURE "Devices", "Device interrupts: MSI-X"): the
   mechanism, `pci: configuration space through the MCFG's ECAM at
   0xb0000000 (segment 0, buses 0-255; extended configuration space
@@ -984,7 +1014,7 @@ fails the scenario that lost them and names how many.
 | `ipc` | pipes: `pipe create` (pipe number, name, message type, instance), `pipe connect`, `pipe write` (`end`, `to`, `off`: the offset of its first byte in the stream to that end, `bytes`, `queued`), `pipe read` (`end`, `off`, `bytes`, `left`; `by` may be the writer completing a waiting read), `pipe disconnect` (`unread`: bytes discarded), `pipe close`; I/O completion ports: `iocp post` (port number, key, ctx, status, bytes, depth) and `iocp dequeue` (the same with `queued_t` and `queued_by`: when and by which thread the packet was queued); Linux memfds: `lx memfd` (pid, fd, name, flags, node) and `lx memfd seal` (pid, fd, seals asked for, errno or 0). Linux AF_UNIX sockets: `lx unix` (pid, fd, op: socketpair, bind, listen, connect, accept with `new_fd` and `peer_pid`, close of a named socket; the name, a path or `@` and an abstract name; errno or 0: a refused bind, listen or connect is here) and `lx unix rights` (pid, fd, what: sent, received, dropped; count). The window station's clipboard: `clipboard` (pid, tid, session, station; op `open`, `open denied` with the holder, `empty` with the previous owner, `set` and `get` with format, kind and size, `get`'s `source` for a synthesized format and `from_pid`, `close` with `changed` and the listeners told, `listener`; ARCHITECTURE "The clipboard"; scenario `clipboard_test`). Scenario `events_ipc` |
 | `mock` | live mocking's changes (clock control, record/replay) |
 | `net` | TCP accept, connect, close, reset, with local and remote addresses; shutdown (`tcp shutdown`), close and reset with the connection's byte counts (`sent`, `received` by its owner, `unsent`, `unread` then); a listener's backlog filling (`tcp backlog full`: further connections refused, or ignored on Linux sockets) and each SYN ignored over it (`tcp syn ignored`, the client's address); peers TCP gave up on (ARCHITECTURE "TCP: `net::tcp`", give-up times): `tcp connect timed out` (a connection attempt nobody answered in 21 s), `tcp handshake given up` (a listener's half-open connection, 21 s), `tcp connection timed out` (sent data unacknowledged by a silent peer for 100 s), `tcp orphan reset` (a closed connection still finishing after 120 s; no `socket`: its owner closed it); AFD's `afd shutdown after sends`, `afd send failed`, `afd shutdown failed`; the card's DHCP lease (`dhcp lease`: address, prefix, server, gateway, seconds), its renewal (`dhcp renewed`: address, prefix, server, seconds; no address change) and its loss (`dhcp lost`, with `why` `card gone` when its adapter was unplugged); a USB adapter unplugged (`card gone`: its usb `id`, `mac`, the interface `index`), one adopted (`card adopted`: `id`, `port`, `mac`, `index`) and one left without a card, every slot taken (`card refused`: `id`, `port`, `why`); the DHCP and link events carry the card's interface `index`; a lease carried across a kernel handover taken over (`dhcp carried`: address, prefix, server, seconds, `left` and `renewal` in seconds) or not (`dhcp not kept`: address, prefix, `why`); the card's link going down and coming back (`link down`, `link up`); wlanapi's sessions (`wlan`, its `what` `open` with the `interfaces`, `query` with the `opcode` and the `size` or failing `status`, `scan` with the `bsses`, the sessions `told` and those whose queue was `full`, `register` with the `sources` and `previous` ones, `notify` with the `source` and `code`, `close`; each with its `session` and `pid`) |
-| `usb` | USB devices plugged in and unplugged while gala runs (usb::service_thread; ARCHITECTURE "USB"): `usb attached` and `usb detached` (`port`, `id`: the device's number since boot, `kind`, `vendor` and `product` in hex, `slot`) and `usb failed` (`port`) for one that could not be set up. Devices present at boot are not events. Scenarios `nic_hotplug_test`, `usb_serial` |
+| `usb` | USB devices plugged in and unplugged while gala runs (usb::service_thread; ARCHITECTURE "USB"): `usb attached` and `usb detached` (`port`: the root port, `path`: the place behind hubs as the log writes it, `controller`, `route`: the route string, `id`: the device's number since boot with its controller in bits 16 up, `kind`, `vendor` and `product` in hex, `slot`) and `usb failed` (`port`, `path`, `controller`, `route`) for one that could not be set up. Devices present at boot are not events. Scenarios `nic_hotplug_test`, `usb_hub_hotplug`, `usb_serial` |
 | `logon` | LogonUser and LSA logons: pid, user, domain, type, how, status (never the password); NTLM network logons (secur32's server side, GalaLogonNetwork) with `how` `ntlm`; `impersonation` (a thread given a token at identification level because its process may not impersonate it: pid, token id, `how` SetThreadToken or ImpersonateNamedPipeClient, level; with the log line `security: pid P (x.exe) impersonates token T at identification level (...)`; ARCHITECTURE "Access tokens"); UAC's elevations (`elevation`: op asked, allowed, declined, withdrawn or no prompt; the request id, the target, the asker's pid, the milliseconds to the answer, the status; SECURITY "Elevation") |
 | `console` | console sessions and pseudo consoles created, resized, closed (with how many programs it ended); `console denied` (a process refused hosting a console or starting a program in it by its id: id, pid, what; with the warning `security: pid P (x) may not host console N: ...`); `console ctrl`, `console ctrl taken`; `program start` (a console program started from the desktop, once its console host is input idle: id, host, target, pid, waited_ms, status; STATUS_PROCESS_IS_TERMINATING when the host ended first, with a `desktop: ... not started: its console host ... ended` warning; scenario `wasm_launch`); a process moved between consoles (ROADMAP CA, nt::conattach): `console attach` (id, pid, name, host, by: `gala` for `gala console attach` or `AttachConsole`, for: the process named, handles: standard handles swapped), `console detach` (id, pid, name, why: `gala console detach` or `its window closed`, handles put back), `console free` (FreeConsole: the session it left, 0 for the serial line), `console alloc` (AllocConsole: the new session, 0 without a screen). Without the category: `console:` lines for each (`... attached to console M ... K standard handle(s) swapped`, `... detached from console M ...`, `... frees its console`, `... allocates console M`, `console: session M closes: no process is in it any more`) and the state dump's `statedump: consoles:` (each session: origin, host, pending output, member processes) and `statedump: console attachments:` (each attached process's swapped handles and what each was) |
 | `display` | virtio-gpu modes set, device resets, failed commands with their names; `keyed mutex` (ARCHITECTURE "Keyed mutexes"): every operation on a Direct3D keyed mutex -- `what` created, opened, acquired, waiting, woke, released, destroyed, abandoned -- with the `pid`, the `handle` it was made on, the `key` it was taken or given back at, the `fence` that travelled with it and the `shared` handle a create or an open names, so a surface stuck between two devices shows which side holds it and at which key the other waits (scenario `keyedmutex_test`) |
@@ -2232,12 +2262,19 @@ a new line, since QEMU's end can cut the guest's last one off):
    interface N: <kind> mac M, link up|down, address A/P, gateway G,
    metric X, <dhcp or static>`, or `interface N: absent (its usb adapter
    unplugged; mac M)`, then `statedump: net: C address changes`;
-   `loopback only; no card` before any card came), USB (`statedump: usb: R reports, E errors, A attached and D
+   `loopback only; no card` before any card came), USB, for each
+   controller (`(controller C)` from the second on: `statedump: usb: MSI-X|MSI
+   interrupt: N taken (M counted at its vector); the thread woken W
+   times by it, T times by a time (E of them found events no interrupt
+   had brought yet)` or `statedump: usb: no interrupt (<why>): polled
+   every 10 ms`; `statedump: usb: R reports, E errors, A attached and D
    detached since boot, F not set up; port events, events of disabled
-   slots dropped, set aside, strays`, a line for each port's state,
-   `Empty`, `Debounce`, `Resetting`, `Device(i)` or `Failed`, and one
-   for each device: `statedump: usb: device I on port P, slot S: <kind>
-   V:P`; for each touch screen `statedump: usb: touch screen on port P:
+   slots dropped, set aside, strays`, a line for each root port's state,
+   `Empty`, `Debounce`, `Resetting`, `Device(i)` or `Failed`, for each
+   hub `statedump: usb: hub P: n ports, R status change reports, C port
+   changes` (`, its power not yet good`) and its ports' states, and one
+   for each device: `statedump: usb: device I on port P (route R), slot
+   S: <kind> V:P` (`(no longer used: a transfer failed)`); for each touch screen `statedump: usb: touch screen on port P:
    up to K contacts, D down now; B frames cut short, S reports outside a
    frame, I contacts past the maximum ignored`), the IOMMUs once one is
    up (the event logs read first: `statedump: iommu: 0xfed80000: control

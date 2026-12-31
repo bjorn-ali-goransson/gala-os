@@ -390,7 +390,7 @@ fn write(t: &mut Target, stage: &'static str, writes: u32) {
         Ok(()) => {
             NUMBER.store(t.number, Ordering::Release);
             SIZE.store(text.bytes.len() as u64, Ordering::Release);
-            PORT.store(vol.stick.port, Ordering::Release);
+            PORT.store(vol.stick.port.port, Ordering::Release);
             info!(
                 "hwreport: {DIR}/{} written ({} KiB{}; stage: {stage}) in {} ms",
                 name.as_str(),
@@ -894,7 +894,8 @@ fn pci(o: &mut Text) {
     });
     let _ = writeln!(
         o,
-        "  {n} functions; {xhci} xHCI controller(s) (gala drives the first one's root ports)"
+        "  {n} functions; {xhci} xHCI controller(s) (gala drives up to {}, and the hubs on them)",
+        crate::usb::MAX_CONTROLLERS
     );
     let _ = writeln!(o);
 }
@@ -902,7 +903,7 @@ fn pci(o: &mut Text) {
 fn usb(o: &mut Text) {
     let _ = writeln!(
         o,
-        "[usb] the devices seen on the xHCI controller's ports (no hubs: gala drives none)"
+        "[usb] the devices seen on every xHCI controller's ports and behind their hubs (port 2.3: hub port 3 of the hub on root port 2; 1-2.3: the same on the second controller)"
     );
     let mut n = 0;
     let lost = crate::usb::seen(|s| {
