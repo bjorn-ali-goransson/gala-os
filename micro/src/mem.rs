@@ -46,9 +46,9 @@ const CODE: u32 = u32::MAX;
 static ZEROS: Page = [0; PAGE];
 
 /// Decoded instructions kept: 16 bytes of RAM each; a power of two or 0.
-/// `BOARD_PAGES` makes room for them. Every program of programs.txt is as
-/// fast with 512 as with 2048; with 256 a few lose up to a third, and with
-/// none they take up to 8 times as long.
+/// `BOARD_PAGES` makes room for them. Few: what runs often is generated
+/// code (`jit`), and the translator finds here what the interpreter has
+/// just decoded.
 pub const CACHED: usize = 128;
 /// The decoded instructions (`jit::Code`).
 pub type CodeCache = x64emu::Cache<CACHED>;

@@ -24,6 +24,12 @@
 //! gone; a block whose bytes were written (`Jit::written`) stays where it
 //! is, as a branch to the one that is made next for its address.
 //!
+//! **What is not translated.** Code that ran less than `COLD` times before,
+//! as a translation costs as much as some runs of the interpreter; pages
+//! whose code was written to `RESTLESS` times; and single instructions
+//! (`translate::native`), for which a block calls the interpreter and goes
+//! on behind them.
+//!
 //! **Isolation.** Generated code reaches the guest's memory through pages
 //! the platform found the access allowed for, at offsets compared with
 //! their size; the `Cpu` and the `Context` at offsets that are constants;

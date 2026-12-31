@@ -1835,6 +1835,28 @@ took.
   module", "Observability", lists them with the `lx:` log lines (`lx:
   pid <p> execve <path>`, `lx: pid <p> vfork: child pid <c> ...`).
 
+### gala micro
+
+Its log goes to the console, each line after `micro: `. Of a program's end:
+
+- `<program>: exit 0x0; N instructions, N system calls, N ms, N of N pages,
+  N gaps, N decoded`: the pages are the most it used, `decoded` what the
+  interpreter and the translator decoded.
+- `<program>: translated: ...` (ARCHITECTURE "gala micro's translator"):
+  instructions, blocks and bytes made; how many instructions ran as
+  generated code (`run so`); why code went (frames taken for pages, all of
+  it as the mappings changed, blocks written to, pages given up for that);
+  and how often generated code was left: `to link` and `to jump` (a target
+  not known yet), `for a page to read` and `to write` (not at hand;
+  `refused`: never, so the instruction was the interpreter's), `for odd
+  numbers` (single precision that `x64emu::single` leaves to `fp`), `to
+  interpret` (an instruction without a translation), `for flags`. A program
+  that is slow shows there: many of one kind beside few instructions `run
+  so`.
+- `<program>: worked N ms for <keys>`: what each step of the demonstration's
+  script cost, from its keys until the program waited again, the start
+  first.
+
 ### Gap reports
 
 What the ledger says about one program, kept on the machine that ran
