@@ -45,6 +45,8 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use gala_micro::BOARD_PAGES;
 #[cfg(not(feature = "demo"))]
 use gala_micro::bar::Bar;
+#[cfg(feature = "graphics")]
+use gala_micro::gfx::TilePage;
 use gala_micro::kernel::{KERNEL32, Kernel, Platform};
 use gala_micro::mem::{CodeCache, PAGE, Page};
 use gala_micro::script::{Script, Step};
@@ -235,6 +237,7 @@ unsafe extern "C" fn reset() {
 // --- The run --------------------------------------------------------------
 
 /// The page pool: the program's memory.
+#[repr(C, align(4))]
 struct Pool(UnsafeCell<[Page; BOARD_PAGES]>);
 
 // SAFETY: `main` alone takes it, once.
@@ -317,6 +320,25 @@ impl Platform for Board {
     #[cfg(feature = "demo")]
     fn stopped(&mut self) -> bool {
         chip::opened()
+    }
+    #[cfg(feature = "graphics")]
+    fn screen(&mut self) -> Option<&'static gala_micro::vt::Screen> {
+        Some(&chip::screen::TEXT)
+    }
+    #[cfg(feature = "graphics")]
+    fn tiles<'a>(&mut self, page: &'a mut Page) -> Option<&'a TilePage> {
+        let page: *mut Page = page;
+        if !chip::screen::give(page as usize) {
+            return None;
+        }
+        // SAFETY: the page's own bytes, which `give` found aligned for the
+        // words; the exclusive borrow is given up for this one, and any bits
+        // are a word. The second processor only reads them, as words too.
+        Some(unsafe { &*page.cast::<TilePage>() })
+    }
+    #[cfg(feature = "graphics")]
+    fn untile(&mut self) {
+        chip::screen::take_back();
     }
     /// One on the USB port; the monitor's (`vt`) answers else.
     #[cfg(feature = "dvi")]

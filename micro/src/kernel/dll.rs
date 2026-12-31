@@ -19,17 +19,15 @@ pub struct Dll<'a> {
 
 /// The one gala micro comes with (user/micro_kernel32), and all it stands
 /// for.
-#[cfg(not(feature = "graphics"))]
-pub const KERNEL32: Dll<'static> =
-    Dll { names: NAMES.split_at(CONSOLE).0, file: include_bytes!("../../dlls/kernel32.dll") };
-/// The same with windows.
-#[cfg(feature = "graphics")]
-pub const KERNEL32: Dll<'static> =
-    Dll { names: &NAMES, file: include_bytes!("../../dlls/windows.dll") };
-/// How many of `NAMES` a DLL without windows answers to.
-#[cfg(not(feature = "graphics"))]
-const CONSOLE: usize = 14;
-const NAMES: [&str; 19] = [
+pub const KERNEL32: Dll<'static> = Dll {
+    names: NAMES,
+    #[cfg(not(feature = "graphics"))]
+    file: include_bytes!("../../dlls/kernel32.dll"),
+    // The same with windows.
+    #[cfg(feature = "graphics")]
+    file: include_bytes!("../../dlls/windows.dll"),
+};
+const NAMES: &[&str] = &[
     "kernel32.dll",
     "ntdll.dll",
     "api-ms-win-core-synch-l1-2-0.dll",
@@ -44,15 +42,21 @@ const NAMES: [&str; 19] = [
     "api-ms-win-crt-string-l1-1-0.dll",
     "api-ms-win-crt-time-l1-1-0.dll",
     "api-ms-win-crt-utility-l1-1-0.dll",
+    #[cfg(feature = "graphics")]
     "vcruntime140.dll",
+    #[cfg(feature = "graphics")]
     "user32.dll",
+    #[cfg(feature = "graphics")]
     "gdi32.dll",
+    #[cfg(feature = "graphics")]
     "comdlg32.dll",
+    #[cfg(feature = "graphics")]
     "comctl32.dll",
 ];
 /// comctl32.dll's functions that programs import by number: its import
 /// library has no names for them.
-const COMCTL32: [(u64, &[u8]); 1] = [(17, b"InitCommonControls")];
+const COMCTL32: &[(u64, &[u8])] =
+    if cfg!(feature = "graphics") { &[(17, b"InitCommonControls")] } else { &[] };
 
 const MAX_DLLS: u32 = 32;
 const MAX_IMPORTS: u32 = 1024;

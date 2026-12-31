@@ -219,7 +219,7 @@ impl<'a> Gfx<'a> {
     /// A colour as a COLORREF.
     pub fn colorref(&self, colour: u8) -> u32 {
         let c = u32::from(self.palette[usize::from(colour & 15)]);
-        (c >> 8 & 15) * 0x11 | (c >> 4 & 15) * 0x1100 | (c & 15) * 0x11_0000
+        ((c >> 8 & 15) * 0x11) | ((c >> 4 & 15) * 0x1100) | ((c & 15) * 0x11_0000)
     }
 
     /// The place of a glyph's two colours, if one is left.
@@ -314,7 +314,7 @@ impl<'a> Gfx<'a> {
             let colours = self.picture().map_or(0, |p| p.colours[pair].load(Relaxed));
             let bits = crate::font::ROWS[y & 15][usize::from(entry & 0xff)].load(Relaxed);
             let (fg, bg) = (colours & 15, colours >> 4 & 15);
-            bg * 0x1111_1111 ^ (fg ^ bg) * 0x1111_1111 & mask(bits)
+            (bg * 0x1111_1111) ^ ((fg ^ bg) * 0x1111_1111 & mask(bits))
         }
     }
 

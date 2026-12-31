@@ -19,6 +19,8 @@
 //! - `cdc`: the console as a serial port on a USB cable.
 //! - `vt`, `dvi`, `font`: the console on a monitor of the board's own: the
 //!   terminal, the picture's lines and its characters.
+//! - `gfx`, `picture`: with the feature `graphics`, what programs with
+//!   windows draw, in tiles instead of a frame buffer.
 
 #![no_std]
 #![forbid(unsafe_code)]

@@ -31,6 +31,7 @@ mod context;
 mod dll;
 mod exception;
 mod file;
+#[cfg_attr(not(feature = "graphics"), path = "kernel/no_gui.rs")]
 mod gui;
 mod info;
 mod names;
@@ -446,6 +447,7 @@ pub struct Kernel<'a, P> {
     objects: [Object; MAX_OBJECTS],
     handles: [Option<Handle>; MAX_HANDLES],
     ntdll: Option<ntdll::Ntdll<'a>>,
+    #[cfg(feature = "graphics")]
     gui: gui::Gui<'a>,
     apcs: apc::Queue,
     next_tid: u32,
@@ -482,6 +484,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             objects: const { [Object { refs: 0, body: Body::Free }; MAX_OBJECTS] },
             handles: const { [None; MAX_HANDLES] },
             ntdll: None,
+            #[cfg(feature = "graphics")]
             gui: const { gui::Gui::NONE },
             apcs: const { apc::Queue::new() },
             next_tid: 8,
@@ -1383,6 +1386,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             0x55 => self.create_file(a, rsp).into(),
             0x58 => self.open(a0, a1 as u32, a2, names::ANY_DIRECTORY).into(),
             // GalaMicroGui(what, block, data, count): gala micro's own.
+            #[cfg(feature = "graphics")]
             0x7e00 => self.gui(a0 as u32, a1, a2, a3 as u32).into(),
             _ => self.more_services(i, number, a, rsp)?,
         })

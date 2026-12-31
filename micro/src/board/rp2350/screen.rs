@@ -5,6 +5,11 @@
 //! runs from RAM (micro/rp2350/hot.ld) and takes no interrupts, so the
 //! programs' processor and the flash do not hold it up.
 //!
+//! With the feature `graphics` a program's picture can take the text's
+//! place, from the start of a frame on. Its tiles are in pages the kernel
+//! has given from the page pool's end (`give`); they are the kernel's again
+//! only when the second processor no longer shows a picture (`take_back`).
+//!
 //! The kernel writes `TEXT` and never waits for the monitor. What the
 //! second processor sees go wrong it counts, and the log has it (`state`).
 
@@ -14,6 +19,8 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed, Ordering::SeqCst, fence};
 use gala_micro::dvi::{self, Line, Send};
+#[cfg(feature = "graphics")]
+use gala_micro::mem::PAGE;
 use gala_micro::vt::{REPORT, Screen};
 
 /// The text on the monitor.
@@ -55,6 +62,68 @@ static LATE: AtomicU32 = AtomicU32::new(0);
 static BROKEN: AtomicU32 = AtomicU32::new(0);
 /// The exception that ended the second processor.
 static FAULT: AtomicU32 = AtomicU32::new(0);
+
+/// Pages of the pool that hold tiles, the pool's last one first, and where
+/// the pool ends.
+#[cfg(feature = "graphics")]
+static TILES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// The frame on the monitor is a program's picture.
+#[cfg(feature = "graphics")]
+static SHOWS: AtomicU32 = AtomicU32::new(0);
+
+/// The page is the picture's: no other is between it and the last one, or
+/// the pool's end.
+#[cfg(feature = "graphics")]
+pub fn give(page: usize) -> bool {
+    let [count, end] = &TILES;
+    let n = count.load(Relaxed);
+    if n == 0 {
+        end.store((page + PAGE) as u32, Relaxed);
+    }
+    if page + PAGE * (n as usize + 1) != end.load(Relaxed) as usize || !page.is_multiple_of(4) {
+        return false;
+    }
+    count.store(n + 1, SeqCst);
+    true
+}
+
+/// The picture is over (`Screen::show_picture`): when this comes back, the
+/// second processor has begun a frame of text, or has ended.
+#[cfg(feature = "graphics")]
+pub fn take_back() {
+    fence(SeqCst);
+    while SHOWS.load(SeqCst) != 0 && FAULT.load(Relaxed) == 0 {}
+    TILES[0].store(0, SeqCst);
+}
+
+/// A word of the tiles, as `dvi::draw_picture` counts them.
+#[cfg(feature = "graphics")]
+#[inline(always)]
+fn tile(n: usize) -> u32 {
+    let [count, end] = &TILES;
+    let page = (n / 1024) as u32;
+    if page >= count.load(Relaxed) {
+        return 0;
+    }
+    // Within a page `give` was given: a read of the RAM.
+    read(end.load(Relaxed) as usize - PAGE * (page as usize + 1) + 4 * (n % 1024))
+}
+
+/// What the frame that begins now shows, said to `take_back` first.
+#[inline(always)]
+fn picture() -> bool {
+    #[cfg(feature = "graphics")]
+    {
+        // Said before it is looked at: `take_back` waits for one frame too
+        // many rather than for none.
+        SHOWS.store(1, SeqCst);
+        let on = TEXT.has_picture();
+        SHOWS.store(on.into(), SeqCst);
+        on
+    }
+    #[cfg(not(feature = "graphics"))]
+    false
+}
 
 /// Starts the picture. clk_hstx runs by now (`super::clocks`).
 pub fn start() -> Result<(), &'static str> {
@@ -182,9 +251,10 @@ fn scan() -> ! {
         while read(DMA_ABORT) != 0 {}
         write(HSTX_CTRL, 0);
         let mut line = 0;
+        let mut shown = picture();
         for n in 0..2 {
             write(channel(n) + 0x04, HSTX_FIFO as u32);
-            set(n, line);
+            set(n, line, shown);
             // The alias that does not start it.
             write(channel(n) + 0x10, control(1 - n as u32));
             line += 1;
@@ -200,7 +270,7 @@ fn scan() -> ! {
             let other = 1 << (1 - n);
             while read(DMA_ENDED) & 1 << n == 0 {}
             write(DMA_ENDED, 1 << n);
-            set(n, line);
+            set(n, line, shown);
             if read(DMA_ENDED) & other != 0 {
                 // The other one has ended too, and this one may have begun
                 // with its last line: the frame is lost.
@@ -209,11 +279,17 @@ fn scan() -> ! {
             }
             // After a late line the next one is what its buffer has: time
             // is made up before the monitor can lose the picture.
-            if !core::mem::take(&mut late)
-                && let Send::Text(y) = dvi::send(line)
-            {
-                let blink = FRAMES.load(Relaxed) & 32 == 0;
-                dvi::draw(&TEXT, y, blink, &LINES[n]);
+            let what = dvi::send(line, shown);
+            if !core::mem::take(&mut late) && !matches!(what, Send::Same(_)) {
+                match what {
+                    Send::Text(y) => {
+                        let blink = FRAMES.load(Relaxed) & 32 == 0;
+                        dvi::draw(&TEXT, y, blink, &LINES[n]);
+                    }
+                    #[cfg(feature = "graphics")]
+                    Send::Picture(y) => dvi::draw_picture(&TEXT, y, &LINES[n], tile),
+                    _ => {}
+                }
                 if read(DMA_ENDED) & other != 0 {
                     late = true;
                     LATE.store(LATE.load(Relaxed) + 1, Relaxed);
@@ -222,6 +298,7 @@ fn scan() -> ! {
             line += 1;
             if line == dvi::LINES {
                 line = 0;
+                shown = picture();
                 FRAMES.store(FRAMES.load(Relaxed).wrapping_add(1), Relaxed);
             }
             n = 1 - n;
@@ -231,10 +308,10 @@ fn scan() -> ! {
 
 /// The channel's next line; it starts when the other one ends.
 #[inline(always)]
-fn set(n: usize, line: usize) {
-    let words: &[AtomicU32] = match dvi::send(line) {
+fn set(n: usize, line: usize, picture: bool) {
+    let words: &[AtomicU32] = match dvi::send(line, picture) {
         Send::Same(words) => words,
-        Send::Text(_) => &LINES[n & 1],
+        _ => &LINES[n & 1],
     };
     write(channel(n), words.as_ptr() as u32);
     write(channel(n) + 0x08, words.len() as u32);

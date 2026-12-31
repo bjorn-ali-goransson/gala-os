@@ -23,7 +23,9 @@ use crate::kernel::Platform;
 use crate::mem::Page;
 use crate::picture::Picture;
 use crate::{COLUMNS, ROWS};
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed, Ordering::Release};
+#[cfg(feature = "graphics")]
+use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// The programs' rows and the status bar's.
 pub const HEIGHT: usize = ROWS + 1;
@@ -51,6 +53,7 @@ pub struct Screen {
     /// Row * 256 + column, or `HIDDEN`.
     cursor: AtomicU32,
     /// Not 0: a program's picture is where the text was (`picture`).
+    #[cfg(feature = "graphics")]
     picture: AtomicU32,
 }
 
@@ -66,14 +69,23 @@ impl Screen {
             cells: [const { [const { AtomicU32::new(BLANK) }; COLUMNS] }; HEIGHT],
             under: [const { [const { AtomicU32::new(0) }; UNDER] }; HEIGHT],
             cursor: AtomicU32::new(HIDDEN),
+            #[cfg(feature = "graphics")]
             picture: AtomicU32::new(0),
         }
     }
 
     /// Whether it shows a picture; the terminal then writes nothing.
+    #[cfg(feature = "graphics")]
     #[inline(always)]
     pub fn has_picture(&self) -> bool {
         self.picture.load(Relaxed) != 0
+    }
+
+    /// (An image without the feature `graphics` shows none.)
+    #[cfg(not(feature = "graphics"))]
+    #[inline(always)]
+    pub const fn has_picture(&self) -> bool {
+        false
     }
 
     /// The text's memory, for `picture`.
@@ -91,7 +103,8 @@ impl Screen {
             self.under.as_flattened().iter().for_each(|w| w.store(0, Relaxed));
         }
         // After what it says is so.
-        self.picture.store(on.into(), Release);
+        #[cfg(feature = "graphics")]
+        self.picture.store(on.into(), Ordering::Release);
     }
 
     /// A row's cells and underlines, and the column of the cursor in it.
