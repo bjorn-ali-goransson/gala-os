@@ -188,10 +188,18 @@ impl<'a, M: Memory> Sim<'a, M> {
     }
 
     pub fn step(&mut self) {
-        if let Some(f) = crate::HELPER.get(self.r[15].wrapping_sub(FUNCTIONS) as usize / 4) {
+        let function = self.r[15].wrapping_sub(FUNCTIONS) as usize / 4;
+        if function < crate::HELPERS {
             // As a function may.
             assert_eq!(self.r[13] % 8, 0);
-            let r = f(self.r[0], self.r[1], self.r[2]);
+            let r = match crate::SINGLE.get(function) {
+                Some(f) => f(self.r[0], self.r[1], self.r[2]),
+                None => {
+                    let pair = |i: usize| join(&self.r[i..]);
+                    let mxcsr = self.mem.load(self.r[13], 4);
+                    crate::DOUBLE[function - crate::SINGLE.len()](pair(0), pair(2), mxcsr)
+                }
+            };
             (self.r[0], self.r[1]) = (r as u32, (r >> 32) as u32);
             (self.r[2], self.r[3], self.r[12]) = (0xdead_0002, 0xdead_0003, 0xdead_000c);
             self.cycles += 80; // about

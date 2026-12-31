@@ -21,15 +21,16 @@ demo = ["rp2350"]
 dvi = ["demo"]
 # Programs with windows on that monitor: the tiles, the drawing, its fonts
 # and the DLL with user32 and gdi32 (src/gfx.rs, dlls/windows.dll). An image
-# without it has none of their flash or RAM.
-graphics = ["dvi"]
+# without it has none of their flash or RAM. What draws computes in double
+# precision, too.
+graphics = ["dvi", "x64thumb/doubles"]
 # The Pico 2 W's radio, for Bluetooth (src/board/rp2350/cyw43.rs). The image
 # then holds its firmware, which xtask fetches (THIRD_PARTY.md).
 bluetooth = ["rp2350"]
 
 [dependencies]
-x64emu = { path = "../kernel/x64emu" }
-x64thumb = { path = "../kernel/x64thumb" }
+x64emu = { path = "../kernel/x64emu", default-features = false }
+x64thumb = { path = "../kernel/x64thumb", default-features = false }
 lx_abi = { path = "../kernel/lx_abi" }
 
 # The keyboard that tests/ble.rs pairs with has its own cryptography.

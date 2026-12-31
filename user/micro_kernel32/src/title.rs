@@ -59,31 +59,52 @@ pub fn button(down: bool) {
 
 // --- Icons ----------------------------------------------------------------------------
 
-/// A 16 by 16 icon of 16 colours in a program's file: RT_ICON's header, its
-/// colours, the pixels and which of them show nothing, the last row first.
-struct Icon(&'static [u8; Self::SIZE]);
+/// A 16 by 16 icon of 16 or 256 colours in a program's file: RT_ICON's
+/// header, its colours, the pixels and which of them show nothing, the last
+/// row first.
+struct Icon {
+    /// Bits of a pixel, 4 or 8.
+    depth: usize,
+    bytes: &'static [u8],
+}
 
 impl Icon {
-    const SIZE: usize = 40 + 64 + 128 + 64;
+    const fn size(depth: usize) -> usize {
+        Self::pixels(depth) + 32 * depth + 64
+    }
+
+    const fn pixels(depth: usize) -> usize {
+        40 + (4 << depth)
+    }
 
     fn at(h: Handle) -> Option<Icon> {
         if h <= 0xffff {
             return None; // one of the system's
         }
         // SAFETY: only `load` makes such a handle, of an icon that long.
-        Some(Icon(unsafe { &*(h as *const [u8; Self::SIZE]) }))
+        unsafe {
+            let depth = usize::from(*((h + 14) as *const u8));
+            let bytes = core::slice::from_raw_parts(h as *const u8, Self::size(depth));
+            Some(Icon { depth, bytes })
+        }
     }
 
     fn draw(&self, dc: &gdi32::Dc, (left, top): (i32, i32)) {
+        let pixels = Self::pixels(self.depth);
+        let mask = pixels + 32 * self.depth;
         for y in 0..16 {
             let row = 15 - y;
             let colour = |x: usize| {
-                if self.0[232 + 4 * row + x / 8] >> (7 - x % 8) & 1 != 0 {
+                if self.bytes[mask + 4 * row + x / 8] >> (7 - x % 8) & 1 != 0 {
                     return None;
                 }
-                let two = self.0[104 + 8 * row + x / 2];
-                let n = usize::from(if x.is_multiple_of(2) { two >> 4 } else { two & 15 });
-                let [b, g, r] = [0, 1, 2].map(|k| i32::from(self.0[40 + 4 * n + k]));
+                let of = self.bytes[pixels + 2 * self.depth * row + x * self.depth / 8];
+                let n = usize::from(match self.depth {
+                    8 => of,
+                    _ if x.is_multiple_of(2) => of >> 4,
+                    _ => of & 15,
+                });
+                let [b, g, r] = [0, 1, 2].map(|k| i32::from(self.bytes[40 + 4 * n + k]));
                 Some(r | g << 8 | b << 16)
             };
             let mut x = 0;
@@ -128,11 +149,16 @@ pub fn load(module: usize, id: usize) -> Option<Handle> {
             Some((word(data), word(data + 4) as usize))
         };
         let (group, _) = find(RT_GROUP_ICON, id as u32)?;
-        // GRPICONDIR: 14 bytes for each icon.
-        let one = (0..u32::from(half(group + 4)))
-            .map(|n| group + 6 + 14 * n)
-            .find(|&e| half(e) == 0x1010 && half(e + 6) == 4)?;
+        // GRPICONDIR: 14 bytes for each icon. The one of 256 colours shows
+        // more, even in 16.
+        let of = |depth: u16| {
+            (0..u32::from(half(group + 4)))
+                .map(|n| group + 6 + 14 * n)
+                .find(|&e| half(e) == 0x1010 && half(e + 6) == depth)
+        };
+        let one = of(8).or_else(|| of(4))?;
         let (icon, size) = find(RT_ICON, half(one + 12).into())?;
-        (size >= Icon::SIZE).then_some(module + icon as usize)
+        let depth = half(icon + 14).into();
+        (matches!(depth, 4 | 8) && size >= Icon::size(depth)).then_some(module + icon as usize)
     }
 }

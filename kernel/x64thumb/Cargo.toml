@@ -12,10 +12,13 @@ publish.workspace = true
 # interpreter's results (x64emu). Host-tested on a simulator of the
 # processor (`sim`, the feature of that name) against x64emu.
 [features]
+default = ["doubles"]
 sim = []
+# As x64emu's: generated code for them.
+doubles = ["x64emu/doubles"]
 
 [dependencies]
-x64emu = { path = "../x64emu" }
+x64emu = { path = "../x64emu", default-features = false }
 
 [lib]
 bench = false

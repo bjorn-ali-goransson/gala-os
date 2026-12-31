@@ -19,6 +19,8 @@ use crate::cpu::{Bus, CS64, Cpu, Exit, RAX, RBP, RCX, RDI, RDX, RSI, RSP};
 use crate::decode::{
     ADDRSIZE, Insn, LOCK, MAX_LEN, Map, NONE, OPSIZE, RIP, Seg, decode_here, decode_in,
 };
+#[cfg(feature = "doubles")]
+use crate::double;
 use crate::exec::{Linear, run, step_counted};
 use crate::flags::{CF, DF, Flags, OF, Op, STATUS, TF, parity};
 use crate::single;
@@ -201,6 +203,37 @@ pub enum Kind {
     /// CVTSI2SS and CVTTSS2SI; `op`: 1 with 8 bytes of the register.
     SingleXR,
     SingleRX,
+    /// The same in double precision (`double`), and CVTSI2SD of memory.
+    DoubleXX,
+    DoubleXM,
+    DoubleXR,
+    DoubleXI,
+    DoubleRX,
+    /// Four words out of the eight of reg (0 to 3) and r/m: `value`'s
+    /// octal digits, the lowest word's first.
+    Shuffle,
+}
+
+#[cfg(feature = "doubles")]
+/// `Shuffle`'s `value` for an instruction that is one.
+fn shuffle(op: u8, prefix: u8, imm: u8) -> Option<i32> {
+    let of = |n: u8| i32::from(imm >> (2 * n) & 3);
+    let two = |a: i32, b: i32| 0o10 * (2 * a + 1) + 2 * a + 0o100 * (0o10 * (2 * b + 1) + 2 * b);
+    Some(match (op, prefix) {
+        // MOVSS, MOVSD: the rest stays.
+        (0x10, 0xf3) => 0o3214,
+        (0x10, 0xf2) => 0o3254,
+        // MOVHLPS, MOVLHPS.
+        (0x12, 0) => two(3, 1),
+        (0x16, 0) | (0x14 | 0x6c, 0x66) => two(0, 2),
+        (0x15 | 0x6d, 0x66) => two(1, 3),
+        (0x14, 0) | (0x62, 0x66) => 0o5140,
+        (0x15, 0) | (0x6a, 0x66) => 0o7362,
+        (0x70, 0x66) => of(0) + 0o10 * of(1) + 0o100 * of(2) + 0o1000 * of(3) + 0o4444,
+        (0xc6, 0) => of(0) + 0o10 * of(1) + 0o100 * of(2) + 0o1000 * of(3) + 0o4400,
+        (0xc6, 0x66) => two(i32::from(imm & 1), 2 + i32::from(imm >> 1 & 1)),
+        _ => return None,
+    })
 }
 
 /// ExtendR's and ExtendM's `op`.
@@ -668,6 +701,33 @@ fn lower(i: &Insn, rip: u64) -> Option<Decoded> {
                         0x5f => single::MAX,
                         _ => single::COMPARE,
                     };
+                }
+                #[cfg(feature = "doubles")]
+                (0x51 | 0x58 | 0x59 | 0x5c..=0x5f, 0xf2) | (0x2e | 0x2f, 0x66) => {
+                    kind = if mem { DoubleXM } else { DoubleXX };
+                    op = match i.op {
+                        0x51 => double::SQRT,
+                        0x58 => double::ADD,
+                        0x59 => double::MUL,
+                        0x5c => double::SUB,
+                        0x5d => double::MIN,
+                        0x5e => double::DIV,
+                        0x5f => double::MAX,
+                        _ => double::COMPARE,
+                    };
+                }
+                #[cfg(feature = "doubles")]
+                (0x2a, 0xf2) => {
+                    (kind, op) = (if mem { DoubleXI } else { DoubleXR }, i.rex_w().into());
+                }
+                #[cfg(feature = "doubles")]
+                (0x2c, 0xf2) if !mem => (kind, op) = (DoubleRX, i.rex_w().into()),
+                #[cfg(feature = "doubles")]
+                (0x10 | 0x12 | 0x14..=0x16 | 0x62 | 0x6a | 0x6c | 0x6d | 0x70 | 0xc6, _)
+                    if !mem =>
+                {
+                    kind = Shuffle;
+                    value = shuffle(i.op, column, i.imm as u8)?;
                 }
                 (0x2a, 0xf3) if !mem => (kind, op) = (SingleXR, i.rex_w().into()),
                 (0x2c, 0xf3) if !mem => (kind, op) = (SingleRX, i.rex_w().into()),
@@ -1742,6 +1802,49 @@ fn rare<B: Local>(c: &mut Cpu, bus: &mut B, d: Fields, high: u32) -> Option<()> 
             let (r, mxcsr) = single::run(single::TO_INT, a, 0, c.mxcsr)?;
             c.mxcsr = mxcsr;
             gpr!(d.reg()) = if d.op() != 0 { r as i32 as u64 } else { r.into() };
+        }
+        #[cfg(not(feature = "doubles"))]
+        DoubleXX | DoubleXM | DoubleXR | DoubleXI | DoubleRX | Shuffle => return None,
+        #[cfg(feature = "doubles")]
+        DoubleXX | DoubleXM => {
+            let b = if d.kind == DoubleXX { c.xmm[d.rm()] as u64 } else { load!(u64) };
+            let a = c.xmm[d.reg()];
+            let (r, mxcsr) = double::run(d.op(), a as u64, b, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            if d.op() == double::COMPARE {
+                c.flags.put_status(STATUS, r);
+            } else {
+                c.xmm[d.reg()] = a & !u128::from(u64::MAX) | u128::from(r);
+            }
+        }
+        #[cfg(feature = "doubles")]
+        DoubleXR | DoubleXI => {
+            let long = d.op() != 0;
+            let v = match (d.kind == DoubleXR, long) {
+                (true, _) => gpr!(d.rm()),
+                (_, true) => load!(u64),
+                _ => load!(u32).into(),
+            };
+            let v = if long { v } else { i64::from(v as u32 as i32) as u64 };
+            let (r, mxcsr) = double::run(double::FROM_INT, v, 0, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            c.xmm[d.reg()] = c.xmm[d.reg()] & !u128::from(u64::MAX) | u128::from(r);
+        }
+        #[cfg(feature = "doubles")]
+        DoubleRX => {
+            let a = c.xmm[d.rm()] as u64;
+            let (r, mxcsr) = double::run(double::TO_INT, a, 0, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            gpr!(d.reg()) = if d.op() != 0 { r } else { u64::from(r as u32) };
+        }
+        #[cfg(feature = "doubles")]
+        Shuffle => {
+            let from = [c.xmm[d.reg()], c.xmm[d.rm()]];
+            let word = |n: i32| {
+                let of = d.value >> (3 * n);
+                u128::from((from[(of >> 2 & 1) as usize] >> (32 * (of & 3))) as u32) << (32 * n)
+            };
+            c.xmm[d.reg()] = word(0) | word(1) | word(2) | word(3);
         }
         MulDivR4 | MulDivR8 => {
             if !mul_div(c, d.op(), d.kind == MulDivR8, gpr!(d.rm())) {

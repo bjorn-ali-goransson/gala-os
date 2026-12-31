@@ -22,6 +22,7 @@
 pub mod cpu;
 pub mod cpuid;
 pub mod decode;
+pub mod double;
 pub mod exec;
 pub mod fast;
 pub mod flags;

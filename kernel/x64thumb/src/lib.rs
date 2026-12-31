@@ -182,7 +182,7 @@ extern "C" fn helper<const OP: u32>(a: u32, b: u32, mxcsr: u32) -> u64 {
 }
 
 type Helper = extern "C" fn(u32, u32, u32) -> u64;
-const HELPER: [Helper; HELPERS] = [
+const SINGLE: [Helper; 9] = [
     helper::<0>,
     helper::<1>,
     helper::<2>,
@@ -194,10 +194,48 @@ const HELPER: [Helper; HELPERS] = [
     helper::<8>,
 ];
 
+/// `x64emu::double` likewise: the result in r0 and r1 (all ones in r1: it
+/// does not know, or MXCSR is to change. The interpreter's one operation
+/// changes it; it is as it should be for those after that).
+#[cfg(feature = "doubles")]
+extern "C" fn double<const OP: u32>(a: u64, b: u64, mxcsr: u32) -> u64 {
+    match x64emu::double::run(OP, a, b, mxcsr) {
+        // (A number: its upper half is not all ones.)
+        Some((r, m)) if m == mxcsr => {
+            if OP == x64emu::double::TO_INT {
+                u64::from(r as u32)
+            } else {
+                r
+            }
+        }
+        _ => u64::MAX,
+    }
+}
+
+type Double = extern "C" fn(u64, u64, u32) -> u64;
+#[cfg(not(feature = "doubles"))]
+const DOUBLE: [Double; 0] = [];
+#[cfg(feature = "doubles")]
+const DOUBLE: [Double; context::DOUBLES] = [
+    double::<0>,
+    double::<1>,
+    double::<2>,
+    double::<3>,
+    double::<4>,
+    double::<5>,
+    double::<6>,
+    double::<7>,
+    double::<8>,
+    double::<9>,
+];
+
 /// Where the processor finds them.
 #[cfg(not(feature = "sim"))]
 fn helpers() -> [u32; HELPERS] {
-    HELPER.map(|f| f as usize as u32)
+    core::array::from_fn(|i| match SINGLE.get(i) {
+        Some(f) => *f as usize as u32,
+        None => DOUBLE[i - SINGLE.len()] as usize as u32,
+    })
 }
 
 #[cfg(feature = "sim")]

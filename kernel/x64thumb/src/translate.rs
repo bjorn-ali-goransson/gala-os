@@ -37,10 +37,14 @@ use crate::context::{
     LEFT, LINK, LOST, POP, PUSH, PUSH_NEXT, PUSH_PAIR, RET, SINGLE, SINGLE_M, STEP, TO_INT, Thunk,
     access, lazy, saved,
 };
+#[cfg(feature = "doubles")]
+use crate::context::{COMPARE_D, DOUBLE, FROM_INT_D, FROM_INT_DM, TO_INT_D};
 use crate::t32::{Alu, Asm, Cond, LR, Mem, Op2, Reg, Shift, modified};
 use core::mem::offset_of;
 use x64emu::Cpu;
 use x64emu::cpu::{RAX, RBP, RCX, RDX, RSP};
+#[cfg(feature = "doubles")]
+use x64emu::double;
 use x64emu::fast::{
     BASE_GS, BASE_RIP, Decoded, Fields, INDEX_NONE, Kind, SX1, SX4, TO8, WIDE, ZX1, ZX2,
 };
@@ -259,7 +263,7 @@ fn effect(d: &Fields) -> Effect {
         Jcc | SetR | SetM | CmovR4 | CmovR8 | CmovM4 | CmovM8 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => {
             Effect::Reads
         }
-        SingleXX | SingleXM if d.op() == single::COMPARE => Effect::Sets,
+        SingleXX | SingleXM | DoubleXX | DoubleXM if d.op() == single::COMPARE => Effect::Sets,
         _ => Effect::None,
     }
 }
@@ -325,6 +329,11 @@ fn leaves(d: &Fields) -> bool {
             | SingleXM
             | SingleXR
             | SingleRX
+            | DoubleXX
+            | DoubleXM
+            | DoubleXR
+            | DoubleXI
+            | DoubleRX
     )
 }
 
@@ -1941,6 +1950,49 @@ impl<'a> T<'a> {
             SingleRX => {
                 self.call(TO_INT + op as Thunk, &[(reg | rm << 4) as u16]);
                 self.elsewhere(reg);
+            }
+            #[cfg(not(feature = "doubles"))]
+            DoubleXX | DoubleXM | DoubleXR | DoubleXI | DoubleRX | Shuffle => return self.odd(d),
+            #[cfg(feature = "doubles")]
+            DoubleXX | DoubleXM => {
+                let compare = op == double::COMPARE;
+                let mut thunk = if compare { COMPARE_D } else { DOUBLE };
+                if d.kind == DoubleXM {
+                    self.load(d, 3, false);
+                    thunk += 1;
+                }
+                self.call(thunk, &[(reg | rm << 4) as u16 | (op as u16) << 8]);
+                if compare {
+                    self.pend(Pend::state(WRITTEN));
+                }
+            }
+            #[cfg(feature = "doubles")]
+            DoubleXR => self.call(FROM_INT_D + op as Thunk, &[(reg | rm << 4) as u16]),
+            #[cfg(feature = "doubles")]
+            DoubleXI => {
+                self.load(d, 2 + op as u8, false);
+                self.call(FROM_INT_DM + op as Thunk, &[reg as u16]);
+            }
+            #[cfg(feature = "doubles")]
+            DoubleRX => {
+                self.call(TO_INT_D + op as Thunk, &[(reg | rm << 4) as u16]);
+                self.elsewhere(reg);
+            }
+            #[cfg(feature = "doubles")]
+            Shuffle => {
+                // The words that change, all read before one is written.
+                let from = |n: usize| (d.value >> (3 * n)) as usize & 7;
+                let mut held = [NONE; 4];
+                for n in 0..4 {
+                    if from(n) != n {
+                        held[n] = self.alloc();
+                        let of = [reg, rm][from(n) >> 2];
+                        self.a.mem(Mem::Ldr, held[n], CPU, xmm(of) + from(n) as u32 % 4 * 4);
+                    }
+                }
+                for (n, r) in held.into_iter().enumerate().filter(|h| h.1 != NONE) {
+                    self.a.mem(Mem::Str, r, CPU, xmm(reg) + n as u32 * 4);
+                }
             }
             // `native` says no.
             Slow | Movs | Stos | Cmpxchg16 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => return self.odd(d),

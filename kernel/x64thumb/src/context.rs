@@ -35,8 +35,10 @@ impl Near {
 
 /// Slots for reads, and for writes, by the low bits of the page's number.
 pub const SLOTS: usize = 32;
-/// Operations that are Rust's (`x64emu::single`).
-pub const HELPERS: usize = 9;
+/// Operations that are Rust's (`x64emu::single`, `x64emu::double`).
+pub const HELPERS: usize = SINGLES + DOUBLES;
+const SINGLES: usize = 9;
+pub const DOUBLES: usize = if cfg!(feature = "doubles") { x64emu::double::OPS as usize } else { 0 };
 /// Entries for indirect jumps.
 pub const JUMPS: usize = 256;
 
@@ -57,7 +59,7 @@ pub struct Context {
     pub(crate) scratch: [u32; 2],
     /// Bits 32-63 of the running block's address.
     pub high: u32,
-    /// The functions of `single`'s operations.
+    /// The functions of `single`'s operations, then `double`'s.
     pub helpers: [u32; HELPERS],
     pub reads: [Near; SLOTS],
     /// Pages of the program's own that hold no code.
@@ -173,11 +175,22 @@ pub const SINGLE_M: Thunk = 51;
 /// in bits 0-3.
 pub const FROM_INT: Thunk = 58;
 pub const TO_INT: Thunk = 60;
+/// Scalar double precision (`x64emu::double`) likewise, but that the
+/// operation is in bits 8-11 of the halfword: the second operand a
+/// register or in r0 and r1; then the same for `double::COMPARE`.
+pub const DOUBLE: Thunk = 62;
+pub const DOUBLE_M: Thunk = 63;
+pub const COMPARE_D: Thunk = 64;
+pub const COMPARE_DM: Thunk = 65;
+/// CVTSI2SD of 4 and 8 bytes, of those in r0 and r1, and CVTTSD2SI to them.
+pub const FROM_INT_D: Thunk = 66;
+pub const FROM_INT_DM: Thunk = 68;
+pub const TO_INT_D: Thunk = 70;
 /// Memory accesses: `access`.
-pub const ACCESS: Thunk = 62;
+pub const ACCESS: Thunk = if cfg!(feature = "doubles") { 72 } else { DOUBLE };
 pub const COUNT: usize = ACCESS as usize + FORMS * OPS;
 /// Room for the thunks, in bytes.
-pub const ROOM: usize = 4608;
+pub const ROOM: usize = if cfg!(feature = "doubles") { 5120 } else { 4608 };
 
 /// How a memory access tells its address: a halfword behind the BL, with
 /// the register of the value in bits 0-3, and maybe more.
@@ -408,6 +421,8 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
     }
 
     singles(a, &mut at, back);
+    #[cfg(feature = "doubles")]
+    doubles(a, &mut at, back);
 
     // Memory accesses: the common ones in one piece.
     for (form, ops) in HOT {
@@ -561,6 +576,94 @@ fn singles(a: &mut Asm<'_>, at: &mut [u16; COUNT], back: usize) {
             a.shift(Shift::Asr, false, 1, 0, 31);
         } else {
             a.imm(1, 0);
+        }
+        register(a, 2, 0, 3);
+        a.pair(false, 0, 1, 2, 0);
+        end(a);
+    }
+}
+
+/// Calls Rust with a double-precision number in r0 and r1 and one in r2 and
+/// r3; r12 is 4 times the operation. To `odd` if it does not know.
+#[cfg(feature = "doubles")]
+fn double_helper(a: &mut Asm<'_>, odd: usize) {
+    a.push(1 << LR);
+    a.alu(Alu::Add, false, 12, 12, Op2::R(CTX));
+    a.mem(Mem::Ldr, 12, 12, at!(helpers) + 4 * SINGLES as u32);
+    a.mem(Mem::Ldr, LR, CPU, offset_of!(Cpu, mxcsr) as u32);
+    // The fifth parameter; twice, for SP (`helper`).
+    a.push(1 << LR);
+    a.push(1 << LR);
+    a.blx(12);
+    a.pop(1 << 2 | 1 << 3);
+    a.pop(1 << 3);
+    a.mov(LR, 3);
+    a.cmn(1, Op2::I(1));
+    a.b_if_back(Cond::Eq, odd);
+}
+
+/// `singles` for `double`.
+#[cfg(feature = "doubles")]
+fn doubles(a: &mut Asm<'_>, at: &mut [u16; COUNT], back: usize) {
+    use x64emu::double;
+    const XMM: u32 = offset_of!(Cpu, xmm) as u32;
+    let odd = a.at;
+    a.many(false, CTX, SAVED);
+    a.imm(0, ODD.into());
+    a.b(back as i32);
+    let end = |a: &mut Asm<'_>| {
+        a.addw(LR, LR, 2);
+        a.bx(LR);
+    };
+    // The second operand is in r2 and r3.
+    let compare = a.at;
+    register(a, 0, 0, 4);
+    a.pair(true, 0, 1, 0, XMM);
+    a.imm(12, double::COMPARE * 4);
+    double_helper(a, odd);
+    a.mem(Mem::Str, 0, CTX, AT_A);
+    a.imm(1, lazy::BITS.into());
+    a.mem(Mem::Str, 1, CTX, AT_OP);
+    end(a);
+    let any = a.at;
+    a.mem_at_lr(Mem::Ldrh, 12, 0);
+    a.field(false, 12, 12, 8, 4);
+    a.shift(Shift::Lsl, false, 12, 12, 2);
+    register(a, 0, 0, 4);
+    a.pair(true, 0, 1, 0, XMM);
+    let known = a.at;
+    double_helper(a, odd);
+    register(a, 2, 0, 4);
+    a.pair(false, 0, 1, 2, XMM);
+    end(a);
+    for (thunk, to) in [(DOUBLE, any), (COMPARE_D, compare)] {
+        at[usize::from(thunk)] = a.at as u16;
+        register(a, 2, 4, 4);
+        a.pair(true, 2, 3, 2, XMM);
+        a.b(to as i32);
+        // (`DOUBLE_M`, `COMPARE_DM`)
+        at[usize::from(thunk) + 1] = a.at as u16;
+        a.mov(2, 0);
+        a.mov(3, 1);
+        a.b(to as i32);
+    }
+    for long in [false, true] {
+        at[usize::from(FROM_INT_D) + usize::from(long)] = a.at as u16;
+        register(a, 2, 4, 3);
+        a.pair(true, 0, 1, 2, 0);
+        at[usize::from(FROM_INT_DM) + usize::from(long)] = a.at as u16;
+        if !long {
+            a.shift(Shift::Asr, false, 1, 0, 31);
+        }
+        a.imm(12, double::FROM_INT * 4);
+        a.b(known as i32);
+        at[usize::from(TO_INT_D) + usize::from(long)] = a.at as u16;
+        register(a, 0, 4, 4);
+        a.pair(true, 0, 1, 0, XMM);
+        a.imm(12, double::TO_INT * 4);
+        double_helper(a, odd);
+        if long {
+            a.shift(Shift::Asr, false, 1, 0, 31);
         }
         register(a, 2, 0, 3);
         a.pair(false, 0, 1, 2, 0);

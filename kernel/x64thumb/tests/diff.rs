@@ -428,6 +428,37 @@ fn nothing_is_at_low_addresses() {
     }
 }
 
+/// So does one of double-precision arithmetic, but for the first inexact
+/// result, which sets MXCSR's PE.
+#[test]
+fn doubles_stay_in_generated_code() {
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0xb9, 0xe8, 3, 0, 0, // mov ecx, 1000
+        0xf2, 0x0f, 0x2a, 0xc1, // l: cvtsi2sd xmm0, ecx
+        0x89, 0x0c, 0x24, // mov [rsp], ecx
+        0xf2, 0x0f, 0x2a, 0x0c, 0x24, // cvtsi2sd xmm1, [rsp]
+        0xf2, 0x0f, 0x51, 0xd0, // sqrtsd xmm2, xmm0
+        0xf2, 0x0f, 0x5e, 0xc2, // divsd xmm0, xmm2
+        0xf2, 0x0f, 0x59, 0xc2, // mulsd xmm0, xmm2
+        0x66, 0x0f, 0x14, 0xca, // unpcklpd xmm1, xmm2
+        0x66, 0x0f, 0x2f, 0xca, // comisd xmm1, xmm2
+        0x0f, 0x92, 0xc2, // setb dl
+        0xf2, 0x0f, 0x58, 0xc1, // addsd xmm0, xmm1
+        0xf2, 0x0f, 0x2c, 0xd0, // cvttsd2si edx, xmm0
+        0x01, 0xd0, // add eax, edx
+        0xff, 0xc9, // dec ecx
+        0x75, 0xcf, // jne l
+        0xcc,
+    ];
+    let (rax, b) = runs_the_same(LOW, &code);
+    // n / sqrt(n) * sqrt(n) + n: 2 n, or a little less.
+    assert!((1_000_000..=1_001_000).contains(&rax), "{rax}");
+    let s = &b.jit.stats;
+    println!("{} cycles, {s:?}", b.cycles);
+    assert!(s.left.iter().sum::<u32>() < 60, "{s:?}");
+}
+
 /// What this is for: a loop costs few cycles, and stays inside.
 #[test]
 fn a_loop_stays_in_generated_code() {

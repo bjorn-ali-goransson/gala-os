@@ -148,19 +148,18 @@ impl<'a> Image<'a> {
     /// format has it; a table that lies finds nothing.
     pub fn export(&self, name: &[u8]) -> Option<u32> {
         let table = self.directory(0)?;
-        let field = |at: u32| self.at(table.checked_add(at)?).map(u32::from_le_bytes);
+        let field = |at: u32| self.at(table.checked_add(at)?, 4);
         let (functions, names, ordinals) = (field(28)?, field(32)?, field(36)?);
         let (mut low, mut high) = (0, field(24)?);
         while low < high {
             let middle = low + (high - low) / 2;
-            let text = self.at(names.checked_add(middle.checked_mul(4)?)?)?;
-            let text = u32::from_le_bytes(text);
-            let byte = |n: u32| self.at::<1>(text.checked_add(n)?).map(|[b]| b);
+            let text = self.at(names.checked_add(middle.checked_mul(4)?)?, 4)?;
+            let byte = |n: u32| self.at(text.checked_add(n)?, 1);
             // With the NUL that ends it.
             let wanted = name.iter().copied().chain([0]);
             let mut order = Ordering::Equal;
             for (n, want) in (0..).zip(wanted) {
-                order = byte(n)?.cmp(&want);
+                order = byte(n)?.cmp(&want.into());
                 if order.is_ne() {
                     break;
                 }
@@ -169,23 +168,21 @@ impl<'a> Image<'a> {
                 Ordering::Less => low = middle + 1,
                 Ordering::Greater => high = middle,
                 Ordering::Equal => {
-                    let n = self.at(ordinals.checked_add(middle.checked_mul(2)?)?)?;
-                    let n = u32::from(u16::from_le_bytes(n));
-                    return self.at(functions.checked_add(4 * n)?).map(u32::from_le_bytes);
+                    let n = self.at(ordinals.checked_add(middle.checked_mul(2)?)?, 2)?;
+                    return self.at(functions.checked_add(4 * n)?, 4);
                 }
             }
         }
         None
     }
 
-    /// `N` bytes of the file's at `rva`. (Linkers do not align the export
-    /// tables: a number may lie on two pages.)
-    fn at<const N: usize>(&self, rva: u32) -> Option<[u8; N]> {
-        let mut out = [0; N];
-        for (n, b) in (0..).zip(&mut out) {
+    /// The number of `size` bytes, 4 at most, at `rva` in the file.
+    /// (Linkers do not align the export tables: it may lie on two pages.)
+    fn at(&self, rva: u32, size: u32) -> Option<u32> {
+        (0..size).rev().try_fold(0, |v, n| {
             let at = rva.checked_add(n)?;
-            *b = *self.page(at & !0xfff).get(at as usize % 0x1000)?;
-        }
-        Some(out)
+            let b = *self.page(at & !0xfff).get(at as usize % 0x1000)?;
+            Some(v << 8 | u32::from(b))
+        })
     }
 }

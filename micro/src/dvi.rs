@@ -247,7 +247,7 @@ pub fn draw(screen: &Screen, y: usize, cursor_on: bool, line: &Line) {
 static FOURS: [[AtomicU32; 2]; 16] = {
     let mut all = [const { [const { AtomicU32::new(0) }; 2] }; 16];
     const fn two(bits: usize) -> u32 {
-        ((bits as u32 >> 1) * 0xffff) | (bits as u32 & 1) * 0xffff_0000
+        ((bits as u32 >> 1) * 0xffff) | ((bits as u32 & 1) * 0xffff_0000)
     }
     let mut n = 0;
     while n < 16 {
