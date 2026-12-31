@@ -41,6 +41,7 @@ pub mod wifi;
 use super::object::ObjectRef;
 use super::platform;
 use super::status::NtStatus;
+use super::winstate::layers::{Level, Part, Place};
 /// The window state's names, as the desktop's (the system calls, the
 /// named actions use them).
 pub use super::winstate::{
@@ -56,6 +57,7 @@ use super::winstate::{CAPTION_BUTTON, Shadow, State, VK_F4, VK_MENU, Window};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use paint::{Canvas, Font, Picture, Wallpaper, blend, over, round_coverage2, shadow_alpha};
 pub use present::{DEFAULT_SIZE, Frame, Kind, MAX_SIDE as MAX_FRAME_SIDE, Presenter};
 
@@ -1118,6 +1120,38 @@ impl Desktop {
         stride: usize,
     ) -> Result<Rect, NtStatus> {
         self.s.present(id, r, pixels, stride)
+    }
+
+    /// The windows with a composition layer.
+    pub fn layered(&self) -> Result<Vec<u64>, NtStatus> {
+        let mut out: Vec<u64> = Vec::new();
+        for hwnd in self.s.layered() {
+            if !out.contains(&hwnd) {
+                out.try_push(hwnd).map_err(|_| NtStatus::NO_MEMORY)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// A part of a composition layer's picture (`State::compose`).
+    pub fn compose_layer(
+        &mut self,
+        hwnd: u64,
+        owner: u64,
+        level: Level,
+        part: &Part<'_>,
+    ) -> Result<(), NtStatus> {
+        self.s.compose(hwnd, owner, level, part)
+    }
+
+    /// Where a window's composition layers show (`State::place_layers`).
+    pub fn place_layers(&mut self, hwnd: u64, place: Option<Place>) -> Result<(), NtStatus> {
+        self.s.place_layers(hwnd, place)
+    }
+
+    /// Composition layers go (`State::drop_layers`).
+    pub fn drop_layers(&mut self, gone: impl Fn(u64, u64, Level) -> bool) {
+        self.s.drop_layers(gone);
     }
 
     /// Moves and resizes a window (outer rectangle). The area to redraw.
@@ -3849,11 +3883,30 @@ fn clock(minute: u64) -> ([u8; 8], usize, [u8; 10], usize) {
 pub struct Shell {
     session: u32,
     d: IrqMutex<Desktop>,
+    /// A program has composed a layer here (never cleared): until then a
+    /// window that changes has none to move with it.
+    layered: AtomicBool,
+}
+
+/// Whether windows of `shell`'s desktop may have composition layers.
+pub fn layered(shell: &Shell) -> bool {
+    shell.layered.load(Ordering::Acquire)
+}
+
+/// A program is about to compose its first layer on `shell`'s desktop.
+pub fn note_layers(shell: &Shell) {
+    if !shell.layered.swap(true, Ordering::AcqRel) {
+        crate::info!("desktop: session {}: composition layers in use", shell.session);
+    }
 }
 
 impl Shell {
     pub const fn new(session: u32) -> Shell {
-        Shell { session, d: IrqMutex::new(Desktop::for_session(session)) }
+        Shell {
+            session,
+            d: IrqMutex::new(Desktop::for_session(session)),
+            layered: AtomicBool::new(false),
+        }
     }
 
     /// The session whose desktop this is.

@@ -446,7 +446,8 @@ pub(crate) fn settled_styles(style: u32, ex_style: u32, creating: bool) -> (u32,
 /// process's window (`foreign::local_info`) and the kernel's state dump
 /// cannot drift apart.
 pub(crate) fn effective_style(w: &Window) -> u32 {
-    w.style
+    // As created or set, those two may say what no longer holds.
+    w.style & !(WS_VISIBLE | WS_DISABLED)
         | if w.visible { WS_VISIBLE } else { 0 }
         | if w.disabled { WS_DISABLED } else { 0 }
         | if w.zoomed { WS_MAXIMIZE } else { 0 }
@@ -1827,6 +1828,7 @@ pub extern "system" fn DestroyWindow(hwnd: Hwnd) -> i32 {
     for child in crate::tree::children_of(hwnd).iter().copied().filter(|&c| c != 0) {
         DestroyWindow(child);
     }
+    crate::tree::destroy_foreign_children(hwnd);
     SendMessageW(hwnd, WM_NCDESTROY, 0, 0);
     raise(EVENT_OBJECT_DESTROY, hwnd, OBJID_WINDOW, CHILDID_SELF);
     let Some(i) = index_of(hwnd) else { return 0 };
@@ -3171,12 +3173,15 @@ const QS_MOUSEBUTTON: u32 = 0x4;
 const QS_POSTMESSAGE: u32 = 0x8;
 const QS_PAINT: u32 = 0x20;
 const QS_TIMER: u32 = 0x10;
+const QS_SENDMESSAGE: u32 = 0x40;
 
 /// GetQueueStatus(flags): what is in this thread's queue (high word) and,
-/// as gala keeps no "since last call" state, the same in the low word.
+/// as gala keeps no "since last call" state, the same in the low word. A
+/// message another thread or process sent counts and is left alone, as in
+/// the waits: only what retrieves messages runs its window's procedure.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetQueueStatus(flags: u32) -> u32 {
-    pump();
+    pump_posted();
     let thread = me();
     let mut have = with(|s| {
         let mut have = 0;
@@ -3198,6 +3203,9 @@ pub extern "system" fn GetQueueStatus(flags: u32) -> u32 {
     });
     if crate::timer::wait_ms() == 0 {
         have |= QS_TIMER;
+    }
+    if flags & QS_SENDMESSAGE != 0 && crate::foreign::sent_waits() {
+        have |= QS_SENDMESSAGE;
     }
     have &= flags;
     have << 16 | have
@@ -3237,6 +3245,7 @@ fn handled_here(hwnd: Hwnd, msg: u32) -> bool {
             || msg == crate::uia::GALA_UIA
             || msg == crate::tree::GALA_SETWINDOWPOS
             || msg == crate::tree::GALA_SHOWWINDOW
+            || msg == crate::tree::GALA_SETPARENT
     })
 }
 
@@ -3274,6 +3283,14 @@ pub(crate) fn send_with(
     // And its ShowWindow of our window.
     if msg == crate::tree::GALA_SHOWWINDOW && window(hwnd).is_some() {
         return Ok(ShowWindow(hwnd, wparam as u32 as i32) as isize);
+    }
+    // Another process adopting it.
+    if msg == crate::tree::GALA_SETPARENT && window(hwnd).is_some() {
+        return Ok(crate::tree::SetParent(hwnd, wparam) as isize);
+    }
+    // Its parent, another process's, is being destroyed.
+    if msg == crate::tree::GALA_DESTROYWINDOW && window(hwnd).is_some_and(|w| w.thread == me()) {
+        return Ok(DestroyWindow(hwnd) as isize);
     }
     // A window of another thread of ours: its procedure runs on that
     // thread, when it next calls a message function.
@@ -3601,9 +3618,14 @@ const VK_CAPITAL: usize = 0x14;
 /// Moves the desktop's input for our windows into the queue (to each
 /// window's thread), keeping the key state.
 fn pump() {
+    crate::foreign::take_sent();
+    pump_posted();
+}
+
+/// `pump` without the messages sent to this thread.
+fn pump_posted() {
     crate::info::apply_pending(me());
     crate::foreign::take_posted();
-    crate::foreign::take_sent();
     crate::foreign::take_callbacks();
     crate::winevent::deliver();
     let mut records = [0u8; RECORD * 32];

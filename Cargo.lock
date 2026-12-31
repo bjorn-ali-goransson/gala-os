@@ -644,6 +644,9 @@ dependencies = [
 [[package]]
 name = "d3d11"
 version = "0.1.0"
+dependencies = [
+ "gala_heap",
+]
 
 [[package]]
 name = "d3d12"
@@ -676,6 +679,9 @@ dependencies = [
 [[package]]
 name = "dcomp"
 version = "0.1.0"
+dependencies = [
+ "gala_heap",
+]
 
 [[package]]
 name = "decfloat"
@@ -820,6 +826,9 @@ version = "0.1.0"
 [[package]]
 name = "dxgi"
 version = "0.1.0"
+dependencies = [
+ "gala_heap",
+]
 
 [[package]]
 name = "ecdsa"

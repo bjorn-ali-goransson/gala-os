@@ -4,7 +4,7 @@
 
 use super::*;
 
-const NONE: Shadow = Shadow { reach: 0, drop: 0 };
+pub(super) const NONE: Shadow = Shadow { reach: 0, drop: 0 };
 
 fn title(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()

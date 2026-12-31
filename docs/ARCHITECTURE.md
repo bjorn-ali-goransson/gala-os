@@ -18846,7 +18846,10 @@ SetCurrentProcessExplicitAppUserModelID) and `controls_test`.
 - **Waiting**: MsgWaitForMultipleObjects(Ex) and WaitMessage wait on the
   caller's handles plus the queue event (and the next timer for
   QS_TIMER) and return WAIT_OBJECT_0 + count while GetQueueStatus finds
-  a message of the wake mask. gala does not tell new input from old, so
+  a message of the wake mask. A message sent from another thread or
+  process counts too (QS_SENDMESSAGE) and is left for GetMessage or
+  PeekMessage to run: a program that waits for its window to be told
+  something looks when the wait returns. gala does not tell new input from old, so
   it always behaves as with MWMO_INPUTAVAILABLE (wx's modal loops wait
   there).
 - **Painting**: each top-level window owns a client pixel buffer;

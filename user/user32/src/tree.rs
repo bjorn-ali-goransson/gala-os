@@ -51,6 +51,7 @@ const SC_MAXIMIZE: usize = 0xf030;
 const SC_CLOSE: usize = 0xf060;
 const SC_RESTORE: usize = 0xf120;
 const WS_DISABLED: u32 = 0x0800_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
 const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -89,7 +90,12 @@ pub fn shown(s: &State, i: usize) -> bool {
         }
         match parent_index(s, i) {
             Some(p) => i = p,
-            None => return s.windows[i].parent != 0 || s.windows[i].desktop != 0,
+            None if s.windows[i].parent == 0 => return s.windows[i].desktop != 0,
+            // Another process's window above it.
+            None => {
+                let above = crate::foreign::query(s.windows[i].parent);
+                return above.is_none_or(|p| crate::foreign::remote_shown(&p));
+            }
         }
     }
     false
@@ -145,7 +151,11 @@ pub fn children_of(hwnd: Hwnd) -> [Hwnd; 64] {
     let mut out = [0; 64];
     let desktop = matches!(hwnd, 0 | DESKTOP);
     // Another process's window: its children from the registry.
-    if desktop || (index_of(hwnd).is_none() && crate::foreign::remote(hwnd).is_some()) {
+    // Ours with an adopted child: the registry too.
+    if desktop
+        || ADOPTED.load(Ordering::Acquire)
+        || (index_of(hwnd).is_none() && crate::foreign::remote(hwnd).is_some())
+    {
         let mut all = [0; 256];
         let n = crate::foreign::children(if desktop { 0 } else { hwnd }, &mut all).min(64);
         out[..n].copy_from_slice(&all[..n]);
@@ -186,6 +196,9 @@ pub fn subtree(hwnd: Hwnd, out: &mut [usize; 64]) -> usize {
 fn screen_origin(s: &State, i: usize) -> (i32, i32) {
     let w = &s.windows[i];
     match parent_index(s, i) {
+        // A child of another process's window: from its parent's client
+        // area, which `foreign_base` adds.
+        None if w.parent != 0 => (w.x, w.y),
         None => {
             let (b, top) = crate::window::frame(w);
             (w.x + b, w.y + top)
@@ -196,6 +209,36 @@ fn screen_origin(s: &State, i: usize) -> (i32, i32) {
         }
     }
 }
+
+/// The other process's window our window `i` is somewhere under (a child
+/// that window's program adopted with SetParent).
+fn foreign_parent(i: usize) -> Option<Hwnd> {
+    with(|s| Some(s.windows[root_of(s, i)].parent).filter(|&p| p != 0))
+}
+
+/// What `screen_origin` leaves out for window `i`: where the client area
+/// of the other process's window above it begins on the screen.
+fn foreign_base(i: usize) -> (i32, i32) {
+    foreign_parent(i).and_then(crate::foreign::query).map_or((0, 0), |p| (p.client[0], p.client[1]))
+}
+
+/// The z order of a child put above (or below) every other child of
+/// `parent`, whichever process's they are.
+fn edge_z(hwnd: Hwnd, parent: Hwnd, top: bool) -> i64 {
+    if !ADOPTED.load(Ordering::Acquire) || parent == 0 {
+        return next_z(!top);
+    }
+    let mut all = [0; 256];
+    let n = crate::foreign::children(parent, &mut all);
+    let others = all[..n].iter().filter(|&&h| h != hwnd);
+    let z = others.filter_map(|&h| crate::foreign::query(h)).map(|i| i.z);
+    if top { z.min().map_or(0, |z| z - 1) } else { z.max().map_or(0, |z| z + 1) }
+}
+
+/// A window of ours has taken a child of another process's, or the other
+/// way round (SetParent): from then on siblings are looked up in the
+/// registry, which knows both.
+static ADOPTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The top-level window above `i`, `i`'s client origin in its client area,
 /// and the part of that area `i` shows in (its rectangle within every
@@ -320,6 +363,8 @@ pub fn create_child(
         if !s.windows[i].extra.is_null() {
             s.windows[i].extra_len = s.classes[class].window_extra;
         }
+        let paints = crate::window::system_paints(&s.windows[i]);
+        (s.windows[i].invalid, s.windows[i].erase) = (paints, paints);
         Some(i)
     });
     let Some(i) = created else {
@@ -613,9 +658,18 @@ pub extern "system" fn GetParent(hwnd: Hwnd) -> Hwnd {
 
 /// SetParent(child, new): the old parent (0 for none: top-level windows
 /// cannot become children here; ERROR_INVALID_PARAMETER for a parent on
-/// another desktop).
+/// another desktop). The child and its new parent may be different
+/// processes' (Chromium's browser adopts its GPU process's window): the
+/// child's own user32 does it (GALA_SETPARENT). The child goes on top of
+/// its new siblings, at the place it had in its old parent, with the
+/// messages Windows sends (`dcomp_test`).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetParent(hwnd: Hwnd, parent: Hwnd) -> Hwnd {
+    let foreign = crate::foreign::remote(parent).is_some();
+    if index_of(hwnd).is_none() && crate::foreign::remote(hwnd).is_some() {
+        ADOPTED.store(true, Ordering::Release);
+        return SendMessageW(hwnd, GALA_SETPARENT, parent, 0) as Hwnd;
+    }
     let (Some(i), Some(_)) = (index_of(hwnd), ours(hwnd, b"SetParent")) else { return 0 };
     if let (Some(child), Some(new)) = (window(hwnd), window(parent))
         && !crate::winsta::same_desktop(child.thread, new.thread)
@@ -623,18 +677,45 @@ pub extern "system" fn SetParent(hwnd: Hwnd, parent: Hwnd) -> Hwnd {
         set_last_error(87);
         return 0;
     }
-    if parent == 0 || window(parent).is_none() || window(hwnd).is_none_or(|w| w.parent == 0) {
+    let Some(before) = window(hwnd).filter(|w| w.parent != 0) else {
+        crate::window::unsupported(b"user32.dll!SetParent(top-level)", 0);
+        return 0;
+    };
+    if parent == 0 || (window(parent).is_none() && !foreign) {
         crate::window::unsupported(b"user32.dll!SetParent(top-level)", 0);
         return 0;
     }
+    if foreign {
+        ADOPTED.store(true, Ordering::Release);
+        if before.ex_style & WS_EX_NOREDIRECTIONBITMAP == 0 {
+            // Its composition layers show there; what it paints has no
+            // buffer to go to (the parent's is another process's).
+            crate::window::unsupported(b"user32.dll!SetParent(a painted child, abroad)", 0);
+        }
+    }
+    const WM_SHOWWINDOW: u32 = 0x0018;
+    const WM_CHILDACTIVATE: u32 = 0x0022;
+    if before.visible {
+        SendMessageW(hwnd, WM_SHOWWINDOW, 0, 0);
+    }
+    let mut pos =
+        WindowPos { hwnd, after: 0, x: before.x, y: before.y, cx: 0, cy: 0, flags: 0x00f5 };
+    SendMessageW(hwnd, WM_WINDOWPOSCHANGING, 0, &mut pos as *mut WindowPos as isize);
+    let z = edge_z(hwnd, parent, true);
     let old = with(|s| {
         let w = &mut s.windows[i];
-        w.z = next_z(true);
+        w.z = z;
         core::mem::replace(&mut w.parent, parent)
     });
     crate::foreign::sync_tree(hwnd);
+    SendMessageW(hwnd, WM_CHILDACTIVATE, 0, 0);
+    let mut pos = WindowPos { cx: before.w, cy: before.h, flags: 0xf80d, ..pos };
+    SendMessageW(hwnd, WM_WINDOWPOSCHANGED, 0, &mut pos as *mut WindowPos as isize);
+    if before.visible {
+        SendMessageW(hwnd, WM_SHOWWINDOW, 1, 0);
+    }
     crate::window::invalidate(old, true);
-    crate::window::invalidate(hwnd, true);
+    crate::window::invalidate_moved(hwnd);
     old
 }
 
@@ -681,6 +762,11 @@ pub extern "system" fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd {
             _ => 0,
         };
     };
+    if matches!(flags, 2 | 3)
+        && let Some(above) = foreign_parent(i)
+    {
+        return GetAncestor(above, flags);
+    }
     with(|s| {
         if !s.windows[i].used {
             return 0;
@@ -695,9 +781,12 @@ pub extern "system" fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd {
 
 /// The siblings of `hwnd` (with it) in z order, and its position.
 fn siblings(hwnd: Hwnd) -> Option<([Hwnd; 64], usize, usize)> {
-    let Some(w) = window(hwnd) else {
-        // Another process's window: its siblings from the registry.
-        let info = crate::foreign::remote(hwnd)?;
+    let known = window(hwnd);
+    let adopted = known.is_some_and(|w| w.parent != 0) && ADOPTED.load(Ordering::Acquire);
+    let Some(w) = known.filter(|_| !adopted) else {
+        // Another process's window (or one that may have such siblings):
+        // its siblings from the registry.
+        let info = crate::foreign::query(hwnd)?;
         let mut all = [0; 256];
         let n = crate::foreign::children(info.parent, &mut all).min(64);
         let mut out = [0; 64];
@@ -923,9 +1012,12 @@ pub extern "system" fn GetClientRect(hwnd: Hwnd, rect: *mut [i32; 4]) -> i32 {
     if hwnd == DESKTOP {
         return GetWindowRect(hwnd, rect);
     }
-    let Some(w) = ours(hwnd, b"GetClientRect") else { return 0 };
+    let size = |c: [i32; 4]| (c[2] - c[0], c[3] - c[1]);
+    let Some((cw, ch)) = about(hwnd, |w| (w.cw, w.ch), |i| size(i.client)) else {
+        return no_window(0);
+    };
     // SAFETY: the caller's RECT.
-    unsafe { *rect = [0, 0, w.cw, w.ch] };
+    unsafe { *rect = [0, 0, cw, ch] };
     1
 }
 
@@ -954,19 +1046,28 @@ pub extern "system" fn GetWindowRect(hwnd: Hwnd, rect: *mut [i32; 4]) -> i32 {
         Some([x, y, x + w.w, y + w.h])
     });
     let Some(r) = r else { return no_window(0) };
+    let (dx, dy) = foreign_base(i);
+    let r = [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy];
     // SAFETY: the caller's RECT.
     unsafe { *rect = r };
     1
 }
 
-/// Where the client area of `hwnd` (0: the screen) begins on the screen,
-/// for `call`.
-fn origin(hwnd: Hwnd, call: &[u8]) -> Option<(i32, i32)> {
+/// Where the client area of `hwnd` (0: the screen; any process's window)
+/// begins on the screen.
+fn origin(hwnd: Hwnd) -> Option<(i32, i32)> {
     if matches!(hwnd, 0 | DESKTOP) {
         return Some((0, 0));
     }
-    ours(hwnd, call)?;
-    with(|s| index_of(hwnd).map(|i| screen_origin(s, i)))
+    let Some(i) = index_of(hwnd) else {
+        return match crate::foreign::remote(hwnd) {
+            Some(info) => Some((info.client[0], info.client[1])),
+            None => no_window(None),
+        };
+    };
+    let (x, y) = with(|s| screen_origin(s, i));
+    let (dx, dy) = foreign_base(i);
+    Some((x + dx, y + dy))
 }
 
 #[unsafe(no_mangle)]
@@ -974,7 +1075,7 @@ pub extern "system" fn ClientToScreen(hwnd: Hwnd, p: *mut [i32; 2]) -> i32 {
     if hwnd == 0 {
         return no_window(0);
     }
-    let Some((x, y)) = origin(hwnd, b"ClientToScreen") else { return 0 };
+    let Some((x, y)) = origin(hwnd) else { return 0 };
     // SAFETY: the caller's POINT.
     unsafe { *p = [(*p)[0] + x, (*p)[1] + y] };
     1
@@ -985,7 +1086,7 @@ pub extern "system" fn ScreenToClient(hwnd: Hwnd, p: *mut [i32; 2]) -> i32 {
     if hwnd == 0 {
         return no_window(0);
     }
-    let Some((x, y)) = origin(hwnd, b"ScreenToClient") else { return 0 };
+    let Some((x, y)) = origin(hwnd) else { return 0 };
     // SAFETY: the caller's POINT.
     unsafe { *p = [(*p)[0] - x, (*p)[1] - y] };
     1
@@ -995,8 +1096,8 @@ pub extern "system" fn ScreenToClient(hwnd: Hwnd, p: *mut [i32; 2]) -> i32 {
 /// screen) to another; the offset (x in the low word, y in the high).
 #[unsafe(no_mangle)]
 pub extern "system" fn MapWindowPoints(from: Hwnd, to: Hwnd, points: *mut [i32; 2], n: u32) -> i32 {
-    let Some(a) = origin(from, b"MapWindowPoints") else { return 0 };
-    let Some(b) = origin(to, b"MapWindowPoints") else { return 0 };
+    let Some(a) = origin(from) else { return 0 };
+    let Some(b) = origin(to) else { return 0 };
     let (dx, dy) = (a.0 - b.0, a.1 - b.1);
     for k in 0..n as usize {
         // SAFETY: the caller's `n` POINTs.
@@ -1080,9 +1181,19 @@ pub extern "system" fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -
                 // extended style's edge, which the new style decides
                 // (`window::settled_styles`).
                 let (style, ex_style) =
-                    crate::window::settled_styles(value as u32 & !0x1000_0000, w.ex_style, false);
+                    crate::window::settled_styles(value as u32, w.ex_style, false);
+                let old = crate::window::effective_style(w);
                 w.ex_style = ex_style;
-                core::mem::replace(&mut w.style, style) as i32 as isize
+                w.style = style;
+                // Two of the bits are the window's state, and setting them
+                // sets it, with no message and nothing painted. A
+                // top-level window's place on the screen is the desktop's,
+                // which only ShowWindow tells.
+                w.disabled = style & WS_DISABLED != 0;
+                if w.parent != 0 {
+                    w.visible = style & WS_VISIBLE != 0;
+                }
+                old as i32 as isize
             }
             GWL_EXSTYLE => {
                 let (_, ex_style) = crate::window::settled_styles(w.style, value as u32, false);
@@ -1097,6 +1208,11 @@ pub extern "system" fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -
         None => {
             set_last_error(ERROR_INVALID_WINDOW_HANDLE);
             0
+        }
+        Some(old) if matches!(index, GWL_STYLE | GWL_EXSTYLE) => {
+            // What other processes and the desktop's layers go by.
+            crate::foreign::sync(hwnd);
+            old
         }
         Some(isize::MIN) => match crate::dialog::set_long(hwnd, index, value) {
             Some(old) => old,
@@ -1490,8 +1606,8 @@ pub extern "system" fn SetWindowPos(
     }
     if flags & SWP_NOZORDER == 0 {
         let z = match after {
-            0 | usize::MAX => next_z(false), // HWND_TOP, HWND_TOPMOST
-            1 => next_z(true),               // HWND_BOTTOM
+            0 | usize::MAX => edge_z(hwnd, w.parent, true), // HWND_TOP, HWND_TOPMOST
+            1 => edge_z(hwnd, w.parent, false),             // HWND_BOTTOM
             sibling => window(sibling).map_or(w.z, |s| s.z + 1),
         };
         with(|s| s.windows[i].z = z);
@@ -1758,6 +1874,24 @@ pub(crate) const SETWINDOWPOS_SIZE: usize = 28;
 /// result), never the window procedure. UIPI applies (the kernel lets no
 /// filter open gala's messages).
 pub(crate) const GALA_SHOWWINDOW: u32 = 0x03f2;
+
+/// SetParent of another process's window: sent to it as GALA_SETPARENT
+/// (wParam the new parent); the old parent is the answer.
+pub(crate) const GALA_SETPARENT: u32 = 0x03f5;
+/// The parent of a child of another process is being destroyed: its
+/// user32 destroys the child (GALA_DESTROYWINDOW, sent), as Windows does.
+pub(crate) const GALA_DESTROYWINDOW: u32 = 0x03f6;
+const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
+
+/// The children of `parent` (being destroyed) other processes own go with
+/// it.
+pub(crate) fn destroy_foreign_children(parent: Hwnd) {
+    let mut all = [0; 256];
+    let n = crate::foreign::children(parent, &mut all);
+    for &c in all[..n].iter().filter(|&&c| index_of(c).is_none()) {
+        SendMessageW(c, GALA_DESTROYWINDOW, 0, 0);
+    }
+}
 
 pub(crate) fn set_window_pos_message(hwnd: Hwnd, lparam: isize) -> isize {
     if lparam == 0 {
@@ -2298,7 +2432,6 @@ fn group(dlg: Hwnd, control: Hwnd) -> ([Hwnd; 128], usize, usize, Option<usize>)
 /// dialog, the first (or last) of the dialog's children.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetNextDlgGroupItem(dlg: Hwnd, control: Hwnd, previous: i32) -> Hwnd {
-    const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_DISABLED: u32 = 0x0800_0000;
     if !exists(dlg) {
         return 0;

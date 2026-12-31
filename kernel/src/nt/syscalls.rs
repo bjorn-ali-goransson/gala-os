@@ -245,6 +245,7 @@ pub const GALA_WINDOW_SEND_ABANDON: u32 = 0x7f51;
 /// process of the desktop can map (GetDC of another process's window).
 pub const GALA_WINDOW_SURFACE: u32 = 0x7f52;
 pub const GALA_WINDOW_SURFACE_OPEN: u32 = 0x7f53;
+pub const GALA_WINDOW_COMPOSE: u32 = 0x7f68;
 /// A window that draws its own caption asks the desktop to drag it.
 pub const GALA_WINDOW_DRAG: u32 = 0x7f54;
 /// ... or resize it by its own border.
@@ -549,6 +550,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (GALA_WINDOW_SEND_ABANDON, "GalaWindowSendAbandon", 1, gala_window_send_abandon),
     (GALA_WINDOW_SURFACE, "GalaWindowSurface", 5, gala_window_surface),
     (GALA_WINDOW_SURFACE_OPEN, "GalaWindowSurfaceOpen", 3, gala_window_surface_open),
+    (GALA_WINDOW_COMPOSE, "GalaWindowCompose", 4, gala_window_compose),
     (GALA_WINDOW_DRAG, "GalaWindowDrag", 1, gala_window_drag),
     (GALA_WINDOW_RESIZE, "GalaWindowResize", 2, gala_window_resize),
     (GALA_WINDOW_FIND, "GalaWindowFind", 5, gala_window_find),
@@ -2707,14 +2709,19 @@ fn gala_console_trace(call: &mut Call<'_>) -> NtStatus {
 
 /// A window record (nt::window::Info) from the caller.
 fn read_window_info(call: &Call<'_>, ptr: u64) -> Result<super::window::Info, NtStatus> {
-    use super::window::{INFO_SIZE, INFO_SIZE_V1};
+    use super::window::{INFO_SIZE, INFO_SIZE_V1, INFO_SIZE_V2};
     // Version 1's size first (a version 1 caller's buffer is no larger),
-    // then the rest of a version 2 record.
+    // then the rest of a later version's record.
     let mut bytes = [0u8; INFO_SIZE];
     call.process.read(ptr, &mut bytes[..INFO_SIZE_V1]).map_err(|_| NtStatus::ACCESS_VIOLATION)?;
-    if bytes[84..88] == 2u32.to_le_bytes() {
+    let size = match bytes[84] {
+        2 => INFO_SIZE_V2,
+        3 => INFO_SIZE,
+        _ => INFO_SIZE_V1,
+    };
+    if size > INFO_SIZE_V1 {
         call.process
-            .read(ptr + INFO_SIZE_V1 as u64, &mut bytes[INFO_SIZE_V1..])
+            .read(ptr + INFO_SIZE_V1 as u64, &mut bytes[INFO_SIZE_V1..size])
             .map_err(|_| NtStatus::ACCESS_VIOLATION)?;
     }
     super::window::Info::from_bytes(&bytes).ok_or(NtStatus::INVALID_PARAMETER)
@@ -2762,6 +2769,7 @@ fn gala_window_update(call: &mut Call<'_>) -> NtStatus {
             );
         }
     }
+    follow_layers(call);
     if described {
         // Its class and text, once user32 knows them.
         crate::events::emit(
@@ -2786,6 +2794,13 @@ fn gala_window_update(call: &mut Call<'_>) -> NtStatus {
 fn gala_window_unregister(call: &mut Call<'_>) -> NtStatus {
     let hwnd = arg!(call, 0);
     tri!(call.process.desk.windows.unregister(call.process.id as u32, hwnd));
+    if super::desktop::layered(&call.process.desk.shell) {
+        let _ = super::desktop::with(&call.process.desk.shell, |d| {
+            d.drop_layers(|h, _, _| h == hwnd);
+            Ok(((), None))
+        });
+        follow_layers(call);
+    }
     crate::events::emit(
         crate::events::Category::Window,
         "window",
@@ -2815,8 +2830,8 @@ fn window_owner(call: &Call<'_>, hwnd: u64) -> Option<u32> {
 
 /// GalaWindowQuery(Hwnd, *Info): any process's window's record;
 /// STATUS_INVALID_HANDLE when there is none. The caller names the format
-/// it reads in the buffer's version field (bytes 84..88): 2 gets a
-/// version 2 record, anything else (a zeroed buffer) version 1.
+/// it reads in the buffer's version field (bytes 84..88): 2 and 3 get
+/// that version, anything else (a zeroed buffer) version 1.
 fn gala_window_query(call: &mut Call<'_>) -> NtStatus {
     let hwnd = arg!(call, 0);
     let known = window_owner(call, hwnd).and_then(|_| call.process.desk.windows.query(hwnd));
@@ -2830,6 +2845,86 @@ fn gala_window_query(call: &mut Call<'_>) -> NtStatus {
     if call.process.write(arg!(call, 1), &bytes[..n]).is_err() {
         return NtStatus::ACCESS_VIOLATION;
     }
+    NtStatus::SUCCESS
+}
+
+/// A window moved, changed parent, was shown, hidden or is gone: the
+/// composition layers on the desktop go where their windows are now.
+fn follow_layers(call: &Call<'_>) {
+    let desk = &call.process.desk;
+    if !super::desktop::layered(&desk.shell) {
+        return;
+    }
+    let placed = super::desktop::with(&desk.shell, |d| {
+        for hwnd in d.layered()? {
+            d.place_layers(hwnd, desk.windows.place(hwnd))?;
+        }
+        Ok(((), None))
+    });
+    if let Err(e) = placed {
+        crate::warn!("window: composition layers not moved with their windows ({e:?})");
+    }
+}
+
+/// GalaWindowCompose(Hwnd, *Request, *Pixels, Stride): a part of the
+/// picture DirectComposition shows in the client area of one of the
+/// caller's windows, over what is painted there (`winstate::layers`). The
+/// request is ten u32: its size (40), flags (1: above the window's
+/// children, else below; 2: that picture goes), the picture's width and
+/// height, the part's x, y, width and height, and two reserved (zero).
+/// Pixels are premultiplied 0xAARRGGBB, the part's first one at *Pixels,
+/// rows Stride bytes apart. STATUS_INVALID_HANDLE for a window that is
+/// not the caller's.
+fn gala_window_compose(call: &mut Call<'_>) -> NtStatus {
+    use super::winstate::layers::{Level, Part};
+    const REQUEST: usize = 40;
+    let (hwnd, stride) = (arg!(call, 0), arg!(call, 3) as usize);
+    let mut b = [0u8; REQUEST];
+    if call.process.read(arg!(call, 1), &mut b).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let mut f = [0u32; REQUEST / 4];
+    for (v, b) in f.iter_mut().zip(b.chunks_exact(4)) {
+        *v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    }
+    let [size, flags, w, h, x, y, pw, ph, r0, r1] = f;
+    if size as usize != REQUEST || flags & !3 != 0 || r0 != 0 || r1 != 0 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let desk = call.process.desk.clone();
+    let owner = call.process.id;
+    if desk.windows.owner_pid(hwnd).map(u64::from) != Some(owner) {
+        return NtStatus::INVALID_HANDLE;
+    }
+    let level = if flags & 1 != 0 { Level::Above } else { Level::Below };
+    if flags & 2 != 0 {
+        tri!(super::desktop::with(&desk.shell, |d| {
+            d.drop_layers(|h, _, l| h == hwnd && l == level);
+            Ok(((), None))
+        }));
+        return NtStatus::SUCCESS;
+    }
+    let side = super::winstate::MAX_SIDE;
+    let row = 4 * pw as usize;
+    if pw == 0 || ph == 0 || pw > side || ph > side || stride < row || stride > 1 << 20 {
+        return NtStatus::INVALID_PARAMETER;
+    }
+    let n = (ph as usize - 1) * stride + row;
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(n).is_err() {
+        return NtStatus::NO_MEMORY;
+    }
+    bytes.resize(n, 0u8);
+    if call.process.read(arg!(call, 2), &mut bytes).is_err() {
+        return NtStatus::ACCESS_VIOLATION;
+    }
+    let r = super::desktop::Rect { x: x.into(), y: y.into(), w: pw.into(), h: ph.into() };
+    super::desktop::note_layers(&desk.shell);
+    tri!(super::desktop::with(&desk.shell, |d| {
+        d.compose_layer(hwnd, owner, level, &Part { w, h, r, bytes: &bytes, stride })?;
+        d.place_layers(hwnd, desk.windows.place(hwnd))?;
+        Ok(((), None))
+    }));
     NtStatus::SUCCESS
 }
 

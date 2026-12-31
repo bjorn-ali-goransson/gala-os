@@ -455,6 +455,7 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f50, &[U, U, U, Hi, U, Hi]),      // GalaWindowPostThread
     (0x7f51, &[U, Hi]),                   // GalaWindowSendAbandon
     (0x7f52, &[U, Hi, H, U, Hi, U, U]),   // GalaWindowSurface
+    (0x7f68, &[U, Hi, U, U, U]),          // GalaWindowCompose
     (0x7f53, &[U, Hi, Oh, U]),            // GalaWindowSurfaceOpen
     (0x7f54, &[U]),                       // GalaWindowDrag
     (0x7f55, &[U, U]),                    // GalaWindowResize

@@ -1343,6 +1343,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("quota_test", "ws2_32.dll", "Windows/System32"),
     ("gpu_stub_test", "ntdll.dll", "Windows/System32"),
     ("gpu_stub_test", "kernel32.dll", "Windows/System32"),
+    // dcomp.dll asks user32 about windows.
+    ("gpu_stub_test", "user32.dll", "Windows/System32"),
+    ("gpu_stub_test", "gdi32.dll", "Windows/System32"),
+    ("gpu_stub_test", "advapi32.dll", "Windows/System32"),
     ("gpu_stub_test", "dxgi.dll", "Windows/System32"),
     ("gpu_stub_test", "d3d10.dll", "Windows/System32"),
     ("gpu_stub_test", "d3d10_1.dll", "Windows/System32"),
@@ -2365,6 +2369,26 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("otherthread_wow64", "x86/bcryptprimitives.dll", "Windows/SysWOW64"),
     ("otherthread_wow64", "x86/msvcrt.dll", "Windows/SysWOW64"),
     ("otherthread_wow64", "user/bin/wow64_otherthread_test.exe", "gala"),
+    ("dcomp_test", "ntdll.dll", "Windows/System32"),
+    ("dcomp_test", "kernel32.dll", "Windows/System32"),
+    ("dcomp_test", "user32.dll", "Windows/System32"),
+    ("dcomp_test", "gdi32.dll", "Windows/System32"),
+    ("dcomp_test", "advapi32.dll", "Windows/System32"),
+    ("dcomp_test", "msvcrt.dll", "Windows/System32"),
+    ("dcomp_test", "dxgi.dll", "Windows/System32"),
+    ("dcomp_test", "d3d11.dll", "Windows/System32"),
+    ("dcomp_test", "dcomp.dll", "Windows/System32"),
+    ("dcomp_test", "user/bin/dcomp_test.exe", "gala"),
+    ("dcomp_screen_test", "ntdll.dll", "Windows/System32"),
+    ("dcomp_screen_test", "kernel32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "user32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "gdi32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "advapi32.dll", "Windows/System32"),
+    ("dcomp_screen_test", "msvcrt.dll", "Windows/System32"),
+    ("dcomp_screen_test", "dxgi.dll", "Windows/System32"),
+    ("dcomp_screen_test", "d3d11.dll", "Windows/System32"),
+    ("dcomp_screen_test", "dcomp.dll", "Windows/System32"),
+    ("dcomp_screen_test", "user/bin/dcomp_screen_test.exe", "gala"),
     ("altdesk_test", "ntdll.dll", "Windows/System32"),
     ("altdesk_test", "kernel32.dll", "Windows/System32"),
     ("altdesk_test", "user32.dll", "Windows/System32"),
@@ -11904,6 +11928,23 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=browser_api_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["browser_api_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // GPU G0: what Chromium shows its pictures with without a GPU
+        // (software Direct3D 11, a DXGI swap chain, DirectComposition, a
+        // child window another process takes over), in answers and, below,
+        // on the screen (user/dcomp_test, mingw).
+        name: "dcomp_test",
+        cmdline: "qemu_exit run=dcomp_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["dcomp_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // The same picture looked at (DCOMP_SCREEN).
+        name: "dcomp_screen_test",
+        cmdline: "qemu_exit run=dcomp_screen_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["dcomp_screen_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // GPU G0: the Direct3D stubs fail cleanly (no adapter).
@@ -23163,6 +23204,8 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("win32_misc_test", "a child process (its 32-bit wow64_test.exe, IsWow64Process2)"),
     ("conpty_test", "child processes: the console host and the child"),
     ("process_test", "child processes (one NT process per Linux process)"),
+    ("dcomp_test", "child processes (one NT process per Linux process)"),
+    ("dcomp_screen_test", "child processes (one NT process per Linux process)"),
     ("altdesk_test", "child processes (one NT process per Linux process)"),
     ("dllpath_test", "child processes (one NT process per Linux process)"),
     ("otherthread_test", "child processes (one NT process per Linux process)"),
@@ -26344,6 +26387,69 @@ enum PixelCheck {
     Most(u32, u32, u32, u32, u32, u32),
 }
 
+/// dcomp_screen_test's window at (200, 150), 400 x 300 and blue, with
+/// another process's child at (20, 30) in it whose DirectComposition
+/// picture is 200 x 100: red, its right half see-through. Each key takes
+/// it one state on.
+const DCOMP_SCREEN: ScreenCheck = ScreenCheck {
+    marker: "dcomp_screen_test: shown: a picture",
+    steps: &[
+        ScreenStep {
+            after: "",
+            input: &[],
+            pixels: &[
+                PixelCheck::At(210, 160, 0x0000ff), // painted, beside it
+                PixelCheck::At(221, 181, 0xff0000),
+                PixelCheck::At(319, 279, 0xff0000),
+                PixelCheck::At(321, 200, 0x80007f), // over the blue
+                PixelCheck::At(419, 279, 0x80007f),
+                PixelCheck::At(421, 200, 0x0000ff),
+                PixelCheck::At(300, 281, 0x0000ff),
+            ],
+        },
+        // A dirty rectangle, over the picture before.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[
+                PixelCheck::At(231, 191, 0x00ff00),
+                PixelCheck::At(269, 229, 0x00ff00),
+                PixelCheck::At(225, 185, 0xff0000),
+                PixelCheck::At(321, 200, 0x80007f),
+            ],
+        },
+        // The window 100 to the right, and painted again under it.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[
+                PixelCheck::At(331, 191, 0x00ff00),
+                PixelCheck::At(325, 185, 0xff0000),
+                PixelCheck::At(421, 200, 0x80007f),
+                PixelCheck::At(310, 160, 0x0000ff),
+            ],
+        },
+        // The child hidden: what is painted there.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(331, 191, 0x0000ff), PixelCheck::At(421, 200, 0x0000ff)],
+        },
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(331, 191, 0x00ff00), PixelCheck::At(421, 200, 0x80007f)],
+        },
+        // The process that showed it has ended.
+        ScreenStep {
+            after: "",
+            input: &["sendkey a"],
+            pixels: &[PixelCheck::At(331, 191, 0x0000ff), PixelCheck::At(421, 200, 0x0000ff)],
+        },
+        ScreenStep { after: "", input: &["sendkey a"], pixels: &[] },
+    ],
+};
+
 /// user/lx/wl_input_test's windows on a headless desktop (1280 x 800,
 /// the pointer starting in its middle): the first, 200 x 150 with
 /// shasha's frame (server-side decoration), is the first Wayland window
@@ -28824,6 +28930,7 @@ const RADV_WSI_SCREEN: ScreenCheck = radv_wsi_screen!(0x000000);
 const RADV_WSI_LVP_SCREEN: ScreenCheck = radv_wsi_screen!(0xffcc00);
 
 const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
+    ("dcomp_screen_test", DCOMP_SCREEN),
     (
         // Chromium's window at (0, 0), 800 x 600, its page (window.html)
         // below Chromium's own tab strip and toolbar: the green body, the

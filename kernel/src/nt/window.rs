@@ -10,6 +10,7 @@
 use super::object::{Event, EventType, KObject, ObjectBody, ObjectRef};
 use super::status::NtStatus;
 use super::wait::Dispatcher;
+use super::winstate::{Rect, layers::Place};
 use crate::mm::heap::TryVec;
 use crate::sync::IrqMutex;
 use alloc::vec::Vec;
@@ -44,6 +45,9 @@ pub struct Info {
     /// version 1 record). GalaDesktopAction names windows by HWND and
     /// finds the screen's window through it.
     pub desktop: u32,
+    /// Version 3: the client area on the screen: left, top, right, bottom
+    /// (the window rectangle in an older record).
+    pub client: [i32; 4],
     /// The desktop the window is on (`winsta::Desktop::id`), its creating
     /// thread's. The kernel's own: in no record a program writes or reads.
     pub on: u64,
@@ -55,11 +59,14 @@ pub const TEXT_CHARS: usize = 256;
 pub const INFO_SIZE_V1: usize = 88 + 2 * CLASS_CHARS + 2 * TEXT_CHARS;
 /// A version 2 record's size: version 1, then the screen's window id
 /// (u32) and 4 reserved bytes (zero).
-pub const INFO_SIZE: usize = INFO_SIZE_V1 + 8;
+pub const INFO_SIZE_V2: usize = INFO_SIZE_V1 + 8;
+/// A version 3 record's size: version 2, then the client area (4 i32).
+pub const INFO_SIZE: usize = INFO_SIZE_V2 + 16;
 /// The record's format version (bytes 84..88; ARCHITECTURE invariant 3:
 /// everything shared is versioned). A new version adds fields at the end;
-/// readers accept it and the previous one (version 1: no screen window).
-pub const INFO_VERSION: u32 = 2;
+/// readers accept it and the previous ones (version 1: no screen window;
+/// version 2: no client area).
+pub const INFO_VERSION: u32 = 3;
 pub const FLAG_VISIBLE: u32 = 1;
 pub const FLAG_ENABLED: u32 = 2;
 /// Maximized (IsZoomed) and minimized (IsIconic) top-level windows.
@@ -97,6 +104,7 @@ impl Default for Info {
             text_len: 0,
             text: [0; TEXT_CHARS],
             desktop: 0,
+            client: [0; 4],
             on: 0,
         }
     }
@@ -104,18 +112,19 @@ impl Default for Info {
 
 impl Info {
     /// The record's format version, if `b` holds a whole record of one
-    /// this kernel reads (1 or 2).
+    /// this kernel reads (1 to 3).
     pub fn version(b: &[u8]) -> Option<u32> {
         let v = u32::from_le_bytes(b.get(84..88)?.try_into().ok()?);
         let size = match v {
             1 => INFO_SIZE_V1,
-            2 => INFO_SIZE,
+            2 => INFO_SIZE_V2,
+            3 => INFO_SIZE,
             _ => return None,
         };
         (b.len() >= size).then_some(v)
     }
 
-    /// Reads a version 1 or 2 record.
+    /// Reads a record of any version `version` knows.
     pub fn from_bytes(b: &[u8]) -> Option<Info> {
         let version = Self::version(b)?;
         let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or([0; 8]));
@@ -146,17 +155,28 @@ impl Info {
         if version >= 2 {
             info.desktop = u32_at(INFO_SIZE_V1);
         }
+        info.client = info.rect;
+        if version >= 3 {
+            for (k, v) in info.client.iter_mut().enumerate() {
+                *v = u32_at(INFO_SIZE_V2 + 4 * k) as i32;
+            }
+        }
         Some(info)
     }
 
-    /// Writes the record as format `version` (1, or the current one for
-    /// anything else) into `b`; its size.
+    /// Writes the record as format `version` (1, 2, or the current one
+    /// for anything else) into `b`; its size.
     pub fn to_bytes_as(&self, version: u32, b: &mut [u8; INFO_SIZE]) -> usize {
         self.to_bytes(b);
         if version == 1 {
             b[84..88].copy_from_slice(&1u32.to_le_bytes());
             b[INFO_SIZE_V1..].fill(0);
             return INFO_SIZE_V1;
+        }
+        if version == 2 {
+            b[84..88].copy_from_slice(&2u32.to_le_bytes());
+            b[INFO_SIZE_V2..].fill(0);
+            return INFO_SIZE_V2;
         }
         INFO_SIZE
     }
@@ -186,7 +206,11 @@ impl Info {
             b[text + 2 * i..text + 2 + 2 * i].copy_from_slice(&c.to_le_bytes());
         }
         b[INFO_SIZE_V1..INFO_SIZE_V1 + 4].copy_from_slice(&self.desktop.to_le_bytes());
-        b[INFO_SIZE_V1 + 4..INFO_SIZE].fill(0);
+        b[INFO_SIZE_V1 + 4..INFO_SIZE_V2].fill(0);
+        for (k, v) in self.client.iter().enumerate() {
+            let at = INFO_SIZE_V2 + 4 * k;
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
@@ -234,6 +258,28 @@ pub struct Surface {
     /// Which section this is (set by `set_surface`): a mapper keeps its
     /// view while the generation stays.
     pub generation: u32,
+}
+
+/// The children of `parent` that belong to other processes than `pid`
+/// move with it by `by` (and theirs): their own programs do not know that
+/// it moved. `pid`'s own children are its user32's to say.
+fn carry_children(windows: &mut [Info], pid: u32, parent: u64, by: (i32, i32), depth: u32) {
+    for i in 0..windows.len() {
+        if windows[i].parent != parent || depth >= 64 {
+            continue;
+        }
+        if windows[i].pid != pid {
+            let w = &mut windows[i];
+            for r in [&mut w.rect, &mut w.client] {
+                for (k, v) in r.iter_mut().enumerate() {
+                    *v = v.wrapping_add(if k % 2 == 0 { by.0 } else { by.1 });
+                }
+            }
+            let hwnd = w.hwnd;
+            // Whoever owns them: all of its tree moved.
+            carry_children(windows, 0, hwnd, by, depth + 1);
+        }
+    }
 }
 
 /// The next surface generation.
@@ -973,7 +1019,11 @@ impl Windows {
         info.on = w.on;
         let described = w.class_len == 0 && info.class_len > 0;
         let before = w.flags;
+        let moved = (info.client[0] - w.client[0], info.client[1] - w.client[1]);
         *w = info;
+        if moved != (0, 0) {
+            carry_children(&mut r.windows, pid, info.hwnd, moved, 0);
+        }
         Ok((described, before))
     }
 
@@ -994,6 +1044,37 @@ impl Windows {
     /// Any process's window `hwnd`.
     pub fn query(&self, hwnd: u64) -> Option<Info> {
         self.0.lock().windows.iter().find(|w| w.hwnd == hwnd).copied()
+    }
+
+    /// Where `hwnd`'s client area shows: in which top-level window of the
+    /// screen (its id there), its first pixel and the part its parents
+    /// leave of it, both from that window's outer corner. None while it or
+    /// a window above it is hidden, or nothing of it is left.
+    pub fn place(&self, hwnd: u64) -> Option<Place> {
+        let r = self.0.lock();
+        let find = |h: u64| r.windows.iter().find(|w| w.hwnd == h);
+        let first = find(hwnd)?;
+        let (mut w, mut clip) = (first, first.client);
+        for _ in 0..64 {
+            if w.flags & FLAG_VISIBLE == 0 {
+                return None;
+            }
+            let c = w.client;
+            clip = [clip[0].max(c[0]), clip[1].max(c[1]), clip[2].min(c[2]), clip[3].min(c[3])];
+            if w.parent == 0 {
+                break;
+            }
+            w = find(w.parent)?;
+        }
+        let from = |at: i32, k: usize| i64::from(at) - i64::from(w.rect[k]);
+        let (x, y) = (from(clip[0], 0), from(clip[1], 1));
+        let clip = Rect { x, y, w: from(clip[2], 0) - x, h: from(clip[3], 1) - y };
+        (w.parent == 0 && w.desktop != 0 && clip.w > 0 && clip.h > 0).then_some(Place {
+            window: w.desktop,
+            x: from(first.client[0], 0),
+            y: from(first.client[1], 1),
+            clip,
+        })
     }
 
     /// The HWND of process `pid`'s top-level window that is window `desktop`
@@ -1262,6 +1343,49 @@ mod tests {
         assert_eq!(find(0, 0, None, Some(&long[1..99])), Ok(0));
     }
 
+    /// A child of another process (Chromium's GPU process puts one into
+    /// the browser's window): where its client area shows, and that it
+    /// goes along when the window moves.
+    #[test]
+    fn a_child_abroad_shows_in_its_window_and_moves_with_it() {
+        let reg = Windows::new();
+        let info = |parent, rect: [i32; 4], client| Info {
+            parent,
+            rect,
+            client,
+            flags: FLAG_VISIBLE,
+            ..Info::default()
+        };
+        let mut top = info(0, [100, 50, 300, 250], [104, 80, 296, 246]);
+        top.desktop = 9;
+        top.hwnd = reg.register(1, top).unwrap();
+        let area = [114, 85, 400, 105];
+        let child = reg.register(2, info(top.hwnd, area, area)).unwrap();
+        let of_child =
+            reg.register(2, info(child, [120, 90, 130, 100], [121, 91, 129, 99])).unwrap();
+        let own = reg.register(1, info(top.hwnd, [104, 80, 110, 90], [104, 80, 110, 90])).unwrap();
+        let place = |x, y, w, h| {
+            let clip = Rect { x, y, w, h };
+            Some(Place { window: 9, x, y, clip })
+        };
+        // Cut at the right edge of the parent's client area.
+        assert_eq!(reg.place(child), place(14, 35, 182, 20));
+        assert_eq!(reg.place(of_child), place(21, 41, 8, 8));
+        assert_eq!(reg.place(0x7ff4), None);
+        let by = |r: [i32; 4], x, y| [r[0] + x, r[1] + y, r[2] + x, r[3] + y];
+        top = Info { rect: by(top.rect, -7, 30), client: by(top.client, -7, 30), ..top };
+        reg.update(1, top).unwrap();
+        assert_eq!(reg.query(child).unwrap().rect, by(area, -7, 30));
+        assert_eq!(reg.query(child).unwrap().client, by(area, -7, 30));
+        assert_eq!(reg.query(of_child).unwrap().client, [114, 121, 122, 129]);
+        assert_eq!(reg.place(child), place(14, 35, 182, 20));
+        // The mover's own child is its user32's to say.
+        assert_eq!(reg.query(own).unwrap().rect, [104, 80, 110, 90]);
+        // A hidden window shows nothing, nor do its children.
+        reg.update(1, Info { flags: 0, ..top }).unwrap();
+        assert_eq!(reg.place(child), None);
+    }
+
     #[test]
     fn records_round_trip_and_windows_are_found_by_anyone() {
         let reg = Windows::new();
@@ -1286,11 +1410,20 @@ mod tests {
         // only its own size is there.
         assert_eq!(info.to_bytes_as(1, &mut bytes), INFO_SIZE_V1);
         let v1 = Info::from_bytes(&bytes[..INFO_SIZE_V1]).unwrap();
-        assert_eq!(v1, Info { desktop: 0, ..info });
-        // A version 2 record cut short, and an unknown version, are refused.
+        assert_eq!(v1, Info { desktop: 0, client: info.rect, ..info });
+        // So is a version 2 record. Without a client area it is the whole
+        // window.
+        let shown = Info { client: [11, 21, 309, 219], ..info };
+        assert_eq!(shown.to_bytes_as(3, &mut bytes), INFO_SIZE);
+        assert_eq!(Info::from_bytes(&bytes), Some(shown));
+        assert_eq!(shown.to_bytes_as(2, &mut bytes), INFO_SIZE_V2);
+        let v2 = Info::from_bytes(&bytes[..INFO_SIZE_V2]);
+        assert_eq!(v2, Some(Info { client: info.rect, ..info }));
+        // A record cut short, and an unknown version, are refused.
         info.to_bytes(&mut bytes);
         assert_eq!(Info::from_bytes(&bytes[..INFO_SIZE_V1]), None);
-        bytes[84] = 3;
+        assert_eq!(Info::from_bytes(&bytes[..INFO_SIZE_V2]), None);
+        bytes[84] = 4;
         assert_eq!(Info::from_bytes(&bytes), None);
         let info = Info { desktop: 0, ..info };
 
