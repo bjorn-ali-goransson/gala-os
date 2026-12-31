@@ -239,6 +239,10 @@ the same 104 pages and the last row is true for the board as well.
 - **The pointer** is a report of xterm's, as programs get it: pixels for a
   window and for the title bar of a program of text, characters for one
   that asked for the mouse. A tap is a click, a long press the right button.
+- **The keyboard on the screen** (`web/src/keyboard.ts`) is there at once on
+  a touch device, behind a link elsewhere, and is the only one there: a
+  phone's own lacks Esc, Ctrl, Alt and the arrows, and does not open. Its
+  keys go the way of a real one's (`press` in `micro.mjs`).
 - **A button pressed or a key** takes the demonstration over; then no time
   limit ends the program. A chosen program keeps the files of the one
   before; Restart starts a new Worker, with new files.

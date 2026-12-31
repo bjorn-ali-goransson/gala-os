@@ -9,6 +9,7 @@
 //! tolerance, and that HSTX is as its descriptions say.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+use gala_micro::bar::Bar;
 use gala_micro::dvi::{self, BITS, CSR, EXPAND_SHIFT, EXPAND_TMDS, LINES, Send};
 use gala_micro::font;
 use gala_micro::kernel::Platform;
@@ -260,6 +261,19 @@ fn check(screen: &Screen, cursor_on: bool) -> Vec<Vec<[u8; 3]>> {
         }
     }
     rows
+}
+
+/// The status bar is one bar, from edge to edge.
+#[test]
+fn the_bar_reaches_the_edge() {
+    let screen = Screen::new();
+    let mut null = Null;
+    let mut vt = Vt::new(&mut null, &screen);
+    Bar::new(&mut vt, 520).memory("vi", 25, 100);
+    let rows = check(&screen, false);
+    let first = 480 - dvi::BORDER - 16;
+    assert_ne!(rows[first][0], [0, 0, 0]);
+    assert!(rows[first..first + 16].iter().all(|r| r[639] == rows[first][0]));
 }
 
 #[test]

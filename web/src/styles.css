@@ -1966,8 +1966,20 @@ button.btn:disabled {
   min-height: 44px;
 }
 .micro-keys {
-  margin: 0.75rem 0 0;
+  margin: 0;
   text-align: center;
+}
+.micro-keys button {
+  min-height: 44px;
+  padding: 0 0.75rem;
+  border: 0;
+  background: none;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 0.875rem;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
 }
 /* What fingers need, and what they do not. */
 .by-touch {
@@ -1986,14 +1998,11 @@ button.btn:disabled {
 }
 @media (max-width: 34rem) {
   .micro-choose {
-    flex-wrap: nowrap;
-    justify-content: safe center;
     gap: 4px;
-    overflow-x: auto;
-    scrollbar-width: none;
+    margin-inline: calc(4px - var(--gutter));
   }
   .micro-choose .btn {
-    padding: 0 0.5rem;
+    padding: 0 0.4375rem;
     font-size: 0.8125rem;
   }
 }
@@ -2013,13 +2022,15 @@ button.btn:disabled {
    key takes its whole cell, so that there is nothing between two keys. */
 .kb {
   --gap: 3px;
+  --base: var(--surface-2);
+  --key: var(--surface);
   box-sizing: border-box;
   max-width: 50rem;
   margin: 0 auto 0.75rem;
   padding: 6px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background: var(--surface-2);
+  background: var(--base);
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.06);
   touch-action: none;
   user-select: none;
@@ -2050,7 +2061,7 @@ button.btn:disabled {
   justify-content: center;
   overflow: hidden;
   border-radius: 6px;
-  background: var(--surface);
+  background: var(--key);
   box-shadow:
     0 0 0 1px var(--line),
     0 1px 0 1px var(--line-strong);
@@ -2059,7 +2070,7 @@ button.btn:disabled {
   white-space: nowrap;
 }
 .kb .kb-other > span {
-  background: color-mix(in srgb, var(--surface) 45%, var(--surface-2));
+  background: color-mix(in srgb, var(--key) 45%, var(--base));
   color: var(--ink-soft);
   font-size: 0.8125rem;
   font-weight: 500;
@@ -2136,7 +2147,14 @@ button.btn:disabled {
   color: inherit;
 }
 .with-keys .micro-screen {
-  width: min(100%, 960px, max(280px, (100dvh - 27rem) * 4 / 3));
+  width: min(100%, 960px, max(280px, (100dvh - 31rem) * 4 / 3));
+}
+/* In the dark, too, the keys are the lighter part. */
+@media (prefers-color-scheme: dark) {
+  .kb {
+    --base: var(--surface);
+    --key: color-mix(in srgb, var(--surface-2) 88%, var(--ink));
+  }
 }
 /* A phone: the screen and the keyboard from edge to edge, and both in
    sight at once. */

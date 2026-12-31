@@ -65,40 +65,35 @@ const wide: Key[][] = [
   [mod("AltLeft", "Alt", 8), space(28), named("Home"), named("End"), named("PageDown"), ...LEFT_DOWN_RIGHT],
 ];
 
-const above = (first: Key, second: Key, third: Key): Key[][] => [
-  [first, mod("ControlLeft", "Control", 6), second, third, named("ArrowUp"), named("Enter", 8)],
-  [named("Escape", 6), named("Tab", 6), mod("AltLeft", "Alt", 6), ...letters(",").map((k) => ({ ...k, w: 6 })), ...LEFT_DOWN_RIGHT, ...letters(";")],
-];
-const moves = [
-  mod("ShiftLeft", "Shift", 6),
-  ...letters("/"),
-  ...["Insert", "Delete", "Home", "End", "PageUp", "PageDown"].map((k) => named(k)),
-  named("Backspace", 6),
+/** Below every layer: what goes with other keys, and the arrows. */
+const always = (to: Layer): Key[][] => [
+  [named("Escape", 6), named("Tab", 6), mod("ControlLeft", "Control", 6), mod("AltLeft", "Alt", 6), named("Enter", 8), named("ArrowUp"), ...letters("/")],
+  [layer(to), ...letters(","), space(14), ...letters("."), ...LEFT_DOWN_RIGHT],
 ];
 const narrow: Record<Layer, Key[][]> = {
   letters: [
     letters("qwertyuiop"),
     letters("asdfghjkl"),
     [mod("ShiftLeft", "Shift", 6), ...letters("zxcvbnm"), named("Backspace", 6)],
-    ...above(layer("numbers"), space(12), letters(".")[0]),
+    ...always("numbers"),
   ],
   numbers: [
     letters("1234567890"),
-    letters("`-=[]\\;',."),
-    moves,
-    ...above(layer("letters"), layer("functions"), space(10)),
+    letters("`-=[]\\;'"),
+    [mod("ShiftLeft", "Shift", 6), layer("functions", 28), named("Backspace", 6)],
+    ...always("letters"),
   ],
   functions: [
-    functions(1, 6, 6),
-    functions(7, 12, 6),
-    moves,
-    ...above(layer("letters"), layer("numbers"), space(10)),
+    functions(1, 8, 5),
+    [...functions(9, 12, 5), named("Insert", 5), named("Delete", 5), layer("numbers", 10)],
+    [mod("ShiftLeft", "Shift", 6), ...["Home", "End", "PageUp", "PageDown"].map((k) => named(k, 7)), named("Backspace", 6)],
+    ...always("letters"),
   ],
 };
 
 const CAPS: Record<string, string> = {
   Escape: "Esc", Control: "Ctrl", Insert: "Ins", Delete: "Del", PageUp: "PgUp", PageDown: "PgDn", " ": "",
-  "to-letters": "ABC", "to-numbers": "123", "to-functions": "F1–12",
+  "to-letters": "ABC", "to-numbers": "123", "to-functions": "F1–F12, Home, PgUp …",
 };
 /** Drawn, as the characters for them look different everywhere. */
 const ICONS: Record<string, string> = {

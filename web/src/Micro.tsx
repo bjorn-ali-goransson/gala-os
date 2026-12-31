@@ -116,7 +116,7 @@ function Micro({ manifest }: { manifest: MicroManifest }) {
             </button>
           </div>
           <p className="micro-keys">
-            <button type="button" className="btn btn-quiet" id="keystoggle" aria-controls="keyboard" hidden>
+            <button type="button" id="keystoggle" aria-controls="keyboard" hidden>
               {t(microPage.showKeys)}
             </button>
           </p>

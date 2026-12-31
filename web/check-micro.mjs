@@ -123,8 +123,8 @@ const key = (page, code) => page.locator(`#keyboard [data-code="${code}"]`).firs
 const tap = (page, code) => key(page, code).tap();
 
 /** The phone's page once started: the screen and the keyboard in sight,
- * the programs in one row, and nothing too small for a finger. */
-async function one(page) {
+ * the programs in one row (or `rows`), and nothing too small for a finger. */
+async function one(page, rows = 1) {
   const seen = await page.evaluate(() => {
     const box = (id) => document.getElementById(id).getBoundingClientRect();
     const all = [...document.getElementById("choose").children].map((b) => b.getBoundingClientRect());
@@ -136,10 +136,10 @@ async function one(page) {
       least: Math.min(...all.flatMap((r) => [r.width, r.height])),
       wide: Math.min(...keys.map((r) => r.width)),
       high: Math.min(...keys.map((r) => r.height)),
-      over: Math.max(...keys.map((r) => r.right)) - innerWidth,
+      over: Math.max(...keys.concat(all).map((r) => Math.max(r.right - innerWidth, -r.left))),
     };
   });
-  if (seen.top < 0 || seen.bottom > 0 || seen.rows !== 1 || seen.least < 44 || seen.wide < 34 || seen.high < 44 || seen.over > 0) {
+  if (seen.top < 0 || seen.bottom > 0 || seen.rows > rows || seen.least < 44 || seen.wide < 34 || seen.high < 44 || seen.over > 0) {
     throw new Error(`the screen, the keyboard and the programs do not fit: ${JSON.stringify(seen)}`);
   }
 }
@@ -330,11 +330,16 @@ await part("on a phone: the page fits, a tap clicks, a long press puts a flag, t
 await part("at 360 and 390 pixels: the screen and the keyboard at once, every key there is", async () => {
   for (const viewport of [{ width: 390, height: 844 }, { width: 360, height: 740 }]) {
     page = await open("/ar/micro/", { ...devices["Pixel 7"], viewport, screen: viewport });
-    await one(page);
+    // Arabic's words are longer.
+    await one(page, 2);
     if (viewport.width === 390) await types(page, (code) => tap(page, code));
     const codes = new Set();
     for (const layer of [null, "to-numbers", "to-functions"]) {
       if (layer) await tap(page, layer);
+      const cut = await page
+        .locator("#keyboard button > span")
+        .evaluateAll((all) => all.filter((s) => s.scrollWidth > s.clientWidth).map((s) => s.textContent));
+      if (cut.length) throw new Error(`at ${viewport.width} pixels, wider than their keys: ${cut}`);
       if (keep) await page.screenshot({ path: join(keep, `phone-${viewport.width}-${layer ?? "to-letters"}.png`) });
       for (const c of await page.locator("#keyboard button").evaluateAll((all) => all.map((b) => b.dataset.code))) codes.add(c);
     }
