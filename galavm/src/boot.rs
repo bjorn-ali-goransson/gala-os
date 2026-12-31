@@ -295,6 +295,26 @@ pub fn translate(ram: &Ram, cr3: u64, va: u64) -> Option<(u64, bool, bool)> {
     Some((table | (va & (PAGE - 1)), w, x))
 }
 
+/// The entries a walk for `va` meets, top level first, for an error: where
+/// an address stops being mapped, and by what.
+pub fn walk(ram: &Ram, cr3: u64, va: u64) -> String {
+    let mut table = cr3 & ADDR;
+    let mut said = format!("cr3 {cr3:#x}");
+    for level in (1..=4u32).rev() {
+        let at = table + ((va >> (12 + 9 * (level - 1))) & 511) * 8;
+        let Some(e) = ram.read_u64(at) else {
+            said += &format!(", level {level} at {at:#x}: not RAM");
+            break;
+        };
+        said += &format!(", level {level} at {at:#x}: {e:#x}");
+        if e & P == 0 || (level == 2 || level == 3) && e & PS != 0 {
+            break;
+        }
+        table = e & ADDR;
+    }
+    said
+}
+
 /// Reads the bytes at guest virtual `va` into `out`, as far as they are
 /// mapped RAM: how many.
 pub fn read_virtual(ram: &Ram, cr3: u64, va: u64, out: &mut [u8]) -> usize {

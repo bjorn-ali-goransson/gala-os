@@ -11,7 +11,7 @@
 //! stepping by the size, backwards when RFLAGS.DF is set. gala's kernel
 //! runs in long mode with 64-bit addresses, which is all this handles.
 
-use crate::boot::translate;
+use crate::boot::{translate, walk};
 use crate::devices::{Action, DEBUGCON, Ports};
 use crate::memory::Ram;
 
@@ -25,6 +25,14 @@ pub struct Access {
     /// `ins` / `outs` rather than `in` / `out`.
     pub string: bool,
     pub rep: bool,
+}
+
+impl Access {
+    /// Whether it names memory by its virtual address, so that `emulate`
+    /// needs CR3: a string instruction's, or a line of the event stream.
+    pub fn names_memory(&self) -> bool {
+        self.string || self.write && self.port == DEBUGCON && self.size == 4
+    }
 }
 
 /// The registers an I/O instruction reads and writes. `emulate` updates
@@ -41,7 +49,7 @@ pub struct Regs {
     /// string instructions do not use without an override).
     pub ds_base: u64,
     pub es_base: u64,
-    /// The guest's CR3, to translate RSI and RDI.
+    /// The guest's CR3, if the access names memory ([`Access::names_memory`]).
     pub cr3: u64,
 }
 
@@ -158,7 +166,10 @@ pub fn physical(ram: &Ram, cr3: u64, va: u64, write: bool) -> Result<u64, String
     match translate(ram, cr3, va) {
         Some((pa, writable, _)) if writable || !write => Ok(pa),
         Some(_) => Err(format!("a port string instruction writes read-only {va:#x}")),
-        None => Err(format!("a port string instruction touches unmapped {va:#x}")),
+        None => Err(format!(
+            "a port string instruction touches unmapped {va:#x} ({})",
+            walk(ram, cr3, va)
+        )),
     }
 }
 
@@ -302,6 +313,10 @@ mod tests {
         let mut regs = Regs { cr3: CR3, ..Regs::default() };
         emulate(access(DEBUGCON, 4, false, false, false), &mut regs, &ram, &mut ports).unwrap();
         assert_eq!(regs.rax as u32, u32::from_le_bytes(*b"gala"));
+        // The caller is told that CR3 is needed for a line, and only then.
+        assert!(access(DEBUGCON, 4, true, false, false).names_memory());
+        assert!(!access(DEBUGCON, 4, false, false, false).names_memory());
+        assert!(!access(COM1, 1, true, false, false).names_memory());
         // Eight bytes at 0x...80400400, twice (the second by the place known).
         for _ in 0..2 {
             regs.rax = 0x8040_0400 | (8 - 1);

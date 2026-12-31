@@ -819,6 +819,8 @@ impl Processor<'_> {
                         WHvX64RegisterRdi,
                         WHvX64RegisterCr3,
                     ])?;
+                } else if access.names_memory() {
+                    [regs.cr3] = self.get([WHvX64RegisterCr3])?;
                 }
                 let action = shared
                     .ports(|ports| portio::emulate(access, &mut regs, shared.ram, ports))
