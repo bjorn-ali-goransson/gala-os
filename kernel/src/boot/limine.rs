@@ -93,9 +93,8 @@ pub struct FramebufferResponse {
     pub framebuffers: *const *const RawFramebuffer,
 }
 
-pub const FRAMEBUFFER_RGB: u8 = 1;
-
-/// Revision 0 layout; later fields are not read.
+/// Response revision 0's `struct limine_framebuffer`; a response of
+/// revision 1 or later adds the modes ([`RawFramebufferModes`]).
 #[repr(C)]
 pub struct RawFramebuffer {
     pub address: *mut u8,
@@ -113,6 +112,31 @@ pub struct RawFramebuffer {
     pub unused: [u8; 7],
     pub edid_size: u64,
     pub edid: *const u8,
+}
+
+/// `struct limine_framebuffer` at response revision 1: the video modes
+/// the firmware offers for this framebuffer.
+#[repr(C)]
+pub struct RawFramebufferModes {
+    pub base: RawFramebuffer,
+    pub mode_count: u64,
+    pub modes: *const *const RawVideoMode,
+}
+
+/// `struct limine_video_mode`.
+#[repr(C)]
+pub struct RawVideoMode {
+    pub pitch: u64,
+    pub width: u64,
+    pub height: u64,
+    pub bpp: u16,
+    pub memory_model: u8,
+    pub red_mask_size: u8,
+    pub red_mask_shift: u8,
+    pub green_mask_size: u8,
+    pub green_mask_shift: u8,
+    pub blue_mask_size: u8,
+    pub blue_mask_shift: u8,
 }
 
 #[repr(C)]

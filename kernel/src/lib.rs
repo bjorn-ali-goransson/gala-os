@@ -181,11 +181,8 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
     // A framebuffer the bootloader gave and `noscreen` leaves unused is
     // said as such: by BIOS (Limine's VBE mode) as by UEFI (GOP).
     let framebuffer = info.framebuffer.take();
-    if let (Some(fb), true) = (&framebuffer, cmdline.flag("noscreen")) {
-        info!("framebuffer: {}x{} given, unused (noscreen)", fb.width(), fb.height());
-    }
+    log_screen(crate::display::BOOT_SCREEN.lock().as_ref(), cmdline.flag("noscreen"));
     if let Some(fb) = framebuffer.filter(|_| !cmdline.flag("noscreen")) {
-        info!("framebuffer: {}x{} pitch={} bpp={}", fb.width(), fb.height(), fb.pitch(), fb.bpp());
         console::attach_framebuffer(
             fb,
             concat!("gala-os ", env!("CARGO_PKG_VERSION"), "  |  qal'a  |  Built in Saudi"),
@@ -193,8 +190,6 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
             cmdline.flag("bootlog"),
         );
         kprintln!("gala-os kernel {} (screen console)", env!("CARGO_PKG_VERSION"));
-    } else if !cmdline.flag("noscreen") {
-        warn!("framebuffer: none provided");
     }
 
     if summary.usable_bytes == 0 {
@@ -1410,6 +1405,56 @@ fn log_boot_info(info: &BootInfo) {
     if let Some(addr) = info.kernel_address {
         info!("kernel image: phys {:#x} -> virt {:#x}", addr.physical_base, addr.virtual_base);
     }
+}
+
+/// The `framebuffer:` lines: the mode in use and its format (or why gala
+/// cannot draw it, the console then staying on the serial port), the
+/// modes the firmware offered, the screen's EDID, and how the mode in use
+/// compares with the screen's preferred one.
+fn log_screen(screen: Option<&display::pixel::Screen>, noscreen: bool) {
+    let Some(s) = screen else {
+        if !noscreen {
+            warn!("framebuffer: none provided (the console stays on the serial port)");
+        }
+        return;
+    };
+    let m = s.current;
+    match (s.verdict, noscreen) {
+        (Ok(p), true) => info!(
+            "framebuffer: {}x{} {p}, pitch {}, given, unused (noscreen)",
+            m.width, m.height, m.pitch
+        ),
+        (Ok(p), false) => info!(
+            "framebuffer: {}x{} {p}, pitch {} ({} for the pixels)",
+            m.width,
+            m.height,
+            m.pitch,
+            m.width * p.bytes() as u64
+        ),
+        (Err(why), _) => warn!(
+            "framebuffer: {}x{} {} bpp, masks {:?}, model {}, pitch {}: not drawn: {why}; the console stays on the serial port",
+            m.width, m.height, m.bpp, m.masks, m.memory_model, m.pitch
+        ),
+    }
+    match s.mode_count {
+        Some(n) if n as usize > s.modes().len() => info!(
+            "framebuffer: {n} modes offered (the first {}): {}",
+            s.modes().len(),
+            display::pixel::ModeList(s.modes())
+        ),
+        Some(n) => info!("framebuffer: {n} modes offered: {}", display::pixel::ModeList(s.modes())),
+        None if s.handed_over => {
+            info!("framebuffer: modes and EDID {}", display::pixel::HANDED_OVER)
+        }
+        None => info!("framebuffer: the bootloader lists no modes"),
+    }
+    match (s.edid, s.edid_size) {
+        _ if s.handed_over => {}
+        (Some(e), _) => info!("framebuffer: EDID {e}"),
+        (None, 0) => info!("framebuffer: no EDID from the firmware"),
+        (None, n) => warn!("framebuffer: an EDID of {n} bytes that is not one (no header)"),
+    }
+    info!("framebuffer: {}x{} in use: {}", m.width, m.height, s.choice());
 }
 
 fn log_memory_map(info: &BootInfo) -> MemorySummary {
