@@ -1,9 +1,8 @@
 //! Fallible allocation (kernel/clippy.toml bans the infallible kind): a
-//! push after its room is reserved, a box made from a one-element vector,
+//! push after its room is reserved, a value alone in a vector of its own,
 //! a copy of a slice. Each failure is `Error::OutOfMemory`.
 
 use crate::error::ErrorKind;
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 pub type MemResult<T> = Result<T, ErrorKind>;
@@ -38,12 +37,13 @@ pub fn zeroes(len: usize) -> MemResult<Vec<u8>> {
     Ok(v)
 }
 
-/// `value` in a box of its own: a vector with room for exactly one
-/// element (so turning it into a boxed slice moves nothing), then the
-/// slice as an array of one.
-pub fn try_box<T>(value: T) -> MemResult<Box<[T; 1]>> {
+/// `value` on the heap: a vector holding it alone. Not a `Box`: turning a
+/// vector into one (`into_boxed_slice`) may reallocate and abort, and a
+/// fallible `Box::new` needs `unsafe` or an unstable API (`cargo xtask
+/// alloc-audit` follows this crate's calls).
+pub fn try_box<T>(value: T) -> MemResult<Vec<T>> {
     let mut v = Vec::new();
     v.try_reserve_exact(1).map_err(|_| ErrorKind::OutOfMemory)?;
     v.try_push(value)?;
-    v.into_boxed_slice().try_into().map_err(|_| ErrorKind::OutOfMemory)
+    Ok(v)
 }

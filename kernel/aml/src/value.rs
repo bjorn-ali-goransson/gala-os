@@ -7,7 +7,6 @@
 use crate::NodeId;
 use crate::error::ErrorKind;
 use crate::mem::{MemResult, TryPush, copy_bytes, try_box};
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 /// The largest buffer, string or package the interpreter makes (a table
@@ -43,8 +42,8 @@ pub enum Base {
         frame: u32,
         index: u8,
     },
-    /// A value no name holds (Index of a temporary).
-    Temp(Box<[Value; 1]>),
+    /// A value no name holds (Index of a temporary), alone in its vector.
+    Temp(Vec<Value>),
 }
 
 /// The deepest chain of Index a reference keeps.

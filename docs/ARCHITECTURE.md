@@ -3980,7 +3980,12 @@ machine code: `cargo xtask alloc-audit` (xtask `alloc_audit.rs`, run by
 `cargo xtask test`) builds the debug kernel's call graph from `objdump -d`
 and fails on every kernel function that calls library code from which
 alloc's out-of-memory abort is reachable, except growth that follows
-`try_reserve` and the pairs it allows with a reason.
+`try_reserve` and the pairs it allows with a reason. gala's own crates
+linked into the kernel (`aml`) count as kernel code: a call into one is
+followed to that crate's own calls. A debug build shares one copy of a
+generic between those crates, so a growth after `try_reserve` may reach
+the outlined `extend_from_slice`, `reserve` or `Extend::extend`; those
+count as reserved growth, as clippy bans calling the first two directly.
 
 ## Interrupts and time
 
