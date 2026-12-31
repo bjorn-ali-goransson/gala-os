@@ -33,8 +33,9 @@
 //! more, up to there (`Until`): the same instructions make the same code.
 
 use crate::context::{
-    AT_A, AT_B, AT_M, AT_OP, Access, COUNT, CPU, CTX, Context, FAR, FLAGS, Form, JUMP, LEFT, LINK,
-    LOST, POP, PUSH, PUSH_NEXT, PUSH_PAIR, RET, STEP, Thunk, access, lazy, saved,
+    AT_A, AT_B, AT_M, AT_OP, Access, COUNT, CPU, CTX, Context, FAR, FLAGS, FROM_INT, Form, JUMP,
+    LEFT, LINK, LOST, POP, PUSH, PUSH_NEXT, PUSH_PAIR, RET, SINGLE, SINGLE_M, STEP, TO_INT, Thunk,
+    access, lazy, saved,
 };
 use crate::t32::{Alu, Asm, Cond, LR, Mem, Op2, Reg, Shift, modified};
 use core::mem::offset_of;
@@ -43,6 +44,7 @@ use x64emu::cpu::{RAX, RBP, RCX, RDX, RSP};
 use x64emu::fast::{
     BASE_GS, BASE_RIP, Decoded, Fields, INDEX_NONE, Kind, SX1, SX4, TO8, WIDE, ZX1, ZX2,
 };
+use x64emu::single;
 
 pub const HEADER: usize = 16;
 /// Instructions in a block at most (a point has 6 bits for them).
@@ -146,11 +148,24 @@ pub const NOP: [u16; 2] = [0xf3af, 0x8000];
 pub struct Scratch {
     pub code: [Decoded; LONGEST],
     pub sites: [Site; SITES],
+    /// The last 4 bytes of the instructions whose immediate is not in
+    /// `code` (`is_wide`), one after the other.
+    pub wide: [u32; WIDES],
+}
+
+/// Such instructions in a block at most.
+pub const WIDES: usize = 8;
+
+/// The immediate, or its upper half, is the instruction's last 4 bytes.
+pub fn is_wide(d: &Fields) -> bool {
+    use Kind::*;
+    d.kind == MovRI64
+        || matches!(d.kind, AluMI4 | AluMI8 | MovMI4 | MovMI8 | TestMI4) && d.small() == WIDE
 }
 
 impl Scratch {
     pub const NEW: Scratch =
-        Scratch { code: [Decoded::EMPTY; LONGEST], sites: [Site::EMPTY; SITES] };
+        Scratch { code: [Decoded::EMPTY; LONGEST], sites: [Site::EMPTY; SITES], wide: [0; WIDES] };
 }
 
 /// An operand that may be a constant.
@@ -189,8 +204,7 @@ fn needs(code: &[Decoded]) -> (u64, u64) {
             continue;
         }
         need = match effect(&d) {
-            // An access may leave the block before the instruction.
-            _ if memory(&d) => true,
+            _ if leaves(&d) => true,
             Effect::None => need,
             Effect::Sets => false,
             // INC keeps CF, which is a look only if anybody looks later.
@@ -245,11 +259,13 @@ fn effect(d: &Fields) -> Effect {
         Jcc | SetR | SetM | CmovR4 | CmovR8 | CmovM4 | CmovM8 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => {
             Effect::Reads
         }
+        SingleXX | SingleXM if d.op() == single::COMPARE => Effect::Sets,
         _ => Effect::None,
     }
 }
 
-fn memory(d: &Fields) -> bool {
+/// The instruction may leave the block before anything is done.
+fn leaves(d: &Fields) -> bool {
     use Kind::*;
     matches!(
         d.kind,
@@ -305,6 +321,10 @@ fn memory(d: &Fields) -> bool {
             | MovXM8
             | MovMX4
             | MovMX8
+            | SingleXX
+            | SingleXM
+            | SingleXR
+            | SingleRX
     )
 }
 
@@ -313,7 +333,7 @@ fn memory(d: &Fields) -> bool {
 fn native(d: &Fields, need: bool) -> bool {
     use Kind::*;
     match d.kind {
-        Slow | Cmpxchg16 | MovRI64 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => false,
+        Slow | Cmpxchg16 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => false,
         AluRR4 | AluRR8 | AluRI4 | AluRI8 | AluRM4 | AluRM8 => !need || !matches!(d.op(), 2 | 3),
         AluMR4 | AluMR8 | AluMI4 | AluMI8 | AluRRN | AluRIN | AluRMN | AluMRN | AluMIN => {
             !matches!(d.op() & 7, 2 | 3)
@@ -342,6 +362,7 @@ pub struct T<'a> {
     thunks: Thunks<'a>,
     until: Option<&'a mut Until>,
     sites: &'a mut [Site; SITES],
+    wide: core::slice::Iter<'a, u32>,
     count: usize,
     /// The register with a half of a guest register (`half`).
     at: [Reg; 32],
@@ -378,6 +399,7 @@ pub fn translate(
     buf: &mut [u8],
     rip: u64,
     code: &[Decoded],
+    wide: &[u32; WIDES],
     sites: &mut [Site; SITES],
     thunks: Thunks<'_>,
     until: Option<&mut Until>,
@@ -391,6 +413,7 @@ pub fn translate(
         thunks,
         until,
         sites,
+        wide: wide.iter(),
         count: 0,
         at: [NONE; 32],
         held: [0; 13],
@@ -413,6 +436,9 @@ pub fn translate(
         t.lock = 0;
         t.a.keep = false;
         if steps >> i & 1 != 0 {
+            if is_wide(&d) {
+                t.wide.next();
+            }
             t.step(&d);
         } else {
             on = t.one(&d, seen >> i & 1 != 0);
@@ -1270,10 +1296,9 @@ impl<'a> T<'a> {
         self.moved(half(g, 1), high.then_some(1));
     }
 
-    /// The immediate beside a memory operand. None: it does not fit in
-    /// what was decoded.
-    fn beside(d: &Fields) -> Option<i32> {
-        (d.small() != WIDE).then(|| d.small())
+    /// The immediate beside a memory operand.
+    fn beside(&mut self, d: &Fields) -> i32 {
+        if is_wide(d) { self.wide.next().map_or(0, |v| *v as i32) } else { d.small() }
     }
 
     // --- Leaving the block --------------------------------------------------------------
@@ -1440,9 +1465,6 @@ impl<'a> T<'a> {
                     AluMR4 | AluMI4 => 2,
                     _ => 3,
                 };
-                if matches!(d.kind, AluMI4 | AluMI8) && Self::beside(d).is_none() {
-                    return self.odd(d);
-                }
                 let cmp = op & 7 == 7;
                 let a = self.load(d, size, !cmp);
                 let b = match d.kind {
@@ -1450,7 +1472,7 @@ impl<'a> T<'a> {
                     AluMR4 => [self.val(half(reg, 0)), Val::I(0)],
                     AluMRN => [Val::R(self.get_n(reg, d.wide())), Val::I(0)],
                     AluMIN => mask_n(d.small()),
-                    _ => sext(d.small()),
+                    _ => sext(self.beside(d)),
                 };
                 if let Some(r) = self.arith(op & 7, size, a, b, need, None) {
                     self.store(size, r.map(|r| r.map_or(Val::I(0), Val::R)));
@@ -1483,6 +1505,10 @@ impl<'a> T<'a> {
                 let high = if d.kind == MovRI8 { (d.value >> 31) as u32 } else { 0 };
                 self.set_const(rm, [d.value as u32, high]);
             }
+            MovRI64 => {
+                let high = self.wide.next().copied().unwrap_or_default();
+                self.set_const(rm, [d.value as u32, high]);
+            }
             MovRM4 => {
                 self.access(d, Access::Load4, reg);
                 self.loaded(reg, false);
@@ -1497,9 +1523,8 @@ impl<'a> T<'a> {
             MovMI4 | MovMI8 | MovMIN => {
                 let (size, v) = match d.kind {
                     MovMIN => (n, d.small() as u32 & d.mask_n()),
-                    _ if Self::beside(d).is_none() => return self.odd(d),
-                    MovMI4 => (2, d.small() as u32),
-                    _ => (3, d.small() as u32),
+                    MovMI4 => (2, self.beside(d) as u32),
+                    _ => (3, self.beside(d) as u32),
                 };
                 let l = self.fix(2);
                 self.a.imm(l, v);
@@ -1664,7 +1689,7 @@ impl<'a> T<'a> {
                 self.test(3, a, b, same, need);
             }
             TestMI4 => {
-                let Some(i) = Self::beside(d) else { return self.odd(d) };
+                let i = self.beside(d);
                 let a = self.load(d, 2, false);
                 self.test(2, a, [Val::I(i as u32), Val::I(0)], false, need);
             }
@@ -1897,8 +1922,25 @@ impl<'a> T<'a> {
                     self.put(d, if long { 3 } else { 2 });
                 }
             }
+            SingleXX | SingleXM => {
+                let thunk = if d.kind == SingleXM {
+                    self.load(d, 2, false);
+                    SINGLE_M
+                } else {
+                    SINGLE
+                };
+                self.call(thunk + op as Thunk, &[(reg | rm << 4) as u16]);
+                if op == single::COMPARE {
+                    self.pend(Pend::state(WRITTEN));
+                }
+            }
+            SingleXR => self.call(FROM_INT + op as Thunk, &[(reg | rm << 4) as u16]),
+            SingleRX => {
+                self.call(TO_INT + op as Thunk, &[(reg | rm << 4) as u16]);
+                self.elsewhere(reg);
+            }
             // `native` says no.
-            Slow | Cmpxchg16 | MovRI64 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => return self.odd(d),
+            Slow | Cmpxchg16 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => return self.odd(d),
         }
         self.done += 1;
         true

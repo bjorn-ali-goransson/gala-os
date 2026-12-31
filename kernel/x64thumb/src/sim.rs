@@ -19,6 +19,8 @@ pub trait Memory {
 
 /// Where a run ends: the address in LR it starts with.
 pub const RETURN: u32 = 0xffff_fff0;
+/// Where `Context::helpers` are, 4 bytes each.
+pub const FUNCTIONS: u32 = 0x1f00_0000;
 
 pub struct Sim<'a, M> {
     pub r: [u32; 16],
@@ -183,6 +185,16 @@ impl<'a, M: Memory> Sim<'a, M> {
     }
 
     pub fn step(&mut self) {
+        if let Some(f) = crate::HELPER.get(self.r[15].wrapping_sub(FUNCTIONS) as usize / 4) {
+            // As a function may.
+            assert_eq!(self.r[13] % 8, 0);
+            let r = f(self.r[0], self.r[1], self.r[2]);
+            (self.r[0], self.r[1]) = (r as u32, (r >> 32) as u32);
+            (self.r[2], self.r[3], self.r[12]) = (0xdead_0002, 0xdead_0003, 0xdead_000c);
+            self.cycles += 80; // about
+            let back = self.r[14];
+            return self.jump(back);
+        }
         self.cycles += 1;
         let at = self.r[15];
         let h = u32::from(self.mem.fetch(at));
@@ -625,7 +637,10 @@ impl<G: Memory> Whole<'_, G> {
             _ if addr.wrapping_sub(CPU_AT) < size_of::<Cpu>() as u32 => {
                 let at = (addr - CPU_AT) as usize;
                 let gs = offset_of!(Cpu, gs_base);
-                let known = at < GPRS || at >= offset_of!(Cpu, xmm) || (gs..gs + 8).contains(&at);
+                let known = at < GPRS
+                    || at >= offset_of!(Cpu, xmm)
+                    || (gs..gs + 8).contains(&at)
+                    || at == offset_of!(Cpu, mxcsr);
                 assert!(known, "generated code reaches into the Cpu at {at}");
                 (&mut self.cpu, at as u32)
             }
@@ -706,6 +721,8 @@ pub fn enter(
         words[xmm + 4 * i..xmm + 4 * i + 2].copy_from_slice(&split(*x as u64));
         words[xmm + 4 * i + 2..xmm + 4 * i + 4].copy_from_slice(&split((x >> 64) as u64));
     }
+    let mxcsr = offset_of!(Cpu, mxcsr) / 4;
+    words[mxcsr] = cpu.mxcsr;
     let mut whole = Whole {
         pool,
         code,
@@ -725,6 +742,7 @@ pub fn enter(
     sim.call(entry, ctx, 10_000_000);
     let cycles = sim.cycles;
     jit.ctx.set_words(&whole.ctx);
+    cpu.mxcsr = whole.cpu[mxcsr];
     for (i, g) in cpu.gpr.iter_mut().enumerate() {
         *g = join(&whole.cpu[2 * i..]);
     }
@@ -757,7 +775,7 @@ impl crate::Context {
                 }
             )*};
         }
-        all!(regs a b m scratch);
+        all!(regs a b m scratch helpers);
         f(offset_of!(crate::Context, high), &mut self.high);
         let mut near = |at: usize, n: &mut crate::Near| {
             f(at, &mut n.low);

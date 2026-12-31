@@ -19,6 +19,7 @@ use crate::cpu::{Bus, CS64, Cpu, Exit, RAX, RBP, RCX, RDX, RSP};
 use crate::decode::{ADDRSIZE, Insn, LOCK, MAX_LEN, Map, NONE, OPSIZE, RIP, Seg, decode_in};
 use crate::exec::{Linear, run, step_counted};
 use crate::flags::{CF, Flags, OF, Op, STATUS, TF, parity};
+use crate::single;
 
 /// Memory nothing else changes while the interpreter runs: one processor
 /// runs programs, and whatever else writes their memory does so between
@@ -189,6 +190,12 @@ pub enum Kind {
     MovXR8,
     MovRX4,
     MovRX8,
+    /// Scalar single precision (`single`): `op` is its.
+    SingleXX,
+    SingleXM,
+    /// CVTSI2SS and CVTTSS2SI; `op`: 1 with 8 bytes of the register.
+    SingleXR,
+    SingleRX,
 }
 
 /// ExtendR's and ExtendM's `op`.
@@ -639,6 +646,20 @@ fn lower(i: &Insn, rip: u64) -> Option<Decoded> {
                 (0x54..=0x57, 0 | 0x66) if !mem => {
                     (kind, op) = (LogicXX, u32::from(i.op & 3));
                 }
+                (0x58 | 0x59 | 0x5c..=0x5f, 0xf3) | (0x2e | 0x2f, 0) => {
+                    kind = if mem { SingleXM } else { SingleXX };
+                    op = match i.op {
+                        0x58 => single::ADD,
+                        0x59 => single::MUL,
+                        0x5c => single::SUB,
+                        0x5d => single::MIN,
+                        0x5e => single::DIV,
+                        0x5f => single::MAX,
+                        _ => single::COMPARE,
+                    };
+                }
+                (0x2a, 0xf3) if !mem => (kind, op) = (SingleXR, i.rex_w().into()),
+                (0x2c, 0xf3) if !mem => (kind, op) = (SingleRX, i.rex_w().into()),
                 (0xdb, 0x66) if !mem => (kind, op) = (LogicXX, 0),
                 (0xdf, 0x66) if !mem => (kind, op) = (LogicXX, 1),
                 (0xeb, 0x66) if !mem => (kind, op) = (LogicXX, 2),
@@ -1663,6 +1684,31 @@ fn rare<B: Local>(c: &mut Cpu, bus: &mut B, d: Fields, high: u32) -> Option<()> 
         }
         MovRX8 => {
             gpr!(d.rm()) = c.xmm[d.reg()] as u64;
+        }
+        SingleXX | SingleXM => {
+            let b = if d.kind == SingleXX { c.xmm[d.rm()] as u32 } else { load!(u32) };
+            let a = c.xmm[d.reg()];
+            let (r, mxcsr) = single::run(d.op(), a as u32, b, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            if d.op() == single::COMPARE {
+                c.flags.put_status(STATUS, r.into());
+            } else {
+                c.xmm[d.reg()] = a & !u128::from(u32::MAX) | u128::from(r);
+            }
+        }
+        SingleXR => {
+            let v = gpr!(d.rm());
+            let v = if d.op() != 0 { v } else { i64::from(v as u32 as i32) as u64 };
+            let (low, high) = (v as u32, (v >> 32) as u32);
+            let (r, mxcsr) = single::run(single::FROM_INT, low, high, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            c.xmm[d.reg()] = c.xmm[d.reg()] & !u128::from(u32::MAX) | u128::from(r);
+        }
+        SingleRX => {
+            let a = c.xmm[d.rm()] as u32;
+            let (r, mxcsr) = single::run(single::TO_INT, a, 0, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            gpr!(d.reg()) = if d.op() != 0 { r as i32 as u64 } else { r.into() };
         }
         MulDivR4 | MulDivR8 => {
             if !mul_div(c, d.op(), d.kind == MulDivR8, gpr!(d.rm())) {

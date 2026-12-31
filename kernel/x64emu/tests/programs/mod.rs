@@ -273,7 +273,8 @@ pub fn instruction(rng: &mut Rng, out: &mut Vec<u8>) {
         out.push(0x0f);
         out.push(rng.pick(&[
             0x10, 0x11, 0x28, 0x29, 0x6e, 0x6f, 0x7e, 0x7f, 0x54, 0x55, 0x56, 0x57, 0xef, 0xeb,
-            0xdb, 0xdf, 0xd6, 0x70, 0x58, 0x2a, 0x2e,
+            0xdb, 0xdf, 0xd6, 0x70, 0x58, 0x2a, 0x2e, 0x58, 0x59, 0x5c, 0x5d, 0x5e, 0x5f, 0x2c,
+            0x2f,
         ]));
     } else if rng.below(4) == 0 {
         out.push(0x0f);
@@ -466,5 +467,10 @@ pub fn start(rng: &mut Rng, cpu: &mut Cpu, all: bool) {
     cpu.set_rflags(rng.next() & writable | if rng.below(50) == 0 { 0x100 } else { 0 });
     for x in &mut cpu.xmm {
         *x = u128::from(rng.next()) << 64 | u128::from(rng.next());
+        if rng.below(2) == 0 {
+            // A number near others.
+            let small = (rng.below(2001) as f32 - 1000.0) / 8.0;
+            *x = *x & !u128::from(u32::MAX) | u128::from(small.to_bits());
+        }
     }
 }

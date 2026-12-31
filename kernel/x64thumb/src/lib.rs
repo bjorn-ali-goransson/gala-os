@@ -44,11 +44,13 @@ pub mod sim;
 pub mod t32;
 pub mod translate;
 
-use context::{CPU, ENTER, FAR, FLAGS, JUMP, LEFT, LINK, MISS_WRITE, SLOTS, STEP, Thunk, saved};
+use context::{
+    CPU, ENTER, FAR, FLAGS, HELPERS, JUMP, LEFT, LINK, MISS_WRITE, ODD, SLOTS, STEP, Thunk, saved,
+};
 pub use context::{Context, Near};
 use core::mem::offset_of;
 use t32::{Asm, branch};
-use translate::{HEADER, LONGEST, NOP, Pend, Scratch, Thunks, Until, translate};
+use translate::{HEADER, LONGEST, NOP, Pend, Scratch, Thunks, Until, WIDES, is_wide, translate};
 use x64emu::cpu::CS64;
 use x64emu::fast::{Kind, decode_at};
 use x64emu::flags::TF;
@@ -59,7 +61,7 @@ pub type Page = [u8; PAGE];
 /// Frames there may be.
 pub const FRAMES: usize = 128;
 /// The thunks that leave generated code.
-pub const WHYS: usize = context::MISS_WRITE as usize + 1;
+pub const WHYS: usize = context::ODD as usize + 1;
 const HEADS: usize = 256;
 const SEEN: usize = 256;
 /// Code is translated when it is come to for the time after this many.
@@ -129,6 +131,37 @@ impl Default for Jit {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// `x64emu::single` for generated code: the result in r0, MXCSR in r1 (all
+/// ones: it does not know).
+extern "C" fn helper<const OP: u32>(a: u32, b: u32, mxcsr: u32) -> u64 {
+    let (r, mxcsr) = x64emu::single::run(OP, a, b, mxcsr).unwrap_or((0, u32::MAX));
+    u64::from(mxcsr) << 32 | u64::from(r)
+}
+
+type Helper = extern "C" fn(u32, u32, u32) -> u64;
+const HELPER: [Helper; HELPERS] = [
+    helper::<0>,
+    helper::<1>,
+    helper::<2>,
+    helper::<3>,
+    helper::<4>,
+    helper::<5>,
+    helper::<6>,
+    helper::<7>,
+    helper::<8>,
+];
+
+/// Where the processor finds them.
+#[cfg(not(feature = "sim"))]
+fn helpers() -> [u32; HELPERS] {
+    HELPER.map(|f| f as usize as u32)
+}
+
+#[cfg(feature = "sim")]
+fn helpers() -> [u32; HELPERS] {
+    core::array::from_fn(|i| sim::FUNCTIONS + 4 * i as u32 + 1)
 }
 
 /// A block: its place in the pool, in units of 8 bytes; 0 is none (a frame
@@ -217,6 +250,7 @@ impl Jit {
         let mut a = Asm::new(&mut self.code);
         self.at = context::thunks(&mut a);
         let fits = !a.bad;
+        self.ctx.helpers = helpers();
         (self.pool, self.base) = (pool, base);
         self.stats = Stats::default();
         self.count = 0;
@@ -453,9 +487,9 @@ impl Jit {
     ) -> Option<Block> {
         let thunks = Thunks { at: &self.at, from: self.thunks_from(frame, at) };
         let page = pool.get_mut(frame)?;
-        let Scratch { code, sites } = &mut self.scratch;
+        let Scratch { code, sites, wide } = &mut self.scratch;
         let code = &code[..n];
-        let made = translate(&mut page[at..], rip, code, sites, thunks, None)?;
+        let made = translate(&mut page[at..], rip, code, wide, sites, thunks, None)?;
         let span: usize = code.iter().map(|d| usize::from(d.fields().len)).sum();
         let h = head(rip);
         let header = [
@@ -495,7 +529,7 @@ impl Jit {
 /// Decodes a block to `Jit::scratch`: how many instructions. `most`: no
 /// more than these, and to where another block begins.
 fn decode<H: Host>(bus: &mut H, rip: u64, most: usize, whole: bool) -> Option<usize> {
-    let mut n = 0;
+    let (mut n, mut wides) = (0, 0);
     let mut at = rip;
     while n < most && at >> 32 == rip >> 32 && at >> 48 == 0 {
         let d = decode_at(bus, at);
@@ -506,11 +540,24 @@ fn decode<H: Host>(bus: &mut H, rip: u64, most: usize, whole: bool) -> Option<us
         // Nothing comes back from SYSCALL as if it were not there.
         let syscall = f.kind == Kind::Slow
             && bus.code(at).is_some_and(|code| code.starts_with(&[0x0f, 0x05]));
+        let mut last = None;
+        if is_wide(&f) {
+            if wides == WIDES {
+                break;
+            }
+            let mut b = [0; 4];
+            let _ = bus.fetch(at + u64::from(f.len) - 4, &mut b);
+            last = Some(u32::from_le_bytes(b));
+        }
         let (jit, pool) = bus.jit()?;
         if n != 0 && !whole && jit.find(pool, at).is_some() {
             break;
         }
         jit.scratch.code[n] = d;
+        if let Some(v) = last {
+            jit.scratch.wide[wides] = v;
+            wides += 1;
+        }
         n += 1;
         at += u64::from(f.len);
         if syscall || ends(f.kind) {
@@ -736,7 +783,8 @@ fn generated<H: Host>(cpu: &mut Cpu, bus: &mut H, left: &mut i32) -> Result<Afte
             let slots = if write { &jit.ctx.writes } else { &jit.ctx.reads };
             let old = slots[slot];
             let there = old.low == addr as u32 & !0xfff && old.high == (addr >> 32) as u32;
-            if !there
+            if why != ODD
+                && !there
                 && let Some(host) = bus.reach(addr, write)
                 && let Some((jit, _)) = bus.jit()
             {
@@ -801,8 +849,8 @@ fn until<H: Host>(
     let (jit, _) = bus.jit()?;
     let mut until = Until { at: at - start, found: None };
     let thunks = Thunks { at: &jit.at, from: jit.thunks_from(frame, start) };
-    let Scratch { code, sites } = &mut jit.scratch;
-    let _ = translate(&mut [], rip, &code[..n], sites, thunks, Some(&mut until));
+    let Scratch { code, sites, wide } = &mut jit.scratch;
+    let _ = translate(&mut [], rip, &code[..n], wide, sites, thunks, Some(&mut until));
     until.found
 }
 

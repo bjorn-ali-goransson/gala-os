@@ -35,6 +35,8 @@ impl Near {
 
 /// Slots for reads, and for writes, by the low bits of the page's number.
 pub const SLOTS: usize = 32;
+/// Operations that are Rust's (`x64emu::single`).
+pub const HELPERS: usize = 9;
 /// Entries for indirect jumps.
 pub const JUMPS: usize = 64;
 
@@ -55,7 +57,8 @@ pub struct Context {
     pub(crate) scratch: [u32; 2],
     /// Bits 32-63 of the running block's address.
     pub high: u32,
-    pub(crate) spare: u32,
+    /// The functions of `single`'s operations.
+    pub helpers: [u32; HELPERS],
     pub reads: [Near; SLOTS],
     /// Pages of the program's own that hold no code.
     pub writes: [Near; SLOTS],
@@ -150,18 +153,29 @@ pub const FLAGS: Thunk = 6;
 pub const MISS: Thunk = 7;
 /// The same, to a page that must be there to write.
 pub const MISS_WRITE: Thunk = 8;
+/// `Context::why` alone: an operation `single` does not know the result of.
+pub const ODD: Thunk = 9;
 /// CALL's PUSH: the word is bits 0-31, the block's upper half the rest.
-pub const PUSH_NEXT: Thunk = 9;
+pub const PUSH_NEXT: Thunk = 10;
 /// PUSH of r2 and r3.
-pub const PUSH_PAIR: Thunk = 10;
+pub const PUSH_PAIR: Thunk = 11;
 /// PUSH and POP of each register; POP leaves the value in r0 and r1.
-pub const PUSH: Thunk = 11;
-pub const POP: Thunk = 27;
+pub const PUSH: Thunk = 12;
+pub const POP: Thunk = 28;
+/// Scalar single precision (`x64emu::single`): XMM registers, the first in
+/// bits 0-3 of the halfword, the second in bits 4-7; or in r0, for
+/// `SINGLE_M`. The operations by number.
+pub const SINGLE: Thunk = 44;
+pub const SINGLE_M: Thunk = 51;
+/// CVTSI2SS of 4 and 8 bytes, and CVTTSS2SI to them: the first operand is
+/// in bits 0-3.
+pub const FROM_INT: Thunk = 58;
+pub const TO_INT: Thunk = 60;
 /// Memory accesses: `access`.
-pub const ACCESS: Thunk = 43;
+pub const ACCESS: Thunk = 62;
 pub const COUNT: usize = ACCESS as usize + FORMS * OPS;
 /// Room for the thunks, in bytes.
-pub const ROOM: usize = 4096;
+pub const ROOM: usize = 4608;
 
 /// How a memory access tells its address: a halfword behind the BL, with
 /// the register of the value in bits 0-3, and maybe more.
@@ -391,6 +405,8 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
         }
     }
 
+    singles(a, &mut at, back);
+
     // Memory accesses: the common ones in one piece.
     for (form, ops) in HOT {
         for &op in ops {
@@ -453,6 +469,101 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
         }
     }
     at
+}
+
+/// Calls Rust with r0, r1 and MXCSR; r3 is where the function's address is
+/// in `Context::helpers`. To `odd` if it does not know.
+fn helper(a: &mut Asm<'_>, odd: usize) {
+    // (With LR there SP is a multiple of 8, as a function wants it.)
+    a.push(1 << LR);
+    a.mem(Mem::Ldr, 2, CPU, offset_of!(Cpu, mxcsr) as u32);
+    a.alu(Alu::Add, false, 3, 3, Op2::R(CTX));
+    a.mem(Mem::Ldr, 3, 3, at!(helpers));
+    a.blx(3);
+    a.pop(1 << 3);
+    a.mov(LR, 3);
+    a.cmn(1, Op2::I(1));
+    a.b_if_back(Cond::Eq, odd);
+    a.mem(Mem::Str, 1, CPU, offset_of!(Cpu, mxcsr) as u32);
+}
+
+/// To `to` the place of the register in bits `lsb` to `lsb` + 3 behind the
+/// BL: 1 << `log` bytes each.
+fn register(a: &mut Asm<'_>, to: Reg, lsb: u8, log: u8) {
+    a.mem_at_lr(Mem::Ldrh, to, 0);
+    a.field(false, to, to, lsb, 4);
+    a.alu(Alu::Add, false, to, CPU, Op2::S(to, Shift::Lsl, log));
+}
+
+fn singles(a: &mut Asm<'_>, at: &mut [u16; COUNT], back: usize) {
+    use x64emu::single;
+    const XMM: u32 = offset_of!(Cpu, xmm) as u32;
+    let odd = a.at;
+    a.many(false, CTX, SAVED);
+    a.imm(0, ODD.into());
+    a.b(back as i32);
+    let end = |a: &mut Asm<'_>| {
+        a.addw(LR, LR, 2);
+        a.bx(LR);
+    };
+    let result = |a: &mut Asm<'_>| {
+        register(a, 2, 0, 4);
+        a.mem(Mem::Str, 0, 2, XMM);
+        end(a);
+    };
+
+    // r3: the operation, r1: the second operand.
+    let mut first = [0; 2];
+    for (compare, first) in first.iter_mut().enumerate() {
+        *first = a.at;
+        register(a, 2, 0, 4);
+        a.mem(Mem::Ldr, 0, 2, XMM);
+        helper(a, odd);
+        if compare != 0 {
+            a.mem(Mem::Str, 0, CTX, AT_A);
+            a.imm(1, lazy::BITS.into());
+            a.mem(Mem::Str, 1, CTX, AT_OP);
+            end(a);
+        } else {
+            result(a);
+        }
+    }
+    for op in 0..=single::COMPARE {
+        let to = first[usize::from(op == single::COMPARE)];
+        at[usize::from(SINGLE) + op as usize] = a.at as u16;
+        a.imm(3, op * 4);
+        register(a, 2, 4, 4);
+        a.mem(Mem::Ldr, 1, 2, XMM);
+        a.b(to as i32);
+        at[usize::from(SINGLE_M) + op as usize] = a.at as u16;
+        a.imm(3, op * 4);
+        a.mov(1, 0);
+        a.b(to as i32);
+    }
+    for long in [false, true] {
+        at[usize::from(FROM_INT) + usize::from(long)] = a.at as u16;
+        register(a, 2, 4, 3);
+        a.pair(true, 0, 1, 2, 0);
+        if !long {
+            a.shift(Shift::Asr, false, 1, 0, 31);
+        }
+        a.imm(3, single::FROM_INT * 4);
+        helper(a, odd);
+        result(a);
+        at[usize::from(TO_INT) + usize::from(long)] = a.at as u16;
+        register(a, 2, 4, 4);
+        a.mem(Mem::Ldr, 0, 2, XMM);
+        a.imm(3, single::TO_INT * 4);
+        helper(a, odd);
+        if long {
+            a.shift(Shift::Asr, false, 1, 0, 31);
+        } else {
+            a.imm(1, 0);
+        }
+        register(a, 2, 0, 3);
+        a.pair(false, 0, 1, 2, 0);
+        end(a);
+    }
 }
 
 /// The accesses in one piece: most of what programs do.
@@ -760,7 +871,7 @@ impl Context {
             m: [0; 2],
             scratch: [0; 2],
             high: 0,
-            spare: 0,
+            helpers: [0; HELPERS],
             reads: [NONE; SLOTS],
             writes: [NONE; SLOTS],
             jumps: [NONE; JUMPS],
