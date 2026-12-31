@@ -918,6 +918,8 @@ export const ar: Record<string, string> = {
     "معايرة الساعة تحت حمل المضيف",
   "SMP, the rest":
     "SMP، البقية",
+  "What gala micro teaches the PC kernel":
+    "ما يعلّمه gala micro لنواة الحاسوب الشخصي",
   "Test speed":
     "سرعة الاختبارات",
   "Boot-test limits on the VM's run time":
