@@ -4958,9 +4958,9 @@ commands:
                Raspberry Pi Pico 2 W: micro-test --rp2350 [program...] [--no-run]
                writes its UF2 file (target/micro) and runs it in an emulator of
                the chip (all the programs take it a quarter of an hour)
-  micro-demo   write target/micro/gala-micro-demo.uf2, on which Edit and vi run by
-               themselves for ever, and run a round of it in the emulator:
-               micro-demo [--no-screen] [--no-run]
+  micro-demo   write target/micro/gala-micro-demo.uf2, on which Edit, vi and
+               Mines run by themselves for ever, and run a round of it in the emulator:
+               micro-demo [--only=text|mines] [--no-screen] [--no-run]
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):

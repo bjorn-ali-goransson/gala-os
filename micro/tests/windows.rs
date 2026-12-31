@@ -254,6 +254,16 @@ fn mines_is_played_and_closed() {
     }
 }
 
+/// The demonstration's game: a square opened, a flag, another one, the X.
+#[test]
+fn the_demonstrations_game() {
+    let keys = demo::MINES.keys.iter().map(|k| std::str::from_utf8(k.1).unwrap());
+    let (outcome, board) = mines(PAGES, &keys.collect::<Vec<_>>());
+    assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", board.log);
+    assert_eq!(board.shots.len(), demo::MINES.keys.len());
+    assert!(board.shots.windows(2).all(|w| w[0] != w[1]));
+}
+
 /// With less and less RAM it goes without parts of the picture or ends;
 /// both are said, and nothing else happens.
 #[test]

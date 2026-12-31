@@ -1,5 +1,6 @@
 //! What the board does when nobody is there to type: Microsoft Edit,
-//! BusyBox's programs and, with graphics, Mines one after another, and the keys that go into them.
+//! BusyBox's programs and, with graphics, Mines one after another, and the
+//! keys that go into them.
 //! Data only.
 //!
 //! `EDIT` and `LINUX` are the tests' runs; `SCENES` is the demonstration
@@ -140,7 +141,8 @@ pub const SCENES: &[Scene] = &[
 
 /// Always the same game. Opens a square in the middle; then the numbers
 /// say that a mine is on the right of the upper 2, which gets a flag, and
-/// none on the right of the 3, which is opened.
+/// none on the right of the 3, which is opened. A pointer closes it (what a
+/// terminal sends for one, in pixels: `user/micro_kernel32/src/input.rs`).
 #[cfg(feature = "graphics")]
 pub const MINES: Run = Run {
     args: &["9x9n10#gala"],
@@ -151,6 +153,9 @@ pub const MINES: Run = Run {
         (500, b" "),
         (1500, b"\x1b[B\x1b[B\x1b[B"),
         (500, b"\r"),
-        (4000, b"q"),
+        // The pointer comes, and presses the X.
+        (3000, b"\x1b[<35;400;200M"),
+        (500, b"\x1b[<35;630;12M"),
+        (1500, b"\x1b[<0;630;12M\x1b[<0;630;12m"),
     ],
 };

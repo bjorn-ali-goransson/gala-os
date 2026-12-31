@@ -1,8 +1,8 @@
 #!/bin/sh
 # Puts the demonstration's image (cargo xtask micro-demo) and what its
 # programs' licences ask for into target/micro/package, to be given to
-# others: the image has Microsoft Edit (MIT), BusyBox (GPL-2.0: its source
-# and how it was built), musl (MIT), the Spleen font (BSD-2-Clause) and the
+# others: the image has Microsoft Edit (MIT), Mines (MIT), BusyBox (GPL-2.0:
+# its source and how it was built), musl (MIT), the Spleen font (BSD-2-Clause) and the
 # radio's firmware (Infineon's Permissive Binary License 1.0).
 # Usage: micro/package.sh
 set -eu
@@ -14,6 +14,7 @@ mkdir -p "$out/licences" "$out/busybox-source"
 cp $from/gala-micro-demo.uf2 "$out/"
 cp LICENSE "$out/licences/gala.txt"
 cp micro/programs/edit/LICENSE "$out/licences/microsoft-edit.txt"
+cp micro/programs/mines/LICENSE "$out/licences/mines.txt"
 cp micro/font/LICENSE "$out/licences/spleen-font.txt"
 cp target/prebuilt/cyw43-licence/LICENSE-permissive-binary-license-1.0.txt \
 	"$out/licences/infineon-cyw43439-firmware.txt"
@@ -31,7 +32,8 @@ drive that appears. The demonstration shows on the board's USB serial port
 Bluetooth Low Energy keyboard: put it into pairing mode, and the last row
 says how it goes. It has to be paired again after the power was off.
 
-The image holds Microsoft Edit 2.1.0 (Microsoft's own file, MIT), BusyBox
+The image holds Microsoft Edit 2.1.0 (Microsoft's own file, MIT), Mines from
+Simon Tatham's Portable Puzzle Collection (MIT; unmodified), BusyBox
 1.36.1 (GPL-2.0; its source and the script that built it are in
 busybox-source), musl (MIT), the Spleen font (BSD-2-Clause) and the
 firmware of the board's radio, a CYW43439 (Infineon's files, unmodified,

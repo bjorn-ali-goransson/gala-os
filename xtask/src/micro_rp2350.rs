@@ -117,11 +117,12 @@ const ALL: Show =
 const TEXT: Show = Show { name: "text", programs: &["edit", "busybox"], graphics: false };
 const MINES: Show = Show { name: "mines", programs: &[micro::MINES], graphics: true };
 
-/// `cargo xtask micro-demo [--only=text|mines] [--no-run]`: the image that shows gala micro to
-/// people. Edit, vi and Mines, or with `--only` Edit and vi (an image without
-/// graphics) or Mines, run by themselves, round after round, on a monitor at
-/// GP12 to GP19 and on the terminal that has the board's USB port open; the
-/// kernel's own lines go to UART0. With --no-screen the monitor is left out.
+/// `cargo xtask micro-demo [--only=text|mines] [--no-run]`: the image that
+/// shows gala micro to people. Edit, vi and Mines, or with `--only` Edit and
+/// vi (an image without graphics) or Mines, run by themselves, round after
+/// round, on a monitor at GP12 to GP19 and on the terminal that has the
+/// board's USB port open; the kernel's own lines go to UART0. With
+/// --no-screen the monitor is left out.
 ///
 /// In the emulator it must get through a round: every program ended
 /// well, what it saved was on the next one's screen, and the USB port had
