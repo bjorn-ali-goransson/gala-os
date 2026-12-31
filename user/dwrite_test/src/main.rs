@@ -17,8 +17,11 @@
 //!    font proxy): the test's own collection loader enumerates one file,
 //!    a custom file reference (CreateCustomFontFileReference) over the
 //!    test's own file loader, whose stream serves step 5's file from
-//!    memory. CreateCustomFontCollection gives one family; its first
-//!    font's face has as many glyphs as the system's face of that file;
+//!    memory. CreateCustomFontCollection gives one family of one font
+//!    that is not simulated, the first, with that file's weight and
+//!    that family; its face has as many glyphs as the system's face of that file.
+//!    A file reference over the same font with four bytes more, which no
+//!    system font is, gives a face with as many glyphs too;
 //! 8. glyph run analysis (CreateGlyphRunAnalysis) of 'A' at 32 px: in
 //!    NATURAL rendering mode the ClearType 3x1 texture has bounds (the
 //!    aliased texture's are empty), at most 32 px tall, above the
@@ -245,6 +248,8 @@ type Iid = [u8; 16];
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn GetProcessHeap() -> *mut c_void;
+    fn HeapAlloc(heap: *mut c_void, flags: u32, size: usize) -> *mut u8;
     fn GetStdHandle(which: u32) -> *mut c_void;
     fn WriteFile(
         h: *mut c_void,
@@ -787,10 +792,14 @@ mod custom {
 
     pub static DATA: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
     pub static LEN: AtomicUsize = AtomicUsize::new(0);
+    /// The second file (key 2): the first one's bytes and four more.
+    pub static LONGER: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
     pub static FACTORY: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
     /// The enumerator's position: 0 before the file, 1 on it, 2 past it.
     static POSITION: AtomicU32 = AtomicU32::new(0);
-    static FILE_KEY: u32 = 1;
+    const FILE_KEY: u32 = 1;
+    pub const LONGER_KEY: u32 = 2;
+    static KEY: u32 = FILE_KEY;
 
     static FILE_LOADER_VTBL: VTable<4> = VTable([
         qi as *const (),
@@ -823,6 +832,7 @@ mod custom {
 
     static FILE_LOADER: Obj = Obj(FILE_LOADER_VTBL.0.as_ptr().cast());
     static STREAM: Obj = Obj(STREAM_VTBL.0.as_ptr().cast());
+    static LONGER_STREAM: Obj = Obj(STREAM_VTBL.0.as_ptr().cast());
     static COLLECTION_LOADER: Obj = Obj(COLLECTION_LOADER_VTBL.0.as_ptr().cast());
     static ENUMERATOR: Obj = Obj(ENUMERATOR_VTBL.0.as_ptr().cast());
 
@@ -845,7 +855,7 @@ mod custom {
     extern "system" fn qi(this: *mut c_void, iid: *const Iid, out: *mut *mut c_void) -> HResult {
         let own = if this == (&raw const FILE_LOADER).cast_mut().cast() {
             &IID_FILE_LOADER
-        } else if this == (&raw const STREAM).cast_mut().cast() {
+        } else if this == (&raw const STREAM).cast_mut().cast() || is_longer(this) {
             &IID_STREAM
         } else if this == (&raw const COLLECTION_LOADER).cast_mut().cast() {
             &IID_COLLECTION_LOADER
@@ -854,6 +864,18 @@ mod custom {
         };
         // SAFETY: QueryInterface's arguments.
         unsafe { super::query(this, own, iid, out) }
+    }
+    fn is_longer(this: *mut c_void) -> bool {
+        this == (&raw const LONGER_STREAM).cast_mut().cast()
+    }
+    /// What stream `this` serves.
+    fn served(this: *mut c_void) -> (*mut u8, usize) {
+        let n = LEN.load(Ordering::Relaxed);
+        if is_longer(this) {
+            (LONGER.load(Ordering::Relaxed), n + 4)
+        } else {
+            (DATA.load(Ordering::Relaxed), n)
+        }
     }
     extern "system" fn add_ref(_: *mut c_void) -> u32 {
         1
@@ -867,36 +889,38 @@ mod custom {
         size: u32,
         out: *mut *mut c_void,
     ) -> HResult {
-        // SAFETY: the reference key handed out below.
-        if size != 4 || unsafe { *key } != FILE_KEY {
-            return 0x8000_4005_u32 as i32; // E_FAIL
-        }
+        // SAFETY: a reference key handed out below, read if it is whole.
+        let stream = match (size == 4).then(|| unsafe { *key }) {
+            Some(FILE_KEY) => &raw const STREAM,
+            Some(LONGER_KEY) => &raw const LONGER_STREAM,
+            _ => return 0x8000_4005_u32 as i32, // E_FAIL
+        };
         // SAFETY: the caller's output.
-        unsafe { *out = (&raw const STREAM).cast_mut().cast() };
+        unsafe { *out = stream.cast_mut().cast() };
         0
     }
     extern "system" fn read_fragment(
-        _: *mut c_void,
+        this: *mut c_void,
         start: *mut *const u8,
         offset: u64,
         size: u64,
         context: *mut *mut c_void,
     ) -> HResult {
-        let len = LEN.load(Ordering::Relaxed) as u64;
-        if offset.checked_add(size).is_none_or(|end| end > len) {
+        let (bytes, len) = served(this);
+        if offset.checked_add(size).is_none_or(|end| end > len as u64) {
             return 0x8000_4005_u32 as i32;
         }
         // SAFETY: inside the file's bytes; the caller's outputs.
         unsafe {
-            *start = DATA.load(Ordering::Relaxed).add(offset as usize);
+            *start = bytes.add(offset as usize);
             *context = core::ptr::null_mut();
         }
         0
     }
     extern "system" fn release_fragment(_: *mut c_void, _: *mut c_void) {}
-    extern "system" fn file_size(_: *mut c_void, size: *mut u64) -> HResult {
+    extern "system" fn file_size(this: *mut c_void, size: *mut u64) -> HResult {
         // SAFETY: the caller's output.
-        unsafe { *size = LEN.load(Ordering::Relaxed) as u64 };
+        unsafe { *size = served(this).1 as u64 };
         0
     }
     extern "system" fn write_time(_: *mut c_void, time: *mut u64) -> HResult {
@@ -940,7 +964,7 @@ mod custom {
                 *mut c_void,
                 *mut *mut c_void,
             ) -> HResult = super::method(factory, 8);
-            create(factory, (&raw const FILE_KEY).cast(), 4, file_loader(), file)
+            create(factory, (&raw const KEY).cast(), 4, file_loader(), file)
         }
     }
 }
@@ -1892,10 +1916,30 @@ fn tests() {
         let get_family: GetIndexed = method(custom_collection, 4);
         check(get_family(custom_collection, 0, &mut custom_family) == 0, 7);
         let font_count: GetU32 = method(custom_family, 4);
-        check(font_count(custom_family) >= 1, 7);
         let get_font: GetIndexed = method(custom_family, 5);
+        // The one file it was given: a single font that is not simulated
+        // (Windows adds bold and oblique simulations of it, gala none).
+        let mut real = 0;
+        for i in 0..font_count(custom_family) {
+            let mut one: *mut c_void = core::ptr::null_mut();
+            check(get_font(custom_family, i, &mut one) == 0 && !one.is_null(), 7);
+            let simulations: GetU32 = method(one, 10);
+            real += u32::from(simulations(one) == 0);
+            let release: GetU32 = method(one, 2);
+            release(one);
+        }
+        check(real == 1, 7);
         let mut custom_font: *mut c_void = core::ptr::null_mut();
         check(get_font(custom_family, 0, &mut custom_font) == 0 && !custom_font.is_null(), 7);
+        let custom_weight: GetU32 = method(custom_font, 4);
+        check(custom_weight(custom_font) == weight(font), 7);
+        let mut its_family: *mut c_void = core::ptr::null_mut();
+        let family_of: GetPtr = method(custom_font, 3);
+        check(family_of(custom_font, &mut its_family) == 0 && !its_family.is_null(), 7);
+        let its_count: GetU32 = method(its_family, 4);
+        check(its_count(its_family) == font_count(custom_family), 7);
+        let release_family: GetU32 = method(its_family, 2);
+        release_family(its_family);
         let mut custom_face: *mut c_void = core::ptr::null_mut();
         let create_face: GetPtr = method(custom_font, 13);
         check(create_face(custom_font, &mut custom_face) == 0 && !custom_face.is_null(), 7);
@@ -1904,6 +1948,48 @@ fn tests() {
         check(glyphs(face) > 0 && custom_glyphs(custom_face) == glyphs(face), 7);
         let release_fragment: extern "system" fn(*mut c_void, *mut c_void) = method(stream, 4);
         for o in [custom_face, custom_font, custom_family, custom_collection] {
+            let release: GetU32 = method(o, 2);
+            release(o);
+        }
+        // A font that is none of the system's (its file with four bytes
+        // more): a file and a face of its own.
+        let longer = HeapAlloc(GetProcessHeap(), 8, file_size as usize + 4);
+        check(!longer.is_null(), 7);
+        core::ptr::copy_nonoverlapping(bytes, longer, file_size as usize);
+        custom::LONGER.store(longer, core::sync::atomic::Ordering::Relaxed);
+        // CreateCustomFontFileReference (8), CreateFontFace (9).
+        let reference: extern "system" fn(
+            *mut c_void,
+            *const c_void,
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HResult = method(factory, 8);
+        let file_key = custom::LONGER_KEY;
+        let mut own_file: *mut c_void = core::ptr::null_mut();
+        let hr = reference(
+            factory,
+            (&raw const file_key).cast(),
+            4,
+            custom::file_loader(),
+            &mut own_file,
+        );
+        check(hr == 0 && !own_file.is_null(), 7);
+        let make: extern "system" fn(
+            *mut c_void,
+            u32,
+            u32,
+            *const *mut c_void,
+            u32,
+            u32,
+            *mut *mut c_void,
+        ) -> HResult = method(factory, 9);
+        let mut own_face: *mut c_void = core::ptr::null_mut();
+        // DWRITE_FONT_FACE_TYPE_UNKNOWN (6).
+        check(make(factory, 6, 1, &own_file, 0, 0, &mut own_face) == 0 && !own_face.is_null(), 7);
+        let own_glyphs: extern "system" fn(*mut c_void) -> u16 = method(own_face, 9);
+        check(own_glyphs(own_face) == glyphs(face), 7);
+        for o in [own_face, own_file] {
             let release: GetU32 = method(o, 2);
             release(o);
         }

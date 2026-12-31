@@ -29,10 +29,11 @@
 //!
 //! Custom font files and collections (Chromium's renderer proxies its
 //! fonts through them: its loaders serve the browser's handles to the
-//! system's font files) are read through the caller's loaders and found
-//! by content among the system's fonts: CreateCustomFontFileReference
-//! gives that font's file, CreateCustomFontCollection the system
-//! collection. Other fonts are not supported (ledger).
+//! system's font files) are read through the caller's loaders:
+//! CreateCustomFontFileReference gives the system font's file with those
+//! contents, or a file of the font's own, one per contents;
+//! CreateCustomFontCollection gives a family of just the system's fonts
+//! among its files, and no other font one (ledger).
 //!
 //! Text-rendering parameters (`params`): the factory's own set, a
 //! monitor's and a custom one, in one object answering
@@ -874,11 +875,10 @@ extern "system" fn factory_get_system_font_collection(
 }
 
 /// CreateCustomFontCollection(loader, key, size, &collection): the
-/// loader's files; gala's fonts are static, so a collection of the
-/// system's font files is the system collection (Chromium's renderer
-/// builds one per family it asks its browser for, which hands it the
-/// system's files). Files of other fonts are left out (ledger); with none
-/// of gala's: DWRITE_E_FILENOTFOUND.
+/// loader's files, in one family (Chromium's renderer builds one per font
+/// it asks its browser for, which hands it the system's file). Files of
+/// other fonts are left out (ledger); with none of gala's:
+/// DWRITE_E_FILENOTFOUND.
 extern "system" fn factory_create_custom_font_collection(
     this: *const c_void,
     loader: *const c_void,
@@ -955,8 +955,8 @@ extern "system" fn factory_create_font_file_reference(
 }
 
 /// CreateCustomFontFileReference(key, size, loader, &file): the file of
-/// the system font whose contents the loader's stream serves (read now;
-/// gala's font objects are static), else DWRITE_E_FILENOTFOUND (ledger).
+/// the font the loader's stream serves (read now, `slot_for_bytes`);
+/// DWRITE_E_FILENOTFOUND when it serves nothing (ledger).
 extern "system" fn factory_create_custom_font_file_reference(
     _this: *const c_void,
     key: *const c_void,
@@ -975,7 +975,7 @@ extern "system" fn factory_create_custom_font_file_reference(
             S_OK
         }
         None => {
-            missing(b"dwrite.dll!CreateCustomFontFileReference(not a gala font)", 0);
+            missing(b"dwrite.dll!CreateCustomFontFileReference(loader failed)", 0);
             // SAFETY: as above.
             unsafe { *out = core::ptr::null() };
             DWRITE_E_FILENOTFOUND

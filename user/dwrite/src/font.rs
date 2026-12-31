@@ -434,25 +434,49 @@ fn slot_for_path(
     faces: u32,
     tag: u32,
 ) -> Result<*const c_void, HResult> {
-    // SAFETY (the two): a plain call while another thread holds the lock.
-    while TAKING.compare_exchange_weak(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        unsafe { SwitchToThread() };
-    }
+    let _taking = Taking::lock();
     let found = (0..TAKEN.load(Ordering::Acquire)).find_map(|k| {
         let r = referenced(FONTS + k)?;
         same_path(&r.path[..r.path_len], p, n).then_some(FONTS + k)
     });
     let taken = match found {
         Some(i) => Ok(i),
-        None => take_slot(p, n, kind, faces, tag),
+        None => take_slot(p, n, Cells::new(), (kind, faces, tag)),
     };
-    TAKING.store(false, Ordering::Release);
     taken.map(file_obj)
 }
 
-/// Takes the next free slot for the file at `path`, or says why not.
-/// Called with `TAKING` held.
-fn take_slot(p: *const u16, n: usize, kind: u8, faces: u32, tag: u32) -> Result<usize, HResult> {
+/// `TAKING` held, until dropped.
+struct Taking;
+
+impl Taking {
+    fn lock() -> Taking {
+        while TAKING
+            .compare_exchange_weak(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // SAFETY: a plain call while another thread holds the lock.
+            unsafe { SwitchToThread() };
+        }
+        Taking
+    }
+}
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        TAKING.store(false, Ordering::Release);
+    }
+}
+
+/// Takes the next free slot for the file at the path of `n` characters
+/// (0: none, `cells` hold a loader's bytes) with what it holds (kind,
+/// faces, tag), or says why not. Called with `TAKING` held.
+fn take_slot(
+    p: *const u16,
+    n: usize,
+    cells: Cells,
+    (kind, faces, tag): (u8, u32, u32),
+) -> Result<usize, HResult> {
     let k = TAKEN.load(Ordering::Acquire);
     if k >= REFERENCED_FILES {
         missing(
@@ -474,7 +498,6 @@ fn take_slot(p: *const u16, n: usize, kind: u8, faces: u32, tag: u32) -> Result<
         missing(b"dwrite.dll!CreateFontFileReference(out of memory)", 0);
         return Err(crate::E_OUTOFMEMORY);
     }
-    let cells = Cells::new();
     cells.kind.store(kind, Ordering::Relaxed);
     cells.faces.store(faces, Ordering::Relaxed);
     cells.tag.store(tag, Ordering::Relaxed);
@@ -596,8 +619,48 @@ fn give(out: *mut *const c_void, object: *const c_void) -> HResult {
     S_OK
 }
 
-static COLLECTION: Obj = Obj { vtbl: vt(&COLLECTION_VTBL) };
-static FAMILY: Obj = Obj { vtbl: vt(&FAMILY_VTBL) };
+/// The collections and their one family, by which of gala's fonts they
+/// hold (a bit each): all of them for the system's, the files its loader
+/// gave for a custom one. A family's fonts are its own (`FONT_OBJS`), so
+/// each leads back to the family it came from.
+const SETS: usize = 1 << FONTS;
+const SYSTEM: usize = SETS - 1;
+static COLLECTIONS: [Indexed; SETS] = objects(vt(&COLLECTION_VTBL));
+static FAMILIES: [Indexed; SETS] = objects(vt(&FAMILY_VTBL));
+/// Font `i` of set `s` at `s * FONTS + i`.
+static FONT_OBJS: [Indexed; SETS * FONTS] = objects(vt(&FONT_VTBL));
+
+const fn objects<const N: usize>(vtbl: *const ()) -> [Indexed; N] {
+    let mut out = [const { Indexed { vtbl: core::ptr::null(), index: 0 } }; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = Indexed { vtbl, index: i };
+        i += 1;
+    }
+    out
+}
+
+/// The fonts of set `s`, lightest first.
+fn fonts_of(s: usize) -> impl Iterator<Item = usize> {
+    (0..FONTS).filter(move |i| s & 1 << i != 0)
+}
+
+fn collection_obj(s: usize) -> *const c_void {
+    (&raw const COLLECTIONS[s]).cast()
+}
+
+fn family_obj(s: usize) -> *const c_void {
+    (&raw const FAMILIES[s]).cast()
+}
+
+fn font_obj(s: usize, i: usize) -> *const c_void {
+    (&raw const FONT_OBJS[s * FONTS + i]).cast()
+}
+
+/// Which of gala's fonts font object `this` is.
+fn font_of(this: *const c_void) -> usize {
+    index_of(this) % FONTS
+}
 static LOADER: Obj = Obj { vtbl: vt(&LOADER_VTBL) };
 
 macro_rules! per_font {
@@ -611,7 +674,6 @@ macro_rules! per_font {
     };
 }
 
-static FONT_OBJS: [Indexed; FONTS] = per_font!(FONT_VTBL);
 static FACE_OBJS: [Indexed; FONTS] = per_font!(FACE_VTBL);
 static FILE_OBJS: [Indexed; FONTS] = per_font!(FILE_VTBL);
 static STREAM_OBJS: [Indexed; FONTS] = per_font!(STREAM_VTBL);
@@ -625,9 +687,13 @@ const FACE_NAME_LEN: [usize; FONTS] = [9, 7, 8, 4];
 static FULL_NAME_TEXT: [[u16; 17]; FONTS] =
     [wide("Selawik Semilight"), wide("Selawik"), wide("Selawik Semibold"), wide("Selawik Bold")];
 const FULL_NAME_LEN: [usize; FONTS] = [17, 7, 16, 12];
-static PS_NAME_TEXT: [[u16; 17]; FONTS] =
-    [wide("Selawik-Semilight"), wide("Selawik"), wide("Selawik-Semibold"), wide("Selawik-Bold")];
-const PS_NAME_LEN: [usize; FONTS] = [17, 7, 16, 12];
+static PS_NAME_TEXT: [[u16; 17]; FONTS] = [
+    wide("Selawik-Semilight"),
+    wide("Selawik-Regular"),
+    wide("Selawik-Semibold"),
+    wide("Selawik-Bold"),
+];
+const PS_NAME_LEN: [usize; FONTS] = [17, 15, 16, 12];
 
 static FAMILY_NAMES: Strings = Strings { vtbl: vt(&STRINGS_VTBL), text: &FAMILY_NAME };
 
@@ -649,7 +715,7 @@ static PS_NAMES: [Strings; FONTS] = strings!(PS_NAME_TEXT, PS_NAME_LEN);
 /// The system collection, if gala's fonts can be read.
 pub fn collection() -> Option<*const c_void> {
     data(REGULAR)?;
-    Some((&raw const COLLECTION).cast())
+    Some(collection_obj(SYSTEM))
 }
 
 fn lower(c: u16) -> u16 {
@@ -670,16 +736,83 @@ unsafe fn method<F: Copy>(this: *const c_void, slot: usize) -> F {
 
 type Release = extern "system" fn(*const c_void) -> u32;
 
-/// The system font whose file holds exactly `bytes`.
-fn font_with_bytes(bytes: &[u8]) -> Option<usize> {
-    (0..FONTS).find(|&i| data(i).is_some_and(|d| d == bytes))
+/// The slot of the font a caller's loader serves: the system font whose
+/// file holds exactly `bytes`; a system font this process may not read
+/// (a sandbox's token opens no file, so its broker hands it the bytes)
+/// that they say they are, which has its data from here on; else a slot
+/// of the font's own, one per contents. None: out of memory.
+fn slot_for_bytes(bytes: &[u8]) -> Option<usize> {
+    if let Some(i) = (0..FONTS).find(|&i| data(i).is_some_and(|d| d == bytes)) {
+        return Some(i);
+    }
+    if let Some(i) = own_named(bytes).filter(|&i| data(i).is_none()) {
+        supply(&OWN[i], bytes)?;
+        return Some(i);
+    }
+    let (kind, faces, tag) = sniff(&bytes[..bytes.len().min(12)], bytes.len() as i64);
+    let _taking = Taking::lock();
+    let known = (0..TAKEN.load(Ordering::Acquire)).map(|k| FONTS + k).find(|&i| {
+        referenced(i).is_some_and(|r| r.path_len == 0) && data(i).is_some_and(|d| d == bytes)
+    });
+    if known.is_some() {
+        return known;
+    }
+    let (p, n) = copied(bytes)?;
+    let cells = Cells::new();
+    cells.data.store(p, Ordering::Relaxed);
+    cells.len.store(n, Ordering::Relaxed);
+    cells.state.store(2, Ordering::Relaxed);
+    take_slot(core::ptr::null(), 0, cells, (kind, faces, tag)).ok()
+}
+
+/// Which of gala's own fonts `bytes` say they are, by their PostScript
+/// name.
+fn own_named(bytes: &[u8]) -> Option<usize> {
+    let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+    let is = |i: usize| {
+        let name = &PS_NAME_TEXT[i][..PS_NAME_LEN[i]];
+        face.names().into_iter().any(|n| {
+            n.name_id == ttf_parser::name_id::POST_SCRIPT_NAME
+                && n.is_unicode()
+                && n.name.len() == 2 * name.len()
+                && n.name.chunks_exact(2).zip(name).all(|(b, &c)| [b[0], b[1]] == c.to_be_bytes())
+        })
+    };
+    (0..FONTS).find(|&i| is(i))
+}
+
+/// `bytes` in a heap block of their own, never freed.
+fn copied(bytes: &[u8]) -> Option<(*mut u8, usize)> {
+    // SAFETY: a fresh block of that length, written whole.
+    unsafe {
+        let p = HeapAlloc(GetProcessHeap(), 0, bytes.len());
+        if p.is_null() {
+            missing(b"dwrite.dll!font from a loader (out of memory)", bytes.len() as u64);
+            return None;
+        }
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        Some((p, bytes.len()))
+    }
+}
+
+/// Makes a slot found unreadable (state 3) hold `bytes`.
+fn supply(c: &Cells, bytes: &[u8]) -> Option<()> {
+    let _taking = Taking::lock();
+    if c.state.load(Ordering::Acquire) == 3 {
+        let (p, n) = copied(bytes)?;
+        c.data.store(p, Ordering::Release);
+        c.len.store(n, Ordering::Release);
+        // What `kind_of` made of it unread.
+        c.kind.store(KIND_UNREAD, Ordering::Release);
+        c.state.store(2, Ordering::Release);
+    }
+    Some(())
 }
 
 /// CreateCustomFontFileReference's file: the caller's loader's stream
 /// for `key` read whole (IDWriteFontFileLoader::CreateStreamFromKey,
-/// then the stream's GetFileSize and ReadFileFragment), which must be the
-/// contents of one of the system's fonts (gala's fonts are static
-/// objects: another font has none); that font's file.
+/// then the stream's GetFileSize and ReadFileFragment), and the file of
+/// the font it is (`slot_for_bytes`).
 pub fn file_from_loader(
     key: *const c_void,
     size: u32,
@@ -715,21 +848,21 @@ pub fn file_from_loader(
         if file_size(stream, &mut n) == S_OK && n > 0 && n < 64 << 20 {
             let (mut start, mut context) = (core::ptr::null(), core::ptr::null_mut());
             if read(stream, &mut start, 0, n, &mut context) == S_OK && !start.is_null() {
-                found = font_with_bytes(core::slice::from_raw_parts(start, n as usize));
+                found = slot_for_bytes(core::slice::from_raw_parts(start, n as usize));
                 release_fragment(stream, context);
             }
         }
         let release: Release = method(stream, 2);
         release(stream);
         let i = found?;
-        Some((&raw const FILE_OBJS[i]).cast())
+        Some(file_obj(i))
     }
 }
 
 /// CreateCustomFontCollection: the caller's collection loader's files for
 /// `key` (CreateEnumeratorFromKey, then the enumerator's MoveNext and
-/// GetCurrentFontFile). Files of the system's fonts make the system
-/// collection (its one family holds them all); the count of other files
+/// GetCurrentFontFile). Files of the system's fonts make a collection
+/// whose one family holds just them; the count of other files
 /// (not gala fonts: left out) comes back too. None: the loader failed.
 pub fn custom_collection(
     factory: *const c_void,
@@ -740,7 +873,7 @@ pub fn custom_collection(
     if loader.is_null() {
         return None;
     }
-    let (mut ours, mut others) = (0u32, 0u32);
+    let (mut ours, mut others) = (0usize, 0u32);
     // SAFETY (whole block): the caller's IDWriteFontCollectionLoader and
     // the enumerator and files it gives, through their documented slots.
     unsafe {
@@ -771,8 +904,8 @@ pub fn custom_collection(
             }
             // One of the system's own fonts: a file referenced by path
             // is a font of its own and no family of this collection.
-            if slot_of_file(file).is_some_and(|i| i < FONTS) {
-                ours += 1;
+            if let Some(i) = slot_of_file(file).filter(|&i| i < FONTS) {
+                ours |= 1 << i;
             } else {
                 others += 1;
                 let release: Release = method(file, 2);
@@ -782,7 +915,7 @@ pub fn custom_collection(
         let release: Release = method(files, 2);
         release(files);
     }
-    Some((collection()?, ours, others))
+    Some((collection_obj(ours), ours.count_ones(), others))
 }
 
 /// The font index of a face object of ours.
@@ -792,7 +925,10 @@ pub fn font_of_face(face: *const c_void) -> Option<usize> {
 
 /// The font index of a font object of ours.
 pub fn index_of_font(font: *const c_void) -> Option<usize> {
-    FONT_OBJS.iter().position(|f| core::ptr::eq((f as *const Indexed).cast(), font))
+    FONT_OBJS
+        .iter()
+        .position(|f| core::ptr::eq((f as *const Indexed).cast(), font))
+        .map(|k| k % FONTS)
 }
 
 /// What one of gala's fonts is as a GDI logical font: its weight,
@@ -884,7 +1020,7 @@ extern "system" fn collection_family_count(_this: *const c_void) -> u32 {
 }
 
 extern "system" fn collection_get_family(
-    _this: *const c_void,
+    this: *const c_void,
     index: u32,
     out: *mut *const c_void,
 ) -> HResult {
@@ -892,7 +1028,7 @@ extern "system" fn collection_get_family(
     if index != 0 {
         return E_INVALIDARG;
     }
-    give(out, (&raw const FAMILY).cast())
+    give(out, family_obj(index_of(this)))
 }
 
 /// The family names found as Selawik: its own, and the Windows faces it
@@ -955,14 +1091,16 @@ extern "system" fn collection_find_family(
 }
 
 extern "system" fn collection_font_from_face(
-    _this: *const c_void,
+    this: *const c_void,
     face: *const c_void,
     out: *mut *const c_void,
 ) -> HResult {
     reached!(b"IDWriteFontCollection::GetFontFromFontFace");
     match FACE_OBJS.iter().position(|f| core::ptr::eq((f as *const Indexed).cast(), face)) {
-        Some(i) => give(out, (&raw const FONT_OBJS[i]).cast()),
-        None => DWRITE_E_NOFONT,
+        Some(i) if fonts_of(index_of(this)).any(|f| f == i) => {
+            give(out, font_obj(index_of(this), i))
+        }
+        _ => DWRITE_E_NOFONT,
     }
 }
 
@@ -994,24 +1132,24 @@ extern "system" fn family_qi(
     )
 }
 
-extern "system" fn family_collection(_this: *const c_void, out: *mut *const c_void) -> HResult {
+extern "system" fn family_collection(this: *const c_void, out: *mut *const c_void) -> HResult {
     reached!(b"IDWriteFontFamily::GetFontCollection");
-    give(out, (&raw const COLLECTION).cast())
+    give(out, collection_obj(index_of(this)))
 }
 
-extern "system" fn family_font_count(_this: *const c_void) -> u32 {
+extern "system" fn family_font_count(this: *const c_void) -> u32 {
     reached!(b"IDWriteFontFamily::GetFontCount");
-    FONTS as u32
+    index_of(this).count_ones()
 }
 
 extern "system" fn family_get_font(
-    _this: *const c_void,
+    this: *const c_void,
     index: u32,
     out: *mut *const c_void,
 ) -> HResult {
     reached!(b"IDWriteFontFamily::GetFont");
-    match FONT_OBJS.get(index as usize) {
-        Some(f) => give(out, (f as *const Indexed).cast()),
+    match fonts_of(index_of(this)).nth(index as usize) {
+        Some(i) => give(out, font_obj(index_of(this), i)),
         None => E_INVALIDARG,
     }
 }
@@ -1023,31 +1161,37 @@ extern "system" fn family_names(_this: *const c_void, out: *mut *const c_void) -
 
 /// The font nearest weight `weight` (all are upright and of normal width).
 pub(crate) fn nearest(weight: u32) -> usize {
-    (0..FONTS).min_by_key(|&i| WEIGHTS[i].abs_diff(weight)).unwrap_or(REGULAR)
+    nearest_of(SYSTEM, weight)
+}
+
+/// The same among the fonts of set `s`.
+fn nearest_of(s: usize, weight: u32) -> usize {
+    fonts_of(s).min_by_key(|&i| WEIGHTS[i].abs_diff(weight)).unwrap_or(REGULAR)
 }
 
 extern "system" fn family_first_matching(
-    _this: *const c_void,
+    this: *const c_void,
     weight: u32,
     _stretch: u32,
     _style: u32,
     out: *mut *const c_void,
 ) -> HResult {
     reached!(b"IDWriteFontFamily::GetFirstMatchingFont");
-    give(out, (&raw const FONT_OBJS[nearest(weight)]).cast())
+    let s = index_of(this);
+    give(out, font_obj(s, nearest_of(s, weight)))
 }
 
 /// GetMatchingFonts: the family's fonts as a font list (in the family's
 /// order, not sorted by closeness to the request).
 extern "system" fn family_matching(
-    _this: *const c_void,
+    this: *const c_void,
     _weight: u32,
     _stretch: u32,
     _style: u32,
     out: *mut *const c_void,
 ) -> HResult {
     reached!(b"IDWriteFontFamily::GetMatchingFonts");
-    give(out, (&raw const FAMILY).cast())
+    give(out, this)
 }
 
 // ---- IDWriteFont ----------------------------------------------------------
@@ -1077,13 +1221,13 @@ extern "system" fn font_qi(
     query(this, b"dwrite.dll!IDWriteFont::QueryInterface", &[IID_FONT], riid, out)
 }
 
-extern "system" fn font_family(_this: *const c_void, out: *mut *const c_void) -> HResult {
+extern "system" fn font_family(this: *const c_void, out: *mut *const c_void) -> HResult {
     reached!(b"IDWriteFont::GetFontFamily");
-    give(out, (&raw const FAMILY).cast())
+    give(out, family_obj(index_of(this) / FONTS))
 }
 
 extern "system" fn font_weight(this: *const c_void) -> u32 {
-    WEIGHTS[index_of(this)]
+    WEIGHTS[font_of(this)]
 }
 
 /// DWRITE_FONT_STRETCH_NORMAL.
@@ -1102,7 +1246,7 @@ extern "system" fn font_is_symbol(_this: *const c_void) -> i32 {
 
 extern "system" fn font_face_names(this: *const c_void, out: *mut *const c_void) -> HResult {
     reached!(b"IDWriteFont::GetFaceNames");
-    give(out, (&raw const FACE_NAMES[index_of(this)]).cast())
+    give(out, (&raw const FACE_NAMES[font_of(this)]).cast())
 }
 
 /// GetInformationalStrings: the Win32 family and subfamily names, the full
@@ -1117,7 +1261,7 @@ extern "system" fn font_informational(
     if out.is_null() || exists.is_null() {
         return E_INVALIDARG;
     }
-    let i = index_of(this);
+    let i = font_of(this);
     let strings: Option<*const Strings> = match id {
         11 | 13 => Some(&raw const FAMILY_NAMES), // WIN32_FAMILY_NAMES, PREFERRED_FAMILY_NAMES
         12 | 14 => Some(&raw const FACE_NAMES[i]),
@@ -1141,7 +1285,7 @@ extern "system" fn font_metrics(this: *const c_void, out: *mut [u8; 20]) {
     reached!(b"IDWriteFont::GetMetrics");
     if !out.is_null() {
         // SAFETY: the caller's DWRITE_FONT_METRICS.
-        unsafe { *out = metrics(index_of(this)) };
+        unsafe { *out = metrics(font_of(this)) };
     }
 }
 
@@ -1155,7 +1299,7 @@ extern "system" fn font_has_character(
         return E_INVALIDARG;
     }
     let has = char::from_u32(value)
-        .and_then(|c| face(index_of(this))?.glyph_index(c))
+        .and_then(|c| face(font_of(this))?.glyph_index(c))
         .is_some_and(|g| g.0 != 0);
     // SAFETY: the caller's output.
     unsafe { *exists = i32::from(has) };
@@ -1164,7 +1308,7 @@ extern "system" fn font_has_character(
 
 extern "system" fn font_create_face(this: *const c_void, out: *mut *const c_void) -> HResult {
     reached!(b"IDWriteFont::CreateFontFace");
-    let i = index_of(this);
+    let i = font_of(this);
     if data(i).is_none() {
         return crate::DWRITE_E_FILENOTFOUND;
     }

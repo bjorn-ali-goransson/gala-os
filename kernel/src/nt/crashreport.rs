@@ -393,6 +393,10 @@ pub const CXX_EXCEPTION: u32 = 0xe06d_7363;
 const CXX_TYPES: usize = 4;
 /// Bytes kept of a decorated type name and of what().
 const CXX_NAME: usize = 64;
+/// The most of a text a register points at: a program that ends itself
+/// over a failed check has its whole message there (Chromium's: file,
+/// line and what was checked).
+const REGISTER_TEXT: usize = 256;
 const CXX_WHAT: usize = 160;
 
 /// The exception code libgcc raises a C++ throw as, `"GCC"` in its low
@@ -2023,7 +2027,7 @@ pub(super) fn report_register_targets(
         if value < 0x1_0000 {
             continue;
         }
-        let mut text = [0u8; CXX_NAME];
+        let mut text = [0u8; REGISTER_TEXT];
         let chars = read_text(value, &mut text, &read);
         if chars >= 4 {
             info!("{prefix}{name} -> \"{}\"", Lossy(&text[..chars]));

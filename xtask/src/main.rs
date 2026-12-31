@@ -17120,12 +17120,12 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // BR stage 2: Chromium with a window (software rendering) on the
         // desktop: a page with a green background and a magenta box,
         // checked on the screen (SCREEN_SCENARIOS), then closed with
-        // Alt+F4. --disable-direct-composition: a stopgap until GPU
-        // G2/G4; --ipc-connection-timeout=120: a stopgap until guest time
+        // Alt+F4. Sandboxed, drawing as it does without a GPU
+        // (DirectComposition). --ipc-connection-timeout=120: a stopgap until guest time
         // follows the emulated CPU's work (ROADMAP "Known issues and
         // stopgaps").
         name: "chromium_window",
-        cmdline: "qemu_exit run=chrome.exe args=--no-sandbox%20--disable-gpu%20--disable-direct-composition%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--ipc-connection-timeout=120%20--window-position=0%2C0%20--window-size=800%2C600%20file:///C:/gala/window.html \
+        cmdline: "qemu_exit run=chrome.exe args=--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--ipc-connection-timeout=120%20--window-position=0%2C0%20--window-size=800%2C600%20file:///C:/gala/window.html \
                   dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
@@ -28948,6 +28948,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                     pixels: &[
                         PixelCheck::AnyIn(20, 400, 60, 60, 0x2e8b57), // the body
                         PixelCheck::AnyIn(120, 200, 160, 160, 0xff00ff), // the box
+                        // The heading's text: the sandboxed page has a font.
+                        PixelCheck::AnyIn(5, 150, 90, 30, 0xffffff),
                     ],
                 },
                 ScreenStep {
@@ -28974,10 +28976,10 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                 ScreenStep {
                     after: "",
                     // A click in the text field (page (100, 250) -
-                    // (300, 290): 200..400 x 493..533 on the screen after
+                    // (300, 290): 200..400 x 437..482 on the screen after
                     // the drag; the pointer is at (600, 120)): it takes
                     // the focus.
-                    input: &["mouse_move -300 393", "mouse_button 1", "mouse_button 0"],
+                    input: &["mouse_move -300 340", "mouse_button 1", "mouse_button 0"],
                     pixels: &[],
                 },
                 ScreenStep {
@@ -28990,9 +28992,8 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
                 ScreenStep {
                     after: "gala typed gala",
                     // A click on the link block's middle (the pointer is at
-                    // (300, 513); the block spans 500..700 x 343..443 now,
-                    // below the toolbar and the --no-sandbox infobar):
-                    // Chromium follows it.
+                    // (300, 460); the block spans 500..700 x 287..387 now,
+                    // below the toolbar): Chromium follows it.
                     input: &["mouse_move 300 -123", "mouse_button 1", "mouse_button 0"],
                     pixels: &[],
                 },

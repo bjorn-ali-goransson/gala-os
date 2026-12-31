@@ -22905,11 +22905,17 @@ Custom font files and collections (the renderer's font proxy: its
 collection loader enumerates the browser's handles to the system's font
 files, its file loader serves them as streams) are read through the
 caller's loaders: CreateCustomFontFileReference reads the stream whole
-and finds the system font with those exact bytes (its file object);
-CreateCustomFontCollection enumerates the loader's files and, when they
-are system fonts, gives the system collection. A font gala does not ship
-is left out (ledger: `(not a gala font)`); with none, the call fails
-with DWRITE_E_FILENOTFOUND. Test: `dwrite_test` step 7.
+and gives the file object of the system font with those exact bytes. A
+sandboxed process may read no font file itself (its broker hands it the
+bytes), so there a font that says it is a system font, by its PostScript
+name, becomes that font's data. Any other font is a file of its own, one
+per contents, never freed. CreateCustomFontCollection enumerates the
+loader's files and gives a collection whose one family holds just the
+system fonts among them (a bit each, `COLLECTIONS`): Chromium's page
+makes one from a single file and takes its first font. A font gala does not ship has no family there (ledger:
+`(not a gala font)`); with none of gala's, the call fails with
+DWRITE_E_FILENOTFOUND. Test: `dwrite_test` step 7; `chromium_window` for
+the sandboxed case (its page's heading).
 
 Text-rendering parameters (`params.rs`, IDWriteRenderingParams): the
 gamma, the enhanced contrast, the ClearType level, the pixel geometry
