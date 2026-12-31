@@ -4362,7 +4362,7 @@ numbers and the version reported to programs depend on it.
 | 0x7f5a, 0x7f5b | GalaRequestHandover, GalaHandoverPause | "Kernel handover" |
 | 0x7f5c | GalaUnhandledException | OBSERVABILITY "Crash reports (programs)" |
 | 0x7f5d | GalaHandledException | OBSERVABILITY "Handled exceptions" |
-| 0x7f5f | GalaStartupModule | "The module graph" (kernel32 loaded for the process, not by an import) |
+| 0x7f76 | GalaStartupModule | "The module graph" (kernel32 loaded for the process, not by an import) |
 | 0x7f5e | GalaUpdate | "The updater" |
 | 0x7fa0-0x7fa5 | GalaUserObjectOpen, GalaUserObjectConnection, GalaUserObjectSet, GalaUserObjectClose, GalaUserObjectInformation, GalaUserObjectEnum | "Window stations and desktops" |
 | 0x7fd0-0x7fd5 | GalaScmOpen, GalaServiceOpen, GalaServiceCreate, GalaServiceQuery, GalaServiceEnum, GalaServiceControl | "The service control manager" |
@@ -7764,7 +7764,7 @@ main thread starts in wow64.dll), so a WOW64 process has no 64-bit
 kernel32, as on Windows. A process whose executable does not import
 kernel32 itself says so in the log (`loader: x.exe (pid N): kernel32.dll
 loaded for the process by its startup, not by an import`,
-`GalaStartupModule`, 0x7f5f), and a failed load ends the process as a
+`GalaStartupModule`, 0x7f76), and a failed load ends the process as a
 missing import does, with a warning naming the startup's load beside the
 loader's `missing dll` or `load failed` row. Because of that load an
 image with gala's ntdll and no kernel32 is one in which no program

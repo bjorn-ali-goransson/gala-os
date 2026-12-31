@@ -292,7 +292,7 @@ pub const GALA_HANDLED_EXCEPTION: u32 = 0x7f5d;
 /// whatever the executable imports (kernel32, which Windows loads into
 /// every process but a native one), when no import of the executable
 /// names it or when it did not load (ARCHITECTURE "The module graph").
-pub const GALA_STARTUP_MODULE: u32 = 0x7f5f;
+pub const GALA_STARTUP_MODULE: u32 = 0x7f76;
 pub const NT_WRITE_FILE: u32 = 0x0008;
 pub const NT_QUERY_INFORMATION_FILE: u32 = 0x0011;
 pub const NT_SET_INFORMATION_FILE: u32 = 0x0027;

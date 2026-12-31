@@ -654,7 +654,7 @@ syscall_stubs! {
     // executable imports (kernel32), reported when no import of the
     // executable names it or when it did not load (`load_kernel32`).
     // Scalars, as above.
-    GalaStartupModule = 0x7f5f, fn(name: *const u8, length: usize, status: u32, imported: u32);
+    GalaStartupModule = 0x7f76, fn(name: *const u8, length: usize, status: u32, imported: u32);
     // Waitable timers (gala's numbers, unverified).
     NtCreateTimer = 0xd9, fn(
         handle: *mut usize, access: u32, attributes: *const ObjectAttributes, kind: u32

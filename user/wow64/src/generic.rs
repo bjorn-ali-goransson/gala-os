@@ -357,7 +357,7 @@ pub static TABLE: &[(u32, &[K])] = &[
     // (the kernel is told the width), and the count and the resume are
     // scalars for this: a u64 count would arrive as two stack slots.
     (0x7f5d, &[U, U, U, U]), // GalaHandledException
-    (0x7f5f, &[U, U, U, U]), // GalaStartupModule
+    (0x7f76, &[U, U, U, U]), // GalaStartupModule
     (0x7f01, &[H, U, U]),    // NtCancelIoFileEx
     // GalaCreateProcess: its block has fixed 8-byte fields whatever the
     // caller's bitness (ARCHITECTURE "Processes started by programs").
