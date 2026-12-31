@@ -21,7 +21,7 @@ pub const TARGET: &str = "thumbv8m.main-none-eabi";
 const QEMU: &str = "qemu-system-arm";
 /// The ntdll of the programs that need one.
 const NTDLL: &str = "user/bin/testntdll.dll";
-/// A boot that hangs ends here. All the programs take 20 s on a free host.
+/// A boot that hangs ends here. All the programs take 2 s on a free host.
 const LIMIT: Duration = Duration::from_secs(300);
 /// Not a Windows program but BusyBox, run as micro/src/demo.rs says: each
 /// run, and a line it must have shown.
@@ -90,10 +90,11 @@ pub fn cli(args: &[String]) -> Result {
         programs.iter().cloned().partition(|p| with_ntdll.contains(p));
     let (first_run, second_run) = thread::scope(|s| {
         let second = s.spawn(|| {
-            let run = || Run::new("micro-test-ntdll", &second, None, level);
+            let run =
+                || Run::new("micro-test-ntdll", &build("micro-test-ntdll", &second, level)?, None);
             (!second.is_empty()).then(run).transpose()
         });
-        let run = || Run::new("micro-test", &first, None, level);
+        let run = || Run::new("micro-test", &build("micro-test", &first, level)?, None);
         let first_run = (!first.is_empty()).then(run).transpose();
         (first_run, second.join().unwrap_or_else(|_| Err("the second boot panicked".into())))
     });
@@ -153,10 +154,24 @@ pub fn programs(mut programs: Vec<String>) -> Result<Vec<String>> {
     Ok(programs)
 }
 
-/// Failures the command must notice, and the kernel explain.
+/// Failures the command must notice, and the kernel explain: one build,
+/// told at each boot what to break, and the boots beside each other.
 fn fail_on_purpose(level: Option<&str>) -> Result {
     let programs = ["hello".to_string(), "crash".to_string()];
-    let run = Run::new("micro-test-crash", &programs, None, level)?;
+    let elf = build("micro-test-broken", &programs, level)?;
+    let boot = |what: Option<&'static str>| {
+        let elf = &elf;
+        move || Run::new(&format!("micro-test-{}", what.unwrap_or("crash")), elf, what)
+    };
+    let (crash, faults) = thread::scope(|s| {
+        let crash = s.spawn(boot(None));
+        let faults = FAULTS.map(|(what, _)| s.spawn(boot(Some(what))));
+        let end = |t: thread::ScopedJoinHandle<'_, Result<Run>>| {
+            t.join().unwrap_or_else(|_| Err("micro-test: a boot's thread panicked".into()))
+        };
+        (end(crash), faults.map(end))
+    });
+    let run = crash?;
     match check(&run.log, run.status, &programs) {
         Err(why) if why.starts_with("crash.exe: exit 0xc0000005") => {}
         other => {
@@ -166,8 +181,8 @@ fn fail_on_purpose(level: Option<&str>) -> Result {
             ));
         }
     }
-    for (what, says) in FAULTS {
-        let run = Run::new(&format!("micro-test-{what}"), &programs, Some(what), level)?;
+    for ((what, says), run) in FAULTS.into_iter().zip(faults) {
+        let run = run?;
         if run.status != Some(1) || !run.log.contains(says) {
             return Err(format!(
                 "a kernel broken on purpose ({what}) must end with status 1 and say `{says}`; its status: {:?}, the boot's log: {}",
@@ -202,7 +217,42 @@ fn needs() -> Result {
     Ok(())
 }
 
-/// A build and its boot.
+/// The kernel for the board with these programs in its flash: next to an
+/// ntdll (`micro-test-ntdll`), or failing as its boot asks
+/// (`micro-test-broken`).
+fn build(name: &str, programs: &[String], level: Option<&str>) -> Result<PathBuf> {
+    let dir = target_dir().join("micro");
+    fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
+    let mut build = cargo();
+    build
+        .args(["build", "--quiet", "--package", "gala_micro", "--profile", "micro"])
+        .args(["--target", TARGET])
+        .env("GALA_MICRO_PROGRAMS", programs.join(","))
+        .env_remove("GALA_MICRO_FAULT")
+        .env_remove("GALA_MICRO_NTDLL");
+    // The boot with an ntdll is built beside the other: in a directory
+    // of its own, or each would wait for the other's build.
+    let mut target = target_dir();
+    if name == "micro-test-ntdll" {
+        target = dir.join("ntdll");
+        build.env("GALA_MICRO_NTDLL", NTDLL).env("CARGO_TARGET_DIR", &target);
+    }
+    if name == "micro-test-broken" {
+        build.env("GALA_MICRO_FAULT", "asked");
+    }
+    if let Some(level) = level {
+        build.env("CARGO_PROFILE_MICRO_OPT_LEVEL", level);
+    }
+    if !build.status().map_err(|e| format!("cargo: {e}"))?.success() {
+        return Err("gala micro did not build for the board (above; a region that \"overflowed\" is the chip's real RAM or flash, micro/an505.ld)".into());
+    }
+    let elf = dir.join(format!("{name}.elf"));
+    let built = target.join(TARGET).join("micro/gala-micro");
+    fs::copy(&built, &elf).map_err(|e| format!("copying {built:?} to {elf:?}: {e}"))?;
+    Ok(elf)
+}
+
+/// A boot.
 struct Run {
     elf: PathBuf,
     path: PathBuf,
@@ -212,51 +262,22 @@ struct Run {
 }
 
 impl Run {
-    fn new(
-        name: &str,
-        programs: &[String],
-        fault: Option<&str>,
-        level: Option<&str>,
-    ) -> Result<Run> {
-        let dir = target_dir().join("micro");
-        fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
-        let mut build = cargo();
-        build
-            .args(["build", "--quiet", "--package", "gala_micro", "--profile", "micro"])
-            .args(["--target", TARGET])
-            .env("GALA_MICRO_PROGRAMS", programs.join(","))
-            .env_remove("GALA_MICRO_FAULT")
-            .env_remove("GALA_MICRO_NTDLL");
-        // The boot with an ntdll is built beside the other: in a directory
-        // of its own, or each would wait for the other's build.
-        let mut target = target_dir();
-        if name == "micro-test-ntdll" {
-            target = dir.join("ntdll");
-            build.env("GALA_MICRO_NTDLL", NTDLL).env("CARGO_TARGET_DIR", &target);
-        }
-        if let Some(fault) = fault {
-            build.env("GALA_MICRO_FAULT", fault);
-        }
-        if let Some(level) = level {
-            build.env("CARGO_PROFILE_MICRO_OPT_LEVEL", level);
-        }
-        if !build.status().map_err(|e| format!("cargo: {e}"))?.success() {
-            return Err("gala micro did not build for the board (above; a region that \"overflowed\" is the chip's real RAM or flash, micro/an505.ld)".into());
-        }
-        let elf = dir.join(format!("{name}.elf"));
-        let built = target.join(TARGET).join("micro/gala-micro");
-        fs::copy(&built, &elf).map_err(|e| format!("copying {built:?} to {elf:?}: {e}"))?;
-
-        let path = dir.join(format!("{name}.log"));
+    /// `argument`: what a kernel `build` made to break is to break.
+    fn new(name: &str, elf: &Path, argument: Option<&str>) -> Result<Run> {
+        let path = target_dir().join("micro").join(format!("{name}.log"));
         let file = || fs::File::create(&path).map_err(|e| format!("writing {path:?}: {e}"));
         let log = file()?;
         let errors = log.try_clone().map_err(|e| format!("{path:?}: {e}"))?;
         let mut qemu = Command::new(QEMU)
             .args(["-M", "mps2-an505", "-display", "none", "-monitor", "none", "-serial", "stdio"])
-            .args(["-semihosting-config", "enable=on,target=native"])
+            .arg("-semihosting-config")
+            .arg(match argument {
+                Some(a) => format!("enable=on,target=native,arg={a}"),
+                None => "enable=on,target=native".to_string(),
+            })
             .args(["-icount", "shift=3,sleep=off"])
             .arg("-kernel")
-            .arg(&elf)
+            .arg(elf)
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(errors)
@@ -277,7 +298,7 @@ impl Run {
             thread::sleep(Duration::from_millis(20));
         };
         let log = fs::read(&path).map_err(|e| format!("reading {path:?}: {e}"))?;
-        Ok(Run { elf, path, log: plain(&String::from_utf8_lossy(&log)), status })
+        Ok(Run { elf: elf.to_path_buf(), path, log: plain(&String::from_utf8_lossy(&log)), status })
     }
 }
 
