@@ -3843,6 +3843,22 @@ Two rules when you touch either side:
   `binaries` job reruns it, "Checked-in binaries").
   `user/msvcrt_test` builds against msvcrt's own stdio, and its main.c
   must also build with TinyCC's headers (the `tcc_self` scenario).
+  Pitfall (mingw-w64 x64, GCC 13 and its master alike): a function that
+  calls `setjmp` must not save an XMM register, that is keep a
+  floating-point value across a call. mingw's `setjmp` is `_setjmp(buf,
+  __builtin_frame_address(0))`, which makes GCC set the frame pointer
+  right after `push rbp`, and GCC then gives `.seh_savexmm` offsets
+  from the final rsp, where Microsoft defines them from the frame
+  register less its offset ("x64 exception handling", "Unwind operation
+  code"). Windows' longjmp unwinds to that frame with RtlUnwindEx, so the
+  unwinder reads the register from above the frame (for main, past the
+  stack's top unless something else is mapped there: the read faults,
+  and the dispatcher faults again on every walk through main until the
+  stack runs out, msvcrt_test's crash in most windows jobs); gala's longjmp does not
+  unwind, so only real Windows shows it. Check a new one with
+  `llvm-readobj --unwind` (no `SAVE_XMM128` in a function whose
+  `FrameRegister` is set by `SET_FPREG` before its pushes) or keep the
+  setjmp in a small function of its own, as msvcrt_test's `jump_checks`.
 - **C++ exception tests**: `user/cxx_eh_test` is C++ built with clang
   for x86_64-pc-windows-msvc and lld-link (`build.sh`, import libraries
   from .def files with llvm-dlltool), no CRT, against Microsoft's

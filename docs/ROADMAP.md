@@ -254,6 +254,7 @@ has a section under "Open items".
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 71 of them; sockets over a loopback-only stack); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`), busybox-w32's commands at its Command Prompt, Nginx as a package the page fetches when its start menu tile is clicked |
 | HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); step 2 done: `galavm.exe` (CI artifact) boots the same kernel on a Windows PC through the Windows Hypervisor Platform, `hello.exe` run and exit 33; step 3 begun: the desktop in a window (`galavm.exe --window`), repainted only where it changed, with the keyboard and mouse, and served over RDP (`--rdp`); then a disk and the network ("HV") |
+| MI | gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W | in progress | a kernel of its own for 520 KB of RAM (`micro/`): Microsoft Edit and BusyBox's vi run unmodified in the chip's emulator, with a monitor; next: a Bluetooth keyboard, a real board, the web version |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
@@ -6433,17 +6434,28 @@ Next:
    killed at 60 s in one job with nothing printed, 14-18 ms in the
    others; its steps are printed now) -- the stacks say whether a writer
    waits on something the suspended thread holds, which decides whether
-   its expectation narrows. `msvcrt_test` dies with 0xc0000005 at
-   ntdll.dll+0x10f61 (a read of a wild address) in most jobs since the
-   binary that added qsort_s and _set_error_mode, and exits 0 in some.
-   Its unbuffered sections place the fault in its first one (sscanf,
-   _vsnprintf, setjmp/longjmp), and the faulting thread's stack is the
-   exception dispatcher faulting inside itself (ntdll+0x1662fe <
-   +0x129a8 < +0x102d9 < +0x10f61, again and again), so the fault that
-   started it is at the stack's outer end, which fault.py now shows
-   (the innermost and outermost frames of a deep stack). Its
+   its expectation narrows. `msvcrt_test` died with 0xc0000005 in
+   most jobs, in its first section: msvcrt's longjmp, called from main,
+   unwinding with RtlUnwindEx (mingw's setjmp passes
+   `__builtin_frame_address(0)` as the buffer's Frame), with the
+   dispatcher faulting inside itself until the stack ran out. The cause
+   is GCC's unwind data for a function that calls setjmp and saves an
+   XMM register: it gives the SAVE_XMM128 offset from the final rsp,
+   where Microsoft defines it from the frame register less its offset,
+   so the unwinder read main's xmm6 1600 bytes above main's frame
+   pointer, beyond the stack's top unless something else is mapped
+   there (WORKFLOW "Tests in C, C++ and C#"). The setjmp
+   is now in a function of its own that saves no XMM register, and
+   `unwind_checks` asks RtlVirtualUnwind where it reads such a save
+   from (the documented base, checked) and prints every frame's unwind
+   facts (`msvcrt_test: unwind:` lines). Open: the next windows run
+   confirms it (the `unwind:` lines, and exit 0 in every job), then
+   msvcrt_test joins ci-passing.txt once it has passed several runs.
+   gala's x64 longjmp restores the buffer without unwinding (ARCHITECTURE
+   "msvcrt"), so gala cannot show such a fault; an unwinding longjmp, as
+   Windows' with a Frame, is its own item, test first. Its
    `_getdrive` check follows the current directory's drive (the runner
-   works on D:). It is not in ci-passing.txt until it passes every job.
+   works on D:).
 4. **KB**'s rest: kernel32's exports of ntrt's runtime symbols
    (`__C_specific_handler`, `_fltused`, `mainCRTStartup`), which
    Windows' has not; the 32-bit kernel32/kernelbase split, asserted as
@@ -8080,6 +8092,39 @@ real program's download (an installer's).
 
 **Done when**: milestone 5's page boots gala and runs a GUI program in
 a current Chrome and Edge. Firefox and Safari are not supported for now.
+
+### MI. gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W
+
+gala on a microcontroller of about $7 (RP2350: two Cortex-M33 cores,
+520 KB of RAM, 4 MB of flash), bare as it is: one program at a time, in
+an address space made by software, its x86-64 code interpreted
+(`kernel/x64emu`) and its pages left in flash until they are written.
+The code is `micro/` (`micro/src/lib.rs` starts its description), its
+commands `cargo xtask micro-test` and `micro-demo`, its CI job `micro`.
+
+Done, in QEMU and in an emulator of the chip: 38 of gala's test programs;
+Microsoft's own edit.exe and BusyBox's vi, one after the other on the same
+file, typed by a script, round after round (`micro-demo`); the free RAM
+always on the last row; USB serial; a DVI monitor at GP12 to GP19.
+
+Next, in this order:
+
+1. **A Bluetooth keyboard** (Low Energy only): the CYW43439's driver and
+   a small central for HID over GATT.
+2. **A real board.** None has run it: the boot ROM's judgement of the
+   image, the true speed, USB with a PC and a monitor's picture are open.
+3. **Speed**: Edit draws a key in more than a second.
+4. **The documents**: `docs/GALA_MICRO.md` with the design and the limits,
+   and gala micro's part of ARCHITECTURE, WORKFLOW and OBSERVABILITY.
+5. **The website**: what gala micro is, runs and needs (`content.ts`,
+   `ar.ts`).
+6. **The web version**, once the above is done (the owner): the same
+   kernel and the same demonstration in a browser page, with its 520 KB
+   and the row that counts them, and the visitor's own keyboard. The
+   library has no hardware in it (`Platform`), so the page needs a module
+   for WebAssembly and a screen for its text (`micro/src/vt.rs` has one).
+7. **Who may use the image**: gala's licence grants nothing, so an image
+   given to others needs a permission of its own (the owner's decision).
 
 ### XT. 64-bit Windows programs on ARM64
 
