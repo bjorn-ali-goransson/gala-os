@@ -220,7 +220,11 @@ impl Serving {
             self.network.counts.from_guest += 1;
             self.network.nat.from_guest(bytes);
         }
+        if busy {
+            self.transmit.signal();
+        }
         busy |= self.network.nat.poll(self.receive.count());
+        let before = self.network.counts.to_guest;
         while self.receive.waiting() {
             let Some(frame) = self.network.nat.to_guest() else { break };
             let Some(chain) = self.receive.take() else { break };
@@ -237,6 +241,9 @@ impl Serving {
             // Cut off, if the guest's buffer was too small for it.
             self.receive.give_back(&chain, (bytes.len() - left.len()) as u32);
             self.network.counts.to_guest += 1;
+        }
+        if self.network.counts.to_guest != before {
+            self.receive.signal();
         }
         busy
     }

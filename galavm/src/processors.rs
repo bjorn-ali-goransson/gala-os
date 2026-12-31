@@ -138,6 +138,11 @@ impl<'a> Shared<'a> {
         done
     }
 
+    /// What a device's registers say at `gpa`; None: no device is there.
+    pub fn device_read(&self, gpa: u64, len: usize) -> Option<Vec<u8>> {
+        self.pci?.read(gpa, len)
+    }
+
     /// The guest wrote `data` at `gpa`, which is not its memory: whether a
     /// device is there.
     pub fn device_write(&self, gpa: u64, data: &[u8]) -> bool {
