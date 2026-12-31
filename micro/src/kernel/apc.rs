@@ -185,23 +185,29 @@ impl<P: Platform> Kernel<'_, P> {
             self.apcs.push(Apc { queued: false, ..apc });
         }
         let Some(dispatcher) = self.ntdll.as_ref().map(|n| n.apcs) else { return };
-        if !self.push_apc(i, dispatcher, &apc) && !self.space.out_of_memory {
+        // (The two halves of its frame one after the other, never both on
+        // the kernel's stack.)
+        let at = self.threads[i].as_ref().and_then(|t| frame_below(t.cpu.gpr[RSP], FRAME));
+        let pushed = at.is_some_and(|at| {
+            self.push_floats(i, at, MACHINE_AT - context::SIZE)
+                && self.push_apc(i, dispatcher, at, &apc)
+        });
+        if !pushed && !self.space.out_of_memory {
             log!(self, "{}: no room on the stack for an APC's frame", self.name);
             self.fatal(i, STATUS_ACCESS_VIOLATION, None);
         }
     }
 
-    fn push_apc(&mut self, i: usize, dispatcher: u64, apc: &Apc) -> bool {
+    #[inline(never)]
+    fn push_apc(&mut self, i: usize, dispatcher: u64, at: u64, apc: &Apc) -> bool {
         let Some(t) = &self.threads[i] else { return false };
         let mut head = context::full(&t.cpu);
         let machine = context::machine_frame(&head);
-        let Some(at) = frame_below(t.cpu.gpr[RSP], FRAME) else { return false };
         let [a, b, c] = apc.args;
         for (to, v) in head.chunks_exact_mut(8).zip([a, b, c, apc.routine]) {
             to.copy_from_slice(&v.to_le_bytes());
         }
-        let pushed = self.push_context(i, at, &head, MACHINE_AT - context::SIZE)
-            && self.push(i, at + MACHINE_AT as u64, &machine);
+        let pushed = self.push(i, at, &head) && self.push(i, at + MACHINE_AT as u64, &machine);
         if let Some(t) = &mut self.threads[i]
             && pushed
         {

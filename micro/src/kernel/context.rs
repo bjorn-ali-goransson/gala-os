@@ -123,17 +123,25 @@ pub fn begin(cpu: &mut Cpu, b: &Head) {
 }
 
 impl<P: Platform> Kernel<'_, P> {
-    /// Writes the CONTEXT of thread `i` that `head` begins at `at` on its
+    /// Writes the first part of thread `i`'s CONTEXT at `at` on its stack.
+    #[inline(never)]
+    pub(super) fn push_head(&mut self, i: usize, at: u64) -> bool {
+        let head = self.threads[i].as_ref().map(|t| full(&t.cpu));
+        head.is_some_and(|head| self.push(i, at, &head))
+    }
+
+    /// Writes the floating-point part of thread `i`'s CONTEXT at `at` on its
     /// stack, and zeros up to the CONTEXT's end and `gap` bytes past it.
-    pub(super) fn push_context(&mut self, i: usize, at: u64, head: &Head, gap: usize) -> bool {
+    /// (The `Head` is its caller's, after this: the two together would be
+    /// the deepest the kernel's stack gets.)
+    #[inline(never)]
+    pub(super) fn push_floats(&mut self, i: usize, at: u64, gap: usize) -> bool {
         static ZEROS: [u8; 0x200] = [0; 0x200];
         let mut floats = [0; FXSAVE_SIZE];
         if let Some(t) = &self.threads[i] {
             t.cpu.fxsave(&mut floats);
         }
-        self.push(i, at, head)
-            && self.push(i, at + FLOATS, &floats)
-            && self.push(i, at + 0x300, &ZEROS[..SIZE - 0x300 + gap])
+        self.push(i, at + FLOATS, &floats) && self.push(i, at + 0x300, &ZEROS[..SIZE - 0x300 + gap])
     }
 
     /// The thread of `handle` for a service that needs `access`: the type

@@ -533,6 +533,7 @@ impl Env {
         self.round(f, s, e, u128::from(m), false)
     }
 
+    #[inline(never)]
     pub fn mul(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
         if let Some(r) = self.usual(f, || single::mul(a as u32, b as u32), || double::mul(a, b)) {
             return r;
@@ -560,6 +561,7 @@ impl Env {
         self.round(f, sign, ea + eb, u128::from(ma) * u128::from(mb), false)
     }
 
+    #[inline(never)]
     pub fn div(&mut self, f: Fmt, a: u64, b: u64) -> u64 {
         if let Some(r) = self.usual(f, || single::div(a as u32, b as u32), || double::div(a, b)) {
             return r;
@@ -604,6 +606,7 @@ impl Env {
         self.round(f, sign, exp, q, r != 0)
     }
 
+    #[inline(never)]
     pub fn sqrt(&mut self, f: Fmt, a: u64) -> u64 {
         // DE only for the root of a positive denormal (not for an invalid
         // negative one).

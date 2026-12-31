@@ -53,6 +53,8 @@ unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> usize;
     fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut usize) -> i32;
     fn IsThreadAFiber() -> i32;
+    fn GetProcessHeap() -> usize;
+    fn HeapSize(heap: usize, flags: u32, p: *const u8) -> usize;
     fn FreeLibrary(module: usize) -> i32;
 }
 
@@ -136,6 +138,87 @@ fn expect(ok: bool) {
         say(b"\r\n");
         // SAFETY: ends the process.
         unsafe { exit(line as i32) }
+    }
+}
+
+/// The heap under many small blocks, and at the end of the RAM.
+fn heap() {
+    /// A block's first word is the one before it, the rest its size's.
+    unsafe fn fill(p: *mut u8, before: *mut u8, size: usize) -> *mut u8 {
+        unsafe {
+            p.cast::<*mut u8>().write(before);
+            p.add(8).write_bytes(size as u8, size - 8);
+        }
+        p
+    }
+    /// The block before it, once it is what `fill` made it and is freed.
+    unsafe fn empty(p: *mut u8, size: usize) -> *mut u8 {
+        unsafe {
+            expect((8..size).all(|n| *p.add(n) == size as u8));
+            expect(HeapSize(GetProcessHeap(), 0, p) == size);
+            let before = p.cast::<*mut u8>().read();
+            free(p);
+            before
+        }
+    }
+    // SAFETY: the heap's own blocks, within their sizes.
+    unsafe {
+        // Hundreds of a size, some freed and used again for others.
+        let mut last = [null_mut(); 4];
+        const SIZES: [usize; 4] = [24, 32, 40, 100];
+        for round in 0..3 {
+            for (last, size) in last.iter_mut().zip(SIZES) {
+                for _ in 0..200 {
+                    let p = calloc(1, size);
+                    expect(!p.is_null() && p.addr().is_multiple_of(16));
+                    expect((0..size).all(|n| *p.add(n) == 0));
+                    *last = fill(p, *last, size);
+                }
+                for _ in 0..200 * (round % 2) + 100 {
+                    *last = empty(*last, size);
+                }
+            }
+        }
+        // One of them grows, and what was in it goes along.
+        let p = realloc(last[1], 48);
+        expect(!p.is_null() && *p.add(31) == 32);
+        last[1] = p.cast::<*mut u8>().read();
+        free(p);
+        for (mut last, size) in last.into_iter().zip(SIZES) {
+            while !last.is_null() {
+                last = empty(last, size);
+            }
+        }
+        // What was freed is there for blocks of any size.
+        for size in [40_000, 1000, 60_000, 32] {
+            let mut last = null_mut();
+            for _ in 0..60_000 / size {
+                let p = malloc(size);
+                expect(!p.is_null());
+                last = fill(p, last, size);
+            }
+            while !last.is_null() {
+                last = empty(last, size);
+            }
+        }
+        // As much as there is, or a lot: every block is one that can be
+        // used, and the program is told when there is none.
+        for size in [1000, 32, 30_000] {
+            let mut last = null_mut();
+            for _ in 0..2_000_000 / size {
+                *_errno() = 0;
+                let p = malloc(size);
+                if p.is_null() {
+                    expect(*_errno() == 12);
+                    break;
+                }
+                last = fill(p, last, size);
+            }
+            expect(!last.is_null());
+            while !last.is_null() {
+                last = empty(last, size);
+            }
+        }
     }
 }
 
@@ -250,6 +333,7 @@ pub extern "C" fn mainCRTStartup() -> ! {
         expect(_execute_onexit_table(&mut table) == 0 && RAN.swap(0, Relaxed) == 321);
 
         // Memory.
+        heap();
         let p = calloc(10, 10);
         expect(!p.is_null() && (0..100).all(|n| *p.add(n) == 0));
         *p.add(99) = 9;

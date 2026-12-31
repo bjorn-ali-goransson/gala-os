@@ -425,6 +425,7 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
             if self.space.out_of_memory {
                 let pages = self.space.frames();
                 log!(self, "{}: out of memory: all {pages} pages in use", self.name);
+                let _ = self.space.say_holders(self.name, &mut Log(&mut *self.platform));
                 return STATUS_COMMITMENT_LIMIT;
             }
             if self.instructions >= limit {

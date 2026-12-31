@@ -186,14 +186,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
             // ThreadTimes: what ran is all its own, the kernel's share is
             // not told apart.
             1 => {
-                let ended = if exit.is_some() { EPOCH + life.ended } else { 0 };
+                let ended = if exit.is_some() { EPOCH + u64::from(life.ended) } else { 0 };
                 let mut b = [0u8; 32];
-                b[..8].copy_from_slice(&(EPOCH + life.created).to_le_bytes());
+                b[..8].copy_from_slice(&(EPOCH + u64::from(life.created)).to_le_bytes());
                 b[8..16].copy_from_slice(&ended.to_le_bytes());
-                b[24..].copy_from_slice(&life.ran.to_le_bytes());
+                b[24..].copy_from_slice(&u64::from(life.ran).to_le_bytes());
                 self.answer(out, room, returned, &b)
             }
-            9 => self.answer(out, room, returned, &life.start.to_le_bytes()),
+            9 => self.answer(out, room, returned, &u64::from(life.start).to_le_bytes()),
             12 => {
                 let last = self.threads.iter().flatten().count() == 1;
                 self.answer(out, room, returned, &flag(last))

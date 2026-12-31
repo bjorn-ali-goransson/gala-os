@@ -15,6 +15,11 @@ use shot::Tiles;
 
 const ALL: Rect = Rect::new(-0x7fff, -0x7fff, 0x7fff, 0x7fff);
 
+/// A point as figures take them.
+fn short(&(x, y): &(i32, i32)) -> (i16, i16) {
+    (x as i16, y as i16)
+}
+
 /// Draws with as many pages as `room` says.
 struct Desk {
     gfx: Gfx<'static>,
@@ -188,8 +193,14 @@ fn shapes_do_not_depend_on_the_clip() {
             match kind {
                 0 => p.rectangle(&a, r, style),
                 1 => p.ellipse(&a, r, style),
-                2 => p.polygon(&a, &points, style),
-                _ => p.lines(&a, &points, false, 5, style.width),
+                2 => p.polygon(&a, &points.iter().map(short).collect::<Vec<_>>(), style),
+                _ => p.lines(
+                    &a,
+                    &points.iter().map(short).collect::<Vec<_>>(),
+                    false,
+                    5,
+                    style.width,
+                ),
             }
         };
         whole.draw(|p| figure(p, ALL));
@@ -241,7 +252,8 @@ fn a_blit_shares_tiles() {
     let mut desk = Desk::new(PAGES);
     let back = desk.gfx.bitmap(640, 400).unwrap();
     let b = desk.gfx.area(back, ALL).unwrap();
-    for n in 0..100 {
+    // (Few enough for one page: with more, equal tiles would become one.)
+    for n in 0..20 {
         desk.draw(|p| p.fill(&b, Rect::new(n * 6, n * 4, n * 6 + 5, n * 4 + 3), 1));
     }
     let drawn = desk.gfx.live();
@@ -256,6 +268,39 @@ fn a_blit_shares_tiles() {
 }
 
 /// Without RAM a figure is left out, and that is counted.
+/// A board of equal squares, each drawn by itself: once the tiles there are
+/// have run out, equal ones are one, and only then another page is asked for.
+#[test]
+fn equal_tiles_are_one() {
+    let mut desk = Desk::new(3);
+    assert_eq!(desk.gfx.bitmap(640, 464), Some(1));
+    let mut plain = [Plain::new((640, 464)), Plain::new((640, 464))];
+    for round in 0..3 {
+        for s in 0..2 {
+            let area = desk.gfx.area(s, ALL).unwrap();
+            for n in 0..20 * 14 {
+                let (x, y) = (n % 20 * 32, n / 20 * 32);
+                let colour = (2 + (n + round) % 5) as u8;
+                desk.draw(|p| p.fill(&area, Rect::new(x, y, x + 31, y + 31), colour));
+                desk.draw(|p| p.fill(&area, Rect::new(x + 5, y + 3, x + 9, y + 20), 1));
+                for (dx, dy) in (0..31 * 31).map(|n| (n % 31, n / 31)) {
+                    let inner = (5..9).contains(&dx) && (3..20).contains(&dy);
+                    let c = if inner { 1 } else { colour };
+                    plain[s].put(ALL, x + dx, y + dy, c);
+                }
+            }
+            desk.gfx.consistent().unwrap();
+            let bad = desk.pixels(s).iter().zip(&plain[s].pixels).position(|(a, b)| a != b);
+            let said = (desk.gfx.refused, desk.gfx.live(), desk.gfx.joined);
+            assert_eq!(bad, None, "round {round}, surface {s}, {said:?}");
+        }
+    }
+    desk.shown();
+    // 1,120 tiles and more a surface, of a few dozen kinds, and 76 that say
+    // where the bitmap's are.
+    assert_eq!((desk.gfx.refused, desk.tiles.0.len()), (0, 3));
+}
+
 #[test]
 fn no_ram_is_no_harm() {
     for room in 0..3 {
@@ -293,8 +338,18 @@ fn far_coordinates_are_harmless() {
         desk.draw(|p| match n % 6 {
             0 => p.ellipse(&a, r, style),
             1 => p.rectangle(&a, r, style),
-            2 => p.polygon(&a, &[(r.left, r.top), (r.right, r.bottom), (r.top, r.left)], style),
-            3 => p.lines(&a, &[(r.left, r.top), (r.right, r.bottom)], true, 1, style.width),
+            2 => p.polygon(
+                &a,
+                &[(r.left, r.top), (r.right, r.bottom), (r.top, r.left)].map(|p| short(&p)),
+                style,
+            ),
+            3 => p.lines(
+                &a,
+                &[(r.left, r.top), (r.right, r.bottom)].map(|p| short(&p)),
+                true,
+                1,
+                style.width,
+            ),
             4 => p.blit(&a, r, 0, (r.bottom, r.right)),
             _ => p.text(&a, (r.left, r.top), (&FACES[4], true), (1, Some(0)), &[0xffff; 9]),
         });

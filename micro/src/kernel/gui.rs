@@ -132,6 +132,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 self.gui.gfx.held(),
                 self.space.used()
             );
+            self.say_memory();
         }
         Ok(())
     }
@@ -172,7 +173,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
             }
             for (n, p) in (0..u64::from(count)).zip(&mut points) {
                 let v = self.get_u64(data.wrapping_add(8 * n))?;
-                let near = |v: u32| Some(v as i32).filter(|v| (-FAR..=FAR).contains(v));
+                let near =
+                    |v: u32| Some(v as i32).filter(|v| (-FAR..=FAR).contains(v)).map(|v| v as i16);
                 *p = near(v as u32).zip(near((v >> 32) as u32)).ok_or(STATUS_INVALID_PARAMETER)?;
             }
         }
@@ -295,9 +297,11 @@ impl<'a, P: Platform> Kernel<'a, P> {
         }
         let gfx = &self.gui.gfx;
         let (pages, live, refused) = (gfx.held(), gfx.most, gfx.refused);
+        let joined = gfx.joined;
         log!(
             self,
-            "{}: picture {:08x}: {live} tiles at most in {pages} pages, {refused} refused",
+            "{}: picture {:08x}: {live} tiles at most in {pages} pages, {refused} refused, \
+             {joined} equal to another",
             self.name,
             self.gui.gfx.digest()
         );

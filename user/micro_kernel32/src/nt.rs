@@ -37,6 +37,7 @@ services! {
     0x35 gm_directory fn query_directory(h: usize, event: usize, apc: usize, context: usize,
         iosb: *mut Iosb, out: *mut u8, length: u32, class: u32, single: u8,
         pattern: *const UnicodeString, restart: u8);
+    0x36 gm_system fn query_system(class: u32, out: *mut u32, length: u32, returned: *mut u32);
     0x46 gm_yield fn yield_execution();
     0x49 gm_volume fn query_volume(h: usize, iosb: *mut Iosb, out: *mut u8, length: u32,
         class: u32);
@@ -60,6 +61,37 @@ mod windows {
 
 pub const PROCESS: usize = usize::MAX;
 pub const THREAD: usize = usize::MAX - 1;
+
+/// NtAllocateVirtualMemory of the process itself, readable and writable.
+pub fn allocate_at(base: &mut usize, size: &mut usize, kind: u32) -> bool {
+    // SAFETY: the two are the kernel's to read and write.
+    unsafe { allocate(PROCESS, base, 0, size, kind, 4) >> 31 == 0 }
+}
+
+/// NtFreeVirtualMemory(MEM_DECOMMIT).
+pub fn decommit(mut base: usize, mut size: usize) -> bool {
+    // SAFETY: as above; the caller has nothing there any more.
+    unsafe { free(PROCESS, &mut base, &mut size, 0x4000) >> 31 == 0 }
+}
+
+/// The pages of RAM nobody has: SYSTEM_PERFORMANCE_INFORMATION's
+/// AvailablePages.
+pub fn available_pages() -> usize {
+    let mut info = [0u32; 0x158 / 4];
+    // SAFETY: a buffer of that size.
+    let status = unsafe { query_system(2, info.as_mut_ptr(), 0x158, core::ptr::null_mut()) };
+    if status >> 31 == 0 { info[0x2c / 4] as usize } else { usize::MAX }
+}
+
+/// Says in the kernel's log that `what` told the program there is no RAM for
+/// `size` bytes: no gap, but the reason for whatever it does next.
+pub fn no_ram(what: &str, size: usize) {
+    // SAFETY: the kernel reads `what`.
+    unsafe { record_missing(what.as_ptr(), what.len(), NO_RAM, size as u64) };
+}
+
+/// GalaRecordMissing's code for it (`micro/src/kernel/exception.rs`).
+const NO_RAM: u32 = 0x100;
 
 /// IO_STATUS_BLOCK.
 #[repr(C)]

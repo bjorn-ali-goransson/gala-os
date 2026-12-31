@@ -294,7 +294,9 @@ fn mines_with_too_little_ram() {
     for pages in [20, 34, 38, 41, 44, 47, 60] {
         let (outcome, board) = mines(pages, &["q"]);
         let kind = if outcome.status != 0 {
-            assert!(board.log.contains("out of memory") || board.log.contains("not started"));
+            // Told that there is none by its heap, it ends itself.
+            let why = ["no RAM for ", "out of memory", "not started"];
+            assert!(why.iter().any(|w| board.log.contains(w)), "{pages}: {}", board.log);
             0
         } else if board.log.contains("no RAM for a part of the picture") {
             assert!(!board.log.contains(", 0 refused"), "{}", board.log);
@@ -306,6 +308,29 @@ fn mines_with_too_little_ram() {
         kinds[kind] += 1;
     }
     assert!(kinds.iter().all(|&n| n > 0), "{kinds:?}");
+}
+
+/// The largest of the game's own boards, 30 by 16 with 99 mines, on the
+/// board's RAM: with pages to spare, as the game made from the menu and as
+/// the one the program starts with, and with nothing of its picture missing.
+#[test]
+fn the_largest_board() {
+    let click = |b: u32, x: u32, y: u32| format!("\x1b[<{b};{x};{y}M\x1b[<{b};{x};{y}m");
+    let clicks = [click(0, 320, 210), click(2, 284, 107), click(0, 303, 107)];
+    let clicks = clicks.map(|c| &*c.leak());
+    let menu = ["\x1b[21~", "t", "\x1b[B\x1b[B\x1b[B\x1b[B", "\r", clicks[0]];
+    for (game, keys) in [("30x16n99#gala", &clicks[..]), (demo::MINES.args[0], &menu)] {
+        let mut board = Board::new(keys);
+        let outcome = run_on(&mut board, PAGES, "mines.exe", MINES, game);
+        assert_eq!(outcome.gaps, 0, "{}", board.log);
+        assert!(board.log.contains(", 0 refused"), "{}", board.log);
+        assert!(!board.log.contains("no RAM for"), "{}", board.log);
+        println!("{game}: {} of {PAGES} pages", outcome.pages);
+        assert!(outcome.pages + 6 <= PAGES, "{} pages", outcome.pages);
+        // Each click shows something, and the first opens squares: a blue 1.
+        assert!(board.shots.windows(2).all(|w| w[0] != w[1]));
+        assert!(board.shots.last().unwrap().iter().filter(|&&c| c == 0x00f).count() > 100);
+    }
 }
 
 /// Tiles take the page frames that translated code is in before anything

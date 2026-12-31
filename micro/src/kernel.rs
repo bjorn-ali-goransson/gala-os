@@ -265,8 +265,8 @@ enum Body {
     Timer {
         auto: bool,
         signaled: bool,
-        due: Option<u64>,
-        period: u64,
+        due: Option<Moment>,
+        period: Moment,
     },
     Thread {
         tid: u32,
@@ -293,10 +293,29 @@ enum Body {
 /// What a thread's object still tells after its end; times since the start.
 #[derive(Clone, Copy, Default)]
 struct Life {
-    start: u64,
-    created: u64,
-    ended: u64,
-    ran: u64,
+    start: Moment,
+    created: Moment,
+    ended: Moment,
+    ran: Moment,
+}
+
+/// A time since the start, or a length of time, as the many objects keep
+/// it: 48 bits, which are 325 days, and later is as late as that. (And where
+/// a thread starts: every address of a program's fits.)
+#[derive(Clone, Copy, Default)]
+struct Moment([u16; 3]);
+
+impl From<u64> for Moment {
+    fn from(t: u64) -> Self {
+        let t = t.min((1 << 48) - 1);
+        Moment([t as u16, (t >> 16) as u16, (t >> 32) as u16])
+    }
+}
+
+impl From<Moment> for u64 {
+    fn from(Moment(t): Moment) -> Self {
+        t.iter().rfold(0, |all, &part| all << 16 | u64::from(part))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -705,9 +724,18 @@ impl<'a, P: Platform> Kernel<'a, P> {
         // Its start address is in RAX (what NtCreateThread's callers give
         // RtlUserThreadStart).
         let start = thread.cpu.gpr[RAX];
-        let life = Life { start, created: self.space.now, ..Life::default() };
+        let life = Life { start: start.into(), created: self.space.now.into(), ..Life::default() };
         self.objects[usize::from(object)].body = Body::Thread { tid, exit: None, life };
         Ok(tid)
+    }
+
+    /// Who has the RAM, for the log.
+    fn say_memory(&mut self) {
+        let _ = self.space.say_holders(self.name, &mut Log(self.platform));
+        #[cfg(feature = "graphics")]
+        if let held @ 1.. = self.pages().0 - self.space.used() {
+            log!(self, "{}: {held} pages: its picture", self.name);
+        }
     }
 
     // --- The scheduler -----------------------------------------------------
@@ -725,6 +753,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                     self.name,
                     self.space.frames()
                 );
+                self.say_memory();
                 return STATUS_COMMITMENT_LIMIT;
             }
             if self.instructions >= self.limit {
@@ -766,12 +795,12 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let mut soonest = |t: u64| next = Some(next.map_or(t, |n| n.min(t)));
         for i in 0..MAX_OBJECTS {
             if let Body::Timer { signaled, due: Some(at), period, .. } = &mut self.objects[i].body {
-                let (at, period) = (*at, *period);
+                let (at, period) = (u64::from(*at), u64::from(*period));
                 if at <= now {
                     *signaled = true;
                     let again = (period != 0).then(|| at + ((now - at) / period + 1) * period);
                     if let Body::Timer { due, .. } = &mut self.objects[i].body {
-                        *due = again;
+                        *due = again.map(Moment::from);
                     }
                     again.into_iter().for_each(&mut soonest);
                     self.signaled(i as u8);
@@ -804,7 +833,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self.instructions += thread.cpu.stats.retired - before;
         self.space.now = self.platform.now();
         if let Body::Thread { life, .. } = &mut self.objects[object].body {
-            life.ran += self.space.now.saturating_sub(begun);
+            let ran = u64::from(life.ran) + self.space.now.saturating_sub(begun);
+            life.ran = ran.into();
         }
         match exit {
             Exit::Budget => {}
@@ -1133,7 +1163,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let Some(t) = self.threads[i].take() else { return };
         if let Body::Thread { exit, life, .. } = &mut self.objects[usize::from(t.object)].body {
             *exit = Some(status);
-            life.ended = self.space.now;
+            life.ended = self.space.now.into();
         }
         // It is ours and whole, so this does not fail.
         let _ = self.space.free(t.teb, 0, 0x8000);
@@ -1327,7 +1357,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
                     return Err(STATUS_INVALID_PARAMETER_4);
                 }
                 let auto = a3 as u32 == 1;
-                let body = Body::Timer { auto, signaled: false, due: None, period: 0 };
+                let body =
+                    Body::Timer { auto, signaled: false, due: None, period: Moment::default() };
                 self.create(a0, a1 as u32, a2, body).into()
             }
             0x3c => {

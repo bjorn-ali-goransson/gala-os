@@ -72,6 +72,7 @@ const MEM_RESET: u32 = 0x8_0000;
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 
 use crate::kernel::status::*;
+use core::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -287,6 +288,38 @@ impl<'a> Space<'a> {
     /// Page frames in use now; those of translated code are not.
     pub fn used(&self) -> usize {
         self.used
+    }
+
+    /// Who holds the frames in use, a line for each: an allocation or a view
+    /// by its address, and at the end the files that no view shows.
+    pub fn say_holders(&self, name: &str, log: &mut dyn fmt::Write) -> fmt::Result {
+        let mut left = self.used;
+        for (n, s) in self.segs().iter().enumerate() {
+            if self.segs()[..n].iter().any(|o| o.alloc == s.alloc) {
+                continue;
+            }
+            let (what, store) = match s.kind {
+                Kind::Private => ("its memory", None),
+                Kind::Data { store, .. } => ("a view", Some(store)),
+                Kind::Image { store } => ("an image", Some(store)),
+                Kind::Elf => ("the program", None),
+            };
+            let held = self.owner.iter().filter(|&&o| match store::store_of(o) {
+                _ if o == 0 || o == CODE => false,
+                None => self.seg(o).is_some_and(|o| o.alloc == s.alloc),
+                of => of == store,
+            });
+            let held = held.count().min(left);
+            left -= held;
+            if held > 0 {
+                let at = u64::from(s.alloc) << 12;
+                write!(log, "micro: {name}: {held} pages: {what} at {at:#x}\r\n")?;
+            }
+        }
+        if left > 0 {
+            write!(log, "micro: {name}: {left} pages: files\r\n")?;
+        }
+        Ok(())
     }
 
     // --- Segments ------------------------------------------------------
@@ -540,8 +573,15 @@ impl<'a> Space<'a> {
         let committed = if wanted & MEM_COMMIT != 0 { protect } else { 0 };
         if wanted == MEM_RESET {
             let start = (base >> 12) as u32;
-            if !base.is_multiple_of(PAGE as u64) || self.in_one_allocation(start, end).is_none() {
-                return Err(STATUS_CONFLICTING_ADDRESSES);
+            let there = self.in_one_allocation(start, end);
+            let there = there.filter(|_| base.is_multiple_of(PAGE as u64));
+            let there = there.ok_or(STATUS_CONFLICTING_ADDRESSES)?;
+            // Nobody needs the bytes any more: the frames are free, and the
+            // pages, still committed, zeros.
+            if there.kind == Kind::Private && there.alloc != KUSER {
+                self.code_changes(start, end);
+                self.drop_frames(start, end);
+                self.forget_translations();
             }
             return Ok((base, u64::from(end - start) << 12));
         }

@@ -71,8 +71,10 @@ pub fn runs(programs: &[String]) -> Vec<(String, String)> {
     runs
 }
 
-/// What must be left of the kernel's stack.
-const STACK_SPARE: u64 = 2048;
+/// What must be left of the kernel's stack after every run, the tests' and
+/// the demonstration's: room for the paths no run takes, and for a change
+/// to be seen here before it is one too many.
+const STACK_SPARE: u64 = 5 * 1024;
 
 /// What `GALA_MICRO_FAULT` (micro/src/board/mod.rs) breaks, and what the
 /// kernel must say of it.
@@ -428,6 +430,19 @@ pub fn stack(log: &str) -> Option<(u64, u64)> {
     Some((words.next()?.parse().ok()?, words.nth(1)?.parse().ok()?))
 }
 
+/// Whether the kernel's stack had room left at its fullest. (One that has
+/// none is the board's own report, STACK OVERFLOW: this is long before.)
+pub fn stack_room(log: &str) -> Result {
+    let (used, size) = stack(log).ok_or("the kernel did not say what its stack took")?;
+    if used + STACK_SPARE > size {
+        return Err(format!(
+            "the kernel's stack held {used} of {size} bytes: less than {STACK_SPARE} are left \
+             (micro/sections.ld, BOARD_PAGES in micro/src/lib.rs)"
+        ));
+    }
+    Ok(())
+}
+
 /// Whether every program printed its ok line and exited 0, or what did not.
 pub fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
     let mut rest = log;
@@ -464,12 +479,7 @@ pub fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
         }
         rest = &rest[at + 1..];
     }
-    let (used, size) = stack(log).ok_or("the kernel did not say what its stack took")?;
-    if used + STACK_SPARE > size {
-        return Err(format!(
-            "the kernel's stack is too nearly full: {used} of {size} bytes (micro/sections.ld, BOARD_PAGES in micro/src/lib.rs)"
-        ));
-    }
+    stack_room(log)?;
     match status {
         Some(0) => Ok(()),
         None => Err(format!("the emulator did not end: stopped after {} s", LIMIT.as_secs())),
@@ -606,6 +616,9 @@ micro: 2 programs ran, 0 failed\r
         assert_eq!(check(PASS, Some(0), &programs), Ok(()));
         assert_eq!(end(PASS, "vm_test.exe").unwrap().numbers, [43475, 33, 333, 19]);
         assert_eq!(stack(PASS), Some((200, 9000)));
+        assert!(stack_room(PASS).is_ok());
+        assert!(stack_room(&PASS.replace("200 of 9000", "4000 of 9000")).is_err());
+        assert!(stack_room("").is_err());
 
         fails(PASS, Some(1), "status 1");
         fails(PASS, None, "did not end");
