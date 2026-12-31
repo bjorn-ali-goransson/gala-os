@@ -94,22 +94,23 @@ emulator, with the interpreter alone and as it is:
 
 | | interpreted | translated |
 |---|---|---|
-| Edit: start | 1983 ms | 535 ms |
+| Edit: start | 1983 ms | 536 ms |
 | 26 letters, one after the other | 1097 ms | 123 ms |
 | Enter | 1161 ms | 111 ms |
-| Alt+F, the File menu | 1871 ms | 183 ms |
-| s, save | 1482 ms | 146 ms |
+| Alt+F, the File menu | 1871 ms | 184 ms |
+| s, save | 1482 ms | 147 ms |
 | Ctrl+Q | 247 ms | 48 ms |
-| vi: start | 215 ms | 140 ms |
-| O, a new line | 87 ms | 30 ms |
-| 35 letters | 1949 ms | 335 ms |
-| ESC | 60 ms | 10 ms |
-| :wq, Enter | 104 ms | 32 ms |
+| vi: start | 215 ms | 142 ms |
+| O, a new line | 87 ms | 31 ms |
+| 35 letters | 1949 ms | 350 ms |
+| ESC | 60 ms | 11 ms |
+| :wq, Enter | 104 ms | 33 ms |
 
 More than half of what is left goes into code that runs for the first time:
 decoding and translating it. Programs that end after a few thousand
-instructions gain nothing, and take up to 8 ms more than with the
-interpreter in RAM, whose 25 KB the translator has now. The slowest cases
+instructions gain nothing, and take some milliseconds more than with the
+interpreter in RAM (thread_test 205 instead of 182), whose place the
+translator has now. The slowest cases
 are programs that write to their own code or across pages all the time.
 
 ## The parts
