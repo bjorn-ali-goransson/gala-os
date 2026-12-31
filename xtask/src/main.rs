@@ -11298,6 +11298,33 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // usb_serial with each port's letting go held 300 ms between its
+        // claim and its names' removal (`failpoint=serial_gone:delay:300`):
+        // the program sees the adapter gone (ClearCommError failing)
+        // only once SERIALCOMM, SetupAPI and the DOS name no longer have
+        // it, however late the removal comes (ARCHITECTURE "Serial
+        // ports", unplugged).
+        name: "usb_serial_slow_gone",
+        cmdline: "qemu_exit events=usb,serial failpoint=serial_gone:delay:300 run=serial_test.exe args=COM3%20hotplug",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "usb: serial: FTDI on port",
+            "serial_test: unplugging COM3",
+            "serial: COM3: its adapter is gone: its names go first, then its requests fail",
+            "serial: COM3: letting go held 300 ms (failpoint serial_gone)",
+            "serial: COM3: \\Device\\USBSER000 removed from SERIALCOMM",
+            "removed from the Plug and Play tree",
+            "serial: COM3: \\Device\\USBSER000 and \\??\\COM3 unlinked",
+            "serial: COM3: the device is gone",
+            "serial_test: info after the unplug ClearCommError fails with 22",
+            "serial_test: COM3 gone; plugging it back",
+            "serial_test: info answer GALA SERIAL AGAIN\\x0a",
+            "serial_test: ok",
+            "exited with status 0x00000000",
+            "failpoint: serial_gone 1 checked, 1 delayed by 300 ms",
+        ],
+    },
+    Scenario {
         // WF layer 2: wlanapi as a program sees it, over the simulated
         // adapter (`wlan=sim`: kernel/src/nt/wlan/). Read-only: open,
         // enumerate, query, scan and its notification, lists, close.
@@ -21571,6 +21598,7 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("usb_dhcp_link", "dhcp_link_test"),
     ("usb_hub_hotplug", "nic_hotplug_test"),
     ("usb_serial", "serial_test"),
+    ("usb_serial_slow_gone", "serial_test"),
     ("presenter_size", "metrics_test"),
     ("hook_match_test", "hook_test"),
     ("closewin_altf4", "closewin_test"),
@@ -22989,6 +23017,7 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("usb_dhcp_link", "needs xHCI and a USB network adapter"),
     ("nic_hotplug_test", "needs xHCI and a USB network adapter, unplugged through QEMU's monitor"),
     ("usb_serial", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
+    ("usb_serial_slow_gone", "needs xHCI and QEMU's usb-serial, unplugged through QEMU's monitor"),
     (
         "lx_serial",
         "a serial port (QEMU's second 16550 and xtask's peer on it); gala-um has no ports",
@@ -30781,6 +30810,7 @@ const LINK_STEPS: &[(&str, &[(&str, &str)])] = &[
     ("nic_hotplug_test", NIC_HOTPLUG_STEPS),
     ("usb_hub_hotplug", USB_HUB_HOTPLUG_STEPS),
     ("usb_serial", USB_SERIAL_STEPS),
+    ("usb_serial_slow_gone", USB_SERIAL_STEPS),
     ("multi_nic_test", MULTI_NIC_STEPS),
 ];
 
@@ -30830,7 +30860,7 @@ const SERIAL_SCENARIOS: &[&str] = &["serial_test", "lx_serial", "amd_iommu_seria
 /// Scenarios whose machine has a USB serial adapter, QEMU's usb-serial
 /// (an FTDI FT232: `USB_SERIAL_DEVICE`) on its own xHCI controller,
 /// whose chardev is xtask's serial peer (`SerialPeer`).
-const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial", "lx_usb_serial"];
+const USB_SERIAL_SCENARIOS: &[&str] = &["usb_serial", "usb_serial_slow_gone", "lx_usb_serial"];
 
 /// The adapter of USB_SERIAL_SCENARIOS on the peer's chardev: device
 /// `ser0` (`USB_SERIAL_STEPS` unplugs it and plugs it in again).

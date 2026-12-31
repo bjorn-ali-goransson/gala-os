@@ -3368,6 +3368,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
 | `failpoint=<point>:<mode>:<n>[,...]` | fault injection while the `start=`/`run=` programs run (debug builds; "Fault injection"). Points `heap`, `frame`, `disk_io`, `net_tx`, `pageout`; modes `every:<n>` (the n-th, 2n-th, ... occurrence fails), `nth:<n>` (only the n-th), `random:<per-mille>` (from `failseed=`). Example: `failpoint=heap:every:97,net_tx:random:50` |
 | `failpoint=disk_io:delay:<ms>` | added latency: each disk request waits that long first, nothing fails (debug builds; R7) |
+| `failpoint=serial_gone:delay:<ms>` | a widened window: each serial port whose adapter went waits that long between being claimed and its names' removal, nothing fails (debug builds; `usb_serial_slow_gone`) |
 | `failpoint=unix_wait:spin:<ms>` | a widened window: each AF_UNIX wait that would block spins that long (1-1000) before its `prepare` and again after it, interrupts on, nothing fails (debug builds; `onecpu_lx_unix_wait`) |
 | `failseed=<n>` | seed of the `random` failpoints (default 0): the same seed fails the same occurrences |
 | `failtrace` | log each injected failure with a backtrace (`cargo xtask symbolize` resolves it) |
@@ -15495,9 +15496,25 @@ The keys' names and values are worked out apart from the registry
 not opened (programs open `\\.\COMn`).
 
 **Unplugged.** When the adapter goes (the `usb` thread says so, or a
-request of the poll finds it gone first) the port is marked gone: its
-device and link are unlinked, its SERIALCOMM value removed, every
-waiter woken; an open handle stays open, and every request on it
+request or the poll finds it gone first: `Failure::Gone`) the port is
+let go (`let_go`). **Invariant: its names go before anything says the
+adapter is gone**, as on Windows, where a program that sees a device
+removed no longer finds it: the port is claimed (`leaving`), its
+SERIALCOMM value removed, its Plug and Play entry, then its device and
+link unlinked, and only then is it marked gone and every waiter woken.
+Every path that can see the adapter gone first goes through it before
+it answers: each request (read, write, flush, IOCTL, an overlapped
+start, a Linux descriptor's take) and each completion
+(`let_go_if_lost`), and the `serial` thread lets go before it completes
+the requests its poll ended; one that finds another thread letting the
+port go waits on the port until it is gone. Logged `serial: COMn: its
+adapter is gone: its names go first, then its requests fail`, `...
+removed from SERIALCOMM`, `... removed from the Plug and Play tree`,
+`... and \??\COMn unlinked`, `the device is gone`; scenario
+`usb_serial_slow_gone` holds each letting go 300 ms after its claim
+(`failpoint=serial_gone:delay:300`), which without the order makes
+serial_test find COM3 still in SERIALCOMM every time. An open handle
+stays open, and every request on it
 (read, write, flush, IOCTL, WaitCommEvent) fails with
 STATUS_INVALID_DEVICE_STATE (`transport::GONE`; kernel32 says
 ERROR_BAD_COMMAND), the close succeeds. New opens of the name fail with
@@ -29949,6 +29966,7 @@ the caller then fails as it would for real.
 | `net_tx` | the transmit tokens of virtio-net and the loopback device | the packet is dropped (TCP retransmits) |
 | `pageout` | each write of a batch of pages to the page file (`nt::pagefile`) | the write fails as the disk's would: the batch stays in memory, its slots free again (`pagefile_fail`) |
 | `unix_wait` | each AF_UNIX wait that would block (`lx::unix::wait_on`) | nothing fails: `spin` mode only, `failpoint::spin_ms` |
+| `serial_gone` | each serial port let go (`nt::serial::let_go`), between its claim and its names' removal | nothing fails: `delay` mode only (`usb_serial_slow_gone`) |
 
 - **Syntax**: kernel command line `failpoint=<point>:<mode>:<n>[,...]`,
   `failseed=<n>`, `failtrace`; gala-um takes `um --failpoint=...
@@ -29957,9 +29975,10 @@ the caller then fails as it would for real.
   point, occurrence number) mod 1000 is below p: no state but the
   counter, so a run repeats from its seed as far as the order of
   occurrences repeats; threads on several CPUs may reorder them), and
-  `delay:<ms>` (`disk_io` only, at most 10000: nothing fails, each
-  request first waits `ms` of real time; scenario
-  `failpoint_disk_delay`, persist_test on a slow disk), and `spin:<ms>`
+  `delay:<ms>` (`disk_io` and `serial_gone` only, at most 10000:
+  nothing fails, each request first waits `ms` of real time; scenarios
+  `failpoint_disk_delay`, persist_test on a slow disk, and
+  `usb_serial_slow_gone`), and `spin:<ms>`
   (`unix_wait` only, 1 to 1000: nothing fails, each wait spins `ms` of
   real time before `prepare` and again after it, interrupts on, so a
   peer's change lands while the waiter runs and the timer preempts it

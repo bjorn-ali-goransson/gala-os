@@ -7068,7 +7068,10 @@ sweep about 3,500). A failed run's whole log is in
 `target/failed/fault-<program>-<rule>-<seed>.log`. In QEMU: the
 `failpoint_*` boot scenarios, `pagefile_fail` (`pageout:nth:1`: the
 page file's first write fails) and `onecpu_lx_unix_wait` (and its twin:
-`unix_wait:spin:30` widens every AF_UNIX wait on one CPU), or `failpoint=heap:every:97 failseed=7` on
+`unix_wait:spin:30` widens every AF_UNIX wait on one CPU),
+`usb_serial_slow_gone` (`serial_gone:delay:300` holds a serial port's
+letting go, so a program that sees its adapter gone too early finds it
+still in SERIALCOMM every time), or `failpoint=heap:every:97 failseed=7` on
 any command line (debug builds). Add a program to `FAULT_PROGRAMS` once
 its sweep passes.
 
