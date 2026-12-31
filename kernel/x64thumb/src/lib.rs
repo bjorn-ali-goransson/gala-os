@@ -19,8 +19,10 @@
 //!
 //! **What leads to a block**: `heads`, a hash table of chains through the
 //! blocks; branches patched to lead from block to block (LINK); and
-//! `Context::jumps`, for indirect jumps. When blocks go, `rebuild` goes
-//! over those that stay and takes back every branch to one that is gone.
+//! `Context::jumps`, for indirect jumps. When frames go, `rebuild` goes
+//! over the blocks that stay and takes back every branch to one that is
+//! gone; a block whose bytes were written (`Jit::written`) stays where it
+//! is, as a branch to the one that is made next for its address.
 //!
 //! **Isolation.** Generated code reaches the guest's memory through pages
 //! the platform found the access allowed for, at offsets compared with
@@ -359,7 +361,8 @@ impl Jit {
     }
 
     /// The program's bytes [addr, addr + len) were written: code made of
-    /// them goes.
+    /// them goes. What leads to such a block may stay: the block begins with
+    /// a way out to its own address now.
     pub fn written(&mut self, pool: &mut [Page], addr: u64, len: usize) {
         let end = addr.wrapping_add(len as u64);
         let has = |rip: u64| {
@@ -370,15 +373,24 @@ impl Jit {
             return;
         }
         let mut gone = 0;
-        for i in 0..self.count {
-            let Some(page) = pool.get_mut(self.nth(i)) else { continue };
+        for i in self.empty..self.count {
+            let frame = self.nth(i);
+            let Some(page) = pool.get_mut(frame) else { continue };
             let mut at = 8;
             while at < usize::from(half(page, 0)) {
                 let rip = rip_of(page, at);
                 let (exits, len) = (half(page, at + EXITS), half(page, at + LEN));
                 let span = u64::from(half(page, at + SPAN) & 0x3ff);
                 if exits & GONE == 0 && rip < end && rip + span > addr {
-                    put(page, at + EXITS, exits | GONE);
+                    // (Never GONE alone: before the entry that would be half
+                    // a NOP, which `link` takes for a place to write.)
+                    put(page, at + EXITS, exits | GONE | 1);
+                    let entry = at + HEADER;
+                    let from = self.pool + (frame * PAGE + entry + 4) as u32;
+                    let bl = branch(self.thunk(LINK).wrapping_sub(from) as i32, true);
+                    for (i, h) in [bl[0], bl[1], 0].into_iter().enumerate() {
+                        put(page, entry + 2 * i, h);
+                    }
                     gone += 1;
                 }
                 at += usize::from(len).next_multiple_of(8).max(8);
@@ -386,7 +398,8 @@ impl Jit {
         }
         if gone != 0 {
             self.stats.written += gone;
-            self.rebuild(pool);
+            // The one that runs may be one of them.
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -395,8 +408,8 @@ impl Jit {
         self.frames[(usize::from(self.first) + usize::from(i)) % FRAMES].into()
     }
 
-    /// Blocks went, those marked and those of frames without: nothing leads
-    /// to them any more.
+    /// Frames lost their blocks: nothing leads to them any more, nor to those
+    /// that `written` marked.
     fn rebuild(&mut self, pool: &mut [Page]) {
         self.heads = [0; HEADS];
         self.generation = self.generation.wrapping_add(1);
@@ -470,7 +483,10 @@ impl Jit {
             let (frame, at) = place(b);
             let page = pool.get(frame)?;
             // (The lower half tells nearly always.)
-            if word(page, at + RIP) == rip as u32 && rip_of(page, at) == rip {
+            if word(page, at + RIP) == rip as u32
+                && rip_of(page, at) == rip
+                && half(page, at + EXITS) & GONE == 0
+            {
                 return Some(b);
             }
             b = half(page, at + NEXT);

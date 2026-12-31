@@ -1,5 +1,6 @@
 //! The encoder against an assembler: each form, its text as assembled by
 //! llvm-mc (`-triple=thumbv8m.main-none-eabi`), and the halfwords that gave.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use x64thumb::t32::Alu::*;
 use x64thumb::t32::Asm;

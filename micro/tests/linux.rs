@@ -65,8 +65,10 @@ fn as_on_linux(name: &str, end: Option<&str>) {
         let mut cache = kept.then(CodeCache::new);
         let mut jit = translated.then(|| Box::new(Jit::new()));
         let mut processor = processor::Simulated::default();
-        let translator =
-            jit.as_mut().map(|jit| Translator { jit: &mut *jit, processor: &mut processor });
+        let translator = jit.as_mut().map(|jit| {
+            jit.cold = 0; // all of it, not what is worth it
+            Translator { jit: &mut *jit, processor: &mut processor }
+        });
         let file = std::fs::read(format!("{HERE}/../user/lx/bin/{name}{suffix}")).unwrap();
         let mut board = Board::new();
         let mut pool = vec![[0u8; PAGE]; BOARD_PAGES];

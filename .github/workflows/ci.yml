@@ -737,13 +737,13 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Clippy
         run: |
-          cargo clippy -p gala_micro -p x64emu --tests -- -D warnings
+          cargo clippy -p gala_micro -p x64emu -p x64thumb --features x64thumb/sim --tests -- -D warnings
           cargo clippy -p gala_micro --bin gala-micro --features dvi --target thumbv8m.main-none-eabi -- -D warnings
           cargo clippy --release --target x86_64-pc-windows-msvc -p micro_kernel32 -p micro_crt_test -- -D warnings
       - name: Build BusyBox from its source
         run: sh micro/busybox.sh
       - name: Tests on the host
-        run: cargo test -p gala_micro -p x64emu
+        run: cargo test -p gala_micro -p x64emu -p x64thumb --features x64thumb/sim
       - name: Every program in QEMU, then Edit and vi
         run: |
           cargo xtask micro-test

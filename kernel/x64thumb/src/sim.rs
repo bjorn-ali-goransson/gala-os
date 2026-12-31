@@ -4,6 +4,9 @@
 //! LDRD or LDM, a branch out of an IT block, a jump to an even address, an
 //! access outside of what `Memory` has. Any of those panics.
 
+// (Only tests have it.)
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 extern crate std;
 use core::mem::{offset_of, size_of};
 use std::vec::Vec;

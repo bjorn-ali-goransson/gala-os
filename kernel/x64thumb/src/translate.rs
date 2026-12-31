@@ -1256,8 +1256,8 @@ impl<'a> T<'a> {
 
     /// Stores back to what `load` opened. LR is changed.
     fn store(&mut self, size: u8, v: [Val; 2]) {
-        for i in 0..if size == 3 { 2 } else { 1 } {
-            let r = match v[i] {
+        for (i, v) in v.into_iter().take(if size == 3 { 2 } else { 1 }).enumerate() {
+            let r = match v {
                 Val::R(r) => r,
                 Val::I(i) => {
                     self.a.imm(LR, i);
@@ -1276,7 +1276,7 @@ impl<'a> T<'a> {
     }
 
     /// Two values to r2 and r3.
-    fn to_pair(&mut self, v: [Reg; 2]) {
+    fn pair(&mut self, v: [Reg; 2]) {
         let (l, h) = (self.fix(2), self.fix(3));
         self.moves2([l, h], v);
     }
@@ -1597,7 +1597,7 @@ impl<'a> T<'a> {
                     self.a.imm(h, (d.value >> 31) as u32);
                 } else {
                     let v = self.load(d, 3, false);
-                    self.to_pair(v);
+                    self.pair(v);
                 }
                 self.call(PUSH_PAIR, &[]);
                 self.moved_rsp();

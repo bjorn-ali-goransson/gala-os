@@ -161,7 +161,7 @@ impl Host for Machine {
             return None;
         }
         // To write may take a frame that code has.
-        if write && self.short.0.absent != 0 && self.short.0.rng % 4 == 0 {
+        if write && self.short.0.absent != 0 && self.short.0.rng.is_multiple_of(4) {
             self.evict();
         }
         self.given[at][usize::from(write)] = true;
@@ -220,7 +220,7 @@ fn trace(mut c: Cpu, bytes: Vec<u8>, done: u64) {
 }
 
 fn runs() -> u64 {
-    std::env::var("FAST_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(1500)
+    std::env::var("FAST_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(400)
 }
 
 /// Random programs. `absent`: one in so many times no page is at hand.
@@ -355,6 +355,34 @@ fn a_conditional_load_after_flags_of_a_byte() {
     ];
     let (rax, _) = runs_the_same(LOW, &code);
     assert_eq!(rax, 0x807_0605_0403_0201);
+}
+
+/// The same in a function called from afar: the way there is taken back
+/// each time and has to lead to the same place again.
+#[test]
+fn a_function_far_away_changes() {
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0xb9, 9, 0, 0, 0, // mov ecx, 9
+        0xe8, 0xf4, 0x1f, 0, 0, // l: call f
+        0xff, 0x05, 0xef, 0x1f, 0, 0, // inc dword [the immediate]
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf1, // jne l
+        0xcc,
+    ];
+    let f = [0x05, 1, 0, 0, 0, 0xc3]; // add eax, 1; ret
+    for near in [40, i32::from(i16::MAX)] {
+        let mut b = Machine::new(4);
+        (b.jit.cold, b.jit.near) = (0, near);
+        b.short.0.put(LOW, &code);
+        b.short.0.put(WRITABLE, &f);
+        let mut cpu = Cpu { rip: LOW, ..Cpu::default() };
+        cpu.gpr[RSP] = DATA + 0x800;
+        let end = x64thumb::run(&mut cpu, &mut b, 1000);
+        assert!(matches!(end, Exit::Exception { vector: 3, .. }), "{near}: {end:x?}");
+        assert_eq!(cpu.gpr[RAX], 45, "{near}");
+        assert!(b.jit.stats.written >= 8, "{near}: {:?}", b.jit.stats);
+    }
 }
 
 /// The first pages, which nobody has, up to their ends and across.

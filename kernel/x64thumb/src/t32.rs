@@ -38,10 +38,6 @@ impl Cond {
         use Cond::*;
         [Eq, Ne, Hs, Lo, Mi, Pl, Vs, Vc, Hi, Ls, Ge, Lt, Gt, Le]
     };
-    /// The opposite one.
-    pub fn not(self) -> Cond {
-        Self::ALL[self as usize ^ 1]
-    }
 }
 
 /// A data-processing operation, by its number in the encoding.
@@ -517,7 +513,7 @@ impl<'a> Asm<'a> {
 
     /// SP goes up by `bytes`, a multiple of 4.
     pub fn add_sp(&mut self, bytes: u16) {
-        self.n(0xb000 | bytes / 4);
+        self.n(0xb000 | (bytes / 4));
     }
 
     // --- Flags and branches --------------------------------------------------

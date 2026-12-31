@@ -64,6 +64,7 @@ fn both_ways(
         let mut host = Host { now: 0, out: Vec::new() };
         let mut kernel = Kernel::new(&mut pool, &mut host).limit(limit);
         kernel.args(args);
+        jit.cold = 0; // all of it, not what is worth it
         let translator = Translator { jit: &mut jit, processor: &mut processor };
         kernel.code(Code {
             cache: kept.then_some(&mut cache),

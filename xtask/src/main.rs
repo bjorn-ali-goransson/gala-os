@@ -5564,6 +5564,9 @@ fn unit_tests() -> Result {
     // llvm-objdump.
     run_cmd(cargo().args(["test", "--package", "x64jit"]))?;
     x64jit_check::check(&root())?;
+    // gala micro's translator: the encoder, then programs on the simulated
+    // Cortex-M33 against the interpreter.
+    run_cmd(cargo().args(["test", "--package", "x64thumb", "--features", "sim"]))?;
     if Command::new("objdump").arg("--version").output().is_ok() {
         x64emu_check::decode_check(&root(), &[])
     } else {

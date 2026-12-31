@@ -203,7 +203,7 @@ pub const FORMS: usize = 5;
 impl Form {
     pub const ALL: [Form; FORMS] = [Form::Stack, Form::Short, Form::Long, Form::Pair, Form::Const];
     /// Bytes behind the BL.
-    pub fn len(self) -> u32 {
+    pub fn bytes(self) -> u32 {
         [2, 2, 4, 2, 6][self as usize]
     }
 }
@@ -415,7 +415,7 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
             at[access(form, op) as usize] = a.at as u16;
             address(a, form, op.size().min(3));
             act(a, op, miss[usize::from(op.writes()) + usize::from(op.puts())]);
-            a.addw(LR, LR, form.len() as i32);
+            a.addw(LR, LR, form.bytes() as i32);
             a.bx(LR);
         }
     }
@@ -430,7 +430,7 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
     let mut actions = [0; OPS];
     for op in Access::ALL {
         let last = |a: &mut Asm<'_>| {
-            a.addw(3, LR, Form::Pair.len() as i32);
+            a.addw(3, LR, Form::Pair.bytes() as i32);
             a.push(1 << 3);
         };
         at[access(Form::Pair, op) as usize] = a.at as u16;
@@ -451,7 +451,7 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
             }
             ways[usize::from(size)] = a.at;
             address(a, form, size);
-            a.addw(3, LR, form.len() as i32);
+            a.addw(3, LR, form.bytes() as i32);
             a.push(1 << 3);
             // The code follows the context.
             a.alu(Add, false, 12, 12, R(CTX));

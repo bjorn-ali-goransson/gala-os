@@ -395,10 +395,9 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
 
-/// A part of a 32-bit ELF file that has bytes: where it runs, where it is
-/// loaded, and the bytes.
+/// A part of a 32-bit ELF file that has bytes: where it is loaded, and the
+/// bytes.
 struct Segment<'a> {
-    address: u32,
     load: u32,
     bytes: &'a [u8],
 }
@@ -419,7 +418,7 @@ fn segments(elf: &[u8]) -> Result<Vec<Segment<'_>>> {
             continue; // not PT_LOAD, or memory that starts as zeros
         }
         let bytes = elf.get(offset..).and_then(|b| b.get(..length)).ok_or(BAD)?;
-        segments.push(Segment { address: field(8)?, load: field(12)?, bytes });
+        segments.push(Segment { load: field(12)?, bytes });
     }
     Ok(segments)
 }
