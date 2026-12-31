@@ -382,6 +382,18 @@ jobs:
           if [ -n "$changed" ]; then
             echo "::error::the build scripts changed checked-in files (run them with Ubuntu 26.04's toolchains and commit the result):"
             echo "$changed"
+            # What differs, for a build this runner alone does otherwise:
+            # each changed file, its hash and how many bytes are not the
+            # committed ones; the files themselves are the artifact.
+            git status --porcelain -uall | cut -c4- | while read -r file; do
+              [ -f "$file" ] || continue
+              mkdir -p "target/changed/$(dirname "$file")"
+              cp "$file" "target/changed/$file"
+              sha256sum "$file"
+              git show "HEAD:$file" >target/committed 2>/dev/null || continue
+              echo "  $(cmp -l target/committed "$file" 2>/dev/null | wc -l) bytes differ, $(stat -c %s target/committed) committed, $(stat -c %s "$file") built"
+              cmp -l target/committed "$file" 2>/dev/null | head -20 || true
+            done
             exit 1
           fi
       - name: The files this runner built (when they differ)
@@ -389,9 +401,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binaries-built-on-the-runner
-          path: |
-            user/bin/
-            user/kernel32_clr_test/x86_native.dll
+          path: target/changed/
 
   # The Linux roots' Ubuntu packages, fetched once for all boot shards
   # (`cargo xtask fetch-debs`) and kept in one cache they restore: six
