@@ -2,7 +2,7 @@
 //! with the board's memory. Their expected results are Windows' own.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
-use gala_micro::kernel::{Kernel, Outcome, Platform};
+use gala_micro::kernel::{KERNEL32, Kernel, Outcome, Platform};
 use gala_micro::mem::{CodeCache, PAGE};
 
 /// A clock that moves with the interpreter's work, and jumps over idle
@@ -60,7 +60,8 @@ fn both_ways(
             kernel.cache(cache);
         }
         if let Some(file) = ntdll {
-            kernel.ntdll(file);
+            // Its startup loads kernel32 and ends a process without one.
+            kernel.ntdll(file).dll(KERNEL32);
         }
         let outcome = kernel.run(name, exe);
         (outcome, String::from_utf8_lossy(&host.out).into_owned())
@@ -205,7 +206,8 @@ fn damaged_programs_do_not_panic() {
         let mut bad = ntdll.clone();
         bad[at] ^= 0xff;
         let mut host = Host { now: 0, out: Vec::new() };
-        Kernel::new(&mut pool, &mut host).limit(50_000).ntdll(&bad).run("hello.exe", &exe);
+        let mut kernel = Kernel::new(&mut pool, &mut host).limit(50_000);
+        kernel.ntdll(&bad).dll(KERNEL32).run("hello.exe", &exe);
     }
     for len in 0..exe.len() {
         let mut host = Host { now: 0, out: Vec::new() };

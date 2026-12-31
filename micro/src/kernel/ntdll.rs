@@ -130,6 +130,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             0x7f00 => self.record_missing(a).into(),
             0x7f5c => self.report_exception(a, false).into(),
             0x7f5d => self.report_exception(a, true).into(),
+            0x7f76 => self.startup_module(a).into(),
             _ => self.unknown(number, "a system service"),
         })
     }

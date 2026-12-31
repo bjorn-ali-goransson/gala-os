@@ -90,6 +90,7 @@ const WITH_NTDLL: &[(u64, &str)] = &[
     (0x7f00, "alss"),
     (0x7f5c, "aaa"),
     (0x7f5d, "aas"),
+    (0x7f76, "alsb"),
 ];
 
 fn wild(r: &mut Rng) -> u64 {

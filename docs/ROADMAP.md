@@ -6462,15 +6462,15 @@ Next:
    the 64-bit one measured (wow64_k32_test), to confirm on a 32-bit run;
    the four PathCch stubs (PathCchAppend, PathCchCombine,
    PathCchRemoveBackslash, PathCchRemoveExtension) to implement from
-   pathcch.h's contracts, test first. kernel32 imports kernelbase as
-   Windows' does, so kernelbase is loaded with kernel32 in Windows' order
-   (`kernel32_test`: load order the program, ntdll, kernel32, kernelbase;
-   kernelbase initialized first; its SetThreadDescription found by
-   GetModuleHandle, as winpthreads looks it up); what is left is that a
-   program importing nothing gets ntdll alone, where Windows loads
-   kernel32 and kernelbase into every process but a native one (gala's
-   ntrt test programs import nothing; a real program reaches kernel32
-   through its imports).
+   pathcch.h's contracts, test first. Done: kernel32 imports kernelbase
+   as Windows' does, so kernelbase is loaded with kernel32 in Windows'
+   order (`kernel32_test`: load order the program, ntdll, kernel32,
+   kernelbase; kernelbase initialized first; its SetThreadDescription
+   found by GetModuleHandle, as winpthreads looks it up), and ntdll's
+   startup loads kernel32 into every process but a native one whatever
+   the executable imports (`noimport_test`: an empty import table, the
+   same load and initialization orders, kernel32's DllMain run). Open:
+   the native case has no test (gala has no native program yet).
 5. **The default IME window**: on Windows a thread's first window brings
    the thread's IME window (class "IME", title "Default IME"; a CBT hook
    sees its HCBT_CREATEWND too). gala makes none (user32_test counts
