@@ -61,6 +61,9 @@ impl<P: Platform> Host for Memory<'_, '_, P> {
 }
 
 /// A thread's turn of about `budget` instructions.
+// (Never a part of its caller, which it becomes in an image of Linux
+// programs alone: micro/rp2350/hot.ld names it.)
+#[inline(never)]
 pub(crate) fn run<P: Platform>(cpu: &mut Cpu, memory: &mut Memory<'_, '_, P>, budget: u64) -> Exit {
     x64thumb::run(cpu, memory, budget)
 }

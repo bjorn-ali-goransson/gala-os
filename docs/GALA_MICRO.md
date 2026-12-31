@@ -43,9 +43,10 @@ refuses an image where they, or the stack that is left, do not fit:
 
 | RAM of the demonstration | |
 |---|---|
-| Pages for the program | 420 KB |
-| Code that runs from RAM (`micro/rp2350/hot.ld`) | about 43 KB |
-| Decoded instructions | 8 KB |
+| Pages for the program | 416 KB |
+| Code that runs from RAM (`micro/rp2350/hot.ld`) | about 40 KB |
+| The translator's tables and thunks | 13 KB |
+| Decoded instructions | 2 KB |
 | The monitor: text, font, two lines | 15 KB |
 | The kernel's stack; its `Kernel`, all of the kernel's tables, is on it | 28 KB |
 
@@ -93,7 +94,18 @@ emulator, with the interpreter alone and as it is:
 
 | | interpreted | translated |
 |---|---|---|
-@@TABLE@@
+| Edit: start | 1983 ms | 535 ms |
+| 26 letters, one after the other | 1097 ms | 123 ms |
+| Enter | 1161 ms | 111 ms |
+| Alt+F, the File menu | 1871 ms | 183 ms |
+| s, save | 1482 ms | 146 ms |
+| Ctrl+Q | 247 ms | 48 ms |
+| vi: start | 215 ms | 140 ms |
+| O, a new line | 87 ms | 30 ms |
+| 35 letters | 1949 ms | 335 ms |
+| ESC | 60 ms | 10 ms |
+| :wq, Enter | 104 ms | 32 ms |
+
 More than half of what is left goes into code that runs for the first time:
 decoding and translating it. Programs that end after a few thousand
 instructions gain nothing, and take up to 8 ms more than with the
