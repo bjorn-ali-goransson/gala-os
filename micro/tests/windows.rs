@@ -262,6 +262,24 @@ fn the_demonstrations_game() {
     assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", board.log);
     assert_eq!(board.shots.len(), demo::MINES.keys.len());
     assert!(board.shots.windows(2).all(|w| w[0] != w[1]));
+    // The game's own colours, not the nearest of what others left of the 16:
+    // the squares 1, 2, 3 and a flag, by column and row.
+    let last = board.shots.last().unwrap();
+    for (what, square, colour) in [
+        ("1", (1, 2), 0x00f),
+        ("2", (3, 2), 0x070),
+        ("3", (3, 5), 0xf00),
+        ("the flag", (4, 2), 0xf00),
+    ] {
+        let (left, top) = (163 + 34 * square.0, 83 + 34 * square.1);
+        let of = (top..top + 34).flat_map(|y| &last[640 * y + left..][..34]);
+        let n = of.filter(|&&c| c == colour).count();
+        assert!(n > 20, "{what}: {n} pixels of {colour:03x}");
+    }
+    // The icon: red, green and blue on the bar.
+    for colour in [0xf00, 0x0f0, 0x00f] {
+        assert!((0..16).any(|y| last[640 * y..][..24].contains(&colour)), "{colour:03x}");
+    }
 }
 
 /// With less and less RAM it goes without parts of the picture or ends;

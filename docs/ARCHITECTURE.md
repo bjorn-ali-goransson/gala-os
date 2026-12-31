@@ -3004,6 +3004,13 @@ code; what jumps into the bytes it wrote is `micro/src/board`.
   clock's, a file's last, code that may be written) or that faults leaves
   the block with the state from before the instruction and is the
   interpreter's. A guest address never becomes a host address without this.
+  The slot is the low bits of the page's number, so two pages a program
+  uses by turns can want the same one. With the feature `partners` (which
+  gala micro's `graphics` turns on; 160 bytes) the page that has to go moves
+  to a second place, where a miss looks before it leaves generated code.
+  Without it such a pair costs some 600 cycles an access and more than
+  doubles the time of a move in Mines: many `for a page to read` in the
+  log's `translated` line are the sign.
 - **Between blocks**: an exit whose target is not known leaves to Rust,
   which makes the block and patches the exit to a branch; RET and indirect
   jumps look in a table of 256. Each branch back counts the instructions
@@ -3018,7 +3025,8 @@ code; what jumps into the bytes it wrote is `micro/src/board`.
   flash.
 - **Limits**: parity conditions, ADC and SBB with live flags or memory,
   rotations with live flags, BT and its kin, 64-bit division, REP and all
-  SSE but moves, logic and scalar single precision are the interpreter's,
+  SSE but moves, logic, scalar single precision and, with the feature
+  `doubles`, double precision and some packed forms are the interpreter's,
   one instruction at a time. The branch ring (`Cpu::branches`) does not see
   generated code's branches.
 

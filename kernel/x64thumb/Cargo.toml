@@ -12,10 +12,12 @@ publish.workspace = true
 # interpreter's results (x64emu). Host-tested on a simulator of the
 # processor (`sim`, the feature of that name) against x64emu.
 [features]
-default = ["doubles"]
+default = ["doubles", "partners"]
 sim = []
 # As x64emu's: generated code for them.
 doubles = ["x64emu/doubles"]
+# A second place for each page at hand (`context::PARTNER`).
+partners = []
 
 [dependencies]
 x64emu = { path = "../x64emu", default-features = false }

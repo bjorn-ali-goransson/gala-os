@@ -117,7 +117,7 @@ impl Icon {
                     _ => of & 15,
                 });
                 let [b, g, r] = [0, 1, 2].map(|k| i32::from(self.bytes[40 + 4 * n + k]));
-                Some(r | g << 8 | b << 16)
+                Some(classic([r, g, b]))
             };
             let mut x = 0;
             while x < 16 {
@@ -131,6 +131,23 @@ impl Icon {
             }
         }
     }
+}
+
+/// The nearest of Windows' 16 colours, as a COLORREF, to this one with its
+/// colour three times as strong. The monitor has 16 colours for everything, the
+/// first a program uses: an icon's many shades would take them from the
+/// program, which has most of these anyway.
+fn classic(rgb: [i32; 3]) -> i32 {
+    let grey = (rgb[0] + rgb[1] + rgb[2]) / 3;
+    let rgb = rgb.map(|v| (3 * v - 2 * grey).clamp(0, 255));
+    let of = |n: i32| match n {
+        7 => [192; 3],
+        8 => [128; 3],
+        _ => [0, 1, 2].map(|k| if n >> k & 1 == 0 { 0 } else { 128 + 127 * (n >> 3) }),
+    };
+    let far = |n: &i32| (0..3).map(|k| (rgb[k] - of(*n)[k]).pow(2)).sum::<i32>();
+    let [r, g, b] = of((0..16).min_by_key(far).unwrap_or(0));
+    r | g << 8 | b << 16
 }
 
 /// The icon a program's file has under that number, as `Icon` wants it.

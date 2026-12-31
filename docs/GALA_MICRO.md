@@ -87,7 +87,9 @@ Collection, its x64 Windows build, unmodified (`micro/programs/mines`).
   any other costs 64 bytes, from the program's page pool, 63 to a page.
   Copying a bitmap to the screen where the tiles line up shares them. The
   screen's entries lie where the terminal's text is otherwise.
-- **16 colours**: the first a program uses, then the nearest of those.
+- **16 colours**: the first a program uses, then the nearest of those. The
+  title bar must not take them from the program: its icon is drawn in
+  Windows' own 16, which most programs have anyway.
 - **Fonts** are Spleen's in five sizes, in the flash; every font a program
   asks for is the one of the nearest height.
 - **Who does what**: the kernel draws, behind one system call of gala
@@ -111,8 +113,8 @@ goes on.
 | Mines, 16x16 | 89 of 105 | 28 | on the host |
 | Mines, 30x16 | does not fit | | ends with STATUS_COMMITMENT_LIMIT |
 
-A move in Mines takes 117 to 486 ms in the chip's emulator, the first of
-its kind longest; its start 5.1 s, most of which is the game making a board
+A move in Mines takes 60 to 510 ms in the chip's emulator, the first of
+its kind longest; its start 5.4 s, most of which is the game making a board
 that can be solved without guessing.
 
 **What an image has** is chosen when it is built:
@@ -120,10 +122,10 @@ that can be solved without guessing.
 | `micro-demo` | flash | pages for programs |
 |---|---|---|
 | `--only=text`: Edit and vi, no `graphics` | 1,308,961 bytes | 104 |
-| `--only=mines` | 1,354,105 bytes | 104 |
+| `--only=mines` | 1,355,257 bytes | 104 |
 | all three | 1,953,025 bytes | 104 |
 
-`graphics` costs 2.7 KB of RAM (the drawing of lines runs from there),
+`graphics` costs 3.1 KB of RAM (the drawing of lines runs from there),
 which the stack's reserve gives, so Edit and vi have the same pages in
 every image. Windows' double precision arithmetic, which Mines uses, is
 translated in images with it only (`doubles` of `x64emu` and `x64thumb`).

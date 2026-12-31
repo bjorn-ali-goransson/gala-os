@@ -933,6 +933,10 @@ fn generated<H: Host>(cpu: &mut Cpu, bus: &mut H, left: &mut i32) -> Result<Afte
             {
                 let new = Near::new(addr as u32 & !0xfff, (addr >> 32) as u32, host);
                 let slots = if write { &mut jit.ctx.writes } else { &mut jit.ctx.reads };
+                // (As it is now: `reach` may have forgotten them all.)
+                if let Some(partner) = context::PARTNER {
+                    slots[slot ^ partner] = slots[slot];
+                }
                 slots[slot] = new;
                 if generation == jit.generation {
                     jit.ctx.pc = (from - 4) | 1;

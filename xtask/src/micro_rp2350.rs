@@ -197,6 +197,7 @@ pub fn demo(args: &[String]) -> Result {
         if !run.ended || png == 0 {
             return Err(format!("no picture of Mines; the boot's log: {}", run.path.display()));
         }
+        mines_colours(&picture)?;
         println!("micro-demo: {}: {png} bytes, Mines on the monitor", picture.display());
     }
     micro::print_steps(&run.log);
@@ -291,6 +292,72 @@ fn screen_verdict(log: &str, picture: &Path) -> Result {
     let png = fs::read(picture).map_err(|e| format!("the monitor's picture, {picture:?}: {e}"))?;
     println!("micro-demo: {}: {} bytes, the monitor's last frame", picture.display(), png.len());
     Ok(())
+}
+
+/// Mines has its own colours: the blue of a 1, the green of a 2, and the red
+/// of a 3 and a flag, not the nearest of what others left of the 16.
+fn mines_colours(picture: &Path) -> Result {
+    // The monitor gets four bits of each.
+    let pixels = read_png(picture)?;
+    for (what, colour) in [("blue", [0, 0, 15]), ("green", [0, 7, 0]), ("red", [15, 0, 0])] {
+        // (The icon has a few of each.)
+        let n = pixels.iter().filter(|p| p.map(|v| v >> 4) == colour).count();
+        if n < 50 {
+            return Err(format!("{picture:?}: {n} pixels of Mines' {what}, {colour:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// The pixels of a PNG file as the emulator writes them: 8 bits each of
+/// red, green and blue, not interlaced.
+fn read_png(path: &Path) -> Result<Vec<[u8; 3]>> {
+    let bad = || format!("{path:?} is no PNG file of 24 bits a pixel");
+    let png = fs::read(path).map_err(|e| format!("reading {path:?}: {e}"))?;
+    let (mut width, mut packed) = (0, Vec::new());
+    let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n").ok_or_else(bad)?;
+    while let Some((head, more)) = rest.split_first_chunk::<8>() {
+        let [a, b, c, d, kind @ ..] = *head;
+        let (part, more) =
+            more.split_at_checked(u32::from_be_bytes([a, b, c, d]) as usize).ok_or_else(bad)?;
+        match &kind {
+            b"IHDR" if part.get(8..) == Some(&[8, 2, 0, 0, 0]) => {
+                width = u32::from_be_bytes([part[0], part[1], part[2], part[3]]) as usize;
+            }
+            b"IDAT" => packed.extend_from_slice(part),
+            _ => {}
+        }
+        rest = more.get(4..).ok_or_else(bad)?;
+    }
+    if width == 0 {
+        return Err(bad());
+    }
+    let mut lines = Vec::new();
+    flate2::read::ZlibDecoder::new(&packed[..])
+        .read_to_end(&mut lines)
+        .map_err(|e| format!("{path:?}: {e}"))?;
+    // Each line begins with how its bytes differ from those on the left, a
+    // pixel before, and above.
+    let (mut above, mut pixels) = (vec![0; 3 * width], Vec::new());
+    for line in lines.chunks_exact(1 + 3 * width) {
+        let mut now = line[1..].to_vec();
+        for i in 0..now.len() {
+            let (left, corner) = if i < 3 { (0, 0) } else { (now[i - 3], above[i - 3]) };
+            let [a, b, c] = [left, above[i], corner].map(i32::from);
+            let by = match line[0] {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => (a + b) / 2,
+                4 => [a, b, c].into_iter().min_by_key(|n| (a + b - c - n).abs()).unwrap_or(0),
+                _ => return Err(bad()),
+            };
+            now[i] = now[i].wrapping_add(by as u8);
+        }
+        pixels.extend_from_slice(now.as_chunks().0);
+        above = now;
+    }
+    Ok(pixels)
 }
 
 /// The console takes input: a line typed at it comes back.

@@ -23,7 +23,7 @@ dvi = ["demo"]
 # and the DLL with user32 and gdi32 (src/gfx.rs, dlls/windows.dll). An image
 # without it has none of their flash or RAM. What draws computes in double
 # precision, too.
-graphics = ["dvi", "x64thumb/doubles"]
+graphics = ["dvi", "x64thumb/doubles", "x64thumb/partners"]
 # The Pico 2 W's radio, for Bluetooth (src/board/rp2350/cyw43.rs). The image
 # then holds its firmware, which xtask fetches (THIRD_PARTY.md).
 bluetooth = ["rp2350"]

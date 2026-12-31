@@ -35,6 +35,11 @@ impl Near {
 
 /// Slots for reads, and for writes, by the low bits of the page's number.
 pub const SLOTS: usize = 32;
+/// With the feature `partners`, a page that has to leave its slot goes to
+/// the slot whose number differs by this, and a miss looks there before it
+/// asks Rust: two pages a program uses by turns, as far apart as a
+/// multiple of `SLOTS` pages, both stay at hand. No page is in both places.
+pub const PARTNER: Option<usize> = if cfg!(feature = "partners") { Some(SLOTS / 2) } else { None };
 /// Operations that are Rust's (`x64emu::single`, `x64emu::double`).
 pub const HELPERS: usize = SINGLES + DOUBLES + VECTORS;
 const SINGLES: usize = 9;
@@ -195,7 +200,8 @@ pub const VECTOR: Thunk = 72;
 pub const ACCESS: Thunk = if cfg!(feature = "doubles") { 73 } else { DOUBLE };
 pub const COUNT: usize = ACCESS as usize + FORMS * OPS;
 /// Room for the thunks, in bytes.
-pub const ROOM: usize = if cfg!(feature = "doubles") { 5120 } else { 4608 };
+pub const ROOM: usize =
+    if cfg!(feature = "doubles") { 5120 } else { 4608 } + if PARTNER.is_some() { 160 } else { 0 };
 
 /// How a memory access tells its address: a halfword behind the BL, with
 /// the register of the value in bits 0-3, and maybe more.
@@ -335,8 +341,10 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
     let miss_pair = a.at;
     a.pair(true, 2, 3, CTX, AT_SCRATCH);
     let miss_write = a.at;
+    partner(a, AT_WRITES);
     leave(a, MISS_WRITE);
     let miss_read = a.at;
+    partner(a, AT_READS);
     leave(a, MISS);
     let miss = [miss_read, miss_write, miss_pair];
 
@@ -726,6 +734,39 @@ fn find(a: &mut Asm<'_>, table: u32, size: u8, aligned: bool, miss: usize) {
     }
 }
 
+/// After `find` failed for the address in r0 and r1: if the page is in the
+/// partner's slot, the two change places and the thunk's caller calls it
+/// again. (An access across the page's end fails again then, and goes on
+/// here, as the page is not there any more.) r12 is changed.
+fn partner(a: &mut Asm<'_>, table: u32) {
+    use Alu::*;
+    use Op2::*;
+    let Some(partner) = PARTNER else { return };
+    const MORE: u16 = 0b1111_1100;
+    a.push(MORE);
+    a.field(false, 2, 0, 12, SLOTS.ilog2() as u8);
+    a.alu(Eor, false, 3, 2, I(partner as u32));
+    a.alu(Add, false, 2, CTX, S(2, Shift::Lsl, 4));
+    a.alu(Add, false, 3, CTX, S(3, Shift::Lsl, 4));
+    a.pair(true, 4, 5, 3, table);
+    a.alu(Eor, false, 12, 5, R(1));
+    a.alu(Eor, false, 6, 4, R(0));
+    a.alu(Orr, true, 12, 12, S(6, Shift::Lsr, 12));
+    let other = a.b_if_short(Cond::Ne);
+    a.pair(true, 6, 7, 2, table);
+    a.pair(false, 4, 5, 2, table);
+    a.pair(false, 6, 7, 3, table);
+    a.mem(Mem::Ldr, 4, 3, table + 8);
+    a.mem(Mem::Ldr, 5, 2, table + 8);
+    a.mem(Mem::Str, 4, 2, table + 8);
+    a.mem(Mem::Str, 5, 3, table + 8);
+    a.pop(MORE);
+    a.addw(12, LR, -4);
+    a.bx(12);
+    a.land_short(other);
+    a.pop(MORE);
+}
+
 /// The address of a form to r0 and r1; r12 stays. `by`: log2 of what
 /// `Short` counts in.
 fn address(a: &mut Asm<'_>, form: Form, by: u8) {
@@ -1008,11 +1049,12 @@ impl Context {
 
     /// Forgets the pages at hand: what is in a slot belongs in another, so
     /// that no address finds it. (Not in the next one: an access across the
-    /// end of the page before would.)
+    /// end of the page before would. Nor in the partner.)
     pub fn forget(&mut self) {
+        let other = if PARTNER.is_some() { SLOTS / 4 } else { SLOTS / 2 };
         for slots in [&mut self.reads, &mut self.writes] {
             for (i, s) in slots.iter_mut().enumerate() {
-                *s = Near::new((i ^ (SLOTS / 2)) as u32 * 4096, 0, 0);
+                *s = Near::new((i ^ other) as u32 * 4096, 0, 0);
             }
         }
     }

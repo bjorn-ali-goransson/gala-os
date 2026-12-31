@@ -430,6 +430,7 @@ fn nothing_is_at_low_addresses() {
 
 /// So does one of double-precision arithmetic, but for the first inexact
 /// result, which sets MXCSR's PE.
+#[cfg(feature = "doubles")]
 #[test]
 fn doubles_stay_in_generated_code() {
     let code = [
@@ -481,6 +482,41 @@ fn a_loop_stays_in_generated_code() {
     assert!(s.left.iter().sum::<u32>() < 60, "{s:?}");
     // (Half of these instructions reach memory, each through its checks.)
     assert!(b.cycles < 90_000 * 20, "{} cycles", b.cycles);
+}
+
+/// Two pages whose slot is the same, read and written by turns: both stay
+/// at hand (`context::PARTNER`), and an access across the end of the one in
+/// the partner's place is the interpreter's.
+#[cfg(feature = "partners")]
+#[test]
+fn two_pages_of_one_slot_by_turns() {
+    // HIGH's pages have LOW's slots.
+    assert_eq!((HIGH - LOW) >> 12 & 31, 0);
+    let mut code = vec![
+        0x31, 0xc0, // xor eax, eax
+        0xb9, 0xe8, 3, 0, 0, // mov ecx, 1000
+        0x48, 0xbe, // mov rsi, DATA in LOW
+    ];
+    code.extend(DATA.to_le_bytes());
+    code.extend([0x48, 0xbf]); // mov rdi, DATA in HIGH
+    code.extend((DATA - LOW + HIGH).to_le_bytes());
+    code.extend([
+        0x48, 0xff, 0x06, // l: inc qword [rsi]
+        0x48, 0xff, 0x07, // inc qword [rdi]
+        0x48, 0x03, 0x06, // add rax, [rsi]
+        0x48, 0x03, 0x07, // add rax, [rdi]
+        0x48, 0x89, 0x46, 8, // mov [rsi + 8], rax
+        0x48, 0x89, 0x47, 8, // mov [rdi + 8], rax
+        0xff, 0xc9, // dec ecx
+        0x75, 0xe8, // jne l
+        0x48, 0x8b, 0x96, 0xfc, 0x0f, 0, 0, // mov rdx, [rsi + 4092]
+        0xcc,
+    ]);
+    let (rax, b) = runs_the_same(LOW, &code);
+    assert_eq!(rax, 1000 * 1001);
+    let s = &b.jit.stats;
+    println!("{} cycles, {s:?}", b.cycles);
+    assert!(s.left.iter().sum::<u32>() < 60, "{s:?}");
 }
 
 #[test]
