@@ -1316,8 +1316,14 @@ fn it_types_into_vi() {
     let mut pool = vec![[0u8; PAGE]; 100];
     let program =
         Program { args: &["vi", "hello.txt"], limit: 200_000_000, ..Program::new("vi", &file) };
-    let cache = Some(&mut CodeCache::new());
-    let outcome = linux::run(&mut pool, cache, &mut typist, &mut drive, &program);
+    let cache = &mut CodeCache::new();
+    let outcome = linux::run(
+        &mut pool,
+        gala_micro::jit::Code::cached(cache),
+        &mut typist,
+        &mut drive,
+        &program,
+    );
     assert_eq!(outcome.status, 0);
     let mut saved = [0; 32];
     let file = drive.child(ROOT, b"hello.txt", false).unwrap();

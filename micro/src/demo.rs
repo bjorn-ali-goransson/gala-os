@@ -1,5 +1,5 @@
-//! What the board does when nobody is there to type: Microsoft Edit and
-//! BusyBox's programs one after another, and the keys that go into them.
+//! What the board does when nobody is there to type: Microsoft Edit,
+//! BusyBox's programs and, with graphics, Mines one after another, and the keys that go into them.
 //! Data only.
 //!
 //! `EDIT` and `LINUX` are the tests' runs; `SCENES` is the demonstration
@@ -120,4 +120,37 @@ pub const SCENES: &[Scene] = &[
             ],
         },
     },
+    #[cfg(feature = "graphics")]
+    Scene {
+        caption: &[
+            "gala micro",
+            "",
+            "Next: Mines, a Windows program with a window",
+            "(Simon Tatham's Portable Puzzle Collection)",
+            "",
+            "There is no frame buffer: the picture is made of tiles,",
+            "line by line, while the monitor shows it.",
+            "",
+            "It plays by itself. Arrows, Enter and Space play it, too.",
+        ],
+        program: "mines.exe",
+        run: MINES,
+    },
 ];
+
+/// Always the same game. Opens a square in the middle; then the numbers
+/// say that a mine is on the right of the upper 2, which gets a flag, and
+/// none on the right of the 3, which is opened.
+#[cfg(feature = "graphics")]
+pub const MINES: Run = Run {
+    args: &["9x9n10#gala"],
+    keys: &[
+        (1500, b"\x1b[C\x1b[C\x1b[B\x1b[B\x1b[B"),
+        (500, b"\r"),
+        (2000, b"\x1b[C\x1b[C\x1b[A"),
+        (500, b" "),
+        (1500, b"\x1b[B\x1b[B\x1b[B"),
+        (500, b"\r"),
+        (4000, b"q"),
+    ],
+};

@@ -5,7 +5,8 @@ programs on a Raspberry Pi Pico 2 W, a board of about $7: an RP2350 with
 two Cortex-M33 cores, 520 KB of RAM and 4 MB of flash, no MMU and no
 operating system under it. It is a kernel of its own (`micro/`), not a
 build of gala's: that one needs page tables and megabytes. What the two
-share is the x86-64 interpreter (`kernel/x64emu`), the Linux ABI's
+share is the x86-64 interpreter (`kernel/x64emu`; the translator beside it,
+`kernel/x64thumb`, is gala micro's own), the Linux ABI's
 constants (`kernel/lx_abi`), the pinned build's service numbers and the test programs,
 whose expected results are real Windows'.
 
@@ -42,38 +43,78 @@ refuses an image where they, or the stack that is left, do not fit:
 
 | RAM of the demonstration | |
 |---|---|
-| Pages for the program | 420 KB |
-| Code that runs from RAM (`micro/rp2350/hot.ld`) | about 43 KB |
-| Decoded instructions | 8 KB |
+| Pages for the program | 416 KB |
+| Code that runs from RAM (`micro/rp2350/hot.ld`) | about 40 KB |
+| The translator's tables and thunks | 13 KB |
+| Decoded instructions | 2 KB |
 | The monitor: text, font, two lines | 15 KB |
 | The kernel's stack; its `Kernel`, all of the kernel's tables, is on it | 28 KB |
+
+What a program runs often is translated (below), and the translations lie
+in the pages the program does not use. They go as soon as it needs one:
+the row that shows the free RAM counts them as free, and a program never
+fails, or gets less memory, because of them.
 
 Nothing is allocated: every table has its size when the image is built,
 and a table that is full is an error the program gets.
 
 ## Why a program cannot reach the kernel
 
-The chip has no MMU, and needs none: the program's instructions never run
-on the processor. The interpreter carries each out on a register file in
-the kernel's memory, and each access to memory goes through `Space`, which
-finds the page and checks its protection. An address of the chip's own
-means nothing to a program. The library (`gala_micro`) forbids `unsafe`;
-only `micro/src/board/` has it. What a file claims about itself, a
+The chip has no MMU, and needs none: the program's own instructions never
+run on the processor. Either the interpreter carries one out on a register
+file in the kernel's memory, or the kernel's own translation of it does
+(`x64thumb`; ARCHITECTURE "gala micro's translator"). In both each access
+to memory finds its page and checks its protection: through `Space`, or
+through a table of pages `Space` allowed that access for, with the offset
+compared with the page's end. An address of the chip's own means nothing
+to a program: a jump goes through the kernel's table of translated blocks,
+and nothing leads from one into the program's data. The libraries
+(`gala_micro`, `x64emu`, `x64thumb`) forbid `unsafe`; only
+`micro/src/board/` has it, the jump into generated code included. That the
+translator makes no mistake is therefore part of this protection, which is
+what the comparison with the interpreter is for (WORKFLOW "gala micro's
+translator"). What a file claims about itself, a
 program's or a DLL's, is read through checked readers and tested against
 files made to deceive (`micro/tests/hostile.rs`).
 
 ## Speed
 
-The interpreter's inner loop, the page lookup and the monitor's code run
-from RAM. The rest runs from the flash, through a cache of 16 KB; a miss
-costs 56 cycles (`micro/src/board/rp2350/flash.rs`: twice the speed the
-boot ROM leaves). Decoded instructions are kept (`mem::CACHED`).
+What a program runs a third time is translated to the processor's own
+instructions, a block at a time (`kernel/x64thumb`; ARCHITECTURE "gala
+micro's translator"); generated code takes about 20 cycles for an x86
+instruction, most of them for memory. The rest is interpreted. The
+translator, the decoder, the page lookup and the monitor's code run from
+RAM; the interpreter and the kernel run from the flash, through a cache of
+16 KB, where a miss costs 56 cycles (`micro/src/board/rp2350/flash.rs`:
+twice the speed the boot ROM leaves).
 
-`<program>: worked <n> ms for <keys>` in the log is the time from a key of
-the script to the program's next wait. In the chip's emulator Edit starts
-in 2.0 s and shows typed text after 1.1 s: a key takes it some 420,000
-instructions, because it draws its whole screen anew. Three quarters of that time go into
-decoding instructions that the cache could not keep (ROADMAP MI "Speed").
+`<program>: worked <n> ms for <keys>` in the log is the time from the keys
+of a step of the script to the program's next wait. In the chip's
+emulator, with the interpreter alone and as it is:
+
+| | interpreted | translated |
+|---|---|---|
+| Edit: start | 1983 ms | 536 ms |
+| 26 letters at once, which Edit draws as one | 1097 ms | 123 ms |
+| Enter | 1161 ms | 111 ms |
+| Alt+F, the File menu | 1871 ms | 184 ms |
+| s, save | 1482 ms | 147 ms |
+| Ctrl+Q | 247 ms | 48 ms |
+| vi: start | 215 ms | 142 ms |
+| O, a new line | 87 ms | 31 ms |
+| 35 letters, each drawn | 1949 ms | 350 ms |
+| ESC | 60 ms | 11 ms |
+| :wq, Enter | 104 ms | 33 ms |
+
+Edit draws its whole screen anew for whatever it finds typed, one letter or
+many: 80 to 125 ms each time, less the more often it did before.
+
+More than half of what is left goes into code that runs for the first time:
+decoding and translating it. Programs that end after a few thousand
+instructions gain nothing, and take some milliseconds more than with the
+interpreter in RAM (thread_test 205 instead of 182), whose place the
+translator has now. Programs that write to their own code, or across
+pages, all the time lose the most.
 
 ## The parts
 
@@ -95,7 +136,7 @@ decoding instructions that the cache could not keep (ROADMAP MI "Speed").
 ## Commands
 
     sh micro/busybox.sh                     # builds BusyBox from its source
-    cargo test -p gala_micro -p x64emu      # on the host
+    cargo test -p gala_micro -p x64emu -p x64thumb --features x64thumb/sim   # on the host
     cargo xtask micro-test [program...]     # in QEMU (mps2-an505)
     cargo xtask micro-test --rp2350 [...]   # the board's image, in the chip's emulator
     cargo xtask micro-demo [--no-screen] [--no-run]
@@ -120,6 +161,15 @@ UART0 (GP0, 115200 8N1), not to the screen; else to the console.
 - `<program>: exit <status>; <n> instructions, ... pages, <n> gaps`: every
   program's last line. `gap: ` lines say, once each, what it asked for and
   gala micro does not have.
+- `<program>: translated: ...`, beside it: instructions, blocks and bytes of
+  generated code; how many instructions `run so`; why code went (frames
+  taken for pages, all of it as the mappings changed, blocks written to,
+  pages given up for that); how often generated code was left: `to link`
+  and `to jump` (a target not known yet), `for a page to read` and `to
+  write` (not at hand; `refused`: never, so the interpreter did it), `for
+  odd numbers` (single precision left to `x64emu::fp`), `to interpret` (an
+  instruction without a translation), `for flags`. A slow program shows
+  there: many of one kind beside few instructions `run so`.
 - `stack: <used> of <size>`: the most the kernel's stack ever held.
 - `screen: <n> frames ..., <n> lines late, begun again <n> times`: whether
   the second core kept up, and the exception that stopped it if one did.

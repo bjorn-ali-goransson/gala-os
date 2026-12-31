@@ -182,11 +182,8 @@ impl<'a> Space<'a> {
 
     /// A store's bytes are others now: what was decoded of them is gone.
     pub(super) fn store_changes(&mut self, store: u8) {
-        if self.cache.is_some()
-            && self.runs(store)
-            && let Some(cache) = &mut self.cache
-        {
-            cache.clear();
+        if (self.cache.is_some() || self.translator.is_some()) && self.runs(store) {
+            self.forget_code();
         }
     }
 
@@ -359,7 +356,10 @@ impl<'a> Space<'a> {
     /// A free frame for `owner`; its contents are the caller's to write.
     fn new_frame(&mut self, owner: u32) -> Option<usize> {
         let limit = self.frames();
-        let i = self.owner[..limit].iter().position(|&o| o == 0)?;
+        let free = self.owner[..limit].iter().position(|&o| o == 0);
+        // Else translated code makes room.
+        let code = || self.translator.as_mut()?.jit.evict(self.frames);
+        let i = free.or_else(code)?;
         self.owner[i] = owner;
         self.clean &= !(1 << i);
         self.used += 1;
@@ -368,11 +368,17 @@ impl<'a> Space<'a> {
     }
 
     /// Gives the last frame away for good, and the rest is the program's:
-    /// what was in it moves to a free one. None without a free one.
+    /// what was in it moves to a free one. Translated code makes room, as in
+    /// `new_frame`. None: every frame is a page's.
     pub fn give_frame(&mut self) -> Option<&'a mut Page> {
         let last = self.frames().checked_sub(1)?;
+        // Code cannot move: what is older than the last frame's goes too.
+        while self.owner[last] == CODE {
+            self.free_code()?;
+        }
         if self.owner[last] != 0 {
-            let free = self.owner[..last].iter().position(|&o| o == 0)?;
+            let free = self.owner[..last].iter().position(|&o| o == 0);
+            let free = free.or_else(|| self.free_code())?;
             self.frames.copy_within(last..last + 1, free);
             self.owner[free] = core::mem::replace(&mut self.owner[last], 0);
             self.clean = self.clean & !(1 << free) | (self.clean >> last & 1) << free;
@@ -384,6 +390,13 @@ impl<'a> Space<'a> {
         let (rest, page) = frames.split_at_mut(last);
         self.frames = rest;
         page.first_mut()
+    }
+
+    /// Takes the oldest frame of translated code: a free one now.
+    fn free_code(&mut self) -> Option<usize> {
+        let i = self.translator.as_mut()?.jit.evict(self.frames)?;
+        self.owner[i] = 0;
+        Some(i)
     }
 
     fn fill_frame(&mut self, i: usize, bytes: &[u8]) {

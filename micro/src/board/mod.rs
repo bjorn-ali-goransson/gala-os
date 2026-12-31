@@ -47,11 +47,13 @@ use gala_micro::BOARD_PAGES;
 use gala_micro::bar::Bar;
 #[cfg(feature = "graphics")]
 use gala_micro::gfx::TilePage;
+use gala_micro::jit::{Code, Jit, Processor, Translator};
 use gala_micro::kernel::{KERNEL32, Kernel, Platform};
 use gala_micro::mem::{CodeCache, PAGE, Page};
 use gala_micro::script::{Script, Step};
 use gala_micro::store::{Files, ROOT, Store};
 use gala_micro::{demo, linux};
+use x64emu::Cpu;
 
 /// A program in flash: Windows', or BusyBox.
 struct Program {
@@ -254,6 +256,51 @@ unsafe impl Sync for Decoded {}
 /// Empty, they are zeros: this is in .bss, and takes no flash.
 static DECODED: Decoded = Decoded(UnsafeCell::new(CodeCache::new()));
 
+/// The translator, zeros as well.
+struct Translations(UnsafeCell<Jit>);
+
+// SAFETY: `main` alone takes it, once.
+unsafe impl Sync for Translations {}
+
+static JIT: Translations = Translations(UnsafeCell::new(Jit::new()));
+
+/// Generated code runs here.
+struct Thumb;
+
+impl Processor for Thumb {
+    fn places(&self, pool: &[Page], jit: &Jit) -> [u32; 2] {
+        [pool.as_ptr() as u32, core::ptr::from_ref(jit) as u32]
+    }
+    fn place(&self, bytes: &[u8]) -> Option<u32> {
+        Some(bytes.as_ptr() as u32)
+    }
+    fn enter(&mut self, jit: &mut Jit, pool: &mut [Page], cpu: &mut Cpu) {
+        jit.ctx.set_cpu(core::ptr::from_mut(cpu) as u32);
+        let entry = jit.entry();
+        let ctx = &raw mut jit.ctx;
+        let _ = pool.as_mut_ptr();
+        // SAFETY: `entry` is a function of the C ABI with one argument
+        // (x64thumb's `Thunk::Enter`; `Jit::reset` was given these places).
+        // It and the blocks it runs read and write `ctx` and `cpu` within
+        // their bounds, and of the pool and the files' pages in flash what
+        // `Space::reach` gave them, each access checked against the page's
+        // size; this function has the only references to them. They jump
+        // to code in the pool that `Jit` wrote and to nothing else, and
+        // they come back with the stack as it was. The barriers: what was
+        // written as data is fetched as code (no cache lies between).
+        unsafe {
+            asm!(
+                "dsb",
+                "isb",
+                "blx {entry}",
+                entry = in(reg) entry,
+                inout("r0") ctx => _,
+                clobber_abi("C"),
+            );
+        }
+    }
+}
+
 /// What programs may write in files, all of them, in bytes.
 const ROOM: usize = 512;
 type Drive = Store<'static, ROOM>;
@@ -409,15 +456,17 @@ extern "C" fn main() -> ! {
     let pool = unsafe { &mut *POOL.0.get() };
     // SAFETY: as the pool.
     let cache = unsafe { &mut *DECODED.0.get() };
+    // SAFETY: as the pool.
+    let jit = unsafe { &mut *JIT.0.get() };
     #[cfg(feature = "demo")]
-    show::run((pool, cache));
+    show::run((pool, cache, jit));
     #[cfg(not(feature = "demo"))]
-    test((pool, cache))
+    test((pool, cache, jit))
 }
 
 /// Every program in flash once: the tests' run.
 #[cfg(not(feature = "demo"))]
-fn test((pool, cache): Memory<'_>) -> ! {
+fn test((pool, cache, jit): Memory<'_>) -> ! {
     let mut failed = 0;
     // GALA_MICRO_FAULT=keyboard: only the Bluetooth keyboard types, into
     // the first runs of Edit and vi.
@@ -436,21 +485,21 @@ fn test((pool, cache): Memory<'_>) -> ! {
         RUNNING.store(n as u32 + 1, Relaxed);
         failed += if program.file.starts_with(b"\x7fELF") {
             let run = |run| {
-                let memory: Memory<'_> = (&mut *pool, &mut *cache);
+                let memory: Memory<'_> = (&mut *pool, &mut *cache, &mut *jit);
                 run_linux(memory, &mut bar, &mut files, program, run, !by_hand) != 0
             };
             demo::LINUX.iter().map(run).map(u32::from).sum()
         } else if program.name == "edit.exe" {
             // The second run only shows what the first one saved.
             let run = |(n, run)| {
-                let memory: Memory<'_> = (&mut *pool, &mut *cache);
+                let memory: Memory<'_> = (&mut *pool, &mut *cache, &mut *jit);
                 let typed = n > 0 || !by_hand;
                 run_windows(memory, &mut bar, &mut files, program, run, typed) != 0
             };
             demo::EDIT.iter().enumerate().map(run).map(u32::from).sum()
         } else {
             let run = &demo::Run { args: &[], keys: &[] };
-            let memory: Memory<'_> = (&mut *pool, &mut *cache);
+            let memory: Memory<'_> = (&mut *pool, &mut *cache, &mut *jit);
             u32::from(run_windows(memory, &mut bar, &mut files, program, run, true) != 0)
         };
         bar.settle();
@@ -462,8 +511,8 @@ fn test((pool, cache): Memory<'_>) -> ! {
     chip::exit(failed == 0)
 }
 
-/// The pages for a program, and the decoded instructions.
-type Memory<'a> = (&'a mut [Page], &'a mut CodeCache);
+/// The pages for a program, the decoded instructions and the translator.
+type Memory<'a> = (&'a mut [Page], &'a mut CodeCache, &'a mut Jit);
 
 // Either personality's tables are on the stack while it runs, and not the
 // other's: hence functions of their own. Both have the script for a
@@ -480,7 +529,7 @@ fn run_windows(
     run: &'static demo::Run,
     typed: bool,
 ) -> u32 {
-    let (pool, cache) = memory;
+    let (pool, cache, jit) = memory;
     // Of the files it gets the one it is started with, as a copy: it may
     // well write it.
     let mut text = [0; ROOM];
@@ -490,8 +539,10 @@ fn run_windows(
     let disk = [(name.unwrap_or(""), &text[..len])];
 
     let mut typist = script(board, if typed { run.keys } else { &[] });
+    let mut thumb = Thumb;
     let mut kernel = Kernel::new(pool, &mut typist);
-    kernel.cache(cache);
+    let translator = Some(Translator { jit, processor: &mut thumb });
+    kernel.code(Code { cache: Some(cache), translator });
     if let Some(file) = NTDLL {
         kernel.ntdll(file);
     }
@@ -502,14 +553,7 @@ fn run_windows(
     let status = kernel.run(program.name, program.file).status;
     let mut lost = false;
     kernel.written(|path, size, read| lost |= name == Some(path) && !keep(files, path, size, read));
-    typist.rest();
-    if !run.keys.is_empty() {
-        let keys = run.keys.iter().map(|k| k.1);
-        for (keys, ms) in core::iter::once(&b"(start)"[..]).chain(keys).zip(typist.times()) {
-            log!("{}: worked {ms} ms for {}", program.name, keys.escape_ascii());
-        }
-    }
-    say_end(program.name, &typist);
+    say_end(program.name, run.keys, &mut typist);
     if lost {
         log!("{}: no room to keep {}", program.name, name.unwrap_or(""));
         return 1;
@@ -523,8 +567,16 @@ fn script<'a, P: Platform>(board: &'a mut P, keys: &'static [Step<'static>]) -> 
     if cfg!(feature = "demo") { script.hands_over(demo::PATIENCE) } else { script }
 }
 
-/// What the script did not do itself.
-fn say_end<P: Platform>(name: &str, script: &Script<'_, P>) {
+/// How long the program worked for each of the script's keys, and what the
+/// script did not do itself.
+fn say_end<P: Platform>(name: &str, keys: &[Step<'_>], script: &mut Script<'_, P>) {
+    script.rest();
+    if !keys.is_empty() {
+        let keys = keys.iter().map(|k| k.1);
+        for (keys, ms) in core::iter::once(&b"(start)"[..]).chain(keys).zip(script.times()) {
+            log!("{name}: worked {ms} ms for {}", keys.escape_ascii());
+        }
+    }
     let (person, given_up) = script.end();
     if person {
         log!("{name}: a person typed, and the script stopped");
@@ -559,12 +611,15 @@ fn run_linux(
     run: &'static demo::Run,
     typed: bool,
 ) -> u32 {
-    let (pool, cache) = memory;
+    let (pool, cache, jit) = memory;
     let mut typist = script(board, if typed { run.keys } else { &[] }).pace(demo::PACE);
+    let mut thumb = Thumb;
+    let translator = Some(Translator { jit, processor: &mut thumb });
+    let code = Code { cache: Some(cache), translator };
     let name = run.args.first().unwrap_or(&program.name);
     let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
-    let status = linux::run(pool, Some(cache), &mut typist, files, &start).status;
-    say_end(name, &typist);
+    let status = linux::run(pool, code, &mut typist, files, &start).status;
+    say_end(name, run.keys, &mut typist);
     status
 }
 

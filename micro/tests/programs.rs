@@ -2,6 +2,11 @@
 //! with the board's memory. Their expected results are Windows' own.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+use gala_micro::jit::Code;
+#[path = "common/processor.rs"]
+mod processor;
+
+use gala_micro::jit::{Jit, Translator};
 use gala_micro::kernel::{KERNEL32, Kernel, Outcome, Platform};
 use gala_micro::mem::{CodeCache, PAGE};
 
@@ -40,7 +45,9 @@ fn run(name: &str, pages: usize, ntdll: Option<&[u8]>) -> (Outcome, String) {
     both_ways(name, &binary(name), pages, ntdll, u64::MAX)
 }
 
-/// With decoded instructions kept and without: the same run.
+/// With decoded instructions kept and without: the same run; and as
+/// generated code: the same results. (Its turns are longer by a part of a
+/// block, and so the threads' order may be another.)
 fn both_ways(
     name: &str,
     exe: &[u8],
@@ -48,17 +55,21 @@ fn both_ways(
     ntdll: Option<&[u8]>,
     limit: u64,
 ) -> (Outcome, String) {
-    let mut cache = Box::new(CodeCache::new());
     let mut pool = vec![[0u8; PAGE]; pages];
     // What xtask's scenario gives it.
     let args = if name == "args_test.exe" { "alpha \"beta gamma\"" } else { "" };
-    let runs = [None, Some(&mut *cache)].map(|cache| {
+    let runs = [(false, false), (true, false), (true, true)].map(|(kept, translated)| {
+        let mut cache = Box::new(CodeCache::new());
+        let (mut jit, mut processor) = (Box::new(Jit::new()), processor::Simulated::default());
         let mut host = Host { now: 0, out: Vec::new() };
         let mut kernel = Kernel::new(&mut pool, &mut host).limit(limit);
         kernel.args(args);
-        if let Some(cache) = cache {
-            kernel.cache(cache);
-        }
+        jit.cold = 0; // all of it, not what is worth it
+        let translator = Translator { jit: &mut jit, processor: &mut processor };
+        kernel.code(Code {
+            cache: kept.then_some(&mut cache),
+            translator: translated.then_some(translator),
+        });
         if let Some(file) = ntdll {
             // Its startup loads kernel32 and ends a process without one.
             kernel.ntdll(file).dll(KERNEL32);
@@ -67,12 +78,24 @@ fn both_ways(
         (outcome, String::from_utf8_lossy(&host.out).into_owned())
     });
     // The last line ends in what differs: `, <n> decoded`.
-    let [plain, kept] = runs.each_ref().map(|(o, out)| {
+    let [plain, kept, _] = runs.each_ref().map(|(o, out)| {
         let out = out.trim_end().rsplit_once(", ").expect("a last line").0;
         (o.status, o.instructions, o.syscalls, o.pages, o.gaps, out)
     });
     assert!(plain == kept, "{plain:x?}\nand with the cache\n{kept:x?}");
-    let [_, kept] = runs;
+    let [_, kept, translated] = runs;
+    let said = |out: &str| -> Vec<String> {
+        let own = out.lines().filter(|l| !l.contains("micro: ") || l.contains("micro: gap: "));
+        // (What these two say hangs on when their threads had their turns.)
+        let by_the_clock = matches!(name, "chain_test.exe" | "cas16_test.exe");
+        own.map(|l| l.replace(|c: char| by_the_clock && c.is_ascii_digit(), "")).collect()
+    };
+    assert_eq!(
+        (translated.0.status, translated.0.gaps, said(&translated.1)),
+        (kept.0.status, kept.0.gaps, said(&kept.1)),
+        "as generated code: {}",
+        translated.1
+    );
     kept
 }
 

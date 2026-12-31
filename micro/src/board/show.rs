@@ -13,7 +13,7 @@ use gala_micro::{COLUMNS, ROWS, demo};
 /// How the scene before ended, if not well: its program and status.
 type Failure = Option<(&'static str, u32)>;
 
-pub fn run((pool, cache): Memory<'_>) -> ! {
+pub fn run((pool, cache, jit): Memory<'_>) -> ! {
     let mut round = 0u32;
     let mut terminal = Board::new(true);
     #[cfg(feature = "dvi")]
@@ -49,7 +49,7 @@ pub fn run((pool, cache): Memory<'_>) -> ! {
                 return false;
             }
             RUNNING.store(n as u32 + 1, Relaxed);
-            let memory: Memory<'_> = (&mut *pool, &mut *cache);
+            let memory: Memory<'_> = (&mut *pool, &mut *cache, &mut *jit);
             let status = if program.file.starts_with(b"\x7fELF") {
                 run_linux(memory, &mut bar, &mut files, program, &scene.run, true)
             } else {

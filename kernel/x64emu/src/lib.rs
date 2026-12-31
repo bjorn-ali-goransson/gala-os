@@ -30,6 +30,7 @@ pub mod flags;
 pub mod fp;
 mod fp80;
 mod fp80t;
+pub mod single;
 mod sse;
 mod x87;
 

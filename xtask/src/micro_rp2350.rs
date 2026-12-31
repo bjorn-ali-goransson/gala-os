@@ -103,8 +103,23 @@ pub fn cli(args: &[String]) -> Result {
     Ok(())
 }
 
-/// `cargo xtask micro-demo [--no-run]`: the image that shows gala micro to
-/// people. Edit and vi run by themselves, round after round, on a monitor at
+/// What a demonstration's image holds.
+struct Show {
+    /// Its name behind `--only=`, and its file's.
+    name: &'static str,
+    programs: &'static [&'static str],
+    /// With windows, and all that takes (micro/Cargo.toml, `graphics`).
+    graphics: bool,
+}
+
+const ALL: Show =
+    Show { name: "all", programs: &["edit", "busybox", micro::MINES], graphics: true };
+const TEXT: Show = Show { name: "text", programs: &["edit", "busybox"], graphics: false };
+const MINES: Show = Show { name: "mines", programs: &[micro::MINES], graphics: true };
+
+/// `cargo xtask micro-demo [--only=text|mines] [--no-run]`: the image that shows gala micro to
+/// people. Edit, vi and Mines, or with `--only` Edit and vi (an image without
+/// graphics) or Mines, run by themselves, round after round, on a monitor at
 /// GP12 to GP19 and on the terminal that has the board's USB port open; the
 /// kernel's own lines go to UART0. With --no-screen the monitor is left out.
 ///
@@ -115,25 +130,39 @@ pub fn cli(args: &[String]) -> Result {
 /// target/micro/gala-micro-demo.png, for a look; that no line was late is
 /// checked, and what HSTX's pins send is micro/tests/dvi.rs's.
 pub fn demo(args: &[String]) -> Result {
-    let (mut boot, mut screen) = (true, true);
+    let (mut boot, mut screen, mut show) = (true, true, &ALL);
     for arg in args {
         match arg.as_str() {
             "--no-run" => boot = false,
             "--no-screen" => screen = false,
+            "--only=text" => show = &TEXT,
+            "--only=mines" => show = &MINES,
             _ => {
                 return Err(format!(
-                    "micro-demo: {arg}? usage: micro-demo [--no-screen] [--no-run]"
+                    "micro-demo: {arg}? usage: micro-demo [--only=text|--only=mines] [--no-screen] [--no-run]"
                 ));
             }
         }
     }
-    let programs = micro::programs(vec!["edit".into(), "busybox".into()])?;
-    micro::check_edit()?;
+    if !screen {
+        show = &TEXT; // windows are on the monitor alone
+    }
+    let programs = micro::programs(show.programs.iter().map(|p| p.to_string()).collect())?;
+    if show.programs.contains(&"edit") {
+        micro::check_edit()?;
+    }
     let dir = target_dir().join("micro");
     fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
-    let file = dir.join("gala-micro-demo.uf2");
-    let size =
-        make(&programs, None, if screen { "dvi,bluetooth" } else { "demo,bluetooth" }, &file)?;
+    let file = dir.join(match show.name {
+        "all" => "gala-micro-demo.uf2".to_string(),
+        name => format!("gala-micro-demo-{name}.uf2"),
+    });
+    let features = match (screen, show.graphics) {
+        (true, true) => "graphics,bluetooth",
+        (true, false) => "dvi,bluetooth",
+        _ => "demo,bluetooth",
+    };
+    let size = make(&programs, None, features, &file)?;
     println!("micro-demo: {}: {size} of {FLASH_SIZE} bytes of flash", file.display());
     if screen {
         check_screen_code(&micro::Sizes::read(&file.with_extension("elf"))?.symbols)?;
@@ -150,14 +179,36 @@ pub fn demo(args: &[String]) -> Result {
     let quiet = ["-cyw43439-ble-keys", "{wait 3000s}x"];
     let more = [WITH_RADIO, &quiet, picture_to].concat();
     let run = run(&emulator()?, &file, DEMO_END, 300, &more)?;
-    let verdict = demo_verdict(&run)
+    let verdict = demo_verdict(&run, show)
         .and_then(|()| if screen { screen_verdict(&run.log, &picture) } else { Ok(()) });
     if let Err(why) = verdict {
         return Err(format!("{why}; the boot's log: {}{}", run.path.display(), run.report));
     }
+    if show.graphics {
+        // The last frame of a round is text: a boot that ends while Mines
+        // shows its last move.
+        let picture = file.with_extension("mines.png");
+        let _ = fs::remove_file(&picture);
+        let name = picture.to_str().ok_or("the target directory's name is not UTF-8")?;
+        let more = [WITH_RADIO, &quiet, &["-dvi-png", name]].concat();
+        let run = self::run(&emulator()?, &file, "micro: mines.exe: picture ", 300, &more)?;
+        let png = fs::metadata(&picture).map(|m| m.len()).unwrap_or(0);
+        if !run.ended || png == 0 {
+            return Err(format!("no picture of Mines; the boot's log: {}", run.path.display()));
+        }
+        println!("micro-demo: {}: {png} bytes, Mines on the monitor", picture.display());
+    }
     micro::print_steps(&run.log);
     // What is before it in a line is the screen's.
-    let says = [": exit ", ": stack: ", "micro: screen: ", "micro: radio: ", "micro: ble: "];
+    let says = [
+        ": exit ",
+        ": picture ",
+        ": translated: ",
+        ": stack: ",
+        "micro: screen: ",
+        "micro: radio: ",
+        "micro: ble: ",
+    ];
     for line in run.log.lines().filter(|l| says.iter().any(|s| l.contains(s))) {
         println!("  {}", line.rsplit("micro: ").next().unwrap_or(line));
     }
@@ -181,7 +232,7 @@ const DEMO_SHOWS: &[&str] = &[
     "And this in vi, a Linux program.",
 ];
 
-fn demo_verdict(run: &Run) -> Result {
+fn demo_verdict(run: &Run, show: &Show) -> Result {
     if !run.ended {
         return Err("the demonstration did not get through a round".into());
     }
@@ -208,7 +259,9 @@ fn demo_verdict(run: &Run) -> Result {
     let close = |text: &str| text.replace(' ', "");
     let screen = close(&screen);
     let mut left = screen.as_str();
-    for text in DEMO_SHOWS {
+    let text = show.programs.contains(&"edit");
+    let shows = if text { DEMO_SHOWS } else { &[] };
+    for text in shows.iter().chain(show.graphics.then_some(&"Next: Mines")) {
         left = left.split_once(&close(text)).ok_or(format!("the screen did not show `{text}`"))?.1;
     }
     for says in ["micro: radio: started", "micro: ble: ready"] {
@@ -216,7 +269,8 @@ fn demo_verdict(run: &Run) -> Result {
             return Err(format!("no Bluetooth keyboard: the log does not say `{says}`"));
         }
     }
-    for name in ["edit.exe", "vi"] {
+    let names = [("edit.exe", text), ("vi", text), ("mines.exe", show.graphics)];
+    for name in names.into_iter().filter(|n| n.1).map(|n| n.0) {
         let ends = log.iter().filter(|l| l.starts_with(&format!("micro: {name}: exit "))).count();
         let well = format!("micro: {name}: exit 0x0; ");
         if ends != 1 || !log.iter().any(|l| l.starts_with(&well) && l.contains(" 0 gaps")) {
@@ -345,13 +399,13 @@ fn by_keyboard(emulator: &Path, dir: &Path, program: &str) -> Result {
 fn make(programs: &[String], fault: Option<&str>, features: &str, file: &Path) -> Result<usize> {
     let elf = build(programs, fault, features)?;
     let parts = segments(&elf)?;
-    check_hot_code(&parts)?;
     let image = flash_image(&parts)?;
     check_image(&image)?;
     fs::write(file, uf2(&image)).map_err(|e| format!("writing {file:?}: {e}"))?;
     // Beside it for a debugger, and for the addresses in a fault's report.
     let elf_file = file.with_extension("elf");
     fs::write(&elf_file, &elf).map_err(|e| format!("writing {elf_file:?}: {e}"))?;
+    check_hot_code(&micro::Sizes::read(&elf_file)?.symbols)?;
     Ok(image.len())
 }
 
@@ -395,10 +449,9 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
 
-/// A part of a 32-bit ELF file that has bytes: where it runs, where it is
-/// loaded, and the bytes.
+/// A part of a 32-bit ELF file that has bytes: where it is loaded, and the
+/// bytes.
 struct Segment<'a> {
-    address: u32,
     load: u32,
     bytes: &'a [u8],
 }
@@ -419,7 +472,7 @@ fn segments(elf: &[u8]) -> Result<Vec<Segment<'_>>> {
             continue; // not PT_LOAD, or memory that starts as zeros
         }
         let bytes = elf.get(offset..).and_then(|b| b.get(..length)).ok_or(BAD)?;
-        segments.push(Segment { address: field(8)?, load: field(12)?, bytes });
+        segments.push(Segment { load: field(12)?, bytes });
     }
     Ok(segments)
 }
@@ -442,18 +495,34 @@ fn flash_image(segments: &[Segment<'_>]) -> Result<Vec<u8>> {
     Ok(image)
 }
 
-/// The interpreter's inner loop runs from RAM: micro/sections.ld picks its
-/// functions by name, and a name that no longer matches costs only speed,
-/// which nothing else would notice.
-fn check_hot_code(segments: &[Segment<'_>]) -> Result {
-    const LEAST: usize = 32 << 10;
-    let copied: usize =
-        segments.iter().filter(|s| RAM.contains(&s.address)).map(|s| s.bytes.len()).sum();
-    if copied < LEAST {
-        return Err(format!(
-            "only {copied} bytes are copied to RAM: the interpreter's inner loop is not among them \
-             (its functions' names in micro/sections.ld)"
-        ));
+/// Those that take most of the time (`check_hot_code`).
+const HOT: [&str; 12] = [
+    "gala_micro::jit::run",
+    "::Processor>::enter",
+    "x64emu::fast::decode_at",
+    "x64emu::decode::decode_in",
+    "x64thumb::decode",
+    "x64thumb::translate::translate",
+    "x64thumb::translate::T>::access",
+    "x64thumb::translate::T>::shelter",
+    "x64thumb::context::Context>::settle",
+    "x64thumb::Jit>::find",
+    "x64thumb::t32::Asm>::half",
+    "gala_micro::mem::Space>::check",
+];
+
+/// What decodes, translates and leaves a program's code runs from RAM:
+/// micro/rp2350/hot.ld picks its functions by name, and a name that no
+/// longer matches costs only speed, which nothing else would notice.
+fn check_hot_code(symbols: &[(u64, u64, String)]) -> Result {
+    for name in HOT {
+        // (Generic functions have their types after the name.)
+        let at = symbols.iter().find(|s| {
+            s.2.split_once(name).is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with("::<"))
+        });
+        if !at.is_some_and(|s| RAM.contains(&(s.0 as u32))) {
+            return Err(format!("{name} does not run from RAM (micro/rp2350/hot.ld): {at:x?}"));
+        }
     }
     Ok(())
 }
@@ -796,7 +865,10 @@ mod tests {
         assert_eq!(image(&elf), Ok(vec![1, 2, 0xff, 0xff, 3, 4, 5]));
         elf[52 + 12..52 + 16].copy_from_slice(&0x0fff_ffff_u32.to_le_bytes());
         assert!(image(&elf).is_err(), "below the flash");
-        assert!(check_hot_code(&segments(&elf).unwrap()).is_err(), "3 bytes in RAM");
+        let at = |start: u64| HOT.map(|name| (start, 0x40, format!("<{name}::<u8>"))).to_vec();
+        assert!(check_hot_code(&at(0x2000_0800)).is_ok(), "all in RAM");
+        assert!(check_hot_code(&at(0x1000_0800)).is_err(), "in flash");
+        assert!(check_hot_code(&at(0x2000_0800)[1..]).is_err(), "a name that is gone");
         assert!(image(b"MZ").is_err());
     }
 

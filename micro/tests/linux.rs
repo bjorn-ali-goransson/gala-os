@@ -4,10 +4,13 @@
 //! `micro/busybox.sh` builds the small one the board carries.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+#[path = "common/processor.rs"]
+mod processor;
 mod screen;
 
 use gala_micro::BOARD_PAGES;
 use gala_micro::demo;
+use gala_micro::jit::{Code, Jit, Translator};
 use gala_micro::kernel::{Kernel, Outcome, Platform};
 use gala_micro::linux::{self, Program};
 use gala_micro::mem::{CodeCache, PAGE};
@@ -21,6 +24,7 @@ use std::path::PathBuf;
 const HERE: &str = env!("CARGO_MANIFEST_DIR");
 type Drive = Store<'static, 4096>;
 
+/// As the board runs it: what is worth it as generated code.
 fn run<P: Platform>(
     board: &mut P,
     drive: &mut Drive,
@@ -30,7 +34,10 @@ fn run<P: Platform>(
 ) -> Outcome {
     let mut pool = vec![[0u8; PAGE]; BOARD_PAGES];
     let program = Program { args, limit: 20_000_000, ..Program::new(name, file) };
-    linux::run(&mut pool, Some(&mut CodeCache::new()), board, drive, &program)
+    let (mut cache, mut jit) = (CodeCache::new(), Box::new(Jit::new()));
+    let translator =
+        Some(Translator { jit: &mut jit, processor: &mut processor::Simulated::default() });
+    linux::run(&mut pool, Code { cache: Some(&mut cache), translator }, board, drive, &program)
 }
 
 /// The program's output, without the kernel's own lines.
@@ -52,16 +59,29 @@ fn as_on_linux(name: &str, end: Option<&str>) {
     let own = format!("./{name}");
     let args: &[&str] =
         if name == "auxv_test" { &[&own, "first", "", "third arg"] } else { &[&own] };
-    // Each with decoded instructions kept and without.
-    for (suffix, kept) in [("", false), ("", true), ("-pie", false), ("-pie", true)] {
+    // Each with decoded instructions kept and without, and as generated code.
+    let ways = [(false, false), (true, false), (false, true), (true, true)];
+    for (suffix, (kept, translated)) in ["", "-pie"].iter().flat_map(|s| ways.map(|w| (s, w))) {
         let mut cache = kept.then(CodeCache::new);
+        let mut jit = translated.then(|| Box::new(Jit::new()));
+        let mut processor = processor::Simulated::default();
+        let translator = jit.as_mut().map(|jit| {
+            jit.cold = 0; // all of it, not what is worth it
+            Translator { jit: &mut *jit, processor: &mut processor }
+        });
         let file = std::fs::read(format!("{HERE}/../user/lx/bin/{name}{suffix}")).unwrap();
         let mut board = Board::new();
         let mut pool = vec![[0u8; PAGE]; BOARD_PAGES];
         let mut drive = Drive::new();
         let env = ["A=1", "EMPTY=", "LONGER_NAME=some value"];
         let program = Program { args, env: &env, limit: 1_500_000, ..Program::new(name, &file) };
-        let outcome = linux::run(&mut pool, cache.as_mut(), &mut board, &mut drive, &program);
+        let outcome = linux::run(
+            &mut pool,
+            Code { cache: cache.as_mut(), translator },
+            &mut board,
+            &mut drive,
+            &program,
+        );
         let got = said(&board);
         for (n, (got, expected)) in got.lines().zip(expected.lines()).enumerate() {
             assert_eq!(got, expected, "line {} of {name}{suffix}", n + 1);
@@ -208,7 +228,13 @@ fn hostile_calls_do_not_panic() {
         let program = Program { limit: 100_000, ..Program::new("hostile", &file) };
         let mut cache = (seed % 4 != 0).then(CodeCache::new);
         match catch_unwind(AssertUnwindSafe(|| {
-            linux::run(&mut pool, cache.as_mut(), &mut board, &mut drive, &program)
+            linux::run(
+                &mut pool,
+                Code { cache: cache.as_mut(), translator: None },
+                &mut board,
+                &mut drive,
+                &program,
+            )
         })) {
             Ok(outcome) => assert!(outcome.syscalls > 0),
             Err(why) => assert!(why.is::<Waits>(), "seed {seed:#x}"),

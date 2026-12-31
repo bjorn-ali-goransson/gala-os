@@ -3,12 +3,15 @@
 //! another one.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+#[path = "common/processor.rs"]
+mod processor;
 #[path = "common/term.rs"]
 mod term;
 
 use gala_micro::ROWS;
+use gala_micro::jit::{Code, Jit, Translator};
 use gala_micro::kernel::{KERNEL32, Kernel, Outcome};
-use gala_micro::mem::PAGE;
+use gala_micro::mem::{CodeCache, PAGE};
 use gala_micro::script::{Script, Step};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use term::{Term, Waiting};
@@ -33,6 +36,10 @@ fn run_with(pages: usize, args: &str, files: &[(&str, &[u8])], steps: &[Step]) -
     let mut term = Term::new();
     let mut script = Script::new(&mut term, steps);
     let mut kernel = Kernel::new(&mut pool, &mut script).limit(400_000_000);
+    let (mut cache, mut jit) = (CodeCache::new(), Box::new(Jit::new()));
+    let mut processor = processor::Simulated::default();
+    let translator = Some(Translator { jit: &mut jit, processor: &mut processor });
+    kernel.code(Code { cache: Some(&mut cache), translator });
     kernel.dll(KERNEL32).args(args).files(files);
     let outcome = catch_unwind(AssertUnwindSafe(|| kernel.run("edit.exe", &exe)));
     let outcome = match outcome {
@@ -41,7 +48,9 @@ fn run_with(pages: usize, args: &str, files: &[(&str, &[u8])], steps: &[Step]) -
         Err(e) => resume_unwind(e),
     };
     let times: Vec<u64> = script.times().collect();
-    println!("{times:?} {outcome:?}");
+    println!("{times:?} {outcome:?}, {} cycles in generated code", processor.cycles);
+    let report = term.log.lines().filter(|l| l.contains("translated"));
+    report.for_each(|l| println!("{l}"));
     Some((outcome, term))
 }
 

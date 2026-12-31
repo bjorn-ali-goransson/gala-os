@@ -12,8 +12,10 @@
 //! program). Windows would refuse the commit; its page file makes the
 //! refusal rare, and there is none here.
 
+use crate::jit::{Code, Translator};
 use crate::pe::Image;
-use x64emu::{Decoded, MemFault};
+use x64emu::{Cpu, Decoded, MemFault};
+use x64thumb::Jit;
 
 pub mod linux;
 mod store;
@@ -33,17 +35,22 @@ const KUSER: u32 = 0x7ffe0;
 pub const MAX_FRAMES: usize = 128;
 const MAX_SEGS: usize = 64;
 /// Few: `Near` answers before it.
-const TLB: usize = 8;
+const TLB: usize = 32;
 /// Pages whose bytes are at hand for reads, and for writes (`Near`).
 const NEAR: usize = 8;
 
+/// In `owner`: the frame holds translated code (`jit`); no page's number
+/// and no store's page.
+const CODE: u32 = u32::MAX;
+/// What reads as zeros, for generated code.
+static ZEROS: Page = [0; PAGE];
+
 /// Decoded instructions kept: 16 bytes of RAM each; a power of two or 0.
-/// `BOARD_PAGES` makes room for them. Every program of programs.txt is as
-/// fast with 512 as with 2048; with 256 a few lose up to a third, and with
-/// none they take up to 8 times as long.
-pub const CACHED: usize = 512;
-/// The decoded instructions; whoever owns the memory lends it to
-/// `Kernel::cache`, for the kernel is made on the stack.
+/// `BOARD_PAGES` makes room for them. Few: what runs often is generated
+/// code (`jit`), and the translator finds here what the interpreter has
+/// just decoded.
+pub const CACHED: usize = 128;
+/// The decoded instructions (`jit::Code`).
 pub type CodeCache = x64emu::Cache<CACHED>;
 
 pub const NOACCESS: u16 = 0x01;
@@ -163,6 +170,9 @@ impl<'a> NearFile<'a> {
     }
 }
 
+/// Pages of code at hand.
+const NEAR_CODE: usize = 4;
+
 fn near_slot(addr: u64) -> usize {
     (addr as u32 >> 12) as usize % NEAR
 }
@@ -202,8 +212,9 @@ pub struct Space<'a> {
     writes: [Near; NEAR],
     /// The page of the file last read, and last executed.
     file: NearFile<'a>,
-    code: NearFile<'a>,
-    pub cache: Option<&'a mut CodeCache>,
+    code: [NearFile<'a>; NEAR_CODE],
+    cache: Option<&'a mut CodeCache>,
+    translator: Option<Translator<'a>>,
     /// Instructions decoded: those `cache` did not hold.
     pub decoded: u32,
     elf: Option<crate::elf::Image<'a>>,
@@ -259,8 +270,9 @@ impl<'a> Space<'a> {
             reads: [Near::NONE; NEAR],
             writes: [Near::NONE; NEAR],
             file: NearFile::NONE,
-            code: NearFile::NONE,
+            code: [NearFile::NONE; NEAR_CODE],
             cache: None,
+            translator: None,
             decoded: 0,
             elf: None,
             now: 0,
@@ -272,7 +284,7 @@ impl<'a> Space<'a> {
         self.frames.len().min(MAX_FRAMES)
     }
 
-    /// Page frames in use now.
+    /// Page frames in use now; those of translated code are not.
     pub fn used(&self) -> usize {
         self.used
     }
@@ -329,10 +341,21 @@ impl<'a> Space<'a> {
     fn code_changes(&mut self, start: u32, end: u32) {
         let code = |s: &Seg| s.start < end && s.protect & EXECUTABLE != 0;
         let from = self.first_after(start);
-        if self.segs()[from..].iter().any(code)
-            && let Some(cache) = &mut self.cache
-        {
+        if self.segs()[from..].iter().any(code) {
+            self.forget_code();
+        }
+    }
+
+    /// Nothing decoded or translated is right any more.
+    fn forget_code(&mut self) {
+        if let Some(cache) = &mut self.cache {
             cache.clear();
+        }
+        if let Some(t) = &mut self.translator {
+            t.jit.clear();
+            for o in self.owner.iter_mut().filter(|o| **o == CODE) {
+                *o = 0;
+            }
         }
     }
 
@@ -378,7 +401,10 @@ impl<'a> Space<'a> {
         self.reads = [Near::NONE; NEAR];
         self.writes = [Near::NONE; NEAR];
         self.file = NearFile::NONE;
-        self.code = NearFile::NONE;
+        self.code = [NearFile::NONE; NEAR_CODE];
+        if let Some(t) = &mut self.translator {
+            t.jit.forget();
+        }
     }
 
     fn drop_frames(&mut self, start: u32, end: u32) {
@@ -443,9 +469,13 @@ impl<'a> Space<'a> {
                 return Err("a segment without its allocation");
             }
         }
-        let held = |o: &&u32| **o != 0;
+        let held = |o: &&u32| !matches!(**o, 0 | CODE);
         if self.used != self.owner.iter().filter(held).count() {
             return Err("the count of frames in use is wrong");
+        }
+        let code = self.owner.iter().filter(|o| **o == CODE).count();
+        if code != self.translator.as_ref().map_or(0, |t| t.jit.frames()) {
+            return Err("the count of frames with code is wrong");
         }
         for (i, o) in self.owner.iter().enumerate().filter(|(_, o)| held(o)) {
             if self.owner[..i].contains(o) {
@@ -475,7 +505,7 @@ impl<'a> Space<'a> {
                 return Err("a stale page at hand");
             }
         }
-        for n in [self.file, self.code].iter().filter(|n| n.base != 0) {
+        for n in self.code.iter().chain([&self.file]).filter(|n| n.base != 0) {
             if !readable((n.base >> 12) as u32, None) {
                 return Err("a stale page of the file at hand");
             }
@@ -803,8 +833,13 @@ impl<'a> Space<'a> {
             let offset = at as usize % PAGE;
             let n = (PAGE - offset).min(data.len() - done);
             self.frames[frame][offset..offset + n].copy_from_slice(&data[done..done + n]);
-            if code && let Some(cache) = &mut self.cache {
-                cache.written(at, n);
+            if code {
+                if let Some(cache) = &mut self.cache {
+                    cache.written(at, n);
+                }
+                if let Some(t) = &mut self.translator {
+                    t.jit.written(self.frames, at, n);
+                }
             }
             if let Some(store) = store::store_of(self.owner[frame]) {
                 self.store_changes(store); // it shows elsewhere too
@@ -869,14 +904,15 @@ impl<'a> Space<'a> {
 
     pub fn code<const N: usize>(&mut self, rip: u64) -> Option<&[u8; N]> {
         self.decoded = self.decoded.wrapping_add(1);
-        if let Some(bytes) = self.code.get(rip) {
+        let slot = near_slot(rip) % NEAR_CODE;
+        if let Some(bytes) = self.code[slot].get(rip) {
             return Some(bytes);
         }
         let m = self.check(rip, Access::Execute).ok()?;
         match m.source {
             Source::File(bytes) => {
-                self.code = NearFile { base: rip & !(PAGE as u64 - 1), bytes };
-                self.code.get(rip)
+                self.code[slot] = NearFile { base: rip & !(PAGE as u64 - 1), bytes };
+                self.code[slot].get(rip)
             }
             Source::Frame(i) => {
                 self.frames.get(usize::from(i))?[rip as usize % PAGE..].first_chunk()
@@ -894,6 +930,62 @@ impl<'a> Space<'a> {
         if let Some(cache) = &mut self.cache {
             cache.put(decoded);
         }
+    }
+
+    // --- Generated code (`x64thumb::Host`) ----------------------------------
+
+    /// What the program's code is run with, from its start on.
+    pub fn code_with(&mut self, code: Code<'a>) {
+        (self.cache, self.translator) = (code.cache, code.translator);
+        if let Some(cache) = &mut self.cache {
+            cache.clear(); // another program's
+        }
+        if let Some(t) = &mut self.translator {
+            let [pool, jit] = t.processor.places(self.frames, t.jit);
+            if !t.jit.reset(pool, jit) {
+                self.translator = None;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn jit(&mut self) -> Option<(&mut Jit, &mut [Page])> {
+        self.translator.as_mut().map(|t| (&mut *t.jit, &mut *self.frames))
+    }
+
+    pub fn enter(&mut self, cpu: &mut Cpu) {
+        if let Some(t) = &mut self.translator {
+            t.processor.enter(t.jit, self.frames, cpu);
+        }
+    }
+
+    /// A frame nothing uses, for code.
+    pub fn code_frame(&mut self) -> Option<usize> {
+        let i = self.owner[..self.frames()].iter().position(|&o| o == 0)?;
+        self.owner[i] = CODE;
+        Some(i)
+    }
+
+    /// Where the processor finds the page of `addr`: as `at` and `at_mut`
+    /// would give it.
+    pub fn reach(&mut self, addr: u64, write: bool) -> Option<u32> {
+        let frame = if write {
+            self.frame_at_hand(addr)?
+        } else {
+            match self.check(addr, Access::Read).ok()?.source {
+                Source::Frame(i) => i.into(),
+                Source::File(bytes) => {
+                    // (Memory nobody has written.)
+                    let bytes = if bytes.is_empty() { &ZEROS[..] } else { bytes };
+                    let t = self.translator.as_ref().filter(|_| bytes.len() == PAGE)?;
+                    return t.processor.place(bytes);
+                }
+                Source::Kuser => return None,
+            }
+        };
+        let t = self.translator.as_ref()?;
+        let [pool, _] = t.processor.places(self.frames, t.jit);
+        Some(pool.wrapping_add((frame * PAGE) as u32))
     }
 
     /// The frame of a page `at_mut` gives.

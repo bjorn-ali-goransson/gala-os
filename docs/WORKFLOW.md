@@ -2725,6 +2725,31 @@ Pitfalls:
   the epoch never advances and no memory comes back (the `x64jit:`
   line's `KiB of the cache reused` stays 0).
 
+
+### gala micro's translator
+
+`kernel/x64thumb` (ARCHITECTURE "gala micro's translator"):
+
+- `cargo test -p x64thumb --features sim` (in `cargo xtask test` and CI's
+  job `micro`): the encoder against llvm-mc's words (`golden.rs`: a new
+  form gets its row), and `diff.rs`, random programs as generated code on
+  a simulated Cortex-M33 (`sim`) against `x64emu::run`: registers, flags,
+  memory, faults, counts. `FAST_RUNS=<n>` and `FAST_SEED=<n>`: more and
+  other programs (`--release`: 5000 take 5 s); `DIFF_TRACE=1` prints a
+  diverging run's instructions. These translate at first sight
+  (`Jit::cold`) and let exits lead "far" soon (`Jit::near`): with the
+  chip's settings random programs hardly run as generated code at all, and
+  two mistakes stayed unseen until the tests did so.
+- `cargo test -p gala_micro`: the checked-in programs, Edit and BusyBox on
+  the same simulator inside gala micro's kernel. `--test edit a_session --
+  --nocapture` prints what a session of Edit cost.
+- `cargo xtask micro-test` runs it on QEMU's processor, `micro-test
+  --rp2350 edit busybox` on the chip's emulator, which counts time: the
+  `worked` lines (GALA_MICRO "What a failure leaves behind") are what to compare.
+- What runs from RAM is a list of mangled names, `micro/rp2350/hot.ld`; the
+  build checks some of them. The emulator's `-profile` says what a name is
+  worth for its size.
+
 ### Disk space
 
 ISOs of the runtime scenarios are 120-470 MB each, about 50 MB for the

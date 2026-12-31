@@ -102,3 +102,5 @@ micro/dlls/micro_crt_test.exe        build user/micro_kernel32/build.sh
 micro/dlls/windows.dll               build user/micro_kernel32/build.sh
 # Microsoft Edit 2.1.0, Microsoft's signed file (gala micro's demonstration).
 micro/programs/edit/edit.exe         vendored
+# Mines of Simon Tatham's Portable Puzzle Collection (the same, with graphics).
+micro/programs/mines/mines.exe       vendored

@@ -1048,16 +1048,16 @@ export const ar: Record<string, string> = {
     "برنامج vi من BusyBox لنظام Linux بمعمارية 64 بت، على الملف الذي حفظه Edit للتو، ويستخدم هنا 40 كيلوبايت من الذاكرة.",
   "PC programs on an Arm chip":
     "برامج الحاسوب الشخصي على شريحة Arm",
-  "The chip cannot run a PC's code, so gala micro interprets it, one x86-64 instruction at a time, and answers the system calls of both Windows and Linux.":
-    "لا تستطيع الشريحة تنفيذ شيفرة الحاسوب الشخصي، لذلك يفسّرها gala micro تعليمةً تعليمة من x86-64، ويجيب استدعاءات النظام في Windows وLinux معًا.",
+  "The chip cannot run a PC's code, so gala micro translates it to the chip's own as it runs, into RAM no program is using, and answers the system calls of both Windows and Linux.":
+    "لا تستطيع الشريحة تشغيل شيفرة الحاسوب الشخصي، لذا يترجمها gala micro أثناء التشغيل إلى شيفرة الشريحة نفسها، ويضعها في ذاكرة لا يستخدمها أي برنامج، ويجيب استدعاءات النظام في Windows وLinux معًا.",
   "Programs stay in flash":
     "البرامج تبقى في الفلاش",
   "A program's pages are read where they lie in flash. Only a page the program writes to takes RAM, 4 KB at a time.":
     "تُقرأ صفحات البرنامج من مكانها في الفلاش. ولا تشغل الذاكرةَ إلا الصفحة التي يكتب فيها البرنامج، 4 كيلوبايت في كل مرة.",
   "The free RAM is always on screen":
     "الذاكرة الحرة ظاهرة دائمًا على الشاشة",
-  "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 420 KB.":
-    "يعرض السطر الأخير من الشاشة كم بقي حرًا من الـ520 كيلوبايت وكم يستخدم البرنامج أثناء عمله. ومع شاشة ولوحة مفاتيح، يتاح للبرامج 420 كيلوبايت.",
+  "The last row of the screen shows how much of the 520 KB is free and what the program uses, as it runs. With a monitor and a keyboard, programs can have 416 KB.":
+    "يعرض السطر الأخير من الشاشة كم بقي حرًا من الـ520 كيلوبايت وكم يستخدم البرنامج أثناء عمله. ومع شاشة ولوحة مفاتيح، يتاح للبرامج 416 كيلوبايت.",
   "Windows and Linux programs":
     "برامج Windows وLinux",
   "in an emulator of the chip":
@@ -1090,8 +1090,8 @@ export const ar: Record<string, string> = {
     "لم يعمل بعد على لوحة حقيقية.",
   "It runs one program at a time, in text; there is no desktop.":
     "يشغّل برنامجًا واحدًا في كل مرة، بالنص؛ ولا سطح مكتب فيه.",
-  "Edit takes more than a second to draw a typed key.":
-    "يحتاج Edit إلى أكثر من ثانية ليرسم حرفًا مكتوبًا.",
+  "Edit takes about a tenth of a second to show what is typed, in the emulator.":
+    "يحتاج Edit إلى نحو عُشر ثانية ليُظهر ما يُكتب، في المحاكي.",
   "The keyboard has to be paired again after the power was off.":
     "يجب إقران لوحة المفاتيح من جديد بعد انقطاع الطاقة.",
   "There is no image to download yet.":

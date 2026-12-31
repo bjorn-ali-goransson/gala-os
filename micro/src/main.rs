@@ -1,7 +1,8 @@
 //! gala micro. On a board (`board`): the programs in its flash, one after
 //! another. On a host: `gala-micro <pages> <program.exe>...` runs each
 //! program with that many pages of RAM, next to the ntdll.dll that
-//! `GALA_MICRO_NTDLL` names, if it is set. With graphics, the monitor's
+//! `GALA_MICRO_NTDLL` names, if it is set, and with the arguments of
+//! `GALA_MICRO_ARGS`. With graphics, the monitor's
 //! picture is in the PNG file `GALA_MICRO_PNG` names whenever the program
 //! waits, and `GALA_MICRO_KEYS` are typed one by one, as a terminal sends
 //! them (`\\e` is ESC, `\\r` Enter); the program ends once it waits after
@@ -26,7 +27,7 @@ fn main() {
 mod host {
     use crate::shot;
     use gala_micro::kernel::{KERNEL32, Kernel, Platform};
-    use gala_micro::mem::Page;
+    use gala_micro::mem::{CodeCache, Page};
     use gala_micro::{gfx::TilePage, vt::Screen};
     use std::io::Write;
     use std::sync::atomic::AtomicU32;
@@ -123,14 +124,35 @@ mod host {
                 waited: 0,
                 over: false,
             };
-            let mut kernel = Kernel::new(&mut pool, &mut host).limit(300_000_000);
-            kernel.cache(&mut cache);
-            kernel.dll(KERNEL32);
-            if let Some(ntdll) = &ntdll {
-                kernel.ntdll(ntdll);
+            let screen = host.screen;
+            // With a picture, as on the board: a monitor and its status bar.
+            if host.png.is_some() {
+                let mut monitor = gala_micro::vt::Vt::new(&mut host, screen);
+                let mut bar = gala_micro::bar::Bar::new(&mut monitor, 520).log_apart();
+                failed |= run(name, &file, &mut pool, &mut cache, ntdll.as_deref(), &mut bar);
+            } else {
+                failed |= run(name, &file, &mut pool, &mut cache, ntdll.as_deref(), &mut host);
             }
-            failed |= kernel.run(name, &file).status != 0;
         }
         std::process::exit(failed.into());
+    }
+
+    /// Whether it failed.
+    fn run(
+        name: &str,
+        file: &[u8],
+        pool: &mut [Page],
+        cache: &mut CodeCache,
+        ntdll: Option<&[u8]>,
+        platform: &mut impl Platform,
+    ) -> bool {
+        let args = std::env::var("GALA_MICRO_ARGS").unwrap_or_default();
+        let mut kernel = Kernel::new(pool, platform).limit(300_000_000);
+        kernel.code(gala_micro::jit::Code::cached(cache));
+        kernel.dll(KERNEL32).args(&args);
+        if let Some(ntdll) = ntdll {
+            kernel.ntdll(ntdll);
+        }
+        kernel.run(name, file).status != 0
     }
 }

@@ -31,7 +31,8 @@ fn main() {
     // The programs of `programs.txt`, or those GALA_MICRO_PROGRAMS names
     // (separated by commas): `user/bin/<name>.exe`,
     // or for `busybox` target/micro/busybox (busybox.sh), and for `edit`
-    // Microsoft Edit, programs/edit/edit.exe or GALA_EDIT_EXE.
+    // Microsoft Edit, programs/edit/edit.exe or GALA_EDIT_EXE; for
+    // `mines` programs/mines/mines.exe.
     println!("cargo:rerun-if-changed=programs.txt");
     println!("cargo:rerun-if-env-changed=GALA_MICRO_PROGRAMS");
     let list = env::var("GALA_MICRO_PROGRAMS")
@@ -51,6 +52,7 @@ fn main() {
                     .unwrap_or_else(|_| format!("{here}/programs/edit/edit.exe")),
                 "edit.exe".to_string(),
             ),
+            "mines" => (format!("{here}/programs/mines/mines.exe"), "mines.exe".to_string()),
             _ => (format!("{here}/../user/bin/{name}.exe"), format!("{name}.exe")),
         };
         assert!(Path::new(&file).is_file(), "gala micro's program {name}: there is no {file}");

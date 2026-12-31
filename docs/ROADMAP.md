@@ -8112,8 +8112,9 @@ a current Chrome and Edge. Firefox and Safari are not supported for now.
 
 gala on a microcontroller of about $7 (RP2350: two Cortex-M33 cores,
 520 KB of RAM, 4 MB of flash), bare as it is: one program at a time, in
-an address space made by software, its x86-64 code interpreted
-(`kernel/x64emu`) and its pages left in flash until they are written.
+an address space made by software, its x86-64 code translated
+(`kernel/x64thumb`) or interpreted (`kernel/x64emu`) and its pages left
+in flash until they are written.
 The code is `micro/` (`micro/src/lib.rs` starts its description), its
 commands `cargo xtask micro-test` and `micro-demo`, its CI job `micro`.
 
@@ -8142,17 +8143,18 @@ Next, in this order:
    and every real keyboard. A `gap: ble: an ATT message before encryption` there
    would mean that the controller gives data before the event that
    encrypts it.
-3. **Speed**: Edit draws a key in more than a second.
-4. **The documents**: `docs/GALA_MICRO.md` has the design, the commands and
-   the log; it changes with the translator.
-5. **The website's section** (`micro` in `web/src/content.ts`) says what
+3. **Speed**: GALA_MICRO "Speed" has the times. Left are Edit's start and
+   the first use of anything new, which is translation, and the
+   instructions the interpreter still does (ARCHITECTURE "gala micro's
+   translator", "Limits").
+4. **The website's section** (`micro` in `web/src/content.ts`) says what
    the emulator shows; a real board and the image change it.
-6. **The web version**, once the above is done (the owner): the same
+5. **The web version**, once the above is done (the owner): the same
    kernel and the same demonstration in a browser page, with its 520 KB
    and the row that counts them, and the visitor's own keyboard. The
    library has no hardware in it (`Platform`), so the page needs a module
    for WebAssembly and a screen for its text (`micro/src/vt.rs` has one).
-7. **Who may use the image**: gala's licence grants nothing, so an image
+6. **Who may use the image**: gala's licence grants nothing, so an image
    given to others needs a permission of its own (the owner's decision).
 
 ### XT. 64-bit Windows programs on ARM64

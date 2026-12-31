@@ -6,6 +6,7 @@
 
 mod common;
 use common::{BASE, R, RW, RX, Rng, pe, quietly, shorten, text};
+use gala_micro::jit::Code;
 use gala_micro::kernel::status::*;
 use gala_micro::mem::{CodeCache, PAGE, Space, USER_TOP, Use};
 use std::collections::HashMap;
@@ -587,7 +588,7 @@ fn code_changes_through_another_view() {
         let mut cache = CodeCache::new();
         let mut pool = vec![[0xa5u8; PAGE]; 16];
         let mut s = Space::new(&mut pool);
-        s.cache = Some(&mut cache);
+        s.code_with(Code::cached(&mut cache));
         let base: &[u8] = if in_flash { &flash } else { &[] };
         let store = s.new_store(base, 0x2000, Use::File).unwrap();
         s.store_write(store, 0x1000, &[1]).unwrap();

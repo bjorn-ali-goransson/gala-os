@@ -53,10 +53,19 @@ const NAMES: &[&str] = &[
     #[cfg(feature = "graphics")]
     "comctl32.dll",
 ];
-/// comctl32.dll's functions that programs import by number: its import
-/// library has no names for them.
-const COMCTL32: &[(u64, &[u8])] =
-    if cfg!(feature = "graphics") { &[(17, b"InitCommonControls")] } else { &[] };
+
+/// What the DLL calls the function that programs import by a number.
+/// (comctl32.dll's import library has no names for some.)
+#[cfg(feature = "graphics")]
+fn numbered(dll: &Name, number: u64) -> Option<&'static [u8]> {
+    let known = dll.text().eq_ignore_ascii_case("comctl32.dll") && number == 17;
+    known.then_some(b"InitCommonControls")
+}
+
+#[cfg(not(feature = "graphics"))]
+fn numbered(_: &Name, _: u64) -> Option<&'static [u8]> {
+    None
+}
 
 const MAX_DLLS: u32 = 32;
 const MAX_IMPORTS: u32 = 1024;
@@ -176,23 +185,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 Ok(rva) => Some(self.read_name(base + u64::from(rva) + 2)?),
                 Err(_) => None,
             };
-            let number = entry & 0xffff;
-            let known = COMCTL32.iter().find(|(n, _)| *n == number);
-            let known = known.filter(|_| from.text().eq_ignore_ascii_case("comctl32.dll"));
             let export = match &name {
                 Some(name) => image.export(&name.bytes[..name.len]),
-                None => known.and_then(|(_, name)| image.export(name)),
+                None => numbered(from, entry & 0xffff).and_then(|name| image.export(name)),
             };
             let Some(export) = export.filter(|&at| at < image.size) else {
                 missing += 1;
-                match &name {
-                    Some(name) => {
-                        log!(self, "gap: no {}!{}", from.text(), name.text());
-                    }
-                    None => {
-                        log!(self, "gap: no {}!#{number}", from.text());
-                    }
-                }
+                let what = name.as_ref().map_or("an ordinal", Name::text);
+                log!(self, "gap: no {}!{what}", from.text());
                 continue;
             };
             let value = image.base + u64::from(export);

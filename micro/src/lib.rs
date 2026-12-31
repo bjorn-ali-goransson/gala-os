@@ -5,6 +5,7 @@
 //! only the pages they write take RAM.
 //!
 //! - `mem`: the program's address space.
+//! - `jit`: its code translated for the processor (`x64thumb`).
 //! - `pe`: the program's file.
 //! - `kernel`: threads, objects, waits and the system calls. Its parts:
 //!   `file` (drive C:), `section`, `names` (named objects), `info` (the
@@ -33,6 +34,7 @@ pub mod dvi;
 pub mod elf;
 pub mod font;
 pub mod gfx;
+pub mod jit;
 pub mod kernel;
 pub mod linux;
 pub mod mem;
@@ -45,15 +47,16 @@ pub mod vt;
 
 /// The pages of 4 KiB a board of 520 KB gives its program (the linker
 /// refuses a build where they, or the stack that is left, do not fit): those
-/// the cache of decoded instructions leaves (`mem::CACHED`). The RP2350
-/// gives 11 more for the interpreter's inner loop, which its flash is too
+/// the cache of decoded instructions (`mem::CACHED`) and the translator
+/// (`jit::Jit`) leave. The RP2350
+/// gives 10 more for the interpreter's inner loop, which its flash is too
 /// slow for (micro/rp2350/hot.ld), and 4 for a monitor (`vt`, `dvi`): its
 /// text, its font, two lines of its picture and what draws them. A
 /// Bluetooth keyboard (`ble`) takes one.
-pub const BOARD_PAGES: usize = (if cfg!(feature = "rp2350") { 112 } else { 123 })
+pub const BOARD_PAGES: usize = (if cfg!(feature = "rp2350") { 113 } else { 123 })
     - (if cfg!(feature = "dvi") { 4 } else { 0 })
     - (if cfg!(feature = "bluetooth") { 1 } else { 0 })
-    - size_of::<mem::CodeCache>().div_ceil(mem::PAGE);
+    - (size_of::<mem::CodeCache>() + size_of::<jit::Jit>()).div_ceil(mem::PAGE);
 
 /// The terminal a program sees; the row below is the status bar's (`bar`).
 pub const COLUMNS: usize = 80;

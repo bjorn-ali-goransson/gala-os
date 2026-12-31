@@ -314,7 +314,7 @@ impl<'a> Gfx<'a> {
             let colours = self.picture().map_or(0, |p| p.colours[pair].load(Relaxed));
             let bits = crate::font::ROWS[y & 15][usize::from(entry & 0xff)].load(Relaxed);
             let (fg, bg) = (colours & 15, colours >> 4 & 15);
-            (bg * 0x1111_1111) ^ ((fg ^ bg) * 0x1111_1111 & mask(bits))
+            (bg * 0x1111_1111) ^ (((fg ^ bg) * 0x1111_1111) & mask(bits))
         }
     }
 

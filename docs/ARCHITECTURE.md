@@ -76,6 +76,7 @@ um/                     gala-um: Windows programs in a Linux process (docs/GALA_
 micro/                  gala micro: a kernel of its own for a microcontroller (docs/GALA_MICRO.md) [unsafe allowed in src/board]
 kernel/x64emu/          the x86-64 user-mode interpreter ("The x86-64 interpreter")
 kernel/x64jit/          x86-64 to ARM64 translation ("The x64 JIT on ARM64")
+kernel/x64thumb/        x86-64 to Thumb-2 translation for gala micro ("gala micro's translator")
 wasm/                   gala in WebAssembly: the module's exports, wasm/js its loader and page (docs/GALA_WEB.md) [unsafe allowed]
 xtask/                  host tool: build ISO, run QEMU, boot tests, audits
 ```
@@ -2972,6 +2973,54 @@ whose every empty slot collides; the `arm_x64_diff_*` twins
 `arm_x64_<name>` twins (`ARM64_X64_TWINS`, translated by default,
 expecting the `x64jit:` line) and their `arm_x64_interp_<name>`
 references (`x64jit=off`).
+
+
+## gala micro's translator
+
+gala micro (`micro/`, ROADMAP MI) runs x86-64 programs on a Cortex-M33:
+32-bit registers, no MMU, 520 KB of RAM. `kernel/x64thumb` translates what
+a program runs more than twice to Thumb-2, a block at a time (up to a jump,
+at most 48 instructions); the rest is `x64emu`'s, whose results a
+translation gives to the bit. The library and the kernel around it are safe
+code; what jumps into the bytes it wrote is `micro/src/board`.
+
+- **Where code is**: in page frames no program uses. Whoever needs a frame
+  gets one of them at once (`Space::new_frame`, `Jit::evict`, the oldest
+  first and the code of four at a time), so a translation never costs a
+  program memory, and they count as free on the terminal's last row. With
+  none left the interpreter runs the program.
+- **Registers**: a guest register's halves are loaded when a block first
+  needs them and stay in host registers up to the block's next change of
+  them, which goes to the `Cpu` at once: between two instructions memory
+  has every register, and only the status flags may be pending. Those are
+  worked out if a later instruction needs them (liveness within the block),
+  a comparison and its jump as one, and else kept as the operation and its
+  operands (`context::lazy`).
+- **Memory**: a call of a thunk (4.4 KB, generated when a program starts)
+  with a halfword or two that name the operand. It compares the address
+  with the page at hand in one of 32 slots for reads or 32 for writes; the
+  platform fills a slot (`Host::reach`) with pages the access is allowed
+  for. An access across a page's end, to a page that is never at hand (the
+  clock's, a file's last, code that may be written) or that faults leaves
+  the block with the state from before the instruction and is the
+  interpreter's. A guest address never becomes a host address without this.
+- **Between blocks**: an exit whose target is not known leaves to Rust,
+  which makes the block and patches the exit to a branch; RET and indirect
+  jumps look in a table of 256. Each branch back counts the instructions
+  done against the turn's budget, so threads switch and keys are seen; a
+  turn may be longer than its budget by a part of a block.
+- **Code that changes**: the platform tells of writes to pages that may be
+  executed (such a page is never at hand for writing) and of changed
+  mappings. A block whose bytes changed becomes a branch to its successor;
+  a page where that happens 16 times is the interpreter's from then on.
+- **The flash** hangs on a serial bus, so the translator runs from RAM
+  (`micro/rp2350/hot.ld`) and the interpreter, but for its decoder, from the
+  flash.
+- **Limits**: parity conditions, ADC and SBB with live flags or memory,
+  rotations with live flags, BT and its kin, 64-bit division, REP and all
+  SSE but moves, logic and scalar single precision are the interpreter's,
+  one instruction at a time. The branch ring (`Cpu::branches`) does not see
+  generated code's branches.
 
 ## Boot
 

@@ -1072,6 +1072,7 @@ dependencies = [
  "lx_abi",
  "p256",
  "x64emu",
+ "x64thumb",
 ]
 
 [[package]]
@@ -4219,6 +4220,13 @@ version = "0.1.0"
 
 [[package]]
 name = "x64jit"
+version = "0.1.0"
+dependencies = [
+ "x64emu",
+]
+
+[[package]]
+name = "x64thumb"
 version = "0.1.0"
 dependencies = [
  "x64emu",

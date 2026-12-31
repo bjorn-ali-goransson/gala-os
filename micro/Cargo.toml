@@ -29,10 +29,12 @@ bluetooth = ["rp2350"]
 
 [dependencies]
 x64emu = { path = "../kernel/x64emu" }
+x64thumb = { path = "../kernel/x64thumb" }
 lx_abi = { path = "../kernel/lx_abi" }
 
 # The keyboard that tests/ble.rs pairs with has its own cryptography.
 [dev-dependencies]
+x64thumb = { path = "../kernel/x64thumb", features = ["sim"] }
 aes = "0.8"
 p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 

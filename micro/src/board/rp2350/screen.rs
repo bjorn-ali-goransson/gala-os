@@ -92,7 +92,9 @@ pub fn give(page: usize) -> bool {
 #[cfg(feature = "graphics")]
 pub fn take_back() {
     fence(SeqCst);
-    while SHOWS.load(SeqCst) != 0 && FAULT.load(Relaxed) == 0 {}
+    while SHOWS.load(SeqCst) != 0 && FAULT.load(Relaxed) == 0 {
+        core::hint::spin_loop();
+    }
     TILES[0].store(0, SeqCst);
 }
 

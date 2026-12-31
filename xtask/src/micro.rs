@@ -45,6 +45,10 @@ const EDIT_SHOWS: [&[&str]; 2] = [
     &["Hello from Microsoft Edit!", "This file was in flash."],
 ];
 
+/// Mines, the program with a window: in the demonstration's images with
+/// graphics (`micro-demo`), the only ones that have a user32.dll.
+pub const MINES: &str = "mines";
+
 /// The runs `programs` make: each one's name in the log, and its line.
 pub fn runs(programs: &[String]) -> Vec<(String, String)> {
     let mut runs = Vec::new();
@@ -164,6 +168,8 @@ pub fn programs(mut programs: Vec<String>) -> Result<Vec<String>> {
         } else if name == EDIT {
             let how = " (GALA_EDIT_EXE names it)";
             (edit_file(), how)
+        } else if name == MINES {
+            (root().join("micro/programs/mines/mines.exe"), "")
         } else {
             (root().join(format!("user/bin/{name}.exe")), "")
         };

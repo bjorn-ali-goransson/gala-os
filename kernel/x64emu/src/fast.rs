@@ -15,10 +15,13 @@
 //!
 //! Compatibility mode and single steps (TF) are `run`'s alone.
 
-use crate::cpu::{Bus, CS64, Cpu, Exit, RAX, RBP, RCX, RDX, RSP};
-use crate::decode::{ADDRSIZE, Insn, LOCK, MAX_LEN, Map, NONE, OPSIZE, RIP, Seg, decode_in};
+use crate::cpu::{Bus, CS64, Cpu, Exit, RAX, RBP, RCX, RDI, RDX, RSI, RSP};
+use crate::decode::{
+    ADDRSIZE, Insn, LOCK, MAX_LEN, Map, NONE, OPSIZE, RIP, Seg, decode_here, decode_in,
+};
 use crate::exec::{Linear, run, step_counted};
-use crate::flags::{CF, Flags, OF, Op, STATUS, TF, parity};
+use crate::flags::{CF, DF, Flags, OF, Op, STATUS, TF, parity};
+use crate::single;
 
 /// Memory nothing else changes while the interpreter runs: one processor
 /// runs programs, and whatever else writes their memory does so between
@@ -64,7 +67,7 @@ pub const CODE: usize = 16;
 /// the operand size in bytes, N: 1 or 2 (`Decoded::wide`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Kind {
+pub enum Kind {
     /// `exec`'s.
     Slow,
     AluRR4,
@@ -109,6 +112,9 @@ enum Kind {
     PushM,
     PopR,
     Leave,
+    /// MOVS and STOS without a prefix: `op` is log2 of the size.
+    Movs,
+    Stos,
     Jcc,
     Jmp,
     Call,
@@ -189,25 +195,31 @@ enum Kind {
     MovXR8,
     MovRX4,
     MovRX8,
+    /// Scalar single precision (`single`): `op` is its.
+    SingleXX,
+    SingleXM,
+    /// CVTSI2SS and CVTTSS2SI; `op`: 1 with 8 bytes of the register.
+    SingleXR,
+    SingleRX,
 }
 
 /// ExtendR's and ExtendM's `op`.
-const ZX1: u32 = 0;
-const ZX2: u32 = 1;
-const SX1: u32 = 2;
-const SX2: u32 = 3;
-const SX4: u32 = 4;
+pub const ZX1: u32 = 0;
+pub const ZX2: u32 = 1;
+pub const SX1: u32 = 2;
+pub const SX2: u32 = 3;
+pub const SX4: u32 = 4;
 /// To 64 bits (a zero extension's are always 0).
-const TO8: u32 = 8;
+pub const TO8: u32 = 8;
 
 /// `parts`' base register, beyond the sixteen.
-const BASE_NONE: u32 = 16;
-const BASE_RIP: u32 = 17;
-const BASE_GS: u32 = 18;
-const INDEX_NONE: u32 = 16;
+pub const BASE_NONE: u32 = 16;
+pub const BASE_RIP: u32 = 17;
+pub const BASE_GS: u32 = 18;
+pub const INDEX_NONE: u32 = 16;
 /// `small` when the immediate does not fit: it is the instruction's last
 /// four bytes.
-const WIDE: i32 = -2048;
+pub const WIDE: i32 = -2048;
 
 /// An instruction decoded for `fast`, 16 bytes.
 #[derive(Clone, Copy, Debug)]
@@ -233,53 +245,59 @@ const _: () = assert!(size_of::<Decoded>() == 16);
 impl Decoded {
     /// All zeros, so that a cache can lie in .bss. It is a hit at address
     /// 0 alone, where it is right: `exec`'s.
-    const EMPTY: Decoded =
+    pub const EMPTY: Decoded =
         Decoded { low: 0, high: 0, kind: Kind::Slow, len: 0, value: 0, parts: 0 };
 
     #[inline(always)]
     fn address(&self) -> u64 {
         u64::from(self.high) << 32 | u64::from(self.low)
     }
+
+    /// Its parts, for a translator (kernel/x64thumb).
+    pub fn fields(&self) -> Fields {
+        Fields { kind: self.kind, len: self.len, value: self.value, parts: self.parts }
+    }
 }
 
 /// What `fast` needs of a `Decoded`.
-#[derive(Clone, Copy)]
-struct Fields {
-    kind: Kind,
-    len: u8,
-    value: i32,
-    parts: u32,
+#[derive(Clone, Copy, Debug)]
+pub struct Fields {
+    pub kind: Kind,
+    /// 0: it does not decode.
+    pub len: u8,
+    pub value: i32,
+    pub parts: u32,
 }
 
 impl Fields {
     #[inline(always)]
-    fn reg(&self) -> usize {
+    pub fn reg(&self) -> usize {
         (self.parts & 15) as usize
     }
     /// The r/m operand's register.
     #[inline(always)]
-    fn rm(&self) -> usize {
+    pub fn rm(&self) -> usize {
         (self.parts >> 4 & 15) as usize
     }
     #[inline(always)]
-    fn op(&self) -> u32 {
+    pub fn op(&self) -> u32 {
         self.parts >> 16 & 15
     }
     /// An N operand is a word, not a byte.
     #[inline(always)]
-    fn wide(&self) -> bool {
+    pub fn wide(&self) -> bool {
         self.parts >> 19 & 1 != 0
     }
     #[inline(always)]
-    fn small(&self) -> i32 {
+    pub fn small(&self) -> i32 {
         self.parts as i32 >> 20
     }
     #[inline(always)]
-    fn size_n(&self) -> u8 {
+    pub fn size_n(&self) -> u8 {
         if self.wide() { 2 } else { 1 }
     }
     #[inline(always)]
-    fn mask_n(&self) -> u32 {
+    pub fn mask_n(&self) -> u32 {
         if self.wide() { 0xffff } else { 0xff }
     }
 }
@@ -355,9 +373,9 @@ impl<const N: usize> Cache<N> {
 /// not without a fault, is `exec`'s (and not kept: the pages that say so
 /// may change without a word).
 #[inline(never)]
-fn decode_at<B: Local>(bus: &mut B, rip: u64) -> Decoded {
+pub fn decode_at<B: Local>(bus: &mut B, rip: u64) -> Decoded {
     let insn = if let Some(code) = bus.code(rip) {
-        decode_in(code, false)
+        decode_here(code, false)
     } else {
         let mut code = [0u8; MAX_LEN];
         let (n, _) = bus.fetch(rip, &mut code);
@@ -480,6 +498,12 @@ fn lower(i: &Insn, rip: u64) -> Option<Decoded> {
             0x90..=0x97 => (kind, reg, rm) = (by(XchgRR4, XchgRR8)?, 0, i.op_reg().into()),
             0x98 => kind = by(Cwde, Cdqe)?,
             0x99 => kind = by(Cdq, Cqo)?,
+            0xa4 | 0xa5 | 0xaa | 0xab
+                if i.rep == 0 && i.seg == Seg::None && i.pfx & ADDRSIZE == 0 =>
+            {
+                kind = if i.op < 0xaa { Movs } else { Stos };
+                op = if low { 0 } else { size.ilog2() };
+            }
             0xa8 | 0xa9 => {
                 (kind, rm, op, value) = (nby(TestRIN, TestRI4, TestRI8)?, 0, wide, imm);
             }
@@ -633,6 +657,20 @@ fn lower(i: &Insn, rip: u64) -> Option<Decoded> {
                 (0x54..=0x57, 0 | 0x66) if !mem => {
                     (kind, op) = (LogicXX, u32::from(i.op & 3));
                 }
+                (0x58 | 0x59 | 0x5c..=0x5f, 0xf3) | (0x2e | 0x2f, 0) => {
+                    kind = if mem { SingleXM } else { SingleXX };
+                    op = match i.op {
+                        0x58 => single::ADD,
+                        0x59 => single::MUL,
+                        0x5c => single::SUB,
+                        0x5d => single::MIN,
+                        0x5e => single::DIV,
+                        0x5f => single::MAX,
+                        _ => single::COMPARE,
+                    };
+                }
+                (0x2a, 0xf3) if !mem => (kind, op) = (SingleXR, i.rex_w().into()),
+                (0x2c, 0xf3) if !mem => (kind, op) = (SingleRX, i.rex_w().into()),
                 (0xdb, 0x66) if !mem => (kind, op) = (LogicXX, 0),
                 (0xdf, 0x66) if !mem => (kind, op) = (LogicXX, 1),
                 (0xeb, 0x66) if !mem => (kind, op) = (LogicXX, 2),
@@ -1443,6 +1481,28 @@ fn rare<B: Local>(c: &mut Cpu, bus: &mut B, d: Fields, high: u32) -> Option<()> 
             };
             set_n!(to, v & d.mask_n());
         }
+        Movs | Stos => {
+            if c.flags.bits & DF != 0 {
+                return None;
+            }
+            let (from, to) = (gpr!(RSI), gpr!(RDI));
+            macro_rules! one {
+                ($t:ty) => {{
+                    let v = if d.kind == Movs { load!($t, from) } else { gpr!(RAX) as $t };
+                    *get!(bus.at_mut::<{ size_of::<$t>() }>(to)) = v.to_le_bytes();
+                }};
+            }
+            match d.op() {
+                0 => one!(u8),
+                1 => one!(u16),
+                2 => one!(u32),
+                _ => one!(u64),
+            }
+            gpr!(RDI) = to.wrapping_add(1 << d.op());
+            if d.kind == Movs {
+                gpr!(RSI) = from.wrapping_add(1 << d.op());
+            }
+        }
         Leave => {
             let bp = gpr!(RBP);
             gpr!(RBP) = load!(u64, bp);
@@ -1657,6 +1717,31 @@ fn rare<B: Local>(c: &mut Cpu, bus: &mut B, d: Fields, high: u32) -> Option<()> 
         }
         MovRX8 => {
             gpr!(d.rm()) = c.xmm[d.reg()] as u64;
+        }
+        SingleXX | SingleXM => {
+            let b = if d.kind == SingleXX { c.xmm[d.rm()] as u32 } else { load!(u32) };
+            let a = c.xmm[d.reg()];
+            let (r, mxcsr) = single::run(d.op(), a as u32, b, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            if d.op() == single::COMPARE {
+                c.flags.put_status(STATUS, r.into());
+            } else {
+                c.xmm[d.reg()] = a & !u128::from(u32::MAX) | u128::from(r);
+            }
+        }
+        SingleXR => {
+            let v = gpr!(d.rm());
+            let v = if d.op() != 0 { v } else { i64::from(v as u32 as i32) as u64 };
+            let (low, high) = (v as u32, (v >> 32) as u32);
+            let (r, mxcsr) = single::run(single::FROM_INT, low, high, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            c.xmm[d.reg()] = c.xmm[d.reg()] & !u128::from(u32::MAX) | u128::from(r);
+        }
+        SingleRX => {
+            let a = c.xmm[d.rm()] as u32;
+            let (r, mxcsr) = single::run(single::TO_INT, a, 0, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            gpr!(d.reg()) = if d.op() != 0 { r as i32 as u64 } else { r.into() };
         }
         MulDivR4 | MulDivR8 => {
             if !mul_div(c, d.op(), d.kind == MulDivR8, gpr!(d.rm())) {

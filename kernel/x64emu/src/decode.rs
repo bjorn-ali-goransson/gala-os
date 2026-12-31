@@ -177,8 +177,23 @@ impl Reader<'_> {
     }
     /// A little-endian value of `n` bytes, sign-extended to 64 bits.
     fn signed(&mut self, n: usize) -> Result<u64, DecodeError> {
-        if n == 0 {
-            return Ok(0);
+        // Nearly always all of them are there.
+        if self.at + n <= MAX_LEN
+            && let Some(b) = self.b.get(self.at..self.at + n)
+        {
+            let v = match *b {
+                [] => 0,
+                [a] => a as i8 as i32,
+                [a, b] => i16::from_le_bytes([a, b]).into(),
+                [a, b, c, d] => i32::from_le_bytes([a, b, c, d]),
+                [a, b, c, d, e, f, g, h] => {
+                    self.at += 8;
+                    return Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h]));
+                }
+                _ => return Err(DecodeError::Invalid),
+            };
+            self.at += n;
+            return Ok(i64::from(v) as u64);
         }
         let mut v: u64 = 0;
         for i in 0..n {
@@ -350,6 +365,12 @@ pub fn decode32(bytes: &[u8]) -> Result<Insn, DecodeError> {
 
 /// Decodes in compatibility mode when `m32`, else in 64-bit mode.
 pub fn decode_in(bytes: &[u8], m32: bool) -> Result<Insn, DecodeError> {
+    decode_here(bytes, m32)
+}
+
+/// The same as a part of its caller.
+#[inline(always)]
+pub(crate) fn decode_here(bytes: &[u8], m32: bool) -> Result<Insn, DecodeError> {
     let mut r = Reader { b: bytes, at: 0 };
     let mut insn = Insn {
         len: 0,
