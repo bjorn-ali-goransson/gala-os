@@ -36,9 +36,11 @@ impl Near {
 /// Slots for reads, and for writes, by the low bits of the page's number.
 pub const SLOTS: usize = 32;
 /// Operations that are Rust's (`x64emu::single`, `x64emu::double`).
-pub const HELPERS: usize = SINGLES + DOUBLES;
+pub const HELPERS: usize = SINGLES + DOUBLES + VECTORS;
 const SINGLES: usize = 9;
 pub const DOUBLES: usize = if cfg!(feature = "doubles") { x64emu::double::OPS as usize } else { 0 };
+/// `x64emu::vector`, after the others.
+const VECTORS: usize = if cfg!(feature = "doubles") { 1 } else { 0 };
 /// Entries for indirect jumps.
 pub const JUMPS: usize = 256;
 
@@ -186,8 +188,11 @@ pub const COMPARE_DM: Thunk = 65;
 pub const FROM_INT_D: Thunk = 66;
 pub const FROM_INT_DM: Thunk = 68;
 pub const TO_INT_D: Thunk = 70;
+/// `x64emu::vector`: XMM registers as for `SINGLE`, the code in the next
+/// halfword.
+pub const VECTOR: Thunk = 72;
 /// Memory accesses: `access`.
-pub const ACCESS: Thunk = if cfg!(feature = "doubles") { 72 } else { DOUBLE };
+pub const ACCESS: Thunk = if cfg!(feature = "doubles") { 73 } else { DOUBLE };
 pub const COUNT: usize = ACCESS as usize + FORMS * OPS;
 /// Room for the thunks, in bytes.
 pub const ROOM: usize = if cfg!(feature = "doubles") { 5120 } else { 4608 };
@@ -615,6 +620,23 @@ fn doubles(a: &mut Asm<'_>, at: &mut [u16; COUNT], back: usize) {
         a.addw(LR, LR, 2);
         a.bx(LR);
     };
+    at[usize::from(VECTOR)] = a.at as u16;
+    for (to, lsb) in [(1, 0), (2, 4)] {
+        register(a, to, lsb, 4);
+        a.addw(to, to, XMM as i32);
+    }
+    a.mem_at_lr(Mem::Ldrh, 0, 2);
+    a.mem(Mem::Ldr, 3, CPU, offset_of!(Cpu, mxcsr) as u32);
+    a.push(1 << LR);
+    a.mem(Mem::Ldr, 12, CTX, at!(helpers) + 4 * (SINGLES + DOUBLES) as u32);
+    a.blx(12);
+    a.pop(1 << 3);
+    a.mov(LR, 3);
+    a.cmp(0, Op2::I(0));
+    a.b_if_back(Cond::Eq, odd);
+    a.addw(LR, LR, 4);
+    a.bx(LR);
+
     // The second operand is in r2 and r3.
     let compare = a.at;
     register(a, 0, 0, 4);

@@ -229,11 +229,35 @@ const DOUBLE: [Double; context::DOUBLES] = [
     double::<9>,
 ];
 
+/// `x64emu::vector` likewise, on registers where they are. False: `double`'s
+/// all ones.
+#[cfg(feature = "doubles")]
+extern "C" fn vector(code: u32, to: &Lanes, from: &Lanes, mxcsr: u32) -> u32 {
+    let [a, b] = [to, from].map(|l| core::array::from_fn(|n| l[n].get()));
+    match x64emu::vector::run(code, a, b, mxcsr) {
+        Some((r, m)) if m == mxcsr => {
+            for (to, r) in to.iter().zip(r) {
+                to.set(r);
+            }
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// An XMM register; both operands may be the same one.
+#[cfg(feature = "doubles")]
+type Lanes = [core::cell::Cell<u32>; 4];
+#[cfg(all(feature = "doubles", not(feature = "sim")))]
+type Vector = extern "C" fn(u32, &Lanes, &Lanes, u32) -> u32;
+
 /// Where the processor finds them.
 #[cfg(not(feature = "sim"))]
 fn helpers() -> [u32; HELPERS] {
     core::array::from_fn(|i| match SINGLE.get(i) {
         Some(f) => *f as usize as u32,
+        #[cfg(feature = "doubles")]
+        None if i == SINGLE.len() + DOUBLE.len() => vector as Vector as usize as u32,
         None => DOUBLE[i - SINGLE.len()] as usize as u32,
     })
 }

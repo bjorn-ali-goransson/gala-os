@@ -38,7 +38,7 @@ use crate::context::{
     access, lazy, saved,
 };
 #[cfg(feature = "doubles")]
-use crate::context::{COMPARE_D, DOUBLE, FROM_INT_D, FROM_INT_DM, TO_INT_D};
+use crate::context::{COMPARE_D, DOUBLE, FROM_INT_D, FROM_INT_DM, TO_INT_D, VECTOR};
 use crate::t32::{Alu, Asm, Cond, LR, Mem, Op2, Reg, Shift, modified};
 use core::mem::offset_of;
 use x64emu::Cpu;
@@ -263,7 +263,9 @@ fn effect(d: &Fields) -> Effect {
         Jcc | SetR | SetM | CmovR4 | CmovR8 | CmovM4 | CmovM8 | BtRR4 | BtRR8 | BtRI4 | BtRI8 => {
             Effect::Reads
         }
-        SingleXX | SingleXM | DoubleXX | DoubleXM if d.op() == single::COMPARE => Effect::Sets,
+        SingleXX | SingleXM if d.op() == single::COMPARE => Effect::Sets,
+        #[cfg(feature = "doubles")]
+        DoubleXX | DoubleXM if d.op() == double::COMPARE => Effect::Sets,
         _ => Effect::None,
     }
 }
@@ -271,6 +273,12 @@ fn effect(d: &Fields) -> Effect {
 /// The instruction may leave the block before anything is done.
 fn leaves(d: &Fields) -> bool {
     use Kind::*;
+    #[cfg(feature = "doubles")]
+    if matches!(d.kind, DoubleXX | DoubleXM | DoubleXR | DoubleXI | DoubleRX)
+        || matches!(d.kind, Vector | MovLM | MovHM | MovMH)
+    {
+        return true;
+    }
     matches!(
         d.kind,
         AluRM4
@@ -329,11 +337,6 @@ fn leaves(d: &Fields) -> bool {
             | SingleXM
             | SingleXR
             | SingleRX
-            | DoubleXX
-            | DoubleXM
-            | DoubleXR
-            | DoubleXI
-            | DoubleRX
     )
 }
 
@@ -1951,8 +1954,6 @@ impl<'a> T<'a> {
                 self.call(TO_INT + op as Thunk, &[(reg | rm << 4) as u16]);
                 self.elsewhere(reg);
             }
-            #[cfg(not(feature = "doubles"))]
-            DoubleXX | DoubleXM | DoubleXR | DoubleXI | DoubleRX | Shuffle => return self.odd(d),
             #[cfg(feature = "doubles")]
             DoubleXX | DoubleXM => {
                 let compare = op == double::COMPARE;
@@ -1977,6 +1978,26 @@ impl<'a> T<'a> {
             DoubleRX => {
                 self.call(TO_INT_D + op as Thunk, &[(reg | rm << 4) as u16]);
                 self.elsewhere(reg);
+            }
+            #[cfg(feature = "doubles")]
+            Vector => self.call(VECTOR, &[(reg | rm << 4) as u16, d.value as u16]),
+            #[cfg(feature = "doubles")]
+            MovLM | MovHM => {
+                let v = self.load(d, 3, false);
+                self.a.pair(false, v[0], v[1], CPU, xmm(reg) + if d.kind == MovHM { 8 } else { 0 });
+            }
+            #[cfg(feature = "doubles")]
+            MovMH => {
+                let (l, h) = (self.fix(2), self.fix(3));
+                self.a.pair(true, l, h, CPU, xmm(reg) + 8);
+                self.put(d, 3);
+            }
+            #[cfg(feature = "doubles")]
+            NotR1 => {
+                let (l, h) = (self.half(half(rm, 0)), self.half(half(rm, 1)));
+                let r = self.alloc();
+                self.a.alu(Alu::Eor, false, r, l, Op2::I(0xff));
+                self.set(rm, [Some(r), Some(h)]);
             }
             #[cfg(feature = "doubles")]
             Shuffle => {

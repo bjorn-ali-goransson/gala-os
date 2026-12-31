@@ -33,6 +33,7 @@ mod fp80;
 mod fp80t;
 pub mod single;
 mod sse;
+pub mod vector;
 mod x87;
 
 pub use cpu::{Bus, Cpu, Exit, MemFault, Stats};

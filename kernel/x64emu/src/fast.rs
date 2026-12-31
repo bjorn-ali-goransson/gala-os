@@ -19,11 +19,11 @@ use crate::cpu::{Bus, CS64, Cpu, Exit, RAX, RBP, RCX, RDI, RDX, RSI, RSP};
 use crate::decode::{
     ADDRSIZE, Insn, LOCK, MAX_LEN, Map, NONE, OPSIZE, RIP, Seg, decode_here, decode_in,
 };
-#[cfg(feature = "doubles")]
-use crate::double;
 use crate::exec::{Linear, run, step_counted};
 use crate::flags::{CF, DF, Flags, OF, Op, STATUS, TF, parity};
 use crate::single;
+#[cfg(feature = "doubles")]
+use crate::{double, vector};
 
 /// Memory nothing else changes while the interpreter runs: one processor
 /// runs programs, and whatever else writes their memory does so between
@@ -204,14 +204,33 @@ pub enum Kind {
     SingleXR,
     SingleRX,
     /// The same in double precision (`double`), and CVTSI2SD of memory.
+    #[cfg(feature = "doubles")]
     DoubleXX,
+    #[cfg(feature = "doubles")]
     DoubleXM,
+    #[cfg(feature = "doubles")]
     DoubleXR,
+    #[cfg(feature = "doubles")]
     DoubleXI,
+    #[cfg(feature = "doubles")]
     DoubleRX,
     /// Four words out of the eight of reg (0 to 3) and r/m: `value`'s
     /// octal digits, the lowest word's first.
+    #[cfg(feature = "doubles")]
     Shuffle,
+    /// `vector`'s: `value` is its code.
+    #[cfg(feature = "doubles")]
+    Vector,
+    /// MOVLPS and MOVHPS from memory, MOVHPS to it.
+    #[cfg(feature = "doubles")]
+    MovLM,
+    #[cfg(feature = "doubles")]
+    MovHM,
+    #[cfg(feature = "doubles")]
+    MovMH,
+    /// NOT of a register's low byte.
+    #[cfg(feature = "doubles")]
+    NotR1,
 }
 
 #[cfg(feature = "doubles")]
@@ -577,6 +596,8 @@ fn lower(i: &Insn, rip: u64) -> Option<Decoded> {
                     0 | 1 => {
                         (kind, op, value) = (nby(TestRIN, TestRI4, TestRI8)?, wide, imm);
                     }
+                    #[cfg(feature = "doubles")]
+                    2 if low && !mem => kind = NotR1,
                     _ if low => return None,
                     2 | 3 => {
                         op = ext.into();
@@ -729,12 +750,28 @@ fn lower(i: &Insn, rip: u64) -> Option<Decoded> {
                     kind = Shuffle;
                     value = shuffle(i.op, column, i.imm as u8)?;
                 }
+                #[cfg(feature = "doubles")]
+                (0x12, 0 | 0x66) => kind = MovLM,
+                #[cfg(feature = "doubles")]
+                (0x16, 0 | 0x66) => kind = MovHM,
+                #[cfg(feature = "doubles")]
+                (0x13, 0 | 0x66) if mem => kind = MovMX8,
+                #[cfg(feature = "doubles")]
+                (0x17, 0 | 0x66) if mem => kind = MovMH,
                 (0x2a, 0xf3) if !mem => (kind, op) = (SingleXR, i.rex_w().into()),
                 (0x2c, 0xf3) if !mem => (kind, op) = (SingleRX, i.rex_w().into()),
                 (0xdb, 0x66) if !mem => (kind, op) = (LogicXX, 0),
                 (0xdf, 0x66) if !mem => (kind, op) = (LogicXX, 1),
                 (0xeb, 0x66) if !mem => (kind, op) = (LogicXX, 2),
                 (0xef, 0x66) if !mem => (kind, op) = (LogicXX, 3),
+                #[cfg(feature = "doubles")]
+                (code, _) if !mem => {
+                    kind = Vector;
+                    value = vector::code(code, column, i.ext(), i.imm as u8)? as i32;
+                    if matches!(code, 0x72 | 0x73) {
+                        reg = rm; // ModRM.reg is the operation's
+                    }
+                }
                 _ => return None,
             }
         }
@@ -1803,8 +1840,6 @@ fn rare<B: Local>(c: &mut Cpu, bus: &mut B, d: Fields, high: u32) -> Option<()> 
             c.mxcsr = mxcsr;
             gpr!(d.reg()) = if d.op() != 0 { r as i32 as u64 } else { r.into() };
         }
-        #[cfg(not(feature = "doubles"))]
-        DoubleXX | DoubleXM | DoubleXR | DoubleXI | DoubleRX | Shuffle => return None,
         #[cfg(feature = "doubles")]
         DoubleXX | DoubleXM => {
             let b = if d.kind == DoubleXX { c.xmm[d.rm()] as u64 } else { load!(u64) };
@@ -1837,6 +1872,28 @@ fn rare<B: Local>(c: &mut Cpu, bus: &mut B, d: Fields, high: u32) -> Option<()> 
             c.mxcsr = mxcsr;
             gpr!(d.reg()) = if d.op() != 0 { r } else { u64::from(r as u32) };
         }
+        #[cfg(feature = "doubles")]
+        Vector => {
+            let lanes = |v: u128| core::array::from_fn(|n| (v >> (32 * n)) as u32);
+            let (a, b) = (lanes(c.xmm[d.reg()]), lanes(c.xmm[d.rm()]));
+            let (r, mxcsr) = vector::run(d.value as u32, a, b, c.mxcsr)?;
+            c.mxcsr = mxcsr;
+            c.xmm[d.reg()] = r.iter().rev().fold(0, |v, w| v << 32 | u128::from(*w));
+        }
+        #[cfg(feature = "doubles")]
+        MovLM => {
+            let v = load!(u64);
+            c.xmm[d.reg()] = c.xmm[d.reg()] & !u128::from(u64::MAX) | u128::from(v);
+        }
+        #[cfg(feature = "doubles")]
+        MovHM => {
+            let v = load!(u64);
+            c.xmm[d.reg()] = u128::from(c.xmm[d.reg()] as u64) | u128::from(v) << 64;
+        }
+        #[cfg(feature = "doubles")]
+        MovMH => store!(u64, (c.xmm[d.reg()] >> 64) as u64),
+        #[cfg(feature = "doubles")]
+        NotR1 => gpr!(d.rm()) ^= 0xff,
         #[cfg(feature = "doubles")]
         Shuffle => {
             let from = [c.xmm[d.reg()], c.xmm[d.rm()]];

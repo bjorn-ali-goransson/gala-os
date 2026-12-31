@@ -194,6 +194,18 @@ impl<'a, M: Memory> Sim<'a, M> {
             assert_eq!(self.r[13] % 8, 0);
             let r = match crate::SINGLE.get(function) {
                 Some(f) => f(self.r[0], self.r[1], self.r[2]),
+                #[cfg(feature = "doubles")]
+                None if function == crate::HELPERS - 1 => {
+                    let [to, from] = [1, 2].map(|r| self.r[r]);
+                    let mut lanes =
+                        |at| core::array::from_fn(|n| self.mem.load(at + 4 * n as u32, 4).into());
+                    let (a, b) = (lanes(to), lanes(from));
+                    let known = crate::vector(self.r[0], &a, &b, self.r[3]);
+                    for (n, a) in (0..).zip(&a) {
+                        self.mem.store(to + 4 * n, 4, a.get());
+                    }
+                    u64::from(known) | 0xdead_0001 << 32
+                }
                 None => {
                     let pair = |i: usize| join(&self.r[i..]);
                     let mxcsr = self.mem.load(self.r[13], 4);

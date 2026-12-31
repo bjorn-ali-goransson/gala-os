@@ -15,11 +15,10 @@ pub const OPS: u32 = 10;
 const ROUNDING: u32 = 3 << 13;
 const PRECISION_MASK: u32 = PE << 7;
 
-/// A number as an integer that compares the same. None: denormal,
-/// infinite, or none.
+/// A number, or an infinity, as an integer that compares the same.
 fn ordered(v: u64) -> Option<i64> {
     let size = v & !double::SIGN;
-    let normal = (size >> 52).wrapping_sub(1) < 0x7fe;
+    let normal = size.wrapping_sub(1 << 52) <= 0x7fe << 52;
     let v = if v & double::SIGN != 0 { -(size as i64) } else { size as i64 };
     (normal || size == 0).then_some(v)
 }
