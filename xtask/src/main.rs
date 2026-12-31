@@ -24237,6 +24237,18 @@ const NOT_IN_UM: &[(&str, &str)] = &[
     ("wifi_ui", "needs a screen (the network icon is on the taskbar)"),
     ("d2d1_window", "needs a screen (a window drawn with Direct2D)"),
     ("wow64_tray_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("appcontainer_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_appcontainer_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("mitigation_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_mitigation_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("startattr_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_startattr_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("stdhandles_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_stdhandles_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("procinfo_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_procinfo_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
+    ("thunk_test", "starts child processes (one NT process per Linux process)"),
+    ("wow64_ntdll_test", "32-bit code (WOW64): its segments are the kernel's GDT"),
     ("no_i8042", "a machine with no PS/2 controller: gala-um has no I/O ports and no input thread"),
 ];
 
