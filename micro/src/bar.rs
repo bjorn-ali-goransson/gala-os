@@ -351,6 +351,10 @@ impl<P: Platform> Platform for Bar<'_, P> {
         self.board.awaited();
     }
 
+    fn answers(&mut self) -> bool {
+        self.board.answers()
+    }
+
     fn stopped(&mut self) -> bool {
         self.board.stopped()
     }

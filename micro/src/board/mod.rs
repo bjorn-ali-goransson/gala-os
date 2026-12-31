@@ -63,7 +63,9 @@ const PAINT: u32 = 0x6761_6c61;
 
 // --- The processor ------------------------------------------------------
 
-/// Reads a register of the chip.
+/// Reads a register of the chip. (Inline: the RP2350's second processor
+/// must not come here through the flash.)
+#[inline(always)]
 fn read(register: usize) -> u32 {
     // SAFETY: callers pass the address of a memory-mapped register, never
     // of memory Rust knows, and none of the registers read here is harmed
@@ -72,6 +74,7 @@ fn read(register: usize) -> u32 {
 }
 
 /// Writes a register of the chip.
+#[inline(always)]
 fn write(register: usize, value: u32) {
     // SAFETY: as `read`; no register written here moves memory or the
     // stack.
@@ -280,6 +283,11 @@ impl Platform for Board {
     fn stopped(&mut self) -> bool {
         chip::opened()
     }
+    /// One on the USB port; the monitor's (`vt`) answers else.
+    #[cfg(feature = "dvi")]
+    fn answers(&mut self) -> bool {
+        chip::open()
+    }
 }
 
 /// The console, for the kernel's own lines: in the demonstration they go
@@ -293,6 +301,8 @@ impl Write for Console {
             chip::write_log(s.as_bytes());
             if REPORTING.load(Relaxed) != 0 {
                 s.bytes().for_each(chip::write_terminal);
+                #[cfg(feature = "dvi")]
+                s.bytes().for_each(chip::screen::report);
             }
         }
         #[cfg(not(feature = "demo"))]

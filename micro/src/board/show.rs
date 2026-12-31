@@ -15,10 +15,15 @@ type Failure = Option<(&'static str, u32)>;
 
 pub fn run((pool, cache): Memory<'_>) -> ! {
     let mut round = 0u32;
+    let mut terminal = Board;
+    #[cfg(feature = "dvi")]
+    let mut terminal = gala_micro::vt::Vt::new(&mut terminal, &chip::screen::TEXT);
     let mut before: Failure = None;
     loop {
         round = round.wrapping_add(1);
         log!("demo: round {round}");
+        #[cfg(feature = "dvi")]
+        let (began, [before_it, ..]) = (chip::now(), chip::screen::state());
         if chip::opened() {
             log!("demo: a terminal has opened the USB port");
             chip::forget_opened();
@@ -35,9 +40,8 @@ pub fn run((pool, cache): Memory<'_>) -> ! {
                 return true;
             };
             let program = &PROGRAMS[n];
-            let mut board = Board;
-            board.write(CLEAN);
-            let mut bar = Bar::new(&mut board, 520).log_apart();
+            terminal.write(CLEAN);
+            let mut bar = Bar::new(&mut terminal, 520).log_apart();
             // The bar shows the pool as nobody's meanwhile.
             bar.memory("nothing", 0, pool.len());
             caption(&mut bar, scene.caption, before.take());
@@ -60,6 +64,18 @@ pub fn run((pool, cache): Memory<'_>) -> ! {
             }
             !bar.stopped()
         });
+        #[cfg(feature = "dvi")]
+        {
+            let [frames, late, broken, fault] = chip::screen::state();
+            let ms = (chip::now() - began) / 10_000;
+            log!(
+                "screen: {} frames in {ms} ms, {late} lines late, begun again {broken} times",
+                frames.wrapping_sub(before_it)
+            );
+            if fault != 0 {
+                log!("screen: STOPPED: the second processor has had exception {fault}");
+            }
+        }
         if whole {
             log!("demo: the round is over");
         }

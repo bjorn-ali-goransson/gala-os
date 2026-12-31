@@ -16,6 +16,8 @@
 //!   `demo`: which ones.
 //! - `bar`: the terminal's last row, which always shows the free RAM.
 //! - `cdc`: the console as a serial port on a USB cable.
+//! - `vt`, `dvi`, `font`: the console on a monitor of the board's own: the
+//!   terminal, the picture's lines and its characters.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -23,7 +25,9 @@
 pub mod bar;
 pub mod cdc;
 pub mod demo;
+pub mod dvi;
 pub mod elf;
+pub mod font;
 pub mod kernel;
 pub mod linux;
 pub mod mem;
@@ -31,13 +35,16 @@ pub mod pe;
 pub mod script;
 pub mod store;
 pub mod tty;
+pub mod vt;
 
 /// The pages of 4 KiB a board of 520 KB gives its program (the linker
 /// refuses a build where they, or the stack that is left, do not fit): those
 /// the cache of decoded instructions leaves (`mem::CACHED`). The RP2350
 /// gives 11 more for the interpreter's inner loop, which its flash is too
-/// slow for (micro/rp2350/hot.ld).
+/// slow for (micro/rp2350/hot.ld), and 4 for a monitor (`vt`, `dvi`): its
+/// text, its font, two lines of its picture and what draws them.
 pub const BOARD_PAGES: usize = (if cfg!(feature = "rp2350") { 112 } else { 123 })
+    - (if cfg!(feature = "dvi") { 4 } else { 0 })
     - size_of::<mem::CodeCache>().div_ceil(mem::PAGE);
 
 /// The terminal a program sees; the row below is the status bar's (`bar`).

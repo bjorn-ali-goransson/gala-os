@@ -253,6 +253,10 @@ impl<P: Platform> Platform for Script<'_, P> {
         self.platform.log(bytes);
     }
 
+    fn answers(&mut self) -> bool {
+        self.platform.answers()
+    }
+
     fn stopped(&mut self) -> bool {
         if self.platform.stopped() {
             return true;

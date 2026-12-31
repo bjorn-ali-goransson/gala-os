@@ -9,14 +9,17 @@
 //! with 0, the board stops by itself, and all of the console came over the
 //! USB cable, which also gives a typed line back.
 //!
-//! The emulator is a Go program: `go install` builds the pinned commit
-//! into target/prebuilt (the checksum database of Go's modules vouches for
-//! its source). RP2350SIM=<path> takes another one.
+//! The emulator is a Go program: `go` fetches the pinned commit (the
+//! checksum database of Go's modules vouches for it) and builds it into
+//! target/prebuilt, with xtask/rp2350sim/hstx-pace.patch. RP2350SIM=<path> takes another one.
 //!
 //! What a pass does not show, because the emulator leaves it out: the boot
 //! ROM's own code (the emulator starts an image whose boot block is
-//! damaged, so `check_image` is all that stands for the ROM's judgement), the flash chip and its bus, the crystal's and the PLL's
-//! start (they are ready at once), voltages, and exact cycle counts.
+//! damaged, so `check_image` is all that stands for the ROM's judgement), the
+//! flash chip and its bus, the crystal's and the PLLs' start (they are ready
+//! at once) and the clocks made of them (clk_sys counts as 150 MHz whatever
+//! is set), voltages, waits of one core for the other at the same bank of
+//! RAM, and exact cycle counts.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -24,10 +27,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::micro::{self, TARGET};
-use crate::{Result, cargo, target_dir};
+use crate::{Result, cargo, run_cmd, target_dir};
 
-const EMULATOR: &str = "github.com/akhenakh/rp2350sim/cmd/rp2350sim";
+const EMULATOR: &str = "github.com/akhenakh/rp2350sim";
 const EMULATOR_COMMIT: &str = "1587281e62e7fea244b7b2e253374d15c1f619c4";
+
+/// What gala adds to it: HSTX's pace, and cores that wait apart.
+const EMULATOR_PATCH: &str = include_str!("../rp2350sim/hstx-pace.patch");
 
 const FLASH: u32 = 0x1000_0000;
 const FLASH_SIZE: usize = 4 << 20;
@@ -90,35 +96,57 @@ pub fn cli(args: &[String]) -> Result {
 }
 
 /// `cargo xtask micro-demo [--no-run]`: the image that shows gala micro to
-/// people. Edit and vi run by themselves, round after round, on the terminal
-/// that has the board's USB port open; the kernel's own lines go to UART0.
+/// people. Edit and vi run by themselves, round after round, on a monitor at
+/// GP12 to GP19 and on the terminal that has the board's USB port open; the
+/// kernel's own lines go to UART0. With --no-screen the monitor is left out.
 ///
 /// In the emulator it must get through a round: every program ended
 /// well, what it saved was on the next one's screen, and the USB port had
-/// the screen alone, while the log had all of the kernel's lines.
+/// the screen alone, while the log had all of the kernel's lines. The
+/// monitor's picture as the emulator decodes it is
+/// target/micro/gala-micro-demo.png, for a look; that no line was late is
+/// checked, and what HSTX's pins send is micro/tests/dvi.rs's.
 pub fn demo(args: &[String]) -> Result {
-    let mut boot = true;
+    let (mut boot, mut screen) = (true, true);
     for arg in args {
         match arg.as_str() {
             "--no-run" => boot = false,
-            _ => return Err(format!("micro-demo: {arg}? usage: micro-demo [--no-run]")),
+            "--no-screen" => screen = false,
+            _ => {
+                return Err(format!(
+                    "micro-demo: {arg}? usage: micro-demo [--no-screen] [--no-run]"
+                ));
+            }
         }
     }
     let programs = micro::programs(vec!["edit".into(), "busybox".into()])?;
     let dir = target_dir().join("micro");
     fs::create_dir_all(&dir).map_err(|e| format!("making {dir:?}: {e}"))?;
     let file = dir.join("gala-micro-demo.uf2");
-    let size = make(&programs, None, "demo", &file)?;
+    let size = make(&programs, None, if screen { "dvi" } else { "demo" }, &file)?;
     println!("micro-demo: {}: {size} of {FLASH_SIZE} bytes of flash", file.display());
+    if screen {
+        check_screen_code(&micro::Sizes::read(&file.with_extension("elf"))?.symbols)?;
+    }
     if !boot {
         return Ok(());
     }
-    let run = run(&emulator()?, &file, DEMO_END, 300, &[])?;
-    if let Err(why) = demo_verdict(&run) {
+    let picture = file.with_extension("png");
+    let _ = fs::remove_file(&picture);
+    let name = picture.to_str().ok_or("the target directory's name is not UTF-8")?;
+    let more: &[&str] = if screen { &["-dvi-png", name] } else { &[] };
+    let run = run(&emulator()?, &file, DEMO_END, 300, more)?;
+    let verdict = demo_verdict(&run)
+        .and_then(|()| if screen { screen_verdict(&run.log, &picture) } else { Ok(()) });
+    if let Err(why) = verdict {
         return Err(format!("{why}; the boot's log: {}{}", run.path.display(), run.report));
     }
     micro::print_steps(&run.log);
-    for line in run.log.lines().filter(|l| l.contains(": exit ") || l.contains(": stack: ")) {
+    for line in run
+        .log
+        .lines()
+        .filter(|l| [": exit ", ": stack: ", "micro: screen: "].iter().any(|s| l.contains(s)))
+    {
         println!("  {}", line.trim_start_matches("micro: "));
     }
     println!("micro-demo: ok: a round of the demonstration passed on the RP2350's emulator");
@@ -164,9 +192,12 @@ fn demo_verdict(run: &Run) -> Result {
             "{all} bytes of the console are not the screen's {usb} on USB and the log's {logged}"
         ));
     }
+    // Programs step over spaces that are there already.
+    let close = |text: &str| text.replace(' ', "");
+    let screen = close(&screen);
     let mut left = screen.as_str();
     for text in DEMO_SHOWS {
-        left = left.split_once(text).ok_or(format!("the screen did not show `{text}`"))?.1;
+        left = left.split_once(&close(text)).ok_or(format!("the screen did not show `{text}`"))?.1;
     }
     for name in ["edit.exe", "vi"] {
         let ends = log.iter().filter(|l| l.starts_with(&format!("micro: {name}: exit "))).count();
@@ -175,6 +206,18 @@ fn demo_verdict(run: &Run) -> Result {
             return Err(format!("{name} did not end well, once, without gaps"));
         }
     }
+    Ok(())
+}
+
+/// The picture went on without a gap, and the emulator could decode it.
+fn screen_verdict(log: &str, picture: &Path) -> Result {
+    let line = log.lines().find_map(|l| l.strip_prefix("micro: screen: "));
+    let line = line.ok_or("the board does not say how the monitor's picture went")?;
+    if line.starts_with("0 frames") || !line.ends_with(" 0 lines late, begun again 0 times") {
+        return Err(format!("the monitor's picture: {line}"));
+    }
+    let png = fs::read(picture).map_err(|e| format!("the monitor's picture, {picture:?}: {e}"))?;
+    println!("micro-demo: {}: {} bytes, the monitor's last frame", picture.display(), png.len());
     Ok(())
 }
 
@@ -296,6 +339,19 @@ fn check_hot_code(segments: &[Segment<'_>]) -> Result {
     Ok(())
 }
 
+/// So does what draws the monitor's lines, which cannot wait for the flash:
+/// micro/rp2350/hot.ld names it.
+fn check_screen_code(symbols: &[(u64, u64, String)]) -> Result {
+    for name in ["gala_micro::dvi::draw", "::screen::scan"] {
+        // (Not the linker's way to it from flash, which has a longer name.)
+        let at = symbols.iter().find(|s| s.2.ends_with(name) && s.1 > 100).map(|s| s.0);
+        if !at.is_some_and(|at| RAM.contains(&(at as u32))) {
+            return Err(format!("{name} does not run from RAM (micro/rp2350/hot.ld): {at:x?}"));
+        }
+    }
+    Ok(())
+}
+
 /// What the RP2350's boot ROM asks of an image before it starts it: a block
 /// loop in the first 4 KB with an IMAGE_DEF for a secure Arm program, and,
 /// as the block names no others, the vector table at the image's start.
@@ -392,21 +448,40 @@ fn emulator() -> Result<PathBuf> {
         return Ok(path.into());
     }
     let dir = target_dir().join("prebuilt").join(format!("rp2350sim-{EMULATOR_COMMIT}"));
-    let program = dir.join("rp2350sim");
-    if !program.is_file() {
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let dir = fs::canonicalize(&dir).map_err(|e| e.to_string())?;
-        eprintln!("xtask: building the RP2350 emulator ({EMULATOR} at {EMULATOR_COMMIT})");
-        let status = Command::new("go")
-            .args(["install", "-p", "2", &format!("{EMULATOR}@{EMULATOR_COMMIT}")])
-            .env("GOBIN", dir)
-            .env("GOFLAGS", "")
-            .status()
-            .map_err(|e| format!("go (it builds the RP2350 emulator): {e}"))?;
-        if !status.success() {
-            return Err("the RP2350 emulator does not build".into());
-        }
+    let (program, built_with) = (dir.join("rp2350sim"), dir.join("built.patch"));
+    if program.is_file() && fs::read(&built_with).is_ok_and(|p| p == EMULATOR_PATCH.as_bytes()) {
+        return Ok(program);
     }
+    eprintln!("xtask: building the RP2350 emulator ({EMULATOR} at {EMULATOR_COMMIT}, patched)");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dir = fs::canonicalize(&dir).map_err(|e| e.to_string())?;
+    let go = || {
+        let mut go = Command::new("go");
+        go.env("GOFLAGS", "").env("GOWORK", "off").current_dir(&dir);
+        go
+    };
+    let download = go()
+        .args(["mod", "download", "-json", &format!("{EMULATOR}@{EMULATOR_COMMIT}")])
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("go (it builds the RP2350 emulator): {e}"))?;
+    let answer = String::from_utf8_lossy(&download.stdout);
+    let module = answer
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("\"Dir\": \"")?.strip_suffix("\","))
+        .ok_or_else(|| format!("the RP2350 emulator's source did not come: {answer}"))?;
+    let source = dir.join("src");
+    run_cmd(Command::new("cp").args(["-r", "--no-preserve=mode", module]).arg(&source))?;
+    let patch = dir.join("new.patch");
+    fs::write(&patch, EMULATOR_PATCH).map_err(|e| e.to_string())?;
+    run_cmd(Command::new("patch").args(["-p1", "-s", "-d"]).arg(&source).arg("-i").arg(&patch))?;
+    let mut build = go();
+    build.args(["build", "-p", "2", "-o"]).arg(dir.join("rp2350sim")).arg("./cmd/rp2350sim");
+    run_cmd(build.current_dir(&source))?;
+    fs::remove_dir_all(&source).map_err(|e| e.to_string())?;
+    // Last: what is there now is whole.
+    fs::rename(&patch, &built_with).map_err(|e| e.to_string())?;
     Ok(program)
 }
 

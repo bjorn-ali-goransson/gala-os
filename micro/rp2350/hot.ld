@@ -13,5 +13,7 @@
 *(.text.*gala_micro3memNt*5Space15frame_for_write .text.*gala_micro3memNt*5Space11first_after)
 *(.text.*gala_micro3memNt*5Space6at_far* .text.*gala_micro3memNt*5Space10at_mut_far*)
 *(.text.*gala_micro3memNt*5Space4code* .text.*gala_micro3memNt*5Space4keep*)
+/* The monitor's: its lines cannot wait for the flash at all. */
+*(.text.*gala_micro3dvi4draw* .text.*rp23506screen4scan*)
 *(.text.*compiler_builtins3mem* .text.__aeabi_mem*)
 . = ALIGN(8);

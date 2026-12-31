@@ -4955,7 +4955,7 @@ commands:
                the chip (all the programs take it a quarter of an hour)
   micro-demo   write target/micro/gala-micro-demo.uf2, on which Edit and vi run by
                themselves for ever, and run a round of it in the emulator:
-               micro-demo [--no-run]
+               micro-demo [--no-screen] [--no-run]
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):

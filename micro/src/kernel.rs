@@ -172,6 +172,11 @@ pub trait Platform {
     fn stopped(&mut self) -> bool {
         false
     }
+    /// A terminal is there that answers programs' questions by itself (what
+    /// it is, where the cursor stands).
+    fn answers(&mut self) -> bool {
+        false
+    }
     /// The program holds `used` of its `total` pages of RAM. Said often,
     /// changed or not: it must be cheap.
     fn memory(&mut self, _program: &str, _used: usize, _total: usize) {}

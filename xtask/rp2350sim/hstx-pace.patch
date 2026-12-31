@@ -1,0 +1,281 @@
+rp2350sim: HSTX at the speed of its pins, and two cores that wait apart.
+
+For gala micro's monitor (micro/src/dvi.rs), whose second core must have
+each line ready in time. Upstream, HSTX takes a word of its FIFO in every
+cycle of clk_sys, nine times faster than the pins send it; a miss of the
+flash cache holds up both cores; and every instruction takes one cycle.
+Here symbols leave at the serializer's rate, a miss holds up the core that
+has it, and the second core pays the second cycle a Cortex-M33 takes for a
+load or a taken branch. The lanes' rotations go to the right and take the
+upper bits, as the RP2350's do, lane 0 is blue, and lines and frames end at
+the blanking and the vsync that the pins carry: the PNG is the picture a
+monitor would show.
+
+Changes Apache-2.0 code (github.com/akhenakh/rp2350sim).
+
+--- a/internal/rp2350/hstx.go
++++ b/internal/rp2350/hstx.go
+@@ -64,8 +64,16 @@
+ 	height       int
+ 	activeW      int
+ 	serial       uint64
++	// clk_hstx cycles, in units of 1/hstxSysMHz, until the next symbol.
++	owed int
+ }
+ 
++// gala: clk_sys and clk_hstx of gala micro's image with a monitor.
++const (
++	hstxSysMHz = 144
++	hstxMHz    = 126
++)
++
+ func newHSTX() *hstxBlock {
+ 	h := &hstxBlock{
+ 		ctrl: newRegBlock(hstxCtrlBase, 0x1000),
+@@ -193,10 +201,34 @@
+ 	return n
+ }
+ 
++// tick is one cycle of clk_sys. gala: symbols leave at the serializer's
++// rate, one every CSR.N_SHIFTS cycles of clk_hstx; commands take no time.
+ func (h *hstxBlock) tick() {
+ 	if h.csr&1 == 0 {
+ 		return
+ 	}
++	h.owed -= hstxMHz
++	for h.owed <= 0 {
++		mode, left := h.mode, h.remaining
++		if h.fifoLevel == 0 && !(mode != hstxModeIdle && h.repeat && h.repeatLoaded) {
++			h.owed = 0
++			return
++		}
++		h.step()
++		if mode != hstxModeIdle {
++			n := 1
++			if mode == hstxModeTMDS {
++				n = left
++				if h.mode == mode {
++					n -= h.remaining
++				}
++			}
++			h.owed += n * int(h.csr>>16&0x1F) * hstxSysMHz
++		}
++	}
++}
++
++func (h *hstxBlock) step() {
+ 	if h.csr&(1<<1) != 0 && h.mode != hstxModeIdle && h.repeat && h.repeatLoaded {
+ 		h.output(h.repeatWord)
+ 		h.rotateRepeat()
+@@ -233,16 +265,13 @@
+ 	switch cmd & 0xE {
+ 	case 0x0: // RAW, RAW_REPEAT
+ 		h.mode = hstxModeRaw
++		if len(h.line) != 0 {
++			h.lines = append(h.lines, append([]byte(nil), h.line...))
++			h.line = h.line[:0]
++		}
+ 	case 0x2: // TMDS, TMDS_REPEAT
+ 		h.mode = hstxModeTMDS
+-		if count > 0 && h.activeW != count {
+-			// The active width changed (a mode switch): relearn the frame
+-			// height and start the current frame again.
+-			h.activeW = count
+-			h.height = dviHeightForWidth(count)
+-			h.lines = h.lines[:0]
+-		}
+-		h.line = h.line[:0]
++		// gala: a line may be several commands; the blanking ends it.
+ 	default:
+ 		h.mode, h.remaining = hstxModeIdle, 0
+ 		h.repeat = false
+@@ -252,6 +281,10 @@
+ func (h *hstxBlock) output(v uint32) {
+ 	switch h.mode {
+ 	case hstxModeRaw:
++		// gala: vsync, on lane 0 and low, ends a frame.
++		if c := v & 0x3FF; (c == 0x354 || c == 0x0AB) && len(h.lines) != 0 {
++			h.finalize()
++		}
+ 		if h.remaining > 0 {
+ 			h.remaining--
+ 			if h.remaining == 0 {
+@@ -281,7 +314,8 @@
+ }
+ 
+ func (h *hstxBlock) lane(v uint32, rot, width uint32) uint32 {
+-	return bits.RotateLeft32(v, int(rot)) & ((1 << width) - 1)
++	// gala: to the right, and the bits below bit 8.
++	return bits.RotateLeft32(v, -int(rot)) & 0xFF &^ (1<<(8-width) - 1)
+ }
+ 
+ // decodePixel reconstructs the packed little-endian pixel from the three TMDS
+@@ -293,11 +327,11 @@
+ 	n0++
+ 	n1++
+ 	n2++
+-	r := h.lane(v, h.expandTMD&0x1F, n0)
++	// gala: lane 0 is blue and lane 2 red; as RGB888.
++	b := h.lane(v, h.expandTMD&0x1F, n0)
+ 	g := h.lane(v, (h.expandTMD>>8)&0x1F, n1)
+-	b := h.lane(v, (h.expandTMD>>16)&0x1F, n2)
+-	total := n0 + n1 + n2
+-	return r<<(total-n0) | g<<(total-n0-n1) | b
++	r := h.lane(v, (h.expandTMD>>16)&0x1F, n2)
++	return r<<16 | g<<8 | b
+ }
+ 
+ // consumePixels takes the pixels of one expander output word. HSTX packs
+@@ -309,7 +343,7 @@
+ 	}
+ 	pixelBits := h.pixelBits()
+ 	perWord := max(32/pixelBits, 1)
+-	bytesPer := (pixelBits + 7) / 8
++	const bytesPer = 3
+ 	encShift := int((h.shift >> 16) & 0x1F)
+ 	for i := 0; i < perWord && h.remaining != 0; i++ {
+ 		data := bits.RotateLeft32(v, -i*encShift)
+@@ -323,10 +357,6 @@
+ 	}
+ 	if h.remaining == 0 {
+ 		h.endCommand()
+-		h.lines = append(h.lines, append([]byte(nil), h.line...))
+-		if h.height > 0 && len(h.lines) >= h.height {
+-			h.finalize()
+-		}
+ 	}
+ }
+ 
+@@ -392,40 +422,10 @@
+ 	if w == 0 || rows == 0 {
+ 		return nil
+ 	}
+-	bits := h.pixelBits()
+-	bytesPer := (bits + 7) / 8
+-	if bytesPer < 1 || bytesPer > 4 {
+-		return nil
+-	}
++	w /= 3
+ 	img := image.NewRGBA(image.Rect(0, 0, w, rows))
+-	for y := 0; y < rows; y++ {
+-		for x := 0; x < w; x++ {
+-			off := (y*w + x) * bytesPer
+-			if off+bytesPer > len(data) {
+-				continue
+-			}
+-			var r, g, b uint8
+-			switch bytesPer {
+-			case 1:
+-				px := data[off]
+-				r = px >> 5
+-				g = (px >> 2) & 7
+-				b = px & 3
+-				r, g, b = uint8(uint32(r)*255/7), uint8(uint32(g)*255/7), uint8(uint32(b)*255/3)
+-			case 2:
+-				px := uint16(data[off]) | uint16(data[off+1])<<8
+-				r = uint8(px>>11) * 255 / 31
+-				g = uint8((px>>5)&0x3F) * 255 / 63
+-				b = uint8(px&0x1F) * 255 / 31
+-			default:
+-				r, g, b = data[off], data[off+1], data[off+2]
+-			}
+-			i := img.PixOffset(x, y)
+-			img.Pix[i] = r
+-			img.Pix[i+1] = g
+-			img.Pix[i+2] = b
+-			img.Pix[i+3] = 0xFF
+-		}
++	for i := range w * rows {
++		copy(img.Pix[4*i:], []byte{data[3*i+2], data[3*i+1], data[3*i], 0xFF})
+ 	}
+ 	return img
+ }
+--- a/internal/rp2350/chip.go
++++ b/internal/rp2350/chip.go
+@@ -96,6 +96,10 @@
+ 	// (PSRAM or an XIP miss): a DMA engine ticked from inside the stall may
+ 	// itself access the bus, and the outer advance already owns the clock.
+ 	busStall bool
++	// gala: cycles each core still waits, for the flash or a slow
++	// instruction, while the other goes on; and the data reads so far.
++	waits [2]uint64
++	reads uint64
+ 
+ 	CPU0 *m33.CPU
+ 	CPU1 *m33.CPU
+@@ -1285,8 +1289,13 @@
+ 	} else {
+ 		c.core = 1
+ 	}
++	if c.waits[c.core] > 0 {
++		c.waits[c.core]--
++		return
++	}
+ 	pc := cpu.R[15]
+ 	c.execPC = pc
++	reads := c.reads
+ 	if c.traps != nil {
+ 		if tr, ok := c.traps.match(c.core, pc); ok {
+ 			c.hitTrap(tr)
+@@ -1340,6 +1349,14 @@
+ 		c.profile.observe(c, c.core, pc, cpu.R[13], psp)
+ 	}
+ 	cpu.Step()
++	// gala: the second core has lines to deliver in time: it pays the
++	// second cycle that a Cortex-M33 takes for a load or a taken branch.
++	if c.core == 1 {
++		c.waits[1] += c.reads - reads
++		if at := cpu.R[15]; at != pc+2 && at != pc+4 {
++			c.waits[1]++
++		}
++	}
+ 	if c.pendingMPU {
+ 		cpu.SetITState(cpu.FaultIT)
+ 		c.raisePendingMPU(cpu)
+@@ -2265,6 +2282,7 @@
+ // Bus interface implementation.
+ 
+ func (c *Chip) Read8(addr uint32) uint8 {
++	c.reads++
+ 	if !c.mpuCheck(addr, 1, false, false) {
+ 		c.mpuFault(addr, false, false)
+ 		return 0
+@@ -2366,6 +2384,7 @@
+ }
+ 
+ func (c *Chip) Read32(addr uint32) uint32 {
++	c.reads++
+ 	if !c.mpuCheck(addr, 4, false, false) {
+ 		c.mpuFault(addr, false, false)
+ 		return 0
+--- a/internal/rp2350/xip_cache.go
++++ b/internal/rp2350/xip_cache.go
+@@ -207,13 +207,18 @@
+ // window offset off. It charges one latency per missed 8-byte line and leaves
+ // the cache untouched while XIP_CTRL has the cache disabled.
+ func (c *Chip) xipAccess(off uint32, size int) {
++	charge := c.advanceEngines
++	if c.inCPU {
++		// gala: a miss holds up the core that has it, not the other.
++		charge = func(cycles uint64) { c.waits[c.core] += cycles }
++	}
+ 	if c.xip == nil || size <= 0 {
+ 		return
+ 	}
+ 	x := c.xip
+ 	x.countAccess()
+ 	if !x.enabled {
+-		c.advanceEngines(uint64(c.xipLatency))
++		charge(uint64(c.xipLatency))
+ 		return
+ 	}
+ 	first := off &^ xipLineMask
+@@ -233,7 +238,7 @@
+ 			break
+ 		}
+ 	}
+-	c.advanceEngines(misses * uint64(c.xipLatency))
++	charge(misses * uint64(c.xipLatency))
+ }
+ 
+ // xipRawAccess services a read through a no-cache or no-translate XIP alias.

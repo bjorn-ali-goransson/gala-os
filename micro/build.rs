@@ -1,5 +1,6 @@
-//! The board's link: its linker script, and the programs its flash holds.
-//! A build for the host needs neither.
+//! The screen's font as tables, and the board's link: its linker script,
+//! and the programs its flash holds. A build for the host needs only the
+//! first.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use std::path::Path;
@@ -7,6 +8,7 @@ use std::{env, fs};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    font();
     let var = |name: &str| env::var(name).unwrap_or_default();
     if var("CARGO_CFG_TARGET_OS") != "none" {
         return;
@@ -77,4 +79,38 @@ fn main() {
         Err(_) => "const NTDLL: Option<&[u8]> = None;\n".to_string(),
     };
     fs::write(Path::new(&var("OUT_DIR")).join("programs.rs"), out).expect("writing programs.rs");
+}
+
+/// font/spleen-8x16.bdf as `CODES`, the characters in order, and `BITS`,
+/// the glyphs by their rows: glyph 0 is what stands for a character that
+/// is not there, glyph n + 1 is that of `CODES[n]`. Bit 7 is on the left.
+fn font() {
+    const FILE: &str = "font/spleen-8x16.bdf";
+    println!("cargo:rerun-if-changed={FILE}");
+    let text = fs::read_to_string(FILE).expect(FILE);
+    let (mut codes, mut bits) = (Vec::new(), [[0u8; 256]; 16]);
+    // A box with a gap, unlike any of the font's.
+    for (y, row) in bits.iter_mut().enumerate().take(12).skip(2) {
+        row[0] = if y == 2 || y == 11 { 0x6e } else { 0x42 };
+    }
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if let Some(code) = line.strip_prefix("ENCODING ") {
+            codes.push(code.parse::<u16>().expect("a character of 16 bits"));
+        } else if let Some(size) = line.strip_prefix("BBX ") {
+            assert_eq!(size, "8 16 0 -4", "every glyph fills its cell");
+        } else if line == "BITMAP" {
+            for row in &mut bits {
+                let byte = lines.next().expect("16 rows");
+                row[codes.len()] = u8::from_str_radix(byte, 16).expect("a row of 8 bits");
+            }
+        }
+    }
+    assert!(codes.len() == 255 && codes.is_sorted(), "{FILE}: {} glyphs", codes.len());
+    let out = format!(
+        "/// The characters of glyphs 1 to 255.\npub const CODES: [u16; 255] = {codes:?};\n\
+         const BITS: [[u8; 256]; 16] = {bits:?};\n"
+    );
+    let dir = env::var("OUT_DIR").expect("cargo sets it");
+    fs::write(Path::new(&dir).join("font.rs"), out).expect("writing font.rs");
 }

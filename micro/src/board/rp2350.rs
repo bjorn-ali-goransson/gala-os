@@ -6,14 +6,23 @@
 //! (the board's pin 1) and GP1 receives (pin 2), for a serial adapter of
 //! 3.3 V. A terminal that opens the USB port late gets the last 2 KB.
 //!
-//! GP12 to GP19 are not touched: they are the screen's (a DVI connector).
+//! GP12 to GP19 are for a monitor (a DVI connector, `screen`), and are not
+//! touched without the feature `dvi`.
+//!
+//! clk_sys runs at 150 MHz, what the chip is specified for. With a monitor
+//! it is 144 MHz: PLL_SYS makes the monitor's 126 MHz then, and PLL_USB
+//! both the processors' clock and, a third of it, USB's 48 MHz.
 //!
 //! Addresses, fields and the order of the steps are the RP2350 datasheet's
 //! and the pico-sdk's (THIRD_PARTY.md).
 
+#[cfg(feature = "dvi")]
+pub mod screen;
 mod usb;
 
 pub use usb::INTERRUPT;
+#[cfg(feature = "dvi")]
+pub use usb::open;
 #[cfg(feature = "demo")]
 pub use usb::{forget_opened, opened};
 
@@ -47,6 +56,9 @@ const PLL_USB: usize = 0x4005_8000;
 const UART0: usize = 0x4007_0000;
 const TIMER0: usize = 0x400b_0000;
 const TICKS: usize = 0x4010_8000;
+
+/// clk_sys, and clk_peri with it.
+pub const CLOCK: u32 = if cfg!(feature = "dvi") { 144_000_000 } else { 150_000_000 };
 
 /// Writes at these offsets from an APB register set or clear its bits.
 const SET: usize = 0x2000;
@@ -111,7 +123,7 @@ pub fn init() {
     write(TICKS + 0x1c, 12);
     write(TICKS + 0x18, 1);
     let out = restart(RESET_IO_BANK0 | RESET_PADS_BANK0 | RESET_TIMER0 | RESET_UART0);
-    uart(if clock.is_ok() { 150_000_000 } else { 12_000_000 });
+    uart(if clock.is_ok() { CLOCK } else { 12_000_000 });
     // Alarm 0 may interrupt; `idle` alone sets it, with interrupts masked.
     write(TIMER_INTE, 1);
     write(NVIC_ISER0, 1);
@@ -131,10 +143,17 @@ pub fn init() {
         say(why);
         say("\r\n");
     }
+    // Later than the USB port, whose clock it shares.
+    #[cfg(feature = "dvi")]
+    if let Err(why) = clock.and_then(|()| clock_hstx()).and_then(|()| screen::start()) {
+        say("micro: board: no picture on the monitor: ");
+        say(why);
+        say("\r\n");
+    }
 }
 
-/// clk_ref at 12 MHz from the crystal; clk_sys and clk_peri at 150 MHz from
-/// PLL_SYS, or at clk_ref's if that fails.
+/// clk_ref at 12 MHz from the crystal; clk_sys and clk_peri at `CLOCK`
+/// from a PLL, or at clk_ref's if that fails.
 fn clocks() -> Result<(), &'static str> {
     write(CLK_SYS_RESUS_CTRL, 0);
     // The crystal: 1 to 15 MHz, and 6 ms (in 256 cycles) to become stable.
@@ -151,10 +170,7 @@ fn clocks() -> Result<(), &'static str> {
     moved &= wait(CLK_REF_SELECTED, 0b1111, 0b0001);
     // clk_peri from clk_sys, whatever that is; its divider may change
     // only while it is stopped, which takes it a few of its cycles.
-    write(CLK_PERI_CTRL, 0);
-    for _ in 0..100 {
-        read(CLK_PERI_CTRL);
-    }
+    stop(CLK_PERI_CTRL);
     write(CLK_PERI_DIV, 1 << 16);
     write(CLK_PERI_CTRL, 1 << 11);
     if !crystal {
@@ -164,18 +180,46 @@ fn clocks() -> Result<(), &'static str> {
     write(CLK_REF_CTRL, 2);
     moved &= wait(CLK_REF_SELECTED, 0b1111, 0b0100);
     write(CLK_SYS_DIV, 1 << 16);
-    write(CLK_SYS_CTRL, 0); // auxiliary source: PLL_SYS, not selected yet
+    // The auxiliary source, not selected yet: PLL_SYS, or PLL_USB.
+    write(CLK_SYS_CTRL, if cfg!(feature = "dvi") { 1 << 5 } else { 0 });
     if !moved {
         return Err("a clock did not change its source");
     }
 
-    pll(PLL_SYS, RESET_PLL_SYS, 125, 5, 2)?;
+    if cfg!(feature = "dvi") {
+        pll(PLL_USB, RESET_PLL_USB, 120, 5, 2)?;
+    } else {
+        pll(PLL_SYS, RESET_PLL_SYS, 125, 5, 2)?;
+    }
     write(CLK_SYS_CTRL + SET, 1);
     if !wait(CLK_SYS_SELECTED, 0b11, 0b10) {
         write(CLK_SYS_CTRL + CLEAR, 1);
-        return Err("clk_sys did not change to PLL_SYS");
+        return Err("clk_sys did not change to its PLL");
     }
     Ok(())
+}
+
+/// clk_hstx at `dvi::CLOCK`, all of PLL_SYS: 12 MHz * 126 / 6 / 2.
+#[cfg(feature = "dvi")]
+fn clock_hstx() -> Result<(), &'static str> {
+    const CLK_HSTX_CTRL: usize = CLOCKS + 0x54;
+    const CLK_HSTX_DIV: usize = CLOCKS + 0x58;
+    const { assert!(gala_micro::dvi::CLOCK == 12_000_000 * 126 / 6 / 2) };
+    pll(PLL_SYS, RESET_PLL_SYS, 126, 6, 2)?;
+    stop(CLK_HSTX_CTRL);
+    write(CLK_HSTX_DIV, 1 << 16);
+    write(CLK_HSTX_CTRL, 1 << 5);
+    write(CLK_HSTX_CTRL, 1 << 11 | 1 << 5);
+    Ok(())
+}
+
+/// Stops a clock, whose divider or source may change only then. That takes
+/// it a few of its cycles.
+fn stop(control: usize) {
+    write(control + CLEAR, 1 << 11);
+    for _ in 0..100 {
+        read(control);
+    }
 }
 
 /// A PLL at 12 MHz * `times` / `by` / `then`.
@@ -250,7 +294,7 @@ pub fn read_byte() -> Option<u8> {
 }
 
 /// GALA_MICRO_FAULT=echo: gives a typed line back before the programs run.
-/// The programs do not read the console yet; this shows that it can be.
+/// This shows that the console can be read.
 pub fn echo() {
     say("micro: board: type a line\r\n");
     let mut line = [0; 80];

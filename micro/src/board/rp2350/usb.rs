@@ -4,7 +4,7 @@
 //! end), whoever writes serves it.
 
 use super::super::{Handler, Masked, read, write};
-use super::{CLEAR, PATIENCE, SET};
+use super::{PATIENCE, SET};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use gala_micro::cdc::{Cdc, Controller, PACKET, TEXT};
@@ -197,16 +197,20 @@ pub fn start() {
     write(SIE_CTRL + SET, 1 << 16); // the pull-up: a device is here
 }
 
-/// PLL_USB for the controller's 48 MHz: 12 MHz * 100 / 5 / 5.
+/// The controller's 48 MHz from PLL_USB: 12 MHz * 100 / 5 / 5, or with a
+/// monitor a third of clk_sys's, which has it already.
 pub fn clock() -> Result<(), &'static str> {
     const CLK_USB_CTRL: usize = super::CLOCKS + 0x60;
     const CLK_USB_DIV: usize = super::CLOCKS + 0x64;
-    super::pll(super::PLL_USB, super::RESET_PLL_USB, 100, 5, 5)?;
-    write(CLK_USB_CTRL + CLEAR, 1 << 11);
-    for _ in 0..100 {
-        read(CLK_USB_CTRL); // it stops within a few of its own cycles
-    }
-    write(CLK_USB_DIV, 1 << 16);
+    let divider = if cfg!(feature = "dvi") {
+        const { assert!(!cfg!(feature = "dvi") || super::CLOCK == 3 * 48_000_000) };
+        3
+    } else {
+        super::pll(super::PLL_USB, super::RESET_PLL_USB, 100, 5, 5)?;
+        1
+    };
+    super::stop(CLK_USB_CTRL);
+    write(CLK_USB_DIV, divider << 16);
     write(CLK_USB_CTRL, 1 << 11); // on, from PLL_USB
     Ok(())
 }
