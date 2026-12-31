@@ -162,7 +162,7 @@ pub fn programs(mut programs: Vec<String>) -> Result<Vec<String>> {
             let built = || root().join("target/micro/busybox");
             (file.unwrap_or_else(built), ": micro/busybox.sh builds it")
         } else if name == EDIT {
-            let how = ": Microsoft Edit's, of github.com/microsoft/edit/releases (GALA_EDIT_EXE)";
+            let how = " (GALA_EDIT_EXE names it)";
             (edit_file(), how)
         } else {
             (root().join(format!("user/bin/{name}.exe")), "")
@@ -175,7 +175,7 @@ pub fn programs(mut programs: Vec<String>) -> Result<Vec<String>> {
 }
 
 fn edit_file() -> PathBuf {
-    let there = || root().join("target/micro/edit.exe");
+    let there = || root().join("micro/programs/edit/edit.exe");
     std::env::var_os("GALA_EDIT_EXE").map_or_else(there, PathBuf::from)
 }
 

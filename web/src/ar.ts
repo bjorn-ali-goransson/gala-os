@@ -1032,6 +1032,8 @@ export const ar: Record<string, string> = {
     "حاسوب محمول حقيقي: gala على العتاد، بانتظار التحديثات",
   "Attaching a running process to a console window":
     "ربط عملية قيد التشغيل بنافذة طرفية",
+  "gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W":
+    "gala micro: برامج Windows وLinux على Raspberry Pi Pico 2 W",
   "A robot on gala: the hotel ombudsman":
     "روبوت يعمل على gala: أمين المظالم في الفندق",
   "Hardware and devices":
