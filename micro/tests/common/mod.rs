@@ -267,7 +267,7 @@ pub const VALUES: [u64; 64] = [
 /// When the board starts (2026-01-01).
 pub const EPOCH: u64 = 134_116_992_000_000_000;
 
-/// The end of a program that only sleeps.
+/// The end of a program that only sleeps, or waits for a key.
 struct Asleep;
 
 /// Time moves with the kernel's calls and jumps over idle time.
@@ -278,11 +278,13 @@ pub struct Host {
     /// Bytes written since the kernel last asked for the time: it does for
     /// every turn.
     burst: usize,
+    /// The program asked for a key; nobody types.
+    awaited: bool,
 }
 
 impl Host {
     pub fn new() -> Self {
-        Host { now: 0, out: Vec::new(), idles: 0, burst: 0 }
+        Host { now: 0, out: Vec::new(), idles: 0, burst: 0, awaited: false }
     }
 }
 
@@ -300,12 +302,18 @@ impl Platform for Host {
         }
     }
     fn idle(&mut self, until: Option<u64>) {
-        let until = until.expect("idle with nothing to wait for");
+        let Some(until) = until else {
+            assert!(self.awaited, "idle with nothing to wait for");
+            panic_any(Asleep);
+        };
         self.idles += 1;
         if until > 1 << 60 || self.idles > 2000 {
             panic_any(Asleep);
         }
         self.now = until.max(self.now);
+    }
+    fn awaited(&mut self) {
+        self.awaited = true;
     }
 }
 

@@ -23,7 +23,8 @@ fn main() {
 
     // The programs of `programs.txt`, or those GALA_MICRO_PROGRAMS names
     // (separated by commas): `user/bin/<name>.exe`,
-    // or for `busybox` target/micro/busybox (busybox.sh).
+    // or for `busybox` target/micro/busybox (busybox.sh), and for `edit`
+    // Microsoft Edit, GALA_EDIT_EXE or target/micro/edit.exe.
     println!("cargo:rerun-if-changed=programs.txt");
     println!("cargo:rerun-if-env-changed=GALA_MICRO_PROGRAMS");
     let list = env::var("GALA_MICRO_PROGRAMS")
@@ -31,11 +32,17 @@ fn main() {
     let (mut table, mut count) = (String::new(), 0);
     for name in list.split([',', '\n']).map(str::trim).filter(|n| !n.is_empty()) {
         println!("cargo:rerun-if-env-changed=GALA_MICRO_BUSYBOX");
+        println!("cargo:rerun-if-env-changed=GALA_EDIT_EXE");
         let (file, name) = match name {
             "busybox" => (
                 env::var("GALA_MICRO_BUSYBOX")
                     .unwrap_or_else(|_| format!("{here}/../target/micro/busybox")),
                 name.to_string(),
+            ),
+            "edit" => (
+                env::var("GALA_EDIT_EXE")
+                    .unwrap_or_else(|_| format!("{here}/../target/micro/edit.exe")),
+                "edit.exe".to_string(),
             ),
             _ => (format!("{here}/../user/bin/{name}.exe"), format!("{name}.exe")),
         };

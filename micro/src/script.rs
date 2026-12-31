@@ -6,8 +6,23 @@
 //! program still works: however slow the board is, each step's result
 //! shows before the next one comes. When the steps are over, or before,
 //! the real keyboard types too.
+//!
+//! It also has the part of a terminal nobody is at: a program that asks
+//! what the terminal is (DA1) gets a VT100's answer, unless a real one
+//! gives its own.
 
 use crate::kernel::Platform;
+
+/// Primary device attributes (DA1): the question, and a VT100's answer.
+const QUESTION: &[u8] = b"\x1b[c";
+const ANSWER: &[u8] = b"\x1b[?1;0c";
+/// How long a real terminal has to answer (100 ns).
+const PATIENCE: u64 = 300 * 10_000;
+/// A program that worked longer than this since it last waited has shown
+/// something new (100 ns).
+const WORKED: u64 = 50 * 10_000;
+/// The steps whose times are kept.
+const TIMES: usize = 24;
 
 /// Milliseconds after the program waits for input, and what is typed then.
 pub type Step<'a> = (u32, &'a [u8]);
@@ -20,11 +35,31 @@ pub struct Script<'a, P> {
     /// Between the keys of a step, in milliseconds.
     pace: u32,
     due: Option<u64>,
+    /// How many bytes of `QUESTION` were written last; all: asked.
+    asked: usize,
+    answer: Option<u64>,
+    /// What the program worked for each step, the first its start.
+    times: [u64; TIMES],
+    step: usize,
+    /// When it last began to work.
+    since: u64,
 }
 
 impl<'a, P: Platform> Script<'a, P> {
     pub fn new(platform: &'a mut P, steps: &'a [Step<'a>]) -> Self {
-        Script { platform, steps, typed: 0, pace: 0, due: None }
+        let since = platform.now();
+        Script {
+            platform,
+            steps,
+            typed: 0,
+            pace: 0,
+            due: None,
+            asked: 0,
+            answer: None,
+            times: [0; TIMES],
+            step: 0,
+            since,
+        }
     }
 
     /// A step's keys come one by one, `ms` apart, as if typed. One that
@@ -34,6 +69,24 @@ impl<'a, P: Platform> Script<'a, P> {
     pub fn pace(mut self, ms: u32) -> Self {
         self.pace = ms;
         self
+    }
+
+    /// How long the program worked, in milliseconds: from its start until
+    /// it waited for the first step, then for each step's keys. What it
+    /// waited itself does not count.
+    pub fn times(&self) -> impl Iterator<Item = u64> + '_ {
+        self.times[..(self.step + 1).min(TIMES)].iter().map(|t| t / 10_000)
+    }
+
+    /// The program stops to work, or ends: how long it did.
+    pub fn rest(&mut self) -> u64 {
+        let now = self.platform.now();
+        let worked = now.saturating_sub(self.since);
+        if let Some(time) = self.times.get_mut(self.step) {
+            *time += worked;
+        }
+        self.since = now;
+        worked
     }
 
     /// Every step was typed.
@@ -48,20 +101,45 @@ impl<P: Platform> Platform for Script<'_, P> {
     }
 
     fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.asked = match QUESTION.get(self.asked) {
+                None => self.asked,
+                Some(&q) if q == b => self.asked + 1,
+                _ => usize::from(b == QUESTION[0]),
+            };
+        }
         self.platform.write(bytes);
     }
 
     fn idle(&mut self, until: Option<u64>) {
-        let first = self.due.map_or(until, |d| Some(until.map_or(d, |u| u.min(d))));
+        self.rest();
+        let first = [until, self.due, self.answer].into_iter().flatten().min();
         self.platform.idle(first);
+        self.since = self.platform.now();
     }
 
     fn read(&mut self, buf: &mut [u8]) -> usize {
         let n = self.platform.read(buf);
-        if n > 0 || self.due.is_none_or(|d| d > self.platform.now()) {
+        let now = self.platform.now();
+        if n > 0 {
+            if self.asked == QUESTION.len() && buf[..n].contains(&0x1b) {
+                (self.asked, self.answer) = (0, None);
+            }
             return n;
         }
+        if self.answer.is_some_and(|a| a <= now) && buf.len() >= ANSWER.len() {
+            (self.asked, self.answer) = (0, None);
+            buf[..ANSWER.len()].copy_from_slice(ANSWER);
+            return ANSWER.len();
+        }
+        if self.due.is_none_or(|d| d > now) {
+            return 0;
+        }
         let Some((&(_, keys), rest)) = self.steps.split_first() else { return 0 };
+        if self.typed == 0 {
+            self.step += 1;
+            self.since = now;
+        }
         let left = keys.get(self.typed..).unwrap_or(&[]);
         let at_once = self.pace == 0 || keys.first() == Some(&0x1b);
         let n = if at_once { left.len() } else { left.len().min(1) }.min(buf.len());
@@ -76,10 +154,15 @@ impl<P: Platform> Platform for Script<'_, P> {
     }
 
     fn awaited(&mut self) {
+        let worked = self.rest();
         self.platform.awaited();
-        if let (None, Some(&(delay, _))) = (self.due, self.steps.first()) {
-            let ms = if self.typed == 0 { delay } else { self.pace };
-            self.due = Some(self.platform.now().saturating_add(u64::from(ms) * 10_000));
+        let after = |ms: u32| self.since.saturating_add(u64::from(ms) * 10_000);
+        if self.asked == QUESTION.len() {
+            self.answer = self.answer.or(Some(self.since + PATIENCE));
+        } else if let Some(&(delay, _)) = self.steps.first()
+            && (self.due.is_none() || worked > WORKED)
+        {
+            self.due = Some(after(if self.typed == 0 { delay } else { self.pace }));
         }
     }
 

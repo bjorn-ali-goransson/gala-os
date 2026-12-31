@@ -52,19 +52,8 @@ pub fn u64_at(b: &[u8], at: usize) -> Option<u64> {
 }
 
 impl<'a> Image<'a> {
-    /// The program, or why it cannot run here.
-    pub fn parse(file: &'a [u8]) -> Result<Self, &'static str> {
-        let image = Self::headers(file)?;
-        // Data directory 1: imports. No DLLs here.
-        let directory = |at| u32_at(file, image.optional + at).unwrap_or(0);
-        if directory(108) > 1 && directory(112 + 8) != 0 {
-            return Err("it imports DLLs, which gala micro does not have");
-        }
-        Ok(image)
-    }
-
     /// An x64 image, or why the file is none.
-    pub fn headers(file: &'a [u8]) -> Result<Self, &'static str> {
+    pub fn parse(file: &'a [u8]) -> Result<Self, &'static str> {
         const SHORT: &str = "the file is cut short";
         if file.get(..2) != Some(b"MZ") {
             return Err("not an executable");
@@ -140,11 +129,17 @@ impl<'a> Image<'a> {
         self.file.get(start..end).unwrap_or(&[])
     }
 
+    /// Data directory `n`'s address in the image, if there is one.
+    pub fn directory(&self, n: usize) -> Option<u32> {
+        let count = u32_at(self.file, self.optional + 108)? as usize;
+        let rva = u32_at(self.file, self.optional + 112 + 8 * n).filter(|_| n < count)?;
+        (rva != 0).then_some(rva)
+    }
+
     /// The export `name`'s address in the image. Names are sorted, as the
     /// format has it; a table that lies finds nothing.
     pub fn export(&self, name: &[u8]) -> Option<u32> {
-        let pe = u32_at(self.file, 0x3c)? as usize;
-        let table = u32_at(self.file, pe + 24 + 112)?;
+        let table = self.directory(0)?;
         let field = |at: u32| self.at(table.checked_add(at)?).map(u32::from_le_bytes);
         let (functions, names, ordinals) = (field(28)?, field(32)?, field(36)?);
         let (mut low, mut high) = (0, field(24)?);

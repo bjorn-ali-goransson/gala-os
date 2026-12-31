@@ -6,7 +6,9 @@
 use gala_micro::kernel::{Kernel, Outcome, Platform};
 use gala_micro::mem::{CodeCache, PAGE};
 
-struct Host(u64, Vec<u8>);
+/// The time, what was written, and whether a key is down: somebody presses
+/// one whenever a program waits for that alone.
+struct Host(u64, Vec<u8>, bool);
 
 impl Platform for Host {
     fn now(&mut self) -> u64 {
@@ -19,7 +21,12 @@ impl Platform for Host {
         }
     }
     fn idle(&mut self, until: Option<u64>) {
+        self.2 = until.is_none();
         self.0 = until.unwrap_or(self.0).max(self.0);
+    }
+    fn read(&mut self, buffer: &mut [u8]) -> usize {
+        buffer[0] = b'k';
+        usize::from(core::mem::take(&mut self.2))
     }
 }
 
@@ -103,7 +110,7 @@ fn program(calls: &[Call], data: &[u8]) -> Vec<u8> {
 
 fn run(exe: &[u8], pages: usize, files: &[(&str, &[u8])]) -> (Outcome, String) {
     let mut pool = vec![[0u8; PAGE]; pages];
-    let mut host = Host(0, Vec::new());
+    let mut host = Host(0, Vec::new(), false);
     let mut cache = Box::new(CodeCache::new());
     let mut kernel = Kernel::new(&mut pool, &mut host).limit(3_000_000);
     kernel.cache(&mut cache);
@@ -448,7 +455,7 @@ fn answers(out: &[u8], count: usize) -> (Vec<u32>, String) {
 /// Runs `calls` and gives what each answered.
 fn statuses(calls: &[Call], pages: usize) -> (Vec<u32>, String) {
     let mut pool = vec![[0u8; PAGE]; pages];
-    let mut host = Host(0, Vec::new());
+    let mut host = Host(0, Vec::new(), false);
     let outcome = Kernel::new(&mut pool, &mut host).run("hostile.exe", &checked(calls));
     let (got, out) = answers(&host.1, calls.len());
     assert_eq!(outcome.status, 0, "{out}");
@@ -488,7 +495,7 @@ fn files_in_flash_take_ram_when_written() {
     ];
     let files: [(&str, &[u8]); 1] = [("Users\\Public\\a.dat", &text)];
     let mut pool = vec![[0u8; PAGE]; 60];
-    let mut host = Host(0, Vec::new());
+    let mut host = Host(0, Vec::new(), false);
     let mut kernel = Kernel::new(&mut pool, &mut host);
     let exe = checked(&calls);
     kernel.files(&files).run("hostile.exe", &exe);

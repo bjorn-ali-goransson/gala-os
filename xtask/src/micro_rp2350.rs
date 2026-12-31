@@ -408,14 +408,12 @@ fn report(log: &str, programs: &[String]) {
         "{:<16}{:>13}{:>9}{:>10}{:>7}{:>14}",
         "program", "instructions", "calls", "ms", "pages", "a second"
     );
-    for (name, _) in &micro::runs(programs) {
-        if let Some(micro::End { numbers: [instructions, calls, ms, pages], .. }) =
-            micro::end(log, name)
-        {
-            let speed = (instructions * 1000).checked_div(ms).unwrap_or(0);
-            println!("{name:<16}{instructions:>13}{calls:>9}{ms:>10}{pages:>7}{speed:>14}");
-        }
+    for (name, end) in micro::ends(log, programs) {
+        let [instructions, calls, ms, pages] = end.numbers;
+        let speed = (instructions * 1000).checked_div(ms).unwrap_or(0);
+        println!("{name:<16}{instructions:>13}{calls:>9}{ms:>10}{pages:>7}{speed:>14}");
     }
+    micro::print_steps(log);
     println!("(times by the emulator's count of cycles at 150 MHz: an estimate of the chip's)");
     if let Some((used, size)) = micro::stack(log) {
         println!("the kernel's stack: {used} of {size} bytes were used");

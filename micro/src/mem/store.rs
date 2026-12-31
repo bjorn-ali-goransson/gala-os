@@ -705,7 +705,7 @@ impl<'a> Space<'a> {
         let (first, last) = (key(store, 0), key(store + 1, 0));
         if s.size as usize == s.base.len()
             && !self.owner.iter().any(|o| (first..last).contains(o))
-            && let Ok(image) = Image::headers(s.base)
+            && let Ok(image) = Image::parse(s.base)
             && image.base == u64::from(start) << 12
         {
             return Some((Source::File(image.page(rva)), false));

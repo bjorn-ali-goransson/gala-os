@@ -6,6 +6,8 @@
 //! one stack and no context switches of its own.
 //!
 //! - `names`: named objects, and what they tell about themselves.
+//! - `console`: the console's input.
+//! - `dll`: the DLL a program imports from.
 //! - `file`: the file system.
 //! - `section`: sections and their views.
 //! - `info`: the program's parameters and the information classes.
@@ -23,7 +25,9 @@ macro_rules! log {
 
 mod apc;
 mod audit;
+mod console;
 mod context;
+mod dll;
 mod exception;
 mod file;
 mod info;
@@ -37,6 +41,7 @@ use crate::mem::{self, CodeCache, GUARD, MEM_COMMIT, MEM_RESERVE, PAGE, Page, Sp
 use crate::pe::{Image, u16_at, u32_at, u64_at};
 use crate::store::Store;
 use core::fmt::{self, Write};
+pub use dll::{Dll, KERNEL32};
 use x64emu::cpu::{RAX, RCX, RDX, RSP};
 use x64emu::{Bus, Cpu, Decoded, Exit, Local, MemFault};
 
@@ -123,6 +128,8 @@ pub mod status {
     pub const STATUS_CANNOT_DELETE: u32 = 0xc000_0121;
     pub const STATUS_COMMITMENT_LIMIT: u32 = 0xc000_012d;
     pub const STATUS_INVALID_IMAGE_NOT_MZ: u32 = 0xc000_012f;
+    pub const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
+    pub const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xc000_0139;
     pub const STATUS_INVALID_ADDRESS: u32 = 0xc000_0141;
     pub const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_0220;
     pub const STATUS_USER_MAPPED_FILE: u32 = 0xc000_0243;
@@ -285,6 +292,8 @@ struct Thread {
     priority: u8,
     increment: i8,
     wait: Option<Wait>,
+    /// After the wait its system call is made again.
+    again: bool,
 }
 
 /// The interpreter's memory: the program's space and the clock.
@@ -359,6 +368,15 @@ impl<P: Platform> Write for Log<'_, P> {
     }
 }
 
+/// Why a program does not start: its exit status, and in words.
+struct Refusal(u32, &'static str);
+
+impl From<&'static str> for Refusal {
+    fn from(why: &'static str) -> Self {
+        Refusal(STATUS_INVALID_IMAGE_FORMAT, why)
+    }
+}
+
 /// What a system call leaves behind.
 enum Answer {
     Status(u32),
@@ -394,6 +412,9 @@ pub struct Kernel<'a, P> {
     names: names::Names,
     files: file::Files,
     disk: &'a [(&'a str, &'a [u8])],
+    dll: Option<Dll<'a>>,
+    dll_store: u8,
+    typed: console::Typed,
     args: &'a str,
     limit: u64,
     /// The process's end, once decided.
@@ -425,6 +446,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
             names: const { names::Names::NONE },
             files: const { file::Files::EMPTY },
             disk: &[],
+            dll: None,
+            dll_store: 0,
+            typed: console::Typed::NONE,
             args: "",
             limit: u64::MAX,
             exit: None,
@@ -473,9 +497,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let start = self.platform.now();
         let status = match self.start(file) {
             Ok(()) => self.schedule(),
-            Err(why) => {
+            Err(Refusal(status, why)) => {
                 log!(self, "{name}: not started: {why}");
-                STATUS_INVALID_IMAGE_FORMAT
+                status
             }
         };
         let ms = (self.platform.now() - start) / 10_000;
@@ -503,7 +527,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// Not inlined: its frame ends before the program runs.
     #[inline(never)]
-    fn start(&mut self, file: &'a [u8]) -> Result<(), &'static str> {
+    fn start(&mut self, file: &'a [u8]) -> Result<(), Refusal> {
         const FULL: &str = "no memory for its process";
         let mut image = Image::parse(file)?;
         self.mount(file)?;
@@ -512,9 +536,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
         self.load_ntdll()?;
         let console = self.new_object(Body::Console).ok_or(FULL)?;
         let stdout = self.new_handle(console, 0x12_019f).ok_or(FULL)?;
-        let life = Life::default();
-        let object = self.new_object(Body::Thread { tid: 0, exit: None, life }).ok_or(FULL)?;
-        self.parameters(&image, stdout)?;
+        let stdin = self.input_handle(console);
+        self.parameters(&image, [stdin, stdout])?;
+        let first = self.bind(&image)?;
 
         // The first thread: a stack of the size the program asks for, two
         // pages of it committed above a guard page.
@@ -532,8 +556,20 @@ impl<'a, P: Platform> Kernel<'a, P> {
         cpu.gpr[RSP] = top - 0x28;
         cpu.gpr[RCX] = PEB;
         cpu.gpr[RAX] = cpu.rip;
-        self.new_thread(cpu, object, [top, limit, bottom], 0).map_err(|_| FULL)?;
-        self.start_in_ntdll(0).ok_or(FULL)
+        if let Some(first) = first {
+            // BaseThreadInitThunk(0, entry, PEB).
+            (cpu.gpr[RCX], cpu.gpr[RDX], cpu.gpr[8]) = (0, cpu.rip, PEB);
+            cpu.rip = first;
+        }
+        let life = Life::default();
+        let object = self.new_object(Body::Thread { tid: 0, exit: None, life }).ok_or(FULL)?;
+        self.new_thread(cpu, object, [top, limit, bottom], 0).map_err(|_| {
+            self.release(object);
+            FULL
+        })?;
+        let teb = self.threads[0].as_ref().map_or(0, |t| t.teb);
+        self.thread_locals(&image, teb).map_err(|_| "its thread-local variables")?;
+        Ok(self.start_in_ntdll(0).ok_or(FULL)?)
     }
 
     /// A thread in a free slot with its TEB: its id.
@@ -581,6 +617,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             priority: 8,
             increment: 0,
             wait: None,
+            again: false,
         });
         Ok(tid)
     }
@@ -606,6 +643,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 return LIMIT;
             }
             let next_time = self.expire();
+            let awaited = self.console_awaited();
+            if awaited {
+                self.poll_console();
+            }
             self.platform.memory(self.name, self.space.used(), self.space.frames());
             let ready = (1..=MAX_THREADS).map(|n| (last + n) % MAX_THREADS).find(|&i| {
                 self.threads[i].as_ref().is_some_and(|t| t.suspended == 0 && t.wait.is_none())
@@ -614,7 +655,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 last = i;
                 self.turn(i);
                 debug_assert_eq!(self.consistent(), Ok(()));
-            } else if next_time.is_some() {
+            } else if awaited || next_time.is_some() {
                 self.platform.idle(next_time);
             } else {
                 log!(self, "{}: every thread waits for ever", self.name);
@@ -862,7 +903,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
             Body::File(open) => self.files.is_signaled(open),
             Body::Mutant { owner, .. } => owner.is_none_or(|o| usize::from(o) == i),
             Body::Semaphore { count, .. } => count > 0,
-            Body::Console | Body::Section(_) | Body::Directory(_) | Body::Free => false,
+            Body::Console => self.has_input(),
+            Body::Section(_) | Body::Directory(_) | Body::Free => false,
         }
     }
 
@@ -902,7 +944,12 @@ impl<'a, P: Platform> Kernel<'a, P> {
     fn end_wait(&mut self, i: usize, status: u32) {
         let Some(t) = &mut self.threads[i] else { return };
         let Some(w) = t.wait.take() else { return };
-        t.cpu.gpr[RAX] = status.into();
+        if core::mem::take(&mut t.again) && status >> 30 == 0 {
+            // Back to the `syscall` (two bytes), its number still in RAX.
+            t.cpu.rip = t.cpu.rip.wrapping_sub(2);
+        } else {
+            t.cpu.gpr[RAX] = status.into();
+        }
         for &o in &w.objects[..w.count] {
             self.release(o);
         }
@@ -948,7 +995,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 self.threads[i].as_ref().map_or(0, |t| t.object)
             } else {
                 let (object, body) = self.body(h, SYNCHRONIZE)?;
-                if matches!(body, Body::Console | Body::Section(_) | Body::Directory(_)) {
+                if matches!(body, Body::Section(_) | Body::Directory(_)) {
                     return Err(STATUS_OBJECT_TYPE_MISMATCH);
                 }
                 object
@@ -963,6 +1010,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
         if alertable && let Some(answer) = self.alerted(i) {
             return Ok(answer);
         }
+        let input = self.is_for_input(&w);
+        if input {
+            self.poll_console();
+        }
         if let Some(status) = self.satisfy(i, &w) {
             return Ok(Answer::Status(status));
         }
@@ -971,6 +1022,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
         }
         for &o in &w.objects[..w.count] {
             self.objects[usize::from(o)].refs += 1;
+        }
+        if input {
+            self.platform.awaited();
         }
         if let Some(t) = &mut self.threads[i] {
             t.wait = Some(w);
@@ -1138,8 +1192,8 @@ impl<'a, P: Platform> Kernel<'a, P> {
             }
             0x46 => Answer::Status(STATUS_SUCCESS), // NtYieldExecution
             0xf8 => Answer::Status(0),              // NtGetCurrentProcessorNumber
-            0x06 => self.transfer(false, a, rsp)?,
-            0x08 => self.transfer(true, a, rsp)?,
+            0x06 => self.transfer(i, false, a, rsp)?,
+            0x08 => self.transfer(i, true, a, rsp)?,
             0x0f => self.close(a0).into(),
             // NtTerminateProcess(process, status)
             0x2c => {
@@ -1593,6 +1647,10 @@ pub(crate) fn kuser(now: u64, pages: usize, offset: usize, out: &mut [u8]) {
     put(0x264, &1u32.to_le_bytes()); // NtProductWinNt
     put(0x268, &[1, 0, 9]); // ProductTypeIsValid, NativeProcessorArchitecture
     put(0x26c, &10u32.to_le_bytes());
+    // ProcessorFeatures: SSE, RDTSC, SSE2, NX, CMPXCHG16B, fast fail.
+    for n in [6, 8, 10, 12, 14, 23] {
+        put(0x274 + n, &[1]);
+    }
     put(0x2e8, &(pages as u32).to_le_bytes());
     put(0x300, &10_000_000u64.to_le_bytes()); // QpcFrequency
     put(0x3c0, &1u32.to_le_bytes()); // ActiveProcessorCount

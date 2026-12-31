@@ -35,12 +35,29 @@ const BUSYBOX_RUNS: [(&str, &str); 4] = [
     ("cat", "Hello from vi on a microcontroller!"),
 ];
 
+/// Microsoft Edit, run twice as micro/src/demo.rs says, and what must have
+/// been on its screen, one after the other: the file, the line typed, the
+/// menu; then the line again, which was saved. (Its screen as a person sees
+/// it is micro/tests/edit.rs's to check.)
+const EDIT: &str = "edit";
+const EDIT_SHOWS: [&[&str]; 2] = [
+    &["This file was in flash.", "Hello from Microsoft Edit!", "Save", "Ctrl+S"],
+    &["Hello from Microsoft Edit!", "This file was in flash."],
+];
+
 /// The runs `programs` make: each one's name in the log, and its line.
 pub fn runs(programs: &[String]) -> Vec<(String, String)> {
     let mut runs = Vec::new();
     for name in programs {
         if name == BUSYBOX {
             runs.extend(BUSYBOX_RUNS.map(|(n, line)| (n.to_string(), line.to_string())));
+            // Both have one disk: the file is longer by the line Edit saved.
+            if runs.iter().any(|(name, _)| name == "edit.exe") {
+                let ls = runs.iter_mut().find(|(name, _)| name == "ls");
+                ls.unwrap().1 = BUSYBOX_RUNS[1].1.replace("33", "60");
+            }
+        } else if name == EDIT {
+            runs.extend(EDIT_SHOWS.map(|_| ("edit.exe".to_string(), String::new())));
         } else if name == "hello" {
             runs.push(("hello.exe".into(), "Hello from user mode!".into()));
         } else {
@@ -144,6 +161,11 @@ pub fn programs(mut programs: Vec<String>) -> Result<Vec<String>> {
             let file = std::env::var_os("GALA_MICRO_BUSYBOX").map(PathBuf::from);
             let built = || root().join("target/micro/busybox");
             (file.unwrap_or_else(built), ": micro/busybox.sh builds it")
+        } else if name == EDIT {
+            let file = std::env::var_os("GALA_EDIT_EXE").map(PathBuf::from);
+            let there = || root().join("target/micro/edit.exe");
+            let how = ": Microsoft Edit's, of github.com/microsoft/edit/releases (GALA_EDIT_EXE)";
+            (file.unwrap_or_else(there), how)
         } else {
             (root().join(format!("user/bin/{name}.exe")), "")
         };
@@ -350,6 +372,28 @@ pub fn end<'a>(log: &'a str, name: &str) -> Option<End<'a>> {
     Some(End { status, numbers: [next()?, next()?, next()?, next()?] })
 }
 
+/// The last line of each run that has one.
+pub fn ends<'a>(log: &'a str, programs: &[String]) -> Vec<(String, End<'a>)> {
+    let (mut rest, mut ends) = (log, Vec::new());
+    for (name, _) in runs(programs) {
+        let start = format!("micro: {name}: exit ");
+        if let Some(at) = rest.find(&start) {
+            ends.extend(end(&rest[at..], &name).map(|end| (name, end)));
+            rest = &rest[at + start.len()..];
+        }
+    }
+    ends
+}
+
+/// What programs with a script took for each step's keys.
+pub fn print_steps(log: &str) {
+    for line in log.lines().filter_map(|l| l.strip_prefix("micro: ")) {
+        if line.contains(": worked ") {
+            println!("  {line}");
+        }
+    }
+}
+
 /// The most the kernel's stack held, and its size.
 pub fn stack(log: &str) -> Option<(u64, u64)> {
     let line = log.lines().rfind(|l| l.contains(": stack: "))?;
@@ -360,6 +404,7 @@ pub fn stack(log: &str) -> Option<(u64, u64)> {
 /// Whether every program printed its ok line and exited 0, or what did not.
 pub fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
     let mut rest = log;
+    let mut edits = EDIT_SHOWS.iter();
     for (name, line) in &runs(programs) {
         // What the log says of this program: up to the kernel's last line
         // on it.
@@ -381,7 +426,16 @@ pub fn check(log: &str, status: Option<i32>, programs: &[String]) -> Result {
         if !line.is_empty() && !rest[..at].lines().any(shown) {
             return Err(format!("{name} exited 0 but did not print `{line}`"));
         }
-        rest = &rest[at..];
+        if name == "edit.exe" {
+            let mut screen = &rest[..at];
+            for text in edits.next().copied().unwrap_or(&[]) {
+                let Some((_, after)) = screen.split_once(text) else {
+                    return Err(format!("{name} exited 0 but did not show `{text}`"));
+                };
+                screen = after;
+            }
+        }
+        rest = &rest[at + 1..];
     }
     let (used, size) = stack(log).ok_or("the kernel did not say what its stack took")?;
     if used + STACK_SPARE > size {
@@ -474,11 +528,10 @@ pub fn symbolize(log: &str, symbols: &[(u64, u64, String)]) -> Vec<String> {
 
 fn report(log: &str, s: &Sizes, programs: &[String]) {
     println!("{:<16}{:>13}{:>9}{:>10}{:>7}", "program", "instructions", "calls", "ms", "pages");
-    for (name, _) in &runs(programs) {
-        if let Some(End { numbers: [instructions, calls, ms, pages], .. }) = end(log, name) {
-            println!("{name:<16}{instructions:>13}{calls:>9}{ms:>10}{pages:>7}");
-        }
+    for (name, End { numbers: [instructions, calls, ms, pages], .. }) in ends(log, programs) {
+        println!("{name:<16}{instructions:>13}{calls:>9}{ms:>10}{pages:>7}");
     }
+    print_steps(log);
     println!("(times at 8 ns an instruction of the chip's: not a measurement of a chip)");
     let code = s.kernel + s.interpreter + s.library;
     println!(

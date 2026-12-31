@@ -32,10 +32,10 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use gala_micro::BOARD_PAGES;
 use gala_micro::bar::Bar;
-use gala_micro::kernel::{Kernel, Platform};
+use gala_micro::kernel::{KERNEL32, Kernel, Platform};
 use gala_micro::mem::{CodeCache, PAGE, Page};
 use gala_micro::script::Script;
-use gala_micro::store::Store;
+use gala_micro::store::{Files, ROOT, Store};
 use gala_micro::{demo, linux};
 
 /// A program in flash: Windows', or BusyBox.
@@ -235,6 +235,10 @@ unsafe impl Sync for Decoded {}
 /// Empty, they are zeros: this is in .bss, and takes no flash.
 static DECODED: Decoded = Decoded(UnsafeCell::new(CodeCache::new()));
 
+/// What programs may write in files, all of them, in bytes.
+const ROOM: usize = 512;
+type Drive = Store<'static, ROOM>;
+
 struct Board;
 
 impl Platform for Board {
@@ -310,13 +314,28 @@ extern "C" fn main() -> ! {
     let mut failed = 0;
     let mut board = Board;
     let mut bar = Bar::new(&mut board, 520);
+    // The demonstration's files: what one program writes the next one reads.
+    let mut files = Drive::new();
+    for (path, contents) in demo::FILES {
+        if files.add(path, contents).is_err() {
+            log!("no room for the file {path}");
+            failed += 1;
+        }
+    }
     for (n, program) in PROGRAMS.iter().enumerate() {
         RUNNING.store(n as u32 + 1, Relaxed);
-        let memory: Memory<'_> = (&mut *pool, &mut *cache);
         failed += if program.file.starts_with(b"\x7fELF") {
-            run_linux(memory, &mut bar, program)
+            run_linux((&mut *pool, &mut *cache), &mut bar, &mut files, program)
+        } else if program.name == "edit.exe" {
+            let run = |run| {
+                let memory: Memory<'_> = (&mut *pool, &mut *cache);
+                run_windows(memory, &mut bar, &mut files, program, run) != 0
+            };
+            demo::EDIT.iter().map(run).map(u32::from).sum()
         } else {
-            u32::from(run_windows(memory, &mut bar, program) != 0)
+            let run = &demo::Run { args: &[], keys: &[] };
+            let memory: Memory<'_> = (&mut *pool, &mut *cache);
+            u32::from(run_windows(memory, &mut bar, &mut files, program, run) != 0)
         };
         bar.settle();
         let (used, size) = stack_use();
@@ -336,35 +355,80 @@ type Memory<'a> = (&'a mut [Page], &'a mut CodeCache);
 // interpreter, in flash and (micro/rp2350/hot.ld) in RAM.
 
 #[inline(never)]
-fn run_windows(memory: Memory<'_>, board: &mut impl Platform, program: &'static Program) -> u32 {
+fn run_windows(
+    memory: Memory<'_>,
+    board: &mut impl Platform,
+    files: &mut Drive,
+    program: &'static Program,
+    run: &'static demo::Run,
+) -> u32 {
     let (pool, cache) = memory;
-    let mut typist = Script::new(board, &[]);
+    // Of the files it gets the one it is started with, as a copy: it may
+    // well write it.
+    let mut text = [0; ROOM];
+    let name = run.args.first().copied();
+    let node = name.and_then(|n| files.child(ROOT, n.as_bytes(), true));
+    let len = node.map_or(0, |n| files.read(n, 0, &mut text));
+    let disk = [(name.unwrap_or(""), &text[..len])];
+
+    let mut typist = Script::new(board, run.keys);
     let mut kernel = Kernel::new(pool, &mut typist);
     kernel.cache(cache);
     if let Some(file) = NTDLL {
         kernel.ntdll(file);
     }
-    kernel.run(program.name, program.file).status
+    kernel.dll(KERNEL32).args(name.unwrap_or(""));
+    if node.is_some() {
+        kernel.files(&disk);
+    }
+    let status = kernel.run(program.name, program.file).status;
+    let mut lost = false;
+    kernel.written(|path, size, read| lost |= name == Some(path) && !keep(files, path, size, read));
+    typist.rest();
+    if !run.keys.is_empty() {
+        let keys = run.keys.iter().map(|k| k.1);
+        for (keys, ms) in core::iter::once(&b"(start)"[..]).chain(keys).zip(typist.times()) {
+            log!("{}: worked {ms} ms for {}", program.name, keys.escape_ascii());
+        }
+    }
+    if lost {
+        log!("{}: no room to keep {}", program.name, name.unwrap_or(""));
+        return 1;
+    }
+    status
+}
+
+/// A file a Windows program wrote, for the next programs.
+fn keep(files: &mut Drive, path: &str, size: u32, read: &dyn Fn(u32, &mut [u8])) -> bool {
+    let there = files.child(ROOT, path.as_bytes(), true);
+    let Some(node) = there.or_else(|| files.create(ROOT, path.as_bytes(), false).ok()) else {
+        return false;
+    };
+    let mut part = [0; 64];
+    let mut done = files.resize(node, 0).is_ok();
+    for at in (0..size).step_by(part.len()) {
+        let n = part.len().min((size - at) as usize);
+        read(at, &mut part[..n]);
+        done = done && files.write(node, at.into(), &part[..n]).is_ok();
+    }
+    done
 }
 
 /// BusyBox's part of the demonstration: how many of its runs failed.
 #[inline(never)]
-fn run_linux(memory: Memory<'_>, board: &mut impl Platform, program: &'static Program) -> u32 {
+fn run_linux(
+    memory: Memory<'_>,
+    board: &mut impl Platform,
+    files: &mut Drive,
+    program: &'static Program,
+) -> u32 {
     let (pool, cache) = memory;
-    let mut files = Store::<1024>::new();
     let mut failed = 0;
-    for (path, contents) in demo::FILES {
-        if files.add(path, contents).is_err() {
-            log!("no room for the file {path}");
-            failed += 1;
-        }
-    }
     for run in demo::LINUX {
         let mut typist = Script::new(board, run.keys).pace(demo::PACE);
         let name = run.args.first().unwrap_or(&program.name);
         let start = linux::Program { args: run.args, ..linux::Program::new(name, program.file) };
-        failed +=
-            u32::from(linux::run(pool, Some(cache), &mut typist, &mut files, &start).status != 0);
+        failed += u32::from(linux::run(pool, Some(cache), &mut typist, files, &start).status != 0);
     }
     failed
 }

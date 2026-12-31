@@ -16,7 +16,7 @@ fn main() {
 
 #[cfg(not(target_os = "none"))]
 mod host {
-    use gala_micro::kernel::{Kernel, Platform};
+    use gala_micro::kernel::{KERNEL32, Kernel, Platform};
     use std::io::Write;
     use std::time::{Duration, Instant};
 
@@ -49,6 +49,7 @@ mod host {
             let mut host = Host(Instant::now());
             let mut kernel = Kernel::new(&mut pool, &mut host).limit(300_000_000);
             kernel.cache(&mut cache);
+            kernel.dll(KERNEL32);
             if let Some(ntdll) = &ntdll {
                 kernel.ntdll(ntdll);
             }

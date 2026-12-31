@@ -54,7 +54,11 @@ impl Strings<'_, '_> {
 
 impl<'a, P: Platform> Kernel<'a, P> {
     /// The PEB and the process parameters (public x64 offsets).
-    pub(super) fn parameters(&mut self, image: &Image, stdout: u64) -> Result<(), &'static str> {
+    pub(super) fn parameters(
+        &mut self,
+        image: &Image,
+        [stdin, stdout]: [u64; 2],
+    ) -> Result<(), &'static str> {
         const FULL: &str = "no memory for its process";
         self.space.allocate(PEB, PEB_SIZE, MEM_RESERVE | MEM_COMMIT, 4).map_err(|_| FULL)?;
         let current = self.current_directory().map_err(|_| FULL)?;
@@ -70,7 +74,9 @@ impl<'a, P: Platform> Kernel<'a, P> {
             (PEB + 0x130, minor),
             (PARAMS, length),
             (PARAMS + 4, length),
-            (PARAMS + 8, 1), // normalized
+            (PARAMS + 8, 1),                        // normalized
+            (PARAMS + 0x98, crate::COLUMNS as u32), // CountCharsX
+            (PARAMS + 0x9c, crate::ROWS as u32),
         ] {
             self.space.write(at, &value.to_le_bytes()).map_err(|_| FULL)?;
         }
@@ -90,7 +96,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
         for (at, value) in [
             (PEB + 0x10, image.base),
             (PEB + 0x20, PARAMS),
-            (PARAMS + 0x20, stdout),
+            (PARAMS + 0x20, stdin),
             (PARAMS + 0x28, stdout),
             (PARAMS + 0x30, stdout),
             (PARAMS + 0x48, current),

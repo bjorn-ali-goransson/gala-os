@@ -436,6 +436,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
         if let Some(ntdll) = &self.ntdll {
             self.put_file("Windows\\System32\\ntdll.dll", Some(ntdll.file)).ok_or(FULL)?;
         }
+        if let Some(dll) = &self.dll {
+            let node = self.put_file("Windows\\System32\\kernel32.dll", Some(dll.file));
+            self.dll_store = self.files.nodes[usize::from(node.ok_or(FULL)?)].store;
+        }
         for (path, bytes) in self.disk {
             self.put_file(path, Some(bytes)).ok_or(FULL)?;
         }
@@ -481,6 +485,14 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let object = self.opened(ROOT, ACCESS, READ | WRITE, 0x20)?;
         self.handles[MAX_HANDLES - 1] = Some(Handle { object, access: ACCESS });
         Ok(4 * MAX_HANDLES as u64)
+    }
+
+    /// The console's input has a handle of its own, as on Windows: a
+    /// console's modes are asked for by handle. The last but one.
+    pub(super) fn input_handle(&mut self, console: u8) -> u64 {
+        self.objects[usize::from(console)].refs += 1;
+        self.handles[MAX_HANDLES - 2] = Some(Handle { object: console, access: 0x12_019f });
+        4 * MAX_HANDLES as u64 - 4
     }
 
     /// An open file on `node`: its object.
@@ -745,7 +757,13 @@ impl<'a, P: Platform> Kernel<'a, P> {
 
     /// NtReadFile and NtWriteFile(file, event, apc, context, iosb, buffer,
     /// length, offset, key).
-    pub(super) fn transfer(&mut self, write: bool, a: [u64; 4], rsp: u64) -> Call<Answer> {
+    pub(super) fn transfer(
+        &mut self,
+        i: usize,
+        write: bool,
+        a: [u64; 4],
+        rsp: u64,
+    ) -> Call<Answer> {
         let [file, event, apc, _] = a;
         let mut n = [0; 4];
         for (i, v) in (4..).zip(&mut n) {
@@ -763,10 +781,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             Body::Console if write => {
                 return self.write_console(iosb, buffer, length.into()).map(|()| Answer::Status(0));
             }
-            Body::Console => {
-                self.gap("a read from the console");
-                return Err(STATUS_NOT_SUPPORTED);
-            }
+            Body::Console => return self.read_console(i, h.object, iosb, buffer, length),
             _ => return Err(STATUS_OBJECT_TYPE_MISMATCH),
         };
         let store = self.files.store_of(open).ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
