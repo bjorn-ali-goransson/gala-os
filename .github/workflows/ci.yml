@@ -713,6 +713,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # The plain amd64 archive, as in the linux job (its comment says
+      # why): BusyBox and the musl in it run on gala micro's interpreter,
+      # which has no AVX. The compiler of the image itself may be an amd64v3
+      # build too, and is installed again.
+      - name: Take every package from the plain amd64 archive, not amd64v3
+        run: |
+          printf '#clear APT::Architecture-Variants;\n' | sudo tee /etc/apt/apt.conf.d/zz-plain-amd64
+          if [ -f /etc/apt/apt.conf ]; then sudo sed -i '/Architecture-Variants/d' /etc/apt/apt.conf; fi
+          if apt-config dump | grep -i 'Architecture-Variants "[^"]'; then
+            echo "::error::apt still selects an architecture variant after the clear"
+            exit 1
+          fi
+          .github/apt-install.sh --reinstall --allow-downgrades gcc-15 cpp-15-x86-64-linux-gnu gcc-15-x86-64-linux-gnu libgcc-15-dev binutils libc6-dev
       - name: Install QEMU for Arm and musl-tools (BusyBox)
         run: .github/apt-install.sh qemu-system-arm musl-tools linux-libc-dev
       - name: Install Go (it builds the chip's emulator, pinned in xtask/src/micro_rp2350.rs)
