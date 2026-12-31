@@ -629,7 +629,7 @@ micro: 2 programs ran, 0 failed\r
         fails(&PASS.replace("vm_test.exe: exit 0x0", "vm_test.exe: exit 0x7"), Some(1), "exit 0x7");
         fails(&PASS[..PASS.find("vm_test: ok").unwrap()], Some(1), "ended in vm_test.exe");
         fails(&PASS[..PASS.find("vm_test: ok").unwrap()], None, "vm_test.exe did not end");
-        fails(&PASS.replace(" 200 of 9000", " 200 of 2000"), Some(0), "too nearly full");
+        fails(&PASS.replace(" 200 of 9000", " 200 of 2000"), Some(0), "less than 5120 are left");
         fails("", Some(-1), "ended in hello.exe");
     }
 

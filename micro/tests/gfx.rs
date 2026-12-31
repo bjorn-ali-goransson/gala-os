@@ -276,7 +276,7 @@ fn equal_tiles_are_one() {
     assert_eq!(desk.gfx.bitmap(640, 464), Some(1));
     let mut plain = [Plain::new((640, 464)), Plain::new((640, 464))];
     for round in 0..3 {
-        for s in 0..2 {
+        for (s, plain) in plain.iter_mut().enumerate() {
             let area = desk.gfx.area(s, ALL).unwrap();
             for n in 0..20 * 14 {
                 let (x, y) = (n % 20 * 32, n / 20 * 32);
@@ -286,11 +286,11 @@ fn equal_tiles_are_one() {
                 for (dx, dy) in (0..31 * 31).map(|n| (n % 31, n / 31)) {
                     let inner = (5..9).contains(&dx) && (3..20).contains(&dy);
                     let c = if inner { 1 } else { colour };
-                    plain[s].put(ALL, x + dx, y + dy, c);
+                    plain.put(ALL, x + dx, y + dy, c);
                 }
             }
             desk.gfx.consistent().unwrap();
-            let bad = desk.pixels(s).iter().zip(&plain[s].pixels).position(|(a, b)| a != b);
+            let bad = desk.pixels(s).iter().zip(&plain.pixels).position(|(a, b)| a != b);
             let said = (desk.gfx.refused, desk.gfx.live(), desk.gfx.joined);
             assert_eq!(bad, None, "round {round}, surface {s}, {said:?}");
         }
