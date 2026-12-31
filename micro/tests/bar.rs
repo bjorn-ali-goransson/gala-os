@@ -201,6 +201,11 @@ impl Screen {
                     (None, b'B') => self.c.at.0 = (self.c.at.0 + arg(0).max(1)).min(self.region.1),
                     (None, b's') if args.is_empty() => self.saved = self.c,
                     (None, b'u') if args.is_empty() => self.c = self.saved,
+                    (None, b'@') => {
+                        let (r, c) = self.c.at;
+                        self.cells[r].insert(c, ' ');
+                        self.cells[r].truncate(COLUMNS);
+                    }
                     (None, b'J') => {
                         let (r, c) = self.c.at;
                         for (i, cell) in self.cells.iter_mut().flatten().enumerate() {

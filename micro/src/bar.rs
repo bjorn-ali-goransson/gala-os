@@ -302,7 +302,7 @@ impl<'p, P: Platform> Bar<'p, P> {
         let free = kib(self.total - self.used);
         let full = (self.ram.saturating_sub(free) * GAUGE).div_ceil(self.ram.max(1)).min(GAUGE);
         // The text in a fixed width, so that it covers the row but for its
-        // last column (some terminals scroll there); erasing colours that.
+        // last column.
         let mut row = Row { text: [b' '; COLUMNS - 1], len: 0 };
         let name = core::str::from_utf8(&self.name).unwrap_or("").trim_end();
         let _ = write!(row, " FREE RAM {free} KB of {} KB ", self.ram);
@@ -329,11 +329,15 @@ impl<'p, P: Platform> Bar<'p, P> {
             return;
         }
         let last = ROWS + 1;
+        // Some terminals scroll once their last column is written. So the
+        // text goes one column to the left, and the space before it is put
+        // in then, which pushes the row's end into that column.
+        let rest = text.get(1..).unwrap_or("");
         // Absolute rows and plain letters, whatever the program has set
         // (DECOM, its character sets): DECRC puts that back too.
         let _ = write!(
             Out(&mut *self.board),
-            "\x1b7\x1b[?6l\x0f\x1b(B\x1b[{last};1H\x1b[0;30;47m{text}\x1b[K\x1b[0m\x1b8"
+            "\x1b7\x1b[?6l\x0f\x1b(B\x1b[{last};1H\x1b[0;7m{rest} \x1b[{last};1H\x1b[@ \x1b[0m\x1b8"
         );
     }
 }
