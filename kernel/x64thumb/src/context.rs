@@ -882,11 +882,12 @@ impl Context {
     };
 
     /// Forgets the pages at hand: what is in a slot belongs in another, so
-    /// that no address finds it.
+    /// that no address finds it. (Not in the next one: an access across the
+    /// end of the page before would.)
     pub fn forget(&mut self) {
         for slots in [&mut self.reads, &mut self.writes] {
             for (i, s) in slots.iter_mut().enumerate() {
-                *s = Near::new((i as u32 ^ 1) << 12, 0, 0);
+                *s = Near::new((i ^ (SLOTS / 2)) as u32 * 4096, 0, 0);
             }
         }
     }

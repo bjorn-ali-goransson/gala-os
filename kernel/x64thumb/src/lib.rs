@@ -145,6 +145,10 @@ pub struct Jit {
     /// that is never at hand (the clock in KUSER_SHARED_DATA).
     known: [Option<Known>; KNOWN],
     scratch: Scratch,
+    /// `Thunks::near`.
+    pub near: i32,
+    /// `COLD`: less in tests.
+    pub cold: u8,
     pub stats: Stats,
 }
 
@@ -251,6 +255,8 @@ impl Jit {
             pages: [0; 8],
             generation: 0,
             known: [None; KNOWN],
+            near: i16::MAX as i32,
+            cold: COLD,
             scratch: Scratch::NEW,
             stats: Stats {
                 blocks: 0,
@@ -514,7 +520,7 @@ impl Jit {
         rip: u64,
         n: usize,
     ) -> Option<Block> {
-        let thunks = Thunks { at: &self.at, from: self.thunks_from(frame, at) };
+        let thunks = Thunks { at: &self.at, from: self.thunks_from(frame, at), near: self.near };
         let page = pool.get_mut(frame)?;
         let Scratch { code, sites, wide } = &mut self.scratch;
         let code = &code[..n];
@@ -709,7 +715,7 @@ fn block<H: Host>(bus: &mut H, rip: u64) -> Option<Block> {
     }
     let low = rip as u32;
     let seen = &mut jit.seen[(low ^ low >> 8) as usize % SEEN];
-    if *seen < COLD {
+    if *seen < jit.cold {
         *seen += 1;
         return None;
     }
@@ -883,7 +889,7 @@ fn until<H: Host>(
     let n = decode(bus, rip, most.min(LONGEST), true)?;
     let (jit, _) = bus.jit()?;
     let mut until = Until { at: at - start, found: None };
-    let thunks = Thunks { at: &jit.at, from: jit.thunks_from(frame, start) };
+    let thunks = Thunks { at: &jit.at, from: jit.thunks_from(frame, start), near: jit.near };
     let Scratch { code, sites, wide } = &mut jit.scratch;
     let _ = translate(&mut [], rip, &code[..n], wide, sites, thunks, Some(&mut until));
     until.found

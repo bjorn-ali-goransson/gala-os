@@ -235,6 +235,9 @@ fn random_programs(seed: u64, frames: usize, absent: u64) {
         program(&mut rng, &mut a);
         let mut b = Machine::new(frames);
         b.short.0.bytes.copy_from_slice(&a.bytes);
+        // (Programs this small run little twice, and no exit leads far.)
+        b.jit.cold = (number % 4) as u8 / 2;
+        b.jit.near = if number % 3 == 0 { 40 } else { b.jit.near };
         (b.short.0.absent, b.short.0.rng) = (absent, rng.next());
         let mut cpu = Cpu::default();
         let mut other = cpu.clone();
@@ -330,6 +333,51 @@ fn code_changes_under_a_translation() {
         let (rax, b) = runs_the_same(WRITABLE + PAGE as u64 - back, &code);
         assert_eq!(rax, 45, "{back} bytes before the end");
         assert!(b.jit.stats.written > 0);
+    }
+}
+
+/// The flags' result had its registers until the load of a CMOVcc took
+/// them; to work the flags out then took those with what was loaded.
+#[test]
+fn a_conditional_load_after_flags_of_a_byte() {
+    let code = [
+        0x4c, 0x8d, 0x15, 0xf9, 0x3f, 0, 0, // lea r10, [DATA]
+        0x49, 0xbb, 1, 2, 3, 4, 5, 6, 7, 8, // mov r11, 0x807060504030201
+        0x4d, 0x89, 0x5a, 5, // mov [r10+5], r11
+        0x6a, 10, 0x59, // push 10; pop rcx
+        0xb0, 2, // l: mov al, 2
+        0x41, 0x00, 0x02, // add [r10], al
+        0x4d, 0x0f, 0x45, 0x4a, 5, // cmovne r9, [r10+5]
+        0x4c, 0x89, 0xc8, // mov rax, r9
+        0xff, 0xc9, // dec ecx
+        0x75, 0xef, // jne l
+        0xcc,
+    ];
+    let (rax, _) = runs_the_same(LOW, &code);
+    assert_eq!(rax, 0x807_0605_0403_0201);
+}
+
+/// The first pages, which nobody has, up to their ends and across.
+#[test]
+fn nothing_is_at_low_addresses() {
+    for at in (0..64 * PAGE as u64).step_by(PAGE).flat_map(|p| [p + 1, p + 4089, p + 4095]) {
+        let mut b = Machine::new(4);
+        b.jit.cold = 0;
+        // mov rax, [rcx] or mov [rcx], rax
+        for op in [0x8b, 0x89] {
+            b.short.0.put(LOW, &[0x48, op, 0x01, 0xcc]);
+            b.jit.clear();
+            b.free = (0..4).collect();
+            b.short.0.cache.clear();
+            let mut cpu = Cpu { rip: LOW, ..Cpu::default() };
+            cpu.gpr[1] = at;
+            let end = x64thumb::run(&mut cpu, &mut b, 10);
+            assert!(
+                matches!(end, Exit::Exception { vector: 14, cr2: Some(_), .. }),
+                "{at:x}: {end:x?}"
+            );
+            assert_eq!(cpu.rip, LOW);
+        }
     }
 }
 

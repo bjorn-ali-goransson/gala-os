@@ -354,6 +354,9 @@ fn native(d: &Fields, need: bool) -> bool {
 pub struct Thunks<'a> {
     pub at: &'a [u16; COUNT],
     pub from: i32,
+    /// Where an exit leads further than this from the block's start it is
+    /// a FAR: `i16::MAX`, less in tests.
+    pub near: i32,
 }
 
 pub struct T<'a> {
@@ -861,12 +864,12 @@ impl<'a> T<'a> {
         }
     }
 
-    /// Whether `cond` would call `FLAGS`.
-    fn far(&self, cc: u8) -> bool {
+    /// Whether `cond` would call `FLAGS`. `r`: registers have the flags'
+    /// result.
+    fn far(&self, cc: u8, r: bool) -> bool {
         let p = &self.flags;
         let carry = matches!(cc >> 1, 1 | 3);
         let zero = cc >> 1 == 2;
-        let r = p.r[0] != NONE;
         match p.code {
             lazy::SUB | lazy::LOGIC => false,
             // CF and OF are not the result's.
@@ -885,7 +888,7 @@ impl<'a> T<'a> {
     fn cond(&mut self, cc: u8) -> Cond {
         let p = self.flags;
         let zero = cc >> 1 == 2;
-        if self.far(cc) {
+        if self.far(cc, p.r[0] != NONE) {
             self.write_flags();
             self.call(FLAGS, &[]);
             return borrow(cc);
@@ -1326,9 +1329,9 @@ impl<'a> T<'a> {
             self.a.cmp(LEFT, Op2::I(0));
         }
         let by = target.wrapping_sub(self.rip as u32) as i32;
-        let near = i16::try_from(by);
+        let near = i16::try_from(by).ok().filter(|by| i32::from(*by).abs() <= self.thunks.near);
         match self.exits.get_mut(self.links) {
-            Some(e) => *e = self.a.at as u16 | u16::from(near.is_err()),
+            Some(e) => *e = self.a.at as u16 | u16::from(near.is_none()),
             None => self.a.bad = true,
         }
         self.links += 1;
@@ -1337,7 +1340,7 @@ impl<'a> T<'a> {
                 self.a.half(h);
             }
         }
-        if let Ok(by) = near {
+        if let Some(by) = near {
             self.go(LINK);
             self.a.half(by as u16);
         } else {
@@ -2323,7 +2326,9 @@ impl<'a> T<'a> {
         let mut v = [NONE; 2];
         let memory = matches!(d.kind, CmovM4 | CmovM8);
         if memory {
-            if self.far(cc) {
+            // (The load may take the registers with the flags' result, and
+            // FLAGS would take those with what was loaded.)
+            if self.far(cc, false) {
                 return self.odd(d);
             }
             v = self.load(d, size, false);
