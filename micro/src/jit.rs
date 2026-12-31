@@ -71,10 +71,10 @@ pub(crate) struct Report<'k>(pub &'k Jit);
 impl core::fmt::Display for Report<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let s = &self.0.stats;
-        let [_, link, miss, step, stop, jump, flags] = s.left;
+        let [_, link, far, step, jump, _, flags, read, write] = s.left;
         write!(
             f,
-            "translated: {} instructions in {} blocks of {} bytes, {} frames now; {} run so; code gone: {} frames taken, {} times all, {} blocks written to; left {link} to link, {jump} to jump, {miss} for a page ({} refused), {step} to interpret, {flags} for flags, {stop} at a turn's end",
+            "translated: {} instructions in {} blocks of {} bytes, {} frames now; {} run so; code gone: {} frames taken, {} times all, {} blocks written to; left {} to link, {jump} to jump, {read} for a page to read, {write} to write ({} of both refused), {step} to interpret, {flags} for flags",
             s.translated,
             s.blocks,
             s.bytes,
@@ -83,6 +83,7 @@ impl core::fmt::Display for Report<'_> {
             s.evicted,
             s.cleared,
             s.written,
+            link + far,
             s.refused
         )
     }

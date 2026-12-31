@@ -335,6 +335,13 @@ impl<'a, M: Memory> Sim<'a, M> {
                     _ => v & 0xff,
                 };
             }
+            22 if h >> 7 == 0xb000 >> 7 => self.r[13] += (h & 0x7f) * 4,
+            22 | 23 if h >> 9 & 3 == 2 => {
+                // PUSH and POP.
+                let load = h >> 11 & 1 != 0;
+                let list = h & 0xff | (h >> 8 & 1) << if load { 15 } else { 14 };
+                self.many(if load { 0xe8bd } else { 0xe92d }, list, last);
+            }
             23 if h >> 6 == 0xba00 >> 6 => self.r[d] = self.r[n].swap_bytes(),
             26 | 27 => {
                 assert!(!in_it, "a conditional branch in an IT block");
@@ -363,7 +370,10 @@ impl<'a, M: Memory> Sim<'a, M> {
         let shift = l >> 10 & 0x1c | l >> 6 & 3;
         match h >> 9 {
             // LDM, STM, and LDRD, STRD.
-            0b111_0100 if h >> 6 & 1 == 0 => self.many(h, l, last),
+            0b111_0100 if h >> 6 & 1 == 0 => {
+                assert!(l.count_ones() > 1);
+                self.many(h, l, last);
+            }
             0b111_0100 => {
                 assert!(h >> 7 & 3 == 3 && h >> 5 & 1 == 0, "{h:04x} at {at:x}");
                 let addr = self.r[n].wrapping_add((l & 0xff) * 4);
@@ -430,12 +440,28 @@ impl<'a, M: Memory> Sim<'a, M> {
                 let (load, signed) = (s, h >> 8 & 1 != 0);
                 let offset = if h >> 7 & 1 != 0 {
                     l & 0xfff
+                } else if l >> 8 & 15 == 0b1100 {
+                    (l & 0xff).wrapping_neg()
                 } else {
                     assert_eq!(l >> 6 & 0x3f, 0, "{h:04x} {l:04x} at {at:x}");
                     self.r[m] << (l >> 4 & 3)
                 };
                 assert!(n != 15 && (t != 15 || size == 4 && last));
-                self.move_mem(load, signed, size, t, self.r[n].wrapping_add(offset));
+                let addr = self.r[n].wrapping_add(offset);
+                if n == 14 {
+                    // The data behind a BL are code's.
+                    assert!(load && size > 1 && t != 15);
+                    self.cycles += 1;
+                    let v = u32::from(self.mem.fetch(addr & !1));
+                    self.r[t] = match (signed, size) {
+                        (true, _) => v as i16 as u32,
+                        (_, 2) => v,
+                        _ => v | u32::from(self.mem.fetch((addr & !1) + 2)) << 16,
+                    };
+                    assert!(addr % 2 == 0, "{addr:x}");
+                    return;
+                }
+                self.move_mem(load, signed, size, t, addr);
             }
             0b111_1101 => self.registers(at, h, l),
             _ => panic!("{h:04x} {l:04x} at {at:x}"),
@@ -497,7 +523,7 @@ impl<'a, M: Memory> Sim<'a, M> {
         let (load, back) = (h >> 4 & 1 != 0, h >> 5 & 1 != 0);
         let down = h >> 7 & 3 == 2;
         let size = 4 * l.count_ones();
-        assert!(l.count_ones() > 1 && l >> 13 & 1 == 0 && (back || l >> n & 1 == 0));
+        assert!(l >> 13 & 1 == 0 && (back || l >> n & 1 == 0));
         assert!(!back || n == 13);
         let mut at = if down { self.r[n].wrapping_sub(size) } else { self.r[n] };
         Self::aligned(at);
@@ -521,7 +547,10 @@ impl<'a, M: Memory> Sim<'a, M> {
     fn branch(&mut self, at: u32, h: u32, l: u32, last: bool) {
         let (s, j1, j2) = (h >> 10 & 1, l >> 13 & 1, l >> 11 & 1);
         if l >> 12 & 5 == 0 {
-            // B<c>.W, or MRS and MSR in its place.
+            // B<c>.W, or MRS and MSR in its place, or NOP.W.
+            if (h, l) == (0xf3af, 0x8000) {
+                return;
+            }
             if h & 0xfff0 == 0xf380 {
                 assert_eq!(l, 0x8800);
                 let v = self.r[(h & 15) as usize];
@@ -680,7 +709,11 @@ pub fn enter(
     let mut whole = Whole {
         pool,
         code,
-        thunks: jit.thunks().to_vec(),
+        thunks: jit
+            .thunks()
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
         ctx: jit.ctx.words(),
         cpu: words,
         stack: [0; 16],
@@ -725,6 +758,7 @@ impl crate::Context {
             )*};
         }
         all!(regs a b m scratch);
+        f(offset_of!(crate::Context, high), &mut self.high);
         let mut near = |at: usize, n: &mut crate::Near| {
             f(at, &mut n.low);
             f(at + 4, &mut n.high);
@@ -739,7 +773,6 @@ impl crate::Context {
                 near(at + 16 * i, n);
             }
         }
-        near(offset_of!(crate::Context, stack), &mut self.stack);
         f(offset_of!(crate::Context, pc), &mut self.pc);
         f(offset_of!(crate::Context, why), &mut self.why);
         f(offset_of!(crate::Context, op), &mut self.op);

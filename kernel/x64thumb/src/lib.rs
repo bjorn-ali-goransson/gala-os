@@ -44,14 +44,12 @@ pub mod sim;
 pub mod t32;
 pub mod translate;
 
-use context::{CPU, LEFT, SLOTS, Thunk, saved};
+use context::{CPU, ENTER, FAR, FLAGS, JUMP, LEFT, LINK, MISS_WRITE, SLOTS, STEP, Thunk, saved};
 pub use context::{Context, Near};
 use core::mem::offset_of;
 use t32::{Asm, branch};
-use translate::{
-    HEADER, LONGEST, MISS_CONST, MISS_ODD, MISS_STACK, MISS_WRITE, Scratch, Thunks, translate,
-};
-use x64emu::cpu::{CS64, RSP};
+use translate::{HEADER, LONGEST, NOP, Pend, Scratch, Thunks, Until, translate};
+use x64emu::cpu::CS64;
 use x64emu::fast::{Kind, decode_at};
 use x64emu::flags::TF;
 use x64emu::{Cpu, Exit, Local, run_local};
@@ -60,6 +58,8 @@ pub const PAGE: usize = 4096;
 pub type Page = [u8; PAGE];
 /// Frames there may be.
 pub const FRAMES: usize = 128;
+/// The thunks that leave generated code.
+pub const WHYS: usize = context::MISS_WRITE as usize + 1;
 const HEADS: usize = 256;
 const SEEN: usize = 256;
 /// Code is translated when it is come to for the time after this many.
@@ -96,7 +96,7 @@ pub struct Stats {
     /// Instructions done by generated code.
     pub done: u64,
     /// Why generated code came back, by `Thunk`.
-    pub left: [u32; context::COUNT],
+    pub left: [u32; WHYS],
     /// Misses that were the interpreter's.
     pub refused: u32,
 }
@@ -104,8 +104,8 @@ pub struct Stats {
 #[repr(C, align(16))]
 pub struct Jit {
     pub ctx: Context,
-    /// The thunks.
-    code: [u32; context::ROOM / 4],
+    /// The thunks (`context::ACCESS` counts on them to follow).
+    code: [u8; context::ROOM],
     at: [u16; context::COUNT],
     /// Where generated code finds the page frames, and this.
     pool: u32,
@@ -156,6 +156,7 @@ fn put(page: &mut Page, at: usize, v: u16) {
 // The header of a block.
 const RIP: usize = 0;
 const LEN: usize = 8;
+/// The bytes it is made of, and from bit 10 on its instructions.
 const SPAN: usize = 10;
 const NEXT: usize = 12;
 const EXITS: usize = 14;
@@ -183,7 +184,7 @@ impl Jit {
     pub const fn new() -> Self {
         Jit {
             ctx: Context::NEW,
-            code: [0; context::ROOM / 4],
+            code: [0; context::ROOM],
             at: [0; context::COUNT],
             pool: 0,
             base: 0,
@@ -203,7 +204,7 @@ impl Jit {
                 cleared: 0,
                 written: 0,
                 done: 0,
-                left: [0; context::COUNT],
+                left: [0; WHYS],
                 refused: 0,
             },
         }
@@ -213,13 +214,9 @@ impl Jit {
     /// finds the page frames and this. False: a branch does not reach from
     /// one to the other, or the thunks do not fit.
     pub fn reset(&mut self, pool: u32, base: u32) -> bool {
-        let mut code = [0u8; context::ROOM];
-        let mut a = Asm::new(&mut code);
+        let mut a = Asm::new(&mut self.code);
         self.at = context::thunks(&mut a);
         let fits = !a.bad;
-        for (w, b) in self.code.iter_mut().zip(code.chunks_exact(4)) {
-            *w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        }
         (self.pool, self.base) = (pool, base);
         self.stats = Stats::default();
         self.count = 0;
@@ -232,11 +229,11 @@ impl Jit {
 
     /// Where `Host::enter` calls, bit 0 set as for any Thumb code.
     pub fn entry(&self) -> u32 {
-        self.thunk(Thunk::Enter) | 1
+        self.thunk(ENTER) | 1
     }
 
     /// The generated code of the thunks: the simulator's.
-    pub fn thunks(&self) -> &[u32] {
+    pub fn thunks(&self) -> &[u8] {
         &self.code
     }
 
@@ -244,7 +241,7 @@ impl Jit {
     pub const THUNKS: usize = offset_of!(Jit, code);
 
     fn thunk(&self, t: Thunk) -> u32 {
-        let at = Self::THUNKS + usize::from(self.at[t as usize]);
+        let at = Self::THUNKS + usize::from(self.at[usize::from(t)]);
         self.base.wrapping_add(at as u32)
     }
 
@@ -263,7 +260,7 @@ impl Jit {
         self.seen = [0; SEEN];
         self.pages = [0; 8];
         self.generation = self.generation.wrapping_add(1);
-        self.ctx.forget_jumps(self.thunk(Thunk::Jump) | 1);
+        self.ctx.forget_jumps();
     }
 
     /// All code goes, and its frames are nobody's.
@@ -306,7 +303,7 @@ impl Jit {
             while at < usize::from(half(page, 0)) {
                 let rip = rip_of(page, at);
                 let (exits, len) = (half(page, at + EXITS), half(page, at + LEN));
-                let span = u64::from(half(page, at + SPAN));
+                let span = u64::from(half(page, at + SPAN) & 0x3ff);
                 if exits & GONE == 0 && rip < end && rip + span > addr {
                     put(page, at + EXITS, exits | GONE);
                     gone += 1;
@@ -330,7 +327,7 @@ impl Jit {
     fn rebuild(&mut self, pool: &mut [Page], gone: Option<usize>) {
         self.heads = [0; HEADS];
         self.generation = self.generation.wrapping_add(1);
-        self.ctx.forget_jumps(self.thunk(Thunk::Jump) | 1);
+        self.ctx.forget_jumps();
         for i in 0..self.count {
             let frame = self.nth(i);
             let end = pool.get(frame).map_or(0, |p| usize::from(half(p, 0)));
@@ -344,8 +341,9 @@ impl Jit {
                     put(page, at + NEXT, self.heads[h]);
                     self.heads[h] = ((frame << 9) | (at / 8)) as Block;
                     for n in 0..usize::from(exits) {
-                        let site = at + usize::from(half(&pool[frame], at + len - 2 - 2 * n));
-                        self.unlink(pool, frame, site, gone);
+                        let site = usize::from(half(&pool[frame], at + len - 2 - 2 * n));
+                        let thunk = if site & 1 != 0 { FAR } else { LINK };
+                        self.unlink(pool, frame, at + (site & !1), thunk, gone);
                     }
                 }
                 at += len.next_multiple_of(8).max(8);
@@ -353,28 +351,49 @@ impl Jit {
         }
     }
 
-    /// Takes the branch at `site` back if it leads to a block that is gone.
-    fn unlink(&self, pool: &mut [Page], frame: usize, site: usize, gone: Option<usize>) {
+    /// Takes the branch at `site` back (to BL `thunk`) if it leads to a block that is gone.
+    fn unlink(
+        &self,
+        pool: &mut [Page],
+        frame: usize,
+        site: usize,
+        thunk: Thunk,
+        gone: Option<usize>,
+    ) {
         let page = &pool[frame];
-        let (a, b) = (u32::from(half(page, site)), u32::from(half(page, site + 2)));
-        if b >> 14 & 1 != 0 {
-            return; // still BL
+        let [a, b] = [half(page, site), half(page, site + 2)];
+        if [a, b] == NOP || b >> 14 & 1 != 0 {
+            return; // leads nowhere yet
         }
-        // `t32::branch`, read back; within the pool S = J1 = J2 or so.
-        let s = a >> 10 & 1;
-        let (i1, i2) = (!(b >> 13 ^ s) & 1, !(b >> 11 ^ s) & 1);
-        let by = s << 24 | i1 << 23 | i2 << 22 | (a & 0x3ff) << 12 | (b & 0x7ff) << 1;
-        let by = (by << 7) as i32 >> 7;
+        let back = b >> 12 & 1 == 0;
+        let by = if back { t32::by_if([a, b]) } else { t32::by([a, b]) };
         let to = ((frame * PAGE + site + 4) as i32 + by) as usize;
         let (page, at) = (to / PAGE, to % PAGE);
         let dead = Some(page) == gone
             || pool.get(page).is_none_or(|p| half(p, at - HEADER + EXITS) & GONE != 0);
         if dead {
             let from = self.pool + (frame * PAGE + site + 4) as u32;
-            let [a, b] = branch(self.thunk(Thunk::Link).wrapping_sub(from) as i32, true);
+            let [a, b] =
+                if back { NOP } else { branch(self.thunk(thunk).wrapping_sub(from) as i32, true) };
             put(&mut pool[frame], site, a);
             put(&mut pool[frame], site + 2, b);
         }
+    }
+
+    /// The way out whose BL is before `from` leads to `block` now.
+    fn link(&self, pool: &mut [Page], from: u32, block: Block) {
+        let at = (from - 4 - self.pool) as usize;
+        let page = &mut pool[at / PAGE];
+        let at = at % PAGE;
+        let by = |site: u32| self.address(block).wrapping_sub(site + 4) as i32;
+        let back = [half(page, at - 4), half(page, at - 2)] == NOP;
+        let (site, [a, b]) = if back {
+            (at - 4, t32::branch_if(t32::Cond::Gt, by(from - 8)))
+        } else {
+            (at, branch(by(from - 4), false))
+        };
+        put(page, site, a);
+        put(page, site + 2, b);
     }
 
     /// The block for `rip`.
@@ -403,6 +422,25 @@ impl Jit {
         Some((frame, half(pool.get(frame)?, 0).into()))
     }
 
+    /// The thunks, seen from a place in a frame.
+    fn thunks_from(&self, frame: usize, at: usize) -> i32 {
+        let here = self.pool.wrapping_add((frame * PAGE + at) as u32);
+        self.base.wrapping_add(Self::THUNKS as u32).wrapping_sub(here) as i32
+    }
+
+    /// The block in `page` that has `at`.
+    fn holds(page: &Page, at: usize) -> Option<usize> {
+        let mut start = 8;
+        while start < at {
+            let end = start + usize::from(half(page, start + LEN)).next_multiple_of(8).max(8);
+            if end > at {
+                return Some(start);
+            }
+            start = end;
+        }
+        None
+    }
+
     /// Writes a block of the first `n` instructions of `scratch.code` into
     /// a frame. None: it does not fit there.
     fn write(
@@ -413,13 +451,11 @@ impl Jit {
         rip: u64,
         n: usize,
     ) -> Option<Block> {
-        let here = self.pool.wrapping_add((frame * PAGE + at) as u32);
-        let thunks: Thunks =
-            core::array::from_fn(|i| self.thunk(Thunk::ALL[i]).wrapping_sub(here) as i32);
+        let thunks = Thunks { at: &self.at, from: self.thunks_from(frame, at) };
         let page = pool.get_mut(frame)?;
         let Scratch { code, sites } = &mut self.scratch;
         let code = &code[..n];
-        let made = translate(&mut page[at..], rip, code, sites, thunks)?;
+        let made = translate(&mut page[at..], rip, code, sites, thunks, None)?;
         let span: usize = code.iter().map(|d| usize::from(d.fields().len)).sum();
         let h = head(rip);
         let header = [
@@ -428,7 +464,7 @@ impl Jit {
             (RIP + 4, (rip >> 32) as u16),
             (RIP + 6, (rip >> 48) as u16),
             (LEN, made.len as u16),
-            (SPAN, span as u16),
+            (SPAN, span as u16 | (n as u16) << 10),
             (NEXT, self.heads[h]),
             (EXITS, made.exits as u16),
         ];
@@ -456,12 +492,12 @@ impl Jit {
     }
 }
 
-/// Translates the block at `rip`. None: the interpreter's (nothing there
-/// decodes, or there is no room for code).
-fn make<H: Host>(bus: &mut H, rip: u64) -> Option<Block> {
+/// Decodes a block to `Jit::scratch`: how many instructions. `most`: no
+/// more than these, and to where another block begins.
+fn decode<H: Host>(bus: &mut H, rip: u64, most: usize, whole: bool) -> Option<usize> {
     let mut n = 0;
     let mut at = rip;
-    while n < LONGEST && at >> 32 == rip >> 32 && at >> 48 == 0 {
+    while n < most && at >> 32 == rip >> 32 && at >> 48 == 0 {
         let d = decode_at(bus, at);
         let f = d.fields();
         if f.len == 0 {
@@ -471,7 +507,7 @@ fn make<H: Host>(bus: &mut H, rip: u64) -> Option<Block> {
         let syscall = f.kind == Kind::Slow
             && bus.code(at).is_some_and(|code| code.starts_with(&[0x0f, 0x05]));
         let (jit, pool) = bus.jit()?;
-        if n != 0 && jit.find(pool, at).is_some() {
+        if n != 0 && !whole && jit.find(pool, at).is_some() {
             break;
         }
         jit.scratch.code[n] = d;
@@ -481,6 +517,13 @@ fn make<H: Host>(bus: &mut H, rip: u64) -> Option<Block> {
             break;
         }
     }
+    Some(n)
+}
+
+/// Translates the block at `rip`. None: the interpreter's (nothing there
+/// decodes, or there is no room for code).
+fn make<H: Host>(bus: &mut H, rip: u64) -> Option<Block> {
+    let mut n = decode(bus, rip, LONGEST, false)?;
     if n == 0 {
         return None;
     }
@@ -520,7 +563,8 @@ fn ends(k: Kind) -> bool {
 #[derive(Clone, Copy)]
 enum After {
     Nothing,
-    /// The branch before this address, to the block that is next.
+    /// The way out whose BL is before this address, to the block that is
+    /// next.
     Link(u32, u32),
     Jump,
 }
@@ -541,9 +585,7 @@ pub fn run<H: Host>(cpu: &mut Cpu, bus: &mut H, budget: u64) -> Exit {
             settle(bus, cpu);
             break run_local(cpu, bus, left as u64);
         }
-        let ready = ready(bus, cpu);
-        let block = if ready { block(bus, cpu.rip) } else { None };
-        let Some(block) = block else {
+        let Some(block) = block(bus, cpu.rip) else {
             after = After::Nothing;
             settle(bus, cpu);
             match interpret(cpu, bus, &mut left) {
@@ -553,12 +595,10 @@ pub fn run<H: Host>(cpu: &mut Cpu, bus: &mut H, budget: u64) -> Exit {
         };
         let Some((jit, pool)) = bus.jit() else { break Exit::Budget };
         jit.ctx.pc = jit.address(block) | 1;
+        jit.ctx.high = (cpu.rip >> 32) as u32;
         match core::mem::replace(&mut after, After::Nothing) {
             After::Link(from, generation) if generation == jit.generation => {
-                let [a, b] = branch(jit.address(block).wrapping_sub(from) as i32, false);
-                let at = (from - 4 - jit.pool) as usize;
-                put(&mut pool[at / PAGE], at % PAGE, a);
-                put(&mut pool[at / PAGE], at % PAGE + 2, b);
+                jit.link(pool, from, block);
             }
             After::Jump => {
                 let rip = cpu.rip;
@@ -583,29 +623,6 @@ fn settle<H: Host>(bus: &mut H, cpu: &mut Cpu) {
     {
         jit.ctx.settle(cpu);
     }
-}
-
-/// Generated code may run: the stack's page is at hand (`Context::stack`).
-fn ready<H: Host>(bus: &mut H, cpu: &Cpu) -> bool {
-    if bus.jit().is_some_and(|(jit, _)| jit.ctx.stack.host != 0) {
-        return true;
-    }
-    let addr = cpu.gpr[RSP];
-    let Some(near) = near(bus, addr, true) else { return false };
-    let Some((jit, _)) = bus.jit() else { return false };
-    jit.ctx.stack = near;
-    true
-}
-
-/// The page of `addr` for generated code. Not one near a multiple of
-/// 4 GiB: there the lower half of an address and a displacement could wrap
-/// (`T::check` compares the upper half before the displacement is added).
-fn near<H: Host>(bus: &mut H, addr: u64, write: bool) -> Option<Near> {
-    if (addr as u32 >> 12).wrapping_add(8) & 0xf_ffff < 16 {
-        return None;
-    }
-    let host = bus.reach(addr, write)?;
-    Some(Near::new(addr as u32 & !0xfff, (addr >> 32) as u32, host))
 }
 
 /// The block at `rip`, translated if it is worth it.
@@ -664,80 +681,84 @@ fn generated<H: Host>(cpu: &mut Cpu, bus: &mut H, left: &mut i32) -> Result<Afte
         let Some((jit, pool)) = bus.jit() else { return Ok(After::Nothing) };
         let ctx = &mut jit.ctx;
         let n = *left - ctx.regs[saved(LEFT)] as i32;
-        let why = ctx.why as usize;
-        jit.stats.left[why % context::COUNT] += 1;
-        if why == Thunk::Flags as usize {
+        let why = ctx.why as Thunk;
+        jit.stats.left[usize::from(why) % WHYS] += 1;
+        // Behind the BL: LR, which has bit 0 set.
+        let from = ctx.regs[saved(t32::LR)] & !1;
+        let two = |ctx: &Context| u64::from(ctx.regs[1]) << 32 | u64::from(ctx.regs[0]);
+        if why == FLAGS {
             ctx.plain(cpu);
-            jit.ctx.pc = jit.thunk(Thunk::Flags) | 1;
+            jit.ctx.pc = (from - 4) | 1;
             count(bus, cpu, left, n);
             continue;
         }
-        if why == Thunk::Jump as usize {
-            cpu.rip = u64::from(ctx.regs[1]) << 32 | u64::from(ctx.regs[0]);
+        if why == JUMP {
+            cpu.rip = two(ctx);
             count(bus, cpu, left, n);
             return Ok(After::Jump);
         }
-        // Behind the BL: LR, which has bit 0 set.
-        let from = ctx.regs[saved(t32::LR)] & !1;
         let at = from.wrapping_sub(jit.pool) as usize;
-        let Some(page) = pool.get(at / PAGE) else { return Ok(After::Nothing) };
-        let tail = |i: usize| half(page, at % PAGE + 2 * i);
-        let start = (at % PAGE).wrapping_sub(2 * usize::from(tail(0)));
-        let rip = rip_of(page, start);
-        if why == Thunk::Link as usize || why == Thunk::Stop as usize {
-            cpu.rip = rip >> 32 << 32 | u64::from(tail(2)) << 16 | u64::from(tail(1));
-            let after = if why == Thunk::Link as usize {
-                After::Link(from, jit.generation)
+        let (frame, at) = (at / PAGE, at % PAGE);
+        let Some(page) = pool.get(frame) else { return Ok(After::Nothing) };
+        let tail = |i: usize| half(page, at + 2 * i);
+        if why == LINK || why == FAR {
+            let Some(start) = Jit::holds(page, at) else { return Ok(After::Nothing) };
+            let rip = rip_of(page, start);
+            let low = if why == LINK {
+                (rip as u32).wrapping_add(i32::from(tail(0) as i16) as u32)
             } else {
-                After::Nothing
+                word(page, at)
             };
+            cpu.rip = rip >> 32 << 32 | u64::from(low);
+            let after = After::Link(from, jit.generation);
             count(bus, cpu, left, n);
-            return Ok(after);
+            return Ok(if *left > 0 { after } else { After::Nothing });
         }
 
-        let here = rip + u64::from(tail(1) >> 6);
-        let sofar = i32::from(tail(1) & 63);
-        let generation = jit.generation;
-        if why == Thunk::Miss as usize {
-            let (info, back) = (tail(2), usize::from(tail(3)) * 2);
-            let disp = tail(4);
-            // The address, and the one its slot goes by.
-            let (addr, base) = if info & MISS_CONST != 0 {
-                let low = u32::from(tail(5)) << 16 | u32::from(disp);
-                (rip >> 32 << 32 | u64::from(low), low)
-            } else {
-                let reg = |r: u16| if r == 15 { 0 } else { ctx.regs[saved(r as u8)] };
-                let (lo, hi) = (reg(info & 15), reg(info >> 4 & 15));
-                let base = u64::from(hi) << 32 | u64::from(lo);
-                (base.wrapping_add(i64::from(disp as i16) as u64), lo)
-            };
-            let write = info & MISS_WRITE != 0;
-            let slot = (base >> 12) as usize % SLOTS;
-            let entry = |ctx: &mut Context| match (info & MISS_STACK != 0, write) {
-                (true, _) => ctx.stack,
-                (_, true) => ctx.writes[slot],
-                _ => ctx.reads[slot],
-            };
-            let old = entry(ctx);
-            let there =
-                old.host != 0 && old.low == addr as u32 & !0xfff && old.high == (addr >> 32) as u32;
-            // Not at hand, unless it is the access that is odd.
-            if info & MISS_ODD == 0
-                && !there
-                && let Some(new) = near(bus, addr, write || info & MISS_STACK != 0)
+        // The block, which may be gone when Rust is done: a page to write
+        // may take its frame.
+        let start = if why == STEP {
+            Some(at.wrapping_sub(2 * usize::from(tail(0) & 0xfff)))
+        } else {
+            Jit::holds(page, at)
+        };
+        let Some(start) = start else { return Ok(After::Nothing) };
+        let (rip, generation) = (rip_of(page, start), jit.generation);
+        let (sofar, place, next) = if why == STEP {
+            (tail(1) & 63, tail(1) >> 6, tail(0) >> 12)
+        } else {
+            let most = usize::from(half(page, start + SPAN) >> 10);
+            // The page to where the thunk looks for it, and again; unless
+            // it is there and the access is odd.
+            let addr = two(&jit.ctx);
+            let write = why == MISS_WRITE;
+            let slot = (addr >> 12) as usize % SLOTS;
+            let slots = if write { &jit.ctx.writes } else { &jit.ctx.reads };
+            let old = slots[slot];
+            let there = old.low == addr as u32 & !0xfff && old.high == (addr >> 32) as u32;
+            if !there
+                && let Some(host) = bus.reach(addr, write)
                 && let Some((jit, _)) = bus.jit()
             {
-                match (info & MISS_STACK != 0, write) {
-                    (true, _) => jit.ctx.stack = new,
-                    (_, true) => jit.ctx.writes[slot] = new,
-                    _ => jit.ctx.reads[slot] = new,
+                let new = Near::new(addr as u32 & !0xfff, (addr >> 32) as u32, host);
+                let slots = if write { &mut jit.ctx.writes } else { &mut jit.ctx.reads };
+                slots[slot] = new;
+                if generation == jit.generation {
+                    jit.ctx.pc = (from - 4) | 1;
+                    count(bus, cpu, left, n);
+                    continue;
                 }
-                let again = at / PAGE * PAGE + start + back;
-                jit.ctx.pc = jit.pool.wrapping_add(again as u32) | 1;
-                count(bus, cpu, left, n);
-                continue;
             }
-        }
+            let Some((sofar, place, flags)) = until(bus, rip, most, frame, start, at) else {
+                // (Its instructions are there: `written` sees to that.)
+                return Err(Exit::Budget);
+            };
+            let Some((jit, _)) = bus.jit() else { return Ok(After::Nothing) };
+            jit.stats.refused += 1;
+            flags.keep(&mut jit.ctx);
+            (sofar, place, 0)
+        };
+        let (here, sofar) = (rip + u64::from(place), i32::from(sofar));
         // The interpreter's, with everything as it was before it.
         count(bus, cpu, left, n);
         settle(bus, cpu);
@@ -747,27 +768,42 @@ fn generated<H: Host>(cpu: &mut Cpu, bus: &mut H, left: &mut i32) -> Result<Afte
             count(bus, cpu, left, sofar);
             return Err(exit);
         }
-        if why == Thunk::Step as usize {
-            // On in the block if it is still there and that is where the
-            // program goes.
-            let ready = ready(bus, cpu);
-            if let Some((jit, pool)) = bus.jit()
-                && generation == jit.generation
-                && ready
-                && cpu.rip == here + u64::from(half(&pool[at / PAGE], at % PAGE + 4))
-                && cpu.cs == CS64
-                && cpu.flags.bits & TF == 0
-                && *left > sofar
-            {
-                jit.ctx.pc = (from + 6) | 1;
-                continue;
-            }
-        } else if let Some((jit, _)) = bus.jit() {
-            jit.stats.refused += 1;
+        // On in the block if it is still there and that is where the
+        // program goes.
+        if next != 0
+            && let Some((jit, _)) = bus.jit()
+            && generation == jit.generation
+            && cpu.rip == here + u64::from(next)
+            && cpu.cs == CS64
+            && cpu.flags.bits & TF == 0
+            && *left > sofar
+        {
+            jit.ctx.pc = (from + 4) | 1;
+            continue;
         }
         count(bus, cpu, left, sofar);
         return Ok(After::Nothing);
     }
+}
+
+/// What holds before the instruction whose BL ends at `at` in `frame`: the
+/// instructions done, its place, and its flags. By translating the block
+/// at `start` again.
+fn until<H: Host>(
+    bus: &mut H,
+    rip: u64,
+    most: usize,
+    frame: usize,
+    start: usize,
+    at: usize,
+) -> Option<(u16, u16, Pend)> {
+    let n = decode(bus, rip, most.min(LONGEST), true)?;
+    let (jit, _) = bus.jit()?;
+    let mut until = Until { at: at - start, found: None };
+    let thunks = Thunks { at: &jit.at, from: jit.thunks_from(frame, start) };
+    let Scratch { code, sites } = &mut jit.scratch;
+    let _ = translate(&mut [], rip, &code[..n], sites, thunks, Some(&mut until));
+    until.found
 }
 
 /// For `Host::enter`: r7 is the `Cpu`'s address.

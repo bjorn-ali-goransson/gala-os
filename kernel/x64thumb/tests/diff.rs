@@ -137,6 +137,16 @@ impl sim::Memory for Guest<'_> {
     }
 }
 
+impl Machine {
+    /// A frame of code for something else.
+    fn evict(&mut self) {
+        if let Some(f) = self.jit.evict(&mut self.pool) {
+            self.pool[f] = [0xff; PAGE];
+            self.free.push(f);
+        }
+    }
+}
+
 impl Host for Machine {
     fn jit(&mut self) -> Option<(&mut Jit, &mut [Page])> {
         Some((&mut self.jit, &mut self.pool))
@@ -149,6 +159,10 @@ impl Host for Machine {
         let rights = self.short.0.rights[at];
         if write && rights & (X | R) != R {
             return None;
+        }
+        // To write may take a frame that code has.
+        if write && self.short.0.absent != 0 && self.short.0.rng % 4 == 0 {
+            self.evict();
         }
         self.given[at][usize::from(write)] = true;
         self.given[at][0] = true;
@@ -233,11 +247,7 @@ fn random_programs(seed: u64, frames: usize, absent: u64) {
             match rng.below(30) {
                 0 => {
                     // The platform needs a frame.
-                    let gone = b.jit.evict(&mut b.pool);
-                    if let Some(f) = gone {
-                        b.pool[f] = [0xff; PAGE];
-                        b.free.push(f);
-                    }
+                    b.evict();
                 }
                 1 => b.forget(),
                 2 => {

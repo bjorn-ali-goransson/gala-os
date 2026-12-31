@@ -11,35 +11,37 @@
 //! that runs only then. Flags nobody can see are not kept at all
 //! (`needs`).
 //!
-//! A memory access compares the address with a page at hand (`Near`).
-//! Whatever is not plainly right (another page, the last 15 bytes of one,
-//! a page without the right) leaves the block with the guest's state as it
-//! was before the instruction, and Rust decides.
+//! A memory access is a call of a thunk (`context::access`) with a few
+//! halfwords behind it: the code has to be small rather than fast, for
+//! what does not fit in the free frames is translated again and again. The
+//! thunk finds the page among those at hand; what is not plainly right
+//! leaves the block with everything as it was before the instruction, and
+//! Rust decides.
 //!
-//! **A block in memory** (`Header`): 16 bytes, the code, then where each
-//! LINK is (`exits`), 2 bytes each from the block's start. Behind a BL to
-//! a thunk that leaves (`Thunk`) are halfwords for Rust, the first always
-//! how far the block's start is behind them, in halfwords:
+//! **A block in memory**: a header of 16 bytes, the code, then where each
+//! way out is, 2 bytes each from the block's start (bit 0: a FAR one). A way out is (forward)
+//! BL LINK and (back) NOP.W and BL LINK; once the target has a block, B.W
+//! and BGT.W lead there instead of the first. Behind the BL is the target
+//! (`context::LINK`, `context::FAR`). Behind BL STEP are two halfwords: bits
+//! 0-11 how far the block's start is behind them, in halfwords, 12-15 the
+//! instruction's length (0: do not come back); and bits 0-5 the
+//! instructions done since the count was last taken off r9, 6-15 the
+//! instruction's place from the block's first.
 //!
-//! - LINK, STOP: bits 0-31 of the target.
-//! - STEP: the point (bits 0-5 the instructions done since the count was
-//!   last taken off r9, bits 6-15 the instruction's place from the
-//!   block's first), and the instruction's length.
-//! - MISS: the point; `MISS_*` bits with the address' registers (bits 0-3
-//!   and 4-7; upper half 15: zero); where to try again, in halfwords from
-//!   the block's start; the displacement, or with `MISS_CONST` bits 0-31
-//!   of the address, whose upper half is the block's.
+//! What a thunk that leaves does not tell (where the program is, what its
+//! status flags come from) is worked out by translating the block once
+//! more, up to there (`Until`): the same instructions make the same code.
 
 use crate::context::{
-    AT_A, AT_B, AT_M, AT_OP, AT_READS, AT_STACK, AT_WRITES, COUNT, CPU, CTX, LEFT, LIMIT, REACH,
-    Thunk, lazy,
+    AT_A, AT_B, AT_M, AT_OP, Access, COUNT, CPU, CTX, Context, FAR, FLAGS, Form, JUMP, LEFT, LINK,
+    LOST, POP, PUSH, PUSH_NEXT, PUSH_PAIR, RET, STEP, Thunk, access, lazy, saved,
 };
 use crate::t32::{Alu, Asm, Cond, LR, Mem, Op2, Reg, Shift, modified};
 use core::mem::offset_of;
 use x64emu::Cpu;
 use x64emu::cpu::{RAX, RBP, RCX, RDX, RSP};
 use x64emu::fast::{
-    BASE_GS, BASE_NONE, BASE_RIP, Decoded, Fields, INDEX_NONE, Kind, SX1, SX4, TO8, WIDE, ZX1, ZX2,
+    BASE_GS, BASE_RIP, Decoded, Fields, INDEX_NONE, Kind, SX1, SX4, TO8, WIDE, ZX1, ZX2,
 };
 
 pub const HEADER: usize = 16;
@@ -48,18 +50,10 @@ pub const LONGEST: usize = 48;
 /// Branches out of a block's path at most.
 pub const SITES: usize = 72;
 
-pub const MISS_WRITE: u16 = 1 << 8;
-pub const MISS_STACK: u16 = 1 << 9;
-pub const MISS_CONST: u16 = 1 << 10;
-/// The instruction is the interpreter's this time.
-pub const MISS_ODD: u16 = 1 << 11;
-
 const NONE: Reg = 0xff;
 /// The registers given away, the first ones first: those that no thunk
 /// changes and that have short encodings.
-const POOL: [Reg; 10] = [4, 5, 6, 3, 2, 1, 0, 10, 11, 12];
-/// What `Thunk::Flags` changes.
-const LOST: u16 = 0x100f;
+const POOL: [Reg; 10] = [4, 5, 6, 3, 2, 1, 0, 11, 10, 12];
 
 /// Status flags not yet written anywhere.
 #[derive(Clone, Copy, Debug)]
@@ -77,6 +71,15 @@ pub struct Pend {
     n: u8,
 }
 
+/// Where a translation ends early, and what holds there.
+#[derive(Clone, Copy, Debug)]
+pub struct Until {
+    /// Behind a BL, from the block's start.
+    pub at: usize,
+    /// The instructions done, and the place of the one at work.
+    pub found: Option<(u16, u16, Pend)>,
+}
+
 /// They are in the context.
 const WRITTEN: u8 = 0xfe;
 /// Nobody will see them.
@@ -87,9 +90,35 @@ impl Pend {
     const fn state(code: u8) -> Self {
         Pend { code, size: 0, a: [NONE; 2], b: [NONE; 2], r: [NONE; 2], imm: 0, n: 0 }
     }
+    fn regs(&self) -> [Reg; 4] {
+        [self.a[0], self.a[1], self.b[0], self.b[1]]
+    }
+
+    /// What `T::save` writes, at once: `regs` are the processor's.
+    pub fn keep(&self, ctx: &mut Context) {
+        if self.code >= WRITTEN {
+            return;
+        }
+        let of = |r: Reg| if r == NONE { 0 } else { ctx.regs[saved(r)] };
+        let [a, b, c, d] = self.regs().map(of);
+        if self.code & SINCE != 0 {
+            ctx.m = [a, b];
+            ctx.op = ctx.op & 0xffff | u32::from(self.code & 3 | self.size << 4) << 16;
+            return;
+        }
+        ctx.op = u32::from(self.code | self.size << 4) | u32::from(self.n) << 8;
+        let (c, d) =
+            if self.b[0] == NONE { (self.imm as u32, (self.imm >> 31) as u32) } else { (c, d) };
+        if self.size == 3 {
+            (ctx.a, ctx.b) = ([a, b], [c, d]);
+        } else {
+            ctx.a = [a, c];
+        }
+    }
+
     fn pins(&self) -> u16 {
         let bit = |r: Reg| if r == NONE { 0 } else { 1 << r };
-        bit(self.a[0]) | bit(self.a[1]) | bit(self.b[0]) | bit(self.b[1])
+        self.regs().map(bit).iter().fold(0, |all, r| all | r)
     }
 }
 
@@ -97,21 +126,21 @@ impl Pend {
 #[derive(Clone, Copy, Debug)]
 pub struct Site {
     at: u16,
-    /// Bit 15: a miss; else the instructions done, the target `value`.
+    /// Bit 15: an instruction for the interpreter; else the instructions
+    /// done, the target `value`.
     what: u16,
-    point: u16,
-    info: u16,
-    back: u16,
-    value: i32,
+    place: u16,
+    value: u32,
     flags: Pend,
 }
 
 impl Site {
-    pub const EMPTY: Site =
-        Site { at: 0, what: 0, point: 0, info: 0, back: 0, value: 0, flags: Pend::state(DEAD) };
+    pub const EMPTY: Site = Site { at: 0, what: 0, place: 0, value: 0, flags: Pend::state(DEAD) };
 }
 
-const MISS: u16 = 1 << 15;
+const ODD: u16 = 1 << 15;
+/// NOP.W, where a branch may come.
+pub const NOP: [u16; 2] = [0xf3af, 0x8000];
 
 /// Room for a translation, too large for a small stack.
 pub struct Scratch {
@@ -129,28 +158,6 @@ impl Scratch {
 enum Val {
     R(Reg),
     I(u32),
-}
-
-/// A memory operand's address.
-#[derive(Clone, Copy)]
-enum Ea {
-    /// Bits 0-31; the upper half is the block's.
-    Const(u32),
-    Dyn {
-        lo: Reg,
-        /// None: 0.
-        hi: Option<Reg>,
-        disp: i32,
-        stack: bool,
-    },
-}
-
-/// Where an operand's bytes are: `base` + `index` or `offset`.
-#[derive(Clone, Copy)]
-struct Place {
-    base: Reg,
-    index: Reg,
-    offset: u32,
 }
 
 /// The condition after a comparison (C: no borrow) for x86's.
@@ -323,13 +330,17 @@ fn native(d: &Fields, need: bool) -> bool {
     }
 }
 
-/// Where the parts are that generated code calls, from the block's start.
-pub type Thunks = [i32; COUNT];
+/// Where the thunks are, and the first of them from the block's start.
+pub struct Thunks<'a> {
+    pub at: &'a [u16; COUNT],
+    pub from: i32,
+}
 
 pub struct T<'a> {
     a: Asm<'a>,
     rip: u64,
-    thunks: Thunks,
+    thunks: Thunks<'a>,
+    until: Option<&'a mut Until>,
     sites: &'a mut [Site; SITES],
     count: usize,
     /// The register with a half of a guest register (`half`).
@@ -361,20 +372,24 @@ pub struct Made {
 }
 
 /// Translates `code`, whose first instruction is at `rip`, into `buf`,
-/// behind room for the header. None: it does not fit.
+/// behind room for the header. None: it does not fit, or `until` was come
+/// to (and nothing is written).
 pub fn translate(
     buf: &mut [u8],
     rip: u64,
     code: &[Decoded],
     sites: &mut [Site; SITES],
-    thunks: Thunks,
+    thunks: Thunks<'_>,
+    until: Option<&mut Until>,
 ) -> Option<Made> {
     let mut a = Asm::new(buf);
+    a.dry = until.is_some();
     a.at = HEADER;
     let mut t = T {
         a,
         rip,
         thunks,
+        until,
         sites,
         count: 0,
         at: [NONE; 32],
@@ -467,10 +482,6 @@ impl<'a> T<'a> {
         self.age[usize::from(r)] = self.clock;
         self.lock |= 1 << r;
         r
-    }
-
-    fn free(&mut self, r: Reg) {
-        self.lock &= !(1 << r);
     }
 
     fn zero(&mut self) -> Reg {
@@ -782,7 +793,12 @@ impl<'a> T<'a> {
             self.a.keep = keep;
             return;
         }
-        let two = matches!(p.code, lazy::SUB | lazy::ADD | lazy::IMUL | lazy::OVER);
+        let mut two = matches!(p.code, lazy::SUB | lazy::ADD | lazy::IMUL | lazy::OVER);
+        let mut op = u32::from(p.code | p.size << 4) | u32::from(p.n) << 8;
+        if two && p.b[0] == NONE && i8::try_from(p.imm).is_ok() {
+            op |= u32::from(lazy::SMALL) | (p.imm as u32 & 0xff) << 8;
+            two = false;
+        }
         if long {
             self.a.pair(false, p.a[0], p.a[1], CTX, AT_A);
             if two && p.b[0] == NONE {
@@ -806,7 +822,7 @@ impl<'a> T<'a> {
         } else {
             self.a.mem(Mem::Str, p.a[0], CTX, AT_A);
         }
-        self.a.imm(LR, u32::from(p.code | p.size << 4) | u32::from(p.n) << 8);
+        self.a.imm(LR, op);
         self.a.mem(Mem::Str, LR, CTX, AT_OP);
         self.a.keep = keep;
     }
@@ -819,7 +835,7 @@ impl<'a> T<'a> {
         }
     }
 
-    /// Whether `cond` would call `Thunk::Flags`.
+    /// Whether `cond` would call `FLAGS`.
     fn far(&self, cc: u8) -> bool {
         let p = &self.flags;
         let carry = matches!(cc >> 1, 1 | 3);
@@ -845,8 +861,7 @@ impl<'a> T<'a> {
         let zero = cc >> 1 == 2;
         if self.far(cc) {
             self.write_flags();
-            self.lose(LOST);
-            self.a.bl(self.thunks[Thunk::Flags as usize]);
+            self.call(FLAGS, &[]);
             return borrow(cc);
         }
         if zero && p.r[0] != NONE {
@@ -993,267 +1008,266 @@ impl<'a> T<'a> {
         self.a.keep = true;
     }
 
-    // --- Memory ----------------------------------------------------------------------
+    // --- Thunks ----------------------------------------------------------------------
 
-    /// `d`'s memory operand.
-    fn ea(&mut self, d: &Fields) -> Ea {
+    /// A register's contents are to go, and it is this instruction's.
+    fn fix(&mut self, r: Reg) -> Reg {
+        self.shelter(1 << r);
+        self.drop(r);
+        self.touch(r)
+    }
+
+    /// The operands of the flags out of these registers.
+    fn shelter(&mut self, from: u16) {
+        while self.pins & from != 0 {
+            let r = (self.pins & from).trailing_zeros() as Reg;
+            let taken = self.lock | self.pins | from | LOST;
+            let free = |t: &&Reg| taken >> **t & 1 == 0;
+            let empty = |t: &&Reg| self.held[usize::from(**t)] == 0 && **t != self.zero;
+            let age = |t: &&Reg| self.age[usize::from(**t)];
+            let found = POOL.iter().filter(free).find(empty);
+            let found = found.or_else(|| POOL.iter().filter(free).min_by_key(age));
+            let Some(&to) = found else {
+                self.write_flags();
+                return;
+            };
+            self.drop(to);
+            self.a.mov(to, r);
+            let mut p = self.flags;
+            for q in [&mut p.a, &mut p.b, &mut p.r].into_iter().flatten().filter(|q| **q == r) {
+                *q = to;
+            }
+            self.flags = p;
+            self.pins = p.pins();
+            // What the register has of the guest's moves along.
+            let held = core::mem::take(&mut self.held[usize::from(r)]);
+            self.held[usize::from(to)] = held;
+            for h in (0..32).filter(|h| held >> h & 1 != 0) {
+                self.at[h] = to;
+            }
+            if self.zero == r {
+                self.zero = to;
+            }
+        }
+    }
+
+    /// A call that comes back, with halfwords behind it.
+    fn call(&mut self, t: Thunk, data: &[u16]) {
+        self.shelter(LOST);
+        self.go(t);
+        if let Some(u) = &mut self.until
+            && u.at == self.a.at
+        {
+            u.found = Some((self.done, self.place, self.flags));
+            self.a.bad = true;
+        }
+        for h in data {
+            self.a.half(*h);
+        }
+        self.lose(LOST);
+        self.lock &= !LOST;
+    }
+
+    fn go(&mut self, t: Thunk) {
+        let at = self.thunks.at[usize::from(t)];
+        self.a.bl(self.thunks.from + i32::from(at));
+    }
+
+    /// `op` at `d`'s memory operand. `value`: the register's number, for
+    /// those that have one in the guest.
+    fn access(&mut self, d: &Fields, op: Access, value: usize) {
+        let value = value as u16;
+        let (base, index) = (d.parts >> 4 & 31, d.parts >> 9 & 31);
+        let scale = (d.parts >> 14 & 3) as u16;
+        let disp = d.value;
+        if base == BASE_RIP && index == INDEX_NONE {
+            let data = [value, disp as u16, (disp >> 16) as u16];
+            return self.call(access(Form::Const, op), &data);
+        }
+        if base < 16 {
+            let head = value | (base as u16) << 4;
+            let by = op.size().min(3);
+            let short = disp >> by;
+            if index == INDEX_NONE && base == RSP as u32 && (0..4096).contains(&disp) {
+                return self.call(access(Form::Stack, op), &[value | (disp as u16) << 4]);
+            }
+            if index == INDEX_NONE && short << by == disp && i8::try_from(short).is_ok() {
+                return self.call(access(Form::Short, op), &[head | (short as u16) << 8]);
+            }
+            if let Ok(disp) = i16::try_from(disp) {
+                let rest =
+                    if index == INDEX_NONE { 1 << 14 } else { (index as u16) << 8 | scale << 12 };
+                return self.call(access(Form::Long, op), &[head | rest, disp as u16]);
+            }
+        }
+        self.address(d);
+        self.call(access(Form::Pair, op), &[value]);
+    }
+
+    /// The operand's address to r0 and r1.
+    fn address(&mut self, d: &Fields) {
+        let keep = self.lock;
+        let (lo, hi) = (self.fix(0), self.fix(1));
+        let (l, h) = self.ea(d, [lo, hi]);
+        self.a.mov(lo, l);
+        match h {
+            Some(h) => self.a.mov(hi, h),
+            None => self.a.imm(hi, 0),
+        }
+        self.lock = keep | 3;
+    }
+
+    /// `d`'s address, not RIP's: in `to`, or where it is already.
+    fn ea(&mut self, d: &Fields, to: [Reg; 2]) -> (Reg, Option<Reg>) {
         let (base, index) = (d.parts >> 4 & 31, d.parts >> 9 & 31);
         let scale = (d.parts >> 14 & 3) as u8;
-        if base == BASE_RIP && index == INDEX_NONE {
-            return Ea::Const(d.value as u32);
-        }
-        let before = self.lock;
-        let mut lo = NONE;
-        let mut hi = None;
-        match base {
-            BASE_GS => {
-                (lo, hi) = (self.alloc(), Some(self.alloc()));
-                let at = offset_of!(Cpu, gs_base) as u32;
-                self.a.pair(true, lo, hi.unwrap_or(0), CPU, at);
-            }
-            BASE_NONE | BASE_RIP => {}
-            g => {
-                let g = g as usize;
-                if self.is_zero(half(g, 1)) {
-                    lo = self.half(half(g, 0));
-                } else {
-                    let r = self.both(g);
-                    (lo, hi) = (r[0], Some(r[1]));
-                }
-            }
+        let disp = d.value;
+        let mut at = None;
+        if base == BASE_GS {
+            self.a.pair(true, to[0], to[1], CPU, offset_of!(Cpu, gs_base) as u32);
+            at = Some((to[0], Some(to[1])));
+        } else if base < 16 {
+            at = Some(self.regs(base as usize));
         }
         if index != INDEX_NONE {
-            let i = index as usize;
-            let known = self.is_zero(half(i, 1));
-            let (il, ih) = if known {
-                (self.half(half(i, 0)), None)
-            } else {
-                let r = self.both(i);
-                (r[0], Some(r[1]))
-            };
+            let i = self.regs(index as usize);
+            let l = i.0;
             let shifted =
                 |r: Reg| if scale == 0 { Op2::R(r) } else { Op2::S(r, Shift::Lsl, scale) };
             // The index' upper half.
-            let mut upper = ih.map(Op2::R);
+            let mut upper = i.1.map(Op2::R);
             if scale != 0 {
-                self.a.shift(Shift::Lsr, false, LR, il, 32 - scale);
-                if let Some(ih) = ih {
-                    self.a.alu(Alu::Orr, false, LR, LR, shifted(ih));
+                self.a.shift(Shift::Lsr, false, LR, l, 32 - scale);
+                if let Some(h) = i.1 {
+                    self.a.alu(Alu::Orr, false, LR, LR, shifted(h));
                 }
                 upper = Some(Op2::R(LR));
             }
-            let l = self.alloc();
-            let h = self.alloc();
-            if lo == NONE {
-                self.a.shift(Shift::Lsl, false, l, il, scale);
-                match upper {
-                    Some(Op2::R(r)) => self.a.mov(h, r),
-                    _ => self.a.imm(h, 0),
-                }
-            } else {
-                self.a.alu(Alu::Add, true, l, lo, shifted(il));
-                match (hi, upper) {
-                    (Some(hi), u) => self.a.alu(Alu::Adc, false, h, hi, u.unwrap_or(Op2::I(0))),
-                    (None, Some(Op2::R(r))) => self.a.alu(Alu::Adc, false, h, r, Op2::I(0)),
-                    (None, _) => {
-                        self.a.keep = true;
-                        self.a.imm(h, 0);
-                        self.a.keep = false;
-                        self.a.alu(Alu::Adc, false, h, h, Op2::I(0));
+            match at {
+                None => {
+                    if let Some(Op2::R(r)) = upper {
+                        self.a.mov(to[1], r);
+                    } else {
+                        self.a.imm(to[1], 0);
+                    }
+                    if scale == 0 {
+                        self.a.mov(to[0], l);
+                    } else {
+                        self.a.shift(Shift::Lsl, false, to[0], l, scale);
                     }
                 }
-            }
-            (lo, hi) = (l, Some(h));
-            self.lock = before | 1 << l | 1 << h;
-        } else if lo == NONE {
-            // An absolute address.
-            lo = self.alloc();
-            self.a.imm(lo, d.value as u32);
-            hi = (d.value < 0).then(|| {
-                let h = self.alloc();
-                self.a.imm(h, u32::MAX);
-                h
-            });
-            return Ea::Dyn { lo, hi, disp: 0, stack: false };
-        }
-        let stack = base == RSP as u32 && index == INDEX_NONE;
-        Ea::Dyn { lo, hi, disp: d.value, stack }
-    }
-
-    /// The page of the operand is at hand for `size` bytes, or the block is
-    /// left. The flags are lost, and LR.
-    fn check(&mut self, ea: Ea, write: bool, size: u32) -> Place {
-        self.a.keep = false;
-        let table = if write { AT_WRITES } else { AT_READS };
-        match ea {
-            Ea::Const(low) => {
-                let (page, offset) = (low & !0xfff, low & 0xfff);
-                let (e, t) = (self.alloc(), self.alloc());
-                let back = self.a.at;
-                let slot = table + (low >> 12 & 7) * 16;
-                let high = (self.rip >> 32) as u32;
-                if offset + size > 0x1000 {
-                    // Never in one page.
-                    self.a.cmp(0, Op2::R(0));
-                    self.miss(Cond::Eq, back, MISS_ODD | MISS_CONST, low as i32);
-                    return Place { base: e, index: NONE, offset };
-                }
-                self.a.pair(true, t, LR, CTX, slot);
-                self.a.imm(e, page);
-                self.a.alu(Alu::Sub, false, t, t, Op2::R(e));
-                if modified(high).is_some() {
-                    self.a.alu(Alu::Eor, false, LR, LR, Op2::I(high));
-                } else {
-                    self.a.imm(e, high);
-                    self.a.alu(Alu::Eor, false, LR, LR, Op2::R(e));
-                }
-                self.a.alu(Alu::Orr, true, LR, LR, Op2::R(t));
-                let info = MISS_CONST | if write { MISS_WRITE } else { 0 };
-                self.miss(Cond::Ne, back, info, low as i32);
-                self.a.mem(Mem::Ldr, e, CTX, slot + 8);
-                self.free(t);
-                Place { base: e, index: NONE, offset }
-            }
-            Ea::Dyn { mut lo, mut hi, mut disp, stack } => {
-                if disp.abs() > REACH {
-                    let (l, h) = (self.alloc(), self.alloc());
-                    let from = match hi {
-                        Some(h) => h,
-                        None => {
-                            self.a.imm(h, 0);
-                            h
+                Some((lo, hi)) => {
+                    self.a.alu(Alu::Add, true, to[0], lo, shifted(l));
+                    match (hi, upper) {
+                        (Some(hi), u) => {
+                            self.a.alu(Alu::Adc, false, to[1], hi, u.unwrap_or(Op2::I(0)));
                         }
-                    };
-                    self.add_const([l, h], [lo, from], disp);
-                    (lo, hi, disp) = (l, Some(h), 0);
-                }
-                let (e, t) = (self.alloc(), self.alloc());
-                let back = self.a.at;
-                let (base, at) = if stack {
-                    (CTX, AT_STACK)
-                } else {
-                    self.a.field(false, e, lo, 12, 3);
-                    self.a.alu(Alu::Add, false, e, CTX, Op2::S(e, Shift::Lsl, 4));
-                    (e, table)
-                };
-                self.a.pair(true, t, LR, base, at);
-                self.a.alu(Alu::Sub, false, t, lo, Op2::R(t));
-                if disp.abs() < 4096 {
-                    self.a.addw(t, t, disp);
-                } else {
-                    // Two steps of 12 bits.
-                    let first = disp.signum() * 4095;
-                    self.a.addw(t, t, first);
-                    self.a.addw(t, t, disp - first);
-                    self.a.bad |= (disp - first).abs() > 4095;
-                }
-                if size == 1 {
-                    if let Some(hi) = hi {
-                        self.a.alu(Alu::Eor, false, LR, LR, Op2::R(hi));
+                        (None, Some(Op2::R(r))) => {
+                            self.a.alu(Alu::Adc, false, to[1], r, Op2::I(0));
+                        }
+                        (None, _) => {
+                            self.a.keep = true;
+                            self.a.imm(to[1], 0);
+                            self.a.keep = false;
+                            self.a.alu(Alu::Adc, false, to[1], to[1], Op2::I(0));
+                        }
                     }
-                    self.a.alu(Alu::Orr, true, LR, LR, Op2::S(t, Shift::Lsr, 12));
-                } else {
-                    self.a.cmp(t, Op2::I(LIMIT));
-                    self.a.it(Cond::Ls, &[]);
-                    self.a.cmp(LR, hi.map_or(Op2::I(0), Op2::R));
                 }
-                let info = u16::from(lo)
-                    | u16::from(hi.unwrap_or(15)) << 4
-                    | if write { MISS_WRITE } else { 0 }
-                    | if stack { MISS_STACK } else { 0 };
-                self.miss(Cond::Ne, back, info, disp);
-                self.a.mem(Mem::Ldr, e, base, at + 8);
-                Place { base: e, index: t, offset: 0 }
+            }
+            at = Some((to[0], Some(to[1])));
+        }
+        match at {
+            None => {
+                self.a.imm(to[0], disp as u32);
+                self.a.imm(to[1], (disp >> 31) as u32);
+                (to[0], Some(to[1]))
+            }
+            Some(from) if disp == 0 => from,
+            Some((lo, hi)) => {
+                self.alu(Alu::Add, true, to[0], lo, Val::I(disp as u32));
+                let more = Op2::I((disp >> 31) as u32);
+                match hi {
+                    Some(hi) => self.a.alu(Alu::Adc, false, to[1], hi, more),
+                    None => {
+                        self.a.keep = true;
+                        self.a.imm(to[1], 0);
+                        self.a.keep = false;
+                        self.a.alu(Alu::Adc, false, to[1], to[1], more);
+                    }
+                }
+                (to[0], Some(to[1]))
             }
         }
     }
 
-    fn miss(&mut self, c: Cond, back: usize, info: u16, value: i32) {
-        let at = self.a.b_if(c);
-        let point = self.place << 6 | self.done;
-        self.site(Site {
-            at: at as u16,
-            what: MISS,
-            point,
-            info,
-            back: (back / 2) as u16,
-            value,
-            flags: self.flags,
-        });
-    }
-
-    fn site(&mut self, s: Site) {
-        match self.sites.get_mut(self.count) {
-            Some(to) => *to = s,
-            None => self.a.bad = true,
+    /// A guest register's halves; None: the upper one is 0.
+    fn regs(&mut self, g: usize) -> (Reg, Option<Reg>) {
+        if self.is_zero(half(g, 1)) {
+            return (self.half(half(g, 0)), None);
         }
-        self.count += 1;
+        let [l, h] = self.both(g);
+        (l, Some(h))
     }
 
-    /// `p` with an offset that a second access can add to.
-    fn flat(&mut self, p: Place) -> Place {
-        if p.index == NONE {
-            return p;
+    /// Loads 1 << `size` bytes of `d`'s operand, zeros above, to r0 and r1;
+    /// `open`: with r2 the way to write them.
+    fn load(&mut self, d: &Fields, size: u8, open: bool) -> [Reg; 2] {
+        use Access::*;
+        let ops = if open { [Open1, Open2, Open4, Open8] } else { [Get1, Get2, Get4, Get8] };
+        self.access(d, ops[usize::from(size)], 0);
+        self.touch(0);
+        if size == 3 {
+            self.touch(1);
         }
-        self.a.alu(Alu::Add, false, p.base, p.base, Op2::R(p.index));
-        self.free(p.index);
-        Place { base: p.base, index: NONE, offset: 0 }
+        if open {
+            self.touch(2);
+        }
+        [0, if size == 3 { 1 } else { NONE }]
     }
 
-    fn move_one(&mut self, what: Mem, r: Reg, p: Place, more: u32) {
-        if p.index == NONE {
-            self.a.mem(what, r, p.base, p.offset + more);
+    /// Stores back to what `load` opened. LR is changed.
+    fn store(&mut self, size: u8, v: [Val; 2]) {
+        for i in 0..if size == 3 { 2 } else { 1 } {
+            let r = match v[i] {
+                Val::R(r) => r,
+                Val::I(i) => {
+                    self.a.imm(LR, i);
+                    LR
+                }
+            };
+            let what = [Mem::Strb, Mem::Strh, Mem::Str, Mem::Str][usize::from(size)];
+            self.a.mem(what, r, 2, i as u32 * 4);
+        }
+    }
+
+    /// Stores r2 (and r3), which have the value.
+    fn put(&mut self, d: &Fields, size: u8) {
+        use Access::*;
+        self.access(d, [Put1, Put2, Put4, Put8][usize::from(size)], 0);
+    }
+
+    /// Two values to r2 and r3.
+    fn to_pair(&mut self, v: [Reg; 2]) {
+        let (l, h) = (self.fix(2), self.fix(3));
+        self.moves2([l, h], v);
+    }
+
+    /// `to` = `from`, whatever the order.
+    fn moves2(&mut self, to: [Reg; 2], from: [Reg; 2]) {
+        if to[0] == from[1] {
+            self.a.mov(LR, from[1]);
+            self.a.mov(to[0], from[0]);
+            self.a.mov(to[1], LR);
         } else {
-            self.a.mem_at(what, r, p.base, p.index);
+            self.a.mov(to[0], from[0]);
+            self.a.mov(to[1], from[1]);
         }
     }
 
-    /// Loads 1 << `size` bytes, zeros above them, and gives up `p`.
-    fn load(&mut self, p: Place, size: u8) -> [Reg; 2] {
-        if size == 3 {
-            let p = self.flat(p);
-            let l = self.alloc();
-            self.move_one(Mem::Ldr, l, p, 0);
-            self.move_one(Mem::Ldr, p.base, p, 4);
-            return [l, p.base];
-        }
-        let what = [Mem::Ldrb, Mem::Ldrh, Mem::Ldr][usize::from(size)];
-        self.move_one(what, p.base, p, 0);
-        if p.index != NONE {
-            self.free(p.index);
-        }
-        [p.base, NONE]
-    }
-
-    /// The same, `p` staying (`flat`).
-    fn peek(&mut self, p: Place, size: u8) -> [Reg; 2] {
-        let l = self.alloc();
-        if size == 3 {
-            let h = self.alloc();
-            self.move_one(Mem::Ldr, l, p, 0);
-            self.move_one(Mem::Ldr, h, p, 4);
-            return [l, h];
-        }
-        self.move_one([Mem::Ldrb, Mem::Ldrh, Mem::Ldr][usize::from(size)], l, p, 0);
-        [l, NONE]
-    }
-
-    /// Stores 1 << `size` bytes. LR is changed.
-    fn store(&mut self, p: Place, size: u8, v: [Val; 2]) {
-        let one = |t: &mut Self, what, v, p, more| match v {
-            Val::R(r) => t.move_one(what, r, p, more),
-            Val::I(i) => {
-                t.a.imm(LR, i);
-                t.move_one(what, LR, p, more);
-            }
-        };
-        if size == 3 {
-            let p = self.flat(p);
-            one(self, Mem::Str, v[0], p, 0);
-            one(self, Mem::Str, v[1], p, 4);
-        } else {
-            one(self, [Mem::Strb, Mem::Strh, Mem::Str][usize::from(size)], v[0], p, 0);
-        }
+    /// r0 (and r1), just loaded, are a guest register's copy.
+    fn loaded(&mut self, g: usize, high: bool) {
+        self.moved(half(g, 0), Some(0));
+        self.moved(half(g, 1), high.then_some(1));
     }
 
     /// The immediate beside a memory operand. None: it does not fit in
@@ -1264,31 +1278,15 @@ impl<'a> T<'a> {
 
     // --- Leaving the block --------------------------------------------------------------
 
-    /// Behind a BL that leaves: how far the block's start is.
-    fn tail(&mut self) {
-        self.a.half((self.a.at / 2) as u16);
-    }
-
     fn step(&mut self, d: &Fields) {
         self.write_flags();
         self.pend(Pend::state(WRITTEN));
-        self.a.bl(self.thunks[Thunk::Step as usize]);
-        self.tail();
+        self.go(STEP);
+        self.a.half(u16::from(d.len) << 12 | (self.a.at / 2) as u16);
         self.a.half(self.place << 6 | self.done);
-        self.a.half(d.len.into());
         self.lose(u16::MAX);
         self.at = [NONE; 32];
         self.zeros = 0;
-    }
-
-    /// Takes the instructions done off the count; `check`: the flags say
-    /// whether any are left.
-    fn count(&mut self, done: u16, check: bool) {
-        if done != 0 {
-            self.a.alu(Alu::Sub, true, LEFT, LEFT, Op2::I(done.into()));
-        } else if check {
-            self.a.cmp(LEFT, Op2::I(0));
-        }
     }
 
     /// To the code at `target` (its upper half is the block's), with
@@ -1297,20 +1295,28 @@ impl<'a> T<'a> {
     fn exit(&mut self, target: u32, done: u16, flags: Pend) {
         self.save(flags);
         let back = target <= (self.rip as u32).wrapping_add(self.place.into());
-        self.count(done, back);
-        let spent = back.then(|| self.a.b_if_short(Cond::Le));
+        if done != 0 {
+            self.a.alu(Alu::Sub, true, LEFT, LEFT, Op2::I(done.into()));
+        } else if back {
+            self.a.cmp(LEFT, Op2::I(0));
+        }
+        let by = target.wrapping_sub(self.rip as u32) as i32;
+        let near = i16::try_from(by);
         match self.exits.get_mut(self.links) {
-            Some(e) => *e = self.a.at as u16,
+            Some(e) => *e = self.a.at as u16 | u16::from(near.is_err()),
             None => self.a.bad = true,
         }
         self.links += 1;
-        self.a.bl(self.thunks[Thunk::Link as usize]);
-        self.tail();
-        self.a.word(target);
-        if let Some(spent) = spent {
-            self.a.land_short(spent);
-            self.a.bl(self.thunks[Thunk::Stop as usize]);
-            self.tail();
+        if back {
+            for h in NOP {
+                self.a.half(h);
+            }
+        }
+        if let Ok(by) = near {
+            self.go(LINK);
+            self.a.half(by as u16);
+        } else {
+            self.go(FAR);
             self.a.word(target);
         }
     }
@@ -1319,16 +1325,9 @@ impl<'a> T<'a> {
     fn jump(&mut self, to: [Reg; 2]) {
         self.save(self.flags);
         self.a.keep = false;
-        self.count(self.done + 1, false);
-        if to[1] == 0 {
-            self.a.mov(LR, to[1]);
-            self.a.mov(0, to[0]);
-            self.a.mov(1, LR);
-        } else {
-            self.a.mov(0, to[0]);
-            self.a.mov(1, to[1]);
-        }
-        self.a.b_w(self.thunks[Thunk::Jump as usize]);
+        self.moves2([0, 1], to);
+        self.go(JUMP);
+        self.a.half(self.done + 1);
     }
 
     /// The code the sites branch to, and the block's end.
@@ -1337,21 +1336,15 @@ impl<'a> T<'a> {
         for i in 0..self.count {
             let s = *self.sites.get(i)?;
             self.a.land(s.at.into());
-            if s.what & MISS == 0 {
-                self.place = s.point;
-                self.exit(s.value as u32, s.what, s.flags);
+            self.place = s.place;
+            if s.what & ODD == 0 {
+                self.exit(s.value, s.what, s.flags);
                 continue;
             }
             self.save(s.flags);
-            self.a.bl(self.thunks[Thunk::Miss as usize]);
-            self.tail();
-            self.a.half(s.point);
-            self.a.half(s.info);
-            self.a.half(s.back);
-            self.a.half(s.value as u16);
-            if s.info & MISS_CONST != 0 {
-                self.a.half((s.value >> 16) as u16);
-            }
+            self.go(STEP);
+            self.a.half((self.a.at / 2) as u16);
+            self.a.half(s.place << 6 | s.what & 63);
         }
         for i in 0..self.links {
             self.a.half(*self.exits.get(i)?);
@@ -1359,33 +1352,38 @@ impl<'a> T<'a> {
         (!self.a.bad).then_some(Made { len: self.a.at, exits: self.links })
     }
 
+    fn site(&mut self, s: Site) {
+        match self.sites.get_mut(self.count) {
+            Some(to) => *to = s,
+            None => self.a.bad = true,
+        }
+        self.count += 1;
+    }
+
+    /// The interpreter's if `c`.
+    fn odd_if(&mut self, c: Cond) {
+        let at = self.a.b_if(c) as u16;
+        let (what, place) = (ODD | self.done, self.place);
+        self.site(Site { at, what, place, value: 0, flags: self.flags });
+    }
+
     // --- The stack ------------------------------------------------------------------------
 
-    fn rsp(&mut self, disp: i32) -> Ea {
-        let r = self.both(RSP);
-        Ea::Dyn { lo: r[0], hi: Some(r[1]), disp, stack: true }
+    /// `Cpu` alone has a guest register now.
+    fn elsewhere(&mut self, g: usize) {
+        for h in 0..2 {
+            self.moved(half(g, h), None);
+            self.zeros &= !(1 << half(g, h));
+        }
     }
 
-    fn move_rsp(&mut self, by: i32) {
-        let s = self.both(RSP);
-        let d = [self.dest(half(RSP, 0)), self.dest(half(RSP, 1))];
-        self.add_const(d, s, by);
-        self.set(RSP, d.map(Some));
+    fn moved_rsp(&mut self) {
+        self.elsewhere(RSP);
     }
 
-    fn push(&mut self, v: [Val; 2]) {
-        let ea = self.rsp(-8);
-        let p = self.check(ea, true, 8);
-        self.store(p, 3, v);
-        self.move_rsp(-8);
-    }
-
-    fn pop(&mut self) -> [Reg; 2] {
-        let ea = self.rsp(0);
-        let p = self.check(ea, false, 8);
-        let v = self.load(p, 3);
-        self.move_rsp(8);
-        v
+    fn push_next(&mut self, next: u32) {
+        self.call(PUSH_NEXT, &[next as u16, (next >> 16) as u16]);
+        self.moved_rsp();
     }
 
     // --- The instructions --------------------------------------------------------------------
@@ -1428,10 +1426,7 @@ impl<'a> T<'a> {
                         self.vals(reg, need && matches!(op, 0 | 5 | 7))
                     }
                     AluRI4 | AluRI8 => sext(d.value),
-                    _ => {
-                        let p = self.find(d, false, size);
-                        self.load(p, size).map(Val::R)
-                    }
+                    _ => self.load(d, size, false).map(Val::R),
                 };
                 let b = if size == 2 { [b[0], Val::I(0)] } else { b };
                 let a = if size == 3 { self.both(to) } else { [self.half(half(to, 0)), NONE] };
@@ -1445,27 +1440,20 @@ impl<'a> T<'a> {
                     AluMR4 | AluMI4 => 2,
                     _ => 3,
                 };
+                if matches!(d.kind, AluMI4 | AluMI8) && Self::beside(d).is_none() {
+                    return self.odd(d);
+                }
+                let cmp = op & 7 == 7;
+                let a = self.load(d, size, !cmp);
                 let b = match d.kind {
                     AluMR8 => self.vals(reg, true),
                     AluMR4 => [self.val(half(reg, 0)), Val::I(0)],
                     AluMRN => [Val::R(self.get_n(reg, d.wide())), Val::I(0)],
                     AluMIN => mask_n(d.small()),
-                    _ => match Self::beside(d) {
-                        Some(i) => sext(i),
-                        None => return self.odd(d),
-                    },
+                    _ => sext(d.small()),
                 };
-                let cmp = op & 7 == 7;
-                let p = self.find(d, !cmp, size);
-                if cmp {
-                    let a = self.load(p, size);
-                    self.arith(7, size, a, b, need, None);
-                } else {
-                    let p = self.flat(p);
-                    let a = self.peek(p, size);
-                    if let Some(r) = self.arith(op & 7, size, a, b, need, None) {
-                        self.store(p, size, r.map(|r| r.map_or(Val::I(0), Val::R)));
-                    }
+                if let Some(r) = self.arith(op & 7, size, a, b, need, None) {
+                    self.store(size, r.map(|r| r.map_or(Val::I(0), Val::R)));
                 }
             }
             AluRRN | AluRIN | AluRMN => {
@@ -1473,10 +1461,7 @@ impl<'a> T<'a> {
                 let b = match d.kind {
                     AluRRN => [Val::R(self.get_n(reg, d.wide())), Val::I(0)],
                     AluRIN => mask_n(d.value),
-                    _ => {
-                        let p = self.find(d, false, n);
-                        [Val::R(self.load(p, n)[0]), Val::I(0)]
-                    }
+                    _ => [Val::R(self.load(d, n, false)[0]), Val::I(0)],
                 };
                 let a = [self.get_n(to, d.wide()), NONE];
                 if let Some([Some(r), _]) = self.arith(op & 7, n, a, b, need, None) {
@@ -1498,29 +1483,31 @@ impl<'a> T<'a> {
                 let high = if d.kind == MovRI8 { (d.value >> 31) as u32 } else { 0 };
                 self.set_const(rm, [d.value as u32, high]);
             }
-            MovRM4 | MovRM8 => {
-                let size = if d.kind == MovRM4 { 2 } else { 3 };
-                let p = self.find(d, false, size);
-                let v = self.load(p, size);
-                self.set(reg, [Some(v[0]), (size == 3).then_some(v[1])]);
+            MovRM4 => {
+                self.access(d, Access::Load4, reg);
+                self.loaded(reg, false);
             }
-            MovMR4 | MovMR8 | MovMI4 | MovMI8 | MovMRN | MovMIN => {
-                let size = match d.kind {
-                    MovMR4 | MovMI4 => 2,
-                    MovMR8 | MovMI8 => 3,
-                    _ => n,
+            MovRM8 => {
+                self.access(d, Access::Load8, reg);
+                self.loaded(reg, true);
+            }
+            MovMR4 => self.access(d, Access::Store4, reg),
+            MovMR8 => self.access(d, Access::Store8, reg),
+            MovMRN => self.access(d, [Access::Store1, Access::Store2][usize::from(n)], reg),
+            MovMI4 | MovMI8 | MovMIN => {
+                let (size, v) = match d.kind {
+                    MovMIN => (n, d.small() as u32 & d.mask_n()),
+                    _ if Self::beside(d).is_none() => return self.odd(d),
+                    MovMI4 => (2, d.small() as u32),
+                    _ => (3, d.small() as u32),
                 };
-                let v = match d.kind {
-                    MovMR4 | MovMRN => [Val::R(self.half(half(reg, 0))), Val::I(0)],
-                    MovMR8 => self.vals(reg, true),
-                    MovMIN => mask_n(d.small()),
-                    _ => match Self::beside(d) {
-                        Some(i) => sext(i),
-                        None => return self.odd(d),
-                    },
-                };
-                let p = self.find(d, true, size);
-                self.store(p, size, v);
+                let l = self.fix(2);
+                self.a.imm(l, v);
+                if size == 3 {
+                    let h = self.fix(3);
+                    self.a.imm(h, (v as i32 >> 31) as u32);
+                }
+                self.put(d, size);
             }
             MovRRN | MovRIN | MovRMN => {
                 let v = match d.kind {
@@ -1530,10 +1517,7 @@ impl<'a> T<'a> {
                         self.a.imm(r, d.value as u32 & d.mask_n());
                         r
                     }
-                    _ => {
-                        let p = self.find(d, false, n);
-                        self.load(p, n)[0]
-                    }
+                    _ => self.load(d, n, false)[0],
                 };
                 self.set_n(if d.kind == MovRMN { reg } else { rm }, v, d.wide());
             }
@@ -1551,20 +1535,19 @@ impl<'a> T<'a> {
                     }
                 } else {
                     let what = match how {
-                        ZX1 => Mem::Ldrb,
-                        ZX2 => Mem::Ldrh,
-                        SX1 => Mem::Ldrsb,
-                        SX4 => Mem::Ldr,
-                        _ => Mem::Ldrsh,
+                        ZX1 => Access::Load1,
+                        ZX2 => Access::Load2,
+                        SX1 => Access::Get1S,
+                        SX4 => Access::Get4,
+                        _ => Access::Get2S,
                     };
-                    let size = match how {
-                        ZX1 | SX1 => 0,
-                        SX4 => 2,
-                        _ => 1,
-                    };
-                    let p = self.find(d, false, size);
-                    self.move_one(what, p.base, p, 0);
-                    p.base
+                    self.access(d, what, reg);
+                    if !signed {
+                        self.loaded(reg, false);
+                        self.done += 1;
+                        return true;
+                    }
+                    self.touch(0)
                 };
                 let mut high = None;
                 if op & TO8 != 0 && v != self.zero {
@@ -1576,24 +1559,31 @@ impl<'a> T<'a> {
             }
             Lea4 | Lea8 => self.lea(d),
             PushR => {
-                let v = self.vals(rm, true);
-                self.push(v);
+                self.call(PUSH + rm as Thunk, &[]);
+                self.moved_rsp();
             }
-            PushI => self.push(sext(d.value)),
-            PushM => {
-                let p = self.find(d, false, 3);
-                let v = self.load(p, 3).map(Val::R);
-                self.push(v);
+            PushI | PushM => {
+                if d.kind == PushI {
+                    let (l, h) = (self.fix(2), self.fix(3));
+                    self.a.imm(l, d.value as u32);
+                    self.a.imm(h, (d.value >> 31) as u32);
+                } else {
+                    let v = self.load(d, 3, false);
+                    self.to_pair(v);
+                }
+                self.call(PUSH_PAIR, &[]);
+                self.moved_rsp();
             }
             PopR => {
-                let v = self.pop();
-                self.set(rm, v.map(Some));
+                self.call(POP + rm as Thunk, &[]);
+                self.moved_rsp();
+                self.loaded(rm, true);
             }
             Leave => {
+                // [RBP], as `Form::Short` tells it.
+                self.call(access(Form::Short, Access::Get8), &[(RBP as u16) << 4]);
+                let v = [self.touch(0), self.touch(1)];
                 let r = self.both(RBP);
-                let ea = Ea::Dyn { lo: r[0], hi: Some(r[1]), disp: 0, stack: true };
-                let p = self.check(ea, false, 8);
-                let v = self.load(p, 3);
                 let to = [self.alloc(), self.alloc()];
                 self.add_const(to, r, 8);
                 self.set(RSP, to.map(Some));
@@ -1606,10 +1596,9 @@ impl<'a> T<'a> {
                 self.site(Site {
                     at: at as u16,
                     what: self.done,
-                    point: self.place,
-                    value: d.value,
+                    place: self.place,
+                    value: d.value as u32,
                     flags: self.flags,
-                    ..Site::EMPTY
                 });
                 return true;
             }
@@ -1618,38 +1607,35 @@ impl<'a> T<'a> {
                 return false;
             }
             Call => {
-                self.push([Val::I(next), Val::I((self.rip >> 32) as u32)]);
+                self.push_next(next);
                 self.exit(d.value as u32, self.done + 1, self.flags);
                 return false;
             }
             JmpR | JmpM | CallR | CallM => {
-                let to = if matches!(d.kind, JmpR | CallR) {
+                let mut to = if matches!(d.kind, JmpR | CallR) {
                     self.both(rm)
                 } else {
-                    let p = self.find(d, false, 3);
-                    self.load(p, 3)
+                    self.load(d, 3, false)
                 };
-                let to = if matches!(d.kind, CallR | CallM) {
-                    // CALL RSP goes where it pointed before.
-                    let to = if rm == RSP && d.kind == CallR {
-                        let t = [self.alloc(), self.alloc()];
-                        self.a.mov(t[0], to[0]);
-                        self.a.mov(t[1], to[1]);
-                        t
-                    } else {
-                        to
-                    };
-                    self.push([Val::I(next), Val::I((self.rip >> 32) as u32)]);
-                    to
-                } else {
-                    to
-                };
+                if matches!(d.kind, CallR | CallM) {
+                    // Where the thunk leaves it alone (and CALL RSP goes
+                    // where it pointed before).
+                    if to.iter().any(|r| LOST >> r & 1 != 0) || rm == RSP {
+                        let keep = self.lock;
+                        self.lock |= LOST;
+                        let kept = [self.alloc(), self.alloc()];
+                        self.lock = keep | 1 << kept[0] | 1 << kept[1];
+                        self.moves2(kept, to);
+                        to = kept;
+                    }
+                    self.push_next(next);
+                }
                 self.jump(to);
                 return false;
             }
             Ret => {
-                let to = self.pop();
-                self.jump(to);
+                self.write_flags();
+                self.call(RET, &[self.done + 1]);
                 return false;
             }
             UnaryR4 | UnaryR8 => {
@@ -1660,11 +1646,9 @@ impl<'a> T<'a> {
             }
             UnaryM4 | UnaryM8 => {
                 let size = if d.kind == UnaryM4 { 2 } else { 3 };
-                let p = self.find(d, true, size);
-                let p = self.flat(p);
-                let a = self.peek(p, size);
+                let a = self.load(d, size, true);
                 let r = self.unary(op, size, a, need, None);
-                self.store(p, size, r.map(|r| r.map_or(Val::I(0), Val::R)));
+                self.store(size, r.map(|r| r.map_or(Val::I(0), Val::R)));
             }
             TestRR4 | TestRI4 => {
                 let a = [self.half(half(rm, 0)), NONE];
@@ -1681,14 +1665,12 @@ impl<'a> T<'a> {
             }
             TestMI4 => {
                 let Some(i) = Self::beside(d) else { return self.odd(d) };
-                let p = self.find(d, false, 2);
-                let a = self.load(p, 2);
+                let a = self.load(d, 2, false);
                 self.test(2, a, [Val::I(i as u32), Val::I(0)], false, need);
             }
             TestRRN | TestRIN | TestMIN => {
                 let a = if d.kind == TestMIN {
-                    let p = self.find(d, false, n);
-                    self.load(p, n)[0]
+                    self.load(d, n, false)[0]
                 } else {
                     self.get_n(rm, d.wide())
                 };
@@ -1706,10 +1688,7 @@ impl<'a> T<'a> {
             ImulRR4 | ImulRM4 | ImulRI4 | ImulRR8 | ImulRM8 | ImulRI8 => {
                 let size = if matches!(d.kind, ImulRR4 | ImulRM4 | ImulRI4) { 2 } else { 3 };
                 let b = match d.kind {
-                    ImulRM4 | ImulRM8 => {
-                        let p = self.find(d, false, size);
-                        self.load(p, size)
-                    }
+                    ImulRM4 | ImulRM8 => self.load(d, size, false),
                     ImulRI4 | ImulRI8 => {
                         let r = [self.alloc(), if size == 3 { self.alloc() } else { NONE }];
                         self.a.imm(r[0], d.value as u32);
@@ -1748,9 +1727,8 @@ impl<'a> T<'a> {
                 let by = self.half(half(rm, 0));
                 let a = self.half(half(RAX, 0));
                 let (q, r) = (self.alloc(), self.alloc());
-                let back = self.a.at;
                 self.a.cmp(by, Op2::I(0));
-                self.miss(Cond::Eq, back, MISS_ODD, 0);
+                self.odd_if(Cond::Eq);
                 self.a.udiv(q, a, by);
                 self.a.mls(r, q, by, a);
                 self.set(RAX, [Some(q), None]);
@@ -1823,8 +1801,9 @@ impl<'a> T<'a> {
                 if d.kind == SetR {
                     self.set_n(rm, r, false);
                 } else {
-                    let p = self.find(d, true, 0);
-                    self.store(p, 0, [Val::R(r), Val::I(0)]);
+                    let to = self.fix(2);
+                    self.a.mov(to, r);
+                    self.put(d, 0);
                 }
             }
             CmovR4 | CmovR8 | CmovM4 | CmovM8 => return self.cmov(d),
@@ -1862,26 +1841,10 @@ impl<'a> T<'a> {
                     self.a.pair(false, l, h, CPU, xmm(reg) + at);
                 }
             }
-            MovXM | MovXMA | MovMX | MovMXA => {
-                let write = matches!(d.kind, MovMX | MovMXA);
-                let p = self.find(d, write, 4);
-                if matches!(d.kind, MovXMA | MovMXA) {
-                    self.aligned(p);
-                }
-                let p = self.flat(p);
-                let (l, h) = (self.alloc(), self.alloc());
-                for at in [0, 8] {
-                    if write {
-                        self.a.pair(true, l, h, CPU, xmm(reg) + at);
-                        self.move_one(Mem::Str, l, p, at);
-                        self.move_one(Mem::Str, h, p, at + 4);
-                    } else {
-                        self.move_one(Mem::Ldr, l, p, at);
-                        self.move_one(Mem::Ldr, h, p, at + 4);
-                        self.a.pair(false, l, h, CPU, xmm(reg) + at);
-                    }
-                }
-            }
+            MovXM => self.access(d, Access::LoadX, reg),
+            MovXMA => self.access(d, Access::LoadXA, reg),
+            MovMX => self.access(d, Access::StoreX, reg),
+            MovMXA => self.access(d, Access::StoreXA, reg),
             LogicXX => {
                 if op == 3 && reg == rm {
                     let z = self.zero();
@@ -1911,10 +1874,7 @@ impl<'a> T<'a> {
                 let long = matches!(d.kind, MovXM8 | MovXR8);
                 let size = if long { 3 } else { 2 };
                 let v = match d.kind {
-                    MovXM4 | MovXM8 => {
-                        let p = self.find(d, false, size);
-                        self.load(p, size)
-                    }
+                    MovXM4 | MovXM8 => self.load(d, size, false),
                     MovXR8 => self.both(rm),
                     _ => [self.half(half(rm, 0)), NONE],
                 };
@@ -1924,8 +1884,8 @@ impl<'a> T<'a> {
             }
             MovMX4 | MovMX8 | MovRX4 | MovRX8 => {
                 let long = matches!(d.kind, MovMX8 | MovRX8);
-                let l = self.alloc();
-                let h = if long { self.alloc() } else { NONE };
+                let l = self.fix(2);
+                let h = if long { self.fix(3) } else { NONE };
                 if long {
                     self.a.pair(true, l, h, CPU, xmm(reg));
                 } else {
@@ -1934,9 +1894,7 @@ impl<'a> T<'a> {
                 if matches!(d.kind, MovRX4 | MovRX8) {
                     self.set(rm, [Some(l), long.then_some(h)]);
                 } else {
-                    let size = if long { 3 } else { 2 };
-                    let p = self.find(d, true, size);
-                    self.store(p, size, [Val::R(l), if long { Val::R(h) } else { Val::I(0) }]);
+                    self.put(d, if long { 3 } else { 2 });
                 }
             }
             // `native` says no.
@@ -1951,32 +1909,6 @@ impl<'a> T<'a> {
     fn odd(&mut self, d: &Fields) -> bool {
         self.step(d);
         true
-    }
-
-    /// The operand's place, found; the address' own registers are done
-    /// with.
-    fn find(&mut self, d: &Fields, write: bool, size: u8) -> Place {
-        let before = self.lock;
-        let ea = self.ea(d);
-        let p = self.check(ea, write, 1 << size);
-        self.lock = before | 1 << p.base;
-        if p.index != NONE {
-            self.lock |= 1 << p.index;
-        }
-        p
-    }
-
-    /// 16 bytes in a row that must be aligned: a fault is the
-    /// interpreter's to tell.
-    fn aligned(&mut self, p: Place) {
-        let back = self.a.at;
-        if p.index != NONE {
-            self.a.tst(p.index, Op2::I(15));
-            self.miss(Cond::Ne, back, MISS_ODD, 0);
-        } else if p.offset & 15 != 0 {
-            self.a.cmp(0, Op2::R(0));
-            self.miss(Cond::Eq, back, MISS_ODD, 0);
-        }
     }
 
     fn set_const(&mut self, g: usize, v: [u32; 2]) {
@@ -2023,19 +1955,13 @@ impl<'a> T<'a> {
             }
             return self.set(to, [Some(v), None]);
         }
-        let mut v = match self.ea(d) {
-            Ea::Const(low) => {
-                let high = if d.kind == Kind::Lea4 { 0 } else { (self.rip >> 32) as u32 };
-                return self.set_const(to, [low, high]);
-            }
-            Ea::Dyn { lo, hi, disp: 0, .. } => [Some(lo), hi],
-            Ea::Dyn { lo, hi, disp, .. } => {
-                let a = [lo, hi.unwrap_or_else(|| self.zero())];
-                let r = [self.dest(half(to, 0)), self.dest(half(to, 1))];
-                self.add_const(r, a, disp);
-                r.map(Some)
-            }
-        };
+        if d.parts >> 4 & 31 == BASE_RIP {
+            let high = if d.kind == Kind::Lea4 { 0 } else { (self.rip >> 32) as u32 };
+            return self.set_const(to, [d.value as u32, high]);
+        }
+        let r = [self.dest(half(to, 0)), self.dest(half(to, 1))];
+        let (l, h) = self.ea(d, r);
+        let mut v = [Some(l), h];
         if d.kind == Kind::Lea4 {
             v[1] = None;
         }
@@ -2358,8 +2284,7 @@ impl<'a> T<'a> {
             if self.far(cc) {
                 return self.odd(d);
             }
-            let p = self.find(d, false, size);
-            v = self.load(p, size);
+            v = self.load(d, size, false);
         }
         let c = self.cond(cc);
         self.a.keep = true;
@@ -2395,21 +2320,19 @@ impl<'a> T<'a> {
         use Kind::*;
         let size = if matches!(d.kind, XchgMR4 | XaddMR4 | CmpxchgMR4) { 2 } else { 3 };
         let reg = d.reg();
+        let a = self.load(d, size, true);
         let v = if size == 3 { self.both(reg) } else { [self.half(half(reg, 0)), NONE] };
-        let p = self.find(d, true, size);
-        let p = self.flat(p);
-        let a = self.peek(p, size);
         let long = size == 3;
         let vals = |r: [Reg; 2]| [Val::R(r[0]), if long { Val::R(r[1]) } else { Val::I(0) }];
         let opt = |r: [Reg; 2]| [Some(r[0]), long.then_some(r[1])];
         match d.kind {
             XchgMR4 | XchgMR8 => {
-                self.store(p, size, vals(v));
+                self.store(size, vals(v));
                 self.set(reg, opt(a));
             }
             XaddMR4 | XaddMR8 => {
                 if let Some(r) = self.arith(0, size, a, vals(v), need, None) {
-                    self.store(p, size, r.map(|r| r.map_or(Val::I(0), Val::R)));
+                    self.store(size, r.map(|r| r.map_or(Val::I(0), Val::R)));
                 }
                 self.set(reg, opt(a));
             }
@@ -2426,7 +2349,7 @@ impl<'a> T<'a> {
                     self.a.cmp(old[1], Op2::R(a[1]));
                 }
                 let other = self.a.b_if_short(Cond::Ne);
-                self.store(p, size, vals(v));
+                self.store(size, vals(v));
                 let end = self.a.at;
                 self.a.half(0);
                 self.a.land_short(other);
@@ -2440,10 +2363,7 @@ impl<'a> T<'a> {
                 self.a.at = end;
                 self.a.b(here as i32);
                 self.a.at = here;
-                for h in 0..2 {
-                    self.moved(half(RAX, h), None);
-                    self.zeros &= !(1 << half(RAX, h));
-                }
+                self.elsewhere(RAX);
             }
         }
     }

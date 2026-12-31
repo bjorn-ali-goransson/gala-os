@@ -8,8 +8,9 @@
 //! copy.
 
 use crate::t32::{Alu, Asm, Cond, LR, Mem, Op2, PC, Reg, Shift};
-use core::mem::offset_of;
+use core::mem::{offset_of, size_of};
 use x64emu::Cpu;
+use x64emu::cpu::RSP;
 use x64emu::flags::{CF, OF, Op, SF, STATUS, ZF, mask, parity};
 
 pub const CPU: Reg = 7;
@@ -32,15 +33,10 @@ impl Near {
     }
 }
 
-/// Slots for reads, and for writes.
-pub const SLOTS: usize = 8;
-/// The greatest displacement generated code adds to an offset in a page
-/// (two ADDW): an empty slot's page (`Context::forget`) is out of reach.
-pub const REACH: i32 = 2 * 4095;
-/// The last offset in a page generated code uses: from there on 16 bytes
-/// fit. (0xff8 is no immediate.)
-pub const LIMIT: u32 = 0xff0;
-pub const JUMPS: usize = 32;
+/// Slots for reads, and for writes, by the low bits of the page's number.
+pub const SLOTS: usize = 32;
+/// Entries for indirect jumps.
+pub const JUMPS: usize = 64;
 
 #[derive(Clone)]
 #[repr(C, align(16))]
@@ -57,13 +53,12 @@ pub struct Context {
     pub b: [u32; 2],
     pub m: [u32; 2],
     pub(crate) scratch: [u32; 2],
-    /// By the low bits of the page number of the address' register.
+    /// Bits 32-63 of the running block's address.
+    pub high: u32,
+    pub(crate) spare: u32,
     pub reads: [Near; SLOTS],
     /// Pages of the program's own that hold no code.
     pub writes: [Near; SLOTS],
-    /// The page RSP points to, to read and write. Never empty when
-    /// generated code runs: unlike the others' its address is any.
-    pub stack: Near,
     /// Where indirect jumps went: an address, and its code.
     pub jumps: [Near; JUMPS],
 }
@@ -76,6 +71,10 @@ pub fn saved(r: Reg) -> usize {
         _ => usize::from(r) - 1,
     }
 }
+
+/// What a thunk that comes back changes: r0 to r3, r12 and LR (and the
+/// flags).
+pub const LOST: u16 = 0x100f;
 
 /// The registers of `Context::regs`.
 const SAVED: u16 = 0x5eff;
@@ -100,6 +99,8 @@ pub mod lazy {
     pub const IMUL: u8 = 8;
     /// `a` the result; the next word (`b[0]`, or `a[1]`): CF and OF.
     pub const OVER: u8 = 9;
+    /// With SUB or ADD: `b` is bits 8-15, signed.
+    pub const SMALL: u8 = 0x80;
     pub const INC: u8 = 1;
     pub const DEC: u8 = 2;
 }
@@ -114,50 +115,163 @@ pub const AT_OP: u32 = at!(op);
 pub const AT_A: u32 = at!(a);
 pub const AT_B: u32 = at!(b);
 pub const AT_M: u32 = at!(m);
-pub const AT_READS: u32 = at!(reads);
-pub const AT_WRITES: u32 = at!(writes);
-pub const AT_STACK: u32 = at!(stack);
+const AT_READS: u32 = at!(reads);
+const AT_WRITES: u32 = at!(writes);
 const AT_JUMPS: u32 = at!(jumps);
+const AT_SCRATCH: u32 = at!(scratch);
+const AT_RSP: u32 = RSP as u32 * 8;
 
-/// Code every block uses.
+/// Code every block uses, by its place in `Context`'s table.
+pub type Thunk = u8;
+
+/// Called with the context: loads the registers and goes to `pc`.
+pub const ENTER: Thunk = 0;
+// These leave generated code, for good or for a while; behind the BL that
+// led there is what `translate` says.
+/// A way out whose target's code is not known, or the instructions are
+/// spent. The target: 16 bits, from the block's first instruction on.
+pub const LINK: Thunk = 1;
+/// The same, all of bits 0-31.
+pub const FAR: Thunk = 2;
+/// An instruction for the interpreter.
+pub const STEP: Thunk = 3;
+/// To the address in r0 and r1, after as many instructions as the
+/// halfword says.
+pub const JUMP: Thunk = 4;
+/// The same after a RET's POP.
+pub const RET: Thunk = 5;
+/// The status flags as if the processor had compared: x86's conditions are
+/// then `translate::borrow`'s. (It leaves for flags it does not know, and
+/// is tried again.)
+pub const FLAGS: Thunk = 6;
+/// `Context::why` alone: a memory access the pages at hand do not allow. Its
+/// address is in r0 and r1; what the BL does not say it changes is as
+/// before.
+pub const MISS: Thunk = 7;
+/// The same, to a page that must be there to write.
+pub const MISS_WRITE: Thunk = 8;
+/// CALL's PUSH: the word is bits 0-31, the block's upper half the rest.
+pub const PUSH_NEXT: Thunk = 9;
+/// PUSH of r2 and r3.
+pub const PUSH_PAIR: Thunk = 10;
+/// PUSH and POP of each register; POP leaves the value in r0 and r1.
+pub const PUSH: Thunk = 11;
+pub const POP: Thunk = 27;
+/// Memory accesses: `access`.
+pub const ACCESS: Thunk = 43;
+pub const COUNT: usize = ACCESS as usize + FORMS * OPS;
+/// Room for the thunks, in bytes.
+pub const ROOM: usize = 4096;
+
+/// How a memory access tells its address: a halfword behind the BL, with
+/// the register of the value in bits 0-3, and maybe more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Thunk {
-    /// Called with the context: loads the registers and goes to `pc`.
-    Enter,
-    // The next four leave generated code. Behind the BL that led there is
-    // what `translate` says.
-    /// A branch whose target's code is not known.
-    Link,
-    /// A page not at hand.
-    Miss,
-    /// An instruction for the interpreter.
-    Step,
-    /// The instructions are spent.
-    Stop,
-    /// To the address in r0 and r1.
-    Jump,
-    /// The status flags as if the processor had compared: x86's conditions
-    /// are then `translate::borrow`'s. r0 to r3 and r12 are lost. (It
-    /// leaves for flags it does not know, and is tried again.)
-    Flags,
+pub enum Form {
+    /// RSP and bits 4-15.
+    Stack,
+    /// The register in bits 4-7, and bits 8-15 (signed) times the
+    /// operand's size, 8 at most.
+    Short,
+    /// The register in bits 4-7; that in 8-11 shifted by bits 12-13, unless
+    /// bit 14 is set; and the next halfword (signed).
+    Long,
+    /// r0 and r1.
+    Pair,
+    /// The next word, with the block's upper half.
+    Const,
 }
 
-impl Thunk {
-    pub const ALL: [Thunk; 7] = [
-        Thunk::Enter,
-        Thunk::Link,
-        Thunk::Miss,
-        Thunk::Step,
-        Thunk::Stop,
-        Thunk::Jump,
-        Thunk::Flags,
-    ];
+pub const FORMS: usize = 5;
+
+impl Form {
+    pub const ALL: [Form; FORMS] = [Form::Stack, Form::Short, Form::Long, Form::Pair, Form::Const];
+    /// Bytes behind the BL.
+    pub fn len(self) -> u32 {
+        [2, 2, 4, 2, 6][self as usize]
+    }
 }
 
-pub const COUNT: usize = Thunk::ALL.len();
-/// Room for the thunks, in bytes.
-pub const ROOM: usize = 384;
+/// What a memory access does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Access {
+    /// Loads to r0 (and r1), zeros or signs above.
+    Get1,
+    Get1S,
+    Get2,
+    Get2S,
+    Get4,
+    Get8,
+    /// To a guest register (zeros above), and to r0 (and r1).
+    Load1,
+    Load2,
+    Load4,
+    Load8,
+    /// To r0 (and r1) from a page that can be written; r2 is where the
+    /// processor finds it.
+    Open1,
+    Open2,
+    Open4,
+    Open8,
+    /// Stores of a guest register.
+    Store1,
+    Store2,
+    Store4,
+    Store8,
+    /// Stores of r2 (and r3).
+    Put1,
+    Put2,
+    Put4,
+    Put8,
+    /// An XMM register's 16 bytes; A: they must be aligned.
+    LoadX,
+    LoadXA,
+    StoreX,
+    StoreXA,
+}
+
+pub const OPS: usize = 26;
+
+impl Access {
+    pub const ALL: [Access; OPS] = {
+        use Access::*;
+        [
+            Get1, Get1S, Get2, Get2S, Get4, Get8, Load1, Load2, Load4, Load8, Open1, Open2, Open4,
+            Open8, Store1, Store2, Store4, Store8, Put1, Put2, Put4, Put8, LoadX, LoadXA, StoreX,
+            StoreXA,
+        ]
+    };
+
+    /// log2 of the bytes.
+    pub fn size(self) -> u8 {
+        use Access::*;
+        match self {
+            Get1 | Get1S | Load1 | Open1 | Store1 | Put1 => 0,
+            Get2 | Get2S | Load2 | Open2 | Store2 | Put2 => 1,
+            Get4 | Load4 | Open4 | Store4 | Put4 => 2,
+            Get8 | Load8 | Open8 | Store8 | Put8 => 3,
+            LoadX | LoadXA | StoreX | StoreXA => 4,
+        }
+    }
+
+    pub fn writes(self) -> bool {
+        self as u8 >= Access::Open1 as u8 && !matches!(self, Access::LoadX | Access::LoadXA)
+    }
+
+    pub fn puts(self) -> bool {
+        use Access::*;
+        matches!(self, Put1 | Put2 | Put4 | Put8)
+    }
+
+    pub fn aligned(self) -> bool {
+        matches!(self, Access::LoadXA | Access::StoreXA)
+    }
+}
+
+pub fn access(form: Form, op: Access) -> Thunk {
+    ACCESS + form as u8 * OPS as u8 + op as u8
+}
 
 /// Writes the thunks: where each is.
 pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
@@ -165,7 +279,7 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
     use Op2::*;
     let mut at = [0; COUNT];
 
-    at[Thunk::Enter as usize] = a.at as u16;
+    at[ENTER as usize] = a.at as u16;
     a.push(0x4ff0);
     a.mov(CTX, 0);
     a.many(true, CTX, SAVED);
@@ -176,37 +290,333 @@ pub fn thunks(a: &mut Asm<'_>) -> [u16; COUNT] {
     a.pop(0x8ff0);
     let leave = |a: &mut Asm<'_>, why: Thunk| {
         a.many(false, CTX, SAVED);
-        a.imm(0, why as u32);
+        a.imm(0, why.into());
         a.b(back as i32);
     };
-    for why in [Thunk::Link, Thunk::Miss, Thunk::Step, Thunk::Stop] {
+    for why in [LINK, FAR, STEP] {
         at[why as usize] = a.at as u16;
         leave(a, why);
     }
+    // A miss of what stores r2 and r3, which are in `scratch`.
+    let miss_pair = a.at;
+    a.pair(true, 2, 3, CTX, AT_SCRATCH);
+    let miss_write = a.at;
+    leave(a, MISS_WRITE);
+    let miss_read = a.at;
+    leave(a, MISS);
+    let miss = [miss_read, miss_write, miss_pair];
 
-    at[Thunk::Jump as usize] = a.at as u16;
-    a.cmp(LEFT, I(0));
+    at[RET as usize] = a.at as u16;
+    a.pair(true, 0, 1, CPU, AT_RSP);
+    find(a, AT_READS, 3, false, miss_read);
+    a.pair(true, 0, 3, CPU, AT_RSP);
+    a.alu(Add, true, 0, 0, I(8));
+    a.alu(Adc, false, 3, 3, I(0));
+    a.pair(false, 0, 3, CPU, AT_RSP);
+    a.mem(Mem::Ldr, 0, 2, 0);
+    a.mem(Mem::Ldr, 1, 2, 4);
+    at[JUMP as usize] = a.at as u16;
+    a.mem_at_lr(Mem::Ldrh, 3, 0);
+    a.alu(Sub, true, LEFT, LEFT, R(3));
     let spent = a.b_if_short(Cond::Le);
-    a.alu(Eor, false, 2, 0, S(0, Shift::Lsr, 5));
+    a.alu(Eor, false, 2, 0, S(0, Shift::Lsr, 6));
     a.alu(And, false, 2, 2, I(JUMPS as u32 - 1));
     a.alu(Add, false, 2, CTX, S(2, Shift::Lsl, 4));
-    a.pair(true, 3, 12, 2, AT_JUMPS);
+    a.addw(2, 2, AT_JUMPS as i32);
+    a.pair(true, 3, 12, 2, 0);
     a.cmp(3, R(0));
     a.it(Cond::Eq, &[]);
     a.cmp(12, R(1));
     let other = a.b_if_short(Cond::Ne);
-    a.mem(Mem::Ldr, PC, 2, AT_JUMPS + 8);
+    // (An address in the other 4 GiB than the last block's.)
+    a.mem(Mem::Str, 1, CTX, at!(high));
+    a.mem(Mem::Ldr, PC, 2, 8);
     a.land_short(spent);
     a.land_short(other);
-    leave(a, Thunk::Jump);
+    leave(a, JUMP);
 
-    at[Thunk::Flags as usize] = a.at as u16;
+    at[FLAGS as usize] = a.at as u16;
     flags(a);
-    leave(a, Thunk::Flags);
+    leave(a, FLAGS);
+
+    // PUSH: the new RSP is in r0 and r1 when its page is found.
+    let below = |a: &mut Asm<'_>| {
+        a.pair(true, 0, 1, CPU, AT_RSP);
+        a.alu(Sub, true, 0, 0, I(8));
+        a.alu(Sbc, false, 1, 1, I(0));
+    };
+    at[PUSH_NEXT as usize] = a.at as u16;
+    below(a);
+    find(a, AT_WRITES, 3, false, miss_write);
+    a.pair(false, 0, 1, CPU, AT_RSP);
+    a.mem_at_lr(Mem::Ldr, 0, 0);
+    a.mem(Mem::Str, 0, 2, 0);
+    a.mem(Mem::Ldr, 0, CTX, at!(high));
+    a.mem(Mem::Str, 0, 2, 4);
+    a.addw(LR, LR, 4);
+    a.bx(LR);
+    at[PUSH_PAIR as usize] = a.at as u16;
+    a.pair(false, 2, 3, CTX, AT_SCRATCH);
+    below(a);
+    find(a, AT_WRITES, 3, false, miss_pair);
+    let store = a.at;
+    a.pair(false, 0, 1, CPU, AT_RSP);
+    a.pair(true, 0, 1, CTX, AT_SCRATCH);
+    a.mem(Mem::Str, 0, 2, 0);
+    a.mem(Mem::Str, 1, 2, 4);
+    a.bx(LR);
+    let push = a.at;
+    a.pair(true, 0, 1, 2, 0);
+    a.pair(false, 0, 1, CTX, AT_SCRATCH);
+    below(a);
+    find(a, AT_WRITES, 3, false, miss_write);
+    a.b(store as i32);
+    let pop = a.at;
+    a.mem(Mem::Str, 2, CTX, AT_SCRATCH);
+    a.pair(true, 0, 1, CPU, AT_RSP);
+    find(a, AT_READS, 3, false, miss_read);
+    a.alu(Add, true, 0, 0, I(8));
+    a.alu(Adc, false, 1, 1, I(0));
+    a.pair(false, 0, 1, CPU, AT_RSP);
+    a.mem(Mem::Ldr, 0, 2, 0);
+    a.mem(Mem::Ldr, 1, 2, 4);
+    a.mem(Mem::Ldr, 2, CTX, AT_SCRATCH);
+    a.pair(false, 0, 1, 2, 0);
+    a.bx(LR);
+    for (first, to) in [(PUSH, push), (POP, pop)] {
+        for g in 0..16 {
+            at[(first + g) as usize] = a.at as u16;
+            a.addw(2, CPU, i32::from(g) * 8);
+            a.b(to as i32);
+        }
+    }
+
+    // Memory accesses: the common ones in one piece.
+    for (form, ops) in HOT {
+        for &op in ops {
+            at[access(form, op) as usize] = a.at as u16;
+            address(a, form, op.size().min(3));
+            act(a, op, miss[usize::from(op.writes()) + usize::from(op.puts())]);
+            a.addw(LR, LR, form.len() as i32);
+            a.bx(LR);
+        }
+    }
+    // The others in two: the way to the address goes on to the address in
+    // r12, and that returns to the one on the stack.
+    let miss = miss.map(|to| {
+        let at = a.at;
+        a.add_sp(4);
+        a.b(to as i32);
+        at
+    });
+    let mut actions = [0; OPS];
+    for op in Access::ALL {
+        let last = |a: &mut Asm<'_>| {
+            a.addw(3, LR, Form::Pair.len() as i32);
+            a.push(1 << 3);
+        };
+        at[access(Form::Pair, op) as usize] = a.at as u16;
+        if op.puts() {
+            a.pair(false, 2, 3, CTX, AT_SCRATCH);
+        }
+        last(a);
+        actions[op as usize] = a.at;
+        act(a, op, miss[usize::from(op.writes()) + usize::from(op.puts())]);
+        a.pop(1 << PC);
+    }
+    for form in [Form::Stack, Form::Short, Form::Long, Form::Const] {
+        let mut ways = [0; 4];
+        for size in 0..4 {
+            if size > 0 && form != Form::Short {
+                ways[usize::from(size)] = ways[0];
+                continue;
+            }
+            ways[usize::from(size)] = a.at;
+            address(a, form, size);
+            a.addw(3, LR, form.len() as i32);
+            a.push(1 << 3);
+            // The code follows the context.
+            a.alu(Add, false, 12, 12, R(CTX));
+            a.bx(12);
+        }
+        for op in Access::ALL {
+            let entry = &mut at[access(form, op) as usize];
+            if *entry != 0 {
+                continue;
+            }
+            *entry = a.at as u16;
+            if op.puts() {
+                a.pair(false, 2, 3, CTX, AT_SCRATCH);
+            }
+            a.movw(12, (size_of::<Context>() + actions[op as usize]) as u16 | 1);
+            a.b(ways[usize::from(op.size().min(3))] as i32);
+        }
+    }
     at
 }
 
-/// `Thunk::Flags` but for its way out, which follows.
+/// The accesses in one piece: most of what programs do.
+const HOT: [(Form, &[Access]); 2] = {
+    use Access::*;
+    [(Form::Stack, &[Load8, Store8, Get8]), (Form::Short, &[Load8, Store8, Load4, Store4, Load1])]
+};
+
+/// Finds the page of the address in r0 and r1 for 1 << `size` bytes: r2 is
+/// where the processor has them. r3 and r12 are changed; r0 and r1 stay.
+fn find(a: &mut Asm<'_>, table: u32, size: u8, aligned: bool, miss: usize) {
+    use Alu::*;
+    use Op2::*;
+    if aligned {
+        a.tst(0, I(15));
+        a.b_if_back(Cond::Ne, miss);
+    }
+    a.field(false, 2, 0, 12, SLOTS.ilog2() as u8);
+    a.alu(Add, false, 2, CTX, S(2, Shift::Lsl, 4));
+    a.pair(true, 3, 12, 2, table);
+    a.alu(Eor, false, 12, 12, R(1));
+    a.alu(Sub, true, 3, 0, R(3));
+    let last = (1u32 << size) - 1;
+    if last != 0 {
+        a.alu(Add, true, 3, 3, I(last));
+    }
+    a.alu(Orr, true, 12, 12, S(3, Shift::Lsr, 12));
+    a.b_if_back(Cond::Ne, miss);
+    a.mem(Mem::Ldr, 2, 2, table + 8);
+    a.alu(Add, true, 2, 2, R(3));
+    if last != 0 {
+        a.alu(Sub, true, 2, 2, I(last));
+    }
+}
+
+/// The address of a form to r0 and r1; r12 stays. `by`: log2 of what
+/// `Short` counts in.
+fn address(a: &mut Asm<'_>, form: Form, by: u8) {
+    use Alu::*;
+    use Op2::*;
+    match form {
+        Form::Stack => {
+            a.mem_at_lr(Mem::Ldrh, 2, 0);
+            a.pair(true, 0, 1, CPU, AT_RSP);
+            a.alu(Add, true, 0, 0, S(2, Shift::Lsr, 4));
+            a.alu(Adc, false, 1, 1, I(0));
+        }
+        Form::Short => {
+            a.mem_at_lr(Mem::Ldrh, 2, 0);
+            a.field(false, 3, 2, 4, 4);
+            a.alu(Add, false, 3, CPU, S(3, Shift::Lsl, 3));
+            a.pair(true, 0, 1, 3, 0);
+            a.field(true, 2, 2, 8, 8);
+            a.alu(Add, true, 0, 0, if by == 0 { R(2) } else { S(2, Shift::Lsl, by) });
+            a.alu(Adc, false, 1, 1, S(2, Shift::Asr, 31));
+        }
+        Form::Long => {
+            a.mem_at_lr(Mem::Ldrsh, 2, 2);
+            a.mem_at_lr(Mem::Ldrh, 3, 0);
+            a.field(false, 3, 3, 4, 4);
+            a.alu(Add, false, 3, CPU, S(3, Shift::Lsl, 3));
+            a.pair(true, 0, 1, 3, 0);
+            a.alu(Add, true, 0, 0, R(2));
+            a.alu(Adc, false, 1, 1, S(2, Shift::Asr, 31));
+            a.mem_at_lr(Mem::Ldrh, 2, 0);
+            a.tst(2, I(1 << 14));
+            let none = a.b_if_short(Cond::Ne);
+            a.field(false, 3, 2, 8, 4);
+            a.alu(Add, false, 3, CPU, S(3, Shift::Lsl, 3));
+            a.field(false, 2, 2, 12, 2);
+            a.push(1 << 4);
+            a.mov(4, 2);
+            a.pair(true, 2, 3, 3, 0);
+            a.shift_by(Shift::Lsl, 3, 3, 4);
+            a.push(1 << 2);
+            a.alu(Rsb, false, 4, 4, I(32));
+            a.shift_by(Shift::Lsr, 2, 2, 4);
+            a.alu(Orr, false, 3, 3, R(2));
+            a.alu(Rsb, false, 4, 4, I(32));
+            a.pop(1 << 2);
+            a.shift_by(Shift::Lsl, 2, 2, 4);
+            a.pop(1 << 4);
+            a.alu(Add, true, 0, 0, R(2));
+            a.alu(Adc, true, 1, 1, R(3));
+            a.land_short(none);
+        }
+        Form::Pair => {}
+        Form::Const => {
+            a.mem_at_lr(Mem::Ldr, 0, 2);
+            a.mem(Mem::Ldr, 1, CTX, at!(high));
+        }
+    }
+}
+
+/// `op` at the address in r0 and r1.
+fn act(a: &mut Asm<'_>, op: Access, miss: usize) {
+    use Access::*;
+    use Alu::*;
+    use Op2::*;
+    let size = op.size();
+    let table = if op.writes() { AT_WRITES } else { AT_READS };
+    find(a, table, size, op.aligned(), miss);
+    // The guest register's place, but for the XMM registers'.
+    let value = |a: &mut Asm<'_>, to| {
+        a.mem_at_lr(Mem::Ldrh, 12, 0);
+        a.alu(And, false, 12, 12, I(15));
+        a.alu(Add, false, to, CPU, S(12, Shift::Lsl, 3));
+    };
+    match op {
+        Get1 | Load1 | Open1 => a.mem(Mem::Ldrb, 0, 2, 0),
+        Get1S => a.mem(Mem::Ldrsb, 0, 2, 0),
+        Get2 | Load2 | Open2 => a.mem(Mem::Ldrh, 0, 2, 0),
+        Get2S => a.mem(Mem::Ldrsh, 0, 2, 0),
+        Get4 | Load4 | Open4 | Get8 | Load8 | Open8 => {
+            a.mem(Mem::Ldr, 0, 2, 0);
+            if size == 3 {
+                a.mem(Mem::Ldr, 1, 2, 4);
+            }
+        }
+        Store1 | Store2 | Store4 | Store8 => {
+            value(a, 3);
+            a.mem(Mem::Ldr, 0, 3, 0);
+            if size == 3 {
+                a.mem(Mem::Ldr, 1, 3, 4);
+            }
+        }
+        Put1 | Put2 | Put4 | Put8 => a.pair(true, 0, 1, CTX, AT_SCRATCH),
+        LoadX | LoadXA | StoreX | StoreXA => {
+            a.mem_at_lr(Mem::Ldrh, 12, 0);
+            a.alu(And, false, 12, 12, I(15));
+            a.alu(Add, false, 3, CPU, S(12, Shift::Lsl, 4));
+            a.addw(3, 3, offset_of!(Cpu, xmm) as i32);
+            for at in [0, 8] {
+                if op.writes() {
+                    a.pair(true, 0, 1, 3, at);
+                    a.mem(Mem::Str, 0, 2, at);
+                    a.mem(Mem::Str, 1, 2, at + 4);
+                } else {
+                    a.mem(Mem::Ldr, 0, 2, at);
+                    a.mem(Mem::Ldr, 1, 2, at + 4);
+                    a.pair(false, 0, 1, 3, at);
+                }
+            }
+        }
+    }
+    match op {
+        Load1 | Load2 | Load4 | Load8 => {
+            value(a, 3);
+            if size != 3 {
+                a.imm(1, 0);
+            }
+            a.pair(false, 0, 1, 3, 0);
+        }
+        Store1 | Store2 | Store4 | Store8 | Put1 | Put2 | Put4 | Put8 => {
+            a.mem([Mem::Strb, Mem::Strh, Mem::Str, Mem::Str][usize::from(size)], 0, 2, 0);
+            if size == 3 {
+                a.mem(Mem::Str, 1, 2, 4);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `FLAGS` but for its way out, which follows.
 fn flags(a: &mut Asm<'_>) {
     use Alu::*;
     use Op2::*;
@@ -263,14 +673,19 @@ fn flags(a: &mut Asm<'_>) {
     a.at = call;
     a.bl(base as i32);
     a.at = base;
-    a.field(false, 12, 3, 4, 2);
-    a.alu(And, false, 3, 3, I(15));
-    a.cmp(3, I(lazy::BITS.into()));
+    a.alu(And, false, 2, 3, I(15));
+    a.cmp(2, I(lazy::BITS.into()));
     let bits = a.b_if(Cond::Eq);
     a.pair(true, 0, 1, CTX, AT_A);
+    a.field(false, 12, 3, 4, 2);
     a.cmp(12, I(3));
-    let small = a.b_if_short(Cond::Ne);
+    let small = a.b_if(Cond::Ne);
     a.pair(true, 2, 12, CTX, AT_B);
+    a.tst(3, I(lazy::SMALL.into()));
+    a.it(Cond::Ne, &[true]);
+    a.field(true, 2, 3, 8, 8);
+    a.shift(Shift::Asr, false, 12, 2, 31);
+    a.alu(And, false, 3, 3, I(15));
     a.cmp(3, I(lazy::ADD.into()));
     let add = a.b_if_short(Cond::Eq);
     let logic = a.b_if_short(Cond::Hi);
@@ -292,7 +707,11 @@ fn flags(a: &mut Asm<'_>) {
     a.alu(Orr, false, 2, 2, I(C));
     a.b(zero as i32);
 
-    a.land_short(small);
+    a.land(small);
+    a.tst(3, I(lazy::SMALL.into()));
+    a.it(Cond::Ne, &[]);
+    a.field(true, 1, 3, 8, 8);
+    a.alu(And, false, 3, 3, I(15));
     // Both operands to the top.
     a.imm(2, 8);
     a.shift_by(Shift::Lsl, 2, 2, 12);
@@ -340,34 +759,35 @@ impl Context {
             b: [0; 2],
             m: [0; 2],
             scratch: [0; 2],
+            high: 0,
+            spare: 0,
             reads: [NONE; SLOTS],
             writes: [NONE; SLOTS],
-            stack: NONE,
             jumps: [NONE; JUMPS],
         }
     };
 
-    /// Forgets the pages at hand. An empty slot has a page that no access
-    /// through it reaches: its number is off by half the slots, and more
-    /// than `REACH` lies between.
+    /// Forgets the pages at hand: what is in a slot belongs in another, so
+    /// that no address finds it.
     pub fn forget(&mut self) {
         for slots in [&mut self.reads, &mut self.writes] {
-            for (i, n) in slots.iter_mut().enumerate() {
-                *n = Near::new(((i + SLOTS / 2) % SLOTS) as u32 * 4096, 0, 0);
+            for (i, s) in slots.iter_mut().enumerate() {
+                *s = Near::new((i as u32 ^ 1) << 12, 0, 0);
             }
         }
-        self.stack.host = 0;
     }
 
-    /// Forgets the jumps; an empty entry leads to `miss`, whatever jumps.
-    pub fn forget_jumps(&mut self, miss: u32) {
-        self.jumps = [Near::new(0, 0, miss); JUMPS];
+    /// Forgets the jumps, the same way.
+    pub fn forget_jumps(&mut self) {
+        for (i, s) in self.jumps.iter_mut().enumerate() {
+            *s = Near::new(i as u32 ^ 1, 0, 0);
+        }
     }
 
     /// The entry of `jumps` for an address.
     pub fn jump(rip: u64) -> usize {
         let low = rip as u32;
-        (low ^ low >> 5) as usize % JUMPS
+        (low ^ low >> 6) as usize % JUMPS
     }
 
     /// The status flags to where the interpreter has them.
@@ -383,6 +803,8 @@ impl Context {
         };
         let n = op >> 8 & 0xff;
         let code = op as u8 & 15;
+        let b = if op as u8 & lazy::SMALL != 0 { i64::from(n as u8 as i8) as u64 } else { b };
+        let b = b & mask(size);
         match code {
             lazy::NONE => {}
             lazy::SUB => f.set(Op::Sub, size, a, b, a.wrapping_sub(b)),
@@ -434,7 +856,7 @@ impl Context {
         }
     }
 
-    /// The flags in the form `Thunk::Flags` knows.
+    /// The flags in the form `FLAGS` knows.
     pub fn plain(&mut self, cpu: &mut Cpu) {
         self.settle(cpu);
         self.a[0] = cpu.flags.status() as u32;

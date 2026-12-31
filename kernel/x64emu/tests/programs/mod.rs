@@ -379,7 +379,14 @@ pub fn instruction(rng: &mut Rng, out: &mut Vec<u8>) {
         1 => modrm = modrm & 0x3f | 0x40,
         _ => {}
     }
-    if rng.below(2) == 0 {
+    // What a function has on its stack.
+    let local = rng.below(5) == 0;
+    if local {
+        modrm = modrm & 0x38 | rng.pick(&[0x44, 0x84]);
+    }
+    if local {
+        sib = 0x24;
+    } else if rng.below(2) == 0 {
         sib = sib & 7 | 0x20; // no index
     }
     let long = rng.below(4) == 0;
@@ -392,7 +399,10 @@ pub fn instruction(rng: &mut Rng, out: &mut Vec<u8>) {
         if long { rng.next() as i32 } else { v }
     };
     // More bytes than it takes: what is left over are instructions too.
-    let (a, b) = (small(), small());
+    let (mut a, b) = (small(), small());
+    if local {
+        a = rng.below(32) as i32 * rng.pick(&[4, 8, 16]);
+    }
     match modrm >> 6 {
         1 => out.push(a as u8),
         0 | 2 if modrm >> 6 == 2 || modrm & 7 == 5 => out.extend(a.to_le_bytes()),

@@ -139,6 +139,8 @@ pub struct Asm<'a> {
     /// Bytes written.
     pub at: usize,
     pub bad: bool,
+    /// Only count.
+    pub dry: bool,
     /// The flags are wanted: see the module.
     pub keep: bool,
     /// Instructions left in the IT block.
@@ -147,13 +149,13 @@ pub struct Asm<'a> {
 
 impl<'a> Asm<'a> {
     pub fn new(buf: &'a mut [u8]) -> Self {
-        Asm { buf, at: 0, bad: false, keep: false, it: 0 }
+        Asm { buf, at: 0, bad: false, dry: false, keep: false, it: 0 }
     }
 
     pub fn half(&mut self, h: u16) {
         match self.buf.get_mut(self.at..self.at + 2) {
             Some(b) => b.copy_from_slice(&h.to_le_bytes()),
-            None => self.bad = true,
+            None => self.bad |= !self.dry,
         }
         self.at += 2;
     }
@@ -322,6 +324,11 @@ impl<'a> Asm<'a> {
         }
     }
 
+    /// The low half; the upper one becomes 0.
+    pub fn movw(&mut self, rd: Reg, v: u16) {
+        self.imm16(0xf240, rd.into(), v);
+    }
+
     /// MOVW and MOVT.
     fn imm16(&mut self, code: u16, d: u16, v: u16) {
         self.w(code | (v >> 11 & 1) << 10 | v >> 12, (v >> 8 & 7) << 12 | d << 8 | v & 0xff);
@@ -434,6 +441,28 @@ impl<'a> Asm<'a> {
         self.w(0xfb00 | u16::from(rn), low);
     }
 
+    /// `mem` from `off` bytes behind the BL that led here: LR is odd.
+    pub fn mem_at_lr(&mut self, what: Mem, rt: Reg, off: u32) {
+        let (wide, ..) = what.codes();
+        let (rt, lr) = (u16::from(rt) << 12, u16::from(LR));
+        match off.checked_sub(1) {
+            Some(off) => self.w(wide | lr, rt | off as u16),
+            // The form with an offset of -255 to 0.
+            None => self.w(wide & !0x80 | lr, rt | 0xc01),
+        }
+    }
+
+    /// A branch if `c` to code already written.
+    pub fn b_if_back(&mut self, c: Cond, to: usize) {
+        let by = to as i32 - (self.at as i32 + 4);
+        if by >= -256 {
+            self.n(0xd000 | (c as u16) << 8 | (by >> 1) as u16 & 0xff);
+        } else {
+            let at = self.b_if(c);
+            self.lead(at, to);
+        }
+    }
+
     // --- Memory ------------------------------------------------------------
 
     /// At `rn + offset`, 0 to 4095.
@@ -473,11 +502,22 @@ impl<'a> Asm<'a> {
     }
 
     pub fn push(&mut self, list: u16) {
+        if list & !(0xff | 1 << LR) == 0 {
+            return self.n(0xb400 | (list >> LR) << 8 | list & 0xff);
+        }
         self.w(0xe92d, list);
     }
 
     pub fn pop(&mut self, list: u16) {
+        if list & !(0xff | 1 << PC) == 0 {
+            return self.n(0xbc00 | (list >> PC) << 8 | list & 0xff);
+        }
         self.w(0xe8bd, list);
+    }
+
+    /// SP goes up by `bytes`, a multiple of 4.
+    pub fn add_sp(&mut self, bytes: u16) {
+        self.n(0xb000 | bytes / 4);
     }
 
     // --- Flags and branches --------------------------------------------------
@@ -555,7 +595,7 @@ impl<'a> Asm<'a> {
     /// The branch `b_if` wrote at `site` leads to `to`.
     pub fn lead(&mut self, site: usize, to: usize) {
         let by = (to as i32 - (site as i32 + 4)) >> 1;
-        let Some(b) = self.buf.get_mut(site..site + 4) else { return self.bad = true };
+        let Some(b) = self.buf.get_mut(site..site + 4) else { return self.bad |= !self.dry };
         let first = u16::from_le_bytes([b[0], b[1]]) & 0xfbc0;
         let (s, j2, j1) = (by >> 19 & 1, by >> 18 & 1, by >> 17 & 1);
         let first = first | (s << 10) as u16 | (by >> 11 & 0x3f) as u16;
@@ -570,7 +610,7 @@ impl<'a> Asm<'a> {
         self.bad |= !(-128..128).contains(&by);
         match self.buf.get_mut(site) {
             Some(b) => *b = by as u8,
-            None => self.bad = true,
+            None => self.bad |= !self.dry,
         }
     }
 }
@@ -586,4 +626,31 @@ pub fn branch(by: i32, link: bool) -> [u16; 2] {
         0xf000 | (s << 10) as u16 | (v >> 11 & 0x3ff) as u16,
         second | (j1 << 13 | j2 << 11) as u16 | v as u16 & 0x7ff,
     ]
+}
+
+/// `branch`'s distance, read back.
+pub fn by([a, b]: [u16; 2]) -> i32 {
+    let (a, b) = (u32::from(a), u32::from(b));
+    let s = a >> 10 & 1;
+    let (i1, i2) = (!(b >> 13 ^ s) & 1, !(b >> 11 ^ s) & 1);
+    let by = s << 24 | i1 << 23 | i2 << 22 | (a & 0x3ff) << 12 | (b & 0x7ff) << 1;
+    (by << 7) as i32 >> 7
+}
+
+/// B<c>.W (T3) over `by` bytes from its own address + 4.
+pub fn branch_if(c: Cond, by: i32) -> [u16; 2] {
+    let v = by >> 1;
+    let (s, j2, j1) = (v >> 19 & 1, v >> 18 & 1, v >> 17 & 1);
+    [
+        0xf000 | (s << 10) as u16 | (c as u16) << 6 | (v >> 11 & 0x3f) as u16,
+        0x8000 | (j1 << 13 | j2 << 11) as u16 | v as u16 & 0x7ff,
+    ]
+}
+
+/// `branch_if`'s distance, read back.
+pub fn by_if([a, b]: [u16; 2]) -> i32 {
+    let (a, b) = (u32::from(a), u32::from(b));
+    let (s, j1, j2) = (a >> 10 & 1, b >> 13 & 1, b >> 11 & 1);
+    let by = s << 20 | j2 << 19 | j1 << 18 | (a & 0x3f) << 12 | (b & 0x7ff) << 1;
+    (by << 11) as i32 >> 11
 }
