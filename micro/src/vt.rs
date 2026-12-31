@@ -22,6 +22,8 @@ use crate::gfx::TilePage;
 use crate::kernel::Platform;
 use crate::mem::Page;
 use crate::picture::Picture;
+#[cfg(feature = "graphics")]
+use crate::title;
 use crate::{COLUMNS, ROWS};
 #[cfg(feature = "graphics")]
 use core::sync::atomic::Ordering;
@@ -42,6 +44,9 @@ const fn cell(glyph: u8, fg: u16, bg: u16) -> u32 {
 const SPACE: u8 = 1;
 const TEXT: u16 = 0xccc;
 const BLANK: u32 = cell(SPACE, TEXT, 0);
+/// White on the dark blue of Windows' title bars.
+#[cfg(feature = "graphics")]
+const BAR: u32 = cell(SPACE, 0xfff, 0x008);
 
 /// What the monitor shows. The kernel writes it and the monitor's side
 /// reads it at any moment: each cell is whole, and a change shows within a
@@ -55,7 +60,14 @@ pub struct Screen {
     /// Not 0: a program's picture is where the text was (`picture`).
     #[cfg(feature = "graphics")]
     picture: AtomicU32,
+    /// The row above the text (`title`), and that nothing in it is
+    /// underlined.
+    #[cfg(feature = "graphics")]
+    title: ([AtomicU32; COLUMNS], [AtomicU32; UNDER]),
 }
+
+/// The rows the monitor has above the text.
+pub const TITLE: usize = cfg!(feature = "graphics") as usize;
 
 impl Default for Screen {
     fn default() -> Self {
@@ -71,7 +83,52 @@ impl Screen {
             cursor: AtomicU32::new(HIDDEN),
             #[cfg(feature = "graphics")]
             picture: AtomicU32::new(0),
+            #[cfg(feature = "graphics")]
+            title: (
+                [const { AtomicU32::new(BLANK) }; COLUMNS],
+                [const { AtomicU32::new(0) }; UNDER],
+            ),
         }
+    }
+
+    /// The monitor's rows: the title bar's, if it has one, and `row`'s.
+    #[inline(always)]
+    pub fn line(&self, row: usize) -> Option<(&[AtomicU32; COLUMNS], &[AtomicU32; UNDER], usize)> {
+        #[cfg(feature = "graphics")]
+        if row == 0 {
+            return Some((&self.title.0, &self.title.1, usize::MAX));
+        }
+        self.row(row - TITLE)
+    }
+
+    /// The title bar of a program, or an empty row for none.
+    #[cfg(feature = "graphics")]
+    pub fn set_title(&self, title: &str) {
+        let blank = if title.is_empty() { BLANK } else { BAR };
+        self.title.0.iter().for_each(|w| w.store(blank, Relaxed));
+        if !title.is_empty() {
+            title.chars().enumerate().for_each(|(n, c)| self.title_char(n, c.into()));
+            for (to, c) in self.title.0[title::X..].iter().zip([' ', '\u{d7}', ' ']) {
+                to.store(cell(glyph(c.into()), 0, 0xccc), Relaxed);
+            }
+        }
+    }
+
+    #[cfg(feature = "graphics")]
+    fn title_char(&self, n: usize, c: u32) {
+        let place = self.title.0.get(title::TEXT).and_then(|row| row.get(n));
+        if let Some(to) = place {
+            to.store(BAR & !0xff | u32::from(glyph(c)), Relaxed);
+        }
+    }
+
+    /// The title bar's cell as `at` has one.
+    #[cfg(feature = "graphics")]
+    pub fn title_at(&self, column: usize) -> Option<(char, u16, u16)> {
+        let cell = self.title.0.get(column)?.load(Relaxed);
+        let code = (cell as usize & 0xff).checked_sub(1).and_then(|n| CODES.get(n));
+        let c = code.and_then(|&c| char::from_u32(c.into())).unwrap_or('\u{fffd}');
+        Some((c, (cell >> 8 & 0xfff) as u16, (cell >> 20) as u16))
     }
 
     /// Whether it shows a picture; the terminal then writes nothing.
@@ -456,7 +513,14 @@ pub struct Vt<'p, P> {
     answers_len: usize,
     /// They came since the board last slept.
     fresh: bool,
+    /// Of an OSC string: which it is (`NO_TITLE`: none that sets a title),
+    /// and the place of the title's next character, once it has begun.
+    #[cfg(feature = "graphics")]
+    osc: (u16, Option<usize>),
 }
+
+#[cfg(feature = "graphics")]
+const NO_TITLE: u16 = u16::MAX;
 
 impl<'p, P: Platform> Vt<'p, P> {
     pub fn new(board: &'p mut P, screen: &'p Screen) -> Self {
@@ -477,6 +541,8 @@ impl<'p, P: Platform> Vt<'p, P> {
             answers: [0; 32],
             answers_len: 0,
             fresh: false,
+            #[cfg(feature = "graphics")]
+            osc: (NO_TITLE, None),
         };
         vt.reset();
         vt.show_cursor();
@@ -512,6 +578,9 @@ impl<'p, P: Platform> Vt<'p, P> {
             (_, 0x1b) => self.state = State::Escape,
             (_, 0x18 | 0x1a) => self.state = State::Ground,
             (State::Text, 7) => self.state = State::Ground,
+            #[cfg(feature = "graphics")]
+            (State::Text, _) => self.title(b),
+            #[cfg(not(feature = "graphics"))]
             (State::Text, _) => {}
             // Control characters work inside a sequence, too.
             (state, 0..=0x1f) => {
@@ -561,6 +630,45 @@ impl<'p, P: Platform> Vt<'p, P> {
             (State::Csi, 0x20..=0x3f) => self.csi.push(b),
             (State::Csi, _) => {}
         }
+    }
+
+    /// A byte of `ESC ] 0 ; title` (or 2), which goes up to the title bar.
+    #[cfg(feature = "graphics")]
+    fn title(&mut self, b: u8) {
+        let next = match (self.osc, b) {
+            ((NO_TITLE, _), _) => return,
+            ((n, None), b'0'..=b'9') => {
+                self.osc.0 = n.saturating_mul(10).saturating_add(u16::from(b - b'0'));
+                return;
+            }
+            ((0 | 2, None), b';') => {
+                self.screen.set_title(" ");
+                self.osc.1 = Some(0);
+                return;
+            }
+            ((_, None), _) => {
+                self.osc.0 = NO_TITLE;
+                return;
+            }
+            ((_, Some(next)), _) => next,
+        };
+        // UTF-8; a character shows once its last byte has come. What is not
+        // UTF-8 shows as something, or not at all.
+        self.code = match b {
+            0..=0x1f => return,
+            0x20..=0x7f => b.into(),
+            0x80..=0xbf => (self.code << 6 | u32::from(b & 0x3f)) & 0x1f_ffff,
+            0xc0..=0xdf => u32::from(b & 0x1f),
+            0xe0..=0xef => u32::from(b & 0x0f),
+            _ => u32::from(b & 7),
+        };
+        if b >= 0xc0 {
+            self.osc.1 = Some(next + 1);
+            return;
+        }
+        let next = if b < 0x80 { next + 1 } else { next };
+        self.screen.title_char(next - 1, self.code);
+        self.osc.1 = Some(next);
     }
 
     /// A character at the cursor.
@@ -618,7 +726,13 @@ impl<'p, P: Platform> Vt<'p, P> {
         self.state = State::Ground;
         match b {
             b'[' => (self.state, self.csi) = (State::Csi, Csi::NEW),
-            b']' | b'P' | b'_' | b'^' | b'X' => self.state = State::Text,
+            b']' | b'P' | b'_' | b'^' | b'X' => {
+                self.state = State::Text;
+                #[cfg(feature = "graphics")]
+                {
+                    self.osc = (if b == b']' { 0 } else { NO_TITLE }, None);
+                }
+            }
             0x20..=0x2f => self.state = State::Intermediate(b),
             b'7' => self.saved = self.c,
             b'8' => self.c = self.saved,

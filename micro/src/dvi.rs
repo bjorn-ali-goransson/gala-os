@@ -32,9 +32,9 @@ pub const LINES: usize = V_FRONT + V_SYNC + V_BACK + HEIGHT;
 /// The mode's 25.175 is within the half percent it allows.
 pub const CLOCK: u32 = 126_000_000;
 
-/// The text's rows of pixels, and the border above (and below) them.
-const TEXT: usize = vt::HEIGHT * font::HEIGHT;
-const BORDER: usize = (HEIGHT - TEXT) / 2;
+/// The text's rows of pixels, its title bar's (`title`) before them, and the border above (and below) them.
+const TEXT: usize = (vt::TITLE + vt::HEIGHT) * font::HEIGHT;
+pub const BORDER: usize = (HEIGHT - TEXT) / 2;
 
 // The TMDS control symbols on the three lanes, lane 0 in the lowest ten
 // bits: it carries vsync (bit 1) and hsync (bit 0), the others zeros.
@@ -214,7 +214,7 @@ static PAIRS: [AtomicU32; 4] = [
 /// out of the loop that the other lines take.
 #[inline(never)]
 pub fn draw(screen: &Screen, y: usize, cursor_on: bool, line: &Line) {
-    let Some((cells, unders, cursor)) = screen.row(y / font::HEIGHT) else { return };
+    let Some((cells, unders, cursor)) = screen.line(y / font::HEIGHT) else { return };
     let y = y % font::HEIGHT;
     let Some(font) = font::ROWS.get(y) else { return };
     let (words, _) = line.split_at(HEAD).1.as_chunks::<4>();

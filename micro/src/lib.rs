@@ -42,6 +42,8 @@ pub mod pe;
 pub mod picture;
 pub mod script;
 pub mod store;
+#[cfg(feature = "graphics")]
+pub mod title;
 pub mod tty;
 pub mod vt;
 

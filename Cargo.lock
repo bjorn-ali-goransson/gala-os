@@ -1780,6 +1780,10 @@ name = "micro_crt_test"
 version = "0.1.0"
 
 [[package]]
+name = "micro_gui_test"
+version = "0.1.0"
+
+[[package]]
 name = "micro_kernel32"
 version = "0.1.0"
 dependencies = [

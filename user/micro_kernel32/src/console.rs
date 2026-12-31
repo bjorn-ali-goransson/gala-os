@@ -111,8 +111,62 @@ pub extern "system" fn SetConsoleOutputCP(page: u32) -> Bool {
     set_code_page(1, page)
 }
 
+/// The program's handlers, the first one first.
+#[cfg(feature = "graphics")]
+pub type Handlers = [usize; 8];
+
+/// On a monitor the console's window has an X: the kernel then starts a
+/// thread at `closed`. (Ctrl+C is a character to a program in raw mode.)
+#[cfg(feature = "graphics")]
+#[unsafe(no_mangle)]
+pub extern "system" fn SetConsoleCtrlHandler(handler: usize, add: Bool) -> Bool {
+    const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+    if handler == 0 {
+        return TRUE; // whether Ctrl+C is ignored
+    }
+    // SAFETY: the state's words.
+    let handlers = unsafe { &mut (*state()).handlers };
+    if add == FALSE {
+        let Some(n) = handlers.iter().rposition(|&h| h == handler) else {
+            return fail(ERROR_INVALID_PARAMETER);
+        };
+        handlers.copy_within(n + 1.., n);
+        handlers[7] = 0;
+        return TRUE;
+    }
+    let Some(free) = handlers.iter_mut().find(|h| **h == 0) else {
+        missing("kernel32.dll: more than eight console handlers");
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    };
+    *free = handler;
+    const CLOSE_AT: u32 = 13;
+    let mut block = [0; 18];
+    // SAFETY: the block is ours.
+    unsafe { nt::gui(CLOSE_AT, &mut block, closed as *const u8, 0) };
+    TRUE
+}
+
+/// Asks the handlers, the last one first, until one says it has dealt with
+/// the event; then the program is over, as after CTRL_CLOSE_EVENT on
+/// Windows whatever they say.
+#[cfg(feature = "graphics")]
+unsafe extern "system" fn closed(event: u32) -> ! {
+    // SAFETY: the state's words, and the program's PHANDLER_ROUTINEs.
+    unsafe {
+        let handlers = (*state()).handlers;
+        for h in handlers.into_iter().rev().filter(|&h| h != 0) {
+            let h: extern "system" fn(u32) -> Bool = core::mem::transmute(h);
+            if h(event) != FALSE {
+                break;
+            }
+        }
+    }
+    misc::ExitProcess(0xc000_013a) // STATUS_CONTROL_C_EXIT
+}
+
 /// There is no Ctrl+Break and nobody closes the console: a handler is
 /// never called (Ctrl+C is a character to a program in raw mode).
+#[cfg(not(feature = "graphics"))]
 #[unsafe(no_mangle)]
 pub extern "system" fn SetConsoleCtrlHandler(_: usize, _: Bool) -> Bool {
     TRUE

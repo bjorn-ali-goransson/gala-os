@@ -543,6 +543,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
             return linux::run_in(&mut self.space, self.platform, &mut Store::<0>::new(), &program);
         }
         self.name = name;
+        self.begin_gui();
         let start = self.platform.now();
         let status = match self.start(file) {
             Ok(()) => self.schedule(),
@@ -701,6 +702,7 @@ impl<'a, P: Platform> Kernel<'a, P> {
                 return STOPPED;
             }
             let next_time = self.expire();
+            let next_time = self.until_closed(next_time);
             let awaited = self.console_awaited();
             if awaited {
                 self.poll_console();

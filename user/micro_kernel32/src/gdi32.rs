@@ -538,9 +538,16 @@ pub unsafe extern "system" fn Polyline(dc: Handle, points: *const (i32, i32), n:
 
 /// The colour the pixel got.
 #[unsafe(no_mangle)]
-pub extern "system" fn SetPixel(dc: Handle, x: i32, y: i32, colour: u32) -> u32 {
+pub extern "system" fn SetPixel(h: Handle, x: i32, y: i32, colour: u32) -> u32 {
+    if let Some(dc) = object::<Dc>(h) {
+        dc.fill(Rect::new(x, y, x + 1, y + 1), (colour & 0xff_ffff) as i32);
+    }
+    GetPixel(h, x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn GetPixel(dc: Handle, x: i32, y: i32) -> u32 {
     let Some(dc) = object::<Dc>(dc) else { return CLR_INVALID };
-    dc.fill(Rect::new(x, y, x + 1, y + 1), (colour & 0xff_ffff) as i32);
     let mut b = dc.clipped();
     (b[5], b[6]) = (x.wrapping_add(dc.origin.0), y.wrapping_add(dc.origin.1));
     if dc.clip.has((b[5], b[6])) && gui(PIXEL, &mut b, null_mut(), 0) {

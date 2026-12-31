@@ -43,6 +43,7 @@ const WM_NCCREATE: u32 = 0x81;
 const WM_NCDESTROY: u32 = 0x82;
 const WM_NCLBUTTONDOWN: u32 = 0xa1;
 pub const WM_KEYDOWN: u32 = 0x100;
+const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 pub const WM_KEYUP: u32 = 0x101;
 pub const WM_CHAR: u32 = 0x102;
 const WM_SYSKEYDOWN: u32 = 0x104;
@@ -453,7 +454,9 @@ pub unsafe extern "system" fn CreateWindowExA(
 /// The window and its children go, the parents' messages first.
 #[unsafe(no_mangle)]
 pub extern "system" fn DestroyWindow(h: Handle) -> Bool {
-    let Some(w) = object::<Window>(h).filter(|w| !w.destroyed) else { return fail(1400) };
+    let Some(w) = object::<Window>(h).filter(|w| !w.destroyed) else {
+        return fail(ERROR_INVALID_WINDOW_HANDLE);
+    };
     w.destroyed = true;
     let (child, behind, seen) = (w.style & WS_CHILD != 0, w.parent, is_visible(h));
     let below = client(h);
@@ -540,7 +543,7 @@ fn sized(h: Handle) {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ShowWindow(h: Handle, how: i32) -> Bool {
-    let Some(w) = object::<Window>(h) else { return fail(1400) };
+    let Some(w) = object::<Window>(h) else { return fail(ERROR_INVALID_WINDOW_HANDLE) };
     if matches!(how, 2 | 6 | 7 | 11) {
         minimized();
     }
@@ -614,7 +617,7 @@ pub extern "system" fn SetWindowPos(
     height: i32,
     flags: u32,
 ) -> Bool {
-    let Some(w) = object::<Window>(h) else { return fail(1400) };
+    let Some(w) = object::<Window>(h) else { return fail(ERROR_INVALID_WINDOW_HANDLE) };
     let (old, child) = (w.rect, w.style & WS_CHILD != 0);
     let mut size = (width.max(0), height.max(0));
     if flags & 1 != 0 {
@@ -646,7 +649,7 @@ pub extern "system" fn SetWindowPos(
 /// SAFETY: `out` is the caller's RECT.
 unsafe fn tell(h: Handle, out: *mut Rect, r: impl Fn() -> Rect) -> Bool {
     if object::<Window>(h).is_none() {
-        return fail(1400); // ERROR_INVALID_WINDOW_HANDLE
+        return fail(ERROR_INVALID_WINDOW_HANDLE);
     }
     // SAFETY: above.
     unsafe { out.write_unaligned(r()) };
@@ -741,7 +744,7 @@ pub unsafe extern "system" fn SetWindowTextA(h: Handle, text: *const u8) -> Bool
 
 #[unsafe(no_mangle)]
 pub extern "system" fn EnableWindow(h: Handle, on: Bool) -> Bool {
-    let Some(w) = object::<Window>(h) else { return fail(1400) };
+    let Some(w) = object::<Window>(h) else { return fail(ERROR_INVALID_WINDOW_HANDLE) };
     let before = w.style & WS_DISABLED;
     w.style = w.style & !WS_DISABLED | if on == 0 { WS_DISABLED } else { 0 };
     if before != w.style & WS_DISABLED {
@@ -758,7 +761,7 @@ pub extern "system" fn GetMenu(h: Handle) -> Handle {
 #[unsafe(no_mangle)]
 pub extern "system" fn SetMenu(h: Handle, menu: Handle) -> Bool {
     let Some(w) = object::<Window>(h).filter(|w| w.style & WS_CHILD == 0) else {
-        return fail(1400);
+        return fail(ERROR_INVALID_WINDOW_HANDLE);
     };
     let old = core::mem::replace(&mut w.menu, menu);
     if (old != 0) != (menu != 0) && is_visible(h) {
@@ -770,7 +773,7 @@ pub extern "system" fn SetMenu(h: Handle, menu: Handle) -> Bool {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DrawMenuBar(h: Handle) -> Bool {
-    let Some(w) = object::<Window>(h) else { return fail(1400) };
+    let Some(w) = object::<Window>(h) else { return fail(ERROR_INVALID_WINDOW_HANDLE) };
     if is_visible(h) && w.style & (WS_CHILD | WS_POPUP) == 0 {
         if w.style & WS_CAPTION == WS_CAPTION {
             title::draw(w);
@@ -803,7 +806,7 @@ pub fn invalidate(h: Handle, r: Rect, erase: bool) {
 pub unsafe extern "system" fn InvalidateRect(h: Handle, r: *const Rect, erase: Bool) -> Bool {
     if object::<Window>(h).is_none() {
         missing("user32.dll!InvalidateRect: every window's");
-        return fail(1400);
+        return fail(ERROR_INVALID_WINDOW_HANDLE);
     }
     // SAFETY: the caller's RECT.
     let r = if r.is_null() { area(h) } else { unsafe { r.read_unaligned() } };
@@ -908,7 +911,7 @@ pub unsafe extern "system" fn EndPaint(h: Handle, paint: *const Paint) -> Bool {
 #[unsafe(no_mangle)]
 pub extern "system" fn SendMessageA(h: Handle, message: u32, w: usize, l: isize) -> isize {
     let Some(proc) = object::<Window>(h).and_then(|w| w.proc) else {
-        set_error(1400);
+        set_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     };
     // SAFETY: the program's procedure, or one of this file's.
@@ -924,6 +927,19 @@ pub fn post(window: Handle, message: u32, w: usize, l: isize, char: u32) -> bool
     g.queue[(g.first + g.count) % QUEUE] = Message { window, message, w, l, char };
     g.count += 1;
     true
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn PostMessageA(h: Handle, message: u32, w: usize, l: isize) -> Bool {
+    if h != 0 && object::<Window>(h).is_none() {
+        return fail(ERROR_INVALID_WINDOW_HANDLE);
+    }
+    post(h, message, w, l, 0).into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn GetFocus() -> Handle {
+    g().focus
 }
 
 #[unsafe(no_mangle)]
@@ -1117,6 +1133,25 @@ fn happened(event: Event) {
     }
 }
 
+/// The first message posted to `window` (0: any) from `first` to `last`
+/// (both 0: any). To wait for one is not there: it gets what comes next.
+fn picked(window: Handle, (first, last): (u32, u32)) -> Message {
+    let g = g();
+    let wanted = |m: &Message| {
+        (window == 0 || m.window == window)
+            && (last == 0 && first == 0 || (first..=last).contains(&m.message))
+    };
+    let place = |n: usize| (g.first + n) % QUEUE;
+    let Some(n) = (0..g.count).find(|&n| wanted(&g.queue[place(n)])) else {
+        missing("user32.dll!GetMessageA: to wait for only some messages");
+        return next();
+    };
+    let found = g.queue[place(n)];
+    (n + 1..g.count).for_each(|n| g.queue[place(n - 1)] = g.queue[place(n)]);
+    g.count -= 1;
+    found
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetMessageA(
     out: *mut Msg,
@@ -1124,10 +1159,8 @@ pub unsafe extern "system" fn GetMessageA(
     first: u32,
     last: u32,
 ) -> Bool {
-    if window != 0 || first != 0 || last != 0 {
-        missing("user32.dll!GetMessageA: only some messages");
-    }
-    let m = next();
+    let all = window == 0 && first == 0 && last == 0;
+    let m = if all { next() } else { picked(window, (first, last)) };
     let g = g();
     g.char = m.char;
     let at = [g.pointer.0, g.pointer.1];
@@ -1203,7 +1236,7 @@ pub extern "system" fn DefWindowProcA(h: Handle, message: u32, w: usize, l: isiz
         }
         // Alt+F4 and F10; Alt and a letter.
         WM_SYSKEYDOWN if w == 0x73 => {
-            post(h, WM_SYSCOMMAND, SC_CLOSE, 0, 0);
+            post(top_of(h), WM_SYSCOMMAND, SC_CLOSE, 0, 0);
             0
         }
         WM_SYSKEYDOWN if w == 0x79 => {

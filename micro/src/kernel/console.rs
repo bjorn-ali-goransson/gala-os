@@ -12,6 +12,11 @@ pub(super) struct Typed {
 
 impl Typed {
     pub const NONE: Self = Typed { bytes: [0; 64], len: 0 };
+
+    #[cfg(feature = "graphics")]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 impl<P: Platform> Kernel<'_, P> {
@@ -25,6 +30,7 @@ impl<P: Platform> Kernel<'_, P> {
         if self.typed.len == 0 {
             let n = self.platform.read(&mut self.typed.bytes);
             self.typed.len = n.min(self.typed.bytes.len());
+            self.watch_close();
             if self.typed.len > 0
                 && let Some(console) =
                     self.objects.iter().position(|o| matches!(o.body, Body::Console))

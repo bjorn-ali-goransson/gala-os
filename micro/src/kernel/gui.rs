@@ -16,6 +16,7 @@ use super::*;
 use crate::font::FACES;
 use crate::gfx::{Area, FAR, Gfx, POINTS, Painter, Rect, Style};
 use crate::picture::{HEIGHT, Picture, WIDTH};
+use crate::title::Watch;
 
 /// Pages drawing leaves to the program.
 const SPARE: usize = 8;
@@ -38,15 +39,28 @@ const PIXEL: u32 = 10;
 const POINTER: u32 = 11;
 /// The colour a COLORREF becomes (GetNearestColor).
 const NEAREST: u32 = 12;
+/// A thread starts at `data` when the console's window is closed, as
+/// Windows' runs kernel32's CtrlRoutine, with this event for an argument.
+const CLOSE_AT: u32 = 13;
+const CTRL_CLOSE_EVENT: u64 = 2;
+/// How long the program may take for it (100 ns): Windows' 5 s.
+const CLOSING: u64 = 50_000_000;
+const STATUS_CONTROL_C_EXIT: u32 = 0xc000_013a;
 
 pub(super) struct Gui<'a> {
     gfx: Gfx<'a>,
     /// The lack of RAM was said.
     said: bool,
+    watch: Watch,
+    /// `CLOSE_AT`'s (0: none).
+    close_at: u64,
+    /// The console is being closed: until then.
+    closing: Option<u64>,
 }
 
 impl Gui<'_> {
-    pub const NONE: Self = Gui { gfx: Gfx::new(), said: false };
+    pub const NONE: Self =
+        Gui { gfx: Gfx::new(), said: false, watch: Watch::NEW, close_at: 0, closing: None };
 }
 
 impl<'a, P: Platform> Kernel<'a, P> {
@@ -55,6 +69,10 @@ impl<'a, P: Platform> Kernel<'a, P> {
         let mut b: Block = [0; BLOCK];
         for (to, from) in b.iter_mut().zip(bytes.as_chunks::<4>().0) {
             *to = i32::from_le_bytes(*from);
+        }
+        if what == CLOSE_AT {
+            self.gui.close_at = data;
+            return Ok(());
         }
         if what == OPEN {
             if !self.gui.gfx.is_open() {
@@ -204,9 +222,70 @@ impl<'a, P: Platform> Kernel<'a, P> {
         Ok(())
     }
 
+    pub(super) fn begin_gui(&mut self) {
+        if let Some(screen) = self.platform.screen() {
+            screen.set_title(self.name);
+        }
+    }
+
+    /// Looks for the end of the console's window in what was just typed. (A
+    /// window of the program's own is the program's to close.)
+    pub(super) fn watch_close(&mut self) {
+        for n in 0..self.typed.bytes().len() {
+            let b = self.typed.bytes()[n];
+            let closes = self.gui.watch.closes(b);
+            if closes && !self.gui.gfx.is_open() && self.platform.screen().is_some() {
+                self.close_console();
+            }
+        }
+    }
+
+    fn close_console(&mut self) {
+        if self.gui.closing.is_some() {
+            return;
+        }
+        log!(self, "{}: its console is closed (Alt+F4 or the X)", self.name);
+        self.gui.closing = Some(self.platform.now().saturating_add(CLOSING));
+        if self.gui.close_at == 0 || self.start_closing().is_err() {
+            self.exit = Some(STATUS_CONTROL_C_EXIT);
+        }
+    }
+
+    /// The thread that runs the program's handlers and ends it.
+    fn start_closing(&mut self) -> Call<()> {
+        const STACK: u64 = 0x1_0000;
+        let (bottom, size) = self.space.allocate(0, STACK, MEM_RESERVE | MEM_COMMIT, 4)?;
+        let top = bottom + size;
+        let mut cpu = Cpu { rip: self.gui.close_at, ..Cpu::default() };
+        cpu.gpr[RSP] = top - 0x28;
+        cpu.gpr[RCX] = CTRL_CLOSE_EVENT;
+        cpu.gpr[RAX] = cpu.rip;
+        let object = self
+            .new_object(Body::Thread { tid: 0, exit: None, life: Life::default() })
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        let made = self.new_thread(cpu, object, [top, bottom, bottom], 0);
+        if made.is_err() {
+            self.release(object);
+        }
+        made.map(|_| ())
+    }
+
+    /// When the program has to be over, if its console was closed.
+    pub(super) fn until_closed(&mut self, next: Option<u64>) -> Option<u64> {
+        let Some(end) = self.gui.closing else { return next };
+        if self.platform.now() >= end && self.exit.is_none() {
+            log!(self, "{}: did not end in 5 s: ended", self.name);
+            self.exit = Some(STATUS_CONTROL_C_EXIT);
+        }
+        Some(next.map_or(end, |n| n.min(end)))
+    }
+
     /// The program is over: the monitor is the terminal's again, and nobody
     /// reads the tiles' pages any more.
     pub(super) fn end_gui(&mut self) {
+        if let Some(screen) = self.platform.screen() {
+            screen.set_title("");
+        }
         if !self.gui.gfx.is_open() {
             return;
         }

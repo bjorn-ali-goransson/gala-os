@@ -219,6 +219,8 @@ struct Linux<'k, 'a, P> {
     /// Calls already reported as gaps.
     reported: [u32; 16],
     exit: Option<u32>,
+    #[cfg(feature = "graphics")]
+    watch: crate::title::Watch,
 }
 
 /// `run` in an empty address space.
@@ -259,7 +261,13 @@ pub(crate) fn run_in<'a, P: Platform>(
         gaps: 0,
         reported: [u32::MAX; 16],
         exit: None,
+        #[cfg(feature = "graphics")]
+        watch: crate::title::Watch::NEW,
     };
+    #[cfg(feature = "graphics")]
+    if let Some(screen) = k.platform.screen() {
+        screen.set_title(name);
+    }
     k.open[0] = tty;
     k.fds[..3].fill(Some((0, false)));
     let status = match k.start(file, args, env) {
@@ -272,6 +280,10 @@ pub(crate) fn run_in<'a, P: Platform>(
     // The files outlive the program: it holds none any more.
     for fd in 0..MAX_FDS {
         let _ = k.close(fd as u64);
+    }
+    #[cfg(feature = "graphics")]
+    if let Some(screen) = k.platform.screen() {
+        screen.set_title("");
     }
     let ms = (k.platform.now() - start) / 10_000;
     log!(
@@ -437,6 +449,11 @@ impl<'a, P: Platform> Linux<'_, 'a, P> {
         }
         let now = self.platform.now();
         for &key in &keys[..n] {
+            #[cfg(feature = "graphics")]
+            if self.watch.closes(key) && self.platform.screen().is_some() {
+                log!(self, "{}: its terminal is closed (Alt+F4 or the X)", self.name);
+                self.signal(1); // SIGHUP
+            }
             match self.tty.input(key, now, &mut |b| self.platform.write(b)) {
                 Event::None => {}
                 Event::Signal(signal) => self.signal(signal),

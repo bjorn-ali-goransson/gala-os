@@ -77,6 +77,8 @@ pub struct State {
     #[cfg(feature = "graphics")]
     pub gui: *mut user32::Gui,
     #[cfg(feature = "graphics")]
+    pub handlers: console::Handlers,
+    #[cfg(feature = "graphics")]
     pub files: [*mut stdio::File; 3],
 }
 
@@ -94,6 +96,8 @@ static STATE: Shared = Shared(UnsafeCell::new(State {
     startup: startup::Startup::new(),
     #[cfg(feature = "graphics")]
     gui: core::ptr::null_mut(),
+    #[cfg(feature = "graphics")]
+    handlers: [0; 8],
     #[cfg(feature = "graphics")]
     files: [core::ptr::null_mut(); 3],
 }));

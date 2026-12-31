@@ -44,6 +44,7 @@ const WANT_CHARS: isize = 0x80;
 const STATIC: isize = 0x100;
 const A_BUTTON: isize = 0x2000;
 
+const ERROR_CONTROL_ID_NOT_FOUND: u32 = 1421;
 const IDOK: usize = 1;
 const IDCANCEL: usize = 2;
 const LETTER: i32 = 8;
@@ -330,6 +331,11 @@ pub unsafe extern "system" fn button(h: Handle, message: u32, w: usize, l: isize
         }
         BM_GETCHECK => return window.extra[CHECKED] as isize,
         BM_SETCHECK => {
+            if matches!(kind, Push::Radio(_)) {
+                // Tab stops at the one that is on.
+                let stop = if w != 0 { WS_TABSTOP } else { 0 };
+                window.style = window.style & !WS_TABSTOP | stop;
+            }
             if core::mem::replace(&mut window.extra[CHECKED], w) != w {
                 again();
             }
@@ -817,6 +823,14 @@ fn letter(h: Handle, c: u16) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn GetDlgItem(h: Handle, id: i32) -> Handle {
+    match item(h, id as usize) {
+        0 => fail(ERROR_CONTROL_ID_NOT_FOUND) as Handle,
+        item => item,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn SendDlgItemMessageA(
     h: Handle,
     id: i32,
@@ -824,8 +838,8 @@ pub extern "system" fn SendDlgItemMessageA(
     w: usize,
     l: isize,
 ) -> isize {
-    match item(h, id as usize) {
-        0 => fail(1421) as isize, // ERROR_CONTROL_ID_NOT_FOUND
+    match GetDlgItem(h, id) {
+        0 => 0,
         item => SendMessageA(item, message, w, l),
     }
 }
@@ -848,10 +862,15 @@ pub extern "system" fn GetDlgItemTextA(h: Handle, id: i32, out: *mut u8, room: i
 
 // --- Message boxes -----------------------------------------------------------------------
 
-/// A message box's dialog procedure: the button is the answer.
-extern "system" fn answered(_: Handle, message: u32, w: usize, _: isize) -> isize {
+/// A message box's dialog procedure: the button is the answer. Escape and
+/// the X are Cancel, or the OK that is alone, or nothing.
+extern "system" fn answered(h: Handle, message: u32, w: usize, _: isize) -> isize {
     if message == WM_COMMAND && w >> 16 == 0 {
-        g().answer = w as i32;
+        let alone = || item(h, IDOK) != 0;
+        g().answer = match w {
+            IDCANCEL if item(h, IDCANCEL) == 0 => i32::from(alone()),
+            w => w as i32,
+        };
     }
     (message == WM_COMMAND).into()
 }

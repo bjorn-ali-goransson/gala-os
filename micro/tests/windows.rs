@@ -1,0 +1,295 @@
+//! Programs with windows, and what the monitor has around those without:
+//! the real DLL (`micro/dlls/windows.dll`), typed at as by a terminal.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
+mod common;
+#[path = "common/shot.rs"]
+mod shot;
+
+use common::Rng;
+use gala_micro::demo;
+use gala_micro::gfx::TilePage;
+use gala_micro::jit::Code;
+use gala_micro::kernel::{KERNEL32, Kernel, Outcome, Platform};
+use gala_micro::linux;
+use gala_micro::mem::{CodeCache, PAGE, Page};
+use gala_micro::store::Store;
+use gala_micro::title::Watch;
+use gala_micro::vt::{Screen, Vt};
+use shot::Tiles;
+use std::collections::VecDeque;
+
+const TEST: &[u8] = include_bytes!("../dlls/micro_gui_test.exe");
+const MINES: &[u8] = include_bytes!("../programs/mines/mines.exe");
+const EDIT: &[u8] = include_bytes!("../programs/edit/edit.exe");
+/// The board's with graphics (`BOARD_PAGES`), or fewer.
+const PAGES: usize = 99;
+
+/// A board: time goes on when nothing runs, and then a key comes.
+struct Board {
+    now: u64,
+    screen: &'static Screen,
+    tiles: Tiles,
+    keys: VecDeque<&'static str>,
+    /// Idle since the last key.
+    waited: u32,
+    log: String,
+    /// What the program wrote.
+    output: String,
+    /// The screen's title bar and text before each key, and each picture's
+    /// pixels.
+    titles: Vec<String>,
+    texts: Vec<String>,
+    shots: Vec<Vec<u16>>,
+    stopped: bool,
+}
+
+impl Board {
+    fn new(keys: &[&'static str]) -> Self {
+        Board {
+            now: 0,
+            screen: Box::leak(Box::new(Screen::new())),
+            tiles: Tiles::default(),
+            keys: keys.iter().copied().collect(),
+            waited: 0,
+            log: String::new(),
+            output: String::new(),
+            titles: Vec::new(),
+            texts: Vec::new(),
+            shots: Vec::new(),
+            stopped: false,
+        }
+    }
+}
+
+fn title(screen: &Screen) -> String {
+    (0..80).map(|n| screen.title_at(n).unwrap().0).collect()
+}
+
+fn text(screen: &Screen) -> String {
+    let row = |r| (0..80).map(|c| screen.at(r, c).unwrap().0).collect::<String>();
+    (0..25).map(|r| row(r).trim_end().to_owned() + "\n").collect()
+}
+
+impl Platform for Board {
+    fn now(&mut self) -> u64 {
+        self.now += 10;
+        self.now
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        self.output += &String::from_utf8_lossy(bytes);
+    }
+    fn log(&mut self, bytes: &[u8]) {
+        self.log += std::str::from_utf8(bytes).unwrap();
+    }
+    fn idle(&mut self, until: Option<u64>) {
+        let next = self.now + 100_000;
+        self.now = until.map_or(next, |u| u.clamp(self.now, next));
+        self.waited += 1;
+        if self.waited == 30 {
+            self.titles.push(title(self.screen));
+            if self.screen.has_picture() {
+                self.shots.push(shot::shot(self.screen, &self.tiles.0));
+            } else {
+                self.texts.push(text(self.screen));
+            }
+        }
+        // Nobody types any more: the program goes on for as long as a
+        // console that is closed waits, and is then ended.
+        self.stopped = self.waited > 800 && self.keys.is_empty();
+    }
+    fn read(&mut self, buf: &mut [u8]) -> usize {
+        if self.waited < 30 {
+            return 0;
+        }
+        let Some(key) = self.keys.pop_front() else { return 0 };
+        self.waited = 0;
+        buf[..key.len()].copy_from_slice(key.as_bytes());
+        key.len()
+    }
+    fn stopped(&mut self) -> bool {
+        self.stopped
+    }
+    fn screen(&mut self) -> Option<&'static Screen> {
+        Some(self.screen)
+    }
+    fn tiles<'a>(&mut self, _: &'a mut Page) -> Option<&'a TilePage> {
+        Some(self.tiles.page())
+    }
+    fn untile(&mut self) {
+        self.tiles.0.clear();
+    }
+}
+
+fn run(name: &str, exe: &[u8], args: &str, keys: &[&'static str]) -> (Outcome, Board) {
+    let mut board = Board::new(keys);
+    let outcome = run_on(&mut board, PAGES, name, exe, args);
+    (outcome, board)
+}
+
+fn run_on(board: &mut Board, pages: usize, name: &str, exe: &[u8], args: &str) -> Outcome {
+    let mut pool = vec![[0u8; PAGE]; pages];
+    let mut cache = Box::new(CodeCache::new());
+    let screen = board.screen;
+    let mut vt = Vt::new(board, screen);
+    let mut kernel = Kernel::new(&mut pool, &mut vt).limit(200_000_000);
+    kernel.code(Code::cached(&mut cache));
+    kernel.dll(KERNEL32).args(args);
+    kernel.run(name, exe)
+}
+
+const NAME: &str = "micro_gui_test.exe";
+
+#[test]
+fn windows_do_as_on_windows() {
+    let (outcome, board) = run(NAME, TEST, "", &[]);
+    assert!(board.output.contains("micro_gui_test: ok"), "{}", board.output);
+    assert_eq!((outcome.status, outcome.gaps), (0, 0), "{}", board.log);
+}
+
+/// Each box's answer: Enter is the default button, a letter its button,
+/// Escape is Cancel - or the OK that is alone, or nothing without either.
+#[test]
+fn message_boxes() {
+    for (keys, answers) in [
+        (["\r", "\x1b", "n", "\r"], [1, 7, 2]),
+        (["\x1b", "\t", "\r", "\x1b"], [1, 7, 2]),
+        (["\x1b[1;3S", "y", "\t", "\r"], [1, 6, 1]),
+    ] {
+        let (outcome, board) = run(NAME, TEST, "box", &keys);
+        let lines: Vec<_> = board.output.lines().filter(|l| l.starts_with("answer")).collect();
+        assert_eq!(lines, answers.map(|n| format!("answer {n:03}")), "{keys:?} {}", board.log);
+        assert_eq!((outcome.status, outcome.gaps), (0, 0));
+        assert!(board.shots.len() == 4 && board.shots[0] != board.shots[2]);
+    }
+}
+
+const ALT_F4: &str = "\x1b[1;3S";
+const CONTROL_C_EXIT: u32 = 0xc000_013a;
+
+/// The console's end: the program's handlers are asked, the last one
+/// first, and it is over.
+#[test]
+fn a_console_is_closed() {
+    // The X is at 616 to 639, 32 to 47: a pixel beside it closes nothing.
+    let beside = ["\x1b[<0;616;40M", "\x1b[<0;617;32M", "\x1b[<0;617;49M", "\x1b[<2;630;40M"];
+    let mut keys = beside.to_vec();
+    for last in [ALT_F4, "\x1b[<0;617;33M", "\x1b[<0;640;48M"] {
+        keys.push(last);
+        let (outcome, board) = run(NAME, TEST, "close", &keys);
+        let shown = text(board.screen);
+        assert!(shown.contains("asked first; closed: 002"), "{shown}{}", board.log);
+        assert_eq!((outcome.status, outcome.gaps), (CONTROL_C_EXIT, 0));
+        assert_eq!(board.titles.len(), keys.len());
+        assert!(board.log.contains("its console is closed"));
+        keys.pop();
+    }
+}
+
+#[test]
+fn the_title_bar_of_text() {
+    let (outcome, board) = run("edit.exe", EDIT, "new.txt", &["a", ALT_F4]);
+    assert_eq!(outcome.status, CONTROL_C_EXIT, "{}", board.log);
+    // The program's name until it gives a title of its own.
+    let bar = |text: &str| format!(" {text:<76} × ");
+    assert_eq!(board.titles.last(), Some(&bar("● new.txt - edit")), "{:?}", board.titles);
+    assert_eq!(title(board.screen), " ".repeat(80), "nothing runs any more");
+    // No row of the text was lost for it.
+    assert!(board.texts[0].lines().next().unwrap().contains("File"), "{}", board.texts[0]);
+}
+
+fn vi(keys: &[&'static str]) -> Option<(Outcome, Board)> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/micro/busybox");
+    let path = std::env::var("GALA_MICRO_BUSYBOX").unwrap_or(path.into());
+    let Ok(file) = std::fs::read(&path) else {
+        println!("skipped: there is no {path} (micro/busybox.sh makes it)");
+        return None;
+    };
+    let mut board = Board::new(keys);
+    let mut pool = vec![[0u8; PAGE]; PAGES];
+    let screen = board.screen;
+    let mut vt = Vt::new(&mut board, screen);
+    let mut files = Store::<8>::new();
+    let args = ["vi", "x"];
+    let program = linux::Program { args: &args, ..linux::Program::new("vi", &file) };
+    let outcome = linux::run(&mut pool, Code::default(), &mut vt, &mut files, &program);
+    Some((outcome, board))
+}
+
+#[test]
+fn a_linux_program_hears_of_it_too() {
+    let Some((outcome, board)) = vi(&["i", ALT_F4]) else { return };
+    assert_eq!((outcome.status, outcome.gaps), (128 + 1, 0), "{}", board.log); // SIGHUP
+    assert!(board.titles[0].starts_with(" vi  ") && board.titles[0].ends_with("× "));
+}
+
+fn mines(pages: usize, keys: &[&'static str]) -> (Outcome, Board) {
+    let mut board = Board::new(keys);
+    let outcome = run_on(&mut board, pages, "mines.exe", MINES, demo::MINES.args[0]);
+    (outcome, board)
+}
+
+/// Every way out of Mines, and that a pointer and keys do the same.
+#[test]
+fn mines_is_played_and_closed() {
+    let click = "\x1b[<0;320;240M\x1b[<0;320;240m";
+    let right_twice = "\x1b[C\x1b[C\x1b[B\x1b[B\x1b[B";
+    let keys: [&[&'static str]; 5] = [
+        &[right_twice, "\r", "q"],
+        &[click, ALT_F4],
+        &["\x1b[<0;630;8M\x1b[<0;630;8m"],
+        &["\x1b[21~", "g", "x"],
+        // About, its OK, then the menu with the pointer.
+        &["\x1b[21~", "h", "a", "\r", "\x1b[<0;20;24M\x1b[<0;20;24m", "x"],
+    ];
+    for keys in keys {
+        let (outcome, board) = mines(PAGES, keys);
+        assert_eq!((outcome.status, outcome.gaps), (0, 0), "{keys:?}: {}", board.log);
+        assert!(board.log.contains(", 0 refused"), "{}", board.log);
+        assert_eq!(board.shots.len(), keys.len());
+        let changed = board.shots.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(changed + 1 >= keys.len().min(3), "{keys:?}: {changed} pictures changed");
+    }
+}
+
+/// With less and less RAM it goes without parts of the picture or ends;
+/// both are said, and nothing else happens.
+#[test]
+fn mines_with_too_little_ram() {
+    let (_, whole) = mines(PAGES, &["q"]);
+    let mut kinds = [0; 3];
+    for pages in [20, 34, 38, 41, 44, 47, 60] {
+        let (outcome, board) = mines(pages, &["q"]);
+        let kind = if outcome.status != 0 {
+            assert!(board.log.contains("out of memory") || board.log.contains("not started"));
+            0
+        } else if board.log.contains("no RAM for a part of the picture") {
+            assert!(!board.log.contains(", 0 refused"), "{}", board.log);
+            1
+        } else {
+            assert!(board.shots[0] == whole.shots[0], "{pages} pages");
+            2
+        };
+        kinds[kind] += 1;
+    }
+    assert!(kinds.iter().all(|&n| n > 0), "{kinds:?}");
+}
+
+/// What a terminal can send between other bytes, and what it cannot.
+#[test]
+fn the_watch_sees_only_whole_sequences() {
+    let count = |bytes: &[u8]| {
+        let mut watch = Watch::NEW;
+        bytes.iter().filter(|&&b| watch.closes(b)).count()
+    };
+    assert_eq!(count(b"abc\x1b[1;3Sdef\x1b\x1b[1;3S"), 2);
+    let others = ["[1;3S", "\x1bO1;3S", "\x1b[1;4S", "\x1b[1;3S".trim_end_matches('S')];
+    others.iter().for_each(|o| assert_eq!(count(o.as_bytes()), 0, "{o:?}"));
+    assert_eq!(count(b"\x1b[1;3;1S\x1b[S\x1b[<0;630;40m\x1b[<0;30;3M\x1b[<65536;630;40M"), 0);
+    let mut rng = Rng::new(7);
+    for _ in 0..20_000 {
+        let bytes: Vec<u8> =
+            (0..40).map(|_| b"\x1b[<0123456789;MmSx"[rng.next() as usize % 18]).collect();
+        count(&bytes);
+    }
+}
