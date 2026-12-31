@@ -225,7 +225,8 @@ impl<'a> Gfx<'a> {
     /// The place of a glyph's two colours, if one is left.
     fn pair(&mut self, fg: u8, bg: u8) -> Option<u16> {
         let colours = self.picture()?.colours;
-        let wanted = u32::from(fg | bg << 4);
+        let ink = |n: u8| (n, self.palette[usize::from(n & 15)]);
+        let wanted = picture::two_colours(ink(fg), ink(bg));
         if let Some(n) = colours[..self.pairs].iter().position(|w| w.load(Relaxed) == wanted) {
             return Some(n as u16);
         }
@@ -241,7 +242,7 @@ impl<'a> Gfx<'a> {
     fn word(&self, tile: u16, n: usize) -> Option<&'a AtomicU32> {
         let tile = usize::from(tile);
         let page = self.pages.get(tile / PER_PAGE).copied().flatten()?;
-        page.get(tile % PER_PAGE * 16 + n)
+        page.get(page.len() - picture::before_end(tile % PER_PAGE) + n)
     }
 
     fn uses(&self, tile: u16) -> u32 {
@@ -265,7 +266,7 @@ impl<'a> Gfx<'a> {
         }
         for n in 0..self.held {
             let at = (self.hint + n) % self.held;
-            let counts = &self.pages[at]?[..PER_PAGE / 4];
+            let counts = &self.pages[at]?.last_chunk::<{ PER_PAGE / 4 }>()?;
             for (k, w) in counts.iter().enumerate() {
                 let w = w.load(Relaxed);
                 let zeros = w.wrapping_sub(0x0101_0101) & !w & 0x8080_8080;
@@ -284,8 +285,10 @@ impl<'a> Gfx<'a> {
 
     fn add(&mut self, page: &'a TilePage) {
         if let Some(slot) = self.pages.get_mut(self.held) {
-            page.iter().take(PER_PAGE / 4).for_each(|w| w.store(0, Relaxed));
-            page[0].store(1, Relaxed); // the counts' own
+            // The counts are the page's first tile, its last 64 bytes.
+            let counts = &page[page.len() - PER_PAGE / 4..];
+            counts.iter().for_each(|w| w.store(0, Relaxed));
+            counts[0].store(1, Relaxed); // the counts' own
             *slot = Some(page);
             self.hint = self.held;
             self.held += 1;

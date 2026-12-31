@@ -1,15 +1,21 @@
-//! Menus: their items, and the bar on the monitor's first row of text. The
+//! Menus: their items, and the bar, below the title bar. The
 //! texts stand at whole characters of the monitor's font, so that a bar
 //! costs no RAM for pixels.
 
 use crate::gdi32::{GetSysColor, Rect, screen};
 use crate::object::Text;
 use crate::string::bytes;
-use crate::user32::{SCREEN, Window};
+use crate::user32::{SCREEN, WS_CAPTION, Window};
 use crate::*;
 
 /// The bar's height, a row of the monitor's font.
 pub const BAR: i32 = 16;
+
+/// Where the bar is.
+fn top(style: u32) -> i32 {
+    if style & WS_CAPTION == WS_CAPTION { title::HEIGHT } else { 0 }
+}
+
 const LETTER: i32 = 8;
 const MOST: usize = 32;
 
@@ -160,7 +166,10 @@ pub unsafe extern "system" fn GetMenuItemRect(
     n: u32,
     out: *mut Rect,
 ) -> Bool {
-    let bar = object::<Window>(window).map(|w| w.menu);
+    let (bar, y) = match object::<Window>(window) {
+        Some(w) => (Some(w.menu), top(w.style)),
+        None => (None, 0),
+    };
     let Some(menu) = object::<Menu>(h) else { return fail(1401) };
     if bar.is_some_and(|bar| bar != h) {
         missing("user32.dll!GetMenuItemRect: a pop-up menu's");
@@ -168,29 +177,24 @@ pub unsafe extern "system" fn GetMenuItemRect(
     }
     let Some((left, right)) = place(menu, n as usize) else { return FALSE };
     // SAFETY: the caller's RECT.
-    unsafe { out.write_unaligned(Rect::new(left, 0, right, BAR)) };
+    unsafe { out.write_unaligned(Rect::new(left, y, right, y + BAR)) };
     TRUE
 }
 
-/// The bar: its items, and the window's title at the right.
+/// The bar.
 pub fn draw(w: &Window) {
     let dc = screen((0, 0), SCREEN);
-    let face = GetSysColor(4) as i32;
-    dc.fill(Rect::new(0, 0, SCREEN.right, BAR), face);
+    let (face, y) = (GetSysColor(4) as i32, top(w.style));
+    dc.fill(Rect::new(0, y, SCREEN.right, y + BAR), face);
     let mut x = 0;
-    let say = |x: i32, text: &mut dyn Iterator<Item = u16>, ink: i32| {
-        let (mut line, mut n) = ([0u16; 80], 0);
-        line.iter_mut().zip(text).for_each(|(to, c)| (*to, n) = (c, n + 1));
-        dc.text((x, 0), &line[..n], GetSysColor(ink), face);
-        n as i32
-    };
     for item in object::<Menu>(w.menu).map_or(&mut [][..], |m| m.items()) {
         let ink = if item.flags & MF_GRAYED != 0 { 17 } else { 7 };
-        x += LETTER * (say(x + LETTER, &mut letters(item.text.get()), ink) + 2);
-    }
-    let title = w.text.get();
-    let at = SCREEN.right - LETTER * (title.len() as i32 + 1);
-    if at >= x {
-        say(at, &mut title.iter().copied(), 16);
+        let (mut line, mut n) = ([0u16; 80], 0);
+        line.iter_mut().zip(letters(item.text.get())).for_each(|(to, c)| (*to, n) = (c, n + 1));
+        dc.text((x + LETTER, y), &line[..n], GetSysColor(ink), face);
+        x += LETTER * (n as i32 + 2);
     }
 }
+
+/// The frame of a pop-up window, with its title.
+pub fn frame(_: Rect, _: &[u16]) {}

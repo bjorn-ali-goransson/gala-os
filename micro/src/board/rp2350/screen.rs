@@ -21,6 +21,8 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed, Ordering::SeqCst, fence};
 use gala_micro::dvi::{self, Line, Send};
 #[cfg(feature = "graphics")]
 use gala_micro::mem::PAGE;
+#[cfg(feature = "graphics")]
+use gala_micro::picture::before_end;
 use gala_micro::vt::{REPORT, Screen};
 
 /// The text on the monitor.
@@ -98,17 +100,20 @@ pub fn take_back() {
     TILES[0].store(0, SeqCst);
 }
 
-/// A word of the tiles, as `dvi::draw_picture` counts them.
+/// The tiles as they are now, for `dvi::draw_picture`.
 #[cfg(feature = "graphics")]
 #[inline(always)]
-fn tile(n: usize) -> u32 {
+fn tiles() -> impl Fn(u32, usize) -> u32 {
     let [count, end] = &TILES;
-    let page = (n / 1024) as u32;
-    if page >= count.load(Relaxed) {
-        return 0;
+    let count = count.load(Relaxed) * (PAGE / 64) as u32;
+    let end = end.load(Relaxed);
+    move |tile, y| {
+        if tile >= count {
+            return 0;
+        }
+        // Within the pages `give` was given: a read of the RAM.
+        read(end as usize - 4 * before_end(tile as usize) + 4 * (y % 16))
     }
-    // Within a page `give` was given: a read of the RAM.
-    read(end.load(Relaxed) as usize - PAGE * (page as usize + 1) + 4 * (n % 1024))
 }
 
 /// What the frame that begins now shows, said to `take_back` first.
@@ -289,7 +294,7 @@ fn scan() -> ! {
                         dvi::draw(&TEXT, y, blink, &LINES[n]);
                     }
                     #[cfg(feature = "graphics")]
-                    Send::Picture(y) => dvi::draw_picture(&TEXT, y, &LINES[n], tile),
+                    Send::Picture(y) => dvi::draw_picture(&TEXT, y, &LINES[n], tiles()),
                     _ => {}
                 }
                 if read(DMA_ENDED) & other != 0 {

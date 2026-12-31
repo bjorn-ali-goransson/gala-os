@@ -4,6 +4,7 @@
 
 use gala_micro::dvi::{self, HEAD, Send};
 use gala_micro::gfx::TilePage;
+use gala_micro::picture::before_end;
 use gala_micro::vt::Screen;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -28,7 +29,10 @@ pub fn shot(screen: &Screen, tiles: &[&TilePage]) -> Vec<u16> {
     for y in 0..dvi::HEIGHT {
         let Send::Picture(row) = dvi::send(first + y, true) else { panic!("line {y}") };
         assert_eq!(row, y);
-        dvi::draw_picture(screen, row, &line, |n| tiles[n / 1024][n % 1024].load(Relaxed));
+        dvi::draw_picture(screen, row, &line, |n, y| {
+            let page = tiles[n as usize / 64];
+            page[page.len() - before_end(n as usize % 64) + y].load(Relaxed)
+        });
         for word in &line[HEAD..] {
             let word = word.load(Relaxed);
             out.extend([word as u16, (word >> 16) as u16]);

@@ -22,6 +22,8 @@ mod ansi;
 mod compiler;
 mod console;
 mod crt;
+#[cfg(feature = "graphics")]
+mod dialog;
 mod file;
 #[cfg(feature = "graphics")]
 mod gdi32;
@@ -40,6 +42,8 @@ mod startup;
 mod stdio;
 #[cfg(feature = "graphics")]
 mod string;
+#[cfg(feature = "graphics")]
+mod title;
 mod ucrt;
 #[cfg(feature = "graphics")]
 mod user32;

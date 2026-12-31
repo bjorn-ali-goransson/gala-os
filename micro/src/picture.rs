@@ -33,7 +33,7 @@ pub const BLACK: u8 = 0;
 pub const WHITE: u8 = 1;
 
 const MAP: usize = COLUMNS * (ROWS + 1) / 2;
-const POINTER: usize = MAP + 256 + COLOURS + 256;
+const POINTER: usize = MAP + 256 + COLOURS;
 /// No pointer.
 const HIDDEN: u32 = u32::MAX;
 
@@ -61,10 +61,10 @@ pub struct Picture<'s> {
     pub map: &'s [AtomicU32; MAP],
     /// Two pixels of four bits as the line has them.
     pub pairs: &'s [AtomicU32; 256],
-    /// A glyph's two colours, for its pixels in the low four bits.
+    /// A glyph's two colours as a cell of the terminal has them (`vt`):
+    /// text is drawn as fast here as there. The cell's low eight bits are
+    /// the two colours' numbers, the background's in the upper four.
     pub colours: &'s [AtomicU32; COLOURS],
-    /// A glyph's row as eight pixels of four bits.
-    pub masks: &'s [AtomicU32; 256],
     pointer: &'s [AtomicU32],
 }
 
@@ -73,9 +73,8 @@ impl<'s> Picture<'s> {
     pub fn of(screen: &'s Screen) -> Option<Self> {
         let (map, rest) = screen.words().split_first_chunk()?;
         let (pairs, rest) = rest.split_first_chunk()?;
-        let (colours, rest) = rest.split_first_chunk()?;
-        let (masks, pointer) = rest.split_first_chunk()?;
-        Some(Picture { map, pairs, colours, masks, pointer })
+        let (colours, pointer) = rest.split_first_chunk()?;
+        Some(Picture { map, pairs, colours, pointer })
     }
 
     /// A black picture, its tables made.
@@ -83,10 +82,7 @@ impl<'s> Picture<'s> {
         let black = u32::from(SOLID) * 0x1_0001;
         self.map.iter().for_each(|w| w.store(black, Relaxed));
         self.colours.iter().for_each(|w| w.store(0, Relaxed));
-        self.colours[0].store(u32::from(BLACK | WHITE << 4), Relaxed);
-        for (bits, word) in self.masks.iter().enumerate() {
-            word.store(mask(bits as u8), Relaxed);
-        }
+        self.colours[0].store(two_colours((BLACK, 0), (WHITE, 0xfff)), Relaxed);
         for (word, (shape, white)) in self.pointer.iter().skip(1).zip(ARROW) {
             word.store(u32::from(shape) | u32::from(white) << 8, Relaxed);
         }
@@ -147,6 +143,19 @@ impl<'s> Picture<'s> {
 
 const _: () = assert!(POINTER + 1 + ARROW.len() <= vt::HEIGHT * crate::COLUMNS);
 const _: () = assert!(font::WIDTH == 8 && font::HEIGHT == 16);
+
+/// A word of `Picture::colours`: numbers and 12 bits of the pixels' colour
+/// and of the one behind.
+pub fn two_colours(fg: (u8, u16), bg: (u8, u16)) -> u32 {
+    u32::from(bg.1) << 20 | u32::from(fg.1) << 8 | u32::from(bg.0) << 4 | u32::from(fg.0)
+}
+
+/// Where the first of the words of `tile` is, counted back from the first
+/// page's end: the pages come from the pool's end, each before the one
+/// that was given before it, so that all tiles are one row of 64 bytes each.
+pub const fn before_end(tile: usize) -> usize {
+    16 * (tile + 1)
+}
 
 /// Half `n` of a word.
 pub fn put_half(word: &AtomicU32, n: usize, half: u16) {

@@ -5,10 +5,12 @@
 //! is dragged to the monitor's edge (`grow`), and it answers with the size
 //! it can fill. It stands in the middle, and the
 //! rest of the monitor has a window's colour (`surround`). The menu bar is
-//! the monitor's first row. Messages, painting, timers and the focus
+//! the monitor's second row, below its title bar (`title`). Owned pop-ups (dialogs, message boxes) stand over
+//! the middle of it, in a frame of the monitor's line characters. Messages, painting, timers and the focus
 //! are Windows'; keys and the pointer come from the console (`input`), and
 //! the kernel draws (`gdi32`).
 
+pub use crate::dialog::*;
 use crate::gdi32::{Block, GetSysColor, OPEN, POINTER, Rect, brush, screen, window_dc};
 use crate::input::{Event, event};
 use crate::object::{OBJECTS, Slot, Text};
@@ -19,39 +21,50 @@ use core::ptr::{null, null_mut};
 /// What programs have of the monitor: its last row is the free RAM's.
 pub const SCREEN: Rect = Rect::new(0, 0, 640, 464);
 
-type Proc = Option<unsafe extern "system" fn(Handle, u32, usize, isize) -> isize>;
+pub type Proc = Option<unsafe extern "system" fn(Handle, u32, usize, isize) -> isize>;
 
-const WM_CREATE: u32 = 1;
+pub const WM_CREATE: u32 = 1;
 const WM_DESTROY: u32 = 2;
 const WM_MOVE: u32 = 3;
-const WM_SIZE: u32 = 5;
-const WM_ACTIVATE: u32 = 6;
-const WM_SETFOCUS: u32 = 7;
-const WM_KILLFOCUS: u32 = 8;
-const WM_SETTEXT: u32 = 0xc;
-const WM_PAINT: u32 = 0xf;
-const WM_CLOSE: u32 = 0x10;
-const WM_QUIT: u32 = 0x12;
-const WM_ERASEBKGND: u32 = 0x14;
+pub const WM_SIZE: u32 = 5;
+pub const WM_ACTIVATE: u32 = 6;
+pub const WM_SETFOCUS: u32 = 7;
+pub const WM_KILLFOCUS: u32 = 8;
+pub const WM_SETTEXT: u32 = 0xc;
+pub const WM_PAINT: u32 = 0xf;
+pub const WM_GETTEXT: u32 = 0xd;
+pub const WM_GETTEXTLENGTH: u32 = 0xe;
+pub const WM_SETFONT: u32 = 0x30;
+pub const WM_CLOSE: u32 = 0x10;
+pub const WM_QUIT: u32 = 0x12;
+pub const WM_ERASEBKGND: u32 = 0x14;
 const WM_SHOWWINDOW: u32 = 0x18;
 const WM_NCCREATE: u32 = 0x81;
 const WM_NCDESTROY: u32 = 0x82;
 const WM_NCLBUTTONDOWN: u32 = 0xa1;
-const WM_KEYDOWN: u32 = 0x100;
+pub const WM_KEYDOWN: u32 = 0x100;
 const WM_KEYUP: u32 = 0x101;
-const WM_CHAR: u32 = 0x102;
+pub const WM_CHAR: u32 = 0x102;
 const WM_SYSKEYDOWN: u32 = 0x104;
 const WM_SYSKEYUP: u32 = 0x105;
-const WM_SYSCHAR: u32 = 0x106;
+pub const WM_SYSCHAR: u32 = 0x106;
+pub const WM_COMMAND: u32 = 0x111;
+const WM_SYSCOMMAND: u32 = 0x112;
+const SC_MINIMIZE: usize = 0xf020;
+const SC_CLOSE: usize = 0xf060;
 const WM_TIMER: u32 = 0x113;
 const WM_MOUSEMOVE: u32 = 0x200;
 
-const WS_CHILD: u32 = 0x4000_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_CHILD: u32 = 0x4000_0000;
+pub const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_MAXIMIZEBOX: u32 = 0x1_0000;
+pub const WS_CAPTION: u32 = 0xc0_0000;
 const CW_USEDEFAULT: i32 = i32::MIN;
 const WS_THICKFRAME: u32 = 0x4_0000;
-const WS_DISABLED: u32 = 0x800_0000;
+pub const WS_DISABLED: u32 = 0x800_0000;
+
+const HTMENU: usize = 5;
 
 const CLASSES: usize = 6;
 const EXTRA: usize = 8;
@@ -65,24 +78,31 @@ struct Class {
     name: [u8; 40],
     proc: Proc,
     background: Handle,
+    icon: Handle,
 }
 
 pub struct Window {
     proc: Proc,
+    pub icon: Handle,
     background: Handle,
-    parent: Handle,
+    /// Of a child; the owner of another.
+    pub parent: Handle,
+    /// Which came first.
+    serial: u32,
+    /// WM_SETFONT's.
+    pub font: Handle,
     pub style: u32,
     ex_style: u32,
     instance: usize,
-    id: usize,
+    pub id: usize,
     user: usize,
-    extra: [usize; EXTRA],
+    pub extra: [usize; EXTRA],
     pub menu: Handle,
     pub text: Text,
     /// In the parent's client area, or on the screen.
-    rect: Rect,
+    pub rect: Rect,
     /// What is to be painted, of the client area.
-    invalid: Rect,
+    pub invalid: Rect,
     erase: bool,
     shown: bool,
     destroyed: bool,
@@ -101,9 +121,9 @@ struct Message {
 /// MSG.
 #[repr(C)]
 pub struct Msg {
-    window: Handle,
-    message: u32,
-    w: usize,
+    pub window: Handle,
+    pub message: u32,
+    pub w: usize,
     l: isize,
     time: u32,
     at: [i32; 2],
@@ -129,13 +149,15 @@ pub struct Gui {
     timers: [Timer; TIMERS],
     typed: [u8; 64],
     typed_len: usize,
-    focus: Handle,
+    pub focus: Handle,
+    serial: u32,
+    pub clipboard: Handle,
     capture: Handle,
     pointer: (i32, i32),
     /// MK_LBUTTON, MK_RBUTTON, MK_MBUTTON.
     buttons: usize,
     /// The modifiers of the last key: Shift, Control, Alt.
-    with: [bool; 3],
+    pub with: [bool; 3],
     /// The last key's character, for TranslateMessage.
     char: u32,
     closed: bool,
@@ -168,7 +190,7 @@ pub fn gui() -> *mut Gui {
 }
 
 /// The state, for one look or one change.
-fn g() -> &'static mut Gui {
+pub fn g() -> &'static mut Gui {
     // SAFETY: one thread has windows; no borrow is held over a call of the
     // program's.
     unsafe { &mut *gui() }
@@ -186,10 +208,11 @@ fn now() -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn RegisterClassA(class: *const u8) -> u16 {
     // SAFETY: the caller's WNDCLASSA.
-    let (proc, extra, background, name) = unsafe {
+    let (proc, extra, icon, background, name) = unsafe {
         (
             class.add(8).cast::<Proc>().read_unaligned(),
             class.add(20).cast::<i32>().read_unaligned(),
+            class.add(32).cast::<Handle>().read_unaligned(),
             class.add(48).cast::<Handle>().read_unaligned(),
             bytes(class.add(64).cast::<*const u8>().read_unaligned()),
         )
@@ -206,7 +229,7 @@ pub unsafe extern "system" fn RegisterClassA(class: *const u8) -> u16 {
         missing("user32.dll!RegisterClassA: more than 6 classes");
         return 0;
     };
-    let mut class = Class { name: [0; 40], proc, background };
+    let mut class = Class { name: [0; 40], proc, background, icon };
     class.name[..name.len()].copy_from_slice(name);
     g().classes[n] = class;
     0xc000 + n as u16
@@ -228,7 +251,7 @@ fn system_class(name: &[u8]) -> Option<Class> {
         n if n.eq_ignore_ascii_case(b"static") => (Some(static_text), 16),
         _ => return None,
     };
-    Some(Class { name: [0; 40], proc, background })
+    Some(Class { name: [0; 40], proc, background, icon: 0 })
 }
 
 /// Where a top-level window of that size stands: at whole characters of the
@@ -239,12 +262,28 @@ fn frame(style: u32, (width, height): (i32, i32)) -> Rect {
         return SCREEN;
     }
     let (width, height) = (width.clamp(0, SCREEN.right), height.clamp(0, SCREEN.bottom));
-    let left = (SCREEN.right - width) / 2 & !7;
+    if style & WS_POPUP != 0 {
+        // Whole characters, in the middle.
+        let (width, height) = ((width + 7) & !7, (height + 15) & !15);
+        let left = ((SCREEN.right - width) / 2) & !7;
+        let top = ((SCREEN.bottom - height) / 2) & !15;
+        return Rect::new(left, top, left + width, top + height);
+    }
+    let left = ((SCREEN.right - width) / 2) & !7;
     Rect::new(left, 0, left + width, height)
 }
 
-/// The monitor around a top-level window, in a window's colour.
-fn surround(r: Rect) {
+/// The monitor around a top-level window, in a window's colour; around a
+/// pop-up, its frame.
+fn surround(h: Handle) {
+    let r = client(h);
+    let Some(w) = object::<Window>(h) else { return };
+    if w.style & WS_POPUP != 0 {
+        if w.style & WS_CAPTION == WS_CAPTION {
+            menu::frame(w.rect, w.text.get());
+        }
+        return;
+    }
     let dc = screen((0, 0), SCREEN);
     let face = GetSysColor(15) as i32;
     dc.fill(Rect::new(0, 0, r.left, SCREEN.bottom), face);
@@ -252,24 +291,35 @@ fn surround(r: Rect) {
     dc.fill(Rect::new(r.left, r.bottom, r.right, SCREEN.bottom), face);
 }
 
+/// The rows of a top-level window above its client area: title and menu.
+fn bars(style: u32, menu: bool) -> i32 {
+    let title = if style & WS_CAPTION == WS_CAPTION { title::HEIGHT } else { 0 };
+    title + if menu { menu::BAR } else { 0 }
+}
+
 /// A window's client area on the screen.
-fn client(h: Handle) -> Rect {
+pub fn client(h: Handle) -> Rect {
     let Some(w) = object::<Window>(h) else { return Rect::default() };
     if w.style & WS_CHILD != 0 {
         let parent = client(w.parent);
         return w.rect.moved((parent.left, parent.top));
     }
-    let bar = if w.menu != 0 { menu::BAR } else { 0 };
+    if w.style & (WS_POPUP | WS_CAPTION) == WS_POPUP | WS_CAPTION {
+        // A row and a column of characters around it.
+        let r = w.rect;
+        return Rect::new(r.left + 8, r.top + 16, r.right - 8, r.bottom - 16);
+    }
+    let bar = bars(w.style, w.menu != 0);
     Rect::new(w.rect.left, w.rect.top + bar, w.rect.right, w.rect.bottom)
 }
 
 /// The same, from its own corner.
-fn area(h: Handle) -> Rect {
+pub fn area(h: Handle) -> Rect {
     let r = client(h);
     r.moved((-r.left, -r.top))
 }
 
-fn is_visible(h: Handle) -> bool {
+pub fn is_visible(h: Handle) -> bool {
     let mut h = h;
     while let Some(w) = object::<Window>(h) {
         if w.style & WS_VISIBLE == 0 {
@@ -283,10 +333,28 @@ fn is_visible(h: Handle) -> bool {
     false
 }
 
-fn children(h: Handle) -> impl DoubleEndedIterator<Item = Handle> {
-    all::<Window>().filter(move |&c| {
-        object::<Window>(c).is_some_and(|w| w.parent == h && w.style & WS_CHILD != 0)
+/// The windows that `of` says, in the order they were made.
+fn ordered(of: impl Fn(&Window) -> bool) -> impl Iterator<Item = Handle> {
+    let serial = |h: Handle| object::<Window>(h).map_or(0, |w| w.serial);
+    let next = move |last: u32| {
+        let later = |&h: &Handle| object::<Window>(h).is_some_and(|w| w.serial > last && of(w));
+        all::<Window>().filter(later).min_by_key(|&h| serial(h))
+    };
+    let mut last = 0;
+    core::iter::from_fn(move || {
+        let h = next(last)?;
+        last = serial(h);
+        Some(h)
     })
+}
+
+pub fn children(h: Handle) -> impl Iterator<Item = Handle> {
+    ordered(move |w| w.parent == h && w.style & WS_CHILD != 0)
+}
+
+/// Top-level windows, the upper ones last.
+fn tops() -> impl Iterator<Item = Handle> {
+    ordered(|w| w.style & (WS_CHILD | WS_VISIBLE) == WS_VISIBLE)
 }
 
 #[unsafe(no_mangle)]
@@ -325,8 +393,13 @@ pub unsafe extern "system" fn CreateWindowExA(
         let size = if width == CW_USEDEFAULT { (i32::MAX, i32::MAX) } else { (width, height) };
         frame(style, size)
     };
+    g().serial += 1;
+    let serial = g().serial;
     let h = insert(Window {
+        serial,
+        font: 0,
         proc: class_of.proc,
+        icon: class_of.icon,
         background: class_of.background,
         parent,
         style: style & !WS_VISIBLE,
@@ -371,8 +444,8 @@ pub unsafe extern "system" fn CreateWindowExA(
 pub extern "system" fn DestroyWindow(h: Handle) -> Bool {
     let Some(w) = object::<Window>(h).filter(|w| !w.destroyed) else { return fail(1400) };
     w.destroyed = true;
-    let (top, behind) = (w.style & WS_CHILD == 0, w.parent);
-    let below = if top { None } else { Some(client(h)) };
+    let (child, behind, seen) = (w.style & WS_CHILD != 0, w.parent, is_visible(h));
+    let below = client(h);
     SendMessageA(h, WM_DESTROY, 0, 0);
     while let Some(child) = children(h).find(|&c| object::<Window>(c).is_some_and(|w| !w.destroyed))
     {
@@ -391,9 +464,14 @@ pub extern "system" fn DestroyWindow(h: Handle) -> Bool {
         delete::<menu::Menu>(w.menu);
     }
     delete::<Window>(h);
-    if let Some(r) = below {
+    if child && seen {
         let parent = client(behind);
-        invalidate(behind, r.moved((-parent.left, -parent.top)), true);
+        invalidate(behind, below.moved((-parent.left, -parent.top)), true);
+    } else if seen {
+        uncovered(SCREEN);
+    }
+    if !child && object::<Window>(behind).is_some() {
+        SetFocus(behind);
     }
     TRUE
 }
@@ -428,6 +506,16 @@ fn grow(h: Handle) {
     g().growing = false;
 }
 
+/// What was over this part of the screen is gone: the windows paint it.
+pub fn uncovered(r: Rect) {
+    for h in tops() {
+        surround(h);
+        DrawMenuBar(h);
+        let at = client(h);
+        invalidate(h, r.moved((-at.left, -at.top)), true);
+    }
+}
+
 /// WM_SIZE, with SIZE_MAXIMIZED for a window that fills the monitor.
 fn sized(h: Handle) {
     let r = area(h);
@@ -440,6 +528,9 @@ fn sized(h: Handle) {
 #[unsafe(no_mangle)]
 pub extern "system" fn ShowWindow(h: Handle, how: i32) -> Bool {
     let Some(w) = object::<Window>(h) else { return fail(1400) };
+    if matches!(how, 2 | 6 | 7 | 11) {
+        minimized();
+    }
     let (before, show) = (w.style & WS_VISIBLE != 0, how != 0);
     if before == show {
         return before.into();
@@ -448,6 +539,10 @@ pub extern "system" fn ShowWindow(h: Handle, how: i32) -> Bool {
     let first = !core::mem::replace(&mut w.shown, true);
     let top = w.style & WS_CHILD == 0;
     SendMessageA(h, WM_SHOWWINDOW, show.into(), 0);
+    if !show && top {
+        uncovered(SCREEN);
+        return before.into();
+    }
     if !show {
         let parent = object::<Window>(h).map_or(0, |w| w.parent);
         invalidate(parent, area(parent), true);
@@ -457,7 +552,7 @@ pub extern "system" fn ShowWindow(h: Handle, how: i32) -> Bool {
         SendMessageA(h, WM_ACTIVATE, 1, 0);
         SetFocus(h);
         grow(h);
-        surround(client(h));
+        surround(h);
         DrawMenuBar(h);
     }
     if first {
@@ -513,7 +608,7 @@ pub extern "system" fn SetWindowPos(
             invalidate(parent, old, true);
             invalidate(parent, new, true);
         } else if is_visible(h) {
-            surround(client(h));
+            surround(h);
             DrawMenuBar(h);
             invalidate(h, area(h), true);
             grow(h);
@@ -553,8 +648,8 @@ pub unsafe extern "system" fn GetWindowRect(h: Handle, out: *mut Rect) -> Bool {
     }
 }
 
-/// A window has no frame here: only its menu bar is more than the client
-/// area.
+/// Only a pop-up has a frame here; else the title and the menu bar are all
+/// that is more than the client area.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn AdjustWindowRectEx(
     r: *mut Rect,
@@ -562,9 +657,15 @@ pub unsafe extern "system" fn AdjustWindowRectEx(
     menu: Bool,
     _ex_style: u32,
 ) -> Bool {
-    if menu != 0 && style & WS_CHILD == 0 {
+    if style & (WS_CHILD | WS_POPUP | WS_CAPTION) == WS_POPUP | WS_CAPTION {
         // SAFETY: the caller's RECT.
-        unsafe { (*r).top -= menu::BAR };
+        unsafe {
+            let r = &mut *r;
+            *r = Rect::new(r.left - 8, r.top - 16, r.right + 8, r.bottom + 16);
+        }
+    } else if style & WS_CHILD == 0 {
+        // SAFETY: the caller's RECT.
+        unsafe { (*r).top -= bars(style, menu != 0) };
     }
     TRUE
 }
@@ -647,8 +748,13 @@ pub extern "system" fn SetMenu(h: Handle, menu: Handle) -> Bool {
 #[unsafe(no_mangle)]
 pub extern "system" fn DrawMenuBar(h: Handle) -> Bool {
     let Some(w) = object::<Window>(h) else { return fail(1400) };
-    if w.menu != 0 && is_visible(h) {
-        menu::draw(w);
+    if is_visible(h) && w.style & (WS_CHILD | WS_POPUP) == 0 {
+        if w.style & WS_CAPTION == WS_CAPTION {
+            title::draw(w);
+        }
+        if w.menu != 0 {
+            menu::draw(w);
+        }
     }
     TRUE
 }
@@ -656,7 +762,7 @@ pub extern "system" fn DrawMenuBar(h: Handle) -> Bool {
 // --- Painting -----------------------------------------------------------------------
 
 /// A part of a window, and of its children there, is to be painted.
-fn invalidate(h: Handle, r: Rect, erase: bool) {
+pub fn invalidate(h: Handle, r: Rect, erase: bool) {
     let r = r.and(&area(h));
     if r.is_empty() || !is_visible(h) {
         return;
@@ -683,7 +789,7 @@ pub unsafe extern "system" fn InvalidateRect(h: Handle, r: *const Rect, erase: B
 }
 
 /// The drawing of a window: what shows of it.
-fn visible(h: Handle) -> Rect {
+pub fn visible(h: Handle) -> Rect {
     let mut r = client(h).and(&SCREEN);
     if !is_visible(h) {
         return Rect::default();
@@ -706,8 +812,31 @@ pub extern "system" fn GetDC(h: Handle) -> Handle {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn ReleaseDC(_: Handle, dc: Handle) -> i32 {
+pub extern "system" fn ReleaseDC(h: Handle, dc: Handle) -> i32 {
+    painted_under(h);
     gdi32::DeleteDC(dc)
+}
+
+/// Somebody drew in `h`: the pop-ups over it are drawn again.
+fn painted_under(h: Handle) {
+    let mut over = false;
+    let top = top_of(h);
+    let place = visible(h);
+    for other in tops() {
+        if over && !place.and(&client(other)).is_empty() {
+            surround(other);
+            invalidate(other, area(other), true);
+        }
+        over |= other == top;
+    }
+}
+
+/// The window's top-level one.
+pub fn top_of(mut h: Handle) -> Handle {
+    while let Some(w) = object::<Window>(h).filter(|w| w.style & WS_CHILD != 0) {
+        h = w.parent;
+    }
+    h
 }
 
 /// PAINTSTRUCT.
@@ -733,8 +862,18 @@ pub unsafe extern "system" fn BeginPaint(h: Handle, out: *mut Paint) -> Handle {
     dc
 }
 
+/// What waits to be painted, painted now.
+pub fn update() {
+    let waits = |&h: &Handle| object::<Window>(h).is_some_and(|w| !w.invalid.is_empty());
+    for _ in 0..OBJECTS {
+        let Some(h) = all::<Window>().find(waits) else { return };
+        SendMessageA(h, WM_PAINT, 0, 0);
+    }
+}
+
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn EndPaint(_: Handle, paint: *const Paint) -> Bool {
+pub unsafe extern "system" fn EndPaint(h: Handle, paint: *const Paint) -> Bool {
+    painted_under(h);
     // SAFETY: the caller's PAINTSTRUCT.
     gdi32::DeleteDC(unsafe { (*paint).dc });
     TRUE
@@ -753,7 +892,7 @@ pub extern "system" fn SendMessageA(h: Handle, message: u32, w: usize, l: isize)
     unsafe { proc(h, message, w, l) }
 }
 
-fn post(window: Handle, message: u32, w: usize, l: isize, char: u32) -> bool {
+pub fn post(window: Handle, message: u32, w: usize, l: isize, char: u32) -> bool {
     let g = g();
     if g.count == QUEUE {
         missing("user32.dll: more than 32 messages that wait");
@@ -802,8 +941,8 @@ fn next() -> Message {
         if type_more(0) {
             continue;
         }
-        let paint = |&h: &Handle| object::<Window>(h).is_some_and(|w| !w.invalid.is_empty());
-        if let Some(window) = all::<Window>().find(paint) {
+        let paint = |w: &Window| !w.invalid.is_empty();
+        if let Some(window) = ordered(paint).next() {
             return Message { window, message: WM_PAINT, w: 0, l: 0, char: 0 };
         }
         let now = now();
@@ -813,6 +952,25 @@ fn next() -> Message {
         let due = g.timers.iter().filter(|t| t.every != 0).map(|t| t.due - now).min();
         let due = if part { due.unwrap_or(PATIENCE).min(PATIENCE) } else { due.unwrap_or(-1) };
         waited = !type_more(due) && part;
+    }
+}
+
+/// The next key or movement of the pointer, for a menu that is open:
+/// nothing else happens meanwhile. Escape when the console has gone.
+pub fn wait_event() -> Event {
+    let mut waited = false;
+    loop {
+        let g = g();
+        if g.closed {
+            return event(b"\x1b", true).map_or(Event::Nothing, |e| e.0);
+        }
+        if let Some((event, n)) = event(&g.typed[..g.typed_len], waited) {
+            g.typed.copy_within(n..g.typed_len, 0);
+            g.typed_len -= n;
+            return event;
+        }
+        let part = g.typed_len > 0;
+        waited = !type_more(if part { PATIENCE } else { -1 }) && part;
     }
 }
 
@@ -847,23 +1005,34 @@ fn type_more(wait: i64) -> bool {
     true
 }
 
-/// The window at a place of the screen, and whether on its menu bar.
-fn at(p: (i32, i32)) -> (Handle, bool) {
-    let top = |&h: &Handle| object::<Window>(h).is_some_and(|w| w.style & WS_CHILD == 0);
-    let Some(mut h) = all::<Window>().rev().filter(top).find(|&h| is_visible(h)) else {
-        return (0, false);
-    };
+/// The window at a place of the screen, and what is there if it is not its
+/// client area: HTMENU, or as `title` says.
+fn at(p: (i32, i32)) -> (Handle, usize) {
+    let Some(mut h) = tops().last() else { return (0, 0) };
     if !client(h).has(p) {
-        return (h, true);
+        let title =
+            object::<Window>(h).is_some_and(|w| w.style & (WS_POPUP | WS_CAPTION) == WS_CAPTION);
+        let hit = if title && p.1 < title::HEIGHT { title::hit(p) } else { HTMENU };
+        return (h, hit);
     }
-    while let Some(c) = children(h).rev().find(|&c| is_visible(c) && client(c).has(p)) {
+    while let Some(c) = children(h).filter(|&c| is_visible(c) && client(c).has(p)).last() {
         // HTTRANSPARENT: what only shows something lets the pointer through.
         if SendMessageA(c, 0x84, 0, 0) == -1 {
             break;
         }
         h = c;
     }
-    (h, false)
+    (h, 0)
+}
+
+/// Moves the pointer that is seen: where it is now.
+pub fn point((x, y): (i32, i32)) -> (i32, i32) {
+    let p = (x.clamp(0, SCREEN.right - 1), y.clamp(0, SCREEN.bottom + 15));
+    g().pointer = p;
+    let mut block: Block = [0; 18];
+    (block[0], block[1]) = p;
+    gdi32::gui(POINTER, &mut block, null(), 0);
+    p
 }
 
 /// Posts the messages of a key or of the pointer.
@@ -877,16 +1046,13 @@ fn happened(event: Event) {
             let (down, up) =
                 if system { (WM_SYSKEYDOWN, WM_SYSKEYUP) } else { (WM_KEYDOWN, WM_KEYUP) };
             let l = 1 | isize::from(extended) << 24 | isize::from(alt) << 29;
-            let focus = g.focus;
+            let focus = if g.focus != 0 { g.focus } else { tops().last().unwrap_or(0) };
             post(focus, down, code.into(), l, char);
             post(focus, up, code.into(), l | 3 << 30, 0);
         }
         Event::Pointer { buttons, x, y, pressed } => {
-            let p = (x.clamp(0, SCREEN.right - 1), y.clamp(0, SCREEN.bottom + 15));
-            g.pointer = p;
-            let mut block: Block = [0; 18];
-            (block[0], block[1]) = p;
-            gdi32::gui(POINTER, &mut block, null(), 0);
+            let p = point((x, y));
+            let g = self::g();
             let (mut message, mask) = match buttons & 0x63 {
                 0 => (0x201, 1),
                 1 => (0x207, 0x10),
@@ -899,14 +1065,17 @@ fn happened(event: Event) {
                 message += u32::from(!pressed);
             }
             let with = 4 * usize::from(buttons & 4 != 0) + 8 * usize::from(buttons & 16 != 0);
-            let (mut window, mut bar) = at(p);
+            let (mut window, mut hit) = at(p);
             if g.capture != 0 {
-                (window, bar) = (g.capture, false);
+                (window, hit) = (g.capture, 0);
             }
-            if bar {
+            if hit != 0 {
                 if message == 0x201 {
-                    post(window, WM_NCLBUTTONDOWN, 5, (p.0 | p.1 << 16) as isize, 0); // HTMENU
+                    post(window, WM_NCLBUTTONDOWN, hit, (p.0 | p.1 << 16) as isize, 0);
                 }
+                return;
+            }
+            if object::<Window>(window).is_some_and(|w| w.style & WS_DISABLED != 0) {
                 return;
             }
             let r = client(window);
@@ -1000,11 +1169,59 @@ pub extern "system" fn DefWindowProcA(h: Handle, message: u32, w: usize, l: isiz
             DestroyWindow(h);
             0
         }
+        WM_SYSKEYDOWN if w == 0x73 => {
+            post(h, WM_SYSCOMMAND, SC_CLOSE, 0, 0); // Alt+F4
+            0
+        }
+        WM_NCLBUTTONDOWN if w == title::HTCLOSE => {
+            if closes() {
+                SendMessageA(h, WM_SYSCOMMAND, SC_CLOSE, l);
+            }
+            0
+        }
+        WM_SYSCOMMAND => {
+            match w & 0xfff0 {
+                SC_CLOSE => _ = SendMessageA(h, WM_CLOSE, 0, 0),
+                SC_MINIMIZE => minimized(),
+                _ => {}
+            }
+            0
+        }
         WM_SYSCHAR | WM_NCLBUTTONDOWN if window.menu != 0 => {
             missing("user32.dll: opening a menu");
             0
         }
+        WM_SETFONT => {
+            window.font = w;
+            0
+        }
+        WM_GETTEXTLENGTH => window.text.get().len() as isize,
+        // SAFETY: the sender's buffer.
+        WM_GETTEXT => unsafe { ansi::narrow(window.text.get(), l as *mut u8, w) as isize },
         _ => 0,
+    }
+}
+
+/// A program that minimizes its window: there is nothing else to show, and
+/// nobody could bring it back.
+fn minimized() {
+    missing("user32.dll: a minimized window (it stays)");
+}
+
+/// The title's button is held down: whether it is let go there.
+fn closes() -> bool {
+    loop {
+        title::button(at(g().pointer).1 == title::HTCLOSE);
+        if let Event::Pointer { buttons, x, y, pressed } = wait_event() {
+            let on = at(point((x, y))).1 == title::HTCLOSE;
+            if buttons & 0x63 == 0 && !pressed {
+                g().buttons &= !1;
+                title::button(false);
+                return on;
+            }
+        } else if g().closed {
+            return false;
+        }
     }
 }
 
@@ -1058,10 +1275,39 @@ pub unsafe extern "system" fn GetKeyboardState(out: *mut u8) -> Bool {
     TRUE
 }
 
-/// Icons and pointers are not drawn: a handle that is one.
+/// The system's icons are not drawn; a program's own is in its title bar.
 #[unsafe(no_mangle)]
-pub extern "system" fn LoadIconA(_: usize, _: *const u8) -> Handle {
-    0x7f01
+pub extern "system" fn LoadIconA(module: usize, name: *const u8) -> Handle {
+    if module == 0 {
+        return 0x7f01;
+    }
+    let id = name as usize;
+    let icon = if id <= 0xffff { title::load(module, id) } else { None };
+    icon.unwrap_or_else(|| {
+        missing("user32.dll!LoadIconA: no icon of 16 by 16 and 16 colours under that number");
+        0x7f01
+    })
+}
+
+/// What the sizes here are; a window has no border.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetSystemMetrics(what: i32) -> i32 {
+    match what {
+        0 | 16 | 61 => SCREEN.right, // the screen, a maximized window
+        1 | 62 => SCREEN.bottom,
+        17 => SCREEN.bottom - title::HEIGHT, // ... its client area
+        4 => title::HEIGHT,
+        15 => menu::BAR,
+        5 | 6 | 7 | 8 | 32 | 33 | 45 | 46 | 92 => 0, // borders
+        19 | 80 => 1,                                // a mouse, one monitor
+        23 => 0,                                     // its buttons are not swapped
+        43 => 3,
+        49 | 50 => 16,
+        _ => {
+            missing("user32.dll!GetSystemMetrics: another one");
+            0
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1133,40 +1379,6 @@ pub unsafe extern "system" fn UnionRect(out: *mut Rect, a: *const Rect, b: *cons
 
 // --- Controls ---------------------------------------------------------------------------
 
-/// A line of text on the window's background.
-fn line(h: Handle, w: &Window) {
-    let r = client(h);
-    let dc = screen((r.left, r.top), visible(h));
-    let face = GetSysColor(15) as i32;
-    dc.fill(area(h), face);
-    dc.text((0, 0), w.text.get(), 0, face);
-}
-
-/// A control that shows its text, and lets the pointer through.
-fn shows(h: Handle, message: u32, w: usize, l: isize) -> isize {
-    let Some(window) = object::<Window>(h) else { return 0 };
-    match message {
-        0x84 => -1,
-        WM_PAINT => {
-            window.invalid = Rect::default();
-            window.erase = false;
-            line(h, window);
-            0
-        }
-        WM_SETTEXT => {
-            // SAFETY: the sender's string.
-            window.text = Text::new(unsafe { bytes(l as *const u8) });
-            invalidate(h, area(h), true);
-            1
-        }
-        _ => DefWindowProcA(h, message, w, l),
-    }
-}
-
-unsafe extern "system" fn static_text(h: Handle, message: u32, w: usize, l: isize) -> isize {
-    shows(h, message, w, l)
-}
-
 /// The status bar: one row at the bottom of its parent, wherever it is put.
 unsafe extern "system" fn status_bar(h: Handle, message: u32, w: usize, l: isize) -> isize {
     const SB_SETTEXTA: u32 = 0x401;
@@ -1184,44 +1396,39 @@ unsafe extern "system" fn status_bar(h: Handle, message: u32, w: usize, l: isize
     }
 }
 
-// --- Dialogs and what is not there yet -----------------------------------------------------
+// --- The clipboard: this program's alone ---------------------------------------------------
 
-macro_rules! gaps {
-    ($($name:ident($($arg:ty),*) -> $value:expr;)*) => {
-        $(#[unsafe(no_mangle)]
-        pub extern "system" fn $name($(_: $arg),*) -> isize {
-            missing(concat!("user32.dll!", stringify!($name)));
-            $value
-        })*
-    };
-}
-
-gaps! {
-    CheckDlgButton(Handle, i32, u32) -> 0;
-    CloseClipboard() -> 0;
-    DefDlgProcA(Handle, u32, usize, isize) -> 0;
-    EmptyClipboard() -> 0;
-    GetDlgItemTextA(Handle, i32, *mut u8, i32) -> 0;
-    IsDialogMessageA(Handle, *mut u8) -> 0;
-    IsDlgButtonChecked(Handle, i32) -> 0;
-    OpenClipboard(Handle) -> 0;
-    SendDlgItemMessageA(Handle, i32, u32, usize, isize) -> 0;
-    SetClipboardData(u32, Handle) -> 0;
-    WinHelpA(Handle, *const u8, u32, usize) -> 0;
-}
-
-/// Said on the console until it is a window.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn MessageBoxA(
-    _: Handle,
-    text: *const u8,
-    _title: *const u8,
-    _kind: u32,
-) -> i32 {
-    // SAFETY: the caller's string.
-    let text = unsafe { bytes(text) };
-    missing(core::str::from_utf8(&text[..text.len().min(120)]).unwrap_or("a message box"));
-    1 // IDOK
+pub extern "system" fn OpenClipboard(_: Handle) -> Bool {
+    TRUE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn CloseClipboard() -> Bool {
+    TRUE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn EmptyClipboard() -> Bool {
+    // SAFETY: the block a program gave to the clipboard, or null.
+    unsafe { ansi::GlobalFree(core::mem::take(&mut g().clipboard) as *mut u8) };
+    TRUE
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn SetClipboardData(_: u32, data: Handle) -> Handle {
+    EmptyClipboard();
+    g().clipboard = data;
+    data
+}
+
+/// (There is no WinHlp32.exe.)
+#[unsafe(no_mangle)]
+pub extern "system" fn WinHelpA(_: Handle, _: *const u8, what: u32, _: usize) -> Bool {
+    if what != 2 {
+        missing("user32.dll!WinHelpA"); // but HELP_QUIT
+    }
+    FALSE
 }
 
 // --- comdlg32 and comctl32 ---------------------------------------------------------------

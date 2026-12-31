@@ -16,7 +16,7 @@ use crate::COLUMNS;
 use crate::font;
 use crate::picture::{self, GLYPH, Picture, SOLID};
 use crate::vt::{self, Screen};
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 480;
@@ -244,10 +244,11 @@ pub fn draw(screen: &Screen, y: usize, cursor_on: bool, line: &Line) {
 }
 
 /// Draws a row of a program's picture behind the line's head, as `draw`
-/// does the text's and under the same rules. `tile` reads the pool's word
-/// of that number: 16 for each tile.
+/// does the text's and under the same rules. `tile` reads a row of a tile's
+/// pixels, by the tile and the row. There are 59 cycles for each of the 80
+/// tiles.
 #[inline(always)]
-pub fn draw_picture(screen: &Screen, y: usize, line: &Line, tile: impl Fn(usize) -> u32) {
+pub fn draw_picture(screen: &Screen, y: usize, line: &Line, tile: impl Fn(u32, usize) -> u32) {
     let Some(p) = Picture::of(screen) else { return };
     let row = y / font::HEIGHT * (picture::COLUMNS / 2);
     let y_in = y % font::HEIGHT;
@@ -256,16 +257,33 @@ pub fn draw_picture(screen: &Screen, y: usize, line: &Line, tile: impl Fn(usize)
         return;
     };
     let Some(font) = font::ROWS.get(y_in) else { return };
-    let (words, _) = line.split_at(HEAD).1.as_chunks::<8>();
-    for (two, words) in map.iter().zip(words) {
-        let two = two.load(Relaxed);
-        let (left, right) = words.split_at(4);
-        for (entry, words) in [(two & 0xffff, left), (two >> 16, right)] {
-            if let Some(words) = words.first_chunk::<4>() {
-                paint_tile(&p, font, entry, y_in, words, &tile);
-            }
+    let words = line.split_at(HEAD).1.as_chunks::<4>().0.as_chunks::<2>().0;
+    let draw = |entry: u32, words: &[AtomicU32; 4]| {
+        let [a, b, c, d] = words;
+        let two = |n: u32| p.pairs[(n & 0xff) as usize].load(Relaxed);
+        if entry & u32::from(GLYPH) != 0 {
+            let colours = p.colours[(entry >> 8 & 127) as usize].load(Relaxed);
+            paint(colours, font[(entry & 0xff) as usize].load(Relaxed).into(), words);
+        } else if entry & u32::from(SOLID) != 0 {
+            let two = two((entry & 15) * 0x11);
+            a.store(two, Relaxed);
+            b.store(two, Relaxed);
+            c.store(two, Relaxed);
+            d.store(two, Relaxed);
+        } else {
+            let row = tile(entry, y_in);
+            a.store(two(row), Relaxed);
+            b.store(two(row >> 8), Relaxed);
+            c.store(two(row >> 16), Relaxed);
+            d.store(two(row >> 24), Relaxed);
         }
+    };
+    for (two, [left, right]) in map.iter().zip(words) {
+        let two = two.load(Relaxed);
+        draw(two & 0xffff, left);
+        draw(two >> 16, right);
     }
+    const { assert!(picture::COLUMNS * font::WIDTH == WIDTH) };
     let Some((x, rows)) = p.pointer(y) else { return };
     for n in 0..8 {
         if rows >> (7 - n) & 1 != 0
@@ -278,39 +296,6 @@ pub fn draw_picture(screen: &Screen, y: usize, line: &Line, tile: impl Fn(usize)
             word.store(rest | pixel << shift, Relaxed);
         }
     }
-}
-
-/// A tile's eight pixels in one row.
-#[inline(always)]
-fn paint_tile(
-    p: &Picture<'_>,
-    font: &[AtomicU8; 256],
-    entry: u32,
-    y: usize,
-    [a, b, c, d]: &[AtomicU32; 4],
-    tile: impl Fn(usize) -> u32,
-) {
-    const ALL: u32 = 0x1111_1111;
-    let row = if entry & u32::from(SOLID | GLYPH) == u32::from(SOLID) {
-        let two = p.pairs[((entry & 15) * 0x11) as usize & 0xff].load(Relaxed);
-        a.store(two, Relaxed);
-        b.store(two, Relaxed);
-        c.store(two, Relaxed);
-        d.store(two, Relaxed);
-        return;
-    } else if entry & u32::from(GLYPH) != 0 {
-        let colours = p.colours[(entry >> 8) as usize & 127].load(Relaxed);
-        let bits = font[entry as usize & 0xff].load(Relaxed);
-        let (fg, bg) = ((colours & 15) * ALL, (colours >> 4 & 15) * ALL);
-        bg ^ (fg ^ bg) & p.masks[usize::from(bits)].load(Relaxed)
-    } else {
-        tile(entry as usize * font::HEIGHT + y)
-    };
-    let two = |n: u32| p.pairs[(row >> n) as usize & 0xff].load(Relaxed);
-    a.store(two(0), Relaxed);
-    b.store(two(8), Relaxed);
-    c.store(two(16), Relaxed);
-    d.store(two(24), Relaxed);
 }
 
 /// A cell's eight pixels by the lowest bits of `bits`.
