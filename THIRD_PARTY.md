@@ -239,6 +239,7 @@ licensed GPL-2.0 only (the DRM core's) was read.
 | stories260K (a TinyStories language model), ggml-org's GGUF conversion | `tinyllamas/stories260K.gguf` at commit `499bc8821c6b12b4e53c5bffcb21ec206f212d81` of huggingface.co/ggml-org/models-moved (SHA-256 `270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d`, Hugging Face's LFS object id for the file, and what the download measured) | huggingface.co/ggml-org/models-moved, a conversion of Andrej Karpathy's model (huggingface.co/karpathy/tinyllamas, `stories260K/`: 260K parameters with its own 512-token tokenizer) | MIT (the karpathy/tinyllamas repository's licence; ggml-org's repository states none of its own for the converted file) | Not in the repository: xtask fetches it on first use into `target/prebuilt/stories260k/` (`PREBUILT` in xtask, checksum checked) and ships it unmodified as `/lx/stories260K.gguf` in `lx_llama_vulkan`; `cargo xtask lx-expect` gives the same file to `llama_test` on the host. Weights and vocabulary only: 292,800 f32 parameters, 1.2 MB. |
 | shared-mime-info (`update-mime-database`) | Ubuntu 26.04 package `shared-mime-info` 2.4-5 | GPL-2.0+ | xtask runs it on the assembled Linux root "gtk3" to make the MIME database's `mime.cache` from the package's XML (what the package's installation does); the generated cache is shipped, the tool is not. |
 | rp2350sim (akhenakh) | commit `1587281e62e7fea244b7b2e253374d15c1f619c4` (Go module `v0.9.1-0.20261223213924-1587281e62e7`, `h1:ZRlEIFNOx0aDAfUzgH9cHQSgXk+vCPVugDsfSsLTHDo=` in Go's checksum database), with the Go modules its `go.sum` pins | github.com/akhenakh/rp2350sim | Apache-2.0 (its modules: Apache-2.0, BSD-style and MIT) | The RP2350 emulator of `cargo xtask micro-test --rp2350`, and `micro-demo`, which build it into `target/prebuilt` with `xtask/rp2350sim/hstx-pace.patch`, `cyw43.patch`, `ble-keyboard.patch` and `flash.patch` (gala's changes to it, Apache-2.0 as it is); run as a separate program, nothing of it ends up in gala. |
+| ACPICA's ASL compiler (`iasl`) | Ubuntu package `acpica-tools` 20230628 | GPL-2.0 / BSD-3-Clause / Intel's ACPICA licence (dual) | Compiles gala's own ASL test tables (`kernel/aml/fixtures/*.asl`, written for gala) into the `.aml` beside them, and may disassemble a machine's tables to read them; run as a separate program by hand, its output is a table of gala's own source, and no ACPICA source was read for the interpreter (CLEAN_ROOM.md). QEMU's and OVMF's generated tables are not stored in the repository: they are built from GPL code, so the host tests use only gala's own ASL and the boot scenarios run the interpreter on the tables the VM's firmware gives. |
 
 ## Written from third-party specifications (no code copied)
 
@@ -293,6 +294,21 @@ licensed GPL-2.0 only (the DRM core's) was read.
   `f74bbf03d508791629f3b0ba37926851a7c5cd78f4fc069e7a270447d82c48dd`),
   BSD-2-Clause, Copyright (c) 2018-2026 Frederic Cambus; the licence is
   in `micro/font/LICENSE`, and the notice in the file's own header.
+- gala's AML interpreter (`kernel/aml`, ARCHITECTURE "ACPI: the AML
+  interpreter"): the ACPI Specification 6.5 (UEFI Forum), chapters 5
+  (the namespace, operation regions, device configuration), 6 (_PRT,
+  _CRS/_PRS/_SRS and their resource descriptors, _STA, _INI) and 19-20
+  (ASL's operators and AML's encoding); Microsoft's "How to Identify the
+  Windows Version in ACPI by Using _OSI" for the strings gala answers.
+  No ACPICA, Linux, BSD or Windows ACPI code read (CLEAN_ROOM.md).
+  The kernel's ACPI power and events (`kernel/src/acpi`,
+  `kernel/aml/src/power.rs`, `kernel/aml/fixtures/power.asl`): chapters
+  4 (PM1 event and control registers, GPE0, SCI_EN, SLP_TYP/SLP_EN), 5
+  (the FADT, the event programming model, Notify's values), 7 (`\_S5`,
+  `_PTS`, `_TTS`), 9 (the lid) and 10 (`_BIF`, `_BIX`, `_BST`, `_PSR`);
+  Microsoft's documentation of SYSTEM_POWER_STATUS, GetSystemPowerStatus,
+  CallNtPowerInformation, SYSTEM_BATTERY_STATE, ExitWindowsEx and the
+  power button's default action.
 
 - gala's RDP server (`user/rdpsrv`, ARCHITECTURE "The RDP server") and
   the kernel's NTLMv2 check (`kernel/src/nt/accounts.rs`,

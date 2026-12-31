@@ -32,6 +32,16 @@ const RESERVED_KINDS: &[&str] = &[
     ">::resize",
     ">::grow_one",
     ">::grow",
+    // The same growths when the compiler did not inline them: a debug
+    // build shares one copy of a generic between the crates that use it
+    // (the kernel and `aml`), so `TryVec::try_extend_from_slice`,
+    // `Vec::resize` and `extend` after `try_reserve` call the outlined
+    // `extend_from_slice`, `reserve` or `Extend::extend` instead of the
+    // parts above. kernel/clippy.toml bans calling `extend_from_slice`
+    // and `reserve` directly, so such a call is one of those.
+    ">::extend_from_slice",
+    ">::reserve",
+    ">::extend::<>",
     // `Vec::insert` itself: kernel/clippy.toml bans it outside
     // `TryVec::try_insert`, which reserves first, so a call to it in a
     // kernel function is that method inlined.
@@ -90,8 +100,14 @@ pub struct Finding {
     pub excused: bool,
 }
 
-/// Whether `f` (demangled) is the kernel's own code: a `kernel::` path, an
-/// inherent method of a kernel type or a kernel trait's method. Generic
+/// gala's own crates linked into the kernel, built under kernel/clippy.toml
+/// and audited as the kernel is: a call into one is followed to its own
+/// calls, not judged as library code.
+const OWN_CRATES: &[&str] = &["kernel", "aml"];
+
+/// Whether `f` (demangled) is the kernel's own code (`OWN_CRATES`): a
+/// `kernel::` path, an inherent method of a kernel type or a kernel
+/// trait's method. Generic
 /// library code instantiated with kernel types (`RawVec<kernel::..>`) is
 /// library code. `TryVec`'s methods count as library code that cannot
 /// abort (they reserve first).
@@ -99,7 +115,9 @@ fn is_kernel(f: &str) -> bool {
     if f.contains("TryVec") {
         return false;
     }
-    if f.starts_with("kernel::") || f.starts_with("<kernel::") {
+    if OWN_CRATES.iter().any(|c| {
+        f.strip_prefix('<').unwrap_or(f).strip_prefix(c).is_some_and(|r| r.starts_with("::"))
+    }) {
         return true;
     }
     // `<Type as kernel::Trait>::method`: the `as` at nesting depth 1.
@@ -108,7 +126,16 @@ fn is_kernel(f: &str) -> bool {
         match c {
             '<' => depth += 1,
             '>' => depth -= 1,
-            ' ' if depth == 1 && f[i..].starts_with(" as kernel::") => return true,
+            ' ' if depth == 1
+                && OWN_CRATES.iter().any(|c| {
+                    f[i..]
+                        .strip_prefix(" as ")
+                        .and_then(|r| r.strip_prefix(c))
+                        .is_some_and(|r| r.starts_with("::"))
+                }) =>
+            {
+                return true;
+            }
             _ => {}
         }
     }
@@ -299,5 +326,16 @@ ffffffff80001065:\tret
         assert!(RESERVED_KINDS.iter().any(|k| kind("<alloc::vec::Vec<u8>>::insert").contains(k)));
         assert!(!is_kernel("<alloc::vec::Vec<u8> as kernel::mm::heap::TryVec<u8>>::try_push"));
         assert_eq!(kind("<alloc::vec::Vec<u16> as core::clone::Clone>::clone"), "<>::clone");
+        // gala's AML interpreter is audited as the kernel is; a crate whose
+        // name only starts like it is not.
+        assert!(is_kernel("<aml::interp::Interpreter<kernel::acpi::platform::Kernel>>::flag"));
+        assert!(is_kernel("aml::mem::try_box::<aml::value::Value>"));
+        assert!(is_kernel("<u8 as aml::x::Trait>::f"));
+        assert!(!is_kernel("amlx::f"));
+        assert!(!is_kernel("<alloc::vec::Vec<aml::value::Value>>::clone"));
+        // The outlined growths a debug build shares between the crates.
+        for c in ["<alloc::vec::Vec<u8>>::extend_from_slice", "<alloc::vec::Vec<u32>>::reserve"] {
+            assert!(RESERVED_KINDS.iter().any(|k| kind(c).contains(k)), "{c}");
+        }
     }
 }

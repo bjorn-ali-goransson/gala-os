@@ -549,7 +549,8 @@ once:
   4 GiB (`memory.rs`).
 - **ACPI** (`acpi.rs`): an RSDP (revision 2), an XSDT, a MADT with one
   local APIC per processor and a FADT whose PM timer is port 0x608, 32
-  bits. No DSDT (gala interprets no AML). Host tests parse them with the
+  bits. No DSDT: the kernel loads no AML there (`acpi: no DSDT or SSDT:
+  no AML`; "ACPI in the kernel"). Host tests parse them with the
   kernel's own `boot::acpi`.
 - **The ports** (`devices.rs`): COM1 (the kernel's log, to galavm's
   standard output; the line status always ready), QEMU's isa-debug-exit
@@ -3220,6 +3221,260 @@ the call is missing.
   there) -- and GetSystemFirmwareTable then answers as it does for a
   provider nobody has.
 
+## ACPI: the AML interpreter
+
+The firmware describes the machine's devices, their interrupt routing
+and how to switch it off in ACPI Machine Language (AML): byte code in
+the DSDT and the SSDTs that the operating system interprets. gala's
+interpreter is its own (`kernel/aml`, a crate of its own like
+`kernel/wpa`, so that it runs as host unit tests), written from the
+ACPI 6.5 specification alone (CLEAN_ROOM.md): chapter 5 for the
+namespace and its search rules (5.3), chapter 19 for what each operator
+does and chapter 20 for the encoding.
+
+- **Why its own, and not rust-osdev's `acpi`/`aml` crates**: those
+  allocate infallibly (`Vec::push`, `Box::new`, `Arc`) and panic on
+  states a table can reach, which the kernel's rules forbid (fallible
+  allocation, no panic on a table's bytes); wrapping them would not
+  change either. An own interpreter also gives the observability gala
+  asks for -- every error names the table, the byte offset and the
+  method it stopped in -- and limits (steps, depth) that end any table's
+  method instead of hanging the boot.
+- **The shape** (`interp.rs`): it executes from the bytes, without an
+  intermediate tree. `load_table` runs a definition block's top-level
+  terms, which build the namespace (`namespace.rs`, an arena of nodes
+  with a free list, at most 65536); a method's body stays in its table's
+  copy and is interpreted when called (`evaluate`, `evaluate_node`).
+  Values (`value.rs`) are Integer, String, Buffer, Package and Ref; a
+  reference names a namespace node, a method frame's local or argument
+  (with the frame's serial, so a reference that outlived its frame reads
+  as `StaleReference`, not another frame's slot) or a temporary, plus up
+  to four Index steps into packages and buffers. Integers are 32 bits for
+  a table of revision 1 (QEMU's DSDTs) and 64 otherwise (5.2.11.1).
+- **What it covers**: Scope, Device, Processor, PowerResource,
+  ThermalZone, Method (serialized or not), Name, Alias, External, Package
+  and VarPackage, Buffer, OperationRegion, Field, IndexField, BankField
+  (each with its access type, lock and update rule), the Create*Field
+  operators, If/Else/While/Break/Continue/Return/Noop, every arithmetic,
+  logical, shift and bit operator, the conversions (ToInteger, ToBuffer,
+  ToString, ToHexString, ToDecimalString, ToBCD/FromBCD) and the implicit
+  conversions of Store and of operands (19.3.5), Store/CopyObject,
+  Concatenate and ConcatenateResTemplate, Mid, Match, DerefOf, Index,
+  RefOf, CondRefOf, SizeOf, ObjectType, Notify, Mutex/Acquire/Release
+  (one thread runs AML at a time, so an Acquire always succeeds and
+  counts), Event/Signal/Wait/Reset, Sleep and Stall (through the
+  platform, bounded), Fatal, Debug. Not supported (each an
+  `Unsupported` error naming it): Load, LoadTable, Unload and
+  DataTableRegion (no firmware gala has met uses them at boot).
+- **Operation regions** reach the hardware through the `Platform` trait
+  (`platform.rs`): `read`/`write` of an address space (SystemMemory,
+  SystemIO, PCI_Config with the device's segment, bus, device and
+  function from its `_SEG`, `_BBN` and `_ADR`, cached per region) and
+  width, plus time. The kernel's platform is the machine's; the host
+  tests' is a model with a map of bytes that logs every access. A space
+  the platform refuses (EmbeddedControl, SMBus, ...) is an `Access`
+  error for that field access alone.
+- **Windows' answers** (`osi.rs`): `\_OSI` says yes to every Windows
+  string Microsoft documents for Windows 11 ("Windows 2000" to "Windows
+  2022", learn.microsoft.com "How to Identify the Windows Version in
+  ACPI by Using _OSI"; Ones, 0xFFFFFFFF in a revision 1 table) and no to
+  every other string, "Linux" included, as Windows does; `\_OS` is
+  "Microsoft Windows NT" and `\_REV` 2. Every query is kept (the last 24)
+  with its answer, for the boot log.
+- **Device initialization** (`devices.rs`, ACPI 6.5 6.5.1): `\_SB._INI`
+  first, then a walk of the namespace from the root in which a device's
+  `_STA` decides (absent: 0x0F) whether its `_INI` runs and whether its
+  children are visited (present or functioning). `pci_routing` reads a
+  PCI root bridge's `_PRT` (6.2.13) and `pci_irq` resolves one entry: a
+  GSI as it stands, or a link device's interrupt from its `_CRS`, after
+  choosing the first of its `_PRS` with `_SRS` when it has none (6.2.16,
+  6.4.2.1 and 6.4.3.6 for the IRQ and Extended Interrupt descriptors).
+- **Power devices** (`power.rs`, chapters 9 and 10): `battery_info`
+  reads `_BIX` (its revision first) or else `_BIF` into one shape
+  (unit, design and last-full capacities, design voltage, warning and
+  low), `battery_status` `_BST` (state, rate, remaining, voltage),
+  `power_source` an adapter's `_PSR`, `lid_open` `_LID`; a package of
+  the wrong shape is a `WrongType` error with its place. Host-tested on
+  gala's own SSDT (`fixtures/power.asl`), which the boot scenarios give
+  QEMU too.
+- **Limits** (`Limits`, per evaluation): 2,000,000 steps, 32 nested
+  terms, 10 nested calls, 100,000 iterations of one While, a Sleep of at
+  most 2 s and a Stall of at most 1 ms (a longer one is cut to that). An
+  object (string, buffer, package) is at most 1 MiB.
+  Reaching a limit is an error, `StepBudget`, `TooDeep` or `LoopLimit`,
+  that unwinds the evaluation and leaves the namespace as it was at that
+  point.
+- **Its stack**: the interpreter recurses through its terms. The
+  deepest evaluation its limits allow takes about 56 KiB built at
+  opt-level 1 (the crate is built so in test builds too,
+  `[profile.dev.package.aml]`), measured by `the_limits_fit_a_kernel_stack`
+  on 64 KiB, a kernel thread's whole stack; the kernel runs it on a
+  thread of its own with twice that ("ACPI in the kernel").
+- **Errors and recovery**: an error is `Error { kind, table, offset,
+  method }` and prints as `<kind> at <table>+0x<offset> in <method
+  path>`. Loading keeps going: a top-level term that fails is skipped to
+  the end of its PkgLength (a Scope, Device or Method whose body is
+  broken costs only that body), and the load's summary counts the
+  errors. The last 8 errors are kept for the state dump, with the count
+  of all of them, the methods run and the most steps one evaluation
+  took. Notify calls are queued (at most 64; the overflow counted) for
+  the kernel to act on after the evaluation.
+- **Invariants**: no panic on a table's bytes -- every read is
+  bounds-checked, arithmetic wraps as AML's does, and
+  `mutated_tables_never_panic` loads and runs fixtures with random bytes
+  changed; every allocation is fallible (`TryPush`, `try_reserve`; the
+  kernel's clippy bans apply to the crate); no `unsafe`
+  (`forbid(unsafe_code)`).
+- **Tests** (`cargo test -p aml`, part of `cargo xtask test`): the
+  fixtures in `kernel/aml/fixtures/` are gala's own ASL, compiled with
+  ACPICA's `iasl` as a tool (`iasl -p <name> <name>.asl` in that
+  directory; the `.aml` is checked in beside its source): `ops` (the
+  operators, conversions and references), `regions` (fields of every
+  kind against the model), `devices` (the `_STA`/`_INI` order), `prt` (a
+  `_PRT` through a link device with `_PRS`/`_SRS`, as QEMU's i440fx
+  machine has). QEMU's own generated tables are not stored (see
+  THIRD_PARTY.md): the boot scenarios run the interpreter on them.
+
+### ACPI in the kernel
+
+The kernel's side (`kernel/src/acpi`, x86-64 and aarch64; ROADMAP HW
+step 5): what the firmware's AML says, read once at boot after PCI
+configuration space is reachable and before the drivers that need the
+routing (`acpi` boot phase).
+
+- **At boot** (`acpi::init`): the FADT's power fields
+  (`boot::acpi::parse_fadt_power`, ACPI 6.5 5.2.9: the DSDT, SCI_INT,
+  SMI_CMD/ACPI_ENABLE, the PM1 event and control blocks, GPE0, the reset
+  register when RESET_REG_SUP says it works; an X_ block supersedes its
+  legacy port) logged as one `acpi: FADT ...` line; the DSDT and every
+  SSDT the root table lists copied to the heap in load order
+  (`read_definition_blocks`); the `acpi` thread started, which loads
+  them, evaluates `\_PIC` (1, the APIC, on x86-64; 3, the GIC, on
+  aarch64) before anything reads `_PRT` (5.8.1), initializes the devices
+  (`_STA`/`_INI`), logs the `_OSI` strings the firmware asked with
+  gala's answers, and reads every PCI root bridge's (PNP0A08/PNP0A03)
+  `_PRT` with its `_BBN`, each link device resolved once (`_CRS`, or
+  `_PRS` and `_SRS` when none is set). The boot waits for it. `acpi=off`
+  stops after the FADT (no AML).
+- **The thread owns the interpreter** (an `aml::Interpreter` with the
+  kernel's platform, `acpi::platform::Kernel`): other threads hand it
+  work (`acpi::call`, a slot of 8 in a queue, the caller waiting until
+  it is done) and never touch the interpreter themselves, so AML runs on
+  one thread at a time (which is what makes Acquire on an AML Mutex
+  always succeed) and on its 124 KiB stack (`sched::spawn_with_stack`,
+  the slot's largest; the interpreter needs about 56 KiB at its
+  limits). What the drivers need at once is kept outside it: the PCI
+  routes (`acpi::pci_interrupt(bus, device, pin)`) and the FADT
+  (`acpi::fadt`).
+- **The platform** (`acpi/platform.rs`): SystemMemory and SystemIO
+  through `arch::firmware_io`, which refuses RAM the kernel owns
+  (usable, bootloader-reclaimable, the kernel's image and modules, the
+  framebuffer: the memory map's kinds), reaches the firmware's own RAM
+  (ACPI NVS, ACPI reclaimable, reserved-and-mapped) through the HHDM, as
+  it is mapped there (write-back: no second, uncached mapping of the
+  same page), and maps anything else (a hole or reserved: a device's
+  registers) uncached a page at a time, kept, at most 64 pages;
+  PCI_Config through `arch::pci_config` (bytes, words and dwords;
+  segment 0 only); Sleep on the scheduler, Stall on the calibrated
+  clock. A refused access is an error for that field access and a
+  warning once per address space and reason.
+- **Who uses the routes**: the AHCI driver's INTx (Disk, "Interrupts
+  and completions"), on x86-64 through `arch::ioapic::route_line`.
+- **ACPI mode** (`acpi/power.rs`, ACPI 6.5 chapter 4's
+  Legacy/ACPI select): at boot, before the AML is loaded, a machine
+  whose PM1a_CNT has SCI_EN clear is handed over by ACPI_ENABLE written
+  to SMI_CMD, SCI_EN polled for up to a second (`acpi: ACPI mode on:
+  SMI_CMD 0xb2 <- 0x2, SCI_EN set after N us`, or `already on`);
+  hardware-reduced machines have no such mode.
+- **Turning off** (`acpi::power_off`, `Request::PowerOff` on the acpi
+  thread; chapter 16's Working to Soft Off): `\_S5`'s SLP_TYPa and
+  SLP_TYPb read, `\_TTS(5)` then `\_PTS(5)` called where the firmware
+  has them, WAK_STS cleared, then PM1a_CNT and PM1b_CNT written with
+  their SLP_TYP and SLP_EN (the rest of the register kept: SCI_EN); a
+  hardware-reduced machine writes its sleep control register (FADT
+  offset 244: SLP_TYP at bits 2-4, SLP_EN bit 5), or, without one, is
+  left to the architecture after `\_TTS` and `\_PTS`: aarch64's PSCI
+  SYSTEM_OFF (`arch::power::power_off`; a PC has no way but S5). Each
+  step is logged before it is taken. The platform's
+  `Firmware::power_off` tries ACPI then the architecture and returns
+  only with why it did not.
+- **Restarting**: `acpi::reset` writes RESET_VALUE to RESET_REG (the
+  FADT's, only when RESET_REG_SUP is set) before `arch::power::restart`'s
+  own ways (q35: port 0xcf9, value 0xf; i440fx and virt have none).
+- **NtShutdownSystem** (`nt/power_calls.rs`, gala's number 0x7f79 until
+  verified; user32's ExitWindowsEx calls it, EWX_REBOOT as
+  ShutdownReboot, EWX_POWEROFF as ShutdownPowerOff, EWX_SHUTDOWN alone
+  as ShutdownNoReboot, which turns the machine off too; a logoff alone is
+  a ledger row and ERROR_CALL_NOT_IMPLEMENTED): the caller's
+  SeShutdownPrivilege must be enabled (STATUS_PRIVILEGE_NOT_HELD,
+  ERROR_PRIVILEGE_NOT_HELD to ExitWindowsEx, logged); then C: is written
+  back (`persist::flush`), a `shutdown` or `restart` event emitted, and
+  the platform restarts or turns off. On success it does not return;
+  gala-um and the browser answer STATUS_NOT_SUPPORTED. No program is
+  asked whether it may end (WM_QUERYENDSESSION) and none is ended first:
+  what is not written to C: by then is lost, as at a power cut.
+- **Events** (`acpi/events.rs`, chapter 5's ACPI Event Programming
+  Model): after the devices are initialized the thread finds the power
+  devices (batteries PNP0C0A, AC adapters ACPI0003, lids PNP0C0D,
+  control-method power and sleep buttons PNP0C0C/PNP0C0E: one `acpi:
+  power devices:` line, each lid's `_LID` logged) and `\_GPE`'s
+  `_Lxx`/`_Exx` methods; every GPE is disabled and its status cleared,
+  then those with a method enabled; the fixed power button's PWRBTN_EN
+  set (unless the FADT's PWR_BUTTON flag says it is a control-method
+  device); the SCI routed (x86-64: `ioapic::route_sci`, SCI_INT through
+  the MADT's override for that ISA interrupt, else level and active low
+  as 5.2.9 has it; shareable). The SCI's interrupt only marks it pending
+  and wakes the thread; its level line stays masked until the thread
+  has read PM1 status against PM1 enable and each GPE0 status against
+  its enable, cleared what fired (an edge GPE before its `_Exx`, a level
+  one after its `_Lxx`), logged each (`acpi: SCI: ...`), and handled the
+  Notify operations they made. A hardware-reduced machine (aarch64
+  virt) has no PM1 or GPE0 blocks: the devices are found and read, no
+  SCI is routed.
+- **Notify** (`events::notifications`, after the boot's `_INI`s, each
+  SCI and each power request): each one logged with its device and what
+  the value means for it (`acpi: Notify(\_SB_.LID0, 0x80): the lid's
+  status changed`). A battery's or AC adapter's re-reads the power
+  status; a lid's reads `_LID` (closed: Windows' default is to sleep,
+  which gala cannot yet, S3: logged, nothing done); a control-method
+  power button's 0x80 is a press.
+- **The power button**: the fixed event's PWRBTN_STS or the device's
+  Notify takes Windows' default action, shutting down
+  (`nt::power::power_button`): on a `shutdown` kernel thread (the acpi
+  thread, which turning off needs, must not wait for itself), C: written
+  back, the `shutdown` event (`"by":"power button"`), then S5 as
+  NtShutdownSystem's (`nt::power::shut_down`, which both share).
+- **The power status** (`acpi::power_status`, `Request::Power`: read
+  again on the acpi thread each time a program asks): every AC
+  adapter's `_PSR`, every battery whose `_STA` says one is present, its
+  `_BIX` (else `_BIF`; chapter 10's Control Method Batteries) and its
+  `_BST`, mAh converted to mWh with the design voltage, summed over the
+  batteries; with no adapter, on AC unless a battery discharges. It is
+  `nt::platform::PowerStatus` (the default without AML: AC, no battery),
+  which NtPowerInformation's SystemBatteryState (`nt/power_calls.rs`,
+  gala's number 0x7f7a until verified) gives as the documented
+  SYSTEM_BATTERY_STATE (AcOnLine, BatteryPresent, Charging,
+  Discharging, MaxCapacity, RemainingCapacity in mWh, Rate in mW,
+  negative while discharging, EstimatedTime in seconds, the low and
+  warning alerts; another level is STATUS_NOT_IMPLEMENTED, logged once).
+  powrprof's CallNtPowerInformation(SystemBatteryState) passes it on;
+  kernel32's GetSystemPowerStatus turns it into SYSTEM_POWER_STATUS
+  (the percent of the last full charge; BatteryFlag high above 66, low
+  below 33, low and critical below 5, charging; 128 with no battery; the
+  life times while discharging on battery, the full one scaled from the
+  remaining, -1 otherwise). The desktop's taskbar shows no battery yet.
+- **Limits**: one interpreter, loaded once (no Load/LoadTable, no
+  tables added later); devices behind PCI-to-PCI bridges are not routed
+  (only the root bridges' `_PRT`; neither a bridge's own `_PRT` nor the
+  bridge swizzle); a PCI segment other than 0 is refused; aarch64's
+  routes are read but no driver takes a GIC line from them; no
+  embedded controller (an EC's region is refused, so a laptop's
+  battery, whose `_BST` reads the EC, answers with an error); a GPE
+  block 1 is not read; no sleep (S3) for the lid or the sleep button;
+  a hardware-reduced machine's events come through its Generic Event
+  Device (ACPI0013: `_CRS`'s interrupts, `_EVT`), which is not wired, so
+  aarch64 virt's power button (PNP0C0C, found) does nothing.
+
 ## UEFI runtime services
 
 The firmware's variables (GetVariable, SetVariable), which an install
@@ -3413,7 +3668,8 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `nomigrate` | a thread that runs user code stays on the CPU it first ran on (tells migration bugs from others) |
 | `framecheck` | user mappings of each frame are counted; freeing a frame a user space still maps panics |
 | `eagercommit` | committed private pages get their frames at once instead of at the first touch (no demand-zero faults in user code) |
-| `stop_after=<phase>` | end the boot after that boot phase (`memory_map`, `frames`, `paging`, `timer`, `sched`, `smp_start`, `smp_done`, `drivers`, `manifest`, `boot_volume`): logged (`boot: stopping after boot phase <phase> (stop_after)`; once interrupts are on, with whether the tick runs: three ticks waited for, at most 2 s), then QEMU exits with success under `qemu_exit` (else the CPU halts). The aarch64 port's scenarios use it while the phases after are unported |
+| `acpi=off` | the firmware's AML is not loaded (the FADT is still read and logged): no PCI routing from `_PRT`, no ACPI power (ARCHITECTURE "ACPI in the kernel"); for telling a fault of the interpreter from one elsewhere |
+| `stop_after=<phase>` | end the boot after that boot phase (`memory_map`, `frames`, `paging`, `timer`, `sched`, `smp_start`, `smp_done`, `pci`, `acpi`, `drivers`, `manifest`, `boot_volume`): logged (`boot: stopping after boot phase <phase> (stop_after)`; once interrupts are on, with whether the tick runs: three ticks waited for, at most 2 s), then QEMU exits with success under `qemu_exit` (else the CPU halts). The aarch64 port's scenarios use it while the phases after are unported |
 | `schedtest` | the scheduler's check, just after it starts: two kernel threads yield to each other 100 rounds each, spin until each other arrives and leaves (only the tick's preemption moves them on, also on the thread a tick switched to), sleep 10 ms and are joined; `schedtest: ok: ...` if they took turns and ended, else `schedtest: failed: ...` (scenarios `arm_sched`, `sched_selftest`) |
 | `early_fault=<ud\|pagefault\|stackoverflow>` | provoke that fault right after the exception vectors are installed, before anything else is up (`fault=` is the same later, on a scheduler thread); scenarios `arm_fault_ud`, `arm_fault_pagefault` |
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
@@ -3775,7 +4031,12 @@ machine code: `cargo xtask alloc-audit` (xtask `alloc_audit.rs`, run by
 `cargo xtask test`) builds the debug kernel's call graph from `objdump -d`
 and fails on every kernel function that calls library code from which
 alloc's out-of-memory abort is reachable, except growth that follows
-`try_reserve` and the pairs it allows with a reason.
+`try_reserve` and the pairs it allows with a reason. gala's own crates
+linked into the kernel (`aml`) count as kernel code: a call into one is
+followed to that crate's own calls. A debug build shares one copy of a
+generic between those crates, so a growth after `try_reserve` may reach
+the outlined `extend_from_slice`, `reserve` or `Extend::extend`; those
+count as reserved growth, as clippy bans calling the first two directly.
 
 ## Interrupts and time
 
@@ -4247,7 +4508,9 @@ of the time, and the HPET still advanced exactly with host time). So:
 
 `arch::context` provides `KernelStack` (16 pages in a 128 KiB slot of the
 stack window; the unmapped rest of the slot is the guard, so an overflow
-faults and is reported as #DF on IST1) and `Context` (saved rsp, the
+faults and is reported as #DF on IST1; `sched::spawn_with_stack` gives
+a thread up to 31 pages, the slot less one guard page, for work that
+nests deeper: the AML interpreter's `acpi` thread) and `Context` (saved rsp, the
 thread's XSAVE area; the switch pushes the six callee-saved registers).
 
 `sched` (`kernel/src/sched/`) keeps boxed `Thread`s in a table
@@ -8831,7 +9094,7 @@ ntdll imports.
   GetActive/MaximumProcessorCount, GetTempFileName, WaitOnAddress and
   WakeByAddress* (over ntdll's `address_wait.rs`: waiters on a list,
   one keyed event, a node's address as key), InitOnceBegin/Complete,
-  FlsGetValue2/TlsGetValue2, GetSystemPowerStatus (AC, no battery), DPI
+  FlsGetValue2/TlsGetValue2, GetSystemPowerStatus (the firmware's AC adapters and batteries: "ACPI in the kernel"), DPI
   and priority-boost queries, RegisterApplicationRestart (kept and read
   back by GetApplicationRestartSettings; no restart manager restarts
   anything).
@@ -16215,16 +16478,26 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   is left masked: admin commands are polled at setup and reset), an
   AHCI HBA's MSI (`arch::msix::Msi`, one message: GHC.IE and each
   driven port's PxIE for D2H, SDB, DMA setup, PIO setup and the error
-  bits). Both go through interrupt remapping when the IOMMU's is on
-  ("DMA remapping (AMD-Vi)"). The interrupt's callback (one per
+  bits), else (or with `diskintx`, QEMU's HBA always having MSI) an
+  AHCI HBA's INTx line: its pin's GSI from the firmware's `_PRT`
+  (`acpi::pci_interrupt`, "ACPI in the kernel") routed through the I/O
+  APIC (`arch::ioapic::route_line`: level-triggered, shareable, its
+  entry masked by its handler before the EOI; `disk::service` unmasks it
+  after each look at the ports, once their PxIS and IS are cleared, so
+  a line still asserted is never taken again before its news are, and
+  one masked by an interrupt after a look is unmasked by the next look,
+  which every wait makes before it sleeps), Interrupt Disable cleared in
+  the command register. MSI and MSI-X go through interrupt remapping
+  when the IOMMU's is on ("DMA remapping (AMD-Vi)"); an INTx line
+  reaches the I/O APIC, whose own interrupts are left unremapped. The interrupt's callback (one per
   controller, `on_interrupt_of::<C>`) counts it and wakes every thread
   waiting on that controller; the woken threads look at the device
   themselves, under its lock. Where no interrupt can be set up the
   controller's completions are polled and the line says why (`no MSI
-  capability (its INTx line's routing is in the ACPI _PRT, which gala
-  does not read)`, `no MSI-X`, `its MSI could not be set up`, aarch64's
-  `allocate` failing); `diskpoll` on the command line polls every
-  controller (`completions polled (diskpoll)`), the comparison the
+  capability, and the firmware's _PRT routes no INTA for it`, `no
+  MSI-X`, `its MSI could not be set up`, aarch64's `allocate` failing,
+  `INTx lines are not routed on this architecture`); `diskpoll` on the
+  command line polls every controller (`completions polled (diskpoll)`), the comparison the
   `disk_stress_*_poll` scenarios print. virtio-blk is polled (one
   request at a time).
 - **Requests in flight** (`disk::request`): each disk has up to
@@ -16496,14 +16769,15 @@ clusters of a data area, a disk-backed C: (D4). gala-um has no disk.
   partitions are `\Device\HarddiskVolume<N>` with these names as links,
   and an open handle keeps the range it was opened with across a new
   table.
-- Limits: no INTx (an AHCI HBA without MSI is polled: its line's
-  routing is in the ACPI _PRT, which gala does not read); interrupts on
+- Limits: INTx for AHCI only, on x86-64 only, and only for an HBA on a
+  root bus (a `_PRT` entry of its own: behind a PCI-to-PCI bridge it is
+  polled); NVMe and virtio-blk have no INTx path; interrupts on
   aarch64 (no MSI target: polled); virtio-blk polled with one request
   at a time; at most 8 requests per disk, 8 namespaces per NVMe
   controller and 8 ports per HBA; all interrupts to the boot CPU;
   numbers are given at boot (no hot plug); 512-byte sectors only (a 4Kn
   disk or namespace is refused, logged); no ATAPI or port multipliers.
-- TODO: INTx through the _PRT, 4Kn disks (through the file systems and
+- TODO: 4Kn disks (through the file systems and
   the geometry IOCTLs' BytesPerSector), USB mass storage (a USB stick
   as a disk), the owner's laptop's disk.
 
@@ -16769,10 +17043,12 @@ as `\\.\PhysicalDrive<n>` needs.
   (`nt::action`), for an elevated caller only (an administrator's full
   token, SYSTEM; else STATUS_PRIVILEGE_NOT_HELD), writes C: back
   (`persist::flush`), logs `power: pid P restarts the machine`, emits
-  a `restart` event and calls the platform's `Firmware::restart`: on
-  x86-64 the Reset Control Register (port 0xCF9, a hard reset), then
-  the keyboard controller's reset pulse (`arch::power`); on aarch64
-  PSCI's SYSTEM_RESET. gala-um and the browser offer none
+  a `restart` event and calls the platform's `Firmware::restart`: the
+  FADT's reset register when RESET_REG_SUP says it works
+  (`acpi::reset`, "ACPI in the kernel"), then on x86-64 the Reset
+  Control Register (port 0xCF9, a hard reset) and the keyboard
+  controller's reset pulse (`arch::power`); on aarch64 PSCI's
+  SYSTEM_RESET. gala-um and the browser offer none
   (STATUS_NOT_SUPPORTED, the install's `reboot failed` says to restart
   by hand). Under xtask's QEMU (`-no-reboot`) the reset ends the run
   with status 0 (`EARLIER_RESTART`).

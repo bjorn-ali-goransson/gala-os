@@ -2285,7 +2285,10 @@ WebAssembly" below) from a bundle xtask makes
 (`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
 program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
-programs started from the desktop), `wasm_cmd` `cmd_prompt`'s (keys
+programs started from the desktop; a whole check also requires the
+Test frame's flush count, read once before its first step's input, to
+have moved by its last frame, as a browser page redraws only then),
+`wasm_cmd` `cmd_prompt`'s (keys
 typed at the Command Prompt) and `wasm_busybox_cmd` busybox-w32's
 commands typed there, with the page's bundle; `wasm_nginx_package` and
 `wasm_package_refused` click the start menu's "Web server (Nginx)",
@@ -2957,7 +2960,12 @@ back into main.rs, and `lint`'s test
 `the_download_caches_are_keyed_on_the_pins` fails a key that hashes
 anything else. Whatever a cache holds is still checked at use (each
 release's marker names its checksum and selection), so a restore by
-prefix is never stale. CI fetches amd64
+prefix is never stale. Every prebuilt cache is restored at the start
+and saved after the steps that download (`actions/cache/restore` and
+`save`), even when one of them failed: a cache saved only by a job that
+passed is never refilled after a miss, so each later run fetched
+everything again and one refused download (git.kernel.org answering a
+runner 403 for AMD's firmware) failed them all. CI fetches amd64
 packages (and the prebuilts from Ubuntu's pool) through the mirror the
 runners' apt uses,
 `XTASK_UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu`:
@@ -4233,6 +4241,46 @@ Test data built from exported binaries is remade with them: `cargo xtask
 export-tests` runs `user/pk_install_test/make_source.py` after exporting,
 because that package source zips `user/bin/hello.exe` (a change to ntrt
 changes every ntrt-based exe). New derived data goes in the same place.
+
+### ACPI test tables (kernel/aml)
+
+The AML interpreter's host tests (`cargo test -p aml`) load tables
+compiled from gala's own ASL in `kernel/aml/fixtures/`; the `.aml`
+files are checked in beside their sources. After changing a `.asl`,
+recompile it there with ACPICA's compiler (Ubuntu's `acpica-tools`):
+`iasl -p <name> <name>.asl`, and commit both. Pitfalls: iasl refuses a
+package element that is not a constant or a name (fill a `Package (N)
+{}` with `Local7 [i] = ...` instead), a field that runs past a region's
+constant length (give the region a length from a Name to test an
+out-of-bounds field at run time), a Device with neither `_HID` nor
+`_ADR`, and a name it cannot resolve (declare it with `External`). Never
+store a table QEMU or OVMF generated (THIRD_PARTY.md); to read one,
+disassemble it in the scratch directory (`iasl -d`), and the boot
+scenarios are where the interpreter meets them. `AML_STACK_KB=<n>`
+runs `the_limits_fit_a_kernel_stack` on another stack size, to measure
+what the deepest evaluation takes after a change to the interpreter's
+recursion.
+
+A scenario that ends with the machine turned off or restarted
+(`shutdown_poweroff`, `shutdown_reboot`) has no `qemu_exit` and expects
+`QEMU_POWERED_OFF` (status 0: QEMU's own end at ACPI S5, PSCI
+SYSTEM_OFF, or a reset under `-no-reboot`), and its last expected line
+is the last one the kernel writes before the register (`acpi: S5:
+PM1a_CNT ...`): a line expected after it is never there. Status 0 also
+ends a run whose guest triple-faulted, so the expected lines are what
+tells the two apart. Its aarch64 twin's machine facts (the PC's PM1
+register and reset register against PSCI) are TWIN_MACHINE_FACTS
+entries.
+
+QEMU's machines have no battery, AC adapter or lid: the scenarios that
+need them (`ACPI_TABLE_SCENARIOS`: `acpi_battery`, `acpi_power_button`)
+give QEMU gala's own SSDT, `kernel/aml/fixtures/power.aml`, with
+`-acpitable file=` (the host tests load the same table, `power_devices`).
+Change its numbers and power_test's `battery` checks and the
+scenarios' expected lines change with them. The power button is QEMU's
+`system_powerdown` sent through the monitor when the program says it
+waits (`LINK_STEPS`); before ACPI mode and PWRBTN_EN it does nothing,
+so a step sent too early is lost, not queued.
 
 ### Reproducible user binaries
 
