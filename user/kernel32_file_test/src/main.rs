@@ -774,9 +774,12 @@ fn run() -> Result<(), u32> {
             c.ok(DeleteFileW(Path::new(temp, name).ptr()) != 0, GetLastError().into())?;
         }
 
-        // A directory of 300 files made in no order: each comes once, in
-        // order, though it is deleted as it comes, listed a little at a
-        // time or much (FIND_FIRST_EX_LARGE_FETCH).
+        // A directory of files made in no order: each comes once, in
+        // order, though it is deleted as it comes. 100 take gala's
+        // FindNextFile three listings of 4 KiB; with
+        // FIND_FIRST_EX_LARGE_FETCH a few do (64 KiB would take 750). No
+        // more than that: arm_x64_diff_kernel32_file_test runs each
+        // instruction twice, some 0.3 s a file.
         let many = Path::new(temp, b"gala_k32\\many");
         c.ok(CreateDirectoryW(many.ptr(), core::ptr::null_mut()) != 0, GetLastError().into())?;
         let nth = |i: u32| {
@@ -786,10 +789,10 @@ fn run() -> Result<(), u32> {
             }
             name
         };
-        for flags in [0, 2] {
-            for i in 0..300 {
+        for (flags, count) in [(0, 100), (2, 10)] {
+            for i in 0..count {
                 let h = CreateFileW(
-                    Path::new(temp, &nth(i * 7 % 300)).ptr(),
+                    Path::new(temp, &nth(i * 7 % count)).ptr(),
                     GENERIC_WRITE,
                     SHARE_ALL,
                     core::ptr::null_mut(),
@@ -805,17 +808,17 @@ fn run() -> Result<(), u32> {
                 FindFirstFileExW(pattern.ptr(), 1, find.as_mut_ptr(), 0, none, flags)
             };
             // One name, in any case: it alone.
-            let f = search(b"gala_k32\\many\\F123.TXT", &mut find);
-            c.ok(f != INVALID_HANDLE_VALUE && names_eq(&find[22..30], b"f123.txt"), 0)?;
+            let f = search(b"gala_k32\\many\\F007.TXT", &mut find);
+            c.ok(f != INVALID_HANDLE_VALUE && names_eq(&find[22..30], b"f007.txt"), 0)?;
             c.eq(FindNextFileW(f, find.as_mut_ptr()) as u64, 0)?;
             c.eq(GetLastError().into(), ERROR_NO_MORE_FILES.into())?;
             FindClose(f);
             let f = search(b"gala_k32\\many\\f*", &mut find);
             c.ok(f != INVALID_HANDLE_VALUE, GetLastError().into())?;
-            for i in 0..300 {
+            for i in 0..count {
                 c.ok(names_eq(&find[22..30], &nth(i)[14..]), i.into())?;
                 c.ok(DeleteFileW(Path::new(temp, &nth(i)).ptr()) != 0, GetLastError().into())?;
-                c.eq((FindNextFileW(f, find.as_mut_ptr()) != 0).into(), (i < 299).into())?;
+                c.eq((FindNextFileW(f, find.as_mut_ptr()) != 0).into(), (i + 1 < count).into())?;
             }
             c.eq(GetLastError().into(), ERROR_NO_MORE_FILES.into())?;
             c.ok(FindClose(f) != 0, 0)?;
