@@ -254,6 +254,7 @@ has a section under "Open items".
 | VM | Virtual machines on gala | later | wanted, not scheduled (the owner); step 1: QEMU's emulation (TCG) as an ordinary program, a small Linux guest booted inside gala; step 2: gala as the hypervisor (VT-x/AMD-V, ARM's EL2) behind Linux's `/dev/kvm`, then the Windows Hypervisor Platform (`WinHvPlatform.dll`) |
 | WA | gala in a web browser: a WebAssembly backend | in progress | milestones 1 and 3 done (the NT layer and desktop built for WebAssembly, in Node and a browser page; gala's test programs in Node in CI); 2 and 4 under way (the x86-64 interpreter; GUI programs on the canvas, started from the desktop; Linux programs in Node, 71 of them; sockets over a loopback-only stack); 5 done: the page at gala-os.com/try/, the whole window, gala's desktop at the window's size (`presenter_size=`), busybox-w32's commands at its Command Prompt, Nginx as a package the page fetches when its start menu tile is clicked |
 | HV | gala on Windows: gala.exe, its own virtual machine on Windows Hypervisor Platform | in progress | step 1 done: `galavm` boots the kernel of an image tree on KVM as Limine would (the protocol, limine.conf's BLAKE2B, ACPI, the ports the kernel touches) and CI runs `hello`, `kernel32_test`, `thread_test` and `exception_test` on it (`galavm-test`); step 2 done: `galavm.exe` (CI artifact) boots the same kernel on a Windows PC through the Windows Hypervisor Platform, `hello.exe` run and exit 33; step 3 begun: the desktop in a window (`galavm.exe --window`), repainted only where it changed, with the keyboard and mouse, and served over RDP (`--rdp`); then a disk and the network ("HV") |
+| MI | gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W | in progress | a kernel of its own for 520 KB of RAM (`micro/`): Microsoft Edit, BusyBox's vi and Mines, a Windows program with a window, run unmodified in the chip's emulator, with a monitor and a Bluetooth keyboard, and in a browser tab; next: a real board |
 | XT | 64-bit Windows programs on ARM64 | in progress | x64 programs run on the aarch64 kernel, translated by the x64 JIT or in the interpreter (`arm_x64_*` twins); 32-bit x86 programs run there through WOW64, their code translated by the JIT's 32-bit front end, x87 in the interpreter's 32-bit mode (`arm_wow64_*` twins, `arm_x87_test`); next: x87 on NEON, the installers (Office's x86 installer) |
 | AN | Android applications | planned | binder, ART, SwiftShader graphics; x86_64 images first |
 
@@ -8106,6 +8107,64 @@ real program's download (an installer's).
 
 **Done when**: milestone 5's page boots gala and runs a GUI program in
 a current Chrome and Edge. Firefox and Safari are not supported for now.
+
+### MI. gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W
+
+gala on a microcontroller of about $7 (RP2350: two Cortex-M33 cores,
+520 KB of RAM, 4 MB of flash), bare as it is: one program at a time, in
+an address space made by software, its x86-64 code translated
+(`kernel/x64thumb`) or interpreted (`kernel/x64emu`) and its pages left
+in flash until they are written.
+The code is `micro/` (`micro/src/lib.rs` starts its description), its
+commands `cargo xtask micro-test` and `micro-demo`, its CI job `micro`.
+
+Done, in QEMU and in an emulator of the chip: 38 of gala's test programs;
+Microsoft's own edit.exe and BusyBox's vi, one after the other on the same
+file, and Mines (Simon Tatham's, for Windows) with its window, menus and
+dialogs, played by a script, round after round (`micro-demo`; GALA_MICRO
+"Windows and pictures"); the free RAM always on the last row; USB serial; a DVI monitor at GP12 to GP19.
+
+Next, in this order:
+
+1. **The Bluetooth keyboard's bond in flash.** The keyboard (Low Energy
+   only: the CYW43439's driver `micro/src/board/rp2350/cyw43.rs`, HID over
+   GATT in `micro/src/ble`, joined in `micro/src/board/keyboard.rs`; feature
+   `bluetooth`, which the demonstration has) pairs in the chip's emulator
+   and types a line into Edit's and vi's files (`micro-test --rp2350`), and
+   comes back by itself while the board has power. After that it has to be
+   paired again: `Ble::bond` and `remember` are there, but the kernel runs
+   from the flash it would have to write, with the monitor's picture going
+   on.
+2. **A real board.** None has run it: the boot ROM's judgement of the
+   image, the true speed, USB with a PC and a monitor's picture are open.
+   So is the radio: whether its firmware runs as it is loaded, without the
+   regulatory file (CLM), whether 25 MHz suits the wire, whether the
+   controller has the P-256 commands (the log's `ble: the controller is`
+   line says when it does not; pairing is then the older, weaker kind),
+   and every real keyboard. A `gap: ble: an ATT message before encryption` there
+   would mean that the controller gives data before the event that
+   encrypts it.
+3. **A Bluetooth mouse.** Programs with windows take a pointer, which only
+   the script and a terminal send so far. It is HID over GATT like the
+   keyboard, so what is missing is a second connection beside the
+   keyboard's, or a keyboard with a pointer in it, and the reading of its
+   reports (`micro/src/ble/report.rs`). The arrow is there already.
+4. **Mines' larger boards.** 30x16 with 99 mines needs more than the 104
+   pages: about 95 for the game itself, which makes a board that can be
+   solved without guessing, before the first tile. 16x16 fits.
+5. **Speed**: GALA_MICRO "Speed" has the times. Left are Edit's start and
+   the first use of anything new, which is translation, and the
+   instructions the interpreter still does (ARCHITECTURE "gala micro's
+   translator", "Limits").
+6. **The website's section** (`micro` in `web/src/content.ts`) says what
+   the emulator shows; a real board and the image change it.
+7. **The web version**, once the above is done (the owner): the same
+   kernel and the same demonstration in a browser page, with its 520 KB
+   and the row that counts them, and the visitor's own keyboard. The
+   library has no hardware in it (`Platform`), so the page needs a module
+   for WebAssembly and a screen for its text (`micro/src/vt.rs` has one).
+8. **Who may use the image**: gala's licence grants nothing, so an image
+   given to others needs a permission of its own (the owner's decision).
 
 ### XT. 64-bit Windows programs on ARM64
 

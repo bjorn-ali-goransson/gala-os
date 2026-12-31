@@ -60,6 +60,9 @@ mod lint;
 mod llama;
 mod lx_expect;
 mod mesa;
+mod micro;
+mod micro_rp2350;
+mod micro_web;
 mod stub_audit;
 mod telemetry;
 mod vmtime;
@@ -4975,6 +4978,19 @@ commands:
                files given) must decode to objdump's length
   x64jit-check the x64 JIT's A64 encoder (kernel/x64jit) against llvm-objdump:
                every golden word must disassemble to its text
+  micro-test   build gala micro (micro/) for a Cortex-M33 within the RP2350's RAM and
+               flash and run the programs of micro/programs.txt and, next to an
+               ntdll, micro/ntdll_programs.txt on it in QEMU:
+               micro-test [program...] [--opt-level=<s|z|1|2|3>]; for the
+               Raspberry Pi Pico 2 W: micro-test --rp2350 [program...] [--no-run]
+               writes its UF2 file (target/micro) and runs it in an emulator of
+               the chip (all the programs take it a quarter of an hour)
+  micro-demo   write target/micro/gala-micro-demo.uf2, on which Edit, vi and
+               Mines run by themselves for ever, and run a round of it in the emulator:
+               micro-demo [--only=text|mines] [--no-screen] [--no-run]
+  micro-web    the same for a browser, as the website publishes it (module, loader,
+               programs, licences, manifest.json; vi if micro/busybox.sh was run):
+               micro-web <dir>
   wasm         build the kernel's web platform for WebAssembly (the wasm/ crate,
                target/wasm; docs/GALA_WEB.md)
   wasm-test    build it and run its scenarios in Node (wasm::WASM_SCENARIOS):
@@ -5193,6 +5209,9 @@ fn main() -> ExitCode {
         Some("lx-expect") => lx_expect::lx_expect(&args[1..]),
         Some("qemu") => build_qemu(),
         Some("mesa") => mesa::cli(&args[1..]),
+        Some("micro-test") => micro::cli(&args[1..]),
+        Some("micro-demo") => micro_rp2350::demo(&args[1..]),
+        Some("micro-web") => micro_web::page(&args[1..]),
         Some("llama") => llama::cli(&args[1..]),
         Some("fetch-debs") => fetch_debs(),
         Some("stub-audit") => stub_audit::stub_audit(&root()),
@@ -5582,6 +5601,9 @@ fn unit_tests() -> Result {
     // llvm-objdump.
     run_cmd(cargo().args(["test", "--package", "x64jit"]))?;
     x64jit_check::check(&root())?;
+    // gala micro's translator: the encoder, then programs on the simulated
+    // Cortex-M33 against the interpreter.
+    run_cmd(cargo().args(["test", "--package", "x64thumb", "--features", "sim"]))?;
     if Command::new("objdump").arg("--version").output().is_ok() {
         x64emu_check::decode_check(&root(), &[])
     } else {

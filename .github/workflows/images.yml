@@ -262,6 +262,25 @@ jobs:
             cat out/page/manifest.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      # The plain amd64 archive, as in ci.yml's micro job (its comment says
+      # why): gala micro's BusyBox and the musl in it run on an interpreter
+      # without AVX.
+      - name: Take every package from the plain amd64 archive, not amd64v3
+        if: steps.head.outputs.current == 'true'
+        run: |
+          printf '#clear APT::Architecture-Variants;\n' | sudo tee /etc/apt/apt.conf.d/zz-plain-amd64
+          if [ -f /etc/apt/apt.conf ]; then sudo sed -i '/Architecture-Variants/d' /etc/apt/apt.conf; fi
+          .github/apt-install.sh --reinstall --allow-downgrades gcc-15 cpp-15-x86-64-linux-gnu gcc-15-x86-64-linux-gnu libgcc-15-dev binutils libc6-dev
+          .github/apt-install.sh musl-tools linux-libc-dev
+      # gala micro's page (gala-os.com/micro/): the module, Edit, Mines, and
+      # BusyBox with its licence and musl's (the source is the branch
+      # busybox-source).
+      - name: Build gala micro's bundle
+        if: steps.head.outputs.current == 'true'
+        run: |
+          sh micro/busybox.sh
+          cargo xtask micro-web out/micro
+          jq -e '(.dirty | not) and any(.files[]; .name == "busybox")' out/micro/manifest.json
       - name: Upload (the files, then manifest.json)
         if: steps.head.outputs.current == 'true'
         # In the step, not the workflow's env: the R2 variables are the
@@ -289,6 +308,11 @@ jobs:
               *) echo application/octet-stream ;;
             esac
           }
+          # gala micro's first: /try/'s manifest.json, the last file, is what
+          # the website and the next run take for the whole.
+          for f in $(jq -r '.files[].name' out/micro/manifest.json) manifest.json; do
+            aws s3 cp "out/micro/$f" "$PAGE/micro/$f" --content-type "$(ctype "$f")" --cache-control no-cache --no-progress
+          done
           for f in $(jq -r '.files[].name' out/page/manifest.json); do
             aws s3 cp "out/page/$f" "$PAGE/$f" --content-type "$(ctype "$f")" --cache-control no-cache --no-progress
           done
@@ -304,4 +328,5 @@ jobs:
         run: |
           GALA_PAGE_URL="$PAGE_URL" node web/fetch-page.mjs
           test "$(jq -r .commit web/dist/try/manifest.json)" = "$SHA"
+          test "$(jq -r .commit web/dist/micro/manifest.json)" = "$SHA"
           echo "$PAGE_URL/manifest.json: commit $SHA" >> "$GITHUB_STEP_SUMMARY"

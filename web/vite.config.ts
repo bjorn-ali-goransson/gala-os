@@ -30,11 +30,12 @@ function roadmap(): Plugin {
 export default defineConfig({
   plugins: [react(), roadmap()],
   base: "/",
-  // Two pages: the home page and "gala in your browser" (try/index.html,
-  // whose script is src/try.ts); prerender.mjs fills both.
+  // The home page, "gala in your browser" (try/index.html, whose script is
+  // src/try.ts) and gala micro's (micro/index.html, src/micro.ts);
+  // prerender.mjs fills them.
   build: {
     outDir: "dist",
     emptyOutDir: true,
-    rollupOptions: { input: { main: "index.html", try: "try/index.html" } },
+    rollupOptions: { input: { main: "index.html", try: "try/index.html", micro: "micro/index.html" } },
   },
 });

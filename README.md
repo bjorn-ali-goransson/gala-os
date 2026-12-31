@@ -47,6 +47,7 @@ published page").
 | [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md) | Logs, events, the ledger, what a failure leaves behind |
 | [`docs/GALA_UM.md`](docs/GALA_UM.md) | gala-um: the NT layer as a Linux process |
 | [`docs/GALA_WEB.md`](docs/GALA_WEB.md) | gala in WebAssembly: the NT layer and desktop in Node and a browser |
+| [`docs/GALA_MICRO.md`](docs/GALA_MICRO.md) | gala micro: Windows and Linux programs on a Raspberry Pi Pico 2 W |
 | [`docs/WORKFLOW.md`](docs/WORKFLOW.md) | How work is done: commands, tools, recipes, pitfalls, debugging |
 | [`docs/PERF.md`](docs/PERF.md) | Performance measurements |
 | [`THIRD_PARTY.md`](THIRD_PARTY.md) | Third-party code and binaries, with provenance and licenses |

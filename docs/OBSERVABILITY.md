@@ -25,6 +25,9 @@ rather than free text.
 
 ## What exists
 
+(gala micro has a log of its own: docs/GALA_MICRO.md "What a failure
+leaves behind".)
+
 | Facility | Where | How to read it |
 |---|---|---|
 | Serial log | `log` macros, `kernel/src/console.rs` | `target/<profile>/test-<scenario>.serial.log`; `target/failed/<scenario>.log` |

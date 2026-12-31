@@ -14,6 +14,9 @@ import {
   insideTools,
   linuxPrograms,
   liveCapabilities,
+  micro,
+  microPage,
+  microSteps,
   planned,
   repoTools,
   report,
@@ -36,7 +39,7 @@ function programs(out: string[], list: Program[]) {
   out.push("");
 }
 
-export function llmsText(): string {
+export function llmsText(page: boolean): string {
   const out: string[] = [];
 
   out.push("# gala");
@@ -97,6 +100,29 @@ export function llmsText(): string {
   out.push("### Linux programs");
   out.push("");
   programs(out, linuxPrograms);
+
+  out.push(`## ${micro.title}`);
+  out.push("");
+  out.push(micro.intro);
+  out.push("");
+  if (page) {
+    out.push(`${microPage.lede} https://gala-os.com/micro/`);
+    out.push("");
+  }
+  for (const s of micro.shots) out.push(`- **${s.title}**: ${s.caption}`);
+  for (const p of micro.points) out.push(`- **${p.title}**: ${p.body}`);
+  out.push("");
+  for (const s of microSteps(page)) {
+    const detail = s.detail ? `: ${s.detail}` : "";
+    out.push(`- ${s.label} (${statusLabel[s.status].toLowerCase()})${detail}`);
+  }
+  out.push("");
+  out.push("What it needs:");
+  for (const n of micro.needs) out.push(`- ${n}`);
+  out.push("");
+  out.push("Limits for now:");
+  for (const l of micro.limits) out.push(`- ${l}`);
+  out.push("");
 
   out.push("## Planned");
   out.push("");
