@@ -31926,11 +31926,30 @@ updater checks them with the same `Client` ("The updater").
   `blobs/sha256/<hex digest>` (unchanged files are shared between
   releases). Every file but `timestamp.json` is immutable once
   published.
+- **Machines** (`tuf::arch`; the owner: one release carries every
+  machine's tree under one number, so the same gala runs on each, with
+  one signing step and one rollback floor): the file `<path>` of machine
+  `<arch>`'s tree is the target `<arch>/<path>` (`x86_64/boot/kernel`,
+  `aarch64/boot/kernel`), and targets' `custom.architectures` lists the
+  machines (sorted; a name of a-z, 0-9 and `_`). A machine's updater
+  takes the files under its own directory and nothing else, and refuses
+  a release that does not list its machine. x86-64's files are listed a
+  second time at their own paths (`boot/kernel`), the same blobs, for
+  the updaters from before (gala.exe of an x86-64 image made before
+  per-architecture releases, which knows no directory and fetches every
+  file listed: it still takes x86-64's release, fetching aarch64's files
+  too); a release with no `architectures` (the feed's releases from
+  before) is x86-64's alone at those paths. Invariant (`tuf::arch::check`,
+  run by `feed check`): every target is under a listed machine's
+  directory or is x86-64's file again at its own path, those are exactly
+  x86-64's tree, and every listed machine's tree has the
+  `boot/gala.manifest` and `boot/kernel` its updater stages.
 - **Roles and keys** (Ed25519, key id = SHA-256 of the key object's
   canonical JSON): root (3 keys, threshold 2; root N+1 must
   carry a threshold of root N's root keys and of its own), targets (each
-  file's length and SHA-256; the release number, rollback floor and the
-  release key's id, `release_key`, in `custom`), snapshot (the targets metadata's version,
+  file's length and SHA-256; the release number, rollback floor, the
+  release key's id, `release_key`, and the machines, `architectures`, in
+  `custom`), snapshot (the targets metadata's version,
   length and hash), timestamp (the snapshot's). Expiry: root 90 days,
   targets 30, snapshot 7, timestamp 1; `feed refresh` re-signs snapshot
   and timestamp on a schedule (online keys), so a client can tell a
@@ -31985,8 +32004,11 @@ updater checks them with the same `Client` ("The updater").
   `<N>.root.json`, the expired-root check; the store's timestamp,
   snapshot and targets loaded as the rollback floor (one that no longer
   checks out is dropped and fetched again); timestamp, snapshot and
-  targets fetched with at most the length their parent signed; then only
-  the release's files the store lacks, each checked before it is kept.
+  targets fetched with at most the length their parent signed; then the
+  machine's files of the release (`tuf::arch::files`; a release with
+  none for it is `update::Error::NotFor`, its metadata kept, no file
+  fetched), only those the store lacks, each checked before it is kept;
+  with no machine given (`feed check`), every file.
   Each metadata file taken is saved at once; nothing refused is saved.
   Every step is an `update::Event` (`root 2 taken`, `timestamp 3
   unchanged`, `boot/kernel: 8 bytes fetched and checked`, `snapshot in
@@ -32004,8 +32026,8 @@ updater checks them with the same `Client` ("The updater").
   `boot/limine/limine.conf` (the kernel command line `net=dhcp`,
   RELEASE_CMDLINE) and `boot/gala.manifest`; about 80 files, 14 MB.
   `--arch aarch64` makes aarch64's: its kernel, the DLLs' ARM64 builds,
-  `EFI/BOOT/BOOTAA64.EFI`, `net=dhcp display=virtio`; the feed publishes
-  x86-64's only. Chosen because it is what a machine boots
+  `EFI/BOOT/BOOTAA64.EFI`, `net=dhcp display=virtio`; a release is both
+  machines' trees (`<dir>/x86_64`, `<dir>/aarch64`). Chosen because it is what a machine boots
   (steps 2-5 of "Chain of trust" cover exactly these files) and the
   system `cargo xtask iso` ships, minus what only tests use; the
   32-bit DLLs (SysWOW64) are not in it yet, as they are in no full
@@ -32014,17 +32036,22 @@ updater checks them with the same `Client` ("The updater").
   same), its manifest signed with the release key, and ships the
   updater's configuration: the feed's latest root as
   `Windows/System32/gala/update-root.json` and the URL as
-  `update-feed.txt` (written beside the tree, in `<tree>.updater/`, so
-  two trees made at once never share them). Without it, release 1 with
-  the building machine's key and no updater configuration. `feed publish` of a tree with a
-  manifest verifies it with the release key, refuses another key than
-  the previous release's (`custom.release_key`) and `--release` or
-  `--floor` that disagree with it, and numbers the release as the
-  manifest does.
+  `update-feed.txt` (written first in `target/release-updater/<the
+  tree's path>/`, so two trees made at once never share them, and
+  nothing lies beside the trees of a release). Without it, release 1
+  with the building machine's key and no updater configuration. `feed
+  publish <release dir>` takes `<release dir>/<arch>` for every machine
+  (`tuf::arch::ARCHITECTURES`; a missing one, one tree laid out as
+  before, or anything else beside the trees is refused), verifies each
+  tree's manifest with the release key, refuses another key than the
+  previous release's (`custom.release_key`), trees of different
+  releases, floors or keys, and `--release` or `--floor` that disagree
+  with them, and numbers the release as the manifests do.
 - **The downloadable images are a release** (`cargo xtask iso
   --release-tree <tree>`, `ReleaseImage` in xtask; the boot module entry
   `release=<tree>`): release.yml's publish makes `gala-x86_64.iso` and
-  the hardware report's `gala-report.iso` from the very tree it has just
+  the hardware report's `gala-report.iso` from x86_64's tree and
+  `gala-aarch64.iso` from aarch64's, the very trees it has just
   published, so what a machine installs from the stick is the feed's
   latest release and its updater finds itself current from the first
   boot. Such an image takes from the tree its kernel and every boot
@@ -32045,10 +32072,12 @@ updater checks them with the same `Client` ("The updater").
   both release N's: the kernel compares release numbers and floors, and
   takes a handover's image by its own entry in whichever manifest it is
   checked against. Scenarios `update_release_image` and
-  `update_release_image_handover` (a local feed's release 2 made by
-  `release-tree --feed`, `make_release_image_feeds`; the feed one
-  release later offers release 3). aarch64's image is not a release
-  (the feed publishes x86-64's only): release 1 of its own build's key.
+  `update_release_image_handover`, and their aarch64 twins
+  `arm_update_release_image` and `arm_update_release_image_handover`
+  (a local feed's release 2 of both machines' trees made by
+  `release-tree --feed`, `make_release_image_feeds`, the image its own
+  machine's; the feed one release later offers release 3, and a release
+  3 lacking the image's machine is refused).
 - **Publishing** (`.github/workflows/release.yml`, jobs in the
   environment `release`, one run at a time: `concurrency: feed`). Each
   job starts from an empty directory: `feed pull <public URL>` fetches
@@ -32104,9 +32133,11 @@ GalaUpdate (`kernel/src/nt/update_calls.rs`, service 0x7f5e). Scenarios
 (user/update_test, against feeds xtask makes with the `feed publish`
 machinery and serves from the host: `feed::update_feeds`,
 `XTASK_SERVE_FEED`), and `update_release_image` and
-`update_release_image_handover` (the image a local feed's release, as
-the downloadable image is, with nothing given to the updater but what
-the image ships: "The update feed").
+`update_release_image_handover`, with their aarch64 twins
+`arm_update_release_image` and `arm_update_release_image_handover` (the
+image a local feed's release, as the downloadable image is, with nothing
+given to the updater but what the image ships: "The update feed").
+Every scenario feed's release carries both machines' trees.
 
 - **What it trusts**: the root the image ships
   (`C:\Windows\System32\gala\update-root.json`, the feed's latest root
@@ -32115,15 +32146,23 @@ the image ships: "The update feed").
   `snapshot.json`, `targets.json`, the newest of each it took, TUF's
   rollback floor; `blobs\<SHA-256>`, the release's files). The feed's
   URL is `update-feed.txt` beside the root, or `--feed`.
+- **The machine** is the native machine (IsWow64Process2's native
+  machine: AMD64 is `x86_64`, ARM64 `aarch64`, `gala::update::
+  arch_of_machine`), which is the kernel's, whatever gala.exe's own
+  build is. The updater takes that machine's files of a release alone
+  (`<arch>/`, "The update feed", Machines) and logs which (`gala update:
+  checking <feed> (store ...) for aarch64's files`, `aarch64: 82 of the
+  release's 246 files (... bytes) are this machine's, under aarch64/`);
+  `status` prints it.
 - **check**: `tuf::update::update` over the feed and the store (every
   rule in "The update feed": signatures, expiry, rollback, lengths and
-  hashes); a newer release's files are fetched, each checked before it
-  is kept. Nothing reaches the kernel.
+  hashes); a newer release's files of this machine are fetched, each
+  checked before it is kept. Nothing reaches the kernel.
 - **apply** (an administrator: GalaUpdate's stage, apply and commit are
   refused, STATUS_PRIVILEGE_NOT_HELD, to anyone else): a check, then
-  `boot/gala.manifest` and `boot/kernel` of the newer release (read
-  back from the store and checked against the targets again) given to
-  the kernel. **The kernel's checks** (`trust::stage`,
+  `boot/gala.manifest` and `boot/kernel` of the machine's tree of the
+  newer release (read back from the store and checked against the
+  targets again) given to the kernel. **The kernel's checks** (`trust::stage`,
   `trust::update::check`, host-tested): the manifest verifies with the
   key built into the kernel (the release key); its release is at or
   above the rollback floor (the running release's and the disk's,
@@ -32167,7 +32206,11 @@ the image ships: "The update feed").
   refused: ...` warning and an `update` event), and leaves nothing
   staged and nothing changed: the kernel's status (release, floor,
   staged, disk floor) is the same, and the store holds only what
-  checked out (no file of refused metadata; not a changed blob). The
+  checked out (no file of refused metadata; not a changed blob). A
+  release with no files for this machine is refused once its metadata
+  checked out (kept, the rollback floor of TUF's roles), before any of
+  its files is fetched: `gala: update refused: release 3 has no files
+  for aarch64: it carries x86_64's: nothing is staged`. The
   kernel's own refusals log `update: the release pid N gave is
   refused: <why>; nothing is staged` with STATUS_INVALID_SIGNATURE
   (another key, damage), STATUS_REVISION_MISMATCH (below the floor, not

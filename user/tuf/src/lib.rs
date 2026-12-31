@@ -7,7 +7,9 @@
 //!   many must (the threshold). Root keys are kept offline; root N+1 is
 //!   signed by a threshold of root N's root keys and of its own.
 //! - `<N>.targets.json`: the release's files (path, length, SHA-256), with
-//!   the release number and rollback floor in `custom`; the release key.
+//!   the release number and rollback floor in `custom`; the release key;
+//!   the machines whose trees it carries, each under its own directory
+//!   ([`arch`]).
 //! - `<N>.snapshot.json`: the targets metadata's version, length and hash.
 //! - `timestamp.json`: the snapshot's; short expiry, re-signed on a
 //!   schedule, so a client tells a frozen feed from a quiet one.
@@ -28,6 +30,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod arch;
 pub mod json;
 /// SHA-256, the kernel's own (its crate).
 pub use gala_sha256 as sha256;
@@ -347,8 +350,23 @@ pub struct Release {
     pub key: Option<u64>,
 }
 
-/// Targets' `signed` part.
+/// Targets' `signed` part, of a release from before per-architecture
+/// releases (no `custom.architectures`: its files are x86-64's, at their
+/// paths in the tree; [`arch`]).
 pub fn targets(version: u64, expires: i64, release: Release, files: &[(&str, Target)]) -> Value {
+    targets_of(version, expires, release, &[], files)
+}
+
+/// Targets' `signed` part; `architectures` (sorted, each named once) are
+/// the machines whose trees `files` carries, each under `<arch>/`
+/// ([`arch::listing`]). None: a release from before them ([`targets`]).
+pub fn targets_of(
+    version: u64,
+    expires: i64,
+    release: Release,
+    architectures: &[&str],
+    files: &[(&str, Target)],
+) -> Value {
     let mut m = BTreeMap::new();
     for (path, t) in files {
         let [l, h] = file_fields(t.length, &t.sha256);
@@ -358,18 +376,23 @@ pub fn targets(version: u64, expires: i64, release: Release, files: &[(&str, Tar
         "targets",
         version,
         expires,
-        [("targets", Value::Object(m)), ("custom", custom(&release))],
+        [("targets", Value::Object(m)), ("custom", custom(&release, architectures))],
     )
 }
 
-/// Targets' `custom` field: the release number and floor, and the
-/// release key's id when known.
-fn custom(release: &Release) -> Value {
+/// Targets' `custom` field: the release number and floor, the release
+/// key's id when known, and the architectures when the release lists
+/// them.
+fn custom(release: &Release, architectures: &[&str]) -> Value {
     let mut m = BTreeMap::new();
     m.insert("release".to_string(), int(release.number));
     m.insert("floor".to_string(), int(release.floor));
     if let Some(key) = release.key {
         m.insert("release_key".to_string(), Value::Str(format!("{key:016x}")));
+    }
+    if !architectures.is_empty() {
+        let list = architectures.iter().map(|a| Value::Str(a.to_string())).collect();
+        m.insert("architectures".to_string(), Value::Array(list));
     }
     Value::Object(m)
 }
@@ -585,6 +608,10 @@ pub struct Targets {
     pub version: u64,
     pub expires: i64,
     pub release: Release,
+    /// The machines whose trees the release carries, each under
+    /// `<arch>/` (`custom.architectures`, sorted); empty for a release
+    /// from before them ([`arch`]).
+    pub architectures: Vec<String>,
     pub files: BTreeMap<String, Target>,
 }
 
@@ -790,6 +817,23 @@ impl Client {
                 release.floor, release.number
             )));
         }
+        let mut architectures: Vec<String> = Vec::new();
+        if let Some(list) = custom.get("architectures") {
+            let list = list.as_array().ok_or_else(|| d.err("\"architectures\" is not a list"))?;
+            for a in list {
+                let a = a
+                    .as_str()
+                    .filter(|a| arch::valid(a))
+                    .ok_or_else(|| d.err("an architecture is not a name of a-z, 0-9 and _"))?;
+                if architectures.last().is_some_and(|last| last.as_str() >= a) {
+                    return Err(d.err("\"architectures\" is not sorted, each named once"));
+                }
+                architectures.push(a.to_string());
+            }
+            if architectures.is_empty() {
+                return Err(d.err("\"architectures\" is empty"));
+            }
+        }
         let mut files = BTreeMap::new();
         let list = d.field(&env.signed, "targets")?;
         for (path, t) in list.as_object().ok_or_else(|| d.err("\"targets\" is not an object"))? {
@@ -799,7 +843,7 @@ impl Client {
         if self.targets.as_ref().is_some_and(|old| old.version == version) {
             return Ok(Updated::Same);
         }
-        self.targets = Some(Targets { version, expires, release, files });
+        self.targets = Some(Targets { version, expires, release, architectures, files });
         Ok(Updated::Newer)
     }
 
