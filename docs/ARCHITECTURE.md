@@ -3169,6 +3169,112 @@ the call is missing.
   there) -- and GetSystemFirmwareTable then answers as it does for a
   provider nobody has.
 
+## ACPI: the AML interpreter
+
+The firmware describes the machine's devices, their interrupt routing
+and how to switch it off in ACPI Machine Language (AML): byte code in
+the DSDT and the SSDTs that the operating system interprets. gala's
+interpreter is its own (`kernel/aml`, a crate of its own like
+`kernel/wpa`, so that it runs as host unit tests), written from the
+ACPI 6.5 specification alone (CLEAN_ROOM.md): chapter 5 for the
+namespace and its search rules (5.3), chapter 19 for what each operator
+does and chapter 20 for the encoding.
+
+- **Why its own, and not rust-osdev's `acpi`/`aml` crates**: those
+  allocate infallibly (`Vec::push`, `Box::new`, `Arc`) and panic on
+  states a table can reach, which the kernel's rules forbid (fallible
+  allocation, no panic on a table's bytes); wrapping them would not
+  change either. An own interpreter also gives the observability gala
+  asks for -- every error names the table, the byte offset and the
+  method it stopped in -- and limits (steps, depth) that end any table's
+  method instead of hanging the boot.
+- **The shape** (`interp.rs`): it executes from the bytes, without an
+  intermediate tree. `load_table` runs a definition block's top-level
+  terms, which build the namespace (`namespace.rs`, an arena of nodes
+  with a free list, at most 65536); a method's body stays in its table's
+  copy and is interpreted when called (`evaluate`, `evaluate_node`).
+  Values (`value.rs`) are Integer, String, Buffer, Package and Ref; a
+  reference names a namespace node, a method frame's local or argument
+  (with the frame's serial, so a reference that outlived its frame reads
+  as `StaleReference`, not another frame's slot) or a temporary, plus up
+  to four Index steps into packages and buffers. Integers are 32 bits for
+  a table of revision 1 (QEMU's DSDTs) and 64 otherwise (5.2.11.1).
+- **What it covers**: Scope, Device, Processor, PowerResource,
+  ThermalZone, Method (serialized or not), Name, Alias, External, Package
+  and VarPackage, Buffer, OperationRegion, Field, IndexField, BankField
+  (each with its access type, lock and update rule), the Create*Field
+  operators, If/Else/While/Break/Continue/Return/Noop, every arithmetic,
+  logical, shift and bit operator, the conversions (ToInteger, ToBuffer,
+  ToString, ToHexString, ToDecimalString, ToBCD/FromBCD) and the implicit
+  conversions of Store and of operands (19.3.5), Store/CopyObject,
+  Concatenate and ConcatenateResTemplate, Mid, Match, DerefOf, Index,
+  RefOf, CondRefOf, SizeOf, ObjectType, Notify, Mutex/Acquire/Release
+  (one thread runs AML at a time, so an Acquire always succeeds and
+  counts), Event/Signal/Wait/Reset, Sleep and Stall (through the
+  platform, bounded), Fatal, Debug. Not supported (each an
+  `Unsupported` error naming it): Load, LoadTable, Unload and
+  DataTableRegion (no firmware gala has met uses them at boot).
+- **Operation regions** reach the hardware through the `Platform` trait
+  (`platform.rs`): `read`/`write` of an address space (SystemMemory,
+  SystemIO, PCI_Config with the device's segment, bus, device and
+  function from its `_SEG`, `_BBN` and `_ADR`, cached per region) and
+  width, plus time. The kernel's platform is the machine's; the host
+  tests' is a model with a map of bytes that logs every access. A space
+  the platform refuses (EmbeddedControl, SMBus, ...) is an `Access`
+  error for that field access alone.
+- **Windows' answers** (`osi.rs`): `\_OSI` says yes to every Windows
+  string Microsoft documents for Windows 11 ("Windows 2000" to "Windows
+  2022", learn.microsoft.com "How to Identify the Windows Version in
+  ACPI by Using _OSI"; Ones, 0xFFFFFFFF in a revision 1 table) and no to
+  every other string, "Linux" included, as Windows does; `\_OS` is
+  "Microsoft Windows NT" and `\_REV` 2. Every query is kept (the last 24)
+  with its answer, for the boot log.
+- **Device initialization** (`devices.rs`, ACPI 6.5 6.5.1): `\_SB._INI`
+  first, then a walk of the namespace from the root in which a device's
+  `_STA` decides (absent: 0x0F) whether its `_INI` runs and whether its
+  children are visited (present or functioning). `pci_routing` reads a
+  PCI root bridge's `_PRT` (6.2.13) and `pci_irq` resolves one entry: a
+  GSI as it stands, or a link device's interrupt from its `_CRS`, after
+  choosing the first of its `_PRS` with `_SRS` when it has none (6.2.16,
+  6.4.2.1 and 6.4.3.6 for the IRQ and Extended Interrupt descriptors).
+- **Limits** (`Limits`, per evaluation): 2,000,000 steps, 32 nested
+  terms, 10 nested calls, 100,000 iterations of one While, a Sleep of at
+  most 2 s and a Stall of at most 1 ms (a longer one is cut to that). An
+  object (string, buffer, package) is at most 1 MiB.
+  Reaching a limit is an error, `StepBudget`, `TooDeep` or `LoopLimit`,
+  that unwinds the evaluation and leaves the namespace as it was at that
+  point.
+- **Its stack**: the interpreter recurses through its terms. The
+  deepest evaluation its limits allow takes about 56 KiB built at
+  opt-level 1 (the crate is built so in test builds too,
+  `[profile.dev.package.aml]`), measured by `the_limits_fit_a_kernel_stack`
+  on 64 KiB, a kernel thread's whole stack, which it must never be
+  near.
+- **Errors and recovery**: an error is `Error { kind, table, offset,
+  method }` and prints as `<kind> at <table>+0x<offset> in <method
+  path>`. Loading keeps going: a top-level term that fails is skipped to
+  the end of its PkgLength (a Scope, Device or Method whose body is
+  broken costs only that body), and the load's summary counts the
+  errors. The last 8 errors are kept for the state dump, with the count
+  of all of them, the methods run and the most steps one evaluation
+  took. Notify calls are queued (at most 64; the overflow counted) for
+  the kernel to act on after the evaluation.
+- **Invariants**: no panic on a table's bytes -- every read is
+  bounds-checked, arithmetic wraps as AML's does, and
+  `mutated_tables_never_panic` loads and runs fixtures with random bytes
+  changed; every allocation is fallible (`TryPush`, `try_reserve`; the
+  kernel's clippy bans apply to the crate); no `unsafe`
+  (`forbid(unsafe_code)`).
+- **Tests** (`cargo test -p aml`, part of `cargo xtask test`): the
+  fixtures in `kernel/aml/fixtures/` are gala's own ASL, compiled with
+  ACPICA's `iasl` as a tool (`iasl -p <name> <name>.asl` in that
+  directory; the `.aml` is checked in beside its source): `ops` (the
+  operators, conversions and references), `regions` (fields of every
+  kind against the model), `devices` (the `_STA`/`_INI` order), `prt` (a
+  `_PRT` through a link device with `_PRS`/`_SRS`, as QEMU's i440fx
+  machine has). QEMU's own generated tables are not stored (see
+  THIRD_PARTY.md): the boot scenarios run the interpreter on them.
+
 ## UEFI runtime services
 
 The firmware's variables (GetVariable, SetVariable), which an install

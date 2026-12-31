@@ -5542,6 +5542,9 @@ fn unit_tests() -> Result {
     // vectors, and its 4-way handshake against a scripted authenticator
     // (kernel/wpa; ROADMAP WF layer 3).
     run_cmd(cargo().args(["test", "--package", "wpa"]))?;
+    // The AML interpreter against tables compiled from its own ASL
+    // fixtures (kernel/aml; ARCHITECTURE "ACPI: the AML interpreter").
+    run_cmd(cargo().args(["test", "--package", "aml"]))?;
     // galavm, gala's own virtual machine program (ROADMAP HV): its
     // loader against the kernel's own parsers, its devices.
     run_cmd(cargo().args(["test", "--package", "galavm"]))?;

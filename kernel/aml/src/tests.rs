@@ -1,0 +1,504 @@
+//! The interpreter against tables compiled from gala's own ASL
+//! (fixtures/*.asl, iasl) and against hand-assembled AML for what a
+//! compiler will not write (broken, endless or hostile code).
+
+use crate::namespace::{PciAddress, space};
+use crate::platform::{Platform, Refused};
+use crate::value::Value;
+use crate::{ErrorKind, Interpreter, ROOT};
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+#[derive(Default)]
+struct Model {
+    /// The index/data pair at 0x10c/0x10d reaches a register file of
+    /// its own (as a chip's indexed registers do).
+    index: u64,
+    indexed: BTreeMap<u64, u8>,
+    /// Each byte of each space (PCI: segment/bus/device/function in the
+    /// high bits of the key).
+    bytes: BTreeMap<(u8, u64), u8>,
+    log: Vec<(bool, u8, u64, u8, u64)>,
+    debug: Vec<Vec<u8>>,
+    slept_ms: u64,
+}
+
+fn key(space: u8, address: u64, pci: Option<PciAddress>) -> u64 {
+    match pci {
+        Some(p) => {
+            (u64::from(p.bus) << 24 | u64::from(p.device) << 19 | u64::from(p.function) << 16)
+                | address
+        }
+        None if space == space::PCI_CONFIG => u64::MAX,
+        None => address,
+    }
+}
+
+impl Platform for Model {
+    fn read(
+        &mut self,
+        space: u8,
+        address: u64,
+        pci: Option<PciAddress>,
+        width: u8,
+    ) -> Result<u64, Refused> {
+        let k = key(space, address, pci);
+        if space == space::SYSTEM_IO && address == 0x10d {
+            let v = u64::from(*self.indexed.get(&self.index).unwrap_or(&0));
+            self.log.push((false, space, k, width, v));
+            return Ok(v);
+        }
+        let mut v = 0;
+        for i in 0..u64::from(width / 8) {
+            v |= u64::from(*self.bytes.get(&(space, k + i)).unwrap_or(&0)) << (8 * i);
+        }
+        self.log.push((false, space, k, width, v));
+        Ok(v)
+    }
+
+    fn write(
+        &mut self,
+        space: u8,
+        address: u64,
+        pci: Option<PciAddress>,
+        width: u8,
+        value: u64,
+    ) -> Result<(), Refused> {
+        let k = key(space, address, pci);
+        if space == space::EMBEDDED_CONTROL {
+            return Err(Refused);
+        }
+        if space == space::SYSTEM_IO && address == 0x10c {
+            self.index = value;
+        }
+        if space == space::SYSTEM_IO && address == 0x10d {
+            self.indexed.insert(self.index, value as u8);
+            self.log.push((true, space, k, width, value));
+            return Ok(());
+        }
+        for i in 0..u64::from(width / 8) {
+            self.bytes.insert((space, k + i), (value >> (8 * i)) as u8);
+        }
+        self.log.push((true, space, k, width, value));
+        Ok(())
+    }
+
+    fn stall_us(&mut self, _us: u64) {}
+
+    fn sleep_ms(&mut self, ms: u64) {
+        self.slept_ms += ms;
+    }
+
+    fn timer_100ns(&mut self) -> u64 {
+        42
+    }
+
+    fn debug(&mut self, text: &[u8]) {
+        self.debug.push(text.to_vec());
+    }
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = format!("{}/fixtures/{name}.aml", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn loaded(name: &str) -> Interpreter<Model> {
+    let mut it = Interpreter::new(Model::default()).unwrap();
+    let s = it.load_table(&fixture(name)).unwrap();
+    assert!(s.checksum_ok);
+    assert_eq!(s.errors, 0, "{name}: {:?}", it.last_errors().collect::<Vec<_>>());
+    it
+}
+
+fn eval(it: &mut Interpreter<Model>, path: &str) -> Value {
+    it.evaluate(path, &mut [])
+        .unwrap_or_else(|e| panic!("{path}: {e:?}"))
+        .unwrap_or_else(|| panic!("{path} missing"))
+}
+
+fn ints(v: &Value) -> Vec<u64> {
+    let Value::Package(p) = v else { panic!("not a package: {v:?}") };
+    p.iter().map(|e| e.as_integer().unwrap_or(u64::MAX - 1)).collect()
+}
+
+fn elem(v: &Value, i: usize) -> &Value {
+    let Value::Package(p) = v else { panic!("not a package: {v:?}") };
+    &p[i]
+}
+
+fn s(b: &[u8]) -> Value {
+    Value::String(b.to_vec())
+}
+
+#[test]
+fn arithmetic_and_logic() {
+    let mut it = loaded("ops");
+    assert_eq!(ints(&eval(&mut it, "ARIT")), [12, 36, 30, 7, 2, 7, 2]);
+    assert_eq!(
+        ints(&eval(&mut it, "BITS")),
+        [0x30, 0xff, 0xf0, 16, 16, 8, 8, 0, !0x0f, u64::MAX, u64::MAX]
+    );
+    assert_eq!(eval(&mut it, "LOGI"), Value::Integer(0x1fd));
+    assert_eq!(it.evaluate("LOOP", &mut [Value::Integer(100)]).unwrap(), Some(Value::Integer(25)));
+    assert_eq!(
+        it.evaluate("FACT", &mut [Value::Integer(10)]).unwrap(),
+        Some(Value::Integer(3_628_800))
+    );
+}
+
+#[test]
+fn conversions_and_strings() {
+    let mut it = loaded("ops");
+    let v = eval(&mut it, "CONV");
+    assert_eq!(elem(&v, 0), &Value::Integer(123));
+    assert_eq!(elem(&v, 1), &Value::Integer(0x1f));
+    assert_eq!(elem(&v, 2), &Value::Buffer(vec![1, 2, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(elem(&v, 3), &s(b"42"));
+    assert_eq!(elem(&v, 4), &s(b"00000000000000AB"));
+    assert_eq!(elem(&v, 5), &s(b"AB"));
+    assert_eq!(elem(&v, 6), &s(b"abcd"));
+    assert_eq!(elem(&v, 7), &Value::Buffer(vec![1, 2]));
+    assert_eq!(elem(&v, 8), &Value::Buffer(vec![1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(elem(&v, 9), &Value::Integer(0x1234));
+    assert_eq!(elem(&v, 10), &Value::Integer(1234));
+    assert_eq!(elem(&v, 11), &s(b"cde"));
+    assert_eq!(ints(&v)[12..], [5, 4, 4]);
+}
+
+#[test]
+fn references_and_stores() {
+    let mut it = loaded("ops");
+    let v = eval(&mut it, "REFS");
+    assert_eq!(elem(&v, 0), &s(b"two"));
+    assert_eq!(ints(&v)[1..], [5, 0x33, 0x1234, 2, 1, 4, 8]);
+    assert_eq!(eval(&mut it, "BUF1"), Value::Buffer(vec![1, 2, 0x33, 4]));
+    let v = eval(&mut it, "STOR");
+    assert_eq!(elem(&v, 0), &Value::Integer(0x55));
+    assert_eq!(elem(&v, 1), &Value::Integer(0x77));
+    assert_eq!(elem(&v, 2), &s(b"0000000000000041"));
+    assert_eq!(elem(&v, 3), &Value::Integer(3));
+    assert_eq!(elem(&v, 4), &s(b"x"));
+    assert_eq!(eval(&mut it, "CNT"), Value::Integer(0x55));
+    assert_eq!(eval(&mut it, "ALIS"), Value::Integer(0x77));
+}
+
+#[test]
+fn buffer_fields() {
+    let mut it = loaded("ops");
+    let before = it.ns.len();
+    let v = eval(&mut it, "FLDS");
+    assert_eq!(ints(&v)[..3], [0x4433_2211, 0x77, 0x21]);
+    assert_eq!(elem(&v, 3), &Value::Buffer(vec![0x11, 0x22, 0x33, 0x44, 0xef, 0xbe, 0x77, 0x08]));
+    // The method's own names are gone once it returned.
+    assert_eq!(it.ns.len(), before);
+    assert_eq!(eval(&mut it, "SER"), Value::Integer(5));
+    assert_eq!(it.ns.len(), before);
+}
+
+#[test]
+fn windows_answers() {
+    let mut it = loaded("ops");
+    let v = eval(&mut it, "OSIQ");
+    assert_eq!(elem(&v, 0), &Value::Integer(3));
+    assert_eq!(elem(&v, 1), &s(b"Microsoft Windows NT"));
+    assert_eq!(elem(&v, 2), &Value::Integer(2));
+    let asked: Vec<_> = it.osi_queries().iter().map(|q| (q.text().to_vec(), q.answer)).collect();
+    assert_eq!(asked[0], (b"Windows 2009".to_vec(), true));
+    assert_eq!(asked[2], (b"Linux".to_vec(), false));
+}
+
+#[test]
+fn match_sync_debug_notify() {
+    let mut it = loaded("ops");
+    assert_eq!(ints(&eval(&mut it, "MTCH")), [1, 3, u64::MAX]);
+    let v = ints(&eval(&mut it, "SYNC"));
+    assert_eq!(v[..2], [0, 0]);
+    assert_ne!(v[2], 0);
+    eval(&mut it, "DBUG");
+    assert_eq!(it.platform.debug, [b"debug text".to_vec()]);
+    let n = it.take_notifications();
+    assert_eq!(n.len(), 1);
+    assert_eq!(n[0].value, 0x80);
+    assert_eq!(format!("{}", it.ns.path(n[0].node)), "\\_SB_");
+}
+
+#[test]
+fn errors_name_where() {
+    let mut it = loaded("ops");
+    let e = it.evaluate("MOD0", &mut []).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::DivideByZero);
+    let m = e.method.unwrap();
+    assert_eq!(format!("{}", it.ns.path(m)), "\\MOD0");
+    assert_eq!(e.table, 0);
+    assert!(e.offset > 36);
+    assert_eq!(it.last_errors().count(), 1);
+    // A name in a package is a reference; one never defined is its path.
+    let v = eval(&mut it, "PKGN");
+    assert!(matches!(elem(&v, 0), Value::Ref(_)));
+    assert_eq!(it.evaluate("NOTH", &mut []).unwrap(), None);
+}
+
+#[test]
+fn regions_and_fields() {
+    let mut it = loaded("regions");
+    eval(&mut it, "WRIT");
+    let io = |it: &Interpreter<Model>, a: u64| {
+        *it.platform.bytes.get(&(space::SYSTEM_IO, a)).unwrap_or(&0)
+    };
+    assert_eq!(io(&it, 0x100), 0xaa);
+    assert_eq!(io(&it, 0x101), 0x55);
+    assert_eq!(io(&it, 0x102), 0xf0);
+    assert_eq!(
+        [io(&it, 0x104), io(&it, 0x105), io(&it, 0x106), io(&it, 0x107)],
+        [0x78, 0x56, 0x34, 0x12]
+    );
+    // A DWordAcc field written as one dword, WriteAsZeros around its bits.
+    assert!(it.platform.log.iter().any(|&(w, sp, a, width, v)| w
+        && sp == space::SYSTEM_IO
+        && a == 0x108
+        && width == 32
+        && v == 0xff0));
+    // The IndexField: the index register got the byte offset, the data
+    // register the value; IFB (4 bits) preserved the rest of its byte.
+    assert!(it.platform.log.iter().any(|&(w, _, a, _, v)| w && a == 0x10c && v == 2));
+    assert!(it.platform.log.iter().any(|&(w, _, a, _, v)| w && a == 0x10d && v == 0x77));
+    // The BankField: bank 1 selected, then its register.
+    let bank =
+        it.platform.log.iter().position(|&(w, _, a, _, v)| w && a == 0x10e && v == 1).unwrap();
+    assert!(it.platform.log[bank..].iter().any(|&(w, _, a, _, v)| w && a == 0x10f && v == 0x99));
+    // QWordAcc: one 64-bit write.
+    assert!(it.platform.log.iter().any(|&(w, sp, a, width, _)| w
+        && sp == space::SYSTEM_MEMORY
+        && a == 0xfed0_0000
+        && width == 64));
+    // PCI_Config: 00:1f.0 (its _ADR), offset 0x60.
+    let lpc = 0x1f << 19 | 0x60;
+    assert_eq!(*it.platform.bytes.get(&(space::PCI_CONFIG, lpc)).unwrap(), 0x0b);
+    let v = eval(&mut it, "READ");
+    assert_eq!(ints(&v)[..7], [0xaa, 0x0f, 0x1234_5678, 0x1122_3344_5566_7788, 0x77, 0x99, 0x0b]);
+    assert_eq!(elem(&v, 7), &Value::Buffer(vec![0; 16]));
+    let e = it.evaluate("PAST", &mut []).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::RegionBounds);
+}
+
+#[test]
+fn devices_initialize_in_order() {
+    let mut it = loaded("devices");
+    let s = it.initialize();
+    let mut order = vec![1, 2, 3, 4, 5];
+    order.resize(16, 0);
+    assert_eq!(eval(&mut it, "ORDR"), Value::Buffer(order));
+    assert_eq!(s.ini_run, 4);
+    assert_eq!(s.ini_failed, 1);
+    assert_eq!(s.devices, 6);
+    let found = it.find_devices(b"PNP0C0A").unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(format!("{}", it.ns.path(found[0])), "\\_SB_.DEVA.DEVB");
+    assert!(it.has_id(found[0], b"PNP0C0A").unwrap());
+    let deva = it.find_devices(b"GALA0001").unwrap()[0];
+    assert_eq!(it.status(deva).unwrap(), 0x0f);
+}
+
+#[test]
+fn pci_routing_through_a_link() {
+    let mut it = loaded("prt");
+    it.platform.bytes.insert((space::PCI_CONFIG, 1 << 19 | 0x60), 0x80);
+    it.evaluate("_PIC", &mut [Value::Integer(1)]).unwrap();
+    let pci0 = it.find_devices(b"PNP0A03").unwrap()[0];
+    let routes = it.pci_routing(pci0).unwrap();
+    assert_eq!(routes.len(), 3);
+    assert_eq!((routes[0].device, routes[0].pin, routes[1].index), (3, 0, 22));
+    assert_eq!(routes[0].source, routes[2].source);
+    let direct = it.pci_irq(&routes[1]).unwrap();
+    assert_eq!((direct.gsi, direct.level, direct.active_low), (22, true, true));
+    // Disabled (0x80): the first possible IRQ is set with _SRS, then read.
+    let link = it.pci_irq(&routes[0]).unwrap();
+    assert_eq!((link.gsi, link.level, link.active_low, link.assigned), (5, true, false, true));
+    assert_eq!(*it.platform.bytes.get(&(space::PCI_CONFIG, 1 << 19 | 0x60)).unwrap(), 5);
+    let again = it.pci_irq(&routes[0]).unwrap();
+    assert_eq!((again.gsi, again.assigned), (5, false));
+}
+
+// ---- Hand-assembled AML ------------------------------------------------
+
+/// A DSDT around `body` (revision 2), its checksum right.
+fn table(body: &[u8]) -> Vec<u8> {
+    let mut t = Vec::new();
+    t.extend_from_slice(b"DSDT");
+    t.extend_from_slice(&((36 + body.len()) as u32).to_le_bytes());
+    t.push(2);
+    t.push(0);
+    t.extend_from_slice(b"GALA  TEST    ");
+    t.extend_from_slice(&[0; 12]);
+    assert_eq!(t.len(), 36);
+    t.extend_from_slice(body);
+    let sum = t.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    t[9] = 0u8.wrapping_sub(sum);
+    t
+}
+
+/// Method (name, args) { body }: one-byte package length when it fits.
+fn method(name: &[u8; 4], args: u8, body: &[u8]) -> Vec<u8> {
+    let len = 1 + 4 + 1 + body.len();
+    let mut m = vec![0x14];
+    if len < 0x3f {
+        m.push(len as u8);
+    } else {
+        let len = len + 1;
+        m.push(0x40 | (len & 0xf) as u8);
+        m.push((len >> 4) as u8);
+    }
+    m.extend_from_slice(name);
+    m.push(args);
+    m.extend_from_slice(body);
+    m
+}
+
+#[test]
+fn endless_loops_end() {
+    // While (One) {}
+    let t = table(&method(b"SPIN", 0, &[0xa2, 0x02, 0x01]));
+    let mut it = Interpreter::new(Model::default()).unwrap();
+    it.load_table(&t).unwrap();
+    let e = it.evaluate("SPIN", &mut []).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::LoopLimit);
+    // While (One) { Sleep (1000) }: the sleeps are bounded by the budget.
+    it.limits.loop_iterations = u64::MAX;
+    let e = it.evaluate("SPIN", &mut []).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::StepBudget);
+}
+
+#[test]
+fn recursion_ends() {
+    // Method (DEEP) { DEEP () }
+    let t = table(&method(b"DEEP", 0, b"DEEP"));
+    let mut it = Interpreter::new(Model::default()).unwrap();
+    it.load_table(&t).unwrap();
+    let e = it.evaluate("DEEP", &mut []).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::TooDeep);
+    // Operands nested past the depth limit: Add (Add (Add (...))).
+    let mut body = vec![0xa4];
+    body.extend(std::iter::repeat_n([0x72], 200).flatten());
+    body.push(0x01);
+    for _ in 0..200 {
+        body.extend_from_slice(&[0x01, 0x00]);
+    }
+    let t = table(&method(b"NEST", 0, &body));
+    it.load_table(&t).unwrap();
+    assert_eq!(it.evaluate("NEST", &mut []).unwrap_err().kind, ErrorKind::TooDeep);
+}
+
+#[test]
+fn a_broken_term_skips_only_its_scope() {
+    // Scope (\_SB) { Device (DEV0) { <bad opcode> } Name (OKAY, 1) }, then
+    // Name (LAST, 2) at the root.
+    let dev = [0x5b, 0x82, 0x07, b'D', b'E', b'V', b'0', 0xf4, 0xf5];
+    let mut sb = vec![0x10, 0, b'\\', b'_', b'S', b'B', b'_'];
+    sb.extend_from_slice(&dev);
+    sb.extend_from_slice(&[0x08, b'O', b'K', b'A', b'Y', 0x01]);
+    sb[1] = (sb.len() - 1) as u8;
+    let mut body = sb;
+    body.extend_from_slice(&[0x08, b'L', b'A', b'S', b'T', 0x0a, 0x02]);
+    let mut it = Interpreter::new(Model::default()).unwrap();
+    let s = it.load_table(&table(&body)).unwrap();
+    assert_eq!(s.errors, 1);
+    let e = it.last_errors().next().copied().unwrap();
+    assert_eq!(e.kind, ErrorKind::BadOpcode(0xf4));
+    assert_eq!(e.offset, 36 + 7 + 7);
+    assert_eq!(eval(&mut it, "\\_SB.OKAY"), Value::Integer(1));
+    assert_eq!(eval(&mut it, "LAST"), Value::Integer(2));
+    assert!(
+        it.ns.lookup(ROOT, &crate::name::NamePath::parse_text("\\_SB.DEV0").unwrap()).is_some()
+    );
+}
+
+#[test]
+fn malformed_lengths_and_names() {
+    let mut it = Interpreter::new(Model::default()).unwrap();
+    // A package length past the table, a truncated name, a huge buffer.
+    for body in [
+        &[0x10, 0x3f, b'\\'][..],
+        &[0x08, b'A', b'B'][..],
+        &[0x08, b'B', b'U', b'F', b'F', 0x11, 0x06, 0x0c, 0xff, 0xff, 0xff, 0x7f][..],
+        &[0x5b][..],
+        &[0x14, 0x80][..],
+    ] {
+        let s = it.load_table(&table(body)).unwrap();
+        assert_eq!(s.errors, 1, "{body:x?}");
+    }
+    assert!(it.load_table(&[0; 10]).is_err());
+    let mut t = table(&[0x08, b'X', b'X', b'X', b'X', 0x01]);
+    t[9] ^= 1;
+    assert!(!it.load_table(&t).unwrap().checksum_ok);
+}
+
+/// Every fixture with bytes changed at random (a fixed seed): loading
+/// and running every method must end without a panic.
+#[test]
+fn mutated_tables_never_panic() {
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for name in ["ops", "regions", "devices", "prt"] {
+        let original = fixture(name);
+        for _ in 0..150 {
+            let mut t = original.clone();
+            for _ in 0..1 + next() % 6 {
+                let i = 36 + (next() as usize) % (t.len() - 36);
+                t[i] = next() as u8;
+            }
+            let mut it = Interpreter::new(Model::default()).unwrap();
+            it.limits.steps = 20_000;
+            if it.load_table(&t).is_err() {
+                continue;
+            }
+            let mut methods = Vec::new();
+            it.ns.walk(ROOT, |n, _| {
+                if matches!(it.ns.object(n), Some(crate::Object::Method(_))) {
+                    methods.push(n);
+                }
+                true
+            });
+            for m in methods {
+                let _ = it.evaluate_node(m, &mut [Value::Integer(3), Value::Integer(1)]);
+            }
+            let _ = it.initialize();
+        }
+    }
+}
+
+/// The deepest nesting the default limits allow fits in 64 KiB of stack
+/// (the kernel runs the interpreter on a thread with 124 KiB; Cargo.toml
+/// builds this crate at opt-level 1 in test builds as in the kernel's).
+/// `AML_STACK_KB` measures another size.
+#[test]
+fn the_limits_fit_a_kernel_stack() {
+    let worst = || {
+        // Method (DEEP) { While (One) { If (One) { Return (Add (1, DEEP (), )) } } }
+        let body =
+            [0xa2, 0x0c, 0x01, 0xa0, 0x09, 0x01, 0xa4, 0x72, 0x01, b'D', b'E', b'E', b'P', 0x00];
+        let mut t = method(b"DEEP", 0, &body);
+        let mut nest = vec![0xa4];
+        nest.extend(std::iter::repeat_n([0x72], 200).flatten());
+        nest.push(0x01);
+        for _ in 0..200 {
+            nest.extend_from_slice(&[0x01, 0x00]);
+        }
+        t.extend(method(b"NEST", 0, &nest));
+        let mut it = Interpreter::new(Model::default()).unwrap();
+        assert_eq!(it.load_table(&table(&t)).unwrap().errors, 0);
+        assert_eq!(it.evaluate("DEEP", &mut []).unwrap_err().kind, ErrorKind::TooDeep);
+        assert_eq!(it.evaluate("NEST", &mut []).unwrap_err().kind, ErrorKind::TooDeep);
+    };
+    std::thread::Builder::new()
+        .stack_size(std::env::var("AML_STACK_KB").map_or(64, |v| v.parse().unwrap()) * 1024)
+        .spawn(worst)
+        .unwrap()
+        .join()
+        .unwrap();
+}

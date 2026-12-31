@@ -10819,6 +10819,15 @@ owner's laptop):
 4. The screen: the firmware's framebuffer (GOP) on x86-64; on ARM
    laptops what their firmware gives.
 5. Power: the lid, the battery's state, the backlight, sleep (ACPI).
+   First the AML interpreter they all need: done as a crate of gala's
+   own (`kernel/aml`, ARCHITECTURE "ACPI: the AML interpreter"),
+   host-tested on gala's own ASL. Next, in this order: (a) load the
+   DSDT and SSDTs at boot and initialize the devices (`_OSI` as Windows
+   11); (b) `_PRT` for PCI INTx through the I/O APIC (step 1's AHCI
+   without MSI); (c) `_S5` power-off and the FADT's reset register; (d)
+   the power button (SCI, PM1 fixed events), the lid and the battery
+   into GetSystemPowerStatus; (e) the backlight (`_BCL`/`_BCM`/`_BQC`)
+   and S3.
 6. A machine-sized test: R8's updater and R9's handover on the laptop,
    every release taken for a week with nothing restarted by hand.
 

@@ -4196,6 +4196,25 @@ export-tests` runs `user/pk_install_test/make_source.py` after exporting,
 because that package source zips `user/bin/hello.exe` (a change to ntrt
 changes every ntrt-based exe). New derived data goes in the same place.
 
+### ACPI test tables (kernel/aml)
+
+The AML interpreter's host tests (`cargo test -p aml`) load tables
+compiled from gala's own ASL in `kernel/aml/fixtures/`; the `.aml`
+files are checked in beside their sources. After changing a `.asl`,
+recompile it there with ACPICA's compiler (Ubuntu's `acpica-tools`):
+`iasl -p <name> <name>.asl`, and commit both. Pitfalls: iasl refuses a
+package element that is not a constant or a name (fill a `Package (N)
+{}` with `Local7 [i] = ...` instead), a field that runs past a region's
+constant length (give the region a length from a Name to test an
+out-of-bounds field at run time), a Device with neither `_HID` nor
+`_ADR`, and a name it cannot resolve (declare it with `External`). Never
+store a table QEMU or OVMF generated (THIRD_PARTY.md); to read one,
+disassemble it in the scratch directory (`iasl -d`), and the boot
+scenarios are where the interpreter meets them. `AML_STACK_KB=<n>`
+runs `the_limits_fit_a_kernel_stack` on another stack size, to measure
+what the deepest evaluation takes after a change to the interpreter's
+recursion.
+
 ### Reproducible user binaries
 
 `cargo xtask export-tests` output must be the same on every machine (CI
