@@ -6790,7 +6790,13 @@ a browser") is tested at three depths:
 - **The remote_* scenarios**: `remote_session` (gala in QEMU, xtask's
   PCP router on the host at 10.0.2.2:53510, the QR code read off the
   screen with `rqrr`, the page driven through pairing, `sendkey y`, the
-  logon as galatest and Explorer's desktop), `remote_bad_fingerprint`,
+  logon as galatest, the page's canvas (once its updates stop for 1.5 s)
+  compared pixel for pixel with QEMU's screendump right after it, again
+  until they match (the channel carries a whole uncompressed frame in
+  tens of seconds, and the clock's minute may change meanwhile), a click from the page on rdp_test's window found in
+  the screendump, and the owner's End clicked with the PS/2 mouse,
+  `mouse_move` from where the helper's click left the pointer),
+  `remote_bad_fingerprint`,
   `remote_expired`, `remote_cgnat` and `remote_no_mapping`. Each
   scenario's router has a fixed host port (`webrtc::REMOTE_ROUTERS`), so
   two runs of one scenario cannot run at once. The browser reaches the
@@ -6807,6 +6813,15 @@ playwright` and `NODE_PATH="$(npm root -g)"`; CI's boot jobs install
 WebAssembly into `target/connect-wasm`, wasm-bindgen's CLI from PREBUILT
 `wasm-bindgen`), before the boot.
 
+- **Pitfall: `Desktop::compose` runs once a pixel.** What it asks of a
+  layer (where it is, whether a point is on it) must be a field read,
+  not a computation: the banner's rectangle measured its text on every
+  call, and the first whole frame of an assistance took minutes.
+- **Pitfall: host tests cannot log.** `crate::info!` writes to the
+  serial port, which a host test process does not have (SIGSEGV in
+  `port::read_from`): the assistance's host test drives `Desktop`'s
+  methods (`begin_assist`, `end_assist`, `take_assist_ended`), and the
+  free functions that log are the scenario's.
 - **Pitfall: the page's files are the system's too.** `web/connect/`,
   `web/connect-wasm/`, `web/src/connect.ts`, `web/src/Connect.tsx` and
   `web/build-connect.mjs` start ci.yml (its push `paths` and the

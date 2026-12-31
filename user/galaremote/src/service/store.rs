@@ -141,3 +141,23 @@ pub fn certificate(name: &str) -> Result<(Vec<u8>, [u8; 32]), (String, bool)> {
     }
     Ok((made.der, secret))
 }
+
+/// Remote assistance's one-use ticket (`rdpsrv::assist`): `text` in
+/// `rdpsrv::assist::TICKET`, beside the certificate, where only SYSTEM
+/// and Administrators can write (the directory's ACL, inherited). Err:
+/// the error.
+pub fn write_ticket(text: &str) -> Result<(), u32> {
+    // SAFETY: kernel32 with our name and data.
+    unsafe {
+        let path = wide(rdpsrv::assist::TICKET);
+        let h = CreateFileW(path.as_ptr(), GENERIC_WRITE, 0, null(), CREATE_ALWAYS, 0, null_mut());
+        if h == INVALID_HANDLE {
+            return Err(GetLastError());
+        }
+        let mut written = 0;
+        let ok = WriteFile(h, text.as_ptr(), text.len() as u32, &mut written, null_mut()) != 0;
+        FlushFileBuffers(h);
+        CloseHandle(h);
+        if ok { Ok(()) } else { Err(GetLastError()) }
+    }
+}

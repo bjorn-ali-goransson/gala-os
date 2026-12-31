@@ -15,7 +15,9 @@
 //!    channel, the pairing code shown here, the owner's Y or N, then the
 //!    session bridged to the RDP server (TCP 127.0.0.1:3389, rdpsrv.exe:
 //!    its own TLS and network level authentication, end to end with the
-//!    page).
+//!    page) as remote assistance: a one-use ticket and the line before
+//!    the RDP bytes (`rdpsrv::assist`) have rdpsrv show this console
+//!    session, the owner's screen, with a banner on it and its End.
 //! 4. The end - the session's, the offer's time, Esc or Ctrl+C - removes
 //!    the mapping (and the router drops it by itself two minutes after a
 //!    galaremote that could not) and closes the port.
@@ -539,6 +541,27 @@ fn addr_of(a: &SockaddrIn) -> Addr {
     Addr::V4(a.addr, u16::from_be(a.port))
 }
 
+/// Remote assistance's ticket (`rdpsrv::assist`) for this console
+/// session: written, and the line that names it.
+fn assist_ticket() -> Result<String, String> {
+    let mut session = 0;
+    // SAFETY: kernel32 with our output.
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0 {
+        // SAFETY: an error code, read at once.
+        return Err(format!("this program's session is unknown: error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let secret = random::<{ rdpsrv::assist::SECRET }>();
+    store::write_ticket(&rdpsrv::assist::ticket(&secret, session)).map_err(|e| {
+        format!("the remote assistance ticket could not be written in {}: error {e}", store::DIR)
+    })?;
+    log!(
+        "remote: assistance: a one-use ticket for session {session} (this console's) written for the RDP server"
+    );
+    Ok(rdpsrv::assist::preamble(&secret))
+}
+
 /// The TCP connection to the RDP server.
 fn connect_rdp(port: u16) -> Result<Socket, String> {
     // SAFETY: Winsock with our address.
@@ -843,12 +866,16 @@ pub fn run() -> u32 {
                 }
                 Notice::Ask { from } => {
                     write_raw(&format!(
-                        "\r\n  The remote user at {from} typed the right code.\r\n  Let them log on to this computer? Press Y to allow, N to refuse.\r\n\r\n"
+                        "\r\n  The remote user at {from} typed the right code.\r\n  Let them see and control this screen, everything on it? They log on\r\n  with an account of this computer. Press Y to allow, N to refuse.\r\n\r\n"
                     ));
                 }
-                Notice::Connect => match connect_rdp(o.rdp) {
-                    Ok(s) => {
+                Notice::Connect => match assist_ticket()
+                    .and_then(|line| Ok((line, connect_rdp(o.rdp)?)))
+                {
+                    Ok((line, s)) => {
                         rdp = Some(s);
+                        // The line first, then what the page sent.
+                        to_rdp.splice(0..0, line.into_bytes());
                         for m in offer.connected(now()) {
                             if let Notice::Log(l) = m {
                                 log!("{l}");

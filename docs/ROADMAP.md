@@ -275,7 +275,7 @@ has a section under "Open items".
 | SSH | SSH as a remote shell | in progress | steps 1-5 in their first form |
 | CP | An interactive console prompt | planned | serial line, screen and keyboard, gala-um's terminal; no SSH needed |
 | CA | Attaching a running process to a console window | in progress | steps 1-2 done: `gala console attach <pid> [--children]` / `detach` (the kernel swaps the standard handles; `console_attach`), FreeConsole, AllocConsole, AttachConsole; next: the window starting with the process's earlier output, `--pty` |
-| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; B6's first version (a remote session from any browser: `gala remote allow`, a QR code to gala-os.com/connect, WebRTC Direct with no server between, a pairing code and the owner's yes) done; a relay (TURN) for networks that take no incoming connections next, mstsc on real Windows as the reference |
+| RS | Remote access and sessions | in progress | A, B1, B2, B3a's window stations, presenters, console switch and window state apart from the compositor (bare desktops too) done; B3b's first version (the RDP server: NLA with NTLM's own tokens or SPNEGO's, a whole desktop as bitmaps, input, reconnect; IronRDP's client in both and FreeRDP) done; B6's first version (remote assistance from any browser: `gala remote allow`, a QR code to gala-os.com/connect, WebRTC Direct with no server between, a pairing code and the owner's yes, then the owner's own screen with a banner and its End) done; a relay (TURN) for networks that take no incoming connections next, mstsc on real Windows as the reference |
 | GPU | Graphics and GPU | in progress | G0 and G1 done; G2 in progress (OpenGL and Vulkan done, Direct3D 11's shared textures handed over between devices); G3 parked; compute on a real AMD card is item AMD |
 | AMD | An AMD compute driver: LLM tokens on Radeon AI PRO R9700 cards | in progress | gala's own driver for RDNA 4 (gfx1201), compute only, ported from Linux's amdgpu (MIT parts), under Mesa's RADV for llama.cpp's Vulkan backend, Windows and Linux programs alike; developed on one card passed through to a gala VM; stages A0-A6, A0 (RADV for gala without a card: `lx_radv`; built from source: `lx_radv_src`; for Windows with gala's winsys: `radv_win`, presenting to a window: `radv_wsi`) done, llama.cpp's Vulkan backend generating tokens on lavapipe (`lx_llama_vulkan`) as the user-space proof; the kernel prerequisites that need no card done (ECAM on x86-64 with extended capabilities, large 64-bit BARs, write-combining, MSI-X; the AMD-Vi IOMMU driver with the virtio, AHCI, NVMe and xHCI devices in translated domains, aliases behind bridges and IVMD ranges from the IVRS, faults logged on the unit's MSI, and their interrupts remapped); amdgpu's interface on `/dev/dri/renderD128` with the sim backend done (`lx_radv_kernel`, `lx_drm`); A1 next |
 | SND | Sound | steps 1-2 done; step 3 next | the virtio-sound driver and gala's GalaSound service (`sound_test`, its WAV file checked sample for sample); WASAPI in shared mode (gala's mmdevapi and audioses) with the kernel mixing every program onto the device (`audio_test`, `audio_mix`: two processes' sum checked sample for sample; `audio_capture`); next winmm's waveOut and DirectSound |
@@ -1665,12 +1665,18 @@ already have (mstsc, the Windows App, FreeRDP).
   (bound to both fingerprints; three wrong codes end the offer), the
   owner presses Y, and the page's RDP client (IronRDP in WebAssembly,
   web/connect-wasm) logs on to rdpsrv through gala's bridge on the
-  channel; the mapping is removed and the port closed at the end, at
-  expiry (10 minutes) or when the owner withdraws. No address the
+  channel and sees and controls the owner's own console session (remote
+  assistance: galaremote's one-use ticket, GalaSession's SESSION_ASSIST,
+  the screen mirrored into a frame and the helper's input beside the
+  local one, an amber banner naming the helper with an End button that
+  ends it); the mapping is removed and the port closed at the end, at
+  expiry (10 minutes) or when the owner withdraws or ends it. No address the
   browser can reach (no answer to PCP or NAT-PMP, carrier-grade NAT):
   gala says so and why, and stops. `remote_session` (the QR code read
-  off the screen, a wrong code, the right one, Y, Explorer's desktop in
-  headless Chromium), `remote_bad_fingerprint`, `remote_expired`,
+  off the screen, a wrong code, the right one, Y, the page's desktop the
+  console's screen pixel for pixel, a click from the page reaching
+  rdp_test's window on the console, the owner's End with the local
+  mouse; headless Chromium), `remote_bad_fingerprint`, `remote_expired`,
   `remote_cgnat`, `remote_no_mapping`; `cargo xtask webrtc-echo` and
   `cargo xtask remote-page` without a VM.
 
@@ -1718,11 +1724,16 @@ already have (mstsc, the Windows App, FreeRDP).
    where the offer today stops with the reason; UPnP-IGD port mapping
    (routers that offer only it are refused today); a global IPv6
    address (the link carries one; galaremote does not look for it yet);
-   a start menu tile "Allow a remote session" (galaremote needs an
-   administrator for its key: the tile elevates through UAC as the
-   installer's does) and a tray icon while an offer is open; the owner's
-   own console session offered to the remote user (remote assistance)
-   beside a session of their own, which is all B6 gives today.
+   a helper with no account here, let in by the pairing and the owner's
+   yes alone (the page's RDP logon today needs an account's password);
+   a start menu tile "Allow a remote session" without an administrator:
+   a service (rdpsrv, or galaremote's own as SYSTEM) keeping the DTLS
+   key and writing the ticket, the unprivileged program in the owner's
+   session asking it over a pipe whose client session it checks (today
+   galaremote needs an administrator for both, and the tile would
+   elevate through UAC); a tray icon while an offer is open; the
+   helper's view following their window's size and the screen's
+   (Deactivate-Reactivate) instead of ending on a size change.
 5. B5: sessions across a kernel handover (session, desktop and window
    state carried; the window registry is refused today), remote clients
    reconnecting after it.
@@ -1740,8 +1751,9 @@ reports WM_LBUTTONDOWN at the right client coordinates, and a reconnect
 after a disconnect gets the same session back. B4: two remote clients
 each log on to their own session and shell. B6: a browser on a network
 of its own reaches a gala behind a home router through the QR code,
-pairs, is let in by the owner and sees the desktop (done for routers
-that map ports); and behind carrier-grade NAT, through the relay.
+pairs, is let in by the owner and sees and controls the owner's screen
+(done for routers that map ports); and behind carrier-grade NAT, through
+the relay.
 
 **Design**: ARCHITECTURE "Plan: sessions and remote desktops", "Remote
 sessions from a browser".

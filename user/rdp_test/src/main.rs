@@ -7,7 +7,9 @@
 //! or the RDP-Tcp InitialProgram policy).
 //!
 //! It shows a captioned window whose client area is 400 x 300 at
-//! (100, 100) of the screen (AdjustWindowRectEx gives the frame around
+//! (100, 100) of the screen, or at the two numbers its command line ends
+//! with (`rdp_test.exe 860 100`: remote_session puts it beside
+//! galaremote's console window) (AdjustWindowRectEx gives the frame around
 //! it), teal (0x008080): the client looks for it at a known place. A
 //! framed window, since it must take the keyboard: a window shown is
 //! activated, a popup is not on gala's desktop. Each
@@ -73,6 +75,7 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetCurrentProcessId() -> u32;
+    fn GetCommandLineW() -> *const u16;
     fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> Bool;
     fn CreateDirectoryW(path: *const u16, sa: *const c_void) -> Bool;
     fn CreateFileW(
@@ -239,6 +242,27 @@ extern "system" fn window_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isiz
     }
 }
 
+/// The client area's origin: the last two numbers of the command line,
+/// else (100, 100).
+fn origin() -> (i32, i32) {
+    let mut line = [0u8; 256];
+    let mut n = 0;
+    // SAFETY: kernel32's command line, NUL-terminated.
+    unsafe {
+        let p = GetCommandLineW();
+        while n < line.len() && *p.add(n) != 0 {
+            line[n] = u8::try_from(*p.add(n)).unwrap_or(b'?');
+            n += 1;
+        }
+    }
+    let text = core::str::from_utf8(&line[..n]).unwrap_or("");
+    let mut words = text.split_ascii_whitespace().rev();
+    match (words.next().map(str::parse::<i32>), words.next().map(str::parse::<i32>)) {
+        (Some(Ok(y)), Some(Ok(x))) => (x, y),
+        _ => (100, 100),
+    }
+}
+
 fn main() -> u32 {
     let null = core::ptr::null_mut();
     // SAFETY: plain calls with our names, structures and handles.
@@ -285,7 +309,8 @@ fn main() -> u32 {
             report!("rdp_test: RegisterClassExW failed: {}", GetLastError());
             return 1;
         }
-        let mut r = Rect { left: 100, top: 100, right: 500, bottom: 400 };
+        let (x, y) = origin();
+        let mut r = Rect { left: x, top: y, right: x + 400, bottom: y + 300 };
         AdjustWindowRectEx(&mut r, STYLE, 0, 0);
         let hwnd = CreateWindowExW(
             0,

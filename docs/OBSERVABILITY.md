@@ -382,7 +382,9 @@ Lines that tools and agents rely on:
   user at X wants to connect; code NNN NNN shown (N attempts left)`, `a
   wrong code (N attempts left)`, `the code was right; asking the owner
   (for 60 s)`, `the browser left before it was let in (...); the offer
-  stands`, `remote: owner: allowed|refused`, `remote: session: started`,
+  stands`, `remote: owner: allowed them to see and control this
+  screen|refused`, `remote: assistance: a one-use ticket for session S
+  (this console's) written for the RDP server`, `remote: session: started`,
   the RDP connection's end, the SCTP statistics (bytes, retransmissions),
   `remote: offer over: <why>` (expired, withdrawn, attempts used, the
   browser or the RDP server ended the session), `remote: mapping:
@@ -391,7 +393,27 @@ Lines that tools and agents rely on:
   port P ...: mapped|removed`), the QR code read off the screen and the
   page's states and console lines (`xtask: remote: connect-check: state
   <state>: <text>`, `... page: connect: ...`, a panic in the page's
-  WebAssembly as `connect: gala_connect panicked: <message>; <stack>`).
+  WebAssembly as `connect: gala_connect panicked: <message>; <stack>`;
+  the page's desktop compared with the screen, `xtask: remote: the
+  page's desktop is the console's screen, pixel for pixel`, or `... is
+  not the screen yet: N pixels differ, within (x0, y0)-(x1, y1); it
+  catches up` for each comparison before, the two pictures kept beside
+  the QEMU monitor's socket as `<monitor>.page.ppm` and `.after.ppm`
+  when the last one fails).
+- Remote assistance (`kernel/src/nt/desktop/assist.rs`, rdpsrv's
+  `assist`): rdpsrv logs `rdp: connection N: remote assistance of
+  session S (galaremote's ticket ...; used up)` or why the line was
+  refused (malformed, from a peer that is not the loopback, no ticket
+  written, another secret), `... <user> will see and control session S,
+  the console's (WxH), as its owner allowed`, `... remote assistance:
+  <user> sees and controls session S`, `... the remote assistance of
+  session S ended on this machine (the owner's End, or the console left
+  the session: <status>)`; the kernel `desktop: session S: remote
+  assistance: <name> sees and controls this desktop (WxH); the banner's
+  End ends it`, a refusal while someone else helps, and `desktop:
+  session S: remote assistance of <name> ended: <why> (N frames
+  shown)`, with `assist` window events (`op` start or end, the session,
+  the helper, the size or why).
 - Kiosk mode (`kernel/src/nt/kiosk.rs`, ARCHITECTURE "Kiosk mode"):
   `kiosk: kiosk mode at boot: <program> <args> (watchdog N s)`, `kiosk:
   entered by pid P (gala.exe, user U): ...; kept for every boot`,

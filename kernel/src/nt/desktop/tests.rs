@@ -1503,6 +1503,112 @@ fn injected_input_reaches_a_desktop_a_test_frame_shows() {
     assert_eq!(inject(&two, at(0)).err(), Some(NtStatus::INVALID_DEVICE_STATE));
 }
 
+/// Remote assistance (`start_assist`, GalaSession's SESSION_ASSIST): the
+/// desktop the console shows stays there, and the helper's frame is its
+/// twin, drawn whole first (the banner on it) and then with the damage
+/// alone; the helper's input reaches the windows as the console's does;
+/// one helper at a time; the owner's End, the console leaving and the
+/// helper's connection closing end it (the frame goes: SESSION_DAMAGE
+/// refuses from then on); a desktop the console does not show takes
+/// none. (The free functions that log are the boot scenarios'; host
+/// tests have no serial port.)
+#[test]
+fn remote_assistance_mirrors_the_console_and_ends_on_the_owners_end() {
+    let (one, a) = shell_with_window(1, 9, 0x00ff_ff00);
+    let helper = |name| assist::Assist::new(Frame::new(640, 480).unwrap(), name);
+    let begin = |name| {
+        one.d
+            .lock()
+            .begin_assist(helper(name))
+            .map_err(|(e, other)| (e, other.map(|o| alloc::string::String::from(o.as_str()))))
+    };
+    assert_eq!(begin("galatest"), Err((NtStatus::INVALID_DEVICE_STATE, None)));
+    assert_eq!(take_damage(&one).err(), Some(NtStatus::INVALID_DEVICE_STATE));
+    one.d.lock().set_presenter(Presenter::Console).unwrap();
+    // A frame of another size than the screen's is not the screen.
+    let small = assist::Assist::new(Frame::new(320, 200).unwrap(), "galatest");
+    assert_eq!(
+        one.d.lock().begin_assist(small).err().map(|e| e.0),
+        Some(NtStatus::INVALID_DEVICE_STATE)
+    );
+    assert_eq!(begin("galatest"), Ok(()));
+    assert_eq!(query(&one).0, Kind::Console, "the console keeps showing it");
+    assert_eq!(begin("someone"), Err((NtStatus::DEVICE_BUSY, Some("galatest".into()))));
+    // The first damage is the whole screen; the frame is what the
+    // desktop composes, the banner included.
+    let first = take_damage(&one).unwrap();
+    assert_eq!(first.area, Some(Rect { x: 0, y: 0, w: 640, h: 480 }));
+    assert_eq!(first.size, (640, 480));
+    let mut px = [0u32; 1];
+    read_frame(&one, Rect { x: 41 + 10, y: 63 + 10, w: 1, h: 1 }, &mut px).unwrap();
+    assert_eq!(px[0], 0x00ff_ff00);
+    let (banner, end) = {
+        let d = one.d.lock();
+        let assist = d.assist.as_ref().unwrap();
+        (assist.rect(640), assist.end_button(640))
+    };
+    read_frame(&one, Rect { x: banner.x + 3, y: 3, w: 1, h: 1 }, &mut px).unwrap();
+    assert_eq!(px[0], assist::BAND);
+    assert_eq!(one.d.lock().pixel(banner.x + 3, 3), assist::BAND, "on the screen too");
+    assert_eq!(take_damage(&one).unwrap().area, None);
+    // The helper's input: the right button (see the Test frame's test).
+    let at = |buttons| Injected::Pointer { x: 41 + 30, y: 63 + 20, buttons };
+    for buttons in [0, 2, 0] {
+        assert!(matches!(inject(&one, at(buttons)), Ok(None)));
+    }
+    {
+        let mut d = one.d.lock();
+        let lp = 20 << 16 | 30;
+        assert_eq!(
+            messages(&mut d, 9),
+            [(WM_MOUSEMOVE, lp), (WM_RBUTTONDOWN, lp), (WM_RBUTTONUP, lp)]
+        );
+        assert_eq!(d.s.active, Some(a));
+    }
+    // The pointer moved: damage, mirrored.
+    assert!(take_damage(&one).unwrap().area.is_some());
+    // The owner's End: a click released on it.
+    {
+        let mut d = one.d.lock();
+        let (x, y) = (banner.x + end.x + 4, end.y + 4);
+        for buttons in [0, 1, 0] {
+            for r in go(&mut d, x, y, buttons) {
+                redraw(&mut d, r);
+            }
+        }
+        assert!(d.assist.is_none());
+        assert_eq!(
+            d.take_assist_ended().map(|e| e.1),
+            Some("the owner ended it (End on the banner)")
+        );
+        assert!(
+            messages(&mut d, 9).iter().all(|m| m.0 != WM_LBUTTONDOWN),
+            "End's click is the banner's"
+        );
+        assert_ne!(d.pixel(banner.x + 3, 3), assist::BAND, "the banner went");
+    }
+    assert_eq!(take_damage(&one).err(), Some(NtStatus::INVALID_DEVICE_STATE));
+    assert_eq!(inject(&one, at(0)).err(), Some(NtStatus::INVALID_DEVICE_STATE));
+    assert_eq!(
+        read_frame(&one, Rect { x: 0, y: 0, w: 1, h: 1 }, &mut px).err(),
+        Some(NtStatus::INVALID_DEVICE_STATE)
+    );
+    // Again; the console leaves: it ends.
+    assert_eq!(begin("galatest"), Ok(()));
+    {
+        let mut d = one.d.lock();
+        d.set_presenter(Presenter::None).unwrap();
+        assert_eq!(d.take_assist_ended().map(|e| e.1), Some("the console left this desktop"));
+    }
+    // And the helper's connection closing ends it.
+    one.d.lock().set_presenter(Presenter::Console).unwrap();
+    assert_eq!(begin("galatest"), Ok(()));
+    let mut d = one.d.lock();
+    d.end_assist("its RDP connection closed");
+    assert_eq!(d.take_assist_ended().map(|e| e.1), Some("its RDP connection closed"));
+    assert!(d.assist.is_none());
+}
+
 /// A bare desktop (nothing can show it: the server profile, no screen and
 /// no `presenter=`) is the window state alone:
 /// windows are made, shown, placed, retitled and painted, the clock runs,

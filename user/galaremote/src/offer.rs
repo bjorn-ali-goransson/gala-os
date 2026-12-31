@@ -419,7 +419,7 @@ impl Offer {
             self.endpoint.send(&[pair::APPROVED]);
             self.stage = Stage::Connecting;
             out.push(Notice::Log(
-                "remote: owner: allowed; connecting the session to the RDP server".into(),
+                "remote: owner: allowed them to see and control this screen; connecting them to the RDP server".into(),
             ));
             out.push(Notice::Connect);
         } else {

@@ -15,6 +15,12 @@
 //   desktop                  waits for the desktop on the canvas (not one
 //                            colour, then Explorer's white window over a
 //                            tenth of it): `connect-check: desktop ok ...`
+//   frame <path>             waits for the desktop on the canvas and for
+//                            its updates to stop for 1.5 s, then writes
+//                            the canvas's pixels to <path> as a binary
+//                            PPM: `connect-check: frame <w>x<h> ...`
+//   click <x> <y>            the mouse moved to desktop pixel (x, y) of
+//                            the canvas and its left button clicked
 //   disconnect               the page's Disconnect button
 //   quit                     closes the browser
 //
@@ -86,6 +92,52 @@ async function desktop() {
   say(`desktop FAILED: ${seen || "no desktop on the page"}`);
 }
 
+async function frame(path) {
+  const limit = Date.now() + 180_000;
+  let last = null;
+  let since = Date.now();
+  while (Date.now() < limit) {
+    const u = await page.evaluate(() => {
+      const c = document.getElementById("screen");
+      if (!c || c.closest("[hidden]")) return null;
+      return c.closest("main")?.dataset.updates ?? "0";
+    });
+    if (u === null || u !== last) {
+      last = u;
+      since = Date.now();
+    } else if (Date.now() - since >= 1500) {
+      const { w, h, rgb } = await page.evaluate(() => {
+        const c = document.getElementById("screen");
+        const d = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+        const out = new Array(c.width * c.height * 3);
+        for (let i = 0, j = 0; i < d.length; i += 4) {
+          out[j++] = d[i];
+          out[j++] = d[i + 1];
+          out[j++] = d[i + 2];
+        }
+        return { w: c.width, h: c.height, rgb: out };
+      });
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(path, Buffer.concat([Buffer.from(`P6\n${w} ${h}\n255\n`), Buffer.from(rgb)]));
+      return say(`frame ${w}x${h} written after ${last} updates`);
+    }
+    await new Promise((res) => setTimeout(res, 100));
+  }
+  say(`frame FAILED: ${last === null ? "no desktop on the page" : "its updates did not stop"}`);
+}
+
+async function click(x, y) {
+  const at = await page.evaluate(([x, y]) => {
+    const c = document.getElementById("screen");
+    const r = c.getBoundingClientRect();
+    return [r.left + (x * r.width) / c.width, r.top + (y * r.height) / c.height];
+  }, [x, y]);
+  await page.mouse.move(at[0], at[1]);
+  await page.mouse.down();
+  await page.mouse.up();
+  say(`clicked at ${x}, ${y}`);
+}
+
 const lines = createInterface({ input: process.stdin });
 for await (const line of lines) {
   const [cmd, ...rest] = line.trim().split(/\s+/);
@@ -100,6 +152,10 @@ for await (const line of lines) {
     say(`logging on as ${rest[0]}`);
   } else if (cmd === "desktop") {
     await desktop();
+  } else if (cmd === "frame") {
+    await frame(rest[0]);
+  } else if (cmd === "click") {
+    await click(Number(rest[0]), Number(rest[1]));
   } else if (cmd === "disconnect") {
     await page.click("#disconnect");
     say("disconnected");

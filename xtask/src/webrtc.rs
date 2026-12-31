@@ -17,7 +17,7 @@
 use std::fs;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -643,9 +643,10 @@ pub fn router(name: &str, log: &Path) -> Result<Option<Router>> {
     Ok(Some(Router { stop, thread: Some(thread) }))
 }
 
-/// The QR code on the screen (QEMU's screendump), decoded.
-fn screen_qr(monitor: &Path) -> Result<String> {
-    let ppm = monitor.with_extension("remote.ppm");
+/// The machine's screen (QEMU's screendump) as `<monitor>.<tag>.ppm`:
+/// its width, height and RGB rows, and the file.
+fn screendump(monitor: &Path, tag: &str) -> Result<(usize, usize, Vec<u8>, PathBuf)> {
+    let ppm = monitor.with_extension(format!("{tag}.ppm"));
     let _ = fs::remove_file(&ppm);
     crate::monitor_command(monitor, &format!("screendump {}", ppm.display()))?;
     let mut last = 0;
@@ -657,8 +658,74 @@ fn screen_qr(monitor: &Path) -> Result<String> {
         }
         last = len;
     }
-    // Kept when no code decodes: the screen that was read.
     let (w, h, rgb) = crate::read_ppm(&ppm)?;
+    Ok((w, h, rgb, ppm))
+}
+
+/// An RGB picture: width, height, rows.
+type Picture = (usize, usize, Vec<u8>);
+
+/// Where the browser's picture differs from the screen's: None when it
+/// is the same, pixel for pixel; else how many pixels and their bounds.
+fn differences(page: &Picture, screen: &Picture) -> Option<String> {
+    if (page.0, page.1) != (screen.0, screen.1) {
+        return Some(format!(
+            "the page's desktop is {}x{}, the screen {}x{}",
+            page.0, page.1, screen.0, screen.1
+        ));
+    }
+    let w = page.0;
+    let (mut n, mut x0, mut y0, mut x1, mut y1) = (0usize, usize::MAX, usize::MAX, 0, 0);
+    for (i, (a, b)) in page.2.chunks_exact(3).zip(screen.2.chunks_exact(3)).enumerate() {
+        if a != b {
+            n += 1;
+            let (x, y) = (i % w, i / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    (n > 0).then(|| format!("{n} pixels differ, within ({x0}, {y0})-({x1}, {y1})"))
+}
+
+/// The pixel at (x, y), 0xRRGGBB.
+fn rgb_at(p: &Picture, x: usize, y: usize) -> u32 {
+    let i = 3 * (y * p.0 + x);
+    u32::from(p.2[i]) << 16 | u32::from(p.2[i + 1]) << 8 | u32::from(p.2[i + 2])
+}
+
+/// rdp_test's teal client area (user/rdp_test: 400 x 300 from
+/// `origin`) where nothing covers it: the middle of the first 21 x 21
+/// block of teal, scanning from its top left.
+fn uncovered_teal(p: &Picture, origin: (usize, usize)) -> Option<(usize, usize)> {
+    const TEAL: u32 = 0x00_80_80;
+    let (ox, oy) = origin;
+    let inside = |x: usize, y: usize| x < p.0 && y < p.1 && rgb_at(p, x, y) == TEAL;
+    let block = |x: usize, y: usize| (0..21).all(|j| (0..21).all(|i| inside(x + i, y + j)));
+    (oy..oy + 300 - 21)
+        .step_by(4)
+        .flat_map(|y| (ox..ox + 400 - 21).step_by(4).map(move |x| (x, y)))
+        .find(|&(x, y)| block(x, y))
+        .map(|(x, y)| (x + 10, y + 10))
+}
+
+/// The remote assistance banner's End button (kernel/src/nt/desktop/
+/// assist.rs: amber at the screen's top, End the light button at its
+/// right): its middle.
+fn end_button(p: &Picture) -> Option<(usize, usize)> {
+    const BAND: u32 = 0xf9_c7_4f;
+    const BUTTON: u32 = 0xfd_fd_fd;
+    let row = 3;
+    let x0 = (0..p.0).find(|&x| rgb_at(p, x, row) == BAND)?;
+    let x1 = (x0..p.0).take_while(|&x| rgb_at(p, x, row) == BAND).last()?;
+    let mid = 18;
+    let b1 = (x0..=x1).rev().find(|&x| rgb_at(p, x, mid) == BUTTON)?;
+    let b0 = (x0..=b1).rev().take_while(|&x| rgb_at(p, x, mid) == BUTTON).last()?;
+    Some(((b0 + b1) / 2, mid))
+}
+
+/// The QR code on the screen (QEMU's screendump), decoded.
+fn screen_qr(monitor: &Path) -> Result<String> {
+    // Kept when no code decodes: the screen that was read.
+    let (w, h, rgb, ppm) = screendump(monitor, "remote")?;
     let mut img = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| {
         let i = 3 * (y * w + x);
         ((u32::from(rgb[i]) * 3 + u32::from(rgb[i + 1]) * 6 + u32::from(rgb[i + 2])) / 10) as u8
@@ -779,12 +846,88 @@ pub fn client(kind: Remote, port: u16, log: &Path, monitor: &Path) -> Result {
             page.wait("state logon:", 60)?;
             wait("remote: session: started", 30)?;
             page.send("logon galatest Gala-Test-1")?;
-            page.send("desktop")?;
-            let r = page.wait("desktop ", 300)?;
-            if !r.contains("desktop ok") {
-                return Err(r);
+            wait("remote assistance: galatest sees and controls session 1", 120)?;
+            // The browser shows the console's screen: the page's canvas
+            // once its updates stop for a moment, against the screen
+            // right after. The channel carries a whole frame in tens of
+            // seconds (uncompressed bitmaps), so the screen may have
+            // moved on meanwhile (the clock's minute): the page then
+            // catches up, and is compared again, until it is the screen
+            // or the deadline passes.
+            let shot = monitor.with_extension("page.ppm");
+            let until = Instant::now() + Duration::from_secs(240);
+            let after_p: Picture = loop {
+                page.send(&format!("frame {}", shot.display()))?;
+                let r = page.wait("frame ", 180)?;
+                if !r.contains(" written ") {
+                    return Err(r);
+                }
+                let after = screendump(monitor, "after")?;
+                let (w, h, rgb) = crate::read_ppm(&shot)?;
+                let after_p: Picture = (after.0, after.1, after.2);
+                match differences(&(w, h, rgb), &after_p) {
+                    None => {
+                        note(
+                            log,
+                            &format!(
+                                "remote: the page's desktop is the console's screen, pixel for pixel ({w}x{h})"
+                            ),
+                        );
+                        break after_p;
+                    }
+                    Some(d) if Instant::now() < until => note(
+                        log,
+                        &format!(
+                            "remote: the page's desktop is not the screen yet: {d}; it catches up"
+                        ),
+                    ),
+                    Some(d) => {
+                        return Err(format!(
+                            "the page's desktop ({}) is not the console's screen ({}): {d}",
+                            shot.display(),
+                            after.3.display()
+                        ));
+                    }
+                }
+            };
+            // A click from the page reaches rdp_test's window on the
+            // console's desktop (its client area at (860, 100): the
+            // scenario's `start_args`).
+            let (ox, oy) = (860, 100);
+            let (x, y) = uncovered_teal(&after_p, (ox, oy)).ok_or_else(|| {
+                format!(
+                    "rdp_test's window is not on the screen ({})",
+                    monitor.with_extension("after.ppm").display()
+                )
+            })?;
+            page.send(&format!("click {x} {y}"))?;
+            wait(&format!("rdp_test: WM_LBUTTONDOWN at ({}, {})", x - ox, y - oy), 60)?;
+            note(
+                log,
+                &format!("remote: the page's click at ({x}, {y}) reached rdp_test on the console"),
+            );
+            // The owner ends it: the local mouse (PS/2, relative from
+            // where the helper's click left the pointer) on the banner's
+            // End.
+            let screen = screendump(monitor, "banner")?;
+            let (ex, ey) = end_button(&(screen.0, screen.1, screen.2))
+                .ok_or_else(|| format!("no End button on the screen ({})", screen.3.display()))?;
+            let (mut dx, mut dy) = (ex as i64 - x as i64, ey as i64 - y as i64);
+            while dx != 0 || dy != 0 {
+                let (sx, sy) = (dx.clamp(-100, 100), dy.clamp(-100, 100));
+                crate::monitor_command(monitor, &format!("mouse_move {sx} {sy}"))?;
+                (dx, dy) = (dx - sx, dy - sy);
+                thread::sleep(Duration::from_millis(20));
             }
-            page.send("disconnect")?;
+            thread::sleep(Duration::from_millis(200));
+            crate::monitor_command(monitor, "mouse_button 1")?;
+            thread::sleep(Duration::from_millis(100));
+            crate::monitor_command(monitor, "mouse_button 0")?;
+            wait(
+                "remote assistance of galatest ended: the owner ended it (End on the banner)",
+                60,
+            )?;
+            page.wait("state ended:", 60)?;
             wait("remote: offer over: ", 120)?;
             drop(page);
             wait("remote: UDP port 3390 closed", 30)

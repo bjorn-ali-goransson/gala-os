@@ -681,7 +681,7 @@ pub static COMMANDS: &[Command] = &[
         ..cmd(Id::Update, &["system", "update"], C::Machine, E::Changes)
     },
     Command {
-        summary: "allow a remote session from a browser: a QR code and a link to gala-os.com/connect, a pairing code, your approval, then the remote user logs on over RDP",
+        summary: "let someone see and control your screen from a browser: a QR code and a link to gala-os.com/connect, a pairing code, your approval, then they log on over RDP and a banner shows while they are connected",
         more: "Runs in this console until the session ends or the offer expires (Esc or Ctrl+C withdraws it). One UDP port is opened on the router (PCP or NAT-PMP; a public address needs none) and closed again at the end; the link carries the public address and port, the fingerprint of this machine's certificate (%ProgramData%\\gala\\remote) and a fresh secret, and goes to no server. The remote user types the code shown here, you press Y, and they log on with an account of this machine as an RDP client would (rdpsrv.exe must be running). Behind a router that maps no ports, or behind your provider's NAT, it says so and stops: there is no relay yet. An administrator only.",
         args: &[
             shown(opt("port", Kind::Value, "the UDP port to offer (default 3390)"), "<port>"),

@@ -17377,21 +17377,30 @@ const BASE_SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         // A remote session from a browser (ROADMAP RS, ARCHITECTURE
-        // "Remote sessions from a browser"): `gala remote allow` in a
+        // "Remote sessions from a browser"): remote assistance of the
+        // owner's own screen. rdp_test's window is on the console's
+        // desktop (start_as=system,user); `gala remote allow` in a
         // console window asks the router (xtask's, answering PCP at
         // 10.0.2.2:53510) for UDP port 3390, draws the link's QR code
         // and waits. The host reads the code off the screen, gives its
         // link to the connect page (web/, built as the website builds it)
         // in headless Chromium through QEMU's forward of the port: ICE,
         // DTLS, SCTP, the data channel; a wrong pairing code is refused,
-        // the right one asks the owner, who presses Y; the page's RDP
-        // client logs on as galatest to rdpsrv (SYSTEM, session 0) over
-        // the channel and sees Explorer's desktop; the page disconnects
-        // and gala removes the mapping and closes the port.
+        // the right one asks the owner, who presses Y; galaremote writes
+        // the one-use ticket and the page's RDP client logs on as
+        // galatest to rdpsrv (SYSTEM, session 0) over the channel and is
+        // shown session 1, the console's, with the banner on the screen:
+        // the page's desktop is the screen pixel for pixel, a click from
+        // the page reaches rdp_test's window (beside the console window,
+        // at (860, 100)), and the owner's click on
+        // the banner's End (the PS/2 mouse) ends it; gala removes the
+        // mapping and closes the port.
         name: "remote_session",
-        cmdline: "qemu_exit wallpaper=night events=net,logon start_as=system start=rdpsrv.exe as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53510 console=gala.exe",
+        cmdline: "qemu_exit wallpaper=night events=net,logon,window logtee=C:/Users/Public/rdp_test start_as=system,user start=rdpsrv.exe,rdp_test.exe start_args=,860%20100 as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53510 console=gala.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
+            "logtee: rdp_test.log: rdp_test: started in session 1",
+            "logtee: rdp_test.log: rdp_test: window shown, its client area at (860, 100), 400x300, teal",
             "remote: allowing a remote session to ",
             "remote: mapping: made with PCP: 203.0.113.7:3390 -> 10.0.2.15:3390 for 120 s",
             "remote: certificate made: ",
@@ -17402,10 +17411,18 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "remote: channel: 'gala' opened",
             "remote: pairing: a wrong code (2 attempts left)",
             "remote: pairing: the code was right; asking the owner",
-            "remote: owner: allowed; connecting the session to the RDP server",
+            "remote: owner: allowed them to see and control this screen; connecting them to the RDP server",
+            "remote: assistance: a one-use ticket for session 1 (this console's) written for the RDP server",
             "remote: session: started",
-            "session 2 made for galatest: C:\\Windows\\explorer.exe started",
-            "xtask: remote: connect-check: desktop ok",
+            "rdp: connection 1: remote assistance of session 1 (galaremote's ticket, written when the owner allowed it; used up)",
+            "rdp: connection 1: galatest will see and control session 1, the console's (1280x800), as its owner allowed",
+            "desktop: session 1: remote assistance: galatest sees and controls this desktop (1280x800, its first frame drawn in ",
+            "xtask: remote: the page's desktop is the console's screen, pixel for pixel (1280x800)",
+            "logtee: rdp_test.log: rdp_test: WM_LBUTTONDOWN at (",
+            "xtask: remote: the page's click at (",
+            "desktop: session 1: remote assistance of galatest ended: the owner ended it (End on the banner)",
+            "rdp: connection 1: the remote assistance of session 1 ended on this machine",
+            "xtask: remote: connect-check: state ended:",
             "remote: offer over: ",
             "remote: mapping: removed",
             "xtask: router: PCP MAP UDP port 3390 from 10.0.2.15: removed",
@@ -22544,7 +22561,6 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("rdp_desktop", "rdp"),
     ("rdp_desktop", "explorer"),
     ("remote_session", "rdp"),
-    ("remote_session", "explorer"),
     ("remote_session", "remote"),
     ("remote_bad_fingerprint", "remote"),
     ("remote_expired", "remote"),

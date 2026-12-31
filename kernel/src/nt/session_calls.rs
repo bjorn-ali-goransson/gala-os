@@ -20,6 +20,10 @@ pub const SESSION_FRAME: u64 = 2;
 pub const SESSION_INPUT: u64 = 3;
 pub const SESSION_USER_TOKEN: u64 = 4;
 pub const SESSION_DAMAGE: u64 = 5;
+pub const SESSION_ASSIST: u64 = 6;
+
+/// SESSION_ASSIST's helper name, at most (UTF-16 units).
+const ASSIST_NAME: u64 = 64;
 
 /// SESSION_INPUT's record kinds.
 const INPUT_POINTER: u32 = 0;
@@ -65,7 +69,20 @@ const MAX_PIXELS: u64 = 4096 * 4096;
 ///   (u32) and its flushes (u64); the area is then forgotten. Attaching a
 ///   Remote presenter draws the desktop whole, so the first call gives
 ///   the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
-///   presenter shows the desktop.
+///   presenter shows the desktop, or remote assistance is under way on
+///   it (SESSION_ASSIST).
+/// - SESSION_ASSIST: remote assistance (`desktop::start_assist`):
+///   Argument 1 begins it on the desktop the Console presenter shows,
+///   Buffer the helper's name (UTF-16, Length bytes, at most 64 units),
+///   shown on the screen's banner; SESSION_DAMAGE, SESSION_FRAME and
+///   SESSION_INPUT then work on the desktop as with a Remote presenter
+///   (at the screen's size; the elevation prompt excepted), until the
+///   owner's End on the banner or the console leaving the desktop ends
+///   it (SESSION_DAMAGE: STATUS_INVALID_DEVICE_STATE from then on).
+///   Argument 0 ends it (the helper's connection closed).
+///   STATUS_INVALID_DEVICE_STATE unless the Console presenter shows the
+///   desktop, STATUS_DEVICE_BUSY while someone else is helping,
+///   STATUS_NOT_FOUND to end one that is not under way.
 ///
 /// - SESSION_USER_TOKEN: a new primary token of the user logged on to the
 ///   session (TOKEN_ALL_ACCESS, its TokenSessionId the session) to the
@@ -242,6 +259,45 @@ pub(super) fn gala_session(call: &mut Call<'_>) -> NtStatus {
             }
             NtStatus::SUCCESS
         }
+        SESSION_ASSIST => match arg {
+            1 => {
+                if length == 0 || length % 2 != 0 || length > 2 * ASSIST_NAME {
+                    return NtStatus::INVALID_PARAMETER;
+                }
+                let mut raw = [0u8; 2 * ASSIST_NAME as usize];
+                let raw = &mut raw[..length as usize];
+                if call.process.read(buffer, raw).is_err() {
+                    return NtStatus::ACCESS_VIOLATION;
+                }
+                let mut name = [0u8; 4 * ASSIST_NAME as usize];
+                let mut n = 0;
+                let units = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+                for ch in char::decode_utf16(units) {
+                    let ch = ch.unwrap_or(char::REPLACEMENT_CHARACTER);
+                    n += ch.encode_utf8(&mut name[n..]).len();
+                }
+                let helper = core::str::from_utf8(&name[..n]).unwrap_or("");
+                match desktop::start_assist(shell, helper) {
+                    Ok(_) => NtStatus::SUCCESS,
+                    Err(e) => {
+                        crate::warn!(
+                            "desktop: pid {} could not begin remote assistance on session {id}: {:#010x}",
+                            call.process.id,
+                            e.0
+                        );
+                        e
+                    }
+                }
+            }
+            0 => {
+                if desktop::end_assist(shell, "its RDP connection closed") {
+                    NtStatus::SUCCESS
+                } else {
+                    NtStatus::NOT_FOUND
+                }
+            }
+            _ => NtStatus::INVALID_PARAMETER,
+        },
         SESSION_USER_TOKEN => {
             if id != super::super::session::CONSOLE {
                 if id != 0 {
@@ -269,7 +325,7 @@ static INPUT_REFUSED: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 fn note_input_refused(pid: u64, session: u32, e: NtStatus) {
     if INPUT_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
         crate::info!(
-            "desktop: pid {pid}'s input for session {session} refused: {:#010x} (only a desktop a Test or Remote presenter shows takes injected input)",
+            "desktop: pid {pid}'s input for session {session} refused: {:#010x} (only a desktop a Test or Remote presenter shows, or one under remote assistance, takes injected input)",
             e.0
         );
     }

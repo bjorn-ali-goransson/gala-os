@@ -43,6 +43,8 @@ unsafe extern "system" {
     pub fn ExitProcess(code: u32) -> !;
     pub fn GetLastError() -> u32;
     pub fn GetTickCount64() -> u64;
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> Bool;
     pub fn GetComputerNameW(name: *mut u16, size: *mut u32) -> Bool;
     pub fn GetSystemTime(time: *mut [u16; 8]);
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
@@ -238,6 +240,7 @@ pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
 pub const FILE_SHARE_READ: u32 = 1;
 pub const CREATE_NEW: u32 = 1;
+pub const CREATE_ALWAYS: u32 = 2;
 pub const OPEN_EXISTING: u32 = 3;
 pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
 pub const ERROR_BUFFER_OVERFLOW: u32 = 111;

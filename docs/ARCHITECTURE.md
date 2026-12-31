@@ -3717,7 +3717,7 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `run=<file>[,<file>...]` | run those boot modules as user processes, one after another (each between `run: begin` and `run: end` log lines) |
 | `args=<percent-encoded>[,...]` | their command-line arguments, in the same order (`%2C` for a comma) |
 | `start=<file>[,<file>...]`, `start_args=...` | start those programs first without waiting for them (a server for the `run=` programs); they end with the boot (`start: <name> (pid <n>, as <account>)`) |
-| `start_as=system` | the `start=` programs run as SYSTEM (services, session 0) while the `run=` programs stay the boot user's (`filezilla_sftp`: sshd beside a desktop program) |
+| `start_as=system` | the `start=` programs run as SYSTEM (services, session 0) while the `run=` programs stay the boot user's (`filezilla_sftp`: sshd beside a desktop program); `start_as=system,user`, one each in order (the last for the rest): `user` runs as the boot user on the console's desktop (`remote_session`: rdpsrv as a service, rdp_test's window on the owner's screen) |
 | `start_wait=<file>[,...]` | those `start=` programs are waited for before the next one starts (`ssh-keygen -A` before sshd), logged as `start: <name> (pid <n>) finished with status <s>` (a warning every minute it has not) |
 | `console=<program>` | that `start=`/`run=` program (module or file name) gets a console window ("Console windows") |
 | `cwd=C:/dir` | their current directory (default `C:\gala\`) |
@@ -24531,7 +24531,16 @@ alone in `winstate/tests.rs`.
     frame's width and height, its flushes (u64); the area is then
     forgotten. Attaching draws the desktop whole, so the first call
     gives the whole frame. STATUS_INVALID_DEVICE_STATE unless a Remote
-    presenter shows the desktop.
+    presenter shows the desktop or remote assistance is under way on it;
+  - SESSION_ASSIST (6): remote assistance ("Remote sessions from a
+    browser"): `arg` 1 begins it on the desktop the Console presenter
+    shows, the buffer the helper's name (UTF-16, at most 64 units), and
+    SESSION_DAMAGE, SESSION_FRAME and SESSION_INPUT then work on it at
+    the screen's size, as with a Remote presenter, while the Console
+    presenter keeps showing it; `arg` 0 ends it.
+    STATUS_INVALID_DEVICE_STATE unless the console shows the desktop,
+    STATUS_DEVICE_BUSY while someone else helps, STATUS_NOT_FOUND to
+    end one that is not under way.
 
   user/ntrt has `gala_session`, `session_query`, `session_frame` and
   `session_input`; ntdll (testntdll) exports GalaSession for gala.exe.
@@ -24737,10 +24746,12 @@ client to the state machine over a socket.
 
 ### Remote sessions from a browser (B6)
 
-A remote user on another network reaches this computer's RDP server
-from any browser, through a QR code, with nothing but gala's computer
-and the browser in the path (ROADMAP RS step B6; the rules in SECURITY
-"Remote sessions from a browser"). The parts:
+A remote user on another network sees and controls the owner's own
+screen - the console session, as it is on the machine - from any
+browser, through a QR code, with nothing but gala's computer and the
+browser in the path: remote assistance, as Quick Assist and TeamViewer
+give it (ROADMAP RS step B6; the rules in SECURITY "Remote sessions
+from a browser"). The parts:
 
 - **galaremote.exe** (`user/galaremote`; `gala remote allow [--port N]
   [--router a.b.c.d[:port]] [--expires secs] [--rdp N]` runs it, so the
@@ -24789,15 +24800,47 @@ and the browser in the path (ROADMAP RS step B6; the rules in SECURITY
   secret and both DTLS fingerprints in the transcript, then key
   confirmations (CONFIRM_A, CONFIRM_B) or WRONG with the attempts left;
   three wrong codes per offer, then DENIED. A right code asks the owner
-  ("Let them log on to this computer? Press Y to allow, N to refuse.");
+  ("Let them see and control this screen, everything on it? They log on
+  with an account of this computer. Press Y to allow, N to refuse.");
   APPROVED or DENIED (owner, attempts, timed out, withdrawn) follow. A
   browser that leaves before approval resets the endpoint and the offer
   stands; after approval its leaving ends the offer.
-- **The bridge**: once approved, galaremote connects to rdpsrv on
-  127.0.0.1:3389 (`--rdp`) and copies bytes both ways between the TCP
-  connection and the data channel (16 KiB messages, at most 256 KiB
-  buffered toward the browser). RDP itself is unchanged: rdpsrv sees an
-  ordinary client from the loopback address.
+- **The bridge**: once approved, galaremote writes a one-use ticket
+  (`rdpsrv::assist`: a fresh 32-byte secret and its own session's id,
+  the console's) in `%ProgramData%\gala\remote\assist.ticket`, where
+  only SYSTEM and Administrators can write, connects to rdpsrv on
+  127.0.0.1:3389 (`--rdp`), sends one line, `GALA-ASSIST <secret in
+  hex>`, and copies bytes both ways between the TCP connection and the
+  data channel (16 KiB messages, at most 256 KiB buffered toward the
+  browser). rdpsrv takes the line from a loopback peer only, reads the
+  ticket, deletes it and compares the secrets in constant time; no
+  ticket, another secret, a malformed line or a peer from afar refuses
+  the connection. RDP after the line is unchanged, NLA included: the
+  helper logs on with an account of this machine, which names them on
+  the banner.
+- **Remote assistance** (`kernel/src/nt/desktop/assist.rs`, GalaSession's
+  SESSION_ASSIST): the RDP desktop's size is the console's screen
+  (`Connection::fix_desktop`, whatever the client asked; the Demand
+  Active's Bitmap Capability Set tells the client), and when the
+  connection is active rdpsrv begins the assistance on the ticket's
+  session for the logon's user. The Console presenter keeps showing
+  the desktop; every area composed for the screen is also written to the
+  assistance's frame, a Remote frame's twin (damage, flushes), drawn
+  whole first, which SESSION_DAMAGE and SESSION_FRAME read as for a
+  Remote presenter. The helper's input comes back as SESSION_INPUT,
+  beside the machine's keyboard and mouse: one pointer, one focus,
+  whoever moves last; the helper's input is refused while UAC's prompt
+  is up (the owner answers it on their screen). An amber banner at the
+  screen's top says "Remote session: <name> is connected and sees and
+  controls this screen" with an End button; it is composed above the
+  windows on both the screen and the helper's frame, and presses on it
+  go to it alone. The owner's End, the console leaving the session (a
+  console switch) or the screen's size changing ends the assistance:
+  the frame goes, SESSION_DAMAGE answers STATUS_INVALID_DEVICE_STATE,
+  rdpsrv closes the connection, galaremote ends the offer. rdpsrv's
+  own-session mode stays for plain RDP logons (mstsc on port 3389):
+  a connection with no ticket gets the user's session, made or kept,
+  as before. One helper at a time (STATUS_DEVICE_BUSY).
 - **The page** (`web/connect`, `web/src/connect.ts`, its texts in
   `web/src/content.ts` and `ar.ts`; WebAssembly in `web/connect-wasm`,
   a workspace of its own, bound with wasm-bindgen's CLI by
@@ -24811,25 +24854,38 @@ and the browser in the path (ROADMAP RS step B6; the rules in SECURITY
   the console before the abort.
 
 Invariants: nothing listens unless an offer is open; every way an offer
-ends removes the mapping and closes the port; a session needs the link
-(ICE), the right certificate (DTLS), the code (SPAKE2), the owner's Y
-and an account's password (CredSSP), in that order.
+ends removes the mapping and closes the port; the screen is shown only
+after the link (ICE), the right certificate (DTLS), the code (SPAKE2),
+the owner's Y, the ticket only an administrator's galaremote writes and
+an account's password (CredSSP), in that order; while anyone sees the
+screen the banner is on it, and the owner's End ends it.
 
 Observability: every step is a `remote:` line on galaremote's console
 and the serial log (`remote: mapping:`, `remote: link:`, `remote: ice:`,
 `remote: dtls:` with the browser's certificate and the alert that ended
 a refused handshake, `remote: sctp:`, `remote: channel:`,
 `remote: pairing:` with the attempts left, `remote: owner:`,
-`remote: session:`, `remote: offer over: <why>`, the SCTP statistics,
-`remote: mapping: removed`, `remote: UDP port N closed`); OBSERVABILITY
-"Serial log" lists them. The page's states and console lines
+`remote: assistance:` (the ticket written), `remote: session:`,
+`remote: offer over: <why>`, the SCTP statistics, `remote: mapping:
+removed`, `remote: UDP port N closed`); rdpsrv's `rdp: connection N:
+remote assistance of session S ...` (the ticket taken, or why the
+connection was refused), `... will see and control session S, the
+console's (WxH)`, `... the remote assistance of session S ended on this
+machine`; the kernel's `desktop: session S: remote assistance: <name>
+sees and controls this desktop` and `... remote assistance of <name>
+ended: <why> (N frames shown)`, with `assist` window events (start,
+end); OBSERVABILITY "Serial log" lists them. The page's states and console lines
 (`connect: ...`) are what xtask's driver records.
 
 Limits: IPv4 port mapping only (UPnP-IGD and a global IPv6 address
 next); no relay, so carrier-grade NAT and routers that map nothing get
-no session; the remote user gets a session of their own (not the
-owner's console); one browser per offer; no start menu tile yet
-(ROADMAP RS step B6's next).
+no session; the helper needs an account of this machine with a
+password (CredSSP; a helper with none is the next step); the helper's
+view is the screen's size, not resized to their window (the page
+scales it); a screen size change ends the assistance; one browser per
+offer and one helper at a time; galaremote needs an administrator (the
+DTLS key and the ticket are where only administrators can write), so
+no start menu tile yet (ROADMAP RS step B6's next).
 
 ### Target design (B3-B5)
 
