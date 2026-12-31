@@ -84,8 +84,9 @@ fn admin_only() -> Result<Vec<u8>, NtStatus> {
 }
 
 /// A storage device's descriptor: everything to Administrators and
-/// SYSTEM, `everyone` (if not 0) to Everyone. The volume device grants
-/// Everyone what opening it for its attributes needs (nt/file.rs).
+/// SYSTEM, `everyone` (if not 0) to Everyone and to app containers. The
+/// volume device grants them what opening it for its attributes needs
+/// (nt/file.rs).
 pub fn device_descriptor(everyone: u32) -> Result<Vec<u8>, NtStatus> {
     const ADMINISTRATORS: Sid = Sid::new(5, &[32, 544]);
     const EVERYONE: Sid = Sid::new(1, &[0]);
@@ -94,7 +95,13 @@ pub fn device_descriptor(everyone: u32) -> Result<Vec<u8>, NtStatus> {
     let dacl = if everyone == 0 {
         security::allow_acl(&all)?
     } else {
-        security::allow_acl(&[all[0], all[1], (everyone, EVERYONE, 0)])?
+        security::allow_acl(&[
+            all[0],
+            all[1],
+            (everyone, EVERYONE, 0),
+            (everyone, super::container::ALL_PACKAGES, 0),
+            (everyone, super::container::ALL_RESTRICTED_PACKAGES, 0),
+        ])?
     };
     Descriptor {
         control: SE_DACL_PRESENT,
@@ -104,6 +111,26 @@ pub fn device_descriptor(everyone: u32) -> Result<Vec<u8>, NtStatus> {
         sacl: None,
     }
     .to_bytes(u32::MAX)
+}
+
+/// The devices of the system any program may use, as Windows makes them
+/// (`\Device\Null` and `\Device\Afd` on Windows 11): reading and writing for
+/// everyone from Low integrity up, reading for a restricted token; for app
+/// containers too if `packages`.
+pub fn open_device_descriptor(packages: bool) -> Result<Vec<u8>, NtStatus> {
+    use super::container::{ALL_PACKAGES, ALL_RESTRICTED_PACKAGES};
+    const ALL: u32 = 0x001f_01ff;
+    const READ_WRITE_EXECUTE: u32 = 0x0012_01bf;
+    let aces = [
+        (READ_WRITE_EXECUTE, Sid::new(1, &[0]), 0),
+        (ALL, LOCAL_SYSTEM, 0),
+        (ALL, Sid::new(5, &[32, 544]), 0),
+        (0x0012_00a9, Sid::new(5, &[12]), 0),
+        (READ_WRITE_EXECUTE, ALL_PACKAGES, 0),
+        (READ_WRITE_EXECUTE, ALL_RESTRICTED_PACKAGES, 0),
+    ];
+    let aces = if packages { &aces[..] } else { &aces[..4] };
+    security::of_system(aces, Some(super::window::LOW_LEVEL))?.to_bytes(u32::MAX)
 }
 
 /// A device's name, made without allocating (`name`).

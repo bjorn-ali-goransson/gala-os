@@ -405,16 +405,7 @@ pub extern "system" fn CreateJobObjectA(attributes: *mut c_void, name: *const u8
 /// OpenJobObjectW(dwDesiredAccess, bInheritHandle, lpName)
 #[unsafe(no_mangle)]
 pub extern "system" fn OpenJobObjectW(access: u32, inherit: Bool, name: *const u16) -> Handle {
-    let mut h = core::ptr::null_mut();
-    let status = super::sync::with_name(name, inherit != 0, |oa| {
-        // SAFETY: valid output pointer and attributes.
-        unsafe { NtOpenJobObject(&mut h, access, oa.cast()) }
-    });
-    match status {
-        Ok(STATUS_SUCCESS) => h,
-        Ok(status) => fail(status, core::ptr::null_mut()),
-        Err(e) => fail_with(e, core::ptr::null_mut()),
-    }
+    super::sync::open_object(name, access, inherit != 0, NtOpenJobObject)
 }
 
 #[unsafe(no_mangle)]
@@ -564,7 +555,11 @@ unsafe extern "system" {
         ret: *mut u32,
     ) -> u32;
     fn NtIsProcessInJob(process: Handle, job: Handle) -> u32;
-    fn NtOpenJobObject(out: *mut Handle, access: u32, attributes: *const c_void) -> u32;
+    fn NtOpenJobObject(
+        out: *mut Handle,
+        access: u32,
+        attributes: *const super::ObjectAttributes,
+    ) -> u32;
     fn NtTerminateJobObject(job: Handle, status: u32) -> u32;
     fn NtQueueApcThread(thread: Handle, routine: usize, a1: usize, a2: usize, a3: usize) -> u32;
     fn NtQueueApcThreadEx2(

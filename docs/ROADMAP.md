@@ -2740,19 +2740,18 @@ samples).
    handler do to another process's threads: suspend, resume, context,
    impersonation token (`otherthread_test`), the jobs the children
    run in, with their messages, limits and nesting (`job_test`), the
-   attributes they are started with (`startattr_test`) and the abilities
-   they give up for good (`mitigation_test`). Left, in the order the
+   attributes they are started with (`startattr_test`), the abilities
+   they give up for good (`mitigation_test`), and app containers, which
+   the network service runs in (`appcontainer_test`), and ntdll's system
+   call stubs in the layout the broker compares before it patches them
+   (`thunk_test`). Left, in the order the
    browser needs them:
-   - ntdll's system call stubs in the byte layout the broker checks
-     before it patches them;
-   - AppContainer (LowBox) tokens, their profiles, named-object
-     directories and access checks: a Chromium without Google's branding
-     runs its network service in one, as its test configuration of field
-     trials turns `NetworkServiceSandbox` on (the attribute
-     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES with it);
    - the renderer's life without window and drawing calls: the policy is
      kept, the kernel does not hold a program to it yet, and user32 and
      gdi32 do not load then on Windows.
+   Not needed by it: CreatePipe's pipes without a name (Windows' have
+   none, and NtQueryObject answers STATUS_OBJECT_PATH_INVALID for them;
+   kernel32 gives them `Win32Pipes.<pid>.<n>`).
 4. Stock Edge: the offline enterprise MSI (PK stage 5) or the standalone
    setup, installed as on Windows (updater and elevation service may stay
    off), the first-run experience, sign-in off; then WebView2 programs.

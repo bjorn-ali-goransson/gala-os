@@ -75,6 +75,7 @@ static DeleteProfile delete_profile;
 static Folder folder;
 static RegistryLocation registry_location;
 static QueryObject query_object;
+static NTSTATUS(NTAPI *query_attributes)(OBJECT_ATTRIBUTES *, void *), (NTAPI *query_full)(OBJECT_ATTRIBUTES *, void *);
 
 static int checks, differ;
 static BYTE user_buffer[256];
@@ -539,6 +540,69 @@ static void may(const char *who, HANDLE token, const WCHAR *text, DWORD want) {
     LocalFree(d);
 }
 
+/* AccessCheck itself: what it takes, and how it answers. An answer is the
+ * call's worth, the last error, the length, the access and the decision;
+ * the last two stay as they were when the call fails. */
+static void one_check(const char *who, PSECURITY_DESCRIPTOR d, HANDLE token, DWORD wanted, DWORD room, const WCHAR *want) {
+    GENERIC_MAPPING mapping = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    DWORD set[20], length = room, granted = 0x77;
+    BOOL yes = 0x55;
+    memset(set, 0xcc, sizeof set);
+    SetLastError(0);
+    BOOL worked = AccessCheck(d, token, wanted, &mapping, (PRIVILEGE_SET *)set, &length, &granted, &yes);
+    DWORD error = GetLastError();
+    WCHAR got[80];
+    swprintf(got, 80, L"%d %lu %lu %lx %x %lx", worked, error, length, granted, yes, set[0]);
+    text_is(who, got, want);
+}
+
+static void the_check(void) {
+#define ALL_OF_IT L"O:SYG:SYD:(A;;FA;;;WD)"
+#define READING L"O:SYG:SYD:(A;;FR;;;WD)"
+    HANDLE own, at[4], mute;
+    OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &own);
+    for (int i = 0; i < 4; i++) DuplicateTokenEx(own, TOKEN_ALL_ACCESS, NULL, i, TokenImpersonation, &at[i]);
+    HANDLE t = at[SecurityImpersonation];
+    DuplicateHandle(GetCurrentProcess(), t, GetCurrentProcess(), &mute, TOKEN_IMPERSONATE, FALSE, 0);
+    PSECURITY_DESCRIPTOR all = descriptor(ALL_OF_IT), reading = descriptor(READING);
+    one_check("a primary token", all, own, 1, 80, L"0 1309 80 77 55 0");
+    one_check("an anonymous level", all, at[0], 1, 80, L"0 1346 80 77 55 0");
+    one_check("identification", all, at[1], 1, 80, L"1 0 80 1 1 0");
+    one_check("delegation", all, at[3], 1, 80, L"1 0 80 1 1 0");
+    one_check("a token not to be asked", all, mute, 1, 80, L"0 5 80 77 55 0");
+    one_check("no token", all, NULL, 1, 80, L"0 6 80 77 55 0");
+    one_check("a generic right", all, t, GENERIC_READ, 80, L"0 1360 80 77 55 0");
+    one_check("nothing", all, t, 0, 80, L"1 5 80 0 0 0");
+    one_check("a part of it", reading, t, 3, 80, L"1 5 80 0 0 0");
+    one_check("the most, and too much", reading, t, MAXIMUM_ALLOWED | 2, 80, L"1 5 80 0 0 0");
+    one_check("the most, and some of it", reading, t, MAXIMUM_ALLOWED | 1, 80, L"1 0 80 120089 1 0");
+    one_check("auditing", all, t, ACCESS_SYSTEM_SECURITY, 80, L"1 1314 80 0 0 0");
+    one_check("a bit nobody gave", all, t, 0x800, 80, L"1 5 80 0 0 0");
+    one_check("room for nothing", all, t, 1, 0, L"0 122 20 77 55 cccccccc");
+    one_check("almost room", reading, t, 2, 19, L"0 122 20 77 55 cccccccc");
+    one_check("just room", all, t, 1, 20, L"1 0 20 1 1 0");
+    one_check("no descriptor", NULL, t, 1, 80, L"0 1338 80 77 55 0");
+    BYTE odd[40] = { 9 };
+    one_check("another revision", odd, t, 1, 80, L"0 1305 80 77 55 0");
+    static const struct { const WCHAR *text; DWORD wanted; const WCHAR *want; } more[] = {
+        { L"G:SYD:(A;;FA;;;WD)", 1, L"0 1338 80 77 55 0" }, { L"O:SYD:(A;;FA;;;WD)", 1, L"0 1338 80 77 55 0" },
+        /* Generic rights in the list stay what they are. */
+        { L"O:SYG:SYD:(A;;GA;;;WD)", 1, L"1 5 80 0 0 0" }, { L"O:SYG:SYD:(A;;GR;;;WD)", MAXIMUM_ALLOWED, L"1 0 80 80000000 1 0" },
+        { L"O:WDG:SYD:", MAXIMUM_ALLOWED, L"1 0 80 60000 1 0" }, { L"O:SYG:SYD:", MAXIMUM_ALLOWED, L"1 5 80 0 0 0" },
+        { L"O:SYG:SY", MAXIMUM_ALLOWED, L"1 0 80 1f01ff 1 0" }, { L"O:SYG:SY", DELETE, L"1 0 80 10000 1 0" },
+    };
+    for (size_t i = 0; i < ARRAYSIZE(more); i++) {
+        PSECURITY_DESCRIPTOR d = descriptor(more[i].text);
+        one_check("another descriptor", d, t, more[i].wanted, 80, more[i].want);
+        LocalFree(d);
+    }
+    LocalFree(all);
+    LocalFree(reading);
+    CloseHandle(mute);
+    for (int i = 0; i < 4; i++) CloseHandle(at[i]);
+    CloseHandle(own);
+}
+
 static void access_rules(void) {
     PSID package = NULL, other = NULL;
     HANDLE own, base = NULL, limited = NULL, without = NULL;
@@ -693,6 +757,92 @@ static WCHAR *object_name(HANDLE h) {
     return name->Buffer ? name->Buffer : L"(none)";
 }
 
+static DWORD opens(const WCHAR *path, DWORD access);
+
+/* Acting for nobody. */
+static HANDLE own_token(void);
+static void nobody(const char *who, PSID package) {
+    BOOL container = package != NULL;
+    HANDLE t = NULL, thread = NULL;
+    const LUID *session;
+    CALL(who, ImpersonateAnonymousToken(GetCurrentThread()), 0);
+    BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | READ_CONTROL, TRUE, &t);
+    is("a file for nobody", opens(L"C:\\Windows\\System32\\kernel32.dll", GENERIC_READ), ERROR_ACCESS_DENIED);
+    RevertToSelf();
+    is(who, opened, 1);
+    if (!opened) return;
+    is("its level", number_of(t, TokenImpersonationLevel), SecurityImpersonation);
+    is("its session", number_of(t, TokenSessionId), container ? number_of(own_token(), TokenSessionId) : 0);
+    is("a container's", number_of(t, IS_CONTAINER), container);
+    if (container) {
+        HANDLE own = own_token();
+        is("its container", number_of(t, NUMBER), number_of(own, NUMBER));
+        text_is("its capabilities", groups_text(t, CAPABILITIES), groups_text(own, CAPABILITIES));
+        is("its package", query(t, TokenAppContainerSid), 0);
+        text_is("its package", sid_text(((TOKEN_APPCONTAINER_INFORMATION *)information)->TokenAppContainer), sid_text(package));
+    }
+    is("its user", query(t, TokenUser), 0);
+    text_is("its user", sid_text(((TOKEN_USER *)information)->User.Sid), L"S-1-5-7");
+    text_is("its groups", groups_text(t, TokenGroups), L"");
+    is("its integrity", query(t, TokenIntegrityLevel), 0);
+    text_is("its integrity", sid_text(((TOKEN_MANDATORY_LABEL *)information)->Label.Sid), L"S-1-16-0");
+    is("its privileges", query(t, TokenPrivileges), 0);
+    is("its privileges", ((TOKEN_PRIVILEGES *)information)->PrivilegeCount, 0);
+    text_is("its default list", default_list(t), L"(0;0;f01ff;S-1-1-0)(0;0;f01ff;S-1-5-7)");
+    is("its logon", query(t, TokenStatistics), 0);
+    session = &((TOKEN_STATISTICS *)information)->AuthenticationId;
+    is("its logon", session->LowPart, 0x3e6);
+    CloseHandle(t);
+    if (container) return;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &thread, THREAD_ALL_ACCESS & ~THREAD_IMPERSONATE, FALSE, 0);
+    CALL("a thread not to impersonate", ImpersonateAnonymousToken(thread), ERROR_ACCESS_DENIED);
+    CloseHandle(thread);
+    CALL("no thread", ImpersonateAnonymousToken(NULL), ERROR_INVALID_HANDLE);
+}
+
+/* What may be said of a file without opening it: both services. */
+static void attributes(const WCHAR *path, DWORD want) {
+    WCHAR full[600];
+    ULONGLONG info[7];
+    swprintf(full, 600, L"\\??\\%ls", path);
+    UNICODE_STRING name = { (USHORT)(2 * wcslen(full)), sizeof full, full };
+    OBJECT_ATTRIBUTES o;
+    InitializeObjectAttributes(&o, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    DWORD basic = query_attributes(&o, info), more = query_full(&o, info);
+    if (basic != want || more != want) printf("  %ls\n", path);
+    is("a file's attributes", basic, want);
+    is("all of a file's attributes", more, want);
+}
+
+static void files_by_name(void) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    ULONGLONG info[7] = { 0 };
+    UNICODE_STRING name = { 0, 200, L"\\??\\C:\\Windows\\System32\\kernel32.dll" };
+    name.Length = (USHORT)(2 * wcslen(name.Buffer));
+    OBJECT_ATTRIBUTES o;
+    InitializeObjectAttributes(&o, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    is("a file described", (DWORD)query_full(&o, info), 0);
+    GetFileAttributesExW(L"C:\\Windows\\System32\\kernel32.dll", GetFileExInfoStandard, &d);
+    is("its creation", memcmp(&info[0], &d.ftCreationTime, 8), 0);
+    is("its last change", memcmp(&info[2], &d.ftLastWriteTime, 8), 0);
+    is("its size", info[5], d.nFileSizeLow);
+    is("room for it", info[4] >= info[5], 1);
+    is("its attributes", info[6], d.dwFileAttributes);
+    is("nowhere to put it", (DWORD)query_full(&o, NULL), 0xc0000005);
+    attributes(L"C:\\Windows", 0);
+    attributes(L"C:\\nope", 0xc0000034);
+    attributes(L"C:\\nope\\x", 0xc000003a);
+}
+
+static void pipe_names(void) {
+    HANDLE server = CreateNamedPipeW(L"\\\\.\\pipe\\gala_ac_named", PIPE_ACCESS_DUPLEX, 0, 2, 0, 0, 0, NULL);
+    HANDLE client = CreateFileW(L"\\\\.\\pipe\\GALA_ac_named", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    text_is("a pipe's name", object_name(server), L"\\Device\\NamedPipe\\gala_ac_named");
+    text_is("its client's", object_name(client), L"\\Device\\NamedPipe\\gala_ac_named");
+    CloseHandle(client);
+    CloseHandle(server);
+}
+
 /* `path` ends in AppContainerNamedObjects\<the package's SID>\<rest>. */
 static void in_container(const char *what, HANDLE object, PSID package, const WCHAR *rest) {
     WCHAR want[400];
@@ -818,7 +968,7 @@ static void inside(WCHAR **argv, PSID package) {
         { L"C:\\Windows\\System32\\kernel32.dll", GENERIC_READ | GENERIC_EXECUTE, 0 }, { L"C:\\Windows\\System32\\kernel32.dll", GENERIC_WRITE, ERROR_ACCESS_DENIED },
         { L"C:\\Windows", GENERIC_READ, 0 }, { L"C:\\Windows\\System32", GENERIC_READ, 0 }, { L"C:\\Program Files", GENERIC_READ, 0 },
         { L"C:\\", GENERIC_READ, ERROR_ACCESS_DENIED }, { L"C:\\Users", GENERIC_READ, ERROR_ACCESS_DENIED }, { L"C:\\ProgramData", GENERIC_READ, ERROR_ACCESS_DENIED },
-        { L"C:\\Windows\\System32\\config", GENERIC_READ, ERROR_ACCESS_DENIED }, { L"C:\\Windows\\System32\\drivers\\etc\\hosts", GENERIC_READ, 0 },
+        { L"C:\\Windows\\Temp", GENERIC_READ, ERROR_ACCESS_DENIED }, { L"C:\\Windows\\SysWOW64", GENERIC_READ, 0 },
         { L"\\\\.\\NUL", GENERIC_READ | GENERIC_WRITE, 0 },
     };
     for (size_t i = 0; i < ARRAYSIZE(files); i++) {
@@ -828,8 +978,8 @@ static void inside(WCHAR **argv, PSID package) {
     }
     static const struct { HKEY root; const WCHAR *path; REGSAM access; DWORD want; } keys[] = {
         { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", KEY_READ, 0 }, { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control", KEY_READ, 0 },
-        { HKEY_LOCAL_MACHINE, L"SOFTWARE", KEY_WRITE, ERROR_ACCESS_DENIED }, { HKEY_CURRENT_USER, L"Software", KEY_READ, 0 }, { HKEY_CURRENT_USER, L"Control Panel\\Desktop", KEY_READ, 0 },
-        { HKEY_CURRENT_USER, L"Software", KEY_WRITE, ERROR_ACCESS_DENIED }, { HKEY_CLASSES_ROOT, L".txt", KEY_READ, 0 },
+        { HKEY_LOCAL_MACHINE, L"SOFTWARE", KEY_WRITE, ERROR_ACCESS_DENIED }, { HKEY_CURRENT_USER, L"Software", KEY_READ, 0 }, { HKEY_CURRENT_USER, L"Software\\Microsoft", KEY_READ, 0 },
+        { HKEY_CURRENT_USER, L"Software", KEY_WRITE, ERROR_ACCESS_DENIED }, { HKEY_CLASSES_ROOT, L"CLSID", KEY_READ, 0 },
     };
     for (size_t i = 0; i < ARRAYSIZE(keys); i++) {
         DWORD error = opens_key(keys[i].root, keys[i].path, keys[i].access);
@@ -876,6 +1026,12 @@ static void inside(WCHAR **argv, PSID package) {
     is("an ordinary token", level_with(handle_of(argv[5])), SecurityIdentification);
     is("one of its package, which it may not look at", level_with(handle_of(argv[6])), 99);
     is("another package's", level_with(handle_of(argv[7])), SecurityIdentification);
+
+    nobody("a container's for nobody", package);
+    attributes(L"C:\\Windows\\System32\\kernel32.dll", 0);
+    attributes(L"C:\\Users", 0xc0000022);
+    attributes(L"C:\\Windows\\Temp", 0);
+    attributes(L"C:\\Windows\\Temp\\nope", 0xc0000034);
 
     /* What is loaded there. */
     CALL("user32.dll", LoadLibraryW(L"user32.dll"), 0);
@@ -1269,6 +1425,8 @@ int wmain(int argc, WCHAR **argv) {
     GET(capability, kernel, "CheckTokenCapability");
     GET(low_box, ntdll, "NtCreateLowBoxToken");
     GET(query_object, ntdll, "NtQueryObject");
+    GET(query_attributes, ntdll, "NtQueryAttributesFile");
+    GET(query_full, ntdll, "NtQueryFullAttributesFile");
     if (missing) return 1;
     HANDLE t;
     OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t);
@@ -1279,6 +1437,10 @@ int wmain(int argc, WCHAR **argv) {
     GetModuleFileNameW(NULL, self, MAX_PATH);
     names();
     tokens();
+    the_check();
+    pipe_names();
+    nobody("an ordinary program for nobody", NULL);
+    files_by_name();
     access_rules();
     programs();
     profiles();

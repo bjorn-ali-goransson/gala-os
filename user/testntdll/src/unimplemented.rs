@@ -34,7 +34,6 @@ unimplemented_exports!(
     RtlIpv4AddressToStringExW
     RtlIpv4StringToAddressExW
     RtlIpv6StringToAddressExW
-    NtAccessCheck
     NtCommitTransaction
     NtCreateTransaction
     NtLockVirtualMemory

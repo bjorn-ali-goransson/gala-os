@@ -315,6 +315,7 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x003a, &[H, U, U, U, Osz]),                    // NtWriteVirtualMemory
     (0x003c, &[H, H, H, Oh, U, U, U]),               // NtDuplicateObject
     (0x003d, &[Oa, U]),                              // NtQueryAttributesFile
+    (0x7f5f, &[Oa, U]),                              // NtQueryFullAttributesFile
     (0x003e, &[H]),                                  // NtClearEvent
     (0x003f, &[H, U, U, U, Osz]),                    // NtReadVirtualMemory
     (0x0040, &[Oh, U, Oa]),                          // NtOpenEvent
@@ -392,9 +393,11 @@ pub static TABLE: &[(u32, &[K])] = &[
     (0x7f18, &[H, U, U, Oh]),                 // NtOpenThreadToken
     (0x7f19, &[H, U, U, U, Oh]),              // NtOpenThreadTokenEx
     // TOKEN_PRIVILEGES and PRIVILEGE_SET hold no pointers.
-    (0x7f1b, &[H, U, U, U, U, U]),   // NtAdjustPrivilegesToken
-    (0x7f1c, &[H, U, Oa, U, U, Oh]), // NtDuplicateToken
-    (0x7f1e, &[H, U, U]),            // NtPrivilegeCheck
+    (0x7f1b, &[H, U, U, U, U, U]),        // NtAdjustPrivilegesToken
+    (0x7f1c, &[H, U, Oa, U, U, Oh]),      // NtDuplicateToken
+    (0x7f1e, &[H, U, U]),                 // NtPrivilegeCheck
+    (0x7f59, &[Sd, H, U, U, U, U, U, U]), // NtAccessCheck
+    (0x7f66, &[H]),                       // NtImpersonateAnonymousToken
     // Self-relative descriptors hold offsets, alike in both layouts.
     (0x7f1f, &[H, U, U, U, U]),       // NtQuerySecurityObject
     (0x7f20, &[H, U, Sd]),            // NtSetSecurityObject

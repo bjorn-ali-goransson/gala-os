@@ -74,6 +74,9 @@ pub const INHERITED_ACE: u8 = 0x10;
 /// SUCCESSFUL_ACCESS_ACE_FLAG and FAILED_ACCESS_ACE_FLAG (audit ACEs):
 /// kept by inheritance.
 const AUDIT_FLAGS: u8 = 0xc0;
+/// "Critical": an access check that does not know the ACE's kind may not pass
+/// over it. An app container's folder has it on its package's.
+const CRITICAL_ACE_FLAG: u8 = 0x20;
 
 const ACL_REVISION: u8 = 2;
 
@@ -81,7 +84,7 @@ const ACL_REVISION: u8 = 2;
 pub const CREATOR_OWNER: Sid = Sid::new(3, &[0]);
 const CREATOR_GROUP: Sid = Sid::new(3, &[1]);
 
-const GENERIC_BITS: u32 = 0xf000_0000;
+pub const GENERIC_BITS: u32 = 0xf000_0000;
 
 /// A descriptor's parts. `dacl`/`sacl` are ACL bytes; a present NULL DACL
 /// is `SE_DACL_PRESENT` with `dacl` None.
@@ -240,7 +243,7 @@ pub fn inherited_aces(
             continue;
         }
         let inheritable = flags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
-        let audit = flags & AUDIT_FLAGS;
+        let audit = flags & (AUDIT_FLAGS | CRITICAL_ACE_FLAG);
         // The effective ACE: generic rights mapped, creator SIDs replaced.
         let (changed, mask, sid) = if simple(kind) && ace.len() >= 8 {
             let mask = u32_at(ace, 4).unwrap_or(0);
@@ -605,6 +608,33 @@ pub fn assign(
         dacl,
         sacl,
     })
+}
+
+/// Adds the entries `parent` passes on to a child (a container or not) after
+/// those of `d`'s DACL; whether there were any. A child everyone may do
+/// anything to (no list) stays so.
+pub fn add_inherited(
+    d: &mut Descriptor,
+    parent: &Descriptor,
+    container: bool,
+    mapping: &GenericMapping,
+) -> Result<bool, NtStatus> {
+    let (Some(theirs), Some(own)) = (&parent.dacl, &d.dacl) else { return Ok(false) };
+    let nobody = Sid::new(0, &[0]);
+    let (owner, group) = (d.owner.unwrap_or(nobody), d.group.unwrap_or(nobody));
+    let (more, count) = inherited_aces(theirs, container, &owner, &group, mapping, false)?;
+    if count == 0 {
+        return Ok(false);
+    }
+    let mut all = Vec::new();
+    let mut n = 0;
+    for (_, _, ace) in aces(own) {
+        all.try_extend_from_slice(ace).map_err(nomem)?;
+        n += 1;
+    }
+    all.try_extend_from_slice(&more).map_err(nomem)?;
+    d.dacl = Some(build_acl(own[0], &all, n + count)?);
+    Ok(true)
 }
 
 /// NtSetSecurityObject's merge of `info`'s parts of `new` into `current`,
@@ -1205,6 +1235,14 @@ const SE_TAKE_OWNERSHIP: u64 = 9;
 const SE_BACKUP: u64 = 17;
 const SE_RESTORE: u64 = 18;
 
+/// The privileges behind `Granted::by_privilege` without a backup intent.
+pub fn privileges_for(access: u32) -> [Option<u64>; 2] {
+    [
+        (access & ACCESS_SYSTEM_SECURITY != 0).then_some(SE_SECURITY),
+        (access & WRITE_OWNER != 0).then_some(SE_TAKE_OWNERSHIP),
+    ]
+}
+
 fn enabled(token: &TokenData, luid: u64) -> bool {
     token.privileges.iter().any(|p| p.luid == luid && p.attributes & 2 != 0)
 }
@@ -1236,7 +1274,8 @@ fn matches(token: &TokenData, pass: Pass, sid: &Sid, deny: bool) -> bool {
 }
 
 /// One pass over the DACL: the rights it grants (wanting `wanted`,
-/// everything for MAXIMUM_ALLOWED), with the owner's implicit rights.
+/// everything for MAXIMUM_ALLOWED), with the owner's implicit rights;
+/// `entries` maps the generic rights its entries hold.
 fn evaluate(
     d: &Descriptor,
     token: &TokenData,
@@ -1244,6 +1283,7 @@ fn evaluate(
     wanted: u32,
     maximum: bool,
     mapping: &GenericMapping,
+    entries: &GenericMapping,
 ) -> u32 {
     let Some(acl) = d.dacl.as_deref().filter(|_| d.control & SE_DACL_PRESENT != 0) else {
         // No DACL, or a NULL one: everything.
@@ -1268,7 +1308,7 @@ fn evaluate(
         if !applies {
             continue;
         }
-        let mask = map_mask(u32_at(ace, 4).unwrap_or(0), mapping);
+        let mask = map_mask(u32_at(ace, 4).unwrap_or(0), entries);
         if deny {
             denied |= mask & !granted;
         } else {
@@ -1329,6 +1369,45 @@ fn mandatory_allowed(d: &Descriptor, token: &TokenData, mapping: &GenericMapping
     if policy & NO_READ_UP == 0 { allowed | reading } else { allowed & !(reading & !SYNCHRONIZE) }
 }
 
+/// Generic rights in a list's entries left as they are.
+const AS_WRITTEN: GenericMapping = GenericMapping {
+    read: 0x8000_0000,
+    write: 0x4000_0000,
+    execute: 0x2000_0000,
+    all: 0x1000_0000,
+};
+
+/// What `access_check` granted, and which of it only a privilege did.
+pub struct Granted {
+    pub access: u32,
+    pub by_privilege: u32,
+}
+
+/// The access check of a program's own descriptor (NtAccessCheck), whose
+/// entries' generic rights stay generic: Windows maps those when a
+/// descriptor is given to an object, not when it is asked, so an entry
+/// with GENERIC_ALL alone does not grant reading.
+pub fn check_as_written(
+    d: &Descriptor,
+    token: &TokenData,
+    desired: u32,
+    mapping: &GenericMapping,
+) -> Result<Granted, NtStatus> {
+    check(d, token, desired, mapping, &AS_WRITTEN, false)
+}
+
+/// The access check of an object's own descriptor (`check`), its entries'
+/// generic rights mapped as the object's kind says.
+pub fn access_check(
+    d: &Descriptor,
+    token: &TokenData,
+    desired: u32,
+    mapping: &GenericMapping,
+    backup: bool,
+) -> Result<u32, NtStatus> {
+    check(d, token, desired, mapping, mapping, backup).map(|g| g.access)
+}
+
 /// AccessCheck (as documented): the rights `desired` (generic rights
 /// mapped through `mapping`; MAXIMUM_ALLOWED: all that can be granted)
 /// that the descriptor grants `token`. ACCESS_SYSTEM_SECURITY needs
@@ -1338,13 +1417,14 @@ fn mandatory_allowed(d: &Descriptor, token: &TokenData, mapping: &GenericMapping
 /// OWNER RIGHTS ACE says otherwise); deny ACEs before an allowing one win;
 /// a restricted token must also be granted by its restricting SIDs, and an
 /// app container's as a container (`granted_to_container`).
-pub fn access_check(
+fn check(
     d: &Descriptor,
     token: &TokenData,
     desired: u32,
     mapping: &GenericMapping,
+    entries: &GenericMapping,
     backup: bool,
-) -> Result<u32, NtStatus> {
+) -> Result<Granted, NtStatus> {
     let maximum = desired & MAXIMUM_ALLOWED != 0;
     let mut wanted = map_mask(desired & !MAXIMUM_ALLOWED, mapping);
     let mut privileged = 0;
@@ -1371,26 +1451,29 @@ pub fn access_check(
         return Err(NtStatus::ACCESS_DENIED);
     }
     let remaining = wanted & !privileged;
-    let mut granted = evaluate(d, token, Pass::Normal, remaining, maximum, mapping) & allowed;
+    let mut granted =
+        evaluate(d, token, Pass::Normal, remaining, maximum, mapping, entries) & allowed;
     if !token.restricted.is_empty() {
-        granted &= evaluate(d, token, Pass::Restricted, remaining, maximum, mapping);
+        granted &= evaluate(d, token, Pass::Restricted, remaining, maximum, mapping, entries);
     }
     match &token.container {
-        Some(container) => granted &= granted_to_container(d, container, mapping),
+        Some(container) => granted &= granted_to_container(d, container, entries),
         None if token.integrity_level() < super::token::MEDIUM_LEVEL && is_for_a_package(d) => {
             granted = 0;
         }
         None => {}
     }
-    let total = (granted | privileged) & (mapping.all | ACCESS_SYSTEM_SECURITY);
+    let known = mapping.all | entries.read | entries.write | entries.execute | entries.all;
+    let total = (granted | privileged) & (known | ACCESS_SYSTEM_SECURITY);
     if total & wanted != wanted || (maximum && total == 0 && wanted == 0) {
         return Err(NtStatus::ACCESS_DENIED);
     }
-    Ok(if maximum {
+    let access = if maximum {
         total | wanted
     } else {
         wanted | privileged & (desired & ACCESS_SYSTEM_SECURITY)
-    })
+    };
+    Ok(Granted { access, by_privilege: access & privileged & !granted })
 }
 
 #[cfg(test)]
@@ -1921,6 +2004,48 @@ mod tests {
             );
         }
         most
+    }
+
+    /// A program's own descriptor keeps its generic rights as they are, an
+    /// object's have been mapped (user/appcontainer_test's rows).
+    #[test]
+    fn a_descriptor_is_asked_as_written() {
+        let token = Token::new(TokenData::boot_user().unwrap());
+        let t = token.data.lock();
+        let ask = |d: &Descriptor, wanted| {
+            check_as_written(d, &t, wanted, &FILE_MAPPING).map(|g| (g.access, g.by_privilege))
+        };
+        let all = object(SYSTEM, Some(&[(0, 0, 0x1000_0000, EVERYONE)]), None);
+        assert_eq!(ask(&all, 1), Err(NtStatus::ACCESS_DENIED));
+        assert_eq!(access_check(&all, &t, 1, &FILE_MAPPING, false), Ok(1));
+        let read = object(SYSTEM, Some(&[(0, 0, 0x8000_0000, EVERYONE)]), None);
+        assert_eq!(ask(&read, MAXIMUM_ALLOWED), Ok((0x8000_0000, 0)));
+        let plain = object(SYSTEM, Some(&[(0, 0, READ, EVERYONE)]), None);
+        assert_eq!(ask(&plain, MAXIMUM_ALLOWED | 1), Ok((READ, 0)));
+        assert_eq!(ask(&plain, ACCESS_SYSTEM_SECURITY), Err(NtStatus::PRIVILEGE_NOT_HELD));
+        assert_eq!(privileges_for(ACCESS_SYSTEM_SECURITY), [Some(SE_SECURITY), None]);
+        assert_eq!(privileges_for(WRITE_OWNER | READ), [None, Some(SE_TAKE_OWNERSHIP)]);
+    }
+
+    #[test]
+    fn a_parents_entries_come_after_a_childs_own() {
+        let parent = object(
+            SYSTEM,
+            Some(&[(0, 3, ALL, PACKAGE), (0, 0, READ, USER), (0, 1 | 8, READ, EVERYONE)]),
+            None,
+        );
+        let mut child = object(USER, Some(&[(0, 0, WRITE, USER)]), None);
+        assert_eq!(add_inherited(&mut child, &parent, false, &FILE_MAPPING), Ok(true));
+        assert_eq!(
+            ace_list(child.dacl.as_deref().unwrap()),
+            [(0, 0, WRITE, USER), (0, 0, ALL, PACKAGE), (0, 0, READ, EVERYONE)]
+        );
+        // Nothing to pass on, or a child without a list: as it was.
+        let quiet = object(SYSTEM, Some(&[(0, 0, READ, USER)]), None);
+        assert_eq!(add_inherited(&mut child, &quiet, false, &FILE_MAPPING), Ok(false));
+        let mut open = object(USER, None, None);
+        assert_eq!(add_inherited(&mut open, &parent, false, &FILE_MAPPING), Ok(false));
+        assert!(open.dacl.is_none());
     }
 
     const PACKAGE: Sid = Sid::new(15, &[2, 201, 2, 3, 4, 5, 6, 7]);

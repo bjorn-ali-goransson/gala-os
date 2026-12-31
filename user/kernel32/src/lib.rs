@@ -48,6 +48,7 @@ mod calendar;
 mod codepages;
 mod comm;
 mod console;
+mod container;
 // CONTEXT buffers and the XState functions (the architecture's layout).
 mod context;
 mod files;

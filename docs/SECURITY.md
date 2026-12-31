@@ -26,7 +26,7 @@ are unrelated.)
 | **S2** Descriptors kept on objects | `security_test` | done | SetSecurityInfo of an unprotected DACL does not re-apply inheritance; SACLs kept, no auditing |
 | **S3** Access checks at open, a second account | `access_test`, `procsec_test`, `procsec_lx`, `acl_test`, `acl_admin`, `acl_system` | done for files, keys, named objects, processes, threads and tokens; impersonation's rules; Linux signals between users (kill(2)'s permission); the system's files and keys with Windows' DACLs | pipes and other devices, traversal; object directories' own descriptors (only the sessions' BaseNamedObjects rules hold); UAC virtualization (a legacy program writing Program Files or HKLM\SOFTWARE is refused, ROADMAP UAC); gala's own programs (`gala.exe`, `installer.exe`) in the run directory `C:\gala`, which users write, rather than in a directory only administrators write (ROADMAP SEC) |
 | **S4** Logons and per-user processes | `logon_test`, `system_test`, `lsa_test`, `profile_test`; `sshd_login`, `sshd_password` | sshd's key and password logins work; the account database (HKLM\SAM) is SYSTEM's, its names answered to anyone by the kernel | logon rights enforced for ordinary accounts; NetUserAdd; KERB_S4U_LOGON; untrusted callers' S4U tokens should be identification-level; changes to account rights and SID mappings are made in the caller, so only SYSTEM makes them (an elevated administrator's are refused, where Windows' LSA makes them) |
-| **S5** Restricted tokens and integrity | `restricted_test`, `label_test` | done | AppContainer tokens (ROADMAP BR stage 3) |
+| **S5** Restricted tokens and integrity | `restricted_test`, `label_test`, `appcontainer_test` | done | |
 | **S6** The desktop's windows (UIPI, sessions) | `uipi_test`, `gala_cli_test`, `session_test`, `procsec_test` | UIPI and per-session desktops done; a session's named objects and consoles are its own; SeCreateGlobalPrivilege for `Global\` file mappings | uiAccess; hooks across levels; window handle validation from lower levels |
 
 Persistence (the disk items): D1 virtio-blk (`disk_test`;
@@ -119,8 +119,9 @@ restricting SIDs (CreateRestrictedToken); source; elevation type.
 - System calls, at gala numbers until verified against the pinned
   build: NtOpenProcessToken(Ex), NtOpenThreadToken(Ex),
   NtQueryInformationToken, NtAdjustPrivilegesToken, NtDuplicateToken,
-  NtFilterToken, NtPrivilegeCheck (0x7f16-0x7f1e), NtSetInformationToken
-  (0x7f23), NtAllocateLocallyUniqueId (0x7f22), and gala's GalaLogonUser
+  NtFilterToken, NtPrivilegeCheck (0x7f16-0x7f1e), NtCreateLowBoxToken
+  (0x7f57), NtAccessCheck (0x7f59), NtImpersonateAnonymousToken (0x7f66),
+  NtSetInformationToken (0x7f23), NtAllocateLocallyUniqueId (0x7f22), and gala's GalaLogonUser
   (0x7f21) in the role of NtCreateToken. advapi32's token functions are
   wrappers over them (`user/advapi32/src/token.rs`).
 - SeSystemEnvironmentPrivilege (LUID 22) guards the firmware's
@@ -402,17 +403,31 @@ documented algorithm:
 1. Generic rights mapped first; MAXIMUM_ALLOWED grants all the DACL
    allows.
 2. The mandatory label first: a token below the object's integrity level
-   may not write (no write up), nor read or execute when the label asks.
+   may read and execute, as far as the label lets it, and nothing else,
+   whatever the label says of writing. An app container's token counts as
+   Medium here at least: its package's entries say what it may have.
    An object's label is the first in its SACL that is not only for what
    inherits it; without one it is Medium with no write up.
 3. A NULL DACL grants all, an empty one nothing; ACEs in order,
    inherit-only ones skipped; a deny ACE wins for rights not yet granted;
    deny-only groups match deny ACEs only.
 4. Restricted tokens are checked twice (both must grant).
+   An app container's token has one check more, which must grant too: the
+   entries allowing its package, all packages (S-1-15-2-1; not for a less
+   privileged container, whose is S-1-15-2-2) or a capability it holds.
+   Nothing denies there, the owner has no rights of its own, and an object
+   without a DACL grants nothing. An ordinary token below Medium gets
+   nothing from a DACL that lets any package in.
 5. The owner gets READ_CONTROL and WRITE_DAC implicitly (unless an
    OWNER RIGHTS ACE says otherwise).
 6. Privileges: SeBackup (read) and SeRestore (write) with backup intent,
    SeTakeOwnership (WRITE_OWNER), SeSecurity (ACCESS_SYSTEM_SECURITY).
+
+A program asks the same of a descriptor of its own with AccessCheck
+(NtAccessCheck, `security::check_as_written`): with an impersonation token
+at identification level or above, and with the generic rights in the
+entries left generic, since Windows maps those when an object gets its
+descriptor. The answers were measured (`appcontainer_test`).
 
 The effective token is the thread's impersonation token if any (below
 impersonation level: STATUS_BAD_IMPERSONATION_LEVEL), else the

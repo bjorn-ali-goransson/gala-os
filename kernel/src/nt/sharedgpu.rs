@@ -340,6 +340,7 @@ fn event(what: &str, global: u32, detail: u64) {
 pub fn init() -> Result<(), NtStatus> {
     let device = KObject::with_permanence(ObjectBody::SharedGpuDevice, true)
         .map_err(|_| NtStatus::NO_MEMORY)?;
+    *device.security.lock() = Some(super::disk::open_device_descriptor(false)?);
     super::namespace::create(None, &wide(DEVICE)?, device, false, false)?;
     let link = super::namespace::new_symbolic_link(&wide(DEVICE)?)?;
     super::namespace::create(None, &wide(LINK)?, link, false, false)?;

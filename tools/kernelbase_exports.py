@@ -46,8 +46,16 @@ def arch(flags):
 
 kernelbase = entries("kernelbase")
 MEASURED = [
+    "AppContainerDeriveSidFromMoniker",
+    "AppContainerFreeMemory",
+    "AppContainerLookupMoniker",
+    "AppContainerRegisterSid",
+    "AppContainerUnregisterSid",
+    "CheckTokenCapability",
     "CheckTokenMembershipEx",
+    "CreateAppContainerToken",
     "FlsGetValue2",
+    "GetAppContainerNamedObjectPath",
     "GetThreadInformation",
     "SetFileIoOverlappedRange",
     "TlsGetValue2",

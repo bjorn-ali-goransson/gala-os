@@ -2442,6 +2442,10 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("wow64_appcontainer_test", "x86/user32.dll", "Windows/SysWOW64"),
     ("wow64_appcontainer_test", "x86/gdi32.dll", "Windows/SysWOW64"),
     ("wow64_appcontainer_test", "user/bin/wow64_appcontainer_test.exe", "gala"),
+    ("thunk_test", "ntdll.dll", "Windows/System32"),
+    ("thunk_test", "kernel32.dll", "Windows/System32"),
+    ("thunk_test", "msvcrt.dll", "Windows/System32"),
+    ("thunk_test", "user/bin/thunk_test.exe", "gala"),
     ("mitigation_test", "ntdll.dll", "Windows/System32"),
     ("mitigation_test", "kernel32.dll", "Windows/System32"),
     ("mitigation_test", "advapi32.dll", "Windows/System32"),
@@ -15419,6 +15423,14 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=wow64_cputime_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["wow64_cputime_test: ok", "exited with status 0x00000000"],
+    },
+    Scenario {
+        // ntdll's stubs, as a program that puts itself before them needs
+        // them (user/thunk_test, mingw).
+        name: "thunk_test",
+        cmdline: "qemu_exit run=thunk_test.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &["thunk_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
         // App containers: their names, tokens and access rules, and what a

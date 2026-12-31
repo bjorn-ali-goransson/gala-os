@@ -109,6 +109,9 @@ pub const NT_DUPLICATE_TOKEN: u32 = 0x7f1c;
 pub const NT_FILTER_TOKEN: u32 = 0x7f1d;
 pub const NT_CREATE_LOW_BOX_TOKEN: u32 = 0x7f57;
 pub const NT_PRIVILEGE_CHECK: u32 = 0x7f1e;
+pub const NT_ACCESS_CHECK: u32 = 0x7f59;
+pub const NT_IMPERSONATE_ANONYMOUS_TOKEN: u32 = 0x7f66;
+pub const NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = 0x7f5f;
 // Security descriptors (docs/SECURITY.md S2): gala's numbers until verified.
 pub const NT_QUERY_SECURITY_OBJECT: u32 = 0x7f1f;
 pub const NT_SET_SECURITY_OBJECT: u32 = 0x7f20;
@@ -412,6 +415,7 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_SET_INFORMATION_FILE, "NtSetInformationFile", 5, nt_set_information_file),
     (NT_OPEN_FILE, "NtOpenFile", 6, nt_open_file),
     (NT_QUERY_ATTRIBUTES_FILE, "NtQueryAttributesFile", 2, nt_query_attributes_file),
+    (NT_QUERY_FULL_ATTRIBUTES_FILE, "NtQueryFullAttributesFile", 2, nt_query_full_attributes_file),
     (NT_CREATE_FILE, "NtCreateFile", 11, nt_create_file),
     (NT_QUERY_DIRECTORY_FILE, "NtQueryDirectoryFile", 11, nt_query_directory_file),
     (
@@ -663,6 +667,13 @@ const TABLE: &[(u32, &str, usize, Handler)] = &[
     (NT_FILTER_TOKEN, "NtFilterToken", 6, token_calls::nt_filter_token),
     (NT_CREATE_LOW_BOX_TOKEN, "NtCreateLowBoxToken", 9, token_calls::nt_create_low_box_token),
     (NT_PRIVILEGE_CHECK, "NtPrivilegeCheck", 3, token_calls::nt_privilege_check),
+    (NT_ACCESS_CHECK, "NtAccessCheck", 8, security_calls::nt_access_check),
+    (
+        NT_IMPERSONATE_ANONYMOUS_TOKEN,
+        "NtImpersonateAnonymousToken",
+        1,
+        token_calls::nt_impersonate_anonymous_token,
+    ),
     (
         NT_QUERY_SECURITY_OBJECT,
         "NtQuerySecurityObject",
@@ -3665,6 +3676,20 @@ fn nt_query_object(call: &mut Call<'_>) -> NtStatus {
             };
             if matches!(entry.object.body, ObjectBody::File(_)) {
                 super::sysview::shown(call.process.guest, &mut name);
+            }
+            // A pipe is named below its file system; one without a name
+            // (CreatePipe's) has none to tell.
+            if let ObjectBody::Pipe(end) = &entry.object.body {
+                if end.name().is_empty() {
+                    return NtStatus::OBJECT_PATH_INVALID;
+                }
+                let device = "\\Device\\NamedPipe".encode_utf16();
+                let slash = (end.name()[0] != u16::from(b'\\')).then_some(u16::from(b'\\'));
+                for c in device.chain(slash).chain(end.name().iter().copied()) {
+                    if name.try_push(c).is_err() {
+                        return NtStatus::NO_MEMORY;
+                    }
+                }
             }
             // OBJECT_NAME_INFORMATION { UNICODE_STRING Name; } followed by
             // the NUL-terminated string the Buffer field points to.
@@ -6792,10 +6817,12 @@ impl Call<'_> {
             return Ok(None);
         };
         let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
-        Ok(match namespace::lookup_parse(None, &name, ci) {
-            Ok((device, rest)) if matches!(device.body, ObjectBody::NamedPipeDevice) => Some(rest),
-            _ => None,
-        })
+        match namespace::lookup_parse(None, &name, ci) {
+            Ok((device, rest)) if matches!(device.body, ObjectBody::NamedPipeDevice) => {
+                security_calls::pipe_name(self, rest).map(Some)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Whether OBJECT_ATTRIBUTES name `\Device\Null` (`\??\NUL`).
@@ -6852,26 +6879,30 @@ impl Call<'_> {
         })
     }
 
-    fn names_null(&self, attrs_ptr: u64) -> Result<bool, NtStatus> {
+    fn names_null(&self, attrs_ptr: u64) -> Result<Option<ObjectRef>, NtStatus> {
+        self.names_device(attrs_ptr, |b| matches!(b, ObjectBody::NullDevice))
+    }
+
+    /// The device of the kind OBJECT_ATTRIBUTES name, with nothing below it.
+    fn names_device(
+        &self,
+        attrs_ptr: u64,
+        is: fn(&ObjectBody) -> bool,
+    ) -> Result<Option<ObjectRef>, NtStatus> {
         let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
-        Ok(namespace::lookup_parse(None, &name, ci).is_ok_and(|(device, rest)| {
-            matches!(device.body, ObjectBody::NullDevice) && rest.is_empty()
-        }))
+        Ok(namespace::lookup_parse(None, &name, ci)
+            .ok()
+            .filter(|(device, rest)| is(&device.body) && rest.is_empty())
+            .map(|(device, _)| device))
     }
 
     /// Whether OBJECT_ATTRIBUTES name `\Device\SharedGpuResource`
     /// (`\\.\SharedGpuResource`) itself, with nothing below it.
-    fn names_shared_gpu(&self, attrs_ptr: u64) -> Result<bool, NtStatus> {
-        let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
-            return Ok(false);
-        };
-        let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
-        Ok(namespace::lookup_parse(None, &name, ci).is_ok_and(|(device, rest)| {
-            matches!(device.body, ObjectBody::SharedGpuDevice) && rest.is_empty()
-        }))
+    fn names_shared_gpu(&self, attrs_ptr: u64) -> Result<Option<ObjectRef>, NtStatus> {
+        self.names_device(attrs_ptr, |b| matches!(b, ObjectBody::SharedGpuDevice))
     }
 
     /// The GPU device OBJECT_ATTRIBUTES names (`\Device\Gpu0`,
@@ -6893,19 +6924,13 @@ impl Call<'_> {
     }
 
     /// Whether OBJECT_ATTRIBUTES names `\Device\GalaWlan` (nt::wlan).
-    fn names_wlan(&self, attrs_ptr: u64) -> Result<bool, NtStatus> {
-        let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
-            return Ok(false);
-        };
-        let ci = attributes & OBJ_CASE_INSENSITIVE != 0;
-        Ok(namespace::lookup_parse(None, &name, ci).is_ok_and(|(device, rest)| {
-            matches!(device.body, ObjectBody::WlanDevice) && rest.is_empty()
-        }))
+    fn names_wlan(&self, attrs_ptr: u64) -> Result<Option<ObjectRef>, NtStatus> {
+        self.names_device(attrs_ptr, |b| matches!(b, ObjectBody::WlanDevice))
     }
 
     /// The serial port OBJECT_ATTRIBUTES names (`\Device\Serial1`,
     /// `\??\COM2`; nt::serial), if it names one. Nothing below a port.
-    fn names_serial(&self, attrs_ptr: u64) -> Result<Option<u8>, NtStatus> {
+    fn names_serial(&self, attrs_ptr: u64) -> Result<Option<(ObjectRef, u8)>, NtStatus> {
         let Some((0, name, attributes)) = self.raw_object_attributes(attrs_ptr)? else {
             return Ok(None);
         };
@@ -6915,7 +6940,7 @@ impl Call<'_> {
                 ObjectBody::SerialDevice(_) if !rest.is_empty() => {
                     return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
                 }
-                ObjectBody::SerialDevice(index) => Some(index),
+                ObjectBody::SerialDevice(index) => Some((device, index)),
                 _ => None,
             },
             Err(_) => None,
@@ -6987,14 +7012,17 @@ impl Call<'_> {
                 return NtStatus::NO_MEMORY;
             };
             (object, file::FILE_OPENED)
-        } else if tri!(self.names_null(attrs_ptr)) {
+        } else if let Some(device) = tri!(self.names_null(attrs_ptr)) {
+            granted = tri!(security_calls::check_object(self, &device, access));
             let Ok(object) = KObject::new(ObjectBody::Null(Dispatcher::new(1))) else {
                 return NtStatus::NO_MEMORY;
             };
             (object, file::FILE_OPENED)
-        } else if tri!(self.names_shared_gpu(attrs_ptr)) {
+        } else if let Some(device) = tri!(self.names_shared_gpu(attrs_ptr)) {
+            granted = tri!(security_calls::check_object(self, &device, access));
             (tri!(super::sharedgpu::open()), file::FILE_OPENED)
-        } else if tri!(self.names_wlan(attrs_ptr)) {
+        } else if let Some(device) = tri!(self.names_wlan(attrs_ptr)) {
+            granted = tri!(security_calls::check_object(self, &device, access));
             (tri!(super::wlan::open(self.process.id)), file::FILE_OPENED)
         } else if let Some(device) = tri!(self.names_gpu(attrs_ptr)) {
             // The device's descriptor decides (nt::gpu); each open is one
@@ -7002,7 +7030,8 @@ impl Call<'_> {
             let (object, rights) = tri!(gpu_calls::open(self, &device, access));
             granted = rights;
             (object, file::FILE_OPENED)
-        } else if let Some(port) = tri!(self.names_serial(attrs_ptr)) {
+        } else if let Some((device, port)) = tri!(self.names_serial(attrs_ptr)) {
+            granted = tri!(security_calls::check_object(self, &device, access));
             // One open at a time (STATUS_ACCESS_DENIED for a second).
             let synchronous = options
                 & (file::FILE_SYNCHRONOUS_IO_ALERT | file::FILE_SYNCHRONOUS_IO_NONALERT)
@@ -7030,7 +7059,8 @@ impl Call<'_> {
                     &name,
                     synchronous,
                     Some(client),
-                    id
+                    id,
+                    |security| security_calls::may_open_pipe(self, &name, security, access)
                 )))
             };
             let Ok(object) = KObject::new(body) else { return NtStatus::NO_MEMORY };
@@ -7125,8 +7155,15 @@ fn nt_create_named_pipe_file(call: &mut Call<'_>) -> NtStatus {
     if matches!(name[..], [] | [namespace::BACKSLASH]) {
         return NtStatus::OBJECT_NAME_INVALID;
     }
-    let end = tri!(super::pipe::create_server(&name, &options));
+    let (end, security) = loop {
+        let (security, new) = tri!(security_calls::new_pipe(call, &name, attrs_ptr));
+        if let Some(end) = tri!(super::pipe::create_server(&name, &options, &security, new)) {
+            break (end, security);
+        }
+    };
     let Ok(object) = KObject::new(ObjectBody::Pipe(end)) else { return NtStatus::NO_MEMORY };
+    // Also the end's, which a kernel handover carries.
+    *object.security.lock() = Some(security);
     let attributes = tri!(call.handle_attributes(attrs_ptr));
     let granted = super::object::FILE_MAPPING.map(access);
     let entry = HandleEntry { object, access: granted, attributes };
@@ -7331,6 +7368,7 @@ fn pipe_wait(call: &Call<'_>, iosb: u64) -> NtStatus {
         tri!(name.try_push(namespace::BACKSLASH).map_err(|_| NtStatus::NO_MEMORY));
     }
     name.extend(raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+    let name = tri!(security_calls::pipe_name(call, name));
     let timeout = (head[12] != 0).then(|| super::wait::Timeout::from_nt(Some(timeout)));
     let status = super::pipe::wait_for_instance(&name, timeout);
     if status == NtStatus::SUCCESS {
@@ -7488,7 +7526,7 @@ fn nt_fs_control_file(call: &mut Call<'_>) -> NtStatus {
                 NtStatus::CANNOT_IMPERSONATE
             };
             if status == NtStatus::SUCCESS {
-                let impersonated = token_calls::impersonate_pipe_client(end);
+                let impersonated = token_calls::impersonate_pipe_client(call, end);
                 if impersonated != NtStatus::SUCCESS {
                     return impersonated;
                 }
@@ -10327,17 +10365,40 @@ fn nt_flush_buffers_file(call: &mut Call<'_>) -> NtStatus {
     NtStatus::SUCCESS
 }
 
+/// The file a query by name is about, if the caller may read its
+/// attributes: what an open for them would find (a link's own, as Windows).
+fn file_to_describe(call: &Call<'_>, attrs: u64) -> Result<crate::fs::ramfs::NodeId, NtStatus> {
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let path = file::resolve_links(call.file_path(attrs)?, false)?;
+    let relative = path.start != crate::fs::ramfs::ROOT;
+    let parts = file::components(&path.name, relative)?;
+    let node = file::with_fs(|fs| fs.resolve(path.start, &parts)).map_err(file::fs_status)?;
+    security_calls::file_access(call, &path, FILE_READ_ATTRIBUTES, file::FILE_OPEN, 0)?;
+    Ok(node)
+}
+
+/// NtQueryFullAttributesFile(ObjectAttributes, *FileInformation): the
+/// FILE_NETWORK_OPEN_INFORMATION (56 bytes) of the file named: its four
+/// times, allocation size, end of file and attributes.
+fn nt_query_full_attributes_file(call: &mut Call<'_>) -> NtStatus {
+    let (attrs, out) = (arg!(call, 0), arg!(call, 1));
+    let node = tri!(file_to_describe(call, attrs));
+    let (basic, standard) =
+        (tri!(file::basic_information(node)), tri!(file::standard_information(node)));
+    let mut info = [0u8; 56];
+    info[..32].copy_from_slice(&basic[..32]);
+    info[32..48].copy_from_slice(&standard[..16]);
+    info[48..52].copy_from_slice(&basic[32..36]);
+    match call.process.write(out, &info) {
+        Ok(()) => NtStatus::SUCCESS,
+        Err(_) => NtStatus::ACCESS_VIOLATION,
+    }
+}
+
 /// NtQueryAttributesFile(ObjectAttributes, *FileInformation)
 fn nt_query_attributes_file(call: &mut Call<'_>) -> NtStatus {
     let (attrs, out) = (arg!(call, 0), arg!(call, 1));
-    // A link's own attributes (FILE_ATTRIBUTE_REPARSE_POINT), as Windows.
-    let path = tri!(file::resolve_links(tri!(call.file_path(attrs)), false));
-    let node = {
-        let relative = path.start != crate::fs::ramfs::ROOT;
-        let parts = tri!(file::components(&path.name, relative));
-        tri!(file::with_fs(|fs| fs.resolve(path.start, &parts)).map_err(file::fs_status))
-    };
-    let info = tri!(file::basic_information(node));
+    let info = tri!(file::basic_information(tri!(file_to_describe(call, attrs))));
     match call.process.write(out, &info) {
         Ok(()) => NtStatus::SUCCESS,
         Err(_) => NtStatus::ACCESS_VIOLATION,

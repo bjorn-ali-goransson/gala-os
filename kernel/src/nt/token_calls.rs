@@ -31,7 +31,7 @@ fn token_of(o: &ObjectRef) -> Option<&Token> {
 
 impl Call<'_> {
     /// The token object behind handle `h`, granting `access`.
-    fn token(&self, h: u64, access: u32) -> Result<ObjectRef, NtStatus> {
+    pub(super) fn token(&self, h: u64, access: u32) -> Result<ObjectRef, NtStatus> {
         // The type first, then the access (as Windows reports them).
         let entry = self.handle(Handle(h))?;
         if token_of(&entry.object).is_none() {
@@ -40,7 +40,7 @@ impl Call<'_> {
         Ok(entry.require(access)?.clone())
     }
 
-    fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), NtStatus> {
+    pub(super) fn read_bytes(&self, addr: u64, out: &mut [u8]) -> Result<(), NtStatus> {
         self.process.read(addr, out).map_err(|_| NtStatus::ACCESS_VIOLATION)
     }
 
@@ -394,8 +394,17 @@ pub(super) fn nt_create_low_box_token(call: &mut Call<'_>) -> NtStatus {
     let mut directories = Vec::new();
     for i in 0..u64::from(handle_count) {
         let entry = tri!(call.handle(Handle(tri!(call.read_u64(handles.wrapping_add(8 * i))))));
-        if entry.object.as_directory().is_none() {
+        let Some(directory) = entry.object.as_directory() else {
             return NtStatus::INVALID_PARAMETER;
+        };
+        // With the links in it (the package's `Local` and `Session`), which
+        // no handle keeps.
+        for link in directory.entries.lock().iter() {
+            if link.object.as_symbolic_link().is_some()
+                && directories.try_push(NamePin::new(link.object.clone())).is_err()
+            {
+                return NtStatus::NO_MEMORY;
+            }
         }
         if directories.try_push(NamePin::new(entry.object.clone())).is_err() {
             return NtStatus::NO_MEMORY;
@@ -470,7 +479,37 @@ pub(super) fn set_thread_token(
     if !impersonation {
         return NtStatus::BAD_TOKEN_TYPE;
     }
-    let token = tri!(as_permitted(&t.process, token, "SetThreadToken"));
+    let token = tri!(as_permitted(call, &t.process, token, "SetThreadToken"));
+    *t.impersonation.lock() = Some(token);
+    NtStatus::SUCCESS
+}
+
+/// THREAD_IMPERSONATE: what NtImpersonateAnonymousToken needs.
+const THREAD_IMPERSONATE: u32 = 0x0100;
+
+/// NtImpersonateAnonymousToken(ThreadHandle): the thread acts for nobody
+/// (`TokenData::anonymous`); a program with a restricted primary token may
+/// not, as everyone is more than it may be, and an app container's stays in
+/// its container.
+pub(super) fn nt_impersonate_anonymous_token(call: &mut Call<'_>) -> NtStatus {
+    let entry = tri!(call.handle(Handle(arg!(call, 0))));
+    let ObjectBody::Thread(t) = &entry.object.body else { return NtStatus::OBJECT_TYPE_MISMATCH };
+    tri!(entry.require(THREAD_IMPERSONATE));
+    let primary = call.process.token.lock().clone();
+    let mut data = tri!(token::TokenData::anonymous());
+    if let Some(primary) = token_of(&primary) {
+        let p = primary.data.lock();
+        if !p.restricted.is_empty() {
+            return NtStatus::ACCESS_DENIED;
+        }
+        if let Some(container) = &p.container {
+            data.container = Some(tri!(container.try_clone()));
+            data.session = p.session;
+        }
+    }
+    let token = Token::new(data);
+    let Ok(token) = KObject::new(ObjectBody::Token(token)) else { return NtStatus::NO_MEMORY };
+    tri!(super::security_calls::assign_token(call, &token, Some(token::ANONYMOUS)));
     *t.impersonation.lock() = Some(token);
     NtStatus::SUCCESS
 }
@@ -514,10 +553,11 @@ pub(super) fn may_impersonate(
 /// The token a thread of `process` gets when it impersonates `token`
 /// (`service` names the way, for the log): `token` itself when
 /// `may_impersonate` allows it, else a copy at identification level
-/// (with the original's descriptor), which Windows gives instead of a
-/// failure. The downgrade is a log line and a `logon` event
+/// (its descriptor the caller's default, as any new token's), which
+/// Windows gives instead of a failure. The downgrade is a log line and a `logon` event
 /// (`impersonation`).
 pub(super) fn as_permitted(
+    call: &Call<'_>,
     process: &super::super::process::Process,
     token: ObjectRef,
     service: &str,
@@ -537,8 +577,7 @@ pub(super) fn as_permitted(
     }
     let copy = t.duplicate(TokenType::Impersonation(SECURITY_IDENTIFICATION), false)?;
     let copy = KObject::new(ObjectBody::Token(copy)).map_err(|_| NtStatus::NO_MEMORY)?;
-    let descriptor = super::security_calls::descriptor_bytes(&token)?;
-    *copy.security.lock() = Some(descriptor);
+    super::security_calls::assign_token(call, &copy, None)?;
     crate::info!(
         "security: pid {} ({}) impersonates token {} at identification level ({}): it holds no SeImpersonatePrivilege, and the token is neither its own user's at or below its integrity level nor from a logon of its own (or this is an app container's program and the token no such one's of its package)",
         process.id,
@@ -609,11 +648,14 @@ fn quality_of_service(call: &Call<'_>, ptr: u64) -> Result<Option<(u32, bool)>, 
 /// FSCTL_PIPE_IMPERSONATE: the calling thread impersonates the pipe's
 /// client (the token captured when it connected, at the level the client
 /// allowed), at identification level unless `may_impersonate` allows more.
-pub(super) fn impersonate_pipe_client(end: &super::super::pipe::PipeEnd) -> NtStatus {
+pub(super) fn impersonate_pipe_client(
+    call: &Call<'_>,
+    end: &super::super::pipe::PipeEnd,
+) -> NtStatus {
     let Some(me) = thread::current() else { return NtStatus::INVALID_HANDLE };
     let ObjectBody::Thread(t) = &me.body else { return NtStatus::INVALID_HANDLE };
     let Some(client) = end.client_token() else { return NtStatus::CANNOT_IMPERSONATE };
-    let client = tri!(as_permitted(&t.process, client, "ImpersonateNamedPipeClient"));
+    let client = tri!(as_permitted(call, &t.process, client, "ImpersonateNamedPipeClient"));
     *t.impersonation.lock() = Some(client);
     NtStatus::SUCCESS
 }

@@ -50,7 +50,7 @@ const ATTRIBUTES: [(usize, Size, bool); 17] = [
     (HANDLE_LIST, Size::Array, true),
     (PREFERRED_NODE, Size::Bytes(2), true),
     (MITIGATION_POLICY, Size::Options, true),
-    (SECURITY_CAPABILITIES, Size::Bytes(2 * POINTER + 8), false),
+    (SECURITY_CAPABILITIES, Size::Bytes(2 * POINTER + 8), true),
     (PROTECTION_LEVEL, Size::Bytes(4), false),
     (JOB_LIST, Size::Array, true),
     (CHILD_PROCESS_POLICY, Size::Bytes(4), true),
@@ -175,6 +175,14 @@ pub extern "system" fn UpdateProcThreadAttribute(
         unsupported(b"kernel32.dll!UpdateProcThreadAttribute(attribute)", attribute as u64);
         return fail_with(ERROR_NOT_SUPPORTED, FALSE);
     }
+    // SECURITY_CAPABILITIES ends with a reserved number.
+    // SAFETY: the caller's value of `size` bytes.
+    if attribute == SECURITY_CAPABILITIES
+        && value != 0
+        && unsafe { ((value + size - 4) as *const u32).read_unaligned() } != 0
+    {
+        return fail_with(ERROR_INVALID_PARAMETER, FALSE);
+    }
     // SAFETY: there is room for one more after those there are.
     unsafe {
         list.add(1).cast::<Entry>().add(count as usize).write(Entry { attribute, value, size });
@@ -225,6 +233,11 @@ pub(crate) struct ForProcess {
     /// PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY and the 32 of
     /// PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY.
     pub policies: Option<([u64; 2], u32)>,
+    /// The app container it is started in: a SECURITY_CAPABILITIES.
+    pub container: Option<usize>,
+    /// Whether that is a less privileged one, which what is for all packages
+    /// is not for.
+    pub less_privileged: bool,
 }
 
 /// Reads `list` for CreateProcess, which inherits handles if `inherit`;
@@ -260,8 +273,9 @@ pub(crate) fn for_process(list: *const AttributeList, inherit: bool) -> Result<F
             CHILD_PROCESS_POLICY => out.policies.get_or_insert_default().1 = number(),
             // gala has one node.
             PREFERRED_NODE if number() == 0 => {}
-            // What a child with an app container has of it.
-            ALL_APPLICATION_PACKAGES_POLICY => {}
+            SECURITY_CAPABILITIES => out.container = Some(value),
+            // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT.
+            ALL_APPLICATION_PACKAGES_POLICY => out.less_privileged = number() & 1 != 0,
             // Whether the children of a packaged program are of its
             // package too, which bit 0 and bit 1 cannot both say: gala
             // runs none.

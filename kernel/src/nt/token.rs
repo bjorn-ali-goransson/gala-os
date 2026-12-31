@@ -77,6 +77,9 @@ pub const SANDBOX_INERT: u32 = 0x2;
 
 /// The logon session of the boot user (an interactive logon's LUID; the
 /// logon SID is S-1-5-5-0-LOGON_ID): its filtered token's.
+/// The logon session of what acts for nobody, and its user.
+const ANONYMOUS_LOGON: u64 = 0x3e6;
+pub const ANONYMOUS: Sid = Sid::new(5, &[7]);
 pub const LOGON_ID: u64 = 0x0002_a3b4;
 /// The logon session of the boot user's full token, linked to LOGON_ID's
 /// filtered one (an administrator's logon with UAC on makes two; both
@@ -740,6 +743,26 @@ impl TokenData {
             logon_creator: 0,
             unique: process_unique(),
             container: None,
+        })
+    }
+
+    /// The token a thread gets that acts for nobody
+    /// (ImpersonateAnonymousToken): user ANONYMOUS LOGON in its logon
+    /// session (0x3e6), Untrusted, in no group, Everyone neither, and
+    /// without privileges; at impersonation level.
+    pub fn anonymous() -> Result<TokenData, NtStatus> {
+        const ALL: u32 = 0x000f_01ff;
+        let groups = [Group {
+            sid: Sid::new(16, &[0]),
+            attributes: SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED,
+        }];
+        Ok(TokenData {
+            kind: TokenType::Impersonation(SECURITY_IMPERSONATION),
+            privileges: Vec::new(),
+            default_dacl: acl(&[(ALL, Sid::new(1, &[0])), (ALL, ANONYMOUS)])?,
+            session: 0,
+            source: ([0; 8], 0),
+            ..TokenData::standard_user(ANONYMOUS, ANONYMOUS_LOGON, &groups)?
         })
     }
 

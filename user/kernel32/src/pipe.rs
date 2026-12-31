@@ -78,6 +78,7 @@ const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 2;
 static PIPE_SERIAL: AtomicU32 = AtomicU32::new(0);
 
 /// `\Device\NamedPipe\Win32Pipes.<pid>.<serial>` (hex, 8 digits each).
+/// An app container's program has its pipes below `LOCAL`.
 fn pipe_name(out: &mut [u16; 64]) -> usize {
     let mut at = 0;
     let mut put = |s: &[u8]| {
@@ -86,7 +87,11 @@ fn pipe_name(out: &mut [u16; 64]) -> usize {
             at += 1;
         }
     };
-    put(b"\\Device\\NamedPipe\\Win32Pipes.");
+    put(b"\\Device\\NamedPipe\\");
+    if super::container::own_directory().is_some() {
+        put(b"LOCAL\\");
+    }
+    put(b"Win32Pipes.");
     let hex8 = |v: u32| {
         let mut s = [0u8; 8];
         for (i, c) in s.iter_mut().enumerate() {
@@ -125,7 +130,7 @@ pub extern "system" fn CreatePipe(
         root_directory: 0,
         object_name: &unicode,
         attributes: OBJ_CASE_INSENSITIVE | if inherit { OBJ_INHERIT } else { 0 },
-        security_descriptor: 0,
+        security_descriptor: super::security_descriptor(attributes),
         security_quality_of_service: 0,
     };
     let (mut server, mut client) = (core::ptr::null_mut(), core::ptr::null_mut());
@@ -236,6 +241,7 @@ pub extern "system" fn CreateNamedPipeW(
         if inherit {
             object.attributes |= OBJ_INHERIT;
         }
+        object.security_descriptor = super::security_descriptor(attributes);
         let mut iosb = [0usize; 2];
         // SAFETY: valid output pointers and attributes.
         unsafe {

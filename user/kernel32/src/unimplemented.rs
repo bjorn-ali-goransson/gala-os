@@ -11,7 +11,6 @@ gala_stubs::unimplemented_exports!("kernel32.dll":
     EndUpdateResourceW
     UpdateResourceW
     CancelSynchronousIo
-    CheckTokenMembershipEx
     ConvertThreadToFiber
     CreateFiber
     CreateFileMappingNumaW

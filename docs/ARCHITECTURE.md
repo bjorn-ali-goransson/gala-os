@@ -6304,7 +6304,9 @@ share it (LX seam 4; the Linux side is `lx::file`, "The lx module"):
   is a FILE_CREATE (STATUS_OBJECT_NAME_COLLISION on the link); 63 at most
   (STATUS_REPARSE_POINT_NOT_RESOLVED, a loop included); another tag is
   STATUS_IO_REPARSE_TAG_NOT_HANDLED (no filter handles it). The access
-  check is the target's. NtQueryAttributesFile, rename targets and
+  check is the target's. NtQueryAttributesFile and
+  NtQueryFullAttributesFile (which need FILE_READ_ATTRIBUTES of what they
+  describe, as an open does), rename targets and
   kernel32's GetFileAttributesExW, DeleteFileW and RemoveDirectoryW act
   on the link itself. Limits: the Linux personality sees an NT link as
   the empty file or directory it is (WSL would follow it); a link to
@@ -6664,7 +6666,8 @@ Pipes report FILE_DEVICE_NAMED_PIPE (GetFileType: FILE_TYPE_PIPE).
   STATUS_INSTANCE_NOT_AVAILABLE); FILE_CREATE
   (FILE_FLAG_FIRST_PIPE_INSTANCE) fails with STATUS_ACCESS_DENIED once
   one exists. kernel32's CreatePipe uses a unique `Win32Pipes.<pid>.<n>`
-  name, reads the server end and writes the client end; CreateNamedPipeW
+  name (Windows' have none, ROADMAP BR stage 3), reads the
+  server end and writes the client end; CreateNamedPipeW
   maps its modes to the NT arguments.
 - **Connection life**: an instance listens from its creation, so a
   client may connect before FSCTL_PIPE_LISTEN (ConnectNamedPipe: then
@@ -7196,7 +7199,7 @@ SECURITY.md phase S1 holds the model; the kernel side is
   logon_creator` (the logon session of the process whose GalaLogonUser
   made the logon with a password; kept by copies, not by a kernel
   handover) is its logon session. Otherwise the thread holds a copy at
-  identification level with the original's descriptor
+  identification level with the caller's default descriptor
   (`as_permitted`), logged. advapi32's ImpersonateSelf, SetThreadToken,
   RevertToSelf, ImpersonateNamedPipeClient and ImpersonateLoggedOnUser
   set it.
@@ -7401,11 +7404,11 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   level: STATUS_BAD_IMPERSONATION_LEVEL), else the process's.
 - **Mandatory labels** (S5): before the DACL, a token whose integrity
   level (its label group, Medium if none) is below the object's (the
-  SACL's SYSTEM_MANDATORY_LABEL_ACE, else Medium with no-write-up) is
-  barred from writing (the mapping's write rights, DELETE, WRITE_DAC,
-  WRITE_OWNER; READ_CONTROL and SYNCHRONIZE stay) and, if the label asks,
-  reading or executing; MAXIMUM_ALLOWED leaves those out. TODO: objects a
-  low-integrity token creates get no label of their own yet.
+  SACL's SYSTEM_MANDATORY_LABEL_ACE, else Medium with no-write-up) keeps
+  what the mapping reads and executes with, READ_CONTROL and SYNCHRONIZE,
+  less what the label bars; MAXIMUM_ALLOWED leaves the rest out. What a
+  token below Medium creates gets a label of its level (`label_test`).
+- **App containers**: one check more ("App containers").
 - **Where applied**: opening existing files and directories
   (NtCreateFile/NtOpenFile; the parent directory adds DELETE through
   FILE_DELETE_CHILD and FILE_READ_ATTRIBUTES through FILE_LIST_DIRECTORY;
@@ -7423,13 +7426,64 @@ SECURITY.md phase S3; `security::access_check` (`access_test`,
   source handle has. The handle gets the rights granted. A refused
   process, thread or token is a `security:` warning and an `access
   denied` event (`security_calls::denied`).
-- **Not checked yet**: pipes and other devices, traversal (SeChangeNotify
-  is enabled for everyone).
+  Named pipes (the first instance's descriptor, for every open and every
+  further instance) and the devices opened by name are checked too.
+- **Not checked yet**: traversal (SeChangeNotify is enabled for everyone).
 - kernel32 asks for what Windows' kernel32 asks for: CreateFileW adds
   FILE_READ_ATTRIBUTES and, for synchronous handles, SYNCHRONIZE;
   DeleteFileW/RemoveDirectoryW open with DELETE | FILE_READ_ATTRIBUTES
   (not synchronous); advapi32's descriptor functions open overlapped (no
   SYNCHRONIZE).
+
+### App containers
+
+An app container (Windows' AppContainer, a "low box") is a sandbox a
+program is started in: its token names a package, and only what lets that
+package in is open to it. Chromium runs its network service in one. What
+Windows 11 answers is in `user/appcontainer_test` (and its 32-bit build,
+`wow64_appcontainer_test`).
+
+- **Names** (kernelbase's and userenv's `container.rs`): a package's SID is
+  `S-1-15-2-` and seven numbers of the SHA-256 of its name in lower case;
+  a capability's `S-1-15-3-1024-` and eight of its name's in upper case, or
+  one of the known short ones. The registered names are keys below `HKCU\Software\Classes\Local
+  Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings`
+  (AppContainerRegisterSid); a profile (CreateAppContainerProfile) adds the
+  package's folder, `%LOCALAPPDATA%\Packages\<name>\AC`, and its key below
+  `Storage`.
+- **The token** (`nt::container`, `TokenData::container`): made by
+  NtCreateLowBoxToken from an ordinary one: integrity Low, the package, its
+  capabilities, a number of its own, and of the privileges only
+  SeChangeNotify and SeIncreaseWorkingSet. Copies of it stay in the
+  container. CreateProcess makes one from the attribute
+  PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES (kernel32's `token_for`) and
+  points LOCALAPPDATA, TEMP and TMP of the new program at the package's
+  folder; PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY makes it a
+  less privileged one.
+- **What it may open**: SECURITY.md "The access check". The Windows folder,
+  Program Files, the machine's registry and the user's, the null device and
+  the random number devices let all packages read, as measured
+  (`security_calls`' anchors, `disk::open_device_descriptor`); the root of
+  the drive, Users and ProgramData do not. Its refusals are `access denied`
+  events with the `package`.
+- **Its named objects** are in `\Sessions\<n>\AppContainerNamedObjects\
+  <package SID>`, where `Local` and `Session` lead back to the directory
+  itself and `Global` is a directory in it. kernel32 creates there and
+  opens there first, then among the session's objects
+  (`container::own_directory`). The token's maker creates the directories
+  and hands them over; the token keeps them (`Container::directories`), with
+  the links in them, for as long as it exists. The kernel lets a container's
+  program make names nowhere else.
+- **Its pipes**: `\\.\pipe\LOCAL\x` is `x` below `\Device\NamedPipe\Sessions\
+  <n>\AppContainerNamedObjects\<package SID>`; it may not make another
+  (`security_calls::pipe_name`, `new_pipe`). The named pipe's first instance
+  gives all of them their descriptor, which every open and every further
+  instance is checked against.
+- **Whom it acts for**: a token of its own package; any other becomes an
+  identification token (`may_impersonate`). Acting for nobody
+  (NtImpersonateAnonymousToken) it stays in its container.
+- A kernel handover refuses while a program runs in a container or a handle
+  to a container's token is open.
 
 ### Accounts and logon
 

@@ -133,12 +133,12 @@ fn section_rights(protect: u32) -> u32 {
     0xf_0005 | write | execute
 }
 
-/// The session path of an object name in `path`; Some(0) for no name.
+/// The path to create an object name at in `path`; Some(0) for no name.
 fn named_path(name: *const u16, path: &mut [u16; 300]) -> Option<usize> {
     if name.is_null() {
         return Some(0);
     }
-    super::sync::session_path(name, path)
+    super::sync::object_path(name, path, super::sync::For::Creating)
 }
 
 #[cfg_attr(
@@ -154,30 +154,7 @@ unsafe extern "system" {
 /// rights; FILE_MAP_ALL_ACCESS is SECTION_ALL_ACCESS).
 #[unsafe(no_mangle)]
 pub extern "system" fn OpenFileMappingW(access: u32, inherit: Bool, name: *const u16) -> Handle {
-    if name.is_null() {
-        return fail_with(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
-    }
-    let mut path = [0u16; 300];
-    let Some(len) = named_path(name, &mut path) else {
-        return fail_with(ERROR_INVALID_PARAMETER, core::ptr::null_mut());
-    };
-    let us = UnicodeString {
-        length: (len * 2) as u16,
-        maximum_length: (len * 2) as u16,
-        buffer: path.as_ptr(),
-    };
-    let oa = ObjectAttributes {
-        length: size_of::<ObjectAttributes>() as u32,
-        root_directory: 0,
-        object_name: &us,
-        attributes: if inherit != 0 { 0x2 } else { 0 },
-        security_descriptor: 0,
-        security_quality_of_service: 0,
-    };
-    let mut h = core::ptr::null_mut();
-    // SAFETY: valid output pointer and attributes.
-    let status = unsafe { NtOpenSection(&mut h, access, &oa) };
-    if status != STATUS_SUCCESS { fail(status, core::ptr::null_mut()) } else { h }
+    super::sync::open_object(name, access, inherit != 0, NtOpenSection)
 }
 
 #[unsafe(no_mangle)]

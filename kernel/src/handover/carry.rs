@@ -2002,6 +2002,9 @@ fn restore_all(rec: &Record<'_>) -> Result<(usize, usize, u64), Failed> {
         let object = objects.get(id).ok_or(NtStatus::INVALID_HANDLE)?;
         let mut copy = Vec::new();
         copy.try_extend_from_slice(sd).map_err(no_memory)?;
+        if let ObjectBody::Pipe(end) = &object.body {
+            end.set_security(crate::nt::security::copy_bytes(&copy)?);
+        }
         *object.security.lock() = Some(copy);
         Ok(())
     })?;

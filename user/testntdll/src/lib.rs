@@ -292,6 +292,11 @@ syscall_stubs! {
         handles: *const usize
     );
     NtPrivilegeCheck = 0x7f1e, fn(token: usize, set: *mut u8, result: *mut u8);
+    NtImpersonateAnonymousToken = 0x7f66, fn(thread: usize);
+    NtAccessCheck = 0x7f59, fn(
+        descriptor: *const u8, token: usize, access: u32, mapping: *const u32, set: *mut u8,
+        length: *mut u32, granted: *mut u32, status: *mut u32
+    );
     // Security descriptors (gala's numbers, unverified).
     NtQuerySecurityObject = 0x7f1f, fn(
         h: usize, info: u32, sd: *mut u8, length: u32, needed: *mut u32
@@ -612,6 +617,7 @@ syscall_stubs! {
         restart: u8
     );
     NtQueryAttributesFile = 0x3d, fn(attributes: *const ObjectAttributes, info: *mut u8);
+    NtQueryFullAttributesFile = 0x7f5f, fn(attributes: *const ObjectAttributes, info: *mut u8);
     NtFlushBuffersFile = 0x4b, fn(h: usize, iosb: *mut [usize; 2]);
     NtCreateFile = 0x55, fn(
         handle: *mut usize, access: u32, attributes: *const ObjectAttributes,
@@ -3419,6 +3425,7 @@ const STATUS_TO_ERROR: &[(u32, u32)] = &[
     (0xc000_005b, 1308), // INVALID_PRIMARY_GROUP -> ERROR_INVALID_PRIMARY_GROUP
     (0xc000_0077, 1336), // INVALID_ACL -> ERROR_INVALID_ACL
     (0xc000_0079, 1338), // INVALID_SECURITY_DESCR -> ERROR_INVALID_SECURITY_DESCR
+    (0xc000_00e6, 1360), // GENERIC_NOT_MAPPED -> ERROR_GENERIC_NOT_MAPPED
     (0xc000_00e7, 1361), // BAD_DESCRIPTOR_FORMAT -> ERROR_BAD_DESCRIPTOR_FORMAT
     (0xc000_006d, 1326), // LOGON_FAILURE -> ERROR_LOGON_FAILURE
     (0xc000_015b, 1385), // LOGON_TYPE_NOT_GRANTED -> ERROR_LOGON_TYPE_NOT_GRANTED

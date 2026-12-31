@@ -557,6 +557,14 @@ fn create_process(
         Ok(asked) => asked,
         Err(e) => return fail_with(e, FALSE),
     };
+    // In an app container: with a token of its package's, made of the one
+    // given, and folders of its own.
+    let container = match asked.container.map(|given| super::container::token_for(token, given)) {
+        Some(Err(e)) => return fail_with(e, FALSE),
+        Some(Ok(made)) => made,
+        None => None,
+    };
+    let token = container.as_ref().map_or(token, |(made, _)| made.handle());
     // The handles and the jobs it names.
     let (mut wide, mut wide_jobs) = ([0u64; MAX_HANDLE_LIST], [0u64; MAX_HANDLE_LIST]);
     let handle_list = asked.handles.map(|given| handle_array(given, &mut wide));
@@ -630,6 +638,19 @@ fn create_process(
         match ansi_block_to_wide(environment.cast::<u8>()) {
             Some(w) => (w, true),
             None => return fail_with(ERROR_NOT_ENOUGH_MEMORY, FALSE),
+        }
+    };
+    let (env, own_env) = match &container {
+        None => (env, own_env),
+        Some((_, package)) => {
+            let rewritten = super::container::environment(env, package);
+            if own_env {
+                FreeEnvironmentStringsW(env);
+            }
+            match rewritten {
+                Ok(env) => (env, true),
+                Err(e) => return fail_with(e, FALSE),
+            }
         }
     };
     // Standard handles: from STARTUPINFO if it says so, else ours.
@@ -762,6 +783,10 @@ fn create_process(
         p[216..224].copy_from_slice(&options[0].to_le_bytes());
         p[224..232].copy_from_slice(&options[1].to_le_bytes());
         p[232..236].copy_from_slice(&children.to_le_bytes());
+    }
+    // Flag 8192: a less privileged app container, if it is one.
+    if asked.less_privileged {
+        bits |= 8192;
     }
     p[12..16].copy_from_slice(&bits.to_le_bytes());
     // SAFETY: the 240-byte parameter block; its pointers live through

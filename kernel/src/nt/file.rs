@@ -145,6 +145,7 @@ pub fn init() -> Result<(), NtStatus> {
     // The NUL device, and the DOS name for it.
     let null =
         KObject::with_permanence(ObjectBody::NullDevice, true).map_err(|_| NtStatus::NO_MEMORY)?;
+    *null.security.lock() = Some(super::disk::open_device_descriptor(true)?);
     namespace::create(None, &wide("\\Device\\Null")?, null, false, false)?;
     let link = namespace::new_symbolic_link(&wide("\\Device\\Null")?)?;
     namespace::create(None, &wide("\\??\\NUL")?, link, false, false)?;

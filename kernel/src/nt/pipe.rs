@@ -112,6 +112,16 @@ pub struct Pipe {
     default_wait: i64,
     /// The process that created the instance.
     server_process: u32,
+    /// Who may open the client end and make more instances, self-relative
+    /// (None: an anonymous pipe's, which has no name to open).
+    security: IrqMutex<Option<Vec<u8>>>,
+}
+
+impl Pipe {
+    /// Its descriptor, copied.
+    fn security(&self) -> Result<Option<Vec<u8>>, NtStatus> {
+        self.security.lock().as_deref().map(super::security::copy_bytes).transpose()
+    }
 }
 
 /// The most of an instance's buffers charged to its creator's quota: the
@@ -401,8 +411,24 @@ pub struct ServerOptions {
     pub process: u32,
 }
 
-/// Creates an instance of pipe `name` and returns its server end.
-pub fn create_server(name: &[u16], o: &ServerOptions) -> Result<PipeEnd, NtStatus> {
+/// The descriptor of the pipe called `name`: its oldest instance's, which
+/// those after it have too.
+pub fn security_of(name: &[u16]) -> Result<Option<Vec<u8>>, NtStatus> {
+    let key = upper(name)?;
+    let pipe = INSTANCES.lock().iter().find(|i| i.name == key).map(|i| i.pipe.clone());
+    pipe.map_or(Ok(None), |p| p.security())
+}
+
+/// Creates an instance of pipe `name` and returns its server end. The
+/// caller has looked whether the name is there: `security` is its
+/// descriptor if `new`, else what `security_of` said and the caller was
+/// checked against; None if that is no longer so (look again).
+pub fn create_server(
+    name: &[u16],
+    o: &ServerOptions,
+    security: &[u8],
+    new: bool,
+) -> Result<Option<PipeEnd>, NtStatus> {
     if o.max_instances == 0 || (o.message_reads && !o.message_type) {
         return Err(NtStatus::INVALID_PARAMETER);
     }
@@ -416,6 +442,9 @@ pub fn create_server(name: &[u16], o: &ServerOptions) -> Result<PipeEnd, NtStatu
     for i in instances.iter().filter(|i| i.name == key) {
         count += 1;
         max = i.max;
+    }
+    if new != (count == 0) {
+        return Ok(None);
     }
     if count > 0 && o.first {
         return Err(NtStatus::ACCESS_DENIED);
@@ -446,6 +475,7 @@ pub fn create_server(name: &[u16], o: &ServerOptions) -> Result<PipeEnd, NtStatu
         asked: [o.inbound, o.outbound],
         default_wait: o.default_wait,
         server_process: o.process,
+        security: IrqMutex::new(Some(super::security::copy_bytes(security)?)),
         state: IrqMutex::new(State {
             id,
             put: [0; 2],
@@ -468,7 +498,7 @@ pub fn create_server(name: &[u16], o: &ServerOptions) -> Result<PipeEnd, NtStatu
         .map_err(|_| NtStatus::NO_MEMORY)?;
     drop(instances);
     instances_changed();
-    Ok(PipeEnd::new(pipe, 0, 0, o.synchronous, o.message_reads, dispatcher))
+    Ok(Some(PipeEnd::new(pipe, 0, 0, o.synchronous, o.message_reads, dispatcher)))
 }
 
 /// The signal of a new end's file object.
@@ -477,23 +507,37 @@ fn new_dispatcher() -> Result<KArc<Dispatcher>, NtStatus> {
 }
 
 /// Opens a client end of pipe `name` (its oldest listening instance) for
-/// process `process`.
+/// process `process`, if `check` lets it by the instance's descriptor.
 pub fn open_client(
     name: &[u16],
     synchronous: bool,
     client_token: Option<ObjectRef>,
     process: u32,
+    check: impl Fn(&[u8]) -> Result<(), NtStatus>,
 ) -> Result<PipeEnd, NtStatus> {
     let key = upper(name)?;
     // Allocated before connecting: a failure after it left the server
     // connected to a client end that did not exist.
     let dispatcher = new_dispatcher()?;
-    let instances = INSTANCES.lock();
-    let mut found = false;
-    for i in instances.iter().filter(|i| i.name == key) {
-        found = true;
-        let mut s = i.pipe.state.lock();
-        if s.conn != Conn::Listening || !s.server_open {
+    let listens = |s: &State| s.conn == Conn::Listening && s.server_open;
+    loop {
+        // The check takes the caller's token, not under the pipes' locks: of
+        // an instance someone else took meanwhile, another is looked for.
+        let mut busy = None;
+        let mut free = None;
+        for i in INSTANCES.lock().iter().filter(|i| i.name == key) {
+            let of = if listens(&i.pipe.state.lock()) { &mut free } else { &mut busy };
+            of.get_or_insert_with(|| i.pipe.clone());
+        }
+        let Some(pipe) = free.as_ref().or(busy.as_ref()) else {
+            return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+        };
+        if let Some(security) = pipe.security()? {
+            check(&security)?;
+        }
+        let Some(pipe) = free else { return Err(NtStatus::PIPE_NOT_AVAILABLE) };
+        let mut s = pipe.state.lock();
+        if !listens(&s) {
             continue;
         }
         s.conn = Conn::Connected;
@@ -503,14 +547,11 @@ pub fn open_client(
         try_complete(&mut s);
         wake_all(&mut s);
         drop(s);
-        let pipe = i.pipe.clone();
-        drop(instances);
         report(&pipe);
         *pipe.client_token.lock() = client_token;
         // A client starts in byte read mode.
         return Ok(PipeEnd::new(pipe, 1, generation, synchronous, false, dispatcher));
     }
-    Err(if found { NtStatus::PIPE_NOT_AVAILABLE } else { NtStatus::OBJECT_NAME_NOT_FOUND })
 }
 
 /// What a request (of end `end`, connection `generation`) gets now, or
@@ -1398,6 +1439,8 @@ pub fn adopt(c: Carried) -> Result<KArc<Pipe>, NtStatus> {
         asked,
         default_wait,
         server_process: c.server_process,
+        // Its server end's, once that object has it again (`set_security`).
+        security: IrqMutex::new(None),
         state: IrqMutex::new(State {
             id: NEXT_PIPE_ID.fetch_add(1, Ordering::Relaxed),
             put: [0; 2],
@@ -1422,6 +1465,18 @@ pub fn adopt(c: Carried) -> Result<KArc<Pipe>, NtStatus> {
             .map_err(|_| NtStatus::NO_MEMORY)?;
     }
     Ok(pipe)
+}
+
+impl PipeEnd {
+    /// The pipe's descriptor, whichever end it is asked of.
+    pub fn security(&self) -> Result<Option<Vec<u8>>, NtStatus> {
+        self.pipe.security()
+    }
+
+    /// Sets it, for whoever opens the pipe next.
+    pub fn set_security(&self, security: Vec<u8>) {
+        *self.pipe.security.lock() = Some(security);
+    }
 }
 
 /// An end of a pipe `adopt` rebuilt.

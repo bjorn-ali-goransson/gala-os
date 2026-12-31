@@ -11,7 +11,8 @@
 //! In wow64.dll because the switch is per thread and the rewrite is string
 //! work on the name the caller passed; the kernel's namespace stays
 //! unaware. It applies to the names of the file services' OBJECT_ATTRIBUTES
-//! (NtCreateFile, NtOpenFile, NtQueryAttributesFile) given as full NT paths
+//! (NtCreateFile, NtOpenFile, NtQueryAttributesFile,
+//! NtQueryFullAttributesFile) given as full NT paths
 //! (`\??\C:\Windows\System32\...`, no RootDirectory), and to the image
 //! GalaCreateProcess starts (a 32-bit program starting System32's program
 //! gets SysWOW64's, as on Windows).
@@ -42,6 +43,7 @@ pub static FILE_SERVICES: &[(u32, usize)] = &[
     (0x0055, 2), // NtCreateFile
     (0x0033, 2), // NtOpenFile
     (0x003d, 0), // NtQueryAttributesFile
+    (0x7f5f, 0), // NtQueryFullAttributesFile
 ];
 
 fn slot() -> *mut u64 {

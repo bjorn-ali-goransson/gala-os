@@ -1,13 +1,15 @@
 //! gala's userenv.dll (user profiles and environment blocks):
 //! GetUserProfileDirectoryW, LoadUserProfileW and UnloadUserProfile,
 //! CreateEnvironmentBlock, DestroyEnvironmentBlock and
-//! ExpandEnvironmentStringsForUserW (`env.rs`), and the group policy
-//! notifications (`policy.rs`).
+//! ExpandEnvironmentStringsForUserW (`env.rs`), the group policy
+//! notifications (`policy.rs`), and the names and profiles of app containers
+//! (`container.rs`).
 
 #![no_std]
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod container;
 mod env;
 mod policy;
 
