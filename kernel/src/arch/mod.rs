@@ -24,6 +24,9 @@ pub mod ecam;
 /// architectures booted by UEFI.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod efi;
+/// The firmware's own memory and port accesses, for the AML interpreter.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub mod firmware_io;
 pub mod mmio;
 /// MSI-X tables of the PCI functions a driver owns.
 pub mod msix;

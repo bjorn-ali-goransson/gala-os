@@ -546,7 +546,8 @@ once:
   4 GiB (`memory.rs`).
 - **ACPI** (`acpi.rs`): an RSDP (revision 2), an XSDT, a MADT with one
   local APIC per processor and a FADT whose PM timer is port 0x608, 32
-  bits. No DSDT (gala interprets no AML). Host tests parse them with the
+  bits. No DSDT: the kernel loads no AML there (`acpi: no DSDT or SSDT:
+  no AML`; "ACPI in the kernel"). Host tests parse them with the
   kernel's own `boot::acpi`.
 - **The ports** (`devices.rs`): COM1 (the kernel's log, to galavm's
   standard output; the line status always ready), QEMU's isa-debug-exit
@@ -3248,8 +3249,8 @@ does and chapter 20 for the encoding.
   deepest evaluation its limits allow takes about 56 KiB built at
   opt-level 1 (the crate is built so in test builds too,
   `[profile.dev.package.aml]`), measured by `the_limits_fit_a_kernel_stack`
-  on 64 KiB, a kernel thread's whole stack, which it must never be
-  near.
+  on 64 KiB, a kernel thread's whole stack; the kernel runs it on a
+  thread of its own with twice that ("ACPI in the kernel").
 - **Errors and recovery**: an error is `Error { kind, table, offset,
   method }` and prints as `<kind> at <table>+0x<offset> in <method
   path>`. Loading keeps going: a top-level term that fails is skipped to
@@ -3274,6 +3275,54 @@ does and chapter 20 for the encoding.
   `_PRT` through a link device with `_PRS`/`_SRS`, as QEMU's i440fx
   machine has). QEMU's own generated tables are not stored (see
   THIRD_PARTY.md): the boot scenarios run the interpreter on them.
+
+### ACPI in the kernel
+
+The kernel's side (`kernel/src/acpi`, x86-64 and aarch64; ROADMAP HW
+step 5): what the firmware's AML says, read once at boot after PCI
+configuration space is reachable and before the drivers that need the
+routing (`acpi` boot phase).
+
+- **At boot** (`acpi::init`): the FADT's power fields
+  (`boot::acpi::parse_fadt_power`, ACPI 6.5 5.2.9: the DSDT, SCI_INT,
+  SMI_CMD/ACPI_ENABLE, the PM1 event and control blocks, GPE0, the reset
+  register when RESET_REG_SUP says it works; an X_ block supersedes its
+  legacy port) logged as one `acpi: FADT ...` line; the DSDT and every
+  SSDT the root table lists copied to the heap in load order
+  (`read_definition_blocks`); the `acpi` thread started, which loads
+  them, evaluates `\_PIC` (1, the APIC, on x86-64; 3, the GIC, on
+  aarch64) before anything reads `_PRT` (5.8.1), initializes the devices
+  (`_STA`/`_INI`), logs the `_OSI` strings the firmware asked with
+  gala's answers, and reads every PCI root bridge's (PNP0A08/PNP0A03)
+  `_PRT` with its `_BBN`, each link device resolved once (`_CRS`, or
+  `_PRS` and `_SRS` when none is set). The boot waits for it. `acpi=off`
+  stops after the FADT (no AML).
+- **The thread owns the interpreter** (an `aml::Interpreter` with the
+  kernel's platform, `acpi::platform::Kernel`): other threads hand it
+  work (`acpi::call`, a slot of 8 in a queue, the caller waiting until
+  it is done) and never touch the interpreter themselves, so AML runs on
+  one thread at a time (which is what makes Acquire on an AML Mutex
+  always succeed) and on its 124 KiB stack (`sched::spawn_with_stack`,
+  the slot's largest; the interpreter needs about 56 KiB at its
+  limits). What the drivers need at once is kept outside it: the PCI
+  routes (`acpi::pci_interrupt(bus, device, pin)`) and the FADT
+  (`acpi::fadt`).
+- **The platform** (`acpi/platform.rs`): SystemMemory and SystemIO
+  through `arch::firmware_io`, which refuses RAM the kernel owns
+  (usable, bootloader-reclaimable, the kernel's image and modules, the
+  framebuffer: the memory map's kinds), reaches the firmware's own RAM
+  (ACPI NVS, ACPI reclaimable, reserved-and-mapped) through the HHDM, as
+  it is mapped there (write-back: no second, uncached mapping of the
+  same page), and maps anything else (a hole or reserved: a device's
+  registers) uncached a page at a time, kept, at most 64 pages;
+  PCI_Config through `arch::pci_config` (bytes, words and dwords;
+  segment 0 only); Sleep on the scheduler, Stall on the calibrated
+  clock. A refused access is an error for that field access and a
+  warning once per address space and reason.
+- **Limits**: one interpreter, loaded once (no Load/LoadTable, no
+  tables added later); devices behind PCI-to-PCI bridges are not routed
+  (only the root bridges' `_PRT`); a PCI segment other than 0 is
+  refused.
 
 ## UEFI runtime services
 
@@ -3468,7 +3517,8 @@ Whitespace-separated `flag` and `key=value` words (`kernel/src/cmdline.rs`).
 | `nomigrate` | a thread that runs user code stays on the CPU it first ran on (tells migration bugs from others) |
 | `framecheck` | user mappings of each frame are counted; freeing a frame a user space still maps panics |
 | `eagercommit` | committed private pages get their frames at once instead of at the first touch (no demand-zero faults in user code) |
-| `stop_after=<phase>` | end the boot after that boot phase (`memory_map`, `frames`, `paging`, `timer`, `sched`, `smp_start`, `smp_done`, `drivers`, `manifest`, `boot_volume`): logged (`boot: stopping after boot phase <phase> (stop_after)`; once interrupts are on, with whether the tick runs: three ticks waited for, at most 2 s), then QEMU exits with success under `qemu_exit` (else the CPU halts). The aarch64 port's scenarios use it while the phases after are unported |
+| `acpi=off` | the firmware's AML is not loaded (the FADT is still read and logged): no PCI routing from `_PRT`, no ACPI power (ARCHITECTURE "ACPI in the kernel"); for telling a fault of the interpreter from one elsewhere |
+| `stop_after=<phase>` | end the boot after that boot phase (`memory_map`, `frames`, `paging`, `timer`, `sched`, `smp_start`, `smp_done`, `pci`, `acpi`, `drivers`, `manifest`, `boot_volume`): logged (`boot: stopping after boot phase <phase> (stop_after)`; once interrupts are on, with whether the tick runs: three ticks waited for, at most 2 s), then QEMU exits with success under `qemu_exit` (else the CPU halts). The aarch64 port's scenarios use it while the phases after are unported |
 | `schedtest` | the scheduler's check, just after it starts: two kernel threads yield to each other 100 rounds each, spin until each other arrives and leaves (only the tick's preemption moves them on, also on the thread a tick switched to), sleep 10 ms and are joined; `schedtest: ok: ...` if they took turns and ended, else `schedtest: failed: ...` (scenarios `arm_sched`, `sched_selftest`) |
 | `early_fault=<ud\|pagefault\|stackoverflow>` | provoke that fault right after the exception vectors are installed, before anything else is up (`fault=` is the same later, on a scheduler thread); scenarios `arm_fault_ud`, `arm_fault_pagefault` |
 | `calwrong`, `calstall` | clock-calibration tests: the first calibration of the cycle counter 20x low (the RTC check must catch it; also on aarch64, `arm_clock`), or the boot CPU stalled inside the calibration (x86-64; scenarios `clockcal_*`; "Interrupts and time") |
@@ -4302,7 +4352,9 @@ of the time, and the HPET still advanced exactly with host time). So:
 
 `arch::context` provides `KernelStack` (16 pages in a 128 KiB slot of the
 stack window; the unmapped rest of the slot is the guard, so an overflow
-faults and is reported as #DF on IST1) and `Context` (saved rsp, the
+faults and is reported as #DF on IST1; `sched::spawn_with_stack` gives
+a thread up to 31 pages, the slot less one guard page, for work that
+nests deeper: the AML interpreter's `acpi` thread) and `Context` (saved rsp, the
 thread's XSAVE area; the switch pushes the six callee-saved registers).
 
 `sched` (`kernel/src/sched/`) keeps boxed `Thread`s in a table

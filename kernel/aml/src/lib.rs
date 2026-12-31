@@ -41,7 +41,9 @@ mod tests;
 
 pub use devices::{InitSummary, PciIrq, PciRoute, sta};
 pub use error::{Error, ErrorKind};
-pub use interp::{Interpreter, Limits, LoadSummary, Notification, OsiQuery, Table};
+pub use interp::{
+    Interpreter, KEPT_ERRORS, Limits, LoadSummary, MAX_NOTIFICATIONS, Notification, OsiQuery, Table,
+};
 pub use namespace::{Namespace, NodeId, Object, ROOT};
 pub use platform::{Platform, Refused};
 pub use value::Value;

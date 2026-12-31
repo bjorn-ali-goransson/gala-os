@@ -1492,6 +1492,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "afd_abi",
+ "aml",
  "ed25519-compact",
  "gala_sha256",
  "heapless",

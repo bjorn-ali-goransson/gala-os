@@ -472,6 +472,179 @@ pub fn read_clock_tables(hhdm_offset: u64, rsdp_virt: u64) -> ClockTables {
     }
 }
 
+/// A fixed-hardware register the FADT names (ACPI 6.5, 5.2.9 and its
+/// Generic Address Structure, 5.2.3.2): system I/O or memory, its
+/// address and width in bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Register {
+    /// 0: system memory, 1: system I/O (GAS address space ids).
+    pub space: u8,
+    pub address: u64,
+    pub bits: u8,
+}
+
+impl Register {
+    pub const MEMORY: u8 = 0;
+    pub const IO: u8 = 1;
+}
+
+/// What the FADT says about power (ACPI 6.5, 5.2.9 Table 5.9): the DSDT,
+/// the SCI, how ACPI mode is entered, the PM1 event and control blocks,
+/// GPE block 0, the reset register.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fadt {
+    /// The FADT's revision (header byte 8).
+    pub revision: u8,
+    /// The DSDT's physical address (X_DSDT when set, else DSDT).
+    pub dsdt: u64,
+    /// The SCI's ISA interrupt (8259 mode) or GSI.
+    pub sci_int: u16,
+    /// SMI_CMD and the value that hands the SCI to the OS (ACPI_ENABLE);
+    /// 0 when the machine is already in ACPI mode or has no SMM.
+    pub smi_cmd: u32,
+    pub acpi_enable: u8,
+    pub pm1a_evt: Option<Register>,
+    pub pm1b_evt: Option<Register>,
+    /// PM1_EVT_LEN: bytes of each event block (status, then enable).
+    pub pm1_evt_len: u8,
+    pub pm1a_cnt: Option<Register>,
+    pub pm1b_cnt: Option<Register>,
+    pub gpe0: Option<Register>,
+    /// GPE0_BLK_LEN: bytes of GPE block 0 (status, then enable).
+    pub gpe0_len: u8,
+    /// RESET_REG and RESET_VALUE, when RESET_REG_SUP says they work.
+    pub reset: Option<(Register, u8)>,
+    /// The fixed feature flags (offset 112).
+    pub flags: u32,
+}
+
+impl Fadt {
+    /// Flags: the power button is a control method device (not the fixed
+    /// PM1 event), likewise the sleep button; the reset register works;
+    /// hardware-reduced ACPI (no PM1 blocks, no SCI from them).
+    pub const PWR_BUTTON: u32 = 1 << 4;
+    pub const SLP_BUTTON: u32 = 1 << 5;
+    pub const RESET_REG_SUP: u32 = 1 << 10;
+    pub const HW_REDUCED_ACPI: u32 = 1 << 20;
+
+    pub fn hardware_reduced(&self) -> bool {
+        self.flags & Self::HW_REDUCED_ACPI != 0
+    }
+}
+
+/// A Generic Address Structure at `at`, or None when absent (address 0)
+/// or not in memory or I/O space.
+fn gas(t: &[u8], at: usize) -> Option<Register> {
+    let space = *t.get(at)?;
+    let bits = *t.get(at + 1)?;
+    let address = u64_at(t, at + 4)?;
+    (address != 0 && (space == Register::MEMORY || space == Register::IO)).then_some(Register {
+        space,
+        address,
+        bits,
+    })
+}
+
+/// A legacy (32-bit I/O port) block of `len` bytes, or None.
+fn legacy_block(t: &[u8], at: usize, len: u8) -> Option<Register> {
+    let port = u32_at(t, at).filter(|&p| p != 0)?;
+    Some(Register { space: Register::IO, address: u64::from(port), bits: len.saturating_mul(8) })
+}
+
+/// A block: the X_ field when the table has it and it is set (it
+/// supersedes the legacy one, 5.2.9), else the legacy port.
+fn block(t: &[u8], x_at: usize, legacy_at: usize, len: u8) -> Option<Register> {
+    gas(t, x_at).or_else(|| legacy_block(t, legacy_at, len))
+}
+
+/// The FADT's power fields; None when it is not a FADT or its checksum
+/// fails.
+pub fn parse_fadt_power(t: &[u8]) -> Option<Fadt> {
+    if t.get(..4) != Some(b"FACP") || !checksum_ok(t) {
+        return None;
+    }
+    let byte = |at: usize| t.get(at).copied().unwrap_or(0);
+    let flags = u32_at(t, 112).unwrap_or(0);
+    let pm1_evt_len = byte(88);
+    let pm1_cnt_len = byte(89);
+    let gpe0_len = byte(92);
+    let reset = gas(t, 116).filter(|_| flags & Fadt::RESET_REG_SUP != 0).map(|r| (r, byte(128)));
+    let dsdt =
+        u64_at(t, 140).filter(|&a| a != 0).or_else(|| u32_at(t, 40).map(u64::from)).unwrap_or(0);
+    Some(Fadt {
+        revision: byte(8),
+        dsdt,
+        sci_int: u16::from_le_bytes([byte(46), byte(47)]),
+        smi_cmd: u32_at(t, 48).unwrap_or(0),
+        acpi_enable: byte(52),
+        pm1a_evt: block(t, 148, 56, pm1_evt_len),
+        pm1b_evt: block(t, 160, 60, pm1_evt_len),
+        pm1_evt_len,
+        pm1a_cnt: block(t, 172, 64, pm1_cnt_len),
+        pm1b_cnt: block(t, 184, 68, pm1_cnt_len),
+        gpe0: block(t, 220, 80, gpe0_len),
+        gpe0_len,
+        reset,
+        flags,
+    })
+}
+
+/// The FADT's bytes, from the RSDP at virtual `rsdp` (HHDM).
+pub fn read_fadt(hhdm_offset: u64, rsdp_virt: u64) -> Option<&'static [u8]> {
+    read_table(hhdm_offset, rsdp_virt, b"FACP").ok().flatten()
+}
+
+/// The definition blocks, in the order they are loaded (ACPI 6.5,
+/// 5.2.11.2): the DSDT at physical `dsdt` (the FADT's), then every SSDT
+/// the root table lists, in its order, each handed to `f` whole (its
+/// header's length; a table whose header does not read as one is
+/// skipped and named to `f` as `Err`). The bytes are the firmware's
+/// (HHDM, ACPI memory nothing writes): copy them to keep them.
+pub fn read_definition_blocks(
+    hhdm_offset: u64,
+    rsdp_virt: u64,
+    dsdt: u64,
+    mut f: impl FnMut(Result<&'static [u8], [u8; 4]>),
+) -> Result<(), AcpiError> {
+    if rsdp_virt == 0 {
+        return Err(AcpiError::NoRsdp);
+    }
+    // SAFETY (all `phys` calls): as in `read_table`; the DSDT lies in ACPI
+    // memory too (the FADT's pointer), read with its header's length
+    // after the header itself.
+    let whole = |phys_at: u64| -> Option<&'static [u8]> {
+        let header = unsafe { phys(hhdm_offset, phys_at, SDT_HEADER_LEN) };
+        let len = table_len(header)?;
+        Some(unsafe { phys(hhdm_offset, phys_at, len) })
+    };
+    if dsdt != 0 {
+        match whole(dsdt) {
+            Some(t) if t.get(..4) == Some(b"DSDT") => f(Ok(t)),
+            _ => f(Err(*b"DSDT")),
+        }
+    }
+    let rsdp_phys = rsdp_virt.wrapping_sub(hhdm_offset);
+    let rsdp = unsafe { phys(hhdm_offset, rsdp_phys, 36) };
+    let (root_phys, xsdt) = parse_rsdp(rsdp)?;
+    let header = unsafe { phys(hhdm_offset, root_phys, SDT_HEADER_LEN) };
+    let len = table_len(header).ok_or(AcpiError::BadTable("root"))?;
+    let root = unsafe { phys(hhdm_offset, root_phys, len) };
+    for table in root_entries(root, xsdt)? {
+        if table == 0 {
+            continue;
+        }
+        let header = unsafe { phys(hhdm_offset, table, SDT_HEADER_LEN) };
+        if header.get(..4) != Some(b"SSDT") {
+            continue;
+        }
+        match whole(table) {
+            Some(t) => f(Ok(t)),
+            None => f(Err(*b"SSDT")),
+        }
+    }
+    Ok(())
+}
+
 /// How PSCI is called (aarch64), from the FADT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Psci {
@@ -960,6 +1133,58 @@ mod tests {
         let n = t.len();
         fix_checksum(&mut t, 9, 0..n);
         t
+    }
+
+    #[test]
+    fn fadt_power_fields() {
+        // A revision 6 FADT as QEMU's q35 gives (276 bytes): legacy blocks
+        // and their X_ twins, a reset register.
+        let mut body = vec![0u8; 276 - SDT_HEADER_LEN];
+        let at = |o: usize| o - SDT_HEADER_LEN;
+        body[at(40)..at(44)].copy_from_slice(&0x7ffe_0040u32.to_le_bytes());
+        body[at(46)] = 9;
+        body[at(48)..at(52)].copy_from_slice(&0xb2u32.to_le_bytes());
+        body[at(52)] = 0xf1;
+        body[at(56)..at(60)].copy_from_slice(&0x600u32.to_le_bytes());
+        body[at(64)..at(68)].copy_from_slice(&0x604u32.to_le_bytes());
+        body[at(80)..at(84)].copy_from_slice(&0x620u32.to_le_bytes());
+        body[at(88)] = 4;
+        body[at(89)] = 2;
+        body[at(92)] = 16;
+        body[at(112)..at(116)].copy_from_slice(&(Fadt::RESET_REG_SUP | 1).to_le_bytes());
+        body[at(116)] = 1;
+        body[at(117)] = 8;
+        body[at(120)..at(128)].copy_from_slice(&0xcf9u64.to_le_bytes());
+        body[at(128)] = 0x0f;
+        // X_PM1a_CNT_BLK in I/O space supersedes PM1a_CNT_BLK.
+        body[at(172)] = 1;
+        body[at(173)] = 16;
+        body[at(176)..at(184)].copy_from_slice(&0x704u64.to_le_bytes());
+        let mut t = table(b"FACP", &body);
+        t[8] = 6;
+        let n = t.len();
+        fix_checksum(&mut t, 9, 0..n);
+        let f = parse_fadt_power(&t).unwrap();
+        assert_eq!(f.revision, 6);
+        assert_eq!(f.dsdt, 0x7ffe_0040);
+        assert_eq!(f.sci_int, 9);
+        assert_eq!((f.smi_cmd, f.acpi_enable), (0xb2, 0xf1));
+        assert_eq!(f.pm1a_evt, Some(Register { space: 1, address: 0x600, bits: 32 }));
+        assert_eq!(f.pm1b_evt, None);
+        assert_eq!(f.pm1a_cnt, Some(Register { space: 1, address: 0x704, bits: 16 }));
+        assert_eq!(f.gpe0, Some(Register { space: 1, address: 0x620, bits: 128 }));
+        assert_eq!(f.reset, Some((Register { space: 1, address: 0xcf9, bits: 8 }, 0x0f)));
+        assert!(!f.hardware_reduced());
+        // Without RESET_REG_SUP the register is not trusted.
+        let mut t2 = t.clone();
+        t2[112] &= !(Fadt::RESET_REG_SUP as u8);
+        t2[113] &= !((Fadt::RESET_REG_SUP >> 8) as u8);
+        let n = t2.len();
+        fix_checksum(&mut t2, 9, 0..n);
+        assert_eq!(parse_fadt_power(&t2).unwrap().reset, None);
+        // A table with a wrong checksum is no FADT.
+        t2[100] ^= 1;
+        assert_eq!(parse_fadt_power(&t2), None);
     }
 
     #[test]

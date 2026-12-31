@@ -8291,6 +8291,7 @@ const SINGLE_THREAD_TCG: &[&str] = &[
 /// `aarch64-unknown-none-softfloat` and put in their image instead of x86-64's.
 const AARCH64_SCENARIOS: &[&str] = &[
     "arm_boot",
+    "arm_acpi",
     "arm_net_echo",
     "arm_persist",
     "arm_persist_newer",
@@ -9571,6 +9572,22 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "Hello from user mode!",
             "process hello.exe (pid 4) exited with status 0x00000000",
             BOOT_OK_MARKER,
+        ],
+    },
+    Scenario {
+        // ROADMAP HW step 5a on aarch64: QEMU virt's DSDT (hardware-reduced
+        // ACPI: no PM1 blocks) loaded into the AML interpreter with no
+        // error and its PCI routing read (GIC SPIs through link devices).
+        name: "arm_acpi",
+        cmdline: "qemu_exit stop_after=acpi",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "hardware-reduced (no PM1 blocks, no SCI from them)",
+            "acpi: DSDT \"",
+            "acpi: AML: ",
+            "; 0 errors; ",
+            "acpi: \\_SB_.PCI0's _PRT (bus 0): 128 entries, 128 routed",
+            "boot: stopping after boot phase acpi (stop_after)",
         ],
     },
     Scenario {
@@ -21144,6 +21161,46 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // ROADMAP HW step 5a: the firmware's DSDT and SSDTs (OVMF's, on
+        // q35) loaded into gala's AML interpreter with no error, \_PIC
+        // told the APIC model, the devices initialized, the _OSI strings
+        // answered as Windows 11 and PCI0's _PRT read (ARCHITECTURE "ACPI
+        // in the kernel").
+        name: "acpi_q35",
+        cmdline: "qemu_exit stop_after=acpi",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: FADT revision ",
+            ", reset register port 0xcf9 value 0xf",
+            "acpi: DSDT \"",
+            "acpi: \\_PIC(1) evaluated (interrupt model APIC)",
+            "acpi: AML: ",
+            "_INI run on ",
+            "; 0 errors; ",
+            "acpi: \\_SB_.PCI0's _PRT (bus 0): 128 entries, 128 routed",
+            "boot: stopping after boot phase acpi (stop_after)",
+        ],
+    },
+    Scenario {
+        // The same on i440fx (PC_MACHINE_SCENARIOS): PCI0's _PRT routes
+        // through the link devices LNKA-LNKD, whose _CRS reads PIIX's
+        // PIRQ routing registers in PCI configuration space (a
+        // PCI_Config operation region through ports 0xcf8/0xcfc).
+        name: "acpi_pc",
+        cmdline: "qemu_exit stop_after=acpi",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "acpi: FADT revision ",
+            "acpi: DSDT \"",
+            "acpi: AML: ",
+            "; 0 errors; ",
+            "acpi: link \\_SB_.LNKA ",
+            "acpi: link \\_SB_.LNKD ",
+            "acpi: \\_SB_.PCI0's _PRT (bus 0): 128 entries, 128 routed",
+            "boot: stopping after boot phase acpi (stop_after)",
+        ],
+    },
+    Scenario {
         // The fallback: i440fx has no MCFG (PC_MACHINE_SCENARIOS), so
         // configuration space is reached through ports 0xcf8/0xcfc, no
         // extended space; MSI-X works the same (its capability is in the
@@ -31440,7 +31497,7 @@ fn add_iommu(cmd: &mut Command, scenario: &str) {
 }
 
 /// Scenarios on QEMU's i440fx machine (`pc`) instead of q35.
-const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports"];
+const PC_MACHINE_SCENARIOS: &[&str] = &["pci_ports", "acpi_pc"];
 
 /// The size of ivshmem-plain's 64-bit BAR: a Radeon AI PRO R9700's VRAM
 /// with resizable BAR (ARCHITECTURE "AMD compute driver"), backed by RAM

@@ -10821,9 +10821,12 @@ owner's laptop):
 5. Power: the lid, the battery's state, the backlight, sleep (ACPI).
    First the AML interpreter they all need: done as a crate of gala's
    own (`kernel/aml`, ARCHITECTURE "ACPI: the AML interpreter"),
-   host-tested on gala's own ASL. Next, in this order: (a) load the
-   DSDT and SSDTs at boot and initialize the devices (`_OSI` as Windows
-   11); (b) `_PRT` for PCI INTx through the I/O APIC (step 1's AHCI
+   host-tested on gala's own ASL; (a) done: the DSDT and SSDTs loaded
+   at boot on a thread of their own, `\_PIC`, the devices initialized,
+   `_OSI` answered as Windows 11, every root bridge's `_PRT` read
+   (ARCHITECTURE "ACPI in the kernel"; `acpi_q35`, `acpi_pc`,
+   `arm_acpi`, each with no AML error on QEMU's tables). Next, in this
+   order: (b) `_PRT` for PCI INTx through the I/O APIC (step 1's AHCI
    without MSI); (c) `_S5` power-off and the FADT's reset register; (d)
    the power button (SCI, PM1 fixed events), the lid and the battery
    into GetSystemPowerStatus; (e) the backlight (`_BCL`/`_BCM`/`_BQC`)

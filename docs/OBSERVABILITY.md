@@ -647,6 +647,28 @@ Lines that tools and agents rely on:
   report itself is the record a real machine's boot leaves: its log
   through its last write, with serial numbers and MAC addresses left
   out.
+- ACPI's AML (`kernel/src/acpi`, ARCHITECTURE "ACPI: the AML
+  interpreter", "ACPI in the kernel"): at boot `acpi: FADT revision R:
+  DSDT at A, SCI N, PM1a_EVT port P, ..., reset register port 0xcf9
+  value 0xf` (or `no reset register`, or `hardware-reduced`), one line
+  per definition block loaded (`acpi: DSDT "BXPC" (revision 1, 8528
+  bytes): 256 objects, 0 errors`), `acpi: \_PIC(1) evaluated` (or `no
+  \_PIC`), the summary `acpi: AML: 1 definition block (the DSDT and 0
+  SSDTs), 266 objects (35 devices, 74 methods); 37 devices and
+  processors looked at, 37 present, _INI run on 0 (...); 0 errors; 2775
+  steps at most in one evaluation`, `acpi: _OSI asked (answered as
+  Windows 11): "Windows 2015" yes, "Linux" no` (or `the firmware asked
+  no _OSI`), one `acpi: link \_SB_.LNKA set to GSI 10 (level, active
+  high)` per link device (`given (its _PRS's first, by _SRS)` when gala
+  chose it), `acpi: \_SB_.PCI0's _PRT (bus 0): 128 entries, 128
+  routed`. Every interpreter error is a warning `acpi: AML error: <what>
+  at DSDT+0x1a2 in \_SB_.PCI0._INI` (the table, the byte offset from
+  its header and the method), and an access the platform refused one
+  warning per address space and reason (`acpi: AML read of 32 bits at
+  SystemMemory 0x... refused (usable); later ones of the kind are
+  counted, not logged`). The boot phase `acpi` follows `pci`: a boot
+  that stops inside the interpreter ends its phase log there. `acpi=off`
+  boots without the AML.
 - The serial ports (`kernel/src/nt/serial/`, ARCHITECTURE "Serial
   ports"): at boot `serial: \Device\Serial1 (COM2): a 16550 at I/O
   0x2f8, IRQ 3 (GSI 3, vector 0x43, edge; on while open); /dev/ttyS1
@@ -2276,7 +2298,12 @@ a new line, since QEMU's end can cut the guest's last one off):
    for each device: `statedump: usb: device I on port P (route R), slot
    S: <kind> V:P` (`(no longer used: a transfer failed)`); for each touch screen `statedump: usb: touch screen on port P:
    up to K contacts, D down now; B frames cut short, S reports outside a
-   frame, I contacts past the maximum ignored`), the IOMMUs once one is
+   frame, I contacts past the maximum ignored`), the firmware's AML
+   (`statedump: acpi: T tables, N objects (D devices, M methods); R
+   methods run, S steps at most; E errors; A accesses refused; P PCI
+   routes` and `statedump: acpi: error <what> at <table>+<offset> in
+   <method>` for each of the last 8 errors; `no AML loaded` without
+   it), the IOMMUs once one is
    up (the event logs read first: `statedump: iommu: 0xfed80000: control
    C, status S (command buffer running, event log running, on its
    interrupt); N COMPLETION_WAIT(s), the slowest U us` (`polled` where
@@ -4558,7 +4585,7 @@ always on and cheap:
   a PC that port may be the chipset's): `phase <name> cpu <APIC id> tsc
   <TSC>` for entry, boot_info, xsave, gdt_idt, memory_map, frames,
   paging, apic, tsc_mhz, sched, smp_start, `ap_online <index>` (from
-  each AP), smp_done, drivers, manifest, boot_volume, program (each `run=` program),
+  each AP), smp_done, pci, acpi, drivers, manifest, boot_volume, program (each `run=` program),
   boot_ok. The last line is how far the boot got, even when the machine
   reset before the serial log said anything.
 - **Faults**: every CPU exception in kernel mode first writes `fault
