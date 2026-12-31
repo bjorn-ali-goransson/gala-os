@@ -144,6 +144,42 @@ fn the_release_key_id_is_read_back() {
 }
 
 #[test]
+fn the_architectures_are_read_back() {
+    let k = keys();
+    let release = Release { number: 2, floor: 2, key: None };
+    // (the list as written, whether it is taken)
+    for (list, ok) in [
+        (vec!["aarch64", "x86_64"], true),
+        (vec!["x86_64"], true),
+        (vec!["x86_64", "aarch64"], false),
+        (vec!["x86_64", "x86_64"], false),
+        (vec!["x86/64"], false),
+    ] {
+        let mut c = updated(&feed(&k, 1));
+        let mut v = targets_of(2, NOW + DAY, release, &[], &[]);
+        if let Value::Object(m) = &mut v
+            && let Some(Value::Object(custom)) = m.get_mut("custom")
+        {
+            let list = list.iter().map(|a| Value::Str(a.to_string())).collect();
+            custom.insert("architectures".into(), Value::Array(list));
+        }
+        let t = sign(&v, &[&k.targets]);
+        let s = sign(&snapshot(2, NOW + DAY, &MetaFile::of(2, &t)), &[&k.snapshot]);
+        let ts = sign(&timestamp(2, NOW + DAY, &MetaFile::of(2, &s)), &[&k.timestamp]);
+        c.update_timestamp(&ts, Some(NOW)).unwrap();
+        c.update_snapshot(&s, Some(NOW)).unwrap();
+        let r = c.update_targets(&t, Some(NOW));
+        assert_eq!(r.is_ok(), ok, "{list:?}: {r:?}");
+        if ok {
+            assert_eq!(c.targets.as_ref().unwrap().architectures, list);
+        }
+    }
+    // A release from before them lists none.
+    let c = updated(&feed(&k, 1));
+    assert!(c.targets.as_ref().unwrap().architectures.is_empty());
+}
+
+#[test]
 fn rollbacks_are_refused() {
     let k = keys();
     let mut c = updated(&feed(&k, 3));
@@ -413,8 +449,111 @@ mod flow {
         now: i64,
     ) -> (core::result::Result<Outcome, Error>, Vec<Event>) {
         let mut events = Vec::new();
-        let r = update(b, d, root, now, &mut |e| events.push(e.clone()));
+        let r = update(b, d, root, now, None, &mut |e| events.push(e.clone()));
         (r, events)
+    }
+
+    /// A bucket of release `v` carrying the trees `trees` (machine, kernel
+    /// bytes; each tree a kernel and a library they share), laid out per
+    /// architecture (`arch::listing`).
+    fn arch_bucket(k: &Keys, v: u64, trees: &[(&str, &[u8])]) -> Bucket {
+        let lib = b"a library both machines have".to_vec();
+        let mut listed = Vec::new();
+        let mut b = Bucket::default();
+        for (arch, kernel) in trees {
+            listed.push((
+                *arch,
+                alloc::vec![
+                    ("boot/kernel".to_string(), Target::of(kernel)),
+                    ("boot/lib.dll".to_string(), Target::of(&lib)),
+                ],
+            ));
+            b.files.insert(Target::of(kernel).blob_path(), kernel.to_vec());
+        }
+        b.files.insert(Target::of(&lib).blob_path(), lib);
+        let (arches, files) = crate::arch::listing(&listed);
+        let arches: Vec<&str> = arches.iter().map(String::as_str).collect();
+        let files: Vec<(&str, Target)> =
+            files.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
+        let release = Release { number: v, floor: 1, key: None };
+        let t = sign(&targets_of(v, NOW + 30 * DAY, release, &arches, &files), &[&k.targets]);
+        let s = sign(&snapshot(v, NOW + 7 * DAY, &MetaFile::of(v, &t)), &[&k.snapshot]);
+        let ts = sign(&timestamp(v, NOW + DAY, &MetaFile::of(v, &s)), &[&k.timestamp]);
+        b.files.insert("timestamp.json".into(), ts);
+        b.files.insert(format!("{v}.snapshot.json"), s);
+        b.files.insert(format!("{v}.targets.json"), t);
+        b
+    }
+
+    #[test]
+    fn each_machine_fetches_its_own_files() {
+        let k = keys();
+        let root = shipped(&k);
+        let trees: [(&str, &[u8]); 2] = [("x86_64", b"x64 kernel"), ("aarch64", b"arm kernel")];
+        for (arch, kernel, other) in [
+            ("aarch64", &b"arm kernel"[..], &b"x64 kernel"[..]),
+            ("x86_64", b"x64 kernel", b"arm kernel"),
+        ] {
+            let mut d = Disk::default();
+            let mut b = arch_bucket(&k, 1, &trees);
+            let mut events = Vec::new();
+            let o = update(&mut b, &mut d, &root, NOW, Some(arch), &mut |e| events.push(e.clone()))
+                .unwrap();
+            assert_eq!((o.files, o.fetched), (2, 2), "{arch}");
+            assert_eq!(o.machine, Some((arch.to_string(), format!("{arch}/"))));
+            assert_eq!(o.architectures, ["aarch64", "x86_64"]);
+            assert_eq!(o.targets["boot/kernel"], Target::of(kernel));
+            assert!(!b.fetched.contains(&Target::of(other).blob_path()), "{arch}: {:?}", b.fetched);
+            assert!(events.contains(&Event::Fetched {
+                path: format!("{arch}/boot/kernel"),
+                bytes: kernel.len() as u64
+            }));
+            assert!(events.iter().any(|e| matches!(e, Event::Machine { files: 2, of: 6, .. })));
+        }
+        // An updater from before (every file, the kernel at its own
+        // path): x86-64's.
+        let mut d = Disk::default();
+        let o =
+            update(&mut arch_bucket(&k, 1, &trees), &mut d, &root, NOW, None, &mut |_| {}).unwrap();
+        assert_eq!(o.targets["boot/kernel"], Target::of(b"x64 kernel"));
+        assert_eq!(o.machine, None);
+    }
+
+    #[test]
+    fn a_release_without_this_machine_is_refused_with_nothing_fetched() {
+        let k = keys();
+        let root = shipped(&k);
+        let mut d = Disk::default();
+        let mut b = arch_bucket(&k, 1, &[("x86_64", b"x64 kernel")]);
+        let r = update(&mut b, &mut d, &root, NOW, Some("aarch64"), &mut |_| {});
+        let Err(Error::NotFor(e)) = r else { panic!("{r:?}") };
+        assert_eq!(e.to_string(), "release 1 has no files for aarch64: it carries x86_64's");
+        // Its metadata checked out and is kept; no file was fetched.
+        assert!(d.meta.contains_key("targets"));
+        assert!(d.blobs.is_empty());
+        assert!(!b.fetched.iter().any(|p| p.starts_with("blobs/")), "{:?}", b.fetched);
+        // A release from before per-architecture releases: x86-64's.
+        let mut d = Disk::default();
+        let r = update(
+            &mut bucket(&k, 1, b"kernel 1"),
+            &mut d,
+            &root,
+            NOW,
+            Some("aarch64"),
+            &mut |_| {},
+        );
+        assert!(matches!(r, Err(Error::NotFor(ref e)) if e.legacy), "{r:?}");
+        let o = update(
+            &mut bucket(&k, 1, b"kernel 1"),
+            &mut d,
+            &root,
+            NOW,
+            Some("x86_64"),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(o.machine, Some(("x86_64".into(), String::new())));
+        assert_eq!(o.targets["boot/kernel"], Target::of(b"kernel 1"));
     }
 
     #[test]
