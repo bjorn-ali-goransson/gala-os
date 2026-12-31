@@ -444,12 +444,15 @@ faults, its exit).
   no phase port (`bootphase` marks are no-ops). No PS/2 controller on
   `virt`: the keyboard and mouse are virtio-input devices (xtask gives
   every aarch64 machine `virtio-keyboard-pci` and `virtio-mouse-pci`;
-  the input thread, "Input"). No framebuffer from the firmware (its GOP
-  on `virt` has none, and Limine refuses ramfb's: "Framebuffer
-  page-level overlap with non-trimmable memory type"): a machine that
-  shows a screen gets a virtio-gpu and the kernel drives it
-  (`display=virtio`; xtask's `aarch64_display` for the screen-checked
-  twins).
+  the input thread, "Input"). No framebuffer from the firmware: with
+  `virtio-gpu-pci` (any size), `VGA` or `bochs-display` on `virt`
+  QEMU's AAVMF gives Limine none, and Limine stops on ramfb's
+  ("Framebuffer page-level overlap with non-trimmable memory type"); a
+  machine that shows a screen gets a virtio-gpu and the kernel drives
+  it (`display=virtio`; xtask's `aarch64_display` for the
+  screen-checked twins). A framebuffer Limine does give (an ARM
+  laptop's GOP) takes x86-64's path, the same code ("The firmware's
+  framebuffer").
 - **Threads** (`context.rs`, `percpu.rs`): kernel stacks in a window of
   guard-paged slots, as x86-64's. The switch saves x19-x30 on the
   outgoing stack and its SP in the context, and the FP/SIMD registers
@@ -3041,10 +3044,12 @@ code; what jumps into the bytes it wrote is `micro/src/board`.
    and end markers.
 3. `kernel_main` initializes COM1 (115200 8N1), checks the base revision,
    reads bootloader info, firmware type, command line, HHDM offset,
-   kernel load address, memory map and framebuffer.
+   kernel load address, memory map and framebuffer (its modes and EDID:
+   "The firmware's framebuffer").
 4. The memory map is validated against the protocol's guarantees (sorted;
    usable and bootloader-reclaimable entries page-aligned and
-   non-overlapping) and summarized. The framebuffer is cleared.
+   non-overlapping) and summarized. The framebuffer is cleared, or
+   refused with its reason.
 5. The kernel prints `gala: boot ok`. With `qemu_exit` on the command line
    (test ISO only) it ends by exiting QEMU through `isa-debug-exit`
    (status 33 = success, 35 = panic); otherwise it halts.
@@ -3082,7 +3087,81 @@ hash enrolled in that limine-bios.sys as in the UEFI loader, R8). Limine sets a 
 the kernel's framebuffer request (1280x800 under QEMU's VGA), and the
 boot log says `firmware: BIOS x86_64`. The test images' BIOS boots run
 with `noscreen` (xtask), which leaves that framebuffer unused
-(`framebuffer: 1280x800 given, unused (noscreen)`).
+(`framebuffer: 1280x800 XRGB8888 (...), pitch 5120, given, unused
+(noscreen)`); the `fb_*_bios` scenarios are the BIOS boots with a screen
+("The firmware's framebuffer").
+
+### The firmware's framebuffer
+
+The screen of a machine without a display driver (every real machine
+today: ROADMAP HW step 4) is the framebuffer the firmware set up, which
+Limine hands over: on UEFI the GOP's current mode (UEFI 2.10, 12.9
+"Graphics Output Protocol": `EFI_GRAPHICS_OUTPUT_MODE_INFORMATION`'s
+pixel format, masks and `PixelsPerScanLine`), on BIOS a VBE mode Limine
+sets (VBE 3.0's mode information block: bits a pixel, bytes a scan
+line, the colour masks' sizes and positions). Limine's framebuffer
+response (base revision 6, response revision 1) gives the mode in use
+(address, width, height, pitch, bpp, memory model, red, green and blue
+mask size and shift), the modes the firmware offers, and the screen's
+EDID where the firmware passes one. The kernel cannot change the mode
+after boot; Limine's `resolution: <w>x<h>[x<bpp>]` in `limine.conf`
+asks for one before (xtask's `FB_SHAPES`).
+
+- **Formats** (`display::pixel`): a mode is drawn when its memory model
+  is RGB (1), its pixels are 2, 3 or 4 bytes (15 or more bits), each
+  channel is 1 to 16 bits inside the pixel, the channels do not
+  overlap, the sides are 1 to 65536, and the pitch holds a row's pixels
+  (`PixelFormat::check`). That covers every layout a GOP or VBE mode
+  describes with masks: XRGB8888 and XBGR8888 (UEFI's
+  PixelBlueGreenRedReserved8BitPerColor and PixelRedGreenBlue...),
+  RGBX/BGRX, 10-bit channels (XRGB2101010), 24-bit RGB888/BGR888,
+  RGB565, XRGB1555 and any other mask layout; the names in the log are
+  DRM's fourcc names. XRGB8888 and XBGR8888 are stored a word at a time;
+  every other layout goes through `Channel::place` (fewer bits keep the
+  top ones, more repeat them, so white stays white). A pitch wider than
+  the row (padding) is honoured and the padding never written; the
+  framebuffer slice is `pitch * height` bytes. Gala's colours stay
+  0x00RRGGBB everywhere above `Surface` (`write_row`, `fill_rect`,
+  `draw_glyph`): the console, the boot splash and the desktop are
+  unchanged by the format. **Refused** (`Refusal`): another memory
+  model, 8 or fewer bits a pixel (palette modes), a channel outside the
+  pixel or of no bits, overlapping channels, a pitch too small, a side
+  of 0 or over 65536: logged with the reason, and the console stays on
+  the serial port (no screen, as without a framebuffer).
+- **Modes and the screen's own** (`Screen::choice`): the mode in use is
+  compared with the EDID's preferred timing (`display::edid`, E-EDID
+  1.4 base block: manufacturer, product code, year, version, input,
+  size, the first detailed timing, the monitor name; the serial number
+  and the serial-number descriptor are never read). It is `Native`, or
+  `NotNative` (the preferred mode is offered: limine.conf's
+  `resolution:` would choose it), `NativeNotOffered`, or without an
+  EDID `Smaller` (a larger mode is offered) or `NoEdid`. Measured in
+  QEMU: OVMF passes no EDID to Limine and boots in the device's
+  preferred mode (`-device VGA,xres=1920,yres=1080` starts at
+  1920x1080; Limine keeps it); on BIOS Limine reads the EDID (VBE/DDC)
+  and sets its preferred mode. So with no `resolution:` the screen is
+  at the firmware's choice, which on a laptop is the panel's native
+  mode. DPI stays 96 whatever the panel (ROADMAP HW step 4's open
+  question).
+- **Limits**: a kernel handover's record carries the mode alone
+  (`FRAMEBUFFER`), so a later generation logs `framebuffer: modes and
+  EDID not carried over a kernel handover` and its report says the
+  same (`Screen::handed_over`); one framebuffer (Limine's first); the modes list keeps
+  the first 128 (`MAX_MODES`: OVMF's GOP offers 30 under QEMU's VGA,
+  SeaBIOS's VBE 66); no mode change after boot; a padded pitch, an
+  RGB-ordered (XBGR) or 10-bit layout has no QEMU firmware that gives
+  one, so those are the host tests' (`display::pixel::tests`).
+- **Scenarios**: `screen_test` (UEFI, 1280x800 XRGB8888, OVMF's 30
+  modes) and the `fb_*` shapes in `FB_SHAPES`: `fb_rgb565_bios`
+  (1024x768x16), `fb_rgb888_bios` (1024x768x24), `fb_rgb888_uefi` (the
+  Cirrus GOP's 24-bit 1024x768), `fb_native_bios` (an EDID of
+  2560x1600: Limine sets it, the kernel calls it native),
+  `fb_1080_uefi`, `fb_900_uefi` (1600x900 on bochs-display, no VGA ports),
+  `fb_4k_uefi` (3840x2160 asked by limine.conf) and `fb_small_uefi`
+  (800x600). Each runs user/screen_test (the metrics and the device
+  caps at that size, eight bars a screen check finds at their places)
+  and user/display_test, with the taskbar and start button checked at
+  the screen's edges.
 
 ## CPU tables
 
@@ -3774,7 +3853,12 @@ the allocator (`mm::take_back_boot_memory`, `FrameAllocator::adopt`):
   and bootloader strings, the memory map's entries, the modules'
   `limine_file`s, paths, strings and contents, the processors' records)
   and the boot thread's stack (64 KiB and a page on either side of
-  `arch::hotpatch::boot_stack_top`). Invariant: every pointer `BootInfo`
+  `arch::hotpatch::boot_stack_top`, which `kmain` notes before it calls
+  `kernel_main`: noted there, it would leave out the part of
+  `kernel_main`'s frame above the page it rounds to, and a debug build's
+  frame, which holds `BootInfo` and every temporary, is larger than a
+  page; `BootInfo` outside the range is refused, `the boot information
+  lies outside the boot stack noted`, and nothing is taken back). Invariant: every pointer `BootInfo`
   holds into Limine's memory is listed there, so the list is as
   complete as `BootInfo`; nothing else reads Limine's responses after
   `collect` (which copies what `early_addresses` and `early_rsdp`
@@ -15573,7 +15657,12 @@ first boots on hardware report back without a serial cable.
   subclass, prog-if and revision, the subsystem ids, the BARs as the
   firmware set them, not sized, and the driver that took it: the
   drivers say so with `arch::pci::claim` when they choose a function),
-  `[usb]` (`Xhci::seen`), `[storage]` (`disk::identity`), `[display]`,
+  `[usb]` (`Xhci::seen`), `[storage]` (`disk::identity`), `[display]`
+  (the firmware's framebuffer: size, bits a pixel, pitch, memory model,
+  masks, the format it is drawn as or why not, the modes offered, the
+  EDID's manufacturer, product, name, year and preferred mode, the
+  panel's size and pixels an inch, and the mode in use against the
+  screen's own: `Screen::report`),
   `[input]` (USB HID devices, the log's `input:` lines: PS/2 is probed
   when the desktop starts), `[ledger]` (the log's ledger rows) and
   `[log]`, the whole log. **Invariant: no serial number and no network

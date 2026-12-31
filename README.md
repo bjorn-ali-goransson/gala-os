@@ -196,8 +196,9 @@ window drawn and clicked (`lx_gtk`; ROADMAP items LX and LD).
   The drivers are for what QEMU offers: storage on virtio-blk, AHCI or
   NVMe; the network on virtio-net or a USB Ethernet adapter (CDC-ECM or
   NCM); a PS/2 or USB keyboard and mouse (xHCI, on the root ports or
-  behind USB hubs); the screen on the firmware's framebuffer or a
-  virtio-gpu. Most devices are polled (xHCI is interrupt-driven; the
+  behind USB hubs); the screen on the firmware's framebuffer (any RGB
+  layout of 15 to 32 bits a pixel, at the size the firmware set; tested
+  from 800x600 to 3840x2160) or a virtio-gpu. Most devices are polled (xHCI is interrupt-driven; the
   virtio devices are next, ROADMAP USB). A PC's built-in network card, Wi-Fi card and sound chip
   have no driver yet; gala's Wi-Fi and sound are tested in virtual
   machines only. What a stick or an installed disk needs is under

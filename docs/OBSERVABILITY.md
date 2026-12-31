@@ -4672,6 +4672,32 @@ always on and cheap:
 
 ### Screen
 
+The firmware's framebuffer is described at boot (`lib.rs`,
+`log_screen`; ARCHITECTURE "The firmware's framebuffer"):
+
+- `framebuffer: 1280x800 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8,
+  blue 8 at 0), pitch 5120 (5120 for the pixels)`: the mode in use, the
+  format it is drawn as with its masks, and the pitch against what the
+  pixels need (a larger pitch is padding); `..., given, unused
+  (noscreen)` under `noscreen`.
+- A mode gala cannot draw: a warning with its raw fields and the
+  reason, `framebuffer: 1024x768 8 bpp, masks [...], model 1, pitch
+  1024: not drawn: 8 bits a pixel (gala draws 15/16, 24 and 32); the
+  console stays on the serial port`; no framebuffer at all:
+  `framebuffer: none provided (...)`.
+- `framebuffer: 30 modes offered: 1280x800, 640x480, ...` (a mode not
+  of 32 bits a pixel carries its bpp, `1024x768x16`; one gala would
+  refuse is marked `!`), or that the bootloader lists none.
+- `framebuffer: EDID BOE product 0x0a1c "NE160QDM-NY1" (2023, EDID 1.4,
+  DisplayPort, 8 bits a colour, 34x22 cm), preferred 2560x1600 at 120
+  Hz` (no serial number), `no EDID from the firmware`, or a warning when
+  the bytes are not an EDID.
+- `framebuffer: 1280x800 in use: ...`: the mode against the screen's
+  own (native; not native, and which `resolution:` would choose it; the
+  largest offered when no EDID says).
+
+The hardware report's `[display]` section holds the same, in full.
+
 The kernel's screen console mirrors the serial log on the framebuffer;
 `cargo xtask screenshot [--uefi] [--at 1,3,5] [--name N] [kernel
 cmdline...]` saves PNGs at chosen times in `target/screenshots/`

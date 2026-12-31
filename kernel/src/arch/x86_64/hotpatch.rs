@@ -32,9 +32,13 @@ pub const WINDOW_SIZE: u64 = 256 << 20;
 /// handover's), for a hot swap's stack scan: `note_boot_stack`.
 static BOOT_STACK_TOP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Records the boot thread's stack top: called first thing by
-/// `kernel_main`, whose stack pointer then lies within a page of it (both
+/// Records the boot thread's stack top: called first thing by `kmain`
+/// (main.rs), whose stack pointer then lies within a page of it (both
 /// the bootloader's stack and a handover's end at a page boundary).
+/// Not from `kernel_main`: its frame (a debug build keeps every
+/// temporary, `BootInfo`'s among them) can be larger than a page, and a
+/// top noted below it leaves part of that frame out of what
+/// `boot::bootloader_memory_in_use` keeps.
 pub fn note_boot_stack() {
     let top = (current_sp() + PAGE_SIZE) & !(PAGE_SIZE - 1);
     BOOT_STACK_TOP.store(top, core::sync::atomic::Ordering::Release);

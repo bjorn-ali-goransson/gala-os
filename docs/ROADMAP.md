@@ -10876,10 +10876,38 @@ owner's laptop):
    left: the owner's
    laptop's keyboard and touchpad.
 3. A network: a wired USB Ethernet adapter (CDC-ECM/NCM), done in
-   QEMU (`usb_net`); left: WF layer 1's DHCP (the address is still
-   QEMU's static one), a real adapter on the laptop; then Wi-Fi (item WF).
-4. The screen: the firmware's framebuffer (GOP) on x86-64; on ARM
-   laptops what their firmware gives.
+   QEMU (`usb_net`, with a DHCP lease and the link's state from the
+   adapter: `usb_dhcp_link`); the release and demo images take their
+   address by DHCP (`net=dhcp` in `RELEASE_CMDLINE`). Left: a real
+   adapter on the laptop, and with it the question of its class (many
+   adapters are vendor-specific, not CDC: gala drives only CDC-ECM and
+   CDC-NCM); then Wi-Fi (item WF).
+4. The screen: the firmware's framebuffer. Done in QEMU (ARCHITECTURE
+   "The firmware's framebuffer"): every RGB mask layout of 15 to 32
+   bits a pixel and any pitch drawn (`display::pixel`; XRGB8888,
+   XBGR8888, 10-bit, RGB888, RGB565, XRGB1555 host-tested), what cannot
+   be drawn refused with its reason and the console left on the serial
+   port, the modes offered and the screen's EDID logged and in the
+   hardware report's `[display]`, the mode in use compared with the
+   EDID's preferred one; booted in each shape QEMU's firmware gives
+   (`screen_test` and the `fb_*` scenarios: 24- and 16-bit VBE modes, a
+   24-bit GOP, 800x600 to 3840x2160, a panel's native mode by EDID on
+   BIOS). Left: the laptop's own GOP (the report's `[display]` is the
+   first check: format, pitch, modes, whether its mode is the panel's
+   native one); a firmware that boots below the panel's native mode
+   (Limine keeps the firmware's mode on UEFI, which passes it no EDID:
+   an installed `limine.conf` would then carry `resolution:` for the
+   panel); and the DPI: gala answers 96 whatever the panel
+   (LOGPIXELSX, GetDpiForSystem), so a 2560x1600 laptop panel of 34 cm
+   (about 189 pixels an inch) shows everything at half the size Windows would choose
+   (it would scale to 200%). Open question: scale from the EDID's size,
+   ask the user, or stay at 96 until programs are DPI-aware (each needs
+   the scaled metrics, fonts and the per-monitor messages). ARM
+   laptops: Windows on ARM machines boot by UEFI and give the same GOP
+   as x86-64 ones (Windows requires one); gala's aarch64 kernel draws
+   on a framebuffer from Limine the same way, but QEMU's `virt` firmware
+   gives none, so aarch64's screen is tested on virtio-gpu
+   (`aarch64_display`).
 5. Power: the lid, the battery's state, the backlight, sleep (ACPI).
    First the AML interpreter they all need: done as a crate of gala's
    own (`kernel/aml`, ARCHITECTURE "ACPI: the AML interpreter"),

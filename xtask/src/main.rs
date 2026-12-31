@@ -92,13 +92,9 @@ mod trust;
 use pins::debs::{DEBS_ARM64, Deb, LINUX_ROOTS, LinuxRoot, MESA_BUILD_DEBS};
 use pins::prebuilt::{
     AMDGPU_FIRMWARE, AMDGPU_FIRMWARE_COMMIT, AMDGPU_FIRMWARE_TAG, AMDGPU_FIRMWARE_URL,
-    OFFICE_SOURCE, OFFICE_SOURCE_URL, OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
+    LIMINE_COMMIT, LIMINE_REPO, LIMINE_TAG, OFFICE_SOURCE, OFFICE_SOURCE_URL,
+    OFFICE_SOURCE_VERSION, PREBUILT, Prebuilt,
 };
-
-/// Pinned Limine release (prebuilt binary branch tag) and its expected commit.
-const LIMINE_TAG: &str = "v11.4.1-binary";
-const LIMINE_COMMIT: &str = "5be26a73d7b7b4d4477d18be94e1d16e615adf56";
-const LIMINE_REPO: &str = "https://github.com/limine-bootloader/limine.git";
 
 /// Prebuilt `p` as a package of Ubuntu's pool (its URL under
 /// archive.ubuntu.com's or ports.ubuntu.com's `pool/`), if it is one.
@@ -4098,6 +4094,15 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("display_test", "gdi32.dll", "Windows/System32"),
     ("display_test", "setupapi.dll", "Windows/System32"),
     ("display_test", "advapi32.dll", "Windows/System32"),
+    // The screen at the size and format the firmware gave (user/screen_test,
+    // FB_SHAPES), and the display configuration at that size.
+    ("screen_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("screen_test", "ntdll.dll", "Windows/System32"),
+    ("screen_test", "kernel32.dll", "Windows/System32"),
+    ("screen_test", "user32.dll", "Windows/System32"),
+    ("screen_test", "gdi32.dll", "Windows/System32"),
+    ("screen_test", "setupapi.dll", "Windows/System32"),
+    ("screen_test", "advapi32.dll", "Windows/System32"),
     // The display driver's adapter enumeration (user/d3dkmt_test).
     ("d3dkmt_test", "ntdll.dll", "Windows/System32"),
     ("d3dkmt_test", "kernel32.dll", "Windows/System32"),
@@ -4620,6 +4625,7 @@ const USER_PROGRAMS: &[&str] = &[
     "gdiplus_test",
     "uisettings_test",
     "display_test",
+    "screen_test",
     "d3dkmt_test",
     "keyedmutex_test",
     "atom_test",
@@ -6223,8 +6229,15 @@ fn make_iso_unchecked(
             .join(" "),
         None => cmdline,
     };
+    // A framebuffer shape's scenario asks Limine for its mode (FB_SHAPES).
+    let resolution = match fb_shape(name.strip_prefix("test-").unwrap_or(name)) {
+        Some(shape) if !shape.resolution.is_empty() => {
+            format!("    resolution: {}\n", shape.resolution)
+        }
+        _ => String::new(),
+    };
     let config = format!(
-        "timeout: 0\nquiet: yes\n\n/gala-os\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: {cmdline}\n{modules}"
+        "timeout: 0\nquiet: yes\n\n/gala-os\n    protocol: limine\n    path: boot():/boot/kernel\n{resolution}    cmdline: {cmdline}\n{modules}"
     );
     // R8: the manifest, the config's hashes, the enrolled executables.
     trust::seal(&iso_root, &config, signing)?;
@@ -6496,6 +6509,18 @@ fn hwreport_check_text(report: &str) -> Result {
         ("the stick on the second controller", "  port 1-1 super (5 Gb/s) "),
         ("the storage section", "[storage]"),
         ("the display section", "[display]"),
+        // The framebuffer in full (ARCHITECTURE "The firmware's
+        // framebuffer"): OVMF's GOP and the VBE mode Limine sets are both
+        // 1280x800 XRGB8888 on q35's VGA.
+        (
+            "the framebuffer",
+            "  the firmware's framebuffer: 1280x800, 32 bits a pixel, 5120 bytes a row",
+        ),
+        ("its masks", "  masks: red 8 at 16, green 8 at 8, blue 8 at 0"),
+        ("its format", "  drawn as XRGB8888 (32 bpp"),
+        ("the modes offered", "  modes offered: "),
+        ("the screen's EDID", "  EDID"),
+        ("the mode in use", "  in use: 1280x800: "),
         ("the input section", "[input]"),
         ("the ledger section", "[ledger]"),
         ("the log", "[log] the boot's log, "),
@@ -7924,6 +7949,13 @@ fn named_only(name: &str) -> bool {
 
 /// Boot tests that boot through UEFI, so that path stays covered.
 const UEFI_SCENARIOS: &[&str] = &[
+    // The screen in OVMF's GOP shapes (FB_SHAPES).
+    "screen_test",
+    "fb_rgb888_uefi",
+    "fb_1080_uefi",
+    "fb_900_uefi",
+    "fb_4k_uefi",
+    "fb_small_uefi",
     // The hardware report written to the stick booted by OVMF.
     "hwreport_uefi",
     // The firmware's boot services memory, taken back (memstatus_test).
@@ -9535,6 +9567,11 @@ fn qemu_with(iso: &Path, boot: Boot, store: Option<&Path>) -> Result<Command> {
     }
     if ACPI_TABLE_SCENARIOS.contains(&iso_scenario(iso)) {
         cmd.arg("-acpitable").arg(format!("file={}", root().join(POWER_SSDT).display()));
+    }
+    // A framebuffer of its own shape: the display device in place of
+    // q35's `-vga std` (FB_SHAPES).
+    if let Some(shape) = fb_shape(iso_scenario(iso)) {
+        cmd.args(shape.qemu);
     }
     // KVM when available, otherwise software emulation; an `-accel` in
     // XTASK_QEMU_ARGS replaces both (`-accel tcg,thread=multi` reproduces
@@ -14185,6 +14222,130 @@ const BASE_SCENARIOS: &[Scenario] = &[
         expect: &["display_test: ok", "exited with status 0x00000000"],
     },
     Scenario {
+        // The screen as a program sees it and as the screen check finds
+        // it (user/screen_test), at the size and in the format the
+        // firmware's framebuffer has (ROADMAP HW step 4), then the
+        // display configuration at that size (user/display_test): OVMF's
+        // GOP as every UEFI scenario has it, 1280x800 XRGB8888. The
+        // fb_* scenarios are the other shapes (FB_SHAPES).
+        name: "screen_test",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1280x800 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 5120",
+            "framebuffer: 30 modes offered: 1280x800, 640x480, ",
+            "framebuffer: no EDID from the firmware",
+            "screen_test: screen 1280x800, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 5:6:5 pixels, a VBE mode Limine sets on a BIOS machine.
+        name: "fb_rgb565_bios",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1024x768 RGB565 (16 bpp: red 5 at 11, green 6 at 5, blue 5 at 0), pitch 2048",
+            "screen_test: screen 1024x768, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 24-bit pixels, a VBE mode.
+        name: "fb_rgb888_bios",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1024x768 RGB888 (24 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 3072",
+            "screen_test: screen 1024x768, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 24-bit pixels from a GOP (OVMF's Cirrus driver).
+        name: "fb_rgb888_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1024x768 RGB888 (24 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 3072",
+            "screen_test: screen 1024x768, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // A screen whose EDID says 2560x1600: Limine sets that mode by BIOS, and the kernel says it is the native one.
+        name: "fb_native_bios",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 2560x1600 in use: the screen's preferred (native) mode",
+            "screen_test: screen 2560x1600, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // A 1920x1080 panel the firmware starts in.
+        name: "fb_1080_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1920x1080 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 7680",
+            "screen_test: screen 1920x1080, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 1600x900 on bochs-display (no VGA ports).
+        name: "fb_900_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 1600x900 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 6400",
+            "screen_test: screen 1600x900, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 3840x2160, asked of Limine by limine.conf.
+        name: "fb_4k_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 3840x2160 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 15360",
+            "screen_test: screen 3840x2160, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
+        // 800x600, asked of Limine by limine.conf.
+        name: "fb_small_uefi",
+        cmdline: SCREEN_TEST_CMDLINE,
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "framebuffer: 800x600 XRGB8888 (32 bpp: red 8 at 16, green 8 at 8, blue 8 at 0), pitch 3200",
+            "screen_test: screen 800x600, 32 bits a pixel, 96 dpi",
+            "xtask: screen ok",
+            "screen_test: ok",
+            "display_test: ok",
+        ],
+    },
+    Scenario {
         // The display driver's adapter enumeration, which the Vulkan
         // loader calls through gdi32 to find a GPU: the room
         // D3DKMTEnumAdapters2 asks for, the adapters it writes, and what
@@ -16454,6 +16615,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
             "firmware: UEFI x86_64",
             "handover: generation 2 (from generation 1), record version 1",
             "framebuffer: 1280x800",
+            "framebuffer: modes and EDID not carried over a kernel handover",
             "handover: generation 2: 2 of 2 CPUs online again",
             "survived 2 handover(s)",
             "gala: boot ok",
@@ -21853,6 +22015,14 @@ fn events_flag() -> String {
 /// (the same set: they share a VM); a scenario listed more than once
 /// ships the union of its sets.
 const MODULE_SETS: &[(&str, &str)] = &[
+    ("fb_rgb565_bios", "screen_test"),
+    ("fb_rgb888_bios", "screen_test"),
+    ("fb_rgb888_uefi", "screen_test"),
+    ("fb_native_bios", "screen_test"),
+    ("fb_1080_uefi", "screen_test"),
+    ("fb_900_uefi", "screen_test"),
+    ("fb_4k_uefi", "screen_test"),
+    ("fb_small_uefi", "screen_test"),
     ("usb_hub_input", "usb_input"),
     ("rdp_server", "rdp"),
     ("rdp_server", "rdp_server"),
@@ -22199,10 +22369,77 @@ const FULL_SYSTEM_SCENARIOS: &[&str] = &[
     "office_powerpoint",
 ];
 
+/// A framebuffer of a shape a real machine's firmware gives (ROADMAP HW
+/// step 4, ARCHITECTURE "The firmware's framebuffer"): the display QEMU
+/// is given and the mode limine.conf asks Limine for. A BIOS scenario
+/// here keeps its screen (no `noscreen`): Limine sets a VBE mode, which
+/// is how 24 and 16 bits a pixel are had in QEMU (OVMF's GOP is always
+/// 32).
+struct FbShape {
+    name: &'static str,
+    /// QEMU's display device, in place of q35's default `-vga std`.
+    qemu: &'static [&'static str],
+    /// limine.conf's `resolution:` (`<w>x<h>x<bpp>`), "" for Limine's own
+    /// choice.
+    resolution: &'static str,
+}
+
+/// What a screen_test scenario runs: the bars on the night wallpaper
+/// (whose colours the check knows not to confuse with them), then the
+/// display configuration at the screen's size.
+const SCREEN_TEST_CMDLINE: &str = "qemu_exit wallpaper=night run=screen_test.exe,display_test.exe";
+
+const FB_SHAPES: &[FbShape] = &[
+    // VBE modes Limine sets on a BIOS machine: 5:6:5 and 24-bit pixels.
+    // SeaBIOS's VGA BIOS lists 15-bit modes too, but Limine sets none
+    // (`resolution: 1024x768x15` gives 1024x768x24): 1:5:5:5 is the host
+    // tests' (`display::pixel`).
+    FbShape { name: "fb_rgb565_bios", qemu: &[], resolution: "1024x768x16" },
+    FbShape { name: "fb_rgb888_bios", qemu: &[], resolution: "1024x768x24" },
+    // A GOP of 24 bits a pixel: OVMF's Cirrus driver offers 1024x768 so.
+    FbShape { name: "fb_rgb888_uefi", qemu: &["-vga", "cirrus"], resolution: "1024x768x24" },
+    // A BIOS machine whose screen says it is 2560x1600 (QEMU's EDID, which
+    // VBE's DDC call reads): Limine sets the EDID's preferred mode.
+    FbShape {
+        name: "fb_native_bios",
+        qemu: &["-vga", "none", "-device", "VGA,vgamem_mb=32,xres=2560,yres=1600"],
+        resolution: "",
+    },
+    // A laptop's panel the firmware starts in (OVMF puts the device's
+    // preferred mode first and boots in it; Limine keeps it).
+    FbShape {
+        name: "fb_1080_uefi",
+        qemu: &["-vga", "none", "-device", "VGA,xres=1920,yres=1080"],
+        resolution: "",
+    },
+    // 1600x900 on bochs-display (a PCI display with no VGA ports, as
+    // most GOPs are now). Not 1366x768: there the device's stride is not
+    // the 5464 bytes OVMF's GOP reports, and the firmware's own logo is
+    // drawn sheared (WORKFLOW "Pitfalls").
+    FbShape {
+        name: "fb_900_uefi",
+        qemu: &["-vga", "none", "-device", "bochs-display,xres=1600,yres=900"],
+        resolution: "",
+    },
+    // A 4K panel: OVMF starts at 1280x800, Limine is asked for 3840x2160.
+    FbShape {
+        name: "fb_4k_uefi",
+        qemu: &["-vga", "none", "-device", "VGA,vgamem_mb=64,xres=3840,yres=2160"],
+        resolution: "3840x2160",
+    },
+    // A small screen: 800x600.
+    FbShape { name: "fb_small_uefi", qemu: &[], resolution: "800x600" },
+];
+
+fn fb_shape(name: &str) -> Option<&'static FbShape> {
+    FB_SHAPES.iter().find(|s| s.name == name)
+}
+
 /// A scenario's kernel command line as its image has it.
 fn scenario_cmdline(s: &Scenario) -> String {
     let screen = match scenario_boot(s.name) {
         Boot::Uefi => "",
+        Boot::Bios if fb_shape(s.name).is_some() => "",
         // The firmware gives no framebuffer on `virt`: the kernel drives
         // the virtio-gpu (`aarch64_display`).
         Boot::UefiAarch64 if aarch64_display(s.name) => " display=virtio",
@@ -26474,6 +26711,9 @@ enum PixelCheck {
     /// The rectangle (x, y, w, h) holds at least this many distinct
     /// colours (a program's drawing, whatever its frame shows).
     Varied(u32, u32, u32, u32, usize),
+    /// The picture is this many pixels wide and high: the mode the
+    /// screen is in (a framebuffer shape's scenario, FB_SHAPES).
+    Size(u32, u32),
     /// At least this percentage of the rectangle (x, y, w, h) is exactly
     /// this colour: a window's flat fill (a document's page, a
     /// worksheet's cells) wherever the program puts its window, which is
@@ -28645,6 +28885,49 @@ const PAINT_THREAD_SCREEN: ScreenCheck = ScreenCheck {
     ],
 };
 
+/// user/screen_test's screen at `w` x `h`: the screendump that size, the
+/// window's eight bars across the top half (its client area, inside
+/// gala's frame and caption) (red, green, blue, white,
+/// yellow, cyan, magenta, grey), its bottom-right corner (drawn last),
+/// and the taskbar along the bottom edge from end to end with the start
+/// button in its middle. Colours are matched as "near" (within 0x40 a
+/// channel), so a 5:6:5 or 1:5:5:5 framebuffer's pixels match too.
+const fn screen_test_pixels(w: u32, h: u32) -> [PixelCheck; 13] {
+    // A bar's left quarter.
+    const fn bar(w: u32, i: u32) -> u32 {
+        w * i / 8 + w / 32
+    }
+    [
+        PixelCheck::Size(w, h),
+        PixelCheck::AnyIn(bar(w, 0), h / 8, 4, 4, 0xff0000),
+        PixelCheck::AnyIn(bar(w, 1), h / 8, 4, 4, 0x00ff00),
+        PixelCheck::AnyIn(bar(w, 2), h / 8, 4, 4, 0x0000ff),
+        PixelCheck::AnyIn(bar(w, 3), h / 8, 4, 4, 0xffffff),
+        PixelCheck::AnyIn(bar(w, 4), h / 4, 4, 4, 0xffff00),
+        PixelCheck::AnyIn(bar(w, 5), h / 4, 4, 4, 0x00ffff),
+        PixelCheck::AnyIn(bar(w, 6), h / 4, 4, 4, 0xff00ff),
+        PixelCheck::AnyIn(bar(w, 7), h / 4, 4, 4, 0x808080),
+        PixelCheck::AnyIn(w - 6, h / 2 - 6, 4, 4, 0x808080),
+        PixelCheck::AnyIn(2, h - 12, 24, 8, 0xe0e7f3),
+        PixelCheck::AnyIn(w - 90, h - 12, 80, 8, 0xe0e7f3),
+        PixelCheck::AnyIn(w / 2 - 100, h - 40, 100, 32, 0x167fd6),
+    ]
+}
+
+/// The screen check of a screen_test scenario at `w` x `h`: the pixels,
+/// then Esc, which ends the program.
+macro_rules! screen_test_check {
+    ($w:expr, $h:expr) => {
+        ScreenCheck {
+            marker: "screen_test: painted",
+            steps: &[
+                ScreenStep { after: "", input: &[], pixels: &screen_test_pixels($w, $h) },
+                ScreenStep { after: "", input: &["sendkey esc"], pixels: &[] },
+            ],
+        }
+    };
+}
+
 const GUI_TEST_SCREEN: ScreenCheck = ScreenCheck {
     marker: "gui_test: painted",
     steps: &[
@@ -29275,6 +29558,15 @@ const SCREEN_SCENARIOS: &[(&str, ScreenCheck)] = &[
     // the scanout, so the pixels got there by TRANSFER_TO_HOST_2D and
     // RESOURCE_FLUSH; the second resets the device midway (gpureset=).
     ("virtio_gpu", GUI_TEST_SCREEN),
+    ("screen_test", screen_test_check!(1280, 800)),
+    ("fb_rgb565_bios", screen_test_check!(1024, 768)),
+    ("fb_rgb888_bios", screen_test_check!(1024, 768)),
+    ("fb_rgb888_uefi", screen_test_check!(1024, 768)),
+    ("fb_native_bios", screen_test_check!(2560, 1600)),
+    ("fb_1080_uefi", screen_test_check!(1920, 1080)),
+    ("fb_900_uefi", screen_test_check!(1600, 900)),
+    ("fb_4k_uefi", screen_test_check!(3840, 2160)),
+    ("fb_small_uefi", screen_test_check!(800, 600)),
     ("virtio_gpu_reset", GUI_TEST_SCREEN),
     ("amd_iommu_gpu", GUI_TEST_SCREEN),
     // The same on a headless desktop (`presenter=test`, a BIOS boot with
@@ -30847,6 +31139,11 @@ fn check_pixels(w: usize, h: usize, rgb: &[u8], pixels: &[PixelCheck]) -> Result
                     return Err(format!(
                         "{n} of the {all} pixels in ({x}, {y}, {rw}, {rh}) are {want:06x}, not the {percent}% asked for"
                     ));
+                }
+            }
+            PixelCheck::Size(want_w, want_h) => {
+                if (w, h) != (want_w as usize, want_h as usize) {
+                    return Err(format!("the screen is {w}x{h}, not {want_w}x{want_h}"));
                 }
             }
             PixelCheck::Varied(x, y, rw, rh, want) => {
@@ -38026,6 +38323,27 @@ mod release_tree_tests {
             " names \\EFI\\gala\\BOOTAA64.EFI on partition 1"
         );
         assert!(boots_from_disk("arm_install_free_space_esp"));
+    }
+
+    /// Every framebuffer shape is a scenario with its screen check and
+    /// its programs, boots by the firmware its name says, keeps its screen
+    /// on BIOS, and asks Limine for its mode where it has one.
+    #[test]
+    fn framebuffer_shapes_are_scenarios() {
+        for shape in FB_SHAPES {
+            let s = BASE_SCENARIOS
+                .iter()
+                .find(|s| s.name == shape.name)
+                .unwrap_or_else(|| panic!("{} has no scenario", shape.name));
+            assert!(SCREEN_SCENARIOS.iter().any(|(n, _)| *n == shape.name), "{}", shape.name);
+            assert!(MODULE_SETS.contains(&(shape.name, "screen_test")), "{}", shape.name);
+            let uefi = shape.name.ends_with("_uefi");
+            assert!(uefi || shape.name.ends_with("_bios"), "{}", shape.name);
+            assert_eq!(UEFI_SCENARIOS.contains(&shape.name), uefi, "{}", shape.name);
+            assert!(!scenario_cmdline(s).contains("noscreen"), "{}", shape.name);
+            assert_eq!(fb_shape(shape.name).map(|f| f.name), Some(shape.name));
+        }
+        assert!(fb_shape("hello").is_none());
     }
 
     /// The report scenarios' check names what a report lacks, and a
