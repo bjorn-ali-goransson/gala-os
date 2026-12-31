@@ -1,1 +1,362 @@
+//! Generated code, run by the simulator, against `x64emu::run`: the same
+//! registers, flags, memory, faults and counts, whatever the instructions,
+//! the frames there are for code and what the platform has at hand; and
+//! code that changes under it.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
+#[path = "../../x64emu/tests/programs/mod.rs"]
+mod programs;
+
+use programs::*;
+use x64emu::cpu::{CS64, RAX, RSP};
+use x64emu::fast::CODE;
+use x64emu::{Bus, Cpu, Decoded, Exit, Local, MemFault};
+use x64thumb::sim::{self, GUEST, JIT, POOL};
+use x64thumb::{Host, Jit, Page};
+
+/// `Short`, with page frames for code.
+struct Machine {
+    short: Short<16>,
+    jit: Box<Jit>,
+    pool: Vec<Page>,
+    /// Frames nothing uses.
+    free: Vec<usize>,
+    /// Pages `reach` gave since the last `forget`, to read and to write.
+    given: Vec<[bool; 2]>,
+    cycles: u64,
+}
+
+impl Machine {
+    fn new(frames: usize) -> Self {
+        let mut jit = Box::new(Jit::new());
+        assert!(jit.reset(POOL, JIT));
+        let short = Short(Mem::new());
+        Machine {
+            given: vec![[false; 2]; short.0.rights.len()],
+            short,
+            jit,
+            pool: vec![[0; PAGE]; frames],
+            free: (0..frames).collect(),
+            cycles: 0,
+        }
+    }
+
+    fn wrote(&mut self, addr: u64, len: usize) {
+        // As the platform would: no more than a page at a time.
+        for at in (0..len).step_by(PAGE) {
+            let n = (len - at).min(PAGE);
+            self.jit.written(&mut self.pool, addr.wrapping_add(at as u64), n);
+        }
+    }
+
+    fn forget(&mut self) {
+        self.jit.forget();
+        self.given.fill([false; 2]);
+    }
+}
+
+impl Bus for Machine {
+    fn load(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), MemFault> {
+        self.short.load(addr, buf)
+    }
+    fn store(&mut self, addr: u64, data: &[u8]) -> Result<(), MemFault> {
+        self.short.store(addr, data)?;
+        self.wrote(addr, data.len());
+        Ok(())
+    }
+    fn fetch(&mut self, addr: u64, buf: &mut [u8]) -> (usize, Option<MemFault>) {
+        self.short.fetch(addr, buf)
+    }
+    fn cmpxchg(&mut self, addr: u64, size: u8, old: u128, new: u128) -> Result<u128, MemFault> {
+        let found = self.short.cmpxchg(addr, size, old, new)?;
+        self.wrote(addr, size.into());
+        Ok(found)
+    }
+    fn rdtsc(&mut self) -> u64 {
+        self.short.rdtsc()
+    }
+    fn copy(&mut self, to: u64, from: u64, len: usize, unit: usize) -> usize {
+        let n = self.short.copy(to, from, len, unit);
+        self.wrote(to, n);
+        n
+    }
+    fn fill(&mut self, to: u64, unit: &[u8], len: usize) -> usize {
+        let n = self.short.fill(to, unit, len);
+        self.wrote(to, n);
+        n
+    }
+}
+
+impl Local for Machine {
+    fn at<const K: usize>(&mut self, addr: u64) -> Option<&[u8; K]> {
+        self.short.at(addr)
+    }
+    fn at_mut<const K: usize>(&mut self, addr: u64) -> Option<&mut [u8; K]> {
+        self.short.at_mut(addr)
+    }
+    fn code(&mut self, rip: u64) -> Option<&[u8; CODE]> {
+        self.short.code(rip)
+    }
+    fn cached(&self, rip: u64) -> Option<&Decoded> {
+        self.short.cached(rip)
+    }
+    fn keep(&mut self, rip: u64, decoded: Decoded) {
+        self.short.keep(rip, decoded);
+    }
+}
+
+/// The program's memory as generated code may see it.
+struct Guest<'a> {
+    bytes: &'a mut [u8],
+    given: &'a [[bool; 2]],
+}
+
+impl Guest<'_> {
+    fn place(&self, addr: u32, size: u32, write: bool) -> usize {
+        let at = (addr - GUEST) as usize;
+        assert!(self.given[at / PAGE][usize::from(write)], "{addr:x} was not given");
+        assert!(at % PAGE + size as usize <= PAGE, "{addr:x} is across a page's end");
+        at
+    }
+}
+
+impl sim::Memory for Guest<'_> {
+    fn load(&mut self, addr: u32, size: u32) -> u32 {
+        let at = self.place(addr, size, false);
+        let mut b = [0; 4];
+        b[..size as usize].copy_from_slice(&self.bytes[at..at + size as usize]);
+        u32::from_le_bytes(b)
+    }
+    fn store(&mut self, addr: u32, size: u32, v: u32) {
+        let at = self.place(addr, size, true);
+        self.bytes[at..at + size as usize].copy_from_slice(&v.to_le_bytes()[..size as usize]);
+    }
+    fn fetch(&mut self, addr: u32) -> u16 {
+        panic!("a jump into the program's memory: {addr:x}")
+    }
+}
+
+impl Host for Machine {
+    fn jit(&mut self) -> Option<(&mut Jit, &mut [Page])> {
+        Some((&mut self.jit, &mut self.pool))
+    }
+    fn frame(&mut self) -> Option<usize> {
+        self.free.pop()
+    }
+    fn reach(&mut self, addr: u64, write: bool) -> Option<u32> {
+        let at = self.short.0.row(addr, 1, if write { W } else { R })? / PAGE;
+        let rights = self.short.0.rights[at];
+        if write && rights & (X | R) != R {
+            return None;
+        }
+        self.given[at][usize::from(write)] = true;
+        self.given[at][0] = true;
+        Some(GUEST + (at * PAGE) as u32)
+    }
+    fn enter(&mut self, cpu: &mut Cpu) {
+        let mut guest = Guest { bytes: &mut self.short.0.bytes, given: &self.given };
+        self.cycles += sim::enter(&mut self.jit, &self.pool, cpu, &mut guest);
+    }
+}
+
+/// `run_local`'s `same`, but for the branches: those of generated code are
+/// not noted.
+fn alike(a: &Cpu, b: &Cpu, what: &str) {
+    let mut b = b.clone();
+    (b.branch_at, b.branches) = (a.branch_at, a.branches);
+    same(a, &b, what);
+}
+
+/// Runs `other` for about `budget` instructions, and `cpu` for as many.
+fn both(cpu: &mut Cpu, a: &mut Mem<0>, other: &mut Cpu, b: &mut Machine, budget: u64) -> Exit {
+    let before = other.stats.retired;
+    let from = cpu.rip;
+    let kept = std::env::var_os("DIFF_TRACE").map(|_| (cpu.clone(), a.bytes.clone()));
+    let end = x64thumb::run(other, b, budget);
+    let done = other.stats.retired - before;
+    let more = u64::from(end != Exit::Budget);
+    let expected = x64emu::run(cpu, a, done + more);
+    let what = format!("from {from:#x}, {done} instructions, {end:x?}");
+    if let Some((c, bytes)) = kept
+        && (cpu.gpr != other.gpr || cpu.xmm != other.xmm || cpu.rflags() != other.rflags())
+    {
+        trace(c, bytes, done);
+    }
+    alike(cpu, other, &what);
+    assert_eq!(expected, end, "{what}");
+    assert!(a.bytes == b.short.0.bytes, "memory: {what}");
+    end
+}
+
+/// `DIFF_TRACE=1`: the instructions of a run that went wrong, with the
+/// registers before each.
+fn trace(mut c: Cpu, bytes: Vec<u8>, done: u64) {
+    let mut a = Mem::<0>::new();
+    a.bytes = bytes;
+    for i in 0..=done {
+        if i + 40 > done {
+            let mut code = [0; 15];
+            a.fetch(c.rip, &mut code);
+            let len = x64emu::decode::decode(&code).map_or(1, |i| i.len.into());
+            println!("{:x} {:02x?} flags {:x} {:x?}", c.rip, &code[..len], c.rflags(), c.gpr);
+        }
+        x64emu::run(&mut c, &mut a, 1);
+    }
+}
+
+fn runs() -> u64 {
+    std::env::var("FAST_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(1500)
+}
+
+/// Random programs. `absent`: one in so many times no page is at hand.
+fn random_programs(seed: u64, frames: usize, absent: u64) {
+    // `FAST_SEED=<n>`: other programs.
+    let more = std::env::var("FAST_SEED").ok().and_then(|n| n.parse::<u64>().ok());
+    let mut rng = Rng(seed + 10 * more.unwrap_or(0));
+    let mut stats = x64thumb::Stats::default();
+    let (mut all, mut cycles) = (0, 0);
+    for number in 0..runs() {
+        let mut a = Mem::<0>::new();
+        program(&mut rng, &mut a);
+        let mut b = Machine::new(frames);
+        b.short.0.bytes.copy_from_slice(&a.bytes);
+        (b.short.0.absent, b.short.0.rng) = (absent, rng.next());
+        let mut cpu = Cpu::default();
+        let mut other = cpu.clone();
+        let mut lost = true;
+        for turn in 0..60 {
+            if lost {
+                start(&mut rng, &mut cpu, turn == 0);
+                other.clone_from(&cpu);
+            }
+            match rng.below(30) {
+                0 => {
+                    // The platform needs a frame.
+                    let gone = b.jit.evict(&mut b.pool);
+                    if let Some(f) = gone {
+                        b.pool[f] = [0xff; PAGE];
+                        b.free.push(f);
+                    }
+                }
+                1 => b.forget(),
+                2 => {
+                    b.jit.clear();
+                    b.free = (0..frames).collect();
+                }
+                _ => {}
+            }
+            let budget = rng.pick(&[1, 2, 7, 40, 300, 3000]);
+            println!("program {number} turn {turn}");
+            lost = both(&mut cpu, &mut a, &mut other, &mut b, budget) != Exit::Budget
+                || cpu.cs != CS64;
+            (cpu.cs, other.cs) = (CS64, CS64);
+        }
+        all += cpu.stats.retired;
+        cycles += b.cycles;
+        let s = &b.jit.stats;
+        stats.done += s.done;
+        stats.blocks += s.blocks;
+        stats.translated += s.translated;
+        stats.bytes += s.bytes;
+        stats.evicted += s.evicted;
+        stats.written += s.written;
+        stats.refused += s.refused;
+        for (a, b) in stats.left.iter_mut().zip(s.left) {
+            *a += b;
+        }
+    }
+    println!("{all} instructions, {cycles} cycles in generated code, {stats:?}");
+    if frames != 0 {
+        assert!(stats.done > all / 4, "too little ran as generated code");
+    }
+}
+
+#[test]
+fn random_programs_are_the_same() {
+    random_programs(1, 16, 0);
+}
+
+#[test]
+fn random_programs_are_the_same_with_few_frames_and_pages() {
+    random_programs(2, 1, 9);
+}
+
+#[test]
+fn random_programs_are_the_same_without_frames() {
+    random_programs(3, 0, 0);
+}
+
+const WRITABLE: u64 = LOW + 2 * PAGE as u64;
+
+/// Runs `code` at `at` both ways to its INT3: rax, and the machine.
+fn runs_the_same(at: u64, code: &[u8]) -> (u64, Machine) {
+    let mut a = Mem::<0>::new();
+    let mut b = Machine::new(4);
+    a.put(at, code);
+    b.short.0.put(at, code);
+    let mut cpu = Cpu { rip: at, ..Cpu::default() };
+    cpu.gpr[RSP] = DATA + 0x800;
+    let mut other = cpu.clone();
+    let end = both(&mut cpu, &mut a, &mut other, &mut b, 1_000_000);
+    assert!(matches!(end, Exit::Exception { vector: 3, .. }), "{end:x?}");
+    (other.gpr[RAX], b)
+}
+
+/// A loop that adds an immediate and counts that immediate up each time.
+#[test]
+fn code_changes_under_a_translation() {
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0xb9, 9, 0, 0, 0, // mov ecx, 9
+        0x48, 0x8d, 0x15, 1, 0, 0, 0, // lea rdx, [the immediate]
+        0x05, 1, 0, 0, 0, // add eax, 1
+        0xff, 0x02, // inc dword [rdx]
+        0xff, 0xc9, // dec ecx
+        0x75, 0xf5, // jne add
+        0xcc,
+    ];
+    for back in 0..=30 {
+        let (rax, b) = runs_the_same(WRITABLE + PAGE as u64 - back, &code);
+        assert_eq!(rax, 45, "{back} bytes before the end");
+        assert!(b.jit.stats.written > 0);
+    }
+}
+
+/// What this is for: a loop costs few cycles, and stays inside.
+#[test]
+fn a_loop_stays_in_generated_code() {
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0xb9, 0x10, 0x27, 0, 0, // mov ecx, 10000
+        0x48, 0x89, 0x04, 0x24, // l: mov [rsp], rax
+        0x48, 0x03, 0x04, 0x24, // add rax, [rsp]
+        0x48, 0xff, 0xc0, // inc rax
+        0xe8, 5, 0, 0, 0, // call f
+        0xff, 0xc9, // dec ecx
+        0x75, 0xec, // jne l
+        0xcc, // int3
+        0x0f, 0xb6, 0xc0, // f: movzx eax, al
+        0xc3, // ret
+    ];
+    let (_, b) = runs_the_same(LOW, &code);
+    let s = &b.jit.stats;
+    println!("{} cycles, {s:?}", b.cycles);
+    assert!(s.left.iter().sum::<u32>() < 60, "{s:?}");
+    assert!(b.cycles < 90_000 * 12, "{} cycles", b.cycles);
+}
+
+#[test]
+fn a_page_changed_by_the_platform() {
+    let mut b = Machine::new(4);
+    b.short.0.put(LOW, &[0xff, 0xc0, 0xeb, 0xfc]); // inc eax; jmp back
+    let mut cpu = Cpu { rip: LOW, ..Cpu::default() };
+    cpu.gpr[RSP] = DATA + 0x800;
+    assert_eq!(x64thumb::run(&mut cpu, &mut b, 100), Exit::Budget);
+    assert!(b.jit.stats.done > 50);
+    b.short.0.rights[0] = R;
+    b.jit.clear();
+    b.short.0.cache.clear();
+    let end = x64thumb::run(&mut cpu, &mut b, 100);
+    assert!(matches!(end, Exit::Exception { vector: 14, .. }), "{end:x?}");
+}

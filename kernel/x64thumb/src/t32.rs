@@ -418,6 +418,22 @@ impl<'a> Asm<'a> {
         self.w(code | u16::from(rn), u16::from(lo) << 12 | u16::from(hi) << 8 | u16::from(rm));
     }
 
+    /// UMAAL: `lo` and `hi` = `rn * rm + lo + hi`.
+    pub fn umaal(&mut self, lo: Reg, hi: Reg, rn: Reg, rm: Reg) {
+        let low = u16::from(lo) << 12 | u16::from(hi) << 8 | 0x60 | u16::from(rm);
+        self.w(0xfbe0 | u16::from(rn), low);
+    }
+
+    pub fn udiv(&mut self, rd: Reg, rn: Reg, rm: Reg) {
+        self.w(0xfbb0 | u16::from(rn), 0xf0f0 | u16::from(rd) << 8 | u16::from(rm));
+    }
+
+    /// `rd = ra - rn * rm`.
+    pub fn mls(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
+        let low = u16::from(ra) << 12 | u16::from(rd) << 8 | 0x10 | u16::from(rm);
+        self.w(0xfb00 | u16::from(rn), low);
+    }
+
     // --- Memory ------------------------------------------------------------
 
     /// At `rn + offset`, 0 to 4095.
