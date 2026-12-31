@@ -55,6 +55,17 @@ pub fn start_periodic_here(c: &Calibration, hz: u64) {
     apic::start_periodic_timer_here(&c.0, hz)
 }
 
+/// Has the timer interrupt this CPU in `cycles` of the cycle counter as
+/// well, unless its next tick comes first. Interrupts are off.
+pub fn alarm_in(cycles: u64) {
+    apic::alarm_in(cycles)
+}
+
+/// In the timer's interrupt: whether it came for a tick, not for an alarm.
+pub fn tick_came() -> bool {
+    apic::tick_came()
+}
+
 /// Ends the tick interrupt being handled.
 pub fn eoi() {
     apic::eoi()

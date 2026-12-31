@@ -20,7 +20,7 @@
 //! virtual timer (PPI 28), not handled.
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::interrupts;
 use crate::boot::BootInfo;
@@ -50,6 +50,16 @@ static NEXT: [AtomicU64; super::smp::MAX_CPUS] =
 fn next_slot() -> &'static AtomicU64 {
     &NEXT[(super::percpu::cpu_index() as usize).min(super::smp::MAX_CPUS - 1)]
 }
+/// Each CPU's compare value as set: its next tick's, or an alarm's before.
+static SET: [AtomicU64; super::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; super::smp::MAX_CPUS];
+/// Whether the interrupt each CPU handles came for its tick.
+static TICK_CAME: [AtomicBool; super::smp::MAX_CPUS] =
+    [const { AtomicBool::new(true) }; super::smp::MAX_CPUS];
+
+fn cpu_slot() -> usize {
+    (super::percpu::cpu_index() as usize).min(super::smp::MAX_CPUS - 1)
+}
+
 static HANDLER: IrqMutex<Option<interrupts::Handler>> = IrqMutex::new(None);
 
 fn counter_frequency() -> u64 {
@@ -62,6 +72,7 @@ fn counter_frequency() -> u64 {
 }
 
 fn set_compare(value: u64) {
+    SET[cpu_slot()].store(value, Ordering::Relaxed);
     // SAFETY: programs this CPU's virtual timer (compare value, enabled).
     unsafe {
         core::arch::asm!(
@@ -77,16 +88,22 @@ fn set_compare(value: u64) {
 
 /// The timer's IRQ: the next compare value one period on (from the last,
 /// or from now if the handler fell more than a period behind), then the
-/// tick's handler.
+/// tick's handler. An alarm's comes before the tick's: the compare value
+/// goes back to the tick's.
 fn on_interrupt(frame: &mut interrupts::TrapFrame) {
     let period = PERIOD.load(Ordering::Relaxed);
     let now = super::cpu::cycles();
     let slot = next_slot();
-    let mut next = slot.load(Ordering::Relaxed) + period;
-    if next <= now {
-        next = now + period;
+    let mut next = slot.load(Ordering::Relaxed);
+    let tick = now >= next;
+    if tick {
+        next += period;
+        if next <= now {
+            next = now + period;
+        }
+        slot.store(next, Ordering::Relaxed);
     }
-    slot.store(next, Ordering::Relaxed);
+    TICK_CAME[cpu_slot()].store(tick, Ordering::Relaxed);
     set_compare(next);
     let handler = *HANDLER.lock();
     if let Some(h) = handler {
@@ -165,6 +182,21 @@ pub fn start_periodic_here(c: &Calibration, hz: u64) {
 }
 
 pub fn eoi() {}
+
+/// Has the timer interrupt this CPU in `cycles` of the counter as well,
+/// unless its next tick (or an earlier alarm) comes first. Interrupts are
+/// off.
+pub fn alarm_in(cycles: u64) {
+    let at = super::cpu::cycles().saturating_add(cycles);
+    if PERIOD.load(Ordering::Relaxed) != 0 && at < SET[cpu_slot()].load(Ordering::Relaxed) {
+        set_compare(at);
+    }
+}
+
+/// In the timer's interrupt: whether it came for a tick, not for an alarm.
+pub fn tick_came() -> bool {
+    TICK_CAME[cpu_slot()].load(Ordering::Relaxed)
+}
 
 /// Stops this CPU's tick (the virtual timer disabled): a kernel handover,
 /// whose next kernel starts its own.

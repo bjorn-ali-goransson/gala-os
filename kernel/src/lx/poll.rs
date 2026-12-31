@@ -207,14 +207,10 @@ impl Watch {
         }
     }
 
-    /// The deadline to wait to: `deadline`, or sooner to look at the
-    /// polled objects again.
-    pub fn deadline(&self, deadline: Option<u64>) -> Option<u64> {
-        if !self.polled {
-            return deadline;
-        }
-        let next = platform::monotonic_ns().saturating_add(wait::POLL_NS);
-        Some(deadline.map_or(next, |d| d.min(next)))
+    /// The first half of the wait for these objects, until `deadline`.
+    #[track_caller]
+    pub fn prepare(&self, call: &Call<'_>, deadline: Option<u64>) {
+        wait::prepare_polling(call, deadline, self.polled);
     }
 }
 
@@ -294,7 +290,7 @@ pub fn wait<T>(
         }
         // Waiting from here: a change after the next look wakes the
         // thread (it is on the objects' queues already).
-        wait::prepare(call, watch.deadline(deadline));
+        watch.prepare(call, deadline);
         match check(false, None) {
             Ok(Some(v)) => {
                 wait::abandon();

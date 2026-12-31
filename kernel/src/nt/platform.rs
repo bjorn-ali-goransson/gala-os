@@ -136,6 +136,14 @@ pub trait Threads {
     /// The next `wait` ends at `deadline` (in ticks) if not woken first.
     #[track_caller]
     fn prepare_wait(deadline: Option<u64>);
+    /// The next `wait` ends at `deadline` (in ticks) or when the monotonic
+    /// clock reads `alarm`, never before it and as soon after as the
+    /// platform can: here at the tick after it.
+    #[track_caller]
+    fn prepare_wait_until(deadline: Option<u64>, alarm: Option<u64>) {
+        let tick = alarm.map(tick_after);
+        Self::prepare_wait(deadline.map_or(tick, |d| Some(tick.map_or(d, |t| t.min(d)))))
+    }
     /// `thread`'s state as SYSTEM_THREAD_INFORMATION's ThreadState
     /// reports it (KTHREAD_STATE). A platform whose host schedules
     /// answers Waiting, which is what a snapshot usually shows.
@@ -651,6 +659,15 @@ pub fn sleep_ms(ms: u64) {
 #[track_caller]
 pub fn prepare_wait(deadline: Option<u64>) {
     <P as Threads>::prepare_wait(deadline)
+}
+#[track_caller]
+pub fn prepare_wait_until(deadline: Option<u64>, alarm: Option<u64>) {
+    <P as Threads>::prepare_wait_until(deadline, alarm)
+}
+/// The tick by which the monotonic clock surely reads `at` (one more than
+/// the whole ticks until then: the current one is partly over).
+pub fn tick_after(at: u64) -> u64 {
+    ticks() + at.saturating_sub(monotonic_ns()).div_ceil(1_000_000_000 / TICK_HZ) + 1
 }
 #[inline]
 pub fn thread_state(thread: ThreadId) -> u32 {

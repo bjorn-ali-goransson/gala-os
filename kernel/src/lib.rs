@@ -964,6 +964,17 @@ pub fn kernel_main(handover: Option<boot::HandoverEntry>) -> ! {
              ({dead} dead not reaped yet), {slots} slots",
             sched::threads_made()
         );
+        let a = sched::alarm_stats();
+        info!(
+            "stats: alarms: {} set, {} interrupts for them ({} found nobody due), {} waits ended \
+             by one, late p50/p99 {}/{} us",
+            a.set,
+            a.interrupts,
+            a.idle,
+            a.late.count(),
+            a.late.quantile(500) / 1000,
+            a.late.quantile(990) / 1000
+        );
     }
     // R8 step 6: this release has booted and done its work; the disk's
     // rollback floor goes up to what its manifest says.

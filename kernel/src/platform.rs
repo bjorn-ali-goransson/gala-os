@@ -72,6 +72,10 @@ impl Threads for Kernel {
     fn prepare_wait(deadline: Option<u64>) {
         sched::prepare_wait(deadline)
     }
+    #[track_caller]
+    fn prepare_wait_until(deadline: Option<u64>, alarm: Option<u64>) {
+        sched::prepare_wait_until(deadline, alarm)
+    }
     fn thread_state(thread: ThreadId) -> u32 {
         sched::nt_thread_state(thread)
     }

@@ -18,6 +18,7 @@
 /// platform's; host-tested).
 #[cfg(any(test, feature = "web"))]
 pub mod cpus;
+mod due;
 pub mod stats;
 #[allow(unsafe_code)]
 mod switch;
@@ -112,11 +113,22 @@ enum State {
     Sleeping {
         until_tick: u64,
     },
-    /// Waiting for `wake` or, if set, until the tick deadline.
+    /// Waiting for `wake` or, if set, until the tick deadline or the
+    /// alarm (`raw_monotonic_ns`), whichever comes first.
     Waiting {
         until_tick: Option<u64>,
+        alarm: Option<u64>,
     },
     Dead,
+}
+
+impl State {
+    /// A wait whose time has already come.
+    fn over(self) -> bool {
+        let State::Waiting { until_tick, alarm } = self else { return false };
+        until_tick.is_some_and(|d| d <= time::ticks())
+            || alarm.is_some_and(|at| at <= time::raw_monotonic_ns())
+    }
 }
 
 struct Thread {
@@ -256,6 +268,30 @@ struct Scheduler {
     /// run user code are not picked (they stay where they are, blocked or
     /// queued), and a running one leaves its CPU at the next tick.
     users_frozen: bool,
+    /// Who is due when: the `Sleeping` threads by raw tick, the `Waiting`
+    /// ones by tick (the programs' clock) and by alarm (nanoseconds of the
+    /// raw clock). A thread is in them exactly while it is in that state
+    /// (`rest`, `make_ready`). Invariant: room for the table's slots.
+    sleepers: due::Due,
+    timeouts: due::Due,
+    alarms: due::Due,
+    /// The CPU whose timer sees to the first of `alarms`: it interrupts
+    /// itself for it, or its tick comes sooner and looks again.
+    alarm_cpu: usize,
+    alarm_stats: AlarmStats,
+}
+
+/// How the alarms went, since boot.
+#[derive(Clone, Copy)]
+pub struct AlarmStats {
+    /// Waits that asked for one.
+    pub set: u64,
+    /// Timer interrupts that came for an alarm and not for a tick, and
+    /// those of them that found nobody due (the wait had ended early).
+    pub interrupts: u64,
+    pub idle: u64,
+    /// How long after its time each wait that ran out was ended.
+    pub late: Hist,
 }
 
 static SCHED: IrqMutex<Option<Scheduler>> = IrqMutex::new(None);
@@ -322,7 +358,20 @@ impl Scheduler {
         // The wait it was in (if it was in one) is over and counted, and
         // its wait for a processor starts here (`stats::Counters`).
         t.stats.became_ready(now);
-        t.state = State::Ready;
+        let was = core::mem::replace(&mut t.state, State::Ready);
+        match was {
+            State::Sleeping { .. } => self.sleepers.clear(id),
+            State::Waiting { until_tick, alarm } => {
+                if until_tick.is_some() {
+                    self.timeouts.clear(id);
+                }
+                if alarm.is_some() {
+                    self.alarms.clear(id);
+                }
+            }
+            _ => {}
+        }
+        let t = self.thread(id);
         if t.is_idle {
             return;
         }
@@ -337,6 +386,49 @@ impl Scheduler {
         }) {
             smp::send_reschedule(cpu as u32);
         }
+    }
+
+    /// `id` (running here) stops until its time comes or a `wake`: `state`
+    /// is `Sleeping` or `Waiting`.
+    fn rest(&mut self, id: ThreadId, state: State) {
+        self.thread(id).state = state;
+        match state {
+            State::Sleeping { until_tick } => self.sleepers.set(id, until_tick),
+            State::Waiting { until_tick, alarm } => {
+                if let Some(tick) = until_tick {
+                    self.timeouts.set(id, tick);
+                }
+                if let Some(at) = alarm {
+                    self.alarms.set(id, at);
+                    if self.alarms.first().is_some_and(|(_, first)| first == id) {
+                        self.set_alarm();
+                    }
+                }
+            }
+            _ => debug_assert!(false, "{state:?} is no rest"),
+        }
+    }
+
+    /// This CPU sees to the first alarm. Interrupts are off.
+    fn set_alarm(&mut self) {
+        let Some((at, _)) = self.alarms.first() else { return };
+        self.alarm_cpu = me();
+        time::alarm_here(at);
+    }
+
+    /// Ends the waits whose alarm has come, and has this CPU see to the
+    /// next one. Returns how many ended.
+    fn ring(&mut self) -> usize {
+        let now = time::raw_monotonic_ns();
+        let mut n = 0;
+        while let Some((at, id)) = self.alarms.take(now) {
+            self.alarm_stats.late.add(now - at);
+            self.thread(id).wake_reason = WakeReason::TimedOut;
+            self.make_ready(id);
+            n += 1;
+        }
+        self.set_alarm();
+        n
     }
 
     /// Whether a queued thread may run on CPU `cpu` now: allowed there and
@@ -367,7 +459,12 @@ impl Scheduler {
     #[allow(clippy::result_large_err)]
     fn add_boxed(&mut self, thread: Box<Thread>) -> Result<ThreadId, Box<Thread>> {
         let grow = self.threads.slots_after_insert().saturating_sub(self.ready.len());
-        if self.ready.try_reserve(grow).is_err() {
+        let slots = self.threads.slots_after_insert();
+        if self.ready.try_reserve(grow).is_err()
+            || !self.sleepers.reserve(slots)
+            || !self.timeouts.reserve(slots)
+            || !self.alarms.reserve(slots)
+        {
             return Err(thread);
         }
         let id = self.threads.insert(thread)?;
@@ -409,6 +506,11 @@ pub fn init() -> Result<(), SpawnError> {
         ready: VecDeque::new(),
         cpus: [OFFLINE; smp::MAX_CPUS],
         users_frozen: false,
+        sleepers: due::Due::new(),
+        timeouts: due::Due::new(),
+        alarms: due::Due::new(),
+        alarm_cpu: 0,
+        alarm_stats: AlarmStats { set: 0, interrupts: 0, idle: 0, late: Hist::new() },
     };
     let boot = sched.add(adopted("boot", false, ALL_CPUS)?)?;
     sched.cpus[0] = Cpu { online: true, current: boot, ..OFFLINE };
@@ -1009,11 +1111,9 @@ fn resume_wait() {
         let outcome = match t.preempted_wait.take() {
             None => crate::flight::RESUMED_WOKEN,
             Some(state) => {
-                t.state = state;
-                if let State::Waiting { until_tick: Some(d) } = state
-                    && d <= time::ticks()
-                {
-                    t.wake_reason = WakeReason::TimedOut;
+                s.rest(id, state);
+                if state.over() {
+                    s.thread(id).wake_reason = WakeReason::TimedOut;
                     s.make_ready(id);
                     crate::flight::RESUMED_TIMED_OUT
                 } else {
@@ -1042,7 +1142,7 @@ pub fn sleep_ms(ms: u64) {
     with(|s| {
         let id = s.current();
         debug_assert!(s.thread(id).state == State::Running, "a sleep after a prepared wait");
-        s.thread(id).state = State::Sleeping { until_tick: time::raw_ticks() + ticks + 1 };
+        s.rest(id, State::Sleeping { until_tick: time::raw_ticks() + ticks + 1 });
     });
     schedule();
 }
@@ -1150,7 +1250,26 @@ pub fn reap() -> usize {
 /// the thread is simply already runnable when it calls `wait`.
 #[track_caller]
 pub fn prepare_wait(deadline: Option<u64>) {
+    begin_wait(deadline, None, Location::caller());
+}
+
+/// `prepare_wait` with an alarm as well: the wait also ends when the
+/// monotonic clock (`time::monotonic_ns`) reads `alarm`, to the precision
+/// of the CPU's timer and not of the tick, and never before it. The tick
+/// after it ends the wait too, should the timer's interrupt be lost or the
+/// CPU that set it be busy with interrupts off. Under clock control, whose
+/// clock moves by ticks, that tick is all there is.
+#[track_caller]
+pub fn prepare_wait_until(deadline: Option<u64>, alarm: Option<u64>) {
     let site = Location::caller();
+    let Some(at) = alarm else { return begin_wait(deadline, None, site) };
+    let after = time::tick_after(at);
+    let tick = Some(deadline.map_or(after, |d| d.min(after)));
+    begin_wait(tick, (!crate::clockctl::armed()).then_some(at), site);
+}
+
+fn begin_wait(until_tick: Option<u64>, alarm: Option<u64>, site: &'static Location<'static>) {
+    let state = State::Waiting { until_tick, alarm };
     with(|s| {
         let id = s.current();
         let t = s.thread(id);
@@ -1165,10 +1284,14 @@ pub fn prepare_wait(deadline: Option<u64>) {
         );
         t.wake_reason = WakeReason::Woken;
         t.wait_site = Some(site);
-        t.state = State::Waiting { until_tick: deadline };
-        if deadline.is_some_and(|d| d <= time::ticks()) {
+        s.alarm_stats.set += u64::from(alarm.is_some());
+        if state.over() {
+            let t = s.thread(id);
+            t.state = state;
             t.wake_reason = WakeReason::TimedOut;
             s.make_ready(id);
+        } else {
+            s.rest(id, state);
         }
     });
 }
@@ -1204,24 +1327,45 @@ pub(crate) fn on_tick(now: u64, raw: u64) {
     {
         let mut guard = SCHED.lock();
         let Some(s) = guard.as_mut() else { return };
-        for i in 0..s.threads.slots() {
-            let Some(id) = s.threads.id_at(i) else { continue };
-            match s.thread(id).state {
-                State::Sleeping { until_tick } if until_tick <= raw => s.make_ready(id),
-                State::Waiting { until_tick: Some(t) } if t <= now => {
-                    s.thread(id).wake_reason = WakeReason::TimedOut;
-                    s.make_ready(id);
-                }
-                _ => {}
-            }
+        while let Some((_, id)) = s.sleepers.take(raw) {
+            s.make_ready(id);
+        }
+        while let Some((_, id)) = s.timeouts.take(now) {
+            s.thread(id).wake_reason = WakeReason::TimedOut;
+            s.make_ready(id);
         }
     }
     on_tick_here();
 }
 
+/// Called from the timer interrupt of a CPU that set an alarm, when it
+/// came for that and not for a tick.
+pub(crate) fn on_alarm() {
+    {
+        let mut guard = SCHED.lock();
+        let Some(s) = guard.as_mut() else { return };
+        let ended = s.ring();
+        s.alarm_stats.interrupts += 1;
+        s.alarm_stats.idle += u64::from(ended == 0);
+    }
+    preempt_here(false);
+}
+
+/// How the alarms went, since boot (the end-of-run statistics).
+pub fn alarm_stats() -> AlarmStats {
+    with(|s| s.alarm_stats)
+}
+
 /// Called from every CPU's timer interrupt: preempts the current thread
 /// when its quantum is used up or it was asked to move.
 pub(crate) fn on_tick_here() {
+    preempt_here(true);
+}
+
+/// The timer interrupt's scheduling on this CPU; `tick`: it came for a
+/// tick, which is a piece of the current thread's quantum and the time to
+/// look at the alarms this CPU sees to.
+fn preempt_here(tick: bool) {
     let preempt = {
         let mut guard = SCHED.lock();
         let Some(s) = guard.as_mut() else { return };
@@ -1229,9 +1373,12 @@ pub(crate) fn on_tick_here() {
         if !s.cpus[here].online {
             return;
         }
+        if tick && s.alarm_cpu == here {
+            s.ring();
+        }
         let has_work = s.has_work(here);
         let cpu = &mut s.cpus[here];
-        cpu.quantum_left = cpu.quantum_left.saturating_sub(1);
+        cpu.quantum_left = cpu.quantum_left.saturating_sub(u32::from(tick));
         let idle_with_work = Some(cpu.current) == cpu.idle && has_work;
         if cpu.quantum_left == 0 || idle_with_work {
             cpu.need_resched = true;
@@ -1320,7 +1467,7 @@ pub fn user_wait(id: ThreadId) -> (UserWait, Option<XState>) {
     with(|s| {
         let Some(t) = s.threads.get(id) else { return (UserWait::Dead, None) };
         let state = match t.state {
-            State::Waiting { until_tick } if !t.on_cpu => UserWait::Waiting(until_tick),
+            State::Waiting { until_tick, .. } if !t.on_cpu => UserWait::Waiting(until_tick),
             State::Dead => UserWait::Dead,
             _ => UserWait::Busy,
         };

@@ -518,7 +518,28 @@ fn user_ip(frame: &TrapFrame) -> Option<u64> {
     None
 }
 
+/// Has the timer interrupt this CPU when `raw_monotonic_ns` reads `at`,
+/// unless its next tick comes first (whose handler looks at the alarms
+/// again). Interrupts are off.
+pub fn alarm_here(at: u64) {
+    let (hz, _) = rate();
+    let ns = at.saturating_sub(raw_monotonic_ns());
+    // Rounded up: an interrupt before the time would find nobody due.
+    timer::alarm_in((u128::from(ns) * u128::from(hz)).div_ceil(1_000_000_000) as u64);
+}
+
+/// The tick by which `monotonic_ns` surely reads `at` (one more than the
+/// whole ticks until then: the current one is partly over).
+pub fn tick_after(at: u64) -> u64 {
+    ticks() + at.saturating_sub(monotonic_ns()).div_ceil(1_000_000_000 / TICK_HZ) + 1
+}
+
 fn on_tick(frame: &mut TrapFrame) {
+    if !timer::tick_came() {
+        timer::eoi();
+        crate::sched::on_alarm();
+        return;
+    }
     crate::flight::on_tick(TICK_HZ);
     crate::console::release_overdue();
     let user = user_ip(frame);

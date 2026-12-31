@@ -12,7 +12,7 @@
 //!   reset its event after AFD's copy, and a connection recorded between
 //!   the two lost its signal (Chromium's ~240 s page stalls). A site that
 //!   needs one says why: `// lint(event-reset): <reason>`.
-//! - `wait-site`: the kernel's raw `prepare_wait` only where a wait was
+//! - `wait-site`: the kernel's raw `prepare_wait` (`_until`) only where a wait was
 //!   reviewed to register and test its condition under the lock its
 //!   waker takes (WAIT_SITES); anything else waits through those. A new
 //!   site is added to the list with the review.
@@ -36,8 +36,11 @@ pub struct Finding {
 const EVENT_RESETTERS: &[&str] = &["ResetEvent", "WSAResetEvent", "NtClearEvent", "NtResetEvent"];
 const EVENT_RESETS: &[&str] = &["NtClearEvent", "NtResetEvent", "ResetEvent"];
 
-/// The reviewed callers of the kernel's raw `prepare_wait` (file under
-/// kernel/src, function): each registers and tests its condition under
+/// The ways a raw wait begins.
+const WAITS: &[&str] = &["prepare_wait", "prepare_wait_until"];
+
+/// The reviewed callers of the kernel's raw `prepare_wait` and
+/// `prepare_wait_until` (file under kernel/src, function): each registers and tests its condition under
 /// the lock its waker takes before it releases it and waits.
 const WAIT_SITES: &[(&str, &str)] = &[
     // A pipe end's waiters list, under the pipe's state lock.
@@ -53,8 +56,8 @@ const WAIT_SITES: &[(&str, &str)] = &[
     ("nt/timer.rs", "worker"),
     // The dispatcher wait every NT wait goes through.
     ("nt/wait.rs", "sleep"),
-    // Linux waits (futex, poll), the same way.
-    ("lx/wait.rs", "prepare"),
+    // Linux waits (futex, poll), the same way; `prepare` goes through it.
+    ("lx/wait.rs", "prepare_polling"),
     ("lx/fork.rs", "wait_for_exec"),
     // The net thread: KICKED tested after prepare_wait.
     ("net/tcp.rs", "net_thread"),
@@ -96,7 +99,9 @@ const WAIT_SITES: &[(&str, &str)] = &[
     ("selftest.rs", "waiter"),
     // The wrappers themselves and the scheduler.
     ("nt/platform.rs", "prepare_wait"),
+    ("nt/platform.rs", "prepare_wait_until"),
     ("platform.rs", "prepare_wait"),
+    ("platform.rs", "prepare_wait_until"),
     ("sched/mod.rs", "*"),
     // gala-um's host side and simulator.
     ("hosted/mod.rs", "*"),
@@ -125,6 +130,11 @@ impl<'ast> Visit<'ast> for Calls<'_> {
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
         self.function.push(f.sig.ident.to_string());
         syn::visit::visit_impl_item_fn(self, f);
+        self.function.pop();
+    }
+    fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+        self.function.push(f.sig.ident.to_string());
+        syn::visit::visit_trait_item_fn(self, f);
         self.function.pop();
     }
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
@@ -188,13 +198,13 @@ pub fn wait_site(rel: &str, source: &str) -> std::result::Result<Vec<Finding>, S
     };
     Ok(calls(rel, source)?
         .into_iter()
-        .filter(|(function, callee, _)| callee == "prepare_wait" && !allowed(function))
-        .map(|(function, _, line)| Finding {
+        .filter(|(function, callee, _)| WAITS.contains(&callee.as_str()) && !allowed(function))
+        .map(|(function, callee, line)| Finding {
             file: format!("kernel/src/{rel}"),
             line,
             lint: "wait-site",
             message: format!(
-                "{function} calls prepare_wait: a raw wait outside the reviewed sites (a test of \
+                "{function} calls {callee}: a raw wait outside the reviewed sites (a test of \
                  the condition must be under the lock its waker takes, or a wake is lost); wait \
                  through an existing primitive, or add the site to WAIT_SITES with its review"
             ),
@@ -475,6 +485,8 @@ mod tests {
         let f = wait_site("nt/pipe.rs", src).unwrap();
         assert_eq!(f.len(), 1);
         assert!(f[0].message.starts_with("new_wait calls prepare_wait"), "{f:?}");
+        let until = src.replace("prepare_wait(None)", "prepare_wait_until(None, None)");
+        assert_eq!(wait_site("nt/pipe.rs", &until).unwrap().len(), 1);
         // Elsewhere, even a function named like a reviewed one is not.
         assert_eq!(wait_site("nt/afd.rs", src).unwrap().len(), 2);
     }

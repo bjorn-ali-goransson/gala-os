@@ -17,7 +17,7 @@
 //! A wake may be spurious (several objects, a signal that turns out
 //! blocked): every waiter loops on its condition. Objects with no wait
 //! queue (sockets: the stack's notify hook is AFD's; an epoll inside
-//! another) are polled: their waits pass `POLL_NS` as the deadline.
+//! another) are polled: looked at again every `POLL_NS` (`prepare_polling`).
 //! `prepare` without a later `block` must be undone with `abandon`.
 //!
 //! Observability: a waiting thread is in the scheduler's Waiting state
@@ -74,23 +74,25 @@ impl WaitQueue {
     }
 }
 
-/// The scheduler tick by which the monotonic clock reads `at` (one more:
-/// the current tick may be nearly over).
-pub fn ticks_at(at: u64) -> u64 {
-    let ns = at.saturating_sub(platform::monotonic_ns());
-    platform::ticks() + ns.div_ceil(1_000_000_000 / platform::TICK_HZ) + 1
-}
-
 /// The first half of a wait, until the monotonic clock reads `deadline`
 /// (None: no deadline) or, earlier, ITIMER_REAL's expiry.
 #[track_caller]
 pub fn prepare(call: &Call<'_>, deadline: Option<u64>) {
+    prepare_polling(call, deadline, false)
+}
+
+/// `prepare` for a wait that, with `polls`, also has something without a
+/// wait queue to look at again. Those looks keep to the tick: nothing is
+/// due at them, and an interrupt of their own for each would be dear.
+#[track_caller]
+pub fn prepare_polling(call: &Call<'_>, deadline: Option<u64>, polls: bool) {
     let alarm = super::timer::next_deadline(call);
     let at = match (deadline, alarm) {
         (Some(d), Some(a)) => Some(d.min(a)),
         (d, a) => d.or(a),
     };
-    platform::prepare_wait(at.map(ticks_at));
+    let look = polls.then(|| platform::tick_after(platform::monotonic_ns() + POLL_NS));
+    platform::prepare_wait_until(look, at);
 }
 
 /// `prepare` and no wait after all (the condition was met meanwhile).
@@ -127,8 +129,8 @@ pub fn block(call: &Call<'_>) -> Result<(), u16> {
     Ok(())
 }
 
-/// Sleeps until the monotonic clock reads `deadline` at the latest
-/// (a polled object's next look, a sleep); EINTR as `block`.
+/// Sleeps until the monotonic clock reads `deadline` at the latest; EINTR
+/// as `block`.
 pub fn sleep_until(call: &Call<'_>, deadline: Option<u64>) -> Result<(), u16> {
     prepare(call, deadline);
     block(call)

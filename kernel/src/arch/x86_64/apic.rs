@@ -38,6 +38,16 @@ const DIVIDE_BY_16: u32 = 0b0011;
 pub const TIMER_VECTOR: u8 = 0x30;
 pub const SPURIOUS_VECTOR: u8 = 0xff;
 
+/// The timer's count for one tick, and the cycle counter's cycles in one
+/// tick (0: not started).
+static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+static TICK_CYCLES: AtomicU64 = AtomicU64::new(0);
+/// Per CPU: when its next tick is due (the cycle counter), while the
+/// timer runs once, for an alarm or for the rest of a tick that had one
+/// in it; 0 while it runs periodically, as it does without alarms.
+static TICK_DUE: [AtomicU64; super::smp::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; super::smp::MAX_CPUS];
+
 static X2APIC: AtomicBool = AtomicBool::new(false);
 /// Virtual address of the xAPIC registers (0 in x2APIC mode).
 static MMIO_BASE: AtomicU64 = AtomicU64::new(0);
@@ -322,24 +332,88 @@ pub fn recalibrate(old: &Calibration) -> Result<Calibration, ApicError> {
 /// Starts the periodic timer at `hz` on vector [`TIMER_VECTOR`].
 pub fn start_periodic_timer(calibration: &Calibration, hz: u64, handler: interrupts::Handler) {
     interrupts::set_handler(TIMER_VECTOR, handler);
-    let count = (calibration.timer_hz / hz).clamp(1, u64::from(u32::MAX)) as u32;
-    write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
-    write(REG_LVT_TIMER, LVT_TIMER_PERIODIC | u32::from(TIMER_VECTOR));
-    write(REG_TIMER_INITIAL, count);
+    start_periodic_timer_here(calibration, hz);
 }
 
 /// Starts this CPU's periodic timer at `hz` on [`TIMER_VECTOR`] (whose
 /// handler `start_periodic_timer` installed), for CPUs other than the boot
 /// CPU; local APIC timers tick at the same rate on every CPU.
 pub fn start_periodic_timer_here(calibration: &Calibration, hz: u64) {
-    let count = (calibration.timer_hz / hz).clamp(1, u64::from(u32::MAX)) as u32;
+    // The same for every CPU: each stores what the others do.
+    TICK_COUNT.store((calibration.timer_hz / hz).clamp(1, u64::from(u32::MAX)), Ordering::Relaxed);
+    TICK_CYCLES.store((calibration.tsc_hz / hz).max(1), Ordering::Relaxed);
     write(REG_TIMER_DIVIDE, DIVIDE_BY_16);
+    run_periodic();
+}
+
+fn tick_due() -> &'static AtomicU64 {
+    &TICK_DUE[(super::percpu::cpu_index() as usize).min(super::smp::MAX_CPUS - 1)]
+}
+
+fn run_periodic() {
+    tick_due().store(0, Ordering::Relaxed);
+    // Stopped first: the count set last may be an alarm's, a few
+    // nanoseconds, and a timer made periodic with it interrupts without
+    // end until the next write (QEMU never got to that write: `lx_alarm`
+    // hung in one boot of twelve).
+    write(REG_TIMER_INITIAL, 0);
     write(REG_LVT_TIMER, LVT_TIMER_PERIODIC | u32::from(TIMER_VECTOR));
-    write(REG_TIMER_INITIAL, count);
+    write(REG_TIMER_INITIAL, TICK_COUNT.load(Ordering::Relaxed) as u32);
+}
+
+/// `n` of one clock in another, of which `to` pass while `from` of the
+/// first do, rounded up.
+fn convert(n: u64, from: u64, to: u64) -> u64 {
+    (u128::from(n) * u128::from(to)).div_ceil(u128::from(from.max(1))) as u64
+}
+
+/// Has this CPU's timer interrupt in `cycles` of the cycle counter, unless
+/// its next tick (or an earlier alarm) comes first. The tick keeps its
+/// time: the timer runs once for the alarm, once for the rest of the tick
+/// (`tick_came`), then periodically again. Interrupts are off.
+pub fn alarm_in(cycles: u64) {
+    let (count, tick) = (TICK_COUNT.load(Ordering::Relaxed), TICK_CYCLES.load(Ordering::Relaxed));
+    if count == 0 {
+        return;
+    }
+    // What is left until the interrupt that is set now; 0 when it has
+    // come and waits for interrupts to be on.
+    let left = convert(u64::from(read(REG_TIMER_CURRENT)), count, tick);
+    if cycles >= left {
+        return;
+    }
+    let due = tick_due();
+    if due.load(Ordering::Relaxed) == 0 {
+        due.store(cpu::rdtsc() + left, Ordering::Relaxed);
+    }
+    run_once(cycles);
+}
+
+fn run_once(cycles: u64) {
+    let (count, tick) = (TICK_COUNT.load(Ordering::Relaxed), TICK_CYCLES.load(Ordering::Relaxed));
+    write(REG_LVT_TIMER, u32::from(TIMER_VECTOR));
+    write(REG_TIMER_INITIAL, convert(cycles, tick, count).clamp(1, count) as u32);
+}
+
+/// In the timer's interrupt: whether it came for a tick. If it came for an
+/// alarm, the timer runs on to the tick.
+pub fn tick_came() -> bool {
+    let due = tick_due().load(Ordering::Relaxed);
+    if due == 0 {
+        return true;
+    }
+    let now = cpu::rdtsc();
+    if now >= due {
+        run_periodic();
+        return true;
+    }
+    run_once(due - now);
+    false
 }
 
 /// Stops this CPU's timer (masked, count 0): before a kernel handover.
 pub fn stop_timer() {
+    tick_due().store(0, Ordering::Relaxed);
     write(REG_LVT_TIMER, LVT_MASKED);
     write(REG_TIMER_INITIAL, 0);
 }
