@@ -677,14 +677,15 @@ pub fn for_each(mut f: impl FnMut(&Function)) {
         fits.then_some(found)
     });
     match found {
-        // A plain loop: the alloc-audit takes an iterator's fold for
-        // library code that allocates.
+        // A plain loop, and `visit` itself: the alloc-audit takes an
+        // iterator's fold and `&mut F`'s FnMut, both the library's, for
+        // code that allocates when `f` does.
         Some(found) => {
             for &at in found {
                 visit(at);
             }
         }
-        None => walk(super::pci_config::buses(), read_u32, &mut visit),
+        None => walk(super::pci_config::buses(), read_u32, visit),
     }
 }
 
