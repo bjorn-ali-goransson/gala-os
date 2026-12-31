@@ -2,7 +2,7 @@
  * browser's own UIA provider (WM_GETOBJECT, UiaRootObjectId), read and
  * driven through UIAutomationCore as a tester's client does on Windows.
  *
- * - Chromium (C:\chromium\chrome.exe, software rendering) opens
+ * - Chromium (C:\Program Files\Chromium\Application, software rendering) opens
  *   C:\gala\window.html in an 800 x 600 window at (0, 0).
  * - Its top-level window (class Chrome_WidgetWin_1, title "gala window -
  *   Chromium") is found with FindWindow and as an element
@@ -107,7 +107,7 @@ int main(void) {
               S_OK &&
           uia);
 
-    wchar_t cmd[] = L"\"C:\\chromium\\chrome.exe\" --no-first-run --user-data-dir=C:\\tmp\\chr --enable-logging=stderr "
+    wchar_t cmd[] = L"\"C:\\Program Files\\Chromium\\Application\\chrome.exe\" --no-first-run --user-data-dir=C:\\tmp\\chr --enable-logging=stderr "
                     L"--ipc-connection-timeout=120 --window-position=0,0 --window-size=800,600 "
                     L"file:///C:/gala/window.html";
     STARTUPINFOW si = { sizeof si };

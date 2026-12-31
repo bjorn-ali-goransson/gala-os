@@ -1000,7 +1000,14 @@ them from, GDI's two fakes among them (`gdi32_test`'s
    embedded beside Selawik would make them scalable faces like the rest,
    and is what a program laying out a monospaced run at a size between
    the baked ones wants.
-3. Later: resizing windows by the frame, keyboard focus per window
+3. Text in more scripts. DirectWrite has fonts for Latin, Greek,
+   Cyrillic, Arabic, Hebrew and Thai (ARCHITECTURE "DirectWrite"); there
+   is none for Chinese, Japanese, Korean or emoji (tens of megabytes in
+   Noto's files: a download on demand, like Windows' optional fonts,
+   rather than a part of every image). gdi32 and the kernel's captions
+   draw Latin alone, and a DirectWrite text layout does not join Arabic
+   letters or set right to left (Chromium shapes for itself).
+4. Later: resizing windows by the frame, keyboard focus per window
    (SH's step 1 needs it); the shell itself leaves the kernel in item SH.
 
 **Design**: ARCHITECTURE "Windows on the screen".
@@ -2652,8 +2659,8 @@ samples).
    --dump-dom file:///C:/gala/page.html` prints the DOM (done; and an
    `https://` page from the guest's nginx); then a page from the host
    network. Needs: Mojo IPC over named pipes, many threads, large
-   virtual memory (V8's reservations, the commit charge), DirectWrite or
-   Chromium's font fallback, CNG, Winsock, the JIT (add to
+   virtual memory (V8's reservations, the commit charge), DirectWrite with
+   its font fallback, CNG, Winsock, the JIT (add to
    `SINGLE_THREAD_TCG`).
 2. Headful, started with no switch that turns anything of it off
    (scenario `chromium_window`: a page's colours checked on the screen, then

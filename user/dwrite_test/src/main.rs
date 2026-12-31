@@ -47,11 +47,10 @@
 //!     does. The revisions are the one divergence gala keeps on
 //!     purpose: Windows answers IDWriteFactory1 through 7 with this same
 //!     factory object, through DWriteCreateFactory and QueryInterface
-//!     alike, and gala refuses each with E_NOINTERFACE until the
-//!     methods that revision adds exist, because a program asks for the
-//!     revision it would like and takes a fallback when it is refused
-//!     (Chromium, measured: with IDWriteFactory2 answered, its first
-//!     call to it ends the browser on a CHECK). The refusal records the
+//!     alike, and gala answers the first two and refuses each later one
+//!     with E_NOINTERFACE until the methods that revision adds exist,
+//!     because a program asks for the revision it would like and takes a
+//!     fallback when it is refused. The refusal records the
 //!     whole IID, so a run says which revision was wanted. This
 //!     program runs on Windows too, so it takes either answer here and
 //!     the `dwrite_test` scenario pins gala's;
@@ -1726,6 +1725,420 @@ unsafe fn gdi_text(
         SelectObject(dc, old);
         DeleteObject(font);
         (tm.height, tm.ascent, extent[0])
+    }
+}
+
+/// Step 72's text: an IDWriteTextAnalysisSource over a few characters.
+mod source {
+    use super::{HResult, Iid, VTable};
+    use core::ffi::c_void;
+
+    #[repr(C)]
+    pub struct Source {
+        vtbl: *const *const (),
+        text: *const u16,
+        len: u32,
+    }
+
+    static VTBL: VTable<8> = VTable([
+        qi as *const (),
+        count as *const (),
+        count as *const (),
+        text_at as *const (),
+        text_before as *const (),
+        count as *const (), // Never asked for: it would be right to left.
+        locale as *const (),
+        numbers as *const (),
+    ]);
+
+    pub fn over(text: &[u16]) -> Source {
+        Source { vtbl: VTBL.0.as_ptr().cast(), text: text.as_ptr(), len: text.len() as u32 }
+    }
+
+    /// IDWriteTextAnalysisSource.
+    const IID_SOURCE: Iid =
+        super::guid(0x688e1a58, 0x5094, 0x47c8, [0xad, 0xc8, 0xfb, 0xce, 0xa6, 0x0a, 0xe9, 0x2b]);
+    extern "system" fn qi(this: *mut c_void, iid: *const Iid, out: *mut *mut c_void) -> HResult {
+        // SAFETY: QueryInterface's arguments.
+        unsafe { super::query(this, &IID_SOURCE, iid, out) }
+    }
+    extern "system" fn count(_: *mut c_void) -> u32 {
+        0
+    }
+
+    fn give(this: *mut c_void, at: u32, to: bool, out: *mut *const u16, len: *mut u32) -> HResult {
+        // SAFETY: one of ours; the caller's outputs.
+        unsafe {
+            let s = &*this.cast::<Source>();
+            let (from, n) = if to { (0, at.min(s.len)) } else { (at, s.len.saturating_sub(at)) };
+            *len = n;
+            *out = if n == 0 { core::ptr::null() } else { s.text.add(from as usize) };
+        }
+        0
+    }
+    extern "system" fn text_at(
+        this: *mut c_void,
+        at: u32,
+        out: *mut *const u16,
+        len: *mut u32,
+    ) -> HResult {
+        give(this, at, false, out, len)
+    }
+    extern "system" fn text_before(
+        this: *mut c_void,
+        at: u32,
+        out: *mut *const u16,
+        len: *mut u32,
+    ) -> HResult {
+        give(this, at, true, out, len)
+    }
+
+    static ENGLISH: [u16; 6] = [0x65, 0x6e, 0x2d, 0x75, 0x73, 0];
+    extern "system" fn locale(
+        this: *mut c_void,
+        at: u32,
+        len: *mut u32,
+        out: *mut *const u16,
+    ) -> HResult {
+        // SAFETY: one of ours; the caller's outputs.
+        unsafe {
+            *len = (*this.cast::<Source>()).len.saturating_sub(at);
+            *out = ENGLISH.as_ptr();
+        }
+        0
+    }
+    extern "system" fn numbers(
+        this: *mut c_void,
+        at: u32,
+        len: *mut u32,
+        out: *mut *mut c_void,
+    ) -> HResult {
+        // SAFETY: one of ours; the caller's outputs.
+        unsafe {
+            *len = (*this.cast::<Source>()).len.saturating_sub(at);
+            *out = core::ptr::null_mut();
+        }
+        0
+    }
+}
+
+/// Step 72: IDWriteFactory2::GetSystemFontFallback's MapCharacters (all of it
+/// measured on Windows): the base family's font for what it has, the
+/// system's for what it has not, up to where the font changes; and
+/// IDWriteFactory1's and 2's other methods.
+///
+/// # Safety
+/// A DirectWrite factory.
+unsafe fn system_fallback(factory: *mut c_void) {
+    const E_INVALIDARG: HResult = 0x8007_0057_u32 as i32;
+    const DWRITE_E_NOCOLOR: HResult = 0x8898_500c_u32 as i32;
+    type Map = extern "system" fn(
+        *mut c_void,
+        *const source::Source,
+        u32,
+        u32,
+        *mut c_void,
+        *const u16,
+        u32,
+        u32,
+        u32,
+        *mut u32,
+        *mut *mut c_void,
+        *mut f32,
+    ) -> HResult;
+    // SAFETY (the whole function): DirectWrite's interfaces through their
+    // documented slots, with our own buffers.
+    unsafe {
+        let mut collection: *mut c_void = core::ptr::null_mut();
+        let get_collection: extern "system" fn(*mut c_void, *mut *mut c_void, i32) -> HResult =
+            method(factory, 3);
+        check(get_collection(factory, &mut collection, 0) == 0, 72);
+        let mut factory2: *mut c_void = core::ptr::null_mut();
+        let qi: extern "system" fn(*mut c_void, *const Iid, *mut *mut c_void) -> HResult =
+            method(factory, 0);
+        check(qi(factory, &IID_FACTORY_REVISIONS[1], &mut factory2) == 0, 72);
+        check(factory2 == factory, 72);
+        let mut system: *mut c_void = core::ptr::null_mut();
+        let get: GetPtr = method(factory2, 26);
+        check(get(factory2, &mut system) == 0 && !system.is_null(), 72);
+        let map: Map = method(system, 3);
+        let mut name = [0u16; 64];
+        let georgia = w("Georgia", &mut name);
+
+        /// Text, where to look, how much is mapped, a character its font
+        /// has (0: there is no font).
+        type Case = (&'static [u16], u32, u32, u32);
+        const ALEF: u16 = 0x627;
+        const BEH: u16 = 0x628;
+        const CASES: [Case; 17] = [
+            (&[0x61, 0x62, 0x63], 0, 3, 0x61),
+            (&[ALEF, BEH], 0, 2, 0x627),
+            // The space before stays with the Latin letters, the one
+            // after with those after it.
+            (&[0x61, 0x62, 0x20, ALEF, BEH, 0x20, 0x63], 0, 3, 0x61),
+            (&[0x61, 0x62, 0x20, ALEF, BEH, 0x20, 0x63], 3, 2, 0x628),
+            (&[0x61, 0x62, 0x20, ALEF, BEH, 0x20, 0x63], 5, 2, 0x63),
+            (&[0x5d0, 0x5d1], 0, 2, 0x5d0),
+            (&[0xe01, 0xe02], 0, 2, 0xe01),
+            (&[0x416, 0x417], 0, 2, 0x416),
+            // What the base font has is drawn in it.
+            (&[ALEF, 0x2c, 0x20, BEH], 0, 1, 0x627),
+            (&[0x31, 0x32, ALEF], 0, 2, 0x31),
+            // A joiner and a combining mark stay with their letter.
+            (&[ALEF, 0x200d, BEH], 0, 3, 0x628),
+            (&[0x61, 0x301], 0, 2, 0x61),
+            // Nobody has it: that much text, and no font.
+            (&[0xdbff, 0xdffd], 0, 2, 0),
+            (&[0xdbff, 0xdffd, 0x61], 0, 2, 0),
+            (&[0x61, 0xdbff, 0xdffd], 0, 1, 0x61),
+            (&[0x378], 0, 1, 0),
+            // No text: the base font.
+            (&[], 0, 0, 0x61),
+        ];
+        for (text, at, want, has) in CASES {
+            for weight in [400, 700] {
+                let source = source::over(text);
+                let (mut mapped, mut scale) = (99u32, 0.0f32);
+                let mut font: *mut c_void = collection;
+                let len = text.len() as u32 - at;
+                let hr = map(
+                    system,
+                    &source,
+                    at,
+                    len,
+                    collection,
+                    georgia,
+                    weight,
+                    0,
+                    5,
+                    &mut mapped,
+                    &mut font,
+                    &mut scale,
+                );
+                check(hr == 0 && mapped == want && scale == 1.0, 72);
+                check(font.is_null() == (has == 0), 72);
+                if font.is_null() {
+                    continue;
+                }
+                let font_weight: GetU32 = method(font, 4);
+                check(font_weight(font) == weight, 72);
+                let has_character: extern "system" fn(*mut c_void, u32, *mut i32) -> HResult =
+                    method(font, 12);
+                let mut there = 0;
+                check(has_character(font, has, &mut there) == 0 && there == 1, 72);
+                // Its face measures in its own units, on the GDI path too.
+                let mut face: *mut c_void = core::ptr::null_mut();
+                let make_face: GetPtr = method(font, 13);
+                check(make_face(font, &mut face) == 0, 72);
+                let design: extern "system" fn(*mut c_void, *mut [u16; 10]) = method(face, 8);
+                let gdi: extern "system" fn(
+                    *mut c_void,
+                    f32,
+                    f32,
+                    *const c_void,
+                    *mut [u16; 10],
+                ) -> HResult = method(face, 16);
+                let (mut own, mut compatible) = ([0u16; 10], [0u16; 10]);
+                design(face, &mut own);
+                check(gdi(face, 16.0, 1.0, core::ptr::null(), &mut compatible) == 0, 72);
+                check(own[0] != 0 && own[0] == compatible[0], 72);
+                drop_com(face);
+                // Its family is one of the collection's, by name: how a
+                // browser hands the answer to its sandboxed pages.
+                let mut family: *mut c_void = core::ptr::null_mut();
+                let get_family: GetPtr = method(font, 3);
+                check(get_family(font, &mut family) == 0, 72);
+                let mut names: *mut c_void = core::ptr::null_mut();
+                let get_names: GetPtr = method(family, 6);
+                check(get_names(family, &mut names) == 0, 72);
+                let get_string: extern "system" fn(*mut c_void, u32, *mut u16, u32) -> HResult =
+                    method(names, 8);
+                let mut called = [0u16; 64];
+                check(get_string(names, 0, called.as_mut_ptr(), 64) == 0, 72);
+                let find: extern "system" fn(
+                    *mut c_void,
+                    *const u16,
+                    *mut u32,
+                    *mut i32,
+                ) -> HResult = method(collection, 5);
+                let (mut index, mut exists) = (0u32, 0i32);
+                check(find(collection, called.as_ptr(), &mut index, &mut exists) == 0, 72);
+                check(exists == 1, 72);
+                let mut same: *mut c_void = core::ptr::null_mut();
+                let family_at: GetIndexed = method(collection, 4);
+                check(family_at(collection, index, &mut same) == 0, 72);
+                let mut again: *mut c_void = core::ptr::null_mut();
+                let first: extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    *mut *mut c_void,
+                ) -> HResult = method(same, 7);
+                check(first(same, weight, 5, 0, &mut again) == 0, 72);
+                let has_character: extern "system" fn(*mut c_void, u32, *mut i32) -> HResult =
+                    method(again, 12);
+                there = 0;
+                check(has_character(again, has, &mut there) == 0 && there == 1, 72);
+                for o in [again, same, names, family, font] {
+                    drop_com(o);
+                }
+            }
+        }
+        let (mut mapped, mut scale) = (0u32, 0.0f32);
+        let mut font: *mut c_void = core::ptr::null_mut();
+        let none = core::ptr::null();
+        check(
+            map(
+                system,
+                none,
+                0,
+                3,
+                collection,
+                georgia,
+                400,
+                0,
+                5,
+                &mut mapped,
+                &mut font,
+                &mut scale,
+            ) == E_INVALIDARG,
+            72,
+        );
+        drop_com(system);
+
+        // No characters of the user's own: a collection of no families.
+        let mut eudc: *mut c_void = core::ptr::null_mut();
+        let get_eudc: extern "system" fn(*mut c_void, *mut *mut c_void, i32) -> HResult =
+            method(factory2, 24);
+        check(get_eudc(factory2, &mut eudc, 0) == 0 && !eudc.is_null(), 73);
+        let families: GetU32 = method(eudc, 3);
+        check(families(eudc) == 0, 73);
+        drop_com(eudc);
+
+        // Parameters with the values the revisions add.
+        let mut params: *mut c_void = core::ptr::null_mut();
+        let custom1: extern "system" fn(
+            *mut c_void,
+            f32,
+            f32,
+            f32,
+            f32,
+            u32,
+            u32,
+            *mut *mut c_void,
+        ) -> HResult = method(factory2, 25);
+        check(custom1(factory2, 1.8, 0.5, 0.25, 1.0, 1, 1, &mut params) == 0, 73);
+        let grayscale: GetF32 = method(params, 8);
+        check(grayscale(params) == 0.25, 73);
+        drop_com(params);
+        let custom2: extern "system" fn(
+            *mut c_void,
+            f32,
+            f32,
+            f32,
+            f32,
+            u32,
+            u32,
+            u32,
+            *mut *mut c_void,
+        ) -> HResult = method(factory2, 29);
+        check(custom2(factory2, 1.8, 0.5, 0.25, 1.0, 1, 1, 2, &mut params) == 0, 73);
+        let (grayscale, fit): (GetF32, GetU32) = (method(params, 8), method(params, 9));
+        check(grayscale(params) == 0.25 && fit(params) == 2, 73);
+        drop_com(params);
+
+        // 'a' of a font without colours, and as grey pixels: those are in
+        // the 1x1 texture, ClearType's in the 3x1 one.
+        let (mut family, mut face) = (core::ptr::null_mut(), core::ptr::null_mut());
+        let family_at: GetIndexed = method(collection, 4);
+        let find: extern "system" fn(*mut c_void, *const u16, *mut u32, *mut i32) -> HResult =
+            method(collection, 5);
+        let (mut index, mut exists) = (0u32, 0i32);
+        check(find(collection, w("Arial", &mut name), &mut index, &mut exists) == 0, 73);
+        check(family_at(collection, index, &mut family) == 0, 73);
+        let first: extern "system" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> HResult =
+            method(family, 7);
+        check(first(family, 400, 5, 0, &mut font) == 0, 73);
+        let make_face: GetPtr = method(font, 13);
+        check(make_face(font, &mut face) == 0, 73);
+        let glyph_of: extern "system" fn(*mut c_void, *const u32, u32, *mut u16) -> HResult =
+            method(face, 11);
+        let (mut glyph, advance) = (0u16, 10.0f32);
+        check(glyph_of(face, &0x61, 1, &mut glyph) == 0 && glyph != 0, 73);
+        let run = renderer::Run {
+            face,
+            em: 16.0,
+            glyphs: 1,
+            indices: &glyph,
+            advances: &advance,
+            offsets: core::ptr::null(),
+            sideways: 0,
+            bidi: 0,
+        };
+        let mut layers: *mut c_void = collection;
+        let translate: extern "system" fn(
+            *mut c_void,
+            f32,
+            f32,
+            *const renderer::Run,
+            *const c_void,
+            u32,
+            *const c_void,
+            u32,
+            *mut *mut c_void,
+        ) -> HResult = method(factory2, 28);
+        let hr = translate(
+            factory2,
+            0.0,
+            0.0,
+            &run,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            &mut layers,
+        );
+        check(hr == DWRITE_E_NOCOLOR && layers.is_null(), 73);
+        let analyse: extern "system" fn(
+            *mut c_void,
+            *const renderer::Run,
+            *const c_void,
+            u32,
+            u32,
+            u32,
+            u32,
+            f32,
+            f32,
+            *mut *mut c_void,
+        ) -> HResult = method(factory2, 30);
+        for antialias in [0u32, 1] {
+            let mut analysis: *mut c_void = core::ptr::null_mut();
+            let hr = analyse(
+                factory2,
+                &run,
+                core::ptr::null(),
+                5,
+                0,
+                1,
+                antialias,
+                0.0,
+                0.0,
+                &mut analysis,
+            );
+            check(hr == 0, 73);
+            let bounds: extern "system" fn(*mut c_void, u32, *mut [i32; 4]) -> HResult =
+                method(analysis, 3);
+            for texture in [0u32, 1] {
+                let mut r = [9i32; 4];
+                check(bounds(analysis, texture, &mut r) == 0, 73);
+                check((r == [0; 4]) == (texture == antialias), 73);
+            }
+            drop_com(analysis);
+        }
+        for o in [face, font, family, factory2, collection] {
+            drop_com(o);
+        }
     }
 }
 
@@ -3991,6 +4404,10 @@ fn tests() {
         drop_com(plain);
         drop_com(layout);
         drop_com(tfmt);
+
+        // 72. The system's font fallback, and the rest of what
+        // IDWriteFactory1 and 2 add.
+        system_fallback(factory);
 
         // Release what we were given (each Release is slot 2).
         for o in [

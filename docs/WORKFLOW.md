@@ -5869,7 +5869,7 @@ about a minute under TCG. Read, in order:
 
 - Chromium's own log lines in the serial log: `[pid:tid:date:LEVEL:file:line]`
   (`--enable-logging=stderr`; the scenario's `dump=` adds
-  `C:\chromium\debug.log` and the profile's `chrome_debug.log` when they
+  `debug.log` beside `chrome.exe` and the profile's `chrome_debug.log` when they
   exist). Exit status 0xffff7001/7002 follows a FATAL; 21 is
   CHROME_RESULT_CODE_PROFILE_IN_USE (the process singleton: its mutex and
   lock file).

@@ -1816,6 +1816,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("dwrite_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
     ("dwrite_test", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSans-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSans-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansArabic-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansArabic-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansHebrew-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansHebrew-Bold.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansThai-Regular.ttf", "Windows/Fonts"),
+    ("dwrite_test", "fonts/noto/NotoSansThai-Bold.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawk.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("d2d1_test", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
@@ -1824,6 +1832,14 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("chromium", "fonts/selawik/selawksl.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawksb.ttf", "Windows/Fonts"),
     ("chromium", "fonts/selawik/selawkb.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSans-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSans-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansArabic-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansArabic-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansHebrew-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansHebrew-Bold.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansThai-Regular.ttf", "Windows/Fonts"),
+    ("chromium", "fonts/noto/NotoSansThai-Bold.ttf", "Windows/Fonts"),
     ("browser_api_test", "ntdll.dll", "Windows/System32"),
     ("browser_api_test", "kernel32.dll", "Windows/System32"),
     ("browser_api_test", "version.dll", "Windows/System32"),
@@ -3434,7 +3450,9 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("pwsh", "target/prebuilt/jdk/jdk-21.0.5+11/bin/ucrtbase.dll", "pwsh"),
     // BR stage 1: headless Chromium (PREBUILT) with every gala DLL its
     // imports and delay imports name (delay-loaded ones load on first call).
-    ("chromium", "target/prebuilt/chromium/chrome-win/", "chromium"),
+    // Where a machine-wide installation puts it: app containers may read
+    // Program Files, and its network process runs in one.
+    ("chromium", "target/prebuilt/chromium/chrome-win/", "Program Files/Chromium/Application"),
     ("chromium", "user/chromium/page.html", "gala"),
     ("chromium", "user/chromium/window.html", "gala"),
     ("chromium", "user/chromium/window2.html", "gala"),
@@ -3442,7 +3460,7 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     (
         "chromium_driver",
         "target/prebuilt/chromedriver/chromedriver_win32/chromedriver.exe",
-        "chromium",
+        "Program Files/Chromium/Application",
     ),
     ("chromium", "ntdll.dll", "Windows/System32"),
     ("chromium", "kernel32.dll", "Windows/System32"),
@@ -12155,7 +12173,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         cmdline: "qemu_exit run=dwrite_test.exe",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
-            "dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory1 {30572F99-DAC6-41DB-A16E-0486307E606A}): refused",
+            "dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory3 {9A1B41C3-D3BB-466A-87FC-FE67556A3B65}): refused",
             "dwrite.dll!IDWriteFontFile::Analyze(no font in the file)",
             "dwrite_test: ok",
             "exited with status 0x00000000",
@@ -17085,7 +17103,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // about:blank and prints its DOM: the browser process, its
         // children (renderer, network service) over Mojo, V8.
         name: "chromium_version",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--v=1%20--dump-dom%20about:blank dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--v=1%20--dump-dom%20about:blank dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<html><head></head><body></body></html>",
@@ -17096,7 +17114,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // BR stage 1: a local page whose script changes it (so V8 ran),
         // its DOM printed after the script.
         name: "chromium_dump",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<p id=\"static\">static text</p>",
@@ -17109,7 +17127,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // (the broker) starts its renderers with restricted tokens, in
         // jobs, on a desktop of their own, patched before they run.
         name: "chromium_sandbox",
-        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20file:///C:/gala/page.html dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<p id=\"static\">static text</p>",
@@ -17126,7 +17144,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         name: "chromium_https",
         cmdline: "qemu_exit start=nginx.exe start_args=-p%20C:/nginx/%20-c%20conf/nginx.conf \
                   run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20https://127.0.0.1:8443/ \
-                  dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+                  dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["<h1>Welcome to nginx!</h1>", "chrome.exe finished with status 0x00000000"],
     },
@@ -17138,7 +17156,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // service's sockets leave the guest through virtio-net.
         name: "chromium_host",
         cmdline: "qemu_exit run=chrome.exe args=--headless%20--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--dump-dom%20http://gala-host.test/ \
-                  dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+                  dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "<h1>hello from the host</h1>",
@@ -17167,7 +17185,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // stopgaps").
         name: "chromium_window",
         cmdline: "qemu_exit run=chrome.exe args=--no-first-run%20--user-data-dir=C:\\tmp\\chr%20--enable-logging=stderr%20--ipc-connection-timeout=120%20--window-position=0%2C0%20--window-size=800%2C600%20file:///C:/gala/window.html \
-                  dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+                  dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "gala window painted",
@@ -17186,7 +17204,7 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // UIAutomationCore) by ControlType and Name, invokes it
         // (window2.html's title) and closes Chromium with WM_CLOSE.
         name: "chromium_uia",
-        cmdline: "qemu_exit run=uia_chromium_test.exe dump=C:/chromium/debug.log,C:/tmp/chr/chrome_debug.log",
+        cmdline: "qemu_exit run=uia_chromium_test.exe dump=C:/Program%20Files/Chromium/Application/debug.log,C:/tmp/chr/chrome_debug.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &[
             "uia_chromium_test: link found",
@@ -17204,8 +17222,8 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // the run ends and `dump=` copies ChromeDriver's log and
         // Chromium's (ChromeDriver does not pass Chromium its stderr).
         name: "chromium_driver",
-        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--verbose%20--log-path=C:\\chromium\\chromedriver.log \
-                  dump=C:/chromium/chromedriver.log,C:/chromium/chrome_driven.log",
+        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--verbose%20--log-path=C:\\gala\\chromedriver.log \
+                  dump=C:/gala/chromedriver.log,C:/gala/chrome_driven.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["xtask: net client: webdriver ok"],
     },
@@ -17218,10 +17236,10 @@ const BASE_SCENARIOS: &[Scenario] = &[
         // Each session's Chrome logs to its own file (a FATAL in one
         // stays when the next session starts), the first eight dumped.
         name: "chromium_wpt",
-        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--log-path=C:\\chromium\\chromedriver.log \
-                  dump=C:/chromium/chromedriver.log,C:/chromium/chrome_wpt-0.log,C:/chromium/chrome_wpt-1.log,\
-                  C:/chromium/chrome_wpt-2.log,C:/chromium/chrome_wpt-3.log,C:/chromium/chrome_wpt-4.log,\
-                  C:/chromium/chrome_wpt-5.log,C:/chromium/chrome_wpt-6.log,C:/chromium/chrome_wpt-7.log",
+        cmdline: "qemu_exit run=chromedriver.exe args=--port=7%20--allowed-ips=%20--log-path=C:\\gala\\chromedriver.log \
+                  dump=C:/gala/chromedriver.log,C:/gala/chrome_wpt-0.log,C:/gala/chrome_wpt-1.log,\
+                  C:/gala/chrome_wpt-2.log,C:/gala/chrome_wpt-3.log,C:/gala/chrome_wpt-4.log,\
+                  C:/gala/chrome_wpt-5.log,C:/gala/chrome_wpt-6.log,C:/gala/chrome_wpt-7.log",
         exit_status: QEMU_EXIT_SUCCESS,
         expect: &["xtask: wpt: summary", "xtask: net client: wpt ok"],
     },
@@ -34597,7 +34615,7 @@ fn webdriver_session(port: u16) -> Result {
     // (a CPU-bound UI thread: image page faults and relocation, lockdep in
     // the test kernel, Chrome's own code), 40-70 s after launch under TCG
     // with the gate's load. Removed once Chrome starts within 60 s there.
-    let capabilities = r#"{"capabilities":{"alwaysMatch":{"goog:chromeOptions":{"browserStartupTimeout":180000,"binary":"C:\\chromium\\chrome.exe","args":["--headless","--no-first-run","--user-data-dir=C:\\tmp\\chrd","--enable-logging","--log-file=C:\\chromium\\chrome_driven.log","--ipc-connection-timeout=120"]}}}}"#;
+    let capabilities = r#"{"capabilities":{"alwaysMatch":{"goog:chromeOptions":{"browserStartupTimeout":180000,"binary":"C:\\Program Files\\Chromium\\Application\\chrome.exe","args":["--headless","--no-first-run","--user-data-dir=C:\\tmp\\chrd","--enable-logging","--log-file=C:\\gala\\chrome_driven.log","--ipc-connection-timeout=120"]}}}}"#;
     let (status, body) = webdriver(port, "POST", "/session", capabilities, 600)?;
     let Some(id) = json_string(&body, "sessionId").filter(|_| status == 200) else {
         return Err(format!("POST /session: {status} {body}"));
@@ -37533,12 +37551,21 @@ fn is_test_dll(file: &str) -> bool {
 /// dwrite reads from the file system, because DirectWrite hands a program
 /// the file and its path (`IDWriteFontFile::GetReferenceKey`,
 /// `GetFilePathW`) and an embedded copy would make those a lie. An image
-/// without them leaves DirectWrite with no font at all.
-const FONT_FILES: [&str; 4] = [
+/// without them leaves DirectWrite with no font at all. Noto's fonts are
+/// for the scripts Selawik has not got.
+const FONT_FILES: [&str; 12] = [
     "fonts/selawik/selawksl.ttf",
     "fonts/selawik/selawk.ttf",
     "fonts/selawik/selawksb.ttf",
     "fonts/selawik/selawkb.ttf",
+    "fonts/noto/NotoSans-Regular.ttf",
+    "fonts/noto/NotoSans-Bold.ttf",
+    "fonts/noto/NotoSansArabic-Regular.ttf",
+    "fonts/noto/NotoSansArabic-Bold.ttf",
+    "fonts/noto/NotoSansHebrew-Regular.ttf",
+    "fonts/noto/NotoSansHebrew-Bold.ttf",
+    "fonts/noto/NotoSansThai-Regular.ttf",
+    "fonts/noto/NotoSansThai-Bold.ttf",
 ];
 
 fn system_modules() -> Vec<(&'static str, &'static str)> {
@@ -37796,10 +37823,16 @@ mod release_tree_tests {
         // copies), so a full image ships them: without them a program that
         // lays its text out with dwrite has no font at all, which is what
         // Word's error 47 was.
-        for font in ["selawksl.ttf", "selawk.ttf", "selawksb.ttf", "selawkb.ttf"] {
-            let path = format!("fonts/selawik/{font}");
-            assert!(m.iter().any(|&(f, d)| f == path && d == "Windows/Fonts"), "{font}");
+        for font in FONT_FILES {
+            assert!(m.contains(&(font, "Windows/Fonts")), "{font}");
         }
+        // Every font dwrite has a row for, or the family is missing there.
+        let own = include_str!("../../user/dwrite/src/font.rs");
+        for font in FONT_FILES {
+            let name = font.rsplit('/').next().unwrap_or(font);
+            assert!(own.contains(&format!("own(\"{name}\"")), "{name}");
+        }
+        assert_eq!(own.matches("    own(\"").count(), FONT_FILES.len());
         for (file, _) in &m {
             assert!(!is_test_dll(file) && !file.ends_with(".exe"), "{file}");
             assert!(!USER_PROGRAMS.iter().any(|p| file.starts_with(p)), "{file}");

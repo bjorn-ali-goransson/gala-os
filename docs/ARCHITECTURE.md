@@ -19893,8 +19893,8 @@ then riched20.dll).
   startup asks after Times New Roman, Arial and Symbol with
   DEFAULT_CHARSET, and a table that could not express a symbol family
   answered the third with nothing -- a name Word is given no font for.
-  Their *glyphs* are another question: gala ships Selawik and Noto Sans
-  Mono and no symbol font, so a symbol family enumerates and realizes
+  Their *glyphs* are another question: gdi32 draws with Selawik and Noto
+  Sans Mono and has no symbol font, so a symbol family enumerates and realizes
   but draws Latin outlines. Enumerating a face and drawing it are two
   steps here, and only the first is answered (ROADMAP **OF**).
 
@@ -22832,9 +22832,12 @@ expected answers are those of `user/d3d10_1_test` run on Windows.
 
 `user/dwrite`. Chromium CHECKs that a factory exists and that Skia's
 font manager comes up on its system collection. gala's collection has
-one family, Selawik, in four faces read from
-`C:\Windows\Fonts\selawk*.ttf` (ttf-parser); Segoe UI, Arial, Times New
-Roman, ... are found as Selawik, as in gdi32. The files come from
+the families of `font.rs`'s `OWN_FONTS`, read from `C:\Windows\Fonts`
+(ttf-parser): Selawik in four faces first, as which Segoe UI, Arial,
+Times New Roman, ... are found, as in gdi32; then, because Selawik is
+Latin alone, Noto Sans (Greek, Cyrillic and more), Noto Sans Arabic,
+Hebrew and Thai, Regular and Bold each. A family beyond Selawik whose
+file the image leaves out is not in the collection. The files come from
 `system_modules` (the release tree above), so every full image has them
 and a scenario that is not one ships them itself (`EXTRA_MODULES`).
 They are files and not bytes in the DLL, where gdi32 embeds its four
@@ -22852,7 +22855,7 @@ and streams, localized strings (en-us). Each method not built yet
 records its own name, interface and all
 (`dwrite.dll!IDWriteFactory3::GetSystemFontSet`), and a call about an
 interface gala has not got names the interface and its whole IID
-(`dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory2
+(`dwrite.dll!IDWriteFactory::QueryInterface(IDWriteFactory3
 {GUID}): refused`) from the
 89 interfaces of the public SDK headers (`dwrite.h`, `dwrite_1.h`,
 `dwrite_2.h`, `dwrite_3.h`; `IDWriteFont2/3` is one entry because the
@@ -22867,10 +22870,20 @@ when the methods that revision adds exist, and refuses it until then
 (E_NOINTERFACE, the whole IID recorded), the one place DirectWrite
 diverges on purpose: a program asks for the revision it would like and
 takes a fallback when it is refused, while a method answering E_NOTIMPL
-is an answer it did not plan for. Chromium is the measurement -- it asks
-for IDWriteFactory2, and with that answered its first call of it
-(GetSystemFontFallback) ends the browser on a CHECK, where the refusal
-costs it only its font fallback. The vtable is IDWriteFactory7's whole
+is an answer it did not plan for. IDWriteFactory1 and 2 are answered; of
+theirs only CreateFontFallbackBuilder is not built. The system's font
+fallback (`fallback.rs`, IDWriteFontFallback::MapCharacters) puts a
+character in the base family's font if that has a glyph for it, else in
+the first family's that has, at the weight nearest the one asked for,
+and answers for the text up to where the font changes; joiners and
+combining marks stay with the letter before them; text no font has comes
+back as that much text and no font (S_OK), with a ledger row. It is how
+Chromium draws a script its page's fonts have not got: a sandboxed page
+asks the browser process, which asks this and hands back the *name* of
+the mapped font's family, so the family must be one FindFamilyName has.
+A text layout uses the same rule for each character it measures. A font
+here has its own design units (Selawik 2048 to the em, Noto 1000), so
+everything measured is asked of the very face. The vtable is IDWriteFactory7's whole
 length all the same: a program that takes the factory for a later
 revision on the Windows version alone, rather than asking, lands on a
 slot that records the method's name where a word past the end of the
@@ -22880,7 +22893,9 @@ Windows, so one static object here), which bridges a font and a
 LOGFONT, answers IDWriteGdiInterop and IDWriteGdiInterop1 as itself; of
 its methods the two LOGFONT conversions are built (`logfont.rs`, below)
 and the rest record their own names, so the run of a program that wants
-one of those names it. Test: `dwrite_test` step 11, which
+one of those names it. Tests: `dwrite_test` steps 72
+and 73 (the fallback and the revisions' methods, the same on Windows)
+and step 11, which
 takes either answer for a revision -- Windows' object or gala's refusal
 -- because that program runs on Windows too (`user/windows/ci-passing.txt`);
 the refusal itself is pinned by the `dwrite_test` scenario, which expects
@@ -31965,8 +31980,8 @@ updater checks them with the same `Client` ("The updater").
   xtask release-tree <dir>`, `release_tree` and `system_modules` in
   xtask): `boot/kernel` (stripped), every DLL of USER_DLLS but the test
   DLLs (`boot/<dll>`, module string `Windows/System32`), the root store
-  (`public-roots.pem`), the four Selawik files (module string
-  `Windows/Fonts`, which is where DirectWrite reads them), Limine
+  (`public-roots.pem`), the font files (`FONT_FILES`: Selawik's four and
+  Noto's eight, 2.1 MB; module string `Windows/Fonts`, which is where DirectWrite reads them), Limine
   (`EFI/BOOT/BOOTX64.EFI`, `boot/limine/*`), the sealed
   `boot/limine/limine.conf` (the kernel command line `net=dhcp`,
   RELEASE_CMDLINE) and `boot/gala.manifest`; about 80 files, 14 MB.

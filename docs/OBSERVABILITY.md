@@ -1530,13 +1530,15 @@ took.
   turns away (`CreateGlyphRunAnalysis(sideways)`, `CreateFontFace(file
   or options)`, `CreateTextLayout: a text format of another
   implementation`, the three `CreateGdiCompatibleTextLayout` cases, and
-  `font file (Windows\Fonts\selawk*.ttf)` with the
+  `font of the system not read` with the
   font's index when gala's own font cannot be read, so a text run with
-  no font behind it says so), and
+  no font behind it says so, and `no font of the system has a
+  character` with how much text was asked about: a script gala ships no
+  font for), and
   `<object>::QueryInterface(<interface> {IID}):
   refused` for an interface it does not answer -- the name from the
   public SDK headers when dwrite knows the IID, so a row says
-  IDWriteFactory2 and not a GUID to match by hand; while the
+  IDWriteFactory3 and not a GUID to match by hand; while the
   factory, the font collection, a family, a font, a face, a font file,
   its loader and its stream record the first time a program reaches
   each of their methods, so a program's way from

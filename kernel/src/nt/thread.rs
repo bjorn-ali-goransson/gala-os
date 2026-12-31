@@ -1621,8 +1621,10 @@ fn stand(t: &NtThread, park: impl Fn() -> Option<Parked>) -> Option<Parked> {
                     *kept = state;
                 }
             }
-            let watcher = t.suspend_count.lock().watcher.take();
-            if let Some(watcher) = watcher {
+            // Woken under the lock: a watcher that gave up takes it before
+            // it goes on, so the wake cannot reach its next wait.
+            let mut suspend = t.suspend_count.lock();
+            if let Some(watcher) = suspend.watcher.take() {
                 platform::wake(watcher);
             }
             continue;
