@@ -6,6 +6,13 @@
 //!   reached by headless Chromium through the answer the connect page
 //!   would make (xtask/webrtc/echo-check.mjs): the endpoint's
 //!   interoperability check without a VM.
+//! - `cargo xtask remote-page`: the connect page as the website builds
+//!   it (`page_dist`), in headless Chromium (xtask/webrtc/connect-check.mjs)
+//!   against galaremote's offer on the host: the pairing and the start of
+//!   RDP, without a VM.
+//! - The remote_* scenarios' host side: a fake router answering PCP or
+//!   NAT-PMP (`router`, from before the boot), the QR code read off the
+//!   screen, and the page driven through the session (`client`).
 
 use std::fs;
 use std::io::Read;
@@ -473,5 +480,336 @@ fn notices_connected(
     // which is enough to see the page's first bytes.
     for n in offer.connected(now) {
         let _ = tx.send(n);
+    }
+}
+
+// ---- The remote_* scenarios: a router, the QR code, the page -----------
+
+/// What a remote_* scenario's router does (ROADMAP RS; the scenarios in
+/// main.rs): PCP maps the port; NAT-PMP only (PCP answered with
+/// "unsupported version"), giving a carrier-grade NAT address; nothing
+/// at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouterKind {
+    Pcp,
+    NatPmpCgnat,
+    Silent,
+}
+
+/// The remote_* scenarios: the router each has (its port on the host,
+/// which the guest reaches as 10.0.2.2:<port>, is in its command line:
+/// fixed per scenario, so two runs of one scenario do not run at once).
+pub const REMOTE_ROUTERS: &[(&str, u16, RouterKind)] = &[
+    ("remote_session", 53510, RouterKind::Pcp),
+    ("remote_bad_fingerprint", 53511, RouterKind::Pcp),
+    ("remote_expired", 53512, RouterKind::Pcp),
+    ("remote_cgnat", 53513, RouterKind::NatPmpCgnat),
+    ("remote_no_mapping", 53514, RouterKind::Silent),
+];
+
+/// The public address the fake router gives (TEST-NET-3).
+const PUBLIC: [u8; 4] = [203, 0, 113, 7];
+/// The carrier-grade NAT address (RFC 6598's shared space).
+const CGNAT: [u8; 4] = [100, 72, 1, 2];
+
+/// A router answering for the length of a boot.
+pub struct Router {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Router {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Where the router's and the browser's notes of a remote_* boot go
+/// (beside its serial log, which QEMU writes: appended to the report
+/// after the run, as the host page's requests are).
+pub fn notes_of(serial: &Path) -> std::path::PathBuf {
+    serial.with_extension("remote.log")
+}
+
+fn note(serial: &Path, line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).open(notes_of(serial)) {
+        let _ = writeln!(f, "xtask: {line}");
+    }
+}
+
+/// The router of scenario `name`, if it is a remote_* one, its notes
+/// (`xtask: router: ...`) beside the serial log `log`.
+pub fn router(name: &str, log: &Path) -> Result<Option<Router>> {
+    let Some(&(_, port, kind)) = REMOTE_ROUTERS.iter().find(|(n, ..)| *n == name) else {
+        return Ok(None);
+    };
+    // The page the browser loads, built before the boot (a first build
+    // compiles the WebAssembly: minutes the guest must not wait).
+    if kind != RouterKind::NatPmpCgnat && kind != RouterKind::Silent {
+        page_dist()?;
+    }
+    if kind == RouterKind::Silent {
+        return Ok(None);
+    }
+    let sock = UdpSocket::bind(("127.0.0.1", port)).map_err(|e| {
+        format!("the fake router on 127.0.0.1:{port}: {e} (another run of {name}?)")
+    })?;
+    sock.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let log = log.to_path_buf();
+    let start = Instant::now();
+    let thread = thread::spawn(move || {
+        let mut buf = [0u8; 1100];
+        while !flag.load(Ordering::Relaxed) {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+            let req = &buf[..n];
+            let epoch = (start.elapsed().as_secs() as u32).to_be_bytes();
+            let reply: Vec<u8> = match (kind, req.first(), req.get(1)) {
+                (RouterKind::Pcp, Some(2), Some(1)) if n >= 60 => {
+                    let lifetime = u32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                    let internal = u16::from_be_bytes([req[40], req[41]]);
+                    let client = format!("{}.{}.{}.{}", req[20], req[21], req[22], req[23]);
+                    note(
+                        &log,
+                        &if lifetime == 0 {
+                            format!("router: PCP MAP UDP port {internal} from {client}: removed")
+                        } else {
+                            format!(
+                                "router: PCP MAP UDP port {internal} for {lifetime} s from {client}: mapped to 203.0.113.7:{internal}"
+                            )
+                        },
+                    );
+                    let mut r = vec![2, 0x81, 0, 0];
+                    r.extend_from_slice(&lifetime.to_be_bytes());
+                    r.extend_from_slice(&epoch);
+                    r.extend_from_slice(&[0; 12]);
+                    r.extend_from_slice(&req[24..36]);
+                    r.extend_from_slice(&[17, 0, 0, 0]);
+                    r.extend_from_slice(&internal.to_be_bytes());
+                    r.extend_from_slice(&internal.to_be_bytes());
+                    r.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]);
+                    r.extend_from_slice(&PUBLIC);
+                    r
+                }
+                (RouterKind::NatPmpCgnat, Some(2), _) => {
+                    note(&log, "router: PCP request answered with NAT-PMP's unsupported version");
+                    let mut r = vec![0, 0x80 | req.get(1).copied().unwrap_or(0) & 0x7f, 0, 1];
+                    r.extend_from_slice(&epoch);
+                    r
+                }
+                (RouterKind::NatPmpCgnat, Some(0), Some(0)) => {
+                    note(&log, "router: NAT-PMP external address: 100.72.1.2");
+                    let mut r = vec![0, 128, 0, 0];
+                    r.extend_from_slice(&epoch);
+                    r.extend_from_slice(&CGNAT);
+                    r
+                }
+                (RouterKind::NatPmpCgnat, Some(0), Some(1)) if n >= 12 => {
+                    let internal = u16::from_be_bytes([req[4], req[5]]);
+                    let lifetime = u32::from_be_bytes([req[8], req[9], req[10], req[11]]);
+                    note(
+                        &log,
+                        &if lifetime == 0 {
+                            format!("router: NAT-PMP map UDP port {internal}: removed")
+                        } else {
+                            format!(
+                                "router: NAT-PMP map UDP port {internal} for {lifetime} s: mapped"
+                            )
+                        },
+                    );
+                    let mut r = vec![0, 129, 0, 0];
+                    r.extend_from_slice(&epoch);
+                    r.extend_from_slice(&internal.to_be_bytes());
+                    r.extend_from_slice(&internal.to_be_bytes());
+                    r.extend_from_slice(&lifetime.to_be_bytes());
+                    r
+                }
+                _ => {
+                    note(
+                        &log,
+                        &format!("router: a request of {n} bytes not understood, unanswered"),
+                    );
+                    continue;
+                }
+            };
+            let _ = sock.send_to(&reply, from);
+        }
+    });
+    Ok(Some(Router { stop, thread: Some(thread) }))
+}
+
+/// The QR code on the screen (QEMU's screendump), decoded.
+fn screen_qr(monitor: &Path) -> Result<String> {
+    let ppm = monitor.with_extension("remote.ppm");
+    let _ = fs::remove_file(&ppm);
+    crate::monitor_command(monitor, &format!("screendump {}", ppm.display()))?;
+    let mut last = 0;
+    for _ in 0..200 {
+        thread::sleep(Duration::from_millis(50));
+        let len = fs::metadata(&ppm).map_or(0, |m| m.len());
+        if len > 0 && len == last {
+            break;
+        }
+        last = len;
+    }
+    // Kept when no code decodes: the screen that was read.
+    let (w, h, rgb) = crate::read_ppm(&ppm)?;
+    let mut img = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| {
+        let i = 3 * (y * w + x);
+        ((u32::from(rgb[i]) * 3 + u32::from(rgb[i + 1]) * 6 + u32::from(rgb[i + 2])) / 10) as u8
+    });
+    let grids = img.detect_grids();
+    let shown = ppm.display();
+    let grid =
+        grids.first().ok_or_else(|| format!("no QR code on the {w}x{h} screen ({shown})"))?;
+    let (_, content) = grid
+        .decode()
+        .map_err(|e| format!("the QR code on the screen does not decode: {e:?} ({shown})"))?;
+    let _ = fs::remove_file(&ppm);
+    Ok(content)
+}
+
+/// The last `remote: link: <url>` line in the log.
+fn logged_link(log: &Path) -> Result<String> {
+    let text = fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.split_once("remote: link: ").map(|(_, u)| u.trim().to_string()))
+        .next_back()
+        .ok_or_else(|| "gala logged no link".into())
+}
+
+/// The code of the last `... code 123 456 shown` line in the log.
+fn logged_code(log: &Path) -> Result<String> {
+    let text = fs::read(log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| {
+            l.split_once("wants to connect; code ")
+                .map(|(_, r)| r.chars().take(7).collect::<String>())
+        })
+        .next_back()
+        .map(|c| c.replace(' ', ""))
+        .filter(|c| c.len() == 6)
+        .ok_or_else(|| "gala logged no pairing code".into())
+}
+
+/// What a remote_* scenario's browser does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remote {
+    /// The whole session: the QR code read off the screen, a wrong code
+    /// refused, the right one, the owner's Y, the logon and the desktop.
+    Session,
+    /// The link with another certificate's fingerprint: the page says
+    /// the computer is not the link's; the owner withdraws (Esc).
+    BadFingerprint,
+    /// The offer expires first; the page then hears nothing.
+    Expired,
+    /// No browser: gala reports why the network takes no connections.
+    Unreachable,
+}
+
+/// The remote_* scenarios' host side: `port` is the host's end of the
+/// guest's UDP 3390, `log` the serial log, `monitor` QEMU's.
+pub fn client(kind: Remote, port: u16, log: &Path, monitor: &Path) -> Result {
+    let wait = |line: &str, secs: u64| crate::wait_log(log, line, 1, secs);
+    if let Remote::Unreachable = kind {
+        return wait("remote: your network does not accept incoming connections: ", 120);
+    }
+    wait("remote: link: ", 300)?;
+    let url = logged_link(log)?;
+    let mut link = link_of(&url)?;
+    if let Remote::Session = kind {
+        // The console draws the code after the link's line: a few tries.
+        let mut last = String::new();
+        let mut read = None;
+        for _ in 0..20 {
+            match screen_qr(monitor) {
+                Ok(c) => {
+                    read = Some(c);
+                    break;
+                }
+                Err(e) => last = e,
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        let read = read.ok_or(last)?;
+        if read != url {
+            return Err(format!("the QR code on the screen reads {read:?}, gala logged {url:?}"));
+        }
+        note(log, "remote: the QR code on the screen reads the link gala logged");
+    }
+    // The browser reaches the guest through QEMU's forward, not the
+    // router's public address.
+    link.address = Address::V4([127, 0, 0, 1]);
+    link.port = port;
+    if let Remote::BadFingerprint = kind {
+        link.fingerprint[0] ^= 0x5a;
+    }
+    if let Remote::Expired = kind {
+        wait("remote: offer over: the offer expired", 120)?;
+        wait("remote: UDP port 3390 closed", 30)?;
+    }
+    let server = serve_dir(page_dist()?)?;
+    let note_log = log.to_path_buf();
+    let mut page = Page::open(
+        &page_url(server, &link),
+        Box::new(move |l| note(&note_log, &format!("remote: {l}"))),
+    )?;
+    match kind {
+        Remote::Session => {
+            page.wait("state code:", 120)?;
+            wait("wants to connect; code ", 30)?;
+            let code = logged_code(log)?;
+            let wrong: String =
+                code.bytes().map(|d| char::from(b'0' + (d - b'0' + 1) % 10)).collect();
+            page.send(&format!("type {wrong}"))?;
+            page.wait("state wrong:", 60)?;
+            wait("remote: pairing: a wrong code (2 attempts left)", 30)?;
+            page.send(&format!("type {} {}", &code[..3], &code[3..]))?;
+            page.wait("state paired:", 60)?;
+            wait("remote: pairing: the code was right; asking the owner", 30)?;
+            let said = crate::monitor_command(monitor, "sendkey y")?;
+            if !said.is_empty() {
+                return Err(format!("sendkey y: QEMU said {said:?}"));
+            }
+            page.wait("state logon:", 60)?;
+            wait("remote: session: started", 30)?;
+            page.send("logon galatest Gala-Test-1")?;
+            page.send("desktop")?;
+            let r = page.wait("desktop ", 300)?;
+            if !r.contains("desktop ok") {
+                return Err(r);
+            }
+            page.send("disconnect")?;
+            wait("remote: offer over: ", 120)?;
+            drop(page);
+            wait("remote: UDP port 3390 closed", 30)
+        }
+        Remote::BadFingerprint => {
+            let r = page.wait("state failed:", 120)?;
+            if !r.contains("is not the one the link names") {
+                return Err(format!("the page: {r}"));
+            }
+            wait("remote: dtls: with ", 30)?;
+            drop(page);
+            let said = crate::monitor_command(monitor, "sendkey esc")?;
+            if !said.is_empty() {
+                return Err(format!("sendkey esc: QEMU said {said:?}"));
+            }
+            wait("remote: offer over: the owner withdrew the offer", 60)?;
+            wait("remote: UDP port 3390 closed", 30)
+        }
+        Remote::Expired => {
+            let r = page.wait("state failed:", 120)?;
+            if !r.contains("did not answer") {
+                return Err(format!("the page: {r}"));
+            }
+            Ok(())
+        }
+        Remote::Unreachable => unreachable!(),
     }
 }

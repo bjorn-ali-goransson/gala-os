@@ -274,20 +274,27 @@ fn udp_socket(port: u16) -> Result<Socket, String> {
 }
 
 /// This machine's address toward `to` (the route's source).
-fn local_address(to: [u8; 4]) -> Option<[u8; 4]> {
+fn local_address(to: [u8; 4]) -> Result<[u8; 4], String> {
     // SAFETY: Winsock with our addresses.
     unsafe {
         let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if s == INVALID_SOCKET {
-            return None;
+            return Err(format!("no UDP socket (Winsock error {})", WSAGetLastError()));
         }
         let a = SockaddrIn::new(to, portmap::SERVER_PORT);
         let mut me = SockaddrIn::new([0; 4], 0);
         let mut len = size_of::<SockaddrIn>() as i32;
-        let ok = connect(s, &a, size_of::<SockaddrIn>() as i32) == 0
-            && getsockname(s, &mut me, &mut len) == 0;
+        let r = if connect(s, &a, size_of::<SockaddrIn>() as i32) != 0 {
+            Err(format!("connect: Winsock error {}", WSAGetLastError()))
+        } else if getsockname(s, &mut me, &mut len) != 0 {
+            Err(format!("getsockname: Winsock error {}", WSAGetLastError()))
+        } else if me.addr == [0; 4] {
+            Err("the socket has no local address toward it".into())
+        } else {
+            Ok(me.addr)
+        };
         closesocket(s);
-        (ok && me.addr != [0; 4]).then_some(me.addr)
+        r
     }
 }
 
@@ -510,7 +517,10 @@ fn keys() -> Vec<char> {
                 continue;
             }
             match (r.vk, r.ch) {
-                (0x1b, _) => out.push('x'),
+                // Esc: its virtual key, or its character (a console
+                // that records typed characters alone, as gala's
+                // conhost does for WM_CHAR, gives no key code).
+                (0x1b, _) | (_, 0x1b) => out.push('x'),
                 (_, c) if c == u16::from(b'y') || c == u16::from(b'Y') => out.push('y'),
                 (_, c) if c == u16::from(b'n') || c == u16::from(b'N') => out.push('n'),
                 _ => {}
@@ -559,7 +569,11 @@ fn connect_rdp(port: u16) -> Result<Socket, String> {
 
 fn show_offer(link: &Link, expires: u64) {
     let url = link.url();
-    write_raw("\r\n");
+    // The log's line first; then the screen cleared, so that the code
+    // starts at the window's top and nothing scrolls it out of view
+    // (a 32-line window holds it and the lines under it).
+    log!("remote: link: {url}");
+    write_raw("\x1b[2J\x1b[H");
     match qr::lines(&url) {
         Some(lines) => {
             for l in lines {
@@ -570,16 +584,13 @@ fn show_offer(link: &Link, expires: u64) {
         }
         None => log!("remote: the link is too long for a QR code"),
     }
-    write_raw(
-        "\r\n  Scan the code, or open this link in a browser on the other computer:\r\n\r\n  ",
-    );
+    write_raw("\r\n  Scan the code, or open this link in a browser on the other computer:\r\n  ");
     write_raw(&url);
     write_raw(&format!(
-        "\r\n\r\n  The offer is open for {} min {} s. Esc or Ctrl+C withdraws it.\r\n\r\n",
+        "\r\n  The offer is open for {} min {} s. Esc or Ctrl+C withdraws it.\r\n",
         expires / 60,
         expires % 60
     ));
-    log!("remote: link: {url}");
 }
 
 pub fn run() -> u32 {
@@ -634,12 +645,15 @@ pub fn run() -> u32 {
             }
         },
     };
-    let Some(local) = local_address(router.0) else {
-        log!(
-            "remote: your network does not accept incoming connections: no route to the router {}",
-            dotted(router.0)
-        );
-        return EXIT_UNREACHABLE;
+    let local = match local_address(router.0) {
+        Ok(l) => l,
+        Err(why) => {
+            log!(
+                "remote: your network does not accept incoming connections: no route to the router {} ({why})",
+                dotted(router.0)
+            );
+            return EXIT_UNREACHABLE;
+        }
     };
     let udp = match udp_socket(o.port) {
         Ok(s) => s,

@@ -15,6 +15,7 @@
 //   desktop                  waits for the desktop on the canvas (not one
 //                            colour, then Explorer's white window over a
 //                            tenth of it): `connect-check: desktop ok ...`
+//   disconnect               the page's Disconnect button
 //   quit                     closes the browser
 //
 // Playwright is not a dependency of the repository: it is taken from
@@ -36,6 +37,7 @@ const say = (s) => console.log(`connect-check: ${s}`);
 const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1100, height: 860 } });
 page.on("console", (m) => say(`page: ${m.text()}`));
+page.on("pageerror", (e) => say(`page error: ${e.message}`));
 page.on("pageerror", (e) => say(`page error: ${e.message}`));
 await page.goto(url);
 
@@ -98,6 +100,9 @@ for await (const line of lines) {
     say(`logging on as ${rest[0]}`);
   } else if (cmd === "desktop") {
     await desktop();
+  } else if (cmd === "disconnect") {
+    await page.click("#disconnect");
+    say("disconnected");
   } else if (cmd === "quit") {
     break;
   }

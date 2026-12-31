@@ -222,6 +222,30 @@ pub struct Session {
     now: u64,
 }
 
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_namespace = console, js_name = error)]
+    fn console_error(s: &str);
+}
+
+#[wasm_bindgen(
+    inline_js = "export function js_stack() { Error.stackTraceLimit = 60; return new Error().stack; }"
+)]
+extern "C" {
+    fn js_stack() -> String;
+}
+
+/// A panic's message and place on the page's console before the abort
+/// (which JavaScript sees only as "unreachable").
+fn panic_hook() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            console_error(&format!("connect: gala_connect panicked: {info}; {}", js_stack()));
+        }));
+    });
+}
+
 fn js_err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
@@ -284,6 +308,7 @@ impl Session {
     /// with it.
     #[wasm_bindgen(constructor)]
     pub fn new(fragment: &str) -> Result<Session, JsError> {
+        panic_hook();
         let link = Link::decode(fragment).map_err(|e| JsError::new(e.describe()))?;
         Ok(Session {
             link,
@@ -638,7 +663,12 @@ impl Session {
                         self.stage = Stage::Finalizing(c);
                         continue;
                     };
-                    let Some((_, len)) = hint.find_size(&self.input).map_err(|e| format!("{e}"))?
+                    // A hint's size is the PDU's once its header is in,
+                    // whether or not the rest has arrived.
+                    let Some((_, len)) = hint
+                        .find_size(&self.input)
+                        .map_err(|e| format!("{e}"))?
+                        .filter(|&(_, len)| self.input.len() >= len)
                     else {
                         self.stage = Stage::Credssp(c, seq);
                         return Ok(());
@@ -689,8 +719,9 @@ impl Session {
                     self.stage = Stage::Finalizing(c);
                 }
                 Stage::Active(mut stage) => {
-                    let Some(info) =
-                        ironrdp_pdu::find_size(&self.input).map_err(|e| format!("{e}"))?
+                    let Some(info) = ironrdp_pdu::find_size(&self.input)
+                        .map_err(|e| format!("{e}"))?
+                        .filter(|info| self.input.len() >= info.length)
                     else {
                         self.stage = Stage::Active(stage);
                         return Ok(());
@@ -722,8 +753,10 @@ impl Session {
         buf.clear();
         let written = match c.next_pdu_hint() {
             Some(hint) => {
-                let Some((matched, len)) =
-                    hint.find_size(&self.input).map_err(|e| format!("{e}"))?
+                let Some((matched, len)) = hint
+                    .find_size(&self.input)
+                    .map_err(|e| format!("{e}"))?
+                    .filter(|&(_, len)| self.input.len() >= len)
                 else {
                     return Ok(false);
                 };

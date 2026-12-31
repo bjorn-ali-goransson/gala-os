@@ -1167,6 +1167,23 @@ const EXTRA_MODULES: &[(&str, &str, &str)] = &[
     ("rdp", "user/access_test/access_test.regseed", "registry"),
     ("rdp", "user/rdpsrv/rdp.regseed", "registry"),
     ("rdp_server", "user/rdp_test/rdp_test.regseed", "registry"),
+    // Remote sessions from a browser (remote_*): galaremote's console
+    // window (its QR code, the owner's Y) and what it loads: Winsock,
+    // CNG for its key, the IP helper for the router's address.
+    ("remote", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
+    ("remote", "user/bin/conhost.exe", "Windows/System32"),
+    ("remote", "ntdll.dll", "Windows/System32"),
+    ("remote", "kernel32.dll", "Windows/System32"),
+    ("remote", "advapi32.dll", "Windows/System32"),
+    ("remote", "bcryptprimitives.dll", "Windows/System32"),
+    ("remote", "bcrypt.dll", "Windows/System32"),
+    ("remote", "ncrypt.dll", "Windows/System32"),
+    ("remote", "crypt32.dll", "Windows/System32"),
+    ("remote", "ws2_32.dll", "Windows/System32"),
+    ("remote", "mswsock.dll", "Windows/System32"),
+    ("remote", "iphlpapi.dll", "Windows/System32"),
+    ("remote", "user32.dll", "Windows/System32"),
+    ("remote", "gdi32.dll", "Windows/System32"),
     ("rdp_server", "user/rdp_test/logs-placeholder.txt", "Users/Public/rdp_test"),
     ("presenter_test", "kernel/assets/wallpapers/night.qoi", "Windows/Web/Wallpaper"),
     ("presenter_test", "ntdll.dll", "Windows/System32"),
@@ -4551,6 +4568,8 @@ const USER_PROGRAMS: &[&str] = &[
     "session_test",
     "presenter_test",
     "rdpsrv",
+    // Remote sessions from a browser (`gala remote allow`, ROADMAP RS).
+    "galaremote",
     "rdp_test",
     "winsta_test",
     "clipboard_test",
@@ -5582,6 +5601,14 @@ fn unit_tests() -> Result {
     // state machine over a loopback socket (xtask/rdp_client, a workspace
     // of its own; ROADMAP RS step B3b).
     run_cmd(cargo().args(["test", "--package", "rdpsrv"]))?;
+    // Remote sessions from a browser (ROADMAP RS): STUN, DTLS 1.2, SCTP
+    // and their endpoint against the RFCs' vectors and each other, the
+    // link and the pairing, and galaremote's PCP, NAT-PMP and QR code.
+    for package in
+        ["webrtc_stun", "webrtc_dtls", "webrtc_sctp", "webrtc_direct", "remote_link", "galaremote"]
+    {
+        run_cmd(cargo().args(["test", "--package", package]))?;
+    }
     run_cmd(
         cargo()
             .args(["test", "--manifest-path", "xtask/rdp_client/Cargo.toml", "--target-dir"])
@@ -8103,6 +8130,10 @@ const UEFI_SCENARIOS: &[&str] = &[
     "filezilla",
     "console_window",
     "console_attach",
+    // The QR code galaremote draws in its console window, read off the
+    // screen by the host; the owner's keys typed into the window.
+    "remote_session",
+    "remote_bad_fingerprint",
     "wsl_terminal",
     "start_menu",
     "start_menu_args",
@@ -8208,6 +8239,10 @@ enum NetClient {
     /// The same server with the session's shell (`rdp_client_check`,
     /// `desktop`): the desktop arrives (`cargo xtask serve rdp`'s).
     RdpDesktop,
+    /// `gala remote allow` reached by the connect page in headless
+    /// Chromium (webrtc.rs `client`): the forward is UDP 3390's, the
+    /// fake router xtask's (webrtc::REMOTE_ROUTERS).
+    Remote(webrtc::Remote),
 }
 
 /// usb_input's keys and clicks: a key, Shift+key, a click at screen
@@ -8272,6 +8307,31 @@ const NET_SCENARIOS: &[(&str, &str, NetClient)] = &[
     ("kiosk_watchdog", "Server listening on", NetClient::Kiosk(true)),
     ("rdp_server", "rdpsrv: listening on port 3389", NetClient::Rdp),
     ("rdp_desktop", "rdpsrv: listening on port 3389", NetClient::RdpDesktop),
+    (
+        "remote_session",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Session),
+    ),
+    (
+        "remote_bad_fingerprint",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::BadFingerprint),
+    ),
+    (
+        "remote_expired",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Expired),
+    ),
+    (
+        "remote_cgnat",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Unreachable),
+    ),
+    (
+        "remote_no_mapping",
+        "remote: allowing a remote session",
+        NetClient::Remote(webrtc::Remote::Unreachable),
+    ),
     ("sshd_shell", "Server listening on", NetClient::SshShell),
     ("sshd_sftp", "Server listening on", NetClient::Sftp),
     ("sshd_scp", "Server listening on", NetClient::Scp),
@@ -8347,6 +8407,9 @@ fn guest_port(name: &str) -> u16 {
         22
     } else if RDP_SCENARIOS.contains(&name) {
         3389
+    } else if webrtc::REMOTE_ROUTERS.iter().any(|(n, ..)| *n == name) {
+        // `gala remote allow`'s UDP port.
+        3390
     } else {
         7
     }
@@ -17313,6 +17376,110 @@ const BASE_SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        // A remote session from a browser (ROADMAP RS, ARCHITECTURE
+        // "Remote sessions from a browser"): `gala remote allow` in a
+        // console window asks the router (xtask's, answering PCP at
+        // 10.0.2.2:53510) for UDP port 3390, draws the link's QR code
+        // and waits. The host reads the code off the screen, gives its
+        // link to the connect page (web/, built as the website builds it)
+        // in headless Chromium through QEMU's forward of the port: ICE,
+        // DTLS, SCTP, the data channel; a wrong pairing code is refused,
+        // the right one asks the owner, who presses Y; the page's RDP
+        // client logs on as galatest to rdpsrv (SYSTEM, session 0) over
+        // the channel and sees Explorer's desktop; the page disconnects
+        // and gala removes the mapping and closes the port.
+        name: "remote_session",
+        cmdline: "qemu_exit wallpaper=night events=net,logon start_as=system start=rdpsrv.exe as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53510 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: allowing a remote session to ",
+            "remote: mapping: made with PCP: 203.0.113.7:3390 -> 10.0.2.15:3390 for 120 s",
+            "remote: certificate made: ",
+            "remote: link: https://gala-os.com/connect/#",
+            "xtask: remote: the QR code on the screen reads the link gala logged",
+            "remote: ice: a browser's check from 10.0.2.2:",
+            "remote: dtls: connected with 10.0.2.2:",
+            "remote: channel: 'gala' opened",
+            "remote: pairing: a wrong code (2 attempts left)",
+            "remote: pairing: the code was right; asking the owner",
+            "remote: owner: allowed; connecting the session to the RDP server",
+            "remote: session: started",
+            "session 2 made for galatest: C:\\Windows\\explorer.exe started",
+            "xtask: remote: connect-check: desktop ok",
+            "remote: offer over: ",
+            "remote: mapping: removed",
+            "xtask: router: PCP MAP UDP port 3390 from 10.0.2.15: removed",
+            "remote: UDP port 3390 closed",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // The link with another certificate's fingerprint (a forged or
+        // stale link): the browser refuses gala's certificate in DTLS
+        // and the page says the computer is not the link's; gala logs
+        // the refusal, and the owner withdraws the offer (Esc).
+        name: "remote_bad_fingerprint",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53511 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: mapping: made with PCP: ",
+            "remote: dtls: ClientHello from 10.0.2.2:",
+            "xtask: remote: connect-check: state failed: The computer at ",
+            "remote: offer over: the owner withdrew the offer",
+            "remote: mapping: removed",
+            "remote: UDP port 3390 closed",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // An offer nobody takes (`--expires 10`): it ends by itself, the
+        // mapping removed and the port closed; the page, opened after,
+        // hears nothing.
+        name: "remote_expired",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53512%20--expires%2010 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: allowing a remote session to ",
+            "remote: mapping: made with PCP: ",
+            "remote: offer over: the offer expired before anyone was let in",
+            "remote: mapping: removed",
+            "xtask: router: PCP MAP UDP port 3390 from 10.0.2.15: removed",
+            "remote: UDP port 3390 closed",
+            "xtask: remote: connect-check: state failed: gala did not answer",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // A router behind carrier-grade NAT: PCP unanswered but for
+        // NAT-PMP's "unsupported version", NAT-PMP maps the port on an
+        // address in 100.64.0.0/10. gala says the network takes no
+        // incoming connections and why, and removes the mapping.
+        name: "remote_cgnat",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53513 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: mapping: asking the router 10.0.2.2:53513 for UDP port 3390 (PCP)",
+            "; asking with NAT-PMP",
+            "remote: your network does not accept incoming connections: ",
+            "carrier-grade NAT",
+            "xtask: router: NAT-PMP map UDP port 3390: removed",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
+        // No router answers (port mapping off): gala says the network
+        // takes no incoming connections, and why, and stops.
+        name: "remote_no_mapping",
+        cmdline: "qemu_exit wallpaper=night events=net as=admin run=gala.exe args=remote%20allow%20--router%2010.0.2.2:53514 console=gala.exe",
+        exit_status: QEMU_EXIT_SUCCESS,
+        expect: &[
+            "remote: mapping: asking the router 10.0.2.2:53514 for UDP port 3390 (PCP)",
+            "remote: your network does not accept incoming connections: ",
+            "no answer to PCP, and no answer to NAT-PMP",
+            "xtask: net client: remote ok",
+        ],
+    },
+    Scenario {
         // Kiosk mode (ROADMAP KI): the registry keeps kiosk_test as the
         // kiosk program (user/kiosk_test/kiosk.regseed, what `gala kiosk`
         // writes), so the boot user's desktop shows it alone, maximized
@@ -22376,6 +22543,13 @@ const MODULE_SETS: &[(&str, &str)] = &[
     ("rdp_server", "rdp_server"),
     ("rdp_desktop", "rdp"),
     ("rdp_desktop", "explorer"),
+    ("remote_session", "rdp"),
+    ("remote_session", "explorer"),
+    ("remote_session", "remote"),
+    ("remote_bad_fingerprint", "remote"),
+    ("remote_expired", "remote"),
+    ("remote_cgnat", "remote"),
+    ("remote_no_mapping", "remote"),
     ("update_refused_expired", "update"),
     ("update_refused_keys", "update"),
     ("update_refused_tampered", "update"),
@@ -25638,6 +25812,10 @@ fn run_vm_once(
         None
     };
     let (marker, kind) = net.unwrap_or(("", NetClient::Echo));
+    // A remote_* scenario's router (PCP, NAT-PMP or silence), answering
+    // the guest at 10.0.2.2 for the length of the boot.
+    let _ = fs::remove_file(webrtc::notes_of(&log));
+    let _router = webrtc::router(iso_scenario(iso), &log)?;
     if let Some(port) = port {
         if host_page_scenario(iso_scenario(iso)) {
             // Both: the forwarded port and the host's pages (chromium_wpt).
@@ -25884,6 +26062,7 @@ fn run_vm_once(
                     NetClient::Kiosk(watchdog) => kiosk_client(port, &serial, &monitor, watchdog),
                     NetClient::Rdp => rdp_client_check(port, "check"),
                     NetClient::RdpDesktop => rdp_client_check(port, "desktop"),
+                    NetClient::Remote(r) => webrtc::client(r, port, &serial, &monitor),
                 }
             }));
         }
@@ -26066,8 +26245,20 @@ fn run_vm_once(
             guest_port(iso_scenario(iso))
         );
     }
+    // A remote_* scenario's router and browser, as they went (the
+    // browser's last lines can come after QEMU ended: before the client
+    // is joined, they are read after it).
+    let remote_notes = |serial: &mut String| {
+        if let Ok(notes) = fs::read_to_string(webrtc::notes_of(&log)) {
+            *serial += &notes;
+        }
+    };
+    if client.is_none() {
+        remote_notes(&mut serial);
+    }
     if let Some(client) = client {
         let verdict = client.join().unwrap_or_else(|_| Err("client panicked".into()));
+        remote_notes(&mut serial);
         serial += &match verdict {
             Ok(()) => format!(
                 "xtask: net client: {} ok\n",
@@ -26089,6 +26280,7 @@ fn run_vm_once(
                     NetClient::Wpt => "wpt",
                     NetClient::Kiosk(_) => "kiosk",
                     NetClient::Rdp | NetClient::RdpDesktop => "rdp",
+                    NetClient::Remote(_) => "remote",
                     _ => "http",
                 }
             ),
