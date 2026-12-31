@@ -2274,7 +2274,10 @@ WebAssembly" below) from a bundle xtask makes
 (`target/wasm/<scenario>.bundle.bin`), node-run.mjs exiting with the
 program's status, which the scenario compares; `wasm_gui_test` and
 `wasm_launch` are GUI programs' screen checks (a program's window,
-programs started from the desktop), `wasm_cmd` `cmd_prompt`'s (keys
+programs started from the desktop; a whole check also requires the
+Test frame's flush count, read once before its first step's input, to
+have moved by its last frame, as a browser page redraws only then),
+`wasm_cmd` `cmd_prompt`'s (keys
 typed at the Command Prompt) and `wasm_busybox_cmd` busybox-w32's
 commands typed there, with the page's bundle; `wasm_nginx_package` and
 `wasm_package_refused` click the start menu's "Web server (Nginx)",
